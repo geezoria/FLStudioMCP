@@ -6,6 +6,7 @@
 [![PyPI](https://img.shields.io/pypi/v/flmcp-studio.svg)](https://pypi.org/project/flmcp-studio/)
 [![Python](https://img.shields.io/pypi/pyversions/flmcp-studio.svg)](https://pypi.org/project/flmcp-studio/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Glama](https://glama.ai/mcp/servers/geezoria/FLStudioMCP/badges/score.svg)](https://glama.ai/mcp/servers/geezoria/FLStudioMCP)
 
 **Let Claude, Cursor, VS Code Copilot, Codex — any [MCP](https://modelcontextprotocol.io)
 client — drive FL Studio 2024 / 2025 / 2026.** Transport, patterns, the channel
@@ -14,9 +15,11 @@ parameters, native piano-roll note editing, offline inspection of saved `.flp` f
 playlist, arrangements, automation, undo, rendering — plus high-level music
 generators, voice-to-MIDI humming and audio-file analysis.
 
-![An AI client programs a trap beat in the channel rack and writes chords into the piano roll of FL Studio 2026, all through fLMCP tool calls](https://raw.githubusercontent.com/geezoria/FLStudioMCP/main/docs/demo.gif)
+![An AI client programs a 140 BPM trap beat with hi-hat rolls, writes an A-minor synth line into the piano roll, loads Fruity Reeverb 2, sets track EQ and Master Limiter in real units, runs live mix diagnosis, and renders a BS.1770 loudness report in FL Studio 2026](https://raw.githubusercontent.com/geezoria/FLStudioMCP/main/docs/demo.gif)
 
-<sub>Recorded on FL Studio 2026 with the tool calls shown below the window; nothing
+<sub>Recorded live on FL Studio 2026 (v26.1.7) with the tool calls shown below the
+window — trap groove + hi-hat rolls, hands-free piano roll, stock FX/EQ/Limiter in
+real units, live peak metering, and CLI render + BS.1770 loudness analysis; nothing
 was clicked by hand.</sub>
 
 - **188 default tools, 7 resources, 6 guided prompts**, with MCP tool annotations
@@ -294,7 +297,7 @@ Details: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · what FL's API can't d
 | Piano-roll writing (script runs automatically) | ✅ | Best-effort `Cmd+Opt+Y` in frontmost FL. First run and permission fallback use the Tools menu. |
 | Voice / audio tools | ✅ | ✅ |
 
-Windows controls were exercised on FL 26.1.7. CoreMIDI and the macOS shortcut have mocked coverage. A macOS FL session still needs an end-to-end check.
+Windows controls were verified live on FL 26.1.7. On macOS 26.7.1, real CoreMIDI wake packet delivery, `flmcp doctor`, and the test suite (337 passed, 7 Windows-only skipped) pass natively; live macOS FL Studio session verification is tracked in [#17](https://github.com/geezoria/FLStudioMCP/issues/17).
 
 ## Troubleshooting
 
