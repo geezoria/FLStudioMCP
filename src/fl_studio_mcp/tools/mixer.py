@@ -287,13 +287,18 @@ def register(tools: ToolRegistrar) -> None:
 
     @tools.read("Read Mixer EQ")
     def mixer_get_eq(track: int) -> dict[str, Any]:
-        """Read the mixer track's EQ bands with gain, frequency and bandwidth values where available."""
+        """Read the track EQ with normalized gain, frequency and bandwidth plus gain_db in dB and freq_hz in Hz."""
         return get_client().call("mixer.getEQ", track=track)
 
     @tools.write("Set Mixer EQ Band", idempotent=True)
-    def mixer_set_eq_band(track: int, band: int, gain: float | None = None, frequency: float | None = None) -> dict[str, Any]:
-        """Set one band of the mixer EQ. band=0|1|2 (low/mid/high). gain -1..1, freq 0..1 (normalised)."""
-        return get_client().call("mixer.setEQBand", track=track, band=band, gain=gain, frequency=frequency)
+    def mixer_set_eq_band(track: int, band: int, gain: float | None = None,
+                          frequency: float | None = None, gain_db: float | None = None,
+                          freq_hz: float | None = None, bandwidth: float | None = None) -> dict[str, Any]:
+        """Set low/mid/high EQ band 0/1/2. Use gain_db (-18..18) or legacy gain passed directly
+        to FL (0.5 is flat). Use freq_hz (10..16000) or normalized frequency (0..1).
+        Bandwidth is normalized 0..1. Returns normalized and real-unit readback."""
+        return get_client().call("mixer.setEQBand", track=track, band=band, gain=gain,
+                                 frequency=frequency, gain_db=gain_db, freq_hz=freq_hz, bandwidth=bandwidth)
 
     @tools.write("Link Channel to Mixer Track", idempotent=True)
     def mixer_link_to_channel(channel: int, track: int, mode: str = "replace") -> dict[str, Any]:

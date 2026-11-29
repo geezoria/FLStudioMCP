@@ -25,6 +25,7 @@ from typing import Any
 
 from . import __version__
 from . import paths
+from .midi_wake import midi_output_names, wake_port_name
 
 SERVER_NAME = "flmcp"
 LEGACY_SERVER_NAMES = ("fl-studio-mcp",)
@@ -178,29 +179,22 @@ def enable_fl_controller(port: str = DEFAULT_MIDI_PORT, folder: str = "fLMCP Bri
 # MIDI ports
 # ---------------------------------------------------------------------------
 
-def midi_output_names() -> list[str]:
-    if sys.platform != "win32":
-        return []
-    import ctypes
-    from ctypes import wintypes
+LOOPMIDI_URL = "https://www.tobias-erichsen.de/software/loopmidi.html"
 
-    class Caps(ctypes.Structure):
-        _fields_ = [("wMid", wintypes.WORD), ("wPid", wintypes.WORD),
-                    ("vDriverVersion", wintypes.UINT), ("szPname", wintypes.WCHAR * 32),
-                    ("wTechnology", wintypes.WORD), ("wVoices", wintypes.WORD),
-                    ("wNotes", wintypes.WORD), ("wChannelMask", wintypes.WORD),
-                    ("dwSupport", wintypes.DWORD)]
 
-    try:
-        winmm = ctypes.WinDLL("winmm")
-    except OSError:
-        return []
-    names = []
-    for i in range(winmm.midiOutGetNumDevs()):
-        caps = Caps()
-        if winmm.midiOutGetDevCapsW(ctypes.c_size_t(i), ctypes.byref(caps), ctypes.sizeof(caps)) == 0:
-            names.append(caps.szPname)
-    return names
+def install_loopmidi() -> str:
+    if sys.platform != "win32" or loopmidi_exe() is not None:
+        return "loopMIDI installation not needed"
+    winget = shutil.which("winget")
+    if winget:
+        try:
+            result = subprocess.run([winget, "install", "--id", "TobiasErichsen.loopMIDI", "--exact"],
+                                    timeout=180, check=False)
+            if result.returncode == 0:
+                return "loopMIDI installer completed"
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return f"Could not install loopMIDI with winget. Download it from {LOOPMIDI_URL}"
 
 
 def loopmidi_exe() -> Path | None:
@@ -216,7 +210,10 @@ def ensure_loopmidi_port(port: str = DEFAULT_MIDI_PORT) -> str:
     """Make loopMIDI create `port` on its next start. Returns a status line."""
     if sys.platform != "win32":
         return "not needed on this OS"
-    if any(port.lower() in n.lower() for n in midi_output_names()):
+    def port_exists():
+        return any(port.casefold() == n.casefold() for n in midi_output_names())
+
+    if port_exists():
         return f"MIDI port '{port}' exists"
     exe = loopmidi_exe()
     if exe is None:
@@ -224,13 +221,20 @@ def ensure_loopmidi_port(port: str = DEFAULT_MIDI_PORT) -> str:
                 "software/loopmidi.html and create a port named 'fLMCP'")
     import winreg
 
-    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Tobias Erichsen\loopMIDI\Ports") as k:
-        winreg.SetValueEx(k, port, 0, winreg.REG_DWORD, 1)
+    try:
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Tobias Erichsen\loopMIDI\Ports") as k:
+            winreg.SetValueEx(k, port, 0, winreg.REG_DWORD, 1)
+    except OSError as exc:
+        return f"Could not register loopMIDI port {port!r}: {exc}"
     try:
         subprocess.Popen([str(exe)], close_fds=True)
-    except OSError:
-        pass
-    return f"registered loopMIDI port '{port}' and started loopMIDI"
+    except OSError as exc:
+        return f"registered port {port!r}, but loopMIDI did not start: {exc}"
+    for _ in range(20):
+        if port_exists():
+            return f"loopMIDI port '{port}' is available"
+        time.sleep(0.1)
+    return f"registered port '{port}'. Restart loopMIDI or create this port in its window."
 
 
 # ---------------------------------------------------------------------------
@@ -274,6 +278,7 @@ def known_clients() -> list[Client]:
         vscode = support / "Code" / "User" / "mcp.json"
     else:
         vscode = home / ".config" / "Code" / "User" / "mcp.json"
+    out.append(Client("codex", "Codex", home / ".codex" / "config.toml", "mcp_servers"))
     out.append(Client("cursor", "Cursor", home / ".cursor" / "mcp.json", "mcpServers"))
     out.append(Client("vscode", "VS Code", vscode, "servers"))
     return out
@@ -287,6 +292,9 @@ def _entry(command: str, args: list[str], client: str) -> dict[str, Any]:
 
 
 def write_client_config(client: Client, command: str, args: list[str]) -> str:
+    if client.key == "codex":
+        from .codex_config import update
+        return update(client.path, command, args)
     data: dict[str, Any] = {}
     if client.path.exists():
         raw = client.path.read_text("utf-8").strip()
@@ -308,6 +316,9 @@ def write_client_config(client: Client, command: str, args: list[str]) -> str:
 
 
 def remove_client_config(client: Client) -> str | None:
+    if client.key == "codex":
+        from .codex_config import update
+        return update(client.path, None, [])
     try:
         data = json.loads(client.path.read_text("utf-8"))
     except (OSError, json.JSONDecodeError):
@@ -363,8 +374,10 @@ def install_fl_files() -> list[str]:
     prdir = paths.piano_roll_dir()
     bdir.mkdir(parents=True, exist_ok=True)
     prdir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(src / BRIDGE_SCRIPT, bdir / BRIDGE_SCRIPT)
-    shutil.copy2(src / "piano_roll" / PIANO_ROLL_SCRIPT, prdir / PIANO_ROLL_SCRIPT)
+    for source, dest in ((src / BRIDGE_SCRIPT, bdir / BRIDGE_SCRIPT),
+                         (src / "piano_roll" / PIANO_ROLL_SCRIPT, prdir / PIANO_ROLL_SCRIPT)):
+        if _sha(source) != _sha(dest):
+            shutil.copy2(source, dest)
     return [str(bdir / BRIDGE_SCRIPT), str(prdir / PIANO_ROLL_SCRIPT)]
 
 
@@ -381,6 +394,8 @@ def cmd_install(a: argparse.Namespace) -> int:
 
     if sys.platform == "win32" and not a.no_midi:
         print("\nMIDI")
+        if a.install_loopmidi:
+            _info(install_loopmidi())
         _info(ensure_loopmidi_port(a.port))
         if fl_is_running():
             _warn("FL Studio is running - close it and re-run `flmcp install` to enable the "
@@ -395,10 +410,14 @@ def cmd_install(a: argparse.Namespace) -> int:
     if not a.no_clients:
         print("\nMCP clients")
         command, args = server_command(a.command)
-        targets = set(a.client or ["claude-desktop", "claude-code", "cursor", "vscode"])
+        targets = set(a.client or ["claude-desktop", "claude-code", "cursor", "vscode", "codex"])
         for client in known_clients():
             if client.key in targets and (client.path.parent.exists() or a.client):
-                _ok(write_client_config(client, command, args))
+                message = write_client_config(client, command, args)
+                if "registered" in message:
+                    _ok(message)
+                else:
+                    _warn(message)
         if "claude-code" in targets:
             _info(register_claude_code(command, args))
 
@@ -406,8 +425,8 @@ def cmd_install(a: argparse.Namespace) -> int:
     print("  1. Start (or restart) FL Studio. If `flmcp doctor` says the bridge is offline, close FL")
     print("     and re-run this install, or set it by hand: Options > MIDI Settings > Input: select")
     print(f"     '{a.port}' (or any MIDI input), Controller type = 'fLMCP Bridge', Enable.")
-    print("  2. Piano-roll writing needs no setup on Windows. On macOS run Tools > Scripts >")
-    print("     ComposeWithLLM in the piano roll when a tool says the edits are queued.")
+    print("  2. On macOS enable an IAC bus in Audio MIDI Setup and select it as the bridge input.")
+    print("     Run Tools > Scripts > ComposeWithLLM once in the piano roll for Cmd+Opt+Y.")
     print("  3. Restart your AI app and ask it: \"ping FL Studio\".  Diagnose with `flmcp doctor`.")
     return 0
 
@@ -416,6 +435,18 @@ def cmd_doctor(a: argparse.Namespace) -> int:
     problems = 0
     print(f"fLMCP {__version__} doctor  (Python {sys.version.split()[0]}, {sys.platform})\n")
 
+    if a.fix:
+        for file in install_fl_files():
+            _ok(f"checked {file}")
+        if sys.platform == "win32":
+            if a.install_loopmidi:
+                _info(install_loopmidi())
+            port = os.environ.get("FLMCP_MIDI_PORT") or DEFAULT_MIDI_PORT
+            _info(ensure_loopmidi_port(port))
+            if not fl_is_running():
+                enable_fl_controller(port)
+            else:
+                _info("Reload updated scripts or restart FL Studio to apply file changes.")
     print("Files")
     bdir = paths.bridge_dir()
     installed = bdir / BRIDGE_SCRIPT
@@ -433,18 +464,29 @@ def cmd_doctor(a: argparse.Namespace) -> int:
     else:
         _ok(f"bridge script {script_version(installed)} at {bdir}")
     pr = paths.piano_roll_dir() / PIANO_ROLL_SCRIPT
-    (_ok if pr.is_file() else _warn)(f"piano-roll script {'found' if pr.is_file() else 'missing'}: {pr}")
+    if not pr.is_file() or (bundled and _sha(pr) != _sha(bundled.parent / "piano_roll" / PIANO_ROLL_SCRIPT)):
+        problems += 1
+        _warn(f"piano-roll script missing or outdated: {pr} -> run flmcp doctor --fix")
+    else:
+        _ok(f"piano-roll script found: {pr}")
 
-    if sys.platform == "win32":
+    if sys.platform in ("win32", "darwin"):
         print("\nMIDI / FL settings")
         outs = midi_output_names()
-        wake = [n for n in outs if "flmcp" in n.lower() or "loopmidi" in n.lower()]
+        _info("MIDI outputs: " + (", ".join(outs) or "(none)"))
+        wake = wake_port_name(outs)
         if wake:
-            _ok(f"wake port available: {wake[0]}")
+            _ok(f"wake port available: {wake}")
+        elif sys.platform == "darwin":
+            problems += 1
+            _warn("No matching CoreMIDI destination. In Audio MIDI Setup > MIDI Studio > "
+                  "IAC Driver, enable Device is online and add a bus named fLMCP.")
         else:
+            problems += 1
             _warn("no loopMIDI/fLMCP MIDI port - the server cannot wake the bridge. FL 2026 "
                   "does not poll scripts on idle, so calls will time out. Create a loopMIDI "
                   "port named 'fLMCP'.")
+    if sys.platform == "win32":
         rows = [r for r in fl_midi_inputs() if str(r.get("ScriptFolder", "")) == "fLMCP Bridge"]
         if rows:
             for r in rows:
@@ -457,9 +499,10 @@ def cmd_doctor(a: argparse.Namespace) -> int:
                 (_ok if "enabled" == state else _warn)(f"{r['fl']}: input '{r['port']}' {state}")
         else:
             _warn("no MIDI input has controller type 'fLMCP Bridge' yet (FL saves this on exit)")
-        running = fl_is_running()
+    if sys.platform in ("win32", "darwin"):
+        instances = fl_instance_count()
+        running = instances > 0
         (_ok if running else _info)(f"FL Studio {'is' if running else 'is not'} running")
-        instances = fl_instance_count() if running else 0
         if instances > 1:
             problems += 1
             _warn(f"{instances} FL Studio instances are running. They share the bridge folder, "
@@ -500,7 +543,7 @@ def cmd_doctor(a: argparse.Namespace) -> int:
             fresh = _read_heartbeat(hb_path) or hb
             if not fresh.get("idle_calls"):
                 _info("FL does not call OnIdle for this script; it runs on MIDI wakes only "
-                      "(normal on FL 2026, needs the loopMIDI port)")
+                      "(normal on FL 2026, needs a working MIDI port)")
             if version != __version__:
                 problems += 1
                 _warn(f"FL is running bridge {version} but the server is {__version__} - "
@@ -560,9 +603,10 @@ def main(argv: list[str] | None = None) -> int | None:
 
     p = sub.add_parser("install", help="install FL scripts and register MCP clients")
     p.add_argument("--client", action="append",
-                   choices=["claude-desktop", "claude-code", "cursor", "vscode"],
+                   choices=["claude-desktop", "claude-code", "cursor", "vscode", "codex"],
                    help="only configure these clients (repeatable)")
     p.add_argument("--no-clients", action="store_true", help="don't touch MCP client configs")
+    p.add_argument("--install-loopmidi", action="store_true", help="install loopMIDI with winget on Windows")
     p.add_argument("--no-midi", action="store_true", help="don't set up loopMIDI / FL MIDI settings")
     p.add_argument("--port", default=DEFAULT_MIDI_PORT, help="MIDI port name (default: fLMCP)")
     p.add_argument("--command", choices=["auto", "python", "uvx"], default="auto",
@@ -570,6 +614,8 @@ def main(argv: list[str] | None = None) -> int | None:
     p.set_defaults(func=cmd_install)
 
     p = sub.add_parser("doctor", help="diagnose the setup")
+    p.add_argument("--fix", action="store_true", help="repair scripts and safe MIDI setup, then verify")
+    p.add_argument("--install-loopmidi", action="store_true", help="with --fix, install loopMIDI via winget")
     p.set_defaults(func=cmd_doctor)
 
     p = sub.add_parser("config", help="print MCP client config snippets")
@@ -581,6 +627,8 @@ def main(argv: list[str] | None = None) -> int | None:
     p.set_defaults(func=cmd_uninstall)
 
     a = parser.parse_args(argv)
+    if a.cmd == "doctor" and a.install_loopmidi and not a.fix:
+        parser.error("--install-loopmidi requires doctor --fix")
     return a.func(a)
 
 

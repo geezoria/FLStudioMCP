@@ -109,3 +109,13 @@ def register(tools: ToolRegistrar) -> None:
     def pattern_jump_to_previous() -> dict[str, Any]:
         """Select the previous pattern in the list."""
         return get_client().call("patterns.jumpPrev")
+
+    @tools.write("Move Selected Patterns", destructive=True)
+    def pattern_move(direction: int) -> dict[str, Any]:
+        """Move FL's selected patterns one slot up (-1) or down (1). Returns the current 1-based pattern."""
+        return get_client().call("patterns.move", direction=direction)
+
+    @tools.write("Duplicate Pattern Data", destructive=True)
+    def pattern_duplicate_data(index: int) -> dict[str, Any]:
+        """Repeat the contents within a 1-based pattern using FL's Duplicate Pattern Data command."""
+        return get_client().call("patterns.duplicateData", index=index)

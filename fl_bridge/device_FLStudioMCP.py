@@ -435,6 +435,7 @@ def h_transport_status(_):
         "position_seconds": transport.getSongPos(1),
         "loop_mode": "song" if transport.getLoopMode() == 1 else "pattern",
         "bpm": tempo,
+        "quarters_per_bar": _beats_per_bar(),
     }
 
 
@@ -494,6 +495,12 @@ def h_transport_tap_tempo(_):
 def h_transport_set_time_signature(p):
     num = int(p.get("numerator", 4))
     den = int(p.get("denominator", 4))
+    if not 1 <= num <= 32 or den not in (1, 2, 4, 8, 16, 32):
+        raise ValueError("Expected numerator 1..32 and a power-of-two denominator 1..32")
+    if hasattr(general, "setNumerator") and hasattr(general, "setDenominator"):
+        general.setNumerator(num)
+        general.setDenominator(den)
+        return {"numerator": num, "denominator": den}
     rec_num = getattr(midi, "REC_MainTimeSigNum", None)
     rec_den = getattr(midi, "REC_MainTimeSigDen", None)
     if rec_num is None or rec_den is None:
@@ -699,7 +706,7 @@ def _beats_per_bar():
     ppq = _safe(general.getRecPPQ)
     ppb = _safe(general.getRecPPB) if hasattr(general, "getRecPPB") else None
     if ppq and ppb:
-        return max(1, int(round(ppb / ppq)))
+        return ppb / ppq
     return 4
 
 
@@ -733,6 +740,24 @@ def h_patterns_set_length(p):
             "length_beats": round(length / STEPS_PER_BEAT, 3) if length else None,
             "length_bars": round(length / per_bar, 3) if length else None,
             "steps_per_bar": per_bar}
+
+
+def h_patterns_move(p):
+    if not hasattr(patterns, "movePattern"):
+        return _unsupported("Moving patterns", "FL API 39")
+    direction = int(p.get("direction", 1))
+    if direction not in (-1, 1):
+        raise ValueError("direction must be -1 or 1")
+    patterns.movePattern(direction)
+    return h_patterns_current({})
+
+
+def h_patterns_duplicate_data(p):
+    if not hasattr(patterns, "duplicatePatternData"):
+        return _unsupported("Duplicating pattern data", "FL API 45")
+    index = _check_pattern_index(int(p["index"]))
+    patterns.duplicatePatternData(index)
+    return {"index": index, "length_steps": patterns.getPatternLength(index)}
 
 
 def h_patterns_clear(p):
@@ -912,6 +937,59 @@ def h_channels_trigger_note(p):
     midi_ch = int(p.get("midi_channel", -1))
     channels.midiNoteOn(idx, note, vel, midi_ch)
     return {"triggered": True, "note": note}
+
+
+_STEP_PARAMS = {"pitch": "pPitch", "velocity": "pVelocity", "release": "pRelease",
+                "fine_pitch": "pFinePitch", "pan": "pPan", "mod_x": "pModX",
+                "mod_y": "pModY", "shift": "pShift", "repeat": "pRepeat"}
+
+
+def _step_address(p):
+    index = int(p["index"])
+    step = int(p["step"])
+    if not 0 <= index < channels.channelCount(True):
+        raise ValueError("Channel index out of range")
+    if not 0 <= step < patterns.getPatternLength(patterns.patternNumber()):
+        raise ValueError("Step outside the current pattern")
+    return index, step
+
+
+def h_channels_get_step_params(p):
+    if not hasattr(channels, "getCurrentStepParam"):
+        return _unsupported("Reading step parameters", "channels.getCurrentStepParam")
+    index, step = _step_address(p)
+    return {"index": index, "step": step,
+            "params": {k: channels.getCurrentStepParam(index, step, getattr(midi, attr), True)
+                       for k, attr in _STEP_PARAMS.items() if hasattr(midi, attr)}}
+
+
+def h_channels_set_step_param(p):
+    if not hasattr(channels, "setStepParameterByIndex"):
+        return _unsupported("Writing step parameters", "channels.setStepParameterByIndex")
+    index, step = _step_address(p)
+    key = p["param"]
+    if key not in _STEP_PARAMS:
+        raise ValueError("Unknown step parameter: " + str(key))
+    if not hasattr(midi, _STEP_PARAMS[key]):
+        return _unsupported("Step parameter " + key, _STEP_PARAMS[key])
+    maximum = {"repeat": 14, "fine_pitch": 240, "shift": general.getRecPPQ() // 4}.get(key, 127)
+    value = int(p["value"])
+    if not 0 <= value <= maximum:
+        raise ValueError("Expected %s in 0..%d" % (key, maximum))
+    channels.setStepParameterByIndex(index, patterns.patternNumber(), step,
+                                     getattr(midi, _STEP_PARAMS[key]), value, True)
+    return {"index": index, "step": step, "param": key, "value": value}
+
+
+def h_channels_fill_steps(p):
+    if not hasattr(channels, "fillEachNSteps"):
+        return _unsupported("Filling steps", "channels.fillEachNSteps")
+    index = int(p["index"])
+    interval = int(p["interval"])
+    if not 0 <= index < channels.channelCount(True) or not 1 <= interval <= 512:
+        raise ValueError("Expected a global channel index and interval 1..512")
+    channels.fillEachNSteps(index, interval, useGlobalIndex=True)
+    return h_channels_get_step_sequence({"index": index})
 
 
 def h_channels_get_grid_bit(p):
@@ -1361,7 +1439,7 @@ def h_mixer_checkpoint_track(p):
     state["slots"] = {str(s["slot"]): {"name": s["name"], "enabled": s["enabled"], "mix": s["mix"]}
                       for s in fx["slots"] if s["valid"]}
     state["eq"] = {str(b["band"]): {key: b[key] for key in ("gain", "frequency", "bandwidth")}
-                   for b in h_mixer_get_eq({"track": tr})["bands"]} if hasattr(mixer, "getEqGain") else {}
+                   for b in h_mixer_get_eq({"track": tr}).get("bands", [])}
     state["routes"] = None
     if hasattr(mixer, "getRouteSendActive") and tr:
         state["routes"] = {str(dst): (mixer.getRouteToLevel(tr, dst) if hasattr(mixer, "getRouteToLevel")
@@ -1375,7 +1453,15 @@ def h_mixer_select(p):
     return {"selected": _mixer_track(p["track"])}
 
 
+def _missing_eq_reader():
+    return next((name for name in ("getEqGain", "getEqFrequency", "getEqBandwidth")
+                 if not hasattr(mixer, name)), None)
+
+
 def h_mixer_get_eq(p):
+    missing = _missing_eq_reader()
+    if missing:
+        return _unsupported("Reading mixer EQ", "mixer." + missing)
     tr = _mixer_track(p["track"])
     band_count = mixer.getEqBandCount() if hasattr(mixer, "getEqBandCount") else 3
     bands = []
@@ -1383,6 +1469,8 @@ def h_mixer_get_eq(p):
         bands.append({
             "band": b,
             "gain": _safe(mixer.getEqGain, tr, b),
+            "gain_db": _safe(mixer.getEqGain, tr, b, 1),
+            "freq_hz": _safe(mixer.getEqFrequency, tr, b, 1),
             "frequency": _safe(mixer.getEqFrequency, tr, b),
             "bandwidth": _safe(mixer.getEqBandwidth, tr, b),
         })
@@ -1390,13 +1478,37 @@ def h_mixer_get_eq(p):
 
 
 def h_mixer_set_eq_band(p):
-    tr = _mixer_track(p["track"]); band = int(p["band"])
-    if p.get("gain") is not None:
-        _safe(mixer.setEqGain, tr, band, float(p["gain"]))
-    if p.get("frequency") is not None:
-        _safe(mixer.setEqFrequency, tr, band, float(p["frequency"]))
-    if p.get("bandwidth") is not None and hasattr(mixer, "setEqBandwidth"):
-        _safe(mixer.setEqBandwidth, tr, band, float(p["bandwidth"]))
+    tr = _mixer_track(p["track"])
+    band = int(p["band"])
+    missing = _missing_eq_reader()
+    if missing:
+        return _unsupported("Reading mixer EQ", "mixer." + missing)
+    band_count = mixer.getEqBandCount() if hasattr(mixer, "getEqBandCount") else 3
+    if not 0 <= band < (band_count or 3):
+        raise ValueError("EQ band out of range")
+    if p.get("gain_db") is not None and p.get("gain") is not None:
+        raise ValueError("Supply only one of gain and gain_db")
+    if p.get("freq_hz") is not None and p.get("frequency") is not None:
+        raise ValueError("Supply only one of frequency and freq_hz")
+    for field, setter in (("gain", "setEqGain"), ("gain_db", "setEqGain"),
+                          ("frequency", "setEqFrequency"), ("freq_hz", "setEqFrequency"),
+                          ("bandwidth", "setEqBandwidth")):
+        if p.get(field) is not None and not hasattr(mixer, setter):
+            return _unsupported("Writing mixer EQ", "mixer." + setter)
+    if p.get("gain_db") is not None:
+        mixer.setEqGain(tr, band, max(0., min(1., (float(p["gain_db"]) + 18.) / 36.)))
+    elif p.get("gain") is not None:
+        mixer.setEqGain(tr, band, float(p["gain"]))
+    if p.get("freq_hz") is not None:
+        def frequency_at(value):
+            mixer.setEqFrequency(tr, band, value)
+            return mixer.getEqFrequency(tr, band, 1)
+        value, _, _ = _bisect_control(frequency_at, float(p["freq_hz"]))
+        mixer.setEqFrequency(tr, band, value)
+    elif p.get("frequency") is not None:
+        mixer.setEqFrequency(tr, band, float(p["frequency"]))
+    if p.get("bandwidth") is not None:
+        mixer.setEqBandwidth(tr, band, max(0., min(1., float(p["bandwidth"]))))
     return h_mixer_get_eq({"track": tr})
 
 
@@ -1501,6 +1613,30 @@ def _bisect_control(probe, want, steps=40):
 
 def _close_enough(got, want):
     return got is not None and abs(got - want) <= max(0.05, abs(want) * 0.01)
+
+
+def h_plugins_fpc_pads(p):
+    index = int(p["index"])
+    if not 0 <= index < channels.channelCount(True):
+        raise ValueError("Channel index out of range")
+    fields = ("PAD_Count", "PAD_Semitone", "PAD_Color", "PAD_Empty", "PAD_Muted")
+    if not hasattr(plugins, "getPadInfo") or not all(hasattr(midi, k) for k in fields):
+        return _unsupported("Reading drum pads", "plugins.getPadInfo and PAD_* constants")
+    try:
+        count = plugins.getPadInfo(index, -1, midi.PAD_Count, 0, True) if plugins.isValid(index, -1, True) else 0
+    except RuntimeError:
+        count = 0  # Some FL generators reject pad queries.
+    if count <= 0:
+        return {"ok": False, "error": "Channel has no supported drum pads",
+                "hint": "Choose the global index of an FPC channel."}
+    pads = []
+    for pad in range(count):
+        def read(option):
+            return plugins.getPadInfo(index, -1, option, pad, True)
+        pads.append({"pad": pad, "semitone": read(midi.PAD_Semitone),
+                     "color": _int_to_color_hex(read(midi.PAD_Color)),
+                     "empty": bool(read(midi.PAD_Empty)), "muted": bool(read(midi.PAD_Muted))})
+    return {"index": index, "count": count, "pads": pads}
 
 
 def h_plugins_is_valid(p):
@@ -2469,6 +2605,12 @@ def h_pianoroll_duplicate(p):
 # ----------------------------------------------------------------------------
 
 _HANDLERS = {
+    "channels.getStepParams": h_channels_get_step_params,
+    "channels.setStepParam": h_channels_set_step_param,
+    "channels.fillEachNSteps": h_channels_fill_steps,
+    "patterns.move": h_patterns_move,
+    "patterns.duplicateData": h_patterns_duplicate_data,
+    "plugins.fpcPads": h_plugins_fpc_pads,
     # meta
     "meta.ping": h_meta_ping,
     "meta.info": h_meta_info,

@@ -645,3 +645,116 @@ def test_project_snapshot_reports_active_default_named_inserts(monkeypatch):
     assert [t["index"] for t in snapshot["mixer_tracks"]] == [0, 1, 2, 4]
     assert snapshot["mixer_tracks"][-1]["volume_db"] is None
     assert {"transport", "patterns", "metadata", "channels"} <= snapshot.keys()
+
+
+@pytest.mark.parametrize("action,module,attribute", [
+    ("channels.getStepParams", bridge.channels, "getCurrentStepParam"),
+    ("channels.setStepParam", bridge.channels, "setStepParameterByIndex"),
+    ("channels.fillEachNSteps", bridge.channels, "fillEachNSteps"),
+    ("patterns.move", bridge.patterns, "movePattern"),
+    ("patterns.duplicateData", bridge.patterns, "duplicatePatternData"),
+    ("plugins.fpcPads", bridge.plugins, "getPadInfo"),
+    ("mixer.getEQ", bridge.mixer, "getEqFrequency"),
+    ("mixer.setEQBand", bridge.mixer, "setEqBandwidth"),
+])
+def test_wave2_api_gates(monkeypatch, action, module, attribute):
+    monkeypatch.delattr(module, attribute, raising=False)
+    monkeypatch.setattr(bridge.channels, "channelCount", lambda _: 2)
+    r = bridge._execute(action, {"index": 1, "track": 0, "band": 0, "bandwidth": .5})
+    assert r["ok"] is False and r["hint"]
+
+
+def test_step_graph_and_fill_use_global_channel_and_selected_pattern(monkeypatch):
+    ch, pat = bridge.channels, bridge.patterns
+    monkeypatch.setattr(ch, "channelCount", lambda use_global: 4 if use_global else 0)
+    monkeypatch.setattr(pat, "getPatternLength", lambda p: 16 if p == 2 else 0)
+    monkeypatch.setattr(pat, "patternNumber", lambda: 2)
+    monkeypatch.setattr(bridge.general, "getRecPPQ", lambda: 96)
+    saved = {}
+    for number, attr in enumerate(bridge._STEP_PARAMS.values()):
+        monkeypatch.setattr(bridge.midi, attr, number, raising=False)
+    def put(index, pattern, step, param, value, use_global):
+        assert (index, pattern, step, use_global) == (3, 2, 6, True)
+        saved[param] = value
+    monkeypatch.setattr(ch, "setStepParameterByIndex", put, raising=False)
+    monkeypatch.setattr(ch, "getCurrentStepParam", lambda i, s, p, g: saved.get(p, 0),
+                        raising=False)
+    for key, value in (("repeat", 14), ("velocity", 75), ("shift", 24)):
+        bridge._execute("channels.setStepParam", {"index": 3, "step": 6, "param": key, "value": value})
+        assert bridge._execute("channels.getStepParams", {"index": 3, "step": 6})["params"][key] == value
+    for params in ({"step": 16}, {"index": 4}, {"param": "repeat", "value": 15},
+                   {"param": "shift", "value": 25}, {"param": "unknown"}):
+        with pytest.raises(ValueError):
+            bridge._execute("channels.setStepParam", {"index": 3, "step": 6, "param": "pan",
+                                                      "value": 50, **params})
+    calls = []
+    monkeypatch.setattr(ch, "fillEachNSteps", lambda i, n, *, useGlobalIndex: calls.append((i, n, useGlobalIndex)),
+                        raising=False)
+    monkeypatch.setattr(ch, "getGridBit", lambda i, step, g: step % 4 == 0)
+    assert bridge._execute("channels.fillEachNSteps", {"index": 3, "interval": 4})["steps"] == [1, 0, 0, 0] * 4
+    assert calls == [(3, 4, True)]
+
+
+def test_pattern_move_and_double(monkeypatch):
+    calls = []
+    monkeypatch.setattr(bridge.patterns, "movePattern", calls.append, raising=False)
+    monkeypatch.setattr(bridge.patterns, "patternNumber", lambda: 3)
+    monkeypatch.setattr(bridge.patterns, "getPatternName", lambda n: "Verse")
+    monkeypatch.setattr(bridge.patterns, "duplicatePatternData", calls.append, raising=False)
+    monkeypatch.setattr(bridge.patterns, "getPatternLength", lambda n: 32)
+    assert bridge._execute("patterns.move", {"direction": -1}) == {"index": 3, "name": "Verse"}
+    assert bridge._execute("patterns.duplicateData", {"index": 3})["length_steps"] == 32
+    assert calls == [-1, 3]
+    with pytest.raises(ValueError):
+        bridge._execute("patterns.move", {"direction": 0})
+
+
+def test_fpc_pads_and_non_fpc(monkeypatch):
+    monkeypatch.setattr(bridge.channels, "channelCount", lambda _: 3)
+    for i, name in enumerate(("Count", "Semitone", "Color", "Empty", "Muted")):
+        monkeypatch.setattr(bridge.midi, "PAD_" + name, i, raising=False)
+    monkeypatch.setattr(bridge.plugins, "isValid", lambda i, slot, g: i != 0)
+    def read(index, slot, option, pad, use_global):
+        assert index != 0 and slot == -1 and use_global
+        if index == 1:
+            raise RuntimeError("Plugin not valid")
+        return (2, 36 + pad, 0x102030, pad, 0)[option]
+    monkeypatch.setattr(bridge.plugins, "getPadInfo", read, raising=False)
+    for index in (0, 1):
+        assert bridge._execute("plugins.fpcPads", {"index": index})["ok"] is False
+    r = bridge._execute("plugins.fpcPads", {"index": 2})
+    assert r["count"] == 2 and r["pads"][1] == {
+        "pad": 1, "semitone": 37, "color": "#102030", "empty": True, "muted": False}
+
+
+def test_eq_real_units_readback_and_normalized_compatibility(monkeypatch):
+    m = bridge.mixer
+    state = {"gain": .5, "frequency": .5, "bandwidth": .5}
+    for suffix, key in (("Gain", "gain"), ("Frequency", "frequency"), ("Bandwidth", "bandwidth")):
+        monkeypatch.setattr(m, "setEq" + suffix, lambda t, b, v, key=key: state.update({key: v}),
+                            raising=False)
+    monkeypatch.setattr(m, "getEqBandCount", lambda: 3)
+    monkeypatch.setattr(m, "getEqGain", lambda t, b, mode=0: state["gain"] * 36 - 18 if mode else state["gain"])
+    monkeypatch.setattr(m, "getEqFrequency", lambda t, b, mode=0: 10 * 1600 ** state["frequency"]
+                        if mode else state["frequency"])
+    monkeypatch.setattr(m, "getEqBandwidth", lambda t, b: state["bandwidth"])
+    def set_band(**changes):
+        return bridge._execute("mixer.setEQBand", {"track": 0, "band": 2, **changes})["bands"][2]
+    r = set_band(gain_db=-3, freq_hz=880, bandwidth=.62)
+    assert r["gain_db"] == pytest.approx(-3)
+    assert r["freq_hz"] == pytest.approx(880, abs=.1) and r["bandwidth"] == .62
+    assert set_band(gain=-.2, frequency=.3)["gain"] == -.2
+    before = dict(state)
+    with pytest.raises(ValueError):
+        set_band(gain_db=3, frequency=.5, freq_hz=123)
+    assert state == before
+
+
+def test_time_signature_uses_native_setters(monkeypatch):
+    calls = []
+    for key in ("setNumerator", "setDenominator"):
+        monkeypatch.setattr(bridge.general, key, calls.append, raising=False)
+    bridge._execute("transport.setTimeSignature", {"numerator": 7, "denominator": 8})
+    assert calls == [7, 8]
+    with pytest.raises(ValueError):
+        bridge._execute("transport.setTimeSignature", {"denominator": 3})

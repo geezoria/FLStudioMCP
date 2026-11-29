@@ -72,7 +72,7 @@ def test_stage_and_run_empties_the_queue_when_the_script_did_not_answer(monkeypa
     assert result["ok"] is False
     assert result["trigger"] == "hotkey"
     assert queue == []
-    assert "nothing was changed" in result["note"]
+    assert "Check the piano roll before retrying" in result["note"]
 
 
 def test_stage_and_run_keeps_the_queue_for_a_manual_run(monkeypatch, tmp_path):
@@ -114,3 +114,69 @@ def test_explicit_audio_target_failure_does_not_queue_edit(tmp_path, monkeypatch
     result = file_bridge.stage_and_run([{"action": "clear"}], channel=1, require_target=True)
     assert not result["ok"] and result["staged_actions"] == 0
     assert not file_bridge.REQUEST_FILE.exists()
+
+def test_mac_manual_queue_mentions_accessibility(tmp_path, monkeypatch):
+    monkeypatch.setattr(file_bridge.sys, "platform", "darwin")
+    result, queue = _staged(monkeypatch, tmp_path, menu_ok=False, hotkey=False, state=None)
+    assert "Accessibility" in result["note"] and queue == [{"action": "clear"}]
+
+
+def test_native_note_edits_follow_project_meter_and_preserve_neighbors(tmp_path, monkeypatch):
+    import copy
+    import runpy
+    import sys
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    class Note:
+        velocity = release = fcut = fres = pan = .5
+        slide = porta = muted = selected = False
+        color = pitchofs = 0
+        def clone(self):
+            return copy.copy(self)
+    notes = []
+    class Score:
+        PPQ, tsnum, tsden = 96, 7, 2  # FL's 7/8 meter
+        noteCount = property(lambda self: len(notes))
+        getNote = staticmethod(notes.__getitem__)
+        addNote = staticmethod(notes.append)
+    monkeypatch.setitem(sys.modules, "flpianoroll", SimpleNamespace(score=Score(), Note=Note))
+    source = Path(__file__).parents[1]/"fl_bridge/piano_roll/ComposeWithLLM.pyscript"
+    installed = tmp_path / source.name
+    installed.write_bytes(source.read_bytes())
+    script = runpy.run_path(str(installed))
+    dispatch = script["_dispatch"]
+    dispatch({"action": "add_chord", "time_bars": 1, "duration_bars": .5, "slide": True,
+              "color": 99, "release": .7, "notes": [{"midi": 60}, {"midi": 62}]})
+    dispatch({"action": "add_notes", "notes": [{"midi": 60, "time": 1, "duration": 1}]})
+    assert [(n.time, n.length) for n in notes] == [(336, 168), (336, 168), (96, 96)]
+    unchanged = [vars(n).copy() for n in notes[1:]]
+    dispatch({"action": "edit_notes", "filters": {"midi_min": 60, "midi_max": 62,
+              "start_bars": 1, "end_bars": 2, "color": 15, "matches": [{"midi": 60, "time_bars": 1}]},
+              "updates": {"transpose": -1, "velocity_delta": 2, "time_delta_bars": .5,
+                          "duration_bars": .25, "muted": True, "porta": True, "fcut": -1,
+                          "fres": 2, "pan": .25, "pitchofs": 200}})
+    assert [vars(n) for n in notes[1:]] == unchanged
+    dispatch({"action": "duplicate", "source_time_bars": 1.5, "length_bars": .25, "dest_time_bars": 3})
+    script["_export_state"]()
+    import json
+    state = json.loads((tmp_path/"fLMCP_state.json").read_text())
+    first, _, _, clone = state["notes"]
+    assert (first["midi"], first["time_bars"], first["duration_bars"]) == (59, 1.5, .25)
+    for key, value in dict(muted=True, slide=True, porta=True, color=15, velocity=1, fcut=0,
+                           fres=1, pitchofs=120, pan=.25, release=.7).items():
+        assert first[key] == clone[key] == value
+    dispatch({"action": "edit_notes", "filters": {"matches": []}, "updates": {"color": 9}})
+    assert notes[0].color == 15
+    dispatch({"action": "edit_notes", "updates": {"color": 2}})
+    assert all(n.color == 2 for n in notes)
+
+
+def test_generator_emits_project_bars_without_controller(monkeypatch):
+    from fl_studio_mcp.tools import generators
+    monkeypatch.setattr(generators, "stage_and_run", lambda actions, **kw: (actions, kw))
+    actions, target = generators._emit_notes_to_piano_roll(
+        [{"midi": 64, "time": 1.5, "duration": .5}], channel=3, pattern=2)
+    assert actions == [{"action": "clear"}, {"action": "add_notes", "notes": [
+        {"midi": 64, "time_bars": 1.5, "duration_bars": .5, "velocity": .8}]}]
+    assert target == {"channel": 3, "pattern": 2}

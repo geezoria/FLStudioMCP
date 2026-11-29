@@ -9,6 +9,13 @@ from ._meta import ToolRegistrar
 
 
 def register(tools: ToolRegistrar) -> None:
+    @tools.read("Inspect Saved FL Studio Project")
+    def project_inspect_flp(path: str) -> dict[str, Any]:
+        """Read a saved .flp offline. Returns PPQ, tempo, channels and paths, patterns, mixer names,
+        arrangements, numbered Playlist tracks, clips and markers. Positions and lengths are ticks."""
+        from ..flp_parser import inspect_flp
+        return inspect_flp(path)
+
     @tools.read("Read Project Snapshot")
     def project_snapshot() -> dict[str, Any]:
         """Read metadata, transport, patterns, channel routing and active mixer tracks in one call."""

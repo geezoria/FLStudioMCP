@@ -25,13 +25,15 @@ def default_toolsets(monkeypatch):
 def test_build_app():
     app = build_app()
     tools = run(app.list_tools)
-    assert len(tools) == 180
+    assert len(tools) == 188
     names = {t.name for t in tools}
     from fl_studio_mcp.tools._toolsets import UNSUPPORTED
     assert names.isdisjoint(UNSUPPORTED)
     # Spot-check coverage across every module
     for required in [
-        "fl_ping", "fl_introspect",
+        "fl_ping", "fl_introspect", "channel_fill_steps", "channel_get_step_params",
+        "channel_set_step_param", "pattern_move", "pattern_duplicate_data", "plugin_fpc_pads",
+        "piano_roll_edit_notes", "project_inspect_flp",
         "transport_play", "transport_set_tempo", "transport_set_time_signature",
         "pattern_create", "pattern_clone",
         "channel_set_step_sequence", "channel_quick_quantize",
@@ -77,7 +79,7 @@ def test_mcp_discovery_and_pure_tool():
             assert client.server_info.website_url == "https://github.com/geezoria/FLStudioMCP"
 
             tools = {tool.name: tool for tool in (await client.list_tools()).tools}
-            assert len(tools) == 180
+            assert len(tools) == 188
             for tool in tools.values():
                 assert tool.title and tool.title.strip()
                 assert tool.description and tool.description.strip()
@@ -148,20 +150,20 @@ def test_mcp_prompts_list_and_render():
 @pytest.mark.parametrize(
     ("selection", "disabled", "count", "present", "absent"),
     [
-        ("lean", "", 51, {"gen_emit_bassline", "piano_roll_read", "mixer_set_volume"},
+        ("lean", "", 52, {"gen_emit_bassline", "piano_roll_read", "mixer_set_volume"},
          {"fl_call_raw", "voice_to_piano_roll", "mixer_set_eq_band", "project_save"}),
-        ("mix", "", 53, {"audio_compare_reference", "project_render", "mix_checkpoint_restore",
+        ("mix", "", 54, {"audio_compare_reference", "project_render", "mix_checkpoint_restore",
                          "mixer_gain_stage", "mixer_apply_chain", "plugin_set_param_value"},
          {"channel_all", "gen_emit_bassline", "project_new"}),
         ("unsupported", "", 11, {"project_new", "plugin_set_preset"}, {"project_render"}),
-        ("all,unsupported", "", 189, {"project_new", "project_render"}, set()),
-        ("core", "", 28, {"transport_tap_tempo", "project_undo", "project_save"},
+        ("all,unsupported", "", 197, {"project_new", "project_render"}, set()),
+        ("core", "", 29, {"transport_tap_tempo", "project_undo", "project_save"},
          {"project_render", "channel_all"}),
-        (" patterns, MIXER ", "", 48, {"pattern_list", "mixer_get_eq"},
+        (" patterns, MIXER ", "", 50, {"pattern_list", "mixer_get_eq"},
          {"fl_bridge_info", "channel_all", "transport_play"}),
-        ("core, patterns", "project_save, pattern_list", 40, {"pattern_create", "transport_play"},
+        ("core, patterns", "project_save, pattern_list", 43, {"pattern_create", "transport_play"},
          {"project_save", "pattern_list"}),
-        ("all", "fl_ping, gen_chord_notes", 178, {"channel_all"}, {"fl_ping", "gen_chord_notes"}),
+        ("all", "fl_ping, gen_chord_notes", 186, {"channel_all"}, {"fl_ping", "gen_chord_notes"}),
     ],
 )
 def test_toolset_selection(monkeypatch, selection, disabled, count, present, absent):

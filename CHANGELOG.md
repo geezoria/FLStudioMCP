@@ -5,6 +5,12 @@ All notable changes to fLMCP are documented here. This project adheres to
 
 ## [Unreleased]
 
+- Added a CoreMIDI wake backend and IAC diagnostics on macOS, with a frontmost piano-roll shortcut and manual fallback.
+- Piano-roll and generator timing follows the score meter. Notes support filtered in-place edits, native slide, portamento, color, filters, fine pitch, release and mute.
+- Added per-step graph parameters and fills, FPC pad inspection, pattern moves and data duplication, track EQ in Hz/dB and timed note-offs.
+- Added offline `.flp` inspection for project metadata, samples, channel routes, pattern and mixer names, playlist clips, tracks and markers.
+- Added Codex CLI config registration and removal, `doctor --fix`, and opt-in Windows loopMIDI installation via winget.
+
 - Added a one-call project snapshot, ordered bridge batches, a mixing toolset and
   expanded composing essentials. Legacy API placeholders require an explicit
   `FLMCP_TOOLSETS=all,unsupported` selection.

@@ -1,0 +1,223 @@
+"""Read project metadata and Playlist placements from FLhd/FLdt files.
+
+All positions and lengths are project ticks. Unknown event payloads are skipped
+by length, including extended typed events used in FL 26. No plugin is loaded.
+"""
+from __future__ import annotations
+
+import re
+import struct
+from pathlib import Path
+
+_MAX_BYTES = 256 * 1024 * 1024
+_MAX_RECORDS = 200_000
+
+
+def _events(data):
+    pos = 0
+    while pos < len(data):
+        key = kind = data[pos]
+        pos += 1
+        if key == 172:  # FL 26 escape: low 24 bits = id, high byte = storage class
+            if pos + 4 > len(data):
+                raise ValueError("Truncated extended event")
+            key = 256 + int.from_bytes(data[pos:pos + 3], "little")
+            kind = data[pos + 3]
+            pos += 4
+        if kind < 192:
+            size = 1 << (kind // 64)
+        else:
+            size = 0
+            for shift in range(0, 35, 7):
+                if pos == len(data):
+                    raise ValueError("Truncated event length")
+                byte = data[pos]
+                pos += 1
+                size |= (byte & 127) << shift
+                if byte < 128:
+                    break
+            else:
+                raise ValueError("Invalid event length")
+        if size > len(data) - pos:
+            raise ValueError(f"Truncated event {key}")
+        yield key, data[pos:pos + size]
+        pos += size
+
+
+def _string(raw, unicode):
+    if len(raw) > 64 * 1024:
+        raise ValueError("Project name or path exceeds 64 KiB")
+    return bytes(raw).decode("utf-16le" if unicode else "cp1252", "replace").rstrip("\0")
+
+
+def _plugin_path(raw):
+    if len(raw) < 4 or int.from_bytes(raw[:4], "little") not in (8, 10):
+        return None
+    pos = 4
+    while pos + 12 <= len(raw):
+        key, length = struct.unpack_from("<IQ", raw, pos)
+        pos += 12
+        if length > len(raw) - pos:
+            break
+        if key == 55 and length <= 65536:
+            return bytes(raw[pos:pos + length]).decode("utf-8", "replace").rstrip("\0")
+        pos += length
+    return None
+
+
+def _clips(raw, version, remaining):
+    if not raw:
+        return []
+    # The common prefix identifies valid boundaries even when total length is
+    # divisible by several record sizes. FL 25 uses 80 bytes; FL 26.1.7 writes 88.
+    max_tracks = 500 if version >= (12, 9, 1) else 199
+    for stride in (88, 80, 60, 32):
+        if len(raw) % stride:
+            continue
+        count = len(raw) // stride
+        if count > remaining:
+            raise ValueError("Playlist exceeds inspection limit")
+        rows = []
+        for pos in range(0, len(raw), stride):
+            start, base, item, length, reverse = struct.unpack_from("<IHHIH", raw, pos)
+            if base != 20480 or reverse >= max_tracks:
+                break
+            row = {"track": max_tracks - reverse, "position_ticks": start, "length_ticks": length}
+            if item > base:
+                row.update(kind="pattern", pattern=item - base)
+            else:
+                row.update(kind="channel", channel=item)
+            rows.append(row)
+        else:
+            return rows
+    raise ValueError("Unrecognized Playlist record layout")
+
+
+def _arrangement(index):
+    return {"index": index, "name": None, "tracks": [], "clips": [], "markers": []}
+
+
+def _inspect(data):
+    if len(data) < 22 or data[:4] != b"FLhd":
+        raise ValueError("Expected an FLhd project header")
+    size, fmt, channel_count, ppq = struct.unpack_from("<IHHH", data, 4)
+    if size != 6 or fmt != 0 or not ppq or data[14:18] != b"FLdt":
+        raise ValueError("Unsupported FLP header or missing FLdt chunk")
+    if struct.unpack_from("<I", data, 18)[0] != len(data) - 22:
+        raise ValueError("Incomplete or inconsistent FLdt chunk length")
+
+    result = {"ok": True, "ppq": ppq, "channel_count": channel_count,
+              "fl_version": None, "tempo": None, "title": None, "author": None, "genre": None,
+              "channels": [], "patterns": [], "mixer_tracks": [], "arrangements": [], "warnings": []}
+    version = ()
+    channel = pattern = track = marker = None
+    patterns = {}
+    arrangement = _arrangement(0)
+    mixer_name = None
+    mixer_index = 0
+    coarse = fine = 0
+    records = 0
+    for key, raw in _events(memoryview(data)[22:]):
+        value = int.from_bytes(raw, "little") if key < 192 else None
+        unicode = version >= (11, 5)
+        if key == 199:
+            result["fl_version"] = _string(raw, False)
+            version = tuple(int(v) for v in re.findall(r"\d+", result["fl_version"])[:3])
+        elif key in (194, 206, 207):
+            result[{194: "title", 206: "genre", 207: "author"}[key]] = _string(raw, unicode)
+        elif key == 156:
+            result["tempo"] = value / 1000
+        elif key == 66:
+            coarse = value
+        elif key == 93:
+            fine = value
+        elif key == 65:
+            if value not in patterns:
+                records += 1
+            pattern = patterns.setdefault(value, {"index": value, "name": None})
+            marker = None
+        elif key == 193 and pattern is not None:
+            pattern["name"] = _string(raw, unicode)
+        elif key == 64:
+            channel = {"index": value, "name": None, "plugin": None, "sample_path": None,
+                       "mixer_track": None}
+            result["channels"].append(channel)
+            records += 1
+            pattern = marker = None
+        elif key in (192, 203, 201, 196) and channel is not None:
+            channel[{192: "name", 203: "name", 201: "plugin", 196: "sample_path"}[key]] = _string(raw, unicode)
+        elif key in (22, 104) and channel is not None:
+            channel["mixer_track"] = int.from_bytes(raw, "little", signed=True)
+        elif key == 213 and channel is not None and (channel["plugin"] or "").lower() == "fruity wrapper":
+            path = _plugin_path(raw)
+            if path:
+                channel["plugin_path"] = path
+        elif key == 99:
+            channel = pattern = track = marker = None
+            arrangement = _arrangement(value)
+            result["arrangements"].append(arrangement)
+            records += 1
+        elif key == 241:
+            arrangement["name"] = _string(raw, unicode)
+        elif key == 238 and len(raw) >= 4:
+            track = {"index": struct.unpack_from("<I", raw)[0], "name": None}
+            arrangement["tracks"].append(track)
+            records += 1
+        elif key == 239 and track is not None:
+            track["name"] = _string(raw, unicode)
+        elif key == 233:
+            channel = pattern = None
+            try:
+                clips = _clips(raw, version, _MAX_RECORDS - records)
+            except ValueError as exc:
+                warning = str(exc)
+                if warning not in result["warnings"]:
+                    result["warnings"].append(warning)
+            else:
+                arrangement["clips"].extend(clips)
+                records += len(clips)
+        elif key == 148:
+            marker = {"position_ticks": value - 0x08000000 if value >= 0x08000000 else value, "name": None}
+            records += 1
+            if pattern is None:
+                arrangement["markers"].append(marker)
+            else:
+                pattern.setdefault("markers", []).append(marker)
+        elif key == 205 and marker is not None:
+            marker["name"] = _string(raw, unicode)
+        elif key in (33, 34) and marker is not None:
+            marker["numerator" if key == 33 else "denominator"] = value
+        elif key == 204:
+            mixer_name = _string(raw, unicode)
+        elif key == 236:
+            channel = pattern = None
+            result["mixer_tracks"].append({"index": mixer_index, "name": mixer_name})
+            mixer_index += 1
+            records += 1
+            mixer_name = None
+        if records > _MAX_RECORDS:
+            raise ValueError("Project exceeds inspection limit")
+    result["patterns"] = list(patterns.values())
+    if not result["arrangements"] and any(arrangement[k] for k in ("clips", "tracks", "markers")):
+        result["arrangements"].append(arrangement)
+    if result["tempo"] is None and coarse:
+        result["tempo"] = coarse + fine / 1000
+    if channel_count and not result["channels"]:
+        raise ValueError("Channel records unavailable; unsupported project encoding")
+    return result
+
+
+def inspect_flp(path: str | Path) -> dict:
+    file = Path(path).expanduser()
+    try:
+        if not file.is_file():
+            raise ValueError("Expected a regular .flp file")
+        with file.open("rb") as stream:
+            if file.stat().st_size > _MAX_BYTES:
+                raise ValueError("FLP exceeds the 256 MiB inspection limit")
+            data = stream.read(_MAX_BYTES + 1)
+        if len(data) > _MAX_BYTES:
+            raise ValueError("FLP exceeds the 256 MiB inspection limit")
+        return {**_inspect(data), "path": str(file)}
+    except (ValueError, OSError, struct.error) as exc:
+        return {"ok": False, "path": str(file), "error": str(exc)}

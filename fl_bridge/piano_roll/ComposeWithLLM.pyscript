@@ -9,6 +9,7 @@ Supported actions:
   - clear                     delete all notes
   - add_notes                 add notes  (time / duration in QUARTER NOTES)
   - add_chord                 add a chord
+  - edit_notes                update matching notes in place
   - delete_notes              delete notes by (midi, time) match
   - quantize                  snap notes to a grid
   - transpose                 shift all notes by N semitones
@@ -34,6 +35,31 @@ REQUEST = os.path.join(_script_dir(), "fLMCP_request.json")
 STATE = os.path.join(_script_dir(), "fLMCP_state.json")
 
 
+def _quarters_per_bar():
+    num = getattr(flp.score, "tsnum", 0)
+    # FL 26.1.7 exposes sixteenths per beat here: 2 for eighths, 8 for halves.
+    steps_per_beat = getattr(flp.score, "tsden", 0)
+    return num * steps_per_beat / 4.0 if num and steps_per_beat else 4.0
+
+
+def _quarters(data, key, default=0):
+    if key + "_bars" in data:
+        return float(data[key + "_bars"]) * _quarters_per_bar()
+    return float(data.get(key, default))  # older requests use quarters
+
+
+def _native_fields(note, values):
+    for key in ("velocity", "pan", "release", "fcut", "fres"):
+        if key in values and hasattr(note, key):
+            setattr(note, key, max(0.0, min(1.0, float(values[key]))))
+    for key, low, high in (("color", 0, 15), ("pitchofs", -120, 120)):
+        if key in values:
+            setattr(note, key, max(low, min(high, int(values[key]))))
+    for key in ("slide", "porta", "muted"):
+        if key in values:
+            setattr(note, key, bool(values[key]))
+
+
 def _export_state():
     ppq = flp.score.PPQ
     notes = []
@@ -41,9 +67,9 @@ def _export_state():
         n = flp.score.getNote(i)
         notes.append({
             "midi": n.number,
-            "time_bars": (n.time / ppq) / 4.0 if ppq else 0,
+            "time_bars": (n.time / ppq) / _quarters_per_bar() if ppq else 0,
             "time_quarters": n.time / ppq if ppq else 0,
-            "duration_bars": (n.length / ppq) / 4.0 if ppq else 0,
+            "duration_bars": (n.length / ppq) / _quarters_per_bar() if ppq else 0,
             "duration_quarters": n.length / ppq if ppq else 0,
             "velocity": n.velocity,
             "pan": n.pan,
@@ -53,9 +79,12 @@ def _export_state():
             "pitchofs": n.pitchofs,
             "selected": n.selected,
             "muted": n.muted,
+            "slide": getattr(n, "slide", False),
+            "porta": getattr(n, "porta", False),
+            "release": getattr(n, "release", None),
         })
     with open(STATE, "w", encoding="utf-8") as f:
-        json.dump({"ppq": ppq, "noteCount": flp.score.noteCount, "notes": notes},
+        json.dump({"ppq": ppq, "quarters_per_bar": _quarters_per_bar(), "noteCount": flp.score.noteCount, "notes": notes},
                   f, indent=2)
 
 
@@ -69,12 +98,11 @@ def _add_notes(req):
     added = 0
     for d in req.get("notes", []):
         n = flp.Note()
-        n.number = int(d["midi"])
-        n.time = int(ppq * float(d.get("time", d.get("offset", 0))))
-        n.length = int(ppq * float(d.get("duration", 1.0)))
-        n.velocity = float(d.get("velocity", 0.8))
-        if "pan" in d:
-            n.pan = float(d["pan"])
+        n.number = max(0, min(127, int(d["midi"])))
+        n.velocity = 0.8
+        n.time = max(0, round(ppq * _quarters(d, "time", d.get("offset", 0))))
+        n.length = max(1, round(ppq * _quarters(d, "duration", 1)))
+        _native_fields(n, d)
         flp.score.addNote(n)
         added += 1
     return added
@@ -82,15 +110,17 @@ def _add_notes(req):
 
 def _add_chord(req):
     ppq = flp.score.PPQ
-    base_time = int(ppq * float(req.get("time", 0)))
-    base_dur = float(req.get("duration", 1.0))
+    base_time = round(ppq * _quarters(req, "time"))
+    base_dur = _quarters(req, "duration", 1)
     added = 0
     for d in req.get("notes", []):
         n = flp.Note()
-        n.number = int(d["midi"])
+        n.number = max(0, min(127, int(d["midi"])))
+        n.velocity = 0.8
         n.time = base_time + int(ppq * float(d.get("offset", 0)))
-        n.length = int(ppq * float(d.get("duration", base_dur)))
-        n.velocity = float(d.get("velocity", 0.8))
+        n.length = max(1, round(ppq * _quarters(d, "duration", base_dur)))
+        _native_fields(n, req)
+        _native_fields(n, d)
         flp.score.addNote(n)
         added += 1
     return added
@@ -100,7 +130,7 @@ def _delete_notes(req):
     ppq = flp.score.PPQ
     criteria = []
     for d in req.get("notes", []):
-        criteria.append((int(d["midi"]), int(ppq * float(d["time"]))))
+        criteria.append((int(d["midi"]), round(ppq * _quarters(d, "time"))))
     deleted = 0
     for i in range(flp.score.noteCount - 1, -1, -1):
         n = flp.score.getNote(i)
@@ -114,7 +144,7 @@ def _delete_notes(req):
 
 def _quantize(req):
     ppq = flp.score.PPQ
-    grid_q = float(req.get("grid", 1.0))  # in quarter notes
+    grid_q = _quarters(req, "grid", 1)  # in quarter notes
     grid_ticks = max(1, int(ppq * grid_q))
     strength = max(0.0, min(1.0, float(req.get("strength", 1.0))))
     moved = 0
@@ -137,7 +167,7 @@ def _transpose(req):
 
 def _humanize(req):
     ppq = flp.score.PPQ
-    tj = float(req.get("timing_jitter", 0.05)) * ppq
+    tj = _quarters(req, "timing_jitter", 0.05) * ppq
     vj = float(req.get("velocity_jitter", 0.1))
     for i in range(flp.score.noteCount):
         n = flp.score.getNote(i)
@@ -147,24 +177,48 @@ def _humanize(req):
 
 def _duplicate(req):
     ppq = flp.score.PPQ
-    src = int(ppq * float(req["source_time"]))
-    length = int(ppq * float(req["length"]))
-    dest = int(ppq * float(req["dest_time"]))
+    src = round(ppq * _quarters(req, "source_time"))
+    length = round(ppq * _quarters(req, "length"))
+    dest = round(ppq * _quarters(req, "dest_time"))
     delta = dest - src
     new_notes = []
     for i in range(flp.score.noteCount):
         n = flp.score.getNote(i)
         if src <= n.time < src + length:
-            clone = flp.Note()
-            clone.number = n.number
+            clone = n.clone()
             clone.time = n.time + delta
-            clone.length = n.length
-            clone.velocity = n.velocity
-            clone.pan = n.pan
             new_notes.append(clone)
     for n in new_notes:
         flp.score.addNote(n)
     return len(new_notes)
+
+
+def _edit_notes(req):
+    filters = req.get("filters") or {}
+    changes = req["updates"]
+    bar = flp.score.PPQ * _quarters_per_bar()
+    matches = None
+    if "matches" in filters:
+        matches = {(m["midi"], round(m["time_bars"] * bar)) for m in filters["matches"]}
+    # Take references before altering times or pitches, which can affect note order.
+    notes = [flp.score.getNote(i) for i in range(flp.score.noteCount)]
+    for n in notes:
+        if ("midi" in filters and n.number != filters["midi"]
+                or n.number < filters.get("midi_min", 0) or n.number > filters.get("midi_max", 127)
+                or "color" in filters and n.color != filters["color"]
+                or "start_bars" in filters and n.time < round(filters["start_bars"] * bar)
+                or "end_bars" in filters and n.time >= round(filters["end_bars"] * bar)
+                or matches is not None and (n.number, n.time) not in matches):
+            continue
+        _native_fields(n, changes)
+        if "velocity_delta" in changes:
+            n.velocity = max(0., min(1., n.velocity + changes["velocity_delta"]))
+        if "duration_bars" in changes:
+            n.length = max(1, round(bar * changes["duration_bars"]))
+        if "time_delta_bars" in changes:
+            n.time = max(0, n.time + round(bar * changes["time_delta_bars"]))
+        if "transpose" in changes:
+            n.number = max(0, min(127, n.number + changes["transpose"]))
 
 
 def _dispatch(req):
@@ -175,6 +229,8 @@ def _dispatch(req):
         _add_notes(req)
     elif action == "add_chord":
         _add_chord(req)
+    elif action == "edit_notes":
+        _edit_notes(req)
     elif action == "delete_notes":
         _delete_notes(req)
     elif action == "quantize":

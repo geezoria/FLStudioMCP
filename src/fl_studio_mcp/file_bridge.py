@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import logging
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -141,7 +142,7 @@ def stage_and_run(actions: list[dict], wait_sec: float = 3.0,
 
     run = fl_windows.run_piano_roll_script(SCRIPT_NAME, _path("PR_DIR"))
     if run["ok"]:
-        trigger = "tools_menu"
+        trigger = run.get("trigger", "tools_menu")
     elif not run.get("ambiguous") and send_hotkey_windows():
         trigger = "hotkey"
     else:
@@ -164,11 +165,12 @@ def stage_and_run(actions: list[dict], wait_sec: float = 3.0,
             f"run Tools > Scripts > {SCRIPT_NAME}, or press Ctrl+Alt+Y (Cmd+Opt+Y) "
             "if it was the last script run. The edits are queued until then."
         )
+        if sys.platform == "darwin":
+            result["note"] += " Allow Accessibility for the calling app to enable Cmd+Opt+Y."
     elif state is None:
         result["note"] = (
-            f"{SCRIPT_NAME} did not answer within {wait_sec:g} s, so nothing was "
-            f"changed and the queue was emptied. Menu: {run.get('reason') or 'opened'}. "
-            "Check that a piano roll is open and no dialog is showing, then retry."
+            f"No state received from {SCRIPT_NAME} within {wait_sec:g} s. The queue was emptied. "
+            f"Check the piano roll before retrying. Menu: {run.get('reason') or 'opened'}."
         )
     if open_status is not None:
         result["open_status"] = open_status

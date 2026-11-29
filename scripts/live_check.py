@@ -229,6 +229,23 @@ async def writes(c: Check, seen: dict[str, dict]) -> None:
         await restored(c, "mixer_set_slot", {"track": 1, "slot": used["slot"], "enabled": not used["enabled"]},
                        {"track": 1, "slot": used["slot"], "enabled": used["enabled"]})
 
+    if band:
+        try:
+            await c.expect("mixer_set_eq_band", lambda d: abs(d["bands"][0]["freq_hz"] - 880) < 1
+                           and abs(d["bands"][0]["gain_db"] + 2.5) < .01
+                           and abs(d["bands"][0]["bandwidth"] - .62) < .01,
+                           track=1, band=0, gain_db=-2.5, freq_hz=880, bandwidth=.62)
+        finally:
+            await c.expect("mixer_set_eq_band", track=1, band=0, gain=band["gain"],
+                           frequency=band["frequency"], bandwidth=band["bandwidth"])
+    await c.expect("channel_trigger_note", lambda d: d.get("note_off_sent"),
+                   index=0, note=60, velocity=30, duration_ms=80)
+    for ch in seen["channel_all"]["channels"]:
+        if ch.get("type") == 2:
+            pads = await c.call("plugin_fpc_pads", index=ch["index"])
+            if pads.get("count"):
+                c.record("plugin_fpc_pads", len(pads["pads"]) == pads["count"])
+                break
     await c.expect("project_save_undo", name="fLMCP live check")
     await c.expect("project_undo")
     await c.expect("project_redo")
@@ -265,6 +282,8 @@ async def piano_roll(c: Check, channel: int) -> None:
     await c.expect("piano_roll_add_notes", lambda d: _notes(d) == [(60, 0.0), (64, 0.27)],
                    notes=[{"midi": 60, "time_bars": 0, "duration_bars": 0.25},
                           {"midi": 64, "time_bars": 0.27, "duration_bars": 0.25}], clear_first=True, **pr)
+    await c.expect("piano_roll_edit_notes", lambda d: [n["midi"] for n in d["state"]["notes"] if n["slide"]] == [64],
+                   updates={"slide": True, "release": .75}, filters={"midi": 64}, **pr)
     await c.expect("piano_roll_quantize", lambda d: (64, 0.25) in _notes(d), grid_bars=0.25, **pr)
     await c.expect("piano_roll_add_chord", lambda d: len(_notes(d)) == 5,
                    midi_notes=[48, 52, 55], time_bars=1, duration_bars=1, **pr)
@@ -282,10 +301,19 @@ async def piano_roll(c: Check, channel: int) -> None:
                    channel=channel, pattern=pattern, clear_first=True)
     await c.expect("piano_roll_clear", lambda d: _notes(d) == [], **pr)
     await c.expect("channel_set_step_sequence", index=channel, steps=[1, 0, 0, 0] * 4, pattern=pattern)
+    await c.expect("pattern_select", index=pattern)
+    await c.expect("channel_fill_steps", lambda d: d["steps"][:8] == [1, 0, 0, 0] * 2,
+                   index=channel, interval=4)
+    await c.expect("channel_set_step_param", index=channel, step=0, param="repeat", value=7)
+    await c.expect("channel_get_step_params", lambda d: d["params"]["repeat"] == 7, index=channel, step=0)
+    await c.expect("pattern_duplicate_data", index=pattern)
     await c.expect("pattern_clear", index=pattern)
     steps = (await c.call("channel_get_step_sequence", index=channel, pattern=pattern)).get("steps") or []
     c.record("pattern_clear (steps gone)", not any(steps[:16]))
     clone = await c.expect("pattern_clone", index=pattern, new_name="fLMCP check copy")
+    if clone.get("new_index") == pattern + 1:
+        await c.expect("pattern_move", lambda d: d["index"] == pattern, direction=-1)
+        await c.expect("pattern_move", lambda d: d["index"] == pattern + 1, direction=1)
     for index in (clone.get("new_index"), pattern):
         if index:  # FL can't delete patterns; the tool clears the name and says so
             gone = await c.call("pattern_delete", index=index)
@@ -325,6 +353,8 @@ async def main(args: argparse.Namespace) -> int:
             print("Start FL with the fLMCP Bridge enabled; `python -m fl_studio_mcp doctor` explains why.")
             return 2
         started = time.monotonic()
+        if args.flp:
+            await c.expect("project_inspect_flp", lambda d: d["ppq"] > 0 and not d["warnings"], path=args.flp)
         seen = await reads(c)
         await c.expect("fl_batch", lambda d: len(d["results"]) == 2 and all(r["ok"] for r in d["results"]),
                        actions=[{"action": "transport.status"}, {"action": "project.metadata"}])
@@ -351,6 +381,7 @@ async def main(args: argparse.Namespace) -> int:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--write", action="store_true", help="also run edits (restored afterwards)")
+    parser.add_argument("--flp", help="also inspect a saved .flp offline")
     parser.add_argument("--channel", type=int, help="0-based channel for the piano-roll checks")
     parser.add_argument("--verbose", action="store_true", help="show the server's log, tracebacks included")
     options = parser.parse_args()

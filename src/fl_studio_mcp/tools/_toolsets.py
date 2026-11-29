@@ -27,7 +27,7 @@ GROUPS = (
     ("playlist", "Playlist tracks, clip capabilities and timeline markers", playlist),
     ("arrangement", "Arrangement and timeline navigation", arrangement),
     ("automation", "Record parameter automation", automation),
-    ("project", "Project metadata, saving, undo and rendering", project),
+    ("project", "Project metadata, offline FLP inspection, saving, undo and rendering", project),
     ("ui", "FL Studio windows and Channel Rack focus", ui),
     ("piano_roll", "Read and edit notes using ComposeWithLLM", piano_roll),
     ("generators", "Scales, chords, melodies, basslines and drum patterns", generators),
@@ -44,7 +44,7 @@ PRESETS = {
 }
 DISCOVERY_TOOLS = {"fl_ping", "fl_list_toolsets"}
 CORE_PROJECT_TOOLS = {
-    "project_metadata", "project_save", "project_undo", "project_redo", "project_undo_history",
+    "project_metadata", "project_inspect_flp", "project_save", "project_undo", "project_redo", "project_undo_history",
 }
 LEAN_TOOLS = {
     "project_undo", "project_snapshot", "mixer_diagnose", "mixer_peak_watch",
@@ -58,7 +58,7 @@ LEAN_TOOLS = {
     "channel_get_step_sequence", "channel_set_step_sequence",
     "mixer_all_tracks", "mixer_track_info", "mixer_set_volume",
     "piano_roll_status", "piano_roll_read", "piano_roll_add_notes", "piano_roll_add_chord",
-    "piano_roll_quantize",
+    "piano_roll_quantize", "piano_roll_edit_notes",
 }
 
 
@@ -69,7 +69,7 @@ UNSUPPORTED = {
 MIX_TOOLS = {
     "fl_bridge_info", "fl_batch", "transport_play", "transport_stop", "transport_status",
     "transport_set_position", "arrangement_set_selection", "arrangement_clear_selection",
-    "project_snapshot", "project_undo", "project_render", "audio_loudness_report",
+    "project_snapshot", "project_inspect_flp", "project_undo", "project_render", "audio_loudness_report",
     "audio_compare_reference", "plugin_search", "plugin_find_param", "plugin_params",
     "plugin_get_param", "plugin_set_param", "plugin_set_param_value",
 }

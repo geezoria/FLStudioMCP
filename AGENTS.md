@@ -30,6 +30,7 @@ pytest                                   # offline, ~10 s, no FL needed
 python -m py_compile fl_bridge/device_FLStudioMCP.py
 python scripts/gen_tools_doc.py          # regenerate docs/TOOLS.md after any tool change (CI checks it)
 python -m fl_studio_mcp doctor           # diagnose a live install
+python -m fl_studio_mcp doctor --fix     # repair the FL scripts and Windows MIDI setup
 python scripts/live_check.py --write     # every tool against a running FL (scratch project; edits are restored)
 python -m fl_studio_mcp install --command python --no-clients   # push the working-tree bridge into FL
 ```
@@ -147,6 +148,12 @@ and run `live_check.py --write` too: the stubs can't tell you what FL really doe
 - `meta.introspect` (via `fl_call_raw`) dumps every callable and docstring the
   running FL exposes. Use it as ground truth when the stubs and reality
   disagree.
+
+- **macOS wake and repeat.** CoreMIDI and doctor share destination selection in `midi_wake.py`. Keep Core Foundation ownership and pointer-sized packet API types explicit. macOS piano-roll triggering uses System Events and the frontmost FL window. Preserve the manual queue when permission or focus prevents the trigger.
+- **Piano-roll meter.** `score.tsden` counts sixteenths per beat in FL 26.1.7. Convert bars to ticks inside the pyscript so generators and notes use the same meter. Use native note clones to preserve FL fields and mutate filtered notes in place.
+- **Step and EQ readbacks.** The global step getter is `getCurrentStepParam`; the setter is `setStepParameterByIndex`. Mode-1 track EQ getters report dB and Hz within the same callback. Details and verified call signatures are in `docs/FL_API_2026.md`.
+- **Saved FLP inspection.** `flp_parser.py` runs offline in the server. Preserve event boundaries for unknown events and keep saved clip placements in project ticks. Verify layout changes against bundled FL projects and a fresh scratch save.
+- **Codex setup.** Preserve unrelated TOML when installing or removing `[mcp_servers.flmcp]`. Install loopMIDI itself only when `--install-loopmidi` is requested.
 
 ## Conventions
 

@@ -12,6 +12,7 @@ Everything here is best effort and returns empty results on other platforms.
 from __future__ import annotations
 
 import logging
+import subprocess
 import sys
 import time
 
@@ -258,15 +259,36 @@ def _find_piano_roll(user32, mains) -> int | None:
     return None
 
 
+def _mac_piano_roll_script() -> dict:
+    # Cmd+Opt+Y repeats the last piano-roll script; completion is confirmed by its state file.
+    script = """
+tell application "System Events"
+    set fl to first application process whose bundle identifier is "com.image-line.flstudio"
+    if not frontmost of fl then error "FL Studio is not frontmost"
+    tell fl to keystroke "y" using {command down, option down}
+end tell
+"""
+    try:
+        result = subprocess.run(["/usr/bin/osascript", "-e", script], capture_output=True,
+                                text=True, timeout=2)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {"ok": False, "reason": str(exc)}
+    if result.returncode:
+        return {"ok": False, "reason": result.stderr.strip() or "FL Studio unavailable"}
+    return {"ok": True, "trigger": "hotkey"}
+
+
 def run_piano_roll_script(script: str, user_folder, wait: float = 1.5) -> dict:
     """Run a piano-roll script from the open piano roll's Tools menu.
 
     Returns {"ok": True, "steps": n} once Enter was posted on the script's menu
     item, or {"ok": False, "reason": ...}. It doesn't wait for the script to run.
     """
+    if sys.platform == "darwin":
+        return _mac_piano_roll_script()
     user32 = _user32()
     if user32 is None:
-        return {"ok": False, "reason": "only available on Windows"}
+        return {"ok": False, "reason": "automatic triggering unavailable on this platform"}
     try:
         windows = _windows(user32)
         mains = [(hwnd, pid) for hwnd, cls, _, pid in windows if cls == MAIN_FORM_CLASS]

@@ -15,8 +15,7 @@ Tools are validated against the public API stubs. Legend:
 - ❌ **not exposed** — the FL Python API does not provide this; the bridge
   returns a structured error explaining the workaround.
 
-The tool *still appears* in the MCP catalog regardless, because Claude can use
-the error response to fall back gracefully.
+Legacy placeholders for unavailable operations can be enabled with `FLMCP_TOOLSETS=all,unsupported`.
 
 ## Per-area limits
 
@@ -35,6 +34,8 @@ the error response to fall back gracefully.
 - ✅ `pattern_clone` into a chosen pattern (`dest_index`) — FL 2026.1.1+.
 
 ### Channels
+
+- Per-step graph edits and fills address the selected pattern and a global channel. Repeat accepts 0–14. Timed auditions send a note-off after up to 5000 ms on the server. MIDI and bridge latency affect the audible duration.
 - ✅ name / volume / pan / color / mute / solo / route-to-mixer / step grid.
 - ⚠️ `channel_set_pitch` — FL's `setChannelPitch` mode 2 ("semitones") is
   **broken** in the public API, and mode 0 is a factor of the bend range, not
@@ -66,6 +67,8 @@ the error response to fall back gracefully.
   multi-arrangement switching is **not** exposed in the current stubs.
 
 ### Project
+
+- `project_inspect_flp` reads a saved file offline. It reports clips and marker positions in ticks, sample and plugin paths as stored, and names when present. A save is required to include live edits. Encrypted content and unknown layouts can yield an error or warning. No FLP write operation is exposed.
 - `project_new` and `project_open` require FL's UI. Legacy placeholders are
   available with `FLMCP_TOOLSETS=all,unsupported`.
 - `project_render` exports a saved FLP through the FL executable. Close the
@@ -96,12 +99,14 @@ the error response to fall back gracefully.
 
 ### Mixer EQ
 - ✅ `mixer_get_eq`, `mixer_set_eq_band` — use the real API (`getEqGain`,
-  `setEqGain`, `getEqFrequency`, `setEqFrequency`, `getEqBandwidth`).
+  `setEqGain`, `getEqFrequency`, `setEqFrequency`, `getEqBandwidth`, `setEqBandwidth`). Hz and dB reads were checked on FL 26.1.7. Normalized inputs retain their existing handling.
 - ✅ `mixer_route`, `mixer_set_send_level` — use `setRouteTo`,
   `setRouteToLevel`, `getRouteToLevel`, `afterRoutingChanged`.
 - ✅ `mixer_select` — `setActiveTrack` (exclusive selection).
 
 ### Plugins
+
+- `plugin_fpc_pads` enumerates the loaded FPC channel’s pads. Other generators return a structured response when they expose no pads.
 - ✅ `plugin_is_valid / name / params / get_param / set_param / show_editor` —
   all map to the public API on already-loaded plugins. `setParamValue` takes
   `pickupMode` before `useGlobalIndex`. `getParamValueString` takes 5 arguments
@@ -129,13 +134,16 @@ the error response to fall back gracefully.
   touch the mouse or keyboard. A piano roll must be visible; tools given a
   `channel` open it. The result's `trigger` says `tools_menu`, or `hotkey` when
   it fell back to `Ctrl+Alt+Y`.
-- ⚠️ The menu position is computed from the `.pyscript` files in FL's and your
-  *Piano roll scripts* folders. Scripts kept in subfolders aren't counted; if
-  FL lists them in the menu, the server can pick the wrong script.
-- ⚠️ If the script doesn't answer within the wait, nothing changes and the
-  queue is emptied (`ok: false` with a `note`), so retrying is safe.
-- ⚠️ macOS: the server can't run the script. Edits stay queued until you run
-  *Tools → Scripts → ComposeWithLLM* (or `Cmd+Opt+Y` after the first run).
+- Windows menu navigation accounts for promoted single-script subfolders. An
+  ambiguous name requires selecting the intended script by hand.
+- If a trigger succeeds but the script times out, inspect the piano roll before
+  retrying. The server discards the pending queue and cannot confirm the edit.
+- macOS attempts `Cmd+Opt+Y` with frontmost FL and Accessibility permission.
+  Run *Tools → Scripts → ComposeWithLLM* once per session and again whenever
+  another script becomes the last one run. A failed trigger leaves edits queued.
+- Note and generator times follow the active score’s base meter. An individual
+  note can carry FL’s slide, portamento, color, cutoff, resonance, fine pitch,
+  release and mute flags. Per-marker meter changes are outside this conversion.
 
 ### Transport constants
 The bridge gracefully degrades if specific `midi.FPT_*` / `midi.REC_*`
@@ -146,7 +154,7 @@ error: "...not available"}` rather than raising.
 - `transport_toggle_metronome` needs `FPT_Metronome`
 - `transport_toggle_countdown_before_recording` needs `FPT_CountDown*`
 - `transport_jog` needs `FPT_Jog`
-- `transport_set_time_signature` needs `REC_MainTimeSigNum/Den`
+- `transport_set_time_signature` uses `general.setNumerator` and `general.setDenominator`, or legacy `REC_MainTimeSigNum/Den` on older versions
 - `project_save` needs `FPT_Save` (FL 20+ has this)
 
 ### Automation
