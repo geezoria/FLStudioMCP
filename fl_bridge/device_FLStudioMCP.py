@@ -45,7 +45,7 @@ except ImportError:  # pragma: no cover - exercised only outside FL Studio
 # Configuration
 # ----------------------------------------------------------------------------
 
-BRIDGE_VERSION = "0.6.0"
+BRIDGE_VERSION = "0.6.1"
 PROTOCOL = 2
 MAX_COMMAND_BYTES = 16 * 1024 * 1024
 MAX_BATCH_ACTIONS = 32

@@ -5,6 +5,10 @@ All notable changes to fLMCP are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [0.6.1] — 2026-11-29
+
+Tool schema quality, sibling disambiguation, Glama inspection readiness, and refreshed demo.
+
 ### Improved
 
 - **100% JSON Schema parameter descriptions and tool disambiguation.** Added explicit
@@ -12,6 +16,9 @@ All notable changes to fLMCP are documented here. This project adheres to
   `$defs` models and prompt arguments), cleanly dedented every tool docstring with
   `inspect.cleandoc`, and expanded action/usage/sibling guidance across all 188 default
   tools and server instructions.
+- **Registry container, docs, and demo.** Added a minimal stdio `Dockerfile` alongside
+  `glama.json` for automated MCP registry inspection, refreshed `docs/demo.gif` on FL
+  Studio 26.1.7, and documented live macOS CoreMIDI verification results in `README.md`.
 
 ## [0.6.0] — 2026-11-29
 
