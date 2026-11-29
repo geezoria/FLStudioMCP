@@ -64,10 +64,13 @@ def measure(path: str) -> dict:
         energy = []
         bands = np.zeros(len(BANDS))
         sample_peak = true_peak = total_power = 0.0
+        total_frames = 0
         tail = np.empty((0, channels))
-        for x in source.blocks(blocksize=hop*20, dtype="float64", always_2d=True):
+        blocksize = hop * 20
+        for x in source.blocks(blocksize=blocksize, dtype="float64", always_2d=True):
             if not np.isfinite(x).all():
                 raise ValueError("Audio contains non-finite samples")
+            total_frames += len(x)
             sample_peak = max(sample_peak, float(np.abs(x).max()))
             total_power += np.sum(x*x)
             weighted, k_state = signal.sosfilt(k_filter, x, axis=0, zi=k_state)
@@ -85,14 +88,19 @@ def measure(path: str) -> dict:
             joined = np.concatenate([tail, x])
             up = signal.resample_poly(joined, 4, 1, axis=0)
             left = max(0, len(tail) - 32)*4
-            right = len(up) if source.tell() == frames else len(up)-32*4
-            true_peak = max(true_peak, float(np.abs(up[left:right]).max()))
+            is_last = len(x) < blocksize or source.tell() >= frames
+            right = len(up) if is_last else len(up) - 32 * 4
+            if right > left:
+                true_peak = max(true_peak, float(np.abs(up[left:right]).max()))
             tail = joined[-64:]
             size = min(16384, len(x))
             freq, density = signal.welch(x, fs=rate, nperseg=size, axis=0, detrend=False)
             ps = density.mean(axis=1) * (rate/size) * len(x)
             for i, (_, lo, hi, _) in enumerate(BANDS):
                 bands[i] += ps[(freq >= lo) & (freq < hi)].sum()
+    if not total_frames:
+        raise ValueError("Expected nonempty mono or stereo audio at 4 kHz or above")
+    frames = total_frames
 
     def lufs(power):
         db = _db(power)

@@ -747,7 +747,15 @@ def test_eq_real_units_readback_and_normalized_compatibility(monkeypatch):
     before = dict(state)
     with pytest.raises(ValueError):
         set_band(gain_db=3, frequency=.5, freq_hz=123)
+    with pytest.raises(ValueError):
+        set_band(freq_hz=0)
+    with pytest.raises(ValueError):
+        set_band(gain_db=float("nan"))
     assert state == before
+    # Older FL without mode-1 Hz readback restores the original frequency cleanly.
+    monkeypatch.setattr(m, "getEqFrequency", lambda t, b: state["frequency"])
+    r = bridge._execute("mixer.setEQBand", {"track": 0, "band": 2, "freq_hz": 440})
+    assert r["ok"] is False and state == before
 
 
 def test_time_signature_uses_native_setters(monkeypatch):

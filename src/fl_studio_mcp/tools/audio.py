@@ -125,11 +125,29 @@ def _reese_bass(key_root_midi: int, length_bars: float,
     return notes
 
 
+def _check_loudness_deps() -> str | None:
+    """Loudness tools need numpy, scipy and soundfile (part of the `audio` extra)."""
+    import importlib.util
+
+    missing = [pkg for pkg in ("numpy", "scipy", "soundfile") if importlib.util.find_spec(pkg) is None]
+    if missing:
+        return (
+            f"missing optional audio dependencies ({', '.join(missing)}). "
+            "Install with: pip install \"flmcp-studio[audio]\""
+        )
+    return None
+
+
 def register(tools: ToolRegistrar) -> None:
     @tools.read("Measure Loudness and Stereo Image")
     def audio_loudness_report(path: str, target_lufs: float = -14.0) -> dict[str, Any]:
         """Measure mono/stereo audio: gated LUFS, LRA, true peak, crest, six bands and stereo
         correlation. Includes mixing flags relative to target_lufs. Undefined metrics are null."""
+        err = _check_loudness_deps()
+        if err:
+            return {"ok": False, "error": err}
+        if not os.path.exists(path):
+            return {"ok": False, "error": f"file not found: {path}"}
         from ..loudness import report
         return report(path, target_lufs)
 
@@ -137,6 +155,12 @@ def register(tools: ToolRegistrar) -> None:
     def audio_compare_reference(mix_path: str, reference_path: str) -> dict[str, Any]:
         """Compare two audio files. Deltas are mix minus reference, with level-matched tonal
         offsets for six bands, stereo and dynamics differences, and prioritized suggestions."""
+        err = _check_loudness_deps()
+        if err:
+            return {"ok": False, "error": err}
+        for label, target in (("mix_path", mix_path), ("reference_path", reference_path)):
+            if not os.path.exists(target):
+                return {"ok": False, "error": f"{label} not found: {target}"}
         from ..loudness import compare
         return compare(mix_path, reference_path)
 

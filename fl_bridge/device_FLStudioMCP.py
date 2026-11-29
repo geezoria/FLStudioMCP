@@ -1490,23 +1490,37 @@ def h_mixer_set_eq_band(p):
         raise ValueError("Supply only one of gain and gain_db")
     if p.get("freq_hz") is not None and p.get("frequency") is not None:
         raise ValueError("Supply only one of frequency and freq_hz")
+    for field in ("gain", "gain_db", "frequency", "freq_hz", "bandwidth"):
+        if p.get(field) is not None and not math.isfinite(float(p[field])):
+            raise ValueError("%s must be a finite number" % field)
+    if p.get("freq_hz") is not None and float(p["freq_hz"]) <= 0:
+        raise ValueError("freq_hz must be positive")
     for field, setter in (("gain", "setEqGain"), ("gain_db", "setEqGain"),
                           ("frequency", "setEqFrequency"), ("freq_hz", "setEqFrequency"),
                           ("bandwidth", "setEqBandwidth")):
         if p.get(field) is not None and not hasattr(mixer, setter):
             return _unsupported("Writing mixer EQ", "mixer." + setter)
+    if p.get("freq_hz") is not None:
+        original_freq = mixer.getEqFrequency(tr, band)
+
+        def frequency_at(value):
+            mixer.setEqFrequency(tr, band, value)
+            try:
+                return mixer.getEqFrequency(tr, band, 1)
+            except TypeError:
+                return None
+
+        found = _bisect_control(frequency_at, float(p["freq_hz"]))
+        if found is None:
+            mixer.setEqFrequency(tr, band, original_freq)
+            return _unsupported("Setting mixer EQ in Hz", "mixer.getEqFrequency(track, band, 1)")
+        mixer.setEqFrequency(tr, band, found[0])
+    elif p.get("frequency") is not None:
+        mixer.setEqFrequency(tr, band, float(p["frequency"]))
     if p.get("gain_db") is not None:
         mixer.setEqGain(tr, band, max(0., min(1., (float(p["gain_db"]) + 18.) / 36.)))
     elif p.get("gain") is not None:
         mixer.setEqGain(tr, band, float(p["gain"]))
-    if p.get("freq_hz") is not None:
-        def frequency_at(value):
-            mixer.setEqFrequency(tr, band, value)
-            return mixer.getEqFrequency(tr, band, 1)
-        value, _, _ = _bisect_control(frequency_at, float(p["freq_hz"]))
-        mixer.setEqFrequency(tr, band, value)
-    elif p.get("frequency") is not None:
-        mixer.setEqFrequency(tr, band, float(p["frequency"]))
     if p.get("bandwidth") is not None:
         mixer.setEqBandwidth(tr, band, max(0., min(1., float(p["bandwidth"]))))
     return h_mixer_get_eq({"track": tr})

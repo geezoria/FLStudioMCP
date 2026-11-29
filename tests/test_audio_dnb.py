@@ -85,3 +85,23 @@ def test_flip_groups_layers_and_clears_once_per_target(destinations, expected, m
     assert calls[-1][0] == 0
     r.tools["audio_melody_to_piano_roll"](str(path), channel=4, pattern=3)
     assert calls[-1][0] == 4
+
+
+def test_loudness_tools_report_missing_deps_and_missing_files(monkeypatch, tmp_path):
+    from fl_studio_mcp.tools import audio
+    from test_fl_windows import Registrar
+
+    r = Registrar()
+    audio.register(r)
+    monkeypatch.setattr(audio, "_check_loudness_deps", lambda: 'install flmcp-studio[audio]')
+    assert r.tools["audio_loudness_report"]("x.wav") == {"ok": False, "error": "install flmcp-studio[audio]"}
+    assert r.tools["audio_compare_reference"]("a.wav", "b.wav") == {
+        "ok": False, "error": "install flmcp-studio[audio]"}
+
+    monkeypatch.setattr(audio, "_check_loudness_deps", lambda: None)
+    missing = str(tmp_path / "missing.wav")
+    existing = tmp_path / "exists.wav"
+    existing.touch()
+    assert r.tools["audio_loudness_report"](missing)["ok"] is False
+    assert "mix_path" in r.tools["audio_compare_reference"](missing, str(existing))["error"]
+    assert "reference_path" in r.tools["audio_compare_reference"](str(existing), missing)["error"]

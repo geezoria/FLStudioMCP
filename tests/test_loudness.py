@@ -88,3 +88,13 @@ def test_decodes_compressed_formats(tmp_path, fmt):
     path = tmp_path/("signal."+fmt.lower())
     sf.write(path, np.sin(np.arange(48000)*.1)*.1, 48000, format=fmt)
     assert loudness.measure(path)["integrated_lufs"] < -10
+
+
+def test_short_trailing_block_handles_true_peak_slice(tmp_path):
+    # 2 seconds (blocksize) + 10 trailing samples at 44.1 kHz
+    rate = 44100
+    n = round(rate / 10) * 20 + 10
+    path = tmp_path / "trailing.wav"
+    sf.write(path, 0.25 * np.sin(2 * math.pi * 1000 * np.arange(n) / rate), rate, subtype="FLOAT")
+    d = loudness.measure(path)
+    assert d["true_peak_dbtp"] is not None and d["seconds"] == pytest.approx(n / rate)

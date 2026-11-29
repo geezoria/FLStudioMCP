@@ -168,6 +168,10 @@ def test_native_note_edits_follow_project_meter_and_preserve_neighbors(tmp_path,
         assert first[key] == clone[key] == value
     dispatch({"action": "edit_notes", "filters": {"matches": []}, "updates": {"color": 9}})
     assert notes[0].color == 15
+    # Rounded bar time within 1/16 quarter tolerance still matches.
+    dispatch({"action": "edit_notes", "filters": {"matches": [{"midi": 59, "time_bars": 1.503}]},
+              "updates": {"color": 7}})
+    assert notes[0].color == 7
     dispatch({"action": "edit_notes", "updates": {"color": 2}})
     assert all(n.color == 2 for n in notes)
 

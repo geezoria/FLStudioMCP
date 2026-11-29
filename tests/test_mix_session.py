@@ -114,3 +114,10 @@ def test_added_effect_is_bypassed_and_reports_manual_removal(mixer):
     out = ms.restore("Before")
     assert not out["ok"] and not mixer.track["slots"]["4"]["enabled"]
     assert [r["field"] for r in out["remaining"]] == ["slots.4.name"]
+
+
+def test_list_saved_skips_corrupt_or_unrelated_json(mixer, tmp_path):
+    saved = ms.save("Valid")
+    (tmp_path / "broken.json").write_text("{not valid json", encoding="utf-8")
+    (tmp_path / "foreign.json").write_text('{"schema": 99}', encoding="utf-8")
+    assert ms.list_saved() == {"checkpoints": [saved]}

@@ -61,7 +61,7 @@ This:
    for every command);
 3. on Windows, **with FL closed**, assigns the *fLMCP Bridge* controller to that
    MIDI input in FL's settings and enables it, so there is nothing to click;
-4. registers the `flmcp` server with **Claude Desktop, Claude Code, Cursor and
+4. registers the `flmcp` server with **Claude Desktop, Claude Code, Cursor,
    VS Code and Codex CLI** where it finds them (existing configs are backed up to
    `*.flmcp.bak`). Select one with `--client codex` or skip registration with `--no-clients`.
 
@@ -151,14 +151,14 @@ appear in clients that support MCP prompts (e.g. the `/` menu in Claude).
 
 | Group | Tools | Highlights |
 | --- | :-: | --- |
-| `meta` | 7 | ping/health, reconnect, bridge info, API introspection, raw action, toolsets |
+| `meta` | 7 | ping/health, reconnect, bridge info, API introspection, raw action, **batch**, toolsets |
 | `transport` | 16 | play / stop / record, position, tempo, time signature, metronome, count-in, loop record, overdub |
 | `patterns` | 16 | create, rename, clone, clear, color, set length, move selected patterns, double pattern data, find by name |
 | `channels` | 25 | channel rack, step fills and per-step velocity, pitch, pan, shift and repeats, routing, timed note audition |
-| `mixer` | 32 | volume / pan / mute / solo / arm, faders in dB, sends, EQ, **load effects by name**, FX slot on/off and mix, peak meters, **held peaks over playback**, **mix diagnosis**, checkpoints, gain staging, stock FX chains |
+| `mixer` | 32 | volume / pan / mute / solo / arm, faders in dB, sends, **EQ in Hz/dB**, **load effects by name**, FX slot on/off and mix, peak meters, **held peaks over playback**, **mix diagnosis**, checkpoints, gain staging, stock FX chains |
 | `plugins` | 15 | FPC pad map, search installed plugins, parameters get / set / search, **set parameters in real units** ("-6 dB", "2.5 kHz"), presets, editor windows |
 | `piano_roll` | 12 | add or filter-edit notes, native slide and portamento, chords, quantize, transpose, humanize |
-| `playlist` | 10 | tracks, markers, clip capability report |
+| `playlist` | 10 | tracks, markers |
 | `arrangement` | 5 | select playlist sections, jump to markers |
 | `automation` | 5 | record tempo, channel, mixer and plugin automation |
 | `project` | 11 | snapshot, save, undo / redo, render and offline FLP inspection |
@@ -209,10 +209,10 @@ are welcome.
 | Piano-roll notes | filtered edits, slide and portamento in project bars. Windows Tools menu and macOS repeat-script shortcut | hotkey, after one manual run | run `MCP_Apply` by hand once per session | opt-in desktop macro, or by hand |
 | Load effects | by name, through FL's own API (`ui.launchAudioEditor`) | not possible, per its README | suggests; you load them | through UI automation |
 | Patterns, playlist, arrangements | create, move or double patterns, step repeats, track/marker navigation, saved clip positions | notes and steps only (no pattern tools) | list, select, rename, length | as part of song generation |
-| Mix analysis | peak watching, EQ in Hz/dB, mix checkpoints, gain staging and reference comparison | — | Mix Doctor with more checks, gain staging, reference match, rollback of every change | `fl_mix doctor` / `fix`, BS.1770 loudness, real units |
+| Mix analysis | `mixer_diagnose`, section peak watching, EQ in Hz/dB, stock FX chains, gain staging, BS.1770 loudness, tonal balance & reference match | — | Mix Doctor, gain staging, reference match, processing intents | `fl_mix doctor` / `fix`, BS.1770 loudness, real units |
 | Automation recording | ✅ tempo, channel, mixer and plugin | — | — | — |
-| Undo | FL's undo history (list, undo, redo) | — | every change reversible, with a rollback log | undo |
-| Voice and audio | hum into the mic → MIDI, file analysis, slicing, DnB flip | — | melody, chords and drums to MIDI from audio files | transcription, loudness, spectrum |
+| Undo / rollback | FL's undo history + server-side mix checkpoints with verified diff & restore | — | every change reversible, with a rollback log | undo |
+| Voice and audio | hum into the mic → MIDI, file analysis, BS.1770 LUFS / True Peak / stereo, slicing, DnB flip | — | melody, chords and drums to MIDI from audio files | transcription, loudness, spectrum |
 | Project files and rendering | read saved arrangements and sample paths offline, save live, render through FL’s CLI | — | — | writes `.flp` projects, renders from the command line |
 | FL versions | 2024, 2025, 2026 (checked live on 26.1) | 20.7+ | 2025+ (tested on 26.1) | 2024+ (checked live on 2025) |
 | Tests | offline suite against FL's API stubs; CI on Windows, macOS and Linux with Python 3.10, 3.12 and 3.13 | — | test suite and CI | `fl-mcp selftest`, a fake FL |
@@ -222,14 +222,12 @@ closed. Clip positions and lengths are in project ticks. In an open project,
 `piano_roll_edit_notes` can change only the hi-hats in a bar range, and
 `channel_set_step_param` can set repeats on an individual step.
 
-Other projects also offer the following features.
-
 Where others go further:
 
-- [rosasynthesiz](https://github.com/rosasynthesiz/flstudio-mcp) has a reversible
-  change log, reference matching and processing intents.
-- [Rtur2003](https://github.com/Rtur2003/FL-MCP) generates `.flp` projects,
-  renders, and measures LUFS.
+- [rosasynthesiz](https://github.com/rosasynthesiz/flstudio-mcp) tracks every
+  individual edit in a per-action rollback log and offers broader processing intents.
+- [Rtur2003](https://github.com/Rtur2003/FL-MCP) generates `.flp` projects from
+  scratch and keeps a compact 14-tool schema (~4k tokens).
 - [CryptoJones](https://github.com/CryptoJones/FL-Studio-MCP-Server) edits `.flp`
   files offline.
 - [giang17](https://github.com/giang17/fl-studio-mcp) runs on Linux under Wine.

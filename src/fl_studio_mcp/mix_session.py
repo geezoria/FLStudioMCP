@@ -108,8 +108,11 @@ def _load(name):
 def list_saved():
     records = []
     for path in sorted(_directory().glob("*.json")):
-        data = _load(path.stem)
-        records.append({k: data[k] for k in ("name", "created", "track_count", "notes")})
+        try:
+            data = _load(path.stem)
+            records.append({k: data[k] for k in ("name", "created", "track_count", "notes")})
+        except (ValueError, OSError, KeyError):
+            continue
     return {"checkpoints": sorted(records, key=lambda r: r["created"], reverse=True)}
 
 

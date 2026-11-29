@@ -227,7 +227,8 @@ def ensure_loopmidi_port(port: str = DEFAULT_MIDI_PORT) -> str:
     except OSError as exc:
         return f"Could not register loopMIDI port {port!r}: {exc}"
     try:
-        subprocess.Popen([str(exe)], close_fds=True)
+        subprocess.Popen([str(exe)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, close_fds=True)
     except OSError as exc:
         return f"registered port {port!r}, but loopMIDI did not start: {exc}"
     for _ in range(20):

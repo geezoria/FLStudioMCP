@@ -196,10 +196,12 @@ def _duplicate(req):
 def _edit_notes(req):
     filters = req.get("filters") or {}
     changes = req["updates"]
-    bar = flp.score.PPQ * _quarters_per_bar()
+    ppq = flp.score.PPQ
+    bar = ppq * _quarters_per_bar()
+    tol = max(1, ppq // 16)
     matches = None
     if "matches" in filters:
-        matches = {(m["midi"], round(m["time_bars"] * bar)) for m in filters["matches"]}
+        matches = [(int(m["midi"]), round(float(m["time_bars"]) * bar)) for m in filters["matches"]]
     # Take references before altering times or pitches, which can affect note order.
     notes = [flp.score.getNote(i) for i in range(flp.score.noteCount)]
     for n in notes:
@@ -208,7 +210,8 @@ def _edit_notes(req):
                 or "color" in filters and n.color != filters["color"]
                 or "start_bars" in filters and n.time < round(filters["start_bars"] * bar)
                 or "end_bars" in filters and n.time >= round(filters["end_bars"] * bar)
-                or matches is not None and (n.number, n.time) not in matches):
+                or matches is not None and not any(
+                    n.number == midi and abs(n.time - t) <= tol for midi, t in matches)):
             continue
         _native_fields(n, changes)
         if "velocity_delta" in changes:
