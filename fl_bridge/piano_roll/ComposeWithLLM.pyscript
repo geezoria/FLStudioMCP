@@ -24,6 +24,9 @@ import random
 
 
 def _script_dir():
+    script_file = globals().get("__file__")
+    if script_file:
+        return os.path.dirname(os.path.abspath(script_file))
     return os.path.expanduser("~/Documents/Image-Line/FL Studio/Settings/Piano roll scripts")
 
 

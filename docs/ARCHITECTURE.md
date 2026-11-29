@@ -4,7 +4,7 @@
 
 | Component | Runs in | Role |
 | --- | --- | --- |
-| `flmcp` server (`src/fl_studio_mcp/`) | Your AI app, as a stdio subprocess | MCP SDK 2.x `MCPServer`: 160 tools, 7 resources, 6 prompts. Serializes FL calls, talks to the bridge through files. |
+| `flmcp` server (`src/fl_studio_mcp/`) | Your AI app, as a stdio subprocess | MCP SDK 2.x `MCPServer`: 180 default tools, 7 resources, 6 prompts. Serializes FL calls, talks to the bridge through files. |
 | Controller bridge (`fl_bridge/device_FLStudioMCP.py`) | FL Studio, as a MIDI controller script | Reads commands, runs FL API calls on FL's main thread, writes responses and a heartbeat. |
 | Piano-roll script (`fl_bridge/piano_roll/ComposeWithLLM.pyscript`) | FL Studio's piano roll | The only place `flpianoroll` (add / delete notes) is importable. |
 | CLI (`src/fl_studio_mcp/cli.py`) | Your terminal | `flmcp install / doctor / config / uninstall`. With no arguments it starts the server. |
@@ -102,7 +102,9 @@ run in an earlier session:
    menu. The menu follows the real cursor, so posted mouse coordinates don't
    pick items, but posted keys do. Up from no selection wraps to the last item,
    and the Scripts column ends with FL's and the user's `.pyscript` files in
-   name order, so *n* is the script's position from the end. Nothing takes the
+   name order, so *n* is the script's position from the end. FL 26.1.7 promotes
+   a folder containing a single direct script and shows larger categories above
+   the alphabetic list. Duplicate file stems can appear more than once. Nothing takes the
    focus, the mouse or the keyboard. If that fails, `keystroke.py` focuses FL
    and sends `Ctrl+Alt+Y` via `SendInput`.
 3. `ComposeWithLLM.pyscript` reads the request, adds / deletes / edits notes
@@ -143,3 +145,12 @@ the user runs the script.
 
 See [`FL_API_2026.md`](FL_API_2026.md) for the API changes between FL 2025 and
 2026, and [`LIMITATIONS.md`](LIMITATIONS.md) for what FL's API cannot do.
+
+
+## Server-side mixing and render
+
+`mix_session.py` stores named mixer checkpoints in the user's cache, configurable
+with `FLMCP_CHECKPOINT_DIR`. Capture batches track reads and pages plugin parameters.
+Restore reads the mixer again to verify changes. `fl_render.py` launches the FL
+executable on a saved project and publishes audio from a fresh staging directory
+after process exit. The loudness tools analyze audio files in bounded blocks.

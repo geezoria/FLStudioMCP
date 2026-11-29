@@ -1351,6 +1351,25 @@ def h_mixer_snapshot(p):
             "routing_known": can_route}
 
 
+def h_mixer_checkpoint_track(p):
+    tr = _mixer_track(p["track"])
+    state = _mx_info(tr)
+    if state["volume_db"] is not None and not math.isfinite(state["volume_db"]):
+        state["volume_db"] = None
+    fx = h_mixer_fx_slots({"track": tr})
+    state["slots_enabled"] = fx["slots_enabled"]
+    state["slots"] = {str(s["slot"]): {"name": s["name"], "enabled": s["enabled"], "mix": s["mix"]}
+                      for s in fx["slots"] if s["valid"]}
+    state["eq"] = {str(b["band"]): {key: b[key] for key in ("gain", "frequency", "bandwidth")}
+                   for b in h_mixer_get_eq({"track": tr})["bands"]} if hasattr(mixer, "getEqGain") else {}
+    state["routes"] = None
+    if hasattr(mixer, "getRouteSendActive") and tr:
+        state["routes"] = {str(dst): (mixer.getRouteToLevel(tr, dst) if hasattr(mixer, "getRouteToLevel")
+                                      else None) for dst in range(mixer.trackCount() - 1)
+                           if dst != tr and mixer.getRouteSendActive(tr, dst)}
+    return state
+
+
 def h_mixer_select(p):
     mixer.setActiveTrack(_mixer_track(p["track"]))
     return {"selected": _mixer_track(p["track"])}
@@ -1834,6 +1853,37 @@ def h_arr_select(p):
     return {"ok": False, "error": "arrangement switching is not exposed by FL's Python API."}
 
 
+def h_arr_selection_status(_):
+    start, end = arrangement.selectionStart(), arrangement.selectionEnd()
+    active = (bool(arrangement.selectionIsActive()) if hasattr(arrangement, "selectionIsActive")
+              else end > start >= 0)
+    return {"active": active, "start_tick": start, "end_tick": end,
+            "ticks_per_bar": general.getRecPPB(),
+            "can_set": hasattr(arrangement, "selectionSet") and hasattr(arrangement, "selectionClear")}
+
+
+def h_arr_set_selection(p):
+    if not hasattr(arrangement, "selectionSet"):
+        return _unsupported("Playlist selection", "arrangement.selectionSet")
+    if "start_tick" in p and "end_tick" in p:
+        start, end = int(p["start_tick"]), int(p["end_tick"])
+    else:
+        ticks = general.getRecPPB()
+        start = round((float(p["start_bar"]) - 1) * ticks)
+        end = round((float(p["end_bar"]) - 1) * ticks)
+    if start < 0 or end <= start:
+        raise ValueError("Selection needs 1 <= start_bar < end_bar")
+    arrangement.selectionSet(start, end, False, True, False)
+    return h_arr_selection_status({})
+
+
+def h_arr_clear_selection(_):
+    if not hasattr(arrangement, "selectionClear"):
+        return _unsupported("Clear playlist selection", "arrangement.selectionClear")
+    arrangement.selectionClear()
+    return h_arr_selection_status({})
+
+
 def h_arr_jump_marker(p):
     direction = int(p.get("direction", 1))
     if hasattr(arrangement, "jumpToMarker"):
@@ -2079,6 +2129,26 @@ def h_project_metadata(_):
     }
 
 
+def h_project_snapshot(_):
+    summary = h_mixer_snapshot({})
+    fed = {c["fx_track"] for c in summary["channels"]}
+    buses = {dst for t in summary["tracks"] for dst in (t["sends"] or []) if dst}
+    tracks = []
+    for track in summary["tracks"]:
+        index = track["index"]
+        if (index == 0 or index in fed or index in buses or track["slots"] or track["peak"]
+                or track["is_solo"] or track["is_muted"] or track["is_armed"]
+                or track["name"] not in ("", "Insert %d" % index)
+                or track["sends"] not in (None, [0]) or track["pan"] or track["stereo_separation"]
+                or abs(track["volume"] - 0.8) > 0.001):
+            if track["volume_db"] is not None and not math.isfinite(track["volume_db"]):
+                track["volume_db"] = None
+            tracks.append(track)
+    return {"metadata": h_project_metadata({}), "transport": h_transport_status({}),
+            "patterns": h_patterns_list({})["patterns"], "channels": summary["channels"],
+            "mixer_tracks": tracks}
+
+
 def h_project_new(p):
     return {"ok": False, "error": "project.new requires UI interaction (File > New); not exposed by the Python API."}
 
@@ -2222,9 +2292,12 @@ def h_ui_show_picker(p):
 
 
 def h_ui_open_piano_roll(p):
-    ch = int(p["channel"])
+    ch = (channels.selectedChannel(canBeNone=True, indexGlobal=True)
+          if p.get("channel") is None else int(p["channel"]))
+    if ch is None or not 0 <= ch < channels.channelCount(True):
+        raise ValueError("Select a valid global channel before opening its piano roll")
     if p.get("pattern") is not None:
-        patterns.jumpToPattern(int(p["pattern"]))
+        patterns.jumpToPattern(_check_pattern_index(int(p["pattern"])))
     channels.selectOneChannel(ch, True)
     ui.showWindow(_WIN_IDS["piano_roll"])
     try:
@@ -2474,6 +2547,7 @@ _HANDLERS = {
     "mixer.setSlotsEnabled": h_mixer_set_slots_enabled,
     "mixer.loadEffect": h_mixer_load_effect,
     "mixer.peaks": h_mixer_peaks,
+    "mixer.checkpointTrack": h_mixer_checkpoint_track,
     "mixer.snapshot": h_mixer_snapshot,
     "mixer.setVolumeDb": h_mixer_set_volume_db,
     "mixer.select": h_mixer_select,
@@ -2515,6 +2589,9 @@ _HANDLERS = {
     "arrangement.list": h_arr_list,
     "arrangement.select": h_arr_select,
     "arrangement.jumpMarker": h_arr_jump_marker,
+    "arrangement.selectionStatus": h_arr_selection_status,
+    "arrangement.setSelection": h_arr_set_selection,
+    "arrangement.clearSelection": h_arr_clear_selection,
     "arrangement.playTime": h_arr_play_time,
     # automation
     "automation.recordTempo": h_automation_record_tempo,
@@ -2523,6 +2600,7 @@ _HANDLERS = {
     "automation.recordMixerVolume": h_automation_record_mixer_volume,
     "automation.recordPluginParam": h_automation_record_plugin_param,
     # project
+    "project.snapshot": h_project_snapshot,
     "project.metadata": h_project_metadata,
     "project.new": h_project_new,
     "project.open": h_project_open,

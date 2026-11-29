@@ -66,13 +66,33 @@ the error response to fall back gracefully.
   multi-arrangement switching is **not** exposed in the current stubs.
 
 ### Project
-- ❌ `project_new`, `project_open`, `project_render` — require UI interaction.
+- `project_new` and `project_open` require FL's UI. Legacy placeholders are
+  available with `FLMCP_TOOLSETS=all,unsupported`.
+- `project_render` exports a saved FLP through the FL executable. Close the
+  interactive instance first. On Windows 26.1.7, another invocation exited
+  successfully without producing a file. FL documents output name, folder and
+  format switches. The default export follows the saved project context. A
+  pattern-mode test project with an empty playlist produced audible pattern
+  audio. Use the export dialog to force a mode or split mixer tracks.
+  [Image-Line command-line export reference](https://www.image-line.com/fl-studio-learning-content/fl-studio-online-manual/html/fformats_save_export.htm#commandline_export).
 - ✅ `project_save`, `project_save_as` — via `transport.globalTransport(FPT_Save)`.
 - ✅ `project_undo` / `project_redo` via `general.undoUp/Down`.
 - ⚠️ `project_undo_history` — returns `count / position / last / hint`
   (per-index entry names are not exposed by FL).
 - ✅ `project_metadata`, `project_version` — version returned as both int and
   `major.minor.patch` string.
+
+### Mix checkpoints and audition
+- Checkpoints store values exposed by FL. A restore verifies the resulting values
+  and reports remaining differences. An added FX can be bypassed. Removing or
+  replacing a plugin, or restoring its private internal state, requires FL.
+  Project titles can be empty. Restore into the same project.
+- Section bars are 1-based, with an exclusive end, measured in the project's
+  base time signature. With older FL versions peak watching seeks to the start.
+  Gain staging and reports describe the audio heard during the measurement.
+- Loudness analysis handles mono and stereo. A full 400 ms block is needed for
+  integrated or momentary loudness and 3 s for short-term loudness or LRA.
+  Silence and unavailable measurements return JSON null.
 
 ### Mixer EQ
 - ✅ `mixer_get_eq`, `mixer_set_eq_band` — use the real API (`getEqGain`,

@@ -197,3 +197,59 @@ def test_set_volume_db_verifies_with_a_second_read(monkeypatch):
     r = fn(track=2, db=-6.0)
     assert r["verified"] is True and r["clamped"] is False
     assert [a for a, _ in client.calls] == ["mixer.setVolumeDb", "mixer.trackInfo"]
+
+
+def test_gain_plan_targets_inserts_only_caps_master_and_respects_fader_top():
+    tracks = [{"index": i, "volume_db": 0, "is_muted": i == 3} for i in range(5)]
+    plan = {r["track"]: r for r in mix_doctor.gain_plan(tracks, {0: 1, 1: .5, 2: .01, 3: 1})}
+    assert plan[0]["after_db"] == -6
+    assert abs(plan[1]["after_db"] - (-5.9794)) < .001
+    assert 5 < plan[2]["after_db"] < 6 and plan[2]["clamped"]
+    assert set(plan) == {0, 1, 2}
+    assert mix_doctor.gain_plan(tracks, {0: .1}) == []
+
+
+def test_section_cleanup_on_failure_and_fallback(monkeypatch):
+    import pytest
+    from types import SimpleNamespace
+    for supported in (True, False):
+        calls = []
+        def call(action, **params):
+            calls.append((action, params))
+            if action == "transport.status":
+                return {"is_playing": True, "is_recording": False, "loop_mode": "pattern", "position_ticks": 72}
+            if action == "arrangement.selectionStatus":
+                return {"can_set": supported, "active": True, "start_tick": 96, "end_tick": 256, "ticks_per_bar": 384}
+            return {"active": True}
+        monkeypatch.setattr(mixer_tools, "get_client", lambda: SimpleNamespace(call=call))
+        with pytest.raises(RuntimeError):
+            with mixer_tools._section(2.5, 5) as (info, playing):
+                assert playing and info["looped"] is supported
+                raise RuntimeError("meter failed")
+        assert ("transport.setPosition", {"unit": "ticks", "position": 576}) in calls
+        assert (("arrangement.setSelection", {"start_tick": 96, "end_tick": 256}) in calls) is supported
+        assert calls[-3:] == [("transport.setLoopMode", {"mode": "pattern"}),
+                              ("transport.setPosition", {"unit": "ticks", "position": 72}),
+                              ("transport.start", {})]
+
+
+def test_gain_stage_dry_run_then_apply_remeasures_master(monkeypatch):
+    from types import SimpleNamespace
+    events = []
+    def call(action, **p):
+        events.append(action)
+        if action == "mixer.snapshot":
+            return {"tracks": [{"index": i, "volume_db": 0} for i in (0, 1)]}
+        if action == "mixer.setVolumeDb":
+            return {"track": p["track"], "expected_db": p["db"]}
+        return {"volume_db": -6 if p["track"] == 0 else -12}
+    samples = iter([{0: .5, 1: 1}, {0: .5, 1: 1}, {0: 1}, {0: .5}])
+    monkeypatch.setattr(mixer_tools, "_watch_peaks", lambda *_: (next(samples), {}, 2, True))
+    monkeypatch.setattr(mixer_tools, "get_client", lambda: SimpleNamespace(call=call))
+    monkeypatch.setattr(mixer_tools.mix_session, "save", lambda *_: events.append("save"))
+    fn = _tool("mixer_gain_stage")
+    assert fn()["dry_run"] and events == ["mixer.snapshot"]
+    actual = fn(dry_run=False)
+    assert actual["ok"] and actual["master_verified"] and actual["checkpoint"]
+    assert [x["track"] for x in actual["applied"]] == [1, 0]
+    assert events.index("save") < events.index("mixer.setVolumeDb")

@@ -25,8 +25,10 @@ def default_toolsets(monkeypatch):
 def test_build_app():
     app = build_app()
     tools = run(app.list_tools)
-    assert len(tools) == 176
+    assert len(tools) == 180
     names = {t.name for t in tools}
+    from fl_studio_mcp.tools._toolsets import UNSUPPORTED
+    assert names.isdisjoint(UNSUPPORTED)
     # Spot-check coverage across every module
     for required in [
         "fl_ping", "fl_introspect",
@@ -38,7 +40,7 @@ def test_build_app():
         "piano_roll_add_notes", "piano_roll_add_arpeggio", "piano_roll_humanize",
         "piano_roll_clear", "piano_roll_read",
         "playlist_add_marker",
-        "arrangement_select",
+        "arrangement_set_selection", "arrangement_clear_selection",
         "automation_record_tempo", "automation_record_plugin_param",
         "project_save", "project_undo", "project_render",
         "ui_show_window", "ui_hint",
@@ -59,7 +61,8 @@ def test_piano_roll_tools_accept_channel_and_pattern():
     actually exist on the registered tool schemas."""
     app = build_app()
     tools = {t.name: t for t in run(app.list_tools)}
-    for name in ("piano_roll_add_notes", "piano_roll_clear", "piano_roll_quantize"):
+    for name in ("piano_roll_add_notes", "piano_roll_clear", "piano_roll_quantize",
+                 "audio_melody_to_piano_roll", "gen_emit_dnb_groove", "song_to_dnb_flip"):
         props = tools[name].input_schema.get("properties", {})
         assert "channel" in props, f"{name} missing channel param"
         assert "pattern" in props, f"{name} missing pattern param"
@@ -74,7 +77,7 @@ def test_mcp_discovery_and_pure_tool():
             assert client.server_info.website_url == "https://github.com/geezoria/FLStudioMCP"
 
             tools = {tool.name: tool for tool in (await client.list_tools()).tools}
-            assert len(tools) == 176
+            assert len(tools) == 180
             for tool in tools.values():
                 assert tool.title and tool.title.strip()
                 assert tool.description and tool.description.strip()
@@ -122,7 +125,7 @@ def test_mcp_prompts_list_and_render():
             (r"C:\Music\Example track.wav", "audio_analyze", "song_to_dnb_flip", "piano_roll_read"),
         ),
         "mix_check": ({}, ("read-only", "mixer_diagnose", "agreement before changing")),
-        "project_overview": ({}, ("read-only", "project_metadata", "transport_status")),
+        "project_overview": ({}, ("read-only", "project_snapshot", "routing")),
     }
 
     async def exercise():
@@ -145,15 +148,20 @@ def test_mcp_prompts_list_and_render():
 @pytest.mark.parametrize(
     ("selection", "disabled", "count", "present", "absent"),
     [
-        ("lean", "", 41, {"gen_emit_bassline", "piano_roll_read", "mixer_set_volume"},
+        ("lean", "", 51, {"gen_emit_bassline", "piano_roll_read", "mixer_set_volume"},
          {"fl_call_raw", "voice_to_piano_roll", "mixer_set_eq_band", "project_save"}),
-        ("core", "", 27, {"transport_tap_tempo", "project_undo", "project_save"},
+        ("mix", "", 53, {"audio_compare_reference", "project_render", "mix_checkpoint_restore",
+                         "mixer_gain_stage", "mixer_apply_chain", "plugin_set_param_value"},
+         {"channel_all", "gen_emit_bassline", "project_new"}),
+        ("unsupported", "", 11, {"project_new", "plugin_set_preset"}, {"project_render"}),
+        ("all,unsupported", "", 189, {"project_new", "project_render"}, set()),
+        ("core", "", 28, {"transport_tap_tempo", "project_undo", "project_save"},
          {"project_render", "channel_all"}),
-        (" patterns, MIXER ", "", 41, {"pattern_list", "mixer_get_eq"},
+        (" patterns, MIXER ", "", 48, {"pattern_list", "mixer_get_eq"},
          {"fl_bridge_info", "channel_all", "transport_play"}),
-        ("core, patterns", "project_save, pattern_list", 39, {"pattern_create", "transport_play"},
+        ("core, patterns", "project_save, pattern_list", 40, {"pattern_create", "transport_play"},
          {"project_save", "pattern_list"}),
-        ("all", "fl_ping, gen_chord_notes", 174, {"channel_all"}, {"fl_ping", "gen_chord_notes"}),
+        ("all", "fl_ping, gen_chord_notes", 178, {"channel_all"}, {"fl_ping", "gen_chord_notes"}),
     ],
 )
 def test_toolset_selection(monkeypatch, selection, disabled, count, present, absent):
@@ -298,3 +306,23 @@ def test_tool_errors_reach_the_model(monkeypatch):
             assert "ValueError: give exactly one of bars, beats or steps" in result.content[0].text
 
     run(exercise)
+
+
+def test_batch_validates_all_items_before_sending_and_preserves_results(monkeypatch):
+    from types import SimpleNamespace
+    from test_fl_windows import Registrar
+    calls = []
+    def batch(items):
+        calls.append(items)
+        return [{"ok": True}, {"ok": False, "error": "bad action"}]
+    monkeypatch.setattr(meta_tools, "get_client", lambda: SimpleNamespace(call_batch=batch))
+    reg = Registrar()
+    meta_tools.register(reg, lambda: {})
+    fn = reg.tools["fl_batch"]
+    for invalid in ([], [{"action": "a"}]*33, [{"action": "good"}, {"params": []}]):
+        with pytest.raises(ValueError):
+            fn(invalid)
+    assert not calls
+    out = fn([{"action": "a"}, {"action": "b", "params": {"index": 0}}])
+    assert calls == [[("a", {}), ("b", {"index": 0})]]
+    assert not out["results"][1]["ok"]

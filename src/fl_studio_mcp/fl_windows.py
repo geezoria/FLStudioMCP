@@ -180,9 +180,9 @@ VK_UP = 0x26
 def script_steps_from_end(script: str, names) -> int | None:
     """Up presses that select `script` in the Tools menu, given every script name
     FL lists (without the .pyscript extension). None when it isn't listed."""
-    ordered = sorted({name.casefold() for name in names})
+    ordered = sorted(name.casefold() for name in names)
     key = script.casefold()
-    if key not in ordered:
+    if ordered.count(key) != 1:
         return None
     return len(ordered) - ordered.index(key)
 
@@ -194,7 +194,17 @@ def piano_roll_scripts(*folders) -> list[str]:
     names = []
     for folder in folders:
         try:
-            names += [p.stem for p in Path(folder).glob("*.pyscript") if p.is_file()]
+            root = Path(folder)
+            names.extend(p.stem for p in root.glob("*.pyscript") if p.is_file())
+            for child in root.iterdir():
+                if child.is_dir():
+                    # FL 26.1.7 promotes a single direct script. Other populated
+                    # categories precede the alphabetic list, outside our Up count.
+                    scripts = list(child.glob("*.pyscript"))
+                    if len(scripts) == 1 and scripts[0].is_file() and not any(
+                        sub.is_dir() and any(sub.rglob("*.pyscript")) for sub in child.iterdir()
+                    ):
+                        names.append(scripts[0].stem)
         except OSError:
             continue
     return names
@@ -273,7 +283,12 @@ def run_piano_roll_script(script: str, user_folder, wait: float = 1.5) -> dict:
 
         exe_dir = _process_dir(mains[0][1])
         folders = [user_folder] + ([exe_dir.joinpath(*SYSTEM_SCRIPTS)] if exe_dir else [])
-        steps = script_steps_from_end(script, piano_roll_scripts(*folders))
+        from .paths import user_data_dir
+        folders.append(user_data_dir() / "Downloads" / "Piano roll scripts")
+        names = piano_roll_scripts(*folders)
+        if sum(name.casefold() == script.casefold() for name in names) > 1:
+            return {"ok": False, "ambiguous": True, "reason": f"Multiple menu entries named {script}"}
+        steps = script_steps_from_end(script, names)
         if steps is None:
             return {"ok": False, "reason": f"{script}.pyscript is not in {folders}"}
 

@@ -5,6 +5,17 @@ All notable changes to fLMCP are documented here. This project adheres to
 
 ## [Unreleased]
 
+- Added a one-call project snapshot, ordered bridge batches, a mixing toolset and
+  expanded composing essentials. Legacy API placeholders require an explicit
+  `FLMCP_TOOLSETS=all,unsupported` selection.
+- Saved projects can render through FL's CLI while FL is closed. Added gated
+  loudness, true peak, dynamics, tonal balance, stereo and reference comparison.
+- Added mix checkpoints with verified restore, playlist section auditions,
+  dry-run gain staging and five stock FX chains.
+- Piano-roll files follow the installed script and current user data directory.
+  Menu navigation accounts for subfolders and duplicates. Audio-to-piano-roll
+  tools accept channel and pattern targets, including independent DnB layers.
+
 ## [0.5.0] — 2026-11-23
 
 Mixing by measurement: a mix diagnosis, peaks held over playback, faders in dB

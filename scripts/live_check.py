@@ -17,9 +17,12 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import sys
+import tempfile
 import time
 from typing import Any
+from unittest.mock import patch
 
 from anyio import run
 from mcp.client import Client
@@ -99,6 +102,28 @@ async def reads(c: Check) -> dict[str, dict]:
     ]:
         seen[name] = await c.expect(name, **args)
     return seen
+
+
+async def mixing_roundtrip(c: Check) -> None:
+    """Exercise section cleanup and real checkpoint rollback in the scratch project."""
+    original = await c.call("fl_call_raw", action="arrangement.selectionStatus")
+    await c.expect("mixer_peak_watch", lambda d: d["samples"] > 0, seconds=1, start_bar=1, end_bar=2)
+    after = await c.call("fl_call_raw", action="arrangement.selectionStatus")
+    c.record("playlist selection restored", after == original and "_error" not in after)
+
+    with tempfile.TemporaryDirectory(prefix="flmcp-live-") as folder, patch.dict(
+            os.environ, FLMCP_CHECKPOINT_DIR=folder):
+        saved = await c.expect("mix_checkpoint_save", name="scratch", notes="live check")
+        if saved.get("name") != "scratch":
+            return
+        before = await c.call("mixer_track_info", track=1)
+        try:
+            await c.expect("mixer_set_pan", track=1, pan=.25 if before["pan"] < .1 else 0)
+            await c.expect("mix_checkpoint_diff", lambda d: any(
+                x["track"] == 1 and x["field"] == "pan" for x in d["changes"]), name="scratch")
+            await c.expect("mix_checkpoint_restore", lambda d: bool(d["changes"]), name="scratch", dry_run=True)
+        finally:
+            await c.expect("mix_checkpoint_restore", lambda d: not d.get("remaining"), name="scratch")
 
 
 async def restored(c: Check, tool: str, change: dict, restore: dict, verify=None) -> None:
@@ -295,13 +320,18 @@ async def main(args: argparse.Namespace) -> int:
     async with Client(build_app(), mode="legacy") as client:
         c = Check(client)
         ping = await c.call("fl_ping")
-        if "_error" in ping or ping.get("ok") is False:
+        if "_error" in ping or not ping.get("midi_bridge", {}).get("online"):
             print("FL Studio isn't reachable:", ping.get("_error") or ping)
             print("Start FL with the fLMCP Bridge enabled; `python -m fl_studio_mcp doctor` explains why.")
             return 2
         started = time.monotonic()
         seen = await reads(c)
+        await c.expect("fl_batch", lambda d: len(d["results"]) == 2 and all(r["ok"] for r in d["results"]),
+                       actions=[{"action": "transport.status"}, {"action": "project.metadata"}])
+        await c.expect("mixer_apply_chain", lambda d: bool(d["plan"]), track=1, chain="vocal_clean")
+        await c.expect("mixer_gain_stage", lambda d: d["dry_run"], listen_seconds=1)
         if args.write:
+            await mixing_roundtrip(c)
             await writes(c, seen)
             channel = args.channel
             if channel is None:

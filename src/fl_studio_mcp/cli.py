@@ -133,7 +133,7 @@ def fl_instance_count() -> int:
         except Exception:
             return 0
     try:
-        out = subprocess.run(["pgrep", "-x", "FL Studio"], capture_output=True, text=True,
+        out = subprocess.run(["pgrep", "-x", "FL Studio|OsxFL"], capture_output=True, text=True,
                              timeout=10).stdout
         return len(out.split())
     except Exception:

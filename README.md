@@ -19,7 +19,7 @@ generators, voice-to-MIDI humming and audio-file analysis.
 <sub>Recorded on FL Studio 2026 with the tool calls shown below the window; nothing
 was clicked by hand.</sub>
 
-- **176 tools, 7 resources, 6 guided prompts**, with MCP tool annotations
+- **180 default tools, 7 resources, 6 guided prompts**, with MCP tool annotations
   (read-only / destructive) so clients can auto-approve safe calls.
 - **Works in FL Studio 2025 and 2026's sandboxed Python.** No sockets or threads
   inside FL — a file transport with an optional MIDI wake-up (see
@@ -146,21 +146,21 @@ appear in clients that support MCP prompts (e.g. the `/` menu in Claude).
 
 | Group | Tools | Highlights |
 | --- | :-: | --- |
-| `meta` | 6 | ping/health, reconnect, bridge info, API introspection, raw action, toolsets |
+| `meta` | 7 | ping/health, reconnect, bridge info, API introspection, raw action, toolsets |
 | `transport` | 16 | play / stop / record, position, tempo, time signature, metronome, count-in, loop record, overdub |
 | `patterns` | 14 | create, rename, clone, clear, color, set length (FL 2026), find by name |
 | `channels` | 22 | channel rack, step sequencer get/set, rack swing, routing, note trigger |
-| `mixer` | 25 | volume / pan / mute / solo / arm, faders in dB, sends, EQ, **load effects by name**, FX slot on/off and mix, peak meters, **held peaks over playback**, **mix diagnosis** |
-| `plugins` | 15 | search installed plugins, parameters get / set / search, **set parameters in real units** ("-6 dB", "2.5 kHz"), presets, editor windows |
+| `mixer` | 32 | volume / pan / mute / solo / arm, faders in dB, sends, EQ, **load effects by name**, FX slot on/off and mix, peak meters, **held peaks over playback**, **mix diagnosis**, checkpoints, gain staging, stock FX chains |
+| `plugins` | 14 | search installed plugins, parameters get / set / search, **set parameters in real units** ("-6 dB", "2.5 kHz"), presets, editor windows |
 | `piano_roll` | 11 | add / read / clear notes, chords, quantize, transpose, humanize |
-| `playlist` | 14 | tracks, markers, clip capability report |
-| `arrangement` | 5 | list / select arrangements, jump to markers |
+| `playlist` | 10 | tracks, markers, clip capability report |
+| `arrangement` | 5 | select playlist sections, jump to markers |
 | `automation` | 5 | record tempo, channel, mixer and plugin automation |
-| `project` | 11 | metadata, save, undo / redo history, render |
+| `project` | 10 | metadata, save, undo / redo history, render |
 | `ui` | 8 | show / hide / focus windows, plugin picker (FL 2026), hints |
 | `generators` | 12 | scales, chords, progressions, arpeggios, basslines, melodies, drum styles |
 | `voice` | 6 | record + transcribe humming (mono or polyphonic), GUI |
-| `audio` | 6 | analyse tempo / key / onsets / melody, slice, DnB flip |
+| `audio` | 8 | analyse tempo / key / onsets / melody, slice, DnB flip, loudness and reference comparison |
 
 Full reference: [`docs/TOOLS.md`](docs/TOOLS.md).
 
@@ -178,7 +178,7 @@ groups at startup with environment variables:
 
 | Variable | Example | Effect |
 | --- | --- | --- |
-| `FLMCP_TOOLSETS` | `lean` · `core` · `transport,mixer,piano_roll` | Presets: `all` (default, 176), `lean` (41 composing essentials), `core` (27). Groups can be combined with presets. |
+| `FLMCP_TOOLSETS` | `lean` · `core` · `transport,mixer,piano_roll` | Presets: `all` (180 supported tools), `lean` (51), `core` (28), `mix` (53). Add `unsupported` explicitly for legacy placeholders. |
 | `FLMCP_DISABLE_TOOLS` | `fl_call_raw,project_render` | Remove individual tools. |
 | `FLMCP_USER_DATA_DIR` | `D:\Image-Line` | FL's user data folder, when it isn't found automatically (registry, OneDrive Documents). |
 | `FLMCP_BRIDGE_DIR` | | The bridge folder, when it isn't under the user data folder. |
@@ -198,7 +198,7 @@ are welcome.
 
 | | **fLMCP** | [karl-andres](https://github.com/karl-andres/fl-studio-mcp) | [rosasynthesiz](https://github.com/rosasynthesiz/flstudio-mcp) | [Rtur2003](https://github.com/Rtur2003/FL-MCP) |
 | --- | --- | --- | --- | --- |
-| Tools | 176 in 15 groups, with toolset presets (`lean` 41, `core` 27) | 61 | 90 | 14 multi-action tools (about 4k tokens) |
+| Tools | 180 by default in 15 groups (`lean` 51, `core` 28, `mix` 53) | 61 | 90 | 14 multi-action tools (about 4k tokens) |
 | Install | `uvx flmcp-studio install` from PyPI, the MCP Registry, a one-click `.mcpb` for Claude Desktop | from source | from git (the PyPI package is the older v1) | from source, `fl-mcp onboard` |
 | Windows MIDI ports | one loopMIDI port, used only to wake the bridge; commands travel as files | loopMIDI | two loopMIDI ports | one loopMIDI port |
 | Piano-roll notes | the script runs by itself through window messages, with no manual step | hotkey, after one manual run | run `MCP_Apply` by hand once per session | opt-in desktop macro, or by hand |
@@ -208,7 +208,7 @@ are welcome.
 | Automation recording | ✅ tempo, channel, mixer and plugin | — | — | — |
 | Undo | FL's undo history (list, undo, redo) | — | every change reversible, with a rollback log | undo |
 | Voice and audio | hum into the mic → MIDI, file analysis, slicing, DnB flip | — | melody, chords and drums to MIDI from audio files | transcription, loudness, spectrum |
-| Project files and rendering | save; render through FL's dialog | — | — | writes `.flp` projects, renders from the command line |
+| Project files and rendering | save and render saved projects with the FL CLI | — | — | writes `.flp` projects, renders from the command line |
 | FL versions | 2024, 2025, 2026 (checked live on 26.1) | 20.7+ | 2025+ (tested on 26.1) | 2024+ (checked live on 2025) |
 | Tests | offline suite against FL's API stubs; CI on Windows, macOS and Linux with Python 3.10, 3.12 and 3.13 | — | test suite and CI | `fl-mcp selftest`, a fake FL |
 

@@ -81,8 +81,8 @@ and run `live_check.py --write` too: the stubs can't tell you what FL really doe
   title/author/genre, mixer track count, plugin mute and more. FL 2024/2025
   lack them, so gate them.
 - **Not scriptable at all:** placing or deleting playlist clips, loading
-  instruments into the channel rack, opening or creating projects, rendering
-  without UI. See
+  instruments into the channel rack, opening or creating projects through the controller. Saved projects can render
+  through the separate FL executable while interactive FL is closed. See
   `docs/LIMITATIONS.md`. Don't promise these.
 - **Effects load through `ui.launchAudioEditor`.** `launchAudioEditor(False, "",
   track, preset, "")` loads any .fst (a Plugin database entry) into the track's

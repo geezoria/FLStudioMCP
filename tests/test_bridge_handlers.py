@@ -77,6 +77,8 @@ CASES = [
     ("plugins.showEditor", {"index": 0, "show": True}),
     ("ui.focusedWindow", {}),
     ("project.metadata", {}),
+    ("project.snapshot", {}),
+    ("mixer.checkpointTrack", {"track": 1}),
     ("project.version", {}),
     ("automation.recordTempo", {"points": [{"time_bars": 0, "bpm": 120}]}),
     ("automation.recordChannelVolume", {"channel": 0, "points": [{"time_bars": 0, "value": 0.5}]}),
@@ -146,11 +148,12 @@ class FakeTransport:
 
 
 @pytest.fixture
-def fake_automation(monkeypatch):
+def fake_automation(monkeypatch, tmp_path):
     fake = FakeTransport()
     clock = {"t": 1000.0}
     applied = []
     prompt = {"open": False}
+    monkeypatch.setattr(bridge, "LOG_FILE", tmp_path / "fLMCP_log.txt")
     monkeypatch.setattr(bridge, "transport", fake)
     monkeypatch.setattr(bridge.time, "monotonic", lambda: clock["t"])
     monkeypatch.setattr(bridge, "_rec_tempo", lambda bpm: applied.append(bpm))
@@ -605,3 +608,40 @@ def test_mixer_set_volume_db_uses_the_fader_law(monkeypatch):
     r = bridge._HANDLERS["mixer.setVolumeDb"]({"track": 1, "db": float("-inf")})
     assert r["volume"] == 0.0 and r["expected_db"] is None
     assert set_to[-1] == 0.0
+
+
+def test_playlist_selection_units_and_version_gate(monkeypatch):
+    from types import SimpleNamespace
+    bounds = [-1, -1]
+    def choose(start, end, select_notes, loop, scroll):
+        assert (select_notes, loop, scroll) == (False, True, False)
+        bounds[:] = [start, end]
+    a = SimpleNamespace(selectionStart=lambda: bounds[0], selectionEnd=lambda: bounds[1],
+                        selectionIsActive=lambda: bounds[0] >= 0, selectionSet=choose,
+                        selectionClear=lambda: bounds.__setitem__(slice(None), [-1, -1]))
+    monkeypatch.setattr(bridge, "arrangement", a)
+    monkeypatch.setattr(bridge.general, "getRecPPB", lambda: 384)
+    assert bridge._execute("arrangement.setSelection", {"start_bar": 1.5, "end_bar": 3})["active"]
+    assert bounds == [192, 768]
+    with pytest.raises(ValueError):
+        bridge._execute("arrangement.setSelection", {"start_bar": 3, "end_bar": 2})
+    assert not bridge._execute("arrangement.clearSelection", {})["active"]
+    del a.selectionSet, a.selectionClear, a.selectionIsActive
+    assert not bridge._execute("arrangement.selectionStatus", {})["can_set"]
+    assert not bridge._execute("arrangement.setSelection", {})["ok"]
+    assert not bridge._execute("arrangement.clearSelection", {})["ok"]
+
+
+def test_project_snapshot_reports_active_default_named_inserts(monkeypatch):
+    def track(i):
+        return {"index": i, "name": f"Insert {i}", "volume": .8, "volume_db": 0,
+                "pan": 0, "stereo_separation": 0, "is_muted": False, "is_solo": False,
+                "is_armed": False, "peak": 0, "slots": [], "sends": [0]}
+    tracks = [track(i) for i in range(5)]
+    tracks[1]["sends"] = [2]
+    tracks[4].update(volume=0, volume_db=float("-inf"))
+    monkeypatch.setattr(bridge, "h_mixer_snapshot", lambda _: {"tracks": tracks, "channels": [{"fx_track": 1}]})
+    snapshot = bridge._execute("project.snapshot", {})
+    assert [t["index"] for t in snapshot["mixer_tracks"]] == [0, 1, 2, 4]
+    assert snapshot["mixer_tracks"][-1]["volume_db"] is None
+    assert {"transport", "patterns", "metadata", "channels"} <= snapshot.keys()

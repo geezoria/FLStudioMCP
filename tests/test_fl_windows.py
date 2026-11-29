@@ -126,8 +126,8 @@ def test_script_steps_count_from_the_end_of_the_merged_sorted_list():
     assert fl_windows.script_steps_from_end("ComposeWithLLM", names) == 5
     assert fl_windows.script_steps_from_end("Select by velocity and more", names) == 1
     assert fl_windows.script_steps_from_end("arpeggiator", names) == 6
-    # The same script in FL's and the user's folder is listed once.
-    assert fl_windows.script_steps_from_end("ComposeWithLLM", names + ["ComposeWithLLM"]) == 5
+    # FL lists duplicate names. Avoid choosing an ambiguous script.
+    assert fl_windows.script_steps_from_end("ComposeWithLLM", names + ["ComposeWithLLM"]) is None
     assert fl_windows.script_steps_from_end("Missing", names) is None
 
 
@@ -145,3 +145,16 @@ def test_run_piano_roll_script_is_a_no_op_off_windows(monkeypatch):
     monkeypatch.setattr(fl_windows, "_user32", lambda: None)
     assert fl_windows.run_piano_roll_script("ComposeWithLLM", ".") == {
         "ok": False, "reason": "only available on Windows"}
+
+
+def test_menu_promotes_only_single_direct_script_and_counts_duplicate_labels(tmp_path):
+    def add(name):
+        p = tmp_path/(name+".pyscript")
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.touch()
+    for name in ("ComposeWithLLM", "Zed", "Singleton/Zed", "Tools/A", "Tools/B", "Outer/Inner/Q"):
+        add(name)
+    names = fl_windows.piano_roll_scripts(tmp_path)
+    assert sorted(names) == ["ComposeWithLLM", "Zed", "Zed"]
+    assert fl_windows.script_steps_from_end("ComposeWithLLM", names) == 3
+    assert fl_windows.script_steps_from_end("Zed", names) is None

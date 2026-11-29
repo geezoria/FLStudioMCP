@@ -89,8 +89,7 @@ def register(mcp: MCPServer) -> None:
             2. Open a fresh piano roll (ui_open_piano_roll_for_channel on an unused
                pattern). Call piano_roll_read before editing. Call song_to_dnb_flip
                with the source as audio_path, the target BPM, style, dnb_bars=4 and
-               clear_first=false. The tool writes drums, bass and melody to a single
-               piano roll. Explain the layer layout before treating it as a mix.
+               clear_first=false. Pass drum_channel, bass_channel and melody_channel to separate the layers when desired.
             3. Use piano_roll_read to verify note count and timing. Read
                transport_status because the flip tool only uses BPM for timing
                conversion. If I want the whole project at that tempo, call
@@ -104,16 +103,17 @@ def register(mcp: MCPServer) -> None:
         return _START + dedent("""\
             Review the current mix. Start with a read-only pass.
 
-            1. Call mixer_diagnose with listen_seconds=8 (it plays the song, holds
+            1. Call mixer_diagnose with listen_seconds=8 and start_bar/end_bar for a specific section (it plays the song, holds
                each track's loudest peak and stops again). Its findings list
                clipping, headroom, routing, solo, bypass and fader problems, worst
                first, each with evidence and the tool call that fixes it.
             2. For context, use mixer_track_info and mixer_get_eq on the tracks
                involved and plugin_list_mixer_track for their effects. Ask about
-               audible issues where listening evidence is needed.
+               a rendered reference and use audio_compare_reference when both audio paths are available.
+               Preview fader changes with mixer_gain_stage in dry_run mode.
             3. Present prioritized suggestions with exact tracks and values and get
                my agreement before changing anything. Apply approved fixes one at a
-               time (mixer_set_volume_db for levels in dB, plugin_set_param_value
+               time after mix_checkpoint_save (mixer_set_volume_db for levels in dB, plugin_set_param_value
                for effect settings in their own units), then run mixer_diagnose
                again to confirm the problem is gone.
             """)
@@ -124,14 +124,8 @@ def register(mcp: MCPServer) -> None:
         return _START + dedent("""\
             Give me a read-only overview of the open FL Studio project.
 
-            1. Use project_metadata for the project snapshot, then transport_status
-               for playback position, loop mode and live BPM.
-            2. Call pattern_list, channel_all and mixer_all_tracks. Correlate
-               channel-to-insert routing and identify the selected pattern and
-               channel. Read fl://playlist for track and marker availability.
+            1. Use project_snapshot for metadata, transport, patterns, channels and active mixer tracks.
+            2. Correlate channel routing, track activity and selection. Read fl://playlist for markers.
                If tools are filtered, use the corresponding fl:// resources.
-            3. Cross-check counts and current selection where the reads overlap.
-               Report tempo, project size, active selection, key mixer routes and
-               the available playlist details. Flag unavailable fields and any
-               state that changed while reading.
+            3. Report tempo, project size, selection and routing. Flag unavailable fields.
             """)

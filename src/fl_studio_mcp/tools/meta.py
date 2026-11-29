@@ -7,7 +7,8 @@ from typing import Any
 
 from .. import __version__
 from ..bridge_client import get_client
-from ..file_bridge import is_installed as pr_installed, read_state as pr_state, PR_DIR
+from ..file_bridge import is_installed as pr_installed, read_state as pr_state
+from ..paths import piano_roll_dir
 from ._meta import ToolRegistrar
 
 
@@ -37,7 +38,7 @@ def _midi_status() -> dict:
 def _piano_roll_status() -> dict:
     return {
         "installed": pr_installed(),
-        "pyscript_dir": str(PR_DIR),
+        "pyscript_dir": str(piano_roll_dir()),
         "last_state": pr_state(),
         "hint": (
             "No setup on Windows: the tools run ComposeWithLLM from the open "
@@ -93,6 +94,21 @@ def register(tools: ToolRegistrar, describe_toolsets: Callable[[], dict[str, Any
     def fl_call_raw(action: str, params: dict | None = None) -> dict[str, Any]:
         """Escape hatch: invoke any action the MIDI bridge accepts with arbitrary params."""
         return get_client().call(action, **(params or {}))
+
+    @tools.write("Run Bridge Actions in Order", destructive=True)
+    def fl_batch(actions: list[dict[str, Any]]) -> dict[str, Any]:
+        """Run 1–32 ordered bridge actions in one tick. Each takes action and optional params.
+        Inspect every result. Earlier writes remain applied if another action fails."""
+        from ..protocol import MAX_BATCH_ACTIONS
+        if not 1 <= len(actions) <= MAX_BATCH_ACTIONS:
+            raise ValueError("Expected 1–32 actions")
+        batch = []
+        for item in actions:
+            action, params = item.get("action"), item.get("params", {})
+            if not isinstance(action, str) or not action or not isinstance(params, dict):
+                raise ValueError("Each item requires an action name and an optional params object")
+            batch.append((action, params))
+        return {"results": get_client().call_batch(batch)}
 
     @tools.read("Inspect FL Studio Scripting API")
     def fl_introspect(
