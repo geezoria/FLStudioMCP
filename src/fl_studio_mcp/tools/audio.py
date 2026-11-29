@@ -125,7 +125,45 @@ def _reese_bass(key_root_midi: int, length_bars: float,
     return notes
 
 
+def _check_loudness_deps() -> str | None:
+    """Loudness tools need numpy, scipy and soundfile (part of the `audio` extra)."""
+    import importlib.util
+
+    missing = [pkg for pkg in ("numpy", "scipy", "soundfile") if importlib.util.find_spec(pkg) is None]
+    if missing:
+        return (
+            f"missing optional audio dependencies ({', '.join(missing)}). "
+            "Install with: pip install \"flmcp-studio[audio]\""
+        )
+    return None
+
+
 def register(tools: ToolRegistrar) -> None:
+    @tools.read("Measure Loudness and Stereo Image")
+    def audio_loudness_report(path: str, target_lufs: float = -14.0) -> dict[str, Any]:
+        """Measure mono/stereo audio: gated LUFS, LRA, true peak, crest, six bands and stereo
+        correlation. Includes mixing flags relative to target_lufs. Undefined metrics are null."""
+        err = _check_loudness_deps()
+        if err:
+            return {"ok": False, "error": err}
+        if not os.path.exists(path):
+            return {"ok": False, "error": f"file not found: {path}"}
+        from ..loudness import report
+        return report(path, target_lufs)
+
+    @tools.read("Compare Mix to Reference")
+    def audio_compare_reference(mix_path: str, reference_path: str) -> dict[str, Any]:
+        """Compare two audio files. Deltas are mix minus reference, with level-matched tonal
+        offsets for six bands, stereo and dynamics differences, and prioritized suggestions."""
+        err = _check_loudness_deps()
+        if err:
+            return {"ok": False, "error": err}
+        for label, target in (("mix_path", mix_path), ("reference_path", reference_path)):
+            if not os.path.exists(target):
+                return {"ok": False, "error": f"{label} not found: {target}"}
+        from ..loudness import compare
+        return compare(mix_path, reference_path)
+
     @tools.read("Analyze Audio File")
     def audio_analyze(path: str, extract_melody: bool = False,
                       polyphonic: bool = False) -> dict[str, Any]:
@@ -174,10 +212,12 @@ def register(tools: ToolRegistrar) -> None:
                                    transpose_semitones: int = 0,
                                    min_confidence: float = 0.3,
                                    polyphonic: bool = False,
-                                   clear_first: bool = True) -> dict[str, Any]:
+                                   clear_first: bool = True,
+                                   channel: int | None = None,
+                                   pattern: int | None = None) -> dict[str, Any]:
         """Extract notes from an audio file and push them into the FL piano roll.
 
-        By default clears the open piano roll. Uses the dominant monophonic line (pyin). With
+        Channel is 0-based and pattern is 1-based. By default clears the open piano roll. Uses the dominant monophonic line (pyin). With
         `polyphonic=True`, Spotify Basic Pitch transcribes chords / all notes
         (needs the `polyphonic` extra).
 
@@ -208,9 +248,10 @@ def register(tools: ToolRegistrar) -> None:
               for n in pr]
         actions = ([{"action": "clear"}] if clear_first else []) + \
                   [{"action": "add_notes", "notes": qn}]
-        res = stage_and_run(actions, wait_sec=8.0)
+        res = stage_and_run(actions, wait_sec=8.0, channel=channel, pattern=pattern, require_target=True)
         return {"ok": res.get("ok", False),
-                "notes_written": len(pr),
+                "error": res.get("error") or res.get("note"),
+                "notes_written": len(pr) if res.get("ok") else 0,
                 "bpm_used": effective_bpm,
                 "detected_key": f"{a.key_root} {a.key_scale}",
                 "detected_bpm": round(a.tempo_bpm, 1),
@@ -224,16 +265,19 @@ def register(tools: ToolRegistrar) -> None:
     @tools.write("Write Drum & Bass Groove", destructive=True)
     def gen_emit_dnb_groove(style: Literal["amen", "think", "modern", "halftime"] = "modern",
                             repeats: int = 2,
-                            clear_first: bool = True) -> dict[str, Any]:
+                            clear_first: bool = True,
+                            channel: int | None = None,
+                            pattern: int | None = None) -> dict[str, Any]:
         """Emit a Drum & Bass drum groove to the open piano roll as MIDI
         note-numbers (36 kick, 38 snare, 42 closed-hat, 46 open-hat, 51 ride).
-        Each repeat is a two-bar loop. clear_first replaces the open piano roll.
+        Channel is 0-based and pattern is 1-based. Each repeat is a two-bar loop. clear_first replaces the open piano roll.
         """
         notes = _dnb_drum_notes(style, repeats=repeats)
         actions = ([{"action": "clear"}] if clear_first else []) + \
                   [{"action": "add_notes", "notes": notes}]
-        res = stage_and_run(actions, wait_sec=8.0)
-        return {"ok": res.get("ok"), "notes_written": len(notes),
+        res = stage_and_run(actions, wait_sec=8.0, channel=channel, pattern=pattern, require_target=True)
+        return {"ok": res.get("ok"), "error": res.get("error") or res.get("note"),
+                "notes_written": len(notes) if res.get("ok") else 0,
                 "style": style, "bars": 2 * max(1, repeats),
                 "piano_roll_state": res.get("state")}
 
@@ -245,7 +289,12 @@ def register(tools: ToolRegistrar) -> None:
                          include_melody: bool = True,
                          include_bass: bool = True,
                          polyphonic: bool = False,
-                         clear_first: bool = True) -> dict[str, Any]:
+                         clear_first: bool = True,
+                         channel: int | None = None,
+                         pattern: int | None = None,
+                         drum_channel: int | None = None,
+                         bass_channel: int | None = None,
+                         melody_channel: int | None = None) -> dict[str, Any]:
         """One-shot: take any audio file and turn it into a DnB flip in the
         FL piano roll.
 
@@ -258,9 +307,8 @@ def register(tools: ToolRegistrar) -> None:
              the `polyphonic` extra) instead of a single line.
           5. (optional) Drop in a sub-bass on the detected root.
 
-        clear_first replaces existing notes. Everything is written into the open piano roll
-        (single channel). For a proper mix, duplicate the channel in FL and
-        route by MIDI range (drums 36-51, bass < 40, melody > 55).
+        Channel indices are global and 0-based, patterns are 1-based. Layer overrides
+        take precedence over channel. Each destination is cleared at most once.
         """
         err = _check_audio_deps(polyphonic and include_melody)
         if err:
@@ -269,10 +317,18 @@ def register(tools: ToolRegistrar) -> None:
             return {"ok": False, "error": f"file not found: {audio_path}"}
         a = analyze_audio(audio_path, extract_melody=include_melody, polyphonic=polyphonic)
 
-        notes: list[dict] = []
+        targets: dict[int | None, list[dict]] = {}
+        enabled_layers = [drum_channel] + ([bass_channel] if include_bass else []) + (
+            [melody_channel] if include_melody else [])
+        if channel is None and None in enabled_layers and any(c is not None for c in enabled_layers):
+            from ..bridge_client import get_client
+            channel = get_client().call("project.metadata").get("selected_channel")
+            if channel is None or channel < 0:
+                raise ValueError("Specify a default channel when no channel is selected")
 
         # 1) DnB drums at target_bpm (piano-roll time = bars anyway)
-        notes.extend(_dnb_drum_notes(dnb_style, repeats=max(1, dnb_bars // 2)))
+        drums = drum_channel if drum_channel is not None else channel
+        targets[drums] = _dnb_drum_notes(dnb_style, repeats=max(1, dnb_bars // 2))
 
         # 2) Sub bass following the detected root
         if include_bass:
@@ -282,7 +338,8 @@ def register(tools: ToolRegistrar) -> None:
                 # Octave 1 sub-bass: MIDI 24..35 (C1..B1). root_pc is 0..11, so
                 # root_pc + 24 lands the root in the C1..B1 range.
                 root_midi = root_pc + 24
-                notes.extend(_reese_bass(root_midi, length_bars=float(dnb_bars)))
+                bass = bass_channel if bass_channel is not None else channel
+                targets.setdefault(bass, []).extend(_reese_bass(root_midi, length_bars=float(dnb_bars)))
 
         # 3) Melody on top, at target_bpm-converted timing
         if include_melody and a.notes:
@@ -290,22 +347,29 @@ def register(tools: ToolRegistrar) -> None:
             ns = snap_to_scale(ns, root=a.key_root, scale=a.key_scale) \
                 if a.key_scale in SCALE_INTERVALS else ns
             pr = notes_as_piano_roll(ns, bpm=target_bpm)
+            melody = melody_channel if melody_channel is not None else channel
             for n in pr:
                 # Only keep first `dnb_bars` bars so the melody fits the drum loop
                 if n["time_bars"] < dnb_bars:
-                    notes.append({
+                    targets.setdefault(melody, []).append({
                         "midi": n["midi"],
                         "time": n["time_bars"] * 4,
                         "duration": n["duration_bars"] * 4,
                         "velocity": n["velocity"],
                     })
 
-        actions = ([{"action": "clear"}] if clear_first else []) + \
-                  [{"action": "add_notes", "notes": notes}]
-        res = stage_and_run(actions, wait_sec=10.0)
+        destinations = []
+        for dest, notes in targets.items():
+            actions = ([{"action": "clear"}] if clear_first else []) + [{"action": "add_notes", "notes": notes}]
+            res = stage_and_run(actions, wait_sec=10.0, channel=dest, pattern=pattern, require_target=True)
+            destinations.append({"channel": dest, "ok": res.get("ok"), "notes_written": len(notes) if res.get("ok") else 0,
+                                 "error": res.get("error") or res.get("note")})
+            if not res.get("ok"):
+                break
         return {
-            "ok": res.get("ok"),
-            "notes_written": len(notes),
+            "ok": all(d["ok"] for d in destinations),
+            "destinations": destinations,
+            "notes_written": sum(d["notes_written"] for d in destinations),
             "detected_bpm": round(a.tempo_bpm, 1),
             "detected_key": f"{a.key_root} {a.key_scale}",
             "target_bpm": target_bpm,
@@ -316,8 +380,6 @@ def register(tools: ToolRegistrar) -> None:
                 "bass": include_bass,
                 "melody": include_melody and bool(a.notes),
             },
-            "hint": "Recommended: set FL project tempo to %d BPM. Duplicate "
-                    "channel and route by MIDI range: drums 36-51, bass 24-35, "
-                    "melody 40-90." % int(target_bpm),
+            "hint": f"Set FL project tempo to {target_bpm:g} BPM to audition at the requested speed.",
             "piano_roll_state": res.get("state"),
         }

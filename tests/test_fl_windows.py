@@ -126,8 +126,8 @@ def test_script_steps_count_from_the_end_of_the_merged_sorted_list():
     assert fl_windows.script_steps_from_end("ComposeWithLLM", names) == 5
     assert fl_windows.script_steps_from_end("Select by velocity and more", names) == 1
     assert fl_windows.script_steps_from_end("arpeggiator", names) == 6
-    # The same script in FL's and the user's folder is listed once.
-    assert fl_windows.script_steps_from_end("ComposeWithLLM", names + ["ComposeWithLLM"]) == 5
+    # FL lists duplicate names. Avoid choosing an ambiguous script.
+    assert fl_windows.script_steps_from_end("ComposeWithLLM", names + ["ComposeWithLLM"]) is None
     assert fl_windows.script_steps_from_end("Missing", names) is None
 
 
@@ -141,7 +141,59 @@ def test_piano_roll_scripts_lists_pyscripts_of_existing_folders(tmp_path):
     assert sorted(found) == ["One", "Two"]
 
 
-def test_run_piano_roll_script_is_a_no_op_off_windows(monkeypatch):
+def test_run_piano_roll_script_is_a_no_op_on_linux(monkeypatch):
+    monkeypatch.setattr(fl_windows.sys, "platform", "linux")
     monkeypatch.setattr(fl_windows, "_user32", lambda: None)
     assert fl_windows.run_piano_roll_script("ComposeWithLLM", ".") == {
-        "ok": False, "reason": "only available on Windows"}
+        "ok": False, "reason": "automatic triggering unavailable on this platform"}
+
+
+def test_menu_promotes_only_single_direct_script_and_counts_duplicate_labels(tmp_path):
+    def add(name):
+        p = tmp_path/(name+".pyscript")
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.touch()
+    for name in ("ComposeWithLLM", "Zed", "Singleton/Zed", "Tools/A", "Tools/B", "Outer/Inner/Q"):
+        add(name)
+    names = fl_windows.piano_roll_scripts(tmp_path)
+    assert sorted(names) == ["ComposeWithLLM", "Zed", "Zed"]
+    assert fl_windows.script_steps_from_end("ComposeWithLLM", names) == 3
+    assert fl_windows.script_steps_from_end("Zed", names) is None
+
+def test_mac_piano_roll_trigger(monkeypatch):
+    from subprocess import CompletedProcess, TimeoutExpired
+    monkeypatch.setattr(fl_windows.sys, "platform", "darwin")
+    def run(args, **kw):
+        assert args[:2] == ["/usr/bin/osascript", "-e"] and kw["timeout"] == 2
+        assert "frontmost" in args[2] and "command down, option down" in args[2]
+        return CompletedProcess(args, 0, "", "")
+    monkeypatch.setattr(fl_windows.subprocess, "run", run)
+    assert fl_windows.run_piano_roll_script("ComposeWithLLM", ".") == {"ok": True, "trigger": "hotkey"}
+    for reason in ("Accessibility denied", "FL Studio is not frontmost", "process not found"):
+        monkeypatch.setattr(fl_windows.subprocess, "run", lambda *a, **kw: CompletedProcess(a, 1, "", reason))
+        assert fl_windows.run_piano_roll_script("ComposeWithLLM", ".") == {"ok": False, "reason": reason}
+    def timeout(*a, **kw):
+        raise TimeoutExpired("osascript", 2)
+    monkeypatch.setattr(fl_windows.subprocess, "run", timeout)
+    assert not fl_windows.run_piano_roll_script("ComposeWithLLM", ".")["ok"]
+
+
+def test_audition_duration_sends_note_off_on_server(monkeypatch):
+    import time
+    from fl_studio_mcp.tools import channels
+
+    registrar = Registrar()
+    channels.register(registrar)
+    client = FakeClient({"triggered": True})
+    sleeps = []
+    monkeypatch.setattr(channels, "get_client", lambda: client)
+    monkeypatch.setattr(time, "sleep", sleeps.append)
+    play = registrar.tools["channel_trigger_note"]
+    assert play(3, 42, duration_ms=8000)["duration_ms"] == 5000
+    assert play(3, 42, duration_ms=20)["note_off_sent"]
+    play(3, 42, duration_ms=0)
+    play(3, 42, velocity=0, duration_ms=5000)
+    assert sleeps == [5, .02]
+    assert [p["velocity"] for a, p in client.calls] == [100, 0, 100, 0, 100, 0]
+    assert all(a == "channels.triggerNote" and (p["index"], p["note"]) == (3, 42)
+               for a, p in client.calls)

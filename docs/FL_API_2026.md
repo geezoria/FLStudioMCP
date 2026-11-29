@@ -39,7 +39,7 @@ the exact argument list is a best guess — verify with `meta.introspect`).
 | getProjectTitle / getProjectAuthor / getProjectGenre | general | `() -> str` | 38 | 2025.1 |
 | setCurrentTempo | mixer | `(tempo: float, asInt=0)` | 38 | WhatsNew: 25.2.4 (float tempo) |
 | setRecPPQ / setNumerator / setDenominator | general | `(int)` | 38 | WhatsNew: 25.2.4 |
-| movePattern | patterns | `(direction=1)` | 39 | 25.2.2; acts on selected patterns |
+| movePattern | patterns | `(direction=1)` | 39 | 25.2.2. Moves the selection one slot. On 26.1.7 +1 moved pattern 2 to 3 and −1 restored it. |
 | setPatternLength | patterns | `(index, length_steps)` | 39 | 26.1 (fixed in b4). **Verified on 26.1.7: the unit is steps (16 = one 4/4 bar)**, matching `getPatternLength`, whose stub docs wrongly say beats |
 | incrementPatternLength | patterns | `(index, offset)` | 39 | 26.1; presumably steps like `setPatternLength` (unverified) |
 | rerollLoopStarterLoop | channels | `(index, useGlobalIndex=True)` | 39 | -1 = all loops |
@@ -48,11 +48,11 @@ the exact argument list is a best guess — verify with `meta.introspect`).
 | getSwing / setSwing | channels | `() -> float` / `(value)` | 42 | 26.1; the manual calls them getShuffle/setShuffle, the binary exports getSwing/setSwing. Verified: Channel rack global swing, no index, clamped to 0..1 |
 | clonePattern | patterns | `(index=-1, destIndex=-1)` | 43 | `destIndex` added in 26.1.1. Verified: the copy goes to the next free pattern (or `destIndex`) and becomes the selected pattern |
 | clearPattern | patterns | `(index=-1)` | 44 | 26.1.3. An earlier check saw it open a modal Confirm dialog that blocks the script (and FL's UI thread) until the user answers. On 26.1.7 it cleared notes and steps at once, with no dialog |
-| duplicatePatternData | patterns | `(index)` | 45 | 26.1.4 |
+| duplicatePatternData | patterns | `(index)` | 45 | 26.1.4. Repeats content inside the pattern. A 16-step pattern became 32 steps on 26.1.7. |
 | getPluginMuteState / setPluginMuteState | mixer | `(index, plugIndex)` / `(index, plugIndex, value)` | – | 2025.2; new `REC_Plug_Mute`. Arity verified; value semantics not yet (empty slots report 1, and setting 0 sticks) |
 | releaseCC | device | ? | – | 2025.2; lets automation control a CC again |
 | flrMidiNote / flrMidiCC | device | ? | – | 2025.2; FL Studio Remote |
-| fillEachNSteps | channels | `(index, interval, …)` | – | 2025.2 |
+| fillEachNSteps | channels | `(index, interval, useGlobalIndex=True)` | – | 2025.2. Interval 4 filled steps 0, 4, 8 and 12 in a 16-step pattern. |
 | rerollLoopStarterSteps / rerollLoopStarterSample | channels | `(index…)` | – | -1 = all |
 | setLoopStarterRootNote | patterns | ? | – | |
 | selectionSet / selectionClear / selectionIsActive | arrangement | `selectionSet(selStart, …, selectNotes, updateSongLoop, scroll)` | – | 2025.1 |
@@ -65,14 +65,26 @@ the exact argument list is a best guess — verify with `meta.introspect`).
   `HW_Dirty_GraphEditor = 524288` (API 44)
 * `widPluginPicker = 8`
 * `PAD_Count / PAD_Semitone / PAD_Color / PAD_Empty / PAD_Muted` = 0..4 — used
-  with `plugins.getPadInfo(index, slotIndex, PAD_*, padIndex)` (FPC)
+  with `plugins.getPadInfo(index, -1, option, padIndex, True)` for a global FPC channel. A bundled kit returned 32 pads, with pad 0 at semitone 37. Samplers and other generators can reject the query or return zero pads.
 * already in 2025 but missing from the stubs: `EETool_*`, `SBN_*`,
   `SS_Stop / SS_StartStep / SS_Start`, `pRepeat = 8`, `widPlugin = 5`
 
 ## Behaviour changes worth knowing
 
 * The mixer API was reworked for the dynamic mixer (24.2.99).
-* `getStepParam` gained note repeat via `pRepeat`.
+* The step graph on 26.1.7 exposes `channels.getCurrentStepParam(index, step, param, True)`
+  and `channels.setStepParameterByIndex(index, pattern, step, param, value, True)`.
+  `pPitch`, `pVelocity`, `pRelease`, `pFinePitch`, `pPan`, `pModX`, `pModY`,
+  `pShift` and `pRepeat` are numbered 0 through 8. Repeat 7 and velocity 75
+  round-tripped. The separate `getStepParam` accepts at most five arguments.
+* The track EQ’s mode-1 gain and frequency getters report dB and Hz during
+  the same callback as a write. Normalized gain 0, 0.5 and 1 correspond to
+  −18, 0 and +18 dB. Frequency is nonlinear. A request for −2.5 dB, 880 Hz and
+  bandwidth 0.62 read back as −2.5 dB, 879.97 Hz and 0.619995.
+* The piano-roll score’s `tsden` counts sixteenths per beat. Multiply
+  `tsnum * tsden / 4` for quarters per bar. In 7/8, 6/8 and 3/4 a note at bar 1
+  landed at 3.5, 3 and 3 quarters. Live round-trips covered slide, portamento,
+  color, filter cutoff/resonance, fine pitch, release and mute.
 * DisplayRect durations are capped at 2 s (26.1.5).
 * Several crash fixes for scripts calling FL functions "at the wrong time"
   (26.1.3, 26.1.7) — the bridge only ever calls FL from FL's own callbacks.
@@ -91,5 +103,5 @@ the exact argument list is a best guess — verify with `meta.introspect`).
 
 ## Still not scriptable
 
-Listing or placing playlist clips, multiple arrangements, marker editing
+Live clip enumeration and placement, switching between arrangements, marker editing
 beyond jump/add, mixer routing sends beyond what `mixer.setRouteTo` offers.

@@ -12,6 +12,7 @@ Everything here is best effort and returns empty results on other platforms.
 from __future__ import annotations
 
 import logging
+import subprocess
 import sys
 import time
 
@@ -180,9 +181,9 @@ VK_UP = 0x26
 def script_steps_from_end(script: str, names) -> int | None:
     """Up presses that select `script` in the Tools menu, given every script name
     FL lists (without the .pyscript extension). None when it isn't listed."""
-    ordered = sorted({name.casefold() for name in names})
+    ordered = sorted(name.casefold() for name in names)
     key = script.casefold()
-    if key not in ordered:
+    if ordered.count(key) != 1:
         return None
     return len(ordered) - ordered.index(key)
 
@@ -194,7 +195,17 @@ def piano_roll_scripts(*folders) -> list[str]:
     names = []
     for folder in folders:
         try:
-            names += [p.stem for p in Path(folder).glob("*.pyscript") if p.is_file()]
+            root = Path(folder)
+            names.extend(p.stem for p in root.glob("*.pyscript") if p.is_file())
+            for child in root.iterdir():
+                if child.is_dir():
+                    # FL 26.1.7 promotes a single direct script. Other populated
+                    # categories precede the alphabetic list, outside our Up count.
+                    scripts = list(child.glob("*.pyscript"))
+                    if len(scripts) == 1 and scripts[0].is_file() and not any(
+                        sub.is_dir() and any(sub.rglob("*.pyscript")) for sub in child.iterdir()
+                    ):
+                        names.append(scripts[0].stem)
         except OSError:
             continue
     return names
@@ -248,15 +259,36 @@ def _find_piano_roll(user32, mains) -> int | None:
     return None
 
 
+def _mac_piano_roll_script() -> dict:
+    # Cmd+Opt+Y repeats the last piano-roll script; completion is confirmed by its state file.
+    script = """
+tell application "System Events"
+    set fl to first application process whose bundle identifier is "com.image-line.flstudio"
+    if not frontmost of fl then error "FL Studio is not frontmost"
+    tell fl to keystroke "y" using {command down, option down}
+end tell
+"""
+    try:
+        result = subprocess.run(["/usr/bin/osascript", "-e", script], capture_output=True,
+                                text=True, timeout=2)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {"ok": False, "reason": str(exc)}
+    if result.returncode:
+        return {"ok": False, "reason": result.stderr.strip() or "FL Studio unavailable"}
+    return {"ok": True, "trigger": "hotkey"}
+
+
 def run_piano_roll_script(script: str, user_folder, wait: float = 1.5) -> dict:
     """Run a piano-roll script from the open piano roll's Tools menu.
 
     Returns {"ok": True, "steps": n} once Enter was posted on the script's menu
     item, or {"ok": False, "reason": ...}. It doesn't wait for the script to run.
     """
+    if sys.platform == "darwin":
+        return _mac_piano_roll_script()
     user32 = _user32()
     if user32 is None:
-        return {"ok": False, "reason": "only available on Windows"}
+        return {"ok": False, "reason": "automatic triggering unavailable on this platform"}
     try:
         windows = _windows(user32)
         mains = [(hwnd, pid) for hwnd, cls, _, pid in windows if cls == MAIN_FORM_CLASS]
@@ -273,7 +305,12 @@ def run_piano_roll_script(script: str, user_folder, wait: float = 1.5) -> dict:
 
         exe_dir = _process_dir(mains[0][1])
         folders = [user_folder] + ([exe_dir.joinpath(*SYSTEM_SCRIPTS)] if exe_dir else [])
-        steps = script_steps_from_end(script, piano_roll_scripts(*folders))
+        from .paths import user_data_dir
+        folders.append(user_data_dir() / "Downloads" / "Piano roll scripts")
+        names = piano_roll_scripts(*folders)
+        if sum(name.casefold() == script.casefold() for name in names) > 1:
+            return {"ok": False, "ambiguous": True, "reason": f"Multiple menu entries named {script}"}
+        steps = script_steps_from_end(script, names)
         if steps is None:
             return {"ok": False, "reason": f"{script}.pyscript is not in {folders}"}
 

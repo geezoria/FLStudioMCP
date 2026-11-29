@@ -26,15 +26,15 @@ def _emit_notes_to_piano_roll(notes_bars: list[dict], clear_first: bool = True,
     actions: list[dict] = []
     if clear_first:
         actions.append({"action": "clear"})
-    qn = []
+    notes = []
     for n in notes_bars:
-        qn.append({
+        notes.append({
             "midi": int(n["midi"]),
-            "time": float(n.get("time", n.get("time_bars", 0))) * 4,
-            "duration": float(n.get("duration", n.get("duration_bars", 1.0))) * 4,
+            "time_bars": float(n.get("time", n.get("time_bars", 0))),
+            "duration_bars": float(n.get("duration", n.get("duration_bars", 1.0))),
             "velocity": float(n.get("velocity", 0.8)),
         })
-    actions.append({"action": "add_notes", "notes": qn})
+    actions.append({"action": "add_notes", "notes": notes})
     return stage_and_run(actions, channel=channel, pattern=pattern)
 
 # ---------- music theory primitives ------------------------------------------

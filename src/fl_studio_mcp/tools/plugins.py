@@ -115,3 +115,8 @@ def register(tools: ToolRegistrar) -> None:
     def plugin_list_mixer_track(track: int) -> dict[str, Any]:
         """List all loaded plugins in every FX slot of a mixer track."""
         return get_client().call("plugins.listMixerTrack", track=track)
+
+    @tools.read("Read FPC Drum Pads")
+    def plugin_fpc_pads(index: int) -> dict[str, Any]:
+        """Read the pad count, MIDI notes, colors, empty and muted flags for a global FPC channel (0-based)."""
+        return get_client().call("plugins.fpcPads", index=index)

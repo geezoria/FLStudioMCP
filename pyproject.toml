@@ -1,7 +1,7 @@
 [project]
 name = "flmcp-studio"
-version = "0.5.0"
-description = "The most complete MCP server for FL Studio 2024–2026: let Claude and other AI assistants compose, arrange and mix in FL Studio — 160+ tools, piano-roll writing, voice-to-MIDI and audio analysis."
+version = "0.6.0"
+description = "Control FL Studio from MCP clients: compose piano-roll parts, mix with checkpoints, render saved projects, and analyze loudness, stereo image and tonal balance."
 requires-python = ">=3.10"
 readme = "README.md"
 license = { text = "MIT" }
@@ -62,6 +62,8 @@ polyphonic = [
 ]
 dev = [
     "pytest>=7.0",
+    "scipy>=1.9",
+    "soundfile>=0.12",
     "numpy>=1.23",
     "ruff>=0.6",
     # Offline FL Studio API stubs — let the test suite import the FL-side bridge

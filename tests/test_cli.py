@@ -106,6 +106,8 @@ def test_doctor_accepts_wake_only_bridge_with_stale_heartbeat(tmp_path, monkeypa
         {"ts": time.time() - 600, "idle_calls": 0, "fl_version": "26.1.7", "api_version": 45}))
     monkeypatch.setattr(bridge_client, "BridgeClient",
                         lambda **kw: _FakeBridge({"bridge_version": __version__}))
+    monkeypatch.setenv("FLMCP_USER_DATA_DIR", str(tmp_path / "user"))
+    cli.install_fl_files()
     assert cli.main(["doctor"]) == 0
     out = capsys.readouterr().out
     assert "answered in" in out and "MIDI wakes only" in out and "All good." in out
@@ -169,3 +171,115 @@ def test_doctor_flags_bridge_input_without_script_type(tmp_path, monkeypatch, ca
     cli.main(["doctor"])
     out = capsys.readouterr().out
     assert "controller type is not a script (Type=0)" in out
+
+def test_codex_install_remove_preserves_other_tables_and_first_backup(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli.Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("FLMCP_USER_DATA_DIR", str(tmp_path / "fl"))
+    cli.paths.settings_dir().mkdir(parents=True)
+    client = next(c for c in cli.known_clients() if c.key == "codex")
+    client.path.parent.mkdir()
+    other = b'# user config\r\nmodel = """abc\r\n[mcp_servers.flmcp]\r\n"""\r\n[features]\r\nfoo = true\r\n'
+    client.path.write_bytes(other)
+    assert cli.main(["install", "--no-midi", "--client", "codex", "--command", "python"]) == 0
+    assert client.path.read_bytes().startswith(other)
+    assert client.path.with_name("config.toml.flmcp.bak").read_bytes() == other
+    cli.write_client_config(client, "uvx", ["flmcp-studio"])
+    assert 'command = "uvx"' in client.path.read_text()
+    cli.remove_client_config(client)
+    assert client.path.read_bytes() == other
+    client.path.write_bytes(b"[broken")
+    assert "skipped" in cli.write_client_config(client, "uvx", [])
+    assert client.path.read_bytes() == b"[broken"
+
+
+def test_default_install_registers_existing_codex_home(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli.Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("FLMCP_USER_DATA_DIR", str(tmp_path / "fl"))
+    cli.paths.settings_dir().mkdir(parents=True)
+    (tmp_path / ".codex").mkdir()
+    monkeypatch.setattr(cli, "known_clients", lambda: [cli.Client("codex", "Codex", tmp_path / ".codex/config.toml", "")])
+    monkeypatch.setattr(cli, "register_claude_code", lambda *a: "skipped")
+    cli.main(["install", "--no-midi"])
+    assert "[mcp_servers.flmcp]" in (tmp_path / ".codex/config.toml").read_text()
+
+
+def test_mac_doctor_and_script_repair(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("FLMCP_USER_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(cli.sys, "platform", "darwin")
+    monkeypatch.setattr(cli, "midi_output_names", lambda: ["Keyboard"])
+    monkeypatch.setattr(cli, "fl_instance_count", lambda: 0)
+    cli.main(["doctor", "--fix"])
+    out = capsys.readouterr().out
+    assert "IAC Driver" in out and "is not running" in out
+    piano = cli.paths.piano_roll_dir() / cli.PIANO_ROLL_SCRIPT
+    piano.write_text("old")
+    monkeypatch.setattr(cli, "midi_output_names", lambda: ["IAC Bus 1"])
+    monkeypatch.setattr(cli, "fl_instance_count", lambda: 2)
+    cli.main(["doctor", "--fix"])
+    out = capsys.readouterr().out
+    assert "wake port available: IAC Bus 1" in out and "2 FL Studio instances" in out
+    assert piano.read_bytes() == (cli.bundled_bridge_dir() / "piano_roll" / piano.name).read_bytes()
+
+
+def test_loopmidi_winget_opt_in_and_error_fallback(tmp_path, monkeypatch, capsys):
+    from subprocess import CompletedProcess
+    monkeypatch.setenv("FLMCP_USER_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(cli.sys, "platform", "win32")
+    monkeypatch.setattr(cli, "loopmidi_exe", lambda: None)
+    monkeypatch.setattr(cli, "fl_midi_inputs", lambda: [])
+    monkeypatch.setattr(cli, "fl_instance_count", lambda: 1)
+    monkeypatch.setattr(cli, "midi_output_names", lambda: [])
+    monkeypatch.setattr(cli, "ensure_loopmidi_port", lambda p: "checked")
+    monkeypatch.setattr(cli, "enable_fl_controller", lambda p: pytest.fail("FL is open"))
+    monkeypatch.setattr(cli.shutil, "which", lambda name: "winget")
+    calls = []
+    def run(cmd, **kwargs):
+        calls.append(cmd)
+        return CompletedProcess(cmd, 1)
+    monkeypatch.setattr(cli.subprocess, "run", run)
+    cli.main(["doctor", "--fix"])
+    assert calls == []
+    cli.main(["doctor", "--fix", "--install-loopmidi"])
+    assert calls == [["winget", "install", "--id", "TobiasErichsen.loopMIDI", "--exact"]]
+    assert cli.LOOPMIDI_URL in capsys.readouterr().out
+    monkeypatch.setattr(cli.shutil, "which", lambda name: None)
+    assert cli.LOOPMIDI_URL in cli.install_loopmidi()
+
+
+def test_pip_free_toml_reader_loads_vendored_package(tmp_path, monkeypatch):
+    import sys
+    import zipfile
+    from fl_studio_mcp import codex_config
+
+    wheel = tmp_path / "pip-test.whl"
+    with zipfile.ZipFile(wheel, "w") as archive:
+        archive.writestr("pip/_vendor/tomli/__init__.py", "from .decoder import loads")
+        archive.writestr("pip/_vendor/tomli/decoder.py", "def loads(s): return {'example': s}")
+    monkeypatch.delitem(sys.modules, "tomli", raising=False)
+    before = list(sys.path)
+    try:
+        assert codex_config._wheel_reader(wheel)("config") == {"example": "config"}
+        assert sys.path == before
+    finally:
+        sys.modules.pop("tomli", None)
+        sys.modules.pop("tomli.decoder", None)
+
+
+def test_loopmidi_repair_waits_for_exact_destination(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    writes, starts = [], []
+    registry = SimpleNamespace(HKEY_CURRENT_USER=0, REG_DWORD=4, CreateKey=lambda *_: nullcontext(1),
+                               SetValueEx=lambda *args: writes.append(args))
+    monkeypatch.setitem(sys.modules, "winreg", registry)
+    monkeypatch.setattr(cli.sys, "platform", "win32")
+    monkeypatch.setattr(cli, "loopmidi_exe", lambda: tmp_path / "loopMIDI.exe")
+    outputs = iter([["fLMCP keyboard"], [], ["fLMCP"]])
+    monkeypatch.setattr(cli, "midi_output_names", lambda: next(outputs))
+    monkeypatch.setattr(cli.time, "sleep", lambda _: None)
+    monkeypatch.setattr(cli.subprocess, "Popen", lambda cmd, **kw: starts.append(cmd))
+    assert "is available" in cli.ensure_loopmidi_port()
+    assert len(starts) == 1 and writes == [(1, "fLMCP", 0, 4, 1)]
+    monkeypatch.setattr(cli, "midi_output_names", lambda: [])
+    assert "Restart loopMIDI" in cli.ensure_loopmidi_port()

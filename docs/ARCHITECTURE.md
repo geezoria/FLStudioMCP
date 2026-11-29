@@ -4,7 +4,7 @@
 
 | Component | Runs in | Role |
 | --- | --- | --- |
-| `flmcp` server (`src/fl_studio_mcp/`) | Your AI app, as a stdio subprocess | MCP SDK 2.x `MCPServer`: 160 tools, 7 resources, 6 prompts. Serializes FL calls, talks to the bridge through files. |
+| `flmcp` server (`src/fl_studio_mcp/`) | Your AI app, as a stdio subprocess | MCP SDK 2.x `MCPServer`: 188 default tools, 7 resources, 6 prompts. Serializes FL calls, talks to the bridge through files. |
 | Controller bridge (`fl_bridge/device_FLStudioMCP.py`) | FL Studio, as a MIDI controller script | Reads commands, runs FL API calls on FL's main thread, writes responses and a heartbeat. |
 | Piano-roll script (`fl_bridge/piano_roll/ComposeWithLLM.pyscript`) | FL Studio's piano roll | The only place `flpianoroll` (add / delete notes) is importable. |
 | CLI (`src/fl_studio_mcp/cli.py`) | Your terminal | `flmcp install / doctor / config / uninstall`. With no arguments it starts the server. |
@@ -43,7 +43,7 @@ folder (`Settings/Hardware/fLMCP Bridge/`, override with `FLMCP_BRIDGE_DIR`):
 {"id": 1763835600123456790, "ok": true, "results": [{"ok": true, "result": ...}, ...]}
 
 // mcp_heartbeat.json
-{"protocol": 2, "bridge_version": "0.4.0", "api_version": 45, "fl_version": "…",
+{"protocol": 2, "bridge_version": "0.5.0", "api_version": 45, "fl_version": "…",
  "pid": 1234, "last_id": 1763835600123456789, "idle_calls": 812, "midi_wakes": 40, "ts": 1763835601.2}
 ```
 
@@ -67,7 +67,7 @@ MCP tools/call ──► serialize_fl_calls middleware (anyio lock: one FL call 
                      1. fresh heartbeat?          no → wake probe → RPCError "bridge unavailable"
                      2. take mcp_command.lock
                      3. write mcp_command.json   (temp file + os.replace, retried on Windows sharing errors)
-                     4. MIDI wake: CC 119 / ch 16 → "fLMCP" or loopMIDI output (if present)
+                     4. MIDI wake: CC 119 / ch 16 → loopMIDI (Windows) or IAC (macOS) (if present)
                      5. poll mcp_response.json every 8 ms until id matches or timeout
                                      │
 FL Studio main thread ───────────────┼───────────────────────────────────────────
@@ -89,6 +89,14 @@ therefore treats a stale heartbeat as "probe with a wake first", not as
 "offline". Async automation recordings are driven the same way: while one
 runs, the client sends wakes every 20 ms.
 
+The server discovers Windows MIDI outputs through winmm and macOS destinations
+through CoreMIDI. Both the sender and doctor use the same selection. An explicit
+`FLMCP_MIDI_PORT` selects a destination by name. Otherwise they prefer a name
+containing `fLMCP`, followed by `loopMIDI` on Windows or `IAC` on macOS.
+CoreMIDI builds packet lists with its native functions and disposes the port,
+client and owned Core Foundation strings after use. A timed channel audition
+sends a second bridge command at velocity zero after a server-side delay.
+
 ## Piano-roll path
 
 `flpianoroll` is importable only inside piano-roll scripts, FL's API can't run
@@ -102,7 +110,9 @@ run in an earlier session:
    menu. The menu follows the real cursor, so posted mouse coordinates don't
    pick items, but posted keys do. Up from no selection wraps to the last item,
    and the Scripts column ends with FL's and the user's `.pyscript` files in
-   name order, so *n* is the script's position from the end. Nothing takes the
+   name order, so *n* is the script's position from the end. FL 26.1.7 promotes
+   a folder containing a single direct script and shows larger categories above
+   the alphabetic list. Duplicate file stems can appear more than once. Nothing takes the
    focus, the mouse or the keyboard. If that fails, `keystroke.py` focuses FL
    and sends `Ctrl+Alt+Y` via `SendInput`.
 3. `ComposeWithLLM.pyscript` reads the request, adds / deletes / edits notes
@@ -110,8 +120,41 @@ run in an earlier session:
 
 If the server triggered the script and no state came back within the wait,
 `stage_and_run` empties the queue, so stale edits can't run on a later script
-run. On non-Windows platforms step 2 is manual, and the queue is kept until
-the user runs the script.
+run. The timeout leaves the result of the first attempt unconfirmed. On macOS,
+step 2 attempts `Cmd+Opt+Y` through System Events in frontmost FL. It requires
+Accessibility permission and ComposeWithLLM as the last script. If the server
+cannot trigger it, the queue remains available for a manual Tools menu run.
+
+Piano-roll tools and generators stage note times in project bars. The pyscript
+reads the active score’s meter when it applies the request, including when the
+controller is offline. Legacy request fields in quarters retain their units.
+Filtered edits modify FL note objects directly, and duplication uses FL’s note clone.
+
+## Saved project inspection
+
+`project_inspect_flp` reads FLhd and FLdt from a local file through a pure Python
+parser. It reports serialized channels, pattern and mixer names, arrangements,
+playlist tracks, clips and markers in project ticks. It skips unknown framed
+events and reports unsupported clip layouts in `warnings`. The file size limit
+is 256 MiB. This path runs entirely in the server and never loads a plugin or
+starts FL. Unsaved edits are available only through the live bridge.
+
+FLhd stores the channel count and PPQ. Selected FLdt event numbers are listed
+below. Legacy layouts follow the [PyFLP format models](https://github.com/demberto/PyFLP).
+
+| Data | Event numbers |
+| --- | --- |
+| Version, tempo, title, author, genre | 199, 156 (milli-BPM), 194, 207, 206 |
+| Channel start, name, plugin name, sample path | 64, 192 or 203, 201, 196 |
+| Mixer target, wrapped plugin path | 22 or 104, wrapper chunk 55 within 213 |
+| Pattern number and name | 65, 193 |
+| Mixer insert name and insert record | 204, 236 |
+| Arrangement, track, clip list | 99/241, 238/239, 233 |
+| Marker position and name | 148, 205 |
+
+A fresh save from FL 26.1.7 used extended event 172, a 16-bit channel mixer
+target (104), and 88-byte playlist rows. The parser also handles 32-, 60- and
+80-byte playlist rows. A marker placed at tick 768 read back at that tick.
 
 ## Server internals
 
@@ -124,6 +167,7 @@ the user runs the script.
   `idempotentHint`, `openWorldHint`) to every tool.
 - `tools/_toolsets.py` — `FLMCP_TOOLSETS` / `FLMCP_DISABLE_TOOLS` selection;
   `fl_ping` and `fl_list_toolsets` are always registered.
+- `codex_config.py` updates the Codex MCP server table with a backup and an atomic replacement. Doctor compares installed FL scripts against the bundled bytes before repairing them.
 - `paths.py` — resolves FL's user data folder from
   `HKCU\Software\Image-Line\Shared\Paths\Shared data`, falling back to
   `~/Documents/Image-Line/FL Studio/Settings`.
@@ -143,3 +187,12 @@ the user runs the script.
 
 See [`FL_API_2026.md`](FL_API_2026.md) for the API changes between FL 2025 and
 2026, and [`LIMITATIONS.md`](LIMITATIONS.md) for what FL's API cannot do.
+
+
+## Server-side mixing and render
+
+`mix_session.py` stores named mixer checkpoints in the user's cache, configurable
+with `FLMCP_CHECKPOINT_DIR`. Capture batches track reads and pages plugin parameters.
+Restore reads the mixer again to verify changes. `fl_render.py` launches the FL
+executable on a saved project and publishes audio from a fresh staging directory
+after process exit. The loudness tools analyze audio files in bounded blocks.

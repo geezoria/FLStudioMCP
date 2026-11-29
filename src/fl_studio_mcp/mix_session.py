@@ -1,0 +1,222 @@
+"""Server-side mixer checkpoints. Storage is independent of FL's scanned folders."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+import math
+import os
+from pathlib import Path
+import re
+import tempfile
+from uuid import uuid4
+
+from .bridge_client import get_client
+
+
+def _directory():
+    root = os.environ.get("FLMCP_CHECKPOINT_DIR")
+    if root:
+        return Path(root).expanduser()
+    cache = os.environ.get("LOCALAPPDATA") or os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache"
+    return Path(cache) / "flmcp" / "checkpoints"
+
+
+def _path(name):
+    if not re.fullmatch(r"[\w-][\w .-]{0,99}", name) or name.endswith((".", " ")) or Path(name).is_reserved():
+        raise ValueError("Use a checkpoint name of 1–100 letters, digits, spaces, underscores, dots or hyphens")
+    return _directory() / (name + ".json")
+
+
+def automatic_name(prefix):
+    return f"{prefix}-{datetime.now(timezone.utc):%Y%m%dT%H%M%S}-{uuid4().hex[:8]}"
+
+
+def _actions(client, actions):
+    """Keep callback work bounded and reject partial/error responses."""
+    for offset in range(0, len(actions), 16):
+        batch = actions[offset:offset+16]
+        rows = client.call_batch(batch)
+        if len(rows) != len(batch):
+            raise ValueError("Incomplete mixer batch response")
+        for (action, _), row in zip(batch, rows):
+            result = row.get("result") or {}
+            if not row.get("ok") or result.get("ok") is False:
+                raise ValueError(f"{action}: {row.get('error') or result.get('error')}")
+            yield result
+
+
+def capture(include_plugin_params=True):
+    client = get_client()
+    metadata = client.call("project.metadata")
+    count = metadata["mixer_tracks"] - 1  # exclude FL's hidden Current track
+    tracks = {}
+    reads = [("mixer.checkpointTrack", {"track": i}) for i in range(count)]
+    for state in _actions(client, reads):
+        tracks[str(state["index"])] = state
+        if include_plugin_params:
+            for slot, fx in state["slots"].items():
+                loc = {"index": state["index"], "slot": int(slot), "location": "mixer"}
+                params = {}
+                while True:
+                    result = client.call("plugins.params", **loc, offset=len(params), limit=128)
+                    if result.get("ok") is False:
+                        raise ValueError(result.get("error", "Could not read plugin"))
+                    offset = len(params)
+                    for p in result["params"]:
+                        if "value" not in p:
+                            raise ValueError(f"Could not capture parameter {p['idx']} of {fx['name']}")
+                        params[str(p["idx"])] = {"name": p["name"], "value": p["value"]}
+                    if len(params) == result["total"]:
+                        break
+                    if len(params) <= offset or len(params) > result["total"]:
+                        raise ValueError("Plugin parameter list changed during capture")
+                fx["params"] = params
+    if set(tracks) != {str(i) for i in range(count)}:
+        raise ValueError("Mixer layout changed during capture")
+    return {"schema": 1, "project": metadata.get("title"), "tracks": tracks,
+            "include_plugin_params": include_plugin_params}
+
+
+def save(name, include_plugin_params=True, notes=""):
+    path = _path(name)
+    if path.exists():
+        raise FileExistsError(f"Checkpoint {name!r} already exists")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = capture(include_plugin_params)
+    header = {"name": name, "created": datetime.now(timezone.utc).isoformat(),
+              "track_count": len(data["tracks"]), "notes": notes}
+    data.update(header)
+    # Publish only a fully written file, without replacing an existing rollback point.
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temp:
+        temp_path = Path(temp.name)
+    try:
+        temp_path.write_text(json.dumps(data, allow_nan=False), encoding="utf8")
+        os.link(temp_path, path)
+    finally:
+        temp_path.unlink(missing_ok=True)
+    return header
+
+
+def _load(name):
+    data = json.loads(_path(name).read_text(encoding="utf8"))
+    if data.get("schema") != 1:
+        raise ValueError("Unsupported checkpoint schema")
+    return data
+
+
+def list_saved():
+    records = []
+    for path in sorted(_directory().glob("*.json")):
+        try:
+            data = _load(path.stem)
+            records.append({k: data[k] for k in ("name", "created", "track_count", "notes")})
+        except (ValueError, OSError, KeyError):
+            continue
+    return {"checkpoints": sorted(records, key=lambda r: r["created"], reverse=True)}
+
+
+_CONTROLS = {"name": ("setName", "name"), "color": ("setColor", "color"),
+             "volume": ("setVolume", "volume"), "pan": ("setPan", "pan"),
+             "stereo_separation": ("setStereoSep", "separation"), "is_muted": ("mute", "muted"),
+             "is_solo": ("solo", "solo"), "is_armed": ("arm", "armed"),
+             "slots_enabled": ("setSlotsEnabled", "enabled")}
+
+
+def _changes(before, after, *, restoring=False):
+    """Yield live field differences and an optional action to reach 'after'."""
+    changes = []
+
+    def add(track_index, field, old, new, action=None, **params):
+        if old == new or (isinstance(old, float) and isinstance(new, float)
+                          and math.isclose(old, new, abs_tol=1e-6, rel_tol=1e-6)):
+            return
+        row = {"track": int(track_index), "field": field, "before": old, "after": new}
+        changes.append((row, (action, params) if action else None))
+
+    for key in sorted(before["tracks"].keys() | after["tracks"].keys(), key=int):
+        a, b = before["tracks"].get(key), after["tracks"].get(key)
+        if a is None or b is None:
+            add(key, "track", a and a["name"], b and b["name"])
+            continue
+        track = int(key)
+        for field, (method, arg) in _CONTROLS.items():
+            value = b.get(field)
+            add(track, field, a.get(field), value, "mixer."+method if value is not None else None,
+                track=track, **{arg: value})
+        add(track, "volume_db", a.get("volume_db"), b.get("volume_db"))
+        routes_a, routes_b = a["routes"], b["routes"]
+        if routes_a is not None and routes_b is not None:
+            for dst in routes_a.keys() | routes_b.keys():
+                old = {"level": routes_a[dst]} if dst in routes_a else None
+                new = {"level": routes_b[dst]} if dst in routes_b else None
+                loc = {"src_track": track, "dst_track": int(dst)}
+                if new is not None and new["level"] is not None:
+                    add(track, f"routes.{dst}", old, new, "mixer.setSendLevel", **loc, level=new["level"])
+                else:
+                    add(track, f"routes.{dst}", old, new, "mixer.route", **loc, enabled=new is not None)
+        for band, fields in b["eq"].items():
+            for field, value in fields.items():
+                add(track, f"eq.{band}.{field}", a["eq"].get(band, {}).get(field), value,
+                    "mixer.setEQBand" if value is not None else None, track=track, band=int(band), **{field: value})
+        for slot in a["slots"].keys() | b["slots"].keys():
+            old, new = a["slots"].get(slot), b["slots"].get(slot)
+            path = f"slots.{slot}"
+            if not old or not new or old["name"] != new["name"]:
+                add(track, path+".name", old and old["name"], new and new["name"])
+                # A slot filled since the checkpoint can be bypassed. Removing its
+                # plugin still requires FL's UI and remains in the verified diff.
+                if restoring and old and not new and old["enabled"]:
+                    add(track, path+".enabled", True, False, "mixer.setSlot",
+                        track=track, slot=int(slot), enabled=False)
+                continue
+            for field in ("enabled", "mix"):
+                value = new[field]
+                add(track, path+"."+field, old[field], value, "mixer.setSlot" if value is not None else None,
+                    track=track, slot=int(slot), **{field: value})
+            if not (before["include_plugin_params"] and after["include_plugin_params"]):
+                continue
+            for idx in old["params"].keys() | new["params"].keys():
+                left, right = old["params"].get(idx), new["params"].get(idx)
+                field = path+f".params.{idx}"
+                if not left or not right or left["name"] != right["name"]:
+                    add(track, field, left, right)
+                    continue
+                add(track, field+"."+right["name"], left["value"], right["value"], "plugins.setParam",
+                    index=track, slot=int(slot), location="mixer", param=int(idx), value=right["value"])
+    return changes
+
+
+def diff(name, other=None):
+    before = _load(name)
+    after = _load(other) if other else capture(before["include_plugin_params"])
+    return {"from": name, "to": other or "live", "changes": [r for r, _ in _changes(before, after)]}
+
+
+def restore(name, dry_run=False):
+    saved = _load(name)
+    live = capture(saved["include_plugin_params"])
+    if saved["project"] and live["project"] and saved["project"] != live["project"]:
+        return {"ok": False, "error": "The current project title differs from the checkpoint"}
+    plan = _changes(live, saved, restoring=True)
+    response = {"name": name, "dry_run": dry_run, "changes": [r for r, _ in plan]}
+    if dry_run or not plan:
+        return {**response, "ok": True}
+    client = get_client()
+    # Solo changes can alter mutes on other tracks. Re-read those after soloing.
+    solos = [action for _, action in plan if action and action[0] == "mixer.solo"]
+    try:
+        if solos:
+            list(_actions(client, solos))
+            plan = _changes(capture(saved["include_plugin_params"]), saved, restoring=True)
+        actions = [action for _, action in plan if action and action[0] != "mixer.solo"]
+        # Remove obsolete sends before enabling new routes to avoid transient feedback.
+        actions.sort(key=lambda a: 0 if a[0] == "mixer.route" and not a[1]["enabled"] else 1)
+        list(_actions(client, actions))
+    except Exception as exc:
+        response["error"] = str(exc)
+    try:
+        remaining = [r for r, _ in _changes(capture(saved["include_plugin_params"]), saved, restoring=True)]
+    except Exception as exc:
+        return {**response, "ok": False, "verification_error": str(exc)}
+    return {**response, "ok": not remaining and "error" not in response, "remaining": remaining}

@@ -9,6 +9,16 @@ from ._meta import ToolRegistrar
 
 
 def register(tools: ToolRegistrar) -> None:
+    @tools.write("Select Playlist Section", idempotent=True)
+    def arrangement_set_selection(start_bar: float, end_bar: float) -> dict[str, Any]:
+        """Select playlist bars [start_bar, end_bar), 1-based, using the project time signature."""
+        return get_client().call("arrangement.setSelection", start_bar=start_bar, end_bar=end_bar)
+
+    @tools.write("Clear Playlist Selection", idempotent=True)
+    def arrangement_clear_selection() -> dict[str, Any]:
+        """Clear the playlist time selection."""
+        return get_client().call("arrangement.clearSelection")
+
     @tools.read("Current Arrangement")
     def arrangement_current() -> dict[str, Any]:
         """Return current arrangement index + name."""

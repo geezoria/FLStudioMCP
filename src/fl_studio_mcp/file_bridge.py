@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import logging
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -23,18 +24,28 @@ from .paths import piano_roll_dir
 
 log = logging.getLogger("fl_studio_mcp.file_bridge")
 
-PR_DIR = piano_roll_dir()
-REQUEST_FILE = PR_DIR / "fLMCP_request.json"
-STATE_FILE = PR_DIR / "fLMCP_state.json"
-RESPONSE_FILE = PR_DIR / "fLMCP_response.json"
+_PATH_NAMES = {"PR_DIR": "", "REQUEST_FILE": "fLMCP_request.json",
+               "STATE_FILE": "fLMCP_state.json", "RESPONSE_FILE": "fLMCP_response.json"}
 
+
+def __getattr__(name: str) -> Path:
+    """Resolve legacy module attributes against the current FL user folder."""
+    if name not in _PATH_NAMES:
+        raise AttributeError(name)
+    root = globals().get("PR_DIR") or piano_roll_dir()
+    return root / _PATH_NAMES[name]
+
+
+def _path(name: str) -> Path:
+    # Preserve explicit module attribute overrides used by older integrations.
+    return globals()[name] if name in globals() else __getattr__(name)
 
 SCRIPT_NAME = "ComposeWithLLM"
 
 
 def is_installed() -> bool:
     """True if the ComposeWithLLM pyscript is present on disk."""
-    return (PR_DIR / f"{SCRIPT_NAME}.pyscript").exists()
+    return (_path("PR_DIR") / f"{SCRIPT_NAME}.pyscript").exists()
 
 
 def _read_json(path: Path) -> Any | None:
@@ -52,21 +63,21 @@ def _write_json(path: Path, data: Any) -> None:
 
 
 def _append_request(action: dict) -> None:
-    existing = _read_json(REQUEST_FILE)
+    existing = _read_json(_path("REQUEST_FILE"))
     if not isinstance(existing, list):
         existing = []
     existing.append(action)
-    _write_json(REQUEST_FILE, existing)
+    _write_json(_path("REQUEST_FILE"), existing)
 
 
 def clear_request_queue() -> None:
-    _write_json(REQUEST_FILE, [])
+    _write_json(_path("REQUEST_FILE"), [])
 
 
 def clear_state() -> None:
     try:
-        if STATE_FILE.exists():
-            STATE_FILE.unlink()
+        if _path("STATE_FILE").exists():
+            _path("STATE_FILE").unlink()
     except Exception:
         pass
 
@@ -74,7 +85,7 @@ def clear_state() -> None:
 def wait_for_state(deadline_sec: float = 3.0) -> dict | None:
     end = time.monotonic() + deadline_sec
     while time.monotonic() < end:
-        data = _read_json(STATE_FILE)
+        data = _read_json(_path("STATE_FILE"))
         if data is not None:
             return data
         time.sleep(0.05)
@@ -82,32 +93,28 @@ def wait_for_state(deadline_sec: float = 3.0) -> dict | None:
 
 
 def open_piano_roll(channel: int | None = None, pattern: int | None = None) -> dict:
-    """Best-effort: ask the controller bridge to open the given channel's piano
-    roll, optionally switching pattern first, so subsequently-staged edits land
-    on the intended channel.
-
-    If the controller bridge is offline, this
-    is a no-op and edits target whatever piano roll is currently open in FL.
-    Requires a channel — FL needs a channel to know which piano roll to show.
-    """
-    if channel is None:
+    """Open an explicit target before staging. Pattern alone uses the selected channel."""
+    if channel is None and pattern is None:
         return {"opened": False, "reason": "no channel specified — using the currently-open piano roll"}
     try:
         from .bridge_client import get_client
-        get_client().call("ui.openPianoRoll", channel=int(channel), pattern=pattern)
-        return {"opened": True, "channel": int(channel), "pattern": pattern}
+        result = get_client().call("ui.openPianoRoll", channel=channel, pattern=pattern)
+        if not result.get("ok"):
+            return {"opened": False, "reason": result.get("error", "Could not select piano roll")}
+        return {"opened": True, "channel": result["channel"], "pattern": pattern}
     except Exception as e:
         return {"opened": False,
-                "reason": f"MIDI bridge offline ({e}); edits target the currently-open piano roll. "
-                          "Open the target channel's piano roll manually for correct routing."}
+                "reason": f"Could not select the requested piano roll ({e})."}
 
 
 def stage_and_run(actions: list[dict], wait_sec: float = 3.0,
-                  channel: int | None = None, pattern: int | None = None) -> dict:
+                  channel: int | None = None, pattern: int | None = None, *,
+                  require_target: bool = False) -> dict:
     """Queue one or more piano-roll actions, run the pyscript, wait for state.
 
     If `channel` is given and the controller bridge is online, the correct channel's
-    piano roll is opened first (best-effort) so the edits route to it.
+    piano roll is opened first. Set require_target for routed workflows that must
+    stop before queueing if the requested destination cannot be opened.
 
     When the server triggered the script but no state came back, the queue is
     emptied, so the edits can't run later by surprise (on the next script run).
@@ -121,20 +128,22 @@ def stage_and_run(actions: list[dict], wait_sec: float = 3.0,
             "error": (
                 "ComposeWithLLM.pyscript is not installed. Run the installer "
                 "or copy fl_bridge/piano_roll/ComposeWithLLM.pyscript into "
-                f"{PR_DIR}"
+                + str(_path("PR_DIR"))
             ),
         }
 
-    open_status = open_piano_roll(channel, pattern) if channel is not None else None
+    open_status = open_piano_roll(channel, pattern) if channel is not None or pattern is not None else None
+    if require_target and open_status and not open_status["opened"]:
+        return {"ok": False, "error": open_status["reason"], "staged_actions": 0}
 
     clear_state()
     for a in actions:
         _append_request(a)
 
-    run = fl_windows.run_piano_roll_script(SCRIPT_NAME, PR_DIR)
+    run = fl_windows.run_piano_roll_script(SCRIPT_NAME, _path("PR_DIR"))
     if run["ok"]:
-        trigger = "tools_menu"
-    elif send_hotkey_windows():
+        trigger = run.get("trigger", "tools_menu")
+    elif not run.get("ambiguous") and send_hotkey_windows():
         trigger = "hotkey"
     else:
         trigger = None
@@ -156,11 +165,12 @@ def stage_and_run(actions: list[dict], wait_sec: float = 3.0,
             f"run Tools > Scripts > {SCRIPT_NAME}, or press Ctrl+Alt+Y (Cmd+Opt+Y) "
             "if it was the last script run. The edits are queued until then."
         )
+        if sys.platform == "darwin":
+            result["note"] += " Allow Accessibility for the calling app to enable Cmd+Opt+Y."
     elif state is None:
         result["note"] = (
-            f"{SCRIPT_NAME} did not answer within {wait_sec:g} s, so nothing was "
-            f"changed and the queue was emptied. Menu: {run.get('reason') or 'opened'}. "
-            "Check that a piano roll is open and no dialog is showing, then retry."
+            f"No state received from {SCRIPT_NAME} within {wait_sec:g} s. The queue was emptied. "
+            f"Check the piano roll before retrying. Menu: {run.get('reason') or 'opened'}."
         )
     if open_status is not None:
         result["open_status"] = open_status
@@ -169,4 +179,4 @@ def stage_and_run(actions: list[dict], wait_sec: float = 3.0,
 
 def read_state() -> dict | None:
     """Return the most recent state file without running anything."""
-    return _read_json(STATE_FILE)
+    return _read_json(_path("STATE_FILE"))

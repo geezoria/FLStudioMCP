@@ -91,10 +91,38 @@ def register(tools: ToolRegistrar) -> None:
     def channel_trigger_note(index: int, note: int, velocity: int = 100, duration_ms: int = 0) -> dict[str, Any]:
         """Send a note-on for a 0-based global channel. Pitch and velocity use 0–127.
 
-        duration_ms is reserved for timed playback. The current bridge sends only note-on.
+        A positive duration waits up to 5000 ms on the MCP server and sends a note-off.
+        Zero sends only the requested velocity (use velocity=0 to release a held note).
         """
-        return get_client().call("channels.triggerNote",
-                                 index=index, note=note, velocity=velocity, duration_ms=duration_ms)
+        import time
+        client = get_client()
+        duration = min(5000, max(0, duration_ms))
+        result = client.call("channels.triggerNote", index=index, note=note, velocity=velocity)
+        if duration and velocity:
+            try:
+                time.sleep(duration / 1000)
+            finally:
+                client.call("channels.triggerNote", index=index, note=note, velocity=0)
+            result["duration_ms"] = duration
+            result["note_off_sent"] = True
+        return result
+
+    @tools.read("Read Step Parameters")
+    def channel_get_step_params(index: int, step: int) -> dict[str, Any]:
+        """Read graph-editor parameters for a 0-based global channel and step in the current pattern."""
+        return get_client().call("channels.getStepParams", index=index, step=step)
+
+    @tools.write("Set Step Parameter", destructive=True, idempotent=True)
+    def channel_set_step_param(index: int, step: int, param: str, value: int) -> dict[str, Any]:
+        """Set pitch, velocity, release, pan, mod_x or mod_y (0..127), fine_pitch (0..240),
+        shift (ticks up to PPQ/4) or repeat (FL repeat code 0..14) on a current-pattern step.
+        Channel and step indices start at zero."""
+        return get_client().call("channels.setStepParam", index=index, step=step, param=param, value=value)
+
+    @tools.write("Fill Sequencer Steps", destructive=True, idempotent=True)
+    def channel_fill_steps(index: int, interval: int) -> dict[str, Any]:
+        """Replace the current pattern's channel steps with a hit every N steps (1..512), starting at step 0."""
+        return get_client().call("channels.fillEachNSteps", index=index, interval=interval)
 
     @tools.read("Read Sequencer Step")
     def channel_get_grid_bit(index: int, position: int) -> dict[str, Any]:

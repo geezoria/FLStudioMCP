@@ -140,3 +140,23 @@ def diagnose(snapshot: dict[str, Any], held: dict[int, float] | None = None) -> 
     return {"findings": findings, "summary": summary, "levels": levels,
             "measured": "held peaks over playback" if held is not None
             else ("live peaks" if heard else "no levels: FL wasn't playing")}
+
+
+def gain_plan(tracks, peaks, target_insert_db=-12.0, target_master_db=-6.0):
+    """Post-fader peak matching. Never raise Master. Skip silent or muted tracks."""
+    if not all(math.isfinite(x) and x <= 0 for x in (target_insert_db, target_master_db)):
+        raise ValueError("Peak targets must be finite dBFS values at or below 0")
+    top = 20 * math.log10(math.expm1(2.9974) / math.expm1(2.9974 * 0.8))
+    plan = []
+    for track in tracks:
+        i = track["index"]
+        peak, current = peaks.get(i), track.get("volume_db")
+        if not peak or peak <= 0 or current is None or not math.isfinite(current) or track.get("is_muted"):
+            continue
+        measured = 20 * math.log10(peak)
+        delta = target_insert_db - measured if i else min(0, target_master_db - measured)
+        target = min(top, current + delta)
+        if abs(target-current) >= 0.05:
+            plan.append({"track": i, "peak_dbfs": measured, "before_db": current, "after_db": target,
+                         "adjustment_db": target-current, "clamped": target < current+delta})
+    return plan

@@ -45,3 +45,63 @@ def test_reese_bass_on_root():
     assert all(n["midi"] == 24 for n in notes)
     # 2 bars / 0.25-bar steps = 8 notes.
     assert len(notes) == 8
+
+
+@pytest.mark.parametrize("destinations,expected", [
+    ({}, [None]), ({"channel": 4}, [4]), ({"channel": 4, "drum_channel": 0}, [0, 4]),
+    ({"drum_channel": 0}, [0, 7]),
+    ({"channel": 4, "drum_channel": 0, "bass_channel": 0, "melody_channel": 2}, [0, 2]),
+])
+def test_flip_groups_layers_and_clears_once_per_target(destinations, expected, monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from fl_studio_mcp import bridge_client
+    from fl_studio_mcp.tools import audio
+    from test_fl_windows import Registrar
+    path = tmp_path/"fake.flac"
+    path.touch()
+    monkeypatch.setattr(bridge_client, "get_client", lambda: SimpleNamespace(
+        call=lambda action: {"selected_channel": 7}))
+    monkeypatch.setattr(audio, "_check_audio_deps", lambda *_: None)
+    monkeypatch.setattr(audio, "analyze_audio", lambda *a, **k: SimpleNamespace(
+        key_root="C", key_scale="major", notes=[1], tempo_bpm=100))
+    monkeypatch.setattr(audio, "drop_low_confidence", lambda notes, **k: notes)
+    monkeypatch.setattr(audio, "snap_to_scale", lambda notes, **k: notes)
+    monkeypatch.setattr(audio, "notes_as_piano_roll", lambda *a, **k: [
+        {"midi": 64, "time_bars": 0, "duration_bars": .25, "velocity": .8}])
+    calls = []
+    def stage(actions, *, channel, pattern, wait_sec, require_target):
+        assert require_target
+        assert pattern == 3 and actions[0] == {"action": "clear"} and len(actions) == 2
+        calls.append((channel, actions[1]["notes"]))
+        return {"ok": True, "state": {"count": len(calls[-1][1])}}
+    monkeypatch.setattr(audio, "stage_and_run", stage)
+    r = Registrar()
+    audio.register(r)
+    result = r.tools["song_to_dnb_flip"](str(path), pattern=3, **destinations)
+    assert result["ok"] and [c for c, _ in calls] == expected
+    assert result["notes_written"] == sum(len(notes) for _, notes in calls)
+    assert 64 in [n["midi"] for n in calls[-1][1]]
+    r.tools["gen_emit_dnb_groove"](channel=0, pattern=3)
+    assert calls[-1][0] == 0
+    r.tools["audio_melody_to_piano_roll"](str(path), channel=4, pattern=3)
+    assert calls[-1][0] == 4
+
+
+def test_loudness_tools_report_missing_deps_and_missing_files(monkeypatch, tmp_path):
+    from fl_studio_mcp.tools import audio
+    from test_fl_windows import Registrar
+
+    r = Registrar()
+    audio.register(r)
+    monkeypatch.setattr(audio, "_check_loudness_deps", lambda: 'install flmcp-studio[audio]')
+    assert r.tools["audio_loudness_report"]("x.wav") == {"ok": False, "error": "install flmcp-studio[audio]"}
+    assert r.tools["audio_compare_reference"]("a.wav", "b.wav") == {
+        "ok": False, "error": "install flmcp-studio[audio]"}
+
+    monkeypatch.setattr(audio, "_check_loudness_deps", lambda: None)
+    missing = str(tmp_path / "missing.wav")
+    existing = tmp_path / "exists.wav"
+    existing.touch()
+    assert r.tools["audio_loudness_report"](missing)["ok"] is False
+    assert "mix_path" in r.tools["audio_compare_reference"](missing, str(existing))["error"]
+    assert "reference_path" in r.tools["audio_compare_reference"](str(existing), missing)["error"]

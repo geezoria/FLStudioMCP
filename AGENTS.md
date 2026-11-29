@@ -14,7 +14,7 @@ in **three different Python environments**. Know which one you are editing:
 | `src/fl_studio_mcp/` | The user's Python ≥ 3.10, as a stdio MCP server | Normal Python. Depends on `mcp>=2.3,<3`. **Never print to stdout** — stdout is the MCP channel; log with `logging`. |
 | `fl_bridge/device_FLStudioMCP.py` | Inside FL Studio, as a MIDI controller script (Python 3.12, sandboxed) | Only the standard library plus FL modules. **No threads, sockets, subprocess or `os.remove/replace/stat/mkdir`.** Only `open()` I/O. Never block or sleep: every callback runs on FL's UI thread. Must keep working on FL 2024 (API 3x) through FL 2026 (API 45). |
 | `fl_bridge/piano_roll/ComposeWithLLM.pyscript` | FL's piano roll, when triggered | The only place `flpianoroll` exists. |
-| `mcpb/` | Claude Desktop, as a `.mcpb` bundle run by uv | Only a manifest, an icon and a 3-line `src/server.py` that starts the PyPI `flmcp` package. No code of its own. |
+| `mcpb/` | Claude Desktop, as a `.mcpb` bundle run by uv | Only a manifest, an icon, a `pyproject.toml` that pins the PyPI `flmcp-studio` package (`flmcp-studio==X.Y.Z`), and a short `src/server.py` that runs its `fl_studio_mcp.cli` `serve` command. No code of its own. |
 
 The server and the bridge talk through JSON files (protocol 2). See
 `docs/ARCHITECTURE.md` before touching `bridge_client.py`, `protocol.py`,
@@ -30,6 +30,7 @@ pytest                                   # offline, ~10 s, no FL needed
 python -m py_compile fl_bridge/device_FLStudioMCP.py
 python scripts/gen_tools_doc.py          # regenerate docs/TOOLS.md after any tool change (CI checks it)
 python -m fl_studio_mcp doctor           # diagnose a live install
+python -m fl_studio_mcp doctor --fix     # repair the FL scripts and Windows MIDI setup
 python scripts/live_check.py --write     # every tool against a running FL (scratch project; edits are restored)
 python -m fl_studio_mcp install --command python --no-clients   # push the working-tree bridge into FL
 ```
@@ -81,8 +82,8 @@ and run `live_check.py --write` too: the stubs can't tell you what FL really doe
   title/author/genre, mixer track count, plugin mute and more. FL 2024/2025
   lack them, so gate them.
 - **Not scriptable at all:** placing or deleting playlist clips, loading
-  instruments into the channel rack, opening or creating projects, rendering
-  without UI. See
+  instruments into the channel rack, opening or creating projects through the controller. Saved projects can render
+  through the separate FL executable while interactive FL is closed. See
   `docs/LIMITATIONS.md`. Don't promise these.
 - **Effects load through `ui.launchAudioEditor`.** `launchAudioEditor(False, "",
   track, preset, "")` loads any .fst (a Plugin database entry) into the track's
@@ -147,6 +148,12 @@ and run `live_check.py --write` too: the stubs can't tell you what FL really doe
 - `meta.introspect` (via `fl_call_raw`) dumps every callable and docstring the
   running FL exposes. Use it as ground truth when the stubs and reality
   disagree.
+
+- **macOS wake and repeat.** CoreMIDI and doctor share destination selection in `midi_wake.py`. Keep Core Foundation ownership and pointer-sized packet API types explicit. macOS piano-roll triggering uses System Events and the frontmost FL window. Preserve the manual queue when permission or focus prevents the trigger.
+- **Piano-roll meter.** `score.tsden` counts sixteenths per beat in FL 26.1.7. Convert bars to ticks inside the pyscript so generators and notes use the same meter. Use native note clones to preserve FL fields and mutate filtered notes in place.
+- **Step and EQ readbacks.** The global step getter is `getCurrentStepParam`; the setter is `setStepParameterByIndex`. Mode-1 track EQ getters report dB and Hz within the same callback. Details and verified call signatures are in `docs/FL_API_2026.md`.
+- **Saved FLP inspection.** `flp_parser.py` runs offline in the server. Preserve event boundaries for unknown events and keep saved clip placements in project ticks. Verify layout changes against bundled FL projects and a fresh scratch save.
+- **Codex setup.** Preserve unrelated TOML when installing or removing `[mcp_servers.flmcp]`. Install loopMIDI itself only when `--install-loopmidi` is requested.
 
 ## Conventions
 

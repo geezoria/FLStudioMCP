@@ -9,6 +9,18 @@ from ._meta import ToolRegistrar
 
 
 def register(tools: ToolRegistrar) -> None:
+    @tools.read("Inspect Saved FL Studio Project")
+    def project_inspect_flp(path: str) -> dict[str, Any]:
+        """Read a saved .flp offline. Returns PPQ, tempo, channels and paths, patterns, mixer names,
+        arrangements, numbered Playlist tracks, clips and markers. Positions and lengths are ticks."""
+        from ..flp_parser import inspect_flp
+        return inspect_flp(path)
+
+    @tools.read("Read Project Snapshot")
+    def project_snapshot() -> dict[str, Any]:
+        """Read metadata, transport, patterns, channel routing and active mixer tracks in one call."""
+        return get_client().call("project.snapshot")
+
     @tools.read("Read Project Overview")
     def project_metadata() -> dict[str, Any]:
         """Read tempo, timing resolution, track/channel/pattern counts, selection and transport state."""
@@ -55,11 +67,21 @@ def register(tools: ToolRegistrar) -> None:
         return get_client().call("project.saveUndo", name=name, flags=flags)
 
     @tools.write("Render Project Audio", destructive=True)
-    def project_render(path: str,
+    def project_render(flp_path: str | None = None,
                        format: Literal["wav", "mp3", "flac", "ogg"] = "wav",
-                       mode: Literal["song", "pattern"] = "song") -> dict[str, Any]:
-        """Request song or pattern rendering to the given path. FL currently requires its render dialog."""
-        return get_client().call("project.render", path=path, format=format, mode=mode)
+                       mode: Literal["song", "pattern"] = "song", output_path: str | None = None,
+                       split_mixer_tracks: bool = False, timeout_sec: float = 180.0,
+                       path: str | None = None) -> dict[str, Any]:
+        """Render a saved .flp using FL's CLI while FL is closed. Output defaults to a sibling
+        audio file. Legacy path is an alias for the output, or for the input if it ends in .flp.
+        Song uses FL's saved project export context. For a forced pattern-only export
+        or separate mixer stems, use FL's export dialog."""
+        from ..fl_render import render
+        if path and flp_path is None and path.lower().endswith(".flp"):
+            flp_path, path = path, None
+        if path and output_path and path != output_path:
+            raise ValueError("Specify only one output path")
+        return render(flp_path, output_path or path, format, mode, split_mixer_tracks, timeout_sec)
 
     @tools.read("Get FL Studio Version")
     def project_version() -> dict[str, Any]:

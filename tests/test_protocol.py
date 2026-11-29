@@ -227,48 +227,35 @@ def test_deinit_marks_heartbeat_stopped(controller):
 
 
 def test_partial_response_is_retried(controller, monkeypatch):
-    partial_read = threading.Event()
-    actual_read = bridge_client._read_object
-    actual_open = open
-
-    def observed_read(path):
-        data = actual_read(path)
-        if path == controller.RESPONSE_FILE and not data:
-            partial_read.set()
-        return data
-
-    class PartialWrite:
-        def __enter__(self):
-            self.file = actual_open(controller.RESPONSE_FILE, "w", encoding="utf-8")
-            return self
-
-        def __exit__(self, *_):
-            self.file.close()
-
-        def write(self, body):
-            # Re-open in separate writes to reproduce a reader seeing an
-            # incomplete response even on Windows installations with file sharing.
-            partial_read.clear()
-            self.file.write(body[:7])
-            self.file.flush()
-            assert partial_read.wait(timeout=1)
-            self.file.write(body[7:])
-
-    def open_response(path, *args, **kwargs):
-        if path == controller.RESPONSE_FILE:
-            return PartialWrite()
-        return actual_open(path, *args, **kwargs)
-
-    monkeypatch.setattr(bridge_client, "_read_object", observed_read)
-    monkeypatch.setattr(controller, "open", open_response, raising=False)
+    # Dispatch on the client's first wake *after* publishing the command. Show
+    # it a real truncated response once, then publish the complete bytes on the
+    # next poll. This tests the parser and retry loop without racing two threads.
     controller.OnInit()
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        call = executor.submit(BridgeClient().call, "test.echo", value="ú")
-        end = time.monotonic() + 1
-        while not controller.COMMAND_FILE.exists() and time.monotonic() < end:
-            time.sleep(0.005)
-        controller.OnIdle()
-        assert call.result(timeout=1) == {"value": "ú"}
+    client = BridgeClient()
+    actual_read = bridge_client._read_object
+    complete = []
+    observed = []
+
+    def dispatch():
+        if not complete:
+            controller.OnIdle()
+            body = controller.RESPONSE_FILE.read_bytes()
+            complete.append(body)
+            controller.RESPONSE_FILE.write_bytes(body[:7])
+        return True
+
+    def read(path):
+        result = actual_read(path)
+        if path == controller.RESPONSE_FILE and complete and not observed:
+            assert not result and path.read_bytes() == complete[0][:7]
+            observed.append(True)
+            path.write_bytes(complete[0])
+        return result
+
+    client._wake_sender = dispatch
+    monkeypatch.setattr(bridge_client, "_read_object", read)
+    assert client.call("test.echo", value="ú") == {"value": "ú"}
+    assert observed == [True]
 
 
 def test_permission_error_during_replace_is_retried(idle, monkeypatch):

@@ -53,13 +53,13 @@ def build_app() -> MCPServer:
             "Use fl_list_toolsets to discover enabled tools and how to enable more.\n\n"
             "Channel indices are global and zero-based. Pattern indices are one-based. "
             "Mixer track 0 is Master, inserts start at 1, and FX slots are zero-based. "
-            "Use channel_all, pattern_list and mixer_all_tracks to resolve targets by name.\n\n"
+            "Use project_snapshot (or channel_all, pattern_list and mixer_all_tracks) to resolve targets by name.\n\n"
             "Piano-roll tools edit the piano roll that is open in FL; pass channel (and "
-            "pattern) to open the right one first. If a result has ok=false, its note says "
-            "why the edit did not run and nothing was changed. Piano-roll bar units use four "
-            "quarter notes per bar. Prefer high-level generators for drum grooves, chord "
+            "pattern) to open the right one first. If a result has ok=false, inspect its note "
+            "and check the piano roll before retrying. Piano-roll bar units follow the project's "
+            "time signature. Prefer high-level generators for drum grooves, chord "
             "progressions and basslines. Read the target state back after writes. "
-            "Use project_undo when an edit needs to be reverted."
+            "Use mix_checkpoint_save before large mix edits and project_undo when an edit needs to be reverted."
         ),
         middleware=[serialize_fl_calls],
     )

@@ -1,0 +1,95 @@
+import struct
+
+import pytest
+
+from fl_studio_mcp.flp_parser import inspect_flp
+
+
+def event(key, value):
+    if key < 192:
+        return bytes([key]) + value.to_bytes(1 << (key // 64), "little")
+    n = len(value)
+    prefix = bytearray([key])
+    while n >= 128:
+        prefix.append((n & 127) | 128)
+        n >>= 7
+    return prefix + bytes([n]) + value
+
+
+def project(body, count=1):
+    return b"FLhd" + struct.pack("<IHHH", 6, 0, count, 96) + b"FLdt" + struct.pack("<I", len(body)) + body
+
+
+def string(value):
+    return (value + "\0").encode("utf-16le")
+
+
+@pytest.mark.parametrize("stride", [32, 60, 80, 88])
+def test_project_entities_and_arrangements(tmp_path, stride):
+    def clip(item, track, start):
+        return struct.pack("<IHHIH", start, 20480, item, 192, 500-track).ljust(stride, b"\0")
+    body = b"".join(event(k, v) for k, v in [
+        (199, b"26.1.7.5654\0"), (156, 127500), (194, string("東京")), (207, string("Jan")),
+        (206, string("Jazz")), (248, b"skip" * 200), (64, 0), (21, 2), (104, 160),
+        (201, string("Fruity Wrapper")), (203, string("Drums")), (196, string("%Data%/kick.wav")),
+        (213, struct.pack("<IIQ", 10, 55, 10) + b"synth.vst3"),
+        (65, 2), (193, string("Break")), (65, 2), (148, 12), (205, string("Pattern cue")),
+        (99, 0), (241, string("Main")), (238, struct.pack("<I", 2)), (239, string("Beats")),
+        (233, clip(20482, 2, 384) + clip(0, 3, 576)), (148, 0x08000180), (33, 3),
+        (34, 4), (205, string("Verse")), (99, 1), (241, string("Alt")), (233, b""),
+        (236, bytes(12)), (204, string("Bass bus")), (236, bytes(12)), (201, string("Mixer FX")),
+    ])
+    f = tmp_path / "test.flp"
+    original = project(body)
+    f.write_bytes(original)
+    d = inspect_flp(f)
+    assert d["ok"] and not d["warnings"] and f.read_bytes() == original
+    assert (d["title"], d["author"], d["genre"], d["ppq"], d["tempo"]) == ("東京", "Jan", "Jazz", 96, 127.5)
+    channel, = d["channels"]
+    assert channel == {"index": 0, "name": "Drums", "plugin": "Fruity Wrapper", "mixer_track": 160,
+                       "plugin_path": "synth.vst3", "sample_path": "%Data%/kick.wav"}
+    assert d["patterns"] == [{"index": 2, "name": "Break", "markers": [{"position_ticks": 12, "name": "Pattern cue"}]}]
+    main, alt = d["arrangements"]
+    assert main["tracks"] == [{"index": 2, "name": "Beats"}]
+    assert main["clips"] == [{"track": 2, "position_ticks": 384, "length_ticks": 192, "kind": "pattern", "pattern": 2},
+                             {"track": 3, "position_ticks": 576, "length_ticks": 192, "kind": "channel", "channel": 0}]
+    assert main["markers"] == [{"position_ticks": 384, "name": "Verse", "numerator": 3, "denominator": 4}]
+    assert alt["name"] == "Alt" and alt["clips"] == []
+    assert d["mixer_tracks"] == [{"index": 0, "name": None}, {"index": 1, "name": "Bass bus"}]
+
+
+def test_legacy_names_tempo_and_extended_storage_classes(tmp_path):
+    f = tmp_path / "old.flp"
+    body = event(199, b"9.0\0") + event(66, 95) + event(93, 250) + event(64, 1)
+    # FL 26 escape carries a storage class and a separate typed payload.
+    for kind, encoded in [(0, b"a"), (64, b"ab"), (128, b"abcd"), (192, b"\x03abc")]:
+        body += bytes([172, 1, 1, 0, kind]) + encoded
+    f.write_bytes(project(body + event(192, b"Snare\0") + event(22, 2)))
+    d = inspect_flp(f)
+    assert d["tempo"] == 95.25 and d["channels"][0]["name"] == "Snare"
+    assert d["channels"][0]["mixer_track"] == 2
+
+
+@pytest.mark.parametrize("data", [b"", b"encrypted", project(b"")[:-1],
+    project(b"\xc7\xff"), project(b"\xff" * 8), project(b"\xac\x01"), project(b"\x40\x00"),
+    project(b"\xf0\x09abc"), project(b"", count=7)])
+def test_malformed_project_returns_error(tmp_path, data):
+    f = tmp_path / "bad.flp"
+    f.write_bytes(data)
+    assert inspect_flp(f)["ok"] is False
+
+
+def test_unknown_playlist_record_preserves_other_data(tmp_path):
+    f = tmp_path / "future.flp"
+    f.write_bytes(project(event(99, 0) + event(233, bytes(63)), count=0))
+    d = inspect_flp(f)
+    assert d["ok"] and d["warnings"] and d["arrangements"][0]["clips"] == []
+    assert inspect_flp(tmp_path / "absent")["ok"] is False
+
+
+def test_limit_includes_markers_across_all_arrangements(tmp_path, monkeypatch):
+    from fl_studio_mcp import flp_parser
+    monkeypatch.setattr(flp_parser, "_MAX_RECORDS", 3)
+    f = tmp_path / "limits.flp"
+    f.write_bytes(project(event(99, 0) + event(148, 24) + event(99, 1) + event(148, 48), count=0))
+    assert "inspection limit" in inspect_flp(f)["error"]
