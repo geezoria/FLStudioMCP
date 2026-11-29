@@ -65,8 +65,6 @@ This:
    VS Code and Codex CLI** where it finds them (existing configs are backed up to
    `*.flmcp.bak`). Select one with `--client codex` or skip registration with `--no-clients`.
 
-The features below describe the working tree. To use unreleased tools, install from this checkout with `pip install -e .` and run `flmcp install --command python`. The published 0.5.0 package has its release-time toolset.
-
 On Windows, `flmcp install --install-loopmidi` can install loopMIDI through winget. On macOS, open **Audio MIDI Setup → MIDI Studio → IAC Driver**, enable **Device is online**, then enable the bus in FL’s MIDI settings and choose **fLMCP Bridge**. Set `FLMCP_MIDI_PORT` to the destination’s full name to select a particular bus.
 
 **2. Start FL Studio.** The bridge loads with FL; `uvx flmcp-studio doctor` should say

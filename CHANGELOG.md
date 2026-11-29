@@ -5,22 +5,69 @@ All notable changes to fLMCP are documented here. This project adheres to
 
 ## [Unreleased]
 
-- Added a CoreMIDI wake backend and IAC diagnostics on macOS, with a frontmost piano-roll shortcut and manual fallback.
-- Piano-roll and generator timing follows the score meter. Notes support filtered in-place edits, native slide, portamento, color, filters, fine pitch, release and mute.
-- Added per-step graph parameters and fills, FPC pad inspection, pattern moves and data duplication, track EQ in Hz/dB and timed note-offs.
-- Added offline `.flp` inspection for project metadata, samples, channel routes, pattern and mixer names, playlist clips, tracks and markers.
-- Added Codex CLI config registration and removal, `doctor --fix`, and opt-in Windows loopMIDI installation via winget.
+## [0.6.0] — 2026-11-29
 
-- Added a one-call project snapshot, ordered bridge batches, a mixing toolset and
-  expanded composing essentials. Legacy API placeholders require an explicit
-  `FLMCP_TOOLSETS=all,unsupported` selection.
-- Saved projects can render through FL's CLI while FL is closed. Added gated
-  loudness, true peak, dynamics, tonal balance, stereo and reference comparison.
-- Added mix checkpoints with verified restore, playlist section auditions,
-  dry-run gain staging and five stock FX chains.
-- Piano-roll files follow the installed script and current user data directory.
-  Menu navigation accounts for subfolders and duplicates. Audio-to-piano-roll
-  tools accept channel and pattern targets, including independent DnB layers.
+Safe mixing, real audio ears, FL-native piano roll & rhythm controls, offline `.flp`
+inspection, and CoreMIDI wake on macOS.
+
+### Added
+
+- **Mix checkpoints and verified rollback.** `mix_checkpoint_save`, `mix_checkpoint_list`,
+  `mix_checkpoint_diff` and `mix_checkpoint_restore` (with `dry_run`) capture mixer
+  controls, routing, EQ, FX slots and plugin parameters outside FL's scanned folders and
+  verify restores by readback.
+- **Section auditioning, auto-gain-staging and stock FX chains.** `arrangement_set_selection`
+  and `arrangement_clear_selection` let `mixer_peak_watch` and `mixer_diagnose` loop a
+  specific bar range (`start_bar`/`end_bar`) and restore the transport afterwards.
+  `mixer_gain_stage` previews (`dry_run=true`) and applies peak-based fader staging after
+  saving a checkpoint. `mixer_list_chains` and `mixer_apply_chain` load and tune five
+  stock FL effect chains (`vocal_clean`, `drum_bus`, `bass_control`, `master_gentle`,
+  `parallel_reverb`).
+- **CLI rendering and BS.1770 loudness / reference analysis.** `project_render` now
+  renders saved `.flp` projects (`wav`, `mp3`, `flac`, `ogg`) through FL Studio's CLI
+  while interactive FL is closed. `audio_loudness_report` measures ITU-R BS.1770-4 gated
+  LUFS, LRA, True Peak (4× oversampled dBTP), crest factor, 6-band tonal balance and
+  stereo/low-end correlation. `audio_compare_reference` diffs a mix against a reference
+  track with prioritized EQ, level and stereo suggestions.
+- **Offline `.flp` inspection.** `project_inspect_flp` parses saved `.flp` projects in
+  pure Python (including FL 26 extended events and 88-byte playlist rows), reporting
+  metadata, sample and wrapped plugin paths, channel routes, patterns, mixer names,
+  arrangements, playlist tracks, clips and markers in project ticks.
+- **FL-native piano roll and FL 2025/2026 rhythm APIs.** Piano-roll notes and generators
+  follow the score's meter (`tsnum`/`tsden`). Added `piano_roll_edit_notes` (filtered
+  in-place edits) and native `slide`, `porta`, `color`, `fcut`, `fres`, `pitchofs`,
+  `release` and `muted` fields. Added `channel_get_step_params`, `channel_set_step_param`
+  (including `repeat` for hi-hat rolls), `channel_fill_steps`, `plugin_fpc_pads`,
+  `pattern_move`, `pattern_duplicate_data`, track EQ in Hz/dB (`mixer_set_eq_band`
+  `gain_db`/`freq_hz`/`bandwidth`), and timed note-offs on `channel_trigger_note`.
+- **macOS CoreMIDI wake & repeat trigger.** Native `ctypes` CoreMIDI wake backend and
+  IAC diagnostics in `flmcp doctor`, plus a best-effort frontmost `Cmd+Opt+Y` piano-roll
+  trigger with manual fallback.
+- **One-call overview, batches and curated toolsets.** Added `project_snapshot`,
+  `fl_batch` (up to 32 ordered actions), and the `mix` preset (54 tools). Expanded `lean`
+  (52 tools) with mixing and undo essentials.
+- **CLI improvements.** Added Codex CLI config registration/removal (`--client codex`),
+  `flmcp doctor --fix`, and opt-in Windows loopMIDI installation (`--install-loopmidi`).
+
+### Changed
+
+- Legacy guaranteed-fail API placeholders (9 tools) are hidden from the default catalog
+  (188 supported tools) and require explicit opt-in via `FLMCP_TOOLSETS=all,unsupported`.
+- Updated the *Project Overview* and *Review a Mix* prompts and server instructions to use
+  `project_snapshot`, mix checkpoints, section auditioning and project-meter bars.
+
+### Fixed
+
+- `ComposeWithLLM.pyscript` now resolves its directory from `__file__` (matching the
+  controller bridge), fixing OneDrive-redirected Documents and relocated FL user data
+  folders. `file_bridge.py` resolves `FLMCP_USER_DATA_DIR` dynamically.
+- Piano-roll menu navigation accounts for promoted single-script subfolders and detects
+  duplicate script names instead of selecting the wrong entry.
+- `audio_melody_to_piano_roll`, `gen_emit_dnb_groove` and `song_to_dnb_flip` accept
+  `channel`/`pattern` targets, with independent `drum_channel`/`bass_channel`/`melody_channel`
+  routing on `song_to_dnb_flip`.
+- Stabilized `test_partial_response_is_retried` under CPU load and detached `loopMIDI`
+  stdio handles during `install` / `doctor --fix`.
 
 ## [0.5.0] — 2026-11-23
 
