@@ -12,264 +12,264 @@ Groups can be selected with `FLMCP_TOOLSETS` (see the README).
 
 | Tool | Parameters | Kind | Description |
 | --- | --- | --- | --- |
-| `fl_ping` |  | read | Check controller bridge connectivity and piano-roll script installation. |
-| `fl_reconnect` |  | write | Reset the controller bridge client and return the new health status. |
-| `fl_bridge_info` |  | read | Detailed info about the MIDI bridge (fails if it's offline). |
-| `fl_call_raw` | action, params? | write ⚠ | Escape hatch: invoke any action the MIDI bridge accepts with arbitrary params. |
-| `fl_batch` | actions | write ⚠ | Run 1–32 ordered bridge actions in one tick. Each takes action and optional params. Inspect every result. Earlier writes remain applied if another action fails. |
-| `fl_introspect` | module?, search?, include_docs? | read | List the functions the running FL Studio actually exposes to scripts. |
-| `fl_list_toolsets` |  | read | Show available groups and presets, enabled tools, and startup configuration. |
+| `fl_ping` |  | read | Check FL Studio MIDI bridge connectivity and piano-roll script availability. |
+| `fl_reconnect` |  | write | Reset the controller bridge client connection and return the refreshed health status. |
+| `fl_bridge_info` |  | read | Retrieve detailed runtime metadata from the live FL Studio MIDI bridge. |
+| `fl_call_raw` | action, params? | write ⚠ | Invoke any low-level FL Studio MIDI bridge action directly with arbitrary parameters. |
+| `fl_batch` | actions | write ⚠ | Execute 1 to 32 ordered FL Studio bridge actions in a single MIDI wake tick. |
+| `fl_introspect` | module?, search?, include_docs? | read | List the Python scripting functions exposed by the currently running FL Studio build. |
+| `fl_list_toolsets` |  | read | Report enabled fLMCP tool groups, presets, disabled tools, and startup configuration. |
 
 ## `transport` — Playback, recording, tempo and time signature (16)
 
 | Tool | Parameters | Kind | Description |
 | --- | --- | --- | --- |
-| `transport_play` |  | write | Start or toggle playback (FL Studio's Play button). |
-| `transport_stop` |  | write | Stop playback. |
-| `transport_record` |  | write | Toggle record arm state. |
-| `transport_status` |  | read | Read playback and record state, position in ticks/bars/seconds, loop mode and BPM. |
-| `transport_set_position` | position, unit? | write | Seek from the start of the song in bars, seconds or ticks. Returns the position in bars. |
-| `transport_song_length` |  | read | Return song length in ticks, seconds, ms, bars, steps. |
-| `transport_set_loop_mode` | mode | write | Set FL Studio's song/pattern loop mode. |
-| `transport_set_playback_speed` | speed | write | Set the playback speed multiplier (0.25..4.0). |
-| `transport_set_tempo` | bpm | write | Set the project tempo in BPM. Uses processRECEvent for proper undo history. |
-| `transport_tap_tempo` |  | write | Send a tap-tempo event (accumulates to set BPM). |
-| `transport_set_time_signature` | numerator, denominator | write | Set project time signature (e.g. 4/4, 3/4, 7/8). |
-| `transport_toggle_metronome` |  | write | Toggle metronome on/off. |
-| `transport_toggle_countdown_before_recording` |  | write | Toggle 'countdown before recording'. |
-| `transport_recording_options` |  | read | Read FL's recording switches: metronome, countdown (precount), wait_for_input, loop_record and step_edit (null = not readable on this FL version). |
-| `transport_set_recording_options` | metronome?, countdown?, wait_for_input?, loop_record?, step_edit?, toggle_overdub? | write | Turn recording switches on or off; leave one out to keep it. FL can't report the overdub state, so `toggle_overdub=true` flips it. Returns what changed and the new states. |
-| `transport_jog` | steps | write | Nudge playhead by `steps` 16th-notes (negative = backward). |
+| `transport_play` |  | write | Start or toggle song/pattern playback in FL Studio (Play/Pause button). |
+| `transport_stop` |  | write | Stop FL Studio playback and return the playhead to the start or loop marker. |
+| `transport_record` |  | write | Toggle FL Studio's global record arm state on or off. |
+| `transport_status` |  | read | Read current FL Studio playback and record state, playhead position, loop mode, and BPM. |
+| `transport_set_position` | position, unit? | write | Move FL Studio's playhead to an absolute position in bars, seconds, or ticks. |
+| `transport_song_length` |  | read | Read total length of the current FL Studio song or active pattern across time units. |
+| `transport_set_loop_mode` | mode | write | Switch FL Studio between Song (Playlist) mode and Pattern loop mode. |
+| `transport_set_playback_speed` | speed | write | Set FL Studio's temporary playback speed multiplier without changing project BPM. |
+| `transport_set_tempo` | bpm | write | Set the FL Studio project tempo to an exact BPM value. |
+| `transport_tap_tempo` |  | write | Send one tap-tempo pulse to FL Studio to interactively estimate project BPM. |
+| `transport_set_time_signature` | numerator, denominator | write | Set the FL Studio project's time signature numerator and denominator. |
+| `transport_toggle_metronome` |  | write | Flip FL Studio's metronome click on or off without reading its prior state. |
+| `transport_toggle_countdown_before_recording` |  | write | Flip FL Studio's countdown-before-recording (precount) switch on or off. |
+| `transport_recording_options` |  | read | Read FL Studio's global recording toolbar switches (metronome, precount, loop record, step edit). |
+| `transport_set_recording_options` | metronome?, countdown?, wait_for_input?, loop_record?, step_edit?, toggle_overdub? | write | Explicitly enable or disable FL Studio's recording toolbar switches in one call. |
+| `transport_jog` | steps | write | Shift FL Studio's playhead relative to its current position by 16th-note steps. |
 
 ## `patterns` — Pattern selection and management (16)
 
 | Tool | Parameters | Kind | Description |
 | --- | --- | --- | --- |
-| `pattern_count` |  | read | Count patterns in use (with content or a custom name) and the highest such index. |
-| `pattern_current` |  | read | Return index + name of currently selected pattern. |
-| `pattern_list` |  | read | List patterns in use plus the current one: 1-based index, name, color, length in steps (16 = one 4/4 bar). |
-| `pattern_select` | index | write | Jump to pattern by index (1-based in FL). |
-| `pattern_create` | name? | write | Create a new empty pattern. Returns {index, name}. |
-| `pattern_rename` | index, name | write | Rename an existing pattern. |
-| `pattern_set_color` | index, color | write | Set pattern color. Accepts '#RRGGBB' or 'rgb(r,g,b)'. |
-| `pattern_clone` | index, new_name?, dest_index? | write | Copy a 1-based pattern (notes and step grid) and select the copy. |
-| `pattern_delete` | index | write ⚠ | Clear the name of a 1-based pattern. The FL scripting API leaves the pattern and notes in place. |
-| `pattern_set_length` | index, bars?, beats?, steps? | write | Set a 1-based pattern's length; give exactly one of bars, beats or steps. FL Studio 2026+. |
-| `pattern_clear` | index | write ⚠ | Remove all notes and steps from a 1-based pattern, keeping the pattern. FL Studio 2026+. |
-| `pattern_find_by_name` | name | read | Find a pattern by exact name (case-insensitive). Missing matches have null index and name. |
-| `pattern_jump_to_next` |  | write | Select the next pattern in the list. |
-| `pattern_jump_to_previous` |  | write | Select the previous pattern in the list. |
-| `pattern_move` | direction | write ⚠ | Move FL's selected patterns one slot up (-1) or down (1). Returns the current 1-based pattern. |
-| `pattern_duplicate_data` | index | write ⚠ | Repeat the contents within a 1-based pattern using FL's Duplicate Pattern Data command. |
+| `pattern_count` |  | read | Count non-empty or named FL Studio patterns and report the highest populated index. |
+| `pattern_current` |  | read | Return the 1-based index and name of the currently selected FL Studio pattern. |
+| `pattern_list` |  | read | List all populated FL Studio patterns plus the active pattern with indices, names, colors, and lengths. |
+| `pattern_select` | index | write | Switch FL Studio's active pattern selection to a 1-based pattern index. |
+| `pattern_create` | name? | write | Allocate and select the next empty FL Studio pattern slot, optionally naming it. |
+| `pattern_rename` | index, name | write | Rename an existing FL Studio pattern by its 1-based index. |
+| `pattern_set_color` | index, color | write | Set the display color of an FL Studio pattern by its 1-based index. |
+| `pattern_clone` | index, new_name?, dest_index? | write | Copy a 1-based FL Studio pattern's notes and step grid into another pattern and select the copy. |
+| `pattern_delete` | index | write ⚠ | Clear a 1-based pattern's custom name (FL's scripting API cannot remove pattern slots). |
+| `pattern_set_length` | index, bars?, beats?, steps? | write | Set a 1-based pattern's loop length in bars, beats, or 16th-note steps (FL Studio 2026+). |
+| `pattern_clear` | index | write ⚠ | Remove all notes and step-sequencer hits from a 1-based pattern while keeping the pattern slot (FL Studio 2026+). |
+| `pattern_find_by_name` | name | read | Find a pattern's 1-based index by exact case-insensitive name match. |
+| `pattern_jump_to_next` |  | write | Advance FL Studio's active selection to the next pattern index. |
+| `pattern_jump_to_previous` |  | write | Move FL Studio's active selection backward to the previous pattern index. |
+| `pattern_move` | direction | write ⚠ | Reorder FL Studio's currently selected patterns one slot up or down in the pattern list. |
+| `pattern_duplicate_data` | index | write ⚠ | Repeat all notes and step data inside a 1-based pattern, doubling its length in place. |
 
 ## `channels` — Channel Rack, channel settings and step sequencer (25)
 
 | Tool | Parameters | Kind | Description |
 | --- | --- | --- | --- |
-| `channel_count` | global_count? | read | Total channel count (global = across all groups). |
-| `channel_info` | index | read | Return volume, pan, pitch, mixer routing and other details for a 0-based global channel index. |
-| `channel_all` |  | read | List channels with 0-based global indices, names, controls and mixer routing. |
-| `channel_get_swing` |  | read | Return the Channel rack's global swing, 0.0 (straight) to 1.0 (maximum). FL Studio 2026+. |
-| `channel_set_swing` | amount | write | Set the Channel rack's global swing, 0.0 (straight) to 1.0 (maximum); clamped. FL Studio 2026+. |
-| `channel_selected` |  | read | Return the selected channel's global index and name, or null values if none is selected. |
-| `channel_select` | index, exclusive? | write | Select channel (exclusive=True deselects others). |
-| `channel_set_volume` | index, volume | write | Set channel volume (0.0..1.0, where 0.78 ≈ 0 dB). |
-| `channel_set_pan` | index, pan | write | Set channel pan (-1.0..1.0). |
-| `channel_set_pitch` | index, semitones | write | Set channel pitch offset in semitones, subject to the channel's configured pitch range. |
-| `channel_mute` | index, muted? | write | Mute / unmute / toggle (None = toggle). |
-| `channel_solo` | index, solo? | write | Solo / unsolo / toggle (None = toggle). |
-| `channel_set_name` | index, name | write | Rename a channel. |
-| `channel_set_color` | index, color | write | Set channel color. Accepts '#RRGGBB' or 'rgb(r,g,b)'. |
-| `channel_route_to_mixer` | index, mixer_track | write | Route a channel to a given mixer insert track. |
-| `channel_trigger_note` | index, note, velocity?, duration_ms? | write | Send a note-on for a 0-based global channel. Pitch and velocity use 0–127. |
-| `channel_get_step_params` | index, step | read | Read graph-editor parameters for a 0-based global channel and step in the current pattern. |
-| `channel_set_step_param` | index, step, param, value | write ⚠ | Set pitch, velocity, release, pan, mod_x or mod_y (0..127), fine_pitch (0..240), shift (ticks up to PPQ/4) or repeat (FL repeat code 0..14) on a current-pattern step. Channel and step indices start at zero. |
-| `channel_fill_steps` | index, interval | write ⚠ | Replace the current pattern's channel steps with a hit every N steps (1..512), starting at step 0. |
-| `channel_get_grid_bit` | index, position | read | Read a single step-sequencer bit (position is 0-based step within the pattern). |
-| `channel_set_grid_bit` | index, position, value | write ⚠ | Enable or clear a 0-based step in the selected pattern for a global channel index. |
-| `channel_get_step_sequence` | index, pattern? | read | Read 0/1 step values, length and 1-based pattern index. Omit pattern to read the selected pattern. |
-| `channel_set_step_sequence` | index, steps, pattern? | write ⚠ | Overwrite steps from index 0 with the given 0/1 values. Later steps stay as they were. Pattern indices start at 1. |
-| `channel_clear_step_sequence` | index, pattern? | write ⚠ | Clear all step-sequencer bits for the channel (in the current or specified pattern). |
-| `channel_quick_quantize` | index | write ⚠ | Select the channel and snap note starts in the current pattern using FL Studio's quick quantize. |
+| `channel_count` | global_count? | read | Count the number of channels in FL Studio's Channel Rack. |
+| `channel_info` | index | read | Read volume, pan, pitch, mute/solo state, color, and mixer routing for one Channel Rack channel. |
+| `channel_all` |  | read | List every Channel Rack channel with its 0-based global index, name, controls, and mixer insert. |
+| `channel_get_swing` |  | read | Read FL Studio's global Channel Rack swing amount from 0.0 (straight) to 1.0 (maximum). |
+| `channel_set_swing` | amount | write | Set FL Studio's global Channel Rack swing knob affecting all step-sequenced channels (FL Studio 2026+). |
+| `channel_selected` |  | read | Return the 0-based global index and name of the currently selected Channel Rack channel. |
+| `channel_select` | index, exclusive? | write | Select a Channel Rack channel by 0-based global index for editing or live MIDI input. |
+| `channel_set_volume` | index, volume | write | Set a Channel Rack channel's pre-mixer volume knob (0.0 to 1.0, where ~0.78 is default unity). |
+| `channel_set_pan` | index, pan | write | Set a Channel Rack channel's stereo pan knob from -1.0 (left) to +1.0 (right). |
+| `channel_set_pitch` | index, semitones | write | Set a Channel Rack channel's live pitch knob offset in semitones. |
+| `channel_mute` | index, muted? | write | Mute, unmute, or toggle an individual Channel Rack instrument by 0-based global index. |
+| `channel_solo` | index, solo? | write | Solo, unsolo, or toggle solo on a Channel Rack instrument by 0-based global index. |
+| `channel_set_name` | index, name | write | Rename a Channel Rack instrument by its 0-based global index. |
+| `channel_set_color` | index, color | write | Set the display color of a Channel Rack instrument by its 0-based global index. |
+| `channel_route_to_mixer` | index, mixer_track | write | Assign a Channel Rack instrument's audio output to a target Mixer track index. |
+| `channel_trigger_note` | index, note, velocity?, duration_ms? | write | Trigger a live preview note on a 0-based Channel Rack instrument without editing patterns. |
+| `channel_get_step_params` | index, step | read | Read Graph Editor per-step parameters (velocity, pitch, pan, shift, repeat) for one step. |
+| `channel_set_step_param` | index, step, param, value | write ⚠ | Set a Graph Editor parameter (velocity, pitch, pan, shift, or hi-hat repeat) on one sequencer step. |
+| `channel_fill_steps` | index, interval | write ⚠ | Replace a channel's step sequence in the current pattern with evenly spaced hits every N steps. |
+| `channel_get_grid_bit` | index, position | read | Check whether a single 0-based step-sequencer slot is active on a channel in the current pattern. |
+| `channel_set_grid_bit` | index, position, value | write ⚠ | Enable or clear a single 0-based step-sequencer hit on a channel in the active pattern. |
+| `channel_get_step_sequence` | index, pattern? | read | Read the full 0/1 step-sequencer array, step length, and 1-based pattern index for a channel. |
+| `channel_set_step_sequence` | index, steps, pattern? | write ⚠ | Overwrite a channel's step-sequencer grid from step 0 using a list of 0/1 values. |
+| `channel_clear_step_sequence` | index, pattern? | write ⚠ | Clear every step-sequencer hit on one channel in the active or specified pattern. |
+| `channel_quick_quantize` | index | write ⚠ | Select a channel and snap its current-pattern note start times using FL Studio's Quick Quantize. |
 
 ## `mixer` — Mixer inserts, routing, EQ and FX slots (32)
 
 | Tool | Parameters | Kind | Description |
 | --- | --- | --- | --- |
-| `mixer_count` |  | read | Number of mixer tracks, including Master at index 0 (`count`); FL 2025.1+ also reports `insert_count`, the inserts without Master and the hidden Current track. |
-| `mixer_track_info` | track | read | Read gain, pan, mute/solo/arm, stereo separation and FX slots for a mixer track. Track 0 is Master. |
-| `mixer_all_tracks` | include_empty? | read | List mixer tracks and fader settings. Track 0 is Master. Set include_empty to include unnamed and default-named inserts. |
-| `mixer_set_volume` | track, volume | write | Set mixer track volume (0.0..1.0). |
-| `mixer_set_pan` | track, pan | write | Set mixer track pan (-1.0..1.0). |
-| `mixer_mute` | track, muted? | write | Mute / unmute / toggle (None = toggle). |
-| `mixer_solo` | track, solo? | write | Solo / unsolo / toggle. |
-| `mixer_arm` | track, armed? | write | Set an insert's recording arm state. Omit armed to toggle. |
-| `mixer_set_name` | track, name | write | Rename a mixer track. |
-| `mixer_set_color` | track, color | write | Set mixer track color ('#RRGGBB' or 'rgb(r,g,b)'). |
-| `mixer_set_stereo_separation` | track, separation | write | Set mixer track stereo separation (-1.0..1.0). |
-| `mixer_set_send_level` | src_track, dst_track, level | write | Set send level from one mixer track to another (0..1). |
-| `mixer_route` | src_track, dst_track, enabled? | write | Enable or disable a mixer route (send) between two tracks. |
-| `mixer_fx_slots` | track | read | List the 10 FX slots (0-9) of a mixer track: plugin name, plugin ID (-1 = empty) and, for loaded slots, `enabled` (on/off) and `mix` (dry/wet, 0..1). `slots_enabled` is the track's switch that bypasses every slot at once. |
-| `mixer_set_slot` | track, slot, enabled?, mix? | write | Turn a loaded FX slot (0-9) on or off and/or set its Mix (dry/wet) knob, 0.0 = dry..1.0 = wet. Leave an argument out to keep it. Returns the slot's state as FL reports it. |
-| `mixer_set_slots_enabled` | track, enabled? | write | Switch all 10 FX slots of a mixer track on (enabled=true) or bypass them (false). |
-| `mixer_load_effect` | track, plugin | write | Load an effect plugin into the next free FX slot of a mixer track. |
-| `mixer_peaks` | track?, include_silent? | read | Current output peak of mixer tracks while FL plays: `left`/`right` are linear (1.0 = 0 dBFS, above 1.0 clips) and `peak_db` is the louder side in dBFS. With no `track`, lists the tracks that carry signal (all of them with include_silent). Read them while FL plays: after a stop the meters hold their last level for a moment. |
-| `mixer_set_volume_db` | track, db | write | Set a mixer fader to a level in dB (0 = unity; FL's faders go from -inf to about +5.6 dB). Track 0 is Master. Returns the track with `volume_db` as FL now shows it, `clamped` (above the fader's top) and `verified` (FL shows the requested level within 0.05 dB). |
-| `mixer_peak_watch` | seconds?, play?, start_bar?, end_bar? | read | Listen for `seconds` (1-120) and report the loudest peak each mixer track reached, so level decisions use the loud parts of the song, not one instant. With `play` it starts playback if FL is stopped (and stops it again); FL plays the song or the pattern, whichever its transport is set to. Optional 1-based [start_bar, end_bar) auditions the playlist and restores position, selection and mode. Peaks are in dBFS; `clipping` means above 0 dBFS. |
-| `mixer_diagnose` | listen_seconds?, start_bar?, end_bar? | read | Review the whole mix and list concrete problems, worst first. It checks clipping and headroom on Master, hot inserts, inserts routed nowhere, solos left on, bypassed or switched-off effects, muted inserts that carry channels, silent tracks, faders pushed up and channels playing straight into Master. Each finding has `evidence`, a `fix`, and usually the `tool` and `args` that apply it; apply fixes one at a time and only with the user's OK. `listen_seconds` > 0 first plays and holds peaks for that long (see mixer_peak_watch); with 0, levels come from this instant if FL is playing. Pass 1-based start_bar/end_bar to audition a playlist section (8 seconds by default) and restore the transport. |
-| `mixer_select` | track | write | Focus / select a mixer track. |
-| `mixer_get_eq` | track | read | Read the track EQ with normalized gain, frequency and bandwidth plus gain_db in dB and freq_hz in Hz. |
-| `mixer_set_eq_band` | track, band, gain?, frequency?, gain_db?, freq_hz?, bandwidth? | write | Set low/mid/high EQ band 0/1/2. Use gain_db (-18..18) or legacy gain passed directly to FL (0.5 is flat). Use freq_hz (10..16000) or normalized frequency (0..1). Bandwidth is normalized 0..1. Returns normalized and real-unit readback. |
-| `mixer_link_to_channel` | channel, track, mode? | write | Link a 0-based global channel to a mixer track. The legacy mode argument is accepted for compatibility. |
-| `mix_checkpoint_save` | name, include_plugin_params?, notes? | write | Save mixer controls, routing, EQ, slots and optional FX parameters under a new name. |
-| `mix_checkpoint_list` |  | read | List server-side mixer checkpoints with their creation time, track count and notes. |
-| `mix_checkpoint_diff` | name, other? | read | Show fields changed from a saved checkpoint to another checkpoint or the current mixer. |
-| `mix_checkpoint_restore` | name, dry_run? | write ⚠ | Restore controls to their saved values and verify by readback. Preview with dry_run. Use on the same project. Newly added slots are bypassed. Removing or replacing plugins requires FL. |
-| `mixer_gain_stage` | listen_seconds?, target_insert_db?, target_master_db?, start_bar?, end_bar?, dry_run? | write ⚠ | Preview peak-based fader adjustments over 1–120 seconds. Bars are 1-based. Applying saves a checkpoint and remeasures Master after adjusting the inserts. |
-| `mixer_list_chains` |  | read | List stock FL effect chains with their purpose, slot mix and parameter settings. |
-| `mixer_apply_chain` | track, chain, dry_run? | write ⚠ | Preview stock .fst choices, wet/dry mix and real-unit targets for a mixer track (0 is Master). Applying saves a checkpoint, appends effects and verifies each step. |
+| `mixer_count` |  | read | Return total FL Studio Mixer track count (`count`, including Master at 0) and insert count (FL 2025.1+). |
+| `mixer_track_info` | track | read | Read gain (normalized and dB), pan, mute/solo/arm, stereo separation, and FX slots for one Mixer track. |
+| `mixer_all_tracks` | include_empty? | read | List FL Studio Mixer tracks with track indices (0 = Master), names, fader levels, and routing state. |
+| `mixer_set_volume` | track, volume | write | Set a Mixer track's fader using FL Studio's normalized 0.0..1.0 position (0.8 = 0 dB unity). |
+| `mixer_set_pan` | track, pan | write | Set a Mixer track's stereo pan knob from -1.0 (left) to +1.0 (right). |
+| `mixer_mute` | track, muted? | write | Mute, unmute, or toggle an FL Studio Mixer track by index (0 = Master). |
+| `mixer_solo` | track, solo? | write | Solo, unsolo, or toggle solo on an FL Studio Mixer track by index. |
+| `mixer_arm` | track, armed? | write | Arm, disarm, or toggle disk-recording arm state on an FL Studio Mixer track. |
+| `mixer_set_name` | track, name | write | Rename an FL Studio Mixer track by index (0 = Master, 1..N = inserts). |
+| `mixer_set_color` | track, color | write | Set the display color of an FL Studio Mixer track by index. |
+| `mixer_set_stereo_separation` | track, separation | write | Set a Mixer track's stereo separation knob from -1.0 (widest) to +1.0 (merged mono). |
+| `mixer_set_send_level` | src_track, dst_track, level | write | Set the audio send level (0.0..1.0) along an active route between two Mixer tracks. |
+| `mixer_route` | src_track, dst_track, enabled? | write | Connect or disconnect an audio route (bus or sidechain send) between two Mixer tracks. |
+| `mixer_fx_slots` | track | read | List all 10 FX slots (0..9) on a Mixer track with plugin names, IDs, enable switches, and wet/dry mix. |
+| `mixer_set_slot` | track, slot, enabled?, mix? | write | Enable/bypass a single loaded Mixer FX slot (0..9) and/or set its wet/dry Mix knob (0.0..1.0). |
+| `mixer_set_slots_enabled` | track, enabled? | write | Switch a Mixer track's master FX bypass button on (`enabled=True`) or off (`enabled=False`). |
+| `mixer_load_effect` | track, plugin | write | Load an effect plugin or `.fst` preset into the next free FX slot (0..9) of a Mixer track. |
+| `mixer_peaks` | track?, include_silent? | read | Take an instant snapshot of FL Studio Mixer peak meters (`left`/`right` linear, `peak_db` in dBFS, and `clipping`). |
+| `mixer_set_volume_db` | track, db | write | Set a Mixer track fader to an exact level in decibels and verify the result via readback. |
+| `mixer_peak_watch` | seconds?, play?, start_bar?, end_bar? | read | Monitor FL Studio playback for 1–120 seconds and return the maximum held peak (dBFS) per Mixer track. |
+| `mixer_diagnose` | listen_seconds?, start_bar?, end_bar? | read | Analyze the entire FL Studio mix and return prioritized clipping, headroom, routing, solo, and FX findings with fix calls. |
+| `mixer_select` | track | write | Focus and highlight a single Mixer track in FL Studio's Mixer window. |
+| `mixer_get_eq` | track | read | Read all three built-in Mixer track EQ bands (0 = low, 1 = mid, 2 = high) in normalized and real units (dB, Hz). |
+| `mixer_set_eq_band` | track, band, gain?, frequency?, gain_db?, freq_hz?, bandwidth? | write | Adjust one band (0 = low, 1 = mid, 2 = high) of a Mixer track's built-in 3-band EQ in real or normalized units. |
+| `mixer_link_to_channel` | channel, track, mode? | write | Link a 0-based Channel Rack instrument to a target Mixer track from the Mixer side. |
+| `mix_checkpoint_save` | name, include_plugin_params?, notes? | write | Capture a named server-side snapshot of all Mixer controls, routing, EQ, FX slots, and optional FX parameters. |
+| `mix_checkpoint_list` |  | read | List all saved server-side mix checkpoints with their names, timestamps, track counts, and notes. |
+| `mix_checkpoint_diff` | name, other? | read | Report exact Mixer parameter, EQ, routing, and FX differences between a checkpoint and the live Mixer (or another checkpoint). |
+| `mix_checkpoint_restore` | name, dry_run? | write ⚠ | Restore Mixer faders, pan, EQ, routing, FX slot states, and plugin parameters to a saved checkpoint with readback verification. |
+| `mixer_gain_stage` | listen_seconds?, target_insert_db?, target_master_db?, start_bar?, end_bar?, dry_run? | write ⚠ | Measure held peaks across active Mixer tracks and compute or apply peak-based gain staging to target dBFS headroom. |
+| `mixer_list_chains` |  | read | List built-in FL Studio stock FX chain recipes (names, purposes, plugins, slot mix, and real-unit targets). |
+| `mixer_apply_chain` | track, chain, dry_run? | write ⚠ | Preview or apply a curated multi-plugin FL Studio stock FX chain onto a Mixer track with verified settings. |
 
 ## `plugins` — Plugin parameters, presets and editors (15)
 
 | Tool | Parameters | Kind | Description |
 | --- | --- | --- | --- |
-| `plugin_search` | query?, kind?, limit? | read | Search FL's Plugin database (FL's own plugins plus every plugin its Plugin Manager scanned) by name or category words, e.g. "reverb", "limiter", "fabfilter". Pass a returned `name` to `mixer_load_effect`. Reads files on this computer; FL doesn't need to answer. |
-| `plugin_is_valid` | index, slot?, location? | read | Check if a plugin slot has a valid plugin loaded. |
-| `plugin_name` | index, slot?, location? | read | Plugin display name. |
-| `plugin_param_count` | index, slot?, location? | read | Return number of automatable parameters. |
-| `plugin_params` | index, slot?, location?, limit?, offset? | read | List parameter indices, names, normalized values and display strings. Offset is zero-based and limit sets page size. |
-| `plugin_get_param` | index, param, slot?, location? | read | Read a plugin parameter by 0-based index. Returns its normalized value and display string. |
-| `plugin_set_param` | index, param, value, slot?, location? | write | Set a single parameter (0.0..1.0 normalised). |
-| `plugin_set_param_value` | index, param, target, slot?, location? | write | Set a parameter to the value FL displays, in its own units: "-6 dB", "2.5 kHz", "120 ms", "30%" or a bare number. FL searches the normalized value whose display text matches and reports `value_string`, `verified` (within 1 %) and `clamped` (target outside the parameter's `range`). Stepped or non-numeric parameters come back `verified: false`; use plugin_set_param for those. |
-| `plugin_find_param` | index, name_contains, slot?, location? | read | Find a parameter by substring (case-insensitive). |
-| `plugin_preset_count` | index, slot?, location? | read | Number of built-in presets for plugin. |
-| `plugin_next_preset` | index, slot?, location? | write ⚠ | Advance to the next preset. |
-| `plugin_prev_preset` | index, slot?, location? | write ⚠ | Go back to the previous preset. |
-| `plugin_show_editor` | index, slot?, location?, show? | write | Show/hide the plugin editor window (None = toggle). |
-| `plugin_list_mixer_track` | track | read | List all loaded plugins in every FX slot of a mixer track. |
-| `plugin_fpc_pads` | index | read | Read the pad count, MIDI notes, colors, empty and muted flags for a global FPC channel (0-based). |
+| `plugin_search` | query?, kind?, limit? | read | Search FL Studio's local Plugin database (stock plugins plus scanned VST/AU plugins) by name or category. |
+| `plugin_is_valid` | index, slot?, location? | read | Verify whether a valid plugin is loaded at a specific Channel Rack channel or Mixer FX slot. |
+| `plugin_name` | index, slot?, location? | read | Retrieve the display name of the plugin loaded at a Channel Rack index or Mixer FX slot. |
+| `plugin_param_count` | index, slot?, location? | read | Return the total count of automatable parameters exposed by a loaded channel or mixer plugin. |
+| `plugin_params` | index, slot?, location?, limit?, offset? | read | List a plugin's automatable parameters with 0-based indices, names, normalized values, and display strings. |
+| `plugin_get_param` | index, param, slot?, location? | read | Read one plugin parameter's current normalized value (0.0..1.0) and FL display string (e.g. '-6.0 dB'). |
+| `plugin_set_param` | index, param, value, slot?, location? | write | Set a plugin parameter using a raw normalized float between 0.0 and 1.0. |
+| `plugin_set_param_value` | index, param, target, slot?, location? | write | Set a plugin parameter directly in its displayed real-world units (dB, Hz, ms, %) via binary search. |
+| `plugin_find_param` | index, name_contains, slot?, location? | read | Search a loaded plugin's automatable parameters by case-insensitive name substring. |
+| `plugin_preset_count` | index, slot?, location? | read | Return the number of built-in presets exposed by a loaded channel or mixer plugin. |
+| `plugin_next_preset` | index, slot?, location? | write ⚠ | Advance a loaded channel or mixer plugin to its next built-in preset, overwriting current parameter tweaks. |
+| `plugin_prev_preset` | index, slot?, location? | write ⚠ | Step a loaded channel or mixer plugin back to its previous built-in preset, overwriting current parameters. |
+| `plugin_show_editor` | index, slot?, location?, show? | write | Open, close, or toggle the GUI editor window of a specific Channel Rack or Mixer FX plugin. |
+| `plugin_list_mixer_track` | track | read | List every loaded plugin name and 0-based FX slot index (0..9) on one Mixer track. |
+| `plugin_fpc_pads` | index | read | Read pad count, mapped MIDI note numbers, colors, empty flags, and mute states from an FPC drum channel. |
 
 ## `playlist` — Playlist tracks, clip capabilities and timeline markers (10)
 
 | Tool | Parameters | Kind | Description |
 | --- | --- | --- | --- |
-| `playlist_track_count` |  | read | Return the number of Playlist tracks. |
-| `playlist_track_info` | track | read | Read a Playlist track's name, color, mute/solo state and optional height. Use an index from playlist_all_tracks. |
-| `playlist_all_tracks` | include_empty? | read | Return Playlist track indices and details. By default omit tracks with no name. |
-| `playlist_set_track_name` | track, name | write | Rename a playlist track. |
-| `playlist_set_track_color` | track, color | write | Set playlist track color ('#RRGGBB'). |
-| `playlist_mute_track` | track, muted? | write | Set a Playlist track's mute state. Omit muted to toggle. |
-| `playlist_solo_track` | track, solo? | write | Set a Playlist track's solo state. Omit solo to toggle. |
-| `playlist_refresh` |  | write | Force playlist repaint (use after bulk edits). |
-| `playlist_list_markers` |  | read | List timeline marker names in order (index 0 first). FL exposes no marker positions; use arrangement_jump_marker to move the playhead to them. |
-| `playlist_add_marker` | position_bars, name? | write | Add a named timeline marker at a bar offset from the start (four quarter notes per bar). |
+| `playlist_track_count` |  | read | Return the total number of Playlist track lanes in the current FL Studio project. |
+| `playlist_track_info` | track | read | Read name, color, mute/solo state, and display height for one 1-based Playlist track. |
+| `playlist_all_tracks` | include_empty? | read | List FL Studio Playlist track lanes with 1-based indices, names, colors, and mute/solo states. |
+| `playlist_set_track_name` | track, name | write | Rename a 1-based Playlist track lane in FL Studio. |
+| `playlist_set_track_color` | track, color | write | Set the display color of a 1-based Playlist track lane in FL Studio. |
+| `playlist_mute_track` | track, muted? | write | Mute, unmute, or toggle a 1-based Playlist track lane in FL Studio. |
+| `playlist_solo_track` | track, solo? | write | Solo, unsolo, or toggle solo on a 1-based Playlist track lane in FL Studio. |
+| `playlist_refresh` |  | write | Force FL Studio to repaint the Playlist window after bulk track or marker updates. |
+| `playlist_list_markers` |  | read | List all Playlist timeline marker names in chronological order starting at index 0. |
+| `playlist_add_marker` | position_bars, name? | write | Insert a named time marker on FL Studio's Playlist timeline at a bar offset. |
 
 ## `arrangement` — Arrangement and timeline navigation (5)
 
 | Tool | Parameters | Kind | Description |
 | --- | --- | --- | --- |
-| `arrangement_set_selection` | start_bar, end_bar | write | Select playlist bars [start_bar, end_bar), 1-based, using the project time signature. |
-| `arrangement_clear_selection` |  | write | Clear the playlist time selection. |
-| `arrangement_current` |  | read | Return current arrangement index + name. |
-| `arrangement_jump_marker` | direction? | write | Jump playhead to next (+1) or previous (-1) marker within current arrangement. |
-| `arrangement_play_time` |  | read | Get current playback time in ticks + bars + seconds. |
+| `arrangement_set_selection` | start_bar, end_bar | write | Select a 1-based bar range `[start_bar, end_bar)` on FL Studio's Playlist timeline. |
+| `arrangement_clear_selection` |  | write | Remove the active Playlist timeline loop selection in FL Studio. |
+| `arrangement_current` |  | read | Read the active Playlist arrangement index and display name in FL Studio. |
+| `arrangement_jump_marker` | direction? | write | Move FL Studio's playhead to the next (+1) or previous (-1) Playlist timeline marker. |
+| `arrangement_play_time` |  | read | Read the active arrangement's current playhead time in ticks, bars, and seconds. |
 
 ## `automation` — Record parameter automation (5)
 
 | Tool | Parameters | Kind | Description |
 | --- | --- | --- | --- |
-| `automation_record_tempo` | points | write | Record an automation ramp on the master tempo. |
-| `automation_record_channel_volume` | channel, points | write | Record [{time_bars, value}] on a global channel with volume values from 0 to 1. |
-| `automation_record_channel_pan` | channel, points | write | Record [{time_bars, value}] on a global channel with pan values from -1 (left) to 1 (right). |
-| `automation_record_mixer_volume` | track, points | write | Record [{time_bars, value}] on a mixer track with volume values from 0 to 1. |
-| `automation_record_plugin_param` | channel, param, points, slot?, location? | write | Record [{time_bars, value}] for a 0-based plugin parameter using normalized values from 0 to 1. |
+| `automation_record_tempo` | points | write | Record a live master tempo automation curve into FL Studio across the given `{time_bars, bpm}` points. |
+| `automation_record_channel_volume` | channel, points | write | Record live pre-mixer volume automation (0.0..1.0) on a 0-based Channel Rack instrument. |
+| `automation_record_channel_pan` | channel, points | write | Record live stereo pan automation (-1.0 left to +1.0 right) on a 0-based Channel Rack instrument. |
+| `automation_record_mixer_volume` | track, points | write | Record live post-FX fader automation (0.0..1.0, where 0.8 = 0 dB) on a Mixer track. |
+| `automation_record_plugin_param` | channel, param, points, slot?, location? | write | Record live normalized automation (0.0..1.0) on any Channel Rack or Mixer FX plugin parameter. |
 
 ## `project` — Project metadata, offline FLP inspection, saving, undo and rendering (11)
 
 | Tool | Parameters | Kind | Description |
 | --- | --- | --- | --- |
-| `project_inspect_flp` | path | read | Read a saved .flp offline. Returns PPQ, tempo, channels and paths, patterns, mixer names, arrangements, numbered Playlist tracks, clips and markers. Positions and lengths are ticks. |
-| `project_snapshot` |  | read | Read metadata, transport, patterns, channel routing and active mixer tracks in one call. |
-| `project_metadata` |  | read | Read tempo, timing resolution, track/channel/pattern counts, selection and transport state. |
-| `project_save` |  | write ⚠ | Trigger FL Studio's Save command for the current project. |
-| `project_save_as` | path | write ⚠ | Trigger FL Studio's Save As dialog. Confirm the requested path in FL Studio. |
-| `project_undo` |  | write ⚠ | Undo last action. |
-| `project_redo` |  | write ⚠ | Redo last undone action. |
-| `project_undo_history` |  | read | Read undo entry count, current position and the latest entry or hint where available. |
-| `project_save_undo` | name, flags? | write | Push a named entry onto the undo stack before a batch edit. |
-| `project_render` | flp_path?, format?, mode?, output_path?, split_mixer_tracks?, timeout_sec?, path? | write ⚠ | Render a saved .flp using FL's CLI while FL is closed. Output defaults to a sibling audio file. Legacy path is an alias for the output, or for the input if it ends in .flp. Song uses FL's saved project export context. For a forced pattern-only export or separate mixer stems, use FL's export dialog. |
-| `project_version` |  | read | Return FL Studio version string. |
+| `project_inspect_flp` | path | read | Parse a saved `.flp` project file offline without requiring FL Studio to be open. |
+| `project_snapshot` |  | read | Read project metadata, transport state, patterns, channel routing, and active mixer tracks in one call. |
+| `project_metadata` |  | read | Read project title/author/genre (FL 2026+), tempo, PPQ, counts, selection, and transport state. |
+| `project_save` |  | write ⚠ | Trigger FL Studio's Save command for the currently open project file. |
+| `project_save_as` | path | write ⚠ | Open FL Studio's Save As dialog so the user can save the project to a new `.flp` path. |
+| `project_undo` |  | write ⚠ | Step backward one entry on FL Studio's project undo stack. |
+| `project_redo` |  | write ⚠ | Step forward one entry on FL Studio's project undo stack to re-apply an undone edit. |
+| `project_undo_history` |  | read | Read FL Studio's undo stack count, current position, and latest undo entry description. |
+| `project_save_undo` | name, flags? | write | Push a named checkpoint onto FL Studio's native undo stack before a multi-step edit. |
+| `project_render` | flp_path?, format?, mode?, output_path?, split_mixer_tracks?, timeout_sec?, path? | write ⚠ | Render a saved `.flp` project to WAV, MP3, FLAC, or OGG using FL Studio's CLI while interactive FL is closed. |
+| `project_version` |  | read | Return the running FL Studio application version string and scripting API version number. |
 
 ## `ui` — FL Studio windows and Channel Rack focus (8)
 
 | Tool | Parameters | Kind | Description |
 | --- | --- | --- | --- |
-| `ui_focused_window` |  | read | Return info about the currently focused FL Studio window. |
-| `ui_show_window` | name, focus? | write | Open / focus a main window by name. |
-| `ui_hide_window` | name | write | Close a main window. |
-| `ui_hint` | message | write | Display a transient hint message in FL Studio's status bar. |
-| `ui_show_picker` | mode? | write | Open FL Studio 2026's picker panel: mode "plugin" (so the user can load an instrument or effect, which scripts cannot do) or "project". |
-| `ui_open_piano_roll_for_channel` | channel, pattern? | write | Open the piano roll for a given channel (optionally switch pattern first). |
-| `ui_selected_channel` |  | read | Return selected channel index + name. |
-| `ui_scroll_to_channel` | channel | write | Scroll the channel rack to show a channel. |
+| `ui_focused_window` |  | read | Return the active window type, caption, and focus state inside FL Studio. |
+| `ui_show_window` | name, focus? | write | Open and optionally focus one of FL Studio's main workspace windows. |
+| `ui_hide_window` | name | write | Hide or close one of FL Studio's main workspace windows by name. |
+| `ui_hint` | message | write | Show a transient status message in FL Studio's top-left hint bar. |
+| `ui_show_picker` | mode? | write | Open FL Studio 2026's Plugin Picker or Project Picker overlay for the user. |
+| `ui_open_piano_roll_for_channel` | channel, pattern? | write | Select a channel (and optionally a pattern) and open its Piano Roll window in FL Studio. |
+| `ui_selected_channel` |  | read | Return the 0-based global index and name of the channel currently focused in the UI. |
+| `ui_scroll_to_channel` | channel | write | Scroll FL Studio's Channel Rack viewport so the specified 0-based channel is visible. |
 
 ## `piano_roll` — Read and edit notes using ComposeWithLLM (12)
 
 | Tool | Parameters | Kind | Description |
 | --- | --- | --- | --- |
-| `piano_roll_status` |  | read | Report whether the file-based piano-roll bridge is installed/reachable. |
-| `piano_roll_add_notes` | notes, clear_first?, channel?, pattern? | write ⚠ | Add notes to a channel's piano roll (works WITHOUT MIDI). |
-| `piano_roll_add_chord` | midi_notes, time_bars?, duration_bars?, velocity?, channel?, pattern?, attributes? | write | Append simultaneous MIDI pitches at a zero-based time in bars, with a shared duration in bars and velocity from 0 to 1. |
-| `piano_roll_add_arpeggio` | midi_notes, time_bars?, step_bars?, note_duration_bars?, velocity?, direction?, repeats?, channel?, pattern? | write | Append the given MIDI pitches in sequence. Start, spacing and note duration use project bars. |
-| `piano_roll_edit_notes` | updates, filters?, channel?, pattern? | write ⚠ | Edit matching notes in place. Omit filters for all notes. Start is inclusive, end exclusive. Times use project bars, transpose uses semitones, pitchofs uses tenths of a semitone. Velocity, pan, release, fcut and fres use 0..1. Color is 0..15. Apply velocity_delta after velocity. |
-| `piano_roll_delete_notes` | notes, channel?, pattern? | write ⚠ | Delete all notes matching a MIDI pitch and a start within 1/16 quarter note of time_bars. |
-| `piano_roll_clear` | channel?, pattern? | write ⚠ | Remove every note in the (channel's) piano roll. |
-| `piano_roll_read` | channel?, pattern? | read | Export piano-roll state with note count, pitches, timing in bars and quarters, and velocity. |
-| `piano_roll_quantize` | grid_bars?, strength?, channel?, pattern? | write ⚠ | Move note starts toward a grid spaced in bars. Strength 0 leaves notes unchanged and 1 snaps fully. |
-| `piano_roll_transpose` | semitones, channel?, pattern? | write ⚠ | Shift every note by N semitones. |
-| `piano_roll_humanize` | timing_jitter_bars?, velocity_jitter?, channel?, pattern? | write ⚠ | Randomize note starts by timing_jitter_bars and normalized velocities by velocity_jitter. |
-| `piano_roll_duplicate` | source_time_bars, length_bars, dest_time_bars, channel?, pattern? | write | Append a copy of notes starting inside the source range. Source, length and destination are in bars. |
+| `piano_roll_status` |  | read | Check whether the `ComposeWithLLM.pyscript` Piano Roll bridge is installed and inspect its last state. |
+| `piano_roll_add_notes` | notes, clear_first?, channel?, pattern? | write ⚠ | Write an explicit list of custom MIDI notes directly into a channel's FL Studio Piano Roll. |
+| `piano_roll_add_chord` | midi_notes, time_bars?, duration_bars?, velocity?, channel?, pattern?, attributes? | write | Append one simultaneous chord of MIDI pitches to a channel's Piano Roll at `time_bars`. |
+| `piano_roll_add_arpeggio` | midi_notes, time_bars?, step_bars?, note_duration_bars?, velocity?, direction?, repeats?, channel?, pattern? | write | Append a sequenced arpeggio built from explicit MIDI pitches directly into a Piano Roll. |
+| `piano_roll_edit_notes` | updates, filters?, channel?, pattern? | write ⚠ | Modify velocity, timing, duration, pitch, or native FL attributes on filtered Piano Roll notes in place. |
+| `piano_roll_delete_notes` | notes, channel?, pattern? | write ⚠ | Remove specific notes matching `{midi, time_bars}` from a channel's Piano Roll. |
+| `piano_roll_clear` | channel?, pattern? | write ⚠ | Delete every note from a single channel's Piano Roll in the active or specified pattern. |
+| `piano_roll_read` | channel?, pattern? | read | Read all notes currently in a channel's Piano Roll with pitches, bar/quarter timing, duration, and velocity. |
+| `piano_roll_quantize` | grid_bars?, strength?, channel?, pattern? | write ⚠ | Snap Piano Roll note start times toward a bar-based musical grid with configurable strength. |
+| `piano_roll_transpose` | semitones, channel?, pattern? | write ⚠ | Transpose every note in a channel's Piano Roll up or down by an integer number of semitones. |
+| `piano_roll_humanize` | timing_jitter_bars?, velocity_jitter?, channel?, pattern? | write ⚠ | Add controlled random timing and velocity micro-variations to Piano Roll notes for natural feel. |
+| `piano_roll_duplicate` | source_time_bars, length_bars, dest_time_bars, channel?, pattern? | write | Copy all Piano Roll notes starting within `[source_time_bars, source_time_bars + length_bars)` to `dest_time_bars`. |
 
 ## `generators` — Scales, chords, melodies, basslines and drum patterns (12)
 
 | Tool | Parameters | Kind | Description |
 | --- | --- | --- | --- |
-| `gen_list_scales` |  | read | Return all supported scale names. |
-| `gen_list_chord_qualities` |  | read | Return all supported chord quality names. |
-| `gen_list_progressions` |  | read | Return all built-in Roman-numeral progressions. |
-| `gen_list_drum_patterns` |  | read | Return all built-in drum patterns. |
-| `gen_chord_notes` | root?, quality?, inversion? | read | Preview MIDI pitches for a chord. Supply a root with octave (e.g. C4) and a quality from gen_list_chord_qualities. |
-| `gen_scale_notes` | root?, scale?, octaves? | read | Preview ascending MIDI pitches for the named scale and octave count, from a root such as C4 to the final octave root. |
-| `gen_emit_chord_progression` | channel, progression?, root?, scale?, chord_length_bars?, octave_shift?, pattern?, clear_first? | write ⚠ | Write a preset chord progression with the given root, scale and duration per chord in bars. clear_first replaces existing notes. |
-| `gen_emit_melody` | channel, root?, scale?, length_bars?, note_duration_bars?, octave_range?, seed?, pattern?, clear_first? | write ⚠ | Write a scale-constrained melody. Set length and nominal note duration in bars. Supply a seed to repeat the generated melody. |
-| `gen_emit_bassline` | channel, progression?, root?, scale?, bar_length?, pattern_style?, pattern?, clear_first? | write ⚠ | Write a bassline following the selected progression's roots. bar_length sets the duration per chord in bars. |
-| `gen_emit_drum_pattern_notes` | style?, midi_map?, step_bars?, repeats?, clear_first? | write ⚠ | Emit a drum groove to the currently-open piano roll as individual notes. |
-| `gen_emit_drum_pattern_step_seq` | channel_map, style?, repeats?, pattern? | write ⚠ | Write a drum groove into the step sequencer (requires MIDI bridge). |
-| `gen_emit_arpeggio` | channel, root?, quality?, direction?, step_bars?, length_bars?, velocity?, octaves?, pattern?, clear_first? | write ⚠ | Write an arpeggio across the requested octaves. step_bars sets both note length and spacing. length_bars sets the total duration. |
+| `gen_list_scales` |  | read | List all built-in musical scale names supported by the generator and voice scale-snap tools. |
+| `gen_list_chord_qualities` |  | read | List all supported chord quality names (e.g. `maj`, `min`, `maj7`, `min9`, `sus4`). |
+| `gen_list_progressions` |  | read | List all built-in Roman-numeral chord progression templates (e.g. `I-V-vi-IV`, `ii-V-I`). |
+| `gen_list_drum_patterns` |  | read | List all built-in 16-step genre drum pattern style names (`trap`, `house`, `boom_bap`, etc.). |
+| `gen_chord_notes` | root?, quality?, inversion? | read | Compute MIDI note numbers for a single chord voicing without modifying FL Studio. |
+| `gen_scale_notes` | root?, scale?, octaves? | read | Compute ascending MIDI note numbers for a named musical scale without modifying FL Studio. |
+| `gen_emit_chord_progression` | channel, progression?, root?, scale?, chord_length_bars?, octave_shift?, pattern?, clear_first? | write ⚠ | Generate a preset Roman-numeral chord progression and write it into a channel's Piano Roll. |
+| `gen_emit_melody` | channel, root?, scale?, length_bars?, note_duration_bars?, octave_range?, seed?, pattern?, clear_first? | write ⚠ | Generate a stepwise in-key melody and write it into a channel's Piano Roll. |
+| `gen_emit_bassline` | channel, progression?, root?, scale?, bar_length?, pattern_style?, pattern?, clear_first? | write ⚠ | Generate a bassline following a progression's roots and write it into a channel's Piano Roll. |
+| `gen_emit_drum_pattern_notes` | style?, midi_map?, step_bars?, repeats?, clear_first? | write ⚠ | Write a 16-step drum groove as individual MIDI notes into the currently open single-channel Piano Roll. |
+| `gen_emit_drum_pattern_step_seq` | channel_map, style?, repeats?, pattern? | write ⚠ | Write a 16-step genre drum groove into FL Studio's Channel Rack step sequencer across multiple drum channels. |
+| `gen_emit_arpeggio` | channel, root?, quality?, direction?, step_bars?, length_bars?, velocity?, octaves?, pattern?, clear_first? | write ⚠ | Generate a multi-octave arpeggio from a named root and chord quality and write it into a Piano Roll. |
 
 ## `voice` — Microphone recording and audio-to-MIDI transcription (6)
 
 | Tool | Parameters | Kind | Description |
 | --- | --- | --- | --- |
-| `voice_open_gui` |  | write | Launch the interactive Voice-to-MIDI GUI (Dear PyGui window). |
-| `voice_list_devices` |  | read | List available microphones (indexes + names + default flag). |
-| `voice_record_and_transcribe` | duration_sec?, device?, min_note_sec?, fmin_hz?, fmax_hz?, polyphonic? | write | Record the mic for `duration_sec` seconds and transcribe what you played. |
-| `voice_transcribe_file` | audio_path, min_note_sec?, fmin_hz?, fmax_hz?, polyphonic? | read | Transcribe an existing audio file (wav / flac / mp3 / ogg) into MIDI notes. |
-| `voice_to_piano_roll` | duration_sec?, bpm?, device?, scale_root?, scale?, transpose_semitones?, quantize_grid_sec?, min_confidence?, min_note_sec?, polyphonic?, clear_first? | write ⚠ | Hum/play a melody into the mic, get it written straight into FL's piano roll. |
-| `voice_notes_to_piano_roll` | notes, bpm?, scale_root?, scale?, transpose_semitones?, quantize_grid_sec?, clear_first? | write ⚠ | Push an already-transcribed note list (from voice_record_and_transcribe) into the piano roll with optional scale snapping / transposition / quantize. |
+| `voice_open_gui` |  | write | Launch the standalone interactive Voice-to-MIDI desktop GUI window in a non-blocking subprocess. |
+| `voice_list_devices` |  | read | List available system audio input devices (indices, names, and default flag) for microphone capture. |
+| `voice_record_and_transcribe` | duration_sec?, device?, min_note_sec?, fmin_hz?, fmax_hz?, polyphonic? | write | Record live microphone audio and transcribe it to timestamped MIDI notes without editing FL Studio yet. |
+| `voice_transcribe_file` | audio_path, min_note_sec?, fmin_hz?, fmax_hz?, polyphonic? | read | Transcribe an existing audio file into timestamped MIDI notes for inspection without modifying FL Studio. |
+| `voice_to_piano_roll` | duration_sec?, bpm?, device?, scale_root?, scale?, transpose_semitones?, quantize_grid_sec?, min_confidence?, min_note_sec?, polyphonic?, clear_first? | write ⚠ | Record live microphone audio, transcribe it, snap/quantize, and write straight into FL's open Piano Roll. |
+| `voice_notes_to_piano_roll` | notes, bpm?, scale_root?, scale?, transpose_semitones?, quantize_grid_sec?, clear_first? | write ⚠ | Convert an already-transcribed second-timed note list into bars and write it into FL's open Piano Roll. |
 
 ## `audio` — Audio analysis, slicing and Drum & Bass workflows (8)
 
 | Tool | Parameters | Kind | Description |
 | --- | --- | --- | --- |
-| `audio_loudness_report` | path, target_lufs? | read | Measure mono/stereo audio: gated LUFS, LRA, true peak, crest, six bands and stereo correlation. Includes mixing flags relative to target_lufs. Undefined metrics are null. |
-| `audio_compare_reference` | mix_path, reference_path | read | Compare two audio files. Deltas are mix minus reference, with level-matched tonal offsets for six bands, stereo and dynamics differences, and prioritized suggestions. |
-| `audio_analyze` | path, extract_melody?, polyphonic? | read | Analyze an audio file: tempo, key, onsets, loudness, (optional) notes. |
-| `audio_slice` | path, output_dir?, max_slices? | write ⚠ | Slice audio at detected onsets; save each slice as WAV on disk. |
-| `audio_melody_to_piano_roll` | path, bpm?, snap_to_detected_key?, transpose_semitones?, min_confidence?, polyphonic?, clear_first?, channel?, pattern? | write ⚠ | Extract notes from an audio file and push them into the FL piano roll. |
-| `gen_list_dnb_styles` |  | read | Return available Drum & Bass drum pattern styles. |
-| `gen_emit_dnb_groove` | style?, repeats?, clear_first?, channel?, pattern? | write ⚠ | Emit a Drum & Bass drum groove to the open piano roll as MIDI note-numbers (36 kick, 38 snare, 42 closed-hat, 46 open-hat, 51 ride). Channel is 0-based and pattern is 1-based. Each repeat is a two-bar loop. clear_first replaces the open piano roll. |
-| `song_to_dnb_flip` | audio_path, target_bpm?, dnb_style?, dnb_bars?, include_melody?, include_bass?, polyphonic?, clear_first?, channel?, pattern?, drum_channel?, bass_channel?, melody_channel? | write ⚠ | One-shot: take any audio file and turn it into a DnB flip in the FL piano roll. |
+| `audio_loudness_report` | path, target_lufs? | read | Measure ITU-R BS.1770 gated LUFS, LRA, true peak (dBTP), crest factor, 6-band tonal balance, and stereo correlation of an audio file. |
+| `audio_compare_reference` | mix_path, reference_path | read | Compare a rendered mix against a reference track across level-matched 6-band tonal balance, loudness, dynamics, and stereo width. |
+| `audio_analyze` | path, extract_melody?, polyphonic? | read | Analyze an audio file offline to detect BPM, musical key, beat/onset timings, loudness, and optional MIDI melody notes. |
+| `audio_slice` | path, output_dir?, max_slices? | write ⚠ | Chop an audio file at detected transient onsets and write up to `max_slices` individual WAV samples to disk. |
+| `audio_melody_to_piano_roll` | path, bpm?, snap_to_detected_key?, transpose_semitones?, min_confidence?, polyphonic?, clear_first?, channel?, pattern? | write ⚠ | Transcribe melody or chords from an existing audio file directly into a channel's FL Studio Piano Roll. |
+| `gen_list_dnb_styles` |  | read | List available 2-bar (32-step) Drum & Bass breakbeat styles (`amen`, `think`, `modern`, `halftime`). |
+| `gen_emit_dnb_groove` | style?, repeats?, clear_first?, channel?, pattern? | write ⚠ | Write a 2-bar 32-step Drum & Bass breakbeat as GM MIDI drum notes into a channel's Piano Roll. |
+| `song_to_dnb_flip` | audio_path, target_bpm?, dnb_style?, dnb_bars?, include_melody?, include_bass?, polyphonic?, clear_first?, channel?, pattern?, drum_channel?, bass_channel?, melody_channel? | write ⚠ | Analyze a source audio track and build a multi-layer Drum & Bass remix sketch (drums, root sub-bass, and key-snapped melody) in FL Studio. |
 
 ## Resources
 

@@ -2,11 +2,22 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
+
+from pydantic import Field
 
 from .. import fl_windows
 from ..bridge_client import get_client
 from ._meta import ToolRegistrar
+
+_PointsNormDesc = (
+    "Ordered list of automation breakpoints `{time_bars: float, value: float}` where "
+    "`time_bars` counts from playback start (>= 0) and `value` is normalized 0.0..1.0."
+)
+_PointsPanDesc = (
+    "Ordered list of automation breakpoints `{time_bars: float, value: float}` where "
+    "`time_bars` counts from playback start (>= 0) and `value` spans -1.0 (left) to +1.0 (right)."
+)
 
 
 def _record(action: str, **params: Any) -> dict[str, Any]:
@@ -24,44 +35,102 @@ def _record(action: str, **params: Any) -> dict[str, Any]:
 
 def register(tools: ToolRegistrar) -> None:
     @tools.write("Record Tempo Automation")
-    def automation_record_tempo(points: list[dict]) -> dict[str, Any]:
-        """Record an automation ramp on the master tempo.
+    def automation_record_tempo(
+        points: Annotated[
+            list[dict],
+            Field(description="Ordered list of `{time_bars: float, bpm: float}` breakpoints (time offset from playback start in bars, target tempo in BPM)."),
+        ],
+    ) -> dict[str, Any]:
+        """Record a live master tempo automation curve into FL Studio across the given `{time_bars, bpm}` points.
 
-        `points`: list of {time_bars: float, bpm: float}. The values are played
-        in live while FL records: in Song mode FL creates automation clips, and
-        in Pattern mode it records into the current (looping) pattern, so keep
-        the points within its length.
-
-        All automation_record_* tools arm FL's Record, play the song from the
-        current position and stop when the last point is written. Times count
-        from when playback starts. If FL asks "What would you like to record?",
-        the tool answers "Notes and automation" on Windows; elsewhere answer it in
-        FL within 20 s. FL records what its recording filter allows: 'Automation'
-        must be enabled there, and with 'Audio into Edison' FL also records audio."""
+        Use for dynamic tempo ramps or drops; use `transport_set_tempo` for a single static
+        project BPM. Arms FL's Record, plays from the current position (in Song mode creates
+        automation clips; in Pattern mode writes into the looping pattern, so keep points
+        within its length), and stops after the final point. Automatically answers FL's
+        "What would you like to record?" prompt with "Notes and automation" on Windows;
+        elsewhere answer it within 20 s and ensure FL's recording filter has Automation enabled.
+        """
         return _record("automation.recordTempo", points=points)
 
     @tools.write("Record Channel Volume Automation")
-    def automation_record_channel_volume(channel: int, points: list[dict]) -> dict[str, Any]:
-        """Record [{time_bars, value}] on a global channel with volume values from 0 to 1."""
+    def automation_record_channel_volume(
+        channel: Annotated[
+            int,
+            Field(description="0-based global Channel Rack index whose volume knob will be automated."),
+        ],
+        points: Annotated[list[dict], Field(description=_PointsNormDesc)],
+    ) -> dict[str, Any]:
+        """Record live pre-mixer volume automation (0.0..1.0) on a 0-based Channel Rack instrument.
+
+        Use for dynamic fades/swells on a channel; use `channel_set_volume` for a static
+        level or `automation_record_mixer_volume` to automate the post-FX Mixer fader.
+        Arms FL's Record, plays from the current playhead until the last `time_bars` point,
+        and stops automatically (creates Song-mode automation clips or Pattern-mode events;
+        auto-answers the Record prompt on Windows).
+        """
         return _record("automation.recordChannelVolume", channel=channel, points=points)
 
     @tools.write("Record Channel Pan Automation")
-    def automation_record_channel_pan(channel: int, points: list[dict]) -> dict[str, Any]:
-        """Record [{time_bars, value}] on a global channel with pan values from -1 (left) to 1 (right)."""
+    def automation_record_channel_pan(
+        channel: Annotated[
+            int,
+            Field(description="0-based global Channel Rack index whose stereo pan knob will be automated."),
+        ],
+        points: Annotated[list[dict], Field(description=_PointsPanDesc)],
+    ) -> dict[str, Any]:
+        """Record live stereo pan automation (-1.0 left to +1.0 right) on a 0-based Channel Rack instrument.
+
+        Use for rhythmic auto-panning or stereo sweeps; use `channel_set_pan` for a fixed
+        pan position. Arms FL's Record, plays live from the current playhead position while
+        injecting REC events, and stops after the last point (auto-answers FL's Record
+        prompt on Windows; revert with `project_undo`).
+        """
         return _record("automation.recordChannelPan", channel=channel, points=points)
 
     @tools.write("Record Mixer Volume Automation")
-    def automation_record_mixer_volume(track: int, points: list[dict]) -> dict[str, Any]:
-        """Record [{time_bars, value}] on a mixer track with volume values from 0 to 1."""
+    def automation_record_mixer_volume(
+        track: Annotated[
+            int,
+            Field(description="Mixer track index whose fader will be automated (0 = Master, 1..N = insert tracks)."),
+        ],
+        points: Annotated[list[dict], Field(description=_PointsNormDesc)],
+    ) -> dict[str, Any]:
+        """Record live post-FX fader automation (0.0..1.0, where 0.8 = 0 dB) on a Mixer track.
+
+        Use for dynamic mix rides, intro fade-ins, or drop boosts; use `mixer_set_volume_db`
+        for static fader levels or `automation_record_channel_volume` for pre-FX channel
+        automation. Arms FL's Record, plays from the current position until the final point,
+        and stops (creates automation clips in Song mode; auto-answers Record prompt on Windows).
+        """
         return _record("automation.recordMixerVolume", track=track, points=points)
 
     @tools.write("Record Plugin Parameter Automation")
-    def automation_record_plugin_param(channel: int,
-                                       param: int,
-                                       points: list[dict],
-                                       slot: int = -1,
-                                       location: Literal["channel", "mixer"] = "channel") -> dict[str, Any]:
-        """Record [{time_bars, value}] for a 0-based plugin parameter using normalized values from 0 to 1."""
+    def automation_record_plugin_param(
+        channel: Annotated[
+            int,
+            Field(description="0-based global Channel Rack index when `location='channel'`, or Mixer track index (0 = Master, 1..N) when `location='mixer'`."),
+        ],
+        param: Annotated[
+            int,
+            Field(description="0-based automatable plugin parameter index (resolve via `plugin_find_param` or `plugin_params`)."),
+        ],
+        points: Annotated[list[dict], Field(description=_PointsNormDesc)],
+        slot: Annotated[
+            int,
+            Field(description="0-based Mixer FX slot index (0..9) when `location='mixer'`; keep -1 when `location='channel'`."),
+        ] = -1,
+        location: Annotated[
+            Literal["channel", "mixer"],
+            Field(description="Target plugin location: 'channel' (Channel Rack synth/generator, default) or 'mixer' (Mixer FX slot)."),
+        ] = "channel",
+    ) -> dict[str, Any]:
+        """Record live normalized automation (0.0..1.0) on any Channel Rack or Mixer FX plugin parameter.
+
+        Use for filter cutoff sweeps, reverb wet throws, or build-up risers; use
+        `plugin_set_param_value` or `plugin_set_param` for a static setting. Arms FL's
+        Record, plays live across `points`, and stops automatically (creates Song-mode
+        automation clips or Pattern-mode events; auto-answers FL's Record prompt on Windows).
+        """
         return _record("automation.recordPluginParam",
                        channel=channel, param=param, slot=slot,
                        location=location, points=points)

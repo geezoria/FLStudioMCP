@@ -328,3 +328,33 @@ def test_batch_validates_all_items_before_sending_and_preserves_results(monkeypa
     out = fn([{"action": "a"}, {"action": "b", "params": {"index": 0}}])
     assert calls == [[("a", {}), ("b", {"index": 0})]]
     assert not out["results"][1]["ok"]
+
+
+def test_tool_schema_and_description_quality(monkeypatch):
+    """Every tool parameter (including nested $defs) and prompt argument has a schema description,
+    and every tool description is dedented and complete."""
+    monkeypatch.setenv("FLMCP_TOOLSETS", "all,unsupported")
+
+    async def exercise():
+        async with Client(build_app()) as client:
+            tools = (await client.list_tools()).tools
+            assert len(tools) == 197
+            for tool in tools:
+                doc = tool.description or ""
+                assert len(doc) >= 120, f"{tool.name} description too short ({len(doc)} chars)"
+                assert "\n        " not in doc, f"{tool.name} description has raw docstring indentation"
+                schema = tool.input_schema or {}
+                for pname, pspec in (schema.get("properties") or {}).items():
+                    assert pspec.get("description", "").strip(), f"{tool.name}.{pname} missing schema description"
+                for dname, dspec in (schema.get("$defs") or {}).items():
+                    for pname, pspec in (dspec.get("properties") or {}).items():
+                        assert pspec.get("description", "").strip(), (
+                            f"{tool.name}.$defs.{dname}.{pname} missing schema description"
+                        )
+            for prompt in (await client.list_prompts()).prompts:
+                for arg in prompt.arguments or []:
+                    assert arg.description and arg.description.strip(), (
+                        f"prompt {prompt.name}.{arg.name} missing description"
+                    )
+
+    run(exercise)

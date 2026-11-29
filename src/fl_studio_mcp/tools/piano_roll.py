@@ -23,58 +23,69 @@ Requirements on user side:
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from ..file_bridge import stage_and_run
 from ._meta import ToolRegistrar
 
+_PRChannelDesc = (
+    "Optional 0-based global Channel Rack index; when provided, opens that channel's Piano Roll "
+    "before running the edit. Omit to target whichever Piano Roll is already open."
+)
+_PRPatternDesc = (
+    "Optional 1-based pattern index to select before opening the Piano Roll; omit to edit the "
+    "currently selected pattern."
+)
+
 
 class NoteFields(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
-    velocity: float | None = None
-    pan: float | None = None
-    slide: bool | None = None
-    porta: bool | None = None
-    color: int | None = None
-    fcut: float | None = None
-    fres: float | None = None
-    pitchofs: int | None = None
-    release: float | None = None
-    muted: bool | None = None
+    velocity: float | None = Field(default=None, description="Normalized note velocity from 0.0 to 1.0 (default ~0.8).")
+    pan: float | None = Field(default=None, description="Per-note pan from 0.0 (left) through 0.5 (center) to 1.0 (right).")
+    slide: bool | None = Field(default=None, description="Enable FL Studio native pitch-slide note flag.")
+    porta: bool | None = Field(default=None, description="Enable FL Studio native portamento note flag.")
+    color: int | None = Field(default=None, description="FL Studio Piano Roll note color / MIDI channel group 0..15.")
+    fcut: float | None = Field(default=None, description="Per-note filter cutoff modifier (0.0..1.0, 0.5 = neutral).")
+    fres: float | None = Field(default=None, description="Per-note filter resonance modifier (0.0..1.0, 0.5 = neutral).")
+    pitchofs: int | None = Field(default=None, description="Fine pitch offset in tenths of a semitone (-120..+120).")
+    release: float | None = Field(default=None, description="Per-note release velocity (0.0..1.0).")
+    muted: bool | None = Field(default=None, description="Mute flag for the note (True = muted in Piano Roll).")
 
 
 class NoteUpdates(NoteFields):
-    velocity_delta: float | None = None
-    duration_bars: float | None = None
-    time_delta_bars: float | None = None
-    transpose: int | None = None
+    velocity_delta: float | None = Field(default=None, description="Relative change added to each matching note's normalized velocity (applied after `velocity` if both are set).")
+    duration_bars: float | None = Field(default=None, description="Replacement note duration in project bars (> 0).")
+    time_delta_bars: float | None = Field(default=None, description="Relative timing shift in project bars (positive = later, negative = earlier).")
+    transpose: int | None = Field(default=None, description="Relative pitch shift in semitones (positive = up, negative = down).")
 
 
 class NoteMatch(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
-    midi: int
-    time_bars: float
+    midi: int = Field(description="Exact MIDI pitch number (0..127) to match.")
+    time_bars: float = Field(description="0-based note start time in project bars (matched within a small tolerance).")
 
 
 class NoteFilter(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
-    midi: int | None = None
-    midi_min: int | None = None
-    midi_max: int | None = None
-    start_bars: float | None = None
-    end_bars: float | None = None
-    color: int | None = None
-    matches: list[NoteMatch] | None = None
+    midi: int | None = Field(default=None, description="Match only notes with this exact MIDI pitch (0..127).")
+    midi_min: int | None = Field(default=None, description="Match notes with MIDI pitch >= `midi_min` (0..127).")
+    midi_max: int | None = Field(default=None, description="Match notes with MIDI pitch <= `midi_max` (0..127).")
+    start_bars: float | None = Field(default=None, description="Inclusive start of bar range filter (0-based project bars).")
+    end_bars: float | None = Field(default=None, description="Exclusive end of bar range filter (0-based project bars).")
+    color: int | None = Field(default=None, description="Match only notes in this FL color group (0..15).")
+    matches: list[NoteMatch] | None = Field(default=None, description="Explicit list of `{midi, time_bars}` targets to match.")
 
 
 def register(tools: ToolRegistrar) -> None:
     @tools.read("Check Piano Roll Bridge")
     def piano_roll_status() -> dict[str, Any]:
-        """Report whether the file-based piano-roll bridge is installed/reachable.
+        """Check whether the `ComposeWithLLM.pyscript` Piano Roll bridge is installed and inspect its last state.
 
-        Use this to verify the pyscript is in place before issuing edits.
+        Use to diagnose Piano Roll script setup or check the last execution output without
+        triggering FL Studio; use `fl_ping` to check both the MIDI bridge and Piano Roll
+        script together. Read-only and runs locally.
         """
         from ..file_bridge import PR_DIR, STATE_FILE, is_installed, read_state
         return {
@@ -85,20 +96,26 @@ def register(tools: ToolRegistrar) -> None:
         }
 
     @tools.write("Add Piano Roll Notes", destructive=True)
-    def piano_roll_add_notes(notes: list[dict],
-                             clear_first: bool = False,
-                             channel: int | None = None,
-                             pattern: int | None = None) -> dict[str, Any]:
-        """Add notes to a channel's piano roll (works WITHOUT MIDI).
+    def piano_roll_add_notes(
+        notes: Annotated[
+            list[dict],
+            Field(description="List of note objects: required `midi` (0..127), `time_bars` (0-based project bars, default 0), `duration_bars` (default 1.0), plus optional `velocity` (0..1), `pan`, `release`, `fcut`, `fres`, `pitchofs` (-120..120), `color` (0..15), `slide`, `porta`, `muted`."),
+        ],
+        clear_first: Annotated[
+            bool,
+            Field(description="If True, erase all existing notes in the target Piano Roll before writing; False (default) appends."),
+        ] = False,
+        channel: Annotated[int | None, Field(description=_PRChannelDesc)] = None,
+        pattern: Annotated[int | None, Field(description=_PRPatternDesc)] = None,
+    ) -> dict[str, Any]:
+        """Write an explicit list of custom MIDI notes directly into a channel's FL Studio Piano Roll.
 
-        `notes`: list of {midi: int, time_bars: float, duration_bars: float,
-                          velocity: 0..1}. MIDI pitches are 0..127. Optional native fields are
-        pan, release, fcut and fres (0..1), pitchofs (-120..120 tenths of a
-        semitone), color (0..15), slide, porta and muted.
-
-        Set clear_first to replace notes. Pass a 0-based channel (and 1-based
-        pattern) to open that piano roll first; otherwise the notes go into the
-        piano roll that is open.
+        Use for bespoke melodies, custom chord voicings, or exact note arrays; prefer
+        `piano_roll_add_chord` for a single chord, `gen_emit_*` for musical generators,
+        `voice_to_piano_roll` / `voice_notes_to_piano_roll` for hummed melodies, or
+        `audio_melody_to_piano_roll` for audio-file transcription. Pass `channel` (and
+        `pattern`) so FL opens the target Piano Roll automatically; verify afterward with
+        `piano_roll_read` and undo with `project_undo`.
         """
         actions: list[dict] = []
         if clear_first:
@@ -115,14 +132,36 @@ def register(tools: ToolRegistrar) -> None:
         return stage_and_run(actions, channel=channel, pattern=pattern)
 
     @tools.write("Add Piano Roll Chord")
-    def piano_roll_add_chord(midi_notes: list[int],
-                             time_bars: float = 0.0,
-                             duration_bars: float = 1.0,
-                             velocity: float = 0.8,
-                             channel: int | None = None,
-                             pattern: int | None = None,
-                             attributes: NoteFields | None = None) -> dict[str, Any]:
-        """Append simultaneous MIDI pitches at a zero-based time in bars, with a shared duration in bars and velocity from 0 to 1."""
+    def piano_roll_add_chord(
+        midi_notes: Annotated[
+            list[int],
+            Field(description="List of simultaneous MIDI note pitches 0..127 forming the chord (e.g. [60, 64, 67] for C major; preview voicings with `gen_chord_notes`)."),
+        ],
+        time_bars: Annotated[
+            float,
+            Field(description="0-based chord start position in project bars (e.g. 0.0 = bar 1 beat 1, 1.0 = bar 2 beat 1)."),
+        ] = 0.0,
+        duration_bars: Annotated[
+            float,
+            Field(description="Shared chord duration in project bars (default 1.0 = one full bar)."),
+        ] = 1.0,
+        velocity: Annotated[
+            float,
+            Field(description="Shared normalized note velocity from 0.0 to 1.0 (default 0.8)."),
+        ] = 0.8,
+        channel: Annotated[int | None, Field(description=_PRChannelDesc)] = None,
+        pattern: Annotated[int | None, Field(description=_PRPatternDesc)] = None,
+        attributes: Annotated[
+            NoteFields | None,
+            Field(description="Optional extra FL Studio native note properties (`pan`, `color`, `slide`, `porta`, `fcut`, `fres`, `pitchofs`, `release`, `muted`) applied to all notes in the chord."),
+        ] = None,
+    ) -> dict[str, Any]:
+        """Append one simultaneous chord of MIDI pitches to a channel's Piano Roll at `time_bars`.
+
+        Use to insert a single custom voicing; use `gen_emit_chord_progression` for a full
+        multi-bar progression or `piano_roll_add_notes` to write multiple chords in one call.
+        Appends without clearing existing notes; undoable via `project_undo`.
+        """
         return stage_and_run([{
             "action": "add_chord",
             "time_bars": time_bars,
@@ -133,16 +172,44 @@ def register(tools: ToolRegistrar) -> None:
         }], channel=channel, pattern=pattern)
 
     @tools.write("Add Piano Roll Arpeggio")
-    def piano_roll_add_arpeggio(midi_notes: list[int],
-                                time_bars: float = 0.0,
-                                step_bars: float = 0.25,
-                                note_duration_bars: float = 0.25,
-                                velocity: float = 0.8,
-                                direction: Literal["up", "down", "updown", "random"] = "up",
-                                repeats: int = 1,
-                                channel: int | None = None,
-                                pattern: int | None = None) -> dict[str, Any]:
-        """Append the given MIDI pitches in sequence. Start, spacing and note duration use project bars."""
+    def piano_roll_add_arpeggio(
+        midi_notes: Annotated[
+            list[int],
+            Field(description="Ordered list of MIDI note pitches (0..127) to step through sequentially."),
+        ],
+        time_bars: Annotated[
+            float,
+            Field(description="0-based start offset in project bars (default 0.0)."),
+        ] = 0.0,
+        step_bars: Annotated[
+            float,
+            Field(description="Time spacing between consecutive arpeggio notes in project bars (e.g. 0.0625 = 16th notes in 4/4, 0.25 = quarter notes)."),
+        ] = 0.25,
+        note_duration_bars: Annotated[
+            float,
+            Field(description="Duration of each individual arpeggio note in project bars (default 0.25)."),
+        ] = 0.25,
+        velocity: Annotated[
+            float,
+            Field(description="Normalized velocity from 0.0 to 1.0 for every generated note (default 0.8)."),
+        ] = 0.8,
+        direction: Annotated[
+            Literal["up", "down", "updown", "random"],
+            Field(description="Arpeggio traversal order: 'up' (as given), 'down' (reversed), 'updown' (bounce without repeating peaks), or 'random'."),
+        ] = "up",
+        repeats: Annotated[
+            int,
+            Field(description="Number of cycles to repeat the arpeggio sequence (>= 1, default 1)."),
+        ] = 1,
+        channel: Annotated[int | None, Field(description=_PRChannelDesc)] = None,
+        pattern: Annotated[int | None, Field(description=_PRPatternDesc)] = None,
+    ) -> dict[str, Any]:
+        """Append a sequenced arpeggio built from explicit MIDI pitches directly into a Piano Roll.
+
+        Use when you already have exact MIDI pitches; prefer `gen_emit_arpeggio` to generate
+        an arpeggio automatically across a named key, scale, and chord progression. Appends
+        without clearing existing notes; verify with `piano_roll_read`.
+        """
         import random
         seq = list(midi_notes)
         if direction == "down":
@@ -165,11 +232,25 @@ def register(tools: ToolRegistrar) -> None:
                              channel=channel, pattern=pattern)
 
     @tools.write("Edit Matching Piano Roll Notes", destructive=True)
-    def piano_roll_edit_notes(updates: NoteUpdates, filters: NoteFilter | None = None,
-                              channel: int | None = None, pattern: int | None = None) -> dict[str, Any]:
-        """Edit matching notes in place. Omit filters for all notes. Start is inclusive, end exclusive.
-        Times use project bars, transpose uses semitones, pitchofs uses tenths of a semitone.
-        Velocity, pan, release, fcut and fres use 0..1. Color is 0..15. Apply velocity_delta after velocity."""
+    def piano_roll_edit_notes(
+        updates: Annotated[
+            NoteUpdates,
+            Field(description="Mutations to apply to each matching note (at least one field required: `velocity`, `velocity_delta`, `duration_bars`, `time_delta_bars`, `transpose`, `pan`, `slide`, `porta`, `color`, `fcut`, `fres`, `pitchofs`, `release`, `muted`)."),
+        ],
+        filters: Annotated[
+            NoteFilter | None,
+            Field(description="Optional filter selecting which notes to modify (`midi`, `midi_min`/`midi_max`, `start_bars`/`end_bars`, `color`, `matches`); omit/None to update every note in the Piano Roll."),
+        ] = None,
+        channel: Annotated[int | None, Field(description=_PRChannelDesc)] = None,
+        pattern: Annotated[int | None, Field(description=_PRPatternDesc)] = None,
+    ) -> dict[str, Any]:
+        """Modify velocity, timing, duration, pitch, or native FL attributes on filtered Piano Roll notes in place.
+
+        Preserves all untouched FL Studio note fields and requires an explicit target
+        (`channel` or open Piano Roll); use `piano_roll_transpose` to shift all notes by
+        semitones quickly, `piano_roll_quantize` for grid snapping, or
+        `piano_roll_delete_notes` to remove notes. Raises if `updates` has no fields set.
+        """
         changes = updates.model_dump(exclude_none=True)
         if not changes:
             raise ValueError("At least one note update is required")
@@ -178,10 +259,20 @@ def register(tools: ToolRegistrar) -> None:
                              channel=channel, pattern=pattern, require_target=True)
 
     @tools.write("Delete Matching Piano Roll Notes", destructive=True, idempotent=True)
-    def piano_roll_delete_notes(notes: list[dict],
-                                channel: int | None = None,
-                                pattern: int | None = None) -> dict[str, Any]:
-        """Delete all notes matching a MIDI pitch and a start within 1/16 quarter note of time_bars."""
+    def piano_roll_delete_notes(
+        notes: Annotated[
+            list[dict],
+            Field(description="List of `{midi: int, time_bars: float}` descriptors identifying notes to delete (matches notes within 1/16 quarter note of `time_bars`)."),
+        ],
+        channel: Annotated[int | None, Field(description=_PRChannelDesc)] = None,
+        pattern: Annotated[int | None, Field(description=_PRPatternDesc)] = None,
+    ) -> dict[str, Any]:
+        """Remove specific notes matching `{midi, time_bars}` from a channel's Piano Roll.
+
+        Read exact pitches and `time_bars` with `piano_roll_read` first to target the right
+        notes; use `piano_roll_clear` to erase every note in the channel's Piano Roll at
+        once. Undoable via `project_undo`.
+        """
         converted = [{"midi": int(n["midi"]),
                       "time_bars": float(n["time_bars"])}
                      for n in notes]
@@ -189,24 +280,54 @@ def register(tools: ToolRegistrar) -> None:
                              channel=channel, pattern=pattern)
 
     @tools.write("Clear Piano Roll", destructive=True, idempotent=True)
-    def piano_roll_clear(channel: int | None = None,
-                         pattern: int | None = None) -> dict[str, Any]:
-        """Remove every note in the (channel's) piano roll."""
+    def piano_roll_clear(
+        channel: Annotated[int | None, Field(description=_PRChannelDesc)] = None,
+        pattern: Annotated[int | None, Field(description=_PRPatternDesc)] = None,
+    ) -> dict[str, Any]:
+        """Delete every note from a single channel's Piano Roll in the active or specified pattern.
+
+        Always pass `channel` (and `pattern`) to avoid wiping the wrong instrument. Use
+        `piano_roll_delete_notes` to remove individual notes, `channel_clear_step_sequence`
+        for step-sequencer grids, or `pattern_clear` to wipe every channel in a pattern.
+        Undoable via `project_undo`.
+        """
         return stage_and_run([{"action": "clear"}], channel=channel, pattern=pattern)
 
     @tools.read("Read Piano Roll Notes")
-    def piano_roll_read(channel: int | None = None,
-                        pattern: int | None = None) -> dict[str, Any]:
-        """Export piano-roll state with note count, pitches, timing in bars and quarters, and velocity."""
+    def piano_roll_read(
+        channel: Annotated[int | None, Field(description=_PRChannelDesc)] = None,
+        pattern: Annotated[int | None, Field(description=_PRPatternDesc)] = None,
+    ) -> dict[str, Any]:
+        """Read all notes currently in a channel's Piano Roll with pitches, bar/quarter timing, duration, and velocity.
+
+        Call before appending or editing notes (to avoid collisions) and after any write to
+        verify results; use `channel_get_step_sequence` instead for Channel Rack step
+        sequencer grids. Runs `ComposeWithLLM.pyscript` in read-only export mode (5 s wait);
+        if `ok=False`, inspect the returned `note` (on macOS without Accessibility
+        permission, trigger Tools > Scripts > ComposeWithLLM once in FL).
+        """
         return stage_and_run([{"action": "export_only"}], wait_sec=5.0,
                              channel=channel, pattern=pattern)
 
     @tools.write("Quantize Piano Roll Notes", destructive=True)
-    def piano_roll_quantize(grid_bars: float = 0.25,
-                            strength: float = 1.0,
-                            channel: int | None = None,
-                            pattern: int | None = None) -> dict[str, Any]:
-        """Move note starts toward a grid spaced in bars. Strength 0 leaves notes unchanged and 1 snaps fully."""
+    def piano_roll_quantize(
+        grid_bars: Annotated[
+            float,
+            Field(description="Quantization grid spacing in project bars (e.g. 0.0625 = 1/16 note in 4/4, 0.125 = 1/8 note, 0.25 = quarter note)."),
+        ] = 0.25,
+        strength: Annotated[
+            float,
+            Field(description="Pull strength from 0.0 (no change) to 1.0 (hard snap onto grid; default 1.0)."),
+        ] = 1.0,
+        channel: Annotated[int | None, Field(description=_PRChannelDesc)] = None,
+        pattern: Annotated[int | None, Field(description=_PRPatternDesc)] = None,
+    ) -> dict[str, Any]:
+        """Snap Piano Roll note start times toward a bar-based musical grid with configurable strength.
+
+        Use when you need a specific grid subdivision or partial groove-preserving strength;
+        use `channel_quick_quantize` for instant native FL quantize without opening the
+        Piano Roll, or `piano_roll_humanize` to add subtle timing feel. Undoable via `project_undo`.
+        """
         return stage_and_run([{
             "action": "quantize",
             "grid_bars": grid_bars,
@@ -214,19 +335,43 @@ def register(tools: ToolRegistrar) -> None:
         }], channel=channel, pattern=pattern)
 
     @tools.write("Transpose Piano Roll Notes", destructive=True)
-    def piano_roll_transpose(semitones: int,
-                             channel: int | None = None,
-                             pattern: int | None = None) -> dict[str, Any]:
-        """Shift every note by N semitones."""
+    def piano_roll_transpose(
+        semitones: Annotated[
+            int,
+            Field(description="Signed pitch shift in semitones applied to every note (e.g. +12 = up one octave, -2 = down a whole step)."),
+        ],
+        channel: Annotated[int | None, Field(description=_PRChannelDesc)] = None,
+        pattern: Annotated[int | None, Field(description=_PRPatternDesc)] = None,
+    ) -> dict[str, Any]:
+        """Transpose every note in a channel's Piano Roll up or down by an integer number of semitones.
+
+        Use to shift an entire melodic or chord part to a new key or octave; use
+        `piano_roll_edit_notes` with `filters` + `transpose` to shift only selected notes,
+        or `channel_set_pitch` to adjust the live pitch knob without moving MIDI notes.
+        Notes clamp to MIDI 0..127; undoable via `project_undo`.
+        """
         return stage_and_run([{"action": "transpose", "semitones": int(semitones)}],
                              channel=channel, pattern=pattern)
 
     @tools.write("Humanize Piano Roll Notes", destructive=True)
-    def piano_roll_humanize(timing_jitter_bars: float = 0.02,
-                            velocity_jitter: float = 0.1,
-                            channel: int | None = None,
-                            pattern: int | None = None) -> dict[str, Any]:
-        """Randomize note starts by timing_jitter_bars and normalized velocities by velocity_jitter."""
+    def piano_roll_humanize(
+        timing_jitter_bars: Annotated[
+            float,
+            Field(description="Maximum random start-time offset in project bars (default 0.02; ~0.005–0.015 is subtle in 4/4)."),
+        ] = 0.02,
+        velocity_jitter: Annotated[
+            float,
+            Field(description="Maximum random normalized velocity variation in 0.0..1.0 (default 0.1)."),
+        ] = 0.1,
+        channel: Annotated[int | None, Field(description=_PRChannelDesc)] = None,
+        pattern: Annotated[int | None, Field(description=_PRPatternDesc)] = None,
+    ) -> dict[str, Any]:
+        """Add controlled random timing and velocity micro-variations to Piano Roll notes for natural feel.
+
+        Use after quantized note entry or generators to soften robotic phrasing; use
+        `channel_set_swing` for rhythmic swing across step-sequenced patterns, or
+        `piano_roll_quantize` to tighten timing back toward the grid. Undoable via `project_undo`.
+        """
         return stage_and_run([{
             "action": "humanize",
             "timing_jitter_bars": timing_jitter_bars,
@@ -234,12 +379,28 @@ def register(tools: ToolRegistrar) -> None:
         }], channel=channel, pattern=pattern)
 
     @tools.write("Duplicate Piano Roll Notes")
-    def piano_roll_duplicate(source_time_bars: float,
-                             length_bars: float,
-                             dest_time_bars: float,
-                             channel: int | None = None,
-                             pattern: int | None = None) -> dict[str, Any]:
-        """Append a copy of notes starting inside the source range. Source, length and destination are in bars."""
+    def piano_roll_duplicate(
+        source_time_bars: Annotated[
+            float,
+            Field(description="0-based start of the source bar window to copy from (inclusive)."),
+        ],
+        length_bars: Annotated[
+            float,
+            Field(description="Length of the source bar window in project bars (> 0, e.g. 2.0 copies 2 bars)."),
+        ],
+        dest_time_bars: Annotated[
+            float,
+            Field(description="0-based destination bar offset where the copied notes will be placed (e.g. 2.0)."),
+        ],
+        channel: Annotated[int | None, Field(description=_PRChannelDesc)] = None,
+        pattern: Annotated[int | None, Field(description=_PRPatternDesc)] = None,
+    ) -> dict[str, Any]:
+        """Copy all Piano Roll notes starting within `[source_time_bars, source_time_bars + length_bars)` to `dest_time_bars`.
+
+        Use to extend a phrase on one channel (e.g. copying bars 0–2 to bars 2–4 before
+        adding a variation); use `pattern_duplicate_data` to double every channel in the
+        entire pattern at once. Appends at `dest_time_bars` without clearing existing notes.
+        """
         return stage_and_run([{
             "action": "duplicate",
             "source_time_bars": source_time_bars,

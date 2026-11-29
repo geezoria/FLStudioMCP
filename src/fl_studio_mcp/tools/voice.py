@@ -11,7 +11,9 @@ Workflow:
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Annotated, Any, Optional
+
+from pydantic import Field
 
 from ..file_bridge import stage_and_run
 from ..voice_to_midi import (
@@ -68,12 +70,12 @@ def _notes_to_dicts(notes: list[Note]) -> list[dict]:
 def register(tools: ToolRegistrar) -> None:
     @tools.write("Open Voice Transcription Window")
     def voice_open_gui() -> dict[str, Any]:
-        """Launch the interactive Voice-to-MIDI GUI (Dear PyGui window).
+        """Launch the standalone interactive Voice-to-MIDI desktop GUI window in a non-blocking subprocess.
 
-        Starts a subprocess so the MCP server doesn't block. The window has
-        live waveform, live pitch detection, post-processing controls
-        (scale snap / quantize / transpose / confidence filter) and a 'Send
-        to FL Studio' button.
+        Use when the user wants visual live waveform/pitch feedback and interactive sliders
+        (scale snap, quantize, transpose, confidence filter) before clicking 'Send to FL Studio'.
+        Use `voice_record_and_transcribe` or `voice_to_piano_roll` for headless chat-driven
+        capture. Requires the optional `[audio]` and `[gui]` extras; returns `ok=False` if missing.
         """
         err = ensure_audio_deps(need_mic=True)
         if err:
@@ -99,7 +101,12 @@ def register(tools: ToolRegistrar) -> None:
 
     @tools.read("List Microphone Devices")
     def voice_list_devices() -> dict[str, Any]:
-        """List available microphones (indexes + names + default flag)."""
+        """List available system audio input devices (indices, names, and default flag) for microphone capture.
+
+        Call before `voice_record_and_transcribe` or `voice_to_piano_roll` to pick a specific
+        `device` index when multiple microphones/interfaces exist. Requires the `[audio]`
+        extra; returns `ok=False` with install guidance if missing.
+        """
         err = ensure_audio_deps(need_mic=True)
         if err:
             return {"ok": False, "error": err, "devices": []}
@@ -107,22 +114,38 @@ def register(tools: ToolRegistrar) -> None:
 
     @tools.write("Record and Transcribe Microphone")
     def voice_record_and_transcribe(
-        duration_sec: float = 8.0,
-        device: int | None = None,
-        min_note_sec: float = 0.08,
-        fmin_hz: float = 65.0,
-        fmax_hz: float = 1200.0,
-        polyphonic: bool = False,
+        duration_sec: Annotated[
+            float,
+            Field(description="Microphone recording length in seconds (default 8.0)."),
+        ] = 8.0,
+        device: Annotated[
+            int | None,
+            Field(description="Optional audio input device index from `voice_list_devices`; omit/None to use the system default mic."),
+        ] = None,
+        min_note_sec: Annotated[
+            float,
+            Field(description="Minimum note duration in seconds; shorter pitch glitches are discarded (default 0.08)."),
+        ] = 0.08,
+        fmin_hz: Annotated[
+            float,
+            Field(description="Lowest pitch frequency to detect in Hz (default 65.0 ≈ C2)."),
+        ] = 65.0,
+        fmax_hz: Annotated[
+            float,
+            Field(description="Highest pitch frequency to detect in Hz (default 1200.0 ≈ D6)."),
+        ] = 1200.0,
+        polyphonic: Annotated[
+            bool,
+            Field(description="If False (default), use monophonic pyin (best for humming/singing); if True, use Spotify Basic Pitch for chords/polyphonic instruments (requires `[polyphonic]` extra)."),
+        ] = False,
     ) -> dict[str, Any]:
-        """Record the mic for `duration_sec` seconds and transcribe what you played.
+        """Record live microphone audio and transcribe it to timestamped MIDI notes without editing FL Studio yet.
 
-        Returns raw notes + the temp WAV path. Use this when you want to inspect
-        the transcription before touching the piano roll. 3 short + 1 long
-        beep plays at start, 1 beep at stop.
-
-        `polyphonic=True` uses Spotify Basic Pitch (chords / overlapping notes —
-        guitar strums, piano, etc.); needs the `polyphonic` extra. Default is the
-        lightweight monophonic pyin engine (one note at a time — humming).
+        First step of the safe two-step voice workflow: review note count, timing, and
+        confidence first, then push cleaned notes into FL via `voice_notes_to_piano_roll`.
+        Use `voice_to_piano_roll` for a single-call capture-and-write, or
+        `voice_transcribe_file` for an existing audio file. Plays a countdown beep (3 short
+        + 1 long) at start and 1 beep at stop; requires the `[audio]` extra.
         """
         err = _check_deps(polyphonic, need_mic=True)
         if err:
@@ -138,16 +161,33 @@ def register(tools: ToolRegistrar) -> None:
 
     @tools.read("Transcribe Audio File to Notes")
     def voice_transcribe_file(
-        audio_path: str,
-        min_note_sec: float = 0.08,
-        fmin_hz: float = 65.0,
-        fmax_hz: float = 1200.0,
-        polyphonic: bool = False,
+        audio_path: Annotated[
+            str,
+            Field(description="Path to an existing WAV, FLAC, MP3, or OGG audio file to transcribe."),
+        ],
+        min_note_sec: Annotated[
+            float,
+            Field(description="Minimum note duration in seconds; shorter fragments are discarded (default 0.08)."),
+        ] = 0.08,
+        fmin_hz: Annotated[
+            float,
+            Field(description="Lowest pitch frequency to track in Hz (default 65.0 ≈ C2)."),
+        ] = 65.0,
+        fmax_hz: Annotated[
+            float,
+            Field(description="Highest pitch frequency to track in Hz (default 1200.0 ≈ D6)."),
+        ] = 1200.0,
+        polyphonic: Annotated[
+            bool,
+            Field(description="If False (default), extract a single monophonic line with pyin; if True, transcribe chords/full mixes with Spotify Basic Pitch (requires `[polyphonic]` extra)."),
+        ] = False,
     ) -> dict[str, Any]:
-        """Transcribe an existing audio file (wav / flac / mp3 / ogg) into MIDI notes.
+        """Transcribe an existing audio file into timestamped MIDI notes for inspection without modifying FL Studio.
 
-        `polyphonic=True` uses Spotify Basic Pitch (chords / full-mix content);
-        needs the `polyphonic` extra. Default is the monophonic pyin engine.
+        Use when you want to inspect or filter extracted notes before writing them with
+        `voice_notes_to_piano_roll`; use `audio_melody_to_piano_roll` to transcribe and
+        write directly into a Piano Roll in one call, or `audio_analyze` to also detect BPM,
+        musical key, and onsets. Requires the `[audio]` extra (and `[polyphonic]` if `polyphonic=True`).
         """
         err = _check_deps(polyphonic, need_mic=False)
         if err:
@@ -162,38 +202,58 @@ def register(tools: ToolRegistrar) -> None:
 
     @tools.write("Record Melody to Piano Roll", destructive=True)
     def voice_to_piano_roll(
-        duration_sec: float = 8.0,
-        bpm: float = 120.0,
-        device: int | None = None,
-        scale_root: Optional[str] = None,
-        scale: Optional[str] = None,
-        transpose_semitones: int = 0,
-        quantize_grid_sec: Optional[float] = None,
-        min_confidence: float = 0.35,
-        min_note_sec: float = 0.08,
-        polyphonic: bool = False,
-        clear_first: bool = True,
+        duration_sec: Annotated[
+            float,
+            Field(description="Microphone capture duration in seconds (default 8.0)."),
+        ] = 8.0,
+        bpm: Annotated[
+            float,
+            Field(description="Tempo in BPM used to convert recorded seconds into Piano Roll bars (match FL's BPM from `transport_status`)."),
+        ] = 120.0,
+        device: Annotated[
+            int | None,
+            Field(description="Optional audio input device index from `voice_list_devices`; omit/None for system default mic."),
+        ] = None,
+        scale_root: Annotated[
+            Optional[str],
+            Field(description="Optional key root pitch class without octave (e.g. 'C', 'F#', 'Bb'); when paired with `scale`, snaps notes to key."),
+        ] = None,
+        scale: Annotated[
+            Optional[str],
+            Field(description="Optional scale name from `gen_list_scales` (e.g. 'minor', 'major', 'dorian'); applied only when `scale_root` is also given."),
+        ] = None,
+        transpose_semitones: Annotated[
+            int,
+            Field(description="Signed semitone shift applied to all transcribed notes before scale snapping (default 0)."),
+        ] = 0,
+        quantize_grid_sec: Annotated[
+            Optional[float],
+            Field(description="Optional quantization grid spacing in seconds (e.g. 0.125 = 16th note at 120 BPM, 0.25 = 8th note); omit/None to keep live timing."),
+        ] = None,
+        min_confidence: Annotated[
+            float,
+            Field(description="Confidence threshold 0.0..1.0 below which uncertain notes are dropped (default 0.35)."),
+        ] = 0.35,
+        min_note_sec: Annotated[
+            float,
+            Field(description="Minimum note duration in seconds; shorter artifacts are ignored (default 0.08)."),
+        ] = 0.08,
+        polyphonic: Annotated[
+            bool,
+            Field(description="If False (default), use monophonic pyin for humming; if True, use Spotify Basic Pitch for chords/polyphonic playing (requires `[polyphonic]` extra)."),
+        ] = False,
+        clear_first: Annotated[
+            bool,
+            Field(description="If True (default), clear the currently open Piano Roll before writing transcribed notes."),
+        ] = True,
     ) -> dict[str, Any]:
-        """Hum/play a melody into the mic, get it written straight into FL's piano roll.
+        """Record live microphone audio, transcribe it, snap/quantize, and write straight into FL's open Piano Roll.
 
-        Args:
-            duration_sec:   how long to record.
-            bpm:            used to convert seconds -> bars. Match your FL tempo.
-            device:         mic index (see voice_list_devices); None = default.
-            scale_root:     e.g. "C", "F#", "Bb". If given, notes are snapped.
-            scale:          e.g. "minor", "major", "dorian". One of
-                            gen_list_scales. Used only when scale_root is given.
-            transpose_semitones: shift all notes up/down after transcription.
-            quantize_grid_sec: snap note starts to this grid (e.g. 0.125 = 1/16
-                            at 120 BPM, 0.25 = 1/8, 0.5 = 1/4). None = off.
-            min_confidence: drop notes where the engine was uncertain (0..1).
-            min_note_sec:   drop notes shorter than this many seconds.
-            polyphonic:     use Spotify Basic Pitch (chords / overlapping notes —
-                            needs the `polyphonic` extra). Default = monophonic pyin.
-            clear_first:    clear the open piano roll before writing.
-
-        Returns:
-            {ok, notes_written, piano_roll_state, wav_path, transcription_count}
+        One-shot live-mic alternative to `voice_record_and_transcribe` +
+        `voice_notes_to_piano_roll` (use the two-step pair when you want to inspect the
+        transcription before touching the Piano Roll; use `piano_roll_add_notes` for explicit
+        note lists or `audio_melody_to_piano_roll` for audio files). Open the target
+        instrument's Piano Roll first (`ui_open_piano_roll_for_channel`); requires `[audio]`.
         """
         import time as _t
 
@@ -267,20 +327,42 @@ def register(tools: ToolRegistrar) -> None:
 
     @tools.write("Write Transcribed Notes to Piano Roll", destructive=True)
     def voice_notes_to_piano_roll(
-        notes: list[dict],
-        bpm: float = 120.0,
-        scale_root: Optional[str] = None,
-        scale: Optional[str] = None,
-        transpose_semitones: int = 0,
-        quantize_grid_sec: Optional[float] = None,
-        clear_first: bool = True,
+        notes: Annotated[
+            list[dict],
+            Field(description="List of second-timed note objects `{midi: int, start_sec: float, duration_sec: float, velocity?: 0..1, confidence?: 0..1}` returned by `voice_record_and_transcribe` or `voice_transcribe_file`."),
+        ],
+        bpm: Annotated[
+            float,
+            Field(description="Project tempo in BPM used to convert `start_sec`/`duration_sec` into Piano Roll bars (default 120.0)."),
+        ] = 120.0,
+        scale_root: Annotated[
+            Optional[str],
+            Field(description="Optional key root pitch class (e.g. 'C', 'A', 'F#'); paired with `scale` to snap pitches into key."),
+        ] = None,
+        scale: Annotated[
+            Optional[str],
+            Field(description="Optional scale name from `gen_list_scales` (applied only when `scale_root` is also given)."),
+        ] = None,
+        transpose_semitones: Annotated[
+            int,
+            Field(description="Signed semitone offset applied before scale snapping (default 0)."),
+        ] = 0,
+        quantize_grid_sec: Annotated[
+            Optional[float],
+            Field(description="Optional grid spacing in seconds to snap note starts (omit/None to keep original timing)."),
+        ] = None,
+        clear_first: Annotated[
+            bool,
+            Field(description="If True (default), clear the currently open Piano Roll before writing; set False to append."),
+        ] = True,
     ) -> dict[str, Any]:
-        """Push an already-transcribed note list (from voice_record_and_transcribe)
-        into the piano roll with optional scale snapping / transposition / quantize.
+        """Convert an already-transcribed second-timed note list into bars and write it into FL's open Piano Roll.
 
-        Useful when you want Claude to inspect the raw transcription first,
-        tweak it, then send a cleaned-up version. This tool is pure-Python and
-        does NOT require the audio extras.
+        Second step after `voice_record_and_transcribe` or `voice_transcribe_file` so you
+        can inspect/filter raw notes before editing FL Studio; use `piano_roll_add_notes`
+        instead when your notes are already timed in bars, or `voice_to_piano_roll` for a
+        single-step mic capture. Pure Python (no `[audio]` extra required); open the target
+        Piano Roll first with `ui_open_piano_roll_for_channel`.
         """
         if scale_root and scale and scale not in SCALE_INTERVALS:
             return {"ok": False,

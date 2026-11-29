@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from textwrap import dedent
+from typing import Annotated
 
 from mcp.server.mcpserver import MCPServer
+from pydantic import Field
 
 _START = (
     "Start with fl_ping. If a required tool is unavailable, use fl_list_toolsets "
@@ -15,7 +17,11 @@ _START = (
 
 def register(mcp: MCPServer) -> None:
     @mcp.prompt(title="Make a Beat")
-    def make_beat(genre: str, bpm: str, bars: str) -> str:
+    def make_beat(
+        genre: Annotated[str, Field(description="Target drum groove style or genre (e.g. 'trap', 'house', 'boom_bap', 'drum_and_bass').")],
+        bpm: Annotated[str, Field(description="Target project tempo in beats per minute (e.g. '124', '140', '174').")],
+        bars: Annotated[str, Field(description="Desired loop length in bars (e.g. '4', '8').")],
+    ) -> str:
         """Build and verify a drum groove for a genre, tempo and loop length."""
         return _START + dedent(f"""\
             Make a {genre} beat at {bpm} BPM for {bars} bars.
@@ -39,7 +45,10 @@ def register(mcp: MCPServer) -> None:
             """)
 
     @mcp.prompt(title="Write a Chord Progression")
-    def write_chord_progression(key: str, mood: str) -> str:
+    def write_chord_progression(
+        key: Annotated[str, Field(description="Musical key and scale (e.g. 'A minor', 'F# minor', 'C major').")],
+        mood: Annotated[str, Field(description="Harmonic feel or mood to guide progression and voicing choices (e.g. 'dreamy', 'dark', 'uplifting').")],
+    ) -> str:
         """Choose, voice and verify a chord progression in the requested key and mood."""
         return _START + dedent(f"""\
             Write a chord progression in {key} with a {mood} mood.
@@ -78,7 +87,9 @@ def register(mcp: MCPServer) -> None:
             """)
 
     @mcp.prompt(title="Flip Audio to Drum & Bass")
-    def flip_song_to_dnb(path: str) -> str:
+    def flip_song_to_dnb(
+        path: Annotated[str, Field(description="Filesystem path to the source audio file (WAV, MP3, FLAC, OGG) to remix.")],
+    ) -> str:
         """Analyze an audio file and make a short Drum & Bass sketch in FL Studio."""
         return _START + dedent(f"""\
             Make a four-bar Drum & Bass sketch using this source audio file: `{path}`.

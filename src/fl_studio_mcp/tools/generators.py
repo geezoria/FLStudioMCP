@@ -8,11 +8,17 @@ drop in a full beat or progression without reasoning about MIDI numbers.
 from __future__ import annotations
 
 import random
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
+
+from pydantic import Field
 
 from ..bridge_client import RPCError, get_client
 from ..file_bridge import stage_and_run
 from ._meta import ToolRegistrar
+
+_GenChannelDesc = "0-based global Channel Rack index whose Piano Roll will receive the generated notes."
+_GenPatternDesc = "Optional 1-based pattern index to select before writing; omit/None to write into the currently selected pattern."
+_GenClearDesc = "If True (default), clear existing notes in the target Piano Roll before writing; set False to append."
 
 
 def _emit_notes_to_piano_roll(notes_bars: list[dict], clear_first: bool = True,
@@ -167,37 +173,87 @@ DRUM_PATTERNS: dict[str, dict[int, list[int]]] = {
 def register(tools: ToolRegistrar) -> None:
     @tools.read("List Scales")
     def gen_list_scales() -> dict[str, Any]:
-        """Return all supported scale names."""
+        """List all built-in musical scale names supported by the generator and voice scale-snap tools.
+
+        Call before `gen_scale_notes`, `gen_emit_melody`, `gen_emit_chord_progression`, or
+        `voice_to_piano_roll` when you need a valid `scale` string. Pure Python; runs locally
+        without connecting to FL Studio.
+        """
         return {"scales": list(SCALES.keys())}
 
     @tools.read("List Chord Qualities")
     def gen_list_chord_qualities() -> dict[str, Any]:
-        """Return all supported chord quality names."""
+        """List all supported chord quality names (e.g. `maj`, `min`, `maj7`, `min9`, `sus4`).
+
+        Call before `gen_chord_notes` or `gen_emit_arpeggio` to pick a valid `quality`.
+        Pure Python; runs locally without connecting to FL Studio.
+        """
         return {"qualities": list(CHORDS.keys())}
 
     @tools.read("List Chord Progressions")
     def gen_list_progressions() -> dict[str, Any]:
-        """Return all built-in Roman-numeral progressions."""
+        """List all built-in Roman-numeral chord progression templates (e.g. `I-V-vi-IV`, `ii-V-I`).
+
+        Call before `gen_emit_chord_progression` or `gen_emit_bassline` to choose a valid
+        `progression` key. Pure Python; runs locally without connecting to FL Studio.
+        """
         return {"progressions": list(COMMON_PROGRESSIONS.keys())}
 
     @tools.read("List Drum Patterns")
     def gen_list_drum_patterns() -> dict[str, Any]:
-        """Return all built-in drum patterns."""
+        """List all built-in 16-step genre drum pattern style names (`trap`, `house`, `boom_bap`, etc.).
+
+        Pass a returned style name to `gen_emit_drum_pattern_step_seq` (for Channel Rack
+        step-sequencer grids) or `gen_emit_drum_pattern_notes` (for Piano Roll drum kits);
+        call `gen_list_dnb_styles` instead for specialized 2-bar Drum & Bass breakbeats.
+        """
         return {"patterns": list(DRUM_PATTERNS.keys())}
 
     @tools.read("Preview Chord Notes")
-    def gen_chord_notes(root: str = "C4",
-                       quality: str = "maj",
-                       inversion: int = 0) -> dict[str, Any]:
-        """Preview MIDI pitches for a chord. Supply a root with octave (e.g. C4) and a quality from gen_list_chord_qualities."""
+    def gen_chord_notes(
+        root: Annotated[
+            str,
+            Field(description="Root pitch with octave using sharps or flats (e.g. 'C4', 'F#3', 'Bb4'; C4 = MIDI 60)."),
+        ] = "C4",
+        quality: Annotated[
+            str,
+            Field(description="Chord quality from `gen_list_chord_qualities` (e.g. 'maj', 'min', 'min7', 'maj9', 'sus2')."),
+        ] = "maj",
+        inversion: Annotated[
+            int,
+            Field(description="Chord inversion count (0 = root position, 1 = first inversion, 2 = second inversion)."),
+        ] = 0,
+    ) -> dict[str, Any]:
+        """Compute MIDI note numbers for a single chord voicing without modifying FL Studio.
+
+        Use to build custom voice-leading before calling `piano_roll_add_chord` or
+        `piano_roll_add_notes`; use `gen_emit_chord_progression` to write a full progression
+        directly. Pure Python; raises on invalid `root` or unknown `quality`.
+        """
         root_midi = _parse_root(root)
         return {"notes": _chord_midi(root_midi, quality, inversion)}
 
     @tools.read("Preview Scale Notes")
-    def gen_scale_notes(root: str = "C4",
-                       scale: str = "minor",
-                       octaves: int = 1) -> dict[str, Any]:
-        """Preview ascending MIDI pitches for the named scale and octave count, from a root such as C4 to the final octave root."""
+    def gen_scale_notes(
+        root: Annotated[
+            str,
+            Field(description="Starting root pitch with octave (e.g. 'A3', 'C4', 'F#4')."),
+        ] = "C4",
+        scale: Annotated[
+            str,
+            Field(description="Scale name from `gen_list_scales` (e.g. 'minor', 'major', 'dorian', 'minor_pent')."),
+        ] = "minor",
+        octaves: Annotated[
+            int,
+            Field(description="Number of ascending octaves to generate (>= 1; includes the closing octave root)."),
+        ] = 1,
+    ) -> dict[str, Any]:
+        """Compute ascending MIDI note numbers for a named musical scale without modifying FL Studio.
+
+        Use to inspect in-key pitches before composing custom note lists with
+        `piano_roll_add_notes`; use `gen_emit_melody` to generate and write a melody
+        directly. Pure Python; raises on invalid `root` or unknown `scale`.
+        """
         root_midi = _parse_root(root)
         iv = SCALES[scale]
         notes: list[int] = []
@@ -208,15 +264,38 @@ def register(tools: ToolRegistrar) -> None:
         return {"notes": notes}
 
     @tools.write("Write Chord Progression", destructive=True)
-    def gen_emit_chord_progression(channel: int,
-                                  progression: str = "I-V-vi-IV",
-                                  root: str = "C4",
-                                  scale: str = "major",
-                                  chord_length_bars: float = 1.0,
-                                  octave_shift: int = 0,
-                                  pattern: int | None = None,
-                                  clear_first: bool = True) -> dict[str, Any]:
-        """Write a preset chord progression with the given root, scale and duration per chord in bars. clear_first replaces existing notes."""
+    def gen_emit_chord_progression(
+        channel: Annotated[int, Field(description=_GenChannelDesc)],
+        progression: Annotated[
+            str,
+            Field(description="Roman-numeral progression template from `gen_list_progressions` (e.g. 'I-V-vi-IV', 'i-VII-VI-V', 'ii-V-I')."),
+        ] = "I-V-vi-IV",
+        root: Annotated[
+            str,
+            Field(description="Key root pitch with octave (e.g. 'C4', 'A3', 'F#4')."),
+        ] = "C4",
+        scale: Annotated[
+            str,
+            Field(description="Scale name from `gen_list_scales` matching the progression (e.g. 'major' or 'minor')."),
+        ] = "major",
+        chord_length_bars: Annotated[
+            float,
+            Field(description="Duration of each chord in project bars (default 1.0 = one bar per chord)."),
+        ] = 1.0,
+        octave_shift: Annotated[
+            int,
+            Field(description="Optional whole-octave transpose applied to all chords (e.g. -1 or +1; default 0)."),
+        ] = 0,
+        pattern: Annotated[int | None, Field(description=_GenPatternDesc)] = None,
+        clear_first: Annotated[bool, Field(description=_GenClearDesc)] = True,
+    ) -> dict[str, Any]:
+        """Generate a preset Roman-numeral chord progression and write it into a channel's Piano Roll.
+
+        Use for quick diatonic progressions; use `piano_roll_add_notes` (with
+        `gen_chord_notes`) for custom voicings, inversions, or non-diatonic harmony, and
+        pair with `gen_emit_bassline` using the same `progression`/`root`/`scale`. Defaults
+        to `clear_first=True` (replaces existing notes on `channel`); verify via `piano_roll_read`.
+        """
         if progression not in COMMON_PROGRESSIONS:
             raise ValueError(f"unknown progression: {progression}; see gen_list_progressions")
         if scale not in SCALES:
@@ -237,16 +316,42 @@ def register(tools: ToolRegistrar) -> None:
                                          channel=channel, pattern=pattern)
 
     @tools.write("Write Scale Melody", destructive=True)
-    def gen_emit_melody(channel: int,
-                        root: str = "C4",
-                        scale: str = "minor",
-                        length_bars: float = 4.0,
-                        note_duration_bars: float = 0.25,
-                        octave_range: int = 2,
-                        seed: int | None = None,
-                        pattern: int | None = None,
-                        clear_first: bool = True) -> dict[str, Any]:
-        """Write a scale-constrained melody. Set length and nominal note duration in bars. Supply a seed to repeat the generated melody."""
+    def gen_emit_melody(
+        channel: Annotated[int, Field(description=_GenChannelDesc)],
+        root: Annotated[
+            str,
+            Field(description="Scale root pitch with octave (e.g. 'A4', 'C4')."),
+        ] = "C4",
+        scale: Annotated[
+            str,
+            Field(description="Scale name from `gen_list_scales` (e.g. 'minor', 'minor_pent', 'dorian')."),
+        ] = "minor",
+        length_bars: Annotated[
+            float,
+            Field(description="Total melody length in project bars (default 4.0)."),
+        ] = 4.0,
+        note_duration_bars: Annotated[
+            float,
+            Field(description="Nominal rhythmic step / note spacing in project bars (e.g. 0.125 = 8th notes, 0.25 = quarter notes)."),
+        ] = 0.25,
+        octave_range: Annotated[
+            int,
+            Field(description="Number of octaves above `root` to draw melody notes from (default 2)."),
+        ] = 2,
+        seed: Annotated[
+            int | None,
+            Field(description="Optional integer random seed for reproducible melodic phrases; omit for a fresh variation each call."),
+        ] = None,
+        pattern: Annotated[int | None, Field(description=_GenPatternDesc)] = None,
+        clear_first: Annotated[bool, Field(description=_GenClearDesc)] = True,
+    ) -> dict[str, Any]:
+        """Generate a stepwise in-key melody and write it into a channel's Piano Roll.
+
+        Use to sketch an instant scale-locked melody idea (supply `seed` to reproduce);
+        use `piano_roll_add_notes` for exact hand-crafted melodies, `voice_to_piano_roll`
+        for hummed melodies, or `audio_melody_to_piano_roll` for melodies extracted from
+        audio files. Defaults to `clear_first=True`; verify with `piano_roll_read`.
+        """
         if scale not in SCALES:
             raise ValueError(f"unknown scale: {scale}")
         rnd = random.Random(seed)
@@ -270,15 +375,37 @@ def register(tools: ToolRegistrar) -> None:
                                          channel=channel, pattern=pattern)
 
     @tools.write("Write Bassline", destructive=True)
-    def gen_emit_bassline(channel: int,
-                          progression: str = "i-VII-VI-V",
-                          root: str = "C2",
-                          scale: str = "minor",
-                          bar_length: float = 1.0,
-                          pattern_style: Literal["root", "octaves", "walking", "eighths"] = "octaves",
-                          pattern: int | None = None,
-                          clear_first: bool = True) -> dict[str, Any]:
-        """Write a bassline following the selected progression's roots. bar_length sets the duration per chord in bars."""
+    def gen_emit_bassline(
+        channel: Annotated[int, Field(description=_GenChannelDesc)],
+        progression: Annotated[
+            str,
+            Field(description="Roman-numeral progression from `gen_list_progressions` whose roots the bass follows (e.g. 'i-VII-VI-V')."),
+        ] = "i-VII-VI-V",
+        root: Annotated[
+            str,
+            Field(description="Low-register root pitch with octave (e.g. 'C2', 'A1', 'F2')."),
+        ] = "C2",
+        scale: Annotated[
+            str,
+            Field(description="Scale name from `gen_list_scales` matching the harmonic progression (e.g. 'minor', 'major')."),
+        ] = "minor",
+        bar_length: Annotated[
+            float,
+            Field(description="Duration spent on each chord degree in project bars (default 1.0; match `chord_length_bars` used in `gen_emit_chord_progression`)."),
+        ] = 1.0,
+        pattern_style: Annotated[
+            Literal["root", "octaves", "walking", "eighths"],
+            Field(description="Bass rhythm style: 'root' (sustained roots), 'octaves' (half-bar root/octave pump), 'walking' (quarter-note passing run), or 'eighths' (driving 8th notes)."),
+        ] = "octaves",
+        pattern: Annotated[int | None, Field(description=_GenPatternDesc)] = None,
+        clear_first: Annotated[bool, Field(description=_GenClearDesc)] = True,
+    ) -> dict[str, Any]:
+        """Generate a bassline following a progression's roots and write it into a channel's Piano Roll.
+
+        Pair with `gen_emit_chord_progression` using matching `progression`, `scale`, and
+        `bar_length`; use `piano_roll_add_notes` for custom 808 glides (`slide=True`) or
+        syncopated bass rhythms. Defaults to `clear_first=True`; verify with `piano_roll_read`.
+        """
         if progression not in COMMON_PROGRESSIONS:
             raise ValueError(f"unknown progression: {progression}")
         scale_deg = SCALES[scale]
@@ -307,19 +434,32 @@ def register(tools: ToolRegistrar) -> None:
                                          channel=channel, pattern=pattern)
 
     @tools.write("Write Drum Notes to Piano Roll", destructive=True)
-    def gen_emit_drum_pattern_notes(style: str = "boom_bap",
-                                    midi_map: dict[str, int] | None = None,
-                                    step_bars: float = 0.25,
-                                    repeats: int = 1,
-                                    clear_first: bool = True) -> dict[str, Any]:
-        """Emit a drum groove to the currently-open piano roll as individual notes.
+    def gen_emit_drum_pattern_notes(
+        style: Annotated[
+            str,
+            Field(description="16-step genre drum pattern from `gen_list_drum_patterns` (e.g. 'boom_bap', 'trap', 'house', 'four_on_floor', 'reggaeton', 'rock')."),
+        ] = "boom_bap",
+        midi_map: Annotated[
+            dict[str, int] | None,
+            Field(description="Optional drum-voice-to-MIDI-note overrides for keys {'kick','snare','clhat','ophat','clap','tom','ride'}; defaults to GM drum map (kick=36, snare=38, clhat=42, ophat=46, clap=39, tom=45, ride=51)."),
+        ] = None,
+        step_bars: Annotated[
+            float,
+            Field(description="Duration of each step in project bars (use 0.0625 for standard 16th-note 1-bar grooves in 4/4; default 0.25 spaces steps by quarter notes)."),
+        ] = 0.25,
+        repeats: Annotated[
+            int,
+            Field(description="Number of times to repeat the 16-step groove (>= 1, default 1)."),
+        ] = 1,
+        clear_first: Annotated[bool, Field(description=_GenClearDesc)] = True,
+    ) -> dict[str, Any]:
+        """Write a 16-step drum groove as individual MIDI notes into the currently open single-channel Piano Roll.
 
-        Use this when you don't have a MIDI bridge (no step sequencer access).
-        Open the drum channel's piano roll first.
-
-        `midi_map`: which MIDI note number represents each drum voice.
-            Default: kick=36, snare=38, clhat=42, ophat=46, clap=39, tom=45, ride=51.
-        `style`: one of gen_list_drum_patterns names.
+        Use this for single-channel multi-pad drum instruments (such as FPC—inspect pads
+        with `plugin_fpc_pads` first—or when the MIDI bridge is offline). Prefer
+        `gen_emit_drum_pattern_step_seq` when driving separate Kick/Snare/Hat Channel Rack
+        samplers via the step sequencer, or `gen_emit_dnb_groove` for 2-bar 32-step Drum &
+        Bass breakbeats. Open the target drum channel's Piano Roll first (`ui_open_piano_roll_for_channel`).
         """
         if style not in DRUM_PATTERNS:
             raise ValueError(f"unknown drum style: {style}; see gen_list_drum_patterns")
@@ -351,14 +491,31 @@ def register(tools: ToolRegistrar) -> None:
         return _emit_notes_to_piano_roll(notes, clear_first=clear_first)
 
     @tools.write("Write Drum Steps to Sequencer", destructive=True, idempotent=True)
-    def gen_emit_drum_pattern_step_seq(channel_map: dict[str, int],
-                                       style: str = "boom_bap",
-                                       repeats: int = 1,
-                                       pattern: int | None = None) -> dict[str, Any]:
-        """Write a drum groove into the step sequencer (requires MIDI bridge).
+    def gen_emit_drum_pattern_step_seq(
+        channel_map: Annotated[
+            dict[str, int],
+            Field(description="Mapping of drum voice names from {'kick','snare','clhat','ophat','clap','tom','ride'} to 0-based global Channel Rack indices (resolve indices via `channel_all`)."),
+        ],
+        style: Annotated[
+            str,
+            Field(description="16-step genre drum pattern from `gen_list_drum_patterns` (e.g. 'trap', 'boom_bap', 'house', 'four_on_floor', 'reggaeton', 'rock')."),
+        ] = "boom_bap",
+        repeats: Annotated[
+            int,
+            Field(description="Number of 16-step (1-bar in 4/4) repetitions to write (>= 1, e.g. 4 for a 4-bar beat)."),
+        ] = 1,
+        pattern: Annotated[
+            int | None,
+            Field(description="Optional 1-based pattern index to write into; omit/None to write into the currently selected pattern."),
+        ] = None,
+    ) -> dict[str, Any]:
+        """Write a 16-step genre drum groove into FL Studio's Channel Rack step sequencer across multiple drum channels.
 
-        Use this when you DO have a MIDI bridge. `channel_map`: map each of
-        {"kick","snare","clhat","ophat","clap","tom","ride"} to a channel index.
+        Preferred drum writer whenever the MIDI bridge is online and each drum voice has
+        its own Channel Rack sampler (e.g. 808 Kick, Clap, HiHat, Snare); follow up with
+        `channel_set_step_param` to add hi-hat rolls (`repeat`) or velocity accents. Use
+        `gen_emit_drum_pattern_notes` instead for single-channel Piano Roll drum kits (FPC)
+        or offline bridge fallback, and `gen_emit_dnb_groove` for 2-bar DnB breakbeats.
         """
         if style not in DRUM_PATTERNS:
             raise ValueError(f"unknown drum style: {style}; see gen_list_drum_patterns")
@@ -384,17 +541,46 @@ def register(tools: ToolRegistrar) -> None:
                             "(writes individual notes into the piano roll; no MIDI required)."}
 
     @tools.write("Write Chord Arpeggio", destructive=True)
-    def gen_emit_arpeggio(channel: int,
-                          root: str = "C4",
-                          quality: str = "min",
-                          direction: Literal["up", "down", "updown", "random"] = "up",
-                          step_bars: float = 0.25,
-                          length_bars: float = 4.0,
-                          velocity: float = 0.8,
-                          octaves: int = 1,
-                          pattern: int | None = None,
-                          clear_first: bool = True) -> dict[str, Any]:
-        """Write an arpeggio across the requested octaves. step_bars sets both note length and spacing. length_bars sets the total duration."""
+    def gen_emit_arpeggio(
+        channel: Annotated[int, Field(description=_GenChannelDesc)],
+        root: Annotated[
+            str,
+            Field(description="Chord root pitch with octave (e.g. 'C4', 'A3', 'F#4')."),
+        ] = "C4",
+        quality: Annotated[
+            str,
+            Field(description="Chord quality from `gen_list_chord_qualities` (e.g. 'min', 'maj7', 'min9', 'sus2')."),
+        ] = "min",
+        direction: Annotated[
+            Literal["up", "down", "updown", "random"],
+            Field(description="Arpeggio note order: 'up', 'down', 'updown' (bounce), or 'random'."),
+        ] = "up",
+        step_bars: Annotated[
+            float,
+            Field(description="Spacing and duration of each arpeggio note in project bars (e.g. 0.0625 = 16th notes, 0.125 = 8th notes, 0.25 = quarter notes)."),
+        ] = 0.25,
+        length_bars: Annotated[
+            float,
+            Field(description="Total duration of the generated arpeggio phrase in project bars (default 4.0)."),
+        ] = 4.0,
+        velocity: Annotated[
+            float,
+            Field(description="Normalized velocity from 0.0 to 1.0 applied to every generated note (default 0.8)."),
+        ] = 0.8,
+        octaves: Annotated[
+            int,
+            Field(description="Number of ascending octaves to span across the chord tones (>= 1, default 1)."),
+        ] = 1,
+        pattern: Annotated[int | None, Field(description=_GenPatternDesc)] = None,
+        clear_first: Annotated[bool, Field(description=_GenClearDesc)] = True,
+    ) -> dict[str, Any]:
+        """Generate a multi-octave arpeggio from a named root and chord quality and write it into a Piano Roll.
+
+        Use when specifying a chord by music-theory name (`root`, `quality`, `octaves`);
+        use `piano_roll_add_arpeggio` instead when you want to arpeggiate an arbitrary list
+        of explicit MIDI note numbers without clearing existing notes. Defaults to
+        `clear_first=True`; verify with `piano_roll_read`.
+        """
         root_midi = _parse_root(root)
         chord = _chord_midi(root_midi, quality)
         notes_pool = []

@@ -1,6 +1,7 @@
 """Register enabled tools with explicit MCP behavior hints."""
 
 import functools
+import inspect
 import logging
 from collections.abc import Callable
 from typing import Any, TypeVar
@@ -56,6 +57,7 @@ class ToolRegistrar:
                 self.server.add_tool(
                     explain_errors(fn),
                     title=title,
+                    description=inspect.cleandoc(fn.__doc__ or ""),
                     annotations=ToolAnnotations(
                         read_only_hint=read_only,
                         idempotent_hint=idempotent,

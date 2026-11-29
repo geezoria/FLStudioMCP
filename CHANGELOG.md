@@ -5,6 +5,14 @@ All notable changes to fLMCP are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Improved
+
+- **100% JSON Schema parameter descriptions and tool disambiguation.** Added explicit
+  `Field(description=...)` metadata to all 463 parameters (including nested Pydantic
+  `$defs` models and prompt arguments), cleanly dedented every tool docstring with
+  `inspect.cleandoc`, and expanded action/usage/sibling guidance across all 188 default
+  tools and server instructions.
+
 ## [0.6.0] — 2026-11-29
 
 Safe mixing, real audio ears, FL-native piano roll & rhythm controls, offline `.flp`

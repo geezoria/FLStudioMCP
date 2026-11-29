@@ -8,7 +8,9 @@ import shutil
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Annotated, Any, Optional
+
+from pydantic import Field
 
 from .. import fx_chains, mix_doctor, mix_session
 from ..bridge_client import get_client
@@ -104,97 +106,323 @@ def _stage_preset(preset: Path, data_system: str) -> Path | None:
 def register(tools: ToolRegistrar) -> None:
     @tools.read("Count Mixer Tracks")
     def mixer_count() -> dict[str, Any]:
-        """Number of mixer tracks, including Master at index 0 (`count`); FL 2025.1+ also
-        reports `insert_count`, the inserts without Master and the hidden Current track."""
+        """Return total FL Studio Mixer track count (`count`, including Master at 0) and insert count (FL 2025.1+).
+
+        Use to check valid Mixer track bounds before routing or editing—FL 2026 projects
+        can have fewer than 125 inserts (default template has 16). Use `mixer_all_tracks`
+        to list track names and fader levels. Read-only.
+        """
         return get_client().call("mixer.count")
 
     @tools.read("Get Mixer Track Details")
-    def mixer_track_info(track: int) -> dict[str, Any]:
-        """Read gain, pan, mute/solo/arm, stereo separation and FX slots for a mixer track. Track 0 is Master."""
+    def mixer_track_info(
+        track: Annotated[
+            int,
+            Field(description="Mixer track index (0 = Master, 1..N = insert tracks; verify max index via `mixer_count`)."),
+        ],
+    ) -> dict[str, Any]:
+        """Read gain (normalized and dB), pan, mute/solo/arm, stereo separation, and FX slots for one Mixer track.
+
+        Use to inspect or verify a single Mixer track after edits; use `mixer_all_tracks`
+        to overview all active inserts, `mixer_get_eq` for 3-band track EQ, or
+        `mixer_fx_slots` for per-slot wet/dry mix and bypass switches. Raises if `track` is out of range.
+        """
         return get_client().call("mixer.trackInfo", track=track)
 
     @tools.read("List Mixer Tracks")
-    def mixer_all_tracks(include_empty: bool = False) -> dict[str, Any]:
-        """List mixer tracks and fader settings. Track 0 is Master. Set include_empty to include unnamed and default-named inserts."""
+    def mixer_all_tracks(
+        include_empty: Annotated[
+            bool,
+            Field(description="If False (default), omit unnamed default-named inserts with default settings; set True to return every Mixer track."),
+        ] = False,
+    ) -> dict[str, Any]:
+        """List FL Studio Mixer tracks with track indices (0 = Master), names, fader levels, and routing state.
+
+        Use this or `project_snapshot` to resolve Mixer track names to numeric indices.
+        Defaults to active/named tracks so responses stay compact; pass `include_empty=True`
+        to locate free inserts for new routing. Read-only.
+        """
         return get_client().call("mixer.allTracks", include_empty=include_empty)
 
     @tools.write("Set Mixer Track Volume", idempotent=True)
-    def mixer_set_volume(track: int, volume: float) -> dict[str, Any]:
-        """Set mixer track volume (0.0..1.0)."""
+    def mixer_set_volume(
+        track: Annotated[
+            int,
+            Field(description="Mixer track index (0 = Master, 1..N = insert tracks)."),
+        ],
+        volume: Annotated[
+            float,
+            Field(description="Normalized FL Studio fader position from 0.0 (-inf dB) to 1.0 (+5.6 dB), where 0.8 equals 0.0 dB unity."),
+        ],
+    ) -> dict[str, Any]:
+        """Set a Mixer track's fader using FL Studio's normalized 0.0..1.0 position (0.8 = 0 dB unity).
+
+        Prefer `mixer_set_volume_db` whenever working in decibels (it verifies exact dB
+        readback); use this tool only when matching a raw normalized fader value or
+        `channel_set_volume` for pre-mixer channel gain. Clamped to 0.0..1.0, undoable via
+        `project_undo`; raises if `track` is out of range.
+        """
         return get_client().call("mixer.setVolume", track=track, volume=volume)
 
     @tools.write("Set Mixer Track Pan", idempotent=True)
-    def mixer_set_pan(track: int, pan: float) -> dict[str, Any]:
-        """Set mixer track pan (-1.0..1.0)."""
+    def mixer_set_pan(
+        track: Annotated[
+            int,
+            Field(description="Mixer track index (0 = Master, 1..N = insert tracks)."),
+        ],
+        pan: Annotated[
+            float,
+            Field(description="Stereo pan from -1.0 (hard left) through 0.0 (center) to +1.0 (hard right); clamped."),
+        ],
+    ) -> dict[str, Any]:
+        """Set a Mixer track's stereo pan knob from -1.0 (left) to +1.0 (right).
+
+        Use to pan a post-FX Mixer bus or insert track; use `channel_set_pan` to pan an
+        instrument pre-FX in the Channel Rack, or `mixer_set_stereo_separation` to widen or
+        collapse stereo width to mono. Undoable via `project_undo`; raises on invalid `track`.
+        """
         return get_client().call("mixer.setPan", track=track, pan=pan)
 
     @tools.write("Mute or Unmute Mixer Track")
-    def mixer_mute(track: int, muted: Optional[bool] = None) -> dict[str, Any]:
-        """Mute / unmute / toggle (None = toggle)."""
+    def mixer_mute(
+        track: Annotated[
+            int,
+            Field(description="Mixer track index (0 = Master, 1..N = insert tracks)."),
+        ],
+        muted: Annotated[
+            Optional[bool],
+            Field(description="True to mute the Mixer track, False to unmute, or None/omit to toggle its current mute state."),
+        ] = None,
+    ) -> dict[str, Any]:
+        """Mute, unmute, or toggle an FL Studio Mixer track by index (0 = Master).
+
+        Pass `muted=True/False` for deterministic state or omit (`None`) to toggle. Use
+        `channel_mute` to mute a Channel Rack instrument, `playlist_mute_track` to mute a
+        Playlist lane, or `mixer_solo` to isolate one Mixer track. Raises if `track` is invalid.
+        """
         return get_client().call("mixer.mute", track=track, muted=muted)
 
     @tools.write("Solo or Unsolo Mixer Track")
-    def mixer_solo(track: int, solo: Optional[bool] = None) -> dict[str, Any]:
-        """Solo / unsolo / toggle."""
+    def mixer_solo(
+        track: Annotated[
+            int,
+            Field(description="Mixer track index (0 = Master, 1..N = insert tracks)."),
+        ],
+        solo: Annotated[
+            Optional[bool],
+            Field(description="True to solo this Mixer track (muting other inserts), False to unsolo, or None/omit to toggle."),
+        ] = None,
+    ) -> dict[str, Any]:
+        """Solo, unsolo, or toggle solo on an FL Studio Mixer track by index.
+
+        Soloing mutes all other Mixer inserts until unsoloed (left-on solos are flagged by
+        `mixer_diagnose`). Use `mixer_mute` to silence one track, `channel_solo` for a
+        Channel Rack instrument, or `playlist_solo_track` for a Playlist lane. Raises if
+        `track` is out of range.
+        """
         return get_client().call("mixer.solo", track=track, solo=solo)
 
     @tools.write("Arm or Disarm Mixer Track")
-    def mixer_arm(track: int, armed: Optional[bool] = None) -> dict[str, Any]:
-        """Set an insert's recording arm state. Omit armed to toggle."""
+    def mixer_arm(
+        track: Annotated[
+            int,
+            Field(description="Mixer track index to arm or disarm for disk audio recording (0 = Master, 1..N = insert tracks)."),
+        ],
+        armed: Annotated[
+            Optional[bool],
+            Field(description="True to arm for audio recording, False to disarm, or None/omit to toggle arm state."),
+        ] = None,
+    ) -> dict[str, Any]:
+        """Arm, disarm, or toggle disk-recording arm state on an FL Studio Mixer track.
+
+        Controls which Mixer tracks render/record audio when recording in FL Studio; pair
+        with `transport_record` to start/stop global recording. Raises a tool error if
+        `track` is out of range.
+        """
         return get_client().call("mixer.arm", track=track, armed=armed)
 
     @tools.write("Rename Mixer Track", idempotent=True)
-    def mixer_set_name(track: int, name: str) -> dict[str, Any]:
-        """Rename a mixer track."""
+    def mixer_set_name(
+        track: Annotated[
+            int,
+            Field(description="Mixer track index to rename (0 = Master, 1..N = insert tracks)."),
+        ],
+        name: Annotated[
+            str,
+            Field(description="New display label for the Mixer track (e.g. 'Drum Bus', 'Lead Vocal', 'Reverb Send')."),
+        ],
+    ) -> dict[str, Any]:
+        """Rename an FL Studio Mixer track by index (0 = Master, 1..N = inserts).
+
+        Use `channel_set_name` for Channel Rack instruments, `pattern_rename` for Patterns,
+        or `playlist_set_track_name` for Playlist lanes. Raises a tool error if `track` is invalid.
+        """
         return get_client().call("mixer.setName", track=track, name=name)
 
     @tools.write("Set Mixer Track Color", idempotent=True)
-    def mixer_set_color(track: int, color: str) -> dict[str, Any]:
-        """Set mixer track color ('#RRGGBB' or 'rgb(r,g,b)')."""
+    def mixer_set_color(
+        track: Annotated[
+            int,
+            Field(description="Mixer track index whose color will change (0 = Master, 1..N = insert tracks)."),
+        ],
+        color: Annotated[
+            str,
+            Field(description="Color string as '#RRGGBB' hex (e.g. '#8338EC') or 'rgb(r,g,b)'."),
+        ],
+    ) -> dict[str, Any]:
+        """Set the display color of an FL Studio Mixer track by index.
+
+        Use `channel_set_color`, `pattern_set_color`, or `playlist_set_track_color` for
+        other FL Studio views. Raises a tool error on invalid `track` index or color syntax.
+        """
         return get_client().call("mixer.setColor", track=track, color=color)
 
     @tools.write("Set Mixer Stereo Separation", idempotent=True)
-    def mixer_set_stereo_separation(track: int, separation: float) -> dict[str, Any]:
-        """Set mixer track stereo separation (-1.0..1.0)."""
+    def mixer_set_stereo_separation(
+        track: Annotated[
+            int,
+            Field(description="Mixer track index (0 = Master, 1..N = insert tracks)."),
+        ],
+        separation: Annotated[
+            float,
+            Field(description="Stereo separation from -1.0 (100% separated / widest) through 0.0 (original) to +1.0 (100% merged / mono); clamped."),
+        ],
+    ) -> dict[str, Any]:
+        """Set a Mixer track's stereo separation knob from -1.0 (widest) to +1.0 (merged mono).
+
+        Use `+1.0` to mono-sum sub-bass/kick tracks or negative values to widen pads/synths;
+        use `mixer_set_pan` to move left/right balance. Clamped to -1.0..1.0 and undoable
+        via `project_undo`; raises if `track` is out of range.
+        """
         return get_client().call("mixer.setStereoSep", track=track, separation=separation)
 
     @tools.write("Set Mixer Send Level", idempotent=True)
-    def mixer_set_send_level(src_track: int, dst_track: int, level: float) -> dict[str, Any]:
-        """Set send level from one mixer track to another (0..1)."""
+    def mixer_set_send_level(
+        src_track: Annotated[
+            int,
+            Field(description="Source Mixer track index sending audio (1..N; cannot route Master to inserts)."),
+        ],
+        dst_track: Annotated[
+            int,
+            Field(description="Destination Mixer bus/send track index receiving audio (0 = Master, 1..N = inserts)."),
+        ],
+        level: Annotated[
+            float,
+            Field(description="Normalized send gain from 0.0 (silent) to 1.0 (max; 0.8 = 0 dB unity send)."),
+        ],
+    ) -> dict[str, Any]:
+        """Set the audio send level (0.0..1.0) along an active route between two Mixer tracks.
+
+        Enable the route with `mixer_route` first if the tracks are not yet connected; use
+        `channel_route_to_mixer` to route a Channel Rack instrument to its initial Mixer
+        insert. Clamped to 0.0..1.0; raises a tool error if either track index is out of range.
+        """
         return get_client().call("mixer.setSendLevel", src_track=src_track, dst_track=dst_track, level=level)
 
     @tools.write("Enable or Disable Mixer Route", idempotent=True)
-    def mixer_route(src_track: int, dst_track: int, enabled: bool = True) -> dict[str, Any]:
-        """Enable or disable a mixer route (send) between two tracks."""
+    def mixer_route(
+        src_track: Annotated[
+            int,
+            Field(description="Source Mixer track index (1..N)."),
+        ],
+        dst_track: Annotated[
+            int,
+            Field(description="Destination Mixer track index (0 = Master, 1..N = bus/return insert)."),
+        ],
+        enabled: Annotated[
+            bool,
+            Field(description="True (default) to connect `src_track` to `dst_track`, False to disconnect the route."),
+        ] = True,
+    ) -> dict[str, Any]:
+        """Connect or disconnect an audio route (bus or sidechain send) between two Mixer tracks.
+
+        Use to build drum/vocal buses or reverb sends, then adjust gain with
+        `mixer_set_send_level`; use `channel_route_to_mixer` instead to assign a Channel
+        Rack instrument to an insert. Disconnecting a track from Master without another
+        route silences it (flagged by `mixer_diagnose`); raises on out-of-range tracks.
+        """
         return get_client().call("mixer.route", src_track=src_track, dst_track=dst_track, enabled=enabled)
 
     @tools.read("List Mixer FX Slots")
-    def mixer_fx_slots(track: int) -> dict[str, Any]:
-        """List the 10 FX slots (0-9) of a mixer track: plugin name, plugin ID (-1 = empty) and, for
-        loaded slots, `enabled` (on/off) and `mix` (dry/wet, 0..1). `slots_enabled` is the track's
-        switch that bypasses every slot at once."""
+    def mixer_fx_slots(
+        track: Annotated[
+            int,
+            Field(description="Mixer track index (0 = Master, 1..N = insert tracks)."),
+        ],
+    ) -> dict[str, Any]:
+        """List all 10 FX slots (0..9) on a Mixer track with plugin names, IDs, enable switches, and wet/dry mix.
+
+        Prefer this over `plugin_list_mixer_track` when you need per-slot `enabled` (bypass),
+        `mix` (0..1 dry/wet), and the track-wide `slots_enabled` master FX switch; empty
+        slots have `plugin_id=-1`. Pair with `mixer_set_slot` or `mixer_load_effect`.
+        """
         return get_client().call("mixer.fxSlots", track=track)
 
     @tools.write("Set Mixer FX Slot", idempotent=True)
     def mixer_set_slot(
-        track: int, slot: int, enabled: Optional[bool] = None, mix: Optional[float] = None,
+        track: Annotated[
+            int,
+            Field(description="Mixer track index (0 = Master, 1..N = insert tracks)."),
+        ],
+        slot: Annotated[
+            int,
+            Field(description="0-based FX slot index (0..9; inspect loaded slots with `mixer_fx_slots`)."),
+        ],
+        enabled: Annotated[
+            Optional[bool],
+            Field(description="True to enable the FX slot, False to bypass it, or None/omit to leave unchanged."),
+        ] = None,
+        mix: Annotated[
+            Optional[float],
+            Field(description="Wet/dry Mix knob from 0.0 (fully dry) to 1.0 (fully wet), or None/omit to leave unchanged."),
+        ] = None,
     ) -> dict[str, Any]:
-        """Turn a loaded FX slot (0-9) on or off and/or set its Mix (dry/wet) knob, 0.0 = dry..1.0 = wet.
-        Leave an argument out to keep it. Returns the slot's state as FL reports it."""
+        """Enable/bypass a single loaded Mixer FX slot (0..9) and/or set its wet/dry Mix knob (0.0..1.0).
+
+        Use `mixer_set_slots_enabled` to bypass all 10 slots on a track at once, or
+        `plugin_set_param_value` to tune parameters inside the loaded effect. Reports the
+        requested slot state (FL's mix readback lags within the same callback); raises on
+        invalid `track` or `slot`.
+        """
         return get_client().call("mixer.setSlot", track=track, slot=slot, enabled=enabled, mix=mix)
 
     @tools.write("Enable or Bypass All FX Slots", idempotent=True)
-    def mixer_set_slots_enabled(track: int, enabled: bool = True) -> dict[str, Any]:
-        """Switch all 10 FX slots of a mixer track on (enabled=true) or bypass them (false)."""
+    def mixer_set_slots_enabled(
+        track: Annotated[
+            int,
+            Field(description="Mixer track index (0 = Master, 1..N = insert tracks)."),
+        ],
+        enabled: Annotated[
+            bool,
+            Field(description="True to enable the track's entire FX rack, False to bypass all 10 FX slots at once."),
+        ] = True,
+    ) -> dict[str, Any]:
+        """Switch a Mixer track's master FX bypass button on (`enabled=True`) or off (`enabled=False`).
+
+        Use for quick A/B comparison of a track's full FX chain; use `mixer_set_slot` to
+        bypass only one individual slot (0..9). Raises a tool error if `track` is invalid.
+        """
         return get_client().call("mixer.setSlotsEnabled", track=track, enabled=enabled)
 
     @tools.write("Load Effect into Mixer Track")
-    def mixer_load_effect(track: int, plugin: str) -> dict[str, Any]:
-        """Load an effect plugin into the next free FX slot of a mixer track.
+    def mixer_load_effect(
+        track: Annotated[
+            int,
+            Field(description="Destination Mixer track index (0 = Master, 1..N = insert tracks)."),
+        ],
+        plugin: Annotated[
+            str,
+            Field(description="Effect name from FL's Plugin database (discover via `plugin_search`, e.g. 'Fruity Reeverb 2', 'Fruity Limiter', or a scanned VST) or absolute path to an `.fst` preset."),
+        ],
+    ) -> dict[str, Any]:
+        """Load an effect plugin or `.fst` preset into the next free FX slot (0..9) of a Mixer track.
 
-        `plugin` is a name from FL's Plugin database (see `plugin_search`, e.g. "Fruity Reeverb 2",
-        "Fruity Limiter", or a scanned VST), or an absolute path to an .fst preset. Returns the slot it
-        landed in; then use `plugin_params` / `plugin_set_param` with location="mixer" to set it up."""
+        Use `plugin_search(kind='effect')` first if unsure of the exact plugin name, or
+        `mixer_apply_chain` to load a curated multi-effect stock chain with checkpoints.
+        Returns the 0-based slot index it landed in so you can tune it via
+        `plugin_set_param_value(..., location='mixer')`; fails if all 10 slots are full or
+        the preset cannot be resolved. (FL's API cannot load Channel Rack instruments.)
+        """
         from .. import paths
         from ..plugin_database import resolve
 
@@ -213,11 +441,23 @@ def register(tools: ToolRegistrar) -> None:
         return result
 
     @tools.read("Read Mixer Peak Meters")
-    def mixer_peaks(track: Optional[int] = None, include_silent: bool = False) -> dict[str, Any]:
-        """Current output peak of mixer tracks while FL plays: `left`/`right` are linear (1.0 = 0 dBFS,
-        above 1.0 clips) and `peak_db` is the louder side in dBFS. With no `track`, lists the tracks
-        that carry signal (all of them with include_silent). Read them while FL plays: after a stop
-        the meters hold their last level for a moment."""
+    def mixer_peaks(
+        track: Annotated[
+            Optional[int],
+            Field(description="Optional single Mixer track index (0 = Master, 1..N = insert) to meter; omit/None to read all active tracks."),
+        ] = None,
+        include_silent: Annotated[
+            bool,
+            Field(description="When `track` is omitted, set True to include silent (-inf dB) tracks; False (default) returns only tracks with signal."),
+        ] = False,
+    ) -> dict[str, Any]:
+        """Take an instant snapshot of FL Studio Mixer peak meters (`left`/`right` linear, `peak_db` in dBFS, and `clipping`).
+
+        Use for a single instantaneous meter reading while FL is playing; prefer
+        `mixer_peak_watch` to hold true max peaks over several seconds of playback, or
+        `mixer_diagnose` for a full actionable mix health report. Linear `1.0` = `0 dBFS`
+        (above `1.0` clips). Read-only.
+        """
         result = get_client().call("mixer.peaks", track=track, include_silent=include_silent)
         for t in result.get("tracks", []):
             level = max(float(t.get("left") or 0), float(t.get("right") or 0))
@@ -226,10 +466,22 @@ def register(tools: ToolRegistrar) -> None:
         return result
 
     @tools.write("Set Mixer Track Volume in dB", idempotent=True)
-    def mixer_set_volume_db(track: int, db: float) -> dict[str, Any]:
-        """Set a mixer fader to a level in dB (0 = unity; FL's faders go from -inf to about +5.6 dB).
-        Track 0 is Master. Returns the track with `volume_db` as FL now shows it, `clamped` (above
-        the fader's top) and `verified` (FL shows the requested level within 0.05 dB)."""
+    def mixer_set_volume_db(
+        track: Annotated[
+            int,
+            Field(description="Mixer track index (0 = Master, 1..N = insert tracks)."),
+        ],
+        db: Annotated[
+            float,
+            Field(description="Target fader level in decibels (0.0 = unity; FL faders span -inf to ~+5.6 dB)."),
+        ],
+    ) -> dict[str, Any]:
+        """Set a Mixer track fader to an exact level in decibels and verify the result via readback.
+
+        Preferred over `mixer_set_volume` for all mixing tasks; use `mixer_gain_stage` to
+        balance all inserts and Master automatically from measured peaks. Undoable via
+        `project_undo`; returns actual `volume_db`, `clamped`, and `verified` (within 0.05 dB).
+        """
         client = get_client()
         result = client.call("mixer.setVolumeDb", track=track, db=db)
         info = client.call("mixer.trackInfo", track=result["track"])
@@ -243,13 +495,31 @@ def register(tools: ToolRegistrar) -> None:
         return info
 
     @tools.read("Watch Mixer Peaks During Playback")
-    def mixer_peak_watch(seconds: float = 8.0, play: bool = True,
-                         start_bar: float | None = None, end_bar: float | None = None) -> dict[str, Any]:
-        """Listen for `seconds` (1-120) and report the loudest peak each mixer track reached, so
-        level decisions use the loud parts of the song, not one instant. With `play` it starts
-        playback if FL is stopped (and stops it again); FL plays the song or the pattern,
-        whichever its transport is set to. Optional 1-based [start_bar, end_bar) auditions the
-        playlist and restores position, selection and mode. Peaks are in dBFS; `clipping` means above 0 dBFS."""
+    def mixer_peak_watch(
+        seconds: Annotated[
+            float,
+            Field(description="Duration in seconds to monitor and hold peak levels (clamped to 1.0..120.0; default 8.0)."),
+        ] = 8.0,
+        play: Annotated[
+            bool,
+            Field(description="If True (default), start playback when FL is stopped and stop again when finished; if False, monitor current playback state."),
+        ] = True,
+        start_bar: Annotated[
+            float | None,
+            Field(description="Optional 1-based inclusive start bar on the Playlist to audition (temporarily switches to Song mode and restores transport afterward)."),
+        ] = None,
+        end_bar: Annotated[
+            float | None,
+            Field(description="Optional 1-based exclusive end bar on the Playlist to loop during auditioning (must exceed `start_bar`)."),
+        ] = None,
+    ) -> dict[str, Any]:
+        """Monitor FL Studio playback for 1–120 seconds and return the maximum held peak (dBFS) per Mixer track.
+
+        Use when you need reliable held peak readings across a musical phrase or specific
+        Playlist bar range; use `mixer_peaks` for a zero-wait instant snapshot or
+        `mixer_diagnose` for full problem detection with fix recommendations. Temporarily
+        starts/stops playback and restores original playhead, loop mode, and Playlist selection.
+        """
         with _section(start_bar, end_bar) as (section, was_playing):
             held, names, samples, started = _watch_peaks(seconds, play or was_playing)
         tracks = [{"track": t, "name": names.get(t), "peak": round(v, 4),
@@ -258,16 +528,28 @@ def register(tools: ToolRegistrar) -> None:
         return {"seconds": seconds, "section": section, "samples": samples, "started_playback": started, "tracks": tracks}
 
     @tools.read("Diagnose Mix")
-    def mixer_diagnose(listen_seconds: float = 0.0, start_bar: float | None = None,
-                       end_bar: float | None = None) -> dict[str, Any]:
-        """Review the whole mix and list concrete problems, worst first. It checks clipping and
-        headroom on Master, hot inserts, inserts routed nowhere, solos left on, bypassed or
-        switched-off effects, muted inserts that carry channels, silent tracks, faders pushed up and
-        channels playing straight into Master. Each finding has `evidence`, a `fix`, and usually the
-        `tool` and `args` that apply it; apply fixes one at a time and only with the user's OK.
-        `listen_seconds` > 0 first plays and holds peaks for that long (see mixer_peak_watch); with
-        0, levels come from this instant if FL is playing. Pass 1-based start_bar/end_bar to audition
-        a playlist section (8 seconds by default) and restore the transport."""
+    def mixer_diagnose(
+        listen_seconds: Annotated[
+            float,
+            Field(description="Seconds to play and hold peak meters before diagnosing (0 = use current instant meters; e.g. 8.0 for a full phrase)."),
+        ] = 0.0,
+        start_bar: Annotated[
+            float | None,
+            Field(description="Optional 1-based inclusive Playlist bar to start auditioning (defaults to 8 s if `listen_seconds=0`; restores transport afterward)."),
+        ] = None,
+        end_bar: Annotated[
+            float | None,
+            Field(description="Optional 1-based exclusive Playlist bar to loop during diagnosis (must exceed `start_bar`)."),
+        ] = None,
+    ) -> dict[str, Any]:
+        """Analyze the entire FL Studio mix and return prioritized clipping, headroom, routing, solo, and FX findings with fix calls.
+
+        Best starting point for mixing assistance: checks Master clipping/headroom, hot
+        inserts, unrouted tracks, stray solos, bypassed/off FX slots, muted active inserts,
+        and channels routed straight to Master, returning `evidence`, `fix`, `tool`, and
+        `args` for each issue. Pair with `mix_checkpoint_save` before applying fixes, or
+        `audio_loudness_report` for integrated BS.1770 LUFS on a rendered file.
+        """
         held = None
         section = {}
         if listen_seconds > 0 or start_bar is not None or end_bar is not None:
@@ -281,57 +563,206 @@ def register(tools: ToolRegistrar) -> None:
         return result
 
     @tools.write("Select Mixer Track", idempotent=True)
-    def mixer_select(track: int) -> dict[str, Any]:
-        """Focus / select a mixer track."""
+    def mixer_select(
+        track: Annotated[
+            int,
+            Field(description="Mixer track index to focus in FL Studio's Mixer (0 = Master, 1..N = insert tracks)."),
+        ],
+    ) -> dict[str, Any]:
+        """Focus and highlight a single Mixer track in FL Studio's Mixer window.
+
+        Use to bring a track's FX rack and EQ into view for the user; note that other
+        `mixer_*` tools take an explicit `track` parameter and do not require selecting the
+        track first. Does not create an undo entry; raises if `track` is out of range.
+        """
         return get_client().call("mixer.select", track=track)
 
     @tools.read("Read Mixer EQ")
-    def mixer_get_eq(track: int) -> dict[str, Any]:
-        """Read the track EQ with normalized gain, frequency and bandwidth plus gain_db in dB and freq_hz in Hz."""
+    def mixer_get_eq(
+        track: Annotated[
+            int,
+            Field(description="Mixer track index (0 = Master, 1..N = insert tracks)."),
+        ],
+    ) -> dict[str, Any]:
+        """Read all three built-in Mixer track EQ bands (0 = low, 1 = mid, 2 = high) in normalized and real units (dB, Hz).
+
+        Returns `gain`, `frequency`, `bandwidth` (normalized) plus `gain_db` (dB) and
+        `freq_hz` (Hz) for each band. Pair with `mixer_set_eq_band` to adjust track EQ, or
+        use `plugin_params` to inspect a loaded parametric EQ plugin. Raises on invalid `track`.
+        """
         return get_client().call("mixer.getEQ", track=track)
 
     @tools.write("Set Mixer EQ Band", idempotent=True)
-    def mixer_set_eq_band(track: int, band: int, gain: float | None = None,
-                          frequency: float | None = None, gain_db: float | None = None,
-                          freq_hz: float | None = None, bandwidth: float | None = None) -> dict[str, Any]:
-        """Set low/mid/high EQ band 0/1/2. Use gain_db (-18..18) or legacy gain passed directly
-        to FL (0.5 is flat). Use freq_hz (10..16000) or normalized frequency (0..1).
-        Bandwidth is normalized 0..1. Returns normalized and real-unit readback."""
+    def mixer_set_eq_band(
+        track: Annotated[
+            int,
+            Field(description="Mixer track index (0 = Master, 1..N = insert tracks)."),
+        ],
+        band: Annotated[
+            int,
+            Field(description="Built-in Mixer EQ band index: 0 = Low shelf, 1 = Mid peaking, 2 = High shelf."),
+        ],
+        gain: Annotated[
+            float | None,
+            Field(description="Optional legacy normalized gain passed directly to FL (0.5 = 0 dB flat). Prefer `gain_db`."),
+        ] = None,
+        frequency: Annotated[
+            float | None,
+            Field(description="Optional normalized frequency (0.0..1.0). Prefer `freq_hz`."),
+        ] = None,
+        gain_db: Annotated[
+            float | None,
+            Field(description="Target band gain in decibels (-18.0..+18.0 dB, 0.0 = flat). Preferred over `gain`."),
+        ] = None,
+        freq_hz: Annotated[
+            float | None,
+            Field(description="Target band center/corner frequency in Hertz (10..16000 Hz). Preferred over `frequency`."),
+        ] = None,
+        bandwidth: Annotated[
+            float | None,
+            Field(description="Optional normalized band width / Q (0.0..1.0); omit to keep current width."),
+        ] = None,
+    ) -> dict[str, Any]:
+        """Adjust one band (0 = low, 1 = mid, 2 = high) of a Mixer track's built-in 3-band EQ in real or normalized units.
+
+        Prefer `gain_db` (-18..+18 dB) and `freq_hz` (10..16000 Hz) over raw normalized
+        `gain`/`frequency`; omit any field to keep its current value. Returns both normalized
+        and real-unit readback; for surgical multi-band filtering, load `Fruity Parametric EQ 2`
+        via `mixer_load_effect`.
+        """
         return get_client().call("mixer.setEQBand", track=track, band=band, gain=gain,
                                  frequency=frequency, gain_db=gain_db, freq_hz=freq_hz, bandwidth=bandwidth)
 
     @tools.write("Link Channel to Mixer Track", idempotent=True)
-    def mixer_link_to_channel(channel: int, track: int, mode: str = "replace") -> dict[str, Any]:
-        """Link a 0-based global channel to a mixer track. The legacy mode argument is accepted for compatibility."""
+    def mixer_link_to_channel(
+        channel: Annotated[
+            int,
+            Field(description="0-based global Channel Rack index to link to `track`."),
+        ],
+        track: Annotated[
+            int,
+            Field(description="Destination Mixer track index (0 = Master, 1..N = insert tracks)."),
+        ],
+        mode: Annotated[
+            str,
+            Field(description="Legacy compatibility mode string (defaults to 'replace'); retained for backwards compatibility."),
+        ] = "replace",
+    ) -> dict[str, Any]:
+        """Link a 0-based Channel Rack instrument to a target Mixer track from the Mixer side.
+
+        Equivalent to `channel_route_to_mixer` (prefer `channel_route_to_mixer` for simple
+        channel routing, and `mixer_route` for Mixer-to-Mixer sends). Validates both
+        `channel` and `track` bounds before applying and raises a tool error if out of range.
+        """
         return get_client().call("mixer.linkChannelToTrack", channel=channel, track=track, mode=mode)
 
     @tools.write("Save Mix Checkpoint")
-    def mix_checkpoint_save(name: str, include_plugin_params: bool = True, notes: str = "") -> dict[str, Any]:
-        """Save mixer controls, routing, EQ, slots and optional FX parameters under a new name."""
+    def mix_checkpoint_save(
+        name: Annotated[
+            str,
+            Field(description="Unique checkpoint name (alphanumeric, hyphens, underscores, e.g. 'before-mastering', 'rough-mix-v1')."),
+        ],
+        include_plugin_params: Annotated[
+            bool,
+            Field(description="If True (default), also snapshot automatable parameter values of every loaded mixer FX plugin."),
+        ] = True,
+        notes: Annotated[
+            str,
+            Field(description="Optional free-text description of this mix state for later comparison in `mix_checkpoint_list`."),
+        ] = "",
+    ) -> dict[str, Any]:
+        """Capture a named server-side snapshot of all Mixer controls, routing, EQ, FX slots, and optional FX parameters.
+
+        Part of the `mixer` group's checkpoint workflow: call before major EQ, gain-staging,
+        or FX-chain edits so you can inspect changes with `mix_checkpoint_diff` and roll
+        back with verified readback via `mix_checkpoint_restore` (safer than repeated
+        `project_undo` calls across many mixer tweaks). Fails if `name` is invalid or already exists.
+        """
         return mix_session.save(name, include_plugin_params, notes)
 
     @tools.read("List Mix Checkpoints")
     def mix_checkpoint_list() -> dict[str, Any]:
-        """List server-side mixer checkpoints with their creation time, track count and notes."""
+        """List all saved server-side mix checkpoints with their names, timestamps, track counts, and notes.
+
+        Use to find checkpoint names before calling `mix_checkpoint_diff` or
+        `mix_checkpoint_restore`. Reads local checkpoint files without touching FL Studio.
+        """
         return mix_session.list_saved()
 
     @tools.read("Compare Mix Checkpoints")
-    def mix_checkpoint_diff(name: str, other: str | None = None) -> dict[str, Any]:
-        """Show fields changed from a saved checkpoint to another checkpoint or the current mixer."""
+    def mix_checkpoint_diff(
+        name: Annotated[
+            str,
+            Field(description="Baseline saved checkpoint name (discover names via `mix_checkpoint_list`)."),
+        ],
+        other: Annotated[
+            str | None,
+            Field(description="Optional second saved checkpoint name to compare against; omit/None to diff `name` against the live FL Studio Mixer."),
+        ] = None,
+    ) -> dict[str, Any]:
+        """Report exact Mixer parameter, EQ, routing, and FX differences between a checkpoint and the live Mixer (or another checkpoint).
+
+        Use after mixing edits to review every changed track before committing or restoring
+        with `mix_checkpoint_restore`. Read-only; raises a tool error if a checkpoint name
+        does not exist.
+        """
         return mix_session.diff(name, other)
 
     @tools.write("Restore Mix Checkpoint", destructive=True)
-    def mix_checkpoint_restore(name: str, dry_run: bool = False) -> dict[str, Any]:
-        """Restore controls to their saved values and verify by readback. Preview with dry_run.
-        Use on the same project. Newly added slots are bypassed. Removing or replacing plugins requires FL."""
+    def mix_checkpoint_restore(
+        name: Annotated[
+            str,
+            Field(description="Saved checkpoint name to restore (must match the currently open project; check `mix_checkpoint_list`)."),
+        ],
+        dry_run: Annotated[
+            bool,
+            Field(description="If True, preview every restoration step without modifying FL Studio; if False (default), apply and verify by readback."),
+        ] = False,
+    ) -> dict[str, Any]:
+        """Restore Mixer faders, pan, EQ, routing, FX slot states, and plugin parameters to a saved checkpoint with readback verification.
+
+        Preview first with `dry_run=True` on large mixes. Always restore onto the same
+        project the checkpoint was saved from. Because FL's API cannot remove loaded plugins,
+        FX slots added after the checkpoint are bypassed rather than deleted; removing or
+        replacing plugins requires FL Studio's UI.
+        """
         return mix_session.restore(name, dry_run)
 
     @tools.write("Stage Mixer Gain", destructive=True)
-    def mixer_gain_stage(listen_seconds: float = 8.0, target_insert_db: float = -12.0,
-                         target_master_db: float = -6.0, start_bar: float | None = None,
-                         end_bar: float | None = None, dry_run: bool = True) -> dict[str, Any]:
-        """Preview peak-based fader adjustments over 1–120 seconds. Bars are 1-based.
-        Applying saves a checkpoint and remeasures Master after adjusting the inserts."""
+    def mixer_gain_stage(
+        listen_seconds: Annotated[
+            float,
+            Field(description="Duration in seconds (1.0..120.0, default 8.0) to measure held peaks per pass."),
+        ] = 8.0,
+        target_insert_db: Annotated[
+            float,
+            Field(description="Target maximum peak ceiling in dBFS for active insert tracks (default -12.0 dBFS)."),
+        ] = -12.0,
+        target_master_db: Annotated[
+            float,
+            Field(description="Target maximum peak ceiling in dBFS for the Master bus after inserts are staged (default -6.0 dBFS)."),
+        ] = -6.0,
+        start_bar: Annotated[
+            float | None,
+            Field(description="Optional 1-based inclusive Playlist start bar to audition the loudest section (restores transport afterward)."),
+        ] = None,
+        end_bar: Annotated[
+            float | None,
+            Field(description="Optional 1-based exclusive Playlist end bar to loop during metering (must exceed `start_bar`)."),
+        ] = None,
+        dry_run: Annotated[
+            bool,
+            Field(description="If True (default), measure peaks and return proposed dB adjustments without moving faders; set False to apply with an automatic checkpoint."),
+        ] = True,
+    ) -> dict[str, Any]:
+        """Measure held peaks across active Mixer tracks and compute or apply peak-based gain staging to target dBFS headroom.
+
+        Always preview with `dry_run=True` (default) first and get user approval before
+        passing `dry_run=False`; applying automatically saves a `pre-gain-stage` mix
+        checkpoint, adjusts inserts via `mixer_set_volume_db`, re-measures Master, adjusts
+        Master, and verifies resulting peak headroom. Use `mixer_set_volume_db` instead for
+        single-track fader adjustments.
+        """
         def measure():
             with _section(start_bar, end_bar):
                 held, _, _, _ = _watch_peaks(listen_seconds, True)
@@ -375,14 +806,36 @@ def register(tools: ToolRegistrar) -> None:
 
     @tools.read("List Stock FX Chains")
     def mixer_list_chains() -> dict[str, Any]:
-        """List stock FL effect chains with their purpose, slot mix and parameter settings."""
+        """List built-in FL Studio stock FX chain recipes (names, purposes, plugins, slot mix, and real-unit targets).
+
+        Call this before `mixer_apply_chain` to choose an appropriate chain name (such as
+        vocal, drum bus, bass, or master limiter chains). Runs locally without calling FL Studio.
+        """
         return {"chains": {name: {"description": desc, "effects": fx}
                            for name, (desc, fx) in fx_chains.CHAINS.items()}}
 
     @tools.write("Apply Stock FX Chain", destructive=True)
-    def mixer_apply_chain(track: int, chain: str, dry_run: bool = True) -> dict[str, Any]:
-        """Preview stock .fst choices, wet/dry mix and real-unit targets for a mixer track
-        (0 is Master). Applying saves a checkpoint, appends effects and verifies each step."""
+    def mixer_apply_chain(
+        track: Annotated[
+            int,
+            Field(description="Destination Mixer track index (0 = Master, 1..N = insert tracks)."),
+        ],
+        chain: Annotated[
+            str,
+            Field(description="Built-in stock FX chain name from `mixer_list_chains`."),
+        ],
+        dry_run: Annotated[
+            bool,
+            Field(description="If True (default), return the planned stock `.fst` plugins, slot mix, and parameter targets without editing FL; set False to save a checkpoint and apply."),
+        ] = True,
+    ) -> dict[str, Any]:
+        """Preview or apply a curated multi-plugin FL Studio stock FX chain onto a Mixer track with verified settings.
+
+        Preview with `dry_run=True` (default) first; applying (`dry_run=False`) saves an
+        automatic `pre-chain` mix checkpoint, appends each plugin via `mixer_load_effect`,
+        sets wet/dry mix and real-unit parameters, and reports per-step verification. Use
+        `mixer_load_effect` instead to load a single custom or third-party VST plugin.
+        """
         plan = fx_chains.plan(chain)
         if dry_run:
             return {"ok": all("error" not in s for s in plan), "dry_run": True, "track": track, "plan": plan}

@@ -11,7 +11,9 @@
 from __future__ import annotations
 
 import os
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
+
+from pydantic import Field
 
 from ..audio_analysis import (
     analyze_audio,
@@ -140,9 +142,23 @@ def _check_loudness_deps() -> str | None:
 
 def register(tools: ToolRegistrar) -> None:
     @tools.read("Measure Loudness and Stereo Image")
-    def audio_loudness_report(path: str, target_lufs: float = -14.0) -> dict[str, Any]:
-        """Measure mono/stereo audio: gated LUFS, LRA, true peak, crest, six bands and stereo
-        correlation. Includes mixing flags relative to target_lufs. Undefined metrics are null."""
+    def audio_loudness_report(
+        path: Annotated[
+            str,
+            Field(description="Path to a rendered mono or stereo audio file (WAV, FLAC, OGG, MP3) to measure."),
+        ],
+        target_lufs: Annotated[
+            float,
+            Field(description="Target integrated loudness in LUFS used to flag too-quiet or over-compressed mixes (default -14.0 LUFS for streaming; e.g. -9.0 for club/EDM)."),
+        ] = -14.0,
+    ) -> dict[str, Any]:
+        """Measure ITU-R BS.1770 gated LUFS, LRA, true peak (dBTP), crest factor, 6-band tonal balance, and stereo correlation of an audio file.
+
+        Pair with `project_render` to audit offline bounces, or use `audio_compare_reference`
+        to compare your mix directly against a commercial reference track; use `mixer_diagnose`
+        for live peak metering inside FL Studio. Runs locally (no FL needed); requires the
+        `[audio]` extra (`numpy`, `scipy`, `soundfile`) and returns `ok=False` if missing.
+        """
         err = _check_loudness_deps()
         if err:
             return {"ok": False, "error": err}
@@ -152,9 +168,23 @@ def register(tools: ToolRegistrar) -> None:
         return report(path, target_lufs)
 
     @tools.read("Compare Mix to Reference")
-    def audio_compare_reference(mix_path: str, reference_path: str) -> dict[str, Any]:
-        """Compare two audio files. Deltas are mix minus reference, with level-matched tonal
-        offsets for six bands, stereo and dynamics differences, and prioritized suggestions."""
+    def audio_compare_reference(
+        mix_path: Annotated[
+            str,
+            Field(description="Path to your rendered mix audio file (e.g. WAV from `project_render`)."),
+        ],
+        reference_path: Annotated[
+            str,
+            Field(description="Path to the commercial or target reference audio file to compare against."),
+        ],
+    ) -> dict[str, Any]:
+        """Compare a rendered mix against a reference track across level-matched 6-band tonal balance, loudness, dynamics, and stereo width.
+
+        Deltas are computed as `mix - reference` with prioritized mixing suggestions. Use
+        `audio_loudness_report` when inspecting a single file without a reference. Runs
+        locally without FL Studio; requires the `[audio]` extra (`ok=False` if missing or
+        either file does not exist).
+        """
         err = _check_loudness_deps()
         if err:
             return {"ok": False, "error": err}
@@ -165,15 +195,26 @@ def register(tools: ToolRegistrar) -> None:
         return compare(mix_path, reference_path)
 
     @tools.read("Analyze Audio File")
-    def audio_analyze(path: str, extract_melody: bool = False,
-                      polyphonic: bool = False) -> dict[str, Any]:
-        """Analyze an audio file: tempo, key, onsets, loudness, (optional) notes.
+    def audio_analyze(
+        path: Annotated[
+            str,
+            Field(description="Path to an audio file (WAV, FLAC, MP3, OGG, AIFF) to analyze."),
+        ],
+        extract_melody: Annotated[
+            bool,
+            Field(description="If True, also transcribe pitch notes into `melody_notes`; False (default) skips pitch extraction for faster analysis."),
+        ] = False,
+        polyphonic: Annotated[
+            bool,
+            Field(description="When `extract_melody=True`, set True to use Spotify Basic Pitch for chords/full mixes (requires `[polyphonic]` extra) instead of monophonic pyin."),
+        ] = False,
+    ) -> dict[str, Any]:
+        """Analyze an audio file offline to detect BPM, musical key, beat/onset timings, loudness, and optional MIDI melody notes.
 
-        Accepts any format libsndfile supports: WAV, FLAC, MP3, OGG, AIFF...
-        Returns BPM, detected key (root + major/minor), beat + onset timings,
-        and optionally a transcription. With `polyphonic=True` the transcription
-        is polyphonic (Basic Pitch — chords / all notes; needs the `polyphonic`
-        extra); otherwise it's a single monophonic line (pyin).
+        Use before `song_to_dnb_flip`, `audio_slice`, or matching FL's project tempo and key
+        to a sample; use `audio_loudness_report` for broadcast-grade BS.1770 mastering metrics,
+        or `voice_transcribe_file` for standalone note transcription with pitch-range controls.
+        Requires the `[audio]` extra (`ok=False` if missing or file not found).
         """
         err = _check_audio_deps(polyphonic and extract_melody)
         if err:
@@ -189,12 +230,25 @@ def register(tools: ToolRegistrar) -> None:
                                  for n in a.notes] if extract_melody else []}
 
     @tools.write("Slice Audio File", destructive=True)
-    def audio_slice(path: str, output_dir: str | None = None,
-                    max_slices: int = 32) -> dict[str, Any]:
-        """Slice audio at detected onsets; save each slice as WAV on disk.
+    def audio_slice(
+        path: Annotated[
+            str,
+            Field(description="Path to the source audio file (e.g. drum break or vocal loop) to slice at detected transients."),
+        ],
+        output_dir: Annotated[
+            str | None,
+            Field(description="Optional destination directory for the exported slice WAVs (use a fresh directory to avoid overwriting earlier slices); omit to use a sibling directory."),
+        ] = None,
+        max_slices: Annotated[
+            int,
+            Field(description="Maximum number of onset-chopped WAV files to write to disk (default 32)."),
+        ] = 32,
+    ) -> dict[str, Any]:
+        """Chop an audio file at detected transient onsets and write up to `max_slices` individual WAV samples to disk.
 
-        Write up to max_slices WAV files and return their paths and count.
-        Use a fresh output_dir to avoid overwriting earlier slices.
+        Use to prepare sample chops from breaks or loops for dragging into FL Studio
+        (FPC/Slicex/Channel Rack). Writes files to `output_dir` without modifying the open
+        FL Studio project; requires the `[audio]` extra (`ok=False` if missing or file not found).
         """
         err = ensure_audio_deps()
         if err:
@@ -206,23 +260,51 @@ def register(tools: ToolRegistrar) -> None:
         return {"ok": True, "slices": slices, "count": len(slices)}
 
     @tools.write("Transcribe Audio to Piano Roll", destructive=True)
-    def audio_melody_to_piano_roll(path: str,
-                                   bpm: float | None = None,
-                                   snap_to_detected_key: bool = True,
-                                   transpose_semitones: int = 0,
-                                   min_confidence: float = 0.3,
-                                   polyphonic: bool = False,
-                                   clear_first: bool = True,
-                                   channel: int | None = None,
-                                   pattern: int | None = None) -> dict[str, Any]:
-        """Extract notes from an audio file and push them into the FL piano roll.
+    def audio_melody_to_piano_roll(
+        path: Annotated[
+            str,
+            Field(description="Path to the source audio file (WAV, MP3, FLAC, OGG) whose melody or chords will be transcribed."),
+        ],
+        bpm: Annotated[
+            float | None,
+            Field(description="Optional BPM override used to map audio seconds into Piano Roll bars; omit/None to use the file's detected BPM."),
+        ] = None,
+        snap_to_detected_key: Annotated[
+            bool,
+            Field(description="If True (default), snap transcribed pitches to the audio file's detected musical scale."),
+        ] = True,
+        transpose_semitones: Annotated[
+            int,
+            Field(description="Signed semitone transpose applied to transcribed notes before key snapping (default 0)."),
+        ] = 0,
+        min_confidence: Annotated[
+            float,
+            Field(description="Confidence threshold 0.0..1.0 below which uncertain notes are discarded (default 0.3)."),
+        ] = 0.3,
+        polyphonic: Annotated[
+            bool,
+            Field(description="If False (default), transcribe the dominant monophonic melody with pyin; if True, transcribe chords/all notes via Basic Pitch (requires `[polyphonic]` extra)."),
+        ] = False,
+        clear_first: Annotated[
+            bool,
+            Field(description="If True (default), clear existing notes on the target Piano Roll before writing; False appends."),
+        ] = True,
+        channel: Annotated[
+            int | None,
+            Field(description="0-based global Channel Rack index whose Piano Roll will receive the transcribed notes (opens that Piano Roll automatically)."),
+        ] = None,
+        pattern: Annotated[
+            int | None,
+            Field(description="Optional 1-based pattern index to select before writing; omit/None to use the current pattern."),
+        ] = None,
+    ) -> dict[str, Any]:
+        """Transcribe melody or chords from an existing audio file directly into a channel's FL Studio Piano Roll.
 
-        Channel is 0-based and pattern is 1-based. By default clears the open piano roll. Uses the dominant monophonic line (pyin). With
-        `polyphonic=True`, Spotify Basic Pitch transcribes chords / all notes
-        (needs the `polyphonic` extra).
-
-        If `bpm` is None, the detected BPM is used.  If `snap_to_detected_key`
-        is True, all notes are snapped to the detected key of the track.
+        Use for audio-file-to-MIDI conversion in one step; use `voice_to_piano_roll` for
+        live microphone humming, `voice_transcribe_file` + `voice_notes_to_piano_roll` to
+        review notes before writing, or `piano_roll_add_notes` for explicit MIDI note arrays.
+        Requires the `[audio]` extra (`[polyphonic]` if `polyphonic=True`) and a valid target
+        channel or open Piano Roll.
         """
         err = _check_audio_deps(polyphonic)
         if err:
@@ -259,18 +341,45 @@ def register(tools: ToolRegistrar) -> None:
 
     @tools.read("List Drum & Bass Styles")
     def gen_list_dnb_styles() -> dict[str, Any]:
-        """Return available Drum & Bass drum pattern styles."""
+        """List available 2-bar (32-step) Drum & Bass breakbeat styles (`amen`, `think`, `modern`, `halftime`).
+
+        Pass a returned style name to `gen_emit_dnb_groove` or `song_to_dnb_flip`; call
+        `gen_list_drum_patterns` instead for general 1-bar genre beats (`trap`, `house`,
+        `boom_bap`, etc.). Pure Python; runs locally without FL Studio.
+        """
         return {"styles": list(DNB_STYLES.keys())}
 
     @tools.write("Write Drum & Bass Groove", destructive=True)
-    def gen_emit_dnb_groove(style: Literal["amen", "think", "modern", "halftime"] = "modern",
-                            repeats: int = 2,
-                            clear_first: bool = True,
-                            channel: int | None = None,
-                            pattern: int | None = None) -> dict[str, Any]:
-        """Emit a Drum & Bass drum groove to the open piano roll as MIDI
-        note-numbers (36 kick, 38 snare, 42 closed-hat, 46 open-hat, 51 ride).
-        Channel is 0-based and pattern is 1-based. Each repeat is a two-bar loop. clear_first replaces the open piano roll.
+    def gen_emit_dnb_groove(
+        style: Annotated[
+            Literal["amen", "think", "modern", "halftime"],
+            Field(description="2-bar 32-step DnB breakbeat template: 'amen', 'think', 'modern' (default), or 'halftime'."),
+        ] = "modern",
+        repeats: Annotated[
+            int,
+            Field(description="Number of 2-bar breakbeat loops to emit (>= 1; e.g. 2 writes 4 bars)."),
+        ] = 2,
+        clear_first: Annotated[
+            bool,
+            Field(description="If True (default), clear existing notes on the target Piano Roll before writing; False appends."),
+        ] = True,
+        channel: Annotated[
+            int | None,
+            Field(description="0-based global Channel Rack index hosting a GM-mapped drum kit (e.g. FPC); omit to target the open Piano Roll."),
+        ] = None,
+        pattern: Annotated[
+            int | None,
+            Field(description="Optional 1-based pattern index to select before writing; omit/None to use the current pattern."),
+        ] = None,
+    ) -> dict[str, Any]:
+        """Write a 2-bar 32-step Drum & Bass breakbeat as GM MIDI drum notes into a channel's Piano Roll.
+
+        Distinct from the 1-bar general drum tools: writes authentic 2-bar DnB patterns
+        (MIDI 36 kick, 38 snare, 42 closed-hat, 46 open-hat, 51 ride) into one Piano Roll
+        drum channel. Use `gen_emit_drum_pattern_step_seq` for multi-channel Channel Rack
+        step-sequencer genres (`trap`, `house`, `boom_bap`), `gen_emit_drum_pattern_notes`
+        for 1-bar Piano Roll drum grooves, or `song_to_dnb_flip` to combine DnB drums with
+        sub-bass and melody extracted from a song.
         """
         notes = _dnb_drum_notes(style, repeats=repeats)
         actions = ([{"action": "clear"}] if clear_first else []) + \
@@ -282,33 +391,67 @@ def register(tools: ToolRegistrar) -> None:
                 "piano_roll_state": res.get("state")}
 
     @tools.write("Create Drum & Bass Flip", destructive=True)
-    def song_to_dnb_flip(audio_path: str,
-                         target_bpm: float = 174.0,
-                         dnb_style: Literal["amen", "think", "modern", "halftime"] = "amen",
-                         dnb_bars: int = 4,
-                         include_melody: bool = True,
-                         include_bass: bool = True,
-                         polyphonic: bool = False,
-                         clear_first: bool = True,
-                         channel: int | None = None,
-                         pattern: int | None = None,
-                         drum_channel: int | None = None,
-                         bass_channel: int | None = None,
-                         melody_channel: int | None = None) -> dict[str, Any]:
-        """One-shot: take any audio file and turn it into a DnB flip in the
-        FL piano roll.
+    def song_to_dnb_flip(
+        audio_path: Annotated[
+            str,
+            Field(description="Path to the source audio file (MP3, WAV, FLAC, OGG) to remix into a DnB sketch."),
+        ],
+        target_bpm: Annotated[
+            float,
+            Field(description="Target DnB tempo in BPM used to map transcribed seconds into bars (default 174.0; set FL's project tempo separately via `transport_set_tempo`)."),
+        ] = 174.0,
+        dnb_style: Annotated[
+            Literal["amen", "think", "modern", "halftime"],
+            Field(description="2-bar DnB breakbeat style for the drum layer: 'amen' (default), 'think', 'modern', or 'halftime'."),
+        ] = "amen",
+        dnb_bars: Annotated[
+            int,
+            Field(description="Total sketch length in bars (even values such as 4 or 8 fit 2-bar DnB loops cleanly; default 4)."),
+        ] = 4,
+        include_melody: Annotated[
+            bool,
+            Field(description="If True (default), transcribe and scale-snap the source track's melody into the first `dnb_bars` bars."),
+        ] = True,
+        include_bass: Annotated[
+            bool,
+            Field(description="If True (default), generate an octave-1 sub-bass pattern locked to the detected key root."),
+        ] = True,
+        polyphonic: Annotated[
+            bool,
+            Field(description="When `include_melody=True`, set True to capture chords via Spotify Basic Pitch (requires `[polyphonic]` extra) instead of monophonic pyin."),
+        ] = False,
+        clear_first: Annotated[
+            bool,
+            Field(description="If True (default), clear each targeted destination Piano Roll once before writing its layer."),
+        ] = True,
+        channel: Annotated[
+            int | None,
+            Field(description="Default 0-based global Channel Rack index used for any layer without a dedicated override (`drum_channel`, `bass_channel`, `melody_channel`)."),
+        ] = None,
+        pattern: Annotated[
+            int | None,
+            Field(description="Optional 1-based pattern index to select before writing all layers; omit/None to use the current pattern."),
+        ] = None,
+        drum_channel: Annotated[
+            int | None,
+            Field(description="Optional 0-based Channel Rack index specifically for the DnB drum breakbeat layer (overrides `channel`)."),
+        ] = None,
+        bass_channel: Annotated[
+            int | None,
+            Field(description="Optional 0-based Channel Rack index specifically for the detected-root sub-bass layer (overrides `channel`)."),
+        ] = None,
+        melody_channel: Annotated[
+            int | None,
+            Field(description="Optional 0-based Channel Rack index specifically for the transcribed melody/chord layer (overrides `channel`)."),
+        ] = None,
+    ) -> dict[str, Any]:
+        """Analyze a source audio track and build a multi-layer Drum & Bass remix sketch (drums, root sub-bass, and key-snapped melody) in FL Studio.
 
-        Pipeline:
-          1. Analyze the file (tempo, key, melody/notes).
-          2. Generate a DnB groove in two-bar loops. Even dnb_bars fits exactly.
-          3. Use target_bpm to map transcribed seconds to bars. Set FL tempo separately.
-          4. (optional) Add the extracted melody, quantized to the detected
-             key, on top. `polyphonic=True` captures chords (Basic Pitch; needs
-             the `polyphonic` extra) instead of a single line.
-          5. (optional) Drop in a sub-bass on the detected root.
-
-        Channel indices are global and 0-based, patterns are 1-based. Layer overrides
-        take precedence over channel. Each destination is cleared at most once.
+        All-in-one remix workflow combining `audio_analyze`, `gen_emit_dnb_groove`, root
+        sub-bass, and `audio_melody_to_piano_roll`, routing each layer to its own channel
+        when `drum_channel`/`bass_channel`/`melody_channel` are supplied. Does not change FL
+        Studio's live project tempo automatically—follow up with `transport_set_tempo` to
+        audition at `target_bpm`. Requires the `[audio]` extra (`[polyphonic]` if `polyphonic=True`).
         """
         err = _check_audio_deps(polyphonic and include_melody)
         if err:
