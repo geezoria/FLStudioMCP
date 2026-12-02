@@ -263,7 +263,9 @@ def _mac_piano_roll_script() -> dict:
     # Cmd+Opt+Y repeats the last piano-roll script; completion is confirmed by its state file.
     script = """
 tell application "System Events"
-    set fl to first application process whose bundle identifier is "com.image-line.flstudio"
+    set matches to (application processes whose bundle identifier is "com.image-line.flstudio")
+    if (count of matches) is 0 then error "FL Studio is not running"
+    set fl to item 1 of matches
     if not frontmost of fl then error "FL Studio is not frontmost"
     tell fl to keystroke "y" using {command down, option down}
 end tell
@@ -277,14 +279,14 @@ end tell
         return {"ok": False, "reason": "Could not start macOS shortcut automation. Run ComposeWithLLM from the Piano Roll Tools menu."}
     if result.returncode:
         stderr = result.stderr.casefold()
-        if "assistive access" in stderr or "accessibility" in stderr or "-1719" in stderr:
+        if any(reason in stderr for reason in ("not running", "invalid index", "can't get", "can’t get", "process not found")):
+            reason = "Open FL Studio and its Piano Roll, then retry the shortcut."
+        elif any(reason in stderr for reason in ("assistive access", "accessibility", "-25211", "-1719")):
             reason = "Allow Accessibility for the calling app in System Settings > Privacy & Security, then retry with FL Studio frontmost."
         elif "-1743" in stderr or "not authorized to send apple events" in stderr:
             reason = "Allow the calling app to control System Events in System Settings > Privacy & Security > Automation."
         elif "not frontmost" in stderr:
             reason = "Bring FL Studio to the front and open the target Piano Roll."
-        elif "can't get" in stderr or "can’t get" in stderr or "process not found" in stderr:
-            reason = "Open FL Studio and its Piano Roll, then retry the shortcut."
         else:
             reason = "macOS could not trigger the Piano Roll shortcut. Run ComposeWithLLM from the Tools menu."
         return {"ok": False, "reason": reason}

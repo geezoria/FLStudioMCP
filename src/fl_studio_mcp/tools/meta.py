@@ -9,6 +9,7 @@ from pydantic import Field
 
 from .. import __version__
 from ..bridge_client import get_client
+from ..file_bridge import guard_piano_roll_actions
 from ..file_bridge import is_installed as pr_installed, read_state as pr_state
 from ..paths import piano_roll_dir
 from ._meta import ToolRegistrar
@@ -81,10 +82,10 @@ def register(tools: ToolRegistrar, describe_toolsets: Callable[[], dict[str, Any
 
         Use after restarting FL Studio, reloading MIDI scripts, or recovering from a bridge
         timeout; prefer `fl_ping` for a read-only connectivity check without resetting handles.
-        Clears cached local transport state and re-pings FL Studio without modifying the project;
+        Rediscovers external MIDI destinations, keeps the macOS virtual input connected, and re-pings FL Studio.
         returns `online=False` with a setup hint if FL Studio is still unreachable.
         """
-        get_client().close()
+        get_client().reconnect()
         return _midi_status()
 
     @tools.read("Get FL Studio Bridge Details")
@@ -121,7 +122,8 @@ def register(tools: ToolRegistrar, describe_toolsets: Callable[[], dict[str, Any
         Side effects, validation, and undoability depend on the target action; unknown actions
         or offline bridge state raise a tool error.
         """
-        return get_client().call(action, **(params or {}))
+        with guard_piano_roll_actions((action,)):
+            return get_client().call(action, **(params or {}))
 
     @tools.write("Run Bridge Actions in Order", destructive=True)
     def fl_batch(
@@ -147,7 +149,8 @@ def register(tools: ToolRegistrar, describe_toolsets: Callable[[], dict[str, Any
             if not isinstance(action, str) or not action or not isinstance(params, dict):
                 raise ValueError("Each item requires an action name and an optional params object")
             batch.append((action, params))
-        return {"results": get_client().call_batch(batch)}
+        with guard_piano_roll_actions(action for action, _ in batch):
+            return {"results": get_client().call_batch(batch)}
 
     @tools.read("Inspect FL Studio Scripting API")
     def fl_introspect(

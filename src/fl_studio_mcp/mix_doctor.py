@@ -115,8 +115,15 @@ def _chain_order_finding(t):
              if s.get("enabled") is True and not any(word in (s.get("name") or "").casefold() for word in _METER)]
     master = t["index"] == 0
     first, later = (_LIMITING, _PROCESSING) if master else (_TIME_FX, _DYNAMICS)
+    ordered = sorted(names, reverse=master)
     prior = None
-    for slot, name in sorted(names):
+    if master:
+        prior = next(((slot, name) for slot, name in ordered
+                      if any(word in name.casefold() for word in first)), None)
+        if prior is None:
+            return None
+        ordered = [(slot, name) for slot, name in reversed(ordered) if slot > prior[0]]
+    for slot, name in ordered:
         key = name.casefold()
         if prior and any(word in key for word in later):
             first_slot, first_name = prior
@@ -233,7 +240,8 @@ def diagnose(snapshot: dict[str, Any], held: dict[int, float] | None = None) -> 
         findings.append(_finding(
             "low", "Channels play straight into Master",
             f"{len(direct)} channel(s) have no insert of their own: {names}.",
-            "Give each its own free insert with channel_route_to_mixer, so it can be leveled and processed."))
+            "Preview giving each channel a free insert so it can be leveled and processed.",
+            tool="mixer_organize", args={"route_master_channels": True, "dry_run": True}))
 
     inserts = [t for i, t in sorted(tracks.items()) if i and not t.get("is_muted")
                and (fed.get(i) or peaks.get(i) or t.get("slots") or any(b.get("gain_db") for b in (t.get("eq") or []))

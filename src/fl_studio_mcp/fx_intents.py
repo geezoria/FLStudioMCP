@@ -91,7 +91,7 @@ def settings(intent, amount, freq_hz, peak_db):
         applied = round(max(-36.0, min(-1.0, raw)), 2)
         values["threshold_db"] = applied
         values["ratio"] = round(1 + (values["ratio"] - 1) * amount, 2)
-        threshold = {"source": "preset" if peak_db is None else "held track peak minus target margin",
+        threshold = {"source": "preset" if peak_db is None else "track-output peak estimate minus target margin",
                      "target_margin_db": margin if peak_db is not None else None,
                      "unclamped_db": round(raw, 2), "target_db": applied, "clamped": raw < -36 or raw > -1}
     else:
@@ -147,7 +147,7 @@ def _stock_targets(intent, plugin, v):
 
 
 def _key(name):
-    name = re.sub(r"\s*[\[(](?:dB|dBFS|Hz|ms|s|%)[\])]\s*$", "", name, flags=re.I)
+    name = re.sub(r"\s*[\[(]\s*(?:dB|dBFS|k?Hz|ms|s|sec|secs|seconds|%|ratio)\s*[\])]\s*$", "", name, flags=re.I)
     return re.sub(r"[^a-z0-9]+", "", name.casefold())
 
 

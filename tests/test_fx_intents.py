@@ -93,6 +93,7 @@ def test_stock_dynamics_aliases_select_the_correct_subprocess():
     ("air", ["Center", "Boost"], [0, 1]),
     ("presence", ["Band6Gain", "Band 6 Freq", "Band 3 Frequency"], [1, 0]),
     ("high_pass", ["HPF cutoff"], [0]),
+    ("high_pass", ["HPF cutoff (kHz)"], [0]),
     ("reverb_room", ["decay", "Dry/Wet", "Pre-Delay"], [1, 0, 2]),
     ("delay_slap", ["Wet Mix", "Delay Time", "Regen"], [0, 1, 2]),
 ])
@@ -125,7 +126,8 @@ def test_level_aware_threshold_is_based_on_held_track_peak(monkeypatch, peak, am
     result = _tool("mixer_apply_intent")(3, "compress_vocal", measure_seconds=2, amount=amount)
     assert result["ok"] and result["measured_peak_db"] == mixer.mix_doctor.to_db(peak)
     assert result["threshold"]["target_db"] == expected
-    assert result["threshold"]["source"] == "held track peak minus target margin"
+    assert result["threshold"]["source"] == "track-output peak estimate minus target margin"
+    assert result["measurement"] == "track-output peak estimate from the FL mixer meter"
     assert result["plan"]["writes"][0]["target"] == f"{expected:g} dB"
     assert watch == [(2, True)]
     assert client.calls.count(("transport.setPosition", {"unit": "ticks", "position": 192})) == 1

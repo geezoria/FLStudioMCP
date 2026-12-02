@@ -95,7 +95,7 @@ through CoreMIDI. Both the sender and doctor use the same selection. An explicit
 containing `fLMCP`, followed by `loopMIDI` on Windows or `IAC` on macOS.
 On macOS, the stdio server publishes a virtual source at startup if no destination
 matches, or whenever `FLMCP_MIDI_PORT=virtual`. The bridge client retains the source
-across tool calls and releases its endpoint and client at shutdown. CoreMIDI builds
+across tool calls and reconnects, and releases its endpoint and client at shutdown. CoreMIDI builds
 packet lists with its native functions and releases owned Core Foundation strings.
 A timed channel audition
 sends a second bridge command at velocity zero after a server-side delay.
@@ -126,15 +126,18 @@ If the server triggered the script and no state came back within the wait,
 run. The timeout leaves the result of the first attempt unconfirmed. On macOS,
 step 2 attempts `Cmd+Opt+Y` through System Events in frontmost FL. It requires
 Accessibility permission and ComposeWithLLM as the last script. If the server
-cannot trigger it, the queue remains available for a manual Tools menu run.
+cannot trigger it, the queue remains available for a manual Tools menu run on the
+original score. The server refuses to select another score, append edits, or trigger
+any new Piano Roll request until the pending batch runs or is cleared.
 
 Piano-roll tools and generators stage note times in project bars. The pyscript
 reads the active score’s meter when it applies the request, including when the
 controller is offline. Legacy request fields in quarters retain their units.
 Filtered edits modify FL note objects directly, and duplication uses FL’s note clone.
-MIDI file import maps the source meter's bar positions onto target bars. MIDI file
-export writes the score's note timing in quarters, using the score meter and bridge
-tempo for the file metadata when available.
+MIDI file import maps the source meter's bar positions onto target bars and
+rolls back native notes if insertion fails. MIDI file export uses native PPQ and
+maps note colors to MIDI channels. The export can retain score meter metadata
+when the bridge cannot supply tempo.
 
 ## Saved project inspection
 
@@ -199,6 +202,7 @@ See [`FL_API_2026.md`](FL_API_2026.md) for the API changes between FL 2025 and
 
 `mix_session.py` stores named mixer checkpoints in the user's cache, configurable
 with `FLMCP_CHECKPOINT_DIR`. Capture batches track reads and pages plugin parameters.
-Restore reads the mixer again to verify changes. `fl_render.py` launches the FL
+Organizer checkpoints also capture the affected channel-to-insert assignments.
+Restore reads the mixer and those assignments again to verify changes. `fl_render.py` launches the FL
 executable on a saved project and publishes audio from a fresh staging directory
 after process exit. The loudness tools analyze audio files in bounded blocks.

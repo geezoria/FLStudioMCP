@@ -158,7 +158,7 @@ Groups can be selected with `FLMCP_TOOLSETS` (see the README).
 
 | Tool | Parameters | Kind | Description |
 | --- | --- | --- | --- |
-| `playlist_select_tool` | tool | write | Activate an editing tool in the FL Studio Playlist toolbar for subsequent manual editing. |
+| `playlist_select_tool` | tool | write | Activate a Playlist editing tool such as pencil, brush, slice, or interpolate. |
 | `playlist_track_count` |  | read | Return the total number of Playlist track lanes in the current FL Studio project. |
 | `playlist_track_info` | track | read | Read name, color, mute/solo state, and display height for one 1-based Playlist track. |
 | `playlist_all_tracks` | include_empty? | read | List FL Studio Playlist track lanes with 1-based indices, names, colors, and mute/solo states. |
@@ -232,7 +232,7 @@ Groups can be selected with `FLMCP_TOOLSETS` (see the README).
 | `piano_roll_clear` | channel?, pattern? | write ⚠ | Delete every note from a single channel's Piano Roll in the active or specified pattern. |
 | `piano_roll_read` | channel?, pattern? | read | Read all notes currently in a channel's Piano Roll with pitches, bar/quarter timing, duration, and velocity. |
 | `piano_roll_import_midi` | path, channel?, pattern?, track?, channel_filter?, offset_bars?, max_bars?, clear_first? | write ⚠ | Import notes from a local format 0 or format 1 MIDI file into one FL Studio Piano Roll. |
-| `piano_roll_export_midi` | output_path, channel?, pattern?, bpm?, track_name? | write ⚠ | Save the notes in one FL Studio Piano Roll to a local format 0 MIDI file. |
+| `piano_roll_export_midi` | output_path, channel?, pattern?, bpm?, track_name?, include_muted? | write ⚠ | Save the notes in one FL Studio Piano Roll to a local format 0 MIDI file. |
 | `piano_roll_set_timeline_selection` | start_bars, end_bars, channel?, pattern? | write | Set the selected range on the FL Studio Piano Roll timeline using project bars. |
 | `piano_roll_quantize` | grid_bars?, strength?, channel?, pattern? | write ⚠ | Snap Piano Roll note start times toward a bar-based musical grid with configurable strength. |
 | `piano_roll_transpose` | semitones, channel?, pattern? | write ⚠ | Transpose every note in a channel's Piano Roll up or down by an integer number of semitones. |

@@ -166,13 +166,18 @@ def test_mac_piano_roll_trigger(monkeypatch):
     def run(args, **kw):
         assert args[:2] == ["/usr/bin/osascript", "-e"] and kw["timeout"] == 2
         assert "frontmost" in args[2] and "command down, option down" in args[2]
+        assert 'application processes whose bundle identifier is "com.image-line.flstudio"' in args[2]
+        assert args[2].index("(count of matches) is 0") < args[2].index("item 1 of matches")
         return CompletedProcess(args, 0, "", "")
     monkeypatch.setattr(fl_windows.subprocess, "run", run)
     assert fl_windows.run_piano_roll_script("ComposeWithLLM", ".") == {"ok": True, "trigger": "hotkey"}
     for raw, actionable in (
         ("execution error: foo is not allowed assistive access. (-1719)", "Allow Accessibility"),
-        ("System Events got an error: Invalid index. (-1719)", "Allow Accessibility"),
-        ("System Events got an error: Can't get process \"FL Studio\".", "Open FL Studio"),
+        ("System Events got an error: Invalid index. (-1719)", "Open FL Studio"),
+        ("System Events got an error: Can't get process \"FL Studio\". (-1719)", "Open FL Studio"),
+        ("FL Studio is not running", "Open FL Studio"),
+        ("System Events got an error. (-1719)", "Allow Accessibility"),
+        ("System Events got an error. (-25211)", "Allow Accessibility"),
         ("FL Studio is not frontmost", "Bring FL Studio to the front"),
         ("Not authorized to send Apple events to System Events. (-1743)", "Privacy & Security > Automation"),
         ("osascript: unknown error", "Run ComposeWithLLM"),

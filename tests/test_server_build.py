@@ -422,7 +422,7 @@ def _mixer_tool(monkeypatch, name, client):
     registrar = Registrar()
     mixer.register(registrar)
     monkeypatch.setattr(mixer, "get_client", lambda: client)
-    monkeypatch.setattr(mixer.mix_session, "save", lambda name: client.events.append(("save", name)))
+    monkeypatch.setattr(mixer.mix_session, "save", lambda name, **_: client.events.append(("save", name)))
     return registrar.tools[name]
 
 
@@ -470,6 +470,47 @@ def test_group_solo_keeps_matches_and_their_routes_audible(monkeypatch):
     assert [p["track"] for _, p in client.batches[1]] == [0, 2, 3]
 
 
+@pytest.mark.parametrize("pattern", ["(a+)+$", r"(a)\1", "a(?=b)", "a" * 201, "(a|aa)" * 16])
+def test_bulk_rejects_unsafe_selectors_before_any_bridge_call(monkeypatch, pattern):
+    client = MixerLayoutClient(["Kick"])
+    fn = _mixer_tool(monkeypatch, "mixer_bulk", client)
+    with pytest.raises(ValueError, match="name_pattern"):
+        fn("mute", name_pattern=pattern)
+    assert not client.events and not client.batches
+
+
+def test_bulk_regex_preflight_bypasses_the_fl_state_lock(monkeypatch):
+    from threading import Event
+
+    from anyio import fail_after, to_thread
+
+    from fl_studio_mcp.tools import mixer
+
+    running, release = Event(), Event()
+
+    class ClientStub:
+        def call(self, action, **_):
+            assert action == "mixer.count"
+            running.set()
+            release.wait(5)
+            return {"count": 3}
+
+    monkeypatch.setattr(mixer, "get_client", ClientStub)
+
+    async def exercise():
+        async with Client(build_app()) as mcp, create_task_group() as tasks:
+            tasks.start_soon(mcp.call_tool, "mixer_count", {})
+            try:
+                assert await to_thread.run_sync(running.wait, 2)
+                with fail_after(2):
+                    outcome = await mcp.call_tool("mixer_bulk", {"action": "mute", "name_pattern": "(a+)+$"})
+                assert outcome.is_error and "unsafe repetition" in outcome.content[0].text
+            finally:
+                release.set()
+
+    run(exercise)
+
+
 @pytest.mark.parametrize("reject", [None, 2])
 def test_organize_previews_then_checkpoints_safe_allocations_and_routes(monkeypatch, reject):
     client = MixerLayoutClient(["", "", "Send", "", "", "Named Synth", "", "Perc Loops"])
@@ -499,3 +540,50 @@ def test_organize_previews_then_checkpoints_safe_allocations_and_routes(monkeypa
     assert client.tracks[1]["sends"] == [9]
     assert client.tracks[2]["sends"] == ([9] if reject is None else [0])
     assert client.tracks[7]["name"] == "Insert 7" and client.tracks[8]["sends"] == [0]
+
+
+def test_organize_checkpoint_restores_tracks_and_channel_assignments(tmp_path, monkeypatch):
+    from copy import deepcopy
+
+    from fl_studio_mcp import mix_session
+    from fl_studio_mcp.tools import mixer
+    from test_fl_windows import Registrar
+
+    class CheckpointMixer(MixerLayoutClient):
+        def call(self, action, **kwargs):
+            if action == "project.metadata":
+                return {"mixer_tracks": len(self.tracks) + 1, "title": "Scratch"}
+            return super().call(action, **kwargs)
+
+        def call_batch(self, edits):
+            if edits[0][0] == "mixer.checkpointTrack":
+                return [{"ok": True, "result": {**deepcopy(self.tracks[p["track"]]),
+                         "slots": {}, "routes": {"0": .8} if p["track"] else None, "eq": {}}}
+                        for _, p in edits]
+            return super().call_batch(edits)
+
+    client = CheckpointMixer(["", ""])
+    client.channels = [{"index": 0, "name": "Kick", "type": 0, "fx_track": 0},
+                       {"index": 1, "name": "Snare", "type": 0, "fx_track": 2}]
+    before_tracks, before_channels = deepcopy(client.tracks), deepcopy(client.channels)
+    for module in (mixer, mix_session):
+        monkeypatch.setattr(module, "get_client", lambda: client)
+    monkeypatch.setenv("FLMCP_CHECKPOINT_DIR", str(tmp_path))
+    registrar = Registrar()
+    mixer.register(registrar)
+    legacy = mix_session.save("Legacy")
+    applied = registrar.tools["mixer_organize"](dry_run=False)
+    assert applied["ok"] and client.channels[0]["fx_track"] == 1
+    assert client.tracks[1]["name"] == "Kick" and client.tracks[1]["color"] == "#FFA500"
+    saved = mix_session._load(applied["checkpoint"])
+    assert saved["channel_routes"] == {"0": 0}
+    preview = mix_session.restore(applied["checkpoint"], dry_run=True)
+    assert {"channel": 0, "field": "fx_track", "before": 1, "after": 0} in preview["changes"]
+    assert any(change["track"] == 1 and change["field"] == "name"
+               for change in preview["changes"] if "track" in change)
+    restored = mix_session.restore(applied["checkpoint"])
+    assert restored["ok"] and restored["remaining"] == []
+    assert client.tracks == before_tracks and client.channels == before_channels
+    client.channels[0]["fx_track"] = 1
+    assert mix_session.restore(legacy["name"])["ok"]
+    assert client.channels[0]["fx_track"] == 1  # The old checkpoint had no channel data.

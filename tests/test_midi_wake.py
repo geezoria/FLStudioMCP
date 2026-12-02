@@ -96,6 +96,8 @@ def test_virtual_source_fallback_override_and_lifecycle(mac, monkeypatch, config
 
 def test_bridge_holds_virtual_source_until_closed(mac, monkeypatch, tmp_path):
     from fl_studio_mcp.bridge_client import BridgeClient
+    from fl_studio_mcp.tools import meta
+    from test_fl_windows import Registrar
 
     midi, _ = mac
     monkeypatch.setenv("FLMCP_MIDI_PORT", "virtual")
@@ -104,9 +106,28 @@ def test_bridge_holds_virtual_source_until_closed(mac, monkeypatch, tmp_path):
     sender = client._wake_sender
     assert sender() and client._wake_sender is sender
     midi.MIDISourceCreate.assert_called_once()
+    monkeypatch.setattr(meta, "get_client", lambda: client)
+    monkeypatch.setattr(client, "ping", lambda: {"delivered": sender()})
+    registrar = Registrar()
+    meta.register(registrar, lambda: {})
+    assert registrar.tools["fl_reconnect"]() == {"online": True, "delivered": True}
+    assert client._wake_sender is sender
+    midi.MIDISourceCreate.assert_called_once()
+    midi.MIDIEndpointDispose.assert_not_called()
     client.close()
     assert sender() is False
     midi.MIDIEndpointDispose.assert_called_once()
+
+
+def test_bridge_reconnect_rediscovers_external_destination(tmp_path, monkeypatch):
+    from fl_studio_mcp import bridge_client
+
+    discover = Mock(side_effect=[Mock(), Mock()])
+    monkeypatch.setattr(bridge_client, "find_wake_sender", discover)
+    client = bridge_client.BridgeClient(bridge_dir=tmp_path)
+    original = client._wake_sender
+    client.reconnect()
+    assert client._wake_sender is not original and discover.call_count == 2
 
 
 def test_stdio_server_publishes_virtual_source_before_run(mac, monkeypatch, tmp_path):

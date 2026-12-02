@@ -8,6 +8,7 @@ and exports the current piano-roll state to fLMCP_state.json.
 Supported actions:
   - clear                     delete all notes
   - add_notes                 add notes  (time / duration in QUARTER NOTES)
+  - import_notes              add or replace notes with rollback on failure
   - add_chord                 add a chord
   - edit_notes                update matching notes in place
   - delete_notes              delete notes by (midi, time) match
@@ -44,8 +45,9 @@ def _time_signature():
 
 
 def _quarters_per_bar():
-    num, den = _time_signature() or (4, 4)
-    return num * 4.0 / den
+    num = getattr(flp.score, "tsnum", 0)
+    steps = getattr(flp.score, "tsden", 0)
+    return num * steps / 4.0 if num > 0 and steps > 0 else 4.0
 
 
 def _quarters(data, key, default=0):
@@ -100,9 +102,9 @@ def _clear():
         flp.score.deleteNote(i)
 
 
-def _add_notes(req):
+def _build_notes(req):
     ppq = flp.score.PPQ
-    added = 0
+    notes = []
     for d in req.get("notes", []):
         n = flp.Note()
         n.number = max(0, min(127, int(d["midi"])))
@@ -110,9 +112,34 @@ def _add_notes(req):
         n.time = max(0, round(ppq * _quarters(d, "time", d.get("offset", 0))))
         n.length = max(1, round(ppq * _quarters(d, "duration", 1)))
         _native_fields(n, d)
-        flp.score.addNote(n)
-        added += 1
-    return added
+        notes.append(n)
+    return notes
+
+
+def _add_notes(req):
+    notes = _build_notes(req)
+    for note in notes:
+        flp.score.addNote(note)
+    return len(notes)
+
+
+def _import_notes(req):
+    notes = _build_notes(req)
+    original = [flp.score.getNote(i).clone() for i in range(flp.score.noteCount)]
+    try:
+        if req.get("clear_first"):
+            _clear()
+        for note in notes:
+            flp.score.addNote(note)
+    except Exception as exc:
+        try:
+            _clear()
+            for note in original:
+                flp.score.addNote(note)
+        except Exception as rollback:
+            raise RuntimeError(f"MIDI import failed ({exc}); restoring original notes failed ({rollback}).") from exc
+        raise RuntimeError(f"MIDI import failed ({exc}); original notes restored.") from exc
+    return {"applied_count": len(notes)}
 
 
 def _add_chord(req):
@@ -254,6 +281,8 @@ def _dispatch(req):
         _clear()
     elif action == "add_notes":
         _add_notes(req)
+    elif action == "import_notes":
+        return _import_notes(req)
     elif action == "add_chord":
         _add_chord(req)
     elif action == "edit_notes":
@@ -273,7 +302,7 @@ def _dispatch(req):
     elif action == "export_only":
         pass  # just export below
     else:
-        pass  # unknown — ignore to avoid breaking batch
+        raise ValueError(f"Unknown Piano Roll action: {action}")
 
 
 def _process_queue():
@@ -288,14 +317,17 @@ def _process_queue():
         content = [content]
     if not isinstance(content, list):
         return
-    action_state = {}
-    for req in content:
+    action_state = {"applied_count": 0, "errors": []}
+    for index, req in enumerate(content):
         try:
             result = _dispatch(req)
             if result:
                 action_state.update(result)
-        except Exception:
-            pass
+        except Exception as exc:
+            action_state["errors"].append({"index": index,
+                                           "action": req.get("action") if isinstance(req, dict) else None,
+                                           "error": str(exc)})
+            break
     # clear the queue after we've run through it
     try:
         with open(REQUEST, "w", encoding="utf-8") as f:

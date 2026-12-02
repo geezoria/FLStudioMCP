@@ -60,6 +60,7 @@ the exact argument list is a best guess — verify with `meta.introspect`).
 | setTimelineSelection | flpianoroll.score | `(start_tick, end_tick)` | – | Via `piano_roll_set_timeline_selection`. Verified on 26.1.7 with `score.getTimelineSelection()`; equal endpoints collapse the range. |
 
 `playlist_select_tool` uses the installed `midi.EETool_*` constants when available.
+`interpolate` maps to Image-Line's `EETool_IP` (3).
 Each reroll action, Playlist tool selection, and Piano Roll timeline selection checks
 for its own API at runtime so FL builds without the function return an unsupported
 result with a hint.

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from fl_studio_mcp import mix_doctor
+from fl_studio_mcp import fx_chains, mix_doctor
 from fl_studio_mcp.tools import mixer as mixer_tools
 
 
@@ -142,6 +142,54 @@ def test_chain_order_detects_enabled_processing_ignores_meters_and_bypassed_chai
     order = [f for f in findings if f["problem"].startswith(("Processing after", "Time effects before"))]
     assert [(f["severity"], f["track"]) for f in order] == [("medium", 0), ("low", 1)]
     assert "slot 4 (Fruity Parametric EQ 2)" in order[0]["evidence"]
+
+
+def test_master_club_chain_flags_processing_only_after_final_limiter():
+    slots = [_slot(i, step["plugin"]) for i, step in enumerate(fx_chains.CHAINS["master_club"][1])]
+    master = _track(0, "Master", slots=slots)
+    assert mix_doctor.diagnose(_snapshot(master))["findings"] == []
+    slots.append(_slot(3, fx_chains.EQ))
+    findings = mix_doctor.diagnose(_snapshot(master))["findings"]
+    assert [f["problem"] for f in findings] == ["Processing after the Master limiter"]
+    assert "Slot 2 (Fruity Limiter)" in findings[0]["evidence"]
+
+
+def test_lean_mix_diagnosis_identifies_unavailable_tools(monkeypatch):
+    from anyio import run
+    from mcp.client import Client
+
+    from fl_studio_mcp.server import build_app
+
+    monkeypatch.setenv("FLMCP_TOOLSETS", "lean")
+    monkeypatch.delenv("FLMCP_DISABLE_TOOLS", raising=False)
+    snapshot = _snapshot(
+        _track(0, "Master", peak=1.2),
+        _track(1, "Kick", peak=1.1, eq=[_band(0, 90, 3)]),
+        _track(2, "Snare", eq=[_band(0, 90, 3)]),
+        _track(3, "Hat"),
+        _track(4, "Lead Vox", eq=[_band(0, 90, 0)]),
+        playing=True,
+    )
+
+    class ClientStub:
+        def call(self, action):
+            assert action == "mixer.snapshot"
+            return snapshot
+
+    monkeypatch.setattr(mixer_tools, "get_client", ClientStub)
+
+    async def exercise():
+        async with Client(build_app()) as mcp:
+            out = await mcp.call_tool("mixer_diagnose", {})
+            assert not out.is_error
+            suggested = {f.get("tool"): f for f in out.structured_content["findings"]}
+            for name in ("mixer_apply_intent", "mixer_set_eq_band", "mixer_organize"):
+                assert suggested[name]["available"] is False
+                assert suggested[name]["requires_toolset"] == "mixer"
+                assert "Enable the mixer toolset" in suggested[name]["fix"]
+            assert suggested["mixer_set_volume_db"].get("available", True)
+
+    run(exercise)
 
 
 def test_bus_opportunity_requires_three_stems_with_direct_master_routes():

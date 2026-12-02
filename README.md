@@ -95,8 +95,10 @@ and allow Accessibility for the calling app so it can repeat the script with
 `piano_roll_import_midi` reads Standard MIDI Files (format 0 or 1) and maps notes
 into the target pattern's bars. Filter by MIDI track or channel, shift and trim the
 import, or append to the target Piano Roll. `piano_roll_export_midi` saves one Piano Roll
-as a format 0 `.mid` file with its note timing, tempo, and meter. Both tools accept the
-target channel and pattern and require only the standard Python library for MIDI file I/O.
+as a format 0 `.mid` or `.midi` file with the score's PPQ, tempo, and meter. MIDI channels
+map to and from FL note colors. Export skips muted notes by default and warns when
+MIDI note-off pairing changes overlapping note durations. Both tools accept a target
+channel and pattern and use the standard Python library for MIDI file I/O.
 
 On FL builds that expose the native APIs, `channel_reroll_loop_starter` rerolls
 loops, steps, or samples, `playlist_select_tool` switches editing tools, and
@@ -247,12 +249,14 @@ Where others go further:
 ### Mixer workflows
 
 - `mixer_list_intents` lists 15 calibrated FX intents. `mixer_apply_intent` previews
-  stock plugin settings in real units and can measure input peaks to set a level-aware
-  compressor threshold. Apply the preview with a mixer checkpoint for rollback.
+  stock plugin settings in real units and can use a track-output peak estimate to set
+  dynamics thresholds. The mixer meter can include level changes from downstream
+  effects and fader gain. Apply the preview with a mixer checkpoint for rollback.
 - Mix Doctor v3 (`mixer_diagnose`) checks EQ, effect order, and ungrouped stems alongside
   level and routing issues.
-- `mixer_bulk` edits selected inserts by name, color, or index. `mixer_organize` previews
-  track grouping, renaming, coloring, and optional stem buses before applying.
+- `mixer_bulk` selects tracks by name pattern or index list and can recolor matching
+  tracks. `mixer_organize` previews track grouping, renaming, coloring, and optional
+  stem buses before applying.
 - [Rtur2003](https://github.com/Rtur2003/FL-MCP) generates `.flp` projects from
   scratch and keeps a compact 14-tool schema (~4k tokens).
 - [CryptoJones](https://github.com/CryptoJones/FL-Studio-MCP-Server) edits `.flp`

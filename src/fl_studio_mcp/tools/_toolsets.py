@@ -130,8 +130,8 @@ def register(mcp: MCPServer) -> None:
 
     for group, _, module in GROUPS:
         tools = ToolRegistrar(mcp, partial(include, group))
-        if group == "meta":
-            meta.register(tools, describe)
+        if group in {"meta", "mixer"}:
+            module.register(tools, describe)
         else:
             module.register(tools)
 

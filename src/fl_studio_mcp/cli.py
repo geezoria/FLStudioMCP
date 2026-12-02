@@ -27,6 +27,8 @@ from typing import Any
 from . import __version__
 from . import paths
 from .midi_wake import midi_output_names, virtual_wake_available, virtual_wake_port_name, wake_port_name
+from .bridge_client import HEARTBEAT_MAX_AGE
+from .protocol import PROTOCOL
 
 SERVER_NAME = "flmcp"
 LEGACY_SERVER_NAMES = ("fl-studio-mcp",)
@@ -439,6 +441,7 @@ def cmd_install(a: argparse.Namespace) -> int:
 def cmd_doctor(a: argparse.Namespace) -> int:
     problems = 0
     virtual_source = False
+    running = None
     print(f"fLMCP {__version__} doctor  (Python {sys.version.split()[0]}, {sys.platform})\n")
 
     if a.fix:
@@ -532,8 +535,13 @@ def cmd_doctor(a: argparse.Namespace) -> int:
         _warn("bridge stopped cleanly (FL closed or script disabled)")
     elif virtual_source:
         _info("Run fl_ping in your AI app to verify MIDI delivery from the server's virtual source.")
-        if age > 5:
-            _info(f"The last bridge heartbeat is {age:.0f}s old. A wake-only bridge refreshes it on MIDI input.")
+        if running and hb.get("protocol") == PROTOCOL and -HEARTBEAT_MAX_AGE <= age <= HEARTBEAT_MAX_AGE:
+            _ok("A fresh bridge heartbeat is present while FL Studio is running.")
+        else:
+            problems += 1
+            _warn("Virtual CoreMIDI delivery is unverified. Open FL Studio and confirm a fresh bridge heartbeat.")
+            if age > HEARTBEAT_MAX_AGE:
+                _info(f"The last bridge heartbeat is {age:.0f}s old. A wake-only bridge refreshes it on MIDI input.")
         if hb.get("bridge_version") and hb["bridge_version"] != __version__:
             problems += 1
             _warn(f"FL last reported bridge {hb['bridge_version']}. Run flmcp install and reload the script.")

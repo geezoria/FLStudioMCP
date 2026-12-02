@@ -122,6 +122,28 @@ def test_doctor_accepts_wake_only_bridge_with_stale_heartbeat(tmp_path, monkeypa
     assert "ping failed" in out and "600s old" in out
 
 
+@pytest.mark.parametrize(("instances", "age", "expected"), [(0, 0, 1), (1, 60, 1), (1, 0, 0)])
+def test_doctor_virtual_source_requires_running_fl_and_fresh_heartbeat(
+        tmp_path, monkeypatch, capsys, instances, age, expected):
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("FLMCP_BRIDGE_DIR", str(tmp_path / "bridge"))
+    monkeypatch.setenv("FLMCP_USER_DATA_DIR", str(tmp_path / "user"))
+    monkeypatch.setenv("FLMCP_MIDI_PORT", "virtual")
+    monkeypatch.setattr(cli, "sys", SimpleNamespace(platform="darwin", version=sys.version))
+    monkeypatch.setattr(cli, "midi_output_names", lambda: [])
+    monkeypatch.setattr(cli, "virtual_wake_available", lambda: True)
+    monkeypatch.setattr(cli, "fl_instance_count", lambda: instances)
+    cli.install_fl_files()
+    (tmp_path / "bridge" / "mcp_heartbeat.json").write_text(json.dumps({
+        "ts": time.time() - age, "protocol": cli.PROTOCOL, "bridge_version": cli.__version__,
+    }))
+    assert cli.cmd_doctor(SimpleNamespace(fix=False)) == expected
+    output = capsys.readouterr().out
+    assert ("All good." in output) is (expected == 0)
+    assert ("Virtual CoreMIDI delivery is unverified" in output) is (expected != 0)
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="doctor checks FL's MIDI settings only on Windows")
 def test_doctor_flags_two_fl_instances(tmp_path, monkeypatch, capsys):
     """Two FL processes share the bridge folder and race for every command."""
@@ -242,7 +264,7 @@ def test_mac_doctor_does_not_create_a_second_virtual_source(tmp_path, monkeypatc
     monkeypatch.setattr(bridge_client, "BridgeClient", unexpected_client)
     cli.install_fl_files()
     (cli.paths.bridge_dir() / "mcp_heartbeat.json").write_text(json.dumps({"ts": time.time() - 60}))
-    assert cli.main(["doctor"]) == 0
+    assert cli.main(["doctor"]) == 1
     out = capsys.readouterr().out
     assert "virtual CoreMIDI source 'fLMCP'" in out and "Run fl_ping in your AI app" in out
     unexpected_client.assert_not_called()

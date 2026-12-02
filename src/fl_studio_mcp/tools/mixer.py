@@ -17,6 +17,11 @@ from .. import fx_chains, fx_intents, mix_doctor, mix_session
 from ..bridge_client import get_client
 from ._meta import ToolRegistrar
 
+try:
+    from re import _parser as _regex_parser
+except ImportError:  # Python 3.10
+    import sre_parse as _regex_parser
+
 PEAK_SAMPLE_INTERVAL = 0.05
 METER_SETTLE = 0.3  # after a start, the meters still hold the last level heard
 
@@ -141,15 +146,55 @@ def _destinations(tracks):
     return {dst for t in tracks.values() for dst in t.get("sends") or [] if dst != 0}
 
 
-def _bulk_match(tracks, indexes, name_pattern):
+def _compile_bulk_pattern(name_pattern):
+    if name_pattern is None:
+        return None
+    if len(name_pattern) > 200:
+        raise ValueError("name_pattern must be at most 200 characters")
+    try:
+        tree = _regex_parser.parse(name_pattern, re.IGNORECASE)
+    except re.error:
+        return None  # Invalid regex syntax can still match a literal track name.
+    except OverflowError as exc:
+        raise ValueError("name_pattern contains an oversized quantifier") from exc
+
+    atoms = {"LITERAL", "NOT_LITERAL", "ANY", "IN", "CATEGORY"}
+    variable_repeats = 0
+    alternatives = 1
+
+    def inspect(nodes):
+        nonlocal variable_repeats, alternatives
+        for op, arg in nodes:
+            kind = str(op)
+            if kind in atoms or kind == "AT":
+                continue
+            if kind == "SUBPATTERN":
+                inspect(arg[-1])
+            elif kind == "BRANCH":
+                alternatives *= len(arg[1])
+                if alternatives > 64:
+                    raise ValueError("name_pattern has too many combinations of regex alternatives")
+                for branch in arg[1]:
+                    inspect(branch)
+            elif kind in {"MAX_REPEAT", "MIN_REPEAT", "POSSESSIVE_REPEAT"}:
+                minimum, maximum, body = arg
+                variable_repeats += minimum != maximum
+                if (variable_repeats > 2 or minimum > 200
+                        or (maximum != _regex_parser.MAXREPEAT and maximum > 200)
+                        or not all(str(atom) in atoms for atom, _ in body)):
+                    raise ValueError("name_pattern uses unsafe repetition. Use at most two variable quantifiers on simple characters or character sequences.")
+            else:
+                raise ValueError("name_pattern uses an unsupported regex construct. Backreferences and lookarounds are not allowed.")
+
+    inspect(tree)
+    return re.compile(name_pattern, re.IGNORECASE)
+
+
+def _bulk_match(tracks, indexes, name_pattern, regex):
     if indexes is not None:
         invalid = sorted(set(indexes) - tracks.keys())
         if invalid:
             raise ValueError(f"Mixer track indices out of range: {invalid}")
-    try:
-        regex = re.compile(name_pattern, re.IGNORECASE) if name_pattern is not None else None
-    except re.error:
-        regex = None
     return [t for i, t in tracks.items() if (indexes is None or i in indexes)
             and (name_pattern is None or name_pattern.casefold() in t["name"].casefold()
                  or (regex is not None and regex.search(t["name"])))]
@@ -186,6 +231,7 @@ def _organize_plan(channels, layout, route_channels, rename, color, create_buses
     notes, edits, assignments, buses = [], [], [], []
     if not layout.get("routing_known") and (route_channels or create_buses):
         notes.append("FL cannot verify insert routing. Channel assignments and bus creation are skipped.")
+        route_channels = create_buses = False
     if route_channels:
         for ch in fed.pop(0, []):
             if not free:
@@ -243,7 +289,7 @@ def _verify_layout(edits, channels, layout):
         action, p = edit["action"], edit["params"]
         if action == "mixer.route":
             sends = tracks.get(p["src_track"], {}).get("sends")
-            actual = p["dst_track"] in sends if sends is not None else None
+            actual = p["dst_track"] in sends if sends is not None and layout.get("routing_known") else None
             expected = p["enabled"]
         elif action == "channels.routeToMixer":
             actual, expected = targets.get(p["index"]), p["mixer_track"]
@@ -254,7 +300,7 @@ def _verify_layout(edits, channels, layout):
     return results
 
 
-def register(tools: ToolRegistrar) -> None:
+def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
     @tools.read("Count Mixer Tracks")
     def mixer_count() -> dict[str, Any]:
         """Return total FL Studio Mixer track count (`count`, including Master at 0) and insert count (FL 2025.1+).
@@ -435,7 +481,7 @@ def register(tools: ToolRegistrar) -> None:
             Field(description="Mixer edit to perform. Reset actions default to all applicable inserts."),
         ],
         tracks: Annotated[list[int] | None, Field(description="Optional list of 0-based Mixer track indices. Track 0 is Master.")] = None,
-        name_pattern: Annotated[str | None, Field(description="Optional case-insensitive regular expression or literal part of a track name, intersected with tracks.")] = None,
+        name_pattern: Annotated[str | None, Field(description="Optional case-insensitive regular expression or literal part of a track name, intersected with tracks. Maximum 200 characters. Nested repetition, backreferences and lookarounds are rejected.")] = None,
         color: Annotated[str | None, Field(description="Required for color edits. Use a named color, #RRGGBB, or rgb(r,g,b).")] = None,
         dst_track: Annotated[int | None, Field(description="Required route destination index, from 0 (Master) through the last insert.")] = None,
         enabled: Annotated[bool, Field(description="Enable routes when True and disconnect them when False. Applies only to route edits.")] = True,
@@ -451,11 +497,12 @@ def register(tools: ToolRegistrar) -> None:
         global_action = action in {"reset_solos", "unmute_all"}
         if not global_action and tracks is None and not name_pattern:
             raise ValueError("Supply tracks or name_pattern for this bulk edit")
+        regex = _compile_bulk_pattern(name_pattern)
         client = get_client()
         layout = action in {"solo", "unmute_all"}
         data = client.call("mixer.allTracks", include_empty=True, **({"layout": True} if layout else {}))
         by_index = {t["index"]: t for t in data["tracks"]}
-        matched = _bulk_match(by_index, tracks, name_pattern)
+        matched = _bulk_match(by_index, tracks, name_pattern, regex)
         if action in {"reset_solos", "unsolo"}:
             matched = [t for t in matched if t.get("is_solo") and (t["index"] or action == "unsolo")]
         if action == "unmute_all":
@@ -533,7 +580,7 @@ def register(tools: ToolRegistrar) -> None:
         if dry_run or not plan:
             return response
         checkpoint = mix_session.automatic_name("pre-organize")
-        mix_session.save(checkpoint)
+        mix_session.save(checkpoint, channel_indices=[op["channel"] for op in assignments])
         response["checkpoint"] = checkpoint
         if _organize_plan(read_channels(), read_layout(), *options) != planned:
             return {**response, "ok": False, "error": "The project layout changed after planning. Preview again."}
@@ -834,6 +881,17 @@ def register(tools: ToolRegistrar) -> None:
                 held, _names, _samples, _started = _watch_peaks(listen_seconds or 8.0, True)
         snapshot = get_client().call("mixer.snapshot")
         result = mix_doctor.diagnose(snapshot, held)
+        if describe_toolsets is not None:
+            availability = describe_toolsets()
+            enabled = availability["groups"]["mixer"]["enabled_tools"]
+            for finding in result["findings"]:
+                tool = finding.get("tool")
+                if tool and tool not in enabled:
+                    finding.update(available=False, requires_toolset="mixer")
+                    if tool in availability["disabled_tools"]:
+                        finding["fix"] += f" Remove {tool} from FLMCP_DISABLE_TOOLS and restart to use it."
+                    else:
+                        finding["fix"] += f" Enable the mixer toolset and restart to use {tool}."
         result["section"] = section
         if not snapshot.get("routing_known"):
             result["note"] = "This FL can't read routes, so 'goes nowhere' isn't checked."
@@ -999,7 +1057,8 @@ def register(tools: ToolRegistrar) -> None:
         """Restore Mixer faders, pan, EQ, routing, FX slot states, and plugin parameters to a saved checkpoint with readback verification.
 
         Preview first with `dry_run=True` on large mixes. Always restore onto the same
-        project the checkpoint was saved from. Because FL's API cannot remove loaded plugins,
+        project the checkpoint was saved from. Organizer checkpoints also restore the
+        original channel-to-insert assignments. Because FL's API cannot remove loaded plugins,
         FX slots added after the checkpoint are bypassed rather than deleted; removing or
         replacing plugins requires FL Studio's UI.
         """
@@ -1098,7 +1157,7 @@ def register(tools: ToolRegistrar) -> None:
         slot: Annotated[int | None, Field(description="Specific 0-based FX slot (0–9). Omit to find a compatible loaded effect automatically.")] = None,
         freq_hz: Annotated[float | None, Field(description="Override an EQ intent's cutoff or center frequency in Hertz (20–16000).")] = None,
         auto_load: Annotated[bool, Field(description="Plan or load the recommended stock plugin into the first free slot when needed.")] = False,
-        measure_seconds: Annotated[float, Field(description="For dynamics, hold peak levels over 1–120 seconds of playback. Zero uses preset targets unless bars are supplied.")] = 0.0,
+        measure_seconds: Annotated[float, Field(description="For dynamics, sample the mixer track-output peak over 1–120 seconds of playback. Zero uses preset targets unless bars are supplied.")] = 0.0,
         start_bar: Annotated[float | None, Field(description="Optional 1-based inclusive Playlist bar for dynamics metering. Uses 8 seconds by default.")] = None,
         end_bar: Annotated[float | None, Field(description="Optional 1-based exclusive Playlist bar for dynamics metering. Must exceed start_bar.")] = None,
         dry_run: Annotated[bool, Field(description="Preview exact targets without editing the FX by default. Set False to checkpoint and apply.")] = True,
@@ -1106,7 +1165,8 @@ def register(tools: ToolRegistrar) -> None:
         """Preview or apply one calibrated musical treatment to a Mixer insert or Master.
 
         Use `mixer_list_intents` to compare recipes and `mixer_apply_chain` to add multiple effects.
-        Metering temporarily auditions playback, then uses the held track peak to derive a dynamics threshold.
+        Metering temporarily auditions playback and uses a track-output peak estimate to derive a
+        dynamics threshold. Downstream effects and fader gain can change the reading relative to the slot input.
         Applying saves a checkpoint and verifies the parameters and slot state. A silent meter, incompatible
         plugin or bypassed rack can prevent applying. EQ can fall back to the built-in three-band EQ.
         """
@@ -1133,7 +1193,9 @@ def register(tools: ToolRegistrar) -> None:
                 held, _names, samples, _started = _watch_peaks(measure_seconds or 8.0, True)
             peak = held.get(track, 0)
             measured = mix_doctor.to_db(peak) if math.isfinite(peak) else None
-            response.update({"section": section, "samples": samples, "measured_peak_db": measured, "threshold": None})
+            response.update({"section": section, "samples": samples, "measured_peak_db": measured,
+                             "measurement": "track-output peak estimate from the FL mixer meter",
+                             "threshold": None})
             if measured is None:
                 return {**response, "ok": False, "plan": None, "error": "No signal measured on this track"}
             values, _, threshold = fx_intents.settings(intent, amount, freq_hz, measured)

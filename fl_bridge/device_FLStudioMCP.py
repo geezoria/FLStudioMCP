@@ -135,29 +135,33 @@ def _color_to_int(color, strict=False):
         if isinstance(color, bool):
             raise ValueError()
         if isinstance(color, int):
+            if not 0 <= color <= 0xFFFFFF:
+                raise ValueError()
             return color
         parts = None
-        if isinstance(color, (list, tuple)) and len(color) >= 3:
-            parts = color[:3]
+        if isinstance(color, (list, tuple)):
+            parts = color
         else:
             s = str(color).strip().lower()
             if s in _NAMED_COLORS:
                 return _NAMED_COLORS[s]
-            if s.startswith("#") and len(s) == 7:
+            if re.fullmatch(r"#[0-9a-f]{6}", s):
                 return int(s[1:], 16)
             if s.startswith("rgb(") and s.endswith(")"):
                 parts = s[4:-1].split(",")
             elif s.startswith("[") and s.endswith("]"):
                 parts = s[1:-1].split(",")
             else:
-                return int(s, 0)
-        r, g, b = (int(part) for part in parts)
+                return _color_to_int(int(s, 0), strict=True)
+        if len(parts) != 3 or not all(re.fullmatch(r"[0-9]+", str(part).strip()) for part in parts):
+            raise ValueError()
+        r, g, b = map(int, parts)
         if not all(0 <= channel <= 255 for channel in (r, g, b)):
             raise ValueError()
         return (r << 16) | (g << 8) | b
     except (ValueError, TypeError):
         if strict:
-            raise ValueError("Invalid color %r. Use a named color, #RRGGBB or rgb(r,g,b)." % color)
+            raise ValueError("Invalid color %r. Use a named color, #RRGGBB, rgb(r,g,b), or 0..0xFFFFFF." % color)
         return 0
 
 
@@ -680,7 +684,7 @@ def h_patterns_rename(p):
 
 
 def h_patterns_set_color(p):
-    idx = _check_pattern_index(int(p["index"])); color = _color_to_int(p.get("color", "#888888"))
+    idx = _check_pattern_index(int(p["index"])); color = _color_to_int(p.get("color", "#888888"), strict=True)
     patterns.setPatternColor(idx, color)
     return {"index": idx, "color": _int_to_color_hex(patterns.getPatternColor(idx))}
 
@@ -954,14 +958,25 @@ def h_channels_set_name(p):
 
 def h_channels_set_color(p):
     idx = int(p["index"])
-    channels.setChannelColor(idx, _color_to_int(p["color"]))
+    channels.setChannelColor(idx, _color_to_int(p["color"], strict=True))
     return _ch_info(idx)
 
 
 def h_channels_route_to_mixer(p):
     idx = int(p["index"]); tr = _mixer_track(p["mixer_track"])
-    channels.setTargetFxTrack(idx, tr)
+    _set_target_fx_track(idx, tr)
     return {"index": idx, "mixer_track": channels.getTargetFxTrack(idx, True)}
+
+
+def _set_target_fx_track(index, track):
+    try:
+        channels.setTargetFxTrack(index, track, True)
+    except TypeError:
+        relative = next((i for i in range(channels.channelCount())
+                         if channels.getChannelIndex(i) == index), None)
+        if relative is None:
+            raise ValueError("Open the Channel Rack group containing the target channel, then retry.")
+        channels.setTargetFxTrack(relative, track)
 
 
 def h_channels_trigger_note(p):
@@ -1182,7 +1197,8 @@ def h_mixer_all_tracks(p):
                 or any(_safe(getattr(mixer, fn), i) for fn in (
                     "isTrackRevPolarity", "isTrackSwapChannels", "isTrackMuteLock") if hasattr(mixer, fn)))
         out.append(info)
-    return {"tracks": out, **({"routing_known": can_route,
+    return {"tracks": out, **({"routing_known": can_route and all(
+                                  t["sends"] is not None for t in out if t["index"]),
                               "named_colors": {name: _int_to_color_hex(value)
                                                for name, value in _NAMED_COLORS.items()}} if layout else {})}
 
@@ -1232,7 +1248,7 @@ def h_mixer_set_name(p):
 
 
 def h_mixer_set_color(p):
-    mixer.setTrackColor(_mixer_track(p["track"]), _color_to_int(p["color"]))
+    mixer.setTrackColor(_mixer_track(p["track"]), _color_to_int(p["color"], strict=True))
     return _mx_info(_mixer_track(p["track"]))
 
 
@@ -1464,8 +1480,19 @@ def h_mixer_set_volume_db(p):
 
 def _mx_routing_and_slots(info, top, can_route):
     tr = info["index"]
-    info["sends"] = ([dst for dst in range(top + 1) if dst != tr and _safe(mixer.getRouteSendActive, tr, dst)]
-                     if can_route and tr != 0 else None)
+    info["sends"] = None
+    if can_route and tr:
+        sends = []
+        for dst in range(top + 1):
+            if dst == tr:
+                continue
+            active = _safe(mixer.getRouteSendActive, tr, dst)
+            if active is None:
+                break
+            if active:
+                sends.append(dst)
+        else:
+            info["sends"] = sends
     info["slots"] = [{"slot": s, "name": name, "enabled": _slot_enabled(tr, s)}
                      for s, name in sorted(_slot_names(tr).items())]
     info["slots_enabled"] = _bool_or_none(_safe(mixer.isTrackSlotsEnabled, tr))
@@ -1507,7 +1534,7 @@ def h_mixer_snapshot(p):
                       "fx_track": _safe(channels.getTargetFxTrack, i, True),
                       "muted": bool(_safe(channels.isChannelMuted, i, True))})
     return {"tracks": tracks, "channels": chans, "playing": bool(_safe(transport.isPlaying)),
-            "routing_known": can_route}
+            "routing_known": can_route and all(t["sends"] is not None for t in tracks if t["index"])}
 
 
 def h_mixer_checkpoint_track(p):
@@ -1614,7 +1641,7 @@ def h_mixer_link_channel(p):
     if hasattr(mixer, "linkChannelToTrack"):
         mixer.linkChannelToTrack(ch, tr, select)
     else:
-        channels.setTargetFxTrack(ch, tr)
+        _set_target_fx_track(ch, tr)
     return {"channel": ch, "track": tr}
 
 
@@ -1656,6 +1683,7 @@ def _param_value_string(param, idx, slot, ug):
 
 _AMOUNT_RE = re.compile(r"([-+]?(?:inf|∞|\d+(?:\.\d*)?|\.\d+))\s*([a-z%]*)")
 _RATIO_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*:\s*(\d+(?:\.\d+)?)\s*$")
+_PARAM_UNIT_RE = re.compile(r"[\[(]\s*([a-z%]+)\s*[\])]\s*$", re.I)
 _UNIT_BASE = {"khz": ("hz", 1000.0), "hz": ("hz", 1.0), "ms": ("s", 0.001), "s": ("s", 1.0),
               "sec": ("s", 1.0), "secs": ("s", 1.0), "seconds": ("s", 1.0),
               "db": ("db", 1.0), "dbfs": ("db", 1.0), "%": ("%", 1.0), "st": ("st", 1.0),
@@ -1681,7 +1709,13 @@ def _parse_amount(text):
     return value * scale, base
 
 
-def _param_amount(text, unit):
+def _param_display_unit(pid, idx, slot, ug):
+    name = _safe(plugins.getParamName, pid, idx, slot, ug)
+    match = _PARAM_UNIT_RE.search(name) if isinstance(name, str) else None
+    return match.group(1).lower() if match else ""
+
+
+def _param_amount(text, unit, display_unit=""):
     # Fruity Limiter displays expansion as 1:X and compression as X:1.
     if unit == "ratio":
         ratio = _RATIO_RE.fullmatch(str(text).replace(",", "."))
@@ -1689,8 +1723,15 @@ def _param_amount(text, unit):
             left, right = map(float, ratio.groups())
             return left / right if right else None
     amount = _parse_amount(text)
-    if amount is not None and (not unit or amount[1] in ("", unit) or (unit == "ratio" and amount[1] == "x")):
-        return amount[0]
+    if amount is None:
+        return None
+    value, actual_unit = amount
+    if not unit or actual_unit == unit or (unit == "ratio" and actual_unit == "x"):
+        return value
+    if not actual_unit and _AMOUNT_RE.fullmatch(str(text).strip().lower().replace("−", "-").replace(",", ".")):
+        base, scale = _UNIT_BASE.get(display_unit, (display_unit, 1.0))
+        if base == unit:
+            return value * scale
     return None
 
 
@@ -1809,7 +1850,7 @@ def h_plugins_get_param(p):
         target = _parse_amount(p["target"])
         if target is None:
             raise ValueError("Expected a numeric parameter target with optional units")
-        reading = _param_amount(result["value_string"], target[1])
+        reading = _param_amount(result["value_string"], target[1], _param_display_unit(pid, idx, slot, ug))
         result["verified"] = _close_enough(reading, *target)
     return result
 
@@ -1845,13 +1886,20 @@ def h_plugins_set_param_value(p):
         raise ValueError("target must be a number with an optional unit, e.g. '-6 dB', '2.5 kHz', "
                          "'120 ms' or '30%%' (got %r)" % (p.get("target"),))
     original = plugins.getParamValue(pid, idx, slot, ug)
+    display_unit = _param_display_unit(pid, idx, slot, ug)
+    current_display = _param_value_string(pid, idx, slot, ug)
+    current_amount = _parse_amount(current_display)
+    if (want[1] and current_amount is not None and not current_amount[1]
+            and _param_amount(current_display, want[1], display_unit) is None):
+        return {"ok": False, "error": f"Parameter display {current_display!r} has no compatible unit for {p['target']!r}.",
+                "hint": "Use a parameter with a recognized unit or set a normalized value with plugin_set_param."}
     shown = {}
 
     def read(v):
         plugins.setParamValue(v, pid, idx, slot, 0, ug)
         text = _param_value_string(pid, idx, slot, ug)
         shown[v] = text
-        return _param_amount(text, want[1])
+        return _param_amount(text, want[1], display_unit)
 
     found = _bisect_control(read, want[0])
     if found is None or (shown.get(0.0) == shown.get(1.0) and not _close_enough(found[1], *want)):
@@ -1977,7 +2025,7 @@ def h_playlist_select_tool(p):
         return _unsupported("Playlist tool selection", "FL Studio 2025.2.4 or newer")
     tools = {
         "pencil": ("Pencil", 0), "brush": ("Brush", 1), "delete": ("Del", 2),
-        "paint_drum": ("IP", 3), "select": ("Sel", 4), "zoom": ("Zoom", 5),
+        "interpolate": ("IP", 3), "select": ("Sel", 4), "zoom": ("Zoom", 5),
         "slice": ("Cut", 6), "playback": ("Play", 7), "slip": ("Slip", 8),
         "mute": ("Mute", 9), "step": ("Step", 10),
     }
@@ -2013,7 +2061,7 @@ def h_playlist_set_track_name(p):
 
 def h_playlist_set_track_color(p):
     tr = int(p["track"])
-    playlist.setTrackColor(tr, _color_to_int(p["color"]))
+    playlist.setTrackColor(tr, _color_to_int(p["color"], strict=True))
     return _pl_info(tr)
 
 

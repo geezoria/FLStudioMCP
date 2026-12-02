@@ -7,6 +7,7 @@ from typing import Annotated, Any, Literal
 from pydantic import Field
 
 from ..bridge_client import get_client
+from ..file_bridge import guard_piano_roll_actions
 from ._meta import ToolRegistrar
 
 
@@ -108,7 +109,8 @@ def register(tools: ToolRegistrar) -> None:
         manual user inspection or before calling tools that operate on the open piano roll.
         Raises a tool error if `channel` or `pattern` is out of range.
         """
-        return get_client().call("ui.openPianoRoll", channel=channel, pattern=pattern)
+        with guard_piano_roll_actions(("ui.openPianoRoll",)):
+            return get_client().call("ui.openPianoRoll", channel=channel, pattern=pattern)
 
     @tools.read("Get Selected Channel from UI")
     def ui_selected_channel() -> dict[str, Any]:

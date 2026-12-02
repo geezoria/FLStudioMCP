@@ -15,9 +15,11 @@ from __future__ import annotations
 
 import json
 import logging
-import sys
+import os
 import time
+from contextlib import contextmanager
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 
 from .paths import piano_roll_dir
@@ -41,6 +43,7 @@ def _path(name: str) -> Path:
     return globals()[name] if name in globals() else __getattr__(name)
 
 SCRIPT_NAME = "ComposeWithLLM"
+_PENDING_HINT = f"Run {SCRIPT_NAME} on the original Piano Roll or clear the request queue first."
 
 
 def is_installed() -> bool:
@@ -59,19 +62,52 @@ def _read_json(path: Path) -> Any | None:
 
 def _write_json(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-
-
-def _append_request(action: dict) -> None:
-    existing = _read_json(_path("REQUEST_FILE"))
-    if not isinstance(existing, list):
-        existing = []
-    existing.append(action)
-    _write_json(_path("REQUEST_FILE"), existing)
+    temporary = None
+    try:
+        with NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False) as stream:
+            temporary = Path(stream.name)
+            json.dump(data, stream, ensure_ascii=False, indent=2)
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def clear_request_queue() -> None:
-    _write_json(_path("REQUEST_FILE"), [])
+    request_path = _path("REQUEST_FILE")
+    request_path.parent.mkdir(parents=True, exist_ok=True)
+    with _queue_lock(request_path):
+        _write_json(request_path, [])
+
+
+def _queue_lock(request_path, timeout=15):
+    from .bridge_client import _process_lock
+
+    return _process_lock(request_path.with_suffix(".lock"), time.monotonic() + timeout)
+
+
+def _has_pending_request(path):
+    return path.exists() and _read_json(path) != []
+
+
+@contextmanager
+def guard_piano_roll_actions(actions):
+    """Keep direct controller calls from switching away from a queued edit."""
+    actions = tuple(actions)
+    stages_request = any(action.startswith("pianoroll.") for action in actions)
+    if stages_request and len(actions) > 1:
+        raise ValueError(f"Run legacy Piano Roll actions individually. {_PENDING_HINT}")
+    if not stages_request and "ui.openPianoRoll" not in actions:
+        yield
+        return
+    path = _path("REQUEST_FILE")
+    if not path.parent.is_dir():
+        yield
+        return
+    with _queue_lock(path):
+        if _has_pending_request(path):
+            raise ValueError(_PENDING_HINT)
+        yield
 
 
 def clear_state() -> None:
@@ -119,9 +155,6 @@ def stage_and_run(actions: list[dict], wait_sec: float = 3.0,
     When the server triggered the script but no state came back, the queue is
     emptied, so the edits can't run later by surprise (on the next script run).
     """
-    from . import fl_windows
-    from .keystroke import send_hotkey_windows
-
     if not is_installed():
         return {
             "ok": False,
@@ -132,13 +165,27 @@ def stage_and_run(actions: list[dict], wait_sec: float = 3.0,
             ),
         }
 
+    request_path = _path("REQUEST_FILE")
+    with _queue_lock(request_path, wait_sec + 15):
+        return _stage_locked(actions, wait_sec, channel, pattern, require_target, request_path)
+
+
+def _stage_locked(actions, wait_sec, channel, pattern, require_target, request_path):
+    from . import fl_windows
+    from .keystroke import send_hotkey_windows
+
+    # A legacy queue may have no target metadata. Keep it tied to its original
+    # score by refusing any new selection, append or script trigger while it exists.
+    if _has_pending_request(request_path):
+        return {"ok": False, "error": "A Piano Roll request is still queued.", "staged_actions": 0,
+                "hint": _PENDING_HINT}
+
     open_status = open_piano_roll(channel, pattern) if channel is not None or pattern is not None else None
     if require_target and open_status and not open_status["opened"]:
         return {"ok": False, "error": open_status["reason"], "staged_actions": 0}
 
     clear_state()
-    for a in actions:
-        _append_request(a)
+    _write_json(request_path, actions)
 
     run = fl_windows.run_piano_roll_script(SCRIPT_NAME, _path("PR_DIR"))
     if run["ok"]:
@@ -149,24 +196,24 @@ def stage_and_run(actions: list[dict], wait_sec: float = 3.0,
         trigger = None
     state = wait_for_state(wait_sec) if trigger else None
     if trigger and state is None:
-        clear_request_queue()
+        _write_json(request_path, [])
 
     result = {
-        "ok": state is not None,
+        "ok": state is not None and not state.get("errors"),
         "trigger": trigger,
         "hotkey_sent": trigger == "hotkey",
         "staged_actions": len(actions),
         "state": state,
         "note": None,
     }
+    if state and state.get("errors"):
+        result["error"] = state["errors"][0]["error"]
     if trigger is None:
         result["note"] = (
-            f"Could not run {SCRIPT_NAME} ({run['reason']}). Open the piano roll and "
+            f"Could not run {SCRIPT_NAME} ({run['reason']}). Keep the original Piano Roll open and "
             f"run Tools > Scripts > {SCRIPT_NAME}, or press Ctrl+Alt+Y (Cmd+Opt+Y) "
             "if it was the last script run. The edits are queued until then."
         )
-        if sys.platform == "darwin":
-            result["note"] += " Allow Accessibility for the calling app to enable Cmd+Opt+Y."
     elif state is None:
         result["note"] = (
             f"No state received from {SCRIPT_NAME} within {wait_sec:g} s. The queue was emptied. "

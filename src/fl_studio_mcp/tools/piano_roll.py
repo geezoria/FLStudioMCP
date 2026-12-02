@@ -24,7 +24,6 @@ Requirements on user side:
 from __future__ import annotations
 
 import math
-from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -312,7 +311,7 @@ def register(tools: ToolRegistrar) -> None:
         permission, trigger Tools > Scripts > ComposeWithLLM once in FL).
         """
         return stage_and_run([{"action": "export_only"}], wait_sec=5.0,
-                             channel=channel, pattern=pattern)
+                             channel=channel, pattern=pattern, require_target=True)
 
     @tools.write("Import MIDI File to Piano Roll", destructive=True)
     def piano_roll_import_midi(
@@ -328,64 +327,85 @@ def register(tools: ToolRegistrar) -> None:
         """Import notes from a local format 0 or format 1 MIDI file into one FL Studio Piano Roll.
 
         The file's first time signature defines source bar positions, which are mapped to
-        bars in the target pattern. Project tempo and meter remain as configured in FL.
+        bars in the target pattern. MIDI channels 0..15 map to FL note colors 0..15.
+        Project tempo and meter remain as configured in FL.
         Use `piano_roll_add_notes` for inline note data or `piano_roll_export_midi` to save a
         Piano Roll as a MIDI file. Pass a channel and pattern to select the destination.
         """
         source = midi_io.read_midi(path, track=track, channel_filter=channel_filter,
                                    offset_bars=offset_bars, max_bars=max_bars)
         notes = source.pop("notes")
-        actions = [{"action": "clear"}] if clear_first else []
-        actions.append({"action": "add_notes", "notes": notes})
+        actions = [{"action": "import_notes", "notes": notes, "clear_first": clear_first}]
         result = stage_and_run(actions, channel=channel, pattern=pattern, require_target=True)
-        return {**result, "source": source, "import_note_count": len(notes)}
+        state = result.get("state") or {}
+        applied = state.get("applied_count")
+        if result["ok"] and (state.get("errors") or applied != len(notes)):
+            result = {**result, "ok": False,
+                      "error": "ComposeWithLLM did not confirm the full MIDI import.",
+                      "hint": "Check the Piano Roll and update ComposeWithLLM before retrying."}
+        return {**result, "source": source, "import_note_count": applied if result["ok"] else 0}
 
     @tools.write("Export Piano Roll to MIDI File", destructive=True)
     def piano_roll_export_midi(
-        output_path: Annotated[str, Field(description="Local destination .mid file path. Creates parent folders and replaces an existing file.")],
+        output_path: Annotated[str, Field(description="Local destination .mid or .midi file path. Creates parent folders and replaces an existing MIDI file.")],
         channel: Annotated[int | None, Field(description=_PRChannelDesc)] = None,
         pattern: Annotated[int | None, Field(description=_PRPatternDesc)] = None,
         bpm: Annotated[float | None, Field(description="Optional tempo override in BPM; omit for the current FL project tempo, or 120 BPM with the controller offline.")] = None,
         track_name: Annotated[str | None, Field(description="Optional label embedded in the MIDI track, default 'fLMCP Export'.")] = None,
+        include_muted: Annotated[bool, Field(description="Include muted FL notes in the file. By default muted notes are skipped.")] = False,
     ) -> dict[str, Any]:
         """Save the notes in one FL Studio Piano Roll to a local format 0 MIDI file.
 
-        The file contains note pitches, start times, lengths, velocities, and tempo and
-        meter metadata. Use `piano_roll_read` to inspect native FL note fields in place
+        The file uses the score's PPQ when available and maps note colors to MIDI channels.
+        The result counts exported notes, skipped muted notes, and notes whose durations
+        change under MIDI FIFO pairing. Use `piano_roll_read` to inspect native FL fields
         or `piano_roll_import_midi` to load notes from a Standard MIDI File.
         """
+        path = midi_io.validate_output_path(output_path)
         result = stage_and_run([{"action": "export_only"}], wait_sec=5.0,
                                channel=channel, pattern=pattern, require_target=True)
         if not result["ok"]:
             return result
         state = result["state"]
-        meter = state.get("time_signature") or (4, 4)
+        meter = state.get("time_signature")
+        if not midi_io.valid_time_signature(meter):
+            meter = None
         if bpm is None:
             try:
                 client = get_client()
-                status = client.call("transport.status")
-                bpm = status.get("bpm")
-                if bpm is None or not state.get("time_signature"):
-                    metadata = client.call("project.metadata")
-                    bpm = bpm if bpm is not None else metadata.get("tempo")
-                    meter = metadata.get("time_signature") or meter
+                bpm = client.call("transport.status").get("bpm")
             except RPCError:
+                pass
+        if bpm is None or meter is None:
+            try:
+                metadata = get_client().call("project.metadata")
                 if bpm is None:
-                    meter = (4, 4)
-            if bpm is None:
-                bpm = 120.0
+                    bpm = metadata.get("tempo")
+                if meter is None and midi_io.valid_time_signature(metadata.get("time_signature")):
+                    meter = metadata["time_signature"]
+            except RPCError:
+                pass
+        bpm = 120.0 if bpm is None else bpm
+        meter = meter or (4, 4)
+        ppq = state.get("ppq")
+        if type(ppq) is not int or not 1 <= ppq <= 32767:
+            ppq = 480
         # Preserve quarter-note timing even when using fallback meter metadata.
-        notes = [
-            {"midi": n["midi"], "time": n["time_quarters"],
-             "duration": n["duration_quarters"], "velocity": n["velocity"]}
-            if "time_quarters" in n and "duration_quarters" in n else n
-            for n in state["notes"]
-        ]
-        path = Path(output_path).expanduser().absolute()
+        notes = []
+        for note in state["notes"]:
+            if note.get("muted") and not include_muted:
+                continue
+            if "time_quarters" in note and "duration_quarters" in note:
+                note = {k: v for k, v in note.items() if k not in ("time_bars", "duration_bars")}
+                note.update(time=note["time_quarters"], duration=note["duration_quarters"])
+            notes.append(note)
+        diagnostics = {}
         written = midi_io.write_midi(path, notes, bpm=bpm, time_signature=meter,
+                                     ppq=ppq, diagnostics=diagnostics,
                                      track_name="fLMCP Export" if track_name is None else track_name)
         return {"ok": True, "output_path": str(path), "note_count": len(notes), "bpm": bpm,
-                "time_signature": meter, "bytes_written": written}
+                "skipped_muted_count": len(state["notes"]) - len(notes), "ppq": ppq,
+                "time_signature": meter, "bytes_written": written, **diagnostics}
 
     @tools.write("Set Piano Roll Timeline Selection", idempotent=True)
     def piano_roll_set_timeline_selection(

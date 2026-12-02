@@ -60,7 +60,7 @@ def test_playlist_select_tool_ids_and_version_gate(monkeypatch):
     result = bridge._execute(action, {"tool": "pencil"})
     assert not result["ok"] and "2025.2.4" in result["hint"]
     playlist.selectTool = Mock()
-    for tool_id, name in enumerate(("pencil", "brush", "delete", "paint_drum", "select",
+    for tool_id, name in enumerate(("pencil", "brush", "delete", "interpolate", "select",
                                     "zoom", "slice", "playback", "slip", "mute", "step")):
         assert bridge._execute(action, {"tool": name}) == {"ok": True, "tool": name, "tool_id": tool_id}
         playlist.selectTool.assert_called_with(tool_id)
@@ -471,7 +471,33 @@ def test_mixer_handlers_reject_tracks_beyond_this_projects_inserts(monkeypatch):
             bridge._HANDLERS[action](params)
     assert calls == []  # FL would have clamped 101 to 16 silently
     bridge._HANDLERS["channels.routeToMixer"]({"index": 0, "mixer_track": 16})
-    assert calls == [(0, 16)]
+    assert calls == [(0, 16, True)]
+
+
+@pytest.mark.parametrize("old_arity", [False, True])
+def test_channel_routing_uses_global_index_in_filtered_rack(monkeypatch, old_arity):
+    group = [1, 3, 4]
+    routes = {channel: 0 for channel in range(5)}
+    calls = []
+
+    def set_target(index, track, *args):
+        if old_arity and args:
+            raise TypeError("expected two arguments")
+        calls.append((index, track, *args))
+        global_index = index if args == (True,) else group[index]
+        routes[global_index] = track
+
+    monkeypatch.setattr(bridge.channels, "channelCount", lambda global_index=False: 5 if global_index else len(group))
+    monkeypatch.setattr(bridge.channels, "getChannelIndex", group.__getitem__)
+    monkeypatch.setattr(bridge.channels, "getTargetFxTrack", lambda idx, ug: routes[idx if ug else group[idx]])
+    monkeypatch.setattr(bridge.channels, "setTargetFxTrack", set_target)
+    result = bridge._execute("channels.routeToMixer", {"index": 1, "mixer_track": 2})
+    assert result == {"index": 1, "mixer_track": 2}
+    assert routes[3] == 0 and routes[1] == 2  # Relative channel 1 is global channel 3.
+    assert calls == ([(0, 2)] if old_arity else [(1, 2, True)])
+    if old_arity:
+        with pytest.raises(ValueError, match="group containing the target"):
+            bridge._execute("channels.routeToMixer", {"index": 2, "mixer_track": 3})
 
 
 def test_named_color_reaches_fl_as_rrggbb(monkeypatch):
@@ -480,6 +506,23 @@ def test_named_color_reaches_fl_as_rrggbb(monkeypatch):
     bridge._execute("mixer.setColor", {"track": 1, "color": "CYAN"})
     assert calls == [(1, 0x00FFFF)]
     assert bridge._execute("mixer.colorValue", {"color": "cyan"}) == {"color": "#00FFFF"}
+
+
+@pytest.mark.parametrize("action,module,setter,params", [
+    ("channels.setColor", "channels", "setChannelColor", {"index": 0}),
+    ("patterns.setColor", "patterns", "setPatternColor", {"index": 1}),
+    ("mixer.setColor", "mixer", "setTrackColor", {"track": 1}),
+    ("playlist.setTrackColor", "playlist", "setTrackColor", {"track": 1}),
+])
+def test_malformed_write_colors_never_call_fl_setter(monkeypatch, action, module, setter, params):
+    calls = []
+    monkeypatch.setattr(getattr(bridge, module), setter, lambda *args: calls.append(args))
+    monkeypatch.setattr(bridge, "_check_pattern_index", lambda index: index)
+    for color in ("unknown", "#-12345", "#0000X0", "rgb(0,0,256)", "rgb(1.1,2,3)",
+                  [1, 2, 3, 4], -1, 0x1000000, True):
+        with pytest.raises(ValueError, match="Invalid color"):
+            bridge._execute(action, {**params, "color": color})
+    assert calls == []
 
 
 def test_mixer_layout_omits_current_and_flags_custom_eq(monkeypatch):
@@ -506,6 +549,25 @@ def test_mixer_layout_omits_current_and_flags_custom_eq(monkeypatch):
     assert layout["tracks"][1]["master_send_level"] == .8
     assert layout["tracks"][1]["customized"] is False
     assert layout["tracks"][2]["customized"] is True
+    assert layout["routing_known"] is True
+
+    def unreadable_send(src, dst):
+        if (src, dst) == (2, 1):
+            raise RuntimeError("unreadable incoming send")
+        return dst == 0
+
+    monkeypatch.setattr(bridge.mixer, "getRouteSendActive", unreadable_send)
+    layout = bridge._execute("mixer.allTracks", {"include_empty": True, "layout": True})
+    assert layout["routing_known"] is False
+    assert layout["tracks"][2]["sends"] is None
+    assert layout["tracks"][1]["sends"] == [0] and not layout["tracks"][1]["customized"]
+    from fl_studio_mcp.tools.mixer import _organize_plan
+
+    channels = [{"index": 0, "name": "Kick", "fx_track": 0, "type": 0}]
+    prep, connects, disconnects, assignments, buses, notes = _organize_plan(
+        channels, layout, True, True, False, True)
+    assert not (prep or connects or disconnects or assignments or buses)
+    assert "cannot verify insert routing" in notes[0]
 
 
 def test_snapshot_eq_summary_uses_real_units_and_tolerates_older_api(monkeypatch):
@@ -689,6 +751,30 @@ def test_set_param_value_rejects_other_units(monkeypatch):
     assert r["ok"] is False and state["v"] == 0.5
     r = bridge._HANDLERS["plugins.setParamValue"]({"index": 0, "param": 1, "target": "1.2 kHz"})
     assert r["verified"] is True
+
+
+@pytest.mark.parametrize(("name", "target", "display", "position"), [
+    ("Attack (ms)", "12 ms", lambda v: f"{v * 24:g}", .5),
+    ("Frequency (kHz)", "1500 Hz", lambda v: f"{v * 6:g}", .25),
+])
+def test_bare_display_uses_parameter_name_unit(monkeypatch, name, target, display, position):
+    state = _fake_param(monkeypatch, display)
+    monkeypatch.setattr(bridge.plugins, "getParamName", lambda *a: name)
+    loc = {"index": 0, "param": 1, "target": target}
+    assert bridge._execute("plugins.setParamValue", loc)["verified"]
+    assert state["v"] == pytest.approx(position, abs=1e-5)
+    assert bridge._execute("plugins.getParam", loc)["verified"]
+
+
+def test_calibrated_write_declines_ambiguous_bare_display_before_probing(monkeypatch):
+    _fake_param(monkeypatch, lambda v: f"{v * 24:g}")
+    monkeypatch.setattr(bridge.plugins, "getParamName", lambda *a: "Attack")
+    calls = []
+    monkeypatch.setattr(bridge.plugins, "setParamValue", lambda *a: calls.append(a))
+    loc = {"index": 0, "param": 1, "target": "12 ms"}
+    result = bridge._execute("plugins.setParamValue", loc)
+    assert not result["ok"] and "no compatible unit" in result["error"]
+    assert not bridge._execute("plugins.getParam", loc)["verified"] and calls == []
 
 
 def test_fader_law_matches_fl():

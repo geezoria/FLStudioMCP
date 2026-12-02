@@ -18,6 +18,15 @@ All notable changes to fLMCP are documented here. This project adheres to
 - Add capability-gated Loop Starter rerolls, Playlist tool selection and Piano Roll
   timeline selection.
 - Validate reserved checkpoint names without the deprecated `Path.is_reserved()`.
+- Prevent queued Piano Roll edits from crossing targets and roll back failed MIDI imports.
+  Bound MIDI input, validate export paths, preserve native PPQ and note colors, and
+  skip muted notes by default.
+- Restore organizer channel assignments from checkpoints and skip routing changes when
+  route reads are incomplete. Use global Channel Rack indices for routing.
+- Reject invalid write colors and unsafe bulk selection expressions. Mark unavailable
+  Mix Doctor suggestions and check processing order after the final Master limiter.
+- Preserve the macOS virtual source through reconnect and distinguish unverified MIDI
+  delivery from a healthy running bridge. Use the official Playlist Interpolate tool name.
 
 ## [0.6.1] — 2026-11-29
 

@@ -15,10 +15,12 @@ import sys
 from anyio import Lock
 from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
 from mcp.server.mcpserver import MCPServer
+from mcp.types import CallToolResult, TextContent
 
 from . import __version__, prompts
 from .resources import project as r_project
 from .tools import _toolsets
+from .tools.mixer import _compile_bulk_pattern
 
 LOG_LEVEL = os.environ.get("FL_MCP_LOG_LEVEL", "INFO").upper()
 logging.basicConfig(
@@ -34,6 +36,15 @@ def build_app() -> MCPServer:
     fl_state_lock = Lock()
 
     async def serialize_fl_calls(ctx: ServerRequestContext, call_next: CallNext) -> HandlerResult:
+        params = ctx.params or {}
+        if ctx.method == "tools/call" and params.get("name") == "mixer_bulk":
+            args = params.get("arguments")
+            pattern = args.get("name_pattern") if isinstance(args, dict) else None
+            if isinstance(pattern, str):
+                try:
+                    _compile_bulk_pattern(pattern)
+                except ValueError as exc:
+                    return CallToolResult(is_error=True, content=[TextContent(type="text", text=f"ValueError: {exc}")])
         # MCP 2 runs sync handlers in worker threads. The piano-roll request and
         # state files, selected channel/pattern and FL window focus are shared.
         if ctx.method in {"tools/call", "resources/read"}:

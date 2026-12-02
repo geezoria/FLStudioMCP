@@ -7,7 +7,6 @@ import json
 import logging
 import math
 import os
-import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -82,7 +81,7 @@ def _process_lock(path: Path, deadline: float) -> Iterator[None]:
     # holder exits. Windows permits byte-range locking past end of file.
     with path.open("a+b") as lock_file:
         fd = lock_file.fileno()
-        if sys.platform == "win32":
+        if os.name == "nt":
             import msvcrt
 
             def acquire() -> None:
@@ -152,6 +151,13 @@ class BridgeClient:
             sender = self.__dict__.pop("_wake_sender", None)
             if isinstance(sender, CoreMidiVirtualSource):
                 sender.close()
+
+    def reconnect(self) -> None:
+        """Rediscover external ports without dropping FL's virtual MIDI input."""
+        with _request_lock:
+            if not isinstance(self.__dict__.get("_wake_sender"), CoreMidiVirtualSource):
+                self.__dict__.pop("_wake_sender", None)
+            # Keep the request high-water mark. Health is read fresh on the next ping.
 
     def _fresh_heartbeat(self) -> dict[str, Any]:
         heartbeat = _read_object(self.heartbeat_file)

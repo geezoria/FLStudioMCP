@@ -42,7 +42,8 @@ def _emit_notes_to_piano_roll(notes_bars: list[dict], clear_first: bool = True,
             "velocity": float(n.get("velocity", 0.8)),
         })
     actions.append({"action": "add_notes", "notes": notes})
-    return stage_and_run(actions, channel=channel, pattern=pattern)
+    return stage_and_run(actions, channel=channel, pattern=pattern,
+                         require_target=channel is not None or pattern is not None)
 
 # ---------- music theory primitives ------------------------------------------
 

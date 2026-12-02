@@ -14,12 +14,12 @@ def register(tools: ToolRegistrar) -> None:
     @tools.write("Select Playlist Editing Tool", idempotent=True)
     def playlist_select_tool(
         tool: Annotated[
-            Literal["pencil", "brush", "delete", "paint_drum", "select", "zoom",
+            Literal["pencil", "brush", "delete", "interpolate", "select", "zoom",
                     "slice", "playback", "slip", "mute", "step"],
-            Field(description="Playlist toolbar tool to activate: pencil, brush, delete, paint_drum, select, zoom, slice, playback, slip, mute, or step."),
+            Field(description="Playlist editing tool to activate: pencil, brush, delete, interpolate, select, zoom, slice, playback, slip, mute, or step."),
         ],
     ) -> dict[str, Any]:
-        """Activate an editing tool in the FL Studio Playlist toolbar for subsequent manual editing.
+        """Activate a Playlist editing tool such as pencil, brush, slice, or interpolate.
 
         Use `arrangement_set_selection` to select a playback range or
         `playlist_mute_track` to mute a lane directly. Requires FL Studio's native

@@ -9,6 +9,7 @@ from fl_studio_mcp import midi_io
 from fl_studio_mcp.protocol import RPCError
 from fl_studio_mcp.server import build_app
 from fl_studio_mcp.tools import piano_roll
+from test_fl_windows import Registrar
 
 EOT = b"\x00\xff\x2f\x00"
 
@@ -77,9 +78,9 @@ def test_format_0_write_round_trip_and_off_before_on(tmp_path):
     assert (result["format"], result["bpm"], result["time_signature"]) == (0, 100, (3, 4))
     assert result["tracks"] == [{"index": 0, "name": "Píano", "note_count": 3}]
     assert result["notes"] == [
-        {"midi": 60, "time_bars": 0, "duration_bars": .5, "velocity": 64 / 127},
-        {"midi": 60, "time_bars": .5, "duration_bars": .5, "velocity": 101 / 127},
-        {"midi": 127, "time_bars": 1, "duration_bars": .25, "velocity": 1 / 127},
+        {"midi": 60, "time_bars": 0, "duration_bars": .5, "velocity": 64 / 127, "color": 0},
+        {"midi": 60, "time_bars": .5, "duration_bars": .5, "velocity": 101 / 127, "color": 0},
+        {"midi": 127, "time_bars": 1, "duration_bars": .25, "velocity": 1 / 127, "color": 0},
     ]
     midi_io.write_midi(path, [])
     assert midi_io.read_midi(path)["notes"] == []
@@ -97,6 +98,8 @@ def test_format_0_write_round_trip_and_off_before_on(tmp_path):
     (_file(b"\x00\x90\x3c\x60\x00\xff\x01\x00\x00\x3c\x00" + EOT), "without running status"),
     (_file(b"\x00\xf0\x7f" + EOT), "Unexpected end"),
     (_file(b"\x00\xff\x51\x03\x00\x00\x00" + EOT), "Set Tempo"),
+    (_file(b"\x00\xff\x51\x02\x07\xa1" + EOT), "Set Tempo"),
+    (_file(b"\x00\xff\x58\x03\x04\x02\x18" + EOT), "Time Signature"),
     (_file(b"\x00\xff\x58\x04\x04\xff\x18\x08" + EOT), "Time Signature"),
     (_file(b"\x00\x90\x40\xf0" + EOT), "channel event data"),
     (_file(b"\x00\x90\x40\x7f"), "missing its End of Track"),
@@ -150,18 +153,21 @@ def test_piano_roll_import_export_mcp_roundtrip(tmp_path, monkeypatch):
             assert result.structured_content == {
                 "ok": True, "output_path": str(path), "note_count": 1,
                 "bpm": 150, "time_signature": [7, 8], "bytes_written": path.stat().st_size,
+                "ppq": 480, "skipped_muted_count": 0, "overlap_affected_note_count": 0, "warnings": [],
             }
             stage.assert_called_once_with([{"action": "export_only"}], wait_sec=5.0,
                                           channel=2, pattern=3, require_target=True)
             client.call.assert_called_once_with("transport.status")
+            stage.return_value = {"ok": True, "state": {"applied_count": 1, "errors": []}}
             result = await mcp.call_tool("piano_roll_import_midi", {
                 "path": str(path), "track": 0, "channel_filter": 0, "channel": 3,
                 "pattern": 4, "offset_bars": .5, "max_bars": 1.75, "clear_first": True,
             })
             assert not result.is_error
+            assert result.structured_content["import_note_count"] == 1
             assert result.structured_content["source"]["tracks"][0]["name"] == "Saved"
-            stage.assert_called_with([{"action": "clear"}, {"action": "add_notes", "notes": [
-                {"midi": 67, "time_bars": 1.5, "duration_bars": .25, "velocity": 1},
+            stage.assert_called_with([{"action": "import_notes", "clear_first": True, "notes": [
+                {"midi": 67, "time_bars": 1.5, "duration_bars": .25, "velocity": 1, "color": 0},
             ]}], channel=3, pattern=4, require_target=True)
             stage.reset_mock()
             result = await mcp.call_tool("piano_roll_import_midi", {"path": str(tmp_path / "missing.mid")})
@@ -185,12 +191,90 @@ def test_export_offline_timing_override_and_failed_target(tmp_path, monkeypatch)
     export = tools["piano_roll_export_midi"]
     path = tmp_path / "offline.mid"
     result = export(str(path))
-    assert (result["bpm"], result["time_signature"]) == (120, (4, 4))
-    assert midi_io.read_midi(path)["notes"][0]["time_bars"] == 3.5 / 4
+    assert (result["bpm"], result["time_signature"]) == (120, [7, 8])
+    assert midi_io.read_midi(path)["notes"][0]["time_bars"] == 1
     result = export(str(path), bpm=125)
     assert (result["bpm"], result["time_signature"]) == (125, [7, 8])
-    client.call.assert_called_once_with("transport.status")
+    assert [call.args[0] for call in client.call.call_args_list] == ["transport.status", "project.metadata"]
     before = path.read_bytes()
     stage.return_value = {"ok": False, "error": "target unavailable"}
     assert export(str(path), channel=2)["error"] == "target unavailable"
     assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("filename,message", [
+    ("project.flp", "extension"),
+    ("CON.MID", "reserved Windows device"),
+    ("AUX/report.midi", "reserved Windows device"),
+    ("lpt².mid", "reserved Windows device"),
+    ("track.mid:alternate.midi", "alternate data stream"),
+    ("folder.midi", "directory"),
+])
+def test_export_rejects_invalid_paths_before_triggering(tmp_path, monkeypatch, filename, message):
+    registrar = Registrar()
+    piano_roll.register(registrar)
+    stage = Mock()
+    monkeypatch.setattr(piano_roll, "stage_and_run", stage)
+    (tmp_path / "folder.midi").mkdir()
+    saved = tmp_path / "project.flp"
+    saved.write_bytes(b"FLhd original project bytes")
+    with pytest.raises(ValueError, match=message):
+        registrar.tools["piano_roll_export_midi"](str(tmp_path / filename))
+    stage.assert_not_called()
+    assert saved.read_bytes() == b"FLhd original project bytes"
+
+
+def test_import_rejects_nonregular_oversized_and_over_budget_before_staging(tmp_path, monkeypatch):
+    stage = Mock()
+    monkeypatch.setattr(piano_roll, "stage_and_run", stage)
+    registrar = Registrar()
+    piano_roll.register(registrar)
+    load = registrar.tools["piano_roll_import_midi"]
+    with pytest.raises(ValueError, match="regular file"):
+        load(str(tmp_path))
+
+    path = tmp_path / "input.mid"
+    with path.open("wb") as stream:
+        stream.truncate(midi_io.MAX_FILE_BYTES + 1)
+    with pytest.raises(ValueError, match="file size limit"):
+        load(str(path), clear_first=True)
+
+    # Each track fits individually; budgets apply across all tracks even when filtered.
+    control = b"\x00\xb0\x07\x10"
+    monkeypatch.setattr(midi_io, "MAX_EVENTS", 4)
+    path.write_bytes(_file(control * 2 + EOT, control * 2 + EOT))
+    with pytest.raises(ValueError, match="event limit"):
+        load(str(path), track=0, clear_first=True)
+
+    note = b"\x00\x90\x3c\x60\x01\x80\x3c\x00"
+    monkeypatch.setattr(midi_io, "MAX_EVENTS", 20)
+    monkeypatch.setattr(midi_io, "MAX_NOTES", 1)
+    path.write_bytes(_file(note + EOT, note + EOT))
+    with pytest.raises(ValueError, match="note limit"):
+        load(str(path), track=0, clear_first=True)
+    stage.assert_not_called()
+
+
+def test_export_native_ppq_color_muted_notes_and_overlap_warning(tmp_path, monkeypatch):
+    def note(midi, tick, duration, color, muted=False):
+        return {"midi": midi, "time_quarters": tick / 960, "duration_quarters": duration / 960,
+                "velocity": 1, "color": color, "muted": muted}
+
+    state = {"ppq": 960, "time_signature": [4, 4], "notes": [
+        note(60, 0, 4, 2), note(60, 1, 1, 2), note(60, 1, 1, 15), note(62, 1, 1, 0, muted=True),
+    ]}
+    monkeypatch.setattr(piano_roll, "stage_and_run", Mock(return_value={"ok": True, "state": state}))
+    registrar = Registrar()
+    piano_roll.register(registrar)
+    output = tmp_path / "score.MIDI"
+    export = registrar.tools["piano_roll_export_midi"]
+    result = export(str(output), bpm=120)
+    assert (result["note_count"], result["skipped_muted_count"], result["ppq"]) == (3, 1, 960)
+    assert result["overlap_affected_note_count"] == 2 and "FIFO" in result["warnings"][0]
+    emitted = midi_io.read_midi(output)
+    assert emitted["ppq"] == 960
+    assert [round(n["time_bars"] * 960 * 4) for n in emitted["notes"]] == [0, 1, 1]
+    assert [(n["midi"], n["color"]) for n in emitted["notes"]] == [(60, 2), (60, 2), (60, 15)]
+    result = export(str(output), bpm=120, include_muted=True)
+    assert (result["note_count"], result["skipped_muted_count"]) == (4, 0)
+    assert (62, 0) in [(n["midi"], n["color"]) for n in midi_io.read_midi(output)["notes"]]
