@@ -487,6 +487,49 @@ def test_bulk_accepts_one_variable_quantifier_in_each_alternative(monkeypatch):
     assert [row["name"] for row in result["matched"]] == ["Kick 1", "SNARE 2"]
 
 
+@pytest.mark.parametrize("pattern", ["(ab){2}", "(?:ab){2}", "((ab)){2}"])
+def test_bulk_accepts_capturing_and_non_capturing_fixed_group_quantifiers(monkeypatch, pattern):
+    client = MixerLayoutClient(["ABAB Bus", "AB Bus", "Kick"])
+    fn = _mixer_tool(monkeypatch, "mixer_bulk", client)
+    result = fn("mute", name_pattern=pattern, dry_run=True)
+    assert [row["name"] for row in result["matched"]] == ["ABAB Bus"]
+
+
+def test_bulk_linear_matcher_matches_python_regex_and_stays_fast():
+    import re
+    import time
+
+    from fl_studio_mcp.tools.mixer import _bulk_match, _compile_bulk_pattern
+
+    patterns = [
+        r".*Bus$", r"^.*Bus$", r"a.*b", r"a.+b", r"a+b", r"a*b", r"a?b", r"a{2,4}b",
+        r"a[a-z]+b$", r"\bvo[a-z]+\b", r"kick.*|snare.*|hat.*", r"(ab)+c", r"a(ab){1,3}c",
+        r"x(ab){2,}a", r"(aba)+c", r"(aba){0,2}c", r"(ab){2}", r"(?-i:Bus)$",
+        r"(?s).*bus", r"(?m).+^bus", r"(?s:.*bus)", r"a(?-i:b)+c", r"\b(ab)+\b",
+        r"^(?:kick|vox)\d+$", r"foo(?:bar)?baz", r"a{0,3}b", r"^$", r"a*",
+    ]
+    samples = [
+        "", "a", "b", "ab", "abab", "Bus", "bus", "Sub Bus", "a\nbus", "xababa",
+        "kick 1", "vox12", "vocal", "ababc", "aababc", "ababac", "foobaz",
+        "foobarbaz", "a" * 30 + " " + "b", "a" * 30 + "b", "abBc", "abbc",
+    ]
+    for pat in patterns:
+        matcher = _compile_bulk_pattern(pat)
+        rx = re.compile(pat, re.IGNORECASE)
+        for sample in samples:
+            assert bool(matcher.search(sample)) == bool(rx.search(sample)), (pat, sample)
+
+    # Worst-case 125 x 254-char nonmatching tracks must stay linear-time (no O(n^2) stall).
+    tracks = {i: {"index": i, "name": "a" * 254} for i in range(1, 126)}
+    gap_tracks = {i: {"index": i, "name": "x " + "ab" * 60 + "c" * 60} for i in range(1, 126)}
+    for pat, target in [(r".*Bus$", tracks), (r"a+b", tracks), (r"a.*b", tracks), (r"x(ab)+c", gap_tracks)]:
+        matcher = _compile_bulk_pattern(pat)
+        t0 = time.perf_counter()
+        assert _bulk_match(target, None, pat, matcher) == []
+        elapsed_ms = (time.perf_counter() - t0) * 1000
+        assert elapsed_ms < 50, f"{pat} took {elapsed_ms:.2f} ms"
+
+
 def test_bulk_regex_preflight_bypasses_the_fl_state_lock(monkeypatch):
     from threading import Event
 

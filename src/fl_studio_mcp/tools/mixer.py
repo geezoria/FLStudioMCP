@@ -19,8 +19,10 @@ from ..bridge_client import get_client
 from ._meta import ToolRegistrar
 
 try:
+    from re import _compiler as _regex_compiler
     from re import _parser as _regex_parser
 except ImportError:  # Python 3.10
+    import sre_compile as _regex_compiler
     import sre_parse as _regex_parser
 
 PEAK_SAMPLE_INTERVAL = 0.05
@@ -148,6 +150,228 @@ def _destinations(tracks):
 
 
 _PREFLIGHT_BULK_PATTERN = ContextVar("preflight_bulk_pattern", default=None)
+_BULK_ATOMS = {"LITERAL", "NOT_LITERAL", "ANY", "IN", "CATEGORY"}
+_BULK_REPEATS = {"MAX_REPEAT", "MIN_REPEAT", "POSSESSIVE_REPEAT"}
+
+
+class _BulkMatcher:
+    __slots__ = ("_matchers",)
+
+    def __init__(self, matchers):
+        self._matchers = tuple(matchers)
+
+    def search(self, text: str) -> bool:
+        return any(match(text) for match in self._matchers)
+
+
+def _bulk_subpattern(flags, items):
+    state = _regex_parser.State()
+    state.flags = flags
+    return _regex_parser.SubPattern(state, list(items))
+
+
+def _strip_bulk_groups(nodes, flags):
+    cleaned = []
+    for op, arg in nodes:
+        kind = str(op)
+        if kind == "SUBPATTERN":
+            _, add_flags, del_flags, inner = arg
+            inner_clean = _strip_bulk_groups(inner, (flags | add_flags) & ~del_flags)
+            if add_flags or del_flags:
+                cleaned.append((op, (None, add_flags, del_flags, _bulk_subpattern(flags, inner_clean))))
+            else:
+                cleaned.extend(inner_clean)
+        elif kind in _BULK_REPEATS:
+            minimum, maximum, body = arg
+            cleaned.append((op, (minimum, maximum, _bulk_subpattern(flags, _strip_bulk_groups(body, flags)))))
+        else:
+            cleaned.append((op, arg))
+    return cleaned
+
+
+def _compile_fixed_sub(flags, items):
+    if not items:
+        return None, 0
+    sub = _bulk_subpattern(flags, _strip_bulk_groups(items, flags))
+    low, high = sub.getwidth()
+    assert low == high
+    return _regex_compiler.compile(sub, flags), low
+
+
+def _expand_bulk_branches(nodes, flags):
+    seqs = [[]]
+    for op, arg in nodes:
+        kind = str(op)
+        if kind == "SUBPATTERN":
+            _, add_flags, del_flags, inner = arg
+            sub_seqs = _expand_bulk_branches(inner, (flags | add_flags) & ~del_flags)
+            if add_flags or del_flags:
+                wrapped = []
+                for seq in sub_seqs:
+                    tagged = []
+                    for item in seq:
+                        iop, iarg = item
+                        if str(iop) in _BULK_REPEATS and iarg[0] != iarg[1]:
+                            minimum, maximum, body = iarg
+                            body_sub = _bulk_subpattern(flags, _strip_bulk_groups(body, flags))
+                            tagged.append((iop, (minimum, maximum, _bulk_subpattern(flags, [(op, (None, add_flags, del_flags, body_sub))]))))
+                        else:
+                            item_sub = _bulk_subpattern(flags, _strip_bulk_groups([item], flags))
+                            tagged.append((op, (None, add_flags, del_flags, item_sub)))
+                    wrapped.append(tagged)
+                sub_seqs = wrapped
+            seqs = [left + right for left in seqs for right in sub_seqs]
+        elif kind == "BRANCH":
+            expanded = []
+            for branch in arg[1]:
+                for right in _expand_bulk_branches(branch, flags):
+                    for left in seqs:
+                        expanded.append(left + right)
+            seqs = expanded
+        else:
+            for seq in seqs:
+                seq.append((op, arg))
+    return seqs
+
+
+def _make_bulk_branch_matcher(items, flags):
+    maxrepeat = _regex_parser.MAXREPEAT
+    var_positions = [i for i, (op, arg) in enumerate(items)
+                     if str(op) in _BULK_REPEATS and arg[0] != arg[1]]
+    if not var_positions:
+        rx, _ = _compile_fixed_sub(flags, items)
+        return (lambda s, rx=rx: rx.search(s) is not None) if rx is not None else (lambda _s: True)
+
+    idx = var_positions[0]
+    p_items = items[:idx]
+    _, (min_r, max_r, body) = items[idx]
+    s_items = items[idx + 1:]
+
+    clean_body = _strip_bulk_groups(body, flags)
+    rx_p, wp = _compile_fixed_sub(flags, p_items)
+    rx_s, _ = _compile_fixed_sub(flags, s_items)
+    rx_r, wr = _compile_fixed_sub(flags, clean_body)
+    if wr == 0:
+        rx_ps, _ = _compile_fixed_sub(flags, p_items + s_items)
+        return (lambda s, rx=rx_ps: rx.search(s) is not None) if rx_ps is not None else (lambda _s: True)
+
+    rx_ps = _compile_fixed_sub(flags, p_items + s_items)[0] if min_r == 0 else None
+    if rx_s is None:
+        if min_r == 0:
+            return (lambda s, rx=rx_p: rx.search(s) is not None) if rx_p is not None else (lambda _s: True)
+        fixed = p_items + [(_regex_parser.MAX_REPEAT, (min_r, min_r, _bulk_subpattern(flags, clean_body)))]
+        rx_pr, _ = _compile_fixed_sub(flags, fixed)
+        return lambda s, rx=rx_pr: rx.search(s) is not None
+
+    m1 = max(1, min_r)
+    if wr == 1:
+        rx_run = _regex_compiler.compile(
+            _bulk_subpattern(flags, [(_regex_parser.MAX_REPEAT, (1, maxrepeat, _bulk_subpattern(flags, clean_body)))]),
+            flags,
+        )
+        is_dot = len(clean_body) == 1 and str(clean_body[0][0]) == "ANY"
+        dotall = bool(flags & re.DOTALL)
+
+        def match_w1(s: str) -> bool:
+            if rx_p is not None:
+                mp0 = rx_p.search(s)
+                if mp0 is None:
+                    return False
+                p_min_end = mp0.end()
+            else:
+                p_min_end = 0
+            if rx_s.search(s, p_min_end + min_r) is None:
+                return False
+            if min_r == 0 and (rx_ps is None or rx_ps.search(s) is not None):
+                return True
+            if is_dot and max_r == maxrepeat and (dotall or "\n" not in s):
+                return rx_s.search(s, p_min_end + m1) is not None
+            for run in rx_run.finditer(s, p_min_end):
+                rs, re_ = run.span()
+                if re_ - rs < m1:
+                    continue
+                if rx_p is None:
+                    ms = rx_s.search(s, rs + m1)
+                    if ms is not None and ms.start() <= re_:
+                        return True
+                else:
+                    if wp > re_ - m1:
+                        continue
+                    mp = rx_p.search(s, max(0, rs - wp))
+                    if mp is None or mp.end() > re_ - m1:
+                        continue
+                    if max_r == maxrepeat:
+                        ms = rx_s.search(s, mp.end() + m1)
+                        if ms is not None and ms.start() <= re_:
+                            return True
+                    else:
+                        while mp is not None and mp.end() <= re_ - m1:
+                            end = mp.end()
+                            ms = rx_s.search(s, end + m1)
+                            if ms is None or ms.start() > re_:
+                                break
+                            if ms.start() - end <= max_r:
+                                return True
+                            next_start = max(mp.start() + 1, ms.start() - max_r - wp)
+                            mp = rx_p.search(s, next_start)
+            return False
+
+        return match_w1
+
+    rx_rs, _ = _compile_fixed_sub(flags, clean_body + s_items)
+
+    def match_wn(s: str) -> bool:
+        if rx_p is not None:
+            mp0 = rx_p.search(s)
+            if mp0 is None:
+                return False
+            p_min_end = mp0.end()
+        else:
+            p_min_end = 0
+        if rx_s.search(s, p_min_end + min_r * wr) is None:
+            return False
+        if min_r == 0 and (rx_ps is None or rx_ps.search(s) is not None):
+            return True
+        n = len(s)
+        pos = p_min_end + (m1 - 1) * wr
+        visited_fail = set()
+        while pos <= n:
+            mrs = rx_rs.search(s, pos)
+            if mrs is None:
+                break
+            cur = mrs.start()
+            pos = cur + 1
+            reps = 1
+            if reps >= m1:
+                if rx_p is None:
+                    return True
+                if cur >= wp:
+                    mp = rx_p.match(s, cur - wp)
+                    if mp is not None and mp.end() == cur:
+                        return True
+            cur0 = cur
+            while cur - wr >= p_min_end and (max_r == maxrepeat or reps < max_r):
+                if max_r == maxrepeat and reps >= m1 and cur in visited_fail:
+                    break
+                if rx_r.match(s, cur - wr) is None:
+                    break
+                cur -= wr
+                reps += 1
+                if reps >= m1:
+                    if rx_p is None:
+                        return True
+                    if cur >= wp:
+                        mp = rx_p.match(s, cur - wp)
+                        if mp is not None and mp.end() == cur:
+                            return True
+            if max_r == maxrepeat:
+                mark = cur0 - (m1 - 1) * wr
+                while mark >= cur:
+                    visited_fail.add(mark)
+                    mark -= wr
+        return False
+
+    return match_wn
 
 
 def _compile_bulk_pattern(name_pattern):
@@ -162,14 +386,22 @@ def _compile_bulk_pattern(name_pattern):
     except OverflowError as exc:
         raise ValueError("name_pattern contains an oversized quantifier") from exc
 
-    atoms = {"LITERAL", "NOT_LITERAL", "ANY", "IN", "CATEGORY"}
+    def only_atoms(nodes):
+        for op, arg in nodes:
+            kind = str(op)
+            if kind in _BULK_ATOMS:
+                continue
+            if kind == "SUBPATTERN" and only_atoms(arg[-1]):
+                continue
+            return False
+        return True
 
     def inspect(nodes):
         variable_repeats = 0
         alternatives = 1
         for op, arg in nodes:
             kind = str(op)
-            if kind in atoms or kind == "AT":
+            if kind in _BULK_ATOMS or kind == "AT":
                 continue
             if kind == "SUBPATTERN":
                 repeats, branches = inspect(arg[-1])
@@ -179,11 +411,11 @@ def _compile_bulk_pattern(name_pattern):
                 branches = [inspect(branch) for branch in arg[1]]
                 variable_repeats += max(repeats for repeats, _ in branches)
                 alternatives *= sum(count for _, count in branches)
-            elif kind in {"MAX_REPEAT", "MIN_REPEAT", "POSSESSIVE_REPEAT"}:
+            elif kind in _BULK_REPEATS:
                 minimum, maximum, body = arg
                 variable_repeats += minimum != maximum
                 if (minimum > 200 or (maximum != _regex_parser.MAXREPEAT and maximum > 200)
-                        or not all(str(atom) in atoms for atom, _ in body)):
+                        or not only_atoms(body)):
                     raise ValueError("name_pattern uses unsafe repetition. Repeat only character atoms or fixed sequences of character atoms, with explicit counts up to 200.")
             else:
                 raise ValueError("name_pattern uses an unsupported regex construct. Backreferences, lookarounds, conditionals and atomic groups are not allowed.")
@@ -194,7 +426,9 @@ def _compile_bulk_pattern(name_pattern):
         return variable_repeats, alternatives
 
     inspect(tree)
-    return re.compile(name_pattern, re.IGNORECASE)
+    flags = tree.state.flags
+    branches = _expand_bulk_branches(tree, flags)
+    return _BulkMatcher(_make_bulk_branch_matcher(branch, flags) for branch in branches)
 
 
 def _bulk_match(tracks, indexes, name_pattern, regex):
