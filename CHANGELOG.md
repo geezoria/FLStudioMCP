@@ -5,6 +5,56 @@ All notable changes to fLMCP are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [0.7.0] — 2026-12-02
+
+Calibrated musical FX intents, pure-Python `.mid` import/export, Mix Doctor v3, bulk mixer & auto-organize workflows, zero-config macOS virtual CoreMIDI wake, and FL Studio 2026 exclusives (197 default tools).
+
+### Added
+
+- **Calibrated musical FX intents & level-aware dynamics.** `mixer_list_intents` and
+  `mixer_apply_intent` expose 15 musical FX intents with dry-run previews, optional stock
+  effect loading, track-output peak-aware compression/limiting thresholds, checkpointed
+  application, readback verification, and unit-aware third-party control matching (including
+  bare `Ratio` controls).
+- **Pure-Python Standard MIDI File (`.mid`) import & export.** `piano_roll_import_midi` and
+  `piano_roll_export_midi` read SMF formats 0 and 1 and write format 0 using only the
+  standard library — preserving native project PPQ, score meter (such as `7/8`), and MIDI
+  channel ↔ FL note color mapping, skipping muted notes by default (`include_muted`),
+  reporting same-pitch overlaps, bounding untrusted input size/event/note counts, and
+  validating `.mid`/`.midi` export destinations (including Windows extended-length paths and
+  ADS/device-name rejection).
+- **Bulk Mixer edits, auto-organize & named colors.** `mixer_bulk` applies validated,
+  linear-time regex/index edits (mute, unmute, solo, unsolo, color, route, reset solos,
+  unmute all) with `dry_run` preview; `mixer_organize` plans and applies insert allocation
+  and optional stem buses with channel-identity-verified checkpoint rollback and unreadable-route
+  guards. Named colors (e.g. `orange`, `cyan`) work across mixer, channel, pattern, and
+  playlist color setters with strict validation on writes.
+- **Mix Doctor v3 & 11 stock FX chains.** Added EQ overlap clash, missing high-pass filter,
+  post-final-limiter FX ordering, and ungrouped-stem bus diagnostics to `mixer_diagnose`
+  (tagging suggestions unavailable in `lean` mode), and expanded the stock FX catalog from
+  5 to 11 chains.
+- **Zero-config macOS virtual CoreMIDI wake.** Automatically creates an `fLMCP` CoreMIDI
+  virtual source (`MIDISourceCreate` / `MIDIReceived`) when no matching destination exists,
+  preserves the live virtual endpoint across `fl_reconnect`, distinguishes unverified virtual
+  delivery (`midi_wakes == 0`) in `flmcp doctor`, and translates macOS AppleScript focus,
+  missing-FL, and permission errors cleanly.
+- **FL Studio 2026 exclusives & targeting consistency.** Added capability-gated
+  `channel_reroll_loop_starter`, `playlist_select_tool` (including official `interpolate` /
+  `EETool_IP`), and `piano_roll_set_timeline_selection`, plus explicit `channel`/`pattern`
+  targeting on `voice_to_piano_roll`, `voice_notes_to_piano_roll`, and
+  `gen_emit_drum_pattern_notes`.
+
+### Fixed
+
+- **Piano Roll safety & correlation.** Require successful explicit target selection across
+  direct Piano Roll edits and generators, block target-switching controller calls (including
+  `pattern_select`) while a Piano Roll request is queued, correlate pyscript state files by
+  unique `request_id`, preserve original notes on failed appends (`clear_first=False`), and
+  restore legacy `tsnum * steps_per_beat / 4` timing for compound step divisions.
+- **Channel Rack global indexing & Python 3.14 compatibility.** Pass `useGlobalIndex=True`
+  in `channels.setTargetFxTrack` for filtered Channel Racks and replace deprecated
+  `Path.is_reserved()` in checkpoint validation (zero deprecation warnings on Python 3.14).
+
 ## [0.6.1] — 2026-11-29
 
 Tool schema quality, sibling disambiguation, Glama inspection readiness, and refreshed demo.

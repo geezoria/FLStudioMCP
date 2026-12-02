@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import importlib.util
 import pathlib
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -29,6 +31,43 @@ def _load_bridge():
 
 
 bridge = _load_bridge()
+
+
+@pytest.mark.parametrize(("target", "suffix", "index"), [
+    ("loop", "Loop", -1), ("steps", "Steps", 2), ("sample", "Sample", 0),
+])
+def test_loop_starter_reroll_dispatch_and_version_gate(monkeypatch, target, suffix, index):
+    channels = SimpleNamespace(channelCount=Mock(return_value=3))
+    monkeypatch.setattr(bridge, "channels", channels)
+    params = {"index": index, "target": target}
+    action = "channels.rerollLoopStarter"
+    result = bridge._execute(action, params)
+    assert not result["ok"] and result["hint"] and suffix in result["hint"]
+    reroll = Mock()
+    setattr(channels, "rerollLoopStarter" + suffix, reroll)
+    assert bridge._execute(action, params) == {"ok": True, **params}
+    reroll.assert_called_once_with(index, True)
+    with pytest.raises(ValueError, match="global channel"):
+        bridge._execute(action, {**params, "index": 3})
+    with pytest.raises(ValueError, match="target"):
+        bridge._execute(action, {**params, "target": "other"})
+
+
+def test_playlist_select_tool_ids_and_version_gate(monkeypatch):
+    playlist = SimpleNamespace()
+    monkeypatch.setattr(bridge, "playlist", playlist)
+    action = "playlist.selectTool"
+    result = bridge._execute(action, {"tool": "pencil"})
+    assert not result["ok"] and "2025.2.4" in result["hint"]
+    playlist.selectTool = Mock()
+    for tool_id, name in enumerate(("pencil", "brush", "delete", "interpolate", "select",
+                                    "zoom", "slice", "playback", "slip", "mute", "step")):
+        assert bridge._execute(action, {"tool": name}) == {"ok": True, "tool": name, "tool_id": tool_id}
+        playlist.selectTool.assert_called_with(tool_id)
+    monkeypatch.setattr(bridge, "midi", SimpleNamespace(EETool_Pencil=50))
+    assert bridge._execute(action, {"tool": "pencil"})["tool_id"] == 50
+    with pytest.raises(ValueError, match="Unknown Playlist tool"):
+        bridge._execute(action, {"tool": "select_notes"})
 
 
 # (action, params) pairs covering every handler touched in the 0.2.0 fixes.
@@ -432,7 +471,130 @@ def test_mixer_handlers_reject_tracks_beyond_this_projects_inserts(monkeypatch):
             bridge._HANDLERS[action](params)
     assert calls == []  # FL would have clamped 101 to 16 silently
     bridge._HANDLERS["channels.routeToMixer"]({"index": 0, "mixer_track": 16})
-    assert calls == [(0, 16)]
+    assert calls == [(0, 16, True)]
+
+
+@pytest.mark.parametrize("old_arity", [False, True])
+def test_channel_routing_uses_global_index_in_filtered_rack(monkeypatch, old_arity):
+    group = [1, 3, 4]
+    routes = {channel: 0 for channel in range(5)}
+    calls = []
+
+    def set_target(index, track, *args):
+        if old_arity and args:
+            raise TypeError("expected two arguments")
+        calls.append((index, track, *args))
+        global_index = index if args == (True,) else group[index]
+        routes[global_index] = track
+
+    monkeypatch.setattr(bridge.channels, "channelCount", lambda global_index=False: 5 if global_index else len(group))
+    monkeypatch.setattr(bridge.channels, "getChannelIndex", group.__getitem__)
+    monkeypatch.setattr(bridge.channels, "getTargetFxTrack", lambda idx, ug: routes[idx if ug else group[idx]])
+    monkeypatch.setattr(bridge.channels, "setTargetFxTrack", set_target)
+    result = bridge._execute("channels.routeToMixer", {"index": 1, "mixer_track": 2})
+    assert result == {"index": 1, "mixer_track": 2}
+    assert routes[3] == 0 and routes[1] == 2  # Relative channel 1 is global channel 3.
+    assert calls == ([(0, 2)] if old_arity else [(1, 2, True)])
+    if old_arity:
+        with pytest.raises(ValueError, match="group containing the target"):
+            bridge._execute("channels.routeToMixer", {"index": 2, "mixer_track": 3})
+
+
+def test_named_color_reaches_fl_as_rrggbb(monkeypatch):
+    calls = []
+    monkeypatch.setattr(bridge.mixer, "setTrackColor", lambda *args: calls.append(args))
+    bridge._execute("mixer.setColor", {"track": 1, "color": "CYAN"})
+    assert calls == [(1, 0x00FFFF)]
+    assert bridge._execute("mixer.colorValue", {"color": "cyan"}) == {"color": "#00FFFF"}
+
+
+@pytest.mark.parametrize("action,module,setter,params", [
+    ("channels.setColor", "channels", "setChannelColor", {"index": 0}),
+    ("patterns.setColor", "patterns", "setPatternColor", {"index": 1}),
+    ("mixer.setColor", "mixer", "setTrackColor", {"track": 1}),
+    ("playlist.setTrackColor", "playlist", "setTrackColor", {"track": 1}),
+])
+def test_malformed_write_colors_never_call_fl_setter(monkeypatch, action, module, setter, params):
+    calls = []
+    monkeypatch.setattr(getattr(bridge, module), setter, lambda *args: calls.append(args))
+    monkeypatch.setattr(bridge, "_check_pattern_index", lambda index: index)
+    for color in ("unknown", "#-12345", "#0000X0", "rgb(0,0,256)", "rgb(1.1,2,3)",
+                  [1, 2, 3, 4], -1, 0x1000000, True):
+        with pytest.raises(ValueError, match="Invalid color"):
+            bridge._execute(action, {**params, "color": color})
+    assert calls == []
+
+
+def test_mixer_layout_omits_current_and_flags_custom_eq(monkeypatch):
+    monkeypatch.setattr(bridge.mixer, "trackCount", lambda: 4)
+    monkeypatch.setattr(bridge.mixer, "getTrackName", lambda i: ["Master", "Insert 1", "Insert 2"][i])
+    monkeypatch.setattr(bridge.mixer, "getTrackColor", lambda i: 0x636C71)
+    monkeypatch.setattr(bridge.mixer, "getTrackVolume", lambda i, *args: 0.8 if not args else 0)
+    monkeypatch.setattr(bridge.mixer, "getTrackPan", lambda i: 0)
+    monkeypatch.setattr(bridge.mixer, "getTrackStereoSep", lambda i: 0)
+    monkeypatch.setattr(bridge.mixer, "isTrackArmed", lambda i: False)
+    monkeypatch.setattr(bridge.mixer, "isTrackSlotsEnabled", lambda i: True)
+    monkeypatch.setattr(bridge, "_slot_names", lambda i: {})
+    for fn in ("isTrackRevPolarity", "isTrackSwapChannels", "isTrackMuteLock"):
+        monkeypatch.setattr(bridge.mixer, fn, lambda i: False, raising=False)
+    monkeypatch.setattr(bridge.mixer, "getRouteSendActive", lambda src, dst: dst == 0)
+    monkeypatch.setattr(bridge.mixer, "getRouteToLevel", lambda src, dst: 0.8)
+    monkeypatch.setattr(bridge.mixer, "getEqBandCount", lambda: 3)
+    monkeypatch.setattr(bridge.mixer, "getEqGain", lambda tr, b, mode=0: 0 if mode else .5)
+    monkeypatch.setattr(bridge.mixer, "getEqBandwidth", lambda tr, b: .267)
+    monkeypatch.setattr(bridge.mixer, "getEqFrequency",
+                        lambda tr, b, mode=0: ((90, 1500, 8000)[b] + (tr == 2) * 90) if mode else .5)
+    layout = bridge._execute("mixer.allTracks", {"include_empty": True, "layout": True})
+    assert [t["index"] for t in layout["tracks"]] == [0, 1, 2]
+    assert layout["tracks"][1]["master_send_level"] == .8
+    assert layout["tracks"][1]["customized"] is False
+    assert layout["tracks"][2]["customized"] is True
+    assert layout["routing_known"] is True
+
+    def unreadable_send(src, dst):
+        if (src, dst) == (2, 1):
+            raise RuntimeError("unreadable incoming send")
+        return dst == 0
+
+    monkeypatch.setattr(bridge.mixer, "getRouteSendActive", unreadable_send)
+    layout = bridge._execute("mixer.allTracks", {"include_empty": True, "layout": True})
+    assert layout["routing_known"] is False
+    assert layout["tracks"][2]["sends"] is None
+    assert layout["tracks"][1]["sends"] == [0] and not layout["tracks"][1]["customized"]
+    from fl_studio_mcp.tools.mixer import _organize_plan
+
+    channels = [{"index": 0, "name": "Kick", "fx_track": 0, "type": 0}]
+    prep, connects, disconnects, assignments, buses, notes = _organize_plan(
+        channels, layout, True, True, False, True)
+    assert not (prep or connects or disconnects or assignments or buses)
+    assert "cannot verify insert routing" in notes[0]
+
+
+def test_snapshot_eq_summary_uses_real_units_and_tolerates_older_api(monkeypatch):
+    monkeypatch.setattr(bridge.mixer, "trackCount", lambda: 4)
+    monkeypatch.setattr(bridge.mixer, "getEqGain", lambda tr, b, mode: b + 0.5)
+    monkeypatch.setattr(bridge.mixer, "getEqFrequency", lambda tr, b, mode: (90, 1500, 8000)[b])
+    track = bridge._execute("mixer.snapshot", {})["tracks"][1]
+    assert track["eq"] == [{"band": b, "gain_db": b + 0.5, "freq_hz": f}
+                           for b, f in enumerate((90, 1500, 8000))]
+    monkeypatch.delattr(bridge.mixer, "getEqFrequency")
+    assert "eq" not in bridge._execute("mixer.snapshot", {})["tracks"][1]
+
+
+def test_readback_verifies_fruity_limiter_compressor_ratio(monkeypatch):
+    monkeypatch.setattr(bridge.plugins, "isValid", lambda *a: True)
+    value = [0.5]
+    monkeypatch.setattr(bridge.plugins, "setParamValue", lambda v, *a: value.__setitem__(0, v))
+    monkeypatch.setattr(bridge.plugins, "getParamValue", lambda *a: value[0])
+
+    def display(*args):
+        return "1:2.0" if value[0] == 0 else f"{value[0] * 4:.1f}:1"
+
+    monkeypatch.setattr(bridge, "_param_value_string", display)
+    loc = {"index": 1, "slot": 0, "location": "mixer", "param": 9, "target": "2.5 ratio"}
+    assert bridge._execute("plugins.setParamValue", loc)["verified"]
+    assert bridge._execute("plugins.getParam", loc)["verified"]
+    assert bridge._param_amount("1:2.0", "ratio") == .5
 
 
 def test_channel_unsolo_unmutes_every_channel(monkeypatch):
@@ -589,6 +751,32 @@ def test_set_param_value_rejects_other_units(monkeypatch):
     assert r["ok"] is False and state["v"] == 0.5
     r = bridge._HANDLERS["plugins.setParamValue"]({"index": 0, "param": 1, "target": "1.2 kHz"})
     assert r["verified"] is True
+
+
+@pytest.mark.parametrize(("name", "target", "display", "position"), [
+    ("Attack (ms)", "12 ms", lambda v: f"{v * 24:g}", .5),
+    ("Frequency (kHz)", "1500 Hz", lambda v: f"{v * 6:g}", .25),
+    ("Ratio", "3 ratio", lambda v: f"{1 + v * 8:g}", .25),
+])
+def test_bare_display_uses_parameter_name_unit(monkeypatch, name, target, display, position):
+    state = _fake_param(monkeypatch, display)
+    monkeypatch.setattr(bridge.plugins, "getParamName", lambda *a: name)
+    loc = {"index": 0, "param": 1, "target": target}
+    assert bridge._execute("plugins.setParamValue", loc)["verified"]
+    assert state["v"] == pytest.approx(position, abs=1e-5)
+    assert bridge._execute("plugins.getParam", loc)["verified"]
+
+
+@pytest.mark.parametrize(("name", "target"), [("Time", "12 ms"), ("Frequency", "12 Hz")])
+def test_calibrated_write_declines_ambiguous_bare_display_before_probing(monkeypatch, name, target):
+    _fake_param(monkeypatch, lambda v: f"{v * 24:g}")
+    monkeypatch.setattr(bridge.plugins, "getParamName", lambda *a: name)
+    calls = []
+    monkeypatch.setattr(bridge.plugins, "setParamValue", lambda *a: calls.append(a))
+    loc = {"index": 0, "param": 1, "target": target}
+    result = bridge._execute("plugins.setParamValue", loc)
+    assert not result["ok"] and "no compatible unit" in result["error"]
+    assert not bridge._execute("plugins.getParam", loc)["verified"] and calls == []
 
 
 def test_fader_law_matches_fl():

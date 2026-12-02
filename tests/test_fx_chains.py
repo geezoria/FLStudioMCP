@@ -2,7 +2,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from fl_studio_mcp import fx_chains
+from fl_studio_mcp import fx_chains, paths
 from fl_studio_mcp.tools import mixer
 from test_fl_windows import Registrar
 
@@ -16,12 +16,22 @@ def tool(name):
 def test_dry_run_resolves_each_effect_without_a_bridge(monkeypatch, tmp_path):
     monkeypatch.setattr(fx_chains, "resolve", lambda name, kind: SimpleNamespace(path=tmp_path/(name+".fst")))
     listing = tool("mixer_list_chains")()["chains"]
-    assert set(listing) == {"vocal_clean", "drum_bus", "bass_control", "master_gentle", "parallel_reverb"}
+    assert set(listing) == {"vocal_clean", "drum_bus", "bass_control", "master_gentle", "parallel_reverb",
+                            "kick_punch", "snare_crack", "sub_mono_tight", "synth_wide", "vocal_air_delay", "master_club"}
     for name in listing:
         r = tool("mixer_apply_chain")(3, name)
         assert r["ok"] and all(s["preset"].endswith(".fst") and s["params"] for s in r["plan"])
     with pytest.raises(ValueError):
         fx_chains.plan("unknown")
+
+
+def test_all_stock_presets_resolve_on_installed_fl():
+    if not paths.fl_install_dir() or not paths.plugin_database_dir().is_dir():
+        pytest.skip("FL Studio's local Plugin database is unavailable")
+    plans = {name: fx_chains.plan(name) for name in fx_chains.CHAINS}
+    assert len(plans) == 11
+    for steps in plans.values():
+        assert all("error" not in step and step["preset"].endswith(".fst") for step in steps), steps
 
 
 def test_missing_preset_is_reported(monkeypatch):
@@ -39,7 +49,7 @@ def test_applies_to_returned_slot_and_continues_after_missing_param():
             calls.append((action, p))
             if action == "plugins.findParam":
                 return {"matches": [] if p["name_contains"] == "missing" else [{"name": "gain", "idx": 8}]}
-            if action == "plugins.setParamValue":
+            if action in ("plugins.setParamValue", "plugins.getParam"):
                 return {"verified": True}
             if action == "mixer.fxSlots":
                 return {"slots": [{"slot": 4, "mix": .3, "name": "EQ"}]}

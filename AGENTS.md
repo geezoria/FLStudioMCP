@@ -149,7 +149,7 @@ and run `live_check.py --write` too: the stubs can't tell you what FL really doe
   running FL exposes. Use it as ground truth when the stubs and reality
   disagree.
 
-- **macOS wake and repeat.** CoreMIDI and doctor share destination selection in `midi_wake.py`. Keep Core Foundation ownership and pointer-sized packet API types explicit. macOS piano-roll triggering uses System Events and the frontmost FL window. Preserve the manual queue when permission or focus prevents the trigger.
+- **macOS wake and repeat.** CoreMIDI and doctor share destination selection in `midi_wake.py`. The stdio server owns a virtual source for its lifetime when no destination matches or the user requests `virtual`. Keep Core Foundation ownership and pointer-sized packet API types explicit. macOS piano-roll triggering uses System Events and the frontmost FL window. Preserve the manual queue when permission or focus prevents the trigger.
 - **Piano-roll meter.** `score.tsden` counts sixteenths per beat in FL 26.1.7. Convert bars to ticks inside the pyscript so generators and notes use the same meter. Use native note clones to preserve FL fields and mutate filtered notes in place.
 - **Step and EQ readbacks.** The global step getter is `getCurrentStepParam`; the setter is `setStepParameterByIndex`. Mode-1 track EQ getters report dB and Hz within the same callback. Details and verified call signatures are in `docs/FL_API_2026.md`.
 - **Saved FLP inspection.** `flp_parser.py` runs offline in the server. Preserve event boundaries for unknown events and keep saved clip placements in project ticks. Verify layout changes against bundled FL projects and a fresh scratch save.

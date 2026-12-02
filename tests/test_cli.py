@@ -89,6 +89,9 @@ class _FakeBridge:
             raise self.error
         return self.result
 
+    def close(self):
+        pass
+
 
 def test_doctor_accepts_wake_only_bridge_with_stale_heartbeat(tmp_path, monkeypatch, capsys):
     """FL 2026 never calls OnIdle, so the heartbeat ages between calls; ping decides."""
@@ -117,6 +120,30 @@ def test_doctor_accepts_wake_only_bridge_with_stale_heartbeat(tmp_path, monkeypa
     assert cli.main(["doctor"]) == 1
     out = capsys.readouterr().out
     assert "ping failed" in out and "600s old" in out
+
+
+@pytest.mark.parametrize(("instances", "age", "wakes", "expected"), [
+    (0, 0, 1, 1), (1, 60, 1, 1), (1, 0, 0, 1), (1, 0, 1, 0),
+])
+def test_doctor_virtual_source_requires_running_fl_and_fresh_midi_wake(
+        tmp_path, monkeypatch, capsys, instances, age, wakes, expected):
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("FLMCP_BRIDGE_DIR", str(tmp_path / "bridge"))
+    monkeypatch.setenv("FLMCP_USER_DATA_DIR", str(tmp_path / "user"))
+    monkeypatch.setenv("FLMCP_MIDI_PORT", "virtual")
+    monkeypatch.setattr(cli, "sys", SimpleNamespace(platform="darwin", version=sys.version))
+    monkeypatch.setattr(cli, "midi_output_names", lambda: [])
+    monkeypatch.setattr(cli, "virtual_wake_available", lambda: True)
+    monkeypatch.setattr(cli, "fl_instance_count", lambda: instances)
+    cli.install_fl_files()
+    (tmp_path / "bridge" / "mcp_heartbeat.json").write_text(json.dumps({
+        "ts": time.time() - age, "protocol": cli.PROTOCOL, "bridge_version": cli.__version__, "midi_wakes": wakes,
+    }))
+    assert cli.cmd_doctor(SimpleNamespace(fix=False)) == expected
+    output = capsys.readouterr().out
+    assert ("All good." in output) is (expected == 0)
+    assert ("Virtual CoreMIDI delivery is unverified" in output) is (expected != 0)
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="doctor checks FL's MIDI settings only on Windows")
@@ -207,10 +234,13 @@ def test_mac_doctor_and_script_repair(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("FLMCP_USER_DATA_DIR", str(tmp_path))
     monkeypatch.setattr(cli.sys, "platform", "darwin")
     monkeypatch.setattr(cli, "midi_output_names", lambda: ["Keyboard"])
+    monkeypatch.setattr(cli, "virtual_wake_available", lambda: True)
+    monkeypatch.delenv("FLMCP_MIDI_PORT", raising=False)
     monkeypatch.setattr(cli, "fl_instance_count", lambda: 0)
     cli.main(["doctor", "--fix"])
     out = capsys.readouterr().out
-    assert "IAC Driver" in out and "is not running" in out
+    assert "zero-config virtual CoreMIDI source 'fLMCP' is available" in out
+    assert "IAC Driver bus is optional" in out and "is not running" in out
     piano = cli.paths.piano_roll_dir() / cli.PIANO_ROLL_SCRIPT
     piano.write_text("old")
     monkeypatch.setattr(cli, "midi_output_names", lambda: ["IAC Bus 1"])
@@ -219,6 +249,27 @@ def test_mac_doctor_and_script_repair(tmp_path, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "wake port available: IAC Bus 1" in out and "2 FL Studio instances" in out
     assert piano.read_bytes() == (cli.bundled_bridge_dir() / "piano_roll" / piano.name).read_bytes()
+
+
+def test_mac_doctor_does_not_create_a_second_virtual_source(tmp_path, monkeypatch, capsys):
+    from unittest.mock import Mock
+
+    from fl_studio_mcp import bridge_client
+
+    monkeypatch.setenv("FLMCP_USER_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("FLMCP_MIDI_PORT", "virtual")
+    monkeypatch.setattr(cli.sys, "platform", "darwin")
+    monkeypatch.setattr(cli, "midi_output_names", lambda: ["IAC Bus 1"])
+    monkeypatch.setattr(cli, "virtual_wake_available", lambda: True)
+    monkeypatch.setattr(cli, "fl_instance_count", lambda: 1)
+    unexpected_client = Mock()
+    monkeypatch.setattr(bridge_client, "BridgeClient", unexpected_client)
+    cli.install_fl_files()
+    (cli.paths.bridge_dir() / "mcp_heartbeat.json").write_text(json.dumps({"ts": time.time() - 60}))
+    assert cli.main(["doctor"]) == 1
+    out = capsys.readouterr().out
+    assert "virtual CoreMIDI source 'fLMCP'" in out and "Run fl_ping in your AI app" in out
+    unexpected_client.assert_not_called()
 
 
 def test_loopmidi_winget_opt_in_and_error_fallback(tmp_path, monkeypatch, capsys):

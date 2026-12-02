@@ -14,6 +14,14 @@ from uuid import uuid4
 from .bridge_client import get_client
 
 
+_RESERVED_DEVICE_NAMES = {"CON", "PRN", "AUX", "NUL",
+                          *(f"{prefix}{digit}" for prefix in ("COM", "LPT") for digit in "0123456789¹²³")}
+
+
+def _is_reserved_device_name(name):
+    return name.partition(".")[0].rstrip(" ").upper() in _RESERVED_DEVICE_NAMES
+
+
 def _directory():
     root = os.environ.get("FLMCP_CHECKPOINT_DIR")
     if root:
@@ -23,7 +31,8 @@ def _directory():
 
 
 def _path(name):
-    if not re.fullmatch(r"[\w-][\w .-]{0,99}", name) or name.endswith((".", " ")) or Path(name).is_reserved():
+    if (not re.fullmatch(r"[\w-][\w .-]{0,99}", name) or name.endswith((".", " "))
+            or _is_reserved_device_name(name)):
         raise ValueError("Use a checkpoint name of 1–100 letters, digits, spaces, underscores, dots or hyphens")
     return _directory() / (name + ".json")
 
@@ -46,7 +55,7 @@ def _actions(client, actions):
             yield result
 
 
-def capture(include_plugin_params=True):
+def capture(include_plugin_params=True, channel_indices=()):
     client = get_client()
     metadata = client.call("project.metadata")
     count = metadata["mixer_tracks"] - 1  # exclude FL's hidden Current track
@@ -74,16 +83,25 @@ def capture(include_plugin_params=True):
                 fx["params"] = params
     if set(tracks) != {str(i) for i in range(count)}:
         raise ValueError("Mixer layout changed during capture")
-    return {"schema": 1, "project": metadata.get("title"), "tracks": tracks,
-            "include_plugin_params": include_plugin_params}
+    checkpoint = {"schema": 1, "project": metadata.get("title"), "tracks": tracks,
+                  "include_plugin_params": include_plugin_params}
+    if channel_indices:
+        targets = {str(c["index"]): {"name": c["name"], "target_fx_track": c.get("fx_track")}
+                   for c in client.call("channels.all")["channels"]}
+        checkpoint["channel_routes"] = {str(i): targets.get(str(i)) for i in channel_indices}
+    return checkpoint
 
 
-def save(name, include_plugin_params=True, notes=""):
+def save(name, include_plugin_params=True, notes="", *, channel_indices=()):
     path = _path(name)
     if path.exists():
         raise FileExistsError(f"Checkpoint {name!r} already exists")
     path.parent.mkdir(parents=True, exist_ok=True)
-    data = capture(include_plugin_params)
+    data = capture(include_plugin_params, channel_indices)
+    for route in data.get("channel_routes", {}).values():
+        track = route and route["target_fx_track"]
+        if type(track) is not int or not 0 <= track < len(data["tracks"]):
+            raise ValueError("Could not read all channel assignments for the mixer checkpoint")
     header = {"name": name, "created": datetime.now(timezone.utc).isoformat(),
               "track_count": len(data["tracks"]), "notes": notes}
     data.update(header)
@@ -184,23 +202,51 @@ def _changes(before, after, *, restoring=False):
                     continue
                 add(track, field+"."+right["name"], left["value"], right["value"], "plugins.setParam",
                     index=track, slot=int(slot), location="mixer", param=int(idx), value=right["value"])
+    before_channels, after_channels = before.get("channel_routes"), after.get("channel_routes")
+    if before_channels is not None and after_channels is not None:
+        for key in sorted(after_channels, key=int):
+            old, new = before_channels.get(key), after_channels[key]
+            channel = int(key)
+            old_name = old.get("name") if isinstance(old, dict) else None
+            new_name = new.get("name") if isinstance(new, dict) else None
+            if new_name is not None and (old is None or (old_name is not None and old_name != new_name)):
+                changes.append(({"channel": channel, "field": "name", "before": old_name,
+                                 "after": new_name, "error": "Channel identity mismatch"}, None))
+                continue
+            old_track = old["target_fx_track"] if isinstance(old, dict) else old
+            new_track = new["target_fx_track"] if isinstance(new, dict) else new
+            if old_track != new_track:
+                row = {"channel": channel, "field": "fx_track", "before": old_track, "after": new_track}
+                params = {"index": channel, "mixer_track": new_track}
+                if new_name is not None:
+                    params["expected_name"] = new_name
+                action = ("channels.routeToMixer", params) if old_track is not None and new_track is not None else None
+                changes.append((row, action))
     return changes
 
 
 def diff(name, other=None):
     before = _load(name)
-    after = _load(other) if other else capture(before["include_plugin_params"])
+    after = _load(other) if other else capture(before["include_plugin_params"], before.get("channel_routes", ()))
     return {"from": name, "to": other or "live", "changes": [r for r, _ in _changes(before, after)]}
 
 
 def restore(name, dry_run=False):
     saved = _load(name)
-    live = capture(saved["include_plugin_params"])
+    channel_indices = saved.get("channel_routes", ())
+
+    def read_live():
+        return capture(saved["include_plugin_params"], channel_indices)
+
+    live = read_live()
     if saved["project"] and live["project"] and saved["project"] != live["project"]:
         return {"ok": False, "error": "The current project title differs from the checkpoint"}
     plan = _changes(live, saved, restoring=True)
     response = {"name": name, "dry_run": dry_run, "changes": [r for r, _ in plan]}
-    if dry_run or not plan:
+    if dry_run:
+        mismatches = [row for row, _ in plan if row.get("error")]
+        return {**response, "ok": not mismatches, **({"remaining": mismatches} if mismatches else {})}
+    if not plan:
         return {**response, "ok": True}
     client = get_client()
     # Solo changes can alter mutes on other tracks. Re-read those after soloing.
@@ -208,7 +254,7 @@ def restore(name, dry_run=False):
     try:
         if solos:
             list(_actions(client, solos))
-            plan = _changes(capture(saved["include_plugin_params"]), saved, restoring=True)
+            plan = _changes(read_live(), saved, restoring=True)
         actions = [action for _, action in plan if action and action[0] != "mixer.solo"]
         # Remove obsolete sends before enabling new routes to avoid transient feedback.
         actions.sort(key=lambda a: 0 if a[0] == "mixer.route" and not a[1]["enabled"] else 1)
@@ -216,7 +262,7 @@ def restore(name, dry_run=False):
     except Exception as exc:
         response["error"] = str(exc)
     try:
-        remaining = [r for r, _ in _changes(capture(saved["include_plugin_params"]), saved, restoring=True)]
+        remaining = [r for r, _ in _changes(read_live(), saved, restoring=True)]
     except Exception as exc:
         return {**response, "ok": False, "verification_error": str(exc)}
     return {**response, "ok": not remaining and "error" not in response, "remaining": remaining}

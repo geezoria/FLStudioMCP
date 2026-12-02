@@ -19,13 +19,16 @@ import shutil
 import subprocess
 import sys
 import time
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from . import __version__
 from . import paths
-from .midi_wake import midi_output_names, wake_port_name
+from .midi_wake import midi_output_names, virtual_wake_available, virtual_wake_port_name, wake_port_name
+from .bridge_client import HEARTBEAT_MAX_AGE
+from .protocol import PROTOCOL
 
 SERVER_NAME = "flmcp"
 LEGACY_SERVER_NAMES = ("fl-studio-mcp",)
@@ -426,7 +429,10 @@ def cmd_install(a: argparse.Namespace) -> int:
     print("  1. Start (or restart) FL Studio. If `flmcp doctor` says the bridge is offline, close FL")
     print("     and re-run this install, or set it by hand: Options > MIDI Settings > Input: select")
     print(f"     '{a.port}' (or any MIDI input), Controller type = 'fLMCP Bridge', Enable.")
-    print("  2. On macOS enable an IAC bus in Audio MIDI Setup and select it as the bridge input.")
+    mac_port = (wake_port_name(midi_output_names()) or virtual_wake_port_name()
+                if sys.platform == "darwin" else DEFAULT_MIDI_PORT)
+    print(f"  2. On macOS start your AI app/server and enable the '{mac_port}' MIDI input in FL.")
+    print("     For a persistent MIDI port, you can optionally use an IAC bus.")
     print("     Run Tools > Scripts > ComposeWithLLM once in the piano roll for Cmd+Opt+Y.")
     print("  3. Restart your AI app and ask it: \"ping FL Studio\".  Diagnose with `flmcp doctor`.")
     return 0
@@ -434,6 +440,8 @@ def cmd_install(a: argparse.Namespace) -> int:
 
 def cmd_doctor(a: argparse.Namespace) -> int:
     problems = 0
+    virtual_source = False
+    running = None
     print(f"fLMCP {__version__} doctor  (Python {sys.version.split()[0]}, {sys.platform})\n")
 
     if a.fix:
@@ -478,10 +486,16 @@ def cmd_doctor(a: argparse.Namespace) -> int:
         wake = wake_port_name(outs)
         if wake:
             _ok(f"wake port available: {wake}")
+        elif sys.platform == "darwin" and virtual_wake_available():
+            virtual_source = True
+            name = virtual_wake_port_name()
+            _ok(f"zero-config virtual CoreMIDI source '{name}' is available")
+            _info(f"With the server running, select '{name}' in FL MIDI Input "
+                  "Settings and enable fLMCP Bridge. An IAC Driver bus is optional for a persistent port.")
         elif sys.platform == "darwin":
             problems += 1
-            _warn("No matching CoreMIDI destination. In Audio MIDI Setup > MIDI Studio > "
-                  "IAC Driver, enable Device is online and add a bus named fLMCP.")
+            _warn("CoreMIDI virtual source support could not be loaded. Check macOS MIDI Studio "
+                  "in Audio MIDI Setup.")
         else:
             problems += 1
             _warn("no loopMIDI/fLMCP MIDI port - the server cannot wake the bridge. FL 2026 "
@@ -519,6 +533,20 @@ def cmd_doctor(a: argparse.Namespace) -> int:
     elif not hb.get("ts"):
         problems += 1
         _warn("bridge stopped cleanly (FL closed or script disabled)")
+    elif virtual_source:
+        _info("Run fl_ping in your AI app to verify MIDI delivery from the server's virtual source.")
+        wakes = hb.get("midi_wakes")
+        if (running and hb.get("protocol") == PROTOCOL and type(wakes) is int and wakes > 0
+                and -HEARTBEAT_MAX_AGE <= age <= HEARTBEAT_MAX_AGE):
+            _ok("The running bridge reported MIDI wakes in a fresh heartbeat.")
+        else:
+            problems += 1
+            _warn("Virtual CoreMIDI delivery is unverified. Open FL Studio and run fl_ping from your AI app.")
+            if age > HEARTBEAT_MAX_AGE:
+                _info(f"The last bridge heartbeat is {age:.0f}s old. A wake-only bridge refreshes it on MIDI input.")
+        if hb.get("bridge_version") and hb["bridge_version"] != __version__:
+            problems += 1
+            _warn(f"FL last reported bridge {hb['bridge_version']}. Run flmcp install and reload the script.")
     else:
         # FL 2026 may never call OnIdle for this script, so the heartbeat only
         # refreshes when a MIDI wake arrives. A stale heartbeat is therefore not
@@ -526,10 +554,10 @@ def cmd_doctor(a: argparse.Namespace) -> int:
         from .bridge_client import BridgeClient
 
         try:
-            client = BridgeClient(timeout=5)
-            t0 = time.perf_counter()
-            info = client.ping()
-            rtt = (time.perf_counter() - t0) * 1000
+            with closing(BridgeClient(timeout=5)) as client:
+                t0 = time.perf_counter()
+                info = client.ping()
+                rtt = (time.perf_counter() - t0) * 1000
         except Exception as e:  # noqa: BLE001
             problems += 1
             _warn(f"ping failed: {e}")

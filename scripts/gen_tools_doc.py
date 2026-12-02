@@ -75,6 +75,9 @@ async def _render() -> str:
             out.append(f"| `{t.name}` | {_signature(t.input_schema)} | {_kind(t.annotations)} "
                        f"| {_summary(t.description)} |")
         out.append("")
+        if "mixer_bulk" in names:
+            selector = tools["mixer_bulk"].input_schema["properties"]["name_pattern"]
+            out += [f"**`mixer_bulk.name_pattern`** — {selector['description']}", ""]
 
     out += ["## Resources", "", "| URI | Description |", "| --- | --- |"]
     for r in resources:

@@ -25,7 +25,7 @@ def default_toolsets(monkeypatch):
 def test_build_app():
     app = build_app()
     tools = run(app.list_tools)
-    assert len(tools) == 188
+    assert len(tools) == 197
     names = {t.name for t in tools}
     from fl_studio_mcp.tools._toolsets import UNSUPPORTED
     assert names.isdisjoint(UNSUPPORTED)
@@ -40,8 +40,9 @@ def test_build_app():
         "mixer_set_volume", "mixer_set_eq_band", "mixer_route",
         "plugin_find_param", "plugin_list_mixer_track",
         "piano_roll_add_notes", "piano_roll_add_arpeggio", "piano_roll_humanize",
-        "piano_roll_clear", "piano_roll_read",
-        "playlist_add_marker",
+        "piano_roll_clear", "piano_roll_read", "piano_roll_import_midi", "piano_roll_export_midi",
+        "piano_roll_set_timeline_selection", "channel_reroll_loop_starter",
+        "playlist_add_marker", "playlist_select_tool",
         "arrangement_set_selection", "arrangement_clear_selection",
         "automation_record_tempo", "automation_record_plugin_param",
         "project_save", "project_undo", "project_render",
@@ -64,7 +65,9 @@ def test_piano_roll_tools_accept_channel_and_pattern():
     app = build_app()
     tools = {t.name: t for t in run(app.list_tools)}
     for name in ("piano_roll_add_notes", "piano_roll_clear", "piano_roll_quantize",
-                 "audio_melody_to_piano_roll", "gen_emit_dnb_groove", "song_to_dnb_flip"):
+                 "audio_melody_to_piano_roll", "gen_emit_dnb_groove", "song_to_dnb_flip",
+                 "voice_to_piano_roll", "voice_notes_to_piano_roll", "gen_emit_drum_pattern_notes",
+                 "piano_roll_import_midi", "piano_roll_export_midi", "piano_roll_set_timeline_selection"):
         props = tools[name].input_schema.get("properties", {})
         assert "channel" in props, f"{name} missing channel param"
         assert "pattern" in props, f"{name} missing pattern param"
@@ -79,7 +82,7 @@ def test_mcp_discovery_and_pure_tool():
             assert client.server_info.website_url == "https://github.com/geezoria/FLStudioMCP"
 
             tools = {tool.name: tool for tool in (await client.list_tools()).tools}
-            assert len(tools) == 188
+            assert len(tools) == 197
             for tool in tools.values():
                 assert tool.title and tool.title.strip()
                 assert tool.description and tool.description.strip()
@@ -90,11 +93,13 @@ def test_mcp_discovery_and_pure_tool():
                 assert tool.annotations.idempotent_hint is not None
 
             assert tools["fl_ping"].annotations.read_only_hint is True
+            assert tools["mixer_list_intents"].annotations.read_only_hint is True
             assert tools["mixer_set_volume"].annotations.idempotent_hint is True
             assert tools["mixer_set_volume"].annotations.read_only_hint is False
             for name in ("transport_play", "mixer_mute", "plugin_show_editor"):
                 assert tools[name].annotations.idempotent_hint is False
-            for name in ("fl_call_raw", "project_save_as", "piano_roll_clear", "channel_set_step_sequence"):
+            for name in ("fl_call_raw", "project_save_as", "piano_roll_clear", "channel_set_step_sequence",
+                         "mixer_apply_intent", "mixer_bulk", "mixer_organize"):
                 assert tools[name].annotations.destructive_hint is True
 
             resources = (await client.list_resources()).resources
@@ -152,18 +157,19 @@ def test_mcp_prompts_list_and_render():
     [
         ("lean", "", 52, {"gen_emit_bassline", "piano_roll_read", "mixer_set_volume"},
          {"fl_call_raw", "voice_to_piano_roll", "mixer_set_eq_band", "project_save"}),
-        ("mix", "", 54, {"audio_compare_reference", "project_render", "mix_checkpoint_restore",
-                         "mixer_gain_stage", "mixer_apply_chain", "plugin_set_param_value"},
+        ("mix", "", 58, {"audio_compare_reference", "project_render", "mix_checkpoint_restore",
+                         "mixer_gain_stage", "mixer_apply_chain", "plugin_set_param_value",
+                         "mixer_apply_intent", "mixer_list_intents", "mixer_bulk", "mixer_organize"},
          {"channel_all", "gen_emit_bassline", "project_new"}),
         ("unsupported", "", 11, {"project_new", "plugin_set_preset"}, {"project_render"}),
-        ("all,unsupported", "", 197, {"project_new", "project_render"}, set()),
+        ("all,unsupported", "", 206, {"project_new", "project_render"}, set()),
         ("core", "", 29, {"transport_tap_tempo", "project_undo", "project_save"},
          {"project_render", "channel_all"}),
-        (" patterns, MIXER ", "", 50, {"pattern_list", "mixer_get_eq"},
+        (" patterns, MIXER ", "", 54, {"pattern_list", "mixer_get_eq", "mixer_organize"},
          {"fl_bridge_info", "channel_all", "transport_play"}),
         ("core, patterns", "project_save, pattern_list", 43, {"pattern_create", "transport_play"},
          {"project_save", "pattern_list"}),
-        ("all", "fl_ping, gen_chord_notes", 186, {"channel_all"}, {"fl_ping", "gen_chord_notes"}),
+        ("all", "fl_ping, gen_chord_notes", 195, {"channel_all"}, {"fl_ping", "gen_chord_notes"}),
     ],
 )
 def test_toolset_selection(monkeypatch, selection, disabled, count, present, absent):
@@ -338,7 +344,7 @@ def test_tool_schema_and_description_quality(monkeypatch):
     async def exercise():
         async with Client(build_app()) as client:
             tools = (await client.list_tools()).tools
-            assert len(tools) == 197
+            assert len(tools) == 206
             for tool in tools:
                 doc = tool.description or ""
                 assert len(doc) >= 120, f"{tool.name} description too short ({len(doc)} chars)"
@@ -358,3 +364,277 @@ def test_tool_schema_and_description_quality(monkeypatch):
                     )
 
     run(exercise)
+
+
+class MixerLayoutClient:
+    def __init__(self, names=()):
+        self.tracks = [{"index": 0, "name": "Master", "color": "#636C71", "sends": None}]
+        self.tracks += [{"index": i, "name": name or f"Insert {i}", "color": "#636C71", "sends": [0],
+                         "master_send_level": .8} for i, name in enumerate(names, 1)]
+        self.channels = []
+        self.batches = []
+        self.events = []
+        self.reject_bus_source = None
+
+    def call(self, action, **p):
+        from copy import deepcopy
+
+        self.events.append((action, p))
+        if action == "mixer.allTracks":
+            return {"tracks": deepcopy(self.tracks), "routing_known": True,
+                    "named_colors": {"orange": "#FFA500", "purple": "#800080", "cyan": "#00FFFF",
+                                     "blue": "#0000FF", "yellow": "#FFFF00"}}
+        if action == "channels.all":
+            return {"channels": deepcopy(self.channels)}
+        if action == "mixer.colorValue":
+            assert p["color"].casefold() == "purple"
+            return {"color": "#800080"}
+        return {}
+
+    def call_batch(self, edits):
+        self.batches.append(edits)
+        results = []
+        for action, p in edits:
+            if action == "mixer.route":
+                sends = set(self.tracks[p["src_track"]]["sends"])
+                if p["enabled"]:
+                    if p["dst_track"] and p["src_track"] == self.reject_bus_source:
+                        results.append({"ok": False, "error": "Rejected test route"})
+                        continue
+                    sends.add(p["dst_track"])
+                else:
+                    sends.discard(p["dst_track"])
+                self.tracks[p["src_track"]]["sends"] = sorted(sends)
+            elif action == "channels.routeToMixer":
+                next(c for c in self.channels if c["index"] == p["index"])["fx_track"] = p["mixer_track"]
+            else:
+                field, arg = {"mixer.setColor": ("color", "color"), "mixer.setName": ("name", "name"),
+                              "mixer.mute": ("is_muted", "muted"), "mixer.solo": ("is_solo", "solo")}[action]
+                self.tracks[p["track"]][field] = p[arg]
+            results.append({"ok": True, "result": {}})
+        return results
+
+
+def _mixer_tool(monkeypatch, name, client):
+    from fl_studio_mcp.tools import mixer
+    from test_fl_windows import Registrar
+
+    registrar = Registrar()
+    mixer.register(registrar)
+    monkeypatch.setattr(mixer, "get_client", lambda: client)
+    monkeypatch.setattr(mixer.mix_session, "save", lambda name, **_: client.events.append(("save", name)))
+    return registrar.tools[name]
+
+
+def test_bulk_intersects_selectors_validates_all_and_chunks_in_order(monkeypatch):
+    client = MixerLayoutClient([f"Kick {i}" for i in range(1, 70)] + ["Vox"])
+    fn = _mixer_tool(monkeypatch, "mixer_bulk", client)
+    preview = fn("color", tracks=[70, 5, 1], name_pattern="^KiCK", color="Purple", dry_run=True)
+    assert preview["ok"] and [t["index"] for t in preview["matched"]] == [1, 5]
+    assert client.batches == [] and preview["plan"][0]["params"]["color"] == "#800080"
+    with pytest.raises(ValueError, match="out of range"):
+        fn("mute", tracks=[1, 71])
+    with pytest.raises(ValueError, match="distinct non-Master"):
+        fn("route", tracks=[1, 2], dst_track=1)
+    with pytest.raises(ValueError, match="Supply tracks or name_pattern"):
+        fn("mute")
+    assert client.batches == []
+    done = fn("mute", name_pattern="kick")
+    assert done["ok"] and [len(b) for b in client.batches] == [32, 32, 5]
+    assert [r["params"]["track"] for r in done["results"]] == list(range(1, 70))
+
+
+def test_bulk_resets_only_soloed_and_unmutes_only_muted_active_inserts(monkeypatch):
+    client = MixerLayoutClient(["Kick", "", "", "Vocals"])
+    for t in client.tracks:
+        t["is_muted"] = True
+    client.tracks[0]["is_solo"] = True
+    client.tracks[2]["is_solo"] = True
+    client.tracks[4]["is_muted"] = False
+    client.channels = [{"index": 0, "fx_track": 2}]
+    fn = _mixer_tool(monkeypatch, "mixer_bulk", client)
+    reset = fn("reset_solos")
+    assert reset["ok"] and [t["index"] for t in reset["matched"]] == [2]
+    unmute = fn("unmute_all")
+    assert unmute["ok"] and [t["index"] for t in unmute["matched"]] == [1, 2]
+    assert client.tracks[0]["is_muted"] and client.tracks[3]["is_muted"]
+
+
+def test_group_solo_keeps_matches_and_their_routes_audible(monkeypatch):
+    client = MixerLayoutClient(["Kick", "Hat", "Drums Bus", "Vocal"])
+    client.tracks[2]["sends"] = [3]
+    fn = _mixer_tool(monkeypatch, "mixer_bulk", client)
+    done = fn("solo", name_pattern="^(kick|hat)$")
+    assert done["ok"]
+    assert client.batches[0] == [("mixer.solo", {"track": 1, "solo": True})]
+    assert [p["track"] for _, p in client.batches[1]] == [0, 2, 3]
+
+
+@pytest.mark.parametrize("pattern", ["(a+)+$", r"(a)\1", "a(?=b)", "a" * 201, "(a|aa)" * 16,
+                                    ".*a.*b", "(kick.*|snare).*"])
+def test_bulk_rejects_unsafe_selectors_before_any_bridge_call(monkeypatch, pattern):
+    client = MixerLayoutClient(["Kick"])
+    fn = _mixer_tool(monkeypatch, "mixer_bulk", client)
+    with pytest.raises(ValueError, match="name_pattern"):
+        fn("mute", name_pattern=pattern)
+    assert not client.events and not client.batches
+
+
+def test_bulk_accepts_one_variable_quantifier_in_each_alternative(monkeypatch):
+    client = MixerLayoutClient(["Kick 1", "SNARE 2", "Hat", "x" * 256 + "kick"])
+    fn = _mixer_tool(monkeypatch, "mixer_bulk", client)
+    result = fn("mute", name_pattern="kick.*|snare.*", dry_run=True)
+    assert [row["name"] for row in result["matched"]] == ["Kick 1", "SNARE 2"]
+
+
+@pytest.mark.parametrize("pattern", ["(ab){2}", "(?:ab){2}", "((ab)){2}"])
+def test_bulk_accepts_capturing_and_non_capturing_fixed_group_quantifiers(monkeypatch, pattern):
+    client = MixerLayoutClient(["ABAB Bus", "AB Bus", "Kick"])
+    fn = _mixer_tool(monkeypatch, "mixer_bulk", client)
+    result = fn("mute", name_pattern=pattern, dry_run=True)
+    assert [row["name"] for row in result["matched"]] == ["ABAB Bus"]
+
+
+def test_bulk_linear_matcher_matches_python_regex_and_stays_fast():
+    import re
+    import time
+
+    from fl_studio_mcp.tools.mixer import _bulk_match, _compile_bulk_pattern
+
+    patterns = [
+        r".*Bus$", r"^.*Bus$", r"a.*b", r"a.+b", r"a+b", r"a*b", r"a?b", r"a{2,4}b",
+        r"a[a-z]+b$", r"\bvo[a-z]+\b", r"kick.*|snare.*|hat.*", r"(ab)+c", r"a(ab){1,3}c",
+        r"x(ab){2,}a", r"(aba)+c", r"(aba){0,2}c", r"(ab){2}", r"(?-i:Bus)$",
+        r"(?s).*bus", r"(?m).+^bus", r"(?s:.*bus)", r"a(?-i:b)+c", r"\b(ab)+\b",
+        r"^(?:kick|vox)\d+$", r"foo(?:bar)?baz", r"a{0,3}b", r"^$", r"a*",
+    ]
+    samples = [
+        "", "a", "b", "ab", "abab", "Bus", "bus", "Sub Bus", "a\nbus", "xababa",
+        "kick 1", "vox12", "vocal", "ababc", "aababc", "ababac", "foobaz",
+        "foobarbaz", "a" * 30 + " " + "b", "a" * 30 + "b", "abBc", "abbc",
+    ]
+    for pat in patterns:
+        matcher = _compile_bulk_pattern(pat)
+        rx = re.compile(pat, re.IGNORECASE)
+        for sample in samples:
+            assert bool(matcher.search(sample)) == bool(rx.search(sample)), (pat, sample)
+
+    # Worst-case 125 x 254-char nonmatching tracks must stay linear-time (no O(n^2) stall).
+    tracks = {i: {"index": i, "name": "a" * 254} for i in range(1, 126)}
+    gap_tracks = {i: {"index": i, "name": "x " + "ab" * 60 + "c" * 60} for i in range(1, 126)}
+    for pat, target in [(r".*Bus$", tracks), (r"a+b", tracks), (r"a.*b", tracks), (r"x(ab)+c", gap_tracks)]:
+        matcher = _compile_bulk_pattern(pat)
+        t0 = time.perf_counter()
+        assert _bulk_match(target, None, pat, matcher) == []
+        elapsed_ms = (time.perf_counter() - t0) * 1000
+        assert elapsed_ms < 50, f"{pat} took {elapsed_ms:.2f} ms"
+
+
+def test_bulk_regex_preflight_bypasses_the_fl_state_lock(monkeypatch):
+    from threading import Event
+
+    from anyio import fail_after, to_thread
+
+    from fl_studio_mcp.tools import mixer
+
+    running, release = Event(), Event()
+
+    class ClientStub:
+        def call(self, action, **_):
+            assert action == "mixer.count"
+            running.set()
+            release.wait(5)
+            return {"count": 3}
+
+    monkeypatch.setattr(mixer, "get_client", ClientStub)
+
+    async def exercise():
+        async with Client(build_app()) as mcp, create_task_group() as tasks:
+            tasks.start_soon(mcp.call_tool, "mixer_count", {})
+            try:
+                assert await to_thread.run_sync(running.wait, 2)
+                with fail_after(2):
+                    outcome = await mcp.call_tool("mixer_bulk", {"action": "mute", "name_pattern": "(a+)+$"})
+                assert outcome.is_error and "unsafe repetition" in outcome.content[0].text
+            finally:
+                release.set()
+
+    run(exercise)
+
+
+@pytest.mark.parametrize("reject", [None, 2])
+def test_organize_previews_then_checkpoints_safe_allocations_and_routes(monkeypatch, reject):
+    client = MixerLayoutClient(["", "", "Send", "", "", "Named Synth", "", "Perc Loops"])
+    client.tracks[3]["sends"] = [0, 7]  # 7 receives a send and cannot be allocated.
+    client.tracks[4]["customized"] = True
+    client.tracks[8]["master_send_level"] = .57  # Preserve an explicitly trimmed Master send.
+    client.channels = [{"index": 0, "name": "808 Kick", "type": 0, "fx_track": 1},
+                       {"index": 1, "name": "Snare", "type": 0, "fx_track": 2},
+                       {"index": 2, "name": "Lead Vox", "type": 2, "fx_track": 0},
+                       {"index": 3, "name": "Cutoff automation", "type": 5, "fx_track": 0}]
+    client.reject_bus_source = reject
+    fn = _mixer_tool(monkeypatch, "mixer_organize", client)
+    preview = fn(create_buses=True)
+    assert preview["ok"] and client.batches == []
+    assert preview["channel_assignments"] == [{"channel": 2, "previous_fx_track": 0, "track": 5}]
+    assert preview["buses"] == []  # Customized, occupied and pre-routed inserts are unavailable.
+    client.tracks.append({"index": 9, "name": "Insert 9", "color": "#636C71", "sends": [0],
+                          "master_send_level": .8})
+    preview = fn(create_buses=True)
+    assert preview["buses"] == [{"track": 9, "name": "Drums Bus", "role": "drums", "sources": [1, 2]}]
+    done = fn(create_buses=True, dry_run=False)
+    assert done["ok"] is (reject is None)
+    assert done["checkpoint"].startswith("pre-organize-")
+    assert [action for action, _ in client.events].index("save") < [action for action, _ in client.events].index("project.saveUndo")
+    assert client.channels[2]["fx_track"] == 5 and client.channels[3]["fx_track"] == 0
+    assert client.tracks[1]["color"] == "#FFA500" and client.tracks[5]["color"] == "#00FFFF"
+    assert client.tracks[1]["sends"] == [9]
+    assert client.tracks[2]["sends"] == ([9] if reject is None else [0])
+    assert client.tracks[7]["name"] == "Insert 7" and client.tracks[8]["sends"] == [0]
+
+
+def test_organize_checkpoint_restores_tracks_and_channel_assignments(tmp_path, monkeypatch):
+    from copy import deepcopy
+
+    from fl_studio_mcp import mix_session
+    from fl_studio_mcp.tools import mixer
+    from test_fl_windows import Registrar
+
+    class CheckpointMixer(MixerLayoutClient):
+        def call(self, action, **kwargs):
+            if action == "project.metadata":
+                return {"mixer_tracks": len(self.tracks) + 1, "title": "Scratch"}
+            return super().call(action, **kwargs)
+
+        def call_batch(self, edits):
+            if edits[0][0] == "mixer.checkpointTrack":
+                return [{"ok": True, "result": {**deepcopy(self.tracks[p["track"]]),
+                         "slots": {}, "routes": {"0": .8} if p["track"] else None, "eq": {}}}
+                        for _, p in edits]
+            return super().call_batch(edits)
+
+    client = CheckpointMixer(["", ""])
+    client.channels = [{"index": 0, "name": "Kick", "type": 0, "fx_track": 0},
+                       {"index": 1, "name": "Snare", "type": 0, "fx_track": 2}]
+    before_tracks, before_channels = deepcopy(client.tracks), deepcopy(client.channels)
+    for module in (mixer, mix_session):
+        monkeypatch.setattr(module, "get_client", lambda: client)
+    monkeypatch.setenv("FLMCP_CHECKPOINT_DIR", str(tmp_path))
+    registrar = Registrar()
+    mixer.register(registrar)
+    legacy = mix_session.save("Legacy")
+    applied = registrar.tools["mixer_organize"](dry_run=False)
+    assert applied["ok"] and client.channels[0]["fx_track"] == 1
+    assert client.tracks[1]["name"] == "Kick" and client.tracks[1]["color"] == "#FFA500"
+    saved = mix_session._load(applied["checkpoint"])
+    assert saved["channel_routes"] == {"0": {"name": "Kick", "target_fx_track": 0}}
+    preview = mix_session.restore(applied["checkpoint"], dry_run=True)
+    assert {"channel": 0, "field": "fx_track", "before": 1, "after": 0} in preview["changes"]
+    assert any(change["track"] == 1 and change["field"] == "name"
+               for change in preview["changes"] if "track" in change)
+    restored = mix_session.restore(applied["checkpoint"])
+    assert restored["ok"] and restored["remaining"] == []
+    assert client.tracks == before_tracks and client.channels == before_channels
+    client.channels[0]["fx_track"] = 1
+    assert mix_session.restore(legacy["name"])["ok"]
+    assert client.channels[0]["fx_track"] == 1  # The old checkpoint had no channel data.

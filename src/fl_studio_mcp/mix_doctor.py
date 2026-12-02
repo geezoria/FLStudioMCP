@@ -8,11 +8,43 @@ Pure functions over plain dicts, so they are tested without FL. The bridge's
 from __future__ import annotations
 
 import math
+import re
 from typing import Any
 
 CLIP = 1.0  # linear peak of 0 dBFS
 HEADROOM_DB = -1.0  # master peaks above this leave too little room for mastering
 SEVERITY_ORDER = {"high": 0, "medium": 1, "low": 2}
+ROLE_COLORS = {"drums": "orange", "bass": "purple", "vocals": "cyan", "synth": "blue", "fx": "yellow"}
+_ROLE_WORDS = {
+    "bass": {"bass", "sub", "808"},
+    "vocals": {"vocal", "vocals", "vox", "voice", "acapella"},
+    "drums": {"drum", "drums", "kick", "snare", "clap", "hat", "hats", "hihat", "hihats",
+              "cymbal", "cymbals", "ride", "crash", "tom", "toms", "perc", "percussion", "rim"},
+    "fx": {"fx", "riser", "risers", "sweep", "impact", "foley"},
+    "synth": {"synth", "synths", "lead", "keys", "pad", "pads", "arp", "piano"},
+}
+_CLEANUP_WORDS = {"vocal", "vocals", "vox", "hat", "hats", "hihat", "hihats", "cymbal", "cymbals",
+                  "pad", "pads", "lead", "arp", "guitar", "guitars"}
+_LIMITING = ("limiter", "clipper", "maximus", "pro-l", "ozone")
+_TIME_FX = ("reeverb", "reverb", "delay")
+_DYNAMICS = ("compressor", "limiter", "clipper", "overdrive", "dist", "saturation", "blood", "waveshaper", "pro-c", "pro-l")
+_PROCESSING = _DYNAMICS + _TIME_FX + ("eq", "chorus", "flanger", "phaser", "pro-q")
+_METER = ("meter", "analyzer", "analyser", "wave candy", "oscilloscope", "spectroscope")
+
+
+def _words(name):
+    return set(re.findall(r"[a-z]+|\d+", re.sub(r"(?<=[a-z])(?=[A-Z][a-z])", " ", name or "").casefold()))
+
+
+def track_role(name):
+    words = _words(name)
+    if {"bass", "drum"} <= words or (words & _ROLE_WORDS["drums"] and not words & {"bass", "sub"}):
+        return "drums"
+    return next((role for role, markers in _ROLE_WORDS.items() if words & markers), None)
+
+
+def is_bus_name(name):
+    return bool(_words(name) & {"bus", "buss", "group", "return", "send", "stem"})
 
 
 def to_db(level: float | None) -> float | None:
@@ -37,6 +69,84 @@ def _label(t: dict) -> str:
     base = f"Insert {t['index']}"
     name = t.get("name")
     return f"{base} ({name})" if name and name != base else base
+
+
+def _eq_findings(inserts):
+    regions = {"sub": [], "low mids": []}
+    for t in inserts:
+        bands = t.get("eq") or []
+        for region, lo, hi in (("sub", 0, 120), ("low mids", 180, 450)):
+            boost = next((b for b in bands if lo <= (b.get("freq_hz") or 0) <= hi and (b.get("freq_hz") or 0) > 0
+                          and (b.get("gain_db") or 0) >= 2), None)
+            if boost:
+                regions[region].append((t, boost))
+        low = next((b.get("gain_db") for b in bands if b.get("band") == 0), None)
+        name = t.get("name")
+        words = _words(name)
+        if (low is not None and low >= -0.5 and words & _CLEANUP_WORDS
+                and not words & {"kick", "bass", "808", "sub"} and not is_bus_name(name)
+                and not any(_is_eq(slot.get("name")) for slot in t.get("slots", []))):
+            yield _finding("low", f"Low-end cleanup on {_label(t)}",
+                           f"Its low shelf is at {low:+g} dB and no EQ plugin is loaded.",
+                           "Preview a high-pass or low-shelf cut and listen for unwanted rumble.",
+                           t["index"], "mixer_apply_intent", {"track": t["index"], "intent": "high_pass"})
+    for region, boosts in regions.items():
+        if len(boosts) < 2:
+            continue
+        evidence = ", ".join(f"{_label(t)} at {b['freq_hz']:g} Hz ({b['gain_db']:+g} dB)" for t, b in boosts)
+        track, band = boosts[1]
+        tool, args = ("mixer_apply_intent", {"track": track["index"], "intent": "de_mud",
+                                           "freq_hz": band["freq_hz"]}) if region == "low mids" else (
+            "mixer_set_eq_band", {"track": track["index"], "band": band["band"], "gain_db": -1})
+        yield _finding("medium", f"Overlapping EQ boosts in the {region}", evidence,
+                       "Audition a small cut on one of the boosted tracks to reduce masking.",
+                       track["index"], tool, args)
+
+
+def _is_eq(name):
+    name = str(name or "").casefold()
+    return bool(re.search(r"\beq(?:\d|\b)|equaliz|equalis|pro[ -]?q|kirchhoff", name))
+
+
+def _chain_order_finding(t):
+    if t.get("slots_enabled") is False:
+        return None
+    names = [(s["slot"], s.get("name") or "") for s in t.get("slots", [])
+             if s.get("enabled") is True and not any(word in (s.get("name") or "").casefold() for word in _METER)]
+    master = t["index"] == 0
+    first, later = (_LIMITING, _PROCESSING) if master else (_TIME_FX, _DYNAMICS)
+    ordered = sorted(names, reverse=master)
+    prior = None
+    if master:
+        prior = next(((slot, name) for slot, name in ordered
+                      if any(word in name.casefold() for word in first)), None)
+        if prior is None:
+            return None
+        ordered = [(slot, name) for slot, name in reversed(ordered) if slot > prior[0]]
+    for slot, name in ordered:
+        key = name.casefold()
+        if prior and any(word in key for word in later):
+            first_slot, first_name = prior
+            problem = "Processing after the Master limiter" if master else f"Time effects before dynamics on {_label(t)}"
+            fix = ("Move the limiting stage after the processing effects so the final peak ceiling holds."
+                   if master else "Audition dynamics before the time effect to preserve its tail.")
+            return _finding("medium" if master else "low", problem,
+                            f"Slot {first_slot} ({first_name}) is before slot {slot} ({name}).", fix, t["index"])
+        if prior is None and any(word in key for word in first):
+            prior = (slot, name)
+    return None
+
+
+def _bus_findings(inserts, tracks):
+    destinations = {dst for t in tracks.values() for dst in t.get("sends") or [] if dst != 0}
+    for role in ("drums", "vocals"):
+        members = [t for t in inserts if track_role(t.get("name")) == role
+                   and not is_bus_name(t.get("name")) and t["index"] not in destinations]
+        if len(members) >= 3 and all(t.get("sends") == [0] for t in members):
+            yield _finding("low", f"Ungrouped {role} bus opportunity",
+                           ", ".join(_label(t) for t in members) + " all feed Master directly.",
+                           "Preview grouping these tracks under a common bus for shared processing.",
+                           tool="mixer_organize", args={"create_buses": True, "dry_run": True})
 
 
 def diagnose(snapshot: dict[str, Any], held: dict[int, float] | None = None) -> dict[str, Any]:
@@ -130,7 +240,18 @@ def diagnose(snapshot: dict[str, Any], held: dict[int, float] | None = None) -> 
         findings.append(_finding(
             "low", "Channels play straight into Master",
             f"{len(direct)} channel(s) have no insert of their own: {names}.",
-            "Give each its own free insert with channel_route_to_mixer, so it can be leveled and processed."))
+            "Preview giving each channel a free insert so it can be leveled and processed.",
+            tool="mixer_organize", args={"route_master_channels": True, "dry_run": True}))
+
+    inserts = [t for i, t in sorted(tracks.items()) if i and not t.get("is_muted")
+               and (fed.get(i) or peaks.get(i) or t.get("slots") or any(b.get("gain_db") for b in (t.get("eq") or []))
+                    or t.get("name") not in (None, "", f"Insert {i}"))]
+    findings.extend(_eq_findings(inserts))
+    for t in ([master] if master else []) + inserts:
+        order = _chain_order_finding(t)
+        if order:
+            findings.append(order)
+    findings.extend(_bus_findings(inserts, tracks))
 
     findings.sort(key=lambda f: SEVERITY_ORDER[f["severity"]])
     levels = [{"track": i, "name": tracks[i].get("name") if i in tracks else None,

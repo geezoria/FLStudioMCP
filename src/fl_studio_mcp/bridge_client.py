@@ -7,7 +7,6 @@ import json
 import logging
 import math
 import os
-import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -18,7 +17,8 @@ from tempfile import NamedTemporaryFile
 from typing import Any
 
 from . import paths
-from .midi_wake import find_wake_sender
+from .file_bridge import guard_piano_roll_actions
+from .midi_wake import CoreMidiVirtualSource, find_wake_sender
 from .protocol import (
     COMMAND_NAME,
     HEARTBEAT_NAME,
@@ -82,7 +82,7 @@ def _process_lock(path: Path, deadline: float) -> Iterator[None]:
     # holder exits. Windows permits byte-range locking past end of file.
     with path.open("a+b") as lock_file:
         fd = lock_file.fileno()
-        if sys.platform == "win32":
+        if os.name == "nt":
             import msvcrt
 
             def acquire() -> None:
@@ -142,10 +142,23 @@ class BridgeClient:
     def _wake_sender(self) -> Callable[[], bool] | None:
         return find_wake_sender()
 
+    def prepare_wake(self) -> None:
+        """Publish the virtual MIDI source before FL receives any tool calls."""
+        self._wake_sender
+
     def close(self) -> None:
-        """Reset MIDI output discovery. The file transport has no connection to close."""
+        """Release any virtual source and reset MIDI discovery."""
         with _request_lock:
-            self.__dict__.pop("_wake_sender", None)
+            sender = self.__dict__.pop("_wake_sender", None)
+            if isinstance(sender, CoreMidiVirtualSource):
+                sender.close()
+
+    def reconnect(self) -> None:
+        """Rediscover external ports without dropping FL's virtual MIDI input."""
+        with _request_lock:
+            if not isinstance(self.__dict__.get("_wake_sender"), CoreMidiVirtualSource):
+                self.__dict__.pop("_wake_sender", None)
+            # Keep the request high-water mark. Health is read fresh on the next ping.
 
     def _fresh_heartbeat(self) -> dict[str, Any]:
         heartbeat = _read_object(self.heartbeat_file)
@@ -348,14 +361,16 @@ class BridgeClient:
             _request_lock.release()
 
     def call(self, action: str, **params: Any) -> Any:
-        return self._exchange(action, {"action": action, "params": params}).get("result")
+        with guard_piano_roll_actions(((action, params),)):
+            return self._exchange(action, {"action": action, "params": params}).get("result")
 
     def call_batch(self, actions: list[tuple[str, dict]]) -> list[dict[str, Any]]:
         """Run up to 32 actions in order, returning one success/error record per action."""
         if len(actions) > MAX_BATCH_ACTIONS:
             raise RPCError("batch", f"expected at most {MAX_BATCH_ACTIONS} actions")
         payload = {"batch": [{"action": action, "params": params} for action, params in actions]}
-        return self._exchange("batch", payload)["results"]
+        with guard_piano_roll_actions(actions):
+            return self._exchange("batch", payload)["results"]
 
     def ping(self) -> dict:
         return self.call("meta.ping")

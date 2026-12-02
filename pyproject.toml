@@ -1,6 +1,6 @@
 [project]
 name = "flmcp-studio"
-version = "0.6.1"
+version = "0.7.0"
 description = "Control FL Studio from MCP clients: compose piano-roll parts, mix with checkpoints, render saved projects, and analyze loudness, stereo image and tonal balance."
 requires-python = ">=3.10"
 readme = "README.md"

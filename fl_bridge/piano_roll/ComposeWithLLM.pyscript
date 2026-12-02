@@ -8,6 +8,7 @@ and exports the current piano-roll state to fLMCP_state.json.
 Supported actions:
   - clear                     delete all notes
   - add_notes                 add notes  (time / duration in QUARTER NOTES)
+  - import_notes              add or replace notes with rollback on failure
   - add_chord                 add a chord
   - edit_notes                update matching notes in place
   - delete_notes              delete notes by (midi, time) match
@@ -15,6 +16,7 @@ Supported actions:
   - transpose                 shift all notes by N semitones
   - humanize                  jitter timing + velocity
   - duplicate                 copy a time-range to another location
+  - set_timeline_selection    set the selection in project bars
   - export_only               no-op, just refresh state file
 """
 
@@ -35,11 +37,17 @@ REQUEST = os.path.join(_script_dir(), "fLMCP_request.json")
 STATE = os.path.join(_script_dir(), "fLMCP_state.json")
 
 
-def _quarters_per_bar():
+def _time_signature():
     num = getattr(flp.score, "tsnum", 0)
     # FL 26.1.7 exposes sixteenths per beat here: 2 for eighths, 8 for halves.
     steps_per_beat = getattr(flp.score, "tsden", 0)
-    return num * steps_per_beat / 4.0 if num and steps_per_beat else 4.0
+    return (num, 16 // steps_per_beat) if num and steps_per_beat in (1, 2, 4, 8, 16) else None
+
+
+def _quarters_per_bar():
+    num = getattr(flp.score, "tsnum", 0)
+    steps = getattr(flp.score, "tsden", 0)
+    return num * steps / 4.0 if num > 0 and steps > 0 else 4.0
 
 
 def _quarters(data, key, default=0):
@@ -60,16 +68,17 @@ def _native_fields(note, values):
             setattr(note, key, bool(values[key]))
 
 
-def _export_state():
+def _export_state(action_state=None):
     ppq = flp.score.PPQ
+    quarters_per_bar = _quarters_per_bar()
     notes = []
     for i in range(flp.score.noteCount):
         n = flp.score.getNote(i)
         notes.append({
             "midi": n.number,
-            "time_bars": (n.time / ppq) / _quarters_per_bar() if ppq else 0,
+            "time_bars": (n.time / ppq) / quarters_per_bar if ppq else 0,
             "time_quarters": n.time / ppq if ppq else 0,
-            "duration_bars": (n.length / ppq) / _quarters_per_bar() if ppq else 0,
+            "duration_bars": (n.length / ppq) / quarters_per_bar if ppq else 0,
             "duration_quarters": n.length / ppq if ppq else 0,
             "velocity": n.velocity,
             "pan": n.pan,
@@ -84,8 +93,8 @@ def _export_state():
             "release": getattr(n, "release", None),
         })
     with open(STATE, "w", encoding="utf-8") as f:
-        json.dump({"ppq": ppq, "quarters_per_bar": _quarters_per_bar(), "noteCount": flp.score.noteCount, "notes": notes},
-                  f, indent=2)
+        json.dump({"ppq": ppq, "quarters_per_bar": quarters_per_bar, "time_signature": _time_signature(),
+                   "noteCount": flp.score.noteCount, "notes": notes, **(action_state or {})}, f, indent=2)
 
 
 def _clear():
@@ -93,9 +102,9 @@ def _clear():
         flp.score.deleteNote(i)
 
 
-def _add_notes(req):
+def _build_notes(req):
     ppq = flp.score.PPQ
-    added = 0
+    notes = []
     for d in req.get("notes", []):
         n = flp.Note()
         n.number = max(0, min(127, int(d["midi"])))
@@ -103,9 +112,42 @@ def _add_notes(req):
         n.time = max(0, round(ppq * _quarters(d, "time", d.get("offset", 0))))
         n.length = max(1, round(ppq * _quarters(d, "duration", 1)))
         _native_fields(n, d)
-        flp.score.addNote(n)
-        added += 1
-    return added
+        notes.append(n)
+    return notes
+
+
+def _add_notes(req):
+    notes = _build_notes(req)
+    for note in notes:
+        flp.score.addNote(note)
+    return len(notes)
+
+
+def _import_notes(req):
+    notes = _build_notes(req)
+    score = flp.score
+    before_count = score.noteCount
+    clear_first = req.get("clear_first")
+    original = [score.getNote(i).clone() for i in range(before_count)] if clear_first else []
+    try:
+        if clear_first:
+            _clear()
+        for note in notes:
+            score.addNote(note)
+    except Exception as exc:
+        try:
+            if clear_first:
+                _clear()
+                for note in original:
+                    score.addNote(note)
+            else:
+                while score.noteCount > before_count:
+                    score.deleteNote(score.noteCount - 1)
+        except Exception as rollback:
+            raise RuntimeError(f"MIDI import failed ({exc}); restoring original notes failed ({rollback}).") from exc
+        outcome = "restored" if clear_first else "preserved"
+        raise RuntimeError(f"MIDI import failed ({exc}); original notes {outcome}.") from exc
+    return {"applied_count": len(notes)}
 
 
 def _add_chord(req):
@@ -224,12 +266,31 @@ def _edit_notes(req):
             n.number = max(0, min(127, n.number + changes["transpose"]))
 
 
+def _set_timeline_selection(req):
+    if not hasattr(flp.score, "setTimelineSelection"):
+        return {"ok": False, "error": "Piano Roll timeline selection is not supported by this FL Studio version.",
+                "hint": "Select the range in the Piano Roll or upgrade to a build with score.setTimelineSelection."}
+    bar = flp.score.PPQ * _quarters_per_bar()
+    start = round(float(req["start_bars"]) * bar)
+    end = round(float(req["end_bars"]) * bar)
+    try:
+        flp.score.setTimelineSelection(start, end)
+        if hasattr(flp.score, "getTimelineSelection"):
+            start, end = flp.score.getTimelineSelection()
+    except Exception as exc:
+        return {"ok": False, "error": str(exc),
+                "hint": "Check the selected Piano Roll and timeline range, then retry."}
+    return {"ok": True, "start_tick": start, "end_tick": end}
+
+
 def _dispatch(req):
     action = req.get("action", "")
     if action == "clear":
         _clear()
     elif action == "add_notes":
         _add_notes(req)
+    elif action == "import_notes":
+        return _import_notes(req)
     elif action == "add_chord":
         _add_chord(req)
     elif action == "edit_notes":
@@ -244,41 +305,54 @@ def _dispatch(req):
         _humanize(req)
     elif action == "duplicate":
         _duplicate(req)
+    elif action == "set_timeline_selection":
+        return {"timeline_selection": _set_timeline_selection(req)}
     elif action == "export_only":
         pass  # just export below
     else:
-        pass  # unknown — ignore to avoid breaking batch
+        raise ValueError(f"Unknown Piano Roll action: {action}")
 
 
 def _process_queue():
-    if not os.path.exists(REQUEST):
-        return
+    request_id = None
     try:
-        with open(REQUEST, "r", encoding="utf-8") as f:
+        with open(REQUEST, "r+", encoding="utf-8") as f:
             content = json.load(f)
-    except Exception:
-        return
-    if isinstance(content, dict):
-        content = [content]
-    if not isinstance(content, list):
-        return
-    for req in content:
-        try:
-            _dispatch(req)
-        except Exception:
-            pass
-    # clear the queue after we've run through it
-    try:
-        with open(REQUEST, "w", encoding="utf-8") as f:
+            if isinstance(content, dict):
+                if "actions" in content:
+                    request_id = content.get("request_id")
+                    content = content["actions"]
+                else:
+                    content = [content]  # legacy single-action request
+            if not isinstance(content, list) or (not content and request_id is None):
+                return
+            # Consume this file before editing. A timed-out callback must never
+            # reopen the path and erase a later request.
+            f.seek(0)
             f.write("[]")
+            f.truncate()
     except Exception:
-        pass
+        return
+    action_state = {"applied_count": 0, "errors": []}
+    if request_id is not None:
+        action_state["request_id"] = request_id
+    for index, req in enumerate(content):
+        try:
+            result = _dispatch(req)
+            if result:
+                action_state.update(result)
+        except Exception as exc:
+            action_state["errors"].append({"index": index,
+                                           "action": req.get("action") if isinstance(req, dict) else None,
+                                           "error": str(exc)})
+            break
+    return action_state
 
 
 def apply(form=None):
     """Silent auto-mode — no UI prompts."""
-    _process_queue()
+    action_state = _process_queue()
     try:
-        _export_state()
+        _export_state(action_state)
     except Exception:
         pass

@@ -263,7 +263,9 @@ def _mac_piano_roll_script() -> dict:
     # Cmd+Opt+Y repeats the last piano-roll script; completion is confirmed by its state file.
     script = """
 tell application "System Events"
-    set fl to first application process whose bundle identifier is "com.image-line.flstudio"
+    set matches to (application processes whose bundle identifier is "com.image-line.flstudio")
+    if (count of matches) is 0 then error "FL Studio is not running"
+    set fl to item 1 of matches
     if not frontmost of fl then error "FL Studio is not frontmost"
     tell fl to keystroke "y" using {command down, option down}
 end tell
@@ -271,10 +273,25 @@ end tell
     try:
         result = subprocess.run(["/usr/bin/osascript", "-e", script], capture_output=True,
                                 text=True, timeout=2)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return {"ok": False, "reason": str(exc)}
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "reason": "macOS did not answer the shortcut request. Check for a System Events permission prompt."}
+    except OSError:
+        return {"ok": False, "reason": "Could not start macOS shortcut automation. Run ComposeWithLLM from the Piano Roll Tools menu."}
     if result.returncode:
-        return {"ok": False, "reason": result.stderr.strip() or "FL Studio unavailable"}
+        stderr = result.stderr.casefold()
+        if any(reason in stderr for reason in ("assistive access", "accessibility", "not allowed to send keystrokes",
+                                               "-25211", "(1002)")):
+            reason = "Allow Accessibility for the calling app in System Settings > Privacy & Security, then retry with FL Studio frontmost."
+        elif any(reason in stderr for reason in ("not running", "invalid index", "can't get", "can’t get",
+                                                 "process not found", "-1719")):
+            reason = "Open FL Studio and its Piano Roll, then retry the shortcut."
+        elif "-1743" in stderr or "not authorized to send apple events" in stderr:
+            reason = "Allow the calling app to control System Events in System Settings > Privacy & Security > Automation."
+        elif "not frontmost" in stderr:
+            reason = "Bring FL Studio to the front and open the target Piano Roll."
+        else:
+            reason = "macOS could not trigger the Piano Roll shortcut. Run ComposeWithLLM from the Tools menu."
+        return {"ok": False, "reason": reason}
     return {"ok": True, "trigger": "hotkey"}
 
 

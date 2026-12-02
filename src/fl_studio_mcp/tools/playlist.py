@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Any, Optional
+from typing import Annotated, Any, Literal, Optional
 
 from pydantic import Field
 
@@ -11,6 +11,22 @@ from ._meta import ToolRegistrar
 
 
 def register(tools: ToolRegistrar) -> None:
+    @tools.write("Select Playlist Editing Tool", idempotent=True)
+    def playlist_select_tool(
+        tool: Annotated[
+            Literal["pencil", "brush", "delete", "interpolate", "select", "zoom",
+                    "slice", "playback", "slip", "mute", "step"],
+            Field(description="Playlist editing tool to activate: pencil, brush, delete, interpolate, select, zoom, slice, playback, slip, mute, or step."),
+        ],
+    ) -> dict[str, Any]:
+        """Activate a Playlist editing tool such as pencil, brush, slice, or interpolate.
+
+        Use `arrangement_set_selection` to select a playback range or
+        `playlist_mute_track` to mute a lane directly. Requires FL Studio's native
+        Playlist tool selector, available from FL Studio 2025.2.4.
+        """
+        return get_client().call("playlist.selectTool", tool=tool)
+
     @tools.read("Count Playlist Tracks")
     def playlist_track_count() -> dict[str, Any]:
         """Return the total number of Playlist track lanes in the current FL Studio project.

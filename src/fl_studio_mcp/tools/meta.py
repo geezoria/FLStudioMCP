@@ -81,10 +81,10 @@ def register(tools: ToolRegistrar, describe_toolsets: Callable[[], dict[str, Any
 
         Use after restarting FL Studio, reloading MIDI scripts, or recovering from a bridge
         timeout; prefer `fl_ping` for a read-only connectivity check without resetting handles.
-        Clears cached local transport state and re-pings FL Studio without modifying the project;
+        Rediscovers external MIDI destinations, keeps the macOS virtual input connected, and re-pings FL Studio.
         returns `online=False` with a setup hint if FL Studio is still unreachable.
         """
-        get_client().close()
+        get_client().reconnect()
         return _midi_status()
 
     @tools.read("Get FL Studio Bridge Details")

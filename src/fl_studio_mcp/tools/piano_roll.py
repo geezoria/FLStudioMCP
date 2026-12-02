@@ -23,20 +23,24 @@ Requirements on user side:
 
 from __future__ import annotations
 
+import math
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from .. import midi_io
+from ..bridge_client import get_client
 from ..file_bridge import stage_and_run
+from ..protocol import RPCError
 from ._meta import ToolRegistrar
 
 _PRChannelDesc = (
-    "Optional 0-based global Channel Rack index; when provided, opens that channel's Piano Roll "
-    "before running the edit. Omit to target whichever Piano Roll is already open."
+    "Optional 0-based global Channel Rack index. An explicit channel or pattern must open "
+    "successfully before the tool proceeds. Omit both to use the open Piano Roll."
 )
 _PRPatternDesc = (
-    "Optional 1-based pattern index to select before opening the Piano Roll; omit to edit the "
-    "currently selected pattern."
+    "Optional 1-based pattern index to select before opening the Piano Roll. "
+    "When only pattern is supplied, use the selected Channel Rack channel."
 )
 
 
@@ -307,7 +311,127 @@ def register(tools: ToolRegistrar) -> None:
         permission, trigger Tools > Scripts > ComposeWithLLM once in FL).
         """
         return stage_and_run([{"action": "export_only"}], wait_sec=5.0,
-                             channel=channel, pattern=pattern)
+                             channel=channel, pattern=pattern, require_target=True)
+
+    @tools.write("Import MIDI File to Piano Roll", destructive=True)
+    def piano_roll_import_midi(
+        path: Annotated[str, Field(description="Local path to a Standard MIDI File (.mid), format 0 or 1.")],
+        channel: Annotated[int | None, Field(description=_PRChannelDesc)] = None,
+        pattern: Annotated[int | None, Field(description=_PRPatternDesc)] = None,
+        track: Annotated[int | None, Field(description="Optional 0-based MIDI file track index; omit to combine all tracks.")] = None,
+        channel_filter: Annotated[int | None, Field(description="Optional source MIDI channel 0..15; omit to import all source channels.")] = None,
+        offset_bars: Annotated[float, Field(description="Signed offset in bars added to every note start; negative values shift notes earlier and clip at bar 0.")] = 0.0,
+        max_bars: Annotated[float | None, Field(description="Optional positive end position in bars, measured from 0 after applying the offset. Notes crossing this point are shortened.")] = None,
+        clear_first: Annotated[bool, Field(description="If true, replace the target Piano Roll notes; the default appends the imported notes.")] = False,
+    ) -> dict[str, Any]:
+        """Import notes from a local format 0 or format 1 MIDI file into one FL Studio Piano Roll.
+
+        The file's first time signature defines source bar positions, which are mapped to
+        bars in the target pattern. MIDI channels 0..15 map to FL note colors 0..15.
+        Project tempo and meter remain as configured in FL.
+        Use `piano_roll_add_notes` for inline note data or `piano_roll_export_midi` to save a
+        Piano Roll as a MIDI file. Pass a channel and pattern to select the destination.
+        """
+        source = midi_io.read_midi(path, track=track, channel_filter=channel_filter,
+                                   offset_bars=offset_bars, max_bars=max_bars)
+        notes = source.pop("notes")
+        actions = [{"action": "import_notes", "notes": notes, "clear_first": clear_first}]
+        result = stage_and_run(actions, channel=channel, pattern=pattern, require_target=True)
+        state = result.get("state") or {}
+        applied = state.get("applied_count")
+        if result["ok"] and (state.get("errors") or applied != len(notes)):
+            result = {**result, "ok": False,
+                      "error": "ComposeWithLLM did not confirm the full MIDI import.",
+                      "hint": "Check the Piano Roll and update ComposeWithLLM before retrying."}
+        return {**result, "source": source, "import_note_count": applied if result["ok"] else 0}
+
+    @tools.write("Export Piano Roll to MIDI File", destructive=True)
+    def piano_roll_export_midi(
+        output_path: Annotated[str, Field(description="Local destination .mid or .midi file path. Creates parent folders and replaces an existing MIDI file.")],
+        channel: Annotated[int | None, Field(description=_PRChannelDesc)] = None,
+        pattern: Annotated[int | None, Field(description=_PRPatternDesc)] = None,
+        bpm: Annotated[float | None, Field(description="Optional tempo override in BPM; omit for the current FL project tempo, or 120 BPM with the controller offline.")] = None,
+        track_name: Annotated[str | None, Field(description="Optional label embedded in the MIDI track, default 'fLMCP Export'.")] = None,
+        include_muted: Annotated[bool, Field(description="Include muted FL notes in the file. By default muted notes are skipped.")] = False,
+    ) -> dict[str, Any]:
+        """Save the notes in one FL Studio Piano Roll to a local format 0 MIDI file.
+
+        The file uses the score's PPQ when available and maps note colors to MIDI channels.
+        The result counts exported notes, skipped muted notes, and notes whose durations
+        change under MIDI FIFO pairing. Use `piano_roll_read` to inspect native FL fields
+        or `piano_roll_import_midi` to load notes from a Standard MIDI File.
+        """
+        path = midi_io.validate_output_path(output_path)
+        result = stage_and_run([{"action": "export_only"}], wait_sec=5.0,
+                               channel=channel, pattern=pattern, require_target=True)
+        if not result["ok"]:
+            return result
+        state = result["state"]
+        meter = state.get("time_signature")
+        if not midi_io.valid_time_signature(meter):
+            meter = None
+        if bpm is None:
+            try:
+                client = get_client()
+                bpm = client.call("transport.status").get("bpm")
+            except RPCError:
+                pass
+        if bpm is None or meter is None:
+            try:
+                metadata = get_client().call("project.metadata")
+                if bpm is None:
+                    bpm = metadata.get("tempo")
+                if meter is None and midi_io.valid_time_signature(metadata.get("time_signature")):
+                    meter = metadata["time_signature"]
+            except RPCError:
+                pass
+        bpm = 120.0 if bpm is None else bpm
+        meter = meter or (4, 4)
+        ppq = state.get("ppq")
+        if type(ppq) is not int or not 1 <= ppq <= 32767:
+            ppq = 480
+        # Preserve quarter-note timing even when using fallback meter metadata.
+        notes = []
+        for note in state["notes"]:
+            if note.get("muted") and not include_muted:
+                continue
+            if "time_quarters" in note and "duration_quarters" in note:
+                note = {k: v for k, v in note.items() if k not in ("time_bars", "duration_bars")}
+                note.update(time=note["time_quarters"], duration=note["duration_quarters"])
+            notes.append(note)
+        diagnostics = {}
+        written = midi_io.write_midi(path, notes, bpm=bpm, time_signature=meter,
+                                     ppq=ppq, diagnostics=diagnostics,
+                                     track_name="fLMCP Export" if track_name is None else track_name)
+        return {"ok": True, "output_path": str(path), "note_count": len(notes), "bpm": bpm,
+                "skipped_muted_count": len(state["notes"]) - len(notes), "ppq": ppq,
+                "time_signature": meter, "bytes_written": written, **diagnostics}
+
+    @tools.write("Set Piano Roll Timeline Selection", idempotent=True)
+    def piano_roll_set_timeline_selection(
+        start_bars: Annotated[float, Field(description="Inclusive selection start in 0-based project bars (>= 0).")],
+        end_bars: Annotated[float, Field(description="Selection end in 0-based project bars; must be greater than or equal to start_bars.")],
+        channel: Annotated[int | None, Field(description=_PRChannelDesc)] = None,
+        pattern: Annotated[int | None, Field(description=_PRPatternDesc)] = None,
+    ) -> dict[str, Any]:
+        """Set the selected range on the FL Studio Piano Roll timeline using project bars.
+
+        This changes the editor timeline selection on FL versions that expose the setter.
+        Use `arrangement_set_selection` for a Playlist playback range and
+        `piano_roll_edit_notes` to change note data within a range.
+        """
+        if not (math.isfinite(start_bars) and math.isfinite(end_bars) and 0 <= start_bars <= end_bars):
+            raise ValueError("Timeline selection requires finite bars with 0 <= start_bars <= end_bars")
+        result = stage_and_run([{"action": "set_timeline_selection", "start_bars": start_bars,
+                                 "end_bars": end_bars}],
+                               channel=channel, pattern=pattern, require_target=True)
+        if not result["ok"]:
+            return result
+        selection = result["state"].get("timeline_selection")
+        if selection is None:
+            selection = {"ok": False, "error": "The installed piano-roll script did not report a selection.",
+                         "hint": "Run flmcp install to update ComposeWithLLM.pyscript, then retry."}
+        return {**result, **selection}
 
     @tools.write("Quantize Piano Roll Notes", destructive=True)
     def piano_roll_quantize(

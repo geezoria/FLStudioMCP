@@ -1,8 +1,20 @@
 from copy import deepcopy
+import warnings
 import pytest
 
 from fl_studio_mcp import mix_session as ms
 
+
+def test_checkpoint_reserved_device_names_without_deprecation(tmp_path, monkeypatch):
+    monkeypatch.setenv("FLMCP_CHECKPOINT_DIR", str(tmp_path))
+    with warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter("always", DeprecationWarning)
+        for name in ("con", "CON.txt", "prn.more.txt", "AUX .txt", "NuL", "com0", "CoM9.wav", "lpt0", "LPT9", "COM¹"):
+            with pytest.raises(ValueError):
+                ms._path(name)
+        for name in ("Concert", "COM10", "Session.CON", "lpt7_session"):
+            assert ms._path(name) == tmp_path / (name + ".json")
+    assert not [warning for warning in seen if issubclass(warning.category, DeprecationWarning)]
 
 class Mixer:
     def __init__(self):
@@ -15,10 +27,14 @@ class Mixer:
         self.writes = []
         self.pages = []
         self.title = "Project"
+        self.channels = [{"index": 0, "name": "Kick", "fx_track": 0},
+                         {"index": 1, "name": "Snare", "fx_track": 1}]
 
     def call(self, action, **p):
         if action == "project.metadata":
             return {"mixer_tracks": 3, "title": self.title}
+        if action == "channels.all":
+            return {"channels": deepcopy(self.channels)}
         assert action == "plugins.params"
         self.pages.append(p["offset"])
         return {"total": 132, "params": [{"name": f"P{i}", "idx": i, "value": self.param if i == 131 else .5}
@@ -47,6 +63,8 @@ class Mixer:
                     self.track["routes"][str(p["dst_track"])] = p["level"]
                 elif a == "mixer.setPan":
                     self.track["pan"] = p["pan"]
+                elif a == "channels.routeToMixer":
+                    self.channels[p["index"]]["fx_track"] = p["mixer_track"]
                 else:
                     raise AssertionError(a)
             out.append({"ok": True, "result": value})
@@ -121,3 +139,32 @@ def test_list_saved_skips_corrupt_or_unrelated_json(mixer, tmp_path):
     (tmp_path / "broken.json").write_text("{not valid json", encoding="utf-8")
     (tmp_path / "foreign.json").write_text('{"schema": 99}', encoding="utf-8")
     assert ms.list_saved() == {"checkpoints": [saved]}
+
+
+@pytest.mark.parametrize("removed", [False, True])
+def test_organizer_restore_skips_swapped_or_missing_channels(mixer, removed):
+    ms.save("Before", channel_indices=[0, 1])
+    assert ms._load("Before")["channel_routes"] == {
+        "0": {"name": "Kick", "target_fx_track": 0},
+        "1": {"name": "Snare", "target_fx_track": 1},
+    }
+    mixer.channels = [{"index": 0, "name": "Snare", "fx_track": 1}]
+    if not removed:
+        mixer.channels.append({"index": 1, "name": "Kick", "fx_track": 0})
+    before = deepcopy(mixer.channels)
+    for dry_run in (True, False):
+        result = ms.restore("Before", dry_run=dry_run)
+        assert not result["ok"]
+        assert [row["channel"] for row in result["remaining"]] == [0, 1]
+        assert all(row["error"] == "Channel identity mismatch" for row in result["remaining"])
+    assert not mixer.writes and mixer.channels == before
+
+
+def test_legacy_checkpoint_with_index_only_routes_still_restores(mixer, monkeypatch):
+    ms.save("Legacy")
+    saved = ms._load("Legacy")
+    saved["channel_routes"] = {"0": 1, "1": 0}
+    monkeypatch.setattr(ms, "_load", lambda _: saved)
+    restored = ms.restore("Legacy")
+    assert restored["ok"] and restored["remaining"] == []
+    assert [channel["fx_track"] for channel in mixer.channels] == [1, 0]

@@ -166,16 +166,36 @@ def test_mac_piano_roll_trigger(monkeypatch):
     def run(args, **kw):
         assert args[:2] == ["/usr/bin/osascript", "-e"] and kw["timeout"] == 2
         assert "frontmost" in args[2] and "command down, option down" in args[2]
+        assert 'application processes whose bundle identifier is "com.image-line.flstudio"' in args[2]
+        assert args[2].index("(count of matches) is 0") < args[2].index("item 1 of matches")
         return CompletedProcess(args, 0, "", "")
     monkeypatch.setattr(fl_windows.subprocess, "run", run)
     assert fl_windows.run_piano_roll_script("ComposeWithLLM", ".") == {"ok": True, "trigger": "hotkey"}
-    for reason in ("Accessibility denied", "FL Studio is not frontmost", "process not found"):
-        monkeypatch.setattr(fl_windows.subprocess, "run", lambda *a, **kw: CompletedProcess(a, 1, "", reason))
-        assert fl_windows.run_piano_roll_script("ComposeWithLLM", ".") == {"ok": False, "reason": reason}
+    for raw, actionable in (
+        ("execution error: foo is not allowed assistive access. (-1719)", "Allow Accessibility"),
+        ("System Events got an error: Invalid index. (-1719)", "Open FL Studio"),
+        ("System Events got an error: Can't get process \"FL Studio\". (-1719)", "Open FL Studio"),
+        ("FL Studio is not running", "Open FL Studio"),
+        ("System Events got an error. (-1719)", "Open FL Studio"),
+        ("System Events ne peut pas obtenir le processus. (-1719)", "Open FL Studio"),
+        ("System Events got an error. (-25211)", "Allow Accessibility"),
+        ("System Events got an error: not allowed to send keystrokes.", "Allow Accessibility"),
+        ("System Events got an error. (1002)", "Allow Accessibility"),
+        ("FL Studio is not frontmost", "Bring FL Studio to the front"),
+        ("Not authorized to send Apple events to System Events. (-1743)", "Privacy & Security > Automation"),
+        ("osascript: unknown error", "Run ComposeWithLLM"),
+    ):
+        monkeypatch.setattr(fl_windows.subprocess, "run", lambda *a, **kw: CompletedProcess(a, 1, "", raw))
+        result = fl_windows.run_piano_roll_script("ComposeWithLLM", ".")
+        assert not result["ok"] and actionable in result["reason"] and raw not in result["reason"]
     def timeout(*a, **kw):
         raise TimeoutExpired("osascript", 2)
     monkeypatch.setattr(fl_windows.subprocess, "run", timeout)
-    assert not fl_windows.run_piano_roll_script("ComposeWithLLM", ".")["ok"]
+    assert "permission prompt" in fl_windows.run_piano_roll_script("ComposeWithLLM", ".")["reason"]
+    def failed(*a, **kw):
+        raise OSError("raw osascript failure")
+    monkeypatch.setattr(fl_windows.subprocess, "run", failed)
+    assert "Could not start macOS shortcut automation" in fl_windows.run_piano_roll_script("ComposeWithLLM", ".")["reason"]
 
 
 def test_audition_duration_sends_note_off_on_server(monkeypatch):

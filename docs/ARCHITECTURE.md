@@ -4,7 +4,7 @@
 
 | Component | Runs in | Role |
 | --- | --- | --- |
-| `flmcp` server (`src/fl_studio_mcp/`) | Your AI app, as a stdio subprocess | MCP SDK 2.x `MCPServer`: 188 default tools, 7 resources, 6 prompts. Serializes FL calls, talks to the bridge through files. |
+| `flmcp` server (`src/fl_studio_mcp/`) | Your AI app, as a stdio subprocess | MCP SDK 2.x `MCPServer`: 197 default tools, 7 resources, 6 prompts. Serializes FL calls, talks to the bridge through files. |
 | Controller bridge (`fl_bridge/device_FLStudioMCP.py`) | FL Studio, as a MIDI controller script | Reads commands, runs FL API calls on FL's main thread, writes responses and a heartbeat. |
 | Piano-roll script (`fl_bridge/piano_roll/ComposeWithLLM.pyscript`) | FL Studio's piano roll | The only place `flpianoroll` (add / delete notes) is importable. |
 | CLI (`src/fl_studio_mcp/cli.py`) | Your terminal | `flmcp install / doctor / config / uninstall`. With no arguments it starts the server. |
@@ -67,7 +67,7 @@ MCP tools/call ──► serialize_fl_calls middleware (anyio lock: one FL call 
                      1. fresh heartbeat?          no → wake probe → RPCError "bridge unavailable"
                      2. take mcp_command.lock
                      3. write mcp_command.json   (temp file + os.replace, retried on Windows sharing errors)
-                     4. MIDI wake: CC 119 / ch 16 → loopMIDI (Windows) or IAC (macOS) (if present)
+                     4. MIDI wake: CC 119 / ch 16 → loopMIDI (Windows) or CoreMIDI (macOS)
                      5. poll mcp_response.json every 8 ms until id matches or timeout
                                      │
 FL Studio main thread ───────────────┼───────────────────────────────────────────
@@ -93,8 +93,11 @@ The server discovers Windows MIDI outputs through winmm and macOS destinations
 through CoreMIDI. Both the sender and doctor use the same selection. An explicit
 `FLMCP_MIDI_PORT` selects a destination by name. Otherwise they prefer a name
 containing `fLMCP`, followed by `loopMIDI` on Windows or `IAC` on macOS.
-CoreMIDI builds packet lists with its native functions and disposes the port,
-client and owned Core Foundation strings after use. A timed channel audition
+On macOS, the stdio server publishes a virtual source at startup if no destination
+matches, or whenever `FLMCP_MIDI_PORT=virtual`. The bridge client retains the source
+across tool calls and reconnects, and releases its endpoint and client at shutdown. CoreMIDI builds
+packet lists with its native functions and releases owned Core Foundation strings.
+A timed channel audition
 sends a second bridge command at velocity zero after a server-side delay.
 
 ## Piano-roll path
@@ -103,8 +106,9 @@ sends a second bridge command at velocity zero after a server-side delay.
 one, and "Run last script again" (`Ctrl+Alt+Y`) knows nothing about scripts
 run in an earlier session:
 
-1. A `piano_roll_*` or `gen_emit_*` tool writes `fLMCP_request.json` into
-   `Settings/Piano roll scripts/`.
+1. A `piano_roll_*` or `gen_emit_*` tool opens any explicitly selected score and
+   writes `fLMCP_request.json` into `Settings/Piano roll scripts/`. The request
+   contains a unique `request_id` and an `actions` list.
 2. `fl_windows.run_piano_roll_script` posts a click on the Tools icon of the
    open piano roll's caption bar, then posts Up × *n* and Enter to the popup
    menu. The menu follows the real cursor, so posted mouse coordinates don't
@@ -115,20 +119,28 @@ run in an earlier session:
    the alphabetic list. Duplicate file stems can appear more than once. Nothing takes the
    focus, the mouse or the keyboard. If that fails, `keystroke.py` focuses FL
    and sends `Ctrl+Alt+Y` via `SendInput`.
-3. `ComposeWithLLM.pyscript` reads the request, adds / deletes / edits notes
-   and writes the full note list to `fLMCP_state.json`, which the tool returns.
+3. `ComposeWithLLM.pyscript` reads and empties the queue before applying edits.
+   It writes the full note list and request ID to `fLMCP_state.json`. The tool
+   waits for its own request ID, so a delayed callback cannot acknowledge a
+   later edit. The script also accepts legacy list-shaped queues.
 
 If the server triggered the script and no state came back within the wait,
 `stage_and_run` empties the queue, so stale edits can't run on a later script
 run. The timeout leaves the result of the first attempt unconfirmed. On macOS,
 step 2 attempts `Cmd+Opt+Y` through System Events in frontmost FL. It requires
 Accessibility permission and ComposeWithLLM as the last script. If the server
-cannot trigger it, the queue remains available for a manual Tools menu run.
+cannot trigger it, the queue remains available for a manual Tools menu run on the
+original score. The server refuses to select another score, append edits, or trigger
+any new Piano Roll request until the pending batch runs or is cleared.
 
 Piano-roll tools and generators stage note times in project bars. The pyscript
 reads the active score’s meter when it applies the request, including when the
 controller is offline. Legacy request fields in quarters retain their units.
 Filtered edits modify FL note objects directly, and duplication uses FL’s note clone.
+MIDI file import maps the source meter's bar positions onto target bars and
+rolls back native notes if insertion fails. MIDI file export uses native PPQ and
+maps note colors to MIDI channels. The export can retain score meter metadata
+when the bridge cannot supply tempo.
 
 ## Saved project inspection
 
@@ -193,6 +205,8 @@ See [`FL_API_2026.md`](FL_API_2026.md) for the API changes between FL 2025 and
 
 `mix_session.py` stores named mixer checkpoints in the user's cache, configurable
 with `FLMCP_CHECKPOINT_DIR`. Capture batches track reads and pages plugin parameters.
-Restore reads the mixer again to verify changes. `fl_render.py` launches the FL
+Organizer checkpoints also capture the affected channel names and insert assignments.
+Restore checks each saved channel's name at its original index and verifies the
+result by reading the mixer and channel assignments again. `fl_render.py` launches the FL
 executable on a saved project and publishes audio from a fresh staging directory
 after process exit. The loudness tools analyze audio files in bounded blocks.

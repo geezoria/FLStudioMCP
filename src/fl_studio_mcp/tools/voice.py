@@ -32,6 +32,7 @@ from ..voice_to_midi import (
     transpose,
 )
 from ._meta import ToolRegistrar
+from .piano_roll import _PRChannelDesc, _PRPatternDesc
 
 
 def _check_deps(polyphonic: bool, need_mic: bool = False) -> str | None:
@@ -244,16 +245,18 @@ def register(tools: ToolRegistrar) -> None:
         ] = False,
         clear_first: Annotated[
             bool,
-            Field(description="If True (default), clear the currently open Piano Roll before writing transcribed notes."),
+            Field(description="If True (default), clear the target Piano Roll before writing transcribed notes."),
         ] = True,
+        channel: Annotated[int | None, Field(description=_PRChannelDesc)] = None,
+        pattern: Annotated[int | None, Field(description=_PRPatternDesc)] = None,
     ) -> dict[str, Any]:
-        """Record live microphone audio, transcribe it, snap/quantize, and write straight into FL's open Piano Roll.
+        """Record live microphone audio, transcribe it, snap/quantize, and write straight into FL's Piano Roll.
 
         One-shot live-mic alternative to `voice_record_and_transcribe` +
         `voice_notes_to_piano_roll` (use the two-step pair when you want to inspect the
         transcription before touching the Piano Roll; use `piano_roll_add_notes` for explicit
-        note lists or `audio_melody_to_piano_roll` for audio files). Open the target
-        instrument's Piano Roll first (`ui_open_piano_roll_for_channel`); requires `[audio]`.
+        note lists or `audio_melody_to_piano_roll` for audio files). Pass a channel and
+        pattern to target the instrument, or open its Piano Roll first. Requires `[audio]`.
         """
         import time as _t
 
@@ -310,10 +313,10 @@ def register(tools: ToolRegistrar) -> None:
             })
         actions.append({"action": "add_notes", "notes": qn_notes})
 
-        result = stage_and_run(actions, wait_sec=8.0)
+        result = stage_and_run(actions, wait_sec=8.0, channel=channel, pattern=pattern, require_target=True)
         return {
             "ok": result.get("ok", False),
-            "notes_written": len(pr_notes),
+            "notes_written": len(pr_notes) if result.get("ok") else 0,
             "transcription_count": len(notes),
             "wav_path": str(wav),
             "bpm": bpm,
@@ -322,7 +325,7 @@ def register(tools: ToolRegistrar) -> None:
             "record_sec": round(t_rec, 2),
             "transcribe_sec": round(t_trans, 2),
             "note_preview": pr_notes[:8],
-            "hint": result.get("note"),
+            "hint": result.get("error") or result.get("note"),
         }
 
     @tools.write("Write Transcribed Notes to Piano Roll", destructive=True)
@@ -353,16 +356,18 @@ def register(tools: ToolRegistrar) -> None:
         ] = None,
         clear_first: Annotated[
             bool,
-            Field(description="If True (default), clear the currently open Piano Roll before writing; set False to append."),
+            Field(description="If True (default), clear the target Piano Roll before writing; set False to append."),
         ] = True,
+        channel: Annotated[int | None, Field(description=_PRChannelDesc)] = None,
+        pattern: Annotated[int | None, Field(description=_PRPatternDesc)] = None,
     ) -> dict[str, Any]:
-        """Convert an already-transcribed second-timed note list into bars and write it into FL's open Piano Roll.
+        """Convert an already-transcribed second-timed note list into musical timing and write it to FL's Piano Roll.
 
         Second step after `voice_record_and_transcribe` or `voice_transcribe_file` so you
         can inspect/filter raw notes before editing FL Studio; use `piano_roll_add_notes`
         instead when your notes are already timed in bars, or `voice_to_piano_roll` for a
-        single-step mic capture. Pure Python (no `[audio]` extra required); open the target
-        Piano Roll first with `ui_open_piano_roll_for_channel`.
+        single-step mic capture. Pure Python (no `[audio]` extra required). Pass a channel
+        and pattern to select the destination, or use the open Piano Roll.
         """
         if scale_root and scale and scale not in SCALE_INTERVALS:
             return {"ok": False,
@@ -388,9 +393,10 @@ def register(tools: ToolRegistrar) -> None:
                     for n in pr_notes]
         actions = ([{"action": "clear"}] if clear_first else []) + \
                   [{"action": "add_notes", "notes": qn_notes}]
-        result = stage_and_run(actions, wait_sec=8.0)
+        result = stage_and_run(actions, wait_sec=8.0, channel=channel, pattern=pattern, require_target=True)
         return {
             "ok": result.get("ok", False),
-            "notes_written": len(pr_notes),
+            "notes_written": len(pr_notes) if result.get("ok") else 0,
             "piano_roll_state": result.get("state"),
+            "hint": result.get("error") or result.get("note"),
         }

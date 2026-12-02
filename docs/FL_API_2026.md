@@ -42,7 +42,7 @@ the exact argument list is a best guess — verify with `meta.introspect`).
 | movePattern | patterns | `(direction=1)` | 39 | 25.2.2. Moves the selection one slot. On 26.1.7 +1 moved pattern 2 to 3 and −1 restored it. |
 | setPatternLength | patterns | `(index, length_steps)` | 39 | 26.1 (fixed in b4). **Verified on 26.1.7: the unit is steps (16 = one 4/4 bar)**, matching `getPatternLength`, whose stub docs wrongly say beats |
 | incrementPatternLength | patterns | `(index, offset)` | 39 | 26.1; presumably steps like `setPatternLength` (unverified) |
-| rerollLoopStarterLoop | channels | `(index, useGlobalIndex=True)` | 39 | -1 = all loops |
+| rerollLoopStarterLoop | channels | `(index, useGlobalIndex=True)` | 39 | `channel_reroll_loop_starter(target="loop")`. Use -1 for all loops. |
 | selectTool | playlist | `(index)` | 40 | 25.2.4; `EETool_*` constants (Pencil=0, Brush=1, Del=2, IP=3, Sel=4, Zoom=5, Cut=6, Play=7, Slip=8, Mute=9, Step=10) |
 | showPicker | ui | `(mode, category=-1)` | 41 | 26.1; mode 0 plugin picker, 1 project picker |
 | getSwing / setSwing | channels | `() -> float` / `(value)` | 42 | 26.1; the manual calls them getShuffle/setShuffle, the binary exports getSwing/setSwing. Verified: Channel rack global swing, no index, clamped to 0..1 |
@@ -53,11 +53,17 @@ the exact argument list is a best guess — verify with `meta.introspect`).
 | releaseCC | device | ? | – | 2025.2; lets automation control a CC again |
 | flrMidiNote / flrMidiCC | device | ? | – | 2025.2; FL Studio Remote |
 | fillEachNSteps | channels | `(index, interval, useGlobalIndex=True)` | – | 2025.2. Interval 4 filled steps 0, 4, 8 and 12 in a 16-step pattern. |
-| rerollLoopStarterSteps / rerollLoopStarterSample | channels | `(index…)` | – | -1 = all |
+| rerollLoopStarterSteps / rerollLoopStarterSample | channels | `(index, useGlobalIndex=True)` | – | `channel_reroll_loop_starter(target="steps" / "sample")`. Use -1 for all step channels. |
 | setLoopStarterRootNote | patterns | ? | – | |
 | selectionSet / selectionClear / selectionIsActive | arrangement | `selectionSet(selStart, …, selectNotes, updateSongLoop, scroll)` | – | 2025.1 |
 | OnInitAll | event | `()` | – | 2025.1 |
-| setTimelineSelection | flpianoroll | mirrors `getTimelineSelection` | – | 2025.1 |
+| setTimelineSelection | flpianoroll.score | `(start_tick, end_tick)` | – | Via `piano_roll_set_timeline_selection`. Verified on 26.1.7 with `score.getTimelineSelection()`; equal endpoints collapse the range. |
+
+`playlist_select_tool` uses the installed `midi.EETool_*` constants when available.
+`interpolate` maps to Image-Line's `EETool_IP` (3).
+Each reroll action, Playlist tool selection, and Piano Roll timeline selection checks
+for its own API at runtime so FL builds without the function return an unsupported
+result with a hint.
 
 ## New constants (2026 `midi.py`)
 

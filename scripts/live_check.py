@@ -279,9 +279,26 @@ async def piano_roll(c: Check, channel: int) -> None:
     await c.expect("pattern_set_color", index=pattern, color="#AA33CC")
     await c.expect("pattern_set_length", index=pattern, bars=2)
     pr = {"channel": channel, "pattern": pattern}
-    await c.expect("piano_roll_add_notes", lambda d: _notes(d) == [(60, 0.0), (64, 0.27)],
-                   notes=[{"midi": 60, "time_bars": 0, "duration_bars": 0.25},
-                          {"midi": 64, "time_bars": 0.27, "duration_bars": 0.25}], clear_first=True, **pr)
+    original = await c.expect("piano_roll_add_notes", lambda d: _notes(d) == [(60, 0.0), (64, 0.27)],
+                              notes=[{"midi": 60, "time_bars": 0, "duration_bars": 0.25},
+                                     {"midi": 64, "time_bars": 0.27, "duration_bars": 0.25}],
+                              clear_first=True, **pr)
+    state = original.get("state") or {}
+    if state:
+        bar = state["ppq"] * state["quarters_per_bar"]
+        await c.expect("piano_roll_set_timeline_selection",
+                       lambda d: (d["start_tick"], d["end_tick"]) == (round(bar / 4), round(bar * 3 / 4)),
+                       start_bars=.25, end_bars=.75, **pr)
+        await c.expect("piano_roll_set_timeline_selection", start_bars=0, end_bars=0,
+                       label="piano_roll collapse selection", **pr)
+        with tempfile.TemporaryDirectory(prefix="flmcp-midi-") as folder:
+            path = os.path.join(folder, "scratch.mid")
+            await c.expect("piano_roll_export_midi",
+                           lambda d: d["note_count"] == 2 and d["bytes_written"] == os.path.getsize(path),
+                           output_path=path, **pr)
+            if os.path.isfile(path):
+                await c.expect("piano_roll_import_midi", lambda d: _notes(d) == _notes(original),
+                               path=path, clear_first=True, **pr)
     await c.expect("piano_roll_edit_notes", lambda d: [n["midi"] for n in d["state"]["notes"] if n["slide"]] == [64],
                    updates={"slide": True, "release": .75}, filters={"midi": 64}, **pr)
     await c.expect("piano_roll_quantize", lambda d: (64, 0.25) in _notes(d), grid_bars=0.25, **pr)
@@ -368,6 +385,9 @@ async def main(args: argparse.Namespace) -> int:
                 plugin = next((x for x in seen["channel_all"].get("channels", []) if x.get("type") == 2), None)
                 channel = plugin["index"] if plugin else 0
             await piano_roll(c, channel)
+            await c.expect("playlist_select_tool", lambda d: d["tool_id"] == 1, tool="brush")
+            await c.expect("playlist_select_tool", lambda d: d["tool_id"] == 0,
+                           tool="pencil", label="playlist_select_tool (pencil)")
 
     counts = {s: sum(1 for r in c.results if r[0] == s) for s in ("PASS", "FAIL", "N/A")}
     print(f"\n{counts['PASS']} passed, {counts['FAIL']} failed, {counts['N/A']} not supported by this FL "
