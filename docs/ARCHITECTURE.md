@@ -4,7 +4,7 @@
 
 | Component | Runs in | Role |
 | --- | --- | --- |
-| `flmcp` server (`src/fl_studio_mcp/`) | Your AI app, as a stdio subprocess | MCP SDK 2.x `MCPServer`: 188 default tools, 7 resources, 6 prompts. Serializes FL calls, talks to the bridge through files. |
+| `flmcp` server (`src/fl_studio_mcp/`) | Your AI app, as a stdio subprocess | MCP SDK 2.x `MCPServer`: 197 default tools, 7 resources, 6 prompts. Serializes FL calls, talks to the bridge through files. |
 | Controller bridge (`fl_bridge/device_FLStudioMCP.py`) | FL Studio, as a MIDI controller script | Reads commands, runs FL API calls on FL's main thread, writes responses and a heartbeat. |
 | Piano-roll script (`fl_bridge/piano_roll/ComposeWithLLM.pyscript`) | FL Studio's piano roll | The only place `flpianoroll` (add / delete notes) is importable. |
 | CLI (`src/fl_studio_mcp/cli.py`) | Your terminal | `flmcp install / doctor / config / uninstall`. With no arguments it starts the server. |
@@ -67,7 +67,7 @@ MCP tools/call ──► serialize_fl_calls middleware (anyio lock: one FL call 
                      1. fresh heartbeat?          no → wake probe → RPCError "bridge unavailable"
                      2. take mcp_command.lock
                      3. write mcp_command.json   (temp file + os.replace, retried on Windows sharing errors)
-                     4. MIDI wake: CC 119 / ch 16 → loopMIDI (Windows) or IAC (macOS) (if present)
+                     4. MIDI wake: CC 119 / ch 16 → loopMIDI (Windows) or CoreMIDI (macOS)
                      5. poll mcp_response.json every 8 ms until id matches or timeout
                                      │
 FL Studio main thread ───────────────┼───────────────────────────────────────────
@@ -93,8 +93,11 @@ The server discovers Windows MIDI outputs through winmm and macOS destinations
 through CoreMIDI. Both the sender and doctor use the same selection. An explicit
 `FLMCP_MIDI_PORT` selects a destination by name. Otherwise they prefer a name
 containing `fLMCP`, followed by `loopMIDI` on Windows or `IAC` on macOS.
-CoreMIDI builds packet lists with its native functions and disposes the port,
-client and owned Core Foundation strings after use. A timed channel audition
+On macOS, the stdio server publishes a virtual source at startup if no destination
+matches, or whenever `FLMCP_MIDI_PORT=virtual`. The bridge client retains the source
+across tool calls and releases its endpoint and client at shutdown. CoreMIDI builds
+packet lists with its native functions and releases owned Core Foundation strings.
+A timed channel audition
 sends a second bridge command at velocity zero after a server-side delay.
 
 ## Piano-roll path
@@ -129,6 +132,9 @@ Piano-roll tools and generators stage note times in project bars. The pyscript
 reads the active score’s meter when it applies the request, including when the
 controller is offline. Legacy request fields in quarters retain their units.
 Filtered edits modify FL note objects directly, and duplication uses FL’s note clone.
+MIDI file import maps the source meter's bar positions onto target bars. MIDI file
+export writes the score's note timing in quarters, using the score meter and bridge
+tempo for the file metadata when available.
 
 ## Saved project inspection
 

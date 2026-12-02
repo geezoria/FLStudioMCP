@@ -14,6 +14,14 @@ from uuid import uuid4
 from .bridge_client import get_client
 
 
+_RESERVED_DEVICE_NAMES = {"CON", "PRN", "AUX", "NUL",
+                          *(f"{prefix}{digit}" for prefix in ("COM", "LPT") for digit in "0123456789¹²³")}
+
+
+def _is_reserved_device_name(name):
+    return name.partition(".")[0].rstrip(" ").upper() in _RESERVED_DEVICE_NAMES
+
+
 def _directory():
     root = os.environ.get("FLMCP_CHECKPOINT_DIR")
     if root:
@@ -23,7 +31,8 @@ def _directory():
 
 
 def _path(name):
-    if not re.fullmatch(r"[\w-][\w .-]{0,99}", name) or name.endswith((".", " ")) or Path(name).is_reserved():
+    if (not re.fullmatch(r"[\w-][\w .-]{0,99}", name) or name.endswith((".", " "))
+            or _is_reserved_device_name(name)):
         raise ValueError("Use a checkpoint name of 1–100 letters, digits, spaces, underscores, dots or hyphens")
     return _directory() / (name + ".json")
 

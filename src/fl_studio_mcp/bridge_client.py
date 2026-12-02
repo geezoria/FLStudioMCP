@@ -18,7 +18,7 @@ from tempfile import NamedTemporaryFile
 from typing import Any
 
 from . import paths
-from .midi_wake import find_wake_sender
+from .midi_wake import CoreMidiVirtualSource, find_wake_sender
 from .protocol import (
     COMMAND_NAME,
     HEARTBEAT_NAME,
@@ -142,10 +142,16 @@ class BridgeClient:
     def _wake_sender(self) -> Callable[[], bool] | None:
         return find_wake_sender()
 
+    def prepare_wake(self) -> None:
+        """Publish the virtual MIDI source before FL receives any tool calls."""
+        self._wake_sender
+
     def close(self) -> None:
-        """Reset MIDI output discovery. The file transport has no connection to close."""
+        """Release any virtual source and reset MIDI discovery."""
         with _request_lock:
-            self.__dict__.pop("_wake_sender", None)
+            sender = self.__dict__.pop("_wake_sender", None)
+            if isinstance(sender, CoreMidiVirtualSource):
+                sender.close()
 
     def _fresh_heartbeat(self) -> dict[str, Any]:
         heartbeat = _read_object(self.heartbeat_file)

@@ -1,8 +1,20 @@
 from copy import deepcopy
+import warnings
 import pytest
 
 from fl_studio_mcp import mix_session as ms
 
+
+def test_checkpoint_reserved_device_names_without_deprecation(tmp_path, monkeypatch):
+    monkeypatch.setenv("FLMCP_CHECKPOINT_DIR", str(tmp_path))
+    with warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter("always", DeprecationWarning)
+        for name in ("con", "CON.txt", "prn.more.txt", "AUX .txt", "NuL", "com0", "CoM9.wav", "lpt0", "LPT9", "COM¹"):
+            with pytest.raises(ValueError):
+                ms._path(name)
+        for name in ("Concert", "COM10", "Session.CON", "lpt7_session"):
+            assert ms._path(name) == tmp_path / (name + ".json")
+    assert not [warning for warning in seen if issubclass(warning.category, DeprecationWarning)]
 
 class Mixer:
     def __init__(self):

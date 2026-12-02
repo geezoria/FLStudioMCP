@@ -15,6 +15,7 @@ Supported actions:
   - transpose                 shift all notes by N semitones
   - humanize                  jitter timing + velocity
   - duplicate                 copy a time-range to another location
+  - set_timeline_selection    set the selection in project bars
   - export_only               no-op, just refresh state file
 """
 
@@ -35,11 +36,16 @@ REQUEST = os.path.join(_script_dir(), "fLMCP_request.json")
 STATE = os.path.join(_script_dir(), "fLMCP_state.json")
 
 
-def _quarters_per_bar():
+def _time_signature():
     num = getattr(flp.score, "tsnum", 0)
     # FL 26.1.7 exposes sixteenths per beat here: 2 for eighths, 8 for halves.
     steps_per_beat = getattr(flp.score, "tsden", 0)
-    return num * steps_per_beat / 4.0 if num and steps_per_beat else 4.0
+    return (num, 16 // steps_per_beat) if num and steps_per_beat in (1, 2, 4, 8, 16) else None
+
+
+def _quarters_per_bar():
+    num, den = _time_signature() or (4, 4)
+    return num * 4.0 / den
 
 
 def _quarters(data, key, default=0):
@@ -60,16 +66,17 @@ def _native_fields(note, values):
             setattr(note, key, bool(values[key]))
 
 
-def _export_state():
+def _export_state(action_state=None):
     ppq = flp.score.PPQ
+    quarters_per_bar = _quarters_per_bar()
     notes = []
     for i in range(flp.score.noteCount):
         n = flp.score.getNote(i)
         notes.append({
             "midi": n.number,
-            "time_bars": (n.time / ppq) / _quarters_per_bar() if ppq else 0,
+            "time_bars": (n.time / ppq) / quarters_per_bar if ppq else 0,
             "time_quarters": n.time / ppq if ppq else 0,
-            "duration_bars": (n.length / ppq) / _quarters_per_bar() if ppq else 0,
+            "duration_bars": (n.length / ppq) / quarters_per_bar if ppq else 0,
             "duration_quarters": n.length / ppq if ppq else 0,
             "velocity": n.velocity,
             "pan": n.pan,
@@ -84,8 +91,8 @@ def _export_state():
             "release": getattr(n, "release", None),
         })
     with open(STATE, "w", encoding="utf-8") as f:
-        json.dump({"ppq": ppq, "quarters_per_bar": _quarters_per_bar(), "noteCount": flp.score.noteCount, "notes": notes},
-                  f, indent=2)
+        json.dump({"ppq": ppq, "quarters_per_bar": quarters_per_bar, "time_signature": _time_signature(),
+                   "noteCount": flp.score.noteCount, "notes": notes, **(action_state or {})}, f, indent=2)
 
 
 def _clear():
@@ -224,6 +231,23 @@ def _edit_notes(req):
             n.number = max(0, min(127, n.number + changes["transpose"]))
 
 
+def _set_timeline_selection(req):
+    if not hasattr(flp.score, "setTimelineSelection"):
+        return {"ok": False, "error": "Piano Roll timeline selection is not supported by this FL Studio version.",
+                "hint": "Select the range in the Piano Roll or upgrade to a build with score.setTimelineSelection."}
+    bar = flp.score.PPQ * _quarters_per_bar()
+    start = round(float(req["start_bars"]) * bar)
+    end = round(float(req["end_bars"]) * bar)
+    try:
+        flp.score.setTimelineSelection(start, end)
+        if hasattr(flp.score, "getTimelineSelection"):
+            start, end = flp.score.getTimelineSelection()
+    except Exception as exc:
+        return {"ok": False, "error": str(exc),
+                "hint": "Check the selected Piano Roll and timeline range, then retry."}
+    return {"ok": True, "start_tick": start, "end_tick": end}
+
+
 def _dispatch(req):
     action = req.get("action", "")
     if action == "clear":
@@ -244,6 +268,8 @@ def _dispatch(req):
         _humanize(req)
     elif action == "duplicate":
         _duplicate(req)
+    elif action == "set_timeline_selection":
+        return {"timeline_selection": _set_timeline_selection(req)}
     elif action == "export_only":
         pass  # just export below
     else:
@@ -262,9 +288,12 @@ def _process_queue():
         content = [content]
     if not isinstance(content, list):
         return
+    action_state = {}
     for req in content:
         try:
-            _dispatch(req)
+            result = _dispatch(req)
+            if result:
+                action_state.update(result)
         except Exception:
             pass
     # clear the queue after we've run through it
@@ -273,12 +302,13 @@ def _process_queue():
             f.write("[]")
     except Exception:
         pass
+    return action_state
 
 
 def apply(form=None):
     """Silent auto-mode — no UI prompts."""
-    _process_queue()
+    action_state = _process_queue()
     try:
-        _export_state()
+        _export_state(action_state)
     except Exception:
         pass

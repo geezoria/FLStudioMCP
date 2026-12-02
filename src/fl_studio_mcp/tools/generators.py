@@ -15,6 +15,7 @@ from pydantic import Field
 from ..bridge_client import RPCError, get_client
 from ..file_bridge import stage_and_run
 from ._meta import ToolRegistrar
+from .piano_roll import _PRChannelDesc
 
 _GenChannelDesc = "0-based global Channel Rack index whose Piano Roll will receive the generated notes."
 _GenPatternDesc = "Optional 1-based pattern index to select before writing; omit/None to write into the currently selected pattern."
@@ -452,14 +453,17 @@ def register(tools: ToolRegistrar) -> None:
             Field(description="Number of times to repeat the 16-step groove (>= 1, default 1)."),
         ] = 1,
         clear_first: Annotated[bool, Field(description=_GenClearDesc)] = True,
+        channel: Annotated[int | None, Field(description=_PRChannelDesc)] = None,
+        pattern: Annotated[int | None, Field(description=_GenPatternDesc)] = None,
     ) -> dict[str, Any]:
-        """Write a 16-step drum groove as individual MIDI notes into the currently open single-channel Piano Roll.
+        """Write a 16-step drum groove as individual MIDI notes into a single-channel Piano Roll.
 
         Use this for single-channel multi-pad drum instruments (such as FPC—inspect pads
         with `plugin_fpc_pads` first—or when the MIDI bridge is offline). Prefer
         `gen_emit_drum_pattern_step_seq` when driving separate Kick/Snare/Hat Channel Rack
         samplers via the step sequencer, or `gen_emit_dnb_groove` for 2-bar 32-step Drum &
-        Bass breakbeats. Open the target drum channel's Piano Roll first (`ui_open_piano_roll_for_channel`).
+        Bass breakbeats. Pass the channel and pattern to select the destination, or use the
+        currently open Piano Roll.
         """
         if style not in DRUM_PATTERNS:
             raise ValueError(f"unknown drum style: {style}; see gen_list_drum_patterns")
@@ -488,7 +492,7 @@ def register(tools: ToolRegistrar) -> None:
                         "duration": step_bars * 0.95,
                         "velocity": 0.9 if drum == "kick" else 0.78,
                     })
-        return _emit_notes_to_piano_roll(notes, clear_first=clear_first)
+        return _emit_notes_to_piano_roll(notes, clear_first=clear_first, channel=channel, pattern=pattern)
 
     @tools.write("Write Drum Steps to Sequencer", destructive=True, idempotent=True)
     def gen_emit_drum_pattern_step_seq(

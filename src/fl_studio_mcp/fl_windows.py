@@ -271,10 +271,23 @@ end tell
     try:
         result = subprocess.run(["/usr/bin/osascript", "-e", script], capture_output=True,
                                 text=True, timeout=2)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return {"ok": False, "reason": str(exc)}
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "reason": "macOS did not answer the shortcut request. Check for a System Events permission prompt."}
+    except OSError:
+        return {"ok": False, "reason": "Could not start macOS shortcut automation. Run ComposeWithLLM from the Piano Roll Tools menu."}
     if result.returncode:
-        return {"ok": False, "reason": result.stderr.strip() or "FL Studio unavailable"}
+        stderr = result.stderr.casefold()
+        if "assistive access" in stderr or "accessibility" in stderr or "-1719" in stderr:
+            reason = "Allow Accessibility for the calling app in System Settings > Privacy & Security, then retry with FL Studio frontmost."
+        elif "-1743" in stderr or "not authorized to send apple events" in stderr:
+            reason = "Allow the calling app to control System Events in System Settings > Privacy & Security > Automation."
+        elif "not frontmost" in stderr:
+            reason = "Bring FL Studio to the front and open the target Piano Roll."
+        elif "can't get" in stderr or "can’t get" in stderr or "process not found" in stderr:
+            reason = "Open FL Studio and its Piano Roll, then retry the shortcut."
+        else:
+            reason = "macOS could not trigger the Piano Roll shortcut. Run ComposeWithLLM from the Tools menu."
+        return {"ok": False, "reason": reason}
     return {"ok": True, "trigger": "hotkey"}
 
 

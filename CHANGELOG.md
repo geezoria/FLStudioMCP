@@ -10,6 +10,14 @@ All notable changes to fLMCP are documented here. This project adheres to
 - Add named colors, bulk Mixer edits, and a Mixer organization preview with optional stem buses.
 - Expand Mix Doctor with EQ, effect-order, and ungrouped-stem checks, and expand the stock
   FX catalog to 11 chains.
+- Import Standard MIDI Files (formats 0 and 1) into a Piano Roll and export note timing,
+  velocity, tempo and meter to a format 0 MIDI file using the standard library.
+- Create a virtual CoreMIDI wake source on macOS when no matching destination exists, and
+  translate shortcut permission and focus errors into recovery instructions.
+- Add channel and pattern targeting to voice and drum-note piano-roll writers.
+- Add capability-gated Loop Starter rerolls, Playlist tool selection and Piano Roll
+  timeline selection.
+- Validate reserved checkpoint names without the deprecated `Path.is_reserved()`.
 
 ## [0.6.1] — 2026-11-29
 

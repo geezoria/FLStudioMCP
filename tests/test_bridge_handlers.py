@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import importlib.util
 import pathlib
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -29,6 +31,43 @@ def _load_bridge():
 
 
 bridge = _load_bridge()
+
+
+@pytest.mark.parametrize(("target", "suffix", "index"), [
+    ("loop", "Loop", -1), ("steps", "Steps", 2), ("sample", "Sample", 0),
+])
+def test_loop_starter_reroll_dispatch_and_version_gate(monkeypatch, target, suffix, index):
+    channels = SimpleNamespace(channelCount=Mock(return_value=3))
+    monkeypatch.setattr(bridge, "channels", channels)
+    params = {"index": index, "target": target}
+    action = "channels.rerollLoopStarter"
+    result = bridge._execute(action, params)
+    assert not result["ok"] and result["hint"] and suffix in result["hint"]
+    reroll = Mock()
+    setattr(channels, "rerollLoopStarter" + suffix, reroll)
+    assert bridge._execute(action, params) == {"ok": True, **params}
+    reroll.assert_called_once_with(index, True)
+    with pytest.raises(ValueError, match="global channel"):
+        bridge._execute(action, {**params, "index": 3})
+    with pytest.raises(ValueError, match="target"):
+        bridge._execute(action, {**params, "target": "other"})
+
+
+def test_playlist_select_tool_ids_and_version_gate(monkeypatch):
+    playlist = SimpleNamespace()
+    monkeypatch.setattr(bridge, "playlist", playlist)
+    action = "playlist.selectTool"
+    result = bridge._execute(action, {"tool": "pencil"})
+    assert not result["ok"] and "2025.2.4" in result["hint"]
+    playlist.selectTool = Mock()
+    for tool_id, name in enumerate(("pencil", "brush", "delete", "paint_drum", "select",
+                                    "zoom", "slice", "playback", "slip", "mute", "step")):
+        assert bridge._execute(action, {"tool": name}) == {"ok": True, "tool": name, "tool_id": tool_id}
+        playlist.selectTool.assert_called_with(tool_id)
+    monkeypatch.setattr(bridge, "midi", SimpleNamespace(EETool_Pencil=50))
+    assert bridge._execute(action, {"tool": "pencil"})["tool_id"] == 50
+    with pytest.raises(ValueError, match="Unknown Playlist tool"):
+        bridge._execute(action, {"tool": "select_notes"})
 
 
 # (action, params) pairs covering every handler touched in the 0.2.0 fixes.

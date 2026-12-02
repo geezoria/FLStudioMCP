@@ -83,7 +83,17 @@ def build_app() -> MCPServer:
 
 def main() -> None:
     app = build_app()
-    app.run()
+    if sys.platform == "darwin":
+        from .bridge_client import get_client
+
+        client = get_client()
+        client.prepare_wake()
+        try:
+            app.run()
+        finally:
+            client.close()
+    else:
+        app.run()
 
 
 if __name__ == "__main__":

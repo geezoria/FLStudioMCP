@@ -23,11 +23,16 @@ Requirements on user side:
 
 from __future__ import annotations
 
+import math
+from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from .. import midi_io
+from ..bridge_client import get_client
 from ..file_bridge import stage_and_run
+from ..protocol import RPCError
 from ._meta import ToolRegistrar
 
 _PRChannelDesc = (
@@ -308,6 +313,105 @@ def register(tools: ToolRegistrar) -> None:
         """
         return stage_and_run([{"action": "export_only"}], wait_sec=5.0,
                              channel=channel, pattern=pattern)
+
+    @tools.write("Import MIDI File to Piano Roll", destructive=True)
+    def piano_roll_import_midi(
+        path: Annotated[str, Field(description="Local path to a Standard MIDI File (.mid), format 0 or 1.")],
+        channel: Annotated[int | None, Field(description=_PRChannelDesc)] = None,
+        pattern: Annotated[int | None, Field(description=_PRPatternDesc)] = None,
+        track: Annotated[int | None, Field(description="Optional 0-based MIDI file track index; omit to combine all tracks.")] = None,
+        channel_filter: Annotated[int | None, Field(description="Optional source MIDI channel 0..15; omit to import all source channels.")] = None,
+        offset_bars: Annotated[float, Field(description="Signed offset in bars added to every note start; negative values shift notes earlier and clip at bar 0.")] = 0.0,
+        max_bars: Annotated[float | None, Field(description="Optional positive end position in bars, measured from 0 after applying the offset. Notes crossing this point are shortened.")] = None,
+        clear_first: Annotated[bool, Field(description="If true, replace the target Piano Roll notes; the default appends the imported notes.")] = False,
+    ) -> dict[str, Any]:
+        """Import notes from a local format 0 or format 1 MIDI file into one FL Studio Piano Roll.
+
+        The file's first time signature defines source bar positions, which are mapped to
+        bars in the target pattern. Project tempo and meter remain as configured in FL.
+        Use `piano_roll_add_notes` for inline note data or `piano_roll_export_midi` to save a
+        Piano Roll as a MIDI file. Pass a channel and pattern to select the destination.
+        """
+        source = midi_io.read_midi(path, track=track, channel_filter=channel_filter,
+                                   offset_bars=offset_bars, max_bars=max_bars)
+        notes = source.pop("notes")
+        actions = [{"action": "clear"}] if clear_first else []
+        actions.append({"action": "add_notes", "notes": notes})
+        result = stage_and_run(actions, channel=channel, pattern=pattern, require_target=True)
+        return {**result, "source": source, "import_note_count": len(notes)}
+
+    @tools.write("Export Piano Roll to MIDI File", destructive=True)
+    def piano_roll_export_midi(
+        output_path: Annotated[str, Field(description="Local destination .mid file path. Creates parent folders and replaces an existing file.")],
+        channel: Annotated[int | None, Field(description=_PRChannelDesc)] = None,
+        pattern: Annotated[int | None, Field(description=_PRPatternDesc)] = None,
+        bpm: Annotated[float | None, Field(description="Optional tempo override in BPM; omit for the current FL project tempo, or 120 BPM with the controller offline.")] = None,
+        track_name: Annotated[str | None, Field(description="Optional label embedded in the MIDI track, default 'fLMCP Export'.")] = None,
+    ) -> dict[str, Any]:
+        """Save the notes in one FL Studio Piano Roll to a local format 0 MIDI file.
+
+        The file contains note pitches, start times, lengths, velocities, and tempo and
+        meter metadata. Use `piano_roll_read` to inspect native FL note fields in place
+        or `piano_roll_import_midi` to load notes from a Standard MIDI File.
+        """
+        result = stage_and_run([{"action": "export_only"}], wait_sec=5.0,
+                               channel=channel, pattern=pattern, require_target=True)
+        if not result["ok"]:
+            return result
+        state = result["state"]
+        meter = state.get("time_signature") or (4, 4)
+        if bpm is None:
+            try:
+                client = get_client()
+                status = client.call("transport.status")
+                bpm = status.get("bpm")
+                if bpm is None or not state.get("time_signature"):
+                    metadata = client.call("project.metadata")
+                    bpm = bpm if bpm is not None else metadata.get("tempo")
+                    meter = metadata.get("time_signature") or meter
+            except RPCError:
+                if bpm is None:
+                    meter = (4, 4)
+            if bpm is None:
+                bpm = 120.0
+        # Preserve quarter-note timing even when using fallback meter metadata.
+        notes = [
+            {"midi": n["midi"], "time": n["time_quarters"],
+             "duration": n["duration_quarters"], "velocity": n["velocity"]}
+            if "time_quarters" in n and "duration_quarters" in n else n
+            for n in state["notes"]
+        ]
+        path = Path(output_path).expanduser().absolute()
+        written = midi_io.write_midi(path, notes, bpm=bpm, time_signature=meter,
+                                     track_name="fLMCP Export" if track_name is None else track_name)
+        return {"ok": True, "output_path": str(path), "note_count": len(notes), "bpm": bpm,
+                "time_signature": meter, "bytes_written": written}
+
+    @tools.write("Set Piano Roll Timeline Selection", idempotent=True)
+    def piano_roll_set_timeline_selection(
+        start_bars: Annotated[float, Field(description="Inclusive selection start in 0-based project bars (>= 0).")],
+        end_bars: Annotated[float, Field(description="Selection end in 0-based project bars; must be greater than or equal to start_bars.")],
+        channel: Annotated[int | None, Field(description=_PRChannelDesc)] = None,
+        pattern: Annotated[int | None, Field(description=_PRPatternDesc)] = None,
+    ) -> dict[str, Any]:
+        """Set the selected range on the FL Studio Piano Roll timeline using project bars.
+
+        This changes the editor timeline selection on FL versions that expose the setter.
+        Use `arrangement_set_selection` for a Playlist playback range and
+        `piano_roll_edit_notes` to change note data within a range.
+        """
+        if not (math.isfinite(start_bars) and math.isfinite(end_bars) and 0 <= start_bars <= end_bars):
+            raise ValueError("Timeline selection requires finite bars with 0 <= start_bars <= end_bars")
+        result = stage_and_run([{"action": "set_timeline_selection", "start_bars": start_bars,
+                                 "end_bars": end_bars}],
+                               channel=channel, pattern=pattern, require_target=True)
+        if not result["ok"]:
+            return result
+        selection = result["state"].get("timeline_selection")
+        if selection is None:
+            selection = {"ok": False, "error": "The installed piano-roll script did not report a selection.",
+                         "hint": "Run flmcp install to update ComposeWithLLM.pyscript, then retry."}
+        return {**result, **selection}
 
     @tools.write("Quantize Piano Roll Notes", destructive=True)
     def piano_roll_quantize(

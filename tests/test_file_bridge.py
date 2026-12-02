@@ -184,3 +184,81 @@ def test_generator_emits_project_bars_without_controller(monkeypatch):
     assert actions == [{"action": "clear"}, {"action": "add_notes", "notes": [
         {"midi": 64, "time_bars": 1.5, "duration_bars": .5, "velocity": .8}]}]
     assert target == {"channel": 3, "pattern": 2}
+
+
+def test_timeline_selection_roundtrip_and_missing_api(tmp_path, monkeypatch):
+    import json
+    import runpy
+    import sys
+    from pathlib import Path
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import pytest
+
+    from fl_studio_mcp import fl_windows
+    from fl_studio_mcp.tools import piano_roll
+
+    source = Path(__file__).parents[1] / "fl_bridge/piano_roll/ComposeWithLLM.pyscript"
+    installed = tmp_path / source.name
+    installed.write_bytes(source.read_bytes())
+    monkeypatch.setitem(file_bridge.__dict__, "PR_DIR", tmp_path)
+    score = SimpleNamespace(PPQ=96, tsnum=7, tsden=2, noteCount=0)
+    monkeypatch.setitem(sys.modules, "flpianoroll", SimpleNamespace(score=score))
+    script = runpy.run_path(str(installed))
+
+    def trigger(*_):
+        script["apply"]()
+        return {"ok": True, "steps": 4}
+
+    monkeypatch.setattr(fl_windows, "run_piano_roll_script", trigger)
+    open_target = Mock(return_value={"opened": True, "channel": 3, "pattern": 2})
+    monkeypatch.setattr(file_bridge, "open_piano_roll", open_target)
+    registered = {}
+    registrar = SimpleNamespace(
+        read=lambda *a, **k: lambda func: func,
+        write=lambda *a, **k: lambda func: registered.setdefault(func.__name__, func),
+    )
+    piano_roll.register(registrar)
+    select = registered["piano_roll_set_timeline_selection"]
+    result = select(0.25, 1.5, channel=3, pattern=2)
+    assert not result["ok"] and "not supported" in result["error"] and result["hint"]
+    score.setTimelineSelection = Mock()
+    score.getTimelineSelection = Mock(return_value=(84, 504))
+    result = select(0.25, 1.5, channel=3, pattern=2)
+    assert result["ok"] and (result["start_tick"], result["end_tick"]) == (84, 504)
+    score.setTimelineSelection.assert_called_once_with(84, 504)
+    open_target.assert_called_with(3, 2)
+    assert result["state"]["time_signature"] == [7, 8]
+    with pytest.raises(ValueError, match="finite bars"):
+        select(1, .5)
+    assert json.loads((tmp_path / "fLMCP_request.json").read_text()) == []
+
+
+def test_drum_and_voice_tools_forward_explicit_piano_roll_routing(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from fl_studio_mcp.tools import generators, voice
+
+    registered = {}
+    registrar = SimpleNamespace(
+        read=lambda *a, **k: lambda func: func,
+        write=lambda *a, **k: lambda func: registered.setdefault(func.__name__, func),
+    )
+    voice.register(registrar)
+    generators.register(registrar)
+    stage = Mock(return_value={"ok": True})
+    monkeypatch.setattr(voice, "stage_and_run", stage)
+    monkeypatch.setattr(generators, "stage_and_run", stage)
+    note = {"midi": 60, "start_sec": 0.5, "duration_sec": 0.25}
+    monkeypatch.setattr(voice, "_check_deps", lambda *a, **k: None)
+    monkeypatch.setattr(voice, "record_wav", lambda *a, **k: "mic.wav")
+    monkeypatch.setattr(voice, "_transcribe", lambda *a, **k: [voice.Note(**note, velocity=1, confidence=1)])
+    for name, args in (
+        ("voice_to_piano_roll", {}), ("voice_notes_to_piano_roll", {"notes": [note]}),
+        ("gen_emit_drum_pattern_notes", {}),
+    ):
+        assert registered[name](channel=4, pattern=3, **args)["ok"]
+        _, kwargs = stage.call_args
+        assert (kwargs["channel"], kwargs["pattern"]) == (4, 3)

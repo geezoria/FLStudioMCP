@@ -11,6 +11,19 @@ from ._meta import ToolRegistrar
 
 
 def register(tools: ToolRegistrar) -> None:
+    @tools.write("Reroll Loop Starter Content", destructive=True)
+    def channel_reroll_loop_starter(
+        index: Annotated[int, Field(description="0-based global Channel Rack index, or -1 (default) to reroll all applicable Loop Starter channels.")] = -1,
+        target: Annotated[Literal["loop", "steps", "sample"], Field(description="Reroll the Loop Starter audio loop, step pattern, or sample respectively (default loop).")] = "loop",
+    ) -> dict[str, Any]:
+        """Randomize a Loop Starter loop, step pattern, or sample using FL Studio's native reroll.
+
+        Use `channel_all` to find the global channel index, or use
+        `channel_set_step_sequence` for deterministic edits to a regular Channel Rack grid.
+        Each reroll requires the corresponding native API in the installed FL version.
+        """
+        return get_client().call("channels.rerollLoopStarter", index=index, target=target)
+
     @tools.read("Count Channels")
     def channel_count(
         global_count: Annotated[

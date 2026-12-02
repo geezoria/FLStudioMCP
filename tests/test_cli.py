@@ -89,6 +89,9 @@ class _FakeBridge:
             raise self.error
         return self.result
 
+    def close(self):
+        pass
+
 
 def test_doctor_accepts_wake_only_bridge_with_stale_heartbeat(tmp_path, monkeypatch, capsys):
     """FL 2026 never calls OnIdle, so the heartbeat ages between calls; ping decides."""
@@ -207,10 +210,13 @@ def test_mac_doctor_and_script_repair(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("FLMCP_USER_DATA_DIR", str(tmp_path))
     monkeypatch.setattr(cli.sys, "platform", "darwin")
     monkeypatch.setattr(cli, "midi_output_names", lambda: ["Keyboard"])
+    monkeypatch.setattr(cli, "virtual_wake_available", lambda: True)
+    monkeypatch.delenv("FLMCP_MIDI_PORT", raising=False)
     monkeypatch.setattr(cli, "fl_instance_count", lambda: 0)
     cli.main(["doctor", "--fix"])
     out = capsys.readouterr().out
-    assert "IAC Driver" in out and "is not running" in out
+    assert "zero-config virtual CoreMIDI source 'fLMCP' is available" in out
+    assert "IAC Driver bus is optional" in out and "is not running" in out
     piano = cli.paths.piano_roll_dir() / cli.PIANO_ROLL_SCRIPT
     piano.write_text("old")
     monkeypatch.setattr(cli, "midi_output_names", lambda: ["IAC Bus 1"])
@@ -219,6 +225,27 @@ def test_mac_doctor_and_script_repair(tmp_path, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "wake port available: IAC Bus 1" in out and "2 FL Studio instances" in out
     assert piano.read_bytes() == (cli.bundled_bridge_dir() / "piano_roll" / piano.name).read_bytes()
+
+
+def test_mac_doctor_does_not_create_a_second_virtual_source(tmp_path, monkeypatch, capsys):
+    from unittest.mock import Mock
+
+    from fl_studio_mcp import bridge_client
+
+    monkeypatch.setenv("FLMCP_USER_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("FLMCP_MIDI_PORT", "virtual")
+    monkeypatch.setattr(cli.sys, "platform", "darwin")
+    monkeypatch.setattr(cli, "midi_output_names", lambda: ["IAC Bus 1"])
+    monkeypatch.setattr(cli, "virtual_wake_available", lambda: True)
+    monkeypatch.setattr(cli, "fl_instance_count", lambda: 1)
+    unexpected_client = Mock()
+    monkeypatch.setattr(bridge_client, "BridgeClient", unexpected_client)
+    cli.install_fl_files()
+    (cli.paths.bridge_dir() / "mcp_heartbeat.json").write_text(json.dumps({"ts": time.time() - 60}))
+    assert cli.main(["doctor"]) == 0
+    out = capsys.readouterr().out
+    assert "virtual CoreMIDI source 'fLMCP'" in out and "Run fl_ping in your AI app" in out
+    unexpected_client.assert_not_called()
 
 
 def test_loopmidi_winget_opt_in_and_error_fallback(tmp_path, monkeypatch, capsys):

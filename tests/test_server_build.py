@@ -25,7 +25,7 @@ def default_toolsets(monkeypatch):
 def test_build_app():
     app = build_app()
     tools = run(app.list_tools)
-    assert len(tools) == 192
+    assert len(tools) == 197
     names = {t.name for t in tools}
     from fl_studio_mcp.tools._toolsets import UNSUPPORTED
     assert names.isdisjoint(UNSUPPORTED)
@@ -40,8 +40,9 @@ def test_build_app():
         "mixer_set_volume", "mixer_set_eq_band", "mixer_route",
         "plugin_find_param", "plugin_list_mixer_track",
         "piano_roll_add_notes", "piano_roll_add_arpeggio", "piano_roll_humanize",
-        "piano_roll_clear", "piano_roll_read",
-        "playlist_add_marker",
+        "piano_roll_clear", "piano_roll_read", "piano_roll_import_midi", "piano_roll_export_midi",
+        "piano_roll_set_timeline_selection", "channel_reroll_loop_starter",
+        "playlist_add_marker", "playlist_select_tool",
         "arrangement_set_selection", "arrangement_clear_selection",
         "automation_record_tempo", "automation_record_plugin_param",
         "project_save", "project_undo", "project_render",
@@ -64,7 +65,9 @@ def test_piano_roll_tools_accept_channel_and_pattern():
     app = build_app()
     tools = {t.name: t for t in run(app.list_tools)}
     for name in ("piano_roll_add_notes", "piano_roll_clear", "piano_roll_quantize",
-                 "audio_melody_to_piano_roll", "gen_emit_dnb_groove", "song_to_dnb_flip"):
+                 "audio_melody_to_piano_roll", "gen_emit_dnb_groove", "song_to_dnb_flip",
+                 "voice_to_piano_roll", "voice_notes_to_piano_roll", "gen_emit_drum_pattern_notes",
+                 "piano_roll_import_midi", "piano_roll_export_midi", "piano_roll_set_timeline_selection"):
         props = tools[name].input_schema.get("properties", {})
         assert "channel" in props, f"{name} missing channel param"
         assert "pattern" in props, f"{name} missing pattern param"
@@ -79,7 +82,7 @@ def test_mcp_discovery_and_pure_tool():
             assert client.server_info.website_url == "https://github.com/geezoria/FLStudioMCP"
 
             tools = {tool.name: tool for tool in (await client.list_tools()).tools}
-            assert len(tools) == 192
+            assert len(tools) == 197
             for tool in tools.values():
                 assert tool.title and tool.title.strip()
                 assert tool.description and tool.description.strip()
@@ -159,14 +162,14 @@ def test_mcp_prompts_list_and_render():
                          "mixer_apply_intent", "mixer_list_intents", "mixer_bulk", "mixer_organize"},
          {"channel_all", "gen_emit_bassline", "project_new"}),
         ("unsupported", "", 11, {"project_new", "plugin_set_preset"}, {"project_render"}),
-        ("all,unsupported", "", 201, {"project_new", "project_render"}, set()),
+        ("all,unsupported", "", 206, {"project_new", "project_render"}, set()),
         ("core", "", 29, {"transport_tap_tempo", "project_undo", "project_save"},
          {"project_render", "channel_all"}),
         (" patterns, MIXER ", "", 54, {"pattern_list", "mixer_get_eq", "mixer_organize"},
          {"fl_bridge_info", "channel_all", "transport_play"}),
         ("core, patterns", "project_save, pattern_list", 43, {"pattern_create", "transport_play"},
          {"project_save", "pattern_list"}),
-        ("all", "fl_ping, gen_chord_notes", 190, {"channel_all"}, {"fl_ping", "gen_chord_notes"}),
+        ("all", "fl_ping, gen_chord_notes", 195, {"channel_all"}, {"fl_ping", "gen_chord_notes"}),
     ],
 )
 def test_toolset_selection(monkeypatch, selection, disabled, count, present, absent):
@@ -341,7 +344,7 @@ def test_tool_schema_and_description_quality(monkeypatch):
     async def exercise():
         async with Client(build_app()) as client:
             tools = (await client.list_tools()).tools
-            assert len(tools) == 201
+            assert len(tools) == 206
             for tool in tools:
                 doc = tool.description or ""
                 assert len(doc) >= 120, f"{tool.name} description too short ({len(doc)} chars)"

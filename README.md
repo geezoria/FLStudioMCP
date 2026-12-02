@@ -22,7 +22,7 @@ window — trap groove + hi-hat rolls, hands-free piano roll, stock FX/EQ/Limite
 real units, live peak metering, and CLI render + BS.1770 loudness analysis; nothing
 was clicked by hand.</sub>
 
-- **188 default tools, 7 resources, 6 guided prompts**, with MCP tool annotations
+- **197 default tools, 7 resources, 6 guided prompts**, with MCP tool annotations
   (read-only / destructive) so clients can auto-approve safe calls.
 - **Works in FL Studio 2025 and 2026's sandboxed Python.** No sockets or threads
   inside FL — a file transport with an optional MIDI wake-up (see
@@ -68,7 +68,13 @@ This:
    VS Code and Codex CLI** where it finds them (existing configs are backed up to
    `*.flmcp.bak`). Select one with `--client codex` or skip registration with `--no-clients`.
 
-On Windows, `flmcp install --install-loopmidi` can install loopMIDI through winget. On macOS, open **Audio MIDI Setup → MIDI Studio → IAC Driver**, enable **Device is online**, then enable the bus in FL’s MIDI settings and choose **fLMCP Bridge**. Set `FLMCP_MIDI_PORT` to the destination’s full name to select a particular bus.
+On Windows, `flmcp install --install-loopmidi` can install loopMIDI through winget.
+On macOS, start the fLMCP server from your AI app, then enable **fLMCP** under
+**Options → MIDI Settings → Input** and select **fLMCP Bridge** as the controller type.
+The server creates a virtual CoreMIDI source while it is running if it finds no matching
+destination. For a persistent port, enable an **IAC Driver** bus in Audio MIDI Setup.
+Set `FLMCP_MIDI_PORT` to select an existing destination by name or name the fallback
+source. Set it to `virtual` to always create the virtual source named **fLMCP**.
 
 **2. Start FL Studio.** The bridge loads with FL; `uvx flmcp-studio doctor` should say
 *All good*.
@@ -85,6 +91,16 @@ taking over the mouse, the keyboard or the window focus. On macOS, open the
 piano roll and run *Tools → Scripts → ComposeWithLLM* once. Keep FL frontmost
 and allow Accessibility for the calling app so it can repeat the script with
 `Cmd+Opt+Y`. If auto-triggering fails, the tool reports how to run it manually.
+
+`piano_roll_import_midi` reads Standard MIDI Files (format 0 or 1) and maps notes
+into the target pattern's bars. Filter by MIDI track or channel, shift and trim the
+import, or append to the target Piano Roll. `piano_roll_export_midi` saves one Piano Roll
+as a format 0 `.mid` file with its note timing, tempo, and meter. Both tools accept the
+target channel and pattern and require only the standard Python library for MIDI file I/O.
+
+On FL builds that expose the native APIs, `channel_reroll_loop_starter` rerolls
+loops, steps, or samples, `playlist_select_tool` switches editing tools, and
+`piano_roll_set_timeline_selection` selects a bar range in the Piano Roll.
 
 **3. Restart your AI app and say *"ping FL Studio"*.** If it can't connect:
 
@@ -184,7 +200,7 @@ groups at startup with environment variables:
 
 | Variable | Example | Effect |
 | --- | --- | --- |
-| `FLMCP_TOOLSETS` | `lean` · `core` · `transport,mixer,piano_roll` | Presets: `all` (188 supported tools), `lean` (52), `core` (29), `mix` (54). Add `unsupported` explicitly for legacy placeholders. |
+| `FLMCP_TOOLSETS` | `lean` · `core` · `transport,mixer,piano_roll` | Presets: `all` (197 supported tools), `lean` (52), `core` (29), `mix` (58). Add `unsupported` explicitly for legacy placeholders. |
 | `FLMCP_DISABLE_TOOLS` | `fl_call_raw,project_render` | Remove individual tools. |
 | `FLMCP_USER_DATA_DIR` | `D:\Image-Line` | FL's user data folder, when it isn't found automatically (registry, OneDrive Documents). |
 | `FLMCP_BRIDGE_DIR` | | The bridge folder, when it isn't under the user data folder. |
@@ -204,7 +220,7 @@ are welcome.
 
 | | **fLMCP** | [karl-andres](https://github.com/karl-andres/fl-studio-mcp) | [rosasynthesiz](https://github.com/rosasynthesiz/flstudio-mcp) | [Rtur2003](https://github.com/Rtur2003/FL-MCP) |
 | --- | --- | --- | --- | --- |
-| Tools | 188 by default in 15 groups (`lean` 52, `core` 29, `mix` 54) | 61 | 90 | 14 multi-action tools (about 4k tokens) |
+| Tools | 197 by default in 15 groups (`lean` 52, `core` 29, `mix` 58) | 61 | 90 | 14 multi-action tools (about 4k tokens) |
 | Install | `uvx flmcp-studio install` from PyPI, the MCP Registry, a one-click `.mcpb` for Claude Desktop | from source | from git (the PyPI package is the older v1) | from source, `fl-mcp onboard` |
 | Windows MIDI ports | one loopMIDI port, used only to wake the bridge; commands travel as files | loopMIDI | two loopMIDI ports | one loopMIDI port |
 | Piano-roll notes | filtered edits, slide and portamento in project bars. Windows Tools menu and macOS repeat-script shortcut | hotkey, after one manual run | run `MCP_Apply` by hand once per session | opt-in desktop macro, or by hand |
@@ -227,6 +243,16 @@ Where others go further:
 
 - [rosasynthesiz](https://github.com/rosasynthesiz/flstudio-mcp) tracks every
   individual edit in a per-action rollback log and offers broader processing intents.
+
+### Mixer workflows
+
+- `mixer_list_intents` lists 15 calibrated FX intents. `mixer_apply_intent` previews
+  stock plugin settings in real units and can measure input peaks to set a level-aware
+  compressor threshold. Apply the preview with a mixer checkpoint for rollback.
+- Mix Doctor v3 (`mixer_diagnose`) checks EQ, effect order, and ungrouped stems alongside
+  level and routing issues.
+- `mixer_bulk` edits selected inserts by name, color, or index. `mixer_organize` previews
+  track grouping, renaming, coloring, and optional stem buses before applying.
 - [Rtur2003](https://github.com/Rtur2003/FL-MCP) generates `.flp` projects from
   scratch and keeps a compact 14-tool schema (~4k tokens).
 - [CryptoJones](https://github.com/CryptoJones/FL-Studio-MCP-Server) edits `.flp`
@@ -274,7 +300,7 @@ MP3 decoding needs `ffmpeg` on `PATH`.
   stale commands from an earlier session are ignored, and calls are serialized
   with a cross-process lock.
 - **Why MIDI wake?** A CC 119 message on channel 16 sent to the `fLMCP`
-  loopMIDI port or macOS IAC bus triggers `OnMidiMsg` immediately, so round-trips stay in the
+  loopMIDI port, CoreMIDI virtual source, or macOS IAC bus triggers `OnMidiMsg` immediately, so round-trips stay in the
   tens of milliseconds (median ≈ 40 ms measured on FL 2026). FL 2026 does not
   call the script's `OnIdle` at all in our tests, so there **the wake port is
   required**, not just faster.
@@ -291,7 +317,7 @@ Details: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · what FL's API can't d
 | | Windows | macOS |
 | --- | :-: | :-: |
 | Controller bridge (transport, mixer, channels, plugins…) | ✅ | ✅ (set `FLMCP_BRIDGE_DIR` if auto-detection fails) |
-| MIDI wake (required on FL 2026) | ✅ loopMIDI | CoreMIDI with an enabled IAC bus |
+| MIDI wake (required on FL 2026) | ✅ loopMIDI | CoreMIDI virtual source or an enabled IAC bus |
 | `flmcp install` client registration | ✅ | ✅ |
 | Automatic controller assignment | ✅ | manual |
 | Piano-roll writing (script runs automatically) | ✅ | Best-effort `Cmd+Opt+Y` in frontmost FL. First run and permission fallback use the Tools menu. |

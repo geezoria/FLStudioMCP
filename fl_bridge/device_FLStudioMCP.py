@@ -854,6 +854,22 @@ def h_channels_set_swing(p):
     return {"ok": True, "swing": round(float(channels.getSwing()), 4)}
 
 
+def h_channels_reroll_loop_starter(p):
+    target = p.get("target", "loop")
+    methods = {"loop": "rerollLoopStarterLoop", "steps": "rerollLoopStarterSteps",
+               "sample": "rerollLoopStarterSample"}
+    if target not in methods:
+        raise ValueError("Loop Starter target must be loop, steps or sample")
+    method = methods[target]
+    if not hasattr(channels, method):
+        return _unsupported(f"Loop Starter {target} reroll", f"an FL Studio version with channels.{method}")
+    index = p.get("index", -1)
+    if type(index) is not int or not -1 <= index < channels.channelCount(True):
+        raise ValueError("Loop Starter index must be -1 (all) or a valid global channel index")
+    getattr(channels, method)(index, True)
+    return {"ok": True, "index": index, "target": target}
+
+
 def h_channels_info(p):
     return _ch_info(int(p["index"]))
 
@@ -1956,6 +1972,24 @@ def h_playlist_count(_):
     return {"count": playlist.trackCount()}
 
 
+def h_playlist_select_tool(p):
+    if not hasattr(playlist, "selectTool"):
+        return _unsupported("Playlist tool selection", "FL Studio 2025.2.4 or newer")
+    tools = {
+        "pencil": ("Pencil", 0), "brush": ("Brush", 1), "delete": ("Del", 2),
+        "paint_drum": ("IP", 3), "select": ("Sel", 4), "zoom": ("Zoom", 5),
+        "slice": ("Cut", 6), "playback": ("Play", 7), "slip": ("Slip", 8),
+        "mute": ("Mute", 9), "step": ("Step", 10),
+    }
+    tool = p["tool"]
+    if tool not in tools:
+        raise ValueError("Unknown Playlist tool; choose " + ", ".join(tools))
+    name, default = tools[tool]
+    tool_id = getattr(midi, "EETool_" + name, default)
+    playlist.selectTool(tool_id)
+    return {"ok": True, "tool": tool, "tool_id": tool_id}
+
+
 def h_playlist_track_info(p):
     return _pl_info(int(p["track"]))
 
@@ -2752,6 +2786,7 @@ _HANDLERS = {
     "channels.count": h_channels_count,
     "channels.getSwing": h_channels_get_swing,
     "channels.setSwing": h_channels_set_swing,
+    "channels.rerollLoopStarter": h_channels_reroll_loop_starter,
     "channels.info": h_channels_info,
     "channels.all": h_channels_all,
     "channels.selected": h_channels_selected,
@@ -2815,6 +2850,7 @@ _HANDLERS = {
     "plugins.listMixerTrack": h_plugins_list_mixer_track,
     # playlist
     "playlist.trackCount": h_playlist_count,
+    "playlist.selectTool": h_playlist_select_tool,
     "playlist.trackInfo": h_playlist_track_info,
     "playlist.allTracks": h_playlist_all_tracks,
     "playlist.setTrackName": h_playlist_set_track_name,
