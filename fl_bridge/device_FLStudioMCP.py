@@ -114,33 +114,50 @@ def _log(msg):
         pass
 
 
-def _color_to_int(color):
-    """Convert '#RRGGBB', 'rgb(r,g,b)', [r,g,b] or int to FL's colour integer.
+_NAMED_COLORS = {
+    "red": 0xFF0000, "orange": 0xFFA500, "yellow": 0xFFFF00,
+    "green": 0x008000, "teal": 0x008080, "cyan": 0x00FFFF,
+    "blue": 0x0000FF, "indigo": 0x4B0082, "purple": 0x800080,
+    "pink": 0xFFC0CB, "magenta": 0xFF00FF, "white": 0xFFFFFF,
+    "gray": 0x808080, "grey": 0x808080, "dark": 0x24282C,
+    "gold": 0xFFD700, "lime": 0x00FF00,
+}
+
+
+def _color_to_int(color, strict=False):
+    """Convert a named color, '#RRGGBB', 'rgb(r,g,b)', [r,g,b] or int to FL's colour integer.
 
     FL Studio stores colours as 0xRRGGBB (red in the high byte) — verified
     against `utils.RGBToColor(255, 0, 0) == 0xFF0000`. Earlier versions of this
     bridge used 0xBBGGRR, which swapped red and blue in FL.
     """
-    if isinstance(color, bool):
-        return 0
-    if isinstance(color, int):
-        return color
-    if isinstance(color, (list, tuple)) and len(color) >= 3:
-        r, g, b = int(color[0]), int(color[1]), int(color[2])
-        return (r << 16) | (g << 8) | b
-    s = str(color).strip()
-    if s.startswith("#"):
-        s = s[1:]
-        if len(s) == 6:
-            r = int(s[0:2], 16); g = int(s[2:4], 16); b = int(s[4:6], 16)
-            return (r << 16) | (g << 8) | b
-    if s.lower().startswith("rgb"):
-        parts = s[s.find("(")+1:s.find(")")].split(",")
-        r, g, b = [int(p.strip()) for p in parts[:3]]
-        return (r << 16) | (g << 8) | b
     try:
-        return int(s, 0)
-    except Exception:
+        if isinstance(color, bool):
+            raise ValueError()
+        if isinstance(color, int):
+            return color
+        parts = None
+        if isinstance(color, (list, tuple)) and len(color) >= 3:
+            parts = color[:3]
+        else:
+            s = str(color).strip().lower()
+            if s in _NAMED_COLORS:
+                return _NAMED_COLORS[s]
+            if s.startswith("#") and len(s) == 7:
+                return int(s[1:], 16)
+            if s.startswith("rgb(") and s.endswith(")"):
+                parts = s[4:-1].split(",")
+            elif s.startswith("[") and s.endswith("]"):
+                parts = s[1:-1].split(",")
+            else:
+                return int(s, 0)
+        r, g, b = (int(part) for part in parts)
+        if not all(0 <= channel <= 255 for channel in (r, g, b)):
+            raise ValueError()
+        return (r << 16) | (g << 8) | b
+    except (ValueError, TypeError):
+        if strict:
+            raise ValueError("Invalid color %r. Use a named color, #RRGGBB or rgb(r,g,b)." % color)
         return 0
 
 
@@ -1122,13 +1139,36 @@ def h_mixer_track_info(p):
 
 def h_mixer_all_tracks(p):
     include_empty = bool(p.get("include_empty", False))
+    layout = bool(p.get("layout", False))
+    can_route = hasattr(mixer, "getRouteSendActive")
+    top = int(_safe(mixer.trackCount) or 127) - 2
     out = []
-    for i in range(mixer.trackCount()):
+    for i in range(top + 1):
         name = mixer.getTrackName(i)
         if not include_empty and (not name or name.startswith("Insert ")) and i != 0:
             continue
-        out.append(_mx_info(i))
-    return {"tracks": out}
+        info = _mx_info(i)
+        if layout:
+            _mx_routing_and_slots(info, top, can_route)
+            info["master_send_level"] = (_safe(mixer.getRouteToLevel, i, 0)
+                                         if 0 in (info["sends"] or []) and hasattr(mixer, "getRouteToLevel")
+                                         else None)
+            eq = _safe(h_mixer_get_eq, {"track": i}) or {}
+            # A flat but retuned band is still a customized insert.
+            eq_default = len(eq.get("bands", [])) == 3 and all(
+                b["gain"] == 0.5 and abs((b["freq_hz"] or 0) - hz) < 1
+                and abs((b["bandwidth"] or 0) - 0.267) < 0.002
+                for b, hz in zip(eq["bands"], (90, 1500, 8000)))
+            info["customized"] = (
+                bool(info["slots"]) or info["slots_enabled"] is False or not eq_default
+                or info["color"] != "#636C71" or abs(info["volume"] - 0.8) > 0.0001
+                or any(info[key] for key in ("pan", "stereo_separation", "is_armed"))
+                or any(_safe(getattr(mixer, fn), i) for fn in (
+                    "isTrackRevPolarity", "isTrackSwapChannels", "isTrackMuteLock") if hasattr(mixer, fn)))
+        out.append(info)
+    return {"tracks": out, **({"routing_known": can_route,
+                              "named_colors": {name: _int_to_color_hex(value)
+                                               for name, value in _NAMED_COLORS.items()}} if layout else {})}
 
 
 def h_mixer_set_volume(p):
@@ -1178,6 +1218,10 @@ def h_mixer_set_name(p):
 def h_mixer_set_color(p):
     mixer.setTrackColor(_mixer_track(p["track"]), _color_to_int(p["color"]))
     return _mx_info(_mixer_track(p["track"]))
+
+
+def h_mixer_color_value(p):
+    return {"color": _int_to_color_hex(_color_to_int(p["color"], strict=True))}
 
 
 def h_mixer_set_stereo_sep(p):
@@ -1402,6 +1446,28 @@ def h_mixer_set_volume_db(p):
             "clamped": want > top + 0.005}
 
 
+def _mx_routing_and_slots(info, top, can_route):
+    tr = info["index"]
+    info["sends"] = ([dst for dst in range(top + 1) if dst != tr and _safe(mixer.getRouteSendActive, tr, dst)]
+                     if can_route and tr != 0 else None)
+    info["slots"] = [{"slot": s, "name": name, "enabled": _slot_enabled(tr, s)}
+                     for s, name in sorted(_slot_names(tr).items())]
+    info["slots_enabled"] = _bool_or_none(_safe(mixer.isTrackSlotsEnabled, tr))
+
+
+def _mx_eq_summary(tr):
+    if not all(hasattr(mixer, fn) for fn in ("getEqGain", "getEqFrequency")):
+        return None
+    bands = []
+    for b in range(3):
+        gain = _safe(mixer.getEqGain, tr, b, 1)
+        freq = _safe(mixer.getEqFrequency, tr, b, 1)
+        if gain is None or freq is None or not math.isfinite(gain) or not math.isfinite(freq):
+            return None
+        bands.append({"band": b, "gain_db": gain, "freq_hz": freq})
+    return bands
+
+
 def h_mixer_snapshot(p):
     """Everything a mix review needs, in one callback: every track's fader, peaks, sends and
     FX slots, plus which insert each channel feeds."""
@@ -1414,11 +1480,10 @@ def h_mixer_snapshot(p):
         info = _mx_info(tr)
         info["peak"] = max(float(_safe(mixer.getTrackPeaks, tr, left_mode) or 0.0),
                            float(_safe(mixer.getTrackPeaks, tr, right_mode) or 0.0))
-        info["sends"] = ([dst for dst in range(top + 1) if dst != tr and _safe(mixer.getRouteSendActive, tr, dst)]
-                         if can_route and tr != 0 else None)
-        info["slots"] = [{"slot": s, "name": name, "enabled": _slot_enabled(tr, s)}
-                         for s, name in sorted(_slot_names(tr).items())]
-        info["slots_enabled"] = _bool_or_none(_safe(mixer.isTrackSlotsEnabled, tr))
+        _mx_routing_and_slots(info, top, can_route)
+        eq = _mx_eq_summary(tr)
+        if eq is not None:
+            info["eq"] = eq
         tracks.append(info)
     chans = []
     for i in range(channels.channelCount(True)):
@@ -1574,8 +1639,10 @@ def _param_value_string(param, idx, slot, ug):
 # --- real-unit values: "-6 dB", "2.5 kHz", "120 ms", "30%" ---------------------
 
 _AMOUNT_RE = re.compile(r"([-+]?(?:inf|∞|\d+(?:\.\d*)?|\.\d+))\s*([a-z%]*)")
+_RATIO_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*:\s*(\d+(?:\.\d+)?)\s*$")
 _UNIT_BASE = {"khz": ("hz", 1000.0), "hz": ("hz", 1.0), "ms": ("s", 0.001), "s": ("s", 1.0),
-              "sec": ("s", 1.0), "db": ("db", 1.0), "%": ("%", 1.0), "st": ("st", 1.0),
+              "sec": ("s", 1.0), "secs": ("s", 1.0), "seconds": ("s", 1.0),
+              "db": ("db", 1.0), "dbfs": ("db", 1.0), "%": ("%", 1.0), "st": ("st", 1.0),
               "semitones": ("st", 1.0), "cents": ("cents", 1.0), "ct": ("cents", 1.0)}
 
 
@@ -1596,6 +1663,19 @@ def _parse_amount(text):
         value = float(num)
     base, scale = _UNIT_BASE.get(unit, (unit, 1.0))
     return value * scale, base
+
+
+def _param_amount(text, unit):
+    # Fruity Limiter displays expansion as 1:X and compression as X:1.
+    if unit == "ratio":
+        ratio = _RATIO_RE.fullmatch(str(text).replace(",", "."))
+        if ratio:
+            left, right = map(float, ratio.groups())
+            return left / right if right else None
+    amount = _parse_amount(text)
+    if amount is not None and (not unit or amount[1] in ("", unit) or (unit == "ratio" and amount[1] == "x")):
+        return amount[0]
+    return None
 
 
 def _bisect_control(probe, want, steps=40):
@@ -1625,8 +1705,11 @@ def _bisect_control(probe, want, steps=40):
     return best, probe(best), False
 
 
-def _close_enough(got, want):
-    return got is not None and abs(got - want) <= max(0.05, abs(want) * 0.01)
+def _close_enough(got, want, unit=""):
+    # Display values quantize by plugin and unit. In seconds a 0.05 absolute
+    # tolerance would accept a 0 ms attack in place of a 50 ms one.
+    absolute = {"s": 0.003, "%": 0.51, "ratio": 0.051}.get(unit, 0.05)
+    return got is not None and abs(got - want) <= max(absolute, abs(want) * 0.01)
 
 
 def h_plugins_fpc_pads(p):
@@ -1702,10 +1785,17 @@ def h_plugins_get_param(p):
         return error
     idx, slot, ug = target
     pid = int(p["param"])
-    return {
+    result = {
         "value": plugins.getParamValue(pid, idx, slot, ug),
         "value_string": _param_value_string(pid, idx, slot, ug),
     }
+    if p.get("target") is not None:
+        target = _parse_amount(p["target"])
+        if target is None:
+            raise ValueError("Expected a numeric parameter target with optional units")
+        reading = _param_amount(result["value_string"], target[1])
+        result["verified"] = _close_enough(reading, *target)
+    return result
 
 
 def h_plugins_set_param(p):
@@ -1745,13 +1835,10 @@ def h_plugins_set_param_value(p):
         plugins.setParamValue(v, pid, idx, slot, 0, ug)
         text = _param_value_string(pid, idx, slot, ug)
         shown[v] = text
-        amount = _parse_amount(text)
-        if amount is None or (want[1] and amount[1] and amount[1] != want[1]):
-            return None
-        return amount[0]
+        return _param_amount(text, want[1])
 
     found = _bisect_control(read, want[0])
-    if found is None:
+    if found is None or (shown.get(0.0) == shown.get(1.0) and not _close_enough(found[1], *want)):
         plugins.setParamValue(original, pid, idx, slot, 0, ug)
         return {"ok": False, "error": "parameter shows %r and %r at its ends, not a number in %r"
                 % (shown.get(0.0), shown.get(1.0), want[1] or "any unit"),
@@ -1760,7 +1847,7 @@ def h_plugins_set_param_value(p):
     plugins.setParamValue(value, pid, idx, slot, 0, ug)
     return {"value": value, "value_string": _param_value_string(pid, idx, slot, ug),
             "target": p.get("target"), "clamped": clamped,
-            "verified": _close_enough(reading, want[0]),
+            "verified": _close_enough(reading, *want),
             "range": [shown.get(0.0), shown.get(1.0)]}
 
 
@@ -2695,6 +2782,7 @@ _HANDLERS = {
     "mixer.arm": h_mixer_arm,
     "mixer.setName": h_mixer_set_name,
     "mixer.setColor": h_mixer_set_color,
+    "mixer.colorValue": h_mixer_color_value,
     "mixer.setStereoSep": h_mixer_set_stereo_sep,
     "mixer.setSendLevel": h_mixer_set_send_level,
     "mixer.route": h_mixer_route,

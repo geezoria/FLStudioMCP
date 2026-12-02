@@ -94,6 +94,69 @@ def test_to_db():
     assert mix_doctor.to_db(0) is None and mix_doctor.to_db(None) is None
 
 
+def _band(index, hz, db):
+    return {"band": index, "freq_hz": hz, "gain_db": db}
+
+
+def _slot(index, name, enabled=True):
+    return {"slot": index, "name": name, "enabled": enabled}
+
+
+def test_overlapping_sub_and_mud_boosts_report_both_tracks_and_actions():
+    snap = _snapshot(_track(0, "Master", eq=[_band(0, 60, 6)]),
+                     _track(1, "Kick", eq=[_band(0, 63, 3), _band(1, 180, 2)]),
+                     _track(2, "Bass", eq=[_band(0, 120, 2), _band(1, 450, 3)]),
+                     _track(3, "Muted bass", is_muted=True, eq=[_band(0, 100, 8)]),
+                     _track(4, "Quiet bass", eq=[_band(0, 60, 1.99)]))
+    findings = mix_doctor.diagnose(snap)["findings"]
+    boosts = [f for f in findings if f["problem"].startswith("Overlapping EQ")]
+    assert [f["severity"] for f in boosts] == ["medium", "medium"]
+    assert all("Kick" in f["evidence"] and "(Bass)" in f["evidence"] for f in boosts)
+    assert all("Master" not in f["evidence"] and "Muted bass" not in f["evidence"] for f in boosts)
+    assert boosts[0]["tool"] == "mixer_set_eq_band"
+    assert boosts[1]["args"] == {"track": 2, "intent": "de_mud", "freq_hz": 450}
+
+
+def test_low_end_cleanup_requires_named_source_flat_low_band_and_no_eq_plugin():
+    flat = [_band(0, 90, 0)]
+    snap = _snapshot(_track(1, "LeadVox 1", eq=flat), _track(2, "Kick Lead", eq=flat),
+                     _track(3, "Lead 808", eq=flat), _track(4, "Pads", eq=[_band(0, 90, -0.6)]),
+                     _track(5, "HiHat", eq=flat, slots=[_slot(0, "FabFilter Pro-Q 3")]),
+                     _track(6, "Guitar"), _track(7, "Vocal Bus", eq=flat), _track(8, "Leadership", eq=flat),
+                     _track(9, "Cymbal 2", eq=flat))
+    findings = [f for f in mix_doctor.diagnose(snap)["findings"] if f["problem"].startswith("Low-end cleanup")]
+    assert [f["track"] for f in findings] == [1, 9]
+    assert all(f["severity"] == "low" and f["tool"] == "mixer_apply_intent" for f in findings)
+    assert findings[0]["args"] == {"track": 1, "intent": "high_pass"}
+
+
+def test_chain_order_detects_enabled_processing_ignores_meters_and_bypassed_chains():
+    snap = _snapshot(_track(0, "Master", slots=[
+        _slot(4, "Fruity Parametric EQ 2"), _slot(1, "Fruity Limiter"),
+        _slot(2, "EQ Analyzer"), _slot(3, "Compressor", False)]),
+        _track(1, "Vox", slots=[_slot(4, "Fruity Blood Overdrive"), _slot(0, "Fruity Reeverb 2")]),
+        _track(2, "Kick", slots=[_slot(0, "Delay"), _slot(1, "Compressor")], slots_enabled=False),
+        _track(3, "Clap", slots=[_slot(0, "Compressor"), _slot(1, "Delay")]),
+        _track(4, "Pad", slots=[_slot(0, "Delay", False), _slot(1, "Compressor")]))
+    findings = mix_doctor.diagnose(snap)["findings"]
+    order = [f for f in findings if f["problem"].startswith(("Processing after", "Time effects before"))]
+    assert [(f["severity"], f["track"]) for f in order] == [("medium", 0), ("low", 1)]
+    assert "slot 4 (Fruity Parametric EQ 2)" in order[0]["evidence"]
+
+
+def test_bus_opportunity_requires_three_stems_with_direct_master_routes():
+    drums = [_track(1, "Kick 1"), _track(2, "Snare 1"), _track(3, "Hat 1")]
+    vocals = [_track(4, "Vox Lead"), _track(5, "Vocal Double"), _track(6, "Vocal Harmony")]
+    snap = _snapshot(*drums, *vocals)
+    findings = [f for f in mix_doctor.diagnose(snap)["findings"] if f["problem"].startswith("Ungrouped")]
+    assert [f["problem"] for f in findings] == ["Ungrouped drums bus opportunity", "Ungrouped vocals bus opportunity"]
+    assert all(f["args"] == {"create_buses": True, "dry_run": True} for f in findings)
+    drums[2]["sends"] = [7]
+    vocals[2]["sends"] = None
+    mixed = _snapshot(*drums, *vocals, _track(7, "Drum Bus"))
+    assert not any(p.startswith("Ungrouped") for p in _problems(mix_doctor.diagnose(mixed)))
+
+
 class PeakClient:
     def __init__(self, playing=False):
         self.playing = playing

@@ -25,7 +25,7 @@ def default_toolsets(monkeypatch):
 def test_build_app():
     app = build_app()
     tools = run(app.list_tools)
-    assert len(tools) == 188
+    assert len(tools) == 192
     names = {t.name for t in tools}
     from fl_studio_mcp.tools._toolsets import UNSUPPORTED
     assert names.isdisjoint(UNSUPPORTED)
@@ -79,7 +79,7 @@ def test_mcp_discovery_and_pure_tool():
             assert client.server_info.website_url == "https://github.com/geezoria/FLStudioMCP"
 
             tools = {tool.name: tool for tool in (await client.list_tools()).tools}
-            assert len(tools) == 188
+            assert len(tools) == 192
             for tool in tools.values():
                 assert tool.title and tool.title.strip()
                 assert tool.description and tool.description.strip()
@@ -90,11 +90,13 @@ def test_mcp_discovery_and_pure_tool():
                 assert tool.annotations.idempotent_hint is not None
 
             assert tools["fl_ping"].annotations.read_only_hint is True
+            assert tools["mixer_list_intents"].annotations.read_only_hint is True
             assert tools["mixer_set_volume"].annotations.idempotent_hint is True
             assert tools["mixer_set_volume"].annotations.read_only_hint is False
             for name in ("transport_play", "mixer_mute", "plugin_show_editor"):
                 assert tools[name].annotations.idempotent_hint is False
-            for name in ("fl_call_raw", "project_save_as", "piano_roll_clear", "channel_set_step_sequence"):
+            for name in ("fl_call_raw", "project_save_as", "piano_roll_clear", "channel_set_step_sequence",
+                         "mixer_apply_intent", "mixer_bulk", "mixer_organize"):
                 assert tools[name].annotations.destructive_hint is True
 
             resources = (await client.list_resources()).resources
@@ -152,18 +154,19 @@ def test_mcp_prompts_list_and_render():
     [
         ("lean", "", 52, {"gen_emit_bassline", "piano_roll_read", "mixer_set_volume"},
          {"fl_call_raw", "voice_to_piano_roll", "mixer_set_eq_band", "project_save"}),
-        ("mix", "", 54, {"audio_compare_reference", "project_render", "mix_checkpoint_restore",
-                         "mixer_gain_stage", "mixer_apply_chain", "plugin_set_param_value"},
+        ("mix", "", 58, {"audio_compare_reference", "project_render", "mix_checkpoint_restore",
+                         "mixer_gain_stage", "mixer_apply_chain", "plugin_set_param_value",
+                         "mixer_apply_intent", "mixer_list_intents", "mixer_bulk", "mixer_organize"},
          {"channel_all", "gen_emit_bassline", "project_new"}),
         ("unsupported", "", 11, {"project_new", "plugin_set_preset"}, {"project_render"}),
-        ("all,unsupported", "", 197, {"project_new", "project_render"}, set()),
+        ("all,unsupported", "", 201, {"project_new", "project_render"}, set()),
         ("core", "", 29, {"transport_tap_tempo", "project_undo", "project_save"},
          {"project_render", "channel_all"}),
-        (" patterns, MIXER ", "", 50, {"pattern_list", "mixer_get_eq"},
+        (" patterns, MIXER ", "", 54, {"pattern_list", "mixer_get_eq", "mixer_organize"},
          {"fl_bridge_info", "channel_all", "transport_play"}),
         ("core, patterns", "project_save, pattern_list", 43, {"pattern_create", "transport_play"},
          {"project_save", "pattern_list"}),
-        ("all", "fl_ping, gen_chord_notes", 186, {"channel_all"}, {"fl_ping", "gen_chord_notes"}),
+        ("all", "fl_ping, gen_chord_notes", 190, {"channel_all"}, {"fl_ping", "gen_chord_notes"}),
     ],
 )
 def test_toolset_selection(monkeypatch, selection, disabled, count, present, absent):
@@ -338,7 +341,7 @@ def test_tool_schema_and_description_quality(monkeypatch):
     async def exercise():
         async with Client(build_app()) as client:
             tools = (await client.list_tools()).tools
-            assert len(tools) == 197
+            assert len(tools) == 201
             for tool in tools:
                 doc = tool.description or ""
                 assert len(doc) >= 120, f"{tool.name} description too short ({len(doc)} chars)"
@@ -358,3 +361,138 @@ def test_tool_schema_and_description_quality(monkeypatch):
                     )
 
     run(exercise)
+
+
+class MixerLayoutClient:
+    def __init__(self, names=()):
+        self.tracks = [{"index": 0, "name": "Master", "color": "#636C71", "sends": None}]
+        self.tracks += [{"index": i, "name": name or f"Insert {i}", "color": "#636C71", "sends": [0],
+                         "master_send_level": .8} for i, name in enumerate(names, 1)]
+        self.channels = []
+        self.batches = []
+        self.events = []
+        self.reject_bus_source = None
+
+    def call(self, action, **p):
+        from copy import deepcopy
+
+        self.events.append((action, p))
+        if action == "mixer.allTracks":
+            return {"tracks": deepcopy(self.tracks), "routing_known": True,
+                    "named_colors": {"orange": "#FFA500", "purple": "#800080", "cyan": "#00FFFF",
+                                     "blue": "#0000FF", "yellow": "#FFFF00"}}
+        if action == "channels.all":
+            return {"channels": deepcopy(self.channels)}
+        if action == "mixer.colorValue":
+            assert p["color"].casefold() == "purple"
+            return {"color": "#800080"}
+        return {}
+
+    def call_batch(self, edits):
+        self.batches.append(edits)
+        results = []
+        for action, p in edits:
+            if action == "mixer.route":
+                sends = set(self.tracks[p["src_track"]]["sends"])
+                if p["enabled"]:
+                    if p["dst_track"] and p["src_track"] == self.reject_bus_source:
+                        results.append({"ok": False, "error": "Rejected test route"})
+                        continue
+                    sends.add(p["dst_track"])
+                else:
+                    sends.discard(p["dst_track"])
+                self.tracks[p["src_track"]]["sends"] = sorted(sends)
+            elif action == "channels.routeToMixer":
+                next(c for c in self.channels if c["index"] == p["index"])["fx_track"] = p["mixer_track"]
+            else:
+                field, arg = {"mixer.setColor": ("color", "color"), "mixer.setName": ("name", "name"),
+                              "mixer.mute": ("is_muted", "muted"), "mixer.solo": ("is_solo", "solo")}[action]
+                self.tracks[p["track"]][field] = p[arg]
+            results.append({"ok": True, "result": {}})
+        return results
+
+
+def _mixer_tool(monkeypatch, name, client):
+    from fl_studio_mcp.tools import mixer
+    from test_fl_windows import Registrar
+
+    registrar = Registrar()
+    mixer.register(registrar)
+    monkeypatch.setattr(mixer, "get_client", lambda: client)
+    monkeypatch.setattr(mixer.mix_session, "save", lambda name: client.events.append(("save", name)))
+    return registrar.tools[name]
+
+
+def test_bulk_intersects_selectors_validates_all_and_chunks_in_order(monkeypatch):
+    client = MixerLayoutClient([f"Kick {i}" for i in range(1, 70)] + ["Vox"])
+    fn = _mixer_tool(monkeypatch, "mixer_bulk", client)
+    preview = fn("color", tracks=[70, 5, 1], name_pattern="^KiCK", color="Purple", dry_run=True)
+    assert preview["ok"] and [t["index"] for t in preview["matched"]] == [1, 5]
+    assert client.batches == [] and preview["plan"][0]["params"]["color"] == "#800080"
+    with pytest.raises(ValueError, match="out of range"):
+        fn("mute", tracks=[1, 71])
+    with pytest.raises(ValueError, match="distinct non-Master"):
+        fn("route", tracks=[1, 2], dst_track=1)
+    with pytest.raises(ValueError, match="Supply tracks or name_pattern"):
+        fn("mute")
+    assert client.batches == []
+    done = fn("mute", name_pattern="kick")
+    assert done["ok"] and [len(b) for b in client.batches] == [32, 32, 5]
+    assert [r["params"]["track"] for r in done["results"]] == list(range(1, 70))
+
+
+def test_bulk_resets_only_soloed_and_unmutes_only_muted_active_inserts(monkeypatch):
+    client = MixerLayoutClient(["Kick", "", "", "Vocals"])
+    for t in client.tracks:
+        t["is_muted"] = True
+    client.tracks[0]["is_solo"] = True
+    client.tracks[2]["is_solo"] = True
+    client.tracks[4]["is_muted"] = False
+    client.channels = [{"index": 0, "fx_track": 2}]
+    fn = _mixer_tool(monkeypatch, "mixer_bulk", client)
+    reset = fn("reset_solos")
+    assert reset["ok"] and [t["index"] for t in reset["matched"]] == [2]
+    unmute = fn("unmute_all")
+    assert unmute["ok"] and [t["index"] for t in unmute["matched"]] == [1, 2]
+    assert client.tracks[0]["is_muted"] and client.tracks[3]["is_muted"]
+
+
+def test_group_solo_keeps_matches_and_their_routes_audible(monkeypatch):
+    client = MixerLayoutClient(["Kick", "Hat", "Drums Bus", "Vocal"])
+    client.tracks[2]["sends"] = [3]
+    fn = _mixer_tool(monkeypatch, "mixer_bulk", client)
+    done = fn("solo", name_pattern="^(kick|hat)$")
+    assert done["ok"]
+    assert client.batches[0] == [("mixer.solo", {"track": 1, "solo": True})]
+    assert [p["track"] for _, p in client.batches[1]] == [0, 2, 3]
+
+
+@pytest.mark.parametrize("reject", [None, 2])
+def test_organize_previews_then_checkpoints_safe_allocations_and_routes(monkeypatch, reject):
+    client = MixerLayoutClient(["", "", "Send", "", "", "Named Synth", "", "Perc Loops"])
+    client.tracks[3]["sends"] = [0, 7]  # 7 receives a send and cannot be allocated.
+    client.tracks[4]["customized"] = True
+    client.tracks[8]["master_send_level"] = .57  # Preserve an explicitly trimmed Master send.
+    client.channels = [{"index": 0, "name": "808 Kick", "type": 0, "fx_track": 1},
+                       {"index": 1, "name": "Snare", "type": 0, "fx_track": 2},
+                       {"index": 2, "name": "Lead Vox", "type": 2, "fx_track": 0},
+                       {"index": 3, "name": "Cutoff automation", "type": 5, "fx_track": 0}]
+    client.reject_bus_source = reject
+    fn = _mixer_tool(monkeypatch, "mixer_organize", client)
+    preview = fn(create_buses=True)
+    assert preview["ok"] and client.batches == []
+    assert preview["channel_assignments"] == [{"channel": 2, "previous_fx_track": 0, "track": 5}]
+    assert preview["buses"] == []  # Customized, occupied and pre-routed inserts are unavailable.
+    client.tracks.append({"index": 9, "name": "Insert 9", "color": "#636C71", "sends": [0],
+                          "master_send_level": .8})
+    preview = fn(create_buses=True)
+    assert preview["buses"] == [{"track": 9, "name": "Drums Bus", "role": "drums", "sources": [1, 2]}]
+    done = fn(create_buses=True, dry_run=False)
+    assert done["ok"] is (reject is None)
+    assert done["checkpoint"].startswith("pre-organize-")
+    assert [action for action, _ in client.events].index("save") < [action for action, _ in client.events].index("project.saveUndo")
+    assert client.channels[2]["fx_track"] == 5 and client.channels[3]["fx_track"] == 0
+    assert client.tracks[1]["color"] == "#FFA500" and client.tracks[5]["color"] == "#00FFFF"
+    assert client.tracks[1]["sends"] == [9]
+    assert client.tracks[2]["sends"] == ([9] if reject is None else [0])
+    assert client.tracks[7]["name"] == "Insert 7" and client.tracks[8]["sends"] == [0]

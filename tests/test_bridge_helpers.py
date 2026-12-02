@@ -45,6 +45,23 @@ def test_color_int_passthrough():
     assert bridge._color_to_int(0x123456) == 0x123456
 
 
+@pytest.mark.parametrize(("name", "value"), [
+    ("ReD", 0xFF0000), ("OrAnGe ", 0xFFA500), ("yellow", 0xFFFF00), ("green", 0x008000),
+    ("teal", 0x008080), ("cyan", 0x00FFFF), ("blue", 0x0000FF), ("indigo", 0x4B0082),
+    ("purple", 0x800080), ("pink", 0xFFC0CB), ("magenta", 0xFF00FF), ("white", 0xFFFFFF),
+    ("gray", 0x808080), ("grey", 0x808080), ("dark", 0x24282C), ("gold", 0xFFD700), ("lime", 0x00FF00),
+])
+def test_color_names(name, value):
+    assert bridge._color_to_int(name) == value
+
+
+def test_strict_color_parsing_accepts_bracketed_rgb_and_rejects_bad_inputs():
+    assert bridge._color_to_int("[32, 128, 255]", strict=True) == 0x2080FF
+    for invalid in ("bluish", "#FFFFFG", "rgb(0,0)", "rgb(400,0,0)"):
+        with pytest.raises(ValueError, match="Invalid color"):
+            bridge._color_to_int(invalid, strict=True)
+
+
 def test_color_bad_input_is_zero():
     assert bridge._color_to_int("not-a-color") == 0
 

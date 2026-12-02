@@ -4,15 +4,16 @@ from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
 import math
+import re
 import shutil
 import tempfile
 import time
 from pathlib import Path
-from typing import Annotated, Any, Optional
+from typing import Annotated, Any, Literal, Optional
 
 from pydantic import Field
 
-from .. import fx_chains, mix_doctor, mix_session
+from .. import fx_chains, fx_intents, mix_doctor, mix_session
 from ..bridge_client import get_client
 from ._meta import ToolRegistrar
 
@@ -101,6 +102,156 @@ def _stage_preset(preset: Path, data_system: str) -> Path | None:
     target = staging / preset.name
     shutil.copyfile(preset, target)
     return target
+
+
+def _edit(action, **params):
+    return {"action": action, "params": params}
+
+
+def _run_edits(client, edits):
+    results = []
+    for offset in range(0, len(edits), 32):
+        batch = edits[offset:offset + 32]
+        try:
+            rows = client.call_batch([(op["action"], op["params"]) for op in batch])
+        except Exception as exc:
+            return results + [{**op, "ok": False, "error": str(exc)} for op in batch]
+        if len(rows) != len(batch):
+            return results + [{**op, "ok": False, "error": "Incomplete bridge batch response"} for op in batch]
+        for op, row in zip(batch, rows):
+            payload = row.get("result") or {}
+            ok = bool(row.get("ok")) and payload.get("ok") is not False
+            if op["action"] == "mixer.route" and payload.get("active") is not None:
+                ok = ok and bool(payload["active"]) == op["params"]["enabled"]
+            results.append({**op, **row, "ok": ok})
+    return results
+
+
+def _default_name(track):
+    return track.get("name") in (None, "", f"Insert {track['index']}")
+
+
+def _active_insert(track, fed, destinations):
+    i = track["index"]
+    return i > 0 and (i in fed or i in destinations or track.get("customized")
+                      or not _default_name(track) or track.get("sends") not in (None, [0]))
+
+
+def _destinations(tracks):
+    return {dst for t in tracks.values() for dst in t.get("sends") or [] if dst != 0}
+
+
+def _bulk_match(tracks, indexes, name_pattern):
+    if indexes is not None:
+        invalid = sorted(set(indexes) - tracks.keys())
+        if invalid:
+            raise ValueError(f"Mixer track indices out of range: {invalid}")
+    try:
+        regex = re.compile(name_pattern, re.IGNORECASE) if name_pattern is not None else None
+    except re.error:
+        regex = None
+    return [t for i, t in tracks.items() if (indexes is None or i in indexes)
+            and (name_pattern is None or name_pattern.casefold() in t["name"].casefold()
+                 or (regex is not None and regex.search(t["name"])))]
+
+
+def _solo_audible(tracks, indexes):
+    downstream = {i: set(t.get("sends") or []) for i, t in tracks.items()}
+    upstream = {i: {src for src, dst in downstream.items() if i in dst} for i in tracks}
+
+    def reachable(graph):
+        seen = set(indexes)
+        pending = list(indexes)
+        while pending:
+            neighbors = graph.get(pending.pop(), set()) - seen
+            seen.update(neighbors)
+            pending.extend(neighbors)
+        return seen
+
+    sources = reachable(upstream)
+    return sources | reachable(downstream)
+
+
+def _organize_plan(channels, layout, route_channels, rename, color, create_buses):
+    tracks = {t["index"]: t for t in layout["tracks"]}
+    fed = {}
+    for ch in channels:
+        if ch.get("type") == 5:  # Automation clips carry no audio.
+            continue
+        fed.setdefault(ch["fx_track"], []).append(ch)
+    destinations = _destinations(tracks)
+    free = [i for i, t in sorted(tracks.items()) if i and not _active_insert(t, fed, destinations)
+            and t.get("sends") == [0] and t.get("master_send_level") is not None
+            and abs(t["master_send_level"] - 0.8) < .001 and not (t.get("is_solo") or t.get("is_muted"))]
+    notes, edits, assignments, buses = [], [], [], []
+    if not layout.get("routing_known") and (route_channels or create_buses):
+        notes.append("FL cannot verify insert routing. Channel assignments and bus creation are skipped.")
+    if route_channels:
+        for ch in fed.pop(0, []):
+            if not free:
+                notes.append(f"No verified free insert for channel {ch['index']} ({ch['name']}).")
+                continue
+            track = free.pop(0)
+            assignments.append({"channel": ch["index"], "previous_fx_track": 0, "track": track})
+            fed[track] = [ch]
+    groups = {}
+    for i, t in sorted(tracks.items()):
+        if i == 0:
+            continue
+        sources = fed.get(i, [])
+        names = list(dict.fromkeys(ch["name"].strip() for ch in sources if (ch.get("name") or "").strip()))
+        if rename and names and _default_name(t):
+            edits.append(_edit("mixer.setName", track=i, name=" / ".join(names)[:64]))
+        roles = {mix_doctor.track_role(name) for name in names}
+        role = mix_doctor.track_role(t["name"]) or (next(iter(roles)) if len(roles) == 1 else None)
+        if not role:
+            continue
+        if color:
+            role_color = layout["named_colors"][mix_doctor.ROLE_COLORS[role]]
+            if t.get("color") != role_color:
+                edits.append(_edit("mixer.setColor", track=i, color=role_color))
+        if (create_buses and i not in destinations and not mix_doctor.is_bus_name(t["name"])
+                and t.get("sends") == [0] and t.get("master_send_level") is not None
+                and abs(t["master_send_level"] - 0.8) < .001):
+            groups.setdefault(role, []).append(i)
+    edits.extend(_edit("channels.routeToMixer", index=op["channel"], mixer_track=op["track"]) for op in assignments)
+    for role, members in groups.items():
+        if len(members) < 2:
+            continue
+        if not free:
+            notes.append(f"No verified free insert for the {role} bus.")
+            continue
+        bus = free.pop(0)
+        name = f"{role.title()} Bus"
+        buses.append({"track": bus, "name": name, "role": role, "sources": members})
+        edits.append(_edit("mixer.setName", track=bus, name=name))
+        if color:
+            edits.append(_edit("mixer.setColor", track=bus, color=layout["named_colors"][mix_doctor.ROLE_COLORS[role]]))
+        edits.append(_edit("mixer.route", src_track=bus, dst_track=0, enabled=True))
+    connects = [_edit("mixer.route", src_track=i, dst_track=bus["track"], enabled=True)
+                for bus in buses for i in bus["sources"]]
+    disconnects = [_edit("mixer.route", src_track=op["params"]["src_track"], dst_track=0, enabled=False)
+                   for op in connects]
+    return edits, connects, disconnects, assignments, buses, notes
+
+
+def _verify_layout(edits, channels, layout):
+    tracks = {t["index"]: t for t in layout["tracks"]}
+    targets = {c["index"]: c["fx_track"] for c in channels}
+    results = []
+    for edit in edits:
+        action, p = edit["action"], edit["params"]
+        if action == "mixer.route":
+            sends = tracks.get(p["src_track"], {}).get("sends")
+            actual = p["dst_track"] in sends if sends is not None else None
+            expected = p["enabled"]
+        elif action == "channels.routeToMixer":
+            actual, expected = targets.get(p["index"]), p["mixer_track"]
+        else:
+            field = "name" if action == "mixer.setName" else "color"
+            actual, expected = tracks.get(p["track"], {}).get(field), p[field]
+        results.append({**edit, "actual": actual, "verified": actual == expected})
+    return results
 
 
 def register(tools: ToolRegistrar) -> None:
@@ -267,15 +418,140 @@ def register(tools: ToolRegistrar) -> None:
         ],
         color: Annotated[
             str,
-            Field(description="Color string as '#RRGGBB' hex (e.g. '#8338EC') or 'rgb(r,g,b)'."),
+            Field(description="Named color such as orange or cyan, '#RRGGBB' hex, or 'rgb(r,g,b)'."),
         ],
     ) -> dict[str, Any]:
         """Set the display color of an FL Studio Mixer track by index.
 
-        Use `channel_set_color`, `pattern_set_color`, or `playlist_set_track_color` for
-        other FL Studio views. Raises a tool error on invalid `track` index or color syntax.
+        Use `mixer_bulk` to color several inserts at once, or `channel_set_color` for the
+        Channel Rack. Raises a tool error if the Mixer track index is out of range.
         """
         return get_client().call("mixer.setColor", track=track, color=color)
+
+    @tools.write("Edit Mixer Tracks in Bulk", destructive=True)
+    def mixer_bulk(
+        action: Annotated[
+            Literal["mute", "unmute", "solo", "unsolo", "color", "route", "reset_solos", "unmute_all"],
+            Field(description="Mixer edit to perform. Reset actions default to all applicable inserts."),
+        ],
+        tracks: Annotated[list[int] | None, Field(description="Optional list of 0-based Mixer track indices. Track 0 is Master.")] = None,
+        name_pattern: Annotated[str | None, Field(description="Optional case-insensitive regular expression or literal part of a track name, intersected with tracks.")] = None,
+        color: Annotated[str | None, Field(description="Required for color edits. Use a named color, #RRGGBB, or rgb(r,g,b).")] = None,
+        dst_track: Annotated[int | None, Field(description="Required route destination index, from 0 (Master) through the last insert.")] = None,
+        enabled: Annotated[bool, Field(description="Enable routes when True and disconnect them when False. Applies only to route edits.")] = True,
+        dry_run: Annotated[bool, Field(description="Preview the matched tracks and ordered edits without changing the mix when True.")] = False,
+    ) -> dict[str, Any]:
+        """Mute, audition, color or route a set of Mixer tracks by index or name.
+
+        Use `mixer_organize` to allocate inserts or build stem buses, and `mixer_route` for one connection.
+        For group solo, FL marks the first match as soloed and keeps the other matches and their feeds
+        and sends audible. Use `reset_solos` to release the native solo. The tool validates selectors
+        before editing and reports individual FL results. Preview with `dry_run=True`.
+        """
+        global_action = action in {"reset_solos", "unmute_all"}
+        if not global_action and tracks is None and not name_pattern:
+            raise ValueError("Supply tracks or name_pattern for this bulk edit")
+        client = get_client()
+        layout = action in {"solo", "unmute_all"}
+        data = client.call("mixer.allTracks", include_empty=True, **({"layout": True} if layout else {}))
+        by_index = {t["index"]: t for t in data["tracks"]}
+        matched = _bulk_match(by_index, tracks, name_pattern)
+        if action in {"reset_solos", "unsolo"}:
+            matched = [t for t in matched if t.get("is_solo") and (t["index"] or action == "unsolo")]
+        if action == "unmute_all":
+            fed = {c["fx_track"] for c in client.call("channels.all")["channels"] if c.get("type") != 5}
+            destinations = _destinations(by_index)
+            matched = [t for t in matched if t.get("is_muted") and _active_insert(t, fed, destinations)]
+        indexes = [t["index"] for t in matched]
+        if action == "color":
+            if color is None:
+                raise ValueError("Supply color for the color action")
+            value = client.call("mixer.colorValue", color=color)["color"]
+            edits = [_edit("mixer.setColor", track=i, color=value) for i in indexes]
+        elif action == "route":
+            if dst_track not in by_index or any(i == 0 or i == dst_track for i in indexes):
+                raise ValueError("Supply a valid destination and distinct non-Master source tracks")
+            edits = [_edit("mixer.route", src_track=i, dst_track=dst_track, enabled=enabled) for i in indexes]
+        elif action == "solo":
+            edits = []
+            if indexes:
+                if len(indexes) > 1 and (0 in indexes or not data.get("routing_known")):
+                    raise ValueError("Group solo needs insert tracks and readable routes")
+                edits = [_edit("mixer.solo", track=indexes[0], solo=True)]
+                if len(indexes) > 1:
+                    audible = _solo_audible(by_index, indexes)
+                    edits.extend(_edit("mixer.mute", track=i, muted=False) for i in sorted(audible - {indexes[0]}))
+        elif action in {"unsolo", "reset_solos"}:
+            edits = [_edit("mixer.solo", track=i, solo=False) for i in indexes]
+        else:
+            edits = [_edit("mixer.mute", track=i, muted=action == "mute") for i in indexes]
+        response = {"action": action, "dry_run": dry_run, "matched": matched, "plan": edits}
+        if dry_run or not edits:
+            return {**response, "ok": True, "results": []}
+        client.call("project.saveUndo", name=f"fLMCP bulk {action}")
+        if action == "solo":
+            results = _run_edits(client, edits[:1])
+            if results[0]["ok"]:
+                results.extend(_run_edits(client, edits[1:]))
+        else:
+            results = _run_edits(client, edits)
+        return {**response, "ok": len(results) == len(edits) and all(r["ok"] for r in results), "results": results}
+
+    @tools.write("Organize Mixer Inserts and Buses", destructive=True)
+    def mixer_organize(
+        route_master_channels: Annotated[bool, Field(description="Give each audio channel routed straight to Master its own unused insert.")] = True,
+        rename_from_channels: Annotated[bool, Field(description="Name default-named inserts after the channels feeding them.")] = True,
+        color_by_role: Annotated[bool, Field(description="Assign consistent colors to inserts recognized as drums, bass, vocals, synths, or effects.")] = True,
+        create_buses: Annotated[bool, Field(description="Create role buses for groups of at least two eligible inserts feeding Master directly.")] = False,
+        dry_run: Annotated[bool, Field(description="Return the routing, naming, and color plan without edits by default. Set False to checkpoint and apply.")] = True,
+    ) -> dict[str, Any]:
+        """Organize the mix by assigning audio channels to unused inserts, naming tracks, coloring roles and optionally building buses.
+
+        Use `mixer_bulk` for edits to a list of tracks with known indices. Preview this plan first.
+        Existing sends and non-unity Master routes are preserved. Applying saves a Mixer checkpoint,
+        records original channel assignments and verifies the layout. Inserts whose availability
+        cannot be verified are skipped.
+        """
+        client = get_client()
+
+        def read_layout():
+            return client.call("mixer.allTracks", include_empty=True, layout=True)
+
+        def read_channels():
+            return client.call("channels.all")["channels"]
+
+        channels = read_channels()
+        layout = read_layout()
+        if "named_colors" not in layout:
+            return {"ok": False, "error": "The bridge lacks mixer layout support. Update the FL Studio bridge."}
+        options = (route_master_channels, rename_from_channels, color_by_role, create_buses)
+        planned = _organize_plan(channels, layout, *options)
+        prep, connects, disconnects, assignments, buses, notes = planned
+        plan = prep + connects + disconnects
+        response = {"ok": True, "dry_run": dry_run, "plan": plan, "channel_assignments": assignments,
+                    "buses": buses, "notes": notes}
+        if dry_run or not plan:
+            return response
+        checkpoint = mix_session.automatic_name("pre-organize")
+        mix_session.save(checkpoint)
+        response["checkpoint"] = checkpoint
+        if _organize_plan(read_channels(), read_layout(), *options) != planned:
+            return {**response, "ok": False, "error": "The project layout changed after planning. Preview again."}
+        client.call("project.saveUndo", name="fLMCP organize mixer")
+        results = _run_edits(client, prep)
+        prepared = len(results) == len(prep) and all(r["ok"] for r in results)
+        if prepared and connects:
+            # Confirm bus setup before touching source routes. Only detach a direct Master
+            # send after a fresh read confirms that this source is connected to its bus.
+            prepared = all(op["verified"] for op in _verify_layout(prep, read_channels(), read_layout()))
+            if prepared:
+                results.extend(_run_edits(client, connects))
+                readback = _verify_layout(connects, (), read_layout())
+                safe = [op for op, state in zip(disconnects, readback) if state["verified"]]
+                results.extend(_run_edits(client, safe))
+        verification = _verify_layout(plan, read_channels(), read_layout())
+        return {**response, "ok": prepared and len(results) == len(plan) and all(r["ok"] for r in results)
+                and all(v["verified"] for v in verification), "results": results, "verification": verification}
 
     @tools.write("Set Mixer Stereo Separation", idempotent=True)
     def mixer_set_stereo_separation(
@@ -542,11 +818,12 @@ def register(tools: ToolRegistrar) -> None:
             Field(description="Optional 1-based exclusive Playlist bar to loop during diagnosis (must exceed `start_bar`)."),
         ] = None,
     ) -> dict[str, Any]:
-        """Analyze the entire FL Studio mix and return prioritized clipping, headroom, routing, solo, and FX findings with fix calls.
+        """Analyze the mix for level, routing, EQ, effects-order and stem-group issues.
 
         Best starting point for mixing assistance: checks Master clipping/headroom, hot
         inserts, unrouted tracks, stray solos, bypassed/off FX slots, muted active inserts,
-        and channels routed straight to Master, returning `evidence`, `fix`, `tool`, and
+        channels routed straight to Master, overlapping EQ boosts, missing low cuts,
+        FX order, and ungrouped drums or vocals. Returns `evidence`, `fix`, `tool`, and
         `args` for each issue. Pair with `mix_checkpoint_save` before applying fixes, or
         `audio_loudness_report` for integrated BS.1770 LUFS on a rendered file.
         """
@@ -803,6 +1080,77 @@ def register(tools: ToolRegistrar) -> None:
         except Exception as exc:
             result.update(ok=False, error=str(exc))
         return result
+
+    @tools.read("List Musical FX Intents")
+    def mixer_list_intents() -> dict[str, Any]:
+        """List calibrated EQ, dynamics, reverb, and delay intents with stock plugin targets and metering support.
+
+        Use `mixer_apply_intent` to resolve one intent against the effects on a Mixer track.
+        Use `mixer_list_chains` to discover multi-plugin recipes. The catalog is available with FL Studio closed.
+        """
+        return {"intents": fx_intents.describe()}
+
+    @tools.write("Apply Musical FX Intent", destructive=True)
+    def mixer_apply_intent(
+        track: Annotated[int, Field(description="Destination Mixer track index. Track 0 is Master.")],
+        intent: Annotated[str, Field(description="Recipe name from mixer_list_intents, such as de_mud or compress_vocal.")],
+        amount: Annotated[float, Field(description="Intensity multiplier clamped to 0.25–2.0. Default 1.0 uses the calibrated recipe.")] = 1.0,
+        slot: Annotated[int | None, Field(description="Specific 0-based FX slot (0–9). Omit to find a compatible loaded effect automatically.")] = None,
+        freq_hz: Annotated[float | None, Field(description="Override an EQ intent's cutoff or center frequency in Hertz (20–16000).")] = None,
+        auto_load: Annotated[bool, Field(description="Plan or load the recommended stock plugin into the first free slot when needed.")] = False,
+        measure_seconds: Annotated[float, Field(description="For dynamics, hold peak levels over 1–120 seconds of playback. Zero uses preset targets unless bars are supplied.")] = 0.0,
+        start_bar: Annotated[float | None, Field(description="Optional 1-based inclusive Playlist bar for dynamics metering. Uses 8 seconds by default.")] = None,
+        end_bar: Annotated[float | None, Field(description="Optional 1-based exclusive Playlist bar for dynamics metering. Must exceed start_bar.")] = None,
+        dry_run: Annotated[bool, Field(description="Preview exact targets without editing the FX by default. Set False to checkpoint and apply.")] = True,
+    ) -> dict[str, Any]:
+        """Preview or apply one calibrated musical treatment to a Mixer insert or Master.
+
+        Use `mixer_list_intents` to compare recipes and `mixer_apply_chain` to add multiple effects.
+        Metering temporarily auditions playback, then uses the held track peak to derive a dynamics threshold.
+        Applying saves a checkpoint and verifies the parameters and slot state. A silent meter, incompatible
+        plugin or bypassed rack can prevent applying. EQ can fall back to the built-in three-band EQ.
+        """
+        values, amount, threshold = fx_intents.settings(intent, amount, freq_hz, None)
+        if not math.isfinite(measure_seconds) or measure_seconds < 0:
+            raise ValueError("measure_seconds must be finite and at least zero")
+        measure = measure_seconds > 0 or start_bar is not None or end_bar is not None
+        if measure and threshold is None:
+            raise ValueError("Peak metering is available for dynamics intents")
+        client = get_client()
+        plan = fx_intents.resolve_target(client, track, intent, values, slot, auto_load)
+        response = {"track": track, "intent": intent, "amount": amount, "dry_run": dry_run,
+                    "measured_peak_db": None, "threshold": threshold, "plan": plan}
+        if "error" in plan:
+            return {**response, "ok": False, "error": plan["error"]}
+        if measure:
+            with _section(start_bar, end_bar) as (section, _), ExitStack() as cleanup:
+                if not section:
+                    status = client.call("transport.status")
+                    if status.get("is_recording"):
+                        raise ValueError("Stop recording before measuring peaks")
+                    if not status.get("is_playing"):
+                        cleanup.callback(client.call, "transport.setPosition", unit="ticks", position=status["position_ticks"])
+                held, _names, samples, _started = _watch_peaks(measure_seconds or 8.0, True)
+            peak = held.get(track, 0)
+            measured = mix_doctor.to_db(peak) if math.isfinite(peak) else None
+            response.update({"section": section, "samples": samples, "measured_peak_db": measured, "threshold": None})
+            if measured is None:
+                return {**response, "ok": False, "plan": None, "error": "No signal measured on this track"}
+            values, _, threshold = fx_intents.settings(intent, amount, freq_hz, measured)
+            plan = fx_intents.resolve_target(client, track, intent, values, slot, auto_load)
+            response.update({"plan": plan, "threshold": threshold})
+            if "error" in plan:
+                return {**response, "ok": False, "error": plan["error"]}
+        if dry_run:
+            return {**response, "ok": True}
+        checkpoint = mix_session.automatic_name("pre-intent")
+        mix_session.save(checkpoint)
+        try:
+            client.call("project.saveUndo", name=f"fLMCP {intent}")
+            result = fx_intents.apply(client, track, intent, plan, values, mixer_load_effect, mixer_set_slot)
+        except Exception as exc:
+            result = {"ok": False, "error": str(exc)}
+        return {**response, "checkpoint": checkpoint, **result}
 
     @tools.read("List Stock FX Chains")
     def mixer_list_chains() -> dict[str, Any]:

@@ -435,6 +435,67 @@ def test_mixer_handlers_reject_tracks_beyond_this_projects_inserts(monkeypatch):
     assert calls == [(0, 16)]
 
 
+def test_named_color_reaches_fl_as_rrggbb(monkeypatch):
+    calls = []
+    monkeypatch.setattr(bridge.mixer, "setTrackColor", lambda *args: calls.append(args))
+    bridge._execute("mixer.setColor", {"track": 1, "color": "CYAN"})
+    assert calls == [(1, 0x00FFFF)]
+    assert bridge._execute("mixer.colorValue", {"color": "cyan"}) == {"color": "#00FFFF"}
+
+
+def test_mixer_layout_omits_current_and_flags_custom_eq(monkeypatch):
+    monkeypatch.setattr(bridge.mixer, "trackCount", lambda: 4)
+    monkeypatch.setattr(bridge.mixer, "getTrackName", lambda i: ["Master", "Insert 1", "Insert 2"][i])
+    monkeypatch.setattr(bridge.mixer, "getTrackColor", lambda i: 0x636C71)
+    monkeypatch.setattr(bridge.mixer, "getTrackVolume", lambda i, *args: 0.8 if not args else 0)
+    monkeypatch.setattr(bridge.mixer, "getTrackPan", lambda i: 0)
+    monkeypatch.setattr(bridge.mixer, "getTrackStereoSep", lambda i: 0)
+    monkeypatch.setattr(bridge.mixer, "isTrackArmed", lambda i: False)
+    monkeypatch.setattr(bridge.mixer, "isTrackSlotsEnabled", lambda i: True)
+    monkeypatch.setattr(bridge, "_slot_names", lambda i: {})
+    for fn in ("isTrackRevPolarity", "isTrackSwapChannels", "isTrackMuteLock"):
+        monkeypatch.setattr(bridge.mixer, fn, lambda i: False, raising=False)
+    monkeypatch.setattr(bridge.mixer, "getRouteSendActive", lambda src, dst: dst == 0)
+    monkeypatch.setattr(bridge.mixer, "getRouteToLevel", lambda src, dst: 0.8)
+    monkeypatch.setattr(bridge.mixer, "getEqBandCount", lambda: 3)
+    monkeypatch.setattr(bridge.mixer, "getEqGain", lambda tr, b, mode=0: 0 if mode else .5)
+    monkeypatch.setattr(bridge.mixer, "getEqBandwidth", lambda tr, b: .267)
+    monkeypatch.setattr(bridge.mixer, "getEqFrequency",
+                        lambda tr, b, mode=0: ((90, 1500, 8000)[b] + (tr == 2) * 90) if mode else .5)
+    layout = bridge._execute("mixer.allTracks", {"include_empty": True, "layout": True})
+    assert [t["index"] for t in layout["tracks"]] == [0, 1, 2]
+    assert layout["tracks"][1]["master_send_level"] == .8
+    assert layout["tracks"][1]["customized"] is False
+    assert layout["tracks"][2]["customized"] is True
+
+
+def test_snapshot_eq_summary_uses_real_units_and_tolerates_older_api(monkeypatch):
+    monkeypatch.setattr(bridge.mixer, "trackCount", lambda: 4)
+    monkeypatch.setattr(bridge.mixer, "getEqGain", lambda tr, b, mode: b + 0.5)
+    monkeypatch.setattr(bridge.mixer, "getEqFrequency", lambda tr, b, mode: (90, 1500, 8000)[b])
+    track = bridge._execute("mixer.snapshot", {})["tracks"][1]
+    assert track["eq"] == [{"band": b, "gain_db": b + 0.5, "freq_hz": f}
+                           for b, f in enumerate((90, 1500, 8000))]
+    monkeypatch.delattr(bridge.mixer, "getEqFrequency")
+    assert "eq" not in bridge._execute("mixer.snapshot", {})["tracks"][1]
+
+
+def test_readback_verifies_fruity_limiter_compressor_ratio(monkeypatch):
+    monkeypatch.setattr(bridge.plugins, "isValid", lambda *a: True)
+    value = [0.5]
+    monkeypatch.setattr(bridge.plugins, "setParamValue", lambda v, *a: value.__setitem__(0, v))
+    monkeypatch.setattr(bridge.plugins, "getParamValue", lambda *a: value[0])
+
+    def display(*args):
+        return "1:2.0" if value[0] == 0 else f"{value[0] * 4:.1f}:1"
+
+    monkeypatch.setattr(bridge, "_param_value_string", display)
+    loc = {"index": 1, "slot": 0, "location": "mixer", "param": 9, "target": "2.5 ratio"}
+    assert bridge._execute("plugins.setParamValue", loc)["verified"]
+    assert bridge._execute("plugins.getParam", loc)["verified"]
+    assert bridge._param_amount("1:2.0", "ratio") == .5
+
+
 def test_channel_unsolo_unmutes_every_channel(monkeypatch):
     # FL 26.1.7's soloChannel() can solo but not unsolo; the bridge unmutes all.
     muted = {0: 0, 1: 1, 2: 1}

@@ -5,6 +5,12 @@ All notable changes to fLMCP are documented here. This project adheres to
 
 ## [Unreleased]
 
+- Add 15 musical FX intents with exact previews, optional stock effect loading, level-aware
+  dynamics thresholds, and checkpointed application with readback verification.
+- Add named colors, bulk Mixer edits, and a Mixer organization preview with optional stem buses.
+- Expand Mix Doctor with EQ, effect-order, and ungrouped-stem checks, and expand the stock
+  FX catalog to 11 chains.
+
 ## [0.6.1] — 2026-11-29
 
 Tool schema quality, sibling disambiguation, Glama inspection readiness, and refreshed demo.
