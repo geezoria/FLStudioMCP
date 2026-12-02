@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 import math
 import re
 import shutil
@@ -146,6 +147,9 @@ def _destinations(tracks):
     return {dst for t in tracks.values() for dst in t.get("sends") or [] if dst != 0}
 
 
+_PREFLIGHT_BULK_PATTERN = ContextVar("preflight_bulk_pattern", default=None)
+
+
 def _compile_bulk_pattern(name_pattern):
     if name_pattern is None:
         return None
@@ -159,32 +163,35 @@ def _compile_bulk_pattern(name_pattern):
         raise ValueError("name_pattern contains an oversized quantifier") from exc
 
     atoms = {"LITERAL", "NOT_LITERAL", "ANY", "IN", "CATEGORY"}
-    variable_repeats = 0
-    alternatives = 1
 
     def inspect(nodes):
-        nonlocal variable_repeats, alternatives
+        variable_repeats = 0
+        alternatives = 1
         for op, arg in nodes:
             kind = str(op)
             if kind in atoms or kind == "AT":
                 continue
             if kind == "SUBPATTERN":
-                inspect(arg[-1])
+                repeats, branches = inspect(arg[-1])
+                variable_repeats += repeats
+                alternatives *= branches
             elif kind == "BRANCH":
-                alternatives *= len(arg[1])
-                if alternatives > 64:
-                    raise ValueError("name_pattern has too many combinations of regex alternatives")
-                for branch in arg[1]:
-                    inspect(branch)
+                branches = [inspect(branch) for branch in arg[1]]
+                variable_repeats += max(repeats for repeats, _ in branches)
+                alternatives *= sum(count for _, count in branches)
             elif kind in {"MAX_REPEAT", "MIN_REPEAT", "POSSESSIVE_REPEAT"}:
                 minimum, maximum, body = arg
                 variable_repeats += minimum != maximum
-                if (variable_repeats > 2 or minimum > 200
-                        or (maximum != _regex_parser.MAXREPEAT and maximum > 200)
+                if (minimum > 200 or (maximum != _regex_parser.MAXREPEAT and maximum > 200)
                         or not all(str(atom) in atoms for atom, _ in body)):
-                    raise ValueError("name_pattern uses unsafe repetition. Use at most two variable quantifiers on simple characters or character sequences.")
+                    raise ValueError("name_pattern uses unsafe repetition. Repeat only character atoms or fixed sequences of character atoms, with explicit counts up to 200.")
             else:
-                raise ValueError("name_pattern uses an unsupported regex construct. Backreferences and lookarounds are not allowed.")
+                raise ValueError("name_pattern uses an unsupported regex construct. Backreferences, lookarounds, conditionals and atomic groups are not allowed.")
+            if variable_repeats > 1:
+                raise ValueError("name_pattern uses unsafe repetition. Use at most one variable quantifier per branch.")
+            if alternatives > 64:
+                raise ValueError("name_pattern has more than 64 combinations of regex alternatives")
+        return variable_repeats, alternatives
 
     inspect(tree)
     return re.compile(name_pattern, re.IGNORECASE)
@@ -195,9 +202,15 @@ def _bulk_match(tracks, indexes, name_pattern, regex):
         invalid = sorted(set(indexes) - tracks.keys())
         if invalid:
             raise ValueError(f"Mixer track indices out of range: {invalid}")
-    return [t for i, t in tracks.items() if (indexes is None or i in indexes)
-            and (name_pattern is None or name_pattern.casefold() in t["name"].casefold()
-                 or (regex is not None and regex.search(t["name"])))]
+    literal = name_pattern.casefold() if name_pattern is not None else None
+    matched = []
+    for i, track in tracks.items():
+        if indexes is not None and i not in indexes:
+            continue
+        name = track["name"][:256]
+        if literal is None or literal in name.casefold() or (regex is not None and regex.search(name)):
+            matched.append(track)
+    return matched
 
 
 def _solo_audible(tracks, indexes):
@@ -481,7 +494,15 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
             Field(description="Mixer edit to perform. Reset actions default to all applicable inserts."),
         ],
         tracks: Annotated[list[int] | None, Field(description="Optional list of 0-based Mixer track indices. Track 0 is Master.")] = None,
-        name_pattern: Annotated[str | None, Field(description="Optional case-insensitive regular expression or literal part of a track name, intersected with tracks. Maximum 200 characters. Nested repetition, backreferences and lookarounds are rejected.")] = None,
+        name_pattern: Annotated[str | None, Field(description=(
+            "Optional case-insensitive literal substring or Python regex search, intersected with tracks. "
+            "Maximum 200 pattern characters. Searches the first 256 characters of each track name. "
+            "Regex supports literals, dot, character classes and categories, anchors, groups, inline flags, "
+            "alternation, and quantifiers on single character atoms or fixed sequences of character atoms. "
+            "At most 64 combinations of parsed alternatives and 1 variable quantifier per branch. "
+            "Explicit repeat counts are at most 200. No nested repetition, backreferences, lookarounds, "
+            "conditionals, or atomic groups. Invalid regex syntax is treated as a literal substring."
+        ))] = None,
         color: Annotated[str | None, Field(description="Required for color edits. Use a named color, #RRGGBB, or rgb(r,g,b).")] = None,
         dst_track: Annotated[int | None, Field(description="Required route destination index, from 0 (Master) through the last insert.")] = None,
         enabled: Annotated[bool, Field(description="Enable routes when True and disconnect them when False. Applies only to route edits.")] = True,
@@ -497,7 +518,11 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
         global_action = action in {"reset_solos", "unmute_all"}
         if not global_action and tracks is None and not name_pattern:
             raise ValueError("Supply tracks or name_pattern for this bulk edit")
-        regex = _compile_bulk_pattern(name_pattern)
+        regex = None
+        if name_pattern is not None:
+            preflight = _PREFLIGHT_BULK_PATTERN.get()
+            regex = (preflight[1] if preflight is not None and preflight[0] == name_pattern
+                     else _compile_bulk_pattern(name_pattern))
         client = get_client()
         layout = action in {"solo", "unmute_all"}
         data = client.call("mixer.allTracks", include_empty=True, **({"layout": True} if layout else {}))
@@ -1058,7 +1083,8 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
 
         Preview first with `dry_run=True` on large mixes. Always restore onto the same
         project the checkpoint was saved from. Organizer checkpoints also restore the
-        original channel-to-insert assignments. Because FL's API cannot remove loaded plugins,
+        original channel-to-insert assignments when the saved channel name still matches its index.
+        Because FL's API cannot remove loaded plugins,
         FX slots added after the checkpoint are bypassed rather than deleted; removing or
         replacing plugins requires FL Studio's UI.
         """

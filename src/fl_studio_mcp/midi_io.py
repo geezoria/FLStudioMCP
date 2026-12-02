@@ -229,7 +229,8 @@ def valid_time_signature(meter):
 
 def validate_output_path(output_path):
     path = Path(output_path).expanduser()
-    raw = re.sub(r"^[A-Za-z]:", "", str(path))
+    raw = re.sub(r"^[/\\]{2}[?.][/\\]", "", str(path))
+    raw = re.sub(r"^[A-Za-z]:", "", raw)
     for segment in re.split(r"[/\\]", raw):
         if ":" in segment:
             raise ValueError("MIDI destination cannot use an alternate data stream")

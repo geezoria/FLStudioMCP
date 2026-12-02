@@ -86,8 +86,9 @@ def capture(include_plugin_params=True, channel_indices=()):
     checkpoint = {"schema": 1, "project": metadata.get("title"), "tracks": tracks,
                   "include_plugin_params": include_plugin_params}
     if channel_indices:
-        targets = {int(c["index"]): c.get("fx_track") for c in client.call("channels.all")["channels"]}
-        checkpoint["channel_routes"] = {str(i): targets.get(int(i)) for i in channel_indices}
+        targets = {str(c["index"]): {"name": c["name"], "target_fx_track": c.get("fx_track")}
+                   for c in client.call("channels.all")["channels"]}
+        checkpoint["channel_routes"] = {str(i): targets.get(str(i)) for i in channel_indices}
     return checkpoint
 
 
@@ -97,9 +98,10 @@ def save(name, include_plugin_params=True, notes="", *, channel_indices=()):
         raise FileExistsError(f"Checkpoint {name!r} already exists")
     path.parent.mkdir(parents=True, exist_ok=True)
     data = capture(include_plugin_params, channel_indices)
-    if any(type(track) is not int or not 0 <= track < len(data["tracks"])
-           for track in data.get("channel_routes", {}).values()):
-        raise ValueError("Could not read all channel assignments for the mixer checkpoint")
+    for route in data.get("channel_routes", {}).values():
+        track = route and route["target_fx_track"]
+        if type(track) is not int or not 0 <= track < len(data["tracks"]):
+            raise ValueError("Could not read all channel assignments for the mixer checkpoint")
     header = {"name": name, "created": datetime.now(timezone.utc).isoformat(),
               "track_count": len(data["tracks"]), "notes": notes}
     data.update(header)
@@ -204,10 +206,22 @@ def _changes(before, after, *, restoring=False):
     if before_channels is not None and after_channels is not None:
         for key in sorted(after_channels, key=int):
             old, new = before_channels.get(key), after_channels[key]
-            if old != new:
-                row = {"channel": int(key), "field": "fx_track", "before": old, "after": new}
-                action = ("channels.routeToMixer", {"index": int(key), "mixer_track": new})
-                changes.append((row, action if old is not None and new is not None else None))
+            channel = int(key)
+            old_name = old.get("name") if isinstance(old, dict) else None
+            new_name = new.get("name") if isinstance(new, dict) else None
+            if new_name is not None and (old is None or (old_name is not None and old_name != new_name)):
+                changes.append(({"channel": channel, "field": "name", "before": old_name,
+                                 "after": new_name, "error": "Channel identity mismatch"}, None))
+                continue
+            old_track = old["target_fx_track"] if isinstance(old, dict) else old
+            new_track = new["target_fx_track"] if isinstance(new, dict) else new
+            if old_track != new_track:
+                row = {"channel": channel, "field": "fx_track", "before": old_track, "after": new_track}
+                params = {"index": channel, "mixer_track": new_track}
+                if new_name is not None:
+                    params["expected_name"] = new_name
+                action = ("channels.routeToMixer", params) if old_track is not None and new_track is not None else None
+                changes.append((row, action))
     return changes
 
 
@@ -229,7 +243,10 @@ def restore(name, dry_run=False):
         return {"ok": False, "error": "The current project title differs from the checkpoint"}
     plan = _changes(live, saved, restoring=True)
     response = {"name": name, "dry_run": dry_run, "changes": [r for r, _ in plan]}
-    if dry_run or not plan:
+    if dry_run:
+        mismatches = [row for row, _ in plan if row.get("error")]
+        return {**response, "ok": not mismatches, **({"remaining": mismatches} if mismatches else {})}
+    if not plan:
         return {**response, "ok": True}
     client = get_client()
     # Solo changes can alter mutes on other tracks. Re-read those after soloing.

@@ -134,6 +134,8 @@ Groups can be selected with `FLMCP_TOOLSETS` (see the README).
 | `mixer_list_chains` |  | read | List built-in FL Studio stock FX chain recipes (names, purposes, plugins, slot mix, and real-unit targets). |
 | `mixer_apply_chain` | track, chain, dry_run? | write ⚠ | Preview or apply a curated multi-plugin FL Studio stock FX chain onto a Mixer track with verified settings. |
 
+**`mixer_bulk.name_pattern`** — Optional case-insensitive literal substring or Python regex search, intersected with tracks. Maximum 200 pattern characters. Searches the first 256 characters of each track name. Regex supports literals, dot, character classes and categories, anchors, groups, inline flags, alternation, and quantifiers on single character atoms or fixed sequences of character atoms. At most 64 combinations of parsed alternatives and 1 variable quantifier per branch. Explicit repeat counts are at most 200. No nested repetition, backreferences, lookarounds, conditionals, or atomic groups. Invalid regex syntax is treated as a literal substring.
+
 ## `plugins` — Plugin parameters, presets and editors (15)
 
 | Tool | Parameters | Kind | Description |

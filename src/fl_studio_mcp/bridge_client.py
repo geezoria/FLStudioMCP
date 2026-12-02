@@ -17,6 +17,7 @@ from tempfile import NamedTemporaryFile
 from typing import Any
 
 from . import paths
+from .file_bridge import guard_piano_roll_actions
 from .midi_wake import CoreMidiVirtualSource, find_wake_sender
 from .protocol import (
     COMMAND_NAME,
@@ -360,14 +361,16 @@ class BridgeClient:
             _request_lock.release()
 
     def call(self, action: str, **params: Any) -> Any:
-        return self._exchange(action, {"action": action, "params": params}).get("result")
+        with guard_piano_roll_actions(((action, params),)):
+            return self._exchange(action, {"action": action, "params": params}).get("result")
 
     def call_batch(self, actions: list[tuple[str, dict]]) -> list[dict[str, Any]]:
         """Run up to 32 actions in order, returning one success/error record per action."""
         if len(actions) > MAX_BATCH_ACTIONS:
             raise RPCError("batch", f"expected at most {MAX_BATCH_ACTIONS} actions")
         payload = {"batch": [{"action": action, "params": params} for action, params in actions]}
-        return self._exchange("batch", payload)["results"]
+        with guard_piano_roll_actions(actions):
+            return self._exchange("batch", payload)["results"]
 
     def ping(self) -> dict:
         return self.call("meta.ping")

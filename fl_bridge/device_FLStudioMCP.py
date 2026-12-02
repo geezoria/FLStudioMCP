@@ -964,6 +964,10 @@ def h_channels_set_color(p):
 
 def h_channels_route_to_mixer(p):
     idx = int(p["index"]); tr = _mixer_track(p["mixer_track"])
+    expected_name = p.get("expected_name")
+    if expected_name is not None and (not 0 <= idx < channels.channelCount(True)
+                                      or channels.getChannelName(idx, True) != expected_name):
+        return {"ok": False, "error": f"Channel identity mismatch at index {idx} (expected {expected_name!r})"}
     _set_target_fx_track(idx, tr)
     return {"index": idx, "mixer_track": channels.getTargetFxTrack(idx, True)}
 
@@ -1711,8 +1715,12 @@ def _parse_amount(text):
 
 def _param_display_unit(pid, idx, slot, ug):
     name = _safe(plugins.getParamName, pid, idx, slot, ug)
-    match = _PARAM_UNIT_RE.search(name) if isinstance(name, str) else None
-    return match.group(1).lower() if match else ""
+    if not isinstance(name, str):
+        return ""
+    match = _PARAM_UNIT_RE.search(name)
+    if match:
+        return match.group(1).lower()
+    return "ratio" if re.search(r"\bratio\b", name, re.IGNORECASE) else ""
 
 
 def _param_amount(text, unit, display_unit=""):

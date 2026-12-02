@@ -224,6 +224,18 @@ def test_export_rejects_invalid_paths_before_triggering(tmp_path, monkeypatch, f
     assert saved.read_bytes() == b"FLhd original project bytes"
 
 
+@pytest.mark.parametrize("path", [
+    r"\\?\B:\session\song.mid",
+    r"\\?\UNC\server\share\session\song.mid",
+    r"\\.\B:\session\song.mid",
+])
+def test_export_accepts_windows_path_prefixes_and_rejects_streams(monkeypatch, path):
+    monkeypatch.setattr(type(midi_io.Path()), "is_dir", lambda _: False)
+    assert midi_io.validate_output_path(path).suffix == ".mid"
+    with pytest.raises(ValueError, match="alternate data stream"):
+        midi_io.validate_output_path(path + ":stream")
+
+
 def test_import_rejects_nonregular_oversized_and_over_budget_before_staging(tmp_path, monkeypatch):
     stage = Mock()
     monkeypatch.setattr(piano_roll, "stage_and_run", stage)

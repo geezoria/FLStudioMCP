@@ -122,9 +122,11 @@ def test_doctor_accepts_wake_only_bridge_with_stale_heartbeat(tmp_path, monkeypa
     assert "ping failed" in out and "600s old" in out
 
 
-@pytest.mark.parametrize(("instances", "age", "expected"), [(0, 0, 1), (1, 60, 1), (1, 0, 0)])
-def test_doctor_virtual_source_requires_running_fl_and_fresh_heartbeat(
-        tmp_path, monkeypatch, capsys, instances, age, expected):
+@pytest.mark.parametrize(("instances", "age", "wakes", "expected"), [
+    (0, 0, 1, 1), (1, 60, 1, 1), (1, 0, 0, 1), (1, 0, 1, 0),
+])
+def test_doctor_virtual_source_requires_running_fl_and_fresh_midi_wake(
+        tmp_path, monkeypatch, capsys, instances, age, wakes, expected):
     from types import SimpleNamespace
 
     monkeypatch.setenv("FLMCP_BRIDGE_DIR", str(tmp_path / "bridge"))
@@ -136,7 +138,7 @@ def test_doctor_virtual_source_requires_running_fl_and_fresh_heartbeat(
     monkeypatch.setattr(cli, "fl_instance_count", lambda: instances)
     cli.install_fl_files()
     (tmp_path / "bridge" / "mcp_heartbeat.json").write_text(json.dumps({
-        "ts": time.time() - age, "protocol": cli.PROTOCOL, "bridge_version": cli.__version__,
+        "ts": time.time() - age, "protocol": cli.PROTOCOL, "bridge_version": cli.__version__, "midi_wakes": wakes,
     }))
     assert cli.cmd_doctor(SimpleNamespace(fix=False)) == expected
     output = capsys.readouterr().out

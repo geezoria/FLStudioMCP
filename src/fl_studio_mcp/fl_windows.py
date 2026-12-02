@@ -279,10 +279,12 @@ end tell
         return {"ok": False, "reason": "Could not start macOS shortcut automation. Run ComposeWithLLM from the Piano Roll Tools menu."}
     if result.returncode:
         stderr = result.stderr.casefold()
-        if any(reason in stderr for reason in ("not running", "invalid index", "can't get", "can’t get", "process not found")):
-            reason = "Open FL Studio and its Piano Roll, then retry the shortcut."
-        elif any(reason in stderr for reason in ("assistive access", "accessibility", "-25211", "-1719")):
+        if any(reason in stderr for reason in ("assistive access", "accessibility", "not allowed to send keystrokes",
+                                               "-25211", "(1002)")):
             reason = "Allow Accessibility for the calling app in System Settings > Privacy & Security, then retry with FL Studio frontmost."
+        elif any(reason in stderr for reason in ("not running", "invalid index", "can't get", "can’t get",
+                                                 "process not found", "-1719")):
+            reason = "Open FL Studio and its Piano Roll, then retry the shortcut."
         elif "-1743" in stderr or "not authorized to send apple events" in stderr:
             reason = "Allow the calling app to control System Events in System Settings > Privacy & Security > Automation."
         elif "not frontmost" in stderr:

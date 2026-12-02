@@ -35,12 +35,12 @@ from ..protocol import RPCError
 from ._meta import ToolRegistrar
 
 _PRChannelDesc = (
-    "Optional 0-based global Channel Rack index; when provided, opens that channel's Piano Roll "
-    "before running the edit. Omit to target whichever Piano Roll is already open."
+    "Optional 0-based global Channel Rack index. An explicit channel or pattern must open "
+    "successfully before the tool proceeds. Omit both to use the open Piano Roll."
 )
 _PRPatternDesc = (
-    "Optional 1-based pattern index to select before opening the Piano Roll; omit to edit the "
-    "currently selected pattern."
+    "Optional 1-based pattern index to select before opening the Piano Roll. "
+    "When only pattern is supplied, use the selected Channel Rack channel."
 )
 
 

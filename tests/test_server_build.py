@@ -470,13 +470,21 @@ def test_group_solo_keeps_matches_and_their_routes_audible(monkeypatch):
     assert [p["track"] for _, p in client.batches[1]] == [0, 2, 3]
 
 
-@pytest.mark.parametrize("pattern", ["(a+)+$", r"(a)\1", "a(?=b)", "a" * 201, "(a|aa)" * 16])
+@pytest.mark.parametrize("pattern", ["(a+)+$", r"(a)\1", "a(?=b)", "a" * 201, "(a|aa)" * 16,
+                                    ".*a.*b", "(kick.*|snare).*"])
 def test_bulk_rejects_unsafe_selectors_before_any_bridge_call(monkeypatch, pattern):
     client = MixerLayoutClient(["Kick"])
     fn = _mixer_tool(monkeypatch, "mixer_bulk", client)
     with pytest.raises(ValueError, match="name_pattern"):
         fn("mute", name_pattern=pattern)
     assert not client.events and not client.batches
+
+
+def test_bulk_accepts_one_variable_quantifier_in_each_alternative(monkeypatch):
+    client = MixerLayoutClient(["Kick 1", "SNARE 2", "Hat", "x" * 256 + "kick"])
+    fn = _mixer_tool(monkeypatch, "mixer_bulk", client)
+    result = fn("mute", name_pattern="kick.*|snare.*", dry_run=True)
+    assert [row["name"] for row in result["matched"]] == ["Kick 1", "SNARE 2"]
 
 
 def test_bulk_regex_preflight_bypasses_the_fl_state_lock(monkeypatch):
@@ -576,7 +584,7 @@ def test_organize_checkpoint_restores_tracks_and_channel_assignments(tmp_path, m
     assert applied["ok"] and client.channels[0]["fx_track"] == 1
     assert client.tracks[1]["name"] == "Kick" and client.tracks[1]["color"] == "#FFA500"
     saved = mix_session._load(applied["checkpoint"])
-    assert saved["channel_routes"] == {"0": 0}
+    assert saved["channel_routes"] == {"0": {"name": "Kick", "target_fx_track": 0}}
     preview = mix_session.restore(applied["checkpoint"], dry_run=True)
     assert {"channel": 0, "field": "fx_track", "before": 1, "after": 0} in preview["changes"]
     assert any(change["track"] == 1 and change["field"] == "name"

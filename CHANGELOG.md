@@ -27,6 +27,11 @@ All notable changes to fLMCP are documented here. This project adheres to
   Mix Doctor suggestions and check processing order after the final Master limiter.
 - Preserve the macOS virtual source through reconnect and distinguish unverified MIDI
   delivery from a healthy running bridge. Use the official Playlist Interpolate tool name.
+- Require successful explicit Piano Roll selection, correlate callbacks with their request IDs,
+  and preserve original notes during failed MIDI appends.
+- Validate organizer channel names during restore and bound bulk Mixer selectors per regex branch.
+- Calibrate bare Ratio controls, accept extended-length Windows MIDI paths, and clarify macOS
+  diagnostics for missing MIDI wakes and AppleScript index errors.
 
 ## [0.6.1] — 2026-11-29
 

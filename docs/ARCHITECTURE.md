@@ -106,8 +106,9 @@ sends a second bridge command at velocity zero after a server-side delay.
 one, and "Run last script again" (`Ctrl+Alt+Y`) knows nothing about scripts
 run in an earlier session:
 
-1. A `piano_roll_*` or `gen_emit_*` tool writes `fLMCP_request.json` into
-   `Settings/Piano roll scripts/`.
+1. A `piano_roll_*` or `gen_emit_*` tool opens any explicitly selected score and
+   writes `fLMCP_request.json` into `Settings/Piano roll scripts/`. The request
+   contains a unique `request_id` and an `actions` list.
 2. `fl_windows.run_piano_roll_script` posts a click on the Tools icon of the
    open piano roll's caption bar, then posts Up × *n* and Enter to the popup
    menu. The menu follows the real cursor, so posted mouse coordinates don't
@@ -118,8 +119,10 @@ run in an earlier session:
    the alphabetic list. Duplicate file stems can appear more than once. Nothing takes the
    focus, the mouse or the keyboard. If that fails, `keystroke.py` focuses FL
    and sends `Ctrl+Alt+Y` via `SendInput`.
-3. `ComposeWithLLM.pyscript` reads the request, adds / deletes / edits notes
-   and writes the full note list to `fLMCP_state.json`, which the tool returns.
+3. `ComposeWithLLM.pyscript` reads and empties the queue before applying edits.
+   It writes the full note list and request ID to `fLMCP_state.json`. The tool
+   waits for its own request ID, so a delayed callback cannot acknowledge a
+   later edit. The script also accepts legacy list-shaped queues.
 
 If the server triggered the script and no state came back within the wait,
 `stage_and_run` empties the queue, so stale edits can't run on a later script
@@ -202,7 +205,8 @@ See [`FL_API_2026.md`](FL_API_2026.md) for the API changes between FL 2025 and
 
 `mix_session.py` stores named mixer checkpoints in the user's cache, configurable
 with `FLMCP_CHECKPOINT_DIR`. Capture batches track reads and pages plugin parameters.
-Organizer checkpoints also capture the affected channel-to-insert assignments.
-Restore reads the mixer and those assignments again to verify changes. `fl_render.py` launches the FL
+Organizer checkpoints also capture the affected channel names and insert assignments.
+Restore checks each saved channel's name at its original index and verifies the
+result by reading the mixer and channel assignments again. `fl_render.py` launches the FL
 executable on a saved project and publishes audio from a fresh staging directory
 after process exit. The loudness tools analyze audio files in bounded blocks.

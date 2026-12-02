@@ -20,7 +20,7 @@ from mcp.types import CallToolResult, TextContent
 from . import __version__, prompts
 from .resources import project as r_project
 from .tools import _toolsets
-from .tools.mixer import _compile_bulk_pattern
+from .tools.mixer import _PREFLIGHT_BULK_PATTERN, _compile_bulk_pattern
 
 LOG_LEVEL = os.environ.get("FL_MCP_LOG_LEVEL", "INFO").upper()
 logging.basicConfig(
@@ -42,9 +42,15 @@ def build_app() -> MCPServer:
             pattern = args.get("name_pattern") if isinstance(args, dict) else None
             if isinstance(pattern, str):
                 try:
-                    _compile_bulk_pattern(pattern)
+                    compiled = _compile_bulk_pattern(pattern)
                 except ValueError as exc:
                     return CallToolResult(is_error=True, content=[TextContent(type="text", text=f"ValueError: {exc}")])
+                token = _PREFLIGHT_BULK_PATTERN.set((pattern, compiled))
+                try:
+                    async with fl_state_lock:
+                        return await call_next(ctx)
+                finally:
+                    _PREFLIGHT_BULK_PATTERN.reset(token)
         # MCP 2 runs sync handlers in worker threads. The piano-roll request and
         # state files, selected channel/pattern and FL window focus are shared.
         if ctx.method in {"tools/call", "resources/read"}:

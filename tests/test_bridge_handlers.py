@@ -756,6 +756,7 @@ def test_set_param_value_rejects_other_units(monkeypatch):
 @pytest.mark.parametrize(("name", "target", "display", "position"), [
     ("Attack (ms)", "12 ms", lambda v: f"{v * 24:g}", .5),
     ("Frequency (kHz)", "1500 Hz", lambda v: f"{v * 6:g}", .25),
+    ("Ratio", "3 ratio", lambda v: f"{1 + v * 8:g}", .25),
 ])
 def test_bare_display_uses_parameter_name_unit(monkeypatch, name, target, display, position):
     state = _fake_param(monkeypatch, display)
@@ -766,12 +767,13 @@ def test_bare_display_uses_parameter_name_unit(monkeypatch, name, target, displa
     assert bridge._execute("plugins.getParam", loc)["verified"]
 
 
-def test_calibrated_write_declines_ambiguous_bare_display_before_probing(monkeypatch):
+@pytest.mark.parametrize(("name", "target"), [("Time", "12 ms"), ("Frequency", "12 Hz")])
+def test_calibrated_write_declines_ambiguous_bare_display_before_probing(monkeypatch, name, target):
     _fake_param(monkeypatch, lambda v: f"{v * 24:g}")
-    monkeypatch.setattr(bridge.plugins, "getParamName", lambda *a: "Attack")
+    monkeypatch.setattr(bridge.plugins, "getParamName", lambda *a: name)
     calls = []
     monkeypatch.setattr(bridge.plugins, "setParamValue", lambda *a: calls.append(a))
-    loc = {"index": 0, "param": 1, "target": "12 ms"}
+    loc = {"index": 0, "param": 1, "target": target}
     result = bridge._execute("plugins.setParamValue", loc)
     assert not result["ok"] and "no compatible unit" in result["error"]
     assert not bridge._execute("plugins.getParam", loc)["verified"] and calls == []

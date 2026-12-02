@@ -125,20 +125,28 @@ def _add_notes(req):
 
 def _import_notes(req):
     notes = _build_notes(req)
-    original = [flp.score.getNote(i).clone() for i in range(flp.score.noteCount)]
+    score = flp.score
+    before_count = score.noteCount
+    clear_first = req.get("clear_first")
+    original = [score.getNote(i).clone() for i in range(before_count)] if clear_first else []
     try:
-        if req.get("clear_first"):
+        if clear_first:
             _clear()
         for note in notes:
-            flp.score.addNote(note)
+            score.addNote(note)
     except Exception as exc:
         try:
-            _clear()
-            for note in original:
-                flp.score.addNote(note)
+            if clear_first:
+                _clear()
+                for note in original:
+                    score.addNote(note)
+            else:
+                while score.noteCount > before_count:
+                    score.deleteNote(score.noteCount - 1)
         except Exception as rollback:
             raise RuntimeError(f"MIDI import failed ({exc}); restoring original notes failed ({rollback}).") from exc
-        raise RuntimeError(f"MIDI import failed ({exc}); original notes restored.") from exc
+        outcome = "restored" if clear_first else "preserved"
+        raise RuntimeError(f"MIDI import failed ({exc}); original notes {outcome}.") from exc
     return {"applied_count": len(notes)}
 
 
@@ -306,18 +314,28 @@ def _dispatch(req):
 
 
 def _process_queue():
-    if not os.path.exists(REQUEST):
-        return
+    request_id = None
     try:
-        with open(REQUEST, "r", encoding="utf-8") as f:
+        with open(REQUEST, "r+", encoding="utf-8") as f:
             content = json.load(f)
+            if isinstance(content, dict):
+                if "actions" in content:
+                    request_id = content.get("request_id")
+                    content = content["actions"]
+                else:
+                    content = [content]  # legacy single-action request
+            if not isinstance(content, list) or (not content and request_id is None):
+                return
+            # Consume this file before editing. A timed-out callback must never
+            # reopen the path and erase a later request.
+            f.seek(0)
+            f.write("[]")
+            f.truncate()
     except Exception:
         return
-    if isinstance(content, dict):
-        content = [content]
-    if not isinstance(content, list):
-        return
     action_state = {"applied_count": 0, "errors": []}
+    if request_id is not None:
+        action_state["request_id"] = request_id
     for index, req in enumerate(content):
         try:
             result = _dispatch(req)
@@ -328,12 +346,6 @@ def _process_queue():
                                            "action": req.get("action") if isinstance(req, dict) else None,
                                            "error": str(exc)})
             break
-    # clear the queue after we've run through it
-    try:
-        with open(REQUEST, "w", encoding="utf-8") as f:
-            f.write("[]")
-    except Exception:
-        pass
     return action_state
 
 

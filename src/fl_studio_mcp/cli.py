@@ -535,11 +535,13 @@ def cmd_doctor(a: argparse.Namespace) -> int:
         _warn("bridge stopped cleanly (FL closed or script disabled)")
     elif virtual_source:
         _info("Run fl_ping in your AI app to verify MIDI delivery from the server's virtual source.")
-        if running and hb.get("protocol") == PROTOCOL and -HEARTBEAT_MAX_AGE <= age <= HEARTBEAT_MAX_AGE:
-            _ok("A fresh bridge heartbeat is present while FL Studio is running.")
+        wakes = hb.get("midi_wakes")
+        if (running and hb.get("protocol") == PROTOCOL and type(wakes) is int and wakes > 0
+                and -HEARTBEAT_MAX_AGE <= age <= HEARTBEAT_MAX_AGE):
+            _ok("The running bridge reported MIDI wakes in a fresh heartbeat.")
         else:
             problems += 1
-            _warn("Virtual CoreMIDI delivery is unverified. Open FL Studio and confirm a fresh bridge heartbeat.")
+            _warn("Virtual CoreMIDI delivery is unverified. Open FL Studio and run fl_ping from your AI app.")
             if age > HEARTBEAT_MAX_AGE:
                 _info(f"The last bridge heartbeat is {age:.0f}s old. A wake-only bridge refreshes it on MIDI input.")
         if hb.get("bridge_version") and hb["bridge_version"] != __version__:
