@@ -5,6 +5,17 @@ All notable changes to fLMCP are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Fixed
+
+- **Dynamic mixer FX slot capacity (FL Studio 2026.2+).** The bridge now queries
+  `mixer.getSlotCount` through a single `_slot_count(track)` helper (with a 10-slot
+  fallback on older FL builds) across `mixer.fxSlots`, `mixer.trackInfo`,
+  `plugins.listMixerTrack`, `mixer.setSlot`, `mixer.loadEffect`, mixer layout/snapshot,
+  and checkpoints instead of hardcoding 10 slots. `fx_intents.resolve_target` now
+  validates explicit `slot` indices against the live `mixer.fxSlots` response instead of
+  rejecting indices above 9, and reports full-rack auto-load errors accurately. Updated
+  MCP tool and server descriptions accordingly.
+
 ## [0.7.0] — 2026-12-02
 
 Calibrated musical FX intents, pure-Python `.mid` import/export, Mix Doctor v3, bulk mixer & auto-organize workflows, zero-config macOS virtual CoreMIDI wake, and FL Studio 2026 exclusives (197 default tools).

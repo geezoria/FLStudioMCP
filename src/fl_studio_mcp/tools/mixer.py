@@ -932,11 +932,13 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
             Field(description="Mixer track index (0 = Master, 1..N = insert tracks)."),
         ],
     ) -> dict[str, Any]:
-        """List all 10 FX slots (0..9) on a Mixer track with plugin names, IDs, enable switches, and wet/dry mix.
+        """List all allocated 0-based FX slots on a Mixer track with plugin names, IDs, enable switches, and wet/dry mix.
 
-        Prefer this over `plugin_list_mixer_track` when you need per-slot `enabled` (bypass),
-        `mix` (0..1 dry/wet), and the track-wide `slots_enabled` master FX switch; empty
-        slots have `plugin_id=-1`. Pair with `mixer_set_slot` or `mixer_load_effect`.
+        Returns each track's current slot capacity (10 on older FL Studio, dynamically up to
+        25 per track on FL Studio 2026.2+). Prefer this over `plugin_list_mixer_track` when
+        you need per-slot `enabled` (bypass), `mix` (0..1 dry/wet), and the track-wide
+        `slots_enabled` master FX switch; empty slots have `plugin_id=-1`. Pair with
+        `mixer_set_slot` or `mixer_load_effect`.
         """
         return get_client().call("mixer.fxSlots", track=track)
 
@@ -948,7 +950,7 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
         ],
         slot: Annotated[
             int,
-            Field(description="0-based FX slot index (0..9; inspect loaded slots with `mixer_fx_slots`)."),
+            Field(description="0-based FX slot index within the track's current capacity (inspect loaded slots with `mixer_fx_slots`)."),
         ],
         enabled: Annotated[
             Optional[bool],
@@ -959,9 +961,9 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
             Field(description="Wet/dry Mix knob from 0.0 (fully dry) to 1.0 (fully wet), or None/omit to leave unchanged."),
         ] = None,
     ) -> dict[str, Any]:
-        """Enable/bypass a single loaded Mixer FX slot (0..9) and/or set its wet/dry Mix knob (0.0..1.0).
+        """Enable/bypass a single loaded Mixer FX slot (0-based) and/or set its wet/dry Mix knob (0.0..1.0).
 
-        Use `mixer_set_slots_enabled` to bypass all 10 slots on a track at once, or
+        Use `mixer_set_slots_enabled` to bypass all FX slots on a track at once, or
         `plugin_set_param_value` to tune parameters inside the loaded effect. Reports the
         requested slot state (FL's mix readback lags within the same callback); raises on
         invalid `track` or `slot`.
@@ -976,13 +978,13 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
         ],
         enabled: Annotated[
             bool,
-            Field(description="True to enable the track's entire FX rack, False to bypass all 10 FX slots at once."),
+            Field(description="True to enable the track's entire FX rack, False to bypass all FX slots on the track at once."),
         ] = True,
     ) -> dict[str, Any]:
         """Switch a Mixer track's master FX bypass button on (`enabled=True`) or off (`enabled=False`).
 
         Use for quick A/B comparison of a track's full FX chain; use `mixer_set_slot` to
-        bypass only one individual slot (0..9). Raises a tool error if `track` is invalid.
+        bypass only one individual 0-based slot. Raises a tool error if `track` is invalid.
         """
         return get_client().call("mixer.setSlotsEnabled", track=track, enabled=enabled)
 
@@ -997,13 +999,14 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
             Field(description="Effect name from FL's Plugin database (discover via `plugin_search`, e.g. 'Fruity Reeverb 2', 'Fruity Limiter', or a scanned VST) or absolute path to an `.fst` preset."),
         ],
     ) -> dict[str, Any]:
-        """Load an effect plugin or `.fst` preset into the next free FX slot (0..9) of a Mixer track.
+        """Load an effect plugin or `.fst` preset into the next free 0-based FX slot of a Mixer track.
 
         Use `plugin_search(kind='effect')` first if unsure of the exact plugin name, or
         `mixer_apply_chain` to load a curated multi-effect stock chain with checkpoints.
         Returns the 0-based slot index it landed in so you can tune it via
-        `plugin_set_param_value(..., location='mixer')`; fails if all 10 slots are full or
-        the preset cannot be resolved. (FL's API cannot load Channel Rack instruments.)
+        `plugin_set_param_value(..., location='mixer')`; fails if all allocated FX slots on
+        the track are full or the preset cannot be resolved. (FL's API cannot load Channel
+        Rack instruments.)
         """
         from .. import paths
         from ..plugin_database import resolve
@@ -1414,7 +1417,7 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
         track: Annotated[int, Field(description="Destination Mixer track index. Track 0 is Master.")],
         intent: Annotated[str, Field(description="Recipe name from mixer_list_intents, such as de_mud or compress_vocal.")],
         amount: Annotated[float, Field(description="Intensity multiplier clamped to 0.25–2.0. Default 1.0 uses the calibrated recipe.")] = 1.0,
-        slot: Annotated[int | None, Field(description="Specific 0-based FX slot (0–9). Omit to find a compatible loaded effect automatically.")] = None,
+        slot: Annotated[int | None, Field(description="Specific 0-based FX slot within the track's current capacity (see `mixer_fx_slots`). Omit to find a compatible loaded effect automatically.")] = None,
         freq_hz: Annotated[float | None, Field(description="Override an EQ intent's cutoff or center frequency in Hertz (20–16000).")] = None,
         auto_load: Annotated[bool, Field(description="Plan or load the recommended stock plugin into the first free slot when needed.")] = False,
         measure_seconds: Annotated[float, Field(description="For dynamics, sample the mixer track-output peak over 1–120 seconds of playback. Zero uses preset targets unless bars are supplied.")] = 0.0,

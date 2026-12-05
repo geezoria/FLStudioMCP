@@ -117,7 +117,7 @@ def register(tools: ToolRegistrar) -> None:
         points: Annotated[list[dict], Field(description=_PointsNormDesc)],
         slot: Annotated[
             int,
-            Field(description="0-based Mixer FX slot index (0..9) when `location='mixer'`; keep -1 when `location='channel'`."),
+            Field(description="0-based Mixer FX slot index (see `mixer_fx_slots`) when `location='mixer'`; keep -1 when `location='channel'`."),
         ] = -1,
         location: Annotated[
             Literal["channel", "mixer"],

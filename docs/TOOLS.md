@@ -112,10 +112,10 @@ Groups can be selected with `FLMCP_TOOLSETS` (see the README).
 | `mixer_set_stereo_separation` | track, separation | write | Set a Mixer track's stereo separation knob from -1.0 (widest) to +1.0 (merged mono). |
 | `mixer_set_send_level` | src_track, dst_track, level | write | Set the audio send level (0.0..1.0) along an active route between two Mixer tracks. |
 | `mixer_route` | src_track, dst_track, enabled? | write | Connect or disconnect an audio route (bus or sidechain send) between two Mixer tracks. |
-| `mixer_fx_slots` | track | read | List all 10 FX slots (0..9) on a Mixer track with plugin names, IDs, enable switches, and wet/dry mix. |
-| `mixer_set_slot` | track, slot, enabled?, mix? | write | Enable/bypass a single loaded Mixer FX slot (0..9) and/or set its wet/dry Mix knob (0.0..1.0). |
+| `mixer_fx_slots` | track | read | List all allocated 0-based FX slots on a Mixer track with plugin names, IDs, enable switches, and wet/dry mix. |
+| `mixer_set_slot` | track, slot, enabled?, mix? | write | Enable/bypass a single loaded Mixer FX slot (0-based) and/or set its wet/dry Mix knob (0.0..1.0). |
 | `mixer_set_slots_enabled` | track, enabled? | write | Switch a Mixer track's master FX bypass button on (`enabled=True`) or off (`enabled=False`). |
-| `mixer_load_effect` | track, plugin | write | Load an effect plugin or `.fst` preset into the next free FX slot (0..9) of a Mixer track. |
+| `mixer_load_effect` | track, plugin | write | Load an effect plugin or `.fst` preset into the next free 0-based FX slot of a Mixer track. |
 | `mixer_peaks` | track?, include_silent? | read | Take an instant snapshot of FL Studio Mixer peak meters (`left`/`right` linear, `peak_db` in dBFS, and `clipping`). |
 | `mixer_set_volume_db` | track, db | write | Set a Mixer track fader to an exact level in decibels and verify the result via readback. |
 | `mixer_peak_watch` | seconds?, play?, start_bar?, end_bar? | read | Monitor FL Studio playback for 1–120 seconds and return the maximum held peak (dBFS) per Mixer track. |
@@ -153,7 +153,7 @@ Groups can be selected with `FLMCP_TOOLSETS` (see the README).
 | `plugin_next_preset` | index, slot?, location? | write ⚠ | Advance a loaded channel or mixer plugin to its next built-in preset, overwriting current parameter tweaks. |
 | `plugin_prev_preset` | index, slot?, location? | write ⚠ | Step a loaded channel or mixer plugin back to its previous built-in preset, overwriting current parameters. |
 | `plugin_show_editor` | index, slot?, location?, show? | write | Open, close, or toggle the GUI editor window of a specific Channel Rack or Mixer FX plugin. |
-| `plugin_list_mixer_track` | track | read | List every loaded plugin name and 0-based FX slot index (0..9) on one Mixer track. |
+| `plugin_list_mixer_track` | track | read | List every loaded plugin name and 0-based FX slot index on one Mixer track. |
 | `plugin_fpc_pads` | index | read | Read pad count, mapped MIDI note numbers, colors, empty flags, and mute states from an FPC drum channel. |
 
 ## `playlist` — Playlist tracks, clip capabilities and timeline markers (11)

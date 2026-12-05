@@ -954,3 +954,222 @@ def test_time_signature_uses_native_setters(monkeypatch):
     assert calls == [7, 8]
     with pytest.raises(ValueError):
         bridge._execute("transport.setTimeSignature", {"denominator": 3})
+
+
+def test_slot_count_falls_back_to_legacy_ten_without_api(monkeypatch, tmp_path):
+    monkeypatch.delattr(bridge.mixer, "getSlotCount", raising=False)
+    loaded = {i: f"FX {i}" for i in range(10)}
+    loaded[10] = "Hidden Slot 10"
+    monkeypatch.setattr(bridge.plugins, "isValid", lambda tr, s, *a: s in loaded)
+    monkeypatch.setattr(bridge.plugins, "getPluginName", lambda tr, s, *a: loaded[s])
+    monkeypatch.setattr(bridge.plugins, "getParamCount", lambda tr, s, *a: 4)
+    monkeypatch.setattr(bridge.mixer, "getTrackPluginId", lambda tr, s: 100 * tr + s)
+    monkeypatch.setattr(bridge.mixer, "isTrackSlotsEnabled", lambda tr: True)
+
+    assert len(bridge._execute("mixer.fxSlots", {"track": 1})["slots"]) == 10
+    assert len(bridge._execute("mixer.trackInfo", {"track": 1})["fx_slots"]) == 10
+    assert len(bridge._execute("plugins.listMixerTrack", {"track": 1})["slots"]) == 10
+
+    assert bridge._execute("mixer.setSlot", {"track": 1, "slot": 9})["slot"] == 9
+    with pytest.raises(ValueError, match="slot must be 0-9"):
+        bridge._HANDLERS["mixer.setSlot"]({"track": 1, "slot": 10})
+    with pytest.raises(ValueError, match="slot must be 0-9"):
+        bridge._HANDLERS["mixer.setSlot"]({"track": 1, "slot": -1})
+
+    launched = []
+    monkeypatch.setattr(bridge.ui, "launchAudioEditor", lambda *a: launched.append(a))
+    preset = str(tmp_path / "Limiter.fst")
+    with pytest.raises(ValueError, match="all 10 FX slots of mixer track 1 are full"):
+        bridge._HANDLERS["mixer.loadEffect"]({"track": 1, "preset": preset, "fl_dir": str(tmp_path)})
+    assert launched == []
+
+
+def test_slot_count_handles_zero_slots_and_invalid_values(monkeypatch, tmp_path):
+    # Invalid return values or exceptions fall back to 10.
+    for bad in (-1, True, False, None, "12"):
+        monkeypatch.setattr(bridge.mixer, "getSlotCount", lambda tr, v=bad: v, raising=False)
+        assert bridge._slot_count(1) == 10
+    monkeypatch.setattr(
+        bridge.mixer, "getSlotCount",
+        lambda tr: (_ for _ in ()).throw(RuntimeError("api err")),
+        raising=False,
+    )
+    assert bridge._slot_count(1) == 10
+    # Wrong-arity TypeError also falls back safely to 10 rather than crashing.
+    monkeypatch.setattr(bridge.mixer, "getSlotCount", lambda: 14, raising=False)
+    assert bridge._slot_count(1) == 10
+
+    # Track reporting zero allocated slots.
+    monkeypatch.setattr(bridge.mixer, "getSlotCount", lambda tr: 0, raising=False)
+    monkeypatch.setattr(bridge.mixer, "isTrackSlotsEnabled", lambda tr: True)
+    assert bridge._execute("mixer.fxSlots", {"track": 1})["slots"] == []
+    with pytest.raises(ValueError, match="no FX slots"):
+        bridge._HANDLERS["mixer.setSlot"]({"track": 1, "slot": 0})
+    with pytest.raises(ValueError, match="no FX slots"):
+        bridge._HANDLERS["mixer.loadEffect"](
+            {"track": 1, "preset": str(tmp_path / "x.fst"), "fl_dir": str(tmp_path)}
+        )
+
+
+def test_extended_fx_rack_per_track_capacity_and_slot_ten(monkeypatch):
+    capacities = {0: 10, 1: 10, 2: 13}
+    racks = {
+        1: {0: "Fruity Balance"},
+        2: {10: "Fruity Parametric EQ 2"},
+    }
+    monkeypatch.setattr(bridge.mixer, "trackCount", lambda: 5)
+    monkeypatch.setattr(bridge.mixer, "getSlotCount", lambda tr: capacities.get(tr, 10), raising=False)
+    monkeypatch.setattr(bridge.mixer, "getTrackName", lambda tr: "Master" if tr == 0 else f"Insert {tr}")
+    monkeypatch.setattr(bridge.mixer, "getTrackColor", lambda tr: 0x636C71)
+    monkeypatch.setattr(bridge.mixer, "getTrackVolume", lambda tr, *a: 0.8)
+    monkeypatch.setattr(bridge.mixer, "getTrackPan", lambda tr: 0.0)
+    monkeypatch.setattr(bridge.mixer, "getTrackStereoSep", lambda tr: 0.0)
+    monkeypatch.setattr(bridge.mixer, "isTrackArmed", lambda tr: 0)
+    monkeypatch.setattr(bridge.mixer, "isTrackSlotsEnabled", lambda tr: True)
+    monkeypatch.setattr(bridge.mixer, "getTrackPluginId", lambda tr, s: 1000 * tr + s * 10)
+    monkeypatch.setattr(bridge.mixer, "getPluginMixLevel", lambda tr, s: 0.75, raising=False)
+    monkeypatch.setattr(bridge.mixer, "setPluginMixLevel", lambda tr, s, v: None, raising=False)
+    monkeypatch.setattr(bridge.midi, "REC_Plug_Mute", 0x70001F00, raising=False)
+    monkeypatch.setattr(bridge.device, "getLinkedValue", lambda ev: 1.0)
+    monkeypatch.setattr(bridge.plugins, "isValid", lambda tr, s, *a: s in racks.get(tr, {}))
+    monkeypatch.setattr(bridge.plugins, "getPluginName", lambda tr, s, *a: racks[tr][s])
+    monkeypatch.setattr(bridge.plugins, "getParamCount", lambda tr, s, *a: 42 if s == 10 else 2)
+
+    # Track 1 stays at 10 slots; track 2 exposes 13 slots with effect at index 10 and empty 11..12.
+    t1_fx = bridge._execute("mixer.fxSlots", {"track": 1})["slots"]
+    t2_fx = bridge._execute("mixer.fxSlots", {"track": 2})["slots"]
+    assert [s["slot"] for s in t1_fx] == list(range(10))
+    assert [s["slot"] for s in t2_fx] == list(range(13))
+    assert t2_fx[10]["valid"] is True and t2_fx[10]["name"] == "Fruity Parametric EQ 2"
+    assert t2_fx[10]["enabled"] is True and t2_fx[10]["mix"] == 0.75
+    assert t2_fx[11]["valid"] is False and t2_fx[11]["name"] is None
+    assert t2_fx[12]["valid"] is False and t2_fx[12]["name"] is None
+
+    t1_info = bridge._execute("mixer.trackInfo", {"track": 1})["fx_slots"]
+    t2_info = bridge._execute("mixer.trackInfo", {"track": 2})["fx_slots"]
+    assert len(t1_info) == 10 and len(t2_info) == 13
+    assert t2_info[10]["valid"] is True and t2_info[10]["name"] == "Fruity Parametric EQ 2"
+    assert t2_info[11]["valid"] is False
+
+    t1_plugs = bridge._execute("plugins.listMixerTrack", {"track": 1})["slots"]
+    t2_plugs = bridge._execute("plugins.listMixerTrack", {"track": 2})["slots"]
+    assert len(t1_plugs) == 10 and len(t2_plugs) == 13
+    assert t2_plugs[10] == {"slot": 10, "valid": True, "name": "Fruity Parametric EQ 2", "param_count": 42}
+    assert t2_plugs[12] == {"slot": 12, "valid": False, "name": None, "param_count": 0}
+
+    # Layout, snapshot, and checkpoint pick up slot 10 via the same capacity source.
+    layout_tracks = {
+        t["index"]: t
+        for t in bridge._execute("mixer.allTracks", {"include_empty": True, "layout": True})["tracks"]
+    }
+    assert layout_tracks[2]["slots"] == [{"slot": 10, "name": "Fruity Parametric EQ 2", "enabled": True}]
+    assert layout_tracks[2]["customized"] is True
+    snap = {t["index"]: t for t in bridge._execute("mixer.snapshot", {})["tracks"]}
+    assert snap[2]["slots"] == [{"slot": 10, "name": "Fruity Parametric EQ 2", "enabled": True}]
+    ckpt = bridge._execute("mixer.checkpointTrack", {"track": 2})
+    assert ckpt["slots"] == {"10": {"name": "Fruity Parametric EQ 2", "enabled": True, "mix": 0.75}}
+
+    # setSlot accepts slot 10 on track 2, rejects empty higher slots and exact boundary indices.
+    events = []
+    monkeypatch.setattr(bridge.general, "processRECEvent", lambda *a: events.append(a))
+    res = bridge._execute("mixer.setSlot", {"track": 2, "slot": 10, "enabled": False, "mix": 0.4})
+    assert res == {"track": 2, "slot": 10, "name": "Fruity Parametric EQ 2",
+                   "enabled": False, "mix": 0.4}
+    assert events and events[0][0] == 2100 + 0x70001F00 and events[0][1] == 0
+
+    with pytest.raises(ValueError, match="FX slot 11 of mixer track 2 is empty"):
+        bridge._HANDLERS["mixer.setSlot"]({"track": 2, "slot": 11, "enabled": True})
+    with pytest.raises(ValueError, match="FX slot 12 of mixer track 2 is empty"):
+        bridge._HANDLERS["mixer.setSlot"]({"track": 2, "slot": 12, "enabled": True})
+    with pytest.raises(ValueError, match="slot must be 0-12"):
+        bridge._HANDLERS["mixer.setSlot"]({"track": 2, "slot": 13, "enabled": True})
+    with pytest.raises(ValueError, match="slot must be 0-9"):
+        bridge._HANDLERS["mixer.setSlot"]({"track": 1, "slot": 10, "enabled": True})
+    with pytest.raises(ValueError, match="slot must be an integer"):
+        bridge._HANDLERS["mixer.setSlot"]({"track": 2, "slot": True, "enabled": True})
+
+
+def test_mixer_load_effect_uses_higher_free_slot_and_rejects_full_extended_rack(monkeypatch, tmp_path):
+    monkeypatch.setattr(bridge.midi, "__file__", str(tmp_path / "stubs" / "midi.py"), raising=False)
+    fl_dir = tmp_path / "FL Studio 2026"
+    preset = str(tmp_path / "Plugin database" / "Effects" / "Fruity Limiter.fst")
+    capacity = {1: 10, 2: 12}
+    racks = {
+        1: {i: f"FX {i}" for i in range(10)},
+        2: {i: f"FX {i}" for i in range(10)},
+    }
+    monkeypatch.setattr(bridge.mixer, "getSlotCount", lambda tr: capacity[tr], raising=False)
+    monkeypatch.setattr(bridge.plugins, "isValid", lambda tr, s, *a: s in racks[tr])
+    monkeypatch.setattr(bridge.plugins, "getPluginName", lambda tr, s, *a: racks[tr][s])
+
+    launched = []
+
+    def launch(reuse, filename, tr, rel, guid):
+        launched.append(tr)
+        free = next(s for s in range(capacity[tr]) if s not in racks[tr])
+        racks[tr][free] = "Fruity Limiter"
+        return 1
+
+    monkeypatch.setattr(bridge.ui, "launchAudioEditor", launch)
+
+    # Track 1 (10/10 full) is rejected without calling launchAudioEditor.
+    with pytest.raises(ValueError, match="all 10 FX slots of mixer track 1 are full"):
+        bridge._HANDLERS["mixer.loadEffect"]({"track": 1, "preset": preset, "fl_dir": str(fl_dir)})
+    assert launched == []
+
+    # Track 2 (first 10 occupied, capacity 12) loads into slot 10, then slot 11.
+    r10 = bridge._execute("mixer.loadEffect", {"track": 2, "preset": preset, "fl_dir": str(fl_dir)})
+    assert r10["ok"] is True and r10["loaded"] == [{"slot": 10, "name": "Fruity Limiter"}]
+    r11 = bridge._execute("mixer.loadEffect", {"track": 2, "preset": preset, "fl_dir": str(fl_dir)})
+    assert r11["ok"] is True and r11["loaded"] == [{"slot": 11, "name": "Fruity Limiter"}]
+    assert launched == [2, 2]
+
+    # Now all 12 slots on track 2 are full.
+    with pytest.raises(ValueError, match="all 12 FX slots of mixer track 2 are full"):
+        bridge._HANDLERS["mixer.loadEffect"]({"track": 2, "preset": preset, "fl_dir": str(fl_dir)})
+    assert launched == [2, 2]
+
+    # If FL dynamically grows capacity while loading, the post-load diff sees the new slot.
+    capacity[3] = 11
+    racks[3] = {i: f"FX {i}" for i in range(10)}
+
+    def launch_and_grow(reuse, filename, tr, rel, guid):
+        capacity[tr] = 12
+        racks[tr][11] = "Fruity Reeverb 2"
+        return 1
+
+    monkeypatch.setattr(bridge.ui, "launchAudioEditor", launch_and_grow)
+    rg = bridge._execute("mixer.loadEffect", {"track": 3, "preset": preset, "fl_dir": str(fl_dir)})
+    assert rg["ok"] is True and rg["loaded"] == [{"slot": 11, "name": "Fruity Reeverb 2"}]
+
+
+def test_fx_intent_resolve_target_end_to_end_with_bridge_slot_capacity(monkeypatch):
+    from fl_studio_mcp import fx_intents
+
+    capacities = {1: 10, 2: 12}
+    racks = {2: {10: "Fruity Parametric EQ 2"}}
+    eq_params = ("Band 1 type", "Band 1 freq", "Band 1 order")
+    monkeypatch.setattr(bridge.mixer, "trackCount", lambda: 4)
+    monkeypatch.setattr(bridge.mixer, "getSlotCount", lambda tr: capacities[tr], raising=False)
+    monkeypatch.setattr(bridge.mixer, "isTrackSlotsEnabled", lambda tr: True)
+    monkeypatch.setattr(bridge.mixer, "getTrackPluginId", lambda tr, s: 100 * tr + s)
+    monkeypatch.setattr(bridge.mixer, "getPluginMixLevel", lambda tr, s: 1.0, raising=False)
+    monkeypatch.setattr(bridge.midi, "REC_Plug_Mute", 0x70001F00, raising=False)
+    monkeypatch.setattr(bridge.device, "getLinkedValue", lambda ev: 1.0)
+    monkeypatch.setattr(bridge.plugins, "isValid", lambda tr, s, *a: s in racks.get(tr, {}))
+    monkeypatch.setattr(bridge.plugins, "getPluginName", lambda tr, s, *a: racks[tr][s])
+    monkeypatch.setattr(bridge.plugins, "getParamCount", lambda tr, s, *a: len(eq_params))
+    monkeypatch.setattr(bridge.plugins, "getParamName", lambda i, tr, s, *a: eq_params[i])
+    monkeypatch.setattr(bridge.plugins, "getParamValue", lambda i, tr, s, *a: 0.5)
+
+    class BridgeClient:
+        def call(self, action, **params):
+            return bridge._execute(action, params)
+
+    values, _, _ = fx_intents.settings("high_pass", 1.0, None, None)
+    with pytest.raises(ValueError, match="slot must be 0–9"):
+        fx_intents.resolve_target(BridgeClient(), 1, "high_pass", values, slot=10, auto_load=False)
+    plan = fx_intents.resolve_target(BridgeClient(), 2, "high_pass", values, slot=10, auto_load=False)
+    assert plan["target"] == "plugin" and plan["slot"] == 10 and plan["plugin"] == "Fruity Parametric EQ 2"
+    with pytest.raises(ValueError, match="slot must be 0–11"):
+        fx_intents.resolve_target(BridgeClient(), 2, "high_pass", values, slot=12, auto_load=False)

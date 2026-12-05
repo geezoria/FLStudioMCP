@@ -49,6 +49,7 @@ the exact argument list is a best guess — verify with `meta.introspect`).
 | clonePattern | patterns | `(index=-1, destIndex=-1)` | 43 | `destIndex` added in 26.1.1. Verified: the copy goes to the next free pattern (or `destIndex`) and becomes the selected pattern |
 | clearPattern | patterns | `(index=-1)` | 44 | 26.1.3. An earlier check saw it open a modal Confirm dialog that blocks the script (and FL's UI thread) until the user answers. On 26.1.7 it cleared notes and steps at once, with no dialog |
 | duplicatePatternData | patterns | `(index)` | 45 | 26.1.4. Repeats content inside the pattern. A 16-step pattern became 32 steps on 26.1.7. |
+| getSlotCount | mixer | `(index) -> int` | 45 | 26.2 (build 5858, change #23057; `general.getVersion()` stayed 45). **Verified live + binary (`METH_VARARGS`, `"i"`):** returns the current allocated FX slot count for mixer track `index` (10 by default, dynamically up to 25 per track; verified simultaneous `10 / 12 / 11`, `slot = 10` UI slot 11 with `REC_Plug_Mute` and `get/setPluginMixLevel`). `plugins.isValid(track, slot, False)` raises `RuntimeError: Index out of range` when `slot >= getSlotCount(track)`. |
 | getPluginMuteState / setPluginMuteState | mixer | `(index, plugIndex)` / `(index, plugIndex, value)` | – | 2025.2; new `REC_Plug_Mute`. Arity verified; value semantics not yet (empty slots report 1, and setting 0 sticks) |
 | releaseCC | device | ? | – | 2025.2; lets automation control a CC again |
 | flrMidiNote / flrMidiCC | device | ? | – | 2025.2; FL Studio Remote |

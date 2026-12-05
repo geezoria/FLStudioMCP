@@ -231,10 +231,17 @@ def bind(intent, plugin, params, values, bpm=120):
 
 
 def resolve_target(client, track, intent, values, slot, auto_load):
-    if slot is not None and not 0 <= slot <= 9:
-        raise ValueError("slot must be 0–9")
+    if slot is not None and (isinstance(slot, bool) or not isinstance(slot, int)):
+        raise ValueError("slot must be an integer")
     rack = client.call("mixer.fxSlots", track=track)
-    slots = sorted(rack["slots"], key=lambda s: (s.get("enabled") is False, s["slot"]))
+    raw_slots = rack["slots"]
+    slot_count = len(raw_slots)
+    if slot is not None:
+        if slot_count <= 0:
+            raise ValueError(f"mixer track {track} has no FX slots")
+        if not 0 <= slot < slot_count or not any(s["slot"] == slot for s in raw_slots):
+            raise ValueError(f"slot must be 0–{slot_count - 1}")
+    slots = sorted(raw_slots, key=lambda s: (s.get("enabled") is False, s["slot"]))
     for item in slots:
         if not item["valid"] or (slot is not None and item["slot"] != slot):
             continue
@@ -258,8 +265,12 @@ def resolve_target(client, track, intent, values, slot, auto_load):
 
     recipe = INTENTS[intent]
     if auto_load:
+        if slot_count <= 0:
+            return {"error": f"Mixer track {track} has no FX slots."}
         free = min((s["slot"] for s in slots if not s["valid"]), default=None)
-        if free is None or (slot is not None and slot != free):
+        if free is None:
+            return {"error": f"All {slot_count} FX slots of mixer track {track} are full."}
+        if slot is not None and slot != free:
             return {"error": "Auto-load needs the first free FX slot. Omit slot to select it automatically."}
         if rack.get("slots_enabled") is False:
             return {"error": "The track FX rack is bypassed. Enable it before auto-loading an effect."}
