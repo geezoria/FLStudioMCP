@@ -14,12 +14,12 @@ _IndexDesc = (
     "(0 = Master, 1..N = insert) when `location='mixer'`."
 )
 _SlotDesc = (
-    "0-based Mixer FX slot index (0..9) when `location='mixer'`; keep -1 (default) when "
-    "`location='channel'`."
+    "0-based Mixer FX slot index (within the track's current capacity; see `mixer_fx_slots`) "
+    "when `location='mixer'`; keep -1 (default) when `location='channel'`."
 )
 _LocationDesc = (
     "Where the plugin lives: 'channel' (Channel Rack instrument/generator, default) or "
-    "'mixer' (Mixer FX slot, requires `slot` 0..9)."
+    "'mixer' (Mixer FX slot, requires a valid 0-based `slot`)."
 )
 
 
@@ -60,7 +60,7 @@ def register(tools: ToolRegistrar) -> None:
         """Verify whether a valid plugin is loaded at a specific Channel Rack channel or Mixer FX slot.
 
         Use before reading or modifying parameters when unsure if a slot is occupied; prefer
-        `mixer_fx_slots` or `plugin_list_mixer_track` to inspect all 10 slots of a Mixer
+        `mixer_fx_slots` or `plugin_list_mixer_track` to inspect all FX slots of a Mixer
         track at once, or `plugin_name` to read the loaded plugin's display name. Returns
         `valid=False` for empty slots without raising; raises if `index` is out of range.
         """
@@ -76,7 +76,7 @@ def register(tools: ToolRegistrar) -> None:
 
         Pass `location='channel'` with a 0-based channel `index` (and `slot=-1`) for an
         instrument, or `location='mixer'` with a Mixer track `index` (0 = Master) and
-        `slot` 0..9 for an effect. Use `plugin_list_mixer_track` to inspect every FX slot
+        0-based `slot` for an effect. Use `plugin_list_mixer_track` to inspect every FX slot
         on a Mixer track in one call, or `plugin_search` to browse installed plugins not
         yet loaded. Returns an empty/null name or error if the slot is empty or `index` is invalid.
         """
@@ -295,7 +295,7 @@ def register(tools: ToolRegistrar) -> None:
             Field(description="Mixer track index (0 = Master, 1..N = insert tracks)."),
         ],
     ) -> dict[str, Any]:
-        """List every loaded plugin name and 0-based FX slot index (0..9) on one Mixer track.
+        """List every loaded plugin name and 0-based FX slot index on one Mixer track.
 
         Use as a compact lookup of what effects are loaded on a track; prefer
         `mixer_fx_slots` when you also need each slot's `enabled` bypass flag, wet/dry

@@ -70,7 +70,7 @@ def build_app() -> MCPServer:
             "controller type 'fLMCP Bridge'). Use fl_list_toolsets to inspect enabled groups or advise "
             "smaller presets (FLMCP_TOOLSETS=lean, core, or mix) when a focused tool surface is preferred.\n\n"
             "Index conventions: Channel Rack indices are global and 0-based; Pattern numbers are 1-based; "
-            "Mixer track 0 is Master and inserts start at 1; FX slots are 0-based (0..9); Playlist track "
+            "Mixer track 0 is Master and inserts start at 1; FX slots are 0-based (0..N-1 per track: 10 on FL <2026.2, dynamic up to 25 on FL 2026.2+); Playlist track "
             "lanes are 1-based. Start with project_snapshot (or channel_all, pattern_list, mixer_all_tracks) "
             "to map names to indices.\n\n"
             "Tool selection guidance: prefer real-unit setters (mixer_set_volume_db, mixer_set_eq_band "

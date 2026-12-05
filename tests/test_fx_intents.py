@@ -201,3 +201,178 @@ def test_checkpoint_failure_and_explicit_incompatible_slot_leave_fx_untouched(mo
     with pytest.raises(OSError, match="checkpoint failed"):
         fn(1, "compress_gentle", dry_run=False)
     assert not any(a.startswith("plugins.set") for a, _ in client.calls)
+
+
+class RackClient:
+    """Multi-track client with independent per-track FX slot capacities."""
+
+    def __init__(self, tracks):
+        # tracks: {track_idx: {"capacity": int, "slots": {slot_idx: dict}, "slots_enabled": bool}}
+        self.tracks = tracks
+        self.calls = []
+        self.readback_ok = True
+        self.eq = [{"band": i, "gain_db": 0.0, "freq_hz": hz} for i, hz in enumerate((90, 1500, 8000))]
+
+    def call(self, action, **p):
+        self.calls.append((action, p))
+        if action == "mixer.fxSlots":
+            tr = self.tracks[p["track"]]
+            slots = []
+            for s in range(tr["capacity"]):
+                item = tr["slots"].get(s)
+                if item:
+                    slots.append({
+                        "slot": s, "valid": True, "name": item["name"],
+                        "enabled": item.get("enabled", True), "mix": item.get("mix", 1.0),
+                    })
+                else:
+                    slots.append({"slot": s, "valid": False, "name": None})
+            return {"slots_enabled": tr.get("slots_enabled", True), "slots": slots}
+        if action == "plugins.findParam":
+            item = self.tracks[p["track"] if "track" in p else p["index"]]["slots"].get(p["slot"])
+            return {"matches": _inventory(item["params"]) if item else []}
+        if action == "mixer.getEQ":
+            return {"bands": self.eq}
+        if action == "mixer.loadEffect":
+            tr = self.tracks[p["track"]]
+            free = next(s for s in range(tr["capacity"]) if s not in tr["slots"])
+            tr["slots"][free] = {
+                "name": fx_intents.COMP,
+                "params": ["Threshold", "Ratio", "Attack", "Release"],
+                "enabled": False,
+                "mix": 0.5,
+            }
+            return {"ok": True, "loaded": [{"slot": free, "name": fx_intents.COMP}]}
+        if action == "plugins.getParam":
+            item = self.tracks[p["index"]]["slots"].get(p["slot"], {})
+            display = item.get("displays", {}).get(p["param"])
+            return {"verified": self.readback_ok, "value_string": p.get("target", display)}
+        if action == "mixer.setSlot":
+            item = self.tracks[p["track"]]["slots"][p["slot"]]
+            if p.get("enabled") is not None:
+                item["enabled"] = p["enabled"]
+            if p.get("mix") is not None:
+                item["mix"] = p["mix"]
+            return {"track": p["track"], "slot": p["slot"], **item}
+        return {}
+
+
+_EQ_PARAMS = ("Band 1 type", "Band 1 freq", "Band 1 order")
+_COMP_PARAMS = ("Threshold", "Ratio", "Attack", "Release")
+_WRITE_ACTIONS = {"save", "project.saveUndo", "mixer.loadEffect", "mixer.setSlot",
+                  "mixer.setEQBand", "plugins.setParam", "plugins.setParamValue"}
+
+
+def test_intent_extended_rack_slot_ten_explicit_and_by_name_dry_run(monkeypatch):
+    client = RackClient({
+        1: {"capacity": 10, "slots": {9: {"name": fx_intents.EQ, "params": _EQ_PARAMS}}},
+        2: {"capacity": 12, "slots": {
+            **{i: {"name": f"Utility {i}", "params": ("Gain",)} for i in range(10)},
+            10: {"name": fx_intents.EQ, "params": _EQ_PARAMS, "enabled": False, "mix": 0.4,
+                 "displays": {0: "High pass", 2: "2"}},
+        }},
+    })
+    _setup(monkeypatch, client)
+    fn = _tool("mixer_apply_intent")
+
+    # Control track (10 slots): slot 9 (last valid index) works; slot 10 and -1 are rejected.
+    t1_ok = fn(1, "high_pass", slot=9, dry_run=True)
+    assert t1_ok["ok"] and t1_ok["plan"]["slot"] == 9
+    with pytest.raises(ValueError, match="slot must be 0–9"):
+        fn(1, "high_pass", slot=10, dry_run=True)
+    with pytest.raises(ValueError, match="slot must be 0–9"):
+        fn(1, "high_pass", slot=-1, dry_run=True)
+
+    # Extended track (12 slots): explicit slot 10 dry-run succeeds without any mutation.
+    client.calls.clear()
+    before_slot_10 = dict(client.tracks[2]["slots"][10])
+    preview = fn(2, "high_pass", slot=10, dry_run=True)
+    assert preview["ok"] and preview["dry_run"] is True
+    assert preview["plan"]["target"] == "plugin"
+    assert preview["plan"]["slot"] == 10
+    assert preview["plan"]["plugin"] == fx_intents.EQ
+    assert preview["plan"]["writes"]
+    assert not ({a for a, _ in client.calls} & _WRITE_ACTIONS)
+    assert client.tracks[2]["slots"][10] == before_slot_10
+
+    # Automatic selection (slot=None) finds the compatible effect by name at index 10.
+    client.calls.clear()
+    auto = fn(2, "high_pass", dry_run=True)
+    assert auto["ok"] and auto["plan"]["slot"] == 10 and auto["plan"]["plugin"] == fx_intents.EQ
+    assert not ({a for a, _ in client.calls} & _WRITE_ACTIONS)
+
+    # Exact capacity boundaries on track 2: slot 11 (empty) is in range, slot 12 raises.
+    client.calls.clear()
+    empty_hi = fn(2, "high_pass", slot=11, dry_run=True)
+    assert empty_hi["ok"] is False and "No compatible loaded FX slot" in empty_hi["error"]
+    assert [a for a, _ in client.calls] == ["mixer.fxSlots"]
+
+    with pytest.raises(ValueError, match="slot must be 0–11"):
+        fn(2, "high_pass", slot=12, dry_run=True)
+    with pytest.raises(ValueError, match="slot must be an integer"):
+        fn(2, "high_pass", slot=True, dry_run=True)
+
+    # Applying with dry_run=False updates and verifies slot 10.
+    client.calls.clear()
+    applied = fn(2, "high_pass", slot=10, dry_run=False)
+    assert applied["ok"] and applied["slot"] == 10 and applied["slot_verified"] is True
+    assert client.tracks[2]["slots"][10]["enabled"] is True
+    assert client.tracks[2]["slots"][10]["mix"] == 1.0
+
+
+def test_intent_prefers_enabled_slot_ten_over_bypassed_slot_zero(monkeypatch):
+    client = RackClient({
+        2: {"capacity": 11, "slots": {
+            0: {"name": fx_intents.COMP, "params": _COMP_PARAMS, "enabled": False},
+            10: {"name": fx_intents.COMP, "params": _COMP_PARAMS, "enabled": True},
+        }},
+    })
+    _setup(monkeypatch, client)
+    result = _tool("mixer_apply_intent")(2, "compress_gentle", dry_run=True)
+    assert result["ok"] and result["plan"]["slot"] == 10
+    assert not ({a for a, _ in client.calls} & _WRITE_ACTIONS)
+
+
+def test_intent_auto_load_higher_slot_when_first_ten_occupied_and_full_rack(monkeypatch, tmp_path):
+    path = tmp_path / "Fruity Compressor.fst"
+    monkeypatch.setattr(
+        fx_intents.plugin_database, "resolve",
+        lambda *_: SimpleNamespace(path=path, name=fx_intents.COMP),
+    )
+    client = RackClient({
+        0: {"capacity": 0, "slots": {}},
+        1: {"capacity": 12, "slots": {i: {"name": f"Utility {i}", "params": ("Gain",)} for i in range(10)}},
+        2: {"capacity": 12, "slots": {i: {"name": f"Utility {i}", "params": ("Gain",)} for i in range(12)}},
+    })
+    _setup(monkeypatch, client)
+    fn = _tool("mixer_apply_intent")
+
+    # First 10 occupied, slots 10..11 free: auto_load plans index 10 (implicit and explicit) without mutating.
+    p_auto = fn(1, "compress_gentle", auto_load=True, dry_run=True)
+    assert p_auto["ok"] and p_auto["plan"]["target"] == "auto_load" and p_auto["plan"]["slot"] == 10
+    p_explicit = fn(1, "compress_gentle", slot=10, auto_load=True, dry_run=True)
+    assert p_explicit["ok"] and p_explicit["plan"]["target"] == "auto_load" and p_explicit["plan"]["slot"] == 10
+    p_wrong = fn(1, "compress_gentle", slot=11, auto_load=True, dry_run=True)
+    assert p_wrong["ok"] is False and "first free FX slot" in p_wrong["error"]
+    assert not ({a for a, _ in client.calls} & _WRITE_ACTIONS)
+    assert 10 not in client.tracks[1]["slots"]
+
+    # Entire 12-slot rack full: rejects auto_load clearly without mutating.
+    client.calls.clear()
+    full = fn(2, "compress_gentle", auto_load=True, dry_run=True)
+    assert full["ok"] is False and "All 12 FX slots" in full["error"]
+    full_explicit = fn(2, "compress_gentle", slot=10, auto_load=True, dry_run=True)
+    assert full_explicit["ok"] is False and "All 12 FX slots" in full_explicit["error"]
+    assert not ({a for a, _ in client.calls} & _WRITE_ACTIONS)
+
+    # Zero-slot track: rejects explicit slot and auto_load cleanly.
+    with pytest.raises(ValueError, match="no FX slots"):
+        fn(0, "compress_gentle", slot=0, dry_run=True)
+    no_slots = fn(0, "compress_gentle", auto_load=True, dry_run=True)
+    assert no_slots["ok"] is False and "no FX slots" in no_slots["error"]
+
+    # Applying auto_load on track 1 actually lands in slot 10 and verifies readback.
+    client.calls.clear()
+    done = fn(1, "compress_gentle", auto_load=True, dry_run=False)
+    assert done["ok"] and done["slot"] == 10 and done["slot_verified"] is True
+    assert client.tracks[1]["slots"][10]["name"] == fx_intents.COMP

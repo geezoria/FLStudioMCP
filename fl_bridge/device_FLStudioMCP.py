@@ -45,7 +45,7 @@ except ImportError:  # pragma: no cover - exercised only outside FL Studio
 # Configuration
 # ----------------------------------------------------------------------------
 
-BRIDGE_VERSION = "0.7.0"
+BRIDGE_VERSION = "0.7.1"
 PROTOCOL = 2
 MAX_COMMAND_BYTES = 16 * 1024 * 1024
 MAX_BATCH_ACTIONS = 32
@@ -1160,7 +1160,7 @@ def h_mixer_track_info(p):
     info = _mx_info(tr)
     # fx slots
     slots = []
-    for s in range(10):
+    for s in range(_slot_count(tr)):
         try:
             pid = mixer.getTrackPluginId(tr, s)
             valid = plugins.isValid(tr, s, False)
@@ -1288,6 +1288,20 @@ def h_mixer_route(p):
 MIXER_SLOT_COUNT = 10
 
 
+def _slot_count(tr):
+    """Current FX slot capacity of mixer track `tr` (10 when mixer.getSlotCount is absent).
+
+    FL Studio 2026.2 adds dynamic per-track FX racks (up to 25 slots) and
+    `mixer.getSlotCount(index) -> int` (still reporting API version 45).
+    """
+    getter = getattr(mixer, "getSlotCount", None)
+    if callable(getter):
+        count = _safe(getter, tr)
+        if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
+            return count
+    return MIXER_SLOT_COUNT
+
+
 def _bool_or_none(value):
     return None if value is None else bool(value)
 
@@ -1315,18 +1329,23 @@ def _slot_mix(tr, slot):
     return None if value is None else float(value)
 
 
-def _slot_names(tr):
+def _slot_names(tr, count=None):
     names = {}
-    for s in range(MIXER_SLOT_COUNT):
+    for s in range(_slot_count(tr) if count is None else count):
         if _safe(plugins.isValid, tr, s, False):
             names[s] = _safe(plugins.getPluginName, tr, s, 0, False)
     return names
 
 
 def _check_slot(tr, slot):
+    if isinstance(slot, bool):
+        raise ValueError("slot must be an integer")
     slot = int(slot)
-    if not 0 <= slot < MIXER_SLOT_COUNT:
-        raise ValueError("slot must be 0-%d" % (MIXER_SLOT_COUNT - 1))
+    count = _slot_count(tr)
+    if count <= 0:
+        raise ValueError("mixer track %d has no FX slots" % tr)
+    if not 0 <= slot < count:
+        raise ValueError("slot must be 0-%d" % (count - 1))
     if not plugins.isValid(tr, slot, False):
         raise ValueError("FX slot %d of mixer track %d is empty" % (slot, tr))
     return slot
@@ -1335,7 +1354,7 @@ def _check_slot(tr, slot):
 def h_mixer_fx_slots(p):
     tr = _mixer_track(p["track"])
     slots = []
-    for s in range(MIXER_SLOT_COUNT):
+    for s in range(_slot_count(tr)):
         try:
             pid = mixer.getTrackPluginId(tr, s)
             valid = plugins.isValid(tr, s, False)
@@ -1375,7 +1394,7 @@ def h_mixer_set_slot(p):
 
 
 def h_mixer_set_slots_enabled(p):
-    """The track's "enable effects slots" switch, which bypasses all 10 slots at once."""
+    """The track's "enable effects slots" switch, which bypasses all FX slots at once."""
     tr = _mixer_track(p["track"])
     enabled = bool(p.get("enabled", True))
     mixer.enableTrackSlots(tr, enabled)
@@ -1408,9 +1427,12 @@ def h_mixer_load_effect(p):
     preset = str(p.get("preset") or "")
     if not preset.lower().endswith(".fst") or not os.path.isabs(preset):
         raise ValueError("preset must be an absolute path to an .fst file")
-    before = _slot_names(tr)
-    if len(before) >= MIXER_SLOT_COUNT:
-        raise ValueError("all %d FX slots of mixer track %d are full" % (MIXER_SLOT_COUNT, tr))
+    count = _slot_count(tr)
+    if count <= 0:
+        raise ValueError("mixer track %d has no FX slots" % tr)
+    before = _slot_names(tr, count)
+    if len(before) >= count:
+        raise ValueError("all %d FX slots of mixer track %d are full" % (count, tr))
     data_system = _fl_data_system_dir(p)
     if not data_system:
         return {"ok": False, "error": "FL Studio's install folder is unknown",
@@ -1425,7 +1447,8 @@ def h_mixer_load_effect(p):
                 "hint": "copy the .fst to the drive FL Studio is installed on"}
     ui.launchAudioEditor(False, "", tr, relative, "")
     after = _slot_names(tr)
-    loaded = [{"slot": s, "name": name} for s, name in sorted(after.items()) if before.get(s) != name]
+    loaded = [{"slot": s, "name": name} for s, name in sorted(after.items())
+              if s not in before or before[s] != name]
     if not loaded:
         return {"ok": False, "track": tr, "error": "FL Studio did not load %s" % preset,
                 "hint": "check that the .fst file exists and loads when dragged onto the mixer track"}
@@ -1993,7 +2016,7 @@ def h_plugins_show_editor(p):
 def h_plugins_list_mixer_track(p):
     tr = _mixer_track(p["track"])
     out = []
-    for s in range(10):
+    for s in range(_slot_count(tr)):
         try:
             valid = plugins.isValid(tr, s, False) == 1
             out.append({
