@@ -5,6 +5,10 @@ All notable changes to fLMCP are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [0.8.0] — 2026-12-06
+
+Compact router preset (−92.5% schema tokens) & dynamic toolset loading, live Windows WASAPI loopback audio capture & spectral masking analysis without closing FL Studio, fast scoped checkpoints & per-action rollback journal, user/factory `.fst` presets, 19 calibrated FX intents, sidechain/send/auto-fix macros, and offline copy-on-write `.flp` Playlist arrangement patching (213 default tools; verified live on FL Studio 26.2.0.5858, API 45).
+
 ### Added
 
 - **Compact router preset & dynamic toolset loading.** Added `FLMCP_TOOLSETS=compact`
