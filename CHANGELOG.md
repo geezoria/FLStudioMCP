@@ -5,6 +5,47 @@ All notable changes to fLMCP are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- **Compact router preset & dynamic toolset loading.** Added `FLMCP_TOOLSETS=compact`
+  (12 domain router tools + 4 core discovery tools = 16 tools, ~5.3k tokens — a 92% schema
+  reduction vs. `all`'s ~71k tokens) with full Pydantic argument validation, `action="help"`
+  signatures, and unambiguous short action aliases. Added always-available `fl_search_tools`
+  (search the full catalog including unloaded groups) and `fl_enable_toolsets` (dynamically
+  add/remove groups, presets, or individual tools with MCP `tools/list_changed` notification).
+- **Live audio capture without closing FL Studio & spectral masking analysis.** Added pure-stdlib
+  Windows WASAPI shared-mode loopback capture (`ctypes` COM, zero extra packages) plus
+  cross-platform `sounddevice` input/loopback device support (e.g. BlackHole on macOS). Added
+  `audio_list_loopback_devices`, `audio_capture_live`, `mixer_listen` (live section audition +
+  BS.1770 LUFS / True Peak / LRA / 6-band tonal balance / reference diff), and
+  `mixer_compare_masking` (sequential A/B solo capture and 8-band spectral clash analysis with
+  automatic solo/mute/transport restoration).
+- **Scoped fast mix checkpoints, pruning, and per-action session rollback journal.** Added
+  `tracks=[...]` scoping to `mix_checkpoint_save` (and switched automatic checkpoints in
+  `mixer_organize`, `mixer_gain_stage`, `mixer_apply_intent`, and `mixer_apply_chain` to capture
+  only affected tracks, skipping plugin parameter paging on fader/routing-only edits). Added
+  `mix_checkpoint_delete` (single delete or prefix pruning via `prune_prefix`/`keep_latest`),
+  plus zero-overhead in-session write journaling (`fl_history` and `fl_rollback` supporting
+  `checkpoint`, exact `inverse`, and FL native `project.undo` strategies).
+- **User & factory `.fst` preset loading, expanded FX intents, and mixing macros.** Added
+  `plugin_search_presets` (deduplicating user presets over factory presets under FL's
+  `Plugin presets` and `Mixer presets`) and optional `preset` parameter on `mixer_load_effect`.
+  Expanded calibrated FX intents from 15 to 19 (`de_ess`, `saturate_warm`, `stereo_widen`,
+  `mono_bass`). Added `mixer_setup_sidechain`, `mixer_setup_send`, and `mixer_auto_fix`
+  (all `dry_run=True` by default with scoped rollback checkpoints).
+- **Offline copy-on-write `.flp` arrangement patching, asset audit, and version diff.** Added
+  `project_flp_arrange` (places/replaces pattern clips, timeline markers, and Playlist track
+  names in a new `.flp` copy while preserving untouched FL events including FL 26 `172` escape
+  chunks byte-for-byte, verified by round-trip parse before atomic write), `project_audit_flp`
+  (resolves `%FLStudioFactoryData%` / `%FLStudioUserData%` / `%Data%` macros, reports missing
+  samples/plugins, unrouted channels, and unused patterns), and `project_diff_flp`.
+
+### Improved
+
+- `voice_to_midi.Note.as_piano_roll_note` now accepts optional `quarters_per_bar` (default `4.0`)
+  instead of hardcoding 4/4 timing.
+- Updated `README.md` tool-group counts (213 default tools) and `mcpb/manifest.json` preset guidance.
+
 ## [0.7.1] — 2026-12-05
 
 Support for dynamic mixer FX slot counts (up to 25 slots per track) in FL Studio 2026.2, verified live on FL Studio 26.2.0.5858 (API 45).

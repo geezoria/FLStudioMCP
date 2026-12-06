@@ -1,0 +1,779 @@
+"""Live audio output capture (Windows WASAPI loopback + input devices) and
+two-track spectral masking analysis.
+
+Heavy optional dependencies (`numpy`, `scipy`, `soundfile`, `sounddevice`) are
+imported lazily so the core MCP server starts without the `[audio]` extra.
+Windows WASAPI loopback uses pure-stdlib `ctypes` COM bindings — no extra
+packages required.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import struct
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+from uuid import UUID
+
+MASKING_BANDS: tuple[tuple[str, int, int, int], ...] = (
+    ("Sub", 20, 60, 40),
+    ("Low Bass", 60, 120, 85),
+    ("Upper Bass", 120, 250, 180),
+    ("Low-Mid", 250, 500, 350),
+    ("Mid", 500, 1000, 700),
+    ("Upper-Mid", 1000, 2500, 1600),
+    ("Presence", 2500, 6000, 3800),
+    ("Air", 6000, 16000, 10000),
+)
+
+_LOOPBACK_HINTS = ("loopback", "blackhole", "soundflower", "vb-audio", "cable output", "stereo mix", "what u hear")
+
+# ---------------------------------------------------------------------------
+# Pure-stdlib WAV writer (IEEE float32 stereo/mono — readable by soundfile)
+# ---------------------------------------------------------------------------
+
+
+def write_float32_wav(path: str | Path, raw_f32: bytes, sample_rate: int, channels: int) -> Path:
+    """Write a standard IEEE 754 float32 RIFF WAVE file using only stdlib."""
+    if channels not in (1, 2):
+        raise ValueError("WAV export expects 1 or 2 channels")
+    if sample_rate < 4000:
+        raise ValueError("sample_rate must be >= 4000 Hz")
+    block_align = channels * 4
+    if len(raw_f32) % block_align:
+        raw_f32 = raw_f32[: len(raw_f32) // block_align * block_align]
+    byte_rate = sample_rate * block_align
+    data_size = len(raw_f32)
+    frames = data_size // block_align
+    # WAVE_FORMAT_IEEE_FLOAT (3) requires a `fact` chunk per Microsoft RIFF spec.
+    fmt_chunk = struct.pack("<4sIHHIIHH", b"fmt ", 16, 3, channels, sample_rate, byte_rate, block_align, 32)
+    fact_chunk = struct.pack("<4sII", b"fact", 4, frames)
+    data_header = struct.pack("<4sI", b"data", data_size)
+    riff_size = 4 + len(fmt_chunk) + len(fact_chunk) + len(data_header) + data_size
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with out.open("wb") as fh:
+        fh.write(struct.pack("<4sI4s", b"RIFF", riff_size, b"WAVE"))
+        fh.write(fmt_chunk)
+        fh.write(fact_chunk)
+        fh.write(data_header)
+        fh.write(raw_f32)
+    return out
+
+
+def _convert_pcm_to_f32_stereo(
+    raw: bytes,
+    channels: int,
+    bits_per_sample: int,
+    is_float: bool,
+) -> tuple[bytes, int]:
+    """Decode interleaved PCM/float bytes to float32 mono (if 1ch) or stereo (if >=2ch)."""
+    out_ch = 1 if channels == 1 else 2
+    bytes_per_sample = bits_per_sample // 8
+    frame_bytes = channels * bytes_per_sample
+    if not raw or frame_bytes <= 0:
+        return b"", out_ch
+    frame_count = len(raw) // frame_bytes
+    raw = raw[: frame_count * frame_bytes]
+
+    # Fast path: already float32 mono or stereo.
+    if is_float and bits_per_sample == 32 and channels in (1, 2):
+        return raw, channels
+
+    try:
+        import numpy as np
+    except ImportError as exc:
+        raise RuntimeError(
+            f"Converting WASAPI format (float={is_float}, bits={bits_per_sample}, ch={channels}) "
+            "requires `numpy`. Install with: pip install \"flmcp-studio[audio]\""
+        ) from exc
+
+    if is_float and bits_per_sample == 32:
+        arr = np.frombuffer(raw, dtype="<f4").reshape(frame_count, channels)
+    elif is_float and bits_per_sample == 64:
+        arr = np.frombuffer(raw, dtype="<f8").reshape(frame_count, channels).astype(np.float32)
+    elif not is_float and bits_per_sample == 16:
+        arr = np.frombuffer(raw, dtype="<i2").reshape(frame_count, channels).astype(np.float32) / 32768.0
+    elif not is_float and bits_per_sample == 32:
+        arr = np.frombuffer(raw, dtype="<i4").reshape(frame_count, channels).astype(np.float32) / 2147483648.0
+    elif not is_float and bits_per_sample == 24:
+        b = np.frombuffer(raw, dtype=np.uint8).reshape(frame_count * channels, 3)
+        padded = np.zeros((len(b), 4), dtype=np.uint8)
+        padded[:, 1:4] = b
+        arr = (padded.view("<i4").reshape(frame_count, channels).astype(np.float32)) / 2147483648.0
+    else:
+        raise ValueError(f"Unsupported WASAPI sample format: float={is_float}, bits={bits_per_sample}")
+
+    if channels > 2:
+        # Preserve front L/R (and fold center if >= 3ch) cleanly without exceeding stereo bounds.
+        lr = arr[:, :2].copy()
+        if channels >= 3:
+            lr += arr[:, 2:3] * 0.70710678
+        arr = np.ascontiguousarray(lr, dtype="<f4")
+    else:
+        arr = np.ascontiguousarray(arr, dtype="<f4")
+    return arr.tobytes(), out_ch
+
+
+# ---------------------------------------------------------------------------
+# Windows WASAPI loopback via pure-stdlib ctypes COM
+# ---------------------------------------------------------------------------
+
+def _wasapi_available() -> bool:
+    return sys.platform == "win32"
+
+
+def _guid_bytes(text: str):
+    import ctypes
+    return (ctypes.c_byte * 16).from_buffer_copy(UUID(text).bytes_le)
+
+
+def _vcall(ptr, index: int, restype, argtypes, *args):
+    import ctypes
+    vtable = ctypes.cast(ptr, ctypes.POINTER(ctypes.c_void_p))[0]
+    fn_addr = ctypes.cast(vtable, ctypes.POINTER(ctypes.c_void_p))[index]
+    fn = ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)(fn_addr)
+    return fn(ptr, *args)
+
+
+def _release(ptr) -> None:
+    import ctypes
+    if ptr:
+        try:
+            _vcall(ptr, 2, ctypes.c_ulong, ())
+        except Exception:
+            pass
+
+
+def _check_hr(hr: int, label: str) -> None:
+    if hr < 0:
+        raise OSError(f"WASAPI {label} failed (HRESULT 0x{hr & 0xFFFFFFFF:08X})")
+
+
+def _com_init() -> bool:
+    import ctypes
+    ole32 = ctypes.windll.ole32
+    ole32.CoInitializeEx.restype = ctypes.c_long
+    ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+    COINIT_MULTITHREADED = 0x0
+    RPC_E_CHANGED_MODE = -2147417850  # 0x80010106
+    hr = ole32.CoInitializeEx(None, COINIT_MULTITHREADED)
+    if hr == RPC_E_CHANGED_MODE:
+        return False
+    _check_hr(hr, "CoInitializeEx")
+    return True
+
+
+def _device_friendly_name(dev_ptr) -> str:
+    import ctypes
+    from ctypes import wintypes
+
+    class PROPERTYKEY(ctypes.Structure):
+        _fields_ = [("fmtid", ctypes.c_byte * 16), ("pid", wintypes.DWORD)]
+
+    class PROPVARIANT(ctypes.Structure):
+        _fields_ = [
+            ("vt", wintypes.WORD),
+            ("r1", wintypes.WORD),
+            ("r2", wintypes.WORD),
+            ("r3", wintypes.WORD),
+            ("ptr", ctypes.c_void_p),
+            ("pad", ctypes.c_void_p),
+        ]
+
+    store = ctypes.c_void_p()
+    hr = _vcall(dev_ptr, 4, ctypes.c_long, (wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p)),
+                0, ctypes.byref(store))  # STGM_READ = 0
+    if hr < 0 or not store.value:
+        return "Unknown render endpoint"
+    try:
+        pkey = PROPERTYKEY()
+        pkey.fmtid = _guid_bytes("{A45C254E-DF1C-4EFD-8020-67D146A850E0}")
+        pkey.pid = 14
+        pv = PROPVARIANT()
+        hr = _vcall(store.value, 5, ctypes.c_long,
+                    (ctypes.POINTER(PROPERTYKEY), ctypes.POINTER(PROPVARIANT)),
+                    ctypes.byref(pkey), ctypes.byref(pv))
+        if hr < 0:
+            return "Unknown render endpoint"
+        try:
+            if pv.vt == 31 and pv.ptr:  # VT_LPWSTR
+                return ctypes.wstring_at(pv.ptr)
+            return "Unknown render endpoint"
+        finally:
+            ctypes.windll.ole32.PropVariantClear(ctypes.byref(pv))
+    finally:
+        _release(store.value)
+
+
+def _device_id(dev_ptr) -> str:
+    import ctypes
+    from ctypes import wintypes
+    out = wintypes.LPWSTR()
+    hr = _vcall(dev_ptr, 5, ctypes.c_long, (ctypes.POINTER(wintypes.LPWSTR),), ctypes.byref(out))
+    if hr < 0 or not out.value:
+        return ""
+    try:
+        return str(out.value)
+    finally:
+        ctypes.windll.ole32.CoTaskMemFree(out)
+
+
+def _create_enumerator():
+    import ctypes
+    ole32 = ctypes.windll.ole32
+    ole32.CoCreateInstance.restype = ctypes.c_long
+    ole32.CoCreateInstance.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    clsid = _guid_bytes("{BCDE0395-E52F-467C-8E3D-C4579291692E}")
+    iid = _guid_bytes("{A95664D2-9614-4F35-A746-DE8DB63617E6}")
+    enum_ptr = ctypes.c_void_p()
+    CLSCTX_ALL = 0x17
+    hr = ole32.CoCreateInstance(ctypes.byref(clsid), None, CLSCTX_ALL, ctypes.byref(iid), ctypes.byref(enum_ptr))
+    _check_hr(hr, "CoCreateInstance(MMDeviceEnumerator)")
+    return enum_ptr.value
+
+
+def list_wasapi_render_devices() -> list[dict[str, Any]]:
+    """List active Windows WASAPI render endpoints usable for loopback capture."""
+    if not _wasapi_available():
+        return []
+    import ctypes
+    from ctypes import wintypes
+
+    did_init = _com_init()
+    enum_ptr = None
+    coll_ptr = None
+    default_ptr = None
+    try:
+        enum_ptr = _create_enumerator()
+        default_id = ""
+        d = ctypes.c_void_p()
+        if _vcall(enum_ptr, 4, ctypes.c_long, (ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)),
+                  0, 0, ctypes.byref(d)) >= 0 and d.value:
+            default_ptr = d.value
+            default_id = _device_id(default_ptr)
+        c = ctypes.c_void_p()
+        DEVICE_STATE_ACTIVE = 0x1
+        hr = _vcall(enum_ptr, 3, ctypes.c_long,
+                    (ctypes.c_int, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p)),
+                    0, DEVICE_STATE_ACTIVE, ctypes.byref(c))
+        _check_hr(hr, "EnumAudioEndpoints")
+        coll_ptr = c.value
+        count = wintypes.UINT(0)
+        _check_hr(_vcall(coll_ptr, 3, ctypes.c_long, (ctypes.POINTER(wintypes.UINT),), ctypes.byref(count)),
+                  "IMMDeviceCollection.GetCount")
+        devices = []
+        for idx in range(count.value):
+            item = ctypes.c_void_p()
+            if _vcall(coll_ptr, 4, ctypes.c_long,
+                      (wintypes.UINT, ctypes.POINTER(ctypes.c_void_p)),
+                      idx, ctypes.byref(item)) < 0 or not item.value:
+                continue
+            try:
+                dev_id = _device_id(item.value)
+                devices.append({
+                    "index": idx,
+                    "name": _device_friendly_name(item.value),
+                    "backend": "wasapi_loopback",
+                    "is_default": bool(default_id and dev_id == default_id),
+                })
+            finally:
+                _release(item.value)
+        return devices
+    finally:
+        _release(default_ptr)
+        _release(coll_ptr)
+        _release(enum_ptr)
+        if did_init:
+            ctypes.windll.ole32.CoUninitialize()
+
+
+def _parse_waveformat(fmt_ptr: int) -> tuple[int, int, int, bool]:
+    """Return (channels, sample_rate, bits_per_sample, is_float) from WAVEFORMATEX*."""
+    import ctypes
+    header = ctypes.string_at(fmt_ptr, 18)
+    w_tag, n_ch, n_sr, _avg, _align, bps, cb_size = struct.unpack("<HHIIHHH", header)
+    if w_tag == 3:  # WAVE_FORMAT_IEEE_FLOAT
+        return n_ch, n_sr, bps, True
+    if w_tag == 1:  # WAVE_FORMAT_PCM
+        return n_ch, n_sr, bps, False
+    if w_tag == 0xFFFE and cb_size >= 22:  # WAVE_FORMAT_EXTENSIBLE
+        ext = ctypes.string_at(fmt_ptr + 18, 22)
+        _valid_bits, _chan_mask = struct.unpack_from("<HI", ext, 0)
+        sub_guid = UUID(bytes_le=ext[6:22])
+        if sub_guid == UUID("00000003-0000-0010-8000-00AA00389B71"):
+            return n_ch, n_sr, bps, True
+        if sub_guid == UUID("00000001-0000-0010-8000-00AA00389B71"):
+            return n_ch, n_sr, bps, False
+        raise ValueError(f"Unsupported WAVEFORMATEXTENSIBLE subtype: {sub_guid}")
+    raise ValueError(f"Unsupported WAVEFORMATEX tag: 0x{w_tag:04X}")
+
+
+def capture_wasapi_loopback(
+    seconds: float,
+    output_path: str | Path,
+    device_name: str | None = None,
+) -> dict[str, Any]:
+    """Record live desktop/FL audio on Windows via WASAPI shared-mode loopback."""
+    if not _wasapi_available():
+        raise RuntimeError("WASAPI loopback is only available on Windows")
+    import ctypes
+    from ctypes import wintypes
+
+    did_init = _com_init()
+    enum_ptr = coll_ptr = dev_ptr = client_ptr = cap_ptr = None
+    fmt_ptr = ctypes.c_void_p()
+    started = False
+    try:
+        enum_ptr = _create_enumerator()
+        needle = (device_name or "").strip().casefold()
+        if not needle:
+            d = ctypes.c_void_p()
+            _check_hr(
+                _vcall(enum_ptr, 4, ctypes.c_long,
+                       (ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)),
+                       0, 0, ctypes.byref(d)),
+                "GetDefaultAudioEndpoint",
+            )
+            dev_ptr = d.value
+        else:
+            c = ctypes.c_void_p()
+            _check_hr(
+                _vcall(enum_ptr, 3, ctypes.c_long,
+                       (ctypes.c_int, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p)),
+                       0, 0x1, ctypes.byref(c)),
+                "EnumAudioEndpoints",
+            )
+            coll_ptr = c.value
+            count = wintypes.UINT(0)
+            _check_hr(_vcall(coll_ptr, 3, ctypes.c_long, (ctypes.POINTER(wintypes.UINT),), ctypes.byref(count)),
+                      "GetCount")
+            for idx in range(count.value):
+                item = ctypes.c_void_p()
+                if _vcall(coll_ptr, 4, ctypes.c_long,
+                          (wintypes.UINT, ctypes.POINTER(ctypes.c_void_p)),
+                          idx, ctypes.byref(item)) < 0 or not item.value:
+                    continue
+                fname = _device_friendly_name(item.value)
+                if needle in fname.casefold():
+                    dev_ptr = item.value
+                    break
+                _release(item.value)
+            if not dev_ptr:
+                raise ValueError(f"No active Windows render device matches {device_name!r}")
+
+        resolved_name = _device_friendly_name(dev_ptr)
+        iid_client = _guid_bytes("{1CB9AD4C-DBFA-4C32-B178-C2F568A703B2}")
+        ac = ctypes.c_void_p()
+        _check_hr(
+            _vcall(dev_ptr, 3, ctypes.c_long,
+                   (ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)),
+                   ctypes.byref(iid_client), 0x17, None, ctypes.byref(ac)),
+            "IMMDevice.Activate(IAudioClient)",
+        )
+        client_ptr = ac.value
+        _check_hr(
+            _vcall(client_ptr, 8, ctypes.c_long, (ctypes.POINTER(ctypes.c_void_p),), ctypes.byref(fmt_ptr)),
+            "IAudioClient.GetMixFormat",
+        )
+        channels, sample_rate, bps, is_float = _parse_waveformat(fmt_ptr.value)
+        frame_bytes = channels * (bps // 8)
+        AUDCLNT_SHAREMODE_SHARED = 0
+        AUDCLNT_STREAMFLAGS_LOOPBACK = 0x00020000
+        buffer_100ns = 10_000_000  # 1 second ring buffer
+        _check_hr(
+            _vcall(client_ptr, 3, ctypes.c_long,
+                   (ctypes.c_int, wintypes.DWORD, ctypes.c_longlong, ctypes.c_longlong,
+                    ctypes.c_void_p, ctypes.c_void_p),
+                   AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
+                   buffer_100ns, 0, fmt_ptr.value, None),
+            "IAudioClient.Initialize(LOOPBACK)",
+        )
+        iid_cap = _guid_bytes("{C8ADBD64-E71E-48A0-A4DE-185C395CD317}")
+        cc = ctypes.c_void_p()
+        _check_hr(
+            _vcall(client_ptr, 14, ctypes.c_long,
+                   (ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)),
+                   ctypes.byref(iid_cap), ctypes.byref(cc)),
+            "IAudioClient.GetService(IAudioCaptureClient)",
+        )
+        cap_ptr = cc.value
+        _check_hr(_vcall(client_ptr, 10, ctypes.c_long, ()), "IAudioClient.Start")
+        started = True
+
+        target_frames = max(1, int(round(seconds * sample_rate)))
+        chunks: list[bytes] = []
+        captured_frames = 0
+        non_silent_packets = 0
+        deadline = time.monotonic() + seconds + 0.15
+        pkt_len = wintypes.UINT(0)
+        data_ptr = ctypes.c_void_p()
+        n_frames = wintypes.UINT(0)
+        flags = wintypes.DWORD(0)
+        dev_pos = ctypes.c_ulonglong(0)
+        qpc_pos = ctypes.c_ulonglong(0)
+        AUDCLNT_BUFFERFLAGS_SILENT = 0x2
+
+        while captured_frames < target_frames and time.monotonic() < deadline:
+            _check_hr(
+                _vcall(cap_ptr, 5, ctypes.c_long, (ctypes.POINTER(wintypes.UINT),), ctypes.byref(pkt_len)),
+                "GetNextPacketSize",
+            )
+            if pkt_len.value == 0:
+                time.sleep(0.01)
+                continue
+            while pkt_len.value > 0 and captured_frames < target_frames:
+                hr = _vcall(
+                    cap_ptr, 3, ctypes.c_long,
+                    (ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.UINT),
+                     ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(ctypes.c_ulonglong),
+                     ctypes.POINTER(ctypes.c_ulonglong)),
+                    ctypes.byref(data_ptr), ctypes.byref(n_frames),
+                    ctypes.byref(flags), ctypes.byref(dev_pos), ctypes.byref(qpc_pos),
+                )
+                _check_hr(hr, "GetBuffer")
+                try:
+                    count_now = int(n_frames.value)
+                    keep = min(count_now, target_frames - captured_frames)
+                    if keep > 0:
+                        if (flags.value & AUDCLNT_BUFFERFLAGS_SILENT) or not data_ptr.value:
+                            chunks.append(b"\x00" * (keep * frame_bytes))
+                        else:
+                            chunks.append(ctypes.string_at(data_ptr.value, keep * frame_bytes))
+                            non_silent_packets += 1
+                        captured_frames += keep
+                finally:
+                    _vcall(cap_ptr, 4, ctypes.c_long, (wintypes.UINT,), n_frames.value)
+                _check_hr(
+                    _vcall(cap_ptr, 5, ctypes.c_long, (ctypes.POINTER(wintypes.UINT),), ctypes.byref(pkt_len)),
+                    "GetNextPacketSize",
+                )
+
+        if captured_frames < target_frames:
+            chunks.append(b"\x00" * ((target_frames - captured_frames) * frame_bytes))
+        raw = b"".join(chunks)
+        f32_bytes, out_ch = _convert_pcm_to_f32_stereo(raw, channels, bps, is_float)
+        saved = write_float32_wav(output_path, f32_bytes, sample_rate, out_ch)
+        return {
+            "ok": True,
+            "backend": "wasapi_loopback",
+            "device": resolved_name,
+            "path": str(saved),
+            "sample_rate": sample_rate,
+            "channels": out_ch,
+            "source_channels": channels,
+            "seconds": round(target_frames / sample_rate, 3),
+            "captured_frames": captured_frames,
+            "silent_capture": non_silent_packets == 0,
+        }
+    finally:
+        if started and client_ptr:
+            try:
+                _vcall(client_ptr, 11, ctypes.c_long, ())
+            except Exception:
+                pass
+        if fmt_ptr.value:
+            ctypes.windll.ole32.CoTaskMemFree(fmt_ptr)
+        _release(cap_ptr)
+        _release(client_ptr)
+        _release(dev_ptr)
+        _release(coll_ptr)
+        _release(enum_ptr)
+        if did_init:
+            ctypes.windll.ole32.CoUninitialize()
+
+
+# ---------------------------------------------------------------------------
+# Cross-platform sounddevice input/loopback backend (macOS BlackHole, ASIO, etc.)
+# ---------------------------------------------------------------------------
+
+def list_input_loopback_devices() -> list[dict[str, Any]]:
+    """List PortAudio input devices via optional `sounddevice` (marks likely loopback devices)."""
+    try:
+        import sounddevice as sd
+    except Exception:
+        return []
+    out: list[dict[str, Any]] = []
+    try:
+        default_in = sd.default.device[0] if isinstance(sd.default.device, (list, tuple)) else sd.default.device
+        for idx, dev in enumerate(sd.query_devices()):
+            if dev.get("max_input_channels", 0) <= 0:
+                continue
+            name = str(dev.get("name", ""))
+            out.append({
+                "index": idx,
+                "name": name,
+                "backend": "input",
+                "max_input_channels": int(dev["max_input_channels"]),
+                "default_samplerate": int(dev.get("default_samplerate") or 48000),
+                "is_default": idx == default_in,
+                "looks_like_loopback": any(h in name.casefold() for h in _LOOPBACK_HINTS),
+            })
+    except Exception:
+        return []
+    return out
+
+
+def list_capture_devices() -> dict[str, Any]:
+    """Return available live audio capture devices across WASAPI loopback and input backends."""
+    wasapi_error: str | None = None
+    try:
+        wasapi = list_wasapi_render_devices()
+    except OSError as exc:
+        wasapi = []
+        wasapi_error = str(exc)
+    inputs = list_input_loopback_devices()
+    hint = (
+        "On Windows, `backend='auto'` uses WASAPI loopback on the default output (works with FL Studio ASIO "
+        "and Primary Sound Driver; exclusive third-party ASIO bypasses WASAPI loopback). "
+        "On macOS or with hardware loopback channels, route FL output to a virtual device (e.g. BlackHole 2ch) "
+        "and pass its name with `backend='input'`."
+    )
+    out: dict[str, Any] = {
+        "ok": True,
+        "platform": sys.platform,
+        "wasapi_loopback_supported": _wasapi_available(),
+        "wasapi_render_devices": wasapi,
+        "input_devices": inputs,
+        "hint": hint,
+    }
+    if wasapi_error:
+        out["wasapi_error"] = wasapi_error
+    return out
+
+
+def capture_input_device(
+    seconds: float,
+    output_path: str | Path,
+    device: str | int | None = None,
+    sample_rate: int | None = None,
+    channels: int = 2,
+) -> dict[str, Any]:
+    """Record live audio from a PortAudio input / virtual loopback device via `sounddevice`."""
+    try:
+        import numpy as np
+        import sounddevice as sd
+    except Exception as exc:
+        raise RuntimeError(
+            "Input device capture requires `sounddevice` and `numpy`. "
+            "Install with: pip install \"flmcp-studio[audio]\""
+        ) from exc
+
+    resolved_idx: int | None = None
+    resolved_info: dict[str, Any] | None = None
+    devs = list(sd.query_devices())
+    if isinstance(device, int):
+        if not 0 <= device < len(devs) or devs[device]["max_input_channels"] <= 0:
+            raise ValueError(f"Input device index {device} is invalid or has no input channels")
+        resolved_idx = device
+        resolved_info = devs[device]
+    elif isinstance(device, str) and device.strip():
+        needle = device.strip().casefold()
+        for idx, d in enumerate(devs):
+            if d["max_input_channels"] > 0 and needle in str(d["name"]).casefold():
+                resolved_idx = idx
+                resolved_info = d
+                break
+        if resolved_idx is None:
+            raise ValueError(f"No input device matches {device!r}")
+    else:
+        # Prefer a virtual loopback device (e.g. BlackHole on macOS) if present.
+        for idx, d in enumerate(devs):
+            if d["max_input_channels"] > 0 and any(h in str(d["name"]).casefold() for h in _LOOPBACK_HINTS):
+                resolved_idx = idx
+                resolved_info = d
+                break
+        if resolved_idx is None:
+            default_in = sd.default.device[0] if isinstance(sd.default.device, (list, tuple)) else sd.default.device
+            if isinstance(default_in, int) and 0 <= default_in < len(devs) and devs[default_in]["max_input_channels"] > 0:
+                resolved_idx = default_in
+                resolved_info = devs[default_in]
+    if resolved_info is None:
+        raise RuntimeError("No audio input or loopback device is available")
+
+    sr = int(sample_rate or resolved_info.get("default_samplerate") or 48000)
+    ch = min(max(1, int(channels)), int(resolved_info["max_input_channels"]), 2)
+    frames = max(1, int(round(seconds * sr)))
+    rec = sd.rec(frames, samplerate=sr, channels=ch, dtype="float32", device=resolved_idx)
+    sd.wait()
+    arr = np.ascontiguousarray(rec, dtype="<f4")
+    saved = write_float32_wav(output_path, arr.tobytes(), sr, ch)
+    silent = bool(float(np.abs(arr).max()) == 0.0) if arr.size else True
+    return {
+        "ok": True,
+        "backend": "input",
+        "device": str(resolved_info["name"]),
+        "device_index": resolved_idx,
+        "path": str(saved),
+        "sample_rate": sr,
+        "channels": ch,
+        "seconds": round(frames / sr, 3),
+        "captured_frames": frames,
+        "silent_capture": silent,
+    }
+
+
+def capture_live(
+    seconds: float,
+    output_path: str | Path | None = None,
+    *,
+    backend: str = "auto",
+    device: str | int | None = None,
+) -> dict[str, Any]:
+    """Capture live audio to a WAV file using the chosen backend (`auto`, `wasapi`, `input`)."""
+    if not math.isfinite(seconds) or not 0.2 <= seconds <= 60.0:
+        raise ValueError("seconds must be finite and between 0.2 and 60.0")
+    if backend not in {"auto", "wasapi", "input"}:
+        raise ValueError("backend must be 'auto', 'wasapi', or 'input'")
+    if output_path is not None:
+        target = Path(output_path).expanduser().resolve()
+        if target.suffix.lower() != ".wav":
+            raise ValueError("output_path must end with .wav")
+        temp_created = False
+    else:
+        fd, tmp = tempfile.mkstemp(prefix="flmcp-live-", suffix=".wav")
+        os.close(fd)
+        target = Path(tmp)
+        temp_created = True
+
+    use_wasapi = backend == "wasapi" or (backend == "auto" and _wasapi_available() and not isinstance(device, int))
+    try:
+        if use_wasapi:
+            info = capture_wasapi_loopback(seconds, target, device if isinstance(device, str) else None)
+        else:
+            info = capture_input_device(seconds, target, device=device)
+        info["temporary"] = temp_created
+        if info.get("silent_capture"):
+            info["hint"] = (
+                "Captured digital silence. Make sure FL Studio is playing and routed through a shared audio driver "
+                "(on Windows use FL Studio ASIO or Primary Sound Driver; exclusive third-party ASIO bypasses WASAPI loopback)."
+            )
+        return info
+    except Exception:
+        if temp_created:
+            target.unlink(missing_ok=True)
+        raise
+
+
+# ---------------------------------------------------------------------------
+# Two-track spectral masking analysis
+# ---------------------------------------------------------------------------
+
+def _band_energies_db(path: str | Path) -> tuple[dict[str, float | None], float | None, int]:
+    import numpy as np
+    import soundfile as sf
+    from scipy import signal
+
+    with sf.SoundFile(str(path)) as fh:
+        sr = fh.samplerate
+        if fh.channels not in (1, 2) or fh.frames <= 0 or sr < 4000:
+            raise ValueError("Expected non-empty mono or stereo audio at >= 4 kHz")
+        data = fh.read(dtype="float64", always_2d=True)
+    if not np.isfinite(data).all():
+        raise ValueError("Audio contains non-finite samples")
+    mono = data.mean(axis=1)
+    rms_power = float(np.mean(mono * mono))
+    rms_db = 10.0 * math.log10(rms_power) if rms_power > 0 else None
+    nperseg = min(16384, len(mono))
+    freqs, psd = signal.welch(mono, fs=sr, nperseg=nperseg, detrend=False)
+    df = sr / nperseg
+    out: dict[str, float | None] = {}
+    for name, lo, hi, _ in MASKING_BANDS:
+        if sr / 2 <= lo:
+            out[name] = None
+            continue
+        power = float(psd[(freqs >= lo) & (freqs < hi)].sum() * df)
+        out[name] = round(10.0 * math.log10(power), 2) if power > 0 else None
+    return out, (round(rms_db, 2) if rms_db is not None else None), sr
+
+
+def analyze_masking(
+    path_a: str | Path,
+    path_b: str | Path,
+    label_a: str = "Track A",
+    label_b: str = "Track B",
+    clash_threshold_db: float = 6.0,
+    min_band_dbfs: float = -45.0,
+) -> dict[str, Any]:
+    """Compare per-band energy of two soloed tracks and flag spectral masking zones."""
+    if not math.isfinite(clash_threshold_db) or clash_threshold_db <= 0:
+        raise ValueError("clash_threshold_db must be positive and finite")
+    bands_a, rms_a, sr_a = _band_energies_db(path_a)
+    bands_b, rms_b, sr_b = _band_energies_db(path_b)
+    if rms_a is None or rms_b is None:
+        return {
+            "ok": True,
+            "label_a": label_a,
+            "label_b": label_b,
+            "rms_a_dbfs": rms_a,
+            "rms_b_dbfs": rms_b,
+            "bands": {},
+            "clashes": [],
+            "suggestions": ["At least one captured track was silent; ensure both tracks play during the audited bar range."],
+        }
+
+    bands: dict[str, dict[str, Any]] = {}
+    clashes: list[dict[str, Any]] = []
+    for name, lo, hi, center in MASKING_BANDS:
+        ea, eb = bands_a[name], bands_b[name]
+        if ea is None or eb is None:
+            bands[name] = {"hz": [lo, hi], "center_hz": center, "a_dbfs": ea, "b_dbfs": eb, "diff_db": None, "overlap": 0.0}
+            continue
+        diff = round(ea - eb, 2)
+        both_active = ea >= min_band_dbfs and eb >= min_band_dbfs
+        # High overlap when both tracks carry meaningful energy within clash_threshold_db.
+        closeness = max(0.0, 1.0 - abs(diff) / (clash_threshold_db * 2.0))
+        loudness_weight = max(0.0, min(1.0, (min(ea, eb) - min_band_dbfs) / 25.0))
+        overlap = round(closeness * loudness_weight, 3) if both_active else 0.0
+        bands[name] = {
+            "hz": [lo, hi],
+            "center_hz": center,
+            "a_dbfs": ea,
+            "b_dbfs": eb,
+            "diff_db": diff,
+            "overlap": overlap,
+        }
+        if both_active and abs(diff) <= clash_threshold_db and overlap >= 0.35:
+            severity = "high" if overlap >= 0.65 and abs(diff) <= 3.0 else "medium"
+            dominant = label_a if ea >= eb else label_b
+            secondary = label_b if ea >= eb else label_a
+            clashes.append({
+                "band": name,
+                "hz": [lo, hi],
+                "center_hz": center,
+                "severity": severity,
+                "overlap": overlap,
+                "a_dbfs": ea,
+                "b_dbfs": eb,
+                "diff_db": diff,
+                "dominant": dominant,
+                "suggestion": (
+                    f"Both {label_a} ({ea:+.1f} dBFS) and {label_b} ({eb:+.1f} dBFS) compete in {name} "
+                    f"({lo}–{hi} Hz). Try a gentle -2 to -3 dB cut around {center} Hz on {secondary}"
+                    + (" or sidechain ducking." if hi <= 250 else ".")
+                ),
+            })
+
+    clashes.sort(key=lambda c: (-c["overlap"], abs(c["diff_db"])))
+    suggestions = [c["suggestion"] for c in clashes]
+    if not suggestions:
+        suggestions.append(f"No strong spectral clashes detected between {label_a} and {label_b}.")
+    return {
+        "ok": True,
+        "label_a": label_a,
+        "label_b": label_b,
+        "sample_rates": [sr_a, sr_b],
+        "rms_a_dbfs": rms_a,
+        "rms_b_dbfs": rms_b,
+        "overall_overlap": round(max((b["overlap"] for b in bands.values()), default=0.0), 3),
+        "bands": bands,
+        "clashes": clashes,
+        "suggestions": suggestions,
+    }

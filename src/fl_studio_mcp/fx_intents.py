@@ -7,7 +7,7 @@ import re
 from typing import NamedTuple
 
 from . import fx_chains, plugin_database
-from .fx_chains import CLIP, COMP, DELAY, EQ, LIMITER, REVERB, normalized
+from .fx_chains import CLIP, COMP, DELAY, EQ, LIMITER, REVERB, STEREO, normalized
 
 
 class Intent(NamedTuple):
@@ -30,6 +30,14 @@ INTENTS = {
                        {"band": 1, "freq_hz": 3200, "gain_db": 2.5}),
     "air": Intent("eq", "Open up the top with a gentle high shelf.", EQ,
                   {"band": 2, "freq_hz": 10500, "gain_db": 2}),
+    "de_ess": Intent("eq", "Attenuate harsh vocal sibilance with a targeted upper-mid cut.", EQ,
+                     {"band": 2, "freq_hz": 6500, "gain_db": -4}),
+    "saturate_warm": Intent("color", "Add gentle soft-clipped warmth while rounding transient peaks.", CLIP,
+                            {"threshold_db": -4.5, "post_gain_pct": 95}),
+    "stereo_widen": Intent("stereo", "Expand stereo width cleanly without comb-filtering delay.", STEREO,
+                           {"separation_pct": 30}),
+    "mono_bass": Intent("stereo", "Sum stereo information toward mono for tighter low-end translation.", STEREO,
+                        {"merge_pct": 100}),
     "compress_gentle": Intent("dynamics", "Smooth peaks without flattening transients.", COMP,
                               {"threshold_db": -12, "margin_db": 4, "ratio": 2, "attack_ms": 25, "release_ms": 130}),
     "compress_vocal": Intent("dynamics", "Keep syllables forward with moderate compression.", COMP,
@@ -57,6 +65,8 @@ _STOCK_ALTERNATIVES = {
     EQ: ("third-party EQ with matching band or filter controls", "built-in 3-band track EQ"),
     REVERB: ("third-party reverb with decay and wet or mix",),
     DELAY: ("third-party delay with time, feedback and wet or mix",),
+    CLIP: ("third-party saturator or soft clipper with drive/threshold and output gain",),
+    STEREO: ("third-party stereo imager with stereo separation or width",),
 }
 
 
@@ -94,6 +104,14 @@ def settings(intent, amount, freq_hz, peak_db):
         threshold = {"source": "preset" if peak_db is None else "track-output peak estimate minus target margin",
                      "target_margin_db": margin if peak_db is not None else None,
                      "unclamped_db": round(raw, 2), "target_db": applied, "clamped": raw < -36 or raw > -1}
+    elif recipe.category == "color":
+        values["threshold_db"] = round(max(-24.0, min(-0.5, values["threshold_db"] * amount)), 2)
+        values["post_gain_pct"] = round(max(50.0, min(125.0, values["post_gain_pct"])), 1)
+    elif recipe.category == "stereo":
+        if "separation_pct" in values:
+            values["separation_pct"] = round(max(5.0, min(100.0, values["separation_pct"] * amount)))
+        if "merge_pct" in values:
+            values["merge_pct"] = round(max(10.0, min(100.0, values["merge_pct"] * amount)))
     else:
         for key in ("wet_pct", "feedback_pct"):
             if key in values:
@@ -115,6 +133,7 @@ def _stock_targets(intent, plugin, v):
             "high_pass": (1, "High pass", 3 / 7), "low_pass": (7, "Low pass", 1 / 7),
             "de_mud": (3, "Peaking", 6 / 7), "warmth": (1, "Low shelf", 5 / 7),
             "presence": (6, "Peaking", 6 / 7), "air": (7, "High shelf", 1.0),
+            "de_ess": (6, "Peaking", 6 / 7),
         }[intent]
         targets = {f"Band {band} type": normalized(position, shape), f"Band {band} freq": f"{v['freq_hz']:g} Hz"}
         if intent in {"high_pass", "low_pass"}:
@@ -143,6 +162,14 @@ def _stock_targets(intent, plugin, v):
                 "Low cut": normalized(161 / 2981, "180 Hz"), "High cut": normalized(60 / 216, "6500 Hz")}
     if recipe.stock == DELAY and plugin == DELAY:
         return fx_chains.delay_settings(intent == "delay_sync", v["feedback_pct"], v["wet_pct"])
+    if recipe.category == "color" and plugin == CLIP:
+        return {"Threshold": f"{v['threshold_db']:g} dB", "Post gain": f"{v['post_gain_pct']:g}%"}
+    if recipe.category == "stereo" and plugin == STEREO:
+        if intent == "stereo_widen":
+            pct = int(round(v["separation_pct"]))
+            return {"Stereo separation": normalized(round(0.5 - 0.5 * (pct / 100.0), 4), f"{pct}% separated")}
+        pct = int(round(v["merge_pct"]))
+        return {"Stereo separation": normalized(round(0.5 + 0.5 * (pct / 100.0), 4), f"{pct}% merged")}
     return None
 
 
@@ -161,7 +188,8 @@ def _generic_targets(intent, v, find, bpm):
             switch = find(*(f"{name} {suffix}" for name in kind for suffix in ("enabled", "on", "enable")))
             return [(cutoff, freq)] + ([(switch, normalized(1.0, "On"))] if switch else [])
         prefixes = {"de_mud": ("band 3", "low mid", "mid"), "warmth": ("low shelf", "band 1", "low"),
-                    "presence": ("band 6", "high mid", "mid"), "air": ("high shelf", "band 7", "high")}[intent]
+                    "presence": ("band 6", "high mid", "mid"), "air": ("high shelf", "band 7", "high"),
+                    "de_ess": ("band 6", "sibilance", "high mid", "high")}[intent]
         for prefix in (*prefixes, ""):
             freq_param = find(*(f"{prefix} {s}".strip() for s in ("frequency", "freq", "center", "hz")))
             gain_param = find(*(f"{prefix} {s}".strip() for s in ("gain", "level", "boost")))
@@ -183,6 +211,22 @@ def _generic_targets(intent, v, find, bpm):
             return [*targets, (ceiling, f"{v['ceiling_db']:g} dB")]
         return [(threshold, f"{level:g} dB"), (find("ratio", "comp ratio", "compression ratio"), f"{v['ratio']:g} ratio"),
                 (attack, f"{v['attack_ms']:g} ms"), (release, f"{v['release_ms']:g} ms")]
+
+    if recipe.category == "color":
+        drive = find("threshold", "thresh", "drive", "saturation", "amount", "input gain")
+        if not drive:
+            return []
+        key_name = _key(drive["name"])
+        target = f"{v['threshold_db']:g} dB" if "thresh" in key_name else f"{abs(v['threshold_db']):g} dB"
+        out = find("post gain", "output", "output gain", "level", "makeup")
+        return [(drive, target)] + ([(out, f"{v['post_gain_pct']:g}%")] if out and "post" in _key(out["name"]) else [])
+    if recipe.category == "stereo":
+        width = find("stereo separation", "stereo width", "width", "separation")
+        if not width:
+            return []
+        if intent == "stereo_widen":
+            return [(width, f"{int(round(100 + v['separation_pct']))}%")]
+        return [(width, f"{int(round(100 - v['merge_pct']))}%")]
 
     wet = find("mix", "dry wet", "wet dry", "wet mix", "output wet", "wet level", "wet", "effect mix")
     dry = find("output dry", "dry level", "dry")
@@ -217,7 +261,7 @@ def bind(intent, plugin, params, values, bpm=120):
                 return matches[0]
         return None
 
-    stock = next((name for name in (EQ, COMP, LIMITER, CLIP, REVERB, DELAY) if _key(name) == _key(plugin)), None)
+    stock = next((name for name in (EQ, COMP, LIMITER, CLIP, REVERB, DELAY, STEREO) if _key(name) == _key(plugin)), None)
     if stock:
         targets = _stock_targets(intent, stock, values) or {}
         matched = [(find(name), target) for name, target in targets.items()]

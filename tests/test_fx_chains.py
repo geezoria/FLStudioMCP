@@ -65,7 +65,7 @@ def test_applies_to_returned_slot_and_continues_after_missing_param():
 def test_checkpoint_failure_prevents_loading(monkeypatch):
     monkeypatch.setattr(fx_chains, "plan", lambda _: [{}])
     monkeypatch.setattr(mixer, "get_client", lambda: SimpleNamespace(call=lambda *a, **k: {}))
-    def fail(*args):
+    def fail(*args, **kwargs):
         raise OSError("disk full")
     monkeypatch.setattr(mixer.mix_session, "save", fail)
     monkeypatch.setattr(fx_chains, "apply_step", lambda *_: pytest.fail("applied without checkpoint"))

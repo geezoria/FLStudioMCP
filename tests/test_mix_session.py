@@ -168,3 +168,53 @@ def test_legacy_checkpoint_with_index_only_routes_still_restores(mixer, monkeypa
     restored = ms.restore("Legacy")
     assert restored["ok"] and restored["remaining"] == []
     assert [channel["fx_track"] for channel in mixer.channels] == [1, 0]
+
+
+def test_scoped_checkpoint_reads_only_requested_tracks_and_restores(mixer):
+    seen_tracks = []
+    orig_batch = mixer.call_batch
+
+    def spy_batch(actions):
+        for a, p in actions:
+            if a == "mixer.checkpointTrack":
+                seen_tracks.append(p["track"])
+        return orig_batch(actions)
+
+    mixer.call_batch = spy_batch
+    hdr = ms.save("Track1Only", include_plugin_params=False, track_indices=[1, 1])
+    assert hdr["track_count"] == 1
+    assert hdr["scoped_tracks"] == [1]
+    assert seen_tracks == [1]
+    assert mixer.pages == []
+
+    mixer.track["pan"] = -0.75
+    seen_tracks.clear()
+    diff = ms.diff("Track1Only")
+    assert seen_tracks == [1]
+    assert diff["changes"] == [{"track": 1, "field": "pan", "before": 0.1, "after": -0.75}]
+
+    restored = ms.restore("Track1Only")
+    assert restored["ok"] and restored["remaining"] == []
+    assert mixer.track["pan"] == 0.1
+
+    with pytest.raises(ValueError, match="out of range"):
+        ms.save("BadScope", track_indices=[99])
+    with pytest.raises(ValueError, match="must not be empty"):
+        ms.save("EmptyScope", track_indices=[])
+
+
+def test_delete_and_prune_checkpoints(mixer):
+    ms.save("manual-keep", include_plugin_params=False)
+    for i in range(4):
+        ms.save(f"pre-intent-{i}", include_plugin_params=False)
+    pruned = ms.prune(keep=2, prefix="pre-")
+    assert pruned["ok"] and pruned["deleted_count"] == 2 and pruned["kept"] == 2
+    remaining = {row["name"] for row in ms.list_saved()["checkpoints"]}
+    assert "manual-keep" in remaining and len(remaining) == 3
+
+    deleted = ms.delete("manual-keep")
+    assert deleted == {"ok": True, "deleted": "manual-keep"}
+    with pytest.raises(FileNotFoundError):
+        ms.delete("manual-keep")
+    with pytest.raises(ValueError):
+        ms.prune(keep=-1)

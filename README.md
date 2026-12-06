@@ -22,8 +22,9 @@ window — trap groove + hi-hat rolls, hands-free piano roll, stock FX/EQ/Limite
 real units, live peak metering, and CLI render + BS.1770 loudness analysis; nothing
 was clicked by hand.</sub>
 
-- **197 default tools, 7 resources, 6 guided prompts**, with MCP tool annotations
-  (read-only / destructive) so clients can auto-approve safe calls.
+- **213 default tools, 7 resources, 6 guided prompts**, with MCP tool annotations
+  (read-only / destructive) so clients can auto-approve safe calls — or **`FLMCP_TOOLSETS=compact`**
+  (16 tools, **~5.3k tokens**, 92% smaller schema footprint) plus dynamic `fl_enable_toolsets`.
 - **Works in FL Studio 2025 and 2026's sandboxed Python.** No sockets or threads
   inside FL — a file transport with an optional MIDI wake-up (see
   [Architecture](#architecture)).
@@ -34,7 +35,8 @@ was clicked by hand.</sub>
   and lists clipping, headroom, routing, solo and bypass problems with the
   exact tool call that fixes each one.
 - **Toolsets** keep the tool list small for clients with tool limits
-  (`FLMCP_TOOLSETS=lean`).
+  (`FLMCP_TOOLSETS=compact` for 16 router tools / ~5.3k tokens, `lean`, `mix`, or `core`),
+  and `fl_search_tools` / `fl_enable_toolsets` discover and load groups dynamically.
 
 > fLMCP is an independent community project, not affiliated with or endorsed by
 > Image-Line.
@@ -170,21 +172,21 @@ appear in clients that support MCP prompts (e.g. the `/` menu in Claude).
 
 | Group | Tools | Highlights |
 | --- | :-: | --- |
-| `meta` | 7 | ping/health, reconnect, bridge info, API introspection, raw action, **batch**, toolsets |
+| `meta` | 11 | ping/health, reconnect, bridge info, API introspection, raw action, **batch**, toolsets, **dynamic tool search/loading**, **session history & rollback** |
 | `transport` | 16 | play / stop / record, position, tempo, time signature, metronome, count-in, loop record, overdub |
 | `patterns` | 16 | create, rename, clone, clear, color, set length, move selected patterns, double pattern data, find by name |
-| `channels` | 25 | channel rack, step fills and per-step velocity, pitch, pan, shift and repeats, routing, timed note audition |
-| `mixer` | 32 | volume / pan / mute / solo / arm, faders in dB, sends, **EQ in Hz/dB**, **load effects by name**, FX slot on/off and mix, peak meters, **held peaks over playback**, **mix diagnosis**, checkpoints, gain staging, stock FX chains |
-| `plugins` | 15 | FPC pad map, search installed plugins, parameters get / set / search, **set parameters in real units** ("-6 dB", "2.5 kHz"), presets, editor windows |
-| `piano_roll` | 12 | add or filter-edit notes, native slide and portamento, chords, quantize, transpose, humanize |
-| `playlist` | 10 | tracks, markers |
+| `channels` | 26 | channel rack, step fills and per-step velocity, pitch, pan, shift and repeats, routing, timed note audition, Loop Starter reroll |
+| `mixer` | 42 | volume / pan / mute / solo / arm, faders in dB, sends, **EQ in Hz/dB**, **load effects & `.fst` presets**, FX slots (up to 25 on FL 2026.2+), peak meters, **live loopback listening & spectral masking**, **mix diagnosis & auto-fix**, scoped checkpoints + delete/prune, gain staging, **19 musical FX intents**, **11 stock FX chains**, **sidechain & parallel send macros**, bulk & auto-organize |
+| `plugins` | 16 | FPC pad map, search installed plugins & **user/factory `.fst` presets**, parameters get / set / search, **set parameters in real units** ("-6 dB", "2.5 kHz"), presets, editor windows |
+| `piano_roll` | 15 | add or filter-edit notes, native slide and portamento, chords, quantize, transpose, humanize, timeline selection, **pure-Python `.mid` import/export** |
+| `playlist` | 11 | tracks, markers, editing tool selection |
 | `arrangement` | 5 | select playlist sections, jump to markers |
 | `automation` | 5 | record tempo, channel, mixer and plugin automation |
-| `project` | 11 | snapshot, save, undo / redo, render and offline FLP inspection |
+| `project` | 14 | snapshot, save, undo / redo, CLI render, offline `.flp` **inspection, asset audit, diff, and copy-on-write Playlist arrangement** |
 | `ui` | 8 | show / hide / focus windows, plugin picker (FL 2026), hints |
 | `generators` | 12 | scales, chords, progressions, arpeggios, basslines, melodies, drum styles |
 | `voice` | 6 | record + transcribe humming (mono or polyphonic), GUI |
-| `audio` | 8 | analyse tempo / key / onsets / melody, slice, DnB flip, loudness and reference comparison |
+| `audio` | 10 | **live loopback audio capture** (Windows WASAPI / input device), analyse tempo / key / onsets / melody, slice, DnB flip, loudness and reference comparison |
 
 Full reference: [`docs/TOOLS.md`](docs/TOOLS.md).
 
@@ -202,13 +204,13 @@ groups at startup with environment variables:
 
 | Variable | Example | Effect |
 | --- | --- | --- |
-| `FLMCP_TOOLSETS` | `lean` · `core` · `transport,mixer,piano_roll` | Presets: `all` (197 supported tools), `lean` (52), `core` (29), `mix` (58). Add `unsupported` explicitly for legacy placeholders. |
+| `FLMCP_TOOLSETS` | `compact` · `lean` · `core` · `mix` · `transport,mixer,piano_roll` | Presets: `all` (213 supported tools), `compact` (16 tools, ~5.3k tokens), `mix` (71), `lean` (58), `core` (35). Add `unsupported` explicitly for legacy placeholders. |
 | `FLMCP_DISABLE_TOOLS` | `fl_call_raw,project_render` | Remove individual tools. |
 | `FLMCP_USER_DATA_DIR` | `D:\Image-Line` | FL's user data folder, when it isn't found automatically (registry, OneDrive Documents). |
 | `FLMCP_BRIDGE_DIR` | | The bridge folder, when it isn't under the user data folder. |
 
-`fl_ping` and `fl_list_toolsets` are always available; `fl_list_toolsets` shows
-what is enabled.
+`fl_ping`, `fl_list_toolsets`, `fl_search_tools` and `fl_enable_toolsets` are always available; `fl_list_toolsets` shows
+what is enabled, and `fl_enable_toolsets` activates or removes groups dynamically (`tools/list_changed`).
 
 ```json
 "flmcp": { "command": "uvx", "args": ["flmcp-studio"], "env": { "FLMCP_TOOLSETS": "lean" } }
@@ -222,7 +224,7 @@ are welcome.
 
 | | **fLMCP** | [karl-andres](https://github.com/karl-andres/fl-studio-mcp) | [rosasynthesiz](https://github.com/rosasynthesiz/flstudio-mcp) | [Rtur2003](https://github.com/Rtur2003/FL-MCP) |
 | --- | --- | --- | --- | --- |
-| Tools | 197 by default in 15 groups (`lean` 52, `core` 29, `mix` 58) | 61 | 90 | 14 multi-action tools (about 4k tokens) |
+| Tools | 213 by default in 15 groups (`compact` 16 / ~5.3k tokens, `mix` 71, `lean` 58, `core` 35) + dynamic loading | 61 | 90 | 14 multi-action tools (about 4k tokens) |
 | Install | `uvx flmcp-studio install` from PyPI, the MCP Registry, a one-click `.mcpb` for Claude Desktop | from source | from git (the PyPI package is the older v1) | from source, `fl-mcp onboard` |
 | Windows MIDI ports | one loopMIDI port, used only to wake the bridge; commands travel as files | loopMIDI | two loopMIDI ports | one loopMIDI port |
 | Piano-roll notes | filtered edits, slide and portamento in project bars. Windows Tools menu and macOS repeat-script shortcut | hotkey, after one manual run | run `MCP_Apply` by hand once per session | opt-in desktop macro, or by hand |
@@ -230,10 +232,10 @@ are welcome.
 | Patterns, playlist, arrangements | create, move or double patterns, step repeats, track/marker navigation, saved clip positions | notes and steps only (no pattern tools) | list, select, rename, length | as part of song generation |
 | Mix analysis | `mixer_diagnose`, section peak watching, EQ in Hz/dB, stock FX chains, gain staging, BS.1770 loudness, tonal balance & reference match | — | Mix Doctor, gain staging, reference match, processing intents | `fl_mix doctor` / `fix`, BS.1770 loudness, real units |
 | Automation recording | ✅ tempo, channel, mixer and plugin | — | — | — |
-| Undo / rollback | FL's undo history + server-side mix checkpoints with verified diff & restore | — | every change reversible, with a rollback log | undo |
+| Undo / rollback | FL's undo history + scoped server-side mix checkpoints with diff/restore/prune + in-session per-action write journal (`fl_history`, `fl_rollback`) | — | every change reversible, with a rollback log | undo |
 | Voice and audio | hum into the mic → MIDI, file analysis, BS.1770 LUFS / True Peak / stereo, slicing, DnB flip | — | melody, chords and drums to MIDI from audio files | transcription, loudness, spectrum |
-| Project files and rendering | read saved arrangements and sample paths offline, save live, render through FL’s CLI | — | — | writes `.flp` projects, renders from the command line |
-| FL versions | 2024, 2025, 2026 (checked live on 26.1) | 20.7+ | 2025+ (tested on 26.1) | 2024+ (checked live on 2025) |
+| Project files and rendering | offline `.flp` inspection, asset audit, diff, and copy-on-write Playlist arrangement; save live; CLI render | — | — | writes `.flp` projects, renders from the command line |
+| FL versions | 2024, 2025, 2026 (checked live on 26.2) | 20.7+ | 2025+ (tested on 26.1) | 2024+ (checked live on 2025) |
 | Tests | offline suite against FL's API stubs; CI on Windows, macOS and Linux with Python 3.10, 3.12 and 3.13 | — | test suite and CI | `fl-mcp selftest`, a fake FL |
 
 For example, `project_inspect_flp(path)` reads a saved arrangement while FL is
@@ -248,12 +250,22 @@ Where others go further:
 
 ### Mixer workflows
 
-- `mixer_list_intents` lists 15 calibrated FX intents. `mixer_apply_intent` previews
+- `mixer_list_intents` lists 19 calibrated FX intents (including `de_ess`, `saturate_warm`,
+  `stereo_widen`, and `mono_bass`). `mixer_apply_intent` previews
   stock plugin settings in real units and can use a track-output peak estimate to set
   dynamics thresholds. The mixer meter can include level changes from downstream
-  effects and fader gain. Apply the preview with a mixer checkpoint for rollback.
+  effects and fader gain. Apply the preview with a scoped mixer checkpoint for fast rollback.
 - Mix Doctor v3 (`mixer_diagnose`) checks EQ, effect order, and ungrouped stems alongside
-  level and routing issues.
+  level and routing issues; `mixer_auto_fix` previews and applies safe fixes in one checkpointed batch.
+- `mixer_listen` and `audio_capture_live` measure live BS.1770 LUFS, True Peak, LRA, tonal balance,
+  and reference diffs **without closing FL Studio** (Windows WASAPI loopback with zero extra deps,
+  or a virtual/hardware loopback input such as BlackHole on macOS). `mixer_compare_masking` solos
+  two tracks sequentially to detect real per-band spectral clashes (20 Hz–16 kHz).
+- `plugin_search_presets` searches user and factory `.fst` presets; `mixer_load_effect(plugin=..., preset=...)`
+  loads named effect presets directly. `mixer_setup_sidechain` and `mixer_setup_send` wire silent
+  sidechain ducking and parallel wet return buses in one checkpointed call.
+- `project_flp_arrange`, `project_audit_flp`, and `project_diff_flp` arrange Playlist pattern clips
+  and markers in a copy-on-write `.flp` copy, check missing sample/plugin paths, and diff `.flp` versions offline.
 - `mixer_bulk` selects tracks by name pattern or index list and can recolor matching
   tracks. `mixer_organize` previews track grouping, renaming, coloring, and optional
   stem buses before applying.

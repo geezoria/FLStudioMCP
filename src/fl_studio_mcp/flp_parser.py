@@ -13,9 +13,11 @@ _MAX_BYTES = 256 * 1024 * 1024
 _MAX_RECORDS = 200_000
 
 
-def _events(data):
+def _iter_raw_events(data):
+    """Yield `(key, payload_view, raw_event_view)` preserving exact encoded event bytes."""
     pos = 0
     while pos < len(data):
+        start = pos
         key = kind = data[pos]
         pos += 1
         if key == 172:  # FL 26 escape: low 24 bits = id, high byte = storage class
@@ -40,8 +42,14 @@ def _events(data):
                 raise ValueError("Invalid event length")
         if size > len(data) - pos:
             raise ValueError(f"Truncated event {key}")
-        yield key, data[pos:pos + size]
-        pos += size
+        end = pos + size
+        yield key, data[pos:end], data[start:end]
+        pos = end
+
+
+def _events(data):
+    for key, payload, _ in _iter_raw_events(data):
+        yield key, payload
 
 
 def _string(raw, unicode):

@@ -51,6 +51,37 @@ def register(tools: ToolRegistrar) -> None:
         found = search(query, None if kind == "any" else kind)
         return {"count": len(found), "plugins": [e.as_dict() for e in found[:max(1, limit)]]}
 
+    @tools.read("Search Plugin and Mixer Presets")
+    def plugin_search_presets(
+        query: Annotated[
+            str,
+            Field(description="Case-insensitive substring or keywords matching preset name, plugin folder, or category (e.g. 'cathedral', 'drum room', 'momentary', 'mastering'; empty lists all)."),
+        ] = "",
+        plugin: Annotated[
+            str | None,
+            Field(description="Optional plugin name substring to narrow results (e.g. 'Fruity Reeverb 2', 'Gross Beat'). Ignored when `kind='mixer'`."),
+        ] = None,
+        kind: Annotated[
+            Literal["effect", "generator", "mixer", "any"],
+            Field(description="Preset tree to search: 'effect' (default, loadable via `mixer_load_effect(plugin=..., preset=...)`), 'generator', 'mixer' (mixer track presets), or 'any'."),
+        ] = "effect",
+        limit: Annotated[
+            int,
+            Field(description="Maximum number of matching presets to return (clamped to >= 1; default 50)."),
+        ] = 50,
+    ) -> dict[str, Any]:
+        """Search FL Studio's user and factory `.fst` plugin and mixer presets by name, plugin, or category.
+
+        Scans both `<user data>/FL Studio/Presets/Plugin presets` (user presets take priority)
+        and `<FL install>/Data/Patches/Plugin presets` (factory presets), plus `Mixer presets`.
+        Pass a returned preset name or `.fst` path to `mixer_load_effect` to load a named effect
+        preset directly instead of stepping with `plugin_next_preset`. Runs offline without FL Studio.
+        """
+        from ..plugin_database import search_presets
+
+        found = search_presets(query=query, plugin=plugin, kind=None if kind == "any" else kind)
+        return {"count": len(found), "presets": [e.as_dict() for e in found[:max(1, limit)]]}
+
     @tools.read("Check Plugin Slot")
     def plugin_is_valid(
         index: Annotated[int, Field(description=_IndexDesc)],

@@ -58,7 +58,7 @@ class Client:
 
 def _setup(monkeypatch, client):
     monkeypatch.setattr(mixer, "get_client", lambda: client)
-    monkeypatch.setattr(mixer.mix_session, "save", lambda name: client.calls.append(("save", name)))
+    monkeypatch.setattr(mixer.mix_session, "save", lambda name, *a, **kw: client.calls.append(("save", name)))
 
 
 @pytest.mark.parametrize("intent", tuple(fx_intents.INTENTS))
@@ -68,7 +68,7 @@ def test_stock_intent_has_a_read_only_plan(monkeypatch, intent):
     client = Client(recipe.stock.lower(), fx_intents._stock_targets(intent, recipe.stock, values))
     _setup(monkeypatch, client)
     listing = _tool("mixer_list_intents")()["intents"]
-    assert len(listing) == 15
+    assert len(listing) == 19
     assert listing[intent]["level_aware"] == (recipe.category == "dynamics")
     result = _tool("mixer_apply_intent")(4, intent)
     assert result["ok"] and result["dry_run"] and result["measured_peak_db"] is None
@@ -192,7 +192,7 @@ def test_checkpoint_failure_and_explicit_incompatible_slot_leave_fx_untouched(mo
     client = Client(fx_intents.COMP, ["Threshold", "Ratio", "Attack", "Release"])
     _setup(monkeypatch, client)
 
-    def deny(_):
+    def deny(*_, **__):
         raise OSError("checkpoint failed")
 
     monkeypatch.setattr(mixer.mix_session, "save", deny)

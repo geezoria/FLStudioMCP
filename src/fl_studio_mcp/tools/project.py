@@ -29,6 +29,110 @@ def register(tools: ToolRegistrar) -> None:
         from ..flp_parser import inspect_flp
         return inspect_flp(path)
 
+    @tools.read("Audit Saved FLP Project Assets")
+    def project_audit_flp(
+        path: Annotated[
+            str,
+            Field(description="Absolute or relative path to a saved `.flp` project file to audit offline."),
+        ],
+        search_dirs: Annotated[
+            list[str] | None,
+            Field(description="Optional list of extra sample/plugin library directories to check when resolving stored paths by filename."),
+        ] = None,
+    ) -> dict[str, Any]:
+        """Audit a saved `.flp` project offline for missing sample WAVs, missing wrapped VST paths, unrouted channels, and unused patterns.
+
+        Expands FL Studio path macros (`%FLStudioFactoryData%`, `%FLStudioUserData%`, `%Data%`)
+        and searches the project folder plus optional `search_dirs`. Useful before sharing,
+        archiving, or running `project_render`. Runs locally without FL Studio open.
+        """
+        from ..flp_writer import audit_flp
+        return audit_flp(path, search_dirs=search_dirs)
+
+    @tools.read("Diff Two Saved FLP Projects")
+    def project_diff_flp(
+        path_a: Annotated[
+            str,
+            Field(description="Baseline saved `.flp` project file path (`before`)."),
+        ],
+        path_b: Annotated[
+            str,
+            Field(description="Comparison saved `.flp` project file path (`after`)."),
+        ],
+    ) -> dict[str, Any]:
+        """Compare metadata, tempo, channels, sample/plugin paths, mixer track names, patterns, and Playlist arrangements between two saved `.flp` files.
+
+        Use to review structural differences between project revisions or to verify changes
+        produced by `project_flp_arrange`. Runs offline without opening FL Studio.
+        """
+        from ..flp_writer import diff_flp
+        return diff_flp(path_a, path_b)
+
+    @tools.write("Arrange Playlist in Saved FLP", destructive=True)
+    def project_flp_arrange(
+        source_path: Annotated[
+            str,
+            Field(description="Path to an existing saved `.flp` project file (read-only input; never overwritten in place)."),
+        ],
+        output_path: Annotated[
+            str | None,
+            Field(description="Destination `.flp` path for the patched copy (must differ from `source_path`). Omit to write `<stem>_arranged.flp` beside the source."),
+        ] = None,
+        placements: Annotated[
+            list[dict[str, Any]] | None,
+            Field(description="List of pattern clip objects: `pattern` (1-based int), `track` (1-based Playlist lane, default 1), `start_bar` (1-based float) or `position_ticks`, `length_bars` or `length_ticks`, plus optional `repeat` (1–512) and `step_bars`/`step_ticks`."),
+        ] = None,
+        markers: Annotated[
+            list[dict[str, Any]] | None,
+            Field(description="Optional list of timeline markers: `name` (str), `bar` (1-based float) or `position_ticks`, plus optional time-signature `numerator` (1–32) and `denominator` (power of 2)."),
+        ] = None,
+        track_names: Annotated[
+            dict[str, str] | None,
+            Field(description="Optional mapping of 1-based Playlist track index string (e.g. `'1'`) to replacement track label."),
+        ] = None,
+        arrangement_index: Annotated[
+            int,
+            Field(description="0-based arrangement index to patch inside the `.flp` (default 0, the primary arrangement)."),
+        ] = 0,
+        beats_per_bar: Annotated[
+            float,
+            Field(description="Quarter-note beats per bar used when converting `start_bar`/`length_bars`/`bar` into project ticks (default 4.0 for 4/4)."),
+        ] = 4.0,
+        replace_clips: Annotated[
+            bool,
+            Field(description="If True, replace existing clips in the target arrangement with `placements`; False (default) appends to existing clips."),
+        ] = False,
+        overwrite: Annotated[
+            bool,
+            Field(description="If True, allow replacing an existing `output_path` file (still refuses overwriting `source_path`). Default False."),
+        ] = False,
+        dry_run: Annotated[
+            bool,
+            Field(description="If True (default), validate and round-trip verify the patched `.flp` in memory without writing to disk; set False to publish atomically."),
+        ] = True,
+    ) -> dict[str, Any]:
+        """Place pattern clips, timeline markers, and Playlist track names offline in a copy of a saved `.flp` project (copy-on-write).
+
+        Workaround for FL Studio's live scripting API inability to place Playlist clips.
+        Preserves every untouched FL event (including plugin wrapper states and FL 26 extended
+        events) byte-for-byte, clones existing pattern clip metadata when available, and
+        re-parses the rebuilt binary before saving atomically. Always preview with `dry_run=True`
+        first, then open the generated `.flp` in FL Studio.
+        """
+        from ..flp_writer import arrange_flp
+        return arrange_flp(
+            source_path,
+            output_path,
+            placements=placements,
+            markers=markers,
+            track_names=track_names,
+            arrangement_index=arrangement_index,
+            beats_per_bar=beats_per_bar,
+            replace_clips=replace_clips,
+            overwrite=overwrite,
+            dry_run=dry_run,
+        )
+
     @tools.read("Read Project Snapshot")
     def project_snapshot() -> dict[str, Any]:
         """Read project metadata, transport state, patterns, channel routing, and active mixer tracks in one call.

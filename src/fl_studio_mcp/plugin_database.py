@@ -84,3 +84,143 @@ def resolve(name: str, kind: str = "effect", root: Path | None = None) -> Plugin
                          "FL's Plugin Manager adds third-party plugins after a scan.")
     names = ", ".join(e.name for e in candidates[:12])
     raise ValueError(f"{name!r} matches {len(candidates)} {kind}s: {names}. Use the exact name.")
+
+
+# ---------------------------------------------------------------------------
+# Factory and user `.fst` plugin & mixer presets
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class PresetEntry:
+    name: str
+    plugin: str   # plugin folder name (e.g. "Fruity Reeverb 2") or "" for mixer track presets
+    kind: str     # "effect" | "generator" | "mixer"
+    source: str   # "user" | "factory"
+    category: str # subfolder inside the plugin/mixer preset directory, "" if top-level
+    path: Path
+
+    def as_dict(self) -> dict[str, str]:
+        return {
+            "name": self.name,
+            "plugin": self.plugin,
+            "kind": self.kind,
+            "source": self.source,
+            "category": self.category,
+            "path": str(self.path),
+        }
+
+
+def list_presets(
+    kind: str | None = "effect",
+    plugin: str | None = None,
+    *,
+    preset_roots: list[tuple[str, Path]] | None = None,
+    mixer_roots: list[tuple[str, Path]] | None = None,
+) -> list[PresetEntry]:
+    """Enumerate user and factory `.fst` presets, deduplicating in favor of user presets."""
+    if kind is not None and kind not in {"effect", "generator", "mixer"}:
+        raise ValueError("kind must be 'effect', 'generator', 'mixer', or None")
+    plugin_needle = (plugin or "").strip().casefold()
+    entries: dict[tuple[str, str, str], PresetEntry] = {}
+
+    if kind in (None, "effect", "generator"):
+        roots = paths.plugin_preset_dirs() if preset_roots is None else preset_roots
+        folders = [(f, k) for f, k in KINDS.items() if kind is None or k == kind]
+        for source, root in roots:
+            for folder, entry_kind in folders:
+                base = root / folder
+                if not base.is_dir():
+                    continue
+                for fst in sorted(base.rglob("*.fst")):
+                    rel = fst.relative_to(base).parts
+                    plug_name = _display_name(rel[0]) if len(rel) > 1 else ""
+                    if plugin_needle and plugin_needle not in plug_name.casefold():
+                        continue
+                    category = "/".join(rel[1:-1]) if len(rel) > 2 else ""
+                    entry = PresetEntry(
+                        name=fst.stem,
+                        plugin=plug_name,
+                        kind=entry_kind,
+                        source=source,
+                        category=category,
+                        path=fst,
+                    )
+                    key = (entry_kind, plug_name.casefold(), f"{category}/{fst.stem}".casefold())
+                    entries.setdefault(key, entry)
+
+    if kind in (None, "mixer") and not plugin_needle:
+        m_roots = paths.mixer_preset_dirs() if mixer_roots is None else mixer_roots
+        for source, base in m_roots:
+            if not base.is_dir():
+                continue
+            for fst in sorted(base.rglob("*.fst")):
+                rel = fst.relative_to(base).parts
+                category = "/".join(rel[:-1]) if len(rel) > 1 else ""
+                entry = PresetEntry(
+                    name=fst.stem,
+                    plugin="",
+                    kind="mixer",
+                    source=source,
+                    category=category,
+                    path=fst,
+                )
+                key = ("mixer", "", f"{category}/{fst.stem}".casefold())
+                entries.setdefault(key, entry)
+
+    return sorted(entries.values(), key=lambda e: (e.kind, e.plugin.casefold(), e.name.casefold()))
+
+
+def search_presets(
+    query: str = "",
+    plugin: str | None = None,
+    kind: str | None = "effect",
+    *,
+    preset_roots: list[tuple[str, Path]] | None = None,
+    mixer_roots: list[tuple[str, Path]] | None = None,
+) -> list[PresetEntry]:
+    """Search user and factory `.fst` presets where every word in `query` matches name, plugin, or category."""
+    words = query.casefold().split()
+    found: list[PresetEntry] = []
+    for entry in list_presets(kind=kind, plugin=plugin, preset_roots=preset_roots, mixer_roots=mixer_roots):
+        haystack = f"{entry.name} {entry.plugin} {entry.category}".casefold()
+        if all(w in haystack for w in words):
+            found.append(entry)
+    return found
+
+
+def resolve_preset(
+    preset: str,
+    plugin: str | None = None,
+    kind: str = "effect",
+    *,
+    preset_roots: list[tuple[str, Path]] | None = None,
+    mixer_roots: list[tuple[str, Path]] | None = None,
+) -> PresetEntry:
+    """Resolve one `.fst` preset by file path, exact name, or unique partial match."""
+    if preset.lower().endswith(".fst"):
+        path = Path(preset).expanduser().resolve()
+        if not path.is_file():
+            raise ValueError(f"preset not found: {path}")
+        return PresetEntry(path.stem, plugin or "", kind, "file", "", path)
+    candidates = search_presets(preset, plugin=plugin, kind=kind,
+                                preset_roots=preset_roots, mixer_roots=mixer_roots)
+    target = preset.strip().casefold()
+    exact = [e for e in candidates if e.name.casefold() == target]
+    if len(exact) == 1:
+        return exact[0]
+    if len(exact) > 1 and plugin:
+        plug_exact = [e for e in exact if e.plugin.casefold() == plugin.strip().casefold()]
+        if len(plug_exact) == 1:
+            return plug_exact[0]
+    if len(candidates) == 1:
+        return candidates[0]
+    if not candidates:
+        scope = f" for {plugin!r}" if plugin else ""
+        raise ValueError(
+            f"no {kind} preset matching {preset!r}{scope}. Use plugin_search_presets to browse installed presets."
+        )
+    sample = ", ".join(f"{e.plugin}: {e.name}" if e.plugin else e.name for e in (exact or candidates)[:12])
+    raise ValueError(
+        f"{preset!r} matches {len(exact or candidates)} {kind} presets: {sample}. "
+        "Pass an exact preset name and plugin filter (or full .fst path)."
+    )

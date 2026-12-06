@@ -194,6 +194,91 @@ def register(tools: ToolRegistrar) -> None:
         from ..loudness import compare
         return compare(mix_path, reference_path)
 
+    @tools.read("List Live Audio Capture Devices")
+    def audio_list_loopback_devices() -> dict[str, Any]:
+        """List available live output loopback and audio input devices for `audio_capture_live` and `mixer_listen`.
+
+        On Windows, enumerates active WASAPI render endpoints usable for shared-mode loopback
+        capture without extra packages (works with FL Studio ASIO and Primary Sound Driver).
+        Also lists PortAudio input devices (e.g. BlackHole 2ch on macOS or hardware loopback
+        channels) when `sounddevice` is installed. Read-only and works with FL Studio open or closed.
+        """
+        from ..live_audio import list_capture_devices
+        return list_capture_devices()
+
+    @tools.write("Capture Live Audio Output")
+    def audio_capture_live(
+        seconds: Annotated[
+            float,
+            Field(description="Capture duration in seconds (0.5 to 60.0, default 4.0). Use at least 3.0 s for BS.1770 short-term loudness and LRA."),
+        ] = 4.0,
+        output_path: Annotated[
+            str | None,
+            Field(description="Optional destination `.wav` file path to keep the recorded 32-bit float audio; omit/None to analyze a temporary capture and delete it afterward."),
+        ] = None,
+        backend: Annotated[
+            Literal["auto", "wasapi", "input"],
+            Field(description="Capture backend: 'auto' (Windows WASAPI loopback by default, input device elsewhere), 'wasapi' (Windows desktop render loopback), or 'input' (PortAudio virtual/hardware loopback device)."),
+        ] = "auto",
+        device: Annotated[
+            str | None,
+            Field(description="Optional case-insensitive device name substring (discover via `audio_list_loopback_devices`). Omit to use the default render output or first virtual loopback input."),
+        ] = None,
+        analyze: Annotated[
+            bool,
+            Field(description="If True (default), run ITU-R BS.1770 loudness, true peak, 6-band tonal balance, and stereo correlation analysis on the captured audio (requires `[audio]` extra)."),
+        ] = True,
+        target_lufs: Annotated[
+            float,
+            Field(description="Target integrated loudness in LUFS used when `analyze=True` (default -14.0 LUFS for streaming)."),
+        ] = -14.0,
+        reference_path: Annotated[
+            str | None,
+            Field(description="Optional path to a reference audio file (WAV/FLAC/OGG/MP3) to compare level-matched tonal balance, loudness, and stereo width against the live capture."),
+        ] = None,
+    ) -> dict[str, Any]:
+        """Capture live desktop or FL Studio audio output to a WAV file without closing FL Studio, with optional BS.1770 loudness and reference analysis.
+
+        Use when FL Studio is already playing or when capturing external audio; use `mixer_listen`
+        to automatically audition a specific Playlist bar range in FL Studio while capturing, or
+        `project_render` for offline bit-exact bounces while FL Studio is closed. Exclusive
+        third-party ASIO drivers bypass Windows WASAPI loopback—use FL Studio ASIO or select a
+        virtual/hardware loopback device via `backend='input'`.
+        """
+        from pathlib import Path
+        from ..live_audio import capture_live
+
+        if seconds < 0.5 or seconds > 60.0:
+            raise ValueError("seconds must be between 0.5 and 60.0")
+        if reference_path is not None and not os.path.exists(reference_path):
+            return {"ok": False, "error": f"reference_path not found: {reference_path}"}
+        need_analysis = analyze or reference_path is not None
+        dep_err = _check_loudness_deps() if need_analysis else None
+        if need_analysis and dep_err and output_path is None:
+            return {"ok": False, "error": dep_err}
+
+        cap = capture_live(seconds, output_path=output_path, backend=backend, device=device)
+        wav_path = Path(cap["path"])
+        out: dict[str, Any] = {"ok": True, "capture": cap}
+        try:
+            if analyze:
+                if dep_err:
+                    out["analysis_error"] = dep_err
+                else:
+                    from ..loudness import report
+                    out["loudness"] = report(str(wav_path), target_lufs)
+            if reference_path is not None:
+                if dep_err:
+                    out["reference_error"] = dep_err
+                else:
+                    from ..loudness import compare
+                    out["reference_comparison"] = compare(str(wav_path), reference_path)
+        finally:
+            if cap.get("temporary"):
+                wav_path.unlink(missing_ok=True)
+                cap["path"] = None
+        return out
+
     @tools.read("Analyze Audio File")
     def audio_analyze(
         path: Annotated[

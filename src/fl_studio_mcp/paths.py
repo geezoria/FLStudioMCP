@@ -86,3 +86,25 @@ def fl_install_dir() -> Path | None:
     """FL Studio's install folder (the one with Data/ and Shared/), if the registry knows it."""
     install = _registry_path("Install path")
     return Path(install) if install else None
+
+
+def plugin_preset_dirs() -> list[tuple[str, Path]]:
+    """User and factory `.fst` plugin preset roots (`(source, path)`), user first."""
+    roots: list[tuple[str, Path]] = [
+        ("user", user_data_dir() / "FL Studio" / "Presets" / "Plugin presets"),
+    ]
+    install = fl_install_dir()
+    if install is not None:
+        roots.append(("factory", install / "Data" / "Patches" / "Plugin presets"))
+    return roots
+
+
+def mixer_preset_dirs() -> list[tuple[str, Path]]:
+    """User and factory `.fst` mixer track preset roots (`(source, path)`), user first."""
+    roots: list[tuple[str, Path]] = [
+        ("user", user_data_dir() / "FL Studio" / "Presets" / "Mixer presets"),
+    ]
+    install = fl_install_dir()
+    if install is not None:
+        roots.append(("factory", install / "Data" / "Patches" / "Mixer presets"))
+    return roots

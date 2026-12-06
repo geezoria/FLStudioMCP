@@ -26,7 +26,11 @@ def test_build_app_does_not_import_audio_deps():
         os.environ.pop('FLMCP_TOOLSETS', None)
         os.environ.pop('FLMCP_DISABLE_TOOLS', None)
         import fl_studio_mcp.loudness
+        import fl_studio_mcp.live_audio
         import fl_studio_mcp.flp_parser
+        import fl_studio_mcp.flp_writer
+        import fl_studio_mcp.action_journal
+        import fl_studio_mcp.mix_macros
         import fl_studio_mcp.midi_wake
         app = build_app()
         heavy = [m for m in ('numpy', 'librosa', 'sounddevice', 'soundfile', 'scipy')

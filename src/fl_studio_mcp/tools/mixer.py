@@ -14,7 +14,7 @@ from typing import Annotated, Any, Literal, Optional
 
 from pydantic import Field
 
-from .. import fx_chains, fx_intents, mix_doctor, mix_session
+from .. import fx_chains, fx_intents, mix_doctor, mix_macros, mix_session
 from ..bridge_client import get_client
 from ._meta import ToolRegistrar
 
@@ -839,7 +839,16 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
         if dry_run or not plan:
             return response
         checkpoint = mix_session.automatic_name("pre-organize")
-        mix_session.save(checkpoint, channel_indices=[op["channel"] for op in assignments])
+        affected_tracks = sorted({
+            v for op in plan for k in ("track", "src_track", "dst_track")
+            if isinstance((v := op["params"].get(k)), int)
+        })
+        mix_session.save(
+            checkpoint,
+            include_plugin_params=False,
+            channel_indices=[op["channel"] for op in assignments],
+            track_indices=affected_tracks or None,
+        )
         response["checkpoint"] = checkpoint
         if _organize_plan(read_channels(), read_layout(), *options) != planned:
             return {**response, "ok": False, "error": "The project layout changed after planning. Preview again."}
@@ -998,31 +1007,47 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
             str,
             Field(description="Effect name from FL's Plugin database (discover via `plugin_search`, e.g. 'Fruity Reeverb 2', 'Fruity Limiter', or a scanned VST) or absolute path to an `.fst` preset."),
         ],
+        preset: Annotated[
+            str | None,
+            Field(description="Optional user or factory `.fst` preset name (discover via `plugin_search_presets`, e.g. 'Cathedral' for `Fruity Reeverb 2`) or full `.fst` path to load instead of the blank init plugin."),
+        ] = None,
     ) -> dict[str, Any]:
-        """Load an effect plugin or `.fst` preset into the next free 0-based FX slot of a Mixer track.
+        """Load an effect plugin or named `.fst` preset into the next free 0-based FX slot of a Mixer track.
 
-        Use `plugin_search(kind='effect')` first if unsure of the exact plugin name, or
-        `mixer_apply_chain` to load a curated multi-effect stock chain with checkpoints.
+        Use `plugin_search(kind='effect')` for blank plugin init presets, `plugin_search_presets`
+        to discover user and factory effect presets (loaded directly when `preset` is provided),
+        or `mixer_apply_chain` for a curated multi-effect stock chain with checkpoints.
         Returns the 0-based slot index it landed in so you can tune it via
         `plugin_set_param_value(..., location='mixer')`; fails if all allocated FX slots on
         the track are full or the preset cannot be resolved. (FL's API cannot load Channel
         Rack instruments.)
         """
         from .. import paths
-        from ..plugin_database import resolve
+        from ..plugin_database import resolve, resolve_preset
 
-        entry = resolve(plugin, "effect")
+        if preset:
+            preset_entry = resolve_preset(preset, plugin=plugin or None, kind="effect")
+            entry_path = preset_entry.path
+            entry_name = preset_entry.plugin or plugin or preset_entry.name
+            preset_meta = preset_entry.as_dict()
+        else:
+            entry = resolve(plugin, "effect")
+            entry_path = entry.path
+            entry_name = entry.name
+            preset_meta = None
         install = paths.fl_install_dir()
         client = get_client()
         fl_dir = str(install) if install else None
-        result = client.call("mixer.loadEffect", track=track, preset=str(entry.path), fl_dir=fl_dir)
+        result = client.call("mixer.loadEffect", track=track, preset=str(entry_path), fl_dir=fl_dir)
         if result.get("other_drive"):
-            staged = _stage_preset(entry.path, str(result.get("data_system") or ""))
+            staged = _stage_preset(entry_path, str(result.get("data_system") or ""))
             if staged is not None:
                 result = client.call("mixer.loadEffect", track=track, preset=str(staged), fl_dir=fl_dir)
         result.pop("other_drive", None)
         result.pop("data_system", None)
-        result["plugin"] = entry.name
+        result["plugin"] = entry_name
+        if preset_meta is not None:
+            result["preset"] = preset_meta
         return result
 
     @tools.read("Read Mixer Peak Meters")
@@ -1267,15 +1292,47 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
             str,
             Field(description="Optional free-text description of this mix state for later comparison in `mix_checkpoint_list`."),
         ] = "",
+        tracks: Annotated[
+            list[int] | None,
+            Field(description="Optional list of 0-based Mixer track indices to capture for a fast scoped checkpoint (e.g. `[0, 1, 2]`). Omit/None to snapshot the entire Mixer."),
+        ] = None,
     ) -> dict[str, Any]:
-        """Capture a named server-side snapshot of all Mixer controls, routing, EQ, FX slots, and optional FX parameters.
+        """Capture a named server-side snapshot of Mixer controls, routing, EQ, FX slots, and optional FX parameters.
 
         Part of the `mixer` group's checkpoint workflow: call before major EQ, gain-staging,
         or FX-chain edits so you can inspect changes with `mix_checkpoint_diff` and roll
-        back with verified readback via `mix_checkpoint_restore` (safer than repeated
-        `project_undo` calls across many mixer tweaks). Fails if `name` is invalid or already exists.
+        back with verified readback via `mix_checkpoint_restore`. Pass `tracks=[...]` for fast
+        single-track or bus-only snapshots on large projects instead of reading every insert.
+        Fails if `name` is invalid or already exists.
         """
-        return mix_session.save(name, include_plugin_params, notes)
+        return mix_session.save(name, include_plugin_params, notes, track_indices=tracks)
+
+    @tools.write("Delete or Prune Mix Checkpoints", destructive=True)
+    def mix_checkpoint_delete(
+        name: Annotated[
+            str | None,
+            Field(description="Exact saved checkpoint name to delete (discover via `mix_checkpoint_list`). Leave None when pruning with `prune_prefix`."),
+        ] = None,
+        prune_prefix: Annotated[
+            str | None,
+            Field(description="Optional filename prefix to prune (e.g. 'pre-' to trim automatic rollback points while keeping `keep_latest` newest matches)."),
+        ] = None,
+        keep_latest: Annotated[
+            int,
+            Field(description="Number of newest matching checkpoints to keep when `prune_prefix` is used (default 20, >= 0)."),
+        ] = 20,
+    ) -> dict[str, Any]:
+        """Delete a single saved server-side mix checkpoint by `name`, or prune older automatic checkpoints matching `prune_prefix`.
+
+        Pass exactly one of `name` (remove one checkpoint) or `prune_prefix` (retain the newest
+        `keep_latest` snapshots starting with that prefix, e.g. 'pre-'). Only removes local JSON
+        checkpoint files managed by fLMCP; never touches FL Studio or `.flp` files.
+        """
+        if bool(name) == (prune_prefix is not None):
+            raise ValueError("Provide either name or prune_prefix (not both)")
+        if name:
+            return mix_session.delete(name)
+        return mix_session.prune(keep=keep_latest, prefix=prune_prefix or "")
 
     @tools.read("List Mix Checkpoints")
     def mix_checkpoint_list() -> dict[str, Any]:
@@ -1374,7 +1431,8 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
         if dry_run or not plan:
             return result
         name = mix_session.automatic_name("pre-gain-stage")
-        mix_session.save(name)
+        staged_tracks = sorted({0, *(row["track"] for row in plan)})
+        mix_session.save(name, include_plugin_params=False, track_indices=staged_tracks)
         result["checkpoint"] = name
 
         def apply(row):
@@ -1469,7 +1527,7 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
         if dry_run:
             return {**response, "ok": True}
         checkpoint = mix_session.automatic_name("pre-intent")
-        mix_session.save(checkpoint)
+        mix_session.save(checkpoint, include_plugin_params=(plan["target"] != "track_eq"), track_indices=[track])
         try:
             client.call("project.saveUndo", name=f"fLMCP {intent}")
             result = fx_intents.apply(client, track, intent, plan, values, mixer_load_effect, mixer_set_slot)
@@ -1515,7 +1573,7 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
         client = get_client()
         client.call("mixer.fxSlots", track=track)
         name = mix_session.automatic_name("pre-chain")
-        mix_session.save(name)
+        mix_session.save(name, track_indices=[track])
         results = []
         for step in plan:
             try:
@@ -1523,3 +1581,416 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
             except Exception as exc:
                 results.append({"plugin": step["plugin"], "ok": False, "error": str(exc)})
         return {"ok": all(s["ok"] for s in results), "checkpoint": name, "steps": results}
+
+    @tools.read("Listen and Measure Live Mix")
+    def mixer_listen(
+        seconds: Annotated[
+            float,
+            Field(description="Duration in seconds to audition and capture live output audio (0.5 to 60.0, default 4.0). Use >= 3.0 s for LRA and short-term LUFS."),
+        ] = 4.0,
+        start_bar: Annotated[
+            float | None,
+            Field(description="Optional 1-based inclusive Playlist start bar to audition (temporarily switches to Song mode and restores transport afterward)."),
+        ] = None,
+        end_bar: Annotated[
+            float | None,
+            Field(description="Optional 1-based exclusive Playlist end bar to loop during capture (must exceed `start_bar`)."),
+        ] = None,
+        target_lufs: Annotated[
+            float,
+            Field(description="Target integrated loudness in LUFS for flagging gain headroom or over-compression (default -14.0 LUFS)."),
+        ] = -14.0,
+        reference_path: Annotated[
+            str | None,
+            Field(description="Optional path to a reference audio file (WAV/FLAC/OGG/MP3) for level-matched 6-band tonal and stereo comparison."),
+        ] = None,
+        output_path: Annotated[
+            str | None,
+            Field(description="Optional `.wav` destination path to retain the recorded audio; omit to delete the temporary capture after analysis."),
+        ] = None,
+        backend: Annotated[
+            Literal["auto", "wasapi", "input"],
+            Field(description="Audio capture backend: 'auto' (Windows WASAPI loopback by default, input elsewhere), 'wasapi', or 'input' (e.g. BlackHole on macOS)."),
+        ] = "auto",
+        device: Annotated[
+            str | None,
+            Field(description="Optional case-insensitive output/input device name substring (see `audio_list_loopback_devices`)."),
+        ] = None,
+    ) -> dict[str, Any]:
+        """Audition the live FL Studio mix without closing FL Studio and return full BS.1770 loudness, true peak, tonal balance, and stereo metrics.
+
+        Solves the offline-render limitation during active mixing: starts FL playback on the
+        requested `start_bar`–`end_bar` section, captures desktop/loopback audio (WASAPI loopback
+        on Windows with FL Studio ASIO, or a virtual loopback input on macOS), restores the
+        transport, and analyzes the recording with optional `reference_path` comparison.
+        Use `mixer_peak_watch` when you only need per-track linear peak meters.
+        """
+        import importlib.util
+        from ..live_audio import capture_live
+
+        missing = [pkg for pkg in ("numpy", "scipy", "soundfile") if importlib.util.find_spec(pkg) is None]
+        if missing:
+            return {"ok": False, "error": f"missing optional audio dependencies ({', '.join(missing)}). Install with: pip install \"flmcp-studio[audio]\""}
+        if reference_path is not None and not Path(reference_path).is_file():
+            return {"ok": False, "error": f"reference_path not found: {reference_path}"}
+        if not math.isfinite(seconds) or not 0.5 <= seconds <= 60.0:
+            raise ValueError("seconds must be finite and between 0.5 and 60.0")
+
+        client = get_client()
+        started = False
+        with _section(start_bar, end_bar) as (section, was_playing):
+            if not was_playing and not client.call("transport.status").get("is_playing"):
+                client.call("transport.start")
+                started = True
+                time.sleep(0.08)
+            try:
+                cap = capture_live(seconds, output_path=output_path, backend=backend, device=device)
+            finally:
+                if started:
+                    client.call("transport.stop")
+
+        wav = Path(cap["path"])
+        out: dict[str, Any] = {"ok": True, "section": section, "started_playback": started, "capture": cap}
+        try:
+            from ..loudness import compare, report
+            out["loudness"] = report(str(wav), target_lufs)
+            if reference_path is not None:
+                out["reference_comparison"] = compare(str(wav), reference_path)
+        finally:
+            if cap.get("temporary"):
+                wav.unlink(missing_ok=True)
+                cap["path"] = None
+        return out
+
+    @tools.read("Compare Spectral Masking Between Two Tracks")
+    def mixer_compare_masking(
+        track_a: Annotated[
+            int,
+            Field(description="First 1-based Mixer insert track index (e.g. Kick)."),
+        ],
+        track_b: Annotated[
+            int,
+            Field(description="Second 1-based Mixer insert track index (e.g. Bass or Vocal; must differ from `track_a`)."),
+        ],
+        seconds: Annotated[
+            float,
+            Field(description="Capture duration in seconds per soloed track (0.5 to 30.0, default 3.0)."),
+        ] = 3.0,
+        start_bar: Annotated[
+            float | None,
+            Field(description="Optional 1-based inclusive Playlist start bar to audition for both tracks so the exact same musical phrase is compared."),
+        ] = None,
+        end_bar: Annotated[
+            float | None,
+            Field(description="Optional 1-based exclusive Playlist end bar to loop during both passes."),
+        ] = None,
+        backend: Annotated[
+            Literal["auto", "wasapi", "input"],
+            Field(description="Live capture backend: 'auto' (Windows WASAPI loopback by default), 'wasapi', or 'input'."),
+        ] = "auto",
+        device: Annotated[
+            str | None,
+            Field(description="Optional case-insensitive loopback/input device name substring (see `audio_list_loopback_devices`)."),
+        ] = None,
+    ) -> dict[str, Any]:
+        """Solo two Mixer tracks one after another, capture their live audio, and detect real per-band spectral masking clashes (20 Hz–16 kHz).
+
+        Unlike `mixer_diagnose` (which inspects built-in 3-band EQ knobs), this tool measures
+        actual audio spectra via live loopback capture (no closing FL Studio) across 8 frequency
+        bands and reports actionable EQ carving or sidechain ducking suggestions. Automatically
+        restores original solo/mute states and transport position afterward.
+        """
+        import importlib.util
+        from ..live_audio import analyze_masking, capture_live
+
+        if track_a == track_b or track_a <= 0 or track_b <= 0:
+            raise ValueError("track_a and track_b must be distinct insert track indices (>= 1)")
+        if not math.isfinite(seconds) or not 0.5 <= seconds <= 30.0:
+            raise ValueError("seconds must be finite and between 0.5 and 30.0")
+        missing = [pkg for pkg in ("numpy", "scipy", "soundfile") if importlib.util.find_spec(pkg) is None]
+        if missing:
+            return {"ok": False, "error": f"missing optional audio dependencies ({', '.join(missing)}). Install with: pip install \"flmcp-studio[audio]\""}
+
+        client = get_client()
+        layout = client.call("mixer.allTracks", include_empty=True).get("tracks") or []
+        by_idx = {t["index"]: t for t in layout}
+        if track_a not in by_idx or track_b not in by_idx:
+            raise ValueError("track_a or track_b is out of range for this project's Mixer")
+        label_a = by_idx[track_a].get("name") or f"Insert {track_a}"
+        label_b = by_idx[track_b].get("name") or f"Insert {track_b}"
+        orig_states = {t["index"]: (bool(t.get("is_muted")), bool(t.get("is_solo"))) for t in layout}
+
+        last_soloed: int | None = None
+
+        def _capture_solo(track_idx: int) -> dict[str, Any]:
+            nonlocal last_soloed
+            client.call("mixer.solo", track=track_idx, solo=True)
+            last_soloed = track_idx
+            started = False
+            with _section(start_bar, end_bar) as (_, was_playing):
+                if not was_playing and not client.call("transport.status").get("is_playing"):
+                    client.call("transport.start")
+                    started = True
+                    time.sleep(0.08)
+                try:
+                    return capture_live(seconds, backend=backend, device=device)
+                finally:
+                    if started:
+                        client.call("transport.stop")
+
+        cap_a: dict[str, Any] | None = None
+        cap_b: dict[str, Any] | None = None
+        try:
+            cap_a = _capture_solo(track_a)
+            cap_b = _capture_solo(track_b)
+            report = analyze_masking(cap_a["path"], cap_b["path"], label_a=label_a, label_b=label_b)
+            report["track_a"] = track_a
+            report["track_b"] = track_b
+            report["seconds_per_track"] = seconds
+            report["silent_a"] = bool(cap_a.get("silent_capture"))
+            report["silent_b"] = bool(cap_b.get("silent_capture"))
+            return report
+        finally:
+            # Clear the active solo (even if capture failed on track_a) and restore mute/solo flags.
+            if last_soloed is not None:
+                try:
+                    client.call("mixer.solo", track=last_soloed, solo=False)
+                    restore_edits = []
+                    for idx, (muted, soloed) in orig_states.items():
+                        if soloed:
+                            restore_edits.append(("mixer.solo", {"track": idx, "solo": True}))
+                        restore_edits.append(("mixer.mute", {"track": idx, "muted": muted}))
+                    for offset in range(0, len(restore_edits), 16):
+                        client.call_batch(restore_edits[offset : offset + 16])
+                except Exception:
+                    pass
+            for cap in (cap_a, cap_b):
+                if cap and cap.get("path"):
+                    Path(cap["path"]).unlink(missing_ok=True)
+
+    @tools.write("Setup Sidechain Compression", destructive=True)
+    def mixer_setup_sidechain(
+        source_track: Annotated[
+            int,
+            Field(description="1-based trigger Mixer insert track index (e.g. Kick; cannot be Master 0)."),
+        ],
+        target_track: Annotated[
+            int,
+            Field(description="0-based destination Mixer track index to duck (e.g. Bass or Pad insert; must differ from `source_track`)."),
+        ],
+        style: Annotated[
+            Literal["gentle", "duck", "pump"],
+            Field(description="Sidechain response preset: 'gentle' (transparent 2.5:1), 'duck' (tight 4.5:1 default), or 'pump' (heavy 8:1 EDM pumping)."),
+        ] = "duck",
+        amount: Annotated[
+            float,
+            Field(description="Intensity multiplier clamped to 0.25–2.0 scaling threshold margin and ratio (default 1.0)."),
+        ] = 1.0,
+        slot: Annotated[
+            int | None,
+            Field(description="Optional 0-based FX slot on `target_track` containing an existing compressor/limiter; omit to reuse Fruity Limiter or auto-load one."),
+        ] = None,
+        auto_load: Annotated[
+            bool,
+            Field(description="If True (default), load `Fruity Limiter` into the first free slot on `target_track` when none is present."),
+        ] = True,
+        measure_seconds: Annotated[
+            float,
+            Field(description="Optional playback duration (1–60 s) to measure `source_track` peak and derive the compressor threshold automatically; 0 uses preset threshold."),
+        ] = 0.0,
+        start_bar: Annotated[
+            float | None,
+            Field(description="Optional 1-based inclusive Playlist start bar when metering `source_track`."),
+        ] = None,
+        end_bar: Annotated[
+            float | None,
+            Field(description="Optional 1-based exclusive Playlist end bar when metering `source_track`."),
+        ] = None,
+        dry_run: Annotated[
+            bool,
+            Field(description="If True (default), return the planned silent send route and compressor settings without modifying FL Studio; set False to save a scoped checkpoint and apply."),
+        ] = True,
+    ) -> dict[str, Any]:
+        """Route a silent (0%) sidechain send from `source_track` to `target_track` and configure sidechain compression with a scoped rollback checkpoint.
+
+        Replaces a multi-step manual workflow (`mixer_route` + `mixer_set_send_level(0.0)` +
+        loading `Fruity Limiter` + tuning threshold/ratio/attack/release). Preview with
+        `dry_run=True` first. Reports `sidechain_input_bound` honestly if the plugin requires a
+        one-click sidechain selector assignment inside FL Studio's UI.
+        """
+        if not math.isfinite(measure_seconds) or measure_seconds < 0 or measure_seconds > 60:
+            raise ValueError("measure_seconds must be finite and between 0 and 60")
+        client = get_client()
+        source_peak_db: float | None = None
+        if measure_seconds > 0 or start_bar is not None or end_bar is not None:
+            with _section(start_bar, end_bar):
+                held, _, _, _ = _watch_peaks(measure_seconds or 4.0, True)
+            peak = held.get(source_track, 0.0)
+            source_peak_db = mix_doctor.to_db(peak) if peak > 0 else None
+        plan = mix_macros.plan_sidechain(
+            client, source_track, target_track,
+            style=style, amount=amount, slot=slot, auto_load=auto_load,
+            source_peak_db=source_peak_db,
+        )
+        if not plan.get("ok") or dry_run:
+            return {**plan, "dry_run": dry_run, "source_peak_db": source_peak_db}
+        checkpoint = mix_session.automatic_name("pre-sidechain")
+        mix_session.save(checkpoint, track_indices=[source_track, target_track])
+        client.call("project.saveUndo", name=f"fLMCP sidechain {source_track}->{target_track}")
+        applied = mix_macros.apply_sidechain(client, plan, mixer_load_effect, mixer_set_slot)
+        return {**applied, "dry_run": False, "checkpoint": checkpoint, "source_peak_db": source_peak_db, "plan": plan}
+
+    @tools.write("Setup Parallel FX Send Return", destructive=True)
+    def mixer_setup_send(
+        source_tracks: Annotated[
+            list[int],
+            Field(description="List of 1-based Mixer insert track indices to feed into the parallel FX return track."),
+        ],
+        return_track: Annotated[
+            int | None,
+            Field(description="Optional 1-based destination Mixer insert index for the return bus; omit/None to auto-pick the first unused uncustomized insert."),
+        ] = None,
+        effect: Annotated[
+            str,
+            Field(description="Built-in return recipe ('reverb_return' default, 'delay_return') or any effect name from FL's Plugin database."),
+        ] = "reverb_return",
+        preset: Annotated[
+            str | None,
+            Field(description="Optional user or factory `.fst` preset name (see `plugin_search_presets`) to load on the return track instead of the default recipe."),
+        ] = None,
+        send_level: Annotated[
+            float,
+            Field(description="Normalized send level from each source track to the return track (0.0..1.0, default 0.25)."),
+        ] = 0.25,
+        name: Annotated[
+            str | None,
+            Field(description="Optional label for the return track (defaults to 'Reverb Send', 'Delay Send', or '<effect> Send')."),
+        ] = None,
+        color: Annotated[
+            str | None,
+            Field(description="Optional named color (e.g. 'cyan', 'teal') or '#RRGGBB' hex for the return track."),
+        ] = None,
+        dry_run: Annotated[
+            bool,
+            Field(description="If True (default), preview the allocated return track, sends, and effect without modifying FL; set False to save a scoped checkpoint and apply."),
+        ] = True,
+    ) -> dict[str, Any]:
+        """Create and wire a parallel FX send/return bus (e.g. shared 100%-wet reverb or synced delay) for one or more Mixer inserts in a single step.
+
+        Allocates an unused insert when `return_track` is omitted, names and colors it, connects
+        every track in `source_tracks` at `send_level`, loads the 100%-wet effect (or named `.fst`
+        preset), and saves a scoped rollback checkpoint when `dry_run=False`.
+        """
+        client = get_client()
+        plan = mix_macros.plan_send(
+            client, source_tracks,
+            return_track=return_track, effect=effect, preset=preset,
+            send_level=send_level, name=name, color=color,
+        )
+        if not plan.get("ok") or dry_run:
+            return {**plan, "dry_run": dry_run}
+        checkpoint = mix_session.automatic_name("pre-send")
+        mix_session.save(checkpoint, track_indices=[*plan["source_tracks"], plan["return_track"]])
+        client.call("project.saveUndo", name=f"fLMCP send {plan['return_name']}")
+        applied = mix_macros.apply_send(client, plan, mixer_load_effect, mixer_set_slot)
+        return {**applied, "dry_run": False, "checkpoint": checkpoint, "plan": plan}
+
+    @tools.write("Auto-Fix Mix Doctor Findings", destructive=True)
+    def mixer_auto_fix(
+        listen_seconds: Annotated[
+            float,
+            Field(description="Optional seconds of playback (0 = instant snapshot, 1..120 = held peaks) used by `mixer_diagnose` before selecting fixes."),
+        ] = 0.0,
+        start_bar: Annotated[
+            float | None,
+            Field(description="Optional 1-based inclusive Playlist start bar to audition when `listen_seconds > 0`."),
+        ] = None,
+        end_bar: Annotated[
+            float | None,
+            Field(description="Optional 1-based exclusive Playlist end bar to loop when `listen_seconds > 0`."),
+        ] = None,
+        severities: Annotated[
+            list[Literal["high", "medium", "low"]] | None,
+            Field(description="Finding severities eligible for automatic fixing (default None -> `['high', 'medium']`; pass `['high', 'medium', 'low']` to include gentle cleanup suggestions)."),
+        ] = None,
+        allow_organize: Annotated[
+            bool,
+            Field(description="If True, also allow `mixer_organize` restructuring fixes (default False to limit changes to safe level/routing/bypass/EQ fixes)."),
+        ] = False,
+        max_fixes: Annotated[
+            int,
+            Field(description="Maximum number of findings to apply in one pass (default 12, >= 1)."),
+        ] = 12,
+        dry_run: Annotated[
+            bool,
+            Field(description="If True (default), preview planned fixes and skipped findings without modifying FL; set False to save a checkpoint and execute."),
+        ] = True,
+    ) -> dict[str, Any]:
+        """Run `mixer_diagnose` and preview or apply its safe, actionable fixes in one checkpointed batch.
+
+        Always review the `dry_run=True` preview first. By default fixes only `'high'` and
+        `'medium'` findings (clipping faders, dead-end inserts, left-on solos, disabled FX racks,
+        overlapping EQ boosts) and leaves structural `mixer_organize` proposals untouched unless
+        `allow_organize=True`. Applying saves a mix checkpoint and native FL undo marker first.
+        """
+        diagnosis = mixer_diagnose(listen_seconds=listen_seconds, start_bar=start_bar, end_bar=end_bar)
+        plan = mix_macros.plan_auto_fix(
+            diagnosis,
+            severities=tuple(severities) if severities is not None else ("high", "medium"),
+            allow_organize=allow_organize,
+            max_fixes=max_fixes,
+        )
+        planned = plan["planned"]
+        if dry_run or not planned:
+            return {
+                "ok": True,
+                "dry_run": dry_run,
+                "summary_before": diagnosis.get("summary"),
+                "planned": planned,
+                "skipped": plan["skipped"],
+            }
+
+        dispatch: dict[str, Any] = {
+            "mixer_set_volume_db": mixer_set_volume_db,
+            "mixer_route": mixer_route,
+            "mixer_solo": mixer_solo,
+            "mixer_mute": mixer_mute,
+            "mixer_set_slots_enabled": mixer_set_slots_enabled,
+            "mixer_set_slot": mixer_set_slot,
+            "mixer_set_eq_band": mixer_set_eq_band,
+            "mixer_apply_intent": mixer_apply_intent,
+            "mixer_organize": mixer_organize,
+        }
+        needs_full = any(step["tool"] in {"mixer_solo", "mixer_organize"} for step in planned)
+        needs_params = any(step["tool"] == "mixer_apply_intent" for step in planned)
+        checkpoint = mix_session.automatic_name("pre-autofix")
+        mix_session.save(
+            checkpoint,
+            include_plugin_params=needs_params,
+            track_indices=None if needs_full else (plan["affected_tracks"] or None),
+        )
+        get_client().call("project.saveUndo", name="fLMCP mixer auto-fix")
+        results = []
+        all_ok = True
+        for step in planned:
+            fn = dispatch.get(step["tool"])
+            if fn is None:
+                results.append({**step, "ok": False, "error": f"Unsupported auto-fix tool: {step['tool']}"})
+                all_ok = False
+                continue
+            try:
+                outcome = fn(**step["args"])
+                step_ok = not (isinstance(outcome, dict) and outcome.get("ok") is False)
+                results.append({**step, "ok": step_ok, "result": outcome})
+                all_ok = all_ok and step_ok
+            except Exception as exc:
+                results.append({**step, "ok": False, "error": str(exc)})
+                all_ok = False
+        return {
+            "ok": all_ok,
+            "dry_run": False,
+            "checkpoint": checkpoint,
+            "summary_before": diagnosis.get("summary"),
+            "applied": results,
+            "skipped": plan["skipped"],
+        }

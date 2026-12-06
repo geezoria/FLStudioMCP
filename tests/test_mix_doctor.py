@@ -357,7 +357,7 @@ def test_gain_stage_dry_run_then_apply_remeasures_master(monkeypatch):
     samples = iter([{0: .5, 1: 1}, {0: .5, 1: 1}, {0: 1}, {0: .5}])
     monkeypatch.setattr(mixer_tools, "_watch_peaks", lambda *_: (next(samples), {}, 2, True))
     monkeypatch.setattr(mixer_tools, "get_client", lambda: SimpleNamespace(call=call))
-    monkeypatch.setattr(mixer_tools.mix_session, "save", lambda *_: events.append("save"))
+    monkeypatch.setattr(mixer_tools.mix_session, "save", lambda *_, **__: events.append("save"))
     fn = _tool("mixer_gain_stage")
     assert fn()["dry_run"] and events == ["mixer.snapshot"]
     actual = fn(dry_run=False)

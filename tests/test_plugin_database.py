@@ -76,3 +76,36 @@ def test_resolve_makes_relative_presets_absolute(database, monkeypatch):
     monkeypatch.chdir(database)
     entry = plugin_database.resolve("Effects/Dynamics/Fruity Limiter.fst", root=database)
     assert entry.path.is_absolute()
+
+
+def test_presets_dedupe_user_over_factory_and_resolve(tmp_path):
+    user_p = tmp_path / "user"
+    factory_p = tmp_path / "factory"
+    user_m = tmp_path / "user_mix"
+    factory_m = tmp_path / "factory_mix"
+    for p in (
+        user_p / "Effects/Fruity Reeverb 2/Cathedral.fst",
+        factory_p / "Effects/Fruity Reeverb 2/Cathedral.fst",
+        factory_p / "Effects/Fruity Reeverb 2/Small Studio.fst",
+        factory_p / "Effects/Gross Beat/Momentary/Half Speed.fst",
+        factory_p / "Generators/Sytrus/Acid Bass.fst",
+        factory_m / "General purpose mastering.fst",
+    ):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"fst")
+
+    p_roots = [("user", user_p), ("factory", factory_p)]
+    m_roots = [("user", user_m), ("factory", factory_m)]
+
+    eff = plugin_database.list_presets(kind="effect", preset_roots=p_roots, mixer_roots=m_roots)
+    assert [(e.plugin, e.name, e.source, e.category) for e in eff] == [
+        ("Fruity Reeverb 2", "Cathedral", "user", ""),
+        ("Fruity Reeverb 2", "Small Studio", "factory", ""),
+        ("Gross Beat", "Half Speed", "factory", "Momentary"),
+    ]
+    assert [e.name for e in plugin_database.search_presets("half speed", kind="effect", preset_roots=p_roots)] == ["Half Speed"]
+    assert plugin_database.resolve_preset("cathedral", plugin="Fruity Reeverb 2", preset_roots=p_roots).source == "user"
+    mix = plugin_database.list_presets(kind="mixer", preset_roots=p_roots, mixer_roots=m_roots)
+    assert len(mix) == 1 and mix[0].name == "General purpose mastering"
+    with pytest.raises(ValueError, match="no effect preset"):
+        plugin_database.resolve_preset("nonexistent", preset_roots=p_roots)

@@ -5,9 +5,11 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Annotated, Any
 
+from mcp.server.mcpserver import Context
 from pydantic import Field
 
 from .. import __version__
+from ..action_journal import ActionJournal, get_journal
 from ..bridge_client import get_client
 from ..file_bridge import is_installed as pr_installed, read_state as pr_state
 from ..paths import piano_roll_dir
@@ -50,7 +52,15 @@ def _piano_roll_status() -> dict:
     }
 
 
-def register(tools: ToolRegistrar, describe_toolsets: Callable[[], dict[str, Any]]) -> None:
+def register(
+    tools: ToolRegistrar,
+    describe_toolsets: Callable[[], dict[str, Any]],
+    *,
+    search_tools: Callable[..., dict[str, Any]] | None = None,
+    manage_toolsets: Callable[..., dict[str, Any]] | None = None,
+    journal: ActionJournal | None = None,
+) -> None:
+    active_journal = journal or get_journal()
     @tools.read("Check FL Studio Bridge Health")
     def fl_ping() -> dict[str, Any]:
         """Check FL Studio MIDI bridge connectivity and piano-roll script availability.
@@ -194,7 +204,132 @@ def register(tools: ToolRegistrar, describe_toolsets: Callable[[], dict[str, Any
         """Report enabled fLMCP tool groups, presets, disabled tools, and startup configuration.
 
         Use when a workflow needs tools that may be filtered out by `FLMCP_TOOLSETS` or
-        `FLMCP_DISABLE_TOOLS`, or to guide users toward smaller presets (`lean`, `core`, `mix`).
+        `FLMCP_DISABLE_TOOLS`, or to guide users toward smaller presets (`compact`, `lean`, `core`, `mix`).
         Runs locally on the MCP server without requiring FL Studio to be running.
         """
         return describe_toolsets()
+
+    @tools.read("Search fLMCP Tool Catalog")
+    def fl_search_tools(
+        query: Annotated[
+            str,
+            Field(description="Case-insensitive keywords matched against tool names, groups, titles, and descriptions across the full catalog (even currently unloaded groups). Empty returns all matching `group`."),
+        ] = "",
+        group: Annotated[
+            str | None,
+            Field(description="Optional single tool group filter (e.g. 'mixer', 'piano_roll', 'audio', 'project'). Omit to search all 15 groups."),
+        ] = None,
+        include_params: Annotated[
+            bool,
+            Field(description="If True (default), include each matching tool's concise parameter names (`name` required, `name?` optional)."),
+        ] = True,
+        limit: Annotated[
+            int,
+            Field(description="Maximum number of matching tools to return (default 25, >= 1)."),
+        ] = 25,
+    ) -> dict[str, Any]:
+        """Search all fLMCP tools (including unloaded groups) by keyword or group without expanding full JSON schemas into context.
+
+        Ideal when running in `compact`, `core`, `lean`, or `mix` presets: find the exact tool
+        name and parameter list first, then either invoke it through a `compact` domain router
+        or activate its group dynamically via `fl_enable_toolsets`. Runs locally with FL closed.
+        """
+        if search_tools is None:
+            return {"ok": False, "error": "Tool catalog search is unavailable in this registration context"}
+        return search_tools(query=query, group=group, include_params=include_params, limit=limit)
+
+    @tools.write("Enable or Disable Toolsets Dynamically", idempotent=True)
+    async def fl_enable_toolsets(
+        ctx: Context,
+        enable: Annotated[
+            list[str] | None,
+            Field(description="Optional list of tool group names (e.g. `['mixer', 'piano_roll']`), presets (`'compact'`, `'mix'`, `'lean'`, `'core'`, `'all'`), or exact tool names to register on this live session."),
+        ] = None,
+        disable: Annotated[
+            list[str] | None,
+            Field(description="Optional list of tool group names, presets (including `'compact'`), or exact tool names to unregister from this session. Core discovery tools always remain enabled."),
+        ] = None,
+    ) -> dict[str, Any]:
+        """Dynamically add or remove fLMCP tool groups, presets, or individual tools at runtime and notify the MCP client (`tools/list_changed`).
+
+        Lets you start with a tiny token footprint (`FLMCP_TOOLSETS=compact` or `core`) and
+        pull in full typed tool schemas only when a task needs them, without restarting the MCP
+        server. Always respects `FLMCP_DISABLE_TOOLS` environment exclusions.
+        """
+        if manage_toolsets is None:
+            return {"ok": False, "error": "Dynamic toolset management is unavailable in this registration context"}
+        outcome = manage_toolsets(enable=enable, disable=disable)
+        if outcome.get("changed"):
+            try:
+                await ctx.notify_tools_changed()
+                outcome["notified"] = True
+            except Exception:
+                outcome["notified"] = False
+        else:
+            outcome["notified"] = False
+        return outcome
+
+    @tools.read("Read Session Action History")
+    def fl_history(
+        limit: Annotated[
+            int,
+            Field(description="Maximum number of recent mutating tool calls to return, newest first (default 25, >= 1)."),
+        ] = 25,
+        include_failed: Annotated[
+            bool,
+            Field(description="If True (default), include failed write calls alongside successful edits."),
+        ] = True,
+        include_rolled_back: Annotated[
+            bool,
+            Field(description="If True (default), include entries already reverted via `fl_rollback`."),
+        ] = True,
+        tool_prefix: Annotated[
+            str | None,
+            Field(description="Optional case-insensitive tool name prefix filter (e.g. 'mixer_', 'channel_', 'piano_roll_')."),
+        ] = None,
+    ) -> dict[str, Any]:
+        """List recent mutating fLMCP tool calls in the current server session with their rollback strategy (`checkpoint`, `inverse`, `fl_undo`, or `manual`).
+
+        Complements FL Studio's opaque native `project_undo_history` (which does not expose
+        per-step entry names). Use before `fl_rollback` to inspect exact `id` numbers,
+        arguments, automatic checkpoint names, and failure details. Runs locally in memory.
+        """
+        return active_journal.history(
+            limit=limit,
+            include_failed=include_failed,
+            include_rolled_back=include_rolled_back,
+            tool_prefix=tool_prefix,
+        )
+
+    @tools.write("Roll Back Recent Session Actions", destructive=True)
+    def fl_rollback(
+        steps: Annotated[
+            int | None,
+            Field(description="Number of most recent active successful mutating actions to roll back (default 1 when `entry_id` is omitted; >= 1)."),
+        ] = None,
+        entry_id: Annotated[
+            int | None,
+            Field(description="Optional journal entry `id` from `fl_history` to roll back down to (inclusive). Mutually exclusive with `steps`."),
+        ] = None,
+        allow_fl_undo: Annotated[
+            bool,
+            Field(description="If True (default), step FL Studio's native `project.undo` for entries without a dedicated checkpoint or exact inverse action; False skips `fl_undo` entries."),
+        ] = True,
+        dry_run: Annotated[
+            bool,
+            Field(description="If True (default), preview the rollback plan and strategy per entry without touching FL Studio; set False to execute."),
+        ] = True,
+    ) -> dict[str, Any]:
+        """Preview or undo recent mutating fLMCP tool calls in reverse order using saved mix checkpoints, exact inverse actions, or FL Studio's native undo stack.
+
+        Always inspect the `dry_run=True` preview first (or call `fl_history`). Entries with an
+        automatic mix checkpoint restore via verified `mix_checkpoint_restore`; added FX effects
+        bypass their slot; other FL edits invoke `project.undo`. Manual/external actions (file
+        exports, saves, playback) are flagged rather than guessed.
+        """
+        return active_journal.rollback(
+            steps=steps,
+            entry_id=entry_id,
+            dry_run=dry_run,
+            allow_fl_undo=allow_fl_undo,
+        )

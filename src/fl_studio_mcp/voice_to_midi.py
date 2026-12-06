@@ -93,9 +93,16 @@ class Note:
     velocity: float = 0.8       # 0..1
     confidence: float = 1.0     # 0..1 — how sure pyin was about the pitch
 
-    def as_piano_roll_note(self, bpm: float = 120.0, time_offset_bars: float = 0.0) -> dict:
+    def as_piano_roll_note(
+        self,
+        bpm: float = 120.0,
+        time_offset_bars: float = 0.0,
+        quarters_per_bar: float = 4.0,
+    ) -> dict:
+        if quarters_per_bar <= 0:
+            raise ValueError("quarters_per_bar must be positive")
         beats_per_sec = bpm / 60.0
-        bars_per_sec = beats_per_sec / 4.0
+        bars_per_sec = beats_per_sec / quarters_per_bar
         return {
             "midi": int(self.midi),
             "time_bars": round(time_offset_bars + self.start_sec * bars_per_sec, 4),

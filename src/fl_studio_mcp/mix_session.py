@@ -55,12 +55,32 @@ def _actions(client, actions):
             yield result
 
 
-def capture(include_plugin_params=True, channel_indices=()):
+def _normalize_tracks(track_indices, count):
+    if track_indices is None:
+        return list(range(count)), False
+    normalized = []
+    seen = set()
+    for raw in track_indices:
+        if isinstance(raw, bool) or not isinstance(raw, int):
+            raise ValueError("track_indices must contain integers")
+        if not 0 <= raw < count:
+            raise ValueError(f"Mixer track index {raw} out of range (0–{count - 1})")
+        if raw not in seen:
+            seen.add(raw)
+            normalized.append(raw)
+    if not normalized:
+        raise ValueError("track_indices must not be empty")
+    normalized.sort()
+    return normalized, True
+
+
+def capture(include_plugin_params=True, channel_indices=(), track_indices=None):
     client = get_client()
     metadata = client.call("project.metadata")
     count = metadata["mixer_tracks"] - 1  # exclude FL's hidden Current track
+    selected, is_scoped = _normalize_tracks(track_indices, count)
     tracks = {}
-    reads = [("mixer.checkpointTrack", {"track": i}) for i in range(count)]
+    reads = [("mixer.checkpointTrack", {"track": i}) for i in selected]
     for state in _actions(client, reads):
         tracks[str(state["index"])] = state
         if include_plugin_params:
@@ -81,10 +101,12 @@ def capture(include_plugin_params=True, channel_indices=()):
                     if len(params) <= offset or len(params) > result["total"]:
                         raise ValueError("Plugin parameter list changed during capture")
                 fx["params"] = params
-    if set(tracks) != {str(i) for i in range(count)}:
+    if set(tracks) != {str(i) for i in selected}:
         raise ValueError("Mixer layout changed during capture")
     checkpoint = {"schema": 1, "project": metadata.get("title"), "tracks": tracks,
-                  "include_plugin_params": include_plugin_params}
+                  "include_plugin_params": include_plugin_params, "mixer_track_count": count}
+    if is_scoped:
+        checkpoint["scoped_tracks"] = selected
     if channel_indices:
         targets = {str(c["index"]): {"name": c["name"], "target_fx_track": c.get("fx_track")}
                    for c in client.call("channels.all")["channels"]}
@@ -92,18 +114,21 @@ def capture(include_plugin_params=True, channel_indices=()):
     return checkpoint
 
 
-def save(name, include_plugin_params=True, notes="", *, channel_indices=()):
+def save(name, include_plugin_params=True, notes="", *, channel_indices=(), track_indices=None):
     path = _path(name)
     if path.exists():
         raise FileExistsError(f"Checkpoint {name!r} already exists")
     path.parent.mkdir(parents=True, exist_ok=True)
-    data = capture(include_plugin_params, channel_indices)
+    data = capture(include_plugin_params, channel_indices, track_indices=track_indices)
+    total_tracks = data.get("mixer_track_count", len(data["tracks"]))
     for route in data.get("channel_routes", {}).values():
         track = route and route["target_fx_track"]
-        if type(track) is not int or not 0 <= track < len(data["tracks"]):
+        if type(track) is not int or not 0 <= track < total_tracks:
             raise ValueError("Could not read all channel assignments for the mixer checkpoint")
     header = {"name": name, "created": datetime.now(timezone.utc).isoformat(),
               "track_count": len(data["tracks"]), "notes": notes}
+    if "scoped_tracks" in data:
+        header["scoped_tracks"] = data["scoped_tracks"]
     data.update(header)
     # Publish only a fully written file, without replacing an existing rollback point.
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temp:
@@ -128,10 +153,43 @@ def list_saved():
     for path in sorted(_directory().glob("*.json")):
         try:
             data = _load(path.stem)
-            records.append({k: data[k] for k in ("name", "created", "track_count", "notes")})
+            row = {k: data[k] for k in ("name", "created", "track_count", "notes")}
+            if "scoped_tracks" in data:
+                row["scoped_tracks"] = data["scoped_tracks"]
+            records.append(row)
         except (ValueError, OSError, KeyError):
             continue
     return {"checkpoints": sorted(records, key=lambda r: r["created"], reverse=True)}
+
+
+def delete(name):
+    path = _path(name)
+    if not path.is_file():
+        raise FileNotFoundError(f"Checkpoint {name!r} not found")
+    path.unlink()
+    return {"ok": True, "deleted": name}
+
+
+def prune(keep=20, prefix="pre-"):
+    if isinstance(keep, bool) or not isinstance(keep, int) or keep < 0:
+        raise ValueError("keep must be a non-negative integer")
+    saved = list_saved()["checkpoints"]
+    matching = [row for row in saved if not prefix or row["name"].startswith(prefix)]
+    to_remove = matching[keep:]
+    deleted = []
+    for row in to_remove:
+        try:
+            _path(row["name"]).unlink(missing_ok=True)
+            deleted.append(row["name"])
+        except OSError:
+            continue
+    return {
+        "ok": True,
+        "prefix": prefix,
+        "kept": len(matching) - len(deleted),
+        "deleted": deleted,
+        "deleted_count": len(deleted),
+    }
 
 
 _CONTROLS = {"name": ("setName", "name"), "color": ("setColor", "color"),
@@ -227,16 +285,22 @@ def _changes(before, after, *, restoring=False):
 
 def diff(name, other=None):
     before = _load(name)
-    after = _load(other) if other else capture(before["include_plugin_params"], before.get("channel_routes", ()))
+    if other:
+        after = _load(other)
+    else:
+        scoped = before.get("scoped_tracks")
+        after = capture(before["include_plugin_params"], before.get("channel_routes", ()),
+                        track_indices=scoped)
     return {"from": name, "to": other or "live", "changes": [r for r, _ in _changes(before, after)]}
 
 
 def restore(name, dry_run=False):
     saved = _load(name)
     channel_indices = saved.get("channel_routes", ())
+    scoped = saved.get("scoped_tracks")
 
     def read_live():
-        return capture(saved["include_plugin_params"], channel_indices)
+        return capture(saved["include_plugin_params"], channel_indices, track_indices=scoped)
 
     live = read_live()
     if saved["project"] and live["project"] and saved["project"] != live["project"]:
