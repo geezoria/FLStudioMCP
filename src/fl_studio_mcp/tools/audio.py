@@ -611,3 +611,92 @@ def register(tools: ToolRegistrar) -> None:
             "hint": f"Set FL project tempo to {target_bpm:g} BPM to audition at the requested speed.",
             "piano_roll_state": res.get("state"),
         }
+
+    @tools.write("Index Local Sample Library", idempotent=True)
+    def audio_index_samples(
+        folders: Annotated[
+            list[str] | None,
+            Field(description="Optional list of local sample pack directories to scan recursively. Omit to auto-discover FL Studio's factory Packs, user Audio/Packs, and Windows Browser search folders."),
+        ] = None,
+        max_files: Annotated[
+            int,
+            Field(description="Maximum audio files to scan in one pass (default 5000, >= 1). Unchanged files are skipped incrementally by mtime/size."),
+        ] = 5000,
+        prune_missing: Annotated[
+            bool,
+            Field(description="If True (default) and using default folders, remove deleted files from the SQLite index."),
+        ] = True,
+    ) -> dict[str, Any]:
+        """Scan local sample folders into an incremental SQLite acoustic & semantic index for instant sound selection.
+
+        Extracts category (`kick`, `808`, `snare`, `clap`, `hat`, `perc`, `loop`, `vox`, `pad`,
+        `synth`, `fx`), duration, root pitch/key, BPM, brightness (centroid Hz), punch (crest dB),
+        sub energy ratio, and an 8-D acoustic similarity vector. WAV files index with pure stdlib;
+        FLAC/OGG/MP3 use optional `[audio]` packages. Pair with `audio_search_samples` and
+        `project_flp_build`.
+        """
+        from ..sample_library import index_samples
+        return index_samples(folders=folders, max_files=max_files, prune_missing=prune_missing)
+
+    @tools.read("Search Sample Library by Sound or Similarity")
+    def audio_search_samples(
+        query: Annotated[
+            str,
+            Field(description="Optional case-insensitive filename/folder/category keywords (e.g. 'trap dark', 'amen', 'rhodes')."),
+        ] = "",
+        category: Annotated[
+            Literal["kick", "808", "snare", "clap", "hat", "perc", "loop", "vox", "pad", "bass", "synth", "fx"] | None,
+            Field(description="Optional sound category filter."),
+        ] = None,
+        key: Annotated[
+            str | None,
+            Field(description="Optional musical root note or key filter, enharmonic-aware (e.g. 'F#', 'Gb', 'C minor', 'A')."),
+        ] = None,
+        bpm: Annotated[
+            float | None,
+            Field(description="Optional target tempo in BPM for loops/breaks (matches within `bpm_tolerance`, including half/double-time)."),
+        ] = None,
+        bpm_tolerance: Annotated[
+            float,
+            Field(description="Allowed +/- BPM window around `bpm` (default 6.0)."),
+        ] = 6.0,
+        character: Annotated[
+            Literal["dark", "bright", "punchy", "subby", "short", "long", "tonal"] | None,
+            Field(description="Optional acoustic character ranking boost ('dark', 'bright', 'punchy', 'subby', 'short', 'long', or 'tonal')."),
+        ] = None,
+        duration_min: Annotated[
+            float | None,
+            Field(description="Optional minimum sample length in seconds."),
+        ] = None,
+        duration_max: Annotated[
+            float | None,
+            Field(description="Optional maximum sample length in seconds."),
+        ] = None,
+        similar_to: Annotated[
+            str | None,
+            Field(description="Optional path to a reference WAV/audio sample; ranks indexed samples by 8-D acoustic cosine similarity to that sound."),
+        ] = None,
+        limit: Annotated[
+            int,
+            Field(description="Maximum matching samples to return (default 20, >= 1)."),
+        ] = 20,
+    ) -> dict[str, Any]:
+        """Search the indexed local sample library by category, musical key/root note, BPM, tonal character, text, or acoustic similarity to a reference sample.
+
+        Run `audio_index_samples` once first to populate the local SQLite index. Returned file
+        paths can be passed directly into `project_flp_build` (`channels[].sample_path`) or
+        `audio_slice`. Runs completely offline without FL Studio open.
+        """
+        from ..sample_library import search_samples
+        return search_samples(
+            query=query,
+            category=category,
+            key=key,
+            bpm=bpm,
+            bpm_tolerance=bpm_tolerance,
+            character=character,
+            duration_min=duration_min,
+            duration_max=duration_max,
+            similar_to=similar_to,
+            limit=limit,
+        )

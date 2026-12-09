@@ -108,3 +108,71 @@ def mixer_preset_dirs() -> list[tuple[str, Path]]:
     if install is not None:
         roots.append(("factory", install / "Data" / "Patches" / "Mixer presets"))
     return roots
+
+
+def sample_search_dirs() -> list[Path]:
+    """Discover existing FL Studio user & factory sample directories."""
+    candidates: list[Path] = []
+    ud = user_data_dir()
+    for rel in (
+        Path("FL Studio") / "Audio",
+        Path("FL Studio") / "Patches" / "Packs",
+        Path("FL Studio") / "Packs",
+    ):
+        candidates.append(ud / rel)
+
+    install = fl_install_dir()
+    if install is not None:
+        candidates.append(install / "Data" / "Patches" / "Packs")
+
+    if sys.platform == "win32":
+        import winreg
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Image-Line") as root:
+                i = 0
+                fl_keys: list[str] = []
+                while True:
+                    try:
+                        sub = winreg.EnumKey(root, i)
+                        i += 1
+                    except OSError:
+                        break
+                    if sub.startswith("FL Studio "):
+                        fl_keys.append(sub)
+                for sub in sorted(fl_keys, reverse=True):
+                    for leaf in ("Favorite dirs", "Search paths"):
+                        try:
+                            with winreg.OpenKey(root, f"{sub}\\{leaf}") as sk:
+                                j = 0
+                                while True:
+                                    try:
+                                        _name, val, _ = winreg.EnumValue(sk, j)
+                                        j += 1
+                                    except OSError:
+                                        break
+                                    if isinstance(val, str) and val.strip():
+                                        p = Path(os.path.expandvars(val.strip())).expanduser()
+                                        if p.is_dir():
+                                            candidates.append(p)
+                        except OSError:
+                            continue
+        except OSError:
+            pass
+
+    seen: set[Path] = set()
+    out: list[Path] = []
+    for p in candidates:
+        if p.is_dir():
+            resolved = p.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                out.append(resolved)
+    return out
+
+
+def sample_index_db_path() -> Path:
+    """Path to the local SQLite semantic sample index."""
+    override = os.environ.get("FLMCP_SAMPLE_INDEX_DB")
+    if override:
+        return Path(os.path.expandvars(override)).expanduser()
+    return user_data_dir() / "fLMCP" / "sample_index.sqlite3"

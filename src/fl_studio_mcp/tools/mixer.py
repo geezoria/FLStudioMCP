@@ -14,7 +14,7 @@ from typing import Annotated, Any, Literal, Optional
 
 from pydantic import Field
 
-from .. import fx_chains, fx_intents, mix_doctor, mix_macros, mix_session
+from .. import fx_chains, fx_intents, mix_converge, mix_doctor, mix_macros, mix_session
 from ..bridge_client import get_client
 from ._meta import ToolRegistrar
 
@@ -1171,14 +1171,25 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
         if describe_toolsets is not None:
             availability = describe_toolsets()
             enabled = availability["groups"]["mixer"]["enabled_tools"]
+            compact_enabled = (availability["groups"].get("compact") or {}).get("enabled_tools") or []
+            compact_mixer = "fl_mixer" in compact_enabled
             for finding in result["findings"]:
                 tool = finding.get("tool")
-                if tool and tool not in enabled:
+                if not tool or tool in enabled:
+                    continue
+                if tool in availability["disabled_tools"]:
                     finding.update(available=False, requires_toolset="mixer")
-                    if tool in availability["disabled_tools"]:
-                        finding["fix"] += f" Remove {tool} from FLMCP_DISABLE_TOOLS and restart to use it."
-                    else:
-                        finding["fix"] += f" Enable the mixer toolset and restart to use {tool}."
+                    finding["fix"] += f" Remove {tool} from FLMCP_DISABLE_TOOLS and restart to use it."
+                elif compact_mixer:
+                    short_action = tool
+                    for pref in ("mixer_", "mix_"):
+                        if short_action.startswith(pref):
+                            short_action = short_action[len(pref):]
+                            break
+                    finding.update(router="fl_mixer", router_action=short_action)
+                else:
+                    finding.update(available=False, requires_toolset="mixer")
+                    finding["fix"] += f" Enable the mixer toolset and restart to use {tool}."
         result["section"] = section
         if not snapshot.get("routing_known"):
             result["note"] = "This FL can't read routes, so 'goes nowhere' isn't checked."
@@ -1993,4 +2004,362 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
             "summary_before": diagnosis.get("summary"),
             "applied": results,
             "skipped": plan["skipped"],
+        }
+
+    @tools.write("Auto-Match Mix to Reference or Genre Profile", destructive=True)
+    def mixer_auto_match_reference(
+        reference_path: Annotated[
+            str | None,
+            Field(description="Optional path to a reference WAV/FLAC/MP3 audio file to match. Omit to use a built-in calibrated genre `profile`."),
+        ] = None,
+        profile: Annotated[
+            Literal["modern_trap", "dnb", "streaming_pop", "house_club", "lofi_chill", "hiphop_boom_bap", "rock_master"] | None,
+            Field(description="Built-in mastering target profile when `reference_path` is omitted (default `'streaming_pop'`)."),
+        ] = None,
+        target_lufs: Annotated[
+            float | None,
+            Field(description="Optional explicit integrated LUFS override (-30.0..-3.0); defaults to the reference file or genre profile LUFS."),
+        ] = None,
+        ceiling_dbtp: Annotated[
+            float,
+            Field(description="Maximum safe True Peak ceiling in dBTP (-6.0..0.0, default -1.0). Any iteration exceeding this triggers automatic trim or rollback."),
+        ] = -1.0,
+        seconds: Annotated[
+            float,
+            Field(description="Duration in seconds of each live loopback audition pass (0.5..30.0, default 4.0)."),
+        ] = 4.0,
+        start_bar: Annotated[
+            float | None,
+            Field(description="Optional 1-based inclusive Playlist start bar to loop (e.g. the loudest drop/chorus)."),
+        ] = None,
+        end_bar: Annotated[
+            float | None,
+            Field(description="Optional 1-based exclusive Playlist end bar to loop."),
+        ] = None,
+        max_iterations: Annotated[
+            int,
+            Field(description="Maximum closed-loop Measure -> Adjust -> Re-Measure passes when `dry_run=False` (1..4, default 2)."),
+        ] = 2,
+        adjust_eq: Annotated[
+            bool,
+            Field(description="If True (default), apply damped Master 3-band EQ corrections toward the target tonal curve."),
+        ] = True,
+        adjust_gain: Annotated[
+            bool,
+            Field(description="If True (default), trim/raise Master volume within safe True Peak headroom toward target LUFS."),
+        ] = True,
+        adjust_stereo: Annotated[
+            bool,
+            Field(description="If True (default), adjust Master stereo separation toward target stereo width and low-end mono correlation."),
+        ] = True,
+        backend: Annotated[
+            Literal["auto", "wasapi", "input"],
+            Field(description="Live audio capture backend: 'auto' (Windows WASAPI loopback), 'wasapi', or 'input' (e.g. BlackHole on macOS)."),
+        ] = "auto",
+        device: Annotated[
+            str | None,
+            Field(description="Optional case-insensitive loopback/input device name substring (see `audio_list_loopback_devices`)."),
+        ] = None,
+        dry_run: Annotated[
+            bool,
+            Field(description="If True (default), capture once, score against the target, and preview the exact planned Master adjustments without editing FL Studio; set False to run the closed-loop convergence engine."),
+        ] = True,
+    ) -> dict[str, Any]:
+        """Run a closed-loop live Measure -> Adjust -> Re-Measure mastering pass on the Master track toward a reference audio file or genre profile.
+
+        Captures live mix output via `mixer_listen`, computes damped Master EQ, gain/headroom,
+        and stereo-separation deltas against either `reference_path` or one of 7 calibrated
+        profiles (`modern_trap`, `dnb`, `streaming_pop`, `house_club`, `lofi_chill`,
+        `hiphop_boom_bap`, `rock_master`), applies changes under a scoped Master checkpoint,
+        and re-measures after each iteration. Automatically rolls back to the best-scoring
+        checkpoint if True Peak exceeds `ceiling_dbtp` or composite error worsens. Always
+        preview with `dry_run=True` first; requires `[audio]` extras for BS.1770 analysis.
+        """
+        if not 1 <= max_iterations <= 4:
+            raise ValueError("max_iterations must be between 1 and 4")
+        if reference_path is not None and not Path(reference_path).is_file():
+            return {"ok": False, "error": f"reference_path not found: {reference_path}"}
+
+        target = mix_converge.resolve_target(
+            reference_path=reference_path,
+            profile=profile,
+            target_lufs=target_lufs,
+            ceiling_dbtp=ceiling_dbtp,
+        )
+        client = get_client()
+
+        def _read_master_state() -> tuple[list[dict[str, Any]], float, float]:
+            info = client.call("mixer.trackInfo", track=0)
+            eq_resp = client.call("mixer.getEQ", track=0)
+            eq_bands = eq_resp.get("bands") or []
+            vol_db = float(info.get("volume_db") if info.get("volume_db") is not None else 0.0)
+            stereo_sep = float(info.get("stereo_separation") if info.get("stereo_separation") is not None else 0.0)
+            return eq_bands, vol_db, stereo_sep
+
+        def _measure_now() -> dict[str, Any]:
+            res = mixer_listen(
+                seconds=seconds,
+                start_bar=start_bar,
+                end_bar=end_bar,
+                target_lufs=target.integrated_lufs,
+                backend=backend,
+                device=device,
+            )
+            return res
+
+        first_listen = _measure_now()
+        if not first_listen.get("ok"):
+            return first_listen
+        measured = first_listen["loudness"]
+        eq_bands, vol_db, stereo_sep = _read_master_state()
+        first_plan = mix_converge.plan_master_iteration(
+            measured, target, eq_bands, vol_db, stereo_sep,
+            adjust_eq=adjust_eq, adjust_gain=adjust_gain, adjust_stereo=adjust_stereo,
+        )
+
+        if dry_run or first_plan["converged"] or not first_plan["actions"]:
+            return {
+                "ok": True,
+                "dry_run": dry_run,
+                "target": {
+                    "label": target.label,
+                    "integrated_lufs": target.integrated_lufs,
+                    "ceiling_dbtp": target.true_peak_ceiling_dbtp,
+                    "width_side_mid": target.width_side_mid,
+                    "bands_relative_db": target.bands_relative_db,
+                },
+                "baseline_score": first_plan["scored"],
+                "converged": first_plan["converged"],
+                "planned_actions": first_plan["actions"],
+                "available_profiles": sorted(mix_converge.GENRE_PROFILES),
+            }
+
+        initial_cp = mix_session.automatic_name("pre-match-ref")
+        mix_session.save(initial_cp, track_indices=[0], include_plugin_params=False)
+        client.call("project.saveUndo", name=f"fLMCP auto-match {target.label}")
+
+        best_cp = initial_cp
+        best_error = first_plan["scored"]["composite_error"]
+        iterations: list[dict[str, Any]] = []
+        rolled_back = False
+        cur_plan = first_plan
+
+        for step_num in range(1, max_iterations + 1):
+            actions = cur_plan["actions"]
+            if not actions:
+                break
+            applied_log = []
+            for act in actions:
+                if act["kind"] == "eq_band":
+                    mixer_set_eq_band(track=0, band=act["band"], gain_db=act["after_db"], freq_hz=act["freq_hz"])
+                elif act["kind"] == "master_volume_db":
+                    mixer_set_volume_db(track=0, db=act["after_db"])
+                elif act["kind"] == "stereo_separation":
+                    mixer_set_stereo_separation(track=0, separation=act["after"])
+                applied_log.append(act)
+
+            re_listen = _measure_now()
+            if not re_listen.get("ok"):
+                mix_session.restore(best_cp)
+                rolled_back = True
+                iterations.append({"iteration": step_num, "actions": applied_log, "error": re_listen.get("error"), "rolled_back": True})
+                break
+
+            after_measured = re_listen["loudness"]
+            eq_bands, vol_db, stereo_sep = _read_master_state()
+            next_plan = mix_converge.plan_master_iteration(
+                after_measured, target, eq_bands, vol_db, stereo_sep,
+                adjust_eq=adjust_eq, adjust_gain=adjust_gain, adjust_stereo=adjust_stereo,
+            )
+            after_err = next_plan["scored"]["composite_error"]
+            improved = after_err < best_error - 0.05
+            iter_entry: dict[str, Any] = {
+                "iteration": step_num,
+                "actions": applied_log,
+                "score_before": cur_plan["scored"],
+                "score_after": next_plan["scored"],
+                "improved": improved,
+            }
+            if improved:
+                best_error = after_err
+                if step_num < max_iterations and not next_plan["converged"] and next_plan["actions"]:
+                    iter_cp = mix_session.automatic_name(f"match-iter-{step_num}")
+                    mix_session.save(iter_cp, track_indices=[0], include_plugin_params=False)
+                    best_cp = iter_cp
+                iterations.append(iter_entry)
+                cur_plan = next_plan
+                if next_plan["converged"]:
+                    break
+            else:
+                mix_session.restore(best_cp)
+                rolled_back = True
+                iter_entry["rolled_back_to"] = best_cp
+                iterations.append(iter_entry)
+                break
+
+        return {
+            "ok": True,
+            "dry_run": False,
+            "checkpoint": initial_cp,
+            "best_checkpoint": best_cp,
+            "rolled_back": rolled_back,
+            "target": {
+                "label": target.label,
+                "integrated_lufs": target.integrated_lufs,
+                "ceiling_dbtp": target.true_peak_ceiling_dbtp,
+            },
+            "baseline_error": first_plan["scored"]["composite_error"],
+            "final_error": best_error,
+            "error_reduction": round(first_plan["scored"]["composite_error"] - best_error, 3),
+            "converged": cur_plan["converged"] and not rolled_back,
+            "iterations": iterations,
+        }
+
+    @tools.write("Auto-Unmask Two Clashing Tracks", destructive=True)
+    def mixer_auto_unmask(
+        primary_track: Annotated[
+            int,
+            Field(description="1-based Mixer insert track index to protect and keep forward (e.g. Kick or Lead Vocal)."),
+        ],
+        secondary_track: Annotated[
+            int,
+            Field(description="1-based Mixer insert track index to carve EQ pockets into (e.g. 808/Bass or Pad/Synth; must differ from `primary_track`)."),
+        ],
+        seconds: Annotated[
+            float,
+            Field(description="Live loopback capture duration per soloed track in seconds (0.5..30.0, default 3.0)."),
+        ] = 3.0,
+        start_bar: Annotated[
+            float | None,
+            Field(description="Optional 1-based inclusive Playlist start bar to audition for both tracks."),
+        ] = None,
+        end_bar: Annotated[
+            float | None,
+            Field(description="Optional 1-based exclusive Playlist end bar to loop."),
+        ] = None,
+        max_cut_db: Annotated[
+            float,
+            Field(description="Maximum per-band EQ cut depth in dB on `secondary_track` (0.5..9.0, default 4.5)."),
+        ] = 4.5,
+        apply_sidechain: Annotated[
+            bool,
+            Field(description="If True and a sub/bass clash (<= 250 Hz) is detected, also wire gentle sidechain ducking from `primary_track` -> `secondary_track` (default False)."),
+        ] = False,
+        verify: Annotated[
+            bool,
+            Field(description="If True (default) and `dry_run=False`, re-run `mixer_compare_masking` after applying cuts to report measured before/after overlap reduction."),
+        ] = True,
+        backend: Annotated[
+            Literal["auto", "wasapi", "input"],
+            Field(description="Live capture backend: 'auto' (Windows WASAPI loopback), 'wasapi', or 'input'."),
+        ] = "auto",
+        device: Annotated[
+            str | None,
+            Field(description="Optional case-insensitive loopback/input device name substring."),
+        ] = None,
+        dry_run: Annotated[
+            bool,
+            Field(description="If True (default), measure spectral masking and preview the exact EQ cuts (and optional sidechain) without modifying FL Studio; set False to save a scoped checkpoint and apply."),
+        ] = True,
+    ) -> dict[str, Any]:
+        """Detect spectral clashes between two Mixer tracks via live loopback capture and automatically carve complementary EQ pockets on `secondary_track`.
+
+        Runs `mixer_compare_masking` on `primary_track` vs. `secondary_track`, maps the worst
+        competing bands onto `secondary_track`'s 3-band track EQ (and optionally wires gentle
+        low-end sidechain ducking when clashes fall below 250 Hz), applies changes under a
+        scoped rollback checkpoint, and optionally re-measures to verify overlap reduction.
+        Always preview with `dry_run=True` first.
+        """
+        if not math.isfinite(max_cut_db) or not 0.5 <= max_cut_db <= 9.0:
+            raise ValueError("max_cut_db must be finite and between 0.5 and 9.0")
+        masking_before = mixer_compare_masking(
+            track_a=primary_track,
+            track_b=secondary_track,
+            seconds=seconds,
+            start_bar=start_bar,
+            end_bar=end_bar,
+            backend=backend,
+            device=device,
+        )
+        if not masking_before.get("ok"):
+            return masking_before
+
+        client = get_client()
+        sec_eq = (client.call("mixer.getEQ", track=secondary_track) or {}).get("bands") or []
+        plan = mix_converge.plan_unmask_actions(
+            masking_before,
+            primary_track=primary_track,
+            secondary_track=secondary_track,
+            current_secondary_eq=sec_eq,
+            max_cut_db=max_cut_db,
+        )
+        if dry_run or (not plan["eq_cuts"] and not (apply_sidechain and plan["recommend_sidechain"])):
+            return {
+                **plan,
+                "dry_run": dry_run,
+                "apply_sidechain": apply_sidechain and plan["recommend_sidechain"],
+                "masking_before": {
+                    "overall_overlap": masking_before.get("overall_overlap"),
+                    "clashes": masking_before.get("clashes"),
+                },
+            }
+
+        checkpoint = mix_session.automatic_name("pre-unmask")
+        mix_session.save(
+            checkpoint,
+            track_indices=[primary_track, secondary_track],
+            include_plugin_params=bool(apply_sidechain and plan["recommend_sidechain"]),
+        )
+        client.call("project.saveUndo", name=f"fLMCP unmask {primary_track}/{secondary_track}")
+
+        applied_cuts = []
+        for cut in plan["eq_cuts"]:
+            res = mixer_set_eq_band(
+                track=secondary_track,
+                band=cut["band"],
+                gain_db=cut["after_db"],
+                freq_hz=cut["freq_hz"],
+                bandwidth=cut["bandwidth"],
+            )
+            applied_cuts.append({**cut, "result": res})
+
+        sidechain_result = None
+        if apply_sidechain and plan["recommend_sidechain"]:
+            sidechain_result = mixer_setup_sidechain(
+                source_track=primary_track,
+                target_track=secondary_track,
+                style="gentle",
+                dry_run=False,
+            )
+
+        masking_after = None
+        overlap_reduction = None
+        if verify:
+            masking_after = mixer_compare_masking(
+                track_a=primary_track,
+                track_b=secondary_track,
+                seconds=seconds,
+                start_bar=start_bar,
+                end_bar=end_bar,
+                backend=backend,
+                device=device,
+            )
+            if masking_after.get("ok"):
+                before_ov = float(masking_before.get("overall_overlap") or 0.0)
+                after_ov = float(masking_after.get("overall_overlap") or 0.0)
+                overlap_reduction = round(before_ov - after_ov, 3)
+
+        return {
+            "ok": True,
+            "dry_run": False,
+            "checkpoint": checkpoint,
+            "primary_track": primary_track,
+            "secondary_track": secondary_track,
+            "applied_eq_cuts": applied_cuts,
+            "sidechain": sidechain_result,
+            "overall_overlap_before": masking_before.get("overall_overlap"),
+            "overall_overlap_after": masking_after.get("overall_overlap") if masking_after else None,
+            "overlap_reduction": overlap_reduction,
+            "clashes_before": masking_before.get("clashes"),
+            "clashes_after": masking_after.get("clashes") if masking_after else None,
         }

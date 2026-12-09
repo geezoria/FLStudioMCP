@@ -102,7 +102,7 @@ def test_journal_partial_failure_with_checkpoint_is_rollbackable_and_empty_macro
 
 
 def test_journal_middleware_records_live_mcp_writes_only(monkeypatch):
-    monkeypatch.delenv("FLMCP_TOOLSETS", raising=False)
+    monkeypatch.setenv("FLMCP_TOOLSETS", "all")
     monkeypatch.delenv("FLMCP_DISABLE_TOOLS", raising=False)
 
     class StubClient:

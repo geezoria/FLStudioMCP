@@ -16,5 +16,6 @@ RUN pip install --no-cache-dir . \
 USER mcp
 
 ENV PYTHONUNBUFFERED=1
+ENV FLMCP_TOOLSETS=compact
 
 CMD ["flmcp"]

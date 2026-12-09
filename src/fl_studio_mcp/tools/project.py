@@ -133,6 +133,107 @@ def register(tools: ToolRegistrar) -> None:
             dry_run=dry_run,
         )
 
+    @tools.write("Compile or Enrich FLP Project Offline", destructive=True)
+    def project_flp_build(
+        output_path: Annotated[
+            str,
+            Field(description="Destination `.flp` file path to write (must end with `.flp` and differ from `source_path` if supplied)."),
+        ],
+        source_path: Annotated[
+            str | None,
+            Field(description="Optional existing `.flp` project to enrich copy-on-write (preserving untouched chunks verbatim). Omit to compile a brand-new standalone FL Studio 26 `.flp` from scratch."),
+        ] = None,
+        tempo: Annotated[
+            float | None,
+            Field(description="Project tempo in BPM (10–999; default 128.0 when compiling from scratch, or preserve source tempo when enriching)."),
+        ] = None,
+        title: Annotated[
+            str | None,
+            Field(description="Optional project title metadata written into the `.flp`."),
+        ] = None,
+        author: Annotated[
+            str | None,
+            Field(description="Optional project author metadata written into the `.flp`."),
+        ] = None,
+        genre: Annotated[
+            str | None,
+            Field(description="Optional project genre metadata written into the `.flp`."),
+        ] = None,
+        channels: Annotated[
+            list[dict[str, Any]] | None,
+            Field(description="List of Channel Rack channel specs to add: `name`, `kind` ('sampler'|'generator'|'audio_clip'), optional `sample_path` (local WAV path), `plugin` (e.g. '3x Osc', 'FLEX', 'Sytrus', 'FPC'), `mixer_track` (0..500), and `color` ('#RRGGBB' or named color)."),
+        ] = None,
+        patterns: Annotated[
+            list[dict[str, Any]] | None,
+            Field(description="List of pattern specs with real binary notes: `index` (1-based), optional `name`, and `notes` list (`channel` 0-based, `midi` 0..127, `start_bar`/`position_ticks`, `length_bars`/`length_ticks`, optional `velocity`, `pan`, `color`, `slide`, `porta`, `muted`)."),
+        ] = None,
+        sections: Annotated[
+            list[dict[str, Any]] | None,
+            Field(description="Optional high-level song arrangement sections (e.g. `[{'name': 'Intro', 'bars': 8, 'patterns': [1, 2]}, {'name': 'Drop', 'bars': 16, 'patterns': [1, 2, 3]}]`) automatically expanded into stacked Playlist clips and timeline markers."),
+        ] = None,
+        placements: Annotated[
+            list[dict[str, Any]] | None,
+            Field(description="Optional explicit Playlist pattern clip placements (`pattern`, `track`, `start_bar`/`position_ticks`, `length_bars`/`length_ticks`, optional `repeat`, `step_bars`)."),
+        ] = None,
+        markers: Annotated[
+            list[dict[str, Any]] | None,
+            Field(description="Optional explicit Playlist timeline markers (`name`, `bar`/`position_ticks`, optional `numerator`/`denominator`)."),
+        ] = None,
+        track_names: Annotated[
+            dict[str, str] | None,
+            Field(description="Optional mapping of 1-based Playlist lane index strings (e.g. `'1'`) to labels."),
+        ] = None,
+        mixer_tracks: Annotated[
+            dict[str, str] | None,
+            Field(description="Optional mapping of 0-based Mixer track index strings (e.g. `'1': 'Kick'`, `'2': '808'`) to track names (used when compiling a new `.flp`)."),
+        ] = None,
+        beats_per_bar: Annotated[
+            float,
+            Field(description="Quarter-note beats per bar used to convert bar coordinates into ticks (default 4.0 for 4/4)."),
+        ] = 4.0,
+        replace_clips: Annotated[
+            bool,
+            Field(description="When enriching `source_path`, set True to replace existing Playlist clips instead of appending (default False)."),
+        ] = False,
+        overwrite: Annotated[
+            bool,
+            Field(description="If True, allow replacing an existing `output_path` (still refuses overwriting `source_path`). Default False."),
+        ] = False,
+        dry_run: Annotated[
+            bool,
+            Field(description="If True (default), compile and round-trip verify the `.flp` in memory without writing to disk; set False to write atomically."),
+        ] = True,
+    ) -> dict[str, Any]:
+        """Compile a complete FL Studio `.flp` project from scratch or enrich an existing `.flp` copy-on-write with channels, local WAV samples, binary pattern notes, mixer routing, and multi-section Playlist arrangements.
+
+        Breaks past FL Studio's two biggest live scripting API limits (no live instrument/sample
+        loading and no live Playlist clip placement). Encodes exact 24-byte `FL_PatternNotes`
+        (event 224) records, Sampler/Generator channels, and tiled song `sections` into a
+        round-trip verified `.flp` binary. Use `project_flp_arrange` when only patching clips/
+        markers in an existing file. Always preview with `dry_run=True` first, then open the
+        generated `.flp` in FL Studio or render offline via `project_render`.
+        """
+        from ..flp_builder import build_flp
+        return build_flp(
+            output_path,
+            source_path=source_path,
+            tempo=tempo,
+            title=title,
+            author=author,
+            genre=genre,
+            channels=channels,
+            patterns=patterns,
+            sections=sections,
+            placements=placements,
+            markers=markers,
+            track_names=track_names,
+            mixer_tracks=mixer_tracks,
+            beats_per_bar=beats_per_bar,
+            replace_clips=replace_clips,
+            overwrite=overwrite,
+            dry_run=dry_run,
+        )
+
     @tools.read("Read Project Snapshot")
     def project_snapshot() -> dict[str, Any]:
         """Read project metadata, transport state, patterns, channel routing, and active mixer tracks in one call.

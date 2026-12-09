@@ -19,7 +19,7 @@
       "environmentVariables": [
         {
           "name": "FLMCP_TOOLSETS",
-          "description": "Comma-separated tool groups or presets (all, compact, core, lean, mix, transport, mixer, piano_roll, ...). Default: all.",
+          "description": "Comma-separated tool groups or presets (compact, all, core, lean, mix, transport, mixer, piano_roll, ...). Default: compact (14 tools).",
           "isRequired": false,
           "format": "string"
         },

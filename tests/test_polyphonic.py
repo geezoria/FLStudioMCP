@@ -132,7 +132,7 @@ def test_ensure_polyphonic_deps_contract():
 def test_tools_expose_polyphonic_flag(monkeypatch):
     from anyio import run
     from fl_studio_mcp.server import build_app
-    monkeypatch.delenv("FLMCP_TOOLSETS", raising=False)
+    monkeypatch.setenv("FLMCP_TOOLSETS", "all")
     monkeypatch.delenv("FLMCP_DISABLE_TOOLS", raising=False)
     app = build_app()
     tools = {t.name: t for t in run(app.list_tools)}

@@ -1,0 +1,159 @@
+"""Tests for universal VST/Synth semantic control mapping, sound shaping, and patch morphing."""
+
+from __future__ import annotations
+
+import pytest
+from anyio import run
+from mcp.client import Client
+
+from fl_studio_mcp import sound_design
+from fl_studio_mcp.server import build_app
+from fl_studio_mcp.tools import plugins as plugin_tools
+
+
+def _serum_inventory() -> list[dict]:
+    return [
+        {"idx": 0, "name": "Master Vol", "value": 0.75, "value_string": "-3.0 dB"},
+        {"idx": 1, "name": "Osc A Level", "value": 0.80, "value_string": "80%"},
+        {"idx": 2, "name": "Osc A Detune", "value": 0.25, "value_string": "0.25"},
+        {"idx": 3, "name": "Osc A WT Pos", "value": 0.40, "value_string": "40%"},
+        {"idx": 4, "name": "Osc A Coarse", "value": 0.50, "value_string": "0 st"},
+        {"idx": 5, "name": "Sub Osc Level", "value": 0.30, "value_string": "30%"},
+        {"idx": 6, "name": "Noise Level", "value": 0.10, "value_string": "10%"},
+        {"idx": 7, "name": "Filter 1 Cutoff", "value": 0.50, "value_string": "1.2 kHz"},
+        {"idx": 8, "name": "Filter 1 Resonance", "value": 0.20, "value_string": "20%"},
+        {"idx": 9, "name": "Filter 1 Drive", "value": 0.10, "value_string": "10%"},
+        {"idx": 10, "name": "Filter Env Amt", "value": 0.30, "value_string": "30%"},
+        {"idx": 11, "name": "Filter Attack", "value": 0.40, "value_string": "40 ms"},   # must NOT hijack amp_attack!
+        {"idx": 12, "name": "LFO Cutoff Mod", "value": 0.10, "value_string": "10%"},    # must NOT hijack filter_cutoff!
+        {"idx": 13, "name": "Env 1 Attack", "value": 0.10, "value_string": "5 ms"},
+        {"idx": 14, "name": "Env 1 Decay", "value": 0.50, "value_string": "300 ms"},
+        {"idx": 15, "name": "Env 1 Sustain", "value": 0.70, "value_string": "70%"},
+        {"idx": 16, "name": "Env 1 Release", "value": 0.35, "value_string": "220 ms"},
+        {"idx": 17, "name": "Portamento Time", "value": 0.05, "value_string": "10 ms"},
+        {"idx": 18, "name": "Distortion Drive", "value": 0.15, "value_string": "15%"},
+        {"idx": 19, "name": "Chorus Mix", "value": 0.10, "value_string": "10%"},
+        {"idx": 20, "name": "Delay Mix", "value": 0.10, "value_string": "10%"},
+        {"idx": 21, "name": "Reverb Mix", "value": 0.15, "value_string": "15%"},
+        {"idx": 22, "name": "Stereo Width", "value": 0.50, "value_string": "100%"},
+    ]
+
+
+class FakeSynthClient:
+    def __init__(self, plugin_name: str = "Serum"):
+        self.plugin_name = plugin_name
+        self.params = [dict(p) for p in _serum_inventory()]
+        self.param_scans = 0
+
+    def call(self, action, **p):
+        if action == "plugins.name":
+            return {"name": self.plugin_name}
+        if action == "plugins.paramCount":
+            return {"count": len(self.params)}
+        if action == "plugins.params":
+            self.param_scans += 1
+            off = p.get("offset", 0)
+            lim = p.get("limit", 128)
+            return {"params": self.params[off : off + lim]}
+        if action == "plugins.getParam":
+            row = self.params[p["param"]]
+            return {"value": row["value"], "value_string": row["value_string"]}
+        return {"ok": True}
+
+    def call_batch(self, actions):
+        out = []
+        for act, p in actions:
+            if act == "plugins.getParam":
+                row = self.params[p["param"]]
+                out.append({"ok": True, "result": {"value": row["value"], "value_string": row["value_string"]}})
+            elif act == "plugins.setParam":
+                self.params[p["param"]]["value"] = float(p["value"])
+                out.append({"ok": True, "result": {}})
+            else:
+                out.append({"ok": True, "result": {}})
+        return out
+
+
+def test_classify_parameters_respects_exclusions():
+    mapped = sound_design.classify_parameters(_serum_inventory())
+    assert mapped["filter_cutoff"]["idx"] == 7
+    assert mapped["filter_resonance"]["idx"] == 8
+    assert mapped["amp_attack"]["idx"] == 13  # NOT idx 11 (Filter Attack)!
+    assert mapped["amp_decay"]["idx"] == 14
+    assert mapped["amp_sustain"]["idx"] == 15
+    assert mapped["amp_release"]["idx"] == 16
+    assert mapped["osc_detune"]["idx"] == 2
+    assert mapped["osc_pitch"]["idx"] == 4
+    assert mapped["reverb_mix"]["idx"] == 21
+    assert mapped["master_volume"]["idx"] == 0
+
+
+def test_map_cache_shape_mutate_and_morph_roundtrip(tmp_path, monkeypatch):
+    monkeypatch.setenv("FLMCP_PLUGIN_MAP_CACHE", str(tmp_path / "maps.json"))
+    monkeypatch.setenv("FLMCP_PATCH_STORE_DIR", str(tmp_path / "patches"))
+    monkeypatch.setenv("FLMCP_TOOLSETS", "compact")
+
+    client_stub = FakeSynthClient("Serum")
+    monkeypatch.setattr(plugin_tools, "get_client", lambda: client_stub)
+
+    async def exercise():
+        async with Client(build_app()) as mcp:
+            # First scan builds cache; second call hits cache without re-scanning all params!
+            m1 = (await mcp.call_tool("fl_plugins", {"action": "map_controls", "args": {"index": 0}})).structured_content
+            assert m1["ok"] and not m1["from_cache"] and m1["mapped_count"] >= 18
+            m2 = (await mcp.call_tool("fl_plugins", {"action": "map_controls", "args": {"index": 0}})).structured_content
+            assert m2["ok"] and m2["from_cache"] is True
+            assert client_stub.param_scans == 1
+
+            # Save Snapshot A ("init").
+            s_a = (await mcp.call_tool("fl_plugins", {"action": "patch_morph", "args": {"action": "snapshot", "name": "init_pad", "index": 0}})).structured_content
+            assert s_a["ok"] and s_a["param_count"] == len(client_stub.params)
+
+            # Shape sound into warm_pad with lock_groups=['amp_env'] -> amp_attack stays untouched!
+            orig_attack = client_stub.params[13]["value"]
+            shaped = (await mcp.call_tool("fl_plugins", {
+                "action": "shape_sound",
+                "args": {"index": 0, "intent": "warm_pad", "lock_groups": ["amp_env"], "dry_run": False},
+            })).structured_content
+            assert shaped["ok"] and shaped["backup_snapshot"].startswith("pre-shape-warm_pad-")
+            assert client_stub.params[13]["value"] == orig_attack  # locked!
+            assert client_stub.params[21]["value"] > 0.35          # reverb raised!
+
+            # Save Snapshot B ("warm").
+            s_b = (await mcp.call_tool("fl_plugins", {"action": "patch_morph", "args": {"action": "snapshot", "name": "warm_pad_v1", "index": 0}})).structured_content
+            assert s_b["ok"]
+
+            # Morph halfway (t=0.5) between init_pad and warm_pad_v1!
+            morphed = (await mcp.call_tool("fl_plugins", {
+                "action": "patch_morph",
+                "args": {"action": "morph", "snapshot_a": "init_pad", "snapshot_b": "warm_pad_v1", "t": 0.5, "dry_run": False},
+            })).structured_content
+            assert morphed["ok"] and morphed["applied_count"] > 0
+            # Midpoint of reverb_mix (0.15 and warm value) sits cleanly between them.
+            assert 0.15 < client_stub.params[21]["value"] < 0.52
+
+            # Mutate keeps pitch & level locked by default!
+            pitch_before = client_stub.params[4]["value"]
+            vol_before = client_stub.params[0]["value"]
+            mut = (await mcp.call_tool("fl_plugins", {
+                "action": "patch_morph",
+                "args": {"action": "mutate", "index": 0, "amount": 0.25, "seed": 7, "dry_run": False},
+            })).structured_content
+            assert mut["ok"] and mut["locked_groups"] == ["level", "pitch"]
+            assert client_stub.params[4]["value"] == pitch_before
+            assert client_stub.params[0]["value"] == vol_before
+
+            # Restore Snapshot A returns exact initial reverb_mix.
+            rest = (await mcp.call_tool("fl_plugins", {
+                "action": "patch_morph",
+                "args": {"action": "restore", "name": "init_pad", "index": 0, "dry_run": False},
+            })).structured_content
+            assert rest["ok"] and abs(client_stub.params[21]["value"] - 0.15) < 1e-4
+
+            # Cross-plugin morph fails clearly.
+            sa = sound_design.load_patch_snapshot("init_pad")
+            sb = {**sa, "plugin": "Vital"}
+            with pytest.raises(ValueError, match="different plugins"):
+                sound_design.plan_morph_patches(sa, sb, t=0.5)
+
+    run(exercise)

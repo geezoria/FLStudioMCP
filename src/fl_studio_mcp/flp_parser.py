@@ -101,6 +101,33 @@ def _clips(raw, version, remaining):
     raise ValueError("Unrecognized Playlist record layout")
 
 
+def _decode_pattern_notes(raw, remaining):
+    """Decode FL Studio's 24-byte `FL_PatternNotes` (event 224) records."""
+    if not raw or len(raw) % 24:
+        return []
+    count = len(raw) // 24
+    if count > remaining:
+        raise ValueError("Pattern notes exceed inspection limit")
+    notes = []
+    for pos in range(0, len(raw), 24):
+        tick, flags, ch, length, key, _grp, fine, _u1, rel, mch, pan, vel, modx, mody = struct.unpack_from(
+            "<IHHIHHBBBBBBBB", raw, pos
+        )
+        notes.append({
+            "position_ticks": tick,
+            "length_ticks": length,
+            "channel": ch,
+            "midi": key,
+            "velocity": round(vel / 128.0, 3),
+            "pan": round((pan - 64) / 64.0, 3),
+            "color": mch & 0x0F,
+            "slide": bool(flags & 0x0008),
+            "porta": bool(flags & 0x0010),
+            "muted": bool(flags & 0x8000),
+        })
+    return notes
+
+
 def _arrangement(index):
     return {"index": index, "name": None, "tracks": [], "clips": [], "markers": []}
 
@@ -146,6 +173,12 @@ def _inspect(data):
             marker = None
         elif key == 193 and pattern is not None:
             pattern["name"] = _string(raw, unicode)
+        elif key == 224 and pattern is not None:
+            decoded = _decode_pattern_notes(raw, _MAX_RECORDS - records)
+            if decoded:
+                pattern.setdefault("notes", []).extend(decoded)
+                pattern["note_count"] = len(pattern["notes"])
+                records += len(decoded)
         elif key == 64:
             channel = {"index": value, "name": None, "plugin": None, "sample_path": None,
                        "mixer_track": None}

@@ -1,0 +1,647 @@
+"""Offline FL Studio `.flp` Song & Template Compiler / Mutator (v2).
+
+Builds a brand-new `.flp` project from scratch (or enriches an existing `.flp`
+copy-on-write) with:
+- Sampler / Audio Clip channels pointing to real local WAV samples
+- Stock FL generator channels (e.g. 3x Osc, FLEX, Sytrus, FPC)
+- Binary `FL_PatternNotes` (event 224, exact 24-byte FL 20–26 note layout)
+- Multi-section Playlist arrangements (`sections` shorthand or explicit clips + markers)
+- Named & routed Mixer tracks
+
+Refuses to overwrite any `source_path` in place, round-trip verifies every built
+binary through `flp_parser._inspect()`, and publishes atomically on disk.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import struct
+import tempfile
+from pathlib import Path
+from typing import Any
+
+from . import flp_parser, flp_writer
+
+_DEFAULT_FL_VERSION = "26.1.0.5528"
+_DEFAULT_PPQ = 96
+_DEFAULT_CHANNEL_COLOR_BGR = 0x006A645C  # neutral FL gray-blue
+
+_CHANNEL_KIND_TO_TYPE = {
+    "sampler": 0,
+    "generator": 2,
+    "audio_clip": 4,
+}
+
+_NAMED_COLORS_RGB: dict[str, int] = {
+    "red": 0xE04040,
+    "orange": 0xF08C28,
+    "yellow": 0xE6C838,
+    "green": 0x48B858,
+    "teal": 0x28A898,
+    "cyan": 0x30B8E0,
+    "blue": 0x4480E8,
+    "purple": 0x9858E0,
+    "pink": 0xE058A8,
+    "gray": 0x707880,
+    "grey": 0x707880,
+}
+
+
+def _color_to_fl_bgr(value: str | int | None) -> int:
+    if value is None:
+        return _DEFAULT_CHANNEL_COLOR_BGR
+    if isinstance(value, int):
+        rgb = max(0, min(0xFFFFFF, value))
+    else:
+        text = str(value).strip().lower()
+        if text in _NAMED_COLORS_RGB:
+            rgb = _NAMED_COLORS_RGB[text]
+        elif text.startswith("#") and len(text) == 7:
+            rgb = int(text[1:], 16)
+        else:
+            raise ValueError(f"Unsupported color {value!r}; use '#RRGGBB' or a named color")
+    r = (rgb >> 16) & 0xFF
+    g = (rgb >> 8) & 0xFF
+    b = rgb & 0xFF
+    return (b << 16) | (g << 8) | r
+
+
+def encode_pattern_note(
+    *,
+    position_ticks: int,
+    length_ticks: int,
+    channel: int,
+    midi: int,
+    velocity: float = 0.78,
+    pan: float = 0.0,
+    color: int = 0,
+    slide: bool = False,
+    porta: bool = False,
+    muted: bool = False,
+    fine_pitch: int = 120,
+    release: int = 64,
+    mod_x: int = 128,
+    mod_y: int = 128,
+) -> bytes:
+    """Encode one note into FL Studio's exact 24-byte `FL_PatternNotes` (event 224) record."""
+    if position_ticks < 0:
+        raise ValueError("position_ticks must be >= 0")
+    if length_ticks < 0:
+        raise ValueError("length_ticks must be >= 0")
+    if not 0 <= channel <= 65535:
+        raise ValueError("channel must be between 0 and 65535")
+    if not 0 <= midi <= 127:
+        raise ValueError("midi note must be between 0 and 127")
+    flags = 0x4000
+    if slide:
+        flags |= 0x0008
+    if porta:
+        flags |= 0x0010
+    if muted:
+        flags |= 0x8000
+    vel_byte = max(0, min(128, int(round(float(velocity) * 128.0))))
+    pan_byte = max(0, min(128, int(round(float(pan) * 64.0 + 64.0))))
+    col_byte = max(0, min(15, int(color)))
+    return struct.pack(
+        "<IHHIHHBBBBBBBB",
+        int(position_ticks),
+        flags,
+        int(channel),
+        int(length_ticks),
+        int(midi),
+        0,  # group
+        max(0, min(240, int(fine_pitch))),
+        0,
+        max(0, min(128, int(release))),
+        col_byte,
+        pan_byte,
+        vel_byte,
+        max(0, min(255, int(mod_x))),
+        max(0, min(255, int(mod_y))),
+    )
+
+
+def _encode_channel_events(
+    index: int,
+    spec: dict[str, Any],
+    *,
+    unicode: bool = True,
+) -> bytes:
+    kind = str(spec.get("kind", "sampler")).strip().lower()
+    if kind not in _CHANNEL_KIND_TO_TYPE:
+        raise ValueError(f"Unsupported channel kind {kind!r}; choose from {', '.join(_CHANNEL_KIND_TO_TYPE)}")
+    ch_type = _CHANNEL_KIND_TO_TYPE[kind]
+    name = str(spec.get("name") or f"Channel {index + 1}").strip()
+    plugin = str(spec.get("plugin") or "").strip()
+    sample_path = spec.get("sample_path")
+    if sample_path is not None:
+        sample_path = str(sample_path).strip()
+    mixer_track = spec.get("mixer_track")
+    if mixer_track is not None:
+        mixer_track = int(mixer_track)
+        if not 0 <= mixer_track <= 500:
+            raise ValueError(f"mixer_track must be 0..500, got {mixer_track}")
+    color_bgr = _color_to_fl_bgr(spec.get("color"))
+
+    enc = flp_writer._encode_event
+    s_enc = flp_writer._encode_string
+    chunks = [
+        enc(64, index),                         # FL_NewChan (uint16)
+        enc(21, ch_type),                       # FL_ChanType (uint8: 0=Sampler, 2=Generator, 4=AudioClip)
+        enc(201, s_enc(plugin, unicode)),       # FL_PluginName
+        enc(203, s_enc(name, unicode)),         # FL_ChanName
+        enc(128, color_bgr),                    # FL_Color (uint32 BGR)
+        enc(0, 1),                              # FL_ChanEnabled = 1
+    ]
+    if sample_path:
+        chunks.append(enc(196, s_enc(sample_path, unicode)))  # FL_SamplePath
+    if mixer_track is not None:
+        chunks.append(enc(104, mixer_track))    # FL_FXTrack (int16)
+    return b"".join(chunks)
+
+
+def _encode_pattern_events(
+    pat_spec: dict[str, Any],
+    *,
+    ppq: int,
+    beats_per_bar: float,
+    unicode: bool = True,
+) -> bytes:
+    index = int(pat_spec["index"])
+    if index < 1:
+        raise ValueError(f"Pattern index must be >= 1, got {index}")
+    name = pat_spec.get("name")
+    notes_in = pat_spec.get("notes") or []
+    ticks_per_bar = ppq * beats_per_bar
+    enc = flp_writer._encode_event
+    s_enc = flp_writer._encode_string
+
+    chunks = [enc(65, index)]  # FL_NewPat
+    if name:
+        chunks.append(enc(193, s_enc(str(name), unicode)))  # FL_PatName
+
+    if notes_in:
+        note_bytes = bytearray()
+        for n in notes_in:
+            if "position_ticks" in n:
+                pos = int(n["position_ticks"])
+            else:
+                # 0-based start_bar inside a pattern (matching Piano Roll convention).
+                bar_val = float(n.get("start_bar", n.get("time_bars", 0.0)))
+                if not math.isfinite(bar_val) or bar_val < 0:
+                    raise ValueError(f"Invalid note start_bar {bar_val!r}")
+                pos = int(round(bar_val * ticks_per_bar))
+            if "length_ticks" in n:
+                length = int(n["length_ticks"])
+            else:
+                dur_bars = float(n.get("length_bars", n.get("duration_bars", 0.25)))
+                if not math.isfinite(dur_bars) or dur_bars < 0:
+                    raise ValueError(f"Invalid note length_bars {dur_bars!r}")
+                length = int(round(dur_bars * ticks_per_bar))
+            note_bytes.extend(
+                encode_pattern_note(
+                    position_ticks=pos,
+                    length_ticks=length,
+                    channel=int(n.get("channel", 0)),
+                    midi=int(n["midi"]),
+                    velocity=float(n.get("velocity", 0.78)),
+                    pan=float(n.get("pan", 0.0)),
+                    color=int(n.get("color", 0)),
+                    slide=bool(n.get("slide", False)),
+                    porta=bool(n.get("porta", False)),
+                    muted=bool(n.get("muted", False)),
+                )
+            )
+        chunks.append(enc(224, bytes(note_bytes)))
+    return b"".join(chunks)
+
+
+def _expand_sections(
+    sections: list[dict[str, Any]],
+    *,
+    default_pattern_bars: float = 4.0,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Expand high-level song `sections` into Playlist `placements` and timeline `markers`."""
+    placements: list[dict[str, Any]] = []
+    markers: list[dict[str, Any]] = []
+    cursor_bar = 1.0
+    for sec in sections:
+        name = str(sec.get("name") or "").strip()
+        bars = float(sec.get("bars", default_pattern_bars))
+        if not math.isfinite(bars) or bars <= 0:
+            raise ValueError(f"Section {name!r} bars must be > 0")
+        if name:
+            marker: dict[str, Any] = {"name": name, "bar": cursor_bar}
+            if "numerator" in sec and "denominator" in sec:
+                marker["numerator"] = int(sec["numerator"])
+                marker["denominator"] = int(sec["denominator"])
+            markers.append(marker)
+        pat_items = sec.get("patterns") or []
+        for lane_offset, item in enumerate(pat_items, start=1):
+            if isinstance(item, int):
+                pat_idx = item
+                track = lane_offset
+                pat_len = float(sec.get("pattern_bars", min(bars, default_pattern_bars)))
+            elif isinstance(item, dict):
+                pat_idx = int(item["pattern"])
+                track = int(item.get("track", lane_offset))
+                pat_len = float(item.get("length_bars", min(bars, default_pattern_bars)))
+            else:
+                raise ValueError("Section pattern entry must be an int pattern index or dict")
+            if pat_len <= 0:
+                raise ValueError("Section pattern length_bars must be > 0")
+            # Tile the pattern cleanly across the section's bars.
+            rem = bars
+            cur = cursor_bar
+            while rem > 1e-6:
+                clip_len = min(pat_len, rem)
+                placements.append({
+                    "pattern": pat_idx,
+                    "track": track,
+                    "start_bar": cur,
+                    "length_bars": clip_len,
+                })
+                cur += clip_len
+                rem -= clip_len
+        cursor_bar += bars
+    return placements, markers
+
+
+def _build_fresh_flp_bytes(
+    *,
+    tempo: float = 128.0,
+    ppq: int = _DEFAULT_PPQ,
+    title: str | None = None,
+    author: str | None = None,
+    genre: str | None = None,
+    channels: list[dict[str, Any]],
+    patterns: list[dict[str, Any]],
+    placements: list[dict[str, Any]],
+    markers: list[dict[str, Any]],
+    track_names: dict[str, str] | None = None,
+    mixer_tracks: dict[str, str] | None = None,
+    beats_per_bar: float = 4.0,
+) -> bytes:
+    """Compile a valid standalone FL Studio 26 `.flp` binary from scratch."""
+    if not math.isfinite(tempo) or not 10.0 <= tempo <= 999.0:
+        raise ValueError("tempo must be finite and between 10 and 999 BPM")
+    if ppq not in (24, 48, 72, 96, 120, 144, 168, 192, 384, 768, 960):
+        raise ValueError(f"Unsupported PPQ {ppq}; standard FL values are 96, 192, 384, etc.")
+
+    enc = flp_writer._encode_event
+    s_enc = flp_writer._encode_string
+    body = bytearray()
+
+    # 1. Header metadata events (FL 26 UTF-16LE unicode mode).
+    body.extend(enc(199, (_DEFAULT_FL_VERSION + "\0").encode("ascii")))  # FL_Version
+    body.extend(enc(156, int(round(tempo * 1000.0))))                    # FL_FineTempo
+    if title:
+        body.extend(enc(194, s_enc(title, True)))
+    if author:
+        body.extend(enc(207, s_enc(author, True)))
+    if genre:
+        body.extend(enc(206, s_enc(genre, True)))
+
+    # 2. Channels (ensure at least one Sampler channel if none specified).
+    ch_specs = list(channels) if channels else [{"name": "Sampler", "kind": "sampler", "mixer_track": 1}]
+    for idx, ch in enumerate(ch_specs):
+        body.extend(_encode_channel_events(idx, ch, unicode=True))
+
+    # 3. Patterns + binary 24-byte notes.
+    for pat in patterns:
+        body.extend(_encode_pattern_events(pat, ppq=ppq, beats_per_bar=beats_per_bar, unicode=True))
+
+    # 4. Arrangement 0 (Playlist tracks, clips, timeline markers).
+    body.extend(enc(99, 0))
+    body.extend(enc(241, s_enc("Arrangement", True)))
+
+    if track_names:
+        for k_str, label in sorted(track_names.items(), key=lambda kv: int(kv[0])):
+            t_idx = int(k_str)
+            if t_idx < 1 or t_idx > 500:
+                raise ValueError(f"Playlist track index out of range: {t_idx}")
+            body.extend(enc(238, struct.pack("<I", t_idx)))
+            body.extend(enc(239, s_enc(str(label), True)))
+
+    if placements:
+        clip_buf = bytearray()
+        ticks_per_bar = ppq * beats_per_bar
+        for item in placements:
+            pat_num = int(item["pattern"])
+            lane = int(item.get("track", 1))
+            if "position_ticks" in item:
+                pos_ticks = int(item["position_ticks"])
+            else:
+                pos_ticks = int(round((float(item.get("start_bar", 1.0)) - 1.0) * ticks_per_bar))
+            if "length_ticks" in item:
+                len_ticks = int(item["length_ticks"])
+            else:
+                len_ticks = int(round(float(item.get("length_bars", 4.0)) * ticks_per_bar))
+            repeat = int(item.get("repeat", 1))
+            step = (
+                int(item["step_ticks"])
+                if "step_ticks" in item
+                else int(round(float(item.get("step_bars", 0.0)) * ticks_per_bar)) or len_ticks
+            )
+            for rep in range(repeat):
+                clip_buf.extend(
+                    flp_writer._build_pattern_clip(
+                        88,
+                        500,
+                        pattern=pat_num,
+                        track=lane,
+                        position_ticks=pos_ticks + rep * step,
+                        length_ticks=len_ticks,
+                        template=None,
+                    )
+                )
+        body.extend(enc(233, bytes(clip_buf)))
+    else:
+        body.extend(enc(233, b""))
+
+    ticks_per_bar = ppq * beats_per_bar
+    for m in markers:
+        pos_ticks = (
+            int(m["position_ticks"])
+            if "position_ticks" in m
+            else int(round((float(m.get("bar", 1.0)) - 1.0) * ticks_per_bar))
+        )
+        body.extend(enc(148, flp_writer._MARKER_BASE + pos_ticks))
+        if "numerator" in m and "denominator" in m:
+            body.extend(enc(33, int(m["numerator"])))
+            body.extend(enc(34, int(m["denominator"])))
+        body.extend(enc(205, s_enc(str(m["name"]), True)))
+
+    # 5. Mixer track definitions (Master + highest referenced insert, at least 16 inserts).
+    max_insert = 16
+    for ch in ch_specs:
+        mt = ch.get("mixer_track")
+        if isinstance(mt, int) and mt > max_insert:
+            max_insert = mt
+    mixer_map: dict[int, str] = {}
+    if mixer_tracks:
+        for k_str, label in mixer_tracks.items():
+            idx = int(k_str)
+            if idx < 0 or idx > 500:
+                raise ValueError(f"Mixer track index out of range: {idx}")
+            mixer_map[idx] = str(label)
+            if idx > max_insert:
+                max_insert = idx
+    for idx in range(0, max_insert + 1):
+        label = mixer_map.get(idx)
+        if idx == 0 and not label:
+            label = "Master"
+        if label:
+            body.extend(enc(204, s_enc(label, True)))
+        body.extend(enc(236, bytes(12)))  # minimal mixer track params chunk
+
+    header = b"FLhd" + struct.pack("<IHHH", 6, 0, len(ch_specs), ppq)
+    return header + b"FLdt" + struct.pack("<I", len(body)) + bytes(body)
+
+
+def _patch_existing_flp_bytes(
+    source_bytes: bytes,
+    *,
+    tempo: float | None = None,
+    title: str | None = None,
+    author: str | None = None,
+    genre: str | None = None,
+    channels: list[dict[str, Any]] | None = None,
+    patterns: list[dict[str, Any]] | None = None,
+    placements: list[dict[str, Any]] | None = None,
+    markers: list[dict[str, Any]] | None = None,
+    track_names: dict[str, str] | None = None,
+    replace_clips: bool = False,
+    beats_per_bar: float = 4.0,
+) -> bytes:
+    """Enrich an existing `.flp` binary while preserving all untouched FL chunks verbatim."""
+    inspected = flp_parser._inspect(source_bytes)
+    ppq = int(inspected["ppq"])
+    version_str = inspected.get("fl_version") or _DEFAULT_FL_VERSION
+    version = tuple(int(v) for v in __import__("re").findall(r"\d+", version_str)[:3])
+    unicode = version >= (11, 5)
+    enc = flp_writer._encode_event
+    s_enc = flp_writer._encode_string
+
+    events = list(flp_parser._iter_raw_events(memoryview(source_bytes)[22:]))
+    existing_ch_count = len(inspected["channels"])
+    extra_channels = list(channels or [])
+    extra_patterns = list(patterns or [])
+
+    # Rebuild body: replace tempo/metadata if provided, insert new channels after last channel,
+    # insert new patterns before arrangements/mixer.
+    new_body = bytearray()
+    wrote_tempo = False
+    wrote_meta: set[int] = set()
+    meta_values = {
+        194: title,
+        207: author,
+        206: genre,
+    }
+
+    # Find insertion positions: right before first arrangement (key 99) or mixer (key 236/204).
+    insert_before_idx = len(events)
+    for i, (k, _, _) in enumerate(events):
+        if k in (99, 236, 204):
+            insert_before_idx = i
+            break
+
+    for i, (key, _raw, raw_event) in enumerate(events):
+        if i == insert_before_idx:
+            # Append new channels and new patterns cleanly before arrangements/mixer.
+            for offset, ch in enumerate(extra_channels):
+                new_body.extend(_encode_channel_events(existing_ch_count + offset, ch, unicode=unicode))
+            for pat in extra_patterns:
+                new_body.extend(_encode_pattern_events(pat, ppq=ppq, beats_per_bar=beats_per_bar, unicode=unicode))
+
+        if key == 156 and tempo is not None:
+            new_body.extend(enc(156, int(round(tempo * 1000.0))))
+            wrote_tempo = True
+            continue
+        if key in meta_values and meta_values[key] is not None:
+            new_body.extend(enc(key, s_enc(str(meta_values[key]), unicode)))
+            wrote_meta.add(key)
+            continue
+        new_body.extend(bytes(raw_event))
+
+    if insert_before_idx == len(events):
+        for offset, ch in enumerate(extra_channels):
+            new_body.extend(_encode_channel_events(existing_ch_count + offset, ch, unicode=unicode))
+        for pat in extra_patterns:
+            new_body.extend(_encode_pattern_events(pat, ppq=ppq, beats_per_bar=beats_per_bar, unicode=unicode))
+
+    # Prepend tempo/meta right after version event if they weren't already present.
+    prefix_extra = bytearray()
+    if tempo is not None and not wrote_tempo:
+        prefix_extra.extend(enc(156, int(round(tempo * 1000.0))))
+    for mkey, mval in meta_values.items():
+        if mval is not None and mkey not in wrote_meta:
+            prefix_extra.extend(enc(mkey, s_enc(str(mval), unicode)))
+    if prefix_extra:
+        # Place right after the first FL_Version (199) event if present.
+        re_events = list(flp_parser._iter_raw_events(memoryview(new_body)))
+        patched = bytearray()
+        injected = False
+        for k, _, raw_ev in re_events:
+            patched.extend(bytes(raw_ev))
+            if k == 199 and not injected:
+                patched.extend(prefix_extra)
+                injected = True
+        if not injected:
+            patched = prefix_extra + patched
+        new_body = patched
+
+    total_ch = existing_ch_count + len(extra_channels)
+    size, fmt, _old_cnt, hdr_ppq = struct.unpack_from("<IHHH", source_bytes, 4)
+    rebuilt = b"FLhd" + struct.pack("<IHHH", size, fmt, total_ch, hdr_ppq) + b"FLdt" + struct.pack("<I", len(new_body)) + bytes(new_body)
+
+    # Apply arrangement placements / markers / track names via proven `flp_writer` engine if requested.
+    if placements or markers or track_names:
+        with tempfile.TemporaryDirectory(prefix="flmcp-flp-build-") as td:
+            tmp_in = Path(td) / "stage.flp"
+            tmp_out = Path(td) / "arranged.flp"
+            tmp_in.write_bytes(rebuilt)
+            arr_res = flp_writer.arrange_flp(
+                tmp_in,
+                tmp_out,
+                placements=placements,
+                markers=markers,
+                track_names=track_names,
+                beats_per_bar=beats_per_bar,
+                replace_clips=replace_clips,
+                overwrite=True,
+                dry_run=False,
+            )
+            if not arr_res.get("ok"):
+                raise ValueError(arr_res.get("error") or "Arrangement patching failed")
+            rebuilt = tmp_out.read_bytes()
+
+    return rebuilt
+
+
+def build_flp(
+    output_path: str | Path,
+    *,
+    source_path: str | Path | None = None,
+    tempo: float | None = None,
+    ppq: int = _DEFAULT_PPQ,
+    title: str | None = None,
+    author: str | None = None,
+    genre: str | None = None,
+    channels: list[dict[str, Any]] | None = None,
+    patterns: list[dict[str, Any]] | None = None,
+    sections: list[dict[str, Any]] | None = None,
+    placements: list[dict[str, Any]] | None = None,
+    markers: list[dict[str, Any]] | None = None,
+    track_names: dict[str, str] | None = None,
+    mixer_tracks: dict[str, str] | None = None,
+    beats_per_bar: float = 4.0,
+    replace_clips: bool = False,
+    overwrite: bool = False,
+    dry_run: bool = True,
+) -> dict[str, Any]:
+    """Build a new `.flp` from scratch or enrich an existing `.flp` copy-on-write."""
+    if not math.isfinite(beats_per_bar) or beats_per_bar <= 0:
+        raise ValueError("beats_per_bar must be finite and > 0")
+    out_file = Path(output_path).expanduser().resolve()
+    if out_file.suffix.lower() != ".flp":
+        raise ValueError("output_path must end with .flp")
+
+    src_file: Path | None = None
+    if source_path is not None:
+        src_file = Path(source_path).expanduser().resolve()
+        if not src_file.is_file():
+            raise ValueError(f"source_path not found: {src_file}")
+        if src_file == out_file:
+            raise ValueError("Refusing to overwrite source_path in place; choose a distinct output_path")
+
+    if out_file.exists() and not overwrite and not dry_run:
+        raise ValueError(f"output_path already exists: {out_file} (pass overwrite=True to replace)")
+
+    all_placements = list(placements or [])
+    all_markers = list(markers or [])
+    if sections:
+        sec_clips, sec_markers = _expand_sections(sections)
+        all_placements.extend(sec_clips)
+        all_markers.extend(sec_markers)
+
+    if src_file is not None:
+        built = _patch_existing_flp_bytes(
+            src_file.read_bytes(),
+            tempo=tempo,
+            title=title,
+            author=author,
+            genre=genre,
+            channels=channels,
+            patterns=patterns,
+            placements=all_placements,
+            markers=all_markers,
+            track_names=track_names,
+            replace_clips=replace_clips,
+            beats_per_bar=beats_per_bar,
+        )
+    else:
+        built = _build_fresh_flp_bytes(
+            tempo=128.0 if tempo is None else float(tempo),
+            ppq=ppq,
+            title=title,
+            author=author,
+            genre=genre,
+            channels=list(channels or []),
+            patterns=list(patterns or []),
+            placements=all_placements,
+            markers=all_markers,
+            track_names=track_names,
+            mixer_tracks=mixer_tracks,
+            beats_per_bar=beats_per_bar,
+        )
+
+    # Mandatory round-trip parse verification before writing any bytes to disk.
+    verified = flp_parser._inspect(built)
+    if not verified.get("ok"):
+        raise ValueError(f"Round-trip FLP verification failed: {verified.get('error')}")
+
+    if not dry_run:
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".flmcp-build-", suffix=".flp", dir=str(out_file.parent))
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(built)
+            os.replace(tmp_name, out_file)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+
+    total_notes = sum(int(p.get("note_count", 0)) for p in verified["patterns"])
+    arr0 = verified["arrangements"][0] if verified["arrangements"] else {"clips": [], "markers": [], "tracks": []}
+    return {
+        "ok": True,
+        "dry_run": dry_run,
+        "mode": "enrich_copy" if src_file is not None else "compile_new",
+        "source_path": str(src_file) if src_file is not None else None,
+        "output_path": str(out_file),
+        "bytes": len(built),
+        "verified": {
+            "fl_version": verified["fl_version"],
+            "ppq": verified["ppq"],
+            "tempo": verified["tempo"],
+            "title": verified["title"],
+            "channel_count": len(verified["channels"]),
+            "pattern_count": len(verified["patterns"]),
+            "note_count": total_notes,
+            "clip_count": len(arr0["clips"]),
+            "marker_count": len(arr0["markers"]),
+            "mixer_track_count": len(verified["mixer_tracks"]),
+            "warnings": verified["warnings"],
+        },
+        "hint": (
+            "Preview verified via round-trip parse. Re-run with dry_run=False to write the `.flp`, "
+            "then open it in FL Studio or render offline with `project_render`."
+            if dry_run
+            else "Saved and verified `.flp`. Open it in FL Studio or bounce audio offline via `project_render`."
+        ),
+    }

@@ -66,9 +66,13 @@ def register(
         """Check FL Studio MIDI bridge connectivity and piano-roll script availability.
 
         Call this first at the start of a session to verify that FL Studio is running,
-        check for bridge version mismatches, and list available capability groups.
-        Use `fl_bridge_info` for low-level runtime details once online, or `fl_reconnect`
-        to reset a stale transport handle; never raises when the bridge is offline.
+        detect bridge version mismatches, and list available capability groups. Use
+        `fl_project` (`action='bridge_info'` or `action='reconnect'`, or the flat
+        `fl_bridge_info` / `fl_reconnect` tools when enabled) for low-level runtime
+        details or resetting a stale MIDI wake handle.
+
+        Read-only; never modifies FL Studio state and never raises when FL Studio is
+        offline. Returns `{midi_bridge, piano_roll, available_capabilities}`.
         """
         midi = _midi_status()
         pr = _piano_roll_status()
@@ -201,11 +205,16 @@ def register(
 
     @tools.read("List fLMCP Toolsets")
     def fl_list_toolsets() -> dict[str, Any]:
-        """Report enabled fLMCP tool groups, presets, disabled tools, and startup configuration.
+        """List enabled fLMCP toolsets, presets, compact router status, disabled tools, and startup configuration.
 
-        Use when a workflow needs tools that may be filtered out by `FLMCP_TOOLSETS` or
-        `FLMCP_DISABLE_TOOLS`, or to guide users toward smaller presets (`compact`, `lean`, `core`, `mix`).
-        Runs locally on the MCP server without requiring FL Studio to be running.
+        Use to inspect which toolsets or compact domain routers are active before changing
+        the exposed surface. Use `fl_search_tools` to find specific action names and parameter
+        lists across the full 224-tool catalog, or `fl_enable_toolsets` to load/unload groups
+        dynamically at runtime.
+
+        Read-only; runs locally in memory with no FL Studio connection required and never
+        mutates project or server state. Returns `{selection, presets, groups, disabled_tools,
+        unsupported_tools, enabled_tool_count, configuration}`.
         """
         return describe_toolsets()
 
@@ -213,11 +222,11 @@ def register(
     def fl_search_tools(
         query: Annotated[
             str,
-            Field(description="Case-insensitive keywords matched against tool names, groups, titles, and descriptions across the full catalog (even currently unloaded groups). Empty returns all matching `group`."),
+            Field(description="Case-insensitive keywords matched against tool names, groups, titles, and descriptions across the full catalog (even currently unloaded groups). Empty string lists all tools matching `group`."),
         ] = "",
         group: Annotated[
             str | None,
-            Field(description="Optional single tool group filter (e.g. 'mixer', 'piano_roll', 'audio', 'project'). Omit to search all 15 groups."),
+            Field(description="Optional single tool group filter (one of: meta, transport, patterns, channels, mixer, plugins, playlist, arrangement, automation, project, ui, piano_roll, generators, voice, audio). Omit to search all 15 groups."),
         ] = None,
         include_params: Annotated[
             bool,
@@ -225,14 +234,21 @@ def register(
         ] = True,
         limit: Annotated[
             int,
-            Field(description="Maximum number of matching tools to return (default 25, >= 1)."),
+            Field(description="Maximum number of matching tools to return (default 25, must be >= 1)."),
         ] = 25,
     ) -> dict[str, Any]:
-        """Search all fLMCP tools (including unloaded groups) by keyword or group without expanding full JSON schemas into context.
+        """Search all fLMCP tools (including unloaded groups) by keyword or group without expanding full schemas into context.
 
-        Ideal when running in `compact`, `core`, `lean`, or `mix` presets: find the exact tool
-        name and parameter list first, then either invoke it through a `compact` domain router
-        or activate its group dynamically via `fl_enable_toolsets`. Runs locally with FL closed.
+        Use in `compact` (default) or focused presets (`core`, `lean`, `mix`) to find the exact
+        action name, parameter list, and compact `router`/`router_action` target before invoking
+        a domain router or activating full typed tools via `fl_enable_toolsets`. Use
+        `fl_list_toolsets` instead to inspect active presets and group counts.
+
+        Read-only; runs locally in memory with FL Studio closed and never modifies state. Raises
+        a tool error if `limit < 1` or `group` is unrecognized. Returns `{total_matches,
+        returned, compact_active, tools}` where each item includes `name`, `group`, `title`,
+        `enabled`, `read_only`, `destructive`, `summary`, optional `params`, and (when compact
+        is active) `router` + `router_action`.
         """
         if search_tools is None:
             return {"ok": False, "error": "Tool catalog search is unavailable in this registration context"}
@@ -247,14 +263,21 @@ def register(
         ] = None,
         disable: Annotated[
             list[str] | None,
-            Field(description="Optional list of tool group names, presets (including `'compact'`), or exact tool names to unregister from this session. Core discovery tools always remain enabled."),
+            Field(description="Optional list of tool group names, presets (including `'compact'`), or exact tool names to unregister from this session. Core discovery tools (`fl_ping`, `fl_list_toolsets`, `fl_search_tools`, `fl_enable_toolsets`) always remain enabled."),
         ] = None,
     ) -> dict[str, Any]:
-        """Dynamically add or remove fLMCP tool groups, presets, or individual tools at runtime and notify the MCP client (`tools/list_changed`).
+        """Add or remove fLMCP tool groups, presets, or individual tools dynamically on the live session and emit `tools/list_changed`.
 
-        Lets you start with a tiny token footprint (`FLMCP_TOOLSETS=compact` or `core`) and
-        pull in full typed tool schemas only when a task needs them, without restarting the MCP
-        server. Always respects `FLMCP_DISABLE_TOOLS` environment exclusions.
+        Use when you want full individually-typed tool schemas for a specific domain instead of
+        calling the default compact routers (`fl_mixer`, `fl_piano_roll`, etc.), or to unload
+        groups to save context tokens. Use `fl_list_toolsets` to inspect active groups and
+        `fl_search_tools` to look up exact tool names first.
+
+        Mutates only this MCP server session's registered tool surface (idempotent for already
+        enabled/disabled targets; never alters FL Studio project state or files). Respects
+        `FLMCP_DISABLE_TOOLS` exclusions and protects core discovery tools from removal. Raises
+        a tool error if both `enable` and `disable` are empty or contain an unknown name; returns
+        `{ok, added, removed, changed, enabled_tool_count, notified}`.
         """
         if manage_toolsets is None:
             return {"ok": False, "error": "Dynamic toolset management is unavailable in this registration context"}

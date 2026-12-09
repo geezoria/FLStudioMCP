@@ -5,7 +5,7 @@
   "display_name": "fLMCP — FL Studio",
   "version": "0.8.0",
   "description": "Control FL Studio 2024–2026: transport, mixer, channels, plugins, piano roll and music generators.",
-  "long_description": "fLMCP lets Claude drive a running FL Studio: set the tempo, program step sequences, write and edit chords and melodies in the piano roll, mix with scoped checkpoints, live loopback loudness, sidechain macros and gain staging, load effects and .fst presets by name, render saved projects, inspect/arrange .flp files offline and more (213 default tools, or 16 in compact mode).\n\n**One-time FL setup.** FL Studio talks to fLMCP through a small MIDI controller script. Close FL Studio, run `uvx flmcp-studio install --no-clients` (on Windows, add `--install-loopmidi` or install loopMIDI first so the installer can create the `fLMCP` port), start FL Studio again and check with `uvx flmcp-studio doctor`. The README covers macOS.\n\nThis bundle runs the `flmcp-studio` package from PyPI with uv.",
+  "long_description": "fLMCP lets Claude drive a running FL Studio: set the tempo, program step sequences, write and edit chords and melodies in the piano roll, run closed-loop reference matching and auto-unmasking, index/search local sample packs by key/BPM/similarity, sculpt and morph any VST synth, compile complete .flp songs offline, and more (14 compact router + discovery tools by default, or 224 flat typed tools via FLMCP_TOOLSETS=all).\n\n**One-time FL setup.** FL Studio talks to fLMCP through a small MIDI controller script. Close FL Studio, run `uvx flmcp-studio install --no-clients` (on Windows, add `--install-loopmidi` or install loopMIDI first so the installer can create the `fLMCP` port), start FL Studio again and check with `uvx flmcp-studio doctor`. The README covers macOS.\n\nThis bundle runs the `flmcp-studio` package from PyPI with uv.",
   "author": {
     "name": "geezoria",
     "url": "https://github.com/geezoria"
@@ -59,8 +59,8 @@
     "toolsets": {
       "type": "string",
       "title": "Tool groups",
-      "description": "Comma-separated groups or presets to expose: all, compact, core, lean, mix, transport, mixer, channels, piano_roll, ... Use 'compact' (~5.3k tokens), 'lean', or 'mix' for small context windows.",
-      "default": "all",
+      "description": "Comma-separated groups or presets to expose: compact (default: 14 tools, ~7k tokens), all (213 flat tools), core, lean, mix, transport, mixer, channels, piano_roll, ...",
+      "default": "compact",
       "required": false
     },
     "timeout": {

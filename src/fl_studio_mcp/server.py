@@ -67,23 +67,32 @@ def build_app() -> MCPServer:
         params = ctx.params or {}
         tool_name = params.get("name") if ctx.method == "tools/call" else None
         tool_args = params.get("arguments") if ctx.method == "tools/call" else None
-        if tool_name == "mixer_bulk":
-            pattern = tool_args.get("name_pattern") if isinstance(tool_args, dict) else None
-            if isinstance(pattern, str):
-                try:
-                    compiled = _compile_bulk_pattern(pattern)
-                except ValueError as exc:
-                    err = f"ValueError: {exc}"
-                    journal.record(tool_name, tool_args, ok=False, error=err)
-                    return CallToolResult(is_error=True, content=[TextContent(type="text", text=err)])
-                token = _PREFLIGHT_BULK_PATTERN.set((pattern, compiled))
-                try:
-                    async with fl_state_lock:
-                        outcome = await call_next(ctx)
-                finally:
-                    _PREFLIGHT_BULK_PATTERN.reset(token)
+        pattern = None
+        if tool_name == "mixer_bulk" and isinstance(tool_args, dict):
+            pattern = tool_args.get("name_pattern")
+        elif tool_name == "fl_mixer" and isinstance(tool_args, dict):
+            act = str(tool_args.get("action") or "").strip().lower()
+            inner_args = tool_args.get("args")
+            if act in {"bulk", "mixer_bulk"} and isinstance(inner_args, dict):
+                pattern = inner_args.get("name_pattern")
+        if isinstance(pattern, str):
+            try:
+                compiled = _compile_bulk_pattern(pattern)
+            except ValueError as exc:
+                err = f"ValueError: {exc}"
+                rec_name = "mixer_bulk" if tool_name == "fl_mixer" else tool_name
+                rec_args = tool_args.get("args") if tool_name == "fl_mixer" and isinstance(tool_args, dict) else tool_args
+                journal.record(rec_name, rec_args if isinstance(rec_args, dict) else {}, ok=False, error=err)
+                return CallToolResult(is_error=True, content=[TextContent(type="text", text=err)])
+            token = _PREFLIGHT_BULK_PATTERN.set((pattern, compiled))
+            try:
+                async with fl_state_lock:
+                    outcome = await call_next(ctx)
+            finally:
+                _PREFLIGHT_BULK_PATTERN.reset(token)
+            if isinstance(tool_name, str):
                 _record_call_outcome(journal, tool_name, tool_args, outcome)
-                return outcome
+            return outcome
         # MCP 2 runs sync handlers in worker threads. The piano-roll request and
         # state files, selected channel/pattern and FL window focus are shared.
         if ctx.method in {"tools/call", "resources/read"}:
@@ -103,29 +112,35 @@ def build_app() -> MCPServer:
         instructions=(
             "Call fl_ping first to verify bridge health and piano-roll script availability. "
             "The fLMCP Bridge controller script must be enabled in FL Studio (Options > MIDI Settings, "
-            "controller type 'fLMCP Bridge'). Use fl_list_toolsets to inspect enabled groups or advise "
-            "smaller presets (FLMCP_TOOLSETS=compact, lean, core, or mix) when a focused tool surface is preferred. "
-            "Use fl_search_tools and fl_enable_toolsets to discover and load tool groups dynamically.\n\n"
+            "controller type 'fLMCP Bridge'). By default (`FLMCP_TOOLSETS=compact`), fLMCP exposes "
+            "14 tools: 4 discovery tools (`fl_ping`, `fl_list_toolsets`, `fl_search_tools`, "
+            "`fl_enable_toolsets`) and 10 domain routers (`fl_transport`, `fl_patterns`, `fl_channels`, "
+            "`fl_mixer`, `fl_plugins`, `fl_piano_roll`, `fl_playlist`, `fl_compose`, `fl_audio`, "
+            "`fl_project`) covering all 224 capabilities. Call any router with `action='help'` for "
+            "exact parameter signatures, use `fl_search_tools` to find actions + router targets across "
+            "all 224 capabilities, or call `fl_enable_toolsets` to load individual flat typed tools "
+            "(or set `FLMCP_TOOLSETS=all`, `mix`, `lean`, or `core`).\n\n"
             "Index conventions: Channel Rack indices are global and 0-based; Pattern numbers are 1-based; "
             "Mixer track 0 is Master and inserts start at 1; FX slots are 0-based (0..N-1 per track: 10 on FL <2026.2, dynamic up to 25 on FL 2026.2+); Playlist track "
-            "lanes are 1-based. Start with project_snapshot (or channel_all, pattern_list, mixer_all_tracks) "
+            "lanes are 1-based. Start with `fl_project(action='snapshot')` (or `project_snapshot` in flat mode) "
             "to map names to indices.\n\n"
-            "Tool selection guidance: prefer real-unit setters (mixer_set_volume_db, mixer_set_eq_band "
-            "with gain_db/freq_hz, plugin_set_param_value) over normalized 0..1 setters. For drums, use "
-            "gen_emit_drum_pattern_step_seq for multi-channel step-sequencer kits, gen_emit_drum_pattern_notes "
-            "for single-channel piano-roll drum kits (FPC), and gen_emit_dnb_groove for 2-bar 32-step DnB "
-            "breakbeats. For piano-roll notes, use piano_roll_add_notes for explicit notes, gen_emit_* for "
-            "theory generators, voice_to_piano_roll / voice_notes_to_piano_roll for microphone input, and "
-            "`audio_melody_to_piano_roll` for audio files. Save fast reversible mixer snapshots with "
-            "mix_checkpoint_save (supports scoped tracks=[...]; clean up with mix_checkpoint_delete) "
-            "before multi-step mixing, inspect edits with fl_history, and revert via fl_rollback or project_undo. "
-            "Measure live BS.1770 loudness without closing FL using mixer_listen (and two-track overlap via "
-            "mixer_compare_masking). Read back target state after writes.\n\n"
+            "Tool selection guidance: prefer real-unit setters (`set_volume_db`, `set_eq_band` with "
+            "`gain_db`/`freq_hz`, `set_param_value`) over normalized 0..1 setters. For drums, use "
+            "`fl_compose` `emit_drum_pattern_step_seq` for multi-channel step-sequencer kits, "
+            "`emit_drum_pattern_notes` for single-channel piano-roll kits (FPC), and `fl_audio` "
+            "`emit_dnb_groove` for 2-bar 32-step DnB breakbeats. For piano-roll notes, use "
+            "`fl_piano_roll` (`add_notes`, `edit_notes`) for explicit notes, `fl_compose` for theory "
+            "generators, and `fl_audio` for mic/audio transcription. Save fast reversible mixer "
+            "snapshots with `fl_mixer` `checkpoint_save` (supports scoped `tracks=[...]`; prune with "
+            "`checkpoint_delete`) before multi-step mixing, inspect edits with `fl_project` `history`, "
+            "and revert via `fl_project` `rollback` or `undo`. Measure live BS.1770 loudness without "
+            "closing FL using `fl_mixer` `listen` (and two-track overlap via `compare_masking`). "
+            "Read back target state after writes.\n\n"
             "Known FL Studio scripting API boundaries: live scripts cannot place/delete Playlist clips, "
             "read live marker bar coordinates, load Channel Rack instruments, or force pattern-only/stem "
-            "CLI exports. Use project_inspect_flp, project_audit_flp, project_diff_flp, and copy-on-write "
-            "project_flp_arrange offline on saved .flp files for clips/markers, "
-            "ui_show_picker(mode='plugin') for instrument loading, and FL's Export dialog for stems."
+            "CLI exports. Use `fl_project` `inspect_flp`, `audit_flp`, `diff_flp`, and copy-on-write "
+            "`flp_arrange` offline on saved .flp files for clips/markers, `fl_project` "
+            "`show_picker(mode='plugin')` for instrument loading, and FL's Export dialog for stems."
         ),
         middleware=[serialize_fl_calls],
     )

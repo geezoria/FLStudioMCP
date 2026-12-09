@@ -18,14 +18,14 @@ from fl_studio_mcp.tools import meta as meta_tools, piano_roll
 
 @pytest.fixture(autouse=True)
 def default_toolsets(monkeypatch):
-    monkeypatch.delenv("FLMCP_TOOLSETS", raising=False)
+    monkeypatch.setenv("FLMCP_TOOLSETS", "all")
     monkeypatch.delenv("FLMCP_DISABLE_TOOLS", raising=False)
 
 
 def test_build_app():
     app = build_app()
     tools = run(app.list_tools)
-    assert len(tools) == 213
+    assert len(tools) == 224
     names = {t.name for t in tools}
     from fl_studio_mcp.tools._toolsets import UNSUPPORTED
     assert names.isdisjoint(UNSUPPORTED)
@@ -34,11 +34,14 @@ def test_build_app():
         "fl_ping", "fl_introspect", "fl_search_tools", "fl_enable_toolsets",
         "fl_history", "fl_rollback", "channel_fill_steps", "channel_get_step_params",
         "channel_set_step_param", "pattern_move", "pattern_duplicate_data", "plugin_fpc_pads",
-        "plugin_search_presets", "piano_roll_edit_notes", "project_inspect_flp",
-        "project_audit_flp", "project_diff_flp", "project_flp_arrange",
+        "plugin_search_presets", "plugin_map_controls", "plugin_shape_sound", "plugin_patch_morph",
+        "piano_roll_edit_notes", "project_inspect_flp",
+        "project_audit_flp", "project_diff_flp", "project_flp_arrange", "project_flp_build",
         "mix_checkpoint_delete", "mixer_listen", "mixer_compare_masking",
+        "mixer_auto_match_reference", "mixer_auto_unmask",
         "mixer_setup_sidechain", "mixer_setup_send", "mixer_auto_fix",
-        "audio_list_loopback_devices", "audio_capture_live",
+        "audio_list_loopback_devices", "audio_capture_live", "audio_index_samples", "audio_search_samples",
+        "gen_analyze_musical_context", "gen_compose_companion", "gen_transfer_groove",
         "transport_play", "transport_set_tempo", "transport_set_time_signature",
         "pattern_create", "pattern_clone",
         "channel_set_step_sequence", "channel_quick_quantize",
@@ -87,7 +90,7 @@ def test_mcp_discovery_and_pure_tool():
             assert client.server_info.website_url == "https://github.com/geezoria/FLStudioMCP"
 
             tools = {tool.name: tool for tool in (await client.list_tools()).tools}
-            assert len(tools) == 213
+            assert len(tools) == 224
             for tool in tools.values():
                 assert tool.title and tool.title.strip()
                 assert tool.description and tool.description.strip()
@@ -160,25 +163,26 @@ def test_mcp_prompts_list_and_render():
 @pytest.mark.parametrize(
     ("selection", "disabled", "count", "present", "absent"),
     [
-        ("compact", "", 16, {"fl_mixer", "fl_mix_workflow", "fl_piano_roll", "fl_project", "fl_search_tools", "fl_enable_toolsets"},
+        ("compact", "", 14, {"fl_mixer", "fl_piano_roll", "fl_project", "fl_compose", "fl_search_tools", "fl_enable_toolsets"},
          {"mixer_set_volume", "gen_emit_bassline", "project_new"}),
-        ("lean", "", 58, {"gen_emit_bassline", "piano_roll_read", "mixer_set_volume", "mixer_listen", "plugin_search_presets", "fl_history", "fl_rollback"},
+        ("lean", "", 61, {"gen_emit_bassline", "gen_compose_companion", "piano_roll_read", "mixer_set_volume", "mixer_listen", "plugin_search_presets", "fl_history", "fl_rollback"},
          {"fl_call_raw", "voice_to_piano_roll", "mixer_set_eq_band", "project_save"}),
-        ("mix", "", 71, {"audio_compare_reference", "audio_capture_live", "project_render", "mix_checkpoint_restore",
+        ("mix", "", 73, {"audio_compare_reference", "audio_capture_live", "project_render", "mix_checkpoint_restore",
                          "mix_checkpoint_delete", "mixer_gain_stage", "mixer_apply_chain", "plugin_set_param_value",
                          "plugin_search_presets", "mixer_apply_intent", "mixer_list_intents", "mixer_bulk",
-                         "mixer_organize", "mixer_listen", "mixer_compare_masking", "mixer_setup_sidechain",
+                         "mixer_organize", "mixer_listen", "mixer_compare_masking", "mixer_auto_match_reference",
+                         "mixer_auto_unmask", "mixer_setup_sidechain",
                          "mixer_setup_send", "mixer_auto_fix", "fl_history", "fl_rollback"},
          {"channel_all", "gen_emit_bassline", "project_new"}),
         ("unsupported", "", 13, {"project_new", "plugin_set_preset"}, {"project_render"}),
-        ("all,unsupported", "", 222, {"project_new", "project_render"}, set()),
+        ("all,unsupported", "", 233, {"project_new", "project_render"}, set()),
         ("core", "", 35, {"transport_tap_tempo", "project_undo", "project_save", "project_audit_flp", "project_diff_flp"},
          {"project_render", "channel_all"}),
-        (" patterns, MIXER ", "", 62, {"pattern_list", "mixer_get_eq", "mixer_organize"},
+        (" patterns, MIXER ", "", 64, {"pattern_list", "mixer_get_eq", "mixer_organize", "mixer_auto_unmask"},
          {"fl_bridge_info", "channel_all", "transport_play"}),
         ("core, patterns", "project_save, pattern_list", 49, {"pattern_create", "transport_play"},
          {"project_save", "pattern_list"}),
-        ("all", "fl_ping, gen_chord_notes", 211, {"channel_all"}, {"fl_ping", "gen_chord_notes"}),
+        ("all", "fl_ping, gen_chord_notes", 222, {"channel_all"}, {"fl_ping", "gen_chord_notes"}),
     ],
 )
 def test_toolset_selection(monkeypatch, selection, disabled, count, present, absent):
@@ -353,7 +357,7 @@ def test_tool_schema_and_description_quality(monkeypatch):
     async def exercise():
         async with Client(build_app()) as client:
             tools = (await client.list_tools()).tools
-            assert len(tools) == 222
+            assert len(tools) == 233
             for tool in tools:
                 doc = tool.description or ""
                 assert len(doc) >= 120, f"{tool.name} description too short ({len(doc)} chars)"

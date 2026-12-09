@@ -133,7 +133,7 @@ def test_validation_and_atomic_replace_failure(tmp_path, monkeypatch):
 
 
 def test_piano_roll_import_export_mcp_roundtrip(tmp_path, monkeypatch):
-    monkeypatch.delenv("FLMCP_TOOLSETS", raising=False)
+    monkeypatch.setenv("FLMCP_TOOLSETS", "all")
     monkeypatch.delenv("FLMCP_DISABLE_TOOLS", raising=False)
     path = tmp_path / "notes.mid"
     state = {"notes": [{"midi": 67, "time_quarters": 3.5, "duration_quarters": 1.75, "velocity": 1}],

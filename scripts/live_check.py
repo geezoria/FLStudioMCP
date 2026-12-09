@@ -362,6 +362,7 @@ async def _same(coro, value) -> bool:
 
 
 async def main(args: argparse.Namespace) -> int:
+    os.environ.setdefault("FLMCP_TOOLSETS", "all")
     async with Client(build_app(), mode="legacy") as client:
         c = Check(client)
         ping = await c.call("fl_ping")

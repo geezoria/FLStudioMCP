@@ -14,7 +14,7 @@ from . import (
     arrangement, audio, automation, channels, generators, meta, mixer, patterns,
     piano_roll, playlist, plugins, project, transport, ui, voice,
 )
-from ._compact import COMPACT_ROUTER_NAMES, compact_params, register_compact_routers
+from ._compact import COMPACT_ROUTER_NAMES, build_router_lookup, compact_params, register_compact_routers
 from ._meta import ToolRegistrar, ToolSpec
 
 log = logging.getLogger(__name__)
@@ -38,8 +38,8 @@ GROUPS = (
 )
 
 PRESETS = {
-    "all": "Every supported tool group (default)",
-    "compact": "12 domain router tools + discovery tools (~4–5k tokens instead of ~65k+)",
+    "compact": "10 domain router tools + 4 discovery tools = 14 tools (~7k tokens, 90% smaller; default)",
+    "all": "Every supported flat tool group (224 individual typed tools)",
     "unsupported": "Opt in to legacy placeholders for actions the public API cannot perform",
     "mix": "Playback, mixer and plugin controls, live listening, checkpoints and reference mastering",
     "core": "Bridge tools, transport and essential project operations",
@@ -86,7 +86,7 @@ def _env_names(key: str) -> set[str]:
 
 
 def register(mcp: MCPServer, *, journal: ActionJournal | None = None) -> None:
-    requested = _env_names("FLMCP_TOOLSETS") or {"all"}
+    requested = _env_names("FLMCP_TOOLSETS") or {"compact"}
     disabled = _env_names("FLMCP_DISABLE_TOOLS")
     groups: dict[str, dict[str, Any]] = {
         name: {"description": description, "enabled_tools": [], "tool_count": 0}
@@ -154,9 +154,10 @@ def register(mcp: MCPServer, *, journal: ActionJournal | None = None) -> None:
             "disabled_tools": sorted(disabled & (known_tools | set(COMPACT_ROUTER_NAMES))),
             "enabled_tool_count": sum(d["enabled_count"] for d in group_map.values()),
             "configuration": (
-                "Set FLMCP_TOOLSETS to a comma-separated list of groups or presets (use 'compact' "
-                "for ~4–5k tokens), or call fl_enable_toolsets at runtime. Selections combine. "
-                "Use all,unsupported to include legacy placeholders. fl_ping, fl_list_toolsets, "
+                "Defaults to 'compact' (10 domain routers + 4 discovery tools = 14 tools, ~7k tokens). "
+                "Set FLMCP_TOOLSETS to a comma-separated list of groups or presets (e.g. 'all', 'mix', "
+                "'lean', 'core', 'mixer,piano_roll'), or call fl_enable_toolsets at runtime. Selections "
+                "combine. Use all,unsupported to include legacy placeholders. fl_ping, fl_list_toolsets, "
                 "fl_search_tools and fl_enable_toolsets are included in every selection. "
                 "FLMCP_DISABLE_TOOLS excludes comma-separated tool names from any selection."
             ),
@@ -175,6 +176,16 @@ def register(mcp: MCPServer, *, journal: ActionJournal | None = None) -> None:
             raise ValueError(f"Unknown tool group {group!r}. Choose from {', '.join(sorted(groups))}")
         q_norm = query.strip().casefold()
         words = q_norm.split()
+        router_map = (
+            build_router_lookup(
+                catalog,
+                disabled=disabled,
+                unsupported=UNSUPPORTED,
+                include_unsupported=include_unsupported or ("unsupported" in requested),
+            )
+            if compact_routers
+            else {}
+        )
         ranked: list[tuple[int, str, dict[str, Any]]] = []
         for spec in catalog.values():
             if not include_unsupported and spec.name in UNSUPPORTED:
@@ -193,6 +204,10 @@ def register(mcp: MCPServer, *, journal: ActionJournal | None = None) -> None:
                     "destructive": bool(spec.annotations.destructive_hint),
                     "summary": spec.summary,
                 }
+                if spec.name in router_map:
+                    r_name, r_action = router_map[spec.name]
+                    row["router"] = r_name
+                    row["router_action"] = r_action
                 if spec.name in disabled:
                     row["blocked_by_env"] = True
                 if include_params:

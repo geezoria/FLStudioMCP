@@ -348,3 +348,197 @@ def register(tools: ToolRegistrar) -> None:
         populated pad MIDI notes. Returns a structured error if `index` does not host FPC.
         """
         return get_client().call("plugins.fpcPads", index=index)
+
+    @tools.read("Map Plugin Controls Semantically")
+    def plugin_map_controls(
+        index: Annotated[int, Field(description=_IndexDesc)],
+        slot: Annotated[int, Field(description=_SlotDesc)] = -1,
+        location: Annotated[Literal["channel", "mixer"], Field(description=_LocationDesc)] = "channel",
+        refresh: Annotated[
+            bool,
+            Field(description="If True, bypass the local plugin control-map cache and rescan all automatable parameters (default False)."),
+        ] = False,
+    ) -> dict[str, Any]:
+        """Auto-classify any FL stock or 3rd-party synth/FX plugin's parameters into canonical musical controls (cutoff, resonance, ADSR, detune, drive, reverb, etc.).
+
+        Solves the 500–2,000 raw-parameter problem on synths like Serum, Vital, Diva, FLEX,
+        Sytrus, or FabFilter: scans once, caches the canonical semantic map locally, and returns
+        each mapped control's index, label, group, current normalized value, and display string.
+        Pair with `plugin_shape_sound` or `plugin_patch_morph`.
+        """
+        from ..sound_design import map_plugin_controls
+        return map_plugin_controls(get_client(), index=index, slot=slot, location=location, refresh=refresh)
+
+    @tools.write("Shape Plugin Sound by Musical Intent", destructive=True)
+    def plugin_shape_sound(
+        index: Annotated[int, Field(description=_IndexDesc)],
+        intent: Annotated[
+            Literal[
+                "plucky_lead", "warm_pad", "reese_bass", "tight_808", "acid_303",
+                "brighter", "darker", "snappier", "lush", "wider", "tighter", "gritty",
+            ],
+            Field(description="Musical sound-design archetype or sculpting intent (e.g. 'plucky_lead', 'warm_pad', 'reese_bass', 'tight_808', 'brighter', 'snappier', 'lush', 'gritty')."),
+        ],
+        amount: Annotated[
+            float,
+            Field(description="Intent intensity multiplier between 0.1 and 2.0 (default 1.0)."),
+        ] = 1.0,
+        lock_groups: Annotated[
+            list[str] | None,
+            Field(description="Optional semantic groups or control names to keep untouched (e.g. `['amp_env', 'pitch']`, `['reverb_mix']`)."),
+        ] = None,
+        slot: Annotated[int, Field(description=_SlotDesc)] = -1,
+        location: Annotated[Literal["channel", "mixer"], Field(description=_LocationDesc)] = "channel",
+        audition: Annotated[
+            bool,
+            Field(description="If True (for `location='channel'` and `dry_run=False`), trigger a test note before and after via live loopback audio to measure brightness, sub weight, and punch changes (default False)."),
+        ] = False,
+        audition_note: Annotated[
+            int,
+            Field(description="MIDI note number triggered when `audition=True` (default 48 = C3)."),
+        ] = 48,
+        dry_run: Annotated[
+            bool,
+            Field(description="If True (default), preview every planned parameter change without modifying the plugin; set False to save an automatic backup snapshot and apply."),
+        ] = True,
+    ) -> dict[str, Any]:
+        """Sculpt any mapped FL stock or 3rd-party synth/FX plugin using a high-level musical sound-design intent with optional live audio audition.
+
+        Automatically maps the target plugin's controls via `plugin_map_controls`, computes
+        bounded normalized changes for the requested `intent`, saves an automatic backup patch
+        snapshot (`pre-shape-...`) before applying when `dry_run=False`, and optionally auditions
+        before/after spectral brightness, sub energy, and transient punch via live loopback capture.
+        """
+        from .. import sound_design
+
+        client = get_client()
+        mapped = sound_design.map_plugin_controls(client, index=index, slot=slot, location=location)
+        plan = sound_design.plan_shape_sound(mapped, intent=intent, amount=amount, lock_groups=lock_groups)
+        if dry_run or not plan["changes"]:
+            return {**plan, "dry_run": dry_run}
+
+        backup = sound_design.save_patch_snapshot(
+            client,
+            f"pre-shape-{intent}-{int(__import__('time').time())}",
+            index=index,
+            slot=slot,
+            location=location,
+            mapped_only=True,
+        )
+        before_audio = None
+        if audition and location == "channel":
+            before_audio = sound_design.audition_channel_sound(client, channel=index, note=audition_note)
+
+        client.call("project.saveUndo", name=f"fLMCP shape {mapped['plugin']} ({intent})")
+        applied = sound_design.apply_param_changes(
+            client, index=index, slot=slot, location=location, changes=plan["changes"]
+        )
+        after_audio = None
+        if audition and location == "channel":
+            after_audio = sound_design.audition_channel_sound(client, channel=index, note=audition_note)
+
+        return {
+            **plan,
+            "dry_run": False,
+            "backup_snapshot": backup["name"],
+            "applied": applied,
+            "audition_before": before_audio,
+            "audition_after": after_audio,
+        }
+
+    @tools.write("Snapshot, Mutate or Morph Plugin Patches", destructive=True)
+    def plugin_patch_morph(
+        action: Annotated[
+            Literal["snapshot", "list", "restore", "mutate", "morph"],
+            Field(description="Patch workflow action: `'snapshot'` (save current patch), `'list'` (list saved snapshots), `'restore'` (load a saved snapshot), `'mutate'` (controlled random variation with locked groups), or `'morph'` (interpolate between `snapshot_a` and `snapshot_b` at blend `t`)."),
+        ],
+        index: Annotated[int, Field(description=_IndexDesc)] = 0,
+        slot: Annotated[int, Field(description=_SlotDesc)] = -1,
+        location: Annotated[Literal["channel", "mixer"], Field(description=_LocationDesc)] = "channel",
+        name: Annotated[
+            str | None,
+            Field(description="Snapshot name for `'snapshot'` or `'restore'` (e.g. 'lead_v1')."),
+        ] = None,
+        snapshot_a: Annotated[
+            str | None,
+            Field(description="First saved snapshot name for `'morph'` (`t=0.0`)."),
+        ] = None,
+        snapshot_b: Annotated[
+            str | None,
+            Field(description="Second saved snapshot name for `'morph'` (`t=1.0`)."),
+        ] = None,
+        t: Annotated[
+            float,
+            Field(description="Interpolation factor for `'morph'` between 0.0 (`snapshot_a`) and 1.0 (`snapshot_b`), default 0.5."),
+        ] = 0.5,
+        amount: Annotated[
+            float,
+            Field(description="Perturbation scale for `'mutate'` (0.01..0.6, default 0.15)."),
+        ] = 0.15,
+        seed: Annotated[
+            int,
+            Field(description="Deterministic random seed for `'mutate'` so variations are reproducible (default 42)."),
+        ] = 42,
+        lock_groups: Annotated[
+            list[str] | None,
+            Field(description="Semantic control groups to lock during `'mutate'` or `'morph'` (defaults to `['pitch', 'level']` for `'mutate'`)."),
+        ] = None,
+        plugin_filter: Annotated[
+            str | None,
+            Field(description="Optional plugin name filter when `action='list'`."),
+        ] = None,
+        dry_run: Annotated[
+            bool,
+            Field(description="If True (default) on `'restore'`, `'mutate'`, or `'morph'`, preview parameter changes without modifying FL Studio; set False to apply."),
+        ] = True,
+    ) -> dict[str, Any]:
+        """Save named plugin patch snapshots, generate locked-group musical variations (`mutate`), or smoothly interpolate between two saved patches (`morph`).
+
+        Works across FL stock generators/FX and 3rd-party VST synths (Serum, Vital, Diva, etc.).
+        `'mutate'` locks `'pitch'` and `'level'` by default so variations stay in key and never
+        spike volume. Always preview `'restore'`, `'mutate'`, and `'morph'` with `dry_run=True` first.
+        """
+        from .. import sound_design
+
+        if action == "list":
+            return sound_design.list_patch_snapshots(plugin=plugin_filter)
+
+        client = get_client()
+        if action == "snapshot":
+            if not name:
+                raise ValueError("Provide `name` when action='snapshot'")
+            return sound_design.save_patch_snapshot(client, name, index=index, slot=slot, location=location)
+
+        if action == "restore":
+            if not name:
+                raise ValueError("Provide `name` when action='restore'")
+            snap = sound_design.load_patch_snapshot(name)
+            changes = [{"param": int(k), "after": float(v)} for k, v in (snap.get("params") or {}).items()]
+            if dry_run:
+                return {"ok": True, "dry_run": True, "action": "restore", "name": snap["name"], "plugin": snap["plugin"], "param_count": len(changes)}
+            client.call("project.saveUndo", name=f"fLMCP restore patch {snap['name']}")
+            applied = sound_design.apply_param_changes(client, index=index, slot=slot, location=location, changes=changes)
+            return {"ok": all(r["ok"] for r in applied), "dry_run": False, "action": "restore", "name": snap["name"], "applied_count": len(applied)}
+
+        if action == "mutate":
+            mapped = sound_design.map_plugin_controls(client, index=index, slot=slot, location=location)
+            plan = sound_design.plan_mutate_patch(mapped, amount=amount, seed=seed, lock_groups=lock_groups)
+            if dry_run or not plan["changes"]:
+                return {**plan, "dry_run": dry_run, "action": "mutate"}
+            client.call("project.saveUndo", name=f"fLMCP mutate {mapped['plugin']} (seed={seed})")
+            applied = sound_design.apply_param_changes(client, index=index, slot=slot, location=location, changes=plan["changes"])
+            return {**plan, "dry_run": False, "action": "mutate", "applied": applied}
+
+        if action == "morph":
+            if not snapshot_a or not snapshot_b:
+                raise ValueError("Provide both `snapshot_a` and `snapshot_b` when action='morph'")
+            sa = sound_design.load_patch_snapshot(snapshot_a)
+            sb = sound_design.load_patch_snapshot(snapshot_b)
+            plan = sound_design.plan_morph_patches(sa, sb, t=t, lock_groups=lock_groups)
+            if dry_run or not plan["changes"]:
+                return {**plan, "dry_run": dry_run, "action": "morph"}
+            client.call("project.saveUndo", name=f"fLMCP morph {snapshot_a}->{snapshot_b} ({t:.2f})")
+            applied = sound_design.apply_param_changes(client, index=index, slot=slot, location=location, changes=plan["changes"])
+            return {**plan, "dry_run": False, "action": "morph", "applied_count": len(applied)}
+
+        raise ValueError(f"Unknown action {action!r}")

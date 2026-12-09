@@ -9,9 +9,11 @@ from mcp.server.mcpserver import MCPServer
 from pydantic import Field
 
 _START = (
-    "Start with fl_ping. If a required tool is unavailable, use fl_list_toolsets "
-    "to identify the tool group to enable. Follow the workflow using the available "
-    "tools and report any step you could not verify.\n\n"
+    "Start with fl_ping. In the default `compact` mode, call the matching domain router "
+    "(e.g. fl_mixer, fl_piano_roll, fl_compose, fl_project) with `action='<tool_name>'` or "
+    "its short alias—or use fl_search_tools / fl_enable_toolsets to inspect or load flat typed "
+    "tools. If a required tool is unavailable, use fl_list_toolsets to inspect active groups. "
+    "Follow the workflow using the available tools and report any step you could not verify.\n\n"
 )
 
 

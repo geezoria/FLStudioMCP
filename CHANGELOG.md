@@ -5,6 +5,52 @@ All notable changes to fLMCP are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- **Closed-loop iterative mixing & mastering engine (`mix_converge.py`).** Added
+  `mixer_auto_match_reference` (live loopback Measure -> Compute Delta -> Apply Master EQ /
+  headroom / stereo -> Re-Measure loop against a reference WAV or 7 calibrated genre profiles
+  with monotonic error checking and automatic best-checkpoint rollback on True Peak overshoot)
+  and `mixer_auto_unmask` (live A/B spectral clash detection -> targeted EQ pocket carving on
+  the secondary track + optional low-end sidechain + before/after overlap verification).
+- **Offline `.flp` song & template compiler (`flp_builder.py`) + binary note decoding.** Added
+  `project_flp_build` to compile brand-new standalone FL Studio 26 `.flp` projects or enrich
+  existing `.flp` files copy-on-write with Sampler/Audio Clip channels (real local WAV paths),
+  stock generators, exact 24-byte `FL_PatternNotes` (event 224) binary notes, Mixer track names,
+  and multi-section Playlist arrangements (`sections` shorthand + clips/markers), round-trip
+  verified before atomic write. Extended `flp_parser` to decode `event 224` notes.
+- **Local semantic sample library indexer & audio-similarity search (`sample_library.py`).**
+  Added `audio_index_samples` (incremental SQLite index scanning FL Studio's factory/user/Browser
+  sample folders with pure-stdlib WAV DSP + optional `[audio]` support for FLAC/OGG/MP3) and
+  `audio_search_samples` (search by category, enharmonic-aware root key, BPM with half/double-time,
+  character tags like `dark`/`punchy`/`subby`, and 8-D acoustic cosine `similar_to` ranking).
+- **Project-aware musical context engine & multi-track co-composer (`compose_context.py`).**
+  Added `gen_analyze_musical_context` (Krumhansl-Schmuckler key/scale inference, bar-by-bar chord
+  detection, call-and-response gap windows, 16-slot groove extraction), `gen_compose_companion`
+  (`bass_locked` with FL native slide notes, `countermelody`, voice-led `harmony_pad`, and
+  `drum_variation` with bar 4/8 fills and 32nd hi-hat rolls), and `gen_transfer_groove`.
+- **Universal VST/Synth semantic sound design & patch morphing engine (`sound_design.py`).**
+  Added `plugin_map_controls` (cached 24-control canonical ontology mapper for stock and 3rd-party
+  VST synths/FX), `plugin_shape_sound` (12 musical sound-design intents with backup snapshots and
+  optional live loopback audio audition), and `plugin_patch_morph` (snapshot, list, restore,
+  locked-group seeded `mutate`, and smooth A/B `morph`).
+
+### Changed
+
+- **Compact 14-tool mode is now the default (`FLMCP_TOOLSETS=compact`).** Consolidated the compact
+  router surface from 16 to **14 tools** (4 discovery tools + 10 zero-overlap domain routers:
+  merged `fl_mix_workflow` into `fl_mixer` and `fl_session` into `fl_project`) and made `compact`
+  the default preset across the server, `Dockerfile`, `server.json`, and `mcpb/manifest.json`
+  (bringing default tool count cleanly into TDQS's 3–15 sweet spot and cutting default schema
+  overhead by ~90%). Set `FLMCP_TOOLSETS=all` (or call `fl_enable_toolsets`) for all 213 flat
+  typed tools.
+- **Router schema, annotations, and compact discovery polish.** Added explicit JSON Schema `enum`
+  lists for every compact router's `action` parameter, computed per-router `destructive_hint`
+  truthfully from member tools (`fl_transport` and `fl_playlist` are non-destructive), enriched
+  `fl_search_tools` and `mixer_diagnose` results with direct `router`/`router_action` targets when
+  compact mode is active, extended `mixer_bulk` ReDoS preflight to compact `fl_mixer` calls, and
+  tightened router + discovery descriptions for sibling disambiguation and behavioral transparency.
+
 ## [0.8.0] — 2026-12-06
 
 Compact router preset (−92.5% schema tokens) & dynamic toolset loading, live Windows WASAPI loopback audio capture & spectral masking analysis without closing FL Studio, fast scoped checkpoints & per-action rollback journal, user/factory `.fst` presets, 19 calibrated FX intents, sidechain/send/auto-fix macros, and offline copy-on-write `.flp` Playlist arrangement patching (213 default tools; verified live on FL Studio 26.2.0.5858, API 45).

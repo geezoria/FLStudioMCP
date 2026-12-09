@@ -35,12 +35,16 @@ def _emit_notes_to_piano_roll(notes_bars: list[dict], clear_first: bool = True,
         actions.append({"action": "clear"})
     notes = []
     for n in notes_bars:
-        notes.append({
+        row: dict[str, Any] = {
             "midi": int(n["midi"]),
             "time_bars": float(n.get("time", n.get("time_bars", 0))),
             "duration_bars": float(n.get("duration", n.get("duration_bars", 1.0))),
             "velocity": float(n.get("velocity", 0.8)),
-        })
+        }
+        for opt in ("slide", "porta", "color", "pan"):
+            if opt in n and n[opt] is not None:
+                row[opt] = n[opt]
+        notes.append(row)
     actions.append({"action": "add_notes", "notes": notes})
     return stage_and_run(actions, channel=channel, pattern=pattern,
                          require_target=channel is not None or pattern is not None)
@@ -611,3 +615,223 @@ def register(tools: ToolRegistrar) -> None:
 
         return _emit_notes_to_piano_roll(notes, clear_first=clear_first,
                                          channel=channel, pattern=pattern)
+
+    @tools.read("Analyze Musical Context of Notes")
+    def gen_analyze_musical_context(
+        channel: Annotated[
+            int | None,
+            Field(description="Optional 0-based Channel Rack index to read live notes from FL Studio's Piano Roll when `notes` is omitted."),
+        ] = None,
+        pattern: Annotated[
+            int | None,
+            Field(description="Optional 1-based pattern index to read from when using live `channel`."),
+        ] = None,
+        notes: Annotated[
+            list[dict[str, Any]] | None,
+            Field(description="Optional explicit list of note objects (`midi`, `time_bars`, `duration_bars`, `velocity`) to analyze offline without calling FL Studio."),
+        ] = None,
+        bars: Annotated[
+            int | None,
+            Field(description="Optional explicit bar count to analyze (defaults to rounding up the last note's end bar)."),
+        ] = None,
+    ) -> dict[str, Any]:
+        """Infer key/scale, bar-by-bar chord progression, melodic call-and-response gaps, and 16-slot micro-timing groove from Piano Roll notes.
+
+        Reads either an explicit `notes` list offline or a live FL Studio channel's Piano Roll
+        (`channel` / `pattern`). Use before `gen_compose_companion` or `gen_transfer_groove` so
+        new musical parts harmonize and lock rhythmically with what already exists in the project.
+        """
+        from ..compose_context import analyze_musical_context
+
+        src_notes = notes
+        if src_notes is None:
+            res = stage_and_run(
+                [{"action": "export_only"}],
+                channel=channel,
+                pattern=pattern,
+                require_target=channel is not None or pattern is not None,
+            )
+            if not res.get("ok"):
+                return res
+            src_notes = (res.get("state") or {}).get("notes") or []
+        return analyze_musical_context(src_notes, bars=bars)
+
+    @tools.write("Compose Project-Aware Companion Part", destructive=True)
+    def gen_compose_companion(
+        role: Annotated[
+            Literal["bass_locked", "countermelody", "harmony_pad", "drum_variation"],
+            Field(description="Musical companion part to generate: `'bass_locked'` (808/bass locked to kick + chords with FL native slides), `'countermelody'` (call-and-response in melodic gaps), `'harmony_pad'` (minimal voice-leading chords), or `'drum_variation'` (bar 4/8 fills, ghost snares, hi-hat rolls)."),
+        ],
+        target_channel: Annotated[
+            int | None,
+            Field(description="0-based destination Channel Rack index to write the generated companion notes into when `dry_run=False`."),
+        ] = None,
+        source_channel: Annotated[
+            int | None,
+            Field(description="Optional 0-based Channel Rack index to read harmonic/melodic context from FL's Piano Roll (when `source_notes` is omitted)."),
+        ] = None,
+        kick_channel: Annotated[
+            int | None,
+            Field(description="Optional 0-based Channel Rack index of a Kick/Drum track to lock `'bass_locked'` onsets against (or provide `kick_notes` offline)."),
+        ] = None,
+        source_notes: Annotated[
+            list[dict[str, Any]] | None,
+            Field(description="Optional explicit source chord/melody/drum note list to compose against offline without reading FL Studio."),
+        ] = None,
+        kick_notes: Annotated[
+            list[dict[str, Any]] | None,
+            Field(description="Optional explicit kick/drum note list for `'bass_locked'` rhythm locking."),
+        ] = None,
+        bars: Annotated[
+            int | None,
+            Field(description="Target length in project bars (defaults to source phrase length, or 4/8 for drum variations)."),
+        ] = None,
+        include_slides: Annotated[
+            bool,
+            Field(description="For `'bass_locked'`, insert FL Studio native `slide=True` pitch glides before bar transitions (default True)."),
+        ] = True,
+        density: Annotated[
+            float,
+            Field(description="Note density for `'countermelody'` between 0.1 and 1.0 (default 0.65)."),
+        ] = 0.65,
+        seed: Annotated[
+            int,
+            Field(description="Deterministic random seed for reproducible variations (default 42)."),
+        ] = 42,
+        pattern: Annotated[int | None, Field(description=_GenPatternDesc)] = None,
+        clear_first: Annotated[bool, Field(description=_GenClearDesc)] = True,
+        dry_run: Annotated[
+            bool,
+            Field(description="If True (default), return the analyzed musical context and generated notes without editing FL Studio; set False to emit into `target_channel`."),
+        ] = True,
+    ) -> dict[str, Any]:
+        """Generate a harmony- and groove-aware companion part (`bass_locked`, `countermelody`, `harmony_pad`, `drum_variation`) matched to existing project notes.
+
+        Reads existing notes from `source_channel` (and optional `kick_channel`) or offline
+        `source_notes`, infers key, bar-by-bar chords, melodic gaps, and groove, then composes a
+        tailored companion part. Preview with `dry_run=True` first; set `dry_run=False` with
+        `target_channel` to write directly into FL Studio's Piano Roll (including native FL slides).
+        """
+        from ..compose_context import analyze_musical_context, compose_companion
+
+        src = source_notes
+        if src is None:
+            res = stage_and_run(
+                [{"action": "export_only"}],
+                channel=source_channel,
+                pattern=pattern,
+                require_target=source_channel is not None or pattern is not None,
+            )
+            if not res.get("ok"):
+                return res
+            src = (res.get("state") or {}).get("notes") or []
+
+        kicks = kick_notes
+        if kicks is None and kick_channel is not None:
+            kres = stage_and_run([{"action": "export_only"}], channel=kick_channel, pattern=pattern, require_target=True)
+            if not kres.get("ok"):
+                return kres
+            kicks = (kres.get("state") or {}).get("notes") or []
+
+        ctx = analyze_musical_context(src, bars=bars)
+        built = compose_companion(
+            ctx,
+            role=role,
+            kick_notes=kicks,
+            drum_notes=src if role == "drum_variation" else None,
+            bars=bars,
+            include_slides=include_slides,
+            density=density,
+            seed=seed,
+        )
+        if dry_run:
+            return {**built, "dry_run": True, "context": {"key": ctx["key"], "progression": ctx["progression_summary"]}}
+
+        emit = _emit_notes_to_piano_roll(
+            built["notes"],
+            clear_first=clear_first,
+            channel=target_channel,
+            pattern=pattern,
+        )
+        return {**built, "dry_run": False, "emit": emit}
+
+    @tools.write("Transfer Micro-Timing Groove Between Tracks", destructive=True)
+    def gen_transfer_groove(
+        source_channel: Annotated[
+            int | None,
+            Field(description="0-based source Channel Rack index whose Piano Roll timing & velocity pocket will be extracted (omit if passing `source_notes`)."),
+        ] = None,
+        target_channel: Annotated[
+            int | None,
+            Field(description="0-based target Channel Rack index whose Piano Roll notes will receive the extracted groove (omit if passing `target_notes`)."),
+        ] = None,
+        source_notes: Annotated[
+            list[dict[str, Any]] | None,
+            Field(description="Optional explicit source note list to extract the 16-slot groove from offline."),
+        ] = None,
+        target_notes: Annotated[
+            list[dict[str, Any]] | None,
+            Field(description="Optional explicit target note list to groove-shift offline."),
+        ] = None,
+        timing_strength: Annotated[
+            float,
+            Field(description="How strongly to apply the source's micro-timing push/pull offsets (0.0..1.5, default 0.75)."),
+        ] = 0.75,
+        velocity_strength: Annotated[
+            float,
+            Field(description="How strongly to blend note velocities toward the source's 16th accent contour (0.0..1.0, default 0.5)."),
+        ] = 0.5,
+        pattern: Annotated[int | None, Field(description=_GenPatternDesc)] = None,
+        dry_run: Annotated[
+            bool,
+            Field(description="If True (default), preview the extracted groove profile and shifted notes without modifying FL Studio; set False to write back to `target_channel`."),
+        ] = True,
+    ) -> dict[str, Any]:
+        """Extract a 16-slot micro-timing swing and velocity groove template from one channel and apply it to another channel's Piano Roll notes.
+
+        Use to make rigid synth, bass, or hi-hat lines sit in the exact human pocket of a live
+        drum groove or breakbeat. Supports offline note arrays or live FL Piano Roll channels;
+        preview with `dry_run=True` before writing with `dry_run=False`.
+        """
+        from ..compose_context import transfer_groove
+
+        src = source_notes
+        if src is None:
+            sres = stage_and_run(
+                [{"action": "export_only"}],
+                channel=source_channel,
+                pattern=pattern,
+                require_target=source_channel is not None or pattern is not None,
+            )
+            if not sres.get("ok"):
+                return sres
+            src = (sres.get("state") or {}).get("notes") or []
+
+        tgt = target_notes
+        if tgt is None:
+            tres = stage_and_run(
+                [{"action": "export_only"}],
+                channel=target_channel,
+                pattern=pattern,
+                require_target=target_channel is not None or pattern is not None,
+            )
+            if not tres.get("ok"):
+                return tres
+            tgt = (tres.get("state") or {}).get("notes") or []
+
+        res = transfer_groove(
+            src,
+            tgt,
+            timing_strength=timing_strength,
+            velocity_strength=velocity_strength,
+        )
+        if dry_run:
+            return {**res, "dry_run": True}
+
+        emit = _emit_notes_to_piano_roll(
+            res["notes"],
+            clear_first=True,
+            channel=target_channel,
+            pattern=pattern,
+        )
+        return {**res, "dry_run": False, "emit": emit}
