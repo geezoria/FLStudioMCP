@@ -5,6 +5,10 @@ All notable changes to fLMCP are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [0.9.0] — 2026-12-09
+
+14-tool compact default (−90.8% schema overhead vs. 226 flat typed tools), native macOS 14.2+ CoreAudio Process Tap live loopback (zero drivers), zero-click macOS `reg.xml` install/doctor parity & Accessibility dialog support, factory Plugin Database / AU discovery, 4-stem separation (Demucs MPS/CUDA/CPU + built-in DSP) with one-shot playable `audio_remix_to_flp`, closed-loop reference matching & unmasking, standalone FL 24–26 `.flp` song compiler with live-rendered Audio Clips, local semantic sample library indexer/similarity search, project-aware musical co-composer, and universal VST semantic sound design & patch morphing (verified live on Windows FL Studio 2026 and Apple Silicon macOS FL Studio 2026).
+
 ### Added
 
 - **Native macOS 14.2+ live audio loopback via CoreAudio Process Tap (`mac_audio_tap.py`).**
@@ -23,14 +27,15 @@ All notable changes to fLMCP are documented here. This project adheres to
   custom-drawn modal titles), macOS `answer_record_prompt()` dismissal for FL's Recording modal
   dialog, and `Cmd+Opt+Y` piano-roll script triggering in `_mac_piano_roll_script`.
 - **Factory Plugin Database & Audio Units (AU) discovery (`plugin_database.py`).** `plugin_search`
-  now merges FL Studio's factory bundle `Data/Patches/Plugin database` alongside the user's
-  `Plugin database` (including `Installed/Effects/AU` and `Installed/Generators/AU` on macOS).
+  now merges FL Studio's factory bundle (`Data/System/Plugin databases/...` and legacy
+  `Data/Patches/Plugin database`) alongside the user's `Plugin database` (including
+  `Installed/Effects/AU` and `Installed/Generators/AU` on macOS).
 - **4-stem audio separation & one-shot remix-to-FLP pipeline (`stem_separation.py`).** Added
   `audio_separate_stems` (neural Demucs with automatic Apple Silicon MPS / CUDA / CPU selection
   when installed, plus built-in zero-download STFT HPSS + Mid/Side + LR4 DSP separation) and
   `audio_remix_to_flp` (separates 4 stems, analyzes key/BPM/harmony, composes kick-locked 808
-  + drums, and compiles a verified ready-to-open `.flp` remix project offline, `dry_run=True`
-  by default).
+  + drums, places all 4 stems directly on Playlist lanes 1–4 as playable Audio Clips, and
+  compiles a verified ready-to-render `.flp` remix project offline, `dry_run=True` by default).
 - **Closed-loop iterative mixing & mastering engine (`mix_converge.py`).** Added
   `mixer_auto_match_reference` (live loopback Measure -> Compute Delta -> Apply Master EQ /
   headroom / stereo -> Re-Measure loop against a reference WAV or 7 calibrated genre profiles
