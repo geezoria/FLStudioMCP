@@ -1,7 +1,7 @@
 """Compact domain router tools (default `FLMCP_TOOLSETS=compact`).
 
-Collapses the full 224-tool catalog into 10 domain router tools plus the 4 core
-discovery tools (14 tools total, ~7.6k tokens instead of ~75k — 90% smaller), while preserving
+Collapses the full 226-tool catalog into 10 domain router tools plus the 4 core
+discovery tools (14 tools total, ~7.3k tokens instead of ~76k — 90% smaller), while preserving
 strict Pydantic argument validation, JSON Schema `enum` discovery, accurate MCP
 annotations, `ToolError` reporting, and session action journaling.
 """
@@ -65,8 +65,8 @@ ROUTER_DEFS: tuple[RouterDef, ...] = (
             "`args` fail validation before touching FL Studio."
         ),
         args_hint=(
-            "Optional JSON object of keyword arguments for `action` (e.g. `bpm`, `position`, "
-            "`numerator`/`denominator`, `mode`). Call `action='help'` for exact parameter lists."
+            "JSON args for `action` (e.g. `bpm`, `position`, `numerator`/`denominator`, `mode`). "
+            "Use `action='help'` for schemas."
         ),
         groups=("transport",),
         prefixes=("transport_",),
@@ -90,8 +90,8 @@ ROUTER_DEFS: tuple[RouterDef, ...] = (
             "`move`, `duplicate_data`) modify pattern data and are logged in `fl_project` (`history`/`rollback`)."
         ),
         args_hint=(
-            "Optional JSON object of keyword arguments for `action`; pattern indices are 1-based "
-            "(Pattern 1 = `1`). Call `action='help'` for exact parameter lists."
+            "JSON args for `action`; pattern indices are 1-based (Pattern 1 = `1`). "
+            "Use `action='help'` for schemas."
         ),
         groups=("patterns",),
         prefixes=("pattern_",),
@@ -117,8 +117,8 @@ ROUTER_DEFS: tuple[RouterDef, ...] = (
             "are logged in `fl_project` (`history`/`rollback`)."
         ),
         args_hint=(
-            "Optional JSON object of keyword arguments for `action`; Channel Rack indices are global "
-            "and 0-based, step indices are 0-based, and mixer target tracks use 0 = Master, 1..N = inserts."
+            "JSON args for `action`; Channel Rack & step indices are 0-based; mixer target tracks "
+            "use 0 = Master, 1..N = inserts."
         ),
         groups=("channels",),
         prefixes=("channel_",),
@@ -148,9 +148,8 @@ ROUTER_DEFS: tuple[RouterDef, ...] = (
             "actions (`checkpoint_delete`, `bulk`, `organize`) alter mixer state or stored checkpoints."
         ),
         args_hint=(
-            "Optional JSON object of keyword arguments for `action`; Mixer track `0` is Master, "
-            "inserts start at `1`, and FX slots are 0-based (0..N-1). Prefer `set_volume_db` and "
-            "Hz/dB EQ over normalized values."
+            "JSON args for `action`; Mixer track `0` = Master, inserts start at `1`, FX slots are "
+            "0-based. Prefer `set_volume_db` and Hz/dB EQ."
         ),
         groups=("mixer",),
         prefixes=("mixer_", "mix_"),
@@ -177,8 +176,8 @@ ROUTER_DEFS: tuple[RouterDef, ...] = (
             "flagged destructive; parameter writes are logged in `fl_project` (`history`)."
         ),
         args_hint=(
-            "Optional JSON object of keyword arguments for `action`; target a Channel Rack generator "
-            "with `index` (0-based, `slot=-1`) or a Mixer effect with `index` (track) and `slot` (0-based)."
+            "JSON args for `action`; target a Channel generator (`index` 0-based, `slot=-1`) "
+            "or Mixer FX (`index` track, `slot` 0-based)."
         ),
         groups=("plugins",),
         prefixes=("plugin_",),
@@ -206,8 +205,8 @@ ROUTER_DEFS: tuple[RouterDef, ...] = (
             "explicit `channel` (0-based) and `pattern` (1-based) targeting."
         ),
         args_hint=(
-            "Optional JSON object of keyword arguments for `action`; note times/durations use project "
-            "bars, pitches use MIDI 0..127, `channel` is 0-based, and `pattern` is 1-based."
+            "JSON args for `action`; times/durations use bars, pitches MIDI 0..127, "
+            "`channel` 0-based, `pattern` 1-based."
         ),
         groups=("piano_roll",),
         prefixes=("piano_roll_",),
@@ -231,8 +230,7 @@ ROUTER_DEFS: tuple[RouterDef, ...] = (
             "write actions are non-destructive track/marker/selection updates recorded in `fl_project` (`history`)."
         ),
         args_hint=(
-            "Optional JSON object of keyword arguments for `action`; Playlist track lanes and section "
-            "`start_bar`/`end_bar` ranges are 1-based."
+            "JSON args for `action`; Playlist track lanes and `start_bar`/`end_bar` ranges are 1-based."
         ),
         groups=("playlist", "arrangement"),
         prefixes=("playlist_", "arrangement_"),
@@ -259,8 +257,8 @@ ROUTER_DEFS: tuple[RouterDef, ...] = (
             "and require the bridge / `ComposeWithLLM` script."
         ),
         args_hint=(
-            "Optional JSON object of keyword arguments for `action` (e.g. `root='C4'`, `scale='minor'`, "
-            "`style`, `channel` 0-based, `pattern` 1-based, `clear_first`). Call `action='help'` for schemas."
+            "JSON args for `action` (e.g. `root='C4'`, `scale='minor'`, `style`, `channel` 0-based, "
+            "`pattern` 1-based, `clear_first`)."
         ),
         groups=("generators",),
         prefixes=("gen_",),
@@ -268,28 +266,28 @@ ROUTER_DEFS: tuple[RouterDef, ...] = (
     ),
     RouterDef(
         name="fl_audio",
-        title="Analyze Live Audio, Loudness and Voice",
+        title="Analyze Live Audio, Stems and Voice",
         purpose=(
-            "Capture live loopback audio, compute BS.1770 loudness and reference diffs, analyze "
-            "and slice audio files, index and semantically search local sample libraries by key/BPM/"
-            "character/similarity (`index_samples`, `search_samples`), run DnB flips, and transcribe "
-            "microphone humming to MIDI."
+            "Capture live loopback audio (Windows WASAPI / macOS 14.2+ CoreAudio Process Tap), "
+            "compute BS.1770 loudness and reference diffs, separate 4 stems (`separate_stems`) or "
+            "compile remix FLPs (`remix_to_flp`), analyze/slice files, index/search local samples "
+            "by key/BPM/similarity (`index_samples`, `search_samples`), run DnB flips, and transcribe voice."
         ),
         when_to_use=(
-            "Use for standalone audio files, loudness/reference comparison, raw loopback capture, "
-            "DnB break generation/flips, and microphone hum-to-MIDI. Use `fl_mixer` (`listen`, "
-            "`compare_masking`) for transport-synced live mix auditioning and two-track clash checks."
+            "Use for standalone audio files, 4-stem separation, offline remix FLPs, loudness/reference "
+            "diffs, raw loopback capture, sample indexing, DnB flips, and mic hum-to-MIDI. Use "
+            "`fl_mixer` (`listen`, `compare_masking`) for transport-synced live mix auditioning."
         ),
         behavior=(
-            "Loudness and Windows WASAPI loopback work with stdlib; file analysis, slicing, and "
-            "voice transcription require optional `[audio]` (and `[polyphonic]` for Basic Pitch) "
-            "extras and return install hints if absent. Actions writing WAV slices or Piano Roll "
-            "notes (`slice`, `melody_to_piano_roll`, `to_piano_roll`, `to_dnb_flip`, `emit_dnb_groove`) "
-            "can overwrite files or notes; read/analysis actions never modify project state."
+            "Loudness, Windows WASAPI, and macOS CoreAudio Process Tap work without virtual drivers; "
+            "DSP stems/analysis use `[audio]` (`demucs` optional for MPS/GPU neural stems; `[polyphonic]` "
+            "for Basic Pitch). File/note writers (`separate_stems`, `remix_to_flp`, `slice`, "
+            "`melody_to_piano_roll`, `to_dnb_flip`) can write files or notes (`remix_to_flp` defaults "
+            "to `dry_run=true`)."
         ),
         args_hint=(
-            "Optional JSON object of keyword arguments for `action` (e.g. `path`/`audio_path`, "
-            "`seconds`, `target_bpm`, `polyphonic`, `channel` 0-based, `pattern` 1-based)."
+            "JSON args for `action` (e.g. `path`/`audio_path`, `output_flp`, `seconds`, `backend`, "
+            "`target_bpm`, `channel` 0-based, `pattern` 1-based)."
         ),
         groups=("audio", "voice"),
         prefixes=("audio_", "voice_", "gen_", "song_"),
@@ -320,9 +318,8 @@ ROUTER_DEFS: tuple[RouterDef, ...] = (
             "project or file state (`rollback` defaults to `dry_run=true`)."
         ),
         args_hint=(
-            "Optional JSON object of keyword arguments for `action` (e.g. `path`, `output_path`, "
-            "`actions` for `batch`, `steps`/`dry_run` for `rollback`, `window` for `show_window`). "
-            "Call `action='help'` for all actions and signatures."
+            "JSON args for `action` (e.g. `path`, `output_path`, `actions`, `steps`/`dry_run`, "
+            "`window`). Use `action='help'` for schemas."
         ),
         groups=("project", "automation", "meta", "ui"),
         prefixes=("project_", "automation_", "fl_", "ui_"),
@@ -407,9 +404,8 @@ def _make_router(
 
     description = (
         f"{rdef.purpose}\n\n"
-        f"{rdef.when_to_use} Call with `action='help'` to inspect all {len(specs)} actions' "
-        f"parameter signatures and read-only/destructive flags, or call "
-        f"`fl_enable_toolsets(enable=[{group_list}])` to load individually typed tools.\n\n"
+        f"{rdef.when_to_use} Call `action='help'` for all {len(specs)} action signatures, or "
+        f"`fl_enable_toolsets(enable=[{group_list}])` for flat typed tools.\n\n"
         f"{rdef.behavior}"
     )
 
@@ -486,8 +482,7 @@ def _make_router(
             str,
             Field(
                 description=(
-                    f"Action to run on `{rdef.name}` (short enum alias or full flat tool name), "
-                    "or `'help'` to list every action's parameters and read-only/destructive flags."
+                    f"Action for `{rdef.name}` (short alias or full tool name), or `'help'` for signatures."
                 ),
                 json_schema_extra={"enum": enum_values},
             ),

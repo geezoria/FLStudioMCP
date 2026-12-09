@@ -66,9 +66,48 @@ def test_answer_record_prompt_without_prompt(monkeypatch):
 
 
 def test_dialog_helpers_are_inert_off_windows(monkeypatch):
-    monkeypatch.setattr(fl_windows.sys, "platform", "darwin")
+    monkeypatch.setattr(fl_windows.sys, "platform", "linux")
+    assert fl_windows.macos_accessibility_trusted() is False
     assert fl_windows.open_dialogs() == []
     assert fl_windows.answer_record_prompt(wait=0) is None
+
+
+def test_mac_dialog_helpers_respect_accessibility_and_dismiss_record_prompt(monkeypatch):
+    from subprocess import CompletedProcess
+
+    monkeypatch.setattr(fl_windows.sys, "platform", "darwin")
+    monkeypatch.setattr(fl_windows, "macos_accessibility_trusted", lambda: False)
+    called = []
+    monkeypatch.setattr(fl_windows.subprocess, "run", lambda *a, **kw: called.append(a))
+    assert fl_windows.open_dialogs() == []
+    assert fl_windows.answer_record_prompt(wait=0) is None
+    assert called == []
+
+    monkeypatch.setattr(fl_windows, "macos_accessibility_trusted", lambda: True)
+    monkeypatch.setattr(
+        fl_windows.subprocess,
+        "run",
+        lambda args, **kw: CompletedProcess(args, 0, "Recording\nConfirm\n", ""),
+    )
+    assert fl_windows.open_dialogs() == ["Recording", "Confirm"]
+
+    seen_scripts = []
+
+    def fake_answer(args, **kw):
+        seen_scripts.append(args[2])
+        return CompletedProcess(args, 0, "clicked\n", "")
+
+    monkeypatch.setattr(fl_windows.subprocess, "run", fake_answer)
+    assert fl_windows.answer_record_prompt(wait=0.1) == "Notes and automation"
+    assert "Notes and automation" in seen_scripts[0]
+    assert fl_windows.answer_record_prompt(choice=99, wait=0) is None
+
+    monkeypatch.setattr(
+        fl_windows.subprocess,
+        "run",
+        lambda args, **kw: CompletedProcess(args, 0, "unexpected_layout\n", ""),
+    )
+    assert fl_windows.answer_record_prompt(wait=0.1) is None
 
 
 def test_unsafe_error_names_open_dialog(monkeypatch):
@@ -171,6 +210,12 @@ def test_mac_piano_roll_trigger(monkeypatch):
         return CompletedProcess(args, 0, "", "")
     monkeypatch.setattr(fl_windows.subprocess, "run", run)
     assert fl_windows.run_piano_roll_script("ComposeWithLLM", ".") == {"ok": True, "trigger": "hotkey"}
+    monkeypatch.setattr(
+        fl_windows.subprocess,
+        "run",
+        lambda args, **kw: CompletedProcess(args, 0, "menu\n", ""),
+    )
+    assert fl_windows.run_piano_roll_script("ComposeWithLLM", ".") == {"ok": True, "trigger": "menu"}
     for raw, actionable in (
         ("execution error: foo is not allowed assistive access. (-1719)", "Allow Accessibility"),
         ("System Events got an error: Invalid index. (-1719)", "Open FL Studio"),

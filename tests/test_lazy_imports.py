@@ -36,9 +36,12 @@ def test_build_app_does_not_import_audio_deps():
         import fl_studio_mcp.sample_library
         import fl_studio_mcp.compose_context
         import fl_studio_mcp.sound_design
+        import fl_studio_mcp.stem_separation
+        import fl_studio_mcp.mac_audio_tap
+        import fl_studio_mcp.mac_reg
         import fl_studio_mcp.midi_wake
         app = build_app()
-        heavy = [m for m in ('numpy', 'librosa', 'sounddevice', 'soundfile', 'scipy')
+        heavy = [m for m in ('numpy', 'librosa', 'sounddevice', 'soundfile', 'scipy', 'torch', 'demucs')
                  if m in sys.modules]
         assert not heavy, 'heavy deps imported at build time: %r' % heavy
         n = len(run(app.list_tools))

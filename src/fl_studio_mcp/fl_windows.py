@@ -1,12 +1,13 @@
-"""Find and answer FL Studio's modal dialogs (Windows only).
+"""Find and answer FL Studio's modal dialogs and trigger Piano Roll scripts (Windows & macOS).
 
 FL's Python API can't see or close modal dialogs, yet while one is open every
 edit fails with "Operation unsafe at current time". The one the MCP itself
 triggers is the record prompt: arming Record asks "What would you like to
 record?" unless the user ticked "Don't show this in the future". This module
-lets the automation tools answer it and lets errors name the dialog in the way.
+lets the automation tools answer it (via Win32 on Windows or System Events /
+Accessibility on macOS) and lets errors name the dialog in the way.
 
-Everything here is best effort and returns empty results on other platforms.
+Everything here is best effort and returns empty results on unsupported platforms.
 """
 
 from __future__ import annotations
@@ -36,6 +37,123 @@ NOTES_AND_AUTOMATION = 2
 WM_LBUTTONDOWN = 0x0201
 WM_LBUTTONUP = 0x0202
 MK_LBUTTON = 0x0001
+MAC_FL_BUNDLE_ID = "com.image-line.flstudio"
+MAC_ACCESSIBILITY_SETTINGS_URL = (
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+)
+_MAC_MODAL_TITLES = frozenset({"recording", "confirm", "warning", "error", "save changes"})
+
+
+def macos_accessibility_trusted() -> bool:
+    """Return True when running on macOS and Accessibility (AX) permission is granted."""
+    if sys.platform != "darwin":
+        return False
+    try:
+        import ctypes
+
+        app_services = ctypes.CDLL(
+            "/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices"
+        )
+        fn = app_services.AXIsProcessTrusted
+        fn.argtypes = []
+        fn.restype = ctypes.c_bool
+        return bool(fn())
+    except (OSError, AttributeError):
+        return False
+
+
+def _applescript_escape(text: str) -> str:
+    return text.replace("\\", "\\\\").replace('"', '\\"').replace("\r", " ").replace("\n", " ")
+
+
+def _mac_open_dialogs() -> list[str]:
+    if not macos_accessibility_trusted():
+        return []
+    script = f"""
+tell application "System Events"
+    set matches to (application processes whose bundle identifier is "{MAC_FL_BUNDLE_ID}")
+    if (count of matches) is 0 then return ""
+    set fl to item 1 of matches
+    set outLines to {{}}
+    repeat with w in (windows of fl)
+        try
+            set wName to (name of w) as text
+            set wSub to ""
+            try
+                set wSub to (value of attribute "AXSubrole" of w) as text
+            end try
+            if wSub is "AXDialog" or wSub is "AXSheet" or wSub is "AXSystemDialog" or wName is "{RECORD_PROMPT_TITLE}" or wName is "Confirm" then
+                if wName is not "" then set end of outLines to wName
+            end if
+        end try
+    end repeat
+    set AppleScript's text item delimiters to linefeed
+    return outLines as text
+end tell
+"""
+    try:
+        res = subprocess.run(["/usr/bin/osascript", "-e", script], capture_output=True, text=True, timeout=1.5)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if res.returncode != 0:
+        return []
+    return [line.strip() for line in res.stdout.splitlines() if line.strip()]
+
+
+def _mac_answer_record_prompt(choice: int = NOTES_AND_AUTOMATION, wait: float = 1.0) -> str | None:
+    if not 0 <= choice < len(RECORD_PROMPT_CHOICES):
+        return None
+    if not macos_accessibility_trusted():
+        return None
+    label = RECORD_PROMPT_CHOICES[choice]
+    esc_label = _applescript_escape(label)
+    # 1-based index for AppleScript fallback if button titles are empty.
+    one_based = choice + 1
+    expected_count = len(RECORD_PROMPT_CHOICES)
+    script = f"""
+tell application "System Events"
+    set matches to (application processes whose bundle identifier is "{MAC_FL_BUNDLE_ID}")
+    if (count of matches) is 0 then return "no_fl"
+    set fl to item 1 of matches
+    repeat with w in (windows of fl)
+        try
+            if ((name of w) as text) is "{RECORD_PROMPT_TITLE}" then
+                set btns to (every button of w)
+                repeat with b in btns
+                    try
+                        if ((title of b) as text) contains "{esc_label}" or ((description of b) as text) contains "{esc_label}" then
+                            click b
+                            return "clicked"
+                        end if
+                    end try
+                end repeat
+                if (count of btns) is {expected_count} then
+                    click item {one_based} of btns
+                    return "clicked"
+                end if
+                return "unexpected_layout"
+            end if
+        end try
+    end repeat
+    return "none"
+end tell
+"""
+    deadline = time.monotonic() + max(0.0, wait)
+    while True:
+        try:
+            res = subprocess.run(["/usr/bin/osascript", "-e", script], capture_output=True, text=True, timeout=2.0)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if res.returncode != 0:
+            return None
+        status = res.stdout.strip()
+        if status == "clicked":
+            return label
+        if status in {"no_fl", "unexpected_layout"}:
+            return None
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(0.1)
 
 
 def _user32():
@@ -83,6 +201,8 @@ def _fl_dialogs(user32) -> list[tuple[int, str]]:
 
 def open_dialogs() -> list[str]:
     """Titles of the modal dialogs FL Studio is showing right now."""
+    if sys.platform == "darwin":
+        return _mac_open_dialogs()
     user32 = _user32()
     if user32 is None:
         return []
@@ -109,6 +229,10 @@ def answer_record_prompt(choice: int = NOTES_AND_AUTOMATION, wait: float = 1.0) 
     """Answer FL's "What would you like to record?" prompt if it appears within `wait` s.
 
     Returns the label of the button clicked, or None when no prompt showed up."""
+    if not 0 <= choice < len(RECORD_PROMPT_CHOICES):
+        return None
+    if sys.platform == "darwin":
+        return _mac_answer_record_prompt(choice=choice, wait=wait)
     user32 = _user32()
     if user32 is None:
         return None
@@ -259,15 +383,30 @@ def _find_piano_roll(user32, mains) -> int | None:
     return None
 
 
-def _mac_piano_roll_script() -> dict:
-    # Cmd+Opt+Y repeats the last piano-roll script; completion is confirmed by its state file.
-    script = """
+def _mac_piano_roll_script(script_name: str = "ComposeWithLLM") -> dict:
+    # First attempts direct Accessibility menu-bar selection if exposed, then falls back to
+    # Cmd+Opt+Y (repeat last piano-roll script); completion is confirmed by its state file.
+    esc_script = _applescript_escape(script_name)
+    script = f"""
 tell application "System Events"
-    set matches to (application processes whose bundle identifier is "com.image-line.flstudio")
+    set matches to (application processes whose bundle identifier is "{MAC_FL_BUNDLE_ID}")
     if (count of matches) is 0 then error "FL Studio is not running"
     set fl to item 1 of matches
     if not frontmost of fl then error "FL Studio is not frontmost"
-    tell fl to keystroke "y" using {command down, option down}
+    try
+        set mb to menu bar 1 of fl
+        repeat with mbi in (menu bar items of mb)
+            try
+                set m to menu 1 of mbi
+                if exists menu item "{esc_script}" of m then
+                    click menu item "{esc_script}" of m
+                    return "menu"
+                end if
+            end try
+        end repeat
+    end try
+    tell fl to keystroke "y" using {{command down, option down}}
+    return "hotkey"
 end tell
 """
     try:
@@ -281,7 +420,10 @@ end tell
         stderr = result.stderr.casefold()
         if any(reason in stderr for reason in ("assistive access", "accessibility", "not allowed to send keystrokes",
                                                "-25211", "(1002)")):
-            reason = "Allow Accessibility for the calling app in System Settings > Privacy & Security, then retry with FL Studio frontmost."
+            reason = (
+                "Allow Accessibility for the calling app in System Settings > Privacy & Security "
+                f"({MAC_ACCESSIBILITY_SETTINGS_URL}), then retry with FL Studio frontmost."
+            )
         elif any(reason in stderr for reason in ("not running", "invalid index", "can't get", "can’t get",
                                                  "process not found", "-1719")):
             reason = "Open FL Studio and its Piano Roll, then retry the shortcut."
@@ -292,7 +434,8 @@ end tell
         else:
             reason = "macOS could not trigger the Piano Roll shortcut. Run ComposeWithLLM from the Tools menu."
         return {"ok": False, "reason": reason}
-    return {"ok": True, "trigger": "hotkey"}
+    trigger = "menu" if result.stdout.strip() == "menu" else "hotkey"
+    return {"ok": True, "trigger": trigger}
 
 
 def run_piano_roll_script(script: str, user_folder, wait: float = 1.5) -> dict:
@@ -302,7 +445,7 @@ def run_piano_roll_script(script: str, user_folder, wait: float = 1.5) -> dict:
     item, or {"ok": False, "reason": ...}. It doesn't wait for the script to run.
     """
     if sys.platform == "darwin":
-        return _mac_piano_roll_script()
+        return _mac_piano_roll_script(script)
     user32 = _user32()
     if user32 is None:
         return {"ok": False, "reason": "automatic triggering unavailable on this platform"}

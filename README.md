@@ -22,10 +22,10 @@ window — trap groove + hi-hat rolls, hands-free piano roll, stock FX/EQ/Limite
 real units, live peak metering, and CLI render + BS.1770 loudness analysis; nothing
 was clicked by hand.</sub>
 
-- **14 focused tools by default (`compact` mode, ~7.6k tokens — 90% smaller schema footprint)**
-  covering all **224 capabilities** across 10 domain routers + 4 discovery tools, with MCP
+- **14 focused tools by default (`compact` mode, ~7.3k tokens — 90% smaller schema footprint)**
+  covering all **226 capabilities** across 10 domain routers + 4 discovery tools, with MCP
   tool annotations (read-only / destructive), strict JSON Schema `enum` actions, and dynamic
-  `fl_enable_toolsets` (or `FLMCP_TOOLSETS=all` for all 224 individual typed tools). Also ships
+  `fl_enable_toolsets` (or `FLMCP_TOOLSETS=all` for all 226 individual typed tools). Also ships
   **7 resources** and **6 guided prompts**.
 - **Works in FL Studio 2025 and 2026's sandboxed Python.** No sockets or threads
   inside FL — a file transport with an optional MIDI wake-up (see
@@ -36,8 +36,8 @@ was clicked by hand.</sub>
 - **Mix diagnosis:** `mixer_diagnose` plays the song, holds every track's peak
   and lists clipping, headroom, routing, solo and bypass problems with the
   exact tool call that fixes each one.
-- **Toolsets** keep the tool list lean out of the box (`compact` default: 14 tools / ~7.6k tokens;
-  optional flat presets `core`, `lean`, `mix`, or `all` for all 224 individual tools), and
+- **Toolsets** keep the tool list lean out of the box (`compact` default: 14 tools / ~7.3k tokens;
+  optional flat presets `core`, `lean`, `mix`, or `all` for all 226 individual tools), and
   `fl_search_tools` / `fl_enable_toolsets` discover and load groups dynamically.
 
 > fLMCP is an independent community project, not affiliated with or endorsed by
@@ -188,7 +188,7 @@ appear in clients that support MCP prompts (e.g. the `/` menu in Claude).
 | `ui` | 8 | show / hide / focus windows, plugin picker (FL 2026), hints |
 | `generators` | 15 | scales, chords, progressions, arpeggios, basslines, melodies, drum styles, **musical context analyzer (key/chords/gaps/groove)**, **project-aware companion co-composer (kick-locked 808 w/ slides, countermelody, voice-led pads, drum fills)**, **micro-timing groove transfer** |
 | `voice` | 6 | record + transcribe humming (mono or polyphonic), GUI |
-| `audio` | 12 | **live loopback audio capture** (Windows WASAPI / input device), **local semantic sample library indexer & similarity search (key/BPM/character/cosine)**, analyse tempo / key / onsets / melody, slice, DnB flip, loudness and reference comparison |
+| `audio` | 14 | **live loopback audio capture** (Windows WASAPI / **macOS 14.2+ zero-driver CoreAudio Process Tap** / input device), **4-stem separation (Demucs MPS/CUDA/CPU + built-in DSP) & one-shot `audio_remix_to_flp`**, **local semantic sample library indexer & similarity search (key/BPM/character/cosine)**, analyse tempo / key / onsets / melody, slice, DnB flip, loudness and reference comparison |
 
 Full reference: [`docs/TOOLS.md`](docs/TOOLS.md).
 
@@ -202,12 +202,12 @@ are global and 0-based, pattern numbers are 1-based, mixer track 0 is Master.
 ### Toolsets
 
 By default fLMCP starts in **`compact`** mode (10 domain router tools + 4 discovery tools =
-**14 tools, ~7.6k tokens** covering all 224 actions) so every MCP client stays fast and well
+**14 tools, ~7.3k tokens** covering all 226 actions) so every MCP client stays fast and well
 within tool/context limits. Choose flat groups or presets at startup with environment variables:
 
 | Variable | Example | Effect |
 | --- | --- | --- |
-| `FLMCP_TOOLSETS` | `compact` · `all` · `lean` · `core` · `mix` · `transport,mixer,piano_roll` | Presets: `compact` (**default**, 14 tools, ~7.6k tokens), `core` (35), `lean` (61), `mix` (73), `all` (224 flat typed tools). Add `unsupported` explicitly for legacy placeholders. |
+| `FLMCP_TOOLSETS` | `compact` · `all` · `lean` · `core` · `mix` · `transport,mixer,piano_roll` | Presets: `compact` (**default**, 14 tools, ~7.3k tokens), `core` (35), `lean` (61), `mix` (73), `all` (226 flat typed tools). Add `unsupported` explicitly for legacy placeholders. |
 | `FLMCP_DISABLE_TOOLS` | `fl_call_raw,project_render` | Remove individual tools or routers. |
 | `FLMCP_USER_DATA_DIR` | `D:\Image-Line` | FL's user data folder, when it isn't found automatically (registry, OneDrive Documents). |
 | `FLMCP_BRIDGE_DIR` | | The bridge folder, when it isn't under the user data folder. |
@@ -227,7 +227,7 @@ are welcome.
 
 | | **fLMCP** | [karl-andres](https://github.com/karl-andres/fl-studio-mcp) | [rosasynthesiz](https://github.com/rosasynthesiz/flstudio-mcp) | [Rtur2003](https://github.com/Rtur2003/FL-MCP) |
 | --- | --- | --- | --- | --- |
-| Tools | 14 compact tools by default (~7.6k tokens) covering 224 actions in 15 groups (`all` 224, `mix` 73, `lean` 61, `core` 35) + dynamic loading | 61 | 90 | 14 multi-action tools (about 4k tokens) |
+| Tools | 14 compact tools by default (~7.3k tokens) covering 226 actions in 15 groups (`all` 226, `mix` 73, `lean` 61, `core` 35) + dynamic loading | 61 | 90 | 14 multi-action tools (about 4k tokens) |
 | Install | `uvx flmcp-studio install` from PyPI, the MCP Registry, a one-click `.mcpb` for Claude Desktop | from source | from git (the PyPI package is the older v1) | from source, `fl-mcp onboard` |
 | Windows MIDI ports | one loopMIDI port, used only to wake the bridge; commands travel as files | loopMIDI | two loopMIDI ports | one loopMIDI port |
 | Piano-roll notes | filtered edits, slide and portamento in project bars. Windows Tools menu and macOS repeat-script shortcut | hotkey, after one manual run | run `MCP_Apply` by hand once per session | opt-in desktop macro, or by hand |
@@ -335,14 +335,15 @@ Details: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · what FL's API can't d
 
 | | Windows | macOS |
 | --- | :-: | :-: |
-| Controller bridge (transport, mixer, channels, plugins…) | ✅ | ✅ (set `FLMCP_BRIDGE_DIR` if auto-detection fails) |
-| MIDI wake (required on FL 2026) | ✅ loopMIDI | CoreMIDI virtual source or an enabled IAC bus |
+| Controller bridge (transport, mixer, channels, plugins…) | ✅ | ✅ (auto-detects FL `.app` & `reg.xml`; `FLMCP_BRIDGE_DIR` overrides) |
+| MIDI wake (required on FL 2026) | ✅ loopMIDI | ✅ CoreMIDI virtual source or an enabled IAC bus |
 | `flmcp install` client registration | ✅ | ✅ |
-| Automatic controller assignment | ✅ | manual |
-| Piano-roll writing (script runs automatically) | ✅ | Best-effort `Cmd+Opt+Y` in frontmost FL. First run and permission fallback use the Tools menu. |
-| Voice / audio tools | ✅ | ✅ |
+| Automatic controller assignment | ✅ (Windows Registry) | ✅ (`~/Library/Preferences/Image-Line/reg.xml`, backed up) |
+| Live audio loopback (`mixer_listen`, `auto_match_reference`, `auto_unmask`) | ✅ WASAPI loopback (zero drivers) | ✅ CoreAudio Process Tap on macOS 14.2+ (zero BlackHole, isolates FL Studio) or BlackHole |
+| Piano-roll writing & modal record prompt | ✅ Win32 Tools menu & auto-dismiss | ✅ Accessibility (`AXIsProcessTrusted`) menu / `Cmd+Opt+Y` + modal record prompt dismissal |
+| Offline `.flp` compiler, CLI render, sample indexer, 4-stem separation & voice/audio | ✅ | ✅ (Apple Silicon MPS / Demucs + built-in DSP) |
 
-Windows controls were verified live on FL 26.1.7. On macOS 26.7.1, real CoreMIDI wake packet delivery, `flmcp doctor`, and the test suite (337 passed, 7 Windows-only skipped) pass natively; live macOS FL Studio session verification is tracked in [#17](https://github.com/geezoria/FLStudioMCP/issues/17).
+Windows controls were verified live on FL 26.2. macOS Apple Silicon (arm64) was verified natively across the full test suite, CoreAudio Process Tap compilation, FL 2026 `.app` factory sample/preset discovery, offline `.flp` compilation, `OsxFL` CLI rendering, and 4-stem remixing.
 
 ## Troubleshooting
 

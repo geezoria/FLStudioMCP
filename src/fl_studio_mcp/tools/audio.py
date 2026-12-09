@@ -200,8 +200,10 @@ def register(tools: ToolRegistrar) -> None:
 
         On Windows, enumerates active WASAPI render endpoints usable for shared-mode loopback
         capture without extra packages (works with FL Studio ASIO and Primary Sound Driver).
-        Also lists PortAudio input devices (e.g. BlackHole 2ch on macOS or hardware loopback
-        channels) when `sounddevice` is installed. Read-only and works with FL Studio open or closed.
+        On macOS 14.2+, reports native CoreAudio Process Tap availability (`coreaudio_tap_supported`,
+        zero virtual audio driver required). Also lists PortAudio input devices (e.g. BlackHole 2ch
+        or hardware loopback channels) when `sounddevice` is installed. Read-only and works with FL
+        Studio open or closed.
         """
         from ..live_audio import list_capture_devices
         return list_capture_devices()
@@ -217,8 +219,8 @@ def register(tools: ToolRegistrar) -> None:
             Field(description="Optional destination `.wav` file path to keep the recorded 32-bit float audio; omit/None to analyze a temporary capture and delete it afterward."),
         ] = None,
         backend: Annotated[
-            Literal["auto", "wasapi", "input"],
-            Field(description="Capture backend: 'auto' (Windows WASAPI loopback by default, input device elsewhere), 'wasapi' (Windows desktop render loopback), or 'input' (PortAudio virtual/hardware loopback device)."),
+            Literal["auto", "wasapi", "coreaudio_tap", "input"],
+            Field(description="Capture backend: 'auto' (Windows WASAPI loopback, macOS 14.2+ CoreAudio Process Tap, else input device), 'wasapi' (Windows desktop render loopback), 'coreaudio_tap' (macOS 14.2+ zero-driver CoreAudio Process Tap isolating FL Studio when open), or 'input' (PortAudio virtual/hardware loopback device)."),
         ] = "auto",
         device: Annotated[
             str | None,
@@ -699,4 +701,106 @@ def register(tools: ToolRegistrar) -> None:
             duration_max=duration_max,
             similar_to=similar_to,
             limit=limit,
+        )
+
+    @tools.write("Separate Audio into 4 Stems", destructive=True)
+    def audio_separate_stems(
+        path: Annotated[
+            str,
+            Field(description="Path to the source audio file (WAV, FLAC, OGG, MP3) to split into vocals, drums, bass, and other stems."),
+        ],
+        output_dir: Annotated[
+            str | None,
+            Field(description="Optional destination directory where `vocals.wav`, `drums.wav`, `bass.wav`, and `other.wav` will be written (overwrites existing stems in that directory). Omit to write into `<stem>_stems` beside the source file."),
+        ] = None,
+        backend: Annotated[
+            Literal["auto", "demucs", "dsp"],
+            Field(description="Separation backend: 'auto' (Demucs neural model with Apple Silicon MPS / CUDA / CPU if installed, otherwise built-in zero-download DSP), 'demucs' (neural 4-stem separation), or 'dsp' (fast built-in STFT HPSS + Mid/Side + LR4 crossover)."),
+        ] = "auto",
+        model: Annotated[
+            str,
+            Field(description="Demucs model name when `backend` uses Demucs (default `'htdemucs'`; e.g. `'htdemucs_ft'`, `'mdx_extra'`). Ignored by `'dsp'`."),
+        ] = "htdemucs",
+        device: Annotated[
+            Literal["auto", "mps", "cuda", "cpu"],
+            Field(description="Compute device for Demucs: 'auto' (prefers Apple Silicon 'mps', then 'cuda', then 'cpu'), 'mps', 'cuda', or 'cpu'."),
+        ] = "auto",
+    ) -> dict[str, Any]:
+        """Split an audio file into 4 separate WAV stems (`vocals`, `drums`, `bass`, `other`) offline without FL Studio open.
+
+        Automatically uses neural Demucs (accelerated on Apple Silicon MPS or CUDA) when installed,
+        or falls back to the built-in zero-download DSP separator (`[audio]` extra: `numpy`, `scipy`,
+        `soundfile`). Pair with `audio_remix_to_flp` to build a ready-to-open `.flp` remix project
+        from the stems, or load the output WAVs via `project_flp_build`.
+        """
+        from ..stem_separation import separate_stems
+        return separate_stems(path, output_dir=output_dir, backend=backend, model=model, device=device)
+
+    @tools.write("Remix Audio into Ready FLP Project", destructive=True)
+    def audio_remix_to_flp(
+        audio_path: Annotated[
+            str,
+            Field(description="Path to the source song or loop (WAV, FLAC, OGG, MP3) to stem-separate and turn into an FL Studio `.flp` remix project."),
+        ],
+        output_flp: Annotated[
+            str,
+            Field(description="Destination `.flp` path to write (must end in `.flp`; copy-on-write, never overwrites existing files unless `overwrite=True`)."),
+        ],
+        stems_dir: Annotated[
+            str | None,
+            Field(description="Optional directory for the 4 exported stem WAV files (`vocals.wav`, `drums.wav`, `bass.wav`, `other.wav`). Omit to write into `<output_flp_stem>_stems` beside `output_flp`."),
+        ] = None,
+        style: Annotated[
+            Literal["trap", "dnb", "house", "boom_bap"],
+            Field(description="Remix drum & arrangement style: 'trap' (default), 'dnb', 'house', or 'boom_bap'."),
+        ] = "trap",
+        target_bpm: Annotated[
+            float | None,
+            Field(description="Optional project tempo override in BPM; omit to use the detected tempo (or style default)."),
+        ] = None,
+        backend: Annotated[
+            Literal["auto", "demucs", "dsp"],
+            Field(description="Stem separation backend: 'auto' (Demucs MPS/CUDA/CPU if installed, else built-in DSP), 'demucs', or 'dsp'."),
+        ] = "auto",
+        include_bass: Annotated[
+            bool,
+            Field(description="If True (default), analyze the separated melodic stem's key/harmony and synthesize a kick-locked 808 bassline pattern with slides."),
+        ] = True,
+        include_drums: Annotated[
+            bool,
+            Field(description="If True (default), generate a style-matched drum pattern on a dedicated FPC channel."),
+        ] = True,
+        bars: Annotated[
+            int,
+            Field(description="Total arranged length in bars (2..64, default 8), split into Intro and Drop playlist sections."),
+        ] = 8,
+        overwrite: Annotated[
+            bool,
+            Field(description="If True, allow overwriting an existing `output_flp`; False (default) refuses to overwrite."),
+        ] = False,
+        dry_run: Annotated[
+            bool,
+            Field(description="If True (default), run stem separation in a temporary folder and validate the compiled FLP in memory without writing `output_flp` or `stems_dir`. Pass `dry_run=False` to write files to disk."),
+        ] = True,
+    ) -> dict[str, Any]:
+        """One-shot offline remix pipeline: separate an audio file into 4 WAV stems, detect key/BPM/chords, compose kick-locked 808 + drums, and compile a verified `.flp` project.
+
+        Runs completely offline without FL Studio open (ideal alongside `project_render` to preview
+        the finished remix). Defaults to `dry_run=True` for safe preview; pass `dry_run=False` to
+        write the stems and `.flp` file to disk. Use `audio_separate_stems` when you only want the
+        4 stem WAVs, or `song_to_dnb_flip` to write MIDI notes directly into a live FL Studio session.
+        """
+        from ..stem_separation import remix_audio_to_flp
+        return remix_audio_to_flp(
+            audio_path,
+            output_flp,
+            stems_dir=stems_dir,
+            style=style,
+            target_bpm=target_bpm,
+            backend=backend,
+            include_bass=include_bass,
+            include_drums=include_drums,
+            bars=bars,
+            overwrite=overwrite,
+            dry_run=dry_run,
         )

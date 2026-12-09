@@ -95,6 +95,9 @@ def _fl_registry_roots() -> list[str]:
 
 def fl_midi_inputs() -> list[dict[str, Any]]:
     """MIDI input rows FL has seen, with the controller script assigned to each."""
+    if sys.platform == "darwin":
+        from .mac_reg import fl_midi_inputs_mac
+        return fl_midi_inputs_mac()
     if sys.platform != "win32":
         return []
     import winreg
@@ -157,9 +160,12 @@ SCRIPT_CONTROLLER_TYPE = "-3"
 def enable_fl_controller(port: str = DEFAULT_MIDI_PORT, folder: str = "fLMCP Bridge") -> list[str]:
     """Assign the bridge script to MIDI input `port` in every FL version's settings.
 
-    FL keeps these values as REG_SZ strings and rewrites them when it exits, so
-    this only sticks while FL is closed. Returns the registry keys changed.
+    FL keeps these values as REG_SZ strings (Windows registry or macOS `reg.xml`) and
+    rewrites them when it exits, so this only sticks while FL is closed.
     """
+    if sys.platform == "darwin":
+        from .mac_reg import enable_fl_controller_mac
+        return enable_fl_controller_mac(port=port, folder=folder)
     if sys.platform != "win32":
         return []
     import winreg
@@ -410,6 +416,23 @@ def cmd_install(a: argparse.Namespace) -> int:
                 _ok(f"assigned 'fLMCP Bridge' to MIDI input '{a.port}' ({len(keys)} FL version(s))")
             else:
                 _info("FL has not seen any MIDI settings yet - enable the controller by hand.")
+    elif sys.platform == "darwin" and not a.no_midi:
+        print("\nMIDI")
+        if a.port.strip().lower() == "virtual":
+            mac_target_port = virtual_wake_port_name()
+        elif a.port == DEFAULT_MIDI_PORT:
+            mac_target_port = wake_port_name(midi_output_names()) or virtual_wake_port_name()
+        else:
+            mac_target_port = a.port
+        if fl_is_running():
+            _warn("FL Studio is running - close it and re-run `flmcp install` to assign "
+                  "'fLMCP Bridge' automatically in reg.xml, or enable it in MIDI Settings.")
+        else:
+            keys = enable_fl_controller(mac_target_port)
+            if keys:
+                _ok(f"assigned 'fLMCP Bridge' to MIDI input '{mac_target_port}' in macOS reg.xml ({len(keys)} FL version(s))")
+            else:
+                _info("FL Studio macOS reg.xml not found yet - launch FL once, close it, and re-run `flmcp install`.")
 
     if not a.no_clients:
         print("\nMCP clients")
@@ -456,6 +479,17 @@ def cmd_doctor(a: argparse.Namespace) -> int:
                 enable_fl_controller(port)
             else:
                 _info("Reload updated scripts or restart FL Studio to apply file changes.")
+        elif sys.platform == "darwin":
+            env_port = (os.environ.get("FLMCP_MIDI_PORT") or "").strip()
+            if env_port.lower() == "virtual":
+                port = virtual_wake_port_name()
+            else:
+                port = env_port or wake_port_name(midi_output_names()) or virtual_wake_port_name()
+            if not fl_is_running():
+                if enable_fl_controller(port):
+                    _ok(f"updated macOS reg.xml controller assignment for '{port}'")
+            else:
+                _info("Close FL Studio and re-run `flmcp doctor --fix` to update macOS reg.xml, or reload scripts in FL.")
     print("Files")
     bdir = paths.bridge_dir()
     installed = bdir / BRIDGE_SCRIPT
@@ -501,7 +535,7 @@ def cmd_doctor(a: argparse.Namespace) -> int:
             _warn("no loopMIDI/fLMCP MIDI port - the server cannot wake the bridge. FL 2026 "
                   "does not poll scripts on idle, so calls will time out. Create a loopMIDI "
                   "port named 'fLMCP'.")
-    if sys.platform == "win32":
+    if sys.platform in ("win32", "darwin"):
         rows = [r for r in fl_midi_inputs() if str(r.get("ScriptFolder", "")) == "fLMCP Bridge"]
         if rows:
             for r in rows:
@@ -513,7 +547,18 @@ def cmd_doctor(a: argparse.Namespace) -> int:
                 state = "enabled" if str(r.get("Enabled", "")) == "1" else "assigned but DISABLED"
                 (_ok if "enabled" == state else _warn)(f"{r['fl']}: input '{r['port']}' {state}")
         else:
-            _warn("no MIDI input has controller type 'fLMCP Bridge' yet (FL saves this on exit)")
+            _warn("no MIDI input has controller type 'fLMCP Bridge' yet (close FL and run `flmcp install` or assign in MIDI Settings)")
+    if sys.platform == "darwin":
+        from .fl_windows import macos_accessibility_trusted
+        from .mac_audio_tap import coreaudio_tap_available
+        if macos_accessibility_trusted():
+            _ok("macOS Accessibility permission granted (hands-free Piano Roll & modal dialog support)")
+        else:
+            _info("macOS Accessibility permission not granted yet - enable in System Settings > Privacy & Security > Accessibility")
+        if coreaudio_tap_available():
+            _ok("macOS 14.2+ CoreAudio Process Tap available (zero-driver live audio capture)")
+        else:
+            _info("CoreAudio Process Tap unavailable (requires macOS 14.2+ and clang); BlackHole via backend='input' can be used instead")
     if sys.platform in ("win32", "darwin"):
         instances = fl_instance_count()
         running = instances > 0

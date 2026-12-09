@@ -7,6 +7,30 @@ All notable changes to fLMCP are documented here. This project adheres to
 
 ### Added
 
+- **Native macOS 14.2+ live audio loopback via CoreAudio Process Tap (`mac_audio_tap.py`).**
+  Added zero-driver live audio capture on macOS using Apple's `AudioHardwareCreateProcessTap`
+  (compiled on-demand via Xcode CLT `clang` and content-hash cached), automatically isolating
+  FL Studio's `OsxFL` process when running (or global system output otherwise) with `backend="coreaudio_tap"`
+  and preferred under `backend="auto"` for `audio_capture_live`, `mixer_listen`, `mixer_compare_masking`,
+  `mixer_auto_match_reference`, and `mixer_auto_unmask`.
+- **Zero-click macOS `reg.xml` install & doctor parity (`mac_reg.py`).** `flmcp install` and
+  `flmcp doctor --fix` now read and atomically update FL Studio's macOS registry mirror
+  (`~/Library/Preferences/Image-Line/reg.xml`, creating a one-time `.flmcp.bak` backup) to
+  auto-assign and enable `fLMCP Bridge` on macOS, plus inspect macOS Accessibility permission
+  (`AXIsProcessTrusted`) and CoreAudio Process Tap readiness in `flmcp doctor`.
+- **Hands-free macOS Accessibility & modal dialog handling (`fl_windows.py`).** Added
+  `macos_accessibility_trusted()`, macOS `open_dialogs()` detection, macOS `answer_record_prompt()`
+  dismissal for FL's Recording modal dialog, and Accessibility menu-item lookup with `Cmd+Opt+Y`
+  fallback in `_mac_piano_roll_script`.
+- **Factory Plugin Database & Audio Units (AU) discovery (`plugin_database.py`).** `plugin_search`
+  now merges FL Studio's factory bundle `Data/Patches/Plugin database` alongside the user's
+  `Plugin database` (including `Installed/Effects/AU` and `Installed/Generators/AU` on macOS).
+- **4-stem audio separation & one-shot remix-to-FLP pipeline (`stem_separation.py`).** Added
+  `audio_separate_stems` (neural Demucs with automatic Apple Silicon MPS / CUDA / CPU selection
+  when installed, plus built-in zero-download STFT HPSS + Mid/Side + LR4 DSP separation) and
+  `audio_remix_to_flp` (separates 4 stems, analyzes key/BPM/harmony, composes kick-locked 808
+  + drums, and compiles a verified ready-to-open `.flp` remix project offline, `dry_run=True`
+  by default).
 - **Closed-loop iterative mixing & mastering engine (`mix_converge.py`).** Added
   `mixer_auto_match_reference` (live loopback Measure -> Compute Delta -> Apply Master EQ /
   headroom / stereo -> Re-Measure loop against a reference WAV or 7 calibrated genre profiles
@@ -56,7 +80,7 @@ All notable changes to fLMCP are documented here. This project adheres to
   merged `fl_mix_workflow` into `fl_mixer` and `fl_session` into `fl_project`) and made `compact`
   the default preset across the server, `Dockerfile`, `server.json`, and `mcpb/manifest.json`
   (bringing default tool count cleanly into TDQS's 3–15 sweet spot and cutting default schema
-  overhead by ~90%). Set `FLMCP_TOOLSETS=all` (or call `fl_enable_toolsets`) for all 213 flat
+  overhead by ~90%). Set `FLMCP_TOOLSETS=all` (or call `fl_enable_toolsets`) for all 226 flat
   typed tools.
 - **Router schema, annotations, and compact discovery polish.** Added explicit JSON Schema `enum`
   lists for every compact router's `action` parameter, computed per-router `destructive_hint`

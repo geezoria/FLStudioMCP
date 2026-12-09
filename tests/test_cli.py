@@ -131,6 +131,7 @@ def test_doctor_virtual_source_requires_running_fl_and_fresh_midi_wake(
 
     monkeypatch.setenv("FLMCP_BRIDGE_DIR", str(tmp_path / "bridge"))
     monkeypatch.setenv("FLMCP_USER_DATA_DIR", str(tmp_path / "user"))
+    monkeypatch.setenv("FLMCP_MAC_REG_XML", str(tmp_path / "reg.xml"))
     monkeypatch.setenv("FLMCP_MIDI_PORT", "virtual")
     monkeypatch.setattr(cli, "sys", SimpleNamespace(platform="darwin", version=sys.version))
     monkeypatch.setattr(cli, "midi_output_names", lambda: [])
@@ -232,6 +233,7 @@ def test_default_install_registers_existing_codex_home(tmp_path, monkeypatch):
 
 def test_mac_doctor_and_script_repair(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("FLMCP_USER_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("FLMCP_MAC_REG_XML", str(tmp_path / "reg.xml"))
     monkeypatch.setattr(cli.sys, "platform", "darwin")
     monkeypatch.setattr(cli, "midi_output_names", lambda: ["Keyboard"])
     monkeypatch.setattr(cli, "virtual_wake_available", lambda: True)
@@ -257,6 +259,7 @@ def test_mac_doctor_does_not_create_a_second_virtual_source(tmp_path, monkeypatc
     from fl_studio_mcp import bridge_client
 
     monkeypatch.setenv("FLMCP_USER_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("FLMCP_MAC_REG_XML", str(tmp_path / "reg.xml"))
     monkeypatch.setenv("FLMCP_MIDI_PORT", "virtual")
     monkeypatch.setattr(cli.sys, "platform", "darwin")
     monkeypatch.setattr(cli, "midi_output_names", lambda: ["IAC Bus 1"])

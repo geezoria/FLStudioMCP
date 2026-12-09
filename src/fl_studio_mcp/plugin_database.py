@@ -36,18 +36,25 @@ def _display_name(stem: str) -> str:
 
 def list_plugins(root: Path | None = None) -> list[PluginEntry]:
     """Every plugin in the database, one entry per (kind, name)."""
-    root = root or paths.plugin_database_dir()
+    roots = [root] if root is not None else [paths.plugin_database_dir()]
+    if root is None:
+        install = paths.fl_install_dir()
+        if install is not None:
+            factory_db = install / "Data" / "Patches" / "Plugin database"
+            if factory_db.is_dir() and factory_db not in roots:
+                roots.append(factory_db)
     entries: dict[tuple[str, str], PluginEntry] = {}
-    for folder, kind in KINDS.items():
-        # Curated categories first: their names are FL's own. The Installed tree
-        # adds every scanned third-party plugin.
-        for base in (root / folder, root / "Installed" / folder):
-            if not base.is_dir():
-                continue
-            for fst in sorted(base.rglob("*.fst")):
-                rel = fst.relative_to(base).parts
-                entry = PluginEntry(_display_name(fst.stem), kind, rel[0] if len(rel) > 1 else "", fst)
-                entries.setdefault((kind, entry.name.lower()), entry)
+    for db_root in roots:
+        for folder, kind in KINDS.items():
+            # Curated categories first: their names are FL's own. The Installed tree
+            # adds every scanned third-party plugin (VST3, VST, macOS AU, Clap...).
+            for base in (db_root / folder, db_root / "Installed" / folder):
+                if not base.is_dir():
+                    continue
+                for fst in sorted(base.rglob("*.fst")):
+                    rel = fst.relative_to(base).parts
+                    entry = PluginEntry(_display_name(fst.stem), kind, rel[0] if len(rel) > 1 else "", fst)
+                    entries.setdefault((kind, entry.name.lower()), entry)
     return sorted(entries.values(), key=lambda e: (e.kind, e.name.lower()))
 
 

@@ -46,6 +46,8 @@ _MANUAL_TOOLS = frozenset({
     "audio_slice",
     "audio_capture_live",
     "audio_index_samples",
+    "audio_separate_stems",
+    "audio_remix_to_flp",
     "voice_record_and_transcribe",
     "voice_open_gui",
     "transport_play",

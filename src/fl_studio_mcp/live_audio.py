@@ -522,24 +522,28 @@ def list_input_loopback_devices() -> list[dict[str, Any]]:
 
 
 def list_capture_devices() -> dict[str, Any]:
-    """Return available live audio capture devices across WASAPI loopback and input backends."""
+    """Return available live audio capture devices across WASAPI loopback, macOS CoreAudio Tap, and input backends."""
     wasapi_error: str | None = None
     try:
         wasapi = list_wasapi_render_devices()
     except OSError as exc:
         wasapi = []
         wasapi_error = str(exc)
+    from .mac_audio_tap import coreaudio_tap_available
+    coreaudio_tap = coreaudio_tap_available()
     inputs = list_input_loopback_devices()
     hint = (
         "On Windows, `backend='auto'` uses WASAPI loopback on the default output (works with FL Studio ASIO "
         "and Primary Sound Driver; exclusive third-party ASIO bypasses WASAPI loopback). "
-        "On macOS or with hardware loopback channels, route FL output to a virtual device (e.g. BlackHole 2ch) "
-        "and pass its name with `backend='input'`."
+        "On macOS 14.2+, `backend='auto'` uses native CoreAudio Process Tap (isolates `OsxFL` directly with zero "
+        "virtual drivers required). On older macOS or hardware loopback channels, route FL output to BlackHole 2ch "
+        "and pass `backend='input'`."
     )
     out: dict[str, Any] = {
         "ok": True,
         "platform": sys.platform,
         "wasapi_loopback_supported": _wasapi_available(),
+        "coreaudio_tap_supported": coreaudio_tap,
         "wasapi_render_devices": wasapi,
         "input_devices": inputs,
         "hint": hint,
@@ -627,11 +631,11 @@ def capture_live(
     backend: str = "auto",
     device: str | int | None = None,
 ) -> dict[str, Any]:
-    """Capture live audio to a WAV file using the chosen backend (`auto`, `wasapi`, `input`)."""
+    """Capture live audio to a WAV file using the chosen backend (`auto`, `wasapi`, `coreaudio_tap`, `input`)."""
     if not math.isfinite(seconds) or not 0.2 <= seconds <= 60.0:
         raise ValueError("seconds must be finite and between 0.2 and 60.0")
-    if backend not in {"auto", "wasapi", "input"}:
-        raise ValueError("backend must be 'auto', 'wasapi', or 'input'")
+    if backend not in {"auto", "wasapi", "coreaudio_tap", "input"}:
+        raise ValueError("backend must be 'auto', 'wasapi', 'coreaudio_tap', or 'input'")
     if output_path is not None:
         target = Path(output_path).expanduser().resolve()
         if target.suffix.lower() != ".wav":
@@ -643,17 +647,33 @@ def capture_live(
         target = Path(tmp)
         temp_created = True
 
+    from .mac_audio_tap import capture_coreaudio_tap, coreaudio_tap_available
+
     use_wasapi = backend == "wasapi" or (backend == "auto" and _wasapi_available() and not isinstance(device, int))
+    use_coreaudio_tap = backend == "coreaudio_tap" or (
+        backend == "auto" and sys.platform == "darwin" and device is None and coreaudio_tap_available()
+    )
     try:
         if use_wasapi:
             info = capture_wasapi_loopback(seconds, target, device if isinstance(device, str) else None)
+        elif use_coreaudio_tap:
+            try:
+                info = capture_coreaudio_tap(seconds, target)
+            except Exception:
+                if backend == "coreaudio_tap":
+                    raise
+                info = capture_input_device(seconds, target, device=device)
         else:
             info = capture_input_device(seconds, target, device=device)
         info["temporary"] = temp_created
         if info.get("silent_capture"):
             info["hint"] = (
-                "Captured digital silence. Make sure FL Studio is playing and routed through a shared audio driver "
-                "(on Windows use FL Studio ASIO or Primary Sound Driver; exclusive third-party ASIO bypasses WASAPI loopback)."
+                "Captured digital silence. Make sure FL Studio is playing"
+                + (
+                    " and routed through a shared audio driver (on Windows use FL Studio ASIO or Primary Sound Driver; exclusive third-party ASIO bypasses WASAPI loopback)."
+                    if sys.platform == "win32"
+                    else " and that System Audio Recording permission is granted for CoreAudio Process Tap (or route output to BlackHole for backend='input')."
+                )
             )
         return info
     except Exception:

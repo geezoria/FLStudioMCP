@@ -34,12 +34,12 @@ GROUPS = (
     ("piano_roll", "Read and edit notes using ComposeWithLLM", piano_roll),
     ("generators", "Scales, chords, melodies, basslines and drum patterns", generators),
     ("voice", "Microphone recording and audio-to-MIDI transcription", voice),
-    ("audio", "Live loopback capture, audio analysis, slicing and Drum & Bass workflows", audio),
+    ("audio", "Live loopback capture, 4-stem separation, offline remix FLPs, sample indexing, analysis and DnB workflows", audio),
 )
 
 PRESETS = {
     "compact": "10 domain router tools + 4 discovery tools = 14 tools (~7k tokens, 90% smaller; default)",
-    "all": "Every supported flat tool group (224 individual typed tools)",
+    "all": "Every supported flat tool group (226 individual typed tools)",
     "unsupported": "Opt in to legacy placeholders for actions the public API cannot perform",
     "mix": "Playback, mixer and plugin controls, live listening, checkpoints and reference mastering",
     "core": "Bridge tools, transport and essential project operations",

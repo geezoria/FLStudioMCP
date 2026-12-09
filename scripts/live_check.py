@@ -93,6 +93,8 @@ async def reads(c: Check) -> dict[str, dict]:
             continue
         seen[tool.name] = await c.expect(tool.name)
     for name, args in [
+        ("fl_search_tools", {"query": "volume", "limit": 5}),
+        ("audio_list_loopback_devices", {}),
         ("channel_info", {"index": 0}), ("channel_get_step_sequence", {"index": 0}),
         ("channel_get_grid_bit", {"index": 0, "position": 0}),
         ("mixer_peak_watch", {"seconds": 1}),
@@ -101,6 +103,15 @@ async def reads(c: Check) -> dict[str, dict]:
         ("playlist_track_info", {"track": 1}), ("pattern_find_by_name", {"name": "Pattern 1"}),
     ]:
         seen[name] = await c.expect(name, **args)
+    if sys.platform == "darwin":
+        from fl_studio_mcp.fl_windows import macos_accessibility_trusted
+        from fl_studio_mcp.mac_audio_tap import coreaudio_tap_available
+        c.record("macOS Accessibility trusted", macos_accessibility_trusted(),
+                 "" if macos_accessibility_trusted() else "grant in System Settings > Accessibility",
+                 None if macos_accessibility_trusted() else "N/A")
+        c.record("macOS CoreAudio Process Tap", coreaudio_tap_available(),
+                 "" if coreaudio_tap_available() else "requires macOS 14.2+ and clang",
+                 None if coreaudio_tap_available() else "N/A")
     return seen
 
 
@@ -263,6 +274,7 @@ async def plugins(c: Check, seen: dict[str, dict]) -> None:
     await c.expect("plugin_name", index=idx)
     params = await c.expect("plugin_params", index=idx, limit=5)
     await c.expect("plugin_find_param", index=idx, name_contains="a")
+    await c.expect("plugin_map_controls", lambda d: "controls" in d, index=idx)
     await c.expect("plugin_preset_count", index=idx)
     first = (params.get("params") or [None])[0]
     if first:
@@ -378,6 +390,27 @@ async def main(args: argparse.Namespace) -> int:
                        actions=[{"action": "transport.status"}, {"action": "project.metadata"}])
         await c.expect("mixer_apply_chain", lambda d: bool(d["plan"]), track=1, chain="vocal_clean")
         await c.expect("mixer_gain_stage", lambda d: d["dry_run"], listen_seconds=1)
+        await c.expect(
+            "gen_analyze_musical_context",
+            lambda d: d.get("ok") and "key" in d,
+            notes=[
+                {"midi": 57, "time_bars": 0.0, "duration_bars": 1.0},
+                {"midi": 60, "time_bars": 0.0, "duration_bars": 1.0},
+                {"midi": 64, "time_bars": 0.0, "duration_bars": 1.0},
+            ],
+            bars=2,
+        )
+        with tempfile.TemporaryDirectory(prefix="flmcp-flp-check-") as td:
+            await c.expect(
+                "project_flp_build",
+                lambda d: d.get("ok") and d.get("dry_run") is True,
+                output_path=os.path.join(td, "smoke.flp"),
+                tempo=130.0,
+                channels=[{"name": "Lead", "kind": "generator", "plugin": "3x Osc"}],
+                patterns=[{"index": 1, "name": "Main", "notes": [{"midi": 60, "time_bars": 0.0, "duration_bars": 0.5}]}],
+                sections=[{"name": "A", "bars": 2, "patterns": [1]}],
+                dry_run=True,
+            )
         if args.write:
             await mixing_roundtrip(c)
             await writes(c, seen)
