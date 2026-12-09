@@ -192,6 +192,24 @@ def test_fresh_flp_binary_invariants_match_fl26_runtime(tmp_path):
     assert len(ev233) == 80
     assert struct.unpack_from("<ff", ev233, 24) == (-1.0, -1.0)
 
+    # Channel clip with explicit pattern=None works identically to arrange_flp; bool channel rejected.
+    res_none = flp_builder.build_flp(
+        tmp_path / "explicit_none.flp",
+        tempo=140.0,
+        channels=[{"name": "Drums", "kind": "audio_clip", "sample_path": str(tmp_path / "drums.wav")}],
+        placements=[{"channel": 0, "pattern": None, "track": 1, "start_bar": 1.0, "length_bars": 2.0}],
+        dry_run=True,
+    )
+    assert res_none["ok"]
+    with pytest.raises(ValueError, match="integer 'channel'"):
+        flp_builder.build_flp(
+            tmp_path / "bool_channel.flp",
+            tempo=140.0,
+            channels=[{"name": "Drums", "kind": "audio_clip"}],
+            placements=[{"channel": True, "track": 1, "start_bar": 1.0, "length_bars": 2.0}],
+            dry_run=True,
+        )
+
 
 def test_flp_build_via_compact_router(tmp_path, monkeypatch):
     monkeypatch.setenv("FLMCP_TOOLSETS", "compact")

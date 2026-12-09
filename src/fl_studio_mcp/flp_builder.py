@@ -431,66 +431,36 @@ def _build_fresh_flp_bytes(
                 max_track_idx = t_idx
 
     if placements:
+        expanded_clips = flp_writer._expand_placements(placements, ppq, beats_per_bar)
         clip_buf = bytearray()
-        ticks_per_bar = ppq * beats_per_bar
-        for item in placements:
-            lane = int(item.get("track", 1))
+        for c in expanded_clips:
+            lane = c["track"]
             if lane > max_track_idx and lane <= 500:
                 max_track_idx = lane
-            if "position_ticks" in item:
-                pos_ticks = int(item["position_ticks"])
-            else:
-                sb = float(item.get("start_bar", 1.0))
-                if not math.isfinite(sb) or sb < 1.0:
-                    raise ValueError(f"Placement start_bar must be finite and >= 1.0, got {sb!r}")
-                pos_ticks = int(round((sb - 1.0) * ticks_per_bar))
-            if "length_ticks" in item:
-                len_ticks = int(item["length_ticks"])
-            else:
-                lb = float(item.get("length_bars", 4.0))
-                if not math.isfinite(lb) or lb <= 0:
-                    raise ValueError(f"Placement length_bars must be finite and > 0, got {lb!r}")
-                len_ticks = max(1, int(round(lb * ticks_per_bar)))
-            repeat = int(item.get("repeat", 1))
-            if isinstance(item.get("repeat", 1), bool) or not 1 <= repeat <= 512:
-                raise ValueError(f"Placement repeat must be 1..512, got {repeat}")
-            if "step_ticks" in item:
-                step = int(item["step_ticks"])
-            elif "step_bars" in item:
-                stb = float(item["step_bars"])
-                if not math.isfinite(stb) or stb <= 0:
-                    raise ValueError(f"Placement step_bars must be finite and > 0, got {stb!r}")
-                step = max(1, int(round(stb * ticks_per_bar)))
-            else:
-                step = len_ticks
-            if step <= 0:
-                raise ValueError("Placement step must be positive")
-            is_channel_clip = "channel" in item and "pattern" not in item
-            for rep in range(repeat):
-                if is_channel_clip:
-                    clip_buf.extend(
-                        flp_writer._build_channel_clip(
-                            _DEFAULT_CLIP_STRIDE,
-                            500,
-                            channel=int(item["channel"]),
-                            track=lane,
-                            position_ticks=pos_ticks + rep * step,
-                            length_ticks=len_ticks,
-                            ppq=ppq,
-                        )
+            if "channel" in c and "pattern" not in c:
+                clip_buf.extend(
+                    flp_writer._build_channel_clip(
+                        _DEFAULT_CLIP_STRIDE,
+                        500,
+                        channel=c["channel"],
+                        track=lane,
+                        position_ticks=c["position_ticks"],
+                        length_ticks=c["length_ticks"],
+                        ppq=ppq,
                     )
-                else:
-                    clip_buf.extend(
-                        flp_writer._build_pattern_clip(
-                            _DEFAULT_CLIP_STRIDE,
-                            500,
-                            pattern=int(item["pattern"]),
-                            track=lane,
-                            position_ticks=pos_ticks + rep * step,
-                            length_ticks=len_ticks,
-                            template=None,
-                        )
+                )
+            else:
+                clip_buf.extend(
+                    flp_writer._build_pattern_clip(
+                        _DEFAULT_CLIP_STRIDE,
+                        500,
+                        pattern=c["pattern"],
+                        track=lane,
+                        position_ticks=c["position_ticks"],
+                        length_ticks=c["length_ticks"],
+                        template=None,
                     )
+                )
         body.extend(enc(233, bytes(clip_buf)))
     else:
         body.extend(enc(233, b""))

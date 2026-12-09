@@ -268,3 +268,28 @@ def test_fl_version_sort_key_ranks_year_versions_above_fl21():
     names = ["FL Studio 9.app", "FL Studio 21.app", "FL Studio 2024.app", "FL Studio 2026.app", "FL Studio 25"]
     ordered = sorted(names, key=fl_version_sort_key, reverse=True)
     assert ordered == ["FL Studio 2026.app", "FL Studio 25", "FL Studio 2024.app", "FL Studio 21.app", "FL Studio 9.app"]
+
+
+def test_resolve_preset_mixer_kind_does_not_leak_plugin_preset_roots(tmp_path):
+    from fl_studio_mcp import plugin_database
+
+    plug_root = tmp_path / "plug_presets"
+    mix_root = tmp_path / "mix_presets"
+    plug_root.mkdir()
+    mix_root.mkdir()
+    (plug_root / "OnlyPlugin.fst").write_bytes(b"fst")
+    (mix_root / "OnlyMixer.fst").write_bytes(b"fst")
+
+    # Passing preset_roots with kind="mixer" and mixer_roots=[] must NOT resolve plugin presets.
+    with pytest.raises(ValueError, match="preset not found"):
+        plugin_database.resolve_preset(
+            "OnlyPlugin.fst",
+            kind="mixer",
+            preset_roots=[("plugin", plug_root)],
+            mixer_roots=[],
+        )
+    # Passing preset_roots=[] with kind="effect" must NOT fall back to host plugin dirs.
+    with pytest.raises(ValueError, match="preset not found"):
+        plugin_database.resolve_preset("OnlyPlugin.fst", kind="effect", preset_roots=[])
+    found = plugin_database.resolve_preset("OnlyMixer.fst", kind="mixer", mixer_roots=[("mix", mix_root)])
+    assert found.path == (mix_root / "OnlyMixer.fst").resolve()

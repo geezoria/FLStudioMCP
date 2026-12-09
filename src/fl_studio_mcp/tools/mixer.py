@@ -2224,19 +2224,27 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
                     iterations.append(iter_entry)
                     break
         except Exception as exc:
+            rollback_ok = False
+            rollback_error: str | None = None
             try:
-                mix_session.restore(best_cp)
-            except Exception:
-                pass
-            return {
+                rb = mix_session.restore(best_cp)
+                rollback_ok = bool(rb.get("ok", True)) if isinstance(rb, dict) else True
+                if not rollback_ok and isinstance(rb, dict):
+                    rollback_error = str(rb.get("error") or "checkpoint restore failed")
+            except Exception as rb_exc:
+                rollback_error = str(rb_exc)
+            out: dict[str, Any] = {
                 "ok": False,
                 "dry_run": False,
                 "checkpoint": initial_cp,
                 "best_checkpoint": best_cp,
-                "rolled_back": True,
+                "rolled_back": rollback_ok,
                 "error": str(exc),
                 "iterations": iterations,
             }
+            if rollback_error is not None:
+                out["rollback_error"] = rollback_error
+            return out
 
         return {
             "ok": True,

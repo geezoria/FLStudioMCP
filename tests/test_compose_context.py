@@ -100,6 +100,20 @@ def test_transfer_groove_applies_micro_timing_and_velocity():
     assert abs(res["notes"][1]["time_bars"] - (0.0625 + 0.015)) < 1e-4
     assert abs(res["notes"][1]["velocity"] - 0.60) < 0.01
 
+    # Tick-based, beat-based, and muted start_bar target notes must keep their coordinates and FL fields.
+    mixed_tgt = [
+        {"midi": 60, "position_ticks": 384, "length_ticks": 96, "velocity": 0.80, "pan": 0.25},
+        {"midi": 64, "time": 8.0, "duration": 2.0, "velocity": 0.70},
+        {"midi": 67, "start_bar": 1.5, "length_bars": 0.5, "velocity": 0.60, "muted": True, "release": 0.4},
+    ]
+    res2 = compose_context.transfer_groove(src, mixed_tgt, timing_strength=1.0, velocity_strength=0.0)
+    assert res2["ok"] and len(res2["notes"]) == 3
+    by_midi = {n["midi"]: n for n in res2["notes"]}
+    assert abs(by_midi[60]["time_bars"] - 1.0) < 0.02 and by_midi[60]["pan"] == 0.25
+    assert abs(by_midi[60]["duration_bars"] - 0.25) < 1e-4
+    assert abs(by_midi[64]["time_bars"] - 2.0) < 0.02 and abs(by_midi[64]["duration_bars"] - 0.5) < 1e-4
+    assert by_midi[67]["muted"] is True and by_midi[67]["time_bars"] == 1.5 and by_midi[67]["release"] == 0.4
+
 
 def test_compose_context_tools_via_compact_router(monkeypatch):
     monkeypatch.setenv("FLMCP_TOOLSETS", "compact")

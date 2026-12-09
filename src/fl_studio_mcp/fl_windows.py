@@ -246,6 +246,10 @@ def _user32():
     u.GetParent.restype = wintypes.HWND
     u.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
     u.PostMessageW.restype = wintypes.BOOL
+    u.EnumWindows.argtypes = [ctypes.c_void_p, wintypes.LPARAM]
+    u.EnumWindows.restype = wintypes.BOOL
+    u.EnumChildWindows.argtypes = [wintypes.HWND, ctypes.c_void_p, wintypes.LPARAM]
+    u.EnumChildWindows.restype = wintypes.BOOL
     _USER32_CACHE = u
     return u
 
@@ -271,10 +275,11 @@ def _windows(user32, parent=None) -> list[tuple[int, str, str, int]]:
         return True
 
     callback = proto(collect)
+    cb_ptr = ctypes.cast(callback, ctypes.c_void_p)
     if parent is None:
-        user32.EnumWindows(callback, 0)
+        user32.EnumWindows(cb_ptr, 0)
     else:
-        user32.EnumChildWindows(parent, callback, 0)
+        user32.EnumChildWindows(parent, cb_ptr, 0)
     return found
 
 

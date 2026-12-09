@@ -40,6 +40,34 @@ _CHORD_TEMPLATES: tuple[tuple[str, str, tuple[int, ...]], ...] = (
 )
 
 
+def _extract_note_bar_coords(
+    n: dict[str, Any],
+    *,
+    ppq: int = 96,
+    beats_per_bar: float = 4.0,
+) -> tuple[float, float]:
+    """Resolve `(time_bars, duration_bars)` from bar, tick, or beat note keys."""
+    ticks_per_bar = max(1.0, float(ppq) * float(beats_per_bar))
+    if "time_bars" in n or "start_bar" in n:
+        t = float(n.get("time_bars", n.get("start_bar", 0.0)))
+    elif "position_ticks" in n:
+        t = float(n["position_ticks"]) / ticks_per_bar
+    elif "time" in n:
+        t = float(n["time"]) / float(beats_per_bar)
+    else:
+        t = 0.0
+
+    if "duration_bars" in n or "length_bars" in n:
+        d = float(n.get("duration_bars", n.get("length_bars", 0.25)))
+    elif "length_ticks" in n:
+        d = float(n["length_ticks"]) / ticks_per_bar
+    elif "duration" in n:
+        d = float(n["duration"]) / float(beats_per_bar)
+    else:
+        d = 0.25
+    return t, d
+
+
 def normalize_notes(
     notes: list[dict[str, Any]],
     *,
@@ -48,7 +76,6 @@ def normalize_notes(
     include_slides: bool = True,
 ) -> list[dict[str, Any]]:
     """Normalize heterogeneous Piano Roll / generator / FLP note dicts into canonical bar coordinates."""
-    ticks_per_bar = max(1.0, float(ppq) * float(beats_per_bar))
     out: list[dict[str, Any]] = []
     for n in notes:
         if n.get("muted"):
@@ -56,22 +83,7 @@ def normalize_notes(
         if not include_slides and n.get("slide"):
             continue
         midi = int(n["midi"])
-        if "time_bars" in n or "start_bar" in n:
-            t = float(n.get("time_bars", n.get("start_bar", 0.0)))
-        elif "position_ticks" in n:
-            t = float(n["position_ticks"]) / ticks_per_bar
-        elif "time" in n:
-            t = float(n["time"]) / float(beats_per_bar)
-        else:
-            t = 0.0
-        if "duration_bars" in n or "length_bars" in n:
-            d = float(n.get("duration_bars", n.get("length_bars", 0.25)))
-        elif "length_ticks" in n:
-            d = float(n["length_ticks"]) / ticks_per_bar
-        elif "duration" in n:
-            d = float(n["duration"]) / float(beats_per_bar)
-        else:
-            d = 0.25
+        t, d = _extract_note_bar_coords(n, ppq=ppq, beats_per_bar=beats_per_bar)
         vel = float(n.get("velocity", 0.8))
         if not (math.isfinite(t) and math.isfinite(d) and math.isfinite(vel)):
             raise ValueError("Note time_bars, duration_bars, and velocity must be finite numbers")
@@ -599,6 +611,8 @@ def transfer_groove(
     *,
     timing_strength: float = 0.75,
     velocity_strength: float = 0.5,
+    ppq: int = 96,
+    beats_per_bar: float = 4.0,
 ) -> dict[str, Any]:
     """Extract 16-slot micro-timing + velocity groove from `source_notes` and apply it to `target_notes`.
 
@@ -609,7 +623,7 @@ def transfer_groove(
         raise ValueError("timing_strength must be between 0.0 and 1.5")
     if not 0.0 <= velocity_strength <= 1.0:
         raise ValueError("velocity_strength must be between 0.0 and 1.0")
-    src = normalize_notes(source_notes, include_slides=False)
+    src = normalize_notes(source_notes, ppq=ppq, beats_per_bar=beats_per_bar, include_slides=False)
     groove = extract_groove(src)
     offsets = groove["offsets_bars"]
     vels = groove["velocities"]
@@ -619,14 +633,17 @@ def transfer_groove(
     nudged_count = 0
     for orig in target_notes:
         copy = dict(orig)
+        cur_t, cur_d = _extract_note_bar_coords(copy, ppq=ppq, beats_per_bar=beats_per_bar)
+        cur_v = float(copy.get("velocity", 0.8))
+        if not (math.isfinite(cur_t) and math.isfinite(cur_d) and math.isfinite(cur_v)):
+            raise ValueError("Target note time, duration, and velocity must be finite")
+        cur_t = max(0.0, cur_t)
+        cur_d = max(0.015625, cur_d)
         if copy.get("muted"):
+            copy["time_bars"] = cur_t
+            copy["duration_bars"] = cur_d
             transformed.append(copy)
             continue
-        cur_t = float(copy.get("time_bars", copy.get("start_bar", 0.0)))
-        cur_v = float(copy.get("velocity", 0.8))
-        if not (math.isfinite(cur_t) and math.isfinite(cur_v)):
-            raise ValueError("Target note time_bars and velocity must be finite")
-        cur_t = max(0.0, cur_t)
         bar_idx = math.floor(cur_t)
         in_bar = cur_t - bar_idx
         slot_pos = round(in_bar / step)
@@ -645,9 +662,8 @@ def transfer_groove(
         if abs(new_t - cur_t) > 1e-5 or abs(new_v - cur_v) > 1e-3:
             nudged_count += 1
         copy["time_bars"] = new_t
+        copy["duration_bars"] = cur_d
         copy["velocity"] = new_v
-        if "duration_bars" not in copy:
-            copy["duration_bars"] = max(0.015625, float(copy.get("length_bars", 0.25)))
         transformed.append(copy)
 
     transformed.sort(key=lambda item: (float(item.get("time_bars", 0.0)), int(item.get("midi", 0))))

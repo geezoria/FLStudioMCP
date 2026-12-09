@@ -189,3 +189,43 @@ def test_audition_sends_nonzero_midi_velocity_and_stereo_spread_maps_cleanly(tmp
     assert res["ok"] is True
     assert calls[0] == ("channels.triggerNote", {"index": 0, "note": 60, "velocity": 108})
     assert calls[1] == ("channels.triggerNote", {"index": 0, "note": 60, "velocity": 0})
+
+
+def test_patch_morph_restore_rejects_empty_slot(tmp_path, monkeypatch):
+    from fl_studio_mcp.tools import plugins as plugins_mod
+
+    monkeypatch.setenv("FLMCP_BRIDGE_DIR", str(tmp_path))
+    monkeypatch.setenv("FLMCP_TOOLSETS", "compact")
+
+    class EmptySlotClient:
+        def call(self, action, **p):
+            if action == "plugins.name":
+                return {"ok": False, "error": "no plugin at slot"}
+            if action == "plugins.paramCount":
+                return {"ok": True, "count": 1}
+            if action == "plugins.paramInfo":
+                return {"ok": True, "name": "Cutoff", "value": 0.5, "value_str": "50%"}
+            return {"ok": True}
+
+    # Save a valid snapshot first, then verify restore fails when live slot is empty.
+    snap_client = type("SnapClient", (), {
+        "call": lambda self, action, **p: (
+            {"ok": True, "name": "Serum"} if action == "plugins.name"
+            else {"ok": True, "count": 1} if action == "plugins.paramCount"
+            else {"ok": True, "name": "Cutoff", "value": 0.5, "value_str": "50%"} if action == "plugins.paramInfo"
+            else {"ok": True}
+        ),
+    })()
+    sound_design.save_patch_snapshot(snap_client, "serum_init", index=0)
+    monkeypatch.setattr(plugins_mod, "get_client", lambda: EmptySlotClient())
+
+    async def exercise():
+        async with Client(build_app()) as mcp:
+            res = await mcp.call_tool("fl_plugins", {
+                "action": "patch_morph",
+                "args": {"action": "restore", "name": "serum_init", "index": 0, "dry_run": True},
+            })
+            assert res.is_error
+            assert "no plugin" in str(res.content).lower()
+
+    run(exercise)

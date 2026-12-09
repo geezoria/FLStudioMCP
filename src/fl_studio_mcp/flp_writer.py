@@ -415,7 +415,7 @@ def arrange_flp(
                 markers_inserted = True
             continue
 
-        if cur_arr == arrangement_index and key in (204, 236):
+        if cur_arr == arrangement_index and key in (103, 204, 236):
             # Entering Mixer tracks: flush any pending arrangement clips/markers before Mixer section.
             if not clips_patched and (expanded_clips or replace_clips):
                 out_chunks.append(_emit_new_clips(b""))
@@ -436,7 +436,7 @@ def arrange_flp(
                     if nxt_k == 239:
                         has_name_event = True
                         break
-                    if nxt_k in (238, 99, 233, 236, 204):
+                    if nxt_k in (238, 99, 233, 103, 236, 204):
                         break
                 if not has_name_event:
                     out_chunks.append(_encode_event(239, _encode_string(norm_track_names[cur_track_idx], unicode)))

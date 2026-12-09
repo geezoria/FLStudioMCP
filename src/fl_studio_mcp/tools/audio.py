@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from typing import Annotated, Any, Literal
 
@@ -399,7 +400,7 @@ def register(tools: ToolRegistrar) -> None:
         if not os.path.isfile(path):
             return {"ok": False, "error": f"file not found: {path}"}
 
-        if bpm is not None and (not (bpm == bpm) or bpm <= 0):
+        if bpm is not None and (not math.isfinite(bpm) or bpm <= 0):
             raise ValueError("bpm must be a positive finite number")
         a = analyze_audio(path, extract_melody=True, polyphonic=polyphonic)
         effective_bpm = float(bpm) if bpm else max(60.0, a.tempo_bpm or 120.0)
@@ -545,7 +546,7 @@ def register(tools: ToolRegistrar) -> None:
         err = _check_audio_deps(polyphonic and include_melody)
         if err:
             return {"ok": False, "error": err}
-        if not (target_bpm == target_bpm) or target_bpm <= 0:
+        if not math.isfinite(target_bpm) or target_bpm <= 0:
             raise ValueError("target_bpm must be a positive finite number")
         if dnb_bars < 1:
             raise ValueError("dnb_bars must be >= 1")

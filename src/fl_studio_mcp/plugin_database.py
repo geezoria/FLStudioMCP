@@ -227,8 +227,12 @@ def resolve_preset(
         raw_path = Path(cleaned).expanduser()
         candidates_fst = [raw_path.resolve()]
         if not raw_path.is_absolute():
-            roots = (paths.mixer_preset_dirs() if kind == "mixer" else paths.plugin_preset_dirs())
-            for _src, r in (mixer_roots if kind == "mixer" and mixer_roots is not None else preset_roots or roots):
+            search_roots = (
+                (mixer_roots if mixer_roots is not None else paths.mixer_preset_dirs())
+                if kind == "mixer"
+                else (preset_roots if preset_roots is not None else paths.plugin_preset_dirs())
+            )
+            for _src, r in search_roots:
                 candidates_fst.append((r / raw_path).resolve())
         found = next((p for p in candidates_fst if p.is_file()), None)
         if found is None:

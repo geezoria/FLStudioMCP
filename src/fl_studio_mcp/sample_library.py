@@ -434,7 +434,8 @@ def _extract_features(path: Path) -> dict[str, Any]:
 
         # FFT spectral features on up to 65536 samples centered near peak energy.
         fft_len = min(65536, 1 << (n - 1).bit_length()) if n >= 256 else max(256, n)
-        seg = samples[:fft_len]
+        seg_start = max(0, min(n - fft_len, peak_idx - fft_len // 4)) if n > fft_len else 0
+        seg = samples[seg_start : seg_start + fft_len]
         if len(seg) < fft_len:
             seg = np.pad(seg, (0, fft_len - len(seg)))
         win = np.hanning(len(seg))

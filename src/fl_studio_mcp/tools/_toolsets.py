@@ -277,13 +277,16 @@ def register(mcp: MCPServer, *, journal: ActionJournal | None = None) -> None:
         if not enable and not disable:
             raise ValueError("Specify at least one entry in `enable` or `disable`")
 
+        # Validate both lists before mutating requested / registered tool state.
+        to_add, add_compact = _expand_targets(enable) if enable else (set(), False)
+        to_remove, drop_compact = _expand_targets(disable) if disable else (set(), False)
+
         added: list[str] = []
         removed: list[str] = []
 
         if enable:
             enable_tokens = {t.strip().lower() for t in enable if t.strip()}
             requested.update(t for t in enable_tokens if t in groups or t in PRESETS)
-            to_add, add_compact = _expand_targets(enable)
             for name in sorted(to_add):
                 if name in enabled_set or name in disabled:
                     continue
@@ -307,7 +310,6 @@ def register(mcp: MCPServer, *, journal: ActionJournal | None = None) -> None:
 
         if disable:
             disable_tokens = {t.strip().lower() for t in disable if t.strip()}
-            to_remove, drop_compact = _expand_targets(disable)
             for name in sorted(to_remove):
                 if name in DISCOVERY_TOOLS or name not in enabled_set:
                     continue

@@ -202,13 +202,18 @@ def _separate_demucs(audio_path: Path, out_dir: Path, *, model: str = "htdemucs"
     out_dir.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory(dir=str(out_dir), prefix=".flmcp-demucs-") as tmp:
+        tmp_path = Path(tmp)
+        demucs_out = tmp_path / "out"
+        demucs_out.mkdir(parents=True, exist_ok=True)
         demucs_input = audio_path
         # Transcode FL Studio Ogg-in-WAV containers into plain PCM WAV so torchaudio/ffmpeg can read them.
         try:
             from .sample_library import _extract_embedded_ogg
             if _extract_embedded_ogg(audio_path) is not None:
                 pcm_arr, pcm_sr = _read_stereo_audio(audio_path)
-                demucs_input = Path(tmp) / f"{audio_path.stem}.wav"
+                in_dir = tmp_path / "__input"
+                in_dir.mkdir(parents=True, exist_ok=True)
+                demucs_input = in_dir / f"{audio_path.stem}.wav"
                 sf.write(str(demucs_input), pcm_arr, pcm_sr, subtype="PCM_24")
         except Exception:
             pass
@@ -217,7 +222,7 @@ def _separate_demucs(audio_path: Path, out_dir: Path, *, model: str = "htdemucs"
             sys.executable, "-m", "demucs.separate",
             "-n", model,
             "-d", chosen_device,
-            "-o", tmp,
+            "-o", str(demucs_out),
             str(demucs_input),
         ]
         try:
@@ -234,9 +239,9 @@ def _separate_demucs(audio_path: Path, out_dir: Path, *, model: str = "htdemucs"
             raise RuntimeError("Demucs stem separation timed out after 600 s") from exc
         if res.returncode != 0:
             raise RuntimeError(f"Demucs failed (exit {res.returncode}): {(res.stderr or res.stdout).strip()[:300]}")
-        track_dir = Path(tmp) / model / demucs_input.stem
+        track_dir = demucs_out / model / demucs_input.stem
         if not track_dir.is_dir():
-            matches = list(Path(tmp).rglob("vocals.wav"))
+            matches = list(demucs_out.rglob("vocals.wav"))
             if not matches:
                 raise RuntimeError("Demucs exited 0 but produced no stem WAV files")
             track_dir = matches[0].parent
