@@ -73,12 +73,12 @@ This:
    `*.flmcp.bak`). Select one with `--client codex` or skip registration with `--no-clients`.
 
 On Windows, `flmcp install --install-loopmidi` can install loopMIDI through winget.
-On macOS, start the fLMCP server from your AI app, then enable **fLMCP** under
-**Options → MIDI Settings → Input** and select **fLMCP Bridge** as the controller type.
-The server creates a virtual CoreMIDI source while it is running if it finds no matching
-destination. For a persistent port, enable an **IAC Driver** bus in Audio MIDI Setup.
-Set `FLMCP_MIDI_PORT` to select an existing destination by name or name the fallback
-source. Set it to `virtual` to always create the virtual source named **fLMCP**.
+On macOS, **with FL Studio closed**, `flmcp install` automatically backs up and updates
+`~/Library/Preferences/Image-Line/reg.xml` to assign **fLMCP Bridge** to the MIDI input
+(`fLMCP` or your IAC bus). The server creates a virtual CoreMIDI source while it is running
+if no matching destination exists; for a persistent port you can optionally enable an
+**IAC Driver** bus in Audio MIDI Setup. Set `FLMCP_MIDI_PORT` to select an existing
+destination by name or `virtual` to always publish **fLMCP**.
 
 **2. Start FL Studio.** The bridge loads with FL; `uvx flmcp-studio doctor` should say
 *All good*.
@@ -233,11 +233,11 @@ are welcome.
 | Piano-roll notes | filtered edits, slide and portamento in project bars. Windows Tools menu and macOS repeat-script shortcut | hotkey, after one manual run | run `MCP_Apply` by hand once per session | opt-in desktop macro, or by hand |
 | Load effects | by name, through FL's own API (`ui.launchAudioEditor`) | not possible, per its README | suggests; you load them | through UI automation |
 | Patterns, playlist, arrangements | create, move or double patterns, step repeats, track/marker navigation, saved clip positions | notes and steps only (no pattern tools) | list, select, rename, length | as part of song generation |
-| Mix analysis | `mixer_diagnose`, section peak watching, EQ in Hz/dB, stock FX chains, gain staging, BS.1770 loudness, tonal balance & reference match | — | Mix Doctor, gain staging, reference match, processing intents | `fl_mix doctor` / `fix`, BS.1770 loudness, real units |
+| Mix analysis | `mixer_diagnose`, `mixer_auto_fix`, section peak watching, EQ in Hz/dB, 19 FX intents, 11 stock FX chains, gain staging, live loopback `mixer_listen` / `mixer_compare_masking`, closed-loop `mixer_auto_match_reference` & `mixer_auto_unmask`, BS.1770 loudness & reference diff | — | Mix Doctor, gain staging, reference match, processing intents | `fl_mix doctor` / `fix`, BS.1770 loudness, real units |
 | Automation recording | ✅ tempo, channel, mixer and plugin | — | — | — |
 | Undo / rollback | FL's undo history + scoped server-side mix checkpoints with diff/restore/prune + in-session per-action write journal (`fl_history`, `fl_rollback`) | — | every change reversible, with a rollback log | undo |
-| Voice and audio | hum into the mic → MIDI, file analysis, BS.1770 LUFS / True Peak / stereo, slicing, DnB flip | — | melody, chords and drums to MIDI from audio files | transcription, loudness, spectrum |
-| Project files and rendering | offline `.flp` inspection, asset audit, diff, and copy-on-write Playlist arrangement; save live; CLI render | — | — | writes `.flp` projects, renders from the command line |
+| Voice and audio | hum into the mic → MIDI, file analysis, BS.1770 LUFS / True Peak / stereo, 4-stem separation (Demucs MPS/CUDA/CPU + built-in DSP), `audio_remix_to_flp`, semantic sample library indexer/similarity search, slicing, DnB flip | — | melody, chords and drums to MIDI from audio files | transcription, loudness, spectrum |
+| Project files and rendering | offline `.flp` inspection (incl. binary notes), asset audit, diff, copy-on-write Playlist arrangement (`project_flp_arrange`), and full standalone `.flp` song/remix compiler (`project_flp_build`); save live; CLI render | — | — | writes `.flp` projects, renders from the command line |
 | FL versions | 2024, 2025, 2026 (checked live on 26.2) | 20.7+ | 2025+ (tested on 26.1) | 2024+ (checked live on 2025) |
 | Tests | offline suite against FL's API stubs; CI on Windows, macOS and Linux with Python 3.10, 3.12 and 3.13 | — | test suite and CI | `fl-mcp selftest`, a fake FL |
 
@@ -248,8 +248,7 @@ closed. Clip positions and lengths are in project ticks. In an open project,
 
 Where others go further:
 
-- [rosasynthesiz](https://github.com/rosasynthesiz/flstudio-mcp) tracks every
-  individual edit in a per-action rollback log and offers broader processing intents.
+- [giang17](https://github.com/giang17/fl-studio-mcp) runs on Linux under Wine.
 
 ### Mixer workflows
 
@@ -262,21 +261,19 @@ Where others go further:
   level and routing issues; `mixer_auto_fix` previews and applies safe fixes in one checkpointed batch.
 - `mixer_listen` and `audio_capture_live` measure live BS.1770 LUFS, True Peak, LRA, tonal balance,
   and reference diffs **without closing FL Studio** (Windows WASAPI loopback with zero extra deps,
-  or a virtual/hardware loopback input such as BlackHole on macOS). `mixer_compare_masking` solos
-  two tracks sequentially to detect real per-band spectral clashes (20 Hz–16 kHz).
+  native macOS 14.2+ CoreAudio Process Tap isolating FL Studio with zero virtual drivers, or a
+  virtual/hardware loopback input such as BlackHole). `mixer_compare_masking` solos two tracks
+  sequentially to detect real per-band spectral clashes (20 Hz–16 kHz); `mixer_auto_match_reference`
+  and `mixer_auto_unmask` close the loop iteratively under automatic rollback checkpoints.
 - `plugin_search_presets` searches user and factory `.fst` presets; `mixer_load_effect(plugin=..., preset=...)`
   loads named effect presets directly. `mixer_setup_sidechain` and `mixer_setup_send` wire silent
   sidechain ducking and parallel wet return buses in one checkpointed call.
-- `project_flp_arrange`, `project_audit_flp`, and `project_diff_flp` arrange Playlist pattern clips
-  and markers in a copy-on-write `.flp` copy, check missing sample/plugin paths, and diff `.flp` versions offline.
+- `project_flp_arrange`, `project_flp_build`, `project_audit_flp`, and `project_diff_flp` compile
+  standalone `.flp` songs, arrange Playlist clips and markers copy-on-write, audit missing sample/plugin
+  paths, and diff `.flp` versions offline.
 - `mixer_bulk` selects tracks by name pattern or index list and can recolor matching
   tracks. `mixer_organize` previews track grouping, renaming, coloring, and optional
   stem buses before applying.
-- [Rtur2003](https://github.com/Rtur2003/FL-MCP) generates `.flp` projects from
-  scratch and keeps a compact 14-tool schema (~4k tokens).
-- [CryptoJones](https://github.com/CryptoJones/FL-Studio-MCP-Server) edits `.flp`
-  files offline.
-- [giang17](https://github.com/giang17/fl-studio-mcp) runs on Linux under Wine.
 
 ## Optional extras
 

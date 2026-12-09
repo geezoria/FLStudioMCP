@@ -40,19 +40,46 @@ _CHORD_TEMPLATES: tuple[tuple[str, str, tuple[int, ...]], ...] = (
 )
 
 
-def normalize_notes(notes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def normalize_notes(
+    notes: list[dict[str, Any]],
+    *,
+    ppq: int = 96,
+    beats_per_bar: float = 4.0,
+    include_slides: bool = True,
+) -> list[dict[str, Any]]:
     """Normalize heterogeneous Piano Roll / generator / FLP note dicts into canonical bar coordinates."""
+    ticks_per_bar = max(1.0, float(ppq) * float(beats_per_bar))
     out: list[dict[str, Any]] = []
     for n in notes:
         if n.get("muted"):
             continue
+        if not include_slides and n.get("slide"):
+            continue
         midi = int(n["midi"])
-        t = float(n.get("time_bars", n.get("start_bar", n.get("time", 0.0))))
-        d = float(n.get("duration_bars", n.get("length_bars", n.get("duration", 0.25))))
+        if "time_bars" in n or "start_bar" in n:
+            t = float(n.get("time_bars", n.get("start_bar", 0.0)))
+        elif "position_ticks" in n:
+            t = float(n["position_ticks"]) / ticks_per_bar
+        elif "time" in n:
+            t = float(n["time"]) / float(beats_per_bar)
+        else:
+            t = 0.0
+        if "duration_bars" in n or "length_bars" in n:
+            d = float(n.get("duration_bars", n.get("length_bars", 0.25)))
+        elif "length_ticks" in n:
+            d = float(n["length_ticks"]) / ticks_per_bar
+        elif "duration" in n:
+            d = float(n["duration"]) / float(beats_per_bar)
+        else:
+            d = 0.25
         vel = float(n.get("velocity", 0.8))
+        if not (math.isfinite(t) and math.isfinite(d) and math.isfinite(vel)):
+            raise ValueError("Note time_bars, duration_bars, and velocity must be finite numbers")
+        if t < 0.0 or t > 4096.0 or d < 0.0 or d > 4096.0:
+            raise ValueError("Note time_bars and duration_bars must be between 0 and 4096 bars")
         out.append({
             "midi": max(0, min(127, midi)),
-            "time_bars": max(0.0, t),
+            "time_bars": t,
             "duration_bars": max(0.015625, d),
             "velocity": max(0.05, min(1.0, vel)),
             "slide": bool(n.get("slide", False)),
@@ -246,11 +273,22 @@ def detect_melodic_gaps(notes: list[dict[str, Any]], num_bars: int) -> list[dict
     return gaps
 
 
-def analyze_musical_context(notes: list[dict[str, Any]], *, bars: int | None = None) -> dict[str, Any]:
+def analyze_musical_context(
+    notes: list[dict[str, Any]],
+    *,
+    bars: int | None = None,
+    ppq: int = 96,
+    beats_per_bar: float = 4.0,
+) -> dict[str, Any]:
     """Analyze existing Piano Roll notes into key, bar chords, melodic gaps, pitch range, and groove."""
-    norm = normalize_notes(notes)
+    norm = normalize_notes(notes, ppq=ppq, beats_per_bar=beats_per_bar, include_slides=False)
     max_end = max((n["time_bars"] + n["duration_bars"] for n in norm), default=4.0)
-    num_bars = int(bars) if bars is not None else max(1, int(math.ceil(max_end)))
+    if bars is not None:
+        if isinstance(bars, bool) or int(bars) < 1 or int(bars) > 512:
+            raise ValueError("bars must be between 1 and 512")
+        num_bars = int(bars)
+    else:
+        num_bars = max(1, min(512, int(math.ceil(max_end))))
     key_info = infer_key(norm)
     chords = detect_bar_chords(norm, num_bars, key_info)
     groove = extract_groove(norm)
@@ -260,6 +298,7 @@ def analyze_musical_context(notes: list[dict[str, Any]], *, bars: int | None = N
         "ok": True,
         "note_count": len(norm),
         "bars": num_bars,
+        "beats_per_bar": beats_per_bar,
         "key": key_info,
         "chords": chords,
         "progression_summary": " | ".join(c["chord"] for c in chords),
@@ -294,9 +333,14 @@ def compose_companion(
 ) -> dict[str, Any]:
     """Generate a context-aware musical companion part (`bass_locked`, `countermelody`, `harmony_pad`, `drum_variation`)."""
     rng = random.Random(seed)
-    num_bars = int(bars or context.get("bars") or 4)
-    if num_bars < 1:
-        raise ValueError("bars must be >= 1")
+    if bars is not None:
+        if isinstance(bars, bool) or int(bars) < 1 or int(bars) > 512:
+            raise ValueError("bars must be between 1 and 512")
+        num_bars = int(bars)
+    else:
+        num_bars = int(context.get("bars") or 4)
+        if num_bars < 1:
+            raise ValueError("bars must be >= 1")
     chords = context.get("chords") or []
     if not chords:
         raise ValueError("Musical context contains no bar chords")
@@ -347,24 +391,36 @@ def compose_companion(
             if bass_midi < 28:
                 bass_midi += 12
             next_t = hit_times[idx + 1] if idx + 1 < len(hit_times) else float(num_bars)
-            dur = max(0.09375, min(0.75, (next_t - t) * 0.92))
+            want_slide = (
+                include_slides
+                and (idx + 1 == len(hit_times) or int(next_t) > bar_i)
+                and (next_t - t) >= 0.25
+            )
+            # Extend carrier to cover the slide window so FL Studio's native slide note actually glides!
+            carrier_dur = (
+                max(0.25, (next_t - t) * 0.98)
+                if want_slide
+                else max(0.09375, min(0.75, (next_t - t) * 0.92))
+            )
             vel = 0.92 if (t % 1.0) < 0.05 else round(rng.uniform(0.76, 0.88), 3)
+            carrier_start = _nudge(t)
+            carrier_end = carrier_start + carrier_dur
             generated.append({
                 "midi": bass_midi,
-                "time_bars": _nudge(t),
-                "duration_bars": round(dur, 4),
+                "time_bars": carrier_start,
+                "duration_bars": round(carrier_dur, 4),
                 "velocity": vel,
             })
-            # Add FL Studio native slide glide on end-of-bar transition into next chord!
-            if include_slides and (idx + 1 == len(hit_times) or int(next_t) > bar_i) and dur >= 0.25:
+            # Place FL Studio native slide strictly inside [carrier_start, carrier_end] so it overlaps the carrier.
+            if want_slide:
                 next_ch = _chord_for_bar((bar_i + 1) % num_bars)
                 slide_target = bass_midi + 12 if next_ch["root_pc"] == ch["root_pc"] else bass_midi + 7
-                slide_start = max(t + 0.0625, next_t - 0.125)
-                if slide_start < next_t - 0.03:
+                slide_start = max(carrier_start + 0.0625, carrier_end - 0.125)
+                if slide_start < carrier_end - 0.03:
                     generated.append({
                         "midi": min(60, slide_target),
                         "time_bars": round(slide_start, 5),
-                        "duration_bars": round(next_t - slide_start, 4),
+                        "duration_bars": round(carrier_end - slide_start, 4),
                         "velocity": 0.82,
                         "slide": True,
                     })
@@ -373,9 +429,19 @@ def compose_companion(
         med = (context.get("pitch_range") or {}).get("median_midi")
         # Sit comfortably in a complementary octave band (avoid colliding with lead median).
         center = 72 if (med is None or med < 66) else 60
-        gaps = context.get("melodic_gaps") or []
-        if not gaps:
+        raw_gaps = context.get("melodic_gaps") or []
+        ctx_bars = max(1, int(context.get("bars") or 4))
+        if not raw_gaps:
             gaps = [{"start_bar": b + 0.5, "length_bars": 0.5} for b in range(num_bars)]
+        else:
+            # Tile/wrap context melodic gaps when requested `num_bars` exceeds analyzed `ctx_bars`.
+            gaps = []
+            for rep in range((num_bars + ctx_bars - 1) // ctx_bars):
+                bar_off = rep * ctx_bars
+                for g in raw_gaps:
+                    s = float(g["start_bar"]) + bar_off
+                    if s < num_bars:
+                        gaps.append({"start_bar": s, "length_bars": float(g["length_bars"])})
 
         prev_midi = _nearest_scale_midi(center, scale_pcs)
         for gap in gaps:
@@ -467,11 +533,15 @@ def compose_companion(
         for b in range(num_bars):
             src_b = b % src_bars
             is_turnaround = (b + 1) % 4 == 0
+            has_hat_roll = (b + 1) % 2 == 0 and len(pitches) > 1
             for n in src_drums:
                 if src_b <= n["time_bars"] < src_b + 1.0:
                     local_t = n["time_bars"] - src_b
                     # Leave last beat open on turnaround bars for transition fill.
                     if is_turnaround and local_t >= 0.75 and n["midi"] != hat_midi:
+                        continue
+                    # Avoid duplicating hats inside the 32nd-note roll window.
+                    if has_hat_roll and n["midi"] == hat_midi and local_t >= 0.87:
                         continue
                     vel_jitter = rng.uniform(-0.06, 0.06)
                     generated.append({
@@ -480,8 +550,8 @@ def compose_companion(
                         "duration_bars": n["duration_bars"],
                         "velocity": round(max(0.2, min(1.0, n["velocity"] + vel_jitter)), 3),
                     })
-            # Ghost snare on beat 2.75 / 4.25 for groove pocket.
-            if b % 2 == 1:
+            # Ghost snare on beat 2.75 for groove pocket (only when distinct snare pitch exists).
+            if b % 2 == 1 and len(pitches) > 1:
                 generated.append({
                     "midi": snare_midi,
                     "time_bars": round(b + 0.4375, 5),
@@ -489,7 +559,7 @@ def compose_companion(
                     "velocity": round(rng.uniform(0.28, 0.42), 3),
                 })
             # 32nd-note hi-hat roll at end of even bars.
-            if (b + 1) % 2 == 0:
+            if has_hat_roll:
                 for sub in range(4):
                     generated.append({
                         "midi": hat_midi,
@@ -530,13 +600,16 @@ def transfer_groove(
     timing_strength: float = 0.75,
     velocity_strength: float = 0.5,
 ) -> dict[str, Any]:
-    """Extract 16-slot micro-timing + velocity groove from `source_notes` and apply it to `target_notes`."""
+    """Extract 16-slot micro-timing + velocity groove from `source_notes` and apply it to `target_notes`.
+
+    Preserves muted notes and native per-note FL fields (`pan`, `release`, `fcut`, `fres`, `pitchofs`)
+    in place, blending unmuted note timestamps cleanly toward `grid_pos + offset` to avoid double-swinging.
+    """
     if not 0.0 <= timing_strength <= 1.5:
         raise ValueError("timing_strength must be between 0.0 and 1.5")
     if not 0.0 <= velocity_strength <= 1.0:
         raise ValueError("velocity_strength must be between 0.0 and 1.0")
-    src = normalize_notes(source_notes)
-    tgt = normalize_notes(target_notes)
+    src = normalize_notes(source_notes, include_slides=False)
     groove = extract_groove(src)
     offsets = groove["offsets_bars"]
     vels = groove["velocities"]
@@ -544,21 +617,40 @@ def transfer_groove(
 
     transformed: list[dict[str, Any]] = []
     nudged_count = 0
-    for n in tgt:
-        in_bar = n["time_bars"] % 1.0
-        slot = int(round(in_bar / step)) % 16
-        delta_t = offsets[slot] * timing_strength
-        new_t = max(0.0, round(n["time_bars"] + delta_t, 5))
-        new_v = n["velocity"]
+    for orig in target_notes:
+        copy = dict(orig)
+        if copy.get("muted"):
+            transformed.append(copy)
+            continue
+        cur_t = float(copy.get("time_bars", copy.get("start_bar", 0.0)))
+        cur_v = float(copy.get("velocity", 0.8))
+        if not (math.isfinite(cur_t) and math.isfinite(cur_v)):
+            raise ValueError("Target note time_bars and velocity must be finite")
+        cur_t = max(0.0, cur_t)
+        bar_idx = math.floor(cur_t)
+        in_bar = cur_t - bar_idx
+        slot_pos = round(in_bar / step)
+        slot = slot_pos % 16
+        grid_t = bar_idx + slot_pos * step
+        target_t = max(0.0, grid_t + offsets[slot])
+        blend_t = min(1.0, timing_strength)
+        extra_push = max(0.0, timing_strength - 1.0) * offsets[slot]
+        new_t = max(0.0, round(cur_t * (1.0 - blend_t) + target_t * blend_t + extra_push, 5))
+        new_v = cur_v
         if vels[slot] is not None and velocity_strength > 0:
             new_v = round(
-                max(0.05, min(1.0, n["velocity"] * (1.0 - velocity_strength) + vels[slot] * velocity_strength)),
+                max(0.05, min(1.0, cur_v * (1.0 - velocity_strength) + vels[slot] * velocity_strength)),
                 3,
             )
-        if abs(new_t - n["time_bars"]) > 1e-5 or abs(new_v - n["velocity"]) > 1e-3:
+        if abs(new_t - cur_t) > 1e-5 or abs(new_v - cur_v) > 1e-3:
             nudged_count += 1
-        transformed.append({**n, "time_bars": new_t, "velocity": new_v})
+        copy["time_bars"] = new_t
+        copy["velocity"] = new_v
+        if "duration_bars" not in copy:
+            copy["duration_bars"] = max(0.015625, float(copy.get("length_bars", 0.25)))
+        transformed.append(copy)
 
+    transformed.sort(key=lambda item: (float(item.get("time_bars", 0.0)), int(item.get("midi", 0))))
     return {
         "ok": True,
         "groove": groove,

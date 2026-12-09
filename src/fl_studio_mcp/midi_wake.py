@@ -226,7 +226,7 @@ def midi_output_names() -> list[str]:
 
 
 def wake_port_name(names: list[str]) -> str | None:
-    configured = os.environ.get("FLMCP_MIDI_PORT", "").casefold()
+    configured = os.environ.get("FLMCP_MIDI_PORT", "").strip().casefold()
     if sys.platform == "darwin" and configured == "virtual":
         return None
     if configured:
@@ -236,7 +236,7 @@ def wake_port_name(names: list[str]) -> str | None:
 
 
 def virtual_wake_port_name() -> str:
-    configured = os.environ.get("FLMCP_MIDI_PORT", "")
+    configured = os.environ.get("FLMCP_MIDI_PORT", "").strip()
     return configured if configured and configured.casefold() != "virtual" else "fLMCP"
 
 
@@ -252,7 +252,7 @@ def virtual_wake_available() -> bool:
 
 def find_wake_sender() -> Callable[[], bool] | None:
     mac = sys.platform == "darwin"
-    if not (mac and os.environ.get("FLMCP_MIDI_PORT", "").casefold() == "virtual"):
+    if not (mac and os.environ.get("FLMCP_MIDI_PORT", "").strip().casefold() == "virtual"):
         outputs, send = _outputs()
         selected = wake_port_name([name for _, name in outputs])
         if selected is not None:

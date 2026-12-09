@@ -417,9 +417,12 @@ def register(tools: ToolRegistrar) -> None:
         if dry_run or not plan["changes"]:
             return {**plan, "dry_run": dry_run}
 
+        import secrets
+        import time as _time
+
         backup = sound_design.save_patch_snapshot(
             client,
-            f"pre-shape-{intent}-{int(__import__('time').time())}",
+            f"pre-shape-{intent}-{int(_time.time())}-{secrets.token_hex(2)}",
             index=index,
             slot=slot,
             location=location,
@@ -439,6 +442,7 @@ def register(tools: ToolRegistrar) -> None:
 
         return {
             **plan,
+            "ok": all(r["ok"] for r in applied),
             "dry_run": False,
             "backup_snapshot": backup["name"],
             "applied": applied,
@@ -513,12 +517,18 @@ def register(tools: ToolRegistrar) -> None:
             if not name:
                 raise ValueError("Provide `name` when action='restore'")
             snap = sound_design.load_patch_snapshot(name)
+            live_name = str(client.call("plugins.name", index=index, slot=slot, location=location).get("name") or "").strip()
+            if live_name and snap.get("plugin") and live_name.casefold() != str(snap["plugin"]).casefold():
+                raise ValueError(
+                    f"Target plugin mismatch: snapshot {snap['name']!r} is for {snap['plugin']!r}, "
+                    f"but {location} index={index} slot={slot} hosts {live_name!r}."
+                )
             changes = [{"param": int(k), "after": float(v)} for k, v in (snap.get("params") or {}).items()]
             if dry_run:
                 return {"ok": True, "dry_run": True, "action": "restore", "name": snap["name"], "plugin": snap["plugin"], "param_count": len(changes)}
             client.call("project.saveUndo", name=f"fLMCP restore patch {snap['name']}")
             applied = sound_design.apply_param_changes(client, index=index, slot=slot, location=location, changes=changes)
-            return {"ok": all(r["ok"] for r in applied), "dry_run": False, "action": "restore", "name": snap["name"], "applied_count": len(applied)}
+            return {"ok": all(r["ok"] for r in applied), "dry_run": False, "action": "restore", "name": snap["name"], "applied_count": len(applied), "applied": applied}
 
         if action == "mutate":
             mapped = sound_design.map_plugin_controls(client, index=index, slot=slot, location=location)
@@ -527,18 +537,24 @@ def register(tools: ToolRegistrar) -> None:
                 return {**plan, "dry_run": dry_run, "action": "mutate"}
             client.call("project.saveUndo", name=f"fLMCP mutate {mapped['plugin']} (seed={seed})")
             applied = sound_design.apply_param_changes(client, index=index, slot=slot, location=location, changes=plan["changes"])
-            return {**plan, "dry_run": False, "action": "mutate", "applied": applied}
+            return {**plan, "ok": all(r["ok"] for r in applied), "dry_run": False, "action": "mutate", "applied": applied}
 
         if action == "morph":
             if not snapshot_a or not snapshot_b:
                 raise ValueError("Provide both `snapshot_a` and `snapshot_b` when action='morph'")
             sa = sound_design.load_patch_snapshot(snapshot_a)
             sb = sound_design.load_patch_snapshot(snapshot_b)
+            live_name = str(client.call("plugins.name", index=index, slot=slot, location=location).get("name") or "").strip()
+            if live_name and sa.get("plugin") and live_name.casefold() != str(sa["plugin"]).casefold():
+                raise ValueError(
+                    f"Target plugin mismatch: snapshots are for {sa['plugin']!r}, "
+                    f"but {location} index={index} slot={slot} hosts {live_name!r}."
+                )
             plan = sound_design.plan_morph_patches(sa, sb, t=t, lock_groups=lock_groups)
             if dry_run or not plan["changes"]:
                 return {**plan, "dry_run": dry_run, "action": "morph"}
             client.call("project.saveUndo", name=f"fLMCP morph {snapshot_a}->{snapshot_b} ({t:.2f})")
             applied = sound_design.apply_param_changes(client, index=index, slot=slot, location=location, changes=plan["changes"])
-            return {**plan, "dry_run": False, "action": "morph", "applied_count": len(applied)}
+            return {**plan, "ok": all(r["ok"] for r in applied), "dry_run": False, "action": "morph", "applied_count": len(applied), "applied": applied}
 
         raise ValueError(f"Unknown action {action!r}")

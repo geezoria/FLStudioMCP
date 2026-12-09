@@ -138,9 +138,10 @@ def build_app() -> MCPServer:
             "Read back target state after writes.\n\n"
             "Known FL Studio scripting API boundaries: live scripts cannot place/delete Playlist clips, "
             "read live marker bar coordinates, load Channel Rack instruments, or force pattern-only/stem "
-            "CLI exports. Use `fl_project` `inspect_flp`, `audit_flp`, `diff_flp`, and copy-on-write "
-            "`flp_arrange` offline on saved .flp files for clips/markers, `fl_project` "
-            "`show_picker(mode='plugin')` for instrument loading, and FL's Export dialog for stems."
+            "CLI exports. Use `fl_project` `inspect_flp`, `audit_flp`, `diff_flp`, `flp_arrange`, and "
+            "`flp_build` offline on `.flp` files for clips/markers/channels, `fl_audio` `separate_stems` / "
+            "`remix_to_flp` for 4-stem separation and offline remix compilation, `fl_project` "
+            "`show_picker(mode='plugin')` for live instrument loading, and FL's Export dialog for live stems."
         ),
         middleware=[serialize_fl_calls],
     )

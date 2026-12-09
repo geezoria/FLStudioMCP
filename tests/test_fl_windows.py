@@ -91,15 +91,16 @@ def test_mac_dialog_helpers_respect_accessibility_and_dismiss_record_prompt(monk
     )
     assert fl_windows.open_dialogs() == ["Recording", "Confirm"]
 
-    seen_scripts = []
+    seen_calls = []
 
     def fake_answer(args, **kw):
-        seen_scripts.append(args[2])
+        seen_calls.append(args)
         return CompletedProcess(args, 0, "clicked\n", "")
 
     monkeypatch.setattr(fl_windows.subprocess, "run", fake_answer)
     assert fl_windows.answer_record_prompt(wait=0.1) == "Notes and automation"
-    assert "Notes and automation" in seen_scripts[0]
+    assert seen_calls[0][-1] == "Notes and automation"
+    assert "AXCloseButton" in seen_calls[0][2]
     assert fl_windows.answer_record_prompt(choice=99, wait=0) is None
 
     monkeypatch.setattr(
@@ -210,12 +211,6 @@ def test_mac_piano_roll_trigger(monkeypatch):
         return CompletedProcess(args, 0, "", "")
     monkeypatch.setattr(fl_windows.subprocess, "run", run)
     assert fl_windows.run_piano_roll_script("ComposeWithLLM", ".") == {"ok": True, "trigger": "hotkey"}
-    monkeypatch.setattr(
-        fl_windows.subprocess,
-        "run",
-        lambda args, **kw: CompletedProcess(args, 0, "menu\n", ""),
-    )
-    assert fl_windows.run_piano_roll_script("ComposeWithLLM", ".") == {"ok": True, "trigger": "menu"}
     for raw, actionable in (
         ("execution error: foo is not allowed assistive access. (-1719)", "Allow Accessibility"),
         ("System Events got an error: Invalid index. (-1719)", "Open FL Studio"),

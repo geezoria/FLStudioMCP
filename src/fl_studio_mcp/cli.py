@@ -134,13 +134,17 @@ def fl_instance_count() -> int:
     """Number of running FL Studio processes (0 when it can't be determined)."""
     if sys.platform == "win32":
         try:
-            out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq FL64.exe", "/FO", "CSV", "/NH"],
+            out = subprocess.run(["tasklist", "/FO", "CSV", "/NH"],
                                  capture_output=True, text=True, timeout=10).stdout
-            return sum(1 for line in out.splitlines() if line.startswith('"FL64.exe"'))
+            targets = {'"fl64.exe"', '"fl64 (scaled).exe"'}
+            return sum(
+                1 for line in out.splitlines()
+                if line.split(",", 1)[0].strip().casefold() in targets
+            )
         except Exception:
             return 0
     try:
-        out = subprocess.run(["pgrep", "-x", "FL Studio|OsxFL"], capture_output=True, text=True,
+        out = subprocess.run(["pgrep", "-x", "(FL Studio|OsxFL)"], capture_output=True, text=True,
                              timeout=10).stdout
         return len(out.split())
     except Exception:
@@ -275,8 +279,9 @@ def known_clients() -> list[Client]:
     if sys.platform == "win32":
         out.append(Client("claude-desktop", "Claude Desktop",
                           appdata / "Claude" / "claude_desktop_config.json", "mcpServers"))
-        pkgs = Path(os.environ.get("LOCALAPPDATA", "")) / "Packages"
-        for pkg in sorted(pkgs.glob("Claude_*")) if pkgs.is_dir() else []:
+        localappdata = os.environ.get("LOCALAPPDATA", "").strip()
+        pkgs = Path(localappdata) / "Packages" if localappdata else None
+        for pkg in sorted(pkgs.glob("Claude_*")) if pkgs and pkgs.is_dir() else []:
             out.append(Client("claude-desktop", "Claude Desktop (Store)",
                               pkg / "LocalCache" / "Roaming" / "Claude" / "claude_desktop_config.json",
                               "mcpServers"))
@@ -301,6 +306,23 @@ def _entry(command: str, args: list[str], client: str) -> dict[str, Any]:
     return entry
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    import tempfile
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".flmcp-cfg-", suffix=path.suffix or ".json", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 def write_client_config(client: Client, command: str, args: list[str]) -> str:
     if client.key == "codex":
         from .codex_config import update
@@ -310,18 +332,25 @@ def write_client_config(client: Client, command: str, args: list[str]) -> str:
         raw = client.path.read_text("utf-8").strip()
         if raw:
             try:
-                data = json.loads(raw)
+                parsed = json.loads(raw)
             except json.JSONDecodeError:
                 return f"{client.label}: {client.path} is not valid JSON - skipped"
+            if not isinstance(parsed, dict):
+                return f"{client.label}: {client.path} is not a JSON object - skipped"
+            data = parsed
         backup = client.path.with_name(client.path.name + ".flmcp.bak")
         if not backup.exists():
             shutil.copy2(client.path, backup)
-    servers = data.setdefault(client.root, {})
+    servers = data.get(client.root)
+    if servers is None:
+        servers = {}
+        data[client.root] = servers
+    elif not isinstance(servers, dict):
+        return f"{client.label}: {client.path} '{client.root}' is not a JSON object - skipped"
     for legacy in LEGACY_SERVER_NAMES:
         servers.pop(legacy, None)
     servers[SERVER_NAME] = _entry(command, args, client.key)
-    client.path.parent.mkdir(parents=True, exist_ok=True)
-    client.path.write_text(json.dumps(data, indent=2) + "\n", "utf-8")
+    _atomic_write_text(client.path, json.dumps(data, indent=2) + "\n")
     return f"{client.label}: registered in {client.path}"
 
 
@@ -333,11 +362,15 @@ def remove_client_config(client: Client) -> str | None:
         data = json.loads(client.path.read_text("utf-8"))
     except (OSError, json.JSONDecodeError):
         return None
-    servers = data.get(client.root) or {}
+    if not isinstance(data, dict):
+        return None
+    servers = data.get(client.root)
+    if not isinstance(servers, dict):
+        return None
     removed = [n for n in (SERVER_NAME, *LEGACY_SERVER_NAMES) if servers.pop(n, None) is not None]
     if not removed:
         return None
-    client.path.write_text(json.dumps(data, indent=2) + "\n", "utf-8")
+    _atomic_write_text(client.path, json.dumps(data, indent=2) + "\n")
     return f"{client.label}: removed {', '.join(removed)}"
 
 
@@ -394,7 +427,7 @@ def install_fl_files() -> list[str]:
 def cmd_install(a: argparse.Namespace) -> int:
     print(f"fLMCP {__version__} - installing\n")
     settings = paths.settings_dir()
-    if not settings.is_dir():
+    if not os.environ.get("FLMCP_BRIDGE_DIR") and not settings.is_dir():
         _warn(f"FL Studio user data folder not found: {settings}")
         _info("Start FL Studio once (it creates the folder), or set FLMCP_BRIDGE_DIR.")
         return 1
@@ -402,6 +435,7 @@ def cmd_install(a: argparse.Namespace) -> int:
     for p in install_fl_files():
         _ok(p)
 
+    mac_target_port = DEFAULT_MIDI_PORT
     if sys.platform == "win32" and not a.no_midi:
         print("\nMIDI")
         if a.install_loopmidi:
@@ -423,7 +457,7 @@ def cmd_install(a: argparse.Namespace) -> int:
         elif a.port == DEFAULT_MIDI_PORT:
             mac_target_port = wake_port_name(midi_output_names()) or virtual_wake_port_name()
         else:
-            mac_target_port = a.port
+            mac_target_port = a.port.strip() or virtual_wake_port_name()
         if fl_is_running():
             _warn("FL Studio is running - close it and re-run `flmcp install` to assign "
                   "'fLMCP Bridge' automatically in reg.xml, or enable it in MIDI Settings.")
@@ -452,8 +486,7 @@ def cmd_install(a: argparse.Namespace) -> int:
     print("  1. Start (or restart) FL Studio. If `flmcp doctor` says the bridge is offline, close FL")
     print("     and re-run this install, or set it by hand: Options > MIDI Settings > Input: select")
     print(f"     '{a.port}' (or any MIDI input), Controller type = 'fLMCP Bridge', Enable.")
-    mac_port = (wake_port_name(midi_output_names()) or virtual_wake_port_name()
-                if sys.platform == "darwin" else DEFAULT_MIDI_PORT)
+    mac_port = mac_target_port if sys.platform == "darwin" else DEFAULT_MIDI_PORT
     print(f"  2. On macOS start your AI app/server and enable the '{mac_port}' MIDI input in FL.")
     print("     For a persistent MIDI port, you can optionally use an IAC bus.")
     print("     Run Tools > Scripts > ComposeWithLLM once in the piano roll for Cmd+Opt+Y.")
@@ -473,7 +506,7 @@ def cmd_doctor(a: argparse.Namespace) -> int:
         if sys.platform == "win32":
             if a.install_loopmidi:
                 _info(install_loopmidi())
-            port = os.environ.get("FLMCP_MIDI_PORT") or DEFAULT_MIDI_PORT
+            port = (os.environ.get("FLMCP_MIDI_PORT") or "").strip() or DEFAULT_MIDI_PORT
             _info(ensure_loopmidi_port(port))
             if not fl_is_running():
                 enable_fl_controller(port)
@@ -536,15 +569,23 @@ def cmd_doctor(a: argparse.Namespace) -> int:
                   "does not poll scripts on idle, so calls will time out. Create a loopMIDI "
                   "port named 'fLMCP'.")
     if sys.platform in ("win32", "darwin"):
-        rows = [r for r in fl_midi_inputs() if str(r.get("ScriptFolder", "")) == "fLMCP Bridge"]
+        def _row_val(row: dict[str, Any], key: str, default: str = "") -> str:
+            want = key.casefold()
+            for k, v in row.items():
+                if k.casefold() == want:
+                    return str(v)
+            return default
+
+        rows = [r for r in fl_midi_inputs() if _row_val(r, "ScriptFolder") == "fLMCP Bridge"]
         if rows:
             for r in rows:
-                if str(r.get("Type", SCRIPT_CONTROLLER_TYPE)) != SCRIPT_CONTROLLER_TYPE:
+                ctype = _row_val(r, "Type", SCRIPT_CONTROLLER_TYPE)
+                if ctype != SCRIPT_CONTROLLER_TYPE:
                     _warn(f"{r['fl']}: input '{r['port']}' names the bridge but its controller type "
-                          f"is not a script (Type={r.get('Type')}), so FL won't load it. Close FL "
+                          f"is not a script (Type={ctype}), so FL won't load it. Close FL "
                           "and run `flmcp install`, or pick 'fLMCP Bridge' as Controller type.")
                     continue
-                state = "enabled" if str(r.get("Enabled", "")) == "1" else "assigned but DISABLED"
+                state = "enabled" if _row_val(r, "Enabled") == "1" else "assigned but DISABLED"
                 (_ok if "enabled" == state else _warn)(f"{r['fl']}: input '{r['port']}' {state}")
         else:
             _warn("no MIDI input has controller type 'fLMCP Bridge' yet (close FL and run `flmcp install` or assign in MIDI Settings)")
@@ -571,11 +612,13 @@ def cmd_doctor(a: argparse.Namespace) -> int:
     print("\nBridge")
     hb_path = bdir / "mcp_heartbeat.json"
     hb = _read_heartbeat(hb_path) or None
-    age = time.time() - float(hb.get("ts") or 0) if hb else None
+    raw_ts = hb.get("ts") if hb else None
+    ts_val = float(raw_ts) if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) else None
+    age = time.time() - ts_val if ts_val is not None else None
     if hb is None:
         problems += 1
         _warn("no heartbeat - the controller script has never run. Enable it in MIDI Settings.")
-    elif not hb.get("ts"):
+    elif not ts_val:
         problems += 1
         _warn("bridge stopped cleanly (FL closed or script disabled)")
     elif virtual_source:

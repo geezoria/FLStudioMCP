@@ -128,3 +128,18 @@ def test_journal_middleware_records_live_mcp_writes_only(monkeypatch):
             assert hist["entries"][0]["ok"] is True
 
     run(exercise)
+
+
+def test_journal_tool_lists_match_catalog_and_patch_morph_list_is_noop(monkeypatch):
+    monkeypatch.setenv("FLMCP_TOOLSETS", "all,unsupported")
+    monkeypatch.delenv("FLMCP_DISABLE_TOOLS", raising=False)
+    catalog_names = {t.name for t in run(build_app().list_tools)}
+    unknown = (action_journal._MANUAL_TOOLS | action_journal._NON_JOURNALED_TOOLS) - catalog_names
+    assert not unknown, f"Stale tool names in action_journal: {sorted(unknown)}"
+
+    j = ActionJournal()
+    e_list = j.record("plugin_patch_morph", {"action": "list"}, result={"ok": True, "count": 0, "snapshots": []})
+    e_snap = j.record("plugin_patch_morph", {"action": "snapshot", "name": "s1"}, result={"ok": True, "name": "s1"})
+    assert e_list.strategy == "noop"
+    assert e_snap.strategy == "manual"
+    assert j.history()["rollbackable_count"] == 0

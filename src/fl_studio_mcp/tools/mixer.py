@@ -1593,7 +1593,7 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
                 results.append({"plugin": step["plugin"], "ok": False, "error": str(exc)})
         return {"ok": all(s["ok"] for s in results), "checkpoint": name, "steps": results}
 
-    @tools.read("Listen and Measure Live Mix")
+    @tools.write("Listen and Measure Live Mix", destructive=True)
     def mixer_listen(
         seconds: Annotated[
             float,
@@ -1632,9 +1632,10 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
 
         Solves the offline-render limitation during active mixing: starts FL playback on the
         requested `start_bar`–`end_bar` section, captures desktop/loopback audio (WASAPI loopback
-        on Windows with FL Studio ASIO, or a virtual loopback input on macOS), restores the
-        transport, and analyzes the recording with optional `reference_path` comparison.
-        Use `mixer_peak_watch` when you only need per-track linear peak meters.
+        on Windows with FL Studio ASIO, native macOS 14.2+ CoreAudio Process Tap isolating FL
+        Studio, or a virtual loopback input like BlackHole), restores the transport, and analyzes
+        the recording with optional `reference_path` comparison. Passing `output_path` writes/overwrites
+        a `.wav` file on disk. Use `mixer_peak_watch` when you only need per-track linear peak meters.
         """
         import importlib.util
         from ..live_audio import capture_live
@@ -1649,8 +1650,8 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
 
         client = get_client()
         started = False
-        with _section(start_bar, end_bar) as (section, was_playing):
-            if not was_playing and not client.call("transport.status").get("is_playing"):
+        with _section(start_bar, end_bar) as (section, _was_playing):
+            if not client.call("transport.status").get("is_playing"):
                 client.call("transport.start")
                 started = True
                 time.sleep(0.08)
@@ -1738,8 +1739,8 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
             client.call("mixer.solo", track=track_idx, solo=True)
             last_soloed = track_idx
             started = False
-            with _section(start_bar, end_bar) as (_, was_playing):
-                if not was_playing and not client.call("transport.status").get("is_playing"):
+            with _section(start_bar, end_bar) as (_, _was_playing):
+                if not client.call("transport.status").get("is_playing"):
                     client.call("transport.start")
                     started = True
                     time.sleep(0.08)
@@ -1766,11 +1767,14 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
             if last_soloed is not None:
                 try:
                     client.call("mixer.solo", track=last_soloed, solo=False)
-                    restore_edits = []
-                    for idx, (muted, soloed) in orig_states.items():
-                        if soloed:
-                            restore_edits.append(("mixer.solo", {"track": idx, "solo": True}))
-                        restore_edits.append(("mixer.mute", {"track": idx, "muted": muted}))
+                    restore_edits = [
+                        ("mixer.solo", {"track": idx, "solo": True})
+                        for idx, (_muted, soloed) in orig_states.items() if soloed
+                    ]
+                    restore_edits.extend(
+                        ("mixer.mute", {"track": idx, "muted": muted})
+                        for idx, (muted, _soloed) in orig_states.items()
+                    )
                     for offset in range(0, len(restore_edits), 16):
                         client.call_batch(restore_edits[offset : offset + 16])
                 except Exception:
@@ -1847,9 +1851,12 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
             return {**plan, "dry_run": dry_run, "source_peak_db": source_peak_db}
         checkpoint = mix_session.automatic_name("pre-sidechain")
         mix_session.save(checkpoint, track_indices=[source_track, target_track])
-        client.call("project.saveUndo", name=f"fLMCP sidechain {source_track}->{target_track}")
-        applied = mix_macros.apply_sidechain(client, plan, mixer_load_effect, mixer_set_slot)
-        return {**applied, "dry_run": False, "checkpoint": checkpoint, "source_peak_db": source_peak_db, "plan": plan}
+        try:
+            client.call("project.saveUndo", name=f"fLMCP sidechain {source_track}->{target_track}")
+            applied = mix_macros.apply_sidechain(client, plan, mixer_load_effect, mixer_set_slot)
+            return {**applied, "dry_run": False, "checkpoint": checkpoint, "source_peak_db": source_peak_db, "plan": plan}
+        except Exception as exc:
+            return {"ok": False, "dry_run": False, "checkpoint": checkpoint, "error": str(exc), "plan": plan}
 
     @tools.write("Setup Parallel FX Send Return", destructive=True)
     def mixer_setup_send(
@@ -1902,9 +1909,12 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
             return {**plan, "dry_run": dry_run}
         checkpoint = mix_session.automatic_name("pre-send")
         mix_session.save(checkpoint, track_indices=[*plan["source_tracks"], plan["return_track"]])
-        client.call("project.saveUndo", name=f"fLMCP send {plan['return_name']}")
-        applied = mix_macros.apply_send(client, plan, mixer_load_effect, mixer_set_slot)
-        return {**applied, "dry_run": False, "checkpoint": checkpoint, "plan": plan}
+        try:
+            client.call("project.saveUndo", name=f"fLMCP send {plan['return_name']}")
+            applied = mix_macros.apply_send(client, plan, mixer_load_effect, mixer_set_slot)
+            return {**applied, "dry_run": False, "checkpoint": checkpoint, "plan": plan}
+        except Exception as exc:
+            return {"ok": False, "dry_run": False, "checkpoint": checkpoint, "error": str(exc), "plan": plan}
 
     @tools.write("Auto-Fix Mix Doctor Findings", destructive=True)
     def mixer_auto_fix(
@@ -2116,6 +2126,14 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
             measured, target, eq_bands, vol_db, stereo_sep,
             adjust_eq=adjust_eq, adjust_gain=adjust_gain, adjust_stereo=adjust_stereo,
         )
+        if not first_plan.get("has_signal"):
+            return {
+                "ok": False,
+                "dry_run": dry_run,
+                "error": "Captured silence — no measurable mix loudness or spectral energy.",
+                "hint": "Make sure FL Studio has audible tracks in the selected bar range and live loopback is active.",
+                "baseline_score": first_plan["scored"],
+            }
 
         if dry_run or first_plan["converged"] or not first_plan["actions"]:
             return {
@@ -2136,66 +2154,89 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
 
         initial_cp = mix_session.automatic_name("pre-match-ref")
         mix_session.save(initial_cp, track_indices=[0], include_plugin_params=False)
-        client.call("project.saveUndo", name=f"fLMCP auto-match {target.label}")
-
         best_cp = initial_cp
         best_error = first_plan["scored"]["composite_error"]
+        best_tp_excess = float(first_plan["scored"].get("true_peak_excess_db") or 0.0)
         iterations: list[dict[str, Any]] = []
         rolled_back = False
         cur_plan = first_plan
 
-        for step_num in range(1, max_iterations + 1):
-            actions = cur_plan["actions"]
-            if not actions:
-                break
-            applied_log = []
-            for act in actions:
-                if act["kind"] == "eq_band":
-                    mixer_set_eq_band(track=0, band=act["band"], gain_db=act["after_db"], freq_hz=act["freq_hz"])
-                elif act["kind"] == "master_volume_db":
-                    mixer_set_volume_db(track=0, db=act["after_db"])
-                elif act["kind"] == "stereo_separation":
-                    mixer_set_stereo_separation(track=0, separation=act["after"])
-                applied_log.append(act)
+        try:
+            client.call("project.saveUndo", name=f"fLMCP auto-match {target.label}")
+            for step_num in range(1, max_iterations + 1):
+                actions = cur_plan["actions"]
+                if not actions:
+                    break
+                applied_log = []
+                for act in actions:
+                    if act["kind"] == "eq_band":
+                        res_a = mixer_set_eq_band(track=0, band=act["band"], gain_db=act["after_db"], freq_hz=act["freq_hz"])
+                    elif act["kind"] == "master_volume_db":
+                        res_a = mixer_set_volume_db(track=0, db=act["after_db"])
+                    elif act["kind"] == "stereo_separation":
+                        res_a = mixer_set_stereo_separation(track=0, separation=act["after"])
+                    else:
+                        res_a = {"ok": True}
+                    if isinstance(res_a, dict) and res_a.get("ok") is False:
+                        raise RuntimeError(str(res_a.get("error") or f"Master edit failed: {act['kind']}"))
+                    applied_log.append(act)
 
-            re_listen = _measure_now()
-            if not re_listen.get("ok"):
-                mix_session.restore(best_cp)
-                rolled_back = True
-                iterations.append({"iteration": step_num, "actions": applied_log, "error": re_listen.get("error"), "rolled_back": True})
-                break
+                re_listen = _measure_now()
+                if not re_listen.get("ok"):
+                    mix_session.restore(best_cp)
+                    rolled_back = True
+                    iterations.append({"iteration": step_num, "actions": applied_log, "error": re_listen.get("error"), "rolled_back": True})
+                    break
 
-            after_measured = re_listen["loudness"]
-            eq_bands, vol_db, stereo_sep = _read_master_state()
-            next_plan = mix_converge.plan_master_iteration(
-                after_measured, target, eq_bands, vol_db, stereo_sep,
-                adjust_eq=adjust_eq, adjust_gain=adjust_gain, adjust_stereo=adjust_stereo,
-            )
-            after_err = next_plan["scored"]["composite_error"]
-            improved = after_err < best_error - 0.05
-            iter_entry: dict[str, Any] = {
-                "iteration": step_num,
-                "actions": applied_log,
-                "score_before": cur_plan["scored"],
-                "score_after": next_plan["scored"],
-                "improved": improved,
-            }
-            if improved:
-                best_error = after_err
-                if step_num < max_iterations and not next_plan["converged"] and next_plan["actions"]:
+                after_measured = re_listen["loudness"]
+                eq_bands, vol_db, stereo_sep = _read_master_state()
+                next_plan = mix_converge.plan_master_iteration(
+                    after_measured, target, eq_bands, vol_db, stereo_sep,
+                    adjust_eq=adjust_eq, adjust_gain=adjust_gain, adjust_stereo=adjust_stereo,
+                )
+                after_err = next_plan["scored"]["composite_error"]
+                after_tp_excess = float(next_plan["scored"].get("true_peak_excess_db") or 0.0)
+                tp_violated = after_tp_excess > 0.15 and after_tp_excess > best_tp_excess
+                improved = bool(next_plan.get("has_signal")) and (after_err < best_error - 0.05) and not tp_violated
+                iter_entry: dict[str, Any] = {
+                    "iteration": step_num,
+                    "actions": applied_log,
+                    "score_before": cur_plan["scored"],
+                    "score_after": next_plan["scored"],
+                    "improved": improved,
+                }
+                if tp_violated:
+                    iter_entry["true_peak_rollback"] = True
+                if improved:
+                    best_error = after_err
+                    best_tp_excess = after_tp_excess
                     iter_cp = mix_session.automatic_name(f"match-iter-{step_num}")
                     mix_session.save(iter_cp, track_indices=[0], include_plugin_params=False)
                     best_cp = iter_cp
-                iterations.append(iter_entry)
-                cur_plan = next_plan
-                if next_plan["converged"]:
+                    iterations.append(iter_entry)
+                    cur_plan = next_plan
+                    if next_plan["converged"]:
+                        break
+                else:
+                    mix_session.restore(best_cp)
+                    rolled_back = True
+                    iter_entry["rolled_back_to"] = best_cp
+                    iterations.append(iter_entry)
                     break
-            else:
+        except Exception as exc:
+            try:
                 mix_session.restore(best_cp)
-                rolled_back = True
-                iter_entry["rolled_back_to"] = best_cp
-                iterations.append(iter_entry)
-                break
+            except Exception:
+                pass
+            return {
+                "ok": False,
+                "dry_run": False,
+                "checkpoint": initial_cp,
+                "best_checkpoint": best_cp,
+                "rolled_back": True,
+                "error": str(exc),
+                "iterations": iterations,
+            }
 
         return {
             "ok": True,
@@ -2310,47 +2351,64 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
             track_indices=[primary_track, secondary_track],
             include_plugin_params=bool(apply_sidechain and plan["recommend_sidechain"]),
         )
-        client.call("project.saveUndo", name=f"fLMCP unmask {primary_track}/{secondary_track}")
 
         applied_cuts = []
-        for cut in plan["eq_cuts"]:
-            res = mixer_set_eq_band(
-                track=secondary_track,
-                band=cut["band"],
-                gain_db=cut["after_db"],
-                freq_hz=cut["freq_hz"],
-                bandwidth=cut["bandwidth"],
-            )
-            applied_cuts.append({**cut, "result": res})
-
         sidechain_result = None
-        if apply_sidechain and plan["recommend_sidechain"]:
-            sidechain_result = mixer_setup_sidechain(
-                source_track=primary_track,
-                target_track=secondary_track,
-                style="gentle",
-                dry_run=False,
-            )
-
         masking_after = None
         overlap_reduction = None
-        if verify:
-            masking_after = mixer_compare_masking(
-                track_a=primary_track,
-                track_b=secondary_track,
-                seconds=seconds,
-                start_bar=start_bar,
-                end_bar=end_bar,
-                backend=backend,
-                device=device,
-            )
-            if masking_after.get("ok"):
-                before_ov = float(masking_before.get("overall_overlap") or 0.0)
-                after_ov = float(masking_after.get("overall_overlap") or 0.0)
-                overlap_reduction = round(before_ov - after_ov, 3)
+        try:
+            client.call("project.saveUndo", name=f"fLMCP unmask {primary_track}/{secondary_track}")
+            for cut in plan["eq_cuts"]:
+                res = mixer_set_eq_band(
+                    track=secondary_track,
+                    band=cut["band"],
+                    gain_db=cut["after_db"],
+                    freq_hz=cut["freq_hz"],
+                    bandwidth=cut["bandwidth"],
+                )
+                applied_cuts.append({**cut, "result": res})
 
+            if apply_sidechain and plan["recommend_sidechain"]:
+                sc_plan = mix_macros.plan_sidechain(
+                    client, primary_track, secondary_track, style="gentle",
+                )
+                if sc_plan.get("ok"):
+                    sidechain_result = mix_macros.apply_sidechain(
+                        client, sc_plan, mixer_load_effect, mixer_set_slot,
+                    )
+                else:
+                    sidechain_result = sc_plan
+
+            if verify:
+                masking_after = mixer_compare_masking(
+                    track_a=primary_track,
+                    track_b=secondary_track,
+                    seconds=seconds,
+                    start_bar=start_bar,
+                    end_bar=end_bar,
+                    backend=backend,
+                    device=device,
+                )
+                if masking_after.get("ok"):
+                    before_ov = float(masking_before.get("overall_overlap") or 0.0)
+                    after_ov = float(masking_after.get("overall_overlap") or 0.0)
+                    overlap_reduction = round(before_ov - after_ov, 3)
+        except Exception as exc:
+            return {
+                "ok": False,
+                "dry_run": False,
+                "checkpoint": checkpoint,
+                "primary_track": primary_track,
+                "secondary_track": secondary_track,
+                "applied_eq_cuts": applied_cuts,
+                "sidechain": sidechain_result,
+                "error": str(exc),
+            }
+
+        cuts_ok = all(not (isinstance(c.get("result"), dict) and c["result"].get("ok") is False) for c in applied_cuts)
+        sc_ok = sidechain_result is None or bool(sidechain_result.get("ok", True))
         return {
-            "ok": True,
+            "ok": cuts_ok and sc_ok,
             "dry_run": False,
             "checkpoint": checkpoint,
             "primary_track": primary_track,

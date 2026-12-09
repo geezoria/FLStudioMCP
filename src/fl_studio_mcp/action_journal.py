@@ -43,6 +43,7 @@ _MANUAL_TOOLS = frozenset({
     "project_flp_arrange",
     "project_flp_build",
     "piano_roll_export_midi",
+    "piano_roll_set_timeline_selection",
     "audio_slice",
     "audio_capture_live",
     "audio_index_samples",
@@ -52,28 +53,38 @@ _MANUAL_TOOLS = frozenset({
     "voice_open_gui",
     "transport_play",
     "transport_stop",
-    "transport_pause",
     "transport_record",
     "transport_tap_tempo",
     "transport_jog",
+    "transport_set_position",
+    "transport_set_loop_mode",
+    "transport_set_playback_speed",
+    "transport_toggle_metronome",
+    "transport_toggle_countdown_before_recording",
+    "transport_set_recording_options",
     "ui_show_window",
     "ui_hide_window",
-    "ui_focus_window",
+    "ui_scroll_to_channel",
     "ui_open_piano_roll_for_channel",
     "ui_show_picker",
     "ui_hint",
     "plugin_show_editor",
     "channel_trigger_note",
     "playlist_select_tool",
+    "playlist_refresh",
     "arrangement_jump_marker",
+    "arrangement_set_selection",
+    "arrangement_clear_selection",
     "mixer_select",
     "channel_select",
     "pattern_select",
-    "pattern_next",
-    "pattern_prev",
+    "pattern_jump_to_next",
+    "pattern_jump_to_previous",
     "mixer_listen",
     "mixer_compare_masking",
     "mixer_peak_watch",
+    "fl_call_raw",
+    "fl_batch",
 })
 
 
@@ -142,17 +153,36 @@ def _extract_strategy(
                 "Call failed after saving a checkpoint; rollback restores the pre-call state.",
             )
         return "noop", None, None, "Call failed; nothing to roll back."
+    if tool == "plugin_patch_morph" and isinstance(args, dict):
+        pm_action = str(args.get("action") or "").strip().lower()
+        if pm_action == "list":
+            return "noop", None, None, "Listing saved patch snapshots made no edits."
+        if pm_action == "snapshot":
+            return "manual", None, None, "Saved a local patch snapshot file; FL Studio state was not modified."
     if isinstance(args, dict) and args.get("dry_run") is True:
         return "noop", None, None, "Dry-run preview made no edits."
     if isinstance(result, dict):
         if result.get("dry_run") is True:
             return "noop", None, None, "Dry-run preview made no edits."
+        if tool == "mixer_auto_match_reference" and (
+            not result.get("iterations")
+            or (result.get("rolled_back") and result.get("best_checkpoint") == checkpoint)
+        ):
+            return "noop", None, None, "No net master mix changes were retained."
         if has_checkpoint:
             return "checkpoint", checkpoint, None, None
         if tool in {"mixer_auto_fix", "mixer_gain_stage", "mixer_organize"} and not (
             result.get("applied") or result.get("plan") or result.get("planned")
         ):
             return "noop", None, None, "No changes were required."
+        if tool == "mixer_auto_unmask" and not (result.get("applied_eq_cuts") or result.get("sidechain")):
+            return "noop", None, None, "No masking adjustments were required."
+        if tool == "mixer_bulk" and not result.get("results"):
+            return "noop", None, None, "No matching mixer tracks were modified."
+        if tool in {"plugin_shape_sound", "plugin_patch_morph"} and not (
+            result.get("applied") or result.get("applied_count")
+        ):
+            return "noop", None, None, "No plugin parameters were modified."
         # Exact paired preset navigation inverses.
         if tool == "plugin_next_preset":
             return "inverse", None, ("plugins.prevPreset", _plugin_loc(args)), None
@@ -161,7 +191,11 @@ def _extract_strategy(
         # When a tool explicitly reports its prior value, capture an exact inverse.
         if tool == "transport_set_tempo" and isinstance(result.get("previous_bpm"), (int, float)):
             return "inverse", None, ("transport.setTempo", {"bpm": result["previous_bpm"]}), None
-        if tool == "mixer_set_volume_db" and isinstance(result.get("previous_db"), (int, float)):
+        if (
+            tool == "mixer_set_volume_db"
+            and isinstance(result.get("previous_db"), (int, float))
+            and isinstance(args.get("track"), int)
+        ):
             return "inverse", None, ("mixer.setVolumeDb", {"track": args["track"], "db": result["previous_db"]}), None
         if tool == "pattern_move" and isinstance(args.get("direction"), int) and args["direction"] in (-1, 1):
             return "inverse", None, ("patterns.move", {"direction": -args["direction"]}), None

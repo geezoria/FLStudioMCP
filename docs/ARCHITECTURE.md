@@ -4,7 +4,7 @@
 
 | Component | Runs in | Role |
 | --- | --- | --- |
-| `flmcp` server (`src/fl_studio_mcp/`) | Your AI app, as a stdio subprocess | MCP SDK 2.x `MCPServer`: 213 default tools (or 16 in `compact` mode), 7 resources, 6 prompts. Serializes FL calls, talks to the bridge through files. |
+| `flmcp` server (`src/fl_studio_mcp/`) | Your AI app, as a stdio subprocess | MCP SDK 2.x `MCPServer`: 14 default compact tools (10 domain routers + 4 discovery tools covering 226 capabilities, or `FLMCP_TOOLSETS=all` for all 226 flat typed tools), 7 resources, 6 prompts. Serializes FL calls, talks to the bridge through files. |
 | Controller bridge (`fl_bridge/device_FLStudioMCP.py`) | FL Studio, as a MIDI controller script | Reads commands, runs FL API calls on FL's main thread, writes responses and a heartbeat. |
 | Piano-roll script (`fl_bridge/piano_roll/ComposeWithLLM.pyscript`) | FL Studio's piano roll | The only place `flpianoroll` (add / delete notes) is importable. |
 | CLI (`src/fl_studio_mcp/cli.py`) | Your terminal | `flmcp install / doctor / config / uninstall`. With no arguments it starts the server. |
@@ -178,7 +178,7 @@ target (104), and 88-byte playlist rows. The parser also handles 32-, 60- and
   attach MCP tool annotations (`readOnlyHint`, `destructiveHint`,
   `idempotentHint`, `openWorldHint`) to every tool.
 - `tools/_toolsets.py` — `FLMCP_TOOLSETS` / `FLMCP_DISABLE_TOOLS` selection;
-  `fl_ping` and `fl_list_toolsets` are always registered.
+  `fl_ping`, `fl_list_toolsets`, `fl_search_tools`, and `fl_enable_toolsets` are always registered.
 - `codex_config.py` updates the Codex MCP server table with a backup and an atomic replacement. Doctor compares installed FL scripts against the bundled bytes before repairing them.
 - `paths.py` — resolves FL's user data folder from
   `HKCU\Software\Image-Line\Shared\Paths\Shared data`, falling back to

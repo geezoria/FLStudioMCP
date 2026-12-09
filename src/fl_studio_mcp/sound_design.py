@@ -66,7 +66,7 @@ CONTROL_SPECS: tuple[tuple[str, str, tuple[tuple[str, int], ...], tuple[str, ...
         (r"\b(?:osc\s*[a1]?|unison)\s*detune\b", 12),
         (r"\bdetune\b", 9),
         (r"\bspread\b", 5),
-    ), (r"\bfine\b", r"\blfo\b")),
+    ), (r"\bfine\b", r"\blfo\b", r"\bstereo\b")),
     ("osc_level", "osc", (
         (r"\bosc\s*[a1]\s*(?:level|vol(?:ume)?|gain)\b", 12),
         (r"\boscillator\s*1\s*(?:level|vol)\b", 11),
@@ -324,10 +324,29 @@ def _load_cache() -> dict[str, Any]:
         return {}
 
 
+_ONTOLOGY_VERSION = "v2"
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    import os
+    import tempfile
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".flmcp-sd-", suffix=".json", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 def _save_cache(data: dict[str, Any]) -> None:
-    p = _cache_path()
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    _atomic_write_json(_cache_path(), data)
 
 
 def fetch_all_params(client: Any, *, index: int, slot: int, location: str, max_params: int = 1024) -> tuple[str, list[dict[str, Any]]]:
@@ -381,7 +400,7 @@ def map_plugin_controls(
         raise ValueError(f"No plugin loaded at {location} index={index}, slot={slot}")
     count_resp = client.call("plugins.paramCount", index=index, slot=slot, location=location)
     total = int(count_resp.get("count") or 0)
-    cache_key = f"{plugin_name}::{total}"
+    cache_key = f"{_ONTOLOGY_VERSION}::{plugin_name}::{total}"
 
     cache = _load_cache()
     cached = None if refresh else cache.get(cache_key)
@@ -390,8 +409,10 @@ def map_plugin_controls(
     if cached is None:
         _, inventory = fetch_all_params(client, index=index, slot=slot, location=location)
         mapped = classify_parameters(inventory)
-        cache[cache_key] = {"plugin": plugin_name, "param_count": total, "controls": mapped}
-        _save_cache(cache)
+        # Only cache non-empty scans so transient bridge failures never poison the cache.
+        if inventory:
+            cache[cache_key] = {"plugin": plugin_name, "param_count": total, "controls": mapped}
+            _save_cache(cache)
         live_by_idx = {p["idx"]: p for p in inventory}
         from_cache = False
     else:
@@ -404,11 +425,11 @@ def map_plugin_controls(
                 for info in mapped.values()
             ]
             for info, res in zip(mapped.values(), client.call_batch(batch)):
-                if res.get("ok") and isinstance(res.get("result"), dict):
-                    r = res["result"]
+                inner = res.get("result") if isinstance(res, dict) else None
+                if res.get("ok") and isinstance(inner, dict) and inner.get("ok") is not False:
                     live_by_idx[info["idx"]] = {
-                        "value": float(r.get("value", 0.0)),
-                        "value_string": str(r.get("value_string") or ""),
+                        "value": float(inner.get("value", 0.0)),
+                        "value_string": str(inner.get("value_string") or ""),
                     }
 
     enriched: dict[str, dict[str, Any]] = {}
@@ -532,8 +553,17 @@ def apply_param_changes(
             })
             for c in chunk
         ]
-        for c, res in zip(chunk, client.call_batch(batch)):
-            results.append({**c, "ok": bool(res.get("ok")), "error": res.get("error")})
+        rows = client.call_batch(batch)
+        for idx_c, c in enumerate(chunk):
+            res = rows[idx_c] if idx_c < len(rows) else {"ok": False, "error": "missing batch response"}
+            inner = res.get("result") if isinstance(res, dict) else None
+            inner_ok = not (isinstance(inner, dict) and inner.get("ok") is False)
+            inner_err = inner.get("error") if isinstance(inner, dict) and inner.get("ok") is False else None
+            results.append({
+                **c,
+                "ok": bool(res.get("ok")) and inner_ok,
+                "error": res.get("error") or inner_err,
+            })
     return results
 
 
@@ -572,9 +602,8 @@ def save_patch_snapshot(
         "params": params,
     }
     store = _patch_store_dir()
-    store.mkdir(parents=True, exist_ok=True)
     path = store / f"{safe}.json"
-    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    _atomic_write_json(path, payload)
     return {
         "ok": True,
         "name": safe,
@@ -674,9 +703,10 @@ def plan_morph_patches(
 
     locked = {g.strip().lower() for g in (lock_groups or [])}
     locked_indices: set[int] = set()
-    for ctrl_name, info in (snap_a.get("controls") or {}).items():
-        if info.get("group") in locked or ctrl_name in locked:
-            locked_indices.add(int(info["idx"]))
+    for snap in (snap_a, snap_b):
+        for ctrl_name, info in (snap.get("controls") or {}).items():
+            if info.get("group") in locked or ctrl_name in locked:
+                locked_indices.add(int(info["idx"]))
 
     params_a = snap_a.get("params") or {}
     params_b = snap_b.get("params") or {}
@@ -688,8 +718,6 @@ def plan_morph_patches(
             continue
         va = float(params_a[k])
         vb = float(params_b[k])
-        if abs(vb - va) < 1e-4:
-            continue
         val = round(max(0.0, min(1.0, va * (1.0 - t) + vb * t)), 4)
         changes.append({
             "param": idx,
@@ -714,7 +742,7 @@ def audition_channel_sound(
     *,
     channel: int,
     note: int = 48,
-    velocity: float = 0.85,
+    velocity: float | int = 108,
     seconds: float = 1.2,
     backend: str = "auto",
     device: str | None = None,
@@ -723,12 +751,20 @@ def audition_channel_sound(
     from .live_audio import capture_live
     from .sample_library import _extract_features
 
-    client.call("channels.triggerNote", index=channel, note=note, velocity=velocity)
+    if isinstance(note, bool) or not 0 <= int(note) <= 127:
+        raise ValueError("audition note must be a MIDI note between 0 and 127")
+    # Convert normalized 0..1 float velocity to MIDI 1..127 integer (`channels.triggerNote` expects 0..127!).
+    if isinstance(velocity, float) and 0.0 < velocity <= 1.0:
+        midi_vel = max(1, min(127, int(round(velocity * 127.0))))
+    else:
+        midi_vel = max(1, min(127, int(round(float(velocity)))))
+
+    client.call("channels.triggerNote", index=channel, note=int(note), velocity=midi_vel)
     try:
         cap = capture_live(max(0.4, min(5.0, float(seconds))), backend=backend, device=device)
     finally:
         try:
-            client.call("channels.triggerNote", index=channel, note=note, velocity=0.0)
+            client.call("channels.triggerNote", index=channel, note=int(note), velocity=0)
         except Exception:
             pass
     wav = Path(cap["path"])

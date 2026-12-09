@@ -30,8 +30,12 @@ from mcp.client import Client
 from fl_studio_mcp.server import build_app
 
 SKIP_PREFIXES = ("voice_", "audio_", "song_")  # need a microphone or audio files
-SKIP_READS = {"piano_roll_read",  # needs a channel; checked in piano_roll()
-              "mixer_peak_watch"}  # plays for 8 s by default; checked with 1 s in reads()
+SKIP_READS = {
+    "piano_roll_read",  # needs a channel; checked in piano_roll()
+    "mixer_peak_watch",  # plays for 8 s by default; checked with 1 s in reads()
+    "gen_analyze_musical_context",  # needs an open Piano Roll or explicit notes; checked offline in main()
+    "fl_search_tools",  # checked explicitly with query in reads()
+}
 NOT_SUPPORTED = ("not exposed", "not available", "not supported", "requires fl studio",
                  "fl studio 2026", "unsupported")
 
@@ -213,6 +217,8 @@ async def writes(c: Check, seen: dict[str, dict]) -> None:
                    {"src_track": top - 1, "dst_track": top, "enabled": False})
     await restored(c, "mixer_set_send_level", {"src_track": top - 1, "dst_track": top, "level": 0.5},
                    {"src_track": top - 1, "dst_track": top, "level": 0.0})
+    # mixer.setSendLevel enables the route in FL; disconnect it again so no dangling 0% route remains.
+    await c.call("mixer_route", src_track=top - 1, dst_track=top, enabled=False)
     band = (seen["mixer_get_eq"].get("bands") or [None])[0]
     if band:
         await restored(c, "mixer_set_eq_band", {"track": 1, "band": 0, "gain": 0.7, "frequency": 0.2},
@@ -274,7 +280,10 @@ async def plugins(c: Check, seen: dict[str, dict]) -> None:
     await c.expect("plugin_name", index=idx)
     params = await c.expect("plugin_params", index=idx, limit=5)
     await c.expect("plugin_find_param", index=idx, name_contains="a")
-    await c.expect("plugin_map_controls", lambda d: "controls" in d, index=idx)
+    with tempfile.TemporaryDirectory(prefix="flmcp-pmap-") as pmap_dir, patch.dict(
+        os.environ, FLMCP_PLUGIN_MAP_CACHE=os.path.join(pmap_dir, "maps.json")
+    ):
+        await c.expect("plugin_map_controls", lambda d: "controls" in d, index=idx)
     await c.expect("plugin_preset_count", index=idx)
     first = (params.get("params") or [None])[0]
     if first:
@@ -374,7 +383,8 @@ async def _same(coro, value) -> bool:
 
 
 async def main(args: argparse.Namespace) -> int:
-    os.environ.setdefault("FLMCP_TOOLSETS", "all")
+    os.environ["FLMCP_TOOLSETS"] = "all"
+    os.environ.pop("FLMCP_DISABLE_TOOLS", None)
     async with Client(build_app(), mode="legacy") as client:
         c = Check(client)
         ping = await c.call("fl_ping")

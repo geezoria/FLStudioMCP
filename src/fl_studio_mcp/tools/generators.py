@@ -41,7 +41,7 @@ def _emit_notes_to_piano_roll(notes_bars: list[dict], clear_first: bool = True,
             "duration_bars": float(n.get("duration", n.get("duration_bars", 1.0))),
             "velocity": float(n.get("velocity", 0.8)),
         }
-        for opt in ("slide", "porta", "color", "pan"):
+        for opt in ("slide", "porta", "color", "pan", "muted", "release", "fcut", "fres", "pitchofs"):
             if opt in n and n[opt] is not None:
                 row[opt] = n[opt]
         notes.append(row)
@@ -753,7 +753,7 @@ def register(tools: ToolRegistrar) -> None:
             channel=target_channel,
             pattern=pattern,
         )
-        return {**built, "dry_run": False, "emit": emit}
+        return {**built, "ok": bool(emit.get("ok")), "dry_run": False, "emit": emit}
 
     @tools.write("Transfer Micro-Timing Groove Between Tracks", destructive=True)
     def gen_transfer_groove(
@@ -834,4 +834,4 @@ def register(tools: ToolRegistrar) -> None:
             channel=target_channel,
             pattern=pattern,
         )
-        return {**res, "dry_run": False, "emit": emit}
+        return {**res, "ok": bool(emit.get("ok")), "dry_run": False, "emit": emit}

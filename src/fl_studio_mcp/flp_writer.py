@@ -20,7 +20,9 @@ from . import flp_parser, paths
 
 _PATTERN_BASE = 20480  # 0x5000
 _MARKER_BASE = 0x08000000
+_MAX_MARKER_TICKS = 0x01000000  # low 24 bits; high byte holds FL marker action flags
 _DEFAULT_TAIL_16_32 = bytes.fromhex("7800400040648080ffffffffffffffff")
+_CHANNEL_CLIP_TAIL_16_24 = bytes.fromhex("7800400040648080")
 
 
 def _encode_event(key: int, payload: bytes | int) -> bytes:
@@ -118,6 +120,51 @@ def _build_pattern_clip(
     return bytes(buf)
 
 
+def _build_channel_clip(
+    stride: int,
+    max_tracks: int,
+    *,
+    channel: int,
+    track: int,
+    position_ticks: int,
+    length_ticks: int,
+    ppq: int = 96,
+) -> bytes:
+    """Build an FL Playlist Audio/Channel Clip record (`item = channel < 20480`)."""
+    if isinstance(channel, bool) or not 0 <= channel < _PATTERN_BASE:
+        raise ValueError(f"channel index {channel} must be 0–{_PATTERN_BASE - 1}")
+    if not 1 <= track <= max_tracks:
+        raise ValueError(f"playlist track {track} must be 1–{max_tracks}")
+    if position_ticks < 0 or position_ticks > 0xFFFFFFFF:
+        raise ValueError("position_ticks must be a non-negative 32-bit integer")
+    if length_ticks <= 0 or length_ticks > 0xFFFFFFFF:
+        raise ValueError("length_ticks must be a positive 32-bit integer")
+
+    buf = bytearray(stride)
+    if stride >= 24:
+        buf[16:24] = _CHANNEL_CLIP_TAIL_16_24
+    if stride >= 32:
+        length_beats = float(length_ticks) / float(max(1, ppq))
+        struct.pack_into("<ff", buf, 24, 0.0, length_beats)
+    if stride >= 56:
+        struct.pack_into("<f", buf, 52, 1.0)
+    if stride >= 72:
+        struct.pack_into("<d", buf, 64, 1.0)
+
+    struct.pack_into(
+        "<IHHIHH",
+        buf,
+        0,
+        position_ticks,
+        _PATTERN_BASE,
+        channel,
+        length_ticks,
+        max_tracks - track,
+        0,  # ungrouped
+    )
+    return bytes(buf)
+
+
 def _expand_placements(
     placements: list[dict[str, Any]],
     ppq: int,
@@ -206,7 +253,7 @@ def _expand_markers(
             pos = round((bar - 1.0) * ticks_per_bar)
         else:
             raise ValueError(f"marker[{idx}] requires 'bar' (1-based) or 'position_ticks'")
-        if pos < 0 or pos >= _MARKER_BASE:
+        if pos < 0 or pos >= _MAX_MARKER_TICKS:
             raise ValueError(f"marker[{idx}] position_ticks out of range")
         row: dict[str, Any] = {"name": name, "position_ticks": pos}
         if item.get("numerator") is not None:
@@ -351,12 +398,30 @@ def arrange_flp(
                 markers_inserted = True
             continue
 
+        if cur_arr == arrangement_index and key in (204, 236):
+            # Entering Mixer tracks: flush any pending arrangement clips/markers before Mixer section.
+            if not clips_patched and (expanded_clips or replace_clips):
+                out_chunks.append(_emit_new_clips(b""))
+                clips_patched = True
+            if marker_blob and not markers_inserted:
+                out_chunks.append(marker_blob)
+                markers_inserted = True
+            cur_arr = None
+            cur_track_idx = None
+
         if cur_arr == arrangement_index and key == 238 and len(payload) >= 4:
             cur_track_idx = struct.unpack_from("<I", payload)[0]
             out_chunks.append(bytes(raw_ev))
             if cur_track_idx in norm_track_names:
-                next_is_name = idx + 1 < len(events) and events[idx + 1][0] == 239
-                if not next_is_name:
+                # Look ahead to next track/arrangement/clip/mixer event (FL 26 places key 43 between 238 and 239).
+                has_name_event = False
+                for nxt_k, _, _ in events[idx + 1:]:
+                    if nxt_k == 239:
+                        has_name_event = True
+                        break
+                    if nxt_k in (238, 99, 233, 236, 204):
+                        break
+                if not has_name_event:
                     out_chunks.append(_encode_event(239, _encode_string(norm_track_names[cur_track_idx], unicode)))
                     renamed_tracks.add(cur_track_idx)
             continue
@@ -391,6 +456,8 @@ def arrange_flp(
     rebuilt = data[:18] + struct.pack("<I", len(new_body)) + new_body
     # Mandatory round-trip parse check before touching disk.
     verified = flp_parser._inspect(rebuilt)
+    if verified.get("warnings"):
+        raise ValueError(f"Round-trip verification warnings: {verified['warnings']}")
     arr_after = next((a for a in verified["arrangements"] if a["index"] == arrangement_index), None)
     arr_before = next((a for a in before["arrangements"] if a["index"] == arrangement_index), None)
 
@@ -432,10 +499,11 @@ def arrange_flp(
         return summary
 
     dst.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=dst.parent, prefix=".flmcp-flp-", suffix=".tmp", delete=False) as tmp:
-        tmp_path = Path(tmp.name)
-        tmp.write(rebuilt)
+    fd, tmp_name = tempfile.mkstemp(dir=str(dst.parent), prefix=".flmcp-flp-", suffix=".tmp")
+    tmp_path = Path(tmp_name)
     try:
+        with os.fdopen(fd, "wb") as tmp:
+            tmp.write(rebuilt)
         os.replace(tmp_path, dst)
     finally:
         tmp_path.unlink(missing_ok=True)
@@ -608,7 +676,9 @@ def diff_flp(path_a: str | Path, path_b: str | Path) -> dict[str, Any]:
         a.get("channels", []), b.get("channels", []),
         ("name", "plugin", "sample_path", "plugin_path", "mixer_track"),
     )
-    pat_diff = _diff_indexed(a.get("patterns", []), b.get("patterns", []), ("name",))
+    pat_diff = _diff_indexed(
+        a.get("patterns", []), b.get("patterns", []), ("name", "note_count", "notes", "markers"),
+    )
     mix_diff = _diff_indexed(a.get("mixer_tracks", []), b.get("mixer_tracks", []), ("name",))
 
     arr_a = {r["index"]: r for r in a.get("arrangements", [])}

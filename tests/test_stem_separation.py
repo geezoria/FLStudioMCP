@@ -147,8 +147,36 @@ def test_remix_audio_to_flp_dry_run_and_write_roundtrip(tmp_path):
     assert len(parsed["channels"]) == 6  # 4 stems + Remix 808 + Remix Drums
     assert len(parsed["patterns"]) == 2
     arr = parsed["arrangements"][0]
-    assert len(arr["clips"]) >= 2
+    channel_clips = [c for c in arr["clips"] if c.get("kind") == "channel"]
+    pattern_clips = [c for c in arr["clips"] if c.get("kind") == "pattern"]
+    assert len(channel_clips) == 4  # All 4 stems placed directly on Playlist lanes 1..4!
+    assert len(pattern_clips) >= 2
     assert len(arr["markers"]) == 2
+
+    # Overwrite=False must fail fast BEFORE running separation or touching a fresh stems dir.
+    fresh_stems = tmp_path / "must_not_exist_stems"
+    with pytest.raises(ValueError, match="already exists"):
+        stem_separation.remix_audio_to_flp(
+            mix_wav, out_flp, stems_dir=fresh_stems, backend="dsp", overwrite=False, dry_run=False,
+        )
+    assert not fresh_stems.exists()
+
+
+@pytest.mark.skipif(not HAS_AUDIO_DSP, reason="requires [audio] deps (numpy, scipy, soundfile)")
+def test_dsp_stem_separation_handles_short_clips(tmp_path):
+    import numpy as np
+    import soundfile as sf
+
+    for n_frames in (64, 1500):
+        short_wav = tmp_path / f"short_{n_frames}.wav"
+        arr = (0.2 * np.sin(np.linspace(0, 12.0, n_frames))).astype(np.float32)
+        sf.write(str(short_wav), np.stack([arr, arr], axis=1), 22050, subtype="PCM_24")
+        res = stem_separation.separate_stems(short_wav, output_dir=tmp_path / f"out_{n_frames}", backend="dsp")
+        assert res["ok"] is True
+        assert set(res["stems"].keys()) == set(stem_separation.STEM_NAMES)
+        for info in res["stems"].values():
+            data, _ = sf.read(info["path"], always_2d=True)
+            assert data.shape == (n_frames, 2)
 
 
 @pytest.mark.skipif(not HAS_AUDIO_DSP, reason="requires [audio] deps (numpy, scipy, soundfile)")

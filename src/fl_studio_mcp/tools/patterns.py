@@ -110,7 +110,7 @@ def register(tools: ToolRegistrar) -> None:
         """
         return get_client().call("patterns.setColor", index=index, color=color)
 
-    @tools.write("Clone Pattern")
+    @tools.write("Clone Pattern", destructive=True)
     def pattern_clone(
         index: Annotated[
             int,

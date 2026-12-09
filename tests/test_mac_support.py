@@ -113,7 +113,7 @@ def test_coreaudio_tap_version_gate_and_cache_dir(tmp_path, monkeypatch):
     assert mac_audio_tap.coreaudio_tap_available() is False
 
     monkeypatch.setattr(mac_audio_tap.sys, "platform", "darwin")
-    monkeypatch.setattr(mac_audio_tap.shutil, "which", lambda cmd: "/usr/bin/clang")
+    monkeypatch.setattr(mac_audio_tap, "_has_real_clang", lambda: True)
     monkeypatch.setattr(mac_audio_tap.platform, "mac_ver", lambda: ("14.1.2", ("", "", ""), "arm64"))
     assert mac_audio_tap.coreaudio_tap_available() is False
 
@@ -123,7 +123,7 @@ def test_coreaudio_tap_version_gate_and_cache_dir(tmp_path, monkeypatch):
     monkeypatch.setattr(mac_audio_tap.platform, "mac_ver", lambda: ("27.2.1", ("", "", ""), "arm64"))
     assert mac_audio_tap.coreaudio_tap_available() is True
 
-    monkeypatch.setattr(mac_audio_tap.shutil, "which", lambda cmd: None)
+    monkeypatch.setattr(mac_audio_tap, "_has_real_clang", lambda: False)
     assert mac_audio_tap.coreaudio_tap_available() is False
 
     # Cache dir priority: FLMCP_CACHE_DIR -> T9_ROOT/caches/flmcp -> ~/Library/Caches/flmcp
@@ -149,7 +149,7 @@ def test_coreaudio_tap_capture_and_live_audio_auto_routing(tmp_path, monkeypatch
 
     def fake_run(cmd, **kwargs):
         out_wav = Path(cmd[2])
-        out_wav.write_bytes(b"RIFF\x00\x00\x00\x00WAVE")
+        out_wav.write_bytes(b"RIFF" + b"\x00" * 64)
         payload = {
             "ok": True,
             "sample_rate": 48000,
@@ -177,7 +177,7 @@ def test_coreaudio_tap_capture_and_live_audio_auto_routing(tmp_path, monkeypatch
     assert auto_res["backend"] == "coreaudio_tap"
     assert auto_res["temporary"] is False
 
-    # And falls back gracefully to PortAudio input if CoreAudio Tap fails on auto.
+    # When CoreAudio Tap fails and NO virtual loopback input exists, auto MUST NOT silently record built-in mic!
     monkeypatch.setattr(
         mac_audio_tap,
         "capture_coreaudio_tap",
@@ -185,11 +185,25 @@ def test_coreaudio_tap_capture_and_live_audio_auto_routing(tmp_path, monkeypatch
     )
     monkeypatch.setattr(
         live_audio,
+        "list_input_loopback_devices",
+        lambda: [{"index": 0, "name": "MacBook Pro Microphone", "looks_like_loopback": False}],
+    )
+    with pytest.raises(RuntimeError, match="TCC denied"):
+        live_audio.capture_live(1.0, output_path=tmp_path / "no_mic.wav", backend="auto")
+
+    # When a real loopback input (e.g. BlackHole) IS installed, auto falls back to it cleanly.
+    monkeypatch.setattr(
+        live_audio,
+        "list_input_loopback_devices",
+        lambda: [{"index": 1, "name": "BlackHole 2ch", "looks_like_loopback": True}],
+    )
+    monkeypatch.setattr(
+        live_audio,
         "capture_input_device",
         lambda seconds, out, device=None: {
             "ok": True,
             "backend": "input",
-            "device": "BlackHole 2ch",
+            "device": str(device),
             "path": str(out),
             "sample_rate": 48000,
             "channels": 2,
@@ -246,3 +260,11 @@ def test_list_capture_devices_reports_coreaudio_tap_on_macos(monkeypatch):
     assert info["wasapi_loopback_supported"] is False
     assert info["wasapi_render_devices"] == []
     assert "CoreAudio Process Tap" in info["hint"]
+
+
+def test_fl_version_sort_key_ranks_year_versions_above_fl21():
+    from fl_studio_mcp.paths import fl_version_sort_key
+
+    names = ["FL Studio 9.app", "FL Studio 21.app", "FL Studio 2024.app", "FL Studio 2026.app", "FL Studio 25"]
+    ordered = sorted(names, key=fl_version_sort_key, reverse=True)
+    assert ordered == ["FL Studio 2026.app", "FL Studio 25", "FL Studio 2024.app", "FL Studio 21.app", "FL Studio 9.app"]

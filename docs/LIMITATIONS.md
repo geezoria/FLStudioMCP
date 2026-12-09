@@ -68,7 +68,7 @@ Legacy placeholders for unavailable operations can be enabled with `FLMCP_TOOLSE
 
 ### Project
 
-- `project_inspect_flp` reads a saved file offline. It reports clips and marker positions in ticks, sample and plugin paths as stored, and names when present. A save is required to include live edits. Encrypted content and unknown layouts can yield an error or warning. No FLP write operation is exposed.
+- `project_inspect_flp` reads a saved file offline (including binary pattern notes, clips and marker positions in ticks, sample and plugin paths, and track names). Copy-on-write offline `.flp` patching and full song compilation are available via `project_flp_arrange` and `project_flp_build` (round-trip verified before writing); live in-place editing of an open project still goes through FL's controller/piano-roll bridge.
 - `project_new` and `project_open` require FL's UI. Legacy placeholders are
   available with `FLMCP_TOOLSETS=all,unsupported`.
 - `project_render` exports a saved FLP through the FL executable. Close the
@@ -219,6 +219,6 @@ In Pattern mode the values go into the current pattern, which loops, so keep
 the points within the pattern's length.
 
 Arming Record makes FL ask "What would you like to record?" unless *Don't show
-this in the future* was ticked. On Windows the tools answer *Notes and
-automation* themselves. On macOS, answer it in FL within 20 s, or the
-recording is cancelled. Ticking that box removes the prompt for good.
+this in the future* was ticked. On Windows and macOS (with Accessibility permission
+granted) the tools answer *Notes and automation* themselves; otherwise answer it in
+FL within 20 s, or the recording is cancelled. Ticking that box removes the prompt for good.

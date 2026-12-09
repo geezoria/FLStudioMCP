@@ -319,7 +319,7 @@ def _parse_waveformat(fmt_ptr: int) -> tuple[int, int, int, bool]:
 def capture_wasapi_loopback(
     seconds: float,
     output_path: str | Path,
-    device_name: str | None = None,
+    device_name: str | int | None = None,
 ) -> dict[str, Any]:
     """Record live desktop/FL audio on Windows via WASAPI shared-mode loopback."""
     if not _wasapi_available():
@@ -333,8 +333,8 @@ def capture_wasapi_loopback(
     started = False
     try:
         enum_ptr = _create_enumerator()
-        needle = (device_name or "").strip().casefold()
-        if not needle:
+        needle = device_name.strip().casefold() if isinstance(device_name, str) else ""
+        if device_name is None or (isinstance(device_name, str) and not needle):
             d = ctypes.c_void_p()
             _check_hr(
                 _vcall(enum_ptr, 4, ctypes.c_long,
@@ -361,8 +361,14 @@ def capture_wasapi_loopback(
                           (wintypes.UINT, ctypes.POINTER(ctypes.c_void_p)),
                           idx, ctypes.byref(item)) < 0 or not item.value:
                     continue
-                fname = _device_friendly_name(item.value)
-                if needle in fname.casefold():
+                try:
+                    fname = _device_friendly_name(item.value)
+                except Exception:
+                    _release(item.value)
+                    raise
+                if (isinstance(device_name, int) and idx == device_name) or (
+                    isinstance(device_name, str) and needle in fname.casefold()
+                ):
                     dev_ptr = item.value
                     break
                 _release(item.value)
@@ -636,33 +642,44 @@ def capture_live(
         raise ValueError("seconds must be finite and between 0.2 and 60.0")
     if backend not in {"auto", "wasapi", "coreaudio_tap", "input"}:
         raise ValueError("backend must be 'auto', 'wasapi', 'coreaudio_tap', or 'input'")
-    if output_path is not None:
-        target = Path(output_path).expanduser().resolve()
-        if target.suffix.lower() != ".wav":
-            raise ValueError("output_path must end with .wav")
-        temp_created = False
-    else:
-        fd, tmp = tempfile.mkstemp(prefix="flmcp-live-", suffix=".wav")
-        os.close(fd)
-        target = Path(tmp)
-        temp_created = True
-
-    from .mac_audio_tap import capture_coreaudio_tap, coreaudio_tap_available
-
-    use_wasapi = backend == "wasapi" or (backend == "auto" and _wasapi_available() and not isinstance(device, int))
-    use_coreaudio_tap = backend == "coreaudio_tap" or (
-        backend == "auto" and sys.platform == "darwin" and device is None and coreaudio_tap_available()
-    )
+    temp_created = False
+    target: Path | None = None
     try:
+        if output_path is not None:
+            target = Path(output_path).expanduser().resolve()
+            if target.suffix.lower() != ".wav":
+                raise ValueError("output_path must end with .wav")
+        else:
+            fd, tmp = tempfile.mkstemp(prefix="flmcp-live-", suffix=".wav")
+            os.close(fd)
+            target = Path(tmp)
+            temp_created = True
+
+        from .mac_audio_tap import capture_coreaudio_tap, coreaudio_tap_available
+
+        use_wasapi = backend == "wasapi" or (backend == "auto" and _wasapi_available() and not isinstance(device, int))
+        use_coreaudio_tap = backend == "coreaudio_tap" or (
+            backend == "auto" and sys.platform == "darwin" and device is None and coreaudio_tap_available()
+        )
         if use_wasapi:
-            info = capture_wasapi_loopback(seconds, target, device if isinstance(device, str) else None)
+            info = capture_wasapi_loopback(seconds, target, device)
         elif use_coreaudio_tap:
             try:
                 info = capture_coreaudio_tap(seconds, target)
-            except Exception:
+            except Exception as tap_exc:
                 if backend == "coreaudio_tap":
                     raise
-                info = capture_input_device(seconds, target, device=device)
+                # Only fall back to PortAudio input if a dedicated loopback input (e.g. BlackHole) exists;
+                # never silently switch to the built-in microphone when CoreAudio Tap fails!
+                loopbacks = [d for d in list_input_loopback_devices() if d.get("looks_like_loopback")]
+                if not loopbacks:
+                    raise
+                try:
+                    info = capture_input_device(seconds, target, device=loopbacks[0]["name"])
+                except Exception as fb_exc:
+                    raise RuntimeError(
+                        f"CoreAudio Process Tap failed ({tap_exc}); loopback fallback ({loopbacks[0]['name']}) also failed ({fb_exc})"
+                    ) from tap_exc
         else:
             info = capture_input_device(seconds, target, device=device)
         info["temporary"] = temp_created
@@ -676,8 +693,8 @@ def capture_live(
                 )
             )
         return info
-    except Exception:
-        if temp_created:
+    except BaseException:
+        if temp_created and target is not None:
             target.unlink(missing_ok=True)
         raise
 

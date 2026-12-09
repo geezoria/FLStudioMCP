@@ -170,7 +170,7 @@ def _inspect(data):
             if value not in patterns:
                 records += 1
             pattern = patterns.setdefault(value, {"index": value, "name": None})
-            marker = None
+            channel = marker = None
         elif key == 193 and pattern is not None:
             pattern["name"] = _string(raw, unicode)
         elif key == 224 and pattern is not None:
@@ -218,7 +218,8 @@ def _inspect(data):
                 arrangement["clips"].extend(clips)
                 records += len(clips)
         elif key == 148:
-            marker = {"position_ticks": value - 0x08000000 if value >= 0x08000000 else value, "name": None}
+            # High byte encodes marker action flags (e.g. 0x05 Start, 0x08 Time Signature); low 24 bits hold ticks.
+            marker = {"position_ticks": value & 0x00FFFFFF, "name": None}
             records += 1
             if pattern is None:
                 arrangement["markers"].append(marker)

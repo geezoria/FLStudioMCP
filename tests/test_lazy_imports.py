@@ -25,6 +25,12 @@ def test_build_app_does_not_import_audio_deps():
         from fl_studio_mcp.server import build_app
         os.environ['FLMCP_TOOLSETS'] = 'all'
         os.environ.pop('FLMCP_DISABLE_TOOLS', None)
+        import fl_studio_mcp.cli
+        import fl_studio_mcp.codex_config
+        import fl_studio_mcp.fl_render
+        import fl_studio_mcp.fl_windows
+        import fl_studio_mcp.paths
+        import fl_studio_mcp.plugin_database
         import fl_studio_mcp.loudness
         import fl_studio_mcp.live_audio
         import fl_studio_mcp.flp_parser
@@ -40,13 +46,22 @@ def test_build_app_does_not_import_audio_deps():
         import fl_studio_mcp.mac_audio_tap
         import fl_studio_mcp.mac_reg
         import fl_studio_mcp.midi_wake
-        app = build_app()
-        heavy = [m for m in ('numpy', 'librosa', 'sounddevice', 'soundfile', 'scipy', 'torch', 'demucs')
-                 if m in sys.modules]
+        app_all = build_app()
+        os.environ['FLMCP_TOOLSETS'] = 'compact'
+        app_compact = build_app()
+        heavy = [
+            m for m in (
+                'numpy', 'librosa', 'sounddevice', 'soundfile', 'scipy',
+                'torch', 'demucs', 'dearpygui', 'basic_pitch', 'onnxruntime',
+                'sklearn', 'pretty_midi', 'mir_eval', 'mido',
+            )
+            if m in sys.modules
+        ]
         assert not heavy, 'heavy deps imported at build time: %r' % heavy
-        n = len(run(app.list_tools))
-        assert n >= 150, 'expected >= 150 tools, got %d' % n
-        print('OK', n)
+        n = len(run(app_all.list_tools))
+        nc = len(run(app_compact.list_tools))
+        assert n >= 200 and nc == 14, 'unexpected tool counts: all=%d compact=%d' % (n, nc)
+        print('OK', n, nc)
         """
     )
     r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)

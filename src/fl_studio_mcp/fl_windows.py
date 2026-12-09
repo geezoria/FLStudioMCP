@@ -62,10 +62,6 @@ def macos_accessibility_trusted() -> bool:
         return False
 
 
-def _applescript_escape(text: str) -> str:
-    return text.replace("\\", "\\\\").replace('"', '\\"').replace("\r", " ").replace("\n", " ")
-
-
 def _mac_open_dialogs() -> list[str]:
     if not macos_accessibility_trusted():
         return []
@@ -77,14 +73,32 @@ tell application "System Events"
     set outLines to {{}}
     repeat with w in (windows of fl)
         try
-            set wName to (name of w) as text
+            set wName to ""
+            try
+                set rawName to name of w
+                if rawName is not missing value then set wName to rawName as text
+            end try
             set wSub to ""
             try
-                set wSub to (value of attribute "AXSubrole" of w) as text
+                set rawSub to value of attribute "AXSubrole" of w
+                if rawSub is not missing value then set wSub to rawSub as text
             end try
-            if wSub is "AXDialog" or wSub is "AXSheet" or wSub is "AXSystemDialog" or wName is "{RECORD_PROMPT_TITLE}" or wName is "Confirm" then
-                if wName is not "" then set end of outLines to wName
+            if wName is not "" then
+                if wSub is "AXSheet" or wSub is "AXSystemDialog" or wName is "{RECORD_PROMPT_TITLE}" or wName is "Confirm" or wName is "Warning" or wName is "Error" or wName is "Save changes" then
+                    set end of outLines to wName
+                end if
             end if
+            try
+                repeat with sh in (sheets of w)
+                    set sName to ""
+                    try
+                        set rawS to name of sh
+                        if rawS is not missing value then set sName to rawS as text
+                    end try
+                    if sName is "" then set sName to "Sheet"
+                    set end of outLines to sName
+                end repeat
+            end try
         end try
     end repeat
     set AppleScript's text item delimiters to linefeed
@@ -106,42 +120,90 @@ def _mac_answer_record_prompt(choice: int = NOTES_AND_AUTOMATION, wait: float = 
     if not macos_accessibility_trusted():
         return None
     label = RECORD_PROMPT_CHOICES[choice]
-    esc_label = _applescript_escape(label)
-    # 1-based index for AppleScript fallback if button titles are empty.
     one_based = choice + 1
     expected_count = len(RECORD_PROMPT_CHOICES)
     script = f"""
-tell application "System Events"
-    set matches to (application processes whose bundle identifier is "{MAC_FL_BUNDLE_ID}")
-    if (count of matches) is 0 then return "no_fl"
-    set fl to item 1 of matches
-    repeat with w in (windows of fl)
-        try
-            if ((name of w) as text) is "{RECORD_PROMPT_TITLE}" then
-                set btns to (every button of w)
-                repeat with b in btns
-                    try
-                        if ((title of b) as text) contains "{esc_label}" or ((description of b) as text) contains "{esc_label}" then
-                            click b
-                            return "clicked"
+on run argv
+    set wantLabel to item 1 of argv
+    tell application "System Events"
+        set matches to (application processes whose bundle identifier is "{MAC_FL_BUNDLE_ID}")
+        if (count of matches) is 0 then return "no_fl"
+        set fl to item 1 of matches
+        repeat with w in (windows of fl)
+            try
+                set wName to ""
+                try
+                    set rawN to name of w
+                    if rawN is not missing value then set wName to rawN as text
+                end try
+                if wName is "{RECORD_PROMPT_TITLE}" then
+                    set rawBtns to (every button of w)
+                    set candBtns to {{}}
+                    set candYs to {{}}
+                    repeat with b in rawBtns
+                        set bSub to ""
+                        try
+                            set rawSub to value of attribute "AXSubrole" of b
+                            if rawSub is not missing value then set bSub to rawSub as text
+                        end try
+                        if bSub is not "AXCloseButton" and bSub is not "AXMinimizeButton" and bSub is not "AXZoomButton" and bSub is not "AXFullScreenButton" then
+                            set bTitle to ""
+                            try
+                                set rawT to title of b
+                                if rawT is not missing value then set bTitle to rawT as text
+                            end try
+                            set bDesc to ""
+                            try
+                                set rawD to description of b
+                                if rawD is not missing value then set bDesc to rawD as text
+                            end try
+                            if (bTitle contains wantLabel) or (bDesc contains wantLabel) then
+                                click b
+                                return "clicked"
+                            end if
+                            set byPos to 0
+                            try
+                                set byPos to item 2 of (position of b)
+                            end try
+                            set end of candBtns to b
+                            set end of candYs to byPos
                         end if
-                    end try
-                end repeat
-                if (count of btns) is {expected_count} then
-                    click item {one_based} of btns
-                    return "clicked"
+                    end repeat
+                    if (count of candBtns) is {expected_count} then
+                        -- Selection-sort candidate buttons top-to-bottom by Y coordinate
+                        set n to count of candBtns
+                        repeat with i from 1 to (n - 1)
+                            repeat with j from (i + 1) to n
+                                if (item j of candYs) < (item i of candYs) then
+                                    set tmpY to item i of candYs
+                                    set item i of candYs to item j of candYs
+                                    set item j of candYs to tmpY
+                                    set tmpB to item i of candBtns
+                                    set item i of candBtns to item j of candBtns
+                                    set item j of candBtns to tmpB
+                                end if
+                            end repeat
+                        end repeat
+                        click item {one_based} of candBtns
+                        return "clicked"
+                    end if
+                    return "unexpected_layout"
                 end if
-                return "unexpected_layout"
-            end if
-        end try
-    end repeat
-    return "none"
-end tell
+            end try
+        end repeat
+        return "none"
+    end tell
+end run
 """
     deadline = time.monotonic() + max(0.0, wait)
     while True:
         try:
-            res = subprocess.run(["/usr/bin/osascript", "-e", script], capture_output=True, text=True, timeout=2.0)
+            res = subprocess.run(
+                ["/usr/bin/osascript", "-e", script, "--", label],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+            )
         except (OSError, subprocess.TimeoutExpired):
             return None
         if res.returncode != 0:
@@ -156,12 +218,35 @@ end tell
         time.sleep(0.1)
 
 
+_USER32_CACHE = None
+
+
 def _user32():
+    global _USER32_CACHE
     if sys.platform != "win32":
         return None
+    if _USER32_CACHE is not None:
+        return _USER32_CACHE
     import ctypes
+    from ctypes import wintypes
 
-    return ctypes.windll.user32
+    u = ctypes.WinDLL("user32", use_last_error=True)
+    u.IsWindowVisible.argtypes = [wintypes.HWND]
+    u.IsWindowVisible.restype = wintypes.BOOL
+    u.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    u.GetClassNameW.restype = ctypes.c_int
+    u.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    u.GetWindowTextW.restype = ctypes.c_int
+    u.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    u.GetWindowThreadProcessId.restype = wintypes.DWORD
+    u.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    u.GetWindowRect.restype = wintypes.BOOL
+    u.GetParent.argtypes = [wintypes.HWND]
+    u.GetParent.restype = wintypes.HWND
+    u.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    u.PostMessageW.restype = wintypes.BOOL
+    _USER32_CACHE = u
+    return u
 
 
 def _windows(user32, parent=None) -> list[tuple[int, str, str, int]]:
@@ -220,7 +305,7 @@ def _click(user32, hwnd: int) -> None:
     rect = wintypes.RECT()
     user32.GetWindowRect(hwnd, ctypes.byref(rect))
     x, y = (rect.right - rect.left) // 2, (rect.bottom - rect.top) // 2
-    lparam = (y << 16) | x
+    lparam = ((y & 0xFFFF) << 16) | (x & 0xFFFF)
     user32.PostMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, lparam)
     user32.PostMessageW(hwnd, WM_LBUTTONUP, 0, lparam)
 
@@ -340,7 +425,16 @@ def _process_dir(pid: int):
     from ctypes import wintypes
     from pathlib import Path
 
-    kernel32 = ctypes.windll.kernel32
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)
+    ]
+    kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
     handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
     if not handle:
         return None
@@ -384,37 +478,27 @@ def _find_piano_roll(user32, mains) -> int | None:
 
 
 def _mac_piano_roll_script(script_name: str = "ComposeWithLLM") -> dict:
-    # First attempts direct Accessibility menu-bar selection if exposed, then falls back to
-    # Cmd+Opt+Y (repeat last piano-roll script); completion is confirmed by its state file.
-    esc_script = _applescript_escape(script_name)
+    # Cmd+Opt+Y repeats the last piano-roll script; completion is confirmed by its state file.
+    clean_name = script_name.replace("\x00", "")
     script = f"""
-tell application "System Events"
-    set matches to (application processes whose bundle identifier is "{MAC_FL_BUNDLE_ID}")
-    if (count of matches) is 0 then error "FL Studio is not running"
-    set fl to item 1 of matches
-    if not frontmost of fl then error "FL Studio is not frontmost"
-    try
-        set mb to menu bar 1 of fl
-        repeat with mbi in (menu bar items of mb)
-            try
-                set m to menu 1 of mbi
-                if exists menu item "{esc_script}" of m then
-                    click menu item "{esc_script}" of m
-                    return "menu"
-                end if
-            end try
-        end repeat
-    end try
-    tell fl to keystroke "y" using {{command down, option down}}
-    return "hotkey"
-end tell
+on run argv
+    set scriptName to item 1 of argv
+    tell application "System Events"
+        set matches to (application processes whose bundle identifier is "{MAC_FL_BUNDLE_ID}")
+        if (count of matches) is 0 then error "FL Studio is not running"
+        set fl to item 1 of matches
+        if not frontmost of fl then error "FL Studio is not frontmost"
+        tell fl to keystroke "y" using {{command down, option down}}
+        return "hotkey"
+    end tell
+end run
 """
     try:
-        result = subprocess.run(["/usr/bin/osascript", "-e", script], capture_output=True,
+        result = subprocess.run(["/usr/bin/osascript", "-e", script, "--", clean_name], capture_output=True,
                                 text=True, timeout=2)
     except subprocess.TimeoutExpired:
         return {"ok": False, "reason": "macOS did not answer the shortcut request. Check for a System Events permission prompt."}
-    except OSError:
+    except (OSError, ValueError):
         return {"ok": False, "reason": "Could not start macOS shortcut automation. Run ComposeWithLLM from the Piano Roll Tools menu."}
     if result.returncode:
         stderr = result.stderr.casefold()
@@ -463,10 +547,12 @@ def run_piano_roll_script(script: str, user_folder, wait: float = 1.5) -> dict:
         if form is None:
             return {"ok": False, "reason": "no piano roll is open"}
 
-        exe_dir = _process_dir(mains[0][1])
-        folders = [user_folder] + ([exe_dir.joinpath(*SYSTEM_SCRIPTS)] if exe_dir else [])
-        from .paths import user_data_dir
-        folders.append(user_data_dir() / "Downloads" / "Piano roll scripts")
+        from .paths import fl_install_dir, user_data_dir
+        exe_dir = _process_dir(mains[0][1]) or fl_install_dir()
+        sys_scripts = exe_dir.joinpath(*SYSTEM_SCRIPTS) if exe_dir else None
+        if sys_scripts is None or not sys_scripts.is_dir():
+            return {"ok": False, "reason": "could not locate FL Studio's built-in Piano roll scripts folder; refusing to guess menu offset"}
+        folders = [user_folder, sys_scripts, user_data_dir() / "Downloads" / "Piano roll scripts"]
         names = piano_roll_scripts(*folders)
         if sum(name.casefold() == script.casefold() for name in names) > 1:
             return {"ok": False, "ambiguous": True, "reason": f"Multiple menu entries named {script}"}
@@ -476,7 +562,7 @@ def run_piano_roll_script(script: str, user_folder, wait: float = 1.5) -> dict:
 
         captions = sorted(
             (_rect(user32, hwnd)[1], hwnd) for hwnd, cls, _, _ in _windows(user32, form)
-            if cls == CAPTION_CLASS and user32.GetParent(hwnd) == form
+            if cls == CAPTION_CLASS and int(user32.GetParent(hwnd) or 0) == int(form)
         )
         if not captions:
             return {"ok": False, "reason": "the piano roll's caption bar was not found"}
@@ -484,7 +570,7 @@ def run_piano_roll_script(script: str, user_folder, wait: float = 1.5) -> dict:
         left, top, _, bottom = _rect(user32, caption)
         scale = (bottom - top) / CAPTION_HEIGHT or 1.0
         x, y = round(TOOLS_ICON[0] * scale), round(TOOLS_ICON[1] * scale)
-        lparam = (y << 16) | x
+        lparam = ((y & 0xFFFF) << 16) | (x & 0xFFFF)
 
         for menu in _popup_menus(user32, pids):  # a menu left open would take the keys
             _post_keys(user32, menu, [VK_ESCAPE])

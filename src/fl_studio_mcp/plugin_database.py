@@ -34,14 +34,25 @@ def _display_name(stem: str) -> str:
     return re.sub(r"(?:[ _]x64|\s*\(x64\))$", "", stem, flags=re.IGNORECASE).strip()
 
 
+def _factory_plugin_db_dirs() -> list[Path]:
+    install = paths.fl_install_dir()
+    if install is None:
+        return []
+    candidates = [
+        install / "Data" / "System" / "Plugin databases" / "Plugin database (full)",
+        install / "Data" / "System" / "Plugin databases" / "Plugin database (simple)",
+        install / "Data" / "System" / "Plugin databases" / "Plugin database (alphabetical)",
+        install / "Data" / "Patches" / "Plugin database",
+    ]
+    return [c.resolve() for c in candidates if c.is_dir()]
+
+
 def list_plugins(root: Path | None = None) -> list[PluginEntry]:
     """Every plugin in the database, one entry per (kind, name)."""
-    roots = [root] if root is not None else [paths.plugin_database_dir()]
+    roots = [Path(root).resolve()] if root is not None else [paths.plugin_database_dir().resolve()]
     if root is None:
-        install = paths.fl_install_dir()
-        if install is not None:
-            factory_db = install / "Data" / "Patches" / "Plugin database"
-            if factory_db.is_dir() and factory_db not in roots:
+        for factory_db in _factory_plugin_db_dirs():
+            if factory_db not in roots:
                 roots.append(factory_db)
     entries: dict[tuple[str, str], PluginEntry] = {}
     for db_root in roots:
@@ -53,7 +64,7 @@ def list_plugins(root: Path | None = None) -> list[PluginEntry]:
                     continue
                 for fst in sorted(base.rglob("*.fst")):
                     rel = fst.relative_to(base).parts
-                    entry = PluginEntry(_display_name(fst.stem), kind, rel[0] if len(rel) > 1 else "", fst)
+                    entry = PluginEntry(_display_name(fst.stem), kind, rel[0] if len(rel) > 1 else "", fst.resolve())
                     entries.setdefault((kind, entry.name.lower()), entry)
     return sorted(entries.values(), key=lambda e: (e.kind, e.name.lower()))
 
@@ -74,13 +85,20 @@ def search(query: str = "", kind: str | None = None, root: Path | None = None,
 
 def resolve(name: str, kind: str = "effect", root: Path | None = None) -> PluginEntry:
     """The one plugin `name` refers to: an exact name, else a unique partial match."""
-    if name.lower().endswith(".fst"):
-        path = Path(name).expanduser().resolve()
-        if not path.is_file():
-            raise ValueError(f"preset not found: {path}")
-        return PluginEntry(_display_name(path.stem), kind, "", path)
-    candidates = search(name, kind, root, names_only=True)
-    exact = [e for e in candidates if e.name.lower() == name.strip().lower()]
+    cleaned = name.strip()
+    if cleaned.lower().endswith(".fst"):
+        raw_path = Path(cleaned).expanduser()
+        candidates_fst = [raw_path.resolve()]
+        if not raw_path.is_absolute():
+            search_roots = [Path(root).resolve()] if root is not None else [paths.plugin_database_dir().resolve(), *_factory_plugin_db_dirs()]
+            for r in search_roots:
+                candidates_fst.append((r / raw_path).resolve())
+        found = next((p for p in candidates_fst if p.is_file()), None)
+        if found is None:
+            raise ValueError(f"preset not found: {raw_path.resolve()}")
+        return PluginEntry(_display_name(found.stem), kind, "", found)
+    candidates = search(cleaned, kind, root, names_only=True)
+    exact = [e for e in candidates if e.name.lower() == cleaned.lower()]
     if exact:
         return exact[0]
     if len(candidates) == 1:
@@ -150,7 +168,7 @@ def list_presets(
                         kind=entry_kind,
                         source=source,
                         category=category,
-                        path=fst,
+                        path=fst.resolve(),
                     )
                     key = (entry_kind, plug_name.casefold(), f"{category}/{fst.stem}".casefold())
                     entries.setdefault(key, entry)
@@ -169,7 +187,7 @@ def list_presets(
                     kind="mixer",
                     source=source,
                     category=category,
-                    path=fst,
+                    path=fst.resolve(),
                 )
                 key = ("mixer", "", f"{category}/{fst.stem}".casefold())
                 entries.setdefault(key, entry)
@@ -204,14 +222,21 @@ def resolve_preset(
     mixer_roots: list[tuple[str, Path]] | None = None,
 ) -> PresetEntry:
     """Resolve one `.fst` preset by file path, exact name, or unique partial match."""
-    if preset.lower().endswith(".fst"):
-        path = Path(preset).expanduser().resolve()
-        if not path.is_file():
-            raise ValueError(f"preset not found: {path}")
-        return PresetEntry(path.stem, plugin or "", kind, "file", "", path)
-    candidates = search_presets(preset, plugin=plugin, kind=kind,
+    cleaned = preset.strip()
+    if cleaned.lower().endswith(".fst"):
+        raw_path = Path(cleaned).expanduser()
+        candidates_fst = [raw_path.resolve()]
+        if not raw_path.is_absolute():
+            roots = (paths.mixer_preset_dirs() if kind == "mixer" else paths.plugin_preset_dirs())
+            for _src, r in (mixer_roots if kind == "mixer" and mixer_roots is not None else preset_roots or roots):
+                candidates_fst.append((r / raw_path).resolve())
+        found = next((p for p in candidates_fst if p.is_file()), None)
+        if found is None:
+            raise ValueError(f"preset not found: {raw_path.resolve()}")
+        return PresetEntry(found.stem, plugin or "", kind, "file", "", found)
+    candidates = search_presets(cleaned, plugin=plugin, kind=kind,
                                 preset_roots=preset_roots, mixer_roots=mixer_roots)
-    target = preset.strip().casefold()
+    target = cleaned.casefold()
     exact = [e for e in candidates if e.name.casefold() == target]
     if len(exact) == 1:
         return exact[0]

@@ -89,6 +89,8 @@ def _read_stereo_audio(path: Path) -> tuple[Any, int]:
 
     if data.size == 0 or sr < 4000:
         raise ValueError("Expected non-empty audio at >= 4 kHz")
+    if not np.isfinite(data).all():
+        raise ValueError("Audio contains non-finite (NaN/Inf) samples")
     if data.shape[1] == 1:
         data = np.repeat(data, 2, axis=1)
     elif data.shape[1] > 2:
@@ -115,15 +117,22 @@ def _separate_dsp(audio_path: Path, out_dir: Path) -> dict[str, Any]:
 
     audio, sr = _read_stereo_audio(audio_path)
     n_samples = audio.shape[0]
-    nperseg = min(2048, max(256, 1 << (min(n_samples, 2048) - 1).bit_length()))
-    noverlap = nperseg // 2
+    # Zero-pad very short clips so STFT (nperseg=2048) and 8th-order sosfiltfilt (padlen=27) never fail.
+    min_len = 2048
+    if n_samples < min_len:
+        work = np.pad(audio, ((0, min_len - n_samples), (0, 0)), mode="constant")
+    else:
+        work = audio
+    n_work = work.shape[0]
+    nperseg = 2048
+    noverlap = 1024
 
     # 1. Harmonic-Percussive Separation (STFT median filtering per channel).
-    harm = np.zeros_like(audio)
-    perc = np.zeros_like(audio)
+    harm = np.zeros_like(work)
+    perc = np.zeros_like(work)
     kernel = 17
     for ch in range(2):
-        _f, _t, Z = signal.stft(audio[:, ch], fs=sr, nperseg=nperseg, noverlap=noverlap)
+        _f, _t, Z = signal.stft(work[:, ch], fs=sr, nperseg=nperseg, noverlap=noverlap)
         mag = np.abs(Z)
         # Median across time enhances harmonic lines; median across frequency enhances percussive transients.
         h_mag = ndimage.median_filter(mag, size=(1, min(kernel, max(1, mag.shape[1]))))
@@ -133,16 +142,16 @@ def _separate_dsp(audio_path: Path, out_dir: Path) -> dict[str, Any]:
         p_mask = (p_mag * p_mag) / denom
         _, h_rec = signal.istft(Z * h_mask, fs=sr, nperseg=nperseg, noverlap=noverlap)
         _, p_rec = signal.istft(Z * p_mask, fs=sr, nperseg=nperseg, noverlap=noverlap)
-        harm[:, ch] = h_rec[:n_samples]
-        perc[:, ch] = p_rec[:n_samples]
+        harm[:, ch] = h_rec[:n_work]
+        perc[:, ch] = p_rec[:n_work]
 
     # 2. Sub/Bass split on harmonic layer (< 220 Hz) via zero-phase Butterworth crossover.
     nyq = sr * 0.5
     bass_cut = min(220.0, nyq * 0.45)
     sos_lp = signal.butter(4, bass_cut, btype="lowpass", fs=sr, output="sos")
     sos_hp = signal.butter(4, bass_cut, btype="highpass", fs=sr, output="sos")
-    bass = signal.sosfiltfilt(sos_lp, harm, axis=0).astype(np.float32)
-    upper_harm = signal.sosfiltfilt(sos_hp, harm, axis=0).astype(np.float32)
+    bass = signal.sosfiltfilt(sos_lp, harm, axis=0)[:n_samples].astype(np.float32)
+    upper_harm = signal.sosfiltfilt(sos_hp, harm, axis=0)[:n_samples].astype(np.float32)
 
     # 3. Center-panned vocal band isolation (240 Hz - 6000 Hz Mid component).
     mid = 0.5 * (upper_harm[:, 0] + upper_harm[:, 1])
@@ -150,13 +159,14 @@ def _separate_dsp(audio_path: Path, out_dir: Path) -> dict[str, Any]:
     vox_hi = min(6000.0, nyq * 0.85)
     vox_lo = min(240.0, vox_hi * 0.5)
     sos_vox = signal.butter(4, [vox_lo, vox_hi], btype="bandpass", fs=sr, output="sos")
-    vox_mid = signal.sosfiltfilt(sos_vox, mid).astype(np.float32)
+    vox_pad = min(27, max(0, len(mid) - 1))
+    vox_mid = signal.sosfiltfilt(sos_vox, mid, padlen=vox_pad).astype(np.float32) if len(mid) > 3 else mid.astype(np.float32)
     vocals = np.stack([vox_mid, vox_mid], axis=1)
 
     # Residual harmonic + stereo side energy becomes `other`.
     other_mid = mid - vox_mid
     other = np.stack([other_mid + side, other_mid - side], axis=1).astype(np.float32)
-    drums = perc.astype(np.float32)
+    drums = perc[:n_samples].astype(np.float32)
 
     out_dir.mkdir(parents=True, exist_ok=True)
     stems_info: dict[str, dict[str, Any]] = {}
@@ -192,19 +202,40 @@ def _separate_demucs(audio_path: Path, out_dir: Path, *, model: str = "htdemucs"
     out_dir.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory(dir=str(out_dir), prefix=".flmcp-demucs-") as tmp:
+        demucs_input = audio_path
+        # Transcode FL Studio Ogg-in-WAV containers into plain PCM WAV so torchaudio/ffmpeg can read them.
+        try:
+            from .sample_library import _extract_embedded_ogg
+            if _extract_embedded_ogg(audio_path) is not None:
+                pcm_arr, pcm_sr = _read_stereo_audio(audio_path)
+                demucs_input = Path(tmp) / f"{audio_path.stem}.wav"
+                sf.write(str(demucs_input), pcm_arr, pcm_sr, subtype="PCM_24")
+        except Exception:
+            pass
+
         cmd = [
             sys.executable, "-m", "demucs.separate",
             "-n", model,
             "-d", chosen_device,
             "-o", tmp,
-            str(audio_path),
+            str(demucs_input),
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=600, check=False)
+        try:
+            res = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=600,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError("Demucs stem separation timed out after 600 s") from exc
         if res.returncode != 0:
             raise RuntimeError(f"Demucs failed (exit {res.returncode}): {(res.stderr or res.stdout).strip()[:300]}")
-        track_dir = Path(tmp) / model / audio_path.stem
+        track_dir = Path(tmp) / model / demucs_input.stem
         if not track_dir.is_dir():
-            # Fallback: find folder containing vocals.wav inside tmp.
             matches = list(Path(tmp).rglob("vocals.wav"))
             if not matches:
                 raise RuntimeError("Demucs exited 0 but produced no stem WAV files")
@@ -222,6 +253,8 @@ def _separate_demucs(audio_path: Path, out_dir: Path, *, model: str = "htdemucs"
             arr, sr = sf.read(str(dest), dtype="float32", always_2d=True)
             duration = arr.shape[0] / sr if sr > 0 else 0.0
             stems_info[name] = {"path": str(dest.resolve()), **_stem_stats(arr)}
+        if not stems_info:
+            raise RuntimeError("Demucs exited 0 but no expected stem WAVs (vocals/drums/bass/other) were found")
 
     return {
         "ok": True,
@@ -270,15 +303,17 @@ def separate_stems(
 
 def _extract_stem_harmony_and_tempo(stem_wav: Path, *, fallback_bpm: float = 128.0) -> tuple[float, list[dict[str, Any]]]:
     """Estimate BPM and pitch notes from an isolated stem (`librosa` when installed, else pure numpy/scipy)."""
+    detected_bpm = fallback_bpm
     if importlib.util.find_spec("librosa") is not None:
         try:
             from .audio_analysis import analyze_audio
 
             analysis = analyze_audio(str(stem_wav), extract_melody=True, polyphonic=False)
-            bpm = float(analysis.tempo_bpm) if analysis.tempo_bpm and 55 <= analysis.tempo_bpm <= 210 else fallback_bpm
-            notes = [n.as_piano_roll_note(bpm=bpm) for n in (analysis.notes or [])]
+            if analysis.tempo_bpm and 55 <= analysis.tempo_bpm <= 210:
+                detected_bpm = float(analysis.tempo_bpm)
+            notes = [n.as_piano_roll_note(bpm=detected_bpm) for n in (analysis.notes or [])]
             if notes:
-                return round(bpm, 1), notes
+                return round(detected_bpm, 1), notes
         except Exception:
             pass
 
@@ -290,7 +325,7 @@ def _extract_stem_harmony_and_tempo(stem_wav: Path, *, fallback_bpm: float = 128
     step_ds = max(1, sr // 8000)
     ds = mono[::step_ds]
     ds_sr = max(1, sr // step_ds)
-    bpm = fallback_bpm
+    bpm = detected_bpm
     sec_per_beat = 60.0 / bpm
     beat_samples = max(256, int(ds_sr * sec_per_beat))
     notes: list[dict[str, Any]] = []
@@ -326,8 +361,10 @@ def remix_audio_to_flp(
     """One-shot remix pipeline: Audio -> 4 WAV stems -> Harmony/Key analysis -> Companion 808/Drums -> Ready FLP."""
     if style not in _REMIX_DRUM_GRIDS:
         raise ValueError(f"Unknown remix style {style!r}. Choose from {', '.join(_REMIX_DRUM_GRIDS)}")
-    if not 2 <= bars <= 64:
+    if isinstance(bars, bool) or not 2 <= bars <= 64:
         raise ValueError("bars must be between 2 and 64")
+    if target_bpm is not None and (not math.isfinite(target_bpm) or not 10.0 <= target_bpm <= 999.0):
+        raise ValueError("target_bpm must be finite and between 10 and 999 BPM")
 
     src = Path(audio_path).expanduser().resolve()
     if not src.is_file():
@@ -335,6 +372,9 @@ def remix_audio_to_flp(
     out_flp = Path(output_flp).expanduser().resolve()
     if out_flp.suffix.lower() != ".flp":
         raise ValueError("output_flp must end with .flp")
+    # Fail fast BEFORE running expensive stem separation if output already exists!
+    if out_flp.exists() and not overwrite and not dry_run:
+        raise ValueError(f"output_flp already exists: {out_flp} (pass overwrite=True to replace)")
 
     final_stems_dir = (
         Path(stems_dir).expanduser().resolve()
@@ -348,8 +388,11 @@ def remix_audio_to_flp(
             return sep
 
         stems = sep["stems"]
-        # Extract harmony from the cleanest melodic stem (`other` preferred, fallback `vocals` or `bass`).
-        harmonic_path = Path(stems.get("other", stems.get("vocals", stems["bass"]))["path"])
+        # Extract harmony from the cleanest available melodic stem (lazy lookup!).
+        harmonic_entry = next((stems[k] for k in ("other", "vocals", "bass", "drums") if k in stems), None)
+        if harmonic_entry is None:
+            return {"ok": False, "error": "Stem separation produced no usable stem WAV files"}
+        harmonic_path = Path(harmonic_entry["path"])
         default_bpm = 174.0 if style == "dnb" else (140.0 if style == "trap" else (124.0 if style == "house" else 92.0))
         detected_bpm, extracted_notes = _extract_stem_harmony_and_tempo(harmonic_path, fallback_bpm=default_bpm)
         project_bpm = float(target_bpm) if target_bpm is not None else detected_bpm
@@ -389,51 +432,69 @@ def remix_audio_to_flp(
             )
             bass_notes = comp["notes"]
 
-        # Map channels: 0..3 = 4 Audio Clip stems (using final_stems_dir paths!), 4 = Remix 808, 5 = Remix Drums.
+        # Map channels: 0..k-1 = Audio Clip stems placed onto Playlist lanes 1..k, followed by Remix 808 / Remix Drums.
         stem_colors = {"vocals": "cyan", "drums": "orange", "bass": "purple", "other": "blue"}
         channels: list[dict[str, Any]] = []
         mixer_tracks: dict[str, str] = {"0": "Master"}
-        for idx, sname in enumerate(STEM_NAMES):
+        track_names: dict[str, str] = {}
+        stem_placements: list[dict[str, Any]] = []
+        stem_dur_sec = float(sep.get("duration_sec") or 0.0)
+        stem_bars = max(0.25, min(float(bars), stem_dur_sec * (project_bpm / 60.0) / 4.0)) if stem_dur_sec > 0 else float(bars)
+
+        available_stems = [s for s in STEM_NAMES if s in stems]
+        for idx, sname in enumerate(available_stems):
             stem_file = str((final_stems_dir / f"{sname}.wav").resolve())
+            lane = idx + 1
             channels.append({
                 "name": f"Stem - {sname.title()}",
                 "kind": "audio_clip",
                 "sample_path": stem_file,
-                "mixer_track": idx + 1,
+                "mixer_track": lane,
                 "color": stem_colors[sname],
             })
-            mixer_tracks[str(idx + 1)] = f"Stem {sname.title()}"
+            mixer_tracks[str(lane)] = f"Stem {sname.title()}"
+            track_names[str(lane)] = f"Stem {sname.title()}"
+            stem_placements.append({
+                "channel": idx,
+                "track": lane,
+                "start_bar": 1.0,
+                "length_bars": round(stem_bars, 4),
+            })
 
+        next_lane = len(available_stems) + 1
         patterns: list[dict[str, Any]] = []
-        active_pats: list[int] = []
+        active_pat_entries: list[dict[str, Any]] = []
         if include_bass:
             bass_ch = len(channels)
-            channels.append({"name": "Remix 808", "kind": "generator", "plugin": "3x Osc", "mixer_track": 5, "color": "red"})
-            mixer_tracks["5"] = "Remix 808"
+            channels.append({"name": "Remix 808", "kind": "generator", "plugin": "3x Osc", "mixer_track": next_lane, "color": "red"})
+            mixer_tracks[str(next_lane)] = "Remix 808"
+            track_names[str(next_lane)] = "Remix 808"
             patterns.append({
                 "index": 1,
                 "name": "Remix 808",
                 "notes": [{**n, "channel": bass_ch} for n in bass_notes],
             })
-            active_pats.append(1)
+            active_pat_entries.append({"pattern": 1, "track": next_lane})
+            next_lane += 1
 
         if include_drums:
             drum_ch = len(channels)
-            channels.append({"name": "Remix Drums", "kind": "generator", "plugin": "FPC", "mixer_track": 6, "color": "yellow"})
-            mixer_tracks["6"] = "Remix Drums"
+            channels.append({"name": "Remix Drums", "kind": "generator", "plugin": "FPC", "mixer_track": next_lane, "color": "yellow"})
+            mixer_tracks[str(next_lane)] = "Remix Drums"
+            track_names[str(next_lane)] = "Remix Drums"
             pat_idx = len(patterns) + 1
             patterns.append({
                 "index": pat_idx,
                 "name": f"{style.upper()} Drums",
                 "notes": [{**n, "channel": drum_ch} for n in drum_notes],
             })
-            active_pats.append(pat_idx)
+            active_pat_entries.append({"pattern": pat_idx, "track": next_lane})
 
-        intro_bars = max(2, bars // 4)
-        drop_bars = max(2, bars - intro_bars)
+        intro_bars = max(1, bars // 4) if bars < 4 else max(2, bars // 4)
+        drop_bars = max(1, bars - intro_bars)
         sections = [
-            {"name": "Intro", "bars": intro_bars, "patterns": active_pats[:1]},
-            {"name": "Drop", "bars": drop_bars, "patterns": active_pats},
+            {"name": "Intro", "bars": intro_bars, "patterns": active_pat_entries[:1]},
+            {"name": "Drop", "bars": drop_bars, "patterns": active_pat_entries},
         ]
 
         built = flp_builder.build_flp(
@@ -443,8 +504,9 @@ def remix_audio_to_flp(
             genre=style.upper(),
             channels=channels,
             patterns=patterns,
+            placements=stem_placements,
             sections=sections,
-            track_names={"1": "Remix 808", "2": "Remix Drums"},
+            track_names=track_names,
             mixer_tracks=mixer_tracks,
             overwrite=overwrite,
             dry_run=dry_run,

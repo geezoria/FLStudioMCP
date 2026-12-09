@@ -75,7 +75,7 @@ Groups or presets can be selected with `FLMCP_TOOLSETS` (default `compact`, or `
 | `pattern_create` | name? | write | Allocate and select the next empty FL Studio pattern slot, optionally naming it. |
 | `pattern_rename` | index, name | write | Rename an existing FL Studio pattern by its 1-based index. |
 | `pattern_set_color` | index, color | write | Set the display color of an FL Studio pattern by its 1-based index. |
-| `pattern_clone` | index, new_name?, dest_index? | write | Copy a 1-based FL Studio pattern's notes and step grid into another pattern and select the copy. |
+| `pattern_clone` | index, new_name?, dest_index? | write ⚠ | Copy a 1-based FL Studio pattern's notes and step grid into another pattern and select the copy. |
 | `pattern_delete` | index | write ⚠ | Clear a 1-based pattern's custom name (FL's scripting API cannot remove pattern slots). |
 | `pattern_set_length` | index, bars?, beats?, steps? | write | Set a 1-based pattern's loop length in bars, beats, or 16th-note steps (FL Studio 2026+). |
 | `pattern_clear` | index | write ⚠ | Remove all notes and step-sequencer hits from a 1-based pattern while keeping the pattern slot (FL Studio 2026+). |
@@ -157,7 +157,7 @@ Groups or presets can be selected with `FLMCP_TOOLSETS` (default `compact`, or `
 | `mixer_apply_intent` | track, intent, amount?, slot?, freq_hz?, auto_load?, measure_seconds?, start_bar?, end_bar?, dry_run? | write ⚠ | Preview or apply one calibrated musical treatment to a Mixer insert or Master. |
 | `mixer_list_chains` |  | read | List built-in FL Studio stock FX chain recipes (names, purposes, plugins, slot mix, and real-unit targets). |
 | `mixer_apply_chain` | track, chain, dry_run? | write ⚠ | Preview or apply a curated multi-plugin FL Studio stock FX chain onto a Mixer track with verified settings. |
-| `mixer_listen` | seconds?, start_bar?, end_bar?, target_lufs?, reference_path?, output_path?, backend?, device? | read | Audition the live FL Studio mix without closing FL Studio and return full BS.1770 loudness, true peak, tonal balance, and stereo metrics. |
+| `mixer_listen` | seconds?, start_bar?, end_bar?, target_lufs?, reference_path?, output_path?, backend?, device? | write ⚠ | Audition the live FL Studio mix without closing FL Studio and return full BS.1770 loudness, true peak, tonal balance, and stereo metrics. |
 | `mixer_compare_masking` | track_a, track_b, seconds?, start_bar?, end_bar?, backend?, device? | read | Solo two Mixer tracks one after another, capture their live audio, and detect real per-band spectral masking clashes (20 Hz–16 kHz). |
 | `mixer_setup_sidechain` | source_track, target_track, style?, amount?, slot?, auto_load?, measure_seconds?, start_bar?, end_bar?, dry_run? | write ⚠ | Route a silent (0%) sidechain send from `source_track` to `target_track` and configure sidechain compression with a scoped rollback checkpoint. |
 | `mixer_setup_send` | source_tracks, return_track?, effect?, preset?, send_level?, name?, color?, dry_run? | write ⚠ | Create and wire a parallel FX send/return bus (e.g. shared 100%-wet reverb or synced delay) for one or more Mixer inserts in a single step. |
@@ -221,11 +221,11 @@ Groups or presets can be selected with `FLMCP_TOOLSETS` (default `compact`, or `
 
 | Tool | Parameters | Kind | Description |
 | --- | --- | --- | --- |
-| `automation_record_tempo` | points | write | Record a live master tempo automation curve into FL Studio across the given `{time_bars, bpm}` points. |
-| `automation_record_channel_volume` | channel, points | write | Record live pre-mixer volume automation (0.0..1.0) on a 0-based Channel Rack instrument. |
-| `automation_record_channel_pan` | channel, points | write | Record live stereo pan automation (-1.0 left to +1.0 right) on a 0-based Channel Rack instrument. |
-| `automation_record_mixer_volume` | track, points | write | Record live post-FX fader automation (0.0..1.0, where 0.8 = 0 dB) on a Mixer track. |
-| `automation_record_plugin_param` | channel, param, points, slot?, location? | write | Record live normalized automation (0.0..1.0) on any Channel Rack or Mixer FX plugin parameter. |
+| `automation_record_tempo` | points | write ⚠ | Record a live master tempo automation curve into FL Studio across the given `{time_bars, bpm}` points. |
+| `automation_record_channel_volume` | channel, points | write ⚠ | Record live pre-mixer volume automation (0.0..1.0) on a 0-based Channel Rack instrument. |
+| `automation_record_channel_pan` | channel, points | write ⚠ | Record live stereo pan automation (-1.0 left to +1.0 right) on a 0-based Channel Rack instrument. |
+| `automation_record_mixer_volume` | track, points | write ⚠ | Record live post-FX fader automation (0.0..1.0, where 0.8 = 0 dB) on a Mixer track. |
+| `automation_record_plugin_param` | channel, param, points, slot?, location? | write ⚠ | Record live normalized automation (0.0..1.0) on any Channel Rack or Mixer FX plugin parameter. |
 
 ## `project` — Project metadata, offline FLP inspection/patching, saving, undo and rendering (15)
 
@@ -318,7 +318,7 @@ Groups or presets can be selected with `FLMCP_TOOLSETS` (default `compact`, or `
 | `audio_loudness_report` | path, target_lufs? | read | Measure ITU-R BS.1770 gated LUFS, LRA, true peak (dBTP), crest factor, 6-band tonal balance, and stereo correlation of an audio file. |
 | `audio_compare_reference` | mix_path, reference_path | read | Compare a rendered mix against a reference track across level-matched 6-band tonal balance, loudness, dynamics, and stereo width. |
 | `audio_list_loopback_devices` |  | read | List available live output loopback and audio input devices for `audio_capture_live` and `mixer_listen`. |
-| `audio_capture_live` | seconds?, output_path?, backend?, device?, analyze?, target_lufs?, reference_path? | write | Capture live desktop or FL Studio audio output to a WAV file without closing FL Studio, with optional BS.1770 loudness and reference analysis. |
+| `audio_capture_live` | seconds?, output_path?, backend?, device?, analyze?, target_lufs?, reference_path? | write ⚠ | Capture live desktop or FL Studio audio output to a WAV file without closing FL Studio, with optional BS.1770 loudness and reference analysis. |
 | `audio_analyze` | path, extract_melody?, polyphonic? | read | Analyze an audio file offline to detect BPM, musical key, beat/onset timings, loudness, and optional MIDI melody notes. |
 | `audio_slice` | path, output_dir?, max_slices? | write ⚠ | Chop an audio file at detected transient onsets and write up to `max_slices` individual WAV samples to disk. |
 | `audio_melody_to_piano_roll` | path, bpm?, snap_to_detected_key?, transpose_semitones?, min_confidence?, polyphonic?, clear_first?, channel?, pattern? | write ⚠ | Transcribe melody or chords from an existing audio file directly into a channel's FL Studio Piano Roll. |

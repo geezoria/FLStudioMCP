@@ -243,6 +243,19 @@ def score_measurement(measured: dict[str, Any], target: TargetSpec) -> dict[str,
     }
 
 
+def _clamp_directional(cur: float, step: float, lo: float, hi: float) -> float | None:
+    """Apply `step` within `[lo, hi]` without ever reversing the intended direction when `cur` starts out-of-bounds."""
+    if not (math.isfinite(cur) and math.isfinite(step)) or step == 0.0:
+        return None
+    if step < 0.0:
+        if cur <= lo:
+            return None
+        return max(lo, cur + step)
+    if cur >= hi:
+        return None
+    return min(hi, cur + step)
+
+
 def plan_master_iteration(
     measured: dict[str, Any],
     target: TargetSpec,
@@ -277,7 +290,10 @@ def plan_master_iteration(
             raw_step = -avg_delta * damping
             step_db = max(-max_eq_step_db, min(max_eq_step_db, raw_step))
             cur_gain = float((eq_by_band.get(band_idx) or {}).get("gain_db", 0.0) or 0.0)
-            new_gain = round(max(-6.0, min(6.0, cur_gain + step_db)), 2)
+            clamped = _clamp_directional(cur_gain, step_db, -6.0, 6.0)
+            if clamped is None:
+                continue
+            new_gain = round(clamped, 2)
             if abs(new_gain - cur_gain) < 0.25:
                 continue
             actions.append({
@@ -295,7 +311,7 @@ def plan_master_iteration(
     # 2. Loudness + True-Peak safety -> Master fader / headroom trim (bounded to safe range).
     lufs_delta = scored["lufs_delta_db"]
     tp_excess = scored["true_peak_excess_db"]
-    if adjust_gain:
+    if adjust_gain and math.isfinite(current_volume_db):
         gain_step = 0.0
         reason = ""
         if tp_excess > 0.15:
@@ -317,51 +333,60 @@ def plan_master_iteration(
                 reason = f"Integrated loudness {lufs_delta:+.1f} LU vs {target.integrated_lufs:+.1f} LUFS target"
 
         if abs(gain_step) >= 0.25:
-            new_vol = round(max(-18.0, min(3.0, current_volume_db + gain_step)), 2)
-            if abs(new_vol - current_volume_db) >= 0.2:
-                actions.append({
-                    "kind": "master_volume_db",
-                    "track": 0,
-                    "before_db": round(current_volume_db, 2),
-                    "after_db": new_vol,
-                    "delta_db": round(new_vol - current_volume_db, 2),
-                    "reason": reason,
-                })
+            clamped_vol = _clamp_directional(current_volume_db, gain_step, -18.0, 3.0)
+            if clamped_vol is not None:
+                new_vol = round(clamped_vol, 2)
+                if abs(new_vol - current_volume_db) >= 0.2:
+                    actions.append({
+                        "kind": "master_volume_db",
+                        "track": 0,
+                        "before_db": round(current_volume_db, 2),
+                        "after_db": new_vol,
+                        "delta_db": round(new_vol - current_volume_db, 2),
+                        "reason": reason,
+                    })
 
-    # 3. Stereo image / low-end mono safety -> Master stereo separation (-1.0 merged .. +1.0 separated).
+    # 3. Stereo image / low-end mono safety -> FL Mixer stereo separation (-1.0 widest .. +1.0 merged mono).
     width_delta = scored["width_delta"]
     low_corr = scored["low_end_correlation"]
-    if adjust_stereo:
+    if adjust_stereo and math.isfinite(current_stereo_sep):
         sep_step = 0.0
         sep_reason = ""
         if low_corr is not None and low_corr < target.low_end_min_correlation - 0.15:
-            sep_step = -0.15
+            # Positive moves toward +1.0 (merged/mono) to fix poor low-end mono correlation.
+            sep_step = +0.15
             sep_reason = f"Low-end mono correlation {low_corr:.2f} below {target.low_end_min_correlation:.2f}"
         elif width_delta is not None and abs(width_delta) >= 0.10:
-            sep_step = max(-0.20, min(0.20, -width_delta * 0.6))
+            # width_delta > 0 (too wide) -> positive (more merged); width_delta < 0 (too narrow) -> negative (wider).
+            sep_step = max(-0.20, min(0.20, width_delta * 0.6))
             sep_reason = f"Stereo width {width_delta:+.2f} vs target {target.width_side_mid:.2f}"
         if abs(sep_step) >= 0.04:
-            new_sep = round(max(-0.5, min(0.5, current_stereo_sep + sep_step)), 3)
-            if abs(new_sep - current_stereo_sep) >= 0.03:
-                actions.append({
-                    "kind": "stereo_separation",
-                    "track": 0,
-                    "before": round(current_stereo_sep, 3),
-                    "after": new_sep,
-                    "delta": round(new_sep - current_stereo_sep, 3),
-                    "reason": sep_reason,
-                })
+            clamped_sep = _clamp_directional(current_stereo_sep, sep_step, -0.5, 0.5)
+            if clamped_sep is not None:
+                new_sep = round(clamped_sep, 3)
+                if abs(new_sep - current_stereo_sep) >= 0.03:
+                    actions.append({
+                        "kind": "stereo_separation",
+                        "track": 0,
+                        "before": round(current_stereo_sep, 3),
+                        "after": new_sep,
+                        "delta": round(new_sep - current_stereo_sep, 3),
+                        "reason": sep_reason,
+                    })
 
+    has_signal = lufs_delta is not None and bool(band_deltas)
     converged = (
-        not actions
+        has_signal
+        and not actions
         and tp_excess <= 0.15
-        and (lufs_delta is None or abs(lufs_delta) < lufs_tolerance_db)
+        and abs(lufs_delta) < lufs_tolerance_db
         and all(abs(v) < eq_tolerance_db * 1.3 for v in band_deltas.values())
     )
     return {
         "scored": scored,
         "actions": actions,
         "converged": converged,
+        "has_signal": has_signal,
     }
 
 
@@ -407,7 +432,12 @@ def plan_unmask_actions(
         used_eq_slots.add(eq_slot)
         cut_mag = round(min(max_cut_db, 1.5 + overlap * 3.0), 2)
         cur_gain = float((eq_by_band.get(eq_slot) or {}).get("gain_db", 0.0) or 0.0)
-        new_gain = round(max(-12.0, cur_gain - cut_mag), 2)
+        clamped_cut = _clamp_directional(cur_gain, -cut_mag, -12.0, 12.0)
+        if clamped_cut is None:
+            continue
+        new_gain = round(clamped_cut, 2)
+        if abs(new_gain - cur_gain) < 0.2:
+            continue
         eq_cuts.append({
             "track": secondary_track,
             "band": eq_slot,

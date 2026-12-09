@@ -141,11 +141,12 @@ ROUTER_DEFS: tuple[RouterDef, ...] = (
             "analysis or raw loopback capture."
         ),
         behavior=(
-            "Requires a live FL Studio MIDI bridge (`fl_ping`); `listen` and `compare_masking` also "
-            "capture live system loopback audio. High-level macros (`auto_fix`, `gain_stage`, `bulk`, "
-            "`organize`, `apply_intent`, `apply_chain`, `setup_sidechain`, `setup_send`, `checkpoint_restore`) "
-            "default to `dry_run=true` and save scoped rollback checkpoints when applied; destructive "
-            "actions (`checkpoint_delete`, `bulk`, `organize`) alter mixer state or stored checkpoints."
+            "Requires a live FL Studio MIDI bridge (`fl_ping`); `listen`, `compare_masking`, "
+            "`auto_match_reference`, and `auto_unmask` also capture live audio. Preview-by-default "
+            "macros (`auto_fix`, `auto_match_reference`, `auto_unmask`, `gain_stage`, `organize`, "
+            "`apply_intent`, `apply_chain`, `setup_sidechain`, `setup_send`) default to `dry_run=true` "
+            "and save scoped rollback checkpoints when applied; `bulk` and `checkpoint_restore` "
+            "default to `dry_run=false` (pass `dry_run=true` to preview)."
         ),
         args_hint=(
             "JSON args for `action`; Mixer track `0` = Master, inserts start at `1`, FX slots are "
@@ -171,9 +172,10 @@ ROUTER_DEFS: tuple[RouterDef, ...] = (
         ),
         behavior=(
             "Preset and plugin-database searches (`search`, `search_presets`) run locally from disk; "
-            "live parameter, FPC pad, and editor actions require the FL Studio MIDI bridge (`fl_ping`). "
-            "Preset stepping (`next_preset`, `prev_preset`) overwrites unsaved patch tweaks and is "
-            "flagged destructive; parameter writes are logged in `fl_project` (`history`)."
+            "live parameter, FPC pad, mapping, and editor actions require the FL bridge (`fl_ping`). "
+            "`shape_sound` and `patch_morph` (`restore`/`mutate`/`morph`) default to `dry_run=true` "
+            "and `shape_sound` saves an automatic backup snapshot before applying; preset stepping "
+            "(`next_preset`, `prev_preset`) overwrites unsaved patch tweaks."
         ),
         args_hint=(
             "JSON args for `action`; target a Channel generator (`index` 0-based, `slot=-1`) "
@@ -251,10 +253,10 @@ ROUTER_DEFS: tuple[RouterDef, ...] = (
             "step-sequencer bit edits, and `fl_audio` for DnB break flips or audio-to-MIDI workflows."
         ),
         behavior=(
-            "Pure theory queries (`list_*`, `scale_notes`, `chord_notes`) run offline with zero side "
-            "effects. Generator `emit_*` actions write into FL Studio's Piano Roll or Step Sequencer "
-            "(defaulting to `clear_first=true` where supported, which replaces existing notes/steps) "
-            "and require the bridge / `ComposeWithLLM` script."
+            "Pure theory queries (`list_*`, `scale_notes`, `chord_notes`) and offline note analysis "
+            "(`analyze_musical_context`) run with zero side effects. `compose_companion` and "
+            "`transfer_groove` default to `dry_run=true`; generator `emit_*` actions write into FL "
+            "Studio's Piano Roll or Step Sequencer (often `clear_first=true`) via the bridge / `ComposeWithLLM`."
         ),
         args_hint=(
             "JSON args for `action` (e.g. `root='C4'`, `scale='minor'`, `style`, `channel` 0-based, "
@@ -310,12 +312,11 @@ ROUTER_DEFS: tuple[RouterDef, ...] = (
             "`fl_piano_roll`, `fl_playlist`) for normal domain edits."
         ),
         behavior=(
-            "Offline `.flp` tools (`inspect_flp`, `audit_flp`, `diff_flp`, `flp_arrange`) and session "
-            "journal reads (`history`) run without FL Studio open (`flp_arrange` is strictly "
-            "copy-on-write to a new output path); `render` requires interactive FL closed. Live "
-            "project/UI/automation/batch actions require the FL Studio bridge. Destructive actions "
-            "(`save`, `save_as`, `undo`, `rollback`, `call_raw`, `batch`, `flp_arrange`) mutate "
-            "project or file state (`rollback` defaults to `dry_run=true`)."
+            "Offline `.flp` tools (`inspect_flp`, `audit_flp`, `diff_flp`, `flp_arrange`, `flp_build`) "
+            "and `history` run without FL open (`flp_arrange`/`flp_build` are copy-on-write and default "
+            "to `dry_run=true`); `render` requires interactive FL closed. Destructive actions (`save`, "
+            "`save_as`, `undo`, `redo`, `rollback`, `render`, `call_raw`, `batch`, `flp_arrange`, "
+            "`flp_build`) mutate project or file state (`rollback` defaults to `dry_run=true`)."
         ),
         args_hint=(
             "JSON args for `action` (e.g. `path`, `output_path`, `actions`, `steps`/`dry_run`, "
@@ -482,7 +483,7 @@ def _make_router(
             str,
             Field(
                 description=(
-                    f"Action for `{rdef.name}` (short alias or full tool name), or `'help'` for signatures."
+                    f"Action for `{rdef.name}` (pick from `enum`), or `'help'` to list parameter signatures."
                 ),
                 json_schema_extra={"enum": enum_values},
             ),

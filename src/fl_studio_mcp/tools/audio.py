@@ -162,7 +162,7 @@ def register(tools: ToolRegistrar) -> None:
         err = _check_loudness_deps()
         if err:
             return {"ok": False, "error": err}
-        if not os.path.exists(path):
+        if not os.path.isfile(path):
             return {"ok": False, "error": f"file not found: {path}"}
         from ..loudness import report
         return report(path, target_lufs)
@@ -189,7 +189,7 @@ def register(tools: ToolRegistrar) -> None:
         if err:
             return {"ok": False, "error": err}
         for label, target in (("mix_path", mix_path), ("reference_path", reference_path)):
-            if not os.path.exists(target):
+            if not os.path.isfile(target):
                 return {"ok": False, "error": f"{label} not found: {target}"}
         from ..loudness import compare
         return compare(mix_path, reference_path)
@@ -208,7 +208,7 @@ def register(tools: ToolRegistrar) -> None:
         from ..live_audio import list_capture_devices
         return list_capture_devices()
 
-    @tools.write("Capture Live Audio Output")
+    @tools.write("Capture Live Audio Output", destructive=True)
     def audio_capture_live(
         seconds: Annotated[
             float,
@@ -252,7 +252,7 @@ def register(tools: ToolRegistrar) -> None:
 
         if seconds < 0.5 or seconds > 60.0:
             raise ValueError("seconds must be between 0.5 and 60.0")
-        if reference_path is not None and not os.path.exists(reference_path):
+        if reference_path is not None and not os.path.isfile(reference_path):
             return {"ok": False, "error": f"reference_path not found: {reference_path}"}
         need_analysis = analyze or reference_path is not None
         dep_err = _check_loudness_deps() if need_analysis else None
@@ -306,7 +306,7 @@ def register(tools: ToolRegistrar) -> None:
         err = _check_audio_deps(polyphonic and extract_melody)
         if err:
             return {"ok": False, "error": err}
-        if not os.path.exists(path):
+        if not os.path.isfile(path):
             return {"ok": False, "error": f"file not found: {path}"}
         a = analyze_audio(path, extract_melody=extract_melody, polyphonic=polyphonic)
         return {"ok": True, **a.as_dict(),
@@ -324,7 +324,7 @@ def register(tools: ToolRegistrar) -> None:
         ],
         output_dir: Annotated[
             str | None,
-            Field(description="Optional destination directory for the exported slice WAVs (use a fresh directory to avoid overwriting earlier slices); omit to use a sibling directory."),
+            Field(description="Optional destination directory for the exported slice WAVs (use a fresh directory to avoid overwriting earlier slices); omit to write into `<tempdir>/fLMCP_slices`."),
         ] = None,
         max_slices: Annotated[
             int,
@@ -340,7 +340,7 @@ def register(tools: ToolRegistrar) -> None:
         err = ensure_audio_deps()
         if err:
             return {"ok": False, "error": err}
-        if not os.path.exists(path):
+        if not os.path.isfile(path):
             return {"ok": False, "error": f"file not found: {path}"}
         slices = slice_at_onsets(path, output_dir=output_dir,
                                  max_slices=max_slices)
@@ -396,9 +396,11 @@ def register(tools: ToolRegistrar) -> None:
         err = _check_audio_deps(polyphonic)
         if err:
             return {"ok": False, "error": err}
-        if not os.path.exists(path):
+        if not os.path.isfile(path):
             return {"ok": False, "error": f"file not found: {path}"}
 
+        if bpm is not None and (not (bpm == bpm) or bpm <= 0):
+            raise ValueError("bpm must be a positive finite number")
         a = analyze_audio(path, extract_melody=True, polyphonic=polyphonic)
         effective_bpm = float(bpm) if bpm else max(60.0, a.tempo_bpm or 120.0)
 
@@ -543,7 +545,11 @@ def register(tools: ToolRegistrar) -> None:
         err = _check_audio_deps(polyphonic and include_melody)
         if err:
             return {"ok": False, "error": err}
-        if not os.path.exists(audio_path):
+        if not (target_bpm == target_bpm) or target_bpm <= 0:
+            raise ValueError("target_bpm must be a positive finite number")
+        if dnb_bars < 1:
+            raise ValueError("dnb_bars must be >= 1")
+        if not os.path.isfile(audio_path):
             return {"ok": False, "error": f"file not found: {audio_path}"}
         a = analyze_audio(audio_path, extract_melody=include_melody, polyphonic=polyphonic)
 
@@ -558,7 +564,7 @@ def register(tools: ToolRegistrar) -> None:
 
         # 1) DnB drums at target_bpm (piano-roll time = bars anyway)
         drums = drum_channel if drum_channel is not None else channel
-        targets[drums] = _dnb_drum_notes(dnb_style, repeats=max(1, dnb_bars // 2))
+        targets[drums] = _dnb_drum_notes(dnb_style, repeats=max(1, (dnb_bars + 1) // 2))
 
         # 2) Sub bass following the detected root
         if include_bass:
@@ -572,6 +578,7 @@ def register(tools: ToolRegistrar) -> None:
                 targets.setdefault(bass, []).extend(_reese_bass(root_midi, length_bars=float(dnb_bars)))
 
         # 3) Melody on top, at target_bpm-converted timing
+        melody_added = 0
         if include_melody and a.notes:
             ns = drop_low_confidence(a.notes, min_conf=0.3)
             ns = snap_to_scale(ns, root=a.key_root, scale=a.key_scale) \
@@ -587,6 +594,7 @@ def register(tools: ToolRegistrar) -> None:
                         "duration": n["duration_bars"] * 4,
                         "velocity": n["velocity"],
                     })
+                    melody_added += 1
 
         destinations = []
         for dest, notes in targets.items():
@@ -608,7 +616,7 @@ def register(tools: ToolRegistrar) -> None:
             "components": {
                 "drums": True,
                 "bass": include_bass,
-                "melody": include_melody and bool(a.notes),
+                "melody": melody_added > 0,
             },
             "hint": f"Set FL project tempo to {target_bpm:g} BPM to audition at the requested speed.",
             "piano_roll_state": res.get("state"),
@@ -618,7 +626,7 @@ def register(tools: ToolRegistrar) -> None:
     def audio_index_samples(
         folders: Annotated[
             list[str] | None,
-            Field(description="Optional list of local sample pack directories to scan recursively. Omit to auto-discover FL Studio's factory Packs, user Audio/Packs, and Windows Browser search folders."),
+            Field(description="Optional list of local sample pack directories to scan recursively. Omit to auto-discover FL Studio's factory Packs, user Audio/Packs, and FL Studio Browser search folders (Windows registry / macOS reg.xml)."),
         ] = None,
         max_files: Annotated[
             int,

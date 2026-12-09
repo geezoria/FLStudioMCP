@@ -59,11 +59,24 @@ def test_resolve_profile_and_plan_master_iteration():
     assert eq_by_band[1]["delta_db"] < 0  # cut muddy mids
     assert eq_by_band[2]["delta_db"] > 0  # lift dark highs
 
-    # True peak overshoot must force a trim down, never a boost.
+    # True peak overshoot must force a trim down, never a boost (even if Master sits below -18 dB!).
     hot = _fake_loudness(lufs=-10.0, tp=+0.8)
     hot_plan = mix_converge.plan_master_iteration(hot, target, [], 0.0, 0.0)
     vol_acts = [a for a in hot_plan["actions"] if a["kind"] == "master_volume_db"]
     assert vol_acts and vol_acts[0]["delta_db"] < 0
+    low_master_hot = mix_converge.plan_master_iteration(hot, target, [], -24.0, 0.0)
+    assert not [a for a in low_master_hot["actions"] if a["kind"] == "master_volume_db"]
+
+    # Digital silence must NEVER falsely converge!
+    silent = {"integrated_lufs": None, "true_peak_dbtp": None, "width_side_mid": None, "low_end_correlation": None, "bands": {}}
+    silent_plan = mix_converge.plan_master_iteration(silent, target, [], 0.0, 0.0)
+    assert silent_plan["converged"] is False and silent_plan["has_signal"] is False
+
+    # Poor low-end mono correlation must move FL stereo separation POSITIVE (+1.0 = merged/mono).
+    wide_sub = _fake_loudness(lufs=-8.5, tp=-1.5, low_corr=0.2)
+    sep_plan = mix_converge.plan_master_iteration(wide_sub, target, [], 0.0, 0.0)
+    sep_acts = [a for a in sep_plan["actions"] if a["kind"] == "stereo_separation"]
+    assert sep_acts and sep_acts[0]["delta"] > 0
 
 
 def test_unknown_profile_raises():
@@ -93,7 +106,7 @@ def test_auto_match_reference_converges_and_rolls_back_on_regression(monkeypatch
             if action == "mixer.setVolumeDb":
                 self.vol_db = p["db"]
                 return {"ok": True, "track": p["track"], "expected_db": self.vol_db, "clamped": False}
-            if action == "mixer.setStereoSeparation":
+            if action == "mixer.setStereoSep":
                 self.sep = p["separation"]
                 return {"ok": True}
             return {"ok": True}

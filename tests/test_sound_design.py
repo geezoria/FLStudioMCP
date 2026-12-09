@@ -157,3 +157,35 @@ def test_map_cache_shape_mutate_and_morph_roundtrip(tmp_path, monkeypatch):
                 sound_design.plan_morph_patches(sa, sb, t=0.5)
 
     run(exercise)
+
+
+def test_audition_sends_nonzero_midi_velocity_and_stereo_spread_maps_cleanly(tmp_path, monkeypatch):
+    from fl_studio_mcp import live_audio, sample_library
+
+    # Regression: "Stereo Spread" must map to stereo_width, never osc_detune.
+    mapped = sound_design.classify_parameters([
+        {"idx": 0, "name": "Stereo Spread", "value": 0.5},
+        {"idx": 1, "name": "Unison Detune", "value": 0.3},
+    ])
+    assert mapped["stereo_width"]["idx"] == 0
+    assert mapped["osc_detune"]["idx"] == 1
+
+    # Regression: audition_channel_sound must pass integer MIDI velocity >= 1 (not 0.85 -> int 0!).
+    calls = []
+
+    class AuditionClient:
+        def call(self, action, **p):
+            calls.append((action, p))
+            return {"ok": True}
+
+    wav = tmp_path / "aud.wav"
+    wav.write_bytes(b"RIFF")
+    monkeypatch.setattr(live_audio, "capture_live", lambda *a, **kw: {"ok": True, "path": str(wav), "temporary": False, "silent_capture": False})
+    monkeypatch.setattr(sample_library, "_extract_features", lambda _p: {
+        "centroid_hz": 1200.0, "sub_ratio": 0.2, "high_ratio": 0.3,
+        "crest_db": 8.0, "rms_dbfs": -14.0, "attack_ms": 10.0,
+    })
+    res = sound_design.audition_channel_sound(AuditionClient(), channel=0, note=60, velocity=0.85)
+    assert res["ok"] is True
+    assert calls[0] == ("channels.triggerNote", {"index": 0, "note": 60, "velocity": 108})
+    assert calls[1] == ("channels.triggerNote", {"index": 0, "note": 60, "velocity": 0})

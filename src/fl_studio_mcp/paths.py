@@ -3,11 +3,29 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
 _SHARED_PATHS_KEY = r"Software\Image-Line\Shared\Paths"
+_FL_VER_RE = re.compile(r"FL Studio\s*(\d+)", re.IGNORECASE)
+
+
+def fl_version_sort_key(name: str) -> tuple[int, str]:
+    """Sort FL Studio folder/key names numerically so 2026 > 2025 > 2024 > 21 > 9."""
+    m = _FL_VER_RE.search(name)
+    if not m:
+        return (0, name.casefold())
+    num = int(m.group(1))
+    # Map 2-digit FL 24..99 (registry keys like "FL Studio 26") alongside 4-digit years (2024..).
+    if num >= 2000:
+        rank = num
+    elif num >= 24:
+        rank = 2000 + num
+    else:
+        rank = num
+    return (rank, name.casefold())
 
 
 def _registry_path(name: str) -> str | None:
@@ -30,7 +48,9 @@ def _mac_reg_xml_root() -> ET.Element | None:
     """Load FL Studio's macOS registry mirror (`~/Library/Preferences/Image-Line/reg.xml`)."""
     if sys.platform != "darwin":
         return None
-    reg_file = Path.home() / "Library" / "Preferences" / "Image-Line" / "reg.xml"
+    from .mac_reg import reg_xml_path
+
+    reg_file = reg_xml_path()
     if not reg_file.is_file():
         return None
     try:
@@ -155,11 +175,14 @@ def fl_install_dir() -> Path | None:
         install = _registry_path("Install path")
         return Path(install) if install else None
     if sys.platform == "darwin":
-        apps = Path("/Applications")
-        if apps.is_dir():
-            for candidate in sorted(apps.glob("FL Studio*.app/Contents/Resources/FL"), reverse=True):
-                if candidate.is_dir():
-                    return candidate
+        candidates: list[Path] = []
+        for apps in (Path("/Applications"), Path.home() / "Applications"):
+            if apps.is_dir():
+                candidates.extend(apps.glob("FL Studio*.app/Contents/Resources/FL"))
+        candidates.sort(key=lambda p: fl_version_sort_key(p.parents[2].name), reverse=True)
+        for candidate in candidates:
+            if candidate.is_dir():
+                return candidate
     return None
 
 
@@ -214,7 +237,7 @@ def sample_search_dirs() -> list[Path]:
                         break
                     if sub.startswith("FL Studio "):
                         fl_keys.append(sub)
-                for sub in sorted(fl_keys, reverse=True):
+                for sub in sorted(fl_keys, key=fl_version_sort_key, reverse=True):
                     for leaf in ("Favorite dirs", "Search paths"):
                         try:
                             with winreg.OpenKey(root, f"{sub}\\{leaf}") as sk:
@@ -241,7 +264,7 @@ def sample_search_dirs() -> list[Path]:
                 c for c in il_key
                 if c.tag == "Key" and (c.attrib.get("Name") or "").startswith("FL Studio ")
             ]
-            for fl_node in sorted(fl_children, key=lambda n: n.attrib.get("Name", ""), reverse=True):
+            for fl_node in sorted(fl_children, key=lambda n: fl_version_sort_key(n.attrib.get("Name", "")), reverse=True):
                 for leaf in ("Favorite dirs", "Search paths"):
                     leaf_node = next(
                         (c for c in fl_node if c.tag == "Key" and (c.attrib.get("Name") or "").casefold() == leaf.casefold()),

@@ -4,9 +4,13 @@ Captures audio directly from the running FL Studio (`OsxFL`) process in isolatio
 (no BlackHole, no virtual audio driver, no system notification bleed!) or global
 macOS system audio when FL Studio is not running.
 
-Compiles a tiny cached Objective-C helper binary on first use with `/usr/bin/clang`
+Compiles a tiny cached Objective-C helper binary on first use with `clang`
 against `CoreAudio.framework`, `AudioToolbox.framework`, and `Foundation.framework`,
 respecting `FLMCP_CACHE_DIR` / `T9_ROOT` caches.
+
+Real-time safety: `tap_io_proc` copies samples strictly into a pre-allocated
+memory buffer (zero stdio/filesystem I/O on CoreAudio's RT thread); the WAV
+file is written cleanly on the main thread after `AudioDeviceStop` finishes.
 """
 
 from __future__ import annotations
@@ -39,7 +43,7 @@ _TAP_OBJC_SOURCE = r"""
 #include <stdatomic.h>
 
 typedef struct {
-    FILE *fp;
+    float *pcm;
     uint32_t channels;
     uint32_t sample_rate;
     uint64_t max_frames;
@@ -59,7 +63,7 @@ static OSStatus tap_io_proc(
 ) {
     (void)inDevice; (void)inNow; (void)inInputTime; (void)outOutputData; (void)inOutputTime;
     TapState *st = (TapState *)inClientData;
-    if (!st || atomic_load(&st->done) || !inInputData || inInputData->mNumberBuffers == 0) {
+    if (!st || !st->pcm || atomic_load(&st->done) || !inInputData || inInputData->mNumberBuffers == 0) {
         return noErr;
     }
 
@@ -76,40 +80,65 @@ static OSStatus tap_io_proc(
 
     uint32_t nbufs = inInputData->mNumberBuffers;
     uint32_t ch = st->channels;
-    if (nbufs == 1 && buf0->mNumberChannels >= ch) {
-        uint32_t src_ch = buf0->mNumberChannels;
-        uint32_t frames = buf0->mDataByteSize / (sizeof(float) * src_ch);
+    float *dst = st->pcm + (cur * ch);
+
+    if (nbufs == 1) {
+        uint32_t src_ch = buf0->mNumberChannels ? buf0->mNumberChannels : 1;
+        uint32_t frames = buf0->mDataByteSize / (uint32_t)(sizeof(float) * src_ch);
         if (frames == 0) return noErr;
         if (cur + frames > st->max_frames) frames = (uint32_t)(st->max_frames - cur);
         const float *src = (const float *)buf0->mData;
         if (src_ch == ch) {
-            for (uint32_t i = 0; i < frames * ch; i++) {
-                if (src[i] != 0.0f) { atomic_store(&st->non_zero, 1); break; }
+            memcpy(dst, src, (size_t)frames * ch * sizeof(float));
+            if (!atomic_load(&st->non_zero)) {
+                for (uint32_t i = 0; i < frames * ch; i++) {
+                    if (src[i] != 0.0f) { atomic_store(&st->non_zero, 1); break; }
+                }
             }
-            fwrite(src, sizeof(float) * ch, frames, st->fp);
-        } else {
-            float frame[2];
+        } else if (ch == 1) {
             for (uint32_t f = 0; f < frames; f++) {
-                frame[0] = src[f * src_ch];
-                frame[1] = (ch > 1 && src_ch > 1) ? src[f * src_ch + 1] : frame[0];
-                if (frame[0] != 0.0f || (ch > 1 && frame[1] != 0.0f)) atomic_store(&st->non_zero, 1);
-                fwrite(frame, sizeof(float), ch, st->fp);
+                float v = src[f * src_ch];
+                dst[f] = v;
+                if (v != 0.0f) atomic_store(&st->non_zero, 1);
+            }
+        } else {
+            for (uint32_t f = 0; f < frames; f++) {
+                float l = src[f * src_ch];
+                float r = (src_ch > 1) ? src[f * src_ch + 1] : l;
+                dst[f * 2] = l;
+                dst[f * 2 + 1] = r;
+                if (l != 0.0f || r != 0.0f) atomic_store(&st->non_zero, 1);
             }
         }
         atomic_fetch_add(&st->written_frames, frames);
-    } else if (nbufs >= 2) {
+    } else {
         // Non-interleaved float buffers (one buffer per channel).
-        uint32_t frames = buf0->mDataByteSize / sizeof(float);
+        uint32_t frames0 = buf0->mDataByteSize / (uint32_t)sizeof(float);
+        const AudioBuffer *buf1 = &inInputData->mBuffers[1];
+        uint32_t frames1 = (buf1->mData && buf1->mDataByteSize > 0)
+            ? (buf1->mDataByteSize / (uint32_t)sizeof(float))
+            : frames0;
+        uint32_t frames = frames0 < frames1 ? frames0 : frames1;
         if (frames == 0) return noErr;
         if (cur + frames > st->max_frames) frames = (uint32_t)(st->max_frames - cur);
-        const float *left = (const float *)inInputData->mBuffers[0].mData;
-        const float *right = (const float *)inInputData->mBuffers[1].mData;
-        float pair[2];
-        for (uint32_t f = 0; f < frames; f++) {
-            pair[0] = left ? left[f] : 0.0f;
-            pair[1] = right ? right[f] : pair[0];
-            if (pair[0] != 0.0f || pair[1] != 0.0f) atomic_store(&st->non_zero, 1);
-            fwrite(pair, sizeof(float), 2, st->fp);
+        const float *left = (const float *)buf0->mData;
+        const float *right = (buf1->mData && buf1->mDataByteSize >= frames * sizeof(float))
+            ? (const float *)buf1->mData
+            : left;
+        if (ch == 1) {
+            for (uint32_t f = 0; f < frames; f++) {
+                float v = 0.5f * (left[f] + right[f]);
+                dst[f] = v;
+                if (v != 0.0f) atomic_store(&st->non_zero, 1);
+            }
+        } else {
+            for (uint32_t f = 0; f < frames; f++) {
+                float l = left[f];
+                float r = right[f];
+                dst[f * 2] = l;
+                dst[f * 2 + 1] = r;
+                if (l != 0.0f || r != 0.0f) atomic_store(&st->non_zero, 1);
+            }
         }
         atomic_fetch_add(&st->written_frames, frames);
     }
@@ -120,24 +149,46 @@ static OSStatus tap_io_proc(
     return noErr;
 }
 
-static void write_wav_header(FILE *fp, uint32_t sr, uint32_t ch, uint32_t frames) {
-    uint32_t block_align = ch * 4;
-    uint32_t byte_rate = sr * block_align;
-    uint32_t data_size = frames * block_align;
+static int write_all(FILE *fp, const void *ptr, size_t size, size_t count) {
+    return fwrite(ptr, size, count, fp) == count ? 0 : -1;
+}
+
+static int write_wav_file(const char *path, const float *pcm, uint32_t sr, uint32_t ch, uint32_t frames) {
+    FILE *fp = fopen(path, "wb");
+    if (!fp) return -1;
+
+    uint16_t ch16 = (uint16_t)ch;
+    uint16_t block_align = (uint16_t)(ch * 4);
+    uint32_t byte_rate = sr * (uint32_t)block_align;
+    uint32_t data_size = frames * (uint32_t)block_align;
     uint32_t riff_size = 4 + 24 + 12 + 8 + data_size;
     uint16_t fmt_tag = 3; // WAVE_FORMAT_IEEE_FLOAT
     uint16_t bits = 32;
     uint32_t fmt_size = 16;
     uint32_t fact_size = 4;
 
-    fseek(fp, 0, SEEK_SET);
-    fwrite("RIFF", 1, 4, fp); fwrite(&riff_size, 4, 1, fp); fwrite("WAVE", 1, 4, fp);
-    fwrite("fmt ", 1, 4, fp); fwrite(&fmt_size, 4, 1, fp);
-    fwrite(&fmt_tag, 2, 1, fp); fwrite(&ch, 2, 1, fp);
-    fwrite(&sr, 4, 1, fp); fwrite(&byte_rate, 4, 1, fp);
-    fwrite(&block_align, 2, 1, fp); fwrite(&bits, 2, 1, fp);
-    fwrite("fact", 1, 4, fp); fwrite(&fact_size, 4, 1, fp); fwrite(&frames, 4, 1, fp);
-    fwrite("data", 1, 4, fp); fwrite(&data_size, 4, 1, fp);
+    int err = 0;
+    err |= write_all(fp, "RIFF", 1, 4);
+    err |= write_all(fp, &riff_size, 4, 1);
+    err |= write_all(fp, "WAVE", 1, 4);
+    err |= write_all(fp, "fmt ", 1, 4);
+    err |= write_all(fp, &fmt_size, 4, 1);
+    err |= write_all(fp, &fmt_tag, 2, 1);
+    err |= write_all(fp, &ch16, 2, 1);
+    err |= write_all(fp, &sr, 4, 1);
+    err |= write_all(fp, &byte_rate, 4, 1);
+    err |= write_all(fp, &block_align, 2, 1);
+    err |= write_all(fp, &bits, 2, 1);
+    err |= write_all(fp, "fact", 1, 4);
+    err |= write_all(fp, &fact_size, 4, 1);
+    err |= write_all(fp, &frames, 4, 1);
+    err |= write_all(fp, "data", 1, 4);
+    err |= write_all(fp, &data_size, 4, 1);
+    if (!err && frames > 0) {
+        err |= write_all(fp, pcm, sizeof(float) * ch, frames);
+    }
+    if (fclose(fp) != 0) err = -1;
+    return err;
 }
 
 static AudioObjectID find_process_object(pid_t pid) {
@@ -163,7 +214,7 @@ int main(int argc, const char *argv[]) {
         double seconds = atof(argv[1]);
         const char *out_path = argv[2];
         pid_t target_pid = (argc >= 4) ? (pid_t)atoi(argv[3]) : 0;
-        if (seconds < 0.2 || seconds > 60.0) {
+        if (!(seconds >= 0.2 && seconds <= 60.0)) {
             fprintf(stderr, "Invalid duration: %f\n", seconds);
             return 2;
         }
@@ -190,20 +241,40 @@ int main(int argc, const char *argv[]) {
             return 10;
         }
 
-        // Query tap stream format and UUID.
+        // Query tap stream format (brief retry for transient kAudioHardwareBadObjectError).
         AudioStreamBasicDescription asbd;
         memset(&asbd, 0, sizeof(asbd));
-        UInt32 asbdSize = sizeof(asbd);
         AudioObjectPropertyAddress fmtAddr = { kAudioTapPropertyFormat, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
-        AudioObjectGetPropertyData(tapID, &fmtAddr, 0, NULL, &asbdSize, &asbd);
-        uint32_t sr = (asbd.mSampleRate >= 8000.0) ? (uint32_t)(asbd.mSampleRate + 0.5) : 48000;
-        uint32_t ch = (asbd.mChannelsPerFrame == 1) ? 1 : 2;
+        OSStatus fmtErr = -1;
+        for (int attempt = 0; attempt < 5; attempt++) {
+            UInt32 asbdSize = sizeof(asbd);
+            fmtErr = AudioObjectGetPropertyData(tapID, &fmtAddr, 0, NULL, &asbdSize, &asbd);
+            if (fmtErr == noErr && asbd.mSampleRate >= 8000.0) break;
+            usleep(10000);
+        }
+        if (fmtErr == noErr && asbd.mFormatID != 0 && asbd.mFormatID != kAudioFormatLinearPCM) {
+            AudioHardwareDestroyProcessTap(tapID);
+            fprintf(stderr, "Unsupported CoreAudio tap format ID: %u\n", (unsigned)asbd.mFormatID);
+            return 15;
+        }
+        if (fmtErr == noErr && asbd.mBitsPerChannel != 0 &&
+            (asbd.mBitsPerChannel != 32 || !(asbd.mFormatFlags & kAudioFormatFlagIsFloat))) {
+            AudioHardwareDestroyProcessTap(tapID);
+            fprintf(stderr, "Unsupported CoreAudio tap PCM format (bits=%u flags=0x%x)\n",
+                    (unsigned)asbd.mBitsPerChannel, (unsigned)asbd.mFormatFlags);
+            return 15;
+        }
+        uint32_t sr = (fmtErr == noErr && asbd.mSampleRate >= 8000.0 && asbd.mSampleRate <= 768000.0)
+            ? (uint32_t)(asbd.mSampleRate + 0.5)
+            : 48000;
+        uint32_t ch = (fmtErr == noErr && asbd.mChannelsPerFrame == 1) ? 1 : 2;
 
         CFStringRef tapUID = NULL;
         UInt32 uidSize = sizeof(tapUID);
         AudioObjectPropertyAddress uidAddr = { kAudioTapPropertyUID, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
         err = AudioObjectGetPropertyData(tapID, &uidAddr, 0, NULL, &uidSize, &tapUID);
         if (err != noErr || !tapUID) {
+            if (tapUID) CFRelease(tapUID);
             AudioHardwareDestroyProcessTap(tapID);
             fprintf(stderr, "Failed to query tap UID (OSStatus=%d)\n", (int)err);
             return 11;
@@ -233,21 +304,27 @@ int main(int argc, const char *argv[]) {
             return 12;
         }
 
-        FILE *fp = fopen(out_path, "wb");
-        if (!fp) {
+        uint64_t max_frames = (uint64_t)(seconds * (double)sr + 0.5);
+        if (max_frames == 0 || max_frames > (uint64_t)768000 * 60) {
             AudioHardwareDestroyAggregateDevice(aggID);
             AudioHardwareDestroyProcessTap(tapID);
-            fprintf(stderr, "Cannot open output WAV: %s\n", out_path);
+            fprintf(stderr, "Invalid capture frame count\n");
+            return 2;
+        }
+        float *pcm = (float *)calloc((size_t)max_frames * ch, sizeof(float));
+        if (!pcm) {
+            AudioHardwareDestroyAggregateDevice(aggID);
+            AudioHardwareDestroyProcessTap(tapID);
+            fprintf(stderr, "Out of memory allocating capture buffer\n");
             return 13;
         }
-        write_wav_header(fp, sr, ch, 0);
 
         TapState state;
         memset(&state, 0, sizeof(state));
-        state.fp = fp;
+        state.pcm = pcm;
         state.channels = ch;
         state.sample_rate = sr;
-        state.max_frames = (uint64_t)(seconds * (double)sr + 0.5);
+        state.max_frames = max_frames;
 
         AudioDeviceIOProcID ioProcID = NULL;
         err = AudioDeviceCreateIOProcID(aggID, tap_io_proc, &state, &ioProcID);
@@ -256,9 +333,9 @@ int main(int argc, const char *argv[]) {
         }
         if (err != noErr) {
             if (ioProcID) AudioDeviceDestroyIOProcID(aggID, ioProcID);
-            fclose(fp);
             AudioHardwareDestroyAggregateDevice(aggID);
             AudioHardwareDestroyProcessTap(tapID);
+            free(pcm);
             fprintf(stderr, "AudioDeviceStart failed (OSStatus=%d)\n", (int)err);
             return 14;
         }
@@ -270,26 +347,21 @@ int main(int argc, const char *argv[]) {
             waited += 0.02;
         }
 
-        AudioDeviceStop(aggID, ioProcID);
-        AudioDeviceDestroyIOProcID(aggID, ioProcID);
-        AudioHardwareDestroyAggregateDevice(aggID);
-        AudioHardwareDestroyProcessTap(tapID);
+        // Signal done BEFORE stopping so no late callback writes after teardown.
+        atomic_store(&state.done, 1);
+        (void)AudioDeviceStop(aggID, ioProcID);
+        (void)AudioDeviceDestroyIOProcID(aggID, ioProcID);
+        (void)AudioHardwareDestroyAggregateDevice(aggID);
+        (void)AudioHardwareDestroyProcessTap(tapID);
 
-        uint32_t final_frames = (uint32_t)atomic_load(&state.written_frames);
-        if (final_frames == 0) {
-            // Pad silence frames if macOS delivered zero callbacks during silent output.
-            uint32_t pad = (uint32_t)state.max_frames;
-            float zeros[1024] = {0};
-            uint32_t rem = pad * ch;
-            while (rem > 0) {
-                uint32_t chunk = rem > 1024 ? 1024 : rem;
-                fwrite(zeros, sizeof(float), chunk, fp);
-                rem -= chunk;
-            }
-            final_frames = pad;
+        uint64_t written = atomic_load(&state.written_frames);
+        uint32_t final_frames = (uint32_t)(written > 0 ? (written > max_frames ? max_frames : written) : max_frames);
+        int werr = write_wav_file(out_path, pcm, sr, ch, final_frames);
+        free(pcm);
+        if (werr != 0) {
+            fprintf(stderr, "Failed writing output WAV: %s\n", out_path);
+            return 16;
         }
-        write_wav_header(fp, sr, ch, final_frames);
-        fclose(fp);
 
         printf("{\"ok\":true,\"sample_rate\":%u,\"channels\":%u,\"captured_frames\":%u,\"isolated_pid\":%d,\"silent_capture\":%s}\n",
                sr, ch, final_frames, isolated ? (int)target_pid : 0,
@@ -322,26 +394,49 @@ def _tap_cache_dir() -> Path:
     return Path.home() / "Library" / "Caches" / "flmcp"
 
 
+def _has_real_clang() -> bool:
+    """Return True when a real clang compiler exists (without triggering macOS's CLT GUI shim)."""
+    clang = shutil.which("clang")
+    if not clang:
+        return False
+    if sys.platform == "darwin" and os.path.realpath(clang) == "/usr/bin/clang":
+        try:
+            res = subprocess.run(
+                ["xcode-select", "-p"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            dev_dir = res.stdout.strip()
+            return res.returncode == 0 and bool(dev_dir) and Path(dev_dir).is_dir()
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+    return True
+
+
 def coreaudio_tap_available() -> bool:
-    """Return True on macOS 14.2+ when `/usr/bin/clang` (or `clang` on PATH) is available."""
+    """Return True on macOS 14.2+ when a real `clang` compiler (Xcode / CLT) is installed."""
     if sys.platform != "darwin":
         return False
     if _macos_version_tuple() < (14, 2):
         return False
-    return bool(shutil.which("clang"))
+    return _has_real_clang()
 
 
 def _ensure_tap_binary() -> Path:
-    clang = shutil.which("clang")
-    if not clang:
+    if not _has_real_clang():
         raise RuntimeError(
             "CoreAudio Process Tap requires Xcode Command Line Tools (`clang`). "
             "Run `xcode-select --install` or use backend='input' with BlackHole."
         )
+    clang = shutil.which("clang")
+    assert clang is not None
+    arch = platform.machine() or "unknown"
     digest = hashlib.sha256(_TAP_OBJC_SOURCE.encode("utf-8")).hexdigest()[:16]
     cache = _tap_cache_dir()
     cache.mkdir(parents=True, exist_ok=True)
-    binary = cache / f"flmcp_coreaudio_tap_{digest}"
+    binary = cache / f"flmcp_coreaudio_tap_{arch}_{digest}"
     if binary.is_file() and os.access(binary, os.X_OK):
         return binary
 
@@ -349,21 +444,26 @@ def _ensure_tap_binary() -> Path:
         src = Path(td) / "tap.m"
         tmp_bin = Path(td) / "tap_bin"
         src.write_text(_TAP_OBJC_SOURCE, encoding="utf-8")
-        res = subprocess.run(
-            [
-                clang, "-O2", "-fobjc-arc",
-                "-framework", "CoreAudio",
-                "-framework", "AudioToolbox",
-                "-framework", "Foundation",
-                str(src), "-o", str(tmp_bin),
-            ],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
+        try:
+            res = subprocess.run(
+                [
+                    clang, "-O2", "-fobjc-arc",
+                    "-framework", "CoreAudio",
+                    "-framework", "AudioToolbox",
+                    "-framework", "Foundation",
+                    str(src), "-o", str(tmp_bin),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise RuntimeError(f"Failed running clang for CoreAudio Process Tap helper: {exc}") from exc
         if res.returncode != 0 or not tmp_bin.is_file():
-            raise RuntimeError(f"Failed to compile CoreAudio Process Tap helper: {(res.stderr or res.stdout).strip()[:400]}")
+            raise RuntimeError(
+                f"Failed to compile CoreAudio Process Tap helper: {(res.stderr or res.stdout).strip()[:400]}"
+            )
         os.replace(tmp_bin, binary)
     return binary
 
@@ -390,7 +490,7 @@ def capture_coreaudio_tap(
 ) -> dict[str, Any]:
     """Capture live macOS audio via CoreAudio Process Tap (isolating `OsxFL` when running, else global tap)."""
     if not coreaudio_tap_available():
-        raise RuntimeError("CoreAudio Process Tap requires macOS 14.2+ with clang installed.")
+        raise RuntimeError("CoreAudio Process Tap requires macOS 14.2+ with Xcode Command Line Tools installed.")
     if not math.isfinite(seconds) or not 0.2 <= seconds <= 60.0:
         raise ValueError("seconds must be finite and between 0.2 and 60.0")
 
@@ -399,34 +499,48 @@ def capture_coreaudio_tap(
     out = Path(output_path).expanduser().resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
 
+    # Stage output to a temp file beside `out` so a failed capture never clobbers an existing WAV.
+    fd, staged_name = tempfile.mkstemp(prefix=".flmcp-tap-", suffix=".wav", dir=str(out.parent))
+    os.close(fd)
+    staged = Path(staged_name)
     try:
-        res = subprocess.run(
-            [str(binary), f"{seconds:.3f}", str(out), str(max(0, pid))],
-            capture_output=True,
-            text=True,
-            timeout=seconds + 15.0,
-            check=False,
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise RuntimeError(
-            "CoreAudio Process Tap timed out — check for a macOS 'System Audio Recording Only' permission prompt."
-        ) from exc
-    if res.returncode != 0 or not out.is_file():
-        err = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
-        raise RuntimeError(
-            f"CoreAudio Process Tap failed: {err}. "
-            "Check System Settings > Privacy & Security > System Audio Recording Only "
-            "(x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture)."
-        )
+        try:
+            res = subprocess.run(
+                [str(binary), f"{seconds:.3f}", str(staged), str(max(0, pid))],
+                capture_output=True,
+                text=True,
+                timeout=seconds + 15.0,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(
+                "CoreAudio Process Tap timed out — check for a macOS 'System Audio Recording Only' permission prompt."
+            ) from exc
+        except OSError as exc:
+            raise RuntimeError(f"Could not execute CoreAudio Process Tap helper ({binary}): {exc}") from exc
 
-    import json
-    lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
-    if not lines:
-        raise RuntimeError("CoreAudio Process Tap helper exited 0 without returning metadata JSON.")
-    try:
-        meta = json.loads(lines[-1])
-    except json.JSONDecodeError as exc:
-        raise RuntimeError(f"CoreAudio Process Tap helper returned invalid JSON: {lines[-1][:200]}") from exc
+        if res.returncode != 0 or not staged.is_file() or staged.stat().st_size < 56:
+            err = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
+            raise RuntimeError(
+                f"CoreAudio Process Tap failed: {err}. "
+                "Check System Settings > Privacy & Security > System Audio Recording Only "
+                "(x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture)."
+            )
+
+        import json
+        lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+        if not lines:
+            raise RuntimeError("CoreAudio Process Tap helper exited 0 without returning metadata JSON.")
+        try:
+            meta = json.loads(lines[-1])
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"CoreAudio Process Tap helper returned invalid JSON: {lines[-1][:200]}") from exc
+
+        os.replace(staged, out)
+    except BaseException:
+        staged.unlink(missing_ok=True)
+        raise
+
     sr = int(meta["sample_rate"])
     ch = int(meta["channels"])
     frames = int(meta["captured_frames"])

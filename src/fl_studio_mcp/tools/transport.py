@@ -15,7 +15,7 @@ from ._meta import ToolRegistrar
 
 def _dialogs_soon(wait: float = 0.5) -> list[str]:
     """FL's open dialog titles, giving a just-triggered dialog `wait` s to appear."""
-    if sys.platform != "win32":
+    if sys.platform not in ("win32", "darwin"):
         return []
     deadline = time.monotonic() + wait
     while True:
@@ -54,8 +54,8 @@ def register(tools: ToolRegistrar) -> None:
         Check `transport_status` before toggling and use `transport_set_recording_options`
         to configure precount, metronome, or loop-recording switches beforehand.
         Arming may open FL Studio's modal "What would you like to record?" prompt, which
-        blocks all further bridge edits until answered in FL; on Windows, the response flags
-        `record_prompt_open=True` with recovery guidance.
+        blocks all further bridge edits until answered in FL; on Windows and macOS (with
+        Accessibility granted), the response flags `record_prompt_open=True` with recovery guidance.
         """
         result = get_client().call("transport.record")
         if isinstance(result, dict) and fl_windows.RECORD_PROMPT_TITLE in _dialogs_soon():

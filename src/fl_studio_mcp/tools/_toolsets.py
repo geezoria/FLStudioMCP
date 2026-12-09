@@ -281,6 +281,8 @@ def register(mcp: MCPServer, *, journal: ActionJournal | None = None) -> None:
         removed: list[str] = []
 
         if enable:
+            enable_tokens = {t.strip().lower() for t in enable if t.strip()}
+            requested.update(t for t in enable_tokens if t in groups or t in PRESETS)
             to_add, add_compact = _expand_targets(enable)
             for name in sorted(to_add):
                 if name in enabled_set or name in disabled:
@@ -304,6 +306,7 @@ def register(mcp: MCPServer, *, journal: ActionJournal | None = None) -> None:
                 added.extend(routers)
 
         if disable:
+            disable_tokens = {t.strip().lower() for t in disable if t.strip()}
             to_remove, drop_compact = _expand_targets(disable)
             for name in sorted(to_remove):
                 if name in DISCOVERY_TOOLS or name not in enabled_set:
@@ -319,11 +322,7 @@ def register(mcp: MCPServer, *, journal: ActionJournal | None = None) -> None:
                     mcp.remove_tool(rname)
                     removed.append(rname)
                 compact_routers.clear()
-
-        if enable:
-            requested.update(t.strip().lower() for t in enable if t.strip().lower() in groups or t.strip().lower() in PRESETS)
-        if disable:
-            requested.difference_update(t.strip().lower() for t in disable if t.strip().lower() in groups or t.strip().lower() in PRESETS)
+            requested.difference_update(t for t in disable_tokens if t in groups or t in PRESETS)
 
         return {
             "ok": True,

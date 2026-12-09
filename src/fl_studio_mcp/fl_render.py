@@ -15,7 +15,7 @@ from . import paths
 from .cli import fl_instance_count
 
 _DARWIN_POLL_SEC = 0.25
-_DARWIN_STABLE_SEC = 2.0
+_DARWIN_STABLE_SEC = 2.5
 
 
 def executable() -> Path | None:
@@ -26,17 +26,46 @@ def executable() -> Path | None:
     if sys.platform == "win32":
         root = paths.fl_install_dir()
         candidates = [root / "FL64.exe"] if root else []
-        candidates += sorted((Path(os.environ.get("ProgramFiles", "C:/Program Files")) /
-                              "Image-Line").glob("FL Studio */FL64.exe"), reverse=True)
+        found = list((Path(os.environ.get("ProgramFiles", "C:/Program Files")) /
+                      "Image-Line").glob("FL Studio */FL64.exe"))
+        found.sort(key=lambda p: paths.fl_version_sort_key(p.parent.name), reverse=True)
+        candidates += found
     elif sys.platform == "darwin":
-        candidates = sorted(Path("/Applications").glob("FL Studio*.app/Contents/MacOS/OsxFL"), reverse=True)
+        candidates = []
+        for apps in (Path("/Applications"), Path.home() / "Applications"):
+            if apps.is_dir():
+                candidates.extend(apps.glob("FL Studio*.app/Contents/MacOS/OsxFL"))
+        candidates.sort(key=lambda p: paths.fl_version_sort_key(p.parents[2].name), reverse=True)
     else:
         candidates = []
     return next((p for p in candidates if p.is_file()), None)
 
 
+def _pid_holds_file_open(pid: int, target: Path) -> bool | None:
+    """Return True if `pid` has `target` open (via `lsof`), False if not, or None if unavailable."""
+    try:
+        res = subprocess.run(
+            ["lsof", "-Fn", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if res.returncode != 0:
+        return None
+    want = str(target.resolve())
+    for line in res.stdout.splitlines():
+        if line.startswith("n"):
+            p = line[1:].strip()
+            if p == want or (p and Path(p).name == target.name and want.endswith(p)):
+                return True
+    return False
+
+
 def _output_looks_complete(path: Path, fmt: str) -> bool:
-    """Verify the rendered file has a plausible complete header for its format."""
+    """Verify the rendered file has a plausible complete header/EOS marker for its format."""
     try:
         st = path.stat()
     except OSError:
@@ -46,20 +75,32 @@ def _output_looks_complete(path: Path, fmt: str) -> bool:
         return False
     try:
         with path.open("rb") as fh:
-            head = fh.read(16)
+            head = fh.read(42)
+            tail_start = max(0, size - 65536)
+            fh.seek(tail_start)
+            tail = fh.read(65536)
     except OSError:
         return False
     if fmt == "wav":
         if len(head) < 12 or head[:4] != b"RIFF" or head[8:12] != b"WAVE" or size <= 44:
             return False
         riff_size = struct.unpack_from("<I", head, 4)[0]
-        # Completed RIFF WAV updates header size to match file length minus 8.
         return riff_size > 36 and abs((riff_size + 8) - size) <= 8
     if fmt == "flac":
-        return head[:4] == b"fLaC" and size > 64
+        if len(head) < 26 or head[:4] != b"fLaC" or size <= 64:
+            return False
+        # STREAMINFO block starts at byte 4 (4-byte header + 34-byte body); total_samples is low 36 bits of bytes 21..25.
+        if (head[4] & 0x7F) == 0:
+            total_samples = ((head[21] & 0x0F) << 32) | int.from_bytes(head[22:26], "big")
+            return total_samples > 0
+        return True
     if fmt == "ogg":
-        return head[:4] == b"OggS" and size > 64
-    return size > 128
+        if head[:4] != b"OggS" or size <= 64:
+            return False
+        idx = tail.rfind(b"OggS")
+        return idx >= 0 and idx + 6 <= len(tail) and bool(tail[idx + 5] & 0x04)
+    # MP3: look for ID3 header or MPEG frame sync (0xFF 0xE0 mask).
+    return size > 128 and (head[:3] == b"ID3" or (len(head) >= 2 and head[0] == 0xFF and (head[1] & 0xE0) == 0xE0))
 
 
 def _run_darwin_render(
@@ -96,7 +137,16 @@ def _run_darwin_render(
                 if sig is not None and sig[0] > 0:
                     if sig == last_sig:
                         if stable_since is not None and (now - stable_since) >= _DARWIN_STABLE_SEC:
-                            if _output_looks_complete(rendered, fmt):
+                            pid = getattr(proc, "pid", None)
+                            still_open = (
+                                _pid_holds_file_open(pid, rendered)
+                                if isinstance(pid, int) and pid > 0
+                                else None
+                            )
+                            if still_open is not True and _output_looks_complete(rendered, fmt):
+                                rc_now = proc.poll()
+                                if rc_now is not None:
+                                    return rc_now, None
                                 proc.terminate()
                                 try:
                                     proc.wait(timeout=5.0)
@@ -116,7 +166,7 @@ def _run_darwin_render(
                     proc.wait(timeout=3.0)
                 raise subprocess.TimeoutExpired(args, timeout_sec)
             time.sleep(min(_DARWIN_POLL_SEC, max(0.01, deadline - now)))
-    except Exception:
+    except BaseException:
         if proc.poll() is None:
             proc.kill()
             try:

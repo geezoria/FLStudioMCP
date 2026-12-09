@@ -63,7 +63,7 @@ def _set_string_value(key_elem: ET.Element, name: str, value: str) -> None:
     for child in key_elem:
         if child.tag == "Value" and (child.attrib.get("Name") or "").casefold() == want:
             child.attrib["Name"] = name
-            child.attrib.setdefault("Type", "2")
+            child.attrib["Type"] = "2"
             child.attrib.pop("Value", None)
             child.text = value
             return
@@ -164,18 +164,31 @@ def enable_fl_controller_mac(
         _set_string_value(port_node, "Enabled", "1")
         changed.append(f"{fl_name}/Devices/MIDI input/{port}")
 
-    backup = path.with_name(path.name + ".flmcp.bak")
+    target = path.resolve()
+    raw_orig = target.read_bytes()
+    has_bom = raw_orig.startswith(b"\xef\xbb\xbf")
+    orig_mode = target.stat().st_mode & 0o7777
+
+    backup = target.with_name(target.name + ".flmcp.bak")
     if not backup.exists():
-        shutil.copy2(path, backup)
+        shutil.copy2(target, backup)
 
     if hasattr(ET, "indent"):
         ET.indent(tree, space="  ")
-    xml_bytes = ET.tostring(root, encoding="utf-8", xml_declaration=True) + b"\n"
-    fd, tmp_name = tempfile.mkstemp(prefix=".flmcp-reg-", suffix=".xml", dir=str(path.parent))
+    body = ET.tostring(root, encoding="utf-8", xml_declaration=False)
+    header = (b"\xef\xbb\xbf" if has_bom else b"") + b'<?xml version="1.0" encoding="UTF-8"?>\n'
+    xml_bytes = header + body + b"\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=".flmcp-reg-", suffix=".xml", dir=str(target.parent))
     try:
         with os.fdopen(fd, "wb") as fh:
             fh.write(xml_bytes)
-        os.replace(tmp_name, path)
+            fh.flush()
+            os.fsync(fh.fileno())
+        try:
+            os.chmod(tmp_name, orig_mode)
+        except OSError:
+            pass
+        os.replace(tmp_name, target)
     except Exception:
         try:
             os.unlink(tmp_name)

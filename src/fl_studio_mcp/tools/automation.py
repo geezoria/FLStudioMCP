@@ -34,7 +34,7 @@ def _record(action: str, **params: Any) -> dict[str, Any]:
 
 
 def register(tools: ToolRegistrar) -> None:
-    @tools.write("Record Tempo Automation")
+    @tools.write("Record Tempo Automation", destructive=True)
     def automation_record_tempo(
         points: Annotated[
             list[dict],
@@ -47,12 +47,13 @@ def register(tools: ToolRegistrar) -> None:
         project BPM. Arms FL's Record, plays from the current position (in Song mode creates
         automation clips; in Pattern mode writes into the looping pattern, so keep points
         within its length), and stops after the final point. Automatically answers FL's
-        "What would you like to record?" prompt with "Notes and automation" on Windows;
-        elsewhere answer it within 20 s and ensure FL's recording filter has Automation enabled.
+        "What would you like to record?" prompt with "Notes and automation" on Windows and
+        macOS (with Accessibility granted); elsewhere answer it within 20 s and ensure FL's
+        recording filter has Automation enabled.
         """
         return _record("automation.recordTempo", points=points)
 
-    @tools.write("Record Channel Volume Automation")
+    @tools.write("Record Channel Volume Automation", destructive=True)
     def automation_record_channel_volume(
         channel: Annotated[
             int,
@@ -66,11 +67,11 @@ def register(tools: ToolRegistrar) -> None:
         level or `automation_record_mixer_volume` to automate the post-FX Mixer fader.
         Arms FL's Record, plays from the current playhead until the last `time_bars` point,
         and stops automatically (creates Song-mode automation clips or Pattern-mode events;
-        auto-answers the Record prompt on Windows).
+        auto-answers the Record prompt on Windows and macOS with Accessibility).
         """
         return _record("automation.recordChannelVolume", channel=channel, points=points)
 
-    @tools.write("Record Channel Pan Automation")
+    @tools.write("Record Channel Pan Automation", destructive=True)
     def automation_record_channel_pan(
         channel: Annotated[
             int,
@@ -83,11 +84,11 @@ def register(tools: ToolRegistrar) -> None:
         Use for rhythmic auto-panning or stereo sweeps; use `channel_set_pan` for a fixed
         pan position. Arms FL's Record, plays live from the current playhead position while
         injecting REC events, and stops after the last point (auto-answers FL's Record
-        prompt on Windows; revert with `project_undo`).
+        prompt on Windows and macOS with Accessibility; revert with `project_undo`).
         """
         return _record("automation.recordChannelPan", channel=channel, points=points)
 
-    @tools.write("Record Mixer Volume Automation")
+    @tools.write("Record Mixer Volume Automation", destructive=True)
     def automation_record_mixer_volume(
         track: Annotated[
             int,
@@ -100,11 +101,11 @@ def register(tools: ToolRegistrar) -> None:
         Use for dynamic mix rides, intro fade-ins, or drop boosts; use `mixer_set_volume_db`
         for static fader levels or `automation_record_channel_volume` for pre-FX channel
         automation. Arms FL's Record, plays from the current position until the final point,
-        and stops (creates automation clips in Song mode; auto-answers Record prompt on Windows).
+        and stops (creates automation clips in Song mode; auto-answers Record prompt on Windows and macOS with Accessibility).
         """
         return _record("automation.recordMixerVolume", track=track, points=points)
 
-    @tools.write("Record Plugin Parameter Automation")
+    @tools.write("Record Plugin Parameter Automation", destructive=True)
     def automation_record_plugin_param(
         channel: Annotated[
             int,
@@ -129,7 +130,7 @@ def register(tools: ToolRegistrar) -> None:
         Use for filter cutoff sweeps, reverb wet throws, or build-up risers; use
         `plugin_set_param_value` or `plugin_set_param` for a static setting. Arms FL's
         Record, plays live across `points`, and stops automatically (creates Song-mode
-        automation clips or Pattern-mode events; auto-answers FL's Record prompt on Windows).
+        automation clips or Pattern-mode events; auto-answers FL's Record prompt on Windows and macOS with Accessibility).
         """
         return _record("automation.recordPluginParam",
                        channel=channel, param=param, slot=slot,

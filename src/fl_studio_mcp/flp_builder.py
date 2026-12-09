@@ -57,7 +57,7 @@ def _color_to_fl_bgr(value: str | int | None) -> int:
         text = str(value).strip().lower()
         if text in _NAMED_COLORS_RGB:
             rgb = _NAMED_COLORS_RGB[text]
-        elif text.startswith("#") and len(text) == 7:
+        elif text.startswith("#") and len(text) == 7 and all(c in "0123456789abcdef" for c in text[1:]):
             rgb = int(text[1:], 16)
         else:
             raise ValueError(f"Unsupported color {value!r}; use '#RRGGBB' or a named color")
@@ -85,10 +85,10 @@ def encode_pattern_note(
     mod_y: int = 128,
 ) -> bytes:
     """Encode one note into FL Studio's exact 24-byte `FL_PatternNotes` (event 224) record."""
-    if position_ticks < 0:
-        raise ValueError("position_ticks must be >= 0")
-    if length_ticks < 0:
-        raise ValueError("length_ticks must be >= 0")
+    if position_ticks < 0 or position_ticks > 0xFFFFFFFF:
+        raise ValueError("position_ticks must be between 0 and 0xFFFFFFFF")
+    if length_ticks < 0 or length_ticks > 0xFFFFFFFF:
+        raise ValueError("length_ticks must be between 0 and 0xFFFFFFFF")
     if not 0 <= channel <= 65535:
         raise ValueError("channel must be between 0 and 65535")
     if not 0 <= midi <= 127:
@@ -169,8 +169,8 @@ def _encode_pattern_events(
     unicode: bool = True,
 ) -> bytes:
     index = int(pat_spec["index"])
-    if index < 1:
-        raise ValueError(f"Pattern index must be >= 1, got {index}")
+    if isinstance(pat_spec["index"], bool) or not 1 <= index <= 999:
+        raise ValueError(f"Pattern index must be 1..999, got {index}")
     name = pat_spec.get("name")
     notes_in = pat_spec.get("notes") or []
     ticks_per_bar = ppq * beats_per_bar
@@ -182,7 +182,7 @@ def _encode_pattern_events(
         chunks.append(enc(193, s_enc(str(name), unicode)))  # FL_PatName
 
     if notes_in:
-        note_bytes = bytearray()
+        encoded_pairs: list[tuple[int, bytes]] = []
         for n in notes_in:
             if "position_ticks" in n:
                 pos = int(n["position_ticks"])
@@ -199,7 +199,8 @@ def _encode_pattern_events(
                 if not math.isfinite(dur_bars) or dur_bars < 0:
                     raise ValueError(f"Invalid note length_bars {dur_bars!r}")
                 length = int(round(dur_bars * ticks_per_bar))
-            note_bytes.extend(
+            encoded_pairs.append((
+                pos,
                 encode_pattern_note(
                     position_ticks=pos,
                     length_ticks=length,
@@ -211,9 +212,11 @@ def _encode_pattern_events(
                     slide=bool(n.get("slide", False)),
                     porta=bool(n.get("porta", False)),
                     muted=bool(n.get("muted", False)),
-                )
-            )
-        chunks.append(enc(224, bytes(note_bytes)))
+                ),
+            ))
+        encoded_pairs.sort(key=lambda pair: pair[0])
+        note_bytes = b"".join(raw for _, raw in encoded_pairs)
+        chunks.append(enc(224, note_bytes))
     return b"".join(chunks)
 
 
@@ -239,7 +242,7 @@ def _expand_sections(
             markers.append(marker)
         pat_items = sec.get("patterns") or []
         for lane_offset, item in enumerate(pat_items, start=1):
-            if isinstance(item, int):
+            if isinstance(item, int) and not isinstance(item, bool):
                 pat_idx = item
                 track = lane_offset
                 pat_len = float(sec.get("pattern_bars", min(bars, default_pattern_bars)))
@@ -249,8 +252,8 @@ def _expand_sections(
                 pat_len = float(item.get("length_bars", min(bars, default_pattern_bars)))
             else:
                 raise ValueError("Section pattern entry must be an int pattern index or dict")
-            if pat_len <= 0:
-                raise ValueError("Section pattern length_bars must be > 0")
+            if not math.isfinite(pat_len) or pat_len < 0.0625:
+                raise ValueError("Section pattern length_bars must be finite and >= 0.0625")
             # Tile the pattern cleanly across the section's bars.
             rem = bars
             cur = cursor_bar
@@ -264,6 +267,8 @@ def _expand_sections(
                 })
                 cur += clip_len
                 rem -= clip_len
+                if len(placements) > 4096:
+                    raise ValueError("Expanded section placements exceed safety limit (4096 clips)")
         cursor_bar += bars
     return placements, markers
 
@@ -316,69 +321,93 @@ def _build_fresh_flp_bytes(
     body.extend(enc(99, 0))
     body.extend(enc(241, s_enc("Arrangement", True)))
 
+    _FL_TRACK_TAIL_66 = bytes.fromhex(
+        "4851560000000000010000803ff0ffffff0000000000000000000500000000000000"
+        "010000000000000000000000000000ffffffffffffffff010000000000000000"
+    )
     if track_names:
         for k_str, label in sorted(track_names.items(), key=lambda kv: int(kv[0])):
             t_idx = int(k_str)
             if t_idx < 1 or t_idx > 500:
                 raise ValueError(f"Playlist track index out of range: {t_idx}")
-            body.extend(enc(238, struct.pack("<I", t_idx)))
+            body.extend(enc(238, struct.pack("<I", t_idx) + _FL_TRACK_TAIL_66))
             body.extend(enc(239, s_enc(str(label), True)))
 
     if placements:
         clip_buf = bytearray()
         ticks_per_bar = ppq * beats_per_bar
         for item in placements:
-            pat_num = int(item["pattern"])
             lane = int(item.get("track", 1))
             if "position_ticks" in item:
                 pos_ticks = int(item["position_ticks"])
             else:
-                pos_ticks = int(round((float(item.get("start_bar", 1.0)) - 1.0) * ticks_per_bar))
+                sb = float(item.get("start_bar", 1.0))
+                if not math.isfinite(sb) or sb < 1.0:
+                    raise ValueError(f"Placement start_bar must be finite and >= 1.0, got {sb!r}")
+                pos_ticks = int(round((sb - 1.0) * ticks_per_bar))
             if "length_ticks" in item:
                 len_ticks = int(item["length_ticks"])
             else:
-                len_ticks = int(round(float(item.get("length_bars", 4.0)) * ticks_per_bar))
+                lb = float(item.get("length_bars", 4.0))
+                if not math.isfinite(lb) or lb <= 0:
+                    raise ValueError(f"Placement length_bars must be finite and > 0, got {lb!r}")
+                len_ticks = max(1, int(round(lb * ticks_per_bar)))
             repeat = int(item.get("repeat", 1))
-            step = (
-                int(item["step_ticks"])
-                if "step_ticks" in item
-                else int(round(float(item.get("step_bars", 0.0)) * ticks_per_bar)) or len_ticks
-            )
+            if isinstance(item.get("repeat", 1), bool) or not 1 <= repeat <= 512:
+                raise ValueError(f"Placement repeat must be 1..512, got {repeat}")
+            if "step_ticks" in item:
+                step = int(item["step_ticks"])
+            elif "step_bars" in item:
+                stb = float(item["step_bars"])
+                if not math.isfinite(stb) or stb <= 0:
+                    raise ValueError(f"Placement step_bars must be finite and > 0, got {stb!r}")
+                step = max(1, int(round(stb * ticks_per_bar)))
+            else:
+                step = len_ticks
+            if step <= 0:
+                raise ValueError("Placement step must be positive")
+            is_channel_clip = "channel" in item and "pattern" not in item
             for rep in range(repeat):
-                clip_buf.extend(
-                    flp_writer._build_pattern_clip(
-                        88,
-                        500,
-                        pattern=pat_num,
-                        track=lane,
-                        position_ticks=pos_ticks + rep * step,
-                        length_ticks=len_ticks,
-                        template=None,
+                if is_channel_clip:
+                    clip_buf.extend(
+                        flp_writer._build_channel_clip(
+                            88,
+                            500,
+                            channel=int(item["channel"]),
+                            track=lane,
+                            position_ticks=pos_ticks + rep * step,
+                            length_ticks=len_ticks,
+                            ppq=ppq,
+                        )
                     )
-                )
+                else:
+                    clip_buf.extend(
+                        flp_writer._build_pattern_clip(
+                            88,
+                            500,
+                            pattern=int(item["pattern"]),
+                            track=lane,
+                            position_ticks=pos_ticks + rep * step,
+                            length_ticks=len_ticks,
+                            template=None,
+                        )
+                    )
         body.extend(enc(233, bytes(clip_buf)))
     else:
         body.extend(enc(233, b""))
 
-    ticks_per_bar = ppq * beats_per_bar
-    for m in markers:
-        pos_ticks = (
-            int(m["position_ticks"])
-            if "position_ticks" in m
-            else int(round((float(m.get("bar", 1.0)) - 1.0) * ticks_per_bar))
-        )
-        body.extend(enc(148, flp_writer._MARKER_BASE + pos_ticks))
-        if "numerator" in m and "denominator" in m:
-            body.extend(enc(33, int(m["numerator"])))
-            body.extend(enc(34, int(m["denominator"])))
-        body.extend(enc(205, s_enc(str(m["name"]), True)))
+    expanded_markers = flp_writer._expand_markers(markers, ppq, beats_per_bar)
+    if expanded_markers:
+        body.extend(flp_writer._build_marker_events(expanded_markers, unicode=True))
 
-    # 5. Mixer track definitions (Master + highest referenced insert, at least 16 inserts).
+    # 5. Mixer track definitions (Master + inserts + Current, matching FL 26 Empty.flp flags & Master routing).
     max_insert = 16
     for ch in ch_specs:
         mt = ch.get("mixer_track")
-        if isinstance(mt, int) and mt > max_insert:
-            max_insert = mt
+        if mt is not None and not isinstance(mt, bool):
+            mt_i = int(mt)
+            if mt_i > max_insert:
+                max_insert = mt_i
     mixer_map: dict[int, str] = {}
     if mixer_tracks:
         for k_str, label in mixer_tracks.items():
@@ -388,13 +417,18 @@ def _build_fresh_flp_bytes(
             mixer_map[idx] = str(label)
             if idx > max_insert:
                 max_insert = idx
+    body.extend(enc(103, max_insert + 2))  # Master + inserts + Current
     for idx in range(0, max_insert + 1):
         label = mixer_map.get(idx)
         if idx == 0 and not label:
             label = "Master"
         if label:
             body.extend(enc(204, s_enc(label, True)))
-        body.extend(enc(236, bytes(12)))  # minimal mixer track params chunk
+        # Match FL Studio 26 Empty.flp: Master flags=0x0C (FX on + active), inserts flags=0x4C + route to Master (235).
+        flags = 0x0C if idx == 0 else 0x4C
+        body.extend(enc(236, struct.pack("<III", 0, flags, 0)))
+        if idx > 0:
+            body.extend(enc(235, b"\x01"))
 
     header = b"FLhd" + struct.pack("<IHHH", 6, 0, len(ch_specs), ppq)
     return header + b"FLdt" + struct.pack("<I", len(body)) + bytes(body)
@@ -416,18 +450,21 @@ def _patch_existing_flp_bytes(
     beats_per_bar: float = 4.0,
 ) -> bytes:
     """Enrich an existing `.flp` binary while preserving all untouched FL chunks verbatim."""
+    if tempo is not None and (not math.isfinite(tempo) or not 10.0 <= tempo <= 999.0):
+        raise ValueError("tempo must be finite and between 10 and 999 BPM")
     inspected = flp_parser._inspect(source_bytes)
     ppq = int(inspected["ppq"])
-    version_str = inspected.get("fl_version") or _DEFAULT_FL_VERSION
+    version_str = inspected.get("fl_version") or ""
     version = tuple(int(v) for v in __import__("re").findall(r"\d+", version_str)[:3])
     unicode = version >= (11, 5)
     enc = flp_writer._encode_event
     s_enc = flp_writer._encode_string
 
     events = list(flp_parser._iter_raw_events(memoryview(source_bytes)[22:]))
-    existing_ch_count = len(inspected["channels"])
+    existing_ch_count = (max((int(c["index"]) for c in inspected["channels"]), default=-1) + 1)
+    existing_pat_ids = {int(p["index"]) for p in inspected["patterns"]}
     extra_channels = list(channels or [])
-    extra_patterns = list(patterns or [])
+    extra_patterns = [p for p in (patterns or []) if int(p["index"]) not in existing_pat_ids]
 
     # Rebuild body: replace tempo/metadata if provided, insert new channels after last channel,
     # insert new patterns before arrangements/mixer.
@@ -567,6 +604,8 @@ def build_flp(
         all_markers.extend(sec_markers)
 
     if src_file is not None:
+        if src_file.stat().st_size > flp_parser._MAX_BYTES:
+            raise ValueError("source_path exceeds the 256 MiB FLP limit")
         built = _patch_existing_flp_bytes(
             src_file.read_bytes(),
             tempo=tempo,
@@ -601,6 +640,8 @@ def build_flp(
     verified = flp_parser._inspect(built)
     if not verified.get("ok"):
         raise ValueError(f"Round-trip FLP verification failed: {verified.get('error')}")
+    if verified.get("warnings"):
+        raise ValueError(f"Round-trip FLP verification warnings: {verified['warnings']}")
 
     if not dry_run:
         out_file.parent.mkdir(parents=True, exist_ok=True)

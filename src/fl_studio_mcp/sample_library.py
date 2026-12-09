@@ -68,6 +68,9 @@ def normalize_note(note: str) -> str | None:
     return canon if canon in _NOTE_NAMES else None
 
 
+_ACRONYM_SKIP = frozenset({"FM", "AM", "GM", "DB", "FX", "EQ", "BPM", "DM", "EM", "CM"})
+
+
 def _parse_filename_hints(path: Path) -> dict[str, Any]:
     stem = path.stem
     parent = path.parent.name
@@ -98,8 +101,13 @@ def _parse_filename_hints(path: Path) -> dict[str, Any]:
     key_scale: str | None = None
     for m_key in _KEY_RE.finditer(stem):
         raw_note = m_key.group("note")
-        qual = (m_key.group("qual") or "").lower()
+        qual_raw = m_key.group("qual") or ""
+        qual = qual_raw.lower()
         oct_s = m_key.group("oct")
+        whole = (raw_note + qual_raw).upper()
+        # Avoid matching common all-caps audio acronyms like FM_Bass, AM_Loop, GM_Snare, DB_Kick.
+        if whole in _ACRONYM_SKIP and (raw_note + qual_raw).isupper() and not oct_s:
+            continue
         # Require either sharp/flat, scale quality, octave, or standalone uppercase letter to avoid matching words like "a".
         if not (len(raw_note) == 2 or qual or oct_s or (raw_note.isupper() and len(stem) <= 24)):
             continue
@@ -115,8 +123,16 @@ def _parse_filename_hints(path: Path) -> dict[str, Any]:
     return {"category": category, "bpm": bpm, "root_note": root_note, "key_scale": key_scale}
 
 
-def _read_wav_mono_stdlib(path: Path, max_seconds: float = 12.0) -> tuple[list[float], int, int, float]:
-    """Decode PCM WAV (8/16/24/32-bit) or IEEE float32 WAV using pure stdlib."""
+_MAX_WAV_BYTES = 128 * 1024 * 1024
+
+
+def _read_wav_mono_stdlib(path: Path, max_seconds: float = 12.0) -> tuple[list[float], int, int, int, float]:
+    """Decode PCM WAV (8/16/24/32-bit) or IEEE float32/extensible WAV using pure stdlib.
+
+    Returns `(samples, orig_sr, analysis_sr, channels, duration_sec)`.
+    """
+    if path.stat().st_size > _MAX_WAV_BYTES:
+        raise ValueError("WAV file exceeds 128 MiB indexing limit")
     with path.open("rb") as fh:
         header = fh.read(12)
         if len(header) < 12 or header[:4] != b"RIFF" or header[8:12] != b"WAVE":
@@ -132,17 +148,18 @@ def _read_wav_mono_stdlib(path: Path, max_seconds: float = 12.0) -> tuple[list[f
             read_frames = min(total_frames, int(sr * max_seconds))
             raw = wf.readframes(read_frames)
     except wave.Error:
-        # Handle IEEE float32 WAV (format tag 3), which stdlib `wave` rejects.
+        # Handle IEEE float32 / WAVE_FORMAT_EXTENSIBLE WAV, which stdlib `wave` rejects.
         return _read_float32_wav_stdlib(path, max_seconds=max_seconds)
 
     if sr < 4000 or ch < 1 or not raw:
-        return [], sr, ch, duration
+        return [], sr, sr, ch, duration
 
-    samples: list[float] = []
-    # Decimate stride if sample rate is high to keep pure-Python DSP fast.
-    stride = 1 if len(raw) // (ch * sw) <= 44100 else max(1, (len(raw) // (ch * sw)) // 44100)
     frame_bytes = ch * sw
     frame_count = len(raw) // frame_bytes
+    # Keep analysis_sr >= 8000 Hz so pitch and high-band Goertzel stay accurate on long files.
+    max_stride = max(1, sr // 8000)
+    stride = min(max_stride, max(1, sr // 22050))
+    samples: list[float] = []
 
     if sw == 2:
         for i in range(0, frame_count, stride):
@@ -177,13 +194,16 @@ def _read_wav_mono_stdlib(path: Path, max_seconds: float = 12.0) -> tuple[list[f
     else:
         raise ValueError(f"Unsupported WAV sample width: {sw}")
 
-    return samples, max(1, sr // stride), ch, duration
+    return samples, sr, max(1, sr // stride), ch, duration
 
 
-def _read_float32_wav_stdlib(path: Path, max_seconds: float = 12.0) -> tuple[list[float], int, int, float]:
+def _read_float32_wav_stdlib(path: Path, max_seconds: float = 12.0) -> tuple[list[float], int, int, int, float]:
+    if path.stat().st_size > _MAX_WAV_BYTES:
+        raise ValueError("WAV file exceeds 128 MiB indexing limit")
     data = path.read_bytes()
     pos = 12
     fmt_tag = ch = sr = bits = 0
+    sub_tag = 0
     audio_bytes = b""
     while pos + 8 <= len(data):
         cid = data[pos : pos + 4]
@@ -193,46 +213,92 @@ def _read_float32_wav_stdlib(path: Path, max_seconds: float = 12.0) -> tuple[lis
         pos += csize + (csize & 1)
         if cid == b"fmt " and len(chunk) >= 16:
             fmt_tag, ch, sr, _br, _ba, bits = struct.unpack_from("<HHIIHH", chunk, 0)
+            if fmt_tag == 0xFFFE and len(chunk) >= 40:
+                sub_tag = struct.unpack_from("<H", chunk, 24)[0]
         elif cid == b"data":
             audio_bytes = chunk
             break
-    if fmt_tag != 3 or bits != 32 or ch < 1 or sr < 4000:
+    eff_tag = sub_tag if fmt_tag == 0xFFFE else fmt_tag
+    if eff_tag not in (1, 3) or ch < 1 or sr < 4000:
         raise ValueError(f"Unsupported WAV format tag={fmt_tag}, bits={bits}")
-    frame_bytes = ch * 4
+    sw = bits // 8
+    if eff_tag == 3 and bits != 32:
+        raise ValueError(f"Unsupported float WAV bit depth: {bits}")
+    if eff_tag == 1 and sw not in (1, 2, 3, 4):
+        raise ValueError(f"Unsupported PCM WAV bit depth: {bits}")
+
+    frame_bytes = ch * sw
     total_frames = len(audio_bytes) // frame_bytes
     duration = total_frames / sr
     read_frames = min(total_frames, int(sr * max_seconds))
-    stride = 1 if read_frames <= 44100 else max(1, read_frames // 44100)
+    max_stride = max(1, sr // 8000)
+    stride = min(max_stride, max(1, sr // 22050))
     samples: list[float] = []
     for i in range(0, read_frames, stride):
         off = i * frame_bytes
         acc = 0.0
         for c in range(ch):
-            acc += struct.unpack_from("<f", audio_bytes, off + c * 4)[0]
+            if eff_tag == 3:
+                acc += struct.unpack_from("<f", audio_bytes, off + c * 4)[0]
+            elif sw == 2:
+                acc += struct.unpack_from("<h", audio_bytes, off + c * 2)[0] / 32768.0
+            elif sw == 3:
+                b0, b1, b2 = audio_bytes[off + c * 3 : off + c * 3 + 3]
+                val = b0 | (b1 << 8) | (b2 << 16)
+                if val & 0x800000:
+                    val -= 0x1000000
+                acc += val / 8388608.0
+            elif sw == 4:
+                acc += struct.unpack_from("<i", audio_bytes, off + c * 4)[0] / 2147483648.0
+            else:
+                acc += (audio_bytes[off + c] - 128) / 128.0
         samples.append(acc / ch)
-    return samples, max(1, sr // stride), ch, duration
+    return samples, sr, max(1, sr // stride), ch, duration
 
 
 _OGG_WAV_TAGS = frozenset({0x674F, 0x6750, 0x6751, 0x676F, 0x6770, 0x6771})
 
 
 def _extract_embedded_ogg(path: Path) -> bytes | None:
-    """Extract an embedded Ogg Vorbis stream from FL Studio's Ogg-in-WAV (0x674F/0x6750) container."""
+    """Extract the exact Ogg Vorbis `data` chunk from FL Studio's Ogg-in-WAV (0x674F/0x6750) container."""
     try:
-        raw = path.read_bytes()
+        if path.stat().st_size > _MAX_WAV_BYTES:
+            return None
+        with path.open("rb") as fh:
+            head = fh.read(12)
+            if len(head) < 12 or head[:4] != b"RIFF" or head[8:12] != b"WAVE":
+                return None
+            fmt_tag = None
+            while True:
+                chdr = fh.read(8)
+                if len(chdr) < 8:
+                    break
+                cid = chdr[:4]
+                csize = struct.unpack_from("<I", chdr, 4)[0]
+                if cid == b"fmt ":
+                    body = fh.read(min(csize, 64))
+                    if len(body) >= 2:
+                        fmt_tag = struct.unpack_from("<H", body, 0)[0]
+                    rem = csize - len(body) + (csize & 1)
+                    if rem > 0:
+                        fh.seek(rem, os.SEEK_CUR)
+                elif cid == b"data":
+                    if fmt_tag not in _OGG_WAV_TAGS:
+                        return None
+                    payload = fh.read(csize)
+                    ogg_pos = payload.find(b"OggS")
+                    if ogg_pos < 0:
+                        return None
+                    return payload[ogg_pos:]
+                else:
+                    fh.seek(csize + (csize & 1), os.SEEK_CUR)
     except OSError:
         return None
-    if len(raw) < 48 or raw[:4] != b"RIFF" or raw[8:12] != b"WAVE":
-        return None
-    # Verify fmt tag or direct OggS signature inside the RIFF payload.
-    ogg_pos = raw.find(b"OggS", 12)
-    if ogg_pos < 0:
-        return None
-    return raw[ogg_pos:]
+    return None
 
 
-def _load_audio_mono(path: Path, max_seconds: float = 12.0) -> tuple[Any, int, int, float, bool]:
-    """Return `(samples, sample_rate, channels, duration_sec, is_numpy)`."""
+def _load_audio_mono(path: Path, max_seconds: float = 12.0) -> tuple[Any, int, int, int, float, bool]:
+    """Return `(samples, orig_sr, analysis_sr, channels, duration_sec, is_numpy)`."""
     # Prefer fast numpy + soundfile when installed (handles WAV/FLAC/OGG/MP3 + FL Ogg-in-WAV).
     have_soundfile = False
     try:
@@ -247,7 +313,7 @@ def _load_audio_mono(path: Path, max_seconds: float = 12.0) -> tuple[Any, int, i
             n_read = min(fh.frames, int(sr * max_seconds))
             arr = fh.read(n_read, dtype="float32", always_2d=True)
         mono = arr.mean(axis=1) if arr.size else np.empty(0, dtype=np.float32)
-        return mono, sr, ch, duration, True
+        return mono, sr, sr, ch, duration, True
     except Exception:
         pass
 
@@ -266,13 +332,13 @@ def _load_audio_mono(path: Path, max_seconds: float = 12.0) -> tuple[Any, int, i
                     n_read = min(fh.frames, int(sr * max_seconds))
                     arr = fh.read(n_read, dtype="float32", always_2d=True)
                 mono = arr.mean(axis=1) if arr.size else np.empty(0, dtype=np.float32)
-                return mono, sr, ch, duration, True
+                return mono, sr, sr, ch, duration, True
             raise RuntimeError(
                 "FL Studio Ogg-compressed WAV (0x674F/0x6750) requires optional `[audio]` dependencies "
                 "(`soundfile`/`numpy`). Install with: pip install \"flmcp-studio[audio]\""
             )
-        samples, sr, ch, duration = _read_wav_mono_stdlib(path, max_seconds=max_seconds)
-        return samples, sr, ch, duration, False
+        samples, orig_sr, analysis_sr, ch, duration = _read_wav_mono_stdlib(path, max_seconds=max_seconds)
+        return samples, orig_sr, analysis_sr, ch, duration, False
 
     raise RuntimeError(
         f"Reading {path.suffix} requires optional `[audio]` dependencies (`soundfile`/`numpy`). "
@@ -350,7 +416,7 @@ def _freq_to_note(freq_hz: float) -> tuple[str, int]:
 def _extract_features(path: Path) -> dict[str, Any]:
     """Compute acoustic + filename features for a single audio file."""
     hints = _parse_filename_hints(path)
-    samples, sr, ch, duration, is_np = _load_audio_mono(path)
+    samples, orig_sr, sr, ch, duration, is_np = _load_audio_mono(path)
 
     if is_np:
         import numpy as np
@@ -358,13 +424,15 @@ def _extract_features(path: Path) -> dict[str, Any]:
         n = int(len(samples))
         if n == 0:
             raise ValueError("Audio file contains zero frames")
+        if not np.isfinite(samples).all():
+            raise ValueError("Audio contains non-finite (NaN/Inf) samples")
         abs_s = np.abs(samples)
         peak = float(abs_s.max())
         rms = float(math.sqrt(float(np.mean(samples * samples))))
         peak_idx = int(np.argmax(abs_s))
         attack_ms = round((peak_idx / sr) * 1000.0, 2) if sr > 0 else 0.0
 
-        # FFT spectral features on up to 65536 samples.
+        # FFT spectral features on up to 65536 samples centered near peak energy.
         fft_len = min(65536, 1 << (n - 1).bit_length()) if n >= 256 else max(256, n)
         seg = samples[:fft_len]
         if len(seg) < fft_len:
@@ -380,21 +448,27 @@ def _extract_features(path: Path) -> dict[str, Any]:
         mid_ratio = float(pwr[(freqs >= 600) & (freqs < 2500)].sum() / total_p)
         high_ratio = float(pwr[freqs >= 2500].sum() / total_p)
 
-        # Autocorrelation pitch on downsampled window if filename lacked root note or it's tonal/808.
+        # Autocorrelation pitch on downsampled window centered around peak energy (handles fade-ins!).
         step = max(1, sr // 8000)
-        ds = samples[::step][:1600].tolist()
+        ds_all = samples[::step]
+        ds_peak = min(len(ds_all) - 1, peak_idx // step) if len(ds_all) else 0
+        w_start = max(0, min(max(0, len(ds_all) - 1600), ds_peak - 200))
+        ds = ds_all[w_start : w_start + 1600].tolist()
         f0_hz, tonality = _estimate_pitch_autocorr(ds, max(1, sr // step))
     else:
         n = len(samples)
         if n == 0:
             raise ValueError("Audio file contains zero frames")
+        if not all(math.isfinite(x) for x in samples):
+            raise ValueError("Audio contains non-finite (NaN/Inf) samples")
         peak = max(abs(x) for x in samples)
         rms = math.sqrt(sum(x * x for x in samples) / n)
         peak_idx = max(range(n), key=lambda i: abs(samples[i]))
         attack_ms = round((peak_idx / sr) * 1000.0, 2) if sr > 0 else 0.0
 
         # Probe representative frequencies across bands with Goertzel.
-        probe = samples[: min(n, 4096)]
+        probe_start = max(0, min(max(0, n - 4096), peak_idx - 512))
+        probe = samples[probe_start : probe_start + min(n, 4096)]
         band_freqs = {
             "sub": (40.0, 65.0, 90.0),
             "low_mid": (150.0, 280.0, 450.0),
@@ -420,7 +494,10 @@ def _extract_features(path: Path) -> dict[str, Any]:
         high_ratio = band_p["high"] / total_p
 
         step = max(1, sr // 8000)
-        ds = samples[::step][:1600]
+        ds_all = samples[::step]
+        ds_peak = min(len(ds_all) - 1, peak_idx // step) if ds_all else 0
+        w_start = max(0, min(max(0, len(ds_all) - 1600), ds_peak - 200))
+        ds = ds_all[w_start : w_start + 1600]
         f0_hz, tonality = _estimate_pitch_autocorr(ds, max(1, sr // step))
 
     rms_dbfs = round(20.0 * math.log10(rms), 2) if rms > 1e-9 else -96.0
@@ -472,7 +549,7 @@ def _extract_features(path: Path) -> dict[str, Any]:
         "folder": path.parent.name,
         "category": category,
         "duration_sec": round(duration, 3),
-        "sample_rate": int(sr),
+        "sample_rate": int(orig_sr),
         "channels": int(ch),
         "rms_dbfs": rms_dbfs,
         "peak_dbfs": peak_dbfs,
@@ -492,44 +569,55 @@ def _extract_features(path: Path) -> dict[str, Any]:
     }
 
 
-def _open_db(db_path: Path | None = None) -> sqlite3.Connection:
+def _open_db(db_path: Path | None = None, *, read_only: bool = False) -> sqlite3.Connection:
     target = db_path or paths.sample_index_db_path()
+    if read_only:
+        conn = sqlite3.connect(f"{target.resolve().as_uri()}?mode=ro", uri=True, timeout=10.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 10000")
+        return conn
     target.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(target))
-    conn.row_factory = sqlite3.Row
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS samples (
-            path TEXT PRIMARY KEY,
-            mtime_ns INTEGER NOT NULL,
-            size_bytes INTEGER NOT NULL,
-            filename TEXT NOT NULL,
-            folder TEXT NOT NULL,
-            category TEXT NOT NULL,
-            duration_sec REAL NOT NULL,
-            sample_rate INTEGER NOT NULL,
-            channels INTEGER NOT NULL,
-            rms_dbfs REAL NOT NULL,
-            peak_dbfs REAL NOT NULL,
-            crest_db REAL NOT NULL,
-            centroid_hz REAL NOT NULL,
-            sub_ratio REAL NOT NULL,
-            low_mid_ratio REAL NOT NULL,
-            mid_ratio REAL NOT NULL,
-            high_ratio REAL NOT NULL,
-            attack_ms REAL NOT NULL,
-            tonality REAL NOT NULL,
-            root_note TEXT,
-            root_midi INTEGER,
-            key_scale TEXT,
-            bpm REAL,
-            feature_vec TEXT NOT NULL
+    conn = sqlite3.connect(str(target), timeout=10.0)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA busy_timeout = 10000")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS samples (
+                path TEXT PRIMARY KEY,
+                mtime_ns INTEGER NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                filename TEXT NOT NULL,
+                folder TEXT NOT NULL,
+                category TEXT NOT NULL,
+                duration_sec REAL NOT NULL,
+                sample_rate INTEGER NOT NULL,
+                channels INTEGER NOT NULL,
+                rms_dbfs REAL NOT NULL,
+                peak_dbfs REAL NOT NULL,
+                crest_db REAL NOT NULL,
+                centroid_hz REAL NOT NULL,
+                sub_ratio REAL NOT NULL,
+                low_mid_ratio REAL NOT NULL,
+                mid_ratio REAL NOT NULL,
+                high_ratio REAL NOT NULL,
+                attack_ms REAL NOT NULL,
+                tonality REAL NOT NULL,
+                root_note TEXT,
+                root_midi INTEGER,
+                key_scale TEXT,
+                bpm REAL,
+                feature_vec TEXT NOT NULL
+            )
+            """
         )
-        """
-    )
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_samples_cat ON samples(category)")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_samples_root ON samples(root_note)")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_samples_bpm ON samples(bpm)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_samples_cat ON samples(category)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_samples_root ON samples(root_note)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_samples_bpm ON samples(bpm)")
+    except Exception:
+        conn.close()
+        raise
     return conn
 
 
@@ -567,16 +655,15 @@ def index_samples(
             row["path"]: (row["mtime_ns"], row["size_bytes"])
             for row in conn.execute("SELECT path, mtime_ns, size_bytes FROM samples")
         }
-        scanned = 0
+        analyzed = 0
         for root in roots:
             for dirpath, _dirnames, filenames in os.walk(root):
                 for fname in filenames:
-                    if scanned >= max_files:
+                    if analyzed >= max_files:
                         break
                     p = Path(dirpath) / fname
                     if p.suffix.lower() not in AUDIO_EXTENSIONS:
                         continue
-                    scanned += 1
                     try:
                         st = p.stat()
                     except OSError:
@@ -587,6 +674,7 @@ def index_samples(
                     if prev is not None and prev == (st.st_mtime_ns, st.st_size):
                         skipped += 1
                         continue
+                    analyzed += 1
                     try:
                         feat = _extract_features(p)
                     except Exception as exc:
@@ -610,14 +698,14 @@ def index_samples(
                             feat["rms_dbfs"], feat["peak_dbfs"], feat["crest_db"], feat["centroid_hz"],
                             feat["sub_ratio"], feat["low_mid_ratio"], feat["mid_ratio"], feat["high_ratio"],
                             feat["attack_ms"], feat["tonality"], feat["root_note"], feat["root_midi"],
-                            feat["key_scale"], feat["bpm"], json.dumps(feat["feature_vec"]),
+                            feat["key_scale"], feat["bpm"], json.dumps(feat["feature_vec"], allow_nan=False),
                         ),
                     )
                     if prev is None:
                         indexed += 1
                     else:
                         updated += 1
-                if scanned >= max_files:
+                if analyzed >= max_files:
                     break
 
         if prune_missing and folders is None:
@@ -691,6 +779,8 @@ def search_samples(
     """Search the local semantic sample index by text, category, pitch/key, BPM, character, or audio similarity."""
     if limit < 1:
         raise ValueError("limit must be >= 1")
+    if not math.isfinite(bpm_tolerance) or bpm_tolerance < 0:
+        raise ValueError("bpm_tolerance must be finite and >= 0")
     target_db = db_path or paths.sample_index_db_path()
     if not target_db.is_file():
         return {
@@ -733,7 +823,7 @@ def search_samples(
         sql += " WHERE " + " AND ".join(where)
 
     q_words = [w for w in query.strip().casefold().split() if w]
-    conn = _open_db(target_db)
+    conn = _open_db(target_db, read_only=True)
     try:
         rows = conn.execute(sql, params).fetchall()
     finally:
