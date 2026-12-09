@@ -23,9 +23,47 @@ from typing import Any
 
 from . import flp_parser, flp_writer
 
-_DEFAULT_FL_VERSION = "26.1.0.5528"
+_DEFAULT_FL_VERSION = "24.2.99.4720"
+_DEFAULT_FL_BUILD = 4720
+_DEFAULT_CLIP_STRIDE = 80
 _DEFAULT_PPQ = 96
 _DEFAULT_CHANNEL_COLOR_BGR = 0x006A645C  # neutral FL gray-blue
+
+# Canonical FL Studio 24.2–26 binary defaults extracted from FL's factory `Empty.flp`
+# so standalone `.flp` files open and render cleanly on FL Studio 2024–2026 without warnings.
+_FL_PROJ_237_DEFAULT = bytes.fromhex("538c412c4d85e440000000d290a2643f")
+_FL_CHAN_212_DEFAULT = bytes.fromhex(
+    "0000000000000000ffffffff0000000050000000000000000000000000000000"
+    "00000000c2000000160100000000000000000000"
+)
+_FL_CHAN_209_DEFAULT = bytes.fromhex("0000000000190000000000000400000090000000")
+_FL_CHAN_219_DEFAULT = bytes.fromhex("001900001027000000000000000100000000000000000000")  # pan=6400, vol=10000
+_FL_CHAN_229_DEFAULT = bytes.fromhex("0000000000320000000000000000000000000000")
+_FL_CHAN_221_DEFAULT = bytes.fromhex("000000003403000000")
+_FL_CHAN_215_DEFAULT = bytes.fromhex(
+    "ffffffff0000000000000001ffffffff3c0000000000803f0000803f0000803f"
+    "0000803f0000803f0000000001000000ffffffff000400003000000000000000"
+    "a705000000000000000100000000000000000000000000000000000001000000"
+    "0000000000000000000000000000000002000000feffffffffffffff00000000"
+    "0000000000000000000000000000f03f0000000000000000ffffffff00010000"
+    "000000000000e03f"
+)
+_FL_CHAN_228_A = bytes.fromhex("64000000000000000000000000000000")
+_FL_CHAN_228_B = bytes.fromhex("3c000000000000000000000000000000")
+_FL_CHAN_218_A = bytes.fromhex(
+    "000000000000000064000000204e0000204e00003075000032000000204e0000"
+    "0000000064000000204e000000000000b680000000000000000000000000000000000000"
+)
+_FL_CHAN_218_B = bytes.fromhex(
+    "140000000000000064000000204e0000204e00003075000032000000204e0000"
+    "0000000064000000204e000000000000b68000000000000000000000000000009bffffff"
+)
+_FL_TRACK_TAIL_66 = bytes.fromhex(
+    "4851560000000000010000803ff0ffffff0000000000000000000500000000000000"
+    "010000000000000000000000000000ffffffffffffffff010000000000000000"
+)
+_FL_ARR_242_DEFAULT = bytes.fromhex("000000000000000000000000000000a0999919400000000010000000")
+_FL_TAIL_243_DEFAULT = bytes.fromhex("feffffff00000000")
 
 _CHANNEL_KIND_TO_TYPE = {
     "sampler": 0,
@@ -146,18 +184,56 @@ def _encode_channel_events(
 
     enc = flp_writer._encode_event
     s_enc = flp_writer._encode_string
+    is_audio_clip = ch_type == 4
+    fx_track = mixer_track if mixer_track is not None else 0
     chunks = [
-        enc(64, index),                         # FL_NewChan (uint16)
-        enc(21, ch_type),                       # FL_ChanType (uint8: 0=Sampler, 2=Generator, 4=AudioClip)
-        enc(201, s_enc(plugin, unicode)),       # FL_PluginName
-        enc(203, s_enc(name, unicode)),         # FL_ChanName
-        enc(128, color_bgr),                    # FL_Color (uint32 BGR)
-        enc(0, 1),                              # FL_ChanEnabled = 1
+        enc(64, index),                               # FL_NewChan (uint16)
+        enc(21, ch_type),                             # FL_ChanType (0=Sampler, 2=Generator, 4=AudioClip)
+        enc(201, s_enc(plugin, unicode)),             # FL_PluginName
+        enc(212, _FL_CHAN_212_DEFAULT),               # FL_PluginWindow / channel flags
+        enc(203, s_enc(name, unicode)),               # FL_ChanName
+        enc(155, 0),
+        enc(128, color_bgr),                          # FL_Color (uint32 BGR)
+        enc(41, 1 if is_audio_clip else 0),
+        enc(0, 1),                                    # FL_ChanEnabled = 1
+        enc(209, _FL_CHAN_209_DEFAULT),               # FL_BasicChanParams
+        enc(138, 0x00800080),
+        enc(139, 0x00010000),
+        enc(89, 0),
+        enc(97, 0x0080),
+        enc(48, 0),
+        enc(69, 0x0080),
+        enc(86, 0 if is_audio_clip else 0x0100),
+        enc(71, 0x0400),
+        enc(83, 0),
+        enc(74, 0),
+        enc(75, 0),
+        enc(76, 0),
+        enc(85, 0x0800),
+        enc(131, 0x00800000),
+        enc(70, 0),
+        enc(104, fx_track),                           # FL_FXTrack (int16)
+        enc(50, 1),
+        enc(219, _FL_CHAN_219_DEFAULT),               # FL_ChanTracking (pan=6400, vol=10000)
+        enc(229, _FL_CHAN_229_DEFAULT),
+        enc(221, _FL_CHAN_221_DEFAULT),
+        enc(215, _FL_CHAN_215_DEFAULT),               # FL_ChanParams (168 B)
+        enc(132, 0),
+        enc(144, 0),
+        enc(145, 0),
+        enc(32, 0),
+        enc(228, _FL_CHAN_228_A),
+        enc(228, _FL_CHAN_228_B),
+        enc(218, _FL_CHAN_218_A),
+        enc(218, _FL_CHAN_218_B),
+        enc(218, _FL_CHAN_218_A),
+        enc(218, _FL_CHAN_218_A),
+        enc(218, _FL_CHAN_218_A),
+        enc(143, 2 if is_audio_clip else 3),
+        enc(20, 0),
     ]
     if sample_path:
         chunks.append(enc(196, s_enc(sample_path, unicode)))  # FL_SamplePath
-    if mixer_track is not None:
-        chunks.append(enc(104, mixer_track))    # FL_FXTrack (int16)
     return b"".join(chunks)
 
 
@@ -298,15 +374,36 @@ def _build_fresh_flp_bytes(
     s_enc = flp_writer._encode_string
     body = bytearray()
 
-    # 1. Header metadata events (FL 26 UTF-16LE unicode mode).
+    # 1. Header metadata events (FL 24.2–26 UTF-16LE unicode mode, matching Empty.flp).
+    song_mode = 1 if placements else 0
+    ts_num = max(1, min(16, int(round(beats_per_bar))))
     body.extend(enc(199, (_DEFAULT_FL_VERSION + "\0").encode("ascii")))  # FL_Version
+    body.extend(enc(159, _DEFAULT_FL_BUILD))                             # FL_Build
+    body.extend(enc(169, 7))
+    body.extend(enc(28, 1))
+    body.extend(enc(37, 1))
     body.extend(enc(156, int(round(tempo * 1000.0))))                    # FL_FineTempo
-    if title:
-        body.extend(enc(194, s_enc(title, True)))
-    if author:
-        body.extend(enc(207, s_enc(author, True)))
-    if genre:
-        body.extend(enc(206, s_enc(genre, True)))
+    body.extend(enc(67, 1))                                              # FL_CurrentPatNum
+    body.extend(enc(9, song_mode))                                       # FL_LoopActive (1 = Song mode)
+    body.extend(enc(11, 0))                                              # FL_Shuffle
+    body.extend(enc(80, 0))                                              # FL_MainPitch
+    body.extend(enc(17, ts_num))                                         # FL_TimeSigNum
+    body.extend(enc(18, 4))                                              # FL_TimeSigDen
+    body.extend(enc(35, 1))
+    body.extend(enc(23, 0))
+    body.extend(enc(44, 1))
+    body.extend(enc(30, 1))
+    body.extend(enc(10, song_mode))                                      # Song/Pattern mode flag
+    body.extend(enc(194, s_enc(title or "", True)))
+    body.extend(enc(206, s_enc(genre or "", True)))
+    body.extend(enc(207, s_enc(author or "", True)))
+    body.extend(enc(167, 0))
+    body.extend(enc(202, s_enc("", True)))
+    body.extend(enc(195, s_enc("", True)))
+    body.extend(enc(237, _FL_PROJ_237_DEFAULT))
+    body.extend(enc(231, s_enc("Unsorted", True)))
+    body.extend(enc(146, -1))
+    body.extend(enc(216, b""))
 
     # 2. Channels (ensure at least one Sampler channel if none specified).
     ch_specs = list(channels) if channels else [{"name": "Sampler", "kind": "sampler", "mixer_track": 1}]
@@ -317,27 +414,29 @@ def _build_fresh_flp_bytes(
     for pat in patterns:
         body.extend(_encode_pattern_events(pat, ppq=ppq, beats_per_bar=beats_per_bar, unicode=True))
 
-    # 4. Arrangement 0 (Playlist tracks, clips, timeline markers).
+    # 4. Arrangement 0 (clips BEFORE tracks, matching FL 24.2–26 Empty.flp).
     body.extend(enc(99, 0))
     body.extend(enc(241, s_enc("Arrangement", True)))
+    body.extend(enc(36, 0))
 
-    _FL_TRACK_TAIL_66 = bytes.fromhex(
-        "4851560000000000010000803ff0ffffff0000000000000000000500000000000000"
-        "010000000000000000000000000000ffffffffffffffff010000000000000000"
-    )
+    max_track_idx = 16
+    track_name_map: dict[int, str] = {}
     if track_names:
-        for k_str, label in sorted(track_names.items(), key=lambda kv: int(kv[0])):
+        for k_str, label in track_names.items():
             t_idx = int(k_str)
             if t_idx < 1 or t_idx > 500:
                 raise ValueError(f"Playlist track index out of range: {t_idx}")
-            body.extend(enc(238, struct.pack("<I", t_idx) + _FL_TRACK_TAIL_66))
-            body.extend(enc(239, s_enc(str(label), True)))
+            track_name_map[t_idx] = str(label)
+            if t_idx > max_track_idx:
+                max_track_idx = t_idx
 
     if placements:
         clip_buf = bytearray()
         ticks_per_bar = ppq * beats_per_bar
         for item in placements:
             lane = int(item.get("track", 1))
+            if lane > max_track_idx and lane <= 500:
+                max_track_idx = lane
             if "position_ticks" in item:
                 pos_ticks = int(item["position_ticks"])
             else:
@@ -371,7 +470,7 @@ def _build_fresh_flp_bytes(
                 if is_channel_clip:
                     clip_buf.extend(
                         flp_writer._build_channel_clip(
-                            88,
+                            _DEFAULT_CLIP_STRIDE,
                             500,
                             channel=int(item["channel"]),
                             track=lane,
@@ -383,7 +482,7 @@ def _build_fresh_flp_bytes(
                 else:
                     clip_buf.extend(
                         flp_writer._build_pattern_clip(
-                            88,
+                            _DEFAULT_CLIP_STRIDE,
                             500,
                             pattern=int(item["pattern"]),
                             track=lane,
@@ -396,11 +495,25 @@ def _build_fresh_flp_bytes(
     else:
         body.extend(enc(233, b""))
 
+    for t_idx in range(1, max_track_idx + 1):
+        body.extend(enc(238, struct.pack("<I", t_idx) + _FL_TRACK_TAIL_66))
+        if t_idx in track_name_map:
+            body.extend(enc(239, s_enc(track_name_map[t_idx], True)))
+        body.extend(enc(43, 0))
+
     expanded_markers = flp_writer._expand_markers(markers, ppq, beats_per_bar)
     if expanded_markers:
         body.extend(flp_writer._build_marker_events(expanded_markers, unicode=True))
 
-    # 5. Mixer track definitions (Master + inserts + Current, matching FL 26 Empty.flp flags & Master routing).
+    body.extend(enc(242, _FL_ARR_242_DEFAULT))
+    body.extend(enc(100, 0))
+    body.extend(enc(29, 1))
+    body.extend(enc(39, 1))
+    body.extend(enc(40, 0))
+    body.extend(enc(31, 0))
+    body.extend(enc(38, 1))
+
+    # 5. Mixer track definitions (Master + inserts + Current, matching FL 24.2–26 Empty.flp).
     max_insert = 16
     for ch in ch_specs:
         mt = ch.get("mixer_track")
@@ -417,18 +530,32 @@ def _build_fresh_flp_bytes(
             mixer_map[idx] = str(label)
             if idx > max_insert:
                 max_insert = idx
-    body.extend(enc(103, max_insert + 2))  # Master + inserts + Current
-    for idx in range(0, max_insert + 1):
+    total_mixer = max_insert + 2  # Master (0) + inserts (1..max_insert) + Current (max_insert + 1)
+    body.extend(enc(103, total_mixer))
+    for idx in range(total_mixer):
+        is_master = idx == 0
+        is_current = idx == total_mixer - 1
+        body.extend(enc(42, 0))
         label = mixer_map.get(idx)
-        if idx == 0 and not label:
+        if is_master and not label:
             label = "Master"
         if label:
             body.extend(enc(204, s_enc(label, True)))
-        # Match FL Studio 26 Empty.flp: Master flags=0x0C (FX on + active), inserts flags=0x4C + route to Master (235).
-        flags = 0x0C if idx == 0 else 0x4C
+        flags = 0x0C if (is_master or is_current) else 0x4C
         body.extend(enc(236, struct.pack("<III", 0, flags, 0)))
-        if idx > 0:
-            body.extend(enc(235, b"\x01"))
+        for slot in range(10):
+            body.extend(enc(98, slot))
+        if not is_master and not is_current:
+            body.extend(enc(235, b"\x01"))  # route insert to Master
+        body.extend(enc(165, 3))
+        body.extend(enc(166, 1))
+        body.extend(enc(49, 0))
+        body.extend(enc(154, -1))
+        body.extend(enc(147, 0 if is_master else -1))
+
+    body.extend(enc(133, 158))
+    body.extend(enc(243, _FL_TAIL_243_DEFAULT))
+    body.extend(enc(47, 0))
 
     header = b"FLhd" + struct.pack("<IHHH", 6, 0, len(ch_specs), ppq)
     return header + b"FLdt" + struct.pack("<I", len(body)) + bytes(body)
@@ -495,6 +622,9 @@ def _patch_existing_flp_bytes(
         if key == 156 and tempo is not None:
             new_body.extend(enc(156, int(round(tempo * 1000.0))))
             wrote_tempo = True
+            continue
+        if key in (9, 10) and placements:
+            new_body.extend(enc(key, 1))
             continue
         if key in meta_values and meta_values[key] is not None:
             new_body.extend(enc(key, s_enc(str(meta_values[key]), unicode)))

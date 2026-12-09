@@ -144,8 +144,9 @@ def _build_channel_clip(
     if stride >= 24:
         buf[16:24] = _CHANNEL_CLIP_TAIL_16_24
     if stride >= 32:
-        length_beats = float(length_ticks) / float(max(1, ppq))
-        struct.pack_into("<ff", buf, 24, 0.0, length_beats)
+        # FL Studio encodes untrimmed Audio Clip start/end offsets as (-1.0, -1.0)
+        # (0xBF800000, 0xBF800000); verified against FL 25/26 NewStuff.flp and live FL64 render.
+        struct.pack_into("<ff", buf, 24, -1.0, -1.0)
     if stride >= 56:
         struct.pack_into("<f", buf, 52, 1.0)
     if stride >= 72:
@@ -178,8 +179,13 @@ def _expand_placements(
         if not isinstance(item, dict):
             raise ValueError(f"placement[{idx}] must be an object")
         pattern = item.get("pattern")
+        channel = item.get("channel")
         track = item.get("track", 1)
-        if isinstance(pattern, bool) or not isinstance(pattern, int):
+        is_channel_clip = channel is not None and pattern is None
+        if is_channel_clip:
+            if isinstance(channel, bool) or not isinstance(channel, int):
+                raise ValueError(f"placement[{idx}] requires integer 'channel' (0-based)")
+        elif isinstance(pattern, bool) or not isinstance(pattern, int):
             raise ValueError(f"placement[{idx}] requires integer 'pattern' (1-based)")
         if isinstance(track, bool) or not isinstance(track, int):
             raise ValueError(f"placement[{idx}] requires integer 'track' (1-based)")
@@ -220,12 +226,16 @@ def _expand_placements(
             raise ValueError(f"placement[{idx}] step must be positive")
 
         for r in range(repeat):
-            expanded.append({
-                "pattern": pattern,
+            entry: dict[str, int] = {
                 "track": track,
                 "position_ticks": start_tick + r * step_tick,
                 "length_ticks": length_tick,
-            })
+            }
+            if is_channel_clip:
+                entry["channel"] = channel
+            else:
+                entry["pattern"] = pattern
+            expanded.append(entry)
     return expanded
 
 
@@ -358,7 +368,14 @@ def arrange_flp(
         used_stride = stride
         used_template = template is not None
         built = b"".join(
-            _build_pattern_clip(
+            _build_channel_clip(
+                stride, max_tracks,
+                channel=c["channel"], track=c["track"],
+                position_ticks=c["position_ticks"], length_ticks=c["length_ticks"],
+                ppq=ppq,
+            )
+            if "channel" in c and "pattern" not in c
+            else _build_pattern_clip(
                 stride, max_tracks, template=template,
                 pattern=c["pattern"], track=c["track"],
                 position_ticks=c["position_ticks"], length_ticks=c["length_ticks"],

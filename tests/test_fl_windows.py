@@ -37,6 +37,7 @@ def _fake_prompt(monkeypatch, buttons):
     prompt = 100
     children = [(200 + i, fl_windows.BUTTON_CLASS, "", 1) for i in range(len(buttons))]
     tops = {200 + i: top for i, top in enumerate(buttons)}
+    monkeypatch.setattr(fl_windows.sys, "platform", "win32")
     monkeypatch.setattr(fl_windows, "_user32", lambda: object())
     monkeypatch.setattr(fl_windows, "_fl_dialogs",
                         lambda _u: [(prompt, fl_windows.RECORD_PROMPT_TITLE)])
@@ -60,6 +61,7 @@ def test_answer_record_prompt_refuses_unexpected_layout(monkeypatch):
 
 
 def test_answer_record_prompt_without_prompt(monkeypatch):
+    monkeypatch.setattr(fl_windows.sys, "platform", "win32")
     monkeypatch.setattr(fl_windows, "_user32", lambda: object())
     monkeypatch.setattr(fl_windows, "_fl_dialogs", lambda _u: [(1, "Confirm")])
     assert fl_windows.answer_record_prompt(wait=0) is None

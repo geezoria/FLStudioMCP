@@ -130,8 +130,18 @@ def test_enrich_real_fl26_template_if_installed(tmp_path):
     inst = paths.fl_install_dir()
     if inst is None:
         pytest.skip("FL Studio not installed")
-    tpl = inst / "Data" / "Templates" / "Empty" / "Empty.flp"
-    if not tpl.is_file():
+    tpl = next(
+        (
+            cand
+            for cand in (
+                inst / "Data" / "Templates" / "Minimal" / "Empty" / "Empty.flp",
+                inst / "Data" / "Templates" / "Empty" / "Empty.flp",
+            )
+            if cand.is_file()
+        ),
+        None,
+    )
+    if tpl is None:
         pytest.skip("Empty.flp template not present")
     out = tmp_path / "from_fl26_empty.flp"
     res = flp_builder.build_flp(
@@ -146,6 +156,41 @@ def test_enrich_real_fl26_template_if_installed(tmp_path):
     )
     assert res["ok"] and not res["verified"]["warnings"]
     assert res["verified"]["tempo"] == 174.0
+
+
+def test_fresh_flp_binary_invariants_match_fl26_runtime(tmp_path):
+    import struct
+
+    out = tmp_path / "standalone_audio_clip.flp"
+    res = flp_builder.build_flp(
+        out,
+        tempo=140.0,
+        channels=[
+            {"name": "Drums", "kind": "audio_clip", "sample_path": str(tmp_path / "drums.wav"), "mixer_track": 1},
+        ],
+        placements=[{"channel": 0, "track": 1, "start_bar": 1.0, "length_bars": 4.0}],
+        track_names={"1": "Drums"},
+        mixer_tracks={"1": "Drums"},
+        dry_run=False,
+    )
+    assert res["ok"]
+    raw = out.read_bytes()
+    dlen = struct.unpack_from("<I", raw, 18)[0]
+    evs = list(flp_parser._iter_raw_events(raw[22 : 22 + dlen]))
+    keys = [k for k, _, _ in evs]
+    # Required FL 24.2–26 structural events: build id, Song Mode (9 & 10 = 1), channel params (215 & 219),
+    # 70-byte tracks (238), and exact mixer track count matching ev 103 (Master + 16 inserts + Current = 18).
+    assert 159 in keys and 215 in keys and 219 in keys and 237 in keys
+    ev9 = next(d for k, d, _ in evs if k == 9)
+    ev10 = next(d for k, d, _ in evs if k == 10)
+    assert ev9 == b"\x01" and ev10 == b"\x01"
+    ev103 = struct.unpack("<H", next(d for k, d, _ in evs if k == 103))[0]
+    ev236 = [d for k, d, _ in evs if k == 236]
+    assert ev103 == len(ev236) == 18
+    # Audio Clip offset bytes [24:32] must be (-1.0, -1.0) so FL plays the untrimmed audio clip.
+    ev233 = next(d for k, d, _ in evs if k == 233)
+    assert len(ev233) == 80
+    assert struct.unpack_from("<ff", ev233, 24) == (-1.0, -1.0)
 
 
 def test_flp_build_via_compact_router(tmp_path, monkeypatch):

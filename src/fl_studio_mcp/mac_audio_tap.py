@@ -514,7 +514,9 @@ def capture_coreaudio_tap(
             )
         except subprocess.TimeoutExpired as exc:
             raise RuntimeError(
-                "CoreAudio Process Tap timed out — check for a macOS 'System Audio Recording Only' permission prompt."
+                "CoreAudio Process Tap timed out — approve the macOS 'System Audio Recording Only' "
+                "permission in System Settings > Privacy & Security > Screen & System Audio Recording "
+                "(x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture)."
             ) from exc
         except OSError as exc:
             raise RuntimeError(f"Could not execute CoreAudio Process Tap helper ({binary}): {exc}") from exc

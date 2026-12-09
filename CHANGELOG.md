@@ -19,9 +19,9 @@ All notable changes to fLMCP are documented here. This project adheres to
   auto-assign and enable `fLMCP Bridge` on macOS, plus inspect macOS Accessibility permission
   (`AXIsProcessTrusted`) and CoreAudio Process Tap readiness in `flmcp doctor`.
 - **Hands-free macOS Accessibility & modal dialog handling (`fl_windows.py`).** Added
-  `macos_accessibility_trusted()`, macOS `open_dialogs()` detection, macOS `answer_record_prompt()`
-  dismissal for FL's Recording modal dialog, and Accessibility menu-item lookup with `Cmd+Opt+Y`
-  fallback in `_mac_piano_roll_script`.
+  `macos_accessibility_trusted()`, macOS `open_dialogs()` detection (including sheets and
+  custom-drawn modal titles), macOS `answer_record_prompt()` dismissal for FL's Recording modal
+  dialog, and `Cmd+Opt+Y` piano-roll script triggering in `_mac_piano_roll_script`.
 - **Factory Plugin Database & Audio Units (AU) discovery (`plugin_database.py`).** `plugin_search`
   now merges FL Studio's factory bundle `Data/Patches/Plugin database` alongside the user's
   `Plugin database` (including `Installed/Effects/AU` and `Installed/Generators/AU` on macOS).

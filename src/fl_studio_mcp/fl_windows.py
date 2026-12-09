@@ -41,7 +41,7 @@ MAC_FL_BUNDLE_ID = "com.image-line.flstudio"
 MAC_ACCESSIBILITY_SETTINGS_URL = (
     "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
 )
-_MAC_MODAL_TITLES = frozenset({"recording", "confirm", "warning", "error", "save changes"})
+_MAC_MODAL_TITLES = ("Recording", "Confirm", "Warning", "Error", "Save changes")
 
 
 def macos_accessibility_trusted() -> bool:
@@ -65,6 +65,7 @@ def macos_accessibility_trusted() -> bool:
 def _mac_open_dialogs() -> list[str]:
     if not macos_accessibility_trusted():
         return []
+    title_checks = " or ".join(f'wName is "{t}"' for t in _MAC_MODAL_TITLES)
     script = f"""
 tell application "System Events"
     set matches to (application processes whose bundle identifier is "{MAC_FL_BUNDLE_ID}")
@@ -84,7 +85,7 @@ tell application "System Events"
                 if rawSub is not missing value then set wSub to rawSub as text
             end try
             if wName is not "" then
-                if wSub is "AXSheet" or wSub is "AXSystemDialog" or wName is "{RECORD_PROMPT_TITLE}" or wName is "Confirm" or wName is "Warning" or wName is "Error" or wName is "Save changes" then
+                if wSub is "AXSheet" or wSub is "AXSystemDialog" or {title_checks} then
                     set end of outLines to wName
                 end if
             end if
