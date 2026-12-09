@@ -459,17 +459,30 @@ def _resolve_asset_path(raw: str, project_dir: Path, extra_dirs: list[Path]) -> 
         "%Data%": str(install / "Data" / "Patches") if install else "",
         "%UserData%": str(udd),
     }
+    def _to_path(raw_path: str) -> Path:
+        norm = raw_path.replace("\\", "/") if os.sep != "\\" else raw_path
+        return Path(os.path.expandvars(norm)).expanduser()
+
     expanded = text
     for token, target in replacements.items():
         if token.casefold() in expanded.casefold() and target:
             expanded = re.sub(re.escape(token), lambda _: target, expanded, flags=re.IGNORECASE)
-    expanded = os.path.expandvars(expanded)
-    cand = Path(expanded).expanduser()
+    cand = _to_path(expanded)
     if cand.is_file():
         return cand.resolve()
+    if "%flstudiofactorydata%" in text.casefold() and install:
+        alt_f = re.sub(
+            re.escape("%FLStudioFactoryData%"),
+            lambda _: str(install / "Data" / "Patches"),
+            text,
+            flags=re.IGNORECASE,
+        )
+        alt_fp = _to_path(alt_f)
+        if alt_fp.is_file():
+            return alt_fp.resolve()
     if "%flstudiouserdata%" in text.casefold():
         alt = re.sub(re.escape("%FLStudioUserData%"), lambda _: str(udd / "FL Studio"), text, flags=re.IGNORECASE)
-        alt_p = Path(os.path.expandvars(alt)).expanduser()
+        alt_p = _to_path(alt)
         if alt_p.is_file():
             return alt_p.resolve()
     if not cand.is_absolute():

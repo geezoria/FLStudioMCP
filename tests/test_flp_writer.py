@@ -176,8 +176,16 @@ def test_arrange_second_arrangement_and_legacy_marker_and_duplicate_diff(tmp_pat
     src = tmp_path / "multi.flp"
     src.write_bytes(_build_flp(body, channels=1, ppq=96))
     fake_install = tmp_path / "fl"
-    (fake_install / "Data" / "Patches").mkdir(parents=True)
+    (fake_install / "Data" / "Patches" / "Packs" / "Drums").mkdir(parents=True)
     (fake_install / "Data" / "Patches" / "test.wav").write_bytes(b"RIFF")
+    (fake_install / "Data" / "Patches" / "Packs" / "Drums" / "nested_kick.wav").write_bytes(b"RIFF")
+    monkeypatch.setattr(paths, "fl_install_dir", lambda: fake_install)
+    nested = flp_writer._resolve_asset_path(
+        r"%FLStudioFactoryData%\Data\Patches\Packs\Drums\nested_kick.wav",
+        tmp_path,
+        [],
+    )
+    assert nested == (fake_install / "Data" / "Patches" / "Packs" / "Drums" / "nested_kick.wav").resolve()
     monkeypatch.setattr(paths, "fl_install_dir", lambda: fake_install)
     assert flp_writer.audit_flp(src)["counts"]["found_samples"] == 1
 
