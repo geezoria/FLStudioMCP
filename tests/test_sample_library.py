@@ -111,3 +111,39 @@ def test_sample_tools_via_compact_router(tmp_path, monkeypatch):
             assert not found.is_error and found.structured_content["returned"] == 1
 
     run(exercise)
+
+
+def test_ogg_in_wav_fl_factory_sample_decodes_and_indexes(tmp_path):
+    """FL Studio factory `.wav` files wrap Ogg Vorbis streams inside RIFF WAVE (0x674F/0x6750)."""
+    import importlib.util
+    import pytest
+
+    if importlib.util.find_spec("soundfile") is None or importlib.util.find_spec("numpy") is None:
+        pytest.skip("soundfile/numpy not installed")
+    import io
+    import numpy as np
+    import soundfile as sf
+
+    # Synthesize real Ogg Vorbis bytes and wrap them in a 0x674F RIFF WAVE header like FL Studio does.
+    sr = 22050
+    t = np.linspace(0, 0.35, int(sr * 0.35), endpoint=False, dtype=np.float32)
+    wave_data = (0.7 * np.sin(2.0 * np.pi * 65.4 * t) * np.exp(-4.0 * t)).astype(np.float32)
+    buf = io.BytesIO()
+    sf.write(buf, wave_data, sr, format="OGG", subtype="VORBIS")
+    ogg_payload = buf.getvalue()
+    assert ogg_payload.startswith(b"OggS")
+
+    fmt_chunk = struct.pack("<4sIHHIIHH", b"fmt ", 16, 0x674F, 1, sr, sr * 2, 2, 16)
+    data_chunk = struct.pack("<4sI", b"data", len(ogg_payload)) + ogg_payload
+    riff = struct.pack("<4sI4s", b"RIFF", 4 + len(fmt_chunk) + len(data_chunk), b"WAVE") + fmt_chunk + data_chunk
+
+    pack = tmp_path / "FLFactoryOgg"
+    pack.mkdir()
+    ogg_wav = pack / "22in_Kick_C.wav"
+    ogg_wav.write_bytes(riff)
+    db = tmp_path / "ogg.sqlite3"
+
+    res = sample_library.index_samples(folders=[pack], db_path=db)
+    assert res["ok"] and res["new"] == 1 and res["errors"] == 0
+    found = sample_library.search_samples(category="kick", db_path=db)
+    assert found["returned"] == 1 and found["results"][0]["filename"] == "22in_Kick_C.wav"

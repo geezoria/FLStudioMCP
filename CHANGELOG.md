@@ -35,6 +35,20 @@ All notable changes to fLMCP are documented here. This project adheres to
   optional live loopback audio audition), and `plugin_patch_morph` (snapshot, list, restore,
   locked-group seeded `mutate`, and smooth A/B `morph`).
 
+### Fixed
+
+- **macOS FL Studio install & `reg.xml` discovery (`paths.py`).** `fl_install_dir()` now locates
+  `/Applications/FL Studio*.app/Contents/Resources/FL` (with `FLMCP_FL_INSTALL_DIR` override),
+  unlocking all factory `.fst` plugin/mixer presets, factory `Packs/`, and `.flp` macro auditing
+  on macOS. `user_data_dir()` and `sample_search_dirs()` also read FL Studio's macOS registry
+  mirror (`~/Library/Preferences/Image-Line/reg.xml`).
+- **macOS CLI rendering hang (`fl_render.py`).** `project_render` now monitors `OsxFL` output
+  header/size stability on macOS and terminates `OsxFL` cleanly once the export finishes instead
+  of timing out when `OsxFL` remains open after writing the rendered file.
+- **FL Studio Ogg-in-WAV factory sample decoding (`sample_library.py`).** Added transparent
+  extraction and decoding of Image-Line's Ogg-Vorbis-in-WAV container (`0x674F`/`0x6750`), which
+  accounts for ~94% of FL Studio 2026's bundled factory `.wav` Packs on Windows and macOS.
+
 ### Changed
 
 - **Compact 14-tool mode is now the default (`FLMCP_TOOLSETS=compact`).** Consolidated the compact

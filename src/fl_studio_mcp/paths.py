@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 _SHARED_PATHS_KEY = r"Software\Image-Line\Shared\Paths"
@@ -22,6 +23,68 @@ def _registry_path(name: str) -> str | None:
         return None
     if isinstance(value, str) and value.strip():
         return os.path.expandvars(value.strip())
+    return None
+
+
+def _mac_reg_xml_root() -> ET.Element | None:
+    """Load FL Studio's macOS registry mirror (`~/Library/Preferences/Image-Line/reg.xml`)."""
+    if sys.platform != "darwin":
+        return None
+    reg_file = Path.home() / "Library" / "Preferences" / "Image-Line" / "reg.xml"
+    if not reg_file.is_file():
+        return None
+    try:
+        return ET.parse(reg_file).getroot()
+    except (OSError, ET.ParseError):
+        return None
+
+
+def _mac_reg_find_key(root: ET.Element, parts: tuple[str, ...]) -> ET.Element | None:
+    """Walk nested `<Key Name="...">` nodes case-insensitively inside macOS `reg.xml`."""
+    # reg.xml wraps HKCU under <XMLReg><Key Name="Key1"><Key Name="HKEY_CURRENT_USER">...
+    node: ET.Element | None = None
+    for elem in root.iter("Key"):
+        if (elem.attrib.get("Name") or "").casefold() == "hkey_current_user":
+            node = elem
+            break
+    if node is None:
+        return None
+    for part in parts:
+        want = part.casefold()
+        nxt = None
+        for child in node:
+            if child.tag == "Key" and (child.attrib.get("Name") or "").casefold() == want:
+                nxt = child
+                break
+        if nxt is None:
+            return None
+        node = nxt
+    return node
+
+
+def _mac_reg_values(key_elem: ET.Element | None) -> dict[str, str]:
+    if key_elem is None:
+        return {}
+    out: dict[str, str] = {}
+    for child in key_elem:
+        if child.tag == "Value":
+            name = child.attrib.get("Name")
+            if name is not None:
+                val = child.attrib.get("Value")
+                if val is None:
+                    val = (child.text or "").strip()
+                out[name] = val
+    return out
+
+
+def _mac_shared_path(name: str) -> str | None:
+    root = _mac_reg_xml_root()
+    if root is None:
+        return None
+    vals = _mac_reg_values(_mac_reg_find_key(root, ("Software", "Image-Line", "Shared", "Paths")))
+    for k, v in vals.items():
+        if k.casefold() == name.casefold() and v.strip():
+            return os.path.expandvars(v.strip())
     return None
 
 
@@ -51,14 +114,14 @@ def user_data_dir() -> Path:
     """FL's user data folder (`Documents/Image-Line` by default).
 
     `FLMCP_USER_DATA_DIR` overrides it, for a folder set in FL's Options > File
-    settings that the registry doesn't show (or on macOS).
+    settings that the registry / macOS `reg.xml` doesn't show.
     """
     override = os.environ.get("FLMCP_USER_DATA_DIR")
     if override:
         return Path(os.path.expandvars(override)).expanduser()
-    shared_data = _registry_path("Shared data")
+    shared_data = _registry_path("Shared data") or _mac_shared_path("Shared data")
     if shared_data:
-        return Path(shared_data)
+        return Path(shared_data).expanduser()
     return documents_dir() / "Image-Line"
 
 
@@ -83,9 +146,21 @@ def plugin_database_dir() -> Path:
 
 
 def fl_install_dir() -> Path | None:
-    """FL Studio's install folder (the one with Data/ and Shared/), if the registry knows it."""
-    install = _registry_path("Install path")
-    return Path(install) if install else None
+    """FL Studio's install folder (the one with Data/ and Shared/) on Windows or macOS."""
+    override = os.environ.get("FLMCP_FL_INSTALL_DIR")
+    if override:
+        p = Path(os.path.expandvars(override)).expanduser()
+        return p if p.is_dir() else None
+    if sys.platform == "win32":
+        install = _registry_path("Install path")
+        return Path(install) if install else None
+    if sys.platform == "darwin":
+        apps = Path("/Applications")
+        if apps.is_dir():
+            for candidate in sorted(apps.glob("FL Studio*.app/Contents/Resources/FL"), reverse=True):
+                if candidate.is_dir():
+                    return candidate
+    return None
 
 
 def plugin_preset_dirs() -> list[tuple[str, Path]]:
@@ -158,6 +233,25 @@ def sample_search_dirs() -> list[Path]:
                             continue
         except OSError:
             pass
+    elif sys.platform == "darwin":
+        reg_root = _mac_reg_xml_root()
+        il_key = _mac_reg_find_key(reg_root, ("Software", "Image-Line")) if reg_root is not None else None
+        if il_key is not None:
+            fl_children = [
+                c for c in il_key
+                if c.tag == "Key" and (c.attrib.get("Name") or "").startswith("FL Studio ")
+            ]
+            for fl_node in sorted(fl_children, key=lambda n: n.attrib.get("Name", ""), reverse=True):
+                for leaf in ("Favorite dirs", "Search paths"):
+                    leaf_node = next(
+                        (c for c in fl_node if c.tag == "Key" and (c.attrib.get("Name") or "").casefold() == leaf.casefold()),
+                        None,
+                    )
+                    for val in _mac_reg_values(leaf_node).values():
+                        if val.strip() and not val.strip().isdigit():
+                            p = Path(os.path.expandvars(val.strip())).expanduser()
+                            if p.is_dir():
+                                candidates.append(p)
 
     seen: set[Path] = set()
     out: list[Path] = []

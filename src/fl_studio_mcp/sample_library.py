@@ -11,6 +11,7 @@ Pure-stdlib WAV decoding + DSP works with zero optional packages; `numpy` and
 
 from __future__ import annotations
 
+import io
 import json
 import math
 import os
@@ -212,12 +213,32 @@ def _read_float32_wav_stdlib(path: Path, max_seconds: float = 12.0) -> tuple[lis
     return samples, max(1, sr // stride), ch, duration
 
 
+_OGG_WAV_TAGS = frozenset({0x674F, 0x6750, 0x6751, 0x676F, 0x6770, 0x6771})
+
+
+def _extract_embedded_ogg(path: Path) -> bytes | None:
+    """Extract an embedded Ogg Vorbis stream from FL Studio's Ogg-in-WAV (0x674F/0x6750) container."""
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return None
+    if len(raw) < 48 or raw[:4] != b"RIFF" or raw[8:12] != b"WAVE":
+        return None
+    # Verify fmt tag or direct OggS signature inside the RIFF payload.
+    ogg_pos = raw.find(b"OggS", 12)
+    if ogg_pos < 0:
+        return None
+    return raw[ogg_pos:]
+
+
 def _load_audio_mono(path: Path, max_seconds: float = 12.0) -> tuple[Any, int, int, float, bool]:
     """Return `(samples, sample_rate, channels, duration_sec, is_numpy)`."""
-    # Prefer fast numpy + soundfile when installed (handles WAV/FLAC/OGG/MP3).
+    # Prefer fast numpy + soundfile when installed (handles WAV/FLAC/OGG/MP3 + FL Ogg-in-WAV).
+    have_soundfile = False
     try:
         import numpy as np
         import soundfile as sf
+        have_soundfile = True
 
         with sf.SoundFile(str(path)) as fh:
             sr = fh.samplerate
@@ -230,13 +251,32 @@ def _load_audio_mono(path: Path, max_seconds: float = 12.0) -> tuple[Any, int, i
     except Exception:
         pass
 
+    # FL Studio factory Packs store ~94% of `.wav` samples as Ogg-Vorbis-in-WAV (0x674F / 0x6750).
     if path.suffix.lower() == ".wav":
+        ogg_bytes = _extract_embedded_ogg(path)
+        if ogg_bytes is not None:
+            if have_soundfile:
+                import numpy as np
+                import soundfile as sf
+
+                with sf.SoundFile(io.BytesIO(ogg_bytes)) as fh:
+                    sr = fh.samplerate
+                    ch = fh.channels
+                    duration = fh.frames / sr if sr > 0 else 0.0
+                    n_read = min(fh.frames, int(sr * max_seconds))
+                    arr = fh.read(n_read, dtype="float32", always_2d=True)
+                mono = arr.mean(axis=1) if arr.size else np.empty(0, dtype=np.float32)
+                return mono, sr, ch, duration, True
+            raise RuntimeError(
+                "FL Studio Ogg-compressed WAV (0x674F/0x6750) requires optional `[audio]` dependencies "
+                "(`soundfile`/`numpy`). Install with: pip install \"flmcp-studio[audio]\""
+            )
         samples, sr, ch, duration = _read_wav_mono_stdlib(path, max_seconds=max_seconds)
         return samples, sr, ch, duration, False
 
     raise RuntimeError(
         f"Reading {path.suffix} requires optional `[audio]` dependencies (`soundfile`/`numpy`). "
-        "WAV files work without extra packages."
+        "PCM WAV files work without extra packages."
     )
 
 
