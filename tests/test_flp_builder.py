@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import struct
 from pathlib import Path
 
@@ -424,6 +425,127 @@ def test_build_flp_mixer_chain_from_real_fl26_fst(tmp_path):
     assert len(_ev225_payloads(out2)) == 1 and len(_ev225_payloads(out2)[0]) == len(first)
 
 
+def _old_slot(index: int, state: bytes = b"old-state") -> bytes:
+    from fl_studio_mcp import flp_writer
+
+    enc = flp_writer._encode_event
+    return enc(201, b"Old\0") + enc(212, _EV212) + enc(213, state) + enc(98, index)
+
+
+def _mixer_body(*tracks: bytes) -> bytes:
+    """A bare mixer section: one `ev 236` header per track, then the project tail."""
+    from fl_studio_mcp import flp_writer
+
+    enc = flp_writer._encode_event
+    return b"".join(enc(236, bytes(4)) + track for track in tracks) + enc(133, 158)
+
+
+def _track_segments(body: bytes) -> list[list[tuple[int, bytes]]]:
+    segments: list[list[tuple[int, bytes]]] = []
+    current: list[tuple[int, bytes]] | None = None
+    for key, _payload, raw in flp_parser._iter_raw_events(memoryview(body)):
+        if key == 236:
+            current = []
+            segments.append(current)
+        elif key in (225, 133):
+            current = None
+        elif current is not None:
+            current.append((key, bytes(raw)))
+    return segments
+
+
+def test_mixer_chain_graft_rewrites_ev53_slot_count():
+    from fl_studio_mcp import flp_writer, patch_mine
+
+    enc = flp_writer._encode_event
+    count2, count10 = enc(53, 2), enc(53, patch_mine._MAX_SLOTS)
+    name = enc(204, b"Bus\0")
+    body = _mixer_body(
+        count2 + _old_slot(0) + _old_slot(1),   # 0: count ahead of the slots
+        _old_slot(0) + count2 + _old_slot(1),   # 1: count between the slots
+        count2 + name,                          # 2: count, no slots yet
+        name,                                   # 3: neither
+        count2 + _old_slot(0),                  # 4: not grafted
+        b"",                                    # 5: hidden Current track
+    )
+    chains = flp_builder._resolve_mixer_chains({t: _synthetic_chain() for t in (0, 1, 2, 3)})
+    out = flp_builder._apply_mixer_chains(body, chains, unicode=True)
+    segs = _track_segments(out)
+    assert len(segs) == 6
+    for track in (0, 1, 2, 3):
+        keys = [k for k, _ in segs[track]]
+        assert keys.count(98) == patch_mine._MAX_SLOTS  # every slot is framed
+        assert b"old-state" not in b"".join(raw for _, raw in segs[track])
+    for track in (0, 1, 2):
+        counts = [raw for k, raw in segs[track] if k == 53]
+        assert counts == [count10], track  # one count, matching the emitted slots
+        assert segs[track][0] == (53, count10)  # and it stays ahead of the slots
+    assert segs[2][-1] == (204, name) and segs[3][-1] == (204, name)
+    assert 53 not in [k for k, _ in segs[3]]  # no count is invented for older projects
+    assert segs[4] == _track_segments(body)[4] and segs[4][0] == (53, count2)  # other tracks are untouched
+
+
+def test_mixer_chain_graft_keeps_ev53_through_build_flp(tmp_path):
+    from fl_studio_mcp import flp_writer
+
+    src = tmp_path / "src.flp"
+    flp_builder.build_flp(src, channels=[{"name": "Kick", "kind": "sampler", "mixer_track": 1}], dry_run=False)
+    data = src.read_bytes()
+    body = data[22:]
+    events = list(flp_parser._iter_raw_events(memoryview(body)))
+    headers = [i for i, (k, _p, _r) in enumerate(events) if k == 236]
+    patched = bytearray()
+    for i, (_k, _p, raw) in enumerate(events):
+        patched += bytes(raw)
+        if i == headers[1]:
+            patched += flp_writer._encode_event(53, 3)  # FL 26.1.99: mixer track 1 declares 3 slots
+    src.write_bytes(data[:18] + struct.pack("<I", len(patched)) + bytes(patched))
+
+    out = tmp_path / "out.flp"
+    res = flp_builder.build_flp(out, source_path=src, mixer_chains={1: _synthetic_chain()}, dry_run=False)
+    assert res["ok"] and flp_parser.inspect_flp(out)["warnings"] == []
+    assert _chains_by_track(out)[1] == ["Fruity Parametric EQ 2", "Fruity Reeverb 2"]
+    counts = [bytes(raw) for k, _p, raw in flp_parser._iter_raw_events(memoryview(out.read_bytes())[22:]) if k == 53]
+    assert counts == [flp_writer._encode_event(53, 10)]
+
+
+def test_mixer_chain_graft_refuses_legacy_tracks_without_ev98():
+    from fl_studio_mcp import flp_writer
+
+    enc = flp_writer._encode_event
+    legacy = enc(201, b"Old\0") + enc(212, _EV212) + enc(213, b"old-state")  # pre-FL 12: no ev 98
+    chains = flp_builder._resolve_mixer_chains({1: _synthetic_chain()})
+    for segment in (legacy, enc(213, b"old-state"), enc(53, 1) + enc(212, _EV212)):
+        with pytest.raises(ValueError, match="requires FL Studio 12\\+ projects with ev 98"):
+            flp_builder._apply_mixer_chains(_mixer_body(b"", segment, b"", b""), chains, unicode=False)
+    # A track with no plugin events at all still takes the chain.
+    out = flp_builder._apply_mixer_chains(_mixer_body(b"", enc(204, b"Bus\0"), b"", b""), chains, unicode=False)
+    assert [k for k, _ in _track_segments(out)[1]].count(98) == 10
+
+
+@pytest.mark.parametrize("version,base", [
+    ((20, 9, 2), 0x2000),
+    ((24, 1, 99), 0x2000),
+    ((24, 2), 0x7000),
+    ((26, 1, 7), 0x7000),
+    (None, 0x7000),
+    ((), 0x7000),
+])
+def test_chain_ev225_base_follows_the_target_version(version, base):
+    chains = flp_builder._resolve_mixer_chains({2: _synthetic_chain()})
+    merged = flp_builder._merge_chain_ev225(b"", chains, target_version=version)
+    ids = sorted(struct.unpack_from("<III", merged, i)[1] for i in range(0, len(merged), 12))
+    assert ids == sorted([_pid(2, 0, 3, base), _pid(2, 2, 5, base)])
+
+
+def test_chain_ev225_keeps_the_base_existing_records_use():
+    chains = flp_builder._resolve_mixer_chains({2: _synthetic_chain()})
+    existing = struct.pack("<III", 0, _pid(1, 0, 4, 0x2000), 9)
+    merged = flp_builder._merge_chain_ev225(existing, chains, target_version=(26, 1, 7))
+    ids = sorted(struct.unpack_from("<III", merged, i)[1] for i in range(0, len(merged), 12))
+    assert ids == sorted([_pid(1, 0, 4, 0x2000), _pid(2, 0, 3, 0x2000), _pid(2, 2, 5, 0x2000)])
+
+
 # ---------------------------------------------------------------------------
 # flp_transaction: graft / automation ops
 # ---------------------------------------------------------------------------
@@ -487,3 +609,53 @@ def test_transaction_begin_rejects_bad_beats_per_bar(tmp_path, bad):
     flp_builder.build_flp(proj, dry_run=False)
     with pytest.raises(ValueError, match="beats_per_bar"):
         FlpTransactionManager().begin(proj, beats_per_bar=bad)
+
+
+# --- fsc_scores: note validation and durable writes ---------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("note", "message"),
+    [
+        ({"midi": None, "time": 0}, r"note 1 needs a `midi` key"),
+        ({"time": 0}, r"note 1 needs a `midi` key"),
+        ({"midi": "C5", "time": 0}, r"note 1 `midi` must be an integer 0\.\.127, got 'C5'"),
+        ({"midi": [60], "time": 0}, r"note 1 `midi` must be an integer 0\.\.127"),
+    ],
+)
+def test_score_notes_without_a_usable_midi_raise_value_error(tmp_path, note, message):
+    from fl_studio_mcp import fsc_scores
+
+    notes = [{"midi": 60, "time": 0}, note]
+    with pytest.raises(ValueError, match=message):
+        fsc_scores.encode_score_notes(notes)
+    with pytest.raises(ValueError, match=message):
+        fsc_scores.write_fsc(tmp_path / "bad.fsc", notes)
+    assert list(tmp_path.iterdir()) == []  # nothing staged for a rejected Score
+
+
+def test_write_fsc_syncs_the_score_before_replacing_the_target(tmp_path, monkeypatch):
+    from fl_studio_mcp import fsc_scores
+
+    out = tmp_path / "Lead.fsc"
+    out.write_bytes(b"previous score")
+    events: list[tuple[str, object]] = []
+    real_fsync, real_replace = os.fsync, os.replace
+
+    def fsync(fd):
+        # The whole Score is already flushed to the staged file when it is synced.
+        staged = [p for p in tmp_path.iterdir() if p != out]
+        events.append(("fsync", [p.stat().st_size for p in staged]))
+        return real_fsync(fd)
+
+    def replace(src, dst):
+        events.append(("replace", Path(dst)))
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(fsc_scores.os, "fsync", fsync)
+    monkeypatch.setattr(fsc_scores.os, "replace", replace)
+    res = fsc_scores.write_fsc(out, [{"midi": 60, "time": 0}, {"midi": 64, "time": 1}])
+    assert res["ok"] and res["note_count"] == 2
+    assert events == [("fsync", [res["bytes"]]), ("replace", out)]
+    assert out.stat().st_size == res["bytes"] and list(tmp_path.iterdir()) == [out]
+    assert [n["midi"] for n in fsc_scores.read_fsc(out)["notes"]] == [60, 64]

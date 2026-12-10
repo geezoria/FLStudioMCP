@@ -244,9 +244,12 @@ def encode_score_notes(notes: list[dict[str, Any]], *, ppq: int = 96, beats_per_
     for i, note in enumerate(notes):
         if not isinstance(note, dict):
             raise ValueError(f"note {i} must be an object")
-        if "midi" not in note:
+        if note.get("midi") is None:
             raise ValueError(f"note {i} needs a `midi` key (0..127)")
-        midi = int(note["midi"])
+        try:
+            midi = int(note["midi"])
+        except (TypeError, ValueError):
+            raise ValueError(f"note {i} `midi` must be an integer 0..127, got {note['midi']!r}") from None
         pos, length = _note_ticks(note, ppq=ppq, beats_per_bar=beats_per_bar, index=i)
         velocity = _finite(note.get("velocity", 0.78), f"note {i} velocity")
         pan = _finite(note.get("pan", 0.0), f"note {i} pan")
@@ -326,6 +329,8 @@ def write_fsc(
     try:
         with os.fdopen(fd, "wb") as fh:
             fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
         os.replace(tmp_name, out)
     except Exception:
         try:

@@ -872,7 +872,8 @@ def _connect_rw(db: Path) -> sqlite3.Connection:
     return conn
 
 
-def _connect_ro(db: Path) -> sqlite3.Connection:
+def _connect_ro(db: Path) -> sqlite3.Connection | None:
+    """A read-only connection to the patch index, or None when `db` has no `patches` table yet."""
     conn: sqlite3.Connection | None = None
     try:
         conn = sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=10)
@@ -882,11 +883,21 @@ def _connect_ro(db: Path) -> sqlite3.Connection:
     except sqlite3.OperationalError:
         if conn is not None:
             conn.close()
-        # A WAL database without its -shm file can't always open read-only.
-        conn = sqlite3.connect(str(db), timeout=10)
+    # A WAL database without its -shm file can't always open read-only.
+    conn = sqlite3.connect(str(db), timeout=10)
+    try:
         conn.execute("PRAGMA busy_timeout=10000")
         conn.execute("PRAGMA query_only=1")
-        return conn
+        conn.execute("SELECT 1 FROM patches LIMIT 1")
+    except sqlite3.OperationalError as exc:
+        conn.close()
+        if "no such table" in str(exc).lower():
+            return None  # an empty or half-created file: same as no index at all
+        raise
+    except BaseException:
+        conn.close()
+        raise
+    return conn
 
 
 def _default_roots(include_factory: bool, include_user: bool, include_flps: bool) -> list[tuple[str, Path]]:
@@ -1095,9 +1106,10 @@ def search_patches(query: str = "", *, kind: str | None = None, plugin: str | No
     role tags or path. `kind` is `channel` / `mixer` or a `source_kind`; `plugin` matches a
     plugin name by substring; `role` is one role tag. Results carry metadata, not states."""
     db = Path(db_path).expanduser() if db_path else default_db_path()
-    if not db.is_file():
-        return {"ok": True, "db_path": str(db), "count": 0, "results": [],
+    no_index = {"ok": True, "db_path": str(db), "count": 0, "results": [],
                 "hint": "No patch index yet; run index_patches first."}
+    if not db.is_file():
+        return no_index
     where: list[str] = []
     args: list[Any] = []
     if kind:
@@ -1129,6 +1141,8 @@ def search_patches(query: str = "", *, kind: str | None = None, plugin: str | No
     sql += " CASE origin WHEN 'user' THEN 0 WHEN 'custom' THEN 1 ELSE 2 END, name COLLATE NOCASE, id LIMIT ?"
     cap = max(1, min(200, int(limit)))
     conn = _connect_ro(db)
+    if conn is None:
+        return no_index
     try:
         conn.row_factory = sqlite3.Row
         rows = conn.execute(sql, [*args, *order_args, cap]).fetchall()
@@ -1147,6 +1161,8 @@ def get_patch_graft(patch_id: int, *, target_version: Any = DEFAULT_TARGET_VERSI
     if not db.is_file():
         raise ValueError("No patch index yet; run index_patches first")
     conn = _connect_ro(db)
+    if conn is None:
+        raise ValueError("No patch index yet; run index_patches first")
     try:
         conn.row_factory = sqlite3.Row
         row = conn.execute("SELECT * FROM patches WHERE id = ?", (int(patch_id),)).fetchone()

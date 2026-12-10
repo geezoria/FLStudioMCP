@@ -413,6 +413,10 @@ def _expand_sections(
 
 _MAX_CHAIN_TRACK = 125  # FL 2024–2026: Master + 125 inserts
 _SLOT_EVENT_KEYS = frozenset({201, 212, 203, 155, 128, 41, 213, 98})
+_LEGACY_PLUGIN_KEYS = frozenset({201, 212, 213})  # plugin events of a slot, with or without `ev 98`
+_EV_SLOT_COUNT = 53  # FL 26.1.99+: how many FX slots the mixer track's events describe
+_EV225_MODERN_SINCE = (24, 2)  # first FL whose `ev 225` plugin records use base 0x7000
+_EV225_BASE_LEGACY = 0x2000
 
 
 def _resolve_mixer_chains(
@@ -478,12 +482,30 @@ def _chain_ev225(graft: dict[str, Any]) -> bytes:
     return patch_mine._as_bytes(raw, "ev225_raw")
 
 
-def _merge_chain_ev225(existing: bytes, chains: dict[int, dict[str, Any]]) -> bytes:
+def _ev225_base_for_version(target_version: tuple[int, ...] | None) -> int:
+    """The plugin-parameter base a project of `target_version` uses when it has no records yet.
+
+    FL 24.2+ (and fresh or unversioned projects) use `0x7000`; older projects use `0x2000`.
+    """
+    from . import patch_mine  # lazy
+
+    if target_version and tuple(target_version) < _EV225_MODERN_SINCE:
+        return _EV225_BASE_LEGACY
+    return patch_mine._PLUG_BASE_MODERN
+
+
+def _merge_chain_ev225(
+    existing: bytes,
+    chains: dict[int, dict[str, Any]],
+    *,
+    target_version: tuple[int, ...] | None = None,
+) -> bytes:
     """Merge every chain's `ev 225` records into `existing`, dropping stale slot records first.
 
     Slot-scope records already in `existing` for a grafted track belong to the plugins
     the graft replaces, so they go; track-level records (volume, pan, EQ, sends) stay
-    unless the preset overrides them.
+    unless the preset overrides them. The records keep the base `existing` already uses;
+    when it has no plugin-range records, the base follows the project's `target_version`.
     """
     from . import patch_mine  # lazy
 
@@ -498,6 +520,8 @@ def _merge_chain_ev225(existing: bytes, chains: dict[int, dict[str, Any]]) -> by
                 continue
             kept += merged[i * 12:(i + 1) * 12]
         merged = bytes(kept)
+    if orig_base is None:
+        orig_base = _ev225_base_for_version(target_version)
     for track in sorted(chains):
         merged = patch_mine.merge_ev225_records(
             merged, _chain_ev225(chains[track]), target_insert=track, target_base=orig_base,
@@ -505,8 +529,19 @@ def _merge_chain_ev225(existing: bytes, chains: dict[int, dict[str, Any]]) -> by
     return merged
 
 
-def _apply_mixer_chains(body: bytes, chains: dict[int, dict[str, Any]], *, unicode: bool) -> bytes:
-    """Replace the FX-slot block of each grafted mixer track and merge `ev 225` (existing project)."""
+def _apply_mixer_chains(
+    body: bytes,
+    chains: dict[int, dict[str, Any]],
+    *,
+    unicode: bool,
+    target_version: tuple[int, ...] | None = None,
+) -> bytes:
+    """Replace the FX-slot block of each grafted mixer track and merge `ev 225` (existing project).
+
+    A track's `ev 53` slot count (FL 26.1.99+) is rewritten to the number of slots the
+    graft emits. Projects older than FL 12 keep plugins on a track without `ev 98` slot
+    framing; those are refused, because the old plugins would stay behind the new slots.
+    """
     if not chains:
         return body
     from . import patch_mine  # lazy
@@ -520,7 +555,10 @@ def _apply_mixer_chains(body: bytes, chains: dict[int, dict[str, Any]], *, unico
     ev225_pos = next((i for i in range(track_pos[-1], len(keys)) if keys[i] == 225), None)
     mixer_end = ev225_pos if ev225_pos is not None else len(keys)
 
+    emitted_slots = patch_mine._MAX_SLOTS  # build_mixer_slot_events always writes every slot
+    slot_count_event = enc(_EV_SLOT_COUNT, emitted_slots)
     replace: dict[int, tuple[int, bytes]] = {}  # start index -> (end index exclusive, new bytes)
+    rewrite: dict[int, bytes] = {}  # event index -> replacement event
     for track, graft in chains.items():
         if track >= len(track_pos):
             raise ValueError(f"mixer_chains track {track} is past the project's {len(track_pos)} mixer tracks")
@@ -530,16 +568,28 @@ def _apply_mixer_chains(body: bytes, chains: dict[int, dict[str, Any]], *, unico
             )
         seg_start = track_pos[track] + 1
         seg_end = track_pos[track + 1] if track + 1 < len(track_pos) else mixer_end
-        block = patch_mine.build_mixer_slot_events(graft["slots"], unicode=unicode)
+        block = patch_mine.build_mixer_slot_events(graft["slots"], unicode=unicode, total_slots=emitted_slots)
+        count_pos = [i for i in range(seg_start, seg_end) if keys[i] == _EV_SLOT_COUNT]
         last98 = next((i for i in range(seg_end - 1, seg_start - 1, -1) if keys[i] == 98), None)
         if last98 is None:
-            replace[seg_start] = (seg_start, block)  # no slot events yet: insert after 236
+            if any(keys[i] in _LEGACY_PLUGIN_KEYS for i in range(seg_start, seg_end)):
+                raise ValueError("Mixer chain grafting requires FL Studio 12+ projects with ev 98 FX slot framing")
+            for i in count_pos:
+                rewrite[i] = slot_count_event
+            # No slot events yet: insert after 236, and after the slot count when there is one.
+            insert_at = count_pos[-1] + 1 if count_pos else seg_start
+            replace[insert_at] = (insert_at, block)
             continue
         first = next(i for i in range(seg_start, last98 + 1) if keys[i] in _SLOT_EVENT_KEYS)
+        if any(first < i < last98 for i in count_pos):
+            block = slot_count_event + block  # a count between the old slots would go with them
+        for i in count_pos:
+            if not first < i < last98:
+                rewrite[i] = slot_count_event
         replace[first] = (last98 + 1, block)
 
     existing225 = bytes(events[ev225_pos][1]) if ev225_pos is not None else b""
-    ev225 = enc(225, _merge_chain_ev225(existing225, chains))
+    ev225 = enc(225, _merge_chain_ev225(existing225, chains, target_version=target_version))
     insert225_at = None
     if ev225_pos is None:
         tail_keys = (133, 243, 47)
@@ -561,7 +611,7 @@ def _apply_mixer_chains(body: bytes, chains: dict[int, dict[str, Any]], *, unico
         if i == ev225_pos:
             out += ev225
         else:
-            out += events[i][2]
+            out += rewrite.get(i, events[i][2])
         i += 1
     if len(events) in replace:
         out += replace[len(events)][1]
@@ -872,7 +922,9 @@ def _patch_existing_flp_bytes(
 
     chains = _resolve_mixer_chains(mixer_chains, target_version=version or None)
     if chains:
-        new_body = bytearray(_apply_mixer_chains(bytes(new_body), chains, unicode=unicode))
+        new_body = bytearray(_apply_mixer_chains(
+            bytes(new_body), chains, unicode=unicode, target_version=version or None,
+        ))
 
     total_ch = existing_ch_count + len(extra_channels)
     size, fmt, _old_cnt, hdr_ppq = struct.unpack_from("<IHHH", source_bytes, 4)

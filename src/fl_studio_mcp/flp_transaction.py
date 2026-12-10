@@ -31,6 +31,7 @@ import logging
 import math
 import os
 import re
+import stat
 import sys
 import tempfile
 import threading
@@ -54,6 +55,7 @@ MAX_OPS_PER_TRANSACTION = 500
 UNSAVED_HINT = (
     "Save the project once in FL Studio (Ctrl+S / Cmd+S) so it has a real .flp path on disk, then retry."
 )
+AMBIGUOUS_HINT = "Multiple recent .flp files share this filename; pass project_path explicitly."
 
 SUPPORTED_OPS: dict[str, tuple[str, ...]] = {
     "set_tempo": ("tempo",),
@@ -133,7 +135,8 @@ def _ordered_mru_paths(values: dict[str, str]) -> list[str]:
     return out
 
 
-def _windows_mru_values() -> list[list[str]]:
+def _windows_mru_groups() -> list[tuple[int, list[str]]]:
+    """`(FL version rank, MRU paths)` per FL Studio registry key, newest FL version first."""
     import winreg
 
     groups: list[tuple[tuple[int, str], list[str]]] = []
@@ -171,10 +174,15 @@ def _windows_mru_values() -> list[list[str]]:
                         i += 1
                 groups.append((paths.fl_version_sort_key(fl_name), _ordered_mru_paths(values)))
     groups.sort(key=lambda g: g[0], reverse=True)
-    return [g[1] for g in groups]
+    return [(key[0], mru) for key, mru in groups]
 
 
-def _mac_mru_values(reg_xml: Path) -> list[list[str]]:
+def _windows_mru_values() -> list[list[str]]:
+    return [mru for _rank, mru in _windows_mru_groups()]
+
+
+def _mac_mru_groups(reg_xml: Path) -> list[tuple[int, list[str]]]:
+    """`(FL version rank, MRU paths)` per FL Studio key of a `reg.xml`, newest FL version first."""
     import xml.etree.ElementTree as ET
 
     from . import mac_reg
@@ -188,13 +196,58 @@ def _mac_mru_values(reg_xml: Path) -> list[list[str]]:
     il_node = mac_reg._find_image_line_node(tree.getroot())
     if il_node is None:
         return []
-    groups: list[list[str]] = []
-    for _ver, _name, fl_node in mac_reg._fl_version_nodes(il_node):  # newest first
+    groups: list[tuple[int, list[str]]] = []
+    for _ver, fl_name, fl_node in mac_reg._fl_version_nodes(il_node):  # newest first
         for sub in ("MRU", "MRU List"):
             key = mac_reg._find_child_key(fl_node, sub)
             if key is not None:
-                groups.append(_ordered_mru_paths(mac_reg._get_values(key)))
+                groups.append((paths.fl_version_sort_key(fl_name)[0], _ordered_mru_paths(mac_reg._get_values(key))))
     return groups
+
+
+def _mac_mru_values(reg_xml: Path) -> list[list[str]]:
+    return [mru for _rank, mru in _mac_mru_groups(reg_xml)]
+
+
+def _recent_mru_entries(*, reg_xml: str | Path | None = None) -> list[tuple[Path, frozenset[int]]]:
+    """Every distinct recent `.flp`, with the FL version ranks whose MRU lists name it.
+
+    Same order as `recent_flp_paths()`: newest FL version first, most recent entry first.
+    """
+    groups: list[tuple[int, list[str]]] = []
+    try:
+        if reg_xml is not None:
+            groups = _mac_mru_groups(Path(reg_xml).expanduser())
+        elif sys.platform == "win32":
+            groups = _windows_mru_groups()
+        elif sys.platform == "darwin":
+            from .mac_reg import reg_xml_path
+
+            groups = _mac_mru_groups(reg_xml_path())
+    except Exception as exc:  # registry quirks must never break the caller
+        log.debug("Reading FL's MRU list failed: %s", exc)
+        return []
+    order: list[str] = []
+    found: dict[str, tuple[Path, set[int]]] = {}
+    for rank, group in groups:
+        for raw in group:
+            key = os.path.normpath(raw).replace("\\", "/")
+            if _case_insensitive_fs():
+                key = key.casefold()
+            if key not in found:
+                found[key] = (Path(raw), set())
+                order.append(key)
+            found[key][1].add(rank)
+    return [(found[key][0], frozenset(found[key][1])) for key in order]
+
+
+def _title_fl_rank(window_title: str) -> int | None:
+    """The FL version rank named in a window title (`"FL Studio 2026"` and `"FL Studio 26"` -> 2026)."""
+    for part in str(window_title).split(" - "):
+        text = part.strip().strip("*").strip()
+        if re.fullmatch(r"FL Studio\s*\d+", text, re.IGNORECASE):
+            return paths.fl_version_sort_key(text)[0]
+    return None
 
 
 def recent_flp_paths(*, reg_xml: str | Path | None = None) -> list[Path]:
@@ -205,32 +258,7 @@ def recent_flp_paths(*, reg_xml: str | Path | None = None) -> list[Path]:
     the same keys from `reg.xml`. Pass `reg_xml` to read a specific `reg.xml` on any
     platform. Entries are not checked for existence.
     """
-    groups: list[list[str]] = []
-    try:
-        if reg_xml is not None:
-            groups = _mac_mru_values(Path(reg_xml).expanduser())
-        elif sys.platform == "win32":
-            groups = _windows_mru_values()
-        elif sys.platform == "darwin":
-            from .mac_reg import reg_xml_path
-
-            groups = _mac_mru_values(reg_xml_path())
-    except Exception as exc:  # registry quirks must never break the caller
-        log.debug("Reading FL's MRU list failed: %s", exc)
-        return []
-    seen: set[str] = set()
-    out: list[Path] = []
-    for group in groups:
-        for raw in group:
-            p = Path(raw)
-            key = os.path.normpath(raw).replace("\\", "/")
-            if _case_insensitive_fs():
-                key = key.casefold()
-            if key in seen:
-                continue
-            seen.add(key)
-            out.append(p)
-    return out
+    return [path for path, _ranks in _recent_mru_entries(reg_xml=reg_xml)]
 
 
 def _unsaved(reason: str, **extra: Any) -> dict[str, Any]:
@@ -246,46 +274,96 @@ def resolve_live_project_path(
 ) -> dict[str, Any]:
     """The saved `.flp` behind FL's window, only when every signal agrees.
 
-    The title must name a `.flp`; the most recent MRU entry with that file name
-    (case-insensitive on Windows/macOS) must exist on disk; and, when
-    `expected_save_ts` (epoch seconds) is given, its mtime must be within
-    `max_mtime_skew_sec` of it. Otherwise returns `error="unsaved_project"`.
+    The title must name a `.flp`, and FL's recent-projects lists must hold exactly one
+    existing file with that name (case-insensitive on Windows/macOS). When the title
+    names an FL version ("FL Studio 2026") and that version's list has the name, only
+    its entries count. `expected_save_ts` (epoch seconds) must be within
+    `max_mtime_skew_sec` of the file's mtime, and it picks the file when several share
+    the name. Returns `error="unsaved_project"` when nothing fits and
+    `error="ambiguous_project"` (with `candidates`) when several files still do: this
+    never guesses between same-named projects.
     """
     name = parse_fl_window_title(window_title)
     if name is None:
         return _unsaved("no_saved_project_in_window_title", window_title=window_title)
-    recent = recent_flp_paths() if recent_paths is None else [Path(p) for p in recent_paths]
-    rank = None
-    match: Path | None = None
-    for i, candidate in enumerate(recent):
+    if expected_save_ts is not None and (
+        not isinstance(max_mtime_skew_sec, (int, float)) or max_mtime_skew_sec < 0
+    ):
+        raise ValueError("max_mtime_skew_sec must be >= 0")
+    entries: list[tuple[Path, frozenset[int]]]
+    if recent_paths is None:
+        entries = _recent_mru_entries()
+    else:
+        entries = [(Path(p), frozenset()) for p in recent_paths]
+
+    matches: list[tuple[int, Path, frozenset[int]]] = []
+    for i, (candidate, ranks) in enumerate(entries):
         cand_name = PureWindowsPath(str(candidate)).name if sys.platform == "win32" else candidate.name
         if _same_name(cand_name, name):
-            rank, match = i, candidate
-            break  # FL lists the newest first: the first hit is the one FL last touched
-    if match is None:
+            matches.append((i, candidate, ranks))
+    if not matches:
         return _unsaved("not_in_recent_projects", window_title=window_title, project_name=name)
-    try:
-        resolved = match.expanduser().resolve()
-        st = resolved.stat()
-        is_file = resolved.is_file()
-    except OSError:
-        is_file = False
-    if not is_file:
-        return _unsaved("recent_project_missing_on_disk", project_name=name, candidate=str(match))
-    mtime = st.st_mtime
+    title_rank = _title_fl_rank(window_title)
+    if title_rank is not None:
+        same_version = [m for m in matches if title_rank in m[2]]
+        if same_version:  # the FL that shows this title wrote these entries
+            matches = same_version
+
+    # FL lists the newest first: matches[0] is the one FL last touched.
+    existing: list[tuple[int, Path, float]] = []  # (mru rank, resolved path, mtime)
+    seen: set[str] = set()
+    newest_missing = False
+    for pos, (rank, candidate, _ranks) in enumerate(matches):
+        try:
+            resolved = candidate.expanduser().resolve()
+            st = resolved.stat()
+            is_file = resolved.is_file()
+        except OSError:
+            is_file = False
+        if not is_file:
+            newest_missing = newest_missing or pos == 0
+            continue
+        key = str(resolved).casefold() if _case_insensitive_fs() else str(resolved)
+        if key in seen:
+            continue
+        seen.add(key)
+        existing.append((rank, resolved, st.st_mtime))
+    if not existing:
+        return _unsaved("recent_project_missing_on_disk", project_name=name, candidate=str(matches[0][1]))
+
+    chosen: tuple[int, Path, float] | None = None
     if expected_save_ts is not None:
-        if not isinstance(max_mtime_skew_sec, (int, float)) or max_mtime_skew_sec < 0:
-            raise ValueError("max_mtime_skew_sec must be >= 0")
-        skew = abs(mtime - float(expected_save_ts))
-        if skew > max_mtime_skew_sec:
+        want = float(expected_save_ts)
+        near = [e for e in existing if abs(e[2] - want) <= max_mtime_skew_sec]
+        if not near:
+            _rank, resolved, mtime = existing[0]
             return _unsaved(
                 "mtime_skew",
                 project_name=name,
                 candidate=str(resolved),
                 mtime=mtime,
-                expected_save_ts=float(expected_save_ts),
-                skew_sec=round(skew, 3),
+                expected_save_ts=want,
+                skew_sec=round(abs(mtime - want), 3),
             )
+        if len(near) == 1:
+            chosen = near[0]
+        else:
+            existing = near
+    elif newest_missing:
+        # The entry FL touched last is gone; an older same-named file is not proof of anything.
+        return _unsaved("recent_project_missing_on_disk", project_name=name, candidate=str(matches[0][1]))
+    elif len(existing) == 1:
+        chosen = existing[0]
+    if chosen is None:
+        return {
+            "ok": False,
+            "error": "ambiguous_project",
+            "project_name": name,
+            "window_title": window_title,
+            "candidates": [str(e[1]) for e in existing],
+            "hint": AMBIGUOUS_HINT,
+        }
+    rank, resolved, mtime = chosen
     return {
         "ok": True,
         "path": str(resolved),
@@ -314,14 +392,23 @@ def _sha256_file(path: Path) -> str:
 
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
-    """Write via a temp file in the same folder, fsync, then `os.replace`."""
+    """Write via a temp file in the same folder, fsync, then `os.replace`.
+
+    On POSIX a replaced file keeps its permission bits (`mkstemp` creates 0600 files).
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
+    mode: int | None = None
+    if os.name != "nt":
+        with contextlib.suppress(OSError):
+            mode = stat.S_IMODE(os.stat(path).st_mode)
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".flmcp-tmp", dir=str(path.parent))
     try:
         with os.fdopen(fd, "wb") as fh:
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
+        if mode is not None:
+            os.chmod(tmp, mode)
         os.replace(tmp, path)
     except BaseException:
         with contextlib.suppress(OSError):
@@ -635,7 +722,10 @@ class FlpTransactionManager:
             try:
                 fd = os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
                 break
-            except FileExistsError:
+            except (FileExistsError, PermissionError) as exc:
+                # Windows answers "access denied" while a just-unlinked lock is still delete-pending.
+                if isinstance(exc, PermissionError) and not isinstance(exc, FileExistsError) and os.name != "nt":
+                    raise
                 try:
                     st = lock.stat()
                     if time.time() - st.st_mtime > 120:
@@ -768,11 +858,33 @@ class FlpTransactionManager:
 
     def _ensure_archived(self, root: Path, manifest: dict[str, Any], data: bytes, *, kind: str) -> dict[str, Any]:
         found = self._find_by_sha(manifest, _sha256_bytes(data))
-        if found is not None:
+        if found is not None and self._heal_archived(root, found, data):
             return found
         if not manifest["versions"]:
             kind = "base"
         return self._archive(root, manifest, data, kind=kind, parent=manifest.get("head"))
+
+    @classmethod
+    def _heal_archived(cls, root: Path, entry: dict[str, Any], data: bytes) -> bool:
+        """Make sure `entry`'s archived file holds `data` (whose SHA-256 the entry records).
+
+        A manifest entry alone proves nothing: the file may have been deleted or damaged.
+        A missing or corrupt file is rewritten atomically from `data`. False means the
+        entry's file name is unusable and the caller should archive `data` as a new version.
+        """
+        try:
+            path = cls._safe_archived_path(root, entry.get("file"))
+        except ValueError:
+            log.warning("Version %s has an invalid archive file name; archiving the state again", entry.get("id"))
+            return False
+        try:
+            intact = path.is_file() and _sha256_file(path) == entry["sha256"]
+        except OSError:
+            intact = False
+        if not intact:
+            log.warning("Archived version %s was missing or corrupt; restoring %s", entry.get("id"), path)
+            _atomic_write_bytes(path, data)
+        return True
 
     @classmethod
     def _read_archived(cls, root: Path, entry: dict[str, Any]) -> bytes:
@@ -798,7 +910,10 @@ class FlpTransactionManager:
             return False, f"Automatic reload failed ({exc}). Reopen {path} in FL Studio (File > Recent files)."
         if isinstance(result, dict):
             ok = bool(result.get("ok"))
-            note = result.get("note") or result.get("error") or result.get("hint")
+            if ok:
+                note = result.get("note") or result.get("error") or result.get("hint")
+            else:  # the hint says what to do; the error is often a bare code
+                note = result.get("hint") or result.get("note") or result.get("error")
             return ok, str(note or ("Reloaded in FL Studio." if ok else f"Reopen {path} in FL Studio."))
         if result is False:
             return False, f"Automatic reload was declined. Reopen {path} in FL Studio (File > Recent files)."
@@ -1008,7 +1123,7 @@ class FlpTransactionManager:
                     kind="commit", parent=base_entry["id"], label=tx.label, tx_id=tx_id,
                     ops=[o["op"] for o in tx.ops],
                 )
-                archive_path = root / new_entry["file"]
+                archive_path = self._safe_archived_path(root, new_entry["file"])
                 if allow_inplace_update:
                     # Narrow the race window: re-check both FL changed flag and disk SHA under the lock.
                     abort_now, reason_now = self._fl_has_unsaved_changes(check_changed_fn)
@@ -1088,7 +1203,7 @@ class FlpTransactionManager:
                     "inplace": bool(allow_inplace_update),
                 })
                 self._save_manifest(root, manifest)
-                diff = flp_writer.diff_flp(root / base_entry["file"], archive_path)
+                diff = flp_writer.diff_flp(self._safe_archived_path(root, base_entry.get("file")), archive_path)
             self._txs.pop(tx_id, None)
 
         reloaded, reload_note = self._run_reopen(reopen_fn, out_path)
@@ -1181,6 +1296,8 @@ class FlpTransactionManager:
             current_bytes = p.read_bytes()
             current_sha = _sha256_bytes(current_bytes)
             existing = self._find_by_sha(manifest, current_sha)
+            if existing is not None and not self._heal_archived(root, existing, current_bytes):
+                existing = None  # its archive can't be trusted: keep the current state as a new version
             archived_current = None
             if existing is None:
                 existing = self._archive(
@@ -1235,7 +1352,7 @@ class FlpTransactionManager:
             "version_id": target["id"],
             "previous_version_id": previous,
             "archived_current_as": archived_current,
-            "archive_path": str(root / target["file"]),
+            "archive_path": str(self._safe_archived_path(root, target.get("file"))),
             "reloaded": reloaded,
             "reload_note": reload_note,
             "undo_hint": f"Roll back to {previous} to undo this rollback.",

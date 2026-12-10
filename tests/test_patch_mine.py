@@ -492,6 +492,54 @@ def test_get_patch_graft_from_index(library):
         pm.get_patch_graft(99999)
 
 
+def _refuse_read_only_uri(monkeypatch):
+    """Make the `mode=ro` URI connection fail, as a WAL database without its -shm file can."""
+    import sqlite3
+
+    real_connect = sqlite3.connect
+
+    def connect(database, *args, **kwargs):
+        if kwargs.get("uri"):
+            raise sqlite3.OperationalError("unable to open database file")
+        return real_connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(pm.sqlite3, "connect", connect)
+
+
+@pytest.mark.parametrize("other_table", [False, True])
+@pytest.mark.parametrize("uri_fails", [False, True])
+def test_search_and_graft_on_a_database_without_the_patches_table(tmp_path, monkeypatch, other_table, uri_fails):
+    import sqlite3
+
+    db = tmp_path / "half-made.sqlite3"
+    conn = sqlite3.connect(str(db))
+    if other_table:
+        conn.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)")
+        conn.commit()
+    conn.close()
+    if uri_fails:
+        _refuse_read_only_uri(monkeypatch)
+
+    res = pm.search_patches("bass", db_path=db)
+    assert res["ok"] is True and res["count"] == 0 and res["results"] == []
+    assert "index_patches" in res["hint"]
+    with pytest.raises(ValueError, match="No patch index yet"):
+        pm.get_patch_graft(1, db_path=db)
+
+
+def test_search_uses_the_fallback_connection_read_only(library, monkeypatch):
+    root, db = library
+    pm.index_patches([root])
+    _refuse_read_only_uri(monkeypatch)
+    assert [r["name"] for r in pm.search_patches(role="bass")["results"]] == ["Deep Bäss"]
+    conn = pm._connect_ro(db)
+    try:
+        with pytest.raises(pm.sqlite3.OperationalError, match="readonly"):
+            conn.execute("DELETE FROM patches")
+    finally:
+        conn.close()
+
+
 def test_graft_summary_is_json_safe(tmp_path):
     import json
     graft = pm.extract_mixer_chain_graft(_modern_mixer_fst(tmp_path))

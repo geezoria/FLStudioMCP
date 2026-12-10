@@ -282,6 +282,8 @@ def test_resolve_clean_match_uses_newest_mru_entry(tmp_path):
     (tmp_path / "b").mkdir()
     newest = _make_project(tmp_path / "a" / "MyBeat.flp")
     older = _make_project(tmp_path / "b" / "MyBeat.flp")
+    hour_ago = time.time() - 3600
+    os.utime(older, (hour_ago, hour_ago))
     title = ("mybeat.flp" if sys.platform in ("win32", "darwin") else "MyBeat.flp") + " - FL Studio 2026"
     res = flp_transaction.resolve_live_project_path(
         window_title=title, recent_paths=[newest, older], expected_save_ts=newest.stat().st_mtime + 2
@@ -289,6 +291,116 @@ def test_resolve_clean_match_uses_newest_mru_entry(tmp_path):
     assert res["ok"] is True
     assert Path(res["path"]) == newest.resolve()
     assert res["mru_rank"] == 0
+
+
+def _same_named_projects(tmp_path: Path) -> tuple[Path, Path]:
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    return _make_project(tmp_path / "a" / "MyBeat.flp"), _make_project(tmp_path / "b" / "MyBeat.flp")
+
+
+def test_resolve_reports_ambiguous_same_named_projects(tmp_path):
+    first, second = _same_named_projects(tmp_path)
+    title = "MyBeat.flp - FL Studio 2026"
+    res = flp_transaction.resolve_live_project_path(window_title=title, recent_paths=[first, second])
+    assert res["ok"] is False and res["error"] == "ambiguous_project"
+    assert res["candidates"] == [str(first.resolve()), str(second.resolve())]
+    assert res["hint"] == "Multiple recent .flp files share this filename; pass project_path explicitly."
+    assert res["project_name"] == "MyBeat.flp" and "path" not in res
+
+    # Both files were saved around the expected time: the timestamp can't pick one either.
+    now = time.time()
+    os.utime(first, (now, now))
+    os.utime(second, (now - 3, now - 3))
+    res = flp_transaction.resolve_live_project_path(
+        window_title=title, recent_paths=[first, second], expected_save_ts=now
+    )
+    assert res["error"] == "ambiguous_project" and len(res["candidates"]) == 2
+
+
+def test_resolve_expected_save_ts_picks_one_of_several(tmp_path):
+    first, second = _same_named_projects(tmp_path)
+    now = time.time()
+    os.utime(first, (now - 3600, now - 3600))
+    os.utime(second, (now, now))
+    res = flp_transaction.resolve_live_project_path(
+        window_title="MyBeat.flp - FL Studio 2026", recent_paths=[first, second], expected_save_ts=now + 1
+    )
+    assert res["ok"] is True and Path(res["path"]) == second.resolve() and res["mru_rank"] == 1
+    # No file near the timestamp: that is a skew, not an ambiguity.
+    res = flp_transaction.resolve_live_project_path(
+        window_title="MyBeat.flp - FL Studio 2026", recent_paths=[first, second], expected_save_ts=now - 1800
+    )
+    assert res["error"] == "unsaved_project" and res["reason"] == "mtime_skew"
+
+
+def test_resolve_counts_one_file_listed_twice_once(tmp_path):
+    proj = _make_project(tmp_path / "MyBeat.flp")
+    listed = [proj, tmp_path / "." / "MyBeat.flp"]
+    if sys.platform in ("win32", "darwin"):
+        listed.append(tmp_path / "MYBEAT.FLP")
+    res = flp_transaction.resolve_live_project_path(window_title="MyBeat.flp - FL Studio 2026", recent_paths=listed)
+    assert res["ok"] is True and Path(res["path"]) == proj.resolve() and res["mru_rank"] == 0
+
+
+def test_resolve_prefers_the_fl_version_named_in_the_title(tmp_path, monkeypatch):
+    fl25, fl26 = _same_named_projects(tmp_path)
+    entries = [(fl25, frozenset({2025})), (fl26, frozenset({2026}))]
+    monkeypatch.setattr(flp_transaction, "_recent_mru_entries", lambda **kw: entries)
+
+    res = flp_transaction.resolve_live_project_path(window_title="MyBeat.flp - FL Studio 2026")
+    assert res["ok"] is True and Path(res["path"]) == fl26.resolve() and res["mru_rank"] == 1
+    res = flp_transaction.resolve_live_project_path(window_title="FL Studio 25 - MyBeat.flp")
+    assert res["ok"] is True and Path(res["path"]) == fl25.resolve() and res["mru_rank"] == 0
+    # No list of that version names the project: every list counts again.
+    res = flp_transaction.resolve_live_project_path(window_title="MyBeat.flp - FL Studio 2024")
+    assert res["error"] == "ambiguous_project" and len(res["candidates"]) == 2
+    # Two files in the title's own version stay ambiguous.
+    entries[0] = (fl25, frozenset({2025, 2026}))
+    res = flp_transaction.resolve_live_project_path(window_title="MyBeat.flp - FL Studio 2026")
+    assert res["error"] == "ambiguous_project"
+    assert res["candidates"] == [str(fl25.resolve()), str(fl26.resolve())]
+
+
+def test_resolve_does_not_fall_back_to_an_older_file_when_the_newest_is_gone(tmp_path):
+    (tmp_path / "b").mkdir()
+    gone = tmp_path / "a" / "MyBeat.flp"
+    older = _make_project(tmp_path / "b" / "MyBeat.flp")
+    title = "MyBeat.flp - FL Studio 2026"
+    res = flp_transaction.resolve_live_project_path(window_title=title, recent_paths=[gone, older])
+    assert res["error"] == "unsaved_project" and res["reason"] == "recent_project_missing_on_disk"
+    # A matching save time is the proof the older entry needs.
+    res = flp_transaction.resolve_live_project_path(
+        window_title=title, recent_paths=[gone, older], expected_save_ts=older.stat().st_mtime
+    )
+    assert res["ok"] is True and Path(res["path"]) == older.resolve() and res["mru_rank"] == 1
+    with pytest.raises(ValueError, match="max_mtime_skew_sec"):
+        flp_transaction.resolve_live_project_path(
+            window_title=title, recent_paths=[older], expected_save_ts=1.0, max_mtime_skew_sec=-1
+        )
+
+
+def test_recent_mru_entries_keep_the_fl_versions_that_list_a_path(tmp_path):
+    reg = tmp_path / "reg.xml"
+    reg.write_text(
+        """<?xml version="1.0" encoding="UTF-8"?>
+<XMLReg><Key Name="Key1"><Key Name="HKEY_CURRENT_USER"><Key Name="Software"><Key Name="Image-Line">
+  <Key Name="FL Studio 25"><Key Name="MRU">
+    <Value Name="0" Type="2">/Users/me/Old.flp</Value>
+    <Value Name="1" Type="2">/Users/me/Beat.flp</Value>
+  </Key></Key>
+  <Key Name="FL Studio 26"><Key Name="MRU">
+    <Value Name="0" Type="2">/Users/me/Beat.flp</Value>
+  </Key></Key>
+</Key></Key></Key></Key></XMLReg>
+""",
+        encoding="utf-8",
+    )
+    got = {p.as_posix(): sorted(ranks) for p, ranks in flp_transaction._recent_mru_entries(reg_xml=reg)}
+    assert got == {"/Users/me/Beat.flp": [2025, 2026], "/Users/me/Old.flp": [2025]}
+    assert flp_transaction._title_fl_rank("Beat.flp* - FL Studio 2026") == 2026
+    assert flp_transaction._title_fl_rank("FL Studio 26 - Beat.flp") == 2026
+    assert flp_transaction._title_fl_rank("Beat.flp") is None
 
 
 def test_recent_flp_paths_reads_mac_reg_xml(tmp_path):
@@ -513,3 +625,271 @@ def test_existing_pattern_index_is_rejected_not_dropped(tmp_path):
     with pytest.raises(ValueError, match="already exists"):
         mgr.preview(tx)
     assert mgr.abort(tx)["discarded_ops"] == 1
+
+
+# ---------------------------------------------------------------------------
+# flp_transaction: archive self-healing and store hardening
+# ---------------------------------------------------------------------------
+
+
+def _committed_project(tmp_path: Path) -> tuple[Path, FlpTransactionManager, Path, dict]:
+    """A project at v0002 (v0001 = base); returns it with the store and v0002's manifest entry."""
+    proj = _make_project(tmp_path / "Song.flp")
+    mgr = FlpTransactionManager()
+    tx = mgr.begin(proj)["tx_id"]
+    mgr.queue(tx, "set_tempo", tempo=130)
+    assert mgr.commit(tx)["version_id"] == "v0002"
+    store = flp_transaction.store_dir(proj)
+    return proj, mgr, store, mgr.list_versions(proj)["versions"][1]
+
+
+@pytest.mark.parametrize("damage", ["delete", "corrupt"])
+def test_commit_restores_a_lost_archive_of_the_pre_commit_state(tmp_path, damage, caplog):
+    proj, mgr, store, head = _committed_project(tmp_path)
+    pre_commit = proj.read_bytes()
+    archived = store / head["file"]
+    if damage == "delete":
+        archived.unlink()
+    else:
+        archived.write_bytes(b"truncated")
+
+    tx = mgr.begin(proj)["tx_id"]
+    mgr.queue(tx, "set_tempo", tempo=150)
+    with caplog.at_level("WARNING", logger="fl_studio_mcp.flp_transaction"):
+        res = mgr.commit(tx)
+    assert res["ok"], res
+    assert res["version_id"] == "v0003" and res["parent_version_id"] == "v0002"
+    assert archived.read_bytes() == pre_commit  # the manifest entry is backed by its file again
+    assert "missing or corrupt" in caplog.text
+    assert res["diff"]["metadata"]["tempo"] == {"before": 130.0, "after": 150.0}
+    assert [v["id"] for v in mgr.list_versions(proj)["versions"]] == ["v0001", "v0002", "v0003"]
+    assert not list(store.glob("*.flmcp-tmp"))
+    # The pre-commit state is restorable.
+    assert mgr.rollback(proj, "v0002")["ok"] and proj.read_bytes() == pre_commit
+
+
+@pytest.mark.parametrize("damage", ["delete", "corrupt"])
+def test_rollback_restores_a_lost_archive_of_the_current_state(tmp_path, damage):
+    proj, mgr, store, head = _committed_project(tmp_path)
+    current = proj.read_bytes()
+    archived = store / head["file"]
+    if damage == "delete":
+        archived.unlink()
+    else:
+        archived.write_bytes(current[:-1])
+
+    rb = mgr.rollback(proj, "v0001")
+    assert rb["ok"] and rb["previous_version_id"] == "v0002" and rb["archived_current_as"] is None
+    assert archived.read_bytes() == current
+    assert mgr.rollback(proj, "v0002")["ok"] and proj.read_bytes() == current
+
+
+def test_unusable_archive_name_is_archived_again_inside_the_store(tmp_path):
+    proj, mgr, store, _head = _committed_project(tmp_path)
+    current = proj.read_bytes()
+    mpath = store / "manifest.json"
+    manifest = json.loads(mpath.read_text(encoding="utf-8"))
+    manifest["versions"][1]["file"] = "../escaped.flp"
+    mpath.write_text(json.dumps(manifest), encoding="utf-8")
+
+    tx = mgr.begin(proj)["tx_id"]
+    mgr.queue(tx, "set_tempo", tempo=150)
+    res = mgr.commit(tx)
+    assert res["ok"] and res["version_id"] == "v0004" and res["parent_version_id"] == "v0003"
+    # The tampered entry stays refused by every reader; the state it named was archived again.
+    with pytest.raises(ValueError, match="Invalid archived version filename"):
+        mgr.list_versions(proj)
+    versions = json.loads(mpath.read_text(encoding="utf-8"))["versions"]
+    assert [v["id"] for v in versions] == ["v0001", "v0002", "v0003", "v0004"]
+    assert (store / versions[2]["file"]).read_bytes() == current
+    assert not (store.parent / "escaped.flp").exists()
+
+
+@pytest.mark.parametrize(
+    ("result", "expected"),
+    [
+        ({"ok": False, "error": "fl_already_running_windows", "hint": "Close FL Studio, then reopen."},
+         (False, "Close FL Studio, then reopen.")),
+        ({"ok": False, "error": "fl_already_running_windows", "note": "FL is busy"}, (False, "FL is busy")),
+        ({"ok": False, "error": "fl_already_running_windows"}, (False, "fl_already_running_windows")),
+        ({"ok": True, "note": "Reloaded.", "hint": "ignored"}, (True, "Reloaded.")),
+        ({"ok": True}, (True, "Reloaded in FL Studio.")),
+    ],
+)
+def test_run_reopen_prefers_the_hint_of_a_failed_reload(tmp_path, result, expected):
+    assert FlpTransactionManager._run_reopen(lambda p: result, tmp_path / "Song.flp") == expected
+
+
+def test_failed_reload_hint_reaches_the_commit_result(tmp_path):
+    proj = _make_project(tmp_path / "Song.flp")
+    mgr = FlpTransactionManager()
+    tx = mgr.begin(proj)["tx_id"]
+    mgr.queue(tx, "set_tempo", tempo=101)
+    res = mgr.commit(tx, check_changed_fn=lambda: False, reopen_fn=lambda p: {
+        "ok": False, "error": "fl_already_running_windows", "hint": "Use File > Recent files in FL Studio."})
+    assert res["ok"] and res["reloaded"] is False
+    assert res["reload_note"] == "Use File > Recent files in FL Studio."
+
+
+def _flaky_lock_open(monkeypatch, failures: int) -> list[str]:
+    """Make the next `failures` creations of a `.lock` file answer "access denied"."""
+    real_open = os.open
+    denied: list[str] = []
+
+    def fake_open(path, flags, *args, **kwargs):
+        if str(path).endswith(".lock") and len(denied) < failures:
+            denied.append(str(path))
+            raise PermissionError(13, "Access is denied", str(path))
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", fake_open)
+    return denied
+
+
+@pytest.mark.skipif(os.name != "nt", reason="delete-pending lock files are a Windows behaviour")
+def test_store_lock_retries_while_the_lock_is_delete_pending(tmp_path, monkeypatch):
+    mgr = FlpTransactionManager(lock_timeout_sec=5.0)
+    root = tmp_path / "store"
+    denied = _flaky_lock_open(monkeypatch, 3)
+    with mgr._store_lock(root):
+        assert (root / ".lock").is_file()
+    assert len(denied) == 3 and not (root / ".lock").exists()
+
+    # A lock that never frees still times out instead of spinning.
+    _flaky_lock_open(monkeypatch, 10**9)
+    started = time.monotonic()
+    with pytest.raises(TimeoutError, match="locked by another process"):
+        with FlpTransactionManager(lock_timeout_sec=0.2)._store_lock(root):
+            pass
+    assert time.monotonic() - started < 3.0
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permission errors are real failures")
+def test_store_lock_surfaces_posix_permission_errors(tmp_path, monkeypatch):
+    denied = _flaky_lock_open(monkeypatch, 10**9)
+    with pytest.raises(PermissionError):
+        with FlpTransactionManager(lock_timeout_sec=5.0)._store_lock(tmp_path / "store"):
+            pass
+    assert len(denied) == 1  # no retry loop
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")
+def test_atomic_write_keeps_the_mode_of_a_replaced_file(tmp_path):
+    target = tmp_path / "Song.flp"
+    target.write_bytes(b"old")
+    os.chmod(target, 0o640)
+    flp_transaction._atomic_write_bytes(target, b"new")
+    assert target.read_bytes() == b"new" and (target.stat().st_mode & 0o777) == 0o640
+    fresh = tmp_path / "Fresh.flp"
+    flp_transaction._atomic_write_bytes(fresh, b"x")
+    assert fresh.read_bytes() == b"x"
+
+
+def test_atomic_write_replaces_and_leaves_no_temp_files(tmp_path):
+    target = tmp_path / "Song.flp"
+    target.write_bytes(b"old")
+    flp_transaction._atomic_write_bytes(target, b"new")
+    assert target.read_bytes() == b"new" and list(tmp_path.iterdir()) == [target]
+
+
+# ---------------------------------------------------------------------------
+# win_process_loopback: COM handler lifetime and activation timeouts
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows COM callback object")
+def test_handler_finalized_from_com_release_keeps_its_vtable(monkeypatch):
+    wpl = win_process_loopback
+    released: list[int | None] = []
+    monkeypatch.setattr(wpl, "_release", released.append)
+    h = wpl._CompletionHandler()
+    payload = object()
+    h.pin_for_com(payload)
+    assert h._vtbl.AddRef(h.pointer) == 2  # COM takes its reference
+    h.finish_python(defer_op_ptr=0x1234)   # Python is done first (activation timed out)
+    assert h in wpl._ACTIVE_HANDLERS and h.event and h._pinned_payload is payload
+    assert released == []
+
+    vtbl, obj = h._vtbl, h._obj
+    assert vtbl.Release(h.pointer) == 0    # COM's last Release finalizes from inside the thunk
+    # The thunk that just ran must still exist: only the cyclic GC may free it, later.
+    assert h._vtbl is vtbl and h._obj is obj
+    assert h.event is None and h._pinned_payload is None and h._deferred_op_ptr == 0
+    assert released == [0x1234]
+    assert h not in wpl._ACTIVE_HANDLERS
+    assert vtbl.AddRef(h.pointer) == 1     # and it is still callable
+    h.finish_python()                      # idempotent
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows COM callback object")
+def test_handler_finalized_from_python_drops_its_vtable():
+    wpl = win_process_loopback
+    h = wpl._CompletionHandler()
+    h.pin_for_com(object())
+    assert h._vtbl.AddRef(h.pointer) == 2
+    assert h._vtbl.Release(h.pointer) == 1  # COM lets go first; Python still owns the handler
+    assert h in wpl._ACTIVE_HANDLERS and h._vtbl is not None and h.event
+    h.finish_python()                       # no thunk is running: the cycle is broken at once
+    assert h._vtbl is None and h._obj is None
+    assert h.event is None and h._pinned_payload is None
+    assert h not in wpl._ACTIVE_HANDLERS
+
+
+def _count_co_uninitialize(monkeypatch) -> list[int]:
+    wpl = win_process_loopback
+    calls: list[int] = []
+    monkeypatch.setattr(wpl, "_com_init", lambda: True)
+    monkeypatch.setattr(wpl, "_co_uninitialize", lambda: calls.append(1))
+    monkeypatch.setattr(wpl, "_COM_TLS", wpl.threading.local())
+    monkeypatch.setattr(wpl, "_ACTIVE_HANDLERS", set())
+    return calls
+
+
+def test_activation_timeout_defers_co_uninitialize(monkeypatch, tmp_path, caplog):
+    wpl = win_process_loopback
+    fake = _FakeCom(monkeypatch)
+    uninit = _count_co_uninitialize(monkeypatch)
+    real_activate = wpl._activate_process_loopback_client
+
+    def timed_out(pid, timeout_ms=0):
+        wpl._ACTIVE_HANDLERS.add("in-flight handler")  # COM still holds the completion handler
+        raise wpl._ActivationTimeout("Process loopback activation did not complete within 5000 ms")
+
+    monkeypatch.setattr(wpl, "_activate_process_loopback_client", timed_out)
+    with caplog.at_level("WARNING", logger="fl_studio_mcp.win_process_loopback"):
+        with pytest.raises(TimeoutError, match="did not complete"):
+            wpl.capture_windows_process_loopback(0.2, tmp_path / "x.wav")
+    assert uninit == []  # the apartment outlives the in-flight activation
+    assert wpl._COM_TLS.owed_uninit == 1 and "keeping COM initialized" in caplog.text
+    assert list(tmp_path.iterdir()) == []
+
+    # While COM holds the handler, a later capture only balances its own CoInitializeEx.
+    monkeypatch.setattr(wpl, "_activate_process_loopback_client", real_activate)
+    assert wpl.capture_windows_process_loopback(0.2, tmp_path / "a.wav")["ok"]
+    assert len(uninit) == 1 and wpl._COM_TLS.owed_uninit == 1
+
+    # Once COM released the handler, the next capture pays the debt too.
+    wpl._ACTIVE_HANDLERS.clear()
+    assert wpl.capture_windows_process_loopback(0.2, tmp_path / "b.wav")["ok"]
+    assert len(uninit) == 3 and wpl._COM_TLS.owed_uninit == 0
+    assert wpl._settle_deferred_uninit() == 0
+    assert fake.activations == 2
+
+
+def test_other_capture_failures_uninitialize_com_at_once(monkeypatch, tmp_path):
+    wpl = win_process_loopback
+    _FakeCom(monkeypatch)
+    uninit = _count_co_uninitialize(monkeypatch)
+
+    def failed(pid, timeout_ms=0):
+        raise OSError("activation failed")
+
+    monkeypatch.setattr(wpl, "_activate_process_loopback_client", failed)
+    with pytest.raises(OSError, match="activation failed"):
+        wpl.capture_windows_process_loopback(0.2, tmp_path / "x.wav")
+    assert len(uninit) == 1 and getattr(wpl._COM_TLS, "owed_uninit", 0) == 0
+
+
+def test_activation_timeout_is_a_timeout_error():
+    assert issubclass(win_process_loopback._ActivationTimeout, TimeoutError)
+    assert issubclass(win_process_loopback._ActivationTimeout, OSError)  # `auto` falls back on it

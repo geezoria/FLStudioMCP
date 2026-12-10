@@ -666,6 +666,51 @@ def capture_input_device(
     }
 
 
+def _retry_silent_process_capture(
+    process_info: dict[str, Any], seconds: float, target: Path
+) -> tuple[dict[str, Any], str | None]:
+    """Retry a silent FL process capture on the default output endpoint.
+
+    FL's own process stays silent when its audio leaves through another process
+    (VoiceMeeter, a virtual ASIO helper). The endpoint capture is staged next to
+    `target`, so the process capture survives unless the endpoint one has audio.
+    Returns the capture to report and, when it is still silent, the hint for it.
+    """
+    log.warning("FL process loopback captured silence; retrying with endpoint loopback")
+    staged = target.with_name(f"{target.stem}.endpoint-{os.getpid()}.wav")
+    endpoint_error: str | None = None
+    try:
+        endpoint = capture_wasapi_loopback(seconds, staged, None)
+    except (OSError, RuntimeError, ValueError) as exc:
+        endpoint_error = f"{type(exc).__name__}: {exc}"
+        log.warning("Endpoint loopback retry failed (%s); keeping the silent process capture", endpoint_error)
+        endpoint = None
+    try:
+        if endpoint is not None and not endpoint.get("silent_capture"):
+            try:
+                os.replace(staged, target)
+            except OSError as exc:
+                endpoint_error = f"{type(exc).__name__}: {exc}"
+            else:
+                endpoint["path"] = str(target)
+                endpoint["fallback_from"] = "wasapi_process_silent"
+                return endpoint, None
+    finally:
+        staged.unlink(missing_ok=True)
+    if endpoint_error is not None:
+        process_info["endpoint_loopback_error"] = endpoint_error
+        tried = f"the endpoint loopback retry failed ({endpoint_error})"
+    else:
+        process_info["endpoint_loopback_silent"] = True
+        tried = "the default output device was silent too"
+    return process_info, (
+        "FL Studio's process produced digital silence and " + tried + ". Make sure FL Studio is playing"
+        " and routed through a shared audio driver (FL Studio ASIO or Primary Sound Driver; exclusive"
+        " third-party ASIO bypasses WASAPI loopback). If FL plays through VoiceMeeter or another virtual"
+        " device, capture that device by name with backend='wasapi'."
+    )
+
+
 def capture_live(
     seconds: float,
     output_path: str | Path | None = None,
@@ -679,8 +724,12 @@ def capture_live(
     `wasapi` (endpoint loopback), `coreaudio_tap` (macOS 14.2+), `input`
     (PortAudio device). `auto` on Windows tries `wasapi_process` first when no
     `device` is given and a single FL process is running, then falls back to
-    `wasapi`; on macOS it prefers `coreaudio_tap`. With `wasapi_process`, an
-    integer `device` is the PID to isolate (default: the running FL Studio).
+    `wasapi`; on macOS it prefers `coreaudio_tap`. A silent process capture in
+    `auto` (FL playing through VoiceMeeter or another helper process) is retried
+    on the default output endpoint and reported with
+    `fallback_from="wasapi_process_silent"`. With `wasapi_process`, `device` is
+    the integer PID to isolate (default: the running FL Studio); anything else
+    is rejected.
     """
     if not math.isfinite(seconds) or not 0.2 <= seconds <= 60.0:
         raise ValueError("seconds must be finite and between 0.2 and 60.0")
@@ -703,11 +752,16 @@ def capture_live(
 
         info: dict[str, Any] | None = None
         process_error: str | None = None
+        silent_hint: str | None = None
         if backend == "wasapi_process":
             from . import win_process_loopback as wpl
 
-            pid = device if isinstance(device, int) and not isinstance(device, bool) else None
-            info = wpl.capture_windows_process_loopback(seconds, target, pid=pid)
+            if device is not None and (isinstance(device, bool) or not isinstance(device, int)):
+                raise ValueError(
+                    "backend='wasapi_process' takes the integer PID to isolate as `device` (or no device for "
+                    "the running FL Studio); use backend='wasapi' to pick an output device by name"
+                )
+            info = wpl.capture_windows_process_loopback(seconds, target, pid=device)
         elif backend == "auto" and sys.platform == "win32" and device is None:
             from . import win_process_loopback as wpl
 
@@ -724,6 +778,8 @@ def capture_live(
                     log.warning("FL process loopback capture failed (%s); falling back to endpoint loopback",
                                 process_error)
                     info = None
+                if info is not None and info.get("silent_capture"):
+                    info, silent_hint = _retry_silent_process_capture(info, seconds, target)
 
         use_wasapi = backend == "wasapi" or (backend == "auto" and _wasapi_available() and not isinstance(device, int))
         use_coreaudio_tap = backend == "coreaudio_tap" or (
@@ -756,7 +812,7 @@ def capture_live(
             info = capture_input_device(seconds, target, device=device)
         info["temporary"] = temp_created
         if info.get("silent_capture"):
-            info["hint"] = (
+            info["hint"] = silent_hint or (
                 "Captured digital silence. Make sure FL Studio is playing"
                 + (
                     " and routed through a shared audio driver (on Windows use FL Studio ASIO or Primary Sound Driver; exclusive third-party ASIO bypasses WASAPI loopback)."

@@ -312,6 +312,38 @@ def find_fl_pid_windows() -> int | None:
 
 _ACTIVE_LOCK = threading.Lock()
 _ACTIVE_HANDLERS: set[_CompletionHandler] = set()
+# Per thread: CoInitializeEx calls left open because an activation timed out in flight.
+_COM_TLS = threading.local()
+
+
+class _ActivationTimeout(TimeoutError):
+    """The activation didn't complete in time and COM may still call the handler."""
+
+
+def _co_uninitialize() -> None:
+    ctypes.windll.ole32.CoUninitialize()  # type: ignore[attr-defined]
+
+
+def _defer_co_uninitialize() -> None:
+    """Leave this thread's COM apartment open: an async activation is still in flight."""
+    _COM_TLS.owed_uninit = int(getattr(_COM_TLS, "owed_uninit", 0)) + 1
+
+
+def _settle_deferred_uninit() -> int:
+    """Balance the `CoInitializeEx` calls of timed-out activations once none is in flight.
+
+    Returns how many `CoUninitialize` calls it made on this thread.
+    """
+    owed = int(getattr(_COM_TLS, "owed_uninit", 0))
+    if owed <= 0:
+        return 0
+    with _ACTIVE_LOCK:
+        if _ACTIVE_HANDLERS:
+            return 0  # COM still holds a handler: keep the apartment alive
+    _COM_TLS.owed_uninit = 0
+    for _ in range(owed):
+        _co_uninitialize()
+    return owed
 
 
 class _CompletionHandler:
@@ -322,6 +354,10 @@ class _CompletionHandler:
     The handler pins itself in `_ACTIVE_HANDLERS` (along with the activation payload)
     until BOTH Python is done AND COM's reference count drops to 0, preventing any
     use-after-free or closed-handle race across cyclic GC or cancellation.
+
+    The vtable's thunks are only dropped explicitly from Python (`finish_python`). When
+    COM's last `Release` finishes the handler, that very thunk is still executing, so the
+    vtable stays and Python's cyclic GC frees it after the call has returned to COM.
     """
 
     def __init__(self) -> None:
@@ -384,7 +420,8 @@ class _CompletionHandler:
             self._pinned_payload = payload
             _ACTIVE_HANDLERS.add(self)
 
-    def _finalize_locked(self) -> None:
+    def _finalize_locked(self, *, from_com: bool) -> None:
+        """Free the event, the deferred operation and the pin. `from_com`: called inside a thunk."""
         if self.event:
             try:
                 self._k32.CloseHandle(self.event)
@@ -399,8 +436,12 @@ class _CompletionHandler:
             except Exception:  # pragma: no cover
                 pass
         self._pinned_payload = None
-        self._vtbl = None  # break bound-method reference cycle cleanly
-        self._obj = None
+        if not from_com:
+            # No thunk is running: break the bound-method reference cycle now.
+            self._vtbl = None
+            self._obj = None
+        # Inside COM's Release thunk the vtable must outlive this call. Freeing it here
+        # would free the code COM is about to return through; the cyclic GC gets it later.
         _ACTIVE_HANDLERS.discard(self)
 
     def _query_interface(self, this, riid, ppv) -> int:
@@ -427,7 +468,7 @@ class _CompletionHandler:
             self._refs = max(0, self._refs - 1)
             refs = self._refs
             if refs == 0 and self._python_done:
-                self._finalize_locked()
+                self._finalize_locked(from_com=True)
             return refs
 
     def _activate_completed(self, this, operation) -> int:
@@ -453,7 +494,7 @@ class _CompletionHandler:
                 self._deferred_op_ptr = defer_op_ptr
             self._refs = max(0, self._refs - 1)
             if self._refs == 0:
-                self._finalize_locked()
+                self._finalize_locked(from_com=False)
 
     def close(self) -> None:
         self.finish_python()
@@ -494,7 +535,7 @@ def _activate_process_loopback_client(pid: int, timeout_ms: int = ACTIVATION_TIM
         _check_hr(hr, "ActivateAudioInterfaceAsync(VAD\\Process_Loopback)")
         in_flight = True
         if not handler.wait(timeout_ms):
-            raise TimeoutError(f"Process loopback activation did not complete within {timeout_ms} ms")
+            raise _ActivationTimeout(f"Process loopback activation did not complete within {timeout_ms} ms")
         completed = True
         activate_hr = ctypes.c_long(0)
         unk = ctypes.c_void_p()
@@ -672,7 +713,9 @@ def capture_windows_process_loopback(
     `pid` defaults to the running FL Studio (see `find_fl_pid_windows`). Raises
     `RuntimeError` when process loopback is unavailable or FL can't be identified,
     `ValueError` for bad arguments and `OSError` for WASAPI failures. Every COM
-    pointer, event handle and partially written file is cleaned up on failure.
+    pointer, event handle and partially written file is cleaned up on failure. After an
+    activation timeout the thread's COM apartment stays initialized while the async
+    operation is in flight; a later capture on the same thread balances it.
     """
     if not isinstance(seconds, (int, float)) or isinstance(seconds, bool) or not math.isfinite(seconds):
         raise ValueError("seconds must be a finite number")
@@ -700,11 +743,13 @@ def capture_windows_process_loopback(
             "close any second instance, or pass pid explicitly."
         )
 
+    _settle_deferred_uninit()
     did_init = _com_init()
     client_ptr: int | None = None
     cap_ptr: int | None = None
     started = False
     staged: Path | None = None
+    activation_in_flight = False
     try:
         client_ptr, rate = _open_initialized_client(target_pid, sample_rate)
         cap_ptr = _get_capture_client(client_ptr)
@@ -733,6 +778,9 @@ def capture_windows_process_loopback(
             "captured_frames": captured_frames,
             "silent_capture": non_silent_packets == 0 or _is_digital_silence(raw),
         }
+    except _ActivationTimeout:
+        activation_in_flight = True
+        raise
     finally:
         if started and client_ptr:
             _stop_client(client_ptr)
@@ -744,7 +792,13 @@ def capture_windows_process_loopback(
             except OSError:
                 pass
         if did_init:
-            ctypes.windll.ole32.CoUninitialize()  # type: ignore[attr-defined]
+            if activation_in_flight:
+                # COM can still complete the activation on an MTA worker thread and call the
+                # handler. Tearing the apartment down under it is unsafe, so keep it for now.
+                _defer_co_uninitialize()
+                log.warning("Process loopback activation timed out; keeping COM initialized on this thread")
+            else:
+                _co_uninitialize()
 
 
 __all__ = [
