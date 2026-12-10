@@ -669,7 +669,10 @@ def remix_audio_to_flp(
             patterns.append({
                 "index": 1,
                 "name": "Remix 808",
-                "notes": [{**n, "channel": bass_ch} for n in pattern_bass],
+                "notes": [
+                    {**n, "channel": bass_ch, "velocity": round(max(0.15, float(n.get("velocity", 0.8)) * 0.58), 3)}
+                    for n in pattern_bass
+                ],
             })
             active_pat_entries.append({"pattern": 1, "track": next_lane})
             next_lane += 1
@@ -690,7 +693,8 @@ def remix_audio_to_flp(
                     mixer_insert += 1
                 for n in drum_notes:
                     note = {k: v for k, v in n.items() if k != "part"}
-                    pat_notes.append({**note, "midi": _SAMPLER_ROOT_MIDI, "channel": part_channel[n["part"]]})
+                    vel = round(max(0.15, float(note.get("velocity", 0.8)) * 0.58), 3)
+                    pat_notes.append({**note, "midi": _SAMPLER_ROOT_MIDI, "velocity": vel, "channel": part_channel[n["part"]]})
             else:
                 drum_ch = len(channels)
                 channels.append({"name": "Remix Drums", "kind": "generator", "plugin": "FPC",

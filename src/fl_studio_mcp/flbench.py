@@ -762,14 +762,15 @@ def t_stems_remix_lanes(tmp: Path) -> dict[str, Any]:
     _check(res["ok"] and out.is_file(), "remix failed")
     parsed = flp_parser.inspect_flp(out)
     _check(parsed["tempo"] == 142.0, f"tempo={parsed['tempo']}")
-    _check(len(parsed["channels"]) == 6 and len(parsed["patterns"]) == 2, "unexpected channel/pattern count")
+    _check(len(parsed["channels"]) == 8 and len(parsed["patterns"]) == 2, "unexpected channel/pattern count")
+    _check(bool(res.get("synthesized_oneshots")), "missing synthesized one-shots in remix")
     arr = parsed["arrangements"][0]
     ch_lanes = sorted({c["track"] for c in arr["clips"] if c.get("kind") == "channel"})
     pat_lanes = sorted({c["track"] for c in arr["clips"] if c.get("kind") == "pattern"})
     _check(ch_lanes == [1, 2, 3, 4], f"stem lanes {ch_lanes}")
     _check(pat_lanes == [5, 6], f"pattern lanes {pat_lanes}")
     _check(len(arr["markers"]) == 2, f"markers {len(arr['markers'])}")
-    return {"stem_lanes": ch_lanes, "pattern_lanes": pat_lanes, "channels": 6, "tempo": 142.0}
+    return {"stem_lanes": ch_lanes, "pattern_lanes": pat_lanes, "channels": len(parsed["channels"]), "tempo": 142.0}
 
 
 def t_stems_compact_router(tmp: Path) -> dict[str, Any]:
