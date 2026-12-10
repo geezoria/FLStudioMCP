@@ -98,10 +98,28 @@ def _register_session_console(mcp: MCPServer) -> None:
     async def session_console_resource() -> str:
         names = {t.name for t in await mcp.list_tools()}
         compact = "fl_project" in names
-        return session_console.build_console_html({
+        initial_state: dict[str, Any] = {
             "tools": meta.console_tool_names(compact),
             "tool_actions": meta.console_tool_actions(compact),
-        })
+        }
+        initial_state.update(_latest_console_telemetry())
+        return session_console.build_console_html(initial_state)
+
+
+def _latest_console_telemetry() -> dict[str, Any]:
+    """Latest energy/meter telemetry for the console, when `session_console` provides it."""
+    fn = getattr(session_console, "latest_telemetry", None)
+    if not callable(fn):
+        return {}
+    try:
+        telemetry = fn()
+    except Exception as exc:  # telemetry is a nicety; never break the resource over it
+        log.debug("session console telemetry unavailable: %s", exc)
+        return {}
+    if not isinstance(telemetry, dict):
+        return {}
+    # Never let telemetry override the console's tool wiring.
+    return {k: v for k, v in telemetry.items() if k not in {"tools", "tool_actions"}}
 
 
 def build_app() -> MCPServer:
@@ -186,7 +204,19 @@ def build_app() -> MCPServer:
             "CLI exports. Use `fl_project` `inspect_flp`, `audit_flp`, `diff_flp`, `flp_arrange`, and "
             "`flp_build` offline on `.flp` files for clips/markers/channels, `fl_audio` `separate_stems` / "
             "`remix_to_flp` for 4-stem separation and offline remix compilation, `fl_project` "
-            "`show_picker(mode='plugin')` for live instrument loading, and FL's Export dialog for live stems."
+            "`show_picker(mode='plugin')` for live instrument loading, and FL's Export dialog for live stems.\n\n"
+            "v1.0 workflows: at session start read `fl_project(action='memory_get')` and save track roles, "
+            "preferences and decisions with `memory_update`. Batch structural offline `.flp` edits (clips, "
+            "grafted synths/FX chains, automation clips) as `tx_begin` -> `tx_queue` -> `tx_preview` -> "
+            "`tx_commit` (confirm with the user before committing), and use `versions` / `version_diff` / "
+            "`version_rollback` to compare or undo commits. For real instrument/FX sounds offline, index once "
+            "with `fl_plugins(action='patch_mine_index')`, find presets with `patch_mine_search`, and graft "
+            "them in `flp_build` or `tx_queue`. For closed-loop mastering and section checks use `fl_mixer` "
+            "`fit_eq2_master` and `analyze_sections`; for royalty-free drums/808s use `fl_audio` "
+            "`synthesize_oneshot` and `transcribe_drums`; for `.fsc` scores use `fl_piano_roll` `export_fsc` / "
+            "`import_fsc`. On Windows 10 2004+/11, live capture isolates FL Studio's audio via `wasapi_process` "
+            "loopback. Inspect the Session Console state with `fl_project(action='session_console')` (or open "
+            "`ui://flmcp/session-console`)."
         ),
         middleware=[serialize_fl_calls],
     )

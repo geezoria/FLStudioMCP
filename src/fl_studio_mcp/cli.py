@@ -494,6 +494,110 @@ def cmd_install(a: argparse.Namespace) -> int:
     return 0
 
 
+# Optional `[audio]` extra modules doctor looks for. Only located, never imported.
+AUDIO_EXTRA_MODULES = ("numpy", "scipy", "soundfile", "librosa")
+AUDIO_EXTRA_HINT = 'pip install "flmcp-studio[audio]"'
+_TRUTHY = {"1", "true", "yes", "on"}
+
+
+def audio_extra_status(modules: tuple[str, ...] | None = None) -> dict[str, bool]:
+    """Which `[audio]` extra modules are installed, using `find_spec` (no imports)."""
+    import importlib.util
+
+    status: dict[str, bool] = {}
+    for name in modules or AUDIO_EXTRA_MODULES:
+        try:
+            status[name] = importlib.util.find_spec(name) is not None
+        except (ImportError, ValueError):
+            status[name] = False
+    return status
+
+
+def patch_mine_status() -> dict[str, Any]:
+    """Read-only Patch Mine index status: path, whether it exists, and its patch count."""
+    import sqlite3
+
+    from .patch_mine import default_db_path
+
+    db = default_db_path()
+    info: dict[str, Any] = {"path": str(db), "exists": db.is_file(), "patches": None}
+    if not info["exists"]:
+        return info
+    try:
+        conn = sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)
+        try:
+            info["patches"] = int(conn.execute("SELECT COUNT(*) FROM patches").fetchone()[0])
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        info["error"] = str(exc)
+    return info
+
+
+def journal_status() -> dict[str, Any]:
+    """Whether the server will persist its Action Journal, mirroring `server._make_journal`."""
+    persist = (os.environ.get("FLMCP_JOURNAL_PERSIST") or "").strip().lower() in _TRUTHY
+    explicit = (os.environ.get("FLMCP_JOURNAL_PATH") or "").strip()
+    if not (persist or explicit):
+        return {"persistent": False, "path": None}
+    if explicit:
+        return {"persistent": True, "path": str(Path(explicit).expanduser())}
+    from .action_journal import default_journal_path
+
+    return {"persistent": True, "path": str(default_journal_path())}
+
+
+def _doctor_v1_features() -> None:
+    """Informational v1.0 feature checks. Read-only; never counted as problems."""
+    print("\nv1.0 features")
+    if sys.platform == "win32":
+        try:
+            from . import win_process_loopback as wpl
+
+            build = wpl.windows_build_number()
+            if wpl.process_loopback_available():
+                _ok(f"FL-only WASAPI process loopback available (Windows build {build}): "
+                    "live capture isolates FL Studio's audio (backend='wasapi_process')")
+            else:
+                _info(f"WASAPI process loopback unavailable (Windows build {build}; needs Windows 10 "
+                      f"2004+, build {wpl.MIN_PROCESS_LOOPBACK_BUILD}): live capture falls back to "
+                      "endpoint loopback, which also records other desktop audio")
+        except Exception as exc:  # noqa: BLE001
+            _info(f"process loopback check skipped: {exc}")
+
+    status = audio_extra_status()
+    missing = [name for name, found in status.items() if not found]
+    if not missing:
+        _ok("[audio] extra installed (" + ", ".join(status) + "): analysis, stems, EQ2 fitting and capture")
+    else:
+        _info(f"[audio] extra missing: {', '.join(missing)}. Audio analysis, stem separation, EQ2 "
+              f"mastering and live capture need it -> {AUDIO_EXTRA_HINT}")
+
+    try:
+        pm = patch_mine_status()
+    except Exception as exc:  # noqa: BLE001
+        _info(f"Patch Mine check skipped: {exc}")
+    else:
+        if not pm["exists"]:
+            _info(f"Patch Mine index not built yet ({pm['path']}). Build it once with "
+                  "plugin_patch_mine_index (fl_plugins(action='patch_mine_index')) to search and graft presets offline")
+        elif pm.get("error"):
+            _info(f"Patch Mine index at {pm['path']} could not be read: {pm['error']}")
+        else:
+            _ok(f"Patch Mine index: {pm['patches']} patch(es) at {pm['path']}")
+
+    try:
+        js = journal_status()
+    except Exception as exc:  # noqa: BLE001
+        _info(f"Action Journal check skipped: {exc}")
+    else:
+        if js["persistent"]:
+            _ok(f"Action Journal persists across restarts: {js['path']}")
+        else:
+            _info("Action Journal is in memory (default). Set FLMCP_JOURNAL_PERSIST=1 or "
+                  "FLMCP_JOURNAL_PATH to keep rollback history across server restarts")
+
+
 def cmd_doctor(a: argparse.Namespace) -> int:
     problems = 0
     virtual_source = False
@@ -665,6 +769,8 @@ def cmd_doctor(a: argparse.Namespace) -> int:
                 problems += 1
                 _warn(f"FL is running bridge {version} but the server is {__version__} - "
                       "run `flmcp install`, then restart FL or reload the script")
+
+    _doctor_v1_features()
 
     print()
     if problems:

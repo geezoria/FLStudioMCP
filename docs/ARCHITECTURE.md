@@ -4,7 +4,7 @@
 
 | Component | Runs in | Role |
 | --- | --- | --- |
-| `flmcp` server (`src/fl_studio_mcp/`) | Your AI app, as a stdio subprocess | MCP SDK 2.x `MCPServer`: 14 default compact tools (10 domain routers + 4 discovery tools covering 226 capabilities, or `FLMCP_TOOLSETS=all` for all 226 flat typed tools), 7 resources, 6 prompts. Serializes FL calls, talks to the bridge through files. |
+| `flmcp` server (`src/fl_studio_mcp/`) | Your AI app, as a stdio subprocess | MCP SDK 2.x `MCPServer`: 14 default compact tools (10 domain routers + 4 discovery tools covering 253 capabilities, or `FLMCP_TOOLSETS=all` for all 253 flat typed tools), 8 resources (7 `fl://` views + the `ui://flmcp/session-console` MCP App), 8 prompts. Serializes FL calls, talks to the bridge through files. |
 | Controller bridge (`fl_bridge/device_FLStudioMCP.py`) | FL Studio, as a MIDI controller script | Reads commands, runs FL API calls on FL's main thread, writes responses and a heartbeat. |
 | Piano-roll script (`fl_bridge/piano_roll/ComposeWithLLM.pyscript`) | FL Studio's piano roll | The only place `flpianoroll` (add / delete notes) is importable. |
 | CLI (`src/fl_studio_mcp/cli.py`) | Your terminal | `flmcp install / doctor / config / uninstall`. With no arguments it starts the server. |
@@ -185,6 +185,46 @@ target (104), and 88-byte playlist rows. The parser also handles 32-, 60- and
   `~/Documents/Image-Line/FL Studio/Settings`.
 - Audio and voice modules import numpy / librosa / sounddevice lazily, so the
   core server runs without them.
+
+## v1.0 server-side engines
+
+These run entirely in the server process (pure stdlib unless noted) and never need
+new bridge handlers, so they work on FL 2024 through 2026 and mostly with FL closed.
+
+- **Project memory** (`project_memory.py`) — a `<Song>.flmcp.json` sidecar next to
+  the `.flp` (or `<bridge dir>/project_memory/` for unsaved projects) holding track
+  roles, musical context, preferences and decisions. Writes are atomic; roles the user
+  confirmed are `locked`. The server instructions tell the model to read it at session
+  start (`memory_get`) and record decisions (`memory_update`).
+- **Batched FLP transactions** (`flp_transaction.py`) — `tx_queue` only records
+  operations in memory; `tx_preview` compiles them against a snapshot in a temporary
+  folder and diffs the result; `tx_commit` compiles again, re-parses to verify, archives
+  old and new files under `<project dir>/.flmcp/versions/<stem>_<hash>/` (immutable
+  `vNNNN_<sha>.flp` plus `manifest.json`) and replaces the project atomically unless it
+  changed on disk meanwhile. `versions`, `version_diff` and `version_rollback` read that
+  store; a rollback archives the current file first, so it can itself be undone.
+- **Patch Mine** (`patch_mine.py`) — harvests binary plugin states and mixer FX chains
+  from `.fst` presets and saved `.flp` projects into a SQLite index
+  (`patch_mine.sqlite3` in the bridge folder, `FLMCP_PATCH_MINE_DB` overrides it).
+  `flp_build` and `tx_queue` graft the stored events into new projects, so offline
+  projects get real instruments and chains instead of empty placeholders.
+- **Windows process loopback** (`win_process_loopback.py`) — on Windows 10 2004+
+  (build 19041) `ActivateAudioInterfaceAsync` on `VAD\Process_Loopback` yields an
+  `IAudioClient` that hears only FL Studio's process tree, so `mixer_listen` and live
+  capture skip browser and notification audio. Older builds fall back to endpoint
+  loopback (`live_audio.py`); macOS 14.2+ uses a CoreAudio Process Tap.
+- **Session Console** (`session_console.py`) — an MCP App served as
+  `ui://flmcp/session-console` (`text/html;profile=mcp-app`, strict CSP, no network
+  domains). It renders the version timeline, energy curve, project memory and recent
+  journal entries from `fl_session_console` state, and calls back into the diff,
+  rollback and patch-morph tools through the host. The resource merges the latest
+  telemetry (`session_console.latest_telemetry()`, when available) into its initial state.
+- **Action Journal** (`action_journal.py`) — records every mutating tool call for
+  `history` / `rollback`; in memory by default, persisted atomically to
+  `action_journal.json` with `FLMCP_JOURNAL_PERSIST=1` or `FLMCP_JOURNAL_PATH`.
+
+`flmcp doctor` reports the state of these (process loopback availability, the
+`[audio]` extra, the Patch Mine index and journal persistence) as informational lines.
 
 ## Bridge internals
 

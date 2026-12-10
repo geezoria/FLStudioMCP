@@ -27,7 +27,7 @@ was clicked by hand.</sub>
   tool annotations (read-only / destructive), strict JSON Schema `enum` actions, and dynamic
   `fl_enable_toolsets` (or `FLMCP_TOOLSETS=all` for all 253 individual typed tools). Also ships
   **8 resources** (7 live `fl://*` views + the **MCP App Session Console** `ui://flmcp/session-console`)
-  and **6 guided prompts**.
+  and **8 guided prompts**.
 - **Works in FL Studio 2025 and 2026's sandboxed Python.** No sockets or threads
   inside FL — a file transport with an optional MIDI wake-up (see
   [Architecture](#architecture)).
@@ -44,9 +44,10 @@ was clicked by hand.</sub>
   (`project_tx_begin` → `queue` → `preview` → `commit`), diff and roll back archived versions
   under `.flmcp/versions/` (`project_versions`, `project_version_diff`, `project_version_rollback`),
   and track project roles/decisions in persistent `<Song>.flmcp.json` memory.
-- **Toolsets & FLBench:** `compact` stays at 14 tools (~7.3k tokens; flat presets `core` 38,
-  `lean` 61, `mix` 75, `all` 253), and **FLBench** (`fl_run_benchmark` / `scripts/run_flbench.py`)
-  verifies **40/40 (100%)** offline producer tasks in ~8 s.
+- **Toolsets & FLBench:** `compact` stays at 14 tools (~7.3k tokens, 92.3% smaller; flat presets
+  `core` 48, `lean` 63, `mix` 77, `all` 253), and **FLBench** (`fl_run_benchmark` /
+  `scripts/run_flbench.py`), an offline engine self-test & benchmark, passes **50/50** tasks across
+  10 categories without FL Studio running.
 
 > fLMCP is an independent community project, not affiliated with or endorsed by
 > Image-Line.
@@ -132,6 +133,15 @@ timeout in the extension's settings. You still need the FL side once: close
 FL Studio, run `uvx flmcp-studio install --no-clients`, and start FL again. To build
 the bundle yourself: `npx @anthropic-ai/mcpb pack mcpb`.
 
+The bundle ships the **core** package: transport, mixer, plugins, piano roll, generators,
+offline `.flp` tools, transactions, Patch Mine and project memory. Loudness metering, audio
+analysis, stem separation, reference matching, EQ2 master fitting, one-shot synthesis, drum
+transcription and live capture need the optional `[audio]` extra, which the bundle does not
+install. For those, use a local install instead of the bundle: `pip install
+"flmcp-studio[audio]"`, then `flmcp install` (it registers that Python, extras included),
+or point the client at `"command": "uvx", "args": ["--from", "flmcp-studio[audio]", "flmcp"]`.
+`flmcp doctor` reports which `[audio]` modules are missing.
+
 ### Other clients / manual config
 
 `uvx flmcp-studio config` prints ready-to-paste snippets for every client. The
@@ -174,15 +184,18 @@ Without uv: `pip install flmcp-studio`, then use `"command": "python", "args": [
 > *"Analyse `C:\samples\break.wav`, detect key and tempo, and flip it into a
 > 174 BPM drum & bass loop with the track's own melody on top."*
 
-The built-in **prompts** (*Make a Beat*, *Write a Chord Progression*, *Hum to
-Melody*, *Flip Audio to Drum & Bass*, *Review a Mix*, *Project Overview*)
-appear in clients that support MCP prompts (e.g. the `/` menu in Claude).
+The 8 built-in **prompts** (*Make a Beat*, *Write a Chord Progression*, *Hum to
+Melody*, *Flip Audio to Drum & Bass*, *Review a Mix*, *Project Overview*,
+*Version-Safe Arrangement Edit*, *Master to a Reference*) appear in clients that
+support MCP prompts (e.g. the `/` menu in Claude). The last two walk through project
+memory, previewed `.flp` transactions and closed-loop mastering with your approval
+at every step.
 
 ## Tools
 
 | Group | Tools | Highlights |
 | --- | :-: | --- |
-| `meta` | 13 | ping/health, reconnect, bridge info, API introspection, raw action, **batch**, toolsets, **dynamic tool search/loading**, **persistent session history & scoped rollback**, **MCP App Session Console**, **FLBench 40-task benchmark** |
+| `meta` | 13 | ping/health, reconnect, bridge info, API introspection, raw action, **batch**, toolsets, **dynamic tool search/loading**, **persistent session history & scoped rollback**, **MCP App Session Console**, **FLBench offline engine self-test & benchmark (50 tasks, 10 categories)** |
 | `transport` | 17 | play / stop / record, position, tempo, time signature, metronome, count-in, loop record, overdub, **Step Edit mode + MIDI note passthrough** |
 | `patterns` | 16 | create, rename, clone, clear, color, set length, move selected patterns, double pattern data, find by name |
 | `channels` | 26 | channel rack, step fills and per-step velocity, pitch, pan, shift and repeats, routing, timed note audition, Loop Starter reroll |
@@ -215,9 +228,10 @@ within tool/context limits. Choose flat groups or presets at startup with enviro
 
 | Variable | Example | Effect |
 | --- | --- | --- |
-| `FLMCP_TOOLSETS` | `compact` · `all` · `lean` · `core` · `mix` · `transport,mixer,piano_roll` | Presets: `compact` (**default**, 14 tools, ~7.3k tokens), `core` (38), `lean` (61), `mix` (75), `all` (253 flat typed tools). Add `unsupported` explicitly for legacy placeholders. |
+| `FLMCP_TOOLSETS` | `compact` · `all` · `lean` · `core` · `mix` · `transport,mixer,piano_roll` | Presets: `compact` (**default**, 14 tools, ~7.3k tokens), `core` (48), `lean` (63), `mix` (77), `all` (253 flat typed tools). `core`, `lean` and `mix` include project memory; `core` also includes `.flp` transactions and versions. Add `unsupported` explicitly for legacy placeholders. |
 | `FLMCP_DISABLE_TOOLS` | `fl_call_raw,project_render` | Remove individual tools or routers. |
 | `FLMCP_JOURNAL_PERSIST` | `1` | Persist the action rollback journal atomically across server restarts (`FLMCP_JOURNAL_PATH` sets a custom file). |
+| `FLMCP_PATCH_MINE_DB` | `D:\fLMCP\patch_mine.sqlite3` | Where the Patch Mine preset index lives (default: `patch_mine.sqlite3` in the bridge folder). |
 | `FLMCP_USER_DATA_DIR` | `D:\Image-Line` | FL's user data folder, when it isn't found automatically (registry, OneDrive Documents). |
 | `FLMCP_BRIDGE_DIR` | | The bridge folder, when it isn't under the user data folder. |
 
@@ -236,7 +250,7 @@ are welcome.
 
 | | **fLMCP** | [karl-andres](https://github.com/karl-andres/fl-studio-mcp) | [rosasynthesiz](https://github.com/rosasynthesiz/flstudio-mcp) | [Rtur2003](https://github.com/Rtur2003/FL-MCP) |
 | --- | --- | --- | --- | --- |
-| Tools | 14 compact tools by default (~7.3k tokens) covering 253 actions in 15 groups (`all` 253, `mix` 75, `lean` 61, `core` 38) + dynamic loading + MCP App Session Console | 61 | 90 | 14 multi-action tools (about 4k tokens) |
+| Tools | 14 compact tools by default (~7.3k tokens) covering 253 actions in 15 groups (`all` 253, `mix` 77, `lean` 63, `core` 48) + dynamic loading + MCP App Session Console | 61 | 90 | 14 multi-action tools (about 4k tokens) |
 | Install | `uvx flmcp-studio install` from PyPI, the MCP Registry, a one-click `.mcpb` for Claude Desktop | from source | from git (the PyPI package is the older v1) | from source, `fl-mcp onboard` |
 | Windows MIDI ports | one loopMIDI port, used only to wake the bridge; commands travel as files | loopMIDI | two loopMIDI ports | one loopMIDI port |
 | Piano-roll notes | filtered edits, slide and portamento in project bars. Windows Tools menu and macOS repeat-script shortcut | hotkey, after one manual run | run `MCP_Apply` by hand once per session | opt-in desktop macro, or by hand |
@@ -248,7 +262,7 @@ are welcome.
 | Voice and audio | hum into the mic → MIDI, file analysis, BS.1770 LUFS / True Peak / stereo, 4-stem separation (Demucs MPS/CUDA/CPU + built-in DSP), playable `audio_remix_to_flp` (transcribed drums + 24-bit synthesized 808/Kick/Snare/Hat), `audio_synthesize_oneshot`, `audio_transcribe_drums`, semantic sample indexer/similarity search, slicing, DnB flip | — | melody, chords and drums to MIDI from audio files | transcription, loudness, spectrum |
 | Project files and rendering | offline `.flp` inspection (incl. binary notes), asset audit, diff, copy-on-write Playlist arrangement (`project_flp_arrange`), full standalone `.flp` compiler with **Patch Mine `.fst`/`.flp` synth & mixer chain grafting** (`project_flp_build`), batched `.flp` transactions (`project_tx_*`), native `.fsc` score I/O, persistent project memory, CLI render | — | — | writes `.flp` projects, renders from the command line |
 | FL versions | 2024, 2025, 2026 (checked live on 26.2) | 20.7+ | 2025+ (tested on 26.1) | 2024+ (checked live on 2025) |
-| Tests & benchmark | 925+ offline tests + **FLBench 40/40 (100%)** producer benchmark; CI on Windows, macOS and Linux (Python 3.10–3.13) | — | test suite and CI | `fl-mcp selftest`, a fake FL |
+| Tests & benchmark | 925+ offline tests + **FLBench 50/50** offline engine self-test & benchmark across 10 categories; CI on Windows, macOS and Linux (Python 3.10–3.13) | — | test suite and CI | `fl-mcp selftest`, a fake FL |
 
 For example, `project_inspect_flp(path)` reads a saved arrangement while FL is
 closed. Clip positions and lengths are in project ticks. In an open project,
@@ -291,8 +305,13 @@ sounddevice…). The core server never imports them; the tools return an install
 hint until they are present.
 
 ```powershell
-uvx --from "flmcp-studio[audio,gui]" flmcp install   # or: pip install "flmcp-studio[audio,gui]"
+pip install "flmcp-studio[audio,gui]"
+flmcp install   # registers this Python, so the clients get the extras too
 ```
+
+With uv, point the client config at
+`"command": "uvx", "args": ["--from", "flmcp-studio[audio,gui]", "flmcp"]`: `uvx flmcp-studio
+install` registers plain `uvx flmcp-studio`, without the extras.
 
 **Polyphonic transcription** (`polyphonic=True`: chords, strums, full mixes via
 Spotify Basic Pitch on the ONNX runtime):

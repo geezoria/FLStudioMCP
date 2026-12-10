@@ -49,9 +49,32 @@ All notable changes to fLMCP are documented here. This project adheres to
   HTML resource (`text/html;profile=mcp-app`, strict `default-src 'none'` CSP, zero external CDNs,
   JSON-RPC 2.0 `postMessage` bridge supporting both compact routers and flat tools for Refresh,
   Version Diff, Version Rollback, Patch Morph, and Checkpoint Rollback).
-- **FLBench 40-Task Producer Benchmark (`flbench.py`, `scripts/run_flbench.py`).**
-  Added `fl_run_benchmark` and `scripts/run_flbench.py` testing 40 end-to-end producer tasks across
-  8 categories offline (40/40 = 100.0% in ~8 s).
+- **FLBench offline engine self-test & benchmark (`flbench.py`, `scripts/run_flbench.py`).**
+  Added `fl_run_benchmark` and `scripts/run_flbench.py`, which run 50 end-to-end producer tasks
+  across 10 categories against the offline engines without FL Studio running (50/50). The suite
+  grew from 40 tasks in 8 categories to cover the v1.0 engines (transactions, Patch Mine grafting,
+  automation clips, `.fsc` scores, one-shot synthesis and drum transcription).
+- **Two new guided MCP prompts (8 in total).** *Version-Safe Arrangement Edit*
+  (`version_safe_arrange`) walks `project_memory_get` → `project_tx_begin` →
+  `plugin_patch_mine_search` → `project_tx_queue` → `project_tx_preview` → user confirmation →
+  `project_tx_commit` → `project_memory_update`. *Master to a Reference* (`master_to_reference`)
+  walks `project_memory_get` → `mixer_diagnose` → `mixer_listen` / `mixer_analyze_sections` →
+  `mixer_fit_eq2_master` / `mixer_auto_match_reference` → `audio_loudness_report` →
+  `project_memory_update`. *Review a Mix* now reads project memory and uses section analysis and
+  the EQ2 master fitter; *Flip Audio to Drum & Bass* offers `audio_remix_to_flp` as the offline,
+  ready-to-render option.
+- **`flmcp doctor` v1.0 diagnostics.** Informational, read-only lines for Windows FL-only WASAPI
+  process loopback (build 19041+, else endpoint-loopback fallback), the optional `[audio]` extra
+  (numpy, scipy, soundfile, librosa located with `find_spec`, never imported, with the exact
+  `pip install "flmcp-studio[audio]"` hint), the Patch Mine index (patch count, or a
+  `plugin_patch_mine_index` hint) and Action Journal persistence (`FLMCP_JOURNAL_PERSIST` /
+  `FLMCP_JOURNAL_PATH`).
+- **Session Console live telemetry, diff & morph upgrades.** The `ui://flmcp/session-console`
+  resource boots with the latest energy/meter telemetry when `session_console` provides it,
+  alongside the version-diff and patch-morph views.
+- **`live_check.py` v1.0 bridge reads.** Read-only live checks for `project.loadStatus`,
+  `project.changedFlag`, `ui.snapMode`, `ui.browserNavigate` (`direction=0`) and
+  `transport.stepEdit`; structured "not available" answers from older FL builds count as N/A.
 - **Live Bridge & Window Additions (`device_FLStudioMCP.py`, `fl_windows.py`, `tools/ui.py`, `tools/transport.py`, `tools/project.py`).**
   Added `OnProjectLoad` tracking (`project_load_status`), `project_changed_flag`, FL Browser
   navigation/preview/select (`ui_browser_navigate`, `ui_browser_select`), global snap mode
@@ -65,6 +88,19 @@ All notable changes to fLMCP are documented here. This project adheres to
 
 ### Changed
 
+- **v1.0 model guidance.** The server instructions now teach project memory at session start,
+  batched `tx_*` transactions with `versions` / `version_diff` / `version_rollback`, Patch Mine
+  indexing and grafting, closed-loop mastering (`fit_eq2_master`, `analyze_sections`), one-shot
+  synthesis and drum transcription, `.fsc` score I/O, Windows process-loopback capture and the
+  Session Console.
+- **Flat presets include the v1.0 project tools.** `core` (48 tools) adds project memory, the
+  `project_tx_*` transaction tools and the version store; `lean` (63) and `mix` (77) add
+  `project_memory_get` / `project_memory_update`. `compact` stays at 14 and `all` at 253.
+- **Release metadata.** PyPI classifier `Development Status :: 5 - Production/Stable`; `server.json`
+  documents `FLMCP_JOURNAL_PERSIST`, `FLMCP_PATCH_MINE_DB` and `FLMCP_USER_DATA_DIR`; the Claude
+  Desktop `.mcpb` bundle gains a *Keep session history* option (`FLMCP_JOURNAL_PERSIST`) and states
+  that it ships the core package: audio analysis, stems and EQ2 fitting need the `[audio]` extra
+  through a local Python or `uvx --from "flmcp-studio[audio]"`.
 - **Compact 14-tool surface covers all 253 capabilities (−92.3% schema footprint).**
   All 27 new typed tools route cleanly through the existing 14-tool compact default (28,810 chars
   vs. 371,887 chars for `FLMCP_TOOLSETS=all`), keeping tool count fixed at 14 while adding 11 new

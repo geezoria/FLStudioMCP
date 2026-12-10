@@ -49,9 +49,13 @@ DISCOVERY_TOOLS = {"fl_ping", "fl_list_toolsets", "fl_search_tools", "fl_enable_
 CORE_PROJECT_TOOLS = {
     "project_metadata", "project_inspect_flp", "project_audit_flp", "project_diff_flp",
     "project_save", "project_undo", "project_redo", "project_undo_history",
+    # v1.0: project memory, batched FLP transactions and the version store.
+    "project_memory_get", "project_memory_update",
+    "project_tx_begin", "project_tx_queue", "project_tx_preview", "project_tx_commit", "project_tx_abort",
+    "project_versions", "project_version_diff", "project_version_rollback",
 }
 LEAN_TOOLS = {
-    "project_undo", "project_snapshot", "mixer_diagnose", "mixer_peak_watch", "mixer_listen",
+    "project_undo", "project_snapshot", "project_memory_get", "project_memory_update", "mixer_diagnose", "mixer_peak_watch", "mixer_listen",
     "mixer_set_volume_db", "mixer_load_effect", "mixer_fx_slots", "mixer_set_slot",
     "plugin_search", "plugin_search_presets", "plugin_set_param_value",
     "fl_bridge_info", "fl_reconnect", "fl_history", "fl_rollback",
@@ -75,6 +79,7 @@ MIX_TOOLS = {
     "transport_play", "transport_stop", "transport_status",
     "transport_set_position", "arrangement_set_selection", "arrangement_clear_selection",
     "project_snapshot", "project_inspect_flp", "project_undo", "project_render",
+    "project_memory_get", "project_memory_update",
     "audio_loudness_report", "audio_compare_reference", "audio_list_loopback_devices", "audio_capture_live",
     "plugin_search", "plugin_search_presets", "plugin_find_param", "plugin_params",
     "plugin_get_param", "plugin_set_param", "plugin_set_param_value",
