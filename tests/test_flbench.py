@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import collections
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -16,17 +17,47 @@ from fl_studio_mcp.flbench import BENCHMARK_TASKS, CATEGORIES, format_markdown_r
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def test_registry_has_40_unique_tasks_in_8_categories() -> None:
-    assert len(BENCHMARK_TASKS) == 40
+def test_registry_has_50_unique_tasks_in_10_categories() -> None:
+    assert len(BENCHMARK_TASKS) == 50
     ids = [t.id for t in BENCHMARK_TASKS]
-    assert len(set(ids)) == 40
+    assert len(set(ids)) == 50
     counts = collections.Counter(t.category for t in BENCHMARK_TASKS)
     assert set(counts) == set(CATEGORIES)
-    assert len(CATEGORIES) == 8
+    assert len(CATEGORIES) == 10
+    assert set(flbench.CATEGORY_TITLES) == set(CATEGORIES)
     assert all(n == 5 for n in counts.values())
     for task in BENCHMARK_TASKS:
         assert task.id.startswith(task.category + ".")
         assert task.title and callable(task.run)
+
+
+def test_v1_categories_cover_the_new_engines() -> None:
+    ids = {t.id for t in BENCHMARK_TASKS}
+    assert {
+        "v1_compiler.patch_mine_index_search", "v1_compiler.flp_tx_lifecycle", "v1_compiler.fsc_roundtrip",
+        "v1_compiler.ev234_automation", "v1_compiler.win_loopback_contract",
+        "v1_production.oneshot_synth", "v1_production.drum_transcribe_swing", "v1_production.ears_pro_eq2_png",
+        "v1_production.project_memory_sidecar", "v1_production.persistent_journal_and_console",
+    } <= ids
+
+
+def test_tasks_see_sandboxed_patch_mine_and_checkpoint_paths(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, str | None] = {}
+
+    def probe(tmp: Path) -> dict:
+        for key in ("FLMCP_PATCH_MINE_DB", "FLMCP_CHECKPOINT_DIR", "FLMCP_JOURNAL_PATH"):
+            seen[key] = os.environ.get(key)
+        return {}
+
+    fake = flbench.BenchmarkTask("v1_compiler.probe", "v1_compiler", "Probe", probe)
+    monkeypatch.setattr(flbench, "BENCHMARK_TASKS", (fake,))
+    monkeypatch.setenv("FLMCP_PATCH_MINE_DB", "C:/real/patch_mine.sqlite3")
+    report = run_flbench()
+    assert report["passed"] == 1
+    assert seen["FLMCP_PATCH_MINE_DB"].endswith("_patch_mine.sqlite3") and "flbench_" in seen["FLMCP_PATCH_MINE_DB"]
+    assert seen["FLMCP_CHECKPOINT_DIR"].endswith("_checkpoints") and "flbench_" in seen["FLMCP_CHECKPOINT_DIR"]
+    assert seen["FLMCP_JOURNAL_PATH"] is None
+    assert os.environ["FLMCP_PATCH_MINE_DB"] == "C:/real/patch_mine.sqlite3"
 
 
 def test_category_and_task_filters() -> None:
@@ -72,12 +103,12 @@ def test_markdown_report_formats_cleanly() -> None:
     json.dumps(report)  # the report is JSON-serialisable
 
 
-def test_full_run_is_40_of_40() -> None:
+def test_full_run_is_50_of_50() -> None:
     report = run_flbench()
     failures = {r["id"]: r["error"] for r in report["results"] if not r["passed"]}
     assert not failures, failures
     assert report["ok"] is True
-    assert report["total"] == 40 and report["passed"] == 40 and report["failed"] == 0
+    assert report["total"] == 50 and report["passed"] == 50 and report["failed"] == 0
     assert report["pass_rate"] == 100.0
     assert set(report["by_category"]) == set(CATEGORIES)
     assert report["total_ms"] < 120_000

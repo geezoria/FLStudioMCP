@@ -34,8 +34,11 @@ log = logging.getLogger(__name__)
 
 TARGET_PEAK_DBFS = -1.0
 MIN_SAMPLE_RATE = 22050
-MAX_SAMPLE_RATE = 192000
+MAX_SAMPLE_RATE = 96000
 MAX_DURATION_SEC = 60.0
+# Hard ceiling on rendered frames per call (60 s at 96 kHz), so no argument mix can
+# ask numpy for a multi-gigabyte buffer.
+MAX_FRAMES = int(MAX_DURATION_SEC * MAX_SAMPLE_RATE)
 
 KINDS: tuple[str, ...] = ("808", "kick", "snare", "hihat", "open_hat", "riser", "impact")
 KICK_STYLES: tuple[str, ...] = ("trap", "house", "dnb", "boom_bap")
@@ -404,7 +407,14 @@ def _render(kind: str, path: Path, x: Any, sr: int, overwrite: bool, *, dc_hz: f
 
 def _time_axis(duration: float, sr: int) -> Any:
     np = _np()
+    if not math.isfinite(duration) or duration <= 0.0:
+        raise ValueError(f"duration must be a positive finite number of seconds, got {duration!r}")
     n = max(16, int(round(duration * sr)))
+    if n > MAX_FRAMES:
+        raise ValueError(
+            f"render would need {n} frames; keep duration × sample_rate ≤ {MAX_FRAMES} "
+            f"({MAX_DURATION_SEC:g} s at {MAX_SAMPLE_RATE} Hz)"
+        )
     return np.arange(n, dtype=np.float64) / sr
 
 

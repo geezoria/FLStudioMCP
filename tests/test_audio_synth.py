@@ -153,6 +153,15 @@ def test_overwrite_false_is_respected(tmp_path):
         ("808", {"decay_ms": float("inf")}),
         ("808", {"root_note": "Q9"}),
         ("808", {"sample_rate": 1000}),
+        ("808", {"sample_rate": 192000}),
+        ("kick", {"sample_rate": float("nan")}),
+        ("kick", {"sample_rate": float("inf")}),
+        ("kick", {"sample_rate": 44100.5}),
+        ("kick", {"sample_rate": True}),
+        ("kick", {"sample_rate": "44100"}),
+        ("808", {"duration_sec": 1e9}),
+        ("snare", {"duration_sec": float("inf")}),
+        ("riser", {"duration_bars": 64.0, "bpm": 40.0}),
         ("kick", {"style": "polka"}),
         ("kick", {"pitch_hz": -5.0}),
         ("snare", {"snap": "loud"}),
@@ -167,6 +176,42 @@ def test_invalid_arguments_are_rejected(tmp_path, kind, kwargs):
     with pytest.raises(ValueError):
         audio_synth.synthesize_one_shot(kind, tmp_path / "x.wav", **kwargs)
     assert not (tmp_path / "x.wav").exists()
+
+
+def test_sample_rate_and_frame_limits_are_bounded():
+    assert audio_synth.MAX_SAMPLE_RATE == 96000
+    assert audio_synth.MAX_FRAMES == int(audio_synth.MAX_DURATION_SEC * audio_synth.MAX_SAMPLE_RATE)
+    assert audio_synth._sample_rate(48000.0) == 48000
+    assert audio_synth._sample_rate(96000) == 96000
+    for bad in (96001, 192000, 8000, float("nan"), -44100, None):
+        with pytest.raises(ValueError):
+            audio_synth._sample_rate(bad)
+
+
+@needs_dsp
+def test_time_axis_refuses_huge_or_non_finite_renders():
+    assert len(audio_synth._time_axis(0.01, 44100)) == 441
+    for bad in (float("nan"), float("inf"), 0.0, -1.0):
+        with pytest.raises(ValueError):
+            audio_synth._time_axis(bad, 44100)
+    with pytest.raises(ValueError, match="frames"):
+        audio_synth._time_axis(audio_synth.MAX_DURATION_SEC + 1.0, audio_synth.MAX_SAMPLE_RATE)
+
+
+@needs_dsp
+def test_longest_riser_at_96k_stays_within_the_frame_cap(tmp_path, monkeypatch):
+    seen = []
+    real = audio_synth._time_axis
+
+    def spy(duration, sr):
+        t = real(duration, sr)
+        seen.append(len(t))
+        raise RuntimeError("stop before rendering")
+
+    monkeypatch.setattr(audio_synth, "_time_axis", spy)
+    with pytest.raises(RuntimeError, match="stop before rendering"):
+        audio_synth.synthesize_riser(tmp_path / "r.wav", duration_bars=16.0, bpm=64.0, sample_rate=96000)
+    assert seen == [audio_synth.MAX_FRAMES]
 
 
 @needs_dsp

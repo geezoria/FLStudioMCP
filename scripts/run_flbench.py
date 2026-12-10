@@ -1,4 +1,4 @@
-"""Run FLBench, the offline 40-task producer benchmark for fLMCP.
+"""Run FLBench, fLMCP's offline engine self-test & benchmark suite (50 tasks, 10 categories).
 
     python scripts/run_flbench.py                      # all tasks, text summary
     python scripts/run_flbench.py --markdown           # README-ready scorecard

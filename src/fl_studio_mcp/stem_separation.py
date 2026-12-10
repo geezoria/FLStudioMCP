@@ -508,6 +508,8 @@ def remix_audio_to_flp(
     # Fail fast BEFORE running expensive stem separation if output already exists!
     if out_flp.exists() and not overwrite and not dry_run:
         raise ValueError(f"output_flp already exists: {out_flp} (pass overwrite=True to replace)")
+    if isinstance(patch_mine_808, str) and not patch_mine_808.strip():
+        patch_mine_808 = None  # an empty form field means "no Patch Mine 808"
     graft_808: dict[str, Any] | None = None
     if patch_mine_808 is not None and include_bass:
         from . import patch_mine
@@ -519,6 +521,13 @@ def remix_audio_to_flp(
         if stems_dir is not None
         else out_flp.parent / f"{out_flp.stem}_stems"
     )
+    if not overwrite and not dry_run and stems_dir is not None:
+        existing_stems = [f"{n}.wav" for n in STEM_NAMES if (final_stems_dir / f"{n}.wav").exists()]
+        if existing_stems:
+            raise ValueError(
+                f"Existing stems in {final_stems_dir} ({', '.join(existing_stems)}) would be "
+                "overwritten; pass a distinct stems_dir or overwrite=True."
+            )
     if not overwrite and not dry_run and synthesize_oneshots:
         oneshot_dir = final_stems_dir / "oneshots"
         planned = []
@@ -566,7 +575,9 @@ def remix_audio_to_flp(
         if include_drums:
             if use_transcribed_drums and "drums" in stems:
                 try:
-                    tx = _transcribe_drums(Path(stems["drums"]["path"]), bpm=project_bpm, bars=pattern_bars)
+                    # Hits are timed against the source's own tempo: bars stay the same
+                    # when the project plays them back at target_bpm.
+                    tx = _transcribe_drums(Path(stems["drums"]["path"]), bpm=detected_bpm, bars=pattern_bars)
                     drum_summary = {"source": "style_grid", "used": False, "hit_counts": tx["hit_counts"],
                                     "hits": len(tx["notes"]), "bpm": tx["bpm"], "bpm_source": tx["bpm_source"],
                                     "estimated_groove_swing": tx["estimated_groove_swing"],

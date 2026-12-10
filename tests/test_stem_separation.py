@@ -210,13 +210,18 @@ def test_remix_transcribes_drum_stem_onto_sampler_channels(tmp_path, monkeypatch
                 "bpm": bpm, "bars": bars, "warnings": []}
 
     monkeypatch.setattr(drum_transcribe, "transcribe_drum_stem", fake_transcribe)
+    # The source plays at 98 BPM; the remix project runs at 124 BPM.
+    monkeypatch.setattr(stem_separation, "_extract_stem_harmony_and_tempo",
+                        lambda *_a, **_k: (98.0, []))
     mix_wav = _write_synthetic_mix(tmp_path / "song.wav")
     out_flp = tmp_path / "remix.flp"
     res = stem_separation.remix_audio_to_flp(
         mix_wav, out_flp, stems_dir=tmp_path / "stems", style="house", target_bpm=124.0,
         backend="dsp", bars=2, dry_run=False,
     )
-    assert calls == [("drums.wav", 124.0, 2)]
+    # Hits are found against the source tempo, not the project's target tempo.
+    assert calls == [("drums.wav", 98.0, 2)]
+    assert res["musical_analysis"] == {**res["musical_analysis"], "detected_bpm": 98.0, "project_bpm": 124.0}
     assert res["drum_transcription"]["source"] == "transcribed"
     assert res["drum_transcription"]["hits"] == 5
     parsed = flp_parser.inspect_flp(out_flp)
@@ -285,6 +290,50 @@ def test_remix_grafts_patch_mine_808(tmp_path, monkeypatch):
     parsed = flp_parser.inspect_flp(tmp_path / "g.flp")
     remix_808 = next(c for c in parsed["channels"] if c["name"] == "Remix 808")
     assert remix_808["plugin"] == "Sytrus"
+
+
+@pytest.mark.skipif(not HAS_AUDIO_DSP, reason="requires [audio] deps (numpy, scipy, soundfile)")
+@pytest.mark.parametrize("blank", ["", "   ", "\t\n"])
+def test_remix_treats_blank_patch_mine_808_as_none(tmp_path, monkeypatch, blank):
+    from fl_studio_mcp import patch_mine
+
+    def never(*_a, **_k):  # pragma: no cover - must not be reached
+        raise AssertionError("extract_channel_graft called for a blank patch_mine_808")
+
+    monkeypatch.setattr(patch_mine, "extract_channel_graft", never)
+    mix_wav = _write_synthetic_mix(tmp_path / "song.wav", seconds=1.0)
+    res = stem_separation.remix_audio_to_flp(
+        mix_wav, tmp_path / "blank.flp", backend="dsp", bars=2, dry_run=True,
+        synthesize_oneshots=False, patch_mine_808=blank,
+    )
+    assert res["ok"] is True
+    assert res["remix_808"] == "3x_osc"
+
+
+@pytest.mark.skipif(not HAS_AUDIO_DSP, reason="requires [audio] deps (numpy, scipy, soundfile)")
+def test_remix_refuses_to_overwrite_existing_stems_in_explicit_stems_dir(tmp_path, monkeypatch):
+    mix_wav = _write_synthetic_mix(tmp_path / "song.wav", seconds=1.0)
+    stems_dir = tmp_path / "stems"
+    stems_dir.mkdir()
+    (stems_dir / "drums.wav").write_bytes(b"keep me")
+    called = []
+    monkeypatch.setattr(stem_separation, "separate_stems", lambda *a, **k: called.append(a) or {"ok": False})
+
+    with pytest.raises(ValueError, match=r"Existing stems .*drums\.wav"):
+        stem_separation.remix_audio_to_flp(
+            mix_wav, tmp_path / "new.flp", stems_dir=stems_dir, backend="dsp", bars=2,
+            dry_run=False, overwrite=False,
+        )
+    assert called == []  # fails before separation
+    assert (stems_dir / "drums.wav").read_bytes() == b"keep me"
+    assert not (tmp_path / "new.flp").exists()
+
+    # A dry run and overwrite=True are both allowed to proceed.
+    preview = stem_separation.remix_audio_to_flp(
+        mix_wav, tmp_path / "new.flp", stems_dir=stems_dir, backend="dsp", bars=2, dry_run=True,
+    )
+    assert preview == {"ok": False}
+    assert called and (stems_dir / "drums.wav").read_bytes() == b"keep me"
 
 
 @pytest.mark.skipif(not HAS_AUDIO_DSP, reason="requires [audio] deps (numpy, scipy, soundfile)")
