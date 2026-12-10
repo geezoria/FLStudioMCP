@@ -5,6 +5,10 @@ All notable changes to fLMCP are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [1.0.0] — 2026-12-10
+
+Production-stable 1.0 release: **Patch Mine** binary `.fst`/`.flp` state harvesting and synth/mixer-chain grafting, **Git-for-Beats** crash-safe batched `.flp` transactions with `.flmcp/versions/` history/diff/rollback, **Windows FL-only WASAPI Process Loopback** (matching macOS 14.2+ CoreAudio Process Tap parity), **Producer Ears 2.0** (7-band Fruity Parametric EQ 2 RBJ biquad optimizer + Fruity Limiter true-peak ceiling with live checkpointed apply, section contrast & stdlib PNG plots), **persistent per-project memory** (`<Song>.flmcp.json`), **native `.fsc` score I/O & `ev 234` Automation Clip compiler**, **offline 24-bit one-shot synth & 3-band HPSS drum transcriber** powering playable `audio_remix_to_flp`, interactive **MCP App Session Console** (`ui://flmcp/session-console`), **persistent Action Journal** with safe stop-on-blocked & `allow_global_undo` guards, **8 guided prompts**, **FLBench 50/50** offline engine self-test across 10 categories, and **14-tool compact default** (−92.4% schema footprint across all 253 capabilities) — verified on Windows 11 FL Studio 2026 and Apple Silicon macOS FL Studio 2026.
+
 ### Added
 
 - **Patch Mine — binary `.fst` & `.flp` state harvester and grafting (`patch_mine.py`).**
