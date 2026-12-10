@@ -227,10 +227,28 @@ def test_completion_handler_query_interface_and_signal():
         ("FL Studio 2026", None),
         ("", None),
         ("MyBeat - FL Studio 2026", None),
+        # Only FL's own "FL Studio [version]" segment is dropped, never a project name.
+        ("FL Studio Remix.flp - FL Studio 2026", "FL Studio Remix.flp"),
+        ("FL Studio 21.2.3 - X.flp", "X.flp"),
+        ("FL Studio Remix.flp* - FL Studio 2024", "FL Studio Remix.flp"),
+        ("My FL Studio.flp - FL Studio", "My FL Studio.flp"),
     ],
 )
 def test_parse_fl_window_title(title, expected):
     assert flp_transaction.parse_fl_window_title(title) == expected
+
+
+def test_resolve_skips_mru_entries_with_unusable_paths(tmp_path):
+    proj = _make_project(tmp_path / "Beat.flp")
+    bad = Path(str(tmp_path / "a\x00b" / "Beat.flp"))
+    # A NUL byte makes Path.resolve()/stat() raise ValueError, not OSError.
+    res = flp_transaction.resolve_live_project_path(
+        window_title="Beat.flp - FL Studio 2026", recent_paths=[proj, bad])
+    assert res["ok"] is True and Path(res["path"]) == proj.resolve()
+    # As the newest entry it counts as missing (a structured refusal), never a crash.
+    res = flp_transaction.resolve_live_project_path(
+        window_title="Beat.flp - FL Studio 2026", recent_paths=[bad, proj])
+    assert res["ok"] is False and res["reason"] == "recent_project_missing_on_disk"
 
 
 def _make_project(path: Path, *, tempo: float = 120.0) -> Path:
@@ -484,7 +502,10 @@ def test_full_lifecycle_preview_commit_diff_rollback(tmp_path):
     res = mgr.commit(tx, check_changed_fn=lambda: False, reopen_fn=lambda p: reopened.append(p) or True)
     assert res["ok"], res
     assert res["version_id"] == "v0002" and res["parent_version_id"] == "v0001"
-    assert res["reloaded"] is True and reopened == [str(proj.resolve())]
+    # Requested, but nothing confirmed FL loaded it: never claim reloaded=True.
+    assert res["reloaded"] is None and res["reload_requested"] is True
+    assert "not confirmed" in res["reload_note"] and reopened == [str(proj.resolve())]
+    assert "warnings" not in res and "recovered_pending" not in res
     assert Path(res["path"]) == proj.resolve()
     parsed = flp_parser.inspect_flp(proj)
     assert parsed["tempo"] == 140.0 and parsed["title"] == "Night Drive"
@@ -518,7 +539,7 @@ def test_full_lifecycle_preview_commit_diff_rollback(tmp_path):
     rb = mgr.rollback(proj, "v0001")
     assert rb["ok"] and rb["version_id"] == "v0001" and rb["previous_version_id"] == "v0002"
     assert rb["archived_current_as"] is None
-    assert rb["reloaded"] is False and "Reopen" in rb["reload_note"]
+    assert rb["reloaded"] is False and rb["reload_requested"] is False and "Reopen" in rb["reload_note"]
     assert proj.read_bytes() == original
     # Rolling back is itself reversible.
     rb2 = mgr.rollback(proj, rb["previous_version_id"])
@@ -574,8 +595,11 @@ def test_commit_without_inplace_update_writes_sibling(tmp_path):
     assert out != proj and out.parent == proj.parent and out.name.startswith("Song (fLMCP v0002)")
     assert proj.read_bytes() == original
     assert flp_parser.inspect_flp(out)["tempo"] == 101.0
-    assert res["reloaded"] is False and "nope" in res["reload_note"]
+    assert res["reloaded"] is False and res["reload_requested"] is False and "nope" in res["reload_note"]
     assert mgr.list_versions(proj)["head"] == "v0001"
+    manifest = json.loads((flp_transaction.store_dir(proj) / "manifest.json").read_text(encoding="utf-8"))
+    entry = manifest["versions"][1]
+    assert entry["output_path"] == str(out) and "pending" not in entry and "pending_output" not in entry
 
 
 def test_external_save_is_archived_before_next_commit_and_rollback(tmp_path):
@@ -705,19 +729,48 @@ def test_unusable_archive_name_is_archived_again_inside_the_store(tmp_path):
     assert not (store.parent / "escaped.flp").exists()
 
 
+_UNCONFIRMED = ("Asked FL Studio to reopen Song.flp, but FL has not confirmed the load yet. Check that FL "
+                "shows this project before editing or saving in FL; otherwise reopen it via File > Recent files.")
+
+
 @pytest.mark.parametrize(
     ("result", "expected"),
     [
         ({"ok": False, "error": "fl_already_running_windows", "hint": "Close FL Studio, then reopen."},
-         (False, "Close FL Studio, then reopen.")),
-        ({"ok": False, "error": "fl_already_running_windows", "note": "FL is busy"}, (False, "FL is busy")),
-        ({"ok": False, "error": "fl_already_running_windows"}, (False, "fl_already_running_windows")),
-        ({"ok": True, "note": "Reloaded.", "hint": "ignored"}, (True, "Reloaded.")),
-        ({"ok": True}, (True, "Reloaded in FL Studio.")),
+         (False, "Close FL Studio, then reopen.", False)),
+        ({"ok": False, "error": "fl_already_running_windows", "note": "FL is busy"}, (False, "FL is busy", False)),
+        ({"ok": False, "error": "fl_already_running_windows"}, (False, "fl_already_running_windows", False)),
+        ({"ok": True, "note": "Sent.", "hint": "ignored"}, (None, f"Sent. {_UNCONFIRMED}", True)),
+        ({"ok": True}, (None, _UNCONFIRMED, True)),
+        ({"ok": True, "load_confirmed": None}, (None, _UNCONFIRMED, True)),
+        ({"ok": True, "load_confirmed": True},
+         (True, "Reloaded in FL Studio (confirmed by FL's OnProjectLoad).", True)),
+        ({"ok": True, "load_confirmed": True, "note": "Loaded."}, (True, "Loaded.", True)),
+        ({"ok": True, "load_confirmed": False, "hint": "FL failed to load it."},
+         (False, "FL failed to load it.", True)),
+        (True, (None, _UNCONFIRMED, True)),
+        (None, (None, _UNCONFIRMED, True)),
     ],
 )
 def test_run_reopen_prefers_the_hint_of_a_failed_reload(tmp_path, result, expected):
     assert FlpTransactionManager._run_reopen(lambda p: result, tmp_path / "Song.flp") == expected
+
+
+def test_run_reopen_without_a_helper_or_when_declined(tmp_path):
+    reloaded, note, requested = FlpTransactionManager._run_reopen(None, tmp_path / "Song.flp")
+    assert reloaded is False and requested is False and "File > Recent files" in note
+    reloaded, note, requested = FlpTransactionManager._run_reopen(lambda p: False, tmp_path / "Song.flp")
+    assert reloaded is False and requested is False and "declined" in note
+
+
+def test_confirmed_reload_reaches_the_commit_result(tmp_path):
+    proj = _make_project(tmp_path / "Song.flp")
+    mgr = FlpTransactionManager()
+    tx = mgr.begin(proj)["tx_id"]
+    mgr.queue(tx, "set_tempo", tempo=101)
+    res = mgr.commit(tx, check_changed_fn=lambda: False,
+                     reopen_fn=lambda p: {"ok": True, "reload_requested": True, "load_confirmed": True})
+    assert res["ok"] and res["reloaded"] is True and res["reload_requested"] is True
 
 
 def test_failed_reload_hint_reaches_the_commit_result(tmp_path):
@@ -727,8 +780,341 @@ def test_failed_reload_hint_reaches_the_commit_result(tmp_path):
     mgr.queue(tx, "set_tempo", tempo=101)
     res = mgr.commit(tx, check_changed_fn=lambda: False, reopen_fn=lambda p: {
         "ok": False, "error": "fl_already_running_windows", "hint": "Use File > Recent files in FL Studio."})
-    assert res["ok"] and res["reloaded"] is False
+    assert res["ok"] and res["reloaded"] is False and res["reload_requested"] is False
     assert res["reload_note"] == "Use File > Recent files in FL Studio."
+
+
+# ---------------------------------------------------------------------------
+# flp_transaction: archive names, crash safety, post-commit diff
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "name",
+    [".lock", "manifest.json", "NUL", "CON.flp", "v0001.flp", "v0001_ABCDEF0123.flp", "v01_0123456789.flp",
+     "v0001_0123456789.flp.flmcp-tmp", "v0001_0123456789a.flp", "sub/v0001_0123456789.flp", "", None, 5],
+)
+def test_safe_archived_path_accepts_only_version_archive_names(tmp_path, name):
+    with pytest.raises(ValueError, match="Invalid archived version filename"):
+        FlpTransactionManager._safe_archived_path(tmp_path, name)
+
+
+def test_safe_archived_path_accepts_real_archive_names(tmp_path):
+    for name in ("v0001_0123456789.flp", "v123456_abcdef0123.flp"):
+        assert FlpTransactionManager._safe_archived_path(tmp_path, name) == (tmp_path / name).resolve()
+
+
+@pytest.mark.parametrize("name", [".lock", "manifest.json", "CON.flp"])
+def test_manifest_naming_store_files_is_refused(tmp_path, name):
+    proj, mgr, store, _head = _committed_project(tmp_path)
+    mpath = store / "manifest.json"
+    manifest = json.loads(mpath.read_text(encoding="utf-8"))
+    manifest["versions"][0]["file"] = name
+    mpath.write_text(json.dumps(manifest), encoding="utf-8")
+    current = proj.read_bytes()
+    with pytest.raises(ValueError, match="Invalid archived version filename"):
+        mgr.rollback(proj, "v0001")
+    assert proj.read_bytes() == current and mpath.is_file()
+
+
+def _crash_on_project_write(monkeypatch, proj: Path, *, after_write: bool) -> None:
+    """Simulate the process dying while (or right after) the commit writes the project."""
+    real_write = flp_transaction._atomic_write_bytes
+    real_save = FlpTransactionManager._save_manifest
+
+    def write(path, data):
+        if Path(path) == proj.resolve() and not after_write:
+            raise KeyboardInterrupt("killed mid-write")
+        real_write(path, data)
+
+    saves = []
+
+    def save(root, manifest):
+        saves.append(json.loads(json.dumps(manifest)))
+        if after_write and len(saves) == 2:  # the finalizing save, after the project write
+            raise KeyboardInterrupt("killed before finalize")
+        real_save(root, manifest)
+
+    monkeypatch.setattr(flp_transaction, "_atomic_write_bytes", write)
+    monkeypatch.setattr(FlpTransactionManager, "_save_manifest", staticmethod(save))
+
+
+def test_crash_before_the_project_write_leaves_a_settleable_pending_commit(tmp_path, monkeypatch):
+    proj = _make_project(tmp_path / "Song.flp")
+    original = proj.read_bytes()
+    mgr = FlpTransactionManager()
+    tx = mgr.begin(proj)["tx_id"]
+    mgr.queue(tx, "set_tempo", tempo=150)
+    with monkeypatch.context() as m:
+        _crash_on_project_write(m, proj, after_write=False)
+        with pytest.raises(KeyboardInterrupt):
+            mgr.commit(tx, check_changed_fn=lambda: False)
+    assert proj.read_bytes() == original
+
+    store = flp_transaction.store_dir(proj)
+    manifest = json.loads((store / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["head"] == "v0001"   # the base is recorded and still the head
+    assert (store / manifest["versions"][0]["file"]).read_bytes() == original
+    assert manifest["versions"][1]["pending"] is True and (store / manifest["versions"][1]["file"]).is_file()
+
+    fresh = FlpTransactionManager()   # a new server process
+    listed = fresh.list_versions(proj)
+    assert listed["head"] == "v0001" and listed["current_version_id"] == "v0001"
+    assert [e["type"] for e in listed["recovered_pending"]] == ["commit_interrupted"]
+    entry = listed["versions"][1]
+    assert entry["applied"] is False and "pending" not in entry
+    saved = json.loads((store / "manifest.json").read_text(encoding="utf-8"))
+    assert not any(v.get("pending") for v in saved["versions"])
+    assert "recovered_pending" not in fresh.list_versions(proj)   # settled once
+    # The interrupted version is still archived and can be applied by rolling forward.
+    assert fresh.rollback(proj, "v0002")["ok"] and flp_parser.inspect_flp(proj)["tempo"] == 150.0
+
+
+def test_crash_after_the_project_write_is_finalized_on_recovery(tmp_path, monkeypatch):
+    proj = _make_project(tmp_path / "Song.flp")
+    mgr = FlpTransactionManager()
+    tx = mgr.begin(proj)["tx_id"]
+    mgr.queue(tx, "set_tempo", tempo=150)
+    with monkeypatch.context() as m:
+        _crash_on_project_write(m, proj, after_write=True)
+        with pytest.raises(KeyboardInterrupt):
+            mgr.commit(tx, check_changed_fn=lambda: False)
+    assert flp_parser.inspect_flp(proj)["tempo"] == 150.0
+    store = flp_transaction.store_dir(proj)
+    stale = json.loads((store / "manifest.json").read_text(encoding="utf-8"))
+    assert stale["head"] == "v0001" and stale["versions"][1]["pending"] is True
+
+    fresh = FlpTransactionManager()
+    rb = fresh.rollback(proj, "v0001", check_changed_fn=lambda: False)
+    assert rb["ok"] and rb["previous_version_id"] == "v0002"
+    assert [e["type"] for e in rb["recovered_pending"]] == ["commit_recovered"]
+    assert rb["archived_current_as"] is None   # v0002 was recognized, not archived again
+    listed = fresh.list_versions(proj)
+    assert [v["id"] for v in listed["versions"]] == ["v0001", "v0002"]
+    assert listed["versions"][1]["applied"] is True
+    assert [e["type"] for e in listed["events"]] == ["commit_recovered", "rollback"]
+
+
+def test_next_commit_settles_a_pending_entry_first(tmp_path, monkeypatch):
+    proj = _make_project(tmp_path / "Song.flp")
+    mgr = FlpTransactionManager()
+    tx = mgr.begin(proj)["tx_id"]
+    mgr.queue(tx, "set_tempo", tempo=150)
+    with monkeypatch.context() as m:
+        _crash_on_project_write(m, proj, after_write=False)
+        with pytest.raises(KeyboardInterrupt):
+            mgr.commit(tx, check_changed_fn=lambda: False)
+    fresh = FlpTransactionManager()
+    tx2 = fresh.begin(proj)["tx_id"]
+    fresh.queue(tx2, "set_tempo", tempo=90)
+    res = fresh.commit(tx2, check_changed_fn=lambda: False)
+    assert res["ok"] and res["version_id"] == "v0003" and res["parent_version_id"] == "v0001"
+    assert [e["type"] for e in res["recovered_pending"]] == ["commit_interrupted"]
+
+
+def test_failed_project_write_marks_the_version_unapplied(tmp_path, monkeypatch):
+    proj = _make_project(tmp_path / "Song.flp")
+    original = proj.read_bytes()
+    mgr = FlpTransactionManager()
+    tx = mgr.begin(proj)["tx_id"]
+    mgr.queue(tx, "set_tempo", tempo=150)
+    real_write = flp_transaction._atomic_write_bytes
+
+    def write(path, data):
+        if Path(path) == proj.resolve():
+            raise PermissionError("locked by another program")
+        real_write(path, data)
+
+    monkeypatch.setattr(flp_transaction, "_atomic_write_bytes", write)
+    res = mgr.commit(tx, check_changed_fn=lambda: False)
+    assert res["ok"] is False and res["error"] == "target_write_failed" and res["version_id"] == "v0002"
+    assert proj.read_bytes() == original
+    monkeypatch.undo()
+    listed = mgr.list_versions(proj)
+    assert listed["head"] == "v0001" and "recovered_pending" not in listed
+    assert listed["versions"][1]["applied"] is False and "pending" not in listed["versions"][1]
+    with pytest.raises(ValueError, match="Unknown or finished"):
+        mgr.preview(tx)
+
+
+def test_post_commit_diff_failure_does_not_fail_the_commit(tmp_path, monkeypatch):
+    proj = _make_project(tmp_path / "Song.flp")
+    mgr = FlpTransactionManager()
+    tx = mgr.begin(proj)["tx_id"]
+    mgr.queue(tx, "set_tempo", tempo=150)
+    def diff(a, b):
+        raise RuntimeError("parser exploded")
+
+    monkeypatch.setattr(flp_transaction.flp_writer, "diff_flp", diff)
+    res = mgr.commit(tx, check_changed_fn=lambda: False)
+    assert res["ok"] is True and res["version_id"] == "v0002"
+    assert res["diff"]["ok"] is False and "parser exploded" in res["diff"]["error"]
+    assert res["warnings"] == ["diff_failed: RuntimeError: parser exploded"]
+    assert flp_parser.inspect_flp(proj)["tempo"] == 150.0
+    with pytest.raises(ValueError, match="Unknown or finished"):   # the transaction is closed
+        mgr.commit(tx)
+    assert mgr.list_versions(proj)["head"] == "v0002"
+
+
+# ---------------------------------------------------------------------------
+# tools/project.py: FL's changed flag, memory read errors, annotations
+# ---------------------------------------------------------------------------
+
+
+class _StaleHeartbeatClient:
+    """FL 2026 with no tick: the heartbeat is stale (is_connected False) but FL is open."""
+
+    def __init__(self, answer):
+        self.answer = answer
+        self.calls = []
+
+    def is_connected(self) -> bool:
+        return False
+
+    def call(self, action, **params):
+        self.calls.append(action)
+        if isinstance(self.answer, BaseException):
+            raise self.answer
+        return self.answer
+
+
+def _patch_fl(monkeypatch, client, fl_running: int):
+    from fl_studio_mcp import fl_render
+    from fl_studio_mcp.tools import project as project_tools
+
+    monkeypatch.setattr(project_tools, "get_client", lambda: client)
+    monkeypatch.setattr(fl_render, "fl_instance_count", lambda: fl_running)
+    return project_tools
+
+
+def test_changed_flag_is_asked_even_when_the_heartbeat_is_stale(tmp_path, monkeypatch):
+    client = _StaleHeartbeatClient({"ok": True, "changed": True})
+    project_tools = _patch_fl(monkeypatch, client, fl_running=1)
+    proj = _make_project(tmp_path / "Song.flp")
+    original = proj.read_bytes()
+    mgr = FlpTransactionManager()
+    tx = mgr.begin(proj)["tx_id"]
+    mgr.queue(tx, "set_tempo", tempo=150)
+    res = mgr.commit(tx, check_changed_fn=project_tools._changed_flag_check())
+    assert client.calls == ["project.changedFlag"]
+    assert res["ok"] is False and res["error"] == "concurrent_edit" and res["reason"] == "fl_has_unsaved_changes"
+    assert proj.read_bytes() == original
+
+
+def test_unreachable_bridge_while_fl_runs_aborts_the_commit(tmp_path, monkeypatch):
+    from fl_studio_mcp.bridge_client import UNAVAILABLE
+    from fl_studio_mcp.protocol import RPCError
+
+    client = _StaleHeartbeatClient(RPCError("project.changedFlag", UNAVAILABLE))
+    project_tools = _patch_fl(monkeypatch, client, fl_running=1)
+    with pytest.raises(RPCError):
+        project_tools._changed_flag_check()()
+    proj = _make_project(tmp_path / "Song.flp")
+    original = proj.read_bytes()
+    mgr = FlpTransactionManager()
+    tx = mgr.begin(proj)["tx_id"]
+    mgr.queue(tx, "set_tempo", tempo=150)
+    res = mgr.commit(tx, check_changed_fn=project_tools._changed_flag_check())
+    assert res["ok"] is False and res["error"] == "concurrent_edit"
+    assert res["reason"].startswith("changed_flag_check_failed")
+    assert proj.read_bytes() == original
+
+
+def test_unreachable_bridge_while_fl_runs_aborts_a_rollback(tmp_path, monkeypatch):
+    from fl_studio_mcp.bridge_client import UNAVAILABLE
+    from fl_studio_mcp.protocol import RPCError
+
+    proj, mgr, _store, _head = _committed_project(tmp_path)
+    current = proj.read_bytes()
+    client = _StaleHeartbeatClient(RPCError("project.changedFlag", UNAVAILABLE))
+    project_tools = _patch_fl(monkeypatch, client, fl_running=1)
+    rb = mgr.rollback(proj, "v0001", check_changed_fn=project_tools._changed_flag_check())
+    assert rb["ok"] is False and rb["error"] == "concurrent_edit" and proj.read_bytes() == current
+
+
+def test_unreachable_bridge_with_fl_closed_is_safe(tmp_path, monkeypatch):
+    from fl_studio_mcp.bridge_client import UNAVAILABLE
+    from fl_studio_mcp.protocol import RPCError
+
+    client = _StaleHeartbeatClient(RPCError("project.changedFlag", UNAVAILABLE))
+    project_tools = _patch_fl(monkeypatch, client, fl_running=0)
+    assert project_tools._changed_flag_check()() is False
+    proj = _make_project(tmp_path / "Song.flp")
+    mgr = FlpTransactionManager()
+    tx = mgr.begin(proj)["tx_id"]
+    mgr.queue(tx, "set_tempo", tempo=150)
+    assert mgr.commit(tx, check_changed_fn=project_tools._changed_flag_check())["ok"] is True
+
+
+def test_changed_flag_check_other_failures(monkeypatch):
+    from fl_studio_mcp.protocol import RPCError
+
+    # A mid-call failure is not "unavailable": FL may be busy, so never assume it's safe.
+    client = _StaleHeartbeatClient(RPCError("project.changedFlag", "timeout; execution status unknown"))
+    project_tools = _patch_fl(monkeypatch, client, fl_running=0)
+    with pytest.raises(RPCError):
+        project_tools._changed_flag_check()()
+
+    # A broken bridge folder only matters while FL runs.
+    monkeypatch.setattr(project_tools, "get_client", lambda: (_ for _ in ()).throw(OSError("no folder")))
+    assert project_tools._changed_flag_check()() is False
+    _patch_fl(monkeypatch, client, fl_running=1)
+    monkeypatch.setattr(project_tools, "get_client", lambda: (_ for _ in ()).throw(OSError("no folder")))
+    with pytest.raises(RuntimeError, match="bridge can't be used"):
+        project_tools._changed_flag_check()()
+
+    # Older bridges without project.changedFlag fall back to project.metadata.
+    class OldBridge(_StaleHeartbeatClient):
+        def call(self, action, **params):
+            self.calls.append(action)
+            if action == "project.changedFlag":
+                raise RPCError(action, "Unknown action: project.changedFlag")
+            return {"ok": True, "has_unsaved_changes": True}
+
+    old = OldBridge(None)
+    _patch_fl(monkeypatch, old, fl_running=1)
+    assert project_tools._changed_flag_check()() == {"changed": True}
+    assert old.calls == ["project.changedFlag", "project.metadata"]
+
+
+def _call_project_tool(monkeypatch, name, args):
+    from anyio import run
+    from mcp.client import Client
+
+    from fl_studio_mcp.server import build_app
+
+    monkeypatch.setenv("FLMCP_TOOLSETS", "all")
+    monkeypatch.delenv("FLMCP_DISABLE_TOOLS", raising=False)
+
+    async def go():
+        async with Client(build_app()) as client:
+            tools = {t.name: t for t in (await client.list_tools()).tools}
+            return tools, (await client.call_tool(name, args)) if args is not None else None
+
+    return run(go)
+
+
+def test_memory_update_refuses_to_overwrite_an_unreadable_memory(tmp_path, monkeypatch):
+    from fl_studio_mcp import project_memory
+
+    proj = _make_project(tmp_path / "Song.flp")
+    saved = []
+    monkeypatch.setattr(project_memory, "load_memory",
+                        lambda flp_path=None, project_name=None: {"_read_error": "PermissionError: locked"})
+    monkeypatch.setattr(project_memory, "save_memory", lambda *a, **kw: saved.append((a, kw)))
+    _tools, res = _call_project_tool(monkeypatch, "project_memory_update",
+                                     {"flp_path": str(proj), "preferences": {"genre": "House"}})
+    out = res.structured_content
+    assert out["ok"] is False and out["error"] == "memory_read_failed"
+    assert out["detail"] == "PermissionError: locked" and out["path"] and "Retry" in out["hint"]
+    assert saved == []
+
+
+def test_flp_automation_tool_is_annotated_destructive(monkeypatch):
+    tools, _ = _call_project_tool(monkeypatch, "project_flp_add_automation", None)
+    ann = tools["project_flp_add_automation"].annotations
+    assert ann.destructive_hint is True and ann.read_only_hint is False
+    assert tools["project_flp_add_automation"].title == "Add FLP Automation Clip"
 
 
 def _flaky_lock_open(monkeypatch, failures: int) -> list[str]:

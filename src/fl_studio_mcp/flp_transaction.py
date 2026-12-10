@@ -76,6 +76,10 @@ SUPPORTED_OPS: dict[str, tuple[str, ...]] = {
 }
 
 _FL_KEY_RE = re.compile(r"^FL Studio \d+$", re.IGNORECASE)
+# Only the program segment of a window title ("FL Studio", "FL Studio 2026", "FL Studio 21.2.3").
+_FL_TITLE_SEGMENT_RE = re.compile(r"^FL Studio(?:\s+\d+(?:\.\d+)*)?$", re.IGNORECASE)
+# The only names `_archive()` ever writes: `v0001_<10 hex of the SHA-256>.flp`.
+_ARCHIVE_NAME_RE = re.compile(r"^v\d{4,6}_[0-9a-f]{10}\.flp$")
 _VERSION_ID_RE = re.compile(r"^v?(\d{1,6})$", re.IGNORECASE)
 
 
@@ -105,7 +109,7 @@ def parse_fl_window_title(title: str) -> str | None:
     if not text:
         return None
     parts = [p.strip() for p in text.split(" - ")]
-    kept = [p for p in parts if p and not p.casefold().startswith("fl studio")]
+    kept = [p for p in parts if p and not _FL_TITLE_SEGMENT_RE.match(p.strip("*").strip())]
     if not kept:
         return None
     name = " - ".join(kept).strip().strip("*").strip()
@@ -318,7 +322,7 @@ def resolve_live_project_path(
             resolved = candidate.expanduser().resolve()
             st = resolved.stat()
             is_file = resolved.is_file()
-        except OSError:
+        except (OSError, ValueError):  # ValueError: a NUL byte in a registry MRU entry
             is_file = False
         if not is_file:
             newest_missing = newest_missing or pos == 0
@@ -751,7 +755,9 @@ class FlpTransactionManager:
 
     @staticmethod
     def _safe_archived_path(root: Path, filename: Any) -> Path:
-        if not isinstance(filename, str) or not filename or Path(filename).name != filename or filename in (".", ".."):
+        # Only names `_archive()` writes: a tampered manifest naming `.lock`, `manifest.json`,
+        # `NUL` or `CON.flp` must never be read, healed or restored.
+        if not isinstance(filename, str) or not _ARCHIVE_NAME_RE.fullmatch(filename):
             raise ValueError(f"Invalid archived version filename: {filename!r}")
         resolved_root = root.resolve()
         candidate = (resolved_root / filename).resolve()
@@ -898,26 +904,84 @@ class FlpTransactionManager:
         return data
 
     @staticmethod
-    def _run_reopen(reopen_fn: Callable[[str], Any] | None, path: Path) -> tuple[bool, str]:
+    def _run_reopen(reopen_fn: Callable[[str], Any] | None, path: Path) -> tuple[bool | None, str, bool]:
+        """`(reloaded, note, requested)`.
+
+        `reloaded` is True only when the reopen helper confirmed the load (FL's
+        `OnProjectLoad` reported a successful load newer than the request:
+        `load_confirmed=True`), False when nothing was requested, the request failed or FL
+        reported a load error, and None when the reopen was only requested and FL has not
+        confirmed it (e.g. macOS `open` exited 0, or a fresh FL is still starting).
+        """
         if reopen_fn is None:
             return False, (
                 "Reopen the project in FL Studio (File > Recent files) to load this version. Until then FL "
                 "still holds the old one in memory, and saving from FL would overwrite this change."
-            )
+            ), False
         try:
             result = reopen_fn(str(path))
         except Exception as exc:
-            return False, f"Automatic reload failed ({exc}). Reopen {path} in FL Studio (File > Recent files)."
+            return False, f"Automatic reload failed ({exc}). Reopen {path} in FL Studio (File > Recent files).", False
+        unconfirmed = (
+            f"Asked FL Studio to reopen {path.name}, but FL has not confirmed the load yet. Check that FL shows "
+            "this project before editing or saving in FL; otherwise reopen it via File > Recent files."
+        )
         if isinstance(result, dict):
-            ok = bool(result.get("ok"))
-            if ok:
-                note = result.get("note") or result.get("error") or result.get("hint")
-            else:  # the hint says what to do; the error is often a bare code
+            if not result.get("ok"):  # the hint says what to do; the error is often a bare code
                 note = result.get("hint") or result.get("note") or result.get("error")
-            return ok, str(note or ("Reloaded in FL Studio." if ok else f"Reopen {path} in FL Studio."))
+                return False, str(note or f"Reopen {path} in FL Studio."), False
+            confirmed = result.get("load_confirmed")
+            if confirmed is True:
+                return True, str(result.get("note") or "Reloaded in FL Studio (confirmed by FL's OnProjectLoad)."), True
+            if confirmed is False:
+                return False, str(
+                    result.get("hint")
+                    or f"FL Studio reported an error loading {path.name}. Reopen it via File > Recent files."
+                ), True
+            note = result.get("note") or result.get("hint")
+            return None, (f"{note} {unconfirmed}" if note else unconfirmed), True
         if result is False:
-            return False, f"Automatic reload was declined. Reopen {path} in FL Studio (File > Recent files)."
-        return True, "Reloaded in FL Studio."
+            return False, f"Automatic reload was declined. Reopen {path} in FL Studio (File > Recent files).", False
+        return None, unconfirmed, True
+
+    @classmethod
+    def _reconcile_pending(cls, root: Path, manifest: dict[str, Any], project: Path) -> list[dict[str, Any]]:
+        """Settle commits that a crash left `pending` in the manifest. Returns what was settled.
+
+        A commit records its new version as pending (head still on the base) before it
+        writes the project. If the process died before that write finished, the project
+        still holds the base and the entry is marked not applied. If it died after, the
+        project holds the new bytes and the commit is finalized (head moves to it).
+        """
+        settled: list[dict[str, Any]] = []
+        for entry in manifest.get("versions", []):
+            if not isinstance(entry, dict) or not entry.get("pending"):
+                continue
+            entry.pop("pending", None)
+            target = entry.pop("pending_output", None)
+            inplace = not (isinstance(target, str) and target)
+            out = project if inplace else Path(target)
+            try:
+                on_disk = out.is_file() and _sha256_file(out) == entry.get("sha256")
+            except (OSError, ValueError):
+                on_disk = False
+            if on_disk and inplace:
+                entry["applied"] = True
+                manifest["head"] = entry.get("id")
+                outcome = "commit_recovered"
+            elif on_disk:
+                entry["applied"] = False
+                entry["output_path"] = str(out)
+                outcome = "commit_recovered"
+            else:
+                entry["applied"] = False
+                outcome = "commit_interrupted"
+            event = {"type": outcome, "version_id": entry.get("id"), "tx_id": entry.get("tx_id"),
+                     "ts": _now_iso(), "path": str(out)}
+            manifest.setdefault("events", []).append(event)
+            settled.append(event)
+            log.warning("Settled a pending commit %s left by an interrupted process: %s", entry.get("id"), outcome)
+        return settled
 
     @staticmethod
     def _fl_has_unsaved_changes(check_changed_fn: Callable[[], Any] | None) -> tuple[bool, str | None]:
@@ -1115,6 +1179,7 @@ class FlpTransactionManager:
                 if created_store:
                     _hide_on_windows(root.parent.parent)
                 manifest = self._load_manifest(root, tx.path)
+                recovered = self._reconcile_pending(root, manifest, tx.path)
                 base_entry = self._ensure_archived(root, manifest, tx.base_bytes, kind="external")
                 # Until the project file is replaced, it still holds the base.
                 manifest["head"] = base_entry["id"]
@@ -1124,7 +1189,21 @@ class FlpTransactionManager:
                     ops=[o["op"] for o in tx.ops],
                 )
                 archive_path = self._safe_archived_path(root, new_entry["file"])
+
+                def fail(error: str, out: Path, *, event: dict[str, Any] | None = None,
+                         **extra: Any) -> dict[str, Any]:
+                    new_entry.pop("pending", None)
+                    new_entry.pop("pending_output", None)
+                    new_entry["applied"] = False
+                    if event is not None:
+                        manifest["events"].append(event)
+                    self._save_manifest(root, manifest)
+                    self._txs.pop(tx_id, None)
+                    return {"ok": False, "error": error, "path": str(out), "archive_path": str(archive_path),
+                            **extra}
+
                 if allow_inplace_update:
+                    out_path = tx.path
                     # Narrow the race window: re-check both FL changed flag and disk SHA under the lock.
                     abort_now, reason_now = self._fl_has_unsaved_changes(check_changed_fn)
                     if not abort_now:
@@ -1134,63 +1213,42 @@ class FlpTransactionManager:
                         except OSError:
                             abort_now, reason_now = True, "project_missing"
                     if abort_now:
-                        new_entry["applied"] = False
-                        manifest["events"].append({
-                            "type": "commit_aborted", "version_id": new_entry["id"], "tx_id": tx_id,
-                            "ts": _now_iso(), "reason": reason_now,
-                        })
-                        self._save_manifest(root, manifest)
-                        self._txs.pop(tx_id, None)
-                        return {
-                            "ok": False,
-                            "error": "concurrent_edit",
-                            "reason": reason_now,
-                            "tx_id": tx_id,
-                            "path": str(tx.path),
-                            "archive_path": str(archive_path),
-                            "hint": "The project changed while committing. Your edits are archived as "
-                                    f"{new_entry['id']} but were not applied.",
-                        }
-                    try:
-                        _atomic_write_bytes(tx.path, new_bytes)
-                    except OSError as exc:
-                        new_entry["applied"] = False
-                        self._save_manifest(root, manifest)
-                        self._txs.pop(tx_id, None)
-                        return {
-                            "ok": False,
-                            "error": "target_write_failed",
-                            "detail": str(exc),
-                            "path": str(tx.path),
-                            "version_id": new_entry["id"],
-                            "archive_path": str(archive_path),
-                            "hint": "The project file couldn't be replaced (is it locked?). The new version is "
-                                    "archived; roll back to it once the file is writable.",
-                        }
-                    out_path = tx.path
-                    manifest["head"] = new_entry["id"]
-                    new_entry["applied"] = True
+                        return fail(
+                            "concurrent_edit", tx.path,
+                            event={"type": "commit_aborted", "version_id": new_entry["id"], "tx_id": tx_id,
+                                   "ts": _now_iso(), "reason": reason_now},
+                            reason=reason_now, tx_id=tx_id,
+                            hint="The project changed while committing. Your edits are archived as "
+                                 f"{new_entry['id']} but were not applied.",
+                        )
                 else:
                     out_path = tx.path.with_name(f"{tx.path.stem} (fLMCP {new_entry['id']}).flp")
                     n = 2
                     while out_path.exists():
                         out_path = tx.path.with_name(f"{tx.path.stem} (fLMCP {new_entry['id']}) {n}.flp")
                         n += 1
-                    try:
-                        _atomic_write_bytes(out_path, new_bytes)
-                    except OSError as exc:
-                        new_entry["applied"] = False
-                        self._save_manifest(root, manifest)
-                        self._txs.pop(tx_id, None)
-                        return {
-                            "ok": False,
-                            "error": "target_write_failed",
-                            "detail": str(exc),
-                            "path": str(out_path),
-                            "version_id": new_entry["id"],
-                            "archive_path": str(archive_path),
-                            "hint": "Could not write the versioned copy; the compiled version is still archived.",
-                        }
+                    new_entry["pending_output"] = str(out_path)
+                # Crash safety: record the base and the new version (pending, head still on the
+                # base) before the project is touched, so a crash at any point leaves a manifest
+                # that `_reconcile_pending()` can settle from what is on disk.
+                new_entry["pending"] = True
+                self._save_manifest(root, manifest)
+                try:
+                    _atomic_write_bytes(out_path, new_bytes)
+                except OSError as exc:
+                    if allow_inplace_update:
+                        hint = ("The project file couldn't be replaced (is it locked?). The new version is "
+                                "archived; roll back to it once the file is writable.")
+                    else:
+                        hint = "Could not write the versioned copy; the compiled version is still archived."
+                    return fail("target_write_failed", out_path, detail=str(exc), version_id=new_entry["id"],
+                                hint=hint)
+                new_entry.pop("pending", None)
+                new_entry.pop("pending_output", None)
+                if allow_inplace_update:
+                    manifest["head"] = new_entry["id"]
+                    new_entry["applied"] = True
+                else:
                     new_entry["applied"] = False
                     new_entry["output_path"] = str(out_path)
                 manifest["events"].append({
@@ -1203,11 +1261,18 @@ class FlpTransactionManager:
                     "inplace": bool(allow_inplace_update),
                 })
                 self._save_manifest(root, manifest)
-                diff = flp_writer.diff_flp(self._safe_archived_path(root, base_entry.get("file")), archive_path)
-            self._txs.pop(tx_id, None)
+                # The commit is final: nothing below may fail it or leave the transaction open.
+                self._txs.pop(tx_id, None)
+                warnings: list[str] = []
+                try:
+                    diff = flp_writer.diff_flp(self._safe_archived_path(root, base_entry.get("file")), archive_path)
+                except Exception as exc:  # noqa: BLE001 - the replace already happened
+                    log.warning("Post-commit diff of %s failed: %s", new_entry["id"], exc)
+                    diff = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+                    warnings.append(f"diff_failed: {type(exc).__name__}: {exc}")
 
-        reloaded, reload_note = self._run_reopen(reopen_fn, out_path)
-        return {
+        reloaded, reload_note, reload_requested = self._run_reopen(reopen_fn, out_path)
+        out: dict[str, Any] = {
             "ok": True,
             "tx_id": tx_id,
             "version_id": new_entry["id"],
@@ -1218,14 +1283,29 @@ class FlpTransactionManager:
             "verified": built["verified"],
             "diff": diff,
             "reloaded": reloaded,
+            "reload_requested": reload_requested,
             "reload_note": reload_note,
         }
+        if warnings:
+            out["warnings"] = warnings
+        if recovered:
+            out["recovered_pending"] = recovered
+        return out
 
     def list_versions(self, project_path: str | Path) -> dict[str, Any]:
         """Every archived version (oldest first), the head, and which one the file matches now."""
         p = _project_file(project_path)
         root = store_dir(p)
         manifest = self._load_manifest(root, p)
+        recovered: list[dict[str, Any]] = []
+        if any(isinstance(v, dict) and v.get("pending") for v in manifest["versions"]):
+            # A commit was interrupted (or is running in another process: the store lock
+            # waits for it). Settle it from what is on disk before reporting.
+            with self._lock, self._store_lock(root):
+                manifest = self._load_manifest(root, p)
+                recovered = self._reconcile_pending(root, manifest, p)
+                if recovered:
+                    self._save_manifest(root, manifest)
         current = None
         if p.is_file():
             found = self._find_by_sha(manifest, _sha256_file(p))
@@ -1233,7 +1313,7 @@ class FlpTransactionManager:
         versions = [
             {**v, "path": str(self._safe_archived_path(root, v.get("file")))} for v in manifest["versions"]
         ]
-        return {
+        out = {
             "ok": True,
             "path": str(p),
             "store": str(root),
@@ -1243,6 +1323,9 @@ class FlpTransactionManager:
             "versions": versions,
             "events": manifest.get("events", []),
         }
+        if recovered:
+            out["recovered_pending"] = recovered
+        return out
 
     def diff_versions(self, project_path: str | Path, version_a: str | int, version_b: str | int) -> dict[str, Any]:
         """Structural diff between two archived versions (`'v0002'`, `2`, `'head'` or `'current'`)."""
@@ -1291,6 +1374,9 @@ class FlpTransactionManager:
             }
         with self._lock, self._store_lock(root):
             manifest = self._load_manifest(root, p)
+            recovered = self._reconcile_pending(root, manifest, p)
+            if recovered:  # settle an interrupted commit first, so `current` is classified correctly
+                self._save_manifest(root, manifest)
             target = self._find_version(manifest, version_id)
             restored = self._read_archived(root, target)
             current_bytes = p.read_bytes()
@@ -1345,8 +1431,8 @@ class FlpTransactionManager:
                 "archived_current": archived_current,
             })
             self._save_manifest(root, manifest)
-        reloaded, reload_note = self._run_reopen(reopen_fn, p)
-        return {
+        reloaded, reload_note, reload_requested = self._run_reopen(reopen_fn, p)
+        out = {
             "ok": True,
             "path": str(p),
             "version_id": target["id"],
@@ -1354,9 +1440,13 @@ class FlpTransactionManager:
             "archived_current_as": archived_current,
             "archive_path": str(self._safe_archived_path(root, target.get("file"))),
             "reloaded": reloaded,
+            "reload_requested": reload_requested,
             "reload_note": reload_note,
             "undo_hint": f"Roll back to {previous} to undo this rollback.",
         }
+        if recovered:
+            out["recovered_pending"] = recovered
+        return out
 
 
 __all__ = [

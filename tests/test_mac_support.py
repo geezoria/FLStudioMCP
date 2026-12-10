@@ -518,10 +518,12 @@ def test_reopen_project_on_macos_uses_open_document(tmp_path, monkeypatch):
         lambda cmd, **kw: cmds.append(cmd) or SimpleNamespace(returncode=0, stdout="", stderr=""),
     )
     monkeypatch.setattr(fl_windows.sys, "platform", "darwin")
+    monkeypatch.setattr(fl_windows, "_mac_running_fl_app", lambda: None)
     monkeypatch.setattr(fl_render, "executable",
                         lambda: Path("/Applications/FL Studio 2025.app/Contents/MacOS/OsxFL"))
     out = fl_windows.reopen_project_in_fl(flp)
     assert out["ok"] is True and out["triggered"] is True
+    assert out["reload_requested"] is True and out["load_confirmed"] is None
     assert cmds == [["open", "-a", "FL Studio 2025", str(flp.resolve())]]
     assert "window_title" not in out
 
@@ -536,6 +538,86 @@ def test_reopen_project_on_macos_uses_open_document(tmp_path, monkeypatch):
     )
     err = fl_windows.reopen_project_in_fl(flp)
     assert err["ok"] is False and err["triggered"] is False and "Unable to find" in err["error"]
+
+
+def test_reopen_project_on_macos_targets_the_running_fl_app(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    flp = tmp_path / "Beat.flp"
+    flp.write_bytes(b"FLhd")
+    cmds = []
+    ps_out = ("/usr/sbin/cfprefsd\n"
+              "/Applications/Logic Pro.app/Contents/MacOS/Logic Pro X\n"
+              "/Volumes/Apps/FL Studio 2024.app/Contents/MacOS/OsxFL\n")
+
+    def run(cmd, **kw):
+        cmds.append(cmd)
+        return SimpleNamespace(returncode=0, stdout=ps_out if cmd[0] == "ps" else "", stderr="")
+
+    monkeypatch.setattr(fl_windows.subprocess, "run", run)
+    monkeypatch.setattr(fl_windows.sys, "platform", "darwin")
+    # The newest *installed* FL is 2025, but the one running is 2024: target the running app.
+    monkeypatch.setattr(fl_render, "executable",
+                        lambda: Path("/Applications/FL Studio 2025.app/Contents/MacOS/OsxFL"))
+    out = fl_windows.reopen_project_in_fl(flp)
+    assert out["ok"] is True
+    assert cmds[-1] == ["open", "-a", "/Volumes/Apps/FL Studio 2024.app", str(flp.resolve())]
+    assert "FL Studio 2024" in out["note"]
+
+    ps_out = "/Applications/Logic Pro.app/Contents/MacOS/Logic Pro X\n"
+    assert fl_windows._mac_running_fl_app() is None
+    monkeypatch.setattr(fl_windows.subprocess, "run",
+                        lambda cmd, **kw: (_ for _ in ()).throw(OSError("no ps")))
+    assert fl_windows._mac_running_fl_app() is None
+
+
+def test_reopen_project_confirms_the_load_through_the_bridge(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    flp = tmp_path / "Beat.flp"
+    flp.write_bytes(b"FLhd")
+    monkeypatch.setattr(fl_windows.sys, "platform", "darwin")
+    monkeypatch.setattr(fl_windows, "_mac_running_fl_app", lambda: "/Applications/FL Studio 2025.app")
+    monkeypatch.setattr(fl_windows.subprocess, "run",
+                        lambda cmd, **kw: SimpleNamespace(returncode=0, stdout="", stderr=""))
+    seen = []
+    monkeypatch.setattr(fl_windows, "_confirm_project_load",
+                        lambda since, timeout: seen.append((since, timeout)) or True)
+    assert fl_windows.reopen_project_in_fl(flp)["load_confirmed"] is None and not seen
+    out = fl_windows.reopen_project_in_fl(flp, confirm_load_sec=500)
+    assert out["load_confirmed"] is True and seen[-1][1] == 120.0
+    for bad in ("soon", float("nan"), True):
+        with pytest.raises(ValueError, match="confirm_load_sec"):
+            fl_windows.reopen_project_in_fl(flp, confirm_load_sec=bad)
+
+
+def test_confirm_project_load_waits_for_a_newer_on_project_load(monkeypatch):
+    from fl_studio_mcp import bridge_client
+
+    monkeypatch.setattr(fl_windows.time, "sleep", lambda s: None)
+    answers = []
+
+    class Client:
+        def call(self, action, **params):
+            assert action == "project.loadStatus"
+            ans = answers.pop(0)
+            if isinstance(ans, Exception):
+                raise ans
+            return ans
+
+    monkeypatch.setattr(bridge_client, "get_client", lambda: Client())
+    old = {"ok": True, "last_project_load": {"state": "loaded", "ok": True, "ts": 50.0}}
+    new_ok = {"ok": True, "last_project_load": {"state": "loaded", "ok": True, "ts": 101.0}}
+    new_err = {"ok": True, "last_project_load": {"state": "error", "ok": False, "ts": 101.0}}
+    answers[:] = [RuntimeError("busy loading"), old, new_ok]
+    assert fl_windows._confirm_project_load(100.0, 60) is True
+    answers[:] = [old, new_err]
+    assert fl_windows._confirm_project_load(100.0, 60) is False
+    answers[:] = [old]
+    assert fl_windows._confirm_project_load(100.0, 0) is None   # only a stale load: unconfirmed
+    monkeypatch.setattr(bridge_client, "get_client",
+                        lambda: (_ for _ in ()).throw(RuntimeError("no bridge")))
+    assert fl_windows._confirm_project_load(100.0, 5) is None
 
 
 def test_reopen_project_on_windows(tmp_path, monkeypatch):

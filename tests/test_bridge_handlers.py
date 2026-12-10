@@ -1237,10 +1237,17 @@ def test_browser_navigate_tabs_and_items(monkeypatch):
     out = bridge._execute("ui.browserNavigate", {"direction": 1, "shift": True, "tab": 1})
     assert out == {"ok": True, "tab": "Plugin database", "item": "Drums", "direction": 1, "shift": True,
                    "caption": "Kick.wav", "file_type": 7}
-    ui.navigateBrowserTabs.assert_called_once_with(1)
+    # navigateBrowserTabs takes FPT_Right / FPT_Left (43 / 42), not a signed step.
+    ui.navigateBrowserTabs.assert_called_once_with(bridge.midi.FPT_Right)
+    assert bridge.midi.FPT_Right == 43 and bridge.midi.FPT_Left == 42
     ui.navigateBrowser.assert_called_once_with(1, True)
-    bridge._execute("ui.browserNavigate", {"direction": -3})
+    bridge._execute("ui.browserNavigate", {"direction": -3, "tab": -5})
     ui.navigateBrowser.assert_called_with(0, False)   # FL's "previous"
+    ui.navigateBrowserTabs.assert_called_with(bridge.midi.FPT_Left)
+    ui.navigateBrowserTabs.reset_mock()
+    out = bridge._execute("ui.browserNavigate", {"tab": 0})   # 0 = stay on this tab
+    ui.navigateBrowserTabs.assert_not_called()
+    assert "tab" not in out
     ui.navigateBrowser.reset_mock()
     out = bridge._execute("ui.browserNavigate", {})
     assert out["caption"] == "Kick.wav" and "item" not in out
@@ -1252,6 +1259,18 @@ def test_browser_navigate_tabs_and_items(monkeypatch):
     del ui.navigateBrowserTabs
     gated = bridge._execute("ui.browserNavigate", {"tab": 1})
     assert gated["ok"] is False and "navigateBrowserTabs" in gated["error"]
+    assert bridge._execute("ui.browserNavigate", {"tab": 0})["ok"] is True   # no tab API needed
+
+
+def test_browser_tabs_fall_back_to_fl_2026_fpt_values(monkeypatch):
+    ui = SimpleNamespace(navigateBrowserTabs=Mock(return_value="Current project"),
+                         getFocusedNodeCaption=Mock(return_value=None))
+    monkeypatch.setattr(bridge, "ui", ui)
+    monkeypatch.delattr(bridge.midi, "FPT_Left", raising=False)
+    monkeypatch.delattr(bridge.midi, "FPT_Right", raising=False)
+    bridge._execute("ui.browserNavigate", {"tab": -1})
+    bridge._execute("ui.browserNavigate", {"tab": 2})
+    assert [c.args for c in ui.navigateBrowserTabs.call_args_list] == [(42,), (43,)]
 
 
 @pytest.mark.parametrize("action,fn", [
@@ -1277,18 +1296,56 @@ def test_browser_select_defaults_to_select_without_caption_api(monkeypatch):
         "ok": True, "action": "select", "caption": None, "file_type": None}
 
 
+def test_snap_mode_table_matches_fl_midi_constants():
+    from fl_studio_mcp.tools.ui import SNAP_MODES
+
+    expected = {
+        "Snap_Line": 0, "Snap_Cell": 1, "Snap_None": 3, "Snap_SixthStep": 4, "Snap_FourthStep": 5,
+        "Snap_ThirdStep": 6, "Snap_HalfStep": 7, "Snap_Step": 8, "Snap_SixthBeat": 9,
+        "Snap_FourthBeat": 10, "Snap_ThirdBeat": 11, "Snap_HalfBeat": 12, "Snap_Beat": 13,
+        "Snap_Bar": 14, "Snap_Events": 16, "Snap_Markers": 17,
+    }
+    assert {const: code for _name, const, code in bridge._SNAP_MODES} == expected
+    assert [(name, code) for name, _const, code in bridge._SNAP_MODES] == list(SNAP_MODES.items())
+    for const, code in expected.items():   # the stubs agree where they define the constant
+        assert getattr(bridge.midi, const, code) == code
+
+
+def test_snap_mode_server_names_and_validation():
+    from fl_studio_mcp.tools.ui import snap_mode_code
+
+    assert snap_mode_code("beat") == 13 and snap_mode_code("Half-Beat") == 12
+    assert snap_mode_code("Snap_SixthStep") == 4 and snap_mode_code("  bar ") == 14
+    assert snap_mode_code(0) == 0 and snap_mode_code("16") == 16
+    for bad in (15, 2, -2, 99, True):
+        with pytest.raises(ValueError):
+            snap_mode_code(bad)
+    with pytest.raises(ValueError, match="Unknown snap mode"):
+        snap_mode_code("triplet")
+
+
 def test_snap_mode_get_set_relative_fallback_and_gate(monkeypatch):
     ui = SimpleNamespace(getSnapMode=Mock(return_value=8), setSnapMode=Mock(), snapMode=Mock())
     monkeypatch.setattr(bridge, "ui", ui)
-    assert bridge._execute("ui.snapMode", {}) == {"ok": True, "mode": 8}
+    assert bridge._execute("ui.snapMode", {}) == {"ok": True, "mode": 8, "name": "step"}
     assert bridge._execute("ui.snapMode", {"mode": 14}) == {
-        "ok": True, "mode": 14, "previous": 8, "method": "absolute"}
+        "ok": True, "mode": 14, "name": "bar", "previous": 8, "method": "absolute"}
     ui.setSnapMode.assert_called_once_with(14)
+    assert bridge._execute("ui.snapMode", {"mode": "Half Beat"})["mode"] == 12
+    assert bridge._execute("ui.snapMode", {"mode": "fourth_step"})["mode"] == 5
+    assert bridge._execute("ui.snapMode", {"mode": "13"})["name"] == "beat"
     del ui.setSnapMode
     assert bridge._execute("ui.snapMode", {"mode": 3})["method"] == "relative"
     ui.snapMode.assert_called_once_with(-5)
-    with pytest.raises(ValueError, match="Snap"):
-        bridge._execute("ui.snapMode", {"mode": 5000})
+    ui.snapMode.reset_mock()
+    ui.getSnapMode.return_value = 14
+    bridge._execute("ui.snapMode", {"mode": 16})   # Bar -> Events skips the unused code 15
+    ui.snapMode.assert_called_once_with(1)
+    for bad in (5000, 15, 2, -2):
+        with pytest.raises(ValueError, match="Snap"):
+            bridge._execute("ui.snapMode", {"mode": bad})
+    with pytest.raises(ValueError, match="Unknown snap mode"):
+        bridge._execute("ui.snapMode", {"mode": "eighth"})
     with pytest.raises(ValueError, match="integer"):
         bridge._execute("ui.snapMode", {"mode": True})
     del ui.getSnapMode
@@ -1296,7 +1353,7 @@ def test_snap_mode_get_set_relative_fallback_and_gate(monkeypatch):
 
 
 def test_step_edit_toggles_only_when_needed_and_sets_passthrough(monkeypatch):
-    monkeypatch.setattr(bridge, "_STEP_EDIT_PASSTHROUGH", False)
+    monkeypatch.setattr(bridge, "_STEP_EDIT_PASSTHROUGH", None)
     state = {"on": False}
     toggled = []
     monkeypatch.setattr(bridge.ui, "getStepEditMode", lambda: state["on"], raising=False)
@@ -1316,6 +1373,10 @@ def test_step_edit_toggles_only_when_needed_and_sets_passthrough(monkeypatch):
     assert gated["ok"] is False and len(toggled) == 2
     # Passthrough alone works without the getter.
     assert bridge._execute("transport.stepEdit", {"passthrough_notes": True})["passthrough_notes"] is True
+    # ...and is still applied when the toggle itself is unsupported.
+    gated = bridge._execute("transport.stepEdit", {"enabled": True, "passthrough_notes": False})
+    assert gated["ok"] is False and gated["passthrough_notes"] is False
+    assert bridge._STEP_EDIT_PASSTHROUGH is False and len(toggled) == 2
 
 
 def _midi_event(status, data1=60, data2=100):
@@ -1338,7 +1399,27 @@ def test_on_midi_msg_passes_notes_through_for_step_edit(monkeypatch):
     bridge.OnMidiMsg(wake)
     assert wake.handled is True and ticks == [1] and bridge._midi_wakes == 1
 
-    monkeypatch.setattr(bridge, "_STEP_EDIT_PASSTHROUGH", False)
+    # Default (never configured): notes are left to FL untouched.
+    monkeypatch.setattr(bridge, "_STEP_EDIT_PASSTHROUGH", None)
     note = _midi_event(0x90)
     bridge.OnMidiMsg(note)
     assert note.handled is None
+
+
+def test_step_edit_passthrough_false_swallows_notes(monkeypatch):
+    monkeypatch.setattr(bridge, "_run_bridge_tick", lambda: None)
+    monkeypatch.setattr(bridge, "_STEP_EDIT_PASSTHROUGH", None)
+    monkeypatch.delattr(bridge.ui, "getStepEditMode", raising=False)
+    out = bridge._execute("transport.stepEdit", {"passthrough_notes": False})
+    assert out["ok"] is True and out["passthrough_notes"] is False
+    for status in (0x80, 0x85, 0x90, 0x9F):
+        note = _midi_event(status)
+        bridge.OnMidiMsg(note)
+        assert note.handled is True   # swallowed: never reaches FL
+    cc = _midi_event(0xB0, 1, 64)
+    bridge.OnMidiMsg(cc)
+    assert cc.handled is None          # only notes are swallowed
+    bridge._execute("transport.stepEdit", {"passthrough_notes": True})
+    note = _midi_event(0x90)
+    bridge.OnMidiMsg(note)
+    assert note.handled is False

@@ -94,7 +94,9 @@ _auto_jobs = []          # pending non-blocking automation jobs (see automation 
 _auto_state = None       # None, "arm", "start", "roll" or "finish" (see _process_automation)
 _auto_since = 0.0        # monotonic time when _auto_state last changed
 _LAST_PROJECT_LOAD = None    # {"status", "state", "ok", "ts"} from the last OnProjectLoad call
-_STEP_EDIT_PASSTHROUGH = False   # leave Note On/Off on the fLMCP port to FL's Step Edit cursor
+# Note On/Off arriving on the fLMCP port: None = leave them to FL untouched (default),
+# True = pass them through for the Step Edit cursor, False = swallow them (event.handled).
+_STEP_EDIT_PASSTHROUGH = None
 
 
 # ----------------------------------------------------------------------------
@@ -512,9 +514,9 @@ def h_transport_set_tempo(p):
     return {"bpm": mixer.getCurrentTempo() / 1000.0}
 
 
-def _fpt(name):
-    """Resolve an FPT_* constant if it exists; return None otherwise."""
-    return getattr(midi, name, None)
+def _fpt(name, default=None):
+    """Resolve an FPT_* constant if it exists; return `default` otherwise."""
+    return getattr(midi, name, default)
 
 
 def h_transport_tap_tempo(_):
@@ -618,6 +620,9 @@ def h_transport_step_edit(p):
     global _STEP_EDIT_PASSTHROUGH
     enabled = p.get("enabled")
     passthrough = p.get("passthrough_notes")
+    # Passthrough is the bridge's own state: apply it even when Step Edit can't be read.
+    if passthrough is not None:
+        _STEP_EDIT_PASSTHROUGH = bool(passthrough)
     getter = getattr(ui, "getStepEditMode", None)
     current = _safe(getter) if getter is not None else None
     current = None if current is None else bool(current)
@@ -625,7 +630,9 @@ def h_transport_step_edit(p):
     if enabled is not None:
         want = bool(enabled)
         if current is None:
-            return _unsupported("Reading Step Edit (ui.getStepEditMode)", "FL Studio 21 (API 28+)")
+            out = _unsupported("Reading Step Edit (ui.getStepEditMode)", "FL Studio 21 (API 28+)")
+            out["passthrough_notes"] = _STEP_EDIT_PASSTHROUGH
+            return out
         if want != current:
             fpt = _fpt("FPT_StepEdit")
             if fpt is None:
@@ -633,8 +640,6 @@ def h_transport_step_edit(p):
             transport.globalTransport(fpt, 1)
             changed = True
         current = want   # the getter lags until this callback returns
-    if passthrough is not None:
-        _STEP_EDIT_PASSTHROUGH = bool(passthrough)
     return {"ok": True, "step_edit": current, "changed": changed,
             "passthrough_notes": _STEP_EDIT_PASSTHROUGH}
 
@@ -2718,21 +2723,22 @@ def _int_param(p, key, default=None):
 
 def h_ui_browser_navigate(p):
     """Move the browser selection. direction > 0 = next, < 0 = previous (FL's 0),
-    0 = stay; shift expands folders. `tab` (a direction) switches browser tabs."""
+    0 = stay; shift expands folders. `tab` < 0 / > 0 switches one browser tab left /
+    right (ui.navigateBrowserTabs takes FPT_Left / FPT_Right, not a signed step)."""
     direction = _int_param(p, "direction", 0)
     tab = _int_param(p, "tab")
     shift = bool(p.get("shift", False))
     needed = ["getFocusedNodeCaption"]
     if direction:
         needed.append("navigateBrowser")
-    if tab is not None:
+    if tab:
         needed.append("navigateBrowserTabs")
     missing = [name for name in needed if not hasattr(ui, name)]
     if missing:
         return _unsupported("Browser navigation (ui.%s)" % ", ui.".join(missing), "FL Studio 20.7+ (API 20+)")
     out = {"ok": True}
-    if tab is not None:
-        out["tab"] = ui.navigateBrowserTabs(tab)
+    if tab:
+        out["tab"] = ui.navigateBrowserTabs(_fpt("FPT_Left", 42) if tab < 0 else _fpt("FPT_Right", 43))
     if direction:
         # FL reads 0 as "previous" and > 0 as "next".
         out["item"] = ui.navigateBrowser(1 if direction > 0 else 0, shift)
@@ -2764,30 +2770,82 @@ def h_ui_browser_select(p):
     return out
 
 
-SNAP_MODE_MIN = -2      # midi.Snap_Default
-SNAP_MODE_MAX = 0x3FF   # Snap_* values plus the Snap_ForceCell / Snap_AltNone flags
+# Settable snap modes, in FL's order: (name, midi constant, value in FL 2026's midi.py).
+_SNAP_MODES = (
+    ("line", "Snap_Line", 0),
+    ("cell", "Snap_Cell", 1),
+    ("none", "Snap_None", 3),
+    ("sixth_step", "Snap_SixthStep", 4),
+    ("fourth_step", "Snap_FourthStep", 5),
+    ("third_step", "Snap_ThirdStep", 6),
+    ("half_step", "Snap_HalfStep", 7),
+    ("step", "Snap_Step", 8),
+    ("sixth_beat", "Snap_SixthBeat", 9),
+    ("fourth_beat", "Snap_FourthBeat", 10),
+    ("third_beat", "Snap_ThirdBeat", 11),
+    ("half_beat", "Snap_HalfBeat", 12),
+    ("beat", "Snap_Beat", 13),
+    ("bar", "Snap_Bar", 14),
+    ("events", "Snap_Events", 16),
+    ("markers", "Snap_Markers", 17),
+)
+
+
+def _snap_codes():
+    """[(name, code)] in FL's order, read from midi.py where it defines them."""
+    return [(name, getattr(midi, const, default)) for name, const, default in _SNAP_MODES]
+
+
+def _snap_name(code):
+    for name, value in _snap_codes():
+        if value == code:
+            return name
+    return None
+
+
+def _snap_mode_param(p):
+    """The requested snap code (a midi.Snap_* value or a name like 'half_beat'), or None."""
+    value = p.get("mode")
+    if isinstance(value, str):
+        text = value.strip()
+        if text.lstrip("-").isdigit():
+            value = int(text)
+        else:
+            key = "".join(ch for ch in text.lower() if ch.isalnum())
+            for name, code in _snap_codes():
+                if key in (name.replace("_", ""), "snap" + name.replace("_", "")):
+                    return code
+            raise ValueError("Unknown snap mode %r; use one of: %s"
+                             % (text, ", ".join(name for name, _ in _snap_codes())))
+    mode = _int_param({"mode": value}, "mode")
+    if mode is None:
+        return None
+    if mode not in [code for _, code in _snap_codes()]:
+        raise ValueError("mode %d is not a settable midi.Snap_* value; valid: %s"
+                         % (mode, ", ".join("%d=%s" % (code, name) for name, code in _snap_codes())))
+    return mode
 
 
 def h_ui_snap_mode(p):
-    """Read the global snap mode, and set it when `mode` (a midi.Snap_* value) is given."""
+    """Read the global snap mode, and set it when `mode` (a midi.Snap_* value or name) is given."""
     if not hasattr(ui, "getSnapMode"):
         return _unsupported("Snap mode (ui.getSnapMode)", "FL Studio 20.7+")
     previous = _safe(ui.getSnapMode)
-    mode = _int_param(p, "mode")
+    mode = _snap_mode_param(p)
     if mode is None:
-        return {"ok": True, "mode": previous}
-    if not SNAP_MODE_MIN <= mode <= SNAP_MODE_MAX:
-        raise ValueError("mode must be a midi.Snap_* value between %d and %d" % (SNAP_MODE_MIN, SNAP_MODE_MAX))
+        return {"ok": True, "mode": previous, "name": _snap_name(previous)}
     if hasattr(ui, "setSnapMode"):
         ui.setSnapMode(mode)
         how = "absolute"
-    elif hasattr(ui, "snapMode") and isinstance(previous, int):
-        ui.snapMode(mode - previous)   # relative shift through FL's list
+    elif hasattr(ui, "snapMode") and _snap_name(previous) is not None:
+        # Relative shift through FL's list, which skips the unused codes (2, 15).
+        order = [code for _, code in _snap_codes()]
+        ui.snapMode(order.index(mode) - order.index(previous))
         how = "relative"
     else:
         return _unsupported("Setting the snap mode (ui.setSnapMode)", "FL Studio 20.7+")
     # Report the requested mode: readbacks can lag until this callback returns.
-    return {"ok": True, "mode": mode, "previous": previous, "method": how}
+    return {"ok": True, "mode": mode, "name": _snap_name(mode), "previous": previous, "method": how}
 
 
 def h_ui_open_piano_roll(p):
@@ -3222,9 +3280,10 @@ def OnMidiMsg(event):
             event.handled = True
             _midi_wakes += 1
             _run_bridge_tick()
-        elif _STEP_EDIT_PASSTHROUGH and _is_note_message(event.status):
-            # Leave notes unhandled so FL routes them into the Step Edit cursor
-            # (non-wake MIDI is always left unhandled by default so shared ports keep working).
-            event.handled = False
+        elif _STEP_EDIT_PASSTHROUGH is not None and _is_note_message(event.status):
+            # True: leave notes unhandled so FL routes them into the Step Edit cursor.
+            # False (transport_step_edit(passthrough_notes=False)): swallow them.
+            # None (default): untouched, so shared ports keep working.
+            event.handled = not _STEP_EDIT_PASSTHROUGH
     except Exception as e:
         _log("MIDI callback failed: %s" % e)

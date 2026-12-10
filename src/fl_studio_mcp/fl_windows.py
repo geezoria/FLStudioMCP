@@ -258,6 +258,9 @@ def _user32():
     return u
 
 
+_TITLE_BUFFER_CHARS = 1024
+
+
 def _windows(user32, parent=None) -> list[tuple[int, str, str, int]]:
     """(hwnd, class, title, pid) of visible top-level windows, or of `parent`'s children."""
     import ctypes
@@ -270,10 +273,11 @@ def _windows(user32, parent=None) -> list[tuple[int, str, str, int]]:
         if parent is None and not user32.IsWindowVisible(hwnd):
             return True
         cls = ctypes.create_unicode_buffer(128)
-        title = ctypes.create_unicode_buffer(256)
+        # Long project paths in FL's caption overflow 256 characters.
+        title = ctypes.create_unicode_buffer(_TITLE_BUFFER_CHARS)
         pid = wintypes.DWORD()
         user32.GetClassNameW(hwnd, cls, 128)
-        user32.GetWindowTextW(hwnd, title, 256)
+        user32.GetWindowTextW(hwnd, title, _TITLE_BUFFER_CHARS)
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
         found.append((int(hwnd or 0), cls.value, title.value, pid.value))
         return True
@@ -699,16 +703,67 @@ def _mac_app_name(exe: Path | None) -> str:
     return "FL Studio"
 
 
-def reopen_project_in_fl(flp_path: str | Path, *, wait_load_sec: float = 0.0) -> dict[str, Any]:
+def _mac_running_fl_app() -> str | None:
+    """Bundle path of the FL Studio app that is running now (`/Applications/FL Studio 2025.app`), or None."""
+    try:
+        proc = subprocess.run(["ps", "-axo", "comm="], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    for line in (proc.stdout or "").splitlines():
+        exe = line.strip()
+        if "/Contents/MacOS/" not in exe:
+            continue
+        bundle = exe.split("/Contents/MacOS/", 1)[0]
+        if bundle.endswith(".app") and Path(bundle).stem.casefold().startswith("fl studio"):
+            return bundle
+    return None
+
+
+def _confirm_project_load(since: float, timeout: float) -> bool | None:
+    """True/False once the bridge reports an `OnProjectLoad` success/error newer than `since`
+    (epoch seconds), None when none arrives within `timeout` seconds."""
+    from .bridge_client import get_client
+
+    deadline = time.monotonic() + max(0.0, timeout)
+    try:
+        client = get_client()
+    except Exception:
+        log.debug("no bridge client for load confirmation", exc_info=True)
+        return None
+    while True:
+        try:
+            res = client.call("project.loadStatus")
+        except Exception:  # bridge busy loading, still starting, or an older bridge
+            res = None
+        last = res.get("last_project_load") if isinstance(res, dict) else None
+        ts = last.get("ts") if isinstance(last, dict) else None
+        if isinstance(ts, (int, float)) and not isinstance(ts, bool) and ts > since:
+            if last.get("ok") is True or last.get("state") == "loaded":
+                return True
+            if last.get("state") == "error":
+                return False
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(0.25)
+
+
+def reopen_project_in_fl(flp_path: str | Path, *, wait_load_sec: float = 0.0,
+                         confirm_load_sec: float = 0.0) -> dict[str, Any]:
     """Ask FL Studio to open `flp_path` without spawning a duplicate Windows instance.
 
-    macOS sends an `odoc` Apple Event via `open -a` (checking its exit status).
+    macOS sends an `odoc` Apple Event via `open -a` to the FL Studio app that is
+    running (else the newest installed one), checking its exit status.
     On Windows, invoking `FL64.exe <path>` launches a *second* FL instance when FL is
     already running (breaking bridge file arbitration and process loopback), so this
     refuses with a clear File > Recent files hint while FL is open and only launches a
     detached `FL64.exe` when no FL instance is running. With `wait_load_sec` > 0, polls
     the main window title for an exact project filename match for up to 120 s.
-    Raises ValueError when the path isn't an existing .flp file or `wait_load_sec` is invalid."""
+
+    A successful answer only means the reopen was *requested* (`reload_requested`).
+    With `confirm_load_sec` > 0 (max 120 s), polls the bridge's `project.loadStatus`
+    for an `OnProjectLoad` newer than the request: `load_confirmed` is True (loaded),
+    False (FL reported a load error) or None (no confirmation in time).
+    Raises ValueError when the path isn't an existing .flp file or a wait is invalid."""
     import math
 
     p = Path(flp_path).expanduser()
@@ -723,13 +778,21 @@ def reopen_project_in_fl(flp_path: str | Path, *, wait_load_sec: float = 0.0) ->
     if isinstance(wait_load_sec, bool) or not isinstance(wait_load_sec, (int, float)) or not math.isfinite(wait_load_sec):
         raise ValueError("wait_load_sec must be a finite number of seconds")
     wait = min(max(0.0, float(wait_load_sec)), 120.0)
+    if (isinstance(confirm_load_sec, bool) or not isinstance(confirm_load_sec, (int, float))
+            or not math.isfinite(confirm_load_sec)):
+        raise ValueError("confirm_load_sec must be a finite number of seconds")
+    confirm = min(max(0.0, float(confirm_load_sec)), 120.0)
+    requested_at = time.time()
 
     from . import fl_render, flp_transaction
 
     if sys.platform == "darwin":
-        app = _mac_app_name(fl_render.executable())
+        # Target the FL that is running: `open -a "FL Studio"` would pick the newest
+        # installed version and could launch a second FL next to the one with the bridge.
+        app = _mac_running_fl_app() or _mac_app_name(fl_render.executable())
         cmd = ["open", "-a", app, str(p)]
-        note = f"Sent an open-document request to {app}; FL may ask to save the current project first."
+        name = Path(app).stem if app.endswith(".app") else app
+        note = f"Sent an open-document request to {name}; FL may ask to save the current project first."
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
         except (OSError, subprocess.TimeoutExpired) as exc:
@@ -767,7 +830,8 @@ def reopen_project_in_fl(flp_path: str | Path, *, wait_load_sec: float = 0.0) ->
     else:
         return {"ok": False, "triggered": False, "path": str(p),
                 "error": f"Reopening projects isn't supported on {sys.platform}"}
-    out: dict[str, Any] = {"ok": True, "triggered": True, "path": str(p), "note": note}
+    out: dict[str, Any] = {"ok": True, "triggered": True, "reload_requested": True, "path": str(p),
+                           "note": note, "load_confirmed": None}
     if wait > 0:
         deadline = time.monotonic() + wait
         title = None
@@ -783,4 +847,6 @@ def reopen_project_in_fl(flp_path: str | Path, *, wait_load_sec: float = 0.0) ->
         out["window_title"] = title
         parsed = flp_transaction.parse_fl_window_title(title) if title else None
         out["loaded"] = bool(parsed and parsed.casefold() == target_name)
+    if confirm > 0:
+        out["load_confirmed"] = _confirm_project_load(requested_at, confirm)
     return out

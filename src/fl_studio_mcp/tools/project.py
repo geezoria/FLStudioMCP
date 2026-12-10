@@ -8,6 +8,7 @@ from pydantic import Field
 
 from .. import flp_transaction
 from ..bridge_client import get_client
+from ..protocol import RPCError
 from ._meta import ToolRegistrar
 
 # One manager per server process: pending transactions live in memory between tool calls.
@@ -19,28 +20,49 @@ def get_tx_manager() -> flp_transaction.FlpTransactionManager:
     return _TX_MANAGER
 
 
-def _changed_flag_check() -> Any:
-    """A `check_changed_fn` for commits/rollbacks, or None when FL isn't reachable.
+# How long a reopen waits for FL's OnProjectLoad before reporting `reloaded=None`.
+REOPEN_CONFIRM_SEC = 15.0
 
-    With no live bridge there is no FL holding unsaved work, so no check is needed. When
-    FL answers, its project changed-flag must be known and clear for the write to go on.
+
+def _bridge_unavailable(exc: BaseException) -> bool:
+    return isinstance(exc, RPCError) and "bridge unavailable" in str(exc).casefold()
+
+
+def _fl_closed() -> bool:
+    from .. import fl_render
+
+    return fl_render.fl_instance_count() == 0
+
+
+def _changed_flag_check() -> Any:
+    """A `check_changed_fn` for commits/rollbacks: FL's project changed-flag, asked every time.
+
+    The heartbeat can't decide whether FL is there: FL 2026 has no background tick, so
+    the heartbeat goes stale 5 s after the last call while FL (and its unsaved work) is
+    still open. The check therefore always asks the bridge. Only an unreachable bridge
+    *and* no running FL process count as "nothing unsaved" (`False`). If FL is running
+    but its bridge can't answer, the check raises and the commit/rollback aborts.
     """
-    client = get_client()
-    try:
-        connected = client.is_connected()
-    except Exception:  # noqa: BLE001 - a broken bridge folder must not block offline edits
-        connected = False
-    if not connected:
-        return None
 
     def check() -> Any:
+        try:
+            client = get_client()
+        except Exception as exc:  # noqa: BLE001 - a broken bridge folder only matters while FL runs
+            if _fl_closed():
+                return False
+            raise RuntimeError(f"FL Studio is running but its bridge can't be used: {exc}") from exc
         try:
             res = client.call("project.changedFlag")
             if isinstance(res, dict) and (res.get("ok") is not False or "changed" in res):
                 return res
-        except Exception as exc:  # noqa: BLE001 - fall back on older bridges lacking project.changedFlag
+        except Exception as exc:  # noqa: BLE001 - classify, then fall back or re-raise
+            if _bridge_unavailable(exc):
+                if _fl_closed():
+                    return False  # no FL process, so no in-memory work to lose
+                raise
             if "unknown action" not in str(exc).casefold():
                 raise
+        # Older bridges lack project.changedFlag.
         meta = client.call("project.metadata")
         if not isinstance(meta, dict):
             raise ValueError("project.metadata returned no object")
@@ -79,7 +101,15 @@ def _reopen_fn(reopen: bool) -> Any:
         return None
     from .. import fl_windows
 
-    return getattr(fl_windows, "reopen_project_in_fl", None)
+    reopen_fn = getattr(fl_windows, "reopen_project_in_fl", None)
+    if reopen_fn is None:
+        return None
+
+    def reopen_and_confirm(path: str) -> Any:
+        # `reloaded` is only reported True once FL's OnProjectLoad confirms the load.
+        return reopen_fn(path, confirm_load_sec=REOPEN_CONFIRM_SEC)
+
+    return reopen_and_confirm
 
 
 def _add_automation_clip(
@@ -709,14 +739,16 @@ def register(tools: ToolRegistrar) -> None:
         ] = True,
         reopen: Annotated[
             bool,
-            Field(description="If True, ask FL Studio to reload the committed file when that helper is available; otherwise the result tells you to reopen it manually."),
+            Field(description="If True, ask FL Studio to reload the committed file when that helper is available and wait up to 15 s for FL to confirm the load; otherwise the result tells you to reopen it manually."),
         ] = False,
     ) -> dict[str, Any]:
         """Write an FLP transaction's queued ops to disk as a new archived version (copy-on-write; previous versions stay restorable).
 
-        Refuses with `error='concurrent_edit'` when a reachable FL Studio reports unsaved changes
-        (or its changed-flag is unknown), so FL's in-memory edits are never silently lost.
-        FL keeps the old project in memory until the file is reopened.
+        Refuses with `error='concurrent_edit'` when a running FL Studio reports unsaved changes
+        (or its changed-flag is unknown or its bridge can't answer), so FL's in-memory edits are
+        never silently lost. FL keeps the old project in memory until the file is reopened.
+        `reloaded` is True only when FL confirmed loading the file, None when a reload was only
+        requested (`reload_requested`) and False when none happened; `reload_note` says what to do.
         """
         return _TX_MANAGER.commit(
             tx_id,
@@ -793,13 +825,14 @@ def register(tools: ToolRegistrar) -> None:
         ],
         reopen: Annotated[
             bool,
-            Field(description="If True, ask FL Studio to reload the restored file when that helper is available."),
+            Field(description="If True, ask FL Studio to reload the restored file when that helper is available and wait up to 15 s for FL to confirm the load."),
         ] = False,
     ) -> dict[str, Any]:
         """Restore an archived `.flp` version over the project file; the current file is archived first, so the rollback itself can be undone.
 
-        Refuses with `error='concurrent_edit'` when a reachable FL Studio reports unsaved changes.
-        Reopen the project in FL afterwards (or pass `reopen=True`).
+        Refuses with `error='concurrent_edit'` when a running FL Studio reports unsaved changes or
+        can't be asked. Reopen the project in FL afterwards (or pass `reopen=True`; `reloaded` is
+        True only once FL confirms the load).
         """
         path, error = _resolve_project_path(project_path)
         if error:
@@ -872,6 +905,16 @@ def register(tools: ToolRegistrar) -> None:
         from .. import project_memory
 
         memory = project_memory.load_memory(flp_path, project_name=project_name)
+        if memory.get("_read_error"):
+            # Saving now would replace the unreadable (but maybe intact) file with a fresh memory.
+            return {
+                "ok": False,
+                "error": "memory_read_failed",
+                "path": str(project_memory.memory_path(flp_path, project_name=project_name)),
+                "detail": memory["_read_error"],
+                "hint": "Project memory could not be read due to a transient I/O error; existing file was "
+                        "left untouched. Retry when accessible.",
+            }
         if channel_roles:
             project_memory.update_roles(memory, channel_roles, kind="channel")
         if mixer_roles:
@@ -890,7 +933,7 @@ def register(tools: ToolRegistrar) -> None:
         path = project_memory.save_memory(memory, flp_path=flp_path, project_name=project_name)
         return {"ok": True, "path": str(path), "memory": memory}
 
-    @tools.write("Add FLP Automation Clip", destructive=False)
+    @tools.write("Add FLP Automation Clip", destructive=True)
     def project_flp_add_automation(
         source_path: Annotated[
             str,

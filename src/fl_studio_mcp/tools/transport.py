@@ -272,7 +272,7 @@ def register(tools: ToolRegistrar) -> None:
         ] = None,
         passthrough_notes: Annotated[
             Optional[bool],
-            Field(description="When True, MIDI Note On/Off messages arriving on the fLMCP MIDI port pass through unhandled so FL records them at the Step Edit cursor (useful as an API-native macOS fallback); False stops passthrough; None keeps current setting."),
+            Field(description="When True, MIDI Note On/Off messages arriving on the fLMCP MIDI port pass through unhandled so FL records them at the Step Edit cursor (useful as an API-native macOS fallback); False swallows them on that port so they never reach FL; None keeps the current setting (the bridge starts out leaving notes to FL untouched). Applied even when FL can't report Step Edit state."),
         ] = None,
     ) -> dict[str, Any]:
         """Read or toggle FL Studio's Step Edit recording mode and configure MIDI note passthrough on the fLMCP bridge port.
