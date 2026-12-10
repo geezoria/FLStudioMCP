@@ -339,11 +339,17 @@ def test_loopmidi_repair_waits_for_exact_destination(tmp_path, monkeypatch):
     assert "Restart loopMIDI" in cli.ensure_loopmidi_port()
 
 
-def test_audio_extra_status_locates_without_importing():
+def test_audio_extra_status_locates_without_importing(monkeypatch):
     status = cli.audio_extra_status(("json", "flmcp_definitely_missing_module"))
     assert status == {"json": True, "flmcp_definitely_missing_module": False}
     assert "flmcp_definitely_missing_module" not in sys.modules
-    assert set(cli.audio_extra_status()) == {"numpy", "scipy", "soundfile", "librosa"}
+
+    names = ("numpy", "scipy", "soundfile", "sounddevice", "librosa")
+    assert cli.AUDIO_EXTRA_MODULES == names
+    for loaded in [m for m in sys.modules if m.split(".")[0] in names]:
+        monkeypatch.delitem(sys.modules, loaded)
+    assert set(cli.audio_extra_status()) == set(names)
+    assert not [m for m in sys.modules if m.split(".")[0] in names]  # located, never imported
 
 
 def test_patch_mine_status_reads_row_count_read_only(tmp_path, monkeypatch):
@@ -439,3 +445,40 @@ def test_doctor_reports_windows_process_loopback(tmp_path, monkeypatch, capsys, 
     assert expected in out
     if not available:
         assert "build 18363" in out and "19041" in out
+
+
+def test_patch_mine_status_treats_empty_or_tableless_db_as_not_built(tmp_path, monkeypatch):
+    import sqlite3
+
+    db = tmp_path / "patch_mine.sqlite3"
+    monkeypatch.setenv("FLMCP_PATCH_MINE_DB", str(db))
+    db.write_bytes(b"")
+    assert cli.patch_mine_status() == {"path": str(db), "exists": False, "patches": None}
+
+    db.unlink()
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+    conn.commit()
+    conn.close()
+    assert cli.patch_mine_status() == {"path": str(db), "exists": False, "patches": None}
+
+
+def test_doctor_survives_a_cp1252_stdout(monkeypatch):
+    import io
+    from types import SimpleNamespace
+
+    class Stop(Exception):
+        pass
+
+    def stop():
+        raise Stop
+
+    raw = io.BytesIO()
+    stream = io.TextIOWrapper(raw, encoding="cp1252", errors="strict")
+    monkeypatch.setattr(sys, "stdout", stream)
+    monkeypatch.setattr(cli, "__version__", "1.0 \u2713")
+    monkeypatch.setattr(cli, "install_fl_files", stop)  # end the run right after the header
+    with pytest.raises(Stop):
+        cli.cmd_doctor(SimpleNamespace(fix=True, install_loopmidi=False))
+    stream.flush()
+    assert b"fLMCP 1.0 \\u2713 doctor" in raw.getvalue()

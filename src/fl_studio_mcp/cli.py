@@ -495,7 +495,7 @@ def cmd_install(a: argparse.Namespace) -> int:
 
 
 # Optional `[audio]` extra modules doctor looks for. Only located, never imported.
-AUDIO_EXTRA_MODULES = ("numpy", "scipy", "soundfile", "librosa")
+AUDIO_EXTRA_MODULES = ("numpy", "scipy", "soundfile", "sounddevice", "librosa")
 AUDIO_EXTRA_HINT = 'pip install "flmcp-studio[audio]"'
 _TRUTHY = {"1", "true", "yes", "on"}
 
@@ -514,7 +514,10 @@ def audio_extra_status(modules: tuple[str, ...] | None = None) -> dict[str, bool
 
 
 def patch_mine_status() -> dict[str, Any]:
-    """Read-only Patch Mine index status: path, whether it exists, and its patch count."""
+    """Read-only Patch Mine index status: path, whether it exists, and its patch count.
+
+    Like `patch_mine`, an empty file or one without a `patches` table counts as not built yet.
+    """
     import sqlite3
 
     from .patch_mine import default_db_path
@@ -524,12 +527,21 @@ def patch_mine_status() -> dict[str, Any]:
     if not info["exists"]:
         return info
     try:
+        if db.stat().st_size == 0:
+            info["exists"] = False
+            return info
         conn = sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)
         try:
+            has_table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='patches'"
+            ).fetchone()
+            if not has_table:
+                info["exists"] = False
+                return info
             info["patches"] = int(conn.execute("SELECT COUNT(*) FROM patches").fetchone()[0])
         finally:
             conn.close()
-    except sqlite3.Error as exc:
+    except (OSError, sqlite3.Error) as exc:
         info["error"] = str(exc)
     return info
 
@@ -599,6 +611,13 @@ def _doctor_v1_features() -> None:
 
 
 def cmd_doctor(a: argparse.Namespace) -> int:
+    # A redirected stdout may be cp1252: never let a Unicode path raise UnicodeEncodeError.
+    stdout = getattr(sys, "stdout", None)
+    if hasattr(stdout, "reconfigure"):
+        try:
+            stdout.reconfigure(errors="backslashreplace")
+        except (ValueError, OSError):
+            pass
     problems = 0
     virtual_source = False
     running = None

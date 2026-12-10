@@ -398,6 +398,7 @@ def _make_router(
     rdef: RouterDef,
     specs: list[ToolSpec],
     journal: ActionJournal | None,
+    owners: dict[str, list[tuple[str, str]]] | None = None,
 ) -> tuple[Callable[..., Any], str, ToolAnnotations]:
     alias_map, display_alias = _build_alias_map(specs, rdef.prefixes)
     tool_cache: dict[str, Tool] = {}
@@ -433,8 +434,16 @@ def _make_router(
             }
         spec = alias_map.get(key) or alias_map.get(key.lower())
         if spec is None:
+            hint = ""
+            known = owners or {}
+            elsewhere = [
+                (r, a) for r, a in known.get(key) or known.get(key.lower()) or [] if r != rdef.name
+            ]
+            if elsewhere:
+                calls = " or ".join(f"{r}(action={a!r})" for r, a in elsewhere)
+                hint = f" {action!r} belongs to another router: call {calls}."
             raise ToolError(
-                f"Unknown {rdef.name} action {action!r}. Valid actions: {short_list} (or 'help')."
+                f"Unknown {rdef.name} action {action!r}.{hint} Valid actions: {short_list} (or 'help')."
             )
         call_args = dict(args) if args is not None else {}
         if spec.name not in tool_cache:
@@ -507,6 +516,23 @@ def _make_router(
     return router, description, annotations
 
 
+def _router_owners(
+    catalog: dict[str, ToolSpec],
+    *,
+    disabled: set[str],
+    unsupported: set[str],
+    include_unsupported: bool,
+) -> dict[str, list[tuple[str, str]]]:
+    """Map every tool name and short alias to the routers (and actions) that own it."""
+    owners: dict[str, list[tuple[str, str]]] = {}
+    for name, (router, action) in build_router_lookup(
+        catalog, disabled=disabled, unsupported=unsupported, include_unsupported=include_unsupported,
+    ).items():
+        for key in {name, action}:
+            owners.setdefault(key, []).append((router, action))
+    return owners
+
+
 def _run_sync_tool(tool_obj: Tool, call_args: dict[str, Any], ctx: Context | None) -> Any:
     """Validate arguments via the Tool's Pydantic metadata and call the underlying sync function."""
     parsed = tool_obj.fn_metadata.arg_model.model_validate(call_args)
@@ -524,20 +550,28 @@ def register_compact_routers(
     unsupported: set[str],
     include_unsupported: bool,
     journal: ActionJournal | None,
+    only: set[str] | None = None,
 ) -> list[str]:
-    """Register compact domain router tools on `mcp` and return their names."""
+    """Register compact domain router tools on `mcp` and return their names.
+
+    `only` limits registration to those router names (used to re-enable single routers).
+    """
     available = [
         spec for spec in catalog.values()
         if spec.name not in disabled and (include_unsupported or spec.name not in unsupported)
     ]
     enabled_routers: list[str] = []
+    routed: list[tuple[RouterDef, list[ToolSpec]]] = []
     for rdef in ROUTER_DEFS:
-        if rdef.name in disabled:
+        if rdef.name in disabled or (only is not None and rdef.name not in only):
             continue
         members = [s for s in available if rdef.selector(s)]
-        if not members:
-            continue
-        fn, description, annotations = _make_router(rdef, members, journal)
+        if members:
+            routed.append((rdef, members))
+    owners = _router_owners(catalog, disabled=disabled, unsupported=unsupported,
+                            include_unsupported=include_unsupported)
+    for rdef, members in routed:
+        fn, description, annotations = _make_router(rdef, members, journal, owners)
         # A router never inherits a member's `_meta`: `fl_session_console`'s UI resource on
         # the whole `fl_project` router would open the console on every save or undo.
         mcp.add_tool(

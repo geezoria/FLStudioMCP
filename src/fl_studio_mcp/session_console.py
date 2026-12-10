@@ -371,6 +371,10 @@ _JS = r"""
   var pending = new Map();
   var busy = false;
   var diffState = null;
+  // The armed two-click confirmation lives here, not on a button: every render
+  // rebuilds the version rows, so a refresh between the clicks must not disarm it.
+  var armedKey = null;
+  var armedTimer = null;
 
   function $(id) { return document.getElementById(id); }
   function num(v) { return typeof v === "number" && isFinite(v) ? v : null; }
@@ -445,10 +449,12 @@ _JS = r"""
         var keys = ["project", "bridge", "versions", "energy", "meters", "morph", "journal"];
         keys.forEach(function (k) { if (k in data) state[k] = data[k]; });
         if (data.tools && typeof data.tools === "object") {
+          state.tools = state.tools || {};
           for (var t in data.tools) if (typeof data.tools[t] === "string") state.tools[t] = data.tools[t];
-        }
-        if (data.tool_actions && typeof data.tool_actions === "object") {
-          state.tool_actions = Object.assign({}, state.tool_actions || {}, data.tool_actions);
+          // Replace, never merge: switching compact -> flat must drop the stale router actions.
+          var acts = data.tool_actions && typeof data.tool_actions === "object" ? data.tool_actions : {};
+          state.tool_actions = {};
+          for (var a in acts) if (typeof acts[a] === "string") state.tool_actions[a] = acts[a];
         }
       }
       if ((kind || isConsole) && data.journal_entry && typeof data.journal_entry === "object") {
@@ -557,24 +563,28 @@ _JS = r"""
   }
 
   // Two-step confirmation (sandboxed iframes often block window.confirm).
-  function armed(button, label, onConfirm) {
-    if (button.dataset.armed === "1") {
-      button.dataset.armed = "";
-      button.classList.remove("armed");
-      text(button, label);
+  // `key` is action + version id; the armed key survives re-renders for 4 s.
+  function disarm() {
+    clearTimeout(armedTimer);
+    armedTimer = null;
+    armedKey = null;
+  }
+  function armed(key, onConfirm) {
+    if (armedKey === key) {
+      disarm();
+      render();
       onConfirm();
       return;
     }
-    button.dataset.armed = "1";
-    button.classList.add("armed");
-    text(button, "Confirm?");
-    setTimeout(function () {
-      if (button.dataset.armed === "1") {
-        button.dataset.armed = "";
-        button.classList.remove("armed");
-        text(button, label);
-      }
-    }, 4000);
+    disarm();
+    armedKey = key;
+    armedTimer = setTimeout(function () { disarm(); render(); }, 4000);
+    render();
+  }
+  function showArmed(button, key, label) {
+    var on = armedKey === key && !button.disabled;
+    if (on) button.classList.add("armed"); else button.classList.remove("armed");
+    text(button, on ? "Confirm?" : label);
   }
 
   // ---- rendering -------------------------------------------------------------
@@ -623,15 +633,20 @@ _JS = r"""
       if (num(d.changed)) li.appendChild(make("span", "badge chg", "~" + d.changed));
       var diff = make("button", null, "Diff");
       diff.type = "button";
-      diff.disabled = busy;
+      // A root version has no parent to diff against.
+      diff.disabled = busy || !v.parent;
+      if (!v.parent) diff.title = "First version: nothing to diff against";
       diff.addEventListener("click", function () {
-        callTool("diff", { version: v.id, against: v.parent || null }, "Diff");
+        if (!v.parent) return;
+        callTool("diff", { version: v.id, against: v.parent }, "Diff");
       });
       var rb = make("button", "danger", "Rollback");
       rb.type = "button";
       rb.disabled = busy || !!v.current;
+      var rbKey = "rollback:" + v.id;
+      showArmed(rb, rbKey, "Rollback");
       rb.addEventListener("click", function () {
-        armed(rb, "Rollback", function () { callTool("rollback", { version: v.id }, "Rollback"); });
+        armed(rbKey, function () { callTool("rollback", { version: v.id }, "Rollback"); });
       });
       li.appendChild(diff);
       li.appendChild(rb);
@@ -810,6 +825,7 @@ _JS = r"""
     apply.title = morphReady
       ? "Morph " + (m.plugin || "the plugin") + " between " + m.from + " and " + m.to
       : "Save two patch snapshots of the same plugin first, then Refresh";
+    showArmed($("checkpoint"), "checkpoint_rollback", "Undo Last Action");
     renderHeader(); renderBridge(); renderVersions(); renderDiff(); renderEnergy(); renderMeters(); renderMorph(); renderJournal();
   }
 
@@ -826,8 +842,7 @@ _JS = r"""
       .then(function () { renderMorph.touched = false; });
   });
   $("checkpoint").addEventListener("click", function () {
-    var btn = $("checkpoint");
-    armed(btn, "Undo Last Action", function () {
+    armed("checkpoint_rollback", function () {
       callTool("checkpoint_rollback", { steps: 1, dry_run: false }, "Undo");
     });
   });

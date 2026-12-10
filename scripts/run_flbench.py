@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
-from fl_studio_mcp.flbench import CATEGORIES, format_markdown_report, run_flbench  # noqa: E402
+from fl_studio_mcp.flbench import CATEGORIES, format_markdown_report, run_flbench, strict_exit_code  # noqa: E402
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -26,7 +26,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--task", action="append", help="Run only this task id (repeatable).")
     parser.add_argument("--json", type=Path, help="Write the full JSON report to this path.")
     parser.add_argument("--markdown", action="store_true", help="Print a Markdown scorecard instead of plain text.")
-    parser.add_argument("--strict", action="store_true", help="Exit with status 1 if any task fails.")
+    parser.add_argument("--strict", action="store_true", help="Exit with status 1 if any task fails or none ran.")
     args = parser.parse_args(argv)
     reconfigure = getattr(sys.stdout, "reconfigure", None)
     if reconfigure is not None:  # Windows consoles default to cp1252, which lacks ✅/❌/≤
@@ -58,9 +58,8 @@ def main(argv: list[str] | None = None) -> int:
             f"({report['pass_rate']:.1f}%) in {report['total_ms'] / 1000.0:.1f} s"
         )
 
-    if args.strict and report["failed"] > 0:
-        return 1
-    return 0
+    # A filter that selects nothing (0/0) must not pass as green.
+    return strict_exit_code(report) if args.strict else 0
 
 
 if __name__ == "__main__":

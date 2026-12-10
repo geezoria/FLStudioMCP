@@ -125,3 +125,70 @@ def test_cli_markdown_and_strict(tmp_path: Path) -> None:
     assert "## FLBench" in proc.stdout
     data = json.loads(out.read_text(encoding="utf-8"))
     assert data["total"] == 1 and data["passed"] == 1
+
+
+def test_strict_fails_when_filters_select_nothing(tmp_path: Path) -> None:
+    # The category and the task don't overlap: 0/0 must not pass as green.
+    proc = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "run_flbench.py"), "--category", "composition",
+         "--task", "reliability.action_journal", "--strict"],
+        capture_output=True, text=True, encoding="utf-8", timeout=300,
+    )
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "0/0 passed" in proc.stdout
+    assert flbench.strict_exit_code({"failed": 0, "total": 0}) == 1
+    assert flbench.strict_exit_code({"failed": 0, "total": 3}) == 0
+    assert flbench.strict_exit_code({"failed": 1, "total": 3}) == 1
+
+
+def test_module_entrypoint_prints_json_only() -> None:
+    env = {**os.environ, "PYTHONPATH": str(ROOT / "src")}
+    proc = subprocess.run(
+        [sys.executable, "-m", "fl_studio_mcp.flbench", "--json", "--task", "reliability.action_journal", "--strict"],
+        capture_output=True, text=True, encoding="utf-8", timeout=300, env=env,
+    )
+    assert proc.returncode == 0, proc.stderr
+    report = json.loads(proc.stdout)
+    assert report["total"] == 1 and report["passed"] == 1
+
+    bad = subprocess.run(
+        [sys.executable, "-m", "fl_studio_mcp.flbench", "--json", "--category", "nope"],
+        capture_output=True, text=True, encoding="utf-8", timeout=300, env=env,
+    )
+    assert bad.returncode == 2 and "Unknown categories" in bad.stderr and not bad.stdout.strip()
+
+
+def test_fl_run_benchmark_runs_isolated_from_the_server(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from anyio import run
+    from mcp.client import Client
+
+    from fl_studio_mcp import action_journal, bridge_client, mix_session
+    from fl_studio_mcp.server import build_app
+
+    monkeypatch.setenv("FLMCP_TOOLSETS", "all")
+    monkeypatch.delenv("FLMCP_DISABLE_TOOLS", raising=False)
+    monkeypatch.setenv("FLMCP_BRIDGE_DIR", str(tmp_path / "live_bridge"))
+    monkeypatch.setattr(bridge_client, "_singleton", None)
+
+    # Running FLBench inside the server process is exactly what must not happen.
+    def in_process(**_kw: object) -> dict:
+        raise AssertionError("FLBench ran inside the MCP server process")
+
+    monkeypatch.setattr(flbench, "run_flbench", in_process)
+    env_before = dict(os.environ)
+    bridge_before = bridge_client.get_client().bridge_dir
+    globals_before = (action_journal.get_client, mix_session.restore)
+
+    async def exercise() -> tuple:
+        async with Client(build_app()) as client:
+            res = await client.call_tool("fl_run_benchmark", {"task_ids": ["reliability.action_journal"]})
+            bad = await client.call_tool("fl_run_benchmark", {"categories": ["nope"]})
+            return res, bad
+
+    res, bad = run(exercise)
+    assert not res.is_error, res.content[0].text
+    assert res.structured_content["total"] == 1 and res.structured_content["passed"] == 1
+    assert bad.is_error and "Unknown categories" in bad.content[0].text
+    assert dict(os.environ) == env_before
+    assert bridge_client.get_client().bridge_dir == bridge_before
+    assert (action_journal.get_client, mix_session.restore) == globals_before

@@ -9,7 +9,7 @@ from mcp.client import Client
 
 from fl_studio_mcp.server import build_app
 from fl_studio_mcp.tools import _toolsets
-from fl_studio_mcp.tools._compact import COMPACT_ROUTER_NAMES
+from fl_studio_mcp.tools._compact import COMPACT_ROUTER_NAMES, ROUTER_DEFS
 
 
 def test_compact_preset_is_default_and_covers_all_tools(monkeypatch):
@@ -343,3 +343,71 @@ def test_compact_routers_dispatch_wave1_engines(monkeypatch, tmp_path):
                     assert missing["ok"] is False and "flmcp-studio[audio]" in missing["hint"]
 
     run(exercise)
+
+
+def test_router_names_toggle_and_unknown_action_names_the_owner(monkeypatch):
+    monkeypatch.setenv("FLMCP_TOOLSETS", "compact")
+    monkeypatch.delenv("FLMCP_DISABLE_TOOLS", raising=False)
+
+    async def exercise():
+        async with Client(build_app()) as client:
+            # A DnB helper lives on fl_audio: fl_compose names the right router and action.
+            for action in ("list_dnb_styles", "gen_list_dnb_styles"):
+                bad = await client.call_tool("fl_compose", {"action": action})
+                text = bad.content[0].text
+                assert bad.is_error and "Unknown fl_compose action" in text
+                assert "fl_audio(action='list_dnb_styles')" in text
+            ok = await client.call_tool("fl_audio", {"action": "list_dnb_styles"})
+            assert not ok.is_error
+
+            # Router names work in fl_enable_toolsets like in FLMCP_DISABLE_TOOLS.
+            off = (await client.call_tool("fl_enable_toolsets", {"disable": ["fl_mixer"]})).structured_content
+            assert off["removed"] == ["fl_mixer"]
+            names = [t.name for t in (await client.list_tools()).tools]
+            assert "fl_mixer" not in names and "fl_audio" in names
+            again = (await client.call_tool("fl_enable_toolsets", {"disable": ["fl_mixer"]})).structured_content
+            assert again["changed"] is False
+            on = (await client.call_tool("fl_enable_toolsets", {"enable": ["fl_mixer"]})).structured_content
+            assert on["added"] == ["fl_mixer"]
+            assert not (await client.call_tool("fl_mixer", {"action": "help"})).is_error
+            # The re-enabled router goes back to its usual place in the listing.
+            desc = (await client.call_tool("fl_list_toolsets")).structured_content
+            assert desc["groups"]["compact"]["enabled_tools"] == [d.name for d in ROUTER_DEFS]
+
+    run(exercise)
+
+
+def test_enabled_unsupported_tools_are_searchable(monkeypatch):
+    monkeypatch.setenv("FLMCP_TOOLSETS", "compact")
+    monkeypatch.delenv("FLMCP_DISABLE_TOOLS", raising=False)
+
+    async def exercise():
+        async with Client(build_app()) as client:
+            hidden = (await client.call_tool("fl_search_tools", {"query": "project_new"})).structured_content
+            assert all(row["name"] != "project_new" for row in hidden["tools"])
+
+            # Enabling one placeholder by name makes that tool searchable.
+            await client.call_tool("fl_enable_toolsets", {"enable": ["project_new"]})
+            one = (await client.call_tool("fl_search_tools", {"query": "project_new"})).structured_content
+            assert any(row["name"] == "project_new" and row["enabled"] for row in one["tools"])
+
+            # Enabling the whole `unsupported` preset makes all of them searchable.
+            await client.call_tool("fl_enable_toolsets", {"enable": ["unsupported"]})
+            found = (await client.call_tool("fl_search_tools", {"query": "playlist_place_pattern"})).structured_content
+            assert any(row["name"] == "playlist_place_pattern" for row in found["tools"])
+
+    run(exercise)
+
+
+def test_compact_schema_budget(monkeypatch):
+    monkeypatch.setenv("FLMCP_TOOLSETS", "compact")
+    monkeypatch.delenv("FLMCP_DISABLE_TOOLS", raising=False)
+
+    async def exercise():
+        async with Client(build_app()) as client:
+            tools = (await client.list_tools()).tools
+            return len(json.dumps([t.model_dump(mode="json", exclude_none=True) for t in tools]))
+
+    chars = run(exercise)
+    print(f"compact schema: {chars} chars")
+    assert chars < 30_000

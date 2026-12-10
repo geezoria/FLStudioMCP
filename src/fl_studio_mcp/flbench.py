@@ -2035,11 +2035,65 @@ def format_markdown_report(report: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def strict_exit_code(report: dict[str, Any]) -> int:
+    """`--strict` status: 1 when any task failed or the filters selected no task at all."""
+    return 1 if report["failed"] > 0 or report["total"] == 0 else 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    """`python -m fl_studio_mcp.flbench`: run FLBench in this process and print the report.
+
+    `fl_run_benchmark` runs this in a child process, so the sandboxing below (environment
+    overrides, patched module globals) never touches the live MCP server.
+    """
+    import argparse
+    import sys
+
+    parser = argparse.ArgumentParser(prog="python -m fl_studio_mcp.flbench", description="Run FLBench offline.")
+    parser.add_argument("--category", action="append", help="Run only this category (repeatable).")
+    parser.add_argument("--task", action="append", help="Run only this task id (repeatable).")
+    out = parser.add_mutually_exclusive_group()
+    out.add_argument("--json", action="store_true", help="Print the full JSON report.")
+    out.add_argument("--markdown", action="store_true", help="Print a Markdown scorecard.")
+    parser.add_argument("--strict", action="store_true", help="Exit 1 if any task fails or none ran.")
+    args = parser.parse_args(argv)
+
+    stdout = sys.stdout
+    reconfigure = getattr(stdout, "reconfigure", None)
+    if reconfigure is not None:  # Windows consoles default to cp1252, which lacks ✅/❌/≤
+        reconfigure(encoding="utf-8", errors="replace")
+    try:
+        # Whatever a task prints goes to stderr: stdout carries only the report.
+        with contextlib.redirect_stdout(sys.stderr):
+            report = run_flbench(categories=args.category, task_ids=args.task)
+    except ValueError as exc:
+        sys.stderr.write(f"error: {exc}\n")
+        return 2
+
+    if args.json:
+        stdout.write(json.dumps(report, default=str) + "\n")
+    elif args.markdown:
+        stdout.write(format_markdown_report(report))
+    else:
+        stdout.write(
+            f"FLBench {report['version']}: {report['passed']}/{report['total']} passed "
+            f"({report['pass_rate']:.1f}%) in {report['total_ms'] / 1000.0:.1f} s\n"
+        )
+    stdout.flush()
+    return strict_exit_code(report) if args.strict else 0
+
+
 __all__ = [
     "BENCHMARK_TASKS",
     "CATEGORIES",
     "BenchmarkFailure",
     "BenchmarkTask",
     "format_markdown_report",
+    "main",
     "run_flbench",
+    "strict_exit_code",
 ]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

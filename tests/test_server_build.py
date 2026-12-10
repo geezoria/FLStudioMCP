@@ -730,3 +730,111 @@ def test_session_console_tool_offline(monkeypatch, tmp_path):
             assert "Content-Security-Policy" in data["html"]
 
     run(exercise)
+
+
+_CONSOLE_STATE_HARNESS = r"""
+const fs = require("fs");
+const html = fs.readFileSync(process.argv[2], "utf8");
+const stateMatch = html.match(/<script type="application\/json" id="flmcp-initial-state">([\s\S]*?)<\/script>/);
+const script = html.slice(html.lastIndexOf("<script>") + 8, html.lastIndexOf("</script>"));
+const posted = [], elements = {}, listeners = [];
+function makeEl(tag) {
+  return {
+    tag, className: "", textContent: "", title: "", value: "35", disabled: false, hidden: false,
+    dataset: {}, style: {}, children: [], listeners: {},
+    classList: { add() {}, remove() {} }, setAttribute() {},
+    appendChild(c) { this.children.push(c); return c; },
+    replaceChildren() { this.children = []; },
+    addEventListener(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); },
+  };
+}
+global.document = {
+  body: makeEl("body"), documentElement: { scrollHeight: 400 },
+  getElementById(id) {
+    if (id === "flmcp-initial-state") return { textContent: stateMatch[1] };
+    return elements[id] || (elements[id] = makeEl("div"));
+  },
+  createElement: makeEl, createElementNS: (_ns, tag) => makeEl(tag),
+};
+const parentObj = {
+  postMessage(msg) {
+    posted.push(msg);
+    if (msg.id == null) return;
+    const reply = { jsonrpc: "2.0", id: msg.id, result: { structuredContent: { ok: true } } };
+    Promise.resolve().then(() => listeners.forEach(fn => fn({ source: parentObj, data: reply })));
+  },
+};
+global.window = { parent: parentObj, addEventListener(ev, fn) { if (ev === "message") listeners.push(fn); } };
+eval(script);
+const tick = () => new Promise(r => setImmediate(() => setImmediate(r)));
+const push = sc => listeners.forEach(fn => fn({ source: parentObj,
+  data: { jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: sc } } }));
+const rows = () => elements["versions"].children;
+const buttons = i => rows()[i].children.filter(c => c.tag === "button");
+const calls = () => posted.filter(m => m.method === "tools/call").map(m => m.params);
+(async () => {
+  await tick();
+  const out = {};
+  out.rootDiffDisabled = buttons(0)[0].disabled;
+  out.childDiffDisabled = buttons(1)[0].disabled;
+  buttons(0)[0].listeners.click[0]();  // a disabled root Diff sends nothing
+  await tick();
+  out.callsAfterRootDiff = calls().length;
+
+  // Arm Rollback, let a telemetry push rebuild the rows, then confirm on the NEW button.
+  buttons(1)[1].listeners.click[0]();
+  out.armedLabel = buttons(1)[1].textContent;
+  push({ resource_uri: "ui://flmcp/session-console", meters: { lufs_integrated: -9 } });
+  out.armedAfterPush = buttons(1)[1].textContent;
+  buttons(1)[1].listeners.click[0]();
+  await tick();
+  out.rollbackCalls = calls().map(c => c.arguments.action);
+
+  // Compact -> flat: the stale router actions must be dropped, not merged.
+  push({ resource_uri: "ui://flmcp/session-console",
+         tools: { refresh: "fl_session_console", diff: "project_version_diff",
+                  rollback: "project_version_rollback", morph: "plugin_patch_morph",
+                  checkpoint_rollback: "fl_rollback" }, tool_actions: {} });
+  elements["refresh"].listeners.click[0]();
+  await tick();
+  out.flatRefresh = calls().slice(-1)[0];
+  console.log(JSON.stringify(out));
+  process.exit(0);
+})();
+"""
+
+
+@pytest.mark.skipif(__import__("shutil").which("node") is None, reason="node not installed")
+def test_session_console_root_diff_armed_state_and_flat_switch(tmp_path):
+    import subprocess
+
+    from fl_studio_mcp import session_console
+    from fl_studio_mcp.tools.meta import console_tool_actions, console_tool_names
+
+    html = session_console.build_console_html({
+        "project": {"name": "Track", "path": "/tmp/Track.flp"},
+        "versions": [{"id": "v0001", "parent": None, "label": "Start"},
+                     {"id": "v0002", "parent": "v0001", "label": "Drop"}],
+        "tools": console_tool_names(True),
+        "tool_actions": console_tool_actions(True),
+    })
+    script = html.rsplit("<script>", 1)[1].split("</script>", 1)[0]
+    (tmp_path / "console.js").write_text(script, encoding="utf-8")
+    check = subprocess.run(["node", "--check", str(tmp_path / "console.js")], capture_output=True, text=True, timeout=60)
+    assert check.returncode == 0, check.stderr
+
+    page = tmp_path / "page.html"
+    page.write_text(html, encoding="utf-8")
+    harness = tmp_path / "harness.js"
+    harness.write_text(_CONSOLE_STATE_HARNESS, encoding="utf-8")
+    proc = subprocess.run(["node", str(harness), str(page)], capture_output=True, text=True,
+                          timeout=15, encoding="utf-8")
+    assert proc.returncode == 0, proc.stderr
+    out = json.loads(proc.stdout)
+
+    assert out["rootDiffDisabled"] is True and out["childDiffDisabled"] is False
+    assert out["callsAfterRootDiff"] == 0
+    assert out["armedLabel"] == "Confirm?" and out["armedAfterPush"] == "Confirm?"
+    # The confirm survived the re-render: rollback, then the quiet refresh that follows it.
+    assert out["rollbackCalls"] == ["version_rollback", "session_console"]
+    assert out["flatRefresh"] == {"name": "fl_session_console", "arguments": {"project_path": "/tmp/Track.flp"}}

@@ -640,7 +640,67 @@ def register(
         """
         from .. import flbench
 
-        report = flbench.run_flbench(categories=categories, task_ids=task_ids)
-        if include_markdown:
-            report = {**report, "markdown": flbench.format_markdown_report(report)}
-        return report
+        return _run_flbench_isolated(flbench, categories, task_ids, include_markdown)
+
+
+def _run_flbench_isolated(
+    flbench: Any,
+    categories: list[str] | None,
+    task_ids: list[str] | None,
+    include_markdown: bool,
+) -> dict[str, Any]:
+    """Run FLBench in a child process and return its JSON report.
+
+    FLBench sandboxes itself by overriding `FLMCP_*` variables and patching module globals
+    (`get_client`, `mix_session.restore`...). A child process keeps all of that out of the
+    live server, even while another tool call runs on a worker thread.
+    """
+    import json
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    # Fail fast on bad filters, before spawning anything.
+    if categories:
+        unknown = sorted(set(categories) - set(flbench.CATEGORIES))
+        if unknown:
+            raise ValueError(f"Unknown categories {unknown}; choose from {list(flbench.CATEGORIES)}")
+    if task_ids:
+        unknown = sorted(set(task_ids) - {t.id for t in flbench.BENCHMARK_TASKS})
+        if unknown:
+            raise ValueError(f"Unknown task ids {unknown}")
+
+    cmd = [sys.executable, "-m", "fl_studio_mcp.flbench", "--json"]
+    for cat in categories or ():
+        cmd += ["--category", cat]
+    for tid in task_ids or ():
+        cmd += ["--task", tid]
+    env = dict(os.environ)
+    src = str(Path(flbench.__file__).resolve().parents[1])  # make the same package importable
+    env["PYTHONPATH"] = os.pathsep.join(p for p in (src, env.get("PYTHONPATH", "")) if p)
+    env["PYTHONIOENCODING"] = "utf-8"
+    try:
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=300, env=env, stdin=subprocess.DEVNULL,
+        )
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "FLBench timed out after 300 s",
+                "hint": "Run fewer `categories` or `task_ids`."}
+    lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
+    report: dict[str, Any] | None = None
+    if lines:
+        try:
+            report = json.loads(lines[-1])
+        except ValueError:
+            report = None
+    if proc.returncode != 0 or not isinstance(report, dict):
+        err = [ln for ln in proc.stderr.splitlines() if ln.strip()]
+        message = err[-1].removeprefix("error: ") if err else f"exit status {proc.returncode}"
+        if proc.returncode == 2:
+            raise ValueError(message)
+        raise RuntimeError(f"FLBench child process failed: {message}")
+    if include_markdown:
+        report = {**report, "markdown": flbench.format_markdown_report(report)}
+    return report

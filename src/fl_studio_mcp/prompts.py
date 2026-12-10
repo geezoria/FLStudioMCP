@@ -12,7 +12,9 @@ _START = (
     "Start with fl_ping. In the default `compact` mode, call the matching domain router "
     "(e.g. fl_mixer, fl_piano_roll, fl_compose, fl_project) using the short action name from "
     "its `enum` (strip the domain prefix, e.g. `mixer_diagnose` -> `fl_mixer(action='diagnose')`), "
-    "or use fl_search_tools / fl_enable_toolsets to inspect or load flat typed tools. "
+    "Audio-side `gen_*` and `song_*` tools (DnB flips, melody transcription) route through "
+    "fl_audio, not fl_compose: fl_search_tools reports each tool's `router` and `router_action`. "
+    "Use fl_search_tools / fl_enable_toolsets to inspect or load flat typed tools. "
     "If a required tool is unavailable, use fl_list_toolsets to inspect active groups. "
     "Follow the workflow using the available tools and report any step you could not verify.\n\n"
 )
@@ -78,7 +80,7 @@ def register(mcp: MCPServer) -> None:
 
             1. Check piano_roll_status and transport_status. Use voice_list_devices
                to confirm the microphone and agree on duration and a start cue.
-            2. Once I'm ready, call voice_record_and_transcribe in monophonic mode.
+            2. Once I'm ready, call voice_record_and_transcribe with polyphonic=false.
                Review note count, timing and confidence. If the capture is unusable,
                report the issue and ask for another take before editing.
             3. Open the intended piano roll (ui_open_piano_roll_for_channel) and
@@ -102,8 +104,8 @@ def register(mcp: MCPServer) -> None:
                Use 174 BPM unless I specify another target.
             2. Open a fresh piano roll (ui_open_piano_roll_for_channel on an unused
                pattern). Call piano_roll_read before editing. Call song_to_dnb_flip
-               with the source as audio_path, the target BPM, style, dnb_bars=4 and
-               clear_first=false. Pass drum_channel, bass_channel and melody_channel to separate the layers when desired.
+               with audio_path=<source>, target_bpm, dnb_style=<chosen style>, dnb_bars=4
+               and clear_first=false. Pass drum_channel, bass_channel and melody_channel to separate the layers when desired.
             3. Use piano_roll_read to verify note count and timing. Read
                transport_status because the flip tool only uses BPM for timing
                conversion. If I want the whole project at that tempo, call

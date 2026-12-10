@@ -92,6 +92,9 @@ def register(tools: ToolRegistrar) -> None:
         try:
             proc = subprocess.Popen(
                 [_sys.executable, "-m", "fl_studio_mcp.gui_voice"],
+                # The child must never write into the MCP stdio pipe.
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
                 creationflags=subprocess.CREATE_NEW_PROCESS_GROUP
                 if _sys.platform == "win32" else 0,
             )

@@ -14,7 +14,13 @@ from . import (
     arrangement, audio, automation, channels, generators, meta, mixer, patterns,
     piano_roll, playlist, plugins, project, transport, ui, voice,
 )
-from ._compact import COMPACT_ROUTER_NAMES, build_router_lookup, compact_params, register_compact_routers
+from ._compact import (
+    COMPACT_ROUTER_NAMES,
+    ROUTER_DEFS,
+    build_router_lookup,
+    compact_params,
+    register_compact_routers,
+)
 from ._meta import ToolRegistrar, ToolSpec
 
 log = logging.getLogger(__name__)
@@ -84,6 +90,9 @@ MIX_TOOLS = {
     "plugin_search", "plugin_search_presets", "plugin_find_param", "plugin_params",
     "plugin_get_param", "plugin_set_param", "plugin_set_param_value",
 }
+
+
+_ROUTER_ORDER = [r.name for r in ROUTER_DEFS]
 
 
 def _env_names(key: str) -> set[str]:
@@ -181,19 +190,21 @@ def register(mcp: MCPServer, *, journal: ActionJournal | None = None) -> None:
             raise ValueError(f"Unknown tool group {group!r}. Choose from {', '.join(sorted(groups))}")
         q_norm = query.strip().casefold()
         words = q_norm.split()
+        # Unsupported placeholders become searchable once the session enabled them.
+        include_unsupported = include_unsupported or "unsupported" in requested
         router_map = (
             build_router_lookup(
                 catalog,
                 disabled=disabled,
                 unsupported=UNSUPPORTED,
-                include_unsupported=include_unsupported or ("unsupported" in requested),
+                include_unsupported=include_unsupported,
             )
             if compact_routers
             else {}
         )
         ranked: list[tuple[int, str, dict[str, Any]]] = []
         for spec in catalog.values():
-            if not include_unsupported and spec.name in UNSUPPORTED:
+            if not include_unsupported and spec.name in UNSUPPORTED and spec.name not in enabled_set:
                 continue
             if group is not None and spec.group != group:
                 continue
@@ -238,9 +249,10 @@ def register(mcp: MCPServer, *, journal: ActionJournal | None = None) -> None:
             "tools": matches[:limit],
         }
 
-    def _expand_targets(names: list[str]) -> tuple[set[str], bool]:
-        """Resolve group names, presets, or explicit tool names into target tool names + compact flag."""
+    def _expand_targets(names: list[str]) -> tuple[set[str], bool, set[str]]:
+        """Resolve groups, presets, router names or tool names into (tools, compact flag, routers)."""
         target_tools: set[str] = set()
+        target_routers: set[str] = set()
         want_compact = False
         valid_groups = set(groups)
         for raw in names:
@@ -249,6 +261,10 @@ def register(mcp: MCPServer, *, journal: ActionJournal | None = None) -> None:
                 continue
             if token == "compact":
                 want_compact = True
+                continue
+            if token in COMPACT_ROUTER_NAMES:
+                if token not in disabled:
+                    target_routers.add(token)
                 continue
             if token in PRESETS:
                 for spec in catalog.values():
@@ -270,9 +286,10 @@ def register(mcp: MCPServer, *, journal: ActionJournal | None = None) -> None:
                 continue
             raise ValueError(
                 f"Unknown tool, group, or preset {raw!r}. "
-                f"Valid groups: {', '.join(sorted(valid_groups))}; presets: {', '.join(sorted(PRESETS))}."
+                f"Valid groups: {', '.join(sorted(valid_groups))}; presets: {', '.join(sorted(PRESETS))}; "
+                f"routers: {', '.join(_ROUTER_ORDER)}."
             )
-        return target_tools, want_compact
+        return target_tools, want_compact, target_routers
 
     def manage_toolsets(
         enable: list[str] | None = None,
@@ -283,8 +300,8 @@ def register(mcp: MCPServer, *, journal: ActionJournal | None = None) -> None:
             raise ValueError("Specify at least one entry in `enable` or `disable`")
 
         # Validate both lists before mutating requested / registered tool state.
-        to_add, add_compact = _expand_targets(enable) if enable else (set(), False)
-        to_remove, drop_compact = _expand_targets(disable) if disable else (set(), False)
+        to_add, add_compact, add_routers = _expand_targets(enable) if enable else (set(), False, set())
+        to_remove, drop_compact, drop_routers = _expand_targets(disable) if disable else (set(), False, set())
 
         added: list[str] = []
         removed: list[str] = []
@@ -306,12 +323,15 @@ def register(mcp: MCPServer, *, journal: ActionJournal | None = None) -> None:
                 enabled_set.add(name)
                 groups[spec.group]["enabled_tools"].append(name)
                 added.append(name)
-            if add_compact and not compact_routers:
+            wanted = set(COMPACT_ROUTER_NAMES) if add_compact else set(add_routers)
+            wanted -= set(compact_routers)
+            if wanted:
                 routers = register_compact_routers(
                     mcp, catalog, disabled=disabled, unsupported=UNSUPPORTED,
-                    include_unsupported="unsupported" in requested, journal=journal,
+                    include_unsupported="unsupported" in requested, journal=journal, only=wanted,
                 )
                 compact_routers.extend(routers)
+                compact_routers.sort(key=_ROUTER_ORDER.index)
                 added.extend(routers)
 
         if disable:
@@ -325,11 +345,11 @@ def register(mcp: MCPServer, *, journal: ActionJournal | None = None) -> None:
                 if name in groups[spec.group]["enabled_tools"]:
                     groups[spec.group]["enabled_tools"].remove(name)
                 removed.append(name)
-            if drop_compact and compact_routers:
-                for rname in list(compact_routers):
-                    mcp.remove_tool(rname)
-                    removed.append(rname)
-                compact_routers.clear()
+            dropping = set(compact_routers) if drop_compact else drop_routers & set(compact_routers)
+            for rname in [r for r in compact_routers if r in dropping]:
+                mcp.remove_tool(rname)
+                compact_routers.remove(rname)
+                removed.append(rname)
             requested.difference_update(t for t in disable_tokens if t in groups or t in PRESETS)
 
         return {
