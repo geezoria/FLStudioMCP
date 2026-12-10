@@ -1537,7 +1537,7 @@ def t_v1_flp_tx(tmp: Path) -> dict[str, Any]:
     _check(Path(res["archive_path"]).read_bytes() == proj.read_bytes(), "archive differs from the committed file")
     parsed = flp_parser.inspect_flp(proj)
     _check(parsed["tempo"] == 140.0 and len(parsed["channels"]) == 2, "commit did not apply")
-    _check(tmp in store_dir(proj).parents, "version store escaped the project folder")
+    _check(tmp.resolve() in store_dir(proj).resolve().parents, "version store escaped the project folder")
 
     listed = mgr.list_versions(proj)
     _check([v["id"] for v in listed["versions"]] == ["v0001", "v0002"] and listed["head"] == "v0002",
@@ -1929,7 +1929,7 @@ def _run_one(task: BenchmarkTask) -> dict[str, Any]:
     error: str | None = None
     passed = False
     with tempfile.TemporaryDirectory(prefix="flbench_", ignore_cleanup_errors=True) as raw_tmp:
-        tmp = Path(raw_tmp)
+        tmp = Path(raw_tmp).resolve()
         isolation = {k: None for k in _ISOLATED_ENV}
         isolation.update({
             "FLMCP_BRIDGE_DIR": str(tmp / "_bridge"),
