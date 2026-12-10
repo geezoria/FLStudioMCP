@@ -2429,3 +2429,115 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
             "clashes_before": masking_before.get("clashes"),
             "clashes_after": masking_after.get("clashes") if masking_after else None,
         }
+
+    @tools.read("Fit 7-Band EQ2 & Limiter Plan")
+    def mixer_fit_eq2_master(
+        audio_path: Annotated[
+            str,
+            Field(description="Path to the current master bounce (WAV/FLAC), e.g. from `project_render`. Re-render and call again after applying each plan."),
+        ],
+        target: Annotated[
+            str | dict[str, Any],
+            Field(description="Tonal target: a genre profile name ('modern_trap', 'dnb', 'streaming_pop', 'house_club', 'lofi_chill', 'hiphop_boom_bap', 'rock_master'), a reference WAV path, or a dict with `bands_relative_db`."),
+        ],
+        max_step_db: Annotated[
+            float,
+            Field(description="Largest gain or ceiling change per iteration in dB (default 2.5); keeps each closed-loop step gentle."),
+        ] = 2.5,
+        ceiling_dbtp: Annotated[
+            float,
+            Field(description="Target true-peak ceiling for the limiter in dBTP (-6.0..0.0, default -1.0)."),
+        ] = -1.0,
+        owned_eq_tag: Annotated[
+            str,
+            Field(description="Name of the Fruity Parametric EQ 2 instance fLMCP owns on the master (default 'fLMCP EQ2'); the plan only targets this instance."),
+        ] = "fLMCP EQ2",
+        owned_limiter_tag: Annotated[
+            str,
+            Field(description="Name of the Fruity Limiter instance fLMCP owns after the EQ (default 'fLMCP Limiter')."),
+        ] = "fLMCP Limiter",
+    ) -> dict[str, Any]:
+        """Plan one closed-loop mastering step: 7-band Fruity Parametric EQ 2 gain edits plus a Fruity Limiter ceiling that move a bounce toward a genre or reference curve.
+
+        Read-only planner (offline, no FL edits). Apply `eq.edits` to the EQ 2 named
+        `owned_eq_tag` and `limiter.ceiling_db` to the limiter named `owned_limiter_tag`
+        (with `plugin_set_param_value`), re-render, and repeat until `converged`.
+        Gains are dB, frequencies Hz, loudness LUFS.
+        """
+        from .. import ears_pro
+
+        return ears_pro.plan_eq2_limiter_iteration(
+            audio_path,
+            target,
+            max_step_db=max_step_db,
+            ceiling_dbtp=ceiling_dbtp,
+            owned_eq_tag=owned_eq_tag,
+            owned_limiter_tag=owned_limiter_tag,
+        )
+
+    @tools.read("Analyze Arrangement Sections & Spectrogram")
+    def mixer_analyze_sections(
+        audio_path: Annotated[
+            str,
+            Field(description="Path to the mix bounce to analyze (WAV/FLAC). The file must start at bar 1 when sections are cut by `bpm`."),
+        ],
+        bpm: Annotated[
+            float | None,
+            Field(description="Song tempo in BPM (20..400) used to cut sections every `bars_per_section` bars. Required unless `markers` are given."),
+        ] = None,
+        bars_per_section: Annotated[
+            float,
+            Field(description="Section length in bars when cutting by `bpm` (integer >= 1, default 8; fractional values are truncated)."),
+        ] = 8.0,
+        markers: Annotated[
+            list[Any] | None,
+            Field(description="Optional section start times: seconds (numbers) or dicts with `start_sec`/`time` and `name` (e.g. [{'start_sec': 0, 'name': 'intro'}]). Overrides `bpm` cutting."),
+        ] = None,
+        reference_path: Annotated[
+            str | None,
+            Field(description="Optional reference track path; it is cut the same way and compared section by section (mix minus reference)."),
+        ] = None,
+        spectrogram_png: Annotated[
+            str | None,
+            Field(description="Optional output `.png` path for a log-frequency spectrogram of the mix with section lines (1024x384)."),
+        ] = None,
+        comparison_png: Annotated[
+            str | None,
+            Field(description="Optional output `.png` path for a section energy/loudness chart (mix orange, reference cyan, 1024x400)."),
+        ] = None,
+        include_base64: Annotated[
+            bool,
+            Field(description="If True, embed the rendered PNGs as base64 strings in the result (renders them in memory even without paths). Default False keeps responses small."),
+        ] = False,
+    ) -> dict[str, Any]:
+        """Analyze per-section loudness (LUFS), dynamics, stereo width and brightness of a bounce, with section contrast flags and optional PNG renders.
+
+        Read-only and offline (writes only the optional PNG paths). Use to check that drops hit
+        harder than verses and to compare an arrangement's energy curve against a reference.
+        Times are seconds; `sections` carry `start_sec`/`end_sec`.
+        """
+        from .. import ears_pro
+
+        result = ears_pro.analyze_sections(
+            audio_path,
+            markers=markers,
+            bpm=bpm,
+            bars_per_section=max(1, int(bars_per_section)),
+            reference_path=reference_path,
+        )
+        renders: dict[str, Any] = {}
+        if spectrogram_png or include_base64:
+            starts = [float(s["start_sec"]) for s in result.get("sections") or [] if s.get("start_sec")]
+            renders["spectrogram"] = ears_pro.render_spectrogram_png(
+                audio_path, spectrogram_png, markers=starts, return_base64=include_base64,
+            )
+        if comparison_png or include_base64:
+            renders["comparison"] = ears_pro.render_section_comparison_png(
+                result, comparison_png, return_base64=include_base64,
+            )
+        for render in renders.values():
+            if not include_base64:
+                render.pop("base64", None)
+        if renders:
+            result["renders"] = renders
+        return result

@@ -566,3 +566,74 @@ def register(tools: ToolRegistrar) -> None:
             return {**plan, "ok": all(r["ok"] for r in applied), "dry_run": False, "action": "morph", "applied_count": len(applied), "applied": applied}
 
         raise ValueError(f"Unknown action {action!r}")
+
+    @tools.write("Index Patch Mine Library", destructive=False)
+    def plugin_patch_mine_index(
+        roots: Annotated[
+            Optional[list[str]],
+            Field(description="Optional folders to scan recursively for `.fst` presets and `.flp` projects (absolute paths). When given, ONLY these roots are scanned and the include_* flags are ignored; None scans FL's default user/factory locations."),
+        ] = None,
+        include_factory: Annotated[
+            bool,
+            Field(description="If True (default) and `roots` is None, scan FL Studio's factory plugin and mixer preset folders."),
+        ] = True,
+        include_user: Annotated[
+            bool,
+            Field(description="If True (default) and `roots` is None, scan the user data folder (Documents/Image-Line/FL Studio) for saved plugin and mixer presets."),
+        ] = True,
+        include_flps: Annotated[
+            bool,
+            Field(description="If True (default) and `roots` is None, also harvest channel and mixer-chain plugin states from the user's Projects folder plus FL's templates and demo projects."),
+        ] = True,
+        max_files: Annotated[
+            int,
+            Field(description="Maximum number of files examined in this pass (>= 1, default 2000); unchanged files (same path, mtime, size) are skipped and deleted files pruned."),
+        ] = 2000,
+    ) -> dict[str, Any]:
+        """Scan `.fst` presets and `.flp` projects offline and (re)build the local Patch Mine index of plugin states, tagged by plugin, kind and sound role.
+
+        Runs without FL Studio. Only writes the Patch Mine index database (never touches
+        presets or projects). Run once, then use `plugin_patch_mine_search` to find
+        harvested patches by keyword, plugin name or role (bass, lead, pad...).
+        """
+        from .. import patch_mine
+
+        return patch_mine.index_patches(
+            roots,
+            include_factory=include_factory,
+            include_user=include_user,
+            include_flps=include_flps,
+            max_files=max(1, int(max_files)),
+        )
+
+    @tools.read("Search Patch Mine Library")
+    def plugin_patch_mine_search(
+        query: Annotated[
+            str,
+            Field(description="Case-insensitive keywords; every word must appear in the patch name, plugin name(s), role tags or file path (e.g. 'reese', 'supersaw'; empty lists all)."),
+        ] = "",
+        kind: Annotated[
+            Optional[str],
+            Field(description="Optional filter: 'channel' or 'mixer' patch kind, or a source kind 'fst_generator', 'flp_channel', 'fst_mixer', 'flp_mixer'. None matches all."),
+        ] = None,
+        plugin: Annotated[
+            Optional[str],
+            Field(description="Optional case-insensitive plugin name filter (e.g. 'Serum', 'Sytrus', 'Fruity Reeverb 2')."),
+        ] = None,
+        role: Annotated[
+            Optional[str],
+            Field(description="Optional single role tag filter such as 'bass', 'lead', 'pad', 'pluck', 'keys' or 'fx' (lower-case)."),
+        ] = None,
+        limit: Annotated[
+            int,
+            Field(description="Maximum number of matches to return (clamped to 1..200, default 20)."),
+        ] = 20,
+    ) -> dict[str, Any]:
+        """Search the offline Patch Mine index built by `plugin_patch_mine_index` for harvested plugin states (presets and project-embedded patches).
+
+        Read-only and works without FL Studio. Returns `{ok, count, results}` with metadata (not raw states); an empty
+        index returns `count=0` with a hint to run `plugin_patch_mine_index` first.
+        """
+        from .. import patch_mine
+
+        return patch_mine.search_patches(query, kind=kind, plugin=plugin, role=role, limit=max(1, int(limit)))

@@ -813,3 +813,149 @@ def register(tools: ToolRegistrar) -> None:
             overwrite=overwrite,
             dry_run=dry_run,
         )
+
+    @tools.write("Synthesize Audio One-Shot", destructive=False)
+    def audio_synthesize_oneshot(
+        kind: Annotated[
+            Literal["808", "kick", "snare", "hihat", "open_hat", "riser", "impact"],
+            Field(description="One-shot type to render: '808' (tuned sub bass with glide), 'kick', 'snare', 'hihat' (closed), 'open_hat', 'riser' (tempo-synced build) or 'impact' (boom/downlifter hit)."),
+        ],
+        output_path: Annotated[
+            str,
+            Field(description="Destination `.wav` file path (absolute recommended). Parent folders are created; existing files are kept unless `overwrite=True`."),
+        ],
+        root_note: Annotated[
+            str | None,
+            Field(description="Pitch as a note name ('C2', 'F#1') or MIDI number string. Used by '808' (default C2), 'impact' (default C1) and 'kick' (converted to the body pitch in Hz; default 52 Hz). Ignored by other kinds."),
+        ] = None,
+        duration_sec: Annotated[
+            float | None,
+            Field(description="Length in seconds. None keeps the kind's default (808 1.2 s, kick 0.35 s, snare 0.25 s, hats auto, impact 2.5 s). Ignored by 'riser' (use `duration_bars`)."),
+        ] = None,
+        punch: Annotated[
+            float | None,
+            Field(description="Transient punch 0..1 for '808' (default 0.7) and 'kick' (default 0.8); for 'snare' it sets the snap amount (default 0.75). Ignored by other kinds."),
+        ] = None,
+        grit: Annotated[
+            float,
+            Field(description="Saturation/distortion amount 0..1 for '808' only (default 0.35)."),
+        ] = 0.35,
+        glide_semitones: Annotated[
+            float,
+            Field(description="Smooth pitch glide after the note lands, in semitones from `root_note` (positive = up, negative = down, 0 = none; default 0). '808' only."),
+        ] = 0.0,
+        decay_ms: Annotated[
+            float,
+            Field(description="Time in milliseconds for the 808 body to fall 40 dB (default 800 ms). '808' only."),
+        ] = 800.0,
+        bpm: Annotated[
+            float,
+            Field(description="Tempo in BPM used by 'riser' to size `duration_bars` (default 128)."),
+        ] = 128.0,
+        duration_bars: Annotated[
+            float,
+            Field(description="Riser length in 4/4 bars at `bpm` (default 4.0). 'riser' only."),
+        ] = 4.0,
+        style: Annotated[
+            str | None,
+            Field(description="Flavor preset: 'kick'/'snare' accept trap, house, dnb, boom_bap (default trap); 'riser' accepts noise_sweep, pitch_up, sub_swell (default noise_sweep). Ignored by other kinds."),
+        ] = None,
+        brightness: Annotated[
+            float,
+            Field(description="High-frequency brightness 0..1 for 'hihat' and 'open_hat' (default 0.7)."),
+        ] = 0.7,
+        sample_rate: Annotated[
+            int,
+            Field(description="Output sample rate in Hz (e.g. 44100 default, 48000)."),
+        ] = 44100,
+        overwrite: Annotated[
+            bool,
+            Field(description="If True, replace an existing file at `output_path`; False (default) refuses to overwrite."),
+        ] = False,
+    ) -> dict[str, Any]:
+        """Render a royalty-free drum or bass one-shot (808, kick, snare, hats, riser, impact) to a stereo WAV with offline DSP synthesis.
+
+        Runs without FL Studio; writes only `output_path` (peak-normalized to -1 dBFS). Only the
+        parameters that apply to the chosen `kind` are used; the rest are ignored. Drag the result
+        into FL's Channel Rack; use `audio_search_samples` to search existing sample libraries
+        instead.
+        """
+        from .. import audio_synth
+
+        key = kind.strip().lower()
+        params: dict[str, Any] = {"sample_rate": sample_rate, "overwrite": overwrite}
+        if key != "riser" and duration_sec is not None:
+            params["duration_sec"] = duration_sec
+        if key == "808":
+            params.update(grit=grit, glide_semitones=glide_semitones, decay_ms=decay_ms)
+            if root_note is not None:
+                params["root_note"] = root_note
+            if punch is not None:
+                params["punch"] = punch
+        elif key == "kick":
+            if root_note is not None:
+                params["pitch_hz"] = audio_synth.note_to_hz(root_note)
+            if punch is not None:
+                params["punch"] = punch
+            if style is not None:
+                params["style"] = style
+        elif key == "snare":
+            if punch is not None:
+                params["snap"] = punch
+            if style is not None:
+                params["style"] = style
+        elif key in ("hihat", "open_hat"):
+            params["brightness"] = brightness
+        elif key == "riser":
+            params.update(duration_bars=duration_bars, bpm=bpm)
+            if style is not None:
+                params["style"] = style
+        elif key == "impact":
+            if root_note is not None:
+                params["root_note"] = root_note
+        return audio_synth.synthesize_one_shot(key, output_path, **params)
+
+    @tools.read("Transcribe Drum Stem")
+    def audio_transcribe_drums(
+        audio_path: Annotated[
+            str,
+            Field(description="Path to a drum stem audio file (WAV/FLAC/OGG; ideally an isolated drum stem from `audio_separate_stems`). The clip is assumed to start on a downbeat."),
+        ],
+        bpm: Annotated[
+            float | None,
+            Field(description="Tempo in BPM (40..300). None estimates it from the onset envelope (70..185 BPM range)."),
+        ] = None,
+        bars: Annotated[
+            int | None,
+            Field(description="Number of bars to transcribe from the start. None uses the full clip length in bars."),
+        ] = None,
+        quantize_grid: Annotated[
+            Literal[16, 32],
+            Field(description="Quantize grid in slots per bar: 16 (sixteenth notes, default) or 32."),
+        ] = 16,
+        sensitivity: Annotated[
+            float,
+            Field(description="Detection sensitivity 0..1 (default 0.5); higher values lower the onset thresholds and catch quieter hits."),
+        ] = 0.5,
+        beats_per_bar: Annotated[
+            float,
+            Field(description="Beats (quarter notes) per bar for the time signature (default 4.0)."),
+        ] = 4.0,
+    ) -> dict[str, Any]:
+        """Transcribe a drum stem into kick (MIDI 36), snare (38), closed hat (42) and open hat (46) hits with grid-quantized step patterns.
+
+        Offline and read-only (needs numpy; no FL Studio). Returns `notes` with 0-based
+        `time_bars`/`duration_bars`, `micro_offset_ms` and velocity 0.25..1.0, plus 16-step
+        `step_grids` per class, `hit_counts`, `density_per_bar` and `estimated_groove_swing`
+        (50 = straight). Feed the notes to `piano_roll_add_notes` or `channel_set_step_sequence`.
+        """
+        from .. import drum_transcribe
+
+        return drum_transcribe.transcribe_drum_stem(
+            audio_path,
+            bpm=bpm,
+            bars=bars,
+            quantize_grid=int(quantize_grid),
+            sensitivity=sensitivity,
+            beats_per_bar=beats_per_bar,
+        )

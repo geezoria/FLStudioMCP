@@ -226,3 +226,96 @@ def test_compact_diagnose_keeps_findings_available_via_fl_mixer(monkeypatch):
                     assert f["router_action"]
 
     run(exercise)
+
+
+def test_compact_routers_dispatch_wave1_engines(monkeypatch, tmp_path):
+    """Wave 1 engines stay behind the 14 compact tools and dispatch by short alias."""
+    import importlib.util
+
+    from fl_studio_mcp import flp_builder
+    from fl_studio_mcp.tools import meta as meta_tools
+
+    monkeypatch.setenv("FLMCP_TOOLSETS", "compact")
+    monkeypatch.delenv("FLMCP_DISABLE_TOOLS", raising=False)
+    monkeypatch.setenv("FLMCP_PATCH_MINE_DB", str(tmp_path / "patch_mine.sqlite3"))
+
+    class Offline:
+        def is_connected(self):
+            return False
+
+        def call(self, *a, **k):
+            raise ConnectionError("offline")
+
+    monkeypatch.setattr(meta_tools, "get_client", lambda: Offline())
+
+    flp = tmp_path / "Base.flp"
+    flp_builder.build_flp(
+        flp, tempo=120.0, title="Base",
+        channels=[{"name": "Kick", "kind": "sampler", "mixer_track": 1}],
+        patterns=[{"index": 1, "name": "Drums",
+                   "notes": [{"channel": 0, "midi": 60, "start_bar": 0.0, "length_bars": 0.25}]}],
+        dry_run=False,
+    )
+    has_dsp = all(importlib.util.find_spec(m) is not None for m in ("numpy", "scipy", "soundfile"))
+
+    async def exercise():
+        async with Client(build_app()) as client:
+            tools = (await client.list_tools()).tools
+            assert len(tools) == 14
+            enums = {t.name: t.input_schema["properties"]["action"]["enum"]
+                     for t in tools if t.name in COMPACT_ROUTER_NAMES}
+            for router, action in [
+                ("fl_plugins", "patch_mine_index"), ("fl_plugins", "patch_mine_search"),
+                ("fl_audio", "synthesize_oneshot"), ("fl_audio", "transcribe_drums"),
+                ("fl_mixer", "fit_eq2_master"), ("fl_mixer", "analyze_sections"),
+                ("fl_project", "tx_begin"), ("fl_project", "tx_queue"), ("fl_project", "tx_preview"),
+                ("fl_project", "tx_commit"), ("fl_project", "versions"), ("fl_project", "version_diff"),
+                ("fl_project", "version_rollback"), ("fl_project", "memory_get"),
+                ("fl_project", "memory_update"), ("fl_project", "flp_add_automation"),
+                ("fl_project", "session_console"), ("fl_project", "run_benchmark"),
+                ("fl_piano_roll", "export_fsc"), ("fl_piano_roll", "import_fsc"),
+            ]:
+                assert action in enums[router], f"{router} missing {action}"
+
+            async def call(router, action, args):
+                res = await client.call_tool(router, {"action": action, "args": args})
+                assert not res.is_error, res.content[0].text
+                return res.structured_content
+
+            found = await call("fl_plugins", "patch_mine_search", {"query": "kick", "limit": 5})
+            assert isinstance(found.get("results"), list)
+
+            mem = await call("fl_project", "memory_get", {"flp_path": str(flp)})
+            assert mem["ok"] is True and mem["exists"] is False and isinstance(mem["memory"], dict)
+
+            tx = await call("fl_project", "tx_begin", {"project_path": str(flp), "label": "test"})
+            assert tx["ok"] is True and tx["tx_id"]
+
+            console = await call("fl_project", "session_console", {"project_path": str(flp)})
+            assert console["ok"] is True and console["bridge"]["connected"] is False
+            assert console["tools"]["rollback"] == "fl_project"
+
+            fsc = tmp_path / "riff.fsc"
+            exported = await call("fl_piano_roll", "export_fsc", {
+                "output_path": str(fsc),
+                "notes": [{"midi": 60, "time": 0.0, "duration": 1.0, "velocity": 0.8},
+                          {"midi": 64, "time": 1.0, "duration": 0.5, "velocity": 0.6}],
+            })
+            assert exported["ok"] is True and fsc.is_file()
+            imported = await call("fl_piano_roll", "import_fsc", {"path": str(fsc)})
+            assert imported["ok"] is True
+            assert [n["midi"] for n in imported["notes"]] == [60, 64]
+
+            if has_dsp:
+                kick = tmp_path / "kick.wav"
+                synth = await call("fl_audio", "synthesize_oneshot", {"kind": "kick", "output_path": str(kick)})
+                assert synth["ok"] is True and kick.is_file()
+                fit = await call("fl_mixer", "fit_eq2_master", {"audio_path": str(kick), "target": "modern_trap"})
+                assert len(fit["eq"]["bands"]) == 7 and "ceiling_dbtp" in fit["limiter"]
+            else:
+                missing = await client.call_tool("fl_mixer", {
+                    "action": "fit_eq2_master", "args": {"audio_path": str(tmp_path / "nope.wav"), "target": "modern_trap"},
+                })
+                assert missing.is_error
+
+    run(exercise)

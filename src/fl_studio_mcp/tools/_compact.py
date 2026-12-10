@@ -1,6 +1,6 @@
 """Compact domain router tools (default `FLMCP_TOOLSETS=compact`).
 
-Collapses the full 226-tool catalog into 10 domain router tools plus the 4 core
+Collapses the full 246-tool catalog into 10 domain router tools plus the 4 core
 discovery tools (14 tools total, ~7.3k tokens instead of ~76k — 90% smaller), while preserving
 strict Pydantic argument validation, JSON Schema `enum` discovery, accurate MCP
 annotations, `ToolError` reporting, and session action journaling.
@@ -132,7 +132,8 @@ ROUTER_DEFS: tuple[RouterDef, ...] = (
             "stereo separation, 3-band EQ in Hz/dB, routing/sends, FX slots and `.fst` loading, "
             "peak meters, Mix Doctor diagnosis/auto-fix, live loopback listen, closed-loop reference "
             "matching (`auto_match_reference`) and auto-unmasking (`auto_unmask`), gain staging, "
-            "bulk/organize, FX intents/chains, sidechain/sends, and rollback checkpoints."
+            "bulk/organize, FX intents/chains, sidechain/sends, EQ 2 master fits (`fit_eq2_master`), "
+            "section analysis, and rollback checkpoints."
         ),
         when_to_use=(
             "Use for every Mixer-track edit, mixing workflow, live mix loudness/masking check, and "
@@ -163,7 +164,7 @@ ROUTER_DEFS: tuple[RouterDef, ...] = (
             "Search installed plugins and `.fst` presets, map any synth/FX into canonical controls "
             "(`map_controls`), shape sound by musical intent (`shape_sound`), snapshot/mutate/morph "
             "patches (`patch_morph`), read or set parameters in normalized or real units, navigate "
-            "presets, inspect FPC pads, and show plugin editors."
+            "presets, mine saved patches (`patch_mine_search`), inspect FPC pads, and show plugin editors."
         ),
         when_to_use=(
             "Use to query or tweak loaded generator/effect plugins and search `.fst` presets. "
@@ -191,7 +192,7 @@ ROUTER_DEFS: tuple[RouterDef, ...] = (
         purpose=(
             "Read, add, filter-edit, delete, clear, quantize, transpose, humanize, and duplicate "
             "Piano Roll notes (including native FL slide/portamento/color/per-note props), set "
-            "timeline selections, and import/export Standard MIDI (`.mid`) files."
+            "timeline selections, and import/export Standard MIDI (`.mid`) and `.fsc` score files."
         ),
         when_to_use=(
             "Use for direct note-level Piano Roll inspection, editing, and `.mid` file I/O. "
@@ -273,7 +274,8 @@ ROUTER_DEFS: tuple[RouterDef, ...] = (
             "Capture live loopback audio (Windows WASAPI / macOS 14.2+ CoreAudio Process Tap), "
             "compute BS.1770 loudness and reference diffs, separate 4 stems (`separate_stems`) or "
             "compile remix FLPs (`remix_to_flp`), analyze/slice files, index/search local samples "
-            "by key/BPM/similarity (`index_samples`, `search_samples`), run DnB flips, and transcribe voice."
+            "by key/BPM/similarity (`index_samples`, `search_samples`), synthesize one-shots, transcribe "
+            "drum stems, run DnB flips, and transcribe voice."
         ),
         when_to_use=(
             "Use for standalone audio files, 4-stem separation, offline remix FLPs, loudness/reference "
@@ -301,8 +303,9 @@ ROUTER_DEFS: tuple[RouterDef, ...] = (
         purpose=(
             "Inspect project snapshots and metadata, save/undo/redo, CLI render, inspect/audit/diff/"
             "arrange or compile full `.flp` songs offline (`flp_build`), record live automation, "
-            "control FL UI windows/pickers, run batched/raw bridge calls, introspect FL's API, and "
-            "review/roll back session history."
+            "control FL UI windows/pickers, run batched/raw bridge calls, introspect FL's API, "
+            "review/roll back session history, FLP transactions/versions (`tx_*`), project memory, "
+            "and the Session Console."
         ),
         when_to_use=(
             "Use for project-wide state, saving/undo/rollback, offline `.flp` files, live automation "

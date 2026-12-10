@@ -52,6 +52,81 @@ def _piano_roll_status() -> dict:
     }
 
 
+# Tools the Session Console's buttons call: router names in compact mode, flat tools otherwise.
+COMPACT_CONSOLE_TOOLS: dict[str, str] = {
+    "refresh": "fl_project",
+    "diff": "fl_project",
+    "rollback": "fl_project",
+    "morph": "fl_plugins",
+    "checkpoint_rollback": "fl_project",
+}
+FLAT_CONSOLE_TOOLS: dict[str, str] = {
+    "refresh": "fl_session_console",
+    "diff": "project_version_diff",
+    "rollback": "project_version_rollback",
+    "morph": "plugin_patch_morph",
+    "checkpoint_rollback": "fl_rollback",
+}
+
+
+def console_tool_names(compact: bool) -> dict[str, str]:
+    """Tool names for the Session Console buttons (`fl_rollback` is routed through `fl_project` when compact)."""
+    return dict(COMPACT_CONSOLE_TOOLS if compact else FLAT_CONSOLE_TOOLS)
+
+
+def _console_project(project_path: str | None, project_name: str | None, memory: dict[str, Any] | None,
+                     live: dict[str, Any] | None) -> dict[str, Any]:
+    from pathlib import Path
+
+    context = (memory or {}).get("musical_context") or {}
+    name = project_name or (Path(project_path).stem if project_path else None)
+    if not name and live:
+        name = live.get("title") or None
+    bpm = context.get("bpm")
+    if bpm is None and live:
+        bpm = live.get("tempo") or live.get("bpm")
+    return {
+        "name": name or "Untitled",
+        "path": project_path,
+        "bpm": bpm,
+        "key": context.get("key"),
+        "scale": context.get("scale"),
+    }
+
+
+def _console_versions(listing: dict[str, Any] | None) -> list[dict[str, Any]]:
+    if not listing or not listing.get("ok"):
+        return []
+    current = listing.get("current_version_id")
+    return [
+        {
+            "id": v.get("id"),
+            "label": v.get("label") or v.get("kind") or "",
+            "created": v.get("created"),
+            "parent": v.get("parent"),
+            "kind": v.get("kind"),
+            "current": v.get("id") == current,
+        }
+        for v in listing.get("versions") or []
+    ]
+
+
+def _console_journal(history: dict[str, Any]) -> list[dict[str, Any]]:
+    rows = []
+    for entry in history.get("entries") or []:
+        summary = entry.get("note") or entry.get("error") or entry.get("strategy") or ""
+        if entry.get("rolled_back"):
+            summary = f"{summary} (rolled back)".strip()
+        rows.append({
+            "id": entry.get("id"),
+            "time": entry.get("timestamp"),
+            "tool": entry.get("tool"),
+            "summary": summary,
+            "ok": bool(entry.get("ok")),
+        })
+    return rows
+
+
 def register(
     tools: ToolRegistrar,
     describe_toolsets: Callable[[], dict[str, Any]],
@@ -209,7 +284,7 @@ def register(
 
         Use to inspect which toolsets or compact domain routers are active before changing
         the exposed surface. Use `fl_search_tools` to find specific action names and parameter
-        lists across the full 226-tool catalog, or `fl_enable_toolsets` to load/unload groups
+        lists across the full 246-tool catalog, or `fl_enable_toolsets` to load/unload groups
         dynamically at runtime.
 
         Read-only; runs locally in memory with no FL Studio connection required and never
@@ -356,3 +431,115 @@ def register(
             dry_run=dry_run,
             allow_fl_undo=allow_fl_undo,
         )
+
+    @tools.read("Session Console State")
+    def fl_session_console(
+        project_path: Annotated[
+            str | None,
+            Field(description="Saved `.flp` path to show (version timeline + sidecar memory). None uses the live FL project when it can be resolved, otherwise only bridge and journal state."),
+        ] = None,
+        project_name: Annotated[
+            str | None,
+            Field(description="Project name for an unsaved project's memory (stored in the bridge folder). Ignored when `project_path` resolves memory."),
+        ] = None,
+        include_html: Annotated[
+            bool,
+            Field(description="If True, also return the self-contained Session Console HTML page (about 30 KB) prefilled with this state. Default False."),
+        ] = False,
+    ) -> dict[str, Any]:
+        """Collect the state the fLMCP Session Console (MCP App `ui://flmcp/session-console`) renders: project, version timeline, project memory, recent tool journal and console tool names.
+
+        Read-only and never raises when FL Studio is offline (`bridge.connected=False`). Hosts
+        with MCP Apps support render this state in the console; others can read the JSON.
+        """
+        from .. import project_memory, session_console
+        from .project import get_tx_manager
+
+        notes: list[str] = []
+        client = get_client()
+        try:
+            connected = bool(client.is_connected())
+        except Exception:  # noqa: BLE001 - offline is a normal state here
+            connected = False
+        live: dict[str, Any] | None = None
+        if connected:
+            try:
+                reply = client.call("project.metadata")
+                live = reply if isinstance(reply, dict) else None
+            except Exception as exc:  # noqa: BLE001
+                notes.append(f"project.metadata failed: {exc}")
+        if project_path is None and connected:
+            try:
+                from .. import fl_windows, flp_transaction
+
+                title_fn = getattr(fl_windows, "fl_main_window_title", None)
+                title = title_fn() if callable(title_fn) else None
+                if title:
+                    resolved = flp_transaction.resolve_live_project_path(window_title=str(title))
+                    if resolved.get("ok"):
+                        project_path = resolved["path"]
+            except Exception as exc:  # noqa: BLE001
+                notes.append(f"live project path lookup failed: {exc}")
+
+        memory: dict[str, Any] | None = None
+        try:
+            memory = project_memory.load_memory(project_path, project_name=project_name)
+        except Exception as exc:  # noqa: BLE001
+            notes.append(f"project memory unavailable: {exc}")
+
+        listing: dict[str, Any] | None = None
+        if project_path:
+            try:
+                listing = get_tx_manager().list_versions(project_path)
+            except Exception as exc:  # noqa: BLE001
+                notes.append(f"version history unavailable: {exc}")
+
+        history = active_journal.history(limit=25)
+        try:
+            compact = "compact" in (describe_toolsets().get("groups") or {})
+        except Exception:  # noqa: BLE001
+            compact = True
+        tool_names = console_tool_names(compact)
+        state: dict[str, Any] = {
+            "ok": True,
+            "resource_uri": session_console.CONSOLE_RESOURCE_URI,
+            "project": _console_project(project_path, project_name, memory, live),
+            "bridge": {"connected": connected, "status": "online" if connected else "offline"},
+            "memory": memory,
+            "versions": _console_versions(listing),
+            "head": (listing or {}).get("head"),
+            "journal": _console_journal(history),
+            "tools": tool_names,
+        }
+        if notes:
+            state["notes"] = notes
+        if include_html:
+            state["html"] = session_console.build_console_html(state)
+        return state
+
+    @tools.read("Run FLBench Suite")
+    def fl_run_benchmark(
+        categories: Annotated[
+            list[str] | None,
+            Field(description="Optional FLBench categories to run: 'discovery', 'composition', 'flp_compiler', 'stems_remix', 'mixing_audio', 'sound_design', 'sample_library', 'reliability'. None runs all."),
+        ] = None,
+        task_ids: Annotated[
+            list[str] | None,
+            Field(description="Optional exact task ids to run (e.g. 'discovery.compact_budget'); when `categories` is also given a task must match both."),
+        ] = None,
+        include_markdown: Annotated[
+            bool,
+            Field(description="If True, also return a README-ready Markdown scorecard under `markdown`. Default False."),
+        ] = False,
+    ) -> dict[str, Any]:
+        """Run the offline FLBench producer benchmark (40 tasks across discovery, composition, FLP compiling, stems, mixing, sound design, samples, reliability) and return a pass/fail scorecard.
+
+        Needs no FL Studio and writes only to temporary folders. Takes a few seconds to a
+        minute depending on the selection. Returns `{ok, passed, total, pass_rate, by_category, results}`.
+        """
+        from .. import flbench
+
+        report = flbench.run_flbench(categories=categories, task_ids=task_ids)
+        if include_markdown:
+            report = {**report, "markdown": flbench.format_markdown_report(report)}
+        return report

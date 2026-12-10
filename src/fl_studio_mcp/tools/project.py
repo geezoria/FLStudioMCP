@@ -6,8 +6,164 @@ from typing import Annotated, Any, Literal, Optional
 
 from pydantic import Field
 
+from .. import flp_transaction
 from ..bridge_client import get_client
 from ._meta import ToolRegistrar
+
+# One manager per server process: pending transactions live in memory between tool calls.
+_TX_MANAGER = flp_transaction.FlpTransactionManager()
+
+
+def get_tx_manager() -> flp_transaction.FlpTransactionManager:
+    """The process-wide FLP transaction manager used by the `project_tx_*` tools."""
+    return _TX_MANAGER
+
+
+def _changed_flag_check() -> Any:
+    """A `check_changed_fn` for commits/rollbacks, or None when FL isn't reachable.
+
+    With no live bridge there is no FL holding unsaved work, so no check is needed. When
+    FL answers, its project changed-flag must be known and clear for the write to go on.
+    """
+    client = get_client()
+    try:
+        connected = client.is_connected()
+    except Exception:  # noqa: BLE001 - a broken bridge folder must not block offline edits
+        connected = False
+    if not connected:
+        return None
+
+    def check() -> Any:
+        meta = client.call("project.metadata")
+        if not isinstance(meta, dict):
+            raise ValueError("project.metadata returned no object")
+        if meta.get("ok") is False:
+            return meta
+        return {"changed": meta.get("has_unsaved_changes")}
+
+    return check
+
+
+def _reopen_fn(reopen: bool) -> Any:
+    if not reopen:
+        return None
+    from .. import fl_windows
+
+    return getattr(fl_windows, "reopen_project_in_fl", None)
+
+
+def _add_automation_clip(
+    source_path: str,
+    output_path: str,
+    *,
+    name: str,
+    points: list[dict[str, Any]],
+    start_bar: float,
+    track: int,
+    beats_per_bar: float,
+    overwrite: bool,
+    dry_run: bool,
+) -> dict[str, Any]:
+    """Copy-on-write: append an Automation Clip channel plus its Playlist clip to a saved `.flp`."""
+    import os
+    import re
+    import struct
+    import tempfile
+    from pathlib import Path
+
+    from .. import flp_automation, flp_parser, flp_writer
+
+    src = Path(source_path).expanduser().resolve()
+    if src.suffix.lower() != ".flp" or not src.is_file():
+        raise ValueError(f"Source .flp file not found: {src}")
+    dst = Path(output_path).expanduser().resolve()
+    if dst.suffix.lower() != ".flp":
+        raise ValueError("output_path must end with .flp")
+    if dst == src:
+        raise ValueError("output_path must differ from source_path (copy-on-write safety)")
+    if not dry_run and dst.exists() and not overwrite:
+        raise FileExistsError(f"Output file already exists: {dst}. Pass overwrite=True or pick a new output_path.")
+    if isinstance(track, bool) or int(track) < 1:
+        raise ValueError("track must be a 1-based Playlist track number (>= 1)")
+    if not points:
+        raise ValueError("points must contain at least one {bar|position_beats, value} entry")
+
+    data = src.read_bytes()
+    before = flp_parser._inspect(data)
+    ppq = int(before["ppq"])
+    version = tuple(int(v) for v in re.findall(r"\d+", before.get("fl_version") or "")[:3])
+    unicode = version >= (11, 5)
+    index = max((int(c["index"]) for c in before["channels"]), default=-1) + 1
+    block = flp_automation.build_automation_channel_events(
+        index, name, points, beats_per_bar=beats_per_bar, unicode=unicode,
+    )
+    length_ticks = max(flp_automation.automation_length_ticks(points, ppq=ppq, beats_per_bar=beats_per_bar), ppq)
+
+    events = list(flp_parser._iter_raw_events(memoryview(data)[22:]))
+    insert_at = next((i for i, (k, _, _) in enumerate(events) if k in (99, 236, 204)), len(events))
+    body = bytearray()
+    for i, (_key, _payload, raw) in enumerate(events):
+        if i == insert_at:
+            body += block
+        body += bytes(raw)
+    if insert_at == len(events):
+        body += block
+    size, fmt, old_count, hdr_ppq = struct.unpack_from("<IHHH", data, 4)
+    staged = (b"FLhd" + struct.pack("<IHHH", size, fmt, max(old_count, index + 1), hdr_ppq)
+              + b"FLdt" + struct.pack("<I", len(body)) + bytes(body))
+
+    placement = {"channel": index, "track": int(track), "start_bar": float(start_bar), "length_ticks": length_ticks}
+    with tempfile.TemporaryDirectory(prefix="flmcp-automation-") as td:
+        stage = Path(td) / "stage.flp"
+        arranged = Path(td) / "arranged.flp"
+        stage.write_bytes(staged)
+        arranged_res = flp_writer.arrange_flp(
+            stage, arranged, placements=[placement], beats_per_bar=beats_per_bar, overwrite=True, dry_run=False,
+        )
+        if not arranged_res.get("ok"):
+            raise ValueError(arranged_res.get("error") or "Playlist clip placement failed")
+        final = arranged.read_bytes()
+
+    after = flp_parser._inspect(final)
+    new_warnings = [w for w in after.get("warnings") or [] if w not in (before.get("warnings") or [])]
+    built_env = [p for k, p in flp_parser._events(memoryview(block)) if k == 234]
+    envelopes = [e for e in flp_automation.iter_automation_envelopes(final) if e["channel"] == index]
+    clips = [c for a in after.get("arrangements") or [] for c in a.get("clips") or []
+             if c.get("kind") == "channel" and c.get("channel") == index]
+    checks = {
+        "parses": bool(after.get("ok", True)) and not new_warnings,
+        "channel_added": any(int(c["index"]) == index for c in after["channels"]),
+        "envelope_round_trip": len(envelopes) == 1 and bytes(built_env[0]) == envelopes[0]["raw"],
+        "clip_placed": any(int(c.get("length_ticks") or 0) == length_ticks for c in clips),
+        "untouched_channels": len(after["channels"]) == len(before["channels"]) + 1,
+    }
+    verified = all(checks.values())
+    result: dict[str, Any] = {
+        "ok": verified,
+        "dry_run": dry_run,
+        "source_path": str(src),
+        "output_path": str(dst),
+        "channel_index": index,
+        "name": name,
+        "track": int(track),
+        "start_bar": float(start_bar),
+        "length_ticks": length_ticks,
+        "ppq": ppq,
+        "point_count": len(points),
+        "verification": checks,
+        "new_warnings": new_warnings,
+        "bytes": len(final),
+    }
+    if not verified:
+        result["error"] = "Round-trip verification failed; nothing was written."
+        return result
+    if not dry_run:
+        tmp = dst.with_name(f".{dst.stem}.flmcp-tmp.flp")
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_bytes(final)
+        os.replace(tmp, dst)
+        result["written"] = True
+    return result
 
 
 def register(tools: ToolRegistrar) -> None:
@@ -409,3 +565,304 @@ def register(tools: ToolRegistrar) -> None:
         check individual FL scripting functions or `fl_bridge_info` for bridge diagnostics.
         """
         return get_client().call("project.version")
+
+    @tools.write("Begin FLP Transaction", destructive=False)
+    def project_tx_begin(
+        project_path: Annotated[
+            Optional[str],
+            Field(description="Saved `.flp` to edit offline. None resolves the project open in FL from its window title and recent-files list; an unsaved or ambiguous project returns `error='unsaved_project'` (save with Ctrl+S first)."),
+        ] = None,
+        label: Annotated[
+            str,
+            Field(description="Short human label stored with the resulting version (e.g. 'add drop markers')."),
+        ] = "",
+        beats_per_bar: Annotated[
+            float,
+            Field(description="Beats per bar used to convert bar positions in queued ops to ticks (default 4.0)."),
+        ] = 4.0,
+    ) -> dict[str, Any]:
+        """Start an offline, versioned edit transaction on a saved `.flp` and return its `tx_id`.
+
+        Queue edits with `project_tx_queue`, check them with `project_tx_preview`, then write them
+        with `project_tx_commit`, which archives every version under a hidden `.flmcp` folder so
+        `project_version_rollback` can restore it. Does not modify the file yet.
+        """
+        if project_path is None:
+            from .. import fl_windows
+
+            title_fn = getattr(fl_windows, "fl_main_window_title", None)
+            try:
+                title = title_fn() if callable(title_fn) else None
+            except Exception:  # noqa: BLE001 - title lookup is best effort
+                title = None
+            resolved = flp_transaction.resolve_live_project_path(window_title=str(title or ""))
+            if not resolved.get("ok"):
+                if title_fn is None:
+                    resolved["hint"] = "Pass `project_path` explicitly (path to the saved .flp)."
+                return resolved
+            project_path = resolved["path"]
+        return _TX_MANAGER.begin(project_path, label=label, beats_per_bar=beats_per_bar)
+
+    @tools.write("Queue FLP Transaction Op", destructive=False)
+    def project_tx_queue(
+        tx_id: Annotated[
+            str,
+            Field(description="Transaction id returned by `project_tx_begin`."),
+        ],
+        op: Annotated[
+            Literal["set_tempo", "set_metadata", "add_channels", "add_patterns", "add_placements",
+                    "replace_clips", "add_markers", "set_track_names"],
+            Field(description="Edit to queue: set_tempo {tempo BPM 10..999}; set_metadata {title, author, genre}; add_channels {channels}; add_patterns {patterns, 1-based index}; add_placements / replace_clips {placements}; add_markers {markers}; set_track_names {track_names: {1-based track: name}}."),
+        ],
+        payload: Annotated[
+            dict[str, Any],
+            Field(description="Fields for `op`, using the same shapes as `project_flp_build` / `project_flp_arrange` (e.g. {'tempo': 140} or {'placements': [{'pattern': 1, 'track': 1, 'start_bar': 1, 'length_bars': 4}]})."),
+        ],
+    ) -> dict[str, Any]:
+        """Validate and queue one edit in an open FLP transaction (nothing is written until `project_tx_commit`).
+
+        Unknown fields are rejected with the allowed list. Bars are 1-based for placements and
+        Playlist tracks are 1-based. Returns `{ok, tx_id, op, queued}` with the running op count.
+        """
+        if not isinstance(payload, dict):
+            raise ValueError("payload must be an object of op fields")
+        return _TX_MANAGER.queue(tx_id, op, **payload)
+
+    @tools.read("Preview FLP Transaction")
+    def project_tx_preview(
+        tx_id: Annotated[
+            str,
+            Field(description="Transaction id returned by `project_tx_begin`."),
+        ],
+    ) -> dict[str, Any]:
+        """Compile the queued ops of an FLP transaction in a temporary folder and return a structural diff against the current file.
+
+        Read-only: the project file and its version history are untouched. Use it before
+        `project_tx_commit` to confirm added channels, patterns, clips, markers and tempo.
+        """
+        return _TX_MANAGER.preview(tx_id)
+
+    @tools.write("Commit FLP Transaction", destructive=True)
+    def project_tx_commit(
+        tx_id: Annotated[
+            str,
+            Field(description="Transaction id returned by `project_tx_begin`."),
+        ],
+        allow_inplace_update: Annotated[
+            bool,
+            Field(description="If True (default), replace the `.flp` in place after archiving the previous version; False only archives the new version (see `archive_path`) and leaves the project file untouched."),
+        ] = True,
+        reopen: Annotated[
+            bool,
+            Field(description="If True, ask FL Studio to reload the committed file when that helper is available; otherwise the result tells you to reopen it manually."),
+        ] = False,
+    ) -> dict[str, Any]:
+        """Write an FLP transaction's queued ops to disk as a new archived version (copy-on-write; previous versions stay restorable).
+
+        Refuses with `error='concurrent_edit'` when a reachable FL Studio reports unsaved changes
+        (or its changed-flag is unknown), so FL's in-memory edits are never silently lost.
+        FL keeps the old project in memory until the file is reopened.
+        """
+        return _TX_MANAGER.commit(
+            tx_id,
+            check_changed_fn=_changed_flag_check(),
+            reopen_fn=_reopen_fn(reopen),
+            allow_inplace_update=allow_inplace_update,
+        )
+
+    @tools.read("List Project Versions")
+    def project_versions(
+        project_path: Annotated[
+            str,
+            Field(description="Path to the saved `.flp` whose archived version history (hidden `.flmcp` folder next to it) to list."),
+        ],
+    ) -> dict[str, Any]:
+        """List archived versions of a `.flp` created by FLP transactions and rollbacks (ids like 'v0002', labels, kinds, timestamps, archive paths) plus the current head.
+
+        Read-only. Use the ids with `project_version_diff` and `project_version_rollback`.
+        """
+        return _TX_MANAGER.list_versions(project_path)
+
+    @tools.read("Diff Project Versions")
+    def project_version_diff(
+        project_path: Annotated[
+            str,
+            Field(description="Path to the saved `.flp` whose version history to compare."),
+        ],
+        version_a: Annotated[
+            str,
+            Field(description="Baseline version: an id like 'v0002' or '2', 'head' (latest archived) or 'current' (the file on disk)."),
+        ],
+        version_b: Annotated[
+            str,
+            Field(description="Comparison version, same forms as `version_a`."),
+        ],
+    ) -> dict[str, Any]:
+        """Structurally diff two archived versions of a `.flp` (tempo, channels, patterns, clips, markers, track names).
+
+        Read-only; archived files are integrity-checked before diffing.
+        """
+        return _TX_MANAGER.diff_versions(project_path, version_a, version_b)
+
+    @tools.write("Rollback Project Version", destructive=True)
+    def project_version_rollback(
+        project_path: Annotated[
+            str,
+            Field(description="Path to the saved `.flp` to restore."),
+        ],
+        version_id: Annotated[
+            str,
+            Field(description="Version to restore: an id like 'v0002' or '2' from `project_versions`."),
+        ],
+        reopen: Annotated[
+            bool,
+            Field(description="If True, ask FL Studio to reload the restored file when that helper is available."),
+        ] = False,
+    ) -> dict[str, Any]:
+        """Restore an archived `.flp` version over the project file; the current file is archived first, so the rollback itself can be undone.
+
+        Refuses with `error='concurrent_edit'` when a reachable FL Studio reports unsaved changes.
+        Reopen the project in FL afterwards (or pass `reopen=True`).
+        """
+        return _TX_MANAGER.rollback(
+            project_path,
+            version_id,
+            check_changed_fn=_changed_flag_check(),
+            reopen_fn=_reopen_fn(reopen),
+        )
+
+    @tools.read("Get Project Memory")
+    def project_memory_get(
+        flp_path: Annotated[
+            Optional[str],
+            Field(description="Saved `.flp` path; its memory lives next to it as `<name>.flmcp.json`. Takes precedence over `project_name`."),
+        ] = None,
+        project_name: Annotated[
+            Optional[str],
+            Field(description="Project name for unsaved projects; memory lives in the bridge folder under `project_memory/`. None with no `flp_path` uses 'untitled'."),
+        ] = None,
+    ) -> dict[str, Any]:
+        """Read the persistent per-project memory: channel and mixer roles, producer preferences (target LUFS, ceiling), musical context (key, BPM) and recent decisions.
+
+        Read-only; returns a fresh default memory when none exists yet. Use
+        `project_memory_update` to record roles, preferences and decisions.
+        """
+        from .. import project_memory
+
+        memory = project_memory.load_memory(flp_path, project_name=project_name)
+        path = project_memory.memory_path(flp_path, project_name=project_name)
+        return {"ok": True, "path": str(path), "exists": path.is_file(), "memory": memory}
+
+    @tools.write("Update Project Memory", destructive=False)
+    def project_memory_update(
+        flp_path: Annotated[
+            Optional[str],
+            Field(description="Saved `.flp` path whose sidecar memory to update. Takes precedence over `project_name`."),
+        ] = None,
+        project_name: Annotated[
+            Optional[str],
+            Field(description="Project name for unsaved projects (memory stored in the bridge folder)."),
+        ] = None,
+        channel_roles: Annotated[
+            Optional[dict[str, Any]],
+            Field(description="Map of 0-based channel index (or name) to a role ('kick', 'bass', 'lead'...) or a dict {role, mixer_track, name, notes, locked}; null removes an entry. User entries are locked."),
+        ] = None,
+        mixer_roles: Annotated[
+            Optional[dict[str, Any]],
+            Field(description="Map of mixer track (0 = Master) to a role or role dict, same shape as `channel_roles`."),
+        ] = None,
+        preferences: Annotated[
+            Optional[dict[str, Any]],
+            Field(description="Producer preferences to merge: target_lufs (-30..-3), ceiling_dbtp (-6..0), favorite_plugins, favorite_patches, genre, style_notes."),
+        ] = None,
+        musical_context: Annotated[
+            Optional[dict[str, Any]],
+            Field(description="Musical context to merge: key, scale, bpm (10..522), time_signature ('4/4'), sections."),
+        ] = None,
+        decision: Annotated[
+            Optional[dict[str, Any]],
+            Field(description="Optional decision to log: {kind: 'mix'|'composition'|..., summary: str, details?: object}. The last 200 are kept."),
+        ] = None,
+    ) -> dict[str, Any]:
+        """Merge roles, preferences, musical context and a logged decision into the persistent per-project memory and save it atomically.
+
+        Writes only the memory sidecar file (never the `.flp`). Read it back with
+        `project_memory_get`; future sessions use it to remember what each channel is.
+        """
+        from .. import project_memory
+
+        memory = project_memory.load_memory(flp_path, project_name=project_name)
+        if channel_roles:
+            project_memory.update_roles(memory, channel_roles, kind="channel")
+        if mixer_roles:
+            project_memory.update_roles(memory, mixer_roles, kind="mixer")
+        if preferences:
+            project_memory.set_preferences(memory, **preferences)
+        if musical_context:
+            project_memory.set_musical_context(memory, **musical_context)
+        if decision:
+            if not isinstance(decision, dict):
+                raise ValueError("decision must be an object with kind and summary")
+            project_memory.record_decision(
+                memory, str(decision.get("kind") or ""), str(decision.get("summary") or ""),
+                details=decision.get("details"),
+            )
+        path = project_memory.save_memory(memory, flp_path=flp_path, project_name=project_name)
+        return {"ok": True, "path": str(path), "memory": memory}
+
+    @tools.write("Add FLP Automation Clip", destructive=False)
+    def project_flp_add_automation(
+        source_path: Annotated[
+            str,
+            Field(description="Existing saved `.flp` to copy from (never modified)."),
+        ],
+        output_path: Annotated[
+            str,
+            Field(description="Destination `.flp` path; must differ from `source_path`."),
+        ],
+        name: Annotated[
+            str,
+            Field(description="Automation Clip channel name shown in the Channel Rack and Playlist (e.g. 'Filter Sweep')."),
+        ],
+        points: Annotated[
+            list[dict[str, Any]],
+            Field(description="Envelope points in time order: {value 0..1, bar (0-based bars from clip start) or position_beats, tension -1..1 optional, mode optional e.g. 'single_curve', 'hold', 'smooth'}. The last point sets the clip length."),
+        ],
+        start_bar: Annotated[
+            float,
+            Field(description="1-based Playlist bar where the clip starts (default 1.0)."),
+        ] = 1.0,
+        track: Annotated[
+            int,
+            Field(description="1-based Playlist track for the clip (default 1)."),
+        ] = 1,
+        beats_per_bar: Annotated[
+            float,
+            Field(description="Beats per bar for bar-to-tick conversion (default 4.0)."),
+        ] = 4.0,
+        overwrite: Annotated[
+            bool,
+            Field(description="If True, replace an existing `output_path`; False (default) refuses."),
+        ] = False,
+        dry_run: Annotated[
+            bool,
+            Field(description="If True (default), build and round-trip verify in memory without writing; set False to write `output_path`."),
+        ] = True,
+    ) -> dict[str, Any]:
+        """Add a native FL Automation Clip (channel with an `ev 234` envelope) plus its Playlist clip to a copy of a saved `.flp`, verified by re-parsing.
+
+        Offline copy-on-write; FL Studio need not run. The new clip is not yet linked to a
+        parameter: in FL, right-click the target knob > 'Link to controller' or use the clip's
+        target menu. Returns `channel_index` (0-based), `length_ticks` and `verification`.
+        """
+        return _add_automation_clip(
+            source_path,
+            output_path,
+            name=name,
+            points=points,
+            start_bar=start_bar,
+            track=track,
+            beats_per_bar=beats_per_bar,
+            overwrite=overwrite,
+            dry_run=dry_run,
+        )

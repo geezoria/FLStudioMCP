@@ -25,7 +25,7 @@ def default_toolsets(monkeypatch):
 def test_build_app():
     app = build_app()
     tools = run(app.list_tools)
-    assert len(tools) == 226
+    assert len(tools) == 246
     names = {t.name for t in tools}
     from fl_studio_mcp.tools._toolsets import UNSUPPORTED
     assert names.isdisjoint(UNSUPPORTED)
@@ -91,7 +91,7 @@ def test_mcp_discovery_and_pure_tool():
             assert client.server_info.website_url == "https://github.com/geezoria/FLStudioMCP"
 
             tools = {tool.name: tool for tool in (await client.list_tools()).tools}
-            assert len(tools) == 226
+            assert len(tools) == 246
             for tool in tools.values():
                 assert tool.title and tool.title.strip()
                 assert tool.description and tool.description.strip()
@@ -114,9 +114,16 @@ def test_mcp_discovery_and_pure_tool():
             resources = (await client.list_resources()).resources
             assert {resource.uri for resource in resources} == {
                 "fl://status", "fl://project", "fl://transport", "fl://channels",
-                "fl://mixer", "fl://patterns", "fl://playlist",
+                "fl://mixer", "fl://patterns", "fl://playlist", "ui://flmcp/session-console",
             }
-            assert all(resource.title and resource.mime_type == "application/json" for resource in resources)
+            assert all(
+                resource.title and resource.mime_type == "application/json"
+                for resource in resources if str(resource.uri).startswith("fl://")
+            )
+            console = next(r for r in resources if str(r.uri) == "ui://flmcp/session-console")
+            assert console.title == "fLMCP Session Console"
+            assert console.mime_type == "text/html;profile=mcp-app"
+            assert "version timeline" in (console.description or "")
 
             result = await client.call_tool("gen_chord_notes", {"root": "C4", "quality": "maj"})
             assert not result.is_error
@@ -168,7 +175,7 @@ def test_mcp_prompts_list_and_render():
          {"mixer_set_volume", "gen_emit_bassline", "project_new"}),
         ("lean", "", 61, {"gen_emit_bassline", "gen_compose_companion", "piano_roll_read", "mixer_set_volume", "mixer_listen", "plugin_search_presets", "fl_history", "fl_rollback"},
          {"fl_call_raw", "voice_to_piano_roll", "mixer_set_eq_band", "project_save"}),
-        ("mix", "", 73, {"audio_compare_reference", "audio_capture_live", "project_render", "mix_checkpoint_restore",
+        ("mix", "", 75, {"audio_compare_reference", "audio_capture_live", "project_render", "mix_checkpoint_restore",
                          "mix_checkpoint_delete", "mixer_gain_stage", "mixer_apply_chain", "plugin_set_param_value",
                          "plugin_search_presets", "mixer_apply_intent", "mixer_list_intents", "mixer_bulk",
                          "mixer_organize", "mixer_listen", "mixer_compare_masking", "mixer_auto_match_reference",
@@ -176,14 +183,14 @@ def test_mcp_prompts_list_and_render():
                          "mixer_setup_send", "mixer_auto_fix", "fl_history", "fl_rollback"},
          {"channel_all", "gen_emit_bassline", "project_new"}),
         ("unsupported", "", 13, {"project_new", "plugin_set_preset"}, {"project_render"}),
-        ("all,unsupported", "", 235, {"project_new", "project_render"}, set()),
-        ("core", "", 35, {"transport_tap_tempo", "project_undo", "project_save", "project_audit_flp", "project_diff_flp"},
+        ("all,unsupported", "", 255, {"project_new", "project_render"}, set()),
+        ("core", "", 37, {"transport_tap_tempo", "project_undo", "project_save", "project_audit_flp", "project_diff_flp"},
          {"project_render", "channel_all"}),
-        (" patterns, MIXER ", "", 64, {"pattern_list", "mixer_get_eq", "mixer_organize", "mixer_auto_unmask"},
+        (" patterns, MIXER ", "", 66, {"pattern_list", "mixer_get_eq", "mixer_organize", "mixer_auto_unmask"},
          {"fl_bridge_info", "channel_all", "transport_play"}),
-        ("core, patterns", "project_save, pattern_list", 49, {"pattern_create", "transport_play"},
+        ("core, patterns", "project_save, pattern_list", 51, {"pattern_create", "transport_play"},
          {"project_save", "pattern_list"}),
-        ("all", "fl_ping, gen_chord_notes", 224, {"channel_all"}, {"fl_ping", "gen_chord_notes"}),
+        ("all", "fl_ping, gen_chord_notes", 244, {"channel_all"}, {"fl_ping", "gen_chord_notes"}),
     ],
 )
 def test_toolset_selection(monkeypatch, selection, disabled, count, present, absent):
@@ -358,7 +365,7 @@ def test_tool_schema_and_description_quality(monkeypatch):
     async def exercise():
         async with Client(build_app()) as client:
             tools = (await client.list_tools()).tools
-            assert len(tools) == 235
+            assert len(tools) == 255
             for tool in tools:
                 doc = tool.description or ""
                 assert len(doc) >= 120, f"{tool.name} description too short ({len(doc)} chars)"
@@ -652,3 +659,51 @@ def test_organize_checkpoint_restores_tracks_and_channel_assignments(tmp_path, m
     client.channels[0]["fx_track"] = 1
     assert mix_session.restore(legacy["name"])["ok"]
     assert client.channels[0]["fx_track"] == 1  # The old checkpoint had no channel data.
+
+
+@pytest.mark.parametrize("toolsets, rollback_tool", [("all", "project_version_rollback"), ("compact", "fl_project")])
+def test_session_console_resource_is_csp_hardened(monkeypatch, toolsets, rollback_tool):
+    monkeypatch.setenv("FLMCP_TOOLSETS", toolsets)
+
+    async def exercise():
+        async with Client(build_app(), mode="legacy") as client:
+            result = await client.read_resource("ui://flmcp/session-console")
+            (content,) = result.contents
+            assert content.mime_type == "text/html;profile=mcp-app"
+            html = content.text
+            assert html.lstrip().lower().startswith("<!doctype html")
+            assert "Content-Security-Policy" in html
+            assert "default-src 'none'" in html
+            assert rollback_tool in html
+            meta = content.meta or {}
+            assert meta.get("ui", {}).get("csp") == {"connectDomains": [], "resourceDomains": []}
+
+    run(exercise)
+
+
+def test_session_console_tool_offline(monkeypatch, tmp_path):
+    from fl_studio_mcp.tools import meta as meta_mod
+
+    class Offline:
+        def is_connected(self):
+            return False
+
+        def call(self, *a, **k):
+            raise ConnectionError("offline")
+
+    monkeypatch.setattr(meta_mod, "get_client", lambda: Offline())
+    flp = tmp_path / "Song.flp"
+
+    async def exercise():
+        async with Client(build_app()) as client:
+            res = await client.call_tool("fl_session_console", {"project_path": str(flp), "include_html": True})
+            assert not res.is_error
+            data = res.structured_content
+            assert data["ok"] is True
+            assert data["resource_uri"] == "ui://flmcp/session-console"
+            assert data["bridge"]["connected"] is False
+            assert data["project"]["name"] == "Song"
+            assert data["tools"]["rollback"] == "project_version_rollback"
+            assert "Content-Security-Policy" in data["html"]
+
+    run(exercise)
