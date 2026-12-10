@@ -101,10 +101,37 @@ All notable changes to fLMCP are documented here. This project adheres to
   Desktop `.mcpb` bundle gains a *Keep session history* option (`FLMCP_JOURNAL_PERSIST`) and states
   that it ships the core package: audio analysis, stems and EQ2 fitting need the `[audio]` extra
   through a local Python or `uvx --from "flmcp-studio[audio]"`.
-- **Compact 14-tool surface covers all 253 capabilities (−92.3% schema footprint).**
+- **Compact 14-tool surface covers all 253 capabilities (−92.4% schema footprint).**
   All 27 new typed tools route cleanly through the existing 14-tool compact default (28,810 chars
-  vs. 371,887 chars for `FLMCP_TOOLSETS=all`), keeping tool count fixed at 14 while adding 11 new
+  vs. 378,010 chars for `FLMCP_TOOLSETS=all`), keeping tool count fixed at 14 while adding 11 new
   power engines.
+
+### Fixed
+
+- **FL 2026 unsaved-changes guard & crash-safe `.flp` commits (`tools/project.py`, `flp_transaction.py`, `fl_windows.py`).**
+  Stopped gating `project.changedFlag` on the 5 s heartbeat (which goes stale on FL 2026 without
+  `OnIdle`), switched commits to two-phase pending/finalized manifest persistence before replacing
+  the `.flp`, restricted archived filenames to a strict version regex, and separated
+  `reload_requested` from confirmed `OnProjectLoad` `reloaded` state.
+- **Isolated `fl_run_benchmark` execution (`flbench.py`, `tools/meta.py`).**
+  Running `fl_run_benchmark` inside a live MCP server now executes `python -m fl_studio_mcp.flbench`
+  in a child process so `os.environ` and `bridge_client.get_client()` are never mutated mid-session.
+- **Real remix BPM detection, stem overwrite guard & isolated silent capture (`stem_separation.py`, `drum_transcribe.py`, `live_audio.py`, `win_process_loopback.py`).**
+  `audio_remix_to_flp` now estimates tempo from the source mix or drum stem (reporting `bpm_source`)
+  instead of falling back to the style default on DSP harmonic stems; `overwrite=False` protects the
+  default `<flp>_stems` directory; `backend="auto"` keeps FL-only silent captures isolated instead
+  of switching to the full desktop mix; activation timeout releases `op_ptr` immediately.
+- **Transient-I/O clobber protection, safe rollback ordering & live EQ2 readback (`project_memory.py`, `action_journal.py`, `ears_pro.py`, `tools/mixer.py`).**
+  Transient `OSError` reads in project memory and the persisted journal can no longer overwrite
+  saved state with empty defaults; `fl_rollback` stops at the first blocked entry unless
+  `skip_blocked=True`; `mixer_fit_eq2_master(apply=True)` reads current EQ2/limiter values when
+  omitted, refuses writing EQ boosts after the limiter, and holds ceiling when true peak exceeds target.
+- **FL 2026 UI/bridge accuracy, Session Console flat-switch & binary FLP edge cases (`device_FLStudioMCP.py`, `session_console.py`, `prompts.py`, `flp_builder.py`, `patch_mine.py`, `fsc_scores.py`, `cli.py`).**
+  Aligned `ui_snap_mode` codes with FL 2026 `midi.py` (with named grid values), mapped
+  `ui_browser_navigate(tab=...)` to `FPT_Left`/`FPT_Right`, wired `passthrough_notes=False` in
+  Step Edit, cleared stale `tool_actions` when switching Session Console from compact to flat mode,
+  preserved `.fsc` note `group`, enforced pre-FL 12 & `ev 225` base safety for tracks `>= 64`,
+  fixed prompt parameter names, and added `sounddevice` + UTF-8-safe stdout handling to `flmcp doctor`.
 
 ## [0.9.0] — 2026-12-09
 

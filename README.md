@@ -22,7 +22,7 @@ window — trap groove + hi-hat rolls, hands-free piano roll, stock FX/EQ/Limite
 real units, live peak metering, and CLI render + BS.1770 loudness analysis; nothing
 was clicked by hand.</sub>
 
-- **14 focused tools by default (`compact` mode, ~7.3k tokens — 92.3% smaller schema footprint)**
+- **14 focused tools by default (`compact` mode, ~7.3k tokens — 92.4% smaller schema footprint)**
   covering all **253 capabilities** across 10 domain routers + 4 discovery tools, with MCP
   tool annotations (read-only / destructive), strict JSON Schema `enum` actions, and dynamic
   `fl_enable_toolsets` (or `FLMCP_TOOLSETS=all` for all 253 individual typed tools). Also ships
@@ -44,7 +44,7 @@ was clicked by hand.</sub>
   (`project_tx_begin` → `queue` → `preview` → `commit`), diff and roll back archived versions
   under `.flmcp/versions/` (`project_versions`, `project_version_diff`, `project_version_rollback`),
   and track project roles/decisions in persistent `<Song>.flmcp.json` memory.
-- **Toolsets & FLBench:** `compact` stays at 14 tools (~7.3k tokens, 92.3% smaller; flat presets
+- **Toolsets & FLBench:** `compact` stays at 14 tools (~7.3k tokens, 92.4% smaller; flat presets
   `core` 48, `lean` 63, `mix` 77, `all` 253), and **FLBench** (`fl_run_benchmark` /
   `scripts/run_flbench.py`), an offline engine self-test & benchmark, passes **50/50** tasks across
   10 categories without FL Studio running.
@@ -223,7 +223,7 @@ are global and 0-based, pattern numbers are 1-based, mixer track 0 is Master.
 ### Toolsets
 
 By default fLMCP starts in **`compact`** mode (10 domain router tools + 4 discovery tools =
-**14 tools, ~7.3k tokens — 92.3% smaller** covering all 253 actions) so every MCP client stays fast and well
+**14 tools, ~7.3k tokens — 92.4% smaller** covering all 253 actions) so every MCP client stays fast and well
 within tool/context limits. Choose flat groups or presets at startup with environment variables:
 
 | Variable | Example | Effect |
@@ -262,7 +262,7 @@ are welcome.
 | Voice and audio | hum into the mic → MIDI, file analysis, BS.1770 LUFS / True Peak / stereo, 4-stem separation (Demucs MPS/CUDA/CPU + built-in DSP), playable `audio_remix_to_flp` (transcribed drums + 24-bit synthesized 808/Kick/Snare/Hat), `audio_synthesize_oneshot`, `audio_transcribe_drums`, semantic sample indexer/similarity search, slicing, DnB flip | — | melody, chords and drums to MIDI from audio files | transcription, loudness, spectrum |
 | Project files and rendering | offline `.flp` inspection (incl. binary notes), asset audit, diff, copy-on-write Playlist arrangement (`project_flp_arrange`), full standalone `.flp` compiler with **Patch Mine `.fst`/`.flp` synth & mixer chain grafting** (`project_flp_build`), batched `.flp` transactions (`project_tx_*`), native `.fsc` score I/O, persistent project memory, CLI render | — | — | writes `.flp` projects, renders from the command line |
 | FL versions | 2024, 2025, 2026 (checked live on 26.2) | 20.7+ | 2025+ (tested on 26.1) | 2024+ (checked live on 2025) |
-| Tests & benchmark | 1,000+ offline tests + **FLBench 50/50** offline engine self-test & benchmark across 10 categories; CI on Windows, macOS and Linux (Python 3.10–3.13) | — | test suite and CI | `fl-mcp selftest`, a fake FL |
+| Tests & benchmark | 1,100+ offline tests + **FLBench 50/50** offline engine self-test & benchmark across 10 categories; CI on Windows, macOS and Linux (Python 3.10–3.13) | — | test suite and CI | `fl-mcp selftest`, a fake FL |
 
 For example, `project_inspect_flp(path)` reads a saved arrangement while FL is
 closed. Clip positions and lengths are in project ticks. In an open project,

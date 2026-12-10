@@ -372,3 +372,41 @@ def test_save_failure_never_raises(monkeypatch, tmp_path):
                         lambda *a: (_ for _ in ()).throw(PermissionError("locked")))
     assert j.record("pattern_rename", {}, result={"ok": True}) is not None
     assert not [p for p in tmp_path.iterdir() if p.suffix == ".tmp"]
+
+
+def test_mcp_fl_rollback_forwards_skip_blocked(monkeypatch):
+    from fl_studio_mcp.tools import patterns as pattern_tools
+
+    monkeypatch.setenv("FLMCP_TOOLSETS", "all")
+    monkeypatch.delenv("FLMCP_DISABLE_TOOLS", raising=False)
+    calls = []
+
+    class StubClient:
+        def call(self, action, **params):
+            calls.append((action, params))
+            return {"ok": True}
+
+    monkeypatch.setattr(pattern_tools, "get_client", StubClient)
+    monkeypatch.setattr(mixer_tools, "get_client", StubClient)
+    monkeypatch.setattr(action_journal, "get_client", StubClient)
+
+    async def exercise():
+        async with Client(build_app()) as client:
+            await client.call_tool("pattern_move", {"direction": 1})
+            await client.call_tool("mixer_mute", {"track": 1, "muted": True})
+            hist = (await client.call_tool("fl_history", {})).structured_content
+            older_id = hist["entries"][-1]["id"]
+            # Default skip_blocked=False stops at the newer blocked fl_undo (mixer_mute).
+            stopped = (await client.call_tool(
+                "fl_rollback", {"entry_id": older_id, "dry_run": False},
+            )).structured_content
+            assert stopped["ok"] is False and stopped["stopped_at"] == hist["entries"][0]["id"]
+            assert older_id in stopped["not_attempted"]
+            # Explicit skip_blocked=True skips the blocked entry and runs the older inverse.
+            continued = (await client.call_tool(
+                "fl_rollback", {"entry_id": older_id, "dry_run": False, "skip_blocked": True},
+            )).structured_content
+            assert ("patterns.move", {"direction": -1}) in calls
+            assert older_id not in continued.get("skipped", [])
+
+    run(exercise)

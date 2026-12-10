@@ -490,6 +490,10 @@ def register(
             bool,
             Field(description="Explicit opt-in required before rolling back persisted journal entries loaded from an earlier server session (default False, preventing accidental edits if a different FL project is now open)."),
         ] = False,
+        skip_blocked: Annotated[
+            bool,
+            Field(description="If False (default), stop at the first blocked/non-actionable entry so older rollbacks never run underneath a newer un-reverted edit; True skips blocked entries and continues."),
+        ] = False,
         dry_run: Annotated[
             bool,
             Field(description="If True (default), preview the rollback plan and strategy per entry without touching FL Studio; set False to execute."),
@@ -501,8 +505,9 @@ def register(
         automatic mix checkpoint restore via verified `mix_checkpoint_restore`; added FX effects
         bypass their slot; other FL edits invoke `project.undo` only when `allow_global_undo=True`
         is passed (protecting manual FL edits). Persisted entries from a prior server session
-        require `allow_prior_session=True`. Manual/external actions (file exports, saves,
-        playback) are flagged rather than guessed.
+        require `allow_prior_session=True`. By default rollback stops at the first blocked entry
+        (`skip_blocked=False`) to avoid out-of-order state restoration. Manual/external actions
+        (file exports, saves, playback) are flagged rather than guessed.
         """
         return active_journal.rollback(
             steps=steps,
@@ -511,6 +516,7 @@ def register(
             allow_fl_undo=allow_fl_undo,
             allow_global_undo=allow_global_undo,
             allow_prior_session=allow_prior_session,
+            skip_blocked=skip_blocked,
         )
 
     @tools.read("Session Console State", meta=session_console.console_tool_meta())
