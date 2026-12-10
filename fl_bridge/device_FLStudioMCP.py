@@ -2497,6 +2497,7 @@ def h_automation_record_plugin_param(p):
 # ---- project ---------------------------------------------------------------
 
 def h_project_metadata(_):
+    changed = _safe(general.getChangedFlag) if hasattr(general, "getChangedFlag") else None
     return {
         "version": _safe(general.getVersion),
         "tempo": mixer.getCurrentTempo() / 1000.0,
@@ -2511,7 +2512,7 @@ def h_project_metadata(_):
         "is_recording": transport.isRecording() == 1,
         "loop_mode": "song" if transport.getLoopMode() == 1 else "pattern",
         "metronome": _safe(general.getUseMetronome) if hasattr(general, "getUseMetronome") else None,
-        "has_unsaved_changes": bool(_safe(general.getChangedFlag)) if hasattr(general, "getChangedFlag") else None,
+        "has_unsaved_changes": None if changed is None else bool(changed),
         **{key: _safe(getattr(general, fn)) for key, fn in (
             ("title", "getProjectTitle"), ("author", "getProjectAuthor"), ("genre", "getProjectGenre"))
            if hasattr(general, fn)},
@@ -2709,7 +2710,8 @@ def _int_param(p, key, default=None):
     value = p.get(key, default)
     if value is None:
         return None
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or value != int(value):
+    if (isinstance(value, bool) or not isinstance(value, (int, float))
+            or not math.isfinite(value) or value != int(value)):
         raise ValueError("%s must be an integer" % key)
     return int(value)
 
@@ -3221,7 +3223,8 @@ def OnMidiMsg(event):
             _midi_wakes += 1
             _run_bridge_tick()
         elif _STEP_EDIT_PASSTHROUGH and _is_note_message(event.status):
-            # Leave notes unhandled so FL routes them into the Step Edit cursor.
+            # Leave notes unhandled so FL routes them into the Step Edit cursor
+            # (non-wake MIDI is always left unhandled by default so shared ports keep working).
             event.handled = False
     except Exception as e:
         _log("MIDI callback failed: %s" % e)

@@ -37,6 +37,9 @@ def test_compact_preset_is_default_and_covers_all_tools(monkeypatch):
             assert by_name["fl_playlist"].annotations.destructive_hint is False
             assert by_name["fl_mixer"].annotations.destructive_hint is True
             assert by_name["fl_project"].annotations.destructive_hint is True
+            assert (by_name["fl_project"].meta or {}).get("ui") == {
+                "resourceUri": "ui://flmcp/session-console"
+            }
 
             for tool in compact_tools:
                 assert tool.title and tool.description and len(tool.description) >= 120

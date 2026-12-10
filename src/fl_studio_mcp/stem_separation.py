@@ -442,6 +442,7 @@ def _synthesize_remix_oneshots(
     style: str,
     root_midi: int | None,
     parts: tuple[str, ...],
+    overwrite: bool = True,
 ) -> dict[str, dict[str, Any]]:
     """Render the 808 (when `root_midi` is set) and drum `parts` as 24-bit WAVs in `out_dir`."""
     from . import audio_synth
@@ -451,16 +452,16 @@ def _synthesize_remix_oneshots(
     if root_midi is not None:
         made["808"] = audio_synth.synthesize_808(
             out_dir / "808.wav", root_note=int(root_midi), duration_sec=1.6, punch=0.75,
-            grit=0.3 if style in ("trap", "dnb") else 0.2, decay_ms=1100.0, overwrite=True,
+            grit=0.3 if style in ("trap", "dnb") else 0.2, decay_ms=1100.0, overwrite=overwrite,
         )
     synth_style = style if style in audio_synth.KICK_STYLES else "trap"
     if "kick" in parts:
-        made["kick"] = audio_synth.synthesize_kick(out_dir / "kick.wav", style=synth_style, overwrite=True)
+        made["kick"] = audio_synth.synthesize_kick(out_dir / "kick.wav", style=synth_style, overwrite=overwrite)
     if "snare" in parts:
-        made["snare"] = audio_synth.synthesize_snare(out_dir / "snare.wav", style=synth_style, overwrite=True)
+        made["snare"] = audio_synth.synthesize_snare(out_dir / "snare.wav", style=synth_style, overwrite=overwrite)
     if "hihat" in parts:
         made["hihat"] = audio_synth.synthesize_hihat(
-            out_dir / "hihat.wav", brightness=0.8 if style == "trap" else 0.7, overwrite=True,
+            out_dir / "hihat.wav", brightness=0.8 if style == "trap" else 0.7, overwrite=overwrite,
         )
     return made
 
@@ -518,6 +519,19 @@ def remix_audio_to_flp(
         if stems_dir is not None
         else out_flp.parent / f"{out_flp.stem}_stems"
     )
+    if not overwrite and not dry_run and synthesize_oneshots:
+        oneshot_dir = final_stems_dir / "oneshots"
+        planned = []
+        if include_bass and graft_808 is None:
+            planned.append("808.wav")
+        if include_drums:
+            planned.extend(f"{part}.wav" for part in _DRUM_PARTS)
+        existing_shots = [name for name in planned if (oneshot_dir / name).exists()]
+        if existing_shots:
+            raise ValueError(
+                f"Existing synthesized one-shots in {oneshot_dir} ({', '.join(existing_shots)}) would be "
+                "overwritten; pass a distinct stems_dir or overwrite=True."
+            )
 
     def _run_pipeline(work_stems_dir: Path) -> dict[str, Any]:
         sep = separate_stems(src, output_dir=work_stems_dir, backend=backend)
@@ -598,6 +612,7 @@ def remix_audio_to_flp(
                     style=style,
                     root_midi=root_808 if include_bass and graft_808 is None else None,
                     parts=_DRUM_PARTS if include_drums else (),
+                    overwrite=True if dry_run else overwrite,
                 )
             except Exception as exc:  # noqa: BLE001 - fall back to stock FL generators
                 log.info("One-shot synthesis failed: %s", exc)

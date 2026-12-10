@@ -538,6 +538,10 @@ def register_compact_routers(
         if not members:
             continue
         fn, description, annotations = _make_router(rdef, members, journal)
-        mcp.add_tool(fn, name=rdef.name, title=rdef.title, description=description, annotations=annotations)
+        router_meta = next((s.meta for s in members if s.meta), None)
+        mcp.add_tool(
+            fn, name=rdef.name, title=rdef.title, description=description,
+            annotations=annotations, meta=router_meta,
+        )
         enabled_routers.append(rdef.name)
     return enabled_routers

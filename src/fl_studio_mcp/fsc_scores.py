@@ -105,23 +105,32 @@ def _plausible(notes: list[dict[str, Any]], legacy: bool) -> bool:
 def decode_score_notes(raw: bytes, *, fl_version: str | None = None, ppq: int = 96,
                        beats_per_bar: float = 4.0) -> tuple[str, list[dict[str, Any]]]:
     """Decode an event-224 payload. Returns `(record_layout, notes)`, layout `"24"` or `"20"`."""
+    if isinstance(ppq, bool) or not isinstance(ppq, int) or ppq <= 0:
+        raise ValueError(f"ppq must be a positive integer, got {ppq!r}")
+    bpb = _finite(beats_per_bar, "beats_per_bar")
+    if bpb <= 0:
+        raise ValueError(f"beats_per_bar must be > 0, got {beats_per_bar!r}")
     raw = bytes(raw)
     if not raw:
         return "24", []
     fits24, fits20 = len(raw) % 24 == 0, len(raw) % 20 == 0
     if not (fits24 or fits20):
         raise ValueError(f"Score note payload of {len(raw)} bytes matches neither the 24- nor the 20-byte layout")
-    if max(len(raw) // 24 if fits24 else 0, len(raw) // 20 if fits20 else 0) > _MAX_NOTES:
-        raise ValueError("Score exceeds the 100000-note limit")
     version = _version_tuple(fl_version)
     prefer_legacy = fits20 and (not fits24 or (bool(version) and version < _LEGACY_VERSION_LIMIT))
     order = (True, False) if prefer_legacy else (False, True)
+    exceeded_limit = False
     for legacy in order:
         if (legacy and not fits20) or (not legacy and not fits24):
             continue
-        notes = (_decode_legacy if legacy else _decode_modern)(raw, ppq, beats_per_bar)
+        if len(raw) // (20 if legacy else 24) > _MAX_NOTES:
+            exceeded_limit = True
+            continue
+        notes = (_decode_legacy if legacy else _decode_modern)(raw, ppq, bpb)
         if _plausible(notes, legacy):
             return ("20" if legacy else "24"), notes
+    if exceeded_limit:
+        raise ValueError("Score exceeds the 100000-note limit")
     raise ValueError("Score note records failed validation in both the 24- and 20-byte layouts")
 
 
@@ -346,7 +355,7 @@ def staging_score_path(name: str = "fLMCP_Score") -> Path:
     stem = str(name or "").strip()
     if stem.lower().endswith(".fsc"):
         stem = stem[:-4]
-    stem = _SAFE_NAME_RE.sub("_", stem).strip(" ._")[:96] or "fLMCP_Score"
+    stem = _SAFE_NAME_RE.sub("_", stem).strip(" ._")[:96].strip(" ._") or "fLMCP_Score"
     if stem.upper().split(".")[0] in {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)),
                                        *(f"LPT{i}" for i in range(1, 10))}:
         stem = "_" + stem

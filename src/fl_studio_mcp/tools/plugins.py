@@ -587,8 +587,8 @@ def register(tools: ToolRegistrar) -> None:
         ] = True,
         max_files: Annotated[
             int,
-            Field(description="Maximum number of files examined in this pass (>= 1, default 2000); unchanged files (same path, mtime, size) are skipped and deleted files pruned."),
-        ] = 2000,
+            Field(description="Maximum number of files examined in this pass (>= 1, default 8000); unchanged files (same path, mtime, size) are skipped and deleted files pruned."),
+        ] = 8000,
     ) -> dict[str, Any]:
         """Scan `.fst` presets and `.flp` projects offline and (re)build the local Patch Mine index of plugin states, tagged by plugin, kind and sound role.
 

@@ -136,6 +136,9 @@ def decode_automation_envelope(raw: bytes, *, beats_per_bar: float = 4.0) -> dic
     and bars (`bar`, 0-based). `delta_beats` and `raw_header`/`raw_tail` (hex) make
     the result re-encodable byte for byte with `encode_automation_envelope`.
     """
+    bpb = _finite(beats_per_bar, "beats_per_bar")
+    if bpb <= 0:
+        raise ValueError(f"beats_per_bar must be > 0, got {beats_per_bar!r}")
     raw = bytes(raw)
     if len(raw) < HEADER_SIZE:
         raise ValueError(f"Automation envelope is {len(raw)} bytes; the header alone is {HEADER_SIZE}")
@@ -149,10 +152,12 @@ def decode_automation_envelope(raw: bytes, *, beats_per_bar: float = 4.0) -> dic
     position = 0.0
     for i in range(count):
         delta, value, tension, mode, r1, r2, sign = struct.unpack_from("<ddfBBBB", raw, HEADER_SIZE + POINT_SIZE * i)
+        if not (math.isfinite(delta) and math.isfinite(value) and math.isfinite(tension)):
+            raise ValueError(f"Automation point {i} contains non-finite float values")
         position += delta
         point = {
             "position_beats": position,
-            "bar": position / beats_per_bar,
+            "bar": position / bpb,
             "delta_beats": delta,
             "value": value,
             "tension": tension,
@@ -234,16 +239,17 @@ def encode_automation_envelope(
         tension = _finite(point.get("tension", 0.0), f"point {i} tension")
         if not -1.0 <= tension <= 1.0:
             raise ValueError(f"point {i} tension must be within -1..1, got {tension}")
-        mode = _mode_code(point.get("mode_code", point.get("mode")))
-        if "delta_beats" in point:
+        mode_raw = point.get("mode_code") if point.get("mode_code") is not None else point.get("mode")
+        mode = _mode_code(mode_raw)
+        if point.get("delta_beats") is not None:
             delta = _finite(point["delta_beats"], f"point {i} delta_beats")
             if delta < 0 or (i == 0 and delta != 0):
                 raise ValueError(f"point {i} delta_beats must be >= 0 (and 0 for the first point)")
             position = previous + delta
         else:
-            if "position_beats" in point:
+            if point.get("position_beats") is not None:
                 position = _finite(point["position_beats"], f"point {i} position_beats")
-            elif "bar" in point:
+            elif point.get("bar") is not None:
                 position = _finite(point["bar"], f"point {i} bar") * bpb
             else:
                 raise ValueError(f"point {i} needs `position_beats` or `bar`")
@@ -258,8 +264,13 @@ def encode_automation_envelope(
         sign = _sign_flag(i, tension) if sign is None else int(sign)
         if not 0 <= sign <= 255:
             raise ValueError(f"point {i} tension_sign must be a byte")
-        r1, r2 = (point.get("reserved") or (0, 0))
-        out.append(struct.pack("<ddfBBBB", delta, value, tension, mode, int(r1), int(r2), sign))
+        reserved = point.get("reserved") or (0, 0)
+        if not isinstance(reserved, (list, tuple)) or len(reserved) != 2:
+            raise ValueError(f"point {i} reserved must be a 2-byte pair")
+        r1, r2 = int(reserved[0]), int(reserved[1])
+        if not (0 <= r1 <= 255 and 0 <= r2 <= 255):
+            raise ValueError(f"point {i} reserved bytes must be 0..255")
+        out.append(struct.pack("<ddfBBBB", delta, value, tension, mode, r1, r2, sign))
         previous = position
     out.append(_as_bytes(raw_tail, DEFAULT_TAIL))
     return b"".join(out)
@@ -353,16 +364,28 @@ def iter_automation_envelopes(data: bytes) -> list[dict[str, Any]]:
     """Find every `ev 234` envelope in FLP bytes: `[{channel, name, raw}]`, `raw` being the payload."""
     if len(data) < 22 or data[:4] != b"FLhd":
         raise ValueError("Expected an FLhd project header")
+    hsize = struct.unpack_from("<I", data, 4)[0]
+    if hsize != 6 or data[14:18] != b"FLdt":
+        raise ValueError("Unsupported FLhd header or missing FLdt chunk")
+    dt_len = struct.unpack_from("<I", data, 18)[0]
+    if 22 + dt_len > len(data):
+        raise ValueError("Incomplete FLdt chunk")
     found = []
     channel: int | None = None
     name: str | None = None
-    for key, payload in flp_parser._events(memoryview(data)[22:]):
-        if key == 64:
+    unicode = True
+    for key, payload in flp_parser._events(memoryview(data)[22:22 + dt_len]):
+        if key == 199:
+            ver_text = bytes(payload).decode("ascii", "replace").rstrip("\0")
+            nums = tuple(int(v) for v in __import__("re").findall(r"\d+", ver_text)[:3])
+            if nums:
+                unicode = nums >= (11, 5)
+        elif key == 64:
             channel, name = int.from_bytes(payload, "little"), None
         elif key in (65, 99, 233, 236):
             channel = None
         elif key in (192, 203) and channel is not None:
-            name = flp_parser._string(payload, True)
+            name = flp_parser._string(payload, unicode)
         elif key == 234:
             found.append({"channel": channel, "name": name, "raw": bytes(payload)})
     return found

@@ -344,7 +344,9 @@ _JS = r"""
         applyToolResult(res);
         if (!(res && res.isError)) {
           var sc = res && res.structuredContent;
-          if (kind === "diff" && sc && typeof sc === "object" && sc.version_a && sc.version_b) {
+          if (sc && typeof sc === "object" && sc.ok === false) {
+            toast(sc.hint || sc.error || (label + " skipped"), true);
+          } else if (kind === "diff" && sc && typeof sc === "object" && sc.version_a && sc.version_b) {
             toast("Diff " + sc.version_a + " → " + sc.version_b + " ready");
           } else {
             toast(label + " done");

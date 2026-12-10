@@ -257,6 +257,29 @@ def test_transcribe_recovers_synth_loop(tmp_path, style, bpm, sr):
 
 
 @needs_dsp
+def test_transcribe_reports_triplet_swing(tmp_path):
+    sr = 44100
+    bpm = 120.0
+    step16 = 60.0 / bpm / 4.0
+    hat_path = tmp_path / "hat.wav"
+    audio_synth.synthesize_hihat(hat_path, sample_rate=sr)
+    hat, _ = _read(hat_path)
+    total = int(sr * (step16 * 32 + 0.5))
+    buf = np.zeros((total, 2), dtype=np.float64)
+    # Place 16ths with odd steps delayed by 1/3 step (triplet swing = 66.7%).
+    for step in range(32):
+        t = (step + (1.0 / 3.0 if step % 2 == 1 else 0.0)) * step16
+        i0 = int(round(t * sr))
+        n = min(len(hat), total - i0)
+        if n > 0:
+            buf[i0:i0 + n] += hat[:n] * 0.7
+    swung = tmp_path / "swung.wav"
+    sf.write(str(swung), buf, sr, subtype="PCM_24")
+    res = drum_transcribe.transcribe_drum_stem(swung, bpm=bpm, bars=2)
+    assert 62.0 <= res["estimated_groove_swing"] <= 71.0
+
+
+@needs_dsp
 def test_transcribe_with_given_tempo_and_32_grid(tmp_path):
     loop = _make_loop(tmp_path, "trap", 128.0)
     res = drum_transcribe.transcribe_drum_stem(loop, bpm=128.0, bars=2, quantize_grid=32)

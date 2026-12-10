@@ -69,18 +69,18 @@ def _make_journal() -> ActionJournal:
     explicit = os.environ.get("FLMCP_JOURNAL_PATH", "").strip()
     default_path_fn = getattr(action_journal, "default_journal_path", None)
     if not (persist or explicit) or default_path_fn is None:
-        return ActionJournal()
+        return ActionJournal(persist=False)
     try:
         path = explicit or default_path_fn()
         params = inspect.signature(ActionJournal).parameters
         key = next((k for k in ("path", "persist_path", "journal_path") if k in params), None)
         if key is None:
             log.warning("ActionJournal has no path parameter; journal stays in memory")
-            return ActionJournal()
+            return ActionJournal(persist=False)
         return ActionJournal(**{key: path})
     except Exception as exc:  # never let a bad journal path stop the server
         log.warning("journal persistence disabled: %s", exc)
-        return ActionJournal()
+        return ActionJournal(persist=False)
 
 
 def _register_session_console(mcp: MCPServer) -> None:

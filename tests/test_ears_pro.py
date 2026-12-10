@@ -433,6 +433,47 @@ def test_resolve_role_targets(tmp_path):
         pm.resolve_role_targets(mem, "kazoo")
 
 
+def test_ears_pro_eof_marker_inf_sample_and_malformed_memory(tmp_path):
+    np, sf = _audio()
+    from fl_studio_mcp.tools import mixer as mixer_tools
+    from test_fl_windows import Registrar
+
+    sr = 48000
+    t = np.linspace(0, 1.0, sr, endpoint=False)
+    sig = 0.25 * np.sin(2 * np.pi * 440.0 * t).astype(np.float32)
+    wav = tmp_path / "mix.wav"
+    sf.write(str(wav), np.stack([sig, sig], axis=1), sr, subtype="FLOAT")
+
+    # Near-EOF marker rounds to `frames` and must be skipped instead of crashing.
+    sec = ep.analyze_sections(wav, markers=[0.0, 0.999999])
+    assert len(sec["sections"]) == 1
+
+    # Single +Inf float sample must not turn every spectral band into -150 dB floor.
+    inf_sig = sig.copy()
+    inf_sig[100] = np.float32(np.inf)
+    inf_wav = tmp_path / "inf.wav"
+    sf.write(str(inf_wav), np.stack([inf_sig, inf_sig], axis=1), sr, subtype="FLOAT")
+    spec = ep.band_spectrum(inf_wav)
+    assert max(spec["relative_db"]) > -60.0
+
+    # mixer_analyze_sections must refuse non-.png paths and input-audio collisions.
+    reg = Registrar()
+    mixer_tools.register(reg)
+    fn = reg.tools["mixer_analyze_sections"]
+    with pytest.raises(ValueError, match="\\.png"):
+        fn(audio_path=str(wav), bpm=120.0, spectrogram_png=str(wav))
+    existing_png = tmp_path / "exists.png"
+    existing_png.write_bytes(b"old")
+    with pytest.raises(FileExistsError):
+        fn(audio_path=str(wav), bpm=120.0, spectrogram_png=str(existing_png))
+
+    # Malformed non-string flp_path in project memory must not crash load/normalize.
+    bad = tmp_path / "bad.flmcp.json"
+    bad.write_text('{"flp_path": true, "project_name": 123}', encoding="utf-8")
+    loaded = pm.load_memory(path=bad)
+    assert loaded["project_name"] == "untitled" and loaded["flp_path"] is None
+
+
 def test_modules_import_without_heavy_deps():
     import subprocess
     import sys

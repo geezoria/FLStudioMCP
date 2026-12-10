@@ -647,7 +647,8 @@ def transcribe_drum_stem(
             offsets.append(pos - k)
     swing_fraction = float(np.median(offsets)) if len(offsets) >= 2 else 0.0
     swing_fraction = max(-0.5, min(1.0, swing_fraction))
-    swing_percent = round(50.0 + 25.0 * swing_fraction, 1)
+    # On a 2-sixteenth pair, straight off-beat sits at 1/2 (50%), triplet at 2/3 (+1/3 step = 66.7%).
+    swing_percent = round(50.0 + 50.0 * swing_fraction, 1)
 
     if dropped:
         warnings.append(f"{dropped} hit(s) after bar {bars} were dropped")

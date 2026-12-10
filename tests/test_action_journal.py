@@ -215,7 +215,12 @@ def test_journal_persists_across_restarts(monkeypatch, tmp_path):
     assert entries[e2.id].checkpoint == "cp-7"
     assert j2.record("pattern_rename", {"index": 1}, result={"ok": True}).id == 4
 
-    done = j2.rollback(entry_id=e2.id, dry_run=False)  # newer fl_undo/manual rows are skipped
+    # Persisted entries from a prior server session require explicit allow_prior_session=True.
+    blocked = j2.rollback(entry_id=e2.id, dry_run=False)
+    assert not blocked["ok"] and e2.id in blocked["skipped"] and restored == []
+    assert any(r.get("reason") == action_journal.PRIOR_SESSION_REASON for r in blocked["results"])
+
+    done = j2.rollback(entry_id=e2.id, dry_run=False, allow_prior_session=True)  # newer fl_undo/manual rows are skipped
     assert done["skipped"] == [4, 3] and restored == ["cp-7"]
     j3 = ActionJournal(persist_path=path)
     assert {e["id"]: e["rolled_back"] for e in j3.history()["entries"]}[e2.id] is True
@@ -264,6 +269,7 @@ def test_invalid_rows_are_skipped_on_load(monkeypatch, tmp_path):
         {"id": 4, "tool": "a", "strategy": "bogus"},
         {"id": 5, "tool": "a", "strategy": "inverse", "inverse": None},
         {"id": 6, "tool": "a", "strategy": "checkpoint"},
+        {"id": 7, "tool": "a", "strategy": ["unhashable"]},
         "nope",
     ]}), encoding="utf-8")
     j = ActionJournal(persist_path=path)

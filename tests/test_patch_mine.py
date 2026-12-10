@@ -2,17 +2,17 @@
 
 from __future__ import annotations
 
-import os
 import struct
 from pathlib import Path
 
 import pytest
 
-from fl_studio_mcp import flp_builder, flp_parser, flp_writer, patch_mine as pm
+from fl_studio_mcp import flp_builder, flp_parser, flp_writer, patch_mine as pm, paths
 
 enc = flp_writer._encode_event
 
-FL_DATA = Path(os.environ.get("FLMCP_FL_INSTALL_DIR", r"C:\Program Files\Image-Line\FL Studio 2026")) / "Data"
+_FL_INSTALL = paths.fl_install_dir()
+FL_DATA = (_FL_INSTALL / "Data") if _FL_INSTALL is not None else Path("__missing__")
 
 
 # ---------------------------------------------------------------------------

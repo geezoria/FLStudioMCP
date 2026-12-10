@@ -383,7 +383,11 @@ def test_full_lifecycle_preview_commit_diff_rollback(tmp_path):
         mgr.commit(tx)
 
     store = flp_transaction.store_dir(proj)
-    assert store == tmp_path / ".flmcp" / "versions" / "Song"
+    assert store.parent == tmp_path / ".flmcp" / "versions"
+    assert store.name.startswith("Song_") and len(store.name) == len("Song_") + 12
+    # Distinct filenames with identical sanitized stems must never share a version store.
+    assert flp_transaction.store_dir(tmp_path / "My Beat.flp") != flp_transaction.store_dir(tmp_path / "My_Beat.flp")
+    assert flp_transaction.store_dir(tmp_path / "東京.flp") != flp_transaction.store_dir(tmp_path / "大阪.flp")
     manifest = json.loads((store / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["head"] == "v0002"
     assert [v["kind"] for v in manifest["versions"]] == ["base", "commit"]

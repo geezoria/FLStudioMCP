@@ -545,15 +545,16 @@ def decode_ev225(raw: bytes | memoryview) -> list[dict[str, Any]]:
 
 
 def merge_ev225_records(existing_ev225: bytes, preset_ev225: bytes, *, target_insert: int,
-                        slot_offset: int = 0) -> bytes:
+                        slot_offset: int = 0, target_base: int | None = None) -> bytes:
     """Merge a preset's `ev 225` records into a project's single `ev 225` payload.
 
     Every preset record moves to mixer track `target_insert`. Per-slot records shift by
     `slot_offset` (records that would land past slot 9 are dropped); track-level records
     (volume, pan, EQ, sends) keep slot 0. Records use the project's parameter base
-    (`0x7000` for FL 2024+). A preset record whose `(insert, slot, param)` already exists
-    replaces its value in place, so the result has no duplicate keys from the preset.
-    Global records (outside the plugin range) of the preset are ignored.
+    (`0x7000` for FL 2024+, or explicit `target_base` for legacy projects). A preset
+    record whose `(insert, slot, param)` already exists replaces its value in place, so
+    the result has no duplicate keys from the preset. Global records (outside the plugin
+    range) of the preset are ignored.
     """
     if not 0 <= int(target_insert) <= _MAX_TRACKS - 1:
         raise ValueError(f"target_insert must be 0..{_MAX_TRACKS - 1}, got {target_insert}")
@@ -561,7 +562,7 @@ def merge_ev225_records(existing_ev225: bytes, preset_ev225: bytes, *, target_in
         raise ValueError(f"slot_offset must be 0..{_MAX_SLOTS - 1}, got {slot_offset}")
     existing = _ev225_records(existing_ev225 or b"")
     preset = _ev225_records(preset_ev225 or b"")
-    target_base = _ev225_base(existing) or _PLUG_BASE_MODERN
+    eff_target_base = target_base if target_base is not None else (_ev225_base(existing) or _PLUG_BASE_MODERN)
     preset_base = _ev225_base(preset)
     out = [list(rec) for rec in existing]
     position = {rec[1]: i for i, rec in enumerate(existing)}
@@ -576,7 +577,7 @@ def merge_ev225_records(existing_ev225: bytes, preset_ev225: bytes, *, target_in
             slot += int(slot_offset)
             if slot >= _MAX_SLOTS:
                 continue
-        new_pid = ((target_base + (int(target_insert) << 6) + slot) << 16) | offset
+        new_pid = ((eff_target_base + (int(target_insert) << 6) + slot) << 16) | offset
         if new_pid in position:
             out[position[new_pid]][2] = value
         else:
@@ -750,7 +751,10 @@ def build_grafted_channel_events(index: int, graft: dict[str, Any], *, name: str
     placed = False
     for key, payload, raw in flp_parser._iter_raw_events(memoryview(base)):
         if key == 21 and ch_type is not None and kind == "generator" and ch_type not in (0, 4):
-            out += enc(21, int(ch_type))
+            ct = int(ch_type)
+            if not 0 <= ct <= 255:
+                raise ValueError(f"ch_type must be 0..255, got {ch_type!r}")
+            out += enc(21, ct)
         elif key == 212:
             out += enc(212, ev212)
         elif key == 128 and color_bgr is not None:
@@ -869,12 +873,15 @@ def _connect_rw(db: Path) -> sqlite3.Connection:
 
 
 def _connect_ro(db: Path) -> sqlite3.Connection:
+    conn: sqlite3.Connection | None = None
     try:
         conn = sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=10)
         conn.execute("PRAGMA busy_timeout=10000")
         conn.execute("SELECT 1 FROM patches LIMIT 1")
         return conn
     except sqlite3.OperationalError:
+        if conn is not None:
+            conn.close()
         # A WAL database without its -shm file can't always open read-only.
         conn = sqlite3.connect(str(db), timeout=10)
         conn.execute("PRAGMA busy_timeout=10000")
@@ -955,7 +962,7 @@ def _store(conn: sqlite3.Connection, path: str, origin: str, harvest: dict[str, 
 
 
 def index_patches(roots: Iterable[str | Path] | None = None, *, include_factory: bool = True,
-                  include_user: bool = True, include_flps: bool = True, max_files: int = 2000,
+                  include_user: bool = True, include_flps: bool = True, max_files: int = 8000,
                   db_path: str | Path | None = None) -> dict[str, Any]:
     """Index channel and mixer-chain patches from local `.fst` / `.flp` files.
 

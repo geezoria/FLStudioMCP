@@ -24,6 +24,7 @@ import math
 import os
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -69,10 +70,6 @@ _CHANNELS = 2
 _BYTES_PER_SAMPLE = 4
 _FALLBACK_SAMPLE_RATE = 44100
 
-# Completion handlers whose activation timed out. COM may still call them later, so
-# they (and their event handles) must outlive the call instead of being collected.
-_ABANDONED_HANDLERS: list[Any] = []
-
 
 # ---------------------------------------------------------------------------
 # Structures (identical layout on 32- and 64-bit Python)
@@ -111,6 +108,7 @@ class PROPVARIANT(ctypes.Structure):
 
 
 class WAVEFORMATEX(ctypes.Structure):
+    _layout_ = "ms"  # silence Python 3.15+ _pack_ deprecation; sizeof == 18 everywhere
     _pack_ = 1  # mmreg.h packs WAVEFORMATEX to 1 byte: sizeof == 18
     _fields_ = [
         ("wFormatTag", ctypes.c_uint16),
@@ -312,12 +310,18 @@ def find_fl_pid_windows() -> int | None:
 # ---------------------------------------------------------------------------
 
 
+_ACTIVE_LOCK = threading.Lock()
+_ACTIVE_HANDLERS: set[_CompletionHandler] = set()
+
+
 class _CompletionHandler:
     """Minimal free-threaded COM object that signals a Win32 event on completion.
 
     Exposes IUnknown, IActivateAudioInterfaceCompletionHandler and IAgileObject (the
     activation completes on an MTA worker thread, which requires an agile handler).
-    Its lifetime is owned by Python, so Release never frees anything.
+    The handler pins itself in `_ACTIVE_HANDLERS` (along with the activation payload)
+    until BOTH Python is done AND COM's reference count drops to 0, preventing any
+    use-after-free or closed-handle race across cyclic GC or cancellation.
     """
 
     def __init__(self) -> None:
@@ -334,7 +338,10 @@ class _CompletionHandler:
         self.event = self._k32.CreateEventW(None, True, False, None)  # manual reset, unsignaled
         if not self.event:
             raise OSError(f"CreateEventW failed (error {ctypes.get_last_error()})")
-        self._refs = 1
+        self._refs = 1  # Python's initial ownership ref
+        self._python_done = False
+        self._pinned_payload: Any = None
+        self._deferred_op_ptr: int = 0
         self.completed = False
         self._iids = {
             uuid.UUID(IID_IUNKNOWN).bytes_le,
@@ -372,13 +379,38 @@ class _CompletionHandler:
     def pointer(self) -> int:
         return ctypes.addressof(self._obj)
 
+    def pin_for_com(self, payload: Any) -> None:
+        with _ACTIVE_LOCK:
+            self._pinned_payload = payload
+            _ACTIVE_HANDLERS.add(self)
+
+    def _finalize_locked(self) -> None:
+        if self.event:
+            try:
+                self._k32.CloseHandle(self.event)
+            except Exception:  # pragma: no cover
+                pass
+            self.event = None
+        if self._deferred_op_ptr:
+            op = self._deferred_op_ptr
+            self._deferred_op_ptr = 0
+            try:
+                _release(op)
+            except Exception:  # pragma: no cover
+                pass
+        self._pinned_payload = None
+        self._vtbl = None  # break bound-method reference cycle cleanly
+        self._obj = None
+        _ACTIVE_HANDLERS.discard(self)
+
     def _query_interface(self, this, riid, ppv) -> int:
         try:
             if not ppv:
                 return E_POINTER
             if riid and ctypes.string_at(riid, 16) in self._iids:
                 ppv[0] = this
-                self._refs += 1
+                with _ACTIVE_LOCK:
+                    self._refs += 1
                 return S_OK
             ppv[0] = None
             return E_NOINTERFACE
@@ -386,17 +418,24 @@ class _CompletionHandler:
             return E_NOINTERFACE
 
     def _add_ref(self, this) -> int:
-        self._refs += 1
-        return self._refs
+        with _ACTIVE_LOCK:
+            self._refs += 1
+            return self._refs
 
     def _release(self, this) -> int:
-        self._refs = max(0, self._refs - 1)
-        return self._refs
+        with _ACTIVE_LOCK:
+            self._refs = max(0, self._refs - 1)
+            refs = self._refs
+            if refs == 0 and self._python_done:
+                self._finalize_locked()
+            return refs
 
     def _activate_completed(self, this, operation) -> int:
         self.completed = True
         try:
-            self._k32.SetEvent(self.event)
+            ev = self.event
+            if ev:
+                self._k32.SetEvent(ev)
         except Exception:  # pragma: no cover
             pass
         return S_OK
@@ -404,10 +443,20 @@ class _CompletionHandler:
     def wait(self, timeout_ms: int) -> bool:
         return self._k32.WaitForSingleObject(self.event, timeout_ms) == WAIT_OBJECT_0
 
+    def finish_python(self, *, defer_op_ptr: int = 0) -> None:
+        """Release Python's ownership ref; cleans up now if COM already released, else on COM's last Release."""
+        with _ACTIVE_LOCK:
+            if self._python_done:
+                return
+            self._python_done = True
+            if defer_op_ptr:
+                self._deferred_op_ptr = defer_op_ptr
+            self._refs = max(0, self._refs - 1)
+            if self._refs == 0:
+                self._finalize_locked()
+
     def close(self) -> None:
-        if self.event:
-            self._k32.CloseHandle(self.event)
-            self.event = None
+        self.finish_python()
 
 
 # ---------------------------------------------------------------------------
@@ -420,7 +469,8 @@ def _activate_process_loopback_client(pid: int, timeout_ms: int = ACTIVATION_TIM
     pv, params = make_activation_params(pid)
     handler = _CompletionHandler()
     op_ptr = ctypes.c_void_p()
-    abandoned = False
+    in_flight = False
+    completed = False
     try:
         mmdev = ctypes.WinDLL("mmdevapi")  # type: ignore[attr-defined]
         fn = mmdev.ActivateAudioInterfaceAsync
@@ -433,6 +483,7 @@ def _activate_process_loopback_client(pid: int, timeout_ms: int = ACTIVATION_TIM
             ctypes.POINTER(ctypes.c_void_p),
         ]
         iid_client = _guid(IID_IAUDIOCLIENT)
+        handler.pin_for_com((pv, params, op_ptr))
         hr = fn(
             VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
             ctypes.byref(iid_client),
@@ -441,11 +492,10 @@ def _activate_process_loopback_client(pid: int, timeout_ms: int = ACTIVATION_TIM
             ctypes.byref(op_ptr),
         )
         _check_hr(hr, "ActivateAudioInterfaceAsync(VAD\\Process_Loopback)")
+        in_flight = True
         if not handler.wait(timeout_ms):
-            # COM still holds our handler: keep it (and params) alive forever.
-            abandoned = True
-            _ABANDONED_HANDLERS.append((handler, pv, params))
             raise TimeoutError(f"Process loopback activation did not complete within {timeout_ms} ms")
+        completed = True
         activate_hr = ctypes.c_long(0)
         unk = ctypes.c_void_p()
         _check_hr(
@@ -459,11 +509,29 @@ def _activate_process_loopback_client(pid: int, timeout_ms: int = ACTIVATION_TIM
             _check_hr(activate_hr.value, f"process loopback activation for PID {pid}")
         if not unk.value:
             raise OSError("Process loopback activation returned no IAudioClient")
-        return int(unk.value)
+        client = ctypes.c_void_p()
+        try:
+            _check_hr(
+                _vcall(unk.value, 0, ctypes.c_long,
+                       (ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)),
+                       ctypes.byref(iid_client), ctypes.byref(client)),
+                "IUnknown.QueryInterface(IAudioClient)",
+            )
+        finally:
+            _release(unk.value)
+        if not client.value:
+            raise OSError("QueryInterface(IAudioClient) returned null")
+        return int(client.value)
     finally:
-        if not abandoned:
+        if completed:
             _release(op_ptr.value)
-            handler.close()
+            handler.finish_python()
+        elif in_flight:
+            # Keep handler, payload, event handle and op_ptr alive until COM's final Release.
+            handler.finish_python(defer_op_ptr=int(op_ptr.value or 0))
+        else:
+            _release(op_ptr.value)
+            handler.finish_python()
 
 
 def _initialize_client(client_ptr: int, sample_rate: int) -> None:
@@ -557,7 +625,7 @@ def _pump_capture(cap_ptr: int, seconds: float, sample_rate: int) -> tuple[bytes
         if next_packet_size() == 0:
             time.sleep(0.01)
             continue
-        while pkt_len.value > 0 and captured_frames < target_frames:
+        while pkt_len.value > 0 and captured_frames < target_frames and time.monotonic() < deadline:
             _check_hr(
                 _vcall(cap_ptr, 3, ctypes.c_long,
                        (ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.UINT),
@@ -567,8 +635,9 @@ def _pump_capture(cap_ptr: int, seconds: float, sample_rate: int) -> tuple[bytes
                        ctypes.byref(flags), ctypes.byref(dev_pos), ctypes.byref(qpc_pos)),
                 "GetBuffer",
             )
+            got_frames = int(n_frames.value)
             try:
-                keep = min(int(n_frames.value), target_frames - captured_frames)
+                keep = min(got_frames, target_frames - captured_frames)
                 if keep > 0:
                     if (flags.value & AUDCLNT_BUFFERFLAGS_SILENT) or not data_ptr.value:
                         chunks.append(b"\x00" * (keep * frame_bytes))
@@ -578,6 +647,8 @@ def _pump_capture(cap_ptr: int, seconds: float, sample_rate: int) -> tuple[bytes
                     captured_frames += keep
             finally:
                 _vcall(cap_ptr, 4, ctypes.c_long, (wintypes.UINT,), n_frames.value)
+            if got_frames == 0:
+                break
             next_packet_size()
 
     if captured_frames < target_frames:

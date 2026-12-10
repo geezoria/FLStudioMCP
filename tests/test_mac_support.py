@@ -502,12 +502,21 @@ def test_reopen_project_validates_path(tmp_path):
     flp.write_bytes(b"FLhd")
     with pytest.raises(ValueError, match="wait_load_sec"):
         fl_windows.reopen_project_in_fl(flp, wait_load_sec="soon")
+    with pytest.raises(ValueError, match="wait_load_sec"):
+        fl_windows.reopen_project_in_fl(flp, wait_load_sec=float("inf"))
 
 
 def test_reopen_project_on_macos_uses_open_document(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
     flp = tmp_path / "Beat.flp"
     flp.write_bytes(b"FLhd")
-    cmds = _popen_recorder(monkeypatch)
+    cmds = []
+    monkeypatch.setattr(
+        fl_windows.subprocess,
+        "run",
+        lambda cmd, **kw: cmds.append(cmd) or SimpleNamespace(returncode=0, stdout="", stderr=""),
+    )
     monkeypatch.setattr(fl_windows.sys, "platform", "darwin")
     monkeypatch.setattr(fl_render, "executable",
                         lambda: Path("/Applications/FL Studio 2025.app/Contents/MacOS/OsxFL"))
@@ -520,6 +529,14 @@ def test_reopen_project_on_macos_uses_open_document(tmp_path, monkeypatch):
     fl_windows.reopen_project_in_fl(flp)
     assert cmds[-1][:3] == ["open", "-a", "FL Studio"]
 
+    monkeypatch.setattr(
+        fl_windows.subprocess,
+        "run",
+        lambda cmd, **kw: SimpleNamespace(returncode=1, stdout="", stderr="Unable to find application"),
+    )
+    err = fl_windows.reopen_project_in_fl(flp)
+    assert err["ok"] is False and err["triggered"] is False and "Unable to find" in err["error"]
+
 
 def test_reopen_project_on_windows(tmp_path, monkeypatch):
     flp = tmp_path / "Beat.flp"
@@ -528,6 +545,13 @@ def test_reopen_project_on_windows(tmp_path, monkeypatch):
     cmds = _popen_recorder(monkeypatch)
     monkeypatch.setattr(fl_windows.sys, "platform", "win32")
     monkeypatch.setattr(fl_render, "executable", lambda: exe)
+    monkeypatch.setattr(fl_render, "fl_instance_count", lambda: 1)
+    # Must refuse to spawn a duplicate FL64.exe while FL Studio is already running!
+    running = fl_windows.reopen_project_in_fl(flp)
+    assert running["ok"] is False and running["error"] == "fl_already_running_windows"
+    assert cmds == []
+
+    monkeypatch.setattr(fl_render, "fl_instance_count", lambda: 0)
     titles = iter([None, "Untitled - FL Studio", "Beat.flp - FL Studio 2026"])
     monkeypatch.setattr(fl_windows, "fl_main_window_title", lambda: next(titles))
     monkeypatch.setattr(fl_windows.time, "sleep", lambda s: None)
@@ -552,6 +576,7 @@ def test_reopen_project_reports_timeout_and_unsupported_platform(tmp_path, monke
     flp.write_bytes(b"FLhd")
     _popen_recorder(monkeypatch)
     monkeypatch.setattr(fl_windows.sys, "platform", "win32")
+    monkeypatch.setattr(fl_render, "fl_instance_count", lambda: 0)
     monkeypatch.setattr(fl_render, "executable", lambda: tmp_path / "FL64.exe")
     monkeypatch.setattr(fl_windows, "fl_main_window_title", lambda: "Other.flp - FL Studio")
     monkeypatch.setattr(fl_windows.time, "sleep", lambda s: None)

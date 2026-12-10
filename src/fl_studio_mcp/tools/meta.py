@@ -431,6 +431,10 @@ def register(
             bool,
             Field(description="Explicit opt-in required before invoking FL Studio's unscoped global `project.undo` (default False, because global Undo can also revert manual edits you made in FL after the tool call). Scoped mix checkpoints and deterministic inverse actions run without this flag."),
         ] = False,
+        allow_prior_session: Annotated[
+            bool,
+            Field(description="Explicit opt-in required before rolling back persisted journal entries loaded from an earlier server session (default False, preventing accidental edits if a different FL project is now open)."),
+        ] = False,
         dry_run: Annotated[
             bool,
             Field(description="If True (default), preview the rollback plan and strategy per entry without touching FL Studio; set False to execute."),
@@ -441,7 +445,8 @@ def register(
         Always inspect the `dry_run=True` preview first (or call `fl_history`). Entries with an
         automatic mix checkpoint restore via verified `mix_checkpoint_restore`; added FX effects
         bypass their slot; other FL edits invoke `project.undo` only when `allow_global_undo=True`
-        is passed (protecting manual FL edits). Manual/external actions (file exports, saves,
+        is passed (protecting manual FL edits). Persisted entries from a prior server session
+        require `allow_prior_session=True`. Manual/external actions (file exports, saves,
         playback) are flagged rather than guessed.
         """
         return active_journal.rollback(
@@ -450,6 +455,7 @@ def register(
             dry_run=dry_run,
             allow_fl_undo=allow_fl_undo,
             allow_global_undo=allow_global_undo,
+            allow_prior_session=allow_prior_session,
         )
 
     @tools.read("Session Console State", meta=session_console.console_tool_meta())
@@ -519,6 +525,20 @@ def register(
             compact = "compact" in (describe_toolsets().get("groups") or {})
         except Exception:  # noqa: BLE001
             compact = True
+        morph: dict[str, Any] | None = None
+        try:
+            from .. import sound_design
+
+            snaps = (sound_design.list_snapshots() or {}).get("snapshots") or []
+            if len(snaps) >= 2:
+                morph = {
+                    "from": snaps[-2].get("name"),
+                    "to": snaps[-1].get("name"),
+                    "amount": 0.0,
+                }
+        except Exception:  # noqa: BLE001
+            morph = None
+
         tool_names = console_tool_names(compact)
         tool_actions = console_tool_actions(compact)
         state: dict[str, Any] = {
@@ -533,6 +553,8 @@ def register(
             "tools": tool_names,
             "tool_actions": tool_actions,
         }
+        if morph is not None:
+            state["morph"] = morph
         if notes:
             state["notes"] = notes
         if include_html:

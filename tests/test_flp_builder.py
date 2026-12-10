@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import struct
 from pathlib import Path
 
@@ -240,10 +239,10 @@ def test_flp_build_via_compact_router(tmp_path, monkeypatch):
 # Patch Mine grafts, Automation Clips and mixer chains
 # ---------------------------------------------------------------------------
 
-FL_PATCHES = (
-    Path(os.environ.get("FLMCP_FL_INSTALL_DIR", r"C:\Program Files\Image-Line\FL Studio 2026"))
-    / "Data" / "Patches"
-)
+from fl_studio_mcp import paths as _paths
+
+_FL_INSTALL = _paths.fl_install_dir()
+FL_PATCHES = (_FL_INSTALL / "Data" / "Patches") if _FL_INSTALL is not None else Path("__missing__")
 SYTRUS_FST = FL_PATCHES / "Plugin presets" / "Generators" / "Sytrus" / "Default subtractive.fst"
 HAS_FL_PRESETS = SYTRUS_FST.is_file() and (FL_PATCHES / "Mixer presets").is_dir()
 

@@ -2456,12 +2456,21 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
             str,
             Field(description="Name of the Fruity Limiter instance fLMCP owns after the EQ (default 'fLMCP Limiter')."),
         ] = "fLMCP Limiter",
+        current_bands: Annotated[
+            list[dict[str, Any]] | None,
+            Field(description="Optional current 7-band Parametric EQ 2 settings from the previous iteration (list of `{band, freq_hz, gain_db, bw_q}`) so incremental step limits and convergence know the existing curve."),
+        ] = None,
+        current_limiter_ceiling_db: Annotated[
+            float | None,
+            Field(description="Optional current Fruity Limiter ceiling in dB (e.g. from the previous iteration's `limiter.ceiling_db`; defaults to 0.0 dB) so convergence detects when the ceiling is already settled."),
+        ] = None,
     ) -> dict[str, Any]:
         """Plan one closed-loop mastering step: 7-band Fruity Parametric EQ 2 gain edits plus a Fruity Limiter ceiling that move a bounce toward a genre or reference curve.
 
         Read-only planner (offline, no FL edits). Apply `eq.edits` to the EQ 2 named
         `owned_eq_tag` and `limiter.ceiling_db` to the limiter named `owned_limiter_tag`
-        (with `plugin_set_param_value`), re-render, and repeat until `converged`.
+        (with `plugin_set_param_value`), re-render, and pass `current_bands` plus
+        `current_limiter_ceiling_db` on the next call until `converged`.
         Gains are dB, frequencies Hz, loudness LUFS.
         """
         from .. import ears_pro
@@ -2473,9 +2482,11 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
             ceiling_dbtp=ceiling_dbtp,
             owned_eq_tag=owned_eq_tag,
             owned_limiter_tag=owned_limiter_tag,
+            current_bands=current_bands,
+            current_limiter_ceiling_db=current_limiter_ceiling_db,
         )
 
-    @tools.read("Analyze Arrangement Sections & Spectrogram")
+    @tools.write("Analyze Arrangement Sections & Spectrogram", idempotent=True)
     def mixer_analyze_sections(
         audio_path: Annotated[
             str,
@@ -2499,24 +2510,46 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
         ] = None,
         spectrogram_png: Annotated[
             str | None,
-            Field(description="Optional output `.png` path for a log-frequency spectrogram of the mix with section lines (1024x384)."),
+            Field(description="Optional output `.png` path (must end in `.png` and differ from input audio) for a log-frequency spectrogram of the mix with section lines (1024x384)."),
         ] = None,
         comparison_png: Annotated[
             str | None,
-            Field(description="Optional output `.png` path for a section energy/loudness chart (mix orange, reference cyan, 1024x400)."),
+            Field(description="Optional output `.png` path (must end in `.png` and differ from input audio) for a section energy/loudness chart (mix orange, reference cyan, 1024x400)."),
         ] = None,
+        overwrite_png: Annotated[
+            bool,
+            Field(description="If True, allow replacing an existing `.png` file at `spectrogram_png` or `comparison_png`; False (default) refuses overwriting existing files."),
+        ] = False,
         include_base64: Annotated[
             bool,
             Field(description="If True, embed the rendered PNGs as base64 strings in the result (renders them in memory even without paths). Default False keeps responses small."),
         ] = False,
     ) -> dict[str, Any]:
-        """Analyze per-section loudness (LUFS), dynamics, stereo width and brightness of a bounce, with section contrast flags and optional PNG renders.
+        """Analyze per-section loudness (LUFS), dynamics, stereo width and brightness of a bounce, with section contrast flags and optional `.png` chart exports.
 
-        Read-only and offline (writes only the optional PNG paths). Use to check that drops hit
-        harder than verses and to compare an arrangement's energy curve against a reference.
-        Times are seconds; `sections` carry `start_sec`/`end_sec`.
+        Runs offline without touching FL Studio (writes only optional `.png` output paths when
+        supplied, refusing non-`.png` paths, input-audio collisions, and existing files unless
+        `overwrite_png=True`). Use to check that drops hit harder than verses and to compare an
+        arrangement's energy curve against a reference. Times are seconds.
         """
+        from pathlib import Path
         from .. import ears_pro
+
+        protected = {Path(audio_path).expanduser().resolve()}
+        if reference_path:
+            protected.add(Path(reference_path).expanduser().resolve())
+        for label, out_p in (("spectrogram_png", spectrogram_png), ("comparison_png", comparison_png)):
+            if not out_p:
+                continue
+            target_p = Path(out_p).expanduser().resolve()
+            if target_p.suffix.lower() != ".png":
+                raise ValueError(f"{label} must end with .png, got {out_p!r}")
+            if target_p in protected:
+                raise ValueError(f"{label} must not point to an input audio file: {target_p}")
+            if target_p.exists() and not overwrite_png:
+                raise FileExistsError(
+                    f"{label} already exists: {target_p}. Pass overwrite_png=True or choose a new .png path."
+                )
 
         result = ears_pro.analyze_sections(
             audio_path,

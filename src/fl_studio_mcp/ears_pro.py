@@ -108,7 +108,7 @@ def band_spectrum(path: str | os.PathLike) -> dict[str, Any]:
         weight = 0
         freqs = None
         for x in src.blocks(blocksize=max(nper * 8, rate * 10), dtype="float64", always_2d=True):
-            mono = np.nan_to_num(x.mean(axis=1))
+            mono = np.nan_to_num(x.mean(axis=1), nan=0.0, posinf=0.0, neginf=0.0)
             if len(mono) < nper:
                 if acc is not None:
                     continue
@@ -643,8 +643,10 @@ def _analyze_array(x, rate: int, bounds: list[dict[str, Any]], envelope_hop_sec:
 
     sections = []
     for sec in bounds:
-        a = int(round(sec["start_sec"] * rate))
-        b = max(a + 1, min(frames, int(round(sec["end_sec"] * rate))))
+        a = max(0, int(round(sec["start_sec"] * rate)))
+        b = min(frames, int(round(sec["end_sec"] * rate)))
+        if a >= frames or b <= a:
+            continue
         seg = x[a:b]
         power = float(np.mean(seg * seg))
         rms = 10 * math.log10(power) if power > 1e-20 else None

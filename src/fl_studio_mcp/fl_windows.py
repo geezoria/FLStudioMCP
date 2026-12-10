@@ -700,13 +700,17 @@ def _mac_app_name(exe: Path | None) -> str:
 
 
 def reopen_project_in_fl(flp_path: str | Path, *, wait_load_sec: float = 0.0) -> dict[str, Any]:
-    """Ask the running FL Studio to open `flp_path` (best effort, doesn't block FL).
+    """Ask FL Studio to open `flp_path` without spawning a duplicate Windows instance.
 
-    macOS sends an `odoc` Apple Event with `open -a`; Windows runs FL64.exe with
-    the path, which hands it to the running instance. FL may first ask to save
-    the current project. With `wait_load_sec` > 0, polls the main window title
-    for the project's name for up to that many seconds (at most 120).
-    Raises ValueError when the path isn't an existing .flp file."""
+    macOS sends an `odoc` Apple Event via `open -a` (checking its exit status).
+    On Windows, invoking `FL64.exe <path>` launches a *second* FL instance when FL is
+    already running (breaking bridge file arbitration and process loopback), so this
+    refuses with a clear File > Recent files hint while FL is open and only launches a
+    detached `FL64.exe` when no FL instance is running. With `wait_load_sec` > 0, polls
+    the main window title for an exact project filename match for up to 120 s.
+    Raises ValueError when the path isn't an existing .flp file or `wait_load_sec` is invalid."""
+    import math
+
     p = Path(flp_path).expanduser()
     if p.suffix.lower() != ".flp":
         raise ValueError("flp_path must end with .flp")
@@ -716,45 +720,67 @@ def reopen_project_in_fl(flp_path: str | Path, *, wait_load_sec: float = 0.0) ->
         pass
     if not p.is_file():
         raise ValueError(f"Project file not found: {p}")
-    if isinstance(wait_load_sec, bool) or not isinstance(wait_load_sec, (int, float)):
-        raise ValueError("wait_load_sec must be a number of seconds")
+    if isinstance(wait_load_sec, bool) or not isinstance(wait_load_sec, (int, float)) or not math.isfinite(wait_load_sec):
+        raise ValueError("wait_load_sec must be a finite number of seconds")
     wait = min(max(0.0, float(wait_load_sec)), 120.0)
 
-    from . import fl_render
+    from . import fl_render, flp_transaction
 
     if sys.platform == "darwin":
         app = _mac_app_name(fl_render.executable())
         cmd = ["open", "-a", app, str(p)]
         note = f"Sent an open-document request to {app}; FL may ask to save the current project first."
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return {"ok": False, "triggered": False, "path": str(p), "error": f"{type(exc).__name__}: {exc}"}
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or f"open exited with status {proc.returncode}").strip()
+            return {"ok": False, "triggered": False, "path": str(p), "error": err,
+                    "hint": f"Reopen {p.name} via FL Studio's File > Recent files menu."}
     elif sys.platform == "win32":
+        if fl_render.fl_instance_count() > 0:
+            return {
+                "ok": False,
+                "triggered": False,
+                "path": str(p),
+                "error": "fl_already_running_windows",
+                "hint": (
+                    "FL Studio on Windows opens a duplicate instance when launched via CLI, which "
+                    "would break the MIDI bridge and process loopback. Reopen the project via "
+                    "File > Recent files inside your running FL Studio window."
+                ),
+            }
         exe = fl_render.executable()
         if exe is None:
             return {"ok": False, "triggered": False, "path": str(p),
                     "error": "FL Studio's executable (FL64.exe) was not found",
                     "hint": "Set FLMCP_FL_BINARY to FL64.exe, or open the project from FL's File menu."}
         cmd = [str(exe), str(p)]
-        note = ("Handed the project to FL64.exe, which passes it to the running FL Studio "
-                "(or starts one); FL may ask to save the current project first.")
+        note = "Launched FL64.exe with the project file."
+        flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        try:
+            subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, creationflags=flags)
+        except OSError as exc:
+            return {"ok": False, "triggered": False, "path": str(p), "error": f"{type(exc).__name__}: {exc}"}
     else:
         return {"ok": False, "triggered": False, "path": str(p),
                 "error": f"Reopening projects isn't supported on {sys.platform}"}
-    try:
-        subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL)
-    except OSError as exc:
-        return {"ok": False, "triggered": False, "path": str(p), "error": f"{type(exc).__name__}: {exc}"}
     out: dict[str, Any] = {"ok": True, "triggered": True, "path": str(p), "note": note}
     if wait > 0:
         deadline = time.monotonic() + wait
         title = None
-        needle = p.stem.casefold()
+        target_name = p.name.casefold()
         while True:
             title = fl_main_window_title()
-            if title and needle in title.casefold():
+            parsed = flp_transaction.parse_fl_window_title(title) if title else None
+            if parsed and parsed.casefold() == target_name:
                 break
             if time.monotonic() >= deadline:
                 break
             time.sleep(0.25)
         out["window_title"] = title
-        out["loaded"] = bool(title and needle in title.casefold())
+        parsed = flp_transaction.parse_fl_window_title(title) if title else None
+        out["loaded"] = bool(parsed and parsed.casefold() == target_name)
     return out

@@ -42,6 +42,11 @@ GLOBAL_UNDO_HINT = (
     "Pass allow_global_undo=True to invoke FL Studio's global Undo "
     "(warning: may undo manual edits made in FL after this call)."
 )
+PRIOR_SESSION_REASON = "prior_session_requires_opt_in"
+PRIOR_SESSION_HINT = (
+    "Entry was loaded from a prior server session and may target a different FL project; "
+    "verify the same project is open and pass allow_prior_session=True to roll it back."
+)
 
 # Tools that mutate external files, connection handles, or undo/journal state itself.
 _NON_JOURNALED_TOOLS = frozenset({
@@ -119,6 +124,7 @@ _MANUAL_TOOLS = frozenset({
     "mixer_listen",
     "mixer_compare_masking",
     "mixer_peak_watch",
+    "mixer_analyze_sections",
     "fl_call_raw",
     "fl_batch",
 })
@@ -137,6 +143,7 @@ class JournalEntry:
     error: str | None = None
     rolled_back: bool = False
     note: str | None = None
+    from_prior_session: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -156,6 +163,8 @@ class JournalEntry:
             out["error"] = self.error
         if self.note:
             out["note"] = self.note
+        if self.from_prior_session:
+            out["from_prior_session"] = True
         return out
 
     def to_json(self) -> dict[str, Any]:
@@ -174,7 +183,7 @@ class JournalEntry:
         entry_id, tool, strategy = data.get("id"), data.get("tool"), data.get("strategy")
         if isinstance(entry_id, bool) or not isinstance(entry_id, int) or entry_id < 1:
             return None
-        if not isinstance(tool, str) or not tool or strategy not in _STRATEGIES:
+        if not isinstance(tool, str) or not tool or not isinstance(strategy, str) or strategy not in _STRATEGIES:
             return None
         args = data.get("args")
         inverse = data.get("inverse")
@@ -362,12 +371,13 @@ class ActionJournal:
         max_entries: int = DEFAULT_MAX_ENTRIES,
         *,
         persist_path: str | Path | None = None,
+        persist: bool = True,
     ) -> None:
         self._lock = Lock()
         self._entries: deque[JournalEntry] = deque(maxlen=max(1, max_entries))
         self._next_id = 1
         self._read_only_tools: set[str] = set()
-        self._persist_path = _resolve_persist_path(persist_path)
+        self._persist_path = _resolve_persist_path(persist_path) if persist else None
         self.quarantined_path: Path | None = None
         if self._persist_path is not None:
             self._load()
@@ -402,6 +412,8 @@ class ActionJournal:
             self.quarantined_path = _quarantine(path, "no entries list")
             return
         entries = [e for e in (JournalEntry.from_json(row) for row in rows) if e is not None]
+        for entry in entries:
+            entry.from_prior_session = True
         if len(entries) != len(rows):
             log.warning("Skipped %d invalid entries in action journal %s", len(rows) - len(entries), path)
         entries.sort(key=lambda e: e.id)
@@ -554,13 +566,17 @@ class ActionJournal:
         dry_run: bool = True,
         allow_fl_undo: bool = True,
         allow_global_undo: bool = False,
+        allow_prior_session: bool = False,
     ) -> dict[str, Any]:
         """Plan or execute a rollback of the newest active entries.
 
         `fl_undo` entries step FL's global undo stack, which also reverts manual
         edits made in FL since the call. They only run when both `allow_fl_undo`
         and `allow_global_undo` are True; otherwise they are skipped with
-        `reason="global_undo_requires_opt_in"` and a hint.
+        `reason="global_undo_requires_opt_in"` and a hint. Entries loaded from a
+        prior server session (persisted journal) also require `allow_prior_session=True`
+        so restarting the server and opening a different FL project cannot silently
+        apply track-indexed inverses or checkpoints to the wrong project.
         """
         if steps is not None and entry_id is not None:
             raise ValueError("Specify either steps or entry_id, not both")
@@ -589,27 +605,39 @@ class ActionJournal:
         global_undo_ok = allow_fl_undo and allow_global_undo
         plan = []
         needs_opt_in = False
+        needs_prior_opt_in = False
         for entry in targets:
-            actionable = entry.strategy in {"checkpoint", "inverse"} or (
+            strategy_ok = entry.strategy in {"checkpoint", "inverse"} or (
                 entry.strategy == "fl_undo" and global_undo_ok
             )
+            prior_blocked = bool(entry.from_prior_session) and not allow_prior_session and entry.strategy != "manual"
+            actionable = strategy_ok and not prior_blocked
             step_info: dict[str, Any] = {
                 "id": entry.id,
                 "tool": entry.tool,
                 "strategy": entry.strategy,
                 "actionable": actionable,
             }
+            if entry.from_prior_session:
+                step_info["from_prior_session"] = True
             if entry.checkpoint:
                 step_info["checkpoint"] = entry.checkpoint
             if entry.inverse:
                 step_info["inverse"] = {"action": entry.inverse[0], "params": entry.inverse[1]}
             if entry.note:
                 step_info["note"] = entry.note
-            if entry.strategy == "fl_undo" and allow_fl_undo and not allow_global_undo:
+            if prior_blocked:
+                step_info["requires_opt_in"] = True
+                step_info["reason"] = PRIOR_SESSION_REASON
+                needs_prior_opt_in = True
+            elif entry.strategy == "fl_undo" and allow_fl_undo and not allow_global_undo:
                 step_info["requires_opt_in"] = True
                 step_info["reason"] = GLOBAL_UNDO_REASON
                 needs_opt_in = True
             plan.append(step_info)
+
+        hints = [h for flag, h in ((needs_prior_opt_in, PRIOR_SESSION_HINT), (needs_opt_in, GLOBAL_UNDO_HINT)) if flag]
+        combined_hint = " ".join(hints) if hints else None
 
         if dry_run or not targets:
             preview: dict[str, Any] = {
@@ -618,8 +646,8 @@ class ActionJournal:
                 "count": len(plan),
                 "plan": plan,
             }
-            if needs_opt_in:
-                preview["hint"] = GLOBAL_UNDO_HINT
+            if combined_hint:
+                preview["hint"] = combined_hint
             return preview
 
         client = None
@@ -629,7 +657,9 @@ class ActionJournal:
         for entry, step_info in zip(targets, plan):
             if not step_info["actionable"]:
                 skipped = {**step_info, "ok": False, "skipped": True}
-                if step_info.get("reason") == GLOBAL_UNDO_REASON:
+                if step_info.get("reason") == PRIOR_SESSION_REASON:
+                    skipped["hint"] = PRIOR_SESSION_HINT
+                elif step_info.get("reason") == GLOBAL_UNDO_REASON:
                     skipped["hint"] = GLOBAL_UNDO_HINT
                 else:
                     skipped["reason"] = "Requires manual revert or allow_fl_undo=True."
@@ -668,8 +698,8 @@ class ActionJournal:
             "results": results,
             "skipped": skipped_ids,
         }
-        if needs_opt_in:
-            out["hint"] = GLOBAL_UNDO_HINT
+        if combined_hint:
+            out["hint"] = combined_hint
         return out
 
 

@@ -362,9 +362,10 @@ def _project_file(project_path: str | Path) -> Path:
 
 
 def store_dir(project_path: str | Path) -> Path:
-    """`<project dir>/.flmcp/versions/<safe stem>/` for a project."""
+    """`<project dir>/.flmcp/versions/<safe stem>_<hash12>/` for a project (collision-free)."""
     p = _project_file(project_path)
-    return p.parent / STORE_DIRNAME / "versions" / _safe_stem(p.stem)
+    digest = _sha256_bytes(p.name.casefold().encode("utf-8"))[:12]
+    return p.parent / STORE_DIRNAME / "versions" / f"{_safe_stem(p.stem)[:48]}_{digest}"
 
 
 # ---------------------------------------------------------------------------
@@ -450,7 +451,7 @@ def _validate_graft_op(op: str, payload: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _validate_automation_op(payload: dict[str, Any]) -> dict[str, Any]:
+def _validate_automation_op(payload: dict[str, Any], *, beats_per_bar: float = 4.0) -> dict[str, Any]:
     op = "add_automation_clip"
     points = _require_list_of_dicts(op, "points", payload.get("points"))
     out: dict[str, Any] = {"points": points}
@@ -478,11 +479,11 @@ def _validate_automation_op(payload: dict[str, Any]) -> dict[str, Any]:
     # Encode once now so bad points fail at queue time, not at commit.
     from . import flp_automation
 
-    flp_automation.encode_automation_envelope(points)
+    flp_automation.encode_automation_envelope(points, beats_per_bar=beats_per_bar)
     return out
 
 
-def _validate_op(op: str, payload: dict[str, Any]) -> dict[str, Any]:
+def _validate_op(op: str, payload: dict[str, Any], *, beats_per_bar: float = 4.0) -> dict[str, Any]:
     if op not in SUPPORTED_OPS:
         raise ValueError(f"Unknown op {op!r}. Supported: {', '.join(SUPPORTED_OPS)}")
     allowed = SUPPORTED_OPS[op]
@@ -519,7 +520,7 @@ def _validate_op(op: str, payload: dict[str, Any]) -> dict[str, Any]:
     if op in ("graft_channel", "graft_mixer_chain"):
         return _validate_graft_op(op, payload)
     if op == "add_automation_clip":
-        return _validate_automation_op(payload)
+        return _validate_automation_op(payload, beats_per_bar=beats_per_bar)
     key = allowed[0]
     items = _require_list_of_dicts(op, key, payload.get(key))
     if op == "add_patterns":
@@ -628,6 +629,7 @@ class FlpTransactionManager:
     def _store_lock(self, root: Path) -> Iterator[None]:
         root.mkdir(parents=True, exist_ok=True)
         lock = root / ".lock"
+        token = f"{os.getpid()}:{uuid.uuid4().hex}"
         deadline = time.monotonic() + self._lock_timeout
         while True:
             try:
@@ -635,21 +637,37 @@ class FlpTransactionManager:
                 break
             except FileExistsError:
                 try:
-                    if time.time() - lock.stat().st_mtime > 120:
-                        lock.unlink(missing_ok=True)  # stale lock from a crashed process
-                        continue
+                    st = lock.stat()
+                    if time.time() - st.st_mtime > 120:
+                        # Re-verify mtime hasn't moved before clearing a stale lock.
+                        if lock.stat().st_mtime == st.st_mtime:
+                            lock.unlink(missing_ok=True)
+                            continue
                 except OSError:
-                    continue
+                    pass
                 if time.monotonic() > deadline:
                     raise TimeoutError(f"Version store is locked by another process: {lock}") from None
                 time.sleep(0.05)
         try:
-            os.write(fd, f"{os.getpid()} {time.time()}".encode())
-            os.close(fd)
+            try:
+                os.write(fd, f"{token}\n".encode())
+            finally:
+                os.close(fd)
             yield
         finally:
             with contextlib.suppress(OSError):
-                lock.unlink()
+                if lock.is_file() and lock.read_text(encoding="utf-8", errors="ignore").strip() == token:
+                    lock.unlink()
+
+    @staticmethod
+    def _safe_archived_path(root: Path, filename: Any) -> Path:
+        if not isinstance(filename, str) or not filename or Path(filename).name != filename or filename in (".", ".."):
+            raise ValueError(f"Invalid archived version filename: {filename!r}")
+        resolved_root = root.resolve()
+        candidate = (resolved_root / filename).resolve()
+        if candidate.parent != resolved_root:
+            raise ValueError(f"Archived version path escapes version store: {filename!r}")
+        return candidate
 
     @staticmethod
     def _load_manifest(root: Path, project: Path) -> dict[str, Any]:
@@ -668,6 +686,15 @@ class FlpTransactionManager:
             raise ValueError(f"Version manifest is unreadable ({exc}): {mpath}") from exc
         if not isinstance(data, dict) or not isinstance(data.get("versions"), list):
             raise ValueError(f"Version manifest has an unexpected shape: {mpath}")
+        stored_project = data.get("project")
+        if isinstance(stored_project, str) and stored_project:
+            try:
+                if Path(stored_project).name.casefold() != project.name.casefold():
+                    raise ValueError(
+                        f"Version store manifest belongs to {stored_project!r}, not {str(project)!r}"
+                    )
+            except OSError:
+                pass
         data.setdefault("events", [])
         data.setdefault("head", None)
         return data
@@ -747,9 +774,9 @@ class FlpTransactionManager:
             kind = "base"
         return self._archive(root, manifest, data, kind=kind, parent=manifest.get("head"))
 
-    @staticmethod
-    def _read_archived(root: Path, entry: dict[str, Any]) -> bytes:
-        path = root / entry["file"]
+    @classmethod
+    def _read_archived(cls, root: Path, entry: dict[str, Any]) -> bytes:
+        path = cls._safe_archived_path(root, entry.get("file"))
         try:
             data = path.read_bytes()
         except OSError as exc:
@@ -837,8 +864,8 @@ class FlpTransactionManager:
         if not p.is_file():
             raise ValueError(f"Project file not found: {p}")
         if (isinstance(beats_per_bar, bool) or not isinstance(beats_per_bar, (int, float))
-                or not math.isfinite(beats_per_bar) or not 0 < float(beats_per_bar) <= 64):
-            raise ValueError("beats_per_bar must be > 0 and <= 64")
+                or not math.isfinite(beats_per_bar) or not 0.25 <= float(beats_per_bar) <= 32.0):
+            raise ValueError("beats_per_bar must be between 0.25 and 32")
         st = p.stat()
         if st.st_size > flp_parser._MAX_BYTES:
             raise ValueError("Project exceeds the 256 MiB FLP limit")
@@ -879,7 +906,7 @@ class FlpTransactionManager:
             tx = self._get_tx(tx_id)
             if len(tx.ops) >= MAX_OPS_PER_TRANSACTION:
                 raise ValueError(f"A transaction holds at most {MAX_OPS_PER_TRANSACTION} ops")
-            clean = _validate_op(op, payload)
+            clean = _validate_op(op, payload, beats_per_bar=tx.beats_per_bar)
             tx.ops.append({"op": op, "payload": clean})
             return {"ok": True, "tx_id": tx_id, "op": op, "queued": len(tx.ops)}
 
@@ -983,23 +1010,30 @@ class FlpTransactionManager:
                 )
                 archive_path = root / new_entry["file"]
                 if allow_inplace_update:
-                    # Narrow the race window: check once more right before replacing.
-                    if _sha256_file(tx.path) != tx.base_sha256:
+                    # Narrow the race window: re-check both FL changed flag and disk SHA under the lock.
+                    abort_now, reason_now = self._fl_has_unsaved_changes(check_changed_fn)
+                    if not abort_now:
+                        try:
+                            if _sha256_file(tx.path) != tx.base_sha256:
+                                abort_now, reason_now = True, "project_changed_on_disk"
+                        except OSError:
+                            abort_now, reason_now = True, "project_missing"
+                    if abort_now:
                         new_entry["applied"] = False
                         manifest["events"].append({
                             "type": "commit_aborted", "version_id": new_entry["id"], "tx_id": tx_id,
-                            "ts": _now_iso(), "reason": "project_changed_on_disk",
+                            "ts": _now_iso(), "reason": reason_now,
                         })
                         self._save_manifest(root, manifest)
                         self._txs.pop(tx_id, None)
                         return {
                             "ok": False,
                             "error": "concurrent_edit",
-                            "reason": "project_changed_on_disk",
+                            "reason": reason_now,
                             "tx_id": tx_id,
                             "path": str(tx.path),
                             "archive_path": str(archive_path),
-                            "hint": "The project was saved while committing. Your edits are archived as "
+                            "hint": "The project changed while committing. Your edits are archived as "
                                     f"{new_entry['id']} but were not applied.",
                         }
                     try:
@@ -1027,7 +1061,21 @@ class FlpTransactionManager:
                     while out_path.exists():
                         out_path = tx.path.with_name(f"{tx.path.stem} (fLMCP {new_entry['id']}) {n}.flp")
                         n += 1
-                    _atomic_write_bytes(out_path, new_bytes)
+                    try:
+                        _atomic_write_bytes(out_path, new_bytes)
+                    except OSError as exc:
+                        new_entry["applied"] = False
+                        self._save_manifest(root, manifest)
+                        self._txs.pop(tx_id, None)
+                        return {
+                            "ok": False,
+                            "error": "target_write_failed",
+                            "detail": str(exc),
+                            "path": str(out_path),
+                            "version_id": new_entry["id"],
+                            "archive_path": str(archive_path),
+                            "hint": "Could not write the versioned copy; the compiled version is still archived.",
+                        }
                     new_entry["applied"] = False
                     new_entry["output_path"] = str(out_path)
                 manifest["events"].append({
@@ -1068,7 +1116,7 @@ class FlpTransactionManager:
             found = self._find_by_sha(manifest, _sha256_file(p))
             current = found["id"] if found else None
         versions = [
-            {**v, "path": str(root / v["file"])} for v in manifest["versions"]
+            {**v, "path": str(self._safe_archived_path(root, v.get("file")))} for v in manifest["versions"]
         ]
         return {
             "ok": True,
@@ -1093,8 +1141,8 @@ class FlpTransactionManager:
                     raise ValueError(f"Project file not found: {p}")
                 return "current", p
             entry = self._find_version(manifest, ref)
-            self._read_archived(root, entry)  # integrity check
-            return entry["id"], root / entry["file"]
+            self._read_archived(root, entry)  # integrity & path-containment check
+            return entry["id"], self._safe_archived_path(root, entry.get("file"))
 
         id_a, path_a = resolve(version_a)
         id_b, path_b = resolve(version_b)
@@ -1142,16 +1190,35 @@ class FlpTransactionManager:
                 archived_current = existing["id"]
             previous = existing["id"]
             if current_sha != target["sha256"]:
-                if _sha256_file(p) != current_sha:
+                abort_now, reason_now = self._fl_has_unsaved_changes(check_changed_fn)
+                if not abort_now:
+                    try:
+                        if _sha256_file(p) != current_sha:
+                            abort_now, reason_now = True, "project_changed_on_disk"
+                    except OSError:
+                        abort_now, reason_now = True, "project_missing"
+                if abort_now:
                     self._save_manifest(root, manifest)
                     return {
                         "ok": False,
                         "error": "concurrent_edit",
-                        "reason": "project_changed_on_disk",
+                        "reason": reason_now,
                         "path": str(p),
-                        "hint": "The project was saved during the rollback; nothing was restored.",
+                        "hint": "The project changed during the rollback; nothing was restored.",
                     }
-                _atomic_write_bytes(p, restored)
+                try:
+                    _atomic_write_bytes(p, restored)
+                except OSError as exc:
+                    self._save_manifest(root, manifest)
+                    return {
+                        "ok": False,
+                        "error": "target_write_failed",
+                        "detail": str(exc),
+                        "path": str(p),
+                        "version_id": target["id"],
+                        "archived_current_as": archived_current,
+                        "hint": "The project file couldn't be replaced (is it locked?). Retry once writable.",
+                    }
             manifest["head"] = target["id"]
             manifest["events"].append({
                 "type": "rollback",

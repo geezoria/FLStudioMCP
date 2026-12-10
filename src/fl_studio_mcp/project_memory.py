@@ -186,7 +186,11 @@ def normalize_memory(data: Any, *, flp_path: str | os.PathLike | None = None,
     """Fill defaults and drop invalid entries so callers always see schema v1."""
     if not isinstance(data, dict):
         return default_memory(project_name, flp_path)
-    out = default_memory(project_name or data.get("project_name"), flp_path or data.get("flp_path"))
+    raw_name = data.get("project_name")
+    safe_name = project_name or (raw_name if isinstance(raw_name, str) and raw_name.strip() else None)
+    raw_flp = data.get("flp_path")
+    safe_flp = flp_path or (raw_flp if isinstance(raw_flp, str) and raw_flp.strip() else None)
+    out = default_memory(safe_name, safe_flp)
     out["updated_at"] = data.get("updated_at")
     ctx = data.get("musical_context") or {}
     if isinstance(ctx, dict):
@@ -242,7 +246,8 @@ def load_memory(flp_path: str | os.PathLike | None = None, *, project_name: str 
         data = json.loads(target.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             raise ValueError("top level is not an object")
-    except (OSError, ValueError) as exc:
+        return normalize_memory(data, flp_path=flp_path, project_name=project_name)
+    except (OSError, ValueError, TypeError) as exc:
         aside = target.with_name(f"{target.name}.corrupt-{int(time.time())}")
         log.warning("Project memory %s is unreadable (%s); moving it to %s", target, exc, aside)
         try:
@@ -250,7 +255,6 @@ def load_memory(flp_path: str | os.PathLike | None = None, *, project_name: str 
         except OSError:
             log.exception("Could not move the corrupt project memory aside")
         return default_memory(project_name, flp_path)
-    return normalize_memory(data, flp_path=flp_path, project_name=project_name)
 
 
 def _atomic_write_text(target: Path, text: str) -> None:

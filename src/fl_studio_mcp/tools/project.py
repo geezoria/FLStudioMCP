@@ -693,7 +693,7 @@ def register(tools: ToolRegistrar) -> None:
         ],
         allow_inplace_update: Annotated[
             bool,
-            Field(description="If True (default), replace the `.flp` in place after archiving the previous version; False only archives the new version (see `archive_path`) and leaves the project file untouched."),
+            Field(description="If True (default), replace the `.flp` in place after archiving the previous version; False archives the new version, writes a versioned sibling copy `<stem> (fLMCP vXXXX).flp`, and leaves the original project file untouched."),
         ] = True,
         reopen: Annotated[
             bool,
