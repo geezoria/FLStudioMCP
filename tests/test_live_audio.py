@@ -217,7 +217,7 @@ def test_mixer_listen_stops_playback_and_deletes_temp_wav_on_report_error(tmp_pa
     assert not wav.exists()
 
 
-# --- `auto` falls back to the output endpoint when FL's process is silent --------
+# --- `auto` keeps FL's isolated capture even when it is silent (R3-M2) -----------
 
 
 class _Loopbacks:
@@ -251,81 +251,162 @@ class _Loopbacks:
                 "device": "Speakers", "silent_capture": self._endpoint_silent}
 
 
-def test_auto_retries_a_silent_process_capture_on_the_output_endpoint(tmp_path, monkeypatch, caplog):
+def test_auto_keeps_a_silent_process_capture_isolated(tmp_path, monkeypatch, caplog):
     fakes = _Loopbacks(monkeypatch)
     target = (tmp_path / "auto.wav").resolve()
     with caplog.at_level("WARNING", logger="fl_studio_mcp.live_audio"):
         out = live_audio.capture_live(1.0, output_path=target, backend="auto")
-    assert out["backend"] == "wasapi" and out["fallback_from"] == "wasapi_process_silent"
-    assert out["silent_capture"] is False and "hint" not in out and out["temporary"] is False
-    assert out["path"] == str(target) and target.read_bytes() == b"endpoint"
-    assert fakes.process_calls == [(1.0, target, 4321)]
-    # The retry records the default output device into a staging file next to the target.
-    [(seconds, staged, device)] = fakes.endpoint_calls
-    assert seconds == 1.0 and device is None and staged != target and staged.parent == target.parent
-    assert list(tmp_path.iterdir()) == [target]
-    assert "captured silence" in caplog.text
-
-
-def test_auto_keeps_the_process_capture_when_the_endpoint_is_silent_too(tmp_path, monkeypatch):
-    fakes = _Loopbacks(monkeypatch, endpoint_silent=True)
-    target = (tmp_path / "auto.wav").resolve()
-    out = live_audio.capture_live(1.0, output_path=target, backend="auto")
     assert out["backend"] == "wasapi_process_loopback" and out["isolated_pid"] == 4321
-    assert out["silent_capture"] is True and out["endpoint_loopback_silent"] is True
-    assert "fallback_from" not in out and "endpoint_loopback_error" not in out
-    assert "default output device was silent too" in out["hint"] and "backend='wasapi'" in out["hint"]
-    assert target.read_bytes() == b"process" and list(tmp_path.iterdir()) == [target]
-    assert len(fakes.endpoint_calls) == 1
-
-
-def test_auto_keeps_the_process_capture_when_the_endpoint_retry_fails(tmp_path, monkeypatch):
-    fakes = _Loopbacks(monkeypatch, endpoint_error=OSError("no default render device"))
-    target = (tmp_path / "auto.wav").resolve()
-    out = live_audio.capture_live(1.0, output_path=target, backend="auto")
-    assert out["backend"] == "wasapi_process_loopback" and out["silent_capture"] is True
-    assert out["endpoint_loopback_error"] == "OSError: no default render device"
+    assert out["isolated"] is True and out["silent_capture"] is True and out["temporary"] is False
     assert "fallback_from" not in out and "endpoint_loopback_silent" not in out
-    assert "endpoint loopback retry failed (OSError: no default render device)" in out["hint"]
-    assert target.read_bytes() == b"process" and list(tmp_path.iterdir()) == [target]
-    assert len(fakes.endpoint_calls) == 1
+    assert "endpoint_loopback_error" not in out
+    hint = out["hint"]
+    assert "isolated" in hint and "ASIO" in hint and "backend='wasapi'" in hint
+    assert out["path"] == str(target) and target.read_bytes() == b"process"
+    assert fakes.process_calls == [(1.0, target, 4321)]
+    assert list(tmp_path.iterdir()) == [target]
+    assert "keeping the isolated capture" in caplog.text
+
+
+@pytest.mark.parametrize("endpoint_silent", [False, True])
+def test_auto_never_swaps_a_silent_process_capture_for_the_desktop_mix(tmp_path, monkeypatch, endpoint_silent):
+    # Regression: an audible endpoint (browser tabs, system sounds) must not replace FL's own silence.
+    fakes = _Loopbacks(monkeypatch, endpoint_silent=endpoint_silent)
+    out = live_audio.capture_live(1.0, output_path=tmp_path / "auto.wav", backend="auto")
+    assert fakes.endpoint_calls == []
+    assert out["backend"] == "wasapi_process_loopback" and out["isolated"] is True
+    assert (tmp_path / "auto.wav").read_bytes() == b"process"
+
+
+def test_auto_keeps_a_silent_process_capture_in_the_temporary_file(monkeypatch):
+    fakes = _Loopbacks(monkeypatch)
+    out = live_audio.capture_live(1.0, backend="auto")
+    target = Path(out["path"])
+    try:
+        assert out["temporary"] is True and out["silent_capture"] is True and out["isolated"] is True
+        assert target.read_bytes() == b"process" and target == fakes.process_calls[0][1]
+        assert fakes.endpoint_calls == []
+    finally:
+        target.unlink(missing_ok=True)
 
 
 def test_auto_does_not_retry_an_audible_process_capture(tmp_path, monkeypatch):
     fakes = _Loopbacks(monkeypatch, process_silent=False)
     out = live_audio.capture_live(1.0, output_path=tmp_path / "auto.wav", backend="auto")
     assert out["backend"] == "wasapi_process_loopback" and out["silent_capture"] is False
+    assert out["isolated"] is True
     assert "fallback_from" not in out and "hint" not in out
     assert fakes.endpoint_calls == []
 
 
-def test_auto_silent_retry_moves_endpoint_audio_into_the_temporary_file(monkeypatch):
+def test_auto_falls_back_to_the_endpoint_only_when_the_process_capture_fails(tmp_path, monkeypatch):
     fakes = _Loopbacks(monkeypatch)
-    out = live_audio.capture_live(1.0, backend="auto")
-    target = Path(out["path"])
-    try:
-        assert out["temporary"] is True and out["fallback_from"] == "wasapi_process_silent"
-        assert target.read_bytes() == b"endpoint" and target == fakes.process_calls[0][1]
-        assert not fakes.endpoint_calls[0][1].exists()
-    finally:
-        target.unlink(missing_ok=True)
+
+    def broken(*_a, **_k):
+        raise OSError("activation failed")
+
+    monkeypatch.setattr(wpl, "capture_windows_process_loopback", broken)
+    out = live_audio.capture_live(1.0, output_path=tmp_path / "auto.wav", backend="auto")
+    assert out["backend"] == "wasapi" and out["process_loopback_error"] == "OSError: activation failed"
+    assert "isolated" not in out
+    assert len(fakes.endpoint_calls) == 1
 
 
 def test_explicit_process_backend_reports_silence_without_an_endpoint_retry(tmp_path, monkeypatch):
     fakes = _Loopbacks(monkeypatch)
     out = live_audio.capture_live(1.0, output_path=tmp_path / "p.wav", backend="wasapi_process")
     assert out["backend"] == "wasapi_process_loopback" and out["silent_capture"] is True
+    assert out["isolated"] is True
     assert out["hint"].startswith("Captured digital silence") and "fallback_from" not in out
     assert fakes.endpoint_calls == []
 
 
-@pytest.mark.parametrize("device", ["Speakers (Realtek)", "4321", True, 4321.0])
+@pytest.mark.parametrize("device", ["Speakers (Realtek)", "43a1", "", "-5", True, 4321.0, 0, -5])
 def test_process_backend_rejects_a_device_that_is_not_a_pid(tmp_path, monkeypatch, device):
     fakes = _Loopbacks(monkeypatch)
     with pytest.raises(ValueError, match="integer PID"):
         live_audio.capture_live(1.0, output_path=tmp_path / "p.wav", backend="wasapi_process", device=device)
     assert fakes.process_calls == [] and fakes.endpoint_calls == []
     assert not (tmp_path / "p.wav").exists()
-    # An integer PID (or none) still reaches the process capture.
-    live_audio.capture_live(1.0, output_path=tmp_path / "p.wav", backend="wasapi_process", device=777)
-    assert fakes.process_calls[-1][2] == 777
+
+
+@pytest.mark.parametrize(("device", "pid"), [(None, None), (777, 777), ("4321", 4321), (" 4321 ", 4321)])
+def test_process_backend_accepts_an_int_or_digit_string_pid(tmp_path, monkeypatch, device, pid):
+    fakes = _Loopbacks(monkeypatch)
+    out = live_audio.capture_live(1.0, output_path=tmp_path / "p.wav", backend="wasapi_process", device=device)
+    assert fakes.process_calls[-1][2] == pid and out["isolated"] is True
+
+
+def test_audio_capture_live_tool_passes_a_pid_string_to_the_process_backend(tmp_path, monkeypatch):
+    # R3-L1: MCP clients send `device` as a string; the tool must not reject a numeric PID.
+    seen = []
+
+    def fake_capture(seconds, output_path=None, backend="auto", device=None):
+        seen.append((backend, device))
+        created = _write_sine(tmp_path / f"cap{len(seen)}.wav", 440.0, seconds=0.3)
+        return {"ok": True, "backend": "wasapi_process_loopback", "path": str(created), "silent_capture": False,
+                "temporary": output_path is None}
+
+    monkeypatch.setattr(live_audio, "capture_live", fake_capture)
+    reg = Registrar()
+    audio_tools.register(reg)
+    for device in ("4321", 4321):
+        res = reg.tools["audio_capture_live"](seconds=1.0, backend="wasapi_process", device=device, analyze=False)
+        assert res["ok"]
+    assert seen == [("wasapi_process", "4321"), ("wasapi_process", 4321)]
+
+
+# --- WASAPI process loopback limits (R3-L3) and activation timeout (R3-L2) --------
+
+
+@pytest.mark.parametrize("seconds", [60.5, 61.0, 3600.0, 0.01])
+def test_process_loopback_caps_the_capture_length(tmp_path, monkeypatch, seconds):
+    # Rejected before any COM work (or Windows-only call) happens.
+    monkeypatch.setattr(wpl, "_activate_process_loopback_client",
+                        lambda *_a, **_k: pytest.fail("COM activation must not run"))
+    with pytest.raises(ValueError, match="between 0.05 and 60"):
+        wpl.capture_windows_process_loopback(seconds, tmp_path / "x.wav", pid=1234)
+    assert wpl.MAX_CAPTURE_SECONDS == 60.0
+    assert not (tmp_path / "x.wav").exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="ctypes COM thunks need Windows")
+def test_activation_timeout_releases_the_operation_and_keeps_only_the_handler(monkeypatch):
+    import ctypes
+
+    released: list[int] = []
+    monkeypatch.setattr(wpl, "_ACTIVE_HANDLERS", set())
+    monkeypatch.setattr(wpl, "_release", lambda ptr: released.append(ptr) if ptr else None)
+    pinned = []
+
+    class _FakeActivate:
+        restype = argtypes = None
+
+        def __call__(self, _device, _iid, _pv, handler_ptr, op_out):
+            [handler] = wpl._ACTIVE_HANDLERS
+            assert handler.pointer == handler_ptr
+            handler._vtbl.AddRef(handler.pointer)  # COM keeps the handler while in flight
+            pinned.append(handler)
+            op_out._obj.value = 0xABC  # the async operation COM hands back
+            return 0  # S_OK; the completion never fires
+
+    class _FakeMmdevapi:
+        ActivateAudioInterfaceAsync = _FakeActivate()
+
+    real_windll = ctypes.WinDLL
+
+    def fake_windll(name, *a, **k):
+        return _FakeMmdevapi() if name == "mmdevapi" else real_windll(name, *a, **k)
+
+    monkeypatch.setattr(wpl.ctypes, "WinDLL", fake_windll)
+    with pytest.raises(TimeoutError, match="did not complete within 10 ms"):
+        wpl._activate_process_loopback_client(1234, timeout_ms=10)
+    [handler] = pinned
+    # R3-L2: our operation reference is dropped at once, not deferred to the handler's last Release.
+    assert released == [0xABC]
+    assert handler._deferred_op_ptr == 0
+    assert handler in wpl._ACTIVE_HANDLERS and handler.event  # only the handler stays pinned for COM
+    # COM's final Release finalizes the handler without releasing the operation a second time.
+    handler._vtbl.Release(handler.pointer)
+    assert handler not in wpl._ACTIVE_HANDLERS and handler.event is None
+    assert released == [0xABC]

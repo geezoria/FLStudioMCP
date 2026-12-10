@@ -228,8 +228,8 @@ def register(tools: ToolRegistrar) -> None:
             Field(description="Capture backend: 'auto' (Windows FL-only WASAPI process loopback -> endpoint loopback, macOS 14.2+ CoreAudio Process Tap, else input device), 'wasapi_process' (Windows 10 2004+/11 FL-only process loopback), 'wasapi' (Windows desktop render loopback), 'coreaudio_tap' (macOS 14.2+ CoreAudio Process Tap), or 'input' (PortAudio virtual/hardware loopback device)."),
         ] = "auto",
         device: Annotated[
-            str | None,
-            Field(description="Optional case-insensitive device name substring (discover via `audio_list_loopback_devices`). Omit to use the default render output or first virtual loopback input."),
+            int | str | None,
+            Field(description="Optional device. For 'wasapi' and 'input': a case-insensitive device name substring (discover via `audio_list_loopback_devices`), or an integer PortAudio input index for 'input'. For 'wasapi_process': the process ID (PID) to isolate, as a positive integer or a string of digits (e.g. 4321 or \"4321\"); omit it to isolate the running FL Studio (`fl_pid` in `audio_list_loopback_devices`). Omit to use the default render output or first virtual loopback input."),
         ] = None,
         analyze: Annotated[
             bool,
@@ -770,7 +770,7 @@ def register(tools: ToolRegistrar) -> None:
         ] = "trap",
         target_bpm: Annotated[
             float | None,
-            Field(description="Optional project tempo override in BPM; omit to use the detected tempo (or style default)."),
+            Field(description="Optional project tempo override in BPM; omit to use the detected tempo: the source mix's, else the drum stem's, else the style default (reported as `musical_analysis.bpm_source`: 'source_mix', 'drum_stem' or 'style_default')."),
         ] = None,
         backend: Annotated[
             Literal["auto", "demucs", "dsp"],
@@ -802,7 +802,7 @@ def register(tools: ToolRegistrar) -> None:
         ] = 8,
         overwrite: Annotated[
             bool,
-            Field(description="If True, allow overwriting an existing `output_flp`; False (default) refuses to overwrite."),
+            Field(description="If True, allow overwriting an existing `output_flp` and the stem / one-shot WAVs in the stems folder (explicit `stems_dir` or the default `<output_flp_stem>_stems`); False (default) refuses to overwrite any of them."),
         ] = False,
         dry_run: Annotated[
             bool,

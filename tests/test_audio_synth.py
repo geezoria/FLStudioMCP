@@ -361,6 +361,75 @@ def test_transcribe_silence(tmp_path):
 
 
 @needs_dsp
+def test_transcribe_velocity_reference_ignores_one_huge_accent(tmp_path):
+    # R3-L5: velocities scale against the class's upper quartile, so one +12 dB accent
+    # doesn't flatten every other hit; quieter ghost notes still come out quieter.
+    sr = 44100
+    kick_path = tmp_path / "kick.wav"
+    audio_synth.synthesize_kick(kick_path, sample_rate=sr)
+    kick, _ = _read(kick_path)
+    step = 60.0 / 120.0 / 4.0
+    n = int(round(32 * step * sr))
+    mix = np.zeros((n, 2))
+    gains = {s: 0.25 for s in range(0, 32, 4)}
+    gains[8] = 1.0  # accent
+    gains[24] = 0.125  # ghost, -6 dB
+    for s, g in gains.items():
+        i = int(round(s * step * sr))
+        seg = kick[: n - i]
+        mix[i:i + len(seg)] += g * seg
+    mix /= np.max(np.abs(mix)) * 1.1
+    loop = tmp_path / "accent.wav"
+    sf.write(str(loop), mix, sr, subtype="PCM_24")
+    res = drum_transcribe.transcribe_drum_stem(loop, bpm=120.0, bars=2)
+    vel = {int(round(n["time_bars"] * 16)): n["velocity"] for n in res["notes"] if n["drum"] == "kick"}
+    assert set(vel) == set(gains)
+    assert vel[8] == 1.0  # clamped, not above 1.0
+    normal = [v for s, v in vel.items() if s not in (8, 24)]
+    assert min(normal) >= 0.9, vel  # a max() reference would put these near 0.67
+    assert 0.25 <= vel[24] < min(normal), vel
+
+
+@needs_dsp
+def test_transcribe_skips_detection_on_a_one_frame_clip(tmp_path):
+    # R3-L8: below 512 frames there's no STFT frame to analyse; report it instead of guessing.
+    one = tmp_path / "one.wav"
+    sf.write(str(one), np.full((1, 2), 0.5), 44100, subtype="PCM_16")
+    res = drum_transcribe.transcribe_drum_stem(one)
+    assert res["ok"] is True
+    assert res["notes"] == []
+    assert res["hit_counts"] == {"kick": 0, "snare": 0, "hihat": 0, "open_hat": 0}
+    assert res["bpm_source"] == "default"
+    assert any("too short for onset analysis" in w for w in res["warnings"])
+    assert res["estimated_groove_swing"] == 50.0  # neutral, no groove invented
+
+
+@needs_dsp
+def test_transcribe_finds_no_grooves_in_stationary_white_noise(tmp_path):
+    # R3-L8: adaptive peak picking alone turns noise into a dense "groove"; the noise-floor
+    # guard must reject it, and no tempo may be estimated from it.
+    noisy = tmp_path / "noise.wav"
+    rng = np.random.default_rng(1)
+    sf.write(str(noisy), 0.3 * rng.standard_normal((4 * 44100, 2)), 44100, subtype="PCM_24")
+    res = drum_transcribe.transcribe_drum_stem(noisy)
+    assert res["ok"] is True
+    assert res["notes"] == []
+    assert sum(res["density_per_bar"]) == 0
+    assert res["bpm_source"] == "default"
+    assert any("noise floor" in w for w in res["warnings"])
+    assert drum_transcribe.estimate_tempo(noisy)["bpm"] is None
+
+
+@needs_dsp
+@pytest.mark.parametrize("bpm", [100.0, 128.0])
+def test_estimate_tempo_reads_a_drum_loop(tmp_path, bpm):
+    loop = _make_loop(tmp_path, "house", bpm)
+    est = drum_transcribe.estimate_tempo(loop)
+    assert est["bpm"] == pytest.approx(bpm, abs=1.0)
+    assert est["bpm_source"].startswith("estimated")
+
+
+@needs_dsp
 def test_transcribe_rejects_invalid_files(tmp_path):
     with pytest.raises(FileNotFoundError):
         drum_transcribe.transcribe_drum_stem(tmp_path / "missing.wav")

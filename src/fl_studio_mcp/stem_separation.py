@@ -325,19 +325,50 @@ def separate_stems(
     return _separate_dsp(src, target_dir)
 
 
-def _extract_stem_harmony_and_tempo(stem_wav: Path, *, fallback_bpm: float = 128.0) -> tuple[float, list[dict[str, Any]]]:
-    """Estimate BPM and pitch notes from an isolated stem (`librosa` when installed, else pure numpy/scipy)."""
-    detected_bpm = fallback_bpm
+_TEMPO_RANGE = (55.0, 210.0)
+
+
+def _valid_tempo(bpm: Any) -> float | None:
+    try:
+        v = float(bpm)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) and _TEMPO_RANGE[0] <= v <= _TEMPO_RANGE[1] else None
+
+
+def _estimate_source_tempo(src: Path) -> float | None:
+    """Tempo of the full source mix, or None when it is unclear.
+
+    The mix still carries every onset; a separated harmonic stem doesn't (under the
+    DSP backend the `other` stem is HPSS-harmonic, so its tempo reads as 0).
+    """
+    from . import drum_transcribe
+
+    try:
+        bpm = _valid_tempo(drum_transcribe.estimate_tempo(src).get("bpm"))
+    except Exception as exc:  # noqa: BLE001 - fall through to the next estimator
+        log.info("Source-mix tempo estimate failed: %s", exc)
+        bpm = None
+    if bpm is None and importlib.util.find_spec("librosa") is not None:
+        try:
+            from .audio_analysis import analyze_audio
+
+            bpm = _valid_tempo(analyze_audio(str(src)).tempo_bpm)
+        except Exception as exc:  # noqa: BLE001
+            log.info("librosa source-mix tempo estimate failed: %s", exc)
+    return round(bpm, 2) if bpm is not None else None
+
+
+def _extract_stem_harmony(stem_wav: Path, *, bpm: float) -> list[dict[str, Any]]:
+    """Pitch notes from an isolated stem, timed at `bpm` (`librosa` when installed, else pure numpy/scipy)."""
     if importlib.util.find_spec("librosa") is not None:
         try:
             from .audio_analysis import analyze_audio
 
             analysis = analyze_audio(str(stem_wav), extract_melody=True, polyphonic=False)
-            if analysis.tempo_bpm and 55 <= analysis.tempo_bpm <= 210:
-                detected_bpm = float(analysis.tempo_bpm)
-            notes = [n.as_piano_roll_note(bpm=detected_bpm) for n in (analysis.notes or [])]
+            notes = [n.as_piano_roll_note(bpm=bpm) for n in (analysis.notes or [])]
             if notes:
-                return round(detected_bpm, 1), notes
+                return notes
         except Exception:
             pass
 
@@ -349,7 +380,6 @@ def _extract_stem_harmony_and_tempo(stem_wav: Path, *, fallback_bpm: float = 128
     step_ds = max(1, sr // 8000)
     ds = mono[::step_ds]
     ds_sr = max(1, sr // step_ds)
-    bpm = detected_bpm
     sec_per_beat = 60.0 / bpm
     beat_samples = max(256, int(ds_sr * sec_per_beat))
     notes: list[dict[str, Any]] = []
@@ -365,7 +395,7 @@ def _extract_stem_harmony_and_tempo(stem_wav: Path, *, fallback_bpm: float = 128
                 "duration_bars": 0.25,
                 "velocity": 0.78,
             })
-    return round(bpm, 1), notes
+    return notes
 
 
 def _rmtree_retry(path: Path, attempts: int = 6) -> None:
@@ -413,12 +443,15 @@ def _sampler_808_notes(notes: list[dict[str, Any]], root_midi: int) -> list[dict
     return out
 
 
-def _transcribe_drums(drum_wav: Path, *, bpm: float, bars: int) -> dict[str, Any]:
-    """Kick / snare / hi-hat notes from the drum stem, or a reason why not."""
+def _transcribe_drums(drum_wav: Path, *, bpm: float | None, bars: int) -> dict[str, Any]:
+    """Kick / snare / hi-hat notes from the drum stem, or a reason why not.
+
+    `bpm=None` lets the transcriber estimate the tempo from the stem itself.
+    """
     from . import drum_transcribe
 
     tx = drum_transcribe.transcribe_drum_stem(
-        drum_wav, bpm=bpm if 40.0 <= bpm <= 300.0 else None, bars=bars,
+        drum_wav, bpm=bpm if bpm is not None and 40.0 <= bpm <= 300.0 else None, bars=bars,
     )
     notes = []
     for n in tx.get("notes") or []:
@@ -491,6 +524,12 @@ def remix_audio_to_flp(
     and wires them as playable Sampler channels. `patch_mine_808` (a generator `.fst`
     or `.flp`) grafts that plugin state as the Remix 808 instead of the sampled 808.
     A dry run works in a temporary folder that is always removed.
+
+    The source tempo comes from the full mix first, then from the drum stem's own
+    onsets, and the style's default tempo only as a last resort;
+    `musical_analysis.bpm_source` says which ("source_mix", "drum_stem" or
+    "style_default"). With `overwrite=False` the run refuses to replace existing
+    stems in the explicit `stems_dir` or the default `<output_flp_stem>_stems`.
     """
     if style not in _REMIX_DRUM_GRIDS:
         raise ValueError(f"Unknown remix style {style!r}. Choose from {', '.join(_REMIX_DRUM_GRIDS)}")
@@ -521,7 +560,7 @@ def remix_audio_to_flp(
         if stems_dir is not None
         else out_flp.parent / f"{out_flp.stem}_stems"
     )
-    if not overwrite and not dry_run and stems_dir is not None:
+    if not overwrite and not dry_run:
         existing_stems = [f"{n}.wav" for n in STEM_NAMES if (final_stems_dir / f"{n}.wav").exists()]
         if existing_stems:
             raise ValueError(
@@ -554,7 +593,31 @@ def remix_audio_to_flp(
             return {"ok": False, "error": "Stem separation produced no usable stem WAV files"}
         harmonic_path = Path(harmonic_entry["path"])
         default_bpm = 174.0 if style == "dnb" else (140.0 if style == "trap" else (124.0 if style == "house" else 92.0))
-        detected_bpm, extracted_notes = _extract_stem_harmony_and_tempo(harmonic_path, fallback_bpm=default_bpm)
+        pattern_bars = min(4, bars)
+
+        # Tempo: the source mix first, then the drum stem's own estimate, and only then
+        # the style's default (which would otherwise mis-time every transcribed hit).
+        detected_bpm: float | None = _estimate_source_tempo(src)
+        bpm_source = "source_mix" if detected_bpm is not None else None
+        drum_tx: dict[str, Any] | None = None
+        drum_tx_error: str | None = None
+        drum_stem = Path(stems["drums"]["path"]) if "drums" in stems else None
+        if drum_stem is not None and ((include_drums and use_transcribed_drums) or detected_bpm is None):
+            try:
+                # Hits are timed against the source's own tempo: bars stay the same when
+                # the project plays them back at target_bpm.
+                drum_tx = _transcribe_drums(drum_stem, bpm=detected_bpm, bars=pattern_bars)
+            except Exception as exc:  # noqa: BLE001 - fall back to the style grid
+                log.info("Drum transcription failed: %s", exc)
+                drum_tx_error = str(exc)
+        if (detected_bpm is None and drum_tx is not None and len(drum_tx["notes"]) >= 2
+                and str(drum_tx.get("bpm_source") or "").startswith("estimated")):
+            detected_bpm = _valid_tempo(drum_tx.get("bpm"))
+            bpm_source = "drum_stem" if detected_bpm is not None else None
+        if detected_bpm is None:
+            detected_bpm, bpm_source = default_bpm, "style_default"
+        detected_bpm = round(float(detected_bpm), 2)
+        extracted_notes = _extract_stem_harmony(harmonic_path, bpm=detected_bpm)
         project_bpm = float(target_bpm) if target_bpm is not None else detected_bpm
 
         if not extracted_notes:
@@ -568,16 +631,16 @@ def remix_audio_to_flp(
         ctx = compose_context.analyze_musical_context(extracted_notes, bars=min(4, bars))
 
         # Build drum notes: the drum stem's own hits, else the chosen style's grid.
-        pattern_bars = min(4, bars)
         drum_notes: list[dict[str, Any]] = []
         kick_notes: list[dict[str, Any]] = []
         drum_summary: dict[str, Any] = {"source": "none", "used": False}
         if include_drums:
-            if use_transcribed_drums and "drums" in stems:
-                try:
-                    # Hits are timed against the source's own tempo: bars stay the same
-                    # when the project plays them back at target_bpm.
-                    tx = _transcribe_drums(Path(stems["drums"]["path"]), bpm=detected_bpm, bars=pattern_bars)
+            if use_transcribed_drums and drum_stem is not None:
+                if drum_tx_error is not None or drum_tx is None:
+                    drum_summary = {"source": "style_grid", "used": False,
+                                    "error": drum_tx_error or "drum transcription did not run"}
+                else:
+                    tx = drum_tx
                     drum_summary = {"source": "style_grid", "used": False, "hit_counts": tx["hit_counts"],
                                     "hits": len(tx["notes"]), "bpm": tx["bpm"], "bpm_source": tx["bpm_source"],
                                     "estimated_groove_swing": tx["estimated_groove_swing"],
@@ -593,9 +656,6 @@ def remix_audio_to_flp(
                             })
                     else:
                         drum_summary["reason"] = f"only {len(tx['notes'])} hit(s) detected; using the {style} grid"
-                except Exception as exc:  # noqa: BLE001 - fall back to the style grid
-                    log.info("Drum transcription failed: %s", exc)
-                    drum_summary = {"source": "style_grid", "used": False, "error": str(exc)}
             else:
                 drum_summary = {"source": "style_grid", "used": False}
             if not drum_notes:
@@ -771,6 +831,7 @@ def remix_audio_to_flp(
             },
             "musical_analysis": {
                 "detected_bpm": detected_bpm,
+                "bpm_source": bpm_source,
                 "project_bpm": project_bpm,
                 "key": f"{ctx['key']['root']} {ctx['key']['scale']}",
                 "progression": ctx["progression_summary"],

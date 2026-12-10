@@ -43,6 +43,12 @@ MAX_ANALYSIS_SEC = 240.0
 OPEN_HAT_DECAY_MS = 120.0
 REFRACTORY_MS = 45.0
 SHORT_CLIP_FRAMES = 2048
+MIN_DETECT_FRAMES = 512  # below this an onset analysis means nothing: detection is skipped
+# Noise-floor guard: a class's onset flux must stand out from its own median (99.5th
+# percentile over median). Stationary white noise sits near 3.5 (kick: few FFT bins)
+# and 1.3 (snare, hat); a drum loop under noise at -15 dB SNR still reaches 6 and 1.9.
+FLUX_CONTRAST_MIN = {"kick": 4.5, "snare": 1.5, "hihat": 1.5}
+NOISE_GUARD_MIN_FRAMES = 32
 
 # Bands in Hz.
 _KICK_BAND = (30.0, 160.0)
@@ -294,9 +300,138 @@ def _velocity(strength: float, ref: float) -> float:
     return round(max(0.25, min(1.0, 1.0 + db / 36.0)), 3)
 
 
+def _analyse(x: Any, sr: int, warnings: list[str]) -> dict[str, Any]:
+    """Log-magnitude STFT, per-band power, onset functions and the noise-floor check."""
+    np = _np()
+    scale = 2 ** max(0, int(round(math.log2(max(1.0, sr / 44100.0)))))
+    n_fft = 1024 * scale
+    hop = 256 * scale
+    pad = n_fft
+    xp = np.concatenate([np.zeros(pad), x, np.zeros(pad + n_fft)])
+    n_frames = 1 + (len(xp) - n_fft) // hop
+    win = np.hanning(n_fft + 1)[:-1].astype(np.float32)
+    freqs = np.fft.rfftfreq(n_fft, 1.0 / sr)
+    power = np.empty((n_frames, n_fft // 2 + 1), dtype=np.float32)
+    chunk = 2048
+    for s in range(0, n_frames, chunk):
+        e = min(n_frames, s + chunk)
+        idx = np.arange(n_fft)[None, :] + hop * np.arange(s, e)[:, None]
+        spec = np.fft.rfft(xp[idx].astype(np.float32) * win, axis=1)
+        power[s:e] = (spec.real ** 2 + spec.imag ** 2).astype(np.float32)
+    frame_rate = sr / hop
+    frame_times = (np.arange(n_frames) * hop + n_fft / 2 - pad) / sr
+
+    peak_power = float(power.max())
+    if peak_power <= 1e-14:
+        warnings.append("the clip is silent")
+    mag = np.sqrt(power / max(peak_power, 1e-30))
+    logmag = np.log1p(1000.0 * mag)
+    flux = np.maximum(0.0, np.diff(logmag, axis=0, prepend=logmag[:1]))
+    # Linear-magnitude flux too: log flux is tiny for a hit over a still-ringing tail
+    # (a kick 1/16 after another kick), linear flux is not.
+    lin_flux = np.maximum(0.0, np.diff(mag, axis=0, prepend=mag[:1]))
+
+    bands = {
+        "kick": _band_slice(freqs, _KICK_BAND, sr),
+        "snare": _band_slice(freqs, _SNARE_BAND, sr),
+        "crack": _band_slice(freqs, _CRACK_BAND, sr),
+        "hat": _band_slice(freqs, _HAT_BAND, sr),
+        "noise": _band_slice(freqs, _NOISE_MID_BAND, sr),
+        "air": _band_slice(freqs, _AIR_BAND, sr),
+        "decay": _band_slice(freqs, _DECAY_BAND, sr),
+    }
+    smooth = np.array([0.25, 0.5, 0.25])
+    parts = {"kick": (("kick", 1.0),), "snare": (("snare", 0.6), ("crack", 0.4)), "hihat": (("hat", 1.0),)}
+    odf: dict[str, Any] = {}
+    raw_flux: dict[str, Any] = {}
+    for cls, weights in parts.items():
+        lg = sum(w * flux[:, bands[k]].mean(axis=1) for k, w in weights)
+        ln = sum(w * lin_flux[:, bands[k]].mean(axis=1) for k, w in weights)
+        odf[cls] = np.convolve((lg / (float(np.max(lg)) + 1e-12)) + (ln / (float(np.max(ln)) + 1e-12)),
+                               smooth, mode="same")
+        raw_flux[cls] = np.convolve(lg, smooth, mode="same")
+    band_power = {k: power[:, sl].sum(axis=1).astype(np.float64) for k, sl in bands.items()}
+
+    # Noise floor: frames inside the clip only (the zero padding would fake a quiet floor).
+    inside = (frame_times >= 0.0) & (frame_times <= len(x) / sr)
+    floors: dict[str, float] = {}
+    contrast: dict[str, float] = {}
+    suppressed: list[str] = []
+    if int(inside.sum()) >= NOISE_GUARD_MIN_FRAMES and peak_power > 1e-14:
+        for cls, raw in raw_flux.items():
+            body = raw[inside]
+            med = float(np.median(body))
+            if med <= 1e-12:
+                continue  # silence between hits: nothing to guard against
+            floors[cls] = med
+            contrast[cls] = float(np.percentile(body, 99.5)) / med
+            if contrast[cls] < FLUX_CONTRAST_MIN[cls]:
+                suppressed.append(cls)
+    return {
+        "n_fft": n_fft, "hop": hop, "frame_rate": frame_rate, "frame_times": frame_times,
+        "bands": bands, "odf": odf, "raw_flux": raw_flux, "band_power": band_power,
+        "floors": floors, "contrast": contrast, "suppressed": suppressed,
+    }
+
+
+def _noise_guard_warning(suppressed: list[str], warnings: list[str]) -> list[str]:
+    if suppressed:
+        what = "any band" if len(suppressed) == 3 else "the " + "/".join(suppressed) + " band"
+        warnings.append(
+            f"no onsets stand out from the noise floor in {what} (stationary noise or a pad?); "
+            "skipped " + ("detection" if len(suppressed) == 3 else "those hits")
+        )
+    return suppressed
+
+
+def _tempo_from_odfs(
+    odf: dict[str, Any], suppressed: list[str], frame_rate: float, duration: float, bpb: float,
+) -> tuple[float | None, str | None]:
+    """Tempo from the usable classes' onset functions, snapped to the loop length when close."""
+    usable = [o for cls, o in odf.items() if cls not in suppressed]
+    if not usable:
+        return None, None
+    env = sum(o / (float(o.max()) + 1e-12) for o in usable)
+    est = _estimate_bpm(env, frame_rate)
+    if est is None:
+        return None, None
+    beats = duration * est / 60.0
+    whole_bars = max(1, int(round(beats / bpb)))
+    snapped = whole_bars * bpb * 60.0 / duration
+    if abs(snapped - est) / est <= 0.03 and MIN_BPM <= snapped <= MAX_BPM:
+        return snapped, "estimated_loop_length"
+    return est, "estimated"
+
+
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
+
+
+def estimate_tempo(audio_path: str | os.PathLike[str], *, beats_per_bar: float = 4.0) -> dict[str, Any]:
+    """Tempo of a full mix or drum stem from its onset envelope (70–185 BPM), numpy only.
+
+    Returns `bpm` (None when unclear), `bpm_source` (`estimated`,
+    `estimated_loop_length` or None) and `warnings`. Uses the same band onset
+    functions and noise-floor guard as `transcribe_drum_stem`, so sustained
+    harmonic parts and stationary noise don't produce a tempo.
+    """
+    np = _np()
+    path = Path(audio_path).expanduser()
+    if not path.is_file():
+        raise FileNotFoundError(f"audio file not found: {path}")
+    bpb = _num("beats_per_bar", beats_per_bar, 1.0, 16.0)
+    x, sr, truncated = _load_mono(path)
+    warnings: list[str] = []
+    if truncated:
+        warnings.append(f"only the first {MAX_ANALYSIS_SEC:g} s were analysed")
+    if x.size < MIN_DETECT_FRAMES or not np.all(np.isfinite(x)):
+        return {"bpm": None, "bpm_source": None, "warnings": warnings + ["clip too short or invalid for tempo"]}
+    a = _analyse(x, sr, warnings)
+    suppressed = _noise_guard_warning(a["suppressed"], warnings)
+    bpm, source = _tempo_from_odfs(a["odf"], suppressed, a["frame_rate"], len(x) / sr, bpb)
+    return {"bpm": round(float(bpm), 2) if bpm is not None else None, "bpm_source": source,
+            "warnings": warnings}
 
 
 def transcribe_drum_stem(
@@ -354,57 +489,18 @@ def transcribe_drum_stem(
     if n_samples < SHORT_CLIP_FRAMES:
         warnings.append(f"short clip ({n_samples} frames); results may be incomplete")
 
-    # STFT -----------------------------------------------------------------
-    scale = 2 ** max(0, int(round(math.log2(max(1.0, sr / 44100.0)))))
-    n_fft = 1024 * scale
-    hop = 256 * scale
-    pad = n_fft
-    xp = np.concatenate([np.zeros(pad), x, np.zeros(pad + n_fft)])
-    n_frames = 1 + (len(xp) - n_fft) // hop
-    win = np.hanning(n_fft + 1)[:-1].astype(np.float32)
-    freqs = np.fft.rfftfreq(n_fft, 1.0 / sr)
-    power = np.empty((n_frames, n_fft // 2 + 1), dtype=np.float32)
-    chunk = 2048
-    for s in range(0, n_frames, chunk):
-        e = min(n_frames, s + chunk)
-        idx = np.arange(n_fft)[None, :] + hop * np.arange(s, e)[:, None]
-        spec = np.fft.rfft(xp[idx].astype(np.float32) * win, axis=1)
-        power[s:e] = (spec.real ** 2 + spec.imag ** 2).astype(np.float32)
-    frame_rate = sr / hop
-    frame_times = (np.arange(n_frames) * hop + n_fft / 2 - pad) / sr
-
-    peak_power = float(power.max())
-    if peak_power <= 1e-14:
-        warnings.append("the clip is silent")
-    mag = np.sqrt(power / max(peak_power, 1e-30))
-    logmag = np.log1p(1000.0 * mag)
-    flux = np.maximum(0.0, np.diff(logmag, axis=0, prepend=logmag[:1]))
-    # Linear-magnitude flux too: log flux is tiny for a hit over a still-ringing tail
-    # (a kick 1/16 after another kick), linear flux is not.
-    lin_flux = np.maximum(0.0, np.diff(mag, axis=0, prepend=mag[:1]))
-
-    bands = {
-        "kick": _band_slice(freqs, _KICK_BAND, sr),
-        "snare": _band_slice(freqs, _SNARE_BAND, sr),
-        "crack": _band_slice(freqs, _CRACK_BAND, sr),
-        "hat": _band_slice(freqs, _HAT_BAND, sr),
-        "noise": _band_slice(freqs, _NOISE_MID_BAND, sr),
-        "air": _band_slice(freqs, _AIR_BAND, sr),
-        "decay": _band_slice(freqs, _DECAY_BAND, sr),
-    }
-    def band_odf(*parts: tuple[str, float]) -> Any:
-        lg = sum(w * flux[:, bands[k]].mean(axis=1) for k, w in parts)
-        ln = sum(w * lin_flux[:, bands[k]].mean(axis=1) for k, w in parts)
-        return (lg / (float(np.max(lg)) + 1e-12)) + (ln / (float(np.max(ln)) + 1e-12))
-
-    smooth = np.array([0.25, 0.5, 0.25])
-    odf = {
-        "kick": np.convolve(band_odf(("kick", 1.0)), smooth, mode="same"),
-        "snare": np.convolve(band_odf(("snare", 0.6), ("crack", 0.4)), smooth, mode="same"),
-        "hihat": np.convolve(band_odf(("hat", 1.0)), smooth, mode="same"),
-    }
-    band_power = {k: power[:, sl].sum(axis=1).astype(np.float64) for k, sl in bands.items()}
+    detect = n_samples >= MIN_DETECT_FRAMES
+    if not detect:
+        warnings.append(
+            f"clip too short for onset analysis ({n_samples} frames < {MIN_DETECT_FRAMES}); no hits detected"
+        )
+    a = _analyse(x, sr, warnings)
+    n_fft, hop, frame_rate = a["n_fft"], a["hop"], a["frame_rate"]
+    frame_times, odf = a["frame_times"], a["odf"]
+    raw_flux, floors = a["raw_flux"], a["floors"]
+    band_power = a["band_power"]
     has_hat_band = _HAT_BAND[0] < 0.49 * sr
+    suppressed = _noise_guard_warning(a["suppressed"], warnings) if detect else []
 
     # Peak picking ---------------------------------------------------------
     delta = 0.20 - 0.16 * sens
@@ -445,10 +541,13 @@ def transcribe_drum_stem(
     max_back = max(2, int(round(0.035 * frame_rate)))
     candidates: dict[str, list[tuple[int, dict[str, float]]]] = {}
     for cls in ("kick", "snare", "hihat"):
-        if cls == "hihat" and not has_hat_band:
+        if not detect or cls in suppressed or (cls == "hihat" and not has_hat_band):
             candidates[cls] = []
             continue
         picks = _pick_peaks(odf[cls], delta=delta, radius=radius, refractory=refractory)
+        if cls in floors:
+            # A pick that doesn't clear the class's noise floor is a fluctuation, not a hit.
+            picks = [i for i in picks if raw_flux[cls][i] >= FLUX_CONTRAST_MIN[cls] * floors[cls]]
         # A sweeping kick or a hit over a ringing tail peaks late in the ODF: measure
         # (and time) each hit from where its rise starts.
         starts = [_backtrack(odf[cls], i, max_back) for i in picks]
@@ -521,21 +620,13 @@ def transcribe_drum_stem(
     # Tempo and bars -------------------------------------------------------
     bpm_source = "given"
     if bpm is None:
-        env = sum(o / (float(o.max()) + 1e-12) for o in odf.values())
-        est = _estimate_bpm(env, frame_rate)
+        est, est_source = _tempo_from_odfs(odf, suppressed, frame_rate, duration, bpb) if detect else (None, None)
         if est is None:
             bpm = 120.0
             bpm_source = "default"
             warnings.append("could not estimate the tempo; assumed 120 BPM")
         else:
-            bpm = est
-            bpm_source = "estimated"
-            beats = duration * bpm / 60.0
-            whole_bars = max(1, int(round(beats / bpb)))
-            snapped = whole_bars * bpb * 60.0 / duration
-            if abs(snapped - bpm) / bpm <= 0.03 and MIN_BPM <= snapped <= MAX_BPM:
-                bpm = snapped
-                bpm_source = "estimated_loop_length"
+            bpm, bpm_source = est, est_source
         bpm = round(float(bpm), 2)
     bar_sec = bpb * 60.0 / bpm
     step_sec = bar_sec / grid
@@ -593,8 +684,8 @@ def transcribe_drum_stem(
     total_steps = bars * grid
     by_slot: dict[tuple[str, int], dict[str, Any]] = {}
     dropped = 0
-    refs = {cls: max((h["strength"] for h in hits if h["cls"] == cls), default=0.0)
-            for cls in CLASSES}
+    # Upper-quartile reference: one accented hit mustn't flatten every other velocity.
+    refs = {cls: _robust_ref([h["strength"] for h in hits if h["cls"] == cls]) for cls in CLASSES}
     for h in hits:
         t = hit_time(h["frame"], h["peak"], h["cls"])
         slot = int(round(t / step_sec))

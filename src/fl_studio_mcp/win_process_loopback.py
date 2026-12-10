@@ -63,6 +63,7 @@ E_NOINTERFACE = -2147467262  # 0x80004002
 E_POINTER = -2147467261  # 0x80004003
 WAIT_OBJECT_0 = 0
 ACTIVATION_TIMEOUT_MS = 5000
+MAX_CAPTURE_SECONDS = 60.0  # same cap as live_audio.capture_live: the capture is held in memory
 
 FL_PROCESS_NAMES = ("fl64.exe", "fl64 (scaled).exe", "fl.exe", "fl (scaled).exe")
 
@@ -568,8 +569,13 @@ def _activate_process_loopback_client(pid: int, timeout_ms: int = ACTIVATION_TIM
             _release(op_ptr.value)
             handler.finish_python()
         elif in_flight:
-            # Keep handler, payload, event handle and op_ptr alive until COM's final Release.
-            handler.finish_python(defer_op_ptr=int(op_ptr.value or 0))
+            # Release the operation now: the in-flight activation holds its own reference to
+            # it. Holding ours until the handler's last Release could leak both forever, as
+            # the operation keeps the handler alive. Only the handler (with the activation
+            # payload and event handle) stays pinned until COM's final Release.
+            _release(op_ptr.value)
+            op_ptr.value = None
+            handler.finish_python()
         else:
             _release(op_ptr.value)
             handler.finish_python()
@@ -719,8 +725,8 @@ def capture_windows_process_loopback(
     """
     if not isinstance(seconds, (int, float)) or isinstance(seconds, bool) or not math.isfinite(seconds):
         raise ValueError("seconds must be a finite number")
-    if not 0.05 <= float(seconds) <= 600.0:
-        raise ValueError("seconds must be between 0.05 and 600")
+    if not 0.05 <= float(seconds) <= MAX_CAPTURE_SECONDS:
+        raise ValueError(f"seconds must be between 0.05 and {MAX_CAPTURE_SECONDS:g}")
     if isinstance(sample_rate, bool) or not isinstance(sample_rate, int) or not 8000 <= sample_rate <= 384000:
         raise ValueError("sample_rate must be an integer between 8000 and 384000 Hz")
     out = Path(output_path).expanduser().resolve()
