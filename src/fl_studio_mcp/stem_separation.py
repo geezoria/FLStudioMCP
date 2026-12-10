@@ -1,24 +1,43 @@
 """Audio stem separation (Apple Silicon MPS / CUDA / CPU Demucs + built-in DSP fallback)
 and one-shot audio-to-FLP remix pipeline.
 
+The remix engine transcribes the drum stem (`drum_transcribe`) into kick / snare /
+hi-hat hits, synthesizes key-tuned 808 and style-matched drum one-shots
+(`audio_synth`) and wires them as playable Sampler channels. A Patch Mine `.fst`/`.flp`
+can replace the 808 with a grafted generator.
+
 Heavy dependencies (`numpy`, `scipy`, `soundfile`, `torch`, `demucs`, `librosa`) are
 imported strictly lazily so core server startup stays light.
 """
 
 from __future__ import annotations
 
+import gc
 import importlib.util
 import io
+import logging
 import math
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
 from . import compose_context, flp_builder
 
+log = logging.getLogger(__name__)
+
 STEM_NAMES: tuple[str, ...] = ("vocals", "drums", "bass", "other")
+PREVIEW_PREFIX = "flmcp-remix-preview-"
+_SAMPLER_ROOT_MIDI = 60  # FL's Sampler plays a sample at its own pitch on C5 (MIDI 60)
+_DRUM_PARTS: tuple[str, ...] = ("kick", "snare", "hihat")
+_DRUM_PART_NAMES = {"kick": "Remix Kick", "snare": "Remix Snare", "hihat": "Remix Hi-Hat"}
+_DRUM_PART_COLORS = {"kick": "orange", "snare": "yellow", "hihat": "teal"}
+# General MIDI / FPC numbers (grids and drum_transcribe) -> remix drum part.
+_MIDI_TO_DRUM_PART = {35: "kick", 36: "kick", 37: "snare", 38: "snare", 39: "snare", 40: "snare",
+                      42: "hihat", 44: "hihat", 46: "hihat"}
 
 _REMIX_DRUM_GRIDS: dict[str, dict[int, list[int]]] = {
     "trap": {
@@ -349,6 +368,103 @@ def _extract_stem_harmony_and_tempo(stem_wav: Path, *, fallback_bpm: float = 128
     return round(bpm, 1), notes
 
 
+def _rmtree_retry(path: Path, attempts: int = 6) -> None:
+    """Remove a folder, retrying while Windows still holds a handle on a just-closed WAV."""
+    for attempt in range(attempts):
+        if not path.exists():
+            return
+        gc.collect()
+        shutil.rmtree(path, ignore_errors=True)
+        if not path.exists():
+            return
+        time.sleep(0.05 * (attempt + 1))
+    if path.exists():
+        log.warning("Could not remove remix preview folder %s", path)
+
+
+def _sub_808_midi(root_pc: int) -> int:
+    """MIDI note of the 808 for key root `root_pc`, in the ~37–69 Hz sub register.
+
+    Picks octave 1 or 2 (scientific pitch, C2 = MIDI 36 = 65.41 Hz) by whichever is
+    closer to 50 Hz on a log scale.
+    """
+    pc = int(root_pc) % 12
+    low, high = 24 + pc, 36 + pc
+    hz = lambda m: 440.0 * 2.0 ** ((m - 69) / 12.0)  # noqa: E731
+    return low if abs(math.log(hz(low) / 50.0)) <= abs(math.log(hz(high) / 50.0)) else high
+
+
+def _sampler_808_notes(notes: list[dict[str, Any]], root_midi: int) -> list[dict[str, Any]]:
+    """Re-pitch bass notes for a Sampler holding an 808 tuned to `root_midi`.
+
+    FL's Sampler plays its sample unshifted on MIDI 60, so a note at pitch P plays at
+    `60 + P - root_midi`. The line moves by whole octaves so its median lands on the
+    808's own register; slides and rhythm are kept.
+    """
+    if not notes:
+        return []
+    pitches = sorted(int(n["midi"]) for n in notes)
+    median = pitches[len(pitches) // 2]
+    shift = 12 * round((root_midi - median) / 12.0)
+    out = []
+    for n in notes:
+        midi = _SAMPLER_ROOT_MIDI + int(n["midi"]) + shift - root_midi
+        out.append({**n, "midi": max(0, min(127, midi))})
+    return out
+
+
+def _transcribe_drums(drum_wav: Path, *, bpm: float, bars: int) -> dict[str, Any]:
+    """Kick / snare / hi-hat notes from the drum stem, or a reason why not."""
+    from . import drum_transcribe
+
+    tx = drum_transcribe.transcribe_drum_stem(
+        drum_wav, bpm=bpm if 40.0 <= bpm <= 300.0 else None, bars=bars,
+    )
+    notes = []
+    for n in tx.get("notes") or []:
+        part = _MIDI_TO_DRUM_PART.get(int(n["midi"]))
+        if part is None or float(n["time_bars"]) >= bars:
+            continue
+        notes.append({**n, "part": part})
+    return {
+        "notes": notes,
+        "hit_counts": tx.get("hit_counts") or {},
+        "bpm": tx.get("bpm"),
+        "bpm_source": tx.get("bpm_source"),
+        "estimated_groove_swing": tx.get("estimated_groove_swing"),
+        "warnings": list(tx.get("warnings") or []),
+    }
+
+
+def _synthesize_remix_oneshots(
+    out_dir: Path,
+    *,
+    style: str,
+    root_midi: int | None,
+    parts: tuple[str, ...],
+) -> dict[str, dict[str, Any]]:
+    """Render the 808 (when `root_midi` is set) and drum `parts` as 24-bit WAVs in `out_dir`."""
+    from . import audio_synth
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    made: dict[str, dict[str, Any]] = {}
+    if root_midi is not None:
+        made["808"] = audio_synth.synthesize_808(
+            out_dir / "808.wav", root_note=int(root_midi), duration_sec=1.6, punch=0.75,
+            grit=0.3 if style in ("trap", "dnb") else 0.2, decay_ms=1100.0, overwrite=True,
+        )
+    synth_style = style if style in audio_synth.KICK_STYLES else "trap"
+    if "kick" in parts:
+        made["kick"] = audio_synth.synthesize_kick(out_dir / "kick.wav", style=synth_style, overwrite=True)
+    if "snare" in parts:
+        made["snare"] = audio_synth.synthesize_snare(out_dir / "snare.wav", style=synth_style, overwrite=True)
+    if "hihat" in parts:
+        made["hihat"] = audio_synth.synthesize_hihat(
+            out_dir / "hihat.wav", brightness=0.8 if style == "trap" else 0.7, overwrite=True,
+        )
+    return made
+
+
 def remix_audio_to_flp(
     audio_path: str | Path,
     output_flp: str | Path,
@@ -362,8 +478,19 @@ def remix_audio_to_flp(
     bars: int = 8,
     overwrite: bool = False,
     dry_run: bool = True,
+    use_transcribed_drums: bool = True,
+    synthesize_oneshots: bool = True,
+    patch_mine_808: str | None = None,
 ) -> dict[str, Any]:
-    """One-shot remix pipeline: Audio -> 4 WAV stems -> Harmony/Key analysis -> Companion 808/Drums -> Ready FLP."""
+    """One-shot remix pipeline: Audio -> 4 WAV stems -> Harmony/Key analysis -> Companion 808/Drums -> Ready FLP.
+
+    `use_transcribed_drums` replays the drum stem's own kick / snare / hi-hat hits
+    (falling back to the style grid below 2 hits). `synthesize_oneshots` renders a
+    key-tuned 808 and style-matched kick / snare / hi-hat into `<stems_dir>/oneshots/`
+    and wires them as playable Sampler channels. `patch_mine_808` (a generator `.fst`
+    or `.flp`) grafts that plugin state as the Remix 808 instead of the sampled 808.
+    A dry run works in a temporary folder that is always removed.
+    """
     if style not in _REMIX_DRUM_GRIDS:
         raise ValueError(f"Unknown remix style {style!r}. Choose from {', '.join(_REMIX_DRUM_GRIDS)}")
     if isinstance(bars, bool) or not 2 <= bars <= 64:
@@ -380,6 +507,11 @@ def remix_audio_to_flp(
     # Fail fast BEFORE running expensive stem separation if output already exists!
     if out_flp.exists() and not overwrite and not dry_run:
         raise ValueError(f"output_flp already exists: {out_flp} (pass overwrite=True to replace)")
+    graft_808: dict[str, Any] | None = None
+    if patch_mine_808 is not None and include_bass:
+        from . import patch_mine
+
+        graft_808 = patch_mine.extract_channel_graft(patch_mine_808)  # raises ValueError early
 
     final_stems_dir = (
         Path(stems_dir).expanduser().resolve()
@@ -412,19 +544,69 @@ def remix_audio_to_flp(
 
         ctx = compose_context.analyze_musical_context(extracted_notes, bars=min(4, bars))
 
-        # Build drum notes for the chosen remix style.
+        # Build drum notes: the drum stem's own hits, else the chosen style's grid.
+        pattern_bars = min(4, bars)
         drum_notes: list[dict[str, Any]] = []
         kick_notes: list[dict[str, Any]] = []
+        drum_summary: dict[str, Any] = {"source": "none", "used": False}
         if include_drums:
-            grid = _REMIX_DRUM_GRIDS[style]
-            for b in range(min(4, bars)):
-                for midi_note, steps in grid.items():
-                    for st in steps:
-                        t_bar = round(b + st * 0.0625, 5)
-                        entry = {"midi": midi_note, "time_bars": t_bar, "duration_bars": 0.0625, "velocity": 0.9 if midi_note == 36 else 0.82}
-                        drum_notes.append(entry)
-                        if midi_note == 36:
-                            kick_notes.append(entry)
+            if use_transcribed_drums and "drums" in stems:
+                try:
+                    tx = _transcribe_drums(Path(stems["drums"]["path"]), bpm=project_bpm, bars=pattern_bars)
+                    drum_summary = {"source": "style_grid", "used": False, "hit_counts": tx["hit_counts"],
+                                    "hits": len(tx["notes"]), "bpm": tx["bpm"], "bpm_source": tx["bpm_source"],
+                                    "estimated_groove_swing": tx["estimated_groove_swing"],
+                                    "warnings": tx["warnings"]}
+                    if len(tx["notes"]) >= 2:
+                        drum_summary.update(source="transcribed", used=True)
+                        for n in tx["notes"]:
+                            drum_notes.append({
+                                "midi": int(n["midi"]), "part": n["part"],
+                                "time_bars": float(n["time_bars"]),
+                                "duration_bars": float(n.get("duration_bars") or 0.0625),
+                                "velocity": float(n.get("velocity", 0.85)),
+                            })
+                    else:
+                        drum_summary["reason"] = f"only {len(tx['notes'])} hit(s) detected; using the {style} grid"
+                except Exception as exc:  # noqa: BLE001 - fall back to the style grid
+                    log.info("Drum transcription failed: %s", exc)
+                    drum_summary = {"source": "style_grid", "used": False, "error": str(exc)}
+            else:
+                drum_summary = {"source": "style_grid", "used": False}
+            if not drum_notes:
+                grid = _REMIX_DRUM_GRIDS[style]
+                for b in range(pattern_bars):
+                    for midi_note, steps in grid.items():
+                        for st in steps:
+                            t_bar = round(b + st * 0.0625, 5)
+                            drum_notes.append({
+                                "midi": midi_note, "part": _MIDI_TO_DRUM_PART.get(midi_note, "snare"),
+                                "time_bars": t_bar, "duration_bars": 0.0625,
+                                "velocity": 0.9 if midi_note == 36 else 0.82,
+                            })
+            kick_notes = [{k: v for k, v in n.items() if k != "part"} for n in drum_notes if n["part"] == "kick"]
+
+        # Key-tuned 808 and style-matched drum one-shots (rendered next to the stems).
+        root_pc = int(ctx["key"].get("root_pc", 0))
+        root_808 = _sub_808_midi(root_pc)
+        oneshots: dict[str, dict[str, Any]] = {}
+        oneshot_error: str | None = None
+        if synthesize_oneshots and (include_drums or (include_bass and graft_808 is None)):
+            try:
+                oneshots = _synthesize_remix_oneshots(
+                    work_stems_dir / "oneshots",
+                    style=style,
+                    root_midi=root_808 if include_bass and graft_808 is None else None,
+                    parts=_DRUM_PARTS if include_drums else (),
+                )
+            except Exception as exc:  # noqa: BLE001 - fall back to stock FL generators
+                log.info("One-shot synthesis failed: %s", exc)
+                oneshot_error = str(exc)
+                oneshots = {}
+        final_oneshot_dir = final_stems_dir / "oneshots"
+
+        def final_path(kind: str) -> str:
+            return str((final_oneshot_dir / Path(oneshots[kind]["path"]).name).resolve())
 
         bass_notes: list[dict[str, Any]] = []
         if include_bass:
@@ -471,29 +653,58 @@ def remix_audio_to_flp(
         active_pat_entries: list[dict[str, Any]] = []
         if include_bass:
             bass_ch = len(channels)
-            channels.append({"name": "Remix 808", "kind": "generator", "plugin": "3x Osc", "mixer_track": next_lane, "color": "red"})
+            pattern_bass = bass_notes
+            if graft_808 is not None:
+                channels.append({"name": "Remix 808", "patch_graft": graft_808, "mixer_track": next_lane,
+                                 "color": "red"})
+            elif "808" in oneshots:
+                channels.append({"name": "Remix 808", "kind": "sampler", "sample_path": final_path("808"),
+                                 "mixer_track": next_lane, "color": "red"})
+                pattern_bass = _sampler_808_notes(bass_notes, root_808)
+            else:
+                channels.append({"name": "Remix 808", "kind": "generator", "plugin": "3x Osc",
+                                 "mixer_track": next_lane, "color": "red"})
             mixer_tracks[str(next_lane)] = "Remix 808"
             track_names[str(next_lane)] = "Remix 808"
             patterns.append({
                 "index": 1,
                 "name": "Remix 808",
-                "notes": [{**n, "channel": bass_ch} for n in bass_notes],
+                "notes": [{**n, "channel": bass_ch} for n in pattern_bass],
             })
             active_pat_entries.append({"pattern": 1, "track": next_lane})
             next_lane += 1
 
+        drum_lane = next_lane
         if include_drums:
-            drum_ch = len(channels)
-            channels.append({"name": "Remix Drums", "kind": "generator", "plugin": "FPC", "mixer_track": next_lane, "color": "yellow"})
-            mixer_tracks[str(next_lane)] = "Remix Drums"
-            track_names[str(next_lane)] = "Remix Drums"
+            pat_notes: list[dict[str, Any]] = []
+            if all(part in oneshots for part in _DRUM_PARTS):
+                # One playable Sampler per drum part, each on its own mixer insert.
+                part_channel: dict[str, int] = {}
+                mixer_insert = next_lane
+                for part in _DRUM_PARTS:
+                    part_channel[part] = len(channels)
+                    channels.append({"name": _DRUM_PART_NAMES[part], "kind": "sampler",
+                                     "sample_path": final_path(part), "mixer_track": mixer_insert,
+                                     "color": _DRUM_PART_COLORS[part]})
+                    mixer_tracks[str(mixer_insert)] = _DRUM_PART_NAMES[part]
+                    mixer_insert += 1
+                for n in drum_notes:
+                    note = {k: v for k, v in n.items() if k != "part"}
+                    pat_notes.append({**note, "midi": _SAMPLER_ROOT_MIDI, "channel": part_channel[n["part"]]})
+            else:
+                drum_ch = len(channels)
+                channels.append({"name": "Remix Drums", "kind": "generator", "plugin": "FPC",
+                                 "mixer_track": next_lane, "color": "yellow"})
+                mixer_tracks[str(next_lane)] = "Remix Drums"
+                pat_notes = [{**{k: v for k, v in n.items() if k != "part"}, "channel": drum_ch} for n in drum_notes]
+            track_names[str(drum_lane)] = "Remix Drums"
             pat_idx = len(patterns) + 1
             patterns.append({
                 "index": pat_idx,
                 "name": f"{style.upper()} Drums",
-                "notes": [{**n, "channel": drum_ch} for n in drum_notes],
+                "notes": pat_notes,
             })
-            active_pat_entries.append({"pattern": pat_idx, "track": next_lane})
+            active_pat_entries.append({"pattern": pat_idx, "track": drum_lane})
 
         intro_bars = max(1, bars // 4) if bars < 4 else max(2, bars // 4)
         drop_bars = max(1, bars - intro_bars)
@@ -534,10 +745,35 @@ def remix_audio_to_flp(
                 "key": f"{ctx['key']['root']} {ctx['key']['scale']}",
                 "progression": ctx["progression_summary"],
             },
+            "drum_transcription": drum_summary,
+            "synthesized_oneshots": {
+                kind: {
+                    "path": final_path(kind),
+                    "written": not dry_run,
+                    "peak_dbfs": info.get("peak_dbfs"),
+                    "bit_depth": info.get("bit_depth"),
+                    "duration_sec": info.get("duration_sec"),
+                    "fundamental_hz": info.get("fundamental_hz"),
+                    **({"root_midi": root_808} if kind == "808" else {}),
+                }
+                for kind, info in oneshots.items()
+            },
+            **({"oneshot_error": oneshot_error} if oneshot_error else {}),
+            "remix_808": (
+                "patch_mine" if include_bass and graft_808 is not None
+                else "sampler" if include_bass and "808" in oneshots
+                else "3x_osc" if include_bass else None
+            ),
             "flp": built["verified"],
         }
 
     if dry_run:
-        with tempfile.TemporaryDirectory(prefix="flmcp-remix-preview-") as td:
-            return _run_pipeline(Path(td))
+        # Preview in a throwaway folder (stems and one-shots included) that never outlives the call.
+        tmp = tempfile.TemporaryDirectory(prefix=PREVIEW_PREFIX, ignore_cleanup_errors=True)
+        tmp_path = Path(tmp.name)
+        try:
+            return _run_pipeline(tmp_path)
+        finally:
+            tmp.cleanup()
+            _rmtree_retry(tmp_path)
     return _run_pipeline(final_stems_dir)

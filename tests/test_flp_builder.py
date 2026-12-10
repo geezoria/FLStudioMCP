@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import os
+import struct
+from pathlib import Path
+
 import pytest
 from anyio import run
 from mcp.client import Client
@@ -230,3 +234,257 @@ def test_flp_build_via_compact_router(tmp_path, monkeypatch):
             assert res.structured_content["ok"] and res.structured_content["verified"]["tempo"] == 128.0
 
     run(exercise)
+
+
+# ---------------------------------------------------------------------------
+# Patch Mine grafts, Automation Clips and mixer chains
+# ---------------------------------------------------------------------------
+
+FL_PATCHES = (
+    Path(os.environ.get("FLMCP_FL_INSTALL_DIR", r"C:\Program Files\Image-Line\FL Studio 2026"))
+    / "Data" / "Patches"
+)
+SYTRUS_FST = FL_PATCHES / "Plugin presets" / "Generators" / "Sytrus" / "Default subtractive.fst"
+HAS_FL_PRESETS = SYTRUS_FST.is_file() and (FL_PATCHES / "Mixer presets").is_dir()
+
+_STATE = bytes(range(64)) * 2
+_EV212 = bytes(52)
+
+
+def _pid(track: int, slot: int, offset: int, base: int = 0x7000) -> int:
+    return ((base + (track << 6) + slot) << 16) | offset
+
+
+def _synthetic_chain(*, track_in_preset: int = 0) -> dict:
+    ev225 = (struct.pack("<III", 0, _pid(track_in_preset, 0, 3), 777)
+             + struct.pack("<III", 0, _pid(track_in_preset, 2, 5), 555))
+    return {
+        "slots": [
+            {"slot": 0, "plugin": "Fruity Parametric EQ 2", "ev212": _EV212, "ev213": _STATE},
+            {"slot": 2, "plugin": "Fruity Reeverb 2", "ev212": _EV212.hex(), "ev213": (b"\x07" * 40).hex(),
+             "display_name": "Big Room"},
+        ],
+        "ev225_raw": ev225,
+    }
+
+
+def _mixer_preset_with_chain() -> Path | None:
+    from fl_studio_mcp import patch_mine
+
+    for f in sorted((FL_PATCHES / "Mixer presets").rglob("*.fst")):
+        try:
+            h = patch_mine.harvest_file(f)
+        except ValueError:
+            continue
+        if h["mixers"] and len(h["mixers"][0]["slots"]) >= 2 and h["mixers"][0]["ev225_raw"]:
+            return f
+    return None
+
+
+def _chains_by_track(path: Path) -> dict[int, list[str]]:
+    from fl_studio_mcp import patch_mine
+
+    return {m["mixer_track"]: [s["plugin"] for s in m["slots"]] for m in patch_mine.harvest_file(path)["mixers"]}
+
+
+def _ev225_payloads(path: Path) -> list[bytes]:
+    data = path.read_bytes()
+    return [bytes(p) for k, p, _ in flp_parser._iter_raw_events(memoryview(data)[22:]) if k == 225]
+
+
+def test_build_flp_grafts_channel_from_patch_graft_and_saved_flp(tmp_path):
+    graft = {"plugin": "Sytrus", "ev212": _EV212.hex(), "ev213": _STATE.hex(), "name": "Donor"}
+    out = tmp_path / "graft.flp"
+    res = flp_builder.build_flp(
+        out,
+        channels=[
+            {"name": "Lead", "patch_graft": graft, "mixer_track": 2, "color": "red"},
+            {"name": "Kick", "kind": "sampler", "mixer_track": 1},
+        ],
+        patterns=[{"index": 1, "notes": [{"channel": 0, "midi": 60, "start_bar": 0, "length_bars": 1}]}],
+        dry_run=False,
+    )
+    assert res["ok"] and res["verified"]["warnings"] == []
+    parsed = flp_parser.inspect_flp(out)
+    assert parsed["warnings"] == []
+    lead = parsed["channels"][0]
+    assert lead["name"] == "Lead" and lead["plugin"] == "Sytrus"
+
+    from fl_studio_mcp import patch_mine
+
+    back = patch_mine.extract_channel_graft(out, channel_index=0)
+    assert back["ev213"] == _STATE
+
+    # patch_path re-grafts the channel from the saved project into a new one.
+    out2 = tmp_path / "regraft.flp"
+    flp_builder.build_flp(out2, channels=[{"name": "Copy", "patch_path": str(out), "patch_channel_index": 0}],
+                          dry_run=False)
+    assert patch_mine.extract_channel_graft(out2, channel_index=0)["ev213"] == _STATE
+    assert flp_parser.inspect_flp(out2)["channels"][0]["name"] == "Copy"
+
+    with pytest.raises(ValueError, match="patch_channel_index"):
+        flp_builder.build_flp(tmp_path / "bad.flp", channels=[{"patch_path": str(out), "patch_channel_index": -1}])
+
+
+@pytest.mark.skipif(not HAS_FL_PRESETS, reason="FL Studio 2026 presets not installed")
+def test_build_flp_grafts_real_sytrus_fst(tmp_path):
+    out = tmp_path / "sytrus.flp"
+    res = flp_builder.build_flp(out, channels=[{"name": "Syn", "patch_path": str(SYTRUS_FST), "mixer_track": 1}],
+                                dry_run=False)
+    assert res["ok"]
+    parsed = flp_parser.inspect_flp(out)
+    assert parsed["warnings"] == []
+    assert parsed["channels"][0]["plugin"] == "Sytrus" and parsed["channels"][0]["name"] == "Syn"
+
+
+def test_build_flp_automation_clip_channel(tmp_path):
+    out = tmp_path / "auto.flp"
+    res = flp_builder.build_flp(
+        out,
+        channels=[
+            {"name": "Synth", "kind": "generator", "plugin": "3x Osc", "mixer_track": 1},
+            {"name": "Filter Sweep", "kind": "automation_clip",
+             "points": [{"bar": 0, "value": 0.0}, {"bar": 2, "value": 1.0}, {"bar": 4, "value": 0.25}]},
+        ],
+        placements=[{"channel": 1, "track": 3, "start_bar": 1, "length_bars": 4}],
+        dry_run=False,
+    )
+    assert res["ok"]
+    parsed = flp_parser.inspect_flp(out)
+    assert parsed["warnings"] == []
+    assert [c["name"] for c in parsed["channels"]] == ["Synth", "Filter Sweep"]
+    clips = [c for c in parsed["arrangements"][0]["clips"] if c.get("kind") == "channel"]
+    assert [(c["channel"], c["track"]) for c in clips] == [(1, 3)]
+    with pytest.raises(ValueError, match="points"):
+        flp_builder.build_flp(tmp_path / "x.flp", channels=[{"kind": "automation_clip", "points": []}])
+
+
+def test_build_flp_mixer_chains_fresh_and_existing(tmp_path):
+    from fl_studio_mcp import patch_mine
+
+    out = tmp_path / "chains.flp"
+    res = flp_builder.build_flp(
+        out,
+        channels=[{"name": "Kick", "kind": "sampler", "mixer_track": 1}],
+        mixer_chains={"1": _synthetic_chain(), 0: _synthetic_chain(track_in_preset=4)},
+        dry_run=False,
+    )
+    assert res["ok"]
+    assert flp_parser.inspect_flp(out)["warnings"] == []
+    assert _chains_by_track(out) == {0: ["Fruity Parametric EQ 2", "Fruity Reeverb 2"],
+                                     1: ["Fruity Parametric EQ 2", "Fruity Reeverb 2"]}
+    payloads = _ev225_payloads(out)
+    assert len(payloads) == 1  # every chain merges into one ev 225
+    rows = patch_mine.decode_ev225(payloads[0])
+    assert sorted((r["track"], r["slot"], r["value"]) for r in rows) == [
+        (0, 0, 777), (0, 2, 555), (1, 0, 777), (1, 2, 555)]
+
+    # Existing project: add a chain on track 3 and replace the chain on track 1.
+    out2 = tmp_path / "chains2.flp"
+    single = {"slots": [{"slot": 1, "plugin": "Fruity Limiter", "ev212": _EV212, "ev213": b"\x05" * 24}],
+              "ev225_raw": struct.pack("<III", 0, _pid(0, 1, 9), 42)}
+    flp_builder.build_flp(out2, source_path=out, mixer_chains={"3": _synthetic_chain(), "1": single},
+                          dry_run=False)
+    assert flp_parser.inspect_flp(out2)["warnings"] == []
+    chains = _chains_by_track(out2)
+    assert chains[0] == ["Fruity Parametric EQ 2", "Fruity Reeverb 2"]
+    assert chains[1] == ["Fruity Limiter"]
+    assert chains[3] == ["Fruity Parametric EQ 2", "Fruity Reeverb 2"]
+    payloads = _ev225_payloads(out2)
+    assert len(payloads) == 1
+    rows = sorted((r["track"], r["slot"], r["value"]) for r in patch_mine.decode_ev225(payloads[0]))
+    assert rows == [(0, 0, 777), (0, 2, 555), (1, 1, 42), (3, 0, 777), (3, 2, 555)]
+
+    with pytest.raises(ValueError, match="mixer"):
+        flp_builder.build_flp(tmp_path / "bad.flp", mixer_chains={"126": _synthetic_chain()})
+    with pytest.raises(ValueError):
+        flp_builder.build_flp(tmp_path / "bad.flp", mixer_chains={"1": {"slots": []}})
+
+
+@pytest.mark.skipif(not HAS_FL_PRESETS, reason="FL Studio 2026 presets not installed")
+def test_build_flp_mixer_chain_from_real_fl26_fst(tmp_path):
+    preset = _mixer_preset_with_chain()
+    if preset is None:
+        pytest.skip("no FL mixer preset with a multi-slot chain")
+    out = tmp_path / "real_chain.flp"
+    flp_builder.build_flp(
+        out,
+        channels=[{"name": "Syn", "patch_path": str(SYTRUS_FST), "mixer_track": 2}],
+        mixer_chains={2: str(preset)},
+        dry_run=False,
+    )
+    assert flp_parser.inspect_flp(out)["warnings"] == []
+    from fl_studio_mcp import patch_mine
+
+    expected = [s["plugin"] for s in patch_mine.harvest_file(preset)["mixers"][0]["slots"]]
+    assert _chains_by_track(out)[2] == expected
+    # Re-grafting the same track keeps a single, non-duplicated ev 225.
+    first = _ev225_payloads(out)[0]
+    out2 = tmp_path / "real_chain2.flp"
+    flp_builder.build_flp(out2, source_path=out, mixer_chains={2: str(preset)}, dry_run=False)
+    assert len(_ev225_payloads(out2)) == 1 and len(_ev225_payloads(out2)[0]) == len(first)
+
+
+# ---------------------------------------------------------------------------
+# flp_transaction: graft / automation ops
+# ---------------------------------------------------------------------------
+
+
+def test_transaction_graft_and_automation_ops(tmp_path):
+    from fl_studio_mcp import patch_mine
+    from fl_studio_mcp.flp_transaction import FlpTransactionManager
+
+    proj = tmp_path / "Song.flp"
+    flp_builder.build_flp(proj, channels=[{"name": "Kick", "kind": "sampler", "mixer_track": 1}], dry_run=False)
+    donor = tmp_path / "Donor.flp"
+    flp_builder.build_flp(donor, channels=[{"name": "Lead", "patch_graft": {
+        "plugin": "Sytrus", "ev212": _EV212.hex(), "ev213": _STATE.hex()}}], dry_run=False)
+
+    mgr = FlpTransactionManager()
+    tx = mgr.begin(proj)["tx_id"]
+    with pytest.raises(ValueError, match="exactly one"):
+        mgr.queue(tx, "graft_channel")
+    with pytest.raises(ValueError, match="allow_newer"):
+        mgr.queue(tx, "graft_channel", patch_path=str(donor), allow_newer="yes")
+    with pytest.raises(ValueError, match="mixer_track"):
+        mgr.queue(tx, "graft_mixer_chain", patch_graft=_synthetic_chain())
+    with pytest.raises(ValueError, match="points"):
+        mgr.queue(tx, "add_automation_clip", points=[])
+    with pytest.raises(ValueError, match="track"):
+        mgr.queue(tx, "add_automation_clip", points=[{"bar": 0, "value": 0.5}], start_bar=2)
+
+    mgr.queue(tx, "graft_channel", patch_path=str(donor), patch_channel_index=0, name="Grafted Lead",
+              mixer_track=2)
+    chain = _synthetic_chain()
+    chain["ev225_raw"] = chain["ev225_raw"].hex()
+    chain["slots"] = [{**s, "ev212": bytes(s["ev212"]).hex() if isinstance(s["ev212"], bytes) else s["ev212"],
+                       "ev213": bytes(s["ev213"]).hex() if isinstance(s["ev213"], bytes) else s["ev213"]}
+                      for s in chain["slots"]]
+    mgr.queue(tx, "graft_mixer_chain", mixer_track=2, patch_graft=chain)
+    mgr.queue(tx, "add_automation_clip", name="Cutoff", track=4, start_bar=2,
+              points=[{"bar": 0, "value": 0.0}, {"bar": 2, "value": 1.0}])
+
+    pv = mgr.preview(tx)
+    assert pv["ok"] and pv["ops"] == ["graft_channel", "graft_mixer_chain", "add_automation_clip"]
+    assert len(pv["diff"]["channels"]["added"]) == 2
+
+    res = mgr.commit(tx, check_changed_fn=lambda: False, reopen_fn=lambda p: True)
+    assert res["ok"], res
+    parsed = flp_parser.inspect_flp(proj)
+    assert parsed["warnings"] == []
+    assert [c["name"] for c in parsed["channels"]] == ["Kick", "Grafted Lead", "Cutoff"]
+    assert parsed["channels"][1]["plugin"] == "Sytrus"
+    assert patch_mine.extract_channel_graft(proj, channel_index=1)["ev213"] == _STATE
+    assert _chains_by_track(proj)[2] == ["Fruity Parametric EQ 2", "Fruity Reeverb 2"]
+    clips = [c for c in parsed["arrangements"][0]["clips"] if c.get("kind") == "channel"]
+    assert [(c["channel"], c["track"]) for c in clips] == [(2, 4)]
+
+
+@pytest.mark.parametrize("bad", [True, float("nan"), float("inf"), 0, 65])
+def test_transaction_begin_rejects_bad_beats_per_bar(tmp_path, bad):
+    from fl_studio_mcp.flp_transaction import FlpTransactionManager
+
+    proj = tmp_path / "Song.flp"
+    flp_builder.build_flp(proj, dry_run=False)
+    with pytest.raises(ValueError, match="beats_per_bar"):
+        FlpTransactionManager().begin(proj, beats_per_bar=bad)

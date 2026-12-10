@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import math
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -102,13 +103,18 @@ def test_dsp_stem_separation_isolates_bands_and_transients(tmp_path):
     assert side_other > side_vocals * 50.0 + 1e-6
 
 
+def _preview_dirs() -> set[str]:
+    return {p.name for p in Path(tempfile.gettempdir()).glob(f"{stem_separation.PREVIEW_PREFIX}*")}
+
+
 @pytest.mark.skipif(not HAS_AUDIO_DSP, reason="requires [audio] deps (numpy, scipy, soundfile)")
 def test_remix_audio_to_flp_dry_run_and_write_roundtrip(tmp_path):
     mix_wav = _write_synthetic_mix(tmp_path / "song.wav")
     out_flp = tmp_path / "song_trap_remix.flp"
     stems_dir = tmp_path / "song_stems"
+    before = _preview_dirs()
 
-    # Dry run must validate end-to-end without leaving output_flp or stems_dir on disk.
+    # Dry run must validate end-to-end without leaving output_flp, stems_dir or a temp folder behind.
     preview = stem_separation.remix_audio_to_flp(
         mix_wav,
         out_flp,
@@ -124,8 +130,11 @@ def test_remix_audio_to_flp_dry_run_and_write_roundtrip(tmp_path):
     assert preview["musical_analysis"]["project_bpm"] == 142.0
     assert not out_flp.exists()
     assert not stems_dir.exists()
+    assert _preview_dirs() - before == set()
+    assert set(preview["synthesized_oneshots"]) == {"808", "kick", "snare", "hihat"}
+    assert all(info["written"] is False for info in preview["synthesized_oneshots"].values())
 
-    # Apply writes all 4 stems and a round-trip valid .flp referencing them + 808 + drums.
+    # Apply writes all 4 stems, the one-shots and a round-trip valid .flp referencing them.
     applied = stem_separation.remix_audio_to_flp(
         mix_wav,
         out_flp,
@@ -142,15 +151,35 @@ def test_remix_audio_to_flp_dry_run_and_write_roundtrip(tmp_path):
     for sname in stem_separation.STEM_NAMES:
         assert (stems_dir / f"{sname}.wav").is_file()
 
+    shots = applied["synthesized_oneshots"]
+    assert set(shots) == {"808", "kick", "snare", "hihat"}
+    for kind, info in shots.items():
+        assert Path(info["path"]).is_file(), kind
+        assert Path(info["path"]).parent == (stems_dir / "oneshots").resolve()
+        assert info["bit_depth"] == 24
+    assert 36.0 <= shots["808"]["fundamental_hz"] <= 70.0
+    assert applied["remix_808"] == "sampler"
+
+    tx = applied["drum_transcription"]
+    assert tx["source"] in ("transcribed", "style_grid")
+    assert "hit_counts" in tx or "error" in tx
+
     parsed = flp_parser.inspect_flp(out_flp)
+    assert parsed["warnings"] == []
     assert parsed["tempo"] == 142.0
-    assert len(parsed["channels"]) == 6  # 4 stems + Remix 808 + Remix Drums
+    names = [c["name"] for c in parsed["channels"]]
+    assert len(names) == 8  # 4 stems + Remix 808 + Kick / Snare / Hi-Hat samplers
+    assert names[4:] == ["Remix 808", "Remix Kick", "Remix Snare", "Remix Hi-Hat"]
+    sample_paths = {c["name"]: c.get("sample_path") for c in parsed["channels"]}
+    assert Path(sample_paths["Remix 808"]).name == "808.wav"
+    assert Path(sample_paths["Remix Kick"]).name == "kick.wav"
     assert len(parsed["patterns"]) == 2
     arr = parsed["arrangements"][0]
     channel_clips = [c for c in arr["clips"] if c.get("kind") == "channel"]
     pattern_clips = [c for c in arr["clips"] if c.get("kind") == "pattern"]
     assert len(channel_clips) == 4  # All 4 stems placed directly on Playlist lanes 1..4!
-    assert len(pattern_clips) >= 2
+    assert sorted({c["track"] for c in channel_clips}) == [1, 2, 3, 4]
+    assert {c["track"] for c in pattern_clips} == {5, 6}  # 808 on lane 5, drums on lane 6
     assert len(arr["markers"]) == 2
 
     # Overwrite=False must fail fast BEFORE running separation or touching a fresh stems dir.
@@ -160,6 +189,102 @@ def test_remix_audio_to_flp_dry_run_and_write_roundtrip(tmp_path):
             mix_wav, out_flp, stems_dir=fresh_stems, backend="dsp", overwrite=False, dry_run=False,
         )
     assert not fresh_stems.exists()
+
+
+@pytest.mark.skipif(not HAS_AUDIO_DSP, reason="requires [audio] deps (numpy, scipy, soundfile)")
+def test_remix_transcribes_drum_stem_onto_sampler_channels(tmp_path, monkeypatch):
+    from fl_studio_mcp import drum_transcribe
+
+    calls = []
+
+    def fake_transcribe(path, *, bpm=None, bars=None, **_):
+        calls.append((Path(path).name, bpm, bars))
+        notes = [
+            {"midi": 36, "drum": "kick", "time_bars": 0.0, "duration_bars": 0.0625, "velocity": 1.0},
+            {"midi": 38, "drum": "snare", "time_bars": 0.25, "duration_bars": 0.0625, "velocity": 0.8},
+            {"midi": 42, "drum": "closed_hat", "time_bars": 0.125, "duration_bars": 0.0625, "velocity": 0.6},
+            {"midi": 46, "drum": "open_hat", "time_bars": 0.375, "duration_bars": 0.0625, "velocity": 0.6},
+            {"midi": 36, "drum": "kick", "time_bars": 1.5, "duration_bars": 0.0625, "velocity": 0.9},
+        ]
+        return {"notes": notes, "hit_counts": {"kick": 2, "snare": 1, "closed_hat": 1, "open_hat": 1},
+                "bpm": bpm, "bars": bars, "warnings": []}
+
+    monkeypatch.setattr(drum_transcribe, "transcribe_drum_stem", fake_transcribe)
+    mix_wav = _write_synthetic_mix(tmp_path / "song.wav")
+    out_flp = tmp_path / "remix.flp"
+    res = stem_separation.remix_audio_to_flp(
+        mix_wav, out_flp, stems_dir=tmp_path / "stems", style="house", target_bpm=124.0,
+        backend="dsp", bars=2, dry_run=False,
+    )
+    assert calls == [("drums.wav", 124.0, 2)]
+    assert res["drum_transcription"]["source"] == "transcribed"
+    assert res["drum_transcription"]["hits"] == 5
+    parsed = flp_parser.inspect_flp(out_flp)
+    assert parsed["warnings"] == []
+    by_name = {c["name"]: c["index"] for c in parsed["channels"]}
+    drums = next(p for p in parsed["patterns"] if p["name"] == "HOUSE Drums")
+    per_channel: dict[int, int] = {}
+    for note in drums["notes"]:
+        assert note["midi"] == 60  # FL Sampler plays its sample at its own pitch on C5
+        per_channel[note["channel"]] = per_channel.get(note["channel"], 0) + 1
+    assert per_channel == {by_name["Remix Kick"]: 2, by_name["Remix Snare"]: 1, by_name["Remix Hi-Hat"]: 2}
+
+
+@pytest.mark.skipif(not HAS_AUDIO_DSP, reason="requires [audio] deps (numpy, scipy, soundfile)")
+def test_remix_falls_back_to_style_grid_and_legacy_generators(tmp_path, monkeypatch):
+    from fl_studio_mcp import drum_transcribe
+
+    def boom(*_a, **_k):
+        raise RuntimeError("no onsets")
+
+    monkeypatch.setattr(drum_transcribe, "transcribe_drum_stem", boom)
+    mix_wav = _write_synthetic_mix(tmp_path / "song.wav")
+    out_flp = tmp_path / "legacy.flp"
+    res = stem_separation.remix_audio_to_flp(
+        mix_wav, out_flp, stems_dir=tmp_path / "stems", style="trap", target_bpm=140.0,
+        backend="dsp", bars=4, dry_run=False, synthesize_oneshots=False,
+    )
+    assert res["drum_transcription"] == {"source": "style_grid", "used": False, "error": "no onsets"}
+    assert res["synthesized_oneshots"] == {}
+    assert res["remix_808"] == "3x_osc"
+    assert not (tmp_path / "stems" / "oneshots").exists()
+    parsed = flp_parser.inspect_flp(out_flp)
+    assert parsed["warnings"] == []
+    assert [c["name"] for c in parsed["channels"]][4:] == ["Remix 808", "Remix Drums"]
+
+
+@pytest.mark.skipif(not HAS_AUDIO_DSP, reason="requires [audio] deps (numpy, scipy, soundfile)")
+def test_remix_grafts_patch_mine_808(tmp_path, monkeypatch):
+    from fl_studio_mcp import patch_mine
+
+    graft = {"ev213": "00" * 8, "plugin": "Sytrus", "events": []}
+    seen = []
+
+    def fake_extract(path, *a, **k):
+        seen.append(Path(path).name)
+        return graft
+
+    def fake_build(index, g, *, name=None, mixer_track=None, color=None, unicode=True):
+        from fl_studio_mcp import flp_builder
+
+        return flp_builder._encode_channel_events(
+            index, {"name": name, "kind": "generator", "plugin": "Sytrus", "mixer_track": mixer_track,
+                    "color": color}, unicode=unicode,
+        )
+
+    monkeypatch.setattr(patch_mine, "extract_channel_graft", fake_extract)
+    monkeypatch.setattr(patch_mine, "build_grafted_channel_events", fake_build)
+    mix_wav = _write_synthetic_mix(tmp_path / "song.wav")
+    res = stem_separation.remix_audio_to_flp(
+        mix_wav, tmp_path / "g.flp", stems_dir=tmp_path / "stems", backend="dsp", bars=2,
+        dry_run=False, patch_mine_808=str(tmp_path / "my808.fst"),
+    )
+    assert seen == ["my808.fst"]
+    assert res["remix_808"] == "patch_mine"
+    assert "808" not in res["synthesized_oneshots"]
+    parsed = flp_parser.inspect_flp(tmp_path / "g.flp")
+    remix_808 = next(c for c in parsed["channels"] if c["name"] == "Remix 808")
+    assert remix_808["plugin"] == "Sytrus"
 
 
 @pytest.mark.skipif(not HAS_AUDIO_DSP, reason="requires [audio] deps (numpy, scipy, soundfile)")

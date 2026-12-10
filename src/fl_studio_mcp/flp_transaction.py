@@ -28,6 +28,7 @@ import datetime as _dt
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import sys
@@ -63,6 +64,13 @@ SUPPORTED_OPS: dict[str, tuple[str, ...]] = {
     "replace_clips": ("placements",),
     "add_markers": ("markers",),
     "set_track_names": ("track_names",),
+    # Patch Mine: a generator channel carrying a plugin state from a .fst/.flp.
+    "graft_channel": ("patch_path", "patch_graft", "patch_channel_index", "allow_newer",
+                      "name", "mixer_track", "color"),
+    # Patch Mine: replace one mixer track's FX slots (0 = Master) with a preset's chain.
+    "graft_mixer_chain": ("mixer_track", "patch_path", "patch_graft", "source_mixer_track", "allow_newer"),
+    # An Automation Clip channel (ev 234 envelope), optionally placed on a Playlist track.
+    "add_automation_clip": ("name", "points", "color", "track", "start_bar"),
 }
 
 _FL_KEY_RE = re.compile(r"^FL Studio \d+$", re.IGNORECASE)
@@ -386,6 +394,94 @@ def _require_list_of_dicts(op: str, key: str, value: Any) -> list[dict[str, Any]
     return [dict(item) for item in value]
 
 
+def _optional_int(op: str, name: str, value: Any, lo: int, hi: int) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or not lo <= value <= hi:
+        raise ValueError(f"{op}: '{name}' must be an integer {lo}..{hi}")
+    return int(value)
+
+
+def _validate_graft_op(op: str, payload: dict[str, Any]) -> dict[str, Any]:
+    path = payload.get("patch_path")
+    graft = payload.get("patch_graft")
+    if (path is None) == (graft is None):
+        raise ValueError(f"{op}: give exactly one of 'patch_path' or 'patch_graft'")
+    if path is not None and (not isinstance(path, (str, os.PathLike)) or not str(path).strip()):
+        raise ValueError(f"{op}: 'patch_path' must be a path to a .fst or .flp file")
+    if graft is not None and (not isinstance(graft, dict) or graft.get("ok") is False):
+        raise ValueError(f"{op}: 'patch_graft' must be a successful Patch Mine graft object")
+    allow_newer = payload.get("allow_newer", False)
+    if not isinstance(allow_newer, bool):
+        raise ValueError(f"{op}: 'allow_newer' must be true or false")
+    out: dict[str, Any] = {"allow_newer": allow_newer}
+    if path is not None:
+        out["patch_path"] = str(path)
+    else:
+        out["patch_graft"] = dict(graft)
+    if op == "graft_channel":
+        if graft is not None and not graft.get("ev213"):
+            raise ValueError("graft_channel: 'patch_graft' must come from extract_channel_graft")
+        index = _optional_int(op, "patch_channel_index", payload.get("patch_channel_index"), 0, 0xFFFF)
+        if index is not None:
+            out["patch_channel_index"] = index
+        mixer_track = _optional_int(op, "mixer_track", payload.get("mixer_track"), 0, 500)
+        if mixer_track is not None:
+            out["mixer_track"] = mixer_track
+        for key in ("name", "color"):
+            value = payload.get(key)
+            if value is None:
+                continue
+            if key == "name" and not isinstance(value, str):
+                raise ValueError("graft_channel: 'name' must be a string")
+            if isinstance(value, bool) or not isinstance(value, (str, int)):
+                raise ValueError("graft_channel: 'color' must be '#RRGGBB', a color name or an RGB int")
+            out[key] = value
+        return out
+    if graft is not None and not isinstance(graft.get("slots"), list):
+        raise ValueError("graft_mixer_chain: 'patch_graft' must come from extract_mixer_chain_graft")
+    mixer_track = _optional_int(op, "mixer_track", payload.get("mixer_track"), 0, 125)
+    if mixer_track is None:
+        raise ValueError("graft_mixer_chain: 'mixer_track' (0 = Master) is required")
+    out["mixer_track"] = mixer_track
+    source = _optional_int(op, "source_mixer_track", payload.get("source_mixer_track"), 0, 126)
+    if source is not None:
+        out["source_mixer_track"] = source
+    return out
+
+
+def _validate_automation_op(payload: dict[str, Any]) -> dict[str, Any]:
+    op = "add_automation_clip"
+    points = _require_list_of_dicts(op, "points", payload.get("points"))
+    out: dict[str, Any] = {"points": points}
+    name = payload.get("name")
+    if name is not None:
+        if not isinstance(name, str):
+            raise ValueError(f"{op}: 'name' must be a string")
+        out["name"] = name
+    color = payload.get("color")
+    if color is not None:
+        if isinstance(color, bool) or not isinstance(color, (str, int)):
+            raise ValueError(f"{op}: 'color' must be '#RRGGBB', a color name or an RGB int")
+        out["color"] = color
+    track = _optional_int(op, "track", payload.get("track"), 1, 500)
+    start_bar = payload.get("start_bar")
+    if start_bar is not None:
+        if isinstance(start_bar, bool) or not isinstance(start_bar, (int, float)) \
+                or not math.isfinite(start_bar) or start_bar < 1.0:
+            raise ValueError(f"{op}: 'start_bar' must be a number >= 1 (1-based)")
+        if track is None:
+            raise ValueError(f"{op}: 'start_bar' needs a Playlist 'track'")
+    if track is not None:
+        out["track"] = track
+        out["start_bar"] = float(start_bar) if start_bar is not None else 1.0
+    # Encode once now so bad points fail at queue time, not at commit.
+    from . import flp_automation
+
+    flp_automation.encode_automation_envelope(points)
+    return out
+
+
 def _validate_op(op: str, payload: dict[str, Any]) -> dict[str, Any]:
     if op not in SUPPORTED_OPS:
         raise ValueError(f"Unknown op {op!r}. Supported: {', '.join(SUPPORTED_OPS)}")
@@ -420,6 +516,10 @@ def _validate_op(op: str, payload: dict[str, Any]) -> dict[str, Any]:
                 raise ValueError(f"set_track_names: track {k!r} must be >= 1 with a string name")
             out[str(track)] = v
         return {"track_names": out}
+    if op in ("graft_channel", "graft_mixer_chain"):
+        return _validate_graft_op(op, payload)
+    if op == "add_automation_clip":
+        return _validate_automation_op(payload)
     key = allowed[0]
     items = _require_list_of_dicts(op, key, payload.get(key))
     if op == "add_patterns":
@@ -430,12 +530,17 @@ def _validate_op(op: str, payload: dict[str, Any]) -> dict[str, Any]:
     return {key: items}
 
 
-def _compile_kwargs(ops: list[dict[str, Any]]) -> dict[str, Any]:
-    """Fold queued ops into `flp_builder.build_flp` keyword arguments."""
+def _compile_kwargs(ops: list[dict[str, Any]], *, base_channel_count: int = 0, ppq: int = 96,
+                    beats_per_bar: float = 4.0) -> dict[str, Any]:
+    """Fold queued ops into `flp_builder.build_flp` keyword arguments.
+
+    `base_channel_count` is the number of channels already in the project, so a placed
+    Automation Clip gets the global channel index the builder will give it.
+    """
     kw: dict[str, Any] = {
         "tempo": None, "title": None, "author": None, "genre": None,
         "channels": [], "patterns": [], "placements": [], "markers": [],
-        "track_names": {}, "replace_clips": False,
+        "track_names": {}, "replace_clips": False, "mixer_chains": {},
     }
     for entry in ops:
         op, data = entry["op"], entry["payload"]
@@ -457,7 +562,34 @@ def _compile_kwargs(ops: list[dict[str, Any]]) -> dict[str, Any]:
             kw["markers"].extend(data["markers"])
         elif op == "set_track_names":
             kw["track_names"].update(data["track_names"])
-    for key in ("channels", "patterns", "placements", "markers", "track_names"):
+        elif op == "graft_channel":
+            kw["channels"].append(dict(data))
+        elif op == "graft_mixer_chain":
+            chain = dict(data)
+            track = chain.pop("mixer_track")
+            if "patch_graft" in chain:
+                kw["mixer_chains"][str(track)] = chain["patch_graft"]
+            else:
+                kw["mixer_chains"][str(track)] = chain  # {patch_path, source_mixer_track?, allow_newer}
+        elif op == "add_automation_clip":
+            from . import flp_automation
+
+            channel_index = base_channel_count + len(kw["channels"])
+            spec = {"kind": "automation_clip", "points": data["points"]}
+            for key in ("name", "color"):
+                if key in data:
+                    spec[key] = data[key]
+            kw["channels"].append(spec)
+            if "track" in data:
+                length = flp_automation.automation_length_ticks(data["points"], ppq=ppq,
+                                                                beats_per_bar=beats_per_bar)
+                kw["placements"].append({
+                    "channel": channel_index,
+                    "track": data["track"],
+                    "start_bar": data["start_bar"],
+                    "length_ticks": max(1, length),
+                })
+    for key in ("channels", "patterns", "placements", "markers", "track_names", "mixer_chains"):
         if not kw[key]:
             kw[key] = None
     return kw
@@ -678,7 +810,9 @@ class FlpTransactionManager:
         base_info = flp_parser.inspect_flp(base)
         if not base_info.get("ok"):
             raise ValueError(f"Base project can't be parsed: {base_info.get('error')}")
-        kw = _compile_kwargs(tx.ops)
+        base_channels = max((int(c["index"]) for c in base_info.get("channels", [])), default=-1) + 1
+        kw = _compile_kwargs(tx.ops, base_channel_count=base_channels, ppq=int(base_info.get("ppq") or 96),
+                             beats_per_bar=tx.beats_per_bar)
         _check_pattern_conflicts(base_info, kw["patterns"])
         built = flp_builder.build_flp(
             staged,
@@ -702,7 +836,8 @@ class FlpTransactionManager:
         p = _project_file(project_path)
         if not p.is_file():
             raise ValueError(f"Project file not found: {p}")
-        if not isinstance(beats_per_bar, (int, float)) or not 0 < float(beats_per_bar) <= 64:
+        if (isinstance(beats_per_bar, bool) or not isinstance(beats_per_bar, (int, float))
+                or not math.isfinite(beats_per_bar) or not 0 < float(beats_per_bar) <= 64):
             raise ValueError("beats_per_bar must be > 0 and <= 64")
         st = p.stat()
         if st.st_size > flp_parser._MAX_BYTES:

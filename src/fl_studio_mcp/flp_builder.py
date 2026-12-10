@@ -7,6 +7,9 @@ copy-on-write) with:
 - Binary `FL_PatternNotes` (event 224, exact 24-byte FL 20–26 note layout)
 - Multi-section Playlist arrangements (`sections` shorthand or explicit clips + markers)
 - Named & routed Mixer tracks
+- Patch Mine grafts: generator channels and mixer FX chains copied from `.fst`/`.flp`
+  files (`patch_path` / `patch_graft` channel specs, `mixer_chains`)
+- Automation Clip channels (`kind="automation_clip"`, event 234 envelopes)
 
 Refuses to overwrite any `source_path` in place, round-trip verifies every built
 binary through `flp_parser._inspect()`, and publishes atomically on disk.
@@ -160,15 +163,64 @@ def encode_pattern_note(
     )
 
 
+def _encode_grafted_channel(index: int, spec: dict[str, Any], *, unicode: bool) -> bytes:
+    """A channel carrying a Patch Mine plugin state (`patch_path` or `patch_graft`)."""
+    from . import patch_mine  # lazy: patch_mine imports this module back
+
+    graft = spec.get("patch_graft")
+    if graft is None:
+        patch_path = spec.get("patch_path")
+        if not isinstance(patch_path, (str, os.PathLike)) or not str(patch_path).strip():
+            raise ValueError("patch_path must be a path to a generator .fst or an .flp")
+        channel_index = spec.get("patch_channel_index", 0)
+        if isinstance(channel_index, bool) or not isinstance(channel_index, int) or channel_index < 0:
+            raise ValueError(f"patch_channel_index must be an integer >= 0, got {channel_index!r}")
+        graft = patch_mine.extract_channel_graft(
+            patch_path,
+            channel_index=channel_index,
+            target_version=spec.get("target_version", patch_mine.DEFAULT_TARGET_VERSION),
+            allow_newer=bool(spec.get("allow_newer", False)),
+        )
+    elif not isinstance(graft, dict):
+        raise ValueError("patch_graft must be an extract_channel_graft result object")
+    return patch_mine.build_grafted_channel_events(
+        index,
+        graft,
+        name=spec.get("name"),
+        mixer_track=spec.get("mixer_track"),
+        color=spec.get("color"),
+        unicode=unicode,
+    )
+
+
 def _encode_channel_events(
     index: int,
     spec: dict[str, Any],
     *,
     unicode: bool = True,
+    beats_per_bar: float = 4.0,
 ) -> bytes:
+    if spec.get("patch_path") is not None or spec.get("patch_graft") is not None:
+        return _encode_grafted_channel(index, spec, unicode=unicode)
     kind = str(spec.get("kind", "sampler")).strip().lower()
+    if kind in ("automation_clip", "automation"):
+        from . import flp_automation  # lazy: flp_automation imports this module back
+
+        points = spec.get("points")
+        if not isinstance(points, list) or not points:
+            raise ValueError("An automation_clip channel needs a non-empty 'points' list")
+        return flp_automation.build_automation_channel_events(
+            index,
+            str(spec.get("name") or ""),
+            points,
+            color=spec.get("color"),
+            beats_per_bar=float(spec.get("beats_per_bar", beats_per_bar)),
+            unicode=unicode,
+        )
     if kind not in _CHANNEL_KIND_TO_TYPE:
-        raise ValueError(f"Unsupported channel kind {kind!r}; choose from {', '.join(_CHANNEL_KIND_TO_TYPE)}")
+        raise ValueError(
+            f"Unsupported channel kind {kind!r}; choose from {', '.join(_CHANNEL_KIND_TO_TYPE)}, automation_clip"
+        )
     ch_type = _CHANNEL_KIND_TO_TYPE[kind]
     name = str(spec.get("name") or f"Channel {index + 1}").strip()
     plugin = str(spec.get("plugin") or "").strip()
@@ -349,6 +401,147 @@ def _expand_sections(
     return placements, markers
 
 
+_MAX_CHAIN_TRACK = 125  # FL 2024–2026: Master + 125 inserts
+_SLOT_EVENT_KEYS = frozenset({201, 212, 203, 155, 128, 41, 213, 98})
+
+
+def _resolve_mixer_chains(mixer_chains: dict[Any, Any] | None) -> dict[int, dict[str, Any]]:
+    """`{track: graft}` from `{track: path | extract_mixer_chain_graft result | {patch_path, ...}}`.
+
+    Track keys are 0-based mixer track indices (0 = Master). A dict value with
+    `patch_path` may also carry `source_mixer_track` (which `.flp` track to copy) and
+    `allow_newer`.
+    """
+    if not mixer_chains:
+        return {}
+    if not isinstance(mixer_chains, dict):
+        raise ValueError("mixer_chains must be a {mixer_track: preset path or graft} object")
+    from . import patch_mine  # lazy
+
+    out: dict[int, dict[str, Any]] = {}
+    for key, value in mixer_chains.items():
+        if isinstance(key, bool):
+            raise ValueError(f"mixer_chains key {key!r} must be a mixer track index")
+        try:
+            track = int(key)
+        except (TypeError, ValueError):
+            raise ValueError(f"mixer_chains key {key!r} must be a mixer track index (0 = Master)") from None
+        if not 0 <= track <= _MAX_CHAIN_TRACK:
+            raise ValueError(f"mixer_chains track must be 0..{_MAX_CHAIN_TRACK}, got {track}")
+        if track in out:
+            raise ValueError(f"mixer_chains gives mixer track {track} twice")
+        if isinstance(value, (str, os.PathLike)):
+            graft = patch_mine.extract_mixer_chain_graft(value)
+        elif isinstance(value, dict) and value.get("patch_path") is not None:
+            source_track = value.get("source_mixer_track")
+            graft = patch_mine.extract_mixer_chain_graft(
+                value["patch_path"],
+                mixer_track=None if source_track is None else int(source_track),
+                allow_newer=bool(value.get("allow_newer", False)),
+            )
+        elif isinstance(value, dict) and isinstance(value.get("slots"), list):
+            if value.get("ok") is False:
+                raise ValueError(f"mixer_chains[{key!r}] is a failed graft")
+            graft = value
+        else:
+            raise ValueError(
+                f"mixer_chains[{key!r}] must be a mixer .fst/.flp path or an extract_mixer_chain_graft result"
+            )
+        if not graft.get("slots"):
+            raise ValueError(f"mixer_chains[{key!r}] has no FX slots")
+        out[track] = graft
+    return out
+
+
+def _chain_ev225(graft: dict[str, Any]) -> bytes:
+    from . import patch_mine  # lazy
+
+    raw = graft.get("ev225_raw")
+    if raw is None or raw == "":
+        return b""
+    return patch_mine._as_bytes(raw, "ev225_raw")
+
+
+def _merge_chain_ev225(existing: bytes, chains: dict[int, dict[str, Any]]) -> bytes:
+    """Merge every chain's `ev 225` records into `existing`, dropping stale slot records first.
+
+    Slot-scope records already in `existing` for a grafted track belong to the plugins
+    the graft replaces, so they go; track-level records (volume, pan, EQ, sends) stay
+    unless the preset overrides them.
+    """
+    from . import patch_mine  # lazy
+
+    merged = bytes(existing or b"")
+    if merged and chains:
+        rows = patch_mine.decode_ev225(merged)
+        kept = bytearray()
+        for i, row in enumerate(rows):
+            if row["scope"] == "slot" and row["track"] in chains:
+                continue
+            kept += merged[i * 12:(i + 1) * 12]
+        merged = bytes(kept)
+    for track in sorted(chains):
+        merged = patch_mine.merge_ev225_records(merged, _chain_ev225(chains[track]), target_insert=track)
+    return merged
+
+
+def _apply_mixer_chains(body: bytes, chains: dict[int, dict[str, Any]], *, unicode: bool) -> bytes:
+    """Replace the FX-slot block of each grafted mixer track and merge `ev 225` (existing project)."""
+    if not chains:
+        return body
+    from . import patch_mine  # lazy
+
+    enc = flp_writer._encode_event
+    events = list(flp_parser._iter_raw_events(memoryview(body)))
+    keys = [k for k, _, _ in events]
+    track_pos = [i for i, k in enumerate(keys) if k == 236]
+    if not track_pos:
+        raise ValueError("Project has no mixer tracks to graft FX chains onto")
+    ev225_pos = next((i for i in range(track_pos[-1], len(keys)) if keys[i] == 225), None)
+    mixer_end = ev225_pos if ev225_pos is not None else len(keys)
+
+    replace: dict[int, tuple[int, bytes]] = {}  # start index -> (end index exclusive, new bytes)
+    for track, graft in chains.items():
+        if track >= len(track_pos):
+            raise ValueError(f"mixer_chains track {track} is past the project's {len(track_pos)} mixer tracks")
+        seg_start = track_pos[track] + 1
+        seg_end = track_pos[track + 1] if track + 1 < len(track_pos) else mixer_end
+        block = patch_mine.build_mixer_slot_events(graft["slots"], unicode=unicode)
+        last98 = next((i for i in range(seg_end - 1, seg_start - 1, -1) if keys[i] == 98), None)
+        if last98 is None:
+            replace[seg_start] = (seg_start, block)  # no slot events yet: insert after 236
+            continue
+        first = next(i for i in range(seg_start, last98 + 1) if keys[i] in _SLOT_EVENT_KEYS)
+        replace[first] = (last98 + 1, block)
+
+    existing225 = bytes(events[ev225_pos][1]) if ev225_pos is not None else b""
+    ev225 = enc(225, _merge_chain_ev225(existing225, chains))
+    insert225_at = None
+    if ev225_pos is None:
+        tail_keys = (133, 243, 47)
+        insert225_at = next((i for i in range(track_pos[-1], len(keys)) if keys[i] in tail_keys), len(keys))
+
+    out = bytearray()
+    i = 0
+    while i < len(events):
+        if i == insert225_at:
+            out += ev225
+        if i in replace:
+            end, block = replace[i]
+            out += block
+            if end > i:
+                i = end
+                continue
+        if i == ev225_pos:
+            out += ev225
+        else:
+            out += events[i][2]
+        i += 1
+    if insert225_at == len(events):
+        out += ev225
+    return bytes(out)
+
+
 def _build_fresh_flp_bytes(
     *,
     tempo: float = 128.0,
@@ -363,6 +556,7 @@ def _build_fresh_flp_bytes(
     track_names: dict[str, str] | None = None,
     mixer_tracks: dict[str, str] | None = None,
     beats_per_bar: float = 4.0,
+    mixer_chains: dict[str, Any] | None = None,
 ) -> bytes:
     """Compile a valid standalone FL Studio 26 `.flp` binary from scratch."""
     if not math.isfinite(tempo) or not 10.0 <= tempo <= 999.0:
@@ -408,7 +602,7 @@ def _build_fresh_flp_bytes(
     # 2. Channels (ensure at least one Sampler channel if none specified).
     ch_specs = list(channels) if channels else [{"name": "Sampler", "kind": "sampler", "mixer_track": 1}]
     for idx, ch in enumerate(ch_specs):
-        body.extend(_encode_channel_events(idx, ch, unicode=True))
+        body.extend(_encode_channel_events(idx, ch, unicode=True, beats_per_bar=beats_per_bar))
 
     # 3. Patterns + binary 24-byte notes.
     for pat in patterns:
@@ -491,6 +685,9 @@ def _build_fresh_flp_bytes(
             mt_i = int(mt)
             if mt_i > max_insert:
                 max_insert = mt_i
+    chains = _resolve_mixer_chains(mixer_chains)
+    if chains:
+        max_insert = max(max_insert, max(chains))
     mixer_map: dict[int, str] = {}
     if mixer_tracks:
         for k_str, label in mixer_tracks.items():
@@ -513,8 +710,13 @@ def _build_fresh_flp_bytes(
             body.extend(enc(204, s_enc(label, True)))
         flags = 0x0C if (is_master or is_current) else 0x4C
         body.extend(enc(236, struct.pack("<III", 0, flags, 0)))
-        for slot in range(10):
-            body.extend(enc(98, slot))
+        if idx in chains:
+            from . import patch_mine  # lazy
+
+            body.extend(patch_mine.build_mixer_slot_events(chains[idx]["slots"], unicode=True))
+        else:
+            for slot in range(10):
+                body.extend(enc(98, slot))
         if not is_master and not is_current:
             body.extend(enc(235, b"\x01"))  # route insert to Master
         body.extend(enc(165, 3))
@@ -523,6 +725,10 @@ def _build_fresh_flp_bytes(
         body.extend(enc(154, -1))
         body.extend(enc(147, 0 if is_master else -1))
 
+    if chains:
+        merged225 = _merge_chain_ev225(b"", chains)
+        if merged225:
+            body.extend(enc(225, merged225))  # FL_InitFxParams: one event after the last mixer track
     body.extend(enc(133, 158))
     body.extend(enc(243, _FL_TAIL_243_DEFAULT))
     body.extend(enc(47, 0))
@@ -545,6 +751,7 @@ def _patch_existing_flp_bytes(
     track_names: dict[str, str] | None = None,
     replace_clips: bool = False,
     beats_per_bar: float = 4.0,
+    mixer_chains: dict[str, Any] | None = None,
 ) -> bytes:
     """Enrich an existing `.flp` binary while preserving all untouched FL chunks verbatim."""
     if tempo is not None and (not math.isfinite(tempo) or not 10.0 <= tempo <= 999.0):
@@ -585,7 +792,8 @@ def _patch_existing_flp_bytes(
         if i == insert_before_idx:
             # Append new channels and new patterns cleanly before arrangements/mixer.
             for offset, ch in enumerate(extra_channels):
-                new_body.extend(_encode_channel_events(existing_ch_count + offset, ch, unicode=unicode))
+                new_body.extend(_encode_channel_events(existing_ch_count + offset, ch, unicode=unicode,
+                                                       beats_per_bar=beats_per_bar))
             for pat in extra_patterns:
                 new_body.extend(_encode_pattern_events(pat, ppq=ppq, beats_per_bar=beats_per_bar, unicode=unicode))
 
@@ -604,7 +812,8 @@ def _patch_existing_flp_bytes(
 
     if insert_before_idx == len(events):
         for offset, ch in enumerate(extra_channels):
-            new_body.extend(_encode_channel_events(existing_ch_count + offset, ch, unicode=unicode))
+            new_body.extend(_encode_channel_events(existing_ch_count + offset, ch, unicode=unicode,
+                                                   beats_per_bar=beats_per_bar))
         for pat in extra_patterns:
             new_body.extend(_encode_pattern_events(pat, ppq=ppq, beats_per_bar=beats_per_bar, unicode=unicode))
 
@@ -628,6 +837,10 @@ def _patch_existing_flp_bytes(
         if not injected:
             patched = prefix_extra + patched
         new_body = patched
+
+    chains = _resolve_mixer_chains(mixer_chains)
+    if chains:
+        new_body = bytearray(_apply_mixer_chains(bytes(new_body), chains, unicode=unicode))
 
     total_ch = existing_ch_count + len(extra_channels)
     size, fmt, _old_cnt, hdr_ppq = struct.unpack_from("<IHHH", source_bytes, 4)
@@ -677,9 +890,18 @@ def build_flp(
     replace_clips: bool = False,
     overwrite: bool = False,
     dry_run: bool = True,
+    mixer_chains: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Build a new `.flp` from scratch or enrich an existing `.flp` copy-on-write."""
-    if not math.isfinite(beats_per_bar) or beats_per_bar <= 0:
+    """Build a new `.flp` from scratch or enrich an existing `.flp` copy-on-write.
+
+    Channel specs may graft a Patch Mine plugin state (`patch_path` to a generator
+    `.fst`/`.flp`, optional `patch_channel_index` and `allow_newer`, or a pre-extracted
+    `patch_graft`) or be `kind="automation_clip"` with envelope `points`.
+    `mixer_chains` maps 0-based mixer track indices (0 = Master) to a mixer `.fst`/`.flp`
+    path or an `extract_mixer_chain_graft` result; those tracks get the grafted FX slots
+    and their `ev 225` parameters.
+    """
+    if isinstance(beats_per_bar, bool) or not math.isfinite(beats_per_bar) or beats_per_bar <= 0:
         raise ValueError("beats_per_bar must be finite and > 0")
     out_file = Path(output_path).expanduser().resolve()
     if out_file.suffix.lower() != ".flp":
@@ -719,6 +941,7 @@ def build_flp(
             track_names=track_names,
             replace_clips=replace_clips,
             beats_per_bar=beats_per_bar,
+            mixer_chains=mixer_chains,
         )
     else:
         built = _build_fresh_flp_bytes(
@@ -734,6 +957,7 @@ def build_flp(
             track_names=track_names,
             mixer_tracks=mixer_tracks,
             beats_per_bar=beats_per_bar,
+            mixer_chains=mixer_chains,
         )
 
     # Mandatory round-trip parse verification before writing any bytes to disk.
