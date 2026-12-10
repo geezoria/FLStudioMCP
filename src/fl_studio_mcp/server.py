@@ -98,7 +98,10 @@ def _register_session_console(mcp: MCPServer) -> None:
     async def session_console_resource() -> str:
         names = {t.name for t in await mcp.list_tools()}
         compact = "fl_project" in names
-        return session_console.build_console_html({"tools": meta.console_tool_names(compact)})
+        return session_console.build_console_html({
+            "tools": meta.console_tool_names(compact),
+            "tool_actions": meta.console_tool_actions(compact),
+        })
 
 
 def build_app() -> MCPServer:
@@ -158,9 +161,9 @@ def build_app() -> MCPServer:
             "14 tools: 4 discovery tools (`fl_ping`, `fl_list_toolsets`, `fl_search_tools`, "
             "`fl_enable_toolsets`) and 10 domain routers (`fl_transport`, `fl_patterns`, `fl_channels`, "
             "`fl_mixer`, `fl_plugins`, `fl_piano_roll`, `fl_playlist`, `fl_compose`, `fl_audio`, "
-            "`fl_project`) covering all 246 capabilities. Call any router with `action='help'` for "
+            "`fl_project`) covering all 253 capabilities. Call any router with `action='help'` for "
             "exact parameter signatures, use `fl_search_tools` to find actions + router targets across "
-            "all 246 capabilities, or call `fl_enable_toolsets` to load individual flat typed tools "
+            "all 253 capabilities, or call `fl_enable_toolsets` to load individual flat typed tools "
             "(or set `FLMCP_TOOLSETS=all`, `mix`, `lean`, or `core`).\n\n"
             "Index conventions: Channel Rack indices are global and 0-based; Pattern numbers are 1-based; "
             "Mixer track 0 is Master and inserts start at 1; FX slots are 0-based (0..N-1 per track: 10 on FL <2026.2, dynamic up to 25 on FL 2026.2+); Playlist track "

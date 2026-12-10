@@ -8,7 +8,7 @@ from typing import Annotated, Any
 from mcp.server.mcpserver import Context
 from pydantic import Field
 
-from .. import __version__
+from .. import __version__, session_console
 from ..action_journal import ActionJournal, get_journal
 from ..bridge_client import get_client
 from ..file_bridge import is_installed as pr_installed, read_state as pr_state
@@ -69,9 +69,23 @@ FLAT_CONSOLE_TOOLS: dict[str, str] = {
 }
 
 
+COMPACT_CONSOLE_TOOL_ACTIONS: dict[str, str] = {
+    "refresh": "session_console",
+    "diff": "version_diff",
+    "rollback": "version_rollback",
+    "morph": "patch_morph",
+    "checkpoint_rollback": "rollback",
+}
+
+
 def console_tool_names(compact: bool) -> dict[str, str]:
     """Tool names for the Session Console buttons (`fl_rollback` is routed through `fl_project` when compact)."""
     return dict(COMPACT_CONSOLE_TOOLS if compact else FLAT_CONSOLE_TOOLS)
+
+
+def console_tool_actions(compact: bool) -> dict[str, str]:
+    """Compact router `action` names paired with `console_tool_names(compact)` (empty in flat mode)."""
+    return dict(COMPACT_CONSOLE_TOOL_ACTIONS) if compact else {}
 
 
 def _console_project(project_path: str | None, project_name: str | None, memory: dict[str, Any] | None,
@@ -411,8 +425,12 @@ def register(
         ] = None,
         allow_fl_undo: Annotated[
             bool,
-            Field(description="If True (default), step FL Studio's native `project.undo` for entries without a dedicated checkpoint or exact inverse action; False skips `fl_undo` entries."),
+            Field(description="If True (default), allow stepping FL Studio's native `project.undo` for `fl_undo` entries once `allow_global_undo=True` is also set; False always skips `fl_undo` entries."),
         ] = True,
+        allow_global_undo: Annotated[
+            bool,
+            Field(description="Explicit opt-in required before invoking FL Studio's unscoped global `project.undo` (default False, because global Undo can also revert manual edits you made in FL after the tool call). Scoped mix checkpoints and deterministic inverse actions run without this flag."),
+        ] = False,
         dry_run: Annotated[
             bool,
             Field(description="If True (default), preview the rollback plan and strategy per entry without touching FL Studio; set False to execute."),
@@ -422,17 +440,19 @@ def register(
 
         Always inspect the `dry_run=True` preview first (or call `fl_history`). Entries with an
         automatic mix checkpoint restore via verified `mix_checkpoint_restore`; added FX effects
-        bypass their slot; other FL edits invoke `project.undo`. Manual/external actions (file
-        exports, saves, playback) are flagged rather than guessed.
+        bypass their slot; other FL edits invoke `project.undo` only when `allow_global_undo=True`
+        is passed (protecting manual FL edits). Manual/external actions (file exports, saves,
+        playback) are flagged rather than guessed.
         """
         return active_journal.rollback(
             steps=steps,
             entry_id=entry_id,
             dry_run=dry_run,
             allow_fl_undo=allow_fl_undo,
+            allow_global_undo=allow_global_undo,
         )
 
-    @tools.read("Session Console State")
+    @tools.read("Session Console State", meta=session_console.console_tool_meta())
     def fl_session_console(
         project_path: Annotated[
             str | None,
@@ -452,7 +472,7 @@ def register(
         Read-only and never raises when FL Studio is offline (`bridge.connected=False`). Hosts
         with MCP Apps support render this state in the console; others can read the JSON.
         """
-        from .. import project_memory, session_console
+        from .. import project_memory
         from .project import get_tx_manager
 
         notes: list[str] = []
@@ -500,6 +520,7 @@ def register(
         except Exception:  # noqa: BLE001
             compact = True
         tool_names = console_tool_names(compact)
+        tool_actions = console_tool_actions(compact)
         state: dict[str, Any] = {
             "ok": True,
             "resource_uri": session_console.CONSOLE_RESOURCE_URI,
@@ -510,6 +531,7 @@ def register(
             "head": (listing or {}).get("head"),
             "journal": _console_journal(history),
             "tools": tool_names,
+            "tool_actions": tool_actions,
         }
         if notes:
             state["notes"] = notes

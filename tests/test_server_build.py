@@ -25,7 +25,7 @@ def default_toolsets(monkeypatch):
 def test_build_app():
     app = build_app()
     tools = run(app.list_tools)
-    assert len(tools) == 246
+    assert len(tools) == 253
     names = {t.name for t in tools}
     from fl_studio_mcp.tools._toolsets import UNSUPPORTED
     assert names.isdisjoint(UNSUPPORTED)
@@ -91,7 +91,10 @@ def test_mcp_discovery_and_pure_tool():
             assert client.server_info.website_url == "https://github.com/geezoria/FLStudioMCP"
 
             tools = {tool.name: tool for tool in (await client.list_tools()).tools}
-            assert len(tools) == 246
+            assert len(tools) == 253
+            assert (tools["fl_session_console"].meta or {}).get("ui") == {
+                "resourceUri": "ui://flmcp/session-console"
+            }
             for tool in tools.values():
                 assert tool.title and tool.title.strip()
                 assert tool.description and tool.description.strip()
@@ -183,14 +186,14 @@ def test_mcp_prompts_list_and_render():
                          "mixer_setup_send", "mixer_auto_fix", "fl_history", "fl_rollback"},
          {"channel_all", "gen_emit_bassline", "project_new"}),
         ("unsupported", "", 13, {"project_new", "plugin_set_preset"}, {"project_render"}),
-        ("all,unsupported", "", 255, {"project_new", "project_render"}, set()),
-        ("core", "", 37, {"transport_tap_tempo", "project_undo", "project_save", "project_audit_flp", "project_diff_flp"},
+        ("all,unsupported", "", 262, {"project_new", "project_render"}, set()),
+        ("core", "", 38, {"transport_tap_tempo", "transport_step_edit", "project_undo", "project_save", "project_audit_flp", "project_diff_flp"},
          {"project_render", "channel_all"}),
         (" patterns, MIXER ", "", 66, {"pattern_list", "mixer_get_eq", "mixer_organize", "mixer_auto_unmask"},
          {"fl_bridge_info", "channel_all", "transport_play"}),
-        ("core, patterns", "project_save, pattern_list", 51, {"pattern_create", "transport_play"},
+        ("core, patterns", "project_save, pattern_list", 52, {"pattern_create", "transport_play"},
          {"project_save", "pattern_list"}),
-        ("all", "fl_ping, gen_chord_notes", 244, {"channel_all"}, {"fl_ping", "gen_chord_notes"}),
+        ("all", "fl_ping, gen_chord_notes", 251, {"channel_all"}, {"fl_ping", "gen_chord_notes"}),
     ],
 )
 def test_toolset_selection(monkeypatch, selection, disabled, count, present, absent):
@@ -365,7 +368,7 @@ def test_tool_schema_and_description_quality(monkeypatch):
     async def exercise():
         async with Client(build_app()) as client:
             tools = (await client.list_tools()).tools
-            assert len(tools) == 255
+            assert len(tools) == 262
             for tool in tools:
                 doc = tool.description or ""
                 assert len(doc) >= 120, f"{tool.name} description too short ({len(doc)} chars)"

@@ -470,6 +470,111 @@ def test_console_script_is_valid_javascript(tmp_path):
     assert proc.returncode == 0, proc.stderr
 
 
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_console_js_resolves_compact_and_flat_tool_payloads(tmp_path):
+    from fl_studio_mcp.tools.meta import console_tool_actions, console_tool_names
+
+    harness = r"""
+    const fs = require("fs");
+    const html = fs.readFileSync(process.argv[2], "utf8");
+    const stateMatch = html.match(/<script type="application\/json" id="flmcp-initial-state">([\s\S]*?)<\/script>/);
+    const script = html.slice(html.lastIndexOf("<script>") + 8, html.lastIndexOf("</script>"));
+    const posted = [];
+    const elements = {};
+    const msgListeners = [];
+    function makeEl(tag) {
+      return {
+        tag, id: "", className: "", textContent: "", title: "", value: "35", disabled: false,
+        dataset: {}, style: {}, children: [], listeners: {},
+        classList: { add() {}, remove() {} },
+        setAttribute() {},
+        appendChild(c) { this.children.push(c); return c; },
+        replaceChildren() { this.children = []; },
+        addEventListener(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); },
+      };
+    }
+    global.document = {
+      body: makeEl("body"),
+      documentElement: { scrollHeight: 400 },
+      getElementById(id) {
+        if (id === "flmcp-initial-state") return { textContent: stateMatch[1] };
+        return elements[id] || (elements[id] = makeEl("div"));
+      },
+      createElement(tag) { return makeEl(tag); },
+      createElementNS(_ns, tag) { return makeEl(tag); },
+    };
+    const parentObj = {
+      postMessage(msg) {
+        posted.push(msg);
+        if (msg.id != null) {
+          const reply = { jsonrpc: "2.0", id: msg.id, result: { structuredContent: {} } };
+          Promise.resolve().then(() => msgListeners.forEach(fn => fn({ source: parentObj, data: reply })));
+        }
+      },
+    };
+    global.window = {
+      parent: parentObj,
+      addEventListener(ev, fn) { if (ev === "message") msgListeners.push(fn); },
+    };
+    eval(script);
+    (async () => {
+      await new Promise(r => setImmediate(r));
+      posted.length = 0;
+      const tick = () => new Promise(r => setImmediate(() => setImmediate(r)));
+      elements["refresh"].listeners.click[0]();
+      await tick();
+      // Version 2 row has Diff + Rollback (two-step armed) buttons
+      const vRow = elements["versions"].children[0];
+      const buttons = vRow.children.filter(c => c.tag === "button");
+      buttons[0].listeners.click[0](); // Diff
+      await tick();
+      buttons[1].listeners.click[0](); // arm Rollback
+      buttons[1].listeners.click[0](); // confirm Rollback
+      await tick();
+      elements["apply-morph"].listeners.click[0]();
+      await tick();
+      elements["checkpoint"].listeners.click[0](); // arm Checkpoint Rollback
+      elements["checkpoint"].listeners.click[0](); // confirm
+      await tick();
+      console.log(JSON.stringify(posted.filter(m => m.method === "tools/call").map(m => m.params)));
+      process.exit(0);
+    })();
+    """
+    harness_file = tmp_path / "harness.js"
+    harness_file.write_text(harness, encoding="utf-8")
+
+    for compact in (True, False):
+        html = session_console.build_console_html({
+            "project": {"name": "Track", "path": "/tmp/Track.flp"},
+            "versions": [{"id": "v0002", "parent": "v0001", "label": "Drop", "current": False}],
+            "morph": {"from": "snap_a", "to": "snap_b", "amount": 0.35},
+            "tools": console_tool_names(compact),
+            "tool_actions": console_tool_actions(compact),
+        })
+        page = tmp_path / f"page_{compact}.html"
+        page.write_text(html, encoding="utf-8")
+        proc = subprocess.run(["node", str(harness_file), str(page)], capture_output=True, text=True, timeout=15)
+        assert proc.returncode == 0, proc.stderr
+        calls = json.loads(proc.stdout)
+        assert len(calls) == 5, calls
+        if compact:
+            assert calls == [
+                {"name": "fl_project", "arguments": {"action": "session_console", "args": {"project_path": "/tmp/Track.flp"}}},
+                {"name": "fl_project", "arguments": {"action": "version_diff", "args": {"project_path": "/tmp/Track.flp", "version_a": "v0001", "version_b": "v0002"}}},
+                {"name": "fl_project", "arguments": {"action": "version_rollback", "args": {"project_path": "/tmp/Track.flp", "version_id": "v0002"}}},
+                {"name": "fl_plugins", "arguments": {"action": "patch_morph", "args": {"action": "morph", "snapshot_a": "snap_a", "snapshot_b": "snap_b", "t": 0.35, "dry_run": False}}},
+                {"name": "fl_project", "arguments": {"action": "rollback", "args": {"steps": 1, "dry_run": False}}},
+            ]
+        else:
+            assert calls == [
+                {"name": "fl_session_console", "arguments": {"project_path": "/tmp/Track.flp"}},
+                {"name": "project_version_diff", "arguments": {"project_path": "/tmp/Track.flp", "version_a": "v0001", "version_b": "v0002"}},
+                {"name": "project_version_rollback", "arguments": {"project_path": "/tmp/Track.flp", "version_id": "v0002"}},
+                {"name": "plugin_patch_morph", "arguments": {"action": "morph", "snapshot_a": "snap_a", "snapshot_b": "snap_b", "t": 0.35, "dry_run": False}},
+                {"name": "fl_rollback", "arguments": {"steps": 1, "dry_run": False}},
+            ]
+
+
 def test_new_modules_import_no_heavy_deps():
     code = textwrap.dedent(
         """

@@ -133,3 +133,56 @@ def register(tools: ToolRegistrar) -> None:
         not alter audio or undo history; raises if `channel` is out of range.
         """
         return get_client().call("ui.scrollToChannel", channel=channel)
+
+    @tools.write("Navigate FL Studio Browser")
+    def ui_browser_navigate(
+        direction: Annotated[
+            int,
+            Field(description="Step through the FL Studio Browser list: positive = next item (e.g. 1), negative = previous item (e.g. -1), 0 = read currently focused item without moving."),
+        ] = 0,
+        shift: Annotated[
+            bool,
+            Field(description="If True, expand or collapse folder nodes while navigating (default False)."),
+        ] = False,
+        tab: Annotated[
+            int | None,
+            Field(description="Optional Browser tab navigation direction integer passed to `ui.navigateBrowserTabs` before moving; omit/None to stay on the current tab."),
+        ] = None,
+    ) -> dict[str, Any]:
+        """Move selection inside FL Studio's Browser panel and read back the focused node caption and file type.
+
+        Pair with `ui_browser_select` to preview audio samples, expand folders, or load the focused
+        preset/score item, and with `ui_show_window(name='browser')` to ensure the Browser is open.
+        Returns a structured `ok=False` unsupported response on older FL versions lacking the API.
+        """
+        return get_client().call("ui.browserNavigate", direction=direction, shift=shift, tab=tab)
+
+    @tools.write("Select or Preview Browser Item")
+    def ui_browser_select(
+        action: Annotated[
+            Literal["select", "preview", "toggle"],
+            Field(description="Action on the currently highlighted FL Studio Browser node: 'select' (trigger/open), 'preview' (audition audio sample), or 'toggle' (expand/collapse folder)."),
+        ] = "select",
+    ) -> dict[str, Any]:
+        """Trigger, preview, or toggle the currently highlighted item in FL Studio's Browser panel.
+
+        Use after positioning focus with `ui_browser_navigate`. Returns the resulting focused node
+        caption and file type (or a structured unsupported response if the running FL version lacks
+        the corresponding `ui.*Browser*` function).
+        """
+        return get_client().call("ui.browserSelect", action=action)
+
+    @tools.write("Get or Set Global Snap Mode", idempotent=True)
+    def ui_snap_mode(
+        mode: Annotated[
+            int | None,
+            Field(description="Optional FL Studio `midi.Snap_*` integer code (-2..1023, e.g. 0 = Line, 1 = Cell, 3 = None, 4 = 1/6 step, 6 = 1/4 step, 8 = 1/2 step, 9 = Step, 10 = 1/6 beat, 12 = 1/4 beat, 14 = 1/2 beat, 15 = Beat, 16 = Bar). Omit/None to read current snap mode."),
+        ] = None,
+    ) -> dict[str, Any]:
+        """Read or set FL Studio's global grid snap mode (`ui.getSnapMode` / `ui.setSnapMode`).
+
+        Useful before Step Edit note entry (`transport_step_edit`) or quantized timeline edits so
+        grid divisions match the intended rhythm. Returns `mode`, `previous`, and `method` when
+        setting, or `mode` when reading.
+        """
+        return get_client().call("ui.snapMode", mode=mode)

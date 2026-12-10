@@ -34,6 +34,13 @@ def _changed_flag_check() -> Any:
         return None
 
     def check() -> Any:
+        try:
+            res = client.call("project.changedFlag")
+            if isinstance(res, dict) and (res.get("ok") is not False or "changed" in res):
+                return res
+        except Exception as exc:  # noqa: BLE001 - fall back on older bridges lacking project.changedFlag
+            if "unknown action" not in str(exc).casefold():
+                raise
         meta = client.call("project.metadata")
         if not isinstance(meta, dict):
             raise ValueError("project.metadata returned no object")
@@ -317,7 +324,7 @@ def register(tools: ToolRegistrar) -> None:
         ] = None,
         channels: Annotated[
             list[dict[str, Any]] | None,
-            Field(description="List of Channel Rack channel specs to add: `name`, `kind` ('sampler'|'generator'|'audio_clip'), optional `sample_path` (local WAV path), `plugin` (e.g. '3x Osc', 'FLEX', 'Sytrus', 'FPC'), `mixer_track` (0..500), and `color` ('#RRGGBB' or named color)."),
+            Field(description="List of Channel Rack channel specs to add: `name`, `kind` ('sampler'|'generator'|'audio_clip'|'automation_clip'), optional `sample_path` (local WAV path), `plugin` (e.g. '3x Osc', 'FLEX', 'Sytrus', 'FPC'), Patch Mine `patch_path` / `patch_graft` (real `.fst`/`.flp` binary state), `points` (for `automation_clip`), `mixer_track` (0..500), and `color` ('#RRGGBB' or named color)."),
         ] = None,
         patterns: Annotated[
             list[dict[str, Any]] | None,
@@ -342,6 +349,10 @@ def register(tools: ToolRegistrar) -> None:
         mixer_tracks: Annotated[
             dict[str, str] | None,
             Field(description="Optional mapping of 0-based Mixer track index strings (e.g. `'1': 'Kick'`, `'2': '808'`) to track names (used when compiling a new `.flp`)."),
+        ] = None,
+        mixer_chains: Annotated[
+            dict[str, Any] | None,
+            Field(description="Optional mapping of 0-based Mixer track index strings (e.g. `'0'` for Master, `'1'` for Insert 1) to a mixer preset `.fst`/`.flp` path, a Patch Mine `extract_mixer_chain_graft` dict, or `{patch_path, source_mixer_track?, allow_newer?}` to graft full FX chains and `ev 225` plugin states."),
         ] = None,
         beats_per_bar: Annotated[
             float,
@@ -384,6 +395,7 @@ def register(tools: ToolRegistrar) -> None:
             markers=markers,
             track_names=track_names,
             mixer_tracks=mixer_tracks,
+            mixer_chains=mixer_chains,
             beats_per_bar=beats_per_bar,
             replace_clips=replace_clips,
             overwrite=overwrite,
@@ -566,6 +578,26 @@ def register(tools: ToolRegistrar) -> None:
         """
         return get_client().call("project.version")
 
+    @tools.read("Read Last Project Load Status")
+    def project_load_status() -> dict[str, Any]:
+        """Return the most recent `OnProjectLoad` callback event observed by the live bridge (`start`, `loaded`, `error`, status code, and timestamp).
+
+        Use after calling `project_tx_commit(reopen=True)` or `project_version_rollback(reopen=True)`
+        to verify whether FL Studio finished loading the reopened `.flp` (`state == 'loaded'`,
+        `ok == True`). Returns `last_project_load: null` before any load has occurred in this FL session.
+        """
+        return get_client().call("project.loadStatus")
+
+    @tools.read("Check Unsaved Project Changes")
+    def project_changed_flag() -> dict[str, Any]:
+        """Read FL Studio's `general.getChangedFlag()` status to see whether the open project has unsaved changes.
+
+        Returns `changed` (bool) and raw `flag` (`0` = clean/saved, `1` = unsaved edits, `2` = changed
+        but auto-saved). Check before offline `.flp` commits or rollbacks so in-memory edits in FL
+        Studio are never silently overwritten. Read-only.
+        """
+        return get_client().call("project.changedFlag")
+
     @tools.write("Begin FLP Transaction", destructive=False)
     def project_tx_begin(
         project_path: Annotated[
@@ -610,9 +642,20 @@ def register(tools: ToolRegistrar) -> None:
             Field(description="Transaction id returned by `project_tx_begin`."),
         ],
         op: Annotated[
-            Literal["set_tempo", "set_metadata", "add_channels", "add_patterns", "add_placements",
-                    "replace_clips", "add_markers", "set_track_names"],
-            Field(description="Edit to queue: set_tempo {tempo BPM 10..999}; set_metadata {title, author, genre}; add_channels {channels}; add_patterns {patterns, 1-based index}; add_placements / replace_clips {placements}; add_markers {markers}; set_track_names {track_names: {1-based track: name}}."),
+            Literal[
+                "set_tempo",
+                "set_metadata",
+                "add_channels",
+                "add_patterns",
+                "add_placements",
+                "replace_clips",
+                "add_markers",
+                "set_track_names",
+                "graft_channel",
+                "graft_mixer_chain",
+                "add_automation_clip",
+            ],
+            Field(description="Edit to queue: set_tempo {tempo BPM 10..999}; set_metadata {title, author, genre}; add_channels {channels}; add_patterns {patterns, 1-based index}; add_placements / replace_clips {placements}; add_markers {markers}; set_track_names {track_names}; graft_channel {patch_path|patch_graft, name?, mixer_track?, color?}; graft_mixer_chain {mixer_track, patch_path|patch_graft, source_mixer_track?}; add_automation_clip {points, name?, track?, start_bar?}."),
         ],
         payload: Annotated[
             dict[str, Any],
@@ -669,6 +712,20 @@ def register(tools: ToolRegistrar) -> None:
             reopen_fn=_reopen_fn(reopen),
             allow_inplace_update=allow_inplace_update,
         )
+
+    @tools.write("Abort FLP Transaction", destructive=False)
+    def project_tx_abort(
+        tx_id: Annotated[
+            str,
+            Field(description="Open transaction id returned by `project_tx_begin` to discard."),
+        ],
+    ) -> dict[str, Any]:
+        """Discard an uncommitted FLP transaction and release its queued ops without modifying any project or version files.
+
+        Use when `project_tx_preview` looks wrong or when you want to cancel a pending batch cleanly
+        instead of committing. Raises a tool error if `tx_id` is unknown or already closed.
+        """
+        return _TX_MANAGER.abort(tx_id)
 
     @tools.read("List Project Versions")
     def project_versions(

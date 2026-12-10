@@ -1620,8 +1620,8 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
             Field(description="Optional `.wav` destination path to retain the recorded audio; omit to delete the temporary capture after analysis."),
         ] = None,
         backend: Annotated[
-            Literal["auto", "wasapi", "coreaudio_tap", "input"],
-            Field(description="Audio capture backend: 'auto' (Windows WASAPI loopback / macOS 14.2+ CoreAudio Process Tap), 'wasapi', 'coreaudio_tap', or 'input' (e.g. BlackHole)."),
+            Literal["auto", "wasapi_process", "wasapi", "coreaudio_tap", "input"],
+            Field(description="Audio capture backend: 'auto' (Windows FL-only WASAPI process loopback -> endpoint loopback / macOS 14.2+ CoreAudio Process Tap), 'wasapi_process', 'wasapi', 'coreaudio_tap', or 'input' (e.g. BlackHole)."),
         ] = "auto",
         device: Annotated[
             str | None,
@@ -1697,8 +1697,8 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
             Field(description="Optional 1-based exclusive Playlist end bar to loop during both passes."),
         ] = None,
         backend: Annotated[
-            Literal["auto", "wasapi", "coreaudio_tap", "input"],
-            Field(description="Live capture backend: 'auto' (Windows WASAPI / macOS CoreAudio Process Tap), 'wasapi', 'coreaudio_tap', or 'input'."),
+            Literal["auto", "wasapi_process", "wasapi", "coreaudio_tap", "input"],
+            Field(description="Live capture backend: 'auto' (Windows WASAPI process/endpoint loopback / macOS CoreAudio Process Tap), 'wasapi_process', 'wasapi', 'coreaudio_tap', or 'input'."),
         ] = "auto",
         device: Annotated[
             str | None,
@@ -2063,8 +2063,8 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
             Field(description="If True (default), adjust Master stereo separation toward target stereo width and low-end mono correlation."),
         ] = True,
         backend: Annotated[
-            Literal["auto", "wasapi", "coreaudio_tap", "input"],
-            Field(description="Live audio capture backend: 'auto' (Windows WASAPI / macOS CoreAudio Process Tap), 'wasapi', 'coreaudio_tap', or 'input'."),
+            Literal["auto", "wasapi_process", "wasapi", "coreaudio_tap", "input"],
+            Field(description="Live audio capture backend: 'auto' (Windows WASAPI process/endpoint loopback / macOS CoreAudio Process Tap), 'wasapi_process', 'wasapi', 'coreaudio_tap', or 'input'."),
         ] = "auto",
         device: Annotated[
             str | None,
@@ -2299,8 +2299,8 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
             Field(description="If True (default) and `dry_run=False`, re-run `mixer_compare_masking` after applying cuts to report measured before/after overlap reduction."),
         ] = True,
         backend: Annotated[
-            Literal["auto", "wasapi", "coreaudio_tap", "input"],
-            Field(description="Live capture backend: 'auto' (Windows WASAPI / macOS CoreAudio Process Tap), 'wasapi', 'coreaudio_tap', or 'input'."),
+            Literal["auto", "wasapi_process", "wasapi", "coreaudio_tap", "input"],
+            Field(description="Live capture backend: 'auto' (Windows WASAPI process/endpoint loopback / macOS CoreAudio Process Tap), 'wasapi_process', 'wasapi', 'coreaudio_tap', or 'input'."),
         ] = "auto",
         device: Annotated[
             str | None,

@@ -199,12 +199,13 @@ def register(tools: ToolRegistrar) -> None:
     def audio_list_loopback_devices() -> dict[str, Any]:
         """List available live output loopback and audio input devices for `audio_capture_live` and `mixer_listen`.
 
-        On Windows, enumerates active WASAPI render endpoints usable for shared-mode loopback
-        capture without extra packages (works with FL Studio ASIO and Primary Sound Driver).
-        On macOS 14.2+, reports native CoreAudio Process Tap availability (`coreaudio_tap_supported`,
-        zero virtual audio driver required). Also lists PortAudio input devices (e.g. BlackHole 2ch
-        or hardware loopback channels) when `sounddevice` is installed. Read-only and works with FL
-        Studio open or closed.
+        On Windows 10 2004+ / 11, reports FL-only WASAPI process loopback availability
+        (`wasapi_process_supported`, isolating FL Studio audio from desktop notifications/browsers)
+        plus shared-mode WASAPI render endpoints without extra packages (works with FL Studio ASIO
+        and Primary Sound Driver). On macOS 14.2+, reports native CoreAudio Process Tap availability
+        (`coreaudio_tap_supported`, zero virtual audio driver required). Also lists PortAudio input
+        devices (e.g. BlackHole 2ch or hardware loopback channels) when `sounddevice` is installed.
+        Read-only and works with FL Studio open or closed.
         """
         from ..live_audio import list_capture_devices
         return list_capture_devices()
@@ -220,8 +221,8 @@ def register(tools: ToolRegistrar) -> None:
             Field(description="Optional destination `.wav` file path to keep the recorded 32-bit float audio; omit/None to analyze a temporary capture and delete it afterward."),
         ] = None,
         backend: Annotated[
-            Literal["auto", "wasapi", "coreaudio_tap", "input"],
-            Field(description="Capture backend: 'auto' (Windows WASAPI loopback, macOS 14.2+ CoreAudio Process Tap, else input device), 'wasapi' (Windows desktop render loopback), 'coreaudio_tap' (macOS 14.2+ zero-driver CoreAudio Process Tap isolating FL Studio when open), or 'input' (PortAudio virtual/hardware loopback device)."),
+            Literal["auto", "wasapi_process", "wasapi", "coreaudio_tap", "input"],
+            Field(description="Capture backend: 'auto' (Windows FL-only WASAPI process loopback -> endpoint loopback, macOS 14.2+ CoreAudio Process Tap, else input device), 'wasapi_process' (Windows 10 2004+/11 FL-only process loopback), 'wasapi' (Windows desktop render loopback), 'coreaudio_tap' (macOS 14.2+ CoreAudio Process Tap), or 'input' (PortAudio virtual/hardware loopback device)."),
         ] = "auto",
         device: Annotated[
             str | None,
@@ -777,8 +778,20 @@ def register(tools: ToolRegistrar) -> None:
         ] = True,
         include_drums: Annotated[
             bool,
-            Field(description="If True (default), generate a style-matched drum pattern on a dedicated FPC channel."),
+            Field(description="If True (default), include a playable drum pattern (transcribed from the separated drum stem when `use_transcribed_drums=True`, otherwise style-matched) routed to synthesized Kick/Snare/Hi-Hat Sampler channels (or FPC when `synthesize_oneshots=False`)."),
         ] = True,
+        use_transcribed_drums: Annotated[
+            bool,
+            Field(description="If True (default), transcribe the separated drum stem's real Kick/Snare/Hi-Hat hits and groove swing instead of using a static style grid (falls back to the style grid when fewer than 2 hits are detected)."),
+        ] = True,
+        synthesize_oneshots: Annotated[
+            bool,
+            Field(description="If True (default), synthesize 24-bit royalty-free WAV one-shots (key-tuned 808 plus style-matched Kick, Snare, and Hi-Hat) into `<stems_dir>/oneshots/` and bind them to playable Sampler channels so the FLP renders real audio immediately."),
+        ] = True,
+        patch_mine_808: Annotated[
+            str | None,
+            Field(description="Optional path to a generator `.fst` preset or `.flp` project to graft via Patch Mine as the Remix 808 instrument instead of the synthesized 808 Sampler."),
+        ] = None,
         bars: Annotated[
             int,
             Field(description="Total arranged length in bars (2..64, default 8), split into Intro and Drop playlist sections."),
@@ -809,6 +822,9 @@ def register(tools: ToolRegistrar) -> None:
             backend=backend,
             include_bass=include_bass,
             include_drums=include_drums,
+            use_transcribed_drums=use_transcribed_drums,
+            synthesize_oneshots=synthesize_oneshots,
+            patch_mine_808=patch_mine_808,
             bars=bars,
             overwrite=overwrite,
             dry_run=dry_run,

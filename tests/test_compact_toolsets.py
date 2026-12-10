@@ -269,7 +269,11 @@ def test_compact_routers_dispatch_wave1_engines(monkeypatch, tmp_path):
                 ("fl_audio", "synthesize_oneshot"), ("fl_audio", "transcribe_drums"),
                 ("fl_mixer", "fit_eq2_master"), ("fl_mixer", "analyze_sections"),
                 ("fl_project", "tx_begin"), ("fl_project", "tx_queue"), ("fl_project", "tx_preview"),
-                ("fl_project", "tx_commit"), ("fl_project", "versions"), ("fl_project", "version_diff"),
+                ("fl_project", "tx_commit"), ("fl_project", "tx_abort"),
+                ("fl_project", "load_status"), ("fl_project", "changed_flag"),
+                ("fl_project", "browser_navigate"), ("fl_project", "browser_select"), ("fl_project", "snap_mode"),
+                ("fl_transport", "step_edit"),
+                ("fl_project", "versions"), ("fl_project", "version_diff"),
                 ("fl_project", "version_rollback"), ("fl_project", "memory_get"),
                 ("fl_project", "memory_update"), ("fl_project", "flp_add_automation"),
                 ("fl_project", "session_console"), ("fl_project", "run_benchmark"),
@@ -290,10 +294,13 @@ def test_compact_routers_dispatch_wave1_engines(monkeypatch, tmp_path):
 
             tx = await call("fl_project", "tx_begin", {"project_path": str(flp), "label": "test"})
             assert tx["ok"] is True and tx["tx_id"]
+            aborted = await call("fl_project", "tx_abort", {"tx_id": tx["tx_id"]})
+            assert aborted["ok"] is True and aborted["tx_id"] == tx["tx_id"]
 
             console = await call("fl_project", "session_console", {"project_path": str(flp)})
             assert console["ok"] is True and console["bridge"]["connected"] is False
             assert console["tools"]["rollback"] == "fl_project"
+            assert console["tool_actions"]["rollback"] == "version_rollback"
 
             fsc = tmp_path / "riff.fsc"
             exported = await call("fl_piano_roll", "export_fsc", {

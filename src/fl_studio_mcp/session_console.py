@@ -275,6 +275,9 @@ _JS = r"""
       if (data.tools && typeof data.tools === "object") {
         for (var t in data.tools) if (typeof data.tools[t] === "string") state.tools[t] = data.tools[t];
       }
+      if (data.tool_actions && typeof data.tool_actions === "object") {
+        state.tool_actions = Object.assign({}, state.tool_actions || {}, data.tool_actions);
+      }
       if (data.journal_entry && typeof data.journal_entry === "object") {
         state.journal = [data.journal_entry].concat(Array.isArray(state.journal) ? state.journal : []);
       }
@@ -286,14 +289,67 @@ _JS = r"""
     render();
   }
 
-  function callTool(kind, args, label) {
+  var COMPACT_ACTIONS = {
+    refresh: "session_console",
+    diff: "version_diff",
+    rollback: "version_rollback",
+    morph: "patch_morph",
+    checkpoint_rollback: "rollback"
+  };
+
+  function resolveToolCall(kind, rawArgs) {
     var name = state.tools && state.tools[kind];
-    if (!name || busy) return Promise.resolve();
+    if (!name) return null;
+    var actions = state.tool_actions || {};
+    var routerAction = typeof actions[kind] === "string" && actions[kind] ? actions[kind] : null;
+    if (!routerAction && (name === "fl_project" || name === "fl_plugins")) {
+      routerAction = COMPACT_ACTIONS[kind] || null;
+    }
+    var p = state.project || {};
+    var args = Object.assign({}, rawArgs || {});
+    if (kind === "refresh") {
+      if (p.path && !("project_path" in args)) args.project_path = p.path;
+    } else if (kind === "diff" && (name === "project_version_diff" || routerAction === "version_diff")) {
+      args = {
+        project_path: p.path || "",
+        version_a: args.against || "v0001",
+        version_b: args.version || "head"
+      };
+    } else if (kind === "rollback" && (name === "project_version_rollback" || routerAction === "version_rollback")) {
+      args = {
+        project_path: p.path || "",
+        version_id: args.version || ""
+      };
+    } else if (kind === "morph" && (name === "plugin_patch_morph" || routerAction === "patch_morph")) {
+      args = {
+        action: "morph",
+        snapshot_a: args.from || "",
+        snapshot_b: args.to || "",
+        t: args.amount,
+        dry_run: false
+      };
+    }
+    if (routerAction) {
+      return { name: name, arguments: { action: routerAction, args: args } };
+    }
+    return { name: name, arguments: args };
+  }
+
+  function callTool(kind, args, label) {
+    var req = resolveToolCall(kind, args);
+    if (!req || busy) return Promise.resolve();
     setBusy(true);
-    return request("tools/call", { name: name, arguments: args || {} })
+    return request("tools/call", req)
       .then(function (res) {
         applyToolResult(res);
-        if (!(res && res.isError)) toast(label + " done");
+        if (!(res && res.isError)) {
+          var sc = res && res.structuredContent;
+          if (kind === "diff" && sc && typeof sc === "object" && sc.version_a && sc.version_b) {
+            toast("Diff " + sc.version_a + " → " + sc.version_b + " ready");
+          } else {
+            toast(label + " done");
+          }
+        }
       })
       .catch(function (err) { toast(label + " failed: " + err.message, true); })
       .then(function () { setBusy(false); });
