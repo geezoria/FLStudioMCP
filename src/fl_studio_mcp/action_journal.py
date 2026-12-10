@@ -384,6 +384,10 @@ class ActionJournal:
         self._read_only_tools: set[str] = set()
         self._persist_path = _resolve_persist_path(persist_path) if persist else None
         self.quarantined_path: Path | None = None
+        # Set when the persisted file exists but couldn't be read (AV scan, sharing lock):
+        # saving would replace the earlier sessions' history, so saves wait for a re-read.
+        self._load_failed = False
+        self._load_error: str | None = None
         if self._persist_path is not None:
             self._load()
 
@@ -393,29 +397,30 @@ class ActionJournal:
 
     # -- persistence -------------------------------------------------------
 
-    def _load(self) -> None:
+    def _read_persisted(self) -> tuple[list[JournalEntry], int] | None:
+        """Entries and next id from the persisted file; None when absent or quarantined.
+
+        Raises `OSError` when the file exists but can't be read right now.
+        """
         path = self._persist_path
         if path is None:
-            return
+            return None
         try:
             raw = path.read_text(encoding="utf-8")
         except FileNotFoundError:
-            return
-        except (OSError, UnicodeDecodeError) as exc:
-            if isinstance(exc, UnicodeDecodeError):
-                self.quarantined_path = _quarantine(path, "not UTF-8")
-            else:
-                log.warning("Could not read action journal %s: %s", path, exc)
-            return
+            return None
+        except UnicodeDecodeError:
+            self.quarantined_path = _quarantine(path, "not UTF-8")
+            return None
         try:
             data = json.loads(raw)
         except ValueError as exc:
             self.quarantined_path = _quarantine(path, f"invalid JSON: {exc}")
-            return
+            return None
         rows = data.get("entries") if isinstance(data, dict) else data
         if not isinstance(rows, list):
             self.quarantined_path = _quarantine(path, "no entries list")
-            return
+            return None
         entries = [e for e in (JournalEntry.from_json(row) for row in rows) if e is not None]
         for entry in entries:
             entry.from_prior_session = True
@@ -423,18 +428,61 @@ class ActionJournal:
             log.warning("Skipped %d invalid entries in action journal %s", len(rows) - len(entries), path)
         entries.sort(key=lambda e: e.id)
         stored_next = data.get("next_id") if isinstance(data, dict) else None
-        max_id = max((e.id for e in entries), default=0)
-        next_id = max_id + 1
+        next_id = max((e.id for e in entries), default=0) + 1
         if isinstance(stored_next, int) and not isinstance(stored_next, bool) and stored_next > next_id:
             next_id = stored_next
+        return entries, next_id
+
+    def _load(self) -> None:
+        try:
+            loaded = self._read_persisted()
+        except OSError as exc:
+            log.warning("Could not read action journal %s (%s); it will not be overwritten until it can be read",
+                        self._persist_path, exc)
+            self._load_failed = True
+            self._load_error = str(exc) or type(exc).__name__
+            return
+        if loaded is None:
+            return
+        entries, next_id = loaded
         with self._lock:
             self._entries.extend(entries)
             self._next_id = next_id
+
+    def _recover_failed_load_locked(self) -> bool:
+        """After a failed initial read, merge the persisted history back in. True when saving is safe.
+
+        Call with `self._lock` held. This session's entries keep their order and are
+        renumbered after the persisted ones, so ids stay unique across sessions.
+        """
+        try:
+            loaded = self._read_persisted()
+        except OSError as exc:
+            self._load_error = str(exc) or type(exc).__name__
+            return False
+        self._load_failed = False
+        self._load_error = None
+        if loaded is None:
+            return True
+        prior, prior_next = loaded
+        current = list(self._entries)
+        offset = max(0, prior_next - min((e.id for e in current), default=prior_next))
+        for entry in current:
+            entry.id += offset
+        self._next_id = max(self._next_id + offset, prior_next)
+        self._entries.clear()
+        self._entries.extend(prior + current)
+        log.info("Merged %d persisted action journal entries after an earlier read failure", len(prior))
+        return True
 
     def _save_locked(self) -> None:
         """Write the journal atomically. Call with `self._lock` held; never raises."""
         path = self._persist_path
         if path is None:
+            return
+        if self._load_failed and not self._recover_failed_load_locked():
+            log.warning("Not saving action journal %s: the existing file still can't be read (%s), "
+                        "and writing now would replace its history", path, self._load_error)
             return
         payload = {
             "version": JOURNAL_FILE_VERSION,
@@ -547,9 +595,11 @@ class ActionJournal:
         }
 
     def clear(self) -> int:
+        """Drop every entry, including the persisted history (even one that couldn't be read)."""
         with self._lock:
             count = len(self._entries)
             self._entries.clear()
+            self._load_failed = False
             self._save_locked()
             return count
 
@@ -572,8 +622,16 @@ class ActionJournal:
         allow_fl_undo: bool = True,
         allow_global_undo: bool = False,
         allow_prior_session: bool = False,
+        skip_blocked: bool = False,
     ) -> dict[str, Any]:
         """Plan or execute a rollback of the newest active entries.
+
+        Executing stops at the first entry it can't revert (an `fl_undo` entry
+        without the global-undo opt-in, a prior-session entry without
+        `allow_prior_session`, a `manual` entry): reverting older entries
+        underneath a newer edit that stays in place can leave the project in a
+        state that never existed. `skip_blocked=True` skips such entries and
+        keeps going instead.
 
         `fl_undo` entries step FL's global undo stack, which also reverts manual
         edits made in FL since the call. They only run when both `allow_fl_undo`
@@ -659,6 +717,7 @@ class ActionJournal:
         results: list[dict[str, Any]] = []
         skipped_ids: list[int] = []
         all_ok = True
+        stopped_at: int | None = None
         for entry, step_info in zip(targets, plan):
             if not step_info["actionable"]:
                 skipped = {**step_info, "ok": False, "skipped": True}
@@ -671,6 +730,9 @@ class ActionJournal:
                 results.append(skipped)
                 skipped_ids.append(entry.id)
                 all_ok = False
+                if not skip_blocked:
+                    stopped_at = entry.id
+                    break
                 continue
             try:
                 if entry.strategy == "checkpoint" and entry.checkpoint:
@@ -703,6 +765,16 @@ class ActionJournal:
             "results": results,
             "skipped": skipped_ids,
         }
+        remaining = [e.id for e in targets[len(results):]] if stopped_at is not None else []
+        if remaining:  # stopped early: older entries were left alone
+            out["stopped_at"] = stopped_at
+            out["not_attempted"] = remaining
+            stop_hint = (
+                f"Rollback stopped at entry {stopped_at}, which can't be reverted with these options, so older "
+                "entries were left alone rather than reverted underneath it. Revert it by hand, pass the opt-in "
+                "it needs, or pass skip_blocked=True to skip blocked entries and keep going."
+            )
+            combined_hint = f"{combined_hint} {stop_hint}" if combined_hint else stop_hint
         if combined_hint:
             out["hint"] = combined_hint
         return out

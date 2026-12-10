@@ -192,6 +192,79 @@ def test_fl_undo_requires_global_undo_opt_in(monkeypatch):
     assert calls[-1] == ("project.undo", {}) and len(calls) == 2
 
 
+def test_rollback_stops_at_a_blocked_entry_unless_skip_blocked(monkeypatch):
+    calls = []
+    restored = []
+    monkeypatch.setattr(action_journal, "get_client", lambda: SimpleNamespace(
+        call=lambda action, **params: calls.append((action, params)) or {"ok": True},
+    ))
+    monkeypatch.setattr(action_journal.mix_session, "restore",
+                        lambda name, dry_run=False: restored.append(name) or {"ok": True})
+    j = ActionJournal()
+    e_cp = j.record("mixer_apply_chain", {"track": 1, "chain": "x", "dry_run": False},
+                    result={"ok": True, "checkpoint": "cp-1"})
+    e_manual = j.record("project_save", {}, result={"ok": True})
+    e_inv = j.record("pattern_move", {"direction": 1}, result={"ok": True})
+    assert e_manual.strategy == "manual"
+
+    # Newest first: the inverse runs, the manual entry blocks, the checkpoint is left alone.
+    out = j.rollback(steps=3, dry_run=False)
+    assert not out["ok"] and out["skipped"] == [e_manual.id]
+    assert out["stopped_at"] == e_manual.id and out["not_attempted"] == [e_cp.id]
+    assert [r["id"] for r in out["results"]] == [e_inv.id, e_manual.id]
+    assert calls == [("patterns.move", {"direction": -1})] and restored == []
+    assert "skip_blocked=True" in out["hint"]
+    rolled = {e["id"]: e["rolled_back"] for e in j.history()["entries"]}
+    assert rolled == {e_inv.id: True, e_manual.id: False, e_cp.id: False}
+
+    # Opting in skips the blocked entry and keeps going.
+    out = j.rollback(steps=2, dry_run=False, skip_blocked=True)
+    assert out["skipped"] == [e_manual.id] and restored == ["cp-1"]
+    assert "stopped_at" not in out and "skip_blocked" not in out.get("hint", "")
+
+    # A blocked entry that is the oldest target stops nothing: no stop hint.
+    j2 = ActionJournal()
+    j2.record("project_save", {}, result={"ok": True})
+    j2.record("pattern_move", {"direction": 1}, result={"ok": True})
+    tail = j2.rollback(steps=2, dry_run=False)
+    assert tail["skipped"] == [1] and "stopped_at" not in tail and "hint" not in tail
+
+
+def test_unreadable_journal_is_not_overwritten_and_merges_when_readable(monkeypatch, tmp_path):
+    monkeypatch.delenv("FLMCP_JOURNAL_PATH", raising=False)
+    path = tmp_path / "journal.json"
+    first = ActionJournal(persist_path=path)
+    for i in range(3):
+        first.record("pattern_rename", {"index": i}, result={"ok": True})
+    before = path.read_bytes()
+
+    real_read = type(path).read_text
+    locked = {"on": True}
+
+    def read_text(self, *a, **k):
+        if self == path and locked["on"]:
+            raise PermissionError(32, "The process cannot access the file because it is being used")
+        return real_read(self, *a, **k)
+
+    monkeypatch.setattr(type(path), "read_text", read_text)
+    j = ActionJournal(persist_path=path)  # restart while an AV scanner holds the file
+    assert j._load_failed and "being used" in j._load_error and j.quarantined_path is None
+    e_new = j.record("pattern_move", {"direction": 1}, result={"ok": True})
+    assert e_new.id == 1  # nothing to number after yet
+    assert path.read_bytes() == before  # still locked: the history is not replaced
+
+    locked["on"] = False
+    e_next = j.record("channel_set_name", {"index": 0, "name": "Kick"}, result={"ok": True})
+    assert not j._load_failed
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert [row["id"] for row in data["entries"]] == [1, 2, 3, 4, 5] and data["next_id"] == 6
+    assert [row["tool"] for row in data["entries"]] == ["pattern_rename"] * 3 + ["pattern_move", "channel_set_name"]
+    assert (e_new.id, e_next.id) == (4, 5)
+    prior = {e["id"]: e.get("from_prior_session", False) for e in j.history()["entries"]}
+    assert prior == {1: True, 2: True, 3: True, 4: False, 5: False}
+    assert j.record("pattern_rename", {}, result={"ok": True}).id == 6
+
+
 def test_journal_is_memory_only_by_default(monkeypatch, tmp_path):
     monkeypatch.delenv("FLMCP_JOURNAL_PATH", raising=False)
     j = ActionJournal()
@@ -224,12 +297,18 @@ def test_journal_persists_across_restarts(monkeypatch, tmp_path):
     assert j2.record("pattern_rename", {"index": 1}, result={"ok": True}).id == 4
 
     # Persisted entries from a prior server session require explicit allow_prior_session=True.
-    blocked = j2.rollback(entry_id=e2.id, dry_run=False)
-    assert not blocked["ok"] and e2.id in blocked["skipped"] and restored == []
+    blocked = j2.rollback(entry_id=e2.id, dry_run=False, skip_blocked=True)
+    assert not blocked["ok"] and blocked["skipped"] == [4, 3, e2.id] and restored == []
     assert any(r.get("reason") == action_journal.PRIOR_SESSION_REASON for r in blocked["results"])
 
-    done = j2.rollback(entry_id=e2.id, dry_run=False, allow_prior_session=True)  # newer fl_undo/manual rows are skipped
-    assert done["skipped"] == [4, 3] and restored == ["cp-7"]
+    # The newer fl_undo row (4) can't be reverted without the global-undo opt-in, so the
+    # rollback stops there instead of restoring cp-7 underneath it.
+    stopped = j2.rollback(entry_id=e2.id, dry_run=False, allow_prior_session=True)
+    assert not stopped["ok"] and stopped["skipped"] == [4] and restored == []
+    assert stopped["stopped_at"] == 4 and stopped["not_attempted"] == [3, 2]
+    assert "skip_blocked=True" in stopped["hint"]
+    done = j2.rollback(entry_id=e2.id, dry_run=False, allow_prior_session=True, skip_blocked=True)
+    assert done["skipped"] == [4, 3] and restored == ["cp-7"] and "stopped_at" not in done
     j3 = ActionJournal(persist_path=path)
     assert {e["id"]: e["rolled_back"] for e in j3.history()["entries"]}[e2.id] is True
     assert j3.mark_rolled_back(e1.id) and not j3.mark_rolled_back(999)

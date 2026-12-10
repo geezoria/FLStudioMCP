@@ -81,6 +81,10 @@ def memory_path(flp_path: str | os.PathLike | None = None, *, project_name: str 
     return Path(bridge_dir).expanduser() / "project_memory" / (slugify(project_name) + SUFFIX)
 
 
+# Set by ``load_memory`` on a memory it returned because the file couldn't be read.
+READ_ERROR_KEY = "_read_error"
+
+
 def default_memory(project_name: str | None = None, flp_path: str | os.PathLike | None = None) -> dict[str, Any]:
     name = project_name or (Path(flp_path).stem if flp_path else "untitled")
     return {
@@ -258,10 +262,12 @@ def load_memory(flp_path: str | os.PathLike | None = None, *, project_name: str 
                 path: str | os.PathLike | None = None) -> dict[str, Any]:
     """Load a project's memory, or a fresh default when none exists yet.
 
-    A corrupt file is moved aside to ``<name>.corrupt-<unix time>`` and a fresh
-    memory is returned, so one bad write never blocks the tools. A file that
-    merely can't be read right now (locked, permissions, a sync client) is left
-    where it is: this call returns a fresh memory and the file stays intact.
+    A corrupt file is moved aside to ``<name>.corrupt-<unix microseconds>`` and
+    a fresh memory is returned, so one bad write never blocks the tools. A file
+    that merely can't be read right now (locked, permissions, a sync client) is
+    left where it is: this call returns a fresh memory carrying the transient
+    key ``_read_error``, and ``save_memory`` refuses to write such a memory so
+    the real file is never replaced by defaults.
     """
     target = _resolve_path(None, flp_path, project_name, bridge_dir, path)
     if not target.is_file():
@@ -271,14 +277,16 @@ def load_memory(flp_path: str | os.PathLike | None = None, *, project_name: str 
     except OSError as exc:
         log.warning("Project memory %s can't be read right now (%s); using defaults and leaving the file alone",
                     target, exc)
-        return default_memory(project_name, flp_path)
+        fresh = default_memory(project_name, flp_path)
+        fresh[READ_ERROR_KEY] = str(exc) or type(exc).__name__
+        return fresh
     try:
         data = json.loads(raw.decode("utf-8"))
         if not isinstance(data, dict):
             raise ValueError("top level is not an object")
         return normalize_memory(data, flp_path=flp_path, project_name=project_name)
     except (ValueError, TypeError, OverflowError) as exc:
-        aside = target.with_name(f"{target.name}.corrupt-{int(time.time())}")
+        aside = target.with_name(f"{target.name}.corrupt-{int(time.time() * 1_000_000)}")
         log.warning("Project memory %s is unreadable (%s); moving it to %s", target, exc, aside)
         try:
             os.replace(target, aside)
@@ -307,7 +315,19 @@ def _atomic_write_text(target: Path, text: str) -> None:
 def save_memory(memory: dict[str, Any], *, flp_path: str | os.PathLike | None = None,
                 project_name: str | None = None, bridge_dir: str | os.PathLike | None = None,
                 path: str | os.PathLike | None = None) -> Path:
-    """Validate, stamp ``updated_at`` and write the memory atomically. Returns the file path."""
+    """Validate, stamp ``updated_at`` and write the memory atomically. Returns the file path.
+
+    Raises ``OSError`` without writing when ``memory`` came from a ``load_memory``
+    call that could not read the existing file (``_read_error``): saving those
+    defaults would wipe the real memory.
+    """
+    read_error = memory.get(READ_ERROR_KEY)
+    if read_error:
+        try:
+            target: Any = _resolve_path(memory, flp_path, project_name, bridge_dir, path)
+        except Exception:  # noqa: BLE001 - the refusal matters more than the path in its message
+            target = "the project memory"
+        raise OSError(f"Refusing to overwrite {target}: initial load failed ({read_error}); retry when readable")
     clean = normalize_memory(memory, flp_path=flp_path, project_name=project_name)
     clean["updated_at"] = _now()
     target = _resolve_path(clean, flp_path, project_name, bridge_dir, path)

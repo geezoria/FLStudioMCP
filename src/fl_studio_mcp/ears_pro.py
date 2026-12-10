@@ -60,6 +60,8 @@ EQ2_LAYOUT: tuple[dict[str, Any], ...] = (
 EQ2_PLUGIN = "Fruity Parametric EQ 2"
 LIMITER_PLUGIN = "Fruity Limiter"
 MAX_TOTAL_DB = 6.0
+# Shortest clip `band_spectrum` measures: a blip gives a meaningless 1/3-octave spectrum.
+MIN_SPECTRUM_SECONDS = 0.25
 Q_RANGE = (0.5, 4.0)
 
 
@@ -91,7 +93,9 @@ def band_spectrum(path: str | os.PathLike) -> dict[str, Any]:
     """1/3-octave band levels of a mono-summed WAV, relative to total power (dB).
 
     Returns ``centers_hz``, ``relative_db`` (30 values), ``valid`` (False above
-    Nyquist), ``sample_rate`` and ``seconds``. Raises ``ValueError`` on silence.
+    Nyquist), ``sample_rate`` and ``seconds``. Raises ``ValueError`` on silence
+    and on clips shorter than ``MIN_SPECTRUM_SECONDS``, whose spectrum is too
+    coarse to fit an EQ to.
     """
     import numpy as np
     import soundfile as sf
@@ -101,6 +105,9 @@ def band_spectrum(path: str | os.PathLike) -> dict[str, Any]:
         rate, frames = src.samplerate, src.frames
         if not frames or rate < 8000:
             raise ValueError(f"Expected nonempty audio at 8 kHz or above: {path}")
+        if frames < max(256, int(MIN_SPECTRUM_SECONDS * rate)):
+            raise ValueError(f"Audio is too short for a spectral fit ({frames / rate:.3f} s; need at least "
+                             f"{MIN_SPECTRUM_SECONDS:g} s): {path}")
         nper = min(32768, 2 ** int(math.ceil(math.log2(rate / 2))))
         if frames < nper:
             nper = max(256, 2 ** int(math.floor(math.log2(max(frames, 256)))))
@@ -452,7 +459,8 @@ def limiter_ceiling_plan(true_peak_dbtp: float | None, sample_peak_dbfs: float |
     The limiter caps sample peaks, so the ceiling sits below the true-peak target
     by the measured inter-sample overshoot (``true peak - sample peak``) plus
     ``margin_db``. Lowering happens at once; raising is limited to
-    ``max_step_db`` per iteration. Fruity Limiter's default ceiling is 0 dB.
+    ``max_step_db`` per iteration and never happens while the true peak is
+    over ``ceiling_dbtp``. Fruity Limiter's default ceiling is 0 dB.
     """
     ceiling_dbtp = _finite(ceiling_dbtp, "ceiling_dbtp")
     if not -6.0 <= ceiling_dbtp <= 0.0:
@@ -471,9 +479,11 @@ def limiter_ceiling_plan(true_peak_dbtp: float | None, sample_peak_dbfs: float |
                   f"lower the ceiling to keep true peak <= {ceiling_dbtp:+.1f} dBTP.")
     elif tp > ceiling_dbtp:
         # The limiter isn't what sets the peak (it may be bypassed or upstream clips).
-        # `required >= cur` here, so this can only raise: never by more than one step.
-        new = min(required, cur + max_step_db)
-        reason = "True peak exceeds the ceiling although the limiter ceiling is already low: check the chain order."
+        # `required >= cur` here: raising the ceiling would only let more through, so hold it.
+        new = cur
+        reason = ("True peak exceeds the ceiling although the limiter ceiling is already low: "
+                  "holding the ceiling; check the chain order (EQ before the limiter, limiter enabled, "
+                  "no clipping after it).")
     else:
         new = min(required, cur + max_step_db)
         reason = ("Ceiling has headroom to rise within the true-peak limit." if new > cur + 0.05

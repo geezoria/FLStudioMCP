@@ -157,15 +157,16 @@ def test_limiter_ceiling_rises_gently_when_there_is_headroom():
         ep.limiter_ceiling_plan(-3, -3, ceiling_dbtp=1.0)
 
 
-def test_limiter_ceiling_never_rises_more_than_one_step_while_over_the_ceiling():
+def test_limiter_ceiling_holds_while_over_the_ceiling():
     # The peak is over the ceiling although the limiter sits far below what the maths asks
-    # for (bypassed limiter, clipping upstream): the ceiling may rise, but one step at most.
+    # for (bypassed limiter, clipping upstream): raising the ceiling would only let more
+    # through, so it holds and says to check the chain.
     plan = ep.limiter_ceiling_plan(0.5, 0.5, ceiling_dbtp=-1.0, current_ceiling_db=-8.0, max_step_db=2.5)
-    assert plan["ceiling_db"] == pytest.approx(-5.5) and plan["change_db"] == pytest.approx(2.5)
+    assert plan["ceiling_db"] == pytest.approx(-8.0) and plan["change_db"] == 0.0
     assert not plan["true_peak_ok"] and "chain order" in plan["reason"]
-    # Within one step of the requirement it lands on it exactly.
     near = ep.limiter_ceiling_plan(0.5, 0.5, ceiling_dbtp=-1.0, current_ceiling_db=-2.0, max_step_db=2.5)
-    assert near["ceiling_db"] == pytest.approx(-1.1) and near["change_db"] == pytest.approx(0.9)
+    assert near["ceiling_db"] == pytest.approx(-2.0) and near["change_db"] == 0.0
+    assert not near["true_peak_ok"] and "chain order" in near["reason"]
     # Lowering ignores the step limit.
     low = ep.limiter_ceiling_plan(0.4, -1.6, ceiling_dbtp=-1.0, current_ceiling_db=0.0, max_step_db=0.5)
     assert low["ceiling_db"] == pytest.approx(-3.1)
@@ -206,6 +207,22 @@ def test_plan_uses_injected_report_and_fits_reference(tmp_path):
     assert sum(b["gain_db"] for b in eq["bands"][4:]) < 0  # cut the extra top end
     assert plan["limiter"]["ceiling_db"] == pytest.approx(-1.0 - 0.7 - 0.1)
     assert not plan["converged"]
+
+
+def test_too_short_audio_is_refused_not_fitted(tmp_path):
+    np, sf = _audio()
+    rate = 48000
+    blip = tmp_path / "blip.wav"
+    sf.write(blip, np.stack([np.full(100, 0.3)] * 2, axis=1), rate)
+    with pytest.raises(ValueError, match="too short"):
+        ep.band_spectrum(blip)
+    with pytest.raises(ValueError, match="too short"):
+        ep.plan_eq2_limiter_iteration(blip, "modern_trap", report_fn=lambda p, t: {})
+    # Just above the minimum still measures.
+    ok = tmp_path / "ok.wav"
+    n = int(ep.MIN_SPECTRUM_SECONDS * rate) + 1
+    sf.write(ok, np.random.default_rng(1).standard_normal((n, 2)) * 0.1, rate)
+    assert len(ep.band_spectrum(ok)["relative_db"]) == 30
 
 
 # ---------------------------------------------------------------------------
@@ -415,6 +432,47 @@ def test_unreadable_memory_is_left_in_place(tmp_path, monkeypatch):
     assert side.read_bytes() == saved
     assert not list(tmp_path.glob("*.corrupt-*"))
     assert pm.load_memory(flp)["channel_roles"]["0"]["role"] == "kick"
+
+
+def test_unreadable_memory_is_never_overwritten_by_defaults(tmp_path, monkeypatch):
+    flp = tmp_path / "locked.flp"
+    side = tmp_path / "locked.flmcp.json"
+    mem = pm.load_memory(flp)
+    assert pm.READ_ERROR_KEY not in mem  # a new project has no read error
+    pm.update_roles(mem, {0: "kick"})
+    pm.save_memory(mem)
+    assert pm.READ_ERROR_KEY not in pm.load_memory(flp)  # nor a normal load
+    saved = side.read_bytes()
+    real_read = Path.read_bytes
+
+    def locked(self):
+        if self == side:
+            raise PermissionError(13, "Access is denied")
+        return real_read(self)
+
+    monkeypatch.setattr(Path, "read_bytes", locked)
+    stale = pm.load_memory(flp)
+    assert "Access is denied" in stale[pm.READ_ERROR_KEY]
+    pm.record_decision(stale, "mix", "would wipe the kick role")
+    with pytest.raises(OSError, match="Refusing to overwrite .*initial load failed"):
+        pm.save_memory(stale)
+    monkeypatch.undo()
+    assert side.read_bytes() == saved
+    assert pm.load_memory(flp)["channel_roles"]["0"]["role"] == "kick"
+
+
+def test_corrupt_memory_quarantine_names_never_collide(tmp_path, monkeypatch):
+    side = tmp_path / "x.flmcp.json"
+    monkeypatch.setattr(pm.time, "time", lambda: 1_700_000_000.25)
+    side.write_text("{one", encoding="utf-8")
+    pm.load_memory(path=side)
+    monkeypatch.setattr(pm.time, "time", lambda: 1_700_000_000.75)  # same second
+    side.write_text("{two", encoding="utf-8")
+    pm.load_memory(path=side)
+    aside = sorted(tmp_path.glob("x.flmcp.json.corrupt-*"))
+    assert [a.name for a in aside] == ["x.flmcp.json.corrupt-1700000000250000",
+                                       "x.flmcp.json.corrupt-1700000000750000"]
+    assert sorted(a.read_text(encoding="utf-8") for a in aside) == ["{one", "{two"]
 
 
 def test_non_finite_memory_values_are_dropped_not_quarantined(tmp_path):
@@ -708,9 +766,60 @@ def test_apply_eq2_plan_reports_unverified_writes_and_odd_chains(checkpoints):
     assert out["ok"] is True and out["targets"]["eq"]["slot"] == 2 and out["targets"]["limiter"]["slot"] == 3
     assert all(r["plugin"] == _EQ for r in out["applied_edits"])
     assert any("Several instances" in w for w in out["warnings"])
+    # Nothing written at all: every readback disagrees.
+    chain = FakeChain([_EQ, _LIM], unverified=set(FakeChain.PARAMS[_EQ]) | {"Limiter ceiling"})
+    out = mixer_tools._apply_eq2_limiter_plan(chain, _PLAN, 0, False, chain.load)
+    assert out["ok"] is False and out["applied"] is False and out["checkpoint"]
+
+
+def test_apply_eq2_plan_never_writes_an_eq_after_the_limiter(checkpoints):
+    from fl_studio_mcp.tools import mixer as mixer_tools
+
+    # Already in the wrong order: refused before any checkpoint, load or write.
     chain = FakeChain([_LIM, _EQ])
     out = mixer_tools._apply_eq2_limiter_plan(chain, _PLAN, 0, False, chain.load)
+    assert out["ok"] is False and out["applied"] is False and out["applied_edits"] == []
+    assert "after Fruity Limiter" in out["error"] and "before Fruity Limiter" in out["hint"]
+    assert "checkpoint" not in out and checkpoints == [] and [a for a, _ in chain.calls] == ["mixer.fxSlots"]
+
+    # An auto-loaded EQ 2 lands after the existing limiter: no writes, checkpoint kept.
+    chain = FakeChain([_LIM])
+    out = mixer_tools._apply_eq2_limiter_plan(chain, _PLAN, 0, True, chain.load)
+    assert chain.slots == [_LIM, _EQ]
+    assert out["ok"] is False and out["applied"] is True and out["loaded"] == [_EQ]
+    assert out["targets"]["eq"]["slot"] == 1 and out["targets"]["limiter"]["slot"] == 0
+    assert out["checkpoint"] == checkpoints[0][0] and out["checkpoint"] in out["hint"]
+    assert not chain.names("plugins.setParamValue") and not chain.names("plugins.setParam")
+
+    # A plan without EQ edits may still set the ceiling; the order is only flagged.
+    lim_only = {"eq": {"edits": []}, "limiter": _PLAN["limiter"]}
+    chain = FakeChain([_LIM, _EQ])
+    out = mixer_tools._apply_eq2_limiter_plan(chain, lim_only, 0, False, chain.load)
+    assert out["ok"] is True and chain.param(0, "Limiter ceiling") == "-3.1 dB"
     assert any("after the limiter" in w for w in out["warnings"])
+
+
+def test_apply_eq2_plan_keeps_the_checkpoint_when_a_later_step_raises(checkpoints):
+    from fl_studio_mcp.tools import mixer as mixer_tools
+
+    def boom(track, plugin):
+        raise RuntimeError("bridge timed out")
+
+    chain = FakeChain([_EQ])
+    out = mixer_tools._apply_eq2_limiter_plan(chain, _PLAN, 0, True, boom)
+    assert out["ok"] is False and out["applied"] is False and "bridge timed out" in out["error"]
+    assert out["checkpoint"] == checkpoints[0][0] and out["checkpoint"] in out["hint"]
+
+    class NoUndo(FakeChain):
+        def call(self, action, **p):
+            if action == "project.saveUndo":
+                raise TimeoutError("no answer")
+            return super().call(action, **p)
+
+    chain = NoUndo([_EQ, _LIM])
+    out = mixer_tools._apply_eq2_limiter_plan(chain, _PLAN, 0, False, chain.load)
+    assert out["ok"] is False and out["applied"] is False and out["checkpoint"] == checkpoints[1][0]
+    assert "TimeoutError" in out["error"] and not chain.names("plugins.setParamValue")
 
 
 def test_fit_eq2_master_tool_plans_offline_and_applies_on_request(tmp_path, monkeypatch, checkpoints):
@@ -771,6 +880,74 @@ def test_fit_eq2_master_tool_plans_offline_and_applies_on_request(tmp_path, monk
         assert session_console.latest_telemetry()["energy"]["sections"] == energy["sections"]
     finally:
         session_console.clear_telemetry()
+
+
+def test_fit_eq2_master_apply_plans_from_the_live_plugin_state(tmp_path, monkeypatch, checkpoints):
+    np, sf = _audio()
+    from fl_studio_mcp.tools import mixer as mixer_tools
+    from test_fl_windows import Registrar
+
+    sr = 48000
+    t = np.linspace(0, 2.0, sr * 2, endpoint=False)
+    sig = (0.3 * np.sin(2 * np.pi * 110.0 * t) + 0.05 * np.sin(2 * np.pi * 5000.0 * t)).astype(np.float32)
+    wav = tmp_path / "mix.wav"
+    sf.write(str(wav), np.stack([sig, sig], axis=1), sr, subtype="FLOAT")
+    reg = Registrar()
+    mixer_tools.register(reg)
+    fit = reg.tools["mixer_fit_eq2_master"]
+
+    # A non-flat EQ 2 and a -3 dB limiter are already on the master.
+    chain = FakeChain([_EQ, _LIM])
+    names = FakeChain.PARAMS[_EQ]
+    live = {1: (60.0, 4.5), 3: (310.0, -5.0), 7: (12000.0, 3.0)}
+    for band, (freq, gain) in live.items():
+        chain.shown[(0, names.index(f"Band {band} freq"))] = f"{freq / 1000:g} kHz" if freq >= 1000 else f"{freq:g} Hz"
+        chain.shown[(0, names.index(f"Band {band} level"))] = f"{gain:+.1f} dB"
+    chain.shown[(1, 0)] = "-3.0 dB"
+    monkeypatch.setattr(mixer_tools, "get_client", lambda: chain)
+
+    out = fit(audio_path=str(wav), target="modern_trap", apply=True, max_step_db=1.0)
+    assert out["live_state"] == {"eq_slot": 0, "limiter_slot": 1, "bands_read": 3, "limiter_ceiling_db": -3.0}
+    expected = ep.plan_eq2_limiter_iteration(
+        wav, "modern_trap", max_step_db=1.0,
+        current_bands=[{"band": b, "freq_hz": f, "gain_db": g} for b, (f, g) in live.items()],
+        current_limiter_ceiling_db=-3.0)
+    assert out["eq"] == expected["eq"] and out["limiter"] == expected["limiter"]
+    rows = {r["band"]: r for r in out["eq"]["bands"]}
+    for band, (_, gain) in live.items():
+        assert abs(rows[band]["gain_db"] - gain) <= 1.0 + 1e-6  # the step limit holds from the live gain
+    assert out["limiter"]["current_ceiling_db"] == -3.0
+
+    # Values passed by the caller win; a readback that doesn't parse falls back to the defaults.
+    assert mixer_tools._parse_display("1.25 kHz", "hz") == 1250.0
+    assert mixer_tools._parse_display("-3,5dB", "db") == -3.5
+    assert mixer_tools._parse_display("Peaking", "db") is None and mixer_tools._parse_display(None, "hz") is None
+    blank = FakeChain([_EQ, _LIM])
+    monkeypatch.setattr(mixer_tools, "get_client", lambda: blank)
+    out = fit(audio_path=str(wav), target="modern_trap", apply=True)
+    assert out["live_state"]["bands_read"] == 0 and out["live_state"]["limiter_ceiling_db"] is None
+    assert out["limiter"]["current_ceiling_db"] == 0.0
+    given = FakeChain([_EQ, _LIM])
+    monkeypatch.setattr(mixer_tools, "get_client", lambda: given)
+    out = fit(audio_path=str(wav), target="modern_trap", apply=True, current_bands=[],
+              current_limiter_ceiling_db=-2.0)
+    assert "live_state" not in out and len(given.names("mixer.fxSlots")) == 1  # no readback pass
+    assert out["limiter"]["current_ceiling_db"] == -2.0
+
+
+def test_analyze_sections_refuses_one_png_for_both_renders(tmp_path):
+    np, sf = _audio()
+    from fl_studio_mcp.tools import mixer as mixer_tools
+    from test_fl_windows import Registrar
+
+    path = _song(tmp_path, np, sf)
+    reg = Registrar()
+    mixer_tools.register(reg)
+    same = tmp_path / "out.png"
+    with pytest.raises(ValueError, match="different files"):
+        reg.tools["mixer_analyze_sections"](audio_path=str(path), bpm=120.0, spectrogram_png=str(same),
+                                            comparison_png=str(tmp_path / "sub" / ".." / "out.png"))
+    assert not same.exists()
 
 
 def test_fit_and_sections_tools_report_a_missing_audio_extra(tmp_path, monkeypatch):

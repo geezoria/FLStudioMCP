@@ -569,11 +569,11 @@ EQ2_WIDTH_NOTE = (
 )
 
 
-def _apply_eq2_limiter_plan(client, plan: dict[str, Any], track: int, auto_load: bool, load_effect) -> dict[str, Any]:
-    """Write one `plan_eq2_limiter_iteration` result to the EQ 2 and limiter on `track`.
+def _eq2_limiter_slots(client, track: int) -> dict[str, Any]:
+    """The EQ 2 and limiter slots the EQ 2 master fit reads and writes on `track`.
 
-    Uses the last Fruity Limiter on the track and the last Fruity Parametric EQ 2 before
-    it. Returns the keys `mixer_fit_eq2_master(apply=True)` adds to the plan.
+    The last Fruity Limiter on the track, and the last Fruity Parametric EQ 2
+    before it (or the last EQ 2 at all when none sits before it).
     """
     from .. import ears_pro
 
@@ -588,6 +588,84 @@ def _apply_eq2_limiter_plan(client, plan: dict[str, Any], track: int, auto_load:
     eq_slots = named(ears_pro.EQ2_PLUGIN)
     eq_before = [slot for slot in eq_slots if limiter_slot is None or slot < limiter_slot]
     eq_slot = (eq_before or eq_slots)[-1] if eq_slots else None
+    return {"eq_slot": eq_slot, "limiter_slot": limiter_slot, "eq_slots": eq_slots, "limiter_slots": limiter_slots}
+
+
+_READBACK_NUMBER = re.compile(r"([-+]?\d+(?:[.,]\d+)?)\s*(k)?\s*(hz|db)\b", re.IGNORECASE)
+
+
+def _parse_display(text: Any, unit: str) -> float | None:
+    """A value in `unit` ('hz' or 'db') from a plugin display string such as '1.2 kHz' or '-3.0 dB'."""
+    if not isinstance(text, str):
+        return None
+    match = _READBACK_NUMBER.search(text)
+    if not match or match.group(3).lower() != unit:
+        return None
+    value = float(match.group(1).replace(",", "."))
+    if match.group(2):
+        value *= 1000.0
+    return value if math.isfinite(value) else None
+
+
+def _read_eq2_limiter_state(client, track: int) -> dict[str, Any]:
+    """Read the live EQ 2 band freqs/levels and the limiter ceiling the master fit would edit.
+
+    Returns `current_bands` (list or None), `current_limiter_ceiling_db` (float or
+    None) and a JSON-clean `readback` summary. Display strings that don't parse
+    (or a missing plugin) leave the value None, so the planner uses its defaults.
+    """
+    picked = _eq2_limiter_slots(client, track)
+    eq_slot, limiter_slot = picked["eq_slot"], picked["limiter_slot"]
+
+    def displays(slot: int, needle: str, wanted: set[str]) -> dict[str, str | None]:
+        loc = {"index": track, "slot": slot, "location": "mixer"}
+        found = client.call("plugins.findParam", **loc, name_contains=needle)
+        out: dict[str, str | None] = {}
+        for match in found.get("matches") or []:
+            name = str(match.get("name", ""))
+            if name.casefold() in wanted and name.casefold() not in out:
+                got = client.call("plugins.getParam", **loc, param=match["idx"])
+                out[name.casefold()] = got.get("value_string")
+        return out
+
+    bands: list[dict[str, Any]] = []
+    if eq_slot is not None:
+        wanted = {f"band {b} {k}" for b in range(1, 8) for k in ("freq", "level")}
+        shown = displays(eq_slot, "Band", wanted)
+        for band in range(1, 8):
+            freq = _parse_display(shown.get(f"band {band} freq"), "hz")
+            gain = _parse_display(shown.get(f"band {band} level"), "db")
+            row: dict[str, Any] = {"band": band}
+            if freq is not None and freq > 0:
+                row["freq_hz"] = freq
+            if gain is not None:
+                row["gain_db"] = gain
+            if len(row) > 1:
+                bands.append(row)
+    ceiling = None
+    if limiter_slot is not None:
+        shown = displays(limiter_slot, "Limiter ceiling", {"limiter ceiling"})
+        ceiling = _parse_display(shown.get("limiter ceiling"), "db")
+    return {
+        "current_bands": bands or None,
+        "current_limiter_ceiling_db": ceiling,
+        "readback": {"eq_slot": eq_slot, "limiter_slot": limiter_slot, "bands_read": len(bands),
+                     "limiter_ceiling_db": ceiling},
+    }
+
+
+def _apply_eq2_limiter_plan(client, plan: dict[str, Any], track: int, auto_load: bool, load_effect) -> dict[str, Any]:
+    """Write one `plan_eq2_limiter_iteration` result to the EQ 2 and limiter on `track`.
+
+    Uses the last Fruity Limiter on the track and the last Fruity Parametric EQ 2 before
+    it. Returns the keys `mixer_fit_eq2_master(apply=True)` adds to the plan.
+    """
+    from .. import ears_pro
+
+    picked = _eq2_limiter_slots(client, track)
+    eq_slot, limiter_slot = picked["eq_slot"], picked["limiter_slot"]
+    eq_slots, limiter_slots = picked["eq_slots"], picked["limiter_slots"]
+    eq_edits = plan["eq"].get("edits") or []
     missing = [plugin for plugin, slot in ((ears_pro.EQ2_PLUGIN, eq_slot), (ears_pro.LIMITER_PLUGIN, limiter_slot))
                if slot is None]
     if missing and not auto_load:
@@ -595,87 +673,116 @@ def _apply_eq2_limiter_plan(client, plan: dict[str, Any], track: int, auto_load:
                 "error": f"{' and '.join(missing)} not found on mixer track {track}",
                 "hint": "Pass auto_load_plugins=True, or load them with mixer_load_effect (the EQ before the limiter)."}
 
+    def order_error(eq_at: int, lim_at: int) -> dict[str, Any]:
+        return {"ok": False, "applied_edits": [],
+                "targets": {"eq": {"plugin": ears_pro.EQ2_PLUGIN, "slot": eq_at},
+                            "limiter": {"plugin": ears_pro.LIMITER_PLUGIN, "slot": lim_at}},
+                "error": (f"{ears_pro.EQ2_PLUGIN} (slot {eq_at}) sits after {ears_pro.LIMITER_PLUGIN} "
+                          f"(slot {lim_at}) on mixer track {track}; EQ edits there would bypass the ceiling, "
+                          "so nothing was written"),
+                "hint": (f"Move {ears_pro.EQ2_PLUGIN} to a slot before {ears_pro.LIMITER_PLUGIN} in FL's mixer "
+                         "(or load a new EQ 2 into an earlier slot), then call again.")}
+
+    if eq_edits and not missing and eq_slot > limiter_slot:
+        return {**order_error(eq_slot, limiter_slot), "applied": False}
+
     checkpoint = mix_session.automatic_name("pre-eq2-master")
     mix_session.save(checkpoint, include_plugin_params=True, track_indices=[track])
-    client.call("project.saveUndo", name="fLMCP EQ2 master fit")
-    out: dict[str, Any] = {"checkpoint": checkpoint, "undo_hint": f"mix_checkpoint_restore('{checkpoint}')"}
-
+    restore_hint = f"mix_checkpoint_restore('{checkpoint}')"
+    out: dict[str, Any] = {"checkpoint": checkpoint, "undo_hint": restore_hint}
     loaded: list[str] = []
-    for plugin in missing:  # the EQ first, so it lands before a limiter loaded with it
-        got = load_effect(track, plugin)
-        new = got.get("loaded") or []
-        if not got.get("ok") or len(new) != 1:
-            return {**out, "ok": False, "applied": bool(loaded), "applied_edits": [],
-                    "error": f"Could not load {plugin} on mixer track {track}", "load": got}
-        loaded.append(plugin)
-        if plugin == ears_pro.EQ2_PLUGIN:
-            eq_slot = int(new[0]["slot"])
-        else:
-            limiter_slot = int(new[0]["slot"])
-
-    warnings: list[str] = []
-    if len(eq_slots) > 1 or len(limiter_slots) > 1:
-        warnings.append(
-            f"Several instances found (EQ 2 slots {eq_slots}, limiter slots {limiter_slots}): "
-            f"edited EQ slot {eq_slot} and limiter slot {limiter_slot}."
-        )
-    if eq_slot > limiter_slot:
-        warnings.append(
-            f"The EQ (slot {eq_slot}) sits after the limiter (slot {limiter_slot}), so EQ boosts can "
-            "exceed the ceiling. Move the EQ before the limiter."
-        )
-
-    def write_all(plugin: str, slot: int, targets: dict[str, Any], band: int | None) -> list[dict[str, Any]]:
-        loc = {"index": track, "slot": slot, "location": "mixer"}
-        rows = []
-        for name, target in targets.items():
-            row: dict[str, Any] = {"plugin": plugin, "slot": slot, "param": name,
-                                   "target": target if isinstance(target, str) else target["display"]}
-            if band is not None:
-                row["band"] = band
-            try:
-                found = client.call("plugins.findParam", **loc, name_contains=name)
-                matches = [m for m in found.get("matches") or [] if str(m.get("name", "")).casefold() == name.casefold()]
-                if len(matches) != 1:
-                    row.update({"verified": False, "error": "No unique parameter with this name"})
-                else:
-                    written = fx_chains.write_parameter(client, loc, matches[0]["idx"], target)
-                    row.update({"verified": bool(written.get("verified")),
-                                "value_string": (written.get("readback") or {}).get("value_string",
-                                                                                    written.get("value_string"))})
-                    if written.get("clamped"):
-                        row["clamped"] = True
-                    if written.get("error"):
-                        row["error"] = written["error"]
-            except Exception as exc:  # noqa: BLE001 - one failed write must not hide the others
-                row.update({"verified": False, "error": str(exc)})
-            rows.append(row)
-        return rows
-
     edits: list[dict[str, Any]] = []
-    eq_edits = plan["eq"].get("edits") or []
-    for edit in eq_edits:
-        band = int(edit["band"])
-        targets: dict[str, Any] = {}
-        shape = _EQ2_SHAPES.get(str(edit.get("shape")))
-        if shape:
-            targets[f"Band {band} type"] = fx_chains.normalized(*shape)
-        targets[f"Band {band} freq"] = f"{float(edit['freq_hz']):g} Hz"
-        targets[f"Band {band} level"] = f"{float(edit['gain_db']):g} dB"
-        edits.extend(write_all(ears_pro.EQ2_PLUGIN, eq_slot, targets, band))
-    if eq_edits:
-        warnings.append(EQ2_WIDTH_NOTE)
 
-    limiter = plan["limiter"]
-    # A silent bounce has no measured peak: the planner says to leave the limiter alone.
-    if limiter.get("intersample_overshoot_db") is not None:
-        edits.extend(write_all(ears_pro.LIMITER_PLUGIN, limiter_slot,
-                               {"Limiter ceiling": f"{float(limiter['ceiling_db']):g} dB"}, None))
+    def applied_any() -> bool:
+        return any(row.get("verified") for row in edits) or bool(loaded)
+
+    try:
+        client.call("project.saveUndo", name="fLMCP EQ2 master fit")
+        for plugin in missing:  # the EQ first, so it lands before a limiter loaded with it
+            got = load_effect(track, plugin)
+            new = got.get("loaded") or []
+            if not got.get("ok") or len(new) != 1:
+                return {**out, "ok": False, "applied": bool(loaded), "applied_edits": [],
+                        "error": f"Could not load {plugin} on mixer track {track}", "load": got,
+                        "hint": f"Restore with {restore_hint} to remove anything loaded so far."}
+            loaded.append(plugin)
+            if plugin == ears_pro.EQ2_PLUGIN:
+                eq_slot = int(new[0]["slot"])
+            else:
+                limiter_slot = int(new[0]["slot"])
+
+        if eq_edits and eq_slot > limiter_slot:
+            # A freshly loaded EQ 2 landed in the next free slot, after the existing limiter.
+            fail = order_error(eq_slot, limiter_slot)
+            fail["hint"] += f" Or restore with {restore_hint} to remove the loaded plugin."
+            return {**out, **fail, "applied": bool(loaded), "loaded": list(loaded)}
+
+        warnings: list[str] = []
+        if len(eq_slots) > 1 or len(limiter_slots) > 1:
+            warnings.append(
+                f"Several instances found (EQ 2 slots {eq_slots}, limiter slots {limiter_slots}): "
+                f"edited EQ slot {eq_slot} and limiter slot {limiter_slot}."
+            )
+
+        def write_all(plugin: str, slot: int, targets: dict[str, Any], band: int | None) -> list[dict[str, Any]]:
+            loc = {"index": track, "slot": slot, "location": "mixer"}
+            rows = []
+            for name, target in targets.items():
+                row: dict[str, Any] = {"plugin": plugin, "slot": slot, "param": name,
+                                       "target": target if isinstance(target, str) else target["display"]}
+                if band is not None:
+                    row["band"] = band
+                try:
+                    found = client.call("plugins.findParam", **loc, name_contains=name)
+                    matches = [m for m in found.get("matches") or []
+                               if str(m.get("name", "")).casefold() == name.casefold()]
+                    if len(matches) != 1:
+                        row.update({"verified": False, "error": "No unique parameter with this name"})
+                    else:
+                        written = fx_chains.write_parameter(client, loc, matches[0]["idx"], target)
+                        row.update({"verified": bool(written.get("verified")),
+                                    "value_string": (written.get("readback") or {}).get(
+                                        "value_string", written.get("value_string"))})
+                        if written.get("clamped"):
+                            row["clamped"] = True
+                        if written.get("error"):
+                            row["error"] = written["error"]
+                except Exception as exc:  # noqa: BLE001 - one failed write must not hide the others
+                    row.update({"verified": False, "error": str(exc)})
+                rows.append(row)
+            return rows
+
+        for edit in eq_edits:
+            band = int(edit["band"])
+            targets: dict[str, Any] = {}
+            shape = _EQ2_SHAPES.get(str(edit.get("shape")))
+            if shape:
+                targets[f"Band {band} type"] = fx_chains.normalized(*shape)
+            targets[f"Band {band} freq"] = f"{float(edit['freq_hz']):g} Hz"
+            targets[f"Band {band} level"] = f"{float(edit['gain_db']):g} dB"
+            edits.extend(write_all(ears_pro.EQ2_PLUGIN, eq_slot, targets, band))
+        if eq_edits:
+            warnings.append(EQ2_WIDTH_NOTE)
+        elif eq_slot > limiter_slot:
+            warnings.append(
+                f"The EQ (slot {eq_slot}) sits after the limiter (slot {limiter_slot}); it was not edited, "
+                "but move it before the limiter before applying EQ changes."
+            )
+
+        limiter = plan["limiter"]
+        # A silent bounce has no measured peak: the planner says to leave the limiter alone.
+        if limiter.get("intersample_overshoot_db") is not None:
+            edits.extend(write_all(ears_pro.LIMITER_PLUGIN, limiter_slot,
+                                   {"Limiter ceiling": f"{float(limiter['ceiling_db']):g} dB"}, None))
+    except Exception as exc:  # noqa: BLE001 - keep the checkpoint in the answer whatever failed after it
+        return {**out, "ok": False, "applied": applied_any(), "applied_edits": edits,
+                "error": f"{type(exc).__name__}: {exc}",
+                "hint": f"The step stopped part-way; restore with {restore_hint}."}
 
     failed = [row for row in edits if not row.get("verified")]
     out.update({
         "ok": not failed,
-        "applied": bool(edits) or bool(loaded),
+        "applied": applied_any(),
         "master_track": track,
         "targets": {"eq": {"plugin": ears_pro.EQ2_PLUGIN, "slot": eq_slot, "loaded": ears_pro.EQ2_PLUGIN in loaded},
                     "limiter": {"plugin": ears_pro.LIMITER_PLUGIN, "slot": limiter_slot,
@@ -684,7 +791,7 @@ def _apply_eq2_limiter_plan(client, plan: dict[str, Any], track: int, auto_load:
     })
     if failed:
         out["error"] = f"{len(failed)} of {len(edits)} parameter writes were not verified"
-        out["hint"] = f"See `applied_edits`; restore with mix_checkpoint_restore('{checkpoint}')."
+        out["hint"] = f"See `applied_edits`; restore with {restore_hint}."
     if warnings:
         out["warnings"] = warnings
     return out
@@ -2574,7 +2681,7 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
             "clashes_after": masking_after.get("clashes") if masking_after else None,
         }
 
-    @tools.write("Fit & Apply 7-Band EQ2 & Limiter", idempotent=True)
+    @tools.write("Fit & Apply 7-Band EQ2 & Limiter", destructive=True, idempotent=False)
     def mixer_fit_eq2_master(
         audio_path: Annotated[
             str,
@@ -2631,13 +2738,34 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
         It returns the plan plus `applied`, `checkpoint` and `applied_edits` (one row per
         parameter with `verified`); `ok` is False when a write was not verified. Band widths
         (`bw_q`) are not written. Plugins are matched by plugin name, not by `owned_eq_tag`.
-        Re-render, then pass `eq.bands` as `current_bands` and `limiter.ceiling_db` as
+        When applying without `current_bands`/`current_limiter_ceiling_db`, the live band
+        frequencies/levels and ceiling are read from FL first (`live_state`). If the EQ sits
+        after the limiter, nothing is written and `ok` is False. Re-render, then pass `eq.bands` as `current_bands` and `limiter.ceiling_db` as
         `current_limiter_ceiling_db` until `converged`. Loudness is LUFS. Needs the `[audio]` extra.
         """
         missing = _audio_deps_error()
         if missing:
             return missing
         from .. import ears_pro
+
+        client = None
+        live: dict[str, Any] | None = None
+        if apply:
+            if isinstance(master_track, bool) or master_track < 0:
+                raise ValueError("master_track must be a mixer track index >= 0 (0 = Master)")
+            client = get_client()
+            if current_bands is None or current_limiter_ceiling_db is None:
+                # Plan from the plugins' real state, so the step limit and convergence hold.
+                try:
+                    state = _read_eq2_limiter_state(client, master_track)
+                except Exception as exc:  # noqa: BLE001 - a failed readback falls back to the defaults
+                    live = {"error": f"{type(exc).__name__}: {exc}"}
+                else:
+                    live = state["readback"]
+                    if current_bands is None:
+                        current_bands = state["current_bands"]
+                    if current_limiter_ceiling_db is None:
+                        current_limiter_ceiling_db = state["current_limiter_ceiling_db"]
 
         plan = ears_pro.plan_eq2_limiter_iteration(
             audio_path,
@@ -2651,9 +2779,10 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
         )
         if not apply:
             return plan
-        if isinstance(master_track, bool) or master_track < 0:
-            raise ValueError("master_track must be a mixer track index >= 0 (0 = Master)")
-        return {**plan, **_apply_eq2_limiter_plan(get_client(), plan, master_track, auto_load_plugins, mixer_load_effect)}
+        result = {**plan, **_apply_eq2_limiter_plan(client, plan, master_track, auto_load_plugins, mixer_load_effect)}
+        if live is not None:
+            result["live_state"] = live
+        return result
 
     @tools.write("Analyze Arrangement Sections & Spectrogram", idempotent=True)
     def mixer_analyze_sections(
@@ -2722,6 +2851,9 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
                 raise FileExistsError(
                     f"{label} already exists: {target_p}. Pass overwrite_png=True or choose a new .png path."
                 )
+        if (spectrogram_png and comparison_png
+                and Path(spectrogram_png).expanduser().resolve() == Path(comparison_png).expanduser().resolve()):
+            raise ValueError("spectrogram_png and comparison_png must be different files")
 
         result = ears_pro.analyze_sections(
             audio_path,
