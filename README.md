@@ -262,7 +262,7 @@ are welcome.
 | Voice and audio | hum into the mic → MIDI, file analysis, BS.1770 LUFS / True Peak / stereo, 4-stem separation (Demucs MPS/CUDA/CPU + built-in DSP), playable `audio_remix_to_flp` (transcribed drums + 24-bit synthesized 808/Kick/Snare/Hat), `audio_synthesize_oneshot`, `audio_transcribe_drums`, semantic sample indexer/similarity search, slicing, DnB flip | — | melody, chords and drums to MIDI from audio files | transcription, loudness, spectrum |
 | Project files and rendering | offline `.flp` inspection (incl. binary notes), asset audit, diff, copy-on-write Playlist arrangement (`project_flp_arrange`), full standalone `.flp` compiler with **Patch Mine `.fst`/`.flp` synth & mixer chain grafting** (`project_flp_build`), batched `.flp` transactions (`project_tx_*`), native `.fsc` score I/O, persistent project memory, CLI render | — | — | writes `.flp` projects, renders from the command line |
 | FL versions | 2024, 2025, 2026 (checked live on 26.2) | 20.7+ | 2025+ (tested on 26.1) | 2024+ (checked live on 2025) |
-| Tests & benchmark | 925+ offline tests + **FLBench 50/50** offline engine self-test & benchmark across 10 categories; CI on Windows, macOS and Linux (Python 3.10–3.13) | — | test suite and CI | `fl-mcp selftest`, a fake FL |
+| Tests & benchmark | 1,000+ offline tests + **FLBench 50/50** offline engine self-test & benchmark across 10 categories; CI on Windows, macOS and Linux (Python 3.10–3.13) | — | test suite and CI | `fl-mcp selftest`, a fake FL |
 
 For example, `project_inspect_flp(path)` reads a saved arrangement while FL is
 closed. Clip positions and lengths are in project ticks. In an open project,

@@ -258,6 +258,11 @@ def _extract_strategy(
             return "manual", None, None, "Saved a local patch snapshot file; FL Studio state was not modified."
     if isinstance(args, dict) and args.get("dry_run") is True:
         return "noop", None, None, "Dry-run preview made no edits."
+    if tool == "mixer_fit_eq2_master" and not has_checkpoint and (
+        not (isinstance(args, dict) and args.get("apply") is True)
+        or (isinstance(result, dict) and not result.get("applied"))
+    ):
+        return "noop", None, None, "Plan-only EQ2/Limiter fit made no edits."
     if isinstance(result, dict):
         if result.get("dry_run") is True:
             return "noop", None, None, "Dry-run preview made no edits."

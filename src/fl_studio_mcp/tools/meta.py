@@ -622,7 +622,7 @@ def register(
     def fl_run_benchmark(
         categories: Annotated[
             list[str] | None,
-            Field(description="Optional FLBench categories to run: 'discovery', 'composition', 'flp_compiler', 'stems_remix', 'mixing_audio', 'sound_design', 'sample_library', 'reliability'. None runs all."),
+            Field(description="Optional FLBench categories to run: 'discovery', 'composition', 'flp_compiler', 'stems_remix', 'mixing_audio', 'sound_design', 'sample_library', 'reliability', 'v1_compiler', 'v1_production'. None runs all."),
         ] = None,
         task_ids: Annotated[
             list[str] | None,
@@ -633,7 +633,7 @@ def register(
             Field(description="If True, also return a README-ready Markdown scorecard under `markdown`. Default False."),
         ] = False,
     ) -> dict[str, Any]:
-        """Run the offline FLBench producer benchmark (40 tasks across discovery, composition, FLP compiling, stems, mixing, sound design, samples, reliability) and return a pass/fail scorecard.
+        """Run the offline FLBench producer benchmark (50 tasks across 10 categories: discovery, composition, FLP compiling, stems, mixing, sound design, samples, reliability, v1_compiler, v1_production) and return a pass/fail scorecard.
 
         Needs no FL Studio and writes only to temporary folders. Takes a few seconds to a
         minute depending on the selection. Returns `{ok, passed, total, pass_rate, by_category, results}`.

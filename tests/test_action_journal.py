@@ -141,9 +141,17 @@ def test_journal_tool_lists_match_catalog_and_patch_morph_list_is_noop(monkeypat
     j = ActionJournal()
     e_list = j.record("plugin_patch_morph", {"action": "list"}, result={"ok": True, "count": 0, "snapshots": []})
     e_snap = j.record("plugin_patch_morph", {"action": "snapshot", "name": "s1"}, result={"ok": True, "name": "s1"})
+    e_eq_plan = j.record("mixer_fit_eq2_master", {"audio_path": "mix.wav", "target": "dnb", "apply": False}, result={"ok": True})
+    e_eq_apply = j.record(
+        "mixer_fit_eq2_master",
+        {"audio_path": "mix.wav", "target": "dnb", "apply": True},
+        result={"ok": True, "applied": True, "checkpoint": "pre-eq2-master-1"},
+    )
     assert e_list.strategy == "noop"
     assert e_snap.strategy == "manual"
-    assert j.history()["rollbackable_count"] == 0
+    assert e_eq_plan.strategy == "noop"
+    assert e_eq_apply.strategy == "checkpoint" and e_eq_apply.checkpoint == "pre-eq2-master-1"
+    assert j.history()["rollbackable_count"] == 1
 
 
 def test_fl_undo_requires_global_undo_opt_in(monkeypatch):

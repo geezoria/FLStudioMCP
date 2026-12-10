@@ -40,7 +40,7 @@ All notable changes to fLMCP are documented here. This project adheres to
   round-tripped across all 1,114 envelopes in FL 2026's 168 factory `.flp` files).
 - **Producer Ears 2.0 & Persistent Project Memory (`ears_pro.py`, `project_memory.py`).**
   Added `mixer_fit_eq2_master` (7-band Fruity Parametric EQ 2 RBJ biquad optimizer + Fruity
-  Limiter inter-sample True Peak ceiling guard), `mixer_analyze_sections` (section loudness,
+  Limiter inter-sample True Peak ceiling guard, with optional checkpointed live `apply=True`), `mixer_analyze_sections` (section loudness,
   crest/LRA/stereo/energy contrast, Intro vs Drop health flags), pure-stdlib PNG spectrogram &
   energy-curve plotting, and `project_memory_get` / `project_memory_update` (atomic per-project
   `<Song>.flmcp.json` sidecar storing roles, target loudness/ceiling, musical context, and decisions).
