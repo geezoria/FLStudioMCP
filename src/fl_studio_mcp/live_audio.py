@@ -9,6 +9,7 @@ packages required.
 
 from __future__ import annotations
 
+import logging
 import math
 import os
 import struct
@@ -18,6 +19,10 @@ import time
 from pathlib import Path
 from typing import Any
 from uuid import UUID
+
+log = logging.getLogger(__name__)
+
+CAPTURE_BACKENDS = ("auto", "wasapi_process", "wasapi", "coreaudio_tap", "input")
 
 MASKING_BANDS: tuple[tuple[str, int, int, int], ...] = (
     ("Sub", 20, 60, 40),
@@ -527,6 +532,26 @@ def list_input_loopback_devices() -> list[dict[str, Any]]:
     return out
 
 
+def _process_loopback_status() -> tuple[bool, int | None]:
+    """(process loopback supported, FL Studio PID) on Windows; (False, None) elsewhere."""
+    if sys.platform != "win32":
+        return False, None
+    # Imported here: win_process_loopback imports this module's COM helpers.
+    from . import win_process_loopback as wpl
+
+    try:
+        supported = bool(wpl.process_loopback_available())
+    except Exception:
+        log.debug("process loopback probe failed", exc_info=True)
+        supported = False
+    try:
+        pid = wpl.find_fl_pid_windows()
+    except Exception:
+        log.debug("FL Studio PID lookup failed", exc_info=True)
+        pid = None
+    return supported, pid
+
+
 def list_capture_devices() -> dict[str, Any]:
     """Return available live audio capture devices across WASAPI loopback, macOS CoreAudio Tap, and input backends."""
     wasapi_error: str | None = None
@@ -545,15 +570,26 @@ def list_capture_devices() -> dict[str, Any]:
         "virtual drivers required). On older macOS or hardware loopback channels, route FL output to BlackHole 2ch "
         "and pass `backend='input'`."
     )
+    process_supported, fl_pid = _process_loopback_status()
+    if process_supported:
+        hint = (
+            "On this Windows build, `backend='auto'` first records FL Studio's own audio with "
+            "process-isolated WASAPI loopback (`backend='wasapi_process'`: no browser tabs or system sounds), "
+            + ("targeting FL PID %d, " % fl_pid if fl_pid is not None else "once FL Studio is running, ")
+            + "and falls back to endpoint loopback. " + hint
+        )
     out: dict[str, Any] = {
         "ok": True,
         "platform": sys.platform,
         "wasapi_loopback_supported": _wasapi_available(),
+        "wasapi_process_loopback_supported": process_supported,
         "coreaudio_tap_supported": coreaudio_tap,
         "wasapi_render_devices": wasapi,
         "input_devices": inputs,
         "hint": hint,
     }
+    if sys.platform == "win32":
+        out["fl_pid"] = fl_pid
     if wasapi_error:
         out["wasapi_error"] = wasapi_error
     return out
@@ -637,11 +673,19 @@ def capture_live(
     backend: str = "auto",
     device: str | int | None = None,
 ) -> dict[str, Any]:
-    """Capture live audio to a WAV file using the chosen backend (`auto`, `wasapi`, `coreaudio_tap`, `input`)."""
+    """Capture live audio to a WAV file.
+
+    Backends: `wasapi_process` (Windows 10 2004+: only FL Studio's process tree),
+    `wasapi` (endpoint loopback), `coreaudio_tap` (macOS 14.2+), `input`
+    (PortAudio device). `auto` on Windows tries `wasapi_process` first when no
+    `device` is given and a single FL process is running, then falls back to
+    `wasapi`; on macOS it prefers `coreaudio_tap`. With `wasapi_process`, an
+    integer `device` is the PID to isolate (default: the running FL Studio).
+    """
     if not math.isfinite(seconds) or not 0.2 <= seconds <= 60.0:
         raise ValueError("seconds must be finite and between 0.2 and 60.0")
-    if backend not in {"auto", "wasapi", "coreaudio_tap", "input"}:
-        raise ValueError("backend must be 'auto', 'wasapi', 'coreaudio_tap', or 'input'")
+    if backend not in CAPTURE_BACKENDS:
+        raise ValueError("backend must be one of: " + ", ".join(repr(b) for b in CAPTURE_BACKENDS))
     temp_created = False
     target: Path | None = None
     try:
@@ -657,12 +701,40 @@ def capture_live(
 
         from .mac_audio_tap import capture_coreaudio_tap, coreaudio_tap_available
 
+        info: dict[str, Any] | None = None
+        process_error: str | None = None
+        if backend == "wasapi_process":
+            from . import win_process_loopback as wpl
+
+            pid = device if isinstance(device, int) and not isinstance(device, bool) else None
+            info = wpl.capture_windows_process_loopback(seconds, target, pid=pid)
+        elif backend == "auto" and sys.platform == "win32" and device is None:
+            from . import win_process_loopback as wpl
+
+            try:
+                fl_pid = wpl.find_fl_pid_windows() if wpl.process_loopback_available() else None
+            except Exception:
+                log.debug("process loopback probe failed", exc_info=True)
+                fl_pid = None
+            if fl_pid is not None:
+                try:
+                    info = wpl.capture_windows_process_loopback(seconds, target, pid=fl_pid)
+                except (OSError, RuntimeError, ValueError) as exc:
+                    process_error = f"{type(exc).__name__}: {exc}"
+                    log.warning("FL process loopback capture failed (%s); falling back to endpoint loopback",
+                                process_error)
+                    info = None
+
         use_wasapi = backend == "wasapi" or (backend == "auto" and _wasapi_available() and not isinstance(device, int))
         use_coreaudio_tap = backend == "coreaudio_tap" or (
             backend == "auto" and sys.platform == "darwin" and device is None and coreaudio_tap_available()
         )
-        if use_wasapi:
+        if info is not None:
+            pass
+        elif use_wasapi:
             info = capture_wasapi_loopback(seconds, target, device)
+            if process_error:
+                info["process_loopback_error"] = process_error
         elif use_coreaudio_tap:
             try:
                 info = capture_coreaudio_tap(seconds, target)

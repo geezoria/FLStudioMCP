@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -62,8 +63,8 @@ def test_journal_rollback_executes_in_reverse_order(monkeypatch):
     assert preview["ok"] and preview["dry_run"] and [s["strategy"] for s in preview["plan"]] == ["fl_undo", "inverse", "checkpoint"]
     assert not calls and not restored
 
-    executed = j.rollback(entry_id=e_cp.id, dry_run=False)
-    assert executed["ok"] and executed["count"] == 3
+    executed = j.rollback(entry_id=e_cp.id, dry_run=False, allow_global_undo=True)
+    assert executed["ok"] and executed["count"] == 3 and executed["skipped"] == []
     assert calls == [("project.undo", {}), ("patterns.move", {"direction": -1})]
     assert restored == ["cp-1"]
     assert j.history(include_rolled_back=False)["returned"] == 0
@@ -143,3 +144,138 @@ def test_journal_tool_lists_match_catalog_and_patch_morph_list_is_noop(monkeypat
     assert e_list.strategy == "noop"
     assert e_snap.strategy == "manual"
     assert j.history()["rollbackable_count"] == 0
+
+
+def test_fl_undo_requires_global_undo_opt_in(monkeypatch):
+    calls = []
+    monkeypatch.setattr(action_journal, "get_client", lambda: SimpleNamespace(
+        call=lambda action, **params: calls.append((action, params)) or {"ok": True},
+    ))
+    j = ActionJournal()
+    e_undo = j.record("channel_set_name", {"index": 0, "name": "Lead"}, result={"ok": True})
+    e_inv = j.record("pattern_move", {"direction": 1}, result={"ok": True})
+    assert e_undo.strategy == "fl_undo"
+    # Still counted as rollbackable (FLBench task 36 relies on this).
+    assert j.history()["rollbackable_count"] == 2
+
+    preview = j.rollback(steps=2, dry_run=True)
+    undo_step = next(s for s in preview["plan"] if s["id"] == e_undo.id)
+    assert undo_step["actionable"] is False and undo_step["requires_opt_in"] is True
+    assert undo_step["reason"] == action_journal.GLOBAL_UNDO_REASON
+    assert "allow_global_undo=True" in preview["hint"]
+
+    out = j.rollback(steps=2, dry_run=False)
+    assert not out["ok"] and out["skipped"] == [e_undo.id]
+    assert calls == [("patterns.move", {"direction": -1})]  # no project.undo fired
+    skipped = next(r for r in out["results"] if r["id"] == e_undo.id)
+    assert skipped["skipped"] is True and skipped["reason"] == "global_undo_requires_opt_in"
+    assert "may undo manual edits" in skipped["hint"] and "allow_global_undo=True" in out["hint"]
+    entries = {e["id"]: e for e in j.history()["entries"]}
+    assert entries[e_inv.id]["rolled_back"] and not entries[e_undo.id]["rolled_back"]
+
+    opted = j.rollback(steps=1, dry_run=False, allow_global_undo=True)
+    assert opted["ok"] and calls[-1] == ("project.undo", {})
+    assert "hint" not in opted
+
+    # allow_fl_undo=False still wins over allow_global_undo=True.
+    j.record("channel_set_name", {"index": 1, "name": "Bass"}, result={"ok": True})
+    off = j.rollback(steps=1, dry_run=False, allow_fl_undo=False, allow_global_undo=True)
+    assert off["results"][0]["skipped"] and off["results"][0]["reason"].startswith("Requires manual revert")
+    assert calls[-1] == ("project.undo", {}) and len(calls) == 2
+
+
+def test_journal_is_memory_only_by_default(monkeypatch, tmp_path):
+    monkeypatch.delenv("FLMCP_JOURNAL_PATH", raising=False)
+    j = ActionJournal()
+    assert j.persist_path is None
+    j.record("pattern_rename", {"index": 1, "name": "A"}, result={"ok": True})
+    assert not list(tmp_path.iterdir())
+
+
+def test_journal_persists_across_restarts(monkeypatch, tmp_path):
+    monkeypatch.delenv("FLMCP_JOURNAL_PATH", raising=False)
+    restored = []
+    monkeypatch.setattr(action_journal.mix_session, "restore",
+                        lambda name, dry_run=False: restored.append(name) or {"ok": True})
+    path = tmp_path / "sub" / "journal.json"
+    j = ActionJournal(persist_path=path)
+    e1 = j.record("mixer_set_volume_db", {"track": 1, "db": -3.0}, result={"previous_db": 0.0})
+    e2 = j.record("mixer_apply_chain", {"track": 1, "chain": "x", "dry_run": False},
+                  result={"ok": True, "checkpoint": "cp-7"})
+    j.record("project_save", {}, result={"ok": True})
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert data["version"] == 1 and data["next_id"] == 4 and len(data["entries"]) == 3
+    assert not [p for p in path.parent.iterdir() if p.name != "journal.json"]  # temp file replaced
+
+    j2 = ActionJournal(persist_path=path)
+    hist = j2.history()
+    assert hist["total_recorded"] == 3 and hist["rollbackable_count"] == 2
+    entries = {e.id: e for e in j2._entries}
+    assert entries[e1.id].inverse == ("mixer.setVolumeDb", {"track": 1, "db": 0.0})
+    assert entries[e2.id].checkpoint == "cp-7"
+    assert j2.record("pattern_rename", {"index": 1}, result={"ok": True}).id == 4
+
+    done = j2.rollback(entry_id=e2.id, dry_run=False)  # newer fl_undo/manual rows are skipped
+    assert done["skipped"] == [4, 3] and restored == ["cp-7"]
+    j3 = ActionJournal(persist_path=path)
+    assert {e["id"]: e["rolled_back"] for e in j3.history()["entries"]}[e2.id] is True
+    assert j3.mark_rolled_back(e1.id) and not j3.mark_rolled_back(999)
+    assert ActionJournal(persist_path=path).history(include_rolled_back=False)["returned"] == 2
+
+    assert j3.clear() == 4
+    assert json.loads(path.read_text(encoding="utf-8"))["entries"] == []
+    assert ActionJournal(persist_path=path).record("pattern_rename", {}, result={"ok": True}).id == 5
+
+
+def test_journal_env_var_enables_persistence(monkeypatch, tmp_path):
+    path = tmp_path / "env_journal.json"
+    monkeypatch.setenv("FLMCP_JOURNAL_PATH", str(path))
+    j = ActionJournal()
+    assert j.persist_path == path
+    j.record("pattern_rename", {"index": 1, "name": "A"}, result={"ok": True})
+    assert len(json.loads(path.read_text(encoding="utf-8"))["entries"]) == 1
+
+
+def test_default_journal_path_lives_in_bridge_dir(monkeypatch, tmp_path):
+    monkeypatch.setenv("FLMCP_BRIDGE_DIR", str(tmp_path))
+    assert action_journal.default_journal_path() == tmp_path / "action_journal.json"
+
+
+@pytest.mark.parametrize("content", [b"{not json", b"\xff\xfe\x00garbage", b'{"entries": 5}'])
+def test_corrupt_journal_is_quarantined(monkeypatch, tmp_path, content):
+    monkeypatch.delenv("FLMCP_JOURNAL_PATH", raising=False)
+    path = tmp_path / "journal.json"
+    path.write_bytes(content)
+    j = ActionJournal(persist_path=path)
+    assert j.history()["total_recorded"] == 0
+    assert j.quarantined_path is not None and j.quarantined_path.read_bytes() == content
+    assert not path.exists()
+    j.record("pattern_rename", {"index": 1}, result={"ok": True})
+    assert len(json.loads(path.read_text(encoding="utf-8"))["entries"]) == 1
+
+
+def test_invalid_rows_are_skipped_on_load(monkeypatch, tmp_path):
+    monkeypatch.delenv("FLMCP_JOURNAL_PATH", raising=False)
+    path = tmp_path / "journal.json"
+    good = {"id": 3, "timestamp": "t", "tool": "pattern_rename", "args": {}, "ok": True, "strategy": "fl_undo"}
+    path.write_text(json.dumps({"version": 1, "next_id": 9, "entries": [
+        good,
+        {"id": "x", "tool": "a", "strategy": "fl_undo"},
+        {"id": 4, "tool": "a", "strategy": "bogus"},
+        {"id": 5, "tool": "a", "strategy": "inverse", "inverse": None},
+        {"id": 6, "tool": "a", "strategy": "checkpoint"},
+        "nope",
+    ]}), encoding="utf-8")
+    j = ActionJournal(persist_path=path)
+    assert [e["id"] for e in j.history()["entries"]] == [3]
+    assert j.quarantined_path is None
+    assert j.record("pattern_rename", {}, result={"ok": True}).id == 9
+
+
+def test_save_failure_never_raises(monkeypatch, tmp_path):
+    monkeypatch.delenv("FLMCP_JOURNAL_PATH", raising=False)
+    j = ActionJournal(persist_path=tmp_path / "journal.json")
+    monkeypatch.setattr(action_journal.os, "replace",
+                        lambda *a: (_ for _ in ()).throw(PermissionError("locked")))
+    assert j.record("pattern_rename", {}, result={"ok": True}) is not None
+    assert not [p for p in tmp_path.iterdir() if p.suffix == ".tmp"]

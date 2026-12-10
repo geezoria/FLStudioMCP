@@ -1173,3 +1173,172 @@ def test_fx_intent_resolve_target_end_to_end_with_bridge_slot_capacity(monkeypat
     assert plan["target"] == "plugin" and plan["slot"] == 10 and plan["plugin"] == "Fruity Parametric EQ 2"
     with pytest.raises(ValueError, match="slot must be 0–11"):
         fx_intents.resolve_target(BridgeClient(), 2, "high_pass", values, slot=12, auto_load=False)
+
+
+# ---- project load, changed flag, browser, snap and step edit ------------------
+
+@pytest.mark.parametrize("action,params", [
+    ("project.loadStatus", {}),
+    ("project.changedFlag", {}),
+    ("ui.browserNavigate", {"direction": 1}),
+    ("ui.browserNavigate", {"tab": 1}),
+    ("ui.browserSelect", {"action": "toggle"}),
+    ("ui.browserSelect", {"action": "preview"}),
+    ("ui.snapMode", {}),
+    ("ui.snapMode", {"mode": 3}),
+    ("transport.stepEdit", {"passthrough_notes": False}),
+])
+def test_new_handlers_run_against_stubs(monkeypatch, action, params):
+    monkeypatch.setattr(bridge, "_STEP_EDIT_PASSTHROUGH", False)
+    assert isinstance(bridge._execute(action, params), dict)
+
+
+def test_on_project_load_is_reported_in_status_and_heartbeat(monkeypatch):
+    beats = []
+    monkeypatch.setattr(bridge, "_LAST_PROJECT_LOAD", None)
+    monkeypatch.setattr(bridge, "_write_heartbeat", lambda **kw: beats.append(kw))
+    assert bridge._execute("project.loadStatus", {}) == {"ok": True, "last_project_load": None}
+    assert bridge._execute("meta.ping", {})["last_project_load"] is None
+    assert "last_project_load" not in bridge._heartbeat_status()
+
+    monkeypatch.setattr(bridge.time, "time", lambda: 1234.5)
+    bridge.OnProjectLoad(bridge.midi.PL_Start)
+    assert bridge._LAST_PROJECT_LOAD == {"status": 0, "state": "start", "ok": False, "ts": 1234.5}
+    bridge.OnProjectLoad(bridge.midi.PL_LoadOk)
+    loaded = {"status": 100, "state": "loaded", "ok": True, "ts": 1234.5}
+    assert bridge._execute("project.loadStatus", {})["last_project_load"] == loaded
+    assert bridge._execute("meta.ping", {})["last_project_load"] == loaded
+    assert bridge._heartbeat_status()["last_project_load"] == loaded   # what the heartbeat writes
+    assert beats == [{"force": True}, {"force": True}]
+    bridge.OnProjectLoad(bridge.midi.PL_LoadError)
+    assert bridge._LAST_PROJECT_LOAD["state"] == "error" and bridge._LAST_PROJECT_LOAD["ok"] is False
+    bridge.OnProjectLoad("garbage")   # logged, never raised
+    assert bridge._LAST_PROJECT_LOAD["state"] == "error"
+
+
+def test_project_changed_flag_and_version_gate(monkeypatch):
+    monkeypatch.setattr(bridge.general, "getChangedFlag", lambda: 2)
+    assert bridge._execute("project.changedFlag", {}) == {"ok": True, "changed": True, "flag": 2}
+    monkeypatch.setattr(bridge.general, "getChangedFlag", lambda: 0)
+    assert bridge._execute("project.changedFlag", {}) == {"ok": True, "changed": False, "flag": 0}
+    monkeypatch.delattr(bridge.general, "getChangedFlag")
+    result = bridge._execute("project.changedFlag", {})
+    assert result["ok"] is False and result["hint"]
+
+
+def test_browser_navigate_tabs_and_items(monkeypatch):
+    ui = SimpleNamespace(
+        navigateBrowser=Mock(return_value="Drums"),
+        navigateBrowserTabs=Mock(return_value="Plugin database"),
+        getFocusedNodeCaption=Mock(return_value="Kick.wav"),
+        getFocusedNodeFileType=Mock(return_value=7),
+    )
+    monkeypatch.setattr(bridge, "ui", ui)
+    out = bridge._execute("ui.browserNavigate", {"direction": 1, "shift": True, "tab": 1})
+    assert out == {"ok": True, "tab": "Plugin database", "item": "Drums", "direction": 1, "shift": True,
+                   "caption": "Kick.wav", "file_type": 7}
+    ui.navigateBrowserTabs.assert_called_once_with(1)
+    ui.navigateBrowser.assert_called_once_with(1, True)
+    bridge._execute("ui.browserNavigate", {"direction": -3})
+    ui.navigateBrowser.assert_called_with(0, False)   # FL's "previous"
+    ui.navigateBrowser.reset_mock()
+    out = bridge._execute("ui.browserNavigate", {})
+    assert out["caption"] == "Kick.wav" and "item" not in out
+    ui.navigateBrowser.assert_not_called()
+    with pytest.raises(ValueError, match="direction"):
+        bridge._execute("ui.browserNavigate", {"direction": "up"})
+    with pytest.raises(ValueError, match="tab"):
+        bridge._execute("ui.browserNavigate", {"tab": 1.5})
+    del ui.navigateBrowserTabs
+    gated = bridge._execute("ui.browserNavigate", {"tab": 1})
+    assert gated["ok"] is False and "navigateBrowserTabs" in gated["error"]
+
+
+@pytest.mark.parametrize("action,fn", [
+    ("select", "selectBrowserMenuItem"), ("preview", "previewBrowserMenuItem"), ("toggle", "toggleBrowserNode"),
+])
+def test_browser_select_dispatch_and_gate(monkeypatch, action, fn):
+    ui = SimpleNamespace(getFocusedNodeCaption=lambda: "Pad", getFocusedNodeFileType=lambda: 3)
+    setattr(ui, fn, Mock())
+    monkeypatch.setattr(bridge, "ui", ui)
+    assert bridge._execute("ui.browserSelect", {"action": action}) == {
+        "ok": True, "action": action, "caption": "Pad", "file_type": 3}
+    getattr(ui, fn).assert_called_once_with()
+    delattr(ui, fn)
+    assert bridge._execute("ui.browserSelect", {"action": action})["ok"] is False
+    with pytest.raises(ValueError, match="action must be"):
+        bridge._execute("ui.browserSelect", {"action": "delete"})
+
+
+def test_browser_select_defaults_to_select_without_caption_api(monkeypatch):
+    ui = SimpleNamespace(selectBrowserMenuItem=Mock())
+    monkeypatch.setattr(bridge, "ui", ui)
+    assert bridge._execute("ui.browserSelect", {}) == {
+        "ok": True, "action": "select", "caption": None, "file_type": None}
+
+
+def test_snap_mode_get_set_relative_fallback_and_gate(monkeypatch):
+    ui = SimpleNamespace(getSnapMode=Mock(return_value=8), setSnapMode=Mock(), snapMode=Mock())
+    monkeypatch.setattr(bridge, "ui", ui)
+    assert bridge._execute("ui.snapMode", {}) == {"ok": True, "mode": 8}
+    assert bridge._execute("ui.snapMode", {"mode": 14}) == {
+        "ok": True, "mode": 14, "previous": 8, "method": "absolute"}
+    ui.setSnapMode.assert_called_once_with(14)
+    del ui.setSnapMode
+    assert bridge._execute("ui.snapMode", {"mode": 3})["method"] == "relative"
+    ui.snapMode.assert_called_once_with(-5)
+    with pytest.raises(ValueError, match="Snap"):
+        bridge._execute("ui.snapMode", {"mode": 5000})
+    with pytest.raises(ValueError, match="integer"):
+        bridge._execute("ui.snapMode", {"mode": True})
+    del ui.getSnapMode
+    assert bridge._execute("ui.snapMode", {})["ok"] is False
+
+
+def test_step_edit_toggles_only_when_needed_and_sets_passthrough(monkeypatch):
+    monkeypatch.setattr(bridge, "_STEP_EDIT_PASSTHROUGH", False)
+    state = {"on": False}
+    toggled = []
+    monkeypatch.setattr(bridge.ui, "getStepEditMode", lambda: state["on"], raising=False)
+    monkeypatch.setattr(bridge.transport, "globalTransport", lambda cmd, value, *a: toggled.append((cmd, value)))
+    out = bridge._execute("transport.stepEdit", {"enabled": True, "passthrough_notes": True})
+    assert out == {"ok": True, "step_edit": True, "changed": True, "passthrough_notes": True}
+    assert toggled == [(bridge.midi.FPT_StepEdit, 1)] and bridge._STEP_EDIT_PASSTHROUGH is True
+    state["on"] = True
+    out = bridge._execute("transport.stepEdit", {"enabled": True})
+    assert out["changed"] is False and len(toggled) == 1 and out["passthrough_notes"] is True
+    assert bridge._execute("transport.stepEdit", {}) == {
+        "ok": True, "step_edit": True, "changed": False, "passthrough_notes": True}
+    out = bridge._execute("transport.stepEdit", {"enabled": False, "passthrough_notes": False})
+    assert out["step_edit"] is False and out["changed"] is True and bridge._STEP_EDIT_PASSTHROUGH is False
+    monkeypatch.delattr(bridge.ui, "getStepEditMode")
+    gated = bridge._execute("transport.stepEdit", {"enabled": True})
+    assert gated["ok"] is False and len(toggled) == 2
+    # Passthrough alone works without the getter.
+    assert bridge._execute("transport.stepEdit", {"passthrough_notes": True})["passthrough_notes"] is True
+
+
+def _midi_event(status, data1=60, data2=100):
+    return SimpleNamespace(status=status, data1=data1, data2=data2, handled=None)
+
+
+def test_on_midi_msg_passes_notes_through_for_step_edit(monkeypatch):
+    ticks = []
+    monkeypatch.setattr(bridge, "_run_bridge_tick", lambda: ticks.append(1))
+    monkeypatch.setattr(bridge, "_midi_wakes", 0)
+    monkeypatch.setattr(bridge, "_STEP_EDIT_PASSTHROUGH", True)
+    for status in (0x80, 0x90, 0x9F):
+        note = _midi_event(status)
+        bridge.OnMidiMsg(note)
+        assert note.handled is False
+    cc = _midi_event(0xB0, 1, 64)
+    bridge.OnMidiMsg(cc)
+    assert cc.handled is None     # untouched
+    wake = _midi_event(bridge.WAKE_STATUS, bridge.WAKE_CONTROLLER, 127)
+    bridge.OnMidiMsg(wake)
+    assert wake.handled is True and ticks == [1] and bridge._midi_wakes == 1
+
+    monkeypatch.setattr(bridge, "_STEP_EDIT_PASSTHROUGH", False)
+    note = _midi_event(0x90)
+    bridge.OnMidiMsg(note)
+    assert note.handled is None

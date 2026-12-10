@@ -16,6 +16,8 @@ import logging
 import subprocess
 import sys
 import time
+from pathlib import Path
+from typing import Any
 
 log = logging.getLogger("fl_studio_mcp.fl_windows")
 
@@ -34,6 +36,8 @@ RECORD_PROMPT_CHOICES = (
 )
 NOTES_AND_AUTOMATION = 2
 
+WM_CLOSE = 0x0010
+FILE_DIALOG_CLASS = "#32770"   # Windows common dialogs (FL's Save as / Open)
 WM_LBUTTONDOWN = 0x0201
 WM_LBUTTONUP = 0x0202
 MK_LBUTTON = 0x0001
@@ -598,3 +602,159 @@ def run_piano_roll_script(script: str, user_folder, wait: float = 1.5) -> dict:
     except Exception as exc:
         log.debug("could not run %s from the piano roll", script, exc_info=True)
         return {"ok": False, "reason": f"{type(exc).__name__}: {exc}"}
+
+
+# --- Main window, Save-as dialog and reopening a project -----------------------
+
+
+def _mac_main_window_title() -> str | None:
+    if not macos_accessibility_trusted():
+        return None
+    script = f"""
+tell application "System Events"
+    set matches to (application processes whose bundle identifier is "{MAC_FL_BUNDLE_ID}")
+    if (count of matches) is 0 then return ""
+    set fl to item 1 of matches
+    set wName to ""
+    try
+        set mainWin to value of attribute "AXMainWindow" of fl
+        set wName to name of mainWin
+    end try
+    if wName is missing value or wName is "" then
+        try
+            set wName to name of window 1 of fl
+        end try
+    end if
+    if wName is missing value then return ""
+    return wName as text
+end tell
+"""
+    try:
+        res = subprocess.run(["/usr/bin/osascript", "-e", script], capture_output=True, text=True, timeout=1.5)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if res.returncode != 0:
+        return None
+    title = res.stdout.strip()
+    return title or None
+
+
+def fl_main_window_title() -> str | None:
+    """Caption of FL Studio's main window (it names the open project), or None.
+
+    Windows reads the `TFruityLoopsMainForm` window; macOS asks System Events
+    (needs Accessibility); other platforms return None."""
+    if sys.platform == "darwin":
+        return _mac_main_window_title()
+    user32 = _user32()
+    if user32 is None:
+        return None
+    try:
+        for _hwnd, cls, title, _pid in _windows(user32):
+            if cls == MAIN_FORM_CLASS:
+                return title or None
+    except Exception:
+        log.debug("could not read FL's main window title", exc_info=True)
+    return None
+
+
+def _fl_file_dialogs(user32) -> list[int]:
+    windows = _windows(user32)
+    fl_pids = {pid for _, cls, _, pid in windows if cls == MAIN_FORM_CLASS}
+    return [hwnd for hwnd, cls, _, pid in windows if cls == FILE_DIALOG_CLASS and pid in fl_pids]
+
+
+def dismiss_save_as_dialog(wait: float = 0.5) -> bool:
+    """Cancel a Windows file dialog (FL's "Save as") if one shows up within `wait` s.
+
+    Posts WM_CLOSE (the same as Cancel) without blocking. Returns True when a
+    dialog was dismissed. Only Windows is supported; elsewhere returns False."""
+    if sys.platform != "win32":
+        return False
+    user32 = _user32()
+    if user32 is None:
+        return False
+    deadline = time.monotonic() + max(0.0, float(wait))
+    try:
+        while True:
+            dialogs = _fl_file_dialogs(user32)
+            if dialogs:
+                for hwnd in dialogs:
+                    user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
+    except Exception:
+        log.debug("could not dismiss FL's save dialog", exc_info=True)
+        return False
+
+
+def _mac_app_name(exe: Path | None) -> str:
+    """`FL Studio 2025` from `/Applications/FL Studio 2025.app/Contents/MacOS/OsxFL`."""
+    if exe is not None:
+        for parent in exe.parents:
+            if parent.suffix == ".app":
+                return parent.stem
+    return "FL Studio"
+
+
+def reopen_project_in_fl(flp_path: str | Path, *, wait_load_sec: float = 0.0) -> dict[str, Any]:
+    """Ask the running FL Studio to open `flp_path` (best effort, doesn't block FL).
+
+    macOS sends an `odoc` Apple Event with `open -a`; Windows runs FL64.exe with
+    the path, which hands it to the running instance. FL may first ask to save
+    the current project. With `wait_load_sec` > 0, polls the main window title
+    for the project's name for up to that many seconds (at most 120).
+    Raises ValueError when the path isn't an existing .flp file."""
+    p = Path(flp_path).expanduser()
+    if p.suffix.lower() != ".flp":
+        raise ValueError("flp_path must end with .flp")
+    try:
+        p = p.resolve()
+    except OSError:
+        pass
+    if not p.is_file():
+        raise ValueError(f"Project file not found: {p}")
+    if isinstance(wait_load_sec, bool) or not isinstance(wait_load_sec, (int, float)):
+        raise ValueError("wait_load_sec must be a number of seconds")
+    wait = min(max(0.0, float(wait_load_sec)), 120.0)
+
+    from . import fl_render
+
+    if sys.platform == "darwin":
+        app = _mac_app_name(fl_render.executable())
+        cmd = ["open", "-a", app, str(p)]
+        note = f"Sent an open-document request to {app}; FL may ask to save the current project first."
+    elif sys.platform == "win32":
+        exe = fl_render.executable()
+        if exe is None:
+            return {"ok": False, "triggered": False, "path": str(p),
+                    "error": "FL Studio's executable (FL64.exe) was not found",
+                    "hint": "Set FLMCP_FL_BINARY to FL64.exe, or open the project from FL's File menu."}
+        cmd = [str(exe), str(p)]
+        note = ("Handed the project to FL64.exe, which passes it to the running FL Studio "
+                "(or starts one); FL may ask to save the current project first.")
+    else:
+        return {"ok": False, "triggered": False, "path": str(p),
+                "error": f"Reopening projects isn't supported on {sys.platform}"}
+    try:
+        subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL)
+    except OSError as exc:
+        return {"ok": False, "triggered": False, "path": str(p), "error": f"{type(exc).__name__}: {exc}"}
+    out: dict[str, Any] = {"ok": True, "triggered": True, "path": str(p), "note": note}
+    if wait > 0:
+        deadline = time.monotonic() + wait
+        title = None
+        needle = p.stem.casefold()
+        while True:
+            title = fl_main_window_title()
+            if title and needle in title.casefold():
+                break
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.25)
+        out["window_title"] = title
+        out["loaded"] = bool(title and needle in title.casefold())
+    return out
