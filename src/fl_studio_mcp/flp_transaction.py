@@ -1,0 +1,1050 @@
+"""Batched `.flp` transactions and a per-project version store ("Git for Beats").
+
+Two speeds:
+
+* **Fast:** `queue()` only records structural operations in memory. Nothing touches
+  disk.
+* **Slow:** `preview()` compiles the queue against a snapshot of the project into a
+  temporary folder and diffs it. `commit()` compiles again, verifies the result by
+  re-parsing it, archives the old and new versions, and replaces the project file
+  atomically, unless the user changed the project in the meantime.
+
+Versions live next to the project in `<project dir>/.flmcp/versions/<stem>/`:
+`manifest.json` plus immutable `v0001_<sha>.flp`, `v0002_<sha>.flp`... files. A
+rollback restores an archived version and records itself in the manifest, archiving
+the current file first when no version holds it, so a rollback can be undone.
+
+`resolve_live_project_path()` finds the file behind FL's window only when the title,
+FL's recent-projects list and (optionally) the save time agree. It never guesses a
+path for an unsaved project.
+
+Pure stdlib plus the offline FLP modules. Never prints to stdout.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import datetime as _dt
+import hashlib
+import json
+import logging
+import os
+import re
+import sys
+import tempfile
+import threading
+import time
+import uuid
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field
+from pathlib import Path, PureWindowsPath
+from typing import Any
+
+from . import flp_builder, flp_parser, flp_writer, paths
+
+log = logging.getLogger(__name__)
+
+STORE_DIRNAME = ".flmcp"
+MANIFEST_NAME = "manifest.json"
+MANIFEST_SCHEMA = 1
+MAX_PENDING_TRANSACTIONS = 16
+MAX_OPS_PER_TRANSACTION = 500
+
+UNSAVED_HINT = (
+    "Save the project once in FL Studio (Ctrl+S / Cmd+S) so it has a real .flp path on disk, then retry."
+)
+
+SUPPORTED_OPS: dict[str, tuple[str, ...]] = {
+    "set_tempo": ("tempo",),
+    "set_metadata": ("title", "author", "genre"),
+    "add_channels": ("channels",),
+    "add_patterns": ("patterns",),
+    "add_placements": ("placements",),
+    "replace_clips": ("placements",),
+    "add_markers": ("markers",),
+    "set_track_names": ("track_names",),
+}
+
+_FL_KEY_RE = re.compile(r"^FL Studio \d+$", re.IGNORECASE)
+_VERSION_ID_RE = re.compile(r"^v?(\d{1,6})$", re.IGNORECASE)
+
+
+# ---------------------------------------------------------------------------
+# Live project path resolution
+# ---------------------------------------------------------------------------
+
+
+def _case_insensitive_fs() -> bool:
+    return sys.platform in ("win32", "darwin")
+
+
+def _same_name(a: str, b: str) -> bool:
+    return a.casefold() == b.casefold() if _case_insensitive_fs() else a == b
+
+
+def parse_fl_window_title(title: str) -> str | None:
+    """The `.flp` file name shown in FL's main window title, or None.
+
+    Accepts `"MyBeat.flp - FL Studio 2026"` and `"FL Studio 2026 - MyBeat.flp"` (a
+    trailing `*` modified marker is ignored). Returns None for empty titles,
+    `Untitled` projects and titles without a `.flp` name.
+    """
+    if not isinstance(title, str):
+        return None
+    text = title.strip()
+    if not text:
+        return None
+    parts = [p.strip() for p in text.split(" - ")]
+    kept = [p for p in parts if p and not p.casefold().startswith("fl studio")]
+    if not kept:
+        return None
+    name = " - ".join(kept).strip().strip("*").strip()
+    name = PureWindowsPath(name).name if ("\\" in name or "/" in name) else name
+    if not name.casefold().endswith(".flp") or len(name) <= 4:
+        return None
+    stem = name[:-4].strip()
+    if not stem or stem.casefold() == "untitled":
+        return None
+    return name
+
+
+def _mru_sort_key(value_name: str) -> tuple[int, int, str]:
+    digits = re.sub(r"\D", "", value_name)
+    if digits:
+        return (0, int(digits), value_name.casefold())
+    return (1, 0, value_name.casefold())
+
+
+def _ordered_mru_paths(values: dict[str, str]) -> list[str]:
+    """MRU values sorted newest first (FL numbers them 0 = most recent)."""
+    out: list[str] = []
+    for name in sorted(values, key=_mru_sort_key):
+        raw = values[name]
+        if isinstance(raw, str) and raw.strip().casefold().endswith(".flp"):
+            out.append(os.path.expandvars(raw.strip()))
+    return out
+
+
+def _windows_mru_values() -> list[list[str]]:
+    import winreg
+
+    groups: list[tuple[tuple[int, str], list[str]]] = []
+    try:
+        root = winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Image-Line")
+    except OSError:
+        return []
+    with root:
+        index = 0
+        names: list[str] = []
+        while True:
+            try:
+                names.append(winreg.EnumKey(root, index))
+            except OSError:
+                break
+            index += 1
+        for fl_name in names:
+            if not _FL_KEY_RE.match(fl_name):
+                continue
+            for sub in ("MRU", "MRU List"):
+                try:
+                    key = winreg.OpenKey(root, f"{fl_name}\\{sub}")
+                except OSError:
+                    continue
+                values: dict[str, str] = {}
+                with key:
+                    i = 0
+                    while True:
+                        try:
+                            vname, vdata, _vtype = winreg.EnumValue(key, i)
+                        except OSError:
+                            break
+                        if isinstance(vdata, str):
+                            values[vname] = vdata
+                        i += 1
+                groups.append((paths.fl_version_sort_key(fl_name), _ordered_mru_paths(values)))
+    groups.sort(key=lambda g: g[0], reverse=True)
+    return [g[1] for g in groups]
+
+
+def _mac_mru_values(reg_xml: Path) -> list[list[str]]:
+    import xml.etree.ElementTree as ET
+
+    from . import mac_reg
+
+    if not reg_xml.is_file():
+        return []
+    try:
+        tree = ET.parse(reg_xml)
+    except (OSError, ET.ParseError):
+        return []
+    il_node = mac_reg._find_image_line_node(tree.getroot())
+    if il_node is None:
+        return []
+    groups: list[list[str]] = []
+    for _ver, _name, fl_node in mac_reg._fl_version_nodes(il_node):  # newest first
+        for sub in ("MRU", "MRU List"):
+            key = mac_reg._find_child_key(fl_node, sub)
+            if key is not None:
+                groups.append(_ordered_mru_paths(mac_reg._get_values(key)))
+    return groups
+
+
+def recent_flp_paths(*, reg_xml: str | Path | None = None) -> list[Path]:
+    """FL Studio's recent-project list, newest FL version first, most recent entry first.
+
+    Windows reads `HKCU\\Software\\Image-Line\\FL Studio <N>\\MRU` (FL 2026 writes
+    values `0`, `1`... with `0` the newest; `MRU List` is accepted too). macOS reads
+    the same keys from `reg.xml`. Pass `reg_xml` to read a specific `reg.xml` on any
+    platform. Entries are not checked for existence.
+    """
+    groups: list[list[str]] = []
+    try:
+        if reg_xml is not None:
+            groups = _mac_mru_values(Path(reg_xml).expanduser())
+        elif sys.platform == "win32":
+            groups = _windows_mru_values()
+        elif sys.platform == "darwin":
+            from .mac_reg import reg_xml_path
+
+            groups = _mac_mru_values(reg_xml_path())
+    except Exception as exc:  # registry quirks must never break the caller
+        log.debug("Reading FL's MRU list failed: %s", exc)
+        return []
+    seen: set[str] = set()
+    out: list[Path] = []
+    for group in groups:
+        for raw in group:
+            p = Path(raw)
+            key = os.path.normpath(raw).replace("\\", "/")
+            if _case_insensitive_fs():
+                key = key.casefold()
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(p)
+    return out
+
+
+def _unsaved(reason: str, **extra: Any) -> dict[str, Any]:
+    return {"ok": False, "error": "unsaved_project", "reason": reason, "hint": UNSAVED_HINT, **extra}
+
+
+def resolve_live_project_path(
+    *,
+    window_title: str,
+    recent_paths: list[Path] | None = None,
+    expected_save_ts: float | None = None,
+    max_mtime_skew_sec: float = 15.0,
+) -> dict[str, Any]:
+    """The saved `.flp` behind FL's window, only when every signal agrees.
+
+    The title must name a `.flp`; the most recent MRU entry with that file name
+    (case-insensitive on Windows/macOS) must exist on disk; and, when
+    `expected_save_ts` (epoch seconds) is given, its mtime must be within
+    `max_mtime_skew_sec` of it. Otherwise returns `error="unsaved_project"`.
+    """
+    name = parse_fl_window_title(window_title)
+    if name is None:
+        return _unsaved("no_saved_project_in_window_title", window_title=window_title)
+    recent = recent_flp_paths() if recent_paths is None else [Path(p) for p in recent_paths]
+    rank = None
+    match: Path | None = None
+    for i, candidate in enumerate(recent):
+        cand_name = PureWindowsPath(str(candidate)).name if sys.platform == "win32" else candidate.name
+        if _same_name(cand_name, name):
+            rank, match = i, candidate
+            break  # FL lists the newest first: the first hit is the one FL last touched
+    if match is None:
+        return _unsaved("not_in_recent_projects", window_title=window_title, project_name=name)
+    try:
+        resolved = match.expanduser().resolve()
+        st = resolved.stat()
+        is_file = resolved.is_file()
+    except OSError:
+        is_file = False
+    if not is_file:
+        return _unsaved("recent_project_missing_on_disk", project_name=name, candidate=str(match))
+    mtime = st.st_mtime
+    if expected_save_ts is not None:
+        if not isinstance(max_mtime_skew_sec, (int, float)) or max_mtime_skew_sec < 0:
+            raise ValueError("max_mtime_skew_sec must be >= 0")
+        skew = abs(mtime - float(expected_save_ts))
+        if skew > max_mtime_skew_sec:
+            return _unsaved(
+                "mtime_skew",
+                project_name=name,
+                candidate=str(resolved),
+                mtime=mtime,
+                expected_save_ts=float(expected_save_ts),
+                skew_sec=round(skew, 3),
+            )
+    return {
+        "ok": True,
+        "path": str(resolved),
+        "project_name": name,
+        "window_title": window_title,
+        "mru_rank": rank,
+        "mtime": mtime,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Small file helpers
+# ---------------------------------------------------------------------------
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Write via a temp file in the same folder, fsync, then `os.replace`."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".flmcp-tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def _atomic_write_json(path: Path, obj: Any) -> None:
+    _atomic_write_bytes(path, (json.dumps(obj, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
+
+
+def _now_iso() -> str:
+    return _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds")
+
+
+def _safe_stem(stem: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("._")
+    return (cleaned or "project")[:64]
+
+
+def _hide_on_windows(path: Path) -> None:
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        FILE_ATTRIBUTE_HIDDEN = 0x2
+        ctypes.windll.kernel32.SetFileAttributesW(str(path), FILE_ATTRIBUTE_HIDDEN)  # type: ignore[attr-defined]
+    except Exception:
+        pass
+
+
+def _project_file(project_path: str | Path) -> Path:
+    p = Path(project_path).expanduser().resolve()
+    if p.suffix.lower() != ".flp":
+        raise ValueError(f"Expected a .flp project path, got {p}")
+    return p
+
+
+def store_dir(project_path: str | Path) -> Path:
+    """`<project dir>/.flmcp/versions/<safe stem>/` for a project."""
+    p = _project_file(project_path)
+    return p.parent / STORE_DIRNAME / "versions" / _safe_stem(p.stem)
+
+
+# ---------------------------------------------------------------------------
+# Transactions
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _Transaction:
+    tx_id: str
+    path: Path
+    label: str
+    base_sha256: str
+    base_mtime_ns: int
+    base_bytes: bytes
+    beats_per_bar: float
+    created: str
+    ops: list[dict[str, Any]] = field(default_factory=list)
+
+
+def _require_list_of_dicts(op: str, key: str, value: Any) -> list[dict[str, Any]]:
+    if not isinstance(value, list) or not value:
+        raise ValueError(f"{op}: '{key}' must be a non-empty list")
+    for i, item in enumerate(value):
+        if not isinstance(item, dict):
+            raise ValueError(f"{op}: {key}[{i}] must be an object")
+    return [dict(item) for item in value]
+
+
+def _validate_op(op: str, payload: dict[str, Any]) -> dict[str, Any]:
+    if op not in SUPPORTED_OPS:
+        raise ValueError(f"Unknown op {op!r}. Supported: {', '.join(SUPPORTED_OPS)}")
+    allowed = SUPPORTED_OPS[op]
+    unknown = sorted(set(payload) - set(allowed))
+    if unknown:
+        raise ValueError(f"{op}: unexpected field(s) {unknown}; allowed: {list(allowed)}")
+    if op == "set_tempo":
+        tempo = payload.get("tempo")
+        if isinstance(tempo, bool) or not isinstance(tempo, (int, float)) or not 10.0 <= float(tempo) <= 999.0:
+            raise ValueError("set_tempo: 'tempo' must be a number between 10 and 999 BPM")
+        return {"tempo": float(tempo)}
+    if op == "set_metadata":
+        meta = {k: v for k, v in payload.items() if v is not None}
+        if not meta:
+            raise ValueError("set_metadata: give at least one of title, author, genre")
+        for k, v in meta.items():
+            if not isinstance(v, str):
+                raise ValueError(f"set_metadata: '{k}' must be a string")
+        return meta
+    if op == "set_track_names":
+        names = payload.get("track_names")
+        if not isinstance(names, dict) or not names:
+            raise ValueError("set_track_names: 'track_names' must be a non-empty {track: name} object")
+        out: dict[str, str] = {}
+        for k, v in names.items():
+            try:
+                track = int(k)
+            except (TypeError, ValueError):
+                raise ValueError(f"set_track_names: track {k!r} must be an integer (1-based)") from None
+            if track < 1 or not isinstance(v, str):
+                raise ValueError(f"set_track_names: track {k!r} must be >= 1 with a string name")
+            out[str(track)] = v
+        return {"track_names": out}
+    key = allowed[0]
+    items = _require_list_of_dicts(op, key, payload.get(key))
+    if op == "add_patterns":
+        for i, pat in enumerate(items):
+            idx = pat.get("index")
+            if isinstance(idx, bool) or not isinstance(idx, int) or idx < 1:
+                raise ValueError(f"add_patterns: patterns[{i}].index must be an integer >= 1")
+    return {key: items}
+
+
+def _compile_kwargs(ops: list[dict[str, Any]]) -> dict[str, Any]:
+    """Fold queued ops into `flp_builder.build_flp` keyword arguments."""
+    kw: dict[str, Any] = {
+        "tempo": None, "title": None, "author": None, "genre": None,
+        "channels": [], "patterns": [], "placements": [], "markers": [],
+        "track_names": {}, "replace_clips": False,
+    }
+    for entry in ops:
+        op, data = entry["op"], entry["payload"]
+        if op == "set_tempo":
+            kw["tempo"] = data["tempo"]
+        elif op == "set_metadata":
+            kw.update(data)
+        elif op == "add_channels":
+            kw["channels"].extend(data["channels"])
+        elif op == "add_patterns":
+            kw["patterns"].extend(data["patterns"])
+        elif op == "add_placements":
+            kw["placements"].extend(data["placements"])
+        elif op == "replace_clips":
+            # Clips queued before a replace are discarded with the project's own clips.
+            kw["replace_clips"] = True
+            kw["placements"] = list(data["placements"])
+        elif op == "add_markers":
+            kw["markers"].extend(data["markers"])
+        elif op == "set_track_names":
+            kw["track_names"].update(data["track_names"])
+    for key in ("channels", "patterns", "placements", "markers", "track_names"):
+        if not kw[key]:
+            kw[key] = None
+    return kw
+
+
+def _check_pattern_conflicts(base_info: dict[str, Any], patterns: list[dict[str, Any]] | None) -> None:
+    if not patterns:
+        return
+    existing = {int(p["index"]) for p in base_info.get("patterns", [])}
+    seen: set[int] = set()
+    for pat in patterns:
+        idx = int(pat["index"])
+        if idx in existing:
+            raise ValueError(f"Pattern {idx} already exists in the project; queue new patterns with unused indices")
+        if idx in seen:
+            raise ValueError(f"Pattern {idx} is queued twice")
+        seen.add(idx)
+
+
+class FlpTransactionManager:
+    """Batched, race-guarded `.flp` edits with an append-only version history.
+
+    Pending transactions are kept in memory (with a snapshot of the base file), so
+    they last as long as the server process. Thread-safe within a process; a lock
+    file guards each version store against other processes.
+    """
+
+    def __init__(self, *, lock_timeout_sec: float = 10.0) -> None:
+        self._txs: dict[str, _Transaction] = {}
+        self._lock = threading.RLock()
+        self._lock_timeout = lock_timeout_sec
+
+    # -- store helpers -----------------------------------------------------
+
+    @contextlib.contextmanager
+    def _store_lock(self, root: Path) -> Iterator[None]:
+        root.mkdir(parents=True, exist_ok=True)
+        lock = root / ".lock"
+        deadline = time.monotonic() + self._lock_timeout
+        while True:
+            try:
+                fd = os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                break
+            except FileExistsError:
+                try:
+                    if time.time() - lock.stat().st_mtime > 120:
+                        lock.unlink(missing_ok=True)  # stale lock from a crashed process
+                        continue
+                except OSError:
+                    continue
+                if time.monotonic() > deadline:
+                    raise TimeoutError(f"Version store is locked by another process: {lock}") from None
+                time.sleep(0.05)
+        try:
+            os.write(fd, f"{os.getpid()} {time.time()}".encode())
+            os.close(fd)
+            yield
+        finally:
+            with contextlib.suppress(OSError):
+                lock.unlink()
+
+    @staticmethod
+    def _load_manifest(root: Path, project: Path) -> dict[str, Any]:
+        mpath = root / MANIFEST_NAME
+        if not mpath.is_file():
+            return {
+                "schema": MANIFEST_SCHEMA,
+                "project": str(project),
+                "head": None,
+                "versions": [],
+                "events": [],
+            }
+        try:
+            data = json.loads(mpath.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"Version manifest is unreadable ({exc}): {mpath}") from exc
+        if not isinstance(data, dict) or not isinstance(data.get("versions"), list):
+            raise ValueError(f"Version manifest has an unexpected shape: {mpath}")
+        data.setdefault("events", [])
+        data.setdefault("head", None)
+        return data
+
+    @staticmethod
+    def _save_manifest(root: Path, manifest: dict[str, Any]) -> None:
+        _atomic_write_json(root / MANIFEST_NAME, manifest)
+
+    @staticmethod
+    def _find_by_sha(manifest: dict[str, Any], sha: str) -> dict[str, Any] | None:
+        # Newest first, so a re-archived identical state maps to its latest entry.
+        for v in reversed(manifest["versions"]):
+            if v.get("sha256") == sha:
+                return v
+        return None
+
+    @staticmethod
+    def _find_version(manifest: dict[str, Any], version_id: str | int) -> dict[str, Any]:
+        if isinstance(version_id, bool):
+            raise ValueError(f"Invalid version id {version_id!r}")
+        text = str(version_id).strip()
+        if text.casefold() == "head":
+            if not manifest.get("head"):
+                raise ValueError("The version store has no head yet")
+            text = manifest["head"]
+        m = _VERSION_ID_RE.match(text)
+        if not m:
+            raise ValueError(f"Invalid version id {version_id!r}; use e.g. 'v0003', 3 or 'head'")
+        want = f"v{int(m.group(1)):04d}"
+        for v in manifest["versions"]:
+            if v["id"] == want:
+                return v
+        raise ValueError(f"Unknown version {want}; see list_versions()")
+
+    def _archive(
+        self,
+        root: Path,
+        manifest: dict[str, Any],
+        data: bytes,
+        *,
+        kind: str,
+        parent: str | None,
+        label: str = "",
+        tx_id: str | None = None,
+        ops: list[str] | None = None,
+    ) -> dict[str, Any]:
+        sha = _sha256_bytes(data)
+        number = 1 + max((int(v["id"][1:]) for v in manifest["versions"]), default=0)
+        vid = f"v{number:04d}"
+        fname = f"{vid}_{sha[:10]}.flp"
+        target = root / fname
+        if target.exists():
+            if _sha256_file(target) != sha:
+                raise ValueError(f"Refusing to overwrite a different archived file: {target}")
+        else:
+            _atomic_write_bytes(target, data)
+        entry = {
+            "id": vid,
+            "file": fname,
+            "sha256": sha,
+            "bytes": len(data),
+            "created": _now_iso(),
+            "kind": kind,
+            "parent": parent,
+            "label": label,
+            "tx_id": tx_id,
+            "ops": ops or [],
+        }
+        manifest["versions"].append(entry)
+        return entry
+
+    def _ensure_archived(self, root: Path, manifest: dict[str, Any], data: bytes, *, kind: str) -> dict[str, Any]:
+        found = self._find_by_sha(manifest, _sha256_bytes(data))
+        if found is not None:
+            return found
+        if not manifest["versions"]:
+            kind = "base"
+        return self._archive(root, manifest, data, kind=kind, parent=manifest.get("head"))
+
+    @staticmethod
+    def _read_archived(root: Path, entry: dict[str, Any]) -> bytes:
+        path = root / entry["file"]
+        try:
+            data = path.read_bytes()
+        except OSError as exc:
+            raise ValueError(f"Archived version {entry['id']} is missing: {path}") from exc
+        if _sha256_bytes(data) != entry["sha256"]:
+            raise ValueError(f"Archived version {entry['id']} failed its SHA-256 check: {path}")
+        return data
+
+    @staticmethod
+    def _run_reopen(reopen_fn: Callable[[str], Any] | None, path: Path) -> tuple[bool, str]:
+        if reopen_fn is None:
+            return False, (
+                "Reopen the project in FL Studio (File > Recent files) to load this version. Until then FL "
+                "still holds the old one in memory, and saving from FL would overwrite this change."
+            )
+        try:
+            result = reopen_fn(str(path))
+        except Exception as exc:
+            return False, f"Automatic reload failed ({exc}). Reopen {path} in FL Studio (File > Recent files)."
+        if isinstance(result, dict):
+            ok = bool(result.get("ok"))
+            note = result.get("note") or result.get("error") or result.get("hint")
+            return ok, str(note or ("Reloaded in FL Studio." if ok else f"Reopen {path} in FL Studio."))
+        if result is False:
+            return False, f"Automatic reload was declined. Reopen {path} in FL Studio (File > Recent files)."
+        return True, "Reloaded in FL Studio."
+
+    @staticmethod
+    def _fl_has_unsaved_changes(check_changed_fn: Callable[[], Any] | None) -> tuple[bool, str | None]:
+        """(abort, reason). A failing check aborts: we can't prove FL holds no unsaved work."""
+        if check_changed_fn is None:
+            return False, None
+        try:
+            changed = check_changed_fn()
+        except Exception as exc:
+            return True, f"changed_flag_check_failed: {exc}"
+        if isinstance(changed, dict):  # e.g. a bridge reply
+            if changed.get("ok") is False:
+                return True, f"changed_flag_check_failed: {changed.get('error')}"
+            changed = changed.get("changed", changed.get("value"))
+            if changed is None:
+                return True, "changed_flag_unknown"
+        return (True, "fl_has_unsaved_changes") if changed else (False, None)
+
+    def _get_tx(self, tx_id: str) -> _Transaction:
+        tx = self._txs.get(tx_id)
+        if tx is None:
+            raise ValueError(f"Unknown or finished transaction {tx_id!r}")
+        return tx
+
+    def _compile(self, tx: _Transaction, workdir: Path) -> tuple[bytes, dict[str, Any], Path, Path]:
+        """Build the staged project from the base snapshot. Returns (bytes, build info, base, staged)."""
+        if not tx.ops:
+            raise ValueError("Nothing queued in this transaction")
+        base = workdir / f"base_{_safe_stem(tx.path.stem)}.flp"
+        staged = workdir / f"staged_{_safe_stem(tx.path.stem)}.flp"
+        base.write_bytes(tx.base_bytes)
+        base_info = flp_parser.inspect_flp(base)
+        if not base_info.get("ok"):
+            raise ValueError(f"Base project can't be parsed: {base_info.get('error')}")
+        kw = _compile_kwargs(tx.ops)
+        _check_pattern_conflicts(base_info, kw["patterns"])
+        built = flp_builder.build_flp(
+            staged,
+            source_path=base,
+            beats_per_bar=tx.beats_per_bar,
+            overwrite=True,
+            dry_run=False,
+            **kw,
+        )
+        check = flp_parser.inspect_flp(staged)
+        if not check.get("ok"):
+            raise ValueError(f"Staged project failed verification: {check.get('error')}")
+        if check.get("warnings"):
+            raise ValueError(f"Staged project verification warnings: {check['warnings']}")
+        return staged.read_bytes(), built, base, staged
+
+    # -- public API --------------------------------------------------------
+
+    def begin(self, project_path: str | Path, *, label: str = "", beats_per_bar: float = 4.0) -> dict[str, Any]:
+        """Start a transaction on a saved project and snapshot its current bytes."""
+        p = _project_file(project_path)
+        if not p.is_file():
+            raise ValueError(f"Project file not found: {p}")
+        if not isinstance(beats_per_bar, (int, float)) or not 0 < float(beats_per_bar) <= 64:
+            raise ValueError("beats_per_bar must be > 0 and <= 64")
+        st = p.stat()
+        if st.st_size > flp_parser._MAX_BYTES:
+            raise ValueError("Project exceeds the 256 MiB FLP limit")
+        data = p.read_bytes()
+        info = flp_parser._inspect(data)
+        if not info.get("ok"):
+            raise ValueError(f"Project can't be parsed as an FLP: {info.get('error')}")
+        with self._lock:
+            if len(self._txs) >= MAX_PENDING_TRANSACTIONS:
+                raise ValueError(
+                    f"Too many open transactions ({MAX_PENDING_TRANSACTIONS}); commit or abort some first"
+                )
+            tx = _Transaction(
+                tx_id=uuid.uuid4().hex[:12],
+                path=p,
+                label=str(label or ""),
+                base_sha256=_sha256_bytes(data),
+                base_mtime_ns=st.st_mtime_ns,
+                base_bytes=data,
+                beats_per_bar=float(beats_per_bar),
+                created=_now_iso(),
+            )
+            self._txs[tx.tx_id] = tx
+        return {
+            "ok": True,
+            "tx_id": tx.tx_id,
+            "path": str(p),
+            "label": tx.label,
+            "base_sha256": tx.base_sha256,
+            "base_mtime_ns": tx.base_mtime_ns,
+            "store": str(store_dir(p)),
+            "supported_ops": list(SUPPORTED_OPS),
+        }
+
+    def queue(self, tx_id: str, op: str, **payload: Any) -> dict[str, Any]:
+        """Record one structural op. Validates its shape; touches no file."""
+        with self._lock:
+            tx = self._get_tx(tx_id)
+            if len(tx.ops) >= MAX_OPS_PER_TRANSACTION:
+                raise ValueError(f"A transaction holds at most {MAX_OPS_PER_TRANSACTION} ops")
+            clean = _validate_op(op, payload)
+            tx.ops.append({"op": op, "payload": clean})
+            return {"ok": True, "tx_id": tx_id, "op": op, "queued": len(tx.ops)}
+
+    def abort(self, tx_id: str) -> dict[str, Any]:
+        """Drop a pending transaction without touching any file."""
+        with self._lock:
+            tx = self._txs.pop(tx_id, None)
+        if tx is None:
+            raise ValueError(f"Unknown or finished transaction {tx_id!r}")
+        return {"ok": True, "tx_id": tx_id, "discarded_ops": len(tx.ops)}
+
+    def pending(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [
+                {"tx_id": t.tx_id, "path": str(t.path), "label": t.label, "ops": [o["op"] for o in t.ops],
+                 "created": t.created}
+                for t in self._txs.values()
+            ]
+
+    def preview(self, tx_id: str) -> dict[str, Any]:
+        """Compile the queue in a temp folder, verify it and diff it. Never writes the project."""
+        with self._lock:
+            tx = self._get_tx(tx_id)
+            with tempfile.TemporaryDirectory(prefix="flmcp-tx-preview-") as td:
+                _data, built, base, staged = self._compile(tx, Path(td))
+                diff = flp_writer.diff_flp(base, staged)
+            diff["path_a"] = str(tx.path)
+            diff["path_b"] = "(staged preview)"
+            try:
+                base_changed = _sha256_file(tx.path) != tx.base_sha256
+            except OSError:
+                base_changed = True
+            return {
+                "ok": True,
+                "tx_id": tx_id,
+                "path": str(tx.path),
+                "ops": [o["op"] for o in tx.ops],
+                "verified": built["verified"],
+                "bytes": built["bytes"],
+                "diff": diff,
+                "base_changed_on_disk": base_changed,
+            }
+
+    def commit(
+        self,
+        tx_id: str,
+        *,
+        check_changed_fn: Callable[[], Any] | None = None,
+        reopen_fn: Callable[[str], Any] | None = None,
+        allow_inplace_update: bool = True,
+    ) -> dict[str, Any]:
+        """Apply the transaction, archiving the old and new versions.
+
+        Aborts with `error="concurrent_edit"` (and discards the transaction) when
+        `check_changed_fn()` reports unsaved changes in FL, or when the project file
+        no longer matches the snapshot taken by `begin()`.
+        """
+        with self._lock:
+            tx = self._get_tx(tx_id)
+            abort, reason = self._fl_has_unsaved_changes(check_changed_fn)
+            if not abort:
+                try:
+                    current_sha = _sha256_file(tx.path)
+                except OSError:
+                    abort, reason = True, "project_missing"
+                else:
+                    if current_sha != tx.base_sha256:
+                        abort, reason = True, "project_changed_on_disk"
+            if abort:
+                self._txs.pop(tx_id, None)
+                return {
+                    "ok": False,
+                    "error": "concurrent_edit",
+                    "reason": reason,
+                    "tx_id": tx_id,
+                    "path": str(tx.path),
+                    "hint": (
+                        "The project changed after the transaction began, so nothing was written. Save your "
+                        "work in FL Studio, then begin a new transaction and queue the edits again."
+                    ),
+                }
+
+            with tempfile.TemporaryDirectory(prefix="flmcp-tx-commit-") as td:
+                new_bytes, built, _base, _staged = self._compile(tx, Path(td))
+            if flp_parser._inspect(new_bytes).get("ok") is not True:  # belt and braces
+                raise ValueError("Staged project failed round-trip verification")
+
+            root = store_dir(tx.path)
+            created_store = not root.exists()
+            with self._store_lock(root):
+                if created_store:
+                    _hide_on_windows(root.parent.parent)
+                manifest = self._load_manifest(root, tx.path)
+                base_entry = self._ensure_archived(root, manifest, tx.base_bytes, kind="external")
+                # Until the project file is replaced, it still holds the base.
+                manifest["head"] = base_entry["id"]
+                new_entry = self._archive(
+                    root, manifest, new_bytes,
+                    kind="commit", parent=base_entry["id"], label=tx.label, tx_id=tx_id,
+                    ops=[o["op"] for o in tx.ops],
+                )
+                archive_path = root / new_entry["file"]
+                if allow_inplace_update:
+                    # Narrow the race window: check once more right before replacing.
+                    if _sha256_file(tx.path) != tx.base_sha256:
+                        new_entry["applied"] = False
+                        manifest["events"].append({
+                            "type": "commit_aborted", "version_id": new_entry["id"], "tx_id": tx_id,
+                            "ts": _now_iso(), "reason": "project_changed_on_disk",
+                        })
+                        self._save_manifest(root, manifest)
+                        self._txs.pop(tx_id, None)
+                        return {
+                            "ok": False,
+                            "error": "concurrent_edit",
+                            "reason": "project_changed_on_disk",
+                            "tx_id": tx_id,
+                            "path": str(tx.path),
+                            "archive_path": str(archive_path),
+                            "hint": "The project was saved while committing. Your edits are archived as "
+                                    f"{new_entry['id']} but were not applied.",
+                        }
+                    try:
+                        _atomic_write_bytes(tx.path, new_bytes)
+                    except OSError as exc:
+                        new_entry["applied"] = False
+                        self._save_manifest(root, manifest)
+                        self._txs.pop(tx_id, None)
+                        return {
+                            "ok": False,
+                            "error": "target_write_failed",
+                            "detail": str(exc),
+                            "path": str(tx.path),
+                            "version_id": new_entry["id"],
+                            "archive_path": str(archive_path),
+                            "hint": "The project file couldn't be replaced (is it locked?). The new version is "
+                                    "archived; roll back to it once the file is writable.",
+                        }
+                    out_path = tx.path
+                    manifest["head"] = new_entry["id"]
+                    new_entry["applied"] = True
+                else:
+                    out_path = tx.path.with_name(f"{tx.path.stem} (fLMCP {new_entry['id']}).flp")
+                    n = 2
+                    while out_path.exists():
+                        out_path = tx.path.with_name(f"{tx.path.stem} (fLMCP {new_entry['id']}) {n}.flp")
+                        n += 1
+                    _atomic_write_bytes(out_path, new_bytes)
+                    new_entry["applied"] = False
+                    new_entry["output_path"] = str(out_path)
+                manifest["events"].append({
+                    "type": "commit",
+                    "version_id": new_entry["id"],
+                    "parent": base_entry["id"],
+                    "tx_id": tx_id,
+                    "label": tx.label,
+                    "ts": _now_iso(),
+                    "inplace": bool(allow_inplace_update),
+                })
+                self._save_manifest(root, manifest)
+                diff = flp_writer.diff_flp(root / base_entry["file"], archive_path)
+            self._txs.pop(tx_id, None)
+
+        reloaded, reload_note = self._run_reopen(reopen_fn, out_path)
+        return {
+            "ok": True,
+            "tx_id": tx_id,
+            "version_id": new_entry["id"],
+            "parent_version_id": base_entry["id"],
+            "path": str(out_path),
+            "inplace": bool(allow_inplace_update),
+            "archive_path": str(archive_path),
+            "verified": built["verified"],
+            "diff": diff,
+            "reloaded": reloaded,
+            "reload_note": reload_note,
+        }
+
+    def list_versions(self, project_path: str | Path) -> dict[str, Any]:
+        """Every archived version (oldest first), the head, and which one the file matches now."""
+        p = _project_file(project_path)
+        root = store_dir(p)
+        manifest = self._load_manifest(root, p)
+        current = None
+        if p.is_file():
+            found = self._find_by_sha(manifest, _sha256_file(p))
+            current = found["id"] if found else None
+        versions = [
+            {**v, "path": str(root / v["file"])} for v in manifest["versions"]
+        ]
+        return {
+            "ok": True,
+            "path": str(p),
+            "store": str(root),
+            "head": manifest.get("head"),
+            "current_version_id": current,
+            "current_is_unrecorded": p.is_file() and current is None and bool(versions),
+            "versions": versions,
+            "events": manifest.get("events", []),
+        }
+
+    def diff_versions(self, project_path: str | Path, version_a: str | int, version_b: str | int) -> dict[str, Any]:
+        """Structural diff between two archived versions (`'v0002'`, `2`, `'head'` or `'current'`)."""
+        p = _project_file(project_path)
+        root = store_dir(p)
+        manifest = self._load_manifest(root, p)
+
+        def resolve(ref: str | int) -> tuple[str, Path]:
+            if isinstance(ref, str) and ref.strip().casefold() == "current":
+                if not p.is_file():
+                    raise ValueError(f"Project file not found: {p}")
+                return "current", p
+            entry = self._find_version(manifest, ref)
+            self._read_archived(root, entry)  # integrity check
+            return entry["id"], root / entry["file"]
+
+        id_a, path_a = resolve(version_a)
+        id_b, path_b = resolve(version_b)
+        diff = flp_writer.diff_flp(path_a, path_b)
+        return {"version_a": id_a, "version_b": id_b, **diff}
+
+    def rollback(
+        self,
+        project_path: str | Path,
+        version_id: str | int,
+        *,
+        check_changed_fn: Callable[[], Any] | None = None,
+        reopen_fn: Callable[[str], Any] | None = None,
+    ) -> dict[str, Any]:
+        """Restore an archived version. The current file is archived first if no version
+        holds it, and the rollback is logged, so rolling back can itself be undone."""
+        p = _project_file(project_path)
+        if not p.is_file():
+            raise ValueError(f"Project file not found: {p}")
+        root = store_dir(p)
+        if not (root / MANIFEST_NAME).is_file():
+            raise ValueError(f"No version history for {p}")
+        abort, reason = self._fl_has_unsaved_changes(check_changed_fn)
+        if abort:
+            return {
+                "ok": False,
+                "error": "concurrent_edit",
+                "reason": reason,
+                "path": str(p),
+                "hint": "FL Studio has unsaved changes. Save (or discard) them first, then roll back.",
+            }
+        with self._lock, self._store_lock(root):
+            manifest = self._load_manifest(root, p)
+            target = self._find_version(manifest, version_id)
+            restored = self._read_archived(root, target)
+            current_bytes = p.read_bytes()
+            current_sha = _sha256_bytes(current_bytes)
+            existing = self._find_by_sha(manifest, current_sha)
+            archived_current = None
+            if existing is None:
+                existing = self._archive(
+                    root, manifest, current_bytes, kind="pre_rollback", parent=manifest.get("head"),
+                    label=f"State before rollback to {target['id']}",
+                )
+                archived_current = existing["id"]
+            previous = existing["id"]
+            if current_sha != target["sha256"]:
+                if _sha256_file(p) != current_sha:
+                    self._save_manifest(root, manifest)
+                    return {
+                        "ok": False,
+                        "error": "concurrent_edit",
+                        "reason": "project_changed_on_disk",
+                        "path": str(p),
+                        "hint": "The project was saved during the rollback; nothing was restored.",
+                    }
+                _atomic_write_bytes(p, restored)
+            manifest["head"] = target["id"]
+            manifest["events"].append({
+                "type": "rollback",
+                "from": previous,
+                "to": target["id"],
+                "ts": _now_iso(),
+                "archived_current": archived_current,
+            })
+            self._save_manifest(root, manifest)
+        reloaded, reload_note = self._run_reopen(reopen_fn, p)
+        return {
+            "ok": True,
+            "path": str(p),
+            "version_id": target["id"],
+            "previous_version_id": previous,
+            "archived_current_as": archived_current,
+            "archive_path": str(root / target["file"]),
+            "reloaded": reloaded,
+            "reload_note": reload_note,
+            "undo_hint": f"Roll back to {previous} to undo this rollback.",
+        }
+
+
+__all__ = [
+    "FlpTransactionManager",
+    "SUPPORTED_OPS",
+    "parse_fl_window_title",
+    "recent_flp_paths",
+    "resolve_live_project_path",
+    "store_dir",
+]
