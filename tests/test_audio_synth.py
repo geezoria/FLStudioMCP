@@ -1,0 +1,339 @@
+"""Tests for the one-shot synthesizer (`audio_synth`) and the drum-stem transcriber (`drum_transcribe`)."""
+
+from __future__ import annotations
+
+import importlib.util
+import math
+from pathlib import Path
+
+import pytest
+
+from fl_studio_mcp import audio_synth, drum_transcribe
+
+HAS_AUDIO_DSP = all(importlib.util.find_spec(p) is not None for p in ("numpy", "scipy", "soundfile"))
+needs_dsp = pytest.mark.skipif(not HAS_AUDIO_DSP, reason="needs numpy, scipy and soundfile")
+
+if HAS_AUDIO_DSP:
+    import numpy as np
+    import soundfile as sf
+
+
+def _read(path: Path):
+    data, sr = sf.read(str(path), always_2d=True, dtype="float64")
+    return data, sr
+
+
+def _fundamental(mono, sr: int, lo: float = 20.0, hi: float = 200.0) -> float:
+    seg = mono * np.hanning(len(mono))
+    nfft = 1 << 20
+    spec = np.abs(np.fft.rfft(seg, nfft))
+    freqs = np.fft.rfftfreq(nfft, 1.0 / sr)
+    band = (freqs >= lo) & (freqs <= hi)
+    return float(freqs[band][int(np.argmax(spec[band]))])
+
+
+# ---------------------------------------------------------------------------
+# note_to_hz
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("note", "hz"),
+    [
+        ("A4", 440.0),
+        ("C2", 65.406),
+        ("F1", 43.654),
+        ("A1", 55.0),
+        ("F#1", 46.249),
+        ("Bb1", 58.270),
+        (36, 65.406),
+        (69, 440.0),
+        (43.65, 43.65),
+        ("43.65 Hz", 43.65),
+    ],
+)
+def test_note_to_hz(note, hz):
+    assert audio_synth.note_to_hz(note) == pytest.approx(hz, abs=0.01)
+
+
+@pytest.mark.parametrize("bad", ["H2", "", "C", 128, -1, True, float("nan"), float("inf"), 3.0, None])
+def test_note_to_hz_rejects_bad_input(bad):
+    with pytest.raises(ValueError):
+        audio_synth.note_to_hz(bad)
+
+
+# ---------------------------------------------------------------------------
+# One-shots
+# ---------------------------------------------------------------------------
+
+
+@needs_dsp
+@pytest.mark.parametrize(("note", "hz"), [("F1", 43.654), ("C2", 65.406), ("A1", 55.0)])
+def test_808_fundamental_matches_root_note(tmp_path, note, hz):
+    out = tmp_path / f"808_{note}.wav"
+    res = audio_synth.synthesize_808(out, root_note=note, duration_sec=1.2)
+    assert res["ok"] is True
+    assert res["fundamental_hz"] == pytest.approx(hz, abs=0.01)
+    data, sr = _read(out)
+    # Skip the pitch drop at the start, then measure the sustained body.
+    measured = _fundamental(data[int(0.15 * sr):].mean(axis=1), sr)
+    assert measured == pytest.approx(hz, abs=2.0)
+
+
+@needs_dsp
+@pytest.mark.parametrize("kind", audio_synth.KINDS)
+def test_every_kind_renders_a_clean_stereo_wav(tmp_path, kind):
+    out = tmp_path / f"{kind}.wav"
+    res = audio_synth.synthesize_one_shot(kind, out)
+    assert res["ok"] is True
+    assert res["kind"] == kind
+    assert Path(res["path"]) == out.resolve() or Path(res["path"]) == out
+    assert res["channels"] == 2
+    assert res["sample_rate"] == 44100
+    assert -1.2 <= res["peak_dbfs"] <= -0.5
+    assert math.isfinite(res["rms_dbfs"]) and res["rms_dbfs"] < res["peak_dbfs"]
+
+    data, sr = _read(out)
+    info = sf.info(str(out))
+    assert info.subtype == "PCM_24"
+    assert sr == 44100 and data.shape[1] == 2
+    assert np.all(np.isfinite(data))
+    peak = float(np.max(np.abs(data)))
+    assert 0.0 < peak <= 10 ** (-0.5 / 20)
+    assert float(np.sqrt(np.mean(data ** 2))) > 1e-4
+    assert abs(float(np.mean(data))) < 0.01  # DC blocked
+    assert res["duration_sec"] == pytest.approx(len(data) / sr, abs=1e-3)
+    # Click-free edges.
+    assert float(np.max(np.abs(data[0]))) < 0.05
+    assert float(np.max(np.abs(data[-1]))) < 0.01
+    # No leftover temp files.
+    assert [p.name for p in tmp_path.iterdir()] == [out.name]
+
+
+@needs_dsp
+@pytest.mark.parametrize("style", sorted(audio_synth.KICK_STYLES))
+def test_kick_styles(tmp_path, style):
+    res = audio_synth.synthesize_kick(tmp_path / "k.wav", style=style)
+    assert res["ok"] and res["peak_dbfs"] <= -0.5
+
+
+@needs_dsp
+@pytest.mark.parametrize("style", sorted(audio_synth.RISER_STYLES))
+def test_riser_styles_follow_tempo(tmp_path, style):
+    res = audio_synth.synthesize_riser(tmp_path / "r.wav", duration_bars=2.0, bpm=120.0, style=style)
+    assert res["duration_sec"] == pytest.approx(4.0, abs=0.01)
+
+
+@needs_dsp
+def test_open_hat_rings_longer_than_closed(tmp_path):
+    closed = audio_synth.synthesize_one_shot("hihat", tmp_path / "c.wav")
+    opened = audio_synth.synthesize_one_shot("open_hat", tmp_path / "o.wav")
+    assert opened["duration_sec"] > closed["duration_sec"]
+
+
+@needs_dsp
+def test_overwrite_false_is_respected(tmp_path):
+    out = tmp_path / "kick.wav"
+    audio_synth.synthesize_kick(out)
+    before = out.read_bytes()
+    with pytest.raises(FileExistsError):
+        audio_synth.synthesize_kick(out, pitch_hz=60.0)
+    assert out.read_bytes() == before
+    res = audio_synth.synthesize_kick(out, pitch_hz=60.0, overwrite=True)
+    assert res["ok"] and out.read_bytes() != before
+
+
+@needs_dsp
+@pytest.mark.parametrize(
+    ("kind", "kwargs"),
+    [
+        ("808", {"punch": float("nan")}),
+        ("808", {"punch": 1.5}),
+        ("808", {"duration_sec": 0.0}),
+        ("808", {"decay_ms": float("inf")}),
+        ("808", {"root_note": "Q9"}),
+        ("808", {"sample_rate": 1000}),
+        ("kick", {"style": "polka"}),
+        ("kick", {"pitch_hz": -5.0}),
+        ("snare", {"snap": "loud"}),
+        ("hihat", {"brightness": True}),
+        ("riser", {"bpm": 0.0}),
+        ("riser", {"style": "laser"}),
+        ("impact", {"duration_sec": 1e6}),
+        ("kick", {"nonsense": 1}),
+    ],
+)
+def test_invalid_arguments_are_rejected(tmp_path, kind, kwargs):
+    with pytest.raises(ValueError):
+        audio_synth.synthesize_one_shot(kind, tmp_path / "x.wav", **kwargs)
+    assert not (tmp_path / "x.wav").exists()
+
+
+@needs_dsp
+def test_invalid_kind_and_path_are_rejected(tmp_path):
+    with pytest.raises(ValueError):
+        audio_synth.synthesize_one_shot("cowbell", tmp_path / "x.wav")
+    with pytest.raises(ValueError):
+        audio_synth.synthesize_one_shot("kick", tmp_path / "x.mp3")
+    with pytest.raises(ValueError):
+        audio_synth.synthesize_one_shot("kick", tmp_path)
+
+
+# ---------------------------------------------------------------------------
+# Drum transcription
+# ---------------------------------------------------------------------------
+
+PATTERN = {
+    "kick": [0, 6, 10, 16, 22, 26, 27],
+    "snare": [4, 12, 20, 28],
+    "hihat": [i for i in range(0, 32, 2) if i not in (14, 30)],
+    "open_hat": [14, 30],
+}
+GAINS = {"kick": 0.9, "snare": 0.7, "hihat": 0.35, "open_hat": 0.3}
+
+
+def _make_loop(directory: Path, style: str, bpm: float, sr: int = 44100) -> Path:
+    """Two bars of synthesized drums (kick+hat on the downbeats, a kick 1/16 after another)."""
+    directory.mkdir(parents=True, exist_ok=True)
+    shots = {}
+    for kind in PATTERN:
+        kw = {"style": style} if kind in ("kick", "snare") else {}
+        path = directory / f"{kind}.wav"
+        audio_synth.synthesize_one_shot(kind, path, sample_rate=sr, overwrite=True, **kw)
+        shots[kind] = _read(path)[0]
+    step = 60.0 / bpm / 4.0
+    n = int(round(32 * step * sr))
+    mix = np.zeros((n, 2))
+    for kind, steps in PATTERN.items():
+        for s in steps:
+            i = int(round(s * step * sr))
+            seg = shots[kind][: n - i]
+            mix[i:i + len(seg)] += GAINS[kind] * seg
+    mix /= np.max(np.abs(mix)) * 1.12
+    out = directory / "loop.wav"
+    sf.write(str(out), mix, sr, subtype="PCM_24")
+    return out
+
+
+def _steps(result, drum: str) -> list[int]:
+    return sorted(int(round(n["time_bars"] * 16)) for n in result["notes"] if n["drum"] == drum)
+
+
+@needs_dsp
+@pytest.mark.parametrize(
+    ("style", "bpm", "sr"),
+    [("trap", 140.0, 44100), ("trap", 90.0, 44100), ("house", 124.0, 44100), ("house", 128.0, 48000)],
+)
+def test_transcribe_recovers_synth_loop(tmp_path, style, bpm, sr):
+    loop = _make_loop(tmp_path, style, bpm, sr)
+    res = drum_transcribe.transcribe_drum_stem(loop)
+    assert res["ok"] is True
+    assert res["bpm"] == pytest.approx(bpm, abs=1.0)
+    assert res["bars"] == 2
+    assert res["quantize_grid"] == 16
+    for drum in ("kick", "snare", "hihat", "open_hat"):
+        assert _steps(res, drum) == PATTERN[drum], drum
+    assert res["hit_counts"] == {k: len(v) for k, v in PATTERN.items()}
+
+    # Simultaneous kick + hat on the downbeats both come out.
+    for step in (0, 16):
+        drums = {n["drum"] for n in res["notes"] if int(round(n["time_bars"] * 16)) == step}
+        assert {"kick", "hihat"} <= drums
+
+    for n in res["notes"]:
+        assert n["midi"] == drum_transcribe.DRUM_MIDI[n["drum"]]
+        assert 0.25 <= n["velocity"] <= 1.0
+        assert abs(n["micro_offset_ms"]) < 12.0
+        assert n["duration_bars"] > 0
+
+    grids = res["step_grids"]
+    assert set(grids) == {"kick", "snare", "hihat", "open_hat"}
+    for drum, steps in PATTERN.items():
+        assert len(grids[drum]) == 32
+        assert [i for i, v in enumerate(grids[drum]) if v] == steps
+    assert sum(res["density_per_bar"]) == len(res["notes"])
+    assert len(res["density_per_bar"]) == 2
+    assert 45.0 <= res["estimated_groove_swing"] <= 55.0
+
+
+@needs_dsp
+def test_transcribe_with_given_tempo_and_32_grid(tmp_path):
+    loop = _make_loop(tmp_path, "trap", 128.0)
+    res = drum_transcribe.transcribe_drum_stem(loop, bpm=128.0, bars=2, quantize_grid=32)
+    assert res["bpm"] == 128.0 and res["bpm_source"] == "given"
+    assert res["quantize_grid"] == 32
+    kicks = sorted(round(n["time_bars"] * 32) for n in res["notes"] if n["drum"] == "kick")
+    assert kicks == [2 * s for s in PATTERN["kick"]]
+    assert len(res["step_grids"]["kick"]) == 32  # step grids stay at 16 per bar
+
+
+@needs_dsp
+def test_transcribe_short_clip(tmp_path):
+    kick = tmp_path / "kick.wav"
+    audio_synth.synthesize_kick(kick)
+    data, sr = _read(kick)
+    short = tmp_path / "short.wav"
+    sf.write(str(short), data[:1000], sr, subtype="PCM_16")
+    res = drum_transcribe.transcribe_drum_stem(short, bpm=120.0)
+    assert res["ok"] is True
+    assert any("short clip" in w for w in res["warnings"])
+    assert res["bars"] >= 1
+    assert all(n["time_bars"] < 0.25 for n in res["notes"])
+
+
+@needs_dsp
+def test_transcribe_silence(tmp_path):
+    silent = tmp_path / "silence.wav"
+    sf.write(str(silent), np.zeros((44100, 2)), 44100, subtype="PCM_16")
+    res = drum_transcribe.transcribe_drum_stem(silent)
+    assert res["ok"] is True
+    assert res["notes"] == []
+    assert res["hit_counts"] == {"kick": 0, "snare": 0, "hihat": 0, "open_hat": 0}
+    assert res["warnings"]
+
+
+@needs_dsp
+def test_transcribe_rejects_invalid_files(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        drum_transcribe.transcribe_drum_stem(tmp_path / "missing.wav")
+    garbage = tmp_path / "garbage.wav"
+    garbage.write_bytes(b"RIFF\x00\x00not really a wave file at all" * 10)
+    with pytest.raises(ValueError):
+        drum_transcribe.transcribe_drum_stem(garbage)
+    empty = tmp_path / "empty.wav"
+    empty.write_bytes(b"")
+    with pytest.raises(ValueError):
+        drum_transcribe.transcribe_drum_stem(empty)
+
+
+@needs_dsp
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"quantize_grid": 12},
+        {"sensitivity": 1.5},
+        {"sensitivity": float("nan")},
+        {"bpm": 0.0},
+        {"bars": 0},
+        {"bars": 2.5},
+        {"beats_per_bar": 0.0},
+    ],
+)
+def test_transcribe_rejects_invalid_arguments(tmp_path, kwargs):
+    clip = tmp_path / "kick.wav"
+    audio_synth.synthesize_kick(clip)
+    with pytest.raises(ValueError):
+        drum_transcribe.transcribe_drum_stem(clip, **kwargs)
+
+
+def test_modules_import_without_heavy_dependencies():
+    import subprocess
+    import sys
+
+    code = (
+        "import sys; import fl_studio_mcp.audio_synth, fl_studio_mcp.drum_transcribe; "
+        "heavy = [m for m in ('numpy', 'scipy', 'soundfile') if m in sys.modules]; "
+        "print(','.join(heavy))"
+    )
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    assert out.stdout.strip() == ""
