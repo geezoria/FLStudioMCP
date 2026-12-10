@@ -34,11 +34,14 @@ stored outside the channel, so a built clip starts unlinked.
 
 from __future__ import annotations
 
+import logging
 import math
 import struct
 from typing import Any
 
 from . import flp_builder, flp_parser, flp_writer
+
+log = logging.getLogger(__name__)
 
 HEADER_SIZE = 21
 POINT_SIZE = 24
@@ -361,12 +364,20 @@ def automation_length_ticks(points: list[dict[str, Any]], *, ppq: int = 96, beat
 
 
 def iter_automation_envelopes(data: bytes) -> list[dict[str, Any]]:
-    """Find every `ev 234` envelope in FLP bytes: `[{channel, name, raw}]`, `raw` being the payload."""
+    """Find every `ev 234` envelope in FLP bytes: `[{channel, name, raw}]`, `raw` being the payload.
+
+    Only project (`.flp`, FLhd format 0) automation envelopes are verified. Automation
+    presets (`.fst`) and other FLhd files use a different layout, so they are skipped
+    with a logged warning and return `[]`.
+    """
     if len(data) < 22 or data[:4] != b"FLhd":
         raise ValueError("Expected an FLhd project header")
-    hsize = struct.unpack_from("<I", data, 4)[0]
+    hsize, fmt = struct.unpack_from("<IH", data, 4)
     if hsize != 6 or data[14:18] != b"FLdt":
         raise ValueError("Unsupported FLhd header or missing FLdt chunk")
+    if fmt != 0:
+        log.warning("Skipping automation envelopes of a non-project FLhd file (format %d); only .flp is verified", fmt)
+        return []
     dt_len = struct.unpack_from("<I", data, 18)[0]
     if 22 + dt_len > len(data):
         raise ValueError("Incomplete FLdt chunk")

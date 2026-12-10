@@ -571,7 +571,7 @@ def register(tools: ToolRegistrar) -> None:
     def plugin_patch_mine_index(
         roots: Annotated[
             Optional[list[str]],
-            Field(description="Optional folders to scan recursively for `.fst` presets and `.flp` projects (absolute paths). When given, ONLY these roots are scanned and the include_* flags are ignored; None scans FL's default user/factory locations."),
+            Field(description="Optional folders to scan recursively for `.fst` presets and `.flp` projects (absolute paths). When given, ONLY these roots are scanned: include_factory/include_user are ignored, but include_flps still decides whether `.flp` files in them are read. None scans FL's default user/factory locations."),
         ] = None,
         include_factory: Annotated[
             bool,
@@ -583,7 +583,7 @@ def register(tools: ToolRegistrar) -> None:
         ] = True,
         include_flps: Annotated[
             bool,
-            Field(description="If True (default) and `roots` is None, also harvest channel and mixer-chain plugin states from the user's Projects folder plus FL's templates and demo projects."),
+            Field(description="If True (default), also harvest channel and mixer-chain plugin states from `.flp` projects: the user's Projects folder plus FL's templates and demo projects when `roots` is None, or `.flp` files under `roots`. False reads only `.fst` presets."),
         ] = True,
         max_files: Annotated[
             int,

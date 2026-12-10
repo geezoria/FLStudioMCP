@@ -183,7 +183,7 @@ def read_fsc(path: str | Path, *, beats_per_bar: float = 4.0) -> dict[str, Any]:
     Notes carry `midi`, `position_ticks`, `length_ticks`, `time_bars`/`duration_bars`
     (bars of `beats_per_bar` quarter notes), `time`/`duration` (quarter notes),
     `velocity` (0..1), `pan` (-1..1), `slide`, `porta`, `muted`, `color` (0..15),
-    `fine_pitch`, `release`, `mod_x`, `mod_y`. Returns `{"ok": False, "error": ...}` on failure.
+    `fine_pitch`, `release`, `group` (None for 20-byte records), `mod_x`, `mod_y`. Returns `{"ok": False, "error": ...}` on failure.
     """
     file = Path(path).expanduser()
     try:
@@ -257,6 +257,15 @@ def encode_score_notes(notes: list[dict[str, Any]], *, ppq: int = 96, beats_per_
             raise ValueError(f"note {i} velocity must be 0..1, got {velocity}")
         if not -1.0 <= pan <= 1.0:
             raise ValueError(f"note {i} pan must be -1..1, got {pan}")
+        group = note.get("group")
+        if group is None:
+            group = 0  # legacy 20-byte records have no group
+        elif (isinstance(group, bool) or not isinstance(group, (int, float)) or not math.isfinite(group)
+              or group != int(group)):
+            raise ValueError(f"note {i} group must be an integer 0..65535, got {group!r}")
+        group = int(group)
+        if not 0 <= group <= 0xFFFF:
+            raise ValueError(f"note {i} group must be an integer 0..65535, got {group!r}")
         record = flp_builder.encode_pattern_note(
             position_ticks=pos,
             length_ticks=length,
@@ -272,6 +281,7 @@ def encode_score_notes(notes: list[dict[str, Any]], *, ppq: int = 96, beats_per_
             release=int(note.get("release") if note.get("release") is not None else 64),
             mod_x=int(note.get("mod_x", 128)),
             mod_y=int(note.get("mod_y", 128)),
+            group=group,
         )
         pairs.append((pos, midi, i, record))
     pairs.sort(key=lambda p: (p[0], p[1], p[2]))
@@ -280,13 +290,24 @@ def encode_score_notes(notes: list[dict[str, Any]], *, ppq: int = 96, beats_per_
 
 def build_fsc_bytes(notes: list[dict[str, Any]], *, ppq: int = 96, beats_per_bar: float = 4.0,
                     channel: int = 0, fl_version: str = DEFAULT_FL_VERSION, pattern: int = 0) -> bytes:
-    """Return a complete `.fsc` file: FLhd (format 16) + FLdt [199 version, 65 pattern, 224 notes]."""
+    """Return a complete `.fsc` file: FLhd (format 16) + FLdt [199 version, 65 pattern, 224 notes].
+
+    Notes are always written as 24-byte records, so `fl_version` must be FL 8.0 or later:
+    readers decode payloads that fit both sizes as 20-byte records for older versions.
+    """
     if not isinstance(ppq, int) or isinstance(ppq, bool) or not 24 <= ppq <= 960:
         raise ValueError("ppq must be an integer between 24 and 960")
     if not math.isfinite(beats_per_bar) or not 0.25 <= beats_per_bar <= 32:
         raise ValueError("beats_per_bar must be between 0.25 and 32")
     if not 0 <= int(pattern) <= 999:
         raise ValueError("pattern must be 0..999")
+    if not isinstance(fl_version, str) or not fl_version.isascii() or "\0" in fl_version:
+        raise ValueError(f"fl_version must be an ASCII version string, got {fl_version!r}")
+    parsed = _version_tuple(fl_version)
+    if not parsed or parsed < _LEGACY_VERSION_LIMIT:
+        raise ValueError(
+            f"fl_version must be 8.0 or later, got {fl_version!r}: scores are written with 24-byte note records"
+        )
     enc = flp_writer._encode_event
     body = b"".join((
         enc(199, (fl_version + "\0").encode("ascii")),

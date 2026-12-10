@@ -523,6 +523,60 @@ def test_mixer_chain_graft_refuses_legacy_tracks_without_ev98():
     assert [k for k, _ in _track_segments(out)[1]].count(98) == 10
 
 
+def test_mixer_chain_graft_refuses_pre_fl12_projects_even_on_empty_target_tracks():
+    from fl_studio_mcp import flp_writer
+
+    enc = flp_writer._encode_event
+    legacy = enc(201, b"Old\0") + enc(212, _EV212) + enc(213, b"old-state")  # FL 10.9/11.x: no ev 98
+    name = enc(204, b"Bus\0")
+    chains = flp_builder._resolve_mixer_chains({1: _synthetic_chain()})
+    # The target track is empty, but another track still holds unframed plugins.
+    with pytest.raises(ValueError, match=r"requires FL Studio 12\+ projects with ev 98.*mixer track 2"):
+        flp_builder._apply_mixer_chains(_mixer_body(b"", name, legacy, b""), chains, unicode=False)
+    # A declared pre-FL 12 version is refused even when no track has plugins.
+    for version in ((10, 9, 2), (11, 5, 1)):
+        with pytest.raises(ValueError, match=r"requires FL Studio 12\+ projects.*this project is FL 1[01]\."):
+            flp_builder._apply_mixer_chains(_mixer_body(b"", name, b"", b""), chains, unicode=True,
+                                            target_version=version)
+    out = flp_builder._apply_mixer_chains(_mixer_body(b"", name, b"", b""), chains, unicode=True,
+                                          target_version=(12, 0, 0))
+    assert [k for k, _ in _track_segments(out)[1]].count(98) == 10
+
+
+def test_chain_ev225_of_an_fl20_project_whose_records_are_all_on_tracks_64_plus():
+    from fl_studio_mcp import patch_mine
+
+    # FL 12..24.1 use base 0x2000. Rows on tracks 64+ alone look like base 0x3000, tracks 0..63.
+    stale, volume = _pid(70, 1, 0x1F01, 0x2000), _pid(64, 0, 0x1FC0, 0x2000)
+    existing = struct.pack("<III", 0, stale, 9) + struct.pack("<III", 0, volume, 12800)
+    assert patch_mine._ev225_base(patch_mine._ev225_records(existing)) == 0x3000  # the inference alone
+    assert patch_mine._ev225_base(patch_mine._ev225_records(existing), version=(20, 9, 2)) == 0x2000
+    rows = patch_mine.decode_ev225(existing, version=(20, 9, 2))
+    assert [(r["track"], r["slot"], r["scope"]) for r in rows] == [(70, 1, "slot"), (64, 0, "track")]
+
+    chains = flp_builder._resolve_mixer_chains({70: _synthetic_chain()})
+    merged = flp_builder._merge_chain_ev225(existing, chains, target_version=(20, 9, 2))
+    ids = sorted(struct.unpack_from("<III", merged, i)[1] for i in range(0, len(merged), 12))
+    # The old slot row of track 70 goes, track 64's volume stays, and the graft keeps base 0x2000.
+    assert ids == sorted([volume, _pid(70, 0, 3, 0x2000), _pid(70, 2, 5, 0x2000)])
+
+
+@pytest.mark.parametrize("note", [
+    {"time_bars": 0},
+    {"midi": None},
+    {"midi": "C5"},
+    {"midi": True},
+    {"midi": [60]},
+    {"midi": float("nan")},
+])
+def test_pattern_notes_need_a_numeric_midi(note):
+    with pytest.raises(ValueError, match=r"Pattern 1 note needs a numeric `midi` 0\.\.127"):
+        flp_builder._encode_pattern_events({"index": 1, "notes": [note]}, ppq=96, beats_per_bar=4.0)
+    with pytest.raises(ValueError, match="notes must be objects"):
+        flp_builder._encode_pattern_events({"index": 1, "notes": [60]}, ppq=96, beats_per_bar=4.0)
+    assert flp_builder._encode_pattern_events({"index": 1, "notes": [{"midi": 60.0}]}, ppq=96, beats_per_bar=4.0)
+
+
 @pytest.mark.parametrize("version,base", [
     ((20, 9, 2), 0x2000),
     ((24, 1, 99), 0x2000),

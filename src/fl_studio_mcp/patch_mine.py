@@ -55,6 +55,8 @@ _MAX_SLOTS = 10
 # ev 225 (FL_InitFxParams) decoding.
 _EV225_RECORD = 12
 _PLUG_BASE_MODERN = 0x7000
+_PLUG_BASE_LEGACY = 0x2000  # FL 12 .. 24.1 projects and mixer presets
+_PLUG_BASE_LEGACY_SINCE = (12,)  # older files may use 0x3000 (FL 3 presets)
 _PLUG_SPAN = 0x2000
 _TRACK_PARAM_FIRST = 0x1F40  # REC_Mixer_First: track-level params live on slot 0
 _TRACK_PARAM_LAST = 0x21FF   # sends end at REC_Plug_First + 0x2000 + 0x1FF
@@ -458,9 +460,9 @@ def _mixer_item(path: Path, header: dict[str, Any], track: dict[str, Any], ev225
     return item
 
 
-def _filter_ev225(raw: bytes, track_index: int) -> bytes:
+def _filter_ev225(raw: bytes, track_index: int, version: tuple[int, ...] | None = None) -> bytes:
     records = _ev225_records(raw)
-    base = _ev225_base(records)
+    base = _ev225_base(records, version=version)
     if base is None:
         return b""
     out = bytearray()
@@ -484,7 +486,8 @@ def _flp_mixers(path: Path, header: dict[str, Any], events: list[tuple[int, memo
     for track in tracks:
         if not track["slots"]:
             continue
-        out.append(_mixer_item(path, header, track, _filter_ev225(ev225, track["index"]), "flp_mixer"))
+        out.append(_mixer_item(path, header, track, _filter_ev225(ev225, track["index"], header["version"]),
+                               "flp_mixer"))
     return out
 
 
@@ -499,14 +502,21 @@ def _ev225_records(raw: bytes | memoryview) -> list[tuple[int, int, int]]:
     return [struct.unpack_from("<III", data, pos) for pos in range(0, len(data), _EV225_RECORD)]
 
 
-def _ev225_base(records: list[tuple[int, int, int]]) -> int | None:
-    """The plugin-parameter base (`0x7000`, `0x2000` or legacy `0x3000`) used by the records."""
+def _ev225_base(records: list[tuple[int, int, int]], *, version: Any = None) -> int | None:
+    """The plugin-parameter base (`0x7000`, `0x2000` or legacy `0x3000`) used by the records.
+
+    Legacy-range ids are ambiguous: base `0x2000` on tracks 64+ reads the same as base
+    `0x3000` on tracks 0..63. A known project `version` of FL 12 or later settles it as
+    `0x2000` (only FL 3-era presets use `0x3000`); without one the lowest id decides.
+    """
     items = [pid >> 16 for _, pid, _ in records]
     if any(_PLUG_BASE_MODERN <= item < _PLUG_BASE_MODERN + _PLUG_SPAN for item in items):
         return _PLUG_BASE_MODERN
-    legacy = [item for item in items if 0x2000 <= item < 0x4000]
+    legacy = [item for item in items if _PLUG_BASE_LEGACY <= item < _PLUG_BASE_LEGACY + _PLUG_SPAN]
     if not legacy:
         return None
+    if version and tuple(version) >= _PLUG_BASE_LEGACY_SINCE:
+        return _PLUG_BASE_LEGACY
     return min(legacy) & 0xF000
 
 
@@ -523,14 +533,16 @@ def _is_track_param(offset: int) -> bool:
     return _TRACK_PARAM_FIRST <= offset <= _TRACK_PARAM_LAST
 
 
-def decode_ev225(raw: bytes | memoryview) -> list[dict[str, Any]]:
+def decode_ev225(raw: bytes | memoryview, *, version: Any = None) -> list[dict[str, Any]]:
     """Decode an `ev 225` payload into `{track, slot, offset, value, scope}` rows.
 
     `scope` is `"slot"` for per-plugin parameters, `"track"` for mixer-track parameters
     (volume, pan, EQ, sends) and `"global"` for anything outside the plugin range.
+    Pass the project's FL `version` tuple when it is known: it settles the parameter base
+    of legacy-range records (see `_ev225_base`).
     """
     records = _ev225_records(raw)
-    base = _ev225_base(records)
+    base = _ev225_base(records, version=version)
     rows = []
     for zero, pid, value in records:
         decoded = _decode_pid(pid, base) if base is not None else None
@@ -609,7 +621,10 @@ def harvest_file(path: str | Path) -> dict[str, Any]:
             else:
                 skipped = "mixer preset with no FX plugins"
         elif kind == "generator":
-            channels.append(_fst_channel(file, header, events))
+            if any(key == 213 for key, _ in events):
+                channels.append(_fst_channel(file, header, events))
+            else:  # sampler, layer or automation presets: no plugin state to graft
+                skipped = "channel preset with no plugin state (event 213)"
         else:
             skipped = "effect preset"
     else:
@@ -861,14 +876,35 @@ def default_db_path() -> Path:
     return paths.bridge_dir() / "patch_mine.sqlite3"
 
 
+def _corrupt_index(db: Path, exc: BaseException) -> ValueError:
+    return ValueError(f"patch index is corrupt; delete it and re-run index ({db}: {exc})")
+
+
+def _is_corrupt(exc: sqlite3.DatabaseError) -> bool:
+    """True for "not a database" / "malformed" errors, as opposed to locks or missing tables."""
+    if not isinstance(exc, sqlite3.OperationalError):
+        return True
+    text = str(exc).lower()
+    return "not a database" in text or "malformed" in text
+
+
 def _connect_rw(db: Path) -> sqlite3.Connection:
     db.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db), timeout=10)
-    conn.execute("PRAGMA busy_timeout=10000")
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.executescript(_SCHEMA)
-    conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('schema', ?)", (str(SCHEMA_VERSION),))
-    conn.commit()
+    try:
+        conn.execute("PRAGMA busy_timeout=10000")
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.executescript(_SCHEMA)
+        conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('schema', ?)", (str(SCHEMA_VERSION),))
+        conn.commit()
+    except sqlite3.DatabaseError as exc:
+        conn.close()
+        if _is_corrupt(exc):
+            raise _corrupt_index(db, exc) from exc
+        raise
+    except BaseException:
+        conn.close()
+        raise
     return conn
 
 
@@ -880,17 +916,25 @@ def _connect_ro(db: Path) -> sqlite3.Connection | None:
         conn.execute("PRAGMA busy_timeout=10000")
         conn.execute("SELECT 1 FROM patches LIMIT 1")
         return conn
-    except sqlite3.OperationalError:
+    except sqlite3.DatabaseError as exc:  # OperationalError included
         if conn is not None:
             conn.close()
+        if _is_corrupt(exc):
+            raise _corrupt_index(db, exc) from exc
+    except BaseException:
+        if conn is not None:
+            conn.close()
+        raise
     # A WAL database without its -shm file can't always open read-only.
     conn = sqlite3.connect(str(db), timeout=10)
     try:
         conn.execute("PRAGMA busy_timeout=10000")
         conn.execute("PRAGMA query_only=1")
         conn.execute("SELECT 1 FROM patches LIMIT 1")
-    except sqlite3.OperationalError as exc:
+    except sqlite3.DatabaseError as exc:
         conn.close()
+        if _is_corrupt(exc):
+            raise _corrupt_index(db, exc) from exc
         if "no such table" in str(exc).lower():
             return None  # an empty or half-created file: same as no index at all
         raise

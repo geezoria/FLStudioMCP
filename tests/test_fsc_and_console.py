@@ -129,6 +129,29 @@ def test_fsc_write_guards(tmp_path):
     assert not list(tmp_path.glob(".flmcp-fsc-*"))
 
 
+def test_fsc_preserves_note_groups(tmp_path):
+    out = tmp_path / "grouped.fsc"
+    notes = [{"midi": 60, "time": 0, "group": 3}, {"midi": 64, "time": 0, "group": 65535}, {"midi": 67, "time": 1}]
+    fsc_scores.write_fsc(out, notes)
+    parsed = fsc_scores.read_fsc(out)
+    assert [n["group"] for n in parsed["notes"]] == [3, 65535, 0]
+    assert fsc_scores.build_fsc_bytes(parsed["notes"]) == out.read_bytes()
+    # 20-byte records have no group (None): it encodes as 0.
+    assert fsc_scores._parse_fsc_bytes(fsc_scores.build_fsc_bytes([{"midi": 60, "group": None}]))["notes"][0]["group"] == 0
+    for bad in (-1, 65536, 1.5, "2", True, float("inf")):
+        with pytest.raises(ValueError, match=r"note 0 group must be an integer 0\.\.65535"):
+            fsc_scores.encode_score_notes([{"midi": 60, "group": bad}])
+
+
+def test_build_fsc_requires_a_modern_fl_version():
+    notes = [{"midi": 60 + i, "time": i} for i in range(5)]  # 120 bytes: fits 5x24 and 6x20
+    for version in ("7.9.9", "3.6.5", "", "beta", "24.2\u00e9"):
+        with pytest.raises(ValueError, match="fl_version"):
+            fsc_scores.build_fsc_bytes(notes, fl_version=version)
+    parsed = fsc_scores._parse_fsc_bytes(fsc_scores.build_fsc_bytes(notes, fl_version="8.0.0"))
+    assert parsed["record_bytes"] == 24 and [n["midi"] for n in parsed["notes"]] == [60, 61, 62, 63, 64]
+
+
 def test_read_fsc_errors(tmp_path):
     assert not fsc_scores.read_fsc(tmp_path / "missing.fsc")["ok"]
     project = tmp_path / "project.fsc"
@@ -296,6 +319,17 @@ def test_automation_channel_block_parses():
     found = flp_automation.iter_automation_envelopes(_wrap_project(block))
     assert found == [{"channel": 7, "name": "Cutoff Sweep", "raw": payload[234]}]
     assert flp_automation.automation_length_ticks(points) == 768
+
+
+def test_iter_automation_envelopes_skips_non_project_files(caplog):
+    points = [{"bar": 0, "value": 0.0}, {"bar": 1, "value": 1.0}]
+    block = flp_automation.build_automation_channel_events(0, "Sweep", points)
+    preset = bytearray(_wrap_project(block))
+    struct.pack_into("<H", preset, 8, 48)  # FLhd format of a channel preset (.fst)
+    with caplog.at_level("WARNING", logger="fl_studio_mcp.flp_automation"):
+        assert flp_automation.iter_automation_envelopes(bytes(preset)) == []
+    assert "only .flp is verified" in caplog.text
+    assert len(flp_automation.iter_automation_envelopes(_wrap_project(block))) == 1
 
 
 def test_automation_channel_rejects_bad_index():

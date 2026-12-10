@@ -180,6 +180,20 @@ def test_effect_fst_is_skipped(tmp_path):
         pm.extract_channel_graft(path)
 
 
+def test_channel_fst_without_plugin_state_is_skipped(tmp_path):
+    body = _version("24.2.1.4526") + enc(28, 2) + enc(203, _s("Ramp")) + enc(234, bytes(24))
+    folder = tmp_path / "lib" / "Generators" / "Automation"
+    folder.mkdir(parents=True)
+    path = folder / "Ramp.fst"
+    path.write_bytes(_container(body, fmt=48))
+    harvest = pm.harvest_file(path)
+    assert harvest["channels"] == [] and "event 213" in harvest["skipped"]
+    with pytest.raises(ValueError, match="event 213"):
+        pm.extract_channel_graft(path)
+    stats = pm.index_patches([tmp_path / "lib"], db_path=tmp_path / "mine.sqlite3")
+    assert (stats["skipped"], stats["errors"], stats["indexed"]) == (1, 0, 0)
+
+
 def test_modern_mixer_fst(tmp_path):
     graft = pm.extract_mixer_chain_graft(_modern_mixer_fst(tmp_path))
     assert graft["source_kind"] == "fst_mixer"
@@ -384,6 +398,17 @@ def test_merge_ev225_replaces_collisions_and_drops_overflow():
     assert pm.merge_ev225_records(existing, b"", target_insert=2) == existing
 
 
+def test_decode_ev225_uses_the_project_version_for_legacy_ids():
+    raw = _ev225((_pid(0x2000, 64, 2, 0x1F01), 1), (_pid(0x2000, 100, 0, 0x1FC0), 2))
+    assert [(r["track"], r["slot"]) for r in pm.decode_ev225(raw)] == [(0, 2), (36, 0)]  # read as 0x3000
+    for version in ((12, 3, 0), (20, 9, 2), (24, 1, 99), (26, 1, 7)):
+        assert [(r["track"], r["slot"]) for r in pm.decode_ev225(raw, version=version)] == [(64, 2), (100, 0)]
+    fl3 = _ev225((_pid(0x3000, 0, 1, 0x1F01), 7000))
+    assert pm.decode_ev225(fl3, version=(3, 6, 5))[0]["track"] == 0  # FL 3 presets keep 0x3000
+    modern = _ev225((_pid(0x7000, 64, 2, 0x1F01), 1))
+    assert pm.decode_ev225(modern, version=(20, 9, 2))[0]["track"] == 64
+
+
 def test_merge_ev225_validates_arguments():
     with pytest.raises(ValueError, match="multiple of 12"):
         pm.merge_ev225_records(b"\x00" * 5, b"", target_insert=1)
@@ -525,6 +550,23 @@ def test_search_and_graft_on_a_database_without_the_patches_table(tmp_path, monk
     assert "index_patches" in res["hint"]
     with pytest.raises(ValueError, match="No patch index yet"):
         pm.get_patch_graft(1, db_path=db)
+
+
+@pytest.mark.parametrize("uri_fails", [False, True])
+def test_corrupt_index_raises_cleanly_and_releases_the_file(tmp_path, monkeypatch, uri_fails):
+    db = tmp_path / "mine.sqlite3"
+    db.write_bytes(b"this is not an SQLite database " * 64)
+    if uri_fails:
+        _refuse_read_only_uri(monkeypatch)
+    message = "patch index is corrupt; delete it and re-run index"
+    with pytest.raises(ValueError, match=message):
+        pm.search_patches("bass", db_path=db)
+    with pytest.raises(ValueError, match=message):
+        pm.get_patch_graft(1, db_path=db)
+    with pytest.raises(ValueError, match=message):
+        pm.index_patches([tmp_path / "nothing"], db_path=db)
+    db.unlink()  # no connection is left open (Windows refuses to delete an open file)
+    assert not db.exists()
 
 
 def test_search_uses_the_fallback_connection_read_only(library, monkeypatch):

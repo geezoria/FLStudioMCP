@@ -124,6 +124,7 @@ def encode_pattern_note(
     release: int = 64,
     mod_x: int = 128,
     mod_y: int = 128,
+    group: int = 0,
 ) -> bytes:
     """Encode one note into FL Studio's exact 24-byte `FL_PatternNotes` (event 224) record."""
     if position_ticks < 0 or position_ticks > 0xFFFFFFFF:
@@ -134,6 +135,8 @@ def encode_pattern_note(
         raise ValueError("channel must be between 0 and 65535")
     if not 0 <= midi <= 127:
         raise ValueError("midi note must be between 0 and 127")
+    if isinstance(group, bool) or not isinstance(group, int) or not 0 <= group <= 0xFFFF:
+        raise ValueError(f"note group must be an integer 0..65535, got {group!r}")
     flags = 0x4000
     if slide:
         flags |= 0x0008
@@ -151,7 +154,7 @@ def encode_pattern_note(
         int(channel),
         int(length_ticks),
         int(midi),
-        0,  # group
+        int(group),
         max(0, min(240, int(fine_pitch))),
         0,
         max(0, min(128, int(release))),
@@ -322,6 +325,11 @@ def _encode_pattern_events(
     if notes_in:
         encoded_pairs: list[tuple[int, bytes]] = []
         for n in notes_in:
+            if not isinstance(n, dict):
+                raise ValueError(f"Pattern {index} notes must be objects, got {n!r}")
+            midi = n.get("midi")
+            if not isinstance(midi, (int, float)) or isinstance(midi, bool) or not math.isfinite(midi):
+                raise ValueError(f"Pattern {index} note needs a numeric `midi` 0..127, got {midi!r}")
             if "position_ticks" in n:
                 pos = int(n["position_ticks"])
             else:
@@ -343,7 +351,7 @@ def _encode_pattern_events(
                     position_ticks=pos,
                     length_ticks=length,
                     channel=int(n.get("channel", 0)),
-                    midi=int(n["midi"]),
+                    midi=int(midi),
                     velocity=float(n.get("velocity", 0.78)),
                     pan=float(n.get("pan", 0.0)),
                     color=int(n.get("color", 0)),
@@ -417,6 +425,7 @@ _LEGACY_PLUGIN_KEYS = frozenset({201, 212, 213})  # plugin events of a slot, wit
 _EV_SLOT_COUNT = 53  # FL 26.1.99+: how many FX slots the mixer track's events describe
 _EV225_MODERN_SINCE = (24, 2)  # first FL whose `ev 225` plugin records use base 0x7000
 _EV225_BASE_LEGACY = 0x2000
+_SLOT_FRAMING_SINCE = (12,)  # first FL whose mixer slots carry `ev 98`
 
 
 def _resolve_mixer_chains(
@@ -506,14 +515,16 @@ def _merge_chain_ev225(
     the graft replaces, so they go; track-level records (volume, pan, EQ, sends) stay
     unless the preset overrides them. The records keep the base `existing` already uses;
     when it has no plugin-range records, the base follows the project's `target_version`.
+    A known FL 12+ `target_version` also settles legacy-range records: they use `0x2000`,
+    even when every record sits on tracks 64+ and would otherwise read as `0x3000`.
     """
     from . import patch_mine  # lazy
 
     merged = bytes(existing or b"")
     orig_base: int | None = None
     if merged and chains:
-        orig_base = patch_mine._ev225_base(patch_mine._ev225_records(merged))
-        rows = patch_mine.decode_ev225(merged)
+        orig_base = patch_mine._ev225_base(patch_mine._ev225_records(merged), version=target_version)
+        rows = patch_mine.decode_ev225(merged, version=target_version)
         kept = bytearray()
         for i, row in enumerate(rows):
             if row["scope"] == "slot" and row["track"] in chains:
@@ -541,9 +552,16 @@ def _apply_mixer_chains(
     A track's `ev 53` slot count (FL 26.1.99+) is rewritten to the number of slots the
     graft emits. Projects older than FL 12 keep plugins on a track without `ev 98` slot
     framing; those are refused, because the old plugins would stay behind the new slots.
+    A project that declares an FL version below 12, or has any mixer track with plugin
+    events but no `ev 98`, is refused as a whole, even when the target track is empty.
     """
     if not chains:
         return body
+    if target_version and tuple(target_version) < _SLOT_FRAMING_SINCE:
+        shown = ".".join(str(v) for v in target_version)
+        raise ValueError(
+            f"Mixer chain grafting requires FL Studio 12+ projects with ev 98 FX slot framing (this project is FL {shown})"
+        )
     from . import patch_mine  # lazy
 
     enc = flp_writer._encode_event
@@ -554,6 +572,14 @@ def _apply_mixer_chains(
         raise ValueError("Project has no mixer tracks to graft FX chains onto")
     ev225_pos = next((i for i in range(track_pos[-1], len(keys)) if keys[i] == 225), None)
     mixer_end = ev225_pos if ev225_pos is not None else len(keys)
+    for t, start in enumerate(track_pos):
+        end = track_pos[t + 1] if t + 1 < len(track_pos) else mixer_end
+        seg = keys[start + 1:end]
+        if 98 not in seg and any(k in _LEGACY_PLUGIN_KEYS for k in seg):
+            raise ValueError(
+                "Mixer chain grafting requires FL Studio 12+ projects with ev 98 FX slot framing"
+                f" (mixer track {t} holds plugins without it)"
+            )
 
     emitted_slots = patch_mine._MAX_SLOTS  # build_mixer_slot_events always writes every slot
     slot_count_event = enc(_EV_SLOT_COUNT, emitted_slots)
@@ -571,9 +597,7 @@ def _apply_mixer_chains(
         block = patch_mine.build_mixer_slot_events(graft["slots"], unicode=unicode, total_slots=emitted_slots)
         count_pos = [i for i in range(seg_start, seg_end) if keys[i] == _EV_SLOT_COUNT]
         last98 = next((i for i in range(seg_end - 1, seg_start - 1, -1) if keys[i] == 98), None)
-        if last98 is None:
-            if any(keys[i] in _LEGACY_PLUGIN_KEYS for i in range(seg_start, seg_end)):
-                raise ValueError("Mixer chain grafting requires FL Studio 12+ projects with ev 98 FX slot framing")
+        if last98 is None:  # no plugin events either: checked above
             for i in count_pos:
                 rewrite[i] = slot_count_event
             # No slot events yet: insert after 236, and after the slot count when there is one.

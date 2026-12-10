@@ -536,7 +536,7 @@ def register(tools: ToolRegistrar) -> None:
     def piano_roll_export_fsc(
         output_path: Annotated[
             str,
-            Field(description="Destination file path; must end in `.fsc`. Parent folders must exist."),
+            Field(description="Destination file path; must end in `.fsc`. Missing parent folders are created."),
         ],
         notes: Annotated[
             list[dict[str, Any]],
