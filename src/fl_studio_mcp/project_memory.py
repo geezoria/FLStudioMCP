@@ -115,7 +115,7 @@ def _opt_int(value: Any, name: str) -> int | None:
         raise ValueError(f"{name} must be an integer")
     try:
         out = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):  # OverflowError: int(float("inf"))
         raise ValueError(f"{name} must be an integer") from None
     if out < 0:
         raise ValueError(f"{name} must be >= 0")
@@ -132,6 +132,21 @@ def _opt_float(value: Any, name: str, lo: float, hi: float) -> float | None:
     if not math.isfinite(out) or not lo <= out <= hi:
         raise ValueError(f"{name} must be between {lo} and {hi}")
     return out
+
+
+def _json_safe(value: Any) -> Any:
+    """Copy of `value` with every non-finite float (NaN, Infinity) replaced by None.
+
+    `json.loads` accepts those literals, but strict writers (`allow_nan=False`, as the
+    Session Console uses) refuse them.
+    """
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    return value
 
 
 def _str_list(values: Any, name: str) -> list[str]:
@@ -168,7 +183,7 @@ def _role_entry(value: Any, *, existing: dict[str, Any] | None = None) -> dict[s
         entry["locked"] = bool(value.get("locked", False))
     for extra in ("confidence", "source"):
         if extra in value:
-            entry[extra] = value[extra]
+            entry[extra] = _json_safe(value[extra])
     return entry
 
 
@@ -183,7 +198,11 @@ def _key(key: Any) -> str:
 
 def normalize_memory(data: Any, *, flp_path: str | os.PathLike | None = None,
                      project_name: str | None = None) -> dict[str, Any]:
-    """Fill defaults and drop invalid entries so callers always see schema v1."""
+    """Fill defaults and drop invalid entries so callers always see schema v1.
+
+    Non-finite numbers (NaN, Infinity) become None or are dropped, so the result is
+    always valid strict JSON.
+    """
     if not isinstance(data, dict):
         return default_memory(project_name, flp_path)
     raw_name = data.get("project_name")
@@ -191,12 +210,12 @@ def normalize_memory(data: Any, *, flp_path: str | os.PathLike | None = None,
     raw_flp = data.get("flp_path")
     safe_flp = flp_path or (raw_flp if isinstance(raw_flp, str) and raw_flp.strip() else None)
     out = default_memory(safe_name, safe_flp)
-    out["updated_at"] = data.get("updated_at")
+    out["updated_at"] = _json_safe(data.get("updated_at"))
     ctx = data.get("musical_context") or {}
     if isinstance(ctx, dict):
         for k in _CONTEXT_KEYS:
             if k in ctx:
-                out["musical_context"][k] = ctx[k]
+                out["musical_context"][k] = _json_safe(ctx[k])
         if not isinstance(out["musical_context"]["sections"], list):
             out["musical_context"]["sections"] = []
     for field in ("channel_roles", "mixer_roles"):
@@ -209,13 +228,16 @@ def normalize_memory(data: Any, *, flp_path: str | os.PathLike | None = None,
                     log.warning("Dropping invalid %s entry %r: %s", field, k, exc)
     prefs = data.get("producer_preferences") or {}
     if isinstance(prefs, dict):
-        try:
-            _apply_prefs(out["producer_preferences"], {k: prefs[k] for k in _PREF_KEYS if k in prefs})
-        except ValueError as exc:
-            log.warning("Ignoring invalid producer preferences: %s", exc)
+        for k in _PREF_KEYS:  # one at a time: a bad value (e.g. Infinity) drops only itself
+            if k not in prefs:
+                continue
+            try:
+                _apply_prefs(out["producer_preferences"], {k: prefs[k]})
+            except ValueError as exc:
+                log.warning("Ignoring invalid producer preference %s: %s", k, exc)
     decisions = data.get("decisions") or []
     if isinstance(decisions, list):
-        out["decisions"] = [d for d in decisions if isinstance(d, dict)][-MAX_DECISIONS:]
+        out["decisions"] = [_json_safe(d) for d in decisions if isinstance(d, dict)][-MAX_DECISIONS:]
     return out
 
 
@@ -237,17 +259,25 @@ def load_memory(flp_path: str | os.PathLike | None = None, *, project_name: str 
     """Load a project's memory, or a fresh default when none exists yet.
 
     A corrupt file is moved aside to ``<name>.corrupt-<unix time>`` and a fresh
-    memory is returned, so one bad write never blocks the tools.
+    memory is returned, so one bad write never blocks the tools. A file that
+    merely can't be read right now (locked, permissions, a sync client) is left
+    where it is: this call returns a fresh memory and the file stays intact.
     """
     target = _resolve_path(None, flp_path, project_name, bridge_dir, path)
     if not target.is_file():
         return default_memory(project_name, flp_path)
     try:
-        data = json.loads(target.read_text(encoding="utf-8"))
+        raw = target.read_bytes()
+    except OSError as exc:
+        log.warning("Project memory %s can't be read right now (%s); using defaults and leaving the file alone",
+                    target, exc)
+        return default_memory(project_name, flp_path)
+    try:
+        data = json.loads(raw.decode("utf-8"))
         if not isinstance(data, dict):
             raise ValueError("top level is not an object")
         return normalize_memory(data, flp_path=flp_path, project_name=project_name)
-    except (OSError, ValueError, TypeError) as exc:
+    except (ValueError, TypeError, OverflowError) as exc:
         aside = target.with_name(f"{target.name}.corrupt-{int(time.time())}")
         log.warning("Project memory %s is unreadable (%s); moving it to %s", target, exc, aside)
         try:

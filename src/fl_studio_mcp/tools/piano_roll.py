@@ -532,7 +532,7 @@ def register(tools: ToolRegistrar) -> None:
             "dest_time_bars": dest_time_bars,
         }], channel=channel, pattern=pattern)
 
-    @tools.write("Export FL Score (.fsc)", destructive=False)
+    @tools.write("Export Piano Roll Score (.fsc)", destructive=True)
     def piano_roll_export_fsc(
         output_path: Annotated[
             str,

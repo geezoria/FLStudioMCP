@@ -400,8 +400,11 @@ def test_console_html_is_well_formed_and_self_contained():
         assert tag in checker.tags
     ids = [a.get("id") for _, a in checker.attrs if a.get("id")]
     assert len(ids) == len(set(ids))
-    for needed in ("refresh", "versions", "energy", "morph", "apply-morph", "checkpoint", "journal", "bridge"):
+    for needed in ("refresh", "versions", "diff-view", "energy", "morph", "apply-morph", "checkpoint",
+                   "journal", "bridge"):
         assert needed in ids
+    # The undo button says what it does (it undoes the last journaled action, not a mix checkpoint).
+    assert "Undo Last Action" in html and "Rollback Checkpoint" not in html
     # No external resources: the only URL is the SVG namespace string.
     assert re.findall(r"https?://[^\s\"']+", html) == ["http://www.w3.org/2000/svg"]
     for _, attrs in checker.attrs:
@@ -437,8 +440,14 @@ def test_console_escapes_hostile_state():
 def test_console_custom_tool_names_and_bad_state():
     html = session_console.build_console_html({"tools": {"refresh": "my_refresh", "bogus": 3}})
     tools = _state_json(html)["tools"]
-    assert tools["refresh"] == "my_refresh" and tools["rollback"] == "fl_version_rollback"
+    assert tools["refresh"] == "my_refresh" and tools["rollback"] == "project_version_rollback"
     assert "bogus" not in tools
+    # The defaults are real tool names, so a state without `tools` still calls tools that exist.
+    assert session_console.DEFAULT_TOOLS == {
+        "refresh": "fl_session_console", "diff": "project_version_diff",
+        "rollback": "project_version_rollback", "morph": "plugin_patch_morph",
+        "checkpoint_rollback": "fl_rollback",
+    }
     with pytest.raises(ValueError):
         session_console.build_console_html({"meters": {"lufs_integrated": math.nan}})
     with pytest.raises(ValueError):
@@ -470,109 +479,401 @@ def test_console_script_is_valid_javascript(tmp_path):
     assert proc.returncode == 0, proc.stderr
 
 
+_CONSOLE_HARNESS = r"""
+const fs = require("fs");
+const html = fs.readFileSync(process.argv[2], "utf8");
+const stateMatch = html.match(/<script type="application\/json" id="flmcp-initial-state">([\s\S]*?)<\/script>/);
+const script = html.slice(html.lastIndexOf("<script>") + 8, html.lastIndexOf("</script>"));
+const posted = [];
+const elements = {};
+const msgListeners = [];
+function makeEl(tag) {
+  return {
+    tag, id: "", className: "", textContent: "", title: "", value: "35", disabled: false, hidden: false,
+    dataset: {}, style: {}, children: [], listeners: {},
+    classList: { add() {}, remove() {} },
+    setAttribute() {},
+    appendChild(c) { this.children.push(c); return c; },
+    replaceChildren() { this.children = []; },
+    addEventListener(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); },
+  };
+}
+global.document = {
+  body: makeEl("body"),
+  documentElement: { scrollHeight: 400 },
+  getElementById(id) {
+    if (id === "flmcp-initial-state") return { textContent: stateMatch[1] };
+    return elements[id] || (elements[id] = makeEl("div"));
+  },
+  createElement(tag) { return makeEl(tag); },
+  createElementNS(_ns, tag) { return makeEl(tag); },
+};
+// The host answers each tool the way the real server does.
+function replyFor(params) {
+  let key = params.name, args = params.arguments || {};
+  if (args.action && args.args) { key = args.action; args = args.args; }
+  if (/version_diff$/.test(key)) {
+    return {
+      version_a: args.version_a, version_b: args.version_b, identical: false,
+      metadata: { tempo: { before: 120, after: 128 }, title: { before: "", after: "<b>Drop</b>" } },
+      channels: { added: [{ index: 3, name: "Lead" }], removed: [], changed: [{ index: 0, fields: {} }] },
+      patterns: { added: [], removed: [{ index: 2, name: "Old" }], changed: [] },
+      mixer_tracks: { added: [], removed: [], changed: [] },
+      arrangements: [{ index: 0, clips_added_count: 2, clips_removed_count: 1, markers_before: 1, markers_after: 3 }],
+      versions: [], project: { name: "CLOBBERED" },
+    };
+  }
+  if (/version_rollback$/.test(key)) return { ok: true, version_id: args.version_id, reload_note: "Reopen Track.flp in FL Studio" };
+  return {};
+}
+const parentObj = {
+  postMessage(msg) {
+    posted.push(msg);
+    if (msg.id != null) {
+      const sc = msg.method === "tools/call" ? replyFor(msg.params) : {};
+      const reply = { jsonrpc: "2.0", id: msg.id, result: { structuredContent: sc } };
+      Promise.resolve().then(() => msgListeners.forEach(fn => fn({ source: parentObj, data: reply })));
+    }
+  },
+};
+global.window = {
+  parent: parentObj,
+  addEventListener(ev, fn) { if (ev === "message") msgListeners.push(fn); },
+};
+eval(script);
+function texts(el, out) {
+  out = out || [];
+  if (!el.children.length && el.textContent !== "") out.push(el.textContent);
+  el.children.forEach(c => texts(c, out));
+  return out;
+}
+function push(structuredContent) {
+  const data = { jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent } };
+  msgListeners.forEach(fn => fn({ source: parentObj, data }));
+}
+const toolCalls = () => posted.filter(m => m.method === "tools/call").map(m => m.params);
+const versionButtons = () => elements["versions"].children[0].children.filter(c => c.tag === "button");
+const versionBadges = () => elements["versions"].children[0].children
+  .filter(c => c.tag === "span").map(c => [c.textContent, c.title]);
+(async () => {
+  await new Promise(r => setImmediate(r));
+  posted.length = 0;
+  const out = {};
+  const tick = () => new Promise(r => setImmediate(() => setImmediate(r)));
+  out.badges = versionBadges();
+  out.diffHiddenBefore = elements["diff-view"].hidden;
+  out.morphEnabled = !elements["apply-morph"].disabled;
+  elements["refresh"].listeners.click[0]();
+  await tick();
+  versionButtons()[0].listeners.click[0](); // Diff
+  await tick();
+  out.diffHidden = elements["diff-view"].hidden;
+  out.diff = texts(elements["diff-view"]);
+  out.diffToast = elements["toast"].textContent;
+  out.versionsAfterDiff = elements["versions"].children.length;
+  out.nameAfterDiff = elements["project-name"].textContent;
+  const rb = versionButtons()[1];
+  rb.listeners.click[0](); // arm Rollback
+  rb.listeners.click[0](); // confirm Rollback
+  await tick();
+  out.rollbackToast = elements["toast"].textContent;
+  elements["apply-morph"].listeners.click[0]();
+  await tick();
+  elements["checkpoint"].listeners.click[0](); // arm Undo Last Action
+  out.undoArmed = elements["checkpoint"].textContent;
+  elements["checkpoint"].listeners.click[0](); // confirm
+  out.undoLabel = elements["checkpoint"].textContent;
+  await tick();
+  out.calls = toolCalls();
+
+  // A result pushed by another tool must not replace console state.
+  push({ ok: true, project: { name: "HACK" }, versions: [], morph: {}, journal: [],
+         journal_entry: { tool: "evil" }, tools: { refresh: "evil_tool" } });
+  out.afterForeign = {
+    name: elements["project-name"].textContent,
+    versions: elements["versions"].children.length,
+    morphEnabled: !elements["apply-morph"].disabled,
+    journal: texts(elements["journal"]),
+  };
+  elements["refresh"].listeners.click[0]();
+  await tick();
+  out.refreshAfterForeign = toolCalls().slice(-1)[0].name;
+
+  // The console's own state (marked with its resource URI) is merged.
+  push({ resource_uri: "ui://flmcp/session-console", project: { name: "Renamed", path: "/tmp/Track.flp" }, morph: {} });
+  out.afterConsole = {
+    name: elements["project-name"].textContent,
+    morphEnabled: !elements["apply-morph"].disabled,
+    morphTitle: elements["apply-morph"].title,
+    diffStillShown: !elements["diff-view"].hidden,
+  };
+  const before = toolCalls().length;
+  elements["apply-morph"].listeners.click[0](); // no snapshot pair: nothing is sent
+  await tick();
+  out.morphCallsWithoutPair = toolCalls().length - before;
+  console.log(JSON.stringify(out));
+  process.exit(0);
+})();
+"""
+
+
 @pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
 def test_console_js_resolves_compact_and_flat_tool_payloads(tmp_path):
     from fl_studio_mcp.tools.meta import console_tool_actions, console_tool_names
 
-    harness = r"""
-    const fs = require("fs");
-    const html = fs.readFileSync(process.argv[2], "utf8");
-    const stateMatch = html.match(/<script type="application\/json" id="flmcp-initial-state">([\s\S]*?)<\/script>/);
-    const script = html.slice(html.lastIndexOf("<script>") + 8, html.lastIndexOf("</script>"));
-    const posted = [];
-    const elements = {};
-    const msgListeners = [];
-    function makeEl(tag) {
-      return {
-        tag, id: "", className: "", textContent: "", title: "", value: "35", disabled: false,
-        dataset: {}, style: {}, children: [], listeners: {},
-        classList: { add() {}, remove() {} },
-        setAttribute() {},
-        appendChild(c) { this.children.push(c); return c; },
-        replaceChildren() { this.children = []; },
-        addEventListener(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); },
-      };
-    }
-    global.document = {
-      body: makeEl("body"),
-      documentElement: { scrollHeight: 400 },
-      getElementById(id) {
-        if (id === "flmcp-initial-state") return { textContent: stateMatch[1] };
-        return elements[id] || (elements[id] = makeEl("div"));
-      },
-      createElement(tag) { return makeEl(tag); },
-      createElementNS(_ns, tag) { return makeEl(tag); },
-    };
-    const parentObj = {
-      postMessage(msg) {
-        posted.push(msg);
-        if (msg.id != null) {
-          const reply = { jsonrpc: "2.0", id: msg.id, result: { structuredContent: {} } };
-          Promise.resolve().then(() => msgListeners.forEach(fn => fn({ source: parentObj, data: reply })));
-        }
-      },
-    };
-    global.window = {
-      parent: parentObj,
-      addEventListener(ev, fn) { if (ev === "message") msgListeners.push(fn); },
-    };
-    eval(script);
-    (async () => {
-      await new Promise(r => setImmediate(r));
-      posted.length = 0;
-      const tick = () => new Promise(r => setImmediate(() => setImmediate(r)));
-      elements["refresh"].listeners.click[0]();
-      await tick();
-      // Version 2 row has Diff + Rollback (two-step armed) buttons
-      const vRow = elements["versions"].children[0];
-      const buttons = vRow.children.filter(c => c.tag === "button");
-      buttons[0].listeners.click[0](); // Diff
-      await tick();
-      buttons[1].listeners.click[0](); // arm Rollback
-      buttons[1].listeners.click[0](); // confirm Rollback
-      await tick();
-      elements["apply-morph"].listeners.click[0]();
-      await tick();
-      elements["checkpoint"].listeners.click[0](); // arm Checkpoint Rollback
-      elements["checkpoint"].listeners.click[0](); // confirm
-      await tick();
-      console.log(JSON.stringify(posted.filter(m => m.method === "tools/call").map(m => m.params)));
-      process.exit(0);
-    })();
-    """
     harness_file = tmp_path / "harness.js"
-    harness_file.write_text(harness, encoding="utf-8")
+    harness_file.write_text(_CONSOLE_HARNESS, encoding="utf-8")
 
     for compact in (True, False):
         html = session_console.build_console_html({
             "project": {"name": "Track", "path": "/tmp/Track.flp"},
-            "versions": [{"id": "v0002", "parent": "v0001", "label": "Drop", "current": False}],
-            "morph": {"from": "snap_a", "to": "snap_b", "amount": 0.35},
+            "versions": [{"id": "v0002", "parent": "v0001", "label": "Drop", "current": False,
+                          "ops": 3, "ops_summary": "set tempo, add channels ×2"}],
+            "morph": {"from": "snap_a", "to": "snap_b", "amount": 0.35,
+                      "plugin": "Sytrus", "index": 4, "slot": -1, "location": "channel"},
             "tools": console_tool_names(compact),
             "tool_actions": console_tool_actions(compact),
         })
         page = tmp_path / f"page_{compact}.html"
         page.write_text(html, encoding="utf-8")
-        proc = subprocess.run(["node", str(harness_file), str(page)], capture_output=True, text=True, timeout=15)
+        proc = subprocess.run(["node", str(harness_file), str(page)], capture_output=True, text=True,
+                              timeout=15, encoding="utf-8")
         assert proc.returncode == 0, proc.stderr
-        calls = json.loads(proc.stdout)
-        assert len(calls) == 5, calls
+        out = json.loads(proc.stdout)
+
+        # Buttons: the morph goes to the plugin the snapshots came from, and a rollback or
+        # undo is followed by one quiet refresh so HEAD and the journal are current.
+        morph_args = {"action": "morph", "snapshot_a": "snap_a", "snapshot_b": "snap_b", "t": 0.35,
+                      "dry_run": False, "index": 4, "slot": -1, "location": "channel"}
+        path = {"project_path": "/tmp/Track.flp"}
         if compact:
-            assert calls == [
-                {"name": "fl_project", "arguments": {"action": "session_console", "args": {"project_path": "/tmp/Track.flp"}}},
-                {"name": "fl_project", "arguments": {"action": "version_diff", "args": {"project_path": "/tmp/Track.flp", "version_a": "v0001", "version_b": "v0002"}}},
-                {"name": "fl_project", "arguments": {"action": "version_rollback", "args": {"project_path": "/tmp/Track.flp", "version_id": "v0002"}}},
-                {"name": "fl_plugins", "arguments": {"action": "patch_morph", "args": {"action": "morph", "snapshot_a": "snap_a", "snapshot_b": "snap_b", "t": 0.35, "dry_run": False}}},
+            refresh = {"name": "fl_project", "arguments": {"action": "session_console", "args": path}}
+            assert out["calls"] == [
+                refresh,
+                {"name": "fl_project", "arguments": {"action": "version_diff", "args": {**path, "version_a": "v0001", "version_b": "v0002"}}},
+                {"name": "fl_project", "arguments": {"action": "version_rollback", "args": {**path, "version_id": "v0002"}}},
+                refresh,
+                {"name": "fl_plugins", "arguments": {"action": "patch_morph", "args": morph_args}},
                 {"name": "fl_project", "arguments": {"action": "rollback", "args": {"steps": 1, "dry_run": False}}},
+                refresh,
             ]
         else:
-            assert calls == [
-                {"name": "fl_session_console", "arguments": {"project_path": "/tmp/Track.flp"}},
-                {"name": "project_version_diff", "arguments": {"project_path": "/tmp/Track.flp", "version_a": "v0001", "version_b": "v0002"}},
-                {"name": "project_version_rollback", "arguments": {"project_path": "/tmp/Track.flp", "version_id": "v0002"}},
-                {"name": "plugin_patch_morph", "arguments": {"action": "morph", "snapshot_a": "snap_a", "snapshot_b": "snap_b", "t": 0.35, "dry_run": False}},
+            refresh = {"name": "fl_session_console", "arguments": path}
+            assert out["calls"] == [
+                refresh,
+                {"name": "project_version_diff", "arguments": {**path, "version_a": "v0001", "version_b": "v0002"}},
+                {"name": "project_version_rollback", "arguments": {**path, "version_id": "v0002"}},
+                refresh,
+                {"name": "plugin_patch_morph", "arguments": morph_args},
                 {"name": "fl_rollback", "arguments": {"steps": 1, "dry_run": False}},
+                refresh,
             ]
+
+        assert out["badges"] == [["3 ops", "set tempo, add channels ×2"]]
+        assert out["undoArmed"] == "Confirm?" and out["undoLabel"] == "Undo Last Action"
+        assert out["morphEnabled"] is True
+
+        # Diff: rendered as text into #diff-view, without touching the version list or project.
+        assert out["diffHiddenBefore"] is True and out["diffHidden"] is False
+        assert out["diff"] == [
+            "v0001 → v0002",
+            "Tempo", "120 → 128 (+8 BPM)",
+            "title", "(none) → <b>Drop</b>",
+            "Channels", "+1 added (Lead); ~1 changed (#0)",
+            "Patterns", "−1 removed (Old)",
+            "Clips", "+2 added; −1 removed",
+            "Markers", "1 → 3",
+        ]
+        assert out["diffToast"] == "Diff v0001 → v0002 shown below the timeline"
+        assert out["versionsAfterDiff"] == 1 and out["nameAfterDiff"] == "Track"
+        assert out["rollbackToast"] == "Reopen Track.flp in FL Studio"
+
+        # Non-console payloads are rejected; console payloads are merged.
+        assert out["afterForeign"] == {"name": "Track", "versions": 1, "morphEnabled": True,
+                                       "journal": ["No actions recorded."]}
+        assert out["refreshAfterForeign"] == refresh["name"]
+        assert out["afterConsole"]["name"] == "Renamed" and out["afterConsole"]["diffStillShown"] is True
+        assert out["afterConsole"]["morphEnabled"] is False
+        assert "two patch snapshots" in out["afterConsole"]["morphTitle"]
+        assert out["morphCallsWithoutPair"] == 0
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_console_js_diff_identical_and_rollback_fallback_toast(tmp_path):
+    """An identical diff says so, and a rollback reply without `reload_note` still tells the user to reopen."""
+    harness = _CONSOLE_HARNESS.replace(
+        'if (/version_diff$/.test(key)) {',
+        'if (/version_diff$/.test(key)) return { version_a: args.version_a, version_b: args.version_b, identical: true };\n'
+        '  if (false) {',
+    ).replace('reload_note: "Reopen Track.flp in FL Studio"', 'reload_note: ""')
+    assert harness != _CONSOLE_HARNESS
+    harness_file = tmp_path / "harness.js"
+    harness_file.write_text(harness, encoding="utf-8")
+    page = tmp_path / "page.html"
+    page.write_text(session_console.build_console_html({
+        "project": {"name": "Track", "path": "/tmp/Track.flp"},
+        "versions": [{"id": "v0002", "parent": "v0001", "label": "Drop", "current": False}],
+    }), encoding="utf-8")
+    proc = subprocess.run(["node", str(harness_file), str(page)], capture_output=True, text=True,
+                          timeout=15, encoding="utf-8")
+    assert proc.returncode == 0, proc.stderr
+    out = json.loads(proc.stdout)
+    assert out["diff"] == ["v0001 → v0002", "Identical"]
+    assert out["diffToast"] == "Versions v0001 and v0002 are identical"
+    assert out["rollbackToast"] == "Restored — reopen the project in FL Studio (File > Recent files)"
+    assert out["badges"] == []
+    # No snapshot pair in the state: Apply Morph is disabled and sends nothing.
+    assert out["morphEnabled"] is False
+    assert [c["name"] for c in out["calls"]] == [
+        "fl_session_console", "project_version_diff", "project_version_rollback", "fl_session_console",
+        "fl_rollback", "fl_session_console",
+    ]
+
+
+def test_console_telemetry_cache_feeds_energy_and_meters():
+    session_console.clear_telemetry()
+    try:
+        assert session_console.latest_telemetry() == {}
+        assert session_console.record_meters({"flags": ["silent"]}) is None
+        assert session_console.record_meters({"integrated_lufs": math.inf, "true_peak_dbtp": None}) is None
+        assert session_console.record_sections({"sections": []}) is None
+        assert session_console.latest_telemetry() == {}
+
+        meters = session_console.record_meters({
+            "integrated_lufs": -9.4, "true_peak_dbtp": -0.8, "correlation": 0.62, "target_lufs": -9.0,
+            "sample_peak_dbfs": math.nan})
+        assert meters == {"lufs_integrated": -9.4, "true_peak_db": -0.8, "correlation": 0.62}
+        assert session_console.latest_telemetry() == {"meters": meters}
+
+        result = {
+            "sections": [
+                {"label": "intro", "start_sec": 0.0, "end_sec": 8.0, "integrated_lufs": -14.0,
+                 "true_peak_dbtp": -3.0, "stereo_width": 0.0},
+                {"label": "drop", "start_sec": 8.0, "end_sec": 16.0, "integrated_lufs": -8.0,
+                 "true_peak_dbtp": -0.5, "stereo_width": 1.0},
+                {"label": "silence", "start_sec": 16.0, "end_sec": 24.0, "integrated_lufs": None},
+                {"label": "bad", "start_sec": 5.0, "end_sec": 5.0, "integrated_lufs": -10.0},
+            ],
+            "reference": {"sections": [{"start_sec": 0.0, "end_sec": 8.0, "integrated_lufs": -12.0}]},
+        }
+        energy = session_console.record_sections(result, bpm=120.0)
+        # 120 BPM in 4/4: one bar lasts 2 s.
+        assert energy["axis_unit"] == "bar"
+        assert energy["sections"] == [
+            {"name": "intro", "start_bar": 0.0, "end_bar": 4.0},
+            {"name": "drop", "start_bar": 4.0, "end_bar": 8.0},
+            {"name": "silence", "start_bar": 8.0, "end_bar": 12.0},
+        ]
+        assert energy["current"] == [{"bar": 0.0, "lufs": -14.0}, {"bar": 4.0, "lufs": -14.0},
+                                     {"bar": 4.0, "lufs": -8.0}, {"bar": 8.0, "lufs": -8.0}]
+        assert energy["reference"] == [{"bar": 0.0, "lufs": -12.0}, {"bar": 4.0, "lufs": -12.0}]
+
+        latest = session_console.latest_telemetry()
+        assert latest["energy"]["target_lufs"] == -9.0 and latest["energy"]["sections"] == energy["sections"]
+        # Gauges derived from the sections: power-mean loudness, loudest true peak, width as correlation.
+        expected_lufs = 10 * math.log10((10 ** -1.4 + 10 ** -0.8) / 2)
+        assert latest["meters"]["lufs_integrated"] == pytest.approx(expected_lufs, abs=0.01)
+        assert latest["meters"]["true_peak_db"] == -0.5
+        assert latest["meters"]["correlation"] == pytest.approx(0.5)
+        # The copy is detached, and the whole thing is strict JSON the console accepts.
+        latest["energy"]["sections"].clear()
+        assert session_console.latest_telemetry()["energy"]["sections"]
+        html = session_console.build_console_html(session_console.latest_telemetry())
+        assert _state_json(html)["energy"]["axis_unit"] == "bar"
+
+        # Without a tempo the axis stays in seconds.
+        assert session_console.record_sections(result)["axis_unit"] == "sec"
+        session_console.clear_telemetry()
+        assert session_console.latest_telemetry() == {}
+    finally:
+        session_console.clear_telemetry()
+
+
+def test_console_versions_carry_ops_and_morph_finds_same_plugin_pair(monkeypatch):
+    from fl_studio_mcp import sound_design
+    from fl_studio_mcp.tools import meta as meta_tools
+
+    rows = meta_tools._console_versions({
+        "ok": True, "current_version_id": "v0002",
+        "versions": [
+            {"id": "v0001", "label": "base", "created": "t1", "parent": None, "ops": []},
+            {"id": "v0002", "label": "drop", "created": "t2", "parent": "v0001",
+             "ops": ["set_tempo", "add_channels", "add_channels"]},
+        ],
+    })
+    by_id = {r["id"]: r for r in rows}
+    assert by_id["v0002"]["ops"] == 3 and by_id["v0002"]["current"] is True
+    assert "×2" in by_id["v0002"]["ops_summary"] and "tempo" in by_id["v0002"]["ops_summary"]
+    assert by_id["v0001"]["ops"] == 0 and by_id["v0001"]["ops_summary"] == ""
+    assert all("diff" not in r for r in rows)  # no invented added/removed counts
+    assert meta_tools._console_versions(None) == [] and meta_tools._console_versions({"ok": False}) == []
+
+    snapshots = [
+        {"name": "serum_new", "plugin": "Serum", "param_count": 9, "saved_at": 400.0},
+        {"name": "sytrus_b", "plugin": "Sytrus", "param_count": 9, "saved_at": 300.0},
+        {"name": "nameless", "plugin": "", "param_count": 1, "saved_at": 250.0},
+        {"name": "sytrus_a", "plugin": "Sytrus", "param_count": 9, "saved_at": 200.0},
+        {"name": "serum_old", "plugin": "Serum", "param_count": 9, "saved_at": 100.0},
+    ]
+    loaded = []
+
+    def load(name):
+        loaded.append(name)
+        return {"name": name, "plugin": "Sytrus", "location": "mixer", "index": 7, "slot": 2}
+
+    monkeypatch.setattr(sound_design, "list_patch_snapshots", lambda *a, **k: {"ok": True, "snapshots": snapshots})
+    monkeypatch.setattr(sound_design, "load_patch_snapshot", load)
+    # Serum's newest snapshot is the most recent of all, so its pair wins: older -> newer.
+    assert meta_tools._console_morph() == {
+        "from": "serum_old", "to": "serum_new", "amount": 0.0, "plugin": "Serum",
+        "index": 7, "slot": 2, "location": "mixer"}
+    assert loaded == ["serum_new"]
+
+    # A snapshot file that vanished still gives a pair, just without coordinates.
+    def gone(name):
+        raise ValueError("no such snapshot")
+
+    monkeypatch.setattr(sound_design, "load_patch_snapshot", gone)
+    assert meta_tools._console_morph() == {"from": "serum_old", "to": "serum_new", "amount": 0.0, "plugin": "Serum"}
+
+    # No two snapshots of one plugin: no morph pair.
+    monkeypatch.setattr(sound_design, "list_patch_snapshots", lambda *a, **k: {"ok": True, "snapshots": snapshots[:2]})
+    assert meta_tools._console_morph() is None
+
+
+def test_version_tools_resolve_the_live_project_path(monkeypatch, tmp_path):
+    from fl_studio_mcp import fl_windows, flp_builder, flp_transaction
+    from fl_studio_mcp.tools import project as project_tools
+    from test_fl_windows import Registrar
+
+    flp = tmp_path / "Live.flp"
+    flp_builder.build_flp(flp, tempo=120.0, title="Live",
+                          channels=[{"name": "Kick", "kind": "sampler", "mixer_track": 1}], dry_run=False)
+    assert project_tools._resolve_project_path(str(flp)) == (str(flp), None)
+
+    reg = Registrar()
+    project_tools.register(reg)
+    seen = []
+
+    def resolve(*, window_title):
+        seen.append(window_title)
+        return {"ok": True, "path": str(flp)}
+
+    monkeypatch.setattr(fl_windows, "fl_main_window_title", lambda: "Live.flp - FL Studio 2026", raising=False)
+    monkeypatch.setattr(flp_transaction, "resolve_live_project_path", resolve)
+    assert project_tools._resolve_project_path(None) == (str(flp), None)
+    explicit = reg.tools["project_versions"](project_path=str(flp))
+    live = reg.tools["project_versions"]()
+    assert live["ok"] is True and live == explicit
+    assert seen == ["Live.flp - FL Studio 2026"] * 2
+
+    # An unsaved project answers the same structured error from every version tool.
+    unsaved = {"ok": False, "error": "unsaved_project", "hint": "Save the project (Ctrl+S) first."}
+    monkeypatch.setattr(flp_transaction, "resolve_live_project_path", lambda *, window_title: dict(unsaved))
+    assert reg.tools["project_versions"]() == unsaved
+    assert reg.tools["project_version_diff"](version_a="v0001", version_b="head") == unsaved
+    assert reg.tools["project_version_rollback"](version_id="v0001") == unsaved
+    assert reg.tools["project_tx_begin"]() == unsaved
 
 
 def test_new_modules_import_no_heavy_deps():

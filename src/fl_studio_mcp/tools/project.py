@@ -51,6 +51,29 @@ def _changed_flag_check() -> Any:
     return check
 
 
+def _resolve_project_path(project_path: str | None) -> tuple[str | None, dict[str, Any] | None]:
+    """`(path, None)` for an explicit path or the project open in FL, else `(None, error)`.
+
+    The error is `flp_transaction.resolve_live_project_path`'s structured answer
+    (`error='unsaved_project'` plus a hint), ready to return from a tool.
+    """
+    if project_path is not None:
+        return project_path, None
+    from .. import fl_windows
+
+    title_fn = getattr(fl_windows, "fl_main_window_title", None)
+    try:
+        title = title_fn() if callable(title_fn) else None
+    except Exception:  # noqa: BLE001 - title lookup is best effort
+        title = None
+    resolved = flp_transaction.resolve_live_project_path(window_title=str(title or ""))
+    if not resolved.get("ok"):
+        if title_fn is None:
+            resolved["hint"] = "Pass `project_path` explicitly (path to the saved .flp)."
+        return None, resolved
+    return resolved["path"], None
+
+
 def _reopen_fn(reopen: bool) -> Any:
     if not reopen:
         return None
@@ -619,21 +642,10 @@ def register(tools: ToolRegistrar) -> None:
         with `project_tx_commit`, which archives every version under a hidden `.flmcp` folder so
         `project_version_rollback` can restore it. Does not modify the file yet.
         """
-        if project_path is None:
-            from .. import fl_windows
-
-            title_fn = getattr(fl_windows, "fl_main_window_title", None)
-            try:
-                title = title_fn() if callable(title_fn) else None
-            except Exception:  # noqa: BLE001 - title lookup is best effort
-                title = None
-            resolved = flp_transaction.resolve_live_project_path(window_title=str(title or ""))
-            if not resolved.get("ok"):
-                if title_fn is None:
-                    resolved["hint"] = "Pass `project_path` explicitly (path to the saved .flp)."
-                return resolved
-            project_path = resolved["path"]
-        return _TX_MANAGER.begin(project_path, label=label, beats_per_bar=beats_per_bar)
+        path, error = _resolve_project_path(project_path)
+        if error:
+            return error
+        return _TX_MANAGER.begin(path, label=label, beats_per_bar=beats_per_bar)
 
     @tools.write("Queue FLP Transaction Op", destructive=False)
     def project_tx_queue(
@@ -730,22 +742,26 @@ def register(tools: ToolRegistrar) -> None:
     @tools.read("List Project Versions")
     def project_versions(
         project_path: Annotated[
-            str,
-            Field(description="Path to the saved `.flp` whose archived version history (hidden `.flmcp` folder next to it) to list."),
-        ],
+            Optional[str],
+            Field(description="Path to the saved `.flp` whose archived version history (hidden `.flmcp` folder next to it) to list. None resolves the project open in FL from its window title and recent-files list; an unsaved or ambiguous project returns `error='unsaved_project'`."),
+        ] = None,
     ) -> dict[str, Any]:
         """List archived versions of a `.flp` created by FLP transactions and rollbacks (ids like 'v0002', labels, kinds, timestamps, archive paths) plus the current head.
 
         Read-only. Use the ids with `project_version_diff` and `project_version_rollback`.
         """
-        return _TX_MANAGER.list_versions(project_path)
+        path, error = _resolve_project_path(project_path)
+        if error:
+            return error
+        return _TX_MANAGER.list_versions(path)
 
     @tools.read("Diff Project Versions")
     def project_version_diff(
         project_path: Annotated[
-            str,
-            Field(description="Path to the saved `.flp` whose version history to compare."),
-        ],
+            Optional[str],
+            Field(description="Path to the saved `.flp` whose version history to compare. None resolves the project open in FL from its window title and recent-files list; an unsaved or ambiguous project returns `error='unsaved_project'`."),
+        ] = None,
+        *,
         version_a: Annotated[
             str,
             Field(description="Baseline version: an id like 'v0002' or '2', 'head' (latest archived) or 'current' (the file on disk)."),
@@ -759,14 +775,18 @@ def register(tools: ToolRegistrar) -> None:
 
         Read-only; archived files are integrity-checked before diffing.
         """
-        return _TX_MANAGER.diff_versions(project_path, version_a, version_b)
+        path, error = _resolve_project_path(project_path)
+        if error:
+            return error
+        return _TX_MANAGER.diff_versions(path, version_a, version_b)
 
     @tools.write("Rollback Project Version", destructive=True)
     def project_version_rollback(
         project_path: Annotated[
-            str,
-            Field(description="Path to the saved `.flp` to restore."),
-        ],
+            Optional[str],
+            Field(description="Path to the saved `.flp` to restore. None resolves the project open in FL from its window title and recent-files list; an unsaved or ambiguous project returns `error='unsaved_project'`."),
+        ] = None,
+        *,
         version_id: Annotated[
             str,
             Field(description="Version to restore: an id like 'v0002' or '2' from `project_versions`."),
@@ -781,8 +801,11 @@ def register(tools: ToolRegistrar) -> None:
         Refuses with `error='concurrent_edit'` when a reachable FL Studio reports unsaved changes.
         Reopen the project in FL afterwards (or pass `reopen=True`).
         """
+        path, error = _resolve_project_path(project_path)
+        if error:
+            return error
         return _TX_MANAGER.rollback(
-            project_path,
+            path,
             version_id,
             check_changed_fn=_changed_flag_check(),
             reopen_fn=_reopen_fn(reopen),

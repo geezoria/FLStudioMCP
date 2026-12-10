@@ -14,7 +14,7 @@ from typing import Annotated, Any, Literal, Optional
 
 from pydantic import Field
 
-from .. import fx_chains, fx_intents, mix_converge, mix_doctor, mix_macros, mix_session
+from .. import fx_chains, fx_intents, mix_converge, mix_doctor, mix_macros, mix_session, session_console
 from ..bridge_client import get_client
 from ._meta import ToolRegistrar
 
@@ -545,6 +545,149 @@ def _verify_layout(edits, channels, layout):
             actual, expected = tracks.get(p["track"], {}).get(field), p[field]
         results.append({**edit, "actual": actual, "verified": actual == expected})
     return results
+
+
+AUDIO_EXTRA_HINT = 'pip install "flmcp-studio[audio]"'
+
+
+def _audio_deps_error() -> dict[str, Any] | None:
+    """A structured error when the `[audio]` extra (numpy, scipy, soundfile) is missing, else None."""
+    import importlib.util
+
+    missing = [pkg for pkg in ("numpy", "scipy", "soundfile") if importlib.util.find_spec(pkg) is None]
+    if not missing:
+        return None
+    return {"ok": False, "error": f"missing optional audio dependencies ({', '.join(missing)})",
+            "hint": AUDIO_EXTRA_HINT}
+
+
+# Fruity Parametric EQ 2 band-type switch positions for the shapes the fitter plans with.
+_EQ2_SHAPES = {"low_shelf": (5 / 7, "Low shelf"), "peaking": (6 / 7, "Peaking"), "high_shelf": (1.0, "High shelf")}
+EQ2_WIDTH_NOTE = (
+    "Band widths were left as they are: Fruity Parametric EQ 2 has no verified mapping from the "
+    "planned `bw_q` to its width knob. The next bounce measures the real curve either way."
+)
+
+
+def _apply_eq2_limiter_plan(client, plan: dict[str, Any], track: int, auto_load: bool, load_effect) -> dict[str, Any]:
+    """Write one `plan_eq2_limiter_iteration` result to the EQ 2 and limiter on `track`.
+
+    Uses the last Fruity Limiter on the track and the last Fruity Parametric EQ 2 before
+    it. Returns the keys `mixer_fit_eq2_master(apply=True)` adds to the plan.
+    """
+    from .. import ears_pro
+
+    slots = client.call("mixer.fxSlots", track=track).get("slots") or []
+
+    def named(plugin: str) -> list[int]:
+        return [int(s["slot"]) for s in slots
+                if s.get("valid") and str(s.get("name") or "").casefold() == plugin.casefold()]
+
+    limiter_slots = named(ears_pro.LIMITER_PLUGIN)
+    limiter_slot = limiter_slots[-1] if limiter_slots else None
+    eq_slots = named(ears_pro.EQ2_PLUGIN)
+    eq_before = [slot for slot in eq_slots if limiter_slot is None or slot < limiter_slot]
+    eq_slot = (eq_before or eq_slots)[-1] if eq_slots else None
+    missing = [plugin for plugin, slot in ((ears_pro.EQ2_PLUGIN, eq_slot), (ears_pro.LIMITER_PLUGIN, limiter_slot))
+               if slot is None]
+    if missing and not auto_load:
+        return {"ok": False, "applied": False, "applied_edits": [],
+                "error": f"{' and '.join(missing)} not found on mixer track {track}",
+                "hint": "Pass auto_load_plugins=True, or load them with mixer_load_effect (the EQ before the limiter)."}
+
+    checkpoint = mix_session.automatic_name("pre-eq2-master")
+    mix_session.save(checkpoint, include_plugin_params=True, track_indices=[track])
+    client.call("project.saveUndo", name="fLMCP EQ2 master fit")
+    out: dict[str, Any] = {"checkpoint": checkpoint, "undo_hint": f"mix_checkpoint_restore('{checkpoint}')"}
+
+    loaded: list[str] = []
+    for plugin in missing:  # the EQ first, so it lands before a limiter loaded with it
+        got = load_effect(track, plugin)
+        new = got.get("loaded") or []
+        if not got.get("ok") or len(new) != 1:
+            return {**out, "ok": False, "applied": bool(loaded), "applied_edits": [],
+                    "error": f"Could not load {plugin} on mixer track {track}", "load": got}
+        loaded.append(plugin)
+        if plugin == ears_pro.EQ2_PLUGIN:
+            eq_slot = int(new[0]["slot"])
+        else:
+            limiter_slot = int(new[0]["slot"])
+
+    warnings: list[str] = []
+    if len(eq_slots) > 1 or len(limiter_slots) > 1:
+        warnings.append(
+            f"Several instances found (EQ 2 slots {eq_slots}, limiter slots {limiter_slots}): "
+            f"edited EQ slot {eq_slot} and limiter slot {limiter_slot}."
+        )
+    if eq_slot > limiter_slot:
+        warnings.append(
+            f"The EQ (slot {eq_slot}) sits after the limiter (slot {limiter_slot}), so EQ boosts can "
+            "exceed the ceiling. Move the EQ before the limiter."
+        )
+
+    def write_all(plugin: str, slot: int, targets: dict[str, Any], band: int | None) -> list[dict[str, Any]]:
+        loc = {"index": track, "slot": slot, "location": "mixer"}
+        rows = []
+        for name, target in targets.items():
+            row: dict[str, Any] = {"plugin": plugin, "slot": slot, "param": name,
+                                   "target": target if isinstance(target, str) else target["display"]}
+            if band is not None:
+                row["band"] = band
+            try:
+                found = client.call("plugins.findParam", **loc, name_contains=name)
+                matches = [m for m in found.get("matches") or [] if str(m.get("name", "")).casefold() == name.casefold()]
+                if len(matches) != 1:
+                    row.update({"verified": False, "error": "No unique parameter with this name"})
+                else:
+                    written = fx_chains.write_parameter(client, loc, matches[0]["idx"], target)
+                    row.update({"verified": bool(written.get("verified")),
+                                "value_string": (written.get("readback") or {}).get("value_string",
+                                                                                    written.get("value_string"))})
+                    if written.get("clamped"):
+                        row["clamped"] = True
+                    if written.get("error"):
+                        row["error"] = written["error"]
+            except Exception as exc:  # noqa: BLE001 - one failed write must not hide the others
+                row.update({"verified": False, "error": str(exc)})
+            rows.append(row)
+        return rows
+
+    edits: list[dict[str, Any]] = []
+    eq_edits = plan["eq"].get("edits") or []
+    for edit in eq_edits:
+        band = int(edit["band"])
+        targets: dict[str, Any] = {}
+        shape = _EQ2_SHAPES.get(str(edit.get("shape")))
+        if shape:
+            targets[f"Band {band} type"] = fx_chains.normalized(*shape)
+        targets[f"Band {band} freq"] = f"{float(edit['freq_hz']):g} Hz"
+        targets[f"Band {band} level"] = f"{float(edit['gain_db']):g} dB"
+        edits.extend(write_all(ears_pro.EQ2_PLUGIN, eq_slot, targets, band))
+    if eq_edits:
+        warnings.append(EQ2_WIDTH_NOTE)
+
+    limiter = plan["limiter"]
+    # A silent bounce has no measured peak: the planner says to leave the limiter alone.
+    if limiter.get("intersample_overshoot_db") is not None:
+        edits.extend(write_all(ears_pro.LIMITER_PLUGIN, limiter_slot,
+                               {"Limiter ceiling": f"{float(limiter['ceiling_db']):g} dB"}, None))
+
+    failed = [row for row in edits if not row.get("verified")]
+    out.update({
+        "ok": not failed,
+        "applied": bool(edits) or bool(loaded),
+        "master_track": track,
+        "targets": {"eq": {"plugin": ears_pro.EQ2_PLUGIN, "slot": eq_slot, "loaded": ears_pro.EQ2_PLUGIN in loaded},
+                    "limiter": {"plugin": ears_pro.LIMITER_PLUGIN, "slot": limiter_slot,
+                                "loaded": ears_pro.LIMITER_PLUGIN in loaded}},
+        "applied_edits": edits,
+    })
+    if failed:
+        out["error"] = f"{len(failed)} of {len(edits)} parameter writes were not verified"
+        out["hint"] = f"See `applied_edits`; restore with mix_checkpoint_restore('{checkpoint}')."
+    if warnings:
+        out["warnings"] = warnings
+    return out
 
 
 def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
@@ -1666,6 +1809,7 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
         try:
             from ..loudness import compare, report
             out["loudness"] = report(str(wav), target_lufs)
+            session_console.record_meters(out["loudness"])  # feeds the Session Console gauges
             if reference_path is not None:
                 out["reference_comparison"] = compare(str(wav), reference_path)
         finally:
@@ -2430,7 +2574,7 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
             "clashes_after": masking_after.get("clashes") if masking_after else None,
         }
 
-    @tools.read("Fit 7-Band EQ2 & Limiter Plan")
+    @tools.write("Fit & Apply 7-Band EQ2 & Limiter", idempotent=True)
     def mixer_fit_eq2_master(
         audio_path: Annotated[
             str,
@@ -2464,18 +2608,38 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
             float | None,
             Field(description="Optional current Fruity Limiter ceiling in dB (e.g. from the previous iteration's `limiter.ceiling_db`; defaults to 0.0 dB) so convergence detects when the ceiling is already settled."),
         ] = None,
+        apply: Annotated[
+            bool,
+            Field(description="If False (default), only plan: offline, no FL edits. If True, save a mix checkpoint and write the plan to the Fruity Parametric EQ 2 and Fruity Limiter on `master_track`."),
+        ] = False,
+        master_track: Annotated[
+            int,
+            Field(description="Mixer track that carries the mastering EQ 2 and limiter when `apply=True` (0 = Master, the default; 1..N = insert tracks)."),
+        ] = 0,
+        auto_load_plugins: Annotated[
+            bool,
+            Field(description="With `apply=True`: if True, load a missing Fruity Parametric EQ 2 or Fruity Limiter into the track's next free FX slot; if False (default), report the missing plugin and change nothing."),
+        ] = False,
     ) -> dict[str, Any]:
-        """Plan one closed-loop mastering step: 7-band Fruity Parametric EQ 2 gain edits plus a Fruity Limiter ceiling that move a bounce toward a genre or reference curve.
+        """Plan, and optionally apply, one closed-loop mastering step: 7-band Fruity Parametric EQ 2 edits plus a Fruity Limiter ceiling that move a bounce toward a genre or reference curve.
 
-        Read-only planner (offline, no FL edits). Apply `eq.edits` to the EQ 2 named
-        `owned_eq_tag` and `limiter.ceiling_db` to the limiter named `owned_limiter_tag`
-        (with `plugin_set_param_value`), re-render, and pass `current_bands` plus
-        `current_limiter_ceiling_db` on the next call until `converged`.
-        Gains are dB, frequencies Hz, loudness LUFS.
+        With `apply=False` (default) this is an offline plan with no FL edits: apply `eq.edits`
+        and `limiter.ceiling_db` yourself (`plugin_set_param_value`), or call again with
+        `apply=True`. Applying saves a `pre-eq2-master-...` mix checkpoint of `master_track`,
+        then sets each edited band's type, frequency (Hz) and level (dB) on the last
+        Parametric EQ 2 before the track's last Fruity Limiter, and the limiter's ceiling (dB).
+        It returns the plan plus `applied`, `checkpoint` and `applied_edits` (one row per
+        parameter with `verified`); `ok` is False when a write was not verified. Band widths
+        (`bw_q`) are not written. Plugins are matched by plugin name, not by `owned_eq_tag`.
+        Re-render, then pass `eq.bands` as `current_bands` and `limiter.ceiling_db` as
+        `current_limiter_ceiling_db` until `converged`. Loudness is LUFS. Needs the `[audio]` extra.
         """
+        missing = _audio_deps_error()
+        if missing:
+            return missing
         from .. import ears_pro
 
-        return ears_pro.plan_eq2_limiter_iteration(
+        plan = ears_pro.plan_eq2_limiter_iteration(
             audio_path,
             target,
             max_step_db=max_step_db,
@@ -2485,6 +2649,11 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
             current_bands=current_bands,
             current_limiter_ceiling_db=current_limiter_ceiling_db,
         )
+        if not apply:
+            return plan
+        if isinstance(master_track, bool) or master_track < 0:
+            raise ValueError("master_track must be a mixer track index >= 0 (0 = Master)")
+        return {**plan, **_apply_eq2_limiter_plan(get_client(), plan, master_track, auto_load_plugins, mixer_load_effect)}
 
     @tools.write("Analyze Arrangement Sections & Spectrogram", idempotent=True)
     def mixer_analyze_sections(
@@ -2530,9 +2699,12 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
         Runs offline without touching FL Studio (writes only optional `.png` output paths when
         supplied, refusing non-`.png` paths, input-audio collisions, and existing files unless
         `overwrite_png=True`). Use to check that drops hit harder than verses and to compare an
-        arrangement's energy curve against a reference. Times are seconds.
+        arrangement's energy curve against a reference. Times are seconds. Needs the
+        `[audio]` extra. The result also feeds the Session Console's energy curve.
         """
-        from pathlib import Path
+        missing = _audio_deps_error()
+        if missing:
+            return missing
         from .. import ears_pro
 
         protected = {Path(audio_path).expanduser().resolve()}
@@ -2573,4 +2745,6 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
                 render.pop("base64", None)
         if renders:
             result["renders"] = renders
+        # Feeds the Session Console's energy curve and gauges; bars when the tempo is known.
+        session_console.record_sections(result, bpm=bpm)
         return result

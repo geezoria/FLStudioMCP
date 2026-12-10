@@ -37,11 +37,11 @@ def test_compact_preset_is_default_and_covers_all_tools(monkeypatch):
             assert by_name["fl_playlist"].annotations.destructive_hint is False
             assert by_name["fl_mixer"].annotations.destructive_hint is True
             assert by_name["fl_project"].annotations.destructive_hint is True
-            assert (by_name["fl_project"].meta or {}).get("ui") == {
-                "resourceUri": "ui://flmcp/session-console"
-            }
 
             for tool in compact_tools:
+                # A router must not inherit the Session Console's UI resource: a host would
+                # open the console for fl_project(action="save") or any other action.
+                assert "ui" not in (tool.meta or {}), tool.name
                 assert tool.title and tool.description and len(tool.description) >= 120
                 props = (tool.input_schema or {}).get("properties") or {}
                 assert "ctx" not in props
@@ -304,6 +304,11 @@ def test_compact_routers_dispatch_wave1_engines(monkeypatch, tmp_path):
             assert console["ok"] is True and console["bridge"]["connected"] is False
             assert console["tools"]["rollback"] == "fl_project"
             assert console["tool_actions"]["rollback"] == "version_rollback"
+            assert console["resource_uri"] == "ui://flmcp/session-console"
+
+            # The version tools take the same optional project_path as tx_begin.
+            versions = await call("fl_project", "versions", {"project_path": str(flp)})
+            assert versions["ok"] is True and isinstance(versions["versions"], list)
 
             fsc = tmp_path / "riff.fsc"
             exported = await call("fl_piano_roll", "export_fsc", {
@@ -322,10 +327,19 @@ def test_compact_routers_dispatch_wave1_engines(monkeypatch, tmp_path):
                 assert synth["ok"] is True and kick.is_file()
                 fit = await call("fl_mixer", "fit_eq2_master", {"audio_path": str(kick), "target": "modern_trap"})
                 assert len(fit["eq"]["bands"]) == 7 and "ceiling_dbtp" in fit["limiter"]
+                # Without apply=True it stays an offline plan: nothing applied, no checkpoint.
+                assert "applied" not in fit and "checkpoint" not in fit
+                sections = await call("fl_mixer", "analyze_sections", {"audio_path": str(kick), "bpm": 140.0})
+                assert sections["sections"]
+                # The analysis feeds the console's energy chart and gauges through the router too.
+                console = await call("fl_project", "session_console", {"project_path": str(flp)})
+                assert console["energy"]["sections"] and "lufs_integrated" in console["meters"]
             else:
-                missing = await client.call_tool("fl_mixer", {
-                    "action": "fit_eq2_master", "args": {"audio_path": str(tmp_path / "nope.wav"), "target": "modern_trap"},
-                })
-                assert missing.is_error
+                # Without the [audio] extra both tools answer a structured hint, not an error.
+                for action in ("fit_eq2_master", "analyze_sections"):
+                    missing = await call("fl_mixer", action, {
+                        "audio_path": str(tmp_path / "nope.wav"), "target": "modern_trap", "bpm": 140.0,
+                    } if action == "fit_eq2_master" else {"audio_path": str(tmp_path / "nope.wav"), "bpm": 140.0})
+                    assert missing["ok"] is False and "flmcp-studio[audio]" in missing["hint"]
 
     run(exercise)

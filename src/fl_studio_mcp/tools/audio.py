@@ -20,6 +20,7 @@ from ..audio_analysis import (
     analyze_audio,
     slice_at_onsets,
 )
+from .. import session_console
 from ..file_bridge import stage_and_run
 from ..voice_to_midi import (
     SCALE_INTERVALS,
@@ -166,7 +167,9 @@ def register(tools: ToolRegistrar) -> None:
         if not os.path.isfile(path):
             return {"ok": False, "error": f"file not found: {path}"}
         from ..loudness import report
-        return report(path, target_lufs)
+        result = report(path, target_lufs)
+        session_console.record_meters(result)  # feeds the Session Console gauges
+        return result
 
     @tools.read("Compare Mix to Reference")
     def audio_compare_reference(
@@ -200,7 +203,7 @@ def register(tools: ToolRegistrar) -> None:
         """List available live output loopback and audio input devices for `audio_capture_live` and `mixer_listen`.
 
         On Windows 10 2004+ / 11, reports FL-only WASAPI process loopback availability
-        (`wasapi_process_supported`, isolating FL Studio audio from desktop notifications/browsers)
+        (`wasapi_process_loopback_supported`, isolating FL Studio audio from desktop notifications/browsers)
         plus shared-mode WASAPI render endpoints without extra packages (works with FL Studio ASIO
         and Primary Sound Driver). On macOS 14.2+, reports native CoreAudio Process Tap availability
         (`coreaudio_tap_supported`, zero virtual audio driver required). Also lists PortAudio input
@@ -271,6 +274,7 @@ def register(tools: ToolRegistrar) -> None:
                 else:
                     from ..loudness import report
                     out["loudness"] = report(str(wav_path), target_lufs)
+                    session_console.record_meters(out["loudness"])  # feeds the Session Console gauges
             if reference_path is not None:
                 if dep_err:
                     out["reference_error"] = dep_err

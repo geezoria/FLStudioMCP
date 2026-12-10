@@ -108,21 +108,76 @@ def _console_project(project_path: str | None, project_name: str | None, memory:
     }
 
 
+def _ops_summary(ops: Any) -> tuple[int, str]:
+    """Count a version's transaction ops and name them, e.g. `(3, "set tempo, add channels ×2")`."""
+    names = [str(op) for op in ops if op] if isinstance(ops, (list, tuple)) else []
+    counts: dict[str, int] = {}
+    for name in names:
+        counts[name] = counts.get(name, 0) + 1
+    parts = [name.replace("_", " ") + (f" ×{n}" if n > 1 else "") for name, n in counts.items()]
+    return len(names), ", ".join(parts)
+
+
 def _console_versions(listing: dict[str, Any] | None) -> list[dict[str, Any]]:
     if not listing or not listing.get("ok"):
         return []
     current = listing.get("current_version_id")
-    return [
-        {
+    rows = []
+    for v in listing.get("versions") or []:
+        ops, summary = _ops_summary(v.get("ops"))
+        rows.append({
             "id": v.get("id"),
             "label": v.get("label") or v.get("kind") or "",
             "created": v.get("created"),
             "parent": v.get("parent"),
             "kind": v.get("kind"),
             "current": v.get("id") == current,
-        }
-        for v in listing.get("versions") or []
+            "ops": ops,
+            "ops_summary": summary,
+        })
+    return rows
+
+
+def _console_morph() -> dict[str, Any] | None:
+    """The two most recent patch snapshots of one plugin, with where that plugin lives.
+
+    The snapshot list has no coordinates, so the pair's files are read for `index`, `slot`
+    and `location`: the console sends them with the morph, which would otherwise go to
+    the morph tool's default (channel 0).
+    """
+    from .. import sound_design
+
+    def saved_at(snap: dict[str, Any]) -> float:
+        value = snap.get("saved_at")
+        return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else 0.0
+
+    snaps = [
+        s for s in (sound_design.list_patch_snapshots() or {}).get("snapshots") or []
+        if isinstance(s, dict) and s.get("name") and s.get("plugin")
     ]
+    snaps.sort(key=saved_at, reverse=True)
+    for pos, newer in enumerate(snaps):
+        older = next((s for s in snaps[pos + 1:] if s["plugin"] == newer["plugin"]), None)
+        if older is None:
+            continue
+        morph: dict[str, Any] = {
+            "from": older["name"],
+            "to": newer["name"],
+            "amount": 0.0,
+            "plugin": newer["plugin"],
+        }
+        try:
+            target = sound_design.load_patch_snapshot(str(newer["name"]))
+        except (OSError, ValueError):
+            target = {}
+        for key in ("index", "slot"):
+            value = target.get(key) if isinstance(target, dict) else None
+            if isinstance(value, int) and not isinstance(value, bool):
+                morph[key] = value
+        if isinstance(target, dict) and target.get("location") in ("channel", "mixer"):
+            morph["location"] = target["location"]
+        return morph
+    return None
 
 
 def _console_journal(history: dict[str, Any]) -> list[dict[str, Any]]:
@@ -298,7 +353,7 @@ def register(
 
         Use to inspect which toolsets or compact domain routers are active before changing
         the exposed surface. Use `fl_search_tools` to find specific action names and parameter
-        lists across the full 246-tool catalog, or `fl_enable_toolsets` to load/unload groups
+        lists across the full 253-tool catalog, or `fl_enable_toolsets` to load/unload groups
         dynamically at runtime.
 
         Read-only; runs locally in memory with no FL Studio connection required and never
@@ -477,6 +532,11 @@ def register(
 
         Read-only and never raises when FL Studio is offline (`bridge.connected=False`). Hosts
         with MCP Apps support render this state in the console; others can read the JSON.
+        `energy` (section loudness curve) and `meters` (integrated LUFS, true peak dBTP,
+        stereo correlation) appear once `mixer_analyze_sections`, `mixer_listen`,
+        `audio_loudness_report` or `audio_capture_live` has measured audio in this server
+        session. `morph` names the two newest patch snapshots of one plugin and that
+        plugin's `index`/`slot`/`location`.
         """
         from .. import project_memory
         from .project import get_tx_manager
@@ -527,17 +587,9 @@ def register(
             compact = True
         morph: dict[str, Any] | None = None
         try:
-            from .. import sound_design
-
-            snaps = (sound_design.list_snapshots() or {}).get("snapshots") or []
-            if len(snaps) >= 2:
-                morph = {
-                    "from": snaps[-2].get("name"),
-                    "to": snaps[-1].get("name"),
-                    "amount": 0.0,
-                }
-        except Exception:  # noqa: BLE001
-            morph = None
+            morph = _console_morph()
+        except Exception as exc:  # noqa: BLE001 - the console still works without the morph pair
+            notes.append(f"patch snapshots unavailable: {exc}")
 
         tool_names = console_tool_names(compact)
         tool_actions = console_tool_actions(compact)
@@ -555,6 +607,11 @@ def register(
         }
         if morph is not None:
             state["morph"] = morph
+        # Readings the analysis tools cached this session: the energy curve and the three gauges.
+        telemetry = session_console.latest_telemetry()
+        for key in ("energy", "meters"):
+            if telemetry.get(key):
+                state[key] = telemetry[key]
         if notes:
             state["notes"] = notes
         if include_html:

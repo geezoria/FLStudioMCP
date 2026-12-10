@@ -471,7 +471,8 @@ def limiter_ceiling_plan(true_peak_dbtp: float | None, sample_peak_dbfs: float |
                   f"lower the ceiling to keep true peak <= {ceiling_dbtp:+.1f} dBTP.")
     elif tp > ceiling_dbtp:
         # The limiter isn't what sets the peak (it may be bypassed or upstream clips).
-        new = required
+        # `required >= cur` here, so this can only raise: never by more than one step.
+        new = min(required, cur + max_step_db)
         reason = "True peak exceeds the ceiling although the limiter ceiling is already low: check the chain order."
     else:
         new = min(required, cur + max_step_db)

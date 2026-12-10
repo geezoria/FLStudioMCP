@@ -538,10 +538,11 @@ def register_compact_routers(
         if not members:
             continue
         fn, description, annotations = _make_router(rdef, members, journal)
-        router_meta = next((s.meta for s in members if s.meta), None)
+        # A router never inherits a member's `_meta`: `fl_session_console`'s UI resource on
+        # the whole `fl_project` router would open the console on every save or undo.
         mcp.add_tool(
             fn, name=rdef.name, title=rdef.title, description=description,
-            annotations=annotations, meta=router_meta,
+            annotations=annotations,
         )
         enabled_routers.append(rdef.name)
     return enabled_routers
