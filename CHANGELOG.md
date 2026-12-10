@@ -5,6 +5,138 @@ All notable changes to fLMCP are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [1.0.0] — 2026-12-10
+
+Production-stable 1.0 release: **Patch Mine** binary `.fst`/`.flp` state harvesting and synth/mixer-chain grafting, **Git-for-Beats** crash-safe batched `.flp` transactions with `.flmcp/versions/` history/diff/rollback, **Windows FL-only WASAPI Process Loopback** (matching macOS 14.2+ CoreAudio Process Tap parity), **Producer Ears 2.0** (7-band Fruity Parametric EQ 2 RBJ biquad optimizer + Fruity Limiter true-peak ceiling with live checkpointed apply, section contrast & stdlib PNG plots), **persistent per-project memory** (`<Song>.flmcp.json`), **native `.fsc` score I/O & `ev 234` Automation Clip compiler**, **offline 24-bit one-shot synth & 3-band HPSS drum transcriber** powering playable `audio_remix_to_flp`, interactive **MCP App Session Console** (`ui://flmcp/session-console`), **persistent Action Journal** with safe stop-on-blocked & `allow_global_undo` guards, **8 guided prompts**, **FLBench 50/50** offline engine self-test across 10 categories, and **14-tool compact default** (−92.4% schema footprint across all 253 capabilities) — verified on Windows 11 FL Studio 2026 and Apple Silicon macOS FL Studio 2026.
+
+### Added
+
+- **Patch Mine — binary `.fst` & `.flp` state harvester and grafting (`patch_mine.py`).**
+  Added incremental SQLite indexing and semantic search over FL Studio's factory/user generator
+  `.fst` presets, mixer chain presets, and `.flp` projects (`plugin_patch_mine_index`,
+  `plugin_patch_mine_search`), plus real binary grafting of generator channels (`ev 201`/`212`/`213`)
+  and multi-slot Mixer FX chains (including all three historical `ev 225` bases `0x7000`/`0x2000`/`0x3000`
+  and exact `ev 98` slot framing) directly into `project_flp_build` (`patch_path`, `patch_graft`,
+  `mixer_chains`) and batched `.flp` transactions.
+- **Batched `.flp` Transactions & Git-for-Beats version store (`flp_transaction.py`).**
+  Added `project_tx_begin`, `project_tx_queue`, `project_tx_preview`, `project_tx_commit`,
+  `project_tx_abort`, `project_versions`, `project_version_diff`, and `project_version_rollback`
+  with an immutable SHA-256 archived history under `.flmcp/versions/`, live project path resolution
+  (window title + recent-files MRU cross-check), concurrent-edit abort guards via
+  `general.getChangedFlag()`, and optional `reopen=True` reloading in FL Studio.
+- **Windows FL-only WASAPI Process Loopback (`win_process_loopback.py`, `live_audio.py`).**
+  Added pure-`ctypes` Windows 10 2004+ / Windows 11 `ActivateAudioInterfaceAsync` process-tree
+  loopback (`backend="wasapi_process"`, auto-selected under `backend="auto"` when a single FL
+  Studio instance is running, with graceful fallback to endpoint loopback), isolating FL Studio
+  audio from desktop notifications and browsers — matching macOS CoreAudio Process Tap parity.
+- **Real Playable Remixes, Offline One-Shot Synth & Drum Stem Transcriber (`audio_synth.py`, `drum_transcribe.py`, `stem_separation.py`).**
+  Added `audio_synthesize_oneshot` (royalty-free 24-bit WAV synthesis for tuned 808s with pitch
+  glide, kick, snare, closed/open hi-hat, tempo-synced risers, and impacts) and
+  `audio_transcribe_drums` (3-band HPSS onset classifier with BPM & swing estimation). Upgraded
+  `audio_remix_to_flp` to transcribe the separated drum stem and synthesize key-tuned 808 +
+  Kick/Snare/Hi-Hat Sampler channels (or graft a Patch Mine `.fst` 808) with headroom-balanced
+  velocities (`use_transcribed_drums`, `synthesize_oneshots`, `patch_mine_808`).
+- **Native FL `.fsc` Score I/O & `ev 234` Automation Clip Compiler (`fsc_scores.py`, `flp_automation.py`).**
+  Added `piano_roll_export_fsc` / `piano_roll_import_fsc` (verified against all 609 FL 2026
+  factory `.fsc` scores, supporting both 20-byte legacy and 24-byte modern note records) and
+  `project_flp_add_automation` plus `kind="automation_clip"` in `project_flp_build` / transactions
+  (exact `ev 234` envelope codec supporting all 13 FL curve modes `0..12`, byte-for-byte
+  round-tripped across all 1,114 envelopes in FL 2026's 168 factory `.flp` files).
+- **Producer Ears 2.0 & Persistent Project Memory (`ears_pro.py`, `project_memory.py`).**
+  Added `mixer_fit_eq2_master` (7-band Fruity Parametric EQ 2 RBJ biquad optimizer + Fruity
+  Limiter inter-sample True Peak ceiling guard, with optional checkpointed live `apply=True`), `mixer_analyze_sections` (section loudness,
+  crest/LRA/stereo/energy contrast, Intro vs Drop health flags), pure-stdlib PNG spectrogram &
+  energy-curve plotting, and `project_memory_get` / `project_memory_update` (atomic per-project
+  `<Song>.flmcp.json` sidecar storing roles, target loudness/ceiling, musical context, and decisions).
+- **MCP App Session Console (`session_console.py`, `ui://flmcp/session-console`).**
+  Added `fl_session_console` (with MCP Apps `_meta.ui.resourceUri`) and the `ui://flmcp/session-console`
+  HTML resource (`text/html;profile=mcp-app`, strict `default-src 'none'` CSP, zero external CDNs,
+  JSON-RPC 2.0 `postMessage` bridge supporting both compact routers and flat tools for Refresh,
+  Version Diff, Version Rollback, Patch Morph, and Checkpoint Rollback).
+- **FLBench offline engine self-test & benchmark (`flbench.py`, `scripts/run_flbench.py`).**
+  Added `fl_run_benchmark` and `scripts/run_flbench.py`, which run 50 end-to-end producer tasks
+  across 10 categories against the offline engines without FL Studio running (50/50). The suite
+  grew from 40 tasks in 8 categories to cover the v1.0 engines (transactions, Patch Mine grafting,
+  automation clips, `.fsc` scores, one-shot synthesis and drum transcription).
+- **Two new guided MCP prompts (8 in total).** *Version-Safe Arrangement Edit*
+  (`version_safe_arrange`) walks `project_memory_get` → `project_tx_begin` →
+  `plugin_patch_mine_search` → `project_tx_queue` → `project_tx_preview` → user confirmation →
+  `project_tx_commit` → `project_memory_update`. *Master to a Reference* (`master_to_reference`)
+  walks `project_memory_get` → `mixer_diagnose` → `mixer_listen` / `mixer_analyze_sections` →
+  `mixer_fit_eq2_master` / `mixer_auto_match_reference` → `audio_loudness_report` →
+  `project_memory_update`. *Review a Mix* now reads project memory and uses section analysis and
+  the EQ2 master fitter; *Flip Audio to Drum & Bass* offers `audio_remix_to_flp` as the offline,
+  ready-to-render option.
+- **`flmcp doctor` v1.0 diagnostics.** Informational, read-only lines for Windows FL-only WASAPI
+  process loopback (build 19041+, else endpoint-loopback fallback), the optional `[audio]` extra
+  (numpy, scipy, soundfile, librosa located with `find_spec`, never imported, with the exact
+  `pip install "flmcp-studio[audio]"` hint), the Patch Mine index (patch count, or a
+  `plugin_patch_mine_index` hint) and Action Journal persistence (`FLMCP_JOURNAL_PERSIST` /
+  `FLMCP_JOURNAL_PATH`).
+- **Session Console live telemetry, diff & morph upgrades.** The `ui://flmcp/session-console`
+  resource boots with the latest energy/meter telemetry when `session_console` provides it,
+  alongside the version-diff and patch-morph views.
+- **`live_check.py` v1.0 bridge reads.** Read-only live checks for `project.loadStatus`,
+  `project.changedFlag`, `ui.snapMode`, `ui.browserNavigate` (`direction=0`) and
+  `transport.stepEdit`; structured "not available" answers from older FL builds count as N/A.
+- **Live Bridge & Window Additions (`device_FLStudioMCP.py`, `fl_windows.py`, `tools/ui.py`, `tools/transport.py`, `tools/project.py`).**
+  Added `OnProjectLoad` tracking (`project_load_status`), `project_changed_flag`, FL Browser
+  navigation/preview/select (`ui_browser_navigate`, `ui_browser_select`), global snap mode
+  (`ui_snap_mode`), Step Edit mode + MIDI note passthrough (`transport_step_edit`), and Win32/macOS
+  main-window title detection, Save-As dialog dismissal, and single-instance `.flp` reopening.
+- **Persistent Action Journal & Global Undo Safety Guard (`action_journal.py`).**
+  Added optional atomic on-disk journal persistence (`FLMCP_JOURNAL_PERSIST=1` / `FLMCP_JOURNAL_PATH`)
+  with corrupt-file quarantine, and required explicit `allow_global_undo=True` in `fl_rollback`
+  before firing FL Studio's unscoped global `project.undo` (while scoped mix checkpoints and
+  deterministic inverses run without it).
+
+### Changed
+
+- **v1.0 model guidance.** The server instructions now teach project memory at session start,
+  batched `tx_*` transactions with `versions` / `version_diff` / `version_rollback`, Patch Mine
+  indexing and grafting, closed-loop mastering (`fit_eq2_master`, `analyze_sections`), one-shot
+  synthesis and drum transcription, `.fsc` score I/O, Windows process-loopback capture and the
+  Session Console.
+- **Flat presets include the v1.0 project tools.** `core` (48 tools) adds project memory, the
+  `project_tx_*` transaction tools and the version store; `lean` (63) and `mix` (77) add
+  `project_memory_get` / `project_memory_update`. `compact` stays at 14 and `all` at 253.
+- **Release metadata.** PyPI classifier `Development Status :: 5 - Production/Stable`; `server.json`
+  documents `FLMCP_JOURNAL_PERSIST`, `FLMCP_PATCH_MINE_DB` and `FLMCP_USER_DATA_DIR`; the Claude
+  Desktop `.mcpb` bundle gains a *Keep session history* option (`FLMCP_JOURNAL_PERSIST`) and states
+  that it ships the core package: audio analysis, stems and EQ2 fitting need the `[audio]` extra
+  through a local Python or `uvx --from "flmcp-studio[audio]"`.
+- **Compact 14-tool surface covers all 253 capabilities (−92.4% schema footprint).**
+  All 27 new typed tools route cleanly through the existing 14-tool compact default (28,810 chars
+  vs. 378,010 chars for `FLMCP_TOOLSETS=all`), keeping tool count fixed at 14 while adding 11 new
+  power engines.
+
+### Fixed
+
+- **FL 2026 unsaved-changes guard & crash-safe `.flp` commits (`tools/project.py`, `flp_transaction.py`, `fl_windows.py`).**
+  Stopped gating `project.changedFlag` on the 5 s heartbeat (which goes stale on FL 2026 without
+  `OnIdle`), switched commits to two-phase pending/finalized manifest persistence before replacing
+  the `.flp`, restricted archived filenames to a strict version regex, and separated
+  `reload_requested` from confirmed `OnProjectLoad` `reloaded` state.
+- **Isolated `fl_run_benchmark` execution (`flbench.py`, `tools/meta.py`).**
+  Running `fl_run_benchmark` inside a live MCP server now executes `python -m fl_studio_mcp.flbench`
+  in a child process so `os.environ` and `bridge_client.get_client()` are never mutated mid-session.
+- **Real remix BPM detection, stem overwrite guard & isolated silent capture (`stem_separation.py`, `drum_transcribe.py`, `live_audio.py`, `win_process_loopback.py`).**
+  `audio_remix_to_flp` now estimates tempo from the source mix or drum stem (reporting `bpm_source`)
+  instead of falling back to the style default on DSP harmonic stems; `overwrite=False` protects the
+  default `<flp>_stems` directory; `backend="auto"` keeps FL-only silent captures isolated instead
+  of switching to the full desktop mix; activation timeout releases `op_ptr` immediately.
+- **Transient-I/O clobber protection, safe rollback ordering & live EQ2 readback (`project_memory.py`, `action_journal.py`, `ears_pro.py`, `tools/mixer.py`).**
+  Transient `OSError` reads in project memory and the persisted journal can no longer overwrite
+  saved state with empty defaults; `fl_rollback` stops at the first blocked entry unless
+  `skip_blocked=True`; `mixer_fit_eq2_master(apply=True)` reads current EQ2/limiter values when
+  omitted, refuses writing EQ boosts after the limiter, and holds ceiling when true peak exceeds target.
+- **FL 2026 UI/bridge accuracy, Session Console flat-switch & binary FLP edge cases (`device_FLStudioMCP.py`, `session_console.py`, `prompts.py`, `flp_builder.py`, `patch_mine.py`, `fsc_scores.py`, `cli.py`).**
+  Aligned `ui_snap_mode` codes with FL 2026 `midi.py` (with named grid values), mapped
+  `ui_browser_navigate(tab=...)` to `FPT_Left`/`FPT_Right`, wired `passthrough_notes=False` in
+  Step Edit, cleared stale `tool_actions` when switching Session Console from compact to flat mode,
+  preserved `.fsc` note `group`, enforced pre-FL 12 & `ev 225` base safety for tracks `>= 64`,
+  fixed prompt parameter names, and added `sounddevice` + UTF-8-safe stdout handling to `flmcp doctor`.
+
 ## [0.9.0] — 2026-12-09
 
 14-tool compact default (−90.8% schema overhead vs. 226 flat typed tools), native macOS 14.2+ CoreAudio Process Tap live loopback (zero drivers), zero-click macOS `reg.xml` install/doctor parity & Accessibility dialog support, factory Plugin Database / AU discovery, 4-stem separation (Demucs MPS/CUDA/CPU + built-in DSP) with one-shot playable `audio_remix_to_flp`, closed-loop reference matching & unmasking, standalone FL 24–26 `.flp` song compiler with live-rendered Audio Clips, local semantic sample library indexer/similarity search, project-aware musical co-composer, and universal VST semantic sound design & patch morphing (verified live on Windows FL Studio 2026 and Apple Silicon macOS FL Studio 2026).

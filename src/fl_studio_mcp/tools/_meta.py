@@ -30,6 +30,7 @@ class ToolSpec:
     title: str
     description: str
     annotations: ToolAnnotations
+    meta: dict[str, Any] | None = None
 
     @property
     def summary(self) -> str:
@@ -84,16 +85,31 @@ class ToolRegistrar:
         self.group = group
         self.on_spec = on_spec
 
-    def read(self, title: str) -> Callable[[_Tool], _Tool]:
-        return self._tool(title, read_only=True, idempotent=True, destructive=False)
+    def read(
+        self, title: str, *, meta: dict[str, Any] | None = None,
+    ) -> Callable[[_Tool], _Tool]:
+        return self._tool(title, read_only=True, idempotent=True, destructive=False, meta=meta)
 
     def write(
-        self, title: str, *, idempotent: bool = False, destructive: bool = False,
+        self,
+        title: str,
+        *,
+        idempotent: bool = False,
+        destructive: bool = False,
+        meta: dict[str, Any] | None = None,
     ) -> Callable[[_Tool], _Tool]:
-        return self._tool(title, read_only=False, idempotent=idempotent, destructive=destructive)
+        return self._tool(
+            title, read_only=False, idempotent=idempotent, destructive=destructive, meta=meta,
+        )
 
     def _tool(
-        self, title: str, *, read_only: bool, idempotent: bool, destructive: bool,
+        self,
+        title: str,
+        *,
+        read_only: bool,
+        idempotent: bool,
+        destructive: bool,
+        meta: dict[str, Any] | None = None,
     ) -> Callable[[_Tool], _Tool]:
         def register(fn: _Tool) -> _Tool:
             wrapped = explain_errors(fn)
@@ -113,6 +129,7 @@ class ToolRegistrar:
                 title=title,
                 description=description,
                 annotations=annotations,
+                meta=meta,
             )
             if self.on_spec is not None:
                 self.on_spec(spec, enabled)
@@ -122,6 +139,7 @@ class ToolRegistrar:
                     title=title,
                     description=description,
                     annotations=annotations,
+                    meta=meta,
                 )
             return fn
         return register

@@ -337,3 +337,148 @@ def test_loopmidi_repair_waits_for_exact_destination(tmp_path, monkeypatch):
     assert len(starts) == 1 and writes == [(1, "fLMCP", 0, 4, 1)]
     monkeypatch.setattr(cli, "midi_output_names", lambda: [])
     assert "Restart loopMIDI" in cli.ensure_loopmidi_port()
+
+
+def test_audio_extra_status_locates_without_importing(monkeypatch):
+    status = cli.audio_extra_status(("json", "flmcp_definitely_missing_module"))
+    assert status == {"json": True, "flmcp_definitely_missing_module": False}
+    assert "flmcp_definitely_missing_module" not in sys.modules
+
+    names = ("numpy", "scipy", "soundfile", "sounddevice", "librosa")
+    assert cli.AUDIO_EXTRA_MODULES == names
+    for loaded in [m for m in sys.modules if m.split(".")[0] in names]:
+        monkeypatch.delitem(sys.modules, loaded)
+    assert set(cli.audio_extra_status()) == set(names)
+    assert not [m for m in sys.modules if m.split(".")[0] in names]  # located, never imported
+
+
+def test_patch_mine_status_reads_row_count_read_only(tmp_path, monkeypatch):
+    import sqlite3
+
+    db = tmp_path / "patch_mine.sqlite3"
+    monkeypatch.setenv("FLMCP_PATCH_MINE_DB", str(db))
+    assert cli.patch_mine_status() == {"path": str(db), "exists": False, "patches": None}
+    assert not db.exists()  # Checking must not create the index.
+
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE patches (id INTEGER PRIMARY KEY, name TEXT)")
+    conn.executemany("INSERT INTO patches(name) VALUES (?)", [("Sub 808",), ("Pad",), ("Lead",)])
+    conn.commit()
+    conn.close()
+    before = db.read_bytes()
+    info = cli.patch_mine_status()
+    assert info["exists"] and info["patches"] == 3 and "error" not in info
+    assert db.read_bytes() == before
+
+    db.write_bytes(b"not a database")
+    broken = cli.patch_mine_status()
+    assert broken["exists"] and broken["patches"] is None and broken["error"]
+
+
+@pytest.mark.parametrize(("persist", "path", "expected"), [
+    ("", "", (False, None)),
+    ("0", "", (False, None)),
+    ("1", "", (True, "default")),
+    ("yes", "", (True, "default")),
+    ("", "custom.json", (True, "custom")),
+])
+def test_journal_status_mirrors_server_env(tmp_path, monkeypatch, persist, path, expected):
+    monkeypatch.setenv("FLMCP_BRIDGE_DIR", str(tmp_path))
+    monkeypatch.setenv("FLMCP_JOURNAL_PERSIST", persist)
+    monkeypatch.setenv("FLMCP_JOURNAL_PATH", str(tmp_path / path) if path else "")
+    status = cli.journal_status()
+    assert status["persistent"] is expected[0]
+    if expected[1] == "default":
+        assert status["path"] == str(tmp_path / "action_journal.json")
+    elif expected[1] == "custom":
+        assert status["path"] == str(tmp_path / "custom.json")
+    else:
+        assert status["path"] is None
+
+
+def test_doctor_reports_v1_features_without_counting_problems(tmp_path, monkeypatch, capsys):
+    import sqlite3
+
+    monkeypatch.setenv("FLMCP_BRIDGE_DIR", str(tmp_path))
+    monkeypatch.setenv("FLMCP_PATCH_MINE_DB", str(tmp_path / "missing.sqlite3"))
+    monkeypatch.delenv("FLMCP_JOURNAL_PERSIST", raising=False)
+    monkeypatch.delenv("FLMCP_JOURNAL_PATH", raising=False)
+    monkeypatch.setattr(cli, "AUDIO_EXTRA_MODULES", ("json", "flmcp_definitely_missing_module"))
+    cli._doctor_v1_features()
+    out = capsys.readouterr().out
+    assert "v1.0 features" in out
+    assert "[audio] extra missing: flmcp_definitely_missing_module" in out
+    assert 'pip install "flmcp-studio[audio]"' in out
+    assert "Patch Mine index not built yet" in out and "plugin_patch_mine_index" in out
+    assert "Action Journal is in memory" in out and "FLMCP_JOURNAL_PERSIST" in out
+    assert "[!!]" not in out
+
+    db = tmp_path / "pm.sqlite3"
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE patches (id INTEGER PRIMARY KEY)")
+    conn.executemany("INSERT INTO patches DEFAULT VALUES", [()] * 2)
+    conn.commit()
+    conn.close()
+    monkeypatch.setenv("FLMCP_PATCH_MINE_DB", str(db))
+    monkeypatch.setenv("FLMCP_JOURNAL_PERSIST", "1")
+    monkeypatch.setattr(cli, "AUDIO_EXTRA_MODULES", ("json",))
+    cli._doctor_v1_features()
+    out = capsys.readouterr().out
+    assert "[ok]   [audio] extra installed (json)" in out
+    assert f"[ok]   Patch Mine index: 2 patch(es) at {db}" in out
+    assert f"Action Journal persists across restarts: {tmp_path / 'action_journal.json'}" in out
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="process loopback exists only on Windows")
+@pytest.mark.parametrize(("available", "build", "expected"), [
+    (True, 26100, "[ok]   FL-only WASAPI process loopback available (Windows build 26100)"),
+    (False, 18363, "falls back to endpoint loopback"),
+])
+def test_doctor_reports_windows_process_loopback(tmp_path, monkeypatch, capsys, available, build, expected):
+    from fl_studio_mcp import win_process_loopback as wpl
+
+    monkeypatch.setenv("FLMCP_PATCH_MINE_DB", str(tmp_path / "missing.sqlite3"))
+    monkeypatch.setattr(wpl, "process_loopback_available", lambda: available)
+    monkeypatch.setattr(wpl, "windows_build_number", lambda: build)
+    cli._doctor_v1_features()
+    out = capsys.readouterr().out
+    assert expected in out
+    if not available:
+        assert "build 18363" in out and "19041" in out
+
+
+def test_patch_mine_status_treats_empty_or_tableless_db_as_not_built(tmp_path, monkeypatch):
+    import sqlite3
+
+    db = tmp_path / "patch_mine.sqlite3"
+    monkeypatch.setenv("FLMCP_PATCH_MINE_DB", str(db))
+    db.write_bytes(b"")
+    assert cli.patch_mine_status() == {"path": str(db), "exists": False, "patches": None}
+
+    db.unlink()
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+    conn.commit()
+    conn.close()
+    assert cli.patch_mine_status() == {"path": str(db), "exists": False, "patches": None}
+
+
+def test_doctor_survives_a_cp1252_stdout(monkeypatch):
+    import io
+    from types import SimpleNamespace
+
+    class Stop(Exception):
+        pass
+
+    def stop():
+        raise Stop
+
+    raw = io.BytesIO()
+    stream = io.TextIOWrapper(raw, encoding="cp1252", errors="strict")
+    monkeypatch.setattr(sys, "stdout", stream)
+    monkeypatch.setattr(cli, "__version__", "1.0 \u2713")
+    monkeypatch.setattr(cli, "install_fl_files", stop)  # end the run right after the header
+    with pytest.raises(Stop):
+        cli.cmd_doctor(SimpleNamespace(fix=True, install_loopmidi=False))
+    stream.flush()
+    assert b"fLMCP 1.0 \\u2713 doctor" in raw.getvalue()

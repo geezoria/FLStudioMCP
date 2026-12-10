@@ -263,3 +263,26 @@ def register(tools: ToolRegistrar) -> None:
         Clamped at the beginning of the song; does not create an undo entry.
         """
         return get_client().call("transport.jog", steps=steps)
+
+    @tools.write("Control Step Edit Mode", idempotent=True)
+    def transport_step_edit(
+        enabled: Annotated[
+            Optional[bool],
+            Field(description="Turn FL Studio's Step Edit mode on (True) or off (False); omit/None to read current state without toggling."),
+        ] = None,
+        passthrough_notes: Annotated[
+            Optional[bool],
+            Field(description="When True, MIDI Note On/Off messages arriving on the fLMCP MIDI port pass through unhandled so FL records them at the Step Edit cursor (useful as an API-native macOS fallback); False swallows them on that port so they never reach FL; None keeps the current setting (the bridge starts out leaving notes to FL untouched). Applied even when FL can't report Step Edit state."),
+        ] = None,
+    ) -> dict[str, Any]:
+        """Read or toggle FL Studio's Step Edit recording mode and configure MIDI note passthrough on the fLMCP bridge port.
+
+        Pair with `ui_snap_mode` to choose the step division before feeding MIDI notes into the
+        selected channel's Piano Roll without relying on UI menu automation. Returns `step_edit`,
+        `changed`, and `passthrough_notes` (or a structured unsupported response on older FL APIs).
+        """
+        return get_client().call(
+            "transport.stepEdit",
+            enabled=enabled,
+            passthrough_notes=passthrough_notes,
+        )

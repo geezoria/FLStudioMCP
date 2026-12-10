@@ -5,22 +5,48 @@ extra bridge reads during normal calls. Supports rollback via:
   1. ``checkpoint`` — restores an automatic mix checkpoint created by the tool.
   2. ``inverse`` — executes an exact deterministic inverse tool/bridge action
      when the call outcome carried sufficient before-state.
-  3. ``fl_undo`` — steps FL Studio's native undo stack (`project.undo`).
+  3. ``fl_undo`` — steps FL Studio's native undo stack (`project.undo`). FL's undo
+     is global and unscoped: it also reverts manual edits the user made in FL after
+     the journaled call, so rollback only fires it with ``allow_global_undo=True``.
   4. ``manual`` — marks non-reversible actions (saves, renders, file exports).
+
+The journal lives in memory unless a ``persist_path`` is given or
+``FLMCP_JOURNAL_PATH`` is set; then it is reloaded on start and saved atomically
+after every change, so it survives server restarts.
 """
 
 from __future__ import annotations
 
+import json
+import logging
+import os
+import tempfile
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 from threading import Lock
 from typing import Any
 
 from . import mix_session
 from .bridge_client import get_client
 
+log = logging.getLogger(__name__)
+
 DEFAULT_MAX_ENTRIES = 200
+JOURNAL_PATH_ENV = "FLMCP_JOURNAL_PATH"
+JOURNAL_FILE_VERSION = 1
+_STRATEGIES = frozenset({"checkpoint", "inverse", "fl_undo", "manual", "noop"})
+GLOBAL_UNDO_REASON = "global_undo_requires_opt_in"
+GLOBAL_UNDO_HINT = (
+    "Pass allow_global_undo=True to invoke FL Studio's global Undo "
+    "(warning: may undo manual edits made in FL after this call)."
+)
+PRIOR_SESSION_REASON = "prior_session_requires_opt_in"
+PRIOR_SESSION_HINT = (
+    "Entry was loaded from a prior server session and may target a different FL project; "
+    "verify the same project is open and pass allow_prior_session=True to roll it back."
+)
 
 # Tools that mutate external files, connection handles, or undo/journal state itself.
 _NON_JOURNALED_TOOLS = frozenset({
@@ -42,13 +68,24 @@ _MANUAL_TOOLS = frozenset({
     "project_render",
     "project_flp_arrange",
     "project_flp_build",
+    "project_flp_add_automation",
+    "project_tx_begin",
+    "project_tx_queue",
+    "project_tx_abort",
+    "project_tx_commit",
+    "project_version_rollback",
+    "project_memory_update",
     "piano_roll_export_midi",
+    "piano_roll_export_fsc",
+    "piano_roll_import_fsc",
     "piano_roll_set_timeline_selection",
     "audio_slice",
     "audio_capture_live",
     "audio_index_samples",
     "audio_separate_stems",
     "audio_remix_to_flp",
+    "audio_synthesize_oneshot",
+    "plugin_patch_mine_index",
     "voice_record_and_transcribe",
     "voice_open_gui",
     "transport_play",
@@ -62,12 +99,16 @@ _MANUAL_TOOLS = frozenset({
     "transport_toggle_metronome",
     "transport_toggle_countdown_before_recording",
     "transport_set_recording_options",
+    "transport_step_edit",
     "ui_show_window",
     "ui_hide_window",
     "ui_scroll_to_channel",
     "ui_open_piano_roll_for_channel",
     "ui_show_picker",
     "ui_hint",
+    "ui_browser_navigate",
+    "ui_browser_select",
+    "ui_snap_mode",
     "plugin_show_editor",
     "channel_trigger_note",
     "playlist_select_tool",
@@ -83,6 +124,7 @@ _MANUAL_TOOLS = frozenset({
     "mixer_listen",
     "mixer_compare_masking",
     "mixer_peak_watch",
+    "mixer_analyze_sections",
     "fl_call_raw",
     "fl_batch",
 })
@@ -101,6 +143,7 @@ class JournalEntry:
     error: str | None = None
     rolled_back: bool = False
     note: str | None = None
+    from_prior_session: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -120,7 +163,61 @@ class JournalEntry:
             out["error"] = self.error
         if self.note:
             out["note"] = self.note
+        if self.from_prior_session:
+            out["from_prior_session"] = True
         return out
+
+    def to_json(self) -> dict[str, Any]:
+        out = self.as_dict()
+        out["checkpoint"] = self.checkpoint
+        out["error"] = self.error
+        out["note"] = self.note
+        out["inverse"] = [self.inverse[0], self.inverse[1]] if self.inverse else None
+        return out
+
+    @classmethod
+    def from_json(cls, data: Any) -> JournalEntry | None:
+        """Rebuild an entry from `to_json` output, or None when it isn't valid."""
+        if not isinstance(data, dict):
+            return None
+        entry_id, tool, strategy = data.get("id"), data.get("tool"), data.get("strategy")
+        if isinstance(entry_id, bool) or not isinstance(entry_id, int) or entry_id < 1:
+            return None
+        if not isinstance(tool, str) or not tool or not isinstance(strategy, str) or strategy not in _STRATEGIES:
+            return None
+        args = data.get("args")
+        inverse = data.get("inverse")
+        parsed_inverse: tuple[str, dict[str, Any]] | None = None
+        if inverse is not None:
+            if isinstance(inverse, dict):
+                inverse = [inverse.get("action"), inverse.get("params")]
+            if (not isinstance(inverse, (list, tuple)) or len(inverse) != 2
+                    or not isinstance(inverse[0], str) or not isinstance(inverse[1], dict)):
+                return None
+            parsed_inverse = (inverse[0], dict(inverse[1]))
+        if strategy == "inverse" and parsed_inverse is None:
+            return None
+
+        def _opt_str(key: str) -> str | None:
+            value = data.get(key)
+            return value if isinstance(value, str) and value else None
+
+        checkpoint = _opt_str("checkpoint")
+        if strategy == "checkpoint" and checkpoint is None:
+            return None
+        return cls(
+            id=entry_id,
+            timestamp=str(data.get("timestamp") or ""),
+            tool=tool,
+            args=args if isinstance(args, dict) else {},
+            ok=bool(data.get("ok", True)),
+            strategy=strategy,
+            checkpoint=checkpoint,
+            inverse=parsed_inverse,
+            error=_opt_str("error"),
+            rolled_back=bool(data.get("rolled_back", False)),
+            note=_opt_str("note"),
+        )
 
 
 def _summarize_args(args: dict[str, Any]) -> dict[str, Any]:
@@ -161,6 +258,11 @@ def _extract_strategy(
             return "manual", None, None, "Saved a local patch snapshot file; FL Studio state was not modified."
     if isinstance(args, dict) and args.get("dry_run") is True:
         return "noop", None, None, "Dry-run preview made no edits."
+    if tool == "mixer_fit_eq2_master" and not has_checkpoint and (
+        not (isinstance(args, dict) and args.get("apply") is True)
+        or (isinstance(result, dict) and not result.get("applied"))
+    ):
+        return "noop", None, None, "Plan-only EQ2/Limiter fit made no edits."
     if isinstance(result, dict):
         if result.get("dry_run") is True:
             return "noop", None, None, "Dry-run preview made no edits."
@@ -233,14 +335,179 @@ def _first_loaded_slot(result: Any) -> int | None:
     return None
 
 
-class ActionJournal:
-    """Thread-safe bounded in-memory log of mutating tool calls."""
+def default_journal_path() -> Path:
+    """Where the MCP server keeps its persistent journal: `<bridge dir>/action_journal.json`."""
+    from .paths import bridge_dir
 
-    def __init__(self, max_entries: int = DEFAULT_MAX_ENTRIES) -> None:
+    return bridge_dir() / "action_journal.json"
+
+
+def _resolve_persist_path(persist_path: str | Path | None) -> Path | None:
+    if persist_path is not None and str(persist_path).strip():
+        return Path(persist_path).expanduser()
+    env = os.environ.get(JOURNAL_PATH_ENV, "").strip()
+    if env:
+        return Path(os.path.expandvars(env)).expanduser()
+    return None
+
+
+def _quarantine(path: Path, reason: str) -> Path | None:
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    target = path.with_name(f"{path.name}.corrupt-{stamp}")
+    try:
+        os.replace(path, target)
+    except OSError as exc:
+        log.warning("Action journal %s is unreadable (%s) and could not be moved aside: %s", path, reason, exc)
+        return None
+    log.warning("Action journal %s is unreadable (%s); moved it to %s", path, reason, target)
+    return target
+
+
+class ActionJournal:
+    """Thread-safe bounded log of mutating tool calls, optionally persisted to disk.
+
+    `persist_path` (or the `FLMCP_JOURNAL_PATH` environment variable) turns on
+    persistence; without either the journal stays in memory. The server passes
+    `default_journal_path()`.
+    """
+
+    def __init__(
+        self,
+        max_entries: int = DEFAULT_MAX_ENTRIES,
+        *,
+        persist_path: str | Path | None = None,
+        persist: bool = True,
+    ) -> None:
         self._lock = Lock()
         self._entries: deque[JournalEntry] = deque(maxlen=max(1, max_entries))
         self._next_id = 1
         self._read_only_tools: set[str] = set()
+        self._persist_path = _resolve_persist_path(persist_path) if persist else None
+        self.quarantined_path: Path | None = None
+        # Set when the persisted file exists but couldn't be read (AV scan, sharing lock):
+        # saving would replace the earlier sessions' history, so saves wait for a re-read.
+        self._load_failed = False
+        self._load_error: str | None = None
+        if self._persist_path is not None:
+            self._load()
+
+    @property
+    def persist_path(self) -> Path | None:
+        return self._persist_path
+
+    # -- persistence -------------------------------------------------------
+
+    def _read_persisted(self) -> tuple[list[JournalEntry], int] | None:
+        """Entries and next id from the persisted file; None when absent or quarantined.
+
+        Raises `OSError` when the file exists but can't be read right now.
+        """
+        path = self._persist_path
+        if path is None:
+            return None
+        try:
+            raw = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None
+        except UnicodeDecodeError:
+            self.quarantined_path = _quarantine(path, "not UTF-8")
+            return None
+        try:
+            data = json.loads(raw)
+        except ValueError as exc:
+            self.quarantined_path = _quarantine(path, f"invalid JSON: {exc}")
+            return None
+        rows = data.get("entries") if isinstance(data, dict) else data
+        if not isinstance(rows, list):
+            self.quarantined_path = _quarantine(path, "no entries list")
+            return None
+        entries = [e for e in (JournalEntry.from_json(row) for row in rows) if e is not None]
+        for entry in entries:
+            entry.from_prior_session = True
+        if len(entries) != len(rows):
+            log.warning("Skipped %d invalid entries in action journal %s", len(rows) - len(entries), path)
+        entries.sort(key=lambda e: e.id)
+        stored_next = data.get("next_id") if isinstance(data, dict) else None
+        next_id = max((e.id for e in entries), default=0) + 1
+        if isinstance(stored_next, int) and not isinstance(stored_next, bool) and stored_next > next_id:
+            next_id = stored_next
+        return entries, next_id
+
+    def _load(self) -> None:
+        try:
+            loaded = self._read_persisted()
+        except OSError as exc:
+            log.warning("Could not read action journal %s (%s); it will not be overwritten until it can be read",
+                        self._persist_path, exc)
+            self._load_failed = True
+            self._load_error = str(exc) or type(exc).__name__
+            return
+        if loaded is None:
+            return
+        entries, next_id = loaded
+        with self._lock:
+            self._entries.extend(entries)
+            self._next_id = next_id
+
+    def _recover_failed_load_locked(self) -> bool:
+        """After a failed initial read, merge the persisted history back in. True when saving is safe.
+
+        Call with `self._lock` held. This session's entries keep their order and are
+        renumbered after the persisted ones, so ids stay unique across sessions.
+        """
+        try:
+            loaded = self._read_persisted()
+        except OSError as exc:
+            self._load_error = str(exc) or type(exc).__name__
+            return False
+        self._load_failed = False
+        self._load_error = None
+        if loaded is None:
+            return True
+        prior, prior_next = loaded
+        current = list(self._entries)
+        offset = max(0, prior_next - min((e.id for e in current), default=prior_next))
+        for entry in current:
+            entry.id += offset
+        self._next_id = max(self._next_id + offset, prior_next)
+        self._entries.clear()
+        self._entries.extend(prior + current)
+        log.info("Merged %d persisted action journal entries after an earlier read failure", len(prior))
+        return True
+
+    def _save_locked(self) -> None:
+        """Write the journal atomically. Call with `self._lock` held; never raises."""
+        path = self._persist_path
+        if path is None:
+            return
+        if self._load_failed and not self._recover_failed_load_locked():
+            log.warning("Not saving action journal %s: the existing file still can't be read (%s), "
+                        "and writing now would replace its history", path, self._load_error)
+            return
+        payload = {
+            "version": JOURNAL_FILE_VERSION,
+            "next_id": self._next_id,
+            "entries": [e.to_json() for e in self._entries],
+        }
+        tmp_name: str | None = None
+        try:
+            body = json.dumps(payload, ensure_ascii=False, default=str, separators=(",", ":"))
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(body)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_name, path)
+            tmp_name = None
+        except (OSError, TypeError, ValueError) as exc:
+            log.warning("Could not save action journal to %s: %s", path, exc)
+        finally:
+            if tmp_name is not None:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
 
     def mark_read_only(self, tool_name: str) -> None:
         with self._lock:
@@ -285,6 +552,7 @@ class ActionJournal:
             )
             self._next_id += 1
             self._entries.append(entry)
+            self._save_locked()
             return entry
 
     def history(
@@ -327,10 +595,23 @@ class ActionJournal:
         }
 
     def clear(self) -> int:
+        """Drop every entry, including the persisted history (even one that couldn't be read)."""
         with self._lock:
             count = len(self._entries)
             self._entries.clear()
+            self._load_failed = False
+            self._save_locked()
             return count
+
+    def mark_rolled_back(self, entry_id: int) -> bool:
+        """Flag one entry as rolled back (persisted). False when the id isn't journaled."""
+        with self._lock:
+            for entry in self._entries:
+                if entry.id == entry_id:
+                    entry.rolled_back = True
+                    self._save_locked()
+                    return True
+        return False
 
     def rollback(
         self,
@@ -339,7 +620,27 @@ class ActionJournal:
         entry_id: int | None = None,
         dry_run: bool = True,
         allow_fl_undo: bool = True,
+        allow_global_undo: bool = False,
+        allow_prior_session: bool = False,
+        skip_blocked: bool = False,
     ) -> dict[str, Any]:
+        """Plan or execute a rollback of the newest active entries.
+
+        Executing stops at the first entry it can't revert (an `fl_undo` entry
+        without the global-undo opt-in, a prior-session entry without
+        `allow_prior_session`, a `manual` entry): reverting older entries
+        underneath a newer edit that stays in place can leave the project in a
+        state that never existed. `skip_blocked=True` skips such entries and
+        keeps going instead.
+
+        `fl_undo` entries step FL's global undo stack, which also reverts manual
+        edits made in FL since the call. They only run when both `allow_fl_undo`
+        and `allow_global_undo` are True; otherwise they are skipped with
+        `reason="global_undo_requires_opt_in"` and a hint. Entries loaded from a
+        prior server session (persisted journal) also require `allow_prior_session=True`
+        so restarting the server and opening a different FL project cannot silently
+        apply track-indexed inverses or checkpoints to the wrong project.
+        """
         if steps is not None and entry_id is not None:
             raise ValueError("Specify either steps or entry_id, not both")
         if entry_id is None:
@@ -364,42 +665,74 @@ class ActionJournal:
         else:
             targets = candidates[:steps]
 
+        global_undo_ok = allow_fl_undo and allow_global_undo
         plan = []
+        needs_opt_in = False
+        needs_prior_opt_in = False
         for entry in targets:
-            actionable = entry.strategy in {"checkpoint", "inverse"} or (
-                entry.strategy == "fl_undo" and allow_fl_undo
+            strategy_ok = entry.strategy in {"checkpoint", "inverse"} or (
+                entry.strategy == "fl_undo" and global_undo_ok
             )
+            prior_blocked = bool(entry.from_prior_session) and not allow_prior_session and entry.strategy != "manual"
+            actionable = strategy_ok and not prior_blocked
             step_info: dict[str, Any] = {
                 "id": entry.id,
                 "tool": entry.tool,
                 "strategy": entry.strategy,
                 "actionable": actionable,
             }
+            if entry.from_prior_session:
+                step_info["from_prior_session"] = True
             if entry.checkpoint:
                 step_info["checkpoint"] = entry.checkpoint
             if entry.inverse:
                 step_info["inverse"] = {"action": entry.inverse[0], "params": entry.inverse[1]}
             if entry.note:
                 step_info["note"] = entry.note
+            if prior_blocked:
+                step_info["requires_opt_in"] = True
+                step_info["reason"] = PRIOR_SESSION_REASON
+                needs_prior_opt_in = True
+            elif entry.strategy == "fl_undo" and allow_fl_undo and not allow_global_undo:
+                step_info["requires_opt_in"] = True
+                step_info["reason"] = GLOBAL_UNDO_REASON
+                needs_opt_in = True
             plan.append(step_info)
 
+        hints = [h for flag, h in ((needs_prior_opt_in, PRIOR_SESSION_HINT), (needs_opt_in, GLOBAL_UNDO_HINT)) if flag]
+        combined_hint = " ".join(hints) if hints else None
+
         if dry_run or not targets:
-            return {
+            preview: dict[str, Any] = {
                 "ok": True,
                 "dry_run": dry_run,
                 "count": len(plan),
                 "plan": plan,
             }
+            if combined_hint:
+                preview["hint"] = combined_hint
+            return preview
 
         client = None
         results: list[dict[str, Any]] = []
+        skipped_ids: list[int] = []
         all_ok = True
+        stopped_at: int | None = None
         for entry, step_info in zip(targets, plan):
             if not step_info["actionable"]:
-                skipped = {**step_info, "ok": False, "skipped": True,
-                           "reason": "Requires manual revert or allow_fl_undo=True."}
+                skipped = {**step_info, "ok": False, "skipped": True}
+                if step_info.get("reason") == PRIOR_SESSION_REASON:
+                    skipped["hint"] = PRIOR_SESSION_HINT
+                elif step_info.get("reason") == GLOBAL_UNDO_REASON:
+                    skipped["hint"] = GLOBAL_UNDO_HINT
+                else:
+                    skipped["reason"] = "Requires manual revert or allow_fl_undo=True."
                 results.append(skipped)
+                skipped_ids.append(entry.id)
                 all_ok = False
+                if not skip_blocked:
+                    stopped_at = entry.id
+                    break
                 continue
             try:
                 if entry.strategy == "checkpoint" and entry.checkpoint:
@@ -410,13 +743,14 @@ class ActionJournal:
                     act, params = entry.inverse
                     outcome = client.call(act, **params)
                     step_ok = not (isinstance(outcome, dict) and outcome.get("ok") is False)
-                else:
+                elif entry.strategy == "fl_undo" and global_undo_ok:
                     client = client or get_client()
                     outcome = client.call("project.undo")
                     step_ok = not (isinstance(outcome, dict) and outcome.get("ok") is False)
+                else:
+                    raise RuntimeError(f"Entry {entry.id} has no usable {entry.strategy} data")
                 if step_ok:
-                    with self._lock:
-                        entry.rolled_back = True
+                    self.mark_rolled_back(entry.id)
                 else:
                     all_ok = False
                 results.append({**step_info, "ok": step_ok, "result": outcome})
@@ -424,16 +758,36 @@ class ActionJournal:
                 all_ok = False
                 results.append({**step_info, "ok": False, "error": str(exc)})
                 break
-        return {
+        out: dict[str, Any] = {
             "ok": all_ok,
             "dry_run": False,
             "count": len(results),
             "results": results,
+            "skipped": skipped_ids,
         }
+        remaining = [e.id for e in targets[len(results):]] if stopped_at is not None else []
+        if remaining:  # stopped early: older entries were left alone
+            out["stopped_at"] = stopped_at
+            out["not_attempted"] = remaining
+            stop_hint = (
+                f"Rollback stopped at entry {stopped_at}, which can't be reverted with these options, so older "
+                "entries were left alone rather than reverted underneath it. Revert it by hand, pass the opt-in "
+                "it needs, or pass skip_blocked=True to skip blocked entries and keep going."
+            )
+            combined_hint = f"{combined_hint} {stop_hint}" if combined_hint else stop_hint
+        if combined_hint:
+            out["hint"] = combined_hint
+        return out
 
 
-_DEFAULT_JOURNAL = ActionJournal()
+_DEFAULT_JOURNAL: ActionJournal | None = None
+_DEFAULT_LOCK = Lock()
 
 
 def get_journal() -> ActionJournal:
-    return _DEFAULT_JOURNAL
+    """The process-wide fallback journal (created on first use)."""
+    global _DEFAULT_JOURNAL
+    with _DEFAULT_LOCK:
+        if _DEFAULT_JOURNAL is None:
+            _DEFAULT_JOURNAL = ActionJournal()
+        return _DEFAULT_JOURNAL

@@ -45,7 +45,7 @@ except ImportError:  # pragma: no cover - exercised only outside FL Studio
 # Configuration
 # ----------------------------------------------------------------------------
 
-BRIDGE_VERSION = "0.9.0"
+BRIDGE_VERSION = "1.0.0"
 PROTOCOL = 2
 MAX_COMMAND_BYTES = 16 * 1024 * 1024
 MAX_BATCH_ACTIONS = 32
@@ -93,6 +93,10 @@ _pending_response = None
 _auto_jobs = []          # pending non-blocking automation jobs (see automation section)
 _auto_state = None       # None, "arm", "start", "roll" or "finish" (see _process_automation)
 _auto_since = 0.0        # monotonic time when _auto_state last changed
+_LAST_PROJECT_LOAD = None    # {"status", "state", "ok", "ts"} from the last OnProjectLoad call
+# Note On/Off arriving on the fLMCP port: None = leave them to FL untouched (default),
+# True = pass them through for the Step Edit cursor, False = swallow them (event.handled).
+_STEP_EDIT_PASSTHROUGH = None
 
 
 # ----------------------------------------------------------------------------
@@ -225,7 +229,17 @@ def _bridge_status():
         "idle_calls": _idle_calls,
         "midi_wakes": _midi_wakes,
         "automation": _auto_state,
+        "last_project_load": _LAST_PROJECT_LOAD,
     }
+
+
+def _heartbeat_status():
+    # The heartbeat carries last_project_load only once FL reported a load, so
+    # older servers see the same keys as before.
+    status = _bridge_status()
+    if status["last_project_load"] is None:
+        del status["last_project_load"]
+    return status
 
 
 def _write_heartbeat(*, force=False, stopped=False):
@@ -236,7 +250,7 @@ def _write_heartbeat(*, force=False, stopped=False):
     _last_heartbeat = now
     try:
         _write_json(HEARTBEAT_FILE, {
-            **_bridge_status(),
+            **_heartbeat_status(),
             "pid": _safe(lambda: os.getpid()),
             "last_id": _last_id,
             "ts": 0 if stopped else time.time(),
@@ -500,9 +514,9 @@ def h_transport_set_tempo(p):
     return {"bpm": mixer.getCurrentTempo() / 1000.0}
 
 
-def _fpt(name):
-    """Resolve an FPT_* constant if it exists; return None otherwise."""
-    return getattr(midi, name, None)
+def _fpt(name, default=None):
+    """Resolve an FPT_* constant if it exists; return `default` otherwise."""
+    return getattr(midi, name, default)
 
 
 def h_transport_tap_tempo(_):
@@ -598,6 +612,36 @@ def h_transport_set_recording_options(p):
     # The ui getters only see a toggle after this callback returns: report the
     # states that were set rather than reading them again.
     return {"changed": changed, "options": current}
+
+
+def h_transport_step_edit(p):
+    """Turn Step Edit on/off (FPT_StepEdit) and choose whether notes arriving on the
+    fLMCP port pass through to FL (and so into the Step Edit cursor)."""
+    global _STEP_EDIT_PASSTHROUGH
+    enabled = p.get("enabled")
+    passthrough = p.get("passthrough_notes")
+    # Passthrough is the bridge's own state: apply it even when Step Edit can't be read.
+    if passthrough is not None:
+        _STEP_EDIT_PASSTHROUGH = bool(passthrough)
+    getter = getattr(ui, "getStepEditMode", None)
+    current = _safe(getter) if getter is not None else None
+    current = None if current is None else bool(current)
+    changed = False
+    if enabled is not None:
+        want = bool(enabled)
+        if current is None:
+            out = _unsupported("Reading Step Edit (ui.getStepEditMode)", "FL Studio 21 (API 28+)")
+            out["passthrough_notes"] = _STEP_EDIT_PASSTHROUGH
+            return out
+        if want != current:
+            fpt = _fpt("FPT_StepEdit")
+            if fpt is None:
+                return _unsupported("midi.FPT_StepEdit", "FL Studio 20+")
+            transport.globalTransport(fpt, 1)
+            changed = True
+        current = want   # the getter lags until this callback returns
+    return {"ok": True, "step_edit": current, "changed": changed,
+            "passthrough_notes": _STEP_EDIT_PASSTHROUGH}
 
 
 def h_transport_jog(p):
@@ -2458,6 +2502,7 @@ def h_automation_record_plugin_param(p):
 # ---- project ---------------------------------------------------------------
 
 def h_project_metadata(_):
+    changed = _safe(general.getChangedFlag) if hasattr(general, "getChangedFlag") else None
     return {
         "version": _safe(general.getVersion),
         "tempo": mixer.getCurrentTempo() / 1000.0,
@@ -2472,7 +2517,7 @@ def h_project_metadata(_):
         "is_recording": transport.isRecording() == 1,
         "loop_mode": "song" if transport.getLoopMode() == 1 else "pattern",
         "metronome": _safe(general.getUseMetronome) if hasattr(general, "getUseMetronome") else None,
-        "has_unsaved_changes": bool(_safe(general.getChangedFlag)) if hasattr(general, "getChangedFlag") else None,
+        "has_unsaved_changes": None if changed is None else bool(changed),
         **{key: _safe(getattr(general, fn)) for key, fn in (
             ("title", "getProjectTitle"), ("author", "getProjectAuthor"), ("genre", "getProjectGenre"))
            if hasattr(general, fn)},
@@ -2521,6 +2566,23 @@ def h_project_save_as(p):
         return {"ok": False, "error": "midi.FPT_SaveNew not available."}
     transport.globalTransport(fpt, 1)
     return {"ok": True, "note": "FL will prompt for a filename"}
+
+
+def h_project_load_status(_):
+    """What FL reported in the last OnProjectLoad callback (None before any load)."""
+    return {"ok": True, "last_project_load": _LAST_PROJECT_LOAD}
+
+
+def h_project_changed_flag(_):
+    """general.getChangedFlag(): 0 = saved, 1 = changed, 2 = changed but auto-saved."""
+    if not hasattr(general, "getChangedFlag"):
+        return _unsupported("The project changed flag (general.getChangedFlag)", "FL Studio with API version 1+")
+    flag = general.getChangedFlag()
+    try:
+        flag = int(flag)
+    except (TypeError, ValueError):
+        flag = 1 if flag else 0
+    return {"ok": True, "changed": bool(flag), "flag": flag}
 
 
 def h_project_undo(_):
@@ -2639,6 +2701,151 @@ def h_ui_show_picker(p):
         raise ValueError("mode must be 'plugin' or 'project'")
     ui.showPicker(mode, int(p.get("category", -1)))
     return {"ok": True, "shown": "plugin" if mode == 0 else "project"}
+
+
+def _browser_focus():
+    out = {}
+    for key, fn in (("caption", "getFocusedNodeCaption"), ("file_type", "getFocusedNodeFileType")):
+        getter = getattr(ui, fn, None)
+        out[key] = _safe(getter) if getter is not None else None
+    return out
+
+
+def _int_param(p, key, default=None):
+    value = p.get(key, default)
+    if value is None:
+        return None
+    if (isinstance(value, bool) or not isinstance(value, (int, float))
+            or not math.isfinite(value) or value != int(value)):
+        raise ValueError("%s must be an integer" % key)
+    return int(value)
+
+
+def h_ui_browser_navigate(p):
+    """Move the browser selection. direction > 0 = next, < 0 = previous (FL's 0),
+    0 = stay; shift expands folders. `tab` < 0 / > 0 switches one browser tab left /
+    right (ui.navigateBrowserTabs takes FPT_Left / FPT_Right, not a signed step)."""
+    direction = _int_param(p, "direction", 0)
+    tab = _int_param(p, "tab")
+    shift = bool(p.get("shift", False))
+    needed = ["getFocusedNodeCaption"]
+    if direction:
+        needed.append("navigateBrowser")
+    if tab:
+        needed.append("navigateBrowserTabs")
+    missing = [name for name in needed if not hasattr(ui, name)]
+    if missing:
+        return _unsupported("Browser navigation (ui.%s)" % ", ui.".join(missing), "FL Studio 20.7+ (API 20+)")
+    out = {"ok": True}
+    if tab:
+        out["tab"] = ui.navigateBrowserTabs(_fpt("FPT_Left", 42) if tab < 0 else _fpt("FPT_Right", 43))
+    if direction:
+        # FL reads 0 as "previous" and > 0 as "next".
+        out["item"] = ui.navigateBrowser(1 if direction > 0 else 0, shift)
+    out["direction"] = direction
+    out["shift"] = shift
+    out.update(_browser_focus())
+    return out
+
+
+_BROWSER_SELECT = {
+    "select": "selectBrowserMenuItem",
+    "preview": "previewBrowserMenuItem",
+    "toggle": "toggleBrowserNode",
+}
+
+
+def h_ui_browser_select(p):
+    """Act on the highlighted browser item: select (click), preview (play) or toggle (expand)."""
+    action = str(p.get("action", "select")).strip().lower()
+    fn_name = _BROWSER_SELECT.get(action)
+    if fn_name is None:
+        raise ValueError("action must be one of: %s" % ", ".join(sorted(_BROWSER_SELECT)))
+    fn = getattr(ui, fn_name, None)
+    if fn is None:
+        return _unsupported("Browser %s (ui.%s)" % (action, fn_name), "FL Studio 20.7+ (API 20+)")
+    fn()
+    out = {"ok": True, "action": action}
+    out.update(_browser_focus())
+    return out
+
+
+# Settable snap modes, in FL's order: (name, midi constant, value in FL 2026's midi.py).
+_SNAP_MODES = (
+    ("line", "Snap_Line", 0),
+    ("cell", "Snap_Cell", 1),
+    ("none", "Snap_None", 3),
+    ("sixth_step", "Snap_SixthStep", 4),
+    ("fourth_step", "Snap_FourthStep", 5),
+    ("third_step", "Snap_ThirdStep", 6),
+    ("half_step", "Snap_HalfStep", 7),
+    ("step", "Snap_Step", 8),
+    ("sixth_beat", "Snap_SixthBeat", 9),
+    ("fourth_beat", "Snap_FourthBeat", 10),
+    ("third_beat", "Snap_ThirdBeat", 11),
+    ("half_beat", "Snap_HalfBeat", 12),
+    ("beat", "Snap_Beat", 13),
+    ("bar", "Snap_Bar", 14),
+    ("events", "Snap_Events", 16),
+    ("markers", "Snap_Markers", 17),
+)
+
+
+def _snap_codes():
+    """[(name, code)] in FL's order, read from midi.py where it defines them."""
+    return [(name, getattr(midi, const, default)) for name, const, default in _SNAP_MODES]
+
+
+def _snap_name(code):
+    for name, value in _snap_codes():
+        if value == code:
+            return name
+    return None
+
+
+def _snap_mode_param(p):
+    """The requested snap code (a midi.Snap_* value or a name like 'half_beat'), or None."""
+    value = p.get("mode")
+    if isinstance(value, str):
+        text = value.strip()
+        if text.lstrip("-").isdigit():
+            value = int(text)
+        else:
+            key = "".join(ch for ch in text.lower() if ch.isalnum())
+            for name, code in _snap_codes():
+                if key in (name.replace("_", ""), "snap" + name.replace("_", "")):
+                    return code
+            raise ValueError("Unknown snap mode %r; use one of: %s"
+                             % (text, ", ".join(name for name, _ in _snap_codes())))
+    mode = _int_param({"mode": value}, "mode")
+    if mode is None:
+        return None
+    if mode not in [code for _, code in _snap_codes()]:
+        raise ValueError("mode %d is not a settable midi.Snap_* value; valid: %s"
+                         % (mode, ", ".join("%d=%s" % (code, name) for name, code in _snap_codes())))
+    return mode
+
+
+def h_ui_snap_mode(p):
+    """Read the global snap mode, and set it when `mode` (a midi.Snap_* value or name) is given."""
+    if not hasattr(ui, "getSnapMode"):
+        return _unsupported("Snap mode (ui.getSnapMode)", "FL Studio 20.7+")
+    previous = _safe(ui.getSnapMode)
+    mode = _snap_mode_param(p)
+    if mode is None:
+        return {"ok": True, "mode": previous, "name": _snap_name(previous)}
+    if hasattr(ui, "setSnapMode"):
+        ui.setSnapMode(mode)
+        how = "absolute"
+    elif hasattr(ui, "snapMode") and _snap_name(previous) is not None:
+        # Relative shift through FL's list, which skips the unused codes (2, 15).
+        order = [code for _, code in _snap_codes()]
+        ui.snapMode(order.index(mode) - order.index(previous))
+        how = "relative"
+    else:
+        return _unsupported("Setting the snap mode (ui.setSnapMode)", "FL Studio 20.7+")
+    # Report the requested mode: readbacks can lag until this callback returns.
+    return {"ok": True, "mode": mode, "name": _snap_name(mode), "previous": previous, "method": how}
 
 
 def h_ui_open_piano_roll(p):
@@ -2846,6 +3053,7 @@ _HANDLERS = {
     "transport.recordingOptions": h_transport_recording_options,
     "transport.setRecordingOptions": h_transport_set_recording_options,
     "transport.jog": h_transport_jog,
+    "transport.stepEdit": h_transport_step_edit,
     # patterns
     "patterns.count": h_patterns_count,
     "patterns.current": h_patterns_current,
@@ -2966,6 +3174,8 @@ _HANDLERS = {
     "project.save": h_project_save,
     "project.saveAs": h_project_save_as,
     "project.undo": h_project_undo,
+    "project.loadStatus": h_project_load_status,
+    "project.changedFlag": h_project_changed_flag,
     "project.redo": h_project_redo,
     "project.undoHistory": h_project_undo_history,
     "project.saveUndo": h_project_save_undo,
@@ -2980,6 +3190,9 @@ _HANDLERS = {
     "ui.openPianoRoll": h_ui_open_piano_roll,
     "ui.selectedChannel": h_ui_selected_channel,
     "ui.scrollToChannel": h_ui_scroll_to_channel,
+    "ui.browserNavigate": h_ui_browser_navigate,
+    "ui.browserSelect": h_ui_browser_select,
+    "ui.snapMode": h_ui_snap_mode,
     # piano roll (stage)
     "pianoroll.addNotes": h_pianoroll_add_notes,
     "pianoroll.addChord": h_pianoroll_add_chord,
@@ -3031,6 +3244,35 @@ def OnIdle():
         _log("idle callback failed: %s" % e)
 
 
+_PROJECT_LOAD_STATES = (("PL_Start", 0, "start"), ("PL_LoadOk", 100, "loaded"),
+                        ("PL_LoadError", 101, "error"))
+
+
+def OnProjectLoad(status):
+    global _LAST_PROJECT_LOAD, _last_heartbeat
+    try:
+        status = int(status)
+        state = "unknown"
+        for name, default, label in _PROJECT_LOAD_STATES:
+            if status == getattr(midi, name, default):
+                state = label
+                break
+        _LAST_PROJECT_LOAD = {
+            "status": status,
+            "state": state,
+            "ok": status == getattr(midi, "PL_LoadOk", 100),
+            "ts": time.time(),
+        }
+        _last_heartbeat = float("-inf")   # publish it in the next heartbeat
+        _write_heartbeat(force=True)
+    except Exception as e:
+        _log("project load callback failed: %s" % e)
+
+
+def _is_note_message(status):
+    return 0x80 <= (status or 0) <= 0x9F
+
+
 def OnMidiMsg(event):
     global _midi_wakes
     try:
@@ -3038,5 +3280,10 @@ def OnMidiMsg(event):
             event.handled = True
             _midi_wakes += 1
             _run_bridge_tick()
+        elif _STEP_EDIT_PASSTHROUGH is not None and _is_note_message(event.status):
+            # True: leave notes unhandled so FL routes them into the Step Edit cursor.
+            # False (transport_step_edit(passthrough_notes=False)): swallow them.
+            # None (default): untouched, so shared ports keep working.
+            event.handled = not _STEP_EDIT_PASSTHROUGH
     except Exception as e:
         _log("MIDI callback failed: %s" % e)

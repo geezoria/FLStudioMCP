@@ -119,6 +119,37 @@ async def reads(c: Check) -> dict[str, dict]:
     return seen
 
 
+# Read-only calls to v1.0 bridge handlers. Older FL builds answer a structured
+# ok=False "not available" (recorded as N/A); an older bridge raises "unknown action".
+V1_BRIDGE_READS: tuple[tuple[str, dict[str, Any], Any], ...] = (
+    ("project.loadStatus", {}, lambda d: "last_project_load" in d),
+    ("project.changedFlag", {}, lambda d: d.get("flag") in (0, 1, 2) and isinstance(d.get("changed"), bool)),
+    ("ui.snapMode", {}, lambda d: "mode" in d and "previous" not in d),
+    ("ui.browserNavigate", {"direction": 0}, lambda d: d.get("direction") == 0 and "item" not in d),
+    ("transport.stepEdit", {}, lambda d: d.get("changed") is False and "passthrough_notes" in d),
+)
+
+
+async def v1_bridge_reads(c: Check) -> None:
+    """Read-only checks of the v1.0 bridge handlers through fl_call_raw (no state changes)."""
+    for action, params, check in V1_BRIDGE_READS:
+        label = f"bridge {action}"
+        data = await c.call("fl_call_raw", action=action, params=params)
+        if "_error" in data and "unknown action" in data["_error"].lower():
+            c.record(label, False, "bridge predates this handler: run `flmcp install` and restart FL", "N/A")
+            continue
+        if "_error" in data:
+            c.record(label, False, data["_error"].splitlines()[0])
+        elif data.get("ok") is False:
+            reason = str(data.get("error") or data.get("hint") or data)
+            unsupported = any(s in reason.lower() for s in NOT_SUPPORTED)
+            c.record(label, False, reason, "N/A" if unsupported else None)
+        elif not check(data):
+            c.record(label, False, "unexpected result: " + json.dumps(data)[:120])
+        else:
+            c.record(label, True)
+
+
 async def mixing_roundtrip(c: Check) -> None:
     """Exercise section cleanup and real checkpoint rollback in the scratch project."""
     original = await c.call("fl_call_raw", action="arrangement.selectionStatus")
@@ -396,6 +427,7 @@ async def main(args: argparse.Namespace) -> int:
         if args.flp:
             await c.expect("project_inspect_flp", lambda d: d["ppq"] > 0 and not d["warnings"], path=args.flp)
         seen = await reads(c)
+        await v1_bridge_reads(c)
         await c.expect("fl_batch", lambda d: len(d["results"]) == 2 and all(r["ok"] for r in d["results"]),
                        actions=[{"action": "transport.status"}, {"action": "project.metadata"}])
         await c.expect("mixer_apply_chain", lambda d: bool(d["plan"]), track=1, chain="vocal_clean")

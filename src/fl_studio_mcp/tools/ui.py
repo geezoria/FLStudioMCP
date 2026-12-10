@@ -13,6 +13,48 @@ from ._meta import ToolRegistrar
 WindowName = Literal["mixer", "channel_rack", "playlist", "piano_roll", "browser",
                      "plugin", "plugin_generator", "plugin_effect"]
 
+# FL 2026 `midi.py` Snap_* values (Snap_Default = -2 and the 2/15 gaps are not settable modes).
+SNAP_MODES: dict[str, int] = {
+    "line": 0,           # Snap_Line
+    "cell": 1,           # Snap_Cell
+    "none": 3,           # Snap_None
+    "sixth_step": 4,     # Snap_SixthStep
+    "fourth_step": 5,    # Snap_FourthStep
+    "third_step": 6,     # Snap_ThirdStep
+    "half_step": 7,      # Snap_HalfStep
+    "step": 8,           # Snap_Step
+    "sixth_beat": 9,     # Snap_SixthBeat
+    "fourth_beat": 10,   # Snap_FourthBeat
+    "third_beat": 11,    # Snap_ThirdBeat
+    "half_beat": 12,     # Snap_HalfBeat
+    "beat": 13,          # Snap_Beat
+    "bar": 14,           # Snap_Bar
+    "events": 16,        # Snap_Events
+    "markers": 17,       # Snap_Markers
+}
+
+
+def snap_mode_code(mode: int | str) -> int:
+    """A valid `midi.Snap_*` code from a code or a name like 'beat', 'half_beat' or 'Half Beat'."""
+    if isinstance(mode, bool):
+        raise ValueError("mode must be a snap mode name or a midi.Snap_* integer code")
+    if isinstance(mode, str):
+        text = mode.strip()
+        if text.lstrip("-").isdigit():
+            mode = int(text)
+        else:
+            key = "".join(ch for ch in text.casefold() if ch.isalnum())
+            for name, code in SNAP_MODES.items():
+                if key in (name.replace("_", ""), f"snap{name.replace('_', '')}"):
+                    return code
+            raise ValueError(f"Unknown snap mode {text!r}; use one of: {', '.join(SNAP_MODES)}")
+    if not isinstance(mode, int):
+        raise ValueError("mode must be a snap mode name or a midi.Snap_* integer code")
+    if mode not in SNAP_MODES.values():
+        valid = ", ".join(f"{code}={name}" for name, code in SNAP_MODES.items())
+        raise ValueError(f"Invalid snap mode code {mode}; valid codes: {valid}")
+    return mode
+
 
 def register(tools: ToolRegistrar) -> None:
     @tools.read("Get Focused FL Studio Window")
@@ -133,3 +175,57 @@ def register(tools: ToolRegistrar) -> None:
         not alter audio or undo history; raises if `channel` is out of range.
         """
         return get_client().call("ui.scrollToChannel", channel=channel)
+
+    @tools.write("Navigate FL Studio Browser")
+    def ui_browser_navigate(
+        direction: Annotated[
+            int,
+            Field(description="Step through the FL Studio Browser list: positive = next item (e.g. 1), negative = previous item (e.g. -1), 0 = read currently focused item without moving."),
+        ] = 0,
+        shift: Annotated[
+            bool,
+            Field(description="If True, expand or collapse folder nodes while navigating (default False)."),
+        ] = False,
+        tab: Annotated[
+            int | None,
+            Field(description="Optional Browser tab switch before moving: negative = previous tab (FL's FPT_Left), positive = next tab (FPT_Right), 0 or None = stay on the current tab. Only the sign matters: one tab per call."),
+        ] = None,
+    ) -> dict[str, Any]:
+        """Move selection inside FL Studio's Browser panel and read back the focused node caption and file type.
+
+        Pair with `ui_browser_select` to preview audio samples, expand folders, or load the focused
+        preset/score item, and with `ui_show_window(name='browser')` to ensure the Browser is open.
+        Returns a structured `ok=False` unsupported response on older FL versions lacking the API.
+        """
+        return get_client().call("ui.browserNavigate", direction=direction, shift=shift, tab=tab)
+
+    @tools.write("Select or Preview Browser Item")
+    def ui_browser_select(
+        action: Annotated[
+            Literal["select", "preview", "toggle"],
+            Field(description="Action on the currently highlighted FL Studio Browser node: 'select' (trigger/open), 'preview' (audition audio sample), or 'toggle' (expand/collapse folder)."),
+        ] = "select",
+    ) -> dict[str, Any]:
+        """Trigger, preview, or toggle the currently highlighted item in FL Studio's Browser panel.
+
+        Use after positioning focus with `ui_browser_navigate`. Returns the resulting focused node
+        caption and file type (or a structured unsupported response if the running FL version lacks
+        the corresponding `ui.*Browser*` function).
+        """
+        return get_client().call("ui.browserSelect", action=action)
+
+    @tools.write("Get or Set Global Snap Mode", idempotent=True)
+    def ui_snap_mode(
+        mode: Annotated[
+            int | str | None,
+            Field(description="Snap mode to set, as a name or FL's `midi.Snap_*` code: 'line' 0, 'cell' 1, 'none' 3, 'sixth_step' 4, 'fourth_step' 5, 'third_step' 6, 'half_step' 7, 'step' 8, 'sixth_beat' 9, 'fourth_beat' 10, 'third_beat' 11, 'half_beat' 12, 'beat' 13, 'bar' 14, 'events' 16, 'markers' 17. Other codes (2, 15...) are rejected. Omit/None to read the current snap mode."),
+        ] = None,
+    ) -> dict[str, Any]:
+        """Read or set FL Studio's global grid snap mode (`ui.getSnapMode` / `ui.setSnapMode`).
+
+        Useful before Step Edit note entry (`transport_step_edit`) or quantized timeline edits so
+        grid divisions match the intended rhythm (a step is a 16th note at 4 steps per beat).
+        Returns `mode` (code) and `name` when reading, plus `previous` and `method` when setting.
+        """
+        code = None if mode is None else snap_mode_code(mode)
+        return get_client().call("ui.snapMode", mode=code)

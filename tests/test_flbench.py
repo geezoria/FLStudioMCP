@@ -1,0 +1,194 @@
+"""FLBench: registry shape, filtering, Markdown output and a full offline run."""
+
+from __future__ import annotations
+
+import collections
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from fl_studio_mcp import flbench
+from fl_studio_mcp.flbench import BENCHMARK_TASKS, CATEGORIES, format_markdown_report, run_flbench
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_registry_has_50_unique_tasks_in_10_categories() -> None:
+    assert len(BENCHMARK_TASKS) == 50
+    ids = [t.id for t in BENCHMARK_TASKS]
+    assert len(set(ids)) == 50
+    counts = collections.Counter(t.category for t in BENCHMARK_TASKS)
+    assert set(counts) == set(CATEGORIES)
+    assert len(CATEGORIES) == 10
+    assert set(flbench.CATEGORY_TITLES) == set(CATEGORIES)
+    assert all(n == 5 for n in counts.values())
+    for task in BENCHMARK_TASKS:
+        assert task.id.startswith(task.category + ".")
+        assert task.title and callable(task.run)
+
+
+def test_v1_categories_cover_the_new_engines() -> None:
+    ids = {t.id for t in BENCHMARK_TASKS}
+    assert {
+        "v1_compiler.patch_mine_index_search", "v1_compiler.flp_tx_lifecycle", "v1_compiler.fsc_roundtrip",
+        "v1_compiler.ev234_automation", "v1_compiler.win_loopback_contract",
+        "v1_production.oneshot_synth", "v1_production.drum_transcribe_swing", "v1_production.ears_pro_eq2_png",
+        "v1_production.project_memory_sidecar", "v1_production.persistent_journal_and_console",
+    } <= ids
+
+
+def test_tasks_see_sandboxed_patch_mine_and_checkpoint_paths(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, str | None] = {}
+
+    def probe(tmp: Path) -> dict:
+        for key in ("FLMCP_PATCH_MINE_DB", "FLMCP_CHECKPOINT_DIR", "FLMCP_JOURNAL_PATH"):
+            seen[key] = os.environ.get(key)
+        return {}
+
+    fake = flbench.BenchmarkTask("v1_compiler.probe", "v1_compiler", "Probe", probe)
+    monkeypatch.setattr(flbench, "BENCHMARK_TASKS", (fake,))
+    monkeypatch.setenv("FLMCP_PATCH_MINE_DB", "C:/real/patch_mine.sqlite3")
+    report = run_flbench()
+    assert report["passed"] == 1
+    assert seen["FLMCP_PATCH_MINE_DB"].endswith("_patch_mine.sqlite3") and "flbench_" in seen["FLMCP_PATCH_MINE_DB"]
+    assert seen["FLMCP_CHECKPOINT_DIR"].endswith("_checkpoints") and "flbench_" in seen["FLMCP_CHECKPOINT_DIR"]
+    assert seen["FLMCP_JOURNAL_PATH"] is None
+    assert os.environ["FLMCP_PATCH_MINE_DB"] == "C:/real/patch_mine.sqlite3"
+
+
+def test_category_and_task_filters() -> None:
+    report = run_flbench(categories=["composition"])
+    assert report["total"] == 5
+    assert set(report["by_category"]) == {"composition"}
+    assert all(r["category"] == "composition" for r in report["results"])
+
+    one = run_flbench(task_ids=["reliability.action_journal"])
+    assert one["total"] == 1 and one["results"][0]["id"] == "reliability.action_journal"
+
+    with pytest.raises(ValueError, match="Unknown categories"):
+        run_flbench(categories=["nope"])
+    with pytest.raises(ValueError, match="Unknown task ids"):
+        run_flbench(task_ids=["nope.task"])
+
+
+def test_failures_are_captured_not_raised(monkeypatch: pytest.MonkeyPatch) -> None:
+    def boom(tmp: Path) -> dict:
+        flbench._check(False, "deliberate")
+        return {}
+
+    fake = flbench.BenchmarkTask("composition.fake", "composition", "Fake", boom)
+    monkeypatch.setattr(flbench, "BENCHMARK_TASKS", (fake,))
+    report = run_flbench()
+    assert report["ok"] is False and report["failed"] == 1 and report["pass_rate"] == 0.0
+    row = report["results"][0]
+    assert row["passed"] is False and "deliberate" in row["error"]
+    md = format_markdown_report(report)
+    assert "### Failures" in md and "deliberate" in md
+
+
+def test_markdown_report_formats_cleanly() -> None:
+    report = run_flbench(categories=["sound_design"])
+    md = format_markdown_report(report)
+    assert md.startswith("## FLBench")
+    assert "5/5 tasks passed (100.0%)" in md
+    assert "| Sound design | 5/5 | 100.0% |" in md
+    assert md.count("✅") == 5 and "❌" not in md
+    for line in md.splitlines():
+        if line.startswith("|"):
+            assert line.endswith("|")
+    json.dumps(report)  # the report is JSON-serialisable
+
+
+def test_full_run_is_50_of_50() -> None:
+    report = run_flbench()
+    failures = {r["id"]: r["error"] for r in report["results"] if not r["passed"]}
+    assert not failures, failures
+    assert report["ok"] is True
+    assert report["total"] == 50 and report["passed"] == 50 and report["failed"] == 0
+    assert report["pass_rate"] == 100.0
+    assert set(report["by_category"]) == set(CATEGORIES)
+    assert report["total_ms"] < 120_000
+
+
+def test_cli_markdown_and_strict(tmp_path: Path) -> None:
+    out = tmp_path / "report.json"
+    proc = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "run_flbench.py"), "--category", "reliability",
+         "--task", "reliability.action_journal", "--json", str(out), "--markdown", "--strict"],
+        capture_output=True, text=True, encoding="utf-8", timeout=300,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "## FLBench" in proc.stdout
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert data["total"] == 1 and data["passed"] == 1
+
+
+def test_strict_fails_when_filters_select_nothing(tmp_path: Path) -> None:
+    # The category and the task don't overlap: 0/0 must not pass as green.
+    proc = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "run_flbench.py"), "--category", "composition",
+         "--task", "reliability.action_journal", "--strict"],
+        capture_output=True, text=True, encoding="utf-8", timeout=300,
+    )
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "0/0 passed" in proc.stdout
+    assert flbench.strict_exit_code({"failed": 0, "total": 0}) == 1
+    assert flbench.strict_exit_code({"failed": 0, "total": 3}) == 0
+    assert flbench.strict_exit_code({"failed": 1, "total": 3}) == 1
+
+
+def test_module_entrypoint_prints_json_only() -> None:
+    env = {**os.environ, "PYTHONPATH": str(ROOT / "src")}
+    proc = subprocess.run(
+        [sys.executable, "-m", "fl_studio_mcp.flbench", "--json", "--task", "reliability.action_journal", "--strict"],
+        capture_output=True, text=True, encoding="utf-8", timeout=300, env=env,
+    )
+    assert proc.returncode == 0, proc.stderr
+    report = json.loads(proc.stdout)
+    assert report["total"] == 1 and report["passed"] == 1
+
+    bad = subprocess.run(
+        [sys.executable, "-m", "fl_studio_mcp.flbench", "--json", "--category", "nope"],
+        capture_output=True, text=True, encoding="utf-8", timeout=300, env=env,
+    )
+    assert bad.returncode == 2 and "Unknown categories" in bad.stderr and not bad.stdout.strip()
+
+
+def test_fl_run_benchmark_runs_isolated_from_the_server(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from anyio import run
+    from mcp.client import Client
+
+    from fl_studio_mcp import action_journal, bridge_client, mix_session
+    from fl_studio_mcp.server import build_app
+
+    monkeypatch.setenv("FLMCP_TOOLSETS", "all")
+    monkeypatch.delenv("FLMCP_DISABLE_TOOLS", raising=False)
+    monkeypatch.setenv("FLMCP_BRIDGE_DIR", str(tmp_path / "live_bridge"))
+    monkeypatch.setattr(bridge_client, "_singleton", None)
+
+    # Running FLBench inside the server process is exactly what must not happen.
+    def in_process(**_kw: object) -> dict:
+        raise AssertionError("FLBench ran inside the MCP server process")
+
+    monkeypatch.setattr(flbench, "run_flbench", in_process)
+    env_before = dict(os.environ)
+    bridge_before = bridge_client.get_client().bridge_dir
+    globals_before = (action_journal.get_client, mix_session.restore)
+
+    async def exercise() -> tuple:
+        async with Client(build_app()) as client:
+            res = await client.call_tool("fl_run_benchmark", {"task_ids": ["reliability.action_journal"]})
+            bad = await client.call_tool("fl_run_benchmark", {"categories": ["nope"]})
+            return res, bad
+
+    res, bad = run(exercise)
+    assert not res.is_error, res.content[0].text
+    assert res.structured_content["total"] == 1 and res.structured_content["passed"] == 1
+    assert bad.is_error and "Unknown categories" in bad.content[0].text
+    assert dict(os.environ) == env_before
+    assert bridge_client.get_client().bridge_dir == bridge_before
+    assert (action_journal.get_client, mix_session.restore) == globals_before

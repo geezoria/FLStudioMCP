@@ -531,3 +531,59 @@ def register(tools: ToolRegistrar) -> None:
             "length_bars": length_bars,
             "dest_time_bars": dest_time_bars,
         }], channel=channel, pattern=pattern)
+
+    @tools.write("Export Piano Roll Score (.fsc)", destructive=True)
+    def piano_roll_export_fsc(
+        output_path: Annotated[
+            str,
+            Field(description="Destination file path; must end in `.fsc`. Missing parent folders are created."),
+        ],
+        notes: Annotated[
+            list[dict[str, Any]],
+            Field(description="Notes: {midi 0..127, position via position_ticks | time_bars/start_bar (0-based bars) | time (quarter notes), length via length_ticks | duration_bars/length_bars | duration (quarter notes, default 1), optional velocity 0..1, pan -1..1, color 0..15}."),
+        ],
+        ppq: Annotated[
+            int,
+            Field(description="Ticks per quarter note written to the score header (default 96, FL's default)."),
+        ] = 96,
+        beats_per_bar: Annotated[
+            float,
+            Field(description="Quarter notes per bar for bar-based positions (default 4.0)."),
+        ] = 4.0,
+        channel: Annotated[
+            int,
+            Field(description="Default 0-based channel number stored in each note record when a note has no `channel` key (default 0)."),
+        ] = 0,
+        overwrite: Annotated[
+            bool,
+            Field(description="If True (default), replace an existing `.fsc` at `output_path`."),
+        ] = True,
+    ) -> dict[str, Any]:
+        """Write notes to a native FL Studio Score file (`.fsc`) offline, verified by re-parsing the bytes before an atomic write.
+
+        Works without FL Studio or the piano-roll script. Load the result in FL via the Piano
+        roll's File > Load score menu or drag it from the Browser. Use `piano_roll_import_fsc`
+        to read scores back.
+        """
+        from .. import fsc_scores
+
+        return fsc_scores.write_fsc(
+            output_path, notes, ppq=ppq, beats_per_bar=beats_per_bar, channel=channel, overwrite=overwrite,
+        )
+
+    @tools.read("Read FL Score (.fsc)")
+    def piano_roll_import_fsc(
+        path: Annotated[
+            str,
+            Field(description="Path to an existing FL Studio Score `.fsc` file (saved from the Piano roll or exported by `piano_roll_export_fsc`)."),
+        ],
+    ) -> dict[str, Any]:
+        """Parse an FL Studio Score (`.fsc`) file offline into note dicts without touching FL Studio.
+
+        Notes carry `midi`, `position_ticks`/`length_ticks`, 0-based `time_bars`/`duration_bars`
+        (4/4), `time`/`duration` in quarter notes, `velocity` 0..1, `pan` -1..1 and FL's
+        slide/porta/color fields. Feed them to `piano_roll_add_notes`. Returns ok=False on errors.
+        """
+        from .. import fsc_scores
+
+        return fsc_scores.read_fsc(path)

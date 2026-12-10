@@ -46,6 +46,17 @@ def test_build_app_does_not_import_audio_deps():
         import fl_studio_mcp.mac_audio_tap
         import fl_studio_mcp.mac_reg
         import fl_studio_mcp.midi_wake
+        import fl_studio_mcp.patch_mine
+        import fl_studio_mcp.audio_synth
+        import fl_studio_mcp.drum_transcribe
+        import fl_studio_mcp.win_process_loopback
+        import fl_studio_mcp.flp_transaction
+        import fl_studio_mcp.flbench
+        import fl_studio_mcp.ears_pro
+        import fl_studio_mcp.project_memory
+        import fl_studio_mcp.fsc_scores
+        import fl_studio_mcp.flp_automation
+        import fl_studio_mcp.session_console
         app_all = build_app()
         os.environ['FLMCP_TOOLSETS'] = 'compact'
         app_compact = build_app()

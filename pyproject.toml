@@ -1,6 +1,6 @@
 [project]
 name = "flmcp-studio"
-version = "0.9.0"
+version = "1.0.0"
 description = "Control FL Studio from MCP clients: compose piano-roll parts, mix with checkpoints, render saved projects, and analyze loudness, stereo image and tonal balance."
 requires-python = ">=3.10"
 readme = "README.md"
@@ -8,7 +8,7 @@ license = { text = "MIT" }
 authors = [{ name = "geezoria" }]
 keywords = ["fl-studio", "fl studio", "mcp", "model-context-protocol", "mcp-server", "midi", "daw", "music-production", "claude", "ai", "llm"]
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 5 - Production/Stable",
     "Environment :: Console",
     "Intended Audience :: End Users/Desktop",
     "License :: OSI Approved :: MIT License",

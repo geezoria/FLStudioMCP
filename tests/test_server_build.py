@@ -25,7 +25,7 @@ def default_toolsets(monkeypatch):
 def test_build_app():
     app = build_app()
     tools = run(app.list_tools)
-    assert len(tools) == 226
+    assert len(tools) == 253
     names = {t.name for t in tools}
     from fl_studio_mcp.tools._toolsets import UNSUPPORTED
     assert names.isdisjoint(UNSUPPORTED)
@@ -91,7 +91,10 @@ def test_mcp_discovery_and_pure_tool():
             assert client.server_info.website_url == "https://github.com/geezoria/FLStudioMCP"
 
             tools = {tool.name: tool for tool in (await client.list_tools()).tools}
-            assert len(tools) == 226
+            assert len(tools) == 253
+            assert (tools["fl_session_console"].meta or {}).get("ui") == {
+                "resourceUri": "ui://flmcp/session-console"
+            }
             for tool in tools.values():
                 assert tool.title and tool.title.strip()
                 assert tool.description and tool.description.strip()
@@ -114,9 +117,16 @@ def test_mcp_discovery_and_pure_tool():
             resources = (await client.list_resources()).resources
             assert {resource.uri for resource in resources} == {
                 "fl://status", "fl://project", "fl://transport", "fl://channels",
-                "fl://mixer", "fl://patterns", "fl://playlist",
+                "fl://mixer", "fl://patterns", "fl://playlist", "ui://flmcp/session-console",
             }
-            assert all(resource.title and resource.mime_type == "application/json" for resource in resources)
+            assert all(
+                resource.title and resource.mime_type == "application/json"
+                for resource in resources if str(resource.uri).startswith("fl://")
+            )
+            console = next(r for r in resources if str(r.uri) == "ui://flmcp/session-console")
+            assert console.title == "fLMCP Session Console"
+            assert console.mime_type == "text/html;profile=mcp-app"
+            assert "version timeline" in (console.description or "")
 
             result = await client.call_tool("gen_chord_notes", {"root": "C4", "quality": "maj"})
             assert not result.is_error
@@ -138,11 +148,26 @@ def test_mcp_prompts_list_and_render():
         "hum_to_melody": ({}, ("voice_record_and_transcribe", "voice_notes_to_piano_roll", "piano_roll_read")),
         "flip_song_to_dnb": (
             {"path": r"C:\Music\Example track.wav"},
-            (r"C:\Music\Example track.wav", "audio_analyze", "song_to_dnb_flip", "piano_roll_read"),
+            (r"C:\Music\Example track.wav", "audio_analyze", "song_to_dnb_flip", "piano_roll_read",
+             "audio_remix_to_flp"),
         ),
-        "mix_check": ({}, ("read-only", "mixer_diagnose", "agreement before changing")),
+        "mix_check": ({}, ("read-only", "mixer_diagnose", "agreement before changing", "project_memory_get",
+                           "mixer_analyze_sections", "mixer_fit_eq2_master")),
         "project_overview": ({}, ("read-only", "project_snapshot", "routing")),
+        "version_safe_arrange": (
+            {"project_path": r"C:\Music\Song.flp"},
+            (r"C:\Music\Song.flp", "add drop variation and markers", "project_memory_get", "project_tx_begin",
+             "plugin_patch_mine_search", "project_tx_queue", "project_tx_preview", "confirmation",
+             "project_tx_commit", "project_memory_update"),
+        ),
+        "master_to_reference": (
+            {"reference_path": r"C:\Music\Reference.wav"},
+            (r"C:\Music\Reference.wav", "-14.0 LUFS", "project_memory_get", "mixer_diagnose", "mixer_listen",
+             "mixer_analyze_sections", "mixer_fit_eq2_master", "mixer_auto_match_reference",
+             "audio_loudness_report", "project_memory_update"),
+        ),
     }
+    assert len(workflows) == 8
 
     async def exercise():
         async with Client(build_app()) as client:
@@ -166,24 +191,29 @@ def test_mcp_prompts_list_and_render():
     [
         ("compact", "", 14, {"fl_mixer", "fl_piano_roll", "fl_project", "fl_compose", "fl_search_tools", "fl_enable_toolsets"},
          {"mixer_set_volume", "gen_emit_bassline", "project_new"}),
-        ("lean", "", 61, {"gen_emit_bassline", "gen_compose_companion", "piano_roll_read", "mixer_set_volume", "mixer_listen", "plugin_search_presets", "fl_history", "fl_rollback"},
+        ("lean", "", 63, {"gen_emit_bassline", "gen_compose_companion", "piano_roll_read", "mixer_set_volume", "mixer_listen", "plugin_search_presets", "fl_history", "fl_rollback",
+                          "project_memory_get", "project_memory_update"},
          {"fl_call_raw", "voice_to_piano_roll", "mixer_set_eq_band", "project_save"}),
-        ("mix", "", 73, {"audio_compare_reference", "audio_capture_live", "project_render", "mix_checkpoint_restore",
+        ("mix", "", 77, {"audio_compare_reference", "audio_capture_live", "project_render", "mix_checkpoint_restore",
                          "mix_checkpoint_delete", "mixer_gain_stage", "mixer_apply_chain", "plugin_set_param_value",
                          "plugin_search_presets", "mixer_apply_intent", "mixer_list_intents", "mixer_bulk",
                          "mixer_organize", "mixer_listen", "mixer_compare_masking", "mixer_auto_match_reference",
                          "mixer_auto_unmask", "mixer_setup_sidechain",
-                         "mixer_setup_send", "mixer_auto_fix", "fl_history", "fl_rollback"},
+                         "mixer_setup_send", "mixer_auto_fix", "fl_history", "fl_rollback",
+                         "project_memory_get", "project_memory_update"},
          {"channel_all", "gen_emit_bassline", "project_new"}),
         ("unsupported", "", 13, {"project_new", "plugin_set_preset"}, {"project_render"}),
-        ("all,unsupported", "", 235, {"project_new", "project_render"}, set()),
-        ("core", "", 35, {"transport_tap_tempo", "project_undo", "project_save", "project_audit_flp", "project_diff_flp"},
+        ("all,unsupported", "", 262, {"project_new", "project_render"}, set()),
+        ("core", "", 48, {"transport_tap_tempo", "transport_step_edit", "project_undo", "project_save", "project_audit_flp", "project_diff_flp",
+                          "project_memory_get", "project_memory_update", "project_tx_begin", "project_tx_queue",
+                          "project_tx_preview", "project_tx_commit", "project_tx_abort", "project_versions",
+                          "project_version_diff", "project_version_rollback"},
          {"project_render", "channel_all"}),
-        (" patterns, MIXER ", "", 64, {"pattern_list", "mixer_get_eq", "mixer_organize", "mixer_auto_unmask"},
+        (" patterns, MIXER ", "", 66, {"pattern_list", "mixer_get_eq", "mixer_organize", "mixer_auto_unmask"},
          {"fl_bridge_info", "channel_all", "transport_play"}),
-        ("core, patterns", "project_save, pattern_list", 49, {"pattern_create", "transport_play"},
+        ("core, patterns", "project_save, pattern_list", 62, {"pattern_create", "transport_play"},
          {"project_save", "pattern_list"}),
-        ("all", "fl_ping, gen_chord_notes", 224, {"channel_all"}, {"fl_ping", "gen_chord_notes"}),
+        ("all", "fl_ping, gen_chord_notes", 251, {"channel_all"}, {"fl_ping", "gen_chord_notes"}),
     ],
 )
 def test_toolset_selection(monkeypatch, selection, disabled, count, present, absent):
@@ -358,7 +388,7 @@ def test_tool_schema_and_description_quality(monkeypatch):
     async def exercise():
         async with Client(build_app()) as client:
             tools = (await client.list_tools()).tools
-            assert len(tools) == 235
+            assert len(tools) == 262
             for tool in tools:
                 doc = tool.description or ""
                 assert len(doc) >= 120, f"{tool.name} description too short ({len(doc)} chars)"
@@ -652,3 +682,159 @@ def test_organize_checkpoint_restores_tracks_and_channel_assignments(tmp_path, m
     client.channels[0]["fx_track"] = 1
     assert mix_session.restore(legacy["name"])["ok"]
     assert client.channels[0]["fx_track"] == 1  # The old checkpoint had no channel data.
+
+
+@pytest.mark.parametrize("toolsets, rollback_tool", [("all", "project_version_rollback"), ("compact", "fl_project")])
+def test_session_console_resource_is_csp_hardened(monkeypatch, toolsets, rollback_tool):
+    monkeypatch.setenv("FLMCP_TOOLSETS", toolsets)
+
+    async def exercise():
+        async with Client(build_app(), mode="legacy") as client:
+            result = await client.read_resource("ui://flmcp/session-console")
+            (content,) = result.contents
+            assert content.mime_type == "text/html;profile=mcp-app"
+            html = content.text
+            assert html.lstrip().lower().startswith("<!doctype html")
+            assert "Content-Security-Policy" in html
+            assert "default-src 'none'" in html
+            assert rollback_tool in html
+            meta = content.meta or {}
+            assert meta.get("ui", {}).get("csp") == {"connectDomains": [], "resourceDomains": []}
+
+    run(exercise)
+
+
+def test_session_console_tool_offline(monkeypatch, tmp_path):
+    from fl_studio_mcp.tools import meta as meta_mod
+
+    class Offline:
+        def is_connected(self):
+            return False
+
+        def call(self, *a, **k):
+            raise ConnectionError("offline")
+
+    monkeypatch.setattr(meta_mod, "get_client", lambda: Offline())
+    flp = tmp_path / "Song.flp"
+
+    async def exercise():
+        async with Client(build_app()) as client:
+            res = await client.call_tool("fl_session_console", {"project_path": str(flp), "include_html": True})
+            assert not res.is_error
+            data = res.structured_content
+            assert data["ok"] is True
+            assert data["resource_uri"] == "ui://flmcp/session-console"
+            assert data["bridge"]["connected"] is False
+            assert data["project"]["name"] == "Song"
+            assert data["tools"]["rollback"] == "project_version_rollback"
+            assert "Content-Security-Policy" in data["html"]
+
+    run(exercise)
+
+
+_CONSOLE_STATE_HARNESS = r"""
+const fs = require("fs");
+const html = fs.readFileSync(process.argv[2], "utf8");
+const stateMatch = html.match(/<script type="application\/json" id="flmcp-initial-state">([\s\S]*?)<\/script>/);
+const script = html.slice(html.lastIndexOf("<script>") + 8, html.lastIndexOf("</script>"));
+const posted = [], elements = {}, listeners = [];
+function makeEl(tag) {
+  return {
+    tag, className: "", textContent: "", title: "", value: "35", disabled: false, hidden: false,
+    dataset: {}, style: {}, children: [], listeners: {},
+    classList: { add() {}, remove() {} }, setAttribute() {},
+    appendChild(c) { this.children.push(c); return c; },
+    replaceChildren() { this.children = []; },
+    addEventListener(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); },
+  };
+}
+global.document = {
+  body: makeEl("body"), documentElement: { scrollHeight: 400 },
+  getElementById(id) {
+    if (id === "flmcp-initial-state") return { textContent: stateMatch[1] };
+    return elements[id] || (elements[id] = makeEl("div"));
+  },
+  createElement: makeEl, createElementNS: (_ns, tag) => makeEl(tag),
+};
+const parentObj = {
+  postMessage(msg) {
+    posted.push(msg);
+    if (msg.id == null) return;
+    const reply = { jsonrpc: "2.0", id: msg.id, result: { structuredContent: { ok: true } } };
+    Promise.resolve().then(() => listeners.forEach(fn => fn({ source: parentObj, data: reply })));
+  },
+};
+global.window = { parent: parentObj, addEventListener(ev, fn) { if (ev === "message") listeners.push(fn); } };
+eval(script);
+const tick = () => new Promise(r => setImmediate(() => setImmediate(r)));
+const push = sc => listeners.forEach(fn => fn({ source: parentObj,
+  data: { jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: sc } } }));
+const rows = () => elements["versions"].children;
+const buttons = i => rows()[i].children.filter(c => c.tag === "button");
+const calls = () => posted.filter(m => m.method === "tools/call").map(m => m.params);
+(async () => {
+  await tick();
+  const out = {};
+  out.rootDiffDisabled = buttons(0)[0].disabled;
+  out.childDiffDisabled = buttons(1)[0].disabled;
+  buttons(0)[0].listeners.click[0]();  // a disabled root Diff sends nothing
+  await tick();
+  out.callsAfterRootDiff = calls().length;
+
+  // Arm Rollback, let a telemetry push rebuild the rows, then confirm on the NEW button.
+  buttons(1)[1].listeners.click[0]();
+  out.armedLabel = buttons(1)[1].textContent;
+  push({ resource_uri: "ui://flmcp/session-console", meters: { lufs_integrated: -9 } });
+  out.armedAfterPush = buttons(1)[1].textContent;
+  buttons(1)[1].listeners.click[0]();
+  await tick();
+  out.rollbackCalls = calls().map(c => c.arguments.action);
+
+  // Compact -> flat: the stale router actions must be dropped, not merged.
+  push({ resource_uri: "ui://flmcp/session-console",
+         tools: { refresh: "fl_session_console", diff: "project_version_diff",
+                  rollback: "project_version_rollback", morph: "plugin_patch_morph",
+                  checkpoint_rollback: "fl_rollback" }, tool_actions: {} });
+  elements["refresh"].listeners.click[0]();
+  await tick();
+  out.flatRefresh = calls().slice(-1)[0];
+  console.log(JSON.stringify(out));
+  process.exit(0);
+})();
+"""
+
+
+@pytest.mark.skipif(__import__("shutil").which("node") is None, reason="node not installed")
+def test_session_console_root_diff_armed_state_and_flat_switch(tmp_path):
+    import subprocess
+
+    from fl_studio_mcp import session_console
+    from fl_studio_mcp.tools.meta import console_tool_actions, console_tool_names
+
+    html = session_console.build_console_html({
+        "project": {"name": "Track", "path": "/tmp/Track.flp"},
+        "versions": [{"id": "v0001", "parent": None, "label": "Start"},
+                     {"id": "v0002", "parent": "v0001", "label": "Drop"}],
+        "tools": console_tool_names(True),
+        "tool_actions": console_tool_actions(True),
+    })
+    script = html.rsplit("<script>", 1)[1].split("</script>", 1)[0]
+    (tmp_path / "console.js").write_text(script, encoding="utf-8")
+    check = subprocess.run(["node", "--check", str(tmp_path / "console.js")], capture_output=True, text=True, timeout=60)
+    assert check.returncode == 0, check.stderr
+
+    page = tmp_path / "page.html"
+    page.write_text(html, encoding="utf-8")
+    harness = tmp_path / "harness.js"
+    harness.write_text(_CONSOLE_STATE_HARNESS, encoding="utf-8")
+    proc = subprocess.run(["node", str(harness), str(page)], capture_output=True, text=True,
+                          timeout=15, encoding="utf-8")
+    assert proc.returncode == 0, proc.stderr
+    out = json.loads(proc.stdout)
+
+    assert out["rootDiffDisabled"] is True and out["childDiffDisabled"] is False
+    assert out["callsAfterRootDiff"] == 0
+    assert out["armedLabel"] == "Confirm?" and out["armedAfterPush"] == "Confirm?"
+    # The confirm survived the re-render: rollback, then the quiet refresh that follows it.
+    assert out["rollbackCalls"] == ["version_rollback", "session_console"]
+    assert out["flatRefresh"] == {"name": "fl_session_console", "arguments": {"project_path": "/tmp/Track.flp"}}

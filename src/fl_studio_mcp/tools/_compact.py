@@ -1,6 +1,6 @@
 """Compact domain router tools (default `FLMCP_TOOLSETS=compact`).
 
-Collapses the full 226-tool catalog into 10 domain router tools plus the 4 core
+Collapses the full 253-tool catalog into 10 domain router tools plus the 4 core
 discovery tools (14 tools total, ~7.3k tokens instead of ~76k — 90% smaller), while preserving
 strict Pydantic argument validation, JSON Schema `enum` discovery, accurate MCP
 annotations, `ToolError` reporting, and session action journaling.
@@ -132,7 +132,8 @@ ROUTER_DEFS: tuple[RouterDef, ...] = (
             "stereo separation, 3-band EQ in Hz/dB, routing/sends, FX slots and `.fst` loading, "
             "peak meters, Mix Doctor diagnosis/auto-fix, live loopback listen, closed-loop reference "
             "matching (`auto_match_reference`) and auto-unmasking (`auto_unmask`), gain staging, "
-            "bulk/organize, FX intents/chains, sidechain/sends, and rollback checkpoints."
+            "bulk/organize, FX intents/chains, sidechain/sends, EQ 2 master fits (`fit_eq2_master`), "
+            "section analysis, and rollback checkpoints."
         ),
         when_to_use=(
             "Use for every Mixer-track edit, mixing workflow, live mix loudness/masking check, and "
@@ -163,7 +164,7 @@ ROUTER_DEFS: tuple[RouterDef, ...] = (
             "Search installed plugins and `.fst` presets, map any synth/FX into canonical controls "
             "(`map_controls`), shape sound by musical intent (`shape_sound`), snapshot/mutate/morph "
             "patches (`patch_morph`), read or set parameters in normalized or real units, navigate "
-            "presets, inspect FPC pads, and show plugin editors."
+            "presets, mine saved patches (`patch_mine_search`), inspect FPC pads, and show plugin editors."
         ),
         when_to_use=(
             "Use to query or tweak loaded generator/effect plugins and search `.fst` presets. "
@@ -191,7 +192,7 @@ ROUTER_DEFS: tuple[RouterDef, ...] = (
         purpose=(
             "Read, add, filter-edit, delete, clear, quantize, transpose, humanize, and duplicate "
             "Piano Roll notes (including native FL slide/portamento/color/per-note props), set "
-            "timeline selections, and import/export Standard MIDI (`.mid`) files."
+            "timeline selections, and import/export Standard MIDI (`.mid`) and `.fsc` score files."
         ),
         when_to_use=(
             "Use for direct note-level Piano Roll inspection, editing, and `.mid` file I/O. "
@@ -273,7 +274,8 @@ ROUTER_DEFS: tuple[RouterDef, ...] = (
             "Capture live loopback audio (Windows WASAPI / macOS 14.2+ CoreAudio Process Tap), "
             "compute BS.1770 loudness and reference diffs, separate 4 stems (`separate_stems`) or "
             "compile remix FLPs (`remix_to_flp`), analyze/slice files, index/search local samples "
-            "by key/BPM/similarity (`index_samples`, `search_samples`), run DnB flips, and transcribe voice."
+            "by key/BPM/similarity (`index_samples`, `search_samples`), synthesize one-shots, transcribe "
+            "drum stems, run DnB flips, and transcribe voice."
         ),
         when_to_use=(
             "Use for standalone audio files, 4-stem separation, offline remix FLPs, loudness/reference "
@@ -301,8 +303,9 @@ ROUTER_DEFS: tuple[RouterDef, ...] = (
         purpose=(
             "Inspect project snapshots and metadata, save/undo/redo, CLI render, inspect/audit/diff/"
             "arrange or compile full `.flp` songs offline (`flp_build`), record live automation, "
-            "control FL UI windows/pickers, run batched/raw bridge calls, introspect FL's API, and "
-            "review/roll back session history."
+            "control FL UI windows/pickers, run batched/raw bridge calls, introspect FL's API, "
+            "review/roll back session history, FLP transactions/versions (`tx_*`), project memory, "
+            "and the Session Console."
         ),
         when_to_use=(
             "Use for project-wide state, saving/undo/rollback, offline `.flp` files, live automation "
@@ -395,6 +398,7 @@ def _make_router(
     rdef: RouterDef,
     specs: list[ToolSpec],
     journal: ActionJournal | None,
+    owners: dict[str, list[tuple[str, str]]] | None = None,
 ) -> tuple[Callable[..., Any], str, ToolAnnotations]:
     alias_map, display_alias = _build_alias_map(specs, rdef.prefixes)
     tool_cache: dict[str, Tool] = {}
@@ -430,8 +434,16 @@ def _make_router(
             }
         spec = alias_map.get(key) or alias_map.get(key.lower())
         if spec is None:
+            hint = ""
+            known = owners or {}
+            elsewhere = [
+                (r, a) for r, a in known.get(key) or known.get(key.lower()) or [] if r != rdef.name
+            ]
+            if elsewhere:
+                calls = " or ".join(f"{r}(action={a!r})" for r, a in elsewhere)
+                hint = f" {action!r} belongs to another router: call {calls}."
             raise ToolError(
-                f"Unknown {rdef.name} action {action!r}. Valid actions: {short_list} (or 'help')."
+                f"Unknown {rdef.name} action {action!r}.{hint} Valid actions: {short_list} (or 'help')."
             )
         call_args = dict(args) if args is not None else {}
         if spec.name not in tool_cache:
@@ -504,6 +516,23 @@ def _make_router(
     return router, description, annotations
 
 
+def _router_owners(
+    catalog: dict[str, ToolSpec],
+    *,
+    disabled: set[str],
+    unsupported: set[str],
+    include_unsupported: bool,
+) -> dict[str, list[tuple[str, str]]]:
+    """Map every tool name and short alias to the routers (and actions) that own it."""
+    owners: dict[str, list[tuple[str, str]]] = {}
+    for name, (router, action) in build_router_lookup(
+        catalog, disabled=disabled, unsupported=unsupported, include_unsupported=include_unsupported,
+    ).items():
+        for key in {name, action}:
+            owners.setdefault(key, []).append((router, action))
+    return owners
+
+
 def _run_sync_tool(tool_obj: Tool, call_args: dict[str, Any], ctx: Context | None) -> Any:
     """Validate arguments via the Tool's Pydantic metadata and call the underlying sync function."""
     parsed = tool_obj.fn_metadata.arg_model.model_validate(call_args)
@@ -521,20 +550,33 @@ def register_compact_routers(
     unsupported: set[str],
     include_unsupported: bool,
     journal: ActionJournal | None,
+    only: set[str] | None = None,
 ) -> list[str]:
-    """Register compact domain router tools on `mcp` and return their names."""
+    """Register compact domain router tools on `mcp` and return their names.
+
+    `only` limits registration to those router names (used to re-enable single routers).
+    """
     available = [
         spec for spec in catalog.values()
         if spec.name not in disabled and (include_unsupported or spec.name not in unsupported)
     ]
     enabled_routers: list[str] = []
+    routed: list[tuple[RouterDef, list[ToolSpec]]] = []
     for rdef in ROUTER_DEFS:
-        if rdef.name in disabled:
+        if rdef.name in disabled or (only is not None and rdef.name not in only):
             continue
         members = [s for s in available if rdef.selector(s)]
-        if not members:
-            continue
-        fn, description, annotations = _make_router(rdef, members, journal)
-        mcp.add_tool(fn, name=rdef.name, title=rdef.title, description=description, annotations=annotations)
+        if members:
+            routed.append((rdef, members))
+    owners = _router_owners(catalog, disabled=disabled, unsupported=unsupported,
+                            include_unsupported=include_unsupported)
+    for rdef, members in routed:
+        fn, description, annotations = _make_router(rdef, members, journal, owners)
+        # A router never inherits a member's `_meta`: `fl_session_console`'s UI resource on
+        # the whole `fl_project` router would open the console on every save or undo.
+        mcp.add_tool(
+            fn, name=rdef.name, title=rdef.title, description=description,
+            annotations=annotations,
+        )
         enabled_routers.append(rdef.name)
     return enabled_routers

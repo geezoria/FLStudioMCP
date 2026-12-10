@@ -10,6 +10,7 @@ Run with:
 
 from __future__ import annotations
 
+import logging
 import math
 import sys
 import tempfile
@@ -20,18 +21,22 @@ from pathlib import Path
 
 import numpy as np
 
+# Never print: this module may run as a child of the stdio MCP server.
+log = logging.getLogger(__name__)
+
 try:
     import dearpygui.dearpygui as dpg
 except Exception as e:
-    print(f"Dear PyGui not installed: {e}")
-    print("Run: pip install dearpygui")
+    logging.basicConfig()
+    log.error("Dear PyGui not installed: %s. Run: pip install dearpygui", e)
     sys.exit(1)
 
 try:
     import sounddevice as sd
     import soundfile as sf
 except Exception as e:
-    print(f"sounddevice/soundfile missing: {e}")
+    logging.basicConfig()
+    log.error("sounddevice/soundfile missing: %s", e)
     sys.exit(1)
 
 from .file_bridge import stage_and_run

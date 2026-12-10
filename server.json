@@ -2,18 +2,18 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.geezoria/flmcp",
   "title": "fLMCP — FL Studio",
-  "description": "Control FL Studio 2024–2026: transport, mixer, channels, plugins, piano roll, generators.",
+  "description": "FL Studio 2024–2026: 14 tools/253 capabilities, Patch Mine, FLP transactions, Session Console.",
   "repository": {
     "url": "https://github.com/geezoria/FLStudioMCP",
     "source": "github"
   },
   "websiteUrl": "https://github.com/geezoria/FLStudioMCP",
-  "version": "0.9.0",
+  "version": "1.0.0",
   "packages": [
     {
       "registryType": "pypi",
       "identifier": "flmcp-studio",
-      "version": "0.9.0",
+      "version": "1.0.0",
       "runtimeHint": "uvx",
       "transport": { "type": "stdio" },
       "environmentVariables": [
@@ -40,6 +40,24 @@
           "description": "Seconds to wait for FL Studio per call. Default: 10.",
           "isRequired": false,
           "format": "number"
+        },
+        {
+          "name": "FLMCP_JOURNAL_PERSIST",
+          "description": "Set to 1 to keep the Action Journal (session history and rollback) on disk across server restarts. Default: in memory.",
+          "isRequired": false,
+          "format": "boolean"
+        },
+        {
+          "name": "FLMCP_PATCH_MINE_DB",
+          "description": "Path of the Patch Mine preset index (SQLite). Default: patch_mine.sqlite3 in the bridge folder.",
+          "isRequired": false,
+          "format": "filepath"
+        },
+        {
+          "name": "FLMCP_USER_DATA_DIR",
+          "description": "FL Studio user data folder (Image-Line/FL Studio) if auto-detection from the registry or Documents fails.",
+          "isRequired": false,
+          "format": "filepath"
         }
       ]
     }
