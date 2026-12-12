@@ -62,6 +62,7 @@ LIMITER_PLUGIN = "Fruity Limiter"
 MAX_TOTAL_DB = 6.0
 # Shortest clip `band_spectrum` measures: a blip gives a meaningless 1/3-octave spectrum.
 MIN_SPECTRUM_SECONDS = 0.25
+MAX_ANALYSIS_SECONDS = 1200.0
 Q_RANGE = (0.5, 4.0)
 
 
@@ -181,7 +182,8 @@ def _as_spectrum(value: Any, name: str) -> dict[str, Any] | None:
         return None
     if len(rel) != N_BANDS:
         raise ValueError(f"{name} must have {N_BANDS} band values, got {len(rel)}")
-    return {"relative_db": rel, "valid": valid}
+    return {"relative_db": rel, "valid": valid,
+            "sample_rate": value.get("sample_rate") if isinstance(value, dict) else None}
 
 
 def _genre_bands(target: Any) -> tuple[str, dict[str, float]] | None:
@@ -238,7 +240,8 @@ def spectral_delta_db(current: Any, target: Any) -> dict[str, Any]:
         raise ValueError("No valid analysis bands (sample rate too low?)")
     mean = sum(d * w for d, w in zip(delta, weights)) / sum(weights)
     delta = [(d - mean) if w > 0 else 0.0 for d, w in zip(delta, weights)]
-    return {"centers_hz": list(BAND_CENTERS), "delta_db": delta, "weights": weights, "target": label}
+    return {"centers_hz": list(BAND_CENTERS), "delta_db": delta, "weights": weights, "target": label,
+            "sample_rate": cur.get("sample_rate")}
 
 
 # ---------------------------------------------------------------------------
@@ -298,18 +301,20 @@ def _golden(fn, lo: float, hi: float, iters: int = 28) -> float:
     return (a + b) / 2
 
 
-def _initial_bands(current_bands: Sequence[dict[str, Any]] | None) -> list[dict[str, Any]]:
+def _initial_bands(current_bands: Sequence[dict[str, Any]] | None, nyquist: float) -> list[dict[str, Any]]:
     by_band = {}
     for i, entry in enumerate(current_bands or ()):
         by_band[int(entry.get("band", i + 1))] = entry
     out = []
     for spec in EQ2_LAYOUT:
         given = by_band.get(spec["band"], {})
-        lo_f, hi_f = spec["freq_range"]
+        freq = spec["freq_hz"]
+        if "freq_hz" in given:
+            freq = min(0.95 * nyquist, max(20.0, _finite(given["freq_hz"], "freq_hz")))
         lo_q, hi_q = spec["q_range"]
         out.append({
             "band": spec["band"], "shape": spec["shape"],
-            "freq": min(hi_f, max(lo_f, _finite(given.get("freq_hz", spec["freq_hz"]), "freq_hz"))),
+            "freq": freq,
             "gain": _finite(given.get("gain_db", 0.0), "gain_db"),
             "q": min(hi_q, max(lo_q, _finite(given.get("bw_q", given.get("q", spec["q"])), "bw_q"))),
         })
@@ -330,8 +335,9 @@ def fit_eq2_bands(current: Any, target: Any = None, *,
 
     Guardrails: each gain moves at most ``±max_step_db`` from its current value
     in one call and stays within ``±max_total_db``; Q stays within 0.5–4.0
-    (0.5–1.0 for the shelves); frequencies stay near their home bands. A move is
-    only accepted when it lowers both the damped objective and the RMS error, so
+    (0.5–1.0 for the shelves); frequencies stay near their home bands. A move
+    back into range is mandatory. Subsequent moves lower the damped objective
+    without increasing RMS error, so after this initial correction
     ``history_db`` never rises. ``converged`` is true when the predicted RMS error
     is ``<= tolerance_db``.
     """
@@ -341,6 +347,7 @@ def fit_eq2_bands(current: Any, target: Any = None, *,
         raise ValueError("max_step_db must be in (0, 12]")
     if not 0 < max_total_db <= 18:
         raise ValueError("max_total_db must be in (0, 18]")
+    rate = 44100.0  # Bare deltas and lists have no sample-rate metadata.
     if target is None:
         delta = [_finite(v, "delta") for v in current]
         if len(delta) != N_BANDS:
@@ -350,12 +357,20 @@ def fit_eq2_bands(current: Any, target: Any = None, *,
     else:
         spec = spectral_delta_db(current, target)
         delta, weights, label = spec["delta_db"], spec["weights"], spec["target"]
+        if spec["sample_rate"] is not None:
+            rate = _finite(spec["sample_rate"], "sample_rate")
+            if rate < 4000:
+                raise ValueError("sample_rate must be at least 4000 Hz")
 
-    bands = _initial_bands(current_bands)
-    start = [dict(b) for b in bands]
-    resp = [band_response_db(b["shape"], b["freq"], b["gain"], b["q"]) for b in bands]
-    eq0 = [sum(col) for col in zip(*resp)]
+    start = _initial_bands(current_bands, rate / 2)
+    eq0 = [sum(col) for col in zip(*(band_response_db(b["shape"], b["freq"], b["gain"], b["q"])
+                                   for b in start))]
     base = [d - e for d, e in zip(delta, eq0)]  # spectrum delta with the EQ removed
+    bands = [dict(b) for b in start]
+    for b, spec in zip(bands, EQ2_LAYOUT):
+        lo_f, hi_f = spec["freq_range"]
+        b["freq"] = min(hi_f, max(lo_f, b["freq"]))
+    resp = [band_response_db(b["shape"], b["freq"], b["gain"], b["q"]) for b in bands]
     n = len(bands)
 
     bounds = []
@@ -381,7 +396,8 @@ def fit_eq2_bands(current: Any, target: Any = None, *,
         err, obj = scores(residual, gains)
         return err, obj, r
 
-    err, obj = scores([b + e for b, e in zip(base, eq0)], [b["gain"] for b in bands])
+    before = _weighted_rms(delta, weights)
+    err, obj = scores([b + sum(col) for b, col in zip(base, zip(*resp))], [b["gain"] for b in bands])
     history = [err]
     for _ in range(max(1, int(sweeps))):
         for k, spec in enumerate(EQ2_LAYOUT):
@@ -414,9 +430,11 @@ def fit_eq2_bands(current: Any, target: Any = None, *,
 
     # Round to the values a tool will actually send, then re-check bounds.
     rows, edits = [], []
-    for b, b0, (lo, hi) in zip(bands, start, bounds):
+    for b, b0, (lo, hi), spec in zip(bands, start, bounds, EQ2_LAYOUT):
         gain = min(hi, max(lo, round(b["gain"], 2)))
-        b.update(gain=gain, freq=round(b["freq"], 1), q=round(b["q"], 3))
+        lo_f, hi_f = spec["freq_range"]
+        freq = min(math.floor(hi_f * 10) / 10, max(math.ceil(lo_f * 10) / 10, round(b["freq"], 1)))
+        b.update(gain=gain, freq=freq, q=round(b["q"], 3))
         row = {"band": b["band"], "shape": b["shape"], "freq_hz": b["freq"], "gain_db": gain,
                "bw_q": b["q"], "bandwidth_octaves": round(q_to_octaves(b["q"]), 3),
                "before": {"freq_hz": round(b0["freq"], 1), "gain_db": round(b0["gain"], 2),
@@ -424,13 +442,12 @@ def fit_eq2_bands(current: Any, target: Any = None, *,
                "delta_db": round(gain - b0["gain"], 2),
                "step_limited": abs(abs(gain - b0["gain"]) - max_step_db) < 0.02}
         rows.append(row)
-        if (abs(row["delta_db"]) >= 0.05 or abs(b["freq"] - b0["freq"]) > 0.5
+        if (not lo_f <= b0["freq"] <= hi_f or abs(row["delta_db"]) >= 0.05 or abs(b["freq"] - b0["freq"]) > 0.5
                 or abs(b["q"] - b0["q"]) > 0.005):
             edits.append({k: row[k] for k in ("band", "freq_hz", "gain_db", "bw_q", "shape")})
     eq = [sum(col) for col in zip(*(band_response_db(b["shape"], b["freq"], b["gain"], b["q"]) for b in bands))]
     residual = [x + e for x, e in zip(base, eq)]
     after = _weighted_rms(residual, weights)
-    before = history[0]
     return {
         "plugin": EQ2_PLUGIN, "target": label,
         "centers_hz": [round(c, 1) for c in BAND_CENTERS],
@@ -557,12 +574,19 @@ def _read_audio(path: str | os.PathLike):
     import numpy as np
     import soundfile as sf
 
-    data, rate = sf.read(str(path), dtype="float64", always_2d=True)
-    if data.shape[1] > 2:
-        data = data[:, :2]
-    if not len(data) or rate < 4000:
-        raise ValueError(f"Expected nonempty audio at 4 kHz or above: {path}")
-    return np.nan_to_num(data, nan=0.0, posinf=0.0, neginf=0.0), int(rate)
+    with sf.SoundFile(str(path)) as src:
+        rate = src.samplerate
+        if not src.frames or rate < 4000:
+            raise ValueError(f"Expected nonempty audio at 4 kHz or above: {path}")
+        if src.frames > MAX_ANALYSIS_SECONDS * rate:
+            raise ValueError(f"Audio exceeds the {MAX_ANALYSIS_SECONDS:g} second analysis limit: {path}")
+        data = np.empty((src.frames, min(2, src.channels)), dtype=np.float32)
+        offset = 0
+        for block in src.blocks(blocksize=65536, dtype="float32", always_2d=True):
+            data[offset:offset + len(block)] = np.nan_to_num(
+                block[:, :2], copy=False, nan=0.0, posinf=0.0, neginf=0.0)
+            offset += len(block)
+    return data[:offset], rate
 
 
 def _marker_time(marker: Any) -> tuple[float, str | None]:
@@ -632,16 +656,28 @@ def _analyze_array(x, rate: int, bounds: list[dict[str, Any]], envelope_hop_sec:
     from scipy import signal
 
     frames, channels = x.shape
-    weighted = signal.sosfilt(np.asarray(loudness._k_filter(rate)), x, axis=0)
-    kpower = np.sum(weighted * weighted, axis=1)
-    low = signal.sosfilt(signal.butter(4, 200, fs=rate, output="sos"), x, axis=0)
+    # Keep filter coefficients and running state in double precision. Only a
+    # bounded block needs that precision, even across section boundaries.
+    k_sos = np.asarray(loudness._k_filter(rate))
+    low_sos = signal.butter(4, 200, fs=rate, output="sos")
+    k_state = np.zeros((len(k_sos), 2, channels))
+    low_state = np.zeros((len(low_sos), 2, channels))
+    kpower = np.empty(frames, dtype=np.float32)
+    low = np.empty_like(x)
+    block_size = 65536
+    for i in range(0, frames, block_size):
+        sl = slice(i, i + block_size)
+        block = x[sl].astype(np.float64)
+        weighted, k_state = signal.sosfilt(k_sos, block, axis=0, zi=k_state)
+        kpower[sl] = np.sum(weighted * weighted, axis=1)
+        low[sl], low_state = signal.sosfilt(low_sos, block, axis=0, zi=low_state)
     hop = max(1, round(rate / 10))
 
     def lufs_of(a: int, b: int) -> float | None:
         n = (b - a) // hop
         if n < 4:
             return None
-        energies = kpower[a:a + n * hop].reshape(n, hop).mean(axis=1)
+        energies = kpower[a:a + n * hop].reshape(n, hop).mean(axis=1, dtype=np.float64)
         gated = loudness._gated(loudness._windows(energies, 4), -10)
         if not len(gated):
             return None
@@ -666,7 +702,12 @@ def _analyze_array(x, rate: int, bounds: list[dict[str, Any]], envelope_hop_sec:
         ctx = x[max(0, a - 16):min(frames, b + 16)]
         tp = peak
         if len(ctx) >= 8:
-            tp = max(tp, float(np.abs(signal.resample_poly(ctx, 4, 1, axis=0)).max()))
+            for i in range(0, len(ctx), block_size):
+                # Overlap the FIR support to avoid artificial peaks at block edges.
+                left = max(0, i - 16)
+                up = signal.resample_poly(ctx[left:i + block_size + 16], 4, 1, axis=0)
+                start = 4 * (i - left)
+                tp = max(tp, float(np.abs(up[start:start + 4 * block_size]).max()))
         tp_db = 20 * math.log10(tp) if tp > 1e-10 else None
         crest = peak_db - rms if peak_db is not None and rms is not None else None
         left, right = seg[:, 0], seg[:, -1]
@@ -692,7 +733,7 @@ def _analyze_array(x, rate: int, bounds: list[dict[str, Any]], envelope_hop_sec:
     n = frames // hop
     envelope: list[float] = []
     if n >= 4:
-        momentary = loudness._windows(kpower[:n * hop].reshape(n, hop).mean(axis=1), 4)
+        momentary = loudness._windows(kpower[:n * hop].reshape(n, hop).mean(axis=1, dtype=np.float64), 4)
         step = max(1, round(envelope_hop_sec / 0.1))
         for i in range(0, len(momentary), step):
             v = float(momentary[i])
@@ -782,6 +823,7 @@ def analyze_sections(path: str | os.PathLike, *, markers: Sequence[Any] | None =
     bounds = section_bounds(len(x) / rate, markers=markers, bpm=bpm, bars_per_section=bars_per_section,
                             beats_per_bar=beats_per_bar, labels=labels)
     result = _analyze_array(x, rate, bounds, envelope_hop_sec)
+    del x
     contrast, flags = _contrast(result["sections"])
     out = {"path": str(path), **result, "contrast": contrast, "flags": flags,
            "reference": None, "comparison": None}
@@ -1029,6 +1071,7 @@ def render_spectrogram_png(audio: str | os.PathLike, out_path: str | os.PathLike
         raise ValueError("db_range must be 20–160 dB")
     x, rate = _read_audio(audio)
     mono = x.mean(axis=1)
+    del x
     n = len(mono)
     seconds = n / rate
     max_hz = min(max_hz, rate / 2 * 0.999)
@@ -1037,7 +1080,9 @@ def render_spectrogram_png(audio: str | os.PathLike, out_path: str | os.PathLike
     pw, ph = width - _LEFT, height - _BOTTOM
     n_fft = 4096 if rate >= 32000 else 2048
     n_fft = min(n_fft, max(256, 2 ** int(math.floor(math.log2(max(n, 256))))))
+    silent = max(float(mono.max()), -float(mono.min())) < 1e-9
     padded = np.pad(mono, (n_fft // 2, n_fft // 2))
+    del mono
     starts = np.linspace(0, max(0, n - 1), pw).astype(np.int64)
     window = np.hanning(n_fft)
     freqs = np.fft.rfftfreq(n_fft, 1 / rate)
@@ -1055,7 +1100,6 @@ def render_spectrogram_png(audio: str | os.PathLike, out_path: str | os.PathLike
         mean = (cs[:, hi_idx] - cs[:, lo_idx]) / np.maximum(counts, 1)
         mean = np.where(counts > 0, mean, spec[:, nearest])
         image[:, c0:c0 + 256] = mean.T
-    silent = not n or float(np.abs(mono).max()) < 1e-9
     if silent:
         norm = np.zeros_like(image)
     else:

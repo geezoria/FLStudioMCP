@@ -116,6 +116,28 @@ def test_fit_with_flat_delta_makes_no_edits():
     assert fit["converged"]
 
 
+def test_fit_removes_actual_starting_response_before_constraining_frequency():
+    measured = ep.band_response_db("peaking", 3000.0, 2.0, 1.0)
+    fit = ep.fit_eq2_bands(measured, current_bands=[
+        {"band": 2, "freq_hz": 3000.0, "gain_db": 2.0},
+        {"band": 1, "freq_hz": 80.1, "gain_db": 0.0},
+    ], fit_freq=False)
+    assert fit["bands"][1]["before"]["freq_hz"] == 3000.0
+    # Without the original EQ the mix is flat, so the new curve is the residual.
+    assert fit["predicted_residual_db"] == fit["eq_curve_db"]
+    edits = {edit["band"]: edit for edit in fit["edits"]}
+    assert edits[1]["freq_hz"] == 80.0  # even a silent band below the usual edit threshold
+    lo, hi = ep.EQ2_LAYOUT[1]["freq_range"]
+    assert lo <= edits[2]["freq_hz"] <= hi
+
+
+def test_fit_clamps_starting_frequency_to_input_nyquist():
+    current = {"relative_db": [0.0] * ep.N_BANDS, "sample_rate": 48000}
+    fit = ep.fit_eq2_bands(current, current, current_bands=[{"band": 7, "freq_hz": 30000}])
+    assert fit["bands"][6]["before"]["freq_hz"] == 22800.0
+    assert fit["edits"][0]["freq_hz"] == 14000.0
+
+
 def test_fit_rejects_bad_input():
     with pytest.raises(ValueError):
         ep.fit_eq2_bands([0.0] * 29)
@@ -242,6 +264,20 @@ def _song(tmp_path, np, sf, rate=44100):
     path = tmp_path / "song.wav"
     sf.write(path, x, rate)
     return path
+
+
+def test_analysis_duration_checked_before_decoding(tmp_path, monkeypatch):
+    np, sf = _audio()
+    wav = tmp_path / "long.wav"
+    sf.write(str(wav), np.zeros((8000, 2)), 8000)
+    monkeypatch.setattr(ep, "MAX_ANALYSIS_SECONDS", 1.0)
+    assert ep._read_audio(wav)[0].dtype == np.float32
+    monkeypatch.setattr(ep, "MAX_ANALYSIS_SECONDS", 0.5)
+    monkeypatch.setattr(sf.SoundFile, "read", lambda *a, **kw: pytest.fail("decoded overlong audio"))
+    with pytest.raises(ValueError, match="0.5 second analysis limit"):
+        ep.analyze_sections(wav, bpm=120)
+    with pytest.raises(ValueError, match="0.5 second analysis limit"):
+        ep.render_spectrogram_png(wav)
 
 
 def test_analyze_sections_intro_vs_drop_contrast(tmp_path):
