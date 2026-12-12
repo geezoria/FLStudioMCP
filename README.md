@@ -59,6 +59,16 @@ Requirements: **Windows 10/11** (macOS works for most tools, see
 edition with MIDI scripting), and [**uv**](https://docs.astral.sh/uv/) *or*
 Python 3.10+.
 
+fLMCP is verified on **FL Studio 2026.2**. The live bridge supports up to **25 dynamic
+FX slots per mixer track**. Binary `.flp` grafting supports the first 10 slots.
+
+> **Using an older version? Update to FL Studio 2026.2 or later immediately.**
+> [Image-Line’s security advisory](https://support.image-line.com/action/knowledgebase?ans=1020)
+> describes a bitmap parser flaw that can allow arbitrary code execution when you
+> open a malicious project. To inspect saved projects offline, `project_inspect_flp`,
+> `project_audit_flp` and `project_diff_flp` parse `.flp` files in pure Python
+> without launching FL Studio or running plugin parsers.
+
 **1. Install** — close FL Studio first, then:
 
 ```powershell
