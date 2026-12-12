@@ -455,10 +455,10 @@ def _track_segments(body: bytes) -> list[list[tuple[int, bytes]]]:
 
 
 def test_mixer_chain_graft_rewrites_ev53_slot_count():
-    from fl_studio_mcp import flp_writer, patch_mine
+    from fl_studio_mcp import flp_writer
 
     enc = flp_writer._encode_event
-    count2, count10 = enc(53, 2), enc(53, patch_mine._MAX_SLOTS)
+    count2, count10 = enc(53, 2), enc(53, 10)
     name = enc(204, b"Bus\0")
     body = _mixer_body(
         count2 + _old_slot(0) + _old_slot(1),   # 0: count ahead of the slots
@@ -474,7 +474,7 @@ def test_mixer_chain_graft_rewrites_ev53_slot_count():
     assert len(segs) == 6
     for track in (0, 1, 2, 3):
         keys = [k for k, _ in segs[track]]
-        assert keys.count(98) == patch_mine._MAX_SLOTS  # every slot is framed
+        assert keys.count(98) == 10  # legacy default, including empty slots
         assert b"old-state" not in b"".join(raw for _, raw in segs[track])
     for track in (0, 1, 2):
         counts = [raw for k, raw in segs[track] if k == 53]
@@ -507,6 +507,89 @@ def test_mixer_chain_graft_keeps_ev53_through_build_flp(tmp_path):
     assert _chains_by_track(out)[1] == ["Fruity Parametric EQ 2", "Fruity Reeverb 2"]
     counts = [bytes(raw) for k, _p, raw in flp_parser._iter_raw_events(memoryview(out.read_bytes())[22:]) if k == 53]
     assert counts == [flp_writer._encode_event(53, 10)]
+
+
+def _extended_chain(last=24):
+    indices = (0, 10, last) if last > 10 else (0, last)
+    return {
+        "slots": [{"slot": i, "plugin": f"FX {i}", "ev212": bytes(range(52)).hex(), "ev213": _STATE}
+                  for i in indices],
+        "ev225_raw": b"".join(struct.pack("<III", 0, _pid(8, i, 0x1F01), 100 + i) for i in (*indices, last + 1)),
+    }
+
+
+def test_fresh_and_patched_dynamic_mixer_tracks(tmp_path):
+    from fl_studio_mcp import flp_writer, patch_mine
+
+    enc = flp_writer._encode_event
+    fresh, patched = tmp_path / "fresh.flp", tmp_path / "patched.flp"
+    flp_builder.build_flp(fresh, mixer_chains={1: _extended_chain(14), 2: _synthetic_chain()},
+                          patterns=[{"index": 1}], placements=[{"pattern": 1, "track": 1, "start_bar": 1,
+                                                               "length_bars": 1}], dry_run=False)
+    flp_builder.build_flp(patched, source_path=fresh, mixer_chains={1: _extended_chain(), 3: str(fresh)},
+                          dry_run=False)
+    for path, counts in [(fresh, [10, 15, 10, 10]), (patched, [10, 25, 10, 15])]:
+        data = path.read_bytes()
+        info = flp_parser.inspect_flp(path)
+        assert info["warnings"] == [] and info["fl_version"] == "26.2.0.5858"
+        assert [len(v) for k, v in flp_parser._events(memoryview(data)[22:]) if k == 233] == [88]
+        segments = _track_segments(data[22:])
+        [payload] = _ev225_payloads(path)
+        rows = patch_mine.decode_ev225(payload)
+        for track, count in enumerate(counts):
+            seg = segments[track]
+            assert seg[0] == (53, enc(53, count))
+            assert [raw for k, raw in seg if k == 53] == [enc(53, count)]
+            assert [raw for k, raw in seg if k == 98] == [enc(98, i) for i in range(count)]
+            mx = info["mixer_tracks"][track]
+            assert mx["slot_count"] == count
+            if count > 10:
+                indices = [0, 10, count - 1]
+                assert mx["slots"] == [{"slot": i, "plugin": f"FX {i}"} for i in indices]
+                graft = patch_mine.extract_mixer_chain_graft(path, mixer_track=track)
+                assert [s["ev212"] for s in graft["slots"]] == [
+                    struct.pack("<II", track, i) + bytes(range(8, 52)) for i in indices]
+                assert [(r["slot"], r["value"]) for r in rows if r["track"] == track] == [
+                    (i, 100 + i) for i in indices]
+    assert _track_segments(fresh.read_bytes()[22:])[2] == _track_segments(patched.read_bytes()[22:])[2]
+
+
+@pytest.mark.parametrize("version", ["24.2.99.4720", "25.0.0.12345", "26.1.7.5654"])
+def test_legacy_projects_reject_extended_chains(tmp_path, version):
+    source, donor, out = (tmp_path / name for name in ("legacy.flp", "donor.flp", "out.flp"))
+    flp_builder.build_flp(source, mixer_chains={1: _synthetic_chain()}, dry_run=False)
+    original = source.read_bytes().replace(b"24.2.99.4720", version.encode("ascii").ljust(12, b"\0"))
+    source.write_bytes(original)
+    flp_builder.build_flp(donor, mixer_chains={1: _extended_chain(10)}, dry_run=False)
+    for graft in (_extended_chain(10), str(donor), {"patch_path": str(donor), "allow_newer": True}):
+        with pytest.raises(ValueError, match=r"FX slots 10.24 require FL Studio 2026\.2\+"):
+            flp_builder.build_flp(out, source_path=source, mixer_chains={1: graft}, dry_run=False)
+        assert not out.exists() and source.read_bytes() == original
+    flp_builder.build_flp(out, source_path=source, mixer_chains={1: _synthetic_chain()}, dry_run=False)
+    assert out.read_bytes() == original
+    assert all(53 not in dict(seg) and sum(k == 98 for k, _ in seg) == 10 for seg in _track_segments(original[22:]))
+
+
+@pytest.mark.parametrize("version,count,frames,expected", [
+    ((26, 1, 99), None, 10, 11),
+    ((26, 2, 0), None, 0, 11),
+    ((25, 0), 20, 20, 20),
+    (None, None, 15, 15),
+    (None, 30, 10, 25),
+])
+def test_extended_slot_capacity_from_version_or_existing_framing(version, count, frames, expected):
+    from fl_studio_mcp import flp_writer
+
+    enc = flp_writer._encode_event
+    old = b"".join(enc(98, i) for i in range(frames))
+    if count is not None:
+        old += enc(53, count)  # even a misplaced count moves before the slot block
+    out = flp_builder._apply_mixer_chains(_mixer_body(old, b""), {0: _extended_chain(10)},
+                                          unicode=True, target_version=version)
+    seg = _track_segments(out)[0]
+    assert seg[0] == (53, enc(53, expected))
+    assert [raw for k, raw in seg if k == 98] == [enc(98, i) for i in range(expected)]
+    assert sum(k == 53 for k, _ in seg) == 1
 
 
 def test_mixer_chain_graft_refuses_legacy_tracks_without_ev98():

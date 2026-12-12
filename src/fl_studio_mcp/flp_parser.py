@@ -58,6 +58,15 @@ def _string(raw, unicode):
     return bytes(raw).decode("utf-16le" if unicode else "cp1252", "replace").rstrip("\0")
 
 
+def _mixer_slot_index(value, track, header):
+    # FL 20.8's bundled "Right Night feeling" writes 0x106 and 0x107 for
+    # slots 6 and 7. Only strip the flag when ev 212 confirms both coordinates.
+    if 0x100 <= value <= 0x109 and len(header) == 52:
+        if struct.unpack_from("<II", header) == (track, value & 0xFF):
+            return value & 0xFF
+    return value
+
+
 def _plugin_path(raw):
     if len(raw) < 4 or int.from_bytes(raw[:4], "little") not in (8, 10):
         return None
@@ -148,8 +157,8 @@ def _inspect(data):
     channel = pattern = track = marker = None
     patterns = {}
     arrangement = _arrangement(0)
-    mixer_name = None
-    mixer_index = 0
+    mixer_name = mixer_track = fx_plugin = None
+    fx_header = b""
     coarse = fine = 0
     records = 0
     for key, raw in _events(memoryview(data)[22:]):
@@ -233,10 +242,31 @@ def _inspect(data):
             mixer_name = _string(raw, unicode)
         elif key == 236:
             channel = pattern = None
-            result["mixer_tracks"].append({"index": mixer_index, "name": mixer_name})
-            mixer_index += 1
+            mixer_track = {"index": len(result["mixer_tracks"]), "name": mixer_name}
+            result["mixer_tracks"].append(mixer_track)
             records += 1
-            mixer_name = None
+            mixer_name = fx_plugin = None
+            fx_header = b""
+        elif key == 225:
+            mixer_track = fx_plugin = None
+        elif mixer_track is not None:
+            if key == 53:
+                mixer_track["slot_count"] = value
+            elif key == 201:
+                fx_plugin = _string(raw, unicode)
+                fx_header = b""
+            elif key == 212:
+                fx_header = raw
+            elif key == 98:
+                # Each terminator closes either an occupied or an empty FX slot.
+                value = _mixer_slot_index(value, mixer_track["index"], fx_header)
+                mixer_track["slot_count"] = max(mixer_track.get("slot_count", 0), value + 1)
+                slots = mixer_track.setdefault("slots", [])
+                if fx_plugin:
+                    slots.append({"slot": value, "plugin": fx_plugin})
+                    records += 1
+                fx_plugin = None
+                fx_header = b""
         if records > _MAX_RECORDS:
             raise ValueError("Project exceeds inspection limit")
     result["patterns"] = list(patterns.values())

@@ -108,6 +108,22 @@ result with a hint.
   callback also cancels the arm. Disarming shows no prompt. No API reads or sets
   the recording filter.
 
+## Saved mixer FX slots in FL 2026.2
+
+In the bundled `Pressure.flp` and `PitchHiker.flp` (26.1.99.5772), each mixer
+track header (event 236) is followed by a one-byte slot count (53). Each slot
+ends with its zero-based index (98), including empty slots. The first two
+little-endian 32-bit fields of a 52-byte mixer plugin header (212) identify
+the destination track and slot. In event 225, the parameter ID is
+`((base + (track << 6) + slot) << 16) | offset`. Six bits encode the slot,
+but FL 2026.2 supports indices 0..24. Older projects normally have ten slots
+and omit event 53.
+
+On FL 26.2.0.5858, a patched copy of `Pressure.flp` and a fresh build both
+rendered with Fruity Balance in slots 0, 10, 14 and 24. Changing only the
+slot 24 bypass record (insert 1, ID `0x70581F00`) changed the rendered level
+in both projects. Keep the coordinates in event 212 in sync with the graft.
+
 ## Still not scriptable
 
 Live clip enumeration and placement, switching between arrangements, marker editing
