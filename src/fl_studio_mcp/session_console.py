@@ -325,7 +325,7 @@ _BODY = """
   <div class="stat"><span>BPM</span><b id="bpm">–</b></div>
   <div class="stat"><span>Key</span><b id="key">–</b></div>
   <span id="bridge" class="pill" role="status">Bridge unknown</span>
-  <button id="refresh" type="button" title="Reload the session state">Refresh</button>
+  <button id="refresh" type="button" aria-label="Refresh session state" title="Reload the session state">Refresh</button>
 </header>
 <main>
   <section>
@@ -338,11 +338,11 @@ _BODY = """
     <div class="morph-row">
       <input id="morph" type="range" min="0" max="100" step="5" value="0" aria-label="Morph amount">
       <output id="morph-out" for="morph">0%</output>
-      <button id="apply-morph" type="button" class="primary">Apply Morph</button>
+      <button id="apply-morph" type="button" class="primary" aria-label="Apply Morph to the selected plugin">Apply Morph</button>
     </div>
     <div class="ends"><span id="morph-from">Snapshot A</span><span id="morph-to">Snapshot B</span></div>
     <div class="actions">
-      <button id="checkpoint" type="button" class="danger" title="Undo the most recent journaled fLMCP action">Undo Last Action</button>
+      <button id="checkpoint" type="button" class="danger" aria-label="Undo Last Action" title="Undo the most recent journaled fLMCP action">Undo Last Action</button>
     </div>
     <ul id="journal" class="journal" aria-label="Action journal"></ul>
   </section>
@@ -357,7 +357,7 @@ _BODY = """
     </div>
   </section>
 </main>
-<div id="toast" role="status" aria-live="polite"></div>
+<div id="toast" role="status" aria-label="Session updates" aria-live="polite" aria-atomic="true"></div>
 """
 
 _JS = r"""
@@ -539,9 +539,14 @@ _JS = r"""
             toast(sc.identical === true ? "Versions " + sc.version_a + " and " + sc.version_b + " are identical"
               : "Diff " + sc.version_a + " → " + sc.version_b + " shown below the timeline");
           } else if (kind === "rollback") {
-            // The file on disk changed; FL keeps the old project in memory until it is reopened.
-            toast((sc && typeof sc === "object" && sc.reload_note) ||
-              "Restored — reopen the project in FL Studio (File > Recent files)");
+            if (sc && sc.reloaded === true) {
+              toast("Reloaded in FL Studio");
+            } else if (sc && sc.reload_requested && sc.reloaded == null) {
+              toast(sc.reload_note || "Reload requested — FL Studio has not confirmed the load yet");
+            } else {
+              toast((sc && sc.reload_note) ||
+                "Restored — reopen the project in FL Studio (File > Recent files)");
+            }
           } else {
             toast(label + " done");
           }
@@ -581,10 +586,11 @@ _JS = r"""
     armedTimer = setTimeout(function () { disarm(); render(); }, 4000);
     render();
   }
-  function showArmed(button, key, label) {
+  function showArmed(button, key, label, description) {
     var on = armedKey === key && !button.disabled;
     if (on) button.classList.add("armed"); else button.classList.remove("armed");
     text(button, on ? "Confirm?" : label);
+    button.setAttribute("aria-label", (on ? "Confirm " : "") + (description || label));
   }
 
   // ---- rendering -------------------------------------------------------------
@@ -608,6 +614,7 @@ _JS = r"""
 
   function renderVersions() {
     var list = $("versions");
+    var focusedKey = document.activeElement && document.activeElement.dataset.rollbackKey;
     list.replaceChildren();
     var versions = Array.isArray(state.versions) ? state.versions : [];
     if (!versions.length) { list.appendChild(make("li", "empty", "No snapshots in .flmcp/versions yet.")); return; }
@@ -633,6 +640,8 @@ _JS = r"""
       if (num(d.changed)) li.appendChild(make("span", "badge chg", "~" + d.changed));
       var diff = make("button", null, "Diff");
       diff.type = "button";
+      diff.setAttribute("aria-label", "Diff " + v.id + (v.parent ? " against " + v.parent : ""));
+      diff.setAttribute("aria-controls", "diff-view");
       // A root version has no parent to diff against.
       diff.disabled = busy || !v.parent;
       if (!v.parent) diff.title = "First version: nothing to diff against";
@@ -644,13 +653,16 @@ _JS = r"""
       rb.type = "button";
       rb.disabled = busy || !!v.current;
       var rbKey = "rollback:" + v.id;
-      showArmed(rb, rbKey, "Rollback");
+      rb.dataset.rollbackKey = rbKey;
+      showArmed(rb, rbKey, "Rollback", "Rollback to " + v.id);
       rb.addEventListener("click", function () {
         armed(rbKey, function () { callTool("rollback", { version: v.id }, "Rollback"); });
       });
       li.appendChild(diff);
       li.appendChild(rb);
       list.appendChild(li);
+      // Arming rebuilds the row. Keep keyboard focus on the confirmation.
+      if (focusedKey === rbKey && !rb.disabled) rb.focus();
     });
   }
 
@@ -830,6 +842,12 @@ _JS = r"""
   }
 
   // ---- controls ---------------------------------------------------------------
+  window.addEventListener("keydown", function (event) {
+    if (event.key !== "Escape" || (!armedKey && !diffState)) return;
+    disarm();
+    diffState = null;
+    render();
+  });
   $("refresh").addEventListener("click", function () { callTool("refresh", {}, "Refresh"); });
   $("morph").addEventListener("input", function () {
     renderMorph.touched = true;

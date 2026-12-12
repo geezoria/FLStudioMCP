@@ -144,12 +144,22 @@ def test_strict_fails_when_filters_select_nothing(tmp_path: Path) -> None:
 def test_module_entrypoint_prints_json_only() -> None:
     env = {**os.environ, "PYTHONPATH": str(ROOT / "src")}
     proc = subprocess.run(
-        [sys.executable, "-m", "fl_studio_mcp.flbench", "--json", "--task", "reliability.action_journal", "--strict"],
+        [sys.executable, "-m", "fl_studio_mcp.flbench", "--json", "--task",
+         "v1_production.persistent_journal_and_console", "--strict"],
         capture_output=True, text=True, encoding="utf-8", timeout=300, env=env,
     )
     assert proc.returncode == 0, proc.stderr
     report = json.loads(proc.stdout)
     assert report["total"] == 1 and report["passed"] == 1
+    assert report["results"][0]["id"] == "v1_production.persistent_journal_and_console"
+
+    empty = subprocess.run(
+        [sys.executable, "-m", "fl_studio_mcp.flbench", "--json", "--category", "composition",
+         "--task", "reliability.action_journal", "--strict"],
+        capture_output=True, text=True, encoding="utf-8", timeout=300, env=env,
+    )
+    assert empty.returncode == 1, empty.stdout + empty.stderr
+    assert json.loads(empty.stdout)["total"] == 0
 
     bad = subprocess.run(
         [sys.executable, "-m", "fl_studio_mcp.flbench", "--json", "--category", "nope"],

@@ -396,6 +396,51 @@ def test_journal_status_mirrors_server_env(tmp_path, monkeypatch, persist, path,
         assert status["path"] is None
 
 
+@pytest.mark.parametrize("version,expected", [
+    ((26, 1, 9), "[..]   FL Studio 26.1.9 detected. Update to FL Studio 2026.2+"),
+    ((26, 2, 0), "[ok]   FL Studio 26.2+ detected (26.2.0)"),
+    ((27, 0, 0), "[ok]   FL Studio 26.2+ detected (27.0.0)"),
+    ((0, 0, 0), None),
+    (None, None),
+])
+def test_doctor_security_notice_is_informational(tmp_path, monkeypatch, capsys, version, expected):
+    monkeypatch.setattr(cli, "installed_fl_version", lambda: version)
+    monkeypatch.setenv("FLMCP_PATCH_MINE_DB", str(tmp_path / "missing.sqlite3"))
+    assert cli._doctor_v1_features() is None
+    out = capsys.readouterr().out
+    assert "[!!]" not in out
+    if expected:
+        assert expected in out and "ans=1020" in out
+        assert ("25 FX slots" in out) == (version >= (26, 2, 0))
+    else:
+        assert "ans=1020" not in out
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("26.1.7.1234", (26, 1, 7)), ("2026.2", (26, 2, 0)), ("unknown", None),
+])
+def test_installed_fl_version_from_bundle(tmp_path, monkeypatch, raw, expected):
+    import plistlib
+
+    exe = tmp_path / "FL Studio 2026.app" / "Contents" / "MacOS" / "OsxFL"
+    exe.parent.mkdir(parents=True)
+    exe.touch()
+    monkeypatch.setenv("FLMCP_FL_BINARY", str(exe))
+    monkeypatch.setattr(cli.sys, "platform", "darwin")
+    assert cli.installed_fl_version() is None
+    plist = exe.parent.parent / "Info.plist"
+    plist.write_bytes(plistlib.dumps({"CFBundleShortVersionString": raw}))
+    assert cli.installed_fl_version() == expected
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows version resources")
+def test_installed_fl_version_reads_windows_metadata(monkeypatch):
+    # CPython encodes the release level in the third word of its file version.
+    monkeypatch.setenv("FLMCP_FL_BINARY", sys._base_executable)
+    version = cli.installed_fl_version()
+    assert version is not None and version[:2] == sys.version_info[:2]
+
+
 def test_doctor_reports_v1_features_without_counting_problems(tmp_path, monkeypatch, capsys):
     import sqlite3
 

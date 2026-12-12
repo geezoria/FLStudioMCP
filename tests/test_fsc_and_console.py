@@ -434,6 +434,10 @@ def test_console_html_is_well_formed_and_self_contained():
         assert tag in checker.tags
     ids = [a.get("id") for _, a in checker.attrs if a.get("id")]
     assert len(ids) == len(set(ids))
+    controls = {a["id"]: a for _, a in checker.attrs if "id" in a}
+    for control in ("refresh", "apply-morph", "checkpoint", "toast"):
+        assert controls[control]["aria-label"]
+    assert controls["toast"]["aria-live"] == "polite"
     for needed in ("refresh", "versions", "diff-view", "energy", "morph", "apply-morph", "checkpoint",
                    "journal", "bridge"):
         assert needed in ids
@@ -521,12 +525,15 @@ const script = html.slice(html.lastIndexOf("<script>") + 8, html.lastIndexOf("</
 const posted = [];
 const elements = {};
 const msgListeners = [];
+const keyListeners = [];
 function makeEl(tag) {
   return {
     tag, id: "", className: "", textContent: "", title: "", value: "35", disabled: false, hidden: false,
     dataset: {}, style: {}, children: [], listeners: {},
     classList: { add() {}, remove() {} },
-    setAttribute() {},
+    attrs: {},
+    setAttribute(name, value) { this.attrs[name] = value; },
+    focus() { document.activeElement = this; },
     appendChild(c) { this.children.push(c); return c; },
     replaceChildren() { this.children = []; },
     addEventListener(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); },
@@ -572,7 +579,10 @@ const parentObj = {
 };
 global.window = {
   parent: parentObj,
-  addEventListener(ev, fn) { if (ev === "message") msgListeners.push(fn); },
+  addEventListener(ev, fn) {
+    if (ev === "message") msgListeners.push(fn);
+    if (ev === "keydown") keyListeners.push(fn);
+  },
 };
 eval(script);
 function texts(el, out) {
@@ -606,9 +616,11 @@ const versionBadges = () => elements["versions"].children[0].children
   out.diffToast = elements["toast"].textContent;
   out.versionsAfterDiff = elements["versions"].children.length;
   out.nameAfterDiff = elements["project-name"].textContent;
-  const rb = versionButtons()[1];
-  rb.listeners.click[0](); // arm Rollback
-  rb.listeners.click[0](); // confirm Rollback
+  out.diffLabel = versionButtons()[0].attrs["aria-label"];
+  versionButtons()[1].focus();
+  versionButtons()[1].listeners.click[0](); // arm Rollback
+  out.confirmLabel = document.activeElement.attrs["aria-label"];
+  document.activeElement.listeners.click[0](); // confirm Rollback
   await tick();
   out.rollbackToast = elements["toast"].textContent;
   elements["apply-morph"].listeners.click[0]();
@@ -645,6 +657,23 @@ const versionBadges = () => elements["versions"].children[0].children
   elements["apply-morph"].listeners.click[0](); // no snapshot pair: nothing is sent
   await tick();
   out.morphCallsWithoutPair = toolCalls().length - before;
+  const escape = () => keyListeners.forEach(fn => fn({ key: "Escape" }));
+  const beforeCancel = toolCalls().length;
+  versionButtons()[1].listeners.click[0]();
+  escape();
+  out.closedDiff = elements["diff-view"].hidden && !elements["diff-view"].children.length;
+  out.cancelledLabel = versionButtons()[1].attrs["aria-label"];
+  versionButtons()[1].listeners.click[0]();
+  out.rollbackRearmed = versionButtons()[1].textContent;
+  escape();
+  elements["checkpoint"].listeners.click[0]();
+  escape();
+  out.cancelledUndo = elements["checkpoint"].attrs["aria-label"];
+  elements["checkpoint"].listeners.click[0]();
+  out.undoRearmed = elements["checkpoint"].textContent;
+  escape();
+  await tick();
+  out.cancelCalls = toolCalls().length - beforeCancel;
   console.log(JSON.stringify(out));
   process.exit(0);
 })();
@@ -730,16 +759,27 @@ def test_console_js_resolves_compact_and_flat_tool_payloads(tmp_path):
         assert out["afterConsole"]["morphEnabled"] is False
         assert "two patch snapshots" in out["afterConsole"]["morphTitle"]
         assert out["morphCallsWithoutPair"] == 0
+        assert out["diffLabel"] == "Diff v0002 against v0001"
+        assert out["confirmLabel"] == "Confirm Rollback to v0002"
+        assert out["closedDiff"] is True and out["cancelCalls"] == 0
+        assert out["cancelledLabel"] == "Rollback to v0002"
+        assert out["cancelledUndo"] == "Undo Last Action"
+        assert out["rollbackRearmed"] == out["undoRearmed"] == "Confirm?"
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
-def test_console_js_diff_identical_and_rollback_fallback_toast(tmp_path):
-    """An identical diff says so, and a rollback reply without `reload_note` still tells the user to reopen."""
+@pytest.mark.parametrize("reload_fields,expected", [
+    ({}, "Restored — reopen the project in FL Studio (File > Recent files)"),
+    ({"reloaded": True, "reload_requested": True}, "Reloaded in FL Studio"),
+    ({"reloaded": None, "reload_requested": True, "reload_note": "Check <Track.flp>"}, "Check <Track.flp>"),
+    ({"reload_requested": True}, "Reload requested — FL Studio has not confirmed the load yet"),
+])
+def test_console_js_diff_identical_and_rollback_toast(tmp_path, reload_fields, expected):
     harness = _CONSOLE_HARNESS.replace(
         'if (/version_diff$/.test(key)) {',
         'if (/version_diff$/.test(key)) return { version_a: args.version_a, version_b: args.version_b, identical: true };\n'
         '  if (false) {',
-    ).replace('reload_note: "Reopen Track.flp in FL Studio"', 'reload_note: ""')
+    ).replace('reload_note: "Reopen Track.flp in FL Studio"', "..." + json.dumps(reload_fields))
     assert harness != _CONSOLE_HARNESS
     harness_file = tmp_path / "harness.js"
     harness_file.write_text(harness, encoding="utf-8")
@@ -754,7 +794,7 @@ def test_console_js_diff_identical_and_rollback_fallback_toast(tmp_path):
     out = json.loads(proc.stdout)
     assert out["diff"] == ["v0001 → v0002", "Identical"]
     assert out["diffToast"] == "Versions v0001 and v0002 are identical"
-    assert out["rollbackToast"] == "Restored — reopen the project in FL Studio (File > Recent files)"
+    assert out["rollbackToast"] == expected
     assert out["badges"] == []
     # No snapshot pair in the state: Apply Morph is disabled and sends nothing.
     assert out["morphEnabled"] is False

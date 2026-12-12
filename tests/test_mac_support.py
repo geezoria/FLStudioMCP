@@ -424,6 +424,9 @@ class _FakeUser32:
         self.posted.append((hwnd, msg))
         return 1
 
+    def IsWindowVisible(self, hwnd):
+        return (hwnd, fl_windows.WM_CLOSE) not in self.posted
+
 
 _FL_WINDOWS = [
     (1, fl_windows.MAIN_FORM_CLASS, "My Song.flp - FL Studio 2026", 10),
@@ -463,21 +466,47 @@ def test_fl_main_window_title_on_macos(monkeypatch):
     assert fl_windows.fl_main_window_title() is None
 
 
-def test_dismiss_save_as_dialog_closes_only_fl_file_dialogs(monkeypatch):
+@pytest.mark.parametrize("title", ["Save as", "SAVE PROJECT", "Export", "Save"])
+def test_dismiss_save_as_dialog_closes_only_fl_file_dialogs(monkeypatch, title):
     user32 = _FakeUser32()
     monkeypatch.setattr(fl_windows.sys, "platform", "win32")
     monkeypatch.setattr(fl_windows, "_user32", lambda: user32)
-    monkeypatch.setattr(fl_windows, "_windows", lambda u, parent=None: list(_FL_WINDOWS))
+    windows = list(_FL_WINDOWS)
+    windows[1] = (2, fl_windows.FILE_DIALOG_CLASS, title, 10)
+    windows.extend((i, "#32770", caption, 10) for i, caption in enumerate(
+        ["Save", "Recording", "Plugin error", "Save changes?", "Open", "Export failed", ""], 5))
+
+    def enumerate_windows(u, parent=None):
+        if parent is None:
+            return windows
+        # The second "Save" is a MessageBox. Even a real Open picker is off limits.
+        return [(20, "Static" if parent == 5 else "DUIViewWndClassName", "", 10)]
+
+    monkeypatch.setattr(fl_windows, "_windows", enumerate_windows)
     assert fl_windows.dismiss_save_as_dialog(wait=0) is True
     assert user32.posted == [(2, fl_windows.WM_CLOSE)]
 
     user32.posted.clear()
-    monkeypatch.setattr(fl_windows, "_windows", lambda u, parent=None: [_FL_WINDOWS[0], _FL_WINDOWS[2]])
+    windows.pop(1)
     assert fl_windows.dismiss_save_as_dialog(wait=0) is False
     assert user32.posted == []
 
     monkeypatch.setattr(fl_windows.sys, "platform", "linux")
     assert fl_windows.dismiss_save_as_dialog(wait=0) is False
+
+
+@pytest.mark.parametrize("matches,posted", [([2], False), ([2], True), ([2, 3], True)])
+def test_dismiss_save_as_requires_unambiguous_confirmed_close(monkeypatch, matches, posted):
+    user32 = _FakeUser32()
+    monkeypatch.setattr(fl_windows.sys, "platform", "win32")
+    monkeypatch.setattr(fl_windows, "_user32", lambda: user32)
+    monkeypatch.setattr(fl_windows, "_fl_file_dialogs", lambda u: matches)
+    if not posted:
+        monkeypatch.setattr(user32, "PostMessageW", lambda *args: 0)
+    else:
+        monkeypatch.setattr(user32, "IsWindowVisible", lambda hwnd: True)
+    assert fl_windows.dismiss_save_as_dialog(wait=0) is False
+    assert user32.posted == ([(2, fl_windows.WM_CLOSE)] if posted and len(matches) == 1 else [])
 
 
 def _popen_recorder(monkeypatch, exc=None):

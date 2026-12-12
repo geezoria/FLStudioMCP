@@ -559,9 +559,78 @@ def journal_status() -> dict[str, Any]:
     return {"persistent": True, "path": str(default_journal_path())}
 
 
+def _windows_fl_version(exe: Path) -> tuple[int, int, int] | None:
+    """Read VS_FIXEDFILEINFO without executing or loading the FL binary."""
+    import ctypes as ct
+    from ctypes import wintypes as wt
+
+    api = ct.WinDLL("version.dll")
+    api.GetFileVersionInfoSizeW.argtypes = [wt.LPCWSTR, ct.POINTER(wt.DWORD)]
+    api.GetFileVersionInfoSizeW.restype = wt.DWORD
+    api.GetFileVersionInfoW.argtypes = [wt.LPCWSTR, wt.DWORD, wt.DWORD, wt.LPVOID]
+    api.GetFileVersionInfoW.restype = wt.BOOL
+    words = ct.POINTER(wt.DWORD)()
+    api.VerQueryValueW.argtypes = [wt.LPCVOID, wt.LPCWSTR, ct.POINTER(type(words)), ct.POINTER(wt.UINT)]
+    api.VerQueryValueW.restype = wt.BOOL
+    size = api.GetFileVersionInfoSizeW(str(exe), None)
+    if not size:
+        return None
+    data = ct.create_string_buffer(size)
+    length = wt.UINT()
+    if not api.GetFileVersionInfoW(str(exe), 0, size, data):
+        return None
+    if not api.VerQueryValueW(data, "\\", ct.byref(words), ct.byref(length)):
+        return None
+    if not words or length.value < 24 or words[0] != 0xFEEF04BD:
+        return None
+    # Signature, structure version, then FileVersion and ProductVersion as DWORD pairs.
+    ms, ls = (words[2], words[3]) if words[2] else (words[4], words[5])
+    return ms >> 16, ms & 0xffff, ls >> 16
+
+
+def installed_fl_version() -> tuple[int, int, int] | None:
+    """Best-effort local metadata check for the same installation used by rendering."""
+    from .fl_render import executable
+
+    try:
+        exe = executable()
+        if exe is None:
+            return None
+        if sys.platform == "win32":
+            version = _windows_fl_version(exe)
+            if version is None:
+                return None
+            major, minor, patch = version
+        elif sys.platform == "darwin":
+            import plistlib
+
+            with (exe.parent.parent / "Info.plist").open("rb") as stream:
+                raw = plistlib.load(stream).get("CFBundleShortVersionString", "")
+            match = re.fullmatch(r"(\d+)\.(\d+)(?:\.(\d+))?(?:\.\d+)?", raw.strip())
+            if not match:
+                return None
+            major, minor, patch = map(int, match.groups("0"))
+        else:
+            return None
+        if 2000 <= major < 2100:
+            major -= 2000
+        return major, minor, patch
+    except Exception:  # Missing, unreadable or malformed metadata must never break doctor.
+        return None
+
+
 def _doctor_v1_features() -> None:
     """Informational v1.0 feature checks. Read-only; never counted as problems."""
     print("\nv1.0 features")
+    version = installed_fl_version()
+    if version and version > (0, 0, 0):
+        detected = ".".join(map(str, version))
+        if version >= (26, 2, 0):
+            _ok(f"FL Studio 26.2+ detected ({detected}): includes Image-Line security fix "
+                "(ans=1020) and 25 FX slots")
+        else:
+            _info(f"FL Studio {detected} detected. Update to FL Studio 2026.2+ per Image-Line "
+                  "security advisory (ans=1020).")
     if sys.platform == "win32":
         try:
             from . import win_process_loopback as wpl

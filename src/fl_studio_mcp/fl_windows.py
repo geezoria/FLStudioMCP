@@ -665,14 +665,24 @@ def fl_main_window_title() -> str | None:
 def _fl_file_dialogs(user32) -> list[int]:
     windows = _windows(user32)
     fl_pids = {pid for _, cls, _, pid in windows if cls == MAIN_FORM_CLASS}
-    return [hwnd for hwnd, cls, _, pid in windows if cls == FILE_DIALOG_CLASS and pid in fl_pids]
+    # Message boxes and plugins can share both #32770 and a "Save" caption.
+    # Require the shell file picker as well, and leave Open/unknown dialogs alone.
+    titles = {"save", "save as", "save project", "save project as", "export", "export as", "export project"}
+    matches = []
+    for hwnd, cls, title, pid in windows:
+        if cls != FILE_DIALOG_CLASS or pid not in fl_pids or title.strip().casefold() not in titles:
+            continue
+        if any(child_cls in {"DUIViewWndClassName", "SHELLDLL_DefView"}
+               for _, child_cls, _, _ in _windows(user32, hwnd)):
+            matches.append(hwnd)
+    return matches
 
 
 def dismiss_save_as_dialog(wait: float = 0.5) -> bool:
     """Cancel a Windows file dialog (FL's "Save as") if one shows up within `wait` s.
 
-    Posts WM_CLOSE (the same as Cancel) without blocking. Returns True when a
-    dialog was dismissed. Only Windows is supported; elsewhere returns False."""
+    Post WM_CLOSE once and verify that the matching dialog disappears within
+    the wait budget. Leave ambiguous matches alone. Windows only."""
     if sys.platform != "win32":
         return False
     user32 = _user32()
@@ -680,15 +690,22 @@ def dismiss_save_as_dialog(wait: float = 0.5) -> bool:
         return False
     deadline = time.monotonic() + max(0.0, float(wait))
     try:
+        target = None
         while True:
-            dialogs = _fl_file_dialogs(user32)
-            if dialogs:
-                for hwnd in dialogs:
-                    user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+            if target is None:
+                dialogs = _fl_file_dialogs(user32)
+                if len(dialogs) > 1:
+                    return False
+                if dialogs:
+                    target = dialogs[0]
+                    if not user32.PostMessageW(target, WM_CLOSE, 0, 0):
+                        return False
+            if target is not None and not user32.IsWindowVisible(target):
                 return True
-            if time.monotonic() >= deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 return False
-            time.sleep(0.05)
+            time.sleep(min(0.05, remaining))
     except Exception:
         log.debug("could not dismiss FL's save dialog", exc_info=True)
         return False
