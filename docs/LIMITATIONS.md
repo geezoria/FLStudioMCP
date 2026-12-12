@@ -7,8 +7,10 @@ Offline tools work directly with saved files and have separate limits.
 ## FL Studio 2026.2 compatibility and security
 
 fLMCP is verified on **FL Studio 2026.2**. The live bridge reads each mixer
-track’s current capacity with `mixer.getSlotCount` (up to **25 dynamic FX slots**).
-Binary `.flp` grafting supports only the first 10 slots (indices 0–9).
+track’s current capacity with `mixer.getSlotCount` (up to **25 dynamic FX slots**),
+and binary `.flp` grafting (`patch_mine`, `project_flp_build`, `.flp` transactions)
+likewise harvests and grafts up to 25 FX slots (indices 0–24) on FL 2026.2+ targets
+while keeping pre-26.2 targets strictly at 10 slots (indices 0–9).
 
 **Update older versions to FL Studio 2026.2 or later immediately.** Opening a
 malicious project in older versions can trigger arbitrary code execution through

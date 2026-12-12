@@ -59,8 +59,9 @@ Requirements: **Windows 10/11** (macOS works for most tools, see
 edition with MIDI scripting), and [**uv**](https://docs.astral.sh/uv/) *or*
 Python 3.10+.
 
-fLMCP is verified on **FL Studio 2026.2**. The live bridge supports up to **25 dynamic
-FX slots per mixer track**. Binary `.flp` grafting supports the first 10 slots.
+fLMCP is verified on **FL Studio 2026.2**. Both the live bridge and binary `.flp`
+grafting support up to **25 dynamic FX slots per mixer track** (slots 0–24;
+pre-26.2 projects remain strictly 10-slot compatible).
 
 > **Using an older version? Update to FL Studio 2026.2 or later immediately.**
 > [Image-Line’s security advisory](https://support.image-line.com/action/knowledgebase?ans=1020)
