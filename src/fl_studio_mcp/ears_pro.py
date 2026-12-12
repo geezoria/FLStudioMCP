@@ -362,14 +362,22 @@ def fit_eq2_bands(current: Any, target: Any = None, *,
             if rate < 4000:
                 raise ValueError("sample_rate must be at least 4000 Hz")
 
+    max_freq = 0.95 * (rate / 2.0)
+    eff_ranges: list[tuple[float, float] | None] = []
+    for spec in EQ2_LAYOUT:
+        lo_f, hi_f = spec["freq_range"]
+        capped_hi = min(hi_f, max_freq)
+        eff_ranges.append((lo_f, capped_hi) if lo_f <= capped_hi else None)
+
     start = _initial_bands(current_bands, rate / 2)
     eq0 = [sum(col) for col in zip(*(band_response_db(b["shape"], b["freq"], b["gain"], b["q"])
                                    for b in start))]
     base = [d - e for d, e in zip(delta, eq0)]  # spectrum delta with the EQ removed
     bands = [dict(b) for b in start]
-    for b, spec in zip(bands, EQ2_LAYOUT):
-        lo_f, hi_f = spec["freq_range"]
-        b["freq"] = min(hi_f, max(lo_f, b["freq"]))
+    for b, frange in zip(bands, eff_ranges):
+        if frange is not None:
+            lo_f, hi_f = frange
+            b["freq"] = min(hi_f, max(lo_f, b["freq"]))
     resp = [band_response_db(b["shape"], b["freq"], b["gain"], b["q"]) for b in bands]
     n = len(bands)
 
@@ -401,6 +409,9 @@ def fit_eq2_bands(current: Any, target: Any = None, *,
     history = [err]
     for _ in range(max(1, int(sweeps))):
         for k, spec in enumerate(EQ2_LAYOUT):
+            frange = eff_ranges[k]
+            if frange is None:
+                continue
             b = bands[k]
 
             def try_set(freq: float, gain: float, q: float) -> None:
@@ -414,8 +425,8 @@ def fit_eq2_bands(current: Any, target: Any = None, *,
             lo, hi = bounds[k]
             try_set(b["freq"], _golden(lambda g: evaluate(k, b["freq"], g, b["q"])[1], lo, hi), b["q"])
             if fit_freq and abs(b["gain"]) > 0.05:
-                f_lo, f_hi = spec["freq_range"]
-                cands = [f_lo * (f_hi / f_lo) ** (i / 10) for i in range(11)]
+                f_lo, f_hi = frange
+                cands = [f_lo] if f_hi <= f_lo else [f_lo * (f_hi / f_lo) ** (i / 10) for i in range(11)]
                 best = min(cands, key=lambda f: evaluate(k, f, b["gain"], b["q"])[1])
                 try_set(best, b["gain"], b["q"])
             if fit_q and abs(b["gain"]) > 0.05:
@@ -430,9 +441,18 @@ def fit_eq2_bands(current: Any, target: Any = None, *,
 
     # Round to the values a tool will actually send, then re-check bounds.
     rows, edits = [], []
-    for b, b0, (lo, hi), spec in zip(bands, start, bounds, EQ2_LAYOUT):
+    for b, b0, (lo, hi), frange in zip(bands, start, bounds, eff_ranges):
+        if frange is None:
+            b.update(gain=round(b0["gain"], 2), freq=round(b0["freq"], 1), q=round(b0["q"], 3))
+            row = {"band": b["band"], "shape": b["shape"], "freq_hz": b["freq"], "gain_db": b["gain"],
+                   "bw_q": b["q"], "bandwidth_octaves": round(q_to_octaves(b["q"]), 3),
+                   "before": {"freq_hz": round(b0["freq"], 1), "gain_db": round(b0["gain"], 2),
+                              "bw_q": round(b0["q"], 3)},
+                   "delta_db": 0.0, "step_limited": False}
+            rows.append(row)
+            continue
         gain = min(hi, max(lo, round(b["gain"], 2)))
-        lo_f, hi_f = spec["freq_range"]
+        lo_f, hi_f = frange
         freq = min(math.floor(hi_f * 10) / 10, max(math.ceil(lo_f * 10) / 10, round(b["freq"], 1)))
         b.update(gain=gain, freq=freq, q=round(b["q"], 3))
         row = {"band": b["band"], "shape": b["shape"], "freq_hz": b["freq"], "gain_db": gain,

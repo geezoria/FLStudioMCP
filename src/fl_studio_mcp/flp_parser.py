@@ -251,7 +251,7 @@ def _inspect(data):
             mixer_track = fx_plugin = None
         elif mixer_track is not None:
             if key == 53:
-                mixer_track["slot_count"] = value
+                mixer_track["slot_count"] = max(mixer_track.get("slot_count", 0), value)
             elif key == 201:
                 fx_plugin = _string(raw, unicode)
                 fx_header = b""

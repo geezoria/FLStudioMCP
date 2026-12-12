@@ -332,7 +332,6 @@ def _pump_wasapi_capture(
     import ctypes
     from ctypes import wintypes
 
-    AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY = 0x1
     AUDCLNT_BUFFERFLAGS_SILENT = 0x2
     AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR = 0x4
     poll = 0.01
@@ -387,10 +386,8 @@ def _pump_wasapi_capture(
             # start from its end, bounded by the last empty poll so a late
             # thread draining a backlog doesn't insert spurious silence.
             if not gap:
-                start = elapsed - count
-                if not flags.value & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY:
-                    start = min(start, last_empty)
-                if start - cursor > poll_frames:
+                start = min(elapsed - count, last_empty)
+                if start - cursor >= poll_frames:
                     gap = start - cursor
             if gap:
                 gap = min(gap, target_frames - cursor)

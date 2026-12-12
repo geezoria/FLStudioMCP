@@ -737,6 +737,7 @@ def transcribe_drum_stem(
             by_slot[key] = {**h, "time_sec": t, "slot": slot}
 
     notes = []
+    note_slots: list[tuple[str, int]] = []
     for (cls, slot), h in sorted(by_slot.items(), key=lambda kv: (kv[0][1], DRUM_MIDI[kv[0][0]])):
         dur_steps = 2 if cls == "open_hat" else 1
         note = {
@@ -751,15 +752,17 @@ def transcribe_drum_stem(
         if "decay_ms" in h:
             note["decay_ms"] = h["decay_ms"]
         notes.append(note)
+        note_slots.append((cls, slot))
 
     hit_counts = {cls: sum(1 for n in notes if n["drum"] == cls) for cls in CLASSES}
     step_grids = {cls: [0] * (steps_per_bar * bars) for cls in CLASSES}
     density = [0] * bars
-    for n in notes:
-        slot16 = int(round(n["time_bars"] * steps_per_bar))
+    slot_div = max(1, grid // steps_per_bar)
+    for cls, slot in note_slots:
+        slot16 = slot // slot_div
         if 0 <= slot16 < steps_per_bar * bars:
-            step_grids[n["drum"]][slot16] = 1
-        b = int(n["time_bars"])
+            step_grids[cls][slot16] = 1
+        b = slot // grid
         if 0 <= b < bars:
             density[b] += 1
 
