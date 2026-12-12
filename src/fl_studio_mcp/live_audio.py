@@ -321,6 +321,97 @@ def _parse_waveformat(fmt_ptr: int) -> tuple[int, int, int, bool]:
     raise ValueError(f"Unsupported WAVEFORMATEX tag: 0x{w_tag:04X}")
 
 
+def _pump_wasapi_capture(
+    cap_ptr: int, seconds: float, sample_rate: int, frame_bytes: int, vcall,
+) -> tuple[bytes, int, int]:
+    """Place endpoint or process packets on a fixed-length timeline.
+
+    Only frames supplied by WASAPI count toward captured_frames, including
+    explicit SILENT packets. The output also includes gaps and trailing silence.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY = 0x1
+    AUDCLNT_BUFFERFLAGS_SILENT = 0x2
+    AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR = 0x4
+    poll = 0.01
+    poll_frames = round(poll * sample_rate)
+    target_frames = max(1, round(seconds * sample_rate))
+    chunks: list[bytes] = []
+    cursor = captured_frames = non_silent_packets = 0
+    expected_pos = None
+    last_empty = 0
+    pkt_len = wintypes.UINT()
+    data_ptr = ctypes.c_void_p()
+    n_frames = wintypes.UINT()
+    flags = wintypes.DWORD()
+    dev_pos = ctypes.c_ulonglong()
+    qpc_pos = ctypes.c_ulonglong()
+
+    started = time.monotonic()
+    while cursor < target_frames:
+        _check_hr(
+            vcall(cap_ptr, 5, ctypes.c_long, (ctypes.POINTER(wintypes.UINT),), ctypes.byref(pkt_len)),
+            "GetNextPacketSize",
+        )
+        elapsed = round((time.monotonic() - started) * sample_rate)
+        n_frames.value = 0
+        if pkt_len.value:
+            _check_hr(
+                vcall(cap_ptr, 3, ctypes.c_long,
+                      (ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.UINT),
+                       ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(ctypes.c_ulonglong),
+                       ctypes.POINTER(ctypes.c_ulonglong)),
+                      ctypes.byref(data_ptr), ctypes.byref(n_frames), ctypes.byref(flags),
+                      ctypes.byref(dev_pos), ctypes.byref(qpc_pos)),
+                "GetBuffer",
+            )
+        count = n_frames.value
+        if not count:  # GetBuffer may itself report an empty queue.
+            if elapsed >= target_frames:
+                break
+            last_empty = elapsed
+            time.sleep(poll)
+            continue
+        try:
+            # Device positions are frame offsets with an arbitrary origin. Rebase
+            # on reset and discard bad timestamps on both sides of a delta.
+            pos = None if flags.value & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR else dev_pos.value
+            gap = 0
+            if pos is not None and expected_pos is not None:
+                gap = max(0, pos - expected_pos)
+            expected_pos = None if pos is None else pos + count
+
+            # Some devices pause their clock during silence. Estimate packet
+            # start from its end, bounded by the last empty poll so a late
+            # thread draining a backlog doesn't insert spurious silence.
+            if not gap:
+                start = elapsed - count
+                if not flags.value & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY:
+                    start = min(start, last_empty)
+                if start - cursor > poll_frames:
+                    gap = start - cursor
+            if gap:
+                gap = min(gap, target_frames - cursor)
+                chunks.append(bytes(gap * frame_bytes))
+                cursor += gap
+
+            keep = min(count, target_frames - cursor)
+            if keep and data_ptr.value and not flags.value & AUDCLNT_BUFFERFLAGS_SILENT:
+                chunks.append(ctypes.string_at(data_ptr.value, keep * frame_bytes))
+                non_silent_packets += 1
+            else:
+                chunks.append(bytes(keep * frame_bytes))
+            captured_frames += keep
+            cursor += keep
+        finally:
+            vcall(cap_ptr, 4, ctypes.c_long, (wintypes.UINT,), count)
+
+    chunks.append(bytes((target_frames - cursor) * frame_bytes))
+    return b"".join(chunks), captured_frames, non_silent_packets
+
+
 def capture_wasapi_loopback(
     seconds: float,
     output_path: str | Path,
@@ -419,57 +510,9 @@ def capture_wasapi_loopback(
         _check_hr(_vcall(client_ptr, 10, ctypes.c_long, ()), "IAudioClient.Start")
         started = True
 
-        target_frames = max(1, int(round(seconds * sample_rate)))
-        chunks: list[bytes] = []
-        captured_frames = 0
-        non_silent_packets = 0
-        deadline = time.monotonic() + seconds + 0.15
-        pkt_len = wintypes.UINT(0)
-        data_ptr = ctypes.c_void_p()
-        n_frames = wintypes.UINT(0)
-        flags = wintypes.DWORD(0)
-        dev_pos = ctypes.c_ulonglong(0)
-        qpc_pos = ctypes.c_ulonglong(0)
-        AUDCLNT_BUFFERFLAGS_SILENT = 0x2
-
-        while captured_frames < target_frames and time.monotonic() < deadline:
-            _check_hr(
-                _vcall(cap_ptr, 5, ctypes.c_long, (ctypes.POINTER(wintypes.UINT),), ctypes.byref(pkt_len)),
-                "GetNextPacketSize",
-            )
-            if pkt_len.value == 0:
-                time.sleep(0.01)
-                continue
-            while pkt_len.value > 0 and captured_frames < target_frames:
-                hr = _vcall(
-                    cap_ptr, 3, ctypes.c_long,
-                    (ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.UINT),
-                     ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(ctypes.c_ulonglong),
-                     ctypes.POINTER(ctypes.c_ulonglong)),
-                    ctypes.byref(data_ptr), ctypes.byref(n_frames),
-                    ctypes.byref(flags), ctypes.byref(dev_pos), ctypes.byref(qpc_pos),
-                )
-                _check_hr(hr, "GetBuffer")
-                try:
-                    count_now = int(n_frames.value)
-                    keep = min(count_now, target_frames - captured_frames)
-                    if keep > 0:
-                        if (flags.value & AUDCLNT_BUFFERFLAGS_SILENT) or not data_ptr.value:
-                            chunks.append(b"\x00" * (keep * frame_bytes))
-                        else:
-                            chunks.append(ctypes.string_at(data_ptr.value, keep * frame_bytes))
-                            non_silent_packets += 1
-                        captured_frames += keep
-                finally:
-                    _vcall(cap_ptr, 4, ctypes.c_long, (wintypes.UINT,), n_frames.value)
-                _check_hr(
-                    _vcall(cap_ptr, 5, ctypes.c_long, (ctypes.POINTER(wintypes.UINT),), ctypes.byref(pkt_len)),
-                    "GetNextPacketSize",
-                )
-
-        if captured_frames < target_frames:
-            chunks.append(b"\x00" * ((target_frames - captured_frames) * frame_bytes))
-        raw = b"".join(chunks)
+        raw, captured_frames, non_silent_packets = _pump_wasapi_capture(
+            cap_ptr, seconds, sample_rate, frame_bytes, _vcall,
+        )
         f32_bytes, out_ch = _convert_pcm_to_f32_stereo(raw, channels, bps, is_float)
         saved = write_float32_wav(output_path, f32_bytes, sample_rate, out_ch)
         return {
@@ -480,7 +523,7 @@ def capture_wasapi_loopback(
             "sample_rate": sample_rate,
             "channels": out_ch,
             "source_channels": channels,
-            "seconds": round(target_frames / sample_rate, 3),
+            "seconds": round(len(raw) // frame_bytes / sample_rate, 3),
             "captured_frames": captured_frames,
             "silent_capture": non_silent_packets == 0,
         }

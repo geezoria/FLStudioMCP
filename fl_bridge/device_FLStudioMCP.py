@@ -1381,7 +1381,7 @@ def _slot_names(tr, count=None):
     return names
 
 
-def _check_slot(tr, slot):
+def _slot_index(tr, slot):
     if isinstance(slot, bool):
         raise ValueError("slot must be an integer")
     slot = int(slot)
@@ -1390,15 +1390,25 @@ def _check_slot(tr, slot):
         raise ValueError("mixer track %d has no FX slots" % tr)
     if not 0 <= slot < count:
         raise ValueError("slot must be 0-%d" % (count - 1))
+    return slot
+
+
+def _check_slot(tr, slot):
+    slot = _slot_index(tr, slot)
     if not plugins.isValid(tr, slot, False):
         raise ValueError("FX slot %d of mixer track %d is empty" % (slot, tr))
     return slot
 
 
+def h_mixer_slot_count(p):
+    return {"count": _slot_count(_mixer_track(p["track"]))}
+
+
 def h_mixer_fx_slots(p):
     tr = _mixer_track(p["track"])
+    count = _slot_count(tr)
     slots = []
-    for s in range(_slot_count(tr)):
+    for s in range(count):
         try:
             pid = mixer.getTrackPluginId(tr, s)
             valid = plugins.isValid(tr, s, False)
@@ -1410,7 +1420,8 @@ def h_mixer_fx_slots(p):
             slots.append(slot)
         except Exception:
             slots.append({"slot": s, "plugin_id": -1, "valid": False, "name": None})
-    return {"slots": slots, "slots_enabled": _bool_or_none(_safe(mixer.isTrackSlotsEnabled, tr))}
+    return {"slot_count": count, "slots": slots,
+            "slots_enabled": _bool_or_none(_safe(mixer.isTrackSlotsEnabled, tr))}
 
 
 def h_mixer_set_slot(p):
@@ -1435,6 +1446,13 @@ def h_mixer_set_slot(p):
     return {"track": tr, "slot": slot, "name": plugins.getPluginName(tr, slot, 0, False),
             "enabled": _slot_enabled(tr, slot) if enabled is None else bool(enabled),
             "mix": _slot_mix(tr, slot) if mix is None else mix}
+
+
+def h_mixer_set_slot_mix(p):
+    """Set just the dry/wet level, leaving the slot's on/off switch alone."""
+    if p.get("mix") is None:
+        raise ValueError("mix is required")
+    return h_mixer_set_slot({"track": p["track"], "slot": p["slot"], "mix": p["mix"]})
 
 
 def h_mixer_set_slots_enabled(p):
@@ -1719,12 +1737,12 @@ def h_mixer_link_channel(p):
 # ---- plugins ---------------------------------------------------------------
 
 def _resolve_plugin_loc(p):
-    location = p.get("location", "channel")
-    slot = int(p.get("slot", -1))
-    index = int(p["index"])
     # plugins.* API: (index, slot, useGlobalIndex)
-    useGlobal = (location == "channel")
-    return index, slot, useGlobal
+    slot = p.get("slot", -1)
+    if p.get("location", "channel") == "channel":
+        return int(p["index"]), int(slot), True
+    tr = _mixer_track(p["index"])
+    return tr, _slot_index(tr, slot), False
 
 
 def _plugin_target(p):
@@ -2490,8 +2508,7 @@ def h_automation_record_mixer_volume(p):
 
 
 def h_automation_record_plugin_param(p):
-    idx = int(p["channel"]); slot = int(p.get("slot", -1))
-    ug = (p.get("location", "channel") == "channel")
+    idx, slot, ug = _resolve_plugin_loc({**p, "index": p["channel"]})
     param = int(p["param"])
     return _enqueue_automation(
         p.get("points", []),
@@ -2756,7 +2773,9 @@ _BROWSER_SELECT = {
 
 
 def h_ui_browser_select(p):
-    """Act on the highlighted browser item: select (click), preview (play) or toggle (expand)."""
+    """Use preview for samples and toggle for folders. The default select calls
+    ui.selectBrowserMenuItem, which may open the File menu on some FL builds.
+    """
     action = str(p.get("action", "select")).strip().lower()
     fn_name = _BROWSER_SELECT.get(action)
     if fn_name is None:
@@ -3108,8 +3127,10 @@ _HANDLERS = {
     "mixer.setStereoSep": h_mixer_set_stereo_sep,
     "mixer.setSendLevel": h_mixer_set_send_level,
     "mixer.route": h_mixer_route,
+    "mixer.slotCount": h_mixer_slot_count,
     "mixer.fxSlots": h_mixer_fx_slots,
     "mixer.setSlot": h_mixer_set_slot,
+    "mixer.setSlotMix": h_mixer_set_slot_mix,
     "mixer.setSlotsEnabled": h_mixer_set_slots_enabled,
     "mixer.loadEffect": h_mixer_load_effect,
     "mixer.peaks": h_mixer_peaks,

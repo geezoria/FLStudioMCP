@@ -25,12 +25,11 @@ import os
 import subprocess
 import sys
 import threading
-import time
 import uuid
 from pathlib import Path
 from typing import Any
 
-from .live_audio import _check_hr, _com_init, _release, _vcall, write_float32_wav
+from .live_audio import _check_hr, _com_init, _pump_wasapi_capture, _release, _vcall, write_float32_wav
 
 log = logging.getLogger(__name__)
 
@@ -50,7 +49,6 @@ AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM = 0x80000000
 PROCESS_LOOPBACK_STREAM_FLAGS = (
     AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
 )  # 0x88020000
-AUDCLNT_BUFFERFLAGS_SILENT = 0x2
 
 IID_IUNKNOWN = "{00000000-0000-0000-C000-000000000046}"
 IID_IAGILEOBJECT = "{94EA2B94-E9CC-49E0-C0FF-EE64CA8F5B90}"
@@ -646,61 +644,7 @@ def _pump_capture(cap_ptr: int, seconds: float, sample_rate: int) -> tuple[bytes
 
     A silent process may deliver no packets at all, so missing time is zero-filled.
     """
-    from ctypes import wintypes
-
-    frame_bytes = _CHANNELS * _BYTES_PER_SAMPLE
-    target_frames = max(1, int(round(seconds * sample_rate)))
-    chunks: list[bytes] = []
-    captured_frames = 0
-    non_silent_packets = 0
-    deadline = time.monotonic() + seconds + 0.5
-    pkt_len = wintypes.UINT(0)
-    data_ptr = ctypes.c_void_p()
-    n_frames = wintypes.UINT(0)
-    flags = wintypes.DWORD(0)
-    dev_pos = ctypes.c_ulonglong(0)
-    qpc_pos = ctypes.c_ulonglong(0)
-
-    def next_packet_size() -> int:
-        _check_hr(
-            _vcall(cap_ptr, 5, ctypes.c_long, (ctypes.POINTER(wintypes.UINT),), ctypes.byref(pkt_len)),
-            "GetNextPacketSize",
-        )
-        return int(pkt_len.value)
-
-    while captured_frames < target_frames and time.monotonic() < deadline:
-        if next_packet_size() == 0:
-            time.sleep(0.01)
-            continue
-        while pkt_len.value > 0 and captured_frames < target_frames and time.monotonic() < deadline:
-            _check_hr(
-                _vcall(cap_ptr, 3, ctypes.c_long,
-                       (ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.UINT),
-                        ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(ctypes.c_ulonglong),
-                        ctypes.POINTER(ctypes.c_ulonglong)),
-                       ctypes.byref(data_ptr), ctypes.byref(n_frames),
-                       ctypes.byref(flags), ctypes.byref(dev_pos), ctypes.byref(qpc_pos)),
-                "GetBuffer",
-            )
-            got_frames = int(n_frames.value)
-            try:
-                keep = min(got_frames, target_frames - captured_frames)
-                if keep > 0:
-                    if (flags.value & AUDCLNT_BUFFERFLAGS_SILENT) or not data_ptr.value:
-                        chunks.append(b"\x00" * (keep * frame_bytes))
-                    else:
-                        chunks.append(ctypes.string_at(data_ptr.value, keep * frame_bytes))
-                        non_silent_packets += 1
-                    captured_frames += keep
-            finally:
-                _vcall(cap_ptr, 4, ctypes.c_long, (wintypes.UINT,), n_frames.value)
-            if got_frames == 0:
-                break
-            next_packet_size()
-
-    if captured_frames < target_frames:
-        chunks.append(b"\x00" * ((target_frames - captured_frames) * frame_bytes))
-    return b"".join(chunks), captured_frames, non_silent_packets
+    return _pump_wasapi_capture(cap_ptr, seconds, sample_rate, _CHANNELS * _BYTES_PER_SAMPLE, _vcall)
 
 
 def _is_digital_silence(raw: bytes) -> bool:
