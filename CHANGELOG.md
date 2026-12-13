@@ -5,6 +5,10 @@ All notable changes to fLMCP are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [1.0.1] — 2026-12-13
+
+Full **FL Studio 2026.2** 25-FX-slot support end-to-end (Patch Mine, binary `.flp` grafting verified live on `FL64.exe 26.2.0.5858`, and live bridge `mixer.slotCount`/`mixer.setSlotMix`), `flmcp doctor` FL Studio 2026.2 security notice (`ans=1020`), timeline-accurate WASAPI loopback silence preservation, Producer Ears 2.0 & drum transcriber precision/memory upgrades, Session Console keyboard/accessibility polish, safe Win32 Save-As dialog filtering, and serialized macOS CI with strict FLBench enforcement.
+
 ### Added
 
 - **FL Studio 2026.2 25-FX-slot support end-to-end (`patch_mine.py`, `flp_builder.py`, `flp_parser.py`, `device_FLStudioMCP.py`, `scripts/live_check.py`).**
@@ -17,9 +21,9 @@ All notable changes to fLMCP are documented here. This project adheres to
 ### Fixed
 
 - **Producer Ears 2.0, Drum Transcriber & One-Shot Synth hardening (`ears_pro.py`, `drum_transcribe.py`, `audio_synth.py`).**
-  Modeled out-of-range starting EQ frequencies accurately before clamping targets back into range; reduced `analyze_sections` RAM via `float32` buffers with a 20-minute duration cap; added a DnB double-time BPM tie-breaker (`bpm_candidates`), non-4/4 meter-aware grids/swing, brown-noise suppression, and atomic non-clobbering `overwrite=False` WAV writes.
+  Modeled out-of-range starting EQ frequencies accurately before clamping targets back into range and capped EQ edits to the input's Nyquist limit; reduced `analyze_sections` RAM via `float32` buffers with a 20-minute duration cap; added a DnB double-time BPM tie-breaker (`bpm_candidates`), non-4/4 meter-aware grids/swing (including odd meters like 7/8 with 32nd-note slots), brown-noise suppression, and atomic non-clobbering `overwrite=False` WAV writes.
 - **WASAPI loopback silence-gap preservation & safe Save-As dialog matching (`win_process_loopback.py`, `live_audio.py`, `fl_windows.py`).**
-  Preserved mid-capture silent gaps in place instead of shifting audio to `t=0`, and tightened `dismiss_save_as_dialog` so it only targets Save As/Export file dialogs.
+  Preserved mid-capture silent gaps in place (including single-poll gaps and discontinuity backlogs) instead of shifting audio to `t=0`, and tightened `dismiss_save_as_dialog` so it only targets Save As/Export file dialogs.
 - **CI reliability (`.github/workflows/ci.yml`).**
   Serialized `macos-latest` test jobs (`max-parallel: 1`) across Python 3.10/3.12/3.13 to prevent GitHub arm64 runner queue starvation, and added `scripts/run_flbench.py --strict` to Ubuntu CI.
 
