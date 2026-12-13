@@ -519,6 +519,47 @@ def test_transcribe_rejects_invalid_arguments(tmp_path, kwargs):
         drum_transcribe.transcribe_drum_stem(clip, **kwargs)
 
 
+@needs_dsp
+def test_transcribe_7_8_final_32nd_slot_stays_in_step_grid(tmp_path):
+    # 7/8 has 3.5 beats/bar -> 14 sixteenth steps/bar, 28 thirty-second slots/bar.
+    # A hit on the final 32nd slot (27/28) must map to step 13 (not round up to 14 and vanish).
+    sr = 44100
+    bpm = 140.0
+    beats_per_bar = 3.5
+    bar_sec = beats_per_bar * 60.0 / bpm
+    step32_sec = bar_sec / 28.0
+    total = int(round(bar_sec * sr))
+    mix = np.zeros((total, 2), dtype=np.float64)
+
+    kick_p = tmp_path / "k.wav"
+    snare_p = tmp_path / "s.wav"
+    audio_synth.synthesize_kick(kick_p, sample_rate=sr)
+    audio_synth.synthesize_snare(snare_p, sample_rate=sr)
+    kick, _ = _read(kick_p)
+    snare, _ = _read(snare_p)
+
+    def place(src, t_sec):
+        start = int(round(t_sec * sr))
+        end = min(total, start + len(src))
+        if end > start:
+            mix[start:end] += src[: end - start]
+
+    place(kick, 0.0)
+    place(snare, 27 * step32_sec)
+    peak = float(np.max(np.abs(mix)))
+    if peak > 0.95:
+        mix *= 0.95 / peak
+    wav = tmp_path / "seven_eight.wav"
+    sf.write(str(wav), mix, sr, subtype="PCM_24")
+
+    res = drum_transcribe.transcribe_drum_stem(
+        wav, bpm=bpm, bars=1, quantize_grid=32, beats_per_bar=beats_per_bar,
+    )
+    assert len(res["step_grids"]["snare"]) == 14
+    assert res["step_grids"]["snare"][13] == 1
+    assert res["density_per_bar"] == [2]
+
+
 def test_modules_import_without_heavy_dependencies():
     import subprocess
     import sys

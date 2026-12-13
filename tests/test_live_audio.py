@@ -40,6 +40,7 @@ def test_write_float32_wav_roundtrips_with_loudness(tmp_path):
     ([(0, 900, 0), (10, 950, 0)], [1, 0, 0, 0, 0, 2]),
     ([(0, 900, 2), (10, 930, 0)], [0, 0, 0, 2, 0, 0]),  # explicit silence
     ([(50, 900, 0)], [0, 0, 0, 0, 1, 0]),
+    ([(0, 900, 0), (30, 910, 0)], [1, 0, 2, 0, 0, 0]),  # exact one-poll silence gap
     ([(0, 900, 0), (50, 910, 0)], [1, 0, 0, 0, 2, 0]),  # device paused too
     ([(0, 900, 0), (50, 0, 1)], [1, 0, 0, 0, 2, 0]),  # discontinuity/reset
     ([(0, 900, 0), (10, 9999, 4)], [1, 2, 0, 0, 0, 0]),  # timestamp error
@@ -76,6 +77,37 @@ def test_wasapi_packet_timeline(monkeypatch, packets, expected):
     assert audible == sum(bool(x) for x in expected)
     assert captured == 10 * (audible + sum(flags == 2 for _, _, flags in packets))
     assert released == [10] * len(packets)
+
+
+def test_wasapi_discontinuity_backlog_bounded_by_last_empty(monkeypatch):
+    # Delayed poll drains 5 queued 10 ms packets (first with discontinuity flag 1):
+    # inferred silence must stay bounded by last_empty=0 so all 5 packets are kept.
+    now = 50
+    released = []
+    samples = [np.full((10, 2), i + 1, dtype="<f4") for i in range(5)]
+
+    def sleep(seconds):
+        nonlocal now
+        now += round(seconds * 1000)
+
+    def vcall(ptr, method, restype, argtypes, *args):
+        i = len(released)
+        if method == 5:
+            args[0]._obj.value = 10 if i < 5 else 0
+        elif method == 3:
+            flags = 1 if i == 0 else 0
+            for arg, value in zip(args, (samples[i].ctypes.data, 10, flags, i * 10, 0)):
+                arg._obj.value = value
+        else:
+            released.append(args[0])
+        return 0
+
+    clock = SimpleNamespace(monotonic=lambda: now / 1000, sleep=sleep)
+    monkeypatch.setattr(live_audio, "time", clock)
+    monkeypatch.setattr(wpl, "_vcall", vcall)
+    raw, captured, audible = wpl._pump_capture(1, 0.06, 1000)
+    np.testing.assert_array_equal(np.frombuffer(raw, dtype="<f4"), np.repeat([1, 2, 3, 4, 5, 0], 20))
+    assert audible == 5 and captured == 50 and released == [10] * 5
 
 
 def test_pcm_conversions_and_surround_downmix():

@@ -796,3 +796,23 @@ def test_write_fsc_syncs_the_score_before_replacing_the_target(tmp_path, monkeyp
     assert events == [("fsync", [res["bytes"]]), ("replace", out)]
     assert out.stat().st_size == res["bytes"] and list(tmp_path.iterdir()) == [out]
     assert [n["midi"] for n in fsc_scores.read_fsc(out)["notes"]] == [60, 64]
+
+
+def test_flp_parser_late_ev53_never_shrinks_observed_slot_count(tmp_path):
+    from fl_studio_mcp import flp_parser, flp_writer
+
+    enc = flp_writer._encode_event
+    # Mixer track 0 has an occupied slot at index 14 followed by a smaller late ev 53 = 10.
+    slot_block = (
+        enc(201, "LateFX".encode("utf-16-le") + b"\0\0")
+        + enc(212, struct.pack("<II", 0, 14) + bytes(44))
+        + enc(98, 14)
+        + enc(53, 10)
+    )
+    body = enc(199, b"26.2.0.5858\0") + _mixer_body(slot_block, b"")
+    flp = tmp_path / "late_ev53.flp"
+    flp.write_bytes(b"FLhd" + struct.pack("<IHHH", 6, 0, 0, 96) + b"FLdt" + struct.pack("<I", len(body)) + body)
+    info = flp_parser.inspect_flp(flp)
+    assert info["ok"] is True
+    assert info["mixer_tracks"][0]["slot_count"] == 15
+    assert info["mixer_tracks"][0]["slots"] == [{"slot": 14, "plugin": "LateFX"}]

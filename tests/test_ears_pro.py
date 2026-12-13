@@ -1010,6 +1010,24 @@ def test_fit_and_sections_tools_report_a_missing_audio_extra(tmp_path, monkeypat
     assert mixer_tools._audio_deps_error() is None or "missing" in mixer_tools._audio_deps_error()["error"]
 
 
+def test_fit_eq2_respects_nyquist_for_low_sample_rate(tmp_path):
+    from fl_studio_mcp import ears_pro
+
+    np, sf = _audio()
+    rng = np.random.default_rng(7)
+    for sr in (16000, 8000):
+        wav = tmp_path / f"low_{sr}.wav"
+        t = np.arange(sr, dtype=np.float64) / sr
+        sig = 0.2 * np.sin(2 * np.pi * 220 * t) + 0.05 * rng.standard_normal(sr)
+        sf.write(str(wav), np.column_stack([sig, sig]), sr, subtype="PCM_24")
+        fit = ears_pro.fit_eq2_bands(wav, "modern_trap")
+        nyq_limit = 0.95 * (sr / 2.0)
+        assert all(e["freq_hz"] <= nyq_limit for e in fit["edits"]), (sr, fit["edits"])
+        if sr == 8000:
+            # Band 7's 6..18 kHz range sits wholly above 3.8 kHz and must emit no edit.
+            assert all(e["band"] != 7 for e in fit["edits"])
+
+
 def test_modules_import_without_heavy_deps():
     import subprocess
     import sys
