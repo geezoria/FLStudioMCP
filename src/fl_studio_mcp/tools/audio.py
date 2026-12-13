@@ -951,7 +951,7 @@ def register(tools: ToolRegistrar) -> None:
         ] = None,
         quantize_grid: Annotated[
             Literal[16, 32],
-            Field(description="Quantize grid in slots per bar: 16 (sixteenth notes, default) or 32."),
+            Field(description="Note resolution: 16 (sixteenth-note grid, default — 16 steps/bar in 4/4, scales with `beats_per_bar`) or 32 (thirty-second-note grid)."),
         ] = 16,
         sensitivity: Annotated[
             float,
@@ -965,8 +965,9 @@ def register(tools: ToolRegistrar) -> None:
         """Transcribe a drum stem into kick (MIDI 36), snare (38), closed hat (42) and open hat (46) hits with grid-quantized step patterns.
 
         Offline and read-only (needs numpy; no FL Studio). Returns `notes` with 0-based
-        `time_bars`/`duration_bars`, `micro_offset_ms` and velocity 0.25..1.0, plus 16-step
-        `step_grids` per class, `hit_counts`, `density_per_bar` and `estimated_groove_swing`
+        `time_bars`/`duration_bars`, `micro_offset_ms` and velocity 0.25..1.0, plus
+        meter-aware sixteenth-note `step_grids` per class (16 steps/bar in 4/4),
+        `hit_counts`, `density_per_bar`, `bpm_candidates` and `estimated_groove_swing`
         (50 = straight). Feed the notes to `piano_roll_add_notes` or `channel_set_step_sequence`.
         """
         from .. import drum_transcribe

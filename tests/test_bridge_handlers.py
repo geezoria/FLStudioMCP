@@ -966,13 +966,17 @@ def test_slot_count_falls_back_to_legacy_ten_without_api(monkeypatch, tmp_path):
     monkeypatch.setattr(bridge.mixer, "getTrackPluginId", lambda tr, s: 100 * tr + s)
     monkeypatch.setattr(bridge.mixer, "isTrackSlotsEnabled", lambda tr: True)
 
-    assert len(bridge._execute("mixer.fxSlots", {"track": 1})["slots"]) == 10
+    rack = bridge._execute("mixer.fxSlots", {"track": 1})
+    assert rack["slot_count"] == len(rack["slots"]) == 10
+    assert bridge._execute("mixer.slotCount", {"track": 1})["count"] == 10
     assert len(bridge._execute("mixer.trackInfo", {"track": 1})["fx_slots"]) == 10
     assert len(bridge._execute("plugins.listMixerTrack", {"track": 1})["slots"]) == 10
 
     assert bridge._execute("mixer.setSlot", {"track": 1, "slot": 9})["slot"] == 9
     with pytest.raises(ValueError, match="slot must be 0-9"):
         bridge._HANDLERS["mixer.setSlot"]({"track": 1, "slot": 10})
+    with pytest.raises(ValueError, match="slot must be 0-9"):
+        bridge._execute("plugins.getParam", {"location": "mixer", "index": 1, "slot": 10, "param": 0})
     with pytest.raises(ValueError, match="slot must be 0-9"):
         bridge._HANDLERS["mixer.setSlot"]({"track": 1, "slot": -1})
 
@@ -982,6 +986,39 @@ def test_slot_count_falls_back_to_legacy_ten_without_api(monkeypatch, tmp_path):
     with pytest.raises(ValueError, match="all 10 FX slots of mixer track 1 are full"):
         bridge._HANDLERS["mixer.loadEffect"]({"track": 1, "preset": preset, "fl_dir": str(tmp_path)})
     assert launched == []
+
+
+@pytest.mark.parametrize("slot", [14, 24])
+def test_25_slot_rack_controls_and_plugin_parameters(monkeypatch, slot):
+    monkeypatch.setattr(bridge.mixer, "getSlotCount", lambda tr: 25, raising=False)
+    monkeypatch.setattr(bridge.mixer, "getTrackPluginId", lambda tr, s: 100 * tr + s)
+    monkeypatch.setattr(bridge.midi, "REC_Plug_Mute", 1000, raising=False)
+    event, set_mix, set_param = Mock(), Mock(), Mock()
+    monkeypatch.setattr(bridge.general, "processRECEvent", event)
+    monkeypatch.setattr(bridge.mixer, "setPluginMixLevel", set_mix, raising=False)
+    monkeypatch.setattr(bridge.plugins, "isValid", lambda tr, s, ug: tr == 1 and s == slot and not ug)
+    monkeypatch.setattr(bridge.plugins, "getPluginName", lambda tr, s, *a: f"FX {s}")
+    monkeypatch.setattr(bridge.plugins, "setParamValue", set_param)
+    get_param = Mock(return_value=0.75)
+    monkeypatch.setattr(bridge.plugins, "getParamValue", get_param)
+    monkeypatch.setattr(bridge.plugins, "getParamValueString", lambda *a: "75%")
+
+    rack = bridge._execute("mixer.fxSlots", {"track": 1})
+    assert rack["slot_count"] == len(rack["slots"]) == 25
+    assert bridge._execute("mixer.slotCount", {"track": 1})["count"] == 25
+    assert rack["slots"][slot]["name"] == f"FX {slot}"
+    target = {"track": 1, "slot": slot}
+    assert bridge._execute("mixer.setSlot", {**target, "enabled": False})["enabled"] is False
+    assert event.call_args.args[:2] == (1100 + slot, 0)
+    assert bridge._execute("mixer.setSlotMix", {**target, "mix": 0.4})["mix"] == 0.4
+    set_mix.assert_called_once_with(1, slot, 0.4)
+    loc = {"index": 1, "location": "mixer", "slot": slot, "param": 3}
+    bridge._execute("plugins.setParam", {**loc, "value": 0.75})
+    set_param.assert_called_once_with(0.75, 3, 1, slot, 0, False)
+    assert bridge._execute("plugins.getParam", loc)["value"] == 0.75
+    get_param.assert_called_once_with(3, 1, slot, False)
+    with pytest.raises(ValueError, match="slot must be 0-24"):
+        bridge._execute("mixer.setSlotMix", {"track": 1, "slot": 25, "mix": 1})
 
 
 def test_slot_count_handles_zero_slots_and_invalid_values(monkeypatch, tmp_path):

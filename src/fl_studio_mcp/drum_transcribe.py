@@ -352,8 +352,10 @@ def _analyse(x: Any, sr: int, warnings: list[str]) -> dict[str, Any]:
         raw_flux[cls] = np.convolve(lg, smooth, mode="same")
     band_power = {k: power[:, sl].sum(axis=1).astype(np.float64) for k, sl in bands.items()}
 
-    # Noise floor: frames inside the clip only (the zero padding would fake a quiet floor).
-    inside = (frame_times >= 0.0) & (frame_times <= len(x) / sr)
+    # A smoothed flux sample uses STFT frames i-2 through i+1. Exclude
+    # windows touching padding: a cut through brown noise looks like a hit.
+    inside = ((frame_times >= (n_fft / 2 + 2 * hop) / sr)
+              & (frame_times <= (len(x) - n_fft / 2 - hop) / sr))
     floors: dict[str, float] = {}
     contrast: dict[str, float] = {}
     suppressed: list[str] = []
@@ -384,23 +386,51 @@ def _noise_guard_warning(suppressed: list[str], warnings: list[str]) -> list[str
     return suppressed
 
 
+def _double_time(a: dict[str, Any], bpm: float, duration: float) -> bool:
+    """Resolve an octave ambiguity from fast hats and the snare backbeat."""
+    if "hihat" in a["suppressed"]:
+        return False
+    np = _np()
+    fps = a["frame_rate"]
+    beat = 60.0 * fps / bpm
+    radius = max(2, round(0.10 * fps))
+    hats = _pick_peaks(a["odf"]["hihat"], delta=0.12, radius=radius, refractory=math.ceil(0.045 * fps))
+    # Fast eighths give four hats per slow beat. Require a sustained pulse,
+    # so a short fill alone cannot double the tempo.
+    if len(hats) < max(6, 3.25 * duration * bpm / 60) or np.median(np.diff(hats)) > 0.30 * beat:
+        return False
+    # A slow backbeat can also have sixteenth-note hats. Test the snare's
+    # mid-band energy separately from high-band clicks and kick bleed.
+    snares = _pick_peaks(a["band_power"]["noise"], delta=0.20, radius=radius, refractory=round(0.1 * fps))
+    return len(snares) < 3 or not 1.8 <= np.median(np.diff(snares)) / beat <= 2.2
+
+
 def _tempo_from_odfs(
-    odf: dict[str, Any], suppressed: list[str], frame_rate: float, duration: float, bpb: float,
-) -> tuple[float | None, str | None]:
+    a: dict[str, Any], duration: float, bpb: float,
+) -> tuple[float | None, str | None, list[float]]:
     """Tempo from the usable classes' onset functions, snapped to the loop length when close."""
-    usable = [o for cls, o in odf.items() if cls not in suppressed]
+    usable = [o for cls, o in a["odf"].items() if cls not in a["suppressed"]]
     if not usable:
-        return None, None
+        return None, None, []
     env = sum(o / (float(o.max()) + 1e-12) for o in usable)
-    est = _estimate_bpm(env, frame_rate)
+    est = _estimate_bpm(env, a["frame_rate"])
     if est is None:
-        return None, None
+        return None, None, []
     beats = duration * est / 60.0
     whole_bars = max(1, int(round(beats / bpb)))
     snapped = whole_bars * bpb * 60.0 / duration
+    source = "estimated"
     if abs(snapped - est) / est <= 0.03 and MIN_BPM <= snapped <= MAX_BPM:
-        return snapped, "estimated_loop_length"
-    return est, "estimated"
+        est, source = snapped, "estimated_loop_length"
+    est = min(MAX_BPM, max(MIN_BPM, round(float(est), 2)))
+    candidates = [est]
+    if 160 <= 2 * est <= MAX_BPM:
+        candidates.append(round(2 * est, 2))
+        if _double_time(a, est, duration):
+            candidates.reverse()
+    elif est / 2 >= MIN_BPM:
+        candidates.append(round(est / 2, 2))
+    return candidates[0], source, candidates
 
 
 # ---------------------------------------------------------------------------
@@ -412,7 +442,8 @@ def estimate_tempo(audio_path: str | os.PathLike[str], *, beats_per_bar: float =
     """Tempo of a full mix or drum stem from its onset envelope (70–185 BPM), numpy only.
 
     Returns `bpm` (None when unclear), `bpm_source` (`estimated`,
-    `estimated_loop_length` or None) and `warnings`. Uses the same band onset
+    `estimated_loop_length` or None), `bpm_candidates` (selected tempo first,
+    then a plausible octave alternative) and `warnings`. Uses the same band onset
     functions and noise-floor guard as `transcribe_drum_stem`, so sustained
     harmonic parts and stationary noise don't produce a tempo.
     """
@@ -426,12 +457,12 @@ def estimate_tempo(audio_path: str | os.PathLike[str], *, beats_per_bar: float =
     if truncated:
         warnings.append(f"only the first {MAX_ANALYSIS_SEC:g} s were analysed")
     if x.size < MIN_DETECT_FRAMES or not np.all(np.isfinite(x)):
-        return {"bpm": None, "bpm_source": None, "warnings": warnings + ["clip too short or invalid for tempo"]}
+        return {"bpm": None, "bpm_source": None, "bpm_candidates": [],
+                "warnings": warnings + ["clip too short or invalid for tempo"]}
     a = _analyse(x, sr, warnings)
-    suppressed = _noise_guard_warning(a["suppressed"], warnings)
-    bpm, source = _tempo_from_odfs(a["odf"], suppressed, a["frame_rate"], len(x) / sr, bpb)
-    return {"bpm": round(float(bpm), 2) if bpm is not None else None, "bpm_source": source,
-            "warnings": warnings}
+    _noise_guard_warning(a["suppressed"], warnings)
+    bpm, source, candidates = _tempo_from_odfs(a, len(x) / sr, bpb)
+    return {"bpm": bpm, "bpm_source": source, "bpm_candidates": candidates, "warnings": warnings}
 
 
 def transcribe_drum_stem(
@@ -447,12 +478,14 @@ def transcribe_drum_stem(
 
     `bpm` (40–300) is estimated from the onset envelope (70–185 BPM) when None.
     `bars` defaults to the clip length in bars. The clip is assumed to start on
-    the downbeat. `quantize_grid` is 16 or 32 slots per bar. `sensitivity`
+    the downbeat. `quantize_grid` is 16 or 32 per whole note, with
+    `beats_per_bar` in quarter notes (3 for both 3/4 and 6/8). `sensitivity`
     (0–1, default 0.5) lowers the detection thresholds as it rises.
 
     Returns `notes` (`time_bars`/`duration_bars` are 0-based bar positions,
     `micro_offset_ms` is the hit's offset from its grid slot, `velocity` is
-    0.25–1.0), `step_grids` (per class, 16 steps per bar for every bar in order),
+    0.25–1.0), `step_grids` (per class, four steps per quarter note),
+    `bpm_candidates` (estimated tempos, preferred first),
     `hit_counts`, `density_per_bar` and `estimated_groove_swing` (MPC-style
     percent: 50 straight, ~66 triplet feel).
     """
@@ -470,9 +503,10 @@ def transcribe_drum_stem(
         bars = int(bars)
     if isinstance(quantize_grid, bool) or quantize_grid not in (16, 32):
         raise ValueError(f"quantize_grid must be 16 or 32, got {quantize_grid!r}")
-    grid = int(quantize_grid)
     sens = _num("sensitivity", sensitivity, 0.0, 1.0)
     bpb = _num("beats_per_bar", beats_per_bar, 1.0, 16.0)
+    steps_per_bar = round(4 * bpb)
+    grid = steps_per_bar * (int(quantize_grid) // 16)
     if path.stat().st_size == 0:
         raise ValueError(f"{path.name} is empty")
 
@@ -619,8 +653,9 @@ def transcribe_drum_stem(
 
     # Tempo and bars -------------------------------------------------------
     bpm_source = "given"
+    bpm_candidates = []
     if bpm is None:
-        est, est_source = _tempo_from_odfs(odf, suppressed, frame_rate, duration, bpb) if detect else (None, None)
+        est, est_source, bpm_candidates = _tempo_from_odfs(a, duration, bpb) if detect else (None, None, [])
         if est is None:
             bpm = 120.0
             bpm_source = "default"
@@ -702,6 +737,7 @@ def transcribe_drum_stem(
             by_slot[key] = {**h, "time_sec": t, "slot": slot}
 
     notes = []
+    note_slots: list[tuple[str, int]] = []
     for (cls, slot), h in sorted(by_slot.items(), key=lambda kv: (kv[0][1], DRUM_MIDI[kv[0][0]])):
         dur_steps = 2 if cls == "open_hat" else 1
         note = {
@@ -716,20 +752,22 @@ def transcribe_drum_stem(
         if "decay_ms" in h:
             note["decay_ms"] = h["decay_ms"]
         notes.append(note)
+        note_slots.append((cls, slot))
 
     hit_counts = {cls: sum(1 for n in notes if n["drum"] == cls) for cls in CLASSES}
-    step_grids = {cls: [0] * (16 * bars) for cls in CLASSES}
+    step_grids = {cls: [0] * (steps_per_bar * bars) for cls in CLASSES}
     density = [0] * bars
-    for n in notes:
-        slot16 = int(round(n["time_bars"] * 16))
-        if 0 <= slot16 < 16 * bars:
-            step_grids[n["drum"]][slot16] = 1
-        b = int(n["time_bars"])
+    slot_div = max(1, grid // steps_per_bar)
+    for cls, slot in note_slots:
+        slot16 = slot // slot_div
+        if 0 <= slot16 < steps_per_bar * bars:
+            step_grids[cls][slot16] = 1
+        b = slot // grid
         if 0 <= b < bars:
             density[b] += 1
 
     # Swing: average delay of hits on off-beat 16ths, in 16th-note units.
-    step16 = bar_sec / 16.0
+    step16 = bar_sec / steps_per_bar
     offsets = []
     for n in notes:
         pos = n["time_sec"] / step16
@@ -751,13 +789,14 @@ def transcribe_drum_stem(
         "duration_sec": round(duration, 4),
         "bpm": bpm,
         "bpm_source": bpm_source,
+        "bpm_candidates": bpm_candidates,
         "bars": bars,
         "beats_per_bar": bpb,
-        "quantize_grid": grid,
+        "quantize_grid": int(quantize_grid),
         "hit_counts": hit_counts,
         "notes": notes,
         "step_grids": step_grids,
-        "steps_per_bar": 16,
+        "steps_per_bar": steps_per_bar,
         "density_per_bar": density,
         "estimated_groove_swing": swing_percent,
         "swing_fraction": round(swing_fraction, 3),

@@ -28,6 +28,8 @@ from . import flp_parser, flp_writer
 
 _DEFAULT_FL_VERSION = "24.2.99.4720"
 _DEFAULT_FL_BUILD = 4720
+_DYNAMIC_FL_VERSION = "26.2.0.5858"
+_DYNAMIC_FL_BUILD = 5858
 _DEFAULT_CLIP_STRIDE = 80
 _DEFAULT_PPQ = 96
 _DEFAULT_CHANNEL_COLOR_BGR = 0x006A645C  # neutral FL gray-blue
@@ -508,6 +510,7 @@ def _merge_chain_ev225(
     chains: dict[int, dict[str, Any]],
     *,
     target_version: tuple[int, ...] | None = None,
+    slot_counts: dict[int, int] | None = None,
 ) -> bytes:
     """Merge every chain's `ev 225` records into `existing`, dropping stale slot records first.
 
@@ -534,10 +537,23 @@ def _merge_chain_ev225(
     if orig_base is None:
         orig_base = _ev225_base_for_version(target_version)
     for track in sorted(chains):
+        count = slot_counts[track] if slot_counts is not None else patch_mine._required_slots(chains[track]["slots"])
         merged = patch_mine.merge_ev225_records(
             merged, _chain_ev225(chains[track]), target_insert=track, target_base=orig_base,
+            max_slots=count,
         )
     return merged
+
+
+def _chain_slot_events(track: int, graft: dict[str, Any], count: int, *, unicode: bool) -> bytes:
+    from . import patch_mine
+
+    # FL uses the coordinates in ev 212 when applying ev 225 to extended slots.
+    # Leave the original ten-slot encoding byte-for-byte intact.
+    return patch_mine.build_mixer_slot_events(
+        graft["slots"], unicode=unicode, total_slots=count,
+        target_track=track if count > patch_mine._LEGACY_MAX_SLOTS else None,
+    )
 
 
 def _apply_mixer_chains(
@@ -572,18 +588,19 @@ def _apply_mixer_chains(
         raise ValueError("Project has no mixer tracks to graft FX chains onto")
     ev225_pos = next((i for i in range(track_pos[-1], len(keys)) if keys[i] == 225), None)
     mixer_end = ev225_pos if ev225_pos is not None else len(keys)
+    dynamic = tuple(target_version or ()) >= patch_mine._DYNAMIC_SLOTS_SINCE
     for t, start in enumerate(track_pos):
         end = track_pos[t + 1] if t + 1 < len(track_pos) else mixer_end
         seg = keys[start + 1:end]
+        if _EV_SLOT_COUNT in seg or seg.count(98) > patch_mine._LEGACY_MAX_SLOTS:
+            dynamic = True
         if 98 not in seg and any(k in _LEGACY_PLUGIN_KEYS for k in seg):
             raise ValueError(
                 "Mixer chain grafting requires FL Studio 12+ projects with ev 98 FX slot framing"
                 f" (mixer track {t} holds plugins without it)"
             )
 
-    emitted_slots = patch_mine._MAX_SLOTS  # build_mixer_slot_events always writes every slot
-    slot_count_event = enc(_EV_SLOT_COUNT, emitted_slots)
-    replace: dict[int, tuple[int, bytes]] = {}  # start index -> (end index exclusive, new bytes)
+    slot_counts: dict[int, int] = {}
     rewrite: dict[int, bytes] = {}  # event index -> replacement event
     for track, graft in chains.items():
         if track >= len(track_pos):
@@ -594,51 +611,40 @@ def _apply_mixer_chains(
             )
         seg_start = track_pos[track] + 1
         seg_end = track_pos[track + 1] if track + 1 < len(track_pos) else mixer_end
-        block = patch_mine.build_mixer_slot_events(graft["slots"], unicode=unicode, total_slots=emitted_slots)
+        needed = patch_mine._required_slots(graft["slots"])
+        if needed > patch_mine._LEGACY_MAX_SLOTS and not dynamic:
+            raise ValueError(f"mixer_chains track {track}: {patch_mine._DYNAMIC_SLOTS_ERROR}")
         count_pos = [i for i in range(seg_start, seg_end) if keys[i] == _EV_SLOT_COUNT]
-        last98 = next((i for i in range(seg_end - 1, seg_start - 1, -1) if keys[i] == 98), None)
-        if last98 is None:  # no plugin events either: checked above
-            for i in count_pos:
-                rewrite[i] = slot_count_event
-            # No slot events yet: insert after 236, and after the slot count when there is one.
-            insert_at = count_pos[-1] + 1 if count_pos else seg_start
-            replace[insert_at] = (insert_at, block)
-            continue
-        first = next(i for i in range(seg_start, last98 + 1) if keys[i] in _SLOT_EVENT_KEYS)
-        if any(first < i < last98 for i in count_pos):
-            block = slot_count_event + block  # a count between the old slots would go with them
+        frames = [i for i in range(seg_start, seg_end) if keys[i] == 98]
+        allocated = max((events[i][1][0] for i in count_pos), default=len(frames))
+        count = slot_counts[track] = max(needed, min(patch_mine._MAX_SLOTS, allocated))
+        # FL writes a single count immediately after the track header, before any plugin events.
+        block = _chain_slot_events(track, graft, count, unicode=unicode)
+        if count_pos or count > patch_mine._LEGACY_MAX_SLOTS:
+            block = enc(_EV_SLOT_COUNT, count) + block
+        rewrite[track_pos[track]] = bytes(events[track_pos[track]][2]) + block
         for i in count_pos:
-            if not first < i < last98:
-                rewrite[i] = slot_count_event
-        replace[first] = (last98 + 1, block)
+            rewrite[i] = b""
+        if frames:
+            for i in range(seg_start, frames[-1] + 1):
+                if keys[i] in _SLOT_EVENT_KEYS:
+                    rewrite[i] = b""
 
     existing225 = bytes(events[ev225_pos][1]) if ev225_pos is not None else b""
-    ev225 = enc(225, _merge_chain_ev225(existing225, chains, target_version=target_version))
+    ev225 = enc(225, _merge_chain_ev225(existing225, chains, target_version=target_version, slot_counts=slot_counts))
     insert225_at = None
     if ev225_pos is None:
         tail_keys = (133, 243, 47)
         insert225_at = next((i for i in range(track_pos[-1], len(keys)) if keys[i] in tail_keys), len(keys))
 
     out = bytearray()
-    i = 0
-    while i < len(events):
-        if i in replace:
-            end, block = replace[i]
-            out += block
-            if end > i:
-                if i == insert225_at:
-                    out += ev225
-                i = end
-                continue
+    for i, (_, _, raw) in enumerate(events):
         if i == insert225_at:
             out += ev225
         if i == ev225_pos:
             out += ev225
         else:
-            out += rewrite.get(i, events[i][2])
-        i += 1
-    if len(events) in replace:
-        out += replace[len(events)][1]
+            out += rewrite.get(i, raw)
     if insert225_at == len(events):
         out += ev225
     return bytes(out)
@@ -671,10 +677,17 @@ def _build_fresh_flp_bytes(
     body = bytearray()
 
     # 1. Header metadata events (FL 24.2–26 UTF-16LE unicode mode, matching Empty.flp).
+    from . import patch_mine
+
+    chains = _resolve_mixer_chains(mixer_chains)
+    slot_counts = {track: patch_mine._required_slots(graft["slots"]) for track, graft in chains.items()}
+    dynamic = any(count > patch_mine._LEGACY_MAX_SLOTS for count in slot_counts.values())
+    version = _DYNAMIC_FL_VERSION if dynamic else _DEFAULT_FL_VERSION
+    clip_stride = 88 if dynamic else _DEFAULT_CLIP_STRIDE
     song_mode = 1 if placements else 0
     ts_num = max(1, min(16, int(round(beats_per_bar))))
-    body.extend(enc(199, (_DEFAULT_FL_VERSION + "\0").encode("ascii")))  # FL_Version
-    body.extend(enc(159, _DEFAULT_FL_BUILD))                             # FL_Build
+    body.extend(enc(199, (version + "\0").encode("ascii")))  # FL_Version
+    body.extend(enc(159, _DYNAMIC_FL_BUILD if dynamic else _DEFAULT_FL_BUILD))
     body.extend(enc(169, 7))
     body.extend(enc(28, 1))
     body.extend(enc(37, 1))
@@ -736,7 +749,7 @@ def _build_fresh_flp_bytes(
             if "channel" in c and "pattern" not in c:
                 clip_buf.extend(
                     flp_writer._build_channel_clip(
-                        _DEFAULT_CLIP_STRIDE,
+                        clip_stride,
                         500,
                         channel=c["channel"],
                         track=lane,
@@ -748,7 +761,7 @@ def _build_fresh_flp_bytes(
             else:
                 clip_buf.extend(
                     flp_writer._build_pattern_clip(
-                        _DEFAULT_CLIP_STRIDE,
+                        clip_stride,
                         500,
                         pattern=c["pattern"],
                         track=lane,
@@ -787,7 +800,6 @@ def _build_fresh_flp_bytes(
             mt_i = int(mt)
             if mt_i > max_insert:
                 max_insert = mt_i
-    chains = _resolve_mixer_chains(mixer_chains)
     if chains:
         max_insert = max(max_insert, max(chains))
     mixer_map: dict[int, str] = {}
@@ -812,12 +824,13 @@ def _build_fresh_flp_bytes(
             body.extend(enc(204, s_enc(label, True)))
         flags = 0x0C if (is_master or is_current) else 0x4C
         body.extend(enc(236, struct.pack("<III", 0, flags, 0)))
+        count = slot_counts.get(idx, patch_mine._LEGACY_MAX_SLOTS)
+        if dynamic:
+            body.extend(enc(_EV_SLOT_COUNT, count))
         if idx in chains:
-            from . import patch_mine  # lazy
-
-            body.extend(patch_mine.build_mixer_slot_events(chains[idx]["slots"], unicode=True))
+            body.extend(_chain_slot_events(idx, chains[idx], count, unicode=True))
         else:
-            for slot in range(10):
+            for slot in range(count):
                 body.extend(enc(98, slot))
         if not is_master and not is_current:
             body.extend(enc(235, b"\x01"))  # route insert to Master
@@ -828,7 +841,7 @@ def _build_fresh_flp_bytes(
         body.extend(enc(147, 0 if is_master else -1))
 
     if chains:
-        merged225 = _merge_chain_ev225(b"", chains)
+        merged225 = _merge_chain_ev225(b"", chains, slot_counts=slot_counts)
         if merged225:
             body.extend(enc(225, merged225))  # FL_InitFxParams: one event after the last mixer track
     body.extend(enc(133, 158))
@@ -1007,7 +1020,8 @@ def build_flp(
     `patch_graft`) or be `kind="automation_clip"` with envelope `points`.
     `mixer_chains` maps 0-based mixer track indices (0 = Master) to a mixer `.fst`/`.flp`
     path or an `extract_mixer_chain_graft` result; those tracks get the grafted FX slots
-    and their `ev 225` parameters.
+    and their `ev 225` parameters. Slots 10..24 require FL Studio 2026.2+ and
+    select that format for fresh builds. Earlier projects retain ten slots.
     """
     if isinstance(beats_per_bar, bool) or not math.isfinite(beats_per_bar) or beats_per_bar <= 0:
         raise ValueError("beats_per_bar must be finite and > 0")

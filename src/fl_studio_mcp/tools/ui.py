@@ -208,7 +208,9 @@ def register(tools: ToolRegistrar) -> None:
     ) -> dict[str, Any]:
         """Trigger, preview, or toggle the currently highlighted item in FL Studio's Browser panel.
 
-        Use after positioning focus with `ui_browser_navigate`. Returns the resulting focused node
+        After `ui_browser_navigate`, use `preview` to audition samples and `toggle` to expand or
+        collapse folders. The default `select` calls `ui.selectBrowserMenuItem`, which may open
+        the File menu on some FL builds. Returns the resulting focused node
         caption and file type (or a structured unsupported response if the running FL version lacks
         the corresponding `ui.*Browser*` function).
         """

@@ -1,9 +1,24 @@
 # fLMCP — Known limitations
 
-All limits below come from FL Studio's public Python API ([FL Studio API Stubs
-reference](https://il-group.github.io/FL-Studio-API-Stubs/)), not from fLMCP's
-architecture. For each, the bridge returns a helpful error rather than
-silently failing.
+Most live editing limits come from FL Studio's public Python API
+([FL Studio API Stubs reference](https://il-group.github.io/FL-Studio-API-Stubs/)).
+Offline tools work directly with saved files and have separate limits.
+
+## FL Studio 2026.2 compatibility and security
+
+fLMCP is verified on **FL Studio 2026.2**. The live bridge reads each mixer
+track’s current capacity with `mixer.getSlotCount` (up to **25 dynamic FX slots**),
+and binary `.flp` grafting (`patch_mine`, `project_flp_build`, `.flp` transactions)
+likewise harvests and grafts up to 25 FX slots (indices 0–24) on FL 2026.2+ targets
+while keeping pre-26.2 targets strictly at 10 slots (indices 0–9).
+
+**Update older versions to FL Studio 2026.2 or later immediately.** Opening a
+malicious project in older versions can trigger arbitrary code execution through
+the shared bitmap parser. See [Image-Line’s security advisory](https://support.image-line.com/action/knowledgebase?ans=1020).
+
+`project_inspect_flp`, `project_audit_flp` and `project_diff_flp` parse binary
+`.flp` files offline in pure Python without launching FL Studio or running plugin
+parsers. These checks cannot establish that a project is safe to open.
 
 ## Tool verification status
 

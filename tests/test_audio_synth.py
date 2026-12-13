@@ -139,8 +139,29 @@ def test_overwrite_false_is_respected(tmp_path):
     with pytest.raises(FileExistsError):
         audio_synth.synthesize_kick(out, pitch_hz=60.0)
     assert out.read_bytes() == before
+    assert list(tmp_path.iterdir()) == [out]
     res = audio_synth.synthesize_kick(out, pitch_hz=60.0, overwrite=True)
     assert res["ok"] and out.read_bytes() != before
+
+
+@needs_dsp
+def test_overwrite_false_survives_a_concurrent_publish(tmp_path, monkeypatch):
+    out = tmp_path / "kick.wav"
+    exists = Path.exists
+
+    def stale_exists(path):
+        if path == out:
+            # The other writer wins after our last observation of an empty slot.
+            if not exists(out):
+                out.write_bytes(b"other writer")
+            return False
+        return exists(path)
+
+    monkeypatch.setattr(Path, "exists", stale_exists)
+    with pytest.raises(FileExistsError):
+        audio_synth.synthesize_kick(out, overwrite=False)
+    assert out.read_bytes() == b"other writer"
+    assert list(tmp_path.iterdir()) == [out]
 
 
 @needs_dsp
@@ -302,17 +323,19 @@ def test_transcribe_recovers_synth_loop(tmp_path, style, bpm, sr):
 
 
 @needs_dsp
-def test_transcribe_reports_triplet_swing(tmp_path):
+@pytest.mark.parametrize("beats_per_bar", [4, 3])
+def test_transcribe_reports_triplet_swing(tmp_path, beats_per_bar):
     sr = 44100
     bpm = 120.0
     step16 = 60.0 / bpm / 4.0
     hat_path = tmp_path / "hat.wav"
     audio_synth.synthesize_hihat(hat_path, sample_rate=sr)
     hat, _ = _read(hat_path)
-    total = int(sr * (step16 * 32 + 0.5))
+    steps = 2 * beats_per_bar * 4
+    total = int(sr * (step16 * steps + 0.5))
     buf = np.zeros((total, 2), dtype=np.float64)
     # Place 16ths with odd steps delayed by 1/3 step (triplet swing = 66.7%).
-    for step in range(32):
+    for step in range(steps):
         t = (step + (1.0 / 3.0 if step % 2 == 1 else 0.0)) * step16
         i0 = int(round(t * sr))
         n = min(len(hat), total - i0)
@@ -320,7 +343,12 @@ def test_transcribe_reports_triplet_swing(tmp_path):
             buf[i0:i0 + n] += hat[:n] * 0.7
     swung = tmp_path / "swung.wav"
     sf.write(str(swung), buf, sr, subtype="PCM_24")
-    res = drum_transcribe.transcribe_drum_stem(swung, bpm=bpm, bars=2)
+    res = drum_transcribe.transcribe_drum_stem(swung, bpm=bpm, bars=2, beats_per_bar=beats_per_bar)
+    assert res["steps_per_bar"] == 4 * beats_per_bar
+    assert res["step_grids"]["hihat"] == [1] * steps
+    assert res["density_per_bar"] == [steps // 2] * 2
+    assert res["notes"][steps // 2]["time_bars"] == 1.0
+    assert res["notes"][0]["duration_bars"] == pytest.approx(1 / (4 * beats_per_bar), abs=1e-6)
     assert 62.0 <= res["estimated_groove_swing"] <= 71.0
 
 
@@ -405,19 +433,47 @@ def test_transcribe_skips_detection_on_a_one_frame_clip(tmp_path):
 
 
 @needs_dsp
-def test_transcribe_finds_no_grooves_in_stationary_white_noise(tmp_path):
+@pytest.mark.parametrize("color", ["white", "brown"])
+def test_transcribe_finds_no_grooves_in_stationary_noise(tmp_path, color):
     # R3-L8: adaptive peak picking alone turns noise into a dense "groove"; the noise-floor
     # guard must reject it, and no tempo may be estimated from it.
     noisy = tmp_path / "noise.wav"
     rng = np.random.default_rng(1)
-    sf.write(str(noisy), 0.3 * rng.standard_normal((4 * 44100, 2)), 44100, subtype="PCM_24")
+    noise = 0.3 * rng.standard_normal((4 * 44100, 2))
+    if color == "brown":
+        noise = noise.cumsum(axis=0)
+        noise *= 0.9 / np.max(np.abs(noise))
+    sf.write(str(noisy), noise, 44100, subtype="PCM_24")
     res = drum_transcribe.transcribe_drum_stem(noisy)
     assert res["ok"] is True
     assert res["notes"] == []
     assert sum(res["density_per_bar"]) == 0
     assert res["bpm_source"] == "default"
+    assert res["bpm_candidates"] == []
     assert any("noise floor" in w for w in res["warnings"])
     assert drum_transcribe.estimate_tempo(noisy)["bpm"] is None
+
+
+@needs_dsp
+@pytest.mark.parametrize(("style", "bpm", "hat_step"), [
+    ("dnb", 174.0, 2), ("boom_bap", 90.0, 2), ("boom_bap", 90.0, 1),
+])
+def test_tempo_octave_with_fast_hats(tmp_path, monkeypatch, style, bpm, hat_step):
+    # A repeating four-bar break gives the autocorrelation enough history
+    # to strongly prefer the half-time lag, even with fast eighth-note hats.
+    monkeypatch.setitem(PATTERN, "kick", [0, 10, 16, 26])
+    monkeypatch.setitem(PATTERN, "hihat", list(range(0, 32, hat_step)))
+    monkeypatch.setitem(PATTERN, "open_hat", [])
+    loop = _make_loop(tmp_path, style, bpm)
+    samples, sr = _read(loop)
+    sf.write(str(loop), np.tile(samples, (2, 1)), sr, subtype="PCM_24")
+    result = drum_transcribe.transcribe_drum_stem(loop)
+    assert result["bars"] == 4
+    assert result["bpm"] == pytest.approx(bpm, abs=1)
+    assert result["bpm_candidates"] == pytest.approx([bpm, bpm / 2 if bpm > 100 else bpm * 2], abs=1)
+    tempo = drum_transcribe.estimate_tempo(loop)
+    assert tempo["bpm"] == result["bpm"]
+    assert tempo["bpm_candidates"] == result["bpm_candidates"]
 
 
 @needs_dsp
@@ -461,6 +517,47 @@ def test_transcribe_rejects_invalid_arguments(tmp_path, kwargs):
     audio_synth.synthesize_kick(clip)
     with pytest.raises(ValueError):
         drum_transcribe.transcribe_drum_stem(clip, **kwargs)
+
+
+@needs_dsp
+def test_transcribe_7_8_final_32nd_slot_stays_in_step_grid(tmp_path):
+    # 7/8 has 3.5 beats/bar -> 14 sixteenth steps/bar, 28 thirty-second slots/bar.
+    # A hit on the final 32nd slot (27/28) must map to step 13 (not round up to 14 and vanish).
+    sr = 44100
+    bpm = 140.0
+    beats_per_bar = 3.5
+    bar_sec = beats_per_bar * 60.0 / bpm
+    step32_sec = bar_sec / 28.0
+    total = int(round(bar_sec * sr))
+    mix = np.zeros((total, 2), dtype=np.float64)
+
+    kick_p = tmp_path / "k.wav"
+    snare_p = tmp_path / "s.wav"
+    audio_synth.synthesize_kick(kick_p, sample_rate=sr)
+    audio_synth.synthesize_snare(snare_p, sample_rate=sr)
+    kick, _ = _read(kick_p)
+    snare, _ = _read(snare_p)
+
+    def place(src, t_sec):
+        start = int(round(t_sec * sr))
+        end = min(total, start + len(src))
+        if end > start:
+            mix[start:end] += src[: end - start]
+
+    place(kick, 0.0)
+    place(snare, 27 * step32_sec)
+    peak = float(np.max(np.abs(mix)))
+    if peak > 0.95:
+        mix *= 0.95 / peak
+    wav = tmp_path / "seven_eight.wav"
+    sf.write(str(wav), mix, sr, subtype="PCM_24")
+
+    res = drum_transcribe.transcribe_drum_stem(
+        wav, bpm=bpm, bars=1, quantize_grid=32, beats_per_bar=beats_per_bar,
+    )
+    assert len(res["step_grids"]["snare"]) == 14
+    assert res["step_grids"]["snare"][13] == 1
+    assert res["density_per_bar"] == [2]
 
 
 def test_modules_import_without_heavy_dependencies():

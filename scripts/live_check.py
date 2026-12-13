@@ -122,6 +122,8 @@ async def reads(c: Check) -> dict[str, dict]:
 # Read-only calls to v1.0 bridge handlers. Older FL builds answer a structured
 # ok=False "not available" (recorded as N/A); an older bridge raises "unknown action".
 V1_BRIDGE_READS: tuple[tuple[str, dict[str, Any], Any], ...] = (
+    ("mixer.fxSlots", {"track": 1}, lambda d: isinstance(d.get("slot_count"), int)
+     and isinstance(d.get("slots"), list) and 10 <= d["slot_count"] == len(d["slots"]) <= 25),
     ("project.loadStatus", {}, lambda d: "last_project_load" in d),
     ("project.changedFlag", {}, lambda d: d.get("flag") in (0, 1, 2) and isinstance(d.get("changed"), bool)),
     ("ui.snapMode", {}, lambda d: "mode" in d and "previous" not in d),

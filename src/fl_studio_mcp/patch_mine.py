@@ -9,10 +9,10 @@ Event layouts (checked against FL Studio 2026 factory data):
 * Generator `.fst`: `199 version, [28], 201 plugin, 212 (52 B), [203 name, 155, 128 color], 213 state`.
 * Channel in an `.flp`: `64 index, 21 type, 201 plugin, 212, 203 name, 155, 128 color, 41,
   213 state, 0, 209, ...`. The channel ends at the next `64`, pattern or arrangement.
-* Mixer track in an `.flp`: `[149 color] 42 [95] [204 name] 236 (12 B)`, then for every
+* Mixer track in an `.flp`: `[149 color] 42 [95] [204 name] 236 (12 B) [53 count]`, then for every
   FX slot the plugin events `201, 212, [203 display name], 155, 128, 41, 213` **followed
-  by** `98 = slot index` (0..9). An empty slot is only `98 = slot`.
-* Mixer `.fst`: FL 12+ writes one track (`42, 236, ..., 98 x 10, 225`). FL 3–5 presets
+  by** `98 = slot index` (0..9, up to 0..24 in FL 2026.2+). An empty slot is only `98 = slot`.
+* Mixer `.fst`: FL 12+ writes one track (`42, 236, ..., 98` per slot, then `225`). FL 3–5 presets
   list `201, 212, 213` per slot with no `98`, then `149`, `204` and `225`.
 * Event `225` holds 12-byte records `(zero, param_id, value)`. `param_id >> 16` is
   `base + (track << 6) + slot` and the low 16 bits are the parameter offset. The base is
@@ -50,7 +50,10 @@ DEFAULT_TARGET_VERSION = (26, 99, 99)
 _UNICODE_SINCE = (11, 5)
 _MAX_FILE_BYTES = flp_parser._MAX_BYTES
 _MAX_STORED_BLOB = 256 * 1024  # larger channel states are re-read from the source file
-_MAX_SLOTS = 10
+_LEGACY_MAX_SLOTS = 10
+_MAX_SLOTS = 25
+_DYNAMIC_SLOTS_SINCE = (26, 1, 99)
+_DYNAMIC_SLOTS_ERROR = "FX slots 10–24 require FL Studio 2026.2+"
 
 # ev 225 (FL_InitFxParams) decoding.
 _EV225_RECORD = 12
@@ -399,7 +402,7 @@ def _parse_mixer(events: list[tuple[int, memoryview]], version: tuple[int, int, 
             slot["plugin"] = _decode_string(payload, version)
         elif key == 98:
             if slot is not None:
-                close_slot(_int(payload))
+                close_slot(flp_parser._mixer_slot_index(_int(payload), track["index"], slot["ev212"]))
         elif slot is None:
             continue
         elif key == 212 and not slot["ev212"]:
@@ -557,11 +560,13 @@ def decode_ev225(raw: bytes | memoryview, *, version: Any = None) -> list[dict[s
 
 
 def merge_ev225_records(existing_ev225: bytes, preset_ev225: bytes, *, target_insert: int,
-                        slot_offset: int = 0, target_base: int | None = None) -> bytes:
+                        slot_offset: int = 0, target_base: int | None = None,
+                        max_slots: int = _MAX_SLOTS) -> bytes:
     """Merge a preset's `ev 225` records into a project's single `ev 225` payload.
 
     Every preset record moves to mixer track `target_insert`. Per-slot records shift by
-    `slot_offset` (records that would land past slot 9 are dropped); track-level records
+    `slot_offset` (0..24). Drop records outside the target's `max_slots` (1..25,
+    use 10 before FL 2026.2). Track-level records
     (volume, pan, EQ, sends) keep slot 0. Records use the project's parameter base
     (`0x7000` for FL 2024+, or explicit `target_base` for legacy projects). A preset
     record whose `(insert, slot, param)` already exists replaces its value in place, so
@@ -570,8 +575,10 @@ def merge_ev225_records(existing_ev225: bytes, preset_ev225: bytes, *, target_in
     """
     if not 0 <= int(target_insert) <= _MAX_TRACKS - 1:
         raise ValueError(f"target_insert must be 0..{_MAX_TRACKS - 1}, got {target_insert}")
-    if not 0 <= int(slot_offset) < _MAX_SLOTS:
-        raise ValueError(f"slot_offset must be 0..{_MAX_SLOTS - 1}, got {slot_offset}")
+    if not 1 <= max_slots <= _MAX_SLOTS:
+        raise ValueError(f"max_slots must be 1..{_MAX_SLOTS}, got {max_slots}")
+    if not 0 <= int(slot_offset) < max_slots:
+        raise ValueError(f"slot_offset must be 0..{max_slots - 1}, got {slot_offset}")
     existing = _ev225_records(existing_ev225 or b"")
     preset = _ev225_records(preset_ev225 or b"")
     eff_target_base = target_base if target_base is not None else (_ev225_base(existing) or _PLUG_BASE_MODERN)
@@ -585,9 +592,11 @@ def merge_ev225_records(existing_ev225: bytes, preset_ev225: bytes, *, target_in
         if decoded is None:
             continue
         _track, slot, offset = decoded
-        if not _is_track_param(offset):
+        if _is_track_param(offset):
+            slot = 0
+        else:
             slot += int(slot_offset)
-            if slot >= _MAX_SLOTS:
+            if slot >= max_slots:
                 continue
         new_pid = ((eff_target_base + (int(target_insert) << 6) + slot) << 16) | offset
         if new_pid in position:
@@ -684,7 +693,8 @@ def extract_mixer_chain_graft(source_path: str | Path, *, mixer_track: int | Non
 
     `mixer_track` (0 = Master) selects the `.flp` track; None picks the first track with an
     FX plugin. Mixer `.fst` presets hold one track and ignore it. `ev225_raw` keeps only the
-    records of that track, in the source's own parameter base.
+    records of that track, in the source's own parameter base. FL 2026.2+ supports
+    up to 25 FX slots (0..24).
     """
     file = Path(source_path).expanduser()
     if not file.is_file():
@@ -704,6 +714,10 @@ def extract_mixer_chain_graft(source_path: str | Path, *, mixer_track: int | Non
             where = "any mixer track" if mixer_track is None else f"mixer track {mixer_track}"
             raise ValueError(f"{file.name} has no FX plugins on {where}")
         item = chains[0]
+    target = _version_tuple(target_version)
+    if (not allow_newer and target < _DYNAMIC_SLOTS_SINCE and _version_tuple(item["source_version"]) > target
+            and _required_slots(item["slots"]) > _LEGACY_MAX_SLOTS):
+        raise ValueError(_DYNAMIC_SLOTS_ERROR)
     item["warnings"] = item["warnings"] + _check_version(item["source_version"], target_version, allow_newer)
     return {"ok": True, **item}
 
@@ -785,15 +799,26 @@ def build_grafted_channel_events(index: int, graft: dict[str, Any], *, name: str
     return bytes(out)
 
 
+def _required_slots(slots: list[dict[str, Any]]) -> int:
+    highest = max((int(s.get("slot", -1)) for s in slots), default=-1)
+    if highest >= _MAX_SLOTS:
+        raise ValueError(f"slot must be 0..{_MAX_SLOTS - 1}, got {highest}")
+    return max(_LEGACY_MAX_SLOTS, highest + 1)
+
+
 def build_mixer_slot_events(slots: list[dict[str, Any]], *, unicode: bool = True,
-                            total_slots: int = _MAX_SLOTS) -> bytes:
+                            total_slots: int | None = None, target_track: int | None = None) -> bytes:
     """The FX-slot events of one mixer track: `98 = 0..total_slots-1`.
 
     Each occupied slot writes `201, 212, [203], 155, 128, 41, 213` *before* its closing
     `98 = slot`, the order FL 2024–2026 save. Empty slots are a bare `98`. Each slot dict
     needs `slot`, `plugin`, `ev212` and `ev213` (bytes or hex); `display_name` and
-    `color_bgr` are optional.
+    `color_bgr` are optional. `total_slots` accepts 1..25 and defaults to ten or
+    enough for the highest slot (0..24 on FL 2026.2+). Supply `target_track` to
+    relocate the saved mixer coordinates in modern plugin headers.
     """
+    if total_slots is None:
+        total_slots = _required_slots(slots or [])
     if not 1 <= int(total_slots) <= _MAX_SLOTS:
         raise ValueError(f"total_slots must be 1..{_MAX_SLOTS}")
     by_slot: dict[int, dict[str, Any]] = {}
@@ -815,6 +840,8 @@ def build_mixer_slot_events(slots: list[dict[str, Any]], *, unicode: bool = True
             ev213 = _as_bytes(spec.get("ev213"), "ev213")
             if not plugin or not ev212 or not ev213:
                 raise ValueError(f"slot {index} needs plugin, ev212 and ev213")
+            if target_track is not None and len(ev212) == 52:
+                ev212 = struct.pack("<II", target_track, index) + ev212[8:]
             color = spec.get("color_bgr")
             out += enc(201, s_enc(plugin, unicode))
             out += enc(212, ev212)
@@ -896,6 +923,13 @@ def _connect_rw(db: Path) -> sqlite3.Connection:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.executescript(_SCHEMA)
         conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('schema', ?)", (str(SCHEMA_VERSION),))
+        # Older indexes dropped high slots, or skipped a preset containing only high slots.
+        # Revisit those files on their next scan, including roots outside this run.
+        if conn.execute("INSERT OR IGNORE INTO meta VALUES ('fx_slots_25', '1')").rowcount:
+            conn.execute(
+                "UPDATE files SET status = 'stale' WHERE status = 'skipped' OR path IN "
+                "(SELECT path FROM patches WHERE kind = 'mixer' AND warnings LIKE '%outside 0..9%')"
+            )
         conn.commit()
     except sqlite3.DatabaseError as exc:
         conn.close()
@@ -1059,7 +1093,7 @@ def index_patches(roots: Iterable[str | Path] | None = None, *, include_factory:
                 except OSError:
                     continue
                 prior = known.get(key)
-                if prior is not None and prior[0] == st.st_mtime_ns and prior[1] == st.st_size:
+                if prior is not None and prior[:2] == (st.st_mtime_ns, st.st_size) and prior[2] != "stale":
                     stats["unchanged"] += 1
                     continue
                 status, error, harvest = "ok", None, None

@@ -1812,6 +1812,7 @@ def t_v1_journal_console(tmp: Path) -> dict[str, Any]:
     from . import action_journal, session_console
     from .action_journal import ActionJournal
 
+    _check(strict_exit_code({"failed": 0, "total": 0}) == 1, "strict mode passed an empty run")
     calls: list[tuple[str, dict[str, Any]]] = []
     restored: list[str] = []
     client = SimpleNamespace(call=lambda action, **params: calls.append((action, params)) or {"ok": True})
@@ -1835,10 +1836,13 @@ def t_v1_journal_console(tmp: Path) -> dict[str, Any]:
         done = j2.rollback(entry_id=e_chain.id, dry_run=False, allow_prior_session=True)
         _check(done["ok"] and restored == ["cp-7"], f"opt-in rollback {done}")
 
+        older = j2.record("pattern_move", {"direction": -1}, result={"ok": True})
         e_undo = j2.record("channel_set_name", {"index": 0, "name": "Lead"}, result={"ok": True})
         j2.record("pattern_move", {"direction": 1}, result={"ok": True})
-        guarded = j2.rollback(steps=2, dry_run=False)
+        guarded = j2.rollback(steps=3, dry_run=False, skip_blocked=False)
         _check(not guarded["ok"] and guarded["skipped"] == [e_undo.id], f"global undo guard {guarded}")
+        _check(guarded.get("stopped_at") == e_undo.id and guarded.get("not_attempted") == [older.id],
+               f"rollback did not stop at the blocked entry: {guarded}")
         _check(calls == [("patterns.move", {"direction": -1})], f"bridge calls {calls}")
         skipped = next(r for r in guarded["results"] if r["id"] == e_undo.id)
         _check(skipped["reason"] == "global_undo_requires_opt_in", f"skip reason {skipped['reason']}")

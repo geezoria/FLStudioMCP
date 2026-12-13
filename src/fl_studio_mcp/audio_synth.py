@@ -2,7 +2,8 @@
 
 Every generator renders a stereo float buffer with numpy, removes DC, applies
 click-free raised-cosine fades, normalizes the peak to -1.0 dBFS and writes a
-WAV file atomically (temp file in the target folder, then `os.replace`).
+WAV file atomically (temp file in the target folder, then publish without
+replacement unless explicitly requested).
 `soundfile` writes 24-bit PCM when it is installed. Otherwise the stdlib `wave`
 module writes 16-bit PCM.
 
@@ -25,7 +26,7 @@ import math
 import numbers
 import os
 import re
-import uuid
+import tempfile
 import wave
 from pathlib import Path
 from typing import Any
@@ -345,8 +346,10 @@ def _finalize(x: Any, sr: int, *, dc_hz: float, fade_in_ms: float, fade_out_ms: 
 def _write_wav(path: Path, data: Any, sr: int, overwrite: bool) -> tuple[str, int]:
     """Write `data` (n, channels) atomically. Returns `(subtype, bit_depth)`."""
     np = _np()
-    tmp = path.with_name(f".{path.stem}.{uuid.uuid4().hex[:10]}.tmp.wav")
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.stem}.", suffix=".tmp.wav")
+    tmp = Path(name)
     try:
+        os.close(fd)
         try:
             import soundfile as sf
         except (ImportError, OSError):
@@ -362,9 +365,14 @@ def _write_wav(path: Path, data: Any, sr: int, overwrite: bool) -> tuple[str, in
                 wf.setframerate(sr)
                 wf.writeframes(pcm.tobytes())
             subtype, bits = "PCM_16", 16
-        if path.exists() and not overwrite:
-            raise FileExistsError(f"{path} already exists; pass overwrite=True to replace it")
-        os.replace(tmp, path)
+        if overwrite:
+            os.replace(tmp, path)
+        elif os.name == "nt":
+            os.rename(tmp, path)  # Windows rename fails if the destination exists.
+        else:
+            # POSIX rename replaces the destination. Linking publishes the complete
+            # file exclusively, or fails safely on filesystems without hard links.
+            os.link(tmp, path)
     finally:
         if tmp.exists():
             try:

@@ -328,6 +328,47 @@ def test_graft_spliced_into_flp_builder_project(tmp_path):
     assert channel["name"] == "Grafted" and channel["ev213"] == STATE_A
 
 
+@pytest.mark.parametrize("suffix,fmt,base", [(".fst", 64, 0x2000), (".flp", 0, 0x7000)])
+def test_harvest_all_25_slots_and_warn_on_overflow(tmp_path, suffix, fmt, base):
+    path = tmp_path / ("full" + suffix)
+    body = _version("26.2.0.5858") + enc(236, bytes(12)) + enc(53, 25)
+    body += b"".join(_slot_events(f"FX {i}", STATE_A, i) for i in range(26))
+    body += enc(225, _ev225((_pid(base, 0, 24, 0x1F01), 8271)))
+    path.write_bytes(_container(body, fmt=fmt))
+    [chain] = pm.harvest_file(path)["mixers"]
+    assert [(s["slot"], s["plugin"]) for s in chain["slots"]] == [(i, f"FX {i}") for i in range(25)]
+    assert chain["warnings"] == ["Ignored FX slot 25 (FX 25): outside 0..24"]
+    assert pm.decode_ev225(chain["ev225_raw"])[0]["slot"] == 24
+    assert pm.extract_mixer_chain_graft(path)["slots"] == chain["slots"]
+
+
+def test_flagged_legacy_slot_needs_matching_plugin_coordinates(tmp_path):
+    path = tmp_path / "flagged.flp"
+    body = _version("20.8.0.1377") + enc(236, bytes(12))
+    for i in range(10):
+        if i == 6:
+            body += enc(201, _s("FX")) + enc(212, struct.pack("<II", 0, i) + bytes(44))
+            body += enc(213, STATE_A) + enc(98, 0x106)
+        else:
+            body += enc(98, i)
+    path.write_bytes(_container(body))
+    [track] = flp_parser.inspect_flp(path)["mixer_tracks"]
+    assert track["slot_count"] == 10 and track["slots"] == [{"slot": 6, "plugin": "FX"}]
+    assert pm.extract_mixer_chain_graft(path)["slots"][0]["slot"] == 6
+    assert flp_parser._mixer_slot_index(0x106, 0, bytes(52)) == 0x106
+
+
+@pytest.mark.parametrize("count", [1, 10, 11, 15, 25])
+def test_mixer_slot_block_capacity(count):
+    slot = {"slot": count - 1, "plugin": "FX", "ev212": EV212, "ev213": STATE_A}
+    block = pm.build_mixer_slot_events([slot], total_slots=count)
+    assert block == b"".join(enc(98, i) for i in range(count - 1)) + _slot_events("FX", STATE_A, count - 1)
+    if count >= 10:
+        assert pm.build_mixer_slot_events([slot]) == block
+    with pytest.raises(ValueError, match="slot must be"):
+        pm.build_mixer_slot_events([{**slot, "slot": count}], total_slots=count)
+
+
 def test_build_mixer_slot_events_order_and_validation():
     data = pm.build_mixer_slot_events([{"slot": 2, "plugin": "Fruity Limiter", "ev212": EV212, "ev213": STATE_B}])
     keys = [(k, bytes(p)) for k, p, _ in flp_parser._iter_raw_events(memoryview(data))]
@@ -335,7 +376,10 @@ def test_build_mixer_slot_events_order_and_validation():
     assert [int.from_bytes(p, "little") for k, p in keys if k == 98] == list(range(10))
     assert len(pm.build_mixer_slot_events([], total_slots=4)) == 4 * 3  # key + 2-byte value
     with pytest.raises(ValueError, match="slot must be"):
-        pm.build_mixer_slot_events([{"slot": 10, "plugin": "x", "ev212": EV212, "ev213": STATE_B}])
+        pm.build_mixer_slot_events([{"slot": 25, "plugin": "x", "ev212": EV212, "ev213": STATE_B}])
+    for count in (0, 26):
+        with pytest.raises(ValueError, match="total_slots"):
+            pm.build_mixer_slot_events([], total_slots=count)
     with pytest.raises(ValueError, match="twice"):
         pm.build_mixer_slot_events([{"slot": 1, "plugin": "x", "ev212": EV212, "ev213": STATE_B}] * 2)
 
@@ -393,9 +437,23 @@ def test_merge_ev225_replaces_collisions_and_drops_overflow():
     rows = pm.decode_ev225(merged)
     assert [(r["track"], r["slot"], r["offset"], r["value"]) for r in rows] == [
         (2, 1, 0x1F01, 555), (2, 1, 0x1F00, 0), (2, 6, 0x1F00, 1)]
-    overflow = pm.merge_ev225_records(b"", _ev225((_pid(0x2000, 0, 8, 0x1F01), 1)), target_insert=1, slot_offset=4)
+    overflow = pm.merge_ev225_records(b"", _ev225((_pid(0x2000, 0, 8, 0x1F01), 1)),
+                                      target_insert=1, slot_offset=4, max_slots=10)
     assert overflow == b""
     assert pm.merge_ev225_records(existing, b"", target_insert=2) == existing
+
+
+def test_merge_ev225_extended_slots_stay_on_target_track():
+    existing = _ev225((_pid(0x7000, 6, 0, 3), 777), (_pid(0x7000, 5, 24, 3), 999))
+    preset = _ev225(*[(_pid(0x2000, 2, i, 3), i) for i in (*range(16), 54, 63)],
+                    (_pid(0x2000, 2, 0, 0x1FC0), 12800))
+    merged = pm.merge_ev225_records(existing, preset, target_insert=5, slot_offset=10)
+    rows = pm.decode_ev225(merged)
+    assert len(rows) == 17
+    assert {(r["track"], r["slot"], r["value"]) for r in rows} == {
+        (6, 0, 777), (5, 0, 12800), *((5, i + 10, i) for i in range(15))}
+    last = pm.merge_ev225_records(b"", preset, target_insert=125, slot_offset=24)
+    assert [(r["track"], r["slot"]) for r in pm.decode_ev225(last)] == [(125, 24), (125, 0)]
 
 
 def test_decode_ev225_uses_the_project_version_for_legacy_ids():
@@ -415,7 +473,12 @@ def test_merge_ev225_validates_arguments():
     with pytest.raises(ValueError, match="target_insert"):
         pm.merge_ev225_records(b"", b"", target_insert=200)
     with pytest.raises(ValueError, match="slot_offset"):
-        pm.merge_ev225_records(b"", b"", target_insert=1, slot_offset=10)
+        pm.merge_ev225_records(b"", b"", target_insert=1, slot_offset=10, max_slots=10)
+    with pytest.raises(ValueError, match="slot_offset"):
+        pm.merge_ev225_records(b"", b"", target_insert=1, slot_offset=25)
+    for count in (0, 26):
+        with pytest.raises(ValueError, match="max_slots"):
+            pm.merge_ev225_records(b"", b"", target_insert=1, max_slots=count)
 
 
 # ---------------------------------------------------------------------------
@@ -462,6 +525,31 @@ def test_index_skip_unchanged_and_prune(library):
 
     capped = pm.index_patches([root], max_files=1, db_path=db.parent / "capped.sqlite3")
     assert capped["truncated"] is True and capped["scanned"] == 1
+
+
+def test_index_refreshes_pre_25_slot_entries_once(tmp_path, monkeypatch):
+    db = tmp_path / "mine.sqlite3"
+    paths = []
+    for indices in ((0, 24), (24,)):
+        path = tmp_path / f"{len(indices)}.fst"
+        body = _version("26.2.0.5858") + enc(236, bytes(12)) + enc(53, 25)
+        body += b"".join(_slot_events("FX", STATE_A, i) if i in indices else enc(98, i) for i in range(25))
+        path.write_bytes(_container(body, fmt=64))
+        paths.append(path)
+    with monkeypatch.context() as old:
+        old.setattr(pm, "_MAX_SLOTS", 10)
+        assert pm.index_patches(paths, db_path=db)["skipped"] == 1
+    conn = pm.sqlite3.connect(db)
+    try:
+        with conn:
+            conn.execute("DELETE FROM meta WHERE key = 'fx_slots_25'")
+    finally:
+        conn.close()
+    for path in paths:
+        assert pm.index_patches([path], db_path=db)["indexed"] == 1
+    assert pm.index_patches(paths, db_path=db)["unchanged"] == 2
+    items = pm.search_patches(kind="mixer", db_path=db)["results"]
+    assert sorted([s["slot"] for s in item["slots"]] for item in items) == [[0, 24], [24]]
 
 
 def test_index_without_flps(library):
@@ -605,7 +693,7 @@ def test_real_factory_presets():
         harvest = pm.harvest_file(fst)
         for chain in harvest["mixers"]:
             chains += 1
-            assert all(0 <= s["slot"] < 10 and s["plugin"] for s in chain["slots"])
+            assert all(0 <= s["slot"] < 25 and s["plugin"] for s in chain["slots"])
             assert len(chain["ev225_raw"]) % 12 == 0
     assert chains
 
@@ -619,7 +707,8 @@ def test_real_demo_project():
     for chain in harvest["mixers"]:
         assert chain["slots"] and len(chain["ev225_raw"]) % 12 == 0
         block = pm.build_mixer_slot_events(chain["slots"])
-        assert [k for k, _, _ in flp_parser._iter_raw_events(memoryview(block))].count(98) == 10
+        count = max(10, 1 + max(s["slot"] for s in chain["slots"]))
+        assert [k for k, _, _ in flp_parser._iter_raw_events(memoryview(block))].count(98) == count
     for channel in harvest["channels"]:
         block = pm.build_grafted_channel_events(0, channel)
         assert channel["ev213"] in block
