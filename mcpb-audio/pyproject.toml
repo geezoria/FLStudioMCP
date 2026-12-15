@@ -1,0 +1,6 @@
+[project]
+name = "flmcp-audio-mcpb"
+version = "1.0.1"
+description = "Claude Desktop bundle for fLMCP with the [audio] extra (runs flmcp-studio[audio] from PyPI)."
+requires-python = ">=3.10"
+dependencies = ["flmcp-studio[audio]==1.0.1"]
