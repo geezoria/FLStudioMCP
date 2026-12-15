@@ -196,7 +196,7 @@ def _valid_zip_bytes() -> bytes:
 
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:
-        zf.writestr("input name.flp", b"project")
+        zf.writestr(zipfile.ZipInfo("input name.flp", date_time=(2026, 1, 1, 0, 0, 0)), b"project")
     return buf.getvalue()
 
 
