@@ -21,11 +21,13 @@ import base64
 import logging
 import math
 import os
+import re
 import struct
 import tempfile
 import zlib
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
+from uuid import uuid4
 
 from . import loudness
 from .mix_converge import GENRE_PROFILES
@@ -64,6 +66,19 @@ MAX_TOTAL_DB = 6.0
 MIN_SPECTRUM_SECONDS = 0.25
 MAX_ANALYSIS_SECONDS = 1200.0
 Q_RANGE = (0.5, 4.0)
+
+# Calibrated Fruity Parametric EQ 2 `Band N width` (0..1) <-> RBJ Q-factor mapping.
+# In PEQ2, smaller normalized width is narrower (higher Q), 0.5 centers at Q = 1.0,
+# and each 0.125 step corresponds to 1 octave of Q across Q in [0.0625, 16.0].
+# Mastering guardrails (Q in [0.5, 4.0]) sit cleanly in norm [0.25, 0.625].
+EQ2_WIDTH_MIN_Q = 0.0625
+EQ2_WIDTH_MAX_Q = 16.0
+EQ2_WIDTH_SAFE_RANGE: tuple[float, float] = (0.15, 0.85)
+EQ2_SHAPES: dict[str, tuple[float, str]] = {
+    "low_shelf": (5 / 7, "Low shelf"),
+    "peaking": (6 / 7, "Peaking"),
+    "high_shelf": (1.0, "High shelf"),
+}
 
 
 def _db10(power: float) -> float:
@@ -275,6 +290,32 @@ def q_to_octaves(q: float) -> float:
     return 2 / math.log(2) * math.asinh(1 / (2 * q))
 
 
+def q_to_eq2_width(q: float) -> float:
+    """Convert RBJ Q-factor to Fruity Parametric EQ 2 normalized ``Band N width`` (0.0..1.0).
+
+    Higher Q (narrower bell/steeper shelf) maps to smaller normalized width:
+    ``Q = 16.0 -> 0.0``, ``Q = 4.0 -> 0.25``, ``Q = 1.0 -> 0.5``,
+    ``Q = 0.7071 -> 0.5625``, ``Q = 0.5 -> 0.625``, ``Q = 0.0625 -> 1.0``.
+    Exact analytical inverse of :func:`eq2_width_to_q` on ``[0.0625, 16.0]``.
+    """
+    qv = _finite(q, "q")
+    if qv <= 0.0:
+        raise ValueError("q must be > 0")
+    clamped_q = min(EQ2_WIDTH_MAX_Q, max(EQ2_WIDTH_MIN_Q, qv))
+    return min(1.0, max(0.0, 0.5 - math.log2(clamped_q) / 8.0))
+
+
+def eq2_width_to_q(norm: float) -> float:
+    """Convert Fruity Parametric EQ 2 normalized ``Band N width`` (0.0..1.0) to RBJ Q-factor.
+
+    Clamps ``norm`` to ``[0.0, 1.0]`` and returns ``2 ** (8 * (0.5 - norm))`` in
+    ``[0.0625, 16.0]``. Exact inverse of :func:`q_to_eq2_width`.
+    """
+    nv = _finite(norm, "norm")
+    clamped = min(1.0, max(0.0, nv))
+    return 2.0 ** (8.0 * (0.5 - clamped))
+
+
 def _weighted_rms(values: Sequence[float], weights: Sequence[float]) -> float:
     """Level-independent RMS: weighted RMS of ``values`` after removing their weighted mean."""
     total = sum(weights)
@@ -312,11 +353,17 @@ def _initial_bands(current_bands: Sequence[dict[str, Any]] | None, nyquist: floa
         if "freq_hz" in given:
             freq = min(0.95 * nyquist, max(20.0, _finite(given["freq_hz"], "freq_hz")))
         lo_q, hi_q = spec["q_range"]
+        if "bw_q" in given or "q" in given:
+            raw_q = _finite(given.get("bw_q", given.get("q")), "bw_q")
+        elif "width_norm" in given and given["width_norm"] is not None:
+            raw_q = eq2_width_to_q(_finite(given["width_norm"], "width_norm"))
+        else:
+            raw_q = spec["q"]
         out.append({
             "band": spec["band"], "shape": spec["shape"],
             "freq": freq,
             "gain": _finite(given.get("gain_db", 0.0), "gain_db"),
-            "q": min(hi_q, max(lo_q, _finite(given.get("bw_q", given.get("q", spec["q"])), "bw_q"))),
+            "q": min(hi_q, max(lo_q, raw_q)),
         })
     return out
 
@@ -440,14 +487,18 @@ def fit_eq2_bands(current: Any, target: Any = None, *,
             break
 
     # Round to the values a tool will actually send, then re-check bounds.
-    rows, edits = [], []
+    rows, edits, width_param_targets = [], [], []
     for b, b0, (lo, hi), frange in zip(bands, start, bounds, eff_ranges):
+        before_w = round(q_to_eq2_width(b0["q"]), 4)
         if frange is None:
             b.update(gain=round(b0["gain"], 2), freq=round(b0["freq"], 1), q=round(b0["q"], 3))
+            target_w = round(q_to_eq2_width(b["q"]), 4)
+            delta_w = round(target_w - before_w, 4)
             row = {"band": b["band"], "shape": b["shape"], "freq_hz": b["freq"], "gain_db": b["gain"],
                    "bw_q": b["q"], "bandwidth_octaves": round(q_to_octaves(b["q"]), 3),
+                   "target_width_norm": target_w, "delta_width_norm": delta_w,
                    "before": {"freq_hz": round(b0["freq"], 1), "gain_db": round(b0["gain"], 2),
-                              "bw_q": round(b0["q"], 3)},
+                              "bw_q": round(b0["q"], 3), "width_norm": before_w},
                    "delta_db": 0.0, "step_limited": False}
             rows.append(row)
             continue
@@ -455,16 +506,29 @@ def fit_eq2_bands(current: Any, target: Any = None, *,
         lo_f, hi_f = frange
         freq = min(math.floor(hi_f * 10) / 10, max(math.ceil(lo_f * 10) / 10, round(b["freq"], 1)))
         b.update(gain=gain, freq=freq, q=round(b["q"], 3))
+        target_w = round(q_to_eq2_width(b["q"]), 4)
+        delta_w = round(target_w - before_w, 4)
         row = {"band": b["band"], "shape": b["shape"], "freq_hz": b["freq"], "gain_db": gain,
                "bw_q": b["q"], "bandwidth_octaves": round(q_to_octaves(b["q"]), 3),
+               "target_width_norm": target_w, "delta_width_norm": delta_w,
                "before": {"freq_hz": round(b0["freq"], 1), "gain_db": round(b0["gain"], 2),
-                          "bw_q": round(b0["q"], 3)},
+                          "bw_q": round(b0["q"], 3), "width_norm": before_w},
                "delta_db": round(gain - b0["gain"], 2),
                "step_limited": abs(abs(gain - b0["gain"]) - max_step_db) < 0.02}
         rows.append(row)
         if (not lo_f <= b0["freq"] <= hi_f or abs(row["delta_db"]) >= 0.05 or abs(b["freq"] - b0["freq"]) > 0.5
                 or abs(b["q"] - b0["q"]) > 0.005):
-            edits.append({k: row[k] for k in ("band", "freq_hz", "gain_db", "bw_q", "shape")})
+            edits.append({k: row[k] for k in ("band", "freq_hz", "gain_db", "bw_q", "shape",
+                                              "target_width_norm", "delta_width_norm")})
+            width_param_targets.append({
+                "band": b["band"],
+                "param": f"Band {b['band']} width",
+                "bw_q": b["q"],
+                "target_width_norm": target_w,
+                "before_width_norm": before_w,
+                "delta_width_norm": delta_w,
+                "display": f"{round(target_w * 100)}%",
+            })
     eq = [sum(col) for col in zip(*(band_response_db(b["shape"], b["freq"], b["gain"], b["q"]) for b in bands))]
     residual = [x + e for x, e in zip(base, eq)]
     after = _weighted_rms(residual, weights)
@@ -474,13 +538,14 @@ def fit_eq2_bands(current: Any, target: Any = None, *,
         "delta_db": [round(d, 2) for d in delta],
         "predicted_residual_db": [round(v, 2) for v in residual],
         "eq_curve_db": [round(v, 2) for v in eq],
-        "bands": rows, "edits": edits,
+        "bands": rows, "edits": edits, "width_param_targets": width_param_targets,
         "rms_error_before_db": round(before, 3), "rms_error_after_db": round(after, 3),
         "history_db": [round(h, 4) for h in history],
         "converged": after <= tolerance_db,
         "step_limited": any(r["step_limited"] for r in rows),
         "guardrails": {"max_step_db": max_step_db, "max_total_db": max_total_db,
-                       "q_range": list(Q_RANGE), "tolerance_db": tolerance_db},
+                       "q_range": list(Q_RANGE), "width_safe_range": list(EQ2_WIDTH_SAFE_RANGE),
+                       "tolerance_db": tolerance_db},
     }
 
 
@@ -572,7 +637,8 @@ def plan_eq2_limiter_iteration(current_wav: str | os.PathLike, target_wav_or_gen
     steps.append("Converged: stop iterating." if converged else "Re-render and plan again.")
     return {
         "eq": {"plugin": EQ2_PLUGIN, "owned_tag": owned_eq_tag, "edits": fit["edits"],
-               "bands": fit["bands"], "rms_error_before_db": fit["rms_error_before_db"],
+               "bands": fit["bands"], "width_param_targets": fit["width_param_targets"],
+               "rms_error_before_db": fit["rms_error_before_db"],
                "rms_error_after_db": fit["rms_error_after_db"], "history_db": fit["history_db"],
                "converged": fit["converged"], "step_limited": fit["step_limited"],
                "delta_db": fit["delta_db"], "centers_hz": fit["centers_hz"], "target": fit["target"]},
@@ -583,6 +649,660 @@ def plan_eq2_limiter_iteration(current_wav: str | os.PathLike, target_wav_or_gen
                      "sample_peak_dbfs": _r(rep.get("sample_peak_dbfs")), "flags": rep.get("flags", [])},
         "converged": converged, "next_steps": steps,
         "guardrails": {**fit["guardrails"], "ceiling_dbtp": ceiling_dbtp, "margin_db": margin_db},
+    }
+
+
+# ---------------------------------------------------------------------------
+# Live EQ2 + Limiter application (with calibrated bandwidth) & convergence
+# ---------------------------------------------------------------------------
+
+_DISPLAY_NUM = re.compile(r"([-+]?\d+(?:[.,]\d+)?)\s*(k)?\s*(hz|db|%)\b", re.IGNORECASE)
+
+
+def _bridge_call(bridge: Any, action: str, **params: Any) -> dict[str, Any]:
+    if hasattr(bridge, "call") and callable(bridge.call):
+        return bridge.call(action, **params)
+    if callable(bridge):
+        return bridge(action, **params)
+    raise TypeError("bridge must provide a `.call(action, **params)` method or be callable")
+
+
+def _parse_plugin_display(text: Any, unit: str) -> float | None:
+    if not isinstance(text, str):
+        return None
+    m = _DISPLAY_NUM.search(text)
+    if not m or m.group(3).lower() != unit.lower():
+        return None
+    val = float(m.group(1).replace(",", "."))
+    if m.group(2):
+        val *= 1000.0
+    return val if math.isfinite(val) else None
+
+
+def _pick_eq2_limiter_slots(bridge: Any, track: int) -> dict[str, Any]:
+    slots = _bridge_call(bridge, "mixer.fxSlots", track=track).get("slots") or []
+
+    def named(plugin: str) -> list[int]:
+        return [int(s["slot"]) for s in slots
+                if s.get("valid") and str(s.get("name") or "").casefold() == plugin.casefold()]
+
+    limiter_slots = named(LIMITER_PLUGIN)
+    limiter_slot = limiter_slots[-1] if limiter_slots else None
+    eq_slots = named(EQ2_PLUGIN)
+    eq_before = [slot for slot in eq_slots if limiter_slot is None or slot < limiter_slot]
+    eq_slot = (eq_before or eq_slots)[-1] if eq_slots else None
+    return {"eq_slot": eq_slot, "limiter_slot": limiter_slot, "eq_slots": eq_slots, "limiter_slots": limiter_slots}
+
+
+def read_eq2_limiter_state_live(bridge: Any, track: int = 0) -> dict[str, Any]:
+    """Read live Parametric EQ 2 frequencies, levels, and calibrated widths plus Limiter ceiling."""
+    if isinstance(track, bool) or not isinstance(track, int) or track < 0:
+        raise ValueError("track must be a mixer track index >= 0")
+    picked = _pick_eq2_limiter_slots(bridge, track)
+    eq_slot, limiter_slot = picked["eq_slot"], picked["limiter_slot"]
+
+    def read_params(slot: int, needle: str, wanted: set[str]) -> dict[str, dict[str, Any]]:
+        loc = {"index": track, "slot": slot, "location": "mixer"}
+        found = _bridge_call(bridge, "plugins.findParam", **loc, name_contains=needle)
+        out: dict[str, dict[str, Any]] = {}
+        for match in found.get("matches") or []:
+            name = str(match.get("name", ""))
+            key = name.casefold()
+            if key in wanted and key not in out:
+                got = _bridge_call(bridge, "plugins.getParam", **loc, param=match["idx"])
+                out[key] = got if isinstance(got, dict) else {}
+        return out
+
+    bands: list[dict[str, Any]] = []
+    widths_read = 0
+    if eq_slot is not None:
+        wanted = {f"band {b} {k}" for b in range(1, 8) for k in ("freq", "level", "width")}
+        shown = read_params(eq_slot, "Band", wanted)
+        for band in range(1, 8):
+            row: dict[str, Any] = {"band": band}
+            freq = _parse_plugin_display((shown.get(f"band {band} freq") or {}).get("value_string"), "hz")
+            gain = _parse_plugin_display((shown.get(f"band {band} level") or {}).get("value_string"), "db")
+            w_info = shown.get(f"band {band} width") or {}
+            w_val = w_info.get("value")
+            if isinstance(w_val, (int, float)) and not isinstance(w_val, bool) and math.isfinite(w_val):
+                w_norm = min(1.0, max(0.0, float(w_val)))
+            else:
+                pct = _parse_plugin_display(w_info.get("value_string"), "%")
+                w_norm = min(1.0, max(0.0, pct / 100.0)) if pct is not None else None
+            if freq is not None and freq > 0:
+                row["freq_hz"] = freq
+            if gain is not None:
+                row["gain_db"] = gain
+            if w_norm is not None:
+                row["width_norm"] = round(w_norm, 4)
+                row["bw_q"] = round(eq2_width_to_q(w_norm), 3)
+                widths_read += 1
+            if len(row) > 1:
+                bands.append(row)
+
+    ceiling = None
+    if limiter_slot is not None:
+        shown = read_params(limiter_slot, "Limiter ceiling", {"limiter ceiling"})
+        ceiling = _parse_plugin_display((shown.get("limiter ceiling") or {}).get("value_string"), "db")
+
+    return {
+        "current_bands": bands or None,
+        "current_limiter_ceiling_db": ceiling,
+        "readback": {
+            "eq_slot": eq_slot,
+            "limiter_slot": limiter_slot,
+            "bands_read": len(bands),
+            "widths_read": widths_read,
+            "limiter_ceiling_db": ceiling,
+        },
+    }
+
+
+def apply_eq2_plan_live(
+    bridge: Any,
+    plan: dict[str, Any],
+    *,
+    track: int = 0,
+    eq_slot: int | None = None,
+    limiter_slot: int | None = None,
+    apply_width: bool = True,
+    apply_limiter: bool = True,
+    auto_load_plugins: bool = False,
+    load_effect: Callable[[int, str], dict[str, Any]] | None = None,
+    width_range: tuple[float, float] = EQ2_WIDTH_SAFE_RANGE,
+    width_readback_tol: float = 0.03,
+    save_undo: bool = True,
+) -> dict[str, Any]:
+    """Apply a Parametric EQ 2 + Limiter plan live, setting shape, freq, level, AND calibrated width.
+
+    Accepts either a full :func:`plan_eq2_limiter_iteration` dict (`{"eq": ..., "limiter": ...}`)
+    or a bare :func:`fit_eq2_bands` dict (`{"edits": ..., "bands": ...}`). Clamps every band's
+    normalized width into ``width_range`` and verifies every parameter write via bridge readback.
+    """
+    if isinstance(track, bool) or not isinstance(track, int) or track < 0:
+        raise ValueError("track must be a mixer track index >= 0")
+    w_lo, w_hi = _finite(width_range[0], "width_range[0]"), _finite(width_range[1], "width_range[1]")
+    if not 0.0 <= w_lo < w_hi <= 1.0:
+        raise ValueError("width_range must satisfy 0.0 <= lo < hi <= 1.0")
+    tol = _finite(width_readback_tol, "width_readback_tol")
+    if tol <= 0:
+        raise ValueError("width_readback_tol must be > 0")
+
+    eq_section = plan["eq"] if isinstance(plan.get("eq"), dict) else plan
+    limiter_section = plan.get("limiter") if isinstance(plan.get("limiter"), dict) else None
+    eq_edits = list(eq_section.get("edits") or [])
+    want_limiter = bool(
+        apply_limiter
+        and limiter_section is not None
+        and limiter_section.get("ceiling_db") is not None
+        and limiter_section.get("intersample_overshoot_db") is not None
+    )
+
+    eq_slots: list[int] = []
+    limiter_slots: list[int] = []
+    if eq_slot is None or (want_limiter and limiter_slot is None):
+        picked = _pick_eq2_limiter_slots(bridge, track)
+        if eq_slot is None:
+            eq_slot = picked["eq_slot"]
+        if limiter_slot is None:
+            limiter_slot = picked["limiter_slot"]
+        eq_slots = picked["eq_slots"]
+        limiter_slots = picked["limiter_slots"]
+
+    missing: list[str] = []
+    if eq_edits and eq_slot is None:
+        missing.append(EQ2_PLUGIN)
+    if want_limiter and limiter_slot is None:
+        missing.append(LIMITER_PLUGIN)
+
+    if missing and (not auto_load_plugins or load_effect is None):
+        return {
+            "ok": False,
+            "applied": False,
+            "master_track": track,
+            "applied_edits": [],
+            "width_applied": False,
+            "error": f"{' and '.join(missing)} not found on mixer track {track}",
+            "hint": "Load the plugin(s) (EQ before Limiter) or pass auto_load_plugins=True with load_effect.",
+        }
+
+    def _order_error(eq_at: int, lim_at: int) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "applied": False,
+            "master_track": track,
+            "applied_edits": [],
+            "width_applied": False,
+            "targets": {
+                "eq": {"plugin": EQ2_PLUGIN, "slot": eq_at},
+                "limiter": {"plugin": LIMITER_PLUGIN, "slot": lim_at},
+            },
+            "error": (
+                f"{EQ2_PLUGIN} (slot {eq_at}) sits after {LIMITER_PLUGIN} (slot {lim_at}) on mixer track {track}; "
+                "EQ edits there would bypass the ceiling, so nothing was written"
+            ),
+            "hint": f"Move {EQ2_PLUGIN} before {LIMITER_PLUGIN} in FL's mixer, then call again.",
+        }
+
+    if eq_edits and not missing and eq_slot is not None and limiter_slot is not None and eq_slot > limiter_slot:
+        return _order_error(eq_slot, limiter_slot)
+
+    loaded: list[str] = []
+    if save_undo:
+        _bridge_call(bridge, "project.saveUndo", name="fLMCP EQ2 master fit")
+
+    for plugin in missing:
+        assert load_effect is not None
+        got = load_effect(track, plugin)
+        new = got.get("loaded") or []
+        if not got.get("ok") or len(new) != 1:
+            return {
+                "ok": False,
+                "applied": bool(loaded),
+                "master_track": track,
+                "applied_edits": [],
+                "width_applied": False,
+                "loaded": loaded,
+                "error": f"Could not load {plugin} on mixer track {track}",
+                "load": got,
+            }
+        loaded.append(plugin)
+        if plugin == EQ2_PLUGIN:
+            eq_slot = int(new[0]["slot"])
+        else:
+            limiter_slot = int(new[0]["slot"])
+
+    if eq_edits and eq_slot is not None and limiter_slot is not None and eq_slot > limiter_slot:
+        fail = _order_error(eq_slot, limiter_slot)
+        fail["applied"] = bool(loaded)
+        fail["loaded"] = loaded
+        return fail
+
+    warnings: list[str] = []
+    if len(eq_slots) > 1 or len(limiter_slots) > 1:
+        warnings.append(
+            f"Several instances found (EQ 2 slots {eq_slots}, limiter slots {limiter_slots}): "
+            f"edited EQ slot {eq_slot} and limiter slot {limiter_slot}."
+        )
+
+    def _find_unique(loc: dict[str, Any], param_name: str) -> int | None:
+        found = _bridge_call(bridge, "plugins.findParam", **loc, name_contains=param_name)
+        matches = [m for m in (found.get("matches") or [])
+                   if str(m.get("name", "")).casefold() == param_name.casefold()]
+        return int(matches[0]["idx"]) if len(matches) == 1 else None
+
+    def _write_display_param(plugin: str, slot: int, param_name: str, target_text: str, band: int | None) -> dict[str, Any]:
+        loc = {"index": track, "slot": slot, "location": "mixer"}
+        row: dict[str, Any] = {"plugin": plugin, "slot": slot, "param": param_name, "target": target_text}
+        if band is not None:
+            row["band"] = band
+        try:
+            pid = _find_unique(loc, param_name)
+            if pid is None:
+                row.update(verified=False, error="No unique parameter with this name")
+                return row
+            written = _bridge_call(bridge, "plugins.setParamValue", **loc, param=pid, target=target_text)
+            if written.get("ok") is False:
+                row.update(verified=False, error=str(written.get("error") or "setParamValue failed"))
+                return row
+            actual = _bridge_call(bridge, "plugins.getParam", **loc, param=pid, target=target_text)
+            row.update(
+                verified=actual.get("verified") is True,
+                value_string=actual.get("value_string", written.get("value_string")),
+            )
+            if written.get("clamped"):
+                row["clamped"] = True
+        except Exception as exc:  # noqa: BLE001
+            row.update(verified=False, error=str(exc))
+        return row
+
+    def _write_norm_param(
+        plugin: str,
+        slot: int,
+        param_name: str,
+        value: float,
+        display: str,
+        band: int | None,
+        *,
+        numeric_verify: bool = False,
+        clamped: bool = False,
+        extra: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        loc = {"index": track, "slot": slot, "location": "mixer"}
+        row: dict[str, Any] = {
+            "plugin": plugin,
+            "slot": slot,
+            "param": param_name,
+            "target": display,
+            "value": round(float(value), 4),
+        }
+        if band is not None:
+            row["band"] = band
+        if clamped:
+            row["clamped"] = True
+        if extra:
+            row.update(extra)
+        try:
+            pid = _find_unique(loc, param_name)
+            if pid is None:
+                row.update(verified=False, error="No unique parameter with this name")
+                return row
+            written = _bridge_call(bridge, "plugins.setParam", **loc, param=pid, value=float(value))
+            if written.get("ok") is False:
+                row.update(verified=False, error=str(written.get("error") or "setParam failed"))
+                return row
+            actual = _bridge_call(bridge, "plugins.getParam", **loc, param=pid)
+            rb_str = actual.get("value_string", written.get("value_string"))
+            rb_val = actual.get("value")
+            if numeric_verify:
+                verified = False
+                if isinstance(rb_val, (int, float)) and not isinstance(rb_val, bool) and math.isfinite(rb_val):
+                    row["readback_value"] = round(float(rb_val), 4)
+                    row["readback_q"] = round(eq2_width_to_q(float(rb_val)), 3)
+                    verified = abs(float(rb_val) - float(value)) <= tol
+                if not verified:
+                    pct = _parse_plugin_display(rb_str, "%")
+                    if pct is not None:
+                        pct_norm = pct / 100.0
+                        row.setdefault("readback_value", round(pct_norm, 4))
+                        row.setdefault("readback_q", round(eq2_width_to_q(pct_norm), 3))
+                        verified = abs(pct_norm - float(value)) <= tol
+            else:
+                verified = str(rb_str or "").casefold() == display.casefold()
+            row.update(verified=verified, value_string=rb_str)
+        except Exception as exc:  # noqa: BLE001
+            row.update(verified=False, error=str(exc))
+        return row
+
+    applied_edits: list[dict[str, Any]] = []
+    width_writes = 0
+    for edit in eq_edits:
+        assert eq_slot is not None
+        band = int(edit["band"])
+        shape = EQ2_SHAPES.get(str(edit.get("shape")))
+        if shape:
+            applied_edits.append(
+                _write_norm_param(EQ2_PLUGIN, eq_slot, f"Band {band} type", shape[0], shape[1], band)
+            )
+        applied_edits.append(
+            _write_display_param(EQ2_PLUGIN, eq_slot, f"Band {band} freq", f"{float(edit['freq_hz']):g} Hz", band)
+        )
+        applied_edits.append(
+            _write_display_param(EQ2_PLUGIN, eq_slot, f"Band {band} level", f"{float(edit['gain_db']):g} dB", band)
+        )
+        if apply_width:
+            if "target_width_norm" in edit and edit["target_width_norm"] is not None:
+                raw_w = _finite(edit["target_width_norm"], "target_width_norm")
+            else:
+                raw_w = q_to_eq2_width(float(edit.get("bw_q", 1.0)))
+            clamped_w = min(w_hi, max(w_lo, raw_w))
+            was_clamped = abs(clamped_w - raw_w) > 1e-9
+            applied_edits.append(
+                _write_norm_param(
+                    EQ2_PLUGIN,
+                    eq_slot,
+                    f"Band {band} width",
+                    clamped_w,
+                    f"{round(clamped_w * 100)}%",
+                    band,
+                    numeric_verify=True,
+                    clamped=was_clamped,
+                    extra={"bw_q": round(eq2_width_to_q(clamped_w), 3)},
+                )
+            )
+            width_writes += 1
+
+    if want_limiter and limiter_slot is not None and limiter_section is not None:
+        applied_edits.append(
+            _write_display_param(
+                LIMITER_PLUGIN,
+                limiter_slot,
+                "Limiter ceiling",
+                f"{float(limiter_section['ceiling_db']):g} dB",
+                None,
+            )
+        )
+
+    failed = [row for row in applied_edits if not row.get("verified")]
+    out: dict[str, Any] = {
+        "ok": not failed,
+        "applied": any(row.get("verified") for row in applied_edits) or bool(loaded),
+        "master_track": track,
+        "targets": {
+            "eq": {"plugin": EQ2_PLUGIN, "slot": eq_slot, "loaded": EQ2_PLUGIN in loaded},
+            "limiter": {"plugin": LIMITER_PLUGIN, "slot": limiter_slot, "loaded": LIMITER_PLUGIN in loaded},
+        },
+        "applied_edits": applied_edits,
+        "width_applied": width_writes > 0,
+    }
+    if failed:
+        out["error"] = f"{len(failed)} of {len(applied_edits)} parameter writes were not verified"
+    if warnings:
+        out["warnings"] = warnings
+    return out
+
+
+def converge_eq2_master(
+    bridge: Any,
+    capture_fn: Callable[[], str | os.PathLike | dict[str, Any]],
+    target: Any,
+    *,
+    max_iterations: int = 3,
+    master_track: int = 0,
+    max_step_db: float = 2.5,
+    ceiling_dbtp: float = -1.0,
+    tolerance_db: float = 0.7,
+    min_improvement_db: float = 0.05,
+    true_peak_tolerance_db: float = 0.15,
+    apply_width: bool = True,
+    auto_load_plugins: bool = False,
+    load_effect: Callable[[int, str], dict[str, Any]] | None = None,
+    save_checkpoint_fn: Callable[[str], Any] | None = None,
+    restore_checkpoint_fn: Callable[[str], Any] | None = None,
+    report_fn: Callable[..., dict[str, Any]] | None = None,
+    cleanup_temp_captures: bool = True,
+) -> dict[str, Any]:
+    """Run a multi-step Measure -> Fit -> Apply -> Re-Measure Parametric EQ 2 convergence loop.
+
+    Tracks the best-scoring checkpoint (`rms_error_db + 4.0 * true_peak_excess_db`) and
+    automatically rolls back to that checkpoint if any subsequent step degrades spectral
+    error, overshoots ``ceiling_dbtp``, fails to improve, or encounters a live apply error.
+    """
+    if isinstance(max_iterations, bool) or not isinstance(max_iterations, int) or not 1 <= max_iterations <= 8:
+        raise ValueError("max_iterations must be an integer between 1 and 8")
+    if isinstance(master_track, bool) or not isinstance(master_track, int) or master_track < 0:
+        raise ValueError("master_track must be a mixer track index >= 0")
+    ceiling_dbtp = _finite(ceiling_dbtp, "ceiling_dbtp")
+    if not -6.0 <= ceiling_dbtp <= 0.0:
+        raise ValueError("ceiling_dbtp must be between -6.0 and 0.0")
+
+    if save_checkpoint_fn is None or restore_checkpoint_fn is None:
+        from . import mix_session
+
+        if save_checkpoint_fn is None:
+            def save_checkpoint_fn(name: str) -> Any:
+                return mix_session.save(name, include_plugin_params=True, track_indices=[master_track])
+        if restore_checkpoint_fn is None:
+            def restore_checkpoint_fn(name: str) -> Any:
+                return mix_session.restore(name)
+
+    def _cp_name(tag: str) -> str:
+        return f"eq2-conv-{tag}-{uuid4().hex[:8]}"
+
+    def _measure_step() -> tuple[dict[str, Any], dict[str, Any] | None]:
+        cap = capture_fn()
+        temp_wav: Path | None = None
+        provenance: dict[str, Any] | None = None
+        if isinstance(cap, dict):
+            if cap.get("ok") is False:
+                raise RuntimeError(str(cap.get("error") or "Live capture failed"))
+            provenance = cap.get("capture_provenance") if isinstance(cap.get("capture_provenance"), dict) else None
+            sig_q = (provenance or {}).get("signal_quality") if isinstance(provenance, dict) else None
+            if cap.get("silent_capture") or (isinstance(sig_q, dict) and sig_q.get("usable") is False):
+                raise RuntimeError("Captured silence or unusable signal during EQ2 convergence")
+            wav_path = Path(str(cap["path"]))
+            if cap.get("temporary") and cleanup_temp_captures:
+                temp_wav = wav_path
+        else:
+            wav_path = Path(cap)
+
+        try:
+            state = read_eq2_limiter_state_live(bridge, master_track)
+            plan = plan_eq2_limiter_iteration(
+                wav_path,
+                target,
+                max_step_db=max_step_db,
+                ceiling_dbtp=ceiling_dbtp,
+                current_bands=state["current_bands"],
+                current_limiter_ceiling_db=state["current_limiter_ceiling_db"],
+                tolerance_db=tolerance_db,
+                report_fn=report_fn,
+            )
+            return plan, provenance
+        finally:
+            if temp_wav is not None:
+                temp_wav.unlink(missing_ok=True)
+
+    def _score_plan(plan: dict[str, Any]) -> tuple[float, float | None, float, float]:
+        rms_err = float(plan["eq"]["rms_error_before_db"])
+        tp = plan["loudness"].get("true_peak_dbtp")
+        tp_f = float(tp) if tp is not None and math.isfinite(tp) else None
+        tp_excess = max(0.0, tp_f - ceiling_dbtp) if tp_f is not None else 0.0
+        score = round(rms_err + tp_excess * 4.0, 4)
+        return rms_err, tp_f, tp_excess, score
+
+    def _is_measured_converged(plan: dict[str, Any], rms_err: float) -> bool:
+        lim = plan["limiter"]
+        lim_settled = bool(lim.get("true_peak_ok", True)) and abs(float(lim.get("change_db") or 0.0)) < 0.05
+        return rms_err <= tolerance_db and lim_settled
+
+    baseline_plan, last_provenance = _measure_step()
+    baseline_rms, baseline_tp, baseline_tp_excess, baseline_score = _score_plan(baseline_plan)
+
+    if _is_measured_converged(baseline_plan, baseline_rms) or (
+        not baseline_plan["eq"]["edits"]
+        and abs(float(baseline_plan["limiter"].get("change_db") or 0.0)) < 0.05
+    ):
+        return {
+            "ok": True,
+            "master_track": master_track,
+            "target": baseline_plan["eq"]["target"],
+            "initial_checkpoint": None,
+            "best_checkpoint": None,
+            "best_iteration": 0,
+            "rolled_back": False,
+            "rollback_reason": None,
+            "converged": True,
+            "baseline_rms_error_db": round(baseline_rms, 3),
+            "final_rms_error_db": round(baseline_rms, 3),
+            "rms_error_reduction_db": 0.0,
+            "baseline_true_peak_dbtp": _r(baseline_tp),
+            "final_true_peak_dbtp": _r(baseline_tp),
+            "baseline_score": baseline_score,
+            "final_score": baseline_score,
+            "iterations": [],
+            "last_provenance": last_provenance,
+        }
+
+    initial_cp = _cp_name("init")
+    save_checkpoint_fn(initial_cp)
+    best_cp = initial_cp
+    best_rms = baseline_rms
+    best_tp = baseline_tp
+    best_tp_excess = baseline_tp_excess
+    best_score = baseline_score
+    best_iteration = 0
+    cur_plan = baseline_plan
+    iterations: list[dict[str, Any]] = []
+    rolled_back = False
+    rollback_reason: str | None = None
+    converged = False
+
+    try:
+        for step in range(1, max_iterations + 1):
+            apply_res = apply_eq2_plan_live(
+                bridge,
+                cur_plan,
+                track=master_track,
+                apply_width=apply_width,
+                auto_load_plugins=auto_load_plugins and step == 1,
+                load_effect=load_effect,
+                save_undo=(step == 1),
+            )
+            if not apply_res.get("ok"):
+                restore_checkpoint_fn(best_cp)
+                rolled_back = True
+                rollback_reason = "apply_failed"
+                iterations.append({
+                    "iteration": step,
+                    "applied": apply_res,
+                    "improved": False,
+                    "rolled_back_to": best_cp,
+                    "rollback_reason": rollback_reason,
+                })
+                break
+
+            next_plan, step_prov = _measure_step()
+            if step_prov is not None:
+                last_provenance = step_prov
+            after_rms, after_tp, after_tp_excess, after_score = _score_plan(next_plan)
+
+            tp_overshot = after_tp_excess > true_peak_tolerance_db and after_tp_excess > best_tp_excess + 0.05
+            spectral_degraded = after_rms > best_rms + 0.05
+            score_improved = after_score < best_score - min_improvement_db
+            improved = (not tp_overshot) and (not spectral_degraded) and score_improved
+
+            entry: dict[str, Any] = {
+                "iteration": step,
+                "rms_error_before_db": round(best_rms, 3),
+                "rms_error_after_db": round(after_rms, 3),
+                "true_peak_after_dbtp": _r(after_tp),
+                "score_before": best_score,
+                "score_after": after_score,
+                "applied_edits_count": len(apply_res.get("applied_edits") or []),
+                "width_applied": bool(apply_res.get("width_applied")),
+                "improved": improved,
+            }
+
+            if improved:
+                step_cp = _cp_name(f"iter{step}")
+                save_checkpoint_fn(step_cp)
+                best_cp = step_cp
+                best_rms = after_rms
+                best_tp = after_tp
+                best_tp_excess = after_tp_excess
+                best_score = after_score
+                best_iteration = step
+                entry["checkpoint"] = step_cp
+                iterations.append(entry)
+                cur_plan = next_plan
+                if _is_measured_converged(next_plan, after_rms):
+                    converged = True
+                    break
+                if (
+                    not next_plan["eq"]["edits"]
+                    and abs(float(next_plan["limiter"].get("change_db") or 0.0)) < 0.05
+                ):
+                    break
+            else:
+                if tp_overshot:
+                    rollback_reason = "true_peak_overshoot"
+                elif spectral_degraded:
+                    rollback_reason = "spectral_error_degraded"
+                else:
+                    rollback_reason = "no_improvement"
+                restore_checkpoint_fn(best_cp)
+                rolled_back = True
+                entry["rolled_back_to"] = best_cp
+                entry["rollback_reason"] = rollback_reason
+                iterations.append(entry)
+                break
+    except Exception as exc:  # noqa: BLE001
+        rollback_ok = False
+        rollback_error: str | None = None
+        try:
+            rb = restore_checkpoint_fn(best_cp)
+            rollback_ok = bool(rb.get("ok", True)) if isinstance(rb, dict) else True
+            if not rollback_ok and isinstance(rb, dict):
+                rollback_error = str(rb.get("error") or "checkpoint restore failed")
+        except Exception as rb_exc:  # noqa: BLE001
+            rollback_error = str(rb_exc)
+        err_out: dict[str, Any] = {
+            "ok": False,
+            "master_track": master_track,
+            "target": baseline_plan["eq"]["target"],
+            "initial_checkpoint": initial_cp,
+            "best_checkpoint": best_cp,
+            "best_iteration": best_iteration,
+            "rolled_back": rollback_ok,
+            "rollback_reason": "exception",
+            "error": str(exc),
+            "iterations": iterations,
+            "last_provenance": last_provenance,
+        }
+        if rollback_error is not None:
+            err_out["rollback_error"] = rollback_error
+        return err_out
+
+    return {
+        "ok": True,
+        "master_track": master_track,
+        "target": baseline_plan["eq"]["target"],
+        "initial_checkpoint": initial_cp,
+        "best_checkpoint": best_cp,
+        "best_iteration": best_iteration,
+        "rolled_back": rolled_back,
+        "rollback_reason": rollback_reason,
+        "converged": converged,
+        "baseline_rms_error_db": round(baseline_rms, 3),
+        "final_rms_error_db": round(best_rms, 3),
+        "rms_error_reduction_db": round(baseline_rms - best_rms, 3),
+        "baseline_true_peak_dbtp": _r(baseline_tp),
+        "final_true_peak_dbtp": _r(best_tp),
+        "baseline_score": baseline_score,
+        "final_score": best_score,
+        "iterations": iterations,
+        "last_provenance": last_provenance,
     }
 
 
@@ -831,13 +1551,18 @@ def analyze_sections(path: str | os.PathLike, *, markers: Sequence[Any] | None =
                      labels: Sequence[str] | None = None, reference_path: str | os.PathLike | None = None,
                      reference_markers: Sequence[Any] | None = None, reference_bpm: float | None = None,
                      reference_labels: Sequence[str] | None = None,
-                     envelope_hop_sec: float = 0.5) -> dict[str, Any]:
+                     envelope_hop_sec: float = 0.5,
+                     spectrogram_png: str | os.PathLike | None = None,
+                     comparison_png: str | os.PathLike | None = None) -> dict[str, Any]:
     """Per-section loudness, dynamics, width and brightness, plus section contrast.
 
     Sections start at ``markers`` (seconds, or dicts with ``start_sec``/``time``
     and ``name``) or every ``bars_per_section`` bars at ``bpm``. With
     ``reference_path`` the reference is cut the same way (its own markers/bpm
-    when given) and compared section by section (mix minus reference).
+    when given) and compared section by section (mix minus reference). When
+    ``spectrogram_png`` and/or ``comparison_png`` paths are supplied, those PNGs
+    are written and advertised in ``_media_candidates`` for native MCP image
+    responses.
     """
     x, rate = _read_audio(path)
     bounds = section_bounds(len(x) / rate, markers=markers, bpm=bpm, bars_per_section=bars_per_section,
@@ -845,44 +1570,53 @@ def analyze_sections(path: str | os.PathLike, *, markers: Sequence[Any] | None =
     result = _analyze_array(x, rate, bounds, envelope_hop_sec)
     del x
     contrast, flags = _contrast(result["sections"])
-    out = {"path": str(path), **result, "contrast": contrast, "flags": flags,
-           "reference": None, "comparison": None}
-    if reference_path is None:
-        return out
-    rx, rrate = _read_audio(reference_path)
-    if reference_markers is None and reference_bpm is None:
-        reference_markers, reference_bpm = markers, bpm
-    rbounds = section_bounds(len(rx) / rrate, markers=reference_markers, bpm=reference_bpm,
-                             bars_per_section=bars_per_section, beats_per_bar=beats_per_bar,
-                             labels=reference_labels or labels)
-    ref = _analyze_array(rx, rrate, rbounds, envelope_hop_sec)
-    rcontrast, rflags = _contrast(ref["sections"])
-    out["reference"] = {"path": str(reference_path), **ref, "contrast": rcontrast, "flags": rflags}
+    out: dict[str, Any] = {"path": str(path), **result, "contrast": contrast, "flags": flags,
+                           "reference": None, "comparison": None}
+    if reference_path is not None:
+        rx, rrate = _read_audio(reference_path)
+        if reference_markers is None and reference_bpm is None:
+            reference_markers, reference_bpm = markers, bpm
+        rbounds = section_bounds(len(rx) / rrate, markers=reference_markers, bpm=reference_bpm,
+                                 bars_per_section=bars_per_section, beats_per_bar=beats_per_bar,
+                                 labels=reference_labels or labels)
+        ref = _analyze_array(rx, rrate, rbounds, envelope_hop_sec)
+        rcontrast, rflags = _contrast(ref["sections"])
+        out["reference"] = {"path": str(reference_path), **ref, "contrast": rcontrast, "flags": rflags}
 
-    def diff(a, b):
-        return _r(a - b) if a is not None and b is not None else None
+        def diff(a, b):
+            return _r(a - b) if a is not None and b is not None else None
 
-    comparison = []
-    for m, r in zip(result["sections"], ref["sections"]):
-        comparison.append({
-            "index": m["index"], "label": m["label"], "reference_label": r["label"],
-            "lufs_delta": diff(m["integrated_lufs"], r["integrated_lufs"]),
-            "energy_delta": diff(m["energy_score"], r["energy_score"]),
-            "crest_delta_db": diff(m["crest_db"], r["crest_db"]),
-            "width_delta": diff(m["stereo_width"], r["stereo_width"]),
-            "centroid_ratio": _r(m["spectral_centroid_hz"] / r["spectral_centroid_hz"], 3)
-            if m["spectral_centroid_hz"] and r["spectral_centroid_hz"] else None})
-    out["comparison"] = comparison
-    mdi, rdi = contrast["drop_vs_intro_lufs_delta"], rcontrast["drop_vs_intro_lufs_delta"]
-    out["contrast"]["vs_reference"] = {
-        "drop_vs_intro_lufs_delta_diff": diff(mdi, rdi),
-        "section_lufs_range_diff": diff(contrast.get("section_lufs_range_lu"),
-                                        rcontrast.get("section_lufs_range_lu"))}
-    if mdi is not None and rdi is not None and rdi - mdi >= 2:
-        flags.append(f"Reference drop lifts {rdi:+.1f} LU over its intro; yours lifts {mdi:+.1f} LU.")
-    if len(result["sections"]) != len(ref["sections"]):
-        flags.append(f"Section counts differ (mix {len(result['sections'])}, reference "
-                     f"{len(ref['sections'])}); compared the first {len(comparison)}.")
+        comparison = []
+        for m, r in zip(result["sections"], ref["sections"]):
+            comparison.append({
+                "index": m["index"], "label": m["label"], "reference_label": r["label"],
+                "lufs_delta": diff(m["integrated_lufs"], r["integrated_lufs"]),
+                "energy_delta": diff(m["energy_score"], r["energy_score"]),
+                "crest_delta_db": diff(m["crest_db"], r["crest_db"]),
+                "width_delta": diff(m["stereo_width"], r["stereo_width"]),
+                "centroid_ratio": _r(m["spectral_centroid_hz"] / r["spectral_centroid_hz"], 3)
+                if m["spectral_centroid_hz"] and r["spectral_centroid_hz"] else None})
+        out["comparison"] = comparison
+        mdi, rdi = contrast["drop_vs_intro_lufs_delta"], rcontrast["drop_vs_intro_lufs_delta"]
+        out["contrast"]["vs_reference"] = {
+            "drop_vs_intro_lufs_delta_diff": diff(mdi, rdi),
+            "section_lufs_range_diff": diff(contrast.get("section_lufs_range_lu"),
+                                            rcontrast.get("section_lufs_range_lu"))}
+        if mdi is not None and rdi is not None and rdi - mdi >= 2:
+            flags.append(f"Reference drop lifts {rdi:+.1f} LU over its intro; yours lifts {mdi:+.1f} LU.")
+        if len(result["sections"]) != len(ref["sections"]):
+            flags.append(f"Section counts differ (mix {len(result['sections'])}, reference "
+                         f"{len(ref['sections'])}); compared the first {len(comparison)}.")
+
+    renders: dict[str, Any] = {}
+    if spectrogram_png is not None:
+        starts = [float(s["start_sec"]) for s in out.get("sections") or [] if s.get("start_sec")]
+        renders["spectrogram"] = render_spectrogram_png(path, spectrogram_png, markers=starts)
+    if comparison_png is not None:
+        renders["comparison"] = render_section_comparison_png(out, comparison_png)
+    if renders:
+        out["renders"] = renders
+    out["_media_candidates"] = collect_media_candidates(*renders.values())
     return out
 
 
@@ -1034,12 +1768,41 @@ class _Canvas:
         return encode_png(self.w, self.h, self.buf)
 
 
+def collect_media_candidates(*results: dict[str, Any]) -> list[dict[str, Any]]:
+    """Collect deduplicated ``_media_candidates`` image descriptors from render/analysis dicts."""
+    seen: set[str] = set()
+    out: list[dict[str, Any]] = []
+    for res in results:
+        if not isinstance(res, dict):
+            continue
+        for item in res.get("_media_candidates") or ():
+            if not isinstance(item, dict):
+                continue
+            path = item.get("path")
+            if not isinstance(path, str) or not path or path in seen:
+                continue
+            seen.add(path)
+            out.append(dict(item))
+    return out
+
+
 def _finish(png: bytes, out_path: str | os.PathLike | None, return_base64: bool,
-            extra: dict[str, Any]) -> dict[str, Any]:
+            extra: dict[str, Any], *, media_kind: str | None = None) -> dict[str, Any]:
     width, height = png_dimensions(png)
     out: dict[str, Any] = {"width": width, "height": height, "bytes": len(png), "mime_type": "image/png", **extra}
+    media: list[dict[str, Any]] = []
     if out_path is not None:
-        out["path"] = str(_atomic_write(out_path, png))
+        saved = str(_atomic_write(out_path, png))
+        out["path"] = saved
+        if media_kind:
+            media.append({
+                "kind": media_kind,
+                "path": saved,
+                "mime_type": "image/png",
+                "width": width,
+                "height": height,
+            })
+    out["_media_candidates"] = media
     if return_base64 or out_path is None:
         out["base64"] = base64.b64encode(png).decode("ascii")
     return out
@@ -1157,7 +1920,8 @@ def render_spectrogram_png(audio: str | os.PathLike, out_path: str | os.PathLike
                 canvas.rect(xpix, 0, xpix + 2, ph, (90, 220, 255), 0.85)
     return _finish(canvas.png(), out_path, return_base64,
                    {"seconds": round(seconds, 3), "sample_rate": rate, "min_hz": min_hz,
-                    "max_hz": round(max_hz, 1), "db_range": db_range, "silent": silent})
+                    "max_hz": round(max_hz, 1), "db_range": db_range, "silent": silent},
+                   media_kind="spectrogram_png")
 
 
 def render_section_comparison_png(analysis: dict[str, Any] | str | os.PathLike,
@@ -1253,4 +2017,5 @@ def render_section_comparison_png(analysis: dict[str, Any] | str | os.PathLike,
         t += step
     return _finish(canvas.png(), out_path, return_base64,
                    {"sections": len(sections), "reference_sections": len(ref_sections),
-                    "seconds": round(seconds, 3)})
+                    "seconds": round(seconds, 3)},
+                   media_kind="comparison_png")

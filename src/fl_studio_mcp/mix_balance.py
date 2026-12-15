@@ -1,0 +1,1592 @@
+"""Role-based multi-track mix balancing and live solo multi-stem bounce.
+
+* ``ROLE_BALANCE_PROFILES`` defines calibrated short-term LUFS role offsets across
+  7 genres (``trap``, ``house``, ``dnb``, ``pop``, ``hiphop``, ``rock``, ``electronic``)
+  relative to each genre's anchor role (``kick`` or ``vocal``).
+* ``infer_mixer_roles`` maps active FL Studio mixer tracks to canonical roles
+  (preferring project memory roles before falling back to track/channel heuristics).
+* ``plan_role_balance`` computes bounded dB fader moves with Master anti-clipping
+  headroom preservation and detects the worst overlapping role pair to recommend
+  ``auto_unmask`` and/or sidechain ducking.
+* ``balance_mix_live`` solos each active role track/bus, captures live audio (defaulting
+  to strict FL-only isolation), derives optional reference ratios from a reference file
+  or pre-split stems, plans bounded moves, and optionally applies them while restoring
+  original solo/mute/transport state unconditionally.
+* ``bounce_live_stems`` solos active mixer tracks one-by-one into sanitized
+  ``<index>_<name>.wav`` files with optional peak normalization, BS.1770 loudness
+  reports, and an atomic ``stems_manifest.json``.
+
+Heavy optional audio dependencies (``numpy``, ``scipy``, ``soundfile``) are imported
+strictly lazily inside functions so the core MCP server starts without ``[audio]``.
+"""
+
+from __future__ import annotations
+
+import inspect
+import json
+import logging
+import math
+import os
+import re
+import tempfile
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable
+
+log = logging.getLogger(__name__)
+
+# FL Studio fader maximum gain (+5.60 dB at position 1.0, unity 0.0 dB at 0.8).
+_FL_FADER_CURVE = 2.9974
+_FL_FADER_UNITY = 0.8
+FL_FADER_MAX_DB = round(20.0 * math.log10(math.expm1(_FL_FADER_CURVE) / math.expm1(_FL_FADER_CURVE * _FL_FADER_UNITY)), 2)
+FL_FADER_MIN_DB = -60.0
+
+_PLAY_SETTLE_SEC = 0.08
+_RESERVED_WINDOWS_NAMES = {
+    "CON", "PRN", "AUX", "NUL",
+    *(f"{prefix}{d}" for prefix in ("COM", "LPT") for d in "0123456789"),
+}
+
+CANONICAL_ROLES: tuple[str, ...] = (
+    "kick",
+    "bass_808",
+    "drums",
+    "vocal",
+    "lead",
+    "chords_pad",
+    "fx_perc",
+)
+
+# Role precedence used when choosing primary vs secondary in unmask recommendations.
+_ROLE_PRIORITY: dict[str, int] = {
+    "vocal": 0,
+    "kick": 1,
+    "drums": 2,
+    "bass_808": 3,
+    "lead": 4,
+    "chords_pad": 5,
+    "fx_perc": 6,
+}
+
+# Calibrated relative short-term LUFS offsets (dB relative to anchor = 0.0 dB).
+ROLE_BALANCE_PROFILES: dict[str, dict[str, Any]] = {
+    "trap": {
+        "description": "Modern trap: hard kick anchor, dominant 808 right underneath, upfront vocal, tucked pads.",
+        "anchor": "kick",
+        "max_master_peak_dbfs": -1.0,
+        "role_offsets_db": {
+            "kick": 0.0,
+            "bass_808": -1.0,
+            "drums": -2.5,
+            "vocal": 1.0,
+            "lead": -4.0,
+            "chords_pad": -6.5,
+            "fx_perc": -8.5,
+        },
+        "clash_pairs": [("kick", "bass_808"), ("vocal", "lead"), ("bass_808", "chords_pad")],
+    },
+    "house": {
+        "description": "Club house: punchy 4-on-the-floor kick anchor, tight sub-bass, energetic tops and chords.",
+        "anchor": "kick",
+        "max_master_peak_dbfs": -1.0,
+        "role_offsets_db": {
+            "kick": 0.0,
+            "bass_808": -2.0,
+            "drums": -2.0,
+            "vocal": -0.5,
+            "lead": -3.0,
+            "chords_pad": -5.0,
+            "fx_perc": -7.5,
+        },
+        "clash_pairs": [("kick", "bass_808"), ("vocal", "lead"), ("bass_808", "chords_pad")],
+    },
+    "dnb": {
+        "description": "Drum & Bass: loud breakbeat drums, heavy sub/Reese beside the kick, atmospheric pads.",
+        "anchor": "kick",
+        "max_master_peak_dbfs": -1.0,
+        "role_offsets_db": {
+            "kick": 0.0,
+            "bass_808": -0.5,
+            "drums": 0.5,
+            "vocal": -1.0,
+            "lead": -3.0,
+            "chords_pad": -6.0,
+            "fx_perc": -7.0,
+        },
+        "clash_pairs": [("kick", "bass_808"), ("drums", "lead"), ("vocal", "lead")],
+    },
+    "pop": {
+        "description": "Commercial pop: vocal-anchored balance with clean kick/drums and supportive harmony.",
+        "anchor": "vocal",
+        "max_master_peak_dbfs": -1.0,
+        "role_offsets_db": {
+            "vocal": 0.0,
+            "kick": -1.5,
+            "bass_808": -3.0,
+            "drums": -2.5,
+            "lead": -3.5,
+            "chords_pad": -5.0,
+            "fx_perc": -8.0,
+        },
+        "clash_pairs": [("vocal", "lead"), ("vocal", "chords_pad"), ("kick", "bass_808")],
+    },
+    "hiphop": {
+        "description": "Hip-hop / boom-bap: punchy kick & snare pocket, warm bass, forward vocal delivery.",
+        "anchor": "kick",
+        "max_master_peak_dbfs": -1.0,
+        "role_offsets_db": {
+            "kick": 0.0,
+            "bass_808": -2.0,
+            "drums": -1.0,
+            "vocal": 1.5,
+            "lead": -4.5,
+            "chords_pad": -5.5,
+            "fx_perc": -9.0,
+        },
+        "clash_pairs": [("kick", "bass_808"), ("vocal", "lead"), ("vocal", "chords_pad")],
+    },
+    "rock": {
+        "description": "Rock / indie: vocal-led balance with energetic kit, locked bass guitar, and full guitars/keys.",
+        "anchor": "vocal",
+        "max_master_peak_dbfs": -1.0,
+        "role_offsets_db": {
+            "vocal": 0.0,
+            "kick": -2.0,
+            "bass_808": -3.0,
+            "drums": -1.0,
+            "lead": -2.0,
+            "chords_pad": -2.5,
+            "fx_perc": -8.0,
+        },
+        "clash_pairs": [("vocal", "lead"), ("lead", "chords_pad"), ("kick", "bass_808")],
+    },
+    "electronic": {
+        "description": "Electronic / EDM: driving kick anchor, full bass, bold synth leads and wide pads.",
+        "anchor": "kick",
+        "max_master_peak_dbfs": -1.0,
+        "role_offsets_db": {
+            "kick": 0.0,
+            "bass_808": -1.5,
+            "drums": -2.0,
+            "vocal": -0.5,
+            "lead": -1.5,
+            "chords_pad": -4.0,
+            "fx_perc": -6.5,
+        },
+        "clash_pairs": [("kick", "bass_808"), ("lead", "chords_pad"), ("vocal", "lead")],
+    },
+}
+
+_PROFILE_ALIASES: dict[str, str] = {
+    "modern_trap": "trap",
+    "house_club": "house",
+    "techno": "house",
+    "drum_and_bass": "dnb",
+    "streaming_pop": "pop",
+    "hip_hop": "hiphop",
+    "hip-hop": "hiphop",
+    "hiphop_boom_bap": "hiphop",
+    "boom_bap": "hiphop",
+    "rock_master": "rock",
+    "indie": "rock",
+    "edm": "electronic",
+    "electro": "electronic",
+}
+
+# Mapping from project_memory / common role labels to canonical roles.
+_ROLE_SYNONYMS: dict[str, str] = {
+    "kick": "kick",
+    "kik": "kick",
+    "bd": "kick",
+    "bass_808": "bass_808",
+    "808": "bass_808",
+    "bass": "bass_808",
+    "sub": "bass_808",
+    "sub_bass": "bass_808",
+    "drums": "drums",
+    "drum": "drums",
+    "snare": "drums",
+    "clap": "drums",
+    "hats": "drums",
+    "hihat": "drums",
+    "hihats": "drums",
+    "vocal": "vocal",
+    "vocals": "vocal",
+    "vox": "vocal",
+    "voice": "vocal",
+    "lead": "lead",
+    "arp": "lead",
+    "melody": "lead",
+    "synth": "lead",
+    "chords_pad": "chords_pad",
+    "chords": "chords_pad",
+    "chord": "chords_pad",
+    "pad": "chords_pad",
+    "pads": "chords_pad",
+    "keys": "chords_pad",
+    "piano": "chords_pad",
+    "guitar": "chords_pad",
+    "strings": "chords_pad",
+    "fx_perc": "fx_perc",
+    "fx": "fx_perc",
+    "sfx": "fx_perc",
+    "perc": "fx_perc",
+    "percussion": "fx_perc",
+}
+
+# Ordered heuristics: specific matches (kick, 808/bass, vocal, fx/perc, drums, specific lead,
+# chords/pad) come before generic `synth` so e.g. "Synth Pad" resolves to `chords_pad`.
+_HEURISTIC_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (role, re.compile(pattern, re.IGNORECASE))
+    for role, pattern in (
+        ("kick", r"kick|\bkik\b|\bbd\b|bass[\s_-]?drum"),
+        ("bass_808", r"808|\bbass\b|bass|\bsub\b|subbass|reese|boobass"),
+        ("vocal", r"vocal|vox|voice|acapella|acap|adlib|choir|vocodex|\bvoc\b|singer"),
+        ("fx_perc", r"\bfx\b|\bsfx\b|riser|sweep|impact|whoosh|uplift|downlift|transition|noise|reverse|crash|foley|\bperc|percussion|shaker|tambourine|conga|bongo|cowbell"),
+        ("drums", r"drum|snare|\bsnr\b|\bclap|\brim\b|rimshot|hi[\s_-]?hat|hihat|\bhats?\b|\bhh\b|\boh\b|\bch\b|\bride\b|cymbal|\btom|\bfpc\b|break|slicex|fruity slicer|\bkit\b|\btops?\b"),
+        ("lead", r"lead|pluck|\barp|melody|melodic|\bbell|whistle|\bflute|\bhorn|brass|solo|sequence|\bseq\b"),
+        ("chords_pad", r"chord|\bpad|piano|\bkeys\b|fl keys|rhodes|e-?piano|organ|guitar|strings?\b|atmos|texture|ambien|drone|swell|\bstab|harmony"),
+        ("lead", r"\bsynth\b|sytrus|serum|vital|massive|harmor|harmless|3x\s*osc|flex"),
+    )
+)
+
+
+# ---------------------------------------------------------------------------
+# Internal helpers
+# ---------------------------------------------------------------------------
+
+def _resolve_profile(profile: str) -> tuple[str, dict[str, Any]]:
+    key = str(profile or "").strip().lower()
+    key = _PROFILE_ALIASES.get(key, key)
+    if key not in ROLE_BALANCE_PROFILES:
+        raise ValueError(
+            f"Unknown role-balance profile {profile!r}. Choose from: {', '.join(sorted(ROLE_BALANCE_PROFILES))}"
+        )
+    return key, ROLE_BALANCE_PROFILES[key]
+
+
+def _canonical_role(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, dict):
+        value = value.get("role")
+    if not isinstance(value, str):
+        return None
+    raw = value.strip().lower()
+    if not raw or raw == "other":
+        return None
+    if raw in _ROLE_SYNONYMS:
+        return _ROLE_SYNONYMS[raw]
+    for role, pattern in _HEURISTIC_PATTERNS:
+        if pattern.search(raw):
+            return role
+    return None
+
+
+def _heuristic_role(*texts: str | None) -> str | None:
+    for text in texts:
+        if not text:
+            continue
+        for role, pattern in _HEURISTIC_PATTERNS:
+            if pattern.search(text):
+                return role
+    return None
+
+
+def _is_default_track_name(track: dict[str, Any]) -> bool:
+    idx = track.get("index")
+    name = (track.get("name") or "").strip()
+    return name in ("", f"Insert {idx}")
+
+
+def _bridge_call(call_bridge: Any, action: str, **params: Any) -> dict[str, Any]:
+    if hasattr(call_bridge, "call") and callable(call_bridge.call):
+        return call_bridge.call(action, **params)
+    if callable(call_bridge):
+        return call_bridge(action, **params)
+    raise TypeError("call_bridge must be callable `(action, **params)` or expose `.call(action, **params)`")
+
+
+def _bridge_batch(call_bridge: Any, edits: list[tuple[str, dict[str, Any]]]) -> None:
+    if not edits:
+        return
+    if hasattr(call_bridge, "call_batch") and callable(call_bridge.call_batch):
+        for offset in range(0, len(edits), 16):
+            call_bridge.call_batch(edits[offset:offset + 16])
+    else:
+        for action, params in edits:
+            _bridge_call(call_bridge, action, **params)
+
+
+def _invoke_capture(
+    capture_fn: Callable[..., dict[str, Any]],
+    seconds: float,
+    *,
+    output_path: str | Path | None = None,
+    strict_fl_only: bool = True,
+) -> dict[str, Any]:
+    """Call `capture_fn` passing `output_path` and `strict_fl_only` when supported, and enforce provenance."""
+    kwargs: dict[str, Any] = {}
+    try:
+        sig = inspect.signature(capture_fn)
+        params = sig.parameters
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if output_path is not None and (has_var_kw or "output_path" in params):
+            kwargs["output_path"] = output_path
+        if has_var_kw or "strict_fl_only" in params:
+            kwargs["strict_fl_only"] = strict_fl_only
+    except (TypeError, ValueError):
+        if output_path is not None:
+            kwargs["output_path"] = output_path
+        kwargs["strict_fl_only"] = strict_fl_only
+
+    cap = capture_fn(seconds, **kwargs)
+    if not isinstance(cap, dict):
+        raise RuntimeError(f"capture_fn returned unexpected type {type(cap).__name__}")
+    if cap.get("ok") is False:
+        raise RuntimeError(str(cap.get("error") or "Live audio capture failed"))
+
+    prov = cap.get("capture_provenance")
+    if strict_fl_only and isinstance(prov, dict) and prov.get("isolated_to_fl") is False:
+        raise RuntimeError(
+            "Live capture was not isolated to FL Studio (capture_provenance.isolated_to_fl=False) "
+            "while strict_fl_only=True. Refusing to trust potentially mixed desktop/browser audio."
+        )
+    return cap
+
+
+def _sanitize_stem_name(name: str | None, index: int) -> str:
+    raw = str(name or "").strip()
+    if not raw:
+        raw = "Master" if index == 0 else f"Insert_{index}"
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", raw)
+    cleaned = re.sub(r"\s+", "_", cleaned)
+    cleaned = re.sub(r"_+", "_", cleaned).strip("._ ")
+    if not cleaned:
+        cleaned = "Master" if index == 0 else f"Insert_{index}"
+    if cleaned.upper() in _RESERVED_WINDOWS_NAMES:
+        cleaned = f"{cleaned}_track"
+    cleaned = cleaned[:48].rstrip("._ ")
+    return f"{index}_{cleaned}.wav"
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return path
+
+
+def _validate_bar_range(start_bar: float | None, end_bar: float | None) -> tuple[float | None, float | None]:
+    if start_bar is None and end_bar is None:
+        return None, None
+    start = 1.0 if start_bar is None else float(start_bar)
+    if not math.isfinite(start) or start < 1.0:
+        raise ValueError("start_bar must be finite and >= 1")
+    if end_bar is not None:
+        end = float(end_bar)
+        if not math.isfinite(end) or end <= start:
+            raise ValueError("end_bar must be finite and greater than start_bar")
+        return start, end
+    return start, None
+
+
+def _normalize_wav_peak(wav_path: Path, target_db: float) -> float:
+    """Peak-normalize a WAV file in place to `target_db` dBFS (never amplifies digital silence)."""
+    import numpy as np
+    import soundfile as sf
+
+    data, sr = sf.read(str(wav_path), dtype="float32", always_2d=True)
+    if data.size == 0:
+        return 0.0
+    if not np.isfinite(data).all():
+        data = np.nan_to_num(data, nan=0.0, posinf=0.0, neginf=0.0)
+    peak = float(np.max(np.abs(data)))
+    if peak <= 1e-6:
+        return 0.0
+    target_lin = 10.0 ** (float(target_db) / 20.0)
+    gain = target_lin / peak
+    gain_db = round(20.0 * math.log10(gain), 2)
+    normalized = np.clip(data * gain, -1.0, 1.0).astype(np.float32)
+
+    fd, tmp = tempfile.mkstemp(prefix=f".{wav_path.stem}-norm-", suffix=".wav", dir=str(wav_path.parent))
+    os.close(fd)
+    tmp_path = Path(tmp)
+    try:
+        sf.write(str(tmp_path), normalized, sr, subtype="FLOAT")
+        os.replace(tmp_path, wav_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return gain_db
+
+
+# ---------------------------------------------------------------------------
+# 1. Role inference
+# ---------------------------------------------------------------------------
+
+def infer_mixer_roles(
+    tracks: list[dict[str, Any]],
+    channels: list[dict[str, Any]],
+    memory_roles: dict[str, Any] | None = None,
+) -> dict[int, str]:
+    """Map active FL Studio mixer track indices (`>= 1`) to canonical roles.
+
+    Priority per track:
+      1. Explicit mixer role from `memory_roles` (locked entries preferred).
+      2. Channel role from `memory_roles["channel_roles"]` for channels routed to the track.
+      3. Mixer track name heuristics.
+      4. Channel name & plugin name heuristics for non-automation channels routed to the track.
+    """
+    mem_mixer: dict[int, tuple[str, bool]] = {}
+    mem_channels: dict[int, tuple[str, bool]] = {}
+
+    if isinstance(memory_roles, dict):
+        if "mixer_roles" in memory_roles or "channel_roles" in memory_roles:
+            raw_mx = memory_roles.get("mixer_roles") or {}
+            raw_ch = memory_roles.get("channel_roles") or {}
+        else:
+            raw_mx = memory_roles
+            raw_ch = {}
+
+        if isinstance(raw_mx, dict):
+            for k, entry in raw_mx.items():
+                role = _canonical_role(entry)
+                if role is None:
+                    continue
+                locked = bool(entry.get("locked")) if isinstance(entry, dict) else True
+                idx_val: int | None = None
+                if isinstance(k, int) and not isinstance(k, bool):
+                    idx_val = k
+                elif isinstance(k, str) and k.strip().isdigit():
+                    idx_val = int(k.strip())
+                elif isinstance(entry, dict) and isinstance(entry.get("mixer_track"), int):
+                    idx_val = int(entry["mixer_track"])
+                if idx_val is not None and idx_val > 0:
+                    prev = mem_mixer.get(idx_val)
+                    if prev is None or (locked and not prev[1]):
+                        mem_mixer[idx_val] = (role, locked)
+
+        if isinstance(raw_ch, dict):
+            for k, entry in raw_ch.items():
+                role = _canonical_role(entry)
+                if role is None:
+                    continue
+                locked = bool(entry.get("locked")) if isinstance(entry, dict) else False
+                if isinstance(k, int) and not isinstance(k, bool):
+                    ch_idx = k
+                elif isinstance(k, str) and k.strip().isdigit():
+                    ch_idx = int(k.strip())
+                else:
+                    continue
+                mem_channels[ch_idx] = (role, locked)
+                if isinstance(entry, dict) and isinstance(entry.get("mixer_track"), int):
+                    tr = int(entry["mixer_track"])
+                    if tr > 0:
+                        prev = mem_mixer.get(tr)
+                        if prev is None or (locked and not prev[1]):
+                            mem_mixer[tr] = (role, locked)
+
+    # Index channels by routed mixer track (skip automation clips type == 5).
+    fed: dict[int, list[dict[str, Any]]] = {}
+    for ch in channels or ():
+        if not isinstance(ch, dict) or ch.get("type") == 5:
+            continue
+        tr = ch.get("fx_track", ch.get("mixer_track", ch.get("target_fx_track")))
+        if isinstance(tr, int) and not isinstance(tr, bool) and tr > 0:
+            fed.setdefault(tr, []).append(ch)
+
+    destinations: set[int] = set()
+    for t in tracks or ():
+        if isinstance(t, dict):
+            for dst in t.get("sends") or ():
+                if isinstance(dst, int) and dst > 0:
+                    destinations.add(dst)
+
+    inferred: dict[int, str] = {}
+    for track in tracks or ():
+        if not isinstance(track, dict):
+            continue
+        idx = track.get("index")
+        if isinstance(idx, bool) or not isinstance(idx, int) or idx <= 0:
+            continue
+
+        ch_list = fed.get(idx, [])
+        is_active = (
+            idx in mem_mixer
+            or bool(ch_list)
+            or idx in destinations
+            or not _is_default_track_name(track)
+            or bool(track.get("customized"))
+            or bool(track.get("slots"))
+        )
+        if not is_active:
+            continue
+
+        # 1. Explicit mixer memory role.
+        if idx in mem_mixer:
+            inferred[idx] = mem_mixer[idx][0]
+            continue
+
+        # 2. Channel memory roles for channels routed to this insert.
+        ch_mem_candidates: list[tuple[bool, int, str]] = []
+        for ch in ch_list:
+            c_idx = ch.get("index", ch.get("channel"))
+            if isinstance(c_idx, int) and c_idx in mem_channels:
+                r, locked = mem_channels[c_idx]
+                ch_mem_candidates.append((not locked, _ROLE_PRIORITY.get(r, 99), r))
+        if ch_mem_candidates:
+            ch_mem_candidates.sort()
+            inferred[idx] = ch_mem_candidates[0][2]
+            continue
+
+        # 3. Mixer track name heuristic.
+        if not _is_default_track_name(track):
+            role = _heuristic_role(track.get("name"))
+            if role is not None:
+                inferred[idx] = role
+                continue
+
+        # 4. Feeding channel / plugin name heuristics.
+        ch_roles: list[str] = []
+        for ch in ch_list:
+            r = _heuristic_role(ch.get("name"), ch.get("plugin") or ch.get("plugin_name"))
+            if r is not None:
+                ch_roles.append(r)
+        if ch_roles:
+            # Majority vote, breaking ties by canonical musical role priority.
+            counts: dict[str, int] = {}
+            for r in ch_roles:
+                counts[r] = counts.get(r, 0) + 1
+            best = min(counts, key=lambda r: (-counts[r], _ROLE_PRIORITY.get(r, 99)))
+            inferred[idx] = best
+
+    return inferred
+
+
+# ---------------------------------------------------------------------------
+# 2. Role-balance planning + worst overlapping role pair detection
+# ---------------------------------------------------------------------------
+
+def _extract_lufs(entry: dict[str, Any]) -> float | None:
+    for key in ("short_term_lufs", "short_term_max_lufs", "integrated_lufs", "lufs", "rms_dbfs"):
+        val = entry.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+            return float(val)
+    return None
+
+
+def _extract_peak(entry: dict[str, Any]) -> float | None:
+    for key in ("true_peak_dbtp", "peak_dbfs", "sample_peak_dbfs", "peak_db"):
+        val = entry.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+            return float(val)
+    return None
+
+
+def _band_levels_from_entry(entry: dict[str, Any]) -> dict[str, float]:
+    """Extract absolute per-band dBFS levels from `bands` dict (loudness or masking format)."""
+    raw = entry.get("bands")
+    if not isinstance(raw, dict):
+        return {}
+    base_lufs = _extract_lufs(entry)
+    out: dict[str, float] = {}
+    for band_name, info in raw.items():
+        if isinstance(info, (int, float)) and not isinstance(info, bool) and math.isfinite(info):
+            out[str(band_name)] = float(info)
+            continue
+        if not isinstance(info, dict):
+            continue
+        rms = info.get("rms_dbfs")
+        if isinstance(rms, (int, float)) and not isinstance(rms, bool) and math.isfinite(rms):
+            out[str(band_name)] = float(rms)
+            continue
+        rel = info.get("relative_db")
+        if (
+            isinstance(rel, (int, float))
+            and not isinstance(rel, bool)
+            and math.isfinite(rel)
+            and base_lufs is not None
+        ):
+            out[str(band_name)] = float(base_lufs) + float(rel)
+    return out
+
+
+_LOW_BAND_NAMES = {"sub", "bass", "low bass", "upper bass"}
+
+
+def _detect_worst_overlap(
+    items: list[dict[str, Any]],
+    profile_clash_pairs: list[tuple[str, str]],
+) -> dict[str, Any] | None:
+    """Find the most spectrally competing role pair and recommend auto_unmask / sidechain."""
+    if len(items) < 2:
+        return None
+
+    clash_pair_set = {frozenset(pair) for pair in profile_clash_pairs}
+    best: dict[str, Any] | None = None
+    best_rank = (-1.0, -1)
+
+    for i in range(len(items)):
+        for j in range(i + 1, len(items)):
+            a, b = items[i], items[j]
+            if a["role"] == b["role"]:
+                continue
+            bands_a = a["bands"]
+            bands_b = b["bands"]
+            shared = set(bands_a) & set(bands_b)
+
+            top_overlap = 0.0
+            top_band: str | None = None
+            top_ea = top_eb = None
+
+            if shared:
+                for bname in shared:
+                    ea, eb = bands_a[bname], bands_b[bname]
+                    if ea < -45.0 or eb < -45.0:
+                        continue
+                    diff = abs(ea - eb)
+                    closeness = max(0.0, 1.0 - diff / 12.0)
+                    loudness_weight = max(0.0, min(1.0, (min(ea, eb) + 45.0) / 25.0))
+                    ov = closeness * loudness_weight
+                    if ov > top_overlap:
+                        top_overlap = ov
+                        top_band = bname
+                        top_ea, top_eb = ea, eb
+            elif frozenset((a["role"], b["role"])) in clash_pair_set:
+                # Level-proximity fallback when per-band spectra aren't supplied.
+                diff = abs(a["measured_lufs"] - b["measured_lufs"])
+                if diff <= 6.0:
+                    top_overlap = round(max(0.0, 0.7 * (1.0 - diff / 8.0)), 3)
+                    pair_roles = {a["role"], b["role"]}
+                    top_band = "Bass" if pair_roles == {"kick", "bass_808"} else "Mid"
+
+            if top_overlap < 0.30:
+                continue
+
+            in_known_pair = 1 if frozenset((a["role"], b["role"])) in clash_pair_set else 0
+            # Slight ranking bonus for classic producer clash pairs (kick/808, vocal/lead).
+            rank_score = round(top_overlap + (0.08 if in_known_pair else 0.0), 4)
+            rank = (rank_score, in_known_pair)
+            if rank <= best_rank:
+                continue
+            best_rank = rank
+
+            # Primary is the higher-priority canonical role.
+            if _ROLE_PRIORITY.get(a["role"], 99) <= _ROLE_PRIORITY.get(b["role"], 99):
+                primary, secondary = a, b
+            else:
+                primary, secondary = b, a
+
+            low_end_clash = (
+                (top_band is not None and top_band.strip().lower() in _LOW_BAND_NAMES)
+                or {primary["role"], secondary["role"]} == {"kick", "bass_808"}
+            )
+            action = "auto_unmask_and_sidechain" if low_end_clash else "auto_unmask"
+            suggestion = (
+                f"{primary['name']} ({primary['role']}) and {secondary['name']} ({secondary['role']}) "
+                f"overlap strongly in {top_band or 'shared frequencies'} (overlap {top_overlap:.2f}). "
+                + (
+                    f"Run mixer_auto_unmask (primary={primary['track']}, secondary={secondary['track']}) "
+                    "and enable sidechain ducking on the bass."
+                    if low_end_clash
+                    else f"Run mixer_auto_unmask (primary={primary['track']}, secondary={secondary['track']}) "
+                    f"to carve space on {secondary['name']}."
+                )
+            )
+            best = {
+                "primary_role": primary["role"],
+                "secondary_role": secondary["role"],
+                "primary_track": primary["track"],
+                "secondary_track": secondary["track"],
+                "primary_name": primary["name"],
+                "secondary_name": secondary["name"],
+                "band": top_band,
+                "overlap": round(top_overlap, 3),
+                "primary_band_dbfs": round(top_ea, 2) if (primary is a and top_ea is not None) else (round(top_eb, 2) if top_eb is not None else None),
+                "secondary_band_dbfs": round(top_eb, 2) if (primary is a and top_eb is not None) else (round(top_ea, 2) if top_ea is not None else None),
+                "recommend_auto_unmask": True,
+                "recommend_sidechain": low_end_clash,
+                "recommended_action": action,
+                "suggestion": suggestion,
+                "tool_args": {
+                    "primary_track": primary["track"],
+                    "secondary_track": secondary["track"],
+                    "apply_sidechain": low_end_clash,
+                },
+            }
+
+    return best
+
+
+def plan_role_balance(
+    role_measurements: dict[str, dict[str, Any]],
+    *,
+    profile: str = "trap",
+    reference_role_levels: dict[str, float] | None = None,
+    max_step_db: float = 6.0,
+) -> dict[str, Any]:
+    """Compute bounded per-track dB fader adjustments to match target role ratios without clipping Master.
+
+    Also detects the worst spectrally overlapping role pair (e.g. ``kick`` vs ``bass_808``
+    or ``vocal`` vs ``lead``) and recommends ``auto_unmask`` and/or sidechain ducking.
+    """
+    if not isinstance(role_measurements, dict):
+        raise ValueError("role_measurements must be a dict")
+    if isinstance(max_step_db, bool) or not isinstance(max_step_db, (int, float)) or not math.isfinite(max_step_db):
+        raise ValueError("max_step_db must be a finite number")
+    max_step = float(max_step_db)
+    if not 0.5 <= max_step <= 12.0:
+        raise ValueError("max_step_db must be between 0.5 and 12.0")
+
+    profile_name, spec = _resolve_profile(profile)
+    max_master_peak = float(spec.get("max_master_peak_dbfs", -1.0))
+
+    # Normalize incoming measurements into a uniform list.
+    items: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    for raw_key, entry in role_measurements.items():
+        if not isinstance(entry, dict):
+            continue
+        role = (
+            _canonical_role(entry.get("role"))
+            or _canonical_role(str(raw_key).split(":", 1)[0].split("#", 1)[0])
+            or _heuristic_role(entry.get("name"), str(raw_key))
+        )
+        track_idx = entry.get("track")
+        name = str(entry.get("name") or (f"Insert {track_idx}" if track_idx is not None else raw_key))
+        if role is None:
+            skipped.append({"key": str(raw_key), "track": track_idx, "name": name, "reason": "unrecognized role"})
+            continue
+        lufs = _extract_lufs(entry)
+        if lufs is None:
+            skipped.append({"key": str(raw_key), "track": track_idx, "role": role, "name": name, "reason": "silent or unmeasurable"})
+            continue
+        vol_raw = entry.get("volume_db", entry.get("current_volume_db", 0.0))
+        vol_db = float(vol_raw) if isinstance(vol_raw, (int, float)) and not isinstance(vol_raw, bool) and math.isfinite(vol_raw) else 0.0
+        peak = _extract_peak(entry)
+        items.append({
+            "key": str(raw_key),
+            "role": role,
+            "track": track_idx,
+            "name": name,
+            "measured_lufs": lufs,
+            "before_db": vol_db,
+            "peak_dbfs": peak,
+            "bands": _band_levels_from_entry(entry),
+        })
+
+    if not items:
+        return {
+            "ok": False,
+            "profile": profile_name,
+            "error": "No audible role measurements available to balance.",
+            "adjustments": [],
+            "role_summary": {},
+            "skipped": skipped,
+            "worst_overlap": None,
+            "max_step_db": max_step,
+        }
+
+    # Build target offsets (profile baseline, overridden by reference_role_levels when provided).
+    target_offsets: dict[str, float] = dict(spec["role_offsets_db"])
+    ref_norm: dict[str, float] = {}
+    if reference_role_levels:
+        for rk, rv in reference_role_levels.items():
+            cr = _canonical_role(rk)
+            if cr is not None and isinstance(rv, (int, float)) and not isinstance(rv, bool) and math.isfinite(rv):
+                ref_norm[cr] = float(rv)
+
+    measured_roles = {it["role"] for it in items}
+    preferred_anchor = spec["anchor"]
+
+    # Pick live anchor role.
+    if preferred_anchor in measured_roles:
+        anchor_role = preferred_anchor
+    else:
+        anchor_role = min(measured_roles, key=lambda r: _ROLE_PRIORITY.get(r, 99))
+
+    # Re-reference profile offsets to the chosen anchor.
+    anchor_profile_off = target_offsets.get(anchor_role, 0.0)
+    effective_offsets: dict[str, float] = {
+        r: round(off - anchor_profile_off, 2) for r, off in target_offsets.items()
+    }
+
+    # Override with reference ratios when reference levels are available.
+    reference_used = False
+    if ref_norm:
+        ref_anchor = anchor_role if anchor_role in ref_norm else min(
+            (r for r in ref_norm if r in measured_roles),
+            key=lambda r: _ROLE_PRIORITY.get(r, 99),
+            default=min(ref_norm, key=lambda r: _ROLE_PRIORITY.get(r, 99)),
+        )
+        ref_anchor_val = ref_norm[ref_anchor]
+        anchor_ref_shift = ref_norm.get(anchor_role, ref_anchor_val) - ref_anchor_val
+        for r, rv in ref_norm.items():
+            effective_offsets[r] = round((rv - ref_anchor_val) - anchor_ref_shift, 2)
+        reference_used = True
+
+    # Anchor measured loudness (average if multiple tracks share anchor role).
+    anchor_levels = [it["measured_lufs"] for it in items if it["role"] == anchor_role]
+    anchor_lufs = sum(anchor_levels) / len(anchor_levels)
+
+    # First pass: compute bounded per-track deltas relative to anchor.
+    planned: list[dict[str, Any]] = []
+    for it in items:
+        offset = effective_offsets.get(it["role"], 0.0)
+        target_lufs = anchor_lufs + offset
+        error_db = it["measured_lufs"] - target_lufs
+        desired_delta = -error_db
+        step_delta = max(-max_step, min(max_step, desired_delta))
+        before_db = it["before_db"]
+        after_db = max(FL_FADER_MIN_DB, min(FL_FADER_MAX_DB, before_db + step_delta))
+        applied_delta = after_db - before_db
+        planned.append({
+            **it,
+            "target_lufs": target_lufs,
+            "error_db": error_db,
+            "desired_delta_db": desired_delta,
+            "delta_db": applied_delta,
+            "after_db": after_db,
+            "clamped": abs(applied_delta - desired_delta) > 0.05,
+        })
+
+    # Second pass: Master headroom anti-clipping guard (uniform downward shift preserves role ratios!).
+    def _predict_master_peak(rows: list[dict[str, Any]]) -> float | None:
+        peaks_lin: list[float] = []
+        for row in rows:
+            pk = row["peak_dbfs"]
+            if pk is None:
+                continue
+            pred_db = pk + row["delta_db"]
+            peaks_lin.append(10.0 ** (pred_db / 20.0))
+        if not peaks_lin:
+            return None
+        rms_peak_lin = math.sqrt(sum(p * p for p in peaks_lin))
+        combined = max(max(peaks_lin), rms_peak_lin)
+        return 20.0 * math.log10(combined) if combined > 1e-12 else None
+
+    pred_peak_before_trim = _predict_master_peak(planned)
+    master_trim_db = 0.0
+    warnings: list[str] = []
+    if pred_peak_before_trim is not None and pred_peak_before_trim > max_master_peak:
+        excess = pred_peak_before_trim - max_master_peak
+        master_trim_db = round(-excess, 2)
+        for row in planned:
+            shifted_delta = max(-max_step, min(max_step, row["delta_db"] - excess))
+            new_after = max(FL_FADER_MIN_DB, min(FL_FADER_MAX_DB, row["before_db"] + shifted_delta))
+            row["delta_db"] = new_after - row["before_db"]
+            row["after_db"] = new_after
+            row["clamped"] = row["clamped"] or abs(row["delta_db"] - (row["desired_delta_db"] - excess)) > 0.05
+
+    pred_peak_after = _predict_master_peak(planned)
+    if pred_peak_after is not None and pred_peak_after > max_master_peak + 0.1:
+        warnings.append(
+            f"Predicted Master peak ({pred_peak_after:+.1f} dBFS) still exceeds {max_master_peak:+.1f} dBFS "
+            f"after max_step_db={max_step:g} dB; run one more balancing pass or trim track gain."
+        )
+
+    adjustments: list[dict[str, Any]] = []
+    role_summary: dict[str, dict[str, Any]] = {}
+    for row in planned:
+        delta_r = round(row["delta_db"], 2)
+        after_r = round(row["after_db"], 2)
+        before_r = round(row["before_db"], 2)
+        role_summary[row["key"]] = {
+            "role": row["role"],
+            "track": row["track"],
+            "name": row["name"],
+            "measured_lufs": round(row["measured_lufs"], 2),
+            "target_lufs": round(row["target_lufs"], 2),
+            "error_db": round(row["error_db"], 2),
+            "before_db": before_r,
+            "after_db": after_r,
+            "delta_db": delta_r,
+        }
+        if abs(delta_r) >= 0.25:
+            adjustments.append({
+                "key": row["key"],
+                "track": row["track"],
+                "role": row["role"],
+                "name": row["name"],
+                "measured_lufs": round(row["measured_lufs"], 2),
+                "target_lufs": round(row["target_lufs"], 2),
+                "error_db": round(row["error_db"], 2),
+                "before_db": before_r,
+                "after_db": after_r,
+                "delta_db": delta_r,
+                "clamped": bool(row["clamped"]),
+            })
+
+    worst_overlap = _detect_worst_overlap(items, spec.get("clash_pairs") or [])
+
+    out: dict[str, Any] = {
+        "ok": True,
+        "profile": profile_name,
+        "anchor_role": anchor_role,
+        "anchor_lufs": round(anchor_lufs, 2),
+        "target_offsets_db": effective_offsets,
+        "reference_used": reference_used,
+        "master_headroom_trim_db": master_trim_db,
+        "predicted_master_peak_dbfs": round(pred_peak_after, 2) if pred_peak_after is not None else None,
+        "adjustments": adjustments,
+        "role_summary": role_summary,
+        "skipped": skipped,
+        "worst_overlap": worst_overlap,
+        "max_step_db": max_step,
+    }
+    if warnings:
+        out["warnings"] = warnings
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 3. Reference role-ratio derivation (pre-split stems or stem separation)
+# ---------------------------------------------------------------------------
+
+def derive_reference_role_levels(reference_path: str | Path) -> dict[str, Any]:
+    """Derive canonical role loudness levels (LUFS) from a reference WAV or pre-split stems directory."""
+    from . import loudness
+
+    ref = Path(reference_path).expanduser().resolve()
+    if not ref.exists():
+        raise FileNotFoundError(f"Reference path not found: {ref}")
+
+    def _measure_stem_lufs(wav: Path) -> tuple[float | None, dict[str, Any] | None]:
+        rep = loudness.measure(str(wav))
+        lvl = rep.get("short_term_max_lufs")
+        if lvl is None:
+            lvl = rep.get("integrated_lufs")
+        if lvl is None:
+            lvl = rep.get("rms_dbfs")
+        return (float(lvl) if lvl is not None and math.isfinite(lvl) else None), rep
+
+    def _extract_from_stem_files(files: dict[str, Path], source: str) -> dict[str, Any]:
+        role_levels: dict[str, float] = {}
+        stem_reports: dict[str, float | None] = {}
+        # First map any direct canonical role files (e.g. kick.wav, bass_808.wav, vocal.wav).
+        for stem_name, wav in files.items():
+            lvl, rep = _measure_stem_lufs(wav)
+            stem_reports[stem_name] = round(lvl, 2) if lvl is not None else None
+            if lvl is None:
+                continue
+            key = stem_name.strip().lower()
+            if key in ("vocals", "vocal", "vox"):
+                role_levels["vocal"] = round(lvl, 2)
+            elif key in ("bass", "bass_808", "808", "sub"):
+                role_levels["bass_808"] = round(lvl, 2)
+            elif key == "kick":
+                role_levels["kick"] = round(lvl, 2)
+            elif key == "drums":
+                role_levels["drums"] = round(lvl, 2)
+                if "kick" not in role_levels and rep is not None:
+                    # Estimate kick relative level from sub+bass concentration inside the drum stem.
+                    bands = rep.get("bands") or {}
+                    sub_rel = (bands.get("Sub") or {}).get("relative_db")
+                    bass_rel = (bands.get("Bass") or {}).get("relative_db")
+                    low_vals = [v for v in (sub_rel, bass_rel) if isinstance(v, (int, float)) and math.isfinite(v)]
+                    low_boost = max(-4.0, min(1.5, (max(low_vals) + 4.0) * 0.4)) if low_vals else 0.0
+                    role_levels["kick"] = round(lvl + low_boost, 2)
+            elif key == "other":
+                role_levels.setdefault("lead", round(lvl, 2))
+                role_levels.setdefault("chords_pad", round(lvl - 2.0, 2))
+            else:
+                cr = _canonical_role(key)
+                if cr is not None:
+                    role_levels[cr] = round(lvl, 2)
+        return {
+            "ok": bool(role_levels),
+            "source": source,
+            "reference_path": str(ref),
+            "role_levels": role_levels,
+            "stem_lufs": stem_reports,
+        }
+
+    # Case A: reference_path is a directory of pre-split stem WAVs.
+    if ref.is_dir():
+        wavs = {p.stem.lower(): p for p in sorted(ref.glob("*.wav"))}
+        if not wavs:
+            return {"ok": False, "error": f"No .wav stem files found in directory {ref}", "role_levels": {}}
+        return _extract_from_stem_files(wavs, source="presplit_dir")
+
+    # Case B: sibling `<stem>_stems/` directory already has pre-split 4-stems.
+    sibling = ref.parent / f"{ref.stem}_stems"
+    if sibling.is_dir():
+        sib_wavs = {p.stem.lower(): p for p in sorted(sibling.glob("*.wav"))}
+        if {"vocals", "drums", "bass"} & set(sib_wavs):
+            return _extract_from_stem_files(sib_wavs, source="sibling_stems_dir")
+
+    # Case C: run built-in stem separation (Demucs if available, else zero-download DSP).
+    from . import stem_separation
+
+    with tempfile.TemporaryDirectory(prefix="flmcp-ref-stems-") as td:
+        sep = stem_separation.separate_stems(ref, output_dir=td, backend="auto")
+        if not sep.get("ok"):
+            return {
+                "ok": False,
+                "error": str(sep.get("error") or "Reference stem separation failed"),
+                "role_levels": {},
+            }
+        stem_files = {name: Path(info["path"]) for name, info in (sep.get("stems") or {}).items() if info.get("path")}
+        return _extract_from_stem_files(stem_files, source=f"stem_separation:{sep.get('backend', 'auto')}")
+
+
+# ---------------------------------------------------------------------------
+# 4. Shared live solo + transport audition context helpers
+# ---------------------------------------------------------------------------
+
+def _snapshot_transport_and_section(
+    call_bridge: Any,
+    start_bar: float | None,
+    end_bar: float | None,
+) -> dict[str, Any]:
+    """Capture original transport/selection state and configure bar range when requested."""
+    status = _bridge_call(call_bridge, "transport.status") or {}
+    if status.get("is_recording"):
+        raise ValueError("Stop recording in FL Studio before running live solo capture")
+
+    state: dict[str, Any] = {
+        "was_playing": bool(status.get("is_playing")),
+        "orig_position_ticks": status.get("position_ticks"),
+        "orig_loop_mode": status.get("loop_mode"),
+        "selection": None,
+        "start_tick": None,
+        "modified_selection": False,
+        "modified_loop_mode": False,
+    }
+    if start_bar is not None or end_bar is not None:
+        selection = _bridge_call(call_bridge, "arrangement.selectionStatus") or {}
+        state["selection"] = selection
+        if state["was_playing"]:
+            _bridge_call(call_bridge, "transport.stop")
+        if state["orig_loop_mode"] and state["orig_loop_mode"] != "song":
+            _bridge_call(call_bridge, "transport.setLoopMode", mode="song")
+            state["modified_loop_mode"] = True
+        if selection.get("can_set"):
+            if end_bar is None:
+                _bridge_call(call_bridge, "arrangement.clearSelection")
+            else:
+                _bridge_call(call_bridge, "arrangement.setSelection", start_bar=start_bar, end_bar=end_bar)
+            state["modified_selection"] = True
+        ticks_per_bar = selection.get("ticks_per_bar") or 384
+        state["start_tick"] = round((float(start_bar or 1.0) - 1.0) * float(ticks_per_bar))
+    return state
+
+
+def _restore_transport_and_section(call_bridge: Any, state: dict[str, Any] | None) -> None:
+    if not state:
+        return
+    try:
+        sel = state.get("selection")
+        if state.get("modified_selection") and isinstance(sel, dict):
+            if sel.get("active"):
+                _bridge_call(
+                    call_bridge,
+                    "arrangement.setSelection",
+                    start_tick=sel["start_tick"],
+                    end_tick=sel["end_tick"],
+                )
+            else:
+                _bridge_call(call_bridge, "arrangement.clearSelection")
+        if state.get("modified_loop_mode") and state.get("orig_loop_mode"):
+            _bridge_call(call_bridge, "transport.setLoopMode", mode=state["orig_loop_mode"])
+        if state.get("orig_position_ticks") is not None:
+            _bridge_call(call_bridge, "transport.setPosition", unit="ticks", position=state["orig_position_ticks"])
+        if state.get("was_playing"):
+            _bridge_call(call_bridge, "transport.start")
+    except Exception:
+        log.warning("Failed restoring FL transport/selection state", exc_info=True)
+
+
+def _restore_mixer_solo_mute(
+    call_bridge: Any,
+    orig_states: dict[int, tuple[bool, bool]],
+    last_soloed: int | None,
+) -> None:
+    """Unconditionally restore original solo/mute states for every mixer track."""
+    if last_soloed is None:
+        return
+    try:
+        _bridge_call(call_bridge, "mixer.solo", track=last_soloed, solo=False)
+        restore_edits: list[tuple[str, dict[str, Any]]] = [
+            ("mixer.solo", {"track": idx, "solo": True})
+            for idx, (_muted, soloed) in sorted(orig_states.items())
+            if soloed
+        ]
+        restore_edits.extend(
+            ("mixer.mute", {"track": idx, "muted": muted})
+            for idx, (muted, _soloed) in sorted(orig_states.items())
+        )
+        _bridge_batch(call_bridge, restore_edits)
+    except Exception:
+        log.warning("Failed restoring mixer solo/mute state", exc_info=True)
+
+
+def _capture_with_transport(
+    call_bridge: Any,
+    capture_fn: Callable[..., dict[str, Any]],
+    seconds: float,
+    transport_state: dict[str, Any],
+    *,
+    output_path: str | Path | None = None,
+    strict_fl_only: bool = True,
+) -> dict[str, Any]:
+    if transport_state.get("start_tick") is not None:
+        _bridge_call(call_bridge, "transport.setPosition", unit="ticks", position=transport_state["start_tick"])
+    started = False
+    status = _bridge_call(call_bridge, "transport.status") or {}
+    if not status.get("is_playing"):
+        _bridge_call(call_bridge, "transport.start")
+        started = True
+        if _PLAY_SETTLE_SEC > 0:
+            time.sleep(_PLAY_SETTLE_SEC)
+    try:
+        return _invoke_capture(
+            capture_fn,
+            seconds,
+            output_path=output_path,
+            strict_fl_only=strict_fl_only,
+        )
+    finally:
+        if started:
+            try:
+                _bridge_call(call_bridge, "transport.stop")
+            except Exception:
+                log.warning("Failed stopping FL transport after capture", exc_info=True)
+
+
+def _active_insert_tracks(all_tracks: list[dict[str, Any]], channels: list[dict[str, Any]]) -> list[int]:
+    fed = {
+        ch.get("fx_track", ch.get("mixer_track"))
+        for ch in channels or ()
+        if isinstance(ch, dict) and ch.get("type") != 5
+    }
+    destinations = {
+        dst
+        for t in all_tracks
+        if isinstance(t, dict)
+        for dst in (t.get("sends") or ())
+        if isinstance(dst, int) and dst > 0
+    }
+    active: list[int] = []
+    for t in all_tracks:
+        if not isinstance(t, dict):
+            continue
+        idx = t.get("index")
+        if isinstance(idx, bool) or not isinstance(idx, int) or idx <= 0:
+            continue
+        if t.get("is_muted"):
+            continue
+        if (
+            idx in fed
+            or idx in destinations
+            or not _is_default_track_name(t)
+            or t.get("customized")
+            or t.get("slots")
+        ):
+            active.append(idx)
+    return active
+
+
+# ---------------------------------------------------------------------------
+# 5. Live multi-track role balancing
+# ---------------------------------------------------------------------------
+
+def balance_mix_live(
+    call_bridge: Any,
+    capture_fn: Callable[..., dict[str, Any]],
+    *,
+    profile: str = "trap",
+    reference_path: str | None = None,
+    tracks: list[int] | None = None,
+    seconds: float = 4.0,
+    start_bar: float | None = None,
+    end_bar: float | None = None,
+    max_step_db: float = 6.0,
+    strict_fl_only: bool = True,
+    dry_run: bool = True,
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
+    memory_roles: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Solo each active role track/bus, measure live short-term LUFS + tonal bands, plan, and optionally apply.
+
+    Unconditionally restores all mixer solo/mute flags and transport state in ``finally``
+    even if capture fails mid-way. When ``reference_path`` is supplied (audio file or
+    pre-split stems directory), derives reference role ratios automatically.
+    """
+    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not math.isfinite(seconds) or not 0.5 <= seconds <= 60.0:
+        raise ValueError("seconds must be finite and between 0.5 and 60.0")
+    if isinstance(max_step_db, bool) or not isinstance(max_step_db, (int, float)) or not math.isfinite(max_step_db) or not 0.5 <= max_step_db <= 12.0:
+        raise ValueError("max_step_db must be finite and between 0.5 and 12.0")
+    profile_name, _ = _resolve_profile(profile)
+    norm_start, norm_end = _validate_bar_range(start_bar, end_bar)
+
+    all_tracks = (_bridge_call(call_bridge, "mixer.allTracks", include_empty=True) or {}).get("tracks") or []
+    channels = (_bridge_call(call_bridge, "channels.all") or {}).get("channels") or []
+    by_idx = {int(t["index"]): t for t in all_tracks if isinstance(t, dict) and isinstance(t.get("index"), int)}
+    orig_states = {
+        idx: (bool(t.get("is_muted")), bool(t.get("is_solo")))
+        for idx, t in by_idx.items()
+    }
+
+    inferred = infer_mixer_roles(all_tracks, channels, memory_roles=memory_roles)
+
+    if tracks is not None:
+        target_tracks: list[int] = []
+        seen: set[int] = set()
+        for raw_t in tracks:
+            if isinstance(raw_t, bool) or not isinstance(raw_t, int) or raw_t <= 0:
+                raise ValueError(f"tracks must contain positive insert indices (>= 1), got {raw_t!r}")
+            if raw_t not in by_idx:
+                raise ValueError(f"Mixer track {raw_t} is out of range for this project")
+            if raw_t not in seen:
+                seen.add(raw_t)
+                target_tracks.append(raw_t)
+        target_roles = {t: inferred.get(t) for t in target_tracks if t in inferred}
+    else:
+        target_tracks = [
+            idx for idx in sorted(inferred)
+            if idx in by_idx and not by_idx[idx].get("is_muted")
+        ]
+        target_roles = {t: inferred[t] for t in target_tracks}
+
+    if not target_roles:
+        return {
+            "ok": False,
+            "dry_run": dry_run,
+            "applied": False,
+            "profile": profile_name,
+            "error": "No active mixer tracks with recognized musical roles were found to balance.",
+            "hint": "Name mixer tracks (e.g. Kick, 808, Drums, Vocal, Lead, Pad) or pass explicit `tracks` / `memory_roles`.",
+            "roles": {},
+        }
+
+    # Optional reference role ratio derivation.
+    ref_info: dict[str, Any] | None = None
+    ref_role_levels: dict[str, float] | None = None
+    if reference_path is not None:
+        ref_info = derive_reference_role_levels(reference_path)
+        if ref_info.get("ok") and ref_info.get("role_levels"):
+            ref_role_levels = ref_info["role_levels"]
+
+    from . import loudness
+
+    role_measurements: dict[str, dict[str, Any]] = {}
+    provenances: list[dict[str, Any]] = []
+    role_counts: dict[str, int] = {}
+    for r in target_roles.values():
+        role_counts[r] = role_counts.get(r, 0) + 1
+
+    transport_state: dict[str, Any] | None = None
+    last_soloed: int | None = None
+    measured_tracks = [t for t in target_tracks if t in target_roles]
+
+    try:
+        transport_state = _snapshot_transport_and_section(call_bridge, norm_start, norm_end)
+        for pos, tr_idx in enumerate(measured_tracks, start=1):
+            role = target_roles[tr_idx]
+            tr_info = by_idx[tr_idx]
+            tr_name = str(tr_info.get("name") or f"Insert {tr_idx}")
+            if progress_cb is not None:
+                progress_cb({
+                    "phase": "measuring",
+                    "step": pos,
+                    "total": len(measured_tracks),
+                    "track": tr_idx,
+                    "role": role,
+                    "name": tr_name,
+                })
+            _bridge_call(call_bridge, "mixer.solo", track=tr_idx, solo=True)
+            last_soloed = tr_idx
+            cap = _capture_with_transport(
+                call_bridge,
+                capture_fn,
+                float(seconds),
+                transport_state,
+                strict_fl_only=strict_fl_only,
+            )
+            wav_path = Path(str(cap["path"]))
+            try:
+                rep = loudness.measure(str(wav_path))
+            finally:
+                if cap.get("temporary"):
+                    wav_path.unlink(missing_ok=True)
+            if isinstance(cap.get("capture_provenance"), dict):
+                provenances.append({"track": tr_idx, "role": role, **cap["capture_provenance"]})
+            st_lufs = rep.get("short_term_max_lufs")
+            if st_lufs is None:
+                st_lufs = rep.get("integrated_lufs")
+            meas_key = role if role_counts[role] == 1 else f"{role}:{tr_idx}"
+            role_measurements[meas_key] = {
+                "track": tr_idx,
+                "role": role,
+                "name": tr_name,
+                "volume_db": float(tr_info.get("volume_db") if tr_info.get("volume_db") is not None else 0.0),
+                "short_term_lufs": round(float(st_lufs), 2) if st_lufs is not None else None,
+                "integrated_lufs": round(float(rep["integrated_lufs"]), 2) if rep.get("integrated_lufs") is not None else None,
+                "peak_dbfs": round(float(rep["sample_peak_dbfs"]), 2) if rep.get("sample_peak_dbfs") is not None else None,
+                "true_peak_dbtp": round(float(rep["true_peak_dbtp"]), 2) if rep.get("true_peak_dbtp") is not None else None,
+                "bands": rep.get("bands") or {},
+                "silent": bool(cap.get("silent_capture") or st_lufs is None),
+            }
+    finally:
+        _restore_mixer_solo_mute(call_bridge, orig_states, last_soloed)
+        _restore_transport_and_section(call_bridge, transport_state)
+
+    plan = plan_role_balance(
+        role_measurements,
+        profile=profile_name,
+        reference_role_levels=ref_role_levels,
+        max_step_db=max_step_db,
+    )
+    if not plan.get("ok"):
+        return {
+            **plan,
+            "dry_run": dry_run,
+            "applied": False,
+            "roles": target_roles,
+            "measurements": role_measurements,
+            "reference": ref_info,
+            "capture_provenance": provenances,
+        }
+
+    if dry_run or not plan["adjustments"]:
+        return {
+            "ok": True,
+            "dry_run": dry_run,
+            "applied": False,
+            "profile": profile_name,
+            "roles": target_roles,
+            "measurements": role_measurements,
+            "plan": plan,
+            "deltas": [],
+            "worst_overlap": plan.get("worst_overlap"),
+            "reference": ref_info,
+            "capture_provenance": provenances,
+        }
+
+    # Apply bounded dB fader moves.
+    if progress_cb is not None:
+        progress_cb({"phase": "applying", "total": len(plan["adjustments"])})
+    try:
+        _bridge_call(call_bridge, "project.saveUndo", name=f"fLMCP role balance ({profile_name})")
+    except Exception:
+        log.debug("project.saveUndo unavailable or failed before role balance apply", exc_info=True)
+
+    deltas: list[dict[str, Any]] = []
+    all_ok = True
+    for adj in plan["adjustments"]:
+        tr = adj["track"]
+        if tr is None:
+            continue
+        res = _bridge_call(call_bridge, "mixer.setVolumeDb", track=tr, db=adj["after_db"])
+        ok_step = not (isinstance(res, dict) and res.get("ok") is False)
+        all_ok = all_ok and ok_step
+        deltas.append({
+            "track": tr,
+            "role": adj["role"],
+            "name": adj["name"],
+            "before_db": adj["before_db"],
+            "after_db": adj["after_db"],
+            "delta_db": adj["delta_db"],
+            "ok": ok_step,
+            "expected_db": res.get("expected_db") if isinstance(res, dict) else adj["after_db"],
+        })
+
+    return {
+        "ok": all_ok,
+        "dry_run": False,
+        "applied": bool(deltas),
+        "profile": profile_name,
+        "roles": target_roles,
+        "measurements": role_measurements,
+        "plan": plan,
+        "deltas": deltas,
+        "worst_overlap": plan.get("worst_overlap"),
+        "reference": ref_info,
+        "capture_provenance": provenances,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 6. Live solo multi-stem bounce
+# ---------------------------------------------------------------------------
+
+def bounce_live_stems(
+    call_bridge: Any,
+    capture_fn: Callable[..., dict[str, Any]],
+    *,
+    output_dir: str | Path,
+    tracks: list[int] | None = None,
+    include_master: bool = True,
+    seconds: float = 8.0,
+    start_bar: float | None = None,
+    end_bar: float | None = None,
+    strict_fl_only: bool = True,
+    normalize_db: float | None = None,
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Solo active mixer tracks one-by-one and record live FL-only stems + BS.1770 manifest.
+
+    Unconditionally restores all original mixer mute/solo flags and transport state in
+    ``finally``. Writes sanitized ``<index>_<name>.wav`` files and ``stems_manifest.json``
+    into ``output_dir``.
+    """
+    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not math.isfinite(seconds) or not 0.5 <= seconds <= 60.0:
+        raise ValueError("seconds must be finite and between 0.5 and 60.0")
+    if normalize_db is not None:
+        if isinstance(normalize_db, bool) or not isinstance(normalize_db, (int, float)) or not math.isfinite(normalize_db):
+            raise ValueError("normalize_db must be a finite number or None")
+        if not -24.0 <= float(normalize_db) <= 0.0:
+            raise ValueError("normalize_db must be between -24.0 and 0.0 dBFS")
+    norm_start, norm_end = _validate_bar_range(start_bar, end_bar)
+
+    out_dir = Path(output_dir).expanduser().resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    all_tracks = (_bridge_call(call_bridge, "mixer.allTracks", include_empty=True) or {}).get("tracks") or []
+    channels = (_bridge_call(call_bridge, "channels.all") or {}).get("channels") or []
+    by_idx = {int(t["index"]): t for t in all_tracks if isinstance(t, dict) and isinstance(t.get("index"), int)}
+    orig_states = {
+        idx: (bool(t.get("is_muted")), bool(t.get("is_solo")))
+        for idx, t in by_idx.items()
+    }
+    roles = infer_mixer_roles(all_tracks, channels)
+
+    insert_tracks: list[int] = []
+    if tracks is not None:
+        seen: set[int] = set()
+        for raw_t in tracks:
+            if isinstance(raw_t, bool) or not isinstance(raw_t, int) or raw_t < 0:
+                raise ValueError(f"tracks must contain non-negative mixer indices, got {raw_t!r}")
+            if raw_t not in by_idx:
+                raise ValueError(f"Mixer track {raw_t} is out of range for this project")
+            if raw_t == 0:
+                include_master = True
+                continue
+            if raw_t not in seen:
+                seen.add(raw_t)
+                insert_tracks.append(raw_t)
+    else:
+        insert_tracks = _active_insert_tracks(all_tracks, channels)
+
+    capture_queue: list[tuple[int, bool]] = []
+    if include_master and 0 in by_idx:
+        capture_queue.append((0, True))
+    capture_queue.extend((idx, False) for idx in insert_tracks)
+
+    if not capture_queue:
+        return {
+            "ok": False,
+            "output_dir": str(out_dir),
+            "error": "No active mixer tracks available to bounce.",
+            "stem_count": 0,
+            "stems": [],
+        }
+
+    from . import loudness
+
+    stems: list[dict[str, Any]] = []
+    transport_state: dict[str, Any] | None = None
+    last_soloed: int | None = None
+
+    try:
+        transport_state = _snapshot_transport_and_section(call_bridge, norm_start, norm_end)
+        for pos, (tr_idx, is_master) in enumerate(capture_queue, start=1):
+            tr_info = by_idx[tr_idx]
+            tr_name = str(tr_info.get("name") or ("Master" if is_master else f"Insert {tr_idx}"))
+            filename = _sanitize_stem_name(tr_name, tr_idx)
+            dest = out_dir / filename
+            if progress_cb is not None:
+                progress_cb({
+                    "phase": "bouncing",
+                    "step": pos,
+                    "total": len(capture_queue),
+                    "track": tr_idx,
+                    "name": tr_name,
+                    "is_master": is_master,
+                    "filename": filename,
+                })
+            if not is_master:
+                _bridge_call(call_bridge, "mixer.solo", track=tr_idx, solo=True)
+                last_soloed = tr_idx
+            cap = _capture_with_transport(
+                call_bridge,
+                capture_fn,
+                float(seconds),
+                transport_state,
+                output_path=dest,
+                strict_fl_only=strict_fl_only,
+            )
+            recorded_path = Path(str(cap.get("path") or dest))
+            norm_gain_db: float | None = None
+            if normalize_db is not None:
+                norm_gain_db = _normalize_wav_peak(recorded_path, float(normalize_db))
+            rep = loudness.report(str(recorded_path))
+            stems.append({
+                "track": tr_idx,
+                "name": tr_name,
+                "role": "master" if is_master else roles.get(tr_idx),
+                "is_master": is_master,
+                "filename": recorded_path.name,
+                "path": str(recorded_path),
+                "sample_rate": rep.get("sample_rate") or cap.get("sample_rate"),
+                "channels": rep.get("channels") or cap.get("channels"),
+                "seconds": round(float(rep.get("seconds") or cap.get("seconds") or seconds), 3),
+                "silent": bool(cap.get("silent_capture") or rep.get("rms_dbfs") is None),
+                "normalized_gain_db": norm_gain_db,
+                "loudness": rep,
+                "capture_provenance": cap.get("capture_provenance"),
+            })
+    finally:
+        _restore_mixer_solo_mute(call_bridge, orig_states, last_soloed)
+        _restore_transport_and_section(call_bridge, transport_state)
+
+    manifest = {
+        "schema_version": 1,
+        "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "output_dir": str(out_dir),
+        "seconds": float(seconds),
+        "start_bar": norm_start,
+        "end_bar": norm_end,
+        "strict_fl_only": bool(strict_fl_only),
+        "normalize_db": float(normalize_db) if normalize_db is not None else None,
+        "stem_count": len(stems),
+        "stems": stems,
+    }
+    manifest_path = _atomic_write_json(out_dir / "stems_manifest.json", manifest)
+
+    return {
+        "ok": True,
+        "output_dir": str(out_dir),
+        "manifest_path": str(manifest_path),
+        "stem_count": len(stems),
+        "stems": stems,
+        "strict_fl_only": bool(strict_fl_only),
+        "normalize_db": manifest["normalize_db"],
+    }
+
+
+__all__ = [
+    "CANONICAL_ROLES",
+    "FL_FADER_MAX_DB",
+    "ROLE_BALANCE_PROFILES",
+    "balance_mix_live",
+    "bounce_live_stems",
+    "derive_reference_role_levels",
+    "infer_mixer_roles",
+    "plan_role_balance",
+]
