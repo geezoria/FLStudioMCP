@@ -12,7 +12,10 @@ from pydantic import Field
 _START = (
     "Start with fl_ping. In the default `compact` mode, call the matching domain router "
     "(e.g. fl_mixer, fl_piano_roll, fl_compose, fl_project) using the short action name from "
-    "its `enum` (strip the domain prefix, e.g. `mixer_diagnose` -> `fl_mixer(action='diagnose')`), "
+    "its `enum` (strip the domain prefix, e.g. `mixer_diagnose` -> `fl_mixer(action='diagnose')`). "
+    "Non-discovery `fl_*` meta tools (`fl_setup`, `fl_job_*`, `fl_take_*`, `fl_history`, "
+    "`fl_rollback`, `fl_session_console`) route through `fl_project` in default compact mode "
+    "(e.g. `fl_project(action='setup', args={'action': 'check'})`). "
     "Audio-side `gen_*` and `song_*` tools (DnB flips, melody transcription) route through "
     "fl_audio, not fl_compose: fl_search_tools reports each tool's `router` and `router_action`. "
     "Use fl_search_tools / fl_enable_toolsets to inspect or load flat typed tools. "
@@ -287,19 +290,30 @@ def register(mcp: MCPServer) -> None:
     ) -> str:
         """Preview, apply and balance a vocal chain on one mixer track, with an A/B check."""
         key_line = f" The song is in {key}; pass it to any key-aware stage (tuning)." if key else ""
-        return _START + dedent(f"""            Run a {style} vocal production pass on mixer track `{track}`.{key_line}
+        key_arg = f", key={key!r}" if key else ""
+        track_stripped = track.strip()
+        track_arg = track_stripped if track_stripped.isdigit() and int(track_stripped) > 0 else "<int>"
+        return _START + dedent(f"""\
+            Run a {style} vocal production pass on mixer track `{track}`.{key_line}
 
             1. Call project_memory_get and respect saved track roles, vocal preferences
-               and past mix decisions. Resolve the track with mixer_track_info and confirm
-               it is the vocal (ask me if the name or routing is ambiguous).
-            2. Call mix_checkpoint_save. Then call mixer_vocal_chain with track={track!r},
-               style={style!r} and dry_run=true. Show me the planned stages (cleanup EQ,
-               compression, de-essing, tone, space sends) with their exact settings and
-               wait for my confirmation. If I decline, stop here.
-            3. After I confirm, call mixer_vocal_chain again with dry_run=false to apply it,
-               then read the slots back with plugin_list_mixer_track.
-            4. Call mixer_vocal_balance to set the vocal's level against the instrumental,
-               and preview level moves before applying them.
+               and past mix decisions. If `{track}` is a track name rather than a 1-based
+               integer insert index, resolve it to its integer 1-based insert index first
+               via mixer_all_tracks or project_snapshot; then call mixer_track_info(track={track_arg})
+               to confirm it is the vocal (ask me if the name or routing is ambiguous).
+            2. Call mix_checkpoint_save. Then call mixer_vocal_chain(track={track_arg},
+               style={style!r}{key_arg}, dry_run=true) using that integer insert index.
+               Show me the planned stages (cleanup EQ, compression, de-essing, tone, space
+               sends) with their exact settings and wait for my confirmation. If I decline,
+               stop here.
+            3. After I confirm, call mixer_vocal_chain(track={track_arg}, style={style!r}{key_arg},
+               dry_run=false) to apply it, then read the slots back with
+               plugin_list_mixer_track.
+            4. Call mixer_vocal_balance (a read-only measurement tool; pass
+               vocal_track={track_arg} for live capture or audio paths offline) to measure
+               the vocal against the instrumental and report the recommended dB shift.
+               Present the suggested move for approval, then apply the approved dB shift
+               with mixer_set_volume_db.
             5. A/B the result with mixer_listen: one pass with the new chain and one after
                mix_checkpoint_restore (or with the chain bypassed), then report the
                loudness, peak and balance differences. Restore the version I prefer.
@@ -311,27 +325,39 @@ def register(mcp: MCPServer) -> None:
     def build_kit_workflow(
         style: Annotated[str, Field(description="Kit style that picks the drum and 808 sounds (e.g. 'trap', 'dark_trap', 'boom_bap', 'house', 'dnb').")] = "trap",
         key: Annotated[str, Field(description="Song key to tune the 808 and tonal hits to (e.g. 'F minor', 'C# minor'); empty to keep the default tuning.")] = "",
+        project_path: Annotated[str, Field(description="Optional filesystem path to the saved FL Studio project (`.flp`) to stage the kit into; empty to resolve or ask for the open project's saved `.flp` path.")] = "",
     ) -> str:
         """Synthesize a drum and 808 kit, audition it, then commit it to the project as one transaction."""
         key_text = f" tuned to {key}" if key else ""
-        return _START + dedent(f"""            Build a custom {style} drum and 808 kit{key_text} for the open project.
+        key_arg = f", key={key!r}" if key else ""
+        if project_path:
+            target_text = f"for saved project `{project_path}`"
+            step1_path = f"Use `{project_path}` as the target `.flp` path."
+            proj_arg = f"project_path={project_path!r}"
+        else:
+            target_text = "for the open project"
+            step1_path = "Identify the project's saved `.flp` path first (ask me to save the project if it has none yet) so you can pass it as `project_path`."
+            proj_arg = "project_path=<saved .flp path>"
+        return _START + dedent(f"""\
+            Build a custom {style} drum and 808 kit{key_text} {target_text}.
 
             1. Call project_memory_get and respect saved sound preferences, key and tempo.
-               Use the project's saved `.flp` path; ask me to save the project first if it
-               has none.
-            2. Call audio_build_kit with style={style!r}{f", key={key!r}" if key else ""} and
-               preview_wav=true. It synthesizes the one-shots, renders a preview WAV and
-               stages the kit as an offline transaction without writing the project.
+               {step1_path}
+            2. Call audio_build_kit with style={style!r}{key_arg}, {proj_arg} and
+               preview_wav=true (passing `project_path` is required so it stages an offline
+               transaction with a real `tx_id` without writing the `.flp`). It synthesizes
+               the one-shots, renders a preview WAV and returns the staged `tx_id` plus
+               a planned mixer FX chain.
             3. Give me the preview WAV path to audition, and call project_tx_preview with
                the returned tx_id so I can see the channels, pattern and any warnings.
                Wait for my explicit approval. If I want changes, abort with
                project_tx_abort and rebuild with adjusted options; if I decline, abort.
             4. After I approve, call project_tx_commit with reopen=true so FL Studio loads
                the committed project. Report the version id and output path.
-            5. Once FL has reopened the project, apply each entry of the result's
-               live_fx_plan (mixer_apply_chain calls) and verify the slots with
-               plugin_list_mixer_track. Then save the kit style and key with
-               project_memory_update.
+            5. Once FL has reopened the project, apply each entry of the `live_fx_plan`
+               from Step 2's `audio_build_kit` result (mixer_apply_chain calls — not from
+               `project_tx_commit`) and verify the slots with plugin_list_mixer_track.
+               Then save the kit style and key with project_memory_update.
             """)
 
     @mcp.prompt(title="Arrange Song from Reference")
@@ -367,14 +393,17 @@ def register(mcp: MCPServer) -> None:
     @mcp.prompt(title="Setup & Troubleshoot FL Studio")
     def first_run_setup() -> str:
         """Check and repair the FL Studio connection, then confirm which capabilities are available."""
-        return _START + dedent("""            Set up fLMCP with FL Studio and fix anything that stops it working.
+        return _START + dedent("""\
+            Set up fLMCP with FL Studio and fix anything that stops it working.
 
             1. Call fl_ping. Report the FL Studio version, bridge version and protocol,
                or the error and hint if the bridge does not answer.
-            2. Call fl_setup with action='check'. Summarize each finding (bridge script
-               installed, controller assigned, MIDI wake port, one FL running) in plain
-               language.
-            3. If anything fails, explain what fl_setup with action='fix' will change,
+            2. Call fl_setup with action='check' (in default compact mode:
+               `fl_project(action='setup', args={'action': 'check'})`). Summarize each
+               finding (bridge script installed, controller assigned, MIDI wake port,
+               one FL running) in plain language.
+            3. If anything fails, explain what fl_setup with action='fix' (in compact
+               mode: `fl_project(action='setup', args={'action': 'fix'})`) will change,
                ask me first, then run it. Some fixes need FL Studio closed or restarted;
                tell me exactly when to close and start it again.
             4. Call fl_ping again and report the capabilities it lists. If audio tools

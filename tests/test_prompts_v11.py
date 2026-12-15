@@ -56,13 +56,19 @@ def test_vocal_production_flow():
     async def exercise():
         async with Client(_server()) as client:
             text = await _render(client, "vocal_production", {"track": "Lead Vox"})
-            order = ["project_memory_get", "mixer_vocal_chain", "dry_run=true", "confirmation",
-                     "dry_run=false", "mixer_vocal_balance", "mixer_listen", "project_memory_update"]
+            order = ["project_memory_get", "mixer_all_tracks", "mixer_track_info(track=<int>)",
+                     "mixer_vocal_chain(track=<int>", "dry_run=true", "confirmation",
+                     "dry_run=false", "mixer_vocal_balance", "read-only measurement",
+                     "mixer_set_volume_db", "mixer_listen", "project_memory_update"]
             positions = [text.index(step) for step in order]
             assert positions == sorted(positions)
             assert "Lead Vox" in text and "modern_pop" in text and "song is in" not in text
+            assert "project_snapshot" in text
+            assert "track='Lead Vox'" not in text
             keyed = await _render(client, "vocal_production", {"track": "3", "style": "rap", "key": "A minor"})
             assert "rap vocal production pass" in keyed and "A minor" in keyed
+            assert "mixer_track_info(track=3)" in keyed
+            assert "mixer_vocal_chain(track=3" in keyed and "vocal_track=3" in keyed
 
     run(exercise)
 
@@ -71,13 +77,21 @@ def test_build_kit_flow():
     async def exercise():
         async with Client(_server()) as client:
             text = await _render(client, "build_kit_workflow", {})
-            order = ["project_memory_get", "audio_build_kit", "preview WAV", "project_tx_preview", "approval",
+            order = ["project_memory_get", "audio_build_kit", "project_path=<saved .flp path>",
+                     "preview WAV", "project_tx_preview", "approval",
                      "project_tx_commit with reopen=true", "live_fx_plan"]
             positions = [text.index(step) for step in order]
             assert positions == sorted(positions)
             assert "style='trap'" in text and "key=" not in text
+            assert "Step 2's `audio_build_kit` result" in text
+            assert "not from" in text and "project_tx_commit" in text
+
             keyed = await _render(client, "build_kit_workflow", {"style": "drill", "key": "F minor"})
             assert "style='drill', key='F minor'" in keyed and "tuned to F minor" in keyed
+
+            song = r"C:\Music\Beat.flp"
+            with_path = await _render(client, "build_kit_workflow", {"style": "trap", "project_path": song})
+            assert song in with_path and f"project_path={song!r}" in with_path
 
     run(exercise)
 
@@ -104,8 +118,13 @@ def test_first_run_setup_flow():
     async def exercise():
         async with Client(_server()) as client:
             text = await _render(client, "first_run_setup", {})
+            header, body = text.split("\n\n", 1)
+            for meta_tool in ("fl_setup", "fl_job_*", "fl_take_*", "fl_history", "fl_rollback", "fl_session_console"):
+                assert meta_tool in header
+            assert "fl_project(action='setup', args={'action': 'check'})" in header
+            assert "fl_project(action='setup', args={'action': 'check'})" in body
+            assert "fl_project(action='setup', args={'action': 'fix'})" in body
             order = ["fl_ping", "action='check'", "action='fix'", "Call fl_ping again", "capabilities", "[audio]"]
-            body = text.split("\n\n", 1)[1]
             positions = [body.index(step) for step in order]
             assert positions == sorted(positions)
 
@@ -135,6 +154,7 @@ def test_key_list_has_all_24_keys():
         ("vocal_production", "style", "r", ("rap_dry", "radio_podcast", "modern_pop", "airy_rnb", "aggressive_trap")),
         ("build_kit_workflow", "style", "", prompts.KIT_STYLES),
         ("build_kit_workflow", "key", "f# m", ("F# minor", "F# major")),
+        ("build_kit_workflow", "project_path", "", ()),
         ("vocal_production", "track", "Lead", ()),
         ("arrange_from_reference", "project_path", "", ()),
     ],

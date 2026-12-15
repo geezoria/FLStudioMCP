@@ -648,3 +648,504 @@ def test_v2_console_routes_through_compact_routers_and_overrides(tmp_path):
                                              "arguments": {"action": "take_discard", "args": {"take_id": "t2"}}}]
     assert out["jobs"]["cancelCall"] == {"name": "fl_jobs", "arguments": {"action": "cancel", "args": {"job_id": "j1"}}}
     assert out["diffs"][0][:2] == ["v0001 → v0002", "Musical Changes"]
+
+
+# --------------------------------------------------------------------------- R4 regressions
+
+
+@pytest.mark.parametrize("uri", [
+    "data:audio/wav;base64,AAAA",
+    "data:audio/x-wav;base64, UklGRg==\n",
+    "data:audio/L16;base64,AA==",
+    "data:audio/mpeg;base64,/+MYxAA=",
+    "blob:null/550e8400-e29b-41d4-a716-446655440000",
+    "blob:https://app.local/1234",
+])
+def test_audio_uri_accepts_valid_inline_and_blob_uris(uri):
+    assert sc._ab_audio_uri(uri) == uri
+    assert sc._take_audio_uri({"audio_uri": uri}) == uri
+
+
+@pytest.mark.parametrize("bad_uri", [
+    "",
+    None,
+    123,
+    "blob:",
+    "blob:   ",
+    "blob:has space",
+    "data:audio/",
+    "data:audio/;base64,AAAA",
+    "data:audio/wav;base64,",
+    "data:audio/wav;base64,   ",
+    "data:audio/wav,AAAA",
+    "data:audio/wav;base64,<script>alert(1)</script>",
+    "data:text/html;base64,AAAA",
+    "https://evil.example/a.wav",
+    "javascript:alert(1)",
+])
+def test_audio_uri_rejects_malformed_or_external_uris(bad_uri):
+    assert sc._ab_audio_uri(bad_uri) is None
+    assert sc._take_audio_uri({"audio_uri": bad_uri}) is None
+
+
+def test_r4_python_uri_sanitization_and_take_status_normalization():
+    stored = sc.record_takes([
+        {"take_id": "t1", "status": "unknown_state", "audio_uri": "blob:"},
+        {"take_id": "t2", "status": "DISCARDED", "audio_uri": "data:audio/wav;base64,"},
+        {"take_id": "t3", "status": "kept", "audio_uri": "blob:null/abc-123"},
+    ])
+    assert [t["status"] for t in stored] == ["pending", "discarded", "kept"]
+    assert "audio_uri" not in stored[0]
+    assert "audio_uri" not in stored[1]
+    assert stored[2]["audio_uri"] == "blob:null/abc-123"
+
+    html = sc.build_console_html({
+        "ab_audio": {"before_uri": "blob:", "after_uri": "data:audio/wav;base64,AAAA"},
+        "takes": [{"take_id": "t1", "audio_uri": "data:audio/;base64,AAAA"}],
+    })
+    decoded = _state_json(html)
+    assert decoded["ab_audio"]["before_uri"] is None
+    assert decoded["ab_audio"]["after_uri"] == "data:audio/wav;base64,AAAA"
+    assert "audio_uri" not in decoded["takes"][0]
+
+    script = _script(html)
+    assert script.index("var RICH_DIFF_KEYS") < script.index("function renderDiff(")
+
+
+_R4_HARNESS = r"""
+const fs = require("fs");
+const html = fs.readFileSync(process.argv[2], "utf8");
+const replies = JSON.parse(fs.readFileSync(process.argv[3], "utf8"));
+const stateMatch = html.match(/<script type="application\/json" id="flmcp-initial-state">([\s\S]*?)<\/script>/);
+const script = html.slice(html.lastIndexOf("<script>") + 8, html.lastIndexOf("</script>"));
+const posted = [];
+const elements = {};
+const msgListeners = [];
+const keyListeners = [];
+function makeEl(tag) {
+  const el = {
+    tag, className: "", textContent: "", title: "", value: "0", disabled: false, hidden: false,
+    dataset: {}, style: {}, children: [], listeners: {}, attrs: {},
+    classList: { set: new Set(), add(c) { this.set.add(c); }, remove(c) { this.set.delete(c); } },
+    setAttribute(n, v) { this.attrs[n] = String(v); },
+    removeAttribute(n) { delete this.attrs[n]; if (n === "src") this.src = ""; },
+    focus() { document.activeElement = this; },
+    appendChild(c) { this.children.push(c); return c; },
+    replaceChildren() { this.children = []; },
+    addEventListener(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); },
+    removeEventListener(ev, fn) {
+      if (!this.listeners[ev]) return;
+      this.listeners[ev] = this.listeners[ev].filter(f => f !== fn);
+    },
+    fire(ev) { (this.listeners[ev] || []).slice().forEach(fn => fn({ type: ev })); },
+  };
+  if (tag === "audio") Object.assign(el, {
+    paused: true, ended: false, currentTime: 0, duration: 12, readyState: 4, src: "", loads: 0,
+    play() { this.paused = false; this.ended = false; this.fire("play"); return Promise.resolve(); },
+    pause() { if (!this.paused) { this.paused = true; this.fire("pause"); } },
+    load() { this.loads++; },
+  });
+  return el;
+}
+global.document = {
+  body: makeEl("body"),
+  documentElement: { scrollHeight: 400 },
+  activeElement: null,
+  getElementById(id) {
+    if (id === "flmcp-initial-state") return { textContent: stateMatch[1] };
+    return elements[id] || (elements[id] = makeEl(id === "ab-a" || id === "ab-b" ? "audio" : "div"));
+  },
+  createElement(tag) { return makeEl(tag); },
+  createElementNS(_ns, tag) { return makeEl(tag); },
+};
+function replyFor(params) {
+  let key = params.name, args = params.arguments || {};
+  if (args.action && args.args) { key = args.action; args = args.args; }
+  let r = replies[key];
+  if (Array.isArray(r)) r = r.length ? r.shift() : {};
+  r = JSON.parse(JSON.stringify(r || {}));
+  if (key === "project_version_diff" || key === "version_diff") {
+    r.version_a = args.version_a; r.version_b = args.version_b;
+  }
+  return r;
+}
+const parentObj = {
+  postMessage(msg) {
+    posted.push(msg);
+    if (msg.id != null) {
+      const sc = msg.method === "tools/call" ? replyFor(msg.params) : {};
+      const reply = { jsonrpc: "2.0", id: msg.id, result: { structuredContent: sc } };
+      Promise.resolve().then(() => msgListeners.forEach(fn => fn({ source: parentObj, data: reply })));
+    }
+  },
+};
+global.window = {
+  parent: parentObj,
+  addEventListener(ev, fn) {
+    if (ev === "message") msgListeners.push(fn);
+    if (ev === "keydown") keyListeners.push(fn);
+  },
+};
+eval(script);
+function texts(el, out) {
+  out = out || [];
+  if (!el.children.length && el.textContent !== "") out.push(el.textContent);
+  el.children.forEach(c => texts(c, out));
+  return out;
+}
+function push(structuredContent) {
+  const data = { jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent } };
+  msgListeners.forEach(fn => fn({ source: parentObj, data }));
+}
+const key = (k, extra) => keyListeners.forEach(fn => fn(Object.assign({ key: k, target: { tagName: "BODY" } }, extra || {})));
+const tick = () => new Promise(r => setImmediate(() => setImmediate(r)));
+const takeRows = () => elements["takes"].children;
+const buttons = el => el.children.filter(c => c.tag === "button");
+const audioIn = el => el.children.filter(c => c.tag === "audio");
+const A = () => elements["ab-a"], B = () => elements["ab-b"];
+(async () => {
+  await new Promise(r => setImmediate(r));
+  posted.length = 0;
+  const out = {};
+
+  // ---- R4-H14: fl_job_cancel ok=false still refreshes jobs & shows reason toast ----
+  buttons(elements["jobs"].children[0])[0].listeners.click[0](); // j1 -> ok=false with data.jobs
+  await tick();
+  out.h14JobsArray = {
+    toast: elements["toast"].textContent,
+    isErr: elements["toast"].className.includes("err"),
+    row0: texts(elements["jobs"].children[0]),
+    cancelButtons0: buttons(elements["jobs"].children[0]).length,
+  };
+  buttons(elements["jobs"].children[1])[0].listeners.click[0](); // j2 -> ok=false with data.job
+  await tick();
+  out.h14SingleJob = {
+    toast: elements["toast"].textContent,
+    isErr: elements["toast"].className.includes("err"),
+    row1: texts(elements["jobs"].children[1]),
+    cancelButtons1: buttons(elements["jobs"].children[1]).length,
+  };
+
+  // ---- R4-H15: take_keep / take_discard fl_applied === false warning toast ----
+  buttons(takeRows()[0])[0].listeners.click[0](); // keep t1 (hint provided)
+  await tick();
+  out.h15KeepHint = { toast: elements["toast"].textContent, isErr: elements["toast"].className.includes("err") };
+  buttons(takeRows()[1])[0].listeners.click[0](); // keep t2 (fallback text)
+  await tick();
+  out.h15KeepFallback = { toast: elements["toast"].textContent, isErr: elements["toast"].className.includes("err") };
+  buttons(takeRows()[2])[1].listeners.click[0](); // arm discard t3
+  buttons(takeRows()[2])[1].listeners.click[0](); // confirm discard t3 (fl_applied=false, fallback)
+  await tick();
+  out.h15DiscardFallback = { toast: elements["toast"].textContent, isErr: elements["toast"].className.includes("err") };
+
+  // ---- R4-M10: ended -> 0, readyState < 1 one-shot seek, mutual pause, key repeat ----
+  // Start A, then mark A ended at 12s, toggle to B -> B seeks to 0 (not 11.95).
+  elements["ab-play-a"].listeners.click[0]();
+  A().currentTime = 12;
+  A().ended = true;
+  A().paused = true;
+  B().currentTime = 5;
+  elements["ab-toggle"].listeners.click[0]();
+  out.m10EndedToZero = { bPlaying: !B().paused, bTime: B().currentTime };
+
+  // Defer seek when readyState < 1 (one-shot loadedmetadata).
+  B().currentTime = 6.25;
+  A().readyState = 0;
+  A().duration = NaN;
+  A().currentTime = 0;
+  elements["ab-toggle"].listeners.click[0]();
+  const timeBeforeMeta = A().currentTime;
+  A().readyState = 1;
+  A().duration = 12;
+  A().fire("loadedmetadata");
+  const timeAfterMeta = A().currentTime;
+  A().currentTime = 8.5;
+  A().fire("loadedmetadata"); // must be one-shot: must not re-seek to 6.25
+  out.m10ReadyStateSeek = { before: timeBeforeMeta, after: timeAfterMeta, afterSecondMeta: A().currentTime };
+
+  // Key repeat ignored for 'a'/'b'.
+  const playingBeforeRepeat = !A().paused;
+  key("a", { repeat: true });
+  out.m10RepeatIgnored = (!A().paused) === playingBeforeRepeat;
+
+  // Mutually pause A/B <-> takes and take <-> take.
+  const t1Audio = audioIn(takeRows()[0])[0];
+  const t2Audio = audioIn(takeRows()[1])[0];
+  t1Audio.play();
+  out.m10TakePausesAB = { aPaused: A().paused, bPaused: B().paused, t1Playing: !t1Audio.paused,
+                          playALabel: elements["ab-play-a"].textContent };
+  t2Audio.play();
+  out.m10TakePausesOtherTake = { t1Paused: t1Audio.paused, t2Playing: !t2Audio.paused };
+  elements["ab-play-a"].listeners.click[0]();
+  out.m10ABPausesTakes = { aPlaying: !A().paused, t1Paused: t1Audio.paused, t2Paused: t2Audio.paused };
+
+  // ---- R4-H16: detached <audio> take previews paused and unloaded ----
+  t1Audio.play();
+  const t1LoadsBefore = t1Audio.loads;
+  // Replace t1 audio_uri -> old t1Audio must be paused, src cleared, load() called.
+  push({
+    resource_uri: "ui://flmcp/session-console",
+    ab_audio: { before_uri: "data:audio/wav;base64,UklGRg==", after_uri: "data:audio/wav;base64,UklGRh==" },
+    takes: [
+      { take_id: "t1", label: "Take 1", audio_uri: "data:audio/wav;base64,BBBB", status: "pending" },
+      { take_id: "t2", label: "Take 2", audio_uri: "data:audio/wav;base64,CCCC", status: "unknown_bogus" },
+    ],
+    energy: { sections: [{ name: "Drop", start_bar: 0, end_bar: 4 }], current: [{ bar: 0, lufs: -10 }, { bar: 4, lufs: -10 }] },
+    meters: { lufs_integrated: -10.0, true_peak_db: -1.2, correlation: 0.7 },
+    morph: { from: "a", to: "b", amount: 0.5, plugin: "Sytrus" },
+    jobs: [],
+  });
+  out.h16Replaced = {
+    oldPaused: t1Audio.paused, oldSrc: t1Audio.src, oldReloaded: t1Audio.loads > t1LoadsBefore,
+    newSrc: audioIn(takeRows()[0])[0].src,
+  };
+  // R4-L3: unknown take status normalized to "pending" (Keep + Discard buttons shown).
+  out.l3UnknownStatus = { row1Buttons: buttons(takeRows()[1]).map(b => b.textContent) };
+
+  // Play replaced t1 audio, then delete it by removing t1 from takes.
+  const t1New = audioIn(takeRows()[0])[0];
+  t1New.play();
+  const t1NewLoadsBefore = t1New.loads;
+  push({
+    resource_uri: "ui://flmcp/session-console",
+    ab_audio: { before_uri: "data:audio/wav;base64,UklGRg==", after_uri: "data:audio/wav;base64,UklGRh==" },
+    takes: [{ take_id: "t2", label: "Take 2", audio_uri: "data:audio/wav;base64,CCCC", status: "pending" }],
+    energy: { sections: [{ name: "Drop", start_bar: 0, end_bar: 4 }], current: [{ bar: 0, lufs: -10 }, { bar: 4, lufs: -10 }] },
+    meters: { lufs_integrated: -10.0, true_peak_db: -1.2, correlation: 0.7 },
+    morph: { from: "a", to: "b", amount: 0.5, plugin: "Sytrus" },
+    jobs: [],
+  });
+  out.h16Deleted = { paused: t1New.paused, src: t1New.src, reloaded: t1New.loads > t1NewLoadsBefore };
+
+  // ---- R4-M11: rich diff mixer_routing, automation_links & same-count markers_changed ----
+  const diffBtn = () => buttons(elements["versions"].children[0])[0];
+  diffBtn().listeners.click[0]();
+  await tick();
+  out.m11FullDiff = texts(elements["diff-view"]);
+  diffBtn().listeners.click[0]();
+  await tick();
+  out.m11RoutingOnly = texts(elements["diff-view"]);
+  diffBtn().listeners.click[0]();
+  await tick();
+  out.m11LinksOnly = texts(elements["diff-view"]);
+
+  // ---- R4-L3: document.activeElement without dataset in renderVersions ----
+  document.activeElement = { tag: "svg" };
+  let activeElThrew = false;
+  try {
+    push({ resource_uri: "ui://flmcp/session-console", versions: [{ id: "v0002", parent: "v0001", label: "Drop" }] });
+  } catch (e) {
+    activeElThrew = true;
+  }
+  out.l3NoDatasetSafe = !activeElThrew;
+
+  // ---- R4-M12: Escape disarms FIRST without closing diff; 2nd Escape closes diff ----
+  const rbBtn = () => buttons(elements["versions"].children[0])[1];
+  rbBtn().listeners.click[0](); // arm Rollback while diff-view is open
+  const armedBeforeEsc = rbBtn().textContent;
+  key("Escape");
+  const afterFirstEsc = { rbText: rbBtn().textContent, diffHidden: elements["diff-view"].hidden };
+  key("Escape");
+  const afterSecondEsc = { diffHidden: elements["diff-view"].hidden };
+  out.m12Escape = { armedBeforeEsc, afterFirstEsc, afterSecondEsc };
+
+  // ---- R4-M12: full console refresh clears absent optional telemetry keys ----
+  // Repopulate all optional panels first, start playback, then push minimal console refresh.
+  push({
+    resource_uri: "ui://flmcp/session-console",
+    ab_audio: { before_uri: "data:audio/wav;base64,UklGRg==" },
+    takes: [{ take_id: "tx", label: "Tx", audio_uri: "data:audio/wav;base64,AAAA", status: "pending" }],
+    energy: { sections: [{ name: "Verse", start_bar: 0, end_bar: 4 }], current: [{ bar: 0, lufs: -12 }, { bar: 4, lufs: -12 }] },
+    meters: { lufs_integrated: -12.0, true_peak_db: -1.0, correlation: 0.8 },
+    morph: { from: "s1", to: "s2", amount: 0.4, plugin: "Sytrus" },
+    jobs: [{ job_id: "jx", label: "Job", status: "running", progress: 0.5 }],
+  });
+  const txAudio = audioIn(takeRows()[0])[0];
+  txAudio.play();
+  push({ resource_uri: "ui://flmcp/session-console", project: { name: "Cleared" }, bridge: { connected: true } });
+  out.m12Cleared = {
+    abHidden: elements["ab-panel"].hidden,
+    takesHidden: elements["takes-panel"].hidden,
+    jobsHidden: elements["jobs-panel"].hidden,
+    lufs: elements["g-lufs"].textContent,
+    tp: elements["g-tp"].textContent,
+    corr: elements["g-corr"].textContent,
+    morphDisabled: elements["apply-morph"].disabled,
+    morphFrom: elements["morph-from"].textContent,
+    energyTexts: texts(elements["energy"]),
+    txPaused: txAudio.paused,
+    txSrc: txAudio.src,
+  };
+
+  // ---- R4-L2: JS strict audioUri validation ----
+  push({
+    resource_uri: "ui://flmcp/session-console",
+    ab_audio: { before_uri: "blob:", after_uri: "data:audio/wav;base64," },
+  });
+  const badHidden1 = elements["ab-panel"].hidden;
+  push({
+    resource_uri: "ui://flmcp/session-console",
+    ab_audio: { before_uri: "data:audio/;base64,AAAA", after_uri: "data:audio/wav;base64,   " },
+  });
+  const badHidden2 = elements["ab-panel"].hidden;
+  push({
+    resource_uri: "ui://flmcp/session-console",
+    ab_audio: { before_uri: "blob:null/valid-id" },
+  });
+  out.l2JsAudioUri = { badHidden1, badHidden2, blobAccepted: !elements["ab-panel"].hidden && A().src === "blob:null/valid-id" };
+
+  console.log(JSON.stringify(out));
+  process.exit(0);
+})();
+"""
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_r4_console_regressions(tmp_path):
+    state = {
+        "project": {"name": "Track", "path": "/tmp/Track.flp"},
+        "versions": [{"id": "v0002", "parent": "v0001", "label": "Drop", "current": False}],
+        "ab_audio": {"before_uri": "data:audio/wav;base64,UklGRg==", "after_uri": "data:audio/wav;base64,UklGRh=="},
+        "takes": [
+            {"take_id": "t1", "label": "Take 1", "audio_uri": "data:audio/wav;base64,AAAA", "status": "pending"},
+            {"take_id": "t2", "label": "Take 2", "audio_uri": "data:audio/wav;base64,DDDD", "status": "pending"},
+            {"take_id": "t3", "label": "Take 3", "status": "pending"},
+        ],
+        "jobs": [
+            {"job_id": "j1", "label": "Stems", "status": "running", "progress": 0.5},
+            {"job_id": "j2", "label": "Render", "status": "running", "progress": 0.8},
+        ],
+    }
+    full_r4_diff = {
+        "ok": True, "identical": False, "byte_identical": False, "musically_identical": False,
+        "arrangements": [{"index": 0, "clips_added_count": 0, "clips_removed_count": 0,
+                          "markers_before": 2, "markers_after": 2, "markers_changed": True,
+                          "tracks_changed": False}],
+        "mixer_routing": {
+            "added": [{"src": 1, "dst": 5, "level": 0.5, "sidechain": False},
+                      {"src": 2, "dst": 5, "level": 0.0, "sidechain": True}],
+            "removed": [{"src": 1, "dst": 0, "level": None, "sidechain": False}],
+            "changed": [{"src": 3, "dst": 0, "changes": {"level": {"before": 0.8, "after": 0.4}}}],
+            "added_count": 2, "removed_count": 1, "changed_count": 1,
+        },
+        "automation_links": {
+            "added": [{"source_kind": "automation_clip", "channel_index": 4, "kind": "mixer_volume", "track": 1}],
+            "removed": [{"source_kind": "internal_controller", "channel_index": None, "kind": "tempo"}],
+            "changed": [{"source_kind": "automation_clip", "channel_index": 4, "kind": "plugin_param",
+                         "track": 1, "slot": 0, "param": 12,
+                         "changes": {"formula": {"before": None, "after": "1-Input"}}}],
+            "added_count": 1, "removed_count": 1, "changed_count": 1,
+        },
+    }
+    routing_only_diff = {
+        "ok": True, "identical": False,
+        "mixer_routing": {"added": [{"src": 1, "dst": 2, "level": 1.0, "sidechain": False}],
+                          "removed": [], "changed": [], "added_count": 1, "removed_count": 0, "changed_count": 0},
+    }
+    links_only_diff = {
+        "ok": True, "identical": False,
+        "automation_links": {"added": [{"source_kind": "automation_clip", "channel_index": 2, "kind": "channel_volume", "channel": 0}],
+                             "removed": [], "changed": [], "added_count": 1, "removed_count": 0, "changed_count": 0},
+    }
+    replies = {
+        "fl_job_cancel": [
+            {"ok": False, "reason": "job already completed",
+             "jobs": [
+                 {"job_id": "j1", "label": "Stems", "status": "completed", "progress": 1.0, "message": "Done"},
+                 {"job_id": "j2", "label": "Render", "status": "running", "progress": 0.8},
+             ]},
+            {"ok": False, "reason": "already cancelled",
+             "job": {"job_id": "j2", "status": "cancelled", "message": "Stopped"}},
+        ],
+        "fl_take_keep": [
+            {"ok": True, "take_id": "t1", "fl_applied": False, "hint": "Keep stored, bridge offline"},
+            {"ok": True, "take_id": "t2", "fl_applied": False},
+        ],
+        "fl_take_discard": [
+            {"ok": True, "take_id": "t3", "fl_applied": False},
+        ],
+        "project_version_diff": [full_r4_diff, routing_only_diff, links_only_diff],
+    }
+
+    harness = tmp_path / "r4_harness.js"
+    harness.write_text(_R4_HARNESS, encoding="utf-8")
+    page = tmp_path / "page.html"
+    page.write_text(sc.build_console_html(state), encoding="utf-8")
+    reply_file = tmp_path / "replies.json"
+    reply_file.write_text(json.dumps(replies), encoding="utf-8")
+    proc = subprocess.run(["node", str(harness), str(page), str(reply_file)], capture_output=True, text=True,
+                          timeout=30, encoding="utf-8")
+    assert proc.returncode == 0, proc.stderr
+    out = json.loads(proc.stdout)
+
+    # R4-H14
+    assert out["h14JobsArray"] == {
+        "toast": "job already completed", "isErr": True,
+        "row0": ["Stems", "completed", "Done"], "cancelButtons0": 0,
+    }
+    assert out["h14SingleJob"] == {
+        "toast": "already cancelled", "isErr": True,
+        "row1": ["Render", "cancelled", "Stopped"], "cancelButtons1": 0,
+    }
+
+    # R4-H15
+    assert out["h15KeepHint"] == {"toast": "Keep stored, bridge offline", "isErr": True}
+    assert out["h15KeepFallback"] == {"toast": "Kept Take 2 (not applied in FL Studio)", "isErr": True}
+    assert out["h15DiscardFallback"] == {"toast": "Discarded Take 3 (not applied in FL Studio)", "isErr": True}
+
+    # R4-M10
+    assert out["m10EndedToZero"] == {"bPlaying": True, "bTime": 0}
+    assert out["m10ReadyStateSeek"] == {"before": 0, "after": 6.25, "afterSecondMeta": 8.5}
+    assert out["m10RepeatIgnored"] is True
+    assert out["m10TakePausesAB"] == {"aPaused": True, "bPaused": True, "t1Playing": True,
+                                      "playALabel": "Play A (Before)"}
+    assert out["m10TakePausesOtherTake"] == {"t1Paused": True, "t2Playing": True}
+    assert out["m10ABPausesTakes"] == {"aPlaying": True, "t1Paused": True, "t2Paused": True}
+
+    # R4-H16 & R4-L3
+    assert out["h16Replaced"] == {
+        "oldPaused": True, "oldSrc": "", "oldReloaded": True,
+        "newSrc": "data:audio/wav;base64,BBBB",
+    }
+    assert out["l3UnknownStatus"] == {"row1Buttons": ["Keep", "Discard"]}
+    assert out["h16Deleted"] == {"paused": True, "src": "", "reloaded": True}
+
+    # R4-M11
+    assert out["m11FullDiff"] == [
+        "v0001 → v0002", "Musical Changes",
+        "Markers", "edited",
+        "Mixer routing",
+        "Added", "Insert 1 → Insert 5 (50%), Insert 2 → Insert 5 (sidechain)",
+        "Removed", "Insert 1 → Master",
+        "Changed", "Insert 3 → Master (level 80% → 40%)",
+        "Automation links",
+        "Added", "Clip ch 4 → mixer volume (Insert 1)",
+        "Removed", "internal controller → tempo",
+        "Changed", "Clip ch 4 → plugin param (Insert 1 slot 0 param 12) (formula)",
+    ]
+    assert out["m11RoutingOnly"] == [
+        "v0001 → v0002", "Mixer routing", "Added", "Insert 1 → Insert 2 (100%)",
+    ]
+    assert out["m11LinksOnly"] == [
+        "v0001 → v0002", "Automation links", "Added", "Clip ch 2 → channel volume (ch 0)",
+    ]
+
+    # R4-L3 activeElement guard
+    assert out["l3NoDatasetSafe"] is True
+
+    # R4-M12 Escape order & telemetry clearing
+    assert out["m12Escape"] == {
+        "armedBeforeEsc": "Confirm?",
+        "afterFirstEsc": {"rbText": "Rollback", "diffHidden": False},
+        "afterSecondEsc": {"diffHidden": True},
+    }
+    assert out["m12Cleared"] == {
+        "abHidden": True, "takesHidden": True, "jobsHidden": True,
+        "lufs": "–", "tp": "–", "corr": "–",
+        "morphDisabled": True, "morphFrom": "Snapshot A",
+        "energyTexts": ["-36", "-30", "-24", "-18", "-12", "-6", "0", "bar 1", "No loudness analysis yet"],
+        "txPaused": True, "txSrc": "",
+    }
+
+    # R4-L2 JS strict URI check
+    assert out["l2JsAudioUri"] == {"badHidden1": True, "badHidden2": True, "blobAccepted": True}

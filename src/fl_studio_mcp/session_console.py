@@ -61,6 +61,7 @@ import io
 import json
 import logging
 import math
+import re
 import threading
 import wave
 from pathlib import Path
@@ -106,8 +107,22 @@ ALL_DEFAULT_TOOLS: dict[str, str] = {**DEFAULT_TOOLS, **V2_DEFAULT_TOOLS}
 
 # Media the page will load: inline data only (the CSP blocks anything else anyway).
 AUDIO_URI_PREFIXES = ("data:audio/", "blob:")
+_DATA_AUDIO_URI_RE = re.compile(
+    r"^data:audio/[a-z0-9.+-]+;base64,(?=\s*[A-Za-z0-9+/=])[A-Za-z0-9+/=\s]+$",
+    re.IGNORECASE,
+)
+_BLOB_URI_RE = re.compile(r"^blob:\S+$")
 MAX_TAKES = 48
 TAKE_STATUSES = ("pending", "kept", "discarded")
+
+
+def _ab_audio_uri(uri: Any) -> str | None:
+    """Validate an inline `data:audio/...;base64,...` or non-empty `blob:` URI."""
+    if not isinstance(uri, str):
+        return None
+    if _DATA_AUDIO_URI_RE.match(uri) or _BLOB_URI_RE.match(uri):
+        return uri
+    return None
 
 _JSON_ESCAPES = {
     "<": "\\u003c",
@@ -137,6 +152,20 @@ def _sanitize_state(initial_state: dict[str, Any] | None) -> dict[str, Any]:
     if isinstance(custom, dict):
         tools.update({str(k): str(v) for k, v in custom.items() if isinstance(v, str) and v})
     state["tools"] = tools
+    ab_audio = state.get("ab_audio")
+    if isinstance(ab_audio, dict):
+        for side_key in ("before_uri", "after_uri"):
+            if side_key in ab_audio:
+                ab_audio[side_key] = _ab_audio_uri(ab_audio[side_key])
+    takes = state.get("takes")
+    if isinstance(takes, list):
+        for item in takes:
+            if isinstance(item, dict) and "audio_uri" in item:
+                valid = _ab_audio_uri(item["audio_uri"])
+                if valid is None:
+                    item.pop("audio_uri", None)
+                else:
+                    item["audio_uri"] = valid
     return state
 
 
@@ -341,6 +370,8 @@ def record_ab_audio(
     cap_bytes = 450_000 if cap is None else int(min(max(cap, 4_096), 4_000_000))
     before_uri, before_info = _clip_data_uri(before_path, max_sec=sec, max_bytes=cap_bytes)
     after_uri, after_info = _clip_data_uri(after_path, max_sec=sec, max_bytes=cap_bytes)
+    before_uri = _ab_audio_uri(before_uri)
+    after_uri = _ab_audio_uri(after_uri)
     if before_uri is None and after_uri is None:
         return None
     b_lufs, a_lufs = _fnum(before_lufs), _fnum(after_lufs)
@@ -366,13 +397,13 @@ def record_ab_audio(
 
 
 def _take_audio_uri(raw: dict[str, Any]) -> str | None:
-    uri = raw.get("audio_uri")
-    if isinstance(uri, str) and uri.startswith(AUDIO_URI_PREFIXES):
+    uri = _ab_audio_uri(raw.get("audio_uri"))
+    if uri is not None:
         return uri
     path = raw.get("audio_path")
     if isinstance(path, (str, Path)) and str(path).strip():
         found, _ = _clip_data_uri(path, max_sec=10.0, max_bytes=200_000)
-        return found
+        return _ab_audio_uri(found)
     return None
 
 
@@ -383,7 +414,8 @@ def _norm_take(raw: Any) -> dict[str, Any] | None:
     if take_id is None or isinstance(take_id, bool) or not str(take_id).strip():
         return None
     take_id = str(take_id).strip()
-    status = str(raw.get("status") or "pending").strip().lower() or "pending"
+    raw_status = str(raw.get("status") or "pending").strip().lower()
+    status = raw_status if raw_status in TAKE_STATUSES else "pending"
     take: dict[str, Any] = {
         "take_id": take_id,
         "label": str(raw.get("label") or take_id),
@@ -648,11 +680,15 @@ _JS = r"""
   var abLast = null;
   // Take previews survive re-renders (moving a playing <audio> keeps it playing).
   var takeAudio = new Map();
+  var pendingSeek = new WeakMap();
+  var TAKE_STATUSES = { pending: true, kept: true, discarded: true };
+  var DATA_AUDIO_URI_RE = /^data:audio\/[a-z0-9.+-]+;base64,(?=\s*[A-Za-z0-9+/=])[A-Za-z0-9+/=\s]+$/i;
+  var BLOB_URI_RE = /^blob:\S+$/;
 
   function $(id) { return document.getElementById(id); }
   function num(v) { return typeof v === "number" && isFinite(v) ? v : null; }
   function audioUri(v) {
-    return typeof v === "string" && (v.indexOf("data:audio/") === 0 || v.indexOf("blob:") === 0) ? v : null;
+    return typeof v === "string" && (DATA_AUDIO_URI_RE.test(v) || BLOB_URI_RE.test(v)) ? v : null;
   }
   function text(el, v) { el.textContent = v == null ? "" : String(v); return el; }
   function make(tag, cls, content) {
@@ -721,19 +757,26 @@ _JS = r"""
       var isConsole = data.resource_uri === CONSOLE_URI;
       if (kind === "diff") {
         if (!result.isError && data.ok !== false) diffState = data;
-      } else if ((kind === "take_keep" || kind === "take_discard" || kind === "job_cancel") && !isConsole) {
-        if (!result.isError && data.ok !== false) {
-          if (kind === "job_cancel") {
-            if (Array.isArray(data.jobs)) state.jobs = data.jobs;
-            else if (data.job_id != null) mergeJob(data);
-          } else if (Array.isArray(data.takes)) {
-            state.takes = data.takes;
+      } else if (kind === "job_cancel" && !isConsole) {
+        if (!result.isError) {
+          if (Array.isArray(data.jobs)) state.jobs = data.jobs;
+          else {
+            var jobUpdate = data.job && typeof data.job === "object" ? data.job : data;
+            if (jobUpdate && jobUpdate.job_id != null) mergeJob(jobUpdate);
           }
+        }
+      } else if ((kind === "take_keep" || kind === "take_discard") && !isConsole) {
+        if (!result.isError && data.ok !== false && Array.isArray(data.takes)) {
+          state.takes = data.takes;
         }
       } else if (kind === "refresh" || isConsole) {
         var keys = ["project", "bridge", "versions", "energy", "meters", "morph", "journal",
                     "ab_audio", "takes", "jobs"];
+        var optionalKeys = ["ab_audio", "takes", "energy", "meters", "morph", "jobs"];
         keys.forEach(function (k) { if (k in data) state[k] = data[k]; });
+        if (isConsole) {
+          optionalKeys.forEach(function (k) { if (!(k in data)) delete state[k]; });
+        }
         if (data.tools && typeof data.tools === "object") {
           state.tools = state.tools || {};
           for (var t in data.tools) if (typeof data.tools[t] === "string") state.tools[t] = data.tools[t];
@@ -819,7 +862,7 @@ _JS = r"""
         if (!(res && res.isError)) {
           var sc = res && res.structuredContent;
           if (sc && typeof sc === "object" && sc.ok === false) {
-            toast(sc.hint || sc.error || (label + " skipped"), true);
+            toast(sc.hint || sc.reason || sc.error || (label + " skipped"), true);
             return;
           }
           done = true;
@@ -837,9 +880,17 @@ _JS = r"""
                 "Restored — reopen the project in FL Studio (File > Recent files)");
             }
           } else if (kind === "take_keep") {
-            toast("Kept " + label);
+            if (sc && sc.fl_applied === false) {
+              toast(sc.hint || ("Kept " + label + " (not applied in FL Studio)"), true);
+            } else {
+              toast("Kept " + label);
+            }
           } else if (kind === "take_discard") {
-            toast("Discarded " + label);
+            if (sc && sc.fl_applied === false) {
+              toast(sc.hint || ("Discarded " + label + " (not applied in FL Studio)"), true);
+            } else {
+              toast("Discarded " + label);
+            }
           } else if (kind === "job_cancel") {
             toast("Cancel requested for " + label);
           } else {
@@ -925,7 +976,7 @@ _JS = r"""
 
   function renderVersions() {
     var list = $("versions");
-    var focusedKey = document.activeElement && document.activeElement.dataset.rollbackKey;
+    var focusedKey = document.activeElement && document.activeElement.dataset && document.activeElement.dataset.rollbackKey;
     list.replaceChildren();
     var versions = Array.isArray(state.versions) ? state.versions : [];
     if (!versions.length) { list.appendChild(make("li", "empty", "No snapshots in .flmcp/versions yet.")); return; }
@@ -1004,6 +1055,11 @@ _JS = r"""
     return parts.join("; ");
   }
 
+  // ---- musical diff (flp_writer.diff_flp) ------------------------------------
+  var RICH_DIFF_KEYS = ["byte_identical", "musically_identical", "unclassified_binary_changes", "mixer_fx_slots",
+    "mixer_routing", "automation_envelopes", "automation_links", "pattern_notes", "time_signature",
+    "changed_event_ids"];
+
   // Read-only summary of the last Diff reply, built from text nodes only.
   function renderDiff() {
     var root = $("diff-view");
@@ -1051,6 +1107,9 @@ _JS = r"""
       if (num(a.markers_before) != null && num(a.markers_after) != null && a.markers_before !== a.markers_after) {
         markers.push(a.markers_before + " → " + a.markers_after);
         hit = true;
+      } else if (a.markers_changed === true) {
+        markers.push("edited");
+        hit = true;
       }
       if (a.tracks_changed) { tracks++; hit = true; }
       if (!hit) other.push("#" + a.index);
@@ -1063,7 +1122,9 @@ _JS = r"""
       rows += diffSection(root, "Time signature", timeSignatureRows(d.time_signature));
       rows += diffSection(root, "Pattern notes", patternNoteRows(d.pattern_notes));
       rows += diffSection(root, "Mixer FX slots", fxSlotRows(d.mixer_fx_slots, d.mixer_params_changed === true));
+      rows += diffSection(root, "Mixer routing", mixerRoutingRows(d.mixer_routing));
       rows += diffSection(root, "Automation", automationRows(d.automation_envelopes));
+      rows += diffSection(root, "Automation links", automationLinkRows(d.automation_links));
       if (binaryOnly) {
         var ids = Array.isArray(d.changed_event_ids) ? d.changed_event_ids : [];
         rows += diffSection(root, "Binary-only", [["Events", ids.length
@@ -1074,14 +1135,19 @@ _JS = r"""
     if (!rows) root.appendChild(make("div", "empty", "No structural changes reported."));
   }
 
-  // ---- musical diff (flp_writer.diff_flp) ------------------------------------
-  var RICH_DIFF_KEYS = ["byte_identical", "musically_identical", "unclassified_binary_changes", "mixer_fx_slots",
-    "automation_envelopes", "pattern_notes", "time_signature", "changed_event_ids"];
-
   function capList(parts, max) {
     var out = parts.slice(0, max);
     if (parts.length > max) out.push("+" + (parts.length - max) + " more");
     return out.join(", ");
+  }
+  function capCountList(parts, max, total) {
+    var out = parts.slice(0, max);
+    var extra = Math.max(parts.length, num(total) || 0) - out.length;
+    if (extra > 0) out.push("+" + extra + " more");
+    return out.join(", ");
+  }
+  function trackLabel(i) {
+    return i === 0 ? "Master" : (num(i) != null ? "Insert " + i : "track ?");
   }
   function diffSection(root, title, rowList) {
     if (!rowList.length) return 0;
@@ -1184,6 +1250,89 @@ _JS = r"""
     if (a.error) out.push(["Error", String(a.error)]);
     return out;
   }
+  function fmtSendLevel(v) {
+    return num(v) != null ? Math.round(v * 100) + "%" : "default";
+  }
+  function routeLabel(rt) {
+    if (!rt || typeof rt !== "object") return "?";
+    var base = trackLabel(rt.src) + " → " + trackLabel(rt.dst);
+    if (rt.sidechain === true) return base + " (sidechain)";
+    if (num(rt.level) != null) return base + " (" + Math.round(rt.level * 100) + "%)";
+    return base;
+  }
+  function mixerRoutingRows(r) {
+    if (!r || typeof r !== "object") return [];
+    var out = [];
+    var added = Array.isArray(r.added) ? r.added : [];
+    var removed = Array.isArray(r.removed) ? r.removed : [];
+    var changed = Array.isArray(r.changed) ? r.changed : [];
+    if (added.length || num(r.added_count)) {
+      out.push(["Added", added.length ? capCountList(added.map(routeLabel), 4, r.added_count)
+        : r.added_count + " routes"]);
+    }
+    if (removed.length || num(r.removed_count)) {
+      out.push(["Removed", removed.length ? capCountList(removed.map(routeLabel), 4, r.removed_count)
+        : r.removed_count + " routes"]);
+    }
+    if (changed.length || num(r.changed_count)) {
+      out.push(["Changed", changed.length ? capCountList(changed.map(function (c) {
+        if (!c || typeof c !== "object") return "?";
+        var what = [];
+        var ch = c.changes && typeof c.changes === "object" ? c.changes : {};
+        if (ch.sidechain && typeof ch.sidechain === "object") {
+          what.push(ch.sidechain.after ? "sidechain on" : "sidechain off");
+        }
+        if (ch.level && typeof ch.level === "object") {
+          what.push("level " + fmtSendLevel(ch.level.before) + " → " + fmtSendLevel(ch.level.after));
+        }
+        return trackLabel(c.src) + " → " + trackLabel(c.dst) + (what.length ? " (" + what.join(", ") + ")" : "");
+      }), 4, r.changed_count) : r.changed_count + " routes"]);
+    }
+    if (r.error) out.push(["Error", String(r.error)]);
+    return out;
+  }
+  function linkLabel(lk) {
+    if (!lk || typeof lk !== "object") return "?";
+    var src = lk.source_kind === "automation_clip" && num(lk.channel_index) != null
+      ? "Clip ch " + lk.channel_index
+      : (lk.source_kind ? String(lk.source_kind).replace(/_/g, " ") : "source " + shown(lk.source_id));
+    var target = lk.kind ? String(lk.kind).replace(/_/g, " ") : "param " + shown(lk.param_id);
+    var loc = [];
+    if (num(lk.track) != null) {
+      loc.push(trackLabel(lk.track) + (num(lk.dst) != null ? " → " + trackLabel(lk.dst) : ""));
+      if (num(lk.slot) != null) loc.push("slot " + lk.slot);
+      if (num(lk.param) != null) loc.push("param " + lk.param);
+    } else if (num(lk.channel) != null) {
+      loc.push("ch " + lk.channel);
+      if (num(lk.param) != null) loc.push("param " + lk.param);
+    }
+    if (loc.length) target += " (" + loc.join(" ") + ")";
+    return src + " → " + target;
+  }
+  function automationLinkRows(al) {
+    if (!al || typeof al !== "object") return [];
+    var out = [];
+    var added = Array.isArray(al.added) ? al.added : [];
+    var removed = Array.isArray(al.removed) ? al.removed : [];
+    var changed = Array.isArray(al.changed) ? al.changed : [];
+    if (added.length || num(al.added_count)) {
+      out.push(["Added", added.length ? capCountList(added.map(linkLabel), 4, al.added_count)
+        : al.added_count + " links"]);
+    }
+    if (removed.length || num(al.removed_count)) {
+      out.push(["Removed", removed.length ? capCountList(removed.map(linkLabel), 4, al.removed_count)
+        : al.removed_count + " links"]);
+    }
+    if (changed.length || num(al.changed_count)) {
+      out.push(["Changed", changed.length ? capCountList(changed.map(function (c) {
+        if (!c || typeof c !== "object") return "?";
+        var fields = c.changes && typeof c.changes === "object" ? Object.keys(c.changes) : [];
+        return linkLabel(c) + (fields.length ? " (" + capList(fields, 4) + ")" : "");
+      }), 4, al.changed_count) : al.changed_count + " links"]);
+    }
+    if (al.error) out.push(["Error", String(al.error)]);
+    return out;
+  }
 
   function renderEnergy() {
     var root = $("energy");
@@ -1280,10 +1429,59 @@ _JS = r"""
   function abUri(side) { var ab = abState(); return audioUri(side === "a" ? ab.before_uri : ab.after_uri); }
   function abEl(side) { return $(side === "a" ? "ab-a" : "ab-b"); }
   function isPlaying(el) { return !!el && el.paused === false && el.ended !== true; }
-  function seek(el, t) {
+  function clearPendingSeek(el) {
+    if (!el) return;
+    var prev = pendingSeek.get(el);
+    if (prev) {
+      if (el.removeEventListener) el.removeEventListener("loadedmetadata", prev.fn);
+      prev.cancelled = true;
+      pendingSeek.delete(el);
+    }
+  }
+  function unloadAudio(el) {
+    if (!el) return;
+    clearPendingSeek(el);
+    if (el.pause) el.pause();
+    if (el.removeAttribute) el.removeAttribute("src");
+    else el.src = "";
+    if (el.load) el.load();
+  }
+  function pauseTakeAudios(exceptEl) {
+    takeAudio.forEach(function (v) {
+      var el = v && v.el;
+      if (el && el !== exceptEl && el.pause && el.paused === false) el.pause();
+    });
+  }
+  function pauseABAudios() {
+    var changed = false;
+    ["a", "b"].forEach(function (side) {
+      var el = abEl(side);
+      if (el && el.pause && el.paused === false) {
+        el.pause();
+        changed = true;
+      }
+    });
+    if (changed) renderAB();
+  }
+  function applySeek(el, t) {
     var d = num(el.duration);
     if (d != null && d > 0) t = Math.min(t, Math.max(0, d - 0.05));
     try { el.currentTime = Math.max(0, t); } catch (e) { /* not seekable yet */ }
+  }
+  function seek(el, t) {
+    clearPendingSeek(el);
+    if (typeof el.readyState === "number" && el.readyState < 1) {
+      var entry = { cancelled: false, fn: null };
+      entry.fn = function () {
+        if (entry.cancelled) return;
+        clearPendingSeek(el);
+        applySeek(el, t);
+      };
+      pendingSeek.set(el, entry);
+      if (el.addEventListener) el.addEventListener("loadedmetadata", entry.fn, { once: true });
+      return;
+    }
+    applySeek(el, t);
   }
   function startPlayback(el) {
     var p = el.play && el.play();
@@ -1303,10 +1501,14 @@ _JS = r"""
       return;
     }
     if (abLast && abLast !== side) {
-      var t = num(abEl(abLast).currentTime);
+      var prev = abEl(abLast);
+      var t = prev && prev.ended === true ? 0 : num(prev && prev.currentTime);
       if (t != null) seek(el, t);
+    } else if (el.ended === true) {
+      seek(el, 0);
     }
-    if (isPlaying(other)) other.pause();
+    if (other && other.pause && other.paused === false) other.pause();
+    pauseTakeAudios();
     abLast = side;
     startPlayback(el);
     renderAB();
@@ -1325,6 +1527,7 @@ _JS = r"""
     ["a", "b"].forEach(function (side) {
       if (abSrc[side] === uris[side]) return;
       var el = abEl(side);
+      clearPendingSeek(el);
       if (el.pause) el.pause();
       abSrc[side] = uris[side];
       if (uris[side]) el.src = uris[side];
@@ -1371,12 +1574,20 @@ _JS = r"""
   function takePreview(take, uri) {
     var key = String(take.take_id);
     var cached = takeAudio.get(key);
-    if (cached && cached.uri === uri) return cached.el;
+    if (cached && cached.uri === uri) {
+      cached.el.setAttribute("aria-label", "Preview " + (take.label || key));
+      return cached.el;
+    }
+    if (cached) unloadAudio(cached.el);
     var el = make("audio");
     el.controls = true;
     el.preload = "none";
     el.src = uri;
     el.setAttribute("aria-label", "Preview " + (take.label || key));
+    el.addEventListener("play", function () {
+      pauseABAudios();
+      pauseTakeAudios(el);
+    });
     takeAudio.set(key, { uri: uri, el: el });
     return el;
   }
@@ -1391,7 +1602,8 @@ _JS = r"""
     var live = {};
     takes.slice(0, 48).forEach(function (t) {
       var id = String(t.take_id);
-      var status = String(t.status || "pending").toLowerCase();
+      var rawStatus = String(t.status || "pending").trim().toLowerCase();
+      var status = TAKE_STATUSES[rawStatus] ? rawStatus : "pending";
       var isPending = status === "pending";
       var name = t.label || id;
       var li = make("li", isPending ? "" : "done");
@@ -1441,7 +1653,12 @@ _JS = r"""
       list.appendChild(li);
     });
     // Forget previews of takes that are gone.
-    takeAudio.forEach(function (_v, k) { if (!live[k]) takeAudio.delete(k); });
+    takeAudio.forEach(function (v, k) {
+      if (!live[k]) {
+        unloadAudio(v && v.el);
+        takeAudio.delete(k);
+      }
+    });
   }
 
   // ---- background jobs --------------------------------------------------------------
@@ -1518,13 +1735,20 @@ _JS = r"""
 
   // ---- controls ---------------------------------------------------------------
   window.addEventListener("keydown", function (event) {
-    if (event.key !== "Escape" || (!armedKey && !diffState)) return;
-    disarm();
-    diffState = null;
-    render();
+    if (event.key !== "Escape") return;
+    if (armedKey) {
+      disarm();
+      render();
+      return;
+    }
+    if (diffState) {
+      diffState = null;
+      render();
+    }
   });
   // `a` / `b` audition the A/B pair, unless the user is typing or using a slider.
   window.addEventListener("keydown", function (event) {
+    if (event.repeat) return;
     var key = typeof event.key === "string" ? event.key.toLowerCase() : "";
     if ((key !== "a" && key !== "b") || event.ctrlKey || event.metaKey || event.altKey) return;
     var target = event.target;
@@ -1538,7 +1762,13 @@ _JS = r"""
   $("ab-play-b").addEventListener("click", function () { playSide("b"); });
   $("ab-toggle").addEventListener("click", toggleAB);
   ["a", "b"].forEach(function (side) {
-    ["play", "pause", "ended"].forEach(function (ev) { abEl(side).addEventListener(ev, renderAB); });
+    var el = abEl(side), other = abEl(side === "a" ? "b" : "a");
+    el.addEventListener("play", function () {
+      if (other && other.pause && other.paused === false) other.pause();
+      pauseTakeAudios();
+      renderAB();
+    });
+    ["pause", "ended"].forEach(function (ev) { el.addEventListener(ev, renderAB); });
   });
   $("refresh").addEventListener("click", function () { callTool("refresh", {}, "Refresh"); });
   $("morph").addEventListener("input", function () {
