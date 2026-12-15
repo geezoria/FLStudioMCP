@@ -314,7 +314,7 @@ def register(mcp: MCPServer, *, journal: ActionJournal | None = None) -> None:
                     continue
                 spec = catalog[name]
                 mcp.add_tool(
-                    spec.wrapped,
+                    spec.server_fn,
                     title=spec.title,
                     description=spec.description,
                     annotations=spec.annotations,

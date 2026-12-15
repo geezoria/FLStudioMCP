@@ -9,6 +9,7 @@ or:
 from __future__ import annotations
 
 import inspect
+import json
 import logging
 import os
 import sys
@@ -23,7 +24,7 @@ from . import __version__, action_journal, prompts, session_console
 from .action_journal import ActionJournal
 from .resources import project as r_project
 from .tools import _toolsets, meta
-from .tools._compact import COMPACT_ROUTER_NAMES
+from .tools._compact import COMPACT_ROUTER_NAMES, ROUTER_DEFS
 from .tools.mixer import _PREFLIGHT_BULK_PATTERN, _compile_bulk_pattern
 
 LOG_LEVEL = os.environ.get("FL_MCP_LOG_LEVEL", "INFO").upper()
@@ -36,6 +37,129 @@ logging.basicConfig(
 log = logging.getLogger("fl_studio_mcp")
 
 
+# Pure-offline / local-only tools that never touch live FL Studio state,
+# Piano Roll IPC files, or shared window focus, so they bypass `fl_state_lock`.
+OFFLINE_NON_BLOCKING_TOOLS: frozenset[str] = frozenset({
+    # Offline audio DSP, stems, sample library & structure extraction
+    "audio_separate_stems",
+    "audio_remix_to_flp",
+    "audio_index_samples",
+    "audio_search_samples",
+    "audio_loudness_report",
+    "audio_compare_reference",
+    "audio_analyze",
+    "audio_slice",
+    "audio_synthesize_oneshot",
+    "audio_transcribe_drums",
+    "audio_extract_structure",
+    # Local Patch Mine SQLite / preset disk indexing & search
+    "plugin_patch_mine_index",
+    "plugin_patch_mine_search",
+    # Offline FLP inspection, diffing, compilation, versions, memory & Style DNA
+    "project_inspect_flp",
+    "project_audit_flp",
+    "project_diff_flp",
+    "project_flp_arrange",
+    "project_flp_build",
+    "project_flp_add_automation",
+    "project_midi_to_flp",
+    "project_versions",
+    "project_version_diff",
+    "project_memory_get",
+    "project_memory_update",
+    "project_style_dna",
+    # Offline .fsc score I/O
+    "piano_roll_export_fsc",
+    "piano_roll_import_fsc",
+    # Local server discovery, benchmark, journal & background jobs
+    "fl_list_toolsets",
+    "fl_search_tools",
+    "fl_run_benchmark",
+    "fl_history",
+    "fl_job_status",
+    "fl_job_list",
+    "fl_job_cancel",
+    "fl_job_result",
+})
+
+# Only live FL Studio bridge resources acquire `fl_state_lock`. Local resources
+# (`fl://profile`, `fl://telemetry`, `ui://flmcp/session-console`) stay non-blocking.
+LIVE_FL_RESOURCES: frozenset[str] = frozenset({
+    "fl://status",
+    "fl://project",
+    "fl://transport",
+    "fl://channels",
+    "fl://mixer",
+    "fl://patterns",
+    "fl://playlist",
+})
+
+_ROUTER_PREFIXES: dict[str, tuple[str, ...]] = {r.name: r.prefixes for r in ROUTER_DEFS}
+
+
+def _is_non_blocking_setup(args: Any) -> bool:
+    if not isinstance(args, dict):
+        return True
+    action = args.get("action")
+    if action is None:
+        return True
+    return str(action).strip().lower() == "check"
+
+
+def _is_non_blocking_tool_call(tool_name: str | None, tool_args: Any) -> bool:
+    """True when a flat tool or compact router call is purely offline and needs no FL lock."""
+    if not isinstance(tool_name, str):
+        return False
+    name = tool_name.strip().lower()
+    if name in OFFLINE_NON_BLOCKING_TOOLS:
+        return True
+    if name == "fl_setup":
+        return _is_non_blocking_setup(tool_args)
+    if name in _ROUTER_PREFIXES and isinstance(tool_args, dict):
+        raw_action = tool_args.get("action")
+        if not isinstance(raw_action, str):
+            return False
+        act = raw_action.strip().lower()
+        if not act or act == "help":
+            return True
+        prefixes = _ROUTER_PREFIXES[name]
+        candidates = [f"{pref}{act}" for pref in prefixes]
+        if any(act.startswith(pref) for pref in prefixes):
+            candidates.append(act)
+        if any(cand in OFFLINE_NON_BLOCKING_TOOLS for cand in candidates):
+            return True
+        if "fl_setup" in candidates:
+            return _is_non_blocking_setup(tool_args.get("args"))
+    return False
+
+
+def _is_live_fl_resource(params: Any) -> bool:
+    raw_uri = params.get("uri") if isinstance(params, dict) else getattr(params, "uri", None)
+    if raw_uri is None:
+        return False
+    return str(raw_uri).strip() in LIVE_FL_RESOURCES
+
+
+def _extract_result_payload(inner: Any) -> Any:
+    """Extract a JSON-safe summary from a `CallToolResult` without duplicating base64 media."""
+    structured = getattr(inner, "structured_content", None)
+    if structured is not None:
+        return structured
+    structured = getattr(inner, "structuredContent", None)
+    if structured is not None:
+        return structured
+    content = getattr(inner, "content", None) or []
+    for block in content:
+        text = getattr(block, "text", None)
+        if isinstance(text, str) and text.strip():
+            try:
+                parsed = json.loads(text)
+            except ValueError:
+                return None
+            return parsed if isinstance(parsed, dict) else None
+    return None
+
+
 def _record_call_outcome(journal: ActionJournal, name: str, args: Any, outcome: Any) -> None:
     if name in COMPACT_ROUTER_NAMES or not journal.should_record(name):
         return
@@ -44,14 +168,28 @@ def _record_call_outcome(journal: ActionJournal, name: str, args: Any, outcome: 
     if isinstance(inner, CallToolResult) or hasattr(inner, "is_error"):
         if getattr(inner, "is_error", False):
             content = getattr(inner, "content", None) or []
-            err_text = content[0].text if content and hasattr(content[0], "text") else "Tool error"
+            err_text = next(
+                (
+                    getattr(block, "text")
+                    for block in content
+                    if isinstance(getattr(block, "text", None), str) and getattr(block, "text")
+                ),
+                "Tool error",
+            )
             journal.record(name, safe_args, ok=False, error=str(err_text))
         else:
-            journal.record(name, safe_args, result=getattr(inner, "structured_content", None), ok=True)
+            journal.record(name, safe_args, result=_extract_result_payload(inner), ok=True)
     elif isinstance(inner, dict):
         if inner.get("isError") or inner.get("is_error"):
             content = inner.get("content") or []
-            err_text = content[0].get("text", "Tool error") if content and isinstance(content[0], dict) else "Tool error"
+            err_text = next(
+                (
+                    block.get("text")
+                    for block in content
+                    if isinstance(block, dict) and isinstance(block.get("text"), str) and block.get("text")
+                ),
+                "Tool error",
+            )
             journal.record(name, safe_args, ok=False, error=str(err_text))
         else:
             payload = inner.get("structuredContent", inner.get("structured_content", inner))
@@ -122,6 +260,50 @@ def _latest_console_telemetry() -> dict[str, Any]:
     return {k: v for k, v in telemetry.items() if k not in {"tools", "tool_actions"}}
 
 
+def _register_live_resources(mcp: MCPServer) -> None:
+    @mcp.resource(
+        "fl://profile",
+        name="producer_profile",
+        title="Producer Style DNA Profile",
+        description="Global Producer Style DNA profile: defaults, preferred plugins, FX chains and loudness targets.",
+        mime_type="application/json",
+    )
+    def producer_profile_resource() -> str:
+        """Global Producer Style DNA profile as JSON."""
+        try:
+            from . import project_memory
+
+            return json.dumps(project_memory.load_producer_profile(), indent=2, ensure_ascii=False)
+        except Exception as exc:
+            log.debug("producer profile resource failed: %s", exc)
+            return json.dumps({"ok": False, "error": str(exc)}, indent=2)
+
+    @mcp.resource(
+        "fl://telemetry",
+        name="session_telemetry",
+        title="fLMCP Live Telemetry and Jobs",
+        description="Latest session loudness/energy telemetry combined with active and recent background jobs.",
+        mime_type="application/json",
+    )
+    def telemetry_resource() -> str:
+        """Latest session telemetry and background job status as JSON."""
+        try:
+            from . import job_manager
+
+            telemetry = _latest_console_telemetry()
+            jobs = job_manager.get_job_manager().list_jobs(include_finished=True, limit=15)
+            active_jobs = [job for job in jobs if not job.get("done")]
+            payload: dict[str, Any] = {
+                **telemetry,
+                "jobs": jobs,
+                "active_job_count": len(active_jobs),
+            }
+            return json.dumps(payload, indent=2, ensure_ascii=False)
+        except Exception as exc:
+            log.debug("telemetry resource failed: %s", exc)
+            return json.dumps({"ok": False, "error": str(exc)}, indent=2)
+
+
 def build_app() -> MCPServer:
     fl_state_lock = Lock()
     journal = _make_journal()
@@ -156,14 +338,23 @@ def build_app() -> MCPServer:
             if isinstance(tool_name, str):
                 _record_call_outcome(journal, tool_name, tool_args, outcome)
             return outcome
-        # MCP 2 runs sync handlers in worker threads. The piano-roll request and
-        # state files, selected channel/pattern and FL window focus are shared.
-        if ctx.method in {"tools/call", "resources/read"}:
-            async with fl_state_lock:
+        # MCP 2 runs sync handlers in worker threads. Only live FL bridge / Piano Roll /
+        # window-focus calls share mutable FL state and need `fl_state_lock`; pure offline
+        # DSP/FLP/job/profile/telemetry calls run concurrently without blocking on FL.
+        if ctx.method == "tools/call":
+            if _is_non_blocking_tool_call(tool_name, tool_args):
                 outcome = await call_next(ctx)
+            else:
+                async with fl_state_lock:
+                    outcome = await call_next(ctx)
             if isinstance(tool_name, str):
                 _record_call_outcome(journal, tool_name, tool_args, outcome)
             return outcome
+        if ctx.method == "resources/read":
+            if _is_live_fl_resource(params):
+                async with fl_state_lock:
+                    return await call_next(ctx)
+            return await call_next(ctx)
         return await call_next(ctx)
 
     mcp = MCPServer(
@@ -223,6 +414,7 @@ def build_app() -> MCPServer:
 
     _toolsets.register(mcp, journal=journal)
     r_project.register(mcp)
+    _register_live_resources(mcp)
     _register_session_console(mcp)
     prompts.register(mcp)
 

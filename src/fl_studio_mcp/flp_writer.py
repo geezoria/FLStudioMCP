@@ -1687,6 +1687,121 @@ def _diff_automation(left: dict[Any, dict], right: dict[Any, dict]) -> dict[str,
     }
 
 
+def _link_key(link: dict[str, Any]) -> tuple[Any, ...]:
+    return (
+        link.get("source_kind"),
+        link.get("channel_index"),
+        link.get("source_id"),
+        link.get("kind"),
+        link.get("param_id"),
+        link.get("track"),
+        link.get("slot"),
+        link.get("channel"),
+        link.get("param"),
+        link.get("dst"),
+        link.get("formula"),
+        link.get("flags"),
+        link.get("smoothing"),
+    )
+
+
+def _diff_automation_links(data_a: bytes, data_b: bytes) -> dict[str, Any]:
+    from . import flp_automation  # lazy: flp_automation imports this module
+
+    try:
+        links_a = flp_automation.decode_automation_links(data_a)
+        links_b = flp_automation.decode_automation_links(data_b)
+    except ValueError as exc:
+        return {
+            "added": [], "removed": [], "changed": [],
+            "added_count": 0, "removed_count": 0, "changed_count": 0,
+            "error": str(exc),
+        }
+    by_key_a: dict[tuple[Any, ...], dict[str, Any]] = {}
+    by_key_b: dict[tuple[Any, ...], dict[str, Any]] = {}
+    cnt_a: Counter[tuple[Any, ...]] = Counter()
+    cnt_b: Counter[tuple[Any, ...]] = Counter()
+    for lk in links_a:
+        k = _link_key(lk)
+        by_key_a[k] = lk
+        cnt_a[k] += 1
+    for lk in links_b:
+        k = _link_key(lk)
+        by_key_b[k] = lk
+        cnt_b[k] += 1
+    removed = [dict(by_key_a[k]) for k in (cnt_a - cnt_b).elements()]
+    added = [dict(by_key_b[k]) for k in (cnt_b - cnt_a).elements()]
+    changed: list[dict[str, Any]] = []
+    for old in list(removed):
+        match = next(
+            (n for n in added if n["source_id"] == old["source_id"] and n["param_id"] == old["param_id"]),
+            None,
+        )
+        if match is None:
+            continue
+        removed.remove(old)
+        added.remove(match)
+        diffs = {f: {"before": old[f], "after": match[f]} for f in old if old[f] != match[f]}
+        changed.append({
+            "source_kind": match["source_kind"],
+            "channel_index": match["channel_index"],
+            "source_id": match["source_id"],
+            "kind": match["kind"],
+            "param_id": match["param_id"],
+            "changes": diffs,
+        })
+    return {
+        "added": added[:_DIFF_LIST_CAP],
+        "removed": removed[:_DIFF_LIST_CAP],
+        "changed": changed[:_DIFF_LIST_CAP],
+        "added_count": len(added),
+        "removed_count": len(removed),
+        "changed_count": len(changed),
+    }
+
+
+def _diff_mixer_routing(data_a: bytes, data_b: bytes) -> dict[str, Any]:
+    from . import flp_routing  # lazy: flp_routing imports this module
+
+    try:
+        routing_a = flp_routing.decode_mixer_routing(data_a)
+        routing_b = flp_routing.decode_mixer_routing(data_b)
+    except ValueError as exc:
+        return {
+            "added": [], "removed": [], "changed": [],
+            "added_count": 0, "removed_count": 0, "changed_count": 0,
+            "error": str(exc),
+        }
+    map_a = {(r["src"], r["dst"]): r for r in routing_a.get("routes", [])}
+    map_b = {(r["src"], r["dst"]): r for r in routing_b.get("routes", [])}
+    added = [dict(map_b[k]) for k in sorted(map_b.keys() - map_a.keys())]
+    removed = [dict(map_a[k]) for k in sorted(map_a.keys() - map_b.keys())]
+    changed: list[dict[str, Any]] = []
+    for k in sorted(map_a.keys() & map_b.keys()):
+        ra, rb = map_a[k], map_b[k]
+        diffs = {
+            f: {"before": ra.get(f), "after": rb.get(f)}
+            for f in ("level", "sidechain")
+            if ra.get(f) != rb.get(f)
+        }
+        if diffs:
+            changed.append({
+                "src": k[0],
+                "dst": k[1],
+                "before": dict(ra),
+                "after": dict(rb),
+                "changes": diffs,
+            })
+    return {
+        "added": added[:_DIFF_LIST_CAP],
+        "removed": removed[:_DIFF_LIST_CAP],
+        "changed": changed[:_DIFF_LIST_CAP],
+        "added_count": len(added),
+        "removed_count": len(removed),
+        "changed_count": len(changed),
+    }
+
+
 def _marker_signatures(info: dict[str, Any]) -> list[dict[str, Any]]:
     return [
         {"arrangement": arr["index"], "position_ticks": m["position_ticks"], "name": m.get("name"),
@@ -1699,7 +1814,8 @@ def _marker_signatures(info: dict[str, Any]) -> list[dict[str, Any]]:
 
 def diff_flp(path_a: str | Path, path_b: str | Path) -> dict[str, Any]:
     """Compare two `.flp` files: raw bytes, metadata, channels, patterns and every note field,
-    mixer names and FX slots, automation envelopes, time signatures and arrangements.
+    mixer names, FX slots and routing/sends, automation envelopes and parameter links,
+    time signatures and arrangements.
 
     `byte_identical` compares SHA-256 hashes; `musically_identical` means no structured
     field below differs; `identical` needs both. `unclassified_binary_changes` is True
@@ -1793,6 +1909,8 @@ def diff_flp(path_a: str | Path, path_b: str | Path) -> dict[str, Any]:
         auto_diff: dict[str, Any] = _diff_automation(_automation_summary(data_a), _automation_summary(data_b))
     except ValueError as exc:
         auto_diff = {"added": [], "removed": [], "changed": [], "error": str(exc)}
+    auto_links_diff = _diff_automation_links(data_a, data_b)
+    routing_diff = _diff_mixer_routing(data_a, data_b)
     sig_markers_a, sig_markers_b = _marker_signatures(a), _marker_signatures(b)
     project_sig_changed = scan_a["time_signature"] != scan_b["time_signature"]
     time_sig = {
@@ -1807,6 +1925,8 @@ def diff_flp(path_a: str | Path, path_b: str | Path) -> dict[str, Any]:
         meta_changes or arr_diffs or note_diffs or fx_diffs or mixer_params_changed or time_sig["changed"]
         or any(ch_diff.values()) or any(pat_diff.values()) or any(mix_diff.values())
         or any(auto_diff[k] for k in ("added", "removed", "changed"))
+        or any(auto_links_diff[k] for k in ("added", "removed", "changed"))
+        or any(routing_diff[k] for k in ("added", "removed", "changed"))
     )
     unclassified = not byte_identical and musically_identical
     changed_ids: list[int] = []
@@ -1832,6 +1952,8 @@ def diff_flp(path_a: str | Path, path_b: str | Path) -> dict[str, Any]:
         "mixer_tracks": mix_diff,
         "mixer_fx_slots": fx_diffs,
         "mixer_params_changed": mixer_params_changed,
+        "mixer_routing": routing_diff,
         "automation_envelopes": auto_diff,
+        "automation_links": auto_links_diff,
         "arrangements": arr_diffs,
     }

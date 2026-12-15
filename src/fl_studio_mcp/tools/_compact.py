@@ -9,6 +9,7 @@ annotations, `ToolError` reporting, and session action journaling.
 from __future__ import annotations
 
 import inspect
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Annotated, Any
@@ -17,11 +18,14 @@ from anyio import to_thread
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.mcpserver.tools.base import Tool
-from mcp.types import ToolAnnotations
+from mcp.types import CallToolResult, ToolAnnotations
 from pydantic import Field
 
+from .. import mcp_ux
 from ..action_journal import ActionJournal
 from ._meta import ToolSpec
+
+log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -466,13 +470,28 @@ def _make_router(
             if journal is not None:
                 journal.record(spec.name, call_args, ok=False, error=err_msg)
             raise ToolError(err_msg)
+        is_async = (
+            tool_obj.is_async
+            or inspect.iscoroutinefunction(spec.wrapped)
+            or inspect.iscoroutinefunction(spec.fn)
+        )
         try:
-            if tool_obj.is_async:
-                result = await tool_obj.run(call_args, context=ctx, convert_result=False)  # type: ignore[arg-type]
+            if is_async:
+                if (
+                    tool_obj.context_kwarg is None
+                    and ctx is not None
+                    and _accepts_ctx_kwarg(tool_obj.fn)
+                    and "ctx" not in call_args
+                ):
+                    result = await _run_async_tool_with_ctx(tool_obj, call_args, ctx)
+                else:
+                    result = await tool_obj.run(call_args, context=ctx, convert_result=False)  # type: ignore[arg-type]
             else:
                 result = await to_thread.run_sync(
                     lambda: _run_sync_tool(tool_obj, call_args, ctx)
                 )
+            if inspect.isawaitable(result):
+                result = await result
         except ToolError as exc:
             if journal is not None:
                 journal.record(spec.name, call_args, ok=False, error=str(exc))
@@ -482,6 +501,24 @@ def _make_router(
                 journal.record(spec.name, call_args, ok=False, error=str(exc))
             raise ToolError(f"{type(exc).__name__}: {exc}") from exc
 
+        if isinstance(result, CallToolResult):
+            if journal is not None:
+                journal.record(
+                    spec.name,
+                    call_args,
+                    result=result.structured_content,
+                    ok=not result.is_error,
+                )
+            return result
+        if mcp_ux.has_media(result):
+            try:
+                rich = mcp_ux.build_rich_call_result(result)
+            except Exception:
+                log.warning("%s: could not build media result; returning JSON", spec.name, exc_info=True)
+            else:
+                if journal is not None:
+                    journal.record(spec.name, call_args, result=rich.structured_content, ok=True)
+                return rich
         if journal is not None:
             journal.record(spec.name, call_args, result=result, ok=True)
         if isinstance(result, dict):
@@ -533,12 +570,30 @@ def _router_owners(
     return owners
 
 
+def _accepts_ctx_kwarg(fn: Callable[..., Any]) -> bool:
+    try:
+        return "ctx" in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+async def _run_async_tool_with_ctx(tool_obj: Tool, call_args: dict[str, Any], ctx: Context) -> Any:
+    """Validate arguments and await an async tool whose `ctx` param wasn't annotated as `Context`."""
+    parsed = tool_obj.fn_metadata.arg_model.model_validate(call_args)
+    kwargs = parsed.model_dump_one_level()
+    kwargs["ctx"] = ctx
+    return await tool_obj.fn(**kwargs)
+
+
 def _run_sync_tool(tool_obj: Tool, call_args: dict[str, Any], ctx: Context | None) -> Any:
     """Validate arguments via the Tool's Pydantic metadata and call the underlying sync function."""
     parsed = tool_obj.fn_metadata.arg_model.model_validate(call_args)
     kwargs = parsed.model_dump_one_level()
-    if tool_obj.context_kwarg and ctx is not None:
-        kwargs[tool_obj.context_kwarg] = ctx
+    if ctx is not None:
+        if tool_obj.context_kwarg:
+            kwargs[tool_obj.context_kwarg] = ctx
+        elif _accepts_ctx_kwarg(tool_obj.fn) and "ctx" not in kwargs:
+            kwargs["ctx"] = ctx
     return tool_obj.fn(**kwargs)
 
 

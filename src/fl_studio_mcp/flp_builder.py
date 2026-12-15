@@ -9,7 +9,9 @@ copy-on-write) with:
 - Named & routed Mixer tracks
 - Patch Mine grafts: generator channels and mixer FX chains copied from `.fst`/`.flp`
   files (`patch_path` / `patch_graft` channel specs, `mixer_chains`)
-- Automation Clip channels (`kind="automation_clip"`, event 234 envelopes)
+- Automation Clip channels (`kind="automation_clip"`, event 234 envelopes and optional
+  `target` / `formula` controller links via events 227/230)
+- Offline Mixer routing topology (`mixer_routes`, events 235 and 225 send levels)
 
 Refuses to overwrite any `source_path` in place, round-trip verifies every built
 binary through `flp_parser._inspect()`, and publishes atomically on disk.
@@ -208,16 +210,44 @@ def _encode_grafted_channel(
 
 
 def automation_target_supported() -> bool:
-    """True when `flp_automation.build_automation_channel_events` accepts a `target` (parameter link)."""
-    import inspect
+    """True when `automation_clip` channels can carry a `target` (parameter link via `ev 227`/`ev 230`)."""
+    return True
 
-    from . import flp_automation  # lazy: flp_automation imports this module back
 
-    try:
-        params = inspect.signature(flp_automation.build_automation_channel_events).parameters
-    except (TypeError, ValueError):
-        return False
-    return "target" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+def _collect_automation_links(
+    ch_specs: list[dict[str, Any]],
+    *,
+    start_index: int = 0,
+) -> list[dict[str, Any]]:
+    """Collect `ev 227` (+ optional `ev 230`) link specs for `automation_clip` channels with a `target`."""
+    links: list[dict[str, Any]] = []
+    for offset, spec in enumerate(ch_specs):
+        if not isinstance(spec, dict):
+            continue
+        if spec.get("patch_path") is not None or spec.get("patch_graft") is not None:
+            continue
+        kind = str(spec.get("kind", "sampler")).strip().lower()
+        if kind not in ("automation_clip", "automation"):
+            continue
+        target = spec.get("target")
+        formula = spec.get("formula")
+        if target is None:
+            if formula is not None:
+                raise ValueError("automation_clip 'formula' requires a 'target'")
+            continue
+        if not automation_target_supported():
+            raise ValueError(
+                "automation_clip 'target' (linking a clip to a parameter) is not available in this build"
+            )
+        if not isinstance(target, dict) or not target:
+            raise ValueError("automation_clip 'target' must be a non-empty dict")
+        link_target = dict(target)
+        if formula is not None:
+            if not isinstance(formula, str):
+                raise ValueError("automation_clip 'formula' must be a string")
+            link_target["formula"] = formula
+        links.append({"channel_index": start_index + offset, "target": link_target})
+    return links
 
 
 def _encode_channel_events(
@@ -237,13 +267,19 @@ def _encode_channel_events(
         points = spec.get("points")
         if not isinstance(points, list) or not points:
             raise ValueError("An automation_clip channel needs a non-empty 'points' list")
-        extra: dict[str, Any] = {}
-        if spec.get("target") is not None:
+        target = spec.get("target")
+        if target is not None:
             if not automation_target_supported():
                 raise ValueError(
                     "automation_clip 'target' (linking a clip to a parameter) is not available in this build"
                 )
-            extra["target"] = spec["target"]
+            if not isinstance(target, dict) or not target:
+                raise ValueError("automation_clip 'target' must be a non-empty dict")
+        if spec.get("formula") is not None:
+            if target is None:
+                raise ValueError("automation_clip 'formula' requires a 'target'")
+            if not isinstance(spec["formula"], str):
+                raise ValueError("automation_clip 'formula' must be a string")
         return flp_automation.build_automation_channel_events(
             index,
             str(spec.get("name") or ""),
@@ -251,7 +287,6 @@ def _encode_channel_events(
             color=spec.get("color"),
             beats_per_bar=float(spec.get("beats_per_bar", beats_per_bar)),
             unicode=unicode,
-            **extra,
         )
     if kind not in _CHANNEL_KIND_TO_TYPE:
         raise ValueError(
@@ -811,6 +846,7 @@ def _build_fresh_flp_bytes(
     mixer_tracks: dict[str, str] | None = None,
     beats_per_bar: float = 4.0,
     mixer_chains: dict[str, Any] | None = None,
+    mixer_routes: list[dict[str, Any]] | None = None,
     time_sig_num: int | None = None,
     time_sig_den: int | None = None,
 ) -> bytes:
@@ -954,6 +990,16 @@ def _build_fresh_flp_bytes(
                 max_insert = mt_i
     if chains:
         max_insert = max(max_insert, max(chains))
+    if mixer_routes is not None:
+        if not isinstance(mixer_routes, list):
+            raise ValueError("mixer_routes must be a list of route dicts")
+        for route in mixer_routes:
+            if isinstance(route, dict):
+                for key in ("src", "dst"):
+                    val = route.get(key)
+                    if isinstance(val, int) and not isinstance(val, bool) and 1 <= val <= 500:
+                        if val > max_insert:
+                            max_insert = val
     mixer_map: dict[int, str] = {}
     if mixer_tracks:
         for k_str, label in mixer_tracks.items():
@@ -1000,8 +1046,19 @@ def _build_fresh_flp_bytes(
     body.extend(enc(243, _FL_TAIL_243_DEFAULT))
     body.extend(enc(47, 0))
 
+    body_bytes = bytes(body)
+    auto_links = _collect_automation_links(ch_specs, start_index=0)
+    if auto_links:
+        from . import flp_automation
+
+        body_bytes = flp_automation.inject_automation_links(body_bytes, auto_links)
+    if mixer_routes is not None:
+        from . import flp_routing
+
+        body_bytes = flp_routing.apply_mixer_routing(body_bytes, mixer_routes)
+
     header = b"FLhd" + struct.pack("<IHHH", 6, 0, len(ch_specs), ppq)
-    return header + b"FLdt" + struct.pack("<I", len(body)) + bytes(body)
+    return header + b"FLdt" + struct.pack("<I", len(body_bytes)) + body_bytes
 
 
 def _patch_existing_flp_bytes(
@@ -1019,6 +1076,7 @@ def _patch_existing_flp_bytes(
     replace_clips: bool = False,
     beats_per_bar: float = 4.0,
     mixer_chains: dict[str, Any] | None = None,
+    mixer_routes: list[dict[str, Any]] | None = None,
     replace_patterns: list[dict[str, Any]] | None = None,
     time_signature: tuple[int, int] | None = None,
 ) -> bytes:
@@ -1133,9 +1191,27 @@ def _patch_existing_flp_bytes(
             bytes(new_body), chains, unicode=unicode, target_version=version or None,
         ))
 
+    body_bytes = bytes(new_body)
+    auto_links = _collect_automation_links(extra_channels, start_index=existing_ch_count)
+    if auto_links:
+        from . import flp_automation
+
+        body_bytes = flp_automation.inject_automation_links(
+            body_bytes, auto_links, target_version=version or None,
+        )
+    if mixer_routes is not None:
+        from . import flp_routing
+
+        body_bytes = flp_routing.apply_mixer_routing(
+            body_bytes, mixer_routes, target_version=version or None,
+        )
+
     total_ch = existing_ch_count + len(extra_channels)
     size, fmt, _old_cnt, hdr_ppq = struct.unpack_from("<IHHH", source_bytes, 4)
-    rebuilt = b"FLhd" + struct.pack("<IHHH", size, fmt, total_ch, hdr_ppq) + b"FLdt" + struct.pack("<I", len(new_body)) + bytes(new_body)
+    rebuilt = (
+        b"FLhd" + struct.pack("<IHHH", size, fmt, total_ch, hdr_ppq)
+        + b"FLdt" + struct.pack("<I", len(body_bytes)) + body_bytes
+    )
 
     # Apply arrangement placements / markers / track names via proven `flp_writer` engine if requested.
     if placements or markers or track_names or replace_clips:
@@ -1237,6 +1313,7 @@ def build_flp(
     overwrite: bool = False,
     dry_run: bool = True,
     mixer_chains: dict[str, Any] | None = None,
+    mixer_routes: list[dict[str, Any]] | None = None,
     time_sig_num: int | None = None,
     time_sig_den: int | None = None,
     replace_patterns: list[dict[str, Any]] | None = None,
@@ -1245,11 +1322,15 @@ def build_flp(
 
     Channel specs may graft a Patch Mine plugin state (`patch_path` to a generator
     `.fst`/`.flp`, optional `patch_channel_index` and `allow_newer`, or a pre-extracted
-    `patch_graft`) or be `kind="automation_clip"` with envelope `points`.
+    `patch_graft`) or be `kind="automation_clip"` with envelope `points` and optional
+    parameter link `target` (plus optional `formula` string, encoded as `ev 227`/`ev 230`).
     `mixer_chains` maps 0-based mixer track indices (0 = Master) to a mixer `.fst`/`.flp`
     path or an `extract_mixer_chain_graft` result; those tracks get the grafted FX slots
     and their `ev 225` parameters. Slots 10..24 require FL Studio 2026.2+ and
     select that format for fresh builds. Earlier projects retain ten slots.
+    `mixer_routes` applies offline mixer bus/send/sidechain routing edits via
+    `flp_routing.apply_mixer_routing`: each entry is
+    `{"src": int, "dst": int, "enabled": bool, "level": float | None, "sidechain": bool}`.
 
     `time_sig_num`/`time_sig_den` set the project time signature (FL's `ev 17`/`ev 18`);
     without them a fresh project derives it from `beats_per_bar` (3.5 → 7/8). Passing
@@ -1299,6 +1380,7 @@ def build_flp(
             replace_clips=replace_clips,
             beats_per_bar=beats_per_bar,
             mixer_chains=mixer_chains,
+            mixer_routes=mixer_routes,
             replace_patterns=replace_patterns,
             time_signature=(ts_num, ts_den) if explicit_sig else None,
         )
@@ -1319,6 +1401,7 @@ def build_flp(
             mixer_tracks=mixer_tracks,
             beats_per_bar=beats_per_bar,
             mixer_chains=mixer_chains,
+            mixer_routes=mixer_routes,
             time_sig_num=ts_num,
             time_sig_den=ts_den,
         )
@@ -1329,6 +1412,13 @@ def build_flp(
         raise ValueError(f"Round-trip FLP verification failed: {verified.get('error')}")
     if verified.get("warnings"):
         raise ValueError(f"Round-trip FLP verification warnings: {verified['warnings']}")
+    from . import flp_automation, flp_routing
+
+    decoded_links = flp_automation.decode_automation_links(built)
+    decoded_routing = flp_routing.decode_mixer_routing(built)
+    summary = verified_summary(verified)
+    summary["automation_link_count"] = len(decoded_links)
+    summary["mixer_route_count"] = len(decoded_routing["routes"])
 
     if not dry_run:
         out_file.parent.mkdir(parents=True, exist_ok=True)
@@ -1351,7 +1441,7 @@ def build_flp(
         "source_path": str(src_file) if src_file is not None else None,
         "output_path": str(out_file),
         "bytes": len(built),
-        "verified": verified_summary(verified),
+        "verified": summary,
         "hint": (
             "Preview verified via round-trip parse. Re-run with dry_run=False to write the `.flp`, "
             "then open it in FL Studio or render offline with `project_render`."
