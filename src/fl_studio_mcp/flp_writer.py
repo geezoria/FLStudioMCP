@@ -526,8 +526,9 @@ def arrange_flp(
 
 # Events that close a pattern's run of events, exactly as `flp_parser._inspect` reads them.
 _PATTERN_CONTEXT_END = (64, 99, 233, 236)
-# Events that belong to the `ev 148` marker before them (numerator, denominator, name).
-_MARKER_DETAIL_KEYS = (33, 34, 205)
+# Structural events that terminate an `ev 148` arrangement marker group (so intervening
+# marker-detail events like ev 33, 34, 45, 46, 101, 149, 168, 172/extended, 205 stay grouped).
+_MARKER_GROUP_BOUNDARY = frozenset({148, 99, 233, 238, 239, 242, 100, 103, 204, 236, 64, 65})
 _CLIP_UID_OFFSET = 32
 _BIG = 1 << 62
 
@@ -887,6 +888,8 @@ def _transpose_bytes(data: bytes, params: dict[str, Any], beats_per_bar: float) 
             out += _encode_event(224, bytes(buf))
             continue
         out += raw
+    if moved == 0:
+        raise ValueError("transpose_pattern: no notes matched the pattern/channel filter")
     rebuilt = _rebuild(data, bytes(out))
     after = _verify(rebuilt)
     if [n["midi"] for n in _find_pattern(after, pattern).get("notes", [])] != expected:
@@ -956,10 +959,11 @@ def _edit_arrangement(
     groups: list[tuple[int, int]] = []  # [start, end) event indices of each arrangement marker
     group_open = False
     for i, (key, payload, _raw) in enumerate(events):
-        if group_open and key in _MARKER_DETAIL_KEYS:
-            groups[-1] = (groups[-1][0], i + 1)
-            continue
-        group_open = False
+        if group_open:
+            if key not in _MARKER_GROUP_BOUNDARY:
+                groups[-1] = (groups[-1][0], i + 1)
+                continue
+            group_open = False
         if key == 99:
             cur_arr = int.from_bytes(payload, "little")
             found = found or cur_arr == arrangement_index
@@ -1026,6 +1030,11 @@ def _ticks_per_bar(ctx: dict[str, Any], beats_per_bar: float) -> float:
 def _arr_clips(info: dict[str, Any], index: int) -> list[dict[str, Any]]:
     arr = next((a for a in info["arrangements"] if a["index"] == index), None)
     return arr["clips"] if arr else []
+
+
+def _arr_markers(info: dict[str, Any], index: int) -> list[dict[str, Any]]:
+    arr = next((a for a in info["arrangements"] if a["index"] == index), None)
+    return arr["markers"] if arr else []
 
 
 def _filter_sets(params: dict[str, Any]) -> dict[str, Any]:
@@ -1098,7 +1107,7 @@ def _delete_clips_bytes(data: bytes, params: dict[str, Any], beats_per_bar: floa
 
 def _duplicate_bytes(data: bytes, params: dict[str, Any], beats_per_bar: float) -> tuple[bytes, dict[str, Any]]:
     tracks = set(params.get("track") or ())
-    stats = {"clips_copied": 0, "markers_copied": 0}
+    stats = {"clips_copied": 0, "markers_copied": 0, "markers_skipped_overlap": 0}
 
     def offsets(ctx: dict[str, Any]) -> tuple[int, int, list[int]]:
         tpb = _ticks_per_bar(ctx, beats_per_bar)
@@ -1130,6 +1139,10 @@ def _duplicate_bytes(data: bytes, params: dict[str, Any], beats_per_bar: float) 
 
     def marker_fn(groups: list[list[bytes]], ctx: dict[str, Any]) -> bytes:
         start, end, shifts = offsets(ctx)
+        occupied_ticks = {
+            int.from_bytes(group[0][1:5], "little") & 0x00FFFFFF
+            for group in groups
+        }
         blob = bytearray()
         for shift in shifts:
             for group in groups:
@@ -1140,6 +1153,10 @@ def _duplicate_bytes(data: bytes, params: dict[str, Any], beats_per_bar: float) 
                 new_pos = pos + shift
                 if new_pos >= _MAX_MARKER_TICKS:
                     raise ValueError("duplicate_section: a copied marker lands past FL's marker range")
+                if new_pos in occupied_ticks:
+                    stats["markers_skipped_overlap"] += 1
+                    continue
+                occupied_ticks.add(new_pos)
                 blob += _encode_event(148, (value & 0xFF000000) | new_pos)  # keep the action flags
                 for raw in group[1:]:
                     blob += raw
@@ -1152,10 +1169,18 @@ def _duplicate_bytes(data: bytes, params: dict[str, Any], beats_per_bar: float) 
         marker_fn=marker_fn if params.get("include_markers", True) else None,
     )
     if not stats["clips_copied"] and not stats["markers_copied"]:
+        if stats["markers_skipped_overlap"]:
+            raise ValueError("duplicate_section: no clips to copy and all destination markers overlap existing markers")
         raise ValueError("duplicate_section: the section holds no clips or markers to copy")
     left = _arr_clips(before, index)
     if _arr_clips(after, index)[:len(left)] != left:
         raise ValueError("Round-trip verification: an existing clip changed")
+    left_markers = _arr_markers(before, index)
+    after_markers = _arr_markers(after, index)
+    if after_markers[:len(left_markers)] != left_markers:
+        raise ValueError("Round-trip verification: an existing marker changed")
+    if len(after_markers) != len(left_markers) + stats["markers_copied"]:
+        raise ValueError("Round-trip verification: marker count does not match copied markers")
     return rebuilt, {"op": "duplicate_section", "arrangement_index": index, "start_bar": params["start_bar"],
                      "end_bar": params["end_bar"], "dest_bar": params["dest_bar"], "repeats": params["repeats"],
                      **stats}
@@ -1522,6 +1547,28 @@ def _scan_project(data: bytes) -> dict[str, Any]:
     ev225 = hashlib.sha256()
     has_ev225 = False
     events: Counter = Counter()
+    def _flush_slot(explicit_index: int | None = None) -> None:
+        nonlocal slot
+        if slot is None or not mixer:
+            slot = None
+            return
+        if slot["plugin"] or slot["state"]:
+            track = len(mixer) - 1
+            if explicit_index is not None:
+                slot_idx = flp_parser._mixer_slot_index(explicit_index, track, slot["header"])
+            elif len(slot["header"]) >= 8:
+                hdr_track, hdr_slot = struct.unpack_from("<II", slot["header"])
+                slot_idx = hdr_slot if hdr_track == track and hdr_slot < 64 else len(mixer[-1])
+            else:
+                slot_idx = len(mixer[-1])
+            mixer[-1].append({
+                "slot": slot_idx,
+                "plugin": slot["plugin"],
+                "state_sha256": hashlib.sha256(slot["state"]).hexdigest()[:16] if slot["state"] else None,
+                "header_sha256": hashlib.sha256(slot["header"]).hexdigest()[:16] if slot["header"] else None,
+            })
+        slot = None
+
     for key, payload, raw in flp_parser._iter_raw_events(memoryview(data)[22:]):
         events[(key, hashlib.blake2b(raw, digest_size=12).digest())] += 1
         if key == 199 and not version:
@@ -1536,16 +1583,17 @@ def _scan_project(data: bytes) -> dict[str, Any]:
         elif key == 224 and cur_pattern is not None:
             patterns[cur_pattern] += payload
         if key == 236:
+            _flush_slot()
             in_mixer = True
             mixer.append([])
-            slot = None
         elif key == 225:
+            _flush_slot()
             in_mixer = False
-            slot = None
             ev225.update(payload)
             has_ev225 = True
         elif in_mixer:
             if key == 201:
+                _flush_slot()
                 slot = {"plugin": flp_parser._string(payload, version >= (11, 5)), "header": b"", "state": b""}
             elif key == 212:
                 slot = slot or {"plugin": None, "header": b"", "state": b""}
@@ -1553,16 +1601,8 @@ def _scan_project(data: bytes) -> dict[str, Any]:
             elif key == 213 and slot is not None and not slot["state"]:
                 slot["state"] = bytes(payload)
             elif key == 98:
-                track = len(mixer) - 1
-                value = int.from_bytes(payload, "little")
-                if slot is not None and (slot["plugin"] or slot["state"]):
-                    mixer[-1].append({
-                        "slot": flp_parser._mixer_slot_index(value, track, slot["header"]),
-                        "plugin": slot["plugin"],
-                        "state_sha256": hashlib.sha256(slot["state"]).hexdigest()[:16] if slot["state"] else None,
-                        "header_sha256": hashlib.sha256(slot["header"]).hexdigest()[:16] if slot["header"] else None,
-                    })
-                slot = None
+                _flush_slot(int.from_bytes(payload, "little"))
+    _flush_slot()
     return {"version": version, "time_signature": time_sig, "patterns": {k: bytes(v) for k, v in patterns.items()},
             "mixer": mixer, "mixer_params_sha256": ev225.hexdigest() if has_ev225 else None, "events": events}
 
@@ -1688,21 +1728,7 @@ def _diff_automation(left: dict[Any, dict], right: dict[Any, dict]) -> dict[str,
 
 
 def _link_key(link: dict[str, Any]) -> tuple[Any, ...]:
-    return (
-        link.get("source_kind"),
-        link.get("channel_index"),
-        link.get("source_id"),
-        link.get("kind"),
-        link.get("param_id"),
-        link.get("track"),
-        link.get("slot"),
-        link.get("channel"),
-        link.get("param"),
-        link.get("dst"),
-        link.get("formula"),
-        link.get("flags"),
-        link.get("smoothing"),
-    )
+    return tuple((k, tuple(v) if isinstance(v, list) else v) for k, v in sorted(link.items()))
 
 
 def _diff_automation_links(data_a: bytes, data_b: bytes) -> dict[str, Any]:
@@ -1717,31 +1743,37 @@ def _diff_automation_links(data_a: bytes, data_b: bytes) -> dict[str, Any]:
             "added_count": 0, "removed_count": 0, "changed_count": 0,
             "error": str(exc),
         }
-    by_key_a: dict[tuple[Any, ...], dict[str, Any]] = {}
-    by_key_b: dict[tuple[Any, ...], dict[str, Any]] = {}
-    cnt_a: Counter[tuple[Any, ...]] = Counter()
-    cnt_b: Counter[tuple[Any, ...]] = Counter()
+    buckets_a: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
+    buckets_b: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
     for lk in links_a:
-        k = _link_key(lk)
-        by_key_a[k] = lk
-        cnt_a[k] += 1
+        buckets_a.setdefault(_link_key(lk), []).append(lk)
     for lk in links_b:
-        k = _link_key(lk)
-        by_key_b[k] = lk
-        cnt_b[k] += 1
-    removed = [dict(by_key_a[k]) for k in (cnt_a - cnt_b).elements()]
-    added = [dict(by_key_b[k]) for k in (cnt_b - cnt_a).elements()]
+        buckets_b.setdefault(_link_key(lk), []).append(lk)
+    removed: list[dict[str, Any]] = []
+    added: list[dict[str, Any]] = []
+    for k, items_a in buckets_a.items():
+        extra = len(items_a) - len(buckets_b.get(k, ()))
+        if extra > 0:
+            removed.extend(dict(item) for item in items_a[-extra:])
+    for k, items_b in buckets_b.items():
+        extra = len(items_b) - len(buckets_a.get(k, ()))
+        if extra > 0:
+            added.extend(dict(item) for item in items_b[-extra:])
     changed: list[dict[str, Any]] = []
     for old in list(removed):
         match = next(
-            (n for n in added if n["source_id"] == old["source_id"] and n["param_id"] == old["param_id"]),
+            (n for n in added if n.get("source_id") == old.get("source_id") and n.get("param_id") == old.get("param_id")),
             None,
         )
         if match is None:
             continue
         removed.remove(old)
         added.remove(match)
-        diffs = {f: {"before": old[f], "after": match[f]} for f in old if old[f] != match[f]}
+        diffs = {
+            f: {"before": old.get(f), "after": match.get(f)}
+            for f in (old.keys() | match.keys())
+            if old.get(f) != match.get(f)
+        }
         changed.append({
             "source_kind": match["source_kind"],
             "channel_index": match["channel_index"],
@@ -1856,12 +1888,17 @@ def diff_flp(path_a: str | Path, path_b: str | Path) -> dict[str, Any]:
                 changed.append({"index": k, "changes": diffs})
         return {"added": added, "removed": removed, "changed": changed}
 
+    def _pat_summary(pats: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [{k: v for k, v in p.items() if k != "notes"} for p in pats]
+
     ch_diff = _diff_indexed(
         a.get("channels", []), b.get("channels", []),
         ("name", "plugin", "sample_path", "plugin_path", "mixer_track"),
     )
     pat_diff = _diff_indexed(
-        a.get("patterns", []), b.get("patterns", []), ("name", "note_count", "notes", "markers"),
+        _pat_summary(a.get("patterns", [])),
+        _pat_summary(b.get("patterns", [])),
+        ("name", "note_count", "markers"),
     )
     mix_diff = _diff_indexed(a.get("mixer_tracks", []), b.get("mixer_tracks", []), ("name",))
 
@@ -1921,12 +1958,16 @@ def diff_flp(path_a: str | Path, path_b: str | Path) -> dict[str, Any]:
         "markers_after": sig_markers_b,
     }
 
+    subsystem_error = bool(
+        auto_diff.get("error") or auto_links_diff.get("error") or routing_diff.get("error")
+    )
     musically_identical = not (
         meta_changes or arr_diffs or note_diffs or fx_diffs or mixer_params_changed or time_sig["changed"]
         or any(ch_diff.values()) or any(pat_diff.values()) or any(mix_diff.values())
         or any(auto_diff[k] for k in ("added", "removed", "changed"))
         or any(auto_links_diff[k] for k in ("added", "removed", "changed"))
         or any(routing_diff[k] for k in ("added", "removed", "changed"))
+        or (not byte_identical and subsystem_error)
     )
     unclassified = not byte_identical and musically_identical
     changed_ids: list[int] = []

@@ -141,6 +141,27 @@ def _arrangement(index):
     return {"index": index, "name": None, "tracks": [], "clips": [], "markers": []}
 
 
+def _resolve_header_time_signature(ts_num, ts_den, ts_mode):
+    """Resolve FL header events 17 (num), 18 (den/steps), and 35 (time-sig mode)."""
+    if ts_num is None and ts_den is None:
+        return None
+    raw_num = ts_num if (ts_num is not None and ts_num > 0) else 4
+    raw_den = ts_den if (ts_den is not None and ts_den > 0) else 4
+    if ts_mode == 1:
+        # FL 20+ time-signature mode: ev 17 = numerator, ev 18 = denominator directly.
+        return {"numerator": int(raw_num), "denominator": int(raw_den)}
+    # Legacy FL bar/beat division mode (ev 35 == 0 or absent):
+    # ev 17 = beats per bar, ev 18 = sixteenth-note steps per beat (default 4 -> /4).
+    if raw_den in (1, 2, 4, 8, 16):
+        return {"numerator": int(raw_num), "denominator": int(16 // raw_den)}
+    total_sixteenths = int(raw_num) * int(raw_den)
+    den = 16
+    if total_sixteenths % 2 == 0:
+        total_sixteenths //= 2
+        den = 8
+    return {"numerator": total_sixteenths, "denominator": den}
+
+
 def _inspect(data):
     if len(data) < 22 or data[:4] != b"FLhd":
         raise ValueError("Expected an FLhd project header")
@@ -151,7 +172,8 @@ def _inspect(data):
         raise ValueError("Incomplete or inconsistent FLdt chunk length")
 
     result = {"ok": True, "ppq": ppq, "channel_count": channel_count,
-              "fl_version": None, "tempo": None, "title": None, "author": None, "genre": None,
+              "fl_version": None, "tempo": None, "time_signature": None,
+              "title": None, "author": None, "genre": None,
               "channels": [], "patterns": [], "mixer_tracks": [], "arrangements": [], "warnings": []}
     version = ()
     channel = pattern = track = marker = None
@@ -160,13 +182,23 @@ def _inspect(data):
     mixer_name = mixer_track = fx_plugin = None
     fx_header = b""
     coarse = fine = 0
+    in_project_header = True
+    ts_num = ts_den = ts_mode = None
     records = 0
     for key, raw in _events(memoryview(data)[22:]):
         value = int.from_bytes(raw, "little") if key < 192 else None
         unicode = version >= (11, 5)
+        if key in (64, 65, 99, 236):
+            in_project_header = False
         if key == 199:
             result["fl_version"] = _string(raw, False)
             version = tuple(int(v) for v in re.findall(r"\d+", result["fl_version"])[:3])
+        elif in_project_header and key == 17 and ts_num is None:
+            ts_num = value
+        elif in_project_header and key == 18 and ts_den is None:
+            ts_den = value
+        elif in_project_header and key == 35 and ts_mode is None:
+            ts_mode = value
         elif key in (194, 206, 207):
             result[{194: "title", 206: "genre", 207: "author"}[key]] = _string(raw, unicode)
         elif key == 156:
@@ -269,6 +301,7 @@ def _inspect(data):
                 fx_header = b""
         if records > _MAX_RECORDS:
             raise ValueError("Project exceeds inspection limit")
+    result["time_signature"] = _resolve_header_time_signature(ts_num, ts_den, ts_mode)
     result["patterns"] = list(patterns.values())
     if not result["arrangements"] and any(arrangement[k] for k in ("clips", "tracks", "markers")):
         result["arrangements"].append(arrangement)

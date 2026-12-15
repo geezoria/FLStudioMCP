@@ -141,6 +141,10 @@ def encode_pattern_note(
         raise ValueError("midi note must be between 0 and 127")
     if isinstance(group, bool) or not isinstance(group, int) or not 0 <= group <= 0xFFFF:
         raise ValueError(f"note group must be an integer 0..65535, got {group!r}")
+    if isinstance(velocity, bool) or not isinstance(velocity, (int, float)) or not math.isfinite(float(velocity)):
+        raise ValueError(f"velocity must be a finite number, got {velocity!r}")
+    if isinstance(pan, bool) or not isinstance(pan, (int, float)) or not math.isfinite(float(pan)):
+        raise ValueError(f"pan must be a finite number, got {pan!r}")
     flags = 0x4000
     if slide:
         flags |= 0x0008
@@ -365,11 +369,20 @@ _NOTE_BYTE_FIELDS = {"fine_pitch": (120, 0, 240), "release": (64, 0, 128), "mod_
 
 
 def _note_int(note: dict[str, Any], key: str, default: int, lo: int, hi: int, where: str) -> int:
-    value = note.get(key, default)
+    raw = note.get(key)
+    value = default if raw is None else raw
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) \
             or int(value) != value or not lo <= int(value) <= hi:
         raise ValueError(f"{where} note `{key}` must be an integer {lo}..{hi}, got {value!r}")
     return int(value)
+
+
+def _note_float(note: dict[str, Any], key: str, default: float, where: str) -> float:
+    raw = note.get(key)
+    value = default if raw is None else raw
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+        raise ValueError(f"{where} note `{key}` must be a finite number, got {value!r}")
+    return float(value)
 
 
 def encode_note_records(
@@ -394,21 +407,39 @@ def encode_note_records(
         midi = n.get("midi")
         if not isinstance(midi, (int, float)) or isinstance(midi, bool) or not math.isfinite(midi):
             raise ValueError(f"{where} note needs a numeric `midi` 0..127, got {midi!r}")
-        if "position_ticks" in n:
-            pos = int(n["position_ticks"])
+        if n.get("position_ticks") is not None:
+            pos = _note_int(n, "position_ticks", 0, 0, 0xFFFFFFFF, where)
         else:
             # 0-based start_bar inside a pattern (matching Piano Roll convention).
-            bar_val = float(n.get("start_bar", n.get("time_bars", 0.0)))
-            if not math.isfinite(bar_val) or bar_val < 0:
+            bar_raw = n.get("start_bar")
+            if bar_raw is None:
+                bar_raw = n.get("time_bars")
+            bar_val = 0.0 if bar_raw is None else bar_raw
+            if isinstance(bar_val, bool) or not isinstance(bar_val, (int, float)) \
+                    or not math.isfinite(float(bar_val)) or float(bar_val) < 0:
                 raise ValueError(f"Invalid note start_bar {bar_val!r}")
-            pos = int(round(bar_val * ticks_per_bar))
-        if "length_ticks" in n:
-            length = int(n["length_ticks"])
+            pos = int(round(float(bar_val) * ticks_per_bar))
+        if n.get("length_ticks") is not None:
+            length = _note_int(n, "length_ticks", 0, 0, 0xFFFFFFFF, where)
         else:
-            dur_bars = float(n.get("length_bars", n.get("duration_bars", 0.25)))
-            if not math.isfinite(dur_bars) or dur_bars < 0:
-                raise ValueError(f"Invalid note length_bars {dur_bars!r}")
-            length = int(round(dur_bars * ticks_per_bar))
+            dur_raw = n.get("length_bars")
+            if dur_raw is None:
+                dur_raw = n.get("duration_bars")
+            dur_val = 0.25 if dur_raw is None else dur_raw
+            if isinstance(dur_val, bool) or not isinstance(dur_val, (int, float)) \
+                    or not math.isfinite(float(dur_val)) or float(dur_val) < 0:
+                raise ValueError(f"Invalid note length_bars {dur_val!r}")
+            length = int(round(float(dur_val) * ticks_per_bar))
+        ch = _note_int(n, "channel", 0, 0, 65535, where)
+        vel = _note_float(n, "velocity", 0.78, where)
+        pan = _note_float(n, "pan", 0.0, where)
+        col_raw = n.get("color")
+        if col_raw is None:
+            col = 0
+        elif isinstance(col_raw, bool) or not isinstance(col_raw, (int, float)) or not math.isfinite(float(col_raw)):
+            raise ValueError(f"{where} note `color` must be an integer 0..15, got {col_raw!r}")
+        else:
+            col = int(col_raw)
         extra = {key: _note_int(n, key, *spec, where) for key, spec in _NOTE_BYTE_FIELDS.items()}
         extra["group"] = _note_int(n, "group", 0, 0, 0xFFFF, where)
         encoded_pairs.append((
@@ -416,14 +447,14 @@ def encode_note_records(
             encode_pattern_note(
                 position_ticks=pos,
                 length_ticks=length,
-                channel=int(n.get("channel", 0)),
+                channel=ch,
                 midi=int(midi),
-                velocity=float(n.get("velocity", 0.78)),
-                pan=float(n.get("pan", 0.0)),
-                color=int(n.get("color", 0)),
-                slide=bool(n.get("slide", False)),
-                porta=bool(n.get("porta", False)),
-                muted=bool(n.get("muted", False)),
+                velocity=vel,
+                pan=pan,
+                color=col,
+                slide=bool(n.get("slide") or False),
+                porta=bool(n.get("porta") or False),
+                muted=bool(n.get("muted") or False),
                 **extra,
             ),
         ))
@@ -523,20 +554,21 @@ def resolve_time_signature(
 
 
 def _set_time_signature_events(body: bytes, num: int, den: int) -> bytes:
-    """Replace (or add after `ev 199`) the project-level `ev 17`/`ev 18` time signature."""
+    """Replace (or add after `ev 199`) the project-level `ev 17`/`ev 18`/`ev 35` time signature."""
     enc = flp_writer._encode_event
+    targets = {17: num, 18: den, 35: 1}
     out = bytearray()
-    wrote = {17: False, 18: False}
+    wrote = {17: False, 18: False, 35: False}
     in_project_header = True
     for key, _payload, raw in flp_parser._iter_raw_events(memoryview(body)):
         if key in (64, 65, 99, 236):
             in_project_header = False
         if in_project_header and key in wrote and not wrote[key]:
-            out.extend(enc(key, num if key == 17 else den))
+            out.extend(enc(key, targets[key]))
             wrote[key] = True
             continue
         out.extend(bytes(raw))
-    missing = b"".join(enc(k, num if k == 17 else den) for k in (17, 18) if not wrote[k])
+    missing = b"".join(enc(k, targets[k]) for k in (17, 18, 35) if not wrote[k])
     if not missing:
         return bytes(out)
     patched = bytearray()

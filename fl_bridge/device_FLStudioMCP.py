@@ -2229,16 +2229,75 @@ def h_playlist_list_markers(_):
                     "arrangement_jump_marker moves the playhead to them."}
 
 
-def _ticks_per_bar(ppq=None):
+def _parse_meter_override(beats_per_bar=None, time_signature=None):
+    """Validate optional ``beats_per_bar`` and/or ``time_signature`` overrides.
+
+    Returns ``(quarters_per_bar | None, (num, den) | None)``.
+    """
+    sig = None
+    if time_signature is not None:
+        if isinstance(time_signature, str):
+            parts = time_signature.strip().split("/")
+            if len(parts) != 2:
+                raise ValueError("time_signature must look like '7/8' or [num, den]")
+            try:
+                num, den = int(parts[0].strip()), int(parts[1].strip())
+            except ValueError:
+                raise ValueError("time_signature numerator and denominator must be integers")
+        elif isinstance(time_signature, (list, tuple)) and len(time_signature) == 2:
+            raw_n, raw_d = time_signature[0], time_signature[1]
+            if (isinstance(raw_n, bool) or isinstance(raw_d, bool)
+                    or not isinstance(raw_n, int) or not isinstance(raw_d, int)):
+                raise ValueError("time_signature must contain integer [numerator, denominator]")
+            num, den = raw_n, raw_d
+        elif isinstance(time_signature, dict):
+            raw_n, raw_d = time_signature.get("numerator"), time_signature.get("denominator")
+            if (isinstance(raw_n, bool) or isinstance(raw_d, bool)
+                    or not isinstance(raw_n, int) or not isinstance(raw_d, int)):
+                raise ValueError("time_signature dict requires integer 'numerator' and 'denominator'")
+            num, den = raw_n, raw_d
+        else:
+            raise ValueError("time_signature must be 'num/den', [num, den], or {'numerator', 'denominator'}")
+        if not (1 <= num <= 32) or den not in (1, 2, 4, 8, 16, 32):
+            raise ValueError("time_signature requires numerator 1..32 and denominator in (1, 2, 4, 8, 16, 32)")
+        sig = (num, den)
+
+    bpb = None
+    if beats_per_bar is not None:
+        if (isinstance(beats_per_bar, bool) or not isinstance(beats_per_bar, (int, float))
+                or not math.isfinite(float(beats_per_bar)) or not (0.25 <= float(beats_per_bar) <= 32.0)):
+            raise ValueError("beats_per_bar must be a finite number between 0.25 and 32")
+        bpb = float(beats_per_bar)
+
+    if sig is not None:
+        sig_bpb = float(sig[0]) * (4.0 / float(sig[1]))
+        if bpb is not None and abs(sig_bpb - bpb) > 1e-6:
+            raise ValueError("beats_per_bar (%g) disagrees with time_signature (%d/%d)" % (bpb, sig[0], sig[1]))
+        return sig_bpb, sig
+    return bpb, None
+
+
+def _ticks_per_bar(ppq=None, beats_per_bar=None, time_signature=None):
     """Return ``(ticks_per_bar, (num, den) | None)`` for the active project meter.
 
-    Reads ``general.getNumerator()`` / ``general.getDenominator()`` when exposed
-    (quarters per bar = ``num * 4 / den``: 3/4 -> 3, 6/8 -> 3, 7/8 -> 3.5),
-    falls back to ``general.getRecPPB()`` on FL builds without those getters,
-    and finally falls back to 4/4 (``ppq * 4``).
+    Precedence:
+    1. Explicit ``time_signature`` / ``beats_per_bar`` override from the caller.
+    2. Live ``general.getNumerator()`` / ``general.getDenominator()`` when exposed
+       (quarters per bar = ``num * 4 / den``: 3/4 -> 3, 6/8 -> 3, 7/8 -> 3.5).
+    3. ``general.getRecPPB()`` fallback on FL builds without numerator/denominator
+       getters. Note: ``getRecPPB`` reports FL's pulses per bar (or 0 when unavailable);
+       older FL builds that lack time-signature getters may only reflect quarter-note bar
+       divisions, in which case callers should pass ``beats_per_bar`` or ``time_signature``.
+    4. Final fallback to 4/4 (``ppq * 4``).
     """
+    override_bpb, override_sig = _parse_meter_override(
+        beats_per_bar=beats_per_bar,
+        time_signature=time_signature,
+    )
     if ppq is None:
         ppq = _safe(general.getRecPPQ) or 0
+    if override_bpb is not None:
+        return float(ppq) * override_bpb, override_sig
     num = _safe(general.getNumerator) if hasattr(general, "getNumerator") else None
     den = _safe(general.getDenominator) if hasattr(general, "getDenominator") else None
     if (not isinstance(num, bool) and not isinstance(den, bool)
@@ -2253,14 +2312,29 @@ def _ticks_per_bar(ppq=None):
 
 
 def h_playlist_add_marker(p):
-    """Add an auto-time marker at ``position_bars`` using the active project time signature."""
-    pos_bars = float(p.get("position_bars", 0))
+    """Add an auto-time marker at ``position_bars`` using the active project time signature.
+
+    Accepts optional ``beats_per_bar`` (quarter-note beats per bar, 0.25..32) and/or
+    ``time_signature`` (``"7/8"``, ``[7, 8]``, or ``{"numerator": 7, "denominator": 8}``)
+    to override FL's live meter detection when ``getNumerator``/``getDenominator`` are absent.
+    """
+    pos_bars_raw = p.get("position_bars", 0)
+    if isinstance(pos_bars_raw, bool) or not isinstance(pos_bars_raw, (int, float)):
+        raise ValueError("position_bars must be a finite number >= 0")
+    pos_bars = float(pos_bars_raw)
     if not math.isfinite(pos_bars) or pos_bars < 0:
         raise ValueError("position_bars must be a finite number >= 0")
+    override_bpb, override_sig = _parse_meter_override(
+        beats_per_bar=p.get("beats_per_bar"),
+        time_signature=p.get("time_signature"),
+    )
     name = p.get("name", "")
     try:
         ppq = general.getRecPPQ()
-        ticks_per_bar, time_sig = _ticks_per_bar(ppq)
+        if override_bpb is not None:
+            ticks_per_bar, time_sig = float(ppq) * override_bpb, override_sig
+        else:
+            ticks_per_bar, time_sig = _ticks_per_bar(ppq)
         ticks = int(round(pos_bars * ticks_per_bar))
         if hasattr(arrangement, "addAutoTimeMarker"):
             arrangement.addAutoTimeMarker(ticks, name)
@@ -2304,9 +2378,17 @@ def h_arr_selection_status(_):
     start, end = arrangement.selectionStart(), arrangement.selectionEnd()
     active = (bool(arrangement.selectionIsActive()) if hasattr(arrangement, "selectionIsActive")
               else end > start >= 0)
-    return {"active": active, "start_tick": start, "end_tick": end,
-            "ticks_per_bar": general.getRecPPB(),
-            "can_set": hasattr(arrangement, "selectionSet") and hasattr(arrangement, "selectionClear")}
+    ticks_per_bar, time_sig = _ticks_per_bar()
+    out = {
+        "active": active,
+        "start_tick": start,
+        "end_tick": end,
+        "ticks_per_bar": int(round(ticks_per_bar)),
+        "can_set": hasattr(arrangement, "selectionSet") and hasattr(arrangement, "selectionClear"),
+    }
+    if time_sig is not None:
+        out["time_signature"] = "%d/%d" % time_sig
+    return out
 
 
 def h_arr_set_selection(p):
@@ -2315,7 +2397,10 @@ def h_arr_set_selection(p):
     if "start_tick" in p and "end_tick" in p:
         start, end = int(p["start_tick"]), int(p["end_tick"])
     else:
-        ticks = general.getRecPPB()
+        ticks, _sig = _ticks_per_bar(
+            beats_per_bar=p.get("beats_per_bar"),
+            time_signature=p.get("time_signature"),
+        )
         start = round((float(p["start_bar"]) - 1) * ticks)
         end = round((float(p["end_bar"]) - 1) * ticks)
     if start < 0 or end <= start:

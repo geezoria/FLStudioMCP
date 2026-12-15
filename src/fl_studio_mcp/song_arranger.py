@@ -802,22 +802,43 @@ def _expand_roles(roles: list[str]) -> set[str]:
     return expanded
 
 
-def _metrical_priority(pos_ticks: int, ticks_per_bar: float, role: str) -> float:
+def _metrical_priority(
+    pos_ticks: int,
+    ticks_per_bar: float,
+    role: str,
+    beats_per_bar: float = 4.0,
+) -> float:
     """Rank a note's musical anchor importance inside a bar (higher = keep first)."""
     if ticks_per_bar <= 0:
         return 0.5
+    bpb = float(beats_per_bar) if (beats_per_bar and math.isfinite(beats_per_bar) and beats_per_bar > 0) else 4.0
     in_bar = (pos_ticks % ticks_per_bar) / ticks_per_bar
-    # Snap near-1.0 wraparound back to downbeat 0.0.
-    if in_bar > 0.985 or in_bar < 0.015:
+    beat_pos = in_bar * bpb
+    downbeat_tol = min(0.06, 0.02 * bpb)
+    beat_tol = min(0.10, 0.03 * bpb)
+    # Snap near-bar-end wraparound back to downbeat 0.0.
+    if beat_pos < downbeat_tol or (bpb - beat_pos) < downbeat_tol:
         return 1.0
-    # Backbeats (2 & 4 in 4/4) are top anchors for snare/clap.
-    if role == "snare" and (abs(in_bar - 0.25) < 0.03 or abs(in_bar - 0.75) < 0.03):
-        return 0.98
-    if abs(in_bar - 0.5) < 0.025:
-        return 0.85
-    if abs(in_bar - 0.25) < 0.025 or abs(in_bar - 0.75) < 0.025:
+    nearest_beat = round(beat_pos)
+    on_beat = 1 <= nearest_beat < bpb - 1e-6 and abs(beat_pos - nearest_beat) < beat_tol
+    # Backbeats (beats 2 & 4 in 4/4, beat 2 in 3/4, beats 2 & 4 in 5/4) are top anchors for snare/clap.
+    if role == "snare":
+        if on_beat and nearest_beat % 2 == 1:
+            return 0.98
+        if abs(bpb - round(bpb)) > 1e-6 and bpb >= 1.5:
+            mid_eighth = round(bpb) * 0.5
+            if abs(beat_pos - mid_eighth) < beat_tol:
+                return 0.98
+    if on_beat:
+        # Secondary strong beat: exact half-bar when on a whole beat (beat 3 in 4/4, beat 4 in 6/4),
+        # or nearest whole beat to half-bar in larger odd meters (e.g. beat 3 in 5/4 or 7/8).
+        if abs(bpb / 2.0 - nearest_beat) < 1e-6:
+            return 0.85
+        if bpb >= 3.5 and nearest_beat == int(round(bpb / 2.0)):
+            return 0.85
         return 0.70
-    if abs((in_bar * 8.0) - round(in_bar * 8.0)) < 0.12:
+    # Eighth-note pulse (2 subdivisions per quarter note).
+    if abs((beat_pos * 2.0) - round(beat_pos * 2.0)) < 0.12:
         return 0.50
     return 0.30
 
@@ -829,6 +850,7 @@ def _thin_notes(
     energy_target: float,
     role: str,
     ticks_per_bar: float,
+    beats_per_bar: float = 4.0,
 ) -> list[dict[str, Any]]:
     """Create a musically thinned copy of `notes` preserving metrical anchors."""
     if not notes:
@@ -840,7 +862,7 @@ def _thin_notes(
         target_count = max(1, int(round(len(notes) * max(0.05, density))))
         scored = [
             (
-                _metrical_priority(int(n["position_ticks"]), ticks_per_bar, role)
+                _metrical_priority(int(n["position_ticks"]), ticks_per_bar, role, beats_per_bar=beats_per_bar)
                 + 0.15 * float(n.get("velocity", 0.78)),
                 -int(n["position_ticks"]),
                 idx,
@@ -874,23 +896,24 @@ def _extract_channel_sources(
     """Collect each channel's richest source loop notes, role, and loop length from the FLP."""
     ticks_per_bar = ppq * beats_per_bar
     ch_meta: dict[int, dict[str, Any]] = {int(c["index"]): c for c in inspected.get("channels") or []}
-    candidates: dict[int, list[tuple[int, int, str | None, list[dict[str, Any]]]]] = defaultdict(list)
+    candidates: dict[int, list[tuple[int, int, str | None, list[dict[str, Any]], int]]] = defaultdict(list)
 
     for pat in inspected.get("patterns") or []:
         pat_notes = pat.get("notes") or []
         if not pat_notes:
             continue
+        pat_idx = int(pat["index"])
         by_ch: dict[int, list[dict[str, Any]]] = defaultdict(list)
         for n in pat_notes:
             by_ch[int(n["channel"])].append(dict(n))
         for ch_idx, notes in by_ch.items():
             max_end = max(int(n["position_ticks"]) + max(1, int(n["length_ticks"])) for n in notes)
             loop_bars = max(1, int(math.ceil(max_end / ticks_per_bar)))
-            candidates[ch_idx].append((len(notes), loop_bars, pat.get("name"), notes))
+            candidates[ch_idx].append((len(notes), loop_bars, pat.get("name"), notes, pat_idx))
 
     sources: dict[int, dict[str, Any]] = {}
     for ch_idx in sorted(candidates):
-        best_count, loop_bars, pat_name, notes = max(candidates[ch_idx], key=lambda item: item[0])
+        best_count, loop_bars, pat_name, notes, pat_idx = max(candidates[ch_idx], key=lambda item: item[0])
         meta = ch_meta.get(ch_idx, {})
         role_info = inferred_roles.get(str(ch_idx)) or {}
         role = str(role_info.get("role") or "other")
@@ -904,6 +927,7 @@ def _extract_channel_sources(
             "name": name,
             "role": role,
             "mixer_track": meta.get("mixer_track"),
+            "source_pattern": pat_idx,
             "loop_bars": loop_bars,
             "notes": sorted(notes, key=lambda item: (int(item["position_ticks"]), int(item["midi"]))),
         }
@@ -1032,15 +1056,21 @@ def _synthesize_transition_wavs(
     assets_root: Path,
     *,
     need_riser: bool,
-    riser_bars: float,
+    riser_bars: float = 4.0,
+    riser_bars_list: list[float] | None = None,
     need_impact: bool,
     bpm: float,
     beats_per_bar: float,
-) -> tuple[dict[str, str], list[str]]:
-    """Synthesize tempo-synced riser and impact WAVs via `audio_synth`, degrading gracefully."""
+) -> tuple[dict[str, Any], list[str]]:
+    """Synthesize tempo-synced per-duration riser and impact WAVs via `audio_synth`, degrading gracefully."""
     warnings: list[str] = []
-    paths_out: dict[str, str] = {}
-    if not need_riser and not need_impact:
+    paths_out: dict[str, Any] = {}
+    durations = (
+        sorted({round(float(d), 4) for d in riser_bars_list if float(d) > 0})
+        if riser_bars_list is not None
+        else ([round(float(riser_bars), 4)] if need_riser else [])
+    )
+    if not durations and not need_impact:
         return paths_out, warnings
 
     try:
@@ -1059,22 +1089,26 @@ def _synthesize_transition_wavs(
     eff_bpm = max(40.0, min(300.0, float(bpm)))
     try:
         assets_root.mkdir(parents=True, exist_ok=True)
-        if need_riser:
-            # `synthesize_riser` computes seconds as `duration_bars * 4 * 60 / bpm`;
-            # scale by `beats_per_bar / 4` so odd meters stay tempo-synced!
-            riser_44_bars = max(0.25, min(16.0, float(riser_bars) * float(beats_per_bar) / 4.0))
+        if need_riser and durations:
+            risers_map: dict[float, str] = {}
             max_44_bars = 55.0 * eff_bpm / 240.0
-            riser_44_bars = min(riser_44_bars, max_44_bars)
-            riser_path = assets_root / f"riser_{int(round(eff_bpm))}bpm_{riser_bars:g}bars.wav"
-            synth_fn(
-                "riser",
-                riser_path,
-                duration_bars=riser_44_bars,
-                bpm=eff_bpm,
-                style="noise_sweep",
-                overwrite=True,
-            )
-            paths_out["riser"] = str(riser_path.resolve())
+            for r_bars in durations:
+                # `synthesize_riser` computes seconds as `duration_bars * 4 * 60 / bpm`;
+                # scale by `beats_per_bar / 4` so odd meters stay tempo-synced!
+                riser_44_bars = max(0.25, min(16.0, float(r_bars) * float(beats_per_bar) / 4.0))
+                riser_44_bars = min(riser_44_bars, max_44_bars)
+                riser_path = assets_root / f"riser_{int(round(eff_bpm))}bpm_{r_bars:g}bars.wav"
+                synth_fn(
+                    "riser",
+                    riser_path,
+                    duration_bars=riser_44_bars,
+                    bpm=eff_bpm,
+                    style="noise_sweep",
+                    overwrite=True,
+                )
+                risers_map[r_bars] = str(riser_path.resolve())
+            paths_out["risers"] = risers_map
+            paths_out["riser"] = risers_map[durations[-1]]
         if need_impact:
             impact_sec = max(1.0, min(4.0, float(beats_per_bar) * 60.0 / eff_bpm))
             impact_path = assets_root / "impact.wav"
@@ -1099,43 +1133,61 @@ def arrange_song_from_blueprint(
     include_transitions: bool = True,
     include_automation: bool = True,
     assets_dir: str | Path | None = None,
-    beats_per_bar: float = 4.0,
+    beats_per_bar: float | None = None,
     commit: bool = False,
     reopen: bool = False,
 ) -> dict[str, Any]:
     """Arrange a saved FL Studio `.flp` sketch into a full song following a template or audio blueprint.
 
-    Queues cloned/thinned section pattern variations (preserving originals), optional
-    1-bar drum transition fills, optional tempo-synced riser/impact Audio Clips,
-    optional filter-sweep / energy automation clips, section markers, and Playlist
-    placements inside an `flp_transaction`. Previews by default (`commit=False`);
-    pass `commit=True` to write & version-archive the arranged `.flp`.
+    Queues cloned/thinned section pattern variations (preserving originals, existing Audio Clips,
+    user automation clips, non-source pattern clips, and existing Playlist track names), optional
+    1-bar drum transition fills, optional tempo-synced per-duration riser/impact Audio Clips,
+    optional filter-sweep / energy automation clips, section markers, and Playlist placements
+    inside an `flp_transaction`. Previews by default (`commit=False`); pass `commit=True` to
+    write & version-archive the arranged `.flp`.
     """
-    if (isinstance(beats_per_bar, bool) or not isinstance(beats_per_bar, (int, float))
-            or not math.isfinite(beats_per_bar) or not 0.25 <= float(beats_per_bar) <= 32.0):
-        raise ValueError("beats_per_bar must be between 0.25 and 32")
+    if beats_per_bar is not None:
+        if (isinstance(beats_per_bar, bool) or not isinstance(beats_per_bar, (int, float))
+                or not math.isfinite(beats_per_bar) or not 0.25 <= float(beats_per_bar) <= 32.0):
+            raise ValueError("beats_per_bar must be between 0.25 and 32")
 
     proj_path = Path(project_path).expanduser().resolve()
     inspected = flp_parser.inspect_flp(proj_path)
     if not inspected.get("ok"):
         raise ValueError(f"Could not inspect FLP project {proj_path}: {inspected.get('error')}")
 
+    if beats_per_bar is None:
+        ts = inspected.get("time_signature")
+        if (
+            isinstance(ts, dict)
+            and isinstance(ts.get("numerator"), int)
+            and isinstance(ts.get("denominator"), int)
+            and ts["numerator"] > 0
+            and ts["denominator"] > 0
+        ):
+            derived_bpb = float(ts["numerator"]) * 4.0 / float(ts["denominator"])
+            eff_bpb = derived_bpb if (math.isfinite(derived_bpb) and 0.25 <= derived_bpb <= 32.0) else 4.0
+        else:
+            eff_bpb = 4.0
+    else:
+        eff_bpb = float(beats_per_bar)
+
     ppq = int(inspected.get("ppq") or 96)
     project_bpm = float(inspected.get("tempo") or 128.0)
-    ticks_per_bar = ppq * float(beats_per_bar)
+    ticks_per_bar = ppq * eff_bpb
 
     mem = project_memory.load_memory(proj_path)
     inferred_roles = project_memory.infer_channel_roles(inspected.get("channels") or [], existing=mem)
-    sources = _extract_channel_sources(inspected, inferred_roles, ppq=ppq, beats_per_bar=float(beats_per_bar))
+    sources = _extract_channel_sources(inspected, inferred_roles, ppq=ppq, beats_per_bar=eff_bpb)
 
     warnings: list[str] = []
     if blueprint is not None:
-        bp = _normalize_blueprint(blueprint, bpm=project_bpm, beats_per_bar=float(beats_per_bar))
+        bp = _normalize_blueprint(blueprint, bpm=project_bpm, beats_per_bar=eff_bpb)
     elif reference_path is not None:
-        bp = extract_audio_structure(reference_path, beats_per_bar=float(beats_per_bar))
+        bp = extract_audio_structure(reference_path, beats_per_bar=eff_bpb)
         warnings.extend(bp.get("warnings") or [])
     else:
-        bp = _template_to_blueprint(template, bpm=project_bpm, beats_per_bar=float(beats_per_bar))
+        bp = _template_to_blueprint(template, bpm=project_bpm, beats_per_bar=eff_bpb)
 
     bp_sections: list[dict[str, Any]] = bp["sections"]
     if not sources:
@@ -1147,14 +1199,35 @@ def arrange_song_from_blueprint(
     existing_pat_ids = {int(p["index"]) for p in inspected.get("patterns") or []}
     next_pat_idx = max(existing_pat_ids, default=0) + 1
 
-    # Assign dedicated Playlist lanes 1..K to each populated source channel.
+    # Preserve existing Audio Clips, Automation Clips, non-source clips, and user track names
+    # by offsetting newly arranged lanes past all existing clip tracks and named playlist tracks.
+    ver_nums = tuple(int(v) for v in re.findall(r"\d+", inspected.get("fl_version") or "")[:3])
+    max_playlist_tracks = 500 if (not ver_nums or ver_nums >= (12, 9, 1)) else 199
+    arr0 = (inspected.get("arrangements") or [{}])[0]
+    existing_clips = list(arr0.get("clips") or [])
+    max_existing_clip_track = max(
+        (int(c["track"]) for c in existing_clips if isinstance(c.get("track"), int)),
+        default=0,
+    )
+    max_named_track = max(
+        (int(t["index"]) for t in (arr0.get("tracks") or []) if t.get("name")),
+        default=0,
+    )
+    lane_offset = max(max_existing_clip_track, max_named_track)
+
     ordered_channels = sorted(sources)
     ch_to_lane: dict[int, int] = {}
     track_names: dict[str, str] = {}
-    for lane_i, ch_idx in enumerate(ordered_channels, start=1):
-        ch_to_lane[ch_idx] = lane_i
-        track_names[str(lane_i)] = sources[ch_idx]["name"]
-    next_lane = len(ordered_channels) + 1
+    next_lane = lane_offset + 1
+    for ch_idx in ordered_channels:
+        if next_lane > max_playlist_tracks:
+            warnings.append(
+                f"Playlist track ceiling ({max_playlist_tracks}) reached; skipping lane for {sources[ch_idx]['name']!r}."
+            )
+            break
+        ch_to_lane[ch_idx] = next_lane
+        track_names[str(next_lane)] = sources[ch_idx]["name"]
+        next_lane += 1
 
     # Decide which sections get a 1-bar drum fill immediately before them.
     fill_bar_starts: list[float] = []
@@ -1162,7 +1235,7 @@ def arrange_song_from_blueprint(
     fill_drum_channels: set[int] = set()
     if include_fills:
         if sources:
-            fill_notes, drum_chs = _build_drum_fill_notes(sources, ppq=ppq, beats_per_bar=float(beats_per_bar))
+            fill_notes, drum_chs = _build_drum_fill_notes(sources, ppq=ppq, beats_per_bar=eff_bpb)
             fill_drum_channels = set(drum_chs)
             if not fill_notes:
                 warnings.append("No drum channels detected in project; skipped 1-bar drum transition fills.")
@@ -1185,6 +1258,7 @@ def arrange_song_from_blueprint(
     placements: list[dict[str, Any]] = []
     section_active_counts: list[int] = []
     pattern_cache: dict[tuple[int, str], int] = {}
+    hit_pattern_ceiling = False
 
     for sec in bp_sections:
         expanded = _expand_roles(sec.get("active_roles") or sec.get("active_roles_hint") or [])
@@ -1195,26 +1269,43 @@ def arrange_song_from_blueprint(
 
         active_chs = [
             ch_idx for ch_idx in ordered_channels
-            if sources[ch_idx]["role"] in expanded
-            or (sources[ch_idx]["role"] == "other" and (sec_density >= 0.55 or sec_energy >= 0.55))
+            if ch_idx in ch_to_lane and (
+                sources[ch_idx]["role"] in expanded
+                or (sources[ch_idx]["role"] == "other" and (sec_density >= 0.55 or sec_energy >= 0.55))
+            )
         ]
         # Graceful fallback: never leave a section empty if the project has notes.
-        if not active_chs and ordered_channels:
+        if not active_chs and ch_to_lane:
             melodic_or_bass = [
                 ch_idx for ch_idx in ordered_channels
-                if sources[ch_idx]["role"] in (_MELODIC_ROLES | {"bass", "808"})
+                if ch_idx in ch_to_lane and sources[ch_idx]["role"] in (_MELODIC_ROLES | {"bass", "808"})
             ]
-            active_chs = melodic_or_bass[:2] if melodic_or_bass else ordered_channels[:1]
+            active_chs = melodic_or_bass[:2] if melodic_or_bass else [c for c in ordered_channels if c in ch_to_lane][:1]
         section_active_counts.append(len(active_chs))
 
         for ch_idx in active_chs:
             src = sources[ch_idx]
+            # If a 1-bar drum fill replaces the final bar of this section, trim (or replace for 1-bar
+            # sections) regular drum clips BEFORE allocating a pattern so clips never overlap.
+            effective_bars = sec_bars
+            last_bar = sec_start + sec_bars - 1.0
+            if (
+                ch_idx in fill_drum_channels
+                and last_bar in fill_bar_set
+                and fill_notes
+                and next_pat_idx <= 999
+            ):
+                effective_bars = sec_bars - 1.0
+            if effective_bars <= 1e-6:
+                continue
+
             thinned = _thin_notes(
                 src["notes"],
                 density=sec_density,
                 energy_target=sec_energy,
                 role=src["role"],
                 ticks_per_bar=ticks_per_bar,
+                beats_per_bar=eff_bpb,
             )
             if not thinned:
                 continue
@@ -1222,26 +1313,24 @@ def arrange_song_from_blueprint(
             sig = repr([(n["position_ticks"], n["length_ticks"], n["midi"], n["velocity"]) for n in thinned])
             if next_pat_idx > 950 and (ch_idx, sig) in pattern_cache:
                 pat_idx = pattern_cache[(ch_idx, sig)]
+            elif next_pat_idx > 999:
+                if not hit_pattern_ceiling:
+                    warnings.append(
+                        "Reached FL Studio's 999-pattern ceiling; skipped remaining uncached section patterns."
+                    )
+                    hit_pattern_ceiling = True
+                if not pattern_cache:
+                    break
+                continue
             else:
-                if next_pat_idx > 999:
-                    warnings.append("Reached FL Studio's 999-pattern ceiling; reusing existing section patterns.")
-                    pat_idx = pattern_cache.get((ch_idx, sig), next_pat_idx - 1)
-                else:
-                    pat_idx = next_pat_idx
-                    next_pat_idx += 1
-                    new_patterns.append({
-                        "index": pat_idx,
-                        "name": f"{sec['name']} - {src['name']}",
-                        "notes": thinned,
-                    })
-                    pattern_cache[(ch_idx, sig)] = pat_idx
-
-            # Tile this section's pattern across [sec_start, sec_start + sec_bars).
-            # If a 1-bar drum fill replaces the final bar of this section, trim drum clips by 1 bar!
-            effective_bars = sec_bars
-            last_bar = sec_start + sec_bars - 1.0
-            if ch_idx in fill_drum_channels and last_bar in fill_bar_set and sec_bars >= 2.0:
-                effective_bars = sec_bars - 1.0
+                pat_idx = next_pat_idx
+                next_pat_idx += 1
+                new_patterns.append({
+                    "index": pat_idx,
+                    "name": f"{sec['name']} - {src['name']}",
+                    "notes": thinned,
+                })
+                pattern_cache[(ch_idx, sig)] = pat_idx
 
             loop_bars = float(src["loop_bars"])
             cur = sec_start
@@ -1258,31 +1347,36 @@ def arrange_song_from_blueprint(
                 cur += clip_len
                 rem -= clip_len
 
+        if hit_pattern_ceiling and not pattern_cache:
+            break
+
     # Add 1-bar drum fill pattern & placements.
     fills_added = 0
     if fill_notes and fill_bar_starts and next_pat_idx <= 999:
-        fill_pat_idx = next_pat_idx
-        next_pat_idx += 1
-        new_patterns.append({
-            "index": fill_pat_idx,
-            "name": "Drum Transition Fill",
-            "notes": fill_notes,
-        })
-        # Place on the first drum channel's lane (or dedicated fill lane if multiple drum lanes).
+        fill_lane: int | None = None
         if len(fill_drum_channels) == 1:
-            fill_lane = ch_to_lane[next(iter(fill_drum_channels))]
-        else:
+            sole_drum = next(iter(fill_drum_channels))
+            fill_lane = ch_to_lane.get(sole_drum)
+        if fill_lane is None and next_lane <= max_playlist_tracks:
             fill_lane = next_lane
             track_names[str(fill_lane)] = "Drum Fills"
             next_lane += 1
-        for fb in fill_bar_starts:
-            placements.append({
-                "pattern": fill_pat_idx,
-                "track": fill_lane,
-                "start_bar": fb,
-                "length_bars": 1.0,
+        if fill_lane is not None:
+            fill_pat_idx = next_pat_idx
+            next_pat_idx += 1
+            new_patterns.append({
+                "index": fill_pat_idx,
+                "name": "Drum Transition Fill",
+                "notes": fill_notes,
             })
-            fills_added += 1
+            for fb in fill_bar_starts:
+                placements.append({
+                    "pattern": fill_pat_idx,
+                    "track": fill_lane,
+                    "start_bar": fb,
+                    "length_bars": 1.0,
+                })
+                fills_added += 1
 
     # Plan & synthesize transition riser + impact Audio Clips.
     riser_spots: list[tuple[float, float]] = []  # (start_bar, length_bars)
@@ -1315,18 +1409,18 @@ def arrange_song_from_blueprint(
             if assets_dir is not None
             else proj_path.parent / f"{proj_path.stem}_assets"
         )
-        riser_len_ref = max((length for _, length in riser_spots), default=4.0)
+        riser_durations = sorted({round(length, 4) for _, length in riser_spots})
         synth_wavs, synth_warns = _synthesize_transition_wavs(
             wav_dir,
             need_riser=bool(riser_spots),
-            riser_bars=riser_len_ref,
+            riser_bars_list=riser_durations,
             need_impact=bool(impact_spots),
             bpm=project_bpm,
-            beats_per_bar=float(beats_per_bar),
+            beats_per_bar=eff_bpb,
         )
         warnings.extend(synth_warns)
 
-        if synth_wavs:
+        if synth_wavs and next_lane <= max_playlist_tracks:
             fx_lane = next_lane
             track_names[str(fx_lane)] = "Transitions FX"
             next_lane += 1
@@ -1337,23 +1431,29 @@ def arrange_song_from_blueprint(
             ]
             fx_mixer = min(125, max(routed_tracks, default=0) + 1)
 
-            if "riser" in synth_wavs:
-                riser_ch_idx = existing_ch_count + len(extra_channels)
-                extra_channels.append({
-                    "name": f"FX Riser ({riser_len_ref:g} bar)",
-                    "kind": "audio_clip",
-                    "sample_path": synth_wavs["riser"],
-                    "mixer_track": fx_mixer,
-                    "color": "cyan",
-                })
-                for r_start, r_len in riser_spots:
-                    placements.append({
-                        "channel": riser_ch_idx,
-                        "track": fx_lane,
-                        "start_bar": r_start,
-                        "length_bars": r_len,
+            riser_wavs: dict[float, str] = synth_wavs.get("risers") or {}
+            if riser_wavs:
+                riser_ch_by_len: dict[float, int] = {}
+                for r_bars in sorted(riser_wavs):
+                    riser_ch_idx = existing_ch_count + len(extra_channels)
+                    extra_channels.append({
+                        "name": f"FX Riser ({r_bars:g} bar)",
+                        "kind": "audio_clip",
+                        "sample_path": riser_wavs[r_bars],
+                        "mixer_track": fx_mixer,
+                        "color": "cyan",
                     })
-                    transitions_added += 1
+                    riser_ch_by_len[r_bars] = riser_ch_idx
+                for r_start, r_len in riser_spots:
+                    r_key = round(r_len, 4)
+                    if r_key in riser_ch_by_len:
+                        placements.append({
+                            "channel": riser_ch_by_len[r_key],
+                            "track": fx_lane,
+                            "start_bar": r_start,
+                            "length_bars": r_len,
+                        })
+                        transitions_added += 1
 
             if "impact" in synth_wavs:
                 impact_ch_idx = existing_ch_count + len(extra_channels)
@@ -1376,7 +1476,7 @@ def arrange_song_from_blueprint(
     # Plan build-up filter-sweep / energy automation clips.
     auto_ops: list[dict[str, Any]] = []
     target_supported = flp_builder.automation_target_supported()
-    if include_automation:
+    if include_automation and next_lane <= max_playlist_tracks:
         auto_lane = next_lane
         track_names[str(auto_lane)] = "Arrangement Automation"
         next_lane += 1
@@ -1393,14 +1493,18 @@ def arrange_song_from_blueprint(
             else:
                 auto_target = {"kind": "master_volume"}
 
+        # Cap fallback master_volume curves at <= 0.8 (0 dB unity; 1.0 would boost +5.6 dB).
+        is_master_vol = bool(auto_target and auto_target.get("kind") == "master_volume")
+        max_auto_val = 0.8 if is_master_vol else 1.0
+
         sweep_sections = [s for s in bp_sections if s.get("filter_sweep")]
         if sweep_sections:
             for sec in sweep_sections:
                 bars_f = float(sec["bars"])
                 points = [
-                    {"bar": 0.0, "value": 0.25, "mode": "single_curve", "tension": 0.0},
-                    {"bar": round(bars_f * 0.75, 4), "value": 0.78, "mode": "single_curve", "tension": 0.25},
-                    {"bar": bars_f, "value": 1.0, "mode": "single_curve", "tension": 0.35},
+                    {"bar": 0.0, "value": round(0.25 * max_auto_val, 3), "mode": "single_curve", "tension": 0.0},
+                    {"bar": round(bars_f * 0.75, 4), "value": round(0.78 * max_auto_val, 3), "mode": "single_curve", "tension": 0.25},
+                    {"bar": bars_f, "value": round(1.0 * max_auto_val, 3), "mode": "single_curve", "tension": 0.35},
                 ]
                 op_payload: dict[str, Any] = {
                     "name": f"Filter Sweep - {sec['name']}",
@@ -1418,11 +1522,12 @@ def arrange_song_from_blueprint(
             for sec in bp_sections:
                 s0 = float(sec["start_bar"] - 1)
                 s1 = float(sec["end_bar"] - 1)
-                val = round(0.2 + 0.8 * float(sec["energy_target"]), 3)
+                val = round(0.2 + (max_auto_val - 0.2) * float(sec["energy_target"]), 3)
                 if not energy_pts:
                     energy_pts.append({"bar": 0.0, "value": val, "mode": "single_curve", "tension": 0.0})
-                elif s0 > energy_pts[-1]["bar"]:
-                    energy_pts.append({"bar": s0, "value": val, "mode": "single_curve", "tension": 0.0})
+                else:
+                    step_bar = s0 if s0 > energy_pts[-1]["bar"] else min(s1, round(s0 + 1e-4, 6))
+                    energy_pts.append({"bar": step_bar, "value": val, "mode": "single_curve", "tension": 0.0})
                 energy_pts.append({"bar": s1, "value": val, "mode": "single_curve", "tension": 0.0})
             op_payload = {
                 "name": "Arrangement Energy",
@@ -1443,23 +1548,39 @@ def arrange_song_from_blueprint(
 
     markers = [{"name": sec["name"], "bar": float(sec["start_bar"])} for sec in bp_sections]
 
+    # Only remove existing clips of the source sketch patterns (never Audio Clips, user
+    # automation clips, or non-source pattern clips) before adding the arranged placements.
+    source_pattern_ids = {
+        int(src["source_pattern"])
+        for src in sources.values()
+        if src.get("source_pattern") is not None
+    }
+    source_pat_ids_on_playlist = sorted({
+        int(c["pattern"])
+        for c in existing_clips
+        if c.get("kind") == "pattern" and c.get("pattern") in source_pattern_ids
+    })
+
     # Open a real flp_transaction and queue in strict order:
-    # add_channels -> add_patterns -> replace_clips -> add_automation_clip -> add_markers -> set_track_names
+    # delete_clips (source sketch patterns only) -> add_channels -> add_patterns ->
+    # add_placements -> add_automation_clip -> add_markers -> set_track_names
     mgr = _get_tx_manager()
     tx_label = (
         f"Arrange song ({bp.get('template') or bp.get('source') or 'blueprint'}, "
         f"{len(bp_sections)} sections, {bp['total_bars']} bars)"
     )
-    tx_info = mgr.begin(proj_path, label=tx_label, beats_per_bar=float(beats_per_bar))
+    tx_info = mgr.begin(proj_path, label=tx_label, beats_per_bar=eff_bpb)
     tx_id = tx_info["tx_id"]
 
     try:
+        if source_pat_ids_on_playlist and placements:
+            mgr.queue(tx_id, "delete_clips", pattern=source_pat_ids_on_playlist)
         if extra_channels:
             mgr.queue(tx_id, "add_channels", channels=extra_channels)
         if new_patterns:
             mgr.queue(tx_id, "add_patterns", patterns=new_patterns)
         if placements:
-            mgr.queue(tx_id, "replace_clips", placements=placements)
+            mgr.queue(tx_id, "add_placements", placements=placements)
         for auto_payload in auto_ops:
             mgr.queue(tx_id, "add_automation_clip", **auto_payload)
         if markers:
@@ -1483,7 +1604,7 @@ def arrange_song_from_blueprint(
         if not committed:
             warnings.append(f"Transaction commit did not complete: {commit_res.get('error')}")
 
-    # Build Session Console compatible planned_energy_curve.
+    # Build Session Console compatible planned_energy_curve with clean stepped transitions.
     total_ch = max(1, len(ordered_channels))
     ref_curve = list((bp.get("energy_curve") or {}).get("reference") or [])
     ref_lufs_vals = [float(p["lufs"]) for p in ref_curve if isinstance(p, dict) and isinstance(p.get("lufs"), (int, float))]
@@ -1499,7 +1620,8 @@ def arrange_song_from_blueprint(
         ch_frac = active_cnt / float(total_ch) if ordered_channels else float(sec["energy_target"])
         planned_rel = max(0.0, min(1.0, 0.45 * ch_frac + 0.35 * float(sec["density"]) + 0.20 * float(sec["energy_target"])))
         planned_lufs = round(lo_lufs + planned_rel * (hi_lufs - lo_lufs), 2)
-        current_points.append({"bar": s0, "lufs": planned_lufs})
+        start_x = s0 if (not current_points or s0 > current_points[-1]["bar"]) else min(s1, round(s0 + 1e-4, 6))
+        current_points.append({"bar": start_x, "lufs": planned_lufs})
         current_points.append({"bar": s1, "lufs": planned_lufs})
 
     planned_energy_curve = {

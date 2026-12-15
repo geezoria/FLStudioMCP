@@ -81,8 +81,7 @@ def _split_flp_container(data: bytes) -> tuple[bytes | None, bytes]:
         dt_len = struct.unpack_from("<I", raw, 18)[0]
         if 22 + dt_len > len(raw):
             raise ValueError("Incomplete FLdt chunk")
-        if 22 + dt_len == len(raw):
-            return raw[:18], raw[22:]
+        return raw[:18], raw[22:22 + dt_len]
     return None, raw
 
 

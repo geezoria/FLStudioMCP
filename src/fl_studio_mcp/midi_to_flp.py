@@ -132,21 +132,23 @@ _PATCH_MINE_QUERIES: dict[str, tuple[tuple[str, str | None], ...]] = {
 _NAME_ROLE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
     (role, re.compile(pattern, re.IGNORECASE))
     for role, pattern in (
-        ("drums", r"drum|kick|\bkik\b|snare|\bsnr\b|clap|hi[\s_-]?hat|hihat|\bhats?\b|perc|cymbal|tom|\bfpc\b|\bkit\b"),
-        ("bass", r"808|bass|\bsub\b|reese|boobass"),
-        ("piano", r"piano|rhodes|wurli|e-?piano|clav|harpsichord|fl keys"),
-        ("keys", r"\bkeys?\b|organ|ep\b|accordion"),
+        ("bass", r"808|\bbass(?![\s_-]?drum)|\bsub\b|reese|boobass"),
+        ("piano", r"piano|rhodes|wurli|\be-?piano\b|\bepiano\b|clav|harpsichord|fl keys"),
+        ("keys", r"\bkeys?\b|\borgan\b|\be\.?p\b|accordion"),
         ("guitar", r"guitar|\bgtr\b|acoustic\s+gtr|electric\s+gtr"),
         ("strings", r"string|violin|viola|cello|contrabass|orchestr"),
-        ("brass", r"brass|trumpet|trombone|tuba|horn|sax"),
-        ("pad", r"\bpad\b|pads|atmos|ambien|drone|swell|texture"),
-        ("pluck", r"pluck|marimba|vibra|kalimba|harp|bell|mallet|\barp\b|pizz"),
+        ("brass", r"brass|trumpet|trombone|tuba|\bhorns?\b|\bsax"),
+        ("pad", r"\bpads?\b|atmos|ambien|drone|swell|texture"),
+        ("pluck", r"pluck|marimba|vibra|kalimba|\bharps?\b|\bbells?\b|mallet|\barp\b|pizz"),
         ("vocal", r"vocal|\bvox\b|voice|choir|acap"),
-        ("lead", r"\blead\b|melody|hook|solo|flute|whistle|oboe|clarinet"),
+        ("lead", r"\blead\b|melody|hook|\bsolo\b|flute|whistle|oboe|clarinet"),
+        ("drums", r"drum|kick|\bkik\b|snare|\bsnr\b|\bclaps?\b|hi[\s_-]?hat|hihat|\bhats?\b|\bperc|\bcymbals?\b|\btoms?\b|\bfpc\b|\bkit\b"),
         ("fx", r"\bfx\b|\bsfx\b|riser|sweep|impact|noise|whoosh|sound\s*effect"),
-        ("synth", r"synth|saw|square|osc|polysynth"),
+        ("synth", r"synth|\bsaw\b|square|\bosc\b|polysynth"),
     )
 )
+
+_DEFAULT_INSERT_NAME_RE = re.compile(r"^(?:insert\s+\d+|current)$", re.IGNORECASE)
 
 _FL_TS_DENOMINATORS = (2, 4, 8, 16)
 _FL_MARKER_DENOMINATORS = (1, 2, 4, 8, 16, 32)
@@ -467,13 +469,54 @@ def compile_midi_to_flp(
         base_ch_offset = max((int(c["index"]) for c in base_info.get("channels") or []), default=-1) + 1
         base_pat_offset = max((int(p["index"]) for p in base_info.get("patterns") or []), default=0)
         arr0 = (base_info.get("arrangements") or [{}])[0]
-        base_lane_offset = max((int(c["track"]) for c in arr0.get("clips") or []), default=0)
-        routed = [
+        max_clip_lane = max(
+            (int(c["track"]) for c in arr0.get("clips") or [] if isinstance(c.get("track"), int)),
+            default=0,
+        )
+        max_named_lane = max(
+            (int(t["index"]) for t in arr0.get("tracks") or [] if t.get("name")),
+            default=0,
+        )
+        base_lane_offset = max(max_clip_lane, max_named_lane)
+
+        occupied_inserts: set[int] = {
             int(c["mixer_track"])
             for c in base_info.get("channels") or []
-            if isinstance(c.get("mixer_track"), int) and int(c["mixer_track"]) > 0
-        ]
-        base_mixer_offset = max(routed, default=0)
+            if isinstance(c.get("mixer_track"), int) and 1 <= int(c["mixer_track"]) <= _MAX_MIXER_INSERT
+        }
+        base_mixer_list = base_info.get("mixer_tracks") or []
+        hidden_current = len(base_mixer_list) - 1 if len(base_mixer_list) >= 3 else -1
+        for mt in base_mixer_list:
+            mt_idx = mt.get("index")
+            if not isinstance(mt_idx, int) or isinstance(mt_idx, bool):
+                continue
+            if mt_idx <= 0 or mt_idx == hidden_current or mt_idx > _MAX_MIXER_INSERT:
+                continue
+            mt_name = (mt.get("name") or "").strip()
+            has_custom_name = bool(mt_name) and not _DEFAULT_INSERT_NAME_RE.match(mt_name)
+            has_slots = bool(mt.get("slots"))
+            if has_custom_name or has_slots:
+                occupied_inserts.add(mt_idx)
+        try:
+            from . import flp_routing
+
+            routing_info = flp_routing.decode_mixer_routing(src_file.read_bytes())
+            r_track_count = int(routing_info.get("track_count") or 0)
+            r_hidden = r_track_count - 1 if r_track_count >= 3 else -1
+            for route in routing_info.get("routes") or []:
+                r_src = int(route["src"])
+                r_dst = int(route["dst"])
+                is_default_master = (
+                    r_dst == 0 and route.get("level") is None and not route.get("sidechain")
+                )
+                if not is_default_master:
+                    if 1 <= r_src <= _MAX_MIXER_INSERT and r_src != r_hidden:
+                        occupied_inserts.add(r_src)
+                    if 1 <= r_dst <= _MAX_MIXER_INSERT and r_dst != r_hidden:
+                        occupied_inserts.add(r_dst)
+        except (ValueError, OSError):
+            pass
+        base_mixer_offset = max(occupied_inserts, default=0)
         ver_str = base_info.get("fl_version") or ""
         nums = tuple(int(v) for v in re.findall(r"\d+", ver_str)[:3])
         if nums:
@@ -513,6 +556,7 @@ def compile_midi_to_flp(
     mixer_tracks: dict[str, str] = {"0": "Master"} if assign_mixer_tracks else {}
     patch_mine_matches: list[dict[str, Any]] = []
     logged_no_index = False
+    warned_mixer_limit = False
 
     for i, voice in enumerate(voices):
         ch_idx = base_ch_offset + i
@@ -534,9 +578,21 @@ def compile_midi_to_flp(
         color = ROLE_COLORS.get(role, "#30B8E0")
         stock_plugin = ROLE_STOCK_PLUGINS.get(role, "3x Osc")
 
+        mixer_overflow = False
         if assign_mixer_tracks:
-            mixer_track: int | None = min(_MAX_MIXER_INSERT, base_mixer_offset + 1 + i)
-            mixer_tracks[str(mixer_track)] = voice["name"]
+            cand_mixer = base_mixer_offset + 1 + i
+            if cand_mixer <= _MAX_MIXER_INSERT:
+                mixer_track: int | None = cand_mixer
+                mixer_tracks[str(mixer_track)] = voice["name"]
+            else:
+                mixer_track = None
+                mixer_overflow = True
+                if not warned_mixer_limit:
+                    warnings.append(
+                        f"No free Mixer inserts remain past insert {_MAX_MIXER_INSERT}; "
+                        "leaving remaining voices unrouted (mixer_track=None)."
+                    )
+                    warned_mixer_limit = True
         else:
             mixer_track = None
 
@@ -635,7 +691,7 @@ def compile_midi_to_flp(
             "role": role,
             "color": color,
             "plugin": chosen_plugin,
-            "mixer_track": mixer_track if mixer_track is not None else 0,
+            "mixer_track": None if mixer_overflow else (mixer_track if mixer_track is not None else 0),
             "is_drum": voice["is_drum"],
             "midi_channels": voice["midi_channels"],
             "program": voice["program"],

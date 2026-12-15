@@ -485,6 +485,7 @@ class _Transaction:
     base_bytes: bytes
     beats_per_bar: float
     created: str
+    base_version: tuple[int, ...] | None = None
     ops: list[dict[str, Any]] = field(default_factory=list)
 
 
@@ -553,7 +554,12 @@ def _validate_graft_op(op: str, payload: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _validate_automation_op(payload: dict[str, Any], *, beats_per_bar: float = 4.0) -> dict[str, Any]:
+def _validate_automation_op(
+    payload: dict[str, Any],
+    *,
+    beats_per_bar: float = 4.0,
+    target_version: tuple[int, ...] | None = None,
+) -> dict[str, Any]:
     op = "add_automation_clip"
     points = _require_list_of_dicts(op, "points", payload.get("points"))
     out: dict[str, Any] = {"points": points}
@@ -600,7 +606,7 @@ def _validate_automation_op(payload: dict[str, Any], *, beats_per_bar: float = 4
         link_target = dict(target)
         if formula is not None:
             link_target["formula"] = formula
-        flp_automation.encode_automation_link(0, link_target)
+        flp_automation.encode_automation_link(0, link_target, target_version=target_version)
     return out
 
 
@@ -733,7 +739,13 @@ def _validate_routing_op(payload: dict[str, Any]) -> dict[str, Any]:
     return {"routes": clean_flat}
 
 
-def _validate_op(op: str, payload: dict[str, Any], *, beats_per_bar: float = 4.0) -> dict[str, Any]:
+def _validate_op(
+    op: str,
+    payload: dict[str, Any],
+    *,
+    beats_per_bar: float = 4.0,
+    target_version: tuple[int, ...] | None = None,
+) -> dict[str, Any]:
     if op not in SUPPORTED_OPS:
         raise ValueError(f"Unknown op {op!r}. Supported: {', '.join(SUPPORTED_OPS)}")
     allowed = SUPPORTED_OPS[op]
@@ -770,7 +782,7 @@ def _validate_op(op: str, payload: dict[str, Any], *, beats_per_bar: float = 4.0
     if op in ("graft_channel", "graft_mixer_chain"):
         return _validate_graft_op(op, payload)
     if op == "add_automation_clip":
-        return _validate_automation_op(payload, beats_per_bar=beats_per_bar)
+        return _validate_automation_op(payload, beats_per_bar=beats_per_bar, target_version=target_version)
     if op in SURGICAL_OPS:
         return flp_writer.validate_edit_params(op, payload)
     if op == "set_mixer_routing":
@@ -922,10 +934,17 @@ def _apply_routing_op(
     return bytes(out_data), (summary or default_summary)
 
 
-def _apply_post_build_ops(data: bytes, ops: list[dict[str, Any]], *, beats_per_bar: float) -> tuple[bytes, list]:
+def _apply_post_build_ops(
+    data: bytes,
+    ops: list[dict[str, Any]],
+    *,
+    beats_per_bar: float,
+    start_position: int = 0,
+) -> tuple[bytes, list]:
     """Apply the surgical and routing ops to built FLP bytes, in queue order."""
     summaries: list[dict[str, Any]] = []
-    for position, entry in enumerate(ops):
+    for offset, entry in enumerate(ops):
+        position = start_position + offset
         op, payload = entry["op"], entry["payload"]
         if op not in _POST_BUILD_OPS:
             continue
@@ -1263,43 +1282,81 @@ class FlpTransactionManager:
         return tx
 
     def _compile(self, tx: _Transaction, workdir: Path) -> tuple[bytes, dict[str, Any], Path, Path]:
-        """Build the staged project from the base snapshot. Returns (bytes, build info, base, staged)."""
+        """Build the staged project from the base snapshot in true queue order.
+
+        Contiguous runs of additive ops fold into a single `flp_builder.build_flp` call,
+        interleaved with contiguous runs of post-build (surgical / routing) ops so queue
+        order is always respected (e.g., `delete_clips` followed by `add_placements`).
+        Returns (bytes, build info, base, staged).
+        """
         if not tx.ops:
             raise ValueError("Nothing queued in this transaction")
-        base = workdir / f"base_{_safe_stem(tx.path.stem)}.flp"
-        staged = workdir / f"staged_{_safe_stem(tx.path.stem)}.flp"
+        stem = _safe_stem(tx.path.stem)
+        base = workdir / f"base_{stem}.flp"
+        staged = workdir / f"staged_{stem}.flp"
         base.write_bytes(tx.base_bytes)
         base_info = flp_parser.inspect_flp(base)
         if not base_info.get("ok"):
             raise ValueError(f"Base project can't be parsed: {base_info.get('error')}")
-        base_channels = max((int(c["index"]) for c in base_info.get("channels", [])), default=-1) + 1
-        kw = _compile_kwargs(tx.ops, base_channel_count=base_channels, ppq=int(base_info.get("ppq") or 96),
-                             beats_per_bar=tx.beats_per_bar)
-        _check_pattern_conflicts(base_info, kw["patterns"])
-        if _has_build_ops(kw):
-            built = flp_builder.build_flp(
-                staged,
-                source_path=base,
-                beats_per_bar=tx.beats_per_bar,
-                overwrite=True,
-                dry_run=False,
-                **kw,
-            )
-            data = staged.read_bytes()
-        else:
-            built = {}
-            data = tx.base_bytes
-        if any(o["op"] in _POST_BUILD_OPS for o in tx.ops):
-            data, edits = _apply_post_build_ops(data, tx.ops, beats_per_bar=tx.beats_per_bar)
-            staged.write_bytes(data)
-            info = flp_parser._inspect(data)
-            built = {**built, "bytes": len(data), "verified": flp_builder.verified_summary(info), "edits": edits}
+
+        runs: list[tuple[bool, int, list[dict[str, Any]]]] = []
+        for idx, entry in enumerate(tx.ops):
+            is_post = entry["op"] in _POST_BUILD_OPS
+            if runs and runs[-1][0] == is_post:
+                runs[-1][2].append(entry)
+            else:
+                runs.append((is_post, idx, [entry]))
+
+        current_data = tx.base_bytes
+        built: dict[str, Any] = {}
+        all_edits: list[dict[str, Any]] = []
+        last_was_post = False
+
+        for run_idx, (is_post, start_idx, run_ops) in enumerate(runs):
+            if not is_post:
+                cur_info = base_info if run_idx == 0 else flp_parser._inspect(current_data)
+                cur_channels = max((int(c["index"]) for c in cur_info.get("channels", [])), default=-1) + 1
+                kw = _compile_kwargs(
+                    run_ops,
+                    base_channel_count=cur_channels,
+                    ppq=int(cur_info.get("ppq") or 96),
+                    beats_per_bar=tx.beats_per_bar,
+                )
+                _check_pattern_conflicts(cur_info, kw["patterns"])
+                if _has_build_ops(kw):
+                    run_in = base if run_idx == 0 else (workdir / f"run_{run_idx}_in_{stem}.flp")
+                    if run_idx > 0:
+                        run_in.write_bytes(current_data)
+                    run_out = workdir / f"run_{run_idx}_out_{stem}.flp"
+                    built = flp_builder.build_flp(
+                        run_out,
+                        source_path=run_in,
+                        beats_per_bar=tx.beats_per_bar,
+                        overwrite=True,
+                        dry_run=False,
+                        **kw,
+                    )
+                    current_data = run_out.read_bytes()
+                    last_was_post = False
+            else:
+                current_data, edits = _apply_post_build_ops(
+                    current_data, run_ops, beats_per_bar=tx.beats_per_bar, start_position=start_idx,
+                )
+                all_edits.extend(edits)
+                last_was_post = True
+
+        staged.write_bytes(current_data)
+        if last_was_post or not built:
+            info = flp_parser._inspect(current_data)
+            built = {**built, "bytes": len(current_data), "verified": flp_builder.verified_summary(info)}
+        if all_edits:
+            built = {**built, "edits": all_edits}
         check = flp_parser.inspect_flp(staged)
         if not check.get("ok"):
             raise ValueError(f"Staged project failed verification: {check.get('error')}")
         if check.get("warnings"):
             raise ValueError(f"Staged project verification warnings: {check['warnings']}")
-        return staged.read_bytes(), built, base, staged
+        return current_data, built, base, staged
 
     # -- public API --------------------------------------------------------
 
@@ -1318,6 +1375,8 @@ class FlpTransactionManager:
         info = flp_parser._inspect(data)
         if not info.get("ok"):
             raise ValueError(f"Project can't be parsed as an FLP: {info.get('error')}")
+        ver_nums = tuple(int(v) for v in re.findall(r"\d+", info.get("fl_version") or "")[:3])
+        base_version = ver_nums or None
         with self._lock:
             if len(self._txs) >= MAX_PENDING_TRANSACTIONS:
                 raise ValueError(
@@ -1332,6 +1391,7 @@ class FlpTransactionManager:
                 base_bytes=data,
                 beats_per_bar=float(beats_per_bar),
                 created=_now_iso(),
+                base_version=base_version,
             )
             self._txs[tx.tx_id] = tx
         return {
@@ -1351,9 +1411,44 @@ class FlpTransactionManager:
             tx = self._get_tx(tx_id)
             if len(tx.ops) >= MAX_OPS_PER_TRANSACTION:
                 raise ValueError(f"A transaction holds at most {MAX_OPS_PER_TRANSACTION} ops")
-            clean = _validate_op(op, payload, beats_per_bar=tx.beats_per_bar)
+            clean = _validate_op(
+                op,
+                payload,
+                beats_per_bar=tx.beats_per_bar,
+                target_version=tx.base_version,
+            )
             tx.ops.append({"op": op, "payload": clean})
             return {"ok": True, "tx_id": tx_id, "op": op, "queued": len(tx.ops)}
+
+    def summary(self, tx_id: str) -> dict[str, Any]:
+        """Thread-safe snapshot of a pending transaction's metadata and queued op counts."""
+        with self._lock:
+            tx = self._get_tx(tx_id)
+            counts: dict[str, int] = {}
+            op_names: list[str] = []
+            for item in tx.ops:
+                name = str(item.get("op") or "?") if isinstance(item, dict) else "?"
+                op_names.append(name)
+                counts[name] = counts.get(name, 0) + 1
+            path = tx.path
+            out: dict[str, Any] = {
+                "ok": True,
+                "tx_id": tx.tx_id,
+                "path": str(path),
+                "project_path": str(path),
+                "label": tx.label,
+                "created": tx.created,
+                "beats_per_bar": tx.beats_per_bar,
+                "base_sha256": tx.base_sha256,
+                "op_count": len(op_names),
+                "ops": counts,
+                "op_sequence": op_names,
+            }
+        try:
+            out["current_head"] = self.list_versions(path).get("head")
+        except Exception:  # noqa: BLE001 - version history is informational here
+            pass
+        return out
 
     def abort(self, tx_id: str) -> dict[str, Any]:
         """Drop a pending transaction without touching any file."""
