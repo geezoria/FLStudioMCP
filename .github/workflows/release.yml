@@ -3,7 +3,8 @@ name: Release
 # Push a tag vX.Y.Z (equal to the version in pyproject.toml) to publish:
 #   1. the wheel and sdist to PyPI (trusted publishing, environment "pypi"),
 #   2. server.json to the MCP Registry (GitHub OIDC, io.github.geezoria/*),
-#   3. a GitHub release with the wheel, the sdist and the Claude Desktop bundle.
+#   3. a GitHub release with the wheel, the sdist and both Claude Desktop bundles
+#      (core `flmcp-X.Y.Z.mcpb` and full-audio `flmcp-audio-X.Y.Z.mcpb`).
 
 on:
   push:
@@ -29,10 +30,13 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 22
-      - name: Pack the Claude Desktop bundle
+      - name: Pack the Claude Desktop bundles
         run: |
           mkdir bundle
           npx -y @anthropic-ai/mcpb@2.1.2 pack mcpb "bundle/flmcp-${GITHUB_REF_NAME#v}.mcpb"
+          npx -y @anthropic-ai/mcpb@2.1.2 pack mcpb-audio "bundle/flmcp-audio-${GITHUB_REF_NAME#v}.mcpb"
+          test -s "bundle/flmcp-${GITHUB_REF_NAME#v}.mcpb"
+          test -s "bundle/flmcp-audio-${GITHUB_REF_NAME#v}.mcpb"
       - uses: actions/upload-artifact@v7
         with:
           name: dist

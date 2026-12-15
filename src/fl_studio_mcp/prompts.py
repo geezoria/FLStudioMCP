@@ -6,6 +6,7 @@ from textwrap import dedent
 from typing import Annotated
 
 from mcp.server.mcpserver import MCPServer
+from mcp.types import Completion, CompletionArgument, CompletionContext, PromptReference, ResourceTemplateReference
 from pydantic import Field
 
 _START = (
@@ -19,8 +20,74 @@ _START = (
     "Follow the workflow using the available tools and report any step you could not verify.\n\n"
 )
 
+# --- Argument completions -------------------------------------------------------------------
+
+MAX_COMPLETIONS = 20
+
+_NOTES = ("C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B")
+KEYS: tuple[str, ...] = tuple(f"{note} {mode}" for mode in ("minor", "major") for note in _NOTES)
+MOODS = ("dark", "dreamy", "uplifting", "melancholic", "aggressive", "chill", "euphoric", "cinematic")
+TEMPLATES = ("pop_standard", "trap_banger", "house_club", "dnb_roller", "edm_festival")
+TARGET_LUFS = ("-14", "-11", "-9", "-8", "-6")
+BPMS = ("90", "120", "124", "128", "140", "150", "174")
+BARS = ("4", "8", "16", "32")
+DRUM_GENRES = ("trap", "house", "boom_bap", "drum_and_bass", "techno", "drill", "lofi", "reggaeton",
+               "afrobeats", "uk_garage", "dubstep", "breakbeat")
+KIT_STYLES = ("trap", "drill", "boom_bap", "lofi", "house", "techno", "drum_and_bass", "rnb", "phonk", "afrobeats")
+VOCAL_STYLES = ("modern_pop", "rap", "rnb", "rock", "indie", "edm_topline", "podcast", "lofi", "trap_melodic",
+                "ballad")
+
+# Per-prompt choices for arguments whose meaning depends on the prompt ("style" is a vocal style
+# in vocal_production but a kit style in build_kit_workflow). Everything else falls back to _COMMON.
+_PER_PROMPT: dict[str, dict[str, tuple[str, ...]]] = {
+    "make_beat": {"genre": DRUM_GENRES},
+    "build_kit_workflow": {"style": KIT_STYLES},
+    "vocal_production": {"style": VOCAL_STYLES},
+}
+_COMMON: dict[str, tuple[str, ...]] = {
+    "genre": DRUM_GENRES,
+    "style": KIT_STYLES,
+    "key": KEYS,
+    "mood": MOODS,
+    "template": TEMPLATES,
+    "target_lufs": TARGET_LUFS,
+    "bpm": BPMS,
+    "bars": BARS,
+}
+
+
+def complete_prompt_argument(prompt: str, argument: str, value: str) -> Completion:
+    """Suggest values for one prompt argument, filtered by the partial ``value`` (case-insensitive).
+
+    Prefix matches come first, then substring matches, in the order of the choice list. Unknown
+    arguments (paths, free text) return no suggestions.
+    """
+    choices = _PER_PROMPT.get(prompt, {}).get(argument) or _COMMON.get(argument, ())
+    needle = (value or "").strip().lower()
+    if needle:
+        prefix = [c for c in choices if c.lower().startswith(needle)]
+        rest = [c for c in choices if needle in c.lower() and c not in prefix]
+        matches = prefix + rest
+    else:
+        matches = list(choices)
+    return Completion(
+        values=matches[:MAX_COMPLETIONS],
+        total=len(matches),
+        has_more=len(matches) > MAX_COMPLETIONS,
+    )
+
 
 def register(mcp: MCPServer) -> None:
+    @mcp.completion()
+    async def _complete(
+        ref: PromptReference | ResourceTemplateReference,
+        argument: CompletionArgument,
+        context: CompletionContext | None,
+    ) -> Completion | None:
+        if not isinstance(ref, PromptReference):
+            return None
+        return complete_prompt_argument(ref.name, argument.name, argument.value)
+
     @mcp.prompt(title="Make a Beat")
     def make_beat(
         genre: Annotated[str, Field(description="Target drum groove style or genre (e.g. 'trap', 'house', 'boom_bap', 'drum_and_bass').")],
@@ -211,4 +278,110 @@ def register(mcp: MCPServer) -> None:
                integrated LUFS near {target_lufs}, true peak at or below -1 dBTP, and no
                new clipping. Roll back with mix_checkpoint_restore if it got worse.
             6. Save the target, reference and final settings with project_memory_update.
+            """)
+
+    @mcp.prompt(title="Vocal Production Pass")
+    def vocal_production(
+        track: Annotated[str, Field(description="Mixer track holding the lead vocal: its 1-based insert number (e.g. '3') or its name (e.g. 'Lead Vox').")],
+        style: Annotated[str, Field(description="Vocal production style for the chain (e.g. 'modern_pop', 'rap', 'rnb', 'rock').")] = "modern_pop",
+        key: Annotated[str, Field(description="Song key for pitch-aware processing such as tuning (e.g. 'A minor', 'F# minor'); empty to skip.")] = "",
+    ) -> str:
+        """Preview, apply and balance a vocal chain on one mixer track, with an A/B check."""
+        key_line = f" The song is in {key}; pass it to any key-aware stage (tuning)." if key else ""
+        return _START + dedent(f"""            Run a {style} vocal production pass on mixer track `{track}`.{key_line}
+
+            1. Call project_memory_get and respect saved track roles, vocal preferences
+               and past mix decisions. Resolve the track with mixer_track_info and confirm
+               it is the vocal (ask me if the name or routing is ambiguous).
+            2. Call mix_checkpoint_save. Then call mixer_vocal_chain with track={track!r},
+               style={style!r} and dry_run=true. Show me the planned stages (cleanup EQ,
+               compression, de-essing, tone, space sends) with their exact settings and
+               wait for my confirmation. If I decline, stop here.
+            3. After I confirm, call mixer_vocal_chain again with dry_run=false to apply it,
+               then read the slots back with plugin_list_mixer_track.
+            4. Call mixer_vocal_balance to set the vocal's level against the instrumental,
+               and preview level moves before applying them.
+            5. A/B the result with mixer_listen: one pass with the new chain and one after
+               mix_checkpoint_restore (or with the chain bypassed), then report the
+               loudness, peak and balance differences. Restore the version I prefer.
+            6. Save the vocal style, chain, final level and my decisions with
+               project_memory_update.
+            """)
+
+    @mcp.prompt(title="Build a Custom Drum & 808 Kit")
+    def build_kit_workflow(
+        style: Annotated[str, Field(description="Kit style that picks the drum and 808 sounds (e.g. 'trap', 'drill', 'boom_bap', 'house').")] = "trap",
+        key: Annotated[str, Field(description="Song key to tune the 808 and tonal hits to (e.g. 'F minor', 'C# minor'); empty to keep the default tuning.")] = "",
+    ) -> str:
+        """Synthesize a drum and 808 kit, audition it, then commit it to the project as one transaction."""
+        key_text = f" tuned to {key}" if key else ""
+        return _START + dedent(f"""            Build a custom {style} drum and 808 kit{key_text} for the open project.
+
+            1. Call project_memory_get and respect saved sound preferences, key and tempo.
+               Use the project's saved `.flp` path; ask me to save the project first if it
+               has none.
+            2. Call audio_build_kit with style={style!r}{f", key={key!r}" if key else ""} and
+               preview_wav=true. It synthesizes the one-shots, renders a preview WAV and
+               stages the kit as an offline transaction without writing the project.
+            3. Give me the preview WAV path to audition, and call project_tx_preview with
+               the returned tx_id so I can see the channels, pattern and any warnings.
+               Wait for my explicit approval. If I want changes, abort with
+               project_tx_abort and rebuild with adjusted options; if I decline, abort.
+            4. After I approve, call project_tx_commit with reopen=true so FL Studio loads
+               the committed project. Report the version id and output path.
+            5. Once FL has reopened the project, apply each entry of the result's
+               live_fx_plan (mixer_apply_chain calls) and verify the slots with
+               plugin_list_mixer_track. Then save the kit style and key with
+               project_memory_update.
+            """)
+
+    @mcp.prompt(title="Arrange Song from Reference")
+    def arrange_from_reference(
+        project_path: Annotated[str, Field(description="Filesystem path to the saved FL Studio project (`.flp`) to arrange offline in a transaction.")],
+        reference_path: Annotated[str, Field(description="Optional filesystem path to a reference song (WAV, MP3, FLAC, OGG) whose section structure to follow; empty to use the template alone.")] = "",
+        template: Annotated[str, Field(description="Arrangement blueprint to use when no reference is given, or to fill gaps (e.g. 'pop_standard', 'trap_banger', 'house_club', 'dnb_roller', 'edm_festival').")] = "pop_standard",
+    ) -> str:
+        """Lay out a full song arrangement from a reference or blueprint as one previewed FLP transaction."""
+        if reference_path:
+            step1 = dedent(f"""                1. Call audio_extract_structure on the reference `{reference_path}` for its
+                   sections (intro, verse, build, drop...), bar lengths and energy curve.
+                   Summarize them for me before arranging.""")
+            source = f"the structure of `{reference_path}` (fall back to the {template} template for gaps)"
+        else:
+            step1 = dedent(f"""                1. No reference was given: use the {template} blueprint. Summarize its
+                   sections and bar lengths for me before arranging.""")
+            source = f"the {template} template"
+        return _START + step1 + "\n" + dedent(f"""            2. Call project_memory_get for `{project_path}` and project_inspect_flp to map
+               the existing patterns and playlist tracks. Then call project_arrange_song on
+               `{project_path}` following {source}. It stages the arrangement as an offline
+               transaction and returns its tx_id.
+            3. Review the energy curve in the Session Console (fl_session_console) with me
+               and call project_tx_preview with the tx_id to show the planned clips,
+               markers and warnings. Wait for my explicit confirmation; if I decline,
+               call project_tx_abort and stop.
+            4. After I confirm, call project_tx_commit with reopen=true. Report the new
+               version id and output path, and mention project_version_diff and
+               project_version_rollback.
+            5. Save the template, reference and section plan with project_memory_update.
+            """)
+
+    @mcp.prompt(title="Setup & Troubleshoot FL Studio")
+    def first_run_setup() -> str:
+        """Check and repair the FL Studio connection, then confirm which capabilities are available."""
+        return _START + dedent("""            Set up fLMCP with FL Studio and fix anything that stops it working.
+
+            1. Call fl_ping. Report the FL Studio version, bridge version and protocol,
+               or the error and hint if the bridge does not answer.
+            2. Call fl_setup with action='check'. Summarize each finding (bridge script
+               installed, controller assigned, MIDI wake port, one FL running) in plain
+               language.
+            3. If anything fails, explain what fl_setup with action='fix' will change,
+               ask me first, then run it. Some fixes need FL Studio closed or restarted;
+               tell me exactly when to close and start it again.
+            4. Call fl_ping again and report the capabilities it lists. If audio tools
+               (loudness, live listening, reference matching, stems) are unavailable,
+               explain that they need the optional [audio] extra:
+               `pip install "flmcp-studio[audio]"` (or `uvx --with "flmcp-studio[audio]" flmcp`,
+               or the full-audio Claude Desktop bundle), then restart the MCP client.
+            5. End with the next step I can try, such as the Make a Beat prompt.
             """)
