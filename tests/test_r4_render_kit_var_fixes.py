@@ -139,6 +139,20 @@ def test_export_zip_snapshots_preexisting_zips_and_ignores_unrelated(tmp_path, m
     assert unrelated.is_file() and preexisting_prefix.is_file()
 
 
+def test_find_project_zip_tolerates_coarse_ntfs_mtime_lag(tmp_path):
+    project = tmp_path / "song.flp"
+    project.write_bytes(b"flp")
+    old_zip = tmp_path / "song_old.zip"
+    old_zip.write_bytes(_valid_zip_bytes())
+    pre_zips = fl_render._snapshot_zips(tmp_path)
+
+    fresh_zip = tmp_path / "song_fresh.zip"
+    fresh_zip.write_bytes(_valid_zip_bytes())
+    # Simulate Windows NTFS coarse ~15.6 ms tick lagging behind time.time_ns() by 20 ms.
+    start_ns = fresh_zip.stat().st_mtime_ns + 20_000_000
+    assert fl_render._find_project_zip(project, start_ns, pre_zips) == fresh_zip
+
+
 def test_export_zip_cross_drive_fallback_copy_and_unlink(tmp_path, monkeypatch):
     src = tmp_path / "from.zip"
     src.write_bytes(_valid_zip_bytes())

@@ -9,7 +9,6 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-import soundfile as sf
 
 from fl_studio_mcp import live_audio, loudness, win_process_loopback as wpl
 from fl_studio_mcp.tools import audio as audio_tools, mixer as mixer_tools
@@ -18,9 +17,9 @@ from test_fl_windows import Registrar
 
 def _write_sine(path: Path, freq_hz: float, amp: float = 0.25, sr: int = 48000, seconds: float = 1.0) -> Path:
     t = np.arange(int(sr * seconds), dtype=np.float64) / sr
-    wave = (amp * np.sin(2.0 * math.pi * freq_hz * t)).astype(np.float32)
-    stereo = np.column_stack([wave, wave])
-    sf.write(str(path), stereo, sr, subtype="FLOAT")
+    wave = (amp * np.sin(2.0 * math.pi * freq_hz * t)).astype("<f4")
+    stereo = np.ascontiguousarray(np.column_stack([wave, wave]), dtype="<f4")
+    live_audio.write_float32_wav(path, stereo.tobytes(), sr, 2)
     return path
 
 

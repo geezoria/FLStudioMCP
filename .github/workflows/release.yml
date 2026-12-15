@@ -25,8 +25,22 @@ jobs:
           import os
           import re
           import sys
-          import tomllib
           from pathlib import Path
+
+          try:
+              import tomllib
+          except ModuleNotFoundError:  # Python 3.10 fallback for offline test execution
+              tomllib = None
+
+          def load_project_toml(path: Path) -> dict:
+              if tomllib is not None:
+                  with open(path, "rb") as fh:
+                      return tomllib.load(fh)["project"]
+              text = path.read_text(encoding="utf-8")
+              m_ver = re.search(r'(?m)^version\s*=\s*"([^"]+)"', text)
+              m_deps = re.search(r'(?ms)^dependencies\s*=\s*\[(.*?)\]\s*(?:#.*)?$', text)
+              deps = re.findall(r'"([^"]+)"', m_deps.group(1)) if m_deps else []
+              return {"version": m_ver.group(1) if m_ver else None, "dependencies": deps}
 
           tag = os.environ["GITHUB_REF_NAME"]
           if not tag.startswith("v"):
@@ -39,8 +53,7 @@ jobs:
               if actual != ver:
                   errors.append(f"{label} is {actual!r}, expected {ver!r}")
 
-          with open("pyproject.toml", "rb") as fh:
-              check("pyproject.toml", tomllib.load(fh)["project"]["version"])
+          check("pyproject.toml", load_project_toml(Path("pyproject.toml"))["version"])
 
           init_text = Path("src/fl_studio_mcp/__init__.py").read_text(encoding="utf-8")
           m_init = re.search(r'(?m)^__version__\s*=\s*["\']([^"\']+)["\']', init_text)
@@ -58,10 +71,9 @@ jobs:
           for folder, pin in (("mcpb", f"flmcp-studio=={ver}"), ("mcpb-audio", f"flmcp-studio[audio]=={ver}")):
               manifest = json.loads(Path(folder, "manifest.json").read_text(encoding="utf-8"))
               check(f"{folder}/manifest.json", manifest.get("version"))
-              with open(Path(folder, "pyproject.toml"), "rb") as fh:
-                  b_py = tomllib.load(fh)
-              check(f"{folder}/pyproject.toml", b_py["project"]["version"])
-              deps = b_py["project"].get("dependencies") or []
+              b_proj = load_project_toml(Path(folder, "pyproject.toml"))
+              check(f"{folder}/pyproject.toml", b_proj.get("version"))
+              deps = b_proj.get("dependencies") or []
               if pin not in deps:
                   errors.append(f"{folder}/pyproject.toml dependencies {deps!r} missing {pin!r}")
 

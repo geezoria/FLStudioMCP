@@ -855,12 +855,15 @@ def test_job_result_waits_in_short_chunks(isolated_meta, monkeypatch):
     waits: list[float] = []
     real = mgr.result
 
+    monkeypatch.setattr(meta_tools, "_JOB_WAIT_CHUNK_SEC", 0.05)
+
     def spy(jid, wait_sec=0.0):
         waits.append(wait_sec)
+        if len(waits) >= 3:
+            gate.set()
         return real(jid, wait_sec)
 
     monkeypatch.setattr(mgr, "result", spy)
-    threading.Timer(1.2, gate.set).start()
 
     async def exercise():
         async with Client(build_app()) as client:

@@ -515,6 +515,13 @@ def _snapshot_zips(directory: Path) -> dict[str, tuple[int, int]]:
     return snap
 
 
+# Windows NTFS stamps file mtime using the coarse ~15.6 ms system clock while
+# time.time_ns() uses GetSystemTimePreciseAsFileTime, so a freshly created zip
+# can have st_mtime_ns slightly earlier than start_ns (and FAT/exFAT rounds to
+# 2 s). Pre-existing zips are already excluded by `_snapshot_zips`.
+_ZIP_MTIME_SLACK_NS = 2_000_000_000
+
+
 def _find_project_zip(
     project: Path,
     start_ns: int,
@@ -525,6 +532,7 @@ def _find_project_zip(
         return produced
     existing = pre_zips or {}
     fresh: list[tuple[int, Path]] = []
+    min_mtime_ns = start_ns - _ZIP_MTIME_SLACK_NS
     for cand in project.parent.glob("*.zip"):
         if cand.name.startswith(".") or cand.name in existing:
             continue
@@ -534,7 +542,7 @@ def _find_project_zip(
             st = cand.stat()
         except OSError:
             continue
-        if st.st_mtime_ns >= start_ns:
+        if st.st_mtime_ns >= min_mtime_ns:
             fresh.append((st.st_mtime_ns, cand))
     return max(fresh)[1] if fresh else None
 
