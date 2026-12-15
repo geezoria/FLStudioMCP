@@ -964,6 +964,30 @@ _SILENT_PROCESS_HINT = (
 )
 
 
+def _windows_process_image(wpl: Any, pid: int) -> str | None:
+    """Executable image name of `pid` (e.g. ``FL64.exe``), or None when it can't be found."""
+    procs = None
+    for lister in ("_toolhelp_processes", "_tasklist_processes"):
+        fn = getattr(wpl, lister, None)
+        if fn is None:
+            continue
+        try:
+            procs = fn()
+        except Exception:
+            log.debug("process listing via %s failed", lister, exc_info=True)
+            procs = None
+        if procs:
+            break
+    for entry in procs or ():
+        try:
+            entry_pid, _parent, name = entry
+        except (TypeError, ValueError):
+            continue
+        if entry_pid == pid:
+            return str(name)
+    return None
+
+
 def _process_pid(device: str | int | None) -> int | None:
     """The PID `backend='wasapi_process'` isolates: None, a positive int or a string of digits."""
     if device is None:
@@ -1061,10 +1085,27 @@ def capture_live(
         if backend == "wasapi_process":
             from . import win_process_loopback as wpl
 
-            info = wpl.capture_windows_process_loopback(seconds, target, pid=_process_pid(device))
+            explicit_pid = _process_pid(device)
+            pid_is_fl = True
+            pid_image: str | None = None
+            if explicit_pid is not None:
+                # An explicit PID is isolated to *that* process: only call it FL-only when
+                # the process image really is FL Studio (FL64.exe / FL.exe).
+                pid_image = _windows_process_image(wpl, explicit_pid)
+                pid_is_fl = bool(pid_image) and pid_image.strip().casefold() in wpl.FL_PROCESS_NAMES
+                if strict_fl_only and not pid_is_fl:
+                    shown = repr(pid_image) if pid_image else "an unknown or unreadable process"
+                    raise RuntimeError(
+                        f"strict_fl_only=True refused backend='wasapi_process' with PID {explicit_pid}: it is "
+                        f"{shown}, not FL Studio (FL64.exe / FL.exe). Omit `device` to isolate the running "
+                        "FL Studio automatically, pass FL Studio's PID, or pass strict_fl_only=False."
+                    )
+            info = wpl.capture_windows_process_loopback(seconds, target, pid=explicit_pid)
             info["isolated"] = True
-            isolated_to_fl = True
-            fl_pid_resolved = info.get("isolated_pid")
+            isolated_to_fl = pid_is_fl
+            fl_pid_resolved = (info.get("isolated_pid") or explicit_pid) if pid_is_fl else None
+            if explicit_pid is not None and not pid_is_fl:
+                info["isolated_process_image"] = pid_image
         elif backend == "auto" and sys.platform == "win32" and device is None:
             from . import win_process_loopback as wpl
 

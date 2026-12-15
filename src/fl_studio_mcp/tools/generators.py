@@ -989,6 +989,9 @@ def register(tools: ToolRegistrar) -> None:
             return _emit_notes_to_piano_roll(notes, clear_first=True, channel=channel, pattern=pattern)
 
         capture_fn = None
+        # The takes store keeps only its own keys, so provenance is attached to the
+        # returned takes afterwards, matched by (label, seed).
+        take_provenance: dict[tuple[str, Any], dict[str, Any]] = {}
         if audition:
             def _capture_take(take: dict[str, Any], *, output_dir: Path | None = None) -> dict[str, Any]:
                 from ..live_audio import capture_live
@@ -1006,19 +1009,34 @@ def register(tools: ToolRegistrar) -> None:
                         status = st
                 except Exception:
                     pass
-                tempo_val = status.get("tempo")
-                tempo = float(tempo_val) if isinstance(tempo_val, (int, float)) and float(tempo_val) >= 20.0 else 120.0
+                # transport.status reports the tempo as "bpm"; "tempo" is the legacy key.
+                tempo_val = status.get("bpm") or status.get("tempo") or 120.0
+                tempo = (
+                    float(tempo_val)
+                    if isinstance(tempo_val, (int, float)) and not isinstance(tempo_val, bool) and float(tempo_val) >= 20.0
+                    else 120.0
+                )
                 cap_sec = max(1.0, min(8.0, float(bars) * 4.0 * 60.0 / tempo))
 
                 was_playing = bool(status.get("is_playing"))
                 prev_loop_mode = status.get("loop_mode")
+                prev_position = status.get("position_ticks")
+                prev_pattern: int | None = None
+                try:
+                    cur = bridge.call("patterns.current")
+                    if isinstance(cur, dict) and isinstance(cur.get("index"), int) and cur["index"] >= 1:
+                        prev_pattern = int(cur["index"])
+                except Exception:
+                    prev_pattern = None
                 changed_mode = False
+                changed_pattern = False
                 started = False
                 try:
                     if was_playing:
                         bridge.call("transport.stop")
                     pat_idx = take.get("pattern_index")
                     if pat_idx is not None:
+                        changed_pattern = True
                         bridge.call("patterns.select", index=int(pat_idx))
                     if prev_loop_mode != "pattern":
                         try:
@@ -1033,7 +1051,8 @@ def register(tools: ToolRegistrar) -> None:
                     bridge.call("transport.start")
                     started = True
                     time.sleep(0.08)
-                    cap = capture_live(cap_sec, output_path=wav_path)
+                    # Only FL Studio's own audio may become a take preview.
+                    cap = capture_live(cap_sec, output_path=wav_path, strict_fl_only=True)
                 finally:
                     if started:
                         try:
@@ -1045,6 +1064,16 @@ def register(tools: ToolRegistrar) -> None:
                             bridge.call("transport.setLoopMode", mode=str(prev_loop_mode))
                         except Exception:
                             pass
+                    if changed_pattern and prev_pattern is not None:
+                        try:
+                            bridge.call("patterns.select", index=prev_pattern)
+                        except Exception:
+                            pass
+                    if isinstance(prev_position, (int, float)) and not isinstance(prev_position, bool):
+                        try:
+                            bridge.call("transport.setPosition", unit="ticks", position=int(prev_position))
+                        except Exception:
+                            pass
                     if was_playing:
                         try:
                             bridge.call("transport.start")
@@ -1054,7 +1083,14 @@ def register(tools: ToolRegistrar) -> None:
                 saved = Path(cap.get("path") or wav_path)
                 if saved.is_file():
                     _ensure_pcm_wav(saved)
-                return {"ok": True, "path": str(saved)}
+                prov = cap.get("capture_provenance")
+                if isinstance(prov, dict):
+                    take["capture_provenance"] = prov
+                    take_provenance[(str(take.get("label") or ""), take.get("seed"))] = prov
+                out_cap: dict[str, Any] = {"ok": True, "path": str(saved)}
+                if isinstance(prov, dict):
+                    out_cap["capture_provenance"] = prov
+                return out_cap
 
             capture_fn = _capture_take
 
@@ -1080,6 +1116,12 @@ def register(tools: ToolRegistrar) -> None:
             result.setdefault("warnings", []).append(
                 "audition=True requires target_channel to stage patterns in FL Studio."
             )
+        if take_provenance:
+            for take in result.get("takes") or []:
+                if isinstance(take, dict):
+                    prov = take_provenance.get((str(take.get("label") or ""), take.get("seed")))
+                    if prov is not None:
+                        take["capture_provenance"] = prov
         if isinstance(result.get("console_takes"), list):
             session_console.record_takes(result["console_takes"])
         return result

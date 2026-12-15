@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import inspect
+import logging
 import math
 import os
 from collections.abc import Callable
@@ -36,6 +37,8 @@ from ..voice_to_midi import (
     transpose,
 )
 from ._meta import ToolRegistrar
+
+log = logging.getLogger(__name__)
 
 
 def _check_audio_deps(polyphonic: bool = False) -> str | None:
@@ -154,10 +157,19 @@ def _run_maybe_background(
     label: str,
     start_msg: str,
     done_msg: str,
-    work_fn: Callable[[], dict[str, Any]],
+    work_fn: Callable[[Callable[[], None]], dict[str, Any]],
     conflict_paths: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Run a long audio operation synchronously (with MCP progress) or submit it to `job_manager`."""
+    """Run a long audio operation synchronously (with MCP progress) or submit it to `job_manager`.
+
+    `work_fn(check_cancelled)` receives a callable that raises
+    `job_manager.JobCancelledError` once a background job is cancelled (a no-op
+    in the synchronous path); call it between expensive steps, and pass it on as
+    `cancel_check` to helpers that accept one (`_call_cancellable`).
+
+    A background job gets no request-scoped progress forwarder: the MCP request
+    ends as soon as the job is queued, so progress is read with `fl_job_status`.
+    """
     from .. import mcp_ux
 
     if background:
@@ -166,7 +178,7 @@ def _run_maybe_background(
         def _job(job: job_manager.JobContext) -> dict[str, Any]:
             job.check_cancelled()
             job.report_progress(0.05, start_msg)
-            res = work_fn()
+            res = work_fn(job.check_cancelled)
             job.check_cancelled()
             job.report_progress(1.0, done_msg)
             return res
@@ -176,7 +188,7 @@ def _run_maybe_background(
             _job,
             label=label,
             conflict_paths=conflict_paths,
-            progress_callback=mcp_ux.make_progress_forwarder(ctx),
+            progress_callback=None,
         )
         return {
             "ok": True,
@@ -188,10 +200,84 @@ def _run_maybe_background(
             "hint": "Poll progress or fetch results with `fl_job_status` / `fl_job_result`, or cancel with `fl_job_cancel`.",
         }
 
+    # Synchronous path: progress goes straight to this request's ctx, so no
+    # forwarder outlives the call.
     mcp_ux.report_progress_sync(ctx, 0.0, 1.0, start_msg)
-    result = work_fn()
+    result = work_fn(_never_cancelled)
     mcp_ux.report_progress_sync(ctx, 1.0, 1.0, done_msg)
     return result
+
+
+def _never_cancelled() -> None:
+    """Cancel check for synchronous work: a tool call can't be cancelled midway."""
+
+
+def _call_cancellable(fn: Callable[..., dict[str, Any]], check_cancelled: Callable[[], None],
+                      *args: Any, **kwargs: Any) -> dict[str, Any]:
+    """Call `fn`, checking for cancellation before and after it.
+
+    When `fn` accepts a `cancel_check` keyword, the check is passed through so the
+    helper can stop between its own steps; otherwise the job stops at the next
+    boundary.
+    """
+    check_cancelled()
+    try:
+        accepts = "cancel_check" in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        accepts = False
+    if accepts:
+        kwargs["cancel_check"] = check_cancelled
+    result = fn(*args, **kwargs)
+    check_cancelled()
+    return result
+
+
+def _record_structure_energy(result: Any) -> None:
+    """Show an `extract_audio_structure` result in the Session Console energy chart (best-effort).
+
+    The section spans go on the console's bar axis and the per-bar loudness of the
+    reference song becomes the `reference` curve. The gauges are left alone: they
+    describe the project, not the reference song.
+    """
+    if not isinstance(result, dict) or not result.get("ok", True):
+        return
+    try:
+        bpm = float(result.get("bpm") or 0.0)
+        beats = float(result.get("beats_per_bar") or 4.0)
+        if bpm <= 0 or beats <= 0:
+            return
+        sec_per_bar = beats * 60.0 / bpm
+        spans = []
+        for sec in result.get("sections") or []:
+            if not isinstance(sec, dict):
+                continue
+            start_bar, end_bar = sec.get("start_bar"), sec.get("end_bar")
+            if start_bar is None or end_bar is None:
+                continue
+            # extract_audio_structure bars are 1-based; the console axis starts at bar 0.
+            spans.append({
+                "label": sec.get("name") or sec.get("label"),
+                "start_sec": (float(start_bar) - 1.0) * sec_per_bar,
+                "end_sec": (float(end_bar) - 1.0) * sec_per_bar,
+            })
+        curve = result.get("energy_curve") if isinstance(result.get("energy_curve"), dict) else {}
+        points = [pt for pt in curve.get("reference") or [] if isinstance(pt, dict)]
+        reference = []
+        for a, b in zip(points, points[1:]):
+            if a.get("bar") is None or b.get("bar") is None or a.get("lufs") is None:
+                continue
+            reference.append({
+                "start_sec": float(a["bar"]) * sec_per_bar,
+                "end_sec": float(b["bar"]) * sec_per_bar,
+                "integrated_lufs": float(a["lufs"]),
+            })
+        session_console.record_sections(
+            {"sections": spans, "reference": {"sections": reference}},
+            bpm=bpm,
+            beats_per_bar=beats,
+        )
+    except Exception as exc:
+        log.debug("Session Console energy curve not recorded: %s", exc)
 
 
 def register(tools: ToolRegistrar) -> None:
@@ -746,10 +832,13 @@ def register(tools: ToolRegistrar) -> None:
         """
         from .. import paths
 
-        def _work() -> dict[str, Any]:
+        def _work(check_cancelled: Callable[[], None]) -> dict[str, Any]:
             from ..sample_library import index_samples
 
-            return index_samples(folders=folders, max_files=max_files, prune_missing=prune_missing)
+            return _call_cancellable(
+                index_samples, check_cancelled,
+                folders=folders, max_files=max_files, prune_missing=prune_missing,
+            )
 
         return _run_maybe_background(
             background=background,
@@ -864,10 +953,13 @@ def register(tools: ToolRegistrar) -> None:
         src_p = Path(path).expanduser()
         target_dir = Path(output_dir).expanduser() if output_dir is not None else src_p.parent / f"{src_p.stem}_stems"
 
-        def _work() -> dict[str, Any]:
+        def _work(check_cancelled: Callable[[], None]) -> dict[str, Any]:
             from ..stem_separation import separate_stems
 
-            return separate_stems(path, output_dir=output_dir, backend=backend, model=model, device=device)
+            return _call_cancellable(
+                separate_stems, check_cancelled,
+                path, output_dir=output_dir, backend=backend, model=model, device=device,
+            )
 
         return _run_maybe_background(
             background=background,
@@ -958,9 +1050,10 @@ def register(tools: ToolRegistrar) -> None:
             stems_p = Path(stems_dir).expanduser() if stems_dir is not None else flp_p.parent / f"{flp_p.stem}_stems"
             conflict = [str(flp_p), str(stems_p)]
 
-        def _work() -> dict[str, Any]:
+        def _work(check_cancelled: Callable[[], None]) -> dict[str, Any]:
             from ..stem_separation import remix_audio_to_flp
 
+            check_cancelled()
             return remix_audio_to_flp(
                 audio_path,
                 output_flp,
@@ -1259,13 +1352,15 @@ def register(tools: ToolRegistrar) -> None:
         """
         from .. import song_arranger
 
-        return song_arranger.extract_audio_structure(
+        result = song_arranger.extract_audio_structure(
             audio_path,
             bpm=bpm,
             min_section_bars=min_section_bars,
             max_sections=max_sections,
             beats_per_bar=beats_per_bar,
         )
+        _record_structure_energy(result)  # feeds the Session Console energy chart
+        return result
 
     @tools.read("Match Acapella Key and BPM to Beat")
     def audio_acapella_match(

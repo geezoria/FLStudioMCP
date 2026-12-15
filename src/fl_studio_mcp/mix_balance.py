@@ -308,15 +308,39 @@ def _bridge_call(call_bridge: Any, action: str, **params: Any) -> dict[str, Any]
     raise TypeError("call_bridge must be callable `(action, **params)` or expose `.call(action, **params)`")
 
 
-def _bridge_batch(call_bridge: Any, edits: list[tuple[str, dict[str, Any]]]) -> None:
+def _bridge_batch(call_bridge: Any, edits: list[tuple[str, dict[str, Any]]]) -> list[str]:
+    """Run `edits` (batched when supported) and return one message per failed edit.
+
+    Every ``call_batch`` item's ``ok`` field is inspected: the bridge reports a failed
+    action as ``{"ok": False, "error": ...}`` without raising. Sequential fallbacks
+    continue after a failure so one bad edit never skips the remaining restores.
+    """
+    failures: list[str] = []
     if not edits:
-        return
+        return failures
     if hasattr(call_bridge, "call_batch") and callable(call_bridge.call_batch):
         for offset in range(0, len(edits), 16):
-            call_bridge.call_batch(edits[offset:offset + 16])
+            chunk = edits[offset:offset + 16]
+            try:
+                results = call_bridge.call_batch(chunk)
+            except Exception as exc:  # noqa: BLE001 - surfaced as a restore warning
+                failures.extend(f"{action}({params}) failed: {exc}" for action, params in chunk)
+                continue
+            if not isinstance(results, list):
+                continue
+            for (action, params), item in zip(chunk, results):
+                if isinstance(item, dict) and item.get("ok") is False:
+                    failures.append(f"{action}({params}) failed: {item.get('error') or 'unknown error'}")
     else:
         for action, params in edits:
-            _bridge_call(call_bridge, action, **params)
+            try:
+                res = _bridge_call(call_bridge, action, **params)
+            except Exception as exc:  # noqa: BLE001 - surfaced as a restore warning
+                failures.append(f"{action}({params}) failed: {exc}")
+                continue
+            if isinstance(res, dict) and res.get("ok") is False:
+                failures.append(f"{action}({params}) failed: {res.get('error') or 'unknown error'}")
+    return failures
 
 
 def _invoke_capture(
@@ -348,9 +372,13 @@ def _invoke_capture(
         raise RuntimeError(str(cap.get("error") or "Live audio capture failed"))
 
     prov = cap.get("capture_provenance")
-    if strict_fl_only and isinstance(prov, dict) and prov.get("isolated_to_fl") is False:
+    if strict_fl_only and not (isinstance(prov, dict) and prov.get("isolated_to_fl") is True):
+        if isinstance(prov, dict) and prov.get("isolated_to_fl") is False:
+            detail = "capture_provenance.isolated_to_fl=False"
+        else:
+            detail = "capture_provenance is missing or does not prove isolated_to_fl=True"
         raise RuntimeError(
-            "Live capture was not isolated to FL Studio (capture_provenance.isolated_to_fl=False) "
+            f"Live capture was not isolated to FL Studio ({detail}) "
             "while strict_fl_only=True. Refusing to trust potentially mixed desktop/browser audio."
         )
     return cap
@@ -426,7 +454,7 @@ def _normalize_wav_peak(wav_path: Path, target_db: float) -> float:
     os.close(fd)
     tmp_path = Path(tmp)
     try:
-        sf.write(str(tmp_path), normalized, sr, subtype="FLOAT")
+        sf.write(str(tmp_path), normalized, sr, subtype="PCM_24")
         os.replace(tmp_path, wav_path)
     except BaseException:
         tmp_path.unlink(missing_ok=True)
@@ -1052,87 +1080,136 @@ def _snapshot_transport_and_section(
     call_bridge: Any,
     start_bar: float | None,
     end_bar: float | None,
+    state: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Capture original transport/selection state and configure bar range when requested."""
+    """Capture original transport/selection state and configure bar range when requested.
+
+    ``state`` is caller-owned and filled in *incrementally*: each change is recorded
+    right after it succeeds, so if a later step (e.g. ``arrangement.setSelection``)
+    raises, the caller's ``finally`` can still restore everything already changed.
+    ``stopped_transport`` is True only when this snapshot actually stopped playback.
+    """
+    if state is None:
+        state = {}
     status = _bridge_call(call_bridge, "transport.status") or {}
     if status.get("is_recording"):
         raise ValueError("Stop recording in FL Studio before running live solo capture")
 
-    state: dict[str, Any] = {
+    state.update({
         "was_playing": bool(status.get("is_playing")),
         "orig_position_ticks": status.get("position_ticks"),
         "orig_loop_mode": status.get("loop_mode"),
         "selection": None,
         "start_tick": None,
+        "stopped_transport": False,
         "modified_selection": False,
         "modified_loop_mode": False,
-    }
+    })
     if start_bar is not None or end_bar is not None:
         selection = _bridge_call(call_bridge, "arrangement.selectionStatus") or {}
         state["selection"] = selection
         if state["was_playing"]:
             _bridge_call(call_bridge, "transport.stop")
+            state["stopped_transport"] = True
         if state["orig_loop_mode"] and state["orig_loop_mode"] != "song":
-            _bridge_call(call_bridge, "transport.setLoopMode", mode="song")
+            # Mark before calling: a raised-but-applied change must still be undone.
             state["modified_loop_mode"] = True
+            _bridge_call(call_bridge, "transport.setLoopMode", mode="song")
         if selection.get("can_set"):
+            state["modified_selection"] = True
             if end_bar is None:
                 _bridge_call(call_bridge, "arrangement.clearSelection")
             else:
                 _bridge_call(call_bridge, "arrangement.setSelection", start_bar=start_bar, end_bar=end_bar)
-            state["modified_selection"] = True
         ticks_per_bar = selection.get("ticks_per_bar") or 384
         state["start_tick"] = round((float(start_bar or 1.0) - 1.0) * float(ticks_per_bar))
     return state
 
 
-def _restore_transport_and_section(call_bridge: Any, state: dict[str, Any] | None) -> None:
-    if not state:
-        return
+def _restore_step(warnings: list[str], label: str, fn: Callable[[], Any]) -> None:
+    """Run one restore step in isolation and record a warning when it fails."""
     try:
-        sel = state.get("selection")
-        if state.get("modified_selection") and isinstance(sel, dict):
-            if sel.get("active"):
-                _bridge_call(
-                    call_bridge,
-                    "arrangement.setSelection",
-                    start_tick=sel["start_tick"],
-                    end_tick=sel["end_tick"],
-                )
-            else:
-                _bridge_call(call_bridge, "arrangement.clearSelection")
-        if state.get("modified_loop_mode") and state.get("orig_loop_mode"):
-            _bridge_call(call_bridge, "transport.setLoopMode", mode=state["orig_loop_mode"])
-        if state.get("orig_position_ticks") is not None:
-            _bridge_call(call_bridge, "transport.setPosition", unit="ticks", position=state["orig_position_ticks"])
-        if state.get("was_playing"):
-            _bridge_call(call_bridge, "transport.start")
-    except Exception:
-        log.warning("Failed restoring FL transport/selection state", exc_info=True)
+        res = fn()
+    except Exception as exc:  # noqa: BLE001 - every restore step must run
+        log.warning("Restore step %s failed", label, exc_info=True)
+        warnings.append(f"{label} failed: {exc}")
+        return
+    if isinstance(res, dict) and res.get("ok") is False:
+        warnings.append(f"{label} failed: {res.get('error') or 'unknown error'}")
+
+
+def _restore_transport_and_section(call_bridge: Any, state: dict[str, Any] | None) -> list[str]:
+    """Restore selection, loop mode, position and playback; return one warning per failed step.
+
+    The transport is restarted only when the snapshot itself stopped it *and* FL is not
+    already playing (``transport.start`` toggles play/pause, so blindly calling it would
+    pause a song that is playing). The playhead is not moved while a song we never
+    stopped keeps playing.
+    """
+    warnings: list[str] = []
+    if not state:
+        return warnings
+    sel = state.get("selection")
+    if state.get("modified_selection") and isinstance(sel, dict):
+        if sel.get("active") and sel.get("start_tick") is not None and sel.get("end_tick") is not None:
+            _restore_step(warnings, "arrangement.setSelection", lambda: _bridge_call(
+                call_bridge,
+                "arrangement.setSelection",
+                start_tick=sel["start_tick"],
+                end_tick=sel["end_tick"],
+            ))
+        else:
+            _restore_step(warnings, "arrangement.clearSelection",
+                          lambda: _bridge_call(call_bridge, "arrangement.clearSelection"))
+    if state.get("modified_loop_mode") and state.get("orig_loop_mode"):
+        _restore_step(warnings, "transport.setLoopMode",
+                      lambda: _bridge_call(call_bridge, "transport.setLoopMode", mode=state["orig_loop_mode"]))
+    stopped = bool(state.get("stopped_transport"))
+    if state.get("orig_position_ticks") is not None and (stopped or not state.get("was_playing")):
+        _restore_step(warnings, "transport.setPosition", lambda: _bridge_call(
+            call_bridge, "transport.setPosition", unit="ticks", position=state["orig_position_ticks"],
+        ))
+    if stopped:
+        try:
+            status = _bridge_call(call_bridge, "transport.status") or {}
+        except Exception as exc:  # noqa: BLE001
+            status = None
+            warnings.append(f"transport.status failed: {exc}")
+        if isinstance(status, dict) and not status.get("is_playing"):
+            _restore_step(warnings, "transport.start", lambda: _bridge_call(call_bridge, "transport.start"))
+    return warnings
 
 
 def _restore_mixer_solo_mute(
     call_bridge: Any,
     orig_states: dict[int, tuple[bool, bool]],
     last_soloed: int | None,
-) -> None:
-    """Unconditionally restore original solo/mute states for every mixer track."""
-    if last_soloed is None:
-        return
+) -> list[str]:
+    """Unconditionally restore original solo/mute states for every mixer track.
+
+    ``orig_states`` is always reapplied (even when no track was recorded as soloed,
+    e.g. when ``mixer.solo`` raised after FL applied it). Returns one warning per
+    failed step.
+    """
+    warnings: list[str] = []
+    if last_soloed is not None:
+        _restore_step(warnings, f"mixer.solo(track={last_soloed}, solo=False)",
+                      lambda: _bridge_call(call_bridge, "mixer.solo", track=last_soloed, solo=False))
+    restore_edits: list[tuple[str, dict[str, Any]]] = [
+        ("mixer.solo", {"track": idx, "solo": True})
+        for idx, (_muted, soloed) in sorted(orig_states.items())
+        if soloed
+    ]
+    restore_edits.extend(
+        ("mixer.mute", {"track": idx, "muted": muted})
+        for idx, (muted, _soloed) in sorted(orig_states.items())
+    )
     try:
-        _bridge_call(call_bridge, "mixer.solo", track=last_soloed, solo=False)
-        restore_edits: list[tuple[str, dict[str, Any]]] = [
-            ("mixer.solo", {"track": idx, "solo": True})
-            for idx, (_muted, soloed) in sorted(orig_states.items())
-            if soloed
-        ]
-        restore_edits.extend(
-            ("mixer.mute", {"track": idx, "muted": muted})
-            for idx, (muted, _soloed) in sorted(orig_states.items())
-        )
-        _bridge_batch(call_bridge, restore_edits)
-    except Exception:
+        warnings.extend(_bridge_batch(call_bridge, restore_edits))
+    except Exception as exc:  # noqa: BLE001
         log.warning("Failed restoring mixer solo/mute state", exc_info=True)
+        warnings.append(f"mixer solo/mute restore failed: {exc}")
+    return warnings
 
 
 def _capture_with_transport(
@@ -1290,12 +1367,13 @@ def balance_mix_live(
     for r in target_roles.values():
         role_counts[r] = role_counts.get(r, 0) + 1
 
-    transport_state: dict[str, Any] | None = None
+    transport_state: dict[str, Any] = {}
     last_soloed: int | None = None
+    restore_warnings: list[str] = []
     measured_tracks = [t for t in target_tracks if t in target_roles]
 
     try:
-        transport_state = _snapshot_transport_and_section(call_bridge, norm_start, norm_end)
+        _snapshot_transport_and_section(call_bridge, norm_start, norm_end, transport_state)
         for pos, tr_idx in enumerate(measured_tracks, start=1):
             role = target_roles[tr_idx]
             tr_info = by_idx[tr_idx]
@@ -1309,8 +1387,8 @@ def balance_mix_live(
                     "role": role,
                     "name": tr_name,
                 })
+            last_soloed = tr_idx  # before the call: a raised-but-applied solo must be undone
             _bridge_call(call_bridge, "mixer.solo", track=tr_idx, solo=True)
-            last_soloed = tr_idx
             cap = _capture_with_transport(
                 call_bridge,
                 capture_fn,
@@ -1343,8 +1421,8 @@ def balance_mix_live(
                 "silent": bool(cap.get("silent_capture") or st_lufs is None),
             }
     finally:
-        _restore_mixer_solo_mute(call_bridge, orig_states, last_soloed)
-        _restore_transport_and_section(call_bridge, transport_state)
+        restore_warnings.extend(_restore_mixer_solo_mute(call_bridge, orig_states, last_soloed))
+        restore_warnings.extend(_restore_transport_and_section(call_bridge, transport_state))
 
     plan = plan_role_balance(
         role_measurements,
@@ -1361,6 +1439,7 @@ def balance_mix_live(
             "measurements": role_measurements,
             "reference": ref_info,
             "capture_provenance": provenances,
+            "restore_warnings": restore_warnings,
         }
 
     if dry_run or not plan["adjustments"]:
@@ -1376,6 +1455,7 @@ def balance_mix_live(
             "worst_overlap": plan.get("worst_overlap"),
             "reference": ref_info,
             "capture_provenance": provenances,
+            "restore_warnings": restore_warnings,
         }
 
     # Apply bounded dB fader moves.
@@ -1418,6 +1498,7 @@ def balance_mix_live(
         "worst_overlap": plan.get("worst_overlap"),
         "reference": ref_info,
         "capture_provenance": provenances,
+        "restore_warnings": restore_warnings,
     }
 
 
@@ -1500,11 +1581,12 @@ def bounce_live_stems(
     from . import loudness
 
     stems: list[dict[str, Any]] = []
-    transport_state: dict[str, Any] | None = None
+    transport_state: dict[str, Any] = {}
     last_soloed: int | None = None
+    restore_warnings: list[str] = []
 
     try:
-        transport_state = _snapshot_transport_and_section(call_bridge, norm_start, norm_end)
+        _snapshot_transport_and_section(call_bridge, norm_start, norm_end, transport_state)
         for pos, (tr_idx, is_master) in enumerate(capture_queue, start=1):
             tr_info = by_idx[tr_idx]
             tr_name = str(tr_info.get("name") or ("Master" if is_master else f"Insert {tr_idx}"))
@@ -1521,8 +1603,8 @@ def bounce_live_stems(
                     "filename": filename,
                 })
             if not is_master:
+                last_soloed = tr_idx  # before the call: a raised-but-applied solo must be undone
                 _bridge_call(call_bridge, "mixer.solo", track=tr_idx, solo=True)
-                last_soloed = tr_idx
             cap = _capture_with_transport(
                 call_bridge,
                 capture_fn,
@@ -1552,8 +1634,8 @@ def bounce_live_stems(
                 "capture_provenance": cap.get("capture_provenance"),
             })
     finally:
-        _restore_mixer_solo_mute(call_bridge, orig_states, last_soloed)
-        _restore_transport_and_section(call_bridge, transport_state)
+        restore_warnings.extend(_restore_mixer_solo_mute(call_bridge, orig_states, last_soloed))
+        restore_warnings.extend(_restore_transport_and_section(call_bridge, transport_state))
 
     manifest = {
         "schema_version": 1,
@@ -1577,6 +1659,7 @@ def bounce_live_stems(
         "stems": stems,
         "strict_fl_only": bool(strict_fl_only),
         "normalize_db": manifest["normalize_db"],
+        "restore_warnings": restore_warnings,
     }
 
 

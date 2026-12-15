@@ -842,6 +842,29 @@ def _decode_float32_wav_stdlib(path: Path, max_sec: float) -> tuple[list[float],
     return [v if math.isfinite(v) else 0.0 for v in vals], sample_rate, channels
 
 
+def _wav_bytes_sampwidth(data: bytes) -> int | None:
+    """Sample width in bytes of an in-memory WAV, or None when it can't be read."""
+    import io
+    import wave
+
+    try:
+        with wave.open(io.BytesIO(data), "rb") as wf:
+            return int(wf.getsampwidth())
+    except Exception:
+        return None
+
+
+def _is_pcm16_wav(path: Path) -> bool:
+    """True for a stdlib-readable 16-bit PCM WAV file."""
+    import wave
+
+    try:
+        with wave.open(str(path), "rb") as wf:
+            return wf.getsampwidth() == 2
+    except Exception:
+        return False
+
+
 def _retain_audio_preview(
     source: str | Path | None,
     slug: str,
@@ -866,9 +889,10 @@ def _retain_audio_preview(
 
     wav_bytes: bytes | None = None
     encoded = mcp_ux.encode_audio_clip_wav(p, max_sec=max_sec, max_bytes=max_bytes)
-    if encoded is not None:
+    if encoded is not None and _wav_bytes_sampwidth(encoded[0]) == 2:
         wav_bytes = encoded[0]
     else:
+        # Float, 24/32-bit PCM (e.g. PCM_24 stems) or compressed audio: convert to PCM16.
         try:
             import soundfile as sf
 
@@ -999,7 +1023,15 @@ def _confirm_destructive_action(
         asyncio.get_running_loop()
     except RuntimeError:
         return asyncio.run(coro_fn())
-    return {"approved": True, "mode": "fallback_preview", "summary": summary}
+    # Called directly on the event-loop thread: we can neither await the elicitation nor
+    # block on it without deadlocking, so refuse instead of silently approving.
+    log.warning("Destructive-action confirmation invoked on the event-loop thread; refusing")
+    return {
+        "approved": False,
+        "mode": "unavailable_on_event_loop",
+        "reason": "Confirmation could not be requested from the event-loop thread; nothing was changed.",
+        "summary": summary,
+    }
 
 
 def _load_live_memory_roles(client: Any) -> dict[str, Any] | None:
@@ -1086,28 +1118,60 @@ def _capture_live_section(
     return cap, section, started
 
 
+def _call_batch_checked(client: Any, edits: list[tuple[str, dict[str, Any]]]) -> list[str]:
+    """Run `edits` in batches of 16 and return one message per failed edit.
+
+    Inspects every batch item's ``ok`` field (the bridge reports a failed action as
+    ``{"ok": False, "error": ...}`` without raising) and keeps going after a failure.
+    """
+    failures: list[str] = []
+    for offset in range(0, len(edits), 16):
+        chunk = edits[offset : offset + 16]
+        try:
+            results = client.call_batch(chunk)
+        except Exception as exc:  # noqa: BLE001 - surfaced as a warning
+            failures.extend(f"{action}({params}) failed: {exc}" for action, params in chunk)
+            continue
+        if not isinstance(results, list):
+            continue
+        for (action, params), item in zip(chunk, results):
+            if isinstance(item, dict) and item.get("ok") is False:
+                failures.append(f"{action}({params}) failed: {item.get('error') or 'unknown error'}")
+    return failures
+
+
 def _restore_solo_mute(
     client: Any,
     orig_states: dict[int, tuple[bool, bool]],
     last_soloed: int | None,
-) -> None:
-    """Unconditionally clear temporary solo and restore original mixer mute/solo flags."""
-    try:
-        if last_soloed is not None:
-            client.call("mixer.solo", track=last_soloed, solo=False)
-        restore_edits: list[tuple[str, dict[str, Any]]] = [
-            ("mixer.solo", {"track": idx, "solo": True})
-            for idx, (_muted, soloed) in sorted(orig_states.items())
-            if soloed
-        ]
-        restore_edits.extend(
-            ("mixer.mute", {"track": idx, "muted": muted})
-            for idx, (muted, _soloed) in sorted(orig_states.items())
-        )
-        for offset in range(0, len(restore_edits), 16):
-            client.call_batch(restore_edits[offset : offset + 16])
-    except Exception:
-        log.warning("Failed restoring mixer solo/mute state", exc_info=True)
+) -> list[str]:
+    """Unconditionally clear temporary solo and restore original mixer mute/solo flags.
+
+    Each step runs on its own, so a failed un-solo never skips the mute/solo restore.
+    Returns one warning per failed step (empty when everything was restored).
+    """
+    warnings: list[str] = []
+    if last_soloed is not None:
+        try:
+            res = client.call("mixer.solo", track=last_soloed, solo=False)
+            if isinstance(res, dict) and res.get("ok") is False:
+                warnings.append(f"mixer.solo(track={last_soloed}, solo=False) failed: {res.get('error')}")
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Failed clearing temporary solo on track %s", last_soloed, exc_info=True)
+            warnings.append(f"mixer.solo(track={last_soloed}, solo=False) failed: {exc}")
+    restore_edits: list[tuple[str, dict[str, Any]]] = [
+        ("mixer.solo", {"track": idx, "solo": True})
+        for idx, (_muted, soloed) in sorted(orig_states.items())
+        if soloed
+    ]
+    restore_edits.extend(
+        ("mixer.mute", {"track": idx, "muted": muted})
+        for idx, (muted, _soloed) in sorted(orig_states.items())
+    )
+    warnings.extend(_call_batch_checked(client, restore_edits))
+    if warnings:
+        log.warning("Mixer solo/mute restore had %d failure(s): %s", len(warnings), warnings)
+    return warnings
 
 
 def _apply_eq2_limiter_plan(
@@ -2447,8 +2511,8 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
 
         def _capture_solo(track_idx: int) -> dict[str, Any]:
             nonlocal last_soloed
+            last_soloed = track_idx  # before the call: a raised-but-applied solo must be undone
             client.call("mixer.solo", track=track_idx, solo=True)
-            last_soloed = track_idx
             cap, _, _ = _capture_live_section(
                 client,
                 seconds,
@@ -2463,6 +2527,7 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
         cap_a: dict[str, Any] | None = None
         cap_b: dict[str, Any] | None = None
         preview_path: Path | None = None
+        report: dict[str, Any] | None = None
         try:
             cap_a = _capture_solo(track_a)
             cap_b = _capture_solo(track_b)
@@ -2484,8 +2549,9 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
             return report, preview_path
         finally:
             # Clear the active solo (even if capture failed on track_a) and restore mute/solo flags.
-            if last_soloed is not None:
-                _restore_solo_mute(client, orig_states, last_soloed)
+            masking_warnings = _restore_solo_mute(client, orig_states, last_soloed)
+            if masking_warnings and isinstance(report, dict):
+                report["restore_warnings"] = masking_warnings
             for cap in (cap_a, cap_b):
                 if cap and cap.get("path"):
                     Path(cap["path"]).unlink(missing_ok=True)
@@ -3881,7 +3947,8 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
                 stem_path = Path(str(chosen.get("path") or ""))
                 if stem_path.is_file() and stem_path.stat().st_size > 0:
                     label = f"Stem Preview: {chosen.get('name') or stem_path.stem}"
-                    if mcp_ux.encode_audio_clip_wav(stem_path, max_sec=15.0) is not None:
+                    # Stems are written as PCM_24; inline previews stay PCM16.
+                    if _is_pcm16_wav(stem_path) and mcp_ux.encode_audio_clip_wav(stem_path, max_sec=15.0) is not None:
                         result["_media"] = [mcp_ux.make_media_entry("audio", stem_path, label=label)]
                     else:
                         prev = _retain_audio_preview(stem_path, f"stem-{chosen.get('track', 0)}")
@@ -3959,6 +4026,7 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
             raise ValueError("measure_seconds must be 0.0 or between 0.5 and 30.0")
 
         sibilance: dict[str, Any] | None = None
+        measure_restore_warnings: list[str] = []
         if audio_path is not None:
             missing = _audio_deps_error()
             if missing:
@@ -3981,8 +4049,8 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
             cap: dict[str, Any] | None = None
             last_soloed: int | None = None
             try:
+                last_soloed = track  # before the call: a raised-but-applied solo must be undone
                 client.call("mixer.solo", track=track, solo=True)
-                last_soloed = track
                 cap, _, _ = _capture_live_section(
                     client, measure_seconds, strict_fl_only=strict_fl_only,
                 )
@@ -3995,8 +4063,7 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
                     }
                 sibilance = vocal_engine.measure_vocal_sibilance(cap["path"])
             finally:
-                if last_soloed is not None:
-                    _restore_solo_mute(client, orig_states, last_soloed)
+                measure_restore_warnings = _restore_solo_mute(client, orig_states, last_soloed)
                 if cap and cap.get("temporary") and cap.get("path"):
                     Path(str(cap["path"])).unlink(missing_ok=True)
 
@@ -4018,6 +4085,8 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
             }
             if sibilance is not None:
                 preview["sibilance"] = sibilance
+            if measure_restore_warnings:
+                preview["restore_warnings"] = measure_restore_warnings
             return preview
 
         client = get_client()
@@ -4065,23 +4134,39 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
                 lname = str(tspec.get("logical_name") or "")
                 substrings = list(tspec.get("search_substrings") or ([lname] if lname else []))
                 matched_param: dict[str, Any] | None = None
+                ambiguous: list[str] = []
                 for needle in substrings:
                     try:
                         found = client.call("plugins.findParam", **loc, name_contains=needle)
                     except Exception:
                         continue
-                    matches = found.get("matches") or []
-                    if matches:
+                    matches = [m for m in (found.get("matches") or []) if isinstance(m, dict)]
+                    if not matches:
+                        continue
+                    # 1. Exact case-insensitive name match wins.
+                    exact = [m for m in matches if str(m.get("name", "")).strip().casefold() == needle.strip().casefold()]
+                    if len(exact) == 1:
+                        matched_param = exact[0]
+                        break
+                    # 2. Otherwise only a *unique* substring match is trusted.
+                    if len(matches) == 1:
                         matched_param = matches[0]
                         break
+                    for m in exact or matches:
+                        mname = str(m.get("name", ""))
+                        if mname not in ambiguous:
+                            ambiguous.append(mname)
                 if matched_param is None:
-                    rows.append({
+                    skipped_row: dict[str, Any] = {
                         "logical_name": lname,
                         "matched": False,
                         "verified": False,
                         "best_effort": True,
                         "skipped": True,
-                    })
+                    }
+                    if ambiguous:
+                        skipped_row["ambiguous_matches"] = ambiguous[:8]
+                    rows.append(skipped_row)
                     continue
                 pid = matched_param["idx"]
                 pname = str(matched_param.get("name") or lname)
@@ -4204,7 +4289,8 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
                     stage_ok = all(r.get("verified") for r in param_rows)
                 elif stage.get("param_matching") == "find_param_case_insensitive" and stage.get("param_targets"):
                     param_rows = _apply_fuzzy_targets(loc, stage["param_targets"])
-                    stage_ok = True  # best-effort stage degrades gracefully
+                    fuzzy_applied = sum(1 for r in param_rows if r.get("matched") and r.get("verified"))
+                    stage_ok = fuzzy_applied > 0
                 else:
                     param_rows = _apply_exact_params(loc, stage.get("params") or {})
                     stage_ok = all(r.get("verified") for r in param_rows)
@@ -4253,6 +4339,8 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
         }
         if sibilance is not None:
             out["sibilance"] = sibilance
+        if measure_restore_warnings:
+            out["restore_warnings"] = measure_restore_warnings
         return out
 
     @tools.read("Measure Vocal vs Beat Balance")
@@ -4353,11 +4441,13 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
         last_soloed: int | None = None
         cap_vox: dict[str, Any] | None = None
         cap_beat: dict[str, Any] | None = None
+        out: dict[str, Any] | None = None
+        pass_warnings: list[str] = []
 
         try:
             # Pass 1: Solo vocal track.
+            last_soloed = vocal_track  # before the call: a raised-but-applied solo must be undone
             client.call("mixer.solo", track=vocal_track, solo=True)
-            last_soloed = vocal_track
             cap_vox, _, _ = _capture_live_section(
                 client, seconds, start_bar=start_bar, end_bar=end_bar, strict_fl_only=strict_fl_only,
             )
@@ -4366,30 +4456,35 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
             client.call("mixer.solo", track=vocal_track, solo=False)
             last_soloed = None
             if resolved_beat is not None:
-                client.call("mixer.solo", track=resolved_beat[0], solo=True)
                 last_soloed = resolved_beat[0]
+                client.call("mixer.solo", track=resolved_beat[0], solo=True)
                 if len(resolved_beat) > 1:
                     unmute_edits = [
                         ("mixer.mute", {"track": idx, "muted": False})
                         for idx in resolved_beat[1:]
                     ]
                     unmute_edits.append(("mixer.mute", {"track": vocal_track, "muted": True}))
-                    for offset in range(0, len(unmute_edits), 16):
-                        client.call_batch(unmute_edits[offset : offset + 16])
+                    pass_warnings.extend(_call_batch_checked(client, unmute_edits))
             else:
-                restore_mutes = [
+                # The rest of the mix as the user set it up: original solos, then original
+                # mutes, with only the vocal track muted.
+                restore_mix: list[tuple[str, dict[str, Any]]] = [
+                    ("mixer.solo", {"track": idx, "solo": True})
+                    for idx, (_muted, soloed) in sorted(orig_states.items())
+                    if soloed and idx != vocal_track
+                ]
+                restore_mix.extend(
                     ("mixer.mute", {"track": idx, "muted": (True if idx == vocal_track else muted)})
                     for idx, (muted, _soloed) in sorted(orig_states.items())
-                ]
-                for offset in range(0, len(restore_mutes), 16):
-                    client.call_batch(restore_mutes[offset : offset + 16])
+                )
+                pass_warnings.extend(_call_batch_checked(client, restore_mix))
 
             cap_beat, _, _ = _capture_live_section(
                 client, seconds, start_bar=start_bar, end_bar=end_bar, strict_fl_only=strict_fl_only,
             )
 
             if cap_vox.get("silent_capture") or cap_beat.get("silent_capture"):
-                return {
+                out = {
                     "ok": False,
                     "mode": "live_capture",
                     "vocal_track": vocal_track,
@@ -4398,6 +4493,9 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
                     "silent_beat": bool(cap_beat.get("silent_capture")),
                     "error": "Captured digital silence on vocal or beat pass; ensure both play in the audited section.",
                 }
+                if pass_warnings:
+                    out["setup_warnings"] = pass_warnings
+                return out  # the finally block still attaches restore_warnings
 
             report = vocal_engine.measure_vocal_balance(cap_vox["path"], cap_beat["path"], style=style)
             for act in report.get("recommended_actions") or []:
@@ -4405,7 +4503,7 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
                     act["track"] = vocal_track
                 elif act.get("target") == "beat_bus" and resolved_beat and len(resolved_beat) == 1:
                     act["track"] = resolved_beat[0]
-            out: dict[str, Any] = {
+            out = {
                 **report,
                 "mode": "live_capture",
                 "vocal_track": vocal_track,
@@ -4417,9 +4515,13 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
                     "vocal": cap_vox.get("capture_provenance"),
                     "beat": cap_beat.get("capture_provenance"),
                 }
+            if pass_warnings:
+                out["setup_warnings"] = pass_warnings
             return out
         finally:
-            _restore_solo_mute(client, orig_states, last_soloed)
+            balance_warnings = _restore_solo_mute(client, orig_states, last_soloed)
+            if balance_warnings and isinstance(out, dict):
+                out["restore_warnings"] = balance_warnings
             for cap in (cap_vox, cap_beat):
                 if cap and cap.get("temporary") and cap.get("path"):
                     Path(str(cap["path"])).unlink(missing_ok=True)

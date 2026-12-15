@@ -1176,7 +1176,18 @@ def converge_eq2_master(
     iterations: list[dict[str, Any]] = []
     rolled_back = False
     rollback_reason: str | None = None
+    loop_rollback_error: str | None = None
     converged = False
+
+    def _rollback(cp: str) -> tuple[bool, str | None]:
+        """Restore `cp`; `(ok, error)` honours a structured ``{"ok": False}`` reply."""
+        try:
+            rb = restore_checkpoint_fn(cp)
+        except Exception as rb_exc:  # noqa: BLE001 - surfaced as rollback_error
+            return False, str(rb_exc) or type(rb_exc).__name__
+        if isinstance(rb, dict) and not bool(rb.get("ok", True)):
+            return False, str(rb.get("error") or "checkpoint restore failed")
+        return True, None
 
     try:
         for step in range(1, max_iterations + 1):
@@ -1190,16 +1201,18 @@ def converge_eq2_master(
                 save_undo=(step == 1),
             )
             if not apply_res.get("ok"):
-                restore_checkpoint_fn(best_cp)
-                rolled_back = True
+                rolled_back, loop_rollback_error = _rollback(best_cp)
                 rollback_reason = "apply_failed"
-                iterations.append({
+                failed_entry: dict[str, Any] = {
                     "iteration": step,
                     "applied": apply_res,
                     "improved": False,
                     "rolled_back_to": best_cp,
                     "rollback_reason": rollback_reason,
-                })
+                }
+                if loop_rollback_error is not None:
+                    failed_entry["rollback_error"] = loop_rollback_error
+                iterations.append(failed_entry)
                 break
 
             next_plan, step_prov = _measure_step()
@@ -1251,22 +1264,15 @@ def converge_eq2_master(
                     rollback_reason = "spectral_error_degraded"
                 else:
                     rollback_reason = "no_improvement"
-                restore_checkpoint_fn(best_cp)
-                rolled_back = True
+                rolled_back, loop_rollback_error = _rollback(best_cp)
                 entry["rolled_back_to"] = best_cp
                 entry["rollback_reason"] = rollback_reason
+                if loop_rollback_error is not None:
+                    entry["rollback_error"] = loop_rollback_error
                 iterations.append(entry)
                 break
     except Exception as exc:  # noqa: BLE001
-        rollback_ok = False
-        rollback_error: str | None = None
-        try:
-            rb = restore_checkpoint_fn(best_cp)
-            rollback_ok = bool(rb.get("ok", True)) if isinstance(rb, dict) else True
-            if not rollback_ok and isinstance(rb, dict):
-                rollback_error = str(rb.get("error") or "checkpoint restore failed")
-        except Exception as rb_exc:  # noqa: BLE001
-            rollback_error = str(rb_exc)
+        rollback_ok, rollback_error = _rollback(best_cp)
         err_out: dict[str, Any] = {
             "ok": False,
             "master_track": master_track,
@@ -1284,8 +1290,8 @@ def converge_eq2_master(
             err_out["rollback_error"] = rollback_error
         return err_out
 
-    return {
-        "ok": True,
+    result: dict[str, Any] = {
+        "ok": loop_rollback_error is None,
         "master_track": master_track,
         "target": baseline_plan["eq"]["target"],
         "initial_checkpoint": initial_cp,
@@ -1304,6 +1310,9 @@ def converge_eq2_master(
         "iterations": iterations,
         "last_provenance": last_provenance,
     }
+    if loop_rollback_error is not None:
+        result["rollback_error"] = loop_rollback_error
+    return result
 
 
 # ---------------------------------------------------------------------------

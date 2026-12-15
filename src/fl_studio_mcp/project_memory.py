@@ -13,6 +13,7 @@ instead of guessing from names each time. Roles the user confirmed are
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import logging
 import math
@@ -20,6 +21,7 @@ import os
 import re
 import statistics
 import tempfile
+import threading
 import time
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
@@ -297,6 +299,26 @@ def load_memory(flp_path: str | os.PathLike | None = None, *, project_name: str 
         return default_memory(project_name, flp_path)
 
 
+_REPLACE_RETRY_DELAYS_SEC = (0.02, 0.04, 0.06, 0.08, 0.1)
+
+
+def _replace_with_retry(src: str, dst: Path) -> None:
+    """``os.replace`` that retries Windows sharing violations (AV scanners, indexers, readers).
+
+    On Windows a destination briefly held open by another process raises
+    ``PermissionError``; retry up to five times with a short backoff (20..100 ms).
+    """
+    for attempt, delay in enumerate((*_REPLACE_RETRY_DELAYS_SEC, None)):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if delay is None:
+                raise
+            log.debug("os.replace(%s) hit PermissionError (attempt %d); retrying", dst, attempt + 1)
+            time.sleep(delay)
+
+
 def _atomic_write_text(target: Path, text: str) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
@@ -305,7 +327,7 @@ def _atomic_write_text(target: Path, text: str) -> None:
             fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp, target)
+        _replace_with_retry(tmp, target)
     except BaseException:
         try:
             os.unlink(tmp)
@@ -725,8 +747,17 @@ def default_producer_profile() -> dict[str, Any]:
             "kept_count": 0,
             "rolled_back_count": 0,
             "last_learned_at": None,
+            # Fingerprint -> "k" (kept) / "r" (rolled back) of journal entries already
+            # learned, so `learn_from_journal` is idempotent. Capped, oldest first.
+            "processed_entries": {},
         },
     }
+
+
+# Most journal entries a profile remembers as already learned.
+_MAX_PROCESSED_ENTRIES = 2000
+# Serializes every producer-profile load-merge-write within this process.
+_PROFILE_LOCK = threading.Lock()
 
 
 def _resolve_profile_path(path: str | os.PathLike | None) -> Path:
@@ -817,6 +848,14 @@ def _normalize_profile(data: Any) -> dict[str, Any]:
                     pass
         if "last_learned_at" in stats:
             out["journal_stats"]["last_learned_at"] = _json_safe(stats["last_learned_at"])
+        processed = stats.get("processed_entries")
+        if isinstance(processed, dict):
+            clean_processed = {
+                str(k): v for k, v in processed.items() if isinstance(k, str) and v in ("k", "r")
+            }
+            if len(clean_processed) > _MAX_PROCESSED_ENTRIES:
+                clean_processed = dict(list(clean_processed.items())[-_MAX_PROCESSED_ENTRIES:])
+            out["journal_stats"]["processed_entries"] = clean_processed
 
     return out
 
@@ -935,6 +974,12 @@ def update_producer_profile(updates: dict[str, Any], path: Path | None = None) -
     """Merge ``updates`` into the global producer profile and write it atomically."""
     if not isinstance(updates, dict):
         raise ValueError("updates must be a dict")
+    with _PROFILE_LOCK:
+        return _update_producer_profile_locked(updates, path)
+
+
+def _update_producer_profile_locked(updates: dict[str, Any], path: Path | None) -> dict[str, Any]:
+    """Load, merge and write the profile; the caller holds ``_PROFILE_LOCK``."""
     target = _resolve_profile_path(path)
     current = load_producer_profile(target)
     read_error = current.get(READ_ERROR_KEY)
@@ -955,11 +1000,70 @@ def _ranked_preferences(kept: Counter[str], rejected: Counter[str]) -> tuple[lis
     return preferred, avoided
 
 
+# Journal strategies that never changed the project: nothing to learn from them.
+_NON_MUTATING_STRATEGIES = frozenset({"noop", "read_only"})
+
+
+def _journal_fingerprint(entry: dict[str, Any], seen: Counter[str]) -> str:
+    """Stable identity of a journal entry, independent of its later ``rolled_back`` flag.
+
+    Uses ``id``/``timestamp``/``tool``/``args``; identical entries without an id or
+    timestamp are told apart by their occurrence number within the batch, so a repeated
+    call with the same journal maps every entry to the same fingerprint.
+    """
+    basis = json.dumps(
+        {
+            "id": _json_safe(entry.get("id")),
+            "timestamp": _json_safe(entry.get("timestamp")),
+            "tool": str(entry.get("tool") or ""),
+            "args": _json_safe(entry.get("args") if isinstance(entry.get("args"), dict) else {}),
+        },
+        sort_keys=True,
+        ensure_ascii=True,
+        default=str,
+    )
+    seen[basis] += 1
+    if entry.get("id") is None and entry.get("timestamp") is None:
+        basis = f"{basis}#{seen[basis]}"
+    return hashlib.sha1(basis.encode("utf-8")).hexdigest()[:16]
+
+
+def _merge_pref_avoid(
+    new_pref: list[str],
+    new_avoid: list[str],
+    old_pref: list[str],
+    old_avoid: list[str],
+    name: str,
+) -> tuple[list[str], list[str]]:
+    """Merge learned preferences so one item never sits in both lists (newest evidence wins)."""
+    pref_cf = {p.casefold() for p in new_pref}
+    avoid_cf = {a.casefold() for a in new_avoid}
+    preferred = _str_list([*new_pref, *(p for p in old_pref if p.casefold() not in avoid_cf)], f"preferred_{name}")
+    avoided = _str_list([*new_avoid, *(a for a in old_avoid if a.casefold() not in pref_cf)], f"avoided_{name}")
+    return preferred, avoided
+
+
 def learn_from_journal(entries: list[dict[str, Any]], path: Path | None = None) -> dict[str, Any]:
     """Extract preferred FX chains, intents, effect plugins and loudness targets by comparing
-    kept vs rolled-back Action Journal entries, and persist them into the global producer profile."""
+    kept vs rolled-back Action Journal entries, and persist them into the global producer profile.
+
+    Idempotent: entries already learned (tracked by fingerprint in
+    ``journal_stats.processed_entries``) are skipped on later calls, except that an entry
+    learned as kept and since rolled back is re-learned as a rollback. Only mutating entries
+    count: failed calls and ``noop``/``read_only`` strategies are ignored.
+    """
     if not isinstance(entries, (list, tuple)):
         raise ValueError("entries must be a list of journal entry dicts")
+    with _PROFILE_LOCK:
+        return _learn_from_journal_locked(entries, path)
+
+
+def _learn_from_journal_locked(entries: list[dict[str, Any]] | tuple, path: Path | None) -> dict[str, Any]:
+    existing = load_producer_profile(path)
+    read_error = existing.get(READ_ERROR_KEY)
+    if read_error:
+        raise OSError(f"Refusing to overwrite the producer profile: initial load failed ({read_error}); retry when readable")
+    processed: dict[str, str] = dict(existing["journal_stats"].get("processed_entries") or {})
 
     kept_chains: Counter[str] = Counter()
     rejected_chains: Counter[str] = Counter()
@@ -973,6 +1077,9 @@ def learn_from_journal(entries: list[dict[str, Any]], path: Path | None = None) 
     rejected_ceilings: list[float] = []
     kept_total = 0
     rolled_back_total = 0
+    kept_reverted = 0  # entries learned as kept earlier and rolled back since
+    skipped_already_learned = 0
+    seen: Counter[str] = Counter()
 
     for raw in entries:
         entry = raw.as_dict() if hasattr(raw, "as_dict") and callable(raw.as_dict) else raw
@@ -980,20 +1087,36 @@ def learn_from_journal(entries: list[dict[str, Any]], path: Path | None = None) 
             continue
         if entry.get("ok") is False:
             continue
+        strategy = entry.get("strategy")
+        if isinstance(strategy, str) and strategy.strip().lower() in _NON_MUTATING_STRATEGIES:
+            continue
         tool = str(entry.get("tool") or "").strip()
         args = entry.get("args") if isinstance(entry.get("args"), dict) else {}
         rolled = bool(entry.get("rolled_back", False))
+        fp = _journal_fingerprint(entry, seen)
+        previous = processed.get(fp)
+        if previous == "r" or (previous == "k" and not rolled):
+            skipped_already_learned += 1
+            continue
+        if previous == "k" and rolled:
+            kept_reverted += 1
+        processed.pop(fp, None)
+        processed[fp] = "r" if rolled else "k"  # re-insert so the newest stay in the capped ring
         if rolled:
             rolled_back_total += 1
         else:
             kept_total += 1
 
-        # FX chains (mixer_apply_chain / vocal chains)
+        # FX chains (mixer_apply_chain / mixer_vocal_chain)
         chain_name = None
         if tool == "mixer_apply_chain" and isinstance(args.get("chain"), str) and args["chain"].strip():
             chain_name = args["chain"].strip()
-        elif tool in ("vocal_apply_chain", "vocal_plan_chain") and isinstance(args.get("style"), str) and args["style"].strip():
-            chain_name = f"vocal:{args['style'].strip()}"
+        elif tool == "mixer_vocal_chain":
+            vocal_style = args.get("style")
+            if not (isinstance(vocal_style, str) and vocal_style.strip()):
+                vocal_style = args.get("preset")
+            if isinstance(vocal_style, str) and vocal_style.strip():
+                chain_name = f"vocal:{vocal_style.strip()}"
         if chain_name:
             (rejected_chains if rolled else kept_chains)[chain_name] += 1
 
@@ -1042,29 +1165,24 @@ def learn_from_journal(entries: list[dict[str, Any]], path: Path | None = None) 
     net_kept_ceil = [v for v in kept_ceilings if kept_ceil_counts[v] > rej_ceil_counts[v]]
     learned_ceiling = round(float(statistics.median(net_kept_ceil)), 2) if net_kept_ceil else None
 
-    existing = load_producer_profile(path)
+    if len(processed) > _MAX_PROCESSED_ENTRIES:
+        processed = dict(list(processed.items())[-_MAX_PROCESSED_ENTRIES:])
     updates: dict[str, Any] = {
         "journal_stats": {
-            "kept_count": existing["journal_stats"]["kept_count"] + kept_total,
+            "kept_count": max(0, existing["journal_stats"]["kept_count"] + kept_total - kept_reverted),
             "rolled_back_count": existing["journal_stats"]["rolled_back_count"] + rolled_back_total,
             "last_learned_at": _now(),
+            "processed_entries": processed,
         },
     }
-    if pref_chains:
-        updates["preferred_fx_chains"] = _str_list([*pref_chains, *existing["preferred_fx_chains"]], "preferred_fx_chains")
-    if avoid_chains:
-        updates["avoided_fx_chains"] = _str_list([*avoid_chains, *existing["avoided_fx_chains"]], "avoided_fx_chains")
-        # Remove avoided chains from preferred list if newly rejected
-        avoid_cf = {a.casefold() for a in avoid_chains}
-        base_pref = updates.get("preferred_fx_chains", existing["preferred_fx_chains"])
-        updates["preferred_fx_chains"] = [c for c in base_pref if c.casefold() not in avoid_cf]
-    if pref_intents:
-        updates["preferred_intents"] = _str_list([*pref_intents, *existing["preferred_intents"]], "preferred_intents")
-    if avoid_intents:
-        updates["avoided_intents"] = _str_list([*avoid_intents, *existing["avoided_intents"]], "avoided_intents")
-        avoid_i_cf = {a.casefold() for a in avoid_intents}
-        base_i = updates.get("preferred_intents", existing["preferred_intents"])
-        updates["preferred_intents"] = [i for i in base_i if i.casefold() not in avoid_i_cf]
+    if pref_chains or avoid_chains:
+        updates["preferred_fx_chains"], updates["avoided_fx_chains"] = _merge_pref_avoid(
+            pref_chains, avoid_chains, existing["preferred_fx_chains"], existing["avoided_fx_chains"], "fx_chains",
+        )
+    if pref_intents or avoid_intents:
+        updates["preferred_intents"], updates["avoided_intents"] = _merge_pref_avoid(
+            pref_intents, avoid_intents, existing["preferred_intents"], existing["avoided_intents"], "intents",
+        )
     if pref_effects:
         updates["preferred_plugins"] = {
             "effects": _str_list([*pref_effects, *existing["preferred_plugins"]["effects"]], "effects"),
@@ -1078,12 +1196,17 @@ def learn_from_journal(entries: list[dict[str, Any]], path: Path | None = None) 
     if defaults_patch:
         updates["defaults"] = defaults_patch
 
-    saved = update_producer_profile(updates, path=path)
+    saved = _update_producer_profile_locked(updates, path)
+    # Keep the (large) fingerprint ring on disk; report only its size to callers.
+    shown = copy.deepcopy(saved)
+    shown["journal_stats"].pop("processed_entries", None)
+    shown["journal_stats"]["processed_entries_count"] = len(saved["journal_stats"].get("processed_entries") or {})
     return {
-        **saved,
+        **shown,
         "learned": {
             "kept_entries": kept_total,
             "rolled_back_entries": rolled_back_total,
+            "already_learned_entries": skipped_already_learned,
             "preferred_fx_chains": pref_chains,
             "avoided_fx_chains": avoid_chains,
             "preferred_intents": pref_intents,

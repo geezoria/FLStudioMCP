@@ -101,8 +101,15 @@ def _audition_channel_with_wav(
     output_path: Path,
     velocity: int = 108,
     seconds: float = 1.2,
+    strict_fl_only: bool = True,
 ) -> dict[str, Any]:
-    """Trigger a test note on a channel synth, keep the captured WAV on disk, and compute tonal features."""
+    """Trigger a test note on a channel synth, keep the captured WAV on disk, and compute tonal features.
+
+    With `strict_fl_only` (default) the capture must be isolated to FL Studio's
+    process: a system-wide loopback would mix in other apps' audio, so the
+    audition is refused (`ok` False, `refused` True). The capture's
+    `capture_provenance` is returned with the features.
+    """
     from ..live_audio import capture_live
     from ..sample_library import _extract_features
 
@@ -112,7 +119,14 @@ def _audition_channel_with_wav(
     output_path.parent.mkdir(parents=True, exist_ok=True)
     client.call("channels.triggerNote", index=channel, note=int(note), velocity=velocity)
     try:
-        cap = capture_live(max(0.4, min(5.0, float(seconds))), output_path=output_path)
+        cap = capture_live(
+            max(0.4, min(5.0, float(seconds))), output_path=output_path, strict_fl_only=strict_fl_only,
+        )
+    except RuntimeError as exc:
+        if "strict_fl_only" not in str(exc):
+            raise
+        # The audition is optional: report the refusal instead of failing the tool.
+        return {"ok": False, "refused": True, "silent": None, "path": None, "error": str(exc)}
     finally:
         try:
             client.call("channels.triggerNote", index=channel, note=int(note), velocity=0)
@@ -126,6 +140,8 @@ def _audition_channel_with_wav(
         "silent": bool(cap.get("silent_capture")),
         "path": str(wav) if wav.is_file() else None,
     }
+    if isinstance(cap.get("capture_provenance"), dict):
+        out["capture_provenance"] = cap["capture_provenance"]
     try:
         feat = _extract_features(wav)
         out.update({
@@ -809,7 +825,8 @@ def register(tools: ToolRegistrar) -> None:
                 _job,
                 label="Patch Mine index",
                 conflict_paths=[str(patch_mine.default_db_path())],
-                progress_callback=mcp_ux.make_progress_forwarder(ctx),
+                # The request ends once the job is queued: no request-scoped forwarder.
+                progress_callback=None,
             )
             return {
                 "ok": True,
@@ -911,6 +928,13 @@ def register(tools: ToolRegistrar) -> None:
 
         client = get_client()
         capture_fn = None
+        # The takes store keeps only its own keys, so provenance is attached to the
+        # returned takes afterwards, matched by (label, seed, snapshot_name).
+        take_provenance: dict[tuple[str, Any, str], dict[str, Any]] = {}
+
+        def _take_key(take: dict[str, Any]) -> tuple[str, Any, str]:
+            return (str(take.get("label") or ""), take.get("seed"), str(take.get("snapshot_name") or ""))
+
         if audition:
             def _capture_plugin_take(take: dict[str, Any], *, output_dir: Path | None = None) -> dict[str, Any]:
                 from ..live_audio import capture_live
@@ -924,7 +948,7 @@ def register(tools: ToolRegistrar) -> None:
                 if location == "channel":
                     client.call("channels.triggerNote", index=index, note=int(audition_note), velocity=108)
                     try:
-                        cap = capture_live(1.2, output_path=wav_path)
+                        cap = capture_live(1.2, output_path=wav_path, strict_fl_only=True)
                     finally:
                         try:
                             client.call("channels.triggerNote", index=index, note=int(audition_note), velocity=0)
@@ -943,7 +967,7 @@ def register(tools: ToolRegistrar) -> None:
                             client.call("transport.start")
                             started = True
                             time.sleep(0.08)
-                        cap = capture_live(1.5, output_path=wav_path)
+                        cap = capture_live(1.5, output_path=wav_path, strict_fl_only=True)
                     finally:
                         if started:
                             try:
@@ -954,7 +978,13 @@ def register(tools: ToolRegistrar) -> None:
                 saved = Path(cap.get("path") or wav_path)
                 if saved.is_file():
                     _ensure_pcm_wav(saved)
-                return {"ok": True, "path": str(saved)}
+                out_cap: dict[str, Any] = {"ok": True, "path": str(saved)}
+                prov = cap.get("capture_provenance")
+                if isinstance(prov, dict):
+                    out_cap["capture_provenance"] = prov
+                    take["capture_provenance"] = prov
+                    take_provenance[_take_key(take)] = prov
+                return out_cap
 
             capture_fn = _capture_plugin_take
 
@@ -971,6 +1001,12 @@ def register(tools: ToolRegistrar) -> None:
             output_dir=output_dir,
             dry_run=dry_run,
         )
+        if take_provenance:
+            for take in result.get("takes") or []:
+                if isinstance(take, dict):
+                    prov = take_provenance.get(_take_key(take))
+                    if prov is not None:
+                        take["capture_provenance"] = prov
         if isinstance(result.get("console_takes"), list):
             session_console.record_takes(result["console_takes"])
         return result
