@@ -5,6 +5,10 @@ All notable changes to fLMCP are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [1.1.0] — 2026-12-15
+
+Major feature release covering **273 capabilities** behind **14 compact tools**, **10 live resources**, **12 guided prompts with argument completions**, and **FLBench 65/65**: MCP 2.x rich media (`ImageContent` / `AudioContent` / `ResourceLink`), progress reporting, elicitation, and non-blocking background jobs; Session Console 2.0 (in-app A/B audio player, Takes Keep/Discard panel, rich musical diff, background jobs strip); chat-native `fl_setup` and opt-in `flmcp-audio` Claude Desktop `.mcpb` bundle; binary `.flp` verified linked automation clips (`ev 227`/`ev 230`), offline mixer bus/sidechain routing (`ev 235`/`ev 225`), surgical transaction ops (`move_clips`, `delete_clips`, `duplicate_section`, `replace_pattern_notes`, `transpose_pattern`), odd-meter headers, full 24-byte note fields, and trustworthy musical diffs; multitrack MIDI-to-FLP orchestrator and reference blueprint song arranger; one-click drum/beat kit builder and Takes/Variations engine; role-based mix balancing, live multi-track solo stem bounce, strict FL-only capture provenance, and calibrated EQ2 width; Vocal Production Suite, auto-populated project memory, and cross-project Producer "Style DNA"; plus queued multi-format and `/Z` ZIP rendering.
+
 ### Added
 
 - **MCP 2.x Rich Media (`ImageContent` / `AudioContent` / `ResourceLink`), Progress, Elicitation & Non-Blocking Background Jobs (`mcp_ux.py`, `job_manager.py`, `server.py`, `tools/_meta.py`, `tools/_compact.py`, `tools/_toolsets.py`).**
