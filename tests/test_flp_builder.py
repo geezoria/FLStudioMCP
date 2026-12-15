@@ -816,3 +816,99 @@ def test_flp_parser_late_ev53_never_shrinks_observed_slot_count(tmp_path):
     assert info["ok"] is True
     assert info["mixer_tracks"][0]["slot_count"] == 15
     assert info["mixer_tracks"][0]["slots"] == [{"slot": 14, "plugin": "LateFX"}]
+
+
+# ---------------------------------------------------------------------------
+# Full note fields, time signatures and replace_patterns
+# ---------------------------------------------------------------------------
+
+
+def _first_event(path: Path, key: int) -> int | None:
+    for k, payload, _raw in flp_parser._iter_raw_events(memoryview(path.read_bytes())[22:]):
+        if k == key:
+            return int.from_bytes(payload, "little")
+    return None
+
+
+def _note_records(path: Path, pattern: int) -> list[tuple]:
+    cur = None
+    out = []
+    for k, payload, _raw in flp_parser._iter_raw_events(memoryview(path.read_bytes())[22:]):
+        if k == 65:
+            cur = int.from_bytes(payload, "little")
+        elif k in (64, 99, 233, 236):
+            cur = None
+        elif k == 224 and cur == pattern:
+            raw = bytes(payload)
+            out += [struct.unpack_from("<IHHIHHBBBBBBBB", raw, i) for i in range(0, len(raw), 24)]
+    return out
+
+
+def test_pattern_notes_forward_every_24_byte_field(tmp_path):
+    out = tmp_path / "fields.flp"
+    flp_builder.build_flp(out, channels=[{"name": "Lead", "kind": "sampler"}], patterns=[{
+        "index": 1, "notes": [{"channel": 0, "midi": 64, "start_bar": 0, "length_bars": 0.25, "fine_pitch": 150,
+                               "release": 20, "mod_x": 7, "mod_y": 250, "group": 3}]}], dry_run=False)
+    (rec,) = _note_records(out, 1)
+    assert rec[4] == 64 and rec[5] == 3 and rec[6] == 150 and rec[8] == 20
+    assert rec[12] == 7 and rec[13] == 250
+
+
+@pytest.mark.parametrize("field,value", [("fine_pitch", 241), ("release", -1), ("mod_x", 256), ("group", "a")])
+def test_pattern_note_fields_are_validated(tmp_path, field, value):
+    note = {"channel": 0, "midi": 60, "start_bar": 0, "length_bars": 0.25, field: value}
+    with pytest.raises(ValueError, match=field):
+        flp_builder.build_flp(tmp_path / "bad.flp", channels=[{"name": "A"}], patterns=[{"index": 1, "notes": [note]}])
+
+
+@pytest.mark.parametrize("bpb,expected", [(3.5, (7, 8)), (3.0, (3, 4)), (4.0, (4, 4)), (2.5, (5, 8)),
+                                          (6.0, (6, 4)), (1.75, (7, 16))])
+def test_time_signature_derived_from_beats_per_bar(tmp_path, bpb, expected):
+    assert flp_builder.time_signature_for(bpb) == expected
+    out = tmp_path / "sig.flp"
+    flp_builder.build_flp(out, beats_per_bar=bpb, dry_run=False)
+    assert (_first_event(out, 17), _first_event(out, 18)) == expected
+
+
+def test_explicit_time_signature_and_inconsistency(tmp_path):
+    out = tmp_path / "seven.flp"
+    flp_builder.build_flp(out, beats_per_bar=None, time_sig_num=7, time_sig_den=8, dry_run=False)
+    assert (_first_event(out, 17), _first_event(out, 18)) == (7, 8)
+    assert flp_builder.resolve_time_signature(None, 7, 8) == (3.5, 7, 8)
+    with pytest.raises(ValueError):
+        flp_builder.build_flp(tmp_path / "x.flp", beats_per_bar=4.0, time_sig_num=7, time_sig_den=8)
+    with pytest.raises(ValueError):
+        flp_builder.build_flp(tmp_path / "x.flp", time_sig_num=7, time_sig_den=3)
+
+
+def test_enrich_keeps_or_sets_the_time_signature(tmp_path):
+    src = tmp_path / "src.flp"
+    flp_builder.build_flp(src, beats_per_bar=3.0, dry_run=False)
+    kept = tmp_path / "kept.flp"
+    flp_builder.build_flp(kept, source_path=src, tempo=99, dry_run=False)
+    assert (_first_event(kept, 17), _first_event(kept, 18)) == (3, 4)
+    changed = tmp_path / "changed.flp"
+    flp_builder.build_flp(changed, source_path=src, beats_per_bar=None, time_sig_num=5, time_sig_den=8, dry_run=False)
+    assert (_first_event(changed, 17), _first_event(changed, 18)) == (5, 8)
+
+
+def test_replace_patterns_rewrites_notes_and_name_only(tmp_path):
+    src = tmp_path / "src.flp"
+    flp_builder.build_flp(src, channels=[{"name": "A"}, {"name": "B"}], patterns=[
+        {"index": 1, "name": "Keep", "notes": [{"channel": 0, "midi": 60, "start_bar": 0, "length_bars": 0.25}]},
+        {"index": 2, "name": "Old", "notes": [{"channel": 1, "midi": 40, "start_bar": 0, "length_bars": 0.25}]},
+    ], dry_run=False)
+    out = tmp_path / "out.flp"
+    flp_builder.build_flp(out, source_path=src, replace_patterns=[{"index": 2, "name": "New", "notes": [
+        {"channel": 1, "midi": 43, "start_bar": 0.5, "length_bars": 0.5, "fine_pitch": 100}]}], dry_run=False)
+    pats = {p["index"]: p for p in flp_parser.inspect_flp(out)["patterns"]}
+    assert pats[1]["name"] == "Keep" and _note_records(out, 1) == _note_records(src, 1)
+    assert pats[2]["name"] == "New" and [n["midi"] for n in pats[2]["notes"]] == [43]
+    assert _note_records(out, 2)[0][6] == 100
+    cleared = tmp_path / "cleared.flp"
+    flp_builder.build_flp(cleared, source_path=src, replace_patterns=[{"index": 1, "notes": []}], dry_run=False)
+    assert _note_records(cleared, 1) == []
+    with pytest.raises(ValueError, match="does not exist|not exist|missing|unknown"):
+        flp_builder.build_flp(tmp_path / "x.flp", source_path=src, replace_patterns=[{"index": 9, "notes": []}])
+    with pytest.raises(ValueError):
+        flp_builder.build_flp(tmp_path / "x.flp", replace_patterns=[{"index": 1, "notes": []}])

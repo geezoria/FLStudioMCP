@@ -5,7 +5,10 @@ Two speeds:
 * **Fast:** `queue()` only records structural operations in memory. Nothing touches
   disk.
 * **Slow:** `preview()` compiles the queue against a snapshot of the project into a
-  temporary folder and diffs it. `commit()` compiles again, verifies the result by
+  temporary folder and diffs it. Additive ops (channels, patterns, clips, markers...)
+  are folded into one `flp_builder.build_flp` call; the surgical edits
+  (`SURGICAL_OPS`: move, delete or duplicate clips, replace or transpose pattern
+  notes) and mixer routing then apply to that result, in queue order. `commit()` compiles again, verifies the result by
   re-parsing it, archives the old and new versions, and replaces the project file
   atomically, unless the user changed the project in the meantime.
 
@@ -72,8 +75,15 @@ SUPPORTED_OPS: dict[str, tuple[str, ...]] = {
     # Patch Mine: replace one mixer track's FX slots (0 = Master) with a preset's chain.
     "graft_mixer_chain": ("mixer_track", "patch_path", "patch_graft", "source_mixer_track", "allow_newer"),
     # An Automation Clip channel (ev 234 envelope), optionally placed on a Playlist track.
-    "add_automation_clip": ("name", "points", "color", "track", "start_bar"),
+    "add_automation_clip": ("name", "points", "color", "track", "start_bar", "target"),
+    # Surgical edits of what the project already holds (flp_writer.apply_edit).
+    **{op: flp_writer.edit_param_names(op) for op in flp_writer.SURGICAL_OPS},
+    # Rewire one mixer track's sends (needs the flp_routing backend).
+    "set_mixer_routing": ("mixer_track", "routes", "replace"),
 }
+SURGICAL_OPS: tuple[str, ...] = flp_writer.SURGICAL_OPS
+# Ops applied to the built project bytes after the additive build, in queue order.
+_POST_BUILD_OPS = frozenset((*SURGICAL_OPS, "set_mixer_routing"))
 
 _FL_KEY_RE = re.compile(r"^FL Studio \d+$", re.IGNORECASE)
 # Only the program segment of a window title ("FL Studio", "FL Studio 2026", "FL Studio 21.2.3").
@@ -567,11 +577,64 @@ def _validate_automation_op(payload: dict[str, Any], *, beats_per_bar: float = 4
     if track is not None:
         out["track"] = track
         out["start_bar"] = float(start_bar) if start_bar is not None else 1.0
+    target = payload.get("target")
+    if target is not None:
+        if not isinstance(target, dict) or not target:
+            raise ValueError(f"{op}: 'target' must be a non-empty object naming the automated parameter")
+        if not flp_builder.automation_target_supported():
+            raise ValueError(f"{op}: 'target' (linking the clip to a parameter) is not available in this build")
+        out["target"] = dict(target)
     # Encode once now so bad points fail at queue time, not at commit.
     from . import flp_automation
 
     flp_automation.encode_automation_envelope(points, beats_per_bar=beats_per_bar)
     return out
+
+
+def _routing_backend() -> Callable[..., Any] | None:
+    """`flp_routing.apply_mixer_routing` when this build ships it, else None."""
+    try:
+        from . import flp_routing  # type: ignore[attr-defined]
+    except ImportError:
+        return None
+    fn = getattr(flp_routing, "apply_mixer_routing", None)
+    return fn if callable(fn) else None
+
+
+def _validate_routing_op(payload: dict[str, Any]) -> dict[str, Any]:
+    op = "set_mixer_routing"
+    mixer_track = _optional_int(op, "mixer_track", payload.get("mixer_track"), 0, 125)
+    if mixer_track is None:
+        raise ValueError(f"{op}: 'mixer_track' (0 = Master) is required")
+    routes = _require_list_of_dicts(op, "routes", payload.get("routes"))
+    clean_routes: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    for i, route in enumerate(routes):
+        unknown = sorted(set(route) - {"to", "level"})
+        if unknown:
+            raise ValueError(f"{op}: routes[{i}] has unexpected field(s) {unknown}; allowed: ['to', 'level']")
+        to = _optional_int(op, f"routes[{i}].to", route.get("to"), 0, 125)
+        if to is None:
+            raise ValueError(f"{op}: routes[{i}].to (destination mixer track, 0 = Master) is required")
+        if to == mixer_track:
+            raise ValueError(f"{op}: routes[{i}] sends mixer track {mixer_track} to itself")
+        if to in seen:
+            raise ValueError(f"{op}: routes[{i}] repeats destination {to}")
+        seen.add(to)
+        entry: dict[str, Any] = {"to": to}
+        level = route.get("level")
+        if level is not None:
+            if isinstance(level, bool) or not isinstance(level, (int, float)) \
+                    or not math.isfinite(level) or not 0.0 <= level <= 1.0:
+                raise ValueError(f"{op}: routes[{i}].level must be a number 0..1")
+            entry["level"] = float(level)
+        clean_routes.append(entry)
+    replace = payload.get("replace", False)
+    if not isinstance(replace, bool):
+        raise ValueError(f"{op}: 'replace' must be true or false")
+    if _routing_backend() is None:
+        raise ValueError(f"{op}: mixer routing edits are not available in this build")
+    return {"mixer_track": mixer_track, "routes": clean_routes, "replace": replace}
 
 
 def _validate_op(op: str, payload: dict[str, Any], *, beats_per_bar: float = 4.0) -> dict[str, Any]:
@@ -612,6 +675,10 @@ def _validate_op(op: str, payload: dict[str, Any], *, beats_per_bar: float = 4.0
         return _validate_graft_op(op, payload)
     if op == "add_automation_clip":
         return _validate_automation_op(payload, beats_per_bar=beats_per_bar)
+    if op in SURGICAL_OPS:
+        return flp_writer.validate_edit_params(op, payload)
+    if op == "set_mixer_routing":
+        return _validate_routing_op(payload)
     key = allowed[0]
     items = _require_list_of_dicts(op, key, payload.get(key))
     if op == "add_patterns":
@@ -636,6 +703,8 @@ def _compile_kwargs(ops: list[dict[str, Any]], *, base_channel_count: int = 0, p
     }
     for entry in ops:
         op, data = entry["op"], entry["payload"]
+        if op in _POST_BUILD_OPS:
+            continue  # applied to the built bytes by _apply_post_build_ops
         if op == "set_tempo":
             kw["tempo"] = data["tempo"]
         elif op == "set_metadata":
@@ -668,7 +737,7 @@ def _compile_kwargs(ops: list[dict[str, Any]], *, base_channel_count: int = 0, p
 
             channel_index = base_channel_count + len(kw["channels"])
             spec = {"kind": "automation_clip", "points": data["points"]}
-            for key in ("name", "color"):
+            for key in ("name", "color", "target"):
                 if key in data:
                     spec[key] = data[key]
             kw["channels"].append(spec)
@@ -685,6 +754,35 @@ def _compile_kwargs(ops: list[dict[str, Any]], *, base_channel_count: int = 0, p
         if not kw[key]:
             kw[key] = None
     return kw
+
+
+def _has_build_ops(kw: dict[str, Any]) -> bool:
+    return any(v not in (None, False) for v in kw.values())
+
+
+def _apply_post_build_ops(data: bytes, ops: list[dict[str, Any]], *, beats_per_bar: float) -> tuple[bytes, list]:
+    """Apply the surgical and routing ops to built FLP bytes, in queue order."""
+    summaries: list[dict[str, Any]] = []
+    for position, entry in enumerate(ops):
+        op, payload = entry["op"], entry["payload"]
+        if op not in _POST_BUILD_OPS:
+            continue
+        try:
+            if op == "set_mixer_routing":
+                backend = _routing_backend()
+                if backend is None:
+                    raise ValueError("mixer routing edits are not available in this build")
+                result = backend(data, **payload)
+                data, summary = result if isinstance(result, tuple) else (result, {})
+                if not isinstance(data, (bytes, bytearray)):
+                    raise ValueError("the routing backend returned no FLP bytes")
+                data = bytes(data)
+            else:
+                data, summary = flp_writer.apply_edit(data, op, payload, beats_per_bar=beats_per_bar)
+        except ValueError as exc:
+            raise ValueError(f"op #{position + 1} ({op}) failed: {exc}") from exc
+        summaries.append({"position": position + 1, **(summary or {"op": op})})
+    return data, summaries
 
 
 def _check_pattern_conflicts(base_info: dict[str, Any], patterns: list[dict[str, Any]] | None) -> None:
@@ -1020,14 +1118,24 @@ class FlpTransactionManager:
         kw = _compile_kwargs(tx.ops, base_channel_count=base_channels, ppq=int(base_info.get("ppq") or 96),
                              beats_per_bar=tx.beats_per_bar)
         _check_pattern_conflicts(base_info, kw["patterns"])
-        built = flp_builder.build_flp(
-            staged,
-            source_path=base,
-            beats_per_bar=tx.beats_per_bar,
-            overwrite=True,
-            dry_run=False,
-            **kw,
-        )
+        if _has_build_ops(kw):
+            built = flp_builder.build_flp(
+                staged,
+                source_path=base,
+                beats_per_bar=tx.beats_per_bar,
+                overwrite=True,
+                dry_run=False,
+                **kw,
+            )
+            data = staged.read_bytes()
+        else:
+            built = {}
+            data = tx.base_bytes
+        if any(o["op"] in _POST_BUILD_OPS for o in tx.ops):
+            data, edits = _apply_post_build_ops(data, tx.ops, beats_per_bar=tx.beats_per_bar)
+            staged.write_bytes(data)
+            info = flp_parser._inspect(data)
+            built = {**built, "bytes": len(data), "verified": flp_builder.verified_summary(info), "edits": edits}
         check = flp_parser.inspect_flp(staged)
         if not check.get("ok"):
             raise ValueError(f"Staged project failed verification: {check.get('error')}")
@@ -1125,6 +1233,7 @@ class FlpTransactionManager:
                 "ops": [o["op"] for o in tx.ops],
                 "verified": built["verified"],
                 "bytes": built["bytes"],
+                "edits": built.get("edits", []),
                 "diff": diff,
                 "base_changed_on_disk": base_changed,
             }

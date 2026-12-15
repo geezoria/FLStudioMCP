@@ -1279,3 +1279,129 @@ def test_other_capture_failures_uninitialize_com_at_once(monkeypatch, tmp_path):
 def test_activation_timeout_is_a_timeout_error():
     assert issubclass(win_process_loopback._ActivationTimeout, TimeoutError)
     assert issubclass(win_process_loopback._ActivationTimeout, OSError)  # `auto` falls back on it
+
+
+# ---------------------------------------------------------------------------
+# flp_transaction: surgical edits, automation targets and routing
+# ---------------------------------------------------------------------------
+
+
+def _arranged_project(path: Path) -> Path:
+    flp_builder.build_flp(
+        path,
+        channels=[{"name": "Kick", "kind": "sampler"}, {"name": "Bass", "kind": "sampler"}],
+        patterns=[
+            {"index": 1, "name": "Drums", "notes": [{"channel": 0, "midi": 36, "start_bar": 0, "length_bars": 0.25}]},
+            {"index": 2, "name": "Bass", "notes": [
+                {"channel": 1, "midi": 40, "start_bar": 0, "length_bars": 0.5, "fine_pitch": 130}]},
+        ],
+        placements=[{"pattern": 1, "track": 1, "start_bar": 1, "length_bars": 1},
+                    {"pattern": 2, "track": 2, "start_bar": 1, "length_bars": 1},
+                    {"pattern": 1, "track": 1, "start_bar": 2, "length_bars": 1}],
+        markers=[{"name": "Intro", "bar": 1}],
+        dry_run=False,
+    )
+    return path
+
+
+def test_surgical_ops_are_supported():
+    for op in ("move_clips", "delete_clips", "duplicate_section", "replace_pattern_notes", "transpose_pattern"):
+        assert op in flp_transaction.SUPPORTED_OPS
+    assert "target" in flp_transaction.SUPPORTED_OPS["add_automation_clip"]
+    assert "set_mixer_routing" in flp_transaction.SUPPORTED_OPS
+
+
+def test_all_surgical_ops_preview_and_commit(tmp_path):
+    proj = _arranged_project(tmp_path / "Song.flp")
+    original = proj.read_bytes()
+    mgr = FlpTransactionManager()
+    tx = mgr.begin(proj)["tx_id"]
+    mgr.queue(tx, "set_tempo", tempo=128)
+    mgr.queue(tx, "transpose_pattern", pattern=2, semitones=12)
+    mgr.queue(tx, "replace_pattern_notes", pattern=1, name="Drums B",
+              notes=[{"channel": 0, "midi": 38, "start_bar": 0, "length_bars": 0.5, "release": 90}])
+    mgr.queue(tx, "move_clips", pattern=2, delta_bars=1)
+    mgr.queue(tx, "duplicate_section", start_bar=1, end_bar=3, dest_bar=5, repeats=2)
+    mgr.queue(tx, "delete_clips", clip_indices=[0])
+
+    pv = mgr.preview(tx)
+    assert proj.read_bytes() == original
+    assert [e["op"] for e in pv["edits"]] == ["transpose_pattern", "replace_pattern_notes", "move_clips",
+                                              "duplicate_section", "delete_clips"]
+    assert pv["verified"]["tempo"] == 128.0 and pv["verified"]["clip_count"] == 8
+    assert pv["verified"]["marker_count"] == 3
+    diff = pv["diff"]
+    assert diff["identical"] is False and diff["unclassified_binary_changes"] is False
+    assert {p["index"] for p in diff["pattern_notes"]} == {1, 2}
+
+    res = mgr.commit(tx, check_changed_fn=lambda: False)
+    assert res["ok"] and res["verified"]["clip_count"] == 8
+    pats = {p["index"]: p for p in flp_parser.inspect_flp(proj)["patterns"]}
+    assert pats[1]["name"] == "Drums B" and [n["midi"] for n in pats[1]["notes"]] == [38]
+    assert [n["midi"] for n in pats[2]["notes"]] == [52]
+    assert mgr.diff_versions(proj, "head", "current")["identical"] is True
+
+
+def test_surgical_only_transaction_skips_the_builder(tmp_path, monkeypatch):
+    proj = _arranged_project(tmp_path / "Song.flp")
+    mgr = FlpTransactionManager()
+    tx = mgr.begin(proj)["tx_id"]
+    mgr.queue(tx, "transpose_pattern", pattern=1, semitones=-1)
+
+    def boom(*_a, **_k):
+        raise AssertionError("build_flp must not run for surgical-only transactions")
+
+    monkeypatch.setattr(flp_transaction.flp_builder, "build_flp", boom)
+    pv = mgr.preview(tx)
+    assert pv["bytes"] == len(proj.read_bytes())
+    (pat,) = pv["diff"]["pattern_notes"]
+    assert pat["changed"][0]["changes"]["midi"] == {"before": 36, "after": 35}
+    assert mgr.commit(tx, check_changed_fn=lambda: False)["ok"]
+
+
+def test_surgical_op_failures_are_reported_per_op(tmp_path):
+    proj = _arranged_project(tmp_path / "Song.flp")
+    mgr = FlpTransactionManager()
+    tx = mgr.begin(proj)["tx_id"]
+    with pytest.raises(ValueError, match="non-zero"):
+        mgr.queue(tx, "transpose_pattern", pattern=1, semitones=0)
+    with pytest.raises(ValueError, match="filter"):
+        mgr.queue(tx, "move_clips", delta_bars=1)
+    with pytest.raises(ValueError, match="unexpected"):
+        mgr.queue(tx, "delete_clips", pattern=1, bogus=True)
+    mgr.queue(tx, "transpose_pattern", pattern=9, semitones=1)
+    with pytest.raises(ValueError, match=r"op #1 \(transpose_pattern\)"):
+        mgr.preview(tx)
+
+
+def test_automation_target_and_routing_need_their_backends(tmp_path, monkeypatch):
+    proj = _arranged_project(tmp_path / "Song.flp")
+    mgr = FlpTransactionManager()
+    tx = mgr.begin(proj)["tx_id"]
+    points = [{"position_beats": 0, "value": 0.5}]
+    with pytest.raises(ValueError, match="'target' must be"):
+        mgr.queue(tx, "add_automation_clip", points=points, target="cutoff")
+    monkeypatch.setattr(flp_builder, "automation_target_supported", lambda: False)
+    with pytest.raises(ValueError, match="not available"):
+        mgr.queue(tx, "add_automation_clip", points=points, target={"channel": 0, "param": 1})
+    mgr.queue(tx, "add_automation_clip", points=points)  # still works without a target
+
+    with pytest.raises(ValueError, match="itself"):
+        mgr.queue(tx, "set_mixer_routing", mixer_track=1, routes=[{"to": 1}])
+    with pytest.raises(ValueError, match="level"):
+        mgr.queue(tx, "set_mixer_routing", mixer_track=1, routes=[{"to": 0, "level": 2}])
+    monkeypatch.setattr(flp_transaction, "_routing_backend", lambda: None)
+    with pytest.raises(ValueError, match="not available"):
+        mgr.queue(tx, "set_mixer_routing", mixer_track=1, routes=[{"to": 0}])
+
+    calls = []
+
+    def fake_routing(data, *, mixer_track, routes, replace):
+        calls.append((mixer_track, routes, replace))
+        return data, {"op": "set_mixer_routing"}
+
+    monkeypatch.setattr(flp_transaction, "_routing_backend", lambda: fake_routing)
+    mgr.queue(tx, "set_mixer_routing", mixer_track=1, routes=[{"to": 0, "level": 0.5}], replace=True)
+    pv = mgr.preview(tx)
+    assert calls == [(1, [{"to": 0, "level": 0.5}], True)]
+    assert pv["edits"][-1]["op"] == "set_mixer_routing"
