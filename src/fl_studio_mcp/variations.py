@@ -1,0 +1,871 @@
+"""Takes & Variations Engine: generate 2–6 alternatives, audition them, keep one.
+
+Two kinds of batches share one in-process `TakesStore`:
+
+* **compose** — `generate_compose_variations()` writes N genuinely different companion
+  parts (`compose_context.compose_companion` with varied seeds, densities and a per-take
+  rhythmic/voicing treatment). With a bridge and a note stager it puts each take in its
+  own pattern (`<role>_v1..vN`, cloned from `base_pattern` or created fresh).
+* **plugin** — `generate_plugin_variations()` saves the plugin's baseline as a patch
+  snapshot, then applies N seeded mutations (`sound_design.plan_mutate_patch`) from that
+  same baseline, saving each as its own snapshot.
+
+`TakesStore.keep_take()` resolves a batch: it marks the winner, optionally discards its
+pending siblings (clearing the patterns this engine created), selects the winning
+pattern or restores the winning patch, and logs the decision to project memory.
+`console_takes_payload()` is the compact list the Session Console's Takes panel renders.
+
+Only the standard library and fLMCP's own light modules are used. Never prints to stdout.
+"""
+
+from __future__ import annotations
+
+import copy
+import datetime as _dt
+import logging
+import random
+import threading
+import uuid
+from collections import OrderedDict
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+log = logging.getLogger(__name__)
+
+MIN_TAKES = 2
+MAX_TAKES = 6
+MAX_BATCHES = 64
+TAKE_STATUSES = ("pending", "kept", "discarded")
+BATCH_KINDS = ("compose", "plugin")
+COMPOSE_ROLES = ("bass_locked", "countermelody", "harmony_pad", "drum_variation")
+
+# Spread of densities around the requested one, per take index.
+_DENSITY_SPREAD = (0.0, -0.18, 0.16, -0.3, 0.26, -0.08)
+
+# Per-role treatments (applied after `compose_companion`) that make takes differ in feel,
+# not just in velocities: the seed alone barely changes a pad or a kick-locked bass.
+_ROLE_TREATMENTS: dict[str, tuple[str, ...]] = {
+    "bass_locked": ("as_written", "octave_ghosts", "staccato", "sparse", "push", "legato"),
+    "countermelody": ("as_written", "octave_up", "push", "sparse", "legato", "staccato"),
+    "harmony_pad": ("as_written", "stabs", "arp", "open_voicing", "restrike", "sparse"),
+    "drum_variation": ("as_written", "sparse", "push", "staccato", "octave_ghosts", "legato"),
+}
+
+_TAKE_KEYS = (
+    "label", "seed", "pattern_index", "channel", "slot", "location", "snapshot_name",
+    "notes_preview", "param_summary", "audio_path", "density", "treatment", "notes",
+    "owned_pattern", "note_count",
+)
+_NOTE_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
+
+
+def _now_iso() -> str:
+    return _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds")
+
+
+def _check_count(count: Any) -> int:
+    if isinstance(count, bool) or not isinstance(count, int) or not MIN_TAKES <= count <= MAX_TAKES:
+        raise ValueError(f"count must be an integer between {MIN_TAKES} and {MAX_TAKES}")
+    return count
+
+
+# ---------------------------------------------------------------------------
+# Bridge adapter
+# ---------------------------------------------------------------------------
+
+
+class _CallableClient:
+    """Gives a plain `fn(method, **params)` the `.call` / `.call_batch` shape sound_design needs."""
+
+    def __init__(self, fn: Callable[..., Any]) -> None:
+        self._fn = fn
+
+    def call(self, method: str, **params: Any) -> Any:
+        return self._fn(method, **params)
+
+    def call_batch(self, calls: list[tuple[str, dict[str, Any]]]) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for method, params in calls:
+            try:
+                rows.append({"ok": True, "result": self._fn(method, **params)})
+            except Exception as exc:  # noqa: BLE001 - mirror BridgeClient.call_batch rows
+                rows.append({"ok": False, "error": str(exc)})
+        return rows
+
+
+def as_client(call_bridge: Any) -> Any:
+    """A bridge client (`.call`, `.call_batch`) from a client object or a plain callable."""
+    if call_bridge is None:
+        return None
+    if hasattr(call_bridge, "call"):
+        if hasattr(call_bridge, "call_batch"):
+            return call_bridge
+        return _CallableClient(call_bridge.call)
+    if callable(call_bridge):
+        return _CallableClient(call_bridge)
+    raise ValueError("call_bridge must be a bridge client or a callable(method, **params)")
+
+
+def _safe_call(client: Any, errors: list[str], method: str, **params: Any) -> Any:
+    try:
+        res = client.call(method, **params)
+    except Exception as exc:  # noqa: BLE001 - collect, never abort a keep/discard halfway
+        errors.append(f"{method}: {exc}")
+        return None
+    if isinstance(res, dict) and res.get("ok") is False:
+        errors.append(f"{method}: {res.get('error') or 'failed'}")
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Takes store
+# ---------------------------------------------------------------------------
+
+
+class TakesStore:
+    """Thread-safe, in-process record of variation batches and the fate of each take."""
+
+    def __init__(self, max_batches: int = MAX_BATCHES) -> None:
+        self._lock = threading.RLock()
+        self._batches: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._max = max(1, int(max_batches))
+
+    # -- registration and lookup ------------------------------------------------
+
+    def register_batch(
+        self,
+        *,
+        kind: str,
+        takes: list[dict[str, Any]],
+        label: str = "",
+        meta: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Store a batch; every take gets a `take_id`, a 1-based `index` and status `pending`."""
+        if kind not in BATCH_KINDS:
+            raise ValueError(f"kind must be one of {', '.join(BATCH_KINDS)}")
+        if not takes:
+            raise ValueError("A batch needs at least one take")
+        batch_id = uuid.uuid4().hex[:10]
+        stored_takes: list[dict[str, Any]] = []
+        for i, raw in enumerate(takes, start=1):
+            take = {"take_id": f"{batch_id}-{i}", "batch_id": batch_id, "index": i, "status": "pending"}
+            for key in _TAKE_KEYS:
+                if raw.get(key) is not None:
+                    take[key] = copy.deepcopy(raw[key])
+            take.setdefault("label", f"Take {i}")
+            stored_takes.append(take)
+        batch = {
+            "batch_id": batch_id,
+            "kind": kind,
+            "label": str(label or ""),
+            "created_at": _now_iso(),
+            "meta": copy.deepcopy(meta or {}),
+            "takes": stored_takes,
+        }
+        with self._lock:
+            self._batches[batch_id] = batch
+            while len(self._batches) > self._max:
+                self._batches.popitem(last=False)
+            return copy.deepcopy(batch)
+
+    def get_batch(self, batch_id: str) -> dict[str, Any]:
+        with self._lock:
+            batch = self._batches.get(str(batch_id))
+            if batch is None:
+                raise ValueError(f"Unknown takes batch {batch_id!r}")
+            return copy.deepcopy(batch)
+
+    def _find(self, take_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
+        batch_id = str(take_id).rsplit("-", 1)[0]
+        batch = self._batches.get(batch_id)
+        if batch is not None:
+            for take in batch["takes"]:
+                if take["take_id"] == take_id:
+                    return batch, take
+        raise ValueError(f"Unknown take {take_id!r}")
+
+    def list_takes(self, batch_id: str | None = None, include_resolved: bool = False) -> list[dict[str, Any]]:
+        """Takes newest batch first. Without `include_resolved`, only `pending` takes are listed."""
+        with self._lock:
+            if batch_id is not None:
+                if batch_id not in self._batches:
+                    raise ValueError(f"Unknown takes batch {batch_id!r}")
+                batches = [self._batches[batch_id]]
+            else:
+                batches = list(reversed(self._batches.values()))
+            out: list[dict[str, Any]] = []
+            for batch in batches:
+                for take in batch["takes"]:
+                    if include_resolved or take["status"] == "pending":
+                        row = copy.deepcopy(take)
+                        row["kind"] = batch["kind"]
+                        out.append(row)
+            return out
+
+    def clear(self) -> None:
+        with self._lock:
+            self._batches.clear()
+
+    # -- resolution -------------------------------------------------------------
+
+    def keep_take(
+        self,
+        take_id: str,
+        *,
+        call_bridge: Any = None,
+        discard_others: bool = True,
+        log_memory: bool = True,
+        flp_path: str | Path | None = None,
+    ) -> dict[str, Any]:
+        """Keep one take; optionally discard its pending siblings and apply it in FL.
+
+        With `call_bridge`, a compose take's pattern is selected (and discarded siblings'
+        generated patterns are cleared); a plugin take's snapshot is restored onto its
+        plugin. Bridge problems are reported in `bridge_errors`, not raised.
+        """
+        client = as_client(call_bridge)
+        with self._lock:
+            batch, take = self._find(take_id)
+            if take["status"] == "discarded":
+                raise ValueError(f"Take {take_id} was discarded; generate a new batch instead")
+            already = take["status"] == "kept"
+            for other in batch["takes"]:
+                if other is not take and other["status"] == "kept":
+                    other["status"] = "pending"
+            take["status"] = "kept"
+            take["resolved_at"] = _now_iso()
+            discarded: list[dict[str, Any]] = []
+            if discard_others:
+                for other in batch["takes"]:
+                    if other is not take and other["status"] == "pending":
+                        other["status"] = "discarded"
+                        other["resolved_at"] = take["resolved_at"]
+                        discarded.append(copy.deepcopy(other))
+            batch_view = copy.deepcopy(batch)
+            take_view = copy.deepcopy(take)
+
+        errors: list[str] = []
+        applied: dict[str, Any] = {}
+        if client is not None:
+            for other in discarded:
+                if other.get("owned_pattern") and other.get("pattern_index"):
+                    _safe_call(client, errors, "patterns.clear", index=int(other["pattern_index"]))
+            if batch_view["kind"] == "compose" and take_view.get("pattern_index"):
+                _safe_call(client, errors, "patterns.select", index=int(take_view["pattern_index"]))
+                applied["selected_pattern"] = int(take_view["pattern_index"])
+            elif batch_view["kind"] == "plugin" and take_view.get("snapshot_name"):
+                meta = batch_view["meta"]
+                try:
+                    applied["restore"] = restore_snapshot(
+                        client, take_view["snapshot_name"], index=int(meta["index"]),
+                        slot=int(meta.get("slot", -1)), location=str(meta.get("location", "channel")),
+                        undo_name=f"fLMCP keep {take_view.get('label') or take_id}",
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(f"restore {take_view['snapshot_name']}: {exc}")
+
+        warnings: list[str] = []
+        memory_path: str | None = None
+        if log_memory and not already:
+            memory_path = _log_decision(batch_view, take_view, len(discarded), flp_path, warnings)
+        return {
+            "ok": not errors,
+            "take": take_view,
+            "batch_id": batch_view["batch_id"],
+            "kind": batch_view["kind"],
+            "already_kept": already,
+            "discarded": [d["take_id"] for d in discarded],
+            "applied": applied,
+            "bridge_errors": errors,
+            "memory_path": memory_path,
+            "warnings": warnings,
+        }
+
+    def discard_take(self, take_id: str, *, call_bridge: Any = None) -> dict[str, Any]:
+        """Discard one take; with `call_bridge`, clear the pattern this engine made for it."""
+        client = as_client(call_bridge)
+        with self._lock:
+            batch, take = self._find(take_id)
+            if take["status"] == "kept":
+                raise ValueError(f"Take {take_id} is the kept take; keep another take first")
+            was = take["status"]
+            take["status"] = "discarded"
+            take.setdefault("resolved_at", _now_iso())
+            take_view = copy.deepcopy(take)
+            kind = batch["kind"]
+        errors: list[str] = []
+        cleared = None
+        if client is not None and was != "discarded" and take_view.get("owned_pattern") and take_view.get(
+                "pattern_index"):
+            _safe_call(client, errors, "patterns.clear", index=int(take_view["pattern_index"]))
+            cleared = int(take_view["pattern_index"])
+        return {"ok": not errors, "take": take_view, "kind": kind, "cleared_pattern": cleared,
+                "bridge_errors": errors}
+
+    # -- session console --------------------------------------------------------
+
+    def console_takes_payload(self, limit: int = 24) -> list[dict[str, Any]]:
+        """Compact rows for the Session Console's Takes panel, newest batch first."""
+        rows: list[dict[str, Any]] = []
+        with self._lock:
+            for batch in reversed(self._batches.values()):
+                for take in batch["takes"]:
+                    row: dict[str, Any] = {
+                        "take_id": take["take_id"],
+                        "batch_id": batch["batch_id"],
+                        "kind": batch["kind"],
+                        "batch_label": batch["label"],
+                        "label": take.get("label"),
+                        "index": take["index"],
+                        "status": take["status"],
+                        "seed": take.get("seed"),
+                        "summary": _take_summary(batch["kind"], take),
+                        "created_at": batch["created_at"],
+                    }
+                    for key in ("pattern_index", "snapshot_name", "audio_path"):
+                        if take.get(key) is not None:
+                            row[key] = take[key]
+                    if take.get("audio_path"):
+                        try:
+                            row["audio_uri"] = Path(take["audio_path"]).resolve().as_uri()
+                        except (OSError, ValueError):
+                            pass
+                    rows.append(row)
+                    if len(rows) >= limit:
+                        return rows
+        return rows
+
+
+def _take_summary(kind: str, take: dict[str, Any]) -> str:
+    if kind == "compose":
+        parts = [f"{take.get('note_count', 0)} notes"]
+        if take.get("treatment"):
+            parts.append(str(take["treatment"]).replace("_", " "))
+        if take.get("density") is not None:
+            parts.append(f"density {take['density']:.2f}")
+        return ", ".join(parts)
+    summary = take.get("param_summary") or {}
+    top = ", ".join(f"{c['control']} {c['delta']:+.2f}" for c in (summary.get("top") or [])[:3])
+    return f"{summary.get('changed', 0)} params" + (f" ({top})" if top else "")
+
+
+def _log_decision(batch: dict[str, Any], take: dict[str, Any], discarded: int,
+                  flp_path: str | Path | None, warnings: list[str]) -> str | None:
+    try:
+        from . import project_memory
+
+        memory = project_memory.load_memory(flp_path=flp_path)
+        meta = batch.get("meta") or {}
+        what = meta.get("role") or meta.get("plugin") or batch["kind"]
+        summary = f"Kept {take.get('label') or take['take_id']} of {len(batch['takes'])} {what} takes"
+        details = {
+            "batch_id": batch["batch_id"], "take_id": take["take_id"], "kind": batch["kind"],
+            "seed": take.get("seed"), "discarded": discarded,
+        }
+        for key in ("pattern_index", "snapshot_name", "treatment", "density"):
+            if take.get(key) is not None:
+                details[key] = take[key]
+        project_memory.record_decision(memory, "composition" if batch["kind"] == "compose" else "sound_design",
+                                       summary, details=details)
+        return str(project_memory.save_memory(memory, flp_path=flp_path))
+    except (OSError, ValueError) as exc:
+        warnings.append(f"Couldn't log the decision to project memory: {exc}")
+        return None
+
+
+_STORE: TakesStore | None = None
+_STORE_LOCK = threading.Lock()
+
+
+def get_takes_store() -> TakesStore:
+    """The process-wide takes store shared by the tools and the Session Console."""
+    global _STORE
+    with _STORE_LOCK:
+        if _STORE is None:
+            _STORE = TakesStore()
+        return _STORE
+
+
+# ---------------------------------------------------------------------------
+# Compose variations
+# ---------------------------------------------------------------------------
+
+
+def default_context(*, key: str = "A", scale: str = "minor", bars: int = 4) -> dict[str, Any]:
+    """A plain i–VI–III–VII (minor) or I–V–vi–IV (major) context for composing without source notes."""
+    root_name = str(key or "A").strip()
+    letter = root_name[:2] if len(root_name) > 1 and root_name[1] in "#b" else root_name[:1]
+    base = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}.get(letter[:1].upper())
+    if base is None:
+        raise ValueError(f"Unknown key {key!r}")
+    root_pc = (base + (1 if letter[1:] == "#" else -1 if letter[1:] == "b" else 0)) % 12
+    scale = "major" if str(scale).lower().startswith("maj") else "minor"
+    if scale == "minor":
+        degrees = ((0, "min"), (8, "maj"), (3, "maj"), (10, "maj"))
+    else:
+        degrees = ((0, "maj"), (7, "maj"), (9, "min"), (5, "maj"))
+    chords = []
+    for bar in range(bars):
+        offset, quality = degrees[bar % len(degrees)]
+        pc = (root_pc + offset) % 12
+        ivs = (0, 3, 7) if quality == "min" else (0, 4, 7)
+        chords.append({
+            "bar": bar, "chord": _NOTE_NAMES[pc] + ("m" if quality == "min" else ""), "root": _NOTE_NAMES[pc],
+            "root_pc": pc, "quality": quality, "pcs": sorted((pc + i) % 12 for i in ivs), "score": 0.0,
+            "inferred": True,
+        })
+    return {
+        "ok": True, "bars": bars, "beats_per_bar": 4.0,
+        "key": {"root": _NOTE_NAMES[root_pc], "root_pc": root_pc, "scale": scale, "confidence": 0.0},
+        "chords": chords, "progression_summary": " | ".join(c["chord"] for c in chords),
+        "groove": {}, "melodic_gaps": [], "pitch_range": {},
+    }
+
+
+def _clean(notes: list[dict[str, Any]], bars: int) -> list[dict[str, Any]]:
+    out = []
+    for n in notes:
+        t = round(float(n["time_bars"]), 5)
+        if t < 0.0 or t >= bars:
+            continue
+        d = max(1.0 / 64.0, min(float(n["duration_bars"]), bars - t))
+        out.append({**n, "midi": max(0, min(127, int(n["midi"]))), "time_bars": t,
+                    "duration_bars": round(d, 5), "velocity": round(max(0.05, min(1.0, float(n["velocity"]))), 3)})
+    out.sort(key=lambda x: (x["time_bars"], x["midi"]))
+    return out
+
+
+def _treat(notes: list[dict[str, Any]], treatment: str, rng: random.Random, bars: int) -> list[dict[str, Any]]:
+    notes = [dict(n) for n in notes]
+    if treatment == "as_written" or not notes:
+        return notes
+    if treatment == "octave_up":
+        return [{**n, "midi": n["midi"] + 12} if i % 3 != 2 else n for i, n in enumerate(notes)]
+    if treatment == "octave_ghosts":
+        ghosts = [{**n, "midi": n["midi"] + 12, "time_bars": n["time_bars"] + 0.125,
+                   "duration_bars": 1 / 16, "velocity": n["velocity"] * 0.55, "slide": False}
+                  for n in notes if n["duration_bars"] >= 0.2]
+        return notes + ghosts
+    if treatment == "staccato":
+        return [{**n, "duration_bars": min(n["duration_bars"], 1 / 16)} for n in notes]
+    if treatment == "legato":
+        starts = sorted({n["time_bars"] for n in notes})
+        out = []
+        for n in notes:
+            nxt = next((s for s in starts if s > n["time_bars"] + 1e-6), float(bars))
+            out.append({**n, "duration_bars": max(n["duration_bars"], nxt - n["time_bars"])})
+        return out
+    if treatment == "sparse":
+        kept = [n for i, n in enumerate(notes) if abs(n["time_bars"] % 1.0) < 1e-6 or i % 2 == 0]
+        return kept or notes[:1]
+    if treatment == "push":
+        return [{**n, "time_bars": max(0.0, n["time_bars"] - 1 / 16)}
+                if abs((n["time_bars"] * 4) % 1.0) < 1e-6 and n["time_bars"] % 1.0 > 1e-6 else n for n in notes]
+    if treatment in ("stabs", "restrike"):
+        grid = (0.0, 0.1875, 0.375, 0.625, 0.8125) if treatment == "stabs" else (0.0, 0.25, 0.5, 0.75)
+        out = []
+        for n in notes:
+            bar = int(n["time_bars"])
+            for g in grid:
+                t = bar + g
+                if n["time_bars"] - 1e-6 <= t < n["time_bars"] + n["duration_bars"]:
+                    out.append({**n, "time_bars": t, "duration_bars": 1 / 8 if treatment == "stabs" else 0.2,
+                                "velocity": n["velocity"] * (1.0 if g == 0.0 else 0.8)})
+        return out or notes
+    if treatment == "arp":
+        by_time: dict[float, list[dict[str, Any]]] = {}
+        for n in notes:
+            by_time.setdefault(n["time_bars"], []).append(n)
+        out = []
+        for t, chord in by_time.items():
+            chord.sort(key=lambda x: x["midi"])
+            span = max(c["duration_bars"] for c in chord)
+            steps = max(1, int(span * 16 // 2))
+            for k in range(steps):
+                src = chord[k % len(chord)]
+                out.append({**src, "time_bars": t + k / 8, "duration_bars": 1 / 8,
+                            "velocity": src["velocity"] * (0.95 if k % 2 == 0 else 0.75)})
+        return out
+    if treatment == "open_voicing":
+        by_time = {}
+        for n in notes:
+            by_time.setdefault(n["time_bars"], []).append(n)
+        out = []
+        for chord in by_time.values():
+            chord.sort(key=lambda x: x["midi"])
+            for i, n in enumerate(chord):
+                out.append({**n, "midi": n["midi"] + (12 if i == 1 and len(chord) >= 3 else 0)})
+        return out
+    raise ValueError(f"Unknown treatment {treatment!r}")
+
+
+def _mutate(notes: list[dict[str, Any]], rng: random.Random) -> list[dict[str, Any]]:
+    """A small seeded change used only to break a tie between identical takes."""
+    out = [dict(n) for n in notes]
+    if not out:
+        return out
+    for _ in range(max(1, len(out) // 4)):
+        i = rng.randrange(len(out))
+        if rng.random() < 0.5:
+            out[i]["time_bars"] = max(0.0, out[i]["time_bars"] + rng.choice((-1, 1)) / 16)
+        else:
+            out[i]["midi"] = out[i]["midi"] + rng.choice((-12, 12))
+    return out
+
+
+def _fingerprint(notes: list[dict[str, Any]]) -> tuple[tuple[int, int, int], ...]:
+    return tuple(sorted((round(n["time_bars"] * 16), int(n["midi"]), round(n["duration_bars"] * 16))
+                        for n in notes))
+
+
+def _notes_preview(notes: list[dict[str, Any]], limit: int = 8) -> list[str]:
+    return [f"{_NOTE_NAMES[n['midi'] % 12]}{n['midi'] // 12 - 1}@{n['time_bars']:.3g}" for n in notes[:limit]]
+
+
+def _capture(capture_fn: Callable[..., Any] | None, take: dict[str, Any], output_dir: Path | None,
+             warnings: list[str]) -> str | None:
+    if capture_fn is None:
+        return None
+    try:
+        res = capture_fn(take, output_dir=output_dir)
+    except Exception as exc:  # noqa: BLE001 - a failed capture leaves the take usable
+        warnings.append(f"Capturing {take.get('label')} failed: {exc}")
+        return None
+    if isinstance(res, dict):
+        if res.get("ok") is False:
+            warnings.append(f"Capturing {take.get('label')} failed: {res.get('error')}")
+            return None
+        res = res.get("audio_path") or res.get("path")
+    return str(res) if res else None
+
+
+def _media_for(takes: list[dict[str, Any]], warnings: list[str]) -> list[dict[str, Any]]:
+    media: list[dict[str, Any]] = []
+    paths = [t for t in takes if t.get("audio_path")]
+    if not paths:
+        return media
+    from . import mcp_ux
+
+    for take in paths:
+        try:
+            media.append(mcp_ux.make_media_entry("audio", take["audio_path"], label=str(take.get("label") or "")))
+        except (OSError, ValueError) as exc:
+            warnings.append(f"Couldn't attach audio for {take.get('label')}: {exc}")
+    return media
+
+
+def _console_meta() -> dict[str, Any]:
+    try:
+        from . import session_console
+
+        return {"resource_uri": session_console.CONSOLE_RESOURCE_URI}
+    except Exception:  # noqa: BLE001 - the console is optional
+        return {}
+
+
+def generate_compose_variations(
+    *,
+    role: str,
+    count: int = 3,
+    source_notes: list[dict[str, Any]] | None = None,
+    kick_notes: list[dict[str, Any]] | None = None,
+    bars: int = 4,
+    density: float = 0.6,
+    seed_base: int = 100,
+    call_bridge: Any = None,
+    stage_notes_fn: Callable[..., Any] | None = None,
+    capture_fn: Callable[..., Any] | None = None,
+    target_channel: int | None = None,
+    base_pattern: int | None = None,
+    output_dir: str | Path | None = None,
+    dry_run: bool = False,
+    key: str | None = None,
+    scale: str = "minor",
+    store: TakesStore | None = None,
+) -> dict[str, Any]:
+    """Generate `count` (2–6) distinct companion parts and register them as a takes batch.
+
+    `role` is a `compose_companion` role. `source_notes` (Piano Roll / generator notes) give
+    the harmonic context; without them a plain progression in `key`/`scale` is used. For
+    `drum_variation`, `source_notes` are the drum notes to vary and are required.
+
+    Staging happens only when not `dry_run` and both `call_bridge` and `stage_notes_fn` are
+    given: each take goes into its own pattern named `<role>_v<n>` (a clone of
+    `base_pattern`, 1-based, or a new pattern), through
+    `stage_notes_fn(notes, channel=target_channel, pattern=index)`. `capture_fn(take,
+    output_dir=...)` may return an audio path (or a dict with `path`) to audition the take.
+    """
+    from . import compose_context
+
+    if role not in COMPOSE_ROLES:
+        raise ValueError(f"role must be one of {', '.join(COMPOSE_ROLES)}")
+    count = _check_count(count)
+    if isinstance(bars, bool) or not isinstance(bars, int) or not 1 <= bars <= 64:
+        raise ValueError("bars must be an integer between 1 and 64")
+    if isinstance(density, bool) or not isinstance(density, (int, float)) or not 0.05 <= float(density) <= 1.0:
+        raise ValueError("density must be between 0.05 and 1.0")
+    if base_pattern is not None and (isinstance(base_pattern, bool) or not isinstance(base_pattern, int)
+                                     or base_pattern < 1):
+        raise ValueError("base_pattern is a 1-based pattern number")
+    if role == "drum_variation" and not source_notes:
+        raise ValueError("drum_variation needs the drum notes to vary in source_notes")
+
+    warnings: list[str] = []
+    if source_notes:
+        context = compose_context.analyze_musical_context(source_notes, bars=bars)
+    else:
+        context = default_context(key=key or "A", scale=scale, bars=bars)
+
+    treatments = _ROLE_TREATMENTS[role]
+    seen: set[tuple[tuple[int, int, int], ...]] = set()
+    takes: list[dict[str, Any]] = []
+    for i in range(count):
+        seed = int(seed_base) + i
+        dens = round(max(0.05, min(1.0, float(density) + _DENSITY_SPREAD[i])), 3)
+        comp = compose_context.compose_companion(
+            context, role=role, kick_notes=kick_notes,
+            drum_notes=source_notes if role == "drum_variation" else None,
+            bars=bars, density=dens, seed=seed,
+        )
+        treatment = treatments[i % len(treatments)]
+        rng = random.Random(seed * 7919)
+        notes = _clean(_treat(comp["notes"], treatment, rng, bars), bars)
+        tries = 0
+        while _fingerprint(notes) in seen and tries < 8:
+            notes = _clean(_mutate(notes, rng), bars)
+            tries += 1
+        seen.add(_fingerprint(notes))
+        takes.append({
+            "label": f"{role}_v{i + 1}",
+            "seed": seed,
+            "density": dens,
+            "treatment": treatment,
+            "notes": notes,
+            "note_count": len(notes),
+            "notes_preview": _notes_preview(notes),
+            "channel": target_channel,
+        })
+
+    client = as_client(call_bridge)
+    staged = False
+    out_dir = Path(output_dir).expanduser() if output_dir is not None else None
+    if not dry_run and client is not None and stage_notes_fn is not None:
+        staged = True
+        for take in takes:
+            name = take["label"]
+            if base_pattern is not None:
+                res = client.call("patterns.clone", index=base_pattern, new_name=name)
+                pattern_index = (res or {}).get("new_index")
+            else:
+                res = client.call("patterns.create", name=name)
+                pattern_index = (res or {}).get("index")
+            if not isinstance(pattern_index, int):
+                raise ValueError(f"FL didn't return a pattern for {name}: {res}")
+            take["pattern_index"] = pattern_index
+            take["owned_pattern"] = True
+            staged_res = stage_notes_fn(take["notes"], channel=target_channel, pattern=pattern_index)
+            if isinstance(staged_res, dict) and staged_res.get("ok") is False:
+                warnings.append(f"Staging {name} failed: {staged_res.get('error')}")
+            take["audio_path"] = _capture(capture_fn, take, out_dir, warnings)
+        first = takes[0].get("pattern_index")
+        if first:
+            _safe_call(client, warnings, "patterns.select", index=int(first))
+    elif not dry_run and (client is None) != (stage_notes_fn is None):
+        warnings.append("Staging needs both call_bridge and stage_notes_fn; takes were generated only.")
+    elif dry_run and capture_fn is not None:
+        warnings.append("dry_run: takes were not staged, so nothing was captured.")
+
+    st = store if store is not None else get_takes_store()
+    batch = st.register_batch(kind="compose", takes=takes, label=f"{role} x{count}",
+                              meta={"role": role, "bars": bars, "base_pattern": base_pattern,
+                                    "target_channel": target_channel,
+                                    "key": (context.get("key") or {}).get("root"),
+                                    "scale": (context.get("key") or {}).get("scale"),
+                                    "progression": context.get("progression_summary")})
+    result: dict[str, Any] = {
+        "ok": True,
+        "batch_id": batch["batch_id"],
+        "kind": "compose",
+        "role": role,
+        "count": count,
+        "dry_run": dry_run,
+        "staged": staged,
+        "key": f"{(context.get('key') or {}).get('root')} {(context.get('key') or {}).get('scale')}",
+        "progression": context.get("progression_summary"),
+        "takes": batch["takes"],
+        "console_takes": st.console_takes_payload(),
+        "console": _console_meta(),
+        "warnings": warnings,
+        "next_steps": [f"Audition the takes, then keep one with keep_take('{batch['takes'][0]['take_id']}')."],
+    }
+    media = _media_for(batch["takes"], warnings)
+    if media:
+        result["_media"] = media
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Plugin variations
+# ---------------------------------------------------------------------------
+
+
+def restore_snapshot(client: Any, name: str, *, index: int, slot: int = -1, location: str = "channel",
+                     undo_name: str | None = None) -> dict[str, Any]:
+    """Apply a saved patch snapshot to a plugin after checking it's the same plugin."""
+    from . import sound_design
+
+    snap = sound_design.load_patch_snapshot(name)
+    live = client.call("plugins.name", index=index, slot=slot, location=location)
+    live_name = str(live.get("name") or "").strip() if isinstance(live, dict) else ""
+    if not live_name:
+        raise ValueError(f"No plugin loaded at {location} index={index} slot={slot}")
+    if snap.get("plugin") and live_name.casefold() != str(snap["plugin"]).casefold():
+        raise ValueError(f"Snapshot {snap.get('name')!r} is for {snap['plugin']!r}, but the target hosts {live_name!r}")
+    changes = [{"param": int(k), "after": float(v)} for k, v in (snap.get("params") or {}).items()]
+    client.call("project.saveUndo", name=undo_name or f"fLMCP restore patch {snap.get('name')}")
+    applied = sound_design.apply_param_changes(client, index=index, slot=slot, location=location, changes=changes)
+    failed = [r for r in applied if not r.get("ok")]
+    return {"ok": not failed, "name": snap.get("name"), "applied_count": len(applied), "failed": len(failed)}
+
+
+def generate_plugin_variations(
+    *,
+    call_bridge: Any,
+    index: int,
+    slot: int = -1,
+    location: str = "channel",
+    count: int = 3,
+    amount: float = 0.25,
+    lock_groups: list[str] | None = None,
+    seed_base: int = 100,
+    capture_fn: Callable[..., Any] | None = None,
+    output_dir: str | Path | None = None,
+    dry_run: bool = False,
+    store: TakesStore | None = None,
+) -> dict[str, Any]:
+    """Save a baseline, then apply and snapshot `count` (2–6) seeded mutations of a plugin.
+
+    Every take mutates the same baseline (params a previous take touched are reset first),
+    so takes are independent. `amount` is 0.01–0.6 of each control's range;
+    `lock_groups` defaults to sound_design's (`pitch`, `level`). `capture_fn(take,
+    output_dir=...)` is called while each take is applied. `dry_run=True` restores the
+    baseline at the end; otherwise the last take stays applied (`active_take_id`).
+    """
+    from . import sound_design
+
+    client = as_client(call_bridge)
+    if client is None:
+        raise ValueError("generate_plugin_variations needs call_bridge")
+    count = _check_count(count)
+    if isinstance(amount, bool) or not isinstance(amount, (int, float)) or not 0.01 <= float(amount) <= 0.6:
+        raise ValueError("amount must be between 0.01 and 0.6")
+    if location not in ("channel", "mixer"):
+        raise ValueError("location must be 'channel' or 'mixer'")
+
+    mapped = sound_design.map_plugin_controls(client, index=index, slot=slot, location=location)
+    plugin = str(mapped["plugin"])
+    if not mapped.get("controls"):
+        raise ValueError(f"No mappable sound-design controls found on {plugin!r}")
+    base_values = {int(info["idx"]): float(info["value"]) for info in mapped["controls"].values()}
+    tag = uuid.uuid4().hex[:6]
+    base_name = sound_design._sanitize_patch_name(f"{plugin}_base")
+    sound_design.save_patch_snapshot(client, base_name, index=index, slot=slot, location=location)
+    client.call("project.saveUndo", name=f"fLMCP variations {plugin}")
+
+    out_dir = Path(output_dir).expanduser() if output_dir is not None else None
+    warnings: list[str] = []
+    touched: set[int] = set()
+    takes: list[dict[str, Any]] = []
+
+    def _restore_baseline() -> int:
+        if not touched:
+            return 0
+        reset = [{"param": p, "after": base_values[p]} for p in sorted(touched)]
+        sound_design.apply_param_changes(client, index=index, slot=slot, location=location, changes=reset)
+        return len(reset)
+
+    try:
+        for i in range(1, count + 1):
+            seed = int(seed_base) + i
+            plan = sound_design.plan_mutate_patch(mapped, amount=float(amount), seed=seed, lock_groups=lock_groups)
+            changes = plan["changes"]
+            planned = {int(c["param"]) for c in changes}
+            resets = [{"param": p, "after": base_values[p]} for p in sorted(touched - planned)]
+            applied = sound_design.apply_param_changes(
+                client, index=index, slot=slot, location=location,
+                changes=[{"param": c["param"], "after": c["after"]} for c in changes] + resets)
+            touched |= planned
+            failed = [r for r in applied if not r.get("ok")]
+            if failed:
+                warnings.append(f"v{i}: {len(failed)} parameter writes failed")
+            snap_name = sound_design._sanitize_patch_name(f"{plugin}_{tag}_v{i}")
+            sound_design.save_patch_snapshot(client, snap_name, index=index, slot=slot, location=location)
+            top = sorted(changes, key=lambda c: abs(c["delta"]), reverse=True)[:6]
+            take = {
+                "label": f"{plugin} v{i}",
+                "seed": seed,
+                "snapshot_name": snap_name,
+                "channel": index if location == "channel" else None,
+                "slot": slot,
+                "location": location,
+                "param_summary": {
+                    "changed": len(changes), "amount": float(amount),
+                    "groups": sorted({c["group"] for c in changes}),
+                    "top": [{"control": c["control"], "before": c["before"], "after": c["after"],
+                             "delta": c["delta"]} for c in top],
+                },
+            }
+            take["audio_path"] = _capture(capture_fn, take, out_dir, warnings)
+            takes.append(take)
+    except Exception:
+        try:
+            _restore_baseline()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Restoring the baseline after a failed variation run failed: %s", exc)
+        raise
+
+    restored = _restore_baseline() if dry_run else 0
+    st = store if store is not None else get_takes_store()
+    batch = st.register_batch(kind="plugin", takes=takes, label=f"{plugin} x{count}",
+                              meta={"plugin": plugin, "index": index, "slot": slot, "location": location,
+                                    "baseline_snapshot": base_name, "touched_params": sorted(touched),
+                                    "amount": float(amount)})
+    result: dict[str, Any] = {
+        "ok": True,
+        "batch_id": batch["batch_id"],
+        "kind": "plugin",
+        "plugin": plugin,
+        "count": count,
+        "dry_run": dry_run,
+        "baseline_snapshot": base_name,
+        "baseline_restored": bool(dry_run),
+        "restored_params": restored,
+        "active_take_id": None if dry_run else batch["takes"][-1]["take_id"],
+        "takes": batch["takes"],
+        "console_takes": st.console_takes_payload(),
+        "console": _console_meta(),
+        "warnings": warnings,
+        "next_steps": [
+            "Keep a take with keep_take(take_id) to restore its snapshot onto the plugin, "
+            f"or restore '{base_name}' to go back to where you started."
+        ],
+    }
+    media = _media_for(batch["takes"], warnings)
+    if media:
+        result["_media"] = media
+    return result
+
+
+__all__ = [
+    "COMPOSE_ROLES",
+    "MAX_TAKES",
+    "MIN_TAKES",
+    "TakesStore",
+    "as_client",
+    "default_context",
+    "generate_compose_variations",
+    "generate_plugin_variations",
+    "get_takes_store",
+    "restore_snapshot",
+]
