@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Annotated, Any, Literal, Optional
 
+from mcp.server.mcpserver import Context
 from pydantic import Field
 
 from .. import flp_transaction
 from ..bridge_client import get_client
 from ..protocol import RPCError
 from ._meta import ToolRegistrar
+
+log = logging.getLogger(__name__)
 
 # One manager per server process: pending transactions live in memory between tool calls.
 _TX_MANAGER = flp_transaction.FlpTransactionManager()
@@ -112,6 +116,182 @@ def _reopen_fn(reopen: bool) -> Any:
     return reopen_and_confirm
 
 
+def _confirm(ctx: Any, *, message: str, summary: dict[str, Any]) -> dict[str, Any] | None:
+    """Ask the user through MCP elicitation before a destructive file write.
+
+    Returns None when there is no `ctx` (direct calls, tests): go ahead. Otherwise
+    the `mcp_ux.confirm_or_elicit` answer; clients that can't elicit approve
+    (`fallback_approve=True`), so only an explicit decline or cancel stops the call.
+    Sync tools run in an anyio worker thread, where `from_thread.run` reaches the
+    server's event loop. Never raises: a broken elicitation approves.
+    """
+    if ctx is None:
+        return None
+    import asyncio
+    import functools
+
+    from .. import mcp_ux
+
+    ask = functools.partial(
+        mcp_ux.confirm_or_elicit, ctx, message=message, summary=summary, fallback_approve=True,
+    )
+    try:
+        from anyio import from_thread
+
+        return from_thread.run(ask)
+    except Exception as exc:  # noqa: BLE001 - not in an anyio worker thread
+        log.debug("from_thread elicitation unavailable: %s", exc)
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        try:
+            return asyncio.run(ask())
+        except Exception as exc:  # noqa: BLE001 - elicitation is best effort
+            log.debug("elicitation failed: %s", exc)
+            return {"approved": True, "mode": "fallback_preview", "reason": f"{type(exc).__name__}: {exc}"}
+    # On the event-loop thread a sync tool can't await: behave like a non-eliciting client.
+    return {"approved": True, "mode": "fallback_preview", "reason": "no worker thread for elicitation"}
+
+
+def _not_confirmed(answer: dict[str, Any], **extra: Any) -> dict[str, Any]:
+    return {
+        "ok": False,
+        "error": "not_confirmed",
+        "confirmation": {k: v for k, v in answer.items() if k != "summary"},
+        **extra,
+    }
+
+
+def _tx_summary(tx_id: str) -> dict[str, Any] | None:
+    """Label, project, queued ops and current head of an open transaction, or None if unknown."""
+    try:
+        tx = _TX_MANAGER._get_tx(tx_id)
+    except Exception:  # noqa: BLE001 - unknown ids fail in commit() with the proper error
+        return None
+    counts: dict[str, int] = {}
+    for item in tx.ops:
+        name = str(item.get("op") or "?") if isinstance(item, dict) else "?"
+        counts[name] = counts.get(name, 0) + 1
+    summary: dict[str, Any] = {
+        "tx_id": tx_id,
+        "project_path": str(tx.path),
+        "label": tx.label,
+        "op_count": len(tx.ops),
+        "ops": counts,
+    }
+    try:
+        summary["current_head"] = _TX_MANAGER.list_versions(tx.path).get("head")
+    except Exception:  # noqa: BLE001 - version history is informational here
+        pass
+    return summary
+
+
+def _record_planned_energy(curve: Any) -> bool:
+    """Show an arranger's planned energy curve in the Session Console's energy chart."""
+    if not isinstance(curve, dict) or not curve.get("sections"):
+        return False
+    try:
+        import copy
+
+        from .. import session_console
+
+        for name in ("record_energy_curve", "record_planned_energy"):
+            recorder = getattr(session_console, name, None)
+            if callable(recorder):
+                recorder(curve)
+                return True
+        lock = getattr(session_console, "_TELEMETRY_LOCK", None)
+        telemetry = getattr(session_console, "_TELEMETRY", None)
+        if lock is None or not isinstance(telemetry, dict):
+            return False
+        energy = {
+            "sections": copy.deepcopy(curve.get("sections") or []),
+            "current": copy.deepcopy(curve.get("current") or []),
+            "reference": copy.deepcopy(curve.get("reference") or []),
+            "axis_unit": str(curve.get("axis_unit") or "bar"),
+            "planned": True,
+        }
+        with lock:
+            telemetry["energy"] = energy
+        return True
+    except Exception:  # noqa: BLE001 - console telemetry must never fail the arrangement
+        log.debug("could not record the planned energy curve", exc_info=True)
+        return False
+
+
+def _journal_entries(limit: int = 500) -> list[dict[str, Any]]:
+    """Recent Action Journal entries: this process's journal, else the persisted one."""
+    from .. import action_journal
+
+    entries: list[dict[str, Any]] = []
+    try:
+        entries = list(action_journal.get_journal().history(limit=limit).get("entries") or [])
+    except Exception:  # noqa: BLE001 - a missing journal just means nothing to learn
+        log.debug("process journal unavailable", exc_info=True)
+    if entries:
+        return entries
+    try:
+        path = action_journal.default_journal_path()
+        if path.is_file():
+            persisted = action_journal.ActionJournal(persist_path=path)
+            entries = list(persisted.history(limit=limit).get("entries") or [])
+    except Exception:  # noqa: BLE001
+        log.debug("persisted journal unavailable", exc_info=True)
+    return entries
+
+
+def _live_snapshot_for_memory() -> dict[str, Any] | None:
+    """A live `project.snapshot`, or None when FL isn't running or its bridge can't answer."""
+    try:
+        if _fl_closed():
+            return None
+        snapshot = get_client().call("project.snapshot")
+    except Exception as exc:  # noqa: BLE001 - offline memory reads must never fail
+        log.debug("no live snapshot for project memory: %s", exc)
+        return None
+    if not isinstance(snapshot, dict) or snapshot.get("ok") is False:
+        return None
+    return snapshot
+
+
+def _same_file(a: Any, b: Any) -> bool:
+    from pathlib import Path
+
+    try:
+        return Path(a).expanduser().resolve() == Path(b).expanduser().resolve()
+    except (OSError, ValueError):
+        return False
+
+
+def _auto_populate_memory(memory: dict[str, Any], flp_path: str | None) -> tuple[bool, str | None]:
+    """Fill empty role tables from the live project, in place. `(changed, why_not)`; never raises.
+
+    For a saved `flp_path` the live project must be that file (window title / recent files),
+    so roles of another open project never leak into this memory.
+    """
+    from .. import project_memory
+
+    try:
+        if _fl_closed():
+            return False, None
+        if flp_path:
+            live_path, _error = _resolve_project_path(None)
+            if not live_path or not _same_file(live_path, flp_path):
+                return False, "FL has a different project open; roles were not inferred."
+    except Exception as exc:  # noqa: BLE001 - offline reads must never fail
+        log.debug("auto-populate skipped: %s", exc)
+        return False, None
+    snapshot = _live_snapshot_for_memory()
+    if snapshot is None:
+        return False, "The FL bridge did not answer; roles were not inferred."
+    try:
+        _memory, changed = project_memory.auto_populate_memory(memory, snapshot=snapshot)
+    except Exception as exc:  # noqa: BLE001
+        log.debug("auto_populate_memory failed", exc_info=True)
+        return False, f"Role inference failed: {type(exc).__name__}"
+    return bool(changed), None
+
+
 def _add_automation_clip(
     source_path: str,
     output_path: str,
@@ -123,8 +303,14 @@ def _add_automation_clip(
     beats_per_bar: float,
     overwrite: bool,
     dry_run: bool,
+    target: dict[str, Any] | None = None,
+    formula: str | None = None,
 ) -> dict[str, Any]:
-    """Copy-on-write: append an Automation Clip channel plus its Playlist clip to a saved `.flp`."""
+    """Copy-on-write: append an Automation Clip channel plus its Playlist clip to a saved `.flp`.
+
+    With `target`, the clip is also linked to that parameter (`ev 227` record, plus an
+    `ev 230` formula when `formula` is given) through `flp_automation.inject_automation_links`.
+    """
     import os
     import re
     import struct
@@ -147,6 +333,10 @@ def _add_automation_clip(
         raise ValueError("track must be a 1-based Playlist track number (>= 1)")
     if not points:
         raise ValueError("points must contain at least one {bar|position_beats, value} entry")
+    if target is not None and not isinstance(target, dict):
+        raise ValueError("target must be an object such as {\"kind\": \"mixer_volume\", \"track\": 1}")
+    if formula is not None and not target:
+        raise ValueError("formula needs a target: it is stored with the clip's parameter link")
 
     data = src.read_bytes()
     before = flp_parser._inspect(data)
@@ -184,6 +374,15 @@ def _add_automation_clip(
             raise ValueError(arranged_res.get("error") or "Playlist clip placement failed")
         final = arranged.read_bytes()
 
+    link_spec: dict[str, Any] | None = None
+    if target:
+        link_spec = {"channel_index": index, "target": dict(target)}
+        if formula is not None:
+            link_spec["formula"] = str(formula)
+        final = flp_automation.inject_automation_links(
+            final, [link_spec], target_version=version if len(version) >= 2 else None,
+        )
+
     after = flp_parser._inspect(final)
     new_warnings = [w for w in after.get("warnings") or [] if w not in (before.get("warnings") or [])]
     built_env = [p for k, p in flp_parser._events(memoryview(block)) if k == 234]
@@ -197,6 +396,14 @@ def _add_automation_clip(
         "clip_placed": any(int(c.get("length_ticks") or 0) == length_ticks for c in clips),
         "untouched_channels": len(after["channels"]) == len(before["channels"]) + 1,
     }
+    if link_spec is not None:
+        links = [
+            link for link in flp_automation.decode_automation_links(final)
+            if link.get("channel_index") == index
+        ]
+        checks["link_round_trip"] = len(links) == 1 and (
+            links[0].get("formula") == flp_automation._normalize_formula(formula)
+        )
     verified = all(checks.values())
     result: dict[str, Any] = {
         "ok": verified,
@@ -213,7 +420,12 @@ def _add_automation_clip(
         "verification": checks,
         "new_warnings": new_warnings,
         "bytes": len(final),
+        "linked": link_spec is not None,
     }
+    if link_spec is not None:
+        result["target"] = dict(target or {})
+        if formula is not None:
+            result["formula"] = str(formula)
     if not verified:
         result["error"] = "Round-trip verification failed; nothing was written."
         return result
@@ -408,9 +620,9 @@ def register(tools: ToolRegistrar) -> None:
             Field(description="Optional mapping of 0-based Mixer track index strings (e.g. `'0'` for Master, `'1'` for Insert 1) to a mixer preset `.fst`/`.flp` path, a Patch Mine `extract_mixer_chain_graft` dict, or `{patch_path, source_mixer_track?, allow_newer?}` to graft full FX chains and `ev 225` plugin states."),
         ] = None,
         beats_per_bar: Annotated[
-            float,
-            Field(description="Quarter-note beats per bar used to convert bar coordinates into ticks (default 4.0 for 4/4)."),
-        ] = 4.0,
+            float | None,
+            Field(description="Quarter-note beats per bar used to convert bar coordinates into ticks. Omit for 4.0 (4/4), or for the bar length of `time_sig_num`/`time_sig_den` when given (7/8 → 3.5)."),
+        ] = None,
         replace_clips: Annotated[
             bool,
             Field(description="When enriching `source_path`, set True to replace existing Playlist clips instead of appending (default False)."),
@@ -423,6 +635,22 @@ def register(tools: ToolRegistrar) -> None:
             bool,
             Field(description="If True (default), compile and round-trip verify the `.flp` in memory without writing to disk; set False to write atomically."),
         ] = True,
+        mixer_routes: Annotated[
+            list[dict[str, Any]] | None,
+            Field(description="Optional Mixer routing edits: `[{src, dst, enabled?=True, level?, sidechain?=False}]` with 0-based Mixer track numbers (src 1..500, dst 0 = Master). `level` is a linear send level (0.8 = unity); `sidechain=True` routes at level 0 (sidechain-only); `enabled=False` removes the route. Master can't route out and feedback loops are refused."),
+        ] = None,
+        time_sig_num: Annotated[
+            int | None,
+            Field(description="Optional project time-signature numerator (1–16). Overrides the meter derived from `beats_per_bar`; bars are then counted in this meter."),
+        ] = None,
+        time_sig_den: Annotated[
+            int | None,
+            Field(description="Optional project time-signature denominator (2, 4, 8 or 16). E.g. 7/8 → `time_sig_num=7, time_sig_den=8`."),
+        ] = None,
+        replace_patterns: Annotated[
+            list[dict[str, Any]] | None,
+            Field(description="When enriching `source_path`: rewrite existing patterns in place, `[{index (1-based), notes?, name?}]`. `notes` uses the same fields as `patterns[].notes` and replaces every note (an empty list clears the pattern)."),
+        ] = None,
     ) -> dict[str, Any]:
         """Compile a complete FL Studio `.flp` project from scratch or enrich an existing `.flp` copy-on-write with channels, local WAV samples, binary pattern notes, mixer routing, and multi-section Playlist arrangements.
 
@@ -432,6 +660,10 @@ def register(tools: ToolRegistrar) -> None:
         round-trip verified `.flp` binary. Use `project_flp_arrange` when only patching clips/
         markers in an existing file. Always preview with `dry_run=True` first, then open the
         generated `.flp` in FL Studio or render offline via `project_render`.
+
+        Also sets odd meters (`time_sig_num`/`time_sig_den`, e.g. 7/8), writes Mixer routing
+        and sidechain sends (`mixer_routes`) and rewrites existing patterns in place
+        (`replace_patterns`).
         """
         from ..flp_builder import build_flp
         return build_flp(
@@ -453,6 +685,10 @@ def register(tools: ToolRegistrar) -> None:
             replace_clips=replace_clips,
             overwrite=overwrite,
             dry_run=dry_run,
+            mixer_routes=mixer_routes,
+            time_sig_num=time_sig_num,
+            time_sig_den=time_sig_den,
+            replace_patterns=replace_patterns,
         )
 
     @tools.read("Read Project Snapshot")
@@ -606,20 +842,107 @@ def register(tools: ToolRegistrar) -> None:
             str | None,
             Field(description="Legacy alias for `output_path` (or for `flp_path` if `flp_path` is omitted and `path` ends with `.flp`). Prefer explicit `flp_path` and `output_path`."),
         ] = None,
+        formats: Annotated[
+            list[Literal["wav", "mp3", "flac", "ogg"]] | None,
+            Field(description="Render several formats in one FL run (e.g. `['wav', 'mp3']`); overrides `format`. `output_path` is then a base path, a file with one of those extensions or a folder, and each output is `<base>.<fmt>`."),
+        ] = None,
+        export_zip: Annotated[
+            bool,
+            Field(description="Also export the project with its media as `<base>.zip` (FL's `/Z` export). Default False."),
+        ] = False,
+        analyze_loudness: Annotated[
+            bool,
+            Field(description="Attach an integrated-LUFS / true-peak report of the rendered file (needs the `[audio]` extra). Default False."),
+        ] = False,
+        wait_for_fl_close_sec: Annotated[
+            float,
+            Field(description="Seconds (>= 0) to wait for an open interactive FL Studio to close before rendering; 0 (default) fails at once when FL is running. Combine with `background=True` to queue a render until the user closes FL."),
+        ] = 0.0,
+        background: Annotated[
+            bool,
+            Field(description="Run as a background job and return a `job_id` at once; poll with `fl_job_status`/`fl_job_result`, cancel with `fl_job_cancel` (stops FL's render process). Default False (wait for the render)."),
+        ] = False,
+        ctx: Context | None = None,
     ) -> dict[str, Any]:
         """Render a saved `.flp` project to WAV, MP3, FLAC, or OGG using FL Studio's CLI while interactive FL is closed.
 
         Use to bounce audio offline for `audio_loudness_report` or `audio_compare_reference`.
         Interactive FL Studio must be closed first (otherwise FL exits silently without
-        writing audio—this tool detects a running FL process and reports it clearly). Forced
-        pattern-only bounces and split mixer stems require FL Studio's GUI Export dialog.
+        writing audio—this tool detects a running FL process and reports it clearly), unless
+        `wait_for_fl_close_sec` queues the render until it closes. Forced pattern-only bounces
+        and split mixer stems require FL Studio's GUI Export dialog. `formats` and
+        `export_zip` produce several files in one run; nothing at the destination changes
+        unless every requested file was produced. `background=True` returns
+        `{ok, background, job_id, status}` immediately and reports progress on the job.
         """
         from ..fl_render import render
         if path and flp_path is None and path.lower().endswith(".flp"):
             flp_path, path = path, None
         if path and output_path and path != output_path:
             raise ValueError("Specify only one output path")
-        return render(flp_path, output_path or path, format, mode, split_mixer_tracks, timeout_sec)
+        destination = output_path or path
+        options: dict[str, Any] = {
+            "formats": list(formats) if formats else None,
+            "export_zip": bool(export_zip),
+            "analyze_loudness": bool(analyze_loudness),
+            "wait_for_fl_close_sec": float(wait_for_fl_close_sec),
+        }
+        from .. import mcp_ux
+
+        forwarder = mcp_ux.make_progress_forwarder(ctx)
+        if not background:
+            try:
+                return render(
+                    flp_path, destination, format, mode, split_mixer_tracks, timeout_sec,
+                    progress_cb=forwarder, **options,
+                )
+            finally:
+                if forwarder is not None:
+                    forwarder.close()
+
+        import threading
+        from pathlib import Path
+
+        from .. import job_manager
+
+        project = Path(flp_path).expanduser().resolve() if flp_path else None
+        if project is None or project.suffix.lower() != ".flp" or not project.is_file():
+            if forwarder is not None:
+                forwarder.close()
+            return {"ok": False, "error": "Saved .flp project not found", "hint": "Save the project and pass its flp_path."}
+
+        def work(job_ctx: Any) -> dict[str, Any]:
+            cancel_event = threading.Event()
+            unregister = job_ctx.register_cancel_hook(cancel_event.set)
+            try:
+                return render(
+                    str(project), destination, format, mode, split_mixer_tracks, timeout_sec,
+                    cancel_event=cancel_event, progress_cb=job_ctx.report_progress, **options,
+                )
+            finally:
+                unregister()
+
+        kinds = ", ".join(options["formats"] or [format])
+        conflict = str(Path(destination).expanduser().resolve()) if destination else str(project)
+        try:
+            snapshot = job_manager.get_job_manager().submit(
+                "render", work,
+                label=f"Render {project.name} ({kinds})",
+                conflict_paths=[conflict],
+                progress_callback=forwarder,
+            )
+        except Exception:
+            if forwarder is not None:
+                forwarder.close()
+            raise
+        return {
+            "ok": True,
+            "background": True,
+            "job_id": snapshot.get("job_id"),
+            "status": snapshot.get("status"),
+            "flp_path": str(project),
+            "hint": "Poll fl_job_status / fl_job_result with this job_id; cancel with fl_job_cancel.",
+        }
 
     @tools.read("Get FL Studio Version")
     def project_version() -> dict[str, Any]:
@@ -696,8 +1019,27 @@ def register(tools: ToolRegistrar) -> None:
                 "graft_channel",
                 "graft_mixer_chain",
                 "add_automation_clip",
+                "move_clips",
+                "delete_clips",
+                "duplicate_section",
+                "replace_pattern_notes",
+                "transpose_pattern",
+                "set_mixer_routing",
             ],
-            Field(description="Edit to queue: set_tempo {tempo BPM 10..999}; set_metadata {title, author, genre}; add_channels {channels}; add_patterns {patterns, 1-based index}; add_placements / replace_clips {placements}; add_markers {markers}; set_track_names {track_names}; graft_channel {patch_path|patch_graft, name?, mixer_track?, color?}; graft_mixer_chain {mixer_track, patch_path|patch_graft, source_mixer_track?}; add_automation_clip {points, name?, track?, start_bar?}."),
+            Field(description=(
+                "Edit to queue: set_tempo {tempo BPM 10..999}; set_metadata {title, author, genre}; "
+                "add_channels {channels}; add_patterns {patterns, 1-based index}; add_placements / "
+                "replace_clips {placements}; add_markers {markers}; set_track_names {track_names}; "
+                "graft_channel {patch_path|patch_graft, name?, mixer_track?, color?}; graft_mixer_chain "
+                "{mixer_track, patch_path|patch_graft, source_mixer_track?}; add_automation_clip {points, "
+                "name?, track?, start_bar?, target? (parameter link, e.g. {kind: 'mixer_volume', track: 1}), "
+                "formula?}; move_clips {delta_bars?, target_track?|delta_tracks?, filters}; delete_clips "
+                "{filters}; duplicate_section {start_bar, end_bar, dest_bar, repeats?, include_markers?, "
+                "track?}; replace_pattern_notes {pattern, notes, name?}; transpose_pattern {pattern, "
+                "semitones, channel?}; set_mixer_routing {mixer_track, routes [{to|dst, enabled?, level?, "
+                "sidechain?}], replace?} or {routes [{src, dst, ...}]}. Clip filters: arrangement_index?, "
+                "pattern?, channel?, track?, start_bar_min?, start_bar_max?, clip_indices?."
+            )),
         ],
         payload: Annotated[
             dict[str, Any],
@@ -707,7 +1049,10 @@ def register(tools: ToolRegistrar) -> None:
         """Validate and queue one edit in an open FLP transaction (nothing is written until `project_tx_commit`).
 
         Unknown fields are rejected with the allowed list. Bars are 1-based for placements and
-        Playlist tracks are 1-based. Returns `{ok, tx_id, op, queued}` with the running op count.
+        Playlist tracks are 1-based; patterns are 1-based; Mixer tracks are 0-based (0 = Master).
+        Surgical ops (move/delete/duplicate clips, replace or transpose pattern notes, Mixer
+        routing) edit the saved file in place and keep every other event byte-for-byte.
+        Returns `{ok, tx_id, op, queued}` with the running op count.
         """
         if not isinstance(payload, dict):
             raise ValueError("payload must be an object of op fields")
@@ -741,6 +1086,7 @@ def register(tools: ToolRegistrar) -> None:
             bool,
             Field(description="If True, ask FL Studio to reload the committed file when that helper is available and wait up to 15 s for FL to confirm the load; otherwise the result tells you to reopen it manually."),
         ] = False,
+        ctx: Context | None = None,
     ) -> dict[str, Any]:
         """Write an FLP transaction's queued ops to disk as a new archived version (copy-on-write; previous versions stay restorable).
 
@@ -749,7 +1095,24 @@ def register(tools: ToolRegistrar) -> None:
         never silently lost. FL keeps the old project in memory until the file is reopened.
         `reloaded` is True only when FL confirmed loading the file, None when a reload was only
         requested (`reload_requested`) and False when none happened; `reload_note` says what to do.
+        Clients that support elicitation are asked to confirm first; a declined commit returns
+        `error='not_confirmed'` and leaves the transaction open.
         """
+        summary = _tx_summary(tx_id) if ctx is not None else None
+        if summary is not None:
+            summary["allow_inplace_update"] = bool(allow_inplace_update)
+            summary["reopen"] = bool(reopen)
+            answer = _confirm(
+                ctx,
+                message=(f"Commit {summary['op_count']} queued edit(s) to {summary['project_path']}? "
+                         "The current file is archived first and can be restored."),
+                summary=summary,
+            )
+            if answer is not None and not answer.get("approved"):
+                return _not_confirmed(
+                    answer, tx_id=tx_id,
+                    hint="The transaction is still open: call project_tx_commit again or project_tx_abort.",
+                )
         return _TX_MANAGER.commit(
             tx_id,
             check_changed_fn=_changed_flag_check(),
@@ -827,16 +1190,38 @@ def register(tools: ToolRegistrar) -> None:
             bool,
             Field(description="If True, ask FL Studio to reload the restored file when that helper is available and wait up to 15 s for FL to confirm the load."),
         ] = False,
+        ctx: Context | None = None,
     ) -> dict[str, Any]:
         """Restore an archived `.flp` version over the project file; the current file is archived first, so the rollback itself can be undone.
 
         Refuses with `error='concurrent_edit'` when a running FL Studio reports unsaved changes or
         can't be asked. Reopen the project in FL afterwards (or pass `reopen=True`; `reloaded` is
-        True only once FL confirms the load).
+        True only once FL confirms the load). Clients that support elicitation are asked to
+        confirm first; a declined rollback returns `error='not_confirmed'` and changes nothing.
         """
         path, error = _resolve_project_path(project_path)
         if error:
             return error
+        if ctx is not None:
+            summary: dict[str, Any] = {"project_path": str(path), "version_id": version_id, "reopen": bool(reopen)}
+            try:
+                history = _TX_MANAGER.list_versions(path)
+                summary["current_head"] = history.get("head")
+                wanted = str(version_id).strip().lower().lstrip("v").lstrip("0") or "0"
+                for item in history.get("versions") or []:
+                    vid = str(item.get("id") or item.get("version_id") or "")
+                    if vid.lower().lstrip("v").lstrip("0") == wanted:
+                        summary["target"] = {k: item.get(k) for k in ("label", "kind", "created") if item.get(k) is not None}
+                        break
+            except Exception:  # noqa: BLE001 - the summary is informational; rollback() validates
+                pass
+            answer = _confirm(
+                ctx,
+                message=f"Restore {version_id} over {path}? The current file is archived first.",
+                summary=summary,
+            )
+            if answer is not None and not answer.get("approved"):
+                return _not_confirmed(answer, project_path=str(path), version_id=version_id)
         return _TX_MANAGER.rollback(
             path,
             version_id,
@@ -854,17 +1239,31 @@ def register(tools: ToolRegistrar) -> None:
             Optional[str],
             Field(description="Project name for unsaved projects; memory lives in the bridge folder under `project_memory/`. None with no `flp_path` uses 'untitled'."),
         ] = None,
+        auto_populate: Annotated[
+            bool,
+            Field(description="If True (default) and the memory has no channel or mixer roles yet, infer them (plus BPM) from the live FL project when FL is running and it is this project. The result is returned, not saved: record it with `project_memory_update`. Offline this does nothing."),
+        ] = True,
     ) -> dict[str, Any]:
         """Read the persistent per-project memory: channel and mixer roles, producer preferences (target LUFS, ceiling), musical context (key, BPM) and recent decisions.
 
         Read-only; returns a fresh default memory when none exists yet. Use
-        `project_memory_update` to record roles, preferences and decisions.
+        `project_memory_update` to record roles, preferences and decisions. With
+        `auto_populate`, empty role tables are filled from the open FL project
+        (`auto_populated: True`); nothing is written to disk.
         """
         from .. import project_memory
 
         memory = project_memory.load_memory(flp_path, project_name=project_name)
         path = project_memory.memory_path(flp_path, project_name=project_name)
-        return {"ok": True, "path": str(path), "exists": path.is_file(), "memory": memory}
+        result: dict[str, Any] = {"ok": True, "path": str(path), "exists": path.is_file(), "memory": memory}
+        if auto_populate and not memory.get(project_memory.READ_ERROR_KEY) and not (
+            memory.get("channel_roles") or memory.get("mixer_roles")
+        ):
+            filled, reason = _auto_populate_memory(memory, flp_path)
+            result["auto_populated"] = filled
+            if not filled and reason:
+                result["auto_populate_note"] = reason
+        return result
 
     @tools.write("Update Project Memory", destructive=False)
     def project_memory_update(
@@ -971,12 +1370,28 @@ def register(tools: ToolRegistrar) -> None:
             bool,
             Field(description="If True (default), build and round-trip verify in memory without writing; set False to write `output_path`."),
         ] = True,
+        target: Annotated[
+            dict[str, Any] | None,
+            Field(description=(
+                "Optional parameter to link the clip to (written as FL's `ev 227` controller link). "
+                "`kind` is one of: mixer_volume, mixer_pan, mixer_stereo_sep {track 0..}; mixer_send "
+                "{track, dst}; slot_mix, slot_mute {track, slot 0-based}; plugin_param {track, slot, param} "
+                "or {channel, param}; channel_plugin_param {channel, param}; channel_volume, channel_pan, "
+                "channel_pitch, channel_cutoff, channel_ofs_vol, channel_ofs_pan {channel 0-based}; "
+                "tempo; master_volume. Mixer tracks are 0-based (0 = Master). Omit to leave the clip unlinked."
+            )),
+        ] = None,
+        formula: Annotated[
+            str | None,
+            Field(description="Optional FL link formula applied to the clip value (e.g. 'Input*0.5'); needs `target`."),
+        ] = None,
     ) -> dict[str, Any]:
         """Add a native FL Automation Clip (channel with an `ev 234` envelope) plus its Playlist clip to a copy of a saved `.flp`, verified by re-parsing.
 
-        Offline copy-on-write; FL Studio need not run. The new clip is not yet linked to a
-        parameter: in FL, right-click the target knob > 'Link to controller' or use the clip's
-        target menu. Returns `channel_index` (0-based), `length_ticks` and `verification`.
+        Offline copy-on-write; FL Studio need not run. With `target` the clip is linked to
+        that parameter (`linked: True`, verified as `link_round_trip`); without it, link it in
+        FL (right-click the knob > 'Link to controller'). Returns `channel_index` (0-based),
+        `length_ticks`, `linked`, `target` and `verification`.
         """
         return _add_automation_clip(
             source_path,
@@ -988,4 +1403,241 @@ def register(tools: ToolRegistrar) -> None:
             beats_per_bar=beats_per_bar,
             overwrite=overwrite,
             dry_run=dry_run,
+            target=target,
+            formula=formula,
         )
+
+    @tools.write("Compile Multitrack MIDI to FLP", destructive=True)
+    def project_midi_to_flp(
+        midi_path: Annotated[
+            str,
+            Field(description="Standard MIDI file (`.mid`/`.midi`, type 0 or 1) to compile."),
+        ],
+        output_path: Annotated[
+            str,
+            Field(description="Destination `.flp` path (must end with `.flp` and differ from `source_path`)."),
+        ],
+        source_path: Annotated[
+            str | None,
+            Field(description="Optional saved `.flp` to add the MIDI tracks to, copy-on-write (never modified). New channels, patterns, Playlist lanes and Mixer inserts go after the existing ones. Omit to compile a new project."),
+        ] = None,
+        patch_mine_match: Annotated[
+            bool,
+            Field(description="If True, give each part a generator patch from the user's Patch Mine that matches its inferred role (bass, lead, pad…), when one is found; otherwise a default generator. Default False."),
+        ] = False,
+        split_by_channel: Annotated[
+            bool,
+            Field(description="If True (default), a MIDI track that uses several MIDI channels becomes one instrument per channel."),
+        ] = True,
+        assign_mixer_tracks: Annotated[
+            bool,
+            Field(description="If True (default), route each instrument to its own named Mixer insert."),
+        ] = True,
+        overwrite: Annotated[
+            bool,
+            Field(description="If True, replace an existing `output_path`; False (default) refuses."),
+        ] = False,
+        dry_run: Annotated[
+            bool,
+            Field(description="If True, compile and verify in memory without writing. Default False (write `output_path`)."),
+        ] = False,
+    ) -> dict[str, Any]:
+        """Compile a multitrack MIDI file into a round-trip verified FL Studio `.flp` (offline; FL need not run).
+
+        Each populated MIDI track (or track/channel pair with `split_by_channel`) becomes a
+        Channel Rack instrument with its own pattern (1-based), Playlist lane, role color and
+        optionally Mixer insert; tempo changes, time signature and markers carry over. Open the
+        result in FL or render it with `project_render`. Use `project_flp_build` for
+        hand-written notes instead of a MIDI file.
+        """
+        from ..midi_to_flp import compile_midi_to_flp
+
+        return compile_midi_to_flp(
+            midi_path,
+            output_path,
+            source_path=source_path,
+            patch_mine_match=patch_mine_match,
+            split_by_channel=split_by_channel,
+            assign_mixer_tracks=assign_mixer_tracks,
+            overwrite=overwrite,
+            dry_run=dry_run,
+        )
+
+    @tools.write("Arrange Song from Reference Blueprint", destructive=True)
+    def project_arrange_song(
+        project_path: Annotated[
+            str,
+            Field(description="Saved `.flp` sketch (loop or a few patterns) to arrange into a full song."),
+        ],
+        blueprint: Annotated[
+            dict[str, Any] | None,
+            Field(description="Optional explicit structure: {sections: [{name, bars (or start_bar/end_bar), density 0..1?, energy_target 0..1?, energy_lufs?, active_roles? (e.g. ['kick','bass']), transition_in? ('riser'|'fill'|'impact'), filter_sweep?}]}. Takes precedence over `reference_path` and `template`."),
+        ] = None,
+        reference_path: Annotated[
+            str | None,
+            Field(description="Optional reference track (audio file) whose section structure and energy curve to follow (needs the `[audio]` extra). Used when `blueprint` is omitted."),
+        ] = None,
+        template: Annotated[
+            str,
+            Field(description="Built-in structure used when neither `blueprint` nor `reference_path` is given: pop_standard (default), edm_festival, house_club, trap_banger or dnb_roller."),
+        ] = "pop_standard",
+        include_fills: Annotated[
+            bool,
+            Field(description="Add 1-bar drum fills before section changes (default True)."),
+        ] = True,
+        include_transitions: Annotated[
+            bool,
+            Field(description="Add tempo-synced riser/impact Audio Clips at transitions (default True)."),
+        ] = True,
+        include_automation: Annotated[
+            bool,
+            Field(description="Add filter-sweep / energy Automation Clips into builds (default True)."),
+        ] = True,
+        assets_dir: Annotated[
+            str | None,
+            Field(description="Folder for generated transition WAVs; default next to the project."),
+        ] = None,
+        beats_per_bar: Annotated[
+            float,
+            Field(description="Quarter-note beats per bar (0.25..32, default 4.0)."),
+        ] = 4.0,
+        commit: Annotated[
+            bool,
+            Field(description="False (default) previews: the transaction stays open, so `project_tx_preview`/`project_tx_commit`/`project_tx_abort` take its `tx_id`. True writes the arranged `.flp` as a new archived version (restorable with `project_version_rollback`)."),
+        ] = False,
+        reopen: Annotated[
+            bool,
+            Field(description="With `commit=True`, ask FL Studio to reload the arranged file and wait up to 15 s for it to confirm."),
+        ] = False,
+    ) -> dict[str, Any]:
+        """Arrange a saved `.flp` sketch into a full song following a blueprint, a reference track or a genre template (offline transaction).
+
+        Clones and thins the sketch's patterns per section (originals stay untouched), places
+        them on the Playlist with section markers, and optionally adds drum fills, riser/impact
+        clips and automation. Returns the normalized `blueprint`, the `planned_energy_curve`
+        (also shown in the Session Console energy chart, `energy_recorded`), `channel_roles`,
+        a structural `preview` and the open `tx_id`. A commit refuses with
+        `error='concurrent_edit'` when a running FL has unsaved changes.
+        """
+        from .. import song_arranger
+
+        result = song_arranger.arrange_song_from_blueprint(
+            project_path,
+            blueprint=blueprint,
+            reference_path=reference_path,
+            template=template,
+            include_fills=include_fills,
+            include_transitions=include_transitions,
+            include_automation=include_automation,
+            assets_dir=assets_dir,
+            beats_per_bar=beats_per_bar,
+            commit=False,
+            reopen=False,
+        )
+        if not isinstance(result, dict):
+            return result
+        result["energy_recorded"] = _record_planned_energy(result.get("planned_energy_curve"))
+        tx_id = result.get("tx_id")
+        if commit and tx_id and result.get("ok"):
+            commit_res = _TX_MANAGER.commit(
+                tx_id,
+                check_changed_fn=_changed_flag_check(),
+                reopen_fn=_reopen_fn(reopen),
+            )
+            result["commit"] = commit_res
+            result["committed"] = bool(commit_res.get("ok"))
+            if not result["committed"]:
+                warnings = result.setdefault("warnings", [])
+                warnings.append(
+                    f"Transaction commit did not complete: {commit_res.get('error')}. "
+                    "It is still open: retry project_tx_commit or call project_tx_abort."
+                )
+        elif tx_id and not result.get("committed"):
+            result["hint"] = (
+                "Preview only: review `preview`, then project_tx_commit(tx_id) to write the "
+                "arrangement or project_tx_abort(tx_id) to discard it."
+            )
+        return result
+
+    @tools.write("Producer Style DNA and Profile", idempotent=False)
+    def project_style_dna(
+        action: Annotated[
+            Literal["mine", "profile_get", "profile_update", "learn_journal"],
+            Field(description=(
+                "'profile_get' (default) reads the global producer profile; 'profile_update' merges "
+                "`updates` into it; 'mine' scans saved `.flp` projects offline for the producer's "
+                "Style DNA (BPM, meters, genres, favourite generators/FX per role); 'learn_journal' "
+                "learns preferred chains, plugins and loudness targets from kept vs rolled-back "
+                "Action Journal entries and saves them."
+            )),
+        ] = "profile_get",
+        flp_paths: Annotated[
+            list[str] | None,
+            Field(description="For 'mine': explicit `.flp` files to scan."),
+        ] = None,
+        roots: Annotated[
+            list[str] | None,
+            Field(description="For 'mine': folders to search recursively for `.flp` files. With neither `flp_paths` nor `roots`, scans FL's user Projects folder."),
+        ] = None,
+        max_files: Annotated[
+            int,
+            Field(description="For 'mine': most projects to scan (>= 1, default 100)."),
+        ] = 100,
+        updates: Annotated[
+            dict[str, Any] | None,
+            Field(description="For 'profile_update': fields to merge, e.g. {defaults: {target_lufs -30..-3, ceiling_dbtp -6..0, genre, bpm_range {min,max}, time_signature '4/4', style_notes}, preferred_plugins: {generators, effects, by_role}, favorite_plugins, preferred_fx_chains, avoided_fx_chains, preferred_intents, avoided_intents, loudness_targets}."),
+        ] = None,
+        save_to_profile: Annotated[
+            bool,
+            Field(description="For 'mine': also merge the recommended defaults, preferred plugins and a Style DNA summary into the producer profile. Default False (report only)."),
+        ] = False,
+    ) -> dict[str, Any]:
+        """Read, update or learn the global producer profile and mine Style DNA from saved projects.
+
+        The profile (defaults such as target LUFS and genre, preferred plugins per role, FX
+        chains and intents) lives in `~/.flmcp/profile.json` (or `FLMCP_PROFILE_PATH`) and
+        applies to every project; per-project roles stay in `project_memory_get`. 'mine' runs
+        offline and only reads `.flp` files; 'learn_journal' and 'profile_update' write the
+        profile file (never a project).
+        """
+        from .. import project_memory
+
+        if action == "profile_get":
+            profile = project_memory.load_producer_profile()
+            out: dict[str, Any] = {"ok": True, "action": action, "profile": profile}
+            if profile.get(project_memory.READ_ERROR_KEY):
+                out["warning"] = "The profile file could not be read right now; showing defaults."
+            return out
+
+        if action == "profile_update":
+            if not isinstance(updates, dict) or not updates:
+                raise ValueError("profile_update needs `updates`, an object of profile fields to merge")
+            return {"ok": True, "action": action, "profile": project_memory.update_producer_profile(updates)}
+
+        if action == "learn_journal":
+            entries = _journal_entries()
+            learned = project_memory.learn_from_journal(entries)
+            return {"ok": True, "action": action, "entries_considered": len(entries), "profile": learned}
+
+        if isinstance(max_files, bool) or not isinstance(max_files, int) or max_files < 1:
+            raise ValueError("max_files must be an integer >= 1")
+        dna = project_memory.mine_style_dna(flp_paths, roots=roots, max_files=max_files)
+        out = {"ok": bool(dna.get("ok", True)), "action": action, "style_dna": dna, "saved": False}
+        if save_to_profile and dna.get("ok", True) and int(dna.get("files_parsed") or 0) > 0:
+            recommended = dna.get("recommended_profile") if isinstance(dna.get("recommended_profile"), dict) else {}
+            summary = {k: dna.get(k) for k in (
+                "files_scanned", "files_parsed", "bpm", "dominant_time_signature", "time_signatures",
+                "genres", "generators_by_role", "fx_by_role", "averages",
+            ) if k in dna}
+            payload: dict[str, Any] = {"style_dna": summary}
+            for key in ("defaults", "preferred_plugins"):
+                if isinstance(recommended.get(key), dict):
+                    # Unknown values (no genre tag, no tempo) must not erase what the user set.
+                    known = {k: v for k, v in recommended[key].items() if v not in (None, "", [], {})}
+                    if known:
+                        payload[key] = known
+            out["profile"] = project_memory.update_producer_profile(payload)
+            out["saved"] = True
+        elif save_to_profile:
+            out["save_note"] = "No project was parsed, so the profile was left unchanged."
+        return out
