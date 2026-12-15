@@ -44,7 +44,7 @@ jobs:
       - name: docs/TOOLS.md is in sync with the tool registry
         if: matrix.os == 'ubuntu-latest' && matrix.python == '3.12'
         run: python scripts/gen_tools_doc.py --check
-      - name: FLBench (50/50)
+      - name: FLBench (65/65)
         if: matrix.os == 'ubuntu-latest' && matrix.python == '3.12'
         run: python scripts/run_flbench.py --strict
 
@@ -95,8 +95,12 @@ jobs:
         with:
           node-version: 22
       - run: npx -y @anthropic-ai/mcpb@2.1.2 validate mcpb/manifest.json
+      - run: npx -y @anthropic-ai/mcpb@2.1.2 validate mcpb-audio/manifest.json
       - run: npx -y @anthropic-ai/mcpb@2.1.2 pack mcpb flmcp.mcpb
+      - run: npx -y @anthropic-ai/mcpb@2.1.2 pack mcpb-audio flmcp-audio.mcpb
       - uses: actions/upload-artifact@v7
         with:
           name: mcpb
-          path: flmcp.mcpb
+          path: |
+            flmcp.mcpb
+            flmcp-audio.mcpb

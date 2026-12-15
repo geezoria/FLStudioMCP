@@ -30,3 +30,34 @@ def test_mcpb_bundle_matches_release():
     pyproject = (ROOT / "mcpb" / "pyproject.toml").read_text(encoding="utf-8")
     assert _toml_version(ROOT / "mcpb" / "pyproject.toml") == __version__
     assert f'"flmcp-studio=={__version__}"' in pyproject
+
+
+def test_mcpb_audio_bundle_matches_release():
+    manifest = json.loads((ROOT / "mcpb-audio" / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["version"] == __version__
+    assert (ROOT / "mcpb-audio" / manifest["icon"]).is_file()
+    assert (ROOT / "mcpb-audio" / manifest["server"]["entry_point"]).is_file()
+    assert (ROOT / "mcpb-audio" / ".mcpbignore").is_file()
+    assert (ROOT / "mcpb-audio" / ".mcpbignore").read_text(encoding="utf-8").strip() == (
+        ROOT / "mcpb" / ".mcpbignore"
+    ).read_text(encoding="utf-8").strip()
+    pyproject = (ROOT / "mcpb-audio" / "pyproject.toml").read_text(encoding="utf-8")
+    assert _toml_version(ROOT / "mcpb-audio" / "pyproject.toml") == __version__
+    assert f'"flmcp-studio[audio]=={__version__}"' in pyproject
+
+
+def test_sdist_includes_mcpb_audio():
+    text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    match = re.search(r'(?ms)^\[tool\.hatch\.build\.targets\.sdist\]\s.*?^include\s*=\s*\[([^\]]+)\]', text)
+    assert match is not None
+    entries = re.findall(r'"([^"]+)"', match.group(1))
+    assert "mcpb" in entries and "mcpb-audio" in entries
+
+
+def test_release_workflow_ships_both_bundles():
+    workflow = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    assert 'pack mcpb "bundle/flmcp-${GITHUB_REF_NAME#v}.mcpb"' in workflow
+    assert 'pack mcpb-audio "bundle/flmcp-audio-${GITHUB_REF_NAME#v}.mcpb"' in workflow
+    assert "bundle/*.mcpb" in workflow  # the GitHub release uploads every packed bundle
+    for expected in ("BRIDGE_VERSION", "server.json", "mcpb-audio", "manifest.json", "pyproject.toml"):
+        assert expected in workflow

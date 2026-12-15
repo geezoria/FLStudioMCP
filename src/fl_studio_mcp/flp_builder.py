@@ -9,7 +9,9 @@ copy-on-write) with:
 - Named & routed Mixer tracks
 - Patch Mine grafts: generator channels and mixer FX chains copied from `.fst`/`.flp`
   files (`patch_path` / `patch_graft` channel specs, `mixer_chains`)
-- Automation Clip channels (`kind="automation_clip"`, event 234 envelopes)
+- Automation Clip channels (`kind="automation_clip"`, event 234 envelopes and optional
+  `target` / `formula` controller links via events 227/230)
+- Offline Mixer routing topology (`mixer_routes`, events 235 and 225 send levels)
 
 Refuses to overwrite any `source_path` in place, round-trip verifies every built
 binary through `flp_parser._inspect()`, and publishes atomically on disk.
@@ -139,6 +141,10 @@ def encode_pattern_note(
         raise ValueError("midi note must be between 0 and 127")
     if isinstance(group, bool) or not isinstance(group, int) or not 0 <= group <= 0xFFFF:
         raise ValueError(f"note group must be an integer 0..65535, got {group!r}")
+    if isinstance(velocity, bool) or not isinstance(velocity, (int, float)) or not math.isfinite(float(velocity)):
+        raise ValueError(f"velocity must be a finite number, got {velocity!r}")
+    if isinstance(pan, bool) or not isinstance(pan, (int, float)) or not math.isfinite(float(pan)):
+        raise ValueError(f"pan must be a finite number, got {pan!r}")
     flags = 0x4000
     if slide:
         flags |= 0x0008
@@ -207,6 +213,47 @@ def _encode_grafted_channel(
     )
 
 
+def automation_target_supported() -> bool:
+    """True when `automation_clip` channels can carry a `target` (parameter link via `ev 227`/`ev 230`)."""
+    return True
+
+
+def _collect_automation_links(
+    ch_specs: list[dict[str, Any]],
+    *,
+    start_index: int = 0,
+) -> list[dict[str, Any]]:
+    """Collect `ev 227` (+ optional `ev 230`) link specs for `automation_clip` channels with a `target`."""
+    links: list[dict[str, Any]] = []
+    for offset, spec in enumerate(ch_specs):
+        if not isinstance(spec, dict):
+            continue
+        if spec.get("patch_path") is not None or spec.get("patch_graft") is not None:
+            continue
+        kind = str(spec.get("kind", "sampler")).strip().lower()
+        if kind not in ("automation_clip", "automation"):
+            continue
+        target = spec.get("target")
+        formula = spec.get("formula")
+        if target is None:
+            if formula is not None:
+                raise ValueError("automation_clip 'formula' requires a 'target'")
+            continue
+        if not automation_target_supported():
+            raise ValueError(
+                "automation_clip 'target' (linking a clip to a parameter) is not available in this build"
+            )
+        if not isinstance(target, dict) or not target:
+            raise ValueError("automation_clip 'target' must be a non-empty dict")
+        link_target = dict(target)
+        if formula is not None:
+            if not isinstance(formula, str):
+                raise ValueError("automation_clip 'formula' must be a string")
+            link_target["formula"] = formula
+        links.append({"channel_index": start_index + offset, "target": link_target})
+    return links
+
+
 def _encode_channel_events(
     index: int,
     spec: dict[str, Any],
@@ -224,6 +271,19 @@ def _encode_channel_events(
         points = spec.get("points")
         if not isinstance(points, list) or not points:
             raise ValueError("An automation_clip channel needs a non-empty 'points' list")
+        target = spec.get("target")
+        if target is not None:
+            if not automation_target_supported():
+                raise ValueError(
+                    "automation_clip 'target' (linking a clip to a parameter) is not available in this build"
+                )
+            if not isinstance(target, dict) or not target:
+                raise ValueError("automation_clip 'target' must be a non-empty dict")
+        if spec.get("formula") is not None:
+            if target is None:
+                raise ValueError("automation_clip 'formula' requires a 'target'")
+            if not isinstance(spec["formula"], str):
+                raise ValueError("automation_clip 'formula' must be a string")
         return flp_automation.build_automation_channel_events(
             index,
             str(spec.get("name") or ""),
@@ -304,6 +364,104 @@ def _encode_channel_events(
     return b"".join(chunks)
 
 
+_NOTE_BYTE_FIELDS = {"fine_pitch": (120, 0, 240), "release": (64, 0, 128), "mod_x": (128, 0, 255),
+                     "mod_y": (128, 0, 255)}
+
+
+def _note_int(note: dict[str, Any], key: str, default: int, lo: int, hi: int, where: str) -> int:
+    raw = note.get(key)
+    value = default if raw is None else raw
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) \
+            or int(value) != value or not lo <= int(value) <= hi:
+        raise ValueError(f"{where} note `{key}` must be an integer {lo}..{hi}, got {value!r}")
+    return int(value)
+
+
+def _note_float(note: dict[str, Any], key: str, default: float, where: str) -> float:
+    raw = note.get(key)
+    value = default if raw is None else raw
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+        raise ValueError(f"{where} note `{key}` must be a finite number, got {value!r}")
+    return float(value)
+
+
+def encode_note_records(
+    notes_in: list[dict[str, Any]],
+    *,
+    ppq: int,
+    beats_per_bar: float,
+    where: str = "Pattern",
+) -> bytes:
+    """Encode note dicts into a sorted `ev 224` payload (24 bytes per note).
+
+    Each note takes `midi` (0..127), `position_ticks` or a 0-based `start_bar`, `length_ticks`
+    or `length_bars` (default 0.25), and optional `channel`, `velocity` (0..1), `pan` (-1..1),
+    `color` (0..15), `slide`, `porta`, `muted`, `fine_pitch` (0..240, 120 = centre),
+    `release` (0..128), `mod_x`/`mod_y` (0..255, 128 = centre) and `group` (0..65535).
+    """
+    ticks_per_bar = ppq * beats_per_bar
+    encoded_pairs: list[tuple[int, bytes]] = []
+    for n in notes_in:
+        if not isinstance(n, dict):
+            raise ValueError(f"{where} notes must be objects, got {n!r}")
+        midi = n.get("midi")
+        if not isinstance(midi, (int, float)) or isinstance(midi, bool) or not math.isfinite(midi):
+            raise ValueError(f"{where} note needs a numeric `midi` 0..127, got {midi!r}")
+        if n.get("position_ticks") is not None:
+            pos = _note_int(n, "position_ticks", 0, 0, 0xFFFFFFFF, where)
+        else:
+            # 0-based start_bar inside a pattern (matching Piano Roll convention).
+            bar_raw = n.get("start_bar")
+            if bar_raw is None:
+                bar_raw = n.get("time_bars")
+            bar_val = 0.0 if bar_raw is None else bar_raw
+            if isinstance(bar_val, bool) or not isinstance(bar_val, (int, float)) \
+                    or not math.isfinite(float(bar_val)) or float(bar_val) < 0:
+                raise ValueError(f"Invalid note start_bar {bar_val!r}")
+            pos = int(round(float(bar_val) * ticks_per_bar))
+        if n.get("length_ticks") is not None:
+            length = _note_int(n, "length_ticks", 0, 0, 0xFFFFFFFF, where)
+        else:
+            dur_raw = n.get("length_bars")
+            if dur_raw is None:
+                dur_raw = n.get("duration_bars")
+            dur_val = 0.25 if dur_raw is None else dur_raw
+            if isinstance(dur_val, bool) or not isinstance(dur_val, (int, float)) \
+                    or not math.isfinite(float(dur_val)) or float(dur_val) < 0:
+                raise ValueError(f"Invalid note length_bars {dur_val!r}")
+            length = int(round(float(dur_val) * ticks_per_bar))
+        ch = _note_int(n, "channel", 0, 0, 65535, where)
+        vel = _note_float(n, "velocity", 0.78, where)
+        pan = _note_float(n, "pan", 0.0, where)
+        col_raw = n.get("color")
+        if col_raw is None:
+            col = 0
+        elif isinstance(col_raw, bool) or not isinstance(col_raw, (int, float)) or not math.isfinite(float(col_raw)):
+            raise ValueError(f"{where} note `color` must be an integer 0..15, got {col_raw!r}")
+        else:
+            col = int(col_raw)
+        extra = {key: _note_int(n, key, *spec, where) for key, spec in _NOTE_BYTE_FIELDS.items()}
+        extra["group"] = _note_int(n, "group", 0, 0, 0xFFFF, where)
+        encoded_pairs.append((
+            pos,
+            encode_pattern_note(
+                position_ticks=pos,
+                length_ticks=length,
+                channel=ch,
+                midi=int(midi),
+                velocity=vel,
+                pan=pan,
+                color=col,
+                slide=bool(n.get("slide") or False),
+                porta=bool(n.get("porta") or False),
+                muted=bool(n.get("muted") or False),
+                **extra,
+            ),
+        ))
+    encoded_pairs.sort(key=lambda pair: pair[0])
+    return b"".join(raw for _, raw in encoded_pairs)
+
+
 def _encode_pattern_events(
     pat_spec: dict[str, Any],
     *,
@@ -316,7 +474,6 @@ def _encode_pattern_events(
         raise ValueError(f"Pattern index must be 1..999, got {index}")
     name = pat_spec.get("name")
     notes_in = pat_spec.get("notes") or []
-    ticks_per_bar = ppq * beats_per_bar
     enc = flp_writer._encode_event
     s_enc = flp_writer._encode_string
 
@@ -325,47 +482,103 @@ def _encode_pattern_events(
         chunks.append(enc(193, s_enc(str(name), unicode)))  # FL_PatName
 
     if notes_in:
-        encoded_pairs: list[tuple[int, bytes]] = []
-        for n in notes_in:
-            if not isinstance(n, dict):
-                raise ValueError(f"Pattern {index} notes must be objects, got {n!r}")
-            midi = n.get("midi")
-            if not isinstance(midi, (int, float)) or isinstance(midi, bool) or not math.isfinite(midi):
-                raise ValueError(f"Pattern {index} note needs a numeric `midi` 0..127, got {midi!r}")
-            if "position_ticks" in n:
-                pos = int(n["position_ticks"])
-            else:
-                # 0-based start_bar inside a pattern (matching Piano Roll convention).
-                bar_val = float(n.get("start_bar", n.get("time_bars", 0.0)))
-                if not math.isfinite(bar_val) or bar_val < 0:
-                    raise ValueError(f"Invalid note start_bar {bar_val!r}")
-                pos = int(round(bar_val * ticks_per_bar))
-            if "length_ticks" in n:
-                length = int(n["length_ticks"])
-            else:
-                dur_bars = float(n.get("length_bars", n.get("duration_bars", 0.25)))
-                if not math.isfinite(dur_bars) or dur_bars < 0:
-                    raise ValueError(f"Invalid note length_bars {dur_bars!r}")
-                length = int(round(dur_bars * ticks_per_bar))
-            encoded_pairs.append((
-                pos,
-                encode_pattern_note(
-                    position_ticks=pos,
-                    length_ticks=length,
-                    channel=int(n.get("channel", 0)),
-                    midi=int(midi),
-                    velocity=float(n.get("velocity", 0.78)),
-                    pan=float(n.get("pan", 0.0)),
-                    color=int(n.get("color", 0)),
-                    slide=bool(n.get("slide", False)),
-                    porta=bool(n.get("porta", False)),
-                    muted=bool(n.get("muted", False)),
-                ),
-            ))
-        encoded_pairs.sort(key=lambda pair: pair[0])
-        note_bytes = b"".join(raw for _, raw in encoded_pairs)
+        note_bytes = encode_note_records(notes_in, ppq=ppq, beats_per_bar=beats_per_bar, where=f"Pattern {index}")
         chunks.append(enc(224, note_bytes))
     return b"".join(chunks)
+
+
+_TIME_SIG_DENOMINATORS = (2, 4, 8, 16)
+
+
+def time_signature_for(beats_per_bar: float) -> tuple[int, int]:
+    """The `(numerator, denominator)` for a bar of `beats_per_bar` quarter notes.
+
+    The smallest of /4, /8 and /16 that makes the numerator whole wins: 4.0 → 4/4,
+    3.0 → 3/4, 6.0 → 6/4, 3.5 → 7/8, 2.5 → 5/8, 0.75 → 3/16. Anything else rounds to
+    a whole number of quarters (1..16)/4, as earlier builds did.
+    """
+    bpb = float(beats_per_bar)
+    if not math.isfinite(bpb) or bpb <= 0:
+        raise ValueError("beats_per_bar must be finite and > 0")
+    for den in (4, 8, 16):
+        num = bpb * den / 4.0
+        if abs(num - round(num)) < 1e-9 and 1 <= round(num) <= 16:
+            return int(round(num)), den
+    return max(1, min(16, int(round(bpb)))), 4
+
+
+def resolve_time_signature(
+    beats_per_bar: float | None,
+    time_sig_num: int | None = None,
+    time_sig_den: int | None = None,
+) -> tuple[float, int, int]:
+    """Reconcile `beats_per_bar` with an optional explicit time signature.
+
+    Returns `(beats_per_bar, numerator, denominator)`. A missing part of the signature
+    comes from `beats_per_bar` (4.0 when that is None too); a missing `beats_per_bar`
+    comes from the signature (`num * 4 / den`). Values that disagree raise ValueError.
+    """
+    for label, value in (("time_sig_num", time_sig_num), ("time_sig_den", time_sig_den)):
+        if value is not None and (isinstance(value, bool) or not isinstance(value, int)):
+            raise ValueError(f"{label} must be an integer, got {value!r}")
+    if time_sig_num is not None and not 1 <= time_sig_num <= 16:
+        raise ValueError(f"time_sig_num must be 1..16, got {time_sig_num}")
+    if time_sig_den is not None and time_sig_den not in _TIME_SIG_DENOMINATORS:
+        raise ValueError(f"time_sig_den must be one of {_TIME_SIG_DENOMINATORS}, got {time_sig_den}")
+    if beats_per_bar is not None and (isinstance(beats_per_bar, bool) or not math.isfinite(beats_per_bar)
+                                      or beats_per_bar <= 0):
+        raise ValueError("beats_per_bar must be finite and > 0")
+    if time_sig_num is None and time_sig_den is None:
+        bpb = 4.0 if beats_per_bar is None else float(beats_per_bar)
+        num, den = time_signature_for(bpb)
+        return bpb, num, den
+    derived_num, derived_den = time_signature_for(4.0 if beats_per_bar is None else float(beats_per_bar))
+    num = derived_num if time_sig_num is None else time_sig_num
+    den = derived_den if time_sig_den is None else time_sig_den
+    if time_sig_num is not None and time_sig_den is None and beats_per_bar is not None:
+        # e.g. num=7 with beats_per_bar=3.5 means /8.
+        exact = [d for d in _TIME_SIG_DENOMINATORS if abs(num * 4.0 / d - float(beats_per_bar)) < 1e-9]
+        if exact:
+            den = exact[0]
+    if time_sig_den is not None and time_sig_num is None and beats_per_bar is not None:
+        guess = float(beats_per_bar) * den / 4.0
+        if abs(guess - round(guess)) < 1e-9 and 1 <= round(guess) <= 16:
+            num = int(round(guess))
+    sig_bpb = num * 4.0 / den
+    if beats_per_bar is not None and abs(sig_bpb - float(beats_per_bar)) > 1e-9:
+        raise ValueError(
+            f"Time signature {num}/{den} is {sig_bpb:g} quarter notes per bar, but beats_per_bar is "
+            f"{float(beats_per_bar):g}; pass matching values or only one of them"
+        )
+    return sig_bpb, num, den
+
+
+def _set_time_signature_events(body: bytes, num: int, den: int) -> bytes:
+    """Replace (or add after `ev 199`) the project-level `ev 17`/`ev 18`/`ev 35` time signature."""
+    enc = flp_writer._encode_event
+    targets = {17: num, 18: den, 35: 1}
+    out = bytearray()
+    wrote = {17: False, 18: False, 35: False}
+    in_project_header = True
+    for key, _payload, raw in flp_parser._iter_raw_events(memoryview(body)):
+        if key in (64, 65, 99, 236):
+            in_project_header = False
+        if in_project_header and key in wrote and not wrote[key]:
+            out.extend(enc(key, targets[key]))
+            wrote[key] = True
+            continue
+        out.extend(bytes(raw))
+    missing = b"".join(enc(k, targets[k]) for k in (17, 18, 35) if not wrote[k])
+    if not missing:
+        return bytes(out)
+    patched = bytearray()
+    injected = False
+    for key, _payload, raw in flp_parser._iter_raw_events(memoryview(bytes(out))):
+        patched.extend(bytes(raw))
+        if key == 199 and not injected:
+            patched.extend(missing)
+            injected = True
+    return bytes(patched) if injected else missing + bytes(out)
 
 
 def _expand_sections(
@@ -665,8 +878,15 @@ def _build_fresh_flp_bytes(
     mixer_tracks: dict[str, str] | None = None,
     beats_per_bar: float = 4.0,
     mixer_chains: dict[str, Any] | None = None,
+    mixer_routes: list[dict[str, Any]] | None = None,
+    time_sig_num: int | None = None,
+    time_sig_den: int | None = None,
 ) -> bytes:
-    """Compile a valid standalone FL Studio 26 `.flp` binary from scratch."""
+    """Compile a valid standalone FL Studio 26 `.flp` binary from scratch.
+
+    The project time signature (`ev 17`/`ev 18`) comes from `time_sig_num`/`time_sig_den`
+    or, when they are None, from `beats_per_bar` (3.5 → 7/8, 3.0 → 3/4, 6.0 → 6/4).
+    """
     if not math.isfinite(tempo) or not 10.0 <= tempo <= 999.0:
         raise ValueError("tempo must be finite and between 10 and 999 BPM")
     if ppq not in (24, 48, 72, 96, 120, 144, 168, 192, 384, 768, 960):
@@ -685,7 +905,7 @@ def _build_fresh_flp_bytes(
     version = _DYNAMIC_FL_VERSION if dynamic else _DEFAULT_FL_VERSION
     clip_stride = 88 if dynamic else _DEFAULT_CLIP_STRIDE
     song_mode = 1 if placements else 0
-    ts_num = max(1, min(16, int(round(beats_per_bar))))
+    beats_per_bar, ts_num, ts_den = resolve_time_signature(beats_per_bar, time_sig_num, time_sig_den)
     body.extend(enc(199, (version + "\0").encode("ascii")))  # FL_Version
     body.extend(enc(159, _DYNAMIC_FL_BUILD if dynamic else _DEFAULT_FL_BUILD))
     body.extend(enc(169, 7))
@@ -697,7 +917,7 @@ def _build_fresh_flp_bytes(
     body.extend(enc(11, 0))                                              # FL_Shuffle
     body.extend(enc(80, 0))                                              # FL_MainPitch
     body.extend(enc(17, ts_num))                                         # FL_TimeSigNum
-    body.extend(enc(18, 4))                                              # FL_TimeSigDen
+    body.extend(enc(18, ts_den))                                         # FL_TimeSigDen
     body.extend(enc(35, 1))
     body.extend(enc(23, 0))
     body.extend(enc(44, 1))
@@ -802,6 +1022,16 @@ def _build_fresh_flp_bytes(
                 max_insert = mt_i
     if chains:
         max_insert = max(max_insert, max(chains))
+    if mixer_routes is not None:
+        if not isinstance(mixer_routes, list):
+            raise ValueError("mixer_routes must be a list of route dicts")
+        for route in mixer_routes:
+            if isinstance(route, dict):
+                for key in ("src", "dst"):
+                    val = route.get(key)
+                    if isinstance(val, int) and not isinstance(val, bool) and 1 <= val <= 500:
+                        if val > max_insert:
+                            max_insert = val
     mixer_map: dict[int, str] = {}
     if mixer_tracks:
         for k_str, label in mixer_tracks.items():
@@ -848,8 +1078,19 @@ def _build_fresh_flp_bytes(
     body.extend(enc(243, _FL_TAIL_243_DEFAULT))
     body.extend(enc(47, 0))
 
+    body_bytes = bytes(body)
+    auto_links = _collect_automation_links(ch_specs, start_index=0)
+    if auto_links:
+        from . import flp_automation
+
+        body_bytes = flp_automation.inject_automation_links(body_bytes, auto_links)
+    if mixer_routes is not None:
+        from . import flp_routing
+
+        body_bytes = flp_routing.apply_mixer_routing(body_bytes, mixer_routes)
+
     header = b"FLhd" + struct.pack("<IHHH", 6, 0, len(ch_specs), ppq)
-    return header + b"FLdt" + struct.pack("<I", len(body)) + bytes(body)
+    return header + b"FLdt" + struct.pack("<I", len(body_bytes)) + body_bytes
 
 
 def _patch_existing_flp_bytes(
@@ -867,8 +1108,17 @@ def _patch_existing_flp_bytes(
     replace_clips: bool = False,
     beats_per_bar: float = 4.0,
     mixer_chains: dict[str, Any] | None = None,
+    mixer_routes: list[dict[str, Any]] | None = None,
+    replace_patterns: list[dict[str, Any]] | None = None,
+    time_signature: tuple[int, int] | None = None,
 ) -> bytes:
-    """Enrich an existing `.flp` binary while preserving all untouched FL chunks verbatim."""
+    """Enrich an existing `.flp` binary while preserving all untouched FL chunks verbatim.
+
+    `replace_patterns` rewrites existing patterns in place: each spec names a 1-based
+    `index`, and its `notes` (when given) replace that pattern's `ev 224` notes and its
+    `name` (when given) its `ev 193` name. Every other event of the pattern stays byte for
+    byte. `time_signature` (`(num, den)`) rewrites the project-level `ev 17`/`ev 18`.
+    """
     if tempo is not None and (not math.isfinite(tempo) or not 10.0 <= tempo <= 999.0):
         raise ValueError("tempo must be finite and between 10 and 999 BPM")
     inspected = flp_parser._inspect(source_bytes)
@@ -884,6 +1134,9 @@ def _patch_existing_flp_bytes(
     existing_pat_ids = {int(p["index"]) for p in inspected["patterns"]}
     extra_channels = list(channels or [])
     extra_patterns = [p for p in (patterns or []) if int(p["index"]) not in existing_pat_ids]
+    replacements = _normalize_pattern_replacements(
+        replace_patterns, existing_pat_ids, ppq=ppq, beats_per_bar=beats_per_bar,
+    )
 
     # Rebuild body: replace tempo/metadata if provided, insert new channels after last channel,
     # insert new patterns before arrangements/mixer.
@@ -957,15 +1210,40 @@ def _patch_existing_flp_bytes(
             patched = prefix_extra + patched
         new_body = patched
 
+    for index, notes_payload, name in replacements:
+        new_body = bytearray(flp_writer._replace_pattern_body(
+            bytes(new_body), pattern=index, note_payload=notes_payload, name=name, unicode=unicode,
+        ))
+    if time_signature is not None:
+        new_body = bytearray(_set_time_signature_events(bytes(new_body), *time_signature))
+
     chains = _resolve_mixer_chains(mixer_chains, target_version=version or None)
     if chains:
         new_body = bytearray(_apply_mixer_chains(
             bytes(new_body), chains, unicode=unicode, target_version=version or None,
         ))
 
+    body_bytes = bytes(new_body)
+    auto_links = _collect_automation_links(extra_channels, start_index=existing_ch_count)
+    if auto_links:
+        from . import flp_automation
+
+        body_bytes = flp_automation.inject_automation_links(
+            body_bytes, auto_links, target_version=version or None,
+        )
+    if mixer_routes is not None:
+        from . import flp_routing
+
+        body_bytes = flp_routing.apply_mixer_routing(
+            body_bytes, mixer_routes, target_version=version or None,
+        )
+
     total_ch = existing_ch_count + len(extra_channels)
     size, fmt, _old_cnt, hdr_ppq = struct.unpack_from("<IHHH", source_bytes, 4)
-    rebuilt = b"FLhd" + struct.pack("<IHHH", size, fmt, total_ch, hdr_ppq) + b"FLdt" + struct.pack("<I", len(new_body)) + bytes(new_body)
+    rebuilt = (
+        b"FLhd" + struct.pack("<IHHH", size, fmt, total_ch, hdr_ppq)
+        + b"FLdt" + struct.pack("<I", len(body_bytes)) + body_bytes
+    )
 
     # Apply arrangement placements / markers / track names via proven `flp_writer` engine if requested.
     if placements or markers or track_names or replace_clips:
@@ -991,6 +1269,61 @@ def _patch_existing_flp_bytes(
     return rebuilt
 
 
+def _normalize_pattern_replacements(
+    replace_patterns: list[dict[str, Any]] | None,
+    existing: set[int],
+    *,
+    ppq: int,
+    beats_per_bar: float,
+) -> list[tuple[int, bytes | None, str | None]]:
+    """`[(index, ev224 payload or None, name or None)]` for `replace_patterns`, validated."""
+    out: list[tuple[int, bytes | None, str | None]] = []
+    seen: set[int] = set()
+    for i, spec in enumerate(replace_patterns or []):
+        if not isinstance(spec, dict):
+            raise ValueError(f"replace_patterns[{i}] must be an object")
+        index = spec.get("index")
+        if isinstance(index, bool) or not isinstance(index, int) or not 1 <= index <= 999:
+            raise ValueError(f"replace_patterns[{i}].index must be an integer 1..999")
+        if index not in existing:
+            raise ValueError(f"replace_patterns[{i}]: pattern {index} does not exist; add it with `patterns`")
+        if index in seen:
+            raise ValueError(f"replace_patterns[{i}]: pattern {index} is replaced twice")
+        seen.add(index)
+        notes = spec.get("notes")
+        name = spec.get("name")
+        if notes is None and name is None:
+            raise ValueError(f"replace_patterns[{i}] needs `notes` and/or `name`")
+        if notes is not None and not isinstance(notes, list):
+            raise ValueError(f"replace_patterns[{i}].notes must be a list (empty clears the pattern)")
+        if name is not None and (not isinstance(name, str) or not name.strip()):
+            raise ValueError(f"replace_patterns[{i}].name must be a non-empty string")
+        payload = None if notes is None else encode_note_records(
+            notes, ppq=ppq, beats_per_bar=beats_per_bar, where=f"Pattern {index}",
+        )
+        out.append((index, payload, name))
+    return out
+
+
+def verified_summary(verified: dict[str, Any]) -> dict[str, Any]:
+    """The `verified` block of a build result, from a `flp_parser._inspect` result."""
+    total_notes = sum(int(p.get("note_count", 0)) for p in verified["patterns"])
+    arr0 = verified["arrangements"][0] if verified["arrangements"] else {"clips": [], "markers": [], "tracks": []}
+    return {
+        "fl_version": verified["fl_version"],
+        "ppq": verified["ppq"],
+        "tempo": verified["tempo"],
+        "title": verified["title"],
+        "channel_count": len(verified["channels"]),
+        "pattern_count": len(verified["patterns"]),
+        "note_count": total_notes,
+        "clip_count": len(arr0["clips"]),
+        "marker_count": len(arr0["markers"]),
+        "mixer_track_count": len(verified["mixer_tracks"]),
+        "warnings": verified["warnings"],
+    }
+
+
 def build_flp(
     output_path: str | Path,
     *,
@@ -1007,24 +1340,39 @@ def build_flp(
     markers: list[dict[str, Any]] | None = None,
     track_names: dict[str, str] | None = None,
     mixer_tracks: dict[str, str] | None = None,
-    beats_per_bar: float = 4.0,
+    beats_per_bar: float | None = 4.0,
     replace_clips: bool = False,
     overwrite: bool = False,
     dry_run: bool = True,
     mixer_chains: dict[str, Any] | None = None,
+    mixer_routes: list[dict[str, Any]] | None = None,
+    time_sig_num: int | None = None,
+    time_sig_den: int | None = None,
+    replace_patterns: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build a new `.flp` from scratch or enrich an existing `.flp` copy-on-write.
 
     Channel specs may graft a Patch Mine plugin state (`patch_path` to a generator
     `.fst`/`.flp`, optional `patch_channel_index` and `allow_newer`, or a pre-extracted
-    `patch_graft`) or be `kind="automation_clip"` with envelope `points`.
+    `patch_graft`) or be `kind="automation_clip"` with envelope `points` and optional
+    parameter link `target` (plus optional `formula` string, encoded as `ev 227`/`ev 230`).
     `mixer_chains` maps 0-based mixer track indices (0 = Master) to a mixer `.fst`/`.flp`
     path or an `extract_mixer_chain_graft` result; those tracks get the grafted FX slots
     and their `ev 225` parameters. Slots 10..24 require FL Studio 2026.2+ and
     select that format for fresh builds. Earlier projects retain ten slots.
+    `mixer_routes` applies offline mixer bus/send/sidechain routing edits via
+    `flp_routing.apply_mixer_routing`: each entry is
+    `{"src": int, "dst": int, "enabled": bool, "level": float | None, "sidechain": bool}`.
+
+    `time_sig_num`/`time_sig_den` set the project time signature (FL's `ev 17`/`ev 18`);
+    without them a fresh project derives it from `beats_per_bar` (3.5 → 7/8). Passing
+    `beats_per_bar=None` takes the bar length from the signature (4/4 when neither is
+    given). An enriched copy keeps its own signature unless one is passed.
+    `replace_patterns` (enrich only) rewrites existing patterns' notes and/or names:
+    `[{"index": 1-based, "notes": [...], "name": "..."}]`.
     """
-    if isinstance(beats_per_bar, bool) or not math.isfinite(beats_per_bar) or beats_per_bar <= 0:
-        raise ValueError("beats_per_bar must be finite and > 0")
+    explicit_sig = time_sig_num is not None or time_sig_den is not None
+    beats_per_bar, ts_num, ts_den = resolve_time_signature(beats_per_bar, time_sig_num, time_sig_den)
     out_file = Path(output_path).expanduser().resolve()
     if out_file.suffix.lower() != ".flp":
         raise ValueError("output_path must end with .flp")
@@ -1064,8 +1412,13 @@ def build_flp(
             replace_clips=replace_clips,
             beats_per_bar=beats_per_bar,
             mixer_chains=mixer_chains,
+            mixer_routes=mixer_routes,
+            replace_patterns=replace_patterns,
+            time_signature=(ts_num, ts_den) if explicit_sig else None,
         )
     else:
+        if replace_patterns:
+            raise ValueError("replace_patterns needs a source_path; use `patterns` for a new project")
         built = _build_fresh_flp_bytes(
             tempo=128.0 if tempo is None else float(tempo),
             ppq=ppq,
@@ -1080,6 +1433,9 @@ def build_flp(
             mixer_tracks=mixer_tracks,
             beats_per_bar=beats_per_bar,
             mixer_chains=mixer_chains,
+            mixer_routes=mixer_routes,
+            time_sig_num=ts_num,
+            time_sig_den=ts_den,
         )
 
     # Mandatory round-trip parse verification before writing any bytes to disk.
@@ -1088,6 +1444,13 @@ def build_flp(
         raise ValueError(f"Round-trip FLP verification failed: {verified.get('error')}")
     if verified.get("warnings"):
         raise ValueError(f"Round-trip FLP verification warnings: {verified['warnings']}")
+    from . import flp_automation, flp_routing
+
+    decoded_links = flp_automation.decode_automation_links(built)
+    decoded_routing = flp_routing.decode_mixer_routing(built)
+    summary = verified_summary(verified)
+    summary["automation_link_count"] = len(decoded_links)
+    summary["mixer_route_count"] = len(decoded_routing["routes"])
 
     if not dry_run:
         out_file.parent.mkdir(parents=True, exist_ok=True)
@@ -1103,8 +1466,6 @@ def build_flp(
                 pass
             raise
 
-    total_notes = sum(int(p.get("note_count", 0)) for p in verified["patterns"])
-    arr0 = verified["arrangements"][0] if verified["arrangements"] else {"clips": [], "markers": [], "tracks": []}
     return {
         "ok": True,
         "dry_run": dry_run,
@@ -1112,19 +1473,7 @@ def build_flp(
         "source_path": str(src_file) if src_file is not None else None,
         "output_path": str(out_file),
         "bytes": len(built),
-        "verified": {
-            "fl_version": verified["fl_version"],
-            "ppq": verified["ppq"],
-            "tempo": verified["tempo"],
-            "title": verified["title"],
-            "channel_count": len(verified["channels"]),
-            "pattern_count": len(verified["patterns"]),
-            "note_count": total_notes,
-            "clip_count": len(arr0["clips"]),
-            "marker_count": len(arr0["markers"]),
-            "mixer_track_count": len(verified["mixer_tracks"]),
-            "warnings": verified["warnings"],
-        },
+        "verified": summary,
         "hint": (
             "Preview verified via round-trip parse. Re-run with dry_run=False to write the `.flp`, "
             "then open it in FL Studio or render offline with `project_render`."

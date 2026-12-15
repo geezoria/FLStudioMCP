@@ -2,18 +2,24 @@
 
 from __future__ import annotations
 
+import logging
+import time
 from collections.abc import Callable
-from typing import Annotated, Any
+from functools import partial
+from typing import Annotated, Any, Literal
 
+from anyio import to_thread
 from mcp.server.mcpserver import Context
 from pydantic import Field
 
-from .. import __version__, session_console
+from .. import __version__, mcp_ux, session_console
 from ..action_journal import ActionJournal, get_journal
 from ..bridge_client import get_client
 from ..file_bridge import is_installed as pr_installed, read_state as pr_state
 from ..paths import piano_roll_dir
 from ._meta import ToolRegistrar
+
+log = logging.getLogger(__name__)
 
 
 def _midi_status() -> dict:
@@ -59,6 +65,9 @@ COMPACT_CONSOLE_TOOLS: dict[str, str] = {
     "rollback": "fl_project",
     "morph": "fl_plugins",
     "checkpoint_rollback": "fl_project",
+    "take_keep": "fl_project",
+    "take_discard": "fl_project",
+    "job_cancel": "fl_project",
 }
 FLAT_CONSOLE_TOOLS: dict[str, str] = {
     "refresh": "fl_session_console",
@@ -66,6 +75,9 @@ FLAT_CONSOLE_TOOLS: dict[str, str] = {
     "rollback": "project_version_rollback",
     "morph": "plugin_patch_morph",
     "checkpoint_rollback": "fl_rollback",
+    "take_keep": "fl_take_keep",
+    "take_discard": "fl_take_discard",
+    "job_cancel": "fl_job_cancel",
 }
 
 
@@ -75,11 +87,15 @@ COMPACT_CONSOLE_TOOL_ACTIONS: dict[str, str] = {
     "rollback": "version_rollback",
     "morph": "patch_morph",
     "checkpoint_rollback": "rollback",
+    "take_keep": "take_keep",
+    "take_discard": "take_discard",
+    "job_cancel": "job_cancel",
 }
 
 
 def console_tool_names(compact: bool) -> dict[str, str]:
-    """Tool names for the Session Console buttons (`fl_rollback` is routed through `fl_project` when compact)."""
+    """Tool names for the Session Console buttons (meta tools such as `fl_rollback`,
+    `fl_take_keep` and `fl_job_cancel` are routed through `fl_project` when compact)."""
     return dict(COMPACT_CONSOLE_TOOLS if compact else FLAT_CONSOLE_TOOLS)
 
 
@@ -196,6 +212,94 @@ def _console_journal(history: dict[str, Any]) -> list[dict[str, Any]]:
     return rows
 
 
+def _capabilities(midi: dict[str, Any]) -> dict[str, Any]:
+    """`setup_service.capability_report`, never raising: `fl_ping` must always answer."""
+    try:
+        from .. import setup_service
+
+        bridge_info = midi if midi.get("online") else None
+        return setup_service.capability_report(bridge_info=bridge_info)
+    except Exception as exc:  # noqa: BLE001 - a failed probe must not fail the health check
+        log.debug("capability report failed", exc_info=True)
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def _global_undo_gated(plan: list[dict[str, Any]], *, skip_blocked: bool) -> list[dict[str, Any]]:
+    """The plan's global-Undo steps that an approved rollback would actually reach.
+
+    Without `skip_blocked` the rollback stops at the first blocked step that isn't a
+    global-Undo one (manual or prior-session), so global-Undo steps behind it must
+    not be put to the user.
+    """
+    from ..action_journal import GLOBAL_UNDO_REASON
+
+    gated: list[dict[str, Any]] = []
+    for step in plan:
+        if step.get("reason") == GLOBAL_UNDO_REASON:
+            gated.append(step)
+        elif not step.get("actionable") and not skip_blocked:
+            break
+    return gated
+
+
+_BRIDGE_UNAVAILABLE_HINT = (
+    "The take is resolved in the takes store, but FL Studio's bridge isn't available, so "
+    "nothing changed in FL. Check fl_ping, then select the pattern or restore the snapshot by hand."
+)
+
+#: `fl_job_result` waits in chunks this long so a cancelled tool call stops waiting promptly.
+_JOB_WAIT_CHUNK_SEC = 0.5
+
+
+def _live_bridge() -> Any:
+    """The bridge client for best-effort FL edits, or None when it can't be created."""
+    try:
+        return get_client()
+    except Exception:  # noqa: BLE001 - takes still resolve in the store without FL
+        log.debug("bridge client unavailable", exc_info=True)
+        return None
+
+
+def _sync_console_takes() -> list[dict[str, Any]] | None:
+    """The Session Console's takes: the takes store's rows plus any other recorded takes.
+
+    When the store holds takes, the merged list is normalized and cached through
+    `session_console.record_takes` (WAV previews become inline `data:` URIs the
+    console's CSP allows). Otherwise the cached takes are returned as they are.
+    """
+    cached = session_console.latest_telemetry().get("takes")
+    try:
+        from .. import variations
+
+        store = variations.get_takes_store()
+        rows = store.console_takes_payload()
+        known = {str(t.get("take_id")) for t in store.list_takes(include_resolved=True)}
+    except Exception:  # noqa: BLE001 - the console still shows cached takes
+        log.debug("takes store unavailable", exc_info=True)
+        return cached
+    if not rows:
+        return cached
+    known.update(str(r.get("take_id")) for r in rows)
+    extras = [
+        t for t in cached or []
+        if isinstance(t, dict) and str(t.get("take_id")) not in known
+    ]
+    return session_console.record_takes([*rows, *extras])
+
+
+def _console_jobs(limit: int = 15) -> list[dict[str, Any]]:
+    from .. import job_manager
+
+    return job_manager.get_job_manager().list_jobs(include_finished=True, limit=limit)
+
+
+_SETUP_MESSAGES: dict[str, str] = {
+    "fix": "Repair the fLMCP setup (copy the FL scripts and fix the MIDI controller assignment)?",
+    "install_bridge": "Install the fLMCP bridge scripts into FL Studio and assign the controller?",
+    "update_bridge": "Update the installed fLMCP bridge scripts to this server's version?",
+}
+
+
 def register(
     tools: ToolRegistrar,
     describe_toolsets: Callable[[], dict[str, Any]],
@@ -216,7 +320,10 @@ def register(
         details or resetting a stale MIDI wake handle.
 
         Read-only; never modifies FL Studio state and never raises when FL Studio is
-        offline. Returns `{midi_bridge, piano_roll, available_capabilities}`.
+        offline. Returns `{midi_bridge, piano_roll, available_capabilities, capabilities}`;
+        `capabilities` reports server/bridge versions, optional extras (audio, polyphonic),
+        live-capture backends, the installed FL version and the Patch Mine index. Use
+        `fl_setup` to check or repair the install.
         """
         midi = _midi_status()
         pr = _piano_roll_status()
@@ -231,7 +338,69 @@ def register(
             "midi_bridge": midi,
             "piano_roll": pr,
             "available_capabilities": sorted(set(caps)),
+            "capabilities": _capabilities(midi),
         }
+
+    @tools.write("Setup and Repair FL Studio Bridge")
+    async def fl_setup(
+        action: Annotated[
+            Literal["check", "fix", "install_bridge", "update_bridge"],
+            Field(description="'check' (default) diagnoses the install like `flmcp doctor`; 'fix' repairs scripts and the controller assignment; 'install_bridge' copies the bridge scripts and assigns the controller; 'update_bridge' refreshes outdated installed scripts."),
+        ] = "check",
+        dry_run: Annotated[
+            bool,
+            Field(description="If True, report what 'fix', 'install_bridge' or 'update_bridge' would change without writing anything. Ignored by 'check'."),
+        ] = False,
+        force_while_running: Annotated[
+            bool,
+            Field(description="'install_bridge' only: write the controller assignment even while FL Studio runs (FL rewrites it on exit, so close FL first when you can). Default False."),
+        ] = False,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Check, repair, install or update the fLMCP bridge setup from chat (the JSON counterpart of `flmcp doctor [--fix]` and `flmcp install`).
+
+        `action='check'` is read-only: it returns every link of the chain (scripts, MIDI
+        port, controller assignment, FL instances), `issues` with fix hints and
+        `next_steps`. The other actions write FL's script folders and (Windows) the
+        controller registry values; pass `dry_run=True` to preview them. Clients with
+        elicitation get a confirmation dialog before a real write; declining returns
+        `ok=False, cancelled=True` without touching anything. After installing or
+        updating, restart FL Studio (or reload MIDI scripts) and call `fl_ping`.
+        """
+        from .. import setup_service
+
+        if action == "check":
+            return await to_thread.run_sync(setup_service.setup_check)
+        if action == "fix":
+            run = partial(setup_service.setup_fix, dry_run=dry_run)
+        elif action == "install_bridge":
+            run = partial(setup_service.setup_install_bridge, dry_run=dry_run,
+                          force_while_running=force_while_running)
+        elif action == "update_bridge":
+            run = partial(setup_service.setup_update_bridge, dry_run=dry_run)
+        else:  # Literal validation normally stops this first
+            raise ValueError("action must be one of: check, fix, install_bridge, update_bridge")
+        confirmation: str | None = None
+        if not dry_run and ctx is not None:
+            decision = await mcp_ux.confirm_or_elicit(
+                ctx,
+                message=_SETUP_MESSAGES[action],
+                summary={"action": action, "force_while_running": force_while_running},
+                fallback_approve=True,
+            )
+            if not decision.get("approved"):
+                return {
+                    "ok": False,
+                    "cancelled": True,
+                    "action": action,
+                    "confirmation": decision.get("mode"),
+                    "hint": "Nothing was changed. Call again with dry_run=True to preview the changes.",
+                }
+            confirmation = str(decision.get("mode"))
+        result = await to_thread.run_sync(run)
+        if confirmation == "elicited" and isinstance(result, dict):
+            result = {**result, "confirmation": confirmation}
+        return result
 
     @tools.write("Reconnect FL Studio Bridge", idempotent=True)
     def fl_reconnect() -> dict[str, Any]:
@@ -353,7 +522,7 @@ def register(
 
         Use to inspect which toolsets or compact domain routers are active before changing
         the exposed surface. Use `fl_search_tools` to find specific action names and parameter
-        lists across the full 253-tool catalog, or `fl_enable_toolsets` to load/unload groups
+        lists across the full tool catalog, or `fl_enable_toolsets` to load/unload groups
         dynamically at runtime.
 
         Read-only; runs locally in memory with no FL Studio connection required and never
@@ -469,7 +638,7 @@ def register(
         )
 
     @tools.write("Roll Back Recent Session Actions", destructive=True)
-    def fl_rollback(
+    async def fl_rollback(
         steps: Annotated[
             int | None,
             Field(description="Number of most recent active successful mutating actions to roll back (default 1 when `entry_id` is omitted; >= 1)."),
@@ -498,6 +667,7 @@ def register(
             bool,
             Field(description="If True (default), preview the rollback plan and strategy per entry without touching FL Studio; set False to execute."),
         ] = True,
+        ctx: Context | None = None,
     ) -> dict[str, Any]:
         """Preview or undo recent mutating fLMCP tool calls in reverse order using saved mix checkpoints, exact inverse actions, or FL Studio's native undo stack.
 
@@ -507,17 +677,45 @@ def register(
         is passed (protecting manual FL edits). Persisted entries from a prior server session
         require `allow_prior_session=True`. By default rollback stops at the first blocked entry
         (`skip_blocked=False`) to avoid out-of-order state restoration. Manual/external actions
-        (file exports, saves, playback) are flagged rather than guessed.
+        (file exports, saves, playback) are flagged rather than guessed. When an executing
+        rollback reaches a global-undo step without `allow_global_undo`, clients with
+        elicitation are asked to confirm FL's global Undo; otherwise (or when declined) the
+        step stays blocked exactly as without the dialog.
         """
-        return active_journal.rollback(
-            steps=steps,
-            entry_id=entry_id,
-            dry_run=dry_run,
-            allow_fl_undo=allow_fl_undo,
-            allow_global_undo=allow_global_undo,
-            allow_prior_session=allow_prior_session,
-            skip_blocked=skip_blocked,
+        options: dict[str, Any] = {
+            "steps": steps,
+            "entry_id": entry_id,
+            "dry_run": dry_run,
+            "allow_fl_undo": allow_fl_undo,
+            "allow_global_undo": allow_global_undo,
+            "allow_prior_session": allow_prior_session,
+            "skip_blocked": skip_blocked,
+        }
+        if dry_run or allow_global_undo or not allow_fl_undo or ctx is None:
+            return await to_thread.run_sync(partial(active_journal.rollback, **options))
+        plan = await to_thread.run_sync(partial(active_journal.rollback, **{**options, "dry_run": True}))
+        gated = _global_undo_gated(plan.get("plan") or [], skip_blocked=skip_blocked)
+        if not gated:
+            return await to_thread.run_sync(partial(active_journal.rollback, **options))
+        names = ", ".join(f"#{step.get('id')} {step.get('tool')}" for step in gated)
+        decision = await mcp_ux.confirm_or_elicit(
+            ctx,
+            message=(
+                f"Rolling back {names} needs FL Studio's global Undo, which can also revert "
+                "edits you made in FL after that call. Run global Undo?"
+            ),
+            summary={"global_undo_entries": [step.get("id") for step in gated]},
+            fallback_approve=False,
         )
+        if decision.get("approved") and decision.get("mode") == "elicited":
+            result = await to_thread.run_sync(
+                partial(active_journal.rollback, **{**options, "allow_global_undo": True}))
+            return {**result, "global_undo_confirmation": "elicited"}
+        result = await to_thread.run_sync(partial(active_journal.rollback, **options))
+        mode = decision.get("mode")
+        if mode in ("decline", "cancel", "unconfirmed"):
+            result = {**result, "global_undo_confirmation": mode}
+        return result
 
     @tools.read("Session Console State", meta=session_console.console_tool_meta())
     def fl_session_console(
@@ -542,7 +740,9 @@ def register(
         stereo correlation) appear once `mixer_analyze_sections`, `mixer_listen`,
         `audio_loudness_report` or `audio_capture_live` has measured audio in this server
         session. `morph` names the two newest patch snapshots of one plugin and that
-        plugin's `index`/`slot`/`location`.
+        plugin's `index`/`slot`/`location`. `ab_audio` holds the latest A/B audio pair,
+        `takes` the variation takes (with Keep/Discard via `fl_take_keep`/`fl_take_discard`)
+        and `jobs` the newest background jobs (cancel via `fl_job_cancel`).
         """
         from .. import project_memory
         from .project import get_tx_manager
@@ -615,14 +815,208 @@ def register(
             state["morph"] = morph
         # Readings the analysis tools cached this session: the energy curve and the three gauges.
         telemetry = session_console.latest_telemetry()
-        for key in ("energy", "meters"):
+        for key in ("energy", "meters", "ab_audio"):
             if telemetry.get(key):
                 state[key] = telemetry[key]
+        try:
+            takes = _sync_console_takes()
+        except Exception as exc:  # noqa: BLE001 - takes are a nicety
+            notes.append(f"takes unavailable: {exc}")
+            takes = telemetry.get("takes")
+        if takes is not None:
+            state["takes"] = takes
+        try:
+            state["jobs"] = _console_jobs()
+        except Exception as exc:  # noqa: BLE001
+            notes.append(f"background jobs unavailable: {exc}")
+            state["jobs"] = []
         if notes:
             state["notes"] = notes
         if include_html:
             state["html"] = session_console.build_console_html(state)
         return state
+
+    @tools.read("List Background Jobs")
+    def fl_job_list(
+        include_finished: Annotated[
+            bool,
+            Field(description="If True (default), include completed, failed and cancelled jobs; False lists only queued and running ones."),
+        ] = True,
+        limit: Annotated[
+            int,
+            Field(description="Maximum number of jobs to return, newest first (default 20, 1..200).", ge=1, le=200),
+        ] = 20,
+    ) -> dict[str, Any]:
+        """List this server session's background jobs (long renders, stem separations, analyses), newest first.
+
+        Each job has `job_id`, `kind`, `label`, `status` (`queued`, `running`, `completed`,
+        `failed`, `cancelled`), `progress` 0..1, `message`, `elapsed_sec` and `done`; results
+        are omitted (use `fl_job_status` or `fl_job_result`). Runs locally, never touches FL.
+        """
+        from .. import job_manager
+
+        mgr = job_manager.get_job_manager()
+        jobs = mgr.list_jobs(include_finished=include_finished, limit=limit)
+        return {
+            "ok": True,
+            "count": len(jobs),
+            # Every queued/running job, not just those inside the `limit` window.
+            "active_count": mgr.active_count(),
+            "jobs": jobs,
+        }
+
+    @tools.read("Get Background Job Status")
+    def fl_job_status(
+        job_id: Annotated[str, Field(description="Job id returned by the tool that started the job, or from `fl_job_list`.")],
+    ) -> dict[str, Any]:
+        """Return one background job's snapshot without waiting: status, progress 0..1, message, elapsed time, and the `result` (once completed) or `error`.
+
+        Use `fl_job_result` to wait for completion. Raises a tool error for an unknown `job_id`.
+        """
+        from .. import job_manager
+
+        return {"ok": True, "job": job_manager.get_job_manager().status(job_id)}
+
+    @tools.write("Cancel Background Job", idempotent=True)
+    def fl_job_cancel(
+        job_id: Annotated[str, Field(description="Job id to cancel (from `fl_job_list`).")],
+    ) -> dict[str, Any]:
+        """Request cancellation of a queued or running background job.
+
+        A queued job is cancelled at once; a running job stops at its next checkpoint (its
+        cancel hooks, e.g. stopping a capture, run immediately). Returns `ok=False` with a
+        `reason` if the job had already finished, plus the refreshed `jobs` list for the
+        Session Console. Raises a tool error for an unknown `job_id`.
+        """
+        from .. import job_manager
+
+        mgr = job_manager.get_job_manager()
+        job = mgr.cancel(job_id)
+        out: dict[str, Any] = {
+            "ok": bool(job.get("ok")),
+            "job": job,
+            "jobs": mgr.list_jobs(include_finished=True, limit=15),
+        }
+        if not job.get("ok") and job.get("reason"):
+            out["reason"] = job["reason"]
+        return out
+
+    @tools.read("Wait for Background Job Result")
+    async def fl_job_result(
+        job_id: Annotated[str, Field(description="Job id to wait for (from `fl_job_list`).")],
+        wait_sec: Annotated[
+            float,
+            Field(description="Seconds to wait for the job to finish before returning its current snapshot (default 0 = no wait; capped at 600).", ge=0.0, le=600.0),
+        ] = 0.0,
+    ) -> dict[str, Any]:
+        """Wait up to `wait_sec` for a background job, then return its snapshot with `result` (when completed) or `error`.
+
+        Waits on a worker thread, so other tools keep running meanwhile. Check `job.done`:
+        False means the wait timed out and the job is still running. Raises a tool error for
+        an unknown `job_id`.
+        """
+        from .. import job_manager
+
+        mgr = job_manager.get_job_manager()
+        # Wait in short chunks: a worker thread blocked for the whole wait would keep
+        # running (and hold a thread-pool slot) after the client cancelled the call.
+        deadline = time.monotonic() + min(job_manager.MAX_WAIT_SEC, max(0.0, float(wait_sec)))
+        job = await to_thread.run_sync(mgr.result, job_id, 0.0)
+        while not job.get("done"):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            job = await to_thread.run_sync(mgr.result, job_id, min(_JOB_WAIT_CHUNK_SEC, remaining))
+        return {"ok": True, "done": bool(job.get("done")), "job": job}
+
+    @tools.read("List Variation Takes")
+    def fl_take_list(
+        batch_id: Annotated[
+            str | None,
+            Field(description="Optional batch id to list (from a variations tool's result). None lists every batch, newest first."),
+        ] = None,
+        include_resolved: Annotated[
+            bool,
+            Field(description="If True, also list kept and discarded takes; default False lists only pending takes."),
+        ] = False,
+    ) -> dict[str, Any]:
+        """List the variation takes generated this session (compose or plugin-patch batches) with their status.
+
+        Each take has `take_id`, `batch_id`, `kind`, 1-based `index`, `label`, `status`
+        (`pending`, `kept`, `discarded`) and, depending on its kind, `pattern_index` or
+        `snapshot_name`. Resolve takes with `fl_take_keep` / `fl_take_discard`. Runs locally;
+        raises a tool error for an unknown `batch_id`.
+        """
+        from .. import variations
+
+        takes = variations.get_takes_store().list_takes(batch_id=batch_id, include_resolved=include_resolved)
+        return {"ok": True, "count": len(takes), "takes": takes}
+
+    @tools.write("Keep Variation Take", destructive=True)
+    def fl_take_keep(
+        take_id: Annotated[str, Field(description="Take id to keep (from `fl_take_list` or a variations result), e.g. 'a1b2c3d4e5-2'.")],
+        discard_others: Annotated[
+            bool,
+            Field(description="If True (default), discard the batch's other pending takes (and clear the patterns generated for them)."),
+        ] = True,
+        flp_path: Annotated[
+            str | None,
+            Field(description="Optional saved `.flp` path whose project memory logs the decision; None uses the unsaved-project memory."),
+        ] = None,
+    ) -> dict[str, Any]:
+        """Keep one variation take and apply it in FL Studio when the bridge answers.
+
+        A compose take's pattern is selected; a plugin take's patch snapshot is restored onto
+        its plugin. With `discard_others`, sibling pending takes are discarded and their
+        generated patterns cleared. The decision is logged in project memory. FL problems
+        never undo the keep: they are listed in `bridge_errors` with `fl_applied=False`.
+        Returns the kept `take`, `discarded` ids and the refreshed `takes` for the Session
+        Console. Raises a tool error for an unknown or already discarded take.
+        """
+        from .. import variations
+
+        bridge = _live_bridge()
+        result = variations.get_takes_store().keep_take(
+            take_id, call_bridge=bridge, discard_others=discard_others, flp_path=flp_path,
+        )
+        bridge_errors = result.get("bridge_errors") or []
+        out: dict[str, Any] = {
+            **result, "ok": True, "fl_applied": bridge is not None and not bridge_errors,
+        }
+        if bridge is None:
+            out["hint"] = _BRIDGE_UNAVAILABLE_HINT
+        elif bridge_errors:
+            out["hint"] = ("The take is kept, but FL Studio did not apply it. Check fl_ping, then "
+                           "select the pattern or restore the snapshot by hand.")
+        out["takes"] = _sync_console_takes() or []
+        return out
+
+    @tools.write("Discard Variation Take", destructive=True)
+    def fl_take_discard(
+        take_id: Annotated[str, Field(description="Take id to discard (from `fl_take_list` or a variations result).")],
+    ) -> dict[str, Any]:
+        """Discard one variation take and clear the pattern the variations engine generated for it (when the bridge answers).
+
+        The kept take can't be discarded (keep another take first). FL problems are listed
+        in `bridge_errors` with `fl_applied=False`; the take stays discarded. Returns the
+        `take`, `cleared_pattern` and the refreshed `takes` for the Session Console. Raises a
+        tool error for an unknown take.
+        """
+        from .. import variations
+
+        bridge = _live_bridge()
+        result = variations.get_takes_store().discard_take(take_id, call_bridge=bridge)
+        bridge_errors = result.get("bridge_errors") or []
+        out: dict[str, Any] = {
+            **result, "ok": True, "fl_applied": bridge is not None and not bridge_errors,
+        }
+        if bridge is None:
+            out["hint"] = _BRIDGE_UNAVAILABLE_HINT
+        elif bridge_errors:
+            out["hint"] = ("The take is discarded, but FL Studio did not clear its pattern. Check "
+                           "fl_ping, then clear the pattern by hand.")
+        out["takes"] = _sync_console_takes() or []
+        return out
 
     @tools.read("Run FLBench Suite")
     def fl_run_benchmark(
@@ -639,7 +1033,7 @@ def register(
             Field(description="If True, also return a README-ready Markdown scorecard under `markdown`. Default False."),
         ] = False,
     ) -> dict[str, Any]:
-        """Run the offline FLBench producer benchmark (50 tasks across 10 categories: discovery, composition, FLP compiling, stems, mixing, sound design, samples, reliability, v1_compiler, v1_production) and return a pass/fail scorecard.
+        """Run the offline FLBench producer benchmark (65 tasks across 13 categories: discovery, composition, FLP compiling, stems, mixing, sound design, samples, reliability, v1_compiler, v1_production, v11_binary, v11_studio, v11_ux_platform) and return a pass/fail scorecard.
 
         Needs no FL Studio and writes only to temporary folders. Takes a few seconds to a
         minute depending on the selection. Returns `{ok, passed, total, pass_rate, by_category, results}`.

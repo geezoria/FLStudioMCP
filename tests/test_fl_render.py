@@ -184,3 +184,360 @@ def test_macos_paths_and_reg_xml_discovery(tmp_path, monkeypatch):
     sdirs = paths.sample_search_dirs()
     assert (fake_fl / "Data" / "Patches" / "Packs").resolve() in sdirs
     assert fav_samples.resolve() in sdirs
+
+
+# ---------------------------------------------------------------------------
+# Multi-format, project zip, loudness, cancellation and queued renders
+# ---------------------------------------------------------------------------
+
+def _valid_zip_bytes() -> bytes:
+    import io
+    import zipfile
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("input name.flp", b"project")
+    return buf.getvalue()
+
+
+def _fake_audio(fmt: str) -> bytes:
+    return {"wav": _valid_wav_bytes(), "mp3": b"ID3" + b"\0" * 200,
+            # STREAMINFO with a non-zero total_samples (bytes 21..25).
+            "flac": b"fLaC" + b"\0" * 17 + b"\x01\0\0\x10\0" + b"\0" * 80,
+            "ogg": b"OggS\0\x04" + b"\0" * 100}[fmt]
+
+
+def _windows_runner(calls, *, skip=(), zip_ok=True):
+    """Fake `subprocess.run` for FL64: writes every /E format (minus `skip`) or the /Z zip."""
+    def run(args, **opts):
+        calls.append(list(args))
+        if args[1].startswith("/Z"):
+            if zip_ok:
+                Path(args[1][2:]).with_suffix(".zip").write_bytes(_valid_zip_bytes())
+            return subprocess.CompletedProcess(args, 0)
+        out_dir = Path(args[3][2:])
+        for fmt in args[2][2:].split(","):
+            if fmt not in skip:
+                (out_dir / f"mix.{fmt}").write_bytes(_fake_audio(fmt))
+        return subprocess.CompletedProcess(args, 0)
+    return run
+
+
+def test_multi_format_single_invocation(source, monkeypatch):
+    monkeypatch.setattr(fl_render.sys, "platform", "win32")
+    calls = []
+    monkeypatch.setattr(fl_render.subprocess, "run", _windows_runner(calls))
+    stages = []
+    base = source.parent / "bounce"
+    result = fl_render.render(source, base, formats=["wav", "MP3", "wav"],
+                              progress_cb=lambda f, s: stages.append((f, s)))
+    assert result["ok"] and result["formats"] == ["wav", "mp3"]
+    assert len(calls) == 1 and calls[0][1:3] == ["/Rmix", "/Ewav,mp3"]
+    assert result["output_path"] == str(source.parent / "bounce.wav")
+    assert set(result["outputs"]) == {"wav", "mp3"}
+    assert all(o["header_valid"] for o in result["outputs"].values())
+    assert (source.parent / "bounce.mp3").read_bytes() == _fake_audio("mp3")
+    assert [s for _, s in stages] == ["starting", "rendering", "validating", "done"]
+    assert [f for f, _ in stages] == sorted(f for f, _ in stages)
+    assert set(source.parent.iterdir()) == {source, source.parent / "bounce.wav", source.parent / "bounce.mp3"}
+
+
+def test_multi_format_output_path_forms(source, monkeypatch):
+    monkeypatch.setattr(fl_render.sys, "platform", "win32")
+    monkeypatch.setattr(fl_render.subprocess, "run", _windows_runner([]))
+    out_dir = source.parent / "renders"
+    out_dir.mkdir()
+    r = fl_render.render(source, out_dir, formats="flac,ogg")
+    assert r["ok"] and Path(r["outputs"]["ogg"]["path"]) == out_dir / "input name.ogg"
+    r = fl_render.render(source, source.parent / "named v1.2.flac", formats=["flac", "wav"])
+    assert r["ok"] and Path(r["outputs"]["wav"]["path"]).name == "named v1.2.wav"
+    with pytest.raises(ValueError):
+        fl_render.render(source, source.parent / "x.mp3", formats=["wav", "flac"])
+    with pytest.raises(ValueError):
+        fl_render.render(source, formats=["wav", "aiff"])
+    with pytest.raises(ValueError):
+        fl_render.render(source, formats=[])
+
+
+def test_multi_format_falls_back_to_separate_runs(source, monkeypatch):
+    monkeypatch.setattr(fl_render.sys, "platform", "win32")
+    calls = []
+    runner = _windows_runner(calls, skip=("mp3",))
+
+    def run(args, **opts):
+        # Combined run skips mp3; a run asking for mp3 alone produces it.
+        if args[2] == "/Emp3":
+            (Path(args[3][2:]) / "mix.mp3").write_bytes(_fake_audio("mp3"))
+            calls.append(list(args))
+            return subprocess.CompletedProcess(args, 0)
+        return runner(args, **opts)
+
+    monkeypatch.setattr(fl_render.subprocess, "run", run)
+    r = fl_render.render(source, formats=["wav", "mp3"])
+    assert r["ok"] and [c[2] for c in calls] == ["/Ewav,mp3", "/Emp3"]
+    assert "rendered separately" in r["note"]
+
+
+def test_multi_format_partial_failure_writes_nothing(source, monkeypatch):
+    monkeypatch.setattr(fl_render.sys, "platform", "win32")
+    monkeypatch.setattr(fl_render.subprocess, "run", _windows_runner([], skip=("ogg",)))
+    old = source.with_suffix(".wav")
+    old.write_bytes(b"original")
+    r = fl_render.render(source, formats=["wav", "ogg"])
+    assert not r["ok"] and r["missing_formats"] == ["ogg"]
+    assert old.read_bytes() == b"original"
+    assert set(source.parent.iterdir()) == {source, old}
+
+
+def test_export_zip_runs_z_switch_and_keeps_old_zip_on_failure(source, monkeypatch):
+    monkeypatch.setattr(fl_render.sys, "platform", "win32")
+    calls = []
+    monkeypatch.setattr(fl_render.subprocess, "run", _windows_runner(calls))
+    old_zip = source.with_suffix(".zip")
+    old_zip.write_bytes(b"old zip")
+    r = fl_render.render(source, export_zip=True)
+    assert r["ok"] and calls[1] == ["FL64.exe", "/Z" + str(source)]
+    assert r["zip_path"] == str(old_zip) and old_zip.read_bytes() == _valid_zip_bytes()
+    assert r["zip_bytes"] == len(_valid_zip_bytes())
+    assert set(source.parent.iterdir()) == {source, old_zip, source.with_suffix(".wav")}
+
+    # A failed zip export keeps the earlier zip and the earlier audio untouched.
+    old_zip.write_bytes(b"old zip")
+    source.with_suffix(".wav").write_bytes(b"old wav")
+    monkeypatch.setattr(fl_render.subprocess, "run", _windows_runner([], zip_ok=False))
+    r = fl_render.render(source, export_zip=True)
+    assert not r["ok"] and "zip" in r["error"]
+    assert old_zip.read_bytes() == b"old zip"
+    assert source.with_suffix(".wav").read_bytes() == b"old wav"
+    assert set(source.parent.iterdir()) == {source, old_zip, source.with_suffix(".wav")}
+
+
+def test_header_validation_warns_without_failing(source, monkeypatch):
+    monkeypatch.setattr(fl_render.sys, "platform", "win32")
+
+    def run(args, **opts):
+        (Path(args[3][2:]) / "mix.wav").write_bytes(b"RIFF-truncated")
+        return subprocess.CompletedProcess(args, 0)
+
+    monkeypatch.setattr(fl_render.subprocess, "run", run)
+    r = fl_render.render(source)
+    assert r["ok"] and r["header_valid"] is False and "incomplete" in r["warnings"][0]
+
+
+def test_analyze_loudness_attaches_report(source, monkeypatch):
+    from fl_studio_mcp import loudness
+
+    monkeypatch.setattr(fl_render.sys, "platform", "win32")
+    monkeypatch.setattr(fl_render.subprocess, "run", _windows_runner([]))
+    seen = []
+
+    def report(path, target_lufs=-14.0):
+        seen.append((Path(path).suffix, target_lufs))
+        return {"integrated_lufs": -9.5, "true_peak_dbtp": -0.4, "flags": ["hot"]}
+
+    monkeypatch.setattr(loudness, "report", report)
+    stages = []
+    r = fl_render.render(source, formats=["mp3", "wav"], analyze_loudness=True, target_lufs=-11,
+                         progress_cb=lambda f, s: stages.append(s))
+    assert r["loudness"]["ok"] and r["loudness"]["integrated_lufs"] == -9.5
+    assert seen == [(".wav", -11)] and r["loudness"]["source_format"] == "wav"
+    assert stages[-2:] == ["analyzing_loudness", "done"]
+
+    def missing(path, target_lufs=-14.0):
+        raise ModuleNotFoundError("No module named 'numpy'", name="numpy")
+
+    monkeypatch.setattr(loudness, "report", missing)
+    r = fl_render.render(source, analyze_loudness=True)
+    assert r["ok"] and not r["loudness"]["ok"] and "[audio]" in r["loudness"]["hint"]
+
+
+class _HangingProc:
+    """Popen stand-in for an FL process that never exits on its own."""
+    instances: list = []
+
+    def __init__(self, args, **opts):
+        self.args = args
+        self._rc = None
+        self.terminated = False
+        _HangingProc.instances.append(self)
+
+    def poll(self):
+        return self._rc
+
+    def terminate(self):
+        self.terminated = True
+        self._rc = 1
+
+    def kill(self):
+        self._rc = -9
+
+    def wait(self, timeout=None):
+        return self._rc
+
+
+def test_cancel_terminates_fl_and_keeps_old_output(source, monkeypatch):
+    import threading
+
+    monkeypatch.setattr(fl_render.sys, "platform", "win32")
+    monkeypatch.setattr(fl_render, "_PROC_POLL_SEC", 0.01)
+    _HangingProc.instances = []
+    monkeypatch.setattr(fl_render.subprocess, "Popen", _HangingProc)
+    old = source.with_suffix(".wav")
+    old.write_bytes(b"original")
+    cancel = threading.Event()
+
+    def progress(fraction, stage):
+        if stage == "rendering":
+            threading.Timer(0.05, cancel.set).start()
+
+    r = fl_render.render(source, cancel_event=cancel, progress_cb=progress, timeout_sec=10)
+    assert r["cancelled"] and not r["ok"]
+    assert _HangingProc.instances[0].terminated
+    assert old.read_bytes() == b"original" and set(source.parent.iterdir()) == {source, old}
+
+    # Already cancelled before start: FL is never launched.
+    _HangingProc.instances = []
+    assert fl_render.render(source, cancel_event=cancel)["cancelled"]
+    assert _HangingProc.instances == []
+
+
+def test_cancellable_run_times_out(source, monkeypatch):
+    import threading
+
+    monkeypatch.setattr(fl_render.sys, "platform", "win32")
+    monkeypatch.setattr(fl_render, "_PROC_POLL_SEC", 0.01)
+    monkeypatch.setattr(fl_render.subprocess, "Popen", _HangingProc)
+    r = fl_render.render(source, cancel_event=threading.Event(), timeout_sec=0.05)
+    assert r == {"ok": False, "error": "Render timed out",
+                 "hint": "Check missing plugins or increase timeout_sec."}
+
+
+def test_wait_for_fl_close_then_render(source, monkeypatch):
+    monkeypatch.setattr(fl_render.sys, "platform", "win32")
+    monkeypatch.setattr(fl_render, "_WAIT_POLL_SEC", 0.01)
+    monkeypatch.setattr(fl_render, "_POST_CLOSE_GRACE_SEC", 0.0)
+    counts = iter([1, 1, 1, 0])
+    monkeypatch.setattr(fl_render, "fl_instance_count", lambda: next(counts, 0))
+    monkeypatch.setattr(fl_render.subprocess, "run", _windows_runner([]))
+    stages = []
+    r = fl_render.render(source, wait_for_fl_close_sec=5, progress_cb=lambda f, s: stages.append(s))
+    assert r["ok"] and r["waited_for_fl_sec"] >= 0
+    assert stages[0] == "starting" and "waiting_for_fl_close" in stages and stages[-1] == "done"
+    assert stages.index("waiting_for_fl_close") < stages.index("rendering")
+
+
+def test_wait_for_fl_close_timeout_and_cancel(source, monkeypatch):
+    import threading
+
+    monkeypatch.setattr(fl_render, "_WAIT_POLL_SEC", 0.01)
+    monkeypatch.setattr(fl_render, "fl_instance_count", lambda: 1)
+    r = fl_render.render(source, wait_for_fl_close_sec=0.05)
+    assert not r["ok"] and r["error"] == "FL Studio is still running"
+    cancel = threading.Event()
+    threading.Timer(0.05, cancel.set).start()
+    r = fl_render.render(source, wait_for_fl_close_sec=30, cancel_event=cancel)
+    assert r["cancelled"]
+    with pytest.raises(ValueError):
+        fl_render.render(source, wait_for_fl_close_sec=-1)
+
+
+def test_darwin_multi_format_waits_for_every_file(source, monkeypatch):
+    monkeypatch.setattr(fl_render.sys, "platform", "darwin")
+    monkeypatch.setattr(fl_render, "_DARWIN_POLL_SEC", 0.01)
+    monkeypatch.setattr(fl_render, "_DARWIN_STABLE_SEC", 0.03)
+    terminated = []
+
+    class StayOpen:
+        def __init__(self, args, **opts):
+            assert args[1:3] == ["-Rmix", "-Ewav,flac"]
+            self.out = Path(args[3][2:])
+            (self.out / "mix.wav").write_bytes(_valid_wav_bytes())
+            self.polls = 0
+            self._rc = None
+
+        def poll(self):
+            self.polls += 1
+            if self.polls == 5:  # the second format lands later
+                (self.out / "mix.flac").write_bytes(_fake_audio("flac"))
+            return self._rc
+
+        def terminate(self):
+            assert (self.out / "mix.flac").is_file()
+            terminated.append(True)
+            self._rc = -15
+
+        def kill(self):
+            self._rc = -9
+
+        def wait(self, timeout=None):
+            return self._rc
+
+    monkeypatch.setattr(fl_render.subprocess, "Popen", StayOpen)
+    r = fl_render.render(source, formats=["wav", "flac"], timeout_sec=5)
+    assert r["ok"] and terminated == [True] and "terminated cleanly" in r["note"]
+
+
+class _WritingProc:
+    """Popen stand-in for an FL run that writes every requested format and exits 0."""
+
+    def __init__(self, args, **opts):
+        _windows_runner([])(args)
+        self._rc = 0
+
+    def poll(self):
+        return self._rc
+
+    def wait(self, timeout=None):
+        return self._rc
+
+
+def test_render_job_and_queue(source, monkeypatch):
+    monkeypatch.setattr(fl_render.sys, "platform", "win32")
+    calls = []
+    monkeypatch.setattr(fl_render.subprocess, "run", _windows_runner(calls))
+    # The queue always passes a cancel event, so renders go through Popen.
+    monkeypatch.setattr(fl_render.subprocess, "Popen", _WritingProc)
+    with pytest.raises(ValueError):
+        fl_render.RenderJob(str(source), options={"bogus": 1})
+    with pytest.raises(ValueError):
+        fl_render.RenderJob(str(source), options={"cancel_event": None})
+    stages = []
+    job = fl_render.RenderJob(str(source), options={"format": "flac"})
+    assert job(progress_cb=lambda f, s: stages.append(s))["format"] == "flac"
+    assert stages[-1] == "done"
+
+    queue = fl_render.RenderQueue()
+    first = queue.submit(source, source.parent / "a.wav")
+    second = queue.submit(source, source.parent / "b.ogg", format="ogg")
+    assert queue.wait(first, timeout=5)["ok"] and queue.wait(second, timeout=5)["ok"]
+    states = {j["id"]: j for j in queue.status()}
+    assert states[first]["state"] == states[second]["state"] == "done"
+    assert states[second]["progress"] == 1.0
+    assert queue.status(second)["result"]["output_path"].endswith("b.ogg")
+    assert not queue.cancel(first)
+    with pytest.raises(ValueError):
+        queue.submit(source, progress_cb=print)
+
+
+def test_render_queue_cancels_queued_and_running_jobs(source, monkeypatch):
+    import threading
+
+    monkeypatch.setattr(fl_render.sys, "platform", "win32")
+    monkeypatch.setattr(fl_render, "_PROC_POLL_SEC", 0.01)
+    started = threading.Event()
+
+    class Proc(_HangingProc):
+        def __init__(self, args, **opts):
+            super().__init__(args, **opts)
+            started.set()
+
+    monkeypatch.setattr(fl_render.subprocess, "Popen", Proc)
+    queue = fl_render.RenderQueue()
+    running = queue.submit(source, timeout_sec=30)
+    queued = queue.submit(source, source.parent / "later.wav")
+    assert started.wait(5)
+    assert queue.cancel(queued) and queue.status(queued)["state"] == "cancelled"
+    assert queue.cancel(running)
+    assert queue.wait(running, timeout=5)["cancelled"]
+    assert queue.status(running)["state"] == "cancelled"
+    assert queue.wait(queued, timeout=1)["cancelled"]

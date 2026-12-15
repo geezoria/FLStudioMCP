@@ -27,9 +27,10 @@ from pathlib import Path
 from typing import Any
 
 # Minimal ARC Objective-C CoreAudio Process Tap CLI helper.
-# Usage: flmcp_coreaudio_tap <seconds> <output_wav> [pid]
+# Usage: flmcp_coreaudio_tap <seconds> <output_wav> [pid] [strict_fl_only]
 #   pid > 0  -> isolated stereo mixdown of that process (e.g. OsxFL)
 #   pid == 0 -> stereo global system audio tap
+#   strict_fl_only == 1 -> fail (exit 17) instead of falling back to global tap
 _TAP_OBJC_SOURCE = r"""
 #import <Foundation/Foundation.h>
 #import <CoreAudio/CoreAudio.h>
@@ -214,6 +215,7 @@ int main(int argc, const char *argv[]) {
         double seconds = atof(argv[1]);
         const char *out_path = argv[2];
         pid_t target_pid = (argc >= 4) ? (pid_t)atoi(argv[3]) : 0;
+        int strict_fl = (argc >= 5) ? atoi(argv[4]) : 0;
         if (!(seconds >= 0.2 && seconds <= 60.0)) {
             fprintf(stderr, "Invalid duration: %f\n", seconds);
             return 2;
@@ -229,6 +231,10 @@ int main(int argc, const char *argv[]) {
             }
         }
         if (!desc) {
+            if (strict_fl) {
+                fprintf(stderr, "CoreAudio could not isolate target PID %d (strict FL-only mode refused global tap)\n", (int)target_pid);
+                return 17;
+            }
             desc = [[CATapDescription alloc] initStereoGlobalTapButExcludeProcesses:@[]];
         }
         desc.privateTap = YES;
@@ -468,18 +474,25 @@ def _ensure_tap_binary() -> Path:
     return binary
 
 
-def _find_fl_macos_pid() -> int:
+def _find_fl_macos_pids() -> list[int]:
+    """Return sorted unique positive PIDs for running FL Studio (`OsxFL`) processes on macOS."""
     if sys.platform != "darwin":
-        return 0
+        return []
     try:
         res = subprocess.run(["pgrep", "-x", "OsxFL"], capture_output=True, text=True, timeout=3, check=False)
-        for line in res.stdout.splitlines():
-            line = line.strip()
-            if line.isdigit():
-                return int(line)
+        pids = sorted({int(line.strip()) for line in res.stdout.splitlines() if line.strip().isdigit() and int(line.strip()) > 0})
+        return pids
     except (OSError, subprocess.TimeoutExpired):
-        pass
-    return 0
+        return []
+
+
+def _find_fl_macos_pid() -> int:
+    """Return the single running FL Studio (`OsxFL`) PID on macOS, or 0 if none or multiple exist."""
+    pids = _find_fl_macos_pids()
+    return pids[0] if len(pids) == 1 else 0
+
+
+_DEFAULT_FIND_FL_MACOS_PID = _find_fl_macos_pid
 
 
 def capture_coreaudio_tap(
@@ -487,15 +500,53 @@ def capture_coreaudio_tap(
     output_path: str | Path,
     *,
     target_pid: int | None = None,
+    strict_fl_only: bool = False,
 ) -> dict[str, Any]:
-    """Capture live macOS audio via CoreAudio Process Tap (isolating `OsxFL` when running, else global tap)."""
+    """Capture live macOS audio via CoreAudio Process Tap (isolating `OsxFL` when running, else global tap).
+
+    When `strict_fl_only=True`, refuses to fall back to a global system audio tap if no
+    unambiguous `OsxFL` process can be isolated, raising `RuntimeError` with remediation guidance.
+    """
     if not coreaudio_tap_available():
-        raise RuntimeError("CoreAudio Process Tap requires macOS 14.2+ with Xcode Command Line Tools installed.")
+        raise RuntimeError(
+            "CoreAudio Process Tap requires macOS 14.2+ with Xcode Command Line Tools installed."
+            + (" strict_fl_only=True refuses unisolated fallback." if strict_fl_only else "")
+        )
     if not math.isfinite(seconds) or not 0.2 <= seconds <= 60.0:
         raise ValueError("seconds must be finite and between 0.2 and 60.0")
+    if target_pid is not None and (isinstance(target_pid, bool) or not isinstance(target_pid, int) or target_pid < 0):
+        raise ValueError("target_pid must be a non-negative integer or None")
+
+    ambiguous_pids: list[int] = []
+    if target_pid is not None:
+        pid = int(target_pid)
+    elif _find_fl_macos_pid is _DEFAULT_FIND_FL_MACOS_PID:
+        pids = _find_fl_macos_pids()
+        if len(pids) == 1:
+            pid = pids[0]
+        elif len(pids) > 1:
+            pid = 0
+            ambiguous_pids = pids
+        else:
+            pid = 0
+    else:
+        pid = int(_find_fl_macos_pid() or 0)
+
+    if strict_fl_only:
+        if ambiguous_pids:
+            raise RuntimeError(
+                f"Multiple FL Studio (OsxFL) instances are running (PIDs {ambiguous_pids}); "
+                "strict_fl_only=True refuses fallback to global CoreAudio system tap. "
+                "Close extra FL Studio instances, pass `target_pid` explicitly, or pass `strict_fl_only=False`."
+            )
+        if pid <= 0:
+            raise RuntimeError(
+                "Could not identify a running FL Studio (OsxFL) process; "
+                "strict_fl_only=True refuses fallback to global CoreAudio system tap. "
+                "Start FL Studio, pass `target_pid` explicitly, or pass `strict_fl_only=False`."
+            )
 
     binary = _ensure_tap_binary()
-    pid = _find_fl_macos_pid() if target_pid is None else int(target_pid)
     out = Path(output_path).expanduser().resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
 
@@ -504,9 +555,12 @@ def capture_coreaudio_tap(
     os.close(fd)
     staged = Path(staged_name)
     try:
+        cmd = [str(binary), f"{seconds:.3f}", str(staged), str(max(0, pid))]
+        if strict_fl_only:
+            cmd.append("1")
         try:
             res = subprocess.run(
-                [str(binary), f"{seconds:.3f}", str(staged), str(max(0, pid))],
+                cmd,
                 capture_output=True,
                 text=True,
                 timeout=seconds + 15.0,
@@ -538,6 +592,15 @@ def capture_coreaudio_tap(
         except json.JSONDecodeError as exc:
             raise RuntimeError(f"CoreAudio Process Tap helper returned invalid JSON: {lines[-1][:200]}") from exc
 
+        iso_pid = int(meta.get("isolated_pid") or 0)
+        if strict_fl_only and iso_pid <= 0:
+            raise RuntimeError(
+                f"CoreAudio Process Tap could not isolate FL Studio PID {pid}; "
+                "strict_fl_only=True refused fallback to global system audio tap. "
+                "Ensure FL Studio is playing audio and System Audio Recording permission is enabled, "
+                "or pass `strict_fl_only=False`."
+            )
+
         os.replace(staged, out)
     except BaseException:
         staged.unlink(missing_ok=True)
@@ -546,7 +609,25 @@ def capture_coreaudio_tap(
     sr = int(meta["sample_rate"])
     ch = int(meta["channels"])
     frames = int(meta["captured_frames"])
-    iso_pid = int(meta.get("isolated_pid") or 0)
+    silent = bool(meta.get("silent_capture", False))
+
+    from .live_audio import measure_signal_quality
+
+    signal_quality = measure_signal_quality(out, silent_hint=silent)
+    isolated_to_fl = iso_pid > 0
+    fallback_used = not isolated_to_fl
+    fallback_reason: str | None = None
+    if fallback_used:
+        if ambiguous_pids:
+            fallback_reason = (
+                f"Multiple FL Studio (OsxFL) instances running ({ambiguous_pids}); "
+                "fell back to global CoreAudio tap"
+            )
+        elif pid <= 0:
+            fallback_reason = "FL Studio (OsxFL) process not found; fell back to global CoreAudio tap"
+        else:
+            fallback_reason = f"CoreAudio could not isolate PID {pid}; fell back to global CoreAudio tap"
+
     return {
         "ok": True,
         "backend": "coreaudio_tap",
@@ -557,5 +638,13 @@ def capture_coreaudio_tap(
         "channels": ch,
         "seconds": round(frames / sr, 3) if sr > 0 else round(seconds, 3),
         "captured_frames": frames,
-        "silent_capture": bool(meta.get("silent_capture", False)),
+        "silent_capture": silent,
+        "capture_provenance": {
+            "backend": "coreaudio_tap",
+            "isolated_to_fl": isolated_to_fl,
+            "fl_pid": iso_pid or None,
+            "fallback_used": fallback_used,
+            "fallback_reason": fallback_reason,
+            "signal_quality": signal_quality,
+        },
     }

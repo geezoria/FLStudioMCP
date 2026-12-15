@@ -22,12 +22,14 @@ window — trap groove + hi-hat rolls, hands-free piano roll, stock FX/EQ/Limite
 real units, live peak metering, and CLI render + BS.1770 loudness analysis; nothing
 was clicked by hand.</sub>
 
-- **14 focused tools by default (`compact` mode, ~7.3k tokens — 92.4% smaller schema footprint)**
-  covering all **253 capabilities** across 10 domain routers + 4 discovery tools, with MCP
-  tool annotations (read-only / destructive), strict JSON Schema `enum` actions, and dynamic
-  `fl_enable_toolsets` (or `FLMCP_TOOLSETS=all` for all 253 individual typed tools). Also ships
-  **8 resources** (7 live `fl://*` views + the **MCP App Session Console** `ui://flmcp/session-console`)
-  and **8 guided prompts**.
+- **14 focused tools by default (`compact` mode, ~7.6k tokens — 90%+ smaller schema footprint)**
+  covering all **273 capabilities** across 10 domain routers + 4 discovery tools, with MCP
+  tool annotations (read-only / destructive), strict JSON Schema `enum` actions, native MCP
+  `ImageContent`/`AudioContent`/`ResourceLink` media attachments, `ctx.report_progress`,
+  `ctx.elicit` confirmations, non-blocking background jobs, and dynamic `fl_enable_toolsets`
+  (or `FLMCP_TOOLSETS=all` for all 273 individual typed tools). Also ships **10 resources**
+  (7 live `fl://*` views + `fl://profile` + `fl://telemetry` + **Session Console 2.0**
+  `ui://flmcp/session-console`) and **12 guided prompts** with argument completions.
 - **Works in FL Studio 2025 and 2026's sandboxed Python.** No sockets or threads
   inside FL — a file transport with an optional MIDI wake-up (see
   [Architecture](#architecture)).
@@ -44,10 +46,10 @@ was clicked by hand.</sub>
   (`project_tx_begin` → `queue` → `preview` → `commit`), diff and roll back archived versions
   under `.flmcp/versions/` (`project_versions`, `project_version_diff`, `project_version_rollback`),
   and track project roles/decisions in persistent `<Song>.flmcp.json` memory.
-- **Toolsets & FLBench:** `compact` stays at 14 tools (~7.3k tokens, 92.4% smaller; flat presets
-  `core` 48, `lean` 63, `mix` 77, `all` 253), and **FLBench** (`fl_run_benchmark` /
-  `scripts/run_flbench.py`), an offline engine self-test & benchmark, passes **50/50** tasks across
-  10 categories without FL Studio running.
+- **Toolsets & FLBench:** `compact` stays at 14 tools (flat presets `core` 56, `lean` 64,
+  `mix` 81, `all` 273), and **FLBench** (`fl_run_benchmark` / `scripts/run_flbench.py`), an
+  offline engine self-test & benchmark, passes **65/65** tasks across 13 categories without
+  FL Studio running.
 
 > fLMCP is an independent community project, not affiliated with or endorsed by
 > Image-Line.

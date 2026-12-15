@@ -1,14 +1,15 @@
 """Compact domain router tools (default `FLMCP_TOOLSETS=compact`).
 
-Collapses the full 253-tool catalog into 10 domain router tools plus the 4 core
-discovery tools (14 tools total, ~7.3k tokens instead of ~76k — 90% smaller), while preserving
+Collapses the full 273-tool catalog into 10 domain router tools plus the 4 core
+discovery tools (14 tools total, ~7.6k tokens instead of ~85k — 90% smaller), while preserving
 strict Pydantic argument validation, JSON Schema `enum` discovery, accurate MCP
-annotations, `ToolError` reporting, and session action journaling.
+annotations, `ToolError` reporting, rich MCP media attachments, and session action journaling.
 """
 
 from __future__ import annotations
 
 import inspect
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Annotated, Any
@@ -17,11 +18,14 @@ from anyio import to_thread
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.mcpserver.tools.base import Tool
-from mcp.types import ToolAnnotations
+from mcp.types import CallToolResult, ToolAnnotations
 from pydantic import Field
 
+from .. import mcp_ux
 from ..action_journal import ActionJournal
 from ._meta import ToolSpec
+
+log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -131,9 +135,10 @@ ROUTER_DEFS: tuple[RouterDef, ...] = (
             "Inspect and control FL Studio Mixer tracks, dB/normalized faders, pan, mute/solo/arm, "
             "stereo separation, 3-band EQ in Hz/dB, routing/sends, FX slots and `.fst` loading, "
             "peak meters, Mix Doctor diagnosis/auto-fix, live loopback listen, closed-loop reference "
-            "matching (`auto_match_reference`) and auto-unmasking (`auto_unmask`), gain staging, "
-            "bulk/organize, FX intents/chains, sidechain/sends, EQ 2 master fits (`fit_eq2_master`), "
-            "section analysis, and rollback checkpoints."
+            "matching (`auto_match_reference`), auto-unmasking (`auto_unmask`), role-based multi-track "
+            "balancing (`balance`), live multi-track stem bounce (`bounce_stems`), vocal production "
+            "chain/balance (`vocal_chain`, `vocal_balance`), gain staging, bulk/organize, FX intents/chains, "
+            "sidechain/sends, EQ 2 master fits (`fit_eq2_master`), section analysis, and rollback checkpoints."
         ),
         when_to_use=(
             "Use for every Mixer-track edit, mixing workflow, live mix loudness/masking check, and "
@@ -163,7 +168,7 @@ ROUTER_DEFS: tuple[RouterDef, ...] = (
         purpose=(
             "Search installed plugins and `.fst` presets, map any synth/FX into canonical controls "
             "(`map_controls`), shape sound by musical intent (`shape_sound`), snapshot/mutate/morph "
-            "patches (`patch_morph`), read or set parameters in normalized or real units, navigate "
+            "patches (`patch_morph`, `variations`), read or set parameters in normalized or real units, navigate "
             "presets, mine saved patches (`patch_mine_search`), inspect FPC pads, and show plugin editors."
         ),
         when_to_use=(
@@ -245,7 +250,7 @@ ROUTER_DEFS: tuple[RouterDef, ...] = (
         purpose=(
             "Query music theory primitives, analyze existing Piano Roll key/chords/gaps/groove "
             "(`analyze_musical_context`), compose harmony- and kick-locked companion parts "
-            "(`compose_companion`), transfer micro-timing grooves (`transfer_groove`), and emit "
+            "(`compose_companion`, `compose_variations`), transfer micro-timing grooves (`transfer_groove`), and emit "
             "chord progressions, melodies, basslines, arpeggios, and drum grooves."
         ),
         when_to_use=(
@@ -273,9 +278,10 @@ ROUTER_DEFS: tuple[RouterDef, ...] = (
         purpose=(
             "Capture live loopback audio (Windows WASAPI / macOS 14.2+ CoreAudio Process Tap), "
             "compute BS.1770 loudness and reference diffs, separate 4 stems (`separate_stems`) or "
-            "compile remix FLPs (`remix_to_flp`), analyze/slice files, index/search local samples "
-            "by key/BPM/similarity (`index_samples`, `search_samples`), synthesize one-shots, transcribe "
-            "drum stems, run DnB flips, and transcribe voice."
+            "compile remix FLPs (`remix_to_flp`), build key-matched kits (`build_kit`), extract song "
+            "section structure (`extract_structure`), match acapellas (`acapella_match`), analyze/slice "
+            "files, index/search local samples by key/BPM/similarity (`index_samples`, `search_samples`), "
+            "synthesize one-shots, transcribe drum stems, run DnB flips, and transcribe voice."
         ),
         when_to_use=(
             "Use for standalone audio files, 4-stem separation, offline remix FLPs, loudness/reference "
@@ -302,10 +308,11 @@ ROUTER_DEFS: tuple[RouterDef, ...] = (
         title="Manage Project, FLP, UI and Session",
         purpose=(
             "Inspect project snapshots and metadata, save/undo/redo, CLI render, inspect/audit/diff/"
-            "arrange or compile full `.flp` songs offline (`flp_build`), record live automation, "
-            "control FL UI windows/pickers, run batched/raw bridge calls, introspect FL's API, "
-            "review/roll back session history, FLP transactions/versions (`tx_*`), project memory, "
-            "and the Session Console."
+            "arrange or compile full `.flp` songs offline (`flp_build`, `midi_to_flp`, `arrange_song`), "
+            "record live automation, control FL UI windows/pickers, run setup/repair (`setup`), manage "
+            "background jobs (`job_*`) and takes (`take_*`), run batched/raw bridge calls, introspect "
+            "FL's API, review/roll back session history, FLP transactions/versions (`tx_*`), project "
+            "memory/Style DNA (`style_dna`), and the Session Console."
         ),
         when_to_use=(
             "Use for project-wide state, saving/undo/rollback, offline `.flp` files, live automation "
@@ -466,13 +473,28 @@ def _make_router(
             if journal is not None:
                 journal.record(spec.name, call_args, ok=False, error=err_msg)
             raise ToolError(err_msg)
+        is_async = (
+            tool_obj.is_async
+            or inspect.iscoroutinefunction(spec.wrapped)
+            or inspect.iscoroutinefunction(spec.fn)
+        )
         try:
-            if tool_obj.is_async:
-                result = await tool_obj.run(call_args, context=ctx, convert_result=False)  # type: ignore[arg-type]
+            if is_async:
+                if (
+                    tool_obj.context_kwarg is None
+                    and ctx is not None
+                    and _accepts_ctx_kwarg(tool_obj.fn)
+                    and "ctx" not in call_args
+                ):
+                    result = await _run_async_tool_with_ctx(tool_obj, call_args, ctx)
+                else:
+                    result = await tool_obj.run(call_args, context=ctx, convert_result=False)  # type: ignore[arg-type]
             else:
                 result = await to_thread.run_sync(
                     lambda: _run_sync_tool(tool_obj, call_args, ctx)
                 )
+            if inspect.isawaitable(result):
+                result = await result
         except ToolError as exc:
             if journal is not None:
                 journal.record(spec.name, call_args, ok=False, error=str(exc))
@@ -482,6 +504,24 @@ def _make_router(
                 journal.record(spec.name, call_args, ok=False, error=str(exc))
             raise ToolError(f"{type(exc).__name__}: {exc}") from exc
 
+        if isinstance(result, CallToolResult):
+            if journal is not None:
+                journal.record(
+                    spec.name,
+                    call_args,
+                    result=result.structured_content,
+                    ok=not result.is_error,
+                )
+            return result
+        if mcp_ux.has_media(result):
+            try:
+                rich = mcp_ux.build_rich_call_result(result)
+            except Exception:
+                log.warning("%s: could not build media result; returning JSON", spec.name, exc_info=True)
+            else:
+                if journal is not None:
+                    journal.record(spec.name, call_args, result=rich.structured_content, ok=True)
+                return rich
         if journal is not None:
             journal.record(spec.name, call_args, result=result, ok=True)
         if isinstance(result, dict):
@@ -533,12 +573,30 @@ def _router_owners(
     return owners
 
 
+def _accepts_ctx_kwarg(fn: Callable[..., Any]) -> bool:
+    try:
+        return "ctx" in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+async def _run_async_tool_with_ctx(tool_obj: Tool, call_args: dict[str, Any], ctx: Context) -> Any:
+    """Validate arguments and await an async tool whose `ctx` param wasn't annotated as `Context`."""
+    parsed = tool_obj.fn_metadata.arg_model.model_validate(call_args)
+    kwargs = parsed.model_dump_one_level()
+    kwargs["ctx"] = ctx
+    return await tool_obj.fn(**kwargs)
+
+
 def _run_sync_tool(tool_obj: Tool, call_args: dict[str, Any], ctx: Context | None) -> Any:
     """Validate arguments via the Tool's Pydantic metadata and call the underlying sync function."""
     parsed = tool_obj.fn_metadata.arg_model.model_validate(call_args)
     kwargs = parsed.model_dump_one_level()
-    if tool_obj.context_kwarg and ctx is not None:
-        kwargs[tool_obj.context_kwarg] = ctx
+    if ctx is not None:
+        if tool_obj.context_kwarg:
+            kwargs[tool_obj.context_kwarg] = ctx
+        elif _accepts_ctx_kwarg(tool_obj.fn) and "ctx" not in kwargs:
+            kwargs["ctx"] = ctx
     return tool_obj.fn(**kwargs)
 
 

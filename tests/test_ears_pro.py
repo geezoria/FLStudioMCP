@@ -88,7 +88,10 @@ def test_fit_reduces_tilt_error_monotonically_and_respects_step_clamp():
     assert fit["bands"][0]["gain_db"] > 0 and fit["bands"][-1]["gain_db"] < 0
     assert fit["step_limited"]
     assert {e["band"] for e in fit["edits"]} <= set(range(1, 8))
-    assert set(fit["edits"][0]) == {"band", "freq_hz", "gain_db", "bw_q", "shape"}
+    assert set(fit["edits"][0]) == {
+        "band", "freq_hz", "gain_db", "bw_q", "shape", "target_width_norm", "delta_width_norm",
+    }
+    assert len(fit["width_param_targets"]) == len(fit["edits"])
 
 
 def test_fit_iterations_converge_within_total_clamp():
@@ -1037,3 +1040,260 @@ def test_modules_import_without_heavy_deps():
             "assert not bad, bad")
     r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
+
+
+# ---------------------------------------------------------------------------
+# Calibrated EQ2 width, live apply, multi-step convergence & _media_candidates
+# ---------------------------------------------------------------------------
+
+
+def test_eq2_width_calibration_landmarks_monotonicity_and_roundtrip():
+    # Exact landmarks on the calibrated log-Q curve.
+    assert ep.q_to_eq2_width(1.0) == pytest.approx(0.5, abs=1e-9)
+    assert ep.q_to_eq2_width(4.0) == pytest.approx(0.25, abs=1e-9)
+    assert ep.q_to_eq2_width(0.5) == pytest.approx(0.625, abs=1e-9)
+    assert ep.q_to_eq2_width(16.0) == pytest.approx(0.0, abs=1e-9)
+    assert ep.q_to_eq2_width(0.0625) == pytest.approx(1.0, abs=1e-9)
+
+    # Strictly monotonically decreasing: higher Q = narrower = lower normalized width.
+    qs = [0.1, 0.5, 0.707, 1.0, 1.5, 2.0, 4.0, 8.0]
+    widths = [ep.q_to_eq2_width(q) for q in qs]
+    assert all(b < a for a, b in zip(widths, widths[1:]))
+    for q, w in zip(qs, widths):
+        assert ep.eq2_width_to_q(w) == pytest.approx(q, rel=1e-6)
+
+    # Clamping at extremes & validation of bad values.
+    assert ep.q_to_eq2_width(100.0) == 0.0 and ep.q_to_eq2_width(0.001) == 1.0
+    assert ep.eq2_width_to_q(-0.2) == pytest.approx(16.0) and ep.eq2_width_to_q(1.5) == pytest.approx(0.0625)
+    for bad in (0.0, -1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            ep.q_to_eq2_width(bad)
+    for bad in (float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            ep.eq2_width_to_q(bad)
+
+
+def test_fit_eq2_bands_emits_width_targets_and_accepts_width_norm_input():
+    delta = _tilt_delta(1.5)
+    fit = ep.fit_eq2_bands(delta, current_bands=[{"band": 3, "freq_hz": 320.0, "gain_db": 0.0, "width_norm": 0.375}])
+    b3 = fit["bands"][2]
+    assert b3["before"]["bw_q"] == pytest.approx(2.0, abs=1e-3)
+    assert b3["before"]["width_norm"] == pytest.approx(0.375, abs=1e-4)
+    for row in fit["bands"]:
+        assert 0.0 <= row["target_width_norm"] <= 1.0
+        assert row["delta_width_norm"] == pytest.approx(
+            row["target_width_norm"] - row["before"]["width_norm"], abs=1e-4
+        )
+    assert fit["width_param_targets"]
+    first_w = fit["width_param_targets"][0]
+    assert first_w["param"] == f"Band {first_w['band']} width"
+    assert first_w["display"].endswith("%")
+
+
+class _LiveEQChain(FakeChain):
+    """FakeChain extended to store numeric normalized values for Band N width readback."""
+
+    def __init__(self, slots, unverified=()):
+        super().__init__(slots, unverified=unverified)
+        self.norm_values: dict[tuple[int, int], float] = {}
+
+    def call(self, action, **p):
+        self.calls.append((action, p))
+        if action == "mixer.fxSlots":
+            return {"slots": [{"slot": i, "plugin_id": i, "valid": True, "name": n, "enabled": True, "mix": 1.0}
+                              for i, n in enumerate(self.slots)]}
+        if action == "project.saveUndo":
+            return {"ok": True}
+        names = self.PARAMS[self.slots[p["slot"]]]
+        if action == "plugins.findParam":
+            needle = p["name_contains"].casefold()
+            return {"matches": [{"idx": i, "name": n, "value": self.norm_values.get((p["slot"], i), 0.5)}
+                                for i, n in enumerate(names) if needle in n.casefold()]}
+        key = (p["slot"], p["param"])
+        pname = names[p["param"]]
+        if action == "plugins.setParamValue":
+            self.shown[key] = p["target"]
+            return {"ok": True}
+        if action == "plugins.setParam":
+            val = float(p["value"])
+            self.norm_values[key] = val
+            if pname.endswith("type"):
+                self.shown[key] = self.SHAPES[round(val, 6)]
+            elif pname.endswith("width"):
+                self.shown[key] = f"{round(val * 100)}%"
+            return {"ok": True}
+        if action == "plugins.getParam":
+            good = pname not in self.unverified
+            shown = self.shown.get(key)
+            val = self.norm_values.get(key, 0.5)
+            if not good:
+                return {"value": 0.99, "value_string": "99%", "verified": False}
+            return {
+                "value": val,
+                "value_string": shown,
+                "verified": p.get("target") == shown if "target" in p else True,
+            }
+        raise AssertionError(action)
+
+
+def test_apply_eq2_plan_live_writes_gain_freq_and_calibrated_width_with_clamping():
+    chain = _LiveEQChain([_EQ, _LIM])
+    plan = {
+        "eq": {
+            "plugin": _EQ,
+            "edits": [
+                {
+                    "band": 1, "freq_hz": 60.0, "gain_db": 1.5, "bw_q": 0.707,
+                    "shape": "low_shelf", "target_width_norm": ep.q_to_eq2_width(0.707),
+                },
+                {
+                    # Extreme target_width_norm=0.02 should clamp safely to EQ2_WIDTH_SAFE_RANGE[0] (0.15).
+                    "band": 3, "freq_hz": 320.0, "gain_db": -2.0, "bw_q": 12.0,
+                    "shape": "peaking", "target_width_norm": 0.02,
+                },
+            ],
+        },
+        "limiter": {"plugin": _LIM, "ceiling_db": -1.4, "intersample_overshoot_db": 0.3},
+    }
+
+    res = ep.apply_eq2_plan_live(chain, plan, track=0, apply_width=True)
+    assert res["ok"] is True and res["applied"] is True and res["width_applied"] is True
+    # 2 bands * (type + freq + level + width) + 1 limiter ceiling = 9 writes
+    assert len(res["applied_edits"]) == 9
+    assert all(r["verified"] for r in res["applied_edits"])
+
+    w_rows = {r["band"]: r for r in res["applied_edits"] if r["param"].endswith("width")}
+    assert w_rows[1]["value"] == pytest.approx(ep.q_to_eq2_width(0.707), abs=1e-3)
+    assert w_rows[3]["value"] == pytest.approx(ep.EQ2_WIDTH_SAFE_RANGE[0], abs=1e-4)
+    assert w_rows[3]["clamped"] is True
+
+    # Readback helper reads frequencies, levels, widths (converted to bw_q) and limiter ceiling.
+    state = ep.read_eq2_limiter_state_live(chain, track=0)
+    assert state["readback"]["widths_read"] == 7
+    assert state["current_limiter_ceiling_db"] == pytest.approx(-1.4)
+    b3_live = next(b for b in state["current_bands"] if b["band"] == 3)
+    assert b3_live["width_norm"] == pytest.approx(ep.EQ2_WIDTH_SAFE_RANGE[0], abs=1e-4)
+    assert b3_live["bw_q"] == pytest.approx(ep.eq2_width_to_q(ep.EQ2_WIDTH_SAFE_RANGE[0]), abs=1e-2)
+
+    # Unverified width readback marks ok=False clearly.
+    bad_chain = _LiveEQChain([_EQ, _LIM], unverified={"Band 3 width"})
+    bad = ep.apply_eq2_plan_live(bad_chain, plan, track=0, apply_width=True)
+    assert bad["ok"] is False and "1 of 9" in bad["error"]
+
+
+def test_converge_eq2_master_multi_step_and_rollback_on_degradation_and_true_peak(tmp_path):
+    np, sf = _audio()
+    from scipy import signal
+
+    sr = 48000
+    rng = np.random.default_rng(11)
+    ref = rng.standard_normal((sr * 2, 2)).astype(np.float32) * 0.12
+    b_hi, a_hi = signal.butter(2, 2500.0, "high", fs=sr)
+    hi_part = signal.lfilter(b_hi, a_hi, ref, axis=0).astype(np.float32)
+
+    def write_mix(name: str, boost_db: float, scale: float = 1.0) -> Path:
+        p = tmp_path / name
+        mix = (ref + hi_part * (10 ** (boost_db / 20.0) - 1.0)) * scale
+        sf.write(str(p), mix, sr, subtype="FLOAT")
+        return p
+
+    ref_wav = tmp_path / "ref.wav"
+    sf.write(str(ref_wav), ref, sr, subtype="FLOAT")
+
+    wav_bad = write_mix("step0.wav", 6.0)
+    wav_mid = write_mix("step1.wav", 2.0)
+    wav_good = write_mix("step2.wav", 0.2)
+    wav_worse = write_mix("step_worse.wav", 9.0)
+
+    # 1. Happy path: step 1 & step 2 strictly improve and converge cleanly without rollback.
+    chain = _LiveEQChain([_EQ, _LIM])
+    saved_cps: list[str] = []
+    restored_cps: list[str] = []
+    caps = iter([wav_bad, wav_mid, wav_good])
+    safe_rep = {"true_peak_dbtp": -1.5, "sample_peak_dbfs": -1.7, "integrated_lufs": -12.0, "flags": []}
+
+    ok_res = ep.converge_eq2_master(
+        chain,
+        lambda: next(caps),
+        str(ref_wav),
+        max_iterations=3,
+        save_checkpoint_fn=saved_cps.append,
+        restore_checkpoint_fn=restored_cps.append,
+        report_fn=lambda p, t: safe_rep,
+    )
+    assert ok_res["ok"] is True and ok_res["rolled_back"] is False
+    assert ok_res["converged"] is True and ok_res["best_iteration"] == 2
+    assert ok_res["final_rms_error_db"] < ok_res["baseline_rms_error_db"]
+    assert len(saved_cps) == 3 and restored_cps == []
+
+    # 2. Spectral degradation on step 2 -> rolls back to step 1's best checkpoint!
+    chain2 = _LiveEQChain([_EQ, _LIM])
+    saved2, restored2 = [], []
+    caps2 = iter([wav_bad, wav_mid, wav_worse])
+
+    deg_res = ep.converge_eq2_master(
+        chain2,
+        lambda: next(caps2),
+        str(ref_wav),
+        max_iterations=3,
+        save_checkpoint_fn=saved2.append,
+        restore_checkpoint_fn=restored2.append,
+        report_fn=lambda p, t: safe_rep,
+    )
+    assert deg_res["ok"] is True and deg_res["rolled_back"] is True
+    assert deg_res["rollback_reason"] == "spectral_error_degraded"
+    assert deg_res["best_iteration"] == 1
+    assert restored2 == [saved2[1]]  # rolled back to step 1, NOT baseline!
+
+    # 3. True-peak overshoot on step 2 -> rolls back to step 1's best checkpoint!
+    chain3 = _LiveEQChain([_EQ, _LIM])
+    saved3, restored3 = [], []
+    caps3 = iter([wav_bad, wav_mid, wav_good])
+    reps3 = iter([
+        {"true_peak_dbtp": -1.4, "sample_peak_dbfs": -1.6, "integrated_lufs": -12.0, "flags": []},
+        {"true_peak_dbtp": -1.3, "sample_peak_dbfs": -1.5, "integrated_lufs": -11.5, "flags": []},
+        {"true_peak_dbtp": +0.6, "sample_peak_dbfs": -0.2, "integrated_lufs": -11.0, "flags": []},
+    ])
+
+    tp_res = ep.converge_eq2_master(
+        chain3,
+        lambda: next(caps3),
+        str(ref_wav),
+        max_iterations=3,
+        ceiling_dbtp=-1.0,
+        save_checkpoint_fn=saved3.append,
+        restore_checkpoint_fn=restored3.append,
+        report_fn=lambda p, t: next(reps3),
+    )
+    assert tp_res["ok"] is True and tp_res["rolled_back"] is True
+    assert tp_res["rollback_reason"] == "true_peak_overshoot"
+    assert tp_res["best_iteration"] == 1
+    assert restored3 == [saved3[1]]
+
+
+def test_media_candidates_emitted_when_pngs_are_written(tmp_path):
+    np, sf = _audio()
+    wav = _song(tmp_path, np, sf)
+    spec_path = tmp_path / "spec.png"
+    cmp_path = tmp_path / "cmp.png"
+
+    # In-memory renders have no on-disk media candidates.
+    mem_spec = ep.render_spectrogram_png(wav, width=128, height=96)
+    assert mem_spec["_media_candidates"] == []
+
+    # analyze_sections with PNG paths returns clean _media_candidates for MCP ImageContent.
+    out = ep.analyze_sections(
+        wav,
+        bpm=120,
+        bars_per_section=4,
+        spectrogram_png=spec_path,
+        comparison_png=cmp_path,
+    )
+    cands = out["_media_candidates"]
+    assert len(cands) == 2
+    by_kind = {c["kind"]: c for c in cands}
+    assert set(by_kind) == {"spectrogram_png", "comparison_png"}
+    assert Path(by_kind["spectrogram_png"]["path"]) == spec_path and spec_path.is_file()
+    assert Path(by_kind["comparison_png"]["path"]) == cmp_path and cmp_path.is_file()
+    assert by_kind["spectrogram_png"]["mime_type"] == "image/png"
+    assert ep.collect_media_candidates(out, out["renders"]["spectrogram"]) == cands  # deduplicated

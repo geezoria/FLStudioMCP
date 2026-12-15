@@ -2,18 +2,18 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.geezoria/flmcp",
   "title": "fLMCP — FL Studio",
-  "description": "FL Studio 2024–2026: 14 tools/253 capabilities, Patch Mine, FLP transactions, Session Console.",
+  "description": "FL Studio 2024–2026: 14 tools/273 capabilities, Patch Mine, FLP transactions, Session Console.",
   "repository": {
     "url": "https://github.com/geezoria/FLStudioMCP",
     "source": "github"
   },
   "websiteUrl": "https://github.com/geezoria/FLStudioMCP",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "packages": [
     {
       "registryType": "pypi",
       "identifier": "flmcp-studio",
-      "version": "1.0.1",
+      "version": "1.1.0",
       "runtimeHint": "uvx",
       "transport": { "type": "stdio" },
       "environmentVariables": [

@@ -3,7 +3,8 @@ name: Release
 # Push a tag vX.Y.Z (equal to the version in pyproject.toml) to publish:
 #   1. the wheel and sdist to PyPI (trusted publishing, environment "pypi"),
 #   2. server.json to the MCP Registry (GitHub OIDC, io.github.geezoria/*),
-#   3. a GitHub release with the wheel, the sdist and the Claude Desktop bundle.
+#   3. a GitHub release with the wheel, the sdist and both Claude Desktop bundles
+#      (core `flmcp-X.Y.Z.mcpb` and full-audio `flmcp-audio-X.Y.Z.mcpb`).
 
 on:
   push:
@@ -17,22 +18,83 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: The tag matches the package version
+      - name: The tag matches all release metadata versions
         run: |
-          version=$(python3 -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])")
-          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
-            echo "::error::tag $GITHUB_REF_NAME does not match pyproject version $version"
-            exit 1
-          fi
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          try:
+              import tomllib
+          except ModuleNotFoundError:  # Python 3.10 fallback for offline test execution
+              tomllib = None
+
+          def load_project_toml(path: Path) -> dict:
+              if tomllib is not None:
+                  with open(path, "rb") as fh:
+                      return tomllib.load(fh)["project"]
+              text = path.read_text(encoding="utf-8")
+              m_ver = re.search(r'(?m)^version\s*=\s*"([^"]+)"', text)
+              m_deps = re.search(r'(?ms)^dependencies\s*=\s*\[(.*?)\]\s*(?:#.*)?$', text)
+              deps = re.findall(r'"([^"]+)"', m_deps.group(1)) if m_deps else []
+              return {"version": m_ver.group(1) if m_ver else None, "dependencies": deps}
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          if not tag.startswith("v"):
+              print(f"::error::tag {tag} must start with v")
+              sys.exit(1)
+          ver = tag[1:]
+          errors = []
+
+          def check(label: str, actual: object) -> None:
+              if actual != ver:
+                  errors.append(f"{label} is {actual!r}, expected {ver!r}")
+
+          check("pyproject.toml", load_project_toml(Path("pyproject.toml"))["version"])
+
+          init_text = Path("src/fl_studio_mcp/__init__.py").read_text(encoding="utf-8")
+          m_init = re.search(r'(?m)^__version__\s*=\s*["\']([^"\']+)["\']', init_text)
+          check("src/fl_studio_mcp/__init__.py", m_init.group(1) if m_init else None)
+
+          bridge_text = Path("fl_bridge/device_FLStudioMCP.py").read_text(encoding="utf-8")
+          m_bridge = re.search(r'(?m)^BRIDGE_VERSION\s*=\s*["\']([^"\']+)["\']', bridge_text)
+          check("fl_bridge/device_FLStudioMCP.py BRIDGE_VERSION", m_bridge.group(1) if m_bridge else None)
+
+          srv = json.loads(Path("server.json").read_text(encoding="utf-8"))
+          check("server.json version", srv.get("version"))
+          for i, pkg in enumerate(srv.get("packages") or []):
+              check(f"server.json packages[{i}].version", pkg.get("version"))
+
+          for folder, pin in (("mcpb", f"flmcp-studio=={ver}"), ("mcpb-audio", f"flmcp-studio[audio]=={ver}")):
+              manifest = json.loads(Path(folder, "manifest.json").read_text(encoding="utf-8"))
+              check(f"{folder}/manifest.json", manifest.get("version"))
+              b_proj = load_project_toml(Path(folder, "pyproject.toml"))
+              check(f"{folder}/pyproject.toml", b_proj.get("version"))
+              deps = b_proj.get("dependencies") or []
+              if pin not in deps:
+                  errors.append(f"{folder}/pyproject.toml dependencies {deps!r} missing {pin!r}")
+
+          if errors:
+              for err in errors:
+                  print(f"::error::{err}")
+              sys.exit(1)
+          print(f"All release metadata matches tag {tag}")
+          PY
       - uses: astral-sh/setup-uv@v10.4.0
       - run: uv build
       - uses: actions/setup-node@v7
         with:
           node-version: 22
-      - name: Pack the Claude Desktop bundle
+      - name: Pack the Claude Desktop bundles
         run: |
           mkdir bundle
           npx -y @anthropic-ai/mcpb@2.1.2 pack mcpb "bundle/flmcp-${GITHUB_REF_NAME#v}.mcpb"
+          npx -y @anthropic-ai/mcpb@2.1.2 pack mcpb-audio "bundle/flmcp-audio-${GITHUB_REF_NAME#v}.mcpb"
+          test -s "bundle/flmcp-${GITHUB_REF_NAME#v}.mcpb"
+          test -s "bundle/flmcp-audio-${GITHUB_REF_NAME#v}.mcpb"
       - uses: actions/upload-artifact@v7
         with:
           name: dist

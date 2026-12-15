@@ -290,3 +290,184 @@ def test_export_native_ppq_color_muted_notes_and_overlap_warning(tmp_path, monke
     result = export(str(output), bpm=120, include_muted=True)
     assert (result["note_count"], result["skipped_muted_count"]) == (4, 0)
     assert (62, 0) in [(n["midi"], n["color"]) for n in midi_io.read_midi(output)["notes"]]
+
+
+def _vlq(value: int) -> bytes:
+    return midi_io._vlq(value)
+
+
+def _tempo_ev(delta: int, bpm: float) -> bytes:
+    us = round(60_000_000 / bpm)
+    return _vlq(delta) + b"\xff\x51\x03" + us.to_bytes(3, "big")
+
+
+def _meter_ev(delta: int, num: int, den: int) -> bytes:
+    return _vlq(delta) + bytes((0xff, 0x58, 4, num, den.bit_length() - 1, 24, 8))
+
+
+def _name_ev(delta: int, text: str) -> bytes:
+    raw = text.encode("utf-8")
+    return _vlq(delta) + b"\xff\x03" + _vlq(len(raw)) + raw
+
+
+def _prog_ev(delta: int, ch: int, prog: int) -> bytes:
+    return _vlq(delta) + bytes((0xc0 | ch, prog))
+
+
+def _note_ev(delta: int, ch: int, midi: int, vel: int, *, on: bool = True) -> bytes:
+    return _vlq(delta) + bytes(((0x90 if on else 0x80) | ch, midi, vel))
+
+
+def test_read_midi_multitrack_odd_meters_and_tempo_changes(tmp_path):
+    """Verify exact tick->bar conversion across 4/4 -> 3/4 -> 6/8 -> 7/8 and tempo shifts."""
+    ppq = 480
+    # Bar 0..2: 4/4 (2 bars = 3840 ticks) @ 120 BPM
+    # Bar 2..4: 3/4 (2 bars = 2880 ticks, tick 3840..6720) @ 140 BPM at tick 5280 (bar 3.0)
+    # Bar 4..5: 6/8 (1 bar  = 1440 ticks, tick 6720..8160)
+    # Bar 5..6: 7/8 (1 bar  = 1680 ticks, tick 8160..9840) @ 100 BPM
+    conductor = (
+        _name_ev(0, "Conductor")
+        + _tempo_ev(0, 120.0)
+        + _meter_ev(0, 4, 4)
+        + _meter_ev(3840, 3, 4)      # tick 3840 -> bar 2.0
+        + _tempo_ev(1440, 140.0)     # tick 5280 -> bar 3.0
+        + _meter_ev(1440, 6, 8)      # tick 6720 -> bar 4.0
+        + _meter_ev(1440, 7, 8)      # tick 8160 -> bar 5.0
+        + _tempo_ev(0, 100.0)        # tick 8160 -> bar 5.0
+        + EOT
+    )
+    # Track 1: Piano (ch 0, prog 0), includes a note crossing 4/4 -> 3/4 boundary and a full 7/8 bar note!
+    piano = (
+        _name_ev(0, "Grand Piano")
+        + _prog_ev(0, 0, 0)
+        # Note 1: starts at bar 1.5 (tick 2880, half bar before 3/4), ends at bar 2.5 (tick 3840 + 720 = 4560)
+        + _note_ev(2880, 0, 60, 100, on=True)
+        + _note_ev(1680, 0, 60, 0, on=False)
+        # Note 2: starts at bar 5.0 (tick 8160, 7/8), lasts full 7/8 bar (1680 ticks -> bar 6.0)
+        + _note_ev(3600, 0, 64, 127, on=True)
+        + _note_ev(1680, 0, 64, 0, on=False)
+        + EOT
+    )
+    # Track 2: Bass (ch 1, prog 33)
+    bass = (
+        _name_ev(0, "Electric Bass")
+        + _prog_ev(0, 1, 33)
+        + _note_ev(0, 1, 36, 110, on=True)
+        + _note_ev(1920, 1, 36, 0, on=False)   # bar 0.0..1.0 in 4/4
+        + _note_ev(4800, 1, 41, 90, on=True)   # tick 6720 = bar 4.0 (6/8)
+        + _note_ev(1440, 1, 41, 0, on=False)   # tick 8160 = bar 5.0 (length = 1.0 bar in 6/8)
+        + EOT
+    )
+    # Track 3: Drums (ch 9, GM drum channel)
+    drums = (
+        _name_ev(0, "Drum Kit")
+        + _note_ev(0, 9, 36, 120, on=True)
+        + _note_ev(240, 9, 36, 0, on=False)
+        + _note_ev(240, 9, 38, 100, on=True)
+        + _note_ev(240, 9, 38, 0, on=False)
+        + EOT
+    )
+
+    path = tmp_path / "odd_meters.mid"
+    path.write_bytes(_file(conductor, piano, bass, drums, fmt=1, ppq=ppq))
+
+    res = midi_io.read_midi_multitrack(path)
+    assert res["format"] == 1
+    assert res["ppq"] == 480
+    assert res["initial_bpm"] == pytest.approx(120.0, rel=1e-4)
+    assert res["total_bars"] == pytest.approx(6.0)
+
+    assert len(res["tempo_map"]) == 3
+    assert [t["tick"] for t in res["tempo_map"]] == [0, 5280, 8160]
+    assert [t["bar"] for t in res["tempo_map"]] == pytest.approx([0.0, 3.0, 5.0])
+    assert [t["bpm"] for t in res["tempo_map"]] == pytest.approx([120.0, 140.0, 100.0], rel=1e-3)
+
+    assert res["time_signature_map"] == [
+        {"tick": 0, "bar": 0.0, "numerator": 4, "denominator": 4},
+        {"tick": 3840, "bar": 2.0, "numerator": 3, "denominator": 4},
+        {"tick": 6720, "bar": 4.0, "numerator": 6, "denominator": 8},
+        {"tick": 8160, "bar": 5.0, "numerator": 7, "denominator": 8},
+    ]
+
+    assert len(res["tracks"]) == 4
+    t_cond, t_piano, t_bass, t_drums = res["tracks"]
+    assert t_cond["track_index"] == 0 and t_cond["name"] == "Conductor" and t_cond["note_count"] == 0
+    assert t_cond["channels"] == [] and t_cond["is_drum"] is False
+
+    assert t_piano["track_index"] == 1 and t_piano["name"] == "Grand Piano"
+    assert t_piano["channels"] == [0] and t_piano["program"] == 0 and t_piano["is_drum"] is False
+    assert t_piano["note_count"] == 2
+    assert t_piano["notes"][0]["midi"] == 60
+    assert t_piano["notes"][0]["start_bar"] == pytest.approx(1.5)
+    assert t_piano["notes"][0]["length_bars"] == pytest.approx(1.0)
+    assert t_piano["notes"][0]["start_tick"] == 2880 and t_piano["notes"][0]["length_ticks"] == 1680
+    assert t_piano["notes"][0]["velocity"] == pytest.approx(100 / 127)
+    assert t_piano["notes"][1]["start_bar"] == pytest.approx(5.0)
+    assert t_piano["notes"][1]["length_bars"] == pytest.approx(1.0)
+    assert t_piano["notes"][1]["start_tick"] == 8160 and t_piano["notes"][1]["length_ticks"] == 1680
+
+    assert t_bass["program"] == 33 and t_bass["channels"] == [1] and t_bass["is_drum"] is False
+    assert [n["start_bar"] for n in t_bass["notes"]] == pytest.approx([0.0, 4.0])
+    assert [n["length_bars"] for n in t_bass["notes"]] == pytest.approx([1.0, 1.0])
+
+    assert t_drums["channels"] == [9] and t_drums["is_drum"] is True and t_drums["note_count"] == 2
+
+
+def test_read_midi_multitrack_format_0_and_defaults(tmp_path):
+    """Format 0 multi-channel track preserves channel programs and applies 120 BPM / 4/4 defaults."""
+    ppq = 96
+    # No tempo or meter meta events -> defaults to 120 BPM, 4/4.
+    track = (
+        _name_ev(0, "Combined")
+        + _prog_ev(0, 0, 4)    # Electric Piano 1
+        + _prog_ev(0, 2, 81)   # Sawtooth Lead
+        + _note_ev(0, 0, 60, 100, on=True)
+        + _note_ev(0, 9, 36, 127, on=True)
+        + _note_ev(96, 0, 60, 0, on=False)
+        + _note_ev(0, 9, 36, 0, on=False)
+        + _note_ev(0, 2, 72, 95, on=True)
+        + _note_ev(288, 2, 72, 0, on=False)
+        + EOT
+    )
+    path = tmp_path / "fmt0.mid"
+    path.write_bytes(_file(track, fmt=0, ppq=ppq))
+
+    res = midi_io.read_midi_multitrack(path)
+    assert res["format"] == 0 and res["ppq"] == 96
+    assert res["initial_bpm"] == pytest.approx(120.0)
+    assert res["tempo_map"] == [{"tick": 0, "bar": 0.0, "bpm": 120.0}]
+    assert res["time_signature_map"] == [{"tick": 0, "bar": 0.0, "numerator": 4, "denominator": 4}]
+    assert res["total_bars"] == pytest.approx(1.0)
+    assert len(res["tracks"]) == 1
+    tr = res["tracks"][0]
+    assert tr["channels"] == [0, 2, 9]
+    assert tr["is_drum"] is False  # mixed multi-channel track
+    assert tr["program"] == 4
+    assert tr["channel_programs"] == {0: 4, 2: 81}
+    assert tr["note_count"] == 3
+    assert [n["channel"] for n in tr["notes"]] == [0, 9, 2]
+
+    # Implicit tick-0 tempo/meter prepended when first events appear after tick 0.
+    delayed = _tempo_ev(384, 150.0) + _meter_ev(0, 3, 4) + _note_ev(0, 0, 60, 100) + _note_ev(288, 0, 60, 0, on=False) + EOT
+    p2 = tmp_path / "delayed.mid"
+    p2.write_bytes(_file(delayed, fmt=0, ppq=96))
+    r2 = midi_io.read_midi_multitrack(p2)
+    assert r2["initial_bpm"] == pytest.approx(120.0)
+    assert [e["tick"] for e in r2["tempo_map"]] == [0, 384]
+    assert r2["tempo_map"][1]["bar"] == pytest.approx(1.0)
+    assert r2["time_signature_map"] == [
+        {"tick": 0, "bar": 0.0, "numerator": 4, "denominator": 4},
+        {"tick": 384, "bar": 1.0, "numerator": 3, "denominator": 4},
+    ]
+    assert r2["tracks"][0]["notes"][0]["start_bar"] == pytest.approx(1.0)
+    assert r2["tracks"][0]["notes"][0]["length_bars"] == pytest.approx(1.0)
+    assert r2["total_bars"] == pytest.approx(2.0)
+
+
+def test_read_midi_multitrack_rejects_corrupt_and_missing(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        midi_io.read_midi_multitrack(tmp_path / "missing.mid")
+    bad = tmp_path / "smpte.mid"
+    bad.write_bytes(_file(EOT, fmt=0, ppq=0xe728))
+    with pytest.raises(ValueError, match="SMPTE"):
+        midi_io.read_midi_multitrack(bad)

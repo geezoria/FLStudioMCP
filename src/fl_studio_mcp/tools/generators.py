@@ -8,6 +8,10 @@ drop in a full beat or progression without reasoning about MIDI numbers.
 from __future__ import annotations
 
 import random
+import re
+import tempfile
+import time
+from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from pydantic import Field
@@ -20,6 +24,48 @@ from .piano_roll import _PRChannelDesc
 _GenChannelDesc = "0-based global Channel Rack index whose Piano Roll will receive the generated notes."
 _GenPatternDesc = "Optional 1-based pattern index to select before writing; omit/None to write into the currently selected pattern."
 _GenClearDesc = "If True (default), clear existing notes in the target Piano Roll before writing; set False to append."
+
+
+def _ensure_pcm_wav(path: Path) -> Path:
+    """Convert an IEEE-float WAV to 16-bit PCM in-place so stdlib `wave`, `mcp_ux`, and Session Console can inline it."""
+    import array
+    import os
+    import sys
+    import wave
+
+    try:
+        with wave.open(str(path), "rb") as wf:
+            if wf.getcomptype() == "NONE" and wf.getsampwidth() in (1, 2, 3, 4):
+                return path
+    except (wave.Error, EOFError, OSError):
+        pass
+    try:
+        from ..kit_builder import _read_wav_frames
+
+        left, right, rate = _read_wav_frames(path, max_sec=60.0)
+        if not left:
+            return path
+        if left is right:
+            pcm = array.array("h", (int(max(-32767, min(32767, round(v * 32767.0)))) for v in left))
+            channels = 1
+        else:
+            pcm = array.array("h", [0] * (2 * len(left)))
+            for i, (lv, rv) in enumerate(zip(left, right)):
+                pcm[2 * i] = int(max(-32767, min(32767, round(lv * 32767.0))))
+                pcm[2 * i + 1] = int(max(-32767, min(32767, round(rv * 32767.0))))
+            channels = 2
+        if sys.byteorder != "little":
+            pcm.byteswap()
+        tmp = path.with_name(f".{path.name}.pcm.tmp")
+        with wave.open(str(tmp), "wb") as wf:
+            wf.setnchannels(channels)
+            wf.setsampwidth(2)
+            wf.setframerate(int(rate))
+            wf.writeframes(pcm.tobytes())
+        os.replace(tmp, path)
+    except Exception:
+        pass
+    return path
 
 
 def _emit_notes_to_piano_roll(notes_bars: list[dict], clear_first: bool = True,
@@ -835,3 +881,247 @@ def register(tools: ToolRegistrar) -> None:
             pattern=pattern,
         )
         return {**res, "ok": bool(emit.get("ok")), "dry_run": False, "emit": emit}
+
+    @tools.write("Generate Companion Takes and Variations", destructive=True)
+    def gen_compose_variations(
+        role: Annotated[
+            Literal["bass_locked", "countermelody", "harmony_pad", "drum_variation"],
+            Field(description="Musical companion part role to generate variations for: 'bass_locked', 'countermelody', 'harmony_pad', or 'drum_variation'."),
+        ],
+        count: Annotated[
+            int,
+            Field(description="Number of distinct takes to generate (2..6, default 3)."),
+        ] = 3,
+        target_channel: Annotated[
+            int | None,
+            Field(description="Optional 0-based destination Channel Rack index to stage each take into its own pattern (`<role>_v1..vN`) when `dry_run=False`. Omit to generate takes without staging into FL Studio."),
+        ] = None,
+        source_channel: Annotated[
+            int | None,
+            Field(description="Optional 0-based Channel Rack index to read harmonic/melodic/drum context from FL Studio's Piano Roll when `source_notes` is omitted."),
+        ] = None,
+        kick_channel: Annotated[
+            int | None,
+            Field(description="Optional 0-based Channel Rack index of a Kick/Drum track to lock `'bass_locked'` onsets against when `kick_notes` is omitted."),
+        ] = None,
+        source_notes: Annotated[
+            list[dict[str, Any]] | None,
+            Field(description="Optional explicit source chord/melody/drum note list (`midi`, `time_bars`, `duration_bars`, `velocity`) to compose against offline without reading FL Studio."),
+        ] = None,
+        kick_notes: Annotated[
+            list[dict[str, Any]] | None,
+            Field(description="Optional explicit kick/drum note list for `'bass_locked'` rhythm locking offline."),
+        ] = None,
+        bars: Annotated[
+            int,
+            Field(description="Target phrase length in project bars (1..64, default 4)."),
+        ] = 4,
+        density: Annotated[
+            float,
+            Field(description="Center note density between 0.05 and 1.0 (default 0.6; individual takes spread around this value)."),
+        ] = 0.6,
+        seed_base: Annotated[
+            int,
+            Field(description="Base integer random seed for deterministic variation generation (`seed_base + i` per take, default 100)."),
+        ] = 100,
+        pattern: Annotated[
+            int | None,
+            Field(description="Optional 1-based base pattern index to clone for each staged take (and to read `source_channel`/`kick_channel` from); omit to create fresh patterns."),
+        ] = None,
+        key: Annotated[
+            str | None,
+            Field(description="Optional fallback musical key root (e.g. 'A', 'F#', 'C') used when neither `source_notes` nor `source_channel` provides notes."),
+        ] = None,
+        scale: Annotated[
+            str,
+            Field(description="Fallback musical scale ('minor' default, or 'major') used when composing without source notes."),
+        ] = "minor",
+        audition: Annotated[
+            bool,
+            Field(description="If True and takes are staged (`dry_run=False` with `target_channel`), audition each take via FL Studio playback + live loopback capture and attach WAV previews in `_media` and Session Console (default False)."),
+        ] = False,
+        output_dir: Annotated[
+            str | None,
+            Field(description="Optional directory to write captured audition WAV files when `audition=True`; omit to write into `<tempdir>/fLMCP_takes`."),
+        ] = None,
+        dry_run: Annotated[
+            bool,
+            Field(description="If True, generate and register takes without creating FL patterns or staging notes; False (default) stages each take when `target_channel` is supplied."),
+        ] = False,
+    ) -> dict[str, Any]:
+        """Generate 2–6 genuinely distinct companion part takes (`bass_locked`, `countermelody`, `harmony_pad`, `drum_variation`), optionally stage each into its own FL Studio pattern and audition via live capture.
+
+        Reads harmonic/drum context from `source_notes` (offline) or `source_channel` (live FL Piano Roll),
+        creates distinct takes with varied seeds, densities, and musical treatments, stages them via
+        `file_bridge` when `dry_run=False` and `target_channel` is given, optionally records live audition
+        clips (`_media`), and updates the Session Console Takes panel (`session_console.record_takes`).
+        """
+        from .. import session_console, variations
+
+        src = source_notes
+        if src is None and source_channel is not None:
+            res = stage_and_run(
+                [{"action": "export_only"}],
+                channel=source_channel,
+                pattern=pattern,
+                require_target=True,
+            )
+            if not res.get("ok"):
+                return res
+            src = (res.get("state") or {}).get("notes") or []
+
+        kicks = kick_notes
+        if kicks is None and kick_channel is not None:
+            kres = stage_and_run(
+                [{"action": "export_only"}],
+                channel=kick_channel,
+                pattern=pattern,
+                require_target=True,
+            )
+            if not kres.get("ok"):
+                return kres
+            kicks = (kres.get("state") or {}).get("notes") or []
+
+        stage_live = (not dry_run) and (target_channel is not None)
+        bridge = get_client() if stage_live else None
+
+        def _stage_take(notes: list[dict[str, Any]], *, channel: int | None = None, pattern: int | None = None) -> dict[str, Any]:
+            return _emit_notes_to_piano_roll(notes, clear_first=True, channel=channel, pattern=pattern)
+
+        capture_fn = None
+        # The takes store keeps only its own keys, so provenance is attached to the
+        # returned takes afterwards, matched by (label, seed).
+        take_provenance: dict[tuple[str, Any], dict[str, Any]] = {}
+        if audition:
+            def _capture_take(take: dict[str, Any], *, output_dir: Path | None = None) -> dict[str, Any]:
+                from ..live_audio import capture_live
+
+                assert bridge is not None
+                dest_dir = Path(output_dir) if output_dir is not None else Path(tempfile.gettempdir()) / "fLMCP_takes"
+                dest_dir.mkdir(parents=True, exist_ok=True)
+                safe = re.sub(r"[^A-Za-z0-9._-]+", "_", str(take.get("label") or "take")).strip("_") or "take"
+                wav_path = dest_dir / f"{safe}_s{take.get('seed', 0)}.wav"
+
+                status: dict[str, Any] = {}
+                try:
+                    st = bridge.call("transport.status")
+                    if isinstance(st, dict):
+                        status = st
+                except Exception:
+                    pass
+                # transport.status reports the tempo as "bpm"; "tempo" is the legacy key.
+                tempo_val = status.get("bpm") or status.get("tempo") or 120.0
+                tempo = (
+                    float(tempo_val)
+                    if isinstance(tempo_val, (int, float)) and not isinstance(tempo_val, bool) and float(tempo_val) >= 20.0
+                    else 120.0
+                )
+                cap_sec = max(1.0, min(8.0, float(bars) * 4.0 * 60.0 / tempo))
+
+                was_playing = bool(status.get("is_playing"))
+                prev_loop_mode = status.get("loop_mode")
+                prev_position = status.get("position_ticks")
+                prev_pattern: int | None = None
+                try:
+                    cur = bridge.call("patterns.current")
+                    if isinstance(cur, dict) and isinstance(cur.get("index"), int) and cur["index"] >= 1:
+                        prev_pattern = int(cur["index"])
+                except Exception:
+                    prev_pattern = None
+                changed_mode = False
+                changed_pattern = False
+                started = False
+                try:
+                    if was_playing:
+                        bridge.call("transport.stop")
+                    pat_idx = take.get("pattern_index")
+                    if pat_idx is not None:
+                        changed_pattern = True
+                        bridge.call("patterns.select", index=int(pat_idx))
+                    if prev_loop_mode != "pattern":
+                        try:
+                            bridge.call("transport.setLoopMode", mode="pattern")
+                            changed_mode = True
+                        except Exception:
+                            pass
+                    try:
+                        bridge.call("transport.setPosition", unit="ticks", position=0)
+                    except Exception:
+                        pass
+                    bridge.call("transport.start")
+                    started = True
+                    time.sleep(0.08)
+                    # Only FL Studio's own audio may become a take preview.
+                    cap = capture_live(cap_sec, output_path=wav_path, strict_fl_only=True)
+                finally:
+                    if started:
+                        try:
+                            bridge.call("transport.stop")
+                        except Exception:
+                            pass
+                    if changed_mode and prev_loop_mode:
+                        try:
+                            bridge.call("transport.setLoopMode", mode=str(prev_loop_mode))
+                        except Exception:
+                            pass
+                    if changed_pattern and prev_pattern is not None:
+                        try:
+                            bridge.call("patterns.select", index=prev_pattern)
+                        except Exception:
+                            pass
+                    if isinstance(prev_position, (int, float)) and not isinstance(prev_position, bool):
+                        try:
+                            bridge.call("transport.setPosition", unit="ticks", position=int(prev_position))
+                        except Exception:
+                            pass
+                    if was_playing:
+                        try:
+                            bridge.call("transport.start")
+                        except Exception:
+                            pass
+
+                saved = Path(cap.get("path") or wav_path)
+                if saved.is_file():
+                    _ensure_pcm_wav(saved)
+                prov = cap.get("capture_provenance")
+                if isinstance(prov, dict):
+                    take["capture_provenance"] = prov
+                    take_provenance[(str(take.get("label") or ""), take.get("seed"))] = prov
+                out_cap: dict[str, Any] = {"ok": True, "path": str(saved)}
+                if isinstance(prov, dict):
+                    out_cap["capture_provenance"] = prov
+                return out_cap
+
+            capture_fn = _capture_take
+
+        result = variations.generate_compose_variations(
+            role=role,
+            count=count,
+            source_notes=src,
+            kick_notes=kicks,
+            bars=bars,
+            density=density,
+            seed_base=seed_base,
+            call_bridge=bridge,
+            stage_notes_fn=_stage_take if stage_live else None,
+            capture_fn=capture_fn,
+            target_channel=target_channel,
+            base_pattern=pattern,
+            output_dir=output_dir,
+            dry_run=dry_run,
+            key=key,
+            scale=scale,
+        )
+        if audition and not dry_run and target_channel is None:
+            result.setdefault("warnings", []).append(
+                "audition=True requires target_channel to stage patterns in FL Studio."
+            )
+        if take_provenance:
+            for take in result.get("takes") or []:
+                if isinstance(take, dict):
+                    prov = take_provenance.get((str(take.get("label") or ""), take.get("seed")))
+                    if prov is not None:
+                        take["capture_provenance"] = prov
+        if isinstance(result.get("console_takes"), list):
+            session_console.record_takes(result["console_takes"])
+        return result

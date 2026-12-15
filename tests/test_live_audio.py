@@ -9,7 +9,6 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-import soundfile as sf
 
 from fl_studio_mcp import live_audio, loudness, win_process_loopback as wpl
 from fl_studio_mcp.tools import audio as audio_tools, mixer as mixer_tools
@@ -18,9 +17,9 @@ from test_fl_windows import Registrar
 
 def _write_sine(path: Path, freq_hz: float, amp: float = 0.25, sr: int = 48000, seconds: float = 1.0) -> Path:
     t = np.arange(int(sr * seconds), dtype=np.float64) / sr
-    wave = (amp * np.sin(2.0 * math.pi * freq_hz * t)).astype(np.float32)
-    stereo = np.column_stack([wave, wave])
-    sf.write(str(path), stereo, sr, subtype="FLOAT")
+    wave = (amp * np.sin(2.0 * math.pi * freq_hz * t)).astype("<f4")
+    stereo = np.ascontiguousarray(np.column_stack([wave, wave]), dtype="<f4")
+    live_audio.write_float32_wav(path, stereo.tobytes(), sr, 2)
     return path
 
 
@@ -486,3 +485,205 @@ def test_activation_timeout_releases_the_operation_and_keeps_only_the_handler(mo
     handler._vtbl.Release(handler.pointer)
     assert handler not in wpl._ACTIVE_HANDLERS and handler.event is None
     assert released == [0xABC]
+
+
+# --- Strict FL-only capture provenance (live_audio + mac_audio_tap) ---------------
+
+
+def test_measure_signal_quality_audio_clipping_silence_and_fallback(tmp_path):
+    tone = _write_sine(tmp_path / "tone.wav", 440.0, amp=0.25, seconds=0.5)
+    q_tone = live_audio.measure_signal_quality(tone)
+    assert q_tone["usable"] is True
+    assert q_tone["clipping_samples"] == 0
+    assert -16.0 < q_tone["rms_db"] < -14.0
+    assert -12.5 < q_tone["peak_db"] < -11.5
+    assert q_tone["silence_ratio"] < 0.05
+
+    clipped = _write_sine(tmp_path / "clip.wav", 440.0, amp=1.2, seconds=0.5)
+    q_clip = live_audio.measure_signal_quality(clipped)
+    assert q_clip["usable"] is True
+    assert q_clip["clipping_samples"] > 100
+    assert q_clip["peak_db"] > 0.0
+
+    silent = _write_sine(tmp_path / "silent.wav", 440.0, amp=0.0, seconds=0.5)
+    q_silent = live_audio.measure_signal_quality(silent)
+    assert q_silent["usable"] is False
+    assert q_silent["rms_db"] is None and q_silent["peak_db"] is None
+    assert q_silent["silence_ratio"] == 1.0 and q_silent["clipping_samples"] == 0
+
+    # Non-WAV / mocked bytes gracefully honor silent_hint.
+    dummy = tmp_path / "dummy.wav"
+    dummy.write_bytes(b"process")
+    assert live_audio.measure_signal_quality(dummy, silent_hint=False)["usable"] is True
+    assert live_audio.measure_signal_quality(dummy, silent_hint=True)["usable"] is False
+
+
+def test_capture_live_reports_provenance_and_strict_fl_only_windows(tmp_path, monkeypatch):
+    wav_path = tmp_path / "isolated.wav"
+
+    def real_process_wav(seconds, output_path, *, pid=None, sample_rate=48000):
+        _write_sine(Path(output_path), 220.0, amp=0.3, sr=sample_rate, seconds=0.5)
+        return {
+            "ok": True,
+            "backend": "wasapi_process_loopback",
+            "path": str(output_path),
+            "isolated_pid": pid,
+            "silent_capture": False,
+        }
+
+    fakes = _Loopbacks(monkeypatch, process_silent=False)
+    monkeypatch.setattr(wpl, "capture_windows_process_loopback", real_process_wav)
+
+    res = live_audio.capture_live(1.0, output_path=wav_path, backend="auto", strict_fl_only=True)
+    prov = res["capture_provenance"]
+    assert prov["backend"] == "wasapi_process_loopback"
+    assert prov["isolated_to_fl"] is True
+    assert prov["fl_pid"] == 4321
+    assert prov["fallback_used"] is False
+    assert prov["fallback_reason"] is None
+    assert prov["signal_quality"]["usable"] is True
+    assert prov["signal_quality"]["rms_db"] is not None
+    assert prov["signal_quality"]["clipping_samples"] == 0
+    assert fakes.endpoint_calls == []
+
+    # Explicit unisolated backends are refused under strict_fl_only=True.
+    for bad_kw in (
+        {"backend": "wasapi"},
+        {"backend": "input"},
+        {"backend": "auto", "device": "Speakers"},
+    ):
+        with pytest.raises(RuntimeError, match="strict_fl_only=True"):
+            live_audio.capture_live(1.0, output_path=tmp_path / "bad.wav", strict_fl_only=True, **bad_kw)
+    assert fakes.endpoint_calls == []
+
+
+def test_strict_fl_only_refuses_fallback_on_process_failure_and_multiple_fls(tmp_path, monkeypatch):
+    fakes = _Loopbacks(monkeypatch, process_silent=False)
+
+    # 1. Process loopback failure -> refused under strict_fl_only=True, graceful fallback under False.
+    monkeypatch.setattr(
+        wpl,
+        "capture_windows_process_loopback",
+        lambda *a, **k: (_ for _ in ()).throw(OSError("activation denied")),
+    )
+    with pytest.raises(RuntimeError, match="strict_fl_only=True refused fallback"):
+        live_audio.capture_live(1.0, output_path=tmp_path / "strict_err.wav", backend="auto", strict_fl_only=True)
+    assert fakes.endpoint_calls == []
+
+    fb = live_audio.capture_live(1.0, output_path=tmp_path / "fb.wav", backend="auto", strict_fl_only=False)
+    assert fb["capture_provenance"]["isolated_to_fl"] is False
+    assert fb["capture_provenance"]["fallback_used"] is True
+    assert "activation denied" in (fb["capture_provenance"]["fallback_reason"] or "")
+    assert len(fakes.endpoint_calls) == 1
+
+    # 2. Multiple ambiguous FL Studio instances -> refused with PIDs listed under strict_fl_only=True.
+    monkeypatch.setattr(wpl, "find_fl_pid_windows", wpl.__dict__["find_fl_pid_windows"])
+    monkeypatch.undo()
+    monkeypatch.setattr(live_audio.sys, "platform", "win32")
+    monkeypatch.setattr(wpl.sys, "platform", "win32")
+    monkeypatch.setattr(wpl, "process_loopback_available", lambda: True)
+    monkeypatch.setattr(
+        wpl,
+        "_toolhelp_processes",
+        lambda: [(1001, 4, "FL64.exe"), (2002, 4, "FL64.exe")],
+    )
+    endpoint_called = []
+    monkeypatch.setattr(
+        live_audio,
+        "capture_wasapi_loopback",
+        lambda s, p, d=None: endpoint_called.append(p) or {
+            "ok": True, "backend": "wasapi_loopback", "path": str(p), "silent_capture": False,
+        },
+    )
+    with pytest.raises(RuntimeError, match=r"1001.*2002"):
+        live_audio.capture_live(1.0, output_path=tmp_path / "multi.wav", backend="auto", strict_fl_only=True)
+    assert endpoint_called == []
+
+    # Under strict_fl_only=False, fallback proceeds and records why in capture_provenance.
+    fb_multi = live_audio.capture_live(1.0, output_path=tmp_path / "multi_fb.wav", backend="auto", strict_fl_only=False)
+    assert len(endpoint_called) == 1
+    assert fb_multi["capture_provenance"]["fallback_used"] is True
+    assert "1001" in (fb_multi["capture_provenance"]["fallback_reason"] or "")
+
+
+def test_mac_coreaudio_tap_strict_fl_only_and_provenance(tmp_path, monkeypatch):
+    import json
+    import subprocess
+    from fl_studio_mcp import mac_audio_tap
+
+    fake_bin = tmp_path / "flmcp_tap_bin"
+    fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    monkeypatch.setattr(mac_audio_tap.sys, "platform", "darwin")
+    monkeypatch.setattr(live_audio.sys, "platform", "darwin")
+    monkeypatch.setattr(mac_audio_tap, "coreaudio_tap_available", lambda: True)
+    monkeypatch.setattr(mac_audio_tap, "_ensure_tap_binary", lambda: fake_bin)
+
+    def make_fake_run(forced_iso_pid: int | None = None):
+        def fake_run(cmd, **kwargs):
+            out_wav = Path(cmd[2])
+            _write_sine(out_wav, 440.0, amp=0.25, seconds=0.4)
+            iso = int(cmd[3]) if forced_iso_pid is None else forced_iso_pid
+            payload = {
+                "ok": True,
+                "sample_rate": 48000,
+                "channels": 2,
+                "captured_frames": 19200,
+                "isolated_pid": iso,
+                "silent_capture": False,
+            }
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(payload) + "\n", "")
+        return fake_run
+
+    # 1. Single OsxFL process -> isolated provenance.
+    monkeypatch.setattr(mac_audio_tap, "_find_fl_macos_pids", lambda: [4242])
+    monkeypatch.setattr(mac_audio_tap.subprocess, "run", make_fake_run())
+    out = mac_audio_tap.capture_coreaudio_tap(1.0, tmp_path / "mac_ok.wav", strict_fl_only=True)
+    prov = out["capture_provenance"]
+    assert prov["backend"] == "coreaudio_tap"
+    assert prov["isolated_to_fl"] is True
+    assert prov["fl_pid"] == 4242
+    assert prov["fallback_used"] is False
+    assert prov["signal_quality"]["usable"] is True
+
+    # 2. Multiple OsxFL processes -> strict_fl_only refuses global tap.
+    monkeypatch.setattr(mac_audio_tap, "_find_fl_macos_pids", lambda: [111, 222])
+    with pytest.raises(RuntimeError, match=r"111.*222"):
+        mac_audio_tap.capture_coreaudio_tap(1.0, tmp_path / "mac_multi.wav", strict_fl_only=True)
+
+    # 3. No OsxFL running -> strict_fl_only refuses; non-strict falls back to global tap with provenance.
+    monkeypatch.setattr(mac_audio_tap, "_find_fl_macos_pids", lambda: [])
+    with pytest.raises(RuntimeError, match="strict_fl_only=True refuses fallback"):
+        mac_audio_tap.capture_coreaudio_tap(1.0, tmp_path / "mac_none.wav", strict_fl_only=True)
+
+    global_res = mac_audio_tap.capture_coreaudio_tap(1.0, tmp_path / "mac_global.wav", strict_fl_only=False)
+    assert global_res["capture_provenance"]["isolated_to_fl"] is False
+    assert global_res["capture_provenance"]["fallback_used"] is True
+    assert "not found" in (global_res["capture_provenance"]["fallback_reason"] or "")
+
+    # 4. Helper silently dropped to isolated_pid=0 -> strict_fl_only refuses & does not write target file.
+    monkeypatch.setattr(mac_audio_tap, "_find_fl_macos_pids", lambda: [4242])
+    monkeypatch.setattr(mac_audio_tap.subprocess, "run", make_fake_run(forced_iso_pid=0))
+    untouched = tmp_path / "should_not_exist.wav"
+    with pytest.raises(RuntimeError, match="could not isolate FL Studio PID 4242"):
+        mac_audio_tap.capture_coreaudio_tap(1.0, untouched, strict_fl_only=True)
+    assert not untouched.exists()
+
+    # 5. capture_live(strict_fl_only=True) on macOS refuses BlackHole input fallback on CoreAudio tap failure.
+    monkeypatch.setattr(
+        mac_audio_tap,
+        "capture_coreaudio_tap",
+        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("TCC denied")),
+    )
+    monkeypatch.setattr(
+        live_audio,
+        "list_input_loopback_devices",
+        lambda: [{"index": 1, "name": "BlackHole 2ch", "looks_like_loopback": True}],
+    )
+    with pytest.raises(RuntimeError, match="TCC denied"):
+        live_audio.capture_live(1.0, output_path=tmp_path / "mac_strict.wav", backend="auto", strict_fl_only=True)
+
+    # 6. Unsupported OS refuses strict_fl_only=True.
+    monkeypatch.setattr(live_audio.sys, "platform", "linux")
+    with pytest.raises(RuntimeError, match="strict_fl_only=True"):
+        live_audio.capture_live(1.0, output_path=tmp_path / "linux.wav", backend="auto", strict_fl_only=True)

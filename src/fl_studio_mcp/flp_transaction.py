@@ -5,7 +5,10 @@ Two speeds:
 * **Fast:** `queue()` only records structural operations in memory. Nothing touches
   disk.
 * **Slow:** `preview()` compiles the queue against a snapshot of the project into a
-  temporary folder and diffs it. `commit()` compiles again, verifies the result by
+  temporary folder and diffs it. Additive ops (channels, patterns, clips, markers...)
+  are folded into one `flp_builder.build_flp` call; the surgical edits
+  (`SURGICAL_OPS`: move, delete or duplicate clips, replace or transpose pattern
+  notes) and mixer routing then apply to that result, in queue order. `commit()` compiles again, verifies the result by
   re-parsing it, archives the old and new versions, and replaces the project file
   atomically, unless the user changed the project in the meantime.
 
@@ -26,6 +29,7 @@ from __future__ import annotations
 import contextlib
 import datetime as _dt
 import hashlib
+import inspect
 import json
 import logging
 import math
@@ -71,9 +75,16 @@ SUPPORTED_OPS: dict[str, tuple[str, ...]] = {
                       "name", "mixer_track", "color"),
     # Patch Mine: replace one mixer track's FX slots (0 = Master) with a preset's chain.
     "graft_mixer_chain": ("mixer_track", "patch_path", "patch_graft", "source_mixer_track", "allow_newer"),
-    # An Automation Clip channel (ev 234 envelope), optionally placed on a Playlist track.
-    "add_automation_clip": ("name", "points", "color", "track", "start_bar"),
+    # An Automation Clip channel (ev 234 envelope), optionally placed and linked (ev 227/230).
+    "add_automation_clip": ("name", "points", "color", "track", "start_bar", "target", "formula"),
+    # Surgical edits of what the project already holds (flp_writer.apply_edit).
+    **{op: flp_writer.edit_param_names(op) for op in flp_writer.SURGICAL_OPS},
+    # Rewire mixer sends/buses/sidechains via flp_routing (supports flat routes or per-track shape).
+    "set_mixer_routing": ("mixer_track", "routes", "replace"),
 }
+SURGICAL_OPS: tuple[str, ...] = flp_writer.SURGICAL_OPS
+# Ops applied to the built project bytes after the additive build, in queue order.
+_POST_BUILD_OPS = frozenset((*SURGICAL_OPS, "set_mixer_routing"))
 
 _FL_KEY_RE = re.compile(r"^FL Studio \d+$", re.IGNORECASE)
 # Only the program segment of a window title ("FL Studio", "FL Studio 2026", "FL Studio 21.2.3").
@@ -474,6 +485,7 @@ class _Transaction:
     base_bytes: bytes
     beats_per_bar: float
     created: str
+    base_version: tuple[int, ...] | None = None
     ops: list[dict[str, Any]] = field(default_factory=list)
 
 
@@ -542,7 +554,12 @@ def _validate_graft_op(op: str, payload: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _validate_automation_op(payload: dict[str, Any], *, beats_per_bar: float = 4.0) -> dict[str, Any]:
+def _validate_automation_op(
+    payload: dict[str, Any],
+    *,
+    beats_per_bar: float = 4.0,
+    target_version: tuple[int, ...] | None = None,
+) -> dict[str, Any]:
     op = "add_automation_clip"
     points = _require_list_of_dicts(op, "points", payload.get("points"))
     out: dict[str, Any] = {"points": points}
@@ -567,14 +584,168 @@ def _validate_automation_op(payload: dict[str, Any], *, beats_per_bar: float = 4
     if track is not None:
         out["track"] = track
         out["start_bar"] = float(start_bar) if start_bar is not None else 1.0
-    # Encode once now so bad points fail at queue time, not at commit.
+    target = payload.get("target")
+    formula = payload.get("formula")
+    if target is not None:
+        if not isinstance(target, dict) or not target:
+            raise ValueError(f"{op}: 'target' must be a non-empty object naming the automated parameter")
+        if not flp_builder.automation_target_supported():
+            raise ValueError(f"{op}: 'target' (linking the clip to a parameter) is not available in this build")
+        out["target"] = dict(target)
+    if formula is not None:
+        if target is None:
+            raise ValueError(f"{op}: 'formula' requires 'target'")
+        if not isinstance(formula, str):
+            raise ValueError(f"{op}: 'formula' must be a string")
+        out["formula"] = formula
+    # Encode once now so bad points or bad link targets fail at queue time, not at commit.
     from . import flp_automation
 
     flp_automation.encode_automation_envelope(points, beats_per_bar=beats_per_bar)
+    if target is not None:
+        link_target = dict(target)
+        if formula is not None:
+            link_target["formula"] = formula
+        flp_automation.encode_automation_link(0, link_target, target_version=target_version)
     return out
 
 
-def _validate_op(op: str, payload: dict[str, Any], *, beats_per_bar: float = 4.0) -> dict[str, Any]:
+def _routing_backend() -> Callable[..., Any] | None:
+    """`flp_routing.apply_mixer_routing` when this build ships it, else None."""
+    try:
+        from . import flp_routing
+    except ImportError:
+        return None
+    fn = getattr(flp_routing, "apply_mixer_routing", None)
+    return fn if callable(fn) else None
+
+
+def _validate_route_flags(
+    op: str,
+    idx: int,
+    route: dict[str, Any],
+) -> tuple[bool | None, float | None, bool | None]:
+    enabled_raw = route.get("enabled")
+    if enabled_raw is not None and not isinstance(enabled_raw, bool):
+        raise ValueError(f"{op}: routes[{idx}].enabled must be true or false")
+    sidechain_raw = route.get("sidechain")
+    if sidechain_raw is not None and not isinstance(sidechain_raw, bool):
+        raise ValueError(f"{op}: routes[{idx}].sidechain must be true or false")
+    level_raw = route.get("level")
+    level: float | None = None
+    if level_raw is not None:
+        if isinstance(level_raw, bool) or not isinstance(level_raw, (int, float)) \
+                or not math.isfinite(level_raw) or not 0.0 <= float(level_raw) <= 1.0:
+            raise ValueError(f"{op}: routes[{idx}].level must be a number 0..1")
+        level = float(level_raw)
+    if sidechain_raw is True:
+        if enabled_raw is False:
+            raise ValueError(f"{op}: routes[{idx}]: sidechain=True cannot be combined with enabled=False")
+        if level is not None and level != 0.0:
+            raise ValueError(f"{op}: routes[{idx}]: sidechain=True requires level=0.0 (or omitted)")
+    return enabled_raw, level, sidechain_raw
+
+
+def _validate_routing_op(payload: dict[str, Any]) -> dict[str, Any]:
+    op = "set_mixer_routing"
+    has_track = payload.get("mixer_track") is not None
+    if has_track:
+        mixer_track = _optional_int(op, "mixer_track", payload.get("mixer_track"), 0, 510)
+        if mixer_track == 0:
+            raise ValueError(f"{op}: cannot route Master track (0) to another mixer track")
+        assert mixer_track is not None
+        replace = payload.get("replace", False)
+        if not isinstance(replace, bool):
+            raise ValueError(f"{op}: 'replace' must be true or false")
+        raw_routes = payload.get("routes")
+        if replace and isinstance(raw_routes, list) and len(raw_routes) == 0:
+            routes: list[dict[str, Any]] = []
+        else:
+            routes = _require_list_of_dicts(op, "routes", raw_routes)
+        clean_routes: list[dict[str, Any]] = []
+        seen: set[int] = set()
+        for i, route in enumerate(routes):
+            unknown = sorted(set(route) - {"to", "dst", "enabled", "level", "sidechain"})
+            if unknown:
+                raise ValueError(
+                    f"{op}: routes[{i}] has unexpected field(s) {unknown}; "
+                    "allowed: ['to', 'dst', 'enabled', 'level', 'sidechain']"
+                )
+            has_to = route.get("to") is not None
+            has_dst = route.get("dst") is not None
+            if not has_to and not has_dst:
+                raise ValueError(f"{op}: routes[{i}].to (or dst) destination mixer track (0 = Master) is required")
+            to_val = _optional_int(op, f"routes[{i}].to", route.get("to"), 0, 510) if has_to else None
+            dst_val = _optional_int(op, f"routes[{i}].dst", route.get("dst"), 0, 510) if has_dst else None
+            if to_val is not None and dst_val is not None and to_val != dst_val:
+                raise ValueError(f"{op}: routes[{i}] gives conflicting 'to' ({to_val}) and 'dst' ({dst_val})")
+            dest = to_val if to_val is not None else dst_val
+            assert dest is not None
+            if dest == mixer_track:
+                raise ValueError(f"{op}: routes[{i}] sends mixer track {mixer_track} to itself")
+            if dest in seen:
+                raise ValueError(f"{op}: routes[{i}] repeats destination {dest}")
+            seen.add(dest)
+            enabled_raw, level, sidechain_raw = _validate_route_flags(op, i, route)
+            entry: dict[str, Any] = {"to": dest} if has_to else {"dst": dest}
+            if enabled_raw is not None:
+                entry["enabled"] = enabled_raw
+            if level is not None:
+                entry["level"] = level
+            if sidechain_raw is not None:
+                entry["sidechain"] = sidechain_raw
+            clean_routes.append(entry)
+        if _routing_backend() is None:
+            raise ValueError(f"{op}: mixer routing edits are not available in this build")
+        return {"mixer_track": mixer_track, "routes": clean_routes, "replace": replace}
+
+    # Flat flp_routing shape: {"routes": [{"src", "dst", "enabled"?, "level"?, "sidechain"?}]}
+    replace_raw = payload.get("replace")
+    if replace_raw is not None:
+        if not isinstance(replace_raw, bool):
+            raise ValueError(f"{op}: 'replace' must be true or false")
+        if replace_raw:
+            raise ValueError(f"{op}: 'replace=True' requires 'mixer_track'")
+    routes = _require_list_of_dicts(op, "routes", payload.get("routes"))
+    clean_flat: list[dict[str, Any]] = []
+    for i, route in enumerate(routes):
+        unknown = sorted(set(route) - {"src", "dst", "enabled", "level", "sidechain"})
+        if unknown:
+            raise ValueError(
+                f"{op}: routes[{i}] has unexpected field(s) {unknown}; "
+                "allowed: ['src', 'dst', 'enabled', 'level', 'sidechain']"
+            )
+        src = _optional_int(op, f"routes[{i}].src", route.get("src"), 0, 510)
+        if src is None:
+            raise ValueError(f"{op}: routes[{i}].src is required (or pass top-level 'mixer_track')")
+        if src == 0:
+            raise ValueError(f"{op}: routes[{i}]: cannot route Master track (0) to another mixer track")
+        dst = _optional_int(op, f"routes[{i}].dst", route.get("dst"), 0, 510)
+        if dst is None:
+            raise ValueError(f"{op}: routes[{i}].dst (destination mixer track, 0 = Master) is required")
+        if src == dst:
+            raise ValueError(f"{op}: routes[{i}] sends mixer track {src} to itself")
+        enabled_raw, level, sidechain_raw = _validate_route_flags(op, i, route)
+        entry = {"src": src, "dst": dst}
+        if enabled_raw is not None:
+            entry["enabled"] = enabled_raw
+        if level is not None:
+            entry["level"] = level
+        if sidechain_raw is not None:
+            entry["sidechain"] = sidechain_raw
+        clean_flat.append(entry)
+    if _routing_backend() is None:
+        raise ValueError(f"{op}: mixer routing edits are not available in this build")
+    return {"routes": clean_flat}
+
+
+def _validate_op(
+    op: str,
+    payload: dict[str, Any],
+    *,
+    beats_per_bar: float = 4.0,
+    target_version: tuple[int, ...] | None = None,
+) -> dict[str, Any]:
     if op not in SUPPORTED_OPS:
         raise ValueError(f"Unknown op {op!r}. Supported: {', '.join(SUPPORTED_OPS)}")
     allowed = SUPPORTED_OPS[op]
@@ -611,7 +782,11 @@ def _validate_op(op: str, payload: dict[str, Any], *, beats_per_bar: float = 4.0
     if op in ("graft_channel", "graft_mixer_chain"):
         return _validate_graft_op(op, payload)
     if op == "add_automation_clip":
-        return _validate_automation_op(payload, beats_per_bar=beats_per_bar)
+        return _validate_automation_op(payload, beats_per_bar=beats_per_bar, target_version=target_version)
+    if op in SURGICAL_OPS:
+        return flp_writer.validate_edit_params(op, payload)
+    if op == "set_mixer_routing":
+        return _validate_routing_op(payload)
     key = allowed[0]
     items = _require_list_of_dicts(op, key, payload.get(key))
     if op == "add_patterns":
@@ -636,6 +811,8 @@ def _compile_kwargs(ops: list[dict[str, Any]], *, base_channel_count: int = 0, p
     }
     for entry in ops:
         op, data = entry["op"], entry["payload"]
+        if op in _POST_BUILD_OPS:
+            continue  # applied to the built bytes by _apply_post_build_ops
         if op == "set_tempo":
             kw["tempo"] = data["tempo"]
         elif op == "set_metadata":
@@ -668,7 +845,7 @@ def _compile_kwargs(ops: list[dict[str, Any]], *, base_channel_count: int = 0, p
 
             channel_index = base_channel_count + len(kw["channels"])
             spec = {"kind": "automation_clip", "points": data["points"]}
-            for key in ("name", "color"):
+            for key in ("name", "color", "target", "formula"):
                 if key in data:
                     spec[key] = data[key]
             kw["channels"].append(spec)
@@ -685,6 +862,104 @@ def _compile_kwargs(ops: list[dict[str, Any]], *, base_channel_count: int = 0, p
         if not kw[key]:
             kw[key] = None
     return kw
+
+
+def _has_build_ops(kw: dict[str, Any]) -> bool:
+    return any(v not in (None, False) for v in kw.values())
+
+
+def _apply_routing_op(
+    data: bytes,
+    payload: dict[str, Any],
+    backend: Callable[..., Any],
+) -> tuple[bytes, dict[str, Any]]:
+    """Run `set_mixer_routing` through `flp_routing.apply_mixer_routing` (or a custom backend)."""
+    try:
+        params = inspect.signature(backend).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if "mixer_track" in params and "mixer_track" in payload:
+        result = backend(data, **payload)
+        out_data, summary = result if isinstance(result, tuple) else (result, {})
+        if not isinstance(out_data, (bytes, bytearray)):
+            raise ValueError("the routing backend returned no FLP bytes")
+        return bytes(out_data), summary or {"op": "set_mixer_routing"}
+
+    if "mixer_track" in payload:
+        src = int(payload["mixer_track"])
+        replace = bool(payload.get("replace", False))
+        converted: list[dict[str, Any]] = []
+        for route in payload["routes"]:
+            dst = route["dst"] if "dst" in route else route["to"]
+            entry: dict[str, Any] = {"src": src, "dst": int(dst)}
+            for key in ("enabled", "level", "sidechain"):
+                if key in route:
+                    entry[key] = route[key]
+            converted.append(entry)
+        effective_routes: list[dict[str, Any]] = []
+        if replace:
+            from . import flp_routing
+
+            current = flp_routing.decode_mixer_routing(data)
+            track_count = int(current["track_count"])
+            if track_count == 0:
+                raise ValueError("Project has no mixer tracks (ev 236)")
+            if src >= track_count:
+                raise ValueError(f"mixer_track {src} out of range (project has {track_count} mixer tracks)")
+            if track_count >= 3 and src == track_count - 1:
+                raise ValueError(f"cannot route from FL Studio's hidden Current track ({src})")
+            existing_dsts = {int(r["dst"]) for r in current["by_track"].get(src, [])}
+            keep_dsts = {
+                int(r["dst"])
+                for r in converted
+                if r.get("enabled", True) or r.get("sidechain") is True
+            }
+            for old_dst in sorted(existing_dsts - keep_dsts):
+                effective_routes.append({"src": src, "dst": old_dst, "enabled": False})
+        effective_routes.extend(converted)
+    else:
+        effective_routes = list(payload["routes"])
+
+    result = backend(data, effective_routes)
+    out_data, summary = result if isinstance(result, tuple) else (result, {})
+    if not isinstance(out_data, (bytes, bytearray)):
+        raise ValueError("the routing backend returned no FLP bytes")
+    default_summary: dict[str, Any] = {
+        "op": "set_mixer_routing",
+        "routes_applied": len(effective_routes),
+    }
+    if "mixer_track" in payload:
+        default_summary["mixer_track"] = payload["mixer_track"]
+        default_summary["replace"] = bool(payload.get("replace", False))
+    return bytes(out_data), (summary or default_summary)
+
+
+def _apply_post_build_ops(
+    data: bytes,
+    ops: list[dict[str, Any]],
+    *,
+    beats_per_bar: float,
+    start_position: int = 0,
+) -> tuple[bytes, list]:
+    """Apply the surgical and routing ops to built FLP bytes, in queue order."""
+    summaries: list[dict[str, Any]] = []
+    for offset, entry in enumerate(ops):
+        position = start_position + offset
+        op, payload = entry["op"], entry["payload"]
+        if op not in _POST_BUILD_OPS:
+            continue
+        try:
+            if op == "set_mixer_routing":
+                backend = _routing_backend()
+                if backend is None:
+                    raise ValueError("mixer routing edits are not available in this build")
+                data, summary = _apply_routing_op(data, payload, backend)
+            else:
+                data, summary = flp_writer.apply_edit(data, op, payload, beats_per_bar=beats_per_bar)
+        except ValueError as exc:
+            raise ValueError(f"op #{position + 1} ({op}) failed: {exc}") from exc
+        summaries.append({"position": position + 1, **(summary or {"op": op})})
+    return data, summaries
 
 
 def _check_pattern_conflicts(base_info: dict[str, Any], patterns: list[dict[str, Any]] | None) -> None:
@@ -1007,33 +1282,81 @@ class FlpTransactionManager:
         return tx
 
     def _compile(self, tx: _Transaction, workdir: Path) -> tuple[bytes, dict[str, Any], Path, Path]:
-        """Build the staged project from the base snapshot. Returns (bytes, build info, base, staged)."""
+        """Build the staged project from the base snapshot in true queue order.
+
+        Contiguous runs of additive ops fold into a single `flp_builder.build_flp` call,
+        interleaved with contiguous runs of post-build (surgical / routing) ops so queue
+        order is always respected (e.g., `delete_clips` followed by `add_placements`).
+        Returns (bytes, build info, base, staged).
+        """
         if not tx.ops:
             raise ValueError("Nothing queued in this transaction")
-        base = workdir / f"base_{_safe_stem(tx.path.stem)}.flp"
-        staged = workdir / f"staged_{_safe_stem(tx.path.stem)}.flp"
+        stem = _safe_stem(tx.path.stem)
+        base = workdir / f"base_{stem}.flp"
+        staged = workdir / f"staged_{stem}.flp"
         base.write_bytes(tx.base_bytes)
         base_info = flp_parser.inspect_flp(base)
         if not base_info.get("ok"):
             raise ValueError(f"Base project can't be parsed: {base_info.get('error')}")
-        base_channels = max((int(c["index"]) for c in base_info.get("channels", [])), default=-1) + 1
-        kw = _compile_kwargs(tx.ops, base_channel_count=base_channels, ppq=int(base_info.get("ppq") or 96),
-                             beats_per_bar=tx.beats_per_bar)
-        _check_pattern_conflicts(base_info, kw["patterns"])
-        built = flp_builder.build_flp(
-            staged,
-            source_path=base,
-            beats_per_bar=tx.beats_per_bar,
-            overwrite=True,
-            dry_run=False,
-            **kw,
-        )
+
+        runs: list[tuple[bool, int, list[dict[str, Any]]]] = []
+        for idx, entry in enumerate(tx.ops):
+            is_post = entry["op"] in _POST_BUILD_OPS
+            if runs and runs[-1][0] == is_post:
+                runs[-1][2].append(entry)
+            else:
+                runs.append((is_post, idx, [entry]))
+
+        current_data = tx.base_bytes
+        built: dict[str, Any] = {}
+        all_edits: list[dict[str, Any]] = []
+        last_was_post = False
+
+        for run_idx, (is_post, start_idx, run_ops) in enumerate(runs):
+            if not is_post:
+                cur_info = base_info if run_idx == 0 else flp_parser._inspect(current_data)
+                cur_channels = max((int(c["index"]) for c in cur_info.get("channels", [])), default=-1) + 1
+                kw = _compile_kwargs(
+                    run_ops,
+                    base_channel_count=cur_channels,
+                    ppq=int(cur_info.get("ppq") or 96),
+                    beats_per_bar=tx.beats_per_bar,
+                )
+                _check_pattern_conflicts(cur_info, kw["patterns"])
+                if _has_build_ops(kw):
+                    run_in = base if run_idx == 0 else (workdir / f"run_{run_idx}_in_{stem}.flp")
+                    if run_idx > 0:
+                        run_in.write_bytes(current_data)
+                    run_out = workdir / f"run_{run_idx}_out_{stem}.flp"
+                    built = flp_builder.build_flp(
+                        run_out,
+                        source_path=run_in,
+                        beats_per_bar=tx.beats_per_bar,
+                        overwrite=True,
+                        dry_run=False,
+                        **kw,
+                    )
+                    current_data = run_out.read_bytes()
+                    last_was_post = False
+            else:
+                current_data, edits = _apply_post_build_ops(
+                    current_data, run_ops, beats_per_bar=tx.beats_per_bar, start_position=start_idx,
+                )
+                all_edits.extend(edits)
+                last_was_post = True
+
+        staged.write_bytes(current_data)
+        if last_was_post or not built:
+            info = flp_parser._inspect(current_data)
+            built = {**built, "bytes": len(current_data), "verified": flp_builder.verified_summary(info)}
+        if all_edits:
+            built = {**built, "edits": all_edits}
         check = flp_parser.inspect_flp(staged)
         if not check.get("ok"):
             raise ValueError(f"Staged project failed verification: {check.get('error')}")
         if check.get("warnings"):
             raise ValueError(f"Staged project verification warnings: {check['warnings']}")
-        return staged.read_bytes(), built, base, staged
+        return current_data, built, base, staged
 
     # -- public API --------------------------------------------------------
 
@@ -1052,6 +1375,8 @@ class FlpTransactionManager:
         info = flp_parser._inspect(data)
         if not info.get("ok"):
             raise ValueError(f"Project can't be parsed as an FLP: {info.get('error')}")
+        ver_nums = tuple(int(v) for v in re.findall(r"\d+", info.get("fl_version") or "")[:3])
+        base_version = ver_nums or None
         with self._lock:
             if len(self._txs) >= MAX_PENDING_TRANSACTIONS:
                 raise ValueError(
@@ -1066,6 +1391,7 @@ class FlpTransactionManager:
                 base_bytes=data,
                 beats_per_bar=float(beats_per_bar),
                 created=_now_iso(),
+                base_version=base_version,
             )
             self._txs[tx.tx_id] = tx
         return {
@@ -1085,9 +1411,44 @@ class FlpTransactionManager:
             tx = self._get_tx(tx_id)
             if len(tx.ops) >= MAX_OPS_PER_TRANSACTION:
                 raise ValueError(f"A transaction holds at most {MAX_OPS_PER_TRANSACTION} ops")
-            clean = _validate_op(op, payload, beats_per_bar=tx.beats_per_bar)
+            clean = _validate_op(
+                op,
+                payload,
+                beats_per_bar=tx.beats_per_bar,
+                target_version=tx.base_version,
+            )
             tx.ops.append({"op": op, "payload": clean})
             return {"ok": True, "tx_id": tx_id, "op": op, "queued": len(tx.ops)}
+
+    def summary(self, tx_id: str) -> dict[str, Any]:
+        """Thread-safe snapshot of a pending transaction's metadata and queued op counts."""
+        with self._lock:
+            tx = self._get_tx(tx_id)
+            counts: dict[str, int] = {}
+            op_names: list[str] = []
+            for item in tx.ops:
+                name = str(item.get("op") or "?") if isinstance(item, dict) else "?"
+                op_names.append(name)
+                counts[name] = counts.get(name, 0) + 1
+            path = tx.path
+            out: dict[str, Any] = {
+                "ok": True,
+                "tx_id": tx.tx_id,
+                "path": str(path),
+                "project_path": str(path),
+                "label": tx.label,
+                "created": tx.created,
+                "beats_per_bar": tx.beats_per_bar,
+                "base_sha256": tx.base_sha256,
+                "op_count": len(op_names),
+                "ops": counts,
+                "op_sequence": op_names,
+            }
+        try:
+            out["current_head"] = self.list_versions(path).get("head")
+        except Exception:  # noqa: BLE001 - version history is informational here
+            pass
+        return out
 
     def abort(self, tx_id: str) -> dict[str, Any]:
         """Drop a pending transaction without touching any file."""
@@ -1125,6 +1486,7 @@ class FlpTransactionManager:
                 "ops": [o["op"] for o in tx.ops],
                 "verified": built["verified"],
                 "bytes": built["bytes"],
+                "edits": built.get("edits", []),
                 "diff": diff,
                 "base_changed_on_disk": base_changed,
             }

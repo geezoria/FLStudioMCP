@@ -1,6 +1,6 @@
 [project]
 name = "flmcp-studio"
-version = "1.0.1"
+version = "1.1.0"
 description = "Control FL Studio from MCP clients: compose piano-roll parts, mix with checkpoints, render saved projects, and analyze loudness, stereo image and tonal balance."
 requires-python = ">=3.10"
 readme = "README.md"
@@ -95,7 +95,7 @@ packages = ["src/fl_studio_mcp"]
 "fl_bridge/piano_roll/ComposeWithLLM.pyscript" = "fl_studio_mcp/fl_bridge/piano_roll/ComposeWithLLM.pyscript"
 
 [tool.hatch.build.targets.sdist]
-include = ["src", "fl_bridge", "tests", "docs", "mcpb", "README.md", "CHANGELOG.md", "LICENSE", "server.json"]
+include = ["src", "fl_bridge", "tests", "docs", "mcpb", "mcpb-audio", "README.md", "CHANGELOG.md", "LICENSE", "server.json"]
 exclude = ["docs/demo.gif"]
 
 [tool.pytest.ini_options]

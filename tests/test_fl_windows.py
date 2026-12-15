@@ -204,15 +204,66 @@ def test_menu_promotes_only_single_direct_script_and_counts_duplicate_labels(tmp
 
 def test_mac_piano_roll_trigger(monkeypatch):
     from subprocess import CompletedProcess, TimeoutExpired
+
     monkeypatch.setattr(fl_windows.sys, "platform", "darwin")
-    def run(args, **kw):
+    monkeypatch.setattr(fl_windows, "macos_accessibility_trusted", lambda: True)
+
+    seen = []
+
+    def run_ax_hit(args, **kw):
+        seen.append(args)
         assert args[:2] == ["/usr/bin/osascript", "-e"] and kw["timeout"] == 2
+        assert args[-3:] == ["--", "ComposeWithLLM", "1"]
         assert "frontmost" in args[2] and "command down, option down" in args[2]
+        assert "menu bar 1" in args[2] and "every menu item" in args[2]
         assert 'application processes whose bundle identifier is "com.image-line.flstudio"' in args[2]
         assert args[2].index("(count of matches) is 0") < args[2].index("item 1 of matches")
+        return CompletedProcess(args, 0, "ax_menu_named\n", "")
+
+    monkeypatch.setattr(fl_windows.subprocess, "run", run_ax_hit)
+    ax_res = fl_windows.run_piano_roll_script("ComposeWithLLM.pyscript", ".")
+    assert ax_res["ok"] is True
+    assert ax_res["trigger"] == "menu"
+    assert ax_res["method"] == "ax_menu_named"
+    assert ax_res["deterministic"] is True
+    assert ax_res["script_name"] == "ComposeWithLLM"
+    assert ax_res["ax_checked"] is True
+    assert "Tools > Scripts > ComposeWithLLM" in ax_res["manual_hint"]
+
+    # When FL's AX hierarchy does not expose the named menu item, fall back cleanly to Cmd+Opt+Y
+    monkeypatch.setattr(
+        fl_windows.subprocess,
+        "run",
+        lambda args, **kw: CompletedProcess(args, 0, "hotkey\n", ""),
+    )
+    fallback_res = fl_windows.run_piano_roll_script("ComposeWithLLM", ".")
+    assert fallback_res["ok"] is True
+    assert fallback_res["trigger"] == "hotkey"
+    assert fallback_res["method"] == "hotkey_last_script"
+    assert fallback_res["deterministic"] is False
+    assert fallback_res["script_name"] == "ComposeWithLLM"
+    assert fallback_res["ax_checked"] is True
+    assert "Tools > Scripts > ComposeWithLLM" in fallback_res["manual_hint"]
+
+    # When Accessibility is not trusted, skip AX lookup (`tryAx = "0"`) and report `ax_checked=False`
+    monkeypatch.setattr(fl_windows, "macos_accessibility_trusted", lambda: False)
+    untrusted_args = []
+
+    def run_untrusted(args, **kw):
+        untrusted_args.append(args)
         return CompletedProcess(args, 0, "", "")
-    monkeypatch.setattr(fl_windows.subprocess, "run", run)
-    assert fl_windows.run_piano_roll_script("ComposeWithLLM", ".") == {"ok": True, "trigger": "hotkey"}
+
+    monkeypatch.setattr(fl_windows.subprocess, "run", run_untrusted)
+    untrusted_res = fl_windows.run_piano_roll_script("ComposeWithLLM", ".")
+    assert untrusted_args[0][-2:] == ["ComposeWithLLM", "0"]
+    assert untrusted_res["ok"] is True
+    assert untrusted_res["trigger"] == "hotkey"
+    assert untrusted_res["method"] == "hotkey_last_script"
+    assert untrusted_res["deterministic"] is False
+    assert untrusted_res["ax_checked"] is False
+
+    # All macOS failure modes return structured `manual_required` diagnostics without leaking raw stderr
+    monkeypatch.setattr(fl_windows, "macos_accessibility_trusted", lambda: True)
     for raw, actionable in (
         ("execution error: foo is not allowed assistive access. (-1719)", "Allow Accessibility"),
         ("System Events got an error: Invalid index. (-1719)", "Open FL Studio"),
@@ -230,14 +281,27 @@ def test_mac_piano_roll_trigger(monkeypatch):
         monkeypatch.setattr(fl_windows.subprocess, "run", lambda *a, **kw: CompletedProcess(a, 1, "", raw))
         result = fl_windows.run_piano_roll_script("ComposeWithLLM", ".")
         assert not result["ok"] and actionable in result["reason"] and raw not in result["reason"]
+        assert result["method"] == "manual_required"
+        assert result["deterministic"] is False
+        assert result["script_name"] == "ComposeWithLLM"
+        assert result["ax_checked"] is True
+        assert "ComposeWithLLM" in result["manual_hint"]
+
     def timeout(*a, **kw):
         raise TimeoutExpired("osascript", 2)
+
     monkeypatch.setattr(fl_windows.subprocess, "run", timeout)
-    assert "permission prompt" in fl_windows.run_piano_roll_script("ComposeWithLLM", ".")["reason"]
+    t_res = fl_windows.run_piano_roll_script("ComposeWithLLM", ".")
+    assert not t_res["ok"] and "permission prompt" in t_res["reason"]
+    assert t_res["method"] == "manual_required" and t_res["deterministic"] is False
+
     def failed(*a, **kw):
         raise OSError("raw osascript failure")
+
     monkeypatch.setattr(fl_windows.subprocess, "run", failed)
-    assert "Could not start macOS shortcut automation" in fl_windows.run_piano_roll_script("ComposeWithLLM", ".")["reason"]
+    f_res = fl_windows.run_piano_roll_script("ComposeWithLLM", ".")
+    assert not f_res["ok"] and "Could not start macOS shortcut automation" in f_res["reason"]
+    assert f_res["method"] == "manual_required" and f_res["deterministic"] is False
 
 
 def test_audition_duration_sends_note_off_on_server(monkeypatch):

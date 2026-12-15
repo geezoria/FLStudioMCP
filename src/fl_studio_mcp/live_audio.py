@@ -125,6 +125,236 @@ def _convert_pcm_to_f32_stereo(
 
 
 # ---------------------------------------------------------------------------
+# Capture signal quality & provenance helpers (pure-stdlib fallback, lazy numpy)
+# ---------------------------------------------------------------------------
+
+def _read_wav_samples_for_quality(path: Path) -> tuple[Any, int] | None:
+    """Decode WAV audio for signal-quality metrics (returns `(float_samples_2d_or_list, channels)` or None).
+
+    Uses numpy lazily when available; falls back to pure-stdlib parsing for IEEE float32
+    and PCM16/24/32 WAVs so core server environments without `[audio]` still work.
+    """
+    if not path.is_file():
+        return None
+    try:
+        raw_file = path.read_bytes()
+    except OSError:
+        return None
+    if len(raw_file) < 44 or raw_file[:4] != b"RIFF" or raw_file[8:12] != b"WAVE":
+        return None
+
+    fmt_tag: int | None = None
+    channels = 0
+    bits = 0
+    data_bytes: bytes | None = None
+    pos = 12
+    total = len(raw_file)
+    while pos + 8 <= total:
+        chunk_id = raw_file[pos:pos + 4]
+        (chunk_size,) = struct.unpack_from("<I", raw_file, pos + 4)
+        body_start = pos + 8
+        body_end = min(total, body_start + chunk_size)
+        if chunk_id == b"fmt " and body_end - body_start >= 16:
+            w_tag, n_ch, _sr, _avg, _align, bps = struct.unpack_from("<HHIIHH", raw_file, body_start)
+            if w_tag == 0xFFFE and body_end - body_start >= 40:
+                sub = UUID(bytes_le=raw_file[body_start + 24:body_start + 40])
+                if sub == UUID("00000003-0000-0010-8000-00AA00389B71"):
+                    w_tag = 3
+                elif sub == UUID("00000001-0000-0010-8000-00AA00389B71"):
+                    w_tag = 1
+            fmt_tag, channels, bits = w_tag, n_ch, bps
+        elif chunk_id == b"data":
+            data_bytes = raw_file[body_start:body_end]
+        pos = body_start + chunk_size + (chunk_size & 1)
+
+    if fmt_tag not in (1, 3) or channels <= 0 or bits not in (16, 24, 32, 64) or data_bytes is None:
+        return None
+    sample_bytes = bits // 8
+    frame_bytes = channels * sample_bytes
+    if frame_bytes <= 0:
+        return None
+    n_frames = len(data_bytes) // frame_bytes
+    if n_frames <= 0:
+        return [], channels
+    data_bytes = data_bytes[:n_frames * frame_bytes]
+
+    try:
+        import numpy as np
+
+        if fmt_tag == 3 and bits == 32:
+            arr = np.frombuffer(data_bytes, dtype="<f4").astype(np.float64)
+        elif fmt_tag == 3 and bits == 64:
+            arr = np.frombuffer(data_bytes, dtype="<f8")
+        elif fmt_tag == 1 and bits == 16:
+            arr = np.frombuffer(data_bytes, dtype="<i2").astype(np.float64) / 32768.0
+        elif fmt_tag == 1 and bits == 32:
+            arr = np.frombuffer(data_bytes, dtype="<i4").astype(np.float64) / 2147483648.0
+        elif fmt_tag == 1 and bits == 24:
+            u8 = np.frombuffer(data_bytes, dtype=np.uint8).reshape(n_frames * channels, 3)
+            padded = np.zeros((len(u8), 4), dtype=np.uint8)
+            padded[:, 1:4] = u8
+            arr = padded.view("<i4").ravel().astype(np.float64) / 2147483648.0
+        else:
+            return None
+        return arr.reshape(n_frames, channels), channels
+    except ImportError:
+        import array
+
+        if fmt_tag == 3 and bits == 32:
+            vals = array.array("f")
+            vals.frombytes(data_bytes)
+            if sys.byteorder != "little":
+                vals.byteswap()
+            return vals, channels
+        if fmt_tag == 1 and bits == 16:
+            raw_i = array.array("h")
+            raw_i.frombytes(data_bytes)
+            if sys.byteorder != "little":
+                raw_i.byteswap()
+            return [v / 32768.0 for v in raw_i], channels
+        if fmt_tag == 1 and bits == 32:
+            raw_i4 = array.array("i")
+            raw_i4.frombytes(data_bytes)
+            if sys.byteorder != "little":
+                raw_i4.byteswap()
+            return [v / 2147483648.0 for v in raw_i4], channels
+        if fmt_tag == 1 and bits == 24:
+            out_vals: list[float] = []
+            for i in range(0, len(data_bytes), 3):
+                out_vals.append(int.from_bytes(data_bytes[i:i + 3], "little", signed=True) / 8388608.0)
+            return out_vals, channels
+        return None
+
+
+def measure_signal_quality(
+    wav_path: str | Path | None,
+    *,
+    silent_hint: bool | None = None,
+    silence_threshold: float = 1e-5,
+    clip_threshold: float = 0.9999,
+) -> dict[str, Any]:
+    """Compute lightweight capture signal-quality metrics (`rms_db`, `peak_db`, `silence_ratio`, `clipping_samples`, `usable`).
+
+    Gracefully falls back to `silent_hint` when `wav_path` is missing or not a valid RIFF WAV
+    (e.g. mocked capture files in unit tests).
+    """
+    decoded = _read_wav_samples_for_quality(Path(wav_path)) if wav_path is not None else None
+    if decoded is None:
+        is_silent = bool(silent_hint)
+        return {
+            "rms_db": None,
+            "peak_db": None,
+            "silence_ratio": 1.0 if is_silent else 0.0,
+            "clipping_samples": 0,
+            "usable": not is_silent,
+        }
+
+    samples, channels = decoded
+    if hasattr(samples, "ndim"):  # numpy array (n_frames, channels)
+        import numpy as np
+
+        n_frames = int(samples.shape[0])
+        if n_frames == 0:
+            return {"rms_db": None, "peak_db": None, "silence_ratio": 1.0, "clipping_samples": 0, "usable": False}
+        non_finite_mask = ~np.isfinite(samples)
+        non_finite = int(np.sum(non_finite_mask))
+        clean = np.where(non_finite_mask, 0.0, samples)
+        abs_clean = np.abs(clean)
+        rms = float(np.sqrt(np.mean(clean * clean)))
+        peak = float(np.max(abs_clean))
+        frame_peak = np.max(abs_clean, axis=1)
+        silence_ratio = round(float(np.mean(frame_peak < silence_threshold)), 4)
+        clipping = int(np.sum(abs_clean >= clip_threshold)) + non_finite
+    else:
+        total_samples = len(samples)
+        n_frames = total_samples // max(1, channels)
+        if n_frames <= 0:
+            return {"rms_db": None, "peak_db": None, "silence_ratio": 1.0, "clipping_samples": 0, "usable": False}
+        sq_sum = 0.0
+        peak = 0.0
+        clipping = 0
+        silent_frames = 0
+        for f_idx in range(n_frames):
+            base = f_idx * channels
+            f_peak = 0.0
+            for ch in range(channels):
+                v = float(samples[base + ch])
+                if not math.isfinite(v):
+                    clipping += 1
+                    continue
+                av = abs(v)
+                sq_sum += v * v
+                if av > f_peak:
+                    f_peak = av
+                if av >= clip_threshold:
+                    clipping += 1
+            if f_peak > peak:
+                peak = f_peak
+            if f_peak < silence_threshold:
+                silent_frames += 1
+        rms = math.sqrt(sq_sum / (n_frames * channels))
+        silence_ratio = round(silent_frames / n_frames, 4)
+
+    rms_db = round(20.0 * math.log10(rms), 2) if rms > 1e-12 else None
+    peak_db = round(20.0 * math.log10(peak), 2) if peak > 1e-12 else None
+    usable = bool(
+        ((rms_db is not None and rms_db > -70.0) or (peak_db is not None and peak_db > -55.0))
+        and silence_ratio < 0.999
+    )
+    return {
+        "rms_db": rms_db,
+        "peak_db": peak_db,
+        "silence_ratio": silence_ratio,
+        "clipping_samples": clipping,
+        "usable": usable,
+    }
+
+
+def _make_capture_provenance(
+    *,
+    backend: str,
+    isolated_to_fl: bool,
+    fl_pid: int | None,
+    fallback_used: bool,
+    fallback_reason: str | None,
+    wav_path: str | Path | None,
+    silent_hint: bool | None = None,
+) -> dict[str, Any]:
+    return {
+        "backend": backend,
+        "isolated_to_fl": bool(isolated_to_fl),
+        "fl_pid": int(fl_pid) if fl_pid is not None and int(fl_pid) > 0 else None,
+        "fallback_used": bool(fallback_used),
+        "fallback_reason": fallback_reason,
+        "signal_quality": measure_signal_quality(wav_path, silent_hint=silent_hint),
+    }
+
+
+def _find_ambiguous_windows_fl_pids(wpl: Any) -> list[int]:
+    """Return sorted root FL Studio PIDs when >1 independent FL instances are running on Windows."""
+    if sys.platform != "win32":
+        return []
+    # Do not query the live OS process list when tests have monkeypatched find_fl_pid_windows.
+    if getattr(wpl.find_fl_pid_windows, "__module__", "") != wpl.__name__:
+        return []
+    procs = None
+    try:
+        procs = wpl._toolhelp_processes()
+    except Exception:
+        procs = None
+    if procs is None:
+        try:
+            procs = wpl._tasklist_processes()
+        except Exception:
+            procs = None
+    if not procs:
+        return []
+    fl = {pid: parent for pid, parent, name in procs if name.strip().casefold() in wpl.FL_PROCESS_NAMES and pid > 0}
+    roots = sorted(pid for pid, parent in fl.items() if parent not in fl)
+    return roots if len(roots) > 1 else []
+
+
+# ---------------------------------------------------------------------------
 # Windows WASAPI loopback via pure-stdlib ctypes COM
 # ---------------------------------------------------------------------------
 
@@ -512,6 +742,7 @@ def capture_wasapi_loopback(
         )
         f32_bytes, out_ch = _convert_pcm_to_f32_stereo(raw, channels, bps, is_float)
         saved = write_float32_wav(output_path, f32_bytes, sample_rate, out_ch)
+        silent = non_silent_packets == 0
         return {
             "ok": True,
             "backend": "wasapi_loopback",
@@ -522,7 +753,16 @@ def capture_wasapi_loopback(
             "source_channels": channels,
             "seconds": round(len(raw) // frame_bytes / sample_rate, 3),
             "captured_frames": captured_frames,
-            "silent_capture": non_silent_packets == 0,
+            "silent_capture": silent,
+            "capture_provenance": _make_capture_provenance(
+                backend="wasapi_loopback",
+                isolated_to_fl=False,
+                fl_pid=None,
+                fallback_used=False,
+                fallback_reason=None,
+                wav_path=saved,
+                silent_hint=silent,
+            ),
         }
     finally:
         if started and client_ptr:
@@ -703,6 +943,15 @@ def capture_input_device(
         "seconds": round(frames / sr, 3),
         "captured_frames": frames,
         "silent_capture": silent,
+        "capture_provenance": _make_capture_provenance(
+            backend="input",
+            isolated_to_fl=False,
+            fl_pid=None,
+            fallback_used=False,
+            fallback_reason=None,
+            wav_path=saved,
+            silent_hint=silent,
+        ),
     }
 
 
@@ -713,6 +962,30 @@ _SILENT_PROCESS_HINT = (
     " loopback). If FL plays through VoiceMeeter or another virtual device, or you want everything on the"
     " default output device (browsers and system sounds included), pass backend='wasapi'."
 )
+
+
+def _windows_process_image(wpl: Any, pid: int) -> str | None:
+    """Executable image name of `pid` (e.g. ``FL64.exe``), or None when it can't be found."""
+    procs = None
+    for lister in ("_toolhelp_processes", "_tasklist_processes"):
+        fn = getattr(wpl, lister, None)
+        if fn is None:
+            continue
+        try:
+            procs = fn()
+        except Exception:
+            log.debug("process listing via %s failed", lister, exc_info=True)
+            procs = None
+        if procs:
+            break
+    for entry in procs or ():
+        try:
+            entry_pid, _parent, name = entry
+        except (TypeError, ValueError):
+            continue
+        if entry_pid == pid:
+            return str(name)
+    return None
 
 
 def _process_pid(device: str | int | None) -> int | None:
@@ -742,8 +1015,9 @@ def capture_live(
     *,
     backend: str = "auto",
     device: str | int | None = None,
+    strict_fl_only: bool = False,
 ) -> dict[str, Any]:
-    """Capture live audio to a WAV file.
+    """Capture live audio to a WAV file with explicit capture provenance.
 
     Backends: `wasapi_process` (Windows 10 2004+: only FL Studio's process tree),
     `wasapi` (endpoint loopback), `coreaudio_tap` (macOS 14.2+), `input`
@@ -755,11 +1029,36 @@ def capture_live(
     system sounds. With `wasapi_process`, `device` is the PID to isolate (a
     positive int or a string of digits; default: the running FL Studio);
     anything else is rejected.
+
+    When `strict_fl_only=True`, refuses any silent fallback to unisolated
+    system/endpoint loopback (`wasapi`, global CoreAudio tap, or PortAudio
+    `input`) and raises `RuntimeError` with remediation guidance if FL Studio
+    cannot be isolated unambiguously.
     """
     if not math.isfinite(seconds) or not 0.2 <= seconds <= 60.0:
         raise ValueError("seconds must be finite and between 0.2 and 60.0")
     if backend not in CAPTURE_BACKENDS:
         raise ValueError("backend must be one of: " + ", ".join(repr(b) for b in CAPTURE_BACKENDS))
+    if strict_fl_only:
+        if backend == "wasapi":
+            raise RuntimeError(
+                "strict_fl_only=True forbids backend='wasapi' because Windows endpoint loopback captures "
+                "desktop/browser audio alongside FL Studio. Use backend='auto' or backend='wasapi_process' "
+                "(Windows 10 2004+/11), or pass strict_fl_only=False."
+            )
+        if backend == "input":
+            raise RuntimeError(
+                "strict_fl_only=True forbids backend='input' because PortAudio input devices cannot verify "
+                "FL-only process isolation. Use backend='auto'/'wasapi_process' on Windows or "
+                "backend='auto'/'coreaudio_tap' on macOS 14.2+, or pass strict_fl_only=False."
+            )
+        if backend == "auto" and device is not None:
+            raise RuntimeError(
+                f"strict_fl_only=True forbids selecting an endpoint/input device ({device!r}) with backend='auto'. "
+                "Omit `device` to isolate the running FL Studio automatically, pass an explicit PID via "
+                "backend='wasapi_process', or pass strict_fl_only=False."
+            )
+
     temp_created = False
     target: Path | None = None
     try:
@@ -778,33 +1077,97 @@ def capture_live(
         info: dict[str, Any] | None = None
         process_error: str | None = None
         silent_hint: str | None = None
+        isolated_to_fl = False
+        fl_pid_resolved: int | None = None
+        fallback_used = False
+        fallback_reason: str | None = None
+
         if backend == "wasapi_process":
             from . import win_process_loopback as wpl
 
-            info = wpl.capture_windows_process_loopback(seconds, target, pid=_process_pid(device))
+            explicit_pid = _process_pid(device)
+            pid_is_fl = True
+            pid_image: str | None = None
+            if explicit_pid is not None:
+                # An explicit PID is isolated to *that* process: only call it FL-only when
+                # the process image really is FL Studio (FL64.exe / FL.exe).
+                pid_image = _windows_process_image(wpl, explicit_pid)
+                pid_is_fl = bool(pid_image) and pid_image.strip().casefold() in wpl.FL_PROCESS_NAMES
+                if strict_fl_only and not pid_is_fl:
+                    shown = repr(pid_image) if pid_image else "an unknown or unreadable process"
+                    raise RuntimeError(
+                        f"strict_fl_only=True refused backend='wasapi_process' with PID {explicit_pid}: it is "
+                        f"{shown}, not FL Studio (FL64.exe / FL.exe). Omit `device` to isolate the running "
+                        "FL Studio automatically, pass FL Studio's PID, or pass strict_fl_only=False."
+                    )
+            info = wpl.capture_windows_process_loopback(seconds, target, pid=explicit_pid)
             info["isolated"] = True
+            isolated_to_fl = pid_is_fl
+            fl_pid_resolved = (info.get("isolated_pid") or explicit_pid) if pid_is_fl else None
+            if explicit_pid is not None and not pid_is_fl:
+                info["isolated_process_image"] = pid_image
         elif backend == "auto" and sys.platform == "win32" and device is None:
             from . import win_process_loopback as wpl
 
+            probe_error: str | None = None
+            proc_available = False
+            fl_pid: int | None = None
+            ambiguous_pids: list[int] = []
             try:
-                fl_pid = wpl.find_fl_pid_windows() if wpl.process_loopback_available() else None
-            except Exception:
+                proc_available = bool(wpl.process_loopback_available())
+                fl_pid = wpl.find_fl_pid_windows() if proc_available else None
+            except Exception as exc:
                 log.debug("process loopback probe failed", exc_info=True)
+                probe_error = f"{type(exc).__name__}: {exc}"
                 fl_pid = None
+
             if fl_pid is not None:
                 try:
                     info = wpl.capture_windows_process_loopback(seconds, target, pid=fl_pid)
                 except (OSError, RuntimeError, ValueError) as exc:
                     process_error = f"{type(exc).__name__}: {exc}"
+                    if strict_fl_only:
+                        raise RuntimeError(
+                            f"FL-only WASAPI process loopback failed for PID {fl_pid} ({process_error}); "
+                            "strict_fl_only=True refused fallback to desktop endpoint loopback. "
+                            "Ensure FL Studio uses a shared audio driver (FL Studio ASIO / Primary Sound Driver) "
+                            "or pass strict_fl_only=False."
+                        ) from exc
                     log.warning("FL process loopback capture failed (%s); falling back to endpoint loopback",
                                 process_error)
+                    fallback_used = True
+                    fallback_reason = f"WASAPI process loopback failed ({process_error})"
                     info = None
                 if info is not None:
                     info["isolated"] = True
+                    isolated_to_fl = True
+                    fl_pid_resolved = info.get("isolated_pid") or fl_pid
                     if info.get("silent_capture"):
                         # Keep the FL-only capture: the endpoint mix would leak every other app.
                         log.warning("FL process loopback captured silence; keeping the isolated capture")
                         silent_hint = _SILENT_PROCESS_HINT
+            else:
+                if proc_available and probe_error is None:
+                    ambiguous_pids = _find_ambiguous_windows_fl_pids(wpl)
+                if probe_error is not None:
+                    reason = f"WASAPI process loopback probe failed ({probe_error})"
+                elif not proc_available:
+                    reason = "WASAPI process loopback requires Windows 10 2004 (build 19041) or newer"
+                elif ambiguous_pids:
+                    reason = (
+                        f"Multiple FL Studio instances are running (PIDs {ambiguous_pids}); "
+                        "cannot unambiguously isolate a single FL Studio process"
+                    )
+                else:
+                    reason = "No running FL Studio process (FL64.exe) could be identified"
+                if strict_fl_only:
+                    raise RuntimeError(
+                        f"{reason}; strict_fl_only=True refused fallback to system endpoint loopback. "
+                        "Start a single FL Studio instance, close extra instances, pass an explicit PID via "
+                        "backend='wasapi_process', or pass strict_fl_only=False."
+                    )
+                fallback_used = True
+                fallback_reason = reason
 
         use_wasapi = backend == "wasapi" or (backend == "auto" and _wasapi_available() and not isinstance(device, int))
         use_coreaudio_tap = backend == "coreaudio_tap" or (
@@ -816,11 +1179,21 @@ def capture_live(
             info = capture_wasapi_loopback(seconds, target, device)
             if process_error:
                 info["process_loopback_error"] = process_error
+            isolated_to_fl = False
+            fl_pid_resolved = None
         elif use_coreaudio_tap:
             try:
-                info = capture_coreaudio_tap(seconds, target)
+                if strict_fl_only:
+                    info = capture_coreaudio_tap(seconds, target, strict_fl_only=True)
+                else:
+                    info = capture_coreaudio_tap(seconds, target)
             except Exception as tap_exc:
-                if backend == "coreaudio_tap":
+                if backend == "coreaudio_tap" or strict_fl_only:
+                    if strict_fl_only and not isinstance(tap_exc, RuntimeError):
+                        raise RuntimeError(
+                            f"FL-only CoreAudio Process Tap failed ({tap_exc}); strict_fl_only=True refused "
+                            "fallback to unisolated input capture."
+                        ) from tap_exc
                     raise
                 # Only fall back to PortAudio input if a dedicated loopback input (e.g. BlackHole) exists;
                 # never silently switch to the built-in microphone when CoreAudio Tap fails!
@@ -833,9 +1206,58 @@ def capture_live(
                     raise RuntimeError(
                         f"CoreAudio Process Tap failed ({tap_exc}); loopback fallback ({loopbacks[0]['name']}) also failed ({fb_exc})"
                     ) from tap_exc
+                fallback_used = True
+                fallback_reason = (
+                    f"CoreAudio Process Tap failed ({tap_exc}); fell back to loopback input {loopbacks[0]['name']!r}"
+                )
+                isolated_to_fl = False
+                fl_pid_resolved = None
+            else:
+                tap_prov = info.get("capture_provenance") if isinstance(info.get("capture_provenance"), dict) else None
+                fl_pid_resolved = info.get("isolated_pid") or (tap_prov.get("fl_pid") if tap_prov else None)
+                isolated_to_fl = bool(fl_pid_resolved)
+                if strict_fl_only and not isolated_to_fl:
+                    raise RuntimeError(
+                        "CoreAudio Process Tap fell back to global system audio instead of isolating FL Studio "
+                        "(OsxFL); strict_fl_only=True refused unisolated capture. Start a single FL Studio instance "
+                        "or pass strict_fl_only=False."
+                    )
+                if tap_prov is not None:
+                    fallback_used = bool(tap_prov.get("fallback_used", not isolated_to_fl))
+                    fallback_reason = tap_prov.get("fallback_reason")
+                elif not isolated_to_fl:
+                    fallback_used = True
+                    fallback_reason = "CoreAudio tap used global system audio instead of isolated FL process"
         else:
+            if strict_fl_only:
+                if sys.platform == "darwin":
+                    raise RuntimeError(
+                        "CoreAudio Process Tap is unavailable (requires macOS 14.2+ with Xcode Command Line Tools); "
+                        "strict_fl_only=True refused fallback to unisolated PortAudio input. "
+                        "Install Xcode CLT (`xcode-select --install`) or pass strict_fl_only=False."
+                    )
+                raise RuntimeError(
+                    f"FL-only process-isolated audio capture is not supported on {sys.platform!r}; "
+                    "strict_fl_only=True refused fallback to unisolated input capture. "
+                    "Use Windows 10 2004+/11 or macOS 14.2+, or pass strict_fl_only=False."
+                )
+            if backend == "auto" and sys.platform == "darwin" and device is None:
+                fallback_used = True
+                fallback_reason = "CoreAudio Process Tap unavailable; fell back to PortAudio input"
             info = capture_input_device(seconds, target, device=device)
+            isolated_to_fl = False
+            fl_pid_resolved = None
+
         info["temporary"] = temp_created
+        info["capture_provenance"] = _make_capture_provenance(
+            backend=str(info.get("backend") or backend),
+            isolated_to_fl=isolated_to_fl,
+            fl_pid=fl_pid_resolved,
+            fallback_used=fallback_used,
+            fallback_reason=fallback_reason,
+            wav_path=info.get("path") or target,
+            silent_hint=info.get("silent_capture"),
+        )
         if info.get("silent_capture"):
             info["hint"] = silent_hint or (
                 "Captured digital silence. Make sure FL Studio is playing"

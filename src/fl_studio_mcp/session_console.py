@@ -29,25 +29,63 @@ State shape (every key optional)::
     meters   {lufs_integrated, true_peak_db, correlation}
     morph    {from, to, amount, plugin, index, slot, location}   amount 0..1
     journal  [{id, time, tool, summary, ok}]
-    tools    {refresh, diff, rollback, morph, checkpoint_rollback}   tool names to call
+    ab_audio {label, before_uri, after_uri, before_name, after_name, before_seconds,
+              after_seconds, before_lufs, after_lufs, before_tp_db, after_tp_db,
+              lufs_delta, tp_delta}            URIs are `data:audio/...` or `blob:`
+    takes    [{take_id, label, kind, pattern_index, snapshot_name, summary, audio_uri,
+              status: "pending" | "kept" | "discarded"}]
+    jobs     [{job_id, kind, label, status, progress, message}]   progress 0..1 (or 0..100)
+    tools    {refresh, diff, rollback, morph, checkpoint_rollback,
+              take_keep, take_discard, job_cancel}   tool names to call
+    tool_actions {kind: router action}      for compact routers (`fl_project`…)
 
-Live telemetry: analysis tools call `record_sections()` / `record_meters()` and the
-console state tool merges `latest_telemetry()`, so the energy chart and the three
-gauges show the most recent measurement made by this server process.
+Session Console 2.0 adds an A/B audition card (Play A, Play B, Toggle A↔B at the
+same playback position, LUFS/true-peak delta badges, `a`/`b` keys), a Takes panel
+(inline preview, Keep, two-click Discard), a background-jobs strip with progress
+and Cancel, and a diff panel that understands the musical diff of
+`flp_writer.diff_flp` (`byte_identical`, `musically_identical`, pattern notes, FX
+slots, automation envelopes, time signature). The page's CSP allows
+`media-src data: blob:` so inline WAV previews play inside the sandboxed iframe.
+
+Live telemetry: analysis tools call `record_sections()` / `record_meters()` (and
+`record_ab_audio()` / `record_takes()`) and the console state tool merges
+`latest_telemetry()`, so the energy chart, the three gauges, the A/B card and the
+takes show the most recent data recorded by this server process.
 """
 
 from __future__ import annotations
 
+import base64
+import copy
+import io
 import json
+import logging
 import math
+import re
 import threading
+import wave
+from pathlib import Path
 from typing import Any
+
+log = logging.getLogger(__name__)
 
 CONSOLE_RESOURCE_URI = "ui://flmcp/session-console"
 CONSOLE_MIME_TYPE = "text/html;profile=mcp-app"
 CONSOLE_MIME_TYPE_FALLBACK = "text/html"
 CONSOLE_MIME_TYPES = (CONSOLE_MIME_TYPE, CONSOLE_MIME_TYPE_FALLBACK)
 MCP_APPS_PROTOCOL_VERSION = "2026-01-26"
+
+# Nothing leaves the page: no network, no external scripts, styles, fonts or images.
+# Inline `data:`/`blob:` media is allowed so A/B and take previews play in the iframe.
+CONSOLE_CSP = (
+    "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+    "img-src data:; media-src data: blob:"
+)
+CONSOLE_CSP_META = f'<meta http-equiv="Content-Security-Policy" content="{CONSOLE_CSP}">'
+# `_meta` of the `ui://` resource: no connect or resource domains at all.
+CONSOLE_RESOURCE_META: dict[str, Any] = {
+    "ui": {"prefersBorder": True, "csp": {"connectDomains": [], "resourceDomains": []}},
+}
 
 DEFAULT_TOOLS: dict[str, str] = {
     "refresh": "fl_session_console",
@@ -56,6 +94,35 @@ DEFAULT_TOOLS: dict[str, str] = {
     "morph": "plugin_patch_morph",
     "checkpoint_rollback": "fl_rollback",
 }
+
+# Session Console 2.0 buttons. Kept apart from `DEFAULT_TOOLS` (whose shape callers
+# and tests rely on): the page falls back to these when `state.tools` lacks a kind,
+# and `state.tools` / `state.tool_actions` still override them.
+V2_DEFAULT_TOOLS: dict[str, str] = {
+    "take_keep": "fl_take_keep",
+    "take_discard": "fl_take_discard",
+    "job_cancel": "fl_job_cancel",
+}
+ALL_DEFAULT_TOOLS: dict[str, str] = {**DEFAULT_TOOLS, **V2_DEFAULT_TOOLS}
+
+# Media the page will load: inline data only (the CSP blocks anything else anyway).
+AUDIO_URI_PREFIXES = ("data:audio/", "blob:")
+_DATA_AUDIO_URI_RE = re.compile(
+    r"^data:audio/[a-z0-9.+-]+;base64,(?=\s*[A-Za-z0-9+/=])[A-Za-z0-9+/=\s]+$",
+    re.IGNORECASE,
+)
+_BLOB_URI_RE = re.compile(r"^blob:\S+$")
+MAX_TAKES = 48
+TAKE_STATUSES = ("pending", "kept", "discarded")
+
+
+def _ab_audio_uri(uri: Any) -> str | None:
+    """Validate an inline `data:audio/...;base64,...` or non-empty `blob:` URI."""
+    if not isinstance(uri, str):
+        return None
+    if _DATA_AUDIO_URI_RE.match(uri) or _BLOB_URI_RE.match(uri):
+        return uri
+    return None
 
 _JSON_ESCAPES = {
     "<": "\\u003c",
@@ -85,6 +152,20 @@ def _sanitize_state(initial_state: dict[str, Any] | None) -> dict[str, Any]:
     if isinstance(custom, dict):
         tools.update({str(k): str(v) for k, v in custom.items() if isinstance(v, str) and v})
     state["tools"] = tools
+    ab_audio = state.get("ab_audio")
+    if isinstance(ab_audio, dict):
+        for side_key in ("before_uri", "after_uri"):
+            if side_key in ab_audio:
+                ab_audio[side_key] = _ab_audio_uri(ab_audio[side_key])
+    takes = state.get("takes")
+    if isinstance(takes, list):
+        for item in takes:
+            if isinstance(item, dict) and "audio_uri" in item:
+                valid = _ab_audio_uri(item["audio_uri"])
+                if valid is None:
+                    item.pop("audio_uri", None)
+                else:
+                    item["audio_uri"] = valid
     return state
 
 
@@ -215,8 +296,174 @@ def record_sections(result: Any, *, bpm: float | None = None, beats_per_bar: flo
     return energy
 
 
+def _wav_seconds(wav_bytes: bytes) -> float | None:
+    try:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            rate = wf.getframerate()
+            return round(wf.getnframes() / rate, 3) if rate > 0 else None
+    except (wave.Error, EOFError, ValueError):
+        return None
+
+
+def _source_seconds(path: Path) -> float | None:
+    try:
+        with wave.open(str(path), "rb") as wf:
+            rate = wf.getframerate()
+            return round(wf.getnframes() / rate, 3) if rate > 0 else None
+    except (wave.Error, EOFError, OSError, ValueError):
+        return None
+
+
+def _clip_data_uri(path: str | Path | None, *, max_sec: float, max_bytes: int) -> tuple[str | None, dict[str, Any]]:
+    """(`data:audio/wav;base64,...` URI or None, facts about the clip) for one WAV file."""
+    if path is None or (isinstance(path, str) and not path.strip()):
+        return None, {}
+    p = Path(path).expanduser()
+    info: dict[str, Any] = {"name": p.name}
+    from . import mcp_ux  # lazy: keeps this module stdlib-only at import time
+
+    try:
+        clip = mcp_ux.encode_audio_clip_wav(p, max_sec=max_sec, max_bytes=max_bytes)
+    except (OSError, ValueError) as exc:  # pragma: no cover - the encoder already catches these
+        log.debug("A/B preview of %s failed: %s", p, exc)
+        clip = None
+    if clip is None:
+        info["error"] = "not a readable PCM WAV, or too large for an inline preview"
+        return None, info
+    wav_bytes, mime = clip
+    seconds = _wav_seconds(wav_bytes)
+    source = _source_seconds(p)
+    info["seconds"] = seconds
+    info["bytes"] = len(wav_bytes)
+    info["truncated"] = bool(seconds is not None and source is not None and source - seconds > 0.01)
+    return f"data:{mime};base64,{base64.b64encode(wav_bytes).decode('ascii')}", info
+
+
+def _delta(before: float | None, after: float | None) -> float | None:
+    return round(after - before, 2) if before is not None and after is not None else None
+
+
+def record_ab_audio(
+    before_path: str | Path | None = None,
+    after_path: str | Path | None = None,
+    *,
+    label: str = "",
+    before_lufs: float | None = None,
+    after_lufs: float | None = None,
+    before_tp_db: float | None = None,
+    after_tp_db: float | None = None,
+    max_sec: float = 15.0,
+    max_bytes: int = 450_000,
+) -> dict[str, Any] | None:
+    """Remember a before/after pair of WAV files for the console's A/B audition card.
+
+    Each side becomes an inline `data:audio/wav;base64,...` URI from
+    `mcp_ux.encode_audio_clip_wav`: the first `max_sec` seconds, mixed to mono and
+    downsampled when needed so one side stays under `max_bytes` of WAV data (the
+    console page stays light). LUFS and true peak (dBTP) are optional readings shown
+    as badges with their after − before deltas. Returns the stored dict, or None when
+    neither side could be encoded (the cache is left alone).
+    """
+    sec = _fnum(max_sec)
+    sec = 15.0 if sec is None or sec <= 0 else min(sec, 120.0)
+    cap = _fnum(max_bytes)
+    cap_bytes = 450_000 if cap is None else int(min(max(cap, 4_096), 4_000_000))
+    before_uri, before_info = _clip_data_uri(before_path, max_sec=sec, max_bytes=cap_bytes)
+    after_uri, after_info = _clip_data_uri(after_path, max_sec=sec, max_bytes=cap_bytes)
+    before_uri = _ab_audio_uri(before_uri)
+    after_uri = _ab_audio_uri(after_uri)
+    if before_uri is None and after_uri is None:
+        return None
+    b_lufs, a_lufs = _fnum(before_lufs), _fnum(after_lufs)
+    b_tp, a_tp = _fnum(before_tp_db), _fnum(after_tp_db)
+    ab: dict[str, Any] = {
+        "label": str(label or ""),
+        "before_uri": before_uri,
+        "after_uri": after_uri,
+        "before_lufs": b_lufs,
+        "after_lufs": a_lufs,
+        "before_tp_db": b_tp,
+        "after_tp_db": a_tp,
+        "lufs_delta": _delta(b_lufs, a_lufs),
+        "tp_delta": _delta(b_tp, a_tp),
+    }
+    for side, info in (("before", before_info), ("after", after_info)):
+        for key in ("name", "seconds", "bytes", "truncated", "error"):
+            if key in info:
+                ab[f"{side}_{key}"] = info[key]
+    with _TELEMETRY_LOCK:
+        _TELEMETRY["ab_audio"] = ab
+    return dict(ab)
+
+
+def _take_audio_uri(raw: dict[str, Any]) -> str | None:
+    uri = _ab_audio_uri(raw.get("audio_uri"))
+    if uri is not None:
+        return uri
+    path = raw.get("audio_path")
+    if isinstance(path, (str, Path)) and str(path).strip():
+        found, _ = _clip_data_uri(path, max_sec=10.0, max_bytes=200_000)
+        return _ab_audio_uri(found)
+    return None
+
+
+def _norm_take(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    take_id = raw.get("take_id", raw.get("id"))
+    if take_id is None or isinstance(take_id, bool) or not str(take_id).strip():
+        return None
+    take_id = str(take_id).strip()
+    raw_status = str(raw.get("status") or "pending").strip().lower()
+    status = raw_status if raw_status in TAKE_STATUSES else "pending"
+    take: dict[str, Any] = {
+        "take_id": take_id,
+        "label": str(raw.get("label") or take_id),
+        "kind": str(raw.get("kind") or "take"),
+        "status": status,
+    }
+    index = raw.get("pattern_index")
+    if isinstance(index, int) and not isinstance(index, bool):
+        take["pattern_index"] = index
+    for key in ("snapshot_name", "summary"):
+        value = raw.get(key)
+        if value is not None and str(value) != "":
+            take[key] = str(value)
+    uri = _take_audio_uri(raw)
+    if uri is not None:
+        take["audio_uri"] = uri
+    return take
+
+
+def record_takes(takes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Remember the takes/variations the console lists with Keep and Discard buttons.
+
+    Each take needs a `take_id`; `label`, `kind`, `pattern_index`, `snapshot_name`,
+    `summary` and `status` (`pending`, `kept` or `discarded`; default `pending`) are
+    optional. `audio_uri` is kept only as a `data:audio/` or `blob:` URI; a take with
+    an `audio_path` to a PCM WAV gets a short inline preview instead. Entries without
+    an id are skipped, at most `MAX_TAKES` are kept, and an empty list clears the
+    panel. Returns the stored takes.
+    """
+    if not isinstance(takes, (list, tuple)):
+        raise ValueError("takes must be a list of dicts with a take_id")
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for raw in takes:
+        take = _norm_take(raw)
+        if take is None or take["take_id"] in seen:
+            continue
+        seen.add(take["take_id"])
+        out.append(take)
+        if len(out) >= MAX_TAKES:
+            break
+    with _TELEMETRY_LOCK:
+        _TELEMETRY["takes"] = out
+    return copy.deepcopy(out)
+
+
 def latest_telemetry() -> dict[str, Any]:
-    """A copy of the cached `energy` and `meters` (only the keys that were recorded)."""
+    """A copy of the cached `energy`, `meters`, `ab_audio` and `takes` (only the keys that were recorded)."""
     with _TELEMETRY_LOCK:
         out: dict[str, Any] = {}
         energy = _TELEMETRY.get("energy")
@@ -225,11 +472,17 @@ def latest_telemetry() -> dict[str, Any]:
         meters = _TELEMETRY.get("meters")
         if meters is not None:
             out["meters"] = dict(meters)
+        ab = _TELEMETRY.get("ab_audio")
+        if ab is not None:
+            out["ab_audio"] = dict(ab)
+        takes = _TELEMETRY.get("takes")
+        if takes is not None:
+            out["takes"] = copy.deepcopy(takes)
     return out
 
 
 def clear_telemetry() -> None:
-    """Forget every cached measurement."""
+    """Forget every cached measurement, A/B pair and take."""
     with _TELEMETRY_LOCK:
         _TELEMETRY.clear()
 
@@ -245,7 +498,7 @@ def console_resource(initial_state: dict[str, Any] | None = None) -> dict[str, A
         "uri": CONSOLE_RESOURCE_URI,
         "mimeType": CONSOLE_MIME_TYPE,
         "text": build_console_html(initial_state),
-        "_meta": {"ui": {"prefersBorder": True, "csp": {"connectDomains": [], "resourceDomains": []}}},
+        "_meta": copy.deepcopy(CONSOLE_RESOURCE_META),
     }
 
 
@@ -317,6 +570,30 @@ ul.journal .fail{color:var(--bad)}
 #toast{position:fixed;left:12px;right:12px;bottom:12px;padding:8px 12px;border-radius:6px;background:var(--panel2);
 border:1px solid var(--line);font-size:12px;opacity:0;transition:opacity .2s;pointer-events:none}
 #toast.show{opacity:1}#toast.err{border-color:var(--bad)}
+[hidden]{display:none!important}
+.badge.ok{color:var(--ok)}.badge.bad{color:var(--bad)}
+button.on{border-color:var(--ok);color:var(--ok)}
+#jobs-panel{margin-top:12px}
+ul.jobs{list-style:none;margin:0;padding:0;max-height:180px;overflow:auto}
+ul.jobs li{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:4px 10px;align-items:center;padding:6px 0;
+border-bottom:1px solid var(--line)}
+ul.jobs .jname{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+ul.jobs .jmsg{grid-column:1/-1;color:var(--muted);font-size:11px;overflow-wrap:anywhere}
+.bar{grid-column:1/-1;height:6px;border-radius:3px;background:#0c0e10;overflow:hidden}
+.bar .fill{height:100%;width:0;background:var(--accent2)}
+.ab-row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.ab-label{font-weight:600;margin-bottom:6px;overflow-wrap:anywhere}
+.badges{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
+.hint{color:var(--muted);font-size:11px;margin-top:6px}
+ul.takes{list-style:none;margin:0;padding:0;max-height:320px;overflow:auto}
+ul.takes li{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:6px 4px;border-bottom:1px solid var(--line)}
+ul.takes li.done{opacity:.6}
+ul.takes .tlabel{flex:1 1 160px;min-width:0}
+ul.takes .tlabel div{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+ul.takes .tlabel small{color:var(--muted)}
+ul.takes audio{flex:1 1 220px;max-width:100%;height:32px}
+#diff-view .dbadges{display:flex;gap:6px;flex-wrap:wrap;margin:2px 0 6px}
+#diff-view .dsub{margin-top:8px;font:600 10px var(--mono);letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
 """
 
 _BODY = """
@@ -327,7 +604,28 @@ _BODY = """
   <span id="bridge" class="pill" role="status">Bridge unknown</span>
   <button id="refresh" type="button" aria-label="Refresh session state" title="Reload the session state">Refresh</button>
 </header>
+<section id="jobs-panel" aria-label="Background jobs" hidden>
+  <h2>Background jobs</h2>
+  <ul id="jobs" class="jobs" aria-live="polite"></ul>
+</section>
 <main>
+  <section id="ab-panel" class="wide" aria-label="A / B audition" hidden>
+    <h2>A / B Audition</h2>
+    <div id="ab-label" class="ab-label"></div>
+    <div class="ab-row">
+      <button id="ab-play-a" type="button" aria-label="Play A (Before)" aria-pressed="false">Play A (Before)</button>
+      <button id="ab-play-b" type="button" aria-label="Play B (After)" aria-pressed="false">Play B (After)</button>
+      <button id="ab-toggle" type="button" class="primary" aria-label="Toggle between A and B at the same position">Toggle A↔B</button>
+    </div>
+    <div id="ab-badges" class="badges" aria-label="Loudness and true peak, before and after"></div>
+    <div class="hint">Keys: <kbd>a</kbd> plays Before, <kbd>b</kbd> plays After; switching keeps the playback position.</div>
+    <audio id="ab-a" preload="auto"></audio>
+    <audio id="ab-b" preload="auto"></audio>
+  </section>
+  <section id="takes-panel" class="wide" aria-label="Takes and variations" hidden>
+    <h2>Takes &amp; variations</h2>
+    <ul id="takes" class="takes" aria-label="Takes"></ul>
+  </section>
   <section>
     <h2>Version timeline</h2>
     <ol id="versions" class="timeline" aria-label="Project versions"></ol>
@@ -366,6 +664,8 @@ _JS = r"""
   var SVGNS = "http://www.w3.org/2000/svg";
   var PROTOCOL = __PROTOCOL__;
   var CONSOLE_URI = __CONSOLE_URI__;
+  // Session Console 2.0 tools, used when `state.tools` doesn't name them.
+  var V2_TOOLS = __V2_TOOLS__;
   var state = JSON.parse(document.getElementById("flmcp-initial-state").textContent || "{}");
   var nextId = 1;
   var pending = new Map();
@@ -375,9 +675,21 @@ _JS = r"""
   // rebuilds the version rows, so a refresh between the clicks must not disarm it.
   var armedKey = null;
   var armedTimer = null;
+  // A/B audition: the URI loaded in each <audio>, and the side played last.
+  var abSrc = { a: null, b: null };
+  var abLast = null;
+  // Take previews survive re-renders (moving a playing <audio> keeps it playing).
+  var takeAudio = new Map();
+  var pendingSeek = new WeakMap();
+  var TAKE_STATUSES = { pending: true, kept: true, discarded: true };
+  var DATA_AUDIO_URI_RE = /^data:audio\/[a-z0-9.+-]+;base64,(?=\s*[A-Za-z0-9+/=])[A-Za-z0-9+/=\s]+$/i;
+  var BLOB_URI_RE = /^blob:\S+$/;
 
   function $(id) { return document.getElementById(id); }
   function num(v) { return typeof v === "number" && isFinite(v) ? v : null; }
+  function audioUri(v) {
+    return typeof v === "string" && (DATA_AUDIO_URI_RE.test(v) || BLOB_URI_RE.test(v)) ? v : null;
+  }
   function text(el, v) { el.textContent = v == null ? "" : String(v); return el; }
   function make(tag, cls, content) {
     var el = document.createElement(tag);
@@ -445,9 +757,26 @@ _JS = r"""
       var isConsole = data.resource_uri === CONSOLE_URI;
       if (kind === "diff") {
         if (!result.isError && data.ok !== false) diffState = data;
+      } else if (kind === "job_cancel" && !isConsole) {
+        if (!result.isError) {
+          if (Array.isArray(data.jobs)) state.jobs = data.jobs;
+          else {
+            var jobUpdate = data.job && typeof data.job === "object" ? data.job : data;
+            if (jobUpdate && jobUpdate.job_id != null) mergeJob(jobUpdate);
+          }
+        }
+      } else if ((kind === "take_keep" || kind === "take_discard") && !isConsole) {
+        if (!result.isError && data.ok !== false && Array.isArray(data.takes)) {
+          state.takes = data.takes;
+        }
       } else if (kind === "refresh" || isConsole) {
-        var keys = ["project", "bridge", "versions", "energy", "meters", "morph", "journal"];
+        var keys = ["project", "bridge", "versions", "energy", "meters", "morph", "journal",
+                    "ab_audio", "takes", "jobs"];
+        var optionalKeys = ["ab_audio", "takes", "energy", "meters", "morph", "jobs"];
         keys.forEach(function (k) { if (k in data) state[k] = data[k]; });
+        if (isConsole) {
+          optionalKeys.forEach(function (k) { if (!(k in data)) delete state[k]; });
+        }
         if (data.tools && typeof data.tools === "object") {
           state.tools = state.tools || {};
           for (var t in data.tools) if (typeof data.tools[t] === "string") state.tools[t] = data.tools[t];
@@ -473,11 +802,14 @@ _JS = r"""
     diff: "version_diff",
     rollback: "version_rollback",
     morph: "patch_morph",
-    checkpoint_rollback: "rollback"
+    checkpoint_rollback: "rollback",
+    take_keep: "take_keep",
+    take_discard: "take_discard",
+    job_cancel: "job_cancel"
   };
 
   function resolveToolCall(kind, rawArgs) {
-    var name = state.tools && state.tools[kind];
+    var name = (state.tools && state.tools[kind]) || V2_TOOLS[kind];
     if (!name) return null;
     var actions = state.tool_actions || {};
     var routerAction = typeof actions[kind] === "string" && actions[kind] ? actions[kind] : null;
@@ -530,7 +862,7 @@ _JS = r"""
         if (!(res && res.isError)) {
           var sc = res && res.structuredContent;
           if (sc && typeof sc === "object" && sc.ok === false) {
-            toast(sc.hint || sc.error || (label + " skipped"), true);
+            toast(sc.hint || sc.reason || sc.error || (label + " skipped"), true);
             return;
           }
           done = true;
@@ -547,6 +879,20 @@ _JS = r"""
               toast((sc && sc.reload_note) ||
                 "Restored — reopen the project in FL Studio (File > Recent files)");
             }
+          } else if (kind === "take_keep") {
+            if (sc && sc.fl_applied === false) {
+              toast(sc.hint || ("Kept " + label + " (not applied in FL Studio)"), true);
+            } else {
+              toast("Kept " + label);
+            }
+          } else if (kind === "take_discard") {
+            if (sc && sc.fl_applied === false) {
+              toast(sc.hint || ("Discarded " + label + " (not applied in FL Studio)"), true);
+            } else {
+              toast("Discarded " + label);
+            }
+          } else if (kind === "job_cancel") {
+            toast("Cancel requested for " + label);
           } else {
             toast(label + " done");
           }
@@ -557,9 +903,25 @@ _JS = r"""
         setBusy(false);
         // A rollback or undo moves HEAD and the journal: reload them without replacing the toast.
         if (done && (kind === "rollback" || kind === "checkpoint_rollback")) {
-          return callTool("refresh", {}, "Refresh", true);
+          return callTool("refresh", {}, "Refresh", true).then(function () { return done; });
         }
+        return done;
       });
+  }
+
+  function mergeJob(update) {
+    var jobs = Array.isArray(state.jobs) ? state.jobs : [];
+    jobs.forEach(function (j) {
+      if (!j || typeof j !== "object" || String(j.job_id) !== String(update.job_id)) return;
+      ["status", "progress", "message", "cancel_requested", "error"].forEach(function (k) {
+        if (k in update) j[k] = update[k];
+      });
+    });
+  }
+  function setTakeStatus(id, status) {
+    (Array.isArray(state.takes) ? state.takes : []).forEach(function (t) {
+      if (t && typeof t === "object" && String(t.take_id) === String(id)) t.status = status;
+    });
   }
 
   function setBusy(on) {
@@ -614,7 +976,7 @@ _JS = r"""
 
   function renderVersions() {
     var list = $("versions");
-    var focusedKey = document.activeElement && document.activeElement.dataset.rollbackKey;
+    var focusedKey = document.activeElement && document.activeElement.dataset && document.activeElement.dataset.rollbackKey;
     list.replaceChildren();
     var versions = Array.isArray(state.versions) ? state.versions : [];
     if (!versions.length) { list.appendChild(make("li", "empty", "No snapshots in .flmcp/versions yet.")); return; }
@@ -693,6 +1055,11 @@ _JS = r"""
     return parts.join("; ");
   }
 
+  // ---- musical diff (flp_writer.diff_flp) ------------------------------------
+  var RICH_DIFF_KEYS = ["byte_identical", "musically_identical", "unclassified_binary_changes", "mixer_fx_slots",
+    "mixer_routing", "automation_envelopes", "automation_links", "pattern_notes", "time_signature",
+    "changed_event_ids"];
+
   // Read-only summary of the last Diff reply, built from text nodes only.
   function renderDiff() {
     var root = $("diff-view");
@@ -701,7 +1068,20 @@ _JS = r"""
     if (!d || typeof d !== "object") { root.hidden = true; return; }
     root.hidden = false;
     root.appendChild(make("div", "dhead", shown(d.version_a) + " → " + shown(d.version_b)));
-    if (d.identical === true) { root.appendChild(make("div", "empty", "Identical")); return; }
+    var rich = RICH_DIFF_KEYS.some(function (k) { return k in d; });
+    if (d.identical === true || (rich && d.byte_identical === true)) {
+      root.appendChild(make("div", "empty", "Identical"));
+      return;
+    }
+    var binaryOnly = d.unclassified_binary_changes === true ||
+      (d.byte_identical === false && d.musically_identical === true);
+    if (rich) {
+      var badges = make("div", "dbadges");
+      var nBadges = 0;
+      if (d.musically_identical === false) { badges.appendChild(make("span", "badge chg", "Musical Changes")); nBadges++; }
+      if (binaryOnly) { badges.appendChild(make("span", "badge del", "Binary-Only Changes")); nBadges++; }
+      if (nBadges) root.appendChild(badges);
+    }
     var rows = 0;
     var meta = d.metadata && typeof d.metadata === "object" ? d.metadata : {};
     Object.keys(meta).forEach(function (field) {
@@ -727,6 +1107,9 @@ _JS = r"""
       if (num(a.markers_before) != null && num(a.markers_after) != null && a.markers_before !== a.markers_after) {
         markers.push(a.markers_before + " → " + a.markers_after);
         hit = true;
+      } else if (a.markers_changed === true) {
+        markers.push("edited");
+        hit = true;
       }
       if (a.tracks_changed) { tracks++; hit = true; }
       if (!hit) other.push("#" + a.index);
@@ -735,7 +1118,220 @@ _JS = r"""
     if (markers.length) { diffRow(root, "Markers", markers.join(", ")); rows++; }
     if (tracks) { diffRow(root, "Playlist tracks", "names or settings changed"); rows++; }
     if (other.length) { diffRow(root, "Arrangements", other.join(", ") + " changed"); rows++; }
+    if (rich) {
+      rows += diffSection(root, "Time signature", timeSignatureRows(d.time_signature));
+      rows += diffSection(root, "Pattern notes", patternNoteRows(d.pattern_notes));
+      rows += diffSection(root, "Mixer FX slots", fxSlotRows(d.mixer_fx_slots, d.mixer_params_changed === true));
+      rows += diffSection(root, "Mixer routing", mixerRoutingRows(d.mixer_routing));
+      rows += diffSection(root, "Automation", automationRows(d.automation_envelopes));
+      rows += diffSection(root, "Automation links", automationLinkRows(d.automation_links));
+      if (binaryOnly) {
+        var ids = Array.isArray(d.changed_event_ids) ? d.changed_event_ids : [];
+        rows += diffSection(root, "Binary-only", [["Events", ids.length
+          ? "FLP event ids " + capList(ids.map(String), 12) + " differ; no musical field explains them"
+          : "bytes differ; no musical field explains them"]]);
+      }
+    }
     if (!rows) root.appendChild(make("div", "empty", "No structural changes reported."));
+  }
+
+  function capList(parts, max) {
+    var out = parts.slice(0, max);
+    if (parts.length > max) out.push("+" + (parts.length - max) + " more");
+    return out.join(", ");
+  }
+  function capCountList(parts, max, total) {
+    var out = parts.slice(0, max);
+    var extra = Math.max(parts.length, num(total) || 0) - out.length;
+    if (extra > 0) out.push("+" + extra + " more");
+    return out.join(", ");
+  }
+  function trackLabel(i) {
+    return i === 0 ? "Master" : (num(i) != null ? "Insert " + i : "track ?");
+  }
+  function diffSection(root, title, rowList) {
+    if (!rowList.length) return 0;
+    root.appendChild(make("div", "dsub", title));
+    rowList.forEach(function (r) { diffRow(root, r[0], r[1]); });
+    return rowList.length;
+  }
+  function sig(v) {
+    if (Array.isArray(v) && v.length >= 2 && v[0] != null && v[1] != null) return v[0] + "/" + v[1];
+    if (v && typeof v === "object" && v.numerator != null && v.denominator != null) return v.numerator + "/" + v.denominator;
+    return shown(v);
+  }
+  function timeSignatureRows(ts) {
+    if (!ts || typeof ts !== "object" || ts.changed !== true) return [];
+    var out = [];
+    var before = sig(ts.before), after = sig(ts.after);
+    if (before !== after) out.push(["Project", before + " → " + after]);
+    var mb = Array.isArray(ts.markers_before) ? ts.markers_before : [];
+    var ma = Array.isArray(ts.markers_after) ? ts.markers_after : [];
+    if (JSON.stringify(mb) !== JSON.stringify(ma)) {
+      var list = ma.map(function (m) {
+        if (!m || typeof m !== "object") return "?";
+        var at = num(m.position_ticks) != null ? " @ tick " + m.position_ticks : "";
+        return sig([m.numerator, m.denominator]) + at;
+      });
+      out.push(["Markers", mb.length + " → " + ma.length + " meter markers" + (list.length ? " (" + capList(list, 4) + ")" : "")]);
+    }
+    if (!out.length) out.push(["Meter", "changed"]);
+    return out;
+  }
+  function patternNoteRows(list) {
+    if (!Array.isArray(list)) return [];
+    var rowsOut = list.slice(0, 8).map(function (p) {
+      if (!p || typeof p !== "object") return ["Pattern ?", "changed"];
+      var parts = [];
+      if (num(p.added_count)) parts.push("+" + p.added_count + " added");
+      if (num(p.removed_count)) parts.push("−" + p.removed_count + " removed");
+      if (num(p.changed_count)) parts.push("~" + p.changed_count + " changed");
+      if (p.reordered === true) parts.push("reordered");
+      var value = parts.length ? parts.join(", ") : "changed";
+      if (num(p.notes_before) != null && num(p.notes_after) != null) value += " (" + p.notes_before + " → " + p.notes_after + " notes)";
+      return ["Pattern " + shown(p.index), value];
+    });
+    if (list.length > 8) rowsOut.push(["…", "+" + (list.length - 8) + " more patterns"]);
+    return rowsOut;
+  }
+  function slotPlugin(slots, index) {
+    var hit = (Array.isArray(slots) ? slots : []).filter(function (s) { return s && s.slot === index; })[0];
+    return hit && hit.plugin ? String(hit.plugin) : "slot " + index;
+  }
+  function fxSlotRows(list, paramsChanged) {
+    var rowsOut = [];
+    (Array.isArray(list) ? list : []).slice(0, 8).forEach(function (t) {
+      if (!t || typeof t !== "object") return;
+      var parts = [];
+      (Array.isArray(t.slots_added) ? t.slots_added : []).forEach(function (s) {
+        parts.push("slot " + s + " added (" + slotPlugin(t.after, s) + ")");
+      });
+      (Array.isArray(t.slots_removed) ? t.slots_removed : []).forEach(function (s) {
+        parts.push("slot " + s + " removed (" + slotPlugin(t.before, s) + ")");
+      });
+      (Array.isArray(t.plugins_changed) ? t.plugins_changed : []).forEach(function (s) {
+        parts.push("slot " + s + ": " + slotPlugin(t.before, s) + " → " + slotPlugin(t.after, s));
+      });
+      (Array.isArray(t.states_changed) ? t.states_changed : []).forEach(function (s) {
+        parts.push("slot " + s + " settings changed (" + slotPlugin(t.after, s) + ")");
+      });
+      var key = t.index === 0 ? "Master" : "Insert " + shown(t.index);
+      var name = t.name != null && t.name !== "" ? String(t.name) + ": " : "";
+      rowsOut.push([key, name + (parts.length ? capList(parts, 4) : "slots changed")]);
+    });
+    if (Array.isArray(list) && list.length > 8) rowsOut.push(["…", "+" + (list.length - 8) + " more tracks"]);
+    if (paramsChanged) rowsOut.push(["Mixer params", "levels, routing or track settings changed"]);
+    return rowsOut;
+  }
+  function envName(e) {
+    if (!e || typeof e !== "object") return "?";
+    var name = e.name != null && e.name !== "" ? e.name : (e.name_after != null && e.name_after !== "" ? e.name_after : null);
+    return name != null ? String(name) : "channel " + shown(e.channel);
+  }
+  function automationRows(a) {
+    if (!a || typeof a !== "object") return [];
+    var out = [];
+    var added = Array.isArray(a.added) ? a.added : [];
+    var removed = Array.isArray(a.removed) ? a.removed : [];
+    var changed = Array.isArray(a.changed) ? a.changed : [];
+    if (added.length) out.push(["Added", capList(added.map(envName), 4)]);
+    if (removed.length) out.push(["Removed", capList(removed.map(envName), 4)]);
+    if (changed.length) {
+      out.push(["Changed", capList(changed.map(function (c) {
+        var what = [];
+        var pc = c && c.point_count && typeof c.point_count === "object" ? c.point_count : {};
+        if (num(pc.before) != null && num(pc.after) != null && pc.before !== pc.after) what.push(pc.before + " → " + pc.after + " points");
+        if (c && c.values_changed) what.push("values");
+        if (c && c.curve_changed) what.push("curve");
+        if (c && c.header_or_tail_changed) what.push("settings");
+        return envName(c) + (what.length ? " (" + what.join(", ") + ")" : "");
+      }), 4)]);
+    }
+    if (a.error) out.push(["Error", String(a.error)]);
+    return out;
+  }
+  function fmtSendLevel(v) {
+    return num(v) != null ? Math.round(v * 100) + "%" : "default";
+  }
+  function routeLabel(rt) {
+    if (!rt || typeof rt !== "object") return "?";
+    var base = trackLabel(rt.src) + " → " + trackLabel(rt.dst);
+    if (rt.sidechain === true) return base + " (sidechain)";
+    if (num(rt.level) != null) return base + " (" + Math.round(rt.level * 100) + "%)";
+    return base;
+  }
+  function mixerRoutingRows(r) {
+    if (!r || typeof r !== "object") return [];
+    var out = [];
+    var added = Array.isArray(r.added) ? r.added : [];
+    var removed = Array.isArray(r.removed) ? r.removed : [];
+    var changed = Array.isArray(r.changed) ? r.changed : [];
+    if (added.length || num(r.added_count)) {
+      out.push(["Added", added.length ? capCountList(added.map(routeLabel), 4, r.added_count)
+        : r.added_count + " routes"]);
+    }
+    if (removed.length || num(r.removed_count)) {
+      out.push(["Removed", removed.length ? capCountList(removed.map(routeLabel), 4, r.removed_count)
+        : r.removed_count + " routes"]);
+    }
+    if (changed.length || num(r.changed_count)) {
+      out.push(["Changed", changed.length ? capCountList(changed.map(function (c) {
+        if (!c || typeof c !== "object") return "?";
+        var what = [];
+        var ch = c.changes && typeof c.changes === "object" ? c.changes : {};
+        if (ch.sidechain && typeof ch.sidechain === "object") {
+          what.push(ch.sidechain.after ? "sidechain on" : "sidechain off");
+        }
+        if (ch.level && typeof ch.level === "object") {
+          what.push("level " + fmtSendLevel(ch.level.before) + " → " + fmtSendLevel(ch.level.after));
+        }
+        return trackLabel(c.src) + " → " + trackLabel(c.dst) + (what.length ? " (" + what.join(", ") + ")" : "");
+      }), 4, r.changed_count) : r.changed_count + " routes"]);
+    }
+    if (r.error) out.push(["Error", String(r.error)]);
+    return out;
+  }
+  function linkLabel(lk) {
+    if (!lk || typeof lk !== "object") return "?";
+    var src = lk.source_kind === "automation_clip" && num(lk.channel_index) != null
+      ? "Clip ch " + lk.channel_index
+      : (lk.source_kind ? String(lk.source_kind).replace(/_/g, " ") : "source " + shown(lk.source_id));
+    var target = lk.kind ? String(lk.kind).replace(/_/g, " ") : "param " + shown(lk.param_id);
+    var loc = [];
+    if (num(lk.track) != null) {
+      loc.push(trackLabel(lk.track) + (num(lk.dst) != null ? " → " + trackLabel(lk.dst) : ""));
+      if (num(lk.slot) != null) loc.push("slot " + lk.slot);
+      if (num(lk.param) != null) loc.push("param " + lk.param);
+    } else if (num(lk.channel) != null) {
+      loc.push("ch " + lk.channel);
+      if (num(lk.param) != null) loc.push("param " + lk.param);
+    }
+    if (loc.length) target += " (" + loc.join(" ") + ")";
+    return src + " → " + target;
+  }
+  function automationLinkRows(al) {
+    if (!al || typeof al !== "object") return [];
+    var out = [];
+    var added = Array.isArray(al.added) ? al.added : [];
+    var removed = Array.isArray(al.removed) ? al.removed : [];
+    var changed = Array.isArray(al.changed) ? al.changed : [];
+    if (added.length || num(al.added_count)) {
+      out.push(["Added", added.length ? capCountList(added.map(linkLabel), 4, al.added_count)
+        : al.added_count + " links"]);
+    }
+    if (removed.length || num(al.removed_count)) {
+      out.push(["Removed", removed.length ? capCountList(removed.map(linkLabel), 4, al.removed_count)
+        : al.removed_count + " links"]);
+    }
+    if (changed.length || num(al.changed_count)) {
+      out.push(["Changed", changed.length ? capCountList(changed.map(function (c) {
+        if (!c || typeof c !== "object") return "?";
+        var fields = c.changes && typeof c.changes === "object" ? Object.keys(c.changes) : [];
+        return linkLabel(c) + (fields.length ? " (" + capList(fields, 4) + ")" : "");
+      }), 4, al.changed_count) : al.changed_count + " links"]);
+    }
+    if (al.error) out.push(["Error", String(al.error)]);
+    return out;
   }
 
   function renderEnergy() {
@@ -828,6 +1424,301 @@ _JS = r"""
     });
   }
 
+  // ---- A / B audition -----------------------------------------------------------
+  function abState() { return state.ab_audio && typeof state.ab_audio === "object" ? state.ab_audio : {}; }
+  function abUri(side) { var ab = abState(); return audioUri(side === "a" ? ab.before_uri : ab.after_uri); }
+  function abEl(side) { return $(side === "a" ? "ab-a" : "ab-b"); }
+  function isPlaying(el) { return !!el && el.paused === false && el.ended !== true; }
+  function clearPendingSeek(el) {
+    if (!el) return;
+    var prev = pendingSeek.get(el);
+    if (prev) {
+      if (el.removeEventListener) el.removeEventListener("loadedmetadata", prev.fn);
+      prev.cancelled = true;
+      pendingSeek.delete(el);
+    }
+  }
+  function unloadAudio(el) {
+    if (!el) return;
+    clearPendingSeek(el);
+    if (el.pause) el.pause();
+    if (el.removeAttribute) el.removeAttribute("src");
+    else el.src = "";
+    if (el.load) el.load();
+  }
+  function pauseTakeAudios(exceptEl) {
+    takeAudio.forEach(function (v) {
+      var el = v && v.el;
+      if (el && el !== exceptEl && el.pause && el.paused === false) el.pause();
+    });
+  }
+  function pauseABAudios() {
+    var changed = false;
+    ["a", "b"].forEach(function (side) {
+      var el = abEl(side);
+      if (el && el.pause && el.paused === false) {
+        el.pause();
+        changed = true;
+      }
+    });
+    if (changed) renderAB();
+  }
+  function applySeek(el, t) {
+    var d = num(el.duration);
+    if (d != null && d > 0) t = Math.min(t, Math.max(0, d - 0.05));
+    try { el.currentTime = Math.max(0, t); } catch (e) { /* not seekable yet */ }
+  }
+  function seek(el, t) {
+    clearPendingSeek(el);
+    if (typeof el.readyState === "number" && el.readyState < 1) {
+      var entry = { cancelled: false, fn: null };
+      entry.fn = function () {
+        if (entry.cancelled) return;
+        clearPendingSeek(el);
+        applySeek(el, t);
+      };
+      pendingSeek.set(el, entry);
+      if (el.addEventListener) el.addEventListener("loadedmetadata", entry.fn, { once: true });
+      return;
+    }
+    applySeek(el, t);
+  }
+  function startPlayback(el) {
+    var p = el.play && el.play();
+    if (p && typeof p.catch === "function") {
+      p.catch(function (err) { toast("Playback blocked: " + ((err && err.message) || "the host refused audio"), true); renderAB(); });
+    }
+  }
+  // Play one side. Switching sides starts the new one where the last one was,
+  // so A and B are compared at the same point of the music.
+  function playSide(side) {
+    if (!abUri(side)) return;
+    var el = abEl(side), other = abEl(side === "a" ? "b" : "a");
+    if (isPlaying(el)) {
+      el.pause();
+      abLast = side;
+      renderAB();
+      return;
+    }
+    if (abLast && abLast !== side) {
+      var prev = abEl(abLast);
+      var t = prev && prev.ended === true ? 0 : num(prev && prev.currentTime);
+      if (t != null) seek(el, t);
+    } else if (el.ended === true) {
+      seek(el, 0);
+    }
+    if (other && other.pause && other.paused === false) other.pause();
+    pauseTakeAudios();
+    abLast = side;
+    startPlayback(el);
+    renderAB();
+  }
+  function toggleAB() {
+    if (!abUri("a") || !abUri("b")) return;
+    if (isPlaying(abEl("a"))) playSide("b");
+    else if (isPlaying(abEl("b"))) playSide("a");
+    else playSide(abLast === "a" ? "b" : "a");
+  }
+  function signed(v, digits) { return (v > 0 ? "+" : "") + v.toFixed(digits); }
+  function renderAB() {
+    var ab = abState();
+    var uris = { a: abUri("a"), b: abUri("b") };
+    $("ab-panel").hidden = !(uris.a || uris.b);
+    ["a", "b"].forEach(function (side) {
+      if (abSrc[side] === uris[side]) return;
+      var el = abEl(side);
+      clearPendingSeek(el);
+      if (el.pause) el.pause();
+      abSrc[side] = uris[side];
+      if (uris[side]) el.src = uris[side];
+      else if (el.removeAttribute) el.removeAttribute("src");
+      if (el.load) el.load();
+      abLast = null;
+    });
+    var names = [ab.label, [ab.before_name, ab.after_name].filter(Boolean).join(" → ")].filter(Boolean);
+    text($("ab-label"), names.join(" · "));
+    [["a", "ab-play-a", "Play A (Before)", "Pause A (Before)"], ["b", "ab-play-b", "Play B (After)", "Pause B (After)"]]
+      .forEach(function (cfg) {
+        var btn = $(cfg[1]);
+        var on = isPlaying(abEl(cfg[0]));
+        btn.disabled = !uris[cfg[0]];
+        text(btn, on ? cfg[3] : cfg[2]);
+        btn.setAttribute("aria-label", on ? cfg[3] : cfg[2]);
+        btn.setAttribute("aria-pressed", on ? "true" : "false");
+        if (on) btn.classList.add("on"); else btn.classList.remove("on");
+        btn.title = cfg[0] === "a" ? (ab.before_error || "") : (ab.after_error || "");
+      });
+    $("ab-toggle").disabled = !(uris.a && uris.b);
+    var badges = $("ab-badges");
+    badges.replaceChildren();
+    function badge(cls, label, title) {
+      var b = make("span", "badge" + (cls ? " " + cls : ""), label);
+      if (title) b.title = title;
+      badges.appendChild(b);
+    }
+    var bl = num(ab.before_lufs), al = num(ab.after_lufs), bt = num(ab.before_tp_db), at = num(ab.after_tp_db);
+    if (bl != null) badge("", "A " + bl.toFixed(1) + " LUFS");
+    if (al != null) badge("", "B " + al.toFixed(1) + " LUFS");
+    var dl = num(ab.lufs_delta);
+    if (dl == null && bl != null && al != null) dl = al - bl;
+    if (dl != null) badge(Math.abs(dl) < 0.5 ? "ok" : "chg", "ΔLUFS " + signed(dl, 1), "Loudness change, After − Before");
+    if (bt != null) badge(bt > -1 ? "bad" : "", "A TP " + signed(bt, 1) + " dBTP");
+    if (at != null) badge(at > -1 ? "bad" : "", "B TP " + signed(at, 1) + " dBTP");
+    var dt = num(ab.tp_delta);
+    if (dt == null && bt != null && at != null) dt = at - bt;
+    if (dt != null) badge(at != null && at > -1 ? "bad" : "ok", "ΔTP " + signed(dt, 1) + " dB", "True-peak change, After − Before");
+    if (ab.before_truncated || ab.after_truncated) badge("", "preview clipped", "Only the first seconds are inlined");
+  }
+
+  // ---- takes & variations ---------------------------------------------------------
+  function takePreview(take, uri) {
+    var key = String(take.take_id);
+    var cached = takeAudio.get(key);
+    if (cached && cached.uri === uri) {
+      cached.el.setAttribute("aria-label", "Preview " + (take.label || key));
+      return cached.el;
+    }
+    if (cached) unloadAudio(cached.el);
+    var el = make("audio");
+    el.controls = true;
+    el.preload = "none";
+    el.src = uri;
+    el.setAttribute("aria-label", "Preview " + (take.label || key));
+    el.addEventListener("play", function () {
+      pauseABAudios();
+      pauseTakeAudios(el);
+    });
+    takeAudio.set(key, { uri: uri, el: el });
+    return el;
+  }
+  function renderTakes() {
+    var list = $("takes");
+    var focusedKey = document.activeElement && document.activeElement.dataset && document.activeElement.dataset.takeKey;
+    list.replaceChildren();
+    var takes = (Array.isArray(state.takes) ? state.takes : []).filter(function (t) {
+      return t && typeof t === "object" && t.take_id != null && t.take_id !== "";
+    });
+    $("takes-panel").hidden = !takes.length;
+    var live = {};
+    takes.slice(0, 48).forEach(function (t) {
+      var id = String(t.take_id);
+      var rawStatus = String(t.status || "pending").trim().toLowerCase();
+      var status = TAKE_STATUSES[rawStatus] ? rawStatus : "pending";
+      var isPending = status === "pending";
+      var name = t.label || id;
+      var li = make("li", isPending ? "" : "done");
+      var label = make("div", "tlabel");
+      label.appendChild(make("div", null, name));
+      var meta = [t.kind, num(t.pattern_index) != null ? "pattern " + t.pattern_index : null,
+        t.snapshot_name ? "snapshot " + t.snapshot_name : null].filter(Boolean).join(" · ");
+      if (t.summary) meta += (meta ? " — " : "") + t.summary;
+      if (meta) label.appendChild(make("small", null, meta));
+      li.appendChild(label);
+      var uri = audioUri(t.audio_uri);
+      if (uri) { li.appendChild(takePreview(t, uri)); live[id] = true; }
+      if (!isPending) {
+        li.appendChild(make("span", "badge " + (status === "kept" ? "ok" : status === "discarded" ? "del" : ""), status));
+      } else {
+        var keep = make("button", "primary", "Keep");
+        keep.type = "button";
+        keep.disabled = busy;
+        keep.setAttribute("aria-label", "Keep " + name);
+        keep.dataset.takeKey = "keep:" + id;
+        keep.addEventListener("click", function () {
+          disarm();
+          callTool("take_keep", { take_id: id }, name).then(function (ok) {
+            if (ok) { setTakeStatus(id, "kept"); render(); }
+          });
+        });
+        var discard = make("button", "danger", "Discard");
+        discard.type = "button";
+        discard.disabled = busy;
+        var dKey = "discard:" + id;
+        discard.dataset.takeKey = dKey;
+        showArmed(discard, dKey, "Discard", "Discard " + name);
+        discard.addEventListener("click", function () {
+          armed(dKey, function () {
+            callTool("take_discard", { take_id: id }, name).then(function (ok) {
+              if (ok) { setTakeStatus(id, "discarded"); render(); }
+            });
+          });
+        });
+        li.appendChild(keep);
+        li.appendChild(discard);
+        list.appendChild(li);
+        if (focusedKey === dKey && !discard.disabled) discard.focus();
+        else if (focusedKey === "keep:" + id && !keep.disabled) keep.focus();
+        return;
+      }
+      list.appendChild(li);
+    });
+    // Forget previews of takes that are gone.
+    takeAudio.forEach(function (v, k) {
+      if (!live[k]) {
+        unloadAudio(v && v.el);
+        takeAudio.delete(k);
+      }
+    });
+  }
+
+  // ---- background jobs --------------------------------------------------------------
+  function jobPercent(j) {
+    var status = String(j.status || "").toLowerCase();
+    if (status === "completed") return 100;
+    var p = num(j.progress);
+    if (p == null) return null;
+    return Math.round(Math.max(0, Math.min(100, p > 1 ? p : p * 100)));
+  }
+  function renderJobs() {
+    var list = $("jobs");
+    list.replaceChildren();
+    var jobs = (Array.isArray(state.jobs) ? state.jobs : []).filter(function (j) {
+      return j && typeof j === "object" && j.job_id != null && j.job_id !== "";
+    });
+    $("jobs-panel").hidden = !jobs.length;
+    jobs.slice(0, 12).forEach(function (j) {
+      var id = String(j.job_id);
+      var status = String(j.status || "queued").toLowerCase();
+      var active = status === "queued" || status === "running";
+      var name = j.label || j.kind || id;
+      var li = make("li");
+      li.appendChild(make("span", "jname", name + (j.kind && j.label ? " · " + j.kind : "")));
+      var badgeCls = status === "completed" ? "ok" : status === "failed" ? "bad" : status === "cancelled" ? "del" : "chg";
+      var pct = jobPercent(j);
+      li.appendChild(make("span", "badge " + badgeCls,
+        status + (active && pct != null ? " " + pct + "%" : "") + (j.cancel_requested === true && active ? " · cancelling" : "")));
+      if (active) {
+        var cancel = make("button", "danger", "Cancel");
+        cancel.type = "button";
+        cancel.disabled = busy || j.cancel_requested === true;
+        cancel.setAttribute("aria-label", "Cancel " + name);
+        cancel.addEventListener("click", function () {
+          callTool("job_cancel", { job_id: id }, name).then(function (ok) {
+            if (ok) { mergeJob({ job_id: id, cancel_requested: true }); render(); }
+          });
+        });
+        li.appendChild(cancel);
+      } else {
+        li.appendChild(make("span"));
+      }
+      var bar = make("div", "bar");
+      var fill = make("div", "fill");
+      fill.style.width = (pct == null ? 0 : pct) + "%";
+      if (status === "failed") fill.style.background = "var(--bad)";
+      else if (status === "completed") fill.style.background = "var(--ok)";
+      bar.setAttribute("role", "progressbar");
+      bar.setAttribute("aria-label", name + " progress");
+      bar.setAttribute("aria-valuemin", "0");
+      bar.setAttribute("aria-valuemax", "100");
+      if (pct != null) bar.setAttribute("aria-valuenow", String(pct));
+      bar.appendChild(fill);
+      li.appendChild(bar);
+      var msg = j.error || j.message;
+      if (msg) li.appendChild(make("span", "jmsg", msg));
+      list.appendChild(li);
+    });
+  }
+
   function render() {
     ["refresh", "checkpoint"].forEach(function (id) { $(id).disabled = busy; });
     var m = state.morph || {};
@@ -838,15 +1729,46 @@ _JS = r"""
       ? "Morph " + (m.plugin || "the plugin") + " between " + m.from + " and " + m.to
       : "Save two patch snapshots of the same plugin first, then Refresh";
     showArmed($("checkpoint"), "checkpoint_rollback", "Undo Last Action");
-    renderHeader(); renderBridge(); renderVersions(); renderDiff(); renderEnergy(); renderMeters(); renderMorph(); renderJournal();
+    renderHeader(); renderBridge(); renderJobs(); renderAB(); renderTakes();
+    renderVersions(); renderDiff(); renderEnergy(); renderMeters(); renderMorph(); renderJournal();
   }
 
   // ---- controls ---------------------------------------------------------------
   window.addEventListener("keydown", function (event) {
-    if (event.key !== "Escape" || (!armedKey && !diffState)) return;
-    disarm();
-    diffState = null;
-    render();
+    if (event.key !== "Escape") return;
+    if (armedKey) {
+      disarm();
+      render();
+      return;
+    }
+    if (diffState) {
+      diffState = null;
+      render();
+    }
+  });
+  // `a` / `b` audition the A/B pair, unless the user is typing or using a slider.
+  window.addEventListener("keydown", function (event) {
+    if (event.repeat) return;
+    var key = typeof event.key === "string" ? event.key.toLowerCase() : "";
+    if ((key !== "a" && key !== "b") || event.ctrlKey || event.metaKey || event.altKey) return;
+    var target = event.target;
+    var tag = target && typeof target.tagName === "string" ? target.tagName.toUpperCase() : "";
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (target && target.isContentEditable)) return;
+    if (!abUri(key)) return;
+    if (typeof event.preventDefault === "function") event.preventDefault();
+    playSide(key);
+  });
+  $("ab-play-a").addEventListener("click", function () { playSide("a"); });
+  $("ab-play-b").addEventListener("click", function () { playSide("b"); });
+  $("ab-toggle").addEventListener("click", toggleAB);
+  ["a", "b"].forEach(function (side) {
+    var el = abEl(side), other = abEl(side === "a" ? "b" : "a");
+    el.addEventListener("play", function () {
+      if (other && other.pause && other.paused === false) other.pause();
+      pauseTakeAudios();
+      renderAB();
+    });
+    ["pause", "ended"].forEach(function (ev) { el.addEventListener(ev, renderAB); });
   });
   $("refresh").addEventListener("click", function () { callTool("refresh", {}, "Refresh"); });
   $("morph").addEventListener("input", function () {
@@ -885,13 +1807,13 @@ def build_console_html(initial_state: dict[str, Any] | None = None) -> str:
     """Return the self-contained Session Console page with `initial_state` embedded safely."""
     state = _sanitize_state(initial_state)
     js = (_JS.replace("__PROTOCOL__", script_safe_json(MCP_APPS_PROTOCOL_VERSION))
-          .replace("__CONSOLE_URI__", script_safe_json(CONSOLE_RESOURCE_URI)))
+          .replace("__CONSOLE_URI__", script_safe_json(CONSOLE_RESOURCE_URI))
+          .replace("__V2_TOOLS__", script_safe_json(V2_DEFAULT_TOOLS)))
     return (
         "<!doctype html>\n"
         '<html lang="en">\n<head>\n<meta charset="utf-8">\n'
         '<meta name="viewport" content="width=device-width,initial-scale=1">\n'
-        '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; '
-        "style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:\">\n"
+        f"{CONSOLE_CSP_META}\n"
         "<title>fLMCP Session Console</title>\n"
         f"<style>{_CSS}</style>\n</head>\n<body>\n{_BODY}\n"
         f'<script type="application/json" id="flmcp-initial-state">{script_safe_json(state)}</script>\n'

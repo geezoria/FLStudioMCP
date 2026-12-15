@@ -208,3 +208,185 @@ def test_arrange_second_arrangement_and_legacy_marker_and_duplicate_diff(tmp_pat
     p_leg = flp_parser.inspect_flp(legacy_out)
     assert "markers" not in p_leg["patterns"][0]
     assert p_leg["arrangements"][0]["markers"] == [{"position_ticks": 384, "name": "Hook"}]
+
+
+# ---------------------------------------------------------------------------
+# Surgical edits and the musical diff
+# ---------------------------------------------------------------------------
+
+
+def _song(tmp_path: Path) -> Path:
+    from fl_studio_mcp import flp_builder
+
+    src = tmp_path / "song.flp"
+    flp_builder.build_flp(
+        src,
+        channels=[{"name": "Kick", "kind": "sampler"}, {"name": "Bass", "kind": "sampler"},
+                  {"kind": "automation_clip", "name": "Cutoff",
+                   "points": [{"position_beats": 0, "value": 0.0}, {"position_beats": 4, "value": 1.0}]}],
+        patterns=[
+            {"index": 1, "name": "Drums", "notes": [
+                {"channel": 0, "midi": 36, "start_bar": 0, "length_bars": 0.25},
+                {"channel": 0, "midi": 38, "start_bar": 0.5, "length_bars": 0.25}]},
+            {"index": 2, "name": "Bass", "notes": [
+                {"channel": 1, "midi": 40, "start_bar": 0, "length_bars": 0.5, "fine_pitch": 130, "mod_x": 9,
+                 "release": 33, "group": 2},
+                {"channel": 0, "midi": 126, "start_bar": 0.5, "length_bars": 0.5}]},
+        ],
+        placements=[
+            {"pattern": 1, "track": 1, "start_bar": 1, "length_bars": 1},
+            {"pattern": 2, "track": 2, "start_bar": 1, "length_bars": 1},
+            {"pattern": 1, "track": 1, "start_bar": 2, "length_bars": 1},
+            {"channel": 2, "track": 3, "start_bar": 1, "length_bars": 1},
+        ],
+        markers=[{"name": "Intro", "bar": 1}, {"name": "Drop", "bar": 5}],
+        dry_run=False,
+    )
+    return src
+
+
+def _clips(path: Path) -> list[dict]:
+    return flp_parser.inspect_flp(path)["arrangements"][0]["clips"]
+
+
+def _notes(path: Path, pattern: int) -> list[dict]:
+    body = path.read_bytes()
+    return flp_writer.decode_full_notes(flp_writer._scan_project(body)["patterns"].get(pattern, b""))
+
+
+def test_diff_flp_reports_byte_and_musical_identity(tmp_path):
+    src = _song(tmp_path)
+    same = flp_writer.diff_flp(src, src)
+    assert same["identical"] is True and same["byte_identical"] and same["musically_identical"]
+    assert same["unclassified_binary_changes"] is False and same["changed_event_ids"] == []
+    # Append an event no structured field covers: never claim identical.
+    data = src.read_bytes()
+    body = data[22:] + _event(30, 7)
+    other = tmp_path / "other.flp"
+    other.write_bytes(data[:18] + struct.pack("<I", len(body)) + body)
+    d = flp_writer.diff_flp(src, other)
+    assert d["identical"] is False and d["byte_identical"] is False
+    assert d["musically_identical"] is True and d["unclassified_binary_changes"] is True
+    assert d["changed_event_ids"] == [30]
+
+
+def test_diff_flp_note_fields_time_signature_and_automation(tmp_path):
+    from fl_studio_mcp import flp_builder
+
+    src = _song(tmp_path)
+    out = tmp_path / "v2.flp"
+    flp_builder.build_flp(out, source_path=src, beats_per_bar=None, time_sig_num=7, time_sig_den=8,
+                          replace_patterns=[{"index": 2, "notes": [
+                              {"channel": 1, "midi": 40, "start_bar": 0, "length_bars": 0.5, "fine_pitch": 140,
+                               "mod_x": 9, "release": 33, "group": 2, "pan": 0.5}]}],
+                          channels=[{"kind": "automation_clip", "name": "Res",
+                                     "points": [{"position_beats": 0, "value": 0.2}]}],
+                          dry_run=False)
+    d = flp_writer.diff_flp(src, out)
+    assert d["identical"] is False and d["unclassified_binary_changes"] is False
+    assert d["time_signature"]["changed"] is True
+    assert d["time_signature"]["after"] == {"numerator": 7, "denominator": 8}
+    (pat,) = d["pattern_notes"]
+    assert pat["index"] == 2 and pat["changed_count"] == 1 and pat["removed_count"] == 1
+    changes = pat["changed"][0]["changes"]
+    assert changes["fine_pitch"] == {"before": 130, "after": 140} and "pan" in changes
+    assert [a["name"] for a in d["automation_envelopes"]["added"]] == ["Res"]
+    assert d["mixer_fx_slots"] == []
+
+
+def test_diff_flp_mixer_fx_slots():
+    a = [[{"slot": 0, "plugin": "Fruity Limiter", "state_sha256": "aa", "header_sha256": "h"}]]
+    b = [[{"slot": 0, "plugin": "Fruity Limiter", "state_sha256": "bb", "header_sha256": "h"},
+          {"slot": 1, "plugin": "Fruity Delay 3", "state_sha256": "cc", "header_sha256": "h"}]]
+    (track,) = flp_writer._diff_mixer_slots(a, b, {0: "Master"})
+    assert track["name"] == "Master" and track["slots_added"] == [1] and track["states_changed"] == [0]
+    assert flp_writer._diff_mixer_slots(a, a, {}) == []
+
+
+def test_transpose_pattern_preserves_every_other_field(tmp_path):
+    src = _song(tmp_path)
+    before = _notes(src, 2)
+    out = tmp_path / "t.flp"
+    res = flp_writer.transpose_pattern(src, out, pattern=2, semitones=3, dry_run=False)
+    assert res["ok"] and res["notes_transposed"] == 2 and res["notes_clamped"] == 1
+    after = _notes(out, 2)
+    assert [n["midi"] for n in after] == [43, 127]
+    for b, a in zip(before, after):
+        assert {k: v for k, v in a.items() if k != "midi"} == {k: v for k, v in b.items() if k != "midi"}
+    assert _notes(out, 1) == _notes(src, 1)
+    only = flp_writer.transpose_pattern(src, tmp_path / "c.flp", pattern=2, semitones=-12, channel=1,
+                                        dry_run=False)
+    assert [n["midi"] for n in _notes(tmp_path / "c.flp", 2)] == [28, 126] and only["notes_transposed"] == 1
+    with pytest.raises(ValueError):
+        flp_writer.transpose_pattern(src, tmp_path / "x.flp", pattern=9, semitones=1, dry_run=False)
+
+
+def test_replace_pattern_notes_round_trips_and_defaults_to_dry_run(tmp_path):
+    src = _song(tmp_path)
+    original = src.read_bytes()
+    notes = [{"channel": 1, "midi": 50, "start_bar": 0.25, "length_bars": 0.25, "mod_y": 3, "release": 100}]
+    dry = flp_writer.replace_pattern_notes(src, pattern=2, notes=notes, name="Bass B")
+    assert dry["ok"] and dry["dry_run"] is True and not (tmp_path / "song_edited.flp").exists()
+    res = flp_writer.replace_pattern_notes(src, pattern=2, notes=notes, name="Bass B", dry_run=False)
+    out = Path(res["output_path"])
+    assert out.name == "song_edited.flp" and src.read_bytes() == original
+    (note,) = _notes(out, 2)
+    assert note["midi"] == 50 and note["mod_y"] == 3 and note["release"] == 100
+    pats = {p["index"]: p for p in flp_parser.inspect_flp(out)["patterns"]}
+    assert pats[2]["name"] == "Bass B" and pats[1]["name"] == "Drums"
+    with pytest.raises(FileExistsError):
+        flp_writer.replace_pattern_notes(src, out, pattern=2, notes=notes, dry_run=False)
+    with pytest.raises(ValueError):
+        flp_writer.replace_pattern_notes(src, src, pattern=2, notes=notes, overwrite=True, dry_run=False)
+
+
+def test_move_and_delete_clips_touch_only_the_selected_clips(tmp_path):
+    src = _song(tmp_path)
+    before = _clips(src)
+    out = tmp_path / "moved.flp"
+    res = flp_writer.move_clips(src, out, pattern=1, delta_bars=2, target_track=4, dry_run=False)
+    assert res["clips_moved"] == 2
+    after = _clips(out)
+    moved = [c for c in after if c.get("pattern") == 1]
+    assert sorted(c["position_ticks"] for c in moved) == sorted(c["position_ticks"] + 2 * 384
+                                                               for c in before if c.get("pattern") == 1)
+    assert all(c["track"] == 4 for c in moved)
+    assert [c for c in after if c.get("pattern") != 1] == [c for c in before if c.get("pattern") != 1]
+    assert flp_writer.diff_flp(src, out)["pattern_notes"] == []
+
+    gone = tmp_path / "deleted.flp"
+    res = flp_writer.delete_clips(src, gone, start_bar_min=2, dry_run=False)
+    assert res["clips_deleted"] == 1 and len(_clips(gone)) == len(before) - 1
+    with pytest.raises(ValueError, match="filter"):
+        flp_writer.delete_clips(src, gone, overwrite=True, dry_run=False)
+    with pytest.raises(ValueError):
+        flp_writer.move_clips(src, tmp_path / "x.flp", pattern=1, delta_bars=-5, dry_run=False)
+
+
+def test_duplicate_section_keeps_clip_kinds_and_markers(tmp_path):
+    src = _song(tmp_path)
+    before = _clips(src)
+    out = tmp_path / "dup.flp"
+    res = flp_writer.duplicate_section(src, out, start_bar=1, end_bar=3, dest_bar=9, repeats=2, dry_run=False)
+    assert res["clips_copied"] == 2 * len(before) and res["markers_copied"] == 2
+    after = _clips(out)
+    assert len(after) == 3 * len(before)
+    copies = [c for c in after if c["position_ticks"] >= 8 * 384]
+    kinds = sorted((("pattern", c["pattern"]) if c.get("pattern") is not None else ("channel", c["channel"]))
+                   for c in copies)
+    orig = sorted((("pattern", c["pattern"]) if c.get("pattern") is not None else ("channel", c["channel"]))
+                  for c in before)
+    assert kinds == sorted(orig * 2)
+    markers = flp_parser.inspect_flp(out)["arrangements"][0]["markers"]
+    assert [m["name"] for m in markers].count("Intro") == 3
+    with pytest.raises(ValueError, match="overlaps"):
+        flp_writer.duplicate_section(src, out, start_bar=1, end_bar=3, dest_bar=2, overwrite=True, dry_run=False)
+
+
+def test_apply_edit_validates_parameters():
+    with pytest.raises(ValueError, match="unexpected"):
+        flp_writer.validate_edit_params("move_clips", {"pattern": 1, "delta_bars": 1, "bogus": 2})
+    with pytest.raises(ValueError, match="Unknown surgical edit"):
+        flp_writer.edit_param_names("explode")
+    assert flp_writer.validate_edit_params("transpose_pattern", {"pattern": 1, "semitones": 2, "channel": 3}) == {
+        "pattern": 1, "semitones": 2, "channel": [3]}
