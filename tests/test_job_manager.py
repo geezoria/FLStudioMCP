@@ -144,16 +144,18 @@ def test_cancel_hook_terminates_subprocess(mgr: BackgroundJobManager):
 
 def test_hook_registered_after_cancel_runs_immediately_and_unregister(mgr: BackgroundJobManager):
     calls: list[str] = []
+    ready = threading.Event()
     proceed = threading.Event()
 
     def work(job: JobContext) -> None:
         unregister = job.register_cancel_hook(lambda: calls.append("removed"))
         unregister()
+        ready.set()
         proceed.wait(5)
         job.register_cancel_hook(lambda: calls.append("late"))
 
     job_id = mgr.submit("x", work)["job_id"]
-    _wait_status(mgr, job_id, "running")
+    assert ready.wait(5)
     mgr.cancel(job_id)
     proceed.set()
     assert mgr.result(job_id, wait_sec=5)["status"] == "cancelled"

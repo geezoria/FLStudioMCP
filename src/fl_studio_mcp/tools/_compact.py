@@ -1,9 +1,9 @@
 """Compact domain router tools (default `FLMCP_TOOLSETS=compact`).
 
-Collapses the full 253-tool catalog into 10 domain router tools plus the 4 core
-discovery tools (14 tools total, ~7.3k tokens instead of ~76k — 90% smaller), while preserving
+Collapses the full 273-tool catalog into 10 domain router tools plus the 4 core
+discovery tools (14 tools total, ~7.6k tokens instead of ~85k — 90% smaller), while preserving
 strict Pydantic argument validation, JSON Schema `enum` discovery, accurate MCP
-annotations, `ToolError` reporting, and session action journaling.
+annotations, `ToolError` reporting, rich MCP media attachments, and session action journaling.
 """
 
 from __future__ import annotations
@@ -135,9 +135,10 @@ ROUTER_DEFS: tuple[RouterDef, ...] = (
             "Inspect and control FL Studio Mixer tracks, dB/normalized faders, pan, mute/solo/arm, "
             "stereo separation, 3-band EQ in Hz/dB, routing/sends, FX slots and `.fst` loading, "
             "peak meters, Mix Doctor diagnosis/auto-fix, live loopback listen, closed-loop reference "
-            "matching (`auto_match_reference`) and auto-unmasking (`auto_unmask`), gain staging, "
-            "bulk/organize, FX intents/chains, sidechain/sends, EQ 2 master fits (`fit_eq2_master`), "
-            "section analysis, and rollback checkpoints."
+            "matching (`auto_match_reference`), auto-unmasking (`auto_unmask`), role-based multi-track "
+            "balancing (`balance`), live multi-track stem bounce (`bounce_stems`), vocal production "
+            "chain/balance (`vocal_chain`, `vocal_balance`), gain staging, bulk/organize, FX intents/chains, "
+            "sidechain/sends, EQ 2 master fits (`fit_eq2_master`), section analysis, and rollback checkpoints."
         ),
         when_to_use=(
             "Use for every Mixer-track edit, mixing workflow, live mix loudness/masking check, and "
@@ -167,7 +168,7 @@ ROUTER_DEFS: tuple[RouterDef, ...] = (
         purpose=(
             "Search installed plugins and `.fst` presets, map any synth/FX into canonical controls "
             "(`map_controls`), shape sound by musical intent (`shape_sound`), snapshot/mutate/morph "
-            "patches (`patch_morph`), read or set parameters in normalized or real units, navigate "
+            "patches (`patch_morph`, `variations`), read or set parameters in normalized or real units, navigate "
             "presets, mine saved patches (`patch_mine_search`), inspect FPC pads, and show plugin editors."
         ),
         when_to_use=(
@@ -249,7 +250,7 @@ ROUTER_DEFS: tuple[RouterDef, ...] = (
         purpose=(
             "Query music theory primitives, analyze existing Piano Roll key/chords/gaps/groove "
             "(`analyze_musical_context`), compose harmony- and kick-locked companion parts "
-            "(`compose_companion`), transfer micro-timing grooves (`transfer_groove`), and emit "
+            "(`compose_companion`, `compose_variations`), transfer micro-timing grooves (`transfer_groove`), and emit "
             "chord progressions, melodies, basslines, arpeggios, and drum grooves."
         ),
         when_to_use=(
@@ -277,9 +278,10 @@ ROUTER_DEFS: tuple[RouterDef, ...] = (
         purpose=(
             "Capture live loopback audio (Windows WASAPI / macOS 14.2+ CoreAudio Process Tap), "
             "compute BS.1770 loudness and reference diffs, separate 4 stems (`separate_stems`) or "
-            "compile remix FLPs (`remix_to_flp`), analyze/slice files, index/search local samples "
-            "by key/BPM/similarity (`index_samples`, `search_samples`), synthesize one-shots, transcribe "
-            "drum stems, run DnB flips, and transcribe voice."
+            "compile remix FLPs (`remix_to_flp`), build key-matched kits (`build_kit`), extract song "
+            "section structure (`extract_structure`), match acapellas (`acapella_match`), analyze/slice "
+            "files, index/search local samples by key/BPM/similarity (`index_samples`, `search_samples`), "
+            "synthesize one-shots, transcribe drum stems, run DnB flips, and transcribe voice."
         ),
         when_to_use=(
             "Use for standalone audio files, 4-stem separation, offline remix FLPs, loudness/reference "
@@ -306,10 +308,11 @@ ROUTER_DEFS: tuple[RouterDef, ...] = (
         title="Manage Project, FLP, UI and Session",
         purpose=(
             "Inspect project snapshots and metadata, save/undo/redo, CLI render, inspect/audit/diff/"
-            "arrange or compile full `.flp` songs offline (`flp_build`), record live automation, "
-            "control FL UI windows/pickers, run batched/raw bridge calls, introspect FL's API, "
-            "review/roll back session history, FLP transactions/versions (`tx_*`), project memory, "
-            "and the Session Console."
+            "arrange or compile full `.flp` songs offline (`flp_build`, `midi_to_flp`, `arrange_song`), "
+            "record live automation, control FL UI windows/pickers, run setup/repair (`setup`), manage "
+            "background jobs (`job_*`) and takes (`take_*`), run batched/raw bridge calls, introspect "
+            "FL's API, review/roll back session history, FLP transactions/versions (`tx_*`), project "
+            "memory/Style DNA (`style_dna`), and the Session Console."
         ),
         when_to_use=(
             "Use for project-wide state, saving/undo/rollback, offline `.flp` files, live automation "

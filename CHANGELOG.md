@@ -5,6 +5,36 @@ All notable changes to fLMCP are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- **MCP 2.x Rich Media (`ImageContent` / `AudioContent` / `ResourceLink`), Progress, Elicitation & Non-Blocking Background Jobs (`mcp_ux.py`, `job_manager.py`, `server.py`, `tools/_meta.py`, `tools/_compact.py`, `tools/_toolsets.py`).**
+  Tools returning `_media` attachments now transparently emit native MCP `ImageContent` (spectrograms, section curves), downsampled PCM16 `AudioContent` clips, and `ResourceLink` file links across both flat tools and compact routers; pure offline tools bypass FL's global live lock; long-running jobs (`audio_separate_stems`, `audio_remix_to_flp`, `audio_index_samples`, `plugin_patch_mine_index`, `project_render`) support `background=True` via `BackgroundJobManager` (`fl_job_list`, `fl_job_status`, `fl_job_cancel`, `fl_job_result`) with subprocess cancellation hooks and `ctx.report_progress`; destructive operations support interactive `ctx.elicit` confirmation with automatic `dry_run` fallback.
+- **Session Console 2.0 & Live Resources (`session_console.py`, `server.py`, `tools/meta.py`).**
+  Added an A/B audio audition player (`media-src data: blob:` CSP, zero external network access), interactive Takes Keep/Discard panel, Git-for-Beats 2.0 musical diff views, background job progress/cancel strip, and two new live resources: `fl://profile` and `fl://telemetry` (10 resources total).
+- **Chat-Native Setup (`fl_setup`) & Opt-In Audio `.mcpb` Bundle (`setup_service.py`, `mcpb-audio/`, `.github/workflows/release.yml`).**
+  Added `fl_setup` (`check`, `fix`, `install_bridge`, `update_bridge`) and enriched `fl_ping` with live capability discovery (`audio_extra`, capture backends, bridge version mismatch, FL 2026.2 security notice), plus an opt-in `flmcp-audio` `.mcpb` bundle pinning `flmcp-studio[audio]`.
+- **Verified Linked Offline Automation Clips (`ev 227`/`ev 230`) & Offline Mixer Routing Topology (`ev 235`/`ev 225`) (`flp_automation.py`, `flp_routing.py`, `flp_builder.py`, `flp_transaction.py`).**
+  Reverse-engineered and round-trip verified across all 168 FL Studio 2026 factory `.flp` projects: offline automation clips now link directly to mixer faders/pan/stereo separation/sends, FX slot mix/mute, channel volume/pan/pitch/cutoff, plugin parameters, and Master tempo with optional formulas; offline `.flp` builds and transactions now support validated mixer buses, send levels, and 0% sidechain routes with cycle rejection.
+- **Git-for-Beats 2.0 Surgical FLP Edits & Trustworthy Musical Diff (`flp_writer.py`, `flp_builder.py`, `flp_transaction.py`).**
+  Added surgical transaction ops `move_clips`, `delete_clips`, `duplicate_section`, `replace_pattern_notes`, and `transpose_pattern`; upgraded `diff_flp` with `byte_identical`, `musically_identical`, `unclassified_binary_changes`, FX slot inventories/state hashes, decoded automation envelopes/links, mixer routing, full note fields, and time signatures; preserved `fine_pitch`/`release`/`mod_x`/`mod_y`/`group` and explicit odd-meter `time_sig_num`/`time_sig_den` headers in `flp_builder`.
+- **Role-Based Mix Balancing, Live Multi-Track Solo Stem Bounce, Strict FL Capture & Calibrated EQ2 Width (`mix_balance.py`, `live_audio.py`, `mac_audio_tap.py`, `ears_pro.py`, `tools/mixer.py`).**
+  Added `mixer_balance` (short-term LUFS role balancing across Kick/808/Drums/Vocal/Synths with genre profiles or reference stems), `mixer_bounce_stems` (bar-aligned FL-only live solo WAV stems without closing FL), `strict_fl_only` capture provenance guards on Windows and macOS, and calibrated EQ2 Q↔width live application + multi-step best-checkpoint convergence.
+- **Multitrack MIDI-to-FLP Orchestrator & Blueprint Song Arranger (`midi_io.py`, `midi_to_flp.py`, `song_arranger.py`, `tools/project.py`, `tools/audio.py`).**
+  Added `project_midi_to_flp` (format-0/1 multitrack SMF compiler with tempo/meter maps and optional Patch Mine matching), `audio_extract_structure` (automatic section boundary & energy extraction), and `project_arrange_song` (full song arrangement transactions with section variations, drum fills, risers/impacts, and automation sweeps).
+- **One-Click Kit Builder & Takes/Variations Engine (`kit_builder.py`, `variations.py`, `tools/audio.py`, `tools/generators.py`, `tools/plugins.py`, `tools/meta.py`).**
+  Added `audio_build_kit` (key-matched sample search + 24-bit synth fallback + Patch Mine 808 + 1-bar preview WAV + transaction), `gen_compose_variations`, `plugin_variations`, and `fl_take_list` / `fl_take_keep` / `fl_take_discard`.
+- **Vocal Production Suite, Auto-Populated Memory & Producer „Style DNA“ (`vocal_engine.py`, `project_memory.py`, `tools/mixer.py`, `tools/audio.py`, `tools/project.py`).**
+  Added `mixer_vocal_chain` (Pitcher key/scale/speed, sibilance peak measurement + targeted de-essing, crest-calibrated compression), `mixer_vocal_balance`, `audio_acapella_match`, auto-populated initial project memory via `infer_channel_roles`, global `~/.flmcp/profile.json`, and `project_style_dna`.
+- **Queued Multi-Format / `/Z` ZIP Rendering (`fl_render.py`, `tools/project.py`).**
+  Upgraded `project_render` with `formats`, `export_zip` (`/Z`), `analyze_loudness`, `wait_for_fl_close_sec`, cancellation, and `background=True` execution.
+- **4 New Guided Prompts, MCP Argument Completions & FLBench 65/65 (`prompts.py`, `flbench.py`).**
+  Added `vocal_production`, `build_kit_workflow`, `arrange_from_reference`, and `first_run_setup` (12 prompts total) with `@mcp.completion()` argument suggestions, and expanded **FLBench** from 50 → **65 tasks** across 13 categories (65/65).
+
+### Fixed
+
+- **Deterministic macOS Piano Roll Trigger & Odd-Meter Live Markers (`fl_windows.py`, `fl_bridge/device_FLStudioMCP.py`).**
+  macOS `_mac_piano_roll_script` now attempts named Accessibility menu lookup before falling back to `Cmd+Opt+Y` with explicit diagnostic metadata; live `playlist.addMarker` now computes bar-to-tick conversion using FL's active time signature (`getNumerator`/`getDenominator`) instead of assuming 4/4.
+
 ## [1.0.1] — 2026-12-13
 
 Full **FL Studio 2026.2** 25-FX-slot support end-to-end (Patch Mine, binary `.flp` grafting verified live on `FL64.exe 26.2.0.5858`, and live bridge `mixer.slotCount`/`mixer.setSlotMix`), `flmcp doctor` FL Studio 2026.2 security notice (`ans=1020`), timeline-accurate WASAPI loopback silence preservation, Producer Ears 2.0 & drum transcriber precision/memory upgrades, Session Console keyboard/accessibility polish, safe Win32 Save-As dialog filtering, and serialized macOS CI with strict FLBench enforcement.

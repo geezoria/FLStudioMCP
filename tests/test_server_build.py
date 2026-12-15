@@ -25,24 +25,30 @@ def default_toolsets(monkeypatch):
 def test_build_app():
     app = build_app()
     tools = run(app.list_tools)
-    assert len(tools) == 253
+    assert len(tools) == 273
     names = {t.name for t in tools}
     from fl_studio_mcp.tools._toolsets import UNSUPPORTED
     assert names.isdisjoint(UNSUPPORTED)
     # Spot-check coverage across every module
     for required in [
-        "fl_ping", "fl_introspect", "fl_search_tools", "fl_enable_toolsets",
-        "fl_history", "fl_rollback", "channel_fill_steps", "channel_get_step_params",
+        "fl_ping", "fl_setup", "fl_introspect", "fl_search_tools", "fl_enable_toolsets",
+        "fl_history", "fl_rollback", "fl_job_list", "fl_job_status", "fl_job_cancel", "fl_job_result",
+        "fl_take_list", "fl_take_keep", "fl_take_discard",
+        "channel_fill_steps", "channel_get_step_params",
         "channel_set_step_param", "pattern_move", "pattern_duplicate_data", "plugin_fpc_pads",
         "plugin_search_presets", "plugin_map_controls", "plugin_shape_sound", "plugin_patch_morph",
+        "plugin_variations",
         "piano_roll_edit_notes", "project_inspect_flp",
         "project_audit_flp", "project_diff_flp", "project_flp_arrange", "project_flp_build",
+        "project_midi_to_flp", "project_arrange_song", "project_style_dna",
         "mix_checkpoint_delete", "mixer_listen", "mixer_compare_masking",
-        "mixer_auto_match_reference", "mixer_auto_unmask",
+        "mixer_auto_match_reference", "mixer_auto_unmask", "mixer_balance", "mixer_bounce_stems",
+        "mixer_vocal_chain", "mixer_vocal_balance",
         "mixer_setup_sidechain", "mixer_setup_send", "mixer_auto_fix",
         "audio_list_loopback_devices", "audio_capture_live", "audio_index_samples", "audio_search_samples",
-        "audio_separate_stems", "audio_remix_to_flp",
-        "gen_analyze_musical_context", "gen_compose_companion", "gen_transfer_groove",
+        "audio_separate_stems", "audio_remix_to_flp", "audio_build_kit", "audio_extract_structure",
+        "audio_acapella_match",
+        "gen_analyze_musical_context", "gen_compose_companion", "gen_compose_variations", "gen_transfer_groove",
         "transport_play", "transport_set_tempo", "transport_set_time_signature",
         "pattern_create", "pattern_clone",
         "channel_set_step_sequence", "channel_quick_quantize",
@@ -91,7 +97,7 @@ def test_mcp_discovery_and_pure_tool():
             assert client.server_info.website_url == "https://github.com/geezoria/FLStudioMCP"
 
             tools = {tool.name: tool for tool in (await client.list_tools()).tools}
-            assert len(tools) == 253
+            assert len(tools) == 273
             assert (tools["fl_session_console"].meta or {}).get("ui") == {
                 "resourceUri": "ui://flmcp/session-console"
             }
@@ -117,7 +123,8 @@ def test_mcp_discovery_and_pure_tool():
             resources = (await client.list_resources()).resources
             assert {resource.uri for resource in resources} == {
                 "fl://status", "fl://project", "fl://transport", "fl://channels",
-                "fl://mixer", "fl://patterns", "fl://playlist", "ui://flmcp/session-console",
+                "fl://mixer", "fl://patterns", "fl://playlist", "fl://profile",
+                "fl://telemetry", "ui://flmcp/session-console",
             }
             assert all(
                 resource.title and resource.mime_type == "application/json"
@@ -166,8 +173,25 @@ def test_mcp_prompts_list_and_render():
              "mixer_analyze_sections", "mixer_fit_eq2_master", "mixer_auto_match_reference",
              "audio_loudness_report", "project_memory_update"),
         ),
+        "vocal_production": (
+            {"track": "3"},
+            ("mixer track `3`", "project_memory_get", "mixer_vocal_chain", "mixer_vocal_balance",
+             "mixer_listen", "project_memory_update"),
+        ),
+        "build_kit_workflow": (
+            {},
+            ("project_memory_get", "audio_build_kit", "project_tx_preview", "project_tx_commit"),
+        ),
+        "arrange_from_reference": (
+            {"project_path": r"C:\Music\Song.flp"},
+            (r"C:\Music\Song.flp", "project_arrange_song", "project_tx_preview", "project_tx_commit"),
+        ),
+        "first_run_setup": (
+            {},
+            ("fl_ping", "fl_setup", "[audio]"),
+        ),
     }
-    assert len(workflows) == 8
+    assert len(workflows) == 12
 
     async def exercise():
         async with Client(build_app()) as client:
@@ -191,29 +215,30 @@ def test_mcp_prompts_list_and_render():
     [
         ("compact", "", 14, {"fl_mixer", "fl_piano_roll", "fl_project", "fl_compose", "fl_search_tools", "fl_enable_toolsets"},
          {"mixer_set_volume", "gen_emit_bassline", "project_new"}),
-        ("lean", "", 63, {"gen_emit_bassline", "gen_compose_companion", "piano_roll_read", "mixer_set_volume", "mixer_listen", "plugin_search_presets", "fl_history", "fl_rollback",
+        ("lean", "", 64, {"gen_emit_bassline", "gen_compose_companion", "gen_compose_variations", "piano_roll_read", "mixer_set_volume", "mixer_listen", "plugin_search_presets", "fl_history", "fl_rollback",
                           "project_memory_get", "project_memory_update"},
          {"fl_call_raw", "voice_to_piano_roll", "mixer_set_eq_band", "project_save"}),
-        ("mix", "", 77, {"audio_compare_reference", "audio_capture_live", "project_render", "mix_checkpoint_restore",
+        ("mix", "", 81, {"audio_compare_reference", "audio_capture_live", "project_render", "mix_checkpoint_restore",
                          "mix_checkpoint_delete", "mixer_gain_stage", "mixer_apply_chain", "plugin_set_param_value",
                          "plugin_search_presets", "mixer_apply_intent", "mixer_list_intents", "mixer_bulk",
                          "mixer_organize", "mixer_listen", "mixer_compare_masking", "mixer_auto_match_reference",
-                         "mixer_auto_unmask", "mixer_setup_sidechain",
+                         "mixer_auto_unmask", "mixer_balance", "mixer_bounce_stems", "mixer_vocal_chain",
+                         "mixer_vocal_balance", "mixer_setup_sidechain",
                          "mixer_setup_send", "mixer_auto_fix", "fl_history", "fl_rollback",
                          "project_memory_get", "project_memory_update"},
          {"channel_all", "gen_emit_bassline", "project_new"}),
         ("unsupported", "", 13, {"project_new", "plugin_set_preset"}, {"project_render"}),
-        ("all,unsupported", "", 262, {"project_new", "project_render"}, set()),
-        ("core", "", 48, {"transport_tap_tempo", "transport_step_edit", "project_undo", "project_save", "project_audit_flp", "project_diff_flp",
+        ("all,unsupported", "", 282, {"project_new", "project_render"}, set()),
+        ("core", "", 56, {"fl_setup", "fl_job_list", "fl_take_list", "transport_tap_tempo", "transport_step_edit", "project_undo", "project_save", "project_audit_flp", "project_diff_flp",
                           "project_memory_get", "project_memory_update", "project_tx_begin", "project_tx_queue",
                           "project_tx_preview", "project_tx_commit", "project_tx_abort", "project_versions",
                           "project_version_diff", "project_version_rollback"},
          {"project_render", "channel_all"}),
-        (" patterns, MIXER ", "", 66, {"pattern_list", "mixer_get_eq", "mixer_organize", "mixer_auto_unmask"},
+        (" patterns, MIXER ", "", 70, {"pattern_list", "mixer_get_eq", "mixer_organize", "mixer_auto_unmask", "mixer_balance"},
          {"fl_bridge_info", "channel_all", "transport_play"}),
-        ("core, patterns", "project_save, pattern_list", 62, {"pattern_create", "transport_play"},
+        ("core, patterns", "project_save, pattern_list", 70, {"pattern_create", "transport_play"},
          {"project_save", "pattern_list"}),
-        ("all", "fl_ping, gen_chord_notes", 251, {"channel_all"}, {"fl_ping", "gen_chord_notes"}),
+        ("all", "fl_ping, gen_chord_notes", 271, {"channel_all"}, {"fl_ping", "gen_chord_notes"}),
     ],
 )
 def test_toolset_selection(monkeypatch, selection, disabled, count, present, absent):
@@ -388,7 +413,7 @@ def test_tool_schema_and_description_quality(monkeypatch):
     async def exercise():
         async with Client(build_app()) as client:
             tools = (await client.list_tools()).tools
-            assert len(tools) == 262
+            assert len(tools) == 282
             for tool in tools:
                 doc = tool.description or ""
                 assert len(doc) >= 120, f"{tool.name} description too short ({len(doc)} chars)"

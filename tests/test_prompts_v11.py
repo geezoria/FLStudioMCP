@@ -132,7 +132,7 @@ def test_key_list_has_all_24_keys():
         ("master_to_reference", "target_lufs", "-1", ("-14", "-11")),
         ("arrange_from_reference", "template", "", prompts.TEMPLATES),
         ("arrange_from_reference", "template", "club", ("house_club",)),
-        ("vocal_production", "style", "r", ("rap", "rnb", "rock", "modern_pop", "trap_melodic")),
+        ("vocal_production", "style", "r", ("rap_dry", "radio_podcast", "modern_pop", "airy_rnb", "aggressive_trap")),
         ("build_kit_workflow", "style", "", prompts.KIT_STYLES),
         ("build_kit_workflow", "key", "f# m", ("F# minor", "F# major")),
         ("vocal_production", "track", "Lead", ()),
@@ -150,7 +150,7 @@ def test_style_completion_depends_on_prompt():
     vocal = prompts.complete_prompt_argument("vocal_production", "style", "").values
     kit = prompts.complete_prompt_argument("build_kit_workflow", "style", "").values
     assert "modern_pop" in vocal and "modern_pop" not in kit
-    assert "drill" in kit and "drill" not in vocal
+    assert "dark_trap" in kit and "dark_trap" not in vocal
 
 
 def test_completion_is_capped_and_prefix_first():

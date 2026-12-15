@@ -17,13 +17,13 @@ from fl_studio_mcp.flbench import BENCHMARK_TASKS, CATEGORIES, format_markdown_r
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def test_registry_has_50_unique_tasks_in_10_categories() -> None:
-    assert len(BENCHMARK_TASKS) == 50
+def test_registry_has_65_unique_tasks_in_13_categories() -> None:
+    assert len(BENCHMARK_TASKS) == 65
     ids = [t.id for t in BENCHMARK_TASKS]
-    assert len(set(ids)) == 50
+    assert len(set(ids)) == 65
     counts = collections.Counter(t.category for t in BENCHMARK_TASKS)
     assert set(counts) == set(CATEGORIES)
-    assert len(CATEGORIES) == 10
+    assert len(CATEGORIES) == 13
     assert set(flbench.CATEGORY_TITLES) == set(CATEGORIES)
     assert all(n == 5 for n in counts.values())
     for task in BENCHMARK_TASKS:
@@ -38,6 +38,14 @@ def test_v1_categories_cover_the_new_engines() -> None:
         "v1_compiler.ev234_automation", "v1_compiler.win_loopback_contract",
         "v1_production.oneshot_synth", "v1_production.drum_transcribe_swing", "v1_production.ears_pro_eq2_png",
         "v1_production.project_memory_sidecar", "v1_production.persistent_journal_and_console",
+        "v11_binary.linked_automation", "v11_binary.mixer_routing_graph", "v11_binary.surgical_tx_and_diff",
+        "v11_binary.odd_meter_and_full_notes", "v11_binary.multitrack_midi_to_flp",
+        "v11_studio.blueprint_song_arranger", "v11_studio.kit_builder_and_preview",
+        "v11_studio.takes_and_variations", "v11_studio.vocal_engine_and_balance",
+        "v11_studio.role_balance_and_eq2_width",
+        "v11_ux_platform.mcp_rich_media_envelope", "v11_ux_platform.background_jobs_cancel",
+        "v11_ux_platform.console_v2_and_resources", "v11_ux_platform.setup_and_audio_bundle",
+        "v11_ux_platform.style_dna_and_prompts",
     } <= ids
 
 
@@ -103,12 +111,12 @@ def test_markdown_report_formats_cleanly() -> None:
     json.dumps(report)  # the report is JSON-serialisable
 
 
-def test_full_run_is_50_of_50() -> None:
+def test_full_run_is_65_of_65() -> None:
     report = run_flbench()
     failures = {r["id"]: r["error"] for r in report["results"] if not r["passed"]}
     assert not failures, failures
     assert report["ok"] is True
-    assert report["total"] == 50 and report["passed"] == 50 and report["failed"] == 0
+    assert report["total"] == 65 and report["passed"] == 65 and report["failed"] == 0
     assert report["pass_rate"] == 100.0
     assert set(report["by_category"]) == set(CATEGORIES)
     assert report["total_ms"] < 120_000

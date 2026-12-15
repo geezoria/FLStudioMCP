@@ -33,9 +33,8 @@ BPMS = ("90", "120", "124", "128", "140", "150", "174")
 BARS = ("4", "8", "16", "32")
 DRUM_GENRES = ("trap", "house", "boom_bap", "drum_and_bass", "techno", "drill", "lofi", "reggaeton",
                "afrobeats", "uk_garage", "dubstep", "breakbeat")
-KIT_STYLES = ("trap", "drill", "boom_bap", "lofi", "house", "techno", "drum_and_bass", "rnb", "phonk", "afrobeats")
-VOCAL_STYLES = ("modern_pop", "rap", "rnb", "rock", "indie", "edm_topline", "podcast", "lofi", "trap_melodic",
-                "ballad")
+KIT_STYLES = ("trap", "dark_trap", "house", "dnb", "boom_bap", "rnb", "pop", "techno")
+VOCAL_STYLES = ("modern_pop", "rap_dry", "airy_rnb", "radio_podcast", "aggressive_trap")
 
 # Per-prompt choices for arguments whose meaning depends on the prompt ("style" is a vocal style
 # in vocal_production but a kit style in build_kit_workflow). Everything else falls back to _COMMON.
@@ -283,7 +282,7 @@ def register(mcp: MCPServer) -> None:
     @mcp.prompt(title="Vocal Production Pass")
     def vocal_production(
         track: Annotated[str, Field(description="Mixer track holding the lead vocal: its 1-based insert number (e.g. '3') or its name (e.g. 'Lead Vox').")],
-        style: Annotated[str, Field(description="Vocal production style for the chain (e.g. 'modern_pop', 'rap', 'rnb', 'rock').")] = "modern_pop",
+        style: Annotated[str, Field(description="Vocal production style for the chain (e.g. 'modern_pop', 'rap_dry', 'airy_rnb', 'radio_podcast', 'aggressive_trap').")] = "modern_pop",
         key: Annotated[str, Field(description="Song key for pitch-aware processing such as tuning (e.g. 'A minor', 'F# minor'); empty to skip.")] = "",
     ) -> str:
         """Preview, apply and balance a vocal chain on one mixer track, with an A/B check."""
@@ -310,7 +309,7 @@ def register(mcp: MCPServer) -> None:
 
     @mcp.prompt(title="Build a Custom Drum & 808 Kit")
     def build_kit_workflow(
-        style: Annotated[str, Field(description="Kit style that picks the drum and 808 sounds (e.g. 'trap', 'drill', 'boom_bap', 'house').")] = "trap",
+        style: Annotated[str, Field(description="Kit style that picks the drum and 808 sounds (e.g. 'trap', 'dark_trap', 'boom_bap', 'house', 'dnb').")] = "trap",
         key: Annotated[str, Field(description="Song key to tune the 808 and tonal hits to (e.g. 'F minor', 'C# minor'); empty to keep the default tuning.")] = "",
     ) -> str:
         """Synthesize a drum and 808 kit, audition it, then commit it to the project as one transaction."""
