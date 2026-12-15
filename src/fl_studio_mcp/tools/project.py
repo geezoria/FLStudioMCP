@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from typing import Annotated, Any, Literal, Optional
 
 from mcp.server.mcpserver import Context
@@ -23,6 +24,11 @@ def get_tx_manager() -> flp_transaction.FlpTransactionManager:
     """The process-wide FLP transaction manager used by the `project_tx_*` tools."""
     return _TX_MANAGER
 
+
+# FL's CLI renders one project at a time: two headless FL processes racing for the
+# same install (and its temp/export folders) corrupt each other's output.
+_CLI_RENDER_LOCK = threading.Lock()
+_RENDER_LOCK_POLL_SEC = 0.5
 
 # How long a reopen waits for FL's OnProjectLoad before reporting `reloaded=None`.
 REOPEN_CONFIRM_SEC = 15.0
@@ -162,25 +168,45 @@ def _not_confirmed(answer: dict[str, Any], **extra: Any) -> dict[str, Any]:
     }
 
 
+def _tx_is_open(tx_id: Any) -> bool:
+    """Whether `tx_id` is still a pending transaction of the shared manager."""
+    try:
+        with _TX_MANAGER._lock:
+            return str(tx_id) in _TX_MANAGER._txs
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _tx_summary(tx_id: str) -> dict[str, Any] | None:
     """Label, project, queued ops and current head of an open transaction, or None if unknown."""
+    public = getattr(_TX_MANAGER, "summary", None)
+    if callable(public):
+        try:
+            return public(tx_id)
+        except Exception:  # noqa: BLE001 - unknown ids fail in commit() with the proper error
+            return None
+    # Read the transaction under the manager's lock: a concurrent queue()/commit()
+    # mutates `ops` or drops the transaction.
     try:
-        tx = _TX_MANAGER._get_tx(tx_id)
+        with _TX_MANAGER._lock:
+            tx = _TX_MANAGER._get_tx(tx_id)
+            ops = list(tx.ops)
+            tx_path, label = tx.path, tx.label
     except Exception:  # noqa: BLE001 - unknown ids fail in commit() with the proper error
         return None
     counts: dict[str, int] = {}
-    for item in tx.ops:
+    for item in ops:
         name = str(item.get("op") or "?") if isinstance(item, dict) else "?"
         counts[name] = counts.get(name, 0) + 1
     summary: dict[str, Any] = {
         "tx_id": tx_id,
-        "project_path": str(tx.path),
-        "label": tx.label,
-        "op_count": len(tx.ops),
+        "project_path": str(tx_path),
+        "label": label,
+        "op_count": len(ops),
         "ops": counts,
     }
     try:
-        summary["current_head"] = _TX_MANAGER.list_versions(tx.path).get("head")
+        summary["current_head"] = _TX_MANAGER.list_versions(tx_path).get("head")
     except Exception:  # noqa: BLE001 - version history is informational here
         pass
     return summary
@@ -219,25 +245,81 @@ def _record_planned_energy(curve: Any) -> bool:
         return False
 
 
-def _journal_entries(limit: int = 500) -> list[dict[str, Any]]:
-    """Recent Action Journal entries: this process's journal, else the persisted one."""
+def _journal_entries(limit: int = 500, journal: Any = None) -> list[dict[str, Any]]:
+    """Recent Action Journal entries: the server's live journal (`journal`, else this
+    process's fallback journal), and only when that is empty the persisted one
+    (`FLMCP_JOURNAL_PATH`, else `default_journal_path()`)."""
+    import os
+    from pathlib import Path
+
     from .. import action_journal
 
     entries: list[dict[str, Any]] = []
     try:
-        entries = list(action_journal.get_journal().history(limit=limit).get("entries") or [])
+        active = journal if journal is not None else action_journal.get_journal()
+        entries = list(active.history(limit=limit).get("entries") or [])
     except Exception:  # noqa: BLE001 - a missing journal just means nothing to learn
         log.debug("process journal unavailable", exc_info=True)
     if entries:
         return entries
     try:
-        path = action_journal.default_journal_path()
+        env_path = os.environ.get(action_journal.JOURNAL_PATH_ENV, "").strip()
+        path = Path(env_path).expanduser() if env_path else action_journal.default_journal_path()
         if path.is_file():
             persisted = action_journal.ActionJournal(persist_path=path)
             entries = list(persisted.history(limit=limit).get("entries") or [])
     except Exception:  # noqa: BLE001
         log.debug("persisted journal unavailable", exc_info=True)
     return entries
+
+
+def _plan_background_render(
+    project: Any,
+    destination: Any,
+    *,
+    format: str,
+    formats: list[str] | None,
+    mode: str,
+    split_mixer_tracks: bool,
+    timeout_sec: float,
+    wait_for_fl_close_sec: float,
+    export_zip: bool,
+) -> dict[str, Any]:
+    """Check a background render's arguments the way `fl_render.render` will.
+
+    Returns `{"formats": [...], "conflict_paths": [...]}` (every output file, the
+    zip when asked, and the project) or the structured error `render` would give.
+    Raises `ValueError` for arguments `render` would raise on.
+    """
+    import math
+    from pathlib import Path
+
+    from .. import fl_render
+
+    if mode != "song" or split_mixer_tracks:
+        return {"ok": False, "error": "The FL CLI has no documented pattern or split-track switch.",
+                "hint": "Use FL's export dialog for pattern-only audio or separate mixer stems."}
+    try:
+        timeout = float(timeout_sec)
+        wait = float(wait_for_fl_close_sec)
+    except (TypeError, ValueError):
+        raise ValueError("timeout_sec and wait_for_fl_close_sec must be numbers") from None
+    if (formats is None and format not in fl_render.RENDER_FORMATS) or not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("Choose wav, mp3, flac or ogg and a positive finite timeout_sec")
+    if not math.isfinite(wait) or wait < 0:
+        raise ValueError("wait_for_fl_close_sec must be a finite number >= 0")
+    fmts = fl_render._normalize_formats(format, formats)
+    if len(fmts) > 1 or export_zip:
+        base = fl_render._output_base(project, destination, fmts)
+        outputs = [base.with_name(base.name + "." + f) for f in fmts]
+        if export_zip:
+            outputs.append(base.with_name(base.name + ".zip"))
+    else:
+        target = Path(destination).expanduser().resolve() if destination else project.with_suffix("." + fmts[0])
+        if target.suffix.lower() != "." + fmts[0]:
+            raise ValueError("output_path extension must match format")
+        outputs = [target]
+    return {"formats": fmts, "conflict_paths": [*(str(p) for p in outputs), str(project)]}
 
 
 def _live_snapshot_for_memory() -> dict[str, Any] | None:
@@ -311,7 +393,6 @@ def _add_automation_clip(
     With `target`, the clip is also linked to that parameter (`ev 227` record, plus an
     `ev 230` formula when `formula` is given) through `flp_automation.inject_automation_links`.
     """
-    import os
     import re
     import struct
     import tempfile
@@ -338,6 +419,11 @@ def _add_automation_clip(
     if formula is not None and not target:
         raise ValueError("formula needs a target: it is stored with the clip's parameter link")
 
+    size = src.stat().st_size
+    if size > flp_parser._MAX_BYTES:
+        raise ValueError(
+            f"{src.name} is {size} bytes, over the {flp_parser._MAX_BYTES}-byte limit for saved projects"
+        )
     data = src.read_bytes()
     before = flp_parser._inspect(data)
     ppq = int(before["ppq"])
@@ -430,15 +516,18 @@ def _add_automation_clip(
         result["error"] = "Round-trip verification failed; nothing was written."
         return result
     if not dry_run:
-        tmp = dst.with_name(f".{dst.stem}.flmcp-tmp.flp")
         dst.parent.mkdir(parents=True, exist_ok=True)
-        tmp.write_bytes(final)
-        os.replace(tmp, dst)
+        # A unique temp file per write: concurrent calls never share (or clobber) one.
+        flp_writer._atomic_write(dst, final)
         result["written"] = True
     return result
 
 
-def register(tools: ToolRegistrar) -> None:
+def register(tools: ToolRegistrar, journal: Any = None) -> None:
+    """Register the project tools. `journal` is the server's live Action Journal
+    (what `project_style_dna(action='learn_journal')` learns from)."""
+    active_journal = journal
+
     @tools.read("Inspect Saved FL Studio Project")
     def project_inspect_flp(
         path: Annotated[
@@ -887,54 +976,78 @@ def register(tools: ToolRegistrar) -> None:
             "analyze_loudness": bool(analyze_loudness),
             "wait_for_fl_close_sec": float(wait_for_fl_close_sec),
         }
-        from .. import mcp_ux
-
-        forwarder = mcp_ux.make_progress_forwarder(ctx)
         if not background:
+            from .. import mcp_ux
+
+            # The forwarder lives only as long as this call: progress after the
+            # response means nothing to the client.
+            forwarder = mcp_ux.make_progress_forwarder(ctx)
+            if not _CLI_RENDER_LOCK.acquire(blocking=False):
+                if forwarder is not None:
+                    forwarder.close()
+                return {
+                    "ok": False,
+                    "error": "Another FL Studio CLI render is running",
+                    "hint": "FL renders one project at a time. Wait for it (fl_job_list / fl_job_result) "
+                            "or cancel it with fl_job_cancel, then retry.",
+                }
             try:
                 return render(
                     flp_path, destination, format, mode, split_mixer_tracks, timeout_sec,
                     progress_cb=forwarder, **options,
                 )
             finally:
+                _CLI_RENDER_LOCK.release()
                 if forwarder is not None:
                     forwarder.close()
 
-        import threading
         from pathlib import Path
 
         from .. import job_manager
 
         project = Path(flp_path).expanduser().resolve() if flp_path else None
         if project is None or project.suffix.lower() != ".flp" or not project.is_file():
-            if forwarder is not None:
-                forwarder.close()
             return {"ok": False, "error": "Saved .flp project not found", "hint": "Save the project and pass its flp_path."}
+        # Validate everything a render would reject before queueing, so a bad call
+        # fails now instead of as a job, and the job locks every file it writes.
+        planned = _plan_background_render(
+            project, destination, format=format, formats=options["formats"], mode=mode,
+            split_mixer_tracks=split_mixer_tracks, timeout_sec=timeout_sec,
+            wait_for_fl_close_sec=options["wait_for_fl_close_sec"], export_zip=options["export_zip"],
+        )
+        if planned.get("ok") is False:
+            return planned
 
         def work(job_ctx: Any) -> dict[str, Any]:
             cancel_event = threading.Event()
             unregister = job_ctx.register_cancel_hook(cancel_event.set)
             try:
-                return render(
-                    str(project), destination, format, mode, split_mixer_tracks, timeout_sec,
-                    cancel_event=cancel_event, progress_cb=job_ctx.report_progress, **options,
-                )
+                waiting_reported = False
+                while not _CLI_RENDER_LOCK.acquire(timeout=_RENDER_LOCK_POLL_SEC):
+                    job_ctx.check_cancelled()  # a queued render gives up its place at once
+                    if not waiting_reported:
+                        job_ctx.report_progress(0.0, "waiting for another FL render to finish")
+                        waiting_reported = True
+                try:
+                    job_ctx.check_cancelled()
+                    return render(
+                        str(project), destination, format, mode, split_mixer_tracks, timeout_sec,
+                        cancel_event=cancel_event, progress_cb=job_ctx.report_progress, **options,
+                    )
+                finally:
+                    _CLI_RENDER_LOCK.release()
             finally:
                 unregister()
 
-        kinds = ", ".join(options["formats"] or [format])
-        conflict = str(Path(destination).expanduser().resolve()) if destination else str(project)
-        try:
-            snapshot = job_manager.get_job_manager().submit(
-                "render", work,
-                label=f"Render {project.name} ({kinds})",
-                conflict_paths=[conflict],
-                progress_callback=forwarder,
-            )
-        except Exception:
-            if forwarder is not None:
-                forwarder.close()
-            raise
+        kinds = ", ".join(planned["formats"])
+        # No progress_callback: the call returns at once, so client progress would
+        # outlive it. Progress stays on the job (fl_job_status).
+        snapshot = job_manager.get_job_manager().submit(
+            "render", work,
+            label=f"Render {project.name} ({kinds})",
+            conflict_paths=planned["conflict_paths"],
+            progress_callback=None,
+        )
         return {
             "ok": True,
             "background": True,
@@ -1207,7 +1320,11 @@ def register(tools: ToolRegistrar) -> None:
             try:
                 history = _TX_MANAGER.list_versions(path)
                 summary["current_head"] = history.get("head")
-                wanted = str(version_id).strip().lower().lstrip("v").lstrip("0") or "0"
+                ref = str(version_id).strip()
+                if ref.lower() == "head" and history.get("head"):
+                    ref = str(history["head"])  # rollback() accepts "head" too: show what it means
+                    summary["resolved_version_id"] = ref
+                wanted = ref.lower().lstrip("v").lstrip("0") or "0"
                 for item in history.get("versions") or []:
                     vid = str(item.get("id") or item.get("version_id") or "")
                     if vid.lower().lstrip("v").lstrip("0") == wanted:
@@ -1547,10 +1664,20 @@ def register(tools: ToolRegistrar) -> None:
             result["commit"] = commit_res
             result["committed"] = bool(commit_res.get("ok"))
             if not result["committed"]:
-                warnings = result.setdefault("warnings", [])
-                warnings.append(
-                    f"Transaction commit did not complete: {commit_res.get('error')}. "
-                    "It is still open: retry project_tx_commit or call project_tx_abort."
+                still_open = _tx_is_open(tx_id)
+                result["ok"] = False
+                result["error"] = commit_res.get("error") or "commit_failed"
+                if commit_res.get("reason"):
+                    result["reason"] = commit_res["reason"]
+                result["tx_open"] = still_open
+                if still_open:
+                    tail = "The transaction is still open: retry project_tx_commit or call project_tx_abort."
+                else:
+                    tail = ("The transaction was discarded and nothing was written: save your work in FL, "
+                            "then run project_arrange_song again.")
+                result["hint"] = f"{commit_res.get('hint') or 'The arrangement was not written.'} {tail}".strip()
+                result.setdefault("warnings", []).append(
+                    f"Transaction commit did not complete: {result['error']}. {tail}"
                 )
         elif tx_id and not result.get("committed"):
             result["hint"] = (
@@ -1615,7 +1742,7 @@ def register(tools: ToolRegistrar) -> None:
             return {"ok": True, "action": action, "profile": project_memory.update_producer_profile(updates)}
 
         if action == "learn_journal":
-            entries = _journal_entries()
+            entries = _journal_entries() if active_journal is None else _journal_entries(journal=active_journal)
             learned = project_memory.learn_from_journal(entries)
             return {"ok": True, "action": action, "entries_considered": len(entries), "profile": learned}
 

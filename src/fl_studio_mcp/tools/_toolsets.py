@@ -372,6 +372,9 @@ def register(mcp: MCPServer, *, journal: ActionJournal | None = None) -> None:
             )
         elif group == "mixer":
             module.register(tools, describe)
+        elif group == "project":
+            # Style DNA's `learn_journal` reads this server's live Action Journal.
+            module.register(tools, journal=journal)
         else:
             module.register(tools)
 

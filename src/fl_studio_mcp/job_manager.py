@@ -277,8 +277,6 @@ class BackgroundJobManager:
                     job.result = result
                     job.progress = 1.0
                     self._finish(job, COMPLETED)
-        if job.status == COMPLETED:
-            self._forward(job, 1.0, job.message, force=True)
 
     def _finish(self, job: _Job, status: str) -> None:
         """Mark a job finished. Caller holds the lock."""
@@ -286,11 +284,23 @@ class BackgroundJobManager:
             return
         job.status = status
         job.finished_mono = time.monotonic()
-        if status == CANCELLED and not job.message:
+        if status == CANCELLED and job.message in ("", "cancelling"):
             job.message = "cancelled"
         job.hooks.clear()
         job.fn = None  # type: ignore[assignment]  # drop closures (big buffers) early
         self._release_paths(job)
+        # The final 1.0 goes out before anyone waiting on done_event can return
+        # (and close the forwarder), then the callback is dropped for good.
+        if status == COMPLETED:
+            self._forward(job, 1.0, job.message, force=True)
+        cb = job.progress_callback
+        job.progress_callback = None
+        close = getattr(cb, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:
+                log.debug("closing progress callback for job %s failed", job.job_id, exc_info=True)
         job.done_event.set()
         self._evict()
 
@@ -378,6 +388,11 @@ class BackgroundJobManager:
             if not include_finished:
                 jobs = [j for j in jobs if j.status in ACTIVE_STATES]
             return [j.snapshot(with_result=False) for j in jobs[: max(0, int(limit))]]
+
+    def active_count(self) -> int:
+        """How many jobs are queued or running (all of them, not a listing window)."""
+        with self._lock:
+            return sum(1 for j in self._jobs.values() if j.status in ACTIVE_STATES)
 
     def result(self, job_id: str, wait_sec: float = 0.0) -> dict[str, Any]:
         """Wait up to ``wait_sec`` (capped at 600 s) for the job, then return its snapshot.

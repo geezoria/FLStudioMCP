@@ -54,6 +54,7 @@ _NON_JOURNALED_TOOLS = frozenset({
     "fl_rollback",
     "fl_reconnect",
     "fl_enable_toolsets",
+    "fl_job_cancel",
     "mix_checkpoint_save",
     "mix_checkpoint_delete",
     "mix_checkpoint_restore",
@@ -127,6 +128,13 @@ _MANUAL_TOOLS = frozenset({
     "mixer_analyze_sections",
     "fl_call_raw",
     "fl_batch",
+    # v1.1 tools that write files, the registry or the producer profile, never FL's undo stack.
+    "fl_setup",
+    "project_midi_to_flp",
+    "project_arrange_song",
+    "project_style_dna",
+    "audio_build_kit",
+    "mixer_bounce_stems",
 })
 
 
@@ -258,6 +266,9 @@ def _extract_strategy(
             return "manual", None, None, "Saved a local patch snapshot file; FL Studio state was not modified."
     if isinstance(args, dict) and args.get("dry_run") is True:
         return "noop", None, None, "Dry-run preview made no edits."
+    preview_note = _v11_preview_note(tool, args if isinstance(args, dict) else {}, result)
+    if preview_note is not None:
+        return "noop", None, None, preview_note
     if tool == "mixer_fit_eq2_master" and not has_checkpoint and (
         not (isinstance(args, dict) and args.get("apply") is True)
         or (isinstance(result, dict) and not result.get("applied"))
@@ -314,6 +325,32 @@ def _extract_strategy(
                 "FL's API cannot unload plugins; rollback bypasses the added slot.",
             )
     return "fl_undo", None, None, "Reverts via FL Studio's native undo stack (`project.undo`)."
+
+
+def _v11_preview_note(tool: str, args: dict[str, Any], result: Any) -> str | None:
+    """Why a v1.1 file/profile tool call made no edit worth journaling, or None if it did."""
+    res = result if isinstance(result, dict) else {}
+    if tool == "fl_setup":
+        action = str(args.get("action") or "check").strip().lower()
+        if action == "check":
+            return "Setup check is read-only."
+        if res.get("dry_run") is True or res.get("cancelled") is True:
+            return "Setup preview or declined confirmation changed nothing."
+        return None
+    if tool == "project_style_dna":
+        action = str(args.get("action") or "profile_get").strip().lower()
+        if action in ("profile_get", "mine") and not res.get("saved"):
+            return "Read the producer profile or mined Style DNA without saving."
+        return None
+    if tool == "project_arrange_song":
+        if args.get("commit") is not True or not res.get("committed"):
+            return "Arrangement preview: no transaction was committed to the project."
+        return None
+    if tool == "audio_build_kit":
+        if args.get("commit") is not True:
+            return "Kit preview: no project transaction was committed (generated kit files stay on disk)."
+        return None
+    return None
 
 
 def _plugin_loc(args: dict[str, Any]) -> dict[str, Any]:

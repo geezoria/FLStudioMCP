@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Callable
 from functools import partial
 from typing import Annotated, Any, Literal
@@ -221,6 +222,33 @@ def _capabilities(midi: dict[str, Any]) -> dict[str, Any]:
     except Exception as exc:  # noqa: BLE001 - a failed probe must not fail the health check
         log.debug("capability report failed", exc_info=True)
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def _global_undo_gated(plan: list[dict[str, Any]], *, skip_blocked: bool) -> list[dict[str, Any]]:
+    """The plan's global-Undo steps that an approved rollback would actually reach.
+
+    Without `skip_blocked` the rollback stops at the first blocked step that isn't a
+    global-Undo one (manual or prior-session), so global-Undo steps behind it must
+    not be put to the user.
+    """
+    from ..action_journal import GLOBAL_UNDO_REASON
+
+    gated: list[dict[str, Any]] = []
+    for step in plan:
+        if step.get("reason") == GLOBAL_UNDO_REASON:
+            gated.append(step)
+        elif not step.get("actionable") and not skip_blocked:
+            break
+    return gated
+
+
+_BRIDGE_UNAVAILABLE_HINT = (
+    "The take is resolved in the takes store, but FL Studio's bridge isn't available, so "
+    "nothing changed in FL. Check fl_ping, then select the pattern or restore the snapshot by hand."
+)
+
+#: `fl_job_result` waits in chunks this long so a cancelled tool call stops waiting promptly.
+_JOB_WAIT_CHUNK_SEC = 0.5
 
 
 def _live_bridge() -> Any:
@@ -654,8 +682,6 @@ def register(
         elicitation are asked to confirm FL's global Undo; otherwise (or when declined) the
         step stays blocked exactly as without the dialog.
         """
-        from ..action_journal import GLOBAL_UNDO_REASON
-
         options: dict[str, Any] = {
             "steps": steps,
             "entry_id": entry_id,
@@ -668,7 +694,7 @@ def register(
         if dry_run or allow_global_undo or not allow_fl_undo or ctx is None:
             return await to_thread.run_sync(partial(active_journal.rollback, **options))
         plan = await to_thread.run_sync(partial(active_journal.rollback, **{**options, "dry_run": True}))
-        gated = [step for step in plan.get("plan") or [] if step.get("reason") == GLOBAL_UNDO_REASON]
+        gated = _global_undo_gated(plan.get("plan") or [], skip_blocked=skip_blocked)
         if not gated:
             return await to_thread.run_sync(partial(active_journal.rollback, **options))
         names = ", ".join(f"#{step.get('id')} {step.get('tool')}" for step in gated)
@@ -829,11 +855,13 @@ def register(
         """
         from .. import job_manager
 
-        jobs = job_manager.get_job_manager().list_jobs(include_finished=include_finished, limit=limit)
+        mgr = job_manager.get_job_manager()
+        jobs = mgr.list_jobs(include_finished=include_finished, limit=limit)
         return {
             "ok": True,
             "count": len(jobs),
-            "active_count": sum(1 for job in jobs if not job.get("done")),
+            # Every queued/running job, not just those inside the `limit` window.
+            "active_count": mgr.active_count(),
             "jobs": jobs,
         }
 
@@ -890,7 +918,15 @@ def register(
         from .. import job_manager
 
         mgr = job_manager.get_job_manager()
-        job = await to_thread.run_sync(mgr.result, job_id, wait_sec)
+        # Wait in short chunks: a worker thread blocked for the whole wait would keep
+        # running (and hold a thread-pool slot) after the client cancelled the call.
+        deadline = time.monotonic() + min(job_manager.MAX_WAIT_SEC, max(0.0, float(wait_sec)))
+        job = await to_thread.run_sync(mgr.result, job_id, 0.0)
+        while not job.get("done"):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            job = await to_thread.run_sync(mgr.result, job_id, min(_JOB_WAIT_CHUNK_SEC, remaining))
         return {"ok": True, "done": bool(job.get("done")), "job": job}
 
     @tools.read("List Variation Takes")
@@ -939,12 +975,17 @@ def register(
         """
         from .. import variations
 
+        bridge = _live_bridge()
         result = variations.get_takes_store().keep_take(
-            take_id, call_bridge=_live_bridge(), discard_others=discard_others, flp_path=flp_path,
+            take_id, call_bridge=bridge, discard_others=discard_others, flp_path=flp_path,
         )
         bridge_errors = result.get("bridge_errors") or []
-        out: dict[str, Any] = {**result, "ok": True, "fl_applied": not bridge_errors}
-        if bridge_errors:
+        out: dict[str, Any] = {
+            **result, "ok": True, "fl_applied": bridge is not None and not bridge_errors,
+        }
+        if bridge is None:
+            out["hint"] = _BRIDGE_UNAVAILABLE_HINT
+        elif bridge_errors:
             out["hint"] = ("The take is kept, but FL Studio did not apply it. Check fl_ping, then "
                            "select the pattern or restore the snapshot by hand.")
         out["takes"] = _sync_console_takes() or []
@@ -963,9 +1004,17 @@ def register(
         """
         from .. import variations
 
-        result = variations.get_takes_store().discard_take(take_id, call_bridge=_live_bridge())
+        bridge = _live_bridge()
+        result = variations.get_takes_store().discard_take(take_id, call_bridge=bridge)
         bridge_errors = result.get("bridge_errors") or []
-        out: dict[str, Any] = {**result, "ok": True, "fl_applied": not bridge_errors}
+        out: dict[str, Any] = {
+            **result, "ok": True, "fl_applied": bridge is not None and not bridge_errors,
+        }
+        if bridge is None:
+            out["hint"] = _BRIDGE_UNAVAILABLE_HINT
+        elif bridge_errors:
+            out["hint"] = ("The take is discarded, but FL Studio did not clear its pattern. Check "
+                           "fl_ping, then clear the pattern by hand.")
         out["takes"] = _sync_console_takes() or []
         return out
 

@@ -66,7 +66,8 @@ OFFLINE_NON_BLOCKING_TOOLS: frozenset[str] = frozenset({
     "project_midi_to_flp",
     "project_versions",
     "project_version_diff",
-    "project_memory_get",
+    # `project_memory_get` is non-blocking only with `auto_populate=False`: its default
+    # auto-population reads the live FL project (see `_is_non_blocking_memory_get`).
     "project_memory_update",
     "project_style_dna",
     # Offline .fsc score I/O
@@ -110,6 +111,11 @@ def _is_non_blocking_setup(args: Any) -> bool:
     return str(action).strip().lower() == "check"
 
 
+def _is_non_blocking_memory_get(args: Any) -> bool:
+    """`project_memory_get` skips the FL lock only when it can't touch FL (`auto_populate=False`)."""
+    return isinstance(args, dict) and args.get("auto_populate") is False
+
+
 def _is_non_blocking_tool_call(tool_name: str | None, tool_args: Any) -> bool:
     """True when a flat tool or compact router call is purely offline and needs no FL lock."""
     if not isinstance(tool_name, str):
@@ -119,6 +125,8 @@ def _is_non_blocking_tool_call(tool_name: str | None, tool_args: Any) -> bool:
         return True
     if name == "fl_setup":
         return _is_non_blocking_setup(tool_args)
+    if name == "project_memory_get":
+        return _is_non_blocking_memory_get(tool_args)
     if name in _ROUTER_PREFIXES and isinstance(tool_args, dict):
         raw_action = tool_args.get("action")
         if not isinstance(raw_action, str):
@@ -134,6 +142,8 @@ def _is_non_blocking_tool_call(tool_name: str | None, tool_args: Any) -> bool:
             return True
         if "fl_setup" in candidates:
             return _is_non_blocking_setup(tool_args.get("args"))
+        if "project_memory_get" in candidates:
+            return _is_non_blocking_memory_get(tool_args.get("args"))
     return False
 
 
