@@ -822,14 +822,14 @@ def test_plugin_variations_channel_and_mixer_audition_updates_console(
                     "audition": True,
                     "audition_note": 60,
                     "output_dir": str(tmp_path / "plugin_takes"),
-                    "dry_run": True,
+                    "dry_run": False,
                 },
             )
             assert not res.is_error
             sc = res.structured_content
             assert sc["ok"] is True
             assert sc["plugin"] == "Serum"
-            assert sc["baseline_restored"] is True
+            assert sc["baseline_snapshot"].endswith("_base")
             assert len(sc["takes"]) == 3
             assert all(Path(t["audio_path"]).is_file() for t in sc["takes"])
             # Rich media blocks attached for all 3 auditioned takes!

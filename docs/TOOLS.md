@@ -405,6 +405,6 @@ Groups or presets can be selected with `FLMCP_TOOLSETS` (default `compact`, or `
 | `version_safe_arrange` (Version-Safe Arrangement Edit) | project_path, goal? | Plan an offline arrangement edit as one previewed, versioned FLP transaction. |
 | `master_to_reference` (Master to a Reference) | reference_path, target_lufs? | Match the master bus to a reference track and verify loudness, one approved step at a time. |
 | `vocal_production` (Vocal Production Pass) | track, style?, key? | Preview, apply and balance a vocal chain on one mixer track, with an A/B check. |
-| `build_kit_workflow` (Build a Custom Drum & 808 Kit) | style?, key? | Synthesize a drum and 808 kit, audition it, then commit it to the project as one transaction. |
+| `build_kit_workflow` (Build a Custom Drum & 808 Kit) | style?, key?, project_path? | Synthesize a drum and 808 kit, audition it, then commit it to the project as one transaction. |
 | `arrange_from_reference` (Arrange Song from Reference) | project_path, reference_path?, template? | Lay out a full song arrangement from a reference or blueprint as one previewed FLP transaction. |
 | `first_run_setup` (Setup & Troubleshoot FL Studio) |  | Check and repair the FL Studio connection, then confirm which capabilities are available. |

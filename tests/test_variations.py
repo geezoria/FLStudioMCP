@@ -184,7 +184,7 @@ def test_console_payload_is_compact_and_newest_first(tmp_path):
     rows = store.console_takes_payload()
     assert [r["label"] for r in rows] == ["new", "old"]
     assert "notes" not in rows[1]
-    assert rows[0]["audio_uri"].startswith("file:")
+    assert "audio_uri" not in rows[0] and rows[0]["audio_path"] == str(wav)
     assert "filter_cutoff" in rows[0]["summary"]
     assert rows[1]["summary"].startswith("1 notes")
 
@@ -327,31 +327,35 @@ def test_compose_dry_run_and_half_wiring_touch_nothing():
 # ---------------------------------------------------------------------------
 
 
-def test_plugin_variations_dry_run_restores_the_baseline():
+def test_plugin_variations_dry_run_is_pure_in_memory():
     plugin = FakePlugin()
     before = dict(plugin.values)
     store = variations.TakesStore()
     res = variations.generate_plugin_variations(call_bridge=plugin, index=3, count=4, amount=0.3, dry_run=True,
                                                 store=store)
     assert plugin.values == before
-    assert res["baseline_restored"] is True and res["active_take_id"] is None
-    assert res["baseline_snapshot"] == "Sytrus_base"
+    assert res["dry_run"] is True and res["active_take_id"] is None
+    assert res["baseline_snapshot"] is None
     assert len(res["takes"]) == 4
-    names = [t["snapshot_name"] for t in res["takes"]]
-    assert len(set(names)) == 4 and all(n.startswith("Sytrus_") and n.endswith(f"_v{i}")
-                                        for i, n in enumerate(names, 1))
+    assert not plugin.undo  # dry_run must not mutate FL or push undo
     for t in res["takes"]:
         assert t["param_summary"]["changed"] > 0
         assert "level" not in t["param_summary"]["groups"] and "pitch" not in t["param_summary"]["groups"]
-    assert plugin.undo  # an undo point before the first change
+    # Live run writes tagged snapshots that are independent mutations of the same baseline.
+    live = variations.generate_plugin_variations(call_bridge=plugin, index=3, count=4, amount=0.3, dry_run=False,
+                                                 store=variations.TakesStore())
+    names = [t["snapshot_name"] for t in live["takes"]]
+    assert len(set(names)) == 4 and all(n.startswith("Sytrus_") and n.endswith(f"_v{i}")
+                                        for i, n in enumerate(names, 1))
+    assert live["baseline_snapshot"].startswith("Sytrus_") and live["baseline_snapshot"].endswith("_base")
+    assert plugin.undo
     from fl_studio_mcp import sound_design
 
     snaps = [sound_design.load_patch_snapshot(n)["params"] for n in names]
     assert len({tuple(sorted(s.items())) for s in snaps}) == 4
-    # Takes are independent mutations of the same baseline, not a random walk.
-    base = sound_design.load_patch_snapshot("Sytrus_base")["params"]
+    base = sound_design.load_patch_snapshot(live["baseline_snapshot"])["params"]
     plan2 = sound_design.plan_mutate_patch(
-        sound_design.map_plugin_controls(plugin, index=3), amount=0.3, seed=102)
+        sound_design.map_plugin_controls(FakePlugin(), index=3), amount=0.3, seed=102)
     touched2 = {str(c["param"]): c["after"] for c in plan2["changes"]}
     for k, v in snaps[1].items():
         assert v == pytest.approx(touched2.get(k, base[k]), abs=1e-4)

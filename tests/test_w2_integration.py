@@ -426,13 +426,21 @@ def test_split_lock_classification_flat_compact_and_resources():
         "plugin_patch_mine_index", "plugin_patch_mine_search",
         "project_inspect_flp", "project_audit_flp", "project_diff_flp", "project_flp_arrange",
         "project_flp_build", "project_flp_add_automation", "project_midi_to_flp",
-        "project_versions", "project_version_diff", "project_memory_get", "project_memory_update",
+        "project_versions", "project_version_diff", "project_memory_update",
         "project_style_dna", "piano_roll_export_fsc", "piano_roll_import_fsc",
         "fl_list_toolsets", "fl_search_tools", "fl_run_benchmark", "fl_history",
         "fl_job_status", "fl_job_list", "fl_job_cancel", "fl_job_result",
     ):
         assert name in OFFLINE_NON_BLOCKING_TOOLS
         assert _is_non_blocking_tool_call(name, {}) is True
+
+    # project_memory_get only bypasses the FL lock when auto_populate=False (R1-H1/R3-C2)
+    assert "project_memory_get" not in OFFLINE_NON_BLOCKING_TOOLS
+    assert _is_non_blocking_tool_call("project_memory_get", {}) is False
+    assert _is_non_blocking_tool_call("project_memory_get", {"auto_populate": True}) is False
+    assert _is_non_blocking_tool_call("project_memory_get", {"auto_populate": False}) is True
+    assert _is_non_blocking_tool_call("fl_project", {"action": "memory_get", "args": {"auto_populate": False}}) is True
+    assert _is_non_blocking_tool_call("fl_project", {"action": "memory_get", "args": {}}) is False
 
     # fl_setup check vs mutating actions (flat & compact)
     assert _is_non_blocking_tool_call("fl_setup", {"action": "check"}) is True

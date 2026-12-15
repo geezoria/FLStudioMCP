@@ -260,10 +260,13 @@ def test_patch_mine_candidate_is_attached_and_grafted_on_request(tmp_path, monke
 
     seen: list[dict[str, Any]] = []
 
+    fst_path = tmp_path / "Big 808.fst"
+    fst_path.write_bytes(b"FLhd")
+
     def fake_patches(query="", **kw):
         seen.append({"query": query, **kw})
         return {"ok": True, "results": [{"id": 7, "name": "Big 808", "plugin": "FLEX", "origin": "user",
-                                         "source_kind": "fst", "source_path": str(tmp_path / "Big 808.fst"),
+                                         "source_kind": "fst", "source_path": str(fst_path),
                                          "role_tags": ["808", "bass"]}]}
 
     monkeypatch.setattr(patch_mine, "search_patches", fake_patches)

@@ -660,9 +660,10 @@ const versionBadges = () => elements["versions"].children[0].children
   const escape = () => keyListeners.forEach(fn => fn({ key: "Escape" }));
   const beforeCancel = toolCalls().length;
   versionButtons()[1].listeners.click[0]();
-  escape();
-  out.closedDiff = elements["diff-view"].hidden && !elements["diff-view"].children.length;
+  escape(); // first Escape disarms armed rollback without closing diff
   out.cancelledLabel = versionButtons()[1].attrs["aria-label"];
+  escape(); // second Escape closes diff when nothing is armed
+  out.closedDiff = elements["diff-view"].hidden && !elements["diff-view"].children.length;
   versionButtons()[1].listeners.click[0]();
   out.rollbackRearmed = versionButtons()[1].textContent;
   escape();

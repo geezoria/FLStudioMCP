@@ -56,7 +56,7 @@ _ROLE_TREATMENTS: dict[str, tuple[str, ...]] = {
 _TAKE_KEYS = (
     "label", "seed", "pattern_index", "channel", "slot", "location", "snapshot_name",
     "notes_preview", "param_summary", "audio_path", "density", "treatment", "notes",
-    "owned_pattern", "fl_cleared", "note_count",
+    "owned_pattern", "fl_cleared", "note_count", "capture_provenance",
 )
 _NOTE_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
 
