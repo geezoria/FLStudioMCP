@@ -13,6 +13,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
+from ..mcp_ux import build_rich_call_result, has_media
 from ..protocol import RPCError
 
 _Tool = TypeVar("_Tool", bound=Callable[..., Any])
@@ -31,11 +32,19 @@ class ToolSpec:
     description: str
     annotations: ToolAnnotations
     meta: dict[str, Any] | None = None
+    #: ``wrapped`` plus the media envelope: what the server registers. ``wrapped``
+    #: itself always returns plain JSON, which compact routers rely on.
+    rich: Callable[..., Any] | None = None
 
     @property
     def summary(self) -> str:
         first = (self.description.splitlines() or [""])[0].strip()
         return first
+
+    @property
+    def server_fn(self) -> Callable[..., Any]:
+        """The callable to pass to ``MCPServer.add_tool``."""
+        return self.rich if self.rich is not None else self.wrapped
 
 
 def explain_errors(fn: _Tool) -> _Tool:
@@ -68,6 +77,36 @@ def explain_errors(fn: _Tool) -> _Tool:
             log.debug("%s failed", fn.__name__, exc_info=True)
             text = str(exc) if isinstance(exc, RPCError) else f"{type(exc).__name__}: {exc}"
             raise ToolError(text) from exc
+    return wrapper  # type: ignore[return-value]
+
+
+def _to_rich(result: Any, name: str) -> Any:
+    if not has_media(result):
+        return result
+    try:
+        return build_rich_call_result(result)
+    except Exception:
+        # Never lose a successful result to the envelope: fall back to plain JSON.
+        log.warning("%s: could not build media result; returning JSON", name, exc_info=True)
+        return result
+
+
+def rich_media(fn: _Tool) -> _Tool:
+    """Return a ``CallToolResult`` with image/audio blocks when a tool's dict has ``"_media"``.
+
+    Results without media pass through untouched. MCP 2 accepts a
+    ``CallToolResult`` from a tool annotated ``-> dict[str, Any]`` as long as its
+    ``structured_content`` is a dict, which ``build_rich_call_result`` ensures.
+    """
+    if inspect.iscoroutinefunction(fn):
+        @functools.wraps(fn)
+        async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
+            return _to_rich(await fn(*args, **kwargs), fn.__name__)
+        return async_wrapper  # type: ignore[return-value]
+
+    @functools.wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        return _to_rich(fn(*args, **kwargs), fn.__name__)
     return wrapper  # type: ignore[return-value]
 
 
@@ -130,12 +169,13 @@ class ToolRegistrar:
                 description=description,
                 annotations=annotations,
                 meta=meta,
+                rich=rich_media(wrapped),
             )
             if self.on_spec is not None:
                 self.on_spec(spec, enabled)
             if enabled:
                 self.server.add_tool(
-                    wrapped,
+                    spec.server_fn,
                     title=title,
                     description=description,
                     annotations=annotations,

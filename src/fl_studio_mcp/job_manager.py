@@ -1,0 +1,473 @@
+"""Bounded background jobs for long tool work (renders, stem separation, analysis).
+
+A tool submits a callable and returns the job id at once; the model polls
+``status``/``result`` or cancels. Standard library only.
+
+    def work(job: JobContext) -> dict:
+        proc = subprocess.Popen(...)
+        job.register_cancel_hook(proc.terminate)
+        while proc.poll() is None:
+            job.check_cancelled()
+            job.report_progress(estimate(), "separating stems")
+            job.wait_cancelled(0.5)
+        return {"stems": [...]}
+
+    info = get_job_manager().submit("stems", work, conflict_paths=[out_dir])
+
+Jobs run on a ``ThreadPoolExecutor`` (default 3 workers). At most
+``max_retained`` finished jobs are kept, oldest evicted first. Two active jobs
+may not share a ``conflict_paths`` entry (same output file or folder).
+"""
+
+from __future__ import annotations
+
+import atexit
+import itertools
+import logging
+import os
+import threading
+import time
+import uuid
+from collections import OrderedDict
+from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
+from datetime import datetime, timezone
+from typing import Any
+
+log = logging.getLogger(__name__)
+
+QUEUED = "queued"
+RUNNING = "running"
+COMPLETED = "completed"
+FAILED = "failed"
+CANCELLED = "cancelled"
+ACTIVE_STATES = frozenset({QUEUED, RUNNING})
+FINISHED_STATES = frozenset({COMPLETED, FAILED, CANCELLED})
+
+#: Longest ``result(wait_sec=...)`` honours, so a tool call can't hang forever.
+MAX_WAIT_SEC = 600.0
+_PROGRESS_FORWARD_INTERVAL = 0.25
+
+
+class JobCancelledError(Exception):
+    """Raised by :meth:`JobContext.check_cancelled` once the job is cancelled."""
+
+
+class JobConflictError(ValueError):
+    """Another active job writes to the same output path."""
+
+
+class UnknownJobError(ValueError):
+    """No job with that id (never submitted, or evicted)."""
+
+
+def _norm_path(p: str | os.PathLike[str]) -> str:
+    return os.path.normcase(os.path.abspath(os.fspath(p)))
+
+
+def _iso(ts: float) -> str:
+    return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat(timespec="seconds")
+
+
+class _Job:
+    __slots__ = (
+        "job_id", "kind", "label", "fn", "status", "progress", "message",
+        "created_at", "created_mono", "started_mono", "finished_mono", "result", "error",
+        "cancel_event", "done_event", "hooks", "conflict_paths", "future",
+        "progress_callback", "last_forward", "seq",
+    )
+
+    def __init__(
+        self,
+        job_id: str,
+        kind: str,
+        label: str,
+        fn: Callable[[JobContext], Any],
+        conflict_paths: tuple[str, ...],
+        progress_callback: Callable[[float, str], None] | None,
+        seq: int,
+    ) -> None:
+        self.job_id = job_id
+        self.kind = kind
+        self.label = label
+        self.fn = fn
+        self.status = QUEUED
+        self.progress = 0.0
+        self.message = ""
+        self.created_at = time.time()
+        self.created_mono = time.monotonic()
+        self.started_mono: float | None = None
+        self.finished_mono: float | None = None
+        self.result: Any = None
+        self.error: str | None = None
+        self.cancel_event = threading.Event()
+        self.done_event = threading.Event()
+        self.hooks: list[Callable[[], None]] = []
+        self.conflict_paths = conflict_paths
+        self.future: Future[Any] | None = None
+        self.progress_callback = progress_callback
+        self.last_forward = 0.0
+        self.seq = seq
+
+    def snapshot(self, *, with_result: bool = True) -> dict[str, Any]:
+        now = time.monotonic()
+        end = self.finished_mono if self.finished_mono is not None else now
+        out: dict[str, Any] = {
+            "job_id": self.job_id,
+            "kind": self.kind,
+            "label": self.label,
+            "status": self.status,
+            "progress": round(self.progress, 4),
+            "message": self.message,
+            "created_at": _iso(self.created_at),
+            "elapsed_sec": round(end - self.created_mono, 3),
+            "run_sec": round(end - self.started_mono, 3) if self.started_mono is not None else 0.0,
+            "done": self.status in FINISHED_STATES,
+            "cancel_requested": self.cancel_event.is_set(),
+        }
+        if self.conflict_paths:
+            out["conflict_paths"] = list(self.conflict_paths)
+        if self.error is not None:
+            out["error"] = self.error
+        if with_result and self.status == COMPLETED:
+            out["result"] = self.result
+        return out
+
+
+def _run_hooks(job_id: str, hooks: list[Callable[[], None]]) -> int:
+    ran = 0
+    for hook in hooks:
+        try:
+            hook()
+            ran += 1
+        except Exception:
+            log.warning("cancel hook for job %s failed", job_id, exc_info=True)
+    return ran
+
+
+class JobContext:
+    """What a job function sees: progress reporting and cooperative cancellation."""
+
+    def __init__(self, manager: BackgroundJobManager, job: _Job) -> None:
+        self._manager = manager
+        self._job = job
+
+    @property
+    def job_id(self) -> str:
+        return self._job.job_id
+
+    @property
+    def kind(self) -> str:
+        return self._job.kind
+
+    def report_progress(self, fraction: float, message: str = "") -> None:
+        """Record progress (clamped to 0..1) and forward it to the MCP callback, throttled."""
+        self._manager._set_progress(self._job, fraction, message)
+
+    def is_cancelled(self) -> bool:
+        return self._job.cancel_event.is_set()
+
+    def check_cancelled(self) -> None:
+        """Raise :class:`JobCancelledError` if the job was cancelled."""
+        if self._job.cancel_event.is_set():
+            raise JobCancelledError(f"job {self._job.job_id} cancelled")
+
+    def wait_cancelled(self, timeout: float) -> bool:
+        """Sleep up to ``timeout`` seconds, waking early on cancel. Returns ``is_cancelled()``."""
+        return self._job.cancel_event.wait(max(0.0, float(timeout)))
+
+    def register_cancel_hook(self, cb: Callable[[], None]) -> Callable[[], None]:
+        """Run ``cb`` (e.g. ``proc.terminate``) when the job is cancelled.
+
+        If the job is already cancelled, ``cb`` runs now. Returns a function
+        that unregisters the hook (call it once the subprocess has exited).
+        """
+        return self._manager._add_hook(self._job, cb)
+
+
+class BackgroundJobManager:
+    """Thread-safe bounded job runner. See the module docstring."""
+
+    def __init__(self, max_workers: int = 3, max_retained: int = 64) -> None:
+        if max_workers < 1:
+            raise ValueError("max_workers must be >= 1")
+        self.max_workers = int(max_workers)
+        self.max_retained = max(1, int(max_retained))
+        self._executor = ThreadPoolExecutor(
+            max_workers=self.max_workers, thread_name_prefix="flmcp-job",
+        )
+        self._lock = threading.RLock()
+        self._jobs: OrderedDict[str, _Job] = OrderedDict()
+        self._active_paths: dict[str, str] = {}
+        self._seq = itertools.count(1)
+        self._closed = False
+
+    # ----------------------------------------------------------------- submit
+    def submit(
+        self,
+        kind: str,
+        fn: Callable[[JobContext], Any],
+        *,
+        label: str = "",
+        conflict_paths: list[str] | None = None,
+        progress_callback: Callable[[float, str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Queue ``fn(job_ctx)``. Returns the job snapshot (``job_id``, ``status``…).
+
+        Raises :class:`JobConflictError` when an active job already holds one of
+        ``conflict_paths``, and ``RuntimeError`` after :meth:`shutdown`.
+        """
+        if not callable(fn):
+            raise ValueError("fn must be callable")
+        paths = tuple(dict.fromkeys(_norm_path(p) for p in (conflict_paths or []) if p))
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("job manager is shut down")
+            for p in paths:
+                holder = self._active_paths.get(p)
+                if holder is not None:
+                    raise JobConflictError(
+                        f"job {holder} is already writing {p}; wait for it, cancel it, "
+                        "or choose another output path"
+                    )
+            job = _Job(
+                uuid.uuid4().hex[:12], str(kind), str(label), fn, paths, progress_callback,
+                next(self._seq),
+            )
+            self._jobs[job.job_id] = job
+            for p in paths:
+                self._active_paths[p] = job.job_id
+            try:
+                job.future = self._executor.submit(self._run, job)
+            except RuntimeError:
+                self._jobs.pop(job.job_id, None)
+                self._release_paths(job)
+                raise
+            return job.snapshot()
+
+    # -------------------------------------------------------------- execution
+    def _run(self, job: _Job) -> None:
+        with self._lock:
+            if job.cancel_event.is_set():
+                self._finish(job, CANCELLED)
+                return
+            job.status = RUNNING
+            job.started_mono = time.monotonic()
+        ctx = JobContext(self, job)
+        try:
+            result = job.fn(ctx)
+        except JobCancelledError:
+            with self._lock:
+                self._finish(job, CANCELLED)
+        except BaseException as exc:
+            with self._lock:
+                if job.cancel_event.is_set():
+                    self._finish(job, CANCELLED)
+                else:
+                    log.warning("job %s (%s) failed", job.job_id, job.kind, exc_info=True)
+                    job.error = f"{type(exc).__name__}: {exc}"
+                    self._finish(job, FAILED)
+            if not isinstance(exc, Exception):
+                raise
+        else:
+            with self._lock:
+                if job.cancel_event.is_set():
+                    self._finish(job, CANCELLED)
+                else:
+                    job.result = result
+                    job.progress = 1.0
+                    self._finish(job, COMPLETED)
+        if job.status == COMPLETED:
+            self._forward(job, 1.0, job.message, force=True)
+
+    def _finish(self, job: _Job, status: str) -> None:
+        """Mark a job finished. Caller holds the lock."""
+        if job.status in FINISHED_STATES:
+            return
+        job.status = status
+        job.finished_mono = time.monotonic()
+        if status == CANCELLED and not job.message:
+            job.message = "cancelled"
+        job.hooks.clear()
+        job.fn = None  # type: ignore[assignment]  # drop closures (big buffers) early
+        self._release_paths(job)
+        job.done_event.set()
+        self._evict()
+
+    def _release_paths(self, job: _Job) -> None:
+        for p in job.conflict_paths:
+            if self._active_paths.get(p) == job.job_id:
+                del self._active_paths[p]
+
+    def _evict(self) -> None:
+        finished = [j for j in self._jobs.values() if j.status in FINISHED_STATES]
+        excess = len(finished) - self.max_retained
+        if excess <= 0:
+            return
+        finished.sort(key=lambda j: (j.finished_mono or 0.0, j.seq))
+        for j in finished[:excess]:
+            self._jobs.pop(j.job_id, None)
+
+    def _set_progress(self, job: _Job, fraction: float, message: str) -> None:
+        try:
+            value = float(fraction)
+        except (TypeError, ValueError):
+            return
+        if value != value:  # NaN
+            return
+        value = min(1.0, max(0.0, value))
+        with self._lock:
+            if job.status in FINISHED_STATES:
+                return
+            job.progress = value
+            if message:
+                job.message = str(message)
+            msg = job.message
+        self._forward(job, value, msg)
+
+    def _forward(self, job: _Job, value: float, message: str, *, force: bool = False) -> None:
+        cb = job.progress_callback
+        if cb is None:
+            return
+        now = time.monotonic()
+        if not force and value < 1.0 and now - job.last_forward < _PROGRESS_FORWARD_INTERVAL:
+            return
+        job.last_forward = now
+        try:
+            cb(value, message)
+        except Exception:
+            log.debug("progress callback for job %s failed", job.job_id, exc_info=True)
+
+    def _add_hook(self, job: _Job, cb: Callable[[], None]) -> Callable[[], None]:
+        if not callable(cb):
+            raise ValueError("cancel hook must be callable")
+        with self._lock:
+            run_now = job.cancel_event.is_set()
+            if not run_now and job.status not in FINISHED_STATES:
+                job.hooks.append(cb)
+        if run_now:
+            _run_hooks(job.job_id, [cb])
+
+        def unregister() -> None:
+            with self._lock:
+                try:
+                    job.hooks.remove(cb)
+                except ValueError:
+                    pass
+
+        return unregister
+
+    # ---------------------------------------------------------------- queries
+    def _get(self, job_id: str) -> _Job:
+        job = self._jobs.get(str(job_id))
+        if job is None:
+            raise UnknownJobError(
+                f"unknown job id {job_id!r} (never submitted, or evicted after finishing)"
+            )
+        return job
+
+    def status(self, job_id: str) -> dict[str, Any]:
+        """Snapshot: status, progress 0..1, message, elapsed_sec, result or error."""
+        with self._lock:
+            return self._get(job_id).snapshot()
+
+    def list_jobs(self, include_finished: bool = True, limit: int = 20) -> list[dict[str, Any]]:
+        """Newest first, without results (use :meth:`status`/:meth:`result` for those)."""
+        with self._lock:
+            jobs = sorted(self._jobs.values(), key=lambda j: j.seq, reverse=True)
+            if not include_finished:
+                jobs = [j for j in jobs if j.status in ACTIVE_STATES]
+            return [j.snapshot(with_result=False) for j in jobs[: max(0, int(limit))]]
+
+    def result(self, job_id: str, wait_sec: float = 0.0) -> dict[str, Any]:
+        """Wait up to ``wait_sec`` (capped at 600 s) for the job, then return its snapshot.
+
+        Blocks the calling thread: from async code run it via ``anyio.to_thread``.
+        """
+        with self._lock:
+            job = self._get(job_id)
+        wait = min(MAX_WAIT_SEC, max(0.0, float(wait_sec)))
+        if wait > 0:
+            job.done_event.wait(wait)
+        with self._lock:
+            return job.snapshot()
+
+    # ----------------------------------------------------------------- cancel
+    def cancel(self, job_id: str) -> dict[str, Any]:
+        """Request cancellation and run the job's cancel hooks (outside the lock)."""
+        with self._lock:
+            job = self._get(job_id)
+            if job.status in FINISHED_STATES:
+                snap = job.snapshot(with_result=False)
+                return {**snap, "ok": False, "reason": f"job already {job.status}"}
+            job.cancel_event.set()
+            job.message = "cancelling"
+            hooks = list(job.hooks)
+            job.hooks.clear()
+            if job.status == QUEUED and job.future is not None and job.future.cancel():
+                self._finish(job, CANCELLED)
+        ran = _run_hooks(job.job_id, hooks)
+        with self._lock:
+            snap = job.snapshot(with_result=False)
+        return {**snap, "ok": True, "hooks_run": ran}
+
+    def shutdown(self, wait: bool = False) -> None:
+        """Cancel every active job (running hooks) and stop the worker pool."""
+        with self._lock:
+            self._closed = True
+            active = [j.job_id for j in self._jobs.values() if j.status in ACTIVE_STATES]
+        for job_id in active:
+            try:
+                self.cancel(job_id)
+            except UnknownJobError:
+                pass
+        self._executor.shutdown(wait=wait, cancel_futures=True)
+
+
+_default: BackgroundJobManager | None = None
+_default_lock = threading.Lock()
+
+
+def _shutdown_default() -> None:
+    mgr = _default
+    if mgr is not None:
+        mgr.shutdown(wait=False)
+
+
+def get_job_manager() -> BackgroundJobManager:
+    """The process-wide manager, created on first use.
+
+    At interpreter exit its active jobs are cancelled (hooks run, so
+    subprocesses die) before the worker threads are joined.
+    """
+    global _default
+    with _default_lock:
+        if _default is None:
+            _default = BackgroundJobManager()
+            # threading's exit hooks run before atexit's and in reverse order, so
+            # this cancels jobs before concurrent.futures joins the workers.
+            register = getattr(threading, "_register_atexit", None)
+            try:
+                if register is None:
+                    raise RuntimeError
+                register(_shutdown_default)
+            except RuntimeError:
+                atexit.register(_shutdown_default)
+        return _default
+
+
+__all__ = [
+    "ACTIVE_STATES",
+    "BackgroundJobManager",
+    "CANCELLED",
+    "COMPLETED",
+    "FAILED",
+    "FINISHED_STATES",
+    "JobCancelledError",
+    "JobConflictError",
+    "JobContext",
+    "QUEUED",
+    "RUNNING",
+    "UnknownJobError",
+    "get_job_manager",
+]
