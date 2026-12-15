@@ -1460,3 +1460,55 @@ def test_step_edit_passthrough_false_swallows_notes(monkeypatch):
     note = _midi_event(0x90)
     bridge.OnMidiMsg(note)
     assert note.handled is False
+
+
+@pytest.mark.parametrize(
+    ("num", "den", "ppq", "pos_bars", "expected_ticks"),
+    [
+        (3, 4, 96, 4.0, 1152),   # 3/4: 3 quarters/bar = 288 ticks/bar
+        (6, 8, 96, 4.0, 1152),   # 6/8: 3 quarters/bar = 288 ticks/bar
+        (7, 8, 96, 4.0, 1344),   # 7/8: 3.5 quarters/bar = 336 ticks/bar
+        (7, 8, 96, 2.5, 840),    # 7/8 fractional bar
+        (5, 4, 192, 2.0, 1920),  # 5/4 at PPQ 192: 960 ticks/bar
+        (4, 4, 96, 4.0, 1536),   # 4/4 baseline
+    ],
+)
+def test_playlist_add_marker_respects_odd_meters_via_time_signature_getters(
+    monkeypatch, num, den, ppq, pos_bars, expected_ticks
+):
+    added = []
+    monkeypatch.setattr(bridge.general, "getRecPPQ", lambda: ppq)
+    monkeypatch.setattr(bridge.general, "getNumerator", lambda: num, raising=False)
+    monkeypatch.setattr(bridge.general, "getDenominator", lambda: den, raising=False)
+    monkeypatch.setattr(bridge.arrangement, "addAutoTimeMarker", lambda t, n: added.append((t, n)), raising=False)
+
+    res = bridge._execute("playlist.addMarker", {"position_bars": pos_bars, "name": "Bridge"})
+    assert res["ok"] is True
+    assert res["position_ticks"] == expected_ticks
+    assert res["time_signature"] == f"{num}/{den}"
+    assert added == [(expected_ticks, "Bridge")]
+
+
+def test_playlist_add_marker_falls_back_to_rec_ppb_and_4_4_on_fl2024(monkeypatch):
+    added = []
+    monkeypatch.delattr(bridge.general, "getNumerator", raising=False)
+    monkeypatch.delattr(bridge.general, "getDenominator", raising=False)
+    monkeypatch.setattr(bridge.general, "getRecPPQ", lambda: 96)
+    monkeypatch.setattr(bridge.arrangement, "addAutoTimeMarker", lambda t, n: added.append((t, n)), raising=False)
+
+    # FL 2024 build exposing getRecPPB(): 7/8 has 336 ticks/bar
+    monkeypatch.setattr(bridge.general, "getRecPPB", lambda: 336, raising=False)
+    r_ppb = bridge._execute("playlist.addMarker", {"position_bars": 2, "name": "Drop"})
+    assert r_ppb["ok"] is True and r_ppb["position_ticks"] == 672
+    assert added[-1] == (672, "Drop")
+
+    # Fallback to 4/4 when getRecPPB() returns 0 or is absent
+    monkeypatch.setattr(bridge.general, "getRecPPB", lambda: 0, raising=False)
+    r_44 = bridge._execute("playlist.addMarker", {"position_bars": 2, "name": "Outro"})
+    assert r_44["ok"] is True and r_44["position_ticks"] == 768 and r_44["time_signature"] == "4/4"
+    assert added[-1] == (768, "Outro")
+
+    with pytest.raises(ValueError, match="position_bars"):
+        bridge._execute("playlist.addMarker", {"position_bars": -1, "name": "Bad"})
+    with pytest.raises(ValueError, match="position_bars"):
+        bridge._execute("playlist.addMarker", {"position_bars": float("nan"), "name": "Bad"})

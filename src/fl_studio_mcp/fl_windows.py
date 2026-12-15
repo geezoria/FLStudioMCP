@@ -492,28 +492,134 @@ def _find_piano_roll(user32, mains) -> int | None:
 
 
 def _mac_piano_roll_script(script_name: str = "ComposeWithLLM") -> dict:
-    # Cmd+Opt+Y repeats the last piano-roll script; completion is confirmed by its state file.
-    clean_name = script_name.replace("\x00", "")
+    """Trigger a Piano Roll script on macOS.
+
+    When Accessibility (AX) permission is granted, first attempts deterministic
+    named menu invocation (Tools -> Scripts -> ``<script_stem>``) through System
+    Events. Falls back to ``Cmd+Opt+Y`` (repeat last script) only when FL's AX
+    hierarchy does not expose the named menu item.
+    """
+    raw_clean = str(script_name or "ComposeWithLLM").replace("\x00", "").strip()
+    if raw_clean.casefold().endswith(".pyscript"):
+        clean_stem = raw_clean[:-len(".pyscript")] or "ComposeWithLLM"
+    else:
+        clean_stem = raw_clean or "ComposeWithLLM"
+
+    ax_trusted = macos_accessibility_trusted()
+    manual_hint = f"Open FL Studio's Piano Roll and run Tools > Scripts > {clean_stem}."
     script = f"""
+on clickNamedScriptInMenu(targetMenu, targetStem, depthLeft)
+    if depthLeft <= 0 then return false
+    tell application "System Events"
+        try
+            set itemsList to every menu item of targetMenu
+        on error
+            return false
+        end try
+        repeat with mi in itemsList
+            set miName to ""
+            try
+                set rawN to name of mi
+                if rawN is not missing value then set miName to rawN as text
+            end try
+            if miName is targetStem or miName is (targetStem & ".pyscript") then
+                click mi
+                return true
+            end if
+            if depthLeft > 1 then
+                try
+                    if (count of menus of mi) > 0 then
+                        if my clickNamedScriptInMenu(menu 1 of mi, targetStem, depthLeft - 1) then return true
+                    end if
+                end try
+            end if
+        end repeat
+    end tell
+    return false
+end clickNamedScriptInMenu
+
 on run argv
     set scriptName to item 1 of argv
+    set tryAx to item 2 of argv
     tell application "System Events"
         set matches to (application processes whose bundle identifier is "{MAC_FL_BUNDLE_ID}")
         if (count of matches) is 0 then error "FL Studio is not running"
         set fl to item 1 of matches
         if not frontmost of fl then error "FL Studio is not frontmost"
+        if tryAx is "1" then
+            try
+                set mbItems to every menu bar item of menu bar 1 of fl
+                repeat with mbi in mbItems
+                    set mbiName to ""
+                    try
+                        set rawMbi to name of mbi
+                        if rawMbi is not missing value then set mbiName to rawMbi as text
+                    end try
+                    if mbiName is "Tools" or mbiName is "Scripts" or mbiName contains "Piano" then
+                        try
+                            if (count of menus of mbi) > 0 then
+                                if my clickNamedScriptInMenu(menu 1 of mbi, scriptName, 3) then return "ax_menu_named"
+                            end if
+                        end try
+                    end if
+                end repeat
+            end try
+            try
+                repeat with w in (windows of fl)
+                    set wName to ""
+                    try
+                        set rawW to name of w
+                        if rawW is not missing value then set wName to rawW as text
+                    end try
+                    if wName contains "Piano roll" then
+                        try
+                            repeat with m in (every menu of w)
+                                if my clickNamedScriptInMenu(m, scriptName, 3) then return "ax_menu_named"
+                            end repeat
+                        end try
+                        try
+                            repeat with mb in (every menu button of w)
+                                if (count of menus of mb) > 0 then
+                                    if my clickNamedScriptInMenu(menu 1 of mb, scriptName, 3) then return "ax_menu_named"
+                                end if
+                            end repeat
+                        end try
+                    end if
+                end repeat
+            end try
+        end if
         tell fl to keystroke "y" using {{command down, option down}}
         return "hotkey"
     end tell
 end run
 """
     try:
-        result = subprocess.run(["/usr/bin/osascript", "-e", script, "--", clean_name], capture_output=True,
-                                text=True, timeout=2)
+        result = subprocess.run(
+            ["/usr/bin/osascript", "-e", script, "--", clean_stem, "1" if ax_trusted else "0"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
     except subprocess.TimeoutExpired:
-        return {"ok": False, "reason": "macOS did not answer the shortcut request. Check for a System Events permission prompt."}
+        return {
+            "ok": False,
+            "reason": "macOS did not answer the shortcut request. Check for a System Events permission prompt.",
+            "method": "manual_required",
+            "deterministic": False,
+            "script_name": clean_stem,
+            "ax_checked": ax_trusted,
+            "manual_hint": manual_hint,
+        }
     except (OSError, ValueError):
-        return {"ok": False, "reason": "Could not start macOS shortcut automation. Run ComposeWithLLM from the Piano Roll Tools menu."}
+        return {
+            "ok": False,
+            "reason": f"Could not start macOS shortcut automation. Run {clean_stem} from the Piano Roll Tools menu.",
+            "method": "manual_required",
+            "deterministic": False,
+            "script_name": clean_stem,
+            "ax_checked": ax_trusted,
+            "manual_hint": manual_hint,
+        }
     if result.returncode:
         stderr = result.stderr.casefold()
         if any(reason in stderr for reason in ("assistive access", "accessibility", "not allowed to send keystrokes",
@@ -530,10 +636,39 @@ end run
         elif "not frontmost" in stderr:
             reason = "Bring FL Studio to the front and open the target Piano Roll."
         else:
-            reason = "macOS could not trigger the Piano Roll shortcut. Run ComposeWithLLM from the Tools menu."
-        return {"ok": False, "reason": reason}
-    trigger = "menu" if result.stdout.strip() == "menu" else "hotkey"
-    return {"ok": True, "trigger": trigger}
+            reason = f"macOS could not trigger the Piano Roll shortcut. Run {clean_stem} from the Tools menu."
+        return {
+            "ok": False,
+            "reason": reason,
+            "method": "manual_required",
+            "deterministic": False,
+            "script_name": clean_stem,
+            "ax_checked": ax_trusted,
+            "manual_hint": manual_hint,
+        }
+    stdout = result.stdout.strip()
+    if stdout in ("ax_menu_named", "menu"):
+        return {
+            "ok": True,
+            "trigger": "menu",
+            "method": "ax_menu_named",
+            "deterministic": True,
+            "script_name": clean_stem,
+            "ax_checked": True,
+            "manual_hint": manual_hint,
+        }
+    return {
+        "ok": True,
+        "trigger": "hotkey",
+        "method": "hotkey_last_script",
+        "deterministic": False,
+        "script_name": clean_stem,
+        "ax_checked": ax_trusted,
+        "manual_hint": (
+            "Fallback Cmd+Opt+Y repeats FL's last Piano Roll script. If another script ran last, "
+            + manual_hint
+        ),
+    }
 
 
 def run_piano_roll_script(script: str, user_folder, wait: float = 1.5) -> dict:

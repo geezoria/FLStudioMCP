@@ -18,8 +18,10 @@ import logging
 import math
 import os
 import re
+import statistics
 import tempfile
 import time
+from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
@@ -414,7 +416,7 @@ def infer_channel_roles(channels: Iterable[dict[str, Any]],
             continue
         plugin = ch.get("plugin") or ch.get("plugin_name")
         role, confidence = infer_role(name, plugin)
-        track = ch.get("mixer_track", ch.get("target_fx_track"))
+        track = ch.get("mixer_track", ch.get("target_fx_track", ch.get("fx_track")))
         matched = name if confidence >= 0.8 else plugin
         out[key] = {
             "role": role, "mixer_track": _opt_int(track, "mixer_track"), "name": name,
@@ -526,3 +528,937 @@ def resolve_role_targets(memory: dict[str, Any], role: str, *, include_family: b
                           "notes": entry.get("notes", ""), "source": "mixer_roles"})
     mixer.sort(key=lambda m: (not m["locked"], m["mixer_track"] if m["mixer_track"] is not None else 1 << 30))
     return out + mixer
+
+
+# ---------------------------------------------------------------------------
+# Auto-population from live project snapshots
+# ---------------------------------------------------------------------------
+
+_GENERIC_INSERT_RE = re.compile(r"^\s*(?:insert|track)\s+\d+\s*$", re.IGNORECASE)
+
+
+def _extract_snapshot_bpm(snapshot: dict[str, Any]) -> float | None:
+    meta = snapshot.get("metadata") if isinstance(snapshot.get("metadata"), dict) else {}
+    transport = snapshot.get("transport") if isinstance(snapshot.get("transport"), dict) else {}
+    for candidate in (meta.get("tempo"), transport.get("bpm"), snapshot.get("tempo"), snapshot.get("bpm")):
+        if isinstance(candidate, bool) or candidate is None:
+            continue
+        try:
+            val = float(candidate)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(val) and 10.0 <= val <= 522.0:
+            return val
+    return None
+
+
+def _extract_snapshot_time_signature(snapshot: dict[str, Any]) -> str | None:
+    sources = [
+        snapshot,
+        snapshot.get("metadata") if isinstance(snapshot.get("metadata"), dict) else {},
+        snapshot.get("transport") if isinstance(snapshot.get("transport"), dict) else {},
+    ]
+    for src in sources:
+        ts = src.get("time_signature")
+        if isinstance(ts, str) and re.fullmatch(r"\d{1,2}/\d{1,2}", ts.strip()):
+            return ts.strip()
+        num, den = src.get("numerator"), src.get("denominator")
+        if (not isinstance(num, bool) and not isinstance(den, bool)
+                and isinstance(num, int) and isinstance(den, int)
+                and 1 <= num <= 32 and den in (1, 2, 4, 8, 16, 32)):
+            return f"{num}/{den}"
+    return None
+
+
+def _role_from_routed_channels(roles: list[str]) -> tuple[str, float, str]:
+    non_other = [r for r in roles if r != "other"]
+    if not non_other:
+        return "other", 0.2, ""
+    unique = set(non_other)
+    if len(unique) == 1:
+        role = non_other[0]
+        return role, 0.65, f"inferred from routed {role} channel(s)"
+    if unique <= set(ROLE_FAMILIES["drums"]):
+        return "drums", 0.6, "inferred from routed drum channels"
+    if unique <= set(ROLE_FAMILIES["low_end"]):
+        return "bass", 0.6, "inferred from routed low-end channels"
+    if unique <= set(ROLE_FAMILIES["melodic"]):
+        return "lead", 0.5, "inferred from routed melodic channels"
+    top_role, _ = Counter(non_other).most_common(1)[0]
+    return top_role, 0.45, f"inferred from dominant routed {top_role} channel(s)"
+
+
+def auto_populate_memory(
+    memory: dict[str, Any],
+    *,
+    snapshot: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """Auto-fill missing ``channel_roles``, ``mixer_roles`` and ``musical_context.bpm`` from a live
+    ``project_snapshot`` without overwriting any existing (user-saved or locked) entries.
+
+    Returns ``(memory, changed)``.
+    """
+    if not isinstance(memory, dict) or not isinstance(snapshot, dict):
+        return memory, False
+
+    changed = False
+    channel_table = memory.setdefault("channel_roles", {})
+    mixer_table = memory.setdefault("mixer_roles", {})
+    ctx = memory.setdefault("musical_context", default_memory()["musical_context"])
+
+    # 1. Channel roles via existing `infer_channel_roles` (never overwrite existing keys)
+    raw_channels = snapshot.get("channels") or []
+    if isinstance(raw_channels, list) and raw_channels:
+        inferred = infer_channel_roles(raw_channels, existing=memory)
+        new_channels = {k: v for k, v in inferred.items() if k not in channel_table}
+        if new_channels:
+            update_roles(memory, new_channels, kind="channel", source="auto", lock=False)
+            changed = True
+
+    # Build mixer-track -> channel roles lookup from current (user + newly inferred) channel_roles
+    track_to_roles: dict[int, list[str]] = defaultdict(list)
+    for entry in channel_table.values():
+        if isinstance(entry, dict):
+            mt = entry.get("mixer_track")
+            role = entry.get("role")
+            if isinstance(mt, int) and mt > 0 and isinstance(role, str):
+                track_to_roles[mt].append(role)
+
+    # 2. Mixer roles (skip Master track 0, never overwrite existing keys)
+    raw_tracks = snapshot.get("mixer_tracks")
+    if raw_tracks is None:
+        raw_tracks = snapshot.get("tracks") or []
+    if isinstance(raw_tracks, list) and raw_tracks:
+        new_mixer: dict[str, dict[str, Any]] = {}
+        for tr in raw_tracks:
+            if not isinstance(tr, dict):
+                continue
+            idx = tr.get("index", tr.get("track"))
+            if idx is None or isinstance(idx, bool):
+                continue
+            try:
+                idx_int = int(idx)
+            except (TypeError, ValueError):
+                continue
+            if idx_int <= 0:
+                continue
+            key = _key(idx_int)
+            if key in mixer_table:
+                continue
+            raw_name = tr.get("name")
+            name_str = str(raw_name).strip() if isinstance(raw_name, str) else ""
+            useful_name = None if (not name_str or _GENERIC_INSERT_RE.match(name_str)) else name_str
+            role, conf = infer_role(useful_name)
+            note = f"inferred from track {useful_name!r}" if role != "other" and useful_name else ""
+            if role == "other" and idx_int in track_to_roles:
+                role, conf, note = _role_from_routed_channels(track_to_roles[idx_int])
+            if role == "other":
+                continue
+            new_mixer[key] = {
+                "role": role,
+                "mixer_track": idx_int,
+                "name": name_str or None,
+                "notes": note,
+                "locked": False,
+                "confidence": conf,
+                "source": "auto",
+            }
+        if new_mixer:
+            update_roles(memory, new_mixer, kind="mixer", source="auto", lock=False)
+            changed = True
+
+    # 3. Musical context: BPM (and optional time_signature) only when empty
+    if ctx.get("bpm") is None:
+        snap_bpm = _extract_snapshot_bpm(snapshot)
+        if snap_bpm is not None:
+            ctx["bpm"] = snap_bpm
+            changed = True
+    if ctx.get("time_signature") is None:
+        snap_ts = _extract_snapshot_time_signature(snapshot)
+        if snap_ts is not None:
+            ctx["time_signature"] = snap_ts
+            changed = True
+
+    return memory, changed
+
+
+# ---------------------------------------------------------------------------
+# Global Producer Profile (`~/.flmcp/profile.json`)
+# ---------------------------------------------------------------------------
+
+PROFILE_PATH_ENV = "FLMCP_PROFILE_PATH"
+PROFILE_SCHEMA_VERSION = 1
+
+
+def default_profile_path() -> Path:
+    """Global producer profile path (``~/.flmcp/profile.json`` or ``FLMCP_PROFILE_PATH``)."""
+    env = os.environ.get(PROFILE_PATH_ENV, "").strip()
+    if env:
+        return Path(os.path.expandvars(env)).expanduser()
+    return Path.home() / ".flmcp" / "profile.json"
+
+
+def default_producer_profile() -> dict[str, Any]:
+    return {
+        "schema_version": PROFILE_SCHEMA_VERSION,
+        "updated_at": None,
+        "defaults": {
+            "target_lufs": None,
+            "ceiling_dbtp": None,
+            "genre": None,
+            "bpm_range": None,
+            "time_signature": None,
+            "style_notes": "",
+        },
+        "preferred_plugins": {
+            "generators": [],
+            "effects": [],
+            "by_role": {},
+        },
+        "preferred_fx_chains": [],
+        "avoided_fx_chains": [],
+        "preferred_intents": [],
+        "avoided_intents": [],
+        "loudness_targets": [],
+        "style_dna": None,
+        "journal_stats": {
+            "kept_count": 0,
+            "rolled_back_count": 0,
+            "last_learned_at": None,
+        },
+    }
+
+
+def _resolve_profile_path(path: str | os.PathLike | None) -> Path:
+    if path is not None:
+        return Path(path).expanduser()
+    return default_profile_path()
+
+
+def _normalize_profile(data: Any) -> dict[str, Any]:
+    out = default_producer_profile()
+    if not isinstance(data, dict):
+        return out
+    out["updated_at"] = _json_safe(data.get("updated_at"))
+
+    defaults = data.get("defaults")
+    if isinstance(defaults, dict):
+        if "target_lufs" in defaults:
+            try:
+                out["defaults"]["target_lufs"] = _opt_float(defaults["target_lufs"], "target_lufs", -30.0, -3.0)
+            except ValueError as exc:
+                log.warning("Ignoring invalid profile target_lufs: %s", exc)
+        if "ceiling_dbtp" in defaults:
+            try:
+                out["defaults"]["ceiling_dbtp"] = _opt_float(defaults["ceiling_dbtp"], "ceiling_dbtp", -6.0, 0.0)
+            except ValueError as exc:
+                log.warning("Ignoring invalid profile ceiling_dbtp: %s", exc)
+        if "genre" in defaults:
+            g = defaults["genre"]
+            out["defaults"]["genre"] = (str(g).strip() or None) if g is not None else None
+        if "bpm_range" in defaults:
+            br = defaults["bpm_range"]
+            out["defaults"]["bpm_range"] = _json_safe(br) if isinstance(br, dict) else None
+        if "time_signature" in defaults:
+            ts = defaults["time_signature"]
+            if ts is not None and re.fullmatch(r"\d{1,2}/\d{1,2}", str(ts).strip()):
+                out["defaults"]["time_signature"] = str(ts).strip()
+        if "style_notes" in defaults:
+            out["defaults"]["style_notes"] = str(defaults["style_notes"] or "")
+
+    plugins = data.get("preferred_plugins")
+    if isinstance(plugins, dict):
+        for k in ("generators", "effects"):
+            if k in plugins:
+                try:
+                    out["preferred_plugins"][k] = _str_list(plugins[k], k)
+                except ValueError:
+                    pass
+        if isinstance(plugins.get("by_role"), dict):
+            by_role: dict[str, list[str]] = {}
+            for role, plist in plugins["by_role"].items():
+                r_key = str(role).strip().lower()
+                if not r_key:
+                    continue
+                try:
+                    by_role[r_key] = _str_list(plist, f"by_role.{r_key}")
+                except ValueError:
+                    continue
+            out["preferred_plugins"]["by_role"] = by_role
+
+    for list_key in ("preferred_fx_chains", "avoided_fx_chains", "preferred_intents", "avoided_intents"):
+        if list_key in data:
+            try:
+                out[list_key] = _str_list(data[list_key], list_key)
+            except ValueError:
+                pass
+
+    if isinstance(data.get("loudness_targets"), list):
+        targets: list[float] = []
+        for v in data["loudness_targets"]:
+            try:
+                f = _opt_float(v, "loudness_targets", -30.0, -3.0)
+            except ValueError:
+                continue
+            if f is not None:
+                targets.append(round(f, 2))
+        out["loudness_targets"] = targets[-50:]
+
+    if isinstance(data.get("style_dna"), dict):
+        out["style_dna"] = _json_safe(data["style_dna"])
+
+    stats = data.get("journal_stats")
+    if isinstance(stats, dict):
+        for int_k in ("kept_count", "rolled_back_count"):
+            if int_k in stats and not isinstance(stats[int_k], bool):
+                try:
+                    out["journal_stats"][int_k] = max(0, int(stats[int_k]))
+                except (TypeError, ValueError):
+                    pass
+        if "last_learned_at" in stats:
+            out["journal_stats"]["last_learned_at"] = _json_safe(stats["last_learned_at"])
+
+    return out
+
+
+def load_producer_profile(path: Path | None = None) -> dict[str, Any]:
+    """Load the global producer profile (defaults when absent; quarantines corrupt JSON)."""
+    target = _resolve_profile_path(path)
+    if not target.is_file():
+        return default_producer_profile()
+    try:
+        raw = target.read_bytes()
+    except OSError as exc:
+        log.warning("Producer profile %s can't be read right now (%s); using defaults", target, exc)
+        fresh = default_producer_profile()
+        fresh[READ_ERROR_KEY] = str(exc) or type(exc).__name__
+        return fresh
+    try:
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("top level is not an object")
+        return _normalize_profile(data)
+    except (ValueError, TypeError, OverflowError) as exc:
+        aside = target.with_name(f"{target.name}.corrupt-{int(time.time() * 1_000_000)}")
+        log.warning("Producer profile %s is unreadable (%s); moving it to %s", target, exc, aside)
+        try:
+            os.replace(target, aside)
+        except OSError:
+            log.exception("Could not move the corrupt producer profile aside")
+        return default_producer_profile()
+
+
+def _merge_profile_updates(profile: dict[str, Any], updates: dict[str, Any]) -> dict[str, Any]:
+    merged = copy.deepcopy(profile)
+    # Support both nested `defaults` dict and top-level shorthand keys
+    default_fields = ("target_lufs", "ceiling_dbtp", "genre", "bpm_range", "time_signature", "style_notes")
+    incoming_defaults: dict[str, Any] = {}
+    if isinstance(updates.get("defaults"), dict):
+        incoming_defaults.update(updates["defaults"])
+    for key in default_fields:
+        if key in updates:
+            incoming_defaults[key] = updates[key]
+    if incoming_defaults:
+        d = merged.setdefault("defaults", default_producer_profile()["defaults"])
+        if "target_lufs" in incoming_defaults:
+            d["target_lufs"] = _opt_float(incoming_defaults["target_lufs"], "target_lufs", -30.0, -3.0)
+        if "ceiling_dbtp" in incoming_defaults:
+            d["ceiling_dbtp"] = _opt_float(incoming_defaults["ceiling_dbtp"], "ceiling_dbtp", -6.0, 0.0)
+        if "genre" in incoming_defaults:
+            g = incoming_defaults["genre"]
+            d["genre"] = (str(g).strip() or None) if g is not None else None
+        if "bpm_range" in incoming_defaults:
+            br = incoming_defaults["bpm_range"]
+            if br is not None and not isinstance(br, dict):
+                raise ValueError("bpm_range must be a dict or None")
+            d["bpm_range"] = _json_safe(br)
+        if "time_signature" in incoming_defaults:
+            ts = incoming_defaults["time_signature"]
+            if ts is not None and not re.fullmatch(r"\d{1,2}/\d{1,2}", str(ts).strip()):
+                raise ValueError("time_signature must look like '4/4'")
+            d["time_signature"] = None if ts is None else str(ts).strip()
+        if "style_notes" in incoming_defaults:
+            d["style_notes"] = str(incoming_defaults["style_notes"] or "")
+
+    if "preferred_plugins" in updates:
+        pp = updates["preferred_plugins"]
+        if not isinstance(pp, dict):
+            raise ValueError("preferred_plugins must be a dict")
+        dest = merged.setdefault("preferred_plugins", default_producer_profile()["preferred_plugins"])
+        for k in ("generators", "effects"):
+            if k in pp:
+                dest[k] = _str_list(pp[k], k)
+        if "by_role" in pp:
+            if not isinstance(pp["by_role"], dict):
+                raise ValueError("preferred_plugins.by_role must be a dict")
+            role_dest = dest.setdefault("by_role", {})
+            for role, items in pp["by_role"].items():
+                r_key = str(role).strip().lower()
+                if r_key:
+                    role_dest[r_key] = _str_list(items, f"by_role.{r_key}")
+
+    if "favorite_plugins" in updates:
+        dest = merged.setdefault("preferred_plugins", default_producer_profile()["preferred_plugins"])
+        dest["effects"] = _str_list([*dest.get("effects", []), *_str_list(updates["favorite_plugins"], "favorite_plugins")], "effects")
+
+    for list_key in ("preferred_fx_chains", "avoided_fx_chains", "preferred_intents", "avoided_intents"):
+        if list_key in updates:
+            merged[list_key] = _str_list(updates[list_key], list_key)
+
+    if "loudness_targets" in updates:
+        raw_t = updates["loudness_targets"]
+        if not isinstance(raw_t, list):
+            raise ValueError("loudness_targets must be a list of numbers")
+        vals = []
+        for v in raw_t:
+            f = _opt_float(v, "loudness_targets", -30.0, -3.0)
+            if f is not None:
+                vals.append(round(f, 2))
+        merged["loudness_targets"] = vals[-50:]
+
+    if "style_dna" in updates:
+        dna = updates["style_dna"]
+        if dna is not None and not isinstance(dna, dict):
+            raise ValueError("style_dna must be a dict or None")
+        merged["style_dna"] = _json_safe(dna)
+
+    if "journal_stats" in updates:
+        js = updates["journal_stats"]
+        if not isinstance(js, dict):
+            raise ValueError("journal_stats must be a dict")
+        merged.setdefault("journal_stats", default_producer_profile()["journal_stats"]).update(_json_safe(js))
+
+    return _normalize_profile(merged)
+
+
+def update_producer_profile(updates: dict[str, Any], path: Path | None = None) -> dict[str, Any]:
+    """Merge ``updates`` into the global producer profile and write it atomically."""
+    if not isinstance(updates, dict):
+        raise ValueError("updates must be a dict")
+    target = _resolve_profile_path(path)
+    current = load_producer_profile(target)
+    read_error = current.get(READ_ERROR_KEY)
+    if read_error:
+        raise OSError(f"Refusing to overwrite {target}: initial load failed ({read_error}); retry when readable")
+    clean = _merge_profile_updates(current, updates)
+    clean["updated_at"] = _now()
+    _atomic_write_text(target, json.dumps(clean, indent=2, ensure_ascii=False, sort_keys=False) + "\n")
+    return clean
+
+
+def _ranked_preferences(kept: Counter[str], rejected: Counter[str]) -> tuple[list[str], list[str]]:
+    keys = set(kept) | set(rejected)
+    preferred = [k for k in keys if kept[k] > rejected[k]]
+    avoided = [k for k in keys if rejected[k] > kept[k]]
+    preferred.sort(key=lambda k: (-(kept[k] - rejected[k]), -kept[k], k.casefold()))
+    avoided.sort(key=lambda k: (-(rejected[k] - kept[k]), -rejected[k], k.casefold()))
+    return preferred, avoided
+
+
+def learn_from_journal(entries: list[dict[str, Any]], path: Path | None = None) -> dict[str, Any]:
+    """Extract preferred FX chains, intents, effect plugins and loudness targets by comparing
+    kept vs rolled-back Action Journal entries, and persist them into the global producer profile."""
+    if not isinstance(entries, (list, tuple)):
+        raise ValueError("entries must be a list of journal entry dicts")
+
+    kept_chains: Counter[str] = Counter()
+    rejected_chains: Counter[str] = Counter()
+    kept_intents: Counter[str] = Counter()
+    rejected_intents: Counter[str] = Counter()
+    kept_effects: Counter[str] = Counter()
+    rejected_effects: Counter[str] = Counter()
+    kept_lufs: list[float] = []
+    rejected_lufs: list[float] = []
+    kept_ceilings: list[float] = []
+    rejected_ceilings: list[float] = []
+    kept_total = 0
+    rolled_back_total = 0
+
+    for raw in entries:
+        entry = raw.as_dict() if hasattr(raw, "as_dict") and callable(raw.as_dict) else raw
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("ok") is False:
+            continue
+        tool = str(entry.get("tool") or "").strip()
+        args = entry.get("args") if isinstance(entry.get("args"), dict) else {}
+        rolled = bool(entry.get("rolled_back", False))
+        if rolled:
+            rolled_back_total += 1
+        else:
+            kept_total += 1
+
+        # FX chains (mixer_apply_chain / vocal chains)
+        chain_name = None
+        if tool == "mixer_apply_chain" and isinstance(args.get("chain"), str) and args["chain"].strip():
+            chain_name = args["chain"].strip()
+        elif tool in ("vocal_apply_chain", "vocal_plan_chain") and isinstance(args.get("style"), str) and args["style"].strip():
+            chain_name = f"vocal:{args['style'].strip()}"
+        if chain_name:
+            (rejected_chains if rolled else kept_chains)[chain_name] += 1
+
+        # Individual FX plugin loads
+        if tool == "mixer_load_effect" and isinstance(args.get("plugin"), str) and args["plugin"].strip():
+            plugin_name = args["plugin"].strip()
+            (rejected_effects if rolled else kept_effects)[plugin_name] += 1
+
+        # Intents
+        intent_val = args.get("intent")
+        if isinstance(intent_val, str) and intent_val.strip():
+            (rejected_intents if rolled else kept_intents)[intent_val.strip()] += 1
+
+        # Loudness & ceiling targets (direct args or preferences dict)
+        prefs_arg = args.get("preferences") if isinstance(args.get("preferences"), dict) else {}
+        raw_lufs = args.get("target_lufs", prefs_arg.get("target_lufs"))
+        if raw_lufs is not None and not isinstance(raw_lufs, bool):
+            try:
+                f_lufs = _opt_float(raw_lufs, "target_lufs", -30.0, -3.0)
+            except ValueError:
+                f_lufs = None
+            if f_lufs is not None:
+                (rejected_lufs if rolled else kept_lufs).append(round(f_lufs, 2))
+
+        raw_ceil = args.get("ceiling_dbtp", args.get("ceiling_db", prefs_arg.get("ceiling_dbtp")))
+        if raw_ceil is not None and not isinstance(raw_ceil, bool):
+            try:
+                f_ceil = _opt_float(raw_ceil, "ceiling_dbtp", -6.0, 0.0)
+            except ValueError:
+                f_ceil = None
+            if f_ceil is not None:
+                (rejected_ceilings if rolled else kept_ceilings).append(round(f_ceil, 2))
+
+    pref_chains, avoid_chains = _ranked_preferences(kept_chains, rejected_chains)
+    pref_intents, avoid_intents = _ranked_preferences(kept_intents, rejected_intents)
+    pref_effects, _ = _ranked_preferences(kept_effects, rejected_effects)
+
+    # Filter out loudness targets that were rolled back more often than kept
+    kept_lufs_counts = Counter(kept_lufs)
+    rej_lufs_counts = Counter(rejected_lufs)
+    net_kept_lufs = [v for v in kept_lufs if kept_lufs_counts[v] > rej_lufs_counts[v]]
+    learned_lufs = round(float(statistics.median(net_kept_lufs)), 2) if net_kept_lufs else None
+
+    kept_ceil_counts = Counter(kept_ceilings)
+    rej_ceil_counts = Counter(rejected_ceilings)
+    net_kept_ceil = [v for v in kept_ceilings if kept_ceil_counts[v] > rej_ceil_counts[v]]
+    learned_ceiling = round(float(statistics.median(net_kept_ceil)), 2) if net_kept_ceil else None
+
+    existing = load_producer_profile(path)
+    updates: dict[str, Any] = {
+        "journal_stats": {
+            "kept_count": existing["journal_stats"]["kept_count"] + kept_total,
+            "rolled_back_count": existing["journal_stats"]["rolled_back_count"] + rolled_back_total,
+            "last_learned_at": _now(),
+        },
+    }
+    if pref_chains:
+        updates["preferred_fx_chains"] = _str_list([*pref_chains, *existing["preferred_fx_chains"]], "preferred_fx_chains")
+    if avoid_chains:
+        updates["avoided_fx_chains"] = _str_list([*avoid_chains, *existing["avoided_fx_chains"]], "avoided_fx_chains")
+        # Remove avoided chains from preferred list if newly rejected
+        avoid_cf = {a.casefold() for a in avoid_chains}
+        base_pref = updates.get("preferred_fx_chains", existing["preferred_fx_chains"])
+        updates["preferred_fx_chains"] = [c for c in base_pref if c.casefold() not in avoid_cf]
+    if pref_intents:
+        updates["preferred_intents"] = _str_list([*pref_intents, *existing["preferred_intents"]], "preferred_intents")
+    if avoid_intents:
+        updates["avoided_intents"] = _str_list([*avoid_intents, *existing["avoided_intents"]], "avoided_intents")
+        avoid_i_cf = {a.casefold() for a in avoid_intents}
+        base_i = updates.get("preferred_intents", existing["preferred_intents"])
+        updates["preferred_intents"] = [i for i in base_i if i.casefold() not in avoid_i_cf]
+    if pref_effects:
+        updates["preferred_plugins"] = {
+            "effects": _str_list([*pref_effects, *existing["preferred_plugins"]["effects"]], "effects"),
+        }
+    defaults_patch: dict[str, Any] = {}
+    if learned_lufs is not None:
+        defaults_patch["target_lufs"] = learned_lufs
+        updates["loudness_targets"] = [*existing["loudness_targets"], *net_kept_lufs][-50:]
+    if learned_ceiling is not None:
+        defaults_patch["ceiling_dbtp"] = learned_ceiling
+    if defaults_patch:
+        updates["defaults"] = defaults_patch
+
+    saved = update_producer_profile(updates, path=path)
+    return {
+        **saved,
+        "learned": {
+            "kept_entries": kept_total,
+            "rolled_back_entries": rolled_back_total,
+            "preferred_fx_chains": pref_chains,
+            "avoided_fx_chains": avoid_chains,
+            "preferred_intents": pref_intents,
+            "avoided_intents": avoid_intents,
+            "preferred_effects": pref_effects,
+            "target_lufs": learned_lufs,
+            "ceiling_dbtp": learned_ceiling,
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# Offline Style DNA Mining across `.flp` projects
+# ---------------------------------------------------------------------------
+
+def _plugin_display_name(raw_plugin: str | None, plugin_path: str | None = None) -> str | None:
+    name = (raw_plugin or "").strip()
+    if name.lower() == "fruity wrapper" and plugin_path:
+        # Handle both Windows and POSIX separators inside saved FLP metadata
+        tail = re.split(r"[\\/]", str(plugin_path).strip())[-1]
+        stem = Path(tail).stem.strip()
+        if stem:
+            return stem
+    return name or None
+
+
+def _cluster_bpms(bpms: list[float], max_width: float = 6.0) -> list[dict[str, Any]]:
+    if not bpms:
+        return []
+    ordered = sorted(bpms)
+    groups: list[list[float]] = []
+    cur = [ordered[0]]
+    for b in ordered[1:]:
+        if b - cur[0] <= max_width:
+            cur.append(b)
+        else:
+            groups.append(cur)
+            cur = [b]
+    groups.append(cur)
+
+    total = len(ordered)
+    clusters = [
+        {
+            "center_bpm": round(float(statistics.median(g)), 1),
+            "range_bpm": [round(float(g[0]), 1), round(float(g[-1]), 1)],
+            "count": len(g),
+            "share": round(len(g) / total, 3),
+        }
+        for g in groups
+    ]
+    clusters.sort(key=lambda c: (-c["count"], c["center_bpm"]))
+    return clusters[:5]
+
+
+def _format_plugin_counts(
+    counts: Counter[str],
+    project_counts: Counter[str],
+    limit: int = 15,
+) -> list[dict[str, Any]]:
+    ranked = sorted(counts.items(), key=lambda kv: (-kv[1], -project_counts[kv[0]], kv[0].casefold()))
+    return [
+        {"plugin": name, "count": count, "projects": project_counts[name]}
+        for name, count in ranked[:limit]
+    ]
+
+
+def _discover_flp_files(
+    flp_paths: list[str | Path] | None,
+    roots: list[str | Path] | None,
+    max_files: int,
+) -> list[Path]:
+    found: list[Path] = []
+    seen: set[str] = set()
+
+    def _add(p: Path) -> None:
+        try:
+            key = str(p.resolve()).casefold()
+        except OSError:
+            key = str(p).casefold()
+        if key not in seen:
+            seen.add(key)
+            found.append(p)
+
+    if flp_paths is not None:
+        for raw in flp_paths:
+            _add(Path(raw).expanduser())
+            if len(found) >= max_files:
+                break
+        return found[:max_files]
+
+    auto_default = roots is None
+    if auto_default:
+        from .paths import user_data_dir
+
+        scan_roots = [user_data_dir() / "FL Studio" / "Projects"]
+    else:
+        scan_roots = [Path(r).expanduser() for r in roots]
+
+    candidates: list[tuple[float, Path]] = []
+    skip_dirs = {"backup", "trash", "templates"} if auto_default else set()
+    for root in scan_roots:
+        if not root.exists():
+            continue
+        if root.is_file() and root.suffix.lower() == ".flp":
+            try:
+                mtime = root.stat().st_mtime
+            except OSError:
+                mtime = 0.0
+            candidates.append((mtime, root))
+            continue
+        if not root.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(root):
+            if skip_dirs:
+                dirnames[:] = [d for d in dirnames if d.casefold() not in skip_dirs]
+            for fn in filenames:
+                if fn.lower().endswith(".flp"):
+                    p = Path(dirpath) / fn
+                    try:
+                        mtime = p.stat().st_mtime
+                    except OSError:
+                        mtime = 0.0
+                    candidates.append((mtime, p))
+
+    candidates.sort(key=lambda item: (-item[0], str(item[1]).casefold()))
+    for _, p in candidates:
+        _add(p)
+        if len(found) >= max_files:
+            break
+    return found[:max_files]
+
+
+def mine_style_dna(
+    flp_paths: list[str | Path] | None = None,
+    *,
+    roots: list[str | Path] | None = None,
+    max_files: int = 100,
+) -> dict[str, Any]:
+    """Scan saved ``.flp`` projects offline via ``flp_parser`` (pure stdlib) to summarize
+    producer Style DNA: BPM distribution, time signatures, frequently used generators & FX
+    grouped by inferred track role, average project counts and recommended profile defaults."""
+    from . import flp_parser
+
+    if isinstance(max_files, bool) or not isinstance(max_files, int) or max_files < 1:
+        raise ValueError("max_files must be an integer >= 1")
+
+    targets = _discover_flp_files(flp_paths, roots, max_files)
+
+    bpms: list[float] = []
+    ts_counts: Counter[str] = Counter()
+    genre_counts: Counter[str] = Counter()
+
+    gen_counts: Counter[str] = Counter()
+    gen_projects: Counter[str] = Counter()
+    gen_by_role: dict[str, Counter[str]] = defaultdict(Counter)
+    gen_by_role_projects: dict[str, Counter[str]] = defaultdict(Counter)
+
+    fx_counts: Counter[str] = Counter()
+    fx_projects: Counter[str] = Counter()
+    fx_by_role: dict[str, Counter[str]] = defaultdict(Counter)
+    fx_by_role_projects: dict[str, Counter[str]] = defaultdict(Counter)
+
+    channel_counts: list[int] = []
+    pattern_counts: list[int] = []
+    active_mixer_counts: list[int] = []
+    fx_slot_counts: list[int] = []
+    clip_counts: list[int] = []
+
+    parsed = 0
+    failed = 0
+    errors: list[dict[str, str]] = []
+
+    for flp in targets:
+        info = flp_parser.inspect_flp(flp)
+        if not info.get("ok"):
+            failed += 1
+            if len(errors) < 20:
+                errors.append({"path": str(flp), "error": str(info.get("error") or "parse failed")})
+            continue
+        parsed += 1
+
+        # Tempo
+        tempo = info.get("tempo")
+        if isinstance(tempo, (int, float)) and not isinstance(tempo, bool) and math.isfinite(tempo):
+            if 10.0 <= float(tempo) <= 522.0:
+                bpms.append(round(float(tempo), 2))
+
+        # Genre
+        genre = (info.get("genre") or "").strip()
+        if genre:
+            genre_counts[genre] += 1
+
+        # Time signatures from arrangement markers (defaulting to 4/4 if none declared)
+        proj_ts: set[str] = set()
+        total_clips = 0
+        for arr in info.get("arrangements") or []:
+            if not isinstance(arr, dict):
+                continue
+            total_clips += len(arr.get("clips") or [])
+            for mk in arr.get("markers") or []:
+                if not isinstance(mk, dict):
+                    continue
+                num, den = mk.get("numerator"), mk.get("denominator")
+                if isinstance(num, int) and isinstance(den, int) and num > 0 and den > 0:
+                    proj_ts.add(f"{num}/{den}")
+        if not proj_ts:
+            proj_ts.add("4/4")
+        for ts in proj_ts:
+            ts_counts[ts] += 1
+
+        # Channels -> generators + mixer-track routing roles
+        channels = info.get("channels") or []
+        channel_counts.append(len(channels))
+        pattern_counts.append(len(info.get("patterns") or []))
+        clip_counts.append(total_clips)
+
+        seen_gen_proj: set[str] = set()
+        seen_gen_role_proj: set[tuple[str, str]] = set()
+        track_to_roles: dict[int, list[str]] = defaultdict(list)
+
+        for ch in channels:
+            if not isinstance(ch, dict):
+                continue
+            ch_name = ch.get("name")
+            plug = _plugin_display_name(ch.get("plugin"), ch.get("plugin_path"))
+            role, _ = infer_role(ch_name, plug)
+            mt = ch.get("mixer_track")
+            if isinstance(mt, int) and mt > 0:
+                track_to_roles[mt].append(role)
+            if plug:
+                gen_counts[plug] += 1
+                if plug not in seen_gen_proj:
+                    gen_projects[plug] += 1
+                    seen_gen_proj.add(plug)
+                gen_by_role[role][plug] += 1
+                if (role, plug) not in seen_gen_role_proj:
+                    gen_by_role_projects[role][plug] += 1
+                    seen_gen_role_proj.add((role, plug))
+
+        # Mixer tracks -> FX plugins grouped by inferred role
+        seen_fx_proj: set[str] = set()
+        seen_fx_role_proj: set[tuple[str, str]] = set()
+        active_mixer = 0
+        total_slots = 0
+        for tr in info.get("mixer_tracks") or []:
+            if not isinstance(tr, dict):
+                continue
+            idx = tr.get("index")
+            raw_name = tr.get("name")
+            name_str = str(raw_name).strip() if isinstance(raw_name, str) else ""
+            useful_name = None if (not name_str or _GENERIC_INSERT_RE.match(name_str)) else name_str
+            slots = tr.get("slots") or []
+            if slots or useful_name or (isinstance(idx, int) and idx in track_to_roles):
+                active_mixer += 1
+            total_slots += len(slots)
+            if not slots:
+                continue
+            if idx == 0:
+                t_role = "master"
+            else:
+                t_role, _ = infer_role(useful_name)
+                if t_role == "other" and isinstance(idx, int) and idx in track_to_roles:
+                    t_role, _, _ = _role_from_routed_channels(track_to_roles[idx])
+            for sl in slots:
+                if not isinstance(sl, dict):
+                    continue
+                fx_name = _plugin_display_name(sl.get("plugin"))
+                if not fx_name:
+                    continue
+                fx_counts[fx_name] += 1
+                if fx_name not in seen_fx_proj:
+                    fx_projects[fx_name] += 1
+                    seen_fx_proj.add(fx_name)
+                fx_by_role[t_role][fx_name] += 1
+                if (t_role, fx_name) not in seen_fx_role_proj:
+                    fx_by_role_projects[t_role][fx_name] += 1
+                    seen_fx_role_proj.add((t_role, fx_name))
+
+        active_mixer_counts.append(active_mixer)
+        fx_slot_counts.append(total_slots)
+
+    # Summarize BPM distribution
+    if bpms:
+        bpm_summary: dict[str, Any] = {
+            "count": len(bpms),
+            "median": round(float(statistics.median(bpms)), 2),
+            "mean": round(float(statistics.mean(bpms)), 2),
+            "min": round(float(min(bpms)), 2),
+            "max": round(float(max(bpms)), 2),
+            "top_clusters": _cluster_bpms(bpms),
+        }
+    else:
+        bpm_summary = {"count": 0, "median": None, "mean": None, "min": None, "max": None, "top_clusters": []}
+
+    # Time signatures
+    ts_total = sum(ts_counts.values()) or 1
+    time_signatures = [
+        {"time_signature": ts, "count": cnt, "share": round(cnt / ts_total, 3)}
+        for ts, cnt in ts_counts.most_common()
+    ]
+    dominant_ts = time_signatures[0]["time_signature"] if time_signatures else None
+
+    generators = _format_plugin_counts(gen_counts, gen_projects, limit=15)
+    fx_plugins = _format_plugin_counts(fx_counts, fx_projects, limit=15)
+    generators_by_role_out = {
+        role: _format_plugin_counts(counts, gen_by_role_projects[role], limit=8)
+        for role, counts in sorted(gen_by_role.items())
+    }
+    fx_by_role_out = {
+        role: _format_plugin_counts(counts, fx_by_role_projects[role], limit=8)
+        for role, counts in sorted(fx_by_role.items())
+    }
+
+    def _avg(values: list[int]) -> float | None:
+        return round(float(statistics.mean(values)), 2) if values else None
+
+    averages = {
+        "channels": _avg(channel_counts),
+        "patterns": _avg(pattern_counts),
+        "active_mixer_tracks": _avg(active_mixer_counts),
+        "fx_slots": _avg(fx_slot_counts),
+        "clips": _avg(clip_counts),
+    }
+
+    top_genre = genre_counts.most_common(1)[0][0] if genre_counts else None
+
+    # Recommended profile defaults ready for `update_producer_profile`
+    by_role_recommended: dict[str, list[str]] = {}
+    for role in sorted(set(generators_by_role_out) | set(fx_by_role_out)):
+        combined = [item["plugin"] for item in generators_by_role_out.get(role, [])[:3]]
+        combined.extend(item["plugin"] for item in fx_by_role_out.get(role, [])[:4])
+        if combined:
+            by_role_recommended[role] = _str_list(combined, f"by_role.{role}")
+
+    notes_parts: list[str] = []
+    if bpm_summary["median"] is not None:
+        notes_parts.append(f"Typical tempo ~{bpm_summary['median']:g} BPM ({bpm_summary['min']:g}-{bpm_summary['max']:g})")
+    if dominant_ts:
+        notes_parts.append(f"meter {dominant_ts}")
+    if generators:
+        notes_parts.append("go-to synths: " + ", ".join(g["plugin"] for g in generators[:3]))
+    if fx_plugins:
+        notes_parts.append("go-to FX: " + ", ".join(f["plugin"] for f in fx_plugins[:3]))
+
+    recommended_profile = {
+        "defaults": {
+            "genre": top_genre,
+            "bpm_range": (
+                {"min": bpm_summary["min"], "median": bpm_summary["median"], "max": bpm_summary["max"]}
+                if bpm_summary["median"] is not None else None
+            ),
+            "time_signature": dominant_ts,
+            "style_notes": "; ".join(notes_parts),
+        },
+        "preferred_plugins": {
+            "generators": [g["plugin"] for g in generators[:10]],
+            "effects": [f["plugin"] for f in fx_plugins[:10]],
+            "by_role": by_role_recommended,
+        },
+    }
+
+    return {
+        "ok": True,
+        "files_scanned": len(targets),
+        "files_parsed": parsed,
+        "files_failed": failed,
+        "errors": errors,
+        "bpm": bpm_summary,
+        "time_signatures": time_signatures,
+        "dominant_time_signature": dominant_ts,
+        "genres": [{"genre": g, "count": c} for g, c in genre_counts.most_common(10)],
+        "generators": generators,
+        "fx_plugins": fx_plugins,
+        "generators_by_role": generators_by_role_out,
+        "fx_by_role": fx_by_role_out,
+        "averages": averages,
+        "recommended_profile": recommended_profile,
+    }

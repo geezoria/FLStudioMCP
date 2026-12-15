@@ -2229,16 +2229,51 @@ def h_playlist_list_markers(_):
                     "arrangement_jump_marker moves the playhead to them."}
 
 
+def _ticks_per_bar(ppq=None):
+    """Return ``(ticks_per_bar, (num, den) | None)`` for the active project meter.
+
+    Reads ``general.getNumerator()`` / ``general.getDenominator()`` when exposed
+    (quarters per bar = ``num * 4 / den``: 3/4 -> 3, 6/8 -> 3, 7/8 -> 3.5),
+    falls back to ``general.getRecPPB()`` on FL builds without those getters,
+    and finally falls back to 4/4 (``ppq * 4``).
+    """
+    if ppq is None:
+        ppq = _safe(general.getRecPPQ) or 0
+    num = _safe(general.getNumerator) if hasattr(general, "getNumerator") else None
+    den = _safe(general.getDenominator) if hasattr(general, "getDenominator") else None
+    if (not isinstance(num, bool) and not isinstance(den, bool)
+            and isinstance(num, (int, float)) and isinstance(den, (int, float))
+            and num > 0 and den > 0):
+        quarters_per_bar = float(num) * (4.0 / float(den))
+        return float(ppq) * quarters_per_bar, (int(num), int(den))
+    ppb = _safe(general.getRecPPB) if hasattr(general, "getRecPPB") else None
+    if not isinstance(ppb, bool) and isinstance(ppb, (int, float)) and ppb > 0:
+        return float(ppb), None
+    return float(ppq) * 4.0, (4, 4)
+
+
 def h_playlist_add_marker(p):
-    """Add an auto-time marker at `position_bars`."""
+    """Add an auto-time marker at ``position_bars`` using the active project time signature."""
     pos_bars = float(p.get("position_bars", 0))
+    if not math.isfinite(pos_bars) or pos_bars < 0:
+        raise ValueError("position_bars must be a finite number >= 0")
     name = p.get("name", "")
     try:
         ppq = general.getRecPPQ()
-        ticks = int(round(pos_bars * ppq * 4))
+        ticks_per_bar, time_sig = _ticks_per_bar(ppq)
+        ticks = int(round(pos_bars * ticks_per_bar))
         if hasattr(arrangement, "addAutoTimeMarker"):
             arrangement.addAutoTimeMarker(ticks, name)
-            return {"ok": True, "position_bars": pos_bars, "name": name}
+            out = {
+                "ok": True,
+                "position_bars": pos_bars,
+                "position_ticks": ticks,
+                "ticks_per_bar": ticks_per_bar,
+                "name": name,
+            }
+            if time_sig is not None:
+                out["time_signature"] = "%d/%d" % time_sig
+            return out
     except Exception as e:
         return {"ok": False, "error": str(e)}
     return {"ok": False, "error": "arrangement.addAutoTimeMarker not available"}
