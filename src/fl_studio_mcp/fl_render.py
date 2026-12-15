@@ -14,10 +14,13 @@ process hands its arguments to the running one and exits 0 without writing audio
 
 from __future__ import annotations
 
+import copy
 import inspect
 import logging
 import math
 import os
+import shutil
+import signal
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -41,6 +44,7 @@ ProgressCallback = Callable[[float, str], None]
 
 _DARWIN_POLL_SEC = 0.25
 _DARWIN_STABLE_SEC = 2.5
+_DARWIN_PARTIAL_GRACE_SEC = 5.0
 _PROC_POLL_SEC = 0.1
 _WAIT_POLL_SEC = 1.0
 # FL writes its settings and releases files for a moment after its window closes.
@@ -166,19 +170,106 @@ def _sleep(seconds: float, cancel_event: threading.Event | None) -> None:
         time.sleep(seconds)
 
 
+def _taskkill_tree(pid: int, *, force: bool = True) -> bool:
+    """Ask Windows `taskkill` to close or kill `pid` and its child tree (e.g. `ilbridge.exe`)."""
+    cmd = ["taskkill", "/T"]
+    if force:
+        cmd.append("/F")
+    cmd += ["/PID", str(pid)]
+    try:
+        res = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5.0,
+            check=False,
+        )
+        return res.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
 def _stop_process(proc: Any, grace_sec: float = 5.0) -> None:
-    """Terminate `proc` (TerminateProcess / SIGTERM), then kill it if it lingers."""
+    """Terminate `proc` (process group on POSIX, tree on Windows), then force-kill if it lingers."""
     if proc.poll() is not None:
         return
-    proc.terminate()
+    pid = getattr(proc, "pid", None)
+    has_pid = isinstance(pid, int) and pid > 0
+    if sys.platform != "win32":
+        signaled = False
+        if has_pid and hasattr(os, "killpg"):
+            try:
+                os.killpg(pid, getattr(signal, "SIGTERM", 15))
+                signaled = True
+            except OSError:
+                signaled = False
+        if not signaled:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=grace_sec)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        killed = False
+        if has_pid and hasattr(os, "killpg"):
+            try:
+                os.killpg(pid, getattr(signal, "SIGKILL", 9))
+                killed = True
+            except OSError:
+                killed = False
+        if not killed:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=3.0)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+        return
+
+    # Windows: prefer tree termination so child processes (e.g. ilbridge.exe) are not orphaned.
+    if has_pid:
+        if not _taskkill_tree(pid, force=False):
+            if not _taskkill_tree(pid, force=True):
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+    else:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
     try:
         proc.wait(timeout=grace_sec)
     except subprocess.TimeoutExpired:
-        proc.kill()
+        if has_pid:
+            _taskkill_tree(pid, force=True)
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
         try:
             proc.wait(timeout=3.0)
-        except subprocess.TimeoutExpired:
+        except (subprocess.TimeoutExpired, OSError):
             pass
+
+
+def _popen_kwargs(cwd: Path) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {
+        "cwd": cwd,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+    }
+    if sys.platform != "win32":
+        kwargs["start_new_session"] = True
+    return kwargs
 
 
 def _run_cancellable(
@@ -189,7 +280,7 @@ def _run_cancellable(
     cancel_event: threading.Event | None,
 ) -> int:
     """Run the FL CLI, polling so a set `cancel_event` stops the process."""
-    proc = subprocess.Popen(args, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+    proc = subprocess.Popen(args, **_popen_kwargs(cwd))
     deadline = time.monotonic() + timeout_sec
     try:
         while True:
@@ -206,26 +297,29 @@ def _run_cancellable(
             _sleep(min(_PROC_POLL_SEC, deadline - now), cancel_event)
     except BaseException:
         if proc.poll() is None:
-            proc.kill()
-            try:
-                proc.wait(timeout=2.0)
-            except subprocess.TimeoutExpired:
-                pass
+            _stop_process(proc, grace_sec=1.0)
         raise
+
+
+def _present_signatures(expected: Sequence[tuple[Path, str]]) -> dict[int, tuple[int, int]]:
+    """Map index -> (size, mtime_ns) for every expected file that exists and is non-empty."""
+    present: dict[int, tuple[int, int]] = {}
+    for idx, (path, _fmt) in enumerate(expected):
+        try:
+            st = path.stat()
+        except OSError:
+            continue
+        if st.st_size > 0:
+            present[idx] = (st.st_size, st.st_mtime_ns)
+    return present
 
 
 def _files_signature(expected: Sequence[tuple[Path, str]]) -> tuple[tuple[int, int], ...] | None:
     """(size, mtime) of every expected file, or None while any is missing or empty."""
-    sig = []
-    for path, _fmt in expected:
-        try:
-            st = path.stat()
-        except OSError:
-            return None
-        if st.st_size <= 0:
-            return None
-        sig.append((st.st_size, st.st_mtime_ns))
-    return tuple(sig)
+    present = _present_signatures(expected)
+    if len(present) != len(expected):
+        return None
+    return tuple(present[i] for i in range(len(expected)))
 
 
 def _run_darwin_render(
@@ -240,20 +334,20 @@ def _run_darwin_render(
 ) -> tuple[int, str | None]:
     """Run macOS `OsxFL` CLI export, terminating cleanly if `OsxFL` stays open after finishing export.
 
-    Every file in `rendered` + `also_expect` must exist, stop changing for
-    `_DARWIN_STABLE_SEC`, not be held open by OsxFL and look complete before
-    a lingering OsxFL is terminated.
+    When every file in `rendered` + `also_expect` exists, stops changing for
+    `_DARWIN_STABLE_SEC`, is not held open by OsxFL and looks complete, a lingering
+    OsxFL is terminated cleanly. For multi-format runs where OsxFL writes a subset
+    of formats and stops without writing the rest, a lingering OsxFL is terminated
+    after `_DARWIN_PARTIAL_GRACE_SEC` of stability so `render()` can fall back to
+    rendering missing formats individually instead of timing out.
     """
     expected = [(rendered, fmt), *also_expect]
-    proc = subprocess.Popen(
-        args,
-        cwd=cwd,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-    )
+    proc = subprocess.Popen(args, **_popen_kwargs(cwd))
     deadline = time.monotonic() + timeout_sec
     last_sig: tuple[tuple[int, int], ...] | None = None
     stable_since: float | None = None
+    partial_sig: tuple[tuple[int, int, int], ...] | None = None
+    partial_since: float | None = None
 
     try:
         while True:
@@ -264,8 +358,11 @@ def _run_darwin_render(
                 _stop_process(proc)
                 raise RenderCancelled()
             now = time.monotonic()
-            sig = _files_signature(expected)
-            if sig is not None:
+            present = _present_signatures(expected)
+            if len(present) == len(expected):
+                partial_sig = None
+                partial_since = None
+                sig = tuple(present[i] for i in range(len(expected)))
                 if sig == last_sig:
                     if stable_since is not None and (now - stable_since) >= _DARWIN_STABLE_SEC:
                         pid = getattr(proc, "pid", None)
@@ -282,17 +379,39 @@ def _run_darwin_render(
                 else:
                     last_sig = sig
                     stable_since = now
+            else:
+                last_sig = None
+                stable_since = None
+                if present and len(expected) > 1:
+                    psig = tuple((i, present[i][0], present[i][1]) for i in sorted(present))
+                    if psig == partial_sig:
+                        grace = max(_DARWIN_STABLE_SEC, _DARWIN_PARTIAL_GRACE_SEC)
+                        if partial_since is not None and (now - partial_since) >= grace:
+                            pid = getattr(proc, "pid", None)
+                            present_files = [expected[i] for i in sorted(present)]
+                            still_open = (
+                                isinstance(pid, int) and pid > 0
+                                and any(_pid_holds_file_open(pid, p) is True for p, _ in present_files)
+                            )
+                            if not still_open and all(_output_looks_complete(p, f) for p, f in present_files):
+                                rc_now = proc.poll()
+                                if rc_now is not None:
+                                    return rc_now, None
+                                _stop_process(proc)
+                                return 0, "OsxFL stayed open after finishing partial formats and was terminated cleanly."
+                    else:
+                        partial_sig = psig
+                        partial_since = now
+                else:
+                    partial_sig = None
+                    partial_since = None
             if now >= deadline:
                 _stop_process(proc, grace_sec=3.0)
                 raise subprocess.TimeoutExpired(args, timeout_sec)
             _sleep(min(_DARWIN_POLL_SEC, max(0.01, deadline - now)), cancel_event)
     except BaseException:
         if proc.poll() is None:
-            proc.kill()
-            try:
-                proc.wait(timeout=2.0)
-            except subprocess.TimeoutExpired:
-                pass
+            _stop_process(proc, grace_sec=1.0)
         raise
 
 
@@ -384,19 +503,80 @@ def _cancelled_result(**extra: Any) -> dict[str, Any]:
             "hint": "Nothing was written; files already at the destination are unchanged.", **extra}
 
 
-def _find_project_zip(project: Path, since_ns: int) -> Path | None:
+def _snapshot_zips(directory: Path) -> dict[str, tuple[int, int]]:
+    """Snapshot pre-existing `*.zip` filenames -> `(mtime_ns, size)` before launching FL `/Z`."""
+    snap: dict[str, tuple[int, int]] = {}
+    for cand in directory.glob("*.zip"):
+        try:
+            st = cand.stat()
+        except OSError:
+            continue
+        snap[cand.name] = (st.st_mtime_ns, st.st_size)
+    return snap
+
+
+def _find_project_zip(
+    project: Path,
+    start_ns: int,
+    pre_zips: dict[str, tuple[int, int]] | None = None,
+) -> Path | None:
     produced = project.with_suffix(".zip")
     if produced.is_file():
         return produced
-    fresh = []
+    existing = pre_zips or {}
+    fresh: list[tuple[int, Path]] = []
     for cand in project.parent.glob("*.zip"):
+        if cand.name.startswith(".") or cand.name in existing:
+            continue
+        if not cand.stem.startswith(project.stem):
+            continue
         try:
-            mtime = cand.stat().st_mtime_ns
+            st = cand.stat()
         except OSError:
             continue
-        if mtime >= since_ns and not cand.name.startswith("."):
-            fresh.append((mtime, cand))
+        if st.st_mtime_ns >= start_ns:
+            fresh.append((st.st_mtime_ns, cand))
     return max(fresh)[1] if fresh else None
+
+
+def _unlink_with_retry(path: Path, attempts: int = 5, delay_sec: float = 0.1) -> bool:
+    for attempt in range(attempts):
+        try:
+            path.unlink()
+            return True
+        except FileNotFoundError:
+            return True
+        except PermissionError:
+            if attempt + 1 < attempts:
+                time.sleep(delay_sec)
+        except OSError:
+            return False
+    return False
+
+
+def _move_to_staging(src: Path, dst: Path) -> None:
+    """Move `src` to `dst`, falling back to atomic copy + unlink across drives/filesystems."""
+    try:
+        os.replace(src, dst)
+        return
+    except OSError:
+        pass
+    fd, tmp_name = tempfile.mkstemp(prefix=".flmcp-zip-", suffix=".tmp", dir=str(dst.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as wfh:
+            with src.open("rb") as rfh:
+                shutil.copyfileobj(rfh, wfh)
+            wfh.flush()
+            os.fsync(wfh.fileno())
+        os.replace(tmp_path, dst)
+    except BaseException:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+    _unlink_with_retry(src)
 
 
 def _export_project_zip(
@@ -407,6 +587,7 @@ def _export_project_zip(
     *,
     timeout_sec: float,
     cancel_event: threading.Event | None,
+    warnings: list[str] | None = None,
 ) -> tuple[Path | None, str | None, int]:
     """Run FL's `/Z<project>` export and move the zip into `staging`.
 
@@ -417,32 +598,49 @@ def _export_project_zip(
     produced = project.with_suffix(".zip")
     backup: Path | None = None
     if produced.exists():
-        backup = produced.with_name(f".{produced.name}.flmcp-{uuid.uuid4().hex[:8]}.bak")
-        os.replace(produced, backup)
-    since_ns = time.time_ns() - 2_000_000_000
-    found: Path | None = None
+        cand_backup = produced.with_name(f".{produced.name}.flmcp-{uuid.uuid4().hex[:8]}.bak")
+        os.replace(produced, cand_backup)
+        backup = cand_backup
+    pre_zips = _snapshot_zips(project.parent)
+    start_ns = time.time_ns()
+    staged_zip: Path | None = None
+    note: str | None = None
+    rc = 0
+    restore_error: str | None = None
     try:
         rc, note = _invoke([str(binary), flag + "Z" + str(project)], cwd=project.parent,
                            timeout_sec=timeout_sec, expected=[(produced, "zip")],
                            cancel_event=cancel_event)
-        found = _find_project_zip(project, since_ns)
+        found = _find_project_zip(project, start_ns, pre_zips)
         if rc == 0 and found is not None and zipfile.is_zipfile(found):
             staged = staging / "project.zip"
-            os.replace(found, staged)
-            found = None
-            return staged, note, rc
-        return None, note, rc
+            _move_to_staging(found, staged)
+            staged_zip = staged
     finally:
-        if found is not None and found == produced:
-            try:
-                produced.unlink()  # a partial or invalid zip we caused
-            except OSError:
-                pass
-        if backup is not None:
-            try:
-                os.replace(backup, produced)
-            except OSError:
-                log.warning("could not restore %s from %s", produced, backup)
+        if produced.exists():
+            _unlink_with_retry(produced)
+        if backup is not None and backup.exists():
+            last_exc: OSError | None = None
+            restored = False
+            for attempt in range(5):
+                try:
+                    os.replace(backup, produced)
+                    restored = True
+                    break
+                except OSError as exc:
+                    last_exc = exc
+                    if attempt + 1 < 5:
+                        time.sleep(0.1)
+            if not restored:
+                restore_error = (
+                    f"Could not restore pre-existing {produced} from backup {backup}: {last_exc}"
+                )
+                log.warning("%s", restore_error)
+                if warnings is not None:
+                    warnings.append(restore_error)
+    if restore_error:
+        note = f"{note} {restore_error}".strip() if note else restore_error
+    return staged_zip, note, rc
 
 
 def _analyze_loudness(outputs: dict[str, Path], valid: dict[str, bool], target_lufs: float) -> dict[str, Any]:
@@ -491,14 +689,17 @@ def render(flp_path, output_path=None, format="wav", mode="song", split_mixer_tr
     if mode != "song" or split_mixer_tracks:
         return {"ok": False, "error": "The FL CLI has no documented pattern or split-track switch.",
                 "hint": "Use FL's export dialog for pattern-only audio or separate mixer stems."}
-    if (formats is None and format not in RENDER_FORMATS) or not math.isfinite(timeout_sec) or timeout_sec <= 0:
+    if isinstance(timeout_sec, bool) or not math.isfinite(timeout_sec) or timeout_sec <= 0:
         raise ValueError("Choose wav, mp3, flac or ogg and a positive finite timeout_sec")
-    if not math.isfinite(wait_for_fl_close_sec) or wait_for_fl_close_sec < 0:
+    fmt = str(format).strip().lower().lstrip(".") if formats is None else ""
+    if formats is None and fmt not in RENDER_FORMATS:
+        raise ValueError("Choose wav, mp3, flac or ogg and a positive finite timeout_sec")
+    if isinstance(wait_for_fl_close_sec, bool) or not math.isfinite(wait_for_fl_close_sec) or wait_for_fl_close_sec < 0:
         raise ValueError("wait_for_fl_close_sec must be a finite number >= 0")
-    if analyze_loudness and not math.isfinite(target_lufs):
+    if analyze_loudness and (isinstance(target_lufs, bool) or not math.isfinite(target_lufs)):
         raise ValueError("target_lufs must be finite")
-    fmts = _normalize_formats(format, formats)
-    multi = len(fmts) > 1 or bool(export_zip)
+    fmts = _normalize_formats(fmt if formats is None else format, formats)
+    multi = formats is not None or bool(export_zip)
     if multi:
         base = _output_base(project, output_path, fmts)
         targets = {f: base.with_name(base.name + "." + f) for f in fmts}
@@ -538,6 +739,19 @@ def render(flp_path, output_path=None, format="wav", mode="song", split_mixer_tr
         zip_target.parent.mkdir(parents=True, exist_ok=True)
     flag = "-" if sys.platform == "darwin" else "/"
     notes: list[str] = []
+    warnings: list[str] = []
+    deadline: float | None = None
+
+    def _remaining_timeout(cmd: Any) -> float:
+        nonlocal deadline
+        if deadline is None:
+            deadline = time.monotonic() + timeout_sec
+            return timeout_sec
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise subprocess.TimeoutExpired(cmd, timeout_sec)
+        return rem
+
     # A unique empty destination prevents confusing stale or partial audio with success.
     with tempfile.TemporaryDirectory(dir=dest_dir, prefix=".flmcp-render-") as tmp:
         staging = Path(tmp)
@@ -545,7 +759,8 @@ def render(flp_path, output_path=None, format="wav", mode="song", split_mixer_tr
 
         def run_formats(group: list[str]) -> int:
             args = [str(binary), flag + "Rmix", flag + "E" + ",".join(group), flag + "O" + tmp, str(project)]
-            rc, note = _invoke(args, cwd=project.parent, timeout_sec=timeout_sec,
+            rem = _remaining_timeout(args)
+            rc, note = _invoke(args, cwd=project.parent, timeout_sec=rem,
                                expected=[(staged[f], f) for f in group], cancel_event=cancel_event)
             if note:
                 notes.append(note)
@@ -572,32 +787,50 @@ def render(flp_path, output_path=None, format="wav", mode="song", split_mixer_tr
                 missing = missing_formats()
             if export_zip and not returncode and not missing:
                 _progress(progress_cb, 0.7, "exporting_zip")
+                zip_rem = _remaining_timeout([str(binary), flag + "Z" + str(project)])
                 staged_zip, zip_note, zip_rc = _export_project_zip(
-                    binary, project, flag, staging, timeout_sec=timeout_sec, cancel_event=cancel_event)
+                    binary, project, flag, staging, timeout_sec=zip_rem,
+                    cancel_event=cancel_event, warnings=warnings)
                 if zip_note:
                     notes.append(zip_note)
         except RenderCancelled:
-            return _cancelled_result()
+            return _cancelled_result(**({"warnings": warnings} if warnings else {}))
         except subprocess.TimeoutExpired:
-            return {"ok": False, "error": "Render timed out", "hint": "Check missing plugins or increase timeout_sec."}
+            out_err: dict[str, Any] = {"ok": False, "error": "Render timed out",
+                                       "hint": "Check missing plugins or increase timeout_sec."}
+            if warnings:
+                out_err["warnings"] = warnings
+            return out_err
         except OSError as exc:
-            return {"ok": False, "error": str(exc), "hint": "Check executable path and permissions."}
+            out_err = {"ok": False, "error": str(exc), "hint": "Check executable path and permissions."}
+            if warnings:
+                out_err["warnings"] = warnings
+            return out_err
         if returncode or missing:
             failed: dict[str, Any] = {"ok": False, "error": "FL did not complete the requested export",
                                       "exit_code": returncode,
                                       "hint": "Check FL licensing, project media, plugins and render settings."}
             if multi:
                 failed["missing_formats"] = missing
+            if warnings:
+                failed["warnings"] = warnings
             return failed
         if export_zip and staged_zip is None:
-            return {"ok": False, "error": "FL did not export the project zip", "exit_code": zip_rc,
-                    "hint": "Audio rendered fine but was not kept. Check the project's media paths, "
-                            "or render without export_zip."}
+            zip_err: dict[str, Any] = {
+                "ok": False, "error": "FL did not export the project zip", "exit_code": zip_rc,
+                "hint": "Audio rendered fine but was not kept. Check the project's media paths, "
+                        "or render without export_zip.",
+            }
+            if warnings:
+                zip_err["warnings"] = warnings
+            return zip_err
 
         _progress(progress_cb, 0.85, "validating")
         valid = {f: _output_looks_complete(staged[f], f) for f in fmts}
-        warnings = [f"The {f} file's header looks incomplete; check it before using it."
-                    for f in fmts if not valid[f]]
+        warnings.extend(f"The {f} file's header looks incomplete; check it before using it."
+                        for f in fmts if not valid[f])
+        if _cancelled(cancel_event):
+            return _cancelled_result(**({"warnings": warnings} if warnings else {}))
         # Move everything into place only now, so a failed or cancelled render keeps older files.
         for f in fmts:
             os.replace(staged[f], targets[f])
@@ -677,15 +910,21 @@ class RenderQueue:
     folder. Jobs are plain dicts so status can go straight into a tool result.
     """
 
-    def __init__(self, *, default_wait_for_fl_close_sec: float = 0.0) -> None:
-        if not math.isfinite(default_wait_for_fl_close_sec) or default_wait_for_fl_close_sec < 0:
+    def __init__(self, *, default_wait_for_fl_close_sec: float = 0.0, max_retained: int = 128) -> None:
+        if (isinstance(default_wait_for_fl_close_sec, bool)
+                or not math.isfinite(default_wait_for_fl_close_sec)
+                or default_wait_for_fl_close_sec < 0):
             raise ValueError("default_wait_for_fl_close_sec must be a finite number >= 0")
+        if isinstance(max_retained, bool) or not isinstance(max_retained, int) or max_retained < 1:
+            raise ValueError("max_retained must be an integer >= 1")
         self._default_wait = default_wait_for_fl_close_sec
+        self._max_retained = max_retained
         self._lock = threading.Lock()
         self._jobs: dict[str, dict[str, Any]] = {}
         self._events: dict[str, tuple[threading.Event, threading.Event]] = {}  # (cancel, done)
         self._callables: dict[str, RenderJob] = {}
         self._pending: deque[str] = deque()
+        self._finished_order: deque[str] = deque()
         self._worker: threading.Thread | None = None
 
     def submit(self, flp_path: str, output_path: str | None = None, **options: Any) -> str:
@@ -709,8 +948,8 @@ class RenderQueue:
         """One job's state (KeyError if unknown), or every job's, oldest first."""
         with self._lock:
             if job_id is not None:
-                return dict(self._jobs[job_id])
-            return [dict(j) for j in self._jobs.values()]
+                return copy.deepcopy(self._jobs[job_id])
+            return [copy.deepcopy(j) for j in self._jobs.values()]
 
     def cancel(self, job_id: str) -> bool:
         """Cancel a queued or running job. False when it already finished or is unknown."""
@@ -728,44 +967,86 @@ class RenderQueue:
 
     def wait(self, job_id: str, timeout: float | None = None) -> dict[str, Any] | None:
         """Block until the job finishes; its result, or None on timeout."""
-        _cancel, done = self._events[job_id]
+        with self._lock:
+            _cancel, done = self._events[job_id]
         if not done.wait(timeout):
             return None
         with self._lock:
-            return self._jobs[job_id]["result"]
+            job = self._jobs.get(job_id)
+            if job is None:
+                return None
+            return copy.deepcopy(job["result"])
 
     def _finish_locked(self, job_id: str, state: str, result: dict[str, Any]) -> None:
-        job = self._jobs[job_id]
-        job.update(state=state, result=result, finished_at=time.time())
-        if state == "done":
-            job.update(progress=1.0, stage="done")
+        job = self._jobs.get(job_id)
+        if job is not None:
+            job.update(state=state, result=copy.deepcopy(result), finished_at=time.time())
+            if state == "done":
+                job.update(progress=1.0, stage="done")
         self._callables.pop(job_id, None)
+        self._finished_order.append(job_id)
+        while len(self._finished_order) > self._max_retained:
+            old_id = self._finished_order.popleft()
+            if old_id == job_id:
+                continue
+            self._jobs.pop(old_id, None)
+            self._events.pop(old_id, None)
+            self._callables.pop(old_id, None)
 
     def _drain(self) -> None:
-        while True:
-            with self._lock:
-                if not self._pending:
-                    self._worker = None
-                    return
-                job_id = self._pending.popleft()
-                self._jobs[job_id]["state"] = "running"
-                self._jobs[job_id]["started_at"] = time.time()
-                job = self._callables[job_id]
-                cancel, done = self._events[job_id]
-
-            def on_progress(fraction: float, stage: str, _id: str = job_id) -> None:
+        current_id: str | None = None
+        current_done: threading.Event | None = None
+        try:
+            while True:
                 with self._lock:
-                    self._jobs[_id].update(progress=round(float(fraction), 3), stage=stage)
+                    if not self._pending:
+                        self._worker = None
+                        return
+                    job_id = self._pending.popleft()
+                    self._jobs[job_id]["state"] = "running"
+                    self._jobs[job_id]["started_at"] = time.time()
+                    job = self._callables[job_id]
+                    cancel, done = self._events[job_id]
+                    current_id = job_id
+                    current_done = done
 
-            try:
-                result = job(cancel_event=cancel, progress_cb=on_progress)
-            except Exception as exc:  # noqa: BLE001 - report, keep the queue alive
-                log.exception("queued render %s failed", job_id)
-                result = {"ok": False, "error": str(exc)}
-            if result.get("cancelled"):
-                state = "cancelled"
-            else:
-                state = "done" if result.get("ok") else "failed"
+                def on_progress(fraction: float, stage: str, _id: str = job_id) -> None:
+                    with self._lock:
+                        row = self._jobs.get(_id)
+                        if row is not None:
+                            row.update(progress=round(float(fraction), 3), stage=stage)
+
+                try:
+                    result = job(cancel_event=cancel, progress_cb=on_progress)
+                except Exception as exc:  # noqa: BLE001 - report, keep the queue alive
+                    log.exception("queued render %s failed", job_id)
+                    result = {"ok": False, "error": str(exc)}
+                except BaseException as exc:
+                    with self._lock:
+                        self._finish_locked(job_id, "failed", {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+                    done.set()
+                    current_id = None
+                    current_done = None
+                    raise
+                if isinstance(result, dict) and result.get("cancelled"):
+                    state = "cancelled"
+                else:
+                    state = "done" if isinstance(result, dict) and result.get("ok") else "failed"
+                with self._lock:
+                    self._finish_locked(job_id, state, result)
+                done.set()
+                current_id = None
+                current_done = None
+        finally:
             with self._lock:
-                self._finish_locked(job_id, state, result)
-            done.set()
+                if (current_id is not None and current_id in self._jobs
+                        and self._jobs[current_id]["state"] == "running"):
+                    self._finish_locked(current_id, "failed", {"ok": False, "error": "Render worker aborted"})
+                if current_done is not None:
+                    current_done.set()
+                if self._worker is threading.current_thread():
+                    if self._pending:
+                        self._worker = threading.Thread(target=self._drain, name="flmcp-render-queue", daemon=True)
+                        self._worker.start()
+                    else:
+                        self._worker = None

@@ -24,6 +24,7 @@ import copy
 import datetime as _dt
 import logging
 import random
+import re
 import threading
 import uuid
 from collections import OrderedDict
@@ -55,7 +56,7 @@ _ROLE_TREATMENTS: dict[str, tuple[str, ...]] = {
 _TAKE_KEYS = (
     "label", "seed", "pattern_index", "channel", "slot", "location", "snapshot_name",
     "notes_preview", "param_summary", "audio_path", "density", "treatment", "notes",
-    "owned_pattern", "note_count",
+    "owned_pattern", "fl_cleared", "note_count",
 )
 _NOTE_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
 
@@ -129,7 +130,18 @@ class TakesStore:
     def __init__(self, max_batches: int = MAX_BATCHES) -> None:
         self._lock = threading.RLock()
         self._batches: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._batch_locks: dict[str, threading.RLock] = {}
         self._max = max(1, int(max_batches))
+
+    def _get_batch_lock(self, take_id: str) -> threading.RLock:
+        with self._lock:
+            batch, _take = self._find(take_id)
+            batch_id = batch["batch_id"]
+            lock = self._batch_locks.get(batch_id)
+            if lock is None:
+                lock = threading.RLock()
+                self._batch_locks[batch_id] = lock
+            return lock
 
     # -- registration and lookup ------------------------------------------------
 
@@ -154,6 +166,8 @@ class TakesStore:
                 if raw.get(key) is not None:
                     take[key] = copy.deepcopy(raw[key])
             take.setdefault("label", f"Take {i}")
+            if take.get("owned_pattern"):
+                take.setdefault("fl_cleared", False)
             stored_takes.append(take)
         batch = {
             "batch_id": batch_id,
@@ -165,8 +179,10 @@ class TakesStore:
         }
         with self._lock:
             self._batches[batch_id] = batch
+            self._batch_locks[batch_id] = threading.RLock()
             while len(self._batches) > self._max:
-                self._batches.popitem(last=False)
+                evicted_id, _ = self._batches.popitem(last=False)
+                self._batch_locks.pop(evicted_id, None)
             return copy.deepcopy(batch)
 
     def get_batch(self, batch_id: str) -> dict[str, Any]:
@@ -206,6 +222,7 @@ class TakesStore:
     def clear(self) -> None:
         with self._lock:
             self._batches.clear()
+            self._batch_locks.clear()
 
     # -- resolution -------------------------------------------------------------
 
@@ -225,45 +242,79 @@ class TakesStore:
         plugin. Bridge problems are reported in `bridge_errors`, not raised.
         """
         client = as_client(call_bridge)
-        with self._lock:
-            batch, take = self._find(take_id)
-            if take["status"] == "discarded":
-                raise ValueError(f"Take {take_id} was discarded; generate a new batch instead")
-            already = take["status"] == "kept"
-            for other in batch["takes"]:
-                if other is not take and other["status"] == "kept":
-                    other["status"] = "pending"
-            take["status"] = "kept"
-            take["resolved_at"] = _now_iso()
-            discarded: list[dict[str, Any]] = []
-            if discard_others:
-                for other in batch["takes"]:
-                    if other is not take and other["status"] == "pending":
-                        other["status"] = "discarded"
-                        other["resolved_at"] = take["resolved_at"]
-                        discarded.append(copy.deepcopy(other))
-            batch_view = copy.deepcopy(batch)
-            take_view = copy.deepcopy(take)
-
+        batch_lock = self._get_batch_lock(take_id)
         errors: list[str] = []
         applied: dict[str, Any] = {}
-        if client is not None:
-            for other in discarded:
-                if other.get("owned_pattern") and other.get("pattern_index"):
-                    _safe_call(client, errors, "patterns.clear", index=int(other["pattern_index"]))
-            if batch_view["kind"] == "compose" and take_view.get("pattern_index"):
-                _safe_call(client, errors, "patterns.select", index=int(take_view["pattern_index"]))
-                applied["selected_pattern"] = int(take_view["pattern_index"])
-            elif batch_view["kind"] == "plugin" and take_view.get("snapshot_name"):
-                meta = batch_view["meta"]
-                try:
-                    applied["restore"] = restore_snapshot(
-                        client, take_view["snapshot_name"], index=int(meta["index"]),
-                        slot=int(meta.get("slot", -1)), location=str(meta.get("location", "channel")),
-                        undo_name=f"fLMCP keep {take_view.get('label') or take_id}",
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    errors.append(f"restore {take_view['snapshot_name']}: {exc}")
+        with batch_lock:
+            with self._lock:
+                batch, take = self._find(take_id)
+                if take["status"] == "discarded":
+                    raise ValueError(f"Take {take_id} was discarded; generate a new batch instead")
+                already = take["status"] == "kept"
+                for other in batch["takes"]:
+                    if other is not take and other["status"] == "kept":
+                        other["status"] = "pending"
+                take["status"] = "kept"
+                take["resolved_at"] = _now_iso()
+                discarded: list[dict[str, Any]] = []
+                to_clear: list[dict[str, Any]] = []
+                if discard_others:
+                    for other in batch["takes"]:
+                        if other is take:
+                            continue
+                        if other["status"] == "pending":
+                            other["status"] = "discarded"
+                            other["resolved_at"] = take["resolved_at"]
+                            discarded.append(copy.deepcopy(other))
+                        if (other["status"] == "discarded" and other.get("owned_pattern")
+                                and other.get("pattern_index") and not other.get("fl_cleared")):
+                            to_clear.append(copy.deepcopy(other))
+                batch_view = copy.deepcopy(batch)
+                take_view = copy.deepcopy(take)
+
+            cleared_ids: set[str] = set()
+            cleared_patterns: list[int] = []
+            if client is not None:
+                for other in to_clear:
+                    err_before = len(errors)
+                    idx = int(other["pattern_index"])
+                    _safe_call(client, errors, "patterns.clear", index=idx)
+                    if len(errors) == err_before:
+                        cleared_ids.add(other["take_id"])
+                        cleared_patterns.append(idx)
+                if cleared_patterns:
+                    applied["cleared_patterns"] = cleared_patterns
+                if batch_view["kind"] == "compose" and take_view.get("pattern_index"):
+                    err_before = len(errors)
+                    idx = int(take_view["pattern_index"])
+                    _safe_call(client, errors, "patterns.select", index=idx)
+                    if len(errors) == err_before:
+                        applied["selected_pattern"] = idx
+                elif batch_view["kind"] == "plugin" and take_view.get("snapshot_name"):
+                    meta = batch_view["meta"]
+                    try:
+                        res = restore_snapshot(
+                            client, take_view["snapshot_name"], index=int(meta["index"]),
+                            slot=int(meta.get("slot", -1)), location=str(meta.get("location", "channel")),
+                            undo_name=f"fLMCP keep {take_view.get('label') or take_id}",
+                        )
+                        applied["restore"] = res
+                        if not isinstance(res, dict) or not res.get("ok") or res.get("failed"):
+                            failed_n = res.get("failed") if isinstance(res, dict) else None
+                            detail = (res.get("error") if isinstance(res, dict) else None) or (
+                                f"{failed_n} parameter write(s) failed" if failed_n else "restore failed"
+                            )
+                            errors.append(f"restore {take_view['snapshot_name']}: {detail}")
+                    except Exception as exc:  # noqa: BLE001
+                        errors.append(f"restore {take_view['snapshot_name']}: {exc}")
+
+            if cleared_ids:
+                with self._lock:
+                    cur_batch = self._batches.get(batch_view["batch_id"])
+                    if cur_batch is not None:
+                        for other in cur_batch["takes"]:
+                            if other["take_id"] in cleared_ids:
+                                other["fl_cleared"] = True
 
         warnings: list[str] = []
         memory_path: str | None = None
@@ -285,21 +336,36 @@ class TakesStore:
     def discard_take(self, take_id: str, *, call_bridge: Any = None) -> dict[str, Any]:
         """Discard one take; with `call_bridge`, clear the pattern this engine made for it."""
         client = as_client(call_bridge)
-        with self._lock:
-            batch, take = self._find(take_id)
-            if take["status"] == "kept":
-                raise ValueError(f"Take {take_id} is the kept take; keep another take first")
-            was = take["status"]
-            take["status"] = "discarded"
-            take.setdefault("resolved_at", _now_iso())
-            take_view = copy.deepcopy(take)
-            kind = batch["kind"]
+        batch_lock = self._get_batch_lock(take_id)
         errors: list[str] = []
-        cleared = None
-        if client is not None and was != "discarded" and take_view.get("owned_pattern") and take_view.get(
-                "pattern_index"):
-            _safe_call(client, errors, "patterns.clear", index=int(take_view["pattern_index"]))
-            cleared = int(take_view["pattern_index"])
+        cleared: int | None = None
+        with batch_lock:
+            with self._lock:
+                batch, take = self._find(take_id)
+                if take["status"] == "kept":
+                    raise ValueError(f"Take {take_id} is the kept take; keep another take first")
+                take["status"] = "discarded"
+                take.setdefault("resolved_at", _now_iso())
+                need_clear = bool(
+                    take.get("owned_pattern") and take.get("pattern_index") and not take.get("fl_cleared")
+                )
+                pattern_idx = int(take["pattern_index"]) if need_clear else None
+                batch_id = batch["batch_id"]
+                take_view = copy.deepcopy(take)
+                kind = batch["kind"]
+            if client is not None and need_clear and pattern_idx is not None:
+                err_before = len(errors)
+                _safe_call(client, errors, "patterns.clear", index=pattern_idx)
+                if len(errors) == err_before:
+                    cleared = pattern_idx
+                    take_view["fl_cleared"] = True
+                    with self._lock:
+                        cur_batch = self._batches.get(batch_id)
+                        if cur_batch is not None:
+                            for t in cur_batch["takes"]:
+                                if t["take_id"] == take_id:
+                                    t["fl_cleared"] = True
+                                    break
         return {"ok": not errors, "take": take_view, "kind": kind, "cleared_pattern": cleared,
                 "bridge_errors": errors}
 
@@ -326,11 +392,6 @@ class TakesStore:
                     for key in ("pattern_index", "snapshot_name", "audio_path"):
                         if take.get(key) is not None:
                             row[key] = take[key]
-                    if take.get("audio_path"):
-                        try:
-                            row["audio_uri"] = Path(take["audio_path"]).resolve().as_uri()
-                        except (OSError, ValueError):
-                            pass
                     rows.append(row)
                     if len(rows) >= limit:
                         return rows
@@ -394,13 +455,22 @@ def get_takes_store() -> TakesStore:
 
 def default_context(*, key: str = "A", scale: str = "minor", bars: int = 4) -> dict[str, Any]:
     """A plain i–VI–III–VII (minor) or I–V–vi–IV (major) context for composing without source notes."""
-    root_name = str(key or "A").strip()
-    letter = root_name[:2] if len(root_name) > 1 and root_name[1] in "#b" else root_name[:1]
-    base = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}.get(letter[:1].upper())
-    if base is None:
+    raw_key = str(key or "A").strip().replace("♯", "#").replace("♭", "b")
+    m = re.fullmatch(r"([A-Ga-g])\s*([#b]?)\s*(.*)", raw_key)
+    if not m:
         raise ValueError(f"Unknown key {key!r}")
-    root_pc = (base + (1 if letter[1:] == "#" else -1 if letter[1:] == "b" else 0)) % 12
-    scale = "major" if str(scale).lower().startswith("maj") else "minor"
+    note_letter, acc, suffix = m.group(1).upper(), m.group(2), m.group(3).strip().lower()
+    base = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}[note_letter]
+    root_pc = (base + (1 if acc == "#" else -1 if acc == "b" else 0)) % 12
+    if suffix:
+        if suffix in ("maj", "major", "ma", "ionian") or suffix.startswith("maj"):
+            scale = "major"
+        elif suffix in ("m", "min", "minor", "mi", "-", "aeolian") or suffix.startswith("min"):
+            scale = "minor"
+        else:
+            raise ValueError(f"Unknown scale suffix in key {key!r}")
+    else:
+        scale = "major" if str(scale).lower().startswith("maj") else "minor"
     if scale == "minor":
         degrees = ((0, "min"), (8, "maj"), (3, "maj"), (10, "maj"))
     else:
@@ -457,11 +527,12 @@ def _treat(notes: list[dict[str, Any]], treatment: str, rng: random.Random, bars
             out.append({**n, "duration_bars": max(n["duration_bars"], nxt - n["time_bars"])})
         return out
     if treatment == "sparse":
-        kept = [n for i, n in enumerate(notes) if abs(n["time_bars"] % 1.0) < 1e-6 or i % 2 == 0]
+        kept = [n for i, n in enumerate(notes) if abs(n["time_bars"] - round(n["time_bars"])) < 1e-6 or i % 2 == 0]
         return kept or notes[:1]
     if treatment == "push":
         return [{**n, "time_bars": max(0.0, n["time_bars"] - 1 / 16)}
-                if abs((n["time_bars"] * 4) % 1.0) < 1e-6 and n["time_bars"] % 1.0 > 1e-6 else n for n in notes]
+                if abs(n["time_bars"] * 4 - round(n["time_bars"] * 4)) < 1e-6
+                and abs(n["time_bars"] - round(n["time_bars"])) >= 1e-6 else n for n in notes]
     if treatment in ("stabs", "restrike"):
         grid = (0.0, 0.1875, 0.375, 0.625, 0.8125) if treatment == "stabs" else (0.0, 0.25, 0.5, 0.75)
         out = []
@@ -652,22 +723,42 @@ def generate_compose_variations(
     out_dir = Path(output_dir).expanduser() if output_dir is not None else None
     if not dry_run and client is not None and stage_notes_fn is not None:
         staged = True
-        for take in takes:
-            name = take["label"]
-            if base_pattern is not None:
-                res = client.call("patterns.clone", index=base_pattern, new_name=name)
-                pattern_index = (res or {}).get("new_index")
-            else:
-                res = client.call("patterns.create", name=name)
-                pattern_index = (res or {}).get("index")
-            if not isinstance(pattern_index, int):
-                raise ValueError(f"FL didn't return a pattern for {name}: {res}")
-            take["pattern_index"] = pattern_index
-            take["owned_pattern"] = True
-            staged_res = stage_notes_fn(take["notes"], channel=target_channel, pattern=pattern_index)
-            if isinstance(staged_res, dict) and staged_res.get("ok") is False:
-                warnings.append(f"Staging {name} failed: {staged_res.get('error')}")
-            take["audio_path"] = _capture(capture_fn, take, out_dir, warnings)
+        created_patterns: list[int] = []
+        seen_patterns: set[int] = set()
+        try:
+            for take in takes:
+                name = take["label"]
+                if base_pattern is not None:
+                    res = client.call("patterns.clone", index=base_pattern, new_name=name)
+                    pattern_index = res.get("new_index") if isinstance(res, dict) else None
+                else:
+                    res = client.call("patterns.create", name=name)
+                    pattern_index = res.get("index") if isinstance(res, dict) else None
+                if isinstance(res, dict) and res.get("ok") is False:
+                    raise ValueError(f"FL failed to create pattern for {name}: {res.get('error') or res}")
+                if isinstance(pattern_index, bool) or not isinstance(pattern_index, int) or pattern_index <= 0:
+                    raise ValueError(f"FL didn't return a valid pattern index for {name}: {res}")
+                if base_pattern is not None and pattern_index == base_pattern:
+                    raise ValueError(f"FL returned base_pattern {base_pattern} for cloned take {name}: {res}")
+                if pattern_index in seen_patterns:
+                    raise ValueError(f"FL returned duplicate pattern index {pattern_index} for {name}: {res}")
+                seen_patterns.add(pattern_index)
+                created_patterns.append(pattern_index)
+                take["pattern_index"] = pattern_index
+                take["owned_pattern"] = True
+                take["fl_cleared"] = False
+                staged_res = stage_notes_fn(take["notes"], channel=target_channel, pattern=pattern_index)
+                if isinstance(staged_res, dict) and staged_res.get("ok") is False:
+                    warnings.append(f"Staging {name} failed: {staged_res.get('error')}")
+                    continue
+                take["audio_path"] = _capture(capture_fn, take, out_dir, warnings)
+        except Exception:
+            cleanup_errors: list[str] = []
+            for p_idx in created_patterns:
+                _safe_call(client, cleanup_errors, "patterns.clear", index=p_idx)
+            if cleanup_errors:
+                log.warning("Cleaning up owned compose variation patterns failed: %s", cleanup_errors)
+            raise
         first = takes[0].get("pattern_index")
         if first:
             _safe_call(client, warnings, "patterns.select", index=int(first))
@@ -749,8 +840,9 @@ def generate_plugin_variations(
     Every take mutates the same baseline (params a previous take touched are reset first),
     so takes are independent. `amount` is 0.01–0.6 of each control's range;
     `lock_groups` defaults to sound_design's (`pitch`, `level`). `capture_fn(take,
-    output_dir=...)` is called while each take is applied. `dry_run=True` restores the
-    baseline at the end; otherwise the last take stays applied (`active_take_id`).
+    output_dir=...)` is called while each take is applied. `dry_run=True` computes
+    mutation plans purely in memory with zero FL or snapshot writes; otherwise the last
+    take stays applied (`active_take_id`).
     """
     from . import sound_design
 
@@ -769,21 +861,81 @@ def generate_plugin_variations(
         raise ValueError(f"No mappable sound-design controls found on {plugin!r}")
     base_values = {int(info["idx"]): float(info["value"]) for info in mapped["controls"].values()}
     tag = uuid.uuid4().hex[:6]
-    base_name = sound_design._sanitize_patch_name(f"{plugin}_base")
-    sound_design.save_patch_snapshot(client, base_name, index=index, slot=slot, location=location)
-    client.call("project.saveUndo", name=f"fLMCP variations {plugin}")
+
+    def _tagged_snap_name(suffix: str) -> str:
+        clean_plugin = sound_design._sanitize_patch_name(plugin)
+        max_prefix = max(1, 80 - len(suffix))
+        return sound_design._sanitize_patch_name(f"{clean_plugin[:max_prefix]}{suffix}")
 
     out_dir = Path(output_dir).expanduser() if output_dir is not None else None
     warnings: list[str] = []
     touched: set[int] = set()
     takes: list[dict[str, Any]] = []
 
+    if dry_run:
+        if capture_fn is not None:
+            warnings.append("dry_run: takes were not applied, so nothing was captured.")
+        for i in range(1, count + 1):
+            seed = int(seed_base) + i
+            plan = sound_design.plan_mutate_patch(mapped, amount=float(amount), seed=seed, lock_groups=lock_groups)
+            changes = plan["changes"]
+            top = sorted(changes, key=lambda c: abs(c["delta"]), reverse=True)[:6]
+            takes.append({
+                "label": f"{plugin} v{i}",
+                "seed": seed,
+                "channel": index if location == "channel" else None,
+                "slot": slot,
+                "location": location,
+                "param_summary": {
+                    "changed": len(changes), "amount": float(amount),
+                    "groups": sorted({c["group"] for c in changes}),
+                    "top": [{"control": c["control"], "before": c["before"], "after": c["after"],
+                             "delta": c["delta"]} for c in top],
+                },
+            })
+        st = store if store is not None else get_takes_store()
+        batch = st.register_batch(kind="plugin", takes=takes, label=f"{plugin} x{count}",
+                                  meta={"plugin": plugin, "index": index, "slot": slot, "location": location,
+                                        "baseline_snapshot": None, "touched_params": [],
+                                        "amount": float(amount)})
+        return {
+            "ok": True,
+            "batch_id": batch["batch_id"],
+            "kind": "plugin",
+            "plugin": plugin,
+            "count": count,
+            "dry_run": True,
+            "baseline_snapshot": None,
+            "baseline_restored": False,
+            "restored_params": 0,
+            "active_take_id": None,
+            "takes": batch["takes"],
+            "console_takes": st.console_takes_payload(),
+            "console": _console_meta(),
+            "warnings": warnings,
+            "next_steps": [
+                "Dry run computed mutation plans in memory without touching FL or disk; "
+                "re-run with dry_run=False to save snapshots and apply variations."
+            ],
+        }
+
+    base_name = _tagged_snap_name(f"_{tag}_base")
+    sound_design.save_patch_snapshot(client, base_name, index=index, slot=slot, location=location)
+    client.call("project.saveUndo", name=f"fLMCP variations {plugin}")
+
     def _restore_baseline() -> int:
         if not touched:
             return 0
         reset = [{"param": p, "after": base_values[p]} for p in sorted(touched)]
-        sound_design.apply_param_changes(client, index=index, slot=slot, location=location, changes=reset)
-        return len(reset)
+        applied_reset = sound_design.apply_param_changes(
+            client, index=index, slot=slot, location=location, changes=reset,
+        )
+        failed_reset = [r for r in applied_reset if not r.get("ok")]
+        if failed_reset:
+            msg = f"Restoring baseline failed on {len(failed_reset)}/{len(reset)} parameter(s)"
+            warnings.append(msg)
+            log.warning("%s", msg)
+        return len(reset) - len(failed_reset)
 
     try:
         for i in range(1, count + 1):
@@ -792,14 +944,14 @@ def generate_plugin_variations(
             changes = plan["changes"]
             planned = {int(c["param"]) for c in changes}
             resets = [{"param": p, "after": base_values[p]} for p in sorted(touched - planned)]
+            touched |= planned
             applied = sound_design.apply_param_changes(
                 client, index=index, slot=slot, location=location,
                 changes=[{"param": c["param"], "after": c["after"]} for c in changes] + resets)
-            touched |= planned
             failed = [r for r in applied if not r.get("ok")]
             if failed:
                 warnings.append(f"v{i}: {len(failed)} parameter writes failed")
-            snap_name = sound_design._sanitize_patch_name(f"{plugin}_{tag}_v{i}")
+            snap_name = _tagged_snap_name(f"_{tag}_v{i}")
             sound_design.save_patch_snapshot(client, snap_name, index=index, slot=slot, location=location)
             top = sorted(changes, key=lambda c: abs(c["delta"]), reverse=True)[:6]
             take = {
@@ -825,7 +977,6 @@ def generate_plugin_variations(
             log.warning("Restoring the baseline after a failed variation run failed: %s", exc)
         raise
 
-    restored = _restore_baseline() if dry_run else 0
     st = store if store is not None else get_takes_store()
     batch = st.register_batch(kind="plugin", takes=takes, label=f"{plugin} x{count}",
                               meta={"plugin": plugin, "index": index, "slot": slot, "location": location,
@@ -837,11 +988,11 @@ def generate_plugin_variations(
         "kind": "plugin",
         "plugin": plugin,
         "count": count,
-        "dry_run": dry_run,
+        "dry_run": False,
         "baseline_snapshot": base_name,
-        "baseline_restored": bool(dry_run),
-        "restored_params": restored,
-        "active_take_id": None if dry_run else batch["takes"][-1]["take_id"],
+        "baseline_restored": False,
+        "restored_params": 0,
+        "active_take_id": batch["takes"][-1]["take_id"],
         "takes": batch["takes"],
         "console_takes": st.console_takes_payload(),
         "console": _console_meta(),

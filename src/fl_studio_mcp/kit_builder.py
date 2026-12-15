@@ -33,6 +33,7 @@ import os
 import re
 import struct
 import sys
+import tempfile
 import wave
 from collections.abc import Callable
 from pathlib import Path
@@ -315,6 +316,8 @@ _KEY_RE = re.compile(r"^\s*([A-Ga-g])\s*([#♯b♭]?)\s*(.*?)\s*$")
 _PREVIEW_RATE = 44100
 _PREVIEW_PEAK = 10.0 ** (-1.0 / 20.0)
 _MAX_PREVIEW_SOURCE_SEC = 3.0
+_KSDATAFORMAT_SUBTYPE_PCM = b"\x01\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
+_KSDATAFORMAT_SUBTYPE_IEEE_FLOAT = b"\x03\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
 
 
 # ---------------------------------------------------------------------------
@@ -376,11 +379,45 @@ def _norm_scale(scale: str | None) -> str | None:
             "natural_minor": "minor", "harmonic": "harmonic_minor"}.get(s, s)
 
 
+def _normalize_root(note: Any) -> str | None:
+    """Normalize a pitch-class or note label (e.g. 'Bb', 'Eb2', 'F♯', 'db') to `_SHARP_NAMES`, or None."""
+    if note is None:
+        return None
+    text = str(note).strip()
+    if not text:
+        return None
+    m = re.match(r"^([A-Ga-g])\s*([#♯b♭]?)(?:-?\d+)?$", text)
+    if not m:
+        return None
+    pc = _NOTE_PCS[m.group(1).upper()]
+    acc = m.group(2)
+    if acc in ("#", "♯"):
+        pc += 1
+    elif acc in ("b", "♭"):
+        pc -= 1
+    return _SHARP_NAMES[pc % 12]
+
+
 def root_note_for_808(root: str) -> str:
     """Scientific-pitch 808 root in the 40–80 Hz sweet spot: E1..D#2 (C2 = 65.4 Hz)."""
-    pc = _SHARP_NAMES.index(root)
+    norm = _normalize_root(root)
+    if norm is None:
+        raise ValueError(f"Unknown root note {root!r}")
+    pc = _SHARP_NAMES.index(norm)
     octave = 1 if pc >= 4 else 2
-    return f"{root}{octave}"
+    return f"{norm}{octave}"
+
+
+def _note_name_to_midi(note: str) -> int:
+    """Convert scientific-pitch note name (e.g. 'F#1', 'C2', 'Bb1') to MIDI 0..127."""
+    m = re.fullmatch(r"\s*([A-Ga-g][#♯b♭]?)(-?\d+)\s*", str(note))
+    if not m:
+        raise ValueError(f"Invalid note name {note!r}")
+    norm = _normalize_root(m.group(1))
+    if norm is None:
+        raise ValueError(f"Invalid note name {note!r}")
+    octave = int(m.group(2))
+    return max(0, min(127, (octave + 1) * 12 + _SHARP_NAMES.index(norm)))
 
 
 def _degree_semitones(degree: int, scale: str) -> int:
@@ -485,6 +522,7 @@ def _search_patch_808(query_db: str | Path | None, warnings: list[str]) -> dict[
         return None
     attempts = ({"query": "808", "role": "bass"}, {"query": "", "role": "808"}, {"query": "808"},
                 {"query": "", "role": "bass"})
+    missing_on_disk = 0
     for attempt in attempts:
         try:
             res = patch_mine.search_patches(kind="generator", limit=10, db_path=query_db, **attempt)
@@ -494,6 +532,9 @@ def _search_patch_808(query_db: str | Path | None, warnings: list[str]) -> dict[
         for row in res.get("results") or []:
             src = str(row.get("source_path") or "")
             if not src.lower().endswith((".fst", ".flp")):
+                continue
+            if not Path(src).expanduser().is_file():
+                missing_on_disk += 1
                 continue
             return {
                 "id": row.get("id"),
@@ -505,6 +546,10 @@ def _search_patch_808(query_db: str | Path | None, warnings: list[str]) -> dict[
                 "channel_index": row.get("channel_index"),
                 "role_tags": row.get("role_tags") or [],
             }
+    if missing_on_disk:
+        warnings.append(
+            f"Patch Mine returned {missing_on_disk} 808 candidate(s), but none exist on disk; re-index Patch Mine."
+        )
     return None
 
 
@@ -557,47 +602,81 @@ def _synth_params(slot: str, blueprint: dict[str, Any], *, root: str, bpm: float
 def _read_wav_frames(path: Path, max_sec: float = _MAX_PREVIEW_SOURCE_SEC) -> tuple[list[float], list[float], int]:
     """Decode a PCM (8/16/24/32-bit) or float WAV into two float channel lists.
 
-    Raises ValueError for anything else (compressed or OGG-in-WAV data, odd layouts).
+    Streams only the chunk headers and up to `max_sec` seconds of sample data so
+    large stems are never loaded into RAM. Raises ValueError for compressed or
+    malformed WAVs.
     """
-    data = path.read_bytes()
-    if len(data) < 12 or data[:4] != b"RIFF" or data[8:12] != b"WAVE":
-        raise ValueError("not a RIFF/WAVE file")
-    pos = 12
+    if isinstance(max_sec, bool) or not math.isfinite(max_sec) or max_sec <= 0.0:
+        raise ValueError("max_sec must be a positive finite number")
     fmt: tuple[int, int, int, int] | None = None
-    payload: bytes | None = None
-    while pos + 8 <= len(data):
-        cid = data[pos:pos + 4]
-        size = struct.unpack_from("<I", data, pos + 4)[0]
-        body = data[pos + 8:pos + 8 + size]
-        if cid == b"fmt " and len(body) >= 16:
-            tag, channels, rate, _byte_rate, _align, bits = struct.unpack_from("<HHIIHH", body, 0)
-            if tag == 0xFFFE and len(body) >= 26:
-                tag = struct.unpack_from("<H", body, 24)[0]
-            fmt = (tag, channels, rate, bits)
-        elif cid == b"data":
-            payload = body
-            break
-        pos += 8 + size + (size & 1)
-    if fmt is None or payload is None:
-        raise ValueError("WAV has no fmt/data chunk")
-    tag, channels, rate, bits = fmt
-    if channels < 1 or rate < 1000:
-        raise ValueError("unsupported WAV layout")
-    width = bits // 8
-    if (tag, bits) not in ((1, 8), (1, 16), (1, 24), (1, 32), (3, 32), (3, 64)):
-        raise ValueError(f"unsupported WAV encoding (format {tag}, {bits}-bit)")
-    frame_bytes = width * channels
-    frames = min(len(payload) // frame_bytes, int(max_sec * rate))
-    payload = payload[:frames * frame_bytes]
+    data_info: tuple[int, int] | None = None
+    with open(path, "rb") as fh:
+        file_size = fh.seek(0, os.SEEK_END)
+        fh.seek(0)
+        riff_hdr = fh.read(12)
+        if len(riff_hdr) < 12 or riff_hdr[:4] != b"RIFF" or riff_hdr[8:12] != b"WAVE":
+            raise ValueError("not a RIFF/WAVE file")
+        pos = 12
+        while pos + 8 <= file_size:
+            fh.seek(pos)
+            chunk_hdr = fh.read(8)
+            if len(chunk_hdr) < 8:
+                break
+            cid = chunk_hdr[:4]
+            size = struct.unpack_from("<I", chunk_hdr, 4)[0]
+            data_start = pos + 8
+            if cid == b"fmt " and fmt is None:
+                body = fh.read(min(size, 64))
+                if len(body) >= 16:
+                    tag, channels, rate, _byte_rate, _align, bits = struct.unpack_from("<HHIIHH", body, 0)
+                    if tag == 0xFFFE:
+                        if len(body) < 40:
+                            raise ValueError("truncated WAVE_FORMAT_EXTENSIBLE fmt chunk")
+                        subformat = body[24:40]
+                        if subformat == _KSDATAFORMAT_SUBTYPE_PCM:
+                            tag = 1
+                        elif subformat == _KSDATAFORMAT_SUBTYPE_IEEE_FLOAT:
+                            tag = 3
+                        else:
+                            raise ValueError("unsupported WAVE_FORMAT_EXTENSIBLE SubFormat GUID")
+                    fmt = (tag, channels, rate, bits)
+            elif cid == b"data" and data_info is None:
+                data_info = (data_start, min(size, max(0, file_size - data_start)))
+            if fmt is not None and data_info is not None:
+                break
+            next_pos = data_start + size + (size & 1)
+            if next_pos <= pos or next_pos > file_size:
+                break
+            pos = next_pos
+
+        if fmt is None or data_info is None:
+            raise ValueError("WAV has no fmt/data chunk")
+        tag, channels, rate, bits = fmt
+        if channels < 1 or channels > 64 or rate < 1000 or rate > 768000:
+            raise ValueError("unsupported WAV layout")
+        width = bits // 8
+        if (tag, bits) not in ((1, 8), (1, 16), (1, 24), (1, 32), (3, 32), (3, 64)):
+            raise ValueError(f"unsupported WAV encoding (format {tag}, {bits}-bit)")
+        frame_bytes = width * channels
+        data_offset, avail_bytes = data_info
+        frames = min(avail_bytes // frame_bytes, int(max_sec * rate))
+        fh.seek(data_offset)
+        payload = fh.read(frames * frame_bytes)
+        frames = len(payload) // frame_bytes
+        payload = payload[:frames * frame_bytes]
+
     if tag == 3:
         samples = array.array("f" if bits == 32 else "d")
         samples.frombytes(payload)
         if sys.byteorder != "little":
             samples.byteswap()
-        values: Any = samples
-        scale = 1.0
-    elif bits == 8:
-        values = [b - 128 for b in payload]
+        left = [samples[i * channels] if math.isfinite(samples[i * channels]) else 0.0 for i in range(frames)]
+        right = left if channels == 1 else [
+            samples[i * channels + 1] if math.isfinite(samples[i * channels + 1]) else 0.0 for i in range(frames)
+        ]
+        return left, right, rate
+    if bits == 8:
+        values: Any = [b - 128 for b in payload]
         scale = 1.0 / 128.0
     elif bits == 16:
         values = array.array("h")
@@ -653,8 +732,11 @@ def render_kit_preview(
     Pitched (808) hits are resampled to their scale degree and cut by the next 808 hit.
     Writes a 16-bit stereo 44.1 kHz WAV peak-normalized to -1 dBFS.
     """
-    if not math.isfinite(bpm) or not 20.0 <= bpm <= 400.0:
+    if isinstance(bpm, bool) or not math.isfinite(bpm) or not 20.0 <= bpm <= 400.0:
         raise ValueError("bpm must be between 20 and 400")
+    if (isinstance(tail_sec, bool) or not isinstance(tail_sec, (int, float))
+            or not math.isfinite(tail_sec) or tail_sec < 0.0 or tail_sec > 60.0):
+        raise ValueError("tail_sec must be a finite number between 0 and 60")
     bars = max(1, min(4, int(bars)))
     sr = _PREVIEW_RATE
     step_sec = 60.0 / bpm / 4.0
@@ -713,23 +795,40 @@ def render_kit_preview(
         used.append(slot)
     if not used:
         raise ValueError("No readable WAV one-shots to preview" + (f": {skipped}" if skipped else ""))
-    peak = max(max(map(abs, left)), max(map(abs, right)), 1e-9)
+    peak = max(
+        max((abs(v) for v in left if math.isfinite(v)), default=0.0),
+        max((abs(v) for v in right if math.isfinite(v)), default=0.0),
+        1e-9,
+    )
     norm = _PREVIEW_PEAK / peak
     pcm = array.array("h", bytes(4 * total))
     for i in range(total):
-        pcm[2 * i] = int(max(-32767, min(32767, round(left[i] * norm * 32767))))
-        pcm[2 * i + 1] = int(max(-32767, min(32767, round(right[i] * norm * 32767))))
+        lv = left[i] * norm * 32767 if math.isfinite(left[i]) else 0.0
+        rv = right[i] * norm * 32767 if math.isfinite(right[i]) else 0.0
+        pcm[2 * i] = int(max(-32767, min(32767, round(lv if math.isfinite(lv) else 0.0))))
+        pcm[2 * i + 1] = int(max(-32767, min(32767, round(rv if math.isfinite(rv) else 0.0))))
     if sys.byteorder != "little":
         pcm.byteswap()
     out = Path(output_path).expanduser()
     out.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out.with_name(f".{out.name}.tmp")
-    with wave.open(str(tmp), "wb") as wf:
-        wf.setnchannels(2)
-        wf.setsampwidth(2)
-        wf.setframerate(sr)
-        wf.writeframes(pcm.tobytes())
-    os.replace(tmp, out)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{out.name}.", suffix=".tmp", dir=str(out.parent))
+    os.close(fd)
+    tmp = Path(tmp_name)
+    moved = False
+    try:
+        with wave.open(str(tmp), "wb") as wf:
+            wf.setnchannels(2)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(pcm.tobytes())
+        os.replace(tmp, out)
+        moved = True
+    finally:
+        if not moved:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
     return {"ok": True, "path": str(out), "duration_sec": round(total / sr, 3), "bars": bars,
             "bpm": bpm, "slots": used, "skipped": skipped}
 
@@ -791,7 +890,7 @@ def _planned_tracks(count: int, offset: int) -> list[int]:
 
 
 def _pattern_notes(slot: str, channel: int, pattern: dict[str, list[Any]], scale: str,
-                   bars: int = 1) -> list[dict[str, Any]]:
+                   bars: int = 1, base_midi: int = 60) -> list[dict[str, Any]]:
     notes: list[dict[str, Any]] = []
     hits = pattern.get(slot) or []
     for b in range(bars):
@@ -800,7 +899,8 @@ def _pattern_notes(slot: str, channel: int, pattern: dict[str, list[Any]], scale
             for i, (step, length, degree) in enumerate(ordered):
                 nxt = ordered[i + 1][0] if i + 1 < len(ordered) else 16
                 length = min(float(length), float(nxt) - float(step)) or float(length)
-                notes.append({"channel": channel, "midi": 60 + _degree_semitones(int(degree), scale),
+                midi = max(0, min(127, int(base_midi) + _degree_semitones(int(degree), scale)))
+                notes.append({"channel": channel, "midi": midi,
                               "start_bar": b + float(step) / 16.0, "length_bars": length / 16.0,
                               "velocity": 0.85})
         else:
@@ -935,13 +1035,28 @@ def build_kit(
             entry["root_note"] = root_note_for_808(root)
             entry["key"] = f"{root} {scale_name}"
         off_key: dict[str, Any] | None = None
-        if prefer_local_samples:
+        if pitched and graft_808_patch:
+            if not use_patch_mine:
+                warnings.append(
+                    "graft_808_patch=True requested, but use_patch_mine=False; falling back to samples/synthesis."
+                )
+            else:
+                cand = _search_patch_808(patch_db_path, warnings)
+                if cand is not None:
+                    entry["patch_candidate"] = cand
+                    entry["source"] = "patch_mine"
+                else:
+                    warnings.append(
+                        "graft_808_patch=True requested, but no valid 808 patch candidate is available; "
+                        "falling back to samples/synthesis."
+                    )
+        if entry["source"] is None and prefer_local_samples:
             found = _search_slot(search, slot, bp, root=root, need_key=pitched)
             if found is None and pitched:
                 off_key = _search_slot(search, slot, bp, root=None, need_key=False)
             if found is not None:
                 entry.update(source="library", path=found["path"], sample=found)
-        if pitched and use_patch_mine:
+        if pitched and use_patch_mine and not graft_808_patch:
             cand = _search_patch_808(patch_db_path, warnings)
             if cand is not None:
                 entry["patch_candidate"] = cand
@@ -957,14 +1072,12 @@ def build_kit(
                                     "fundamental_hz": rendered.get("fundamental_hz")})
         if entry["source"] is None and off_key is not None:
             entry.update(source="library", path=off_key["path"], sample=off_key)
-            sample_root = off_key.get("root_note")
+            sample_root = _normalize_root(off_key.get("root_note"))
             if sample_root:
                 shift = (_SHARP_NAMES.index(root) - _SHARP_NAMES.index(sample_root)) % 12
                 entry["retune_semitones"] = shift - 12 if shift > 6 else shift
             entry.setdefault("notes", []).append("No in-key 808 sample found; retune it in the Sampler.")
         if entry["source"] is None and entry.get("patch_candidate"):
-            entry["source"] = "patch_mine"
-        if pitched and graft_808_patch and entry.get("patch_candidate"):
             entry["source"] = "patch_mine"
         if entry["source"] is None:
             warnings.append(f"Slot {slot!r} could not be filled.")
@@ -1036,7 +1149,7 @@ def build_kit(
 
     if project is not None and project_info is not None:
         result["transaction"] = _stage_project(
-            project, project_info, filled, bp, style_key, scale_name, commit=commit, reopen=reopen,
+            project, project_info, filled, bp, style_key, scale_name, root=root, commit=commit, reopen=reopen,
             tx_manager=tx_manager, check_changed_fn=check_changed_fn, reopen_fn=reopen_fn,
             warnings=warnings,
         )
@@ -1057,6 +1170,7 @@ def _stage_project(
     style_key: str,
     scale_name: str,
     *,
+    root: str = "C",
     commit: bool,
     reopen: bool,
     tx_manager: Any,
@@ -1065,6 +1179,7 @@ def _stage_project(
     warnings: list[str],
 ) -> dict[str, Any]:
     mgr = tx_manager if tx_manager is not None else _default_tx_manager()
+    used_fallback_tx = tx_manager is None and _FALLBACK_TX is not None and mgr is _FALLBACK_TX
     base_channels = max((int(c["index"]) for c in info.get("channels") or []), default=-1) + 1
     used_patterns = [int(p["index"]) for p in info.get("patterns") or [] if isinstance(p.get("index"), int)]
     pattern_index = max(used_patterns, default=0) + 1
@@ -1099,8 +1214,12 @@ def _stage_project(
             entry["channel_index"] = channel_index
             channels_out.append({"slot": entry["slot"], "channel": channel_index, "kind": kind, "name": name,
                                  "mixer_track": mixer_track})
+            base_midi = 60
+            if entry["slot"] in PITCHED_SLOTS and entry["source"] == "patch_mine":
+                note_name = entry.get("root_note") or root_note_for_808(root)
+                base_midi = _note_name_to_midi(str(note_name))
             notes.extend(_pattern_notes(entry["slot"], channel_index, bp["pattern"], scale_name
-                                        if scale_name in SCALES else "minor"))
+                                        if scale_name in SCALES else "minor", base_midi=base_midi))
         pattern_name = f"{bp['label']} Kit Check"
         if notes:
             mgr.queue(tx_id, "add_patterns", patterns=[{"index": pattern_index, "name": pattern_name,
@@ -1131,16 +1250,46 @@ def _stage_project(
                        "commit=True) after saving your work in FL Studio.")
         return out
 
-    if check_changed_fn is None or (reopen and reopen_fn is None):
+    if check_changed_fn is None:
+        if used_fallback_tx:
+            msg = (
+                "Refusing unsafe commit=True: default transaction manager fell back without a live "
+                "FL changed-flag guard. Pass check_changed_fn explicitly or commit via project_tx_commit."
+            )
+            warnings.append(msg)
+            out["ok"] = False
+            out["error"] = msg
+            out["hint"] = (f"Transaction {tx_id} remains staged. Save/close FL Studio and commit with "
+                           "project_tx_commit or an explicit check_changed_fn.")
+            return out
         try:
             from .tools import project as project_tools
 
-            if check_changed_fn is None:
-                check_changed_fn = project_tools._changed_flag_check()
-            if reopen and reopen_fn is None:
-                reopen_fn = project_tools._reopen_fn(True)
+            check_changed_fn = project_tools._changed_flag_check()
         except Exception as exc:  # noqa: BLE001
-            warnings.append(f"Live FL checks unavailable ({exc}); committing against the file only.")
+            msg = (
+                f"Refusing unsafe commit=True: live FL changed-flag guard unavailable ({exc}). "
+                "Pass check_changed_fn explicitly once FL Studio is saved or closed."
+            )
+            warnings.append(msg)
+            out["ok"] = False
+            out["error"] = msg
+            out["hint"] = f"Transaction {tx_id} remains staged."
+            return out
+        if check_changed_fn is None:
+            msg = "Refusing unsafe commit=True: live FL changed-flag guard returned None."
+            warnings.append(msg)
+            out["ok"] = False
+            out["error"] = msg
+            out["hint"] = f"Transaction {tx_id} remains staged."
+            return out
+    if reopen and reopen_fn is None:
+        try:
+            from .tools import project as project_tools
+
+            reopen_fn = project_tools._reopen_fn(True)
+        except Exception as exc:  # noqa: BLE001
+            warnings.append(f"Live FL reopen unavailable ({exc}); project will not be reopened automatically.")
     committed = mgr.commit(tx_id, check_changed_fn=check_changed_fn, reopen_fn=reopen_fn if reopen else None)
     out["commit"] = committed
     out["committed"] = bool(committed.get("ok"))

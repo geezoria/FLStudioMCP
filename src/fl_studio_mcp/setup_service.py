@@ -11,7 +11,9 @@ imported, so a capability report costs no numpy/librosa import.
 from __future__ import annotations
 
 import logging
+import math
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -99,12 +101,25 @@ def _row_val(row: dict[str, Any], key: str, default: str = "") -> str:
     return next((str(v) for k, v in row.items() if k.casefold() == want), default)
 
 
-def _controller_rows() -> list[dict[str, Any]]:
+def _fl_major(fl_name: Any) -> int | None:
+    m = re.search(r"(\d+)", str(fl_name or ""))
+    if not m:
+        return None
+    val = int(m.group(1))
+    return val - 2000 if 2000 <= val < 2100 else val
+
+
+def _loopmidi_port_succeeded(status: str) -> bool:
+    low = str(status or "").casefold()
+    return "is available" in low or "exists" in low
+
+
+def _controller_rows() -> tuple[list[dict[str, Any]], str | None]:
     try:
         rows = cli.fl_midi_inputs()
     except Exception as exc:  # noqa: BLE001 - registry / reg.xml read is best-effort
         log.debug("reading FL MIDI inputs failed: %s", exc)
-        return []
+        return [], str(exc) or type(exc).__name__
     out = []
     for r in rows:
         if _row_val(r, "ScriptFolder") != BRIDGE_FOLDER:
@@ -113,7 +128,7 @@ def _controller_rows() -> list[dict[str, Any]]:
         out.append({"fl": r.get("fl"), "port": r.get("port"),
                     "script_type": ctype == cli.SCRIPT_CONTROLLER_TYPE,
                     "enabled": _row_val(r, "Enabled") == "1"})
-    return out
+    return out, None
 
 
 def _settings_ready() -> bool:
@@ -181,12 +196,12 @@ def capability_report(*, bridge_info: dict[str, Any] | None = None) -> dict[str,
         "capture_backends": capture_backends(),
     }
     if report["bridge_version_mismatch"]:
-        report["bridge_hint"] = ("Run setup_update_bridge, then restart FL Studio (or reload the "
-                                 "MIDI script) so FL runs the matching bridge.")
+        report["bridge_hint"] = ("Run fl_setup(action='update_bridge') (setup_update_bridge), then restart "
+                                 "FL Studio (or reload the MIDI script) so FL runs the matching bridge.")
 
     version = cli.installed_fl_version()
     report["fl_installed_version"] = _version_str(version)
-    if version and version < FL_SECURITY_MIN:
+    if version and version > (0, 0, 0) and version < FL_SECURITY_MIN:
         report["fl_security_notice"] = FL_SECURITY_NOTICE
     report["fl_running_instances"] = cli.fl_instance_count()
 
@@ -230,17 +245,17 @@ def setup_check() -> dict[str, Any]:
     can_copy = checks["user_data_dir"]["exists"] and bridge["source"] is not None
     if bridge["state"] == "missing":
         issues.append(_issue("bridge_script_missing", "error", f"Bridge script missing: {bridge['path']}",
-                             fixable=can_copy, fix="setup_install_bridge"))
+                             fixable=can_copy, fix="fl_setup(action='install_bridge')"))
     elif bridge["state"] == "outdated":
         issues.append(_issue(
             "bridge_script_outdated", "error",
             f"Bridge script is outdated ({bridge['installed_version']} installed, "
             f"{bridge['bundled_version']} bundled).",
-            fixable=can_copy, fix="setup_update_bridge, then restart FL Studio"))
+            fixable=can_copy, fix="fl_setup(action='update_bridge'), then restart FL Studio"))
     if piano["state"] in ("missing", "outdated"):
         issues.append(_issue(f"piano_roll_script_{piano['state']}", "warning",
                              f"Piano-roll script {piano['state']}: {piano['path']}",
-                             fixable=can_copy, fix="setup_update_bridge"))
+                             fixable=can_copy, fix="fl_setup(action='update_bridge')"))
 
     wake, outs = _wake_port()
     midi: dict[str, Any] = {"outputs": outs, "wake_port": wake}
@@ -254,7 +269,7 @@ def setup_check() -> dict[str, Any]:
                 "midi_wake_port_missing", "error",
                 "No fLMCP/loopMIDI MIDI port: the server cannot wake the bridge, so calls time out.",
                 fixable=loopmidi,
-                fix=("setup_fix creates the 'fLMCP' loopMIDI port" if loopmidi else
+                fix=("fl_setup(action='fix') creates the 'fLMCP' loopMIDI port" if loopmidi else
                      f"Install loopMIDI ({cli.LOOPMIDI_URL}) or run `flmcp install --install-loopmidi`, "
                      "then create a port named 'fLMCP'" if sys.platform == "win32" else
                      "Check MIDI Studio in Audio MIDI Setup, or enable an IAC Driver bus.")))
@@ -269,30 +284,66 @@ def setup_check() -> dict[str, Any]:
             fixable=False, fix="Close all FL Studio windows but one."))
 
     if sys.platform in ("win32", "darwin"):
-        rows = _controller_rows()
+        rows, controller_error = _controller_rows()
         port = _controller_port(wake)
-        good = [r for r in rows if r["script_type"] and r["enabled"]]
-        checks["controller"] = {"assignments": rows, "expected_port": port,
-                                "store": "reg.xml" if sys.platform == "darwin" else "registry"}
-        if not good:
-            if rows and not any(r["script_type"] for r in rows):
-                msg = "A MIDI input names fLMCP Bridge but its controller type is not a script."
-            elif rows:
-                msg = "fLMCP Bridge is assigned but disabled."
-            else:
-                msg = "No MIDI input has controller type 'fLMCP Bridge'."
+        store = "reg.xml" if sys.platform == "darwin" else "registry"
+        checks["controller"] = {"assignments": rows, "expected_port": port, "store": store}
+        if controller_error is not None:
+            checks["controller"]["error"] = controller_error
             issues.append(_issue(
-                "controller_not_assigned", "error", msg, fixable=instances == 0,
-                fix=("setup_fix (FL is closed)" if instances == 0 else
-                     "Close FL Studio and run setup_fix, or pick Controller type 'fLMCP Bridge' "
-                     "for the port in Options > MIDI settings and enable it.")))
+                "controller_settings_unreadable", "error",
+                f"Could not read FL Studio MIDI settings ({store}): {controller_error}",
+                fixable=False,
+                fix=f"Check read access to FL Studio's {store}, or verify 'fLMCP Bridge' in Options > MIDI settings."))
+        else:
+            good_any = [r for r in rows if r["script_type"] and r["enabled"]]
+            good = [r for r in good_any if str(r.get("port") or "").casefold() == port.casefold()]
+            if not good:
+                if good_any:
+                    other_ports = ", ".join(sorted({str(r.get("port") or "?") for r in good_any}))
+                    msg = f"fLMCP Bridge is assigned to {other_ports}, not the expected wake port '{port}'."
+                elif rows and not any(r["script_type"] for r in rows):
+                    msg = "A MIDI input names fLMCP Bridge but its controller type is not a script."
+                elif rows:
+                    msg = "fLMCP Bridge is assigned but disabled."
+                else:
+                    msg = "No MIDI input has controller type 'fLMCP Bridge'."
+                issues.append(_issue(
+                    "controller_not_assigned", "error", msg, fixable=instances == 0,
+                    fix=("fl_setup(action='fix') (FL is closed)" if instances == 0 else
+                         "Close FL Studio and run fl_setup(action='fix'), or pick Controller type 'fLMCP Bridge' "
+                         "for the port in Options > MIDI settings and enable it.")))
+            else:
+                installed_ver = cli.installed_fl_version()
+                candidate_majors = [_fl_major(r.get("fl")) for r in rows]
+                if installed_ver and installed_ver > (0, 0, 0):
+                    candidate_majors.append(installed_ver[0])
+                valid_majors = [m for m in candidate_majors if m is not None]
+                newest_major = max(valid_majors) if valid_majors else None
+                good_majors = {_fl_major(r.get("fl")) for r in good if _fl_major(r.get("fl")) is not None}
+                if (newest_major is not None and good_majors
+                        and newest_major not in good_majors
+                        and any(m < newest_major for m in good_majors)):
+                    older = ", ".join(sorted({str(r.get("fl") or "") for r in good if r.get("fl")}))
+                    issues.append(_issue(
+                        "controller_missing_in_newest_fl", "warning",
+                        f"fLMCP Bridge is assigned in an older FL Studio version ({older}), "
+                        f"but not in FL Studio {newest_major}.",
+                        fixable=instances == 0,
+                        fix=("fl_setup(action='fix') (FL is closed)" if instances == 0 else
+                             "Close FL Studio and run fl_setup(action='fix'), or assign 'fLMCP Bridge' in "
+                             f"FL Studio {newest_major}'s Options > MIDI settings.")))
 
     hb = cli._read_heartbeat(paths.bridge_dir() / "mcp_heartbeat.json")
-    ts = hb.get("ts")
-    ts = float(ts) if isinstance(ts, (int, float)) and not isinstance(ts, bool) else None
+    raw_ts = hb.get("ts")
+    ts: float | None = None
+    if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool):
+        cand = float(raw_ts)
+        if math.isfinite(cand):
+            ts = cand
     checks["heartbeat"] = {"found": bool(hb), "age_sec": round(time.time() - ts, 1) if ts else None,
                            "bridge_version": hb.get("bridge_version"), "fl_version": hb.get("fl_version"),
-                           "stopped_cleanly": bool(hb) and not ts}
+                           "stopped_cleanly": bool(hb) and (raw_ts is None or ts == 0.0)}
     hb_version = hb.get("bridge_version")
     if hb_version and hb_version != __version__ and bridge["state"] == "up_to_date":
         issues.append(_issue(
@@ -322,7 +373,8 @@ def _next_steps(issues: list[dict[str, Any]], instances: int) -> list[str]:
         return ["Everything is set up. Ask the assistant to ping FL Studio."]
     steps = []
     if any(i["fixable"] for i in issues):
-        steps.append("Run setup_fix to repair: " + ", ".join(i["id"] for i in issues if i["fixable"]) + ".")
+        steps.append("Run fl_setup(action='fix') (setup_fix) to repair: "
+                     + ", ".join(i["id"] for i in issues if i["fixable"]) + ".")
     for i in issues:
         if not i["fixable"] and i["severity"] in ("error", "warning"):
             steps.append(i["fix"])
@@ -354,7 +406,16 @@ def _assign_controller(port: str, *, dry_run: bool, fl_running: int, force: bool
                           "will probably undo this. Prefer closing FL first.")
     if dry_run:
         return {**out, "assigned": False, "would_assign": True}
-    keys = cli.enable_fl_controller(port)
+    try:
+        keys = cli.enable_fl_controller(port)
+    except OSError as exc:
+        return {
+            **out,
+            "assigned": False,
+            "error": str(exc),
+            "hint": (f"Could not write FL Studio controller settings ({store}): {exc}. "
+                     "Check permissions or assign 'fLMCP Bridge' in Options > MIDI settings."),
+        }
     out.update(assigned=bool(keys), keys=keys)
     if not keys:
         out["hint"] = ("FL has not saved MIDI settings yet. Start FL once, close it, then run this "
@@ -398,8 +459,15 @@ def setup_install_bridge(*, dry_run: bool = False, force_while_running: bool = F
     changed = any(f["action"] != "keep" for f in files)
     result["restart_required"] = bool(instances) and changed
     steps = []
-    if result["controller"].get("skipped") == "fl_running":
-        steps.append("Save and close FL Studio, then run setup_install_bridge again to assign the controller.")
+    if dry_run:
+        if result["controller"].get("skipped") == "fl_running":
+            steps.append("Dry run: nothing was changed. Save and close FL Studio, then run "
+                         "fl_setup(action='install_bridge', dry_run=False) to copy the scripts and assign the controller.")
+        else:
+            steps.append("Dry run: nothing was changed. Run fl_setup(action='install_bridge', dry_run=False) "
+                         "to apply these changes.")
+    elif result["controller"].get("skipped") == "fl_running":
+        steps.append("Save and close FL Studio, then run fl_setup(action='install_bridge') again to assign the controller.")
     elif instances and changed:
         steps.append("Restart FL Studio so it loads the new bridge script.")
     else:
@@ -432,7 +500,7 @@ def setup_update_bridge(*, dry_run: bool = False) -> dict[str, Any]:
         result["next_steps"] = ["The installed scripts already match this server."]
         return result
     if dry_run:
-        result["next_steps"] = ["Run setup_update_bridge without dry_run to copy the scripts."]
+        result["next_steps"] = ["Run fl_setup(action='update_bridge', dry_run=False) to copy the scripts."]
         return result
     try:
         cli.install_fl_files()
@@ -448,14 +516,15 @@ def setup_update_bridge(*, dry_run: bool = False) -> dict[str, Any]:
     steps = ["Restart FL Studio (or reload the MIDI script) so it runs the new bridge."
              if instances else "Start FL Studio; it loads the new bridge."]
     if bridge["state"] == "missing":
-        steps.append("The bridge was not installed before: run setup_fix or setup_install_bridge "
-                     "to assign the controller.")
+        steps.append("The bridge was not installed before: run fl_setup(action='fix') or "
+                     "fl_setup(action='install_bridge') to assign the controller.")
     result["next_steps"] = steps
     return result
 
 
 _SCRIPT_ISSUES = {"bridge_script_missing", "bridge_script_outdated", "piano_roll_script_missing",
                   "piano_roll_script_outdated"}
+_CONTROLLER_ISSUES = {"controller_not_assigned", "controller_missing_in_newest_fl"}
 
 
 def setup_fix(*, dry_run: bool = False) -> dict[str, Any]:
@@ -484,20 +553,47 @@ def setup_fix(*, dry_run: bool = False) -> dict[str, Any]:
             actions.append({"action": "create_loopmidi_port", "done": False, "would_do": True})
         else:
             port = _controller_port(None)
-            actions.append({"action": "create_loopmidi_port", "done": True, "port": port,
-                            "status": cli.ensure_loopmidi_port(port)})
+            try:
+                status = cli.ensure_loopmidi_port(port)
+            except OSError as exc:
+                actions.append({"action": "create_loopmidi_port", "done": False, "port": port,
+                                "error": str(exc)})
+            else:
+                actions.append({"action": "create_loopmidi_port", "done": _loopmidi_port_succeeded(status),
+                                "port": port, "status": status})
 
-    if "controller_not_assigned" in fixable:
+    if fixable & _CONTROLLER_ISSUES:
         wake, _outs = _wake_port()
         port = _controller_port(wake)
         assignment = _assign_controller(port, dry_run=dry_run, fl_running=cli.fl_instance_count(),
                                         force=False)
         actions.append({"action": "assign_controller", "done": bool(assignment.get("assigned")),
-                        **({"would_do": True} if dry_run else {}), **assignment})
+                        **({"would_do": True} if dry_run and assignment.get("would_assign") else {}),
+                        **assignment})
 
     after = before if dry_run else setup_check()
     remaining = [i for i in after["issues"] if i["severity"] in ("error", "warning")]
+    if dry_run:
+        planned = [a["action"] for a in actions if a.get("would_do")]
+        if planned:
+            next_steps = [
+                "Dry run: nothing was changed. Run fl_setup(action='fix', dry_run=False) to run: "
+                + ", ".join(planned) + "."
+            ]
+            for i in remaining:
+                if not i["fixable"]:
+                    next_steps.append(i["fix"])
+            next_steps = list(dict.fromkeys(next_steps))
+        elif before["ok"]:
+            next_steps = ["Dry run: nothing to fix."]
+        else:
+            next_steps = list(dict.fromkeys([
+                "Dry run: nothing could be planned automatically.",
+                *before["next_steps"],
+            ]))
+    else:
+        next_steps = after["next_steps"]
     return {"ok": after["ok"], "dry_run": dry_run, "actions": actions,
             "fixed": sorted(fixable - {i["id"] for i in after["issues"]}) if not dry_run else [],
-            "remaining_issues": remaining, "next_steps": after["next_steps"],
+            "remaining_issues": remaining, "next_steps": next_steps,
             "before": before, "after": after}

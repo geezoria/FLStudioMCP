@@ -18,13 +18,59 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: The tag matches the package version
+      - name: The tag matches all release metadata versions
         run: |
-          version=$(python3 -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])")
-          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
-            echo "::error::tag $GITHUB_REF_NAME does not match pyproject version $version"
-            exit 1
-          fi
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          if not tag.startswith("v"):
+              print(f"::error::tag {tag} must start with v")
+              sys.exit(1)
+          ver = tag[1:]
+          errors = []
+
+          def check(label: str, actual: object) -> None:
+              if actual != ver:
+                  errors.append(f"{label} is {actual!r}, expected {ver!r}")
+
+          with open("pyproject.toml", "rb") as fh:
+              check("pyproject.toml", tomllib.load(fh)["project"]["version"])
+
+          init_text = Path("src/fl_studio_mcp/__init__.py").read_text(encoding="utf-8")
+          m_init = re.search(r'(?m)^__version__\s*=\s*["\']([^"\']+)["\']', init_text)
+          check("src/fl_studio_mcp/__init__.py", m_init.group(1) if m_init else None)
+
+          bridge_text = Path("fl_bridge/device_FLStudioMCP.py").read_text(encoding="utf-8")
+          m_bridge = re.search(r'(?m)^BRIDGE_VERSION\s*=\s*["\']([^"\']+)["\']', bridge_text)
+          check("fl_bridge/device_FLStudioMCP.py BRIDGE_VERSION", m_bridge.group(1) if m_bridge else None)
+
+          srv = json.loads(Path("server.json").read_text(encoding="utf-8"))
+          check("server.json version", srv.get("version"))
+          for i, pkg in enumerate(srv.get("packages") or []):
+              check(f"server.json packages[{i}].version", pkg.get("version"))
+
+          for folder, pin in (("mcpb", f"flmcp-studio=={ver}"), ("mcpb-audio", f"flmcp-studio[audio]=={ver}")):
+              manifest = json.loads(Path(folder, "manifest.json").read_text(encoding="utf-8"))
+              check(f"{folder}/manifest.json", manifest.get("version"))
+              with open(Path(folder, "pyproject.toml"), "rb") as fh:
+                  b_py = tomllib.load(fh)
+              check(f"{folder}/pyproject.toml", b_py["project"]["version"])
+              deps = b_py["project"].get("dependencies") or []
+              if pin not in deps:
+                  errors.append(f"{folder}/pyproject.toml dependencies {deps!r} missing {pin!r}")
+
+          if errors:
+              for err in errors:
+                  print(f"::error::{err}")
+              sys.exit(1)
+          print(f"All release metadata matches tag {tag}")
+          PY
       - uses: astral-sh/setup-uv@v10.4.0
       - run: uv build
       - uses: actions/setup-node@v7

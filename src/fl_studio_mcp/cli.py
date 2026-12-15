@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -59,9 +60,10 @@ def _sha(path: Path) -> str | None:
 
 def script_version(path: Path) -> str | None:
     try:
-        match = re.search(r'^BRIDGE_VERSION\s*=\s*"([^"]+)"', path.read_text("utf-8"), re.M)
-    except OSError:
+        text = path.read_text(encoding="utf-8-sig", errors="replace")
+    except (OSError, UnicodeError):
         return None
+    match = re.search(r'^BRIDGE_VERSION\s*=\s*["\']([^"\']+)["\']', text, re.M)
     return match.group(1) if match else None
 
 
@@ -805,7 +807,11 @@ def cmd_doctor(a: argparse.Namespace) -> int:
     hb_path = bdir / "mcp_heartbeat.json"
     hb = _read_heartbeat(hb_path) or None
     raw_ts = hb.get("ts") if hb else None
-    ts_val = float(raw_ts) if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) else None
+    ts_val: float | None = None
+    if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool):
+        cand = float(raw_ts)
+        if math.isfinite(cand):
+            ts_val = cand
     age = time.time() - ts_val if ts_val is not None else None
     if hb is None:
         problems += 1
