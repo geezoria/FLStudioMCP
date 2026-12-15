@@ -7,9 +7,11 @@ import os
 import re
 import stat
 import struct
+from bisect import bisect_right
 from collections import defaultdict, deque
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from typing import Any
 
 MAX_FILE_BYTES = 10 * 1024 * 1024
 MAX_EVENTS = 250_000
@@ -195,6 +197,263 @@ def read_midi(path, track=None, channel_filter=None, offset_bars=0.0, max_bars=N
                           "duration_bars": high - low, "velocity": velocity / 127, "color": channel})
     return {"notes": notes, "tracks": tracks, "bpm": 60_000_000 / tempo,
             "time_signature": meter, "ppq": ppq, "format": fmt}
+
+
+def _read_track_multitrack(data, index: int, event_budget: int, note_budget: int):
+    """Parse one SMF MTrk chunk capturing notes, tempos, meters, track name, and program changes."""
+    reader = _Reader(data)
+    name = None
+    active = defaultdict(deque)
+    notes: list[tuple[int, int, int, int, int, int]] = []
+    tempos: list[tuple[int, int, int, int]] = []
+    meters: list[tuple[int, int, int, tuple[int, int]]] = []
+    channel_programs: dict[int, int] = {}
+    first_program: int | None = None
+    tick, running, order = 0, None, 0
+    while reader.pos < len(data):
+        if event_budget == 0:
+            raise ValueError(f"MIDI exceeds the {MAX_EVENTS:,} event limit")
+        event_budget -= 1
+        order += 1
+        tick += reader.vlq()
+        status = reader.byte()
+        if status < 0x80:
+            if running is None:
+                raise ValueError("MIDI data byte without running status")
+            reader.pos -= 1
+            status = running
+        if status < 0xf0:
+            running = status
+            kind = status >> 4
+            channel = status & 0xf
+            args = reader.take(1 if kind in (0xc, 0xd) else 2)
+            if any(value >= 0x80 for value in args):
+                raise ValueError("Invalid MIDI channel event data")
+            if kind == 0xc:
+                prog = int(args[0])
+                if channel not in channel_programs:
+                    channel_programs[channel] = prog
+                if first_program is None:
+                    first_program = prog
+            elif kind in (0x8, 0x9):
+                pitch, velocity = int(args[0]), int(args[1])
+                key = (channel, pitch)
+                if kind == 0x9 and velocity:
+                    active[key].append((tick, velocity, order))
+                elif active.get(key):
+                    if len(notes) == note_budget:
+                        raise ValueError(f"MIDI exceeds the {MAX_NOTES:,} note limit")
+                    start, attack, start_order = active[key].popleft()
+                    notes.append((start, start_order, tick, channel, pitch, attack))
+            continue
+
+        running = None
+        if status in (0xf0, 0xf7):
+            reader.take(reader.vlq())
+            continue
+        if status != 0xff:
+            raise ValueError(f"Unsupported MIDI event status 0x{status:02x}")
+        kind = reader.byte()
+        payload = reader.take(reader.vlq())
+        if kind == 0x2f:
+            if payload or reader.pos != len(data):
+                raise ValueError("Invalid MIDI End of Track event")
+            return (
+                {
+                    "track_index": index,
+                    "name": name or "",
+                    "channel_programs": channel_programs,
+                    "first_program": first_program,
+                },
+                notes,
+                tempos,
+                meters,
+                event_budget,
+            )
+        if kind == 0x03 and name is None:
+            name = bytes(payload).decode("utf-8", "replace")
+        elif kind == 0x51:
+            if len(payload) != 3:
+                raise ValueError("Invalid MIDI Set Tempo event")
+            tempo = int.from_bytes(payload, "big")
+            if not tempo:
+                raise ValueError("Invalid MIDI Set Tempo event")
+            tempos.append((tick, index, order, tempo))
+        elif kind == 0x58:
+            if len(payload) < 4 or not payload[0] or payload[1] > 7:
+                raise ValueError("Invalid MIDI Time Signature event")
+            meters.append((tick, index, order, (int(payload[0]), 1 << int(payload[1]))))
+    raise ValueError("MIDI track is missing its End of Track event")
+
+
+def _build_meter_timeline(
+    ppq: int,
+    raw_meters: list[tuple[int, int, int, tuple[int, int]]],
+):
+    """Build piecewise-linear tick -> bar converter and `time_signature_map`."""
+    collapsed: dict[int, tuple[int, int]] = {}
+    for tick, _track_idx, _order, meter in sorted(raw_meters):
+        collapsed[tick] = meter
+    if 0 not in collapsed:
+        collapsed[0] = (4, 4)
+
+    seg_ticks: list[int] = []
+    seg_bars: list[float] = []
+    seg_tpb: list[float] = []
+    time_signature_map: list[dict[str, Any]] = []
+
+    for tick in sorted(collapsed):
+        num, den = collapsed[tick]
+        if not seg_ticks:
+            bar = 0.0
+        else:
+            bar = seg_bars[-1] + (tick - seg_ticks[-1]) / seg_tpb[-1]
+        tpb = ppq * num * 4.0 / den
+        seg_ticks.append(tick)
+        seg_bars.append(bar)
+        seg_tpb.append(tpb)
+        time_signature_map.append({
+            "tick": int(tick),
+            "bar": float(bar),
+            "numerator": int(num),
+            "denominator": int(den),
+        })
+
+    def tick_to_bar(tick: int) -> float:
+        idx = bisect_right(seg_ticks, tick) - 1
+        if idx < 0:
+            idx = 0
+        return seg_bars[idx] + (tick - seg_ticks[idx]) / seg_tpb[idx]
+
+    return time_signature_map, tick_to_bar
+
+
+def read_midi_multitrack(path: str | Path) -> dict[str, Any]:
+    """Parse an SMF format 0 or 1 file preserving all tracks, tempo map, and time-signature map.
+
+    Properly converts ticks to 0-based musical bars across mid-song time-signature
+    changes (including 3/4, 6/8, 7/8, 5/4, etc.) and tempo changes.
+    """
+    reader = _Reader(_read_file(path))
+    name, header = reader.chunk()
+    if name != b"MThd" or len(header) < 6:
+        raise ValueError("Invalid MIDI header: expected an MThd chunk")
+    fmt, count, ppq = struct.unpack_from(">HHH", header)
+    if fmt not in (0, 1):
+        raise ValueError(f"Unsupported MIDI format {fmt}; expected format 0 or 1")
+    if not count or (fmt == 0 and count != 1):
+        raise ValueError("Invalid MIDI header track count")
+    if ppq & 0x8000:
+        raise ValueError("MIDI SMPTE time division is unsupported; expected PPQ")
+    if not ppq:
+        raise ValueError("MIDI PPQ must be positive")
+
+    raw_tracks: list[tuple[dict[str, Any], list[tuple[int, int, int, int, int, int]]]] = []
+    all_tempos: list[tuple[int, int, int, int]] = []
+    all_meters: list[tuple[int, int, int, tuple[int, int]]] = []
+    event_budget, note_budget = MAX_EVENTS, MAX_NOTES
+
+    while reader.pos < len(reader.data):
+        chunk_name, data = reader.chunk()
+        if chunk_name != b"MTrk":
+            continue
+        index = len(raw_tracks)
+        try:
+            meta, notes, track_tempos, track_meters, event_budget = _read_track_multitrack(
+                data, index, event_budget, note_budget,
+            )
+        except ValueError as exc:
+            raise ValueError(f"MIDI track {index}: {exc}") from exc
+        raw_tracks.append((meta, notes))
+        note_budget -= len(notes)
+        all_tempos.extend(track_tempos)
+        all_meters.extend(track_meters)
+
+    if len(raw_tracks) != count:
+        raise ValueError(f"MIDI header declares {count} tracks, found {len(raw_tracks)}")
+
+    time_signature_map, tick_to_bar = _build_meter_timeline(ppq, all_meters)
+
+    collapsed_tempos: dict[int, int] = {}
+    for tick, _track_idx, _order, tempo_us in sorted(all_tempos):
+        collapsed_tempos[tick] = tempo_us
+    if 0 not in collapsed_tempos:
+        collapsed_tempos[0] = 500_000
+    tempo_map: list[dict[str, Any]] = [
+        {
+            "tick": int(tick),
+            "bar": float(tick_to_bar(tick)),
+            "bpm": float(60_000_000 / tempo_us),
+        }
+        for tick, tempo_us in sorted(collapsed_tempos.items())
+    ]
+    initial_bpm = tempo_map[0]["bpm"]
+
+    tracks_out: list[dict[str, Any]] = []
+    max_end_bar = 0.0
+    for meta, raw_notes in raw_tracks:
+        track_notes: list[dict[str, Any]] = []
+        for start_tick, _order, end_tick, channel, pitch, velocity in sorted(raw_notes):
+            if end_tick <= start_tick:
+                continue
+            start_bar = tick_to_bar(start_tick)
+            end_bar = tick_to_bar(end_tick)
+            length_bars = end_bar - start_bar
+            if length_bars <= 0.0:
+                continue
+            if end_bar > max_end_bar:
+                max_end_bar = end_bar
+            track_notes.append({
+                "midi": pitch,
+                "start_bar": start_bar,
+                "length_bars": length_bars,
+                "velocity": velocity / 127.0,
+                "channel": channel,
+                "start_tick": start_tick,
+                "length_ticks": end_tick - start_tick,
+            })
+
+        channels = sorted({n["channel"] for n in track_notes})
+        ch_programs: dict[int, int] = dict(meta["channel_programs"])
+        is_drum = bool(channels) and channels == [9]
+        primary_program: int | None = None
+        if is_drum:
+            primary_program = ch_programs.get(9)
+        elif channels:
+            for ch in channels:
+                if ch != 9 and ch in ch_programs:
+                    primary_program = ch_programs[ch]
+                    break
+            if primary_program is None:
+                primary_program = meta["first_program"]
+        else:
+            primary_program = meta["first_program"]
+
+        tracks_out.append({
+            "track_index": meta["track_index"],
+            "name": meta["name"],
+            "channels": channels,
+            "program": primary_program,
+            "channel_programs": ch_programs,
+            "is_drum": is_drum,
+            "note_count": len(track_notes),
+            "notes": track_notes,
+        })
+
+    if max_end_bar == 0.0:
+        max_end_bar = max(
+            [0.0, *(e["bar"] for e in tempo_map), *(e["bar"] for e in time_signature_map)]
+        )
+
+    return {
+        "format": fmt,
+        "ppq": ppq,
+        "initial_bpm": initial_bpm,
+        "tempo_map": tempo_map,
+        "time_signature_map": time_signature_map,
+        "tracks": tracks_out,
+        "total_bars": float(max_end_bar),
+    }
 
 
 def _finite(value, label):
