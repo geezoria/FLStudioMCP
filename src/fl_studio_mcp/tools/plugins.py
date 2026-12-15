@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+import math
+import re
+import tempfile
+import time
+from pathlib import Path
 from typing import Annotated, Any, Literal, Optional
 
+from mcp.server.mcpserver import Context
 from pydantic import Field
 
 from ..bridge_client import get_client
@@ -21,6 +27,118 @@ _LocationDesc = (
     "Where the plugin lives: 'channel' (Channel Rack instrument/generator, default) or "
     "'mixer' (Mixer FX slot, requires a valid 0-based `slot`)."
 )
+
+
+def _ensure_pcm_wav(path: Path) -> Path:
+    """Convert an IEEE-float WAV to 16-bit PCM in-place so stdlib `wave`, `mcp_ux`, and Session Console can inline it."""
+    import array
+    import os
+    import sys
+    import wave
+
+    try:
+        with wave.open(str(path), "rb") as wf:
+            if wf.getcomptype() == "NONE" and wf.getsampwidth() in (1, 2, 3, 4):
+                return path
+    except (wave.Error, EOFError, OSError):
+        pass
+    try:
+        from ..kit_builder import _read_wav_frames
+
+        left, right, rate = _read_wav_frames(path, max_sec=60.0)
+        if not left:
+            return path
+        if left is right:
+            pcm = array.array("h", (int(max(-32767, min(32767, round(v * 32767.0)))) for v in left))
+            channels = 1
+        else:
+            pcm = array.array("h", [0] * (2 * len(left)))
+            for i, (lv, rv) in enumerate(zip(left, right)):
+                pcm[2 * i] = int(max(-32767, min(32767, round(lv * 32767.0))))
+                pcm[2 * i + 1] = int(max(-32767, min(32767, round(rv * 32767.0))))
+            channels = 2
+        if sys.byteorder != "little":
+            pcm.byteswap()
+        tmp = path.with_name(f".{path.name}.pcm.tmp")
+        with wave.open(str(tmp), "wb") as wf:
+            wf.setnchannels(channels)
+            wf.setsampwidth(2)
+            wf.setframerate(int(rate))
+            wf.writeframes(pcm.tobytes())
+        os.replace(tmp, path)
+    except Exception:
+        pass
+    return path
+
+
+def _extract_wav_path(audition_result: Any) -> Path | None:
+    if not isinstance(audition_result, dict):
+        return None
+    for key in ("path", "audio_path", "wav_path"):
+        val = audition_result.get(key)
+        if isinstance(val, (str, Path)) and str(val).strip():
+            p = Path(val).expanduser()
+            if p.is_file():
+                return p
+    return None
+
+
+def _pick_metric(source: Any, *keys: str) -> float | None:
+    if not isinstance(source, dict):
+        return None
+    for key in keys:
+        val = source.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+            return float(val)
+    return None
+
+
+def _audition_channel_with_wav(
+    client: Any,
+    *,
+    channel: int,
+    note: int,
+    output_path: Path,
+    velocity: int = 108,
+    seconds: float = 1.2,
+) -> dict[str, Any]:
+    """Trigger a test note on a channel synth, keep the captured WAV on disk, and compute tonal features."""
+    from ..live_audio import capture_live
+    from ..sample_library import _extract_features
+
+    if isinstance(note, bool) or not 0 <= int(note) <= 127:
+        raise ValueError("audition note must be a MIDI note between 0 and 127")
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    client.call("channels.triggerNote", index=channel, note=int(note), velocity=velocity)
+    try:
+        cap = capture_live(max(0.4, min(5.0, float(seconds))), output_path=output_path)
+    finally:
+        try:
+            client.call("channels.triggerNote", index=channel, note=int(note), velocity=0)
+        except Exception:
+            pass
+    wav = Path(cap.get("path") or output_path)
+    if wav.is_file():
+        _ensure_pcm_wav(wav)
+    out: dict[str, Any] = {
+        "ok": True,
+        "silent": bool(cap.get("silent_capture")),
+        "path": str(wav) if wav.is_file() else None,
+    }
+    try:
+        feat = _extract_features(wav)
+        out.update({
+            "centroid_hz": feat["centroid_hz"],
+            "sub_ratio": feat["sub_ratio"],
+            "high_ratio": feat["high_ratio"],
+            "crest_db": feat["crest_db"],
+            "rms_dbfs": feat["rms_dbfs"],
+            "attack_ms": feat["attack_ms"],
+        })
+    except Exception:
+        pass
+    return out
 
 
 def register(tools: ToolRegistrar) -> None:
@@ -418,19 +536,36 @@ def register(tools: ToolRegistrar) -> None:
             return {**plan, "dry_run": dry_run}
 
         import secrets
-        import time as _time
 
+        run_tag = f"{int(time.time())}-{secrets.token_hex(2)}"
         backup = sound_design.save_patch_snapshot(
             client,
-            f"pre-shape-{intent}-{int(_time.time())}-{secrets.token_hex(2)}",
+            f"pre-shape-{intent}-{run_tag}",
             index=index,
             slot=slot,
             location=location,
             mapped_only=True,
         )
+
+        aud_fn = sound_design.audition_channel_sound
+        aud_patched = (
+            getattr(aud_fn, "__module__", None) != sound_design.__name__
+            or getattr(aud_fn, "__name__", None) != "audition_channel_sound"
+            or hasattr(aud_fn, "__wrapped__")
+        )
+        aud_dir = Path(tempfile.gettempdir()) / "fLMCP_auditions"
+
         before_audio = None
         if audition and location == "channel":
-            before_audio = sound_design.audition_channel_sound(client, channel=index, note=audition_note)
+            if aud_patched:
+                before_audio = aud_fn(client, channel=index, note=audition_note)
+            else:
+                before_audio = _audition_channel_with_wav(
+                    client,
+                    channel=index,
+                    note=audition_note,
+                    output_path=aud_dir / f"shape_{intent}_{run_tag}_before.wav",
+                )
 
         client.call("project.saveUndo", name=f"fLMCP shape {mapped['plugin']} ({intent})")
         applied = sound_design.apply_param_changes(
@@ -438,9 +573,17 @@ def register(tools: ToolRegistrar) -> None:
         )
         after_audio = None
         if audition and location == "channel":
-            after_audio = sound_design.audition_channel_sound(client, channel=index, note=audition_note)
+            if aud_patched:
+                after_audio = aud_fn(client, channel=index, note=audition_note)
+            else:
+                after_audio = _audition_channel_with_wav(
+                    client,
+                    channel=index,
+                    note=audition_note,
+                    output_path=aud_dir / f"shape_{intent}_{run_tag}_after.wav",
+                )
 
-        return {
+        result: dict[str, Any] = {
             **plan,
             "ok": all(r["ok"] for r in applied),
             "dry_run": False,
@@ -449,6 +592,41 @@ def register(tools: ToolRegistrar) -> None:
             "audition_before": before_audio,
             "audition_after": after_audio,
         }
+        before_wav = _extract_wav_path(before_audio)
+        after_wav = _extract_wav_path(after_audio)
+        media: list[dict[str, Any]] = []
+        if before_wav is not None or after_wav is not None:
+            from .. import mcp_ux
+
+            if before_wav is not None:
+                try:
+                    media.append(mcp_ux.make_media_entry(
+                        "audio", before_wav, label=f"{mapped['plugin']} before ({intent})",
+                    ))
+                except (OSError, ValueError):
+                    pass
+            if after_wav is not None:
+                try:
+                    media.append(mcp_ux.make_media_entry(
+                        "audio", after_wav, label=f"{mapped['plugin']} after ({intent})",
+                    ))
+                except (OSError, ValueError):
+                    pass
+        if media:
+            result["_media"] = media
+        if before_wav is not None and after_wav is not None:
+            from .. import session_console
+
+            session_console.record_ab_audio(
+                before_wav,
+                after_wav,
+                label=f"{mapped['plugin']}: {intent}",
+                before_lufs=_pick_metric(before_audio, "integrated_lufs", "lufs"),
+                after_lufs=_pick_metric(after_audio, "integrated_lufs", "lufs"),
+                before_tp_db=_pick_metric(before_audio, "true_peak_dbtp", "true_peak_db"),
+                after_tp_db=_pick_metric(after_audio, "true_peak_dbtp", "true_peak_db"),
+            )
+        return result
 
     @tools.write("Snapshot, Mutate or Morph Plugin Patches", destructive=True)
     def plugin_patch_morph(
@@ -589,22 +767,64 @@ def register(tools: ToolRegistrar) -> None:
             int,
             Field(description="Maximum number of files examined in this pass (>= 1, default 8000); unchanged files (same path, mtime, size) are skipped and deleted files pruned."),
         ] = 8000,
+        background: Annotated[
+            bool,
+            Field(description="If True, run Patch Mine indexing asynchronously in a background job and return `{ok, background, job_id, status}` immediately; poll with `fl_job_status` / `fl_job_result` (default False)."),
+        ] = False,
+        ctx: Context | None = None,
     ) -> dict[str, Any]:
         """Scan `.fst` presets and `.flp` projects offline and (re)build the local Patch Mine index of plugin states, tagged by plugin, kind and sound role.
 
         Runs without FL Studio. Only writes the Patch Mine index database (never touches
-        presets or projects). Run once, then use `plugin_patch_mine_search` to find
-        harvested patches by keyword, plugin name or role (bass, lead, pad...).
+        presets or projects). Pass `background=True` for large preset trees to avoid blocking.
+        Run once, then use `plugin_patch_mine_search` to find harvested patches by keyword,
+        plugin name or role (bass, lead, pad...).
         """
-        from .. import patch_mine
+        from .. import mcp_ux, patch_mine
 
-        return patch_mine.index_patches(
-            roots,
-            include_factory=include_factory,
-            include_user=include_user,
-            include_flps=include_flps,
-            max_files=max(1, int(max_files)),
-        )
+        clamped_max = max(1, int(max_files))
+
+        def _work() -> dict[str, Any]:
+            return patch_mine.index_patches(
+                roots,
+                include_factory=include_factory,
+                include_user=include_user,
+                include_flps=include_flps,
+                max_files=clamped_max,
+            )
+
+        if background:
+            from .. import job_manager
+
+            def _job(job: job_manager.JobContext) -> dict[str, Any]:
+                job.check_cancelled()
+                job.report_progress(0.05, "Indexing Patch Mine library")
+                res = _work()
+                job.check_cancelled()
+                job.report_progress(1.0, "Patch Mine indexing complete")
+                return res
+
+            snap = job_manager.get_job_manager().submit(
+                "patch_mine_index",
+                _job,
+                label="Patch Mine index",
+                conflict_paths=[str(patch_mine.default_db_path())],
+                progress_callback=mcp_ux.make_progress_forwarder(ctx),
+            )
+            return {
+                "ok": True,
+                "background": True,
+                "job_id": snap["job_id"],
+                "status": snap["status"],
+                "kind": snap["kind"],
+                "label": snap["label"],
+                "hint": "Poll progress or fetch results with `fl_job_status` / `fl_job_result`, or cancel with `fl_job_cancel`.",
+            }
+
+        mcp_ux.report_progress_sync(ctx, 0.0, 1.0, "Indexing Patch Mine library")
+        result = _work()
+        mcp_ux.report_progress_sync(ctx, 1.0, 1.0, "Patch Mine indexing complete")
+        return result
 
     @tools.read("Search Patch Mine Library")
     def plugin_patch_mine_search(
@@ -637,3 +857,120 @@ def register(tools: ToolRegistrar) -> None:
         from .. import patch_mine
 
         return patch_mine.search_patches(query, kind=kind, plugin=plugin, role=role, limit=max(1, int(limit)))
+
+    @tools.write("Generate Plugin Patch Takes and Variations", destructive=True)
+    def plugin_variations(
+        index: Annotated[int, Field(description=_IndexDesc)],
+        slot: Annotated[int, Field(description=_SlotDesc)] = -1,
+        location: Annotated[Literal["channel", "mixer"], Field(description=_LocationDesc)] = "channel",
+        count: Annotated[
+            int,
+            Field(description="Number of distinct seeded patch mutation takes to generate (2..6, default 3)."),
+        ] = 3,
+        amount: Annotated[
+            float,
+            Field(description="Perturbation scale per control between 0.01 and 0.6 of the normalized parameter range (default 0.25)."),
+        ] = 0.25,
+        lock_groups: Annotated[
+            list[str] | None,
+            Field(description="Optional semantic control groups or control names to keep locked across all takes (defaults to `['pitch', 'level']`)."),
+        ] = None,
+        seed_base: Annotated[
+            int,
+            Field(description="Base integer random seed for reproducible variations (`seed_base + 1..count`, default 100)."),
+        ] = 100,
+        audition: Annotated[
+            bool,
+            Field(description="If True, audition and capture live loopback audio for each take while it is applied and attach WAV previews in `_media` and Session Console (default False)."),
+        ] = False,
+        audition_note: Annotated[
+            int,
+            Field(description="MIDI note number (0..127, default 60 = C4) triggered on a channel generator when `audition=True`."),
+        ] = 60,
+        output_dir: Annotated[
+            str | None,
+            Field(description="Optional directory to write captured audition WAV files when `audition=True`; omit to write into `<tempdir>/fLMCP_takes`."),
+        ] = None,
+        dry_run: Annotated[
+            bool,
+            Field(description="If True, generate and snapshot all takes then restore the baseline patch automatically; False (default) leaves the final take active until kept or restored."),
+        ] = False,
+    ) -> dict[str, Any]:
+        """Generate 2–6 independent seeded patch mutation takes for a loaded synth or FX plugin, optionally audition each take via live capture, and register them in the Takes panel.
+
+        Saves the current patch as a baseline snapshot (`<plugin>_base`), mutates unlocked semantic
+        controls independently from that same baseline for each take, saves every take as its own
+        snapshot, optionally captures live audio previews (`_media`), and updates the Session Console
+        Takes panel (`session_console.record_takes`). Keep a winner with `fl_take_keep` or restore
+        the baseline via `plugin_patch_morph`.
+        """
+        from .. import session_console, variations
+
+        if audition and (isinstance(audition_note, bool) or not 0 <= int(audition_note) <= 127):
+            raise ValueError("audition_note must be a MIDI note between 0 and 127")
+
+        client = get_client()
+        capture_fn = None
+        if audition:
+            def _capture_plugin_take(take: dict[str, Any], *, output_dir: Path | None = None) -> dict[str, Any]:
+                from ..live_audio import capture_live
+
+                dest_dir = Path(output_dir) if output_dir is not None else Path(tempfile.gettempdir()) / "fLMCP_takes"
+                dest_dir.mkdir(parents=True, exist_ok=True)
+                stem = str(take.get("snapshot_name") or take.get("label") or "plugin_take")
+                safe = re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("_") or "plugin_take"
+                wav_path = dest_dir / f"{safe}.wav"
+
+                if location == "channel":
+                    client.call("channels.triggerNote", index=index, note=int(audition_note), velocity=108)
+                    try:
+                        cap = capture_live(1.2, output_path=wav_path)
+                    finally:
+                        try:
+                            client.call("channels.triggerNote", index=index, note=int(audition_note), velocity=0)
+                        except Exception:
+                            pass
+                else:
+                    was_playing = False
+                    try:
+                        st = client.call("transport.status")
+                        was_playing = bool(isinstance(st, dict) and st.get("is_playing"))
+                    except Exception:
+                        pass
+                    started = False
+                    try:
+                        if not was_playing:
+                            client.call("transport.start")
+                            started = True
+                            time.sleep(0.08)
+                        cap = capture_live(1.5, output_path=wav_path)
+                    finally:
+                        if started:
+                            try:
+                                client.call("transport.stop")
+                            except Exception:
+                                pass
+
+                saved = Path(cap.get("path") or wav_path)
+                if saved.is_file():
+                    _ensure_pcm_wav(saved)
+                return {"ok": True, "path": str(saved)}
+
+            capture_fn = _capture_plugin_take
+
+        result = variations.generate_plugin_variations(
+            call_bridge=client,
+            index=index,
+            slot=slot,
+            location=location,
+            count=count,
+            amount=amount,
+            lock_groups=lock_groups,
+            seed_base=seed_base,
+            capture_fn=capture_fn,
+            output_dir=output_dir,
+            dry_run=dry_run,
+        )
+        if isinstance(result.get("console_takes"), list):
+            session_console.record_takes(result["console_takes"])
+        return result

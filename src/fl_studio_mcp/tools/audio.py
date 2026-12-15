@@ -10,10 +10,14 @@
 
 from __future__ import annotations
 
+import inspect
 import math
 import os
+from collections.abc import Callable
+from pathlib import Path
 from typing import Annotated, Any, Literal
 
+from mcp.server.mcpserver import Context
 from pydantic import Field
 
 from ..audio_analysis import (
@@ -142,6 +146,54 @@ def _check_loudness_deps() -> str | None:
     return None
 
 
+def _run_maybe_background(
+    *,
+    background: bool,
+    ctx: Context | None,
+    kind: str,
+    label: str,
+    start_msg: str,
+    done_msg: str,
+    work_fn: Callable[[], dict[str, Any]],
+    conflict_paths: list[str] | None = None,
+) -> dict[str, Any]:
+    """Run a long audio operation synchronously (with MCP progress) or submit it to `job_manager`."""
+    from .. import mcp_ux
+
+    if background:
+        from .. import job_manager
+
+        def _job(job: job_manager.JobContext) -> dict[str, Any]:
+            job.check_cancelled()
+            job.report_progress(0.05, start_msg)
+            res = work_fn()
+            job.check_cancelled()
+            job.report_progress(1.0, done_msg)
+            return res
+
+        snap = job_manager.get_job_manager().submit(
+            kind,
+            _job,
+            label=label,
+            conflict_paths=conflict_paths,
+            progress_callback=mcp_ux.make_progress_forwarder(ctx),
+        )
+        return {
+            "ok": True,
+            "background": True,
+            "job_id": snap["job_id"],
+            "status": snap["status"],
+            "kind": snap["kind"],
+            "label": snap["label"],
+            "hint": "Poll progress or fetch results with `fl_job_status` / `fl_job_result`, or cancel with `fl_job_cancel`.",
+        }
+
+    mcp_ux.report_progress_sync(ctx, 0.0, 1.0, start_msg)
+    result = work_fn()
+    mcp_ux.report_progress_sync(ctx, 1.0, 1.0, done_msg)
+    return result
+
+
 def register(tools: ToolRegistrar) -> None:
     @tools.read("Measure Loudness and Stereo Image")
     def audio_loudness_report(
@@ -243,16 +295,24 @@ def register(tools: ToolRegistrar) -> None:
             str | None,
             Field(description="Optional path to a reference audio file (WAV/FLAC/OGG/MP3) to compare level-matched tonal balance, loudness, and stereo width against the live capture."),
         ] = None,
+        strict_fl_only: Annotated[
+            bool,
+            Field(description="If True, refuse any fallback to unisolated desktop/endpoint loopback or PortAudio input when FL Studio cannot be isolated unambiguously (default False)."),
+        ] = False,
+        include_media: Annotated[
+            bool,
+            Field(description="If True (default) and a captured `.wav` file remains on disk (e.g. `output_path` was supplied), attach an audio preview / resource link in `_media`."),
+        ] = True,
     ) -> dict[str, Any]:
-        """Capture live desktop or FL Studio audio output to a WAV file without closing FL Studio, with optional BS.1770 loudness and reference analysis.
+        """Capture live desktop or FL Studio audio output to a WAV file without closing FL Studio, with optional BS.1770 loudness, provenance, media attachment, and reference analysis.
 
         Use when FL Studio is already playing or when capturing external audio; use `mixer_listen`
         to automatically audition a specific Playlist bar range in FL Studio while capturing, or
-        `project_render` for offline bit-exact bounces while FL Studio is closed. Exclusive
+        `project_render` for offline bit-exact bounces while FL Studio is closed. Set
+        `strict_fl_only=True` to prevent silent fallback to unisolated desktop loopback. Exclusive
         third-party ASIO drivers bypass Windows WASAPI loopback—use FL Studio ASIO or select a
         virtual/hardware loopback device via `backend='input'`.
         """
-        from pathlib import Path
         from ..live_audio import capture_live
 
         if seconds < 0.5 or seconds > 60.0:
@@ -264,9 +324,24 @@ def register(tools: ToolRegistrar) -> None:
         if need_analysis and dep_err and output_path is None:
             return {"ok": False, "error": dep_err}
 
-        cap = capture_live(seconds, output_path=output_path, backend=backend, device=device)
+        cap_kwargs: dict[str, Any] = {
+            "output_path": output_path,
+            "backend": backend,
+            "device": device,
+        }
+        cap_params = inspect.signature(capture_live).parameters
+        if (
+            strict_fl_only
+            or "strict_fl_only" in cap_params
+            or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in cap_params.values())
+        ):
+            cap_kwargs["strict_fl_only"] = strict_fl_only
+
+        cap = capture_live(seconds, **cap_kwargs)
         wav_path = Path(cap["path"])
         out: dict[str, Any] = {"ok": True, "capture": cap}
+        if cap.get("capture_provenance") is not None:
+            out["capture_provenance"] = cap["capture_provenance"]
         try:
             if analyze:
                 if dep_err:
@@ -285,6 +360,18 @@ def register(tools: ToolRegistrar) -> None:
             if cap.get("temporary"):
                 wav_path.unlink(missing_ok=True)
                 cap["path"] = None
+
+        saved_path = cap.get("path")
+        if include_media and saved_path and Path(saved_path).is_file():
+            from .. import mcp_ux
+
+            try:
+                label = "Live capture"
+                if cap.get("backend"):
+                    label = f"Live capture ({cap['backend']})"
+                out["_media"] = [mcp_ux.make_media_entry("audio", saved_path, label=label)]
+            except (OSError, ValueError):
+                pass
         return out
 
     @tools.read("Analyze Audio File")
@@ -642,17 +729,38 @@ def register(tools: ToolRegistrar) -> None:
             bool,
             Field(description="If True (default) and using default folders, remove deleted files from the SQLite index."),
         ] = True,
+        background: Annotated[
+            bool,
+            Field(description="If True, run sample indexing asynchronously in a background job and return `{ok, background, job_id, status}` immediately; poll with `fl_job_status` / `fl_job_result` (default False)."),
+        ] = False,
+        ctx: Context | None = None,
     ) -> dict[str, Any]:
         """Scan local sample folders into an incremental SQLite acoustic & semantic index for instant sound selection.
 
         Extracts category (`kick`, `808`, `snare`, `clap`, `hat`, `perc`, `loop`, `vox`, `pad`,
         `synth`, `fx`), duration, root pitch/key, BPM, brightness (centroid Hz), punch (crest dB),
         sub energy ratio, and an 8-D acoustic similarity vector. WAV files index with pure stdlib;
-        FLAC/OGG/MP3 use optional `[audio]` packages. Pair with `audio_search_samples` and
+        FLAC/OGG/MP3 use optional `[audio]` packages. Pass `background=True` for large sample
+        libraries to avoid blocking. Pair with `audio_search_samples`, `audio_build_kit`, and
         `project_flp_build`.
         """
-        from ..sample_library import index_samples
-        return index_samples(folders=folders, max_files=max_files, prune_missing=prune_missing)
+        from .. import paths
+
+        def _work() -> dict[str, Any]:
+            from ..sample_library import index_samples
+
+            return index_samples(folders=folders, max_files=max_files, prune_missing=prune_missing)
+
+        return _run_maybe_background(
+            background=background,
+            ctx=ctx,
+            kind="sample_index",
+            label="Sample library index",
+            start_msg="Indexing local sample library",
+            done_msg="Sample library indexing complete",
+            work_fn=_work,
+            conflict_paths=[str(paths.sample_index_db_path())],
+        )
 
     @tools.read("Search Sample Library by Sound or Similarity")
     def audio_search_samples(
@@ -739,16 +847,38 @@ def register(tools: ToolRegistrar) -> None:
             Literal["auto", "mps", "cuda", "cpu"],
             Field(description="Compute device for Demucs: 'auto' (prefers Apple Silicon 'mps', then 'cuda', then 'cpu'), 'mps', 'cuda', or 'cpu'."),
         ] = "auto",
+        background: Annotated[
+            bool,
+            Field(description="If True, run stem separation asynchronously in a background job and return `{ok, background, job_id, status}` immediately; poll with `fl_job_status` / `fl_job_result` (default False)."),
+        ] = False,
+        ctx: Context | None = None,
     ) -> dict[str, Any]:
         """Split an audio file into 4 separate WAV stems (`vocals`, `drums`, `bass`, `other`) offline without FL Studio open.
 
         Automatically uses neural Demucs (accelerated on Apple Silicon MPS or CUDA) when installed,
         or falls back to the built-in zero-download DSP separator (`[audio]` extra: `numpy`, `scipy`,
-        `soundfile`). Pair with `audio_remix_to_flp` to build a ready-to-open `.flp` remix project
-        from the stems, or load the output WAVs via `project_flp_build`.
+        `soundfile`). Pass `background=True` for long neural separations. Pair with `audio_remix_to_flp`
+        to build a ready-to-open `.flp` remix project from the stems, or load the output WAVs via
+        `project_flp_build`.
         """
-        from ..stem_separation import separate_stems
-        return separate_stems(path, output_dir=output_dir, backend=backend, model=model, device=device)
+        src_p = Path(path).expanduser()
+        target_dir = Path(output_dir).expanduser() if output_dir is not None else src_p.parent / f"{src_p.stem}_stems"
+
+        def _work() -> dict[str, Any]:
+            from ..stem_separation import separate_stems
+
+            return separate_stems(path, output_dir=output_dir, backend=backend, model=model, device=device)
+
+        return _run_maybe_background(
+            background=background,
+            ctx=ctx,
+            kind="stem_separation",
+            label=f"Separate stems: {src_p.name}",
+            start_msg=f"Separating stems ({backend}) for {src_p.name}",
+            done_msg=f"Stem separation complete for {src_p.name}",
+            work_fn=_work,
+            conflict_paths=[str(target_dir)],
+        )
 
     @tools.write("Remix Audio into Ready FLP Project", destructive=True)
     def audio_remix_to_flp(
@@ -808,30 +938,55 @@ def register(tools: ToolRegistrar) -> None:
             bool,
             Field(description="If True (default), run stem separation in a temporary folder and validate the compiled FLP in memory without writing `output_flp` or `stems_dir`. Pass `dry_run=False` to write files to disk."),
         ] = True,
+        background: Annotated[
+            bool,
+            Field(description="If True, run the offline remix pipeline asynchronously in a background job and return `{ok, background, job_id, status}` immediately; poll with `fl_job_status` / `fl_job_result` (default False)."),
+        ] = False,
+        ctx: Context | None = None,
     ) -> dict[str, Any]:
         """One-shot offline remix pipeline: separate an audio file into 4 WAV stems, detect key/BPM/chords, compose kick-locked 808 + drums, and compile a verified `.flp` project.
 
         Runs completely offline without FL Studio open (ideal alongside `project_render` to preview
         the finished remix). Defaults to `dry_run=True` for safe preview; pass `dry_run=False` to
-        write the stems and `.flp` file to disk. Use `audio_separate_stems` when you only want the
-        4 stem WAVs, or `song_to_dnb_flip` to write MIDI notes directly into a live FL Studio session.
+        write the stems and `.flp` file to disk, or `background=True` to run asynchronously. Use
+        `audio_separate_stems` when you only want the 4 stem WAVs, or `song_to_dnb_flip` to write
+        MIDI notes directly into a live FL Studio session.
         """
-        from ..stem_separation import remix_audio_to_flp
-        return remix_audio_to_flp(
-            audio_path,
-            output_flp,
-            stems_dir=stems_dir,
-            style=style,
-            target_bpm=target_bpm,
-            backend=backend,
-            include_bass=include_bass,
-            include_drums=include_drums,
-            use_transcribed_drums=use_transcribed_drums,
-            synthesize_oneshots=synthesize_oneshots,
-            patch_mine_808=patch_mine_808,
-            bars=bars,
-            overwrite=overwrite,
-            dry_run=dry_run,
+        conflict: list[str] | None = None
+        if not dry_run:
+            flp_p = Path(output_flp).expanduser()
+            stems_p = Path(stems_dir).expanduser() if stems_dir is not None else flp_p.parent / f"{flp_p.stem}_stems"
+            conflict = [str(flp_p), str(stems_p)]
+
+        def _work() -> dict[str, Any]:
+            from ..stem_separation import remix_audio_to_flp
+
+            return remix_audio_to_flp(
+                audio_path,
+                output_flp,
+                stems_dir=stems_dir,
+                style=style,
+                target_bpm=target_bpm,
+                backend=backend,
+                include_bass=include_bass,
+                include_drums=include_drums,
+                use_transcribed_drums=use_transcribed_drums,
+                synthesize_oneshots=synthesize_oneshots,
+                patch_mine_808=patch_mine_808,
+                bars=bars,
+                overwrite=overwrite,
+                dry_run=dry_run,
+            )
+
+        return _run_maybe_background(
+            background=background,
+            ctx=ctx,
+            kind="remix_to_flp",
+            label=f"Remix FLP: {Path(output_flp).name}",
+            start_msg=f"Building {style} remix FLP for {Path(audio_path).name}",
+            done_msg=f"Remix FLP complete: {Path(output_flp).name}",
+            work_fn=_work,
+            conflict_paths=conflict,
         )
 
     @tools.write("Synthesize Audio One-Shot", destructive=False)
@@ -979,4 +1134,170 @@ def register(tools: ToolRegistrar) -> None:
             quantize_grid=int(quantize_grid),
             sensitivity=sensitivity,
             beats_per_bar=beats_per_bar,
+        )
+
+    @tools.write("Build Key-Matched Drum and 808 Kit", destructive=True)
+    def audio_build_kit(
+        style: Annotated[
+            str,
+            Field(description="Kit style blueprint name or alias: 'trap' (default), 'dark_trap', 'house', 'dnb', 'boom_bap', 'rnb', 'pop', or 'techno'."),
+        ] = "trap",
+        key: Annotated[
+            str | None,
+            Field(description="Optional musical key to tune the 808 and check pattern (e.g. 'F#', 'Gb minor', 'Am', 'C major'). Omit to inherit from `project_path` memory or the style default."),
+        ] = None,
+        scale: Annotated[
+            str,
+            Field(description="Musical scale name used for the 808 check pattern when not encoded in `key` (default 'minor'; e.g. 'major', 'dorian', 'phrygian')."),
+        ] = "minor",
+        bpm: Annotated[
+            float | None,
+            Field(description="Optional tempo in BPM (20..400) for the kit preview and riser synthesis; omit to inherit from `project_path` or the style default."),
+        ] = None,
+        project_path: Annotated[
+            str | None,
+            Field(description="Optional path to a saved `.flp` project to stage the kit channels, mixer routing, and kit-check pattern into via an FLP transaction."),
+        ] = None,
+        output_dir: Annotated[
+            str | None,
+            Field(description="Optional directory to write synthesized one-shots and the audition preview WAV; omit to create a timestamped folder in `fLMCP Kits`."),
+        ] = None,
+        include_808: Annotated[
+            bool,
+            Field(description="If True (default), include a key-matched 808 slot alongside the drum slots."),
+        ] = True,
+        prefer_local_samples: Annotated[
+            bool,
+            Field(description="If True (default), search the indexed local sample library first before synthesizing missing slots."),
+        ] = True,
+        synthesize_missing: Annotated[
+            bool,
+            Field(description="If True (default), synthesize royalty-free 24-bit WAV one-shots (requires `[audio]` extra) for any slot not filled from the sample library."),
+        ] = True,
+        use_patch_mine: Annotated[
+            bool,
+            Field(description="If True (default), search the local Patch Mine index for an 808 generator preset candidate."),
+        ] = True,
+        include_fx_slots: Annotated[
+            bool,
+            Field(description="If True, also build transition `riser` and `impact` FX slots (default False)."),
+        ] = False,
+        graft_808_patch: Annotated[
+            bool,
+            Field(description="If True, graft the discovered Patch Mine 808 generator preset into `project_path` instead of using a Sampler 808 one-shot (default False)."),
+        ] = False,
+        preview_wav: Annotated[
+            bool,
+            Field(description="If True (default), mix a 1-bar audition WAV of the assembled kit and attach it as inline audio in `_media`."),
+        ] = True,
+        commit: Annotated[
+            bool,
+            Field(description="When `project_path` is given: False (default) previews and leaves the staged FLP transaction pending; True commits the edit (archiving a backup version first)."),
+        ] = False,
+        reopen: Annotated[
+            bool,
+            Field(description="When `commit=True` and `project_path` is given, True asks FL Studio to reopen the updated `.flp` (default False)."),
+        ] = False,
+    ) -> dict[str, Any]:
+        """Assemble a complete style- and key-matched drum + 808 kit from local samples, Patch Mine presets, or DSP synthesis, with an inline audition WAV preview.
+
+        Fills core drum slots (`kick`, `snare`, `clap`, `hihat_closed`, `hihat_open`, `perc`, plus
+        key-tuned `808` and optional `riser`/`impact` FX slots), mixes a short 1-bar kit preview WAV
+        attached via `_media`, and returns a `live_fx_plan` of `mixer_apply_chain` calls. When
+        `project_path` is provided, stages channels, mixer routing, and a kit-check pattern in a safe
+        `flp_transaction` (previewed by default; pass `commit=True` to write).
+        """
+        from .. import kit_builder
+
+        return kit_builder.build_kit(
+            style=style,
+            key=key,
+            scale=scale,
+            bpm=bpm,
+            project_path=project_path,
+            output_dir=output_dir,
+            include_808=include_808,
+            prefer_local_samples=prefer_local_samples,
+            synthesize_missing=synthesize_missing,
+            use_patch_mine=use_patch_mine,
+            include_fx_slots=include_fx_slots,
+            graft_808_patch=graft_808_patch,
+            preview_wav=preview_wav,
+            commit=commit,
+            reopen=reopen,
+        )
+
+    @tools.read("Extract Song Section Structure")
+    def audio_extract_structure(
+        audio_path: Annotated[
+            str,
+            Field(description="Path to a reference song audio file (WAV, FLAC, OGG, MP3) to segment into musical sections."),
+        ],
+        bpm: Annotated[
+            float | None,
+            Field(description="Optional tempo override in BPM (20..300); omit to detect tempo automatically from the audio file."),
+        ] = None,
+        min_section_bars: Annotated[
+            int,
+            Field(description="Minimum section length and structural grid resolution in bars (>= 1, default 4)."),
+        ] = 4,
+        max_sections: Annotated[
+            int,
+            Field(description="Maximum number of detected song sections (>= 1, default 16)."),
+        ] = 16,
+        beats_per_bar: Annotated[
+            float,
+            Field(description="Beats (quarter notes) per bar for meter alignment (0.25..32.0, default 4.0)."),
+        ] = 4.0,
+    ) -> dict[str, Any]:
+        """Segment a reference audio track into labeled musical sections (`Intro`, `Verse`, `Build`, `Drop`/`Chorus`, `Breakdown`, `Outro`) with bar boundaries and an energy curve.
+
+        Computes bar-aligned RMS loudness, spectral brightness, and spectral-flux onset density to
+        identify structural novelty cuts and produce an arrangement blueprint compatible with
+        `project_flp_arrange` / song arrangement workflows and the Session Console energy chart.
+        Runs offline without FL Studio; requires `numpy` (from the `[audio]` extra).
+        """
+        from .. import song_arranger
+
+        return song_arranger.extract_audio_structure(
+            audio_path,
+            bpm=bpm,
+            min_section_bars=min_section_bars,
+            max_sections=max_sections,
+            beats_per_bar=beats_per_bar,
+        )
+
+    @tools.read("Match Acapella Key and BPM to Beat")
+    def audio_acapella_match(
+        acapella_path: Annotated[
+            str,
+            Field(description="Path to the vocal acapella audio file (WAV, MP3, FLAC, OGG) to analyze and align."),
+        ],
+        project_bpm: Annotated[
+            float | None,
+            Field(description="Optional current FL Studio project tempo in BPM (10..522) to compare against detected, half-time, and double-time acapella BPM candidates."),
+        ] = None,
+        project_key: Annotated[
+            str | None,
+            Field(description="Optional current beat musical key root (e.g. 'A', 'F#', 'Bb', or 'A minor') used to compute the shortest `-6..+6` semitone transpose."),
+        ] = None,
+        project_scale: Annotated[
+            str | None,
+            Field(description="Optional current beat scale ('minor', 'major', 'dorian', etc.) used for relative major/minor alignment when not included in `project_key`."),
+        ] = None,
+    ) -> dict[str, Any]:
+        """Detect an acapella's BPM and musical key and compute exact tempo candidates, shortest semitone transposition, and ready-to-run FL Studio MCP tool calls.
+
+        Evaluates detected, half-time, and double-time BPM candidates with stretch ratios relative
+        to `project_bpm`, aligns major/minor and relative keys within `-6..+6` semitones, and returns
+        recommended `transport_set_tempo` and `piano_roll_transpose` calls. Runs offline without FL
+        Studio; requires the `[audio]` extra (`librosa`/`soundfile`/`numpy`).
+        """
+        from .. import vocal_engine
+
+        return vocal_engine.plan_acapella_match(
+            acapella_path,
+            project_bpm=project_bpm,
+            project_key=project_key,
+            project_scale=project_scale,
         )
