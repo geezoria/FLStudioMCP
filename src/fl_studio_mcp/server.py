@@ -8,6 +8,7 @@ or:
 
 from __future__ import annotations
 
+import copy
 import inspect
 import json
 import logging
@@ -71,7 +72,9 @@ OFFLINE_NON_BLOCKING_TOOLS: frozenset[str] = frozenset({
     # Offline .fsc score I/O
     "piano_roll_export_fsc",
     "piano_roll_import_fsc",
-    # Local server discovery, benchmark, journal & background jobs
+    # Local server discovery, benchmark, journal, background jobs & the takes store.
+    # `fl_setup` is non-blocking only for `action='check'` (see `_is_non_blocking_setup`);
+    # `fl_take_keep`/`fl_take_discard` drive the live bridge and stay serialized.
     "fl_list_toolsets",
     "fl_search_tools",
     "fl_run_benchmark",
@@ -80,6 +83,7 @@ OFFLINE_NON_BLOCKING_TOOLS: frozenset[str] = frozenset({
     "fl_job_list",
     "fl_job_cancel",
     "fl_job_result",
+    "fl_take_list",
 })
 
 # Only live FL Studio bridge resources acquire `fl_state_lock`. Local resources
@@ -228,10 +232,10 @@ def _register_session_console(mcp: MCPServer) -> None:
         title="fLMCP Session Console",
         description=(
             "Interactive FL Studio session console (version timeline, energy curve, "
-            "patch morph & rollback)."
+            "A/B audio player, takes, background jobs, patch morph & rollback)."
         ),
         mime_type=session_console.CONSOLE_MIME_TYPE,
-        meta={"ui": {"prefersBorder": True, "csp": {"connectDomains": [], "resourceDomains": []}}},
+        meta=copy.deepcopy(session_console.CONSOLE_RESOURCE_META),
     )
     async def session_console_resource() -> str:
         names = {t.name for t in await mcp.list_tools()}
@@ -370,9 +374,9 @@ def build_app() -> MCPServer:
             "14 tools: 4 discovery tools (`fl_ping`, `fl_list_toolsets`, `fl_search_tools`, "
             "`fl_enable_toolsets`) and 10 domain routers (`fl_transport`, `fl_patterns`, `fl_channels`, "
             "`fl_mixer`, `fl_plugins`, `fl_piano_roll`, `fl_playlist`, `fl_compose`, `fl_audio`, "
-            "`fl_project`) covering all 253 capabilities. Call any router with `action='help'` for "
+            "`fl_project`) covering the full catalog. Call any router with `action='help'` for "
             "exact parameter signatures, use `fl_search_tools` to find actions + router targets across "
-            "all 253 capabilities, or call `fl_enable_toolsets` to load individual flat typed tools "
+            "every capability, or call `fl_enable_toolsets` to load individual flat typed tools "
             "(or set `FLMCP_TOOLSETS=all`, `mix`, `lean`, or `core`).\n\n"
             "Index conventions: Channel Rack indices are global and 0-based; Pattern numbers are 1-based; "
             "Mixer track 0 is Master and inserts start at 1; FX slots are 0-based (0..N-1 per track: 10 on FL <2026.2, dynamic up to 25 on FL 2026.2+); Playlist track "
@@ -407,7 +411,18 @@ def build_app() -> MCPServer:
             "`synthesize_oneshot` and `transcribe_drums`; for `.fsc` scores use `fl_piano_roll` `export_fsc` / "
             "`import_fsc`. On Windows 10 2004+/11, live capture isolates FL Studio's audio via `wasapi_process` "
             "loopback. Inspect the Session Console state with `fl_project(action='session_console')` (or open "
-            "`ui://flmcp/session-console`)."
+            "`ui://flmcp/session-console`).\n\n"
+            "v1.1: `fl_ping` also returns a `capabilities` report; diagnose or repair the install from chat "
+            "with `fl_setup` (`check`, `fix`, `install_bridge`, `update_bridge`; `dry_run=true` previews). "
+            "Audio tools attach rich media (images, short audio clips) and the Session Console plays A/B "
+            "audio. Long jobs run in the background: poll `fl_job_list` / `fl_job_status`, wait with "
+            "`fl_job_result`, stop with `fl_job_cancel`. Variation batches produce takes: list them with "
+            "`fl_take_list`, resolve with `fl_take_keep` / `fl_take_discard` (in compact mode these are "
+            "`fl_project` actions `setup`, `job_*`, `take_*`). Read `fl://profile` (Producer Style DNA, build it "
+            "with `project_style_dna`) and `fl://telemetry` (loudness/energy plus jobs). Offline FLP edits "
+            "support linked automation clips and mixer routing; also see `mixer_balance`, "
+            "`mixer_bounce_stems`, `mixer_vocal_chain`, `project_midi_to_flp`, `project_arrange_song` and "
+            "`audio_build_kit`."
         ),
         middleware=[serialize_fl_calls],
     )
