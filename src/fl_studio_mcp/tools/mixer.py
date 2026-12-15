@@ -2,21 +2,43 @@
 
 from __future__ import annotations
 
+import array
+import asyncio
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
+import functools
+import logging
 import math
 import re
 import shutil
+import struct
+import sys
 import tempfile
 import time
+import wave
 from pathlib import Path
-from typing import Annotated, Any, Literal, Optional
+from typing import Annotated, Any, Callable, Literal, Optional
+from uuid import uuid4
 
+from mcp.server.mcpserver import Context
 from pydantic import Field
 
-from .. import fx_chains, fx_intents, mix_converge, mix_doctor, mix_macros, mix_session, session_console
+from .. import (
+    fx_chains,
+    fx_intents,
+    mcp_ux,
+    mix_balance,
+    mix_converge,
+    mix_doctor,
+    mix_macros,
+    mix_session,
+    session_console,
+    vocal_engine,
+)
 from ..bridge_client import get_client
 from ._meta import ToolRegistrar
+
+log = logging.getLogger(__name__)
 
 try:
     from re import _compiler as _regex_compiler
@@ -29,7 +51,11 @@ PEAK_SAMPLE_INTERVAL = 0.05
 METER_SETTLE = 0.3  # after a start, the meters still hold the last level heard
 
 
-def _watch_peaks(seconds: float, play: bool) -> tuple[dict[int, float], dict[int, str], int, bool]:
+def _watch_peaks(
+    seconds: float,
+    play: bool,
+    ctx: Any = None,
+) -> tuple[dict[int, float], dict[int, str], int, bool]:
     """Sample mixer.peaks for `seconds`, holding each track's loudest linear peak."""
     seconds = min(120.0, max(1.0, float(seconds)))
     client = get_client()
@@ -41,19 +67,33 @@ def _watch_peaks(seconds: float, play: bool) -> tuple[dict[int, float], dict[int
     names: dict[int, str] = {}
     samples = 0
     begin = time.monotonic()
+    last_report = -1.0
     try:
-        while time.monotonic() - begin < seconds:
+        while True:
+            elapsed = time.monotonic() - begin
+            if elapsed >= seconds:
+                break
             result = client.call("mixer.peaks", include_silent=False)
-            if not started or time.monotonic() - begin >= METER_SETTLE:
+            if not started or elapsed >= METER_SETTLE:
                 samples += 1
                 for t in result.get("tracks", []):
                     level = max(float(t.get("left") or 0), float(t.get("right") or 0))
                     held[t["track"]] = max(held.get(t["track"], 0.0), level)
                     names[t["track"]] = t.get("name")
+            if ctx is not None and (last_report < 0.0 or elapsed - last_report >= 0.25):
+                last_report = elapsed
+                mcp_ux.report_progress_sync(
+                    ctx,
+                    min(0.99, max(0.0, elapsed / seconds)),
+                    1.0,
+                    f"Watching mixer peaks ({elapsed:.1f}s / {seconds:.1f}s)",
+                )
             time.sleep(PEAK_SAMPLE_INTERVAL)
     finally:
         if started:
             client.call("transport.stop")
+    if ctx is not None:
+        mcp_ux.report_progress_sync(ctx, 1.0, 1.0, f"Peak watch complete ({samples} samples)")
     return held, names, samples, started
 
 
@@ -654,11 +694,436 @@ def _read_eq2_limiter_state(client, track: int) -> dict[str, Any]:
     }
 
 
-def _apply_eq2_limiter_plan(client, plan: dict[str, Any], track: int, auto_load: bool, load_effect) -> dict[str, Any]:
+_AUDIO_PREVIEW_MAX_FILES = 24
+
+
+def _audio_preview_dir() -> Path:
+    d = Path(tempfile.gettempdir()) / "flmcp_audio_previews"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _prune_audio_previews(preview_dir: Path, keep: int = _AUDIO_PREVIEW_MAX_FILES) -> None:
+    try:
+        files = sorted(
+            (p for p in preview_dir.glob("*.wav") if p.is_file()),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        for stale in files[keep:]:
+            stale.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _write_pcm16_wav_bytes(
+    samples_f32: list[float] | Any,
+    sample_rate: int,
+    channels: int,
+    *,
+    max_bytes: int = 700_000,
+) -> bytes | None:
+    """Encode normalized [-1, 1] audio samples to a bounded 16-bit PCM WAV byte string."""
+    import io
+
+    if sample_rate <= 0 or channels < 1:
+        return None
+    if hasattr(samples_f32, "ndim"):  # numpy array (frames, ch)
+        import numpy as np
+
+        arr = np.asarray(samples_f32, dtype=np.float32)
+        if arr.ndim == 1:
+            arr = arr[:, None]
+        if arr.size == 0:
+            return None
+        arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
+        arr = np.clip(arr, -1.0, 1.0)
+        out_ch = int(arr.shape[1])
+        out_rate = int(sample_rate)
+        if 44 + arr.shape[0] * out_ch * 2 > max_bytes:
+            mono = arr.mean(axis=1)
+            out_ch = 1
+            if out_rate > 22050:
+                step = max(1, int(round(out_rate / 22050)))
+                n_out = len(mono) // step
+                if n_out > 0:
+                    mono = mono[: n_out * step].reshape(n_out, step).mean(axis=1)
+                    out_rate = max(8000, out_rate // step)
+            max_frames = max(1, (max_bytes - 44) // 2)
+            mono = mono[:max_frames]
+            pcm = np.round(np.clip(mono, -1.0, 1.0) * 32767.0).astype("<i2")
+        else:
+            pcm = np.round(arr * 32767.0).astype("<i2")
+        raw = pcm.tobytes()
+    else:
+        n_frames = len(samples_f32) // channels
+        if n_frames <= 0:
+            return None
+        out_ch = channels
+        out_rate = int(sample_rate)
+        if 44 + n_frames * out_ch * 2 > max_bytes:
+            mono_list = [
+                sum(float(samples_f32[f * channels + c]) for c in range(channels)) / channels
+                for f in range(n_frames)
+            ]
+            out_ch = 1
+            if out_rate > 22050:
+                step = max(1, int(round(out_rate / 22050)))
+                mono_list = [
+                    sum(mono_list[i : i + step]) / step
+                    for i in range(0, (len(mono_list) // step) * step, step)
+                ]
+                out_rate = max(8000, out_rate // step)
+            max_frames = max(1, (max_bytes - 44) // 2)
+            mono_list = mono_list[:max_frames]
+            vals = array.array("h", (max(-32767, min(32767, int(round(v * 32767.0)))) for v in mono_list))
+        else:
+            vals = array.array(
+                "h",
+                (
+                    max(-32767, min(32767, int(round(max(-1.0, min(1.0, float(v))) * 32767.0))))
+                    for v in samples_f32[: n_frames * channels]
+                ),
+            )
+        if sys.byteorder == "big":
+            vals.byteswap()
+        raw = vals.tobytes()
+
+    if 44 + len(raw) > max_bytes:
+        return None
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(out_ch)
+        wf.setsampwidth(2)
+        wf.setframerate(out_rate)
+        wf.writeframes(raw)
+    return buf.getvalue()
+
+
+def _decode_float32_wav_stdlib(path: Path, max_sec: float) -> tuple[list[float], int, int] | None:
+    """Pure-stdlib IEEE float32 WAV reader fallback for preview encoding."""
+    try:
+        raw_file = path.read_bytes()
+    except OSError:
+        return None
+    if len(raw_file) < 44 or raw_file[:4] != b"RIFF" or raw_file[8:12] != b"WAVE":
+        return None
+    fmt_tag: int | None = None
+    channels = 0
+    sample_rate = 0
+    bits = 0
+    data_bytes: bytes | None = None
+    pos = 12
+    total = len(raw_file)
+    while pos + 8 <= total:
+        chunk_id = raw_file[pos : pos + 4]
+        (chunk_size,) = struct.unpack_from("<I", raw_file, pos + 4)
+        body_start = pos + 8
+        body_end = min(total, body_start + chunk_size)
+        if chunk_id == b"fmt " and body_end - body_start >= 16:
+            fmt_tag, channels, sample_rate, _avg, _align, bits = struct.unpack_from(
+                "<HHIIHH", raw_file, body_start,
+            )
+        elif chunk_id == b"data":
+            data_bytes = raw_file[body_start:body_end]
+        pos = body_start + chunk_size + (chunk_size & 1)
+    if fmt_tag != 3 or bits != 32 or channels < 1 or sample_rate <= 0 or not data_bytes:
+        return None
+    frame_bytes = channels * 4
+    n_frames = len(data_bytes) // frame_bytes
+    if max_sec > 0:
+        n_frames = min(n_frames, max(1, int(max_sec * sample_rate)))
+    if n_frames <= 0:
+        return None
+    vals = array.array("f")
+    vals.frombytes(data_bytes[: n_frames * frame_bytes])
+    if sys.byteorder != "little":
+        vals.byteswap()
+    return [v if math.isfinite(v) else 0.0 for v in vals], sample_rate, channels
+
+
+def _retain_audio_preview(
+    source: str | Path | None,
+    slug: str,
+    *,
+    max_sec: float = 15.0,
+    max_bytes: int = 700_000,
+) -> Path | None:
+    """Create a retained, stdlib-readable PCM16 WAV preview in tempdir and prune older previews.
+
+    Handles both PCM WAVs (via stdlib `mcp_ux.encode_audio_clip_wav`) and IEEE float32 WAVs
+    written by `live_audio.capture_live` (or FLAC/OGG when `soundfile` is installed).
+    Returns None gracefully on missing, empty (0-byte), or unreadable files.
+    """
+    if source is None:
+        return None
+    p = Path(source).expanduser()
+    try:
+        if not p.is_file() or p.stat().st_size <= 0:
+            return None
+    except OSError:
+        return None
+
+    wav_bytes: bytes | None = None
+    encoded = mcp_ux.encode_audio_clip_wav(p, max_sec=max_sec, max_bytes=max_bytes)
+    if encoded is not None:
+        wav_bytes = encoded[0]
+    else:
+        try:
+            import soundfile as sf
+
+            with sf.SoundFile(str(p)) as fh:
+                sr = int(fh.samplerate)
+                ch = int(fh.channels)
+                frames = fh.frames if max_sec <= 0 else min(fh.frames, max(1, int(max_sec * sr)))
+                data = fh.read(frames=frames, dtype="float32", always_2d=True)
+            wav_bytes = _write_pcm16_wav_bytes(data, sr, ch, max_bytes=max_bytes)
+        except Exception:
+            decoded = _decode_float32_wav_stdlib(p, max_sec=max_sec)
+            if decoded is not None:
+                samples, sr, ch = decoded
+                wav_bytes = _write_pcm16_wav_bytes(samples, sr, ch, max_bytes=max_bytes)
+
+    if not wav_bytes:
+        return None
+    try:
+        preview_dir = _audio_preview_dir()
+        safe_slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", str(slug or "preview")).strip("-") or "preview"
+        dest = preview_dir / f"{safe_slug[:32]}-{uuid4().hex[:8]}.wav"
+        dest.write_bytes(wav_bytes)
+        _prune_audio_previews(preview_dir)
+        return dest
+    except OSError as exc:
+        log.debug("Could not write audio preview for %s: %s", p, exc)
+        return None
+
+
+def _retain_mixed_audio_preview(
+    path_a: str | Path | None,
+    path_b: str | Path | None,
+    slug: str,
+    *,
+    max_sec: float = 15.0,
+) -> Path | None:
+    """Sum two solo captures 50/50 into a retained PCM16 A/B preview (falls back to path_b)."""
+    if path_a is not None and path_b is not None:
+        pa, pb = Path(path_a), Path(path_b)
+        try:
+            if pa.is_file() and pb.is_file() and pa.stat().st_size > 0 and pb.stat().st_size > 0:
+                import numpy as np
+                import soundfile as sf
+
+                with sf.SoundFile(str(pa)) as fa, sf.SoundFile(str(pb)) as fb:
+                    if fa.samplerate == fb.samplerate and fa.samplerate > 0:
+                        sr = int(fa.samplerate)
+                        max_frames = int(max_sec * sr) if max_sec > 0 else max(fa.frames, fb.frames)
+                        n = min(fa.frames, fb.frames, max_frames)
+                        if n > 0:
+                            a = fa.read(frames=n, dtype="float32", always_2d=True)
+                            b = fb.read(frames=n, dtype="float32", always_2d=True)
+                            ch = max(a.shape[1], b.shape[1])
+                            if a.shape[1] < ch:
+                                a = np.repeat(a, ch, axis=1)
+                            if b.shape[1] < ch:
+                                b = np.repeat(b, ch, axis=1)
+                            mixed = 0.5 * (a[:, :ch] + b[:, :ch])
+                            wav_bytes = _write_pcm16_wav_bytes(mixed, sr, ch)
+                            if wav_bytes:
+                                preview_dir = _audio_preview_dir()
+                                safe_slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", str(slug or "ab")).strip("-") or "ab"
+                                dest = preview_dir / f"{safe_slug[:32]}-{uuid4().hex[:8]}.wav"
+                                dest.write_bytes(wav_bytes)
+                                _prune_audio_previews(preview_dir)
+                                return dest
+        except Exception:
+            log.debug("Could not mix A/B preview; falling back to secondary clip", exc_info=True)
+    return _retain_audio_preview(path_b or path_a, slug, max_sec=max_sec)
+
+
+def _make_balance_progress_cb(
+    ctx: Any,
+) -> tuple[Callable[[dict[str, Any]], None] | None, Any]:
+    """Bridge `mix_balance` event-dict progress callbacks to `mcp_ux.make_progress_forwarder(ctx)`."""
+    forwarder = mcp_ux.make_progress_forwarder(ctx)
+    if forwarder is None:
+        return None, None
+
+    def _on_event(ev: dict[str, Any]) -> None:
+        if not isinstance(ev, dict):
+            return
+        phase = str(ev.get("phase") or "working")
+        step = ev.get("step")
+        total = ev.get("total")
+        name = str(ev.get("name") or "")
+        role = str(ev.get("role") or "")
+        if phase == "measuring" and total:
+            frac = min(0.85, max(0.0, (float(step or 0) / max(1.0, float(total))) * 0.85))
+            label = f"{name} ({role})" if name and role else (name or role or "track")
+            msg = f"Measuring {label} [{step}/{total}]"
+        elif phase == "applying":
+            frac = 0.90
+            msg = f"Applying {total or 0} mix adjustment(s)"
+        elif phase == "bouncing" and total:
+            frac = min(0.95, max(0.0, float(step or 0) / max(1.0, float(total))))
+            msg = f"Bouncing {name or 'stem'} [{step}/{total}]"
+        else:
+            frac = 0.5
+            msg = phase
+        forwarder(frac, msg)
+
+    return _on_event, forwarder
+
+
+def _confirm_destructive_action(
+    ctx: Any,
+    *,
+    message: str,
+    summary: dict[str, Any],
+) -> dict[str, Any]:
+    """Invoke `mcp_ux.confirm_or_elicit(..., fallback_approve=True)` safely from a sync tool."""
+    coro_fn = functools.partial(
+        mcp_ux.confirm_or_elicit,
+        ctx,
+        message=message,
+        summary=summary,
+        dry_run=False,
+        fallback_approve=True,
+    )
+    try:
+        from anyio import from_thread
+
+        return from_thread.run(coro_fn)
+    except RuntimeError:
+        pass
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro_fn())
+    return {"approved": True, "mode": "fallback_preview", "summary": summary}
+
+
+def _load_live_memory_roles(client: Any) -> dict[str, Any] | None:
+    """Best-effort load of per-project mixer/channel roles from project_memory."""
+    try:
+        from .. import project_memory
+
+        project_path: str | None = None
+        project_name: str | None = None
+        try:
+            meta = client.call("project.metadata")
+            if isinstance(meta, dict):
+                raw_title = meta.get("title") or meta.get("project_name")
+                if isinstance(raw_title, str) and raw_title.strip():
+                    project_name = raw_title.strip()
+                raw_path = meta.get("path") or meta.get("flp_path")
+                if isinstance(raw_path, str) and raw_path.strip():
+                    project_path = raw_path.strip()
+        except Exception:
+            pass
+        if project_path is None:
+            try:
+                from .. import fl_windows, flp_transaction
+
+                title_fn = getattr(fl_windows, "fl_main_window_title", None)
+                title = title_fn() if callable(title_fn) else None
+                if title:
+                    resolved = flp_transaction.resolve_live_project_path(window_title=str(title))
+                    if resolved.get("ok"):
+                        project_path = resolved["path"]
+            except Exception:
+                pass
+        memory = project_memory.load_memory(project_path, project_name=project_name)
+        if not isinstance(memory, dict):
+            return None
+        mx = memory.get("mixer_roles") or {}
+        ch = memory.get("channel_roles") or {}
+        if mx or ch:
+            return {"mixer_roles": mx, "channel_roles": ch}
+    except Exception:
+        log.debug("Could not load project memory roles", exc_info=True)
+    return None
+
+
+def _capture_live_section(
+    client: Any,
+    seconds: float,
+    *,
+    start_bar: float | None = None,
+    end_bar: float | None = None,
+    output_path: str | None = None,
+    backend: str = "auto",
+    device: str | None = None,
+    strict_fl_only: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any], bool]:
+    """Start FL transport if stopped, audition optional bar range, capture live audio, restore transport."""
+    from .. import live_audio
+
+    started = False
+    with _section(start_bar, end_bar) as (section, _was_playing):
+        if not client.call("transport.status").get("is_playing"):
+            client.call("transport.start")
+            started = True
+            time.sleep(0.08)
+        try:
+            cap = live_audio.capture_live(
+                seconds,
+                output_path=output_path,
+                backend=backend,
+                device=device,
+                strict_fl_only=strict_fl_only,
+            )
+        finally:
+            if started:
+                client.call("transport.stop")
+    prov = cap.get("capture_provenance")
+    if strict_fl_only and isinstance(prov, dict) and prov.get("isolated_to_fl") is False:
+        if cap.get("temporary") and cap.get("path"):
+            Path(cap["path"]).unlink(missing_ok=True)
+        raise RuntimeError(
+            "Live capture was not isolated to FL Studio (capture_provenance.isolated_to_fl=False) "
+            "while strict_fl_only=True. Refusing unisolated desktop/browser audio."
+        )
+    return cap, section, started
+
+
+def _restore_solo_mute(
+    client: Any,
+    orig_states: dict[int, tuple[bool, bool]],
+    last_soloed: int | None,
+) -> None:
+    """Unconditionally clear temporary solo and restore original mixer mute/solo flags."""
+    try:
+        if last_soloed is not None:
+            client.call("mixer.solo", track=last_soloed, solo=False)
+        restore_edits: list[tuple[str, dict[str, Any]]] = [
+            ("mixer.solo", {"track": idx, "solo": True})
+            for idx, (_muted, soloed) in sorted(orig_states.items())
+            if soloed
+        ]
+        restore_edits.extend(
+            ("mixer.mute", {"track": idx, "muted": muted})
+            for idx, (muted, _soloed) in sorted(orig_states.items())
+        )
+        for offset in range(0, len(restore_edits), 16):
+            client.call_batch(restore_edits[offset : offset + 16])
+    except Exception:
+        log.warning("Failed restoring mixer solo/mute state", exc_info=True)
+
+
+def _apply_eq2_limiter_plan(
+    client,
+    plan: dict[str, Any],
+    track: int,
+    auto_load: bool,
+    load_effect,
+    *,
+    apply_width: bool = False,
+) -> dict[str, Any]:
     """Write one `plan_eq2_limiter_iteration` result to the EQ 2 and limiter on `track`.
 
     Uses the last Fruity Limiter on the track and the last Fruity Parametric EQ 2 before
-    it. Returns the keys `mixer_fit_eq2_master(apply=True)` adds to the plan.
+    it. Delegates parameter writes (including calibrated `Band N width` when
+    `apply_width=True`) to `ears_pro.apply_eq2_plan_live` under a scoped mix checkpoint.
     """
     from .. import ears_pro
 
@@ -724,56 +1189,25 @@ def _apply_eq2_limiter_plan(client, plan: dict[str, Any], track: int, auto_load:
                 f"edited EQ slot {eq_slot} and limiter slot {limiter_slot}."
             )
 
-        def write_all(plugin: str, slot: int, targets: dict[str, Any], band: int | None) -> list[dict[str, Any]]:
-            loc = {"index": track, "slot": slot, "location": "mixer"}
-            rows = []
-            for name, target in targets.items():
-                row: dict[str, Any] = {"plugin": plugin, "slot": slot, "param": name,
-                                       "target": target if isinstance(target, str) else target["display"]}
-                if band is not None:
-                    row["band"] = band
-                try:
-                    found = client.call("plugins.findParam", **loc, name_contains=name)
-                    matches = [m for m in found.get("matches") or []
-                               if str(m.get("name", "")).casefold() == name.casefold()]
-                    if len(matches) != 1:
-                        row.update({"verified": False, "error": "No unique parameter with this name"})
-                    else:
-                        written = fx_chains.write_parameter(client, loc, matches[0]["idx"], target)
-                        row.update({"verified": bool(written.get("verified")),
-                                    "value_string": (written.get("readback") or {}).get(
-                                        "value_string", written.get("value_string"))})
-                        if written.get("clamped"):
-                            row["clamped"] = True
-                        if written.get("error"):
-                            row["error"] = written["error"]
-                except Exception as exc:  # noqa: BLE001 - one failed write must not hide the others
-                    row.update({"verified": False, "error": str(exc)})
-                rows.append(row)
-            return rows
-
-        for edit in eq_edits:
-            band = int(edit["band"])
-            targets: dict[str, Any] = {}
-            shape = _EQ2_SHAPES.get(str(edit.get("shape")))
-            if shape:
-                targets[f"Band {band} type"] = fx_chains.normalized(*shape)
-            targets[f"Band {band} freq"] = f"{float(edit['freq_hz']):g} Hz"
-            targets[f"Band {band} level"] = f"{float(edit['gain_db']):g} dB"
-            edits.extend(write_all(ears_pro.EQ2_PLUGIN, eq_slot, targets, band))
-        if eq_edits:
+        live_res = ears_pro.apply_eq2_plan_live(
+            client,
+            plan,
+            track=track,
+            eq_slot=eq_slot,
+            limiter_slot=limiter_slot,
+            apply_width=apply_width,
+            apply_limiter=True,
+            auto_load_plugins=False,
+            save_undo=False,
+        )
+        edits = list(live_res.get("applied_edits") or [])
+        if eq_edits and not apply_width:
             warnings.append(EQ2_WIDTH_NOTE)
-        elif eq_slot > limiter_slot:
+        elif not eq_edits and eq_slot > limiter_slot:
             warnings.append(
                 f"The EQ (slot {eq_slot}) sits after the limiter (slot {limiter_slot}); it was not edited, "
                 "but move it before the limiter before applying EQ changes."
             )
-
-        limiter = plan["limiter"]
-        # A silent bounce has no measured peak: the planner says to leave the limiter alone.
-        if limiter.get("intersample_overshoot_db") is not None:
-            edits.extend(write_all(ears_pro.LIMITER_PLUGIN, limiter_slot,
-                                   {"Limiter ceiling": f"{float(limiter['ceiling_db']):g} dB"}, None))
     except Exception as exc:  # noqa: BLE001 - keep the checkpoint in the answer whatever failed after it
         return {**out, "ok": False, "applied": applied_any(), "applied_edits": edits,
                 "error": f"{type(exc).__name__}: {exc}",
@@ -788,6 +1222,7 @@ def _apply_eq2_limiter_plan(client, plan: dict[str, Any], track: int, auto_load:
                     "limiter": {"plugin": ears_pro.LIMITER_PLUGIN, "slot": limiter_slot,
                                 "loaded": ears_pro.LIMITER_PLUGIN in loaded}},
         "applied_edits": edits,
+        "width_applied": bool(apply_width and eq_edits),
     })
     if failed:
         out["error"] = f"{len(failed)} of {len(edits)} parameter writes were not verified"
@@ -991,6 +1426,7 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
         dst_track: Annotated[int | None, Field(description="Required route destination index, from 0 (Master) through the last insert.")] = None,
         enabled: Annotated[bool, Field(description="Enable routes when True and disconnect them when False. Applies only to route edits.")] = True,
         dry_run: Annotated[bool, Field(description="Preview the matched tracks and ordered edits without changing the mix when True.")] = False,
+        ctx: Context | None = None,
     ) -> dict[str, Any]:
         """Mute, audition, color or route a set of Mixer tracks by index or name.
 
@@ -1044,6 +1480,14 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
         response = {"action": action, "dry_run": dry_run, "matched": matched, "plan": edits}
         if dry_run or not edits:
             return {**response, "ok": True, "results": []}
+        if ctx is not None:
+            confirm = _confirm_destructive_action(
+                ctx,
+                message=f"Apply mixer bulk '{action}' across {len(matched)} track(s) ({len(edits)} edit(s))?",
+                summary={"action": action, "matched_count": len(matched), "edit_count": len(edits)},
+            )
+            if not confirm.get("approved"):
+                return {**response, "ok": False, "cancelled": True, "elicitation": confirm, "results": []}
         client.call("project.saveUndo", name=f"fLMCP bulk {action}")
         if action == "solo":
             results = _run_edits(client, edits[:1])
@@ -1060,6 +1504,7 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
         color_by_role: Annotated[bool, Field(description="Assign consistent colors to inserts recognized as drums, bass, vocals, synths, or effects.")] = True,
         create_buses: Annotated[bool, Field(description="Create role buses for groups of at least two eligible inserts feeding Master directly.")] = False,
         dry_run: Annotated[bool, Field(description="Return the routing, naming, and color plan without edits by default. Set False to checkpoint and apply.")] = True,
+        ctx: Context | None = None,
     ) -> dict[str, Any]:
         """Organize the mix by assigning audio channels to unused inserts, naming tracks, coloring roles and optionally building buses.
 
@@ -1088,6 +1533,21 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
                     "buses": buses, "notes": notes}
         if dry_run or not plan:
             return response
+        if ctx is not None:
+            confirm = _confirm_destructive_action(
+                ctx,
+                message=(
+                    f"Organize mixer: {len(plan)} edit(s), {len(assignments)} channel assignment(s), "
+                    f"and {len(buses)} bus(es)?"
+                ),
+                summary={
+                    "edit_count": len(plan),
+                    "channel_assignments": len(assignments),
+                    "buses": len(buses),
+                },
+            )
+            if not confirm.get("approved"):
+                return {**response, "ok": False, "cancelled": True, "elicitation": confirm, "results": []}
         checkpoint = mix_session.automatic_name("pre-organize")
         affected_tracks = sorted({
             v for op in plan for k in ("track", "src_track", "dst_track")
@@ -1372,6 +1832,7 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
             float | None,
             Field(description="Optional 1-based exclusive end bar on the Playlist to loop during auditioning (must exceed `start_bar`)."),
         ] = None,
+        ctx: Context | None = None,
     ) -> dict[str, Any]:
         """Monitor FL Studio playback for 1–120 seconds and return the maximum held peak (dBFS) per Mixer track.
 
@@ -1381,7 +1842,7 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
         starts/stops playback and restores original playhead, loop mode, and Playlist selection.
         """
         with _section(start_bar, end_bar) as (section, was_playing):
-            held, names, samples, started = _watch_peaks(seconds, play or was_playing)
+            held, names, samples, started = _watch_peaks(seconds, play or was_playing, ctx=ctx)
         tracks = [{"track": t, "name": names.get(t), "peak": round(v, 4),
                    "peak_db": mix_doctor.to_db(v), "clipping": v >= mix_doctor.CLIP}
                   for t, v in sorted(held.items(), key=lambda kv: -kv[1])]
@@ -1877,6 +2338,14 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
             str | None,
             Field(description="Optional case-insensitive output/input device name substring (see `audio_list_loopback_devices`)."),
         ] = None,
+        strict_fl_only: Annotated[
+            bool,
+            Field(description="If True, require process-isolated FL-only live audio capture and refuse desktop/browser loopback fallback (default False)."),
+        ] = False,
+        include_media: Annotated[
+            bool,
+            Field(description="If True (default), attach a playable audio preview entry via MCP `_media` for clients supporting inline `AudioContent`."),
+        ] = True,
     ) -> dict[str, Any]:
         """Audition the live FL Studio mix without closing FL Studio and return full BS.1770 loudness, true peak, tonal balance, and stereo metrics.
 
@@ -1885,10 +2354,10 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
         on Windows with FL Studio ASIO, native macOS 14.2+ CoreAudio Process Tap isolating FL
         Studio, or a virtual loopback input like BlackHole), restores the transport, and analyzes
         the recording with optional `reference_path` comparison. Passing `output_path` writes/overwrites
-        a `.wav` file on disk. Use `mixer_peak_watch` when you only need per-track linear peak meters.
+        a `.wav` file on disk. Pass `strict_fl_only=True` to forbid desktop fallback and surface
+        `capture_provenance`. Use `mixer_peak_watch` when you only need per-track linear peak meters.
         """
         import importlib.util
-        from ..live_audio import capture_live
 
         missing = [pkg for pkg in ("numpy", "scipy", "soundfile") if importlib.util.find_spec(pkg) is None]
         if missing:
@@ -1899,31 +2368,127 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
             raise ValueError("seconds must be finite and between 0.5 and 60.0")
 
         client = get_client()
-        started = False
-        with _section(start_bar, end_bar) as (section, _was_playing):
-            if not client.call("transport.status").get("is_playing"):
-                client.call("transport.start")
-                started = True
-                time.sleep(0.08)
-            try:
-                cap = capture_live(seconds, output_path=output_path, backend=backend, device=device)
-            finally:
-                if started:
-                    client.call("transport.stop")
+        cap, section, started = _capture_live_section(
+            client,
+            seconds,
+            start_bar=start_bar,
+            end_bar=end_bar,
+            output_path=output_path,
+            backend=backend,
+            device=device,
+            strict_fl_only=strict_fl_only,
+        )
 
         wav = Path(cap["path"])
         out: dict[str, Any] = {"ok": True, "section": section, "started_playback": started, "capture": cap}
+        if isinstance(cap.get("capture_provenance"), dict):
+            out["capture_provenance"] = cap["capture_provenance"]
         try:
             from ..loudness import compare, report
             out["loudness"] = report(str(wav), target_lufs)
             session_console.record_meters(out["loudness"])  # feeds the Session Console gauges
             if reference_path is not None:
                 out["reference_comparison"] = compare(str(wav), reference_path)
+            if include_media and wav.is_file() and wav.stat().st_size > 0:
+                # Retain a bounded PCM16 preview before deleting temporary raw captures so
+                # `_meta.py`'s `rich_media` wrapper can encode inline `AudioContent`.
+                if cap.get("temporary"):
+                    preview_wav = _retain_audio_preview(wav, "listen")
+                    if preview_wav is not None:
+                        out["_media"] = [mcp_ux.make_media_entry("audio", preview_wav, label="Live Mix Listen")]
+                elif mcp_ux.encode_audio_clip_wav(wav, max_sec=15.0) is not None:
+                    out["_media"] = [mcp_ux.make_media_entry("audio", wav, label="Live Mix Listen")]
+                else:
+                    preview_wav = _retain_audio_preview(wav, "listen")
+                    media_path = preview_wav if preview_wav is not None else wav
+                    out["_media"] = [mcp_ux.make_media_entry("audio", media_path, label="Live Mix Listen")]
         finally:
             if cap.get("temporary"):
                 wav.unlink(missing_ok=True)
                 cap["path"] = None
         return out
+
+    def _compare_masking_impl(
+        track_a: int,
+        track_b: int,
+        *,
+        seconds: float,
+        start_bar: float | None,
+        end_bar: float | None,
+        backend: str,
+        device: str | None,
+        strict_fl_only: bool = False,
+        retain_preview_slug: str | None = None,
+    ) -> tuple[dict[str, Any], Path | None]:
+        import importlib.util
+        from ..live_audio import analyze_masking
+
+        if track_a == track_b or track_a <= 0 or track_b <= 0:
+            raise ValueError("track_a and track_b must be distinct insert track indices (>= 1)")
+        if not math.isfinite(seconds) or not 0.5 <= seconds <= 30.0:
+            raise ValueError("seconds must be finite and between 0.5 and 30.0")
+        missing = [pkg for pkg in ("numpy", "scipy", "soundfile") if importlib.util.find_spec(pkg) is None]
+        if missing:
+            return {
+                "ok": False,
+                "error": f"missing optional audio dependencies ({', '.join(missing)}). Install with: pip install \"flmcp-studio[audio]\"",
+            }, None
+
+        client = get_client()
+        layout = client.call("mixer.allTracks", include_empty=True).get("tracks") or []
+        by_idx = {t["index"]: t for t in layout}
+        if track_a not in by_idx or track_b not in by_idx:
+            raise ValueError("track_a or track_b is out of range for this project's Mixer")
+        label_a = by_idx[track_a].get("name") or f"Insert {track_a}"
+        label_b = by_idx[track_b].get("name") or f"Insert {track_b}"
+        orig_states = {t["index"]: (bool(t.get("is_muted")), bool(t.get("is_solo"))) for t in layout}
+
+        last_soloed: int | None = None
+
+        def _capture_solo(track_idx: int) -> dict[str, Any]:
+            nonlocal last_soloed
+            client.call("mixer.solo", track=track_idx, solo=True)
+            last_soloed = track_idx
+            cap, _, _ = _capture_live_section(
+                client,
+                seconds,
+                start_bar=start_bar,
+                end_bar=end_bar,
+                backend=backend,
+                device=device,
+                strict_fl_only=strict_fl_only,
+            )
+            return cap
+
+        cap_a: dict[str, Any] | None = None
+        cap_b: dict[str, Any] | None = None
+        preview_path: Path | None = None
+        try:
+            cap_a = _capture_solo(track_a)
+            cap_b = _capture_solo(track_b)
+            report = analyze_masking(cap_a["path"], cap_b["path"], label_a=label_a, label_b=label_b)
+            report["track_a"] = track_a
+            report["track_b"] = track_b
+            report["seconds_per_track"] = seconds
+            report["silent_a"] = bool(cap_a.get("silent_capture"))
+            report["silent_b"] = bool(cap_b.get("silent_capture"))
+            if isinstance(cap_a.get("capture_provenance"), dict) or isinstance(cap_b.get("capture_provenance"), dict):
+                report["capture_provenance"] = {
+                    "track_a": cap_a.get("capture_provenance"),
+                    "track_b": cap_b.get("capture_provenance"),
+                }
+            if retain_preview_slug is not None:
+                preview_path = _retain_mixed_audio_preview(
+                    cap_a.get("path"), cap_b.get("path"), retain_preview_slug,
+                )
+            return report, preview_path
+        finally:
+            # Clear the active solo (even if capture failed on track_a) and restore mute/solo flags.
+            if last_soloed is not None:
+                _restore_solo_mute(client, orig_states, last_soloed)
+            for cap in (cap_a, cap_b):
+                if cap and cap.get("path"):
+                    Path(cap["path"]).unlink(missing_ok=True)
 
     @tools.read("Compare Spectral Masking Between Two Tracks")
     def mixer_compare_masking(
@@ -1955,6 +2520,10 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
             str | None,
             Field(description="Optional case-insensitive loopback/input device name substring (see `audio_list_loopback_devices`)."),
         ] = None,
+        strict_fl_only: Annotated[
+            bool,
+            Field(description="If True, require process-isolated FL-only live audio capture and refuse desktop/browser fallback (default False)."),
+        ] = False,
     ) -> dict[str, Any]:
         """Solo two Mixer tracks one after another, capture their live audio, and detect real per-band spectral masking clashes (20 Hz–16 kHz).
 
@@ -1963,76 +2532,17 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
         bands and reports actionable EQ carving or sidechain ducking suggestions. Automatically
         restores original solo/mute states and transport position afterward.
         """
-        import importlib.util
-        from ..live_audio import analyze_masking, capture_live
-
-        if track_a == track_b or track_a <= 0 or track_b <= 0:
-            raise ValueError("track_a and track_b must be distinct insert track indices (>= 1)")
-        if not math.isfinite(seconds) or not 0.5 <= seconds <= 30.0:
-            raise ValueError("seconds must be finite and between 0.5 and 30.0")
-        missing = [pkg for pkg in ("numpy", "scipy", "soundfile") if importlib.util.find_spec(pkg) is None]
-        if missing:
-            return {"ok": False, "error": f"missing optional audio dependencies ({', '.join(missing)}). Install with: pip install \"flmcp-studio[audio]\""}
-
-        client = get_client()
-        layout = client.call("mixer.allTracks", include_empty=True).get("tracks") or []
-        by_idx = {t["index"]: t for t in layout}
-        if track_a not in by_idx or track_b not in by_idx:
-            raise ValueError("track_a or track_b is out of range for this project's Mixer")
-        label_a = by_idx[track_a].get("name") or f"Insert {track_a}"
-        label_b = by_idx[track_b].get("name") or f"Insert {track_b}"
-        orig_states = {t["index"]: (bool(t.get("is_muted")), bool(t.get("is_solo"))) for t in layout}
-
-        last_soloed: int | None = None
-
-        def _capture_solo(track_idx: int) -> dict[str, Any]:
-            nonlocal last_soloed
-            client.call("mixer.solo", track=track_idx, solo=True)
-            last_soloed = track_idx
-            started = False
-            with _section(start_bar, end_bar) as (_, _was_playing):
-                if not client.call("transport.status").get("is_playing"):
-                    client.call("transport.start")
-                    started = True
-                    time.sleep(0.08)
-                try:
-                    return capture_live(seconds, backend=backend, device=device)
-                finally:
-                    if started:
-                        client.call("transport.stop")
-
-        cap_a: dict[str, Any] | None = None
-        cap_b: dict[str, Any] | None = None
-        try:
-            cap_a = _capture_solo(track_a)
-            cap_b = _capture_solo(track_b)
-            report = analyze_masking(cap_a["path"], cap_b["path"], label_a=label_a, label_b=label_b)
-            report["track_a"] = track_a
-            report["track_b"] = track_b
-            report["seconds_per_track"] = seconds
-            report["silent_a"] = bool(cap_a.get("silent_capture"))
-            report["silent_b"] = bool(cap_b.get("silent_capture"))
-            return report
-        finally:
-            # Clear the active solo (even if capture failed on track_a) and restore mute/solo flags.
-            if last_soloed is not None:
-                try:
-                    client.call("mixer.solo", track=last_soloed, solo=False)
-                    restore_edits = [
-                        ("mixer.solo", {"track": idx, "solo": True})
-                        for idx, (_muted, soloed) in orig_states.items() if soloed
-                    ]
-                    restore_edits.extend(
-                        ("mixer.mute", {"track": idx, "muted": muted})
-                        for idx, (muted, _soloed) in orig_states.items()
-                    )
-                    for offset in range(0, len(restore_edits), 16):
-                        client.call_batch(restore_edits[offset : offset + 16])
-                except Exception:
-                    pass
-            for cap in (cap_a, cap_b):
-                if cap and cap.get("path"):
-                    Path(cap["path"]).unlink(missing_ok=True)
+        report, _ = _compare_masking_impl(
+            track_a,
+            track_b,
+            seconds=seconds,
+            start_bar=start_bar,
+            end_bar=end_bar,
+            backend=backend,
+            device=device,
+            strict_fl_only=strict_fl_only,
+        )
+        return report
 
     @tools.write("Setup Sidechain Compression", destructive=True)
     def mixer_setup_sidechain(
@@ -2325,6 +2835,11 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
             bool,
             Field(description="If True (default), capture once, score against the target, and preview the exact planned Master adjustments without editing FL Studio; set False to run the closed-loop convergence engine."),
         ] = True,
+        strict_fl_only: Annotated[
+            bool,
+            Field(description="If True, require process-isolated FL-only live audio capture and refuse desktop/browser fallback (default False)."),
+        ] = False,
+        ctx: Context | None = None,
     ) -> dict[str, Any]:
         """Run a closed-loop live Measure -> Adjust -> Re-Measure mastering pass on the Master track toward a reference audio file or genre profile.
 
@@ -2333,8 +2848,9 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
         profiles (`modern_trap`, `dnb`, `streaming_pop`, `house_club`, `lofi_chill`,
         `hiphop_boom_bap`, `rock_master`), applies changes under a scoped Master checkpoint,
         and re-measures after each iteration. Automatically rolls back to the best-scoring
-        checkpoint if True Peak exceeds `ceiling_dbtp` or composite error worsens. Always
-        preview with `dry_run=True` first; requires `[audio]` extras for BS.1770 analysis.
+        checkpoint if True Peak exceeds `ceiling_dbtp` or composite error worsens. Records
+        before/after A/B audio to the Session Console and MCP `_media` when captures exist.
+        Always preview with `dry_run=True` first; requires `[audio]` extras for BS.1770 analysis.
         """
         if not 1 <= max_iterations <= 4:
             raise ValueError("max_iterations must be between 1 and 4")
@@ -2348,6 +2864,11 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
             ceiling_dbtp=ceiling_dbtp,
         )
         client = get_client()
+        forwarder = mcp_ux.make_progress_forwarder(ctx)
+
+        def _prog(fraction: float, message: str) -> None:
+            if forwarder is not None:
+                forwarder(fraction, message)
 
         def _read_master_state() -> tuple[list[dict[str, Any]], float, float]:
             info = client.call("mixer.trackInfo", track=0)
@@ -2358,162 +2879,210 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
             return eq_bands, vol_db, stereo_sep
 
         def _measure_now() -> dict[str, Any]:
-            res = mixer_listen(
+            return mixer_listen(
                 seconds=seconds,
                 start_bar=start_bar,
                 end_bar=end_bar,
                 target_lufs=target.integrated_lufs,
                 backend=backend,
                 device=device,
+                strict_fl_only=strict_fl_only,
+                include_media=True,
             )
-            return res
 
-        first_listen = _measure_now()
-        if not first_listen.get("ok"):
-            return first_listen
-        measured = first_listen["loudness"]
-        eq_bands, vol_db, stereo_sep = _read_master_state()
-        first_plan = mix_converge.plan_master_iteration(
-            measured, target, eq_bands, vol_db, stereo_sep,
-            adjust_eq=adjust_eq, adjust_gain=adjust_gain, adjust_stereo=adjust_stereo,
-        )
-        if not first_plan.get("has_signal"):
-            return {
-                "ok": False,
-                "dry_run": dry_run,
-                "error": "Captured silence — no measurable mix loudness or spectral energy.",
-                "hint": "Make sure FL Studio has audible tracks in the selected bar range and live loopback is active.",
-                "baseline_score": first_plan["scored"],
-            }
+        def _media_path(listen_res: dict[str, Any]) -> Path | None:
+            entries = listen_res.get("_media") or []
+            if entries and isinstance(entries[0], dict) and entries[0].get("path"):
+                p = Path(str(entries[0]["path"]))
+                return p if p.is_file() else None
+            return None
 
-        if dry_run or first_plan["converged"] or not first_plan["actions"]:
-            return {
+        try:
+            _prog(0.1, f"Capturing baseline mix for {target.label}")
+            first_listen = _measure_now()
+            if not first_listen.get("ok"):
+                return first_listen
+            measured = first_listen["loudness"]
+            before_media = _media_path(first_listen)
+            eq_bands, vol_db, stereo_sep = _read_master_state()
+            first_plan = mix_converge.plan_master_iteration(
+                measured, target, eq_bands, vol_db, stereo_sep,
+                adjust_eq=adjust_eq, adjust_gain=adjust_gain, adjust_stereo=adjust_stereo,
+            )
+            if not first_plan.get("has_signal"):
+                return {
+                    "ok": False,
+                    "dry_run": dry_run,
+                    "error": "Captured silence — no measurable mix loudness or spectral energy.",
+                    "hint": "Make sure FL Studio has audible tracks in the selected bar range and live loopback is active.",
+                    "baseline_score": first_plan["scored"],
+                }
+
+            if dry_run or first_plan["converged"] or not first_plan["actions"]:
+                _prog(1.0, "Reference match preview ready")
+                preview_out: dict[str, Any] = {
+                    "ok": True,
+                    "dry_run": dry_run,
+                    "target": {
+                        "label": target.label,
+                        "integrated_lufs": target.integrated_lufs,
+                        "ceiling_dbtp": target.true_peak_ceiling_dbtp,
+                        "width_side_mid": target.width_side_mid,
+                        "bands_relative_db": target.bands_relative_db,
+                    },
+                    "baseline_score": first_plan["scored"],
+                    "converged": first_plan["converged"],
+                    "planned_actions": first_plan["actions"],
+                    "available_profiles": sorted(mix_converge.GENRE_PROFILES),
+                }
+                if isinstance(first_listen.get("capture_provenance"), dict):
+                    preview_out["capture_provenance"] = first_listen["capture_provenance"]
+                return preview_out
+
+            initial_cp = mix_session.automatic_name("pre-match-ref")
+            mix_session.save(initial_cp, track_indices=[0], include_plugin_params=False)
+            best_cp = initial_cp
+            best_error = first_plan["scored"]["composite_error"]
+            best_tp_excess = float(first_plan["scored"].get("true_peak_excess_db") or 0.0)
+            best_after_media: Path | None = None
+            best_after_loudness: dict[str, Any] | None = None
+            iterations: list[dict[str, Any]] = []
+            rolled_back = False
+            cur_plan = first_plan
+
+            try:
+                client.call("project.saveUndo", name=f"fLMCP auto-match {target.label}")
+                for step_num in range(1, max_iterations + 1):
+                    actions = cur_plan["actions"]
+                    if not actions:
+                        break
+                    _prog(
+                        0.15 + 0.75 * ((step_num - 0.5) / max_iterations),
+                        f"Iteration {step_num}/{max_iterations}: applying Master adjustments",
+                    )
+                    applied_log = []
+                    for act in actions:
+                        if act["kind"] == "eq_band":
+                            res_a = mixer_set_eq_band(track=0, band=act["band"], gain_db=act["after_db"], freq_hz=act["freq_hz"])
+                        elif act["kind"] == "master_volume_db":
+                            res_a = mixer_set_volume_db(track=0, db=act["after_db"])
+                        elif act["kind"] == "stereo_separation":
+                            res_a = mixer_set_stereo_separation(track=0, separation=act["after"])
+                        else:
+                            res_a = {"ok": True}
+                        if isinstance(res_a, dict) and res_a.get("ok") is False:
+                            raise RuntimeError(str(res_a.get("error") or f"Master edit failed: {act['kind']}"))
+                        applied_log.append(act)
+
+                    _prog(
+                        0.15 + 0.75 * (step_num / max_iterations),
+                        f"Iteration {step_num}/{max_iterations}: re-measuring live mix",
+                    )
+                    re_listen = _measure_now()
+                    if not re_listen.get("ok"):
+                        mix_session.restore(best_cp)
+                        rolled_back = True
+                        iterations.append({"iteration": step_num, "actions": applied_log, "error": re_listen.get("error"), "rolled_back": True})
+                        break
+
+                    after_measured = re_listen["loudness"]
+                    eq_bands, vol_db, stereo_sep = _read_master_state()
+                    next_plan = mix_converge.plan_master_iteration(
+                        after_measured, target, eq_bands, vol_db, stereo_sep,
+                        adjust_eq=adjust_eq, adjust_gain=adjust_gain, adjust_stereo=adjust_stereo,
+                    )
+                    after_err = next_plan["scored"]["composite_error"]
+                    after_tp_excess = float(next_plan["scored"].get("true_peak_excess_db") or 0.0)
+                    tp_violated = after_tp_excess > 0.15 and after_tp_excess > best_tp_excess
+                    improved = bool(next_plan.get("has_signal")) and (after_err < best_error - 0.05) and not tp_violated
+                    iter_entry: dict[str, Any] = {
+                        "iteration": step_num,
+                        "actions": applied_log,
+                        "score_before": cur_plan["scored"],
+                        "score_after": next_plan["scored"],
+                        "improved": improved,
+                    }
+                    if tp_violated:
+                        iter_entry["true_peak_rollback"] = True
+                    if improved:
+                        best_error = after_err
+                        best_tp_excess = after_tp_excess
+                        best_after_media = _media_path(re_listen)
+                        best_after_loudness = after_measured
+                        iter_cp = mix_session.automatic_name(f"match-iter-{step_num}")
+                        mix_session.save(iter_cp, track_indices=[0], include_plugin_params=False)
+                        best_cp = iter_cp
+                        iterations.append(iter_entry)
+                        cur_plan = next_plan
+                        if next_plan["converged"]:
+                            break
+                    else:
+                        mix_session.restore(best_cp)
+                        rolled_back = True
+                        iter_entry["rolled_back_to"] = best_cp
+                        iterations.append(iter_entry)
+                        break
+            except Exception as exc:
+                rollback_ok = False
+                rollback_error: str | None = None
+                try:
+                    rb = mix_session.restore(best_cp)
+                    rollback_ok = bool(rb.get("ok", True)) if isinstance(rb, dict) else True
+                    if not rollback_ok and isinstance(rb, dict):
+                        rollback_error = str(rb.get("error") or "checkpoint restore failed")
+                except Exception as rb_exc:
+                    rollback_error = str(rb_exc)
+                out: dict[str, Any] = {
+                    "ok": False,
+                    "dry_run": False,
+                    "checkpoint": initial_cp,
+                    "best_checkpoint": best_cp,
+                    "rolled_back": rollback_ok,
+                    "error": str(exc),
+                    "iterations": iterations,
+                }
+                if rollback_error is not None:
+                    out["rollback_error"] = rollback_error
+                return out
+
+            _prog(1.0, "Reference match complete" if not rolled_back else "Rolled back to best checkpoint")
+            final_out: dict[str, Any] = {
                 "ok": True,
-                "dry_run": dry_run,
+                "dry_run": False,
+                "checkpoint": initial_cp,
+                "best_checkpoint": best_cp,
+                "rolled_back": rolled_back,
                 "target": {
                     "label": target.label,
                     "integrated_lufs": target.integrated_lufs,
                     "ceiling_dbtp": target.true_peak_ceiling_dbtp,
-                    "width_side_mid": target.width_side_mid,
-                    "bands_relative_db": target.bands_relative_db,
                 },
-                "baseline_score": first_plan["scored"],
-                "converged": first_plan["converged"],
-                "planned_actions": first_plan["actions"],
-                "available_profiles": sorted(mix_converge.GENRE_PROFILES),
-            }
-
-        initial_cp = mix_session.automatic_name("pre-match-ref")
-        mix_session.save(initial_cp, track_indices=[0], include_plugin_params=False)
-        best_cp = initial_cp
-        best_error = first_plan["scored"]["composite_error"]
-        best_tp_excess = float(first_plan["scored"].get("true_peak_excess_db") or 0.0)
-        iterations: list[dict[str, Any]] = []
-        rolled_back = False
-        cur_plan = first_plan
-
-        try:
-            client.call("project.saveUndo", name=f"fLMCP auto-match {target.label}")
-            for step_num in range(1, max_iterations + 1):
-                actions = cur_plan["actions"]
-                if not actions:
-                    break
-                applied_log = []
-                for act in actions:
-                    if act["kind"] == "eq_band":
-                        res_a = mixer_set_eq_band(track=0, band=act["band"], gain_db=act["after_db"], freq_hz=act["freq_hz"])
-                    elif act["kind"] == "master_volume_db":
-                        res_a = mixer_set_volume_db(track=0, db=act["after_db"])
-                    elif act["kind"] == "stereo_separation":
-                        res_a = mixer_set_stereo_separation(track=0, separation=act["after"])
-                    else:
-                        res_a = {"ok": True}
-                    if isinstance(res_a, dict) and res_a.get("ok") is False:
-                        raise RuntimeError(str(res_a.get("error") or f"Master edit failed: {act['kind']}"))
-                    applied_log.append(act)
-
-                re_listen = _measure_now()
-                if not re_listen.get("ok"):
-                    mix_session.restore(best_cp)
-                    rolled_back = True
-                    iterations.append({"iteration": step_num, "actions": applied_log, "error": re_listen.get("error"), "rolled_back": True})
-                    break
-
-                after_measured = re_listen["loudness"]
-                eq_bands, vol_db, stereo_sep = _read_master_state()
-                next_plan = mix_converge.plan_master_iteration(
-                    after_measured, target, eq_bands, vol_db, stereo_sep,
-                    adjust_eq=adjust_eq, adjust_gain=adjust_gain, adjust_stereo=adjust_stereo,
-                )
-                after_err = next_plan["scored"]["composite_error"]
-                after_tp_excess = float(next_plan["scored"].get("true_peak_excess_db") or 0.0)
-                tp_violated = after_tp_excess > 0.15 and after_tp_excess > best_tp_excess
-                improved = bool(next_plan.get("has_signal")) and (after_err < best_error - 0.05) and not tp_violated
-                iter_entry: dict[str, Any] = {
-                    "iteration": step_num,
-                    "actions": applied_log,
-                    "score_before": cur_plan["scored"],
-                    "score_after": next_plan["scored"],
-                    "improved": improved,
-                }
-                if tp_violated:
-                    iter_entry["true_peak_rollback"] = True
-                if improved:
-                    best_error = after_err
-                    best_tp_excess = after_tp_excess
-                    iter_cp = mix_session.automatic_name(f"match-iter-{step_num}")
-                    mix_session.save(iter_cp, track_indices=[0], include_plugin_params=False)
-                    best_cp = iter_cp
-                    iterations.append(iter_entry)
-                    cur_plan = next_plan
-                    if next_plan["converged"]:
-                        break
-                else:
-                    mix_session.restore(best_cp)
-                    rolled_back = True
-                    iter_entry["rolled_back_to"] = best_cp
-                    iterations.append(iter_entry)
-                    break
-        except Exception as exc:
-            rollback_ok = False
-            rollback_error: str | None = None
-            try:
-                rb = mix_session.restore(best_cp)
-                rollback_ok = bool(rb.get("ok", True)) if isinstance(rb, dict) else True
-                if not rollback_ok and isinstance(rb, dict):
-                    rollback_error = str(rb.get("error") or "checkpoint restore failed")
-            except Exception as rb_exc:
-                rollback_error = str(rb_exc)
-            out: dict[str, Any] = {
-                "ok": False,
-                "dry_run": False,
-                "checkpoint": initial_cp,
-                "best_checkpoint": best_cp,
-                "rolled_back": rollback_ok,
-                "error": str(exc),
+                "baseline_error": first_plan["scored"]["composite_error"],
+                "final_error": best_error,
+                "error_reduction": round(first_plan["scored"]["composite_error"] - best_error, 3),
+                "converged": cur_plan["converged"] and not rolled_back,
                 "iterations": iterations,
             }
-            if rollback_error is not None:
-                out["rollback_error"] = rollback_error
-            return out
-
-        return {
-            "ok": True,
-            "dry_run": False,
-            "checkpoint": initial_cp,
-            "best_checkpoint": best_cp,
-            "rolled_back": rolled_back,
-            "target": {
-                "label": target.label,
-                "integrated_lufs": target.integrated_lufs,
-                "ceiling_dbtp": target.true_peak_ceiling_dbtp,
-            },
-            "baseline_error": first_plan["scored"]["composite_error"],
-            "final_error": best_error,
-            "error_reduction": round(first_plan["scored"]["composite_error"] - best_error, 3),
-            "converged": cur_plan["converged"] and not rolled_back,
-            "iterations": iterations,
-        }
+            if before_media is not None and best_after_media is not None:
+                ab = session_console.record_ab_audio(
+                    before_media,
+                    best_after_media,
+                    label=f"Auto-Match ({target.label})",
+                    before_lufs=measured.get("integrated_lufs"),
+                    after_lufs=(best_after_loudness or {}).get("integrated_lufs"),
+                    before_tp_db=measured.get("true_peak_dbtp"),
+                    after_tp_db=(best_after_loudness or {}).get("true_peak_dbtp"),
+                )
+                if ab is not None:
+                    final_out["ab_audio_recorded"] = True
+                final_out["_media"] = [
+                    mcp_ux.make_media_entry("audio", before_media, label="Before Auto-Match"),
+                    mcp_ux.make_media_entry("audio", best_after_media, label="After Auto-Match"),
+                ]
+            return final_out
+        finally:
+            if forwarder is not None:
+                forwarder.close()
 
     @tools.write("Auto-Unmask Two Clashing Tracks", destructive=True)
     def mixer_auto_unmask(
@@ -2561,125 +3130,165 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
             bool,
             Field(description="If True (default), measure spectral masking and preview the exact EQ cuts (and optional sidechain) without modifying FL Studio; set False to save a scoped checkpoint and apply."),
         ] = True,
+        strict_fl_only: Annotated[
+            bool,
+            Field(description="If True, require process-isolated FL-only live audio capture and refuse desktop/browser fallback (default False)."),
+        ] = False,
+        ctx: Context | None = None,
     ) -> dict[str, Any]:
         """Detect spectral clashes between two Mixer tracks via live loopback capture and automatically carve complementary EQ pockets on `secondary_track`.
 
         Runs `mixer_compare_masking` on `primary_track` vs. `secondary_track`, maps the worst
         competing bands onto `secondary_track`'s 3-band track EQ (and optionally wires gentle
         low-end sidechain ducking when clashes fall below 250 Hz), applies changes under a
-        scoped rollback checkpoint, and optionally re-measures to verify overlap reduction.
+        scoped rollback checkpoint, and optionally re-measures to verify overlap reduction
+        while recording before/after A/B audio to Session Console and MCP `_media`.
         Always preview with `dry_run=True` first.
         """
         if not math.isfinite(max_cut_db) or not 0.5 <= max_cut_db <= 9.0:
             raise ValueError("max_cut_db must be finite and between 0.5 and 9.0")
-        masking_before = mixer_compare_masking(
-            track_a=primary_track,
-            track_b=secondary_track,
-            seconds=seconds,
-            start_bar=start_bar,
-            end_bar=end_bar,
-            backend=backend,
-            device=device,
-        )
-        if not masking_before.get("ok"):
-            return masking_before
+        forwarder = mcp_ux.make_progress_forwarder(ctx)
 
-        client = get_client()
-        sec_eq = (client.call("mixer.getEQ", track=secondary_track) or {}).get("bands") or []
-        plan = mix_converge.plan_unmask_actions(
-            masking_before,
-            primary_track=primary_track,
-            secondary_track=secondary_track,
-            current_secondary_eq=sec_eq,
-            max_cut_db=max_cut_db,
-        )
-        if dry_run or (not plan["eq_cuts"] and not (apply_sidechain and plan["recommend_sidechain"])):
-            return {
-                **plan,
-                "dry_run": dry_run,
-                "apply_sidechain": apply_sidechain and plan["recommend_sidechain"],
-                "masking_before": {
-                    "overall_overlap": masking_before.get("overall_overlap"),
-                    "clashes": masking_before.get("clashes"),
-                },
-            }
+        def _prog(fraction: float, message: str) -> None:
+            if forwarder is not None:
+                forwarder(fraction, message)
 
-        checkpoint = mix_session.automatic_name("pre-unmask")
-        mix_session.save(
-            checkpoint,
-            track_indices=[primary_track, secondary_track],
-            include_plugin_params=bool(apply_sidechain and plan["recommend_sidechain"]),
-        )
-
-        applied_cuts = []
-        sidechain_result = None
-        masking_after = None
-        overlap_reduction = None
         try:
-            client.call("project.saveUndo", name=f"fLMCP unmask {primary_track}/{secondary_track}")
-            for cut in plan["eq_cuts"]:
-                res = mixer_set_eq_band(
-                    track=secondary_track,
-                    band=cut["band"],
-                    gain_db=cut["after_db"],
-                    freq_hz=cut["freq_hz"],
-                    bandwidth=cut["bandwidth"],
-                )
-                applied_cuts.append({**cut, "result": res})
+            _prog(0.1, f"Measuring spectral masking between tracks {primary_track} and {secondary_track}")
+            masking_before, before_preview = _compare_masking_impl(
+                primary_track,
+                secondary_track,
+                seconds=seconds,
+                start_bar=start_bar,
+                end_bar=end_bar,
+                backend=backend,
+                device=device,
+                strict_fl_only=strict_fl_only,
+                retain_preview_slug=None if dry_run else f"unmask-before-{primary_track}-{secondary_track}",
+            )
+            if not masking_before.get("ok"):
+                return masking_before
 
-            if apply_sidechain and plan["recommend_sidechain"]:
-                sc_plan = mix_macros.plan_sidechain(
-                    client, primary_track, secondary_track, style="gentle",
-                )
-                if sc_plan.get("ok"):
-                    sidechain_result = mix_macros.apply_sidechain(
-                        client, sc_plan, mixer_load_effect, mixer_set_slot,
+            client = get_client()
+            sec_eq = (client.call("mixer.getEQ", track=secondary_track) or {}).get("bands") or []
+            plan = mix_converge.plan_unmask_actions(
+                masking_before,
+                primary_track=primary_track,
+                secondary_track=secondary_track,
+                current_secondary_eq=sec_eq,
+                max_cut_db=max_cut_db,
+            )
+            if dry_run or (not plan["eq_cuts"] and not (apply_sidechain and plan["recommend_sidechain"])):
+                _prog(1.0, "Auto-unmask preview ready")
+                return {
+                    **plan,
+                    "dry_run": dry_run,
+                    "apply_sidechain": apply_sidechain and plan["recommend_sidechain"],
+                    "masking_before": {
+                        "overall_overlap": masking_before.get("overall_overlap"),
+                        "clashes": masking_before.get("clashes"),
+                    },
+                }
+
+            checkpoint = mix_session.automatic_name("pre-unmask")
+            mix_session.save(
+                checkpoint,
+                track_indices=[primary_track, secondary_track],
+                include_plugin_params=bool(apply_sidechain and plan["recommend_sidechain"]),
+            )
+
+            applied_cuts = []
+            sidechain_result = None
+            masking_after = None
+            after_preview: Path | None = None
+            overlap_reduction = None
+            try:
+                _prog(0.45, f"Applying {len(plan['eq_cuts'])} unmask EQ cut(s) on track {secondary_track}")
+                client.call("project.saveUndo", name=f"fLMCP unmask {primary_track}/{secondary_track}")
+                for cut in plan["eq_cuts"]:
+                    res = mixer_set_eq_band(
+                        track=secondary_track,
+                        band=cut["band"],
+                        gain_db=cut["after_db"],
+                        freq_hz=cut["freq_hz"],
+                        bandwidth=cut["bandwidth"],
                     )
-                else:
-                    sidechain_result = sc_plan
+                    applied_cuts.append({**cut, "result": res})
 
-            if verify:
-                masking_after = mixer_compare_masking(
-                    track_a=primary_track,
-                    track_b=secondary_track,
-                    seconds=seconds,
-                    start_bar=start_bar,
-                    end_bar=end_bar,
-                    backend=backend,
-                    device=device,
-                )
-                if masking_after.get("ok"):
-                    before_ov = float(masking_before.get("overall_overlap") or 0.0)
-                    after_ov = float(masking_after.get("overall_overlap") or 0.0)
-                    overlap_reduction = round(before_ov - after_ov, 3)
-        except Exception as exc:
-            return {
-                "ok": False,
+                if apply_sidechain and plan["recommend_sidechain"]:
+                    _prog(0.65, f"Setting up gentle sidechain {primary_track} -> {secondary_track}")
+                    sc_plan = mix_macros.plan_sidechain(
+                        client, primary_track, secondary_track, style="gentle",
+                    )
+                    if sc_plan.get("ok"):
+                        sidechain_result = mix_macros.apply_sidechain(
+                            client, sc_plan, mixer_load_effect, mixer_set_slot,
+                        )
+                    else:
+                        sidechain_result = sc_plan
+
+                if verify:
+                    _prog(0.75, "Re-measuring masking to verify overlap reduction")
+                    masking_after, after_preview = _compare_masking_impl(
+                        primary_track,
+                        secondary_track,
+                        seconds=seconds,
+                        start_bar=start_bar,
+                        end_bar=end_bar,
+                        backend=backend,
+                        device=device,
+                        strict_fl_only=strict_fl_only,
+                        retain_preview_slug=f"unmask-after-{primary_track}-{secondary_track}",
+                    )
+                    if masking_after.get("ok"):
+                        before_ov = float(masking_before.get("overall_overlap") or 0.0)
+                        after_ov = float(masking_after.get("overall_overlap") or 0.0)
+                        overlap_reduction = round(before_ov - after_ov, 3)
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "dry_run": False,
+                    "checkpoint": checkpoint,
+                    "primary_track": primary_track,
+                    "secondary_track": secondary_track,
+                    "applied_eq_cuts": applied_cuts,
+                    "sidechain": sidechain_result,
+                    "error": str(exc),
+                }
+
+            _prog(1.0, "Auto-unmask complete")
+            cuts_ok = all(not (isinstance(c.get("result"), dict) and c["result"].get("ok") is False) for c in applied_cuts)
+            sc_ok = sidechain_result is None or bool(sidechain_result.get("ok", True))
+            unmask_out: dict[str, Any] = {
+                "ok": cuts_ok and sc_ok,
                 "dry_run": False,
                 "checkpoint": checkpoint,
                 "primary_track": primary_track,
                 "secondary_track": secondary_track,
                 "applied_eq_cuts": applied_cuts,
                 "sidechain": sidechain_result,
-                "error": str(exc),
+                "overall_overlap_before": masking_before.get("overall_overlap"),
+                "overall_overlap_after": masking_after.get("overall_overlap") if masking_after else None,
+                "overlap_reduction": overlap_reduction,
+                "clashes_before": masking_before.get("clashes"),
+                "clashes_after": masking_after.get("clashes") if masking_after else None,
             }
-
-        cuts_ok = all(not (isinstance(c.get("result"), dict) and c["result"].get("ok") is False) for c in applied_cuts)
-        sc_ok = sidechain_result is None or bool(sidechain_result.get("ok", True))
-        return {
-            "ok": cuts_ok and sc_ok,
-            "dry_run": False,
-            "checkpoint": checkpoint,
-            "primary_track": primary_track,
-            "secondary_track": secondary_track,
-            "applied_eq_cuts": applied_cuts,
-            "sidechain": sidechain_result,
-            "overall_overlap_before": masking_before.get("overall_overlap"),
-            "overall_overlap_after": masking_after.get("overall_overlap") if masking_after else None,
-            "overlap_reduction": overlap_reduction,
-            "clashes_before": masking_before.get("clashes"),
-            "clashes_after": masking_after.get("clashes") if masking_after else None,
-        }
+            if before_preview is not None and after_preview is not None:
+                ab = session_console.record_ab_audio(
+                    before_preview,
+                    after_preview,
+                    label=f"Auto-Unmask (Track {primary_track} / {secondary_track})",
+                )
+                if ab is not None:
+                    unmask_out["ab_audio_recorded"] = True
+                unmask_out["_media"] = [
+                    mcp_ux.make_media_entry("audio", before_preview, label="Before Auto-Unmask"),
+                    mcp_ux.make_media_entry("audio", after_preview, label="After Auto-Unmask"),
+                ]
+            return unmask_out
+        finally:
+            if forwarder is not None:
+                forwarder.close()
 
     @tools.write("Fit & Apply 7-Band EQ2 & Limiter", destructive=True, idempotent=False)
     def mixer_fit_eq2_master(
@@ -2727,25 +3336,40 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
             bool,
             Field(description="With `apply=True`: if True, load a missing Fruity Parametric EQ 2 or Fruity Limiter into the track's next free FX slot; if False (default), report the missing plugin and change nothing."),
         ] = False,
+        apply_width: Annotated[
+            bool,
+            Field(description="With `apply=True`: if True, also write calibrated `Band N width` (Q) targets safely clamped to PEQ2's safe range; False (default) preserves legacy 3-param-per-band behavior."),
+        ] = False,
+        max_iterations: Annotated[
+            int,
+            Field(description="With `apply=True`: 1 (default) applies one single-step plan from `audio_path`; 2..8 runs closed-loop multi-iteration live convergence (`ears_pro.converge_eq2_master`) with automatic best-checkpoint rollback and before/after A/B audio."),
+        ] = 1,
+        seconds: Annotated[
+            float,
+            Field(description="Live loopback re-capture duration in seconds used between steps when `apply=True` and `max_iterations > 1` (0.5..30.0, default 4.0)."),
+        ] = 4.0,
+        strict_fl_only: Annotated[
+            bool,
+            Field(description="When `apply=True` and `max_iterations > 1`, require process-isolated FL-only live audio capture (default False)."),
+        ] = False,
+        ctx: Context | None = None,
     ) -> dict[str, Any]:
-        """Plan, and optionally apply, one closed-loop mastering step: 7-band Fruity Parametric EQ 2 edits plus a Fruity Limiter ceiling that move a bounce toward a genre or reference curve.
+        """Plan, and optionally apply, closed-loop 7-band Fruity Parametric EQ 2 + Fruity Limiter mastering toward a genre or reference curve.
 
         With `apply=False` (default) this is an offline plan with no FL edits: apply `eq.edits`
-        and `limiter.ceiling_db` yourself (`plugin_set_param_value`), or call again with
-        `apply=True`. Applying saves a `pre-eq2-master-...` mix checkpoint of `master_track`,
-        then sets each edited band's type, frequency (Hz) and level (dB) on the last
-        Parametric EQ 2 before the track's last Fruity Limiter, and the limiter's ceiling (dB).
-        It returns the plan plus `applied`, `checkpoint` and `applied_edits` (one row per
-        parameter with `verified`); `ok` is False when a write was not verified. Band widths
-        (`bw_q`) are not written. Plugins are matched by plugin name, not by `owned_eq_tag`.
-        When applying without `current_bands`/`current_limiter_ceiling_db`, the live band
-        frequencies/levels and ceiling are read from FL first (`live_state`). If the EQ sits
-        after the limiter, nothing is written and `ok` is False. Re-render, then pass `eq.bands` as `current_bands` and `limiter.ceiling_db` as
-        `current_limiter_ceiling_db` until `converged`. Loudness is LUFS. Needs the `[audio]` extra.
+        and `limiter.ceiling_db` yourself, or call again with `apply=True`. Applying saves a
+        `pre-eq2-master-...` mix checkpoint of `master_track`, then writes each edited band's
+        type, frequency (Hz), level (dB), and (when `apply_width=True`) calibrated `Band N width`
+        on the last Parametric EQ 2 before the track's last Fruity Limiter, plus the limiter's
+        ceiling (dB). Pass `max_iterations > 1` with `apply=True` to run multi-step live
+        re-measurement convergence with automatic rollback and Session Console A/B audio.
+        Loudness is LUFS. Needs the `[audio]` extra.
         """
         missing = _audio_deps_error()
         if missing:
             return missing
+        if isinstance(max_iterations, bool) or not 1 <= max_iterations <= 8:
+            raise ValueError("max_iterations must be an integer between 1 and 8")
         from .. import ears_pro
 
         client = None
@@ -2754,10 +3378,97 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
             if isinstance(master_track, bool) or master_track < 0:
                 raise ValueError("master_track must be a mixer track index >= 0 (0 = Master)")
             client = get_client()
+
+            if max_iterations > 1:
+                if not math.isfinite(seconds) or not 0.5 <= seconds <= 30.0:
+                    raise ValueError("seconds must be finite and between 0.5 and 30.0")
+                forwarder = mcp_ux.make_progress_forwarder(ctx)
+                step_counter = {"n": 0}
+                step_previews: dict[int, Path] = {}
+                step_loudness: dict[int, dict[str, Any]] = {}
+                before_preview = _retain_audio_preview(audio_path, "eq2-before")
+                try:
+                    from .. import loudness
+
+                    step_loudness[0] = loudness.report(str(audio_path))
+                except Exception:
+                    pass
+
+                def _capture_step() -> str | dict[str, Any]:
+                    idx = step_counter["n"]
+                    step_counter["n"] += 1
+                    if idx == 0:
+                        if forwarder is not None:
+                            forwarder(0.1, "Analyzing baseline master bounce")
+                        return audio_path
+                    if forwarder is not None:
+                        forwarder(
+                            min(0.9, 0.15 + 0.75 * (idx / max_iterations)),
+                            f"EQ2 convergence iteration {idx}/{max_iterations}: capturing live mix",
+                        )
+                    cap, _, _ = _capture_live_section(
+                        client, seconds, strict_fl_only=strict_fl_only,
+                    )
+                    if cap.get("path"):
+                        prev = _retain_audio_preview(cap["path"], f"eq2-iter-{idx}")
+                        if prev is not None:
+                            step_previews[idx] = prev
+                        try:
+                            from .. import loudness
+
+                            step_loudness[idx] = loudness.report(str(cap["path"]))
+                        except Exception:
+                            pass
+                    return cap
+
+                try:
+                    conv = ears_pro.converge_eq2_master(
+                        client,
+                        _capture_step,
+                        target,
+                        max_iterations=max_iterations,
+                        master_track=master_track,
+                        max_step_db=max_step_db,
+                        ceiling_dbtp=ceiling_dbtp,
+                        apply_width=apply_width,
+                        auto_load_plugins=auto_load_plugins,
+                        load_effect=mixer_load_effect,
+                    )
+                finally:
+                    if forwarder is not None:
+                        forwarder(1.0, "EQ2 master convergence complete")
+                        forwarder.close()
+
+                best_idx = int(conv.get("best_iteration") or 0)
+                after_preview = step_previews.get(best_idx) if best_idx > 0 else None
+                if before_preview is not None and after_preview is not None:
+                    b_rep = step_loudness.get(0) or {}
+                    a_rep = step_loudness.get(best_idx) or {}
+                    ab = session_console.record_ab_audio(
+                        before_preview,
+                        after_preview,
+                        label=f"EQ2 Master Fit ({conv.get('target', target)})",
+                        before_lufs=b_rep.get("integrated_lufs"),
+                        after_lufs=a_rep.get("integrated_lufs"),
+                        before_tp_db=conv.get("baseline_true_peak_dbtp"),
+                        after_tp_db=conv.get("final_true_peak_dbtp"),
+                    )
+                    if ab is not None:
+                        conv["ab_audio_recorded"] = True
+                    conv["_media"] = [
+                        mcp_ux.make_media_entry("audio", before_preview, label="Before EQ2 Master Fit"),
+                        mcp_ux.make_media_entry("audio", after_preview, label="After EQ2 Master Fit"),
+                    ]
+                return conv
+
             if current_bands is None or current_limiter_ceiling_db is None:
                 # Plan from the plugins' real state, so the step limit and convergence hold.
                 try:
-                    state = _read_eq2_limiter_state(client, master_track)
+                    state = (
+                        ears_pro.read_eq2_limiter_state_live(client, master_track)
+                        if apply_width
+                        else _read_eq2_limiter_state(client, master_track)
+                    )
                 except Exception as exc:  # noqa: BLE001 - a failed readback falls back to the defaults
                     live = {"error": f"{type(exc).__name__}: {exc}"}
                 else:
@@ -2779,7 +3490,17 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
         )
         if not apply:
             return plan
-        result = {**plan, **_apply_eq2_limiter_plan(client, plan, master_track, auto_load_plugins, mixer_load_effect)}
+        result = {
+            **plan,
+            **_apply_eq2_limiter_plan(
+                client,
+                plan,
+                master_track,
+                auto_load_plugins,
+                mixer_load_effect,
+                apply_width=apply_width,
+            ),
+        }
         if live is not None:
             result["live_state"] = live
         return result
@@ -2827,9 +3548,11 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
 
         Runs offline without touching FL Studio (writes only optional `.png` output paths when
         supplied, refusing non-`.png` paths, input-audio collisions, and existing files unless
-        `overwrite_png=True`). Use to check that drops hit harder than verses and to compare an
-        arrangement's energy curve against a reference. Times are seconds. Needs the
-        `[audio]` extra. The result also feeds the Session Console's energy curve.
+        `overwrite_png=True`). When `.png` paths are written, attaches native MCP `_media` image
+        entries so MCP 2.x clients display the spectrogram and comparison charts inline. Use to
+        check that drops hit harder than verses and to compare an arrangement's energy curve
+        against a reference. Times are seconds. Needs the `[audio]` extra. The result also feeds
+        the Session Console's energy curve.
         """
         missing = _audio_deps_error()
         if missing:
@@ -2863,20 +3586,840 @@ def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
             reference_path=reference_path,
         )
         renders: dict[str, Any] = {}
+        media: list[dict[str, Any]] = []
         if spectrogram_png or include_base64:
             starts = [float(s["start_sec"]) for s in result.get("sections") or [] if s.get("start_sec")]
             renders["spectrogram"] = ears_pro.render_spectrogram_png(
                 audio_path, spectrogram_png, markers=starts, return_base64=include_base64,
             )
+            spec_out = renders["spectrogram"].get("path")
+            if spec_out and Path(spec_out).is_file():
+                media.append(mcp_ux.make_media_entry("image", spec_out, label="Mix Spectrogram"))
         if comparison_png or include_base64:
             renders["comparison"] = ears_pro.render_section_comparison_png(
                 result, comparison_png, return_base64=include_base64,
             )
+            cmp_out = renders["comparison"].get("path")
+            if cmp_out and Path(cmp_out).is_file():
+                media.append(mcp_ux.make_media_entry("image", cmp_out, label="Section Energy Comparison"))
         for render in renders.values():
             if not include_base64:
                 render.pop("base64", None)
         if renders:
             result["renders"] = renders
+        if media:
+            result["_media"] = media
         # Feeds the Session Console's energy curve and gauges; bars when the tempo is known.
         session_console.record_sections(result, bpm=bpm)
         return result
+
+    @tools.write("Balance Mix by Role", destructive=True)
+    def mixer_balance(
+        profile: Annotated[
+            str,
+            Field(description="Genre role-balance target profile ('trap', 'house', 'dnb', 'pop', 'hiphop', 'rock', 'electronic', or common aliases like 'modern_trap' / 'streaming_pop'). Default 'trap'."),
+        ] = "trap",
+        reference_path: Annotated[
+            str | None,
+            Field(description="Optional path to a reference audio file or directory of pre-split stem WAVs to derive target role loudness ratios from."),
+        ] = None,
+        tracks: Annotated[
+            list[int] | None,
+            Field(description="Optional list of 1-based Mixer insert track indices to balance; omit/None to balance all active unmuted inserts with recognized roles."),
+        ] = None,
+        seconds: Annotated[
+            float,
+            Field(description="Live capture duration in seconds per soloed role track (0.5..60.0, default 4.0)."),
+        ] = 4.0,
+        start_bar: Annotated[
+            float | None,
+            Field(description="Optional 1-based inclusive Playlist start bar to audition (e.g. the main chorus/drop)."),
+        ] = None,
+        end_bar: Annotated[
+            float | None,
+            Field(description="Optional 1-based exclusive Playlist end bar to loop during measurement."),
+        ] = None,
+        max_step_db: Annotated[
+            float,
+            Field(description="Maximum fader adjustment per track in dB (0.5..12.0, default 6.0)."),
+        ] = 6.0,
+        strict_fl_only: Annotated[
+            bool,
+            Field(description="If True (default), require process-isolated FL-only live audio capture and refuse desktop/browser fallback."),
+        ] = True,
+        dry_run: Annotated[
+            bool,
+            Field(description="If True (default), solo-measure active role tracks and return bounded dB fader adjustments without editing FL; set False to checkpoint and apply."),
+        ] = True,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Solo active Mixer tracks by musical role, measure short-term LUFS via FL-only live capture, and plan or apply bounded genre/reference fader balance.
+
+        Uses persistent project memory roles (`project_memory_get`) when available and falls back
+        to track/channel name heuristics across canonical roles (`kick`, `bass_808`, `drums`,
+        `vocal`, `lead`, `chords_pad`, `fx_perc`). Enforces `max_step_db` bounds and Master
+        anti-clipping headroom, flags the worst spectrally overlapping role pair for
+        `mixer_auto_unmask` / sidechain, saves a scoped mix checkpoint before live moves
+        (`dry_run=False`), forwards MCP progress, and records before/after A/B audio when master
+        captures exist. Always preview with `dry_run=True` first; requires `[audio]` extra.
+        """
+        missing = _audio_deps_error()
+        if missing:
+            return missing
+        if isinstance(seconds, bool) or not math.isfinite(seconds) or not 0.5 <= seconds <= 60.0:
+            raise ValueError("seconds must be finite and between 0.5 and 60.0")
+        if isinstance(max_step_db, bool) or not math.isfinite(max_step_db) or not 0.5 <= max_step_db <= 12.0:
+            raise ValueError("max_step_db must be finite and between 0.5 and 12.0")
+        mix_balance._resolve_profile(profile)
+        mix_balance._validate_bar_range(start_bar, end_bar)
+        if reference_path is not None and not Path(reference_path).expanduser().exists():
+            return {"ok": False, "error": f"reference_path not found: {reference_path}"}
+
+        from .. import live_audio
+
+        client = get_client()
+        memory_roles = _load_live_memory_roles(client)
+        progress_cb, forwarder = _make_balance_progress_cb(ctx)
+
+        def _capture(sec: float, output_path: str | Path | None = None, strict_fl_only: bool = True) -> dict[str, Any]:
+            return live_audio.capture_live(
+                sec, output_path=output_path, strict_fl_only=strict_fl_only,
+            )
+
+        checkpoint: str | None = None
+        before_preview: Path | None = None
+        after_preview: Path | None = None
+        before_loudness: dict[str, Any] | None = None
+        after_loudness: dict[str, Any] | None = None
+
+        def _try_master_snapshot(slug: str) -> tuple[Path | None, dict[str, Any] | None]:
+            cap: dict[str, Any] | None = None
+            try:
+                cap, _, _ = _capture_live_section(
+                    client,
+                    min(float(seconds), 4.0),
+                    start_bar=start_bar,
+                    end_bar=end_bar,
+                    strict_fl_only=strict_fl_only,
+                )
+                wav_p = Path(str(cap["path"]))
+                rep: dict[str, Any] | None = None
+                try:
+                    from .. import loudness
+
+                    rep = loudness.report(str(wav_p))
+                except Exception:
+                    rep = None
+                prev = _retain_audio_preview(wav_p, slug)
+                return prev, rep
+            except Exception:
+                log.debug("Optional master A/B snapshot (%s) skipped", slug, exc_info=True)
+                return None, None
+            finally:
+                if cap and cap.get("temporary") and cap.get("path"):
+                    Path(str(cap["path"])).unlink(missing_ok=True)
+
+        try:
+            if tracks is not None:
+                for raw_t in tracks:
+                    if isinstance(raw_t, bool) or not isinstance(raw_t, int) or raw_t <= 0:
+                        raise ValueError(f"tracks must contain positive insert indices (>= 1), got {raw_t!r}")
+
+            if not dry_run:
+                scoped_tracks: list[int] | None = None
+                if tracks is not None:
+                    if tracks:
+                        scoped_tracks = sorted({0, *tracks})
+                else:
+                    try:
+                        all_t = (client.call("mixer.allTracks", include_empty=True) or {}).get("tracks") or []
+                        all_c = (client.call("channels.all") or {}).get("channels") or []
+                        inferred_t = mix_balance.infer_mixer_roles(all_t, all_c, memory_roles=memory_roles)
+                        if inferred_t:
+                            scoped_tracks = sorted({0, *inferred_t})
+                    except Exception:
+                        scoped_tracks = None
+                checkpoint = mix_session.automatic_name("pre-balance")
+                mix_session.save(checkpoint, include_plugin_params=False, track_indices=scoped_tracks)
+                before_preview, before_loudness = _try_master_snapshot("balance-before")
+
+            result = mix_balance.balance_mix_live(
+                client,
+                _capture,
+                profile=profile,
+                reference_path=reference_path,
+                tracks=tracks,
+                seconds=seconds,
+                start_bar=start_bar,
+                end_bar=end_bar,
+                max_step_db=max_step_db,
+                strict_fl_only=strict_fl_only,
+                dry_run=dry_run,
+                progress_cb=progress_cb,
+                memory_roles=memory_roles,
+            )
+
+            if checkpoint is not None:
+                result["checkpoint"] = checkpoint
+                result["undo_hint"] = f"mix_checkpoint_restore('{checkpoint}')"
+            if memory_roles is not None:
+                result["memory_roles_used"] = True
+
+            # Allow explicit before/after audio paths if supplied by engine or capture.
+            if result.get("before_audio_path") and before_preview is None:
+                before_preview = _retain_audio_preview(result["before_audio_path"], "balance-before")
+            if result.get("after_audio_path"):
+                after_preview = _retain_audio_preview(result["after_audio_path"], "balance-after")
+            elif not dry_run and result.get("applied") and before_preview is not None:
+                after_preview, after_loudness = _try_master_snapshot("balance-after")
+
+            if after_loudness is not None:
+                session_console.record_meters(after_loudness)
+
+            if before_preview is not None and after_preview is not None:
+                ab = session_console.record_ab_audio(
+                    before_preview,
+                    after_preview,
+                    label=f"Mix Balance ({result.get('profile', profile)})",
+                    before_lufs=(before_loudness or {}).get("integrated_lufs"),
+                    after_lufs=(after_loudness or {}).get("integrated_lufs"),
+                    before_tp_db=(before_loudness or {}).get("true_peak_dbtp"),
+                    after_tp_db=(after_loudness or {}).get("true_peak_dbtp"),
+                )
+                if ab is not None:
+                    result["ab_audio_recorded"] = True
+                result["_media"] = [
+                    mcp_ux.make_media_entry("audio", before_preview, label="Before Mix Balance"),
+                    mcp_ux.make_media_entry("audio", after_preview, label="After Mix Balance"),
+                ]
+
+            if forwarder is not None:
+                forwarder(1.0, "Mix balance complete")
+            return result
+        finally:
+            if forwarder is not None:
+                forwarder.close()
+
+    @tools.write("Bounce Live Multi-Track Stems", destructive=False)
+    def mixer_bounce_stems(
+        output_dir: Annotated[
+            str,
+            Field(description="Destination directory where sanitized `<index>_<name>.wav` stem WAVs and `stems_manifest.json` will be written."),
+        ],
+        tracks: Annotated[
+            list[int] | None,
+            Field(description="Optional list of 0-based Mixer track indices to bounce (0 = Master, 1..N = inserts); omit/None to bounce Master (when `include_master=True`) plus all active unmuted inserts."),
+        ] = None,
+        include_master: Annotated[
+            bool,
+            Field(description="If True (default), bounce the full unsoloed Master mix as `0_Master.wav` before soloing individual insert tracks."),
+        ] = True,
+        seconds: Annotated[
+            float,
+            Field(description="Live capture duration in seconds per bounced stem (0.5..60.0, default 8.0)."),
+        ] = 8.0,
+        start_bar: Annotated[
+            float | None,
+            Field(description="Optional 1-based inclusive Playlist start bar to audition for every stem pass."),
+        ] = None,
+        end_bar: Annotated[
+            float | None,
+            Field(description="Optional 1-based exclusive Playlist end bar to loop during every stem pass."),
+        ] = None,
+        strict_fl_only: Annotated[
+            bool,
+            Field(description="If True (default), require process-isolated FL-only live audio capture and refuse desktop/browser fallback."),
+        ] = True,
+        normalize_db: Annotated[
+            float | None,
+            Field(description="Optional per-stem peak normalization ceiling in dBFS (-24.0..0.0, e.g. -1.0); omit/None to preserve raw levels."),
+        ] = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Solo active Mixer tracks one by one to record live FL-only multi-track WAV stems plus a BS.1770 `stems_manifest.json`.
+
+        Bypasses FL Studio's interactive stem-export boundary while keeping FL open: captures
+        the optional Master bus and each requested/active unmuted insert into sanitized
+        `<index>_<name>.wav` files inside `output_dir`, optionally peak-normalizes each stem to
+        `normalize_db`, unconditionally restores original solo/mute and transport state, forwards
+        MCP progress, and attaches a playable preview of the Master (or first) stem via `_media`.
+        Requires the `[audio]` extra.
+        """
+        missing = _audio_deps_error()
+        if missing:
+            return missing
+
+        from .. import live_audio
+
+        client = get_client()
+        progress_cb, forwarder = _make_balance_progress_cb(ctx)
+
+        def _capture(sec: float, output_path: str | Path | None = None, strict_fl_only: bool = True) -> dict[str, Any]:
+            return live_audio.capture_live(
+                sec, output_path=output_path, strict_fl_only=strict_fl_only,
+            )
+
+        try:
+            result = mix_balance.bounce_live_stems(
+                client,
+                _capture,
+                output_dir=output_dir,
+                tracks=tracks,
+                include_master=include_master,
+                seconds=seconds,
+                start_bar=start_bar,
+                end_bar=end_bar,
+                strict_fl_only=strict_fl_only,
+                normalize_db=normalize_db,
+                progress_cb=progress_cb,
+            )
+            stems = result.get("stems") or []
+            if result.get("ok") and stems:
+                chosen = next((s for s in stems if s.get("is_master")), stems[0])
+                if isinstance(chosen.get("loudness"), dict):
+                    session_console.record_meters(chosen["loudness"])
+                stem_path = Path(str(chosen.get("path") or ""))
+                if stem_path.is_file() and stem_path.stat().st_size > 0:
+                    label = f"Stem Preview: {chosen.get('name') or stem_path.stem}"
+                    if mcp_ux.encode_audio_clip_wav(stem_path, max_sec=15.0) is not None:
+                        result["_media"] = [mcp_ux.make_media_entry("audio", stem_path, label=label)]
+                    else:
+                        prev = _retain_audio_preview(stem_path, f"stem-{chosen.get('track', 0)}")
+                        media_path = prev if prev is not None else stem_path
+                        result["_media"] = [mcp_ux.make_media_entry("audio", media_path, label=label)]
+            if forwarder is not None:
+                forwarder(1.0, f"Bounced {len(stems)} stem(s)")
+            return result
+        finally:
+            if forwarder is not None:
+                forwarder.close()
+
+    @tools.write("Plan or Apply Vocal Production Chain", destructive=True)
+    def mixer_vocal_chain(
+        track: Annotated[
+            int,
+            Field(description="Target 0-based Mixer track index for the vocal chain (1..N = vocal insert track; 0 = Master)."),
+        ],
+        style: Annotated[
+            Literal["modern_pop", "rap_dry", "airy_rnb", "radio_podcast", "aggressive_trap"],
+            Field(description="Vocal production style preset: 'modern_pop' (default), 'rap_dry', 'airy_rnb', 'radio_podcast', or 'aggressive_trap'."),
+        ] = "modern_pop",
+        key: Annotated[
+            str | None,
+            Field(description="Optional musical key root for Pitcher pitch correction (e.g. 'C', 'F#', 'Bb', or 'A minor')."),
+        ] = None,
+        scale: Annotated[
+            str | None,
+            Field(description="Optional musical scale for Pitcher (e.g. 'major', 'minor', 'chromatic', 'harmonic_minor', 'pentatonic_minor')."),
+        ] = None,
+        pitch_correction: Annotated[
+            bool,
+            Field(description="If True (default), include FL Studio's Pitcher pitch-correction stage at the start of the chain."),
+        ] = True,
+        pitch_speed: Annotated[
+            Literal["subtle", "natural", "tight", "fast", "hard"],
+            Field(description="Pitcher retune speed preset: 'subtle', 'natural' (default), 'tight', 'fast', or 'hard'."),
+        ] = "natural",
+        audio_path: Annotated[
+            str | None,
+            Field(description="Optional path to an isolated vocal audio file (WAV/FLAC) to measure 4–10 kHz sibilance and crest factor for automatic de-esser and compressor calibration."),
+        ] = None,
+        measure_seconds: Annotated[
+            float,
+            Field(description="Optional live capture duration (0.5..30.0 s) to solo `track` and measure sibilance/crest live when `audio_path` is omitted; 0.0 (default) skips live capture."),
+        ] = 0.0,
+        strict_fl_only: Annotated[
+            bool,
+            Field(description="When `measure_seconds > 0`, require process-isolated FL-only live audio capture (default True)."),
+        ] = True,
+        auto_load: Annotated[
+            bool,
+            Field(description="When `dry_run=False`, load each stage's FL stock plugin into the next free FX slot (default True); if False, reuse matching already-loaded slots only."),
+        ] = True,
+        dry_run: Annotated[
+            bool,
+            Field(description="If True (default), return the calibrated vocal chain plan and optional sibilance report without modifying FL Studio; set False to save a scoped checkpoint and apply."),
+        ] = True,
+    ) -> dict[str, Any]:
+        """Plan or apply a calibrated FL Studio stock vocal production chain (Pitcher, cleanup EQ2, targeted de-esser, Fruity Limiter compressor, presence/air EQ2, and send specs).
+
+        When `audio_path` is supplied (or `measure_seconds > 0` solos `track` for live FL-only
+        capture), measures 4–10 kHz sibilance peak frequency, severity, and crest factor via
+        `vocal_engine.measure_vocal_sibilance` to tune the de-esser center/cut and compressor
+        threshold/ratio/attack/release automatically. With `dry_run=False`, saves a scoped
+        checkpoint on `track`, loads requested stock effects (`auto_load=True`), writes verified
+        real-unit parameters (and best-effort fuzzy targets for Pitcher/Maximus), and returns
+        per-stage verification results. Always preview with `dry_run=True` first.
+        """
+        if isinstance(track, bool) or track < 0:
+            raise ValueError("track must be a mixer track index >= 0")
+        if isinstance(measure_seconds, bool) or not math.isfinite(measure_seconds) or measure_seconds < 0.0 or measure_seconds > 30.0:
+            raise ValueError("measure_seconds must be finite and between 0.0 and 30.0")
+        if 0.0 < measure_seconds < 0.5:
+            raise ValueError("measure_seconds must be 0.0 or between 0.5 and 30.0")
+
+        sibilance: dict[str, Any] | None = None
+        if audio_path is not None:
+            missing = _audio_deps_error()
+            if missing:
+                return missing
+            if not Path(audio_path).expanduser().is_file():
+                return {"ok": False, "error": f"audio_path not found: {audio_path}"}
+            sibilance = vocal_engine.measure_vocal_sibilance(audio_path)
+        elif measure_seconds > 0.0:
+            missing = _audio_deps_error()
+            if missing:
+                return missing
+            if track <= 0:
+                raise ValueError("Live vocal solo measurement requires an insert track index (>= 1)")
+            client = get_client()
+            layout = client.call("mixer.allTracks", include_empty=True).get("tracks") or []
+            by_idx = {t["index"]: t for t in layout}
+            if track not in by_idx:
+                raise ValueError(f"Mixer track {track} is out of range for this project")
+            orig_states = {t["index"]: (bool(t.get("is_muted")), bool(t.get("is_solo"))) for t in layout}
+            cap: dict[str, Any] | None = None
+            last_soloed: int | None = None
+            try:
+                client.call("mixer.solo", track=track, solo=True)
+                last_soloed = track
+                cap, _, _ = _capture_live_section(
+                    client, measure_seconds, strict_fl_only=strict_fl_only,
+                )
+                if cap.get("silent_capture"):
+                    return {
+                        "ok": False,
+                        "track": track,
+                        "dry_run": dry_run,
+                        "error": f"Captured digital silence on vocal track {track}; ensure the vocal plays during audition.",
+                    }
+                sibilance = vocal_engine.measure_vocal_sibilance(cap["path"])
+            finally:
+                if last_soloed is not None:
+                    _restore_solo_mute(client, orig_states, last_soloed)
+                if cap and cap.get("temporary") and cap.get("path"):
+                    Path(str(cap["path"])).unlink(missing_ok=True)
+
+        plan = vocal_engine.plan_vocal_chain(
+            style=style,
+            key=key,
+            scale=scale,
+            pitch_correction=pitch_correction,
+            pitch_speed=pitch_speed,
+            sibilance_metrics=sibilance,
+        )
+        if dry_run:
+            preview: dict[str, Any] = {
+                **plan,
+                "track": track,
+                "dry_run": True,
+                "applied": False,
+                "auto_load": auto_load,
+            }
+            if sibilance is not None:
+                preview["sibilance"] = sibilance
+            return preview
+
+        client = get_client()
+        existing_slots = (client.call("mixer.fxSlots", track=track) or {}).get("slots") or []
+        checkpoint = mix_session.automatic_name("pre-vocal-chain")
+        mix_session.save(checkpoint, include_plugin_params=True, track_indices=[track])
+        restore_hint = f"mix_checkpoint_restore('{checkpoint}')"
+
+        applied_stages: list[dict[str, Any]] = []
+        used_slots: set[int] = set()
+
+        def _apply_exact_params(loc: dict[str, Any], params_map: dict[str, Any]) -> list[dict[str, Any]]:
+            rows: list[dict[str, Any]] = []
+            for pname, target_val in params_map.items():
+                row: dict[str, Any] = {
+                    "param": pname,
+                    "target": target_val if isinstance(target_val, str) else target_val.get("display"),
+                }
+                try:
+                    found = client.call("plugins.findParam", **loc, name_contains=pname)
+                    matches = [
+                        m for m in (found.get("matches") or [])
+                        if str(m.get("name", "")).casefold() == pname.casefold()
+                    ]
+                    if len(matches) != 1:
+                        row.update(verified=False, error="No unique parameter with this name")
+                    else:
+                        written = fx_chains.write_parameter(client, loc, matches[0]["idx"], target_val)
+                        row.update(
+                            verified=bool(written.get("verified")),
+                            value_string=(written.get("readback") or {}).get(
+                                "value_string", written.get("value_string"),
+                            ),
+                        )
+                        if written.get("error"):
+                            row["error"] = written["error"]
+                except Exception as exc:  # noqa: BLE001
+                    row.update(verified=False, error=str(exc))
+                rows.append(row)
+            return rows
+
+        def _apply_fuzzy_targets(loc: dict[str, Any], targets: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            rows: list[dict[str, Any]] = []
+            for tspec in targets:
+                lname = str(tspec.get("logical_name") or "")
+                substrings = list(tspec.get("search_substrings") or ([lname] if lname else []))
+                matched_param: dict[str, Any] | None = None
+                for needle in substrings:
+                    try:
+                        found = client.call("plugins.findParam", **loc, name_contains=needle)
+                    except Exception:
+                        continue
+                    matches = found.get("matches") or []
+                    if matches:
+                        matched_param = matches[0]
+                        break
+                if matched_param is None:
+                    rows.append({
+                        "logical_name": lname,
+                        "matched": False,
+                        "verified": False,
+                        "best_effort": True,
+                        "skipped": True,
+                    })
+                    continue
+                pid = matched_param["idx"]
+                pname = str(matched_param.get("name") or lname)
+                row: dict[str, Any] = {
+                    "logical_name": lname,
+                    "param": pname,
+                    "matched": True,
+                    "best_effort": True,
+                }
+                try:
+                    if tspec.get("value_normalized") is not None:
+                        val = float(tspec["value_normalized"])
+                        client.call("plugins.setParam", **loc, param=pid, value=val)
+                        rb = client.call("plugins.getParam", **loc, param=pid)
+                        row.update(
+                            value=val,
+                            value_string=rb.get("value_string"),
+                            verified=rb.get("ok") is not False,
+                        )
+                    elif tspec.get("display_hint"):
+                        written = fx_chains.write_parameter(client, loc, pid, str(tspec["display_hint"]))
+                        row.update(
+                            target=str(tspec["display_hint"]),
+                            verified=bool(written.get("verified")),
+                            value_string=(written.get("readback") or {}).get(
+                                "value_string", written.get("value_string"),
+                            ),
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    row.update(verified=False, error=str(exc))
+                rows.append(row)
+            return rows
+
+        try:
+            client.call("project.saveUndo", name=f"fLMCP vocal chain ({style})")
+            for stage in plan["chain"]:
+                plugin_name = str(stage["plugin"])
+                best_effort = bool(stage.get("best_effort"))
+                role = str(stage.get("role") or "")
+                use_fallback = False
+                slot: int | None = None
+                loaded_flag = False
+
+                if auto_load:
+                    try:
+                        got = mixer_load_effect(track, plugin_name)
+                    except Exception as exc:  # noqa: BLE001
+                        got = {"ok": False, "error": str(exc)}
+                    new = got.get("loaded") or []
+                    if got.get("ok") and len(new) == 1:
+                        slot = int(new[0]["slot"])
+                        loaded_flag = True
+                    elif stage.get("fallback_plugin") and stage.get("fallback_params"):
+                        fb_plugin = str(stage["fallback_plugin"])
+                        try:
+                            fb_got = mixer_load_effect(track, fb_plugin)
+                        except Exception as exc:  # noqa: BLE001
+                            fb_got = {"ok": False, "error": str(exc)}
+                        fb_new = fb_got.get("loaded") or []
+                        if fb_got.get("ok") and len(fb_new) == 1:
+                            plugin_name = fb_plugin
+                            slot = int(fb_new[0]["slot"])
+                            loaded_flag = True
+                            use_fallback = True
+                        else:
+                            applied_stages.append({
+                                "role": role,
+                                "plugin": plugin_name,
+                                "ok": best_effort,
+                                "skipped": True,
+                                "best_effort": best_effort,
+                                "error": f"Could not load {plugin_name} or fallback {fb_plugin}",
+                                "load": got,
+                            })
+                            continue
+                    else:
+                        entry: dict[str, Any] = {
+                            "role": role,
+                            "plugin": plugin_name,
+                            "ok": best_effort,
+                            "skipped": True,
+                            "best_effort": best_effort,
+                            "load": got,
+                        }
+                        if best_effort:
+                            entry["warning"] = f"Skipped best-effort plugin {plugin_name}: {got.get('error') or 'load failed'}"
+                        else:
+                            entry["error"] = f"Could not load {plugin_name} on mixer track {track}"
+                        applied_stages.append(entry)
+                        continue
+                else:
+                    match = next(
+                        (
+                            s for s in existing_slots
+                            if s.get("valid")
+                            and str(s.get("name") or "").casefold() == plugin_name.casefold()
+                            and int(s["slot"]) not in used_slots
+                        ),
+                        None,
+                    )
+                    if match is None:
+                        entry = {
+                            "role": role,
+                            "plugin": plugin_name,
+                            "ok": best_effort,
+                            "skipped": True,
+                            "best_effort": best_effort,
+                        }
+                        msg = f"{plugin_name} is not loaded on mixer track {track} and auto_load=False"
+                        entry["warning" if best_effort else "error"] = msg
+                        applied_stages.append(entry)
+                        continue
+                    slot = int(match["slot"])
+
+                assert slot is not None
+                used_slots.add(slot)
+                loc = {"index": track, "slot": slot, "location": "mixer"}
+                if use_fallback:
+                    param_rows = _apply_exact_params(loc, stage["fallback_params"])
+                    stage_ok = all(r.get("verified") for r in param_rows)
+                elif stage.get("param_matching") == "find_param_case_insensitive" and stage.get("param_targets"):
+                    param_rows = _apply_fuzzy_targets(loc, stage["param_targets"])
+                    stage_ok = True  # best-effort stage degrades gracefully
+                else:
+                    param_rows = _apply_exact_params(loc, stage.get("params") or {})
+                    stage_ok = all(r.get("verified") for r in param_rows)
+
+                mix_val = float(stage.get("mix", 1.0))
+                try:
+                    mixer_set_slot(track, slot, enabled=True, mix=mix_val)
+                except Exception:
+                    log.debug("mixer_set_slot failed on track %s slot %s", track, slot, exc_info=True)
+
+                applied_stages.append({
+                    "role": role,
+                    "plugin": plugin_name,
+                    "slot": slot,
+                    "loaded": loaded_flag,
+                    "used_fallback": use_fallback,
+                    "best_effort": best_effort and not use_fallback,
+                    "ok": stage_ok,
+                    "parameters": param_rows,
+                })
+        except Exception as exc:  # noqa: BLE001
+            err_out: dict[str, Any] = {
+                **plan,
+                "ok": False,
+                "track": track,
+                "dry_run": False,
+                "applied": any(not s.get("skipped") for s in applied_stages),
+                "checkpoint": checkpoint,
+                "undo_hint": restore_hint,
+                "applied_stages": applied_stages,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+            if sibilance is not None:
+                err_out["sibilance"] = sibilance
+            return err_out
+
+        out: dict[str, Any] = {
+            **plan,
+            "ok": all(s.get("ok") for s in applied_stages),
+            "track": track,
+            "dry_run": False,
+            "applied": any(not s.get("skipped") for s in applied_stages),
+            "checkpoint": checkpoint,
+            "undo_hint": restore_hint,
+            "applied_stages": applied_stages,
+        }
+        if sibilance is not None:
+            out["sibilance"] = sibilance
+        return out
+
+    @tools.read("Measure Vocal vs Beat Balance")
+    def mixer_vocal_balance(
+        vocal_audio_path: Annotated[
+            str | None,
+            Field(description="Optional path to an isolated vocal audio file (WAV/FLAC/MP3) for offline vocal-vs-beat balance analysis (pair with `beat_audio_path`)."),
+        ] = None,
+        beat_audio_path: Annotated[
+            str | None,
+            Field(description="Optional path to a beat/instrumental audio file (WAV/FLAC/MP3) for offline analysis (pair with `vocal_audio_path`)."),
+        ] = None,
+        vocal_track: Annotated[
+            int | None,
+            Field(description="Optional 1-based Mixer insert track index carrying the vocal for live solo capture when file paths are omitted."),
+        ] = None,
+        beat_tracks: Annotated[
+            list[int] | None,
+            Field(description="Optional list of 1-based Mixer insert track indices forming the beat/instrumental; omit with `vocal_track` to capture all active non-vocal tracks by muting `vocal_track`."),
+        ] = None,
+        style: Annotated[
+            Literal["modern_pop", "rap_dry", "airy_rnb", "radio_podcast", "aggressive_trap"],
+            Field(description="Vocal-to-beat balance style target: 'modern_pop' (default), 'rap_dry', 'airy_rnb', 'radio_podcast', or 'aggressive_trap'."),
+        ] = "modern_pop",
+        seconds: Annotated[
+            float,
+            Field(description="Live capture duration in seconds per soloed pass when capturing from FL Studio (0.5..30.0, default 4.0)."),
+        ] = 4.0,
+        start_bar: Annotated[
+            float | None,
+            Field(description="Optional 1-based inclusive Playlist start bar to audition for both vocal and beat live passes."),
+        ] = None,
+        end_bar: Annotated[
+            float | None,
+            Field(description="Optional 1-based exclusive Playlist end bar to loop during both live passes."),
+        ] = None,
+        strict_fl_only: Annotated[
+            bool,
+            Field(description="When capturing live from FL Studio, require process-isolated FL-only live audio capture (default True)."),
+        ] = True,
+    ) -> dict[str, Any]:
+        """Measure vocal short-term LUFS and 1–4 kHz presence against the beat, returning exact vocal fader shift (dB) and beat pocket carve frequency.
+
+        Works in two modes: (1) offline on two audio files (`vocal_audio_path` and
+        `beat_audio_path`) without touching FL Studio, or (2) live in FL Studio by soloing
+        `vocal_track` vs. `beat_tracks` (or muting `vocal_track` to hear the rest of the mix),
+        capturing FL-only live audio, and unconditionally restoring original solo/mute and
+        transport state in `finally`. Requires the `[audio]` extra.
+        """
+        missing = _audio_deps_error()
+        if missing:
+            return missing
+
+        if vocal_audio_path is not None or beat_audio_path is not None:
+            if not vocal_audio_path or not beat_audio_path:
+                raise ValueError(
+                    "Provide both vocal_audio_path and beat_audio_path for offline file analysis, "
+                    "or omit both and supply vocal_track for live capture."
+                )
+            if not Path(vocal_audio_path).expanduser().is_file():
+                return {"ok": False, "error": f"vocal_audio_path not found: {vocal_audio_path}"}
+            if not Path(beat_audio_path).expanduser().is_file():
+                return {"ok": False, "error": f"beat_audio_path not found: {beat_audio_path}"}
+            report = vocal_engine.measure_vocal_balance(vocal_audio_path, beat_audio_path, style=style)
+            return {**report, "mode": "offline_files"}
+
+        if vocal_track is None or isinstance(vocal_track, bool) or vocal_track <= 0:
+            raise ValueError(
+                "Provide vocal_audio_path and beat_audio_path, or a 1-based vocal_track (>= 1) for live capture."
+            )
+        if isinstance(seconds, bool) or not math.isfinite(seconds) or not 0.5 <= seconds <= 30.0:
+            raise ValueError("seconds must be finite and between 0.5 and 30.0")
+
+        client = get_client()
+        layout = client.call("mixer.allTracks", include_empty=True).get("tracks") or []
+        by_idx = {t["index"]: t for t in layout}
+        if vocal_track not in by_idx:
+            raise ValueError(f"vocal_track {vocal_track} is out of range for this project's Mixer")
+
+        resolved_beat: list[int] | None = None
+        if beat_tracks is not None:
+            if not beat_tracks:
+                raise ValueError("beat_tracks must be a non-empty list of 1-based insert indices or None")
+            resolved_beat = []
+            seen: set[int] = set()
+            for raw_t in beat_tracks:
+                if isinstance(raw_t, bool) or not isinstance(raw_t, int) or raw_t <= 0:
+                    raise ValueError(f"beat_tracks must contain 1-based insert indices (>= 1), got {raw_t!r}")
+                if raw_t not in by_idx:
+                    raise ValueError(f"Beat track {raw_t} is out of range for this project's Mixer")
+                if raw_t == vocal_track:
+                    raise ValueError("beat_tracks must not include vocal_track")
+                if raw_t not in seen:
+                    seen.add(raw_t)
+                    resolved_beat.append(raw_t)
+
+        orig_states = {t["index"]: (bool(t.get("is_muted")), bool(t.get("is_solo"))) for t in layout}
+        last_soloed: int | None = None
+        cap_vox: dict[str, Any] | None = None
+        cap_beat: dict[str, Any] | None = None
+
+        try:
+            # Pass 1: Solo vocal track.
+            client.call("mixer.solo", track=vocal_track, solo=True)
+            last_soloed = vocal_track
+            cap_vox, _, _ = _capture_live_section(
+                client, seconds, start_bar=start_bar, end_bar=end_bar, strict_fl_only=strict_fl_only,
+            )
+
+            # Pass 2: Isolate beat tracks (or mute vocal track while restoring original mix mutes).
+            client.call("mixer.solo", track=vocal_track, solo=False)
+            last_soloed = None
+            if resolved_beat is not None:
+                client.call("mixer.solo", track=resolved_beat[0], solo=True)
+                last_soloed = resolved_beat[0]
+                if len(resolved_beat) > 1:
+                    unmute_edits = [
+                        ("mixer.mute", {"track": idx, "muted": False})
+                        for idx in resolved_beat[1:]
+                    ]
+                    unmute_edits.append(("mixer.mute", {"track": vocal_track, "muted": True}))
+                    for offset in range(0, len(unmute_edits), 16):
+                        client.call_batch(unmute_edits[offset : offset + 16])
+            else:
+                restore_mutes = [
+                    ("mixer.mute", {"track": idx, "muted": (True if idx == vocal_track else muted)})
+                    for idx, (muted, _soloed) in sorted(orig_states.items())
+                ]
+                for offset in range(0, len(restore_mutes), 16):
+                    client.call_batch(restore_mutes[offset : offset + 16])
+
+            cap_beat, _, _ = _capture_live_section(
+                client, seconds, start_bar=start_bar, end_bar=end_bar, strict_fl_only=strict_fl_only,
+            )
+
+            if cap_vox.get("silent_capture") or cap_beat.get("silent_capture"):
+                return {
+                    "ok": False,
+                    "mode": "live_capture",
+                    "vocal_track": vocal_track,
+                    "beat_tracks": resolved_beat,
+                    "silent_vocal": bool(cap_vox.get("silent_capture")),
+                    "silent_beat": bool(cap_beat.get("silent_capture")),
+                    "error": "Captured digital silence on vocal or beat pass; ensure both play in the audited section.",
+                }
+
+            report = vocal_engine.measure_vocal_balance(cap_vox["path"], cap_beat["path"], style=style)
+            for act in report.get("recommended_actions") or []:
+                if act.get("target") == "vocal_track":
+                    act["track"] = vocal_track
+                elif act.get("target") == "beat_bus" and resolved_beat and len(resolved_beat) == 1:
+                    act["track"] = resolved_beat[0]
+            out: dict[str, Any] = {
+                **report,
+                "mode": "live_capture",
+                "vocal_track": vocal_track,
+                "beat_tracks": resolved_beat,
+                "seconds_per_pass": seconds,
+            }
+            if isinstance(cap_vox.get("capture_provenance"), dict) or isinstance(cap_beat.get("capture_provenance"), dict):
+                out["capture_provenance"] = {
+                    "vocal": cap_vox.get("capture_provenance"),
+                    "beat": cap_beat.get("capture_provenance"),
+                }
+            return out
+        finally:
+            _restore_solo_mute(client, orig_states, last_soloed)
+            for cap in (cap_vox, cap_beat):
+                if cap and cap.get("temporary") and cap.get("path"):
+                    Path(str(cap["path"])).unlink(missing_ok=True)
