@@ -1053,3 +1053,74 @@ def test_build_flp_warns_on_bare_generator_when_missing_or_disabled(tmp_path, mo
     assert res_eb["ok"] is True
     assert _ev213_blobs(enriched_bare) == []
     assert len(res_eb["warnings"]) == 1 and "FL Keys" in res_eb["warnings"][0]
+
+
+def test_fresh_build_uses_default_target_version_and_forwards_graft_warnings(tmp_path, monkeypatch):
+    from fl_studio_mcp import factory_patches, flp_writer
+
+    assert flp_builder.default_target_version() == (24, 2, 99)
+    assert flp_builder.default_target_version(dynamic=True) == (26, 2, 0)
+
+    def _mk_ver_fst(dest: Path, plugin: str, state: bytes, ver: str, sample_path: str | None = None) -> Path:
+        enc = flp_writer._encode_event
+        s_enc = flp_writer._encode_string
+        body = (
+            enc(199, ver.encode("ascii") + b"\x00")
+            + enc(28, 3)
+            + enc(201, s_enc(plugin, True))
+            + enc(212, bytes(52))
+            + enc(203, s_enc(dest.stem, True))
+            + enc(155, 0)
+            + enc(128, 0x112233)
+            + enc(213, state)
+        )
+        if sample_path:
+            body += enc(196, s_enc(sample_path, True))
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"FLhd" + struct.pack("<IHHH", 6, 48, 0, 96) + b"FLdt" + struct.pack("<I", len(body)) + body)
+        return dest
+
+    fl_root = tmp_path / "FL Studio 2026"
+    newer_state = b"\x25" * 32
+    compat_state = b"\x21" * 32
+    _mk_ver_fst(
+        fl_root / "Data" / "Patches" / "Plugin database" / "Generators" / "Synth classic" / "FLEX.fst",
+        "FLEX",
+        newer_state,
+        "25.2.99.5000",
+    )
+    _mk_ver_fst(
+        fl_root / "Data" / "System" / "FLEX.fst",
+        "FLEX",
+        compat_state,
+        "21.0.0.1",
+        sample_path=str(tmp_path / "definitely_missing_sample.wav"),
+    )
+    monkeypatch.setenv("FLMCP_FL_PRESET_DIR", str(fl_root))
+    factory_patches.clear_cache()
+
+    out = tmp_path / "fresh_flex.flp"
+    res = flp_builder.build_flp(
+        out,
+        channels=[
+            {"name": "Keys", "kind": "generator", "plugin": "FLEX", "mixer_track": 1},
+            {
+                "name": "Grafted",
+                "patch_graft": {
+                    "ok": True,
+                    "plugin": "Sytrus",
+                    "ev212": _EV212,
+                    "ev213": _STATE,
+                    "warnings": ["Explicit graft warning"],
+                },
+            },
+        ],
+        dry_run=False,
+    )
+    assert res["ok"] is True
+    blobs = _ev213_blobs(out)
+    # Picked FL 21.0 Data/System/FLEX.fst rather than incompatible 25.2.99 preset!
+    assert compat_state in blobs and newer_state not in blobs
+    # Both auto-graft warnings and explicit patch_graft warnings were forwarded.
+    assert any("definitely_missing_sample.wav" in w for w in res["warnings"])
+    assert "Explicit graft warning" in res["warnings"]

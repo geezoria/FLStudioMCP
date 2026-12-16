@@ -335,8 +335,8 @@ def _v11_preview_note(tool: str, args: dict[str, Any], result: Any) -> str | Non
     res = result if isinstance(result, dict) else {}
     if tool == "fl_setup":
         action = str(args.get("action") or "check").strip().lower()
-        if action == "check":
-            return "Setup check is read-only."
+        if action in ("check", "self_test"):
+            return f"Setup {action} is read-only."
         if res.get("dry_run") is True or res.get("cancelled") is True:
             return "Setup preview or declined confirmation changed nothing."
         return None

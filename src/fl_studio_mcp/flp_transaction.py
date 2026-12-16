@@ -26,7 +26,9 @@ Pure stdlib plus the offline FLP modules. Never prints to stdout.
 
 from __future__ import annotations
 
+import base64
 import contextlib
+import copy
 import datetime as _dt
 import hashlib
 import inspect
@@ -46,7 +48,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
-from . import flp_builder, flp_parser, flp_writer, paths, state_store
+from . import flp_builder, flp_parser, flp_writer, path_guard, paths, state_store
 
 log = logging.getLogger(__name__)
 
@@ -57,6 +59,94 @@ MAX_PENDING_TRANSACTIONS = 16
 MAX_OPS_PER_TRANSACTION = 500
 PENDING_TX_TTL_SEC = 24 * 60 * 60
 _TX_STATE_NAMESPACE = "transactions"
+_BYTES_B64_KEY = "__flmcp_bytes_b64__"
+_FL_MACRO_PREFIX_RE = re.compile(r"^%(?:FLStudio[A-Za-z0-9_]*|Data)%(?:[/\\]|$)", re.IGNORECASE)
+
+
+def _encode_json_safe(value: Any) -> Any:
+    """Recursively encode raw bytes into a tagged JSON-safe dict for state_store persistence."""
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return {_BYTES_B64_KEY: base64.b64encode(bytes(value)).decode("ascii")}
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, dict):
+        return {k: _encode_json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_encode_json_safe(v) for v in value]
+    return value
+
+
+def _decode_json_safe(value: Any) -> Any:
+    """Invert ``_encode_json_safe`` recursively, restoring exact ``bytes`` payloads."""
+    if isinstance(value, dict):
+        if len(value) == 1 and _BYTES_B64_KEY in value:
+            raw = value[_BYTES_B64_KEY]
+            if not isinstance(raw, str):
+                raise ValueError("Invalid base64 bytes marker in persisted transaction")
+            try:
+                return base64.b64decode(raw.encode("ascii"), validate=True)
+            except (ValueError, UnicodeEncodeError) as exc:
+                raise ValueError(f"Invalid base64 bytes payload in persisted transaction: {exc}") from exc
+        return {k: _decode_json_safe(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_decode_json_safe(v) for v in value]
+    return value
+
+
+def _check_rehydrated_asset_path(raw: Any, *, purpose: str) -> str:
+    """Validate an asset path inside a rehydrated op. Returns ``'ok' | 'defer' | 'drop'``."""
+    if raw is None:
+        return "ok"
+    if not isinstance(raw, (str, os.PathLike)):
+        return "drop"
+    text = os.fspath(raw)
+    if not text.strip():
+        return "ok"
+    stripped = text.strip()
+    lower = stripped.casefold()
+    if lower.startswith("%flstudio") or lower.startswith("%data%"):
+        if "\x00" in text or any(ord(ch) < 0x20 for ch in text):
+            return "drop"
+        if not _FL_MACRO_PREFIX_RE.match(stripped):
+            return "drop"
+        if ":" in stripped or "\\\\" in stripped or "//" in stripped:
+            return "drop"
+        if any(seg == ".." for seg in re.split(r"[/\\]", stripped)):
+            return "drop"
+        return "ok"
+    try:
+        path_guard.guard_path(text, mode="read", purpose=purpose, allow_missing=True)
+    except ValueError as exc:
+        log.debug("Deferring persisted transaction op %s blocked by path_guard: %s", purpose, exc)
+        return "defer"
+    return "ok"
+
+
+def _check_op_asset_paths(op: str, payload: dict[str, Any]) -> str:
+    """Validate any ``patch_path``/``sample_path`` referenced by a rehydrated op."""
+    outcomes: list[str] = []
+    if op in ("graft_channel", "graft_mixer_chain"):
+        if payload.get("patch_path") is not None:
+            outcomes.append(_check_rehydrated_asset_path(payload["patch_path"], purpose=f"{op} patch_path"))
+        graft = payload.get("patch_graft")
+        if isinstance(graft, dict) and graft.get("sample_path") is not None:
+            outcomes.append(_check_rehydrated_asset_path(graft["sample_path"], purpose=f"{op} sample_path"))
+    elif op == "add_channels":
+        for ch in payload.get("channels") or ():
+            if not isinstance(ch, dict):
+                continue
+            if ch.get("patch_path") is not None:
+                outcomes.append(_check_rehydrated_asset_path(ch["patch_path"], purpose="channel patch_path"))
+            if ch.get("sample_path") is not None:
+                outcomes.append(_check_rehydrated_asset_path(ch["sample_path"], purpose="channel sample_path"))
+            graft = ch.get("patch_graft")
+            if isinstance(graft, dict) and graft.get("sample_path") is not None:
+                outcomes.append(_check_rehydrated_asset_path(graft["sample_path"], purpose="channel sample_path"))
+    if "drop" in outcomes:
+        return "drop"
+    if "defer" in outcomes:
+        return "defer"
+    return "ok"
 
 UNSAVED_HINT = (
     "Save the project once in FL Studio (Ctrl+S / Cmd+S) so it has a real .flp path on disk, then retry."
@@ -995,25 +1085,56 @@ class FlpTransactionManager:
         persist_pending: bool = False,
     ) -> None:
         self._txs: dict[str, _Transaction] = {}
+        self._deferred_rows: dict[str, dict[str, Any]] = {}
         self._lock = threading.RLock()
         self._lock_timeout = lock_timeout_sec
         self._state_dir = Path(state_dir).expanduser() if state_dir is not None else None
         self._persist_pending = bool(persist_pending)
+        self._load_failed = False
         if self._persist_pending and state_store.is_persistence_enabled():
             self._load_pending()
 
     # -- pending-transaction persistence -----------------------------------
 
+    def _recover_failed_load_locked(self) -> bool:
+        """Retry reading persisted transactions after a startup I/O error. Caller holds ``self._lock``."""
+        status, data = state_store.load_state_status(
+            _TX_STATE_NAMESPACE,
+            base_dir=self._state_dir,
+            max_age_sec=PENDING_TX_TTL_SEC,
+        )
+        if status == "io_error":
+            return False
+        self._load_failed = False
+        if status == "ok" and isinstance(data, dict) and isinstance(data.get("transactions"), list):
+            now = time.time()
+            for row in data["transactions"]:
+                if not isinstance(row, dict):
+                    continue
+                row_id = row.get("tx_id")
+                if not isinstance(row_id, str) or not row_id.strip() or row_id in self._txs:
+                    continue
+                outcome, tx = self._rehydrate_pending_tx(row, now=now)
+                if outcome == "ok" and tx is not None:
+                    if len(self._txs) < MAX_PENDING_TRANSACTIONS:
+                        self._txs[tx.tx_id] = tx
+                elif outcome == "defer":
+                    self._deferred_rows.setdefault(row_id, copy.deepcopy(row))
+        return True
+
     def _persist_pending_locked(self) -> None:
         """Persist pending transaction metadata to `state_store`. Caller holds `self._lock`."""
         if not self._persist_pending or not state_store.is_persistence_enabled():
             return
-        records = [
+        if self._load_failed and not self._recover_failed_load_locked():
+            log.warning("Not saving transactions state: existing file still cannot be read; refusing to overwrite")
+            return
+        records: list[dict[str, Any]] = [
             {
                 "tx_id": tx.tx_id,
                 "path": str(tx.path),
                 "label": tx.label,
-                "ops": list(tx.ops),
+                "ops": _encode_json_safe(list(tx.ops)),
                 "base_sha256": tx.base_sha256,
                 "base_mtime_ns": tx.base_mtime_ns,
                 "beats_per_bar": tx.beats_per_bar,
@@ -1023,9 +1144,13 @@ class FlpTransactionManager:
             }
             for tx in self._txs.values()
         ]
+        for row_id, raw_row in self._deferred_rows.items():
+            if row_id not in self._txs:
+                records.append(copy.deepcopy(raw_row))
         state_store.save_state(_TX_STATE_NAMESPACE, {"transactions": records}, base_dir=self._state_dir)
 
-    def _rehydrate_pending_tx(self, row: dict[str, Any], *, now: float) -> _Transaction | None:
+    def _rehydrate_pending_tx(self, row: dict[str, Any], *, now: float) -> tuple[str, _Transaction | None]:
+        """Rehydrate one persisted row. Returns ``('ok', tx)``, ``('defer', None)``, or ``('drop', None)``."""
         tx_id = row.get("tx_id")
         raw_path = row.get("path")
         base_sha256 = row.get("base_sha256")
@@ -1038,15 +1163,15 @@ class FlpTransactionManager:
             or not isinstance(base_sha256, str)
             or not base_sha256.strip()
         ):
-            return None
+            return "drop", None
         if (
             isinstance(created_at, bool)
             or not isinstance(created_at, (int, float))
             or not math.isfinite(created_at)
         ):
-            return None
+            return "drop", None
         if now - float(created_at) > PENDING_TX_TTL_SEC:
-            return None
+            return "drop", None
 
         beats_raw = row.get("beats_per_bar", 4.0)
         if (
@@ -1055,25 +1180,46 @@ class FlpTransactionManager:
             or not math.isfinite(beats_raw)
             or not 0.25 <= float(beats_raw) <= 32.0
         ):
-            return None
+            return "drop", None
         beats_per_bar = float(beats_raw)
 
         try:
-            p = _project_file(raw_path)
+            guarded = path_guard.guard_path(
+                raw_path,
+                mode="write",
+                purpose="FLP transaction",
+                allow_missing=False,
+            )
+        except ValueError as exc:
+            if str(exc).startswith("FLP transaction path not found:"):
+                return "drop", None
+            log.debug("Deferring persisted transaction %s blocked by path_guard: %s", tx_id, exc)
+            return "defer", None
+        except FileNotFoundError:
+            return "drop", None
+        except OSError as exc:
+            log.debug("Deferring persisted transaction %s due to transient stat error on %s: %s", tx_id, raw_path, exc)
+            return "defer", None
+
+        try:
+            p = _project_file(guarded)
         except ValueError:
-            return None
+            return "drop", None
         try:
             if not p.is_file():
-                return None
+                return "drop", None
             st = p.stat()
             if st.st_size > flp_parser._MAX_BYTES:
-                return None
+                return "drop", None
             data = p.read_bytes()
-        except OSError:
-            return None
+        except FileNotFoundError:
+            return "drop", None
+        except OSError as exc:
+            log.debug("Deferring persisted transaction %s due to transient read error on %s: %s", tx_id, p, exc)
+            return "defer", None
         if _sha256_bytes(data) != base_sha256:
             log.debug("Skipping persisted transaction %s: %s changed on disk", tx_id, p)
-            return None
+            return "drop", None
 
         bv_raw = row.get("base_version")
         base_version: tuple[int, ...] | None = None
@@ -1082,16 +1228,18 @@ class FlpTransactionManager:
 
         raw_ops = row.get("ops")
         if not isinstance(raw_ops, list) or len(raw_ops) > MAX_OPS_PER_TRANSACTION:
-            return None
+            return "drop", None
         clean_ops: list[dict[str, Any]] = []
+        deferred_by_op = False
         for item in raw_ops:
             if not isinstance(item, dict):
-                return None
+                return "drop", None
             op = item.get("op")
-            payload = item.get("payload")
-            if not isinstance(op, str) or not isinstance(payload, dict):
-                return None
+            raw_payload = item.get("payload")
+            if not isinstance(op, str) or not isinstance(raw_payload, dict):
+                return "drop", None
             try:
+                payload = _decode_json_safe(raw_payload)
                 validated = _validate_op(
                     op,
                     payload,
@@ -1099,8 +1247,15 @@ class FlpTransactionManager:
                     target_version=base_version,
                 )
             except ValueError:
-                return None
+                return "drop", None
+            asset_status = _check_op_asset_paths(op, validated)
+            if asset_status == "drop":
+                return "drop", None
+            if asset_status == "defer":
+                deferred_by_op = True
             clean_ops.append({"op": op, "payload": validated})
+        if deferred_by_op:
+            return "defer", None
 
         created_raw = row.get("created")
         if isinstance(created_raw, str) and created_raw.strip():
@@ -1113,7 +1268,7 @@ class FlpTransactionManager:
             if isinstance(mtime_raw, int) and not isinstance(mtime_raw, bool)
             else st.st_mtime_ns
         )
-        return _Transaction(
+        return "ok", _Transaction(
             tx_id=tx_id,
             path=p,
             label=str(row.get("label") or ""),
@@ -1128,32 +1283,43 @@ class FlpTransactionManager:
         )
 
     def _load_pending(self) -> None:
-        data = state_store.load_state(
+        status, data = state_store.load_state_status(
             _TX_STATE_NAMESPACE,
             base_dir=self._state_dir,
             max_age_sec=PENDING_TX_TTL_SEC,
         )
-        if not isinstance(data, dict):
+        if status == "io_error":
+            self._load_failed = True
+            return
+        self._load_failed = False
+        if status != "ok" or not isinstance(data, dict):
             return
         raw_txs = data.get("transactions")
         if not isinstance(raw_txs, list):
             return
         now = time.time()
         loaded: dict[str, _Transaction] = {}
+        deferred: dict[str, dict[str, Any]] = {}
         dropped = False
         for row in raw_txs:
             if not isinstance(row, dict):
                 dropped = True
                 continue
-            tx = self._rehydrate_pending_tx(row, now=now)
-            if tx is None:
+            outcome, tx = self._rehydrate_pending_tx(row, now=now)
+            if outcome == "ok" and tx is not None:
+                if len(loaded) < MAX_PENDING_TRANSACTIONS:
+                    loaded[tx.tx_id] = tx
+                else:
+                    dropped = True
+            elif outcome == "defer":
+                row_id = row.get("tx_id")
+                if isinstance(row_id, str) and row_id.strip():
+                    deferred[row_id] = copy.deepcopy(row)
+            else:
                 dropped = True
-                continue
-            loaded[tx.tx_id] = tx
-            if len(loaded) >= MAX_PENDING_TRANSACTIONS:
-                break
         with self._lock:
             self._txs.update(loaded)
+            self._deferred_rows.update(deferred)
             if dropped:
                 self._persist_pending_locked()
 
@@ -1478,6 +1644,8 @@ class FlpTransactionManager:
         current_data = tx.base_bytes
         built: dict[str, Any] = {}
         all_edits: list[dict[str, Any]] = []
+        all_warnings: list[str] = []
+        seen_warnings: set[str] = set()
         last_was_post = False
 
         for run_idx, (is_post, start_idx, run_ops) in enumerate(runs):
@@ -1504,6 +1672,10 @@ class FlpTransactionManager:
                         dry_run=False,
                         **kw,
                     )
+                    for w in built.get("warnings") or ():
+                        if isinstance(w, str) and w and w not in seen_warnings:
+                            seen_warnings.add(w)
+                            all_warnings.append(w)
                     current_data = run_out.read_bytes()
                     last_was_post = False
             else:
@@ -1519,6 +1691,7 @@ class FlpTransactionManager:
             built = {**built, "bytes": len(current_data), "verified": flp_builder.verified_summary(info)}
         if all_edits:
             built = {**built, "edits": all_edits}
+        built = {**built, "warnings": all_warnings}
         check = flp_parser.inspect_flp(staged)
         if not check.get("ok"):
             raise ValueError(f"Staged project failed verification: {check.get('error')}")
@@ -1659,6 +1832,7 @@ class FlpTransactionManager:
                 "verified": built["verified"],
                 "bytes": built["bytes"],
                 "edits": built.get("edits", []),
+                "warnings": list(built.get("warnings") or []),
                 "diff": diff,
                 "base_changed_on_disk": base_changed,
             }
@@ -1800,13 +1974,15 @@ class FlpTransactionManager:
                 # The commit is final: nothing below may fail it or leave the transaction open.
                 self._txs.pop(tx_id, None)
                 self._persist_pending_locked()
-                warnings: list[str] = []
+                warnings: list[str] = list(built.get("warnings") or [])
                 try:
                     diff = flp_writer.diff_flp(self._safe_archived_path(root, base_entry.get("file")), archive_path)
                 except Exception as exc:  # noqa: BLE001 - the replace already happened
                     log.warning("Post-commit diff of %s failed: %s", new_entry["id"], exc)
                     diff = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
-                    warnings.append(f"diff_failed: {type(exc).__name__}: {exc}")
+                    diff_warn = f"diff_failed: {type(exc).__name__}: {exc}"
+                    if diff_warn not in warnings:
+                        warnings.append(diff_warn)
 
         reloaded, reload_note, reload_requested = self._run_reopen(reopen_fn, out_path)
         out: dict[str, Any] = {

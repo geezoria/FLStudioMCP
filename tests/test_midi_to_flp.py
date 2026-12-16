@@ -417,3 +417,59 @@ def test_compile_midi_patch_mine_priority_with_factory_fallback(tmp_path, monkey
 
     blobs = _extract_ev213(out)
     assert pm_bass_state in blobs and fpc_state in blobs
+
+
+def test_compile_midi_fresh_respects_default_target_version_and_forwards_graft_warnings(tmp_path, monkeypatch):
+    """Fresh compile_midi_to_flp targets FL 24.2.99 (picking Data/System/FLEX.fst) and forwards graft warnings."""
+    from fl_studio_mcp import factory_patches
+
+    def _mk_ver_fst(dest: Path, plugin: str, state: bytes, ver: str, sample_path: str | None = None) -> Path:
+        enc = flp_writer._encode_event
+        s_enc = flp_writer._encode_string
+        body = (
+            enc(199, ver.encode("ascii") + b"\x00")
+            + enc(28, 3)
+            + enc(201, s_enc(plugin, True))
+            + enc(212, bytes(52))
+            + enc(203, s_enc(dest.stem, True))
+            + enc(155, 0)
+            + enc(128, 0x2C9E3B)
+            + enc(213, state)
+        )
+        if sample_path:
+            body += enc(196, s_enc(sample_path, True))
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"FLhd" + struct.pack("<IHHH", 6, 48, 0, 96) + b"FLdt" + struct.pack("<I", len(body)) + body)
+        return dest
+
+    fl_root = tmp_path / "FL Studio 2026"
+    newer_flex = b"\x25" * 40
+    compat_flex = b"\x21" * 40
+    _mk_ver_fst(
+        fl_root / "Data" / "Patches" / "Plugin database" / "Generators" / "Synth classic" / "FLEX.fst",
+        "FLEX",
+        newer_flex,
+        "25.2.99.5000",
+    )
+    sys_flex = _mk_ver_fst(
+        fl_root / "Data" / "System" / "FLEX.fst",
+        "FLEX",
+        compat_flex,
+        "21.0.0.1",
+        sample_path=str(tmp_path / "missing_flex_sample.wav"),
+    )
+    monkeypatch.setenv("FLMCP_FL_PRESET_DIR", str(fl_root))
+    factory_patches.clear_cache()
+
+    midi_path = tmp_path / "piano.mid"
+    piano_tr = _tname(0, "Piano") + _prog(0, 0, 0) + _note(0, 0, 60, 100) + _note(480, 0, 60, 0, on=False) + EOT
+    midi_path.write_bytes(_smf(piano_tr, fmt=1, ppq=480))
+
+    out = tmp_path / "piano_compat.flp"
+    res = midi_to_flp.compile_midi_to_flp(midi_path, out, dry_run=False)
+    assert res["ok"] is True
+    assert res["channels"][0]["factory_grafted"] is True
+    assert Path(res["channels"][0]["factory_preset_path"]).resolve() == sys_flex.resolve()
+    blobs = _extract_ev213(out)
+    assert compat_flex in blobs and newer_flex not in blobs
+    assert any("missing_flex_sample.wav" in w for w in res["warnings"])

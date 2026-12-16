@@ -1405,3 +1405,221 @@ def test_automation_target_and_routing_need_their_backends(tmp_path, monkeypatch
     pv = mgr.preview(tx)
     assert calls == [(1, [{"to": 0, "level": 0.5}], True)]
     assert pv["edits"][-1]["op"] == "set_mixer_routing"
+
+
+# ---------------------------------------------------------------------------
+# R1-H5, R1-H7, R1-M9, R1-M11: binary persistence, path_guard, deferral, warnings
+# ---------------------------------------------------------------------------
+
+
+def test_binary_patch_graft_ops_persist_and_roundtrip_without_breaking_transactions_json(tmp_path):
+    from fl_studio_mcp import patch_mine
+
+    state_root = tmp_path / "state"
+    proj_a = _make_project(tmp_path / "A.flp", tempo=120.0)
+    proj_b = _make_project(tmp_path / "B.flp", tempo=125.0)
+    ev212 = bytes(range(52))
+    ev213 = b"\xDE\xAD\xBE\xEF" * 16
+    slot_ev213 = b"\x01\x02\x03\x04" * 12
+    ev225 = struct.pack("<III", 0, ((0x7000 + (0 << 6) + 0) << 16) | 3, 777)
+
+    mgr1 = FlpTransactionManager(state_dir=state_root, persist_pending=True)
+    tx_a = mgr1.begin(proj_a, label="Binary grafts")["tx_id"]
+    tx_b = mgr1.begin(proj_b, label="Sibling tx")["tx_id"]
+
+    # Queue raw-bytes patch_graft across graft_channel, graft_mixer_chain, and add_channels!
+    mgr1.queue(tx_a, "graft_channel", name="BinLead", mixer_track=2, patch_graft={
+        "ok": True, "plugin": "Sytrus", "ev212": ev212, "ev213": ev213,
+    })
+    mgr1.queue(tx_a, "graft_mixer_chain", mixer_track=2, patch_graft={
+        "ok": True,
+        "slots": [{"slot": 0, "plugin": "Fruity Parametric EQ 2", "ev212": ev212, "ev213": slot_ev213}],
+        "ev225_raw": ev225,
+    })
+    mgr1.queue(tx_b, "set_tempo", tempo=138.0)
+
+    # transactions.json must contain BOTH transactions (no silent TypeError freeze!).
+    tx_json = state_root / "transactions.json"
+    assert tx_json.is_file()
+    doc = json.loads(tx_json.read_text(encoding="utf-8"))
+    assert {r["tx_id"] for r in doc["data"]["transactions"]} == {tx_a, tx_b}
+
+    # Reload into fresh manager: exact bytes are restored, preview and commit both succeed!
+    mgr2 = FlpTransactionManager(state_dir=state_root, persist_pending=True)
+    assert {t["tx_id"] for t in mgr2.pending()} == {tx_a, tx_b}
+    rehydrated_ops = mgr2._txs[tx_a].ops
+    assert rehydrated_ops[0]["payload"]["patch_graft"]["ev212"] == ev212
+    assert rehydrated_ops[0]["payload"]["patch_graft"]["ev213"] == ev213
+    assert rehydrated_ops[1]["payload"]["patch_graft"]["ev225_raw"] == ev225
+    assert rehydrated_ops[1]["payload"]["patch_graft"]["slots"][0]["ev213"] == slot_ev213
+
+    pv = mgr2.preview(tx_a)
+    assert pv["ok"] is True
+    committed = mgr2.commit(tx_a, check_changed_fn=lambda: False)
+    assert committed["ok"] is True
+    assert patch_mine.extract_channel_graft(proj_a, channel_index=1)["ev213"] == ev213
+    assert mgr2.commit(tx_b, check_changed_fn=lambda: False)["ok"] is True
+
+
+def test_rehydration_enforces_path_guard_defers_blocked_rows_and_rejects_bad_macros(tmp_path, monkeypatch):
+    from fl_studio_mcp import path_guard
+
+    state_root = tmp_path / "state"
+    dir_a = tmp_path / "studio_a"
+    dir_b = tmp_path / "studio_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    proj_a = _make_project(dir_a / "A.flp", tempo=120.0)
+    proj_b = _make_project(dir_b / "B.flp", tempo=120.0)
+    proj_macro_ok = _make_project(dir_a / "MacroOk.flp", tempo=120.0)
+    proj_macro_bad = _make_project(dir_a / "MacroBad.flp", tempo=120.0)
+    proj_op_blocked = _make_project(dir_a / "OpBlocked.flp", tempo=120.0)
+
+    monkeypatch.delenv(path_guard.ALLOWED_DIRS_ENV, raising=False)
+    mgr1 = FlpTransactionManager(state_dir=state_root, persist_pending=True)
+    tx_a = mgr1.begin(proj_a, label="In A")["tx_id"]
+    mgr1.queue(tx_a, "set_tempo", tempo=130.0)
+    tx_b = mgr1.begin(proj_b, label="In B")["tx_id"]
+    mgr1.queue(tx_b, "set_tempo", tempo=132.0)
+    tx_macro_ok = mgr1.begin(proj_macro_ok, label="Valid macro")["tx_id"]
+    mgr1.queue(tx_macro_ok, "add_channels", channels=[
+        {"name": "FactoryKick", "kind": "sampler", "sample_path": r"%FLStudioFactoryData%\Patches\Packs\Kick.wav"},
+    ])
+    tx_macro_bad = mgr1.begin(proj_macro_bad, label="Bad macro")["tx_id"]
+    mgr1.queue(tx_macro_bad, "add_channels", channels=[
+        {"name": "EscapeKick", "kind": "sampler", "sample_path": r"%FLStudioFactoryData%\..\..\secret.wav"},
+    ])
+    tx_op_blocked = mgr1.begin(proj_op_blocked, label="Op path in B")["tx_id"]
+    mgr1.queue(tx_op_blocked, "add_channels", channels=[
+        {"name": "SampleInB", "kind": "sampler", "sample_path": str(dir_b / "kick.wav")},
+    ])
+
+    # Narrow FLMCP_ALLOWED_DIRS to dir_a only!
+    monkeypatch.setenv(path_guard.ALLOWED_DIRS_ENV, str(dir_a))
+    mgr2 = FlpTransactionManager(state_dir=state_root, persist_pending=True)
+    active_ids = {t["tx_id"] for t in mgr2.pending()}
+    assert active_ids == {tx_a, tx_macro_ok}
+    # Blocked tx_b and tx_op_blocked are NOT loaded, while bad macro was permanently dropped.
+    assert tx_b not in active_ids and tx_op_blocked not in active_ids and tx_macro_bad not in active_ids
+
+    # Mutating active tx_a must preserve deferred rows (tx_b, tx_op_blocked) in transactions.json!
+    mgr2.queue(tx_a, "set_metadata", title="Still preserves deferred")
+    persisted_ids = {
+        r["tx_id"]
+        for r in json.loads((state_root / "transactions.json").read_text(encoding="utf-8"))["data"]["transactions"]
+    }
+    assert {tx_a, tx_macro_ok, tx_b, tx_op_blocked} == persisted_ids
+    assert tx_macro_bad not in persisted_ids
+
+    # Widen FLMCP_ALLOWED_DIRS back to tmp_path -> deferred tx_b & tx_op_blocked restore cleanly!
+    monkeypatch.setenv(path_guard.ALLOWED_DIRS_ENV, str(tmp_path))
+    mgr3 = FlpTransactionManager(state_dir=state_root, persist_pending=True)
+    assert {t["tx_id"] for t in mgr3.pending()} == {tx_a, tx_macro_ok, tx_b, tx_op_blocked}
+    assert mgr3.commit(tx_b, check_changed_fn=lambda: False)["ok"] is True
+
+
+@pytest.mark.parametrize(
+    "bad_macro",
+    [
+        r"%FLStudioFactoryData%\..\..\etc\passwd",
+        r"%Data%\foo:stream",
+        r"%Data%\\server\share\x.wav",
+        "%FLStudioUserData%\x00evil.wav",
+        "%Data%\nevil.wav",
+        r"%FLStudioEvil\..\bad.wav",
+    ],
+)
+def test_rehydration_rejects_malformed_fl_macros(tmp_path, bad_macro):
+    state_root = tmp_path / "state"
+    proj = _make_project(tmp_path / "Song.flp", tempo=120.0)
+    mgr1 = FlpTransactionManager(state_dir=state_root, persist_pending=True)
+    tx = mgr1.begin(proj)["tx_id"]
+    mgr1.queue(tx, "add_channels", channels=[{"name": "S", "kind": "sampler", "sample_path": bad_macro}])
+
+    mgr2 = FlpTransactionManager(state_dir=state_root, persist_pending=True)
+    assert mgr2.pending() == []
+    persisted = json.loads((state_root / "transactions.json").read_text(encoding="utf-8"))["data"]["transactions"]
+    assert persisted == []
+
+
+def test_transient_flp_read_oserror_defers_pending_tx_while_permanent_failures_drop(tmp_path, monkeypatch):
+    state_root = tmp_path / "state"
+    proj_locked = _make_project(tmp_path / "Locked.flp", tempo=120.0)
+    proj_deleted = _make_project(tmp_path / "Deleted.flp", tempo=120.0)
+    proj_stale = _make_project(tmp_path / "Stale.flp", tempo=120.0)
+    proj_ok = _make_project(tmp_path / "Ok.flp", tempo=120.0)
+
+    mgr1 = FlpTransactionManager(state_dir=state_root, persist_pending=True)
+    tx_locked = mgr1.begin(proj_locked, label="Locked by FL")["tx_id"]
+    mgr1.queue(tx_locked, "set_tempo", tempo=144.0)
+    tx_deleted = mgr1.begin(proj_deleted, label="Deleted")["tx_id"]
+    tx_stale = mgr1.begin(proj_stale, label="Stale")["tx_id"]
+    tx_ok = mgr1.begin(proj_ok, label="Healthy")["tx_id"]
+
+    # Delete proj_deleted and mutate proj_stale.
+    proj_deleted.unlink()
+    _make_project(tmp_path / "tmp_stale.flp", tempo=95.0)
+    os.replace(tmp_path / "tmp_stale.flp", proj_stale)
+
+    # Simulate FL holding an exclusive lock on proj_locked.
+    locked = {"on": True}
+    real_read_bytes = Path.read_bytes
+
+    def flaky_read(self: Path) -> bytes:
+        if self.resolve() == proj_locked.resolve() and locked["on"]:
+            raise PermissionError("Locked by FL Studio")
+        return real_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", flaky_read)
+    mgr2 = FlpTransactionManager(state_dir=state_root, persist_pending=True)
+    assert [t["tx_id"] for t in mgr2.pending()] == [tx_ok]
+
+    # Even after mutating tx_ok (which rewrites transactions.json), tx_locked MUST remain preserved!
+    mgr2.queue(tx_ok, "set_tempo", tempo=128.0)
+    persisted_ids = {
+        r["tx_id"]
+        for r in json.loads((state_root / "transactions.json").read_text(encoding="utf-8"))["data"]["transactions"]
+    }
+    assert persisted_ids == {tx_ok, tx_locked}
+    assert tx_deleted not in persisted_ids and tx_stale not in persisted_ids
+
+    # Once the lock clears, the next manager restores tx_locked cleanly!
+    locked["on"] = False
+    mgr3 = FlpTransactionManager(state_dir=state_root, persist_pending=True)
+    assert {t["tx_id"] for t in mgr3.pending()} == {tx_ok, tx_locked}
+    res = mgr3.commit(tx_locked, check_changed_fn=lambda: False)
+    assert res["ok"] is True and flp_parser.inspect_flp(proj_locked)["tempo"] == 144.0
+
+
+def test_transaction_preview_and_commit_surface_bare_generator_and_graft_warnings(tmp_path, monkeypatch):
+    from fl_studio_mcp import factory_patches
+
+    monkeypatch.setenv("FLMCP_FL_PRESET_DIR", "")
+    factory_patches.clear_cache()
+
+    proj = _arranged_project(tmp_path / "Song.flp")
+    mgr = FlpTransactionManager()
+    tx = mgr.begin(proj, label="Warn check")["tx_id"]
+
+    # Interleave two additive runs with a surgical op to test cross-run accumulation & deduplication.
+    mgr.queue(tx, "add_channels", channels=[{"name": "SilentLead", "kind": "generator", "plugin": "Serum"}])
+    mgr.queue(tx, "transpose_pattern", pattern=1, semitones=2)
+    mgr.queue(tx, "graft_channel", name="WarnGraft", patch_graft={
+        "ok": True,
+        "plugin": "Sytrus",
+        "ev212": bytes(52),
+        "ev213": b"\xAB" * 32,
+        "warnings": ["Sample not found: missing.wav"],
+    })
+    mgr.queue(tx, "add_channels", channels=[{"name": "SilentLead", "kind": "generator", "plugin": "Serum"}])
+
+    pv = mgr.preview(tx)
+    assert pv["ok"] is True
+    assert any("SilentLead" in w and "ev 213" in w for w in pv["warnings"])
+    assert "Sample not found: missing.wav" in pv["warnings"]
+    # Duplicate warning from identical second SilentLead should be deduplicated.
+    assert len(pv["warnings"]) == len(set(pv["warnings"]))
+
+    res = mgr.commit(tx, check_changed_fn=lambda: False)
+    assert res["ok"] is True
+    assert res["warnings"] == pv["warnings"]

@@ -129,6 +129,82 @@ def quarantine_file(path: Path, reason: str = "corrupt") -> Path | None:
     return aside
 
 
+def _load_state_record_status(
+    namespace: str,
+    *,
+    base_dir: Path | None = None,
+    max_age_sec: float | None = None,
+) -> tuple[str, dict[str, Any] | None]:
+    """Load the state record along with a status: ``'ok' | 'missing' | 'corrupt' | 'io_error'``."""
+    path = state_path(namespace, base_dir=base_dir)
+    if max_age_sec is not None:
+        if (isinstance(max_age_sec, bool) or not isinstance(max_age_sec, (int, float))
+                or not math.isfinite(max_age_sec) or float(max_age_sec) < 0.0):
+            raise ValueError("max_age_sec must be a non-negative finite number")
+    if not is_persistence_enabled():
+        return "missing", None
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return "missing", None
+    except OSError as exc:
+        log.warning("State file %s could not be read (%s); ignoring without overwriting", path, exc)
+        return "io_error", None
+
+    try:
+        text = raw.decode("utf-8")
+        record = json.loads(text)
+    except (UnicodeDecodeError, ValueError) as exc:
+        quarantine_file(path, f"invalid JSON: {exc}")
+        return "corrupt", None
+
+    if not isinstance(record, dict) or not isinstance(record.get("data"), dict):
+        quarantine_file(path, "invalid state record envelope")
+        return "corrupt", None
+
+    saved_at = record.get("saved_at")
+    if saved_at is not None and (
+        isinstance(saved_at, bool) or not isinstance(saved_at, (int, float)) or not math.isfinite(saved_at)
+    ):
+        quarantine_file(path, "invalid saved_at timestamp")
+        return "corrupt", None
+
+    if max_age_sec is not None:
+        if saved_at is None:
+            quarantine_file(path, "missing saved_at timestamp")
+            return "corrupt", None
+        if time.time() - float(saved_at) > float(max_age_sec):
+            return "missing", None
+
+    return "ok", record
+
+
+def load_state_status(
+    namespace: str,
+    *,
+    base_dir: Path | None = None,
+    state_dir: Path | None = None,
+    max_age_sec: float | None = None,
+    default: Any = None,
+) -> tuple[str, Any]:
+    """Load persisted payload for ``namespace`` with explicit read status.
+
+    Returns ``(status, data)`` where ``status`` is one of:
+    * ``"ok"`` — valid payload dict loaded into ``data``
+    * ``"missing"`` — file absent, expired, or persistence disabled (``data`` is ``default``)
+    * ``"corrupt"`` — invalid UTF-8/JSON/envelope was quarantined aside (``data`` is ``default``)
+    * ``"io_error"`` — transient OS read error (e.g. sharing lock); callers must NOT overwrite
+      the on-disk state file until a subsequent read succeeds (``data`` is ``default``)
+    """
+    if base_dir is not None and state_dir is not None and Path(base_dir) != Path(state_dir):
+        raise ValueError("Pass either base_dir or state_dir, not conflicting values")
+    eff_dir = base_dir if base_dir is not None else state_dir
+    status, record = _load_state_record_status(namespace, base_dir=eff_dir, max_age_sec=max_age_sec)
+    if status == "ok" and record is not None:
+        return "ok", record["data"]
+    return status, default
+
+
 def load_state_record(
     namespace: str,
     *,
@@ -142,47 +218,8 @@ def load_state_record(
     * Quarantines corrupt JSON or invalid envelopes to ``<namespace>.json.corrupt-<ns>``.
     * Returns ``None`` (without quarantining) if ``max_age_sec`` is set and the record expired.
     """
-    path = state_path(namespace, base_dir=base_dir)
-    if max_age_sec is not None:
-        if (isinstance(max_age_sec, bool) or not isinstance(max_age_sec, (int, float))
-                or not math.isfinite(max_age_sec) or float(max_age_sec) < 0.0):
-            raise ValueError("max_age_sec must be a non-negative finite number")
-    if not is_persistence_enabled():
-        return None
-    try:
-        raw = path.read_bytes()
-    except FileNotFoundError:
-        return None
-    except OSError as exc:
-        log.warning("State file %s could not be read (%s); ignoring without overwriting", path, exc)
-        return None
-
-    try:
-        text = raw.decode("utf-8")
-        record = json.loads(text)
-    except (UnicodeDecodeError, ValueError) as exc:
-        quarantine_file(path, f"invalid JSON: {exc}")
-        return None
-
-    if not isinstance(record, dict) or not isinstance(record.get("data"), dict):
-        quarantine_file(path, "invalid state record envelope")
-        return None
-
-    saved_at = record.get("saved_at")
-    if saved_at is not None and (
-        isinstance(saved_at, bool) or not isinstance(saved_at, (int, float)) or not math.isfinite(saved_at)
-    ):
-        quarantine_file(path, "invalid saved_at timestamp")
-        return None
-
-    if max_age_sec is not None:
-        if saved_at is None:
-            quarantine_file(path, "missing saved_at timestamp")
-            return None
-        if time.time() - float(saved_at) > float(max_age_sec):
-            return None
-
-    return record
+    status, record = _load_state_record_status(namespace, base_dir=base_dir, max_age_sec=max_age_sec)
+    return record if status == "ok" else None
 
 
 def load_state(
@@ -254,6 +291,7 @@ __all__ = [
     "is_persistence_enabled",
     "load_state",
     "load_state_record",
+    "load_state_status",
     "quarantine_file",
     "save_state",
     "state_dir",

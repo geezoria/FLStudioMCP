@@ -362,3 +362,257 @@ def test_setup_write_policy(monkeypatch: pytest.MonkeyPatch) -> None:
         assert path_guard.setup_write_allowed() is False
         with pytest.raises(ValueError, match="install_bridge"):
             path_guard.require_setup_write_allowed("install_bridge")
+
+
+# ---------------------------------------------------------------------------
+# Windows normalization hardening (R1-C2 / R2-C2b)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "dev_path",
+    [
+        r"\\.\C:",
+        r"\\.\C:\Windows\System32\cmd.exe",
+        r"\\.\C:Windows\System32\cmd.exe",
+        "//./C:/Windows/System32/cmd.exe",
+        "//./C:",
+        r"\\.\PhysicalDrive0",
+        r"\\.",
+        r"\\?\C:",
+        r"\\?\C:Windows\System32\cmd.exe",
+        "//?/C:",
+        r"\\?\GLOBALROOT\Device\HarddiskVolume1",
+        r"\\?",
+    ],
+)
+def test_windows_device_namespace_and_bare_verbatim_drive_unconditionally_rejected(
+    monkeypatch: pytest.MonkeyPatch, dev_path: str,
+) -> None:
+    monkeypatch.setattr(sys, "platform", "win32")
+    assert path_guard.is_sensitive_path(Path(dev_path)) == "Windows device namespace"
+    with pytest.raises(ValueError, match="Windows device namespace"):
+        path_guard.guard_path(dev_path, mode="read")
+    with pytest.raises(ValueError, match="Windows device namespace"):
+        path_guard.guard_path(dev_path, mode="write")
+    monkeypatch.setenv(path_guard.ALLOWED_DIRS_ENV, dev_path)
+    with pytest.raises(ValueError, match="Windows device namespace"):
+        path_guard.allowed_roots()
+
+
+def test_windows_valid_verbatim_drive_still_resolves_and_checks_rules(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(sys, "platform", "win32")
+    if os.name != "nt":
+        pytest.skip("Real Windows drive path check")
+    ok_file = tmp_path / "beat.flp"
+    verbatim_ok = "\\\\?\\" + str(ok_file)
+    assert path_guard.guard_path(verbatim_ok, mode="write") == ok_file.resolve()
+
+    fake_win = tmp_path / "Windows"
+    monkeypatch.setenv("SystemRoot", str(fake_win))
+    verbatim_sys = "\\\\?\\" + str(fake_win / "System32" / "cmd.exe")
+    with pytest.raises(ValueError, match="sensitive"):
+        path_guard.guard_path(verbatim_sys, mode="read")
+
+
+@pytest.mark.parametrize(
+    "unc_path",
+    [
+        r"\\localhost\C$\Windows\System32\cmd.exe",
+        "//localhost/C$/Windows/System32/cmd.exe",
+        r"\\?\UNC\localhost\C$\Windows\System32\cmd.exe",
+        r"\\127.0.0.1\ADMIN$\System32\cmd.exe",
+        r"\\127.0.0.1\ADMIN$\win.ini",
+        r"\\::1\C$\Windows\System32\cmd.exe",
+        r"\\192.0.2.1\share\x.wav",
+        "//192.0.2.1/share/x.wav",
+        r"\\?\UNC\192.0.2.1\share\x.wav",
+        r"\\TESTBOX\C$\Windows\System32\cmd.exe",
+        r"\\onlyserver",
+    ],
+)
+def test_windows_unc_blocked_by_default_without_network_resolve(
+    monkeypatch: pytest.MonkeyPatch, unc_path: str,
+) -> None:
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setenv("COMPUTERNAME", "TESTBOX")
+
+    resolve_calls: list[str] = []
+    real_resolve = Path.resolve
+
+    def spy_resolve(self: Path, strict: bool = False) -> Path:
+        text = str(self)
+        if text.startswith("\\\\") or text.startswith("//"):
+            resolve_calls.append(text)
+        return real_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", spy_resolve)
+
+    assert path_guard.is_sensitive_path(Path(unc_path)) is not None
+    with pytest.raises(ValueError, match="Refusing"):
+        path_guard.guard_path(unc_path, mode="read")
+    # Must reject un-allowlisted UNC paths without touching SMB via Path.resolve().
+    assert resolve_calls == []
+
+
+def test_windows_unc_with_allowed_dirs_enforces_unc_root_and_admin_share_sensitivity(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setenv("COMPUTERNAME", "MYSTUDIO")
+
+    if os.name == "nt":
+        drive = tmp_path.drive.rstrip(":")
+        rel_after_drive = str(tmp_path)[len(tmp_path.drive):].lstrip("\\/")
+        fake_home = tmp_path / "home"
+        fake_win = tmp_path / "Windows"
+    else:
+        drive = "C"
+        rel_after_drive = r"Users\tester\Studio"
+        fake_home = Path(r"C:\Users\tester")
+        fake_win = Path(r"C:\Windows")
+
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+    monkeypatch.setenv("SystemRoot", str(fake_win))
+    monkeypatch.setenv("WINDIR", str(fake_win))
+
+    # 1. Local allowlist does NOT unlock UNC paths (even loopback admin share).
+    monkeypatch.setenv(path_guard.ALLOWED_DIRS_ENV, str(tmp_path))
+    with pytest.raises(ValueError, match="Refusing"):
+        path_guard.guard_path(rf"\\localhost\{drive}$\{rel_after_drive}\song.flp", mode="read")
+    with pytest.raises(ValueError, match="Refusing"):
+        path_guard.guard_path(r"\\192.0.2.1\share\song.flp", mode="read")
+
+    # 2. Broad loopback admin share allowlist allows normal files inside it,
+    #    but STILL blocks sensitive directories/files mapped from <drive>$ and ADMIN$!
+    orig_resolve = Path.resolve
+
+    for host in ("localhost", "127.0.0.1", "::1", "MYSTUDIO"):
+        monkeypatch.setenv(path_guard.ALLOWED_DIRS_ENV, rf"\\{host}\{drive}$")
+        if os.name == "nt":
+            rel_ssh = str(fake_home / ".ssh" / "id_rsa")[len(tmp_path.drive):].lstrip("\\/")
+            rel_sys = str(fake_win / "System32" / "cmd.exe")[len(tmp_path.drive):].lstrip("\\/")
+            rel_ok = str(tmp_path / "Music" / "beat.flp")[len(tmp_path.drive):].lstrip("\\/")
+        else:
+            rel_ssh = r"Users\tester\.ssh\id_rsa"
+            rel_sys = r"Windows\System32\cmd.exe"
+            rel_ok = r"Users\tester\Music\beat.flp"
+
+        # Avoid network calls on ::1 / fake COMPUTERNAME when running on Windows by mocking resolve for UNC only.
+        if os.name == "nt" and host in ("::1", "MYSTUDIO"):
+            import ntpath
+
+            def _fake_unc_resolve(self: Path, strict: bool = False) -> Path:
+                s = str(self)
+                if s.startswith("\\\\") or s.startswith("//"):
+                    return Path(ntpath.normpath(s.replace("/", "\\")))
+                return orig_resolve(self, strict=strict)
+
+            monkeypatch.setattr(Path, "resolve", _fake_unc_resolve)
+        else:
+            monkeypatch.setattr(Path, "resolve", orig_resolve)
+
+        with pytest.raises(ValueError, match="SSH"):
+            path_guard.guard_path(rf"\\{host}\{drive}$\{rel_ssh}", mode="read")
+        with pytest.raises(ValueError, match="System32"):
+            path_guard.guard_path(rf"\\{host}\{drive}$\{rel_sys}", mode="read")
+        ok = path_guard.guard_path(rf"\\{host}\{drive}$\{rel_ok}", mode="write")
+        assert ok.name == "beat.flp"
+        # Different host/share still blocked.
+        with pytest.raises(ValueError, match="Refusing"):
+            path_guard.guard_path(r"\\192.0.2.1\share\x.wav", mode="read")
+
+    monkeypatch.setattr(Path, "resolve", orig_resolve)
+
+    # 3. ADMIN$ maps to SystemRoot and still blocks System32 unless explicitly allowlisted.
+    monkeypatch.setenv(path_guard.ALLOWED_DIRS_ENV, r"\\localhost\ADMIN$")
+    with pytest.raises(ValueError, match="System32"):
+        path_guard.guard_path(r"\\localhost\ADMIN$\System32\cmd.exe", mode="read")
+
+    monkeypatch.setenv(path_guard.ALLOWED_DIRS_ENV, r"\\localhost\ADMIN$\System32")
+    allowed_sys = path_guard.guard_path(r"\\localhost\ADMIN$\System32\drivers\etc\hosts", mode="read")
+    assert allowed_sys.name == "hosts"
+
+    # 4. Explicit opt-in on a sensitive UNC directory unlocks ONLY that directory.
+    if os.name == "nt":
+        rel_ssh_dir = str(fake_home / ".ssh")[len(tmp_path.drive):].lstrip("\\/")
+        rel_aws_file = str(fake_home / ".aws" / "credentials")[len(tmp_path.drive):].lstrip("\\/")
+    else:
+        rel_ssh_dir = r"Users\tester\.ssh"
+        rel_aws_file = r"Users\tester\.aws\credentials"
+    monkeypatch.setenv(path_guard.ALLOWED_DIRS_ENV, rf"\\localhost\{drive}$\{rel_ssh_dir}")
+    assert path_guard.guard_path(rf"\\localhost\{drive}$\{rel_ssh_dir}\config", mode="read").name == "config"
+    with pytest.raises(ValueError, match="Refusing"):
+        path_guard.guard_path(rf"\\localhost\{drive}$\{rel_aws_file}", mode="read")
+
+
+@pytest.mark.parametrize(
+    "ads_path",
+    [
+        "~/.netrc::$DATA",
+        "~/.npmrc:evil.wav",
+        "ok.wav:hidden",
+        r"C:\Music\ok.wav:hidden",
+        r"\\?\C:\Music\ok.wav::$DATA",
+        r"\\localhost\C$\Music\ok.wav:secret",
+        "C:rel.wav:stream",
+        ":onlystream",
+    ],
+)
+def test_windows_ntfs_alternate_data_streams_rejected(
+    monkeypatch: pytest.MonkeyPatch, ads_path: str,
+) -> None:
+    monkeypatch.setattr(sys, "platform", "win32")
+    with pytest.raises(ValueError, match="alternate data stream"):
+        path_guard.guard_path(ads_path, mode="read")
+    with pytest.raises(ValueError, match="alternate data stream"):
+        path_guard.is_sensitive_path(Path(ads_path))
+
+
+def test_posix_colons_still_allowed_off_windows(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(sys, "platform", "linux")
+    if os.name == "nt":
+        pytest.skip("POSIX filename with colon")
+    p = tmp_path / "take:1.wav"
+    assert path_guard.guard_path(p, mode="write") == p.resolve()
+
+
+@pytest.mark.parametrize(
+    "trailing_path",
+    [
+        "~/.netrc.",
+        "~/.netrc ",
+        "~/.ssh./authorized_keys",
+        "~/.ssh /id_rsa",
+        r"C:\Users\me\Music\beat.flp.",
+        r"C:\Users\me\Music\beat.flp ",
+        r"C:\Users\me\sub.\beat.flp",
+        r"C:\Users\me\sub \beat.flp",
+        r"C:\Users\me\...\beat.flp",
+        r"\\?\C:\Users\me\.netrc.",
+    ],
+)
+def test_windows_trailing_dots_and_spaces_rejected_and_normalized_in_path_key(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, trailing_path: str,
+) -> None:
+    monkeypatch.setattr(sys, "platform", "win32")
+    with pytest.raises(ValueError, match="dot or space"):
+        path_guard.guard_path(trailing_path, mode="read")
+    with pytest.raises(ValueError, match="dot or space"):
+        path_guard.is_sensitive_path(Path(trailing_path))
+
+    # '.' and '..' components remain valid.
+    dot_ok = tmp_path / "." / "sub" / ".." / "beat.flp"
+    assert path_guard.guard_path(dot_ok, mode="write") == (tmp_path / "beat.flp").resolve()
+
+    # Defense-in-depth: _path_key strips trailing dots and spaces per segment.
+    base = tmp_path / ".ssh" / "authorized_keys"
+    assert path_guard._path_key(tmp_path / ".ssh." / "authorized_keys") == path_guard._path_key(base)
+    assert path_guard._path_key(tmp_path / ".ssh " / "authorized_keys.") == path_guard._path_key(base)
+    assert path_guard._path_key(tmp_path / ".netrc.") == path_guard._path_key(tmp_path / ".netrc")
+    assert path_guard._path_key(tmp_path / ".netrc ") == path_guard._path_key(tmp_path / ".netrc")

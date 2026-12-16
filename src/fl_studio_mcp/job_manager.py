@@ -313,12 +313,57 @@ class BackgroundJobManager:
         self._closed = False
         self._persist = bool(persist)
         self._state_dir = Path(state_dir).expanduser() if state_dir is not None else None
+        self._load_failed = False
         if self._persist and state_store.is_persistence_enabled():
             self._load_persisted()
+
+    def _parse_persisted_jobs(self, data: Any) -> tuple[list[tuple[_Job, bool]], bool]:
+        if not isinstance(data, dict):
+            return [], False
+        raw_jobs = data.get("jobs")
+        if not isinstance(raw_jobs, list):
+            return [], False
+        rebuilt: list[tuple[_Job, bool]] = []
+        dropped = False
+        for row in raw_jobs:
+            if not isinstance(row, dict):
+                dropped = True
+                continue
+            item = _Job.from_record(row, next(self._seq))
+            if item is None:
+                dropped = True
+                continue
+            rebuilt.append(item)
+        return rebuilt, dropped
+
+    def _recover_failed_load_locked(self) -> bool:
+        """Retry reading persisted jobs after a startup I/O error. Caller holds ``self._lock``."""
+        status, data = state_store.load_state_status(_JOBS_STATE_NAMESPACE, base_dir=self._state_dir)
+        if status == "io_error":
+            return False
+        self._load_failed = False
+        if status == "ok":
+            rebuilt, _dropped = self._parse_persisted_jobs(data)
+            rebuilt = rebuilt[-self.max_retained:]
+            prior_jobs = [job for job, _ in rebuilt if job.job_id not in self._jobs]
+            if prior_jobs:
+                current_jobs = sorted(self._jobs.values(), key=lambda j: j.seq)
+                self._seq = itertools.count(1)
+                merged: OrderedDict[str, _Job] = OrderedDict()
+                for job in prior_jobs + current_jobs:
+                    job.seq = next(self._seq)
+                    merged[job.job_id] = job
+                self._jobs = merged
+                self._evict()
+                log.info("Merged %d persisted jobs after an earlier read failure", len(prior_jobs))
+        return True
 
     def _persist_locked(self) -> None:
         """Persist bounded job metadata summaries to `state_store`. Caller holds `self._lock`."""
         if not self._persist or not state_store.is_persistence_enabled():
+            return
+        if self._load_failed and not self._recover_failed_load_locked():
+            log.warning("Not saving jobs state: existing file still cannot be read; refusing to overwrite")
             return
         ordered = sorted(self._jobs.values(), key=lambda j: j.seq)
         active = [j for j in ordered if j.status in ACTIVE_STATES]
@@ -331,23 +376,14 @@ class BackgroundJobManager:
         )
 
     def _load_persisted(self) -> None:
-        data = state_store.load_state(_JOBS_STATE_NAMESPACE, base_dir=self._state_dir)
-        if not isinstance(data, dict):
+        status, data = state_store.load_state_status(_JOBS_STATE_NAMESPACE, base_dir=self._state_dir)
+        if status == "io_error":
+            self._load_failed = True
             return
-        raw_jobs = data.get("jobs")
-        if not isinstance(raw_jobs, list):
+        self._load_failed = False
+        if status != "ok":
             return
-        rebuilt: list[tuple[_Job, bool]] = []
-        dropped = False
-        for row in raw_jobs:
-            if not isinstance(row, dict):
-                dropped = True
-                continue
-            item = _Job.from_record(row, next(self._seq))
-            if item is None:
-                dropped = True
-                continue
-            rebuilt.append(item)
+        rebuilt, dropped = self._parse_persisted_jobs(data)
         rebuilt = rebuilt[-self.max_retained:]
         changed = dropped or any(was_int for _, was_int in rebuilt)
         with self._lock:
@@ -651,6 +687,9 @@ def configure_job_manager(
     global _default
     with _default_lock:
         prev = _default
+        if prev is not None:
+            with prev._lock:
+                prev._persist = False
         _default = BackgroundJobManager(
             max_workers=max_workers,
             max_retained=max_retained,
@@ -667,14 +706,21 @@ def configure_job_manager(
 def reset_job_manager(*, wait: bool = False, clear_persisted: bool = False) -> None:
     """Shut down and clear the process-wide job manager (optionally removing persisted state)."""
     global _default
+    prev_persisted = False
+    prev_state_dir: Path | None = None
     with _default_lock:
         prev = _default
         _default = None
+        if prev is not None:
+            with prev._lock:
+                prev_persisted = prev._persist
+                prev_state_dir = prev._state_dir
+                prev._persist = False
     if prev is not None:
         prev.shutdown(wait=wait)
     if clear_persisted:
-        if prev is not None and prev._persist:
-            state_store.clear_state(_JOBS_STATE_NAMESPACE, base_dir=prev._state_dir)
+        if prev is not None and prev_persisted:
+            state_store.clear_state(_JOBS_STATE_NAMESPACE, base_dir=prev_state_dir)
         elif prev is None and state_store.env_requests_persistence():
             state_store.clear_state(_JOBS_STATE_NAMESPACE)
 

@@ -485,3 +485,272 @@ def test_action_journal_state_path_ttl_and_corrupt_quarantine(
     assert j_corrupt.quarantined_path is not None
     assert ".corrupt-" in j_corrupt.quarantined_path.name
     assert j_corrupt.history()["total_recorded"] == 0
+
+
+# ---------------------------------------------------------------------------
+# R1-M8: load_state_status & transient read OSError protection across managers
+# ---------------------------------------------------------------------------
+
+
+def test_load_state_status_distinguishes_ok_missing_corrupt_and_io_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    # missing (absent)
+    assert state_store.load_state_status("absent", state_dir=tmp_path, default={"d": 1}) == ("missing", {"d": 1})
+
+    # ok (supports both base_dir and state_dir)
+    path = state_store.save_state("status_ns", {"k": "v"}, base_dir=tmp_path)
+    assert path is not None
+    assert state_store.load_state_status("status_ns", base_dir=tmp_path) == ("ok", {"k": "v"})
+    assert state_store.load_state_status("status_ns", state_dir=tmp_path) == ("ok", {"k": "v"})
+
+    # io_error: transient PermissionError MUST NOT quarantine or erase the file
+    real_read_bytes = Path.read_bytes
+
+    def fail_read(self: Path) -> bytes:
+        if self == path:
+            raise PermissionError("AV lock")
+        return real_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", fail_read)
+    assert state_store.load_state_status("status_ns", state_dir=tmp_path, default="fallback") == (
+        "io_error", "fallback",
+    )
+    assert path.is_file()
+    assert not list(tmp_path.glob("*.corrupt-*"))
+    assert state_store.load_state_record("status_ns", base_dir=tmp_path) is None
+    monkeypatch.undo()
+
+    # corrupt: invalid JSON is quarantined and returns "corrupt"
+    path.write_text("{broken json", encoding="utf-8")
+    assert state_store.load_state_status("status_ns", state_dir=tmp_path, default=None) == ("corrupt", None)
+    assert not path.exists()
+    assert len(list(tmp_path.glob("status_ns.json.corrupt-*"))) == 1
+
+
+def test_takes_store_refuses_overwrite_on_load_io_error_and_merges_on_recovery(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    state_root = tmp_path / "state"
+    s1 = variations.TakesStore(persist=True, state_dir=state_root)
+    b1 = s1.register_batch(kind="compose", label="prior batch", takes=[{"label": "v1"}, {"label": "v2"}])
+    takes_file = state_root / "takes.json"
+    original_bytes = takes_file.read_bytes()
+
+    locked = {"on": True}
+    real_read_bytes = Path.read_bytes
+
+    def flaky_read(self: Path) -> bytes:
+        if self == takes_file and locked["on"]:
+            raise PermissionError("locked by scanner")
+        return real_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", flaky_read)
+    s2 = variations.TakesStore(persist=True, state_dir=state_root)
+    assert s2._load_failed is True
+
+    # Writing while still locked MUST NOT wipe prior persisted batches.
+    b2 = s2.register_batch(kind="compose", label="new batch", takes=[{"label": "n1"}, {"label": "n2"}])
+    assert real_read_bytes(takes_file) == original_bytes
+    assert s2._load_failed is True
+
+    # Once readable, next write recovers, merges prior + current, and persists both!
+    locked["on"] = False
+    b3 = s2.register_batch(kind="compose", label="third batch", takes=[{"label": "t1"}, {"label": "t2"}])
+    assert s2._load_failed is False
+
+    s3 = variations.TakesStore(persist=True, state_dir=state_root)
+    assert s3.get_batch(b1["batch_id"])["label"] == "prior batch"
+    assert s3.get_batch(b2["batch_id"])["label"] == "new batch"
+    assert s3.get_batch(b3["batch_id"])["label"] == "third batch"
+
+
+def test_job_manager_refuses_overwrite_on_load_io_error_and_merges_on_recovery(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    state_root = tmp_path / "state"
+    m1 = job_manager.BackgroundJobManager(max_workers=1, persist=True, state_dir=state_root)
+    try:
+        j1 = m1.submit("render", lambda _ctx: "r1", label="Prior Job")["job_id"]
+        assert m1.result(j1, wait_sec=5)["status"] == "completed"
+    finally:
+        m1.shutdown(wait=True)
+
+    jobs_file = state_root / "jobs.json"
+    original_bytes = jobs_file.read_bytes()
+
+    locked = {"on": True}
+    real_read_bytes = Path.read_bytes
+
+    def flaky_read(self: Path) -> bytes:
+        if self == jobs_file and locked["on"]:
+            raise PermissionError("locked by scanner")
+        return real_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", flaky_read)
+    m2 = job_manager.BackgroundJobManager(max_workers=1, persist=True, state_dir=state_root)
+    try:
+        assert m2._load_failed is True
+        j2 = m2.submit("analysis", lambda _ctx: "r2", label="While Locked")["job_id"]
+        assert m2.result(j2, wait_sec=5)["status"] == "completed"
+        assert real_read_bytes(jobs_file) == original_bytes
+        assert m2._load_failed is True
+
+        locked["on"] = False
+        j3 = m2.submit("stems", lambda _ctx: "r3", label="After Unlock")["job_id"]
+        assert m2.result(j3, wait_sec=5)["status"] == "completed"
+        assert m2._load_failed is False
+    finally:
+        m2.shutdown(wait=True)
+
+    m3 = job_manager.BackgroundJobManager(max_workers=1, persist=True, state_dir=state_root)
+    try:
+        # Ordering: newest first -> j3, j2, j1.
+        labels = [row["label"] for row in m3.list_jobs()]
+        assert labels == ["After Unlock", "While Locked", "Prior Job"]
+    finally:
+        m3.shutdown(wait=True)
+
+
+def test_flp_transaction_manager_refuses_overwrite_on_load_io_error_and_merges(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    state_root = tmp_path / "state"
+    proj1 = _make_flp(tmp_path / "One.flp", tempo=120.0)
+    proj2 = _make_flp(tmp_path / "Two.flp", tempo=125.0)
+
+    mgr1 = flp_transaction.FlpTransactionManager(state_dir=state_root, persist_pending=True)
+    tx1 = mgr1.begin(proj1, label="Prior TX")["tx_id"]
+    mgr1.queue(tx1, "set_tempo", tempo=130.0)
+    tx_file = state_root / "transactions.json"
+    original_bytes = tx_file.read_bytes()
+
+    locked = {"on": True}
+    real_read_bytes = Path.read_bytes
+
+    def flaky_read(self: Path) -> bytes:
+        if self == tx_file and locked["on"]:
+            raise PermissionError("locked")
+        return real_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", flaky_read)
+    mgr2 = flp_transaction.FlpTransactionManager(state_dir=state_root, persist_pending=True)
+    assert mgr2._load_failed is True
+
+    tx2 = mgr2.begin(proj2, label="New TX")["tx_id"]
+    assert real_read_bytes(tx_file) == original_bytes
+    assert mgr2._load_failed is True
+
+    locked["on"] = False
+    mgr2.queue(tx2, "set_tempo", tempo=140.0)
+    assert mgr2._load_failed is False
+
+    mgr3 = flp_transaction.FlpTransactionManager(state_dir=state_root, persist_pending=True)
+    assert {t["tx_id"] for t in mgr3.pending()} == {tx1, tx2}
+
+
+# ---------------------------------------------------------------------------
+# R1-M10: configure_job_manager / reset_job_manager worker persistence race
+# ---------------------------------------------------------------------------
+
+
+def test_reset_and_configure_job_manager_prevent_stale_worker_persistence_race(tmp_path: Path) -> None:
+    state_root = tmp_path / "state"
+
+    # 1. reset_job_manager(wait=False, clear_persisted=True): finishing worker must NOT recreate jobs.json.
+    started = threading.Event()
+    release = threading.Event()
+    done = threading.Event()
+    try:
+        mgr = job_manager.configure_job_manager(max_workers=1, persist=True, state_dir=state_root)
+
+        def slow_work(_ctx: job_manager.JobContext) -> str:
+            started.set()
+            release.wait(5)
+            done.set()
+            return "late"
+
+        mgr.submit("render", slow_work, label="Old Slow Job")
+        assert started.wait(5)
+        assert (state_root / "jobs.json").is_file()
+
+        job_manager.reset_job_manager(wait=False, clear_persisted=True)
+        assert not (state_root / "jobs.json").exists()
+
+        release.set()
+        assert done.wait(5)
+        # Allow worker thread to finish `_finish()` cleanly.
+        mgr._executor.shutdown(wait=True)
+        assert not (state_root / "jobs.json").exists()
+    finally:
+        release.set()
+        job_manager.reset_job_manager(wait=True)
+
+    # 2. configure_job_manager(): finishing worker from prev must NOT clobber new manager's jobs.json.
+    started2 = threading.Event()
+    release2 = threading.Event()
+    try:
+        prev = job_manager.configure_job_manager(max_workers=1, persist=True, state_dir=state_root)
+
+        def old_work(_ctx: job_manager.JobContext) -> str:
+            started2.set()
+            release2.wait(5)
+            return "stale"
+
+        old_id = prev.submit("render", old_work, label="Stale Worker")["job_id"]
+        assert started2.wait(5)
+
+        replacement = job_manager.configure_job_manager(max_workers=1, persist=True, state_dir=state_root)
+        new_id = replacement.submit("analysis", lambda _ctx: "fresh", label="Fresh Worker")["job_id"]
+        assert replacement.result(new_id, wait_sec=5)["status"] == "completed"
+
+        # Now let the old manager's worker finish; jobs.json must keep Fresh Worker and never revert.
+        release2.set()
+        prev._executor.shutdown(wait=True)
+
+        persisted = state_store.load_state("jobs", base_dir=state_root)
+        assert persisted is not None
+        ids = {r["job_id"]: r["status"] for r in persisted["jobs"]}
+        assert ids[new_id] == "completed"
+        # Old job was marked interrupted when replacement loaded, NOT overwritten as "cancelled"/"completed".
+        assert ids.get(old_id) == job_manager.INTERRUPTED
+    finally:
+        release2.set()
+        job_manager.reset_job_manager(wait=True)
+
+
+# ---------------------------------------------------------------------------
+# R2-M9: fl_setup(action="self_test") is a read-only noop in ActionJournal
+# ---------------------------------------------------------------------------
+
+
+def test_action_journal_fl_setup_self_test_is_noop_and_does_not_block_rollback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[str, dict]] = []
+
+    class _Client:
+        def call(self, action: str, **params: object) -> dict:
+            calls.append((action, params))
+            return {"ok": True}
+
+    monkeypatch.setattr(action_journal, "get_client", lambda: _Client())
+
+    j = action_journal.ActionJournal()
+    e_move = j.record("pattern_move", {"direction": 1}, result={"ok": True})
+    e_check = j.record("fl_setup", {"action": "check"}, result={"ok": True})
+    e_self = j.record("fl_setup", {"action": "self_test"}, result={"ok": True})
+    e_fix = j.record("fl_setup", {"action": "fix"}, result={"ok": True})
+
+    assert e_move is not None and e_move.strategy == "inverse"
+    assert e_check is not None and e_check.strategy == "noop"
+    assert e_self is not None and e_self.strategy == "noop"
+    assert e_fix is not None and e_fix.strategy == "manual"
+
+    # When only check/self_test follow a rollbackable edit, rollback succeeds cleanly!
+    j2 = action_journal.ActionJournal()
+    j2.record("pattern_move", {"direction": 1}, result={"ok": True})
+    j2.record("fl_setup", {"action": "self_test"}, result={"ok": True})
+    res = j2.rollback(steps=1, dry_run=False)
+    assert res["ok"] is True
+    assert calls == [("patterns.move", {"direction": -1})]

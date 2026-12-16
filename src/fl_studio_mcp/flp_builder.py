@@ -36,6 +36,13 @@ _DEFAULT_CLIP_STRIDE = 80
 _DEFAULT_PPQ = 96
 _DEFAULT_CHANNEL_COLOR_BGR = 0x006A645C  # neutral FL gray-blue
 
+
+def default_target_version(*, dynamic: bool = False) -> tuple[int, int, int]:
+    """Return the ``(major, minor, patch)`` FL version tuple stamped on fresh ``.flp`` builds."""
+    ver = _DYNAMIC_FL_VERSION if dynamic else _DEFAULT_FL_VERSION
+    parts = [int(v) for v in ver.split(".")[:3]]
+    return (parts[0], parts[1], parts[2])
+
 # Canonical FL Studio 24.2–26 binary defaults extracted from FL's factory `Empty.flp`
 # so standalone `.flp` files open and render cleanly on FL Studio 2024–2026 without warnings.
 _FL_PROJ_237_DEFAULT = bytes.fromhex("538c412c4d85e440000000d290a2643f")
@@ -180,6 +187,7 @@ def _encode_grafted_channel(
     *,
     unicode: bool,
     target_version: tuple[int, ...] | None = None,
+    warnings_out: list[str] | None = None,
 ) -> bytes:
     """A channel carrying a Patch Mine plugin state (`patch_path` or `patch_graft`)."""
     from . import patch_mine  # lazy: patch_mine imports this module back
@@ -203,6 +211,10 @@ def _encode_grafted_channel(
         )
     elif not isinstance(graft, dict):
         raise ValueError("patch_graft must be an extract_channel_graft result object")
+    if warnings_out is not None:
+        for w in graft.get("warnings") or ():
+            if isinstance(w, str) and w and w not in warnings_out:
+                warnings_out.append(w)
     return patch_mine.build_grafted_channel_events(
         index,
         graft,
@@ -265,7 +277,13 @@ def _encode_channel_events(
     warnings_out: list[str] | None = None,
 ) -> bytes:
     if spec.get("patch_path") is not None or spec.get("patch_graft") is not None:
-        return _encode_grafted_channel(index, spec, unicode=unicode, target_version=target_version)
+        return _encode_grafted_channel(
+            index,
+            spec,
+            unicode=unicode,
+            target_version=target_version,
+            warnings_out=warnings_out,
+        )
     kind = str(spec.get("kind", "sampler")).strip().lower()
     if kind in ("automation_clip", "automation"):
         from . import flp_automation  # lazy: flp_automation imports this module back
@@ -320,6 +338,7 @@ def _encode_channel_events(
                 grafted_spec,
                 unicode=unicode,
                 target_version=target_version,
+                warnings_out=warnings_out,
             )
         if warnings_out is not None:
             warnings_out.append(
@@ -932,6 +951,7 @@ def _build_fresh_flp_bytes(
     slot_counts = {track: patch_mine._required_slots(graft["slots"]) for track, graft in chains.items()}
     dynamic = any(count > patch_mine._LEGACY_MAX_SLOTS for count in slot_counts.values())
     version = _DYNAMIC_FL_VERSION if dynamic else _DEFAULT_FL_VERSION
+    target_version = default_target_version(dynamic=dynamic)
     clip_stride = 88 if dynamic else _DEFAULT_CLIP_STRIDE
     song_mode = 1 if placements else 0
     beats_per_bar, ts_num, ts_den = resolve_time_signature(beats_per_bar, time_sig_num, time_sig_den)
@@ -971,6 +991,7 @@ def _build_fresh_flp_bytes(
             ch,
             unicode=True,
             beats_per_bar=beats_per_bar,
+            target_version=target_version,
             auto_graft_factory=auto_graft_factory,
             warnings_out=warnings_out,
         ))

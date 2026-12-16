@@ -143,26 +143,17 @@ class TakesStore:
         self._max = max(1, int(max_batches))
         self._persist = bool(persist)
         self._state_dir = Path(state_dir).expanduser() if state_dir is not None else None
+        self._load_failed = False
         if self._persist and state_store.is_persistence_enabled():
             self._load_persisted()
 
-    def _persist_locked(self) -> None:
-        """Persist batches to `state_store`. Caller holds `self._lock`."""
-        if not self._persist or not state_store.is_persistence_enabled():
-            return
-        state_store.save_state(
-            _TAKES_STATE_NAMESPACE,
-            {"batches": list(self._batches.values())},
-            base_dir=self._state_dir,
-        )
-
-    def _load_persisted(self) -> None:
-        data = state_store.load_state(_TAKES_STATE_NAMESPACE, base_dir=self._state_dir)
+    @staticmethod
+    def _parse_persisted_batches(data: Any) -> list[dict[str, Any]]:
         if not isinstance(data, dict):
-            return
+            return []
         raw_batches = data.get("batches")
         if not isinstance(raw_batches, list):
-            return
+            return []
         valid: list[dict[str, Any]] = []
         for row in raw_batches:
             if not isinstance(row, dict):
@@ -206,6 +197,54 @@ class TakesStore:
                 "meta": copy.deepcopy(row["meta"]) if isinstance(row.get("meta"), dict) else {},
                 "takes": clean_takes,
             })
+        return valid
+
+    def _recover_failed_load_locked(self) -> bool:
+        """Retry reading persisted takes after a startup I/O error. Caller holds ``self._lock``."""
+        status, data = state_store.load_state_status(_TAKES_STATE_NAMESPACE, base_dir=self._state_dir)
+        if status == "io_error":
+            return False
+        self._load_failed = False
+        if status == "ok":
+            prior = self._parse_persisted_batches(data)
+            if prior:
+                merged: OrderedDict[str, dict[str, Any]] = OrderedDict()
+                for batch in prior:
+                    bid = batch["batch_id"]
+                    if bid not in self._batches:
+                        merged[bid] = batch
+                        self._batch_locks.setdefault(bid, threading.RLock())
+                for bid, batch in self._batches.items():
+                    merged[bid] = batch
+                while len(merged) > self._max:
+                    evicted_id, _ = merged.popitem(last=False)
+                    self._batch_locks.pop(evicted_id, None)
+                self._batches = merged
+                log.info("Merged %d persisted takes batches after an earlier read failure", len(prior))
+        return True
+
+    def _persist_locked(self) -> None:
+        """Persist batches to `state_store`. Caller holds `self._lock`."""
+        if not self._persist or not state_store.is_persistence_enabled():
+            return
+        if self._load_failed and not self._recover_failed_load_locked():
+            log.warning("Not saving takes state: existing file still cannot be read; refusing to overwrite")
+            return
+        state_store.save_state(
+            _TAKES_STATE_NAMESPACE,
+            {"batches": list(self._batches.values())},
+            base_dir=self._state_dir,
+        )
+
+    def _load_persisted(self) -> None:
+        status, data = state_store.load_state_status(_TAKES_STATE_NAMESPACE, base_dir=self._state_dir)
+        if status == "io_error":
+            self._load_failed = True
+            return
+        self._load_failed = False
+        if status != "ok":
+            return
+        valid = self._parse_persisted_batches(data)
         with self._lock:
             for batch in valid[-self._max:]:
                 bid = batch["batch_id"]
@@ -303,6 +342,7 @@ class TakesStore:
         with self._lock:
             self._batches.clear()
             self._batch_locks.clear()
+            self._load_failed = False
             self._persist_locked()
 
     # -- resolution -------------------------------------------------------------

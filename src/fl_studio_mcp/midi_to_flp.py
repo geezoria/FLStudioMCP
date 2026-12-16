@@ -459,7 +459,9 @@ def compile_midi_to_flp(
     base_lane_offset = 0
     base_mixer_offset = 0
     fl_ppq = flp_builder._DEFAULT_PPQ
-    target_version: tuple[int, ...] | None = None
+    target_version: tuple[int, ...] | None = (
+        flp_builder.default_target_version() if source_path is None else None
+    )
 
     if source_path is not None:
         src_file = Path(source_path).expanduser().resolve()
@@ -612,6 +614,9 @@ def compile_midi_to_flp(
             if graft is not None and match_meta is not None:
                 matched = True
                 chosen_plugin = str(match_meta["plugin"] or stock_plugin)
+                for w in graft.get("warnings") or ():
+                    if isinstance(w, str) and w and w not in warnings:
+                        warnings.append(w)
                 ch_spec = {
                     "patch_graft": graft,
                     "name": voice["name"],
@@ -661,6 +666,9 @@ def compile_midi_to_flp(
                 factory_grafted = True
                 factory_preset_path = str(fg["source_path"]) if fg.get("source_path") else None
                 chosen_plugin = str(fg.get("plugin") or stock_plugin)
+                for w in fg.get("warnings") or ():
+                    if isinstance(w, str) and w and w not in warnings:
+                        warnings.append(w)
                 ch_spec = {
                     "patch_graft": fg,
                     "name": voice["name"],

@@ -237,9 +237,18 @@ def find_fl_install_data_dirs() -> list[Path]:
     return _dedupe_existing_dirs(candidates)
 
 
+def _dir_mtime_ns(path: Path) -> int:
+    """Best-effort directory ``st_mtime_ns`` for cache invalidation; ``-1`` on ``OSError``."""
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return -1
+
+
 @functools.lru_cache(maxsize=64)
-def _list_plugin_folders(gen_root: Path) -> tuple[tuple[str, str, Path], ...]:
+def _list_plugin_folders_cached(gen_root: Path, mtime_ns: int) -> tuple[tuple[str, str, Path], ...]:
     """Cached `(exact_casefold, compact_key, dir_path)` entries directly under `gen_root`."""
+    del mtime_ns
     entries: list[tuple[str, str, Path]] = []
     try:
         children = sorted(gen_root.iterdir(), key=lambda p: p.name.casefold())
@@ -255,9 +264,14 @@ def _list_plugin_folders(gen_root: Path) -> tuple[tuple[str, str, Path], ...]:
     return tuple(entries)
 
 
+def _list_plugin_folders(gen_root: Path) -> tuple[tuple[str, str, Path], ...]:
+    return _list_plugin_folders_cached(gen_root, _dir_mtime_ns(gen_root))
+
+
 @functools.lru_cache(maxsize=256)
-def _list_fsts_in_dir(plugin_dir: Path) -> tuple[tuple[str, str, int, Path], ...]:
+def _list_fsts_in_dir_cached(plugin_dir: Path, mtime_ns: int) -> tuple[tuple[str, str, int, Path], ...]:
     """Cached `(rel_posix_lower, filename_lower, depth, resolved_path)` for all `.fst` in `plugin_dir`."""
+    del mtime_ns
     rows: list[tuple[str, str, int, Path]] = []
     try:
         for fst in plugin_dir.rglob("*.fst"):
@@ -279,9 +293,14 @@ def _list_fsts_in_dir(plugin_dir: Path) -> tuple[tuple[str, str, int, Path], ...
     return tuple(rows)
 
 
+def _list_fsts_in_dir(plugin_dir: Path) -> tuple[tuple[str, str, int, Path], ...]:
+    return _list_fsts_in_dir_cached(plugin_dir, _dir_mtime_ns(plugin_dir))
+
+
 @functools.lru_cache(maxsize=64)
-def _list_direct_fsts(directory: Path) -> tuple[tuple[str, Path], ...]:
+def _list_direct_fsts_cached(directory: Path, mtime_ns: int) -> tuple[tuple[str, Path], ...]:
     """Cached `(compact_stem, resolved_path)` for direct child `.fst` files of `directory`."""
+    del mtime_ns
     rows: list[tuple[str, Path]] = []
     try:
         children = sorted(directory.iterdir(), key=lambda p: p.name.casefold())
@@ -297,9 +316,14 @@ def _list_direct_fsts(directory: Path) -> tuple[tuple[str, Path], ...]:
     return tuple(rows)
 
 
+def _list_direct_fsts(directory: Path) -> tuple[tuple[str, Path], ...]:
+    return _list_direct_fsts_cached(directory, _dir_mtime_ns(directory))
+
+
 @functools.lru_cache(maxsize=32)
-def _list_plugin_db_fsts(db_gen_dir: Path) -> tuple[tuple[str, int, str, Path], ...]:
+def _list_plugin_db_fsts_cached(db_gen_dir: Path, mtime_ns: int) -> tuple[tuple[str, int, str, Path], ...]:
     """Cached `(compact_stem, depth, rel_posix_lower, resolved_path)` under a Plugin database Generators dir."""
+    del mtime_ns
     rows: list[tuple[str, int, str, Path]] = []
     try:
         for fst in db_gen_dir.rglob("*.fst"):
@@ -321,12 +345,16 @@ def _list_plugin_db_fsts(db_gen_dir: Path) -> tuple[tuple[str, int, str, Path], 
     return tuple(rows)
 
 
+def _list_plugin_db_fsts(db_gen_dir: Path) -> tuple[tuple[str, int, str, Path], ...]:
+    return _list_plugin_db_fsts_cached(db_gen_dir, _dir_mtime_ns(db_gen_dir))
+
+
 def clear_cache() -> None:
     """Clear all cached factory preset directory lookups."""
-    _list_plugin_folders.cache_clear()
-    _list_fsts_in_dir.cache_clear()
-    _list_direct_fsts.cache_clear()
-    _list_plugin_db_fsts.cache_clear()
+    _list_plugin_folders_cached.cache_clear()
+    _list_fsts_in_dir_cached.cache_clear()
+    _list_direct_fsts_cached.cache_clear()
+    _list_plugin_db_fsts_cached.cache_clear()
 
 
 def _generator_search_roots(roots: Sequence[Path]) -> list[Path]:
@@ -466,8 +494,13 @@ def _standalone_fst_candidates(
         for db_dir in _dedupe_existing_dirs([
             r / "Plugin database" / "Generators",
             r / "Data" / "Patches" / "Plugin database" / "Generators",
+            r / "Data" / "System" / "Plugin databases" / "Plugin database (alphabetical)" / "Generators",
         ]):
             for stem_key, _depth, _rel, path in _list_plugin_db_fsts(db_dir):
+                if stem_key == compact_plugin:
+                    _add(path)
+        for sys_dir in _dedupe_existing_dirs([r / "Data" / "System"]):
+            for stem_key, path in _list_direct_fsts(sys_dir):
                 if stem_key == compact_plugin:
                     _add(path)
     return hits
@@ -538,6 +571,7 @@ def _extract_valid_graft(
     fst_path: Path,
     *,
     target_version: tuple[int, ...] | None,
+    compact_plugin: str | None = None,
 ) -> dict[str, Any] | None:
     from . import patch_mine
 
@@ -561,6 +595,14 @@ def _extract_valid_graft(
     graft = {"ok": True, **item}
     if not graft.get("plugin") or not graft.get("ev212") or not graft.get("ev213"):
         return None
+    if compact_plugin:
+        _, actual_compact = _normalize_plugin_name(str(graft["plugin"]))
+        if actual_compact != compact_plugin:
+            log.debug(
+                "Factory preset %s declares plugin %r (%s), expected %r; rejecting",
+                fst_path, graft["plugin"], actual_compact, compact_plugin,
+            )
+            return None
     return graft
 
 
@@ -576,6 +618,9 @@ def load_factory_generator_graft(
     Returns `None` when FL Studio is not installed, `plugin` has no factory `.fst`,
     or the preset is incompatible with `target_version`. Never raises on missing installs.
     """
+    _, compact_plugin = _normalize_plugin_name(plugin)
+    if not compact_plugin:
+        return None
     try:
         primary = resolve_factory_generator_fst(plugin, role=role, preset_roots=preset_roots)
     except Exception as exc:  # noqa: BLE001 - never crash builds on discovery errors
@@ -584,7 +629,7 @@ def load_factory_generator_graft(
     if primary is None:
         return None
 
-    graft = _extract_valid_graft(primary, target_version=target_version)
+    graft = _extract_valid_graft(primary, target_version=target_version, compact_plugin=compact_plugin)
     if graft is not None:
         return graft
 
@@ -603,7 +648,7 @@ def load_factory_generator_graft(
     for cand in candidates:
         if cand == primary_resolved:
             continue
-        alt = _extract_valid_graft(cand, target_version=target_version)
+        alt = _extract_valid_graft(cand, target_version=target_version, compact_plugin=compact_plugin)
         if alt is not None:
             return alt
     return None
