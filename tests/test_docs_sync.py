@@ -27,12 +27,13 @@ def test_docs_and_manifests_in_sync():
 def test_ground_truth_counts_consistent():
     checker = _load_checker()
     truth = checker.compute_ground_truth()
-    assert truth["compact_tools"] >= 10
+    assert truth["compact_tools"] >= 15
+    assert truth["compact_routers"] >= 11
     assert truth["flat_tools"] > truth["compact_tools"]
     assert truth["resources"] >= 10
     assert truth["prompts"] >= 12
-    assert truth["flbench_tasks"] >= 65
-    assert truth["flbench_categories"] >= 13
+    assert truth["flbench_tasks"] >= 70
+    assert truth["flbench_categories"] >= 14
 
 
 def test_stale_architecture_counts_detected(tmp_path):
@@ -88,3 +89,62 @@ def test_stale_server_json_and_manifests_detected(tmp_path):
     )
     mcpb_errs = checker.check_mcpb_manifest(tmp_path, "mcpb/manifest.json", truth)
     assert mcpb_errs and any("253" in e or "273" in e for e in mcpb_errs)
+
+
+def test_stale_compact_router_and_flbench_counts_detected(tmp_path):
+    checker = _load_checker()
+    truth = {
+        "compact_tools": 15,
+        "compact_routers": 11,
+        "flat_tools": 273,
+        "resources": 10,
+        "prompts": 12,
+        "flbench_tasks": 70,
+        "flbench_categories": 14,
+    }
+    docs_dir = tmp_path / "docs"
+    docs_dir.mkdir()
+
+    # Even when live counts appear elsewhere in the doc, leftover stale 14 tools /
+    # 10 domain routers / 65/65 counts must be caught across README, ARCHITECTURE, and TOOLS.
+    (docs_dir / "ARCHITECTURE.md").write_text(
+        "**15** default compact tools (11 domain routers, **273 capabilities**, 10 resources, 12 prompts, "
+        "FLBench 70/70).\n"
+        "Leftover: Default `compact` mode exposes **14 tools** (4 discovery + 10 domain routers) and 65/65.\n",
+        encoding="utf-8",
+    )
+    arch_joined = "\n".join(checker.check_architecture_md(tmp_path, truth))
+    assert "14 ... tools" in arch_joined
+    assert "10 domain routers" in arch_joined
+    assert "65/65" in arch_joined
+
+    (tmp_path / "README.md").write_text(
+        "15 focused tools, 11 domain routers, 273 capabilities, 10 resources, 12 guided prompts, FLBench 70/70.\n"
+        "Leftover: 14 focused tools, 10 domain routers, FLBench 65/65.\n",
+        encoding="utf-8",
+    )
+    readme_joined = "\n".join(checker.check_readme_md(tmp_path, truth))
+    assert "14 ... tools" in readme_joined
+    assert "10 domain routers" in readme_joined
+    assert "65/65" in readme_joined
+
+    # Competitor comparison mentions (e.g. "14 multi-action tools") and macOS 14.2+ / 14 categories must pass.
+    (tmp_path / "README.md").write_text(
+        "15 focused tools, 11 domain routers, 273 capabilities, 10 resources, 12 guided prompts, "
+        "FLBench 70/70 across 14 categories on macOS 14.2+.\n"
+        "| Tools | 15 compact tools | 61 | 90 | 14 multi-action tools |\n",
+        encoding="utf-8",
+    )
+    assert checker.check_readme_md(tmp_path, truth) == []
+
+    (docs_dir / "TOOLS.md").write_text(
+        "15 default tools (`FLMCP_TOOLSETS=compact`: 4 discovery + 10 domain routers) "
+        "covering all 273 flat actions, plus 10 resources and 12 prompts.\n"
+        "Stale line: 14 default tools, FLBench 65/65.\n",
+        encoding="utf-8",
+    )
+    tools_joined = "\n".join(checker.check_tools_md(tmp_path, truth))
+    assert "14 ... tools" in tools_joined
+    assert "10 domain routers" in tools_joined
+    assert "65/65" in tools_joined
+    assert "11 domain routers" in tools_joined

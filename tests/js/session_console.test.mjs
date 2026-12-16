@@ -842,6 +842,116 @@ test("2. Compact vs flat tool call dispatch (version_rollback, take_keep, take_d
   ]);
 });
 
+test("2b. Compact fl_flp dispatch (explicit tool_actions and implicit fallback for diff & rollback)", async (t) => {
+  function versionState(extra) {
+    return Object.assign(
+      {
+        project: { name: "FLP Router Track", path: "/projects/FlpRouter.flp" },
+        versions: [
+          { id: "v0001", parent: null, label: "Root", current: false },
+          { id: "v0002", parent: "v0001", label: "Arrangement", current: false },
+        ],
+      },
+      extra,
+    );
+  }
+
+  // ---- Explicit `tool_actions` with `fl_flp` ----
+  const explicitFlp = createConsoleSandbox({
+    initialState: versionState({
+      tools: {
+        refresh: "fl_project",
+        diff: "fl_flp",
+        rollback: "fl_flp",
+      },
+      tool_actions: {
+        refresh: "session_console",
+        diff: "version_diff",
+        rollback: "version_rollback",
+      },
+    }),
+    onToolCall: () => ({ structuredContent: { ok: true, identical: true, version_a: "v0001", version_b: "v0002" } }),
+  });
+  t.after(() => explicitFlp.cleanup());
+  await tick();
+
+  buttonsOf(explicitFlp.el("versions").children[1])[0].click();
+  await tick();
+  const explicitRb = () => buttonsOf(explicitFlp.el("versions").children[1])[1];
+  explicitRb().click();
+  explicitRb().click();
+  await tick();
+
+  assert.deepEqual(explicitFlp.toolCalls(), [
+    {
+      name: "fl_flp",
+      arguments: {
+        action: "version_diff",
+        args: { project_path: "/projects/FlpRouter.flp", version_a: "v0001", version_b: "v0002" },
+      },
+    },
+    {
+      name: "fl_flp",
+      arguments: {
+        action: "version_rollback",
+        args: { project_path: "/projects/FlpRouter.flp", version_id: "v0002" },
+      },
+    },
+    {
+      name: "fl_project",
+      arguments: {
+        action: "session_console",
+        args: { project_path: "/projects/FlpRouter.flp" },
+      },
+    },
+  ]);
+
+  // ---- Implicit COMPACT_ACTIONS fallback when `fl_flp` is configured without `tool_actions` ----
+  const implicitFlp = createConsoleSandbox({
+    initialState: versionState({
+      tools: {
+        refresh: "fl_project",
+        diff: "fl_flp",
+        rollback: "fl_flp",
+      },
+    }),
+    onToolCall: () => ({ structuredContent: { ok: true, identical: true, version_a: "v0001", version_b: "v0002" } }),
+  });
+  t.after(() => implicitFlp.cleanup());
+  await tick();
+
+  buttonsOf(implicitFlp.el("versions").children[1])[0].click();
+  await tick();
+  const implicitRb = () => buttonsOf(implicitFlp.el("versions").children[1])[1];
+  implicitRb().click();
+  implicitRb().click();
+  await tick();
+
+  assert.deepEqual(implicitFlp.toolCalls(), [
+    {
+      name: "fl_flp",
+      arguments: {
+        action: "version_diff",
+        args: { project_path: "/projects/FlpRouter.flp", version_a: "v0001", version_b: "v0002" },
+      },
+    },
+    {
+      name: "fl_flp",
+      arguments: {
+        action: "version_rollback",
+        args: { project_path: "/projects/FlpRouter.flp", version_id: "v0002" },
+      },
+    },
+    {
+      name: "fl_project",
+      arguments: {
+        action: "session_console",
+        args: { project_path: "/projects/FlpRouter.flp" },
+      },
+    },
+  ]);
+});
+
 // ---------------------------------------------------------------------------
 // 3. A/B Audio Audition Player
 // ---------------------------------------------------------------------------

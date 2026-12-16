@@ -157,7 +157,7 @@
     if (!name) return null;
     var actions = state.tool_actions || {};
     var routerAction = typeof actions[kind] === "string" && actions[kind] ? actions[kind] : null;
-    if (!routerAction && (name === "fl_project" || name === "fl_plugins")) {
+    if (!routerAction && (name === "fl_project" || name === "fl_plugins" || name === "fl_flp")) {
       routerAction = COMPACT_ACTIONS[kind] || null;
     }
     var p = state.project || {};

@@ -53,6 +53,7 @@ def _load_gen_tools_doc() -> Any:
 
 async def _collect_live_truth() -> dict[str, Any]:
     from fl_studio_mcp import flbench, server
+    from fl_studio_mcp.tools._compact import ROUTER_DEFS
 
     saved_toolsets = os.environ.get("FLMCP_TOOLSETS")
     saved_disable = os.environ.get("FLMCP_DISABLE_TOOLS")
@@ -83,6 +84,7 @@ async def _collect_live_truth() -> dict[str, Any]:
 
     return {
         "compact_tools": len(compact_tools),
+        "compact_routers": len(ROUTER_DEFS),
         "flat_tools": len(flat_tools),
         "resources": len(resources),
         "prompts": len(prompts),
@@ -116,6 +118,42 @@ def _render_tools_doc_clean() -> str:
             os.environ["FLMCP_DISABLE_TOOLS"] = saved_disable
 
 
+def _stale_doc_errors(rel_path: str, text: str, truth: dict[str, Any]) -> list[str]:
+    """Reject stale compact tool, domain router, and FLBench counts in documentation."""
+    errors: list[str] = []
+    compact_n = truth["compact_tools"]
+    router_n = truth.get("compact_routers")
+    bench_n = truth["flbench_tasks"]
+    router_stale = router_n != 10 if router_n is not None else compact_n != 14
+
+    stale_patterns: list[tuple[str, str, bool]] = [
+        (
+            f"stale compact tool count '14 ... tools' (live: {compact_n})",
+            r"\b14\*{0,2}\s+(?:(?:default|compact|focused|core|router|discovery|\+)\s+){0,4}tools?\b",
+            compact_n != 14,
+        ),
+        (
+            f"stale router count '10 domain routers' (live: {router_n if router_n is not None else compact_n - 4})",
+            r"\b10\*{0,2}\s+domain\s+routers?\b",
+            router_stale,
+        ),
+        (
+            f"stale FLBench count '65/65' (live: {bench_n}/{bench_n})",
+            r"\b65/65\b",
+            bench_n != 65,
+        ),
+        (
+            f"stale FLBench count '65 tasks' (live: {bench_n} tasks)",
+            r"\b65\*{0,2}\s+tasks?\b",
+            bench_n != 65,
+        ),
+    ]
+    for desc, pat, active in stale_patterns:
+        if active and re.search(pat, text, re.IGNORECASE):
+            errors.append(f"{rel_path} contains {desc}")
+    return errors
+
+
 def check_tools_md(root: Path, truth: dict[str, Any]) -> list[str]:
     """Verify `docs/TOOLS.md` matches live `gen_tools_doc` output and live counts."""
     errors: list[str] = []
@@ -144,17 +182,22 @@ def check_tools_md(root: Path, truth: dict[str, Any]) -> list[str]:
         )
 
     compact_n = truth["compact_tools"]
+    router_n = truth.get("compact_routers")
     flat_n = truth["flat_tools"]
     res_n = truth["resources"]
     prompt_n = truth["prompts"]
-    for label, pattern in (
+    required_tools_counts: list[tuple[str, str]] = [
         (f"{compact_n} default tools", rf"\b{compact_n}\s+default\s+tools\b"),
         (f"{flat_n} flat actions", rf"\b{flat_n}\s+flat\s+actions\b"),
         (f"{res_n} resources", rf"\b{res_n}\s+resources\b"),
         (f"{prompt_n} prompts", rf"\b{prompt_n}\s+prompts\b"),
-    ):
+    ]
+    if router_n is not None:
+        required_tools_counts.append((f"{router_n} domain routers", rf"\b{router_n}\s+domain\s+routers?\b"))
+    for label, pattern in required_tools_counts:
         if not re.search(pattern, current):
             errors.append(f"docs/TOOLS.md is missing expected live count: {label}")
+    errors.extend(_stale_doc_errors("docs/TOOLS.md", current, truth))
     return errors
 
 
@@ -188,6 +231,7 @@ def check_architecture_md(root: Path, truth: dict[str, Any]) -> list[str]:
     for desc, pat, active in stale_patterns:
         if active and re.search(pat, text, re.IGNORECASE):
             errors.append(f"docs/ARCHITECTURE.md contains {desc}")
+    errors.extend(_stale_doc_errors("docs/ARCHITECTURE.md", text, truth))
 
     # Require live counts to be stated cleanly.
     required_patterns: tuple[tuple[str, str], ...] = (
@@ -230,6 +274,7 @@ def check_readme_md(root: Path, truth: dict[str, Any]) -> list[str]:
     for label, pat in checks:
         if not re.search(pat, text, re.IGNORECASE):
             errors.append(f"README.md does not match live {label}")
+    errors.extend(_stale_doc_errors("README.md", text, truth))
     return errors
 
 

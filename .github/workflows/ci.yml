@@ -85,7 +85,7 @@ jobs:
         run: |
           uv venv /tmp/wheeltest
           uv pip install --python /tmp/wheeltest dist/*.whl
-          /tmp/wheeltest/bin/python -c "import fl_studio_mcp, fl_studio_mcp.server as s; s.build_app(); print(fl_studio_mcp.__version__)"
+          /tmp/wheeltest/bin/python -c "import fl_studio_mcp, fl_studio_mcp.server as s, fl_studio_mcp.session_console; s.build_app(); assert 'default-src' in fl_studio_mcp.session_console.build_console_html(); print(fl_studio_mcp.__version__)"
       - uses: actions/upload-artifact@v7
         with:
           name: dist

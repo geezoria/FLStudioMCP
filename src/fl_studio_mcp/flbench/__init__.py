@@ -151,6 +151,9 @@ TASKS: tuple[BenchmarkTask, ...] = BENCHMARK_TASKS
 
 
 def _run_one(task: BenchmarkTask) -> dict[str, Any]:
+    from .. import job_manager, variations
+    from ..tools import project as project_tools
+
     start = time.perf_counter()
     details: dict[str, Any] = {}
     error: str | None = None
@@ -169,14 +172,40 @@ def _run_one(task: BenchmarkTask) -> dict[str, Any]:
             "FLMCP_USER_DATA_DIR": str(tmp / "_user_data"),
             "FLMCP_PROFILE_PATH": str(tmp / "_profile.json"),
             "FLMCP_STATE_DIR": str(tmp / "_state"),
+            "FLMCP_PERSIST_STATE": "0",
         })
-        try:
-            with _env(**isolation):
+        prev_tx_mgr = project_tools._TX_MANAGER
+        with variations._STORE_LOCK:
+            prev_takes_store = variations._STORE
+        with job_manager._default_lock:
+            prev_job_mgr = job_manager._default
+        with _env(**isolation):
+            try:
                 details = task.run(tmp) or {}
-            passed = True
-        except Exception as exc:  # noqa: BLE001 - every failure becomes a result row
-            error = f"{type(exc).__name__}: {exc}"
-            log.debug("FLBench task %s failed", task.id, exc_info=True)
+                passed = True
+            except Exception as exc:  # noqa: BLE001 - every failure becomes a result row
+                error = f"{type(exc).__name__}: {exc}"
+                log.debug("FLBench task %s failed", task.id, exc_info=True)
+            finally:
+                try:
+                    with job_manager._default_lock:
+                        cur_job_mgr = job_manager._default
+                    if cur_job_mgr is not prev_job_mgr:
+                        if cur_job_mgr is not None:
+                            with cur_job_mgr._lock:
+                                cur_job_mgr._persist = False
+                            try:
+                                cur_job_mgr.shutdown(wait=True)
+                            finally:
+                                with job_manager._default_lock:
+                                    job_manager._default = prev_job_mgr
+                        else:
+                            with job_manager._default_lock:
+                                job_manager._default = prev_job_mgr
+                finally:
+                    with variations._STORE_LOCK:
+                        variations._STORE = prev_takes_store
+                    project_tools._TX_MANAGER = prev_tx_mgr
     return {
         "id": task.id,
         "category": task.category,

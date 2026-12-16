@@ -254,3 +254,59 @@ def test_fl_run_benchmark_runs_isolated_from_the_server(monkeypatch: pytest.Monk
     assert dict(os.environ) == env_before
     assert bridge_client.get_client().bridge_dir == bridge_before
     assert (action_journal.get_client, mix_session.restore) == globals_before
+
+
+def test_run_flbench_does_not_leak_durable_singletons_or_user_state(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from fl_studio_mcp import job_manager, server, state_store, variations
+    from fl_studio_mcp.tools import project as project_tools
+
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+    monkeypatch.delenv(state_store.STATE_DIR_ENV, raising=False)
+    monkeypatch.delenv(state_store.PERSIST_STATE_ENV, raising=False)
+
+    prev_tx_mgr = project_tools._TX_MANAGER
+    prev_takes_store = variations._STORE
+    prev_job_mgr = job_manager._default
+    assert prev_tx_mgr._persist_pending is False
+
+    report = run_flbench(task_ids=["discovery.compact_budget", "v12_hardening.durable_state_roundtrip"])
+    assert report["ok"] is True and report["passed"] == 2
+    assert project_tools._TX_MANAGER is prev_tx_mgr
+    assert project_tools._TX_MANAGER._persist_pending is False
+    assert variations._STORE is prev_takes_store
+    assert job_manager._default is prev_job_mgr
+    assert not (fake_home / ".flmcp" / "state").exists()
+
+    # Even if a task explicitly enables persistence and replaces all three singletons,
+    # _run_one must shut down the replaced job manager with persistence disabled and restore them.
+    replaced_job_mgr: list[job_manager.BackgroundJobManager] = []
+    seen_persist_env: list[str | None] = []
+
+    def mutate_singletons(task_tmp: Path) -> dict:
+        seen_persist_env.append(os.environ.get(state_store.PERSIST_STATE_ENV))
+        with flbench._env(FLMCP_PERSIST_STATE="1", FLMCP_STATE_DIR=str(task_tmp / "mut_state")):
+            assert server._configure_durable_state() is True
+            jm = job_manager.get_job_manager()
+            replaced_job_mgr.append(jm)
+            snap = jm.submit("probe", lambda _j: {"ok": True}, label="mut-job")
+            jm.result(snap["job_id"], wait_sec=5.0)
+        return {}
+
+    fake_task = flbench.BenchmarkTask("v12_hardening.mutate_probe", "v12_hardening", "Mutate probe", mutate_singletons)
+    monkeypatch.setattr(flbench, "BENCHMARK_TASKS", (fake_task,))
+    mut_report = run_flbench()
+    assert mut_report["ok"] is True and mut_report["passed"] == 1
+    assert seen_persist_env == ["0"]
+    assert len(replaced_job_mgr) == 1
+    assert replaced_job_mgr[0]._persist is False
+    assert replaced_job_mgr[0]._closed is True
+    assert project_tools._TX_MANAGER is prev_tx_mgr
+    assert project_tools._TX_MANAGER._persist_pending is False
+    assert variations._STORE is prev_takes_store
+    assert job_manager._default is prev_job_mgr
+    assert not (fake_home / ".flmcp" / "state").exists()

@@ -46,6 +46,7 @@ if str(ROOT / "src") not in sys.path:
 
 from fl_studio_mcp import (  # noqa: E402
     cli,
+    factory_patches,
     fl_render,
     flp_builder,
     flp_parser,
@@ -312,7 +313,10 @@ def _write_multitrack_midi(path: Path) -> Path:
 
 
 def _find_factory_3xosc_fst() -> Path | None:
-    """Locate FL Studio's factory `3x Osc.fst` generator preset if present."""
+    """Locate FL Studio's factory `3x Osc` generator preset if present."""
+    resolved = factory_patches.resolve_factory_generator_fst("3x Osc")
+    if resolved is not None and resolved.is_file():
+        return resolved
     fl_dir = paths.fl_install_dir()
     if fl_dir is None:
         return None

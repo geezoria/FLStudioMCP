@@ -209,9 +209,9 @@ and 80-byte playlist rows.
   `idempotentHint`, `openWorldHint`) to every tool and wrap rich `_media`
   payloads via `mcp_ux.build_rich_call_result`.
 - `tools/_toolsets.py` & `tools/_compact.py` — `FLMCP_TOOLSETS` /
-  `FLMCP_DISABLE_TOOLS` selection. Default `compact` mode exposes **14 tools**
+  `FLMCP_DISABLE_TOOLS` selection. Default `compact` mode exposes **15 tools**
   (4 discovery tools `fl_ping`, `fl_list_toolsets`, `fl_search_tools`,
-  `fl_enable_toolsets` + 10 domain routers covering all **273 capabilities**).
+  `fl_enable_toolsets` + 11 domain routers covering all **273 capabilities**).
   Flat presets (`core` 56, `lean` 64, `mix` 81, `all` 273) or individual groups
   can be chosen at startup or loaded dynamically via `fl_enable_toolsets`
   (`tools/list_changed`).

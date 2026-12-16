@@ -39,6 +39,9 @@ SKIP_PREFIXES = ("voice_", "audio_", "song_")  # need a microphone or audio file
 SKIP_READS = {
     "piano_roll_read",  # needs a channel; checked in piano_roll()
     "mixer_peak_watch",  # plays for 8 s by default; checked with 1 s in reads()
+    "mixer_vocal_balance",  # needs a vocal track + live loopback capture
+    "project_versions",  # needs a saved .flp on disk; scratch projects are unsaved
+    "fl_run_benchmark",  # offline 70-task suite; checked in v11_checks()
     "gen_analyze_musical_context",  # needs an open Piano Roll or explicit notes; checked offline in main()
     "fl_search_tools",  # checked explicitly with query in reads()
 }
@@ -517,18 +520,28 @@ async def v11_checks(c: Check) -> None:
 
     # Preview-only / dry-run checks for mixing & mastering chains.
     bal = await c.call("mixer_balance", dry_run=True, seconds=0.5, strict_fl_only=False)
+    na_reasons = (
+        *NOT_SUPPORTED,
+        "missing optional audio",
+        "no active mixer tracks with recognized",
+        "no audible role measurements",
+        "silent",
+        "loopback",
+        "asio",
+        "[audio]",
+    )
     if "_error" in bal:
-        c.record("v11 mixer_balance(dry_run)", False, bal["_error"].splitlines()[0])
+        raw_err = str(bal["_error"])
+        first_line = raw_err.splitlines()[0] if raw_err else ""
+        c.record(
+            "v11 mixer_balance(dry_run)",
+            False,
+            first_line,
+            "N/A" if any(s in raw_err.lower() for s in na_reasons) else None,
+        )
     elif bal.get("ok") is False:
         reason = str(bal.get("error") or bal.get("hint") or bal)
         low = reason.lower()
-        na_reasons = (
-            *NOT_SUPPORTED,
-            "missing optional audio",
-            "no active mixer tracks with recognized",
-            "loopback",
-            "[audio]",
-        )
         c.record("v11 mixer_balance(dry_run)", False, reason, "N/A" if any(s in low for s in na_reasons) else None)
     elif bal.get("dry_run") is True and bal.get("applied") is False:
         c.record("v11 mixer_balance(dry_run)", True)
@@ -558,16 +571,24 @@ async def v11_checks(c: Check) -> None:
         else:
             c.record("v11 mixer_fit_eq2_master(preview)", False, "unexpected result: " + json.dumps(eq2)[:120])
 
-        await c.expect(
-            "audio_build_kit",
-            lambda d: d.get("ok") is True and d.get("style") == "trap" and isinstance(d.get("slots"), list),
-            label="v11 audio_build_kit(commit=False)",
-            style="trap",
-            prefer_local_samples=False,
-            output_dir=os.path.join(td, "kit"),
-            preview_wav=True,
-            commit=False,
-        )
+        if not _has_audio_extra():
+            c.record(
+                "v11 audio_build_kit(commit=False)",
+                False,
+                'skipped: [audio] extra not installed (pip install "flmcp-studio[audio]")',
+                "N/A",
+            )
+        else:
+            await c.expect(
+                "audio_build_kit",
+                lambda d: d.get("ok") is True and d.get("style") == "trap" and isinstance(d.get("slots"), list),
+                label="v11 audio_build_kit(commit=False)",
+                style="trap",
+                prefer_local_samples=False,
+                output_dir=os.path.join(td, "kit"),
+                preview_wav=True,
+                commit=False,
+            )
 
     await c.expect(
         "fl_history",
