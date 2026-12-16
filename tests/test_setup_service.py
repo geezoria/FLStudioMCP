@@ -240,3 +240,295 @@ def test_audio_bundle_matches_core_bundle():
     pyproject = (ROOT / "mcpb-audio" / "pyproject.toml").read_text(encoding="utf-8")
     assert re.search(r'(?m)^version\s*=\s*"([^"]+)"', pyproject).group(1) == __version__
     assert f'"flmcp-studio[audio]=={__version__}"' in pyproject
+
+
+def test_is_loopmidi_running_probes_and_fallbacks(monkeypatch):
+    from fl_studio_mcp import win_process_loopback as wpl
+
+    # Non-Windows returns None.
+    monkeypatch.setattr(sys, "platform", "darwin")
+    assert setup_service.is_loopmidi_running() is None
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert setup_service.is_loopmidi_running() is None
+
+    # Windows via Toolhelp.
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(wpl, "_toolhelp_processes", lambda: [(100, 0, "FL64.exe"), (200, 0, "loopMIDI.exe")])
+    assert setup_service.is_loopmidi_running() is True
+
+    monkeypatch.setattr(wpl, "_toolhelp_processes", lambda: [(100, 0, "FL64.exe")])
+    assert setup_service.is_loopmidi_running() is False
+
+    # Fallback to tasklist when Toolhelp fails.
+    monkeypatch.setattr(wpl, "_toolhelp_processes", lambda: (_ for _ in ()).throw(OSError("denied")))
+    monkeypatch.setattr(wpl, "_tasklist_processes", lambda: [(50, 0, "LOOPMIDI.EXE")])
+    assert setup_service.is_loopmidi_running() is True
+
+    # Both probes failing returns None without crashing.
+    monkeypatch.setattr(wpl, "_tasklist_processes", lambda: None)
+    assert setup_service.is_loopmidi_running() is None
+
+
+def test_setup_check_reports_loopmidi_running_and_warning(fl, monkeypatch):
+    fl.outputs = []
+    monkeypatch.setattr(setup_service, "is_loopmidi_running", lambda: False)
+    monkeypatch.setattr(cli, "loopmidi_exe", lambda: Path("loopMIDI.exe"))
+    report = setup_service.setup_check()
+    assert report["checks"]["midi"]["loopmidi_running"] is False
+    issues = {i["id"]: i for i in report["issues"]}
+    assert "loopmidi_not_running" in issues
+    assert issues["loopmidi_not_running"]["severity"] == "warning"
+    assert issues["loopmidi_not_running"]["fixable"] is True
+
+    # Without loopMIDI installed, warning is not auto-fixable.
+    monkeypatch.setattr(cli, "loopmidi_exe", lambda: None)
+    report_uninstalled = setup_service.setup_check()
+    issues2 = {i["id"]: i for i in report_uninstalled["issues"]}
+    assert issues2["loopmidi_not_running"]["fixable"] is False
+
+    # When loopMIDI IS running (just missing port), no loopmidi_not_running warning.
+    monkeypatch.setattr(setup_service, "is_loopmidi_running", lambda: True)
+    report_running = setup_service.setup_check()
+    assert report_running["checks"]["midi"]["loopmidi_running"] is True
+    assert "loopmidi_not_running" not in {i["id"] for i in report_running["issues"]}
+
+
+def test_setup_self_test_when_fl_closed_and_when_live(fl, monkeypatch):
+    from fl_studio_mcp import bridge_client, file_bridge, fl_windows
+
+    # Install scripts so bridge_files passes.
+    cli.install_fl_files()
+    monkeypatch.setattr(setup_service, "is_loopmidi_running", lambda: True)
+    monkeypatch.setattr(
+        setup_service,
+        "capture_backends",
+        lambda: {"platform": "win32", "wasapi_process": {"available": True, "windows_build": 26100}},
+    )
+    monkeypatch.setattr(
+        fl_windows,
+        "piano_roll_trigger_diagnostics",
+        lambda: {
+            "platform": "win32",
+            "fl_window_found": False,
+            "piano_roll_visible": False,
+            "caption_found": False,
+            "caption_height": None,
+            "dpi": None,
+            "open_dialogs": [],
+            "can_trigger": False,
+        },
+    )
+
+    # 1) FL closed: never raises, structured statuses, bridge_ping fails, piano_roll skipped.
+    fl.running = 0
+    closed = setup_service.setup_self_test()
+    json.dumps(closed)
+    assert closed["ok"] is False
+    names = [s["name"] for s in closed["steps"]]
+    assert names == [
+        "bridge_files",
+        "midi_wake",
+        "bridge_ping",
+        "capture_backend",
+        "patch_mine",
+        "piano_roll_diagnostics",
+    ]
+    by_name = {s["name"]: s for s in closed["steps"]}
+    assert by_name["bridge_files"]["status"] == "pass"
+    assert by_name["midi_wake"]["status"] == "pass"
+    assert by_name["bridge_ping"]["status"] == "fail"
+    assert by_name["capture_backend"]["status"] == "pass"
+    assert by_name["patch_mine"]["status"] == "pass"
+    assert by_name["piano_roll_diagnostics"]["status"] == "skipped"
+    assert closed["next_steps"]
+
+    # 2) FL running + live ping + Piano Roll visible -> all 6 steps pass.
+    class FakeBridge:
+        def __init__(self, result):
+            self._result = result
+
+        def ping(self):
+            return dict(self._result)
+
+        def close(self):
+            pass
+
+    fl.running = 1
+    monkeypatch.setattr(
+        bridge_client,
+        "BridgeClient",
+        lambda **kw: FakeBridge({"ok": True, "bridge_version": __version__, "fl_version": "26.2.0", "api_version": 45}),
+    )
+    monkeypatch.setattr(
+        fl_windows,
+        "piano_roll_trigger_diagnostics",
+        lambda: {
+            "platform": "win32",
+            "fl_window_found": True,
+            "piano_roll_visible": True,
+            "caption_found": True,
+            "caption_height": 23,
+            "dpi": 96,
+            "open_dialogs": [],
+            "can_trigger": True,
+        },
+    )
+    live = setup_service.setup_self_test()
+    json.dumps(live)
+    assert live["ok"] is True
+    live_steps = {s["name"]: s for s in live["steps"]}
+    assert all(s["status"] == "pass" for s in live["steps"])
+    assert live_steps["bridge_ping"]["details"]["fl_version"] == "26.2.0"
+    assert live_steps["bridge_ping"]["details"]["api_version"] == 45
+    assert live_steps["bridge_ping"]["details"]["version_matches"] is True
+    assert isinstance(live_steps["bridge_ping"]["details"]["latency_ms"], float)
+
+    # 3) test_piano_roll=True runs read-only export_only without mutating notes.
+    staged = []
+
+    def fake_stage(actions, **kw):
+        staged.append(actions)
+        return {"ok": True, "trigger": "tools_menu", "state": {"noteCount": 7}}
+
+    monkeypatch.setattr(file_bridge, "stage_and_run", fake_stage)
+    pr_live = setup_service.setup_self_test(test_piano_roll=True)
+    assert pr_live["ok"] is True
+    assert staged == [[{"action": "export_only"}]]
+    pr_step = next(s for s in pr_live["steps"] if s["name"] == "piano_roll_diagnostics")
+    assert pr_step["status"] == "pass"
+    assert pr_step["details"]["live_trigger_tested"] is True
+    assert pr_step["details"]["live_trigger_result"]["note_count"] == 7
+
+    # 4) Invalid timeout_sec raises ValueError.
+    for bad in (0, -2, float("nan"), True):
+        with pytest.raises(ValueError, match="timeout_sec"):
+            setup_service.setup_self_test(timeout_sec=bad)
+
+    # 5) macOS virtual CoreMIDI source verifies heartbeat without spawning a second BridgeClient.
+    monkeypatch.setattr(sys, "platform", "darwin")
+    fl.outputs = []
+    fl.running = 1
+    monkeypatch.setattr(cli, "virtual_wake_available", lambda: True)
+    monkeypatch.setattr(cli, "virtual_wake_port_name", lambda: "fLMCP")
+    monkeypatch.setattr(
+        setup_service,
+        "capture_backends",
+        lambda: {"platform": "darwin", "coreaudio_tap": {"available": True}},
+    )
+    monkeypatch.setattr(
+        fl_windows,
+        "piano_roll_trigger_diagnostics",
+        lambda: {
+            "platform": "darwin",
+            "fl_window_found": True,
+            "piano_roll_visible": True,
+            "accessibility_trusted": True,
+            "fl_frontmost": True,
+            "frontmost_app": "FL Studio",
+            "open_dialogs": [],
+            "can_trigger": True,
+        },
+    )
+    monkeypatch.setattr(
+        bridge_client,
+        "BridgeClient",
+        lambda **kw: (_ for _ in ()).throw(AssertionError("must not open second virtual source")),
+    )
+    import time as _time
+    (paths.bridge_dir() / "mcp_heartbeat.json").write_text(
+        json.dumps({
+            "ts": _time.time(),
+            "protocol": cli.PROTOCOL,
+            "bridge_version": __version__,
+            "fl_version": "26.2.0",
+            "api_version": 45,
+            "midi_wakes": 3,
+        }),
+        encoding="utf-8",
+    )
+    mac_res = setup_service.setup_self_test()
+    assert mac_res["ok"] is True
+    assert all(s["status"] == "pass" for s in mac_res["steps"])
+
+
+def test_setup_fix_index_factory_patches_opt_in_and_graceful_skip(fl, monkeypatch):
+    import types
+
+    # Default (index_factory_patches=False) never touches factory_patches.
+    res_default = setup_service.setup_fix()
+    assert not any(a["action"] == "index_factory_patches" for a in res_default["actions"])
+
+    # When factory_patches module is absent -> gracefully skipped.
+    monkeypatch.setitem(sys.modules, "fl_studio_mcp.factory_patches", None)
+    res_missing = setup_service.setup_fix(index_factory_patches=True)
+    pm_act = next(a for a in res_missing["actions"] if a["action"] == "index_factory_patches")
+    assert pm_act["done"] is False and pm_act["skipped"] == "module_unavailable"
+
+    # When factory_patches module exists: dry_run plans without calling, real run calls bootstrap.
+    calls = []
+    fake_mod = types.ModuleType("fl_studio_mcp.factory_patches")
+    fake_mod.bootstrap_factory_patch_mine = lambda: (calls.append(True) or {"ok": True, "patches": 88})
+    monkeypatch.setitem(sys.modules, "fl_studio_mcp.factory_patches", fake_mod)
+
+    dry = setup_service.setup_fix(dry_run=True, index_factory_patches=True)
+    dry_act = next(a for a in dry["actions"] if a["action"] == "index_factory_patches")
+    assert dry_act["would_do"] is True and calls == []
+
+    real = setup_service.setup_fix(index_factory_patches=True)
+    real_act = next(a for a in real["actions"] if a["action"] == "index_factory_patches")
+    assert real_act["done"] is True and real_act["patches"] == 88 and calls == [True]
+
+    # When FL factory presets folder is absent (FileNotFoundError) -> gracefully skipped.
+    fake_mod.bootstrap_factory_patch_mine = lambda: (_ for _ in ()).throw(FileNotFoundError("no presets"))
+    no_presets = setup_service.setup_fix(index_factory_patches=True)
+    np_act = next(a for a in no_presets["actions"] if a["action"] == "index_factory_patches")
+    assert np_act["done"] is False and np_act["skipped"] == "presets_not_found"
+
+
+def test_setup_service_respects_lazy_path_guard(fl, monkeypatch):
+    import types
+
+    seen = []
+
+    def deny(action, target=None):
+        seen.append((action, target))
+        raise PermissionError(f"blocked: {action}")
+
+    guard_mod = types.ModuleType("fl_studio_mcp.path_guard")
+    guard_mod.require_setup_write_allowed = deny
+    monkeypatch.setitem(sys.modules, "fl_studio_mcp.path_guard", guard_mod)
+
+    # Dry runs must NOT be blocked by the write guard.
+    assert setup_service.setup_install_bridge(dry_run=True)["ok"] is True
+    assert setup_service.setup_fix(dry_run=True)["dry_run"] is True
+    assert seen == []
+
+    # Real writes respect path_guard before touching files.
+    with pytest.raises(PermissionError, match="blocked: install_bridge"):
+        setup_service.setup_install_bridge()
+    assert not _installed_bridge().exists()
+
+    with pytest.raises(PermissionError, match="blocked: update_bridge"):
+        setup_service.setup_update_bridge()
+    assert not _installed_bridge().exists()
+
+    with pytest.raises(PermissionError, match="blocked: setup_fix"):
+        setup_service.setup_fix()
+    assert not _installed_bridge().exists()
+    assert [op for op, _ in seen] == ["install_bridge", "update_bridge", "setup_fix"]
+
+
+def test_setup_self_test_imports_no_heavy_modules():
+    code = textwrap.dedent(
+        """
+        import json, sys
+        from fl_studio_mcp import setup_service
+        json.dumps(setup_service.setup_self_test())
+        heavy = [m for m in ('numpy', 'scipy', 'librosa', 'soundfile', 'sounddevice', 'onnxruntime',
+                             'sklearn') if m in sys.modules]
+        assert not heavy, heavy
+        print('OK')
+        """
+    )
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0 and r.stdout.strip() == "OK", r.stderr

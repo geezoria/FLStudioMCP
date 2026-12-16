@@ -484,6 +484,26 @@ def cmd_install(a: argparse.Namespace) -> int:
         if "claude-code" in targets:
             _info(register_claude_code(command, args))
 
+    if getattr(a, "index_patches", False):
+        print("\nPatch Mine")
+        from . import setup_service
+
+        pm_action = setup_service._bootstrap_factory_patches()
+        if pm_action.get("done"):
+            count = next(
+                (pm_action[k] for k in ("patches", "indexed", "indexed_patches", "total_patches", "added")
+                 if isinstance(pm_action.get(k), int) and not isinstance(pm_action.get(k), bool)),
+                None,
+            )
+            detail = f" ({count} preset(s))" if count is not None else ""
+            _ok(f"indexed FL Studio factory presets into Patch Mine{detail}")
+        elif pm_action.get("skipped"):
+            reason = pm_action.get("reason") or pm_action.get("hint") or pm_action["skipped"]
+            _info(f"factory Patch Mine bootstrap skipped: {reason}")
+        else:
+            err = pm_action.get("error") or pm_action.get("hint") or "unknown error"
+            _warn(f"factory Patch Mine bootstrap failed: {err}")
+
     print("\nNext steps")
     print("  1. Start (or restart) FL Studio. If `flmcp doctor` says the bridge is offline, close FL")
     print("     and re-run this install, or set it by hand: Options > MIDI Settings > Input: select")
@@ -681,6 +701,37 @@ def _doctor_v1_features() -> None:
                   "FLMCP_JOURNAL_PATH to keep rollback history across server restarts")
 
 
+_SELF_TEST_TAGS = {
+    "pass": "[ok]  ",
+    "warn": "[warn]",
+    "fail": "[FAIL]",
+    "skipped": "[skip]",
+}
+
+
+def _run_doctor_self_test() -> int:
+    from . import setup_service
+
+    report = setup_service.setup_self_test()
+    print("Live self-test")
+    any_failed = False
+    for step in report.get("steps") or []:
+        status = str(step.get("status") or "")
+        if status == "fail":
+            any_failed = True
+        tag = _SELF_TEST_TAGS.get(status, "[..]  ")
+        print(f"  {tag} {step.get('name', '?')}: {step.get('summary', '')}")
+        if step.get("hint") and status in ("fail", "warn"):
+            print(f"         -> {step['hint']}")
+    print(f"\n{report.get('summary', '')}")
+    next_steps = report.get("next_steps") or []
+    if next_steps and (any_failed or not report.get("ok")):
+        print("\nNext steps")
+        for idx, item in enumerate(next_steps, 1):
+            print(f"  {idx}. {item}")
+    return 1 if (any_failed or not report.get("ok")) else 0
+
+
 def cmd_doctor(a: argparse.Namespace) -> int:
     # A redirected stdout may be cp1252: never let a Unicode path raise UnicodeEncodeError.
     stdout = getattr(sys, "stdout", None)
@@ -717,6 +768,10 @@ def cmd_doctor(a: argparse.Namespace) -> int:
                     _ok(f"updated macOS reg.xml controller assignment for '{port}'")
             else:
                 _info("Close FL Studio and re-run `flmcp doctor --fix` to update macOS reg.xml, or reload scripts in FL.")
+    if getattr(a, "self_test", False):
+        if a.fix:
+            print()
+        return _run_doctor_self_test()
     print("Files")
     bdir = paths.bridge_dir()
     installed = bdir / BRIDGE_SCRIPT
@@ -762,6 +817,19 @@ def cmd_doctor(a: argparse.Namespace) -> int:
             _warn("no loopMIDI/fLMCP MIDI port - the server cannot wake the bridge. FL 2026 "
                   "does not poll scripts on idle, so calls will time out. Create a loopMIDI "
                   "port named 'fLMCP'.")
+            from .setup_service import is_loopmidi_running
+
+            lm_running = is_loopmidi_running()
+            if lm_running is False:
+                if loopmidi_exe() is not None:
+                    _warn("loopMIDI.exe is not running - start loopMIDI (or run `flmcp doctor --fix`) "
+                          "so the 'fLMCP' port comes online.")
+                else:
+                    _info(f"loopMIDI.exe is not running (not installed) - download from {LOOPMIDI_URL} "
+                          "or run `flmcp install --install-loopmidi`.")
+            elif lm_running is True:
+                _info("loopMIDI.exe is running, but no 'fLMCP' port is configured - open loopMIDI "
+                      "or run `flmcp doctor --fix` to create it.")
     if sys.platform in ("win32", "darwin"):
         def _row_val(row: dict[str, Any], key: str, default: str = "") -> str:
             want = key.casefold()
@@ -928,11 +996,15 @@ def main(argv: list[str] | None = None) -> int | None:
     p.add_argument("--port", default=DEFAULT_MIDI_PORT, help="MIDI port name (default: fLMCP)")
     p.add_argument("--command", choices=["auto", "python", "uvx"], default="auto",
                    help="how clients launch the server")
+    p.add_argument("--index-patches", action="store_true",
+                   help="bootstrap the Patch Mine index with FL Studio's factory presets")
     p.set_defaults(func=cmd_install)
 
     p = sub.add_parser("doctor", help="diagnose the setup")
     p.add_argument("--fix", action="store_true", help="repair scripts and safe MIDI setup, then verify")
     p.add_argument("--install-loopmidi", action="store_true", help="with --fix, install loopMIDI via winget")
+    p.add_argument("--self-test", action="store_true",
+                   help="run a non-destructive end-to-end live self-test checklist")
     p.set_defaults(func=cmd_doctor)
 
     p = sub.add_parser("config", help="print MCP client config snippets")

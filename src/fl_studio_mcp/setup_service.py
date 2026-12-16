@@ -10,12 +10,14 @@ imported, so a capability report costs no numpy/librosa import.
 
 from __future__ import annotations
 
+import inspect
 import logging
 import math
 import os
 import re
 import sys
 import time
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -139,6 +141,118 @@ def _issue(issue_id: str, severity: str, message: str, *, fixable: bool, fix: st
     return {"id": issue_id, "severity": severity, "message": message, "fixable": fixable, "fix": fix}
 
 
+def is_loopmidi_running() -> bool | None:
+    """Return True/False if `loopMIDI.exe` is running on Windows, or None off Windows / on failure."""
+    if sys.platform != "win32":
+        return None
+    processes = None
+    try:
+        from . import win_process_loopback as wpl
+
+        try:
+            processes = wpl._toolhelp_processes()
+        except Exception as exc:  # noqa: BLE001
+            log.debug("loopMIDI Toolhelp probe failed: %s", exc)
+            processes = None
+        if processes is None:
+            try:
+                processes = wpl._tasklist_processes()
+            except Exception as exc:  # noqa: BLE001
+                log.debug("loopMIDI tasklist probe failed: %s", exc)
+                processes = None
+    except Exception as exc:  # noqa: BLE001
+        log.debug("loopMIDI process check failed: %s", exc)
+        return None
+    if processes is None:
+        return None
+    return any(str(name).strip().casefold() == "loopmidi.exe" for _pid, _ppid, name in processes)
+
+
+def _require_setup_write_allowed(action: str, target: Path | str | None = None) -> None:
+    """Respect optional `path_guard.require_setup_write_allowed(...)` when present."""
+    try:
+        from . import path_guard
+    except ImportError:
+        return
+    guard = getattr(path_guard, "require_setup_write_allowed", None)
+    if not callable(guard):
+        return
+    try:
+        sig = inspect.signature(guard)
+    except (TypeError, ValueError):
+        guard(action)
+        return
+    params = list(sig.parameters.values())
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params):
+        guard(action=action, target=str(target) if target is not None else None)
+        return
+    if any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in params):
+        if target is not None:
+            guard(action, target)
+        else:
+            guard(action)
+        return
+    kw: dict[str, Any] = {}
+    pos_only: list[Any] = []
+    for p in params:
+        pname = p.name.casefold()
+        if p.kind is inspect.Parameter.POSITIONAL_ONLY:
+            pos_only.append(target if pname in ("path", "target", "dest", "destination") else action)
+        elif pname in ("action", "operation", "op", "name", "reason"):
+            kw[p.name] = action
+        elif pname in ("path", "target", "dest", "destination"):
+            kw[p.name] = target
+    if pos_only or kw:
+        guard(*pos_only, **kw)
+    elif len(params) == 0:
+        guard()
+    elif len(params) == 1:
+        guard(action)
+    else:
+        guard(action, target)
+
+
+def _bootstrap_factory_patches() -> dict[str, Any]:
+    """Optionally bootstrap FL Studio factory presets into Patch Mine via `factory_patches`."""
+    try:
+        from . import factory_patches
+    except ImportError:
+        return {
+            "action": "index_factory_patches",
+            "done": False,
+            "skipped": "module_unavailable",
+            "hint": "Factory patch bootstrap module is not available in this build.",
+        }
+    bootstrap = getattr(factory_patches, "bootstrap_factory_patch_mine", None)
+    if not callable(bootstrap):
+        return {
+            "action": "index_factory_patches",
+            "done": False,
+            "skipped": "function_unavailable",
+            "hint": "factory_patches.bootstrap_factory_patch_mine is unavailable.",
+        }
+    try:
+        res = bootstrap()
+    except FileNotFoundError as exc:
+        return {
+            "action": "index_factory_patches",
+            "done": False,
+            "skipped": "presets_not_found",
+            "reason": str(exc) or "FL Studio factory presets folder was not found.",
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "action": "index_factory_patches",
+            "done": False,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+    if not isinstance(res, dict):
+        return {"action": "index_factory_patches", "done": bool(res)}
+    skipped = bool(res.get("skipped"))
+    done = bool(res.get("ok", True)) and not skipped
+    return {"action": "index_factory_patches", "done": done, **res}
+
+
 # ---------------------------------------------------------------------------
 # Capability report
 # ---------------------------------------------------------------------------
@@ -260,6 +374,8 @@ def setup_check() -> dict[str, Any]:
     wake, outs = _wake_port()
     midi: dict[str, Any] = {"outputs": outs, "wake_port": wake}
     if sys.platform in ("win32", "darwin"):
+        if sys.platform == "win32":
+            midi["loopmidi_running"] = is_loopmidi_running()
         if wake is None and sys.platform == "darwin" and cli.virtual_wake_available():
             midi["virtual_source"] = cli.virtual_wake_port_name()
         elif wake is None:
@@ -273,6 +389,14 @@ def setup_check() -> dict[str, Any]:
                      f"Install loopMIDI ({cli.LOOPMIDI_URL}) or run `flmcp install --install-loopmidi`, "
                      "then create a port named 'fLMCP'" if sys.platform == "win32" else
                      "Check MIDI Studio in Audio MIDI Setup, or enable an IAC Driver bus.")))
+            if sys.platform == "win32" and midi.get("loopmidi_running") is False:
+                issues.append(_issue(
+                    "loopmidi_not_running", "warning",
+                    "loopMIDI.exe is not running, so virtual MIDI ports (including 'fLMCP') are unavailable.",
+                    fixable=loopmidi,
+                    fix=("Run fl_setup(action='fix') or start loopMIDI.exe so the 'fLMCP' port comes online."
+                         if loopmidi else
+                         f"Install and start loopMIDI ({cli.LOOPMIDI_URL}), then create a port named 'fLMCP'.")))
     checks["midi"] = midi
 
     instances = cli.fl_instance_count()
@@ -442,6 +566,7 @@ def setup_install_bridge(*, dry_run: bool = False, force_while_running: bool = F
     files = _copy_plan(scripts)
     result: dict[str, Any] = {"ok": True, "dry_run": dry_run, "files": files, "fl_running_instances": instances}
     if not dry_run:
+        _require_setup_write_allowed("install_bridge", paths.bridge_dir())
         try:
             cli.install_fl_files()
         except OSError as exc:
@@ -502,6 +627,7 @@ def setup_update_bridge(*, dry_run: bool = False) -> dict[str, Any]:
     if dry_run:
         result["next_steps"] = ["Run fl_setup(action='update_bridge', dry_run=False) to copy the scripts."]
         return result
+    _require_setup_write_allowed("update_bridge", paths.bridge_dir())
     try:
         cli.install_fl_files()
     except OSError as exc:
@@ -524,19 +650,27 @@ def setup_update_bridge(*, dry_run: bool = False) -> dict[str, Any]:
 
 _SCRIPT_ISSUES = {"bridge_script_missing", "bridge_script_outdated", "piano_roll_script_missing",
                   "piano_roll_script_outdated"}
+_MIDI_ISSUES = {"midi_wake_port_missing", "loopmidi_not_running"}
 _CONTROLLER_ISSUES = {"controller_not_assigned", "controller_missing_in_newest_fl"}
 
 
-def setup_fix(*, dry_run: bool = False) -> dict[str, Any]:
+def setup_fix(*, dry_run: bool = False, index_factory_patches: bool = False) -> dict[str, Any]:
     """Run `setup_check`, repair what can be repaired automatically, then check again.
 
     Repairs: missing or stale FL scripts, the loopMIDI wake port (Windows, when
     loopMIDI is installed) and the controller assignment (only while FL is
-    closed). With `dry_run` it lists the actions without doing them.
+    closed). When `index_factory_patches=True` (and not `dry_run`), also
+    bootstraps the Patch Mine index with FL Studio's factory presets via
+    `factory_patches.bootstrap_factory_patch_mine()` when available.
+    With `dry_run` it lists the actions without doing them.
     """
     before = setup_check()
     fixable = {i["id"] for i in before["issues"] if i["fixable"]}
     actions: list[dict[str, Any]] = []
+
+    needs_write = bool(fixable & (_SCRIPT_ISSUES | _MIDI_ISSUES | _CONTROLLER_ISSUES)) or index_factory_patches
+    if not dry_run and needs_write:
+        _require_setup_write_allowed("setup_fix", paths.bridge_dir())
 
     if fixable & _SCRIPT_ISSUES:
         if dry_run:
@@ -548,7 +682,7 @@ def setup_fix(*, dry_run: bool = False) -> dict[str, Any]:
             except OSError as exc:
                 actions.append({"action": "copy_scripts", "done": False, "error": str(exc)})
 
-    if "midi_wake_port_missing" in fixable:
+    if fixable & _MIDI_ISSUES:
         if dry_run:
             actions.append({"action": "create_loopmidi_port", "done": False, "would_do": True})
         else:
@@ -570,6 +704,20 @@ def setup_fix(*, dry_run: bool = False) -> dict[str, Any]:
         actions.append({"action": "assign_controller", "done": bool(assignment.get("assigned")),
                         **({"would_do": True} if dry_run and assignment.get("would_assign") else {}),
                         **assignment})
+
+    if index_factory_patches:
+        if dry_run:
+            try:
+                from . import factory_patches
+            except ImportError:
+                factory_patches = None
+            if callable(getattr(factory_patches, "bootstrap_factory_patch_mine", None)):
+                actions.append({"action": "index_factory_patches", "done": False, "would_do": True})
+            else:
+                actions.append({"action": "index_factory_patches", "done": False,
+                                "skipped": "module_unavailable"})
+        else:
+            actions.append(_bootstrap_factory_patches())
 
     after = before if dry_run else setup_check()
     remaining = [i for i in after["issues"] if i["severity"] in ("error", "warning")]
@@ -597,3 +745,525 @@ def setup_fix(*, dry_run: bool = False) -> dict[str, Any]:
             "fixed": sorted(fixable - {i["id"] for i in after["issues"]}) if not dry_run else [],
             "remaining_issues": remaining, "next_steps": next_steps,
             "before": before, "after": after}
+
+
+# ---------------------------------------------------------------------------
+# Live end-to-end self-test
+# ---------------------------------------------------------------------------
+
+def _step(
+    name: str,
+    status: str,
+    summary: str,
+    *,
+    details: dict[str, Any] | None = None,
+    hint: str | None = None,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "name": name,
+        "status": status,
+        "summary": summary,
+        "details": details or {},
+    }
+    if hint:
+        out["hint"] = hint
+    return out
+
+
+def setup_self_test(*, test_piano_roll: bool = False, timeout_sec: float = 5.0) -> dict[str, Any]:
+    """Non-destructive end-to-end live verification of the fLMCP <-> FL Studio chain.
+
+    Checks:
+      1. `bridge_files`: FL scripts installed and version matches `__version__`.
+      2. `midi_wake`: wake MIDI port present (`loopmidi_running` on Windows / CoreMIDI on macOS).
+      3. `bridge_ping`: live `meta.ping` round-trip latency (ms), FL/API version, and version match.
+      4. `capture_backend`: FL-only loopback/tap availability (`wasapi_process` / `coreaudio_tap`).
+      5. `patch_mine`: Patch Mine index existence and indexed preset count.
+      6. `piano_roll_diagnostics`: structured Piano Roll trigger diagnostics (and when
+         `test_piano_roll=True` and the bridge is live, runs a read-only `export_only` check
+         without modifying any notes).
+
+    Never raises when FL Studio is closed — returns structured step statuses
+    (`pass` / `warn` / `fail` / `skipped`) and actionable `next_steps`.
+    """
+    if (isinstance(timeout_sec, bool) or not isinstance(timeout_sec, (int, float))
+            or not math.isfinite(timeout_sec) or timeout_sec <= 0):
+        raise ValueError("timeout_sec must be a positive finite number of seconds")
+    timeout = min(max(0.2, float(timeout_sec)), 60.0)
+    steps: list[dict[str, Any]] = []
+
+    # 1. bridge_files
+    settings_ok = _settings_ready()
+    scripts = _script_pairs()
+    bridge, piano = scripts
+    installed_ver = bridge.get("installed_version")
+    version_matches = bool(installed_ver) and installed_ver == __version__
+    bf_details = {
+        "settings_dir": str(paths.settings_dir()),
+        "settings_ready": settings_ok,
+        "server_version": __version__,
+        "bridge": bridge,
+        "piano_roll": piano,
+        "version_matches": version_matches,
+    }
+    if not settings_ok:
+        steps.append(_step(
+            "bridge_files", "fail",
+            f"FL Studio settings folder not found: {paths.settings_dir()}",
+            details=bf_details,
+            hint="Start FL Studio once so it creates the settings folder, or set FLMCP_USER_DATA_DIR / FLMCP_BRIDGE_DIR.",
+        ))
+    elif bridge["state"] == "missing":
+        steps.append(_step(
+            "bridge_files", "fail",
+            f"Bridge script missing at {bridge['path']}",
+            details=bf_details,
+            hint="Run `flmcp install` or fl_setup(action='fix') to install the FL Studio bridge scripts.",
+        ))
+    elif bridge["state"] == "outdated" or (installed_ver is not None and not version_matches):
+        steps.append(_step(
+            "bridge_files", "fail",
+            f"Bridge script version mismatch ({installed_ver} installed vs {__version__} server)",
+            details=bf_details,
+            hint="Run `flmcp install` or fl_setup(action='update_bridge'), then restart FL Studio.",
+        ))
+    elif piano["state"] in ("missing", "outdated"):
+        steps.append(_step(
+            "bridge_files", "warn",
+            f"Bridge script {installed_ver or __version__} is up to date, but Piano Roll script is {piano['state']}",
+            details=bf_details,
+            hint="Run `flmcp doctor --fix` or fl_setup(action='update_bridge') to update ComposeWithLLM.pyscript.",
+        ))
+    else:
+        steps.append(_step(
+            "bridge_files", "pass",
+            f"Bridge ({installed_ver or __version__}) and Piano Roll scripts installed and up to date",
+            details=bf_details,
+        ))
+
+    # 2. midi_wake
+    wake, outs = _wake_port()
+    lm_running = is_loopmidi_running() if sys.platform == "win32" else None
+    lm_installed = (cli.loopmidi_exe() is not None) if sys.platform == "win32" else None
+    mac_virtual_port: str | None = None
+    mw_details: dict[str, Any] = {
+        "platform": sys.platform,
+        "wake_port": wake,
+        "outputs": outs,
+        "loopmidi_running": lm_running,
+        "loopmidi_installed": lm_installed,
+        "virtual_source": None,
+    }
+    if sys.platform == "win32":
+        if wake:
+            steps.append(_step(
+                "midi_wake", "pass",
+                f"Wake MIDI port '{wake}' is available",
+                details=mw_details,
+            ))
+        else:
+            if lm_running is False:
+                summary = "No fLMCP/loopMIDI wake port found and loopMIDI.exe is not running"
+                hint = ("Run `flmcp doctor --fix` or start loopMIDI.exe so the 'fLMCP' port comes online."
+                        if lm_installed else
+                        f"Install loopMIDI ({cli.LOOPMIDI_URL}) or run `flmcp install --install-loopmidi`, "
+                        "start it, and create a port named 'fLMCP'.")
+            else:
+                summary = "No fLMCP/loopMIDI wake port found"
+                hint = ("Run `flmcp doctor --fix` to create the 'fLMCP' port in loopMIDI."
+                        if lm_installed else
+                        f"Install loopMIDI ({cli.LOOPMIDI_URL}) and create a port named 'fLMCP'.")
+            steps.append(_step("midi_wake", "fail", summary, details=mw_details, hint=hint))
+    elif sys.platform == "darwin":
+        if wake:
+            steps.append(_step("midi_wake", "pass", f"Wake MIDI port '{wake}' is available", details=mw_details))
+        elif cli.virtual_wake_available():
+            mac_virtual_port = cli.virtual_wake_port_name()
+            mw_details["virtual_source"] = mac_virtual_port
+            steps.append(_step(
+                "midi_wake", "pass",
+                f"CoreMIDI virtual wake source '{mac_virtual_port}' is available",
+                details=mw_details,
+            ))
+        else:
+            steps.append(_step(
+                "midi_wake", "fail",
+                "No wake MIDI port and CoreMIDI virtual source is unavailable",
+                details=mw_details,
+                hint="Check MIDI Studio in Audio MIDI Setup, or enable an IAC Driver bus.",
+            ))
+    else:
+        if wake:
+            steps.append(_step("midi_wake", "pass", f"Wake MIDI port '{wake}' is available", details=mw_details))
+        else:
+            steps.append(_step(
+                "midi_wake", "skipped",
+                f"MIDI wake port check is not applicable on {sys.platform}",
+                details=mw_details,
+            ))
+
+    # 3. bridge_ping
+    instances = cli.fl_instance_count()
+    hb = cli._read_heartbeat(paths.bridge_dir() / "mcp_heartbeat.json")
+    bridge_live = False
+    ping_details: dict[str, Any] = {
+        "online": False,
+        "fl_running": instances > 0,
+        "fl_running_instances": instances,
+        "latency_ms": None,
+        "fl_version": None,
+        "api_version": None,
+        "bridge_version": None,
+        "server_version": __version__,
+        "version_matches": False,
+    }
+    if sys.platform in ("win32", "darwin") and instances == 0:
+        steps.append(_step(
+            "bridge_ping", "fail",
+            "FL Studio is not running — cannot ping live bridge",
+            details=ping_details,
+            hint="Start FL Studio with the fLMCP Bridge controller enabled, then re-run the self-test.",
+        ))
+    elif sys.platform == "darwin" and mac_virtual_port is not None:
+        raw_ts = hb.get("ts")
+        ts_val = float(raw_ts) if (isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool)
+                                   and math.isfinite(float(raw_ts))) else None
+        age = time.time() - ts_val if ts_val else None
+        wakes = hb.get("midi_wakes")
+        hb_ver = hb.get("bridge_version")
+        hb_fl = hb.get("fl_version")
+        hb_api = hb.get("api_version")
+        ping_details.update({
+            "virtual_source": mac_virtual_port,
+            "fl_version": hb_fl,
+            "api_version": hb_api,
+            "bridge_version": hb_ver,
+            "version_matches": bool(hb_ver) and hb_ver == __version__,
+            "heartbeat_age_sec": round(age, 1) if age is not None else None,
+        })
+        fresh = (hb.get("protocol") == cli.PROTOCOL and type(wakes) is int and wakes > 0
+                 and age is not None and -cli.HEARTBEAT_MAX_AGE <= age <= cli.HEARTBEAT_MAX_AGE)
+        if fresh:
+            bridge_live = True
+            ping_details["online"] = True
+            if hb_ver and hb_ver != __version__:
+                steps.append(_step(
+                    "bridge_ping", "warn",
+                    f"Virtual CoreMIDI heartbeat active, but bridge is {hb_ver} vs server {__version__}",
+                    details=ping_details,
+                    hint="Run `flmcp install` and restart FL Studio (or reload the MIDI script).",
+                ))
+            else:
+                steps.append(_step(
+                    "bridge_ping", "pass",
+                    f"Virtual CoreMIDI bridge {hb_ver or __version__} heartbeat verified (FL {hb_fl}, API {hb_api})",
+                    details=ping_details,
+                ))
+        else:
+            steps.append(_step(
+                "bridge_ping", "warn",
+                "Virtual CoreMIDI delivery is unverified (no fresh MIDI-wake heartbeat)",
+                details=ping_details,
+                hint="Run fl_ping from your AI app while FL Studio is open to verify virtual CoreMIDI delivery.",
+            ))
+    else:
+        from . import bridge_client
+
+        try:
+            with closing(bridge_client.BridgeClient(timeout=timeout)) as client:
+                t0 = time.perf_counter()
+                info = client.ping()
+                latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        except Exception as exc:  # noqa: BLE001
+            ping_details["error"] = str(exc)
+            steps.append(_step(
+                "bridge_ping", "fail",
+                f"Bridge ping failed: {exc}",
+                details=ping_details,
+                hint="Ensure 'fLMCP Bridge' is enabled in FL Studio's Options > MIDI Settings and no modal dialog is blocking FL.",
+            ))
+        else:
+            info = info if isinstance(info, dict) else {}
+            fl_ver = info.get("fl_version") or hb.get("fl_version")
+            api_ver = info.get("api_version") if info.get("api_version") is not None else hb.get("api_version")
+            b_ver = info.get("bridge_version") or hb.get("bridge_version")
+            v_match = bool(b_ver) and b_ver == __version__
+            bridge_live = True
+            ping_details.update({
+                "online": True,
+                "latency_ms": latency_ms,
+                "fl_version": fl_ver,
+                "api_version": api_ver,
+                "bridge_version": b_ver,
+                "version_matches": v_match,
+            })
+            if b_ver and not v_match:
+                steps.append(_step(
+                    "bridge_ping", "warn",
+                    f"Bridge {b_ver} answered in {latency_ms:.1f} ms (FL {fl_ver}, API {api_ver}), "
+                    f"but server is {__version__}",
+                    details=ping_details,
+                    hint="Run `flmcp install` (or fl_setup(action='update_bridge')) and restart FL Studio.",
+                ))
+            elif instances > 1:
+                steps.append(_step(
+                    "bridge_ping", "warn",
+                    f"Bridge {b_ver or __version__} answered in {latency_ms:.1f} ms (FL {fl_ver}, API {api_ver}), "
+                    f"but {instances} FL instances are running",
+                    details=ping_details,
+                    hint="Close extra FL Studio windows so only one instance shares the bridge.",
+                ))
+            else:
+                steps.append(_step(
+                    "bridge_ping", "pass",
+                    f"Bridge {b_ver or __version__} answered in {latency_ms:.1f} ms (FL {fl_ver}, API {api_ver})",
+                    details=ping_details,
+                ))
+
+    # 4. capture_backend
+    try:
+        backends = capture_backends()
+    except Exception as exc:  # noqa: BLE001
+        backends = {"platform": sys.platform, "error": str(exc)}
+    if sys.platform == "win32":
+        wp = backends.get("wasapi_process") if isinstance(backends, dict) else None
+        if isinstance(wp, dict) and wp.get("available"):
+            steps.append(_step(
+                "capture_backend", "pass",
+                f"FL-only WASAPI process loopback available (Windows build {wp.get('windows_build')})",
+                details=backends,
+            ))
+        else:
+            build = wp.get("windows_build") if isinstance(wp, dict) else None
+            min_build = wp.get("min_build", 19041) if isinstance(wp, dict) else 19041
+            steps.append(_step(
+                "capture_backend", "warn",
+                f"FL-only WASAPI process loopback unavailable (build {build}); endpoint loopback fallback only",
+                details=backends,
+                hint=f"Requires Windows 10 2004+ (build {min_build}+) for FL-only audio capture.",
+            ))
+    elif sys.platform == "darwin":
+        tap = backends.get("coreaudio_tap") if isinstance(backends, dict) else None
+        if isinstance(tap, dict) and tap.get("available"):
+            steps.append(_step(
+                "capture_backend", "pass",
+                "CoreAudio Process Tap available for FL-only audio capture",
+                details=backends,
+            ))
+        else:
+            steps.append(_step(
+                "capture_backend", "warn",
+                "CoreAudio Process Tap unavailable; loopback input device (e.g. BlackHole) fallback only",
+                details=backends,
+                hint="Requires macOS 14.2+ and Xcode Command Line Tools (`xcode-select --install`), or BlackHole.",
+            ))
+    else:
+        steps.append(_step(
+            "capture_backend", "skipped",
+            f"FL-only audio capture backend is not supported on {sys.platform}",
+            details=backends,
+        ))
+
+    # 5. patch_mine
+    try:
+        pm = cli.patch_mine_status()
+    except Exception as exc:  # noqa: BLE001
+        steps.append(_step(
+            "patch_mine", "warn",
+            f"Patch Mine status check failed: {exc}",
+            details={"error": str(exc)},
+            hint="Rebuild the index with `flmcp install --index-patches` or fl_plugins(action='patch_mine_index').",
+        ))
+    else:
+        if pm.get("error"):
+            steps.append(_step(
+                "patch_mine", "warn",
+                f"Patch Mine index at {pm.get('path')} could not be read: {pm['error']}",
+                details=pm,
+                hint="Rebuild the index with `flmcp install --index-patches` or fl_plugins(action='patch_mine_index').",
+            ))
+        elif pm.get("exists") and isinstance(pm.get("patches"), int) and pm["patches"] > 0:
+            steps.append(_step(
+                "patch_mine", "pass",
+                f"Patch Mine index ready with {pm['patches']} preset(s)",
+                details=pm,
+            ))
+        else:
+            summary = ("Patch Mine index exists with 0 presets"
+                       if pm.get("exists") else "Patch Mine index not built yet")
+            steps.append(_step(
+                "patch_mine", "warn",
+                summary,
+                details=pm,
+                hint="Index FL Studio's factory presets with `flmcp install --index-patches`, "
+                     "fl_setup(action='fix', index_factory_patches=True), or fl_plugins(action='patch_mine_index').",
+            ))
+
+    # 6. piano_roll_diagnostics (+ optional read-only trigger test)
+    from . import fl_windows
+
+    try:
+        pr_diag = fl_windows.piano_roll_trigger_diagnostics()
+    except Exception as exc:  # noqa: BLE001
+        pr_diag = {"platform": sys.platform, "fl_window_found": False, "piano_roll_visible": False,
+                   "open_dialogs": [], "can_trigger": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    pr_details: dict[str, Any] = {"diagnostics": pr_diag, "live_trigger_tested": False}
+    if sys.platform not in ("win32", "darwin"):
+        steps.append(_step(
+            "piano_roll_diagnostics", "skipped",
+            f"Automatic Piano Roll trigger diagnostics unavailable on {sys.platform}",
+            details=pr_details,
+        ))
+    elif not bridge_live and not pr_diag.get("fl_window_found"):
+        steps.append(_step(
+            "piano_roll_diagnostics", "skipped",
+            "FL Studio window not found (skipped Piano Roll trigger diagnostics)",
+            details=pr_details,
+            hint="Open FL Studio and a Piano Roll window to verify automated Piano Roll triggering.",
+        ))
+    elif test_piano_roll and bridge_live:
+        dialogs = pr_diag.get("open_dialogs") or []
+        if dialogs:
+            steps.append(_step(
+                "piano_roll_diagnostics", "warn",
+                f"Skipped live Piano Roll trigger check: modal dialog(s) open ({', '.join(dialogs)})",
+                details=pr_details,
+                hint="Close open modal dialogs in FL Studio, then re-run the Piano Roll check.",
+            ))
+        elif sys.platform == "darwin" and not pr_diag.get("accessibility_trusted"):
+            steps.append(_step(
+                "piano_roll_diagnostics", "warn",
+                "macOS Accessibility permission not granted — skipped live Piano Roll trigger check",
+                details=pr_details,
+                hint=pr_diag.get("hint") or f"Allow Accessibility in System Settings ({fl_windows.MAC_ACCESSIBILITY_SETTINGS_URL}).",
+            ))
+        elif sys.platform == "darwin" and not pr_diag.get("fl_frontmost"):
+            front = pr_diag.get("frontmost_app") or "another app"
+            steps.append(_step(
+                "piano_roll_diagnostics", "warn",
+                f"FL Studio is not frontmost ({front}) — skipped live Piano Roll trigger check",
+                details=pr_details,
+                hint="Bring FL Studio to the front and open a Piano Roll, then re-run with test_piano_roll=True.",
+            ))
+        elif not pr_diag.get("piano_roll_visible"):
+            steps.append(_step(
+                "piano_roll_diagnostics", "warn",
+                "Piano Roll window is not open — skipped live read-only trigger check",
+                details=pr_details,
+                hint="Open a Piano Roll window in FL Studio (F7), then re-run with test_piano_roll=True.",
+            ))
+        else:
+            from . import file_bridge
+
+            pr_details["live_trigger_tested"] = True
+            try:
+                pr_res = file_bridge.stage_and_run([{"action": "export_only"}], wait_sec=min(timeout, 5.0))
+            except Exception as exc:  # noqa: BLE001
+                pr_details["live_trigger_result"] = {"ok": False, "error": str(exc)}
+                steps.append(_step(
+                    "piano_roll_diagnostics", "fail",
+                    f"Live Piano Roll read-only trigger raised an error: {exc}",
+                    details=pr_details,
+                    hint="Ensure ComposeWithLLM.pyscript is installed and no modal dialog blocks FL Studio.",
+                ))
+            else:
+                state = pr_res.get("state") if isinstance(pr_res, dict) else None
+                note_count = state.get("noteCount") if isinstance(state, dict) else None
+                pr_details["live_trigger_result"] = {
+                    "ok": bool(pr_res.get("ok")),
+                    "trigger": pr_res.get("trigger"),
+                    "note_count": note_count,
+                    **({"error": pr_res["error"]} if pr_res.get("error") else {}),
+                    **({"note": pr_res["note"]} if pr_res.get("note") else {}),
+                }
+                if pr_res.get("ok"):
+                    count_txt = f" ({note_count} note(s) read)" if note_count is not None else ""
+                    steps.append(_step(
+                        "piano_roll_diagnostics", "pass",
+                        f"Live Piano Roll read-only trigger succeeded via {pr_res.get('trigger')}{count_txt}",
+                        details=pr_details,
+                    ))
+                else:
+                    reason = pr_res.get("error") or pr_res.get("note") or "no state received"
+                    steps.append(_step(
+                        "piano_roll_diagnostics", "fail",
+                        f"Live Piano Roll read-only trigger failed: {reason}",
+                        details=pr_details,
+                        hint=pr_res.get("note") or pr_res.get("hint")
+                             or "Check that ComposeWithLLM.pyscript is installed and the Piano Roll is open.",
+                    ))
+    else:
+        dialogs = pr_diag.get("open_dialogs") or []
+        if pr_diag.get("error"):
+            steps.append(_step(
+                "piano_roll_diagnostics", "warn",
+                f"Piano Roll diagnostics error: {pr_diag['error']}",
+                details=pr_details,
+            ))
+        elif dialogs:
+            steps.append(_step(
+                "piano_roll_diagnostics", "warn",
+                f"FL Studio has open modal dialog(s): {', '.join(dialogs)}",
+                details=pr_details,
+                hint="Dismiss open modal dialogs in FL Studio before running automated tools.",
+            ))
+        elif sys.platform == "darwin" and not pr_diag.get("accessibility_trusted"):
+            steps.append(_step(
+                "piano_roll_diagnostics", "warn",
+                "macOS Accessibility permission not granted for hands-free Piano Roll triggering",
+                details=pr_details,
+                hint=pr_diag.get("hint") or f"Allow Accessibility in System Settings ({fl_windows.MAC_ACCESSIBILITY_SETTINGS_URL}).",
+            ))
+        elif pr_diag.get("can_trigger"):
+            if sys.platform == "win32":
+                cap_h = pr_diag.get("caption_height")
+                dpi = pr_diag.get("dpi")
+                dpi_txt = f", DPI {dpi}" if dpi else ""
+                summary = f"Piano Roll ready (caption height {cap_h}px{dpi_txt}, no blocking dialogs)"
+            else:
+                summary = "Piano Roll ready (visible, FL Studio frontmost, Accessibility granted)"
+            steps.append(_step("piano_roll_diagnostics", "pass", summary, details=pr_details))
+        elif sys.platform == "darwin" and pr_diag.get("piano_roll_visible") and not pr_diag.get("fl_frontmost"):
+            front = pr_diag.get("frontmost_app") or "another app"
+            steps.append(_step(
+                "piano_roll_diagnostics", "warn",
+                f"Piano Roll visible, but FL Studio is not frontmost (frontmost: {front})",
+                details=pr_details,
+                hint="Bring FL Studio to the front when triggering Piano Roll scripts on macOS.",
+            ))
+        else:
+            steps.append(_step(
+                "piano_roll_diagnostics", "warn",
+                "FL Studio window found, but Piano Roll is not currently open",
+                details=pr_details,
+                hint="Open a Piano Roll window (F7) or pass a `channel` to Piano Roll tools to auto-open it.",
+            ))
+
+    ok = not any(s["status"] == "fail" for s in steps)
+    counts = {st: sum(1 for s in steps if s["status"] == st) for st in ("pass", "warn", "fail", "skipped")}
+    if ok:
+        summary = (f"Self-test passed ({counts['pass']} pass, {counts['warn']} warn, "
+                   f"{counts['skipped']} skipped)")
+    else:
+        summary = (f"Self-test failed ({counts['fail']} fail, {counts['pass']} pass, "
+                   f"{counts['warn']} warn, {counts['skipped']} skipped)")
+
+    next_steps = list(dict.fromkeys(
+        s["hint"]
+        for severity in ("fail", "warn", "skipped")
+        for s in steps
+        if s["status"] == severity and s.get("hint")
+    ))
+    if ok and not next_steps:
+        next_steps = ["All live checks passed. FL Studio and fLMCP are ready."]
+
+    return {
+        "ok": ok,
+        "summary": summary,
+        "server_version": __version__,
+        "platform": sys.platform,
+        "counts": counts,
+        "steps": steps,
+        "next_steps": next_steps,
+    }

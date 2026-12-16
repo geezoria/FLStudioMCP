@@ -13,6 +13,7 @@ Everything here is best effort and returns empty results on unsupported platform
 from __future__ import annotations
 
 import logging
+import os
 import subprocess
 import sys
 import time
@@ -38,6 +39,28 @@ NOTES_AND_AUTOMATION = 2
 
 WM_CLOSE = 0x0010
 FILE_DIALOG_CLASS = "#32770"   # Windows common dialogs (FL's Save as / Open)
+# Child window classes that indicate a file picker, list, or text-entry dialog
+# rather than FL's 5-button Recording prompt (Win32 + Delphi VCL).
+_DISALLOWED_PROMPT_CHILD_CLASSES = frozenset({
+    "duiviewwndclassname",
+    "shelldll_defview",
+    "syslistview32",
+    "systreeview32",
+    "edit",
+    "richedit20w",
+    "richedit20a",
+    "combobox",
+    "comboboxex32",
+    "listbox",
+    "tedit",
+    "tmemo",
+    "tlistbox",
+    "tlistview",
+    "ttreeview",
+    "tcombobox",
+    "trichedit",
+    "tquickedit",
+})
 WM_LBUTTONDOWN = 0x0201
 WM_LBUTTONUP = 0x0202
 MK_LBUTTON = 0x0001
@@ -254,6 +277,10 @@ def _user32():
     u.EnumWindows.restype = wintypes.BOOL
     u.EnumChildWindows.argtypes = [wintypes.HWND, ctypes.c_void_p, wintypes.LPARAM]
     u.EnumChildWindows.restype = wintypes.BOOL
+    get_dpi = getattr(u, "GetDpiForWindow", None)
+    if get_dpi is not None:
+        get_dpi.argtypes = [wintypes.HWND]
+        get_dpi.restype = wintypes.UINT
     _USER32_CACHE = u
     return u
 
@@ -324,8 +351,32 @@ def _click(user32, hwnd: int) -> None:
     user32.PostMessageW(hwnd, WM_LBUTTONUP, 0, lparam)
 
 
+def _record_prompt_fallback_buttons(user32, hwnd: int) -> list[tuple[int, int]] | None:
+    """Structural check for a localized FL Recording prompt on Windows.
+
+    Requires exactly `len(RECORD_PROMPT_CHOICES)` child `BUTTON_CLASS` controls
+    stacked vertically (strictly increasing top coordinates) and zero
+    file-dialog, list, or edit child controls.
+    """
+    children = _windows(user32, hwnd)
+    if any(cls.casefold() in _DISALLOWED_PROMPT_CHILD_CLASSES for _, cls, _, _ in children):
+        return None
+    button_hwnds = [child for child, cls, _, _ in children if cls == BUTTON_CLASS]
+    if len(button_hwnds) != len(RECORD_PROMPT_CHOICES):
+        return None
+    buttons = sorted((_top(user32, child), child) for child in button_hwnds)
+    if not all(buttons[i][0] < buttons[i + 1][0] for i in range(len(buttons) - 1)):
+        return None
+    return buttons
+
+
 def answer_record_prompt(choice: int = NOTES_AND_AUTOMATION, wait: float = 1.0) -> str | None:
     """Answer FL's "What would you like to record?" prompt if it appears within `wait` s.
+
+    Matches the English dialog title (`RECORD_PROMPT_TITLE`) first; when no dialog
+    matches that title, falls back to a unique visible FL `DIALOG_CLASS` window
+    belonging to FL's PID that holds exactly `len(RECORD_PROMPT_CHOICES)` vertically
+    stacked `BUTTON_CLASS` controls and no file-dialog/list/edit child controls.
 
     Returns the label of the button clicked, or None when no prompt showed up."""
     if not 0 <= choice < len(RECORD_PROMPT_CHOICES):
@@ -338,7 +389,8 @@ def answer_record_prompt(choice: int = NOTES_AND_AUTOMATION, wait: float = 1.0) 
     deadline = time.monotonic() + wait
     try:
         while True:
-            for hwnd, title in _fl_dialogs(user32):
+            dialogs = _fl_dialogs(user32)
+            for hwnd, title in dialogs:
                 if title != RECORD_PROMPT_TITLE:
                     continue
                 buttons = sorted(
@@ -351,6 +403,24 @@ def answer_record_prompt(choice: int = NOTES_AND_AUTOMATION, wait: float = 1.0) 
                     return None
                 _click(user32, buttons[choice][1])
                 return RECORD_PROMPT_CHOICES[choice]
+
+            # Localized UI fallback: only when no dialog matched the English title.
+            fallback_matches: list[tuple[int, str, list[tuple[int, int]]]] = []
+            for hwnd, title in dialogs:
+                buttons = _record_prompt_fallback_buttons(user32, hwnd)
+                if buttons is not None:
+                    fallback_matches.append((hwnd, title, buttons))
+            if len(fallback_matches) == 1:
+                _hwnd, matched_title, buttons = fallback_matches[0]
+                log.debug("Matched localized FL record prompt %r via 5-button vertical fallback",
+                          matched_title)
+                _click(user32, buttons[choice][1])
+                return RECORD_PROMPT_CHOICES[choice]
+            if len(fallback_matches) > 1:
+                log.warning("Multiple FL dialogs (%d) matched localized record-prompt heuristic; not answering",
+                            len(fallback_matches))
+                return None
+
             if time.monotonic() >= deadline:
                 return None
             time.sleep(0.05)
@@ -469,6 +539,63 @@ def _rect(user32, hwnd: int) -> tuple[int, int, int, int]:
     rect = wintypes.RECT()
     user32.GetWindowRect(hwnd, ctypes.byref(rect))
     return rect.left, rect.top, rect.right, rect.bottom
+
+
+def scaled_tools_icon_point(
+    caption_width: int,
+    caption_height: int,
+    dpi: int | None = None,
+) -> tuple[int, int]:
+    """Return DPI- and scaling-aware `(x, y)` click coordinates for the Piano Roll Tools wrench.
+
+    Scales `TOOLS_ICON` from `caption_height / CAPTION_HEIGHT` when `caption_height > 0`,
+    falling back to `dpi / 96.0` when `caption_height <= 0` (or `1.0` when DPI is unavailable),
+    and clamps coordinates cleanly inside `(1..caption_width-1, 1..caption_height-1)`.
+    """
+    if caption_height > 0:
+        scale = caption_height / CAPTION_HEIGHT
+    elif dpi is not None and not isinstance(dpi, bool) and dpi > 0:
+        scale = dpi / 96.0
+    else:
+        scale = 1.0
+
+    x = round(TOOLS_ICON[0] * scale)
+    y = round(TOOLS_ICON[1] * scale)
+
+    if caption_width >= 2:
+        x = max(1, min(caption_width - 1, x))
+    elif caption_width == 1:
+        x = 0
+    else:
+        x = max(1, x)
+
+    if caption_height >= 2:
+        y = max(1, min(caption_height - 1, y))
+    elif caption_height == 1:
+        y = 0
+    else:
+        y = max(1, y)
+
+    return int(x), int(y)
+
+
+def _window_dpi(user32, hwnd: int) -> int | None:
+    """Query Win32 `GetDpiForWindow(hwnd)` when supported, else None."""
+    get_dpi = getattr(user32, "GetDpiForWindow", None)
+    if get_dpi is None:
+        return None
+    try:
+        dpi = int(get_dpi(hwnd))
+        return dpi if dpi > 0 else None
+    except Exception:
+        return None
+
+
+def _tools_icon_coords(user32, caption_hwnd: int) -> tuple[int, int]:
+    """Compute scaled Tools-icon coordinates for a Piano Roll caption HWND."""
+    left, top, right, bottom = _rect(user32, caption_hwnd)
+    dpi = _window_dpi(user32, caption_hwnd)
+    return scaled_tools_icon_point(right - left, bottom - top, dpi=dpi)
 
 
 def _post_keys(user32, hwnd: int, keys) -> None:
@@ -735,9 +862,7 @@ def run_piano_roll_script(script: str, user_folder, wait: float = 1.5) -> dict:
         if not captions:
             return {"ok": False, "reason": "the piano roll's caption bar was not found"}
         caption = captions[0][1]
-        left, top, _, bottom = _rect(user32, caption)
-        scale = (bottom - top) / CAPTION_HEIGHT or 1.0
-        x, y = round(TOOLS_ICON[0] * scale), round(TOOLS_ICON[1] * scale)
+        x, y = _tools_icon_coords(user32, caption)
         lparam = ((y & 0xFFFF) << 16) | (x & 0xFFFF)
 
         for menu in _popup_menus(user32, pids):  # a menu left open would take the keys
@@ -760,6 +885,182 @@ def run_piano_roll_script(script: str, user_folder, wait: float = 1.5) -> dict:
     except Exception as exc:
         log.debug("could not run %s from the piano roll", script, exc_info=True)
         return {"ok": False, "reason": f"{type(exc).__name__}: {exc}"}
+
+
+def _mac_piano_roll_diagnostics() -> dict[str, Any]:
+    """Read-only macOS diagnostics for automated Piano Roll script triggering."""
+    ax_trusted = macos_accessibility_trusted()
+    dialogs = open_dialogs()
+    fl_window_found = False
+    piano_roll_visible = False
+    fl_frontmost = False
+    frontmost_app: str | None = None
+    frontmost_bundle: str | None = None
+
+    if ax_trusted:
+        script = f"""
+tell application "System Events"
+    set frontApp to ""
+    set frontBundle to ""
+    try
+        set fp to first application process whose frontmost is true
+        set frontApp to name of fp as text
+        try
+            set rawB to bundle identifier of fp
+            if rawB is not missing value then set frontBundle to rawB as text
+        end try
+    end try
+    set flFound to "0"
+    set prVisible to "0"
+    set flFront to "0"
+    set matches to (application processes whose bundle identifier is "{MAC_FL_BUNDLE_ID}")
+    if (count of matches) > 0 then
+        set fl to item 1 of matches
+        if frontmost of fl then set flFront to "1"
+        try
+            if (count of windows of fl) > 0 then set flFound to "1"
+            repeat with w in (windows of fl)
+                try
+                    set rawN to name of w
+                    if rawN is not missing value and (rawN as text) contains "{PIANO_ROLL_TITLE}" then
+                        set prVisible to "1"
+                        exit repeat
+                    end if
+                end try
+            end repeat
+        end try
+    end if
+    return flFound & linefeed & prVisible & linefeed & flFront & linefeed & frontApp & linefeed & frontBundle
+end tell
+"""
+        try:
+            res = subprocess.run(
+                ["/usr/bin/osascript", "-e", script],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+            )
+            if res.returncode == 0:
+                lines = res.stdout.splitlines()
+                fl_window_found = len(lines) > 0 and lines[0].strip() == "1"
+                piano_roll_visible = len(lines) > 1 and lines[1].strip() == "1"
+                fl_frontmost = len(lines) > 2 and lines[2].strip() == "1"
+                frontmost_app = lines[3].strip() or None if len(lines) > 3 else None
+                frontmost_bundle = lines[4].strip() or None if len(lines) > 4 else None
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    out: dict[str, Any] = {
+        "platform": "darwin",
+        "fl_window_found": fl_window_found,
+        "piano_roll_visible": piano_roll_visible,
+        "accessibility_trusted": ax_trusted,
+        "frontmost_app": frontmost_app,
+        "frontmost_bundle": frontmost_bundle,
+        "fl_frontmost": fl_frontmost,
+        "open_dialogs": dialogs,
+        "can_trigger": bool(ax_trusted and fl_window_found and fl_frontmost and piano_roll_visible and not dialogs),
+    }
+    if not ax_trusted:
+        out["hint"] = (
+            "Allow Accessibility for the calling app in System Settings > Privacy & Security "
+            f"({MAC_ACCESSIBILITY_SETTINGS_URL})."
+        )
+    return out
+
+
+def piano_roll_trigger_diagnostics() -> dict[str, Any]:
+    """Structured read-only diagnostics for automated Piano Roll script triggering.
+
+    Reports platform, whether FL Studio's main window is found, whether a Piano Roll
+    window is visible, caption height & DPI (Windows) or Accessibility trust &
+    frontmost app (macOS), and any currently open modal dialogs. Never raises.
+    """
+    if sys.platform == "darwin":
+        return _mac_piano_roll_diagnostics()
+    if sys.platform != "win32":
+        return {
+            "platform": sys.platform,
+            "fl_window_found": False,
+            "piano_roll_visible": False,
+            "open_dialogs": [],
+            "can_trigger": False,
+            "reason": f"automatic triggering unavailable on {sys.platform}",
+        }
+    user32 = _user32()
+    if user32 is None:
+        return {
+            "platform": "win32",
+            "fl_window_found": False,
+            "piano_roll_visible": False,
+            "caption_found": False,
+            "caption_width": None,
+            "caption_height": None,
+            "dpi": None,
+            "tools_icon_point": None,
+            "open_dialogs": [],
+            "can_trigger": False,
+            "reason": "user32 unavailable",
+        }
+    try:
+        windows = _windows(user32)
+        mains = [(hwnd, pid) for hwnd, cls, _, pid in windows if cls == MAIN_FORM_CLASS]
+        fl_window_found = bool(mains)
+        dialogs = open_dialogs()
+        form = _find_piano_roll(user32, [hwnd for hwnd, _ in mains]) if mains else None
+        piano_roll_visible = form is not None
+        caption_found = False
+        caption_width: int | None = None
+        caption_height: int | None = None
+        dpi: int | None = None
+        tools_icon_point: list[int] | None = None
+
+        if form is not None:
+            captions = sorted(
+                (_rect(user32, hwnd)[1], hwnd) for hwnd, cls, _, _ in _windows(user32, form)
+                if cls == CAPTION_CLASS and int(user32.GetParent(hwnd) or 0) == int(form)
+            )
+            if captions:
+                caption_hwnd = captions[0][1]
+                caption_found = True
+                left, top, right, bottom = _rect(user32, caption_hwnd)
+                caption_width = right - left
+                caption_height = bottom - top
+                dpi = _window_dpi(user32, caption_hwnd)
+                px, py = scaled_tools_icon_point(caption_width, caption_height, dpi=dpi)
+                tools_icon_point = [px, py]
+            else:
+                dpi = _window_dpi(user32, form)
+        elif mains:
+            dpi = _window_dpi(user32, mains[0][0])
+
+        return {
+            "platform": "win32",
+            "fl_window_found": fl_window_found,
+            "piano_roll_visible": piano_roll_visible,
+            "caption_found": caption_found,
+            "caption_width": caption_width,
+            "caption_height": caption_height,
+            "dpi": dpi,
+            "tools_icon_point": tools_icon_point,
+            "open_dialogs": dialogs,
+            "can_trigger": bool(fl_window_found and piano_roll_visible and caption_found and not dialogs),
+        }
+    except Exception as exc:
+        log.debug("piano_roll_trigger_diagnostics failed", exc_info=True)
+        return {
+            "platform": "win32",
+            "fl_window_found": False,
+            "piano_roll_visible": False,
+            "caption_found": False,
+            "caption_width": None,
+            "caption_height": None,
+            "dpi": None,
+            "tools_icon_point": None,
+            "open_dialogs": [],
+            "can_trigger": False,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
 
 
 # --- Main window, Save-as dialog and reopening a project -----------------------
@@ -918,6 +1219,129 @@ def _confirm_project_load(since: float, timeout: float) -> bool | None:
         time.sleep(0.25)
 
 
+def _norm_path_key(path: Path) -> str:
+    raw = os.path.normpath(str(path)).replace("\\", "/")
+    return raw.casefold() if sys.platform in ("win32", "darwin") else raw
+
+
+def reload_project_guidance(flp_path: str | Path) -> dict[str, Any]:
+    """Summarize how to reload `flp_path` in FL Studio on the current platform.
+
+    Reports whether live reload can be triggered directly (macOS Apple Event or
+    Windows while FL is closed) or requires `File > Recent files` (Windows while
+    FL is running, because launching `FL64.exe` again opens a duplicate instance),
+    along with the exact project filename and FL's MRU status.
+    """
+    from . import fl_render, flp_transaction
+
+    p = Path(flp_path).expanduser()
+    try:
+        resolved = p.resolve()
+    except OSError:
+        resolved = p
+    filename = p.name
+    exists = resolved.is_file()
+
+    try:
+        instances = int(fl_render.fl_instance_count())
+    except Exception:
+        instances = 0
+    fl_running = instances > 0
+
+    try:
+        recent = flp_transaction.recent_flp_paths()
+    except Exception:
+        recent = []
+
+    target_keys = {_norm_path_key(p), _norm_path_key(resolved)}
+    mru_index: int | None = None
+    mru_filename_match = False
+    for idx, entry in enumerate(recent):
+        entry_keys = {_norm_path_key(entry)}
+        try:
+            entry_keys.add(_norm_path_key(entry.resolve()))
+        except OSError:
+            pass
+        if target_keys & entry_keys:
+            mru_index = idx
+            mru_filename_match = True
+            break
+        if entry.name.casefold() == filename.casefold():
+            mru_filename_match = True
+
+    in_mru = mru_index is not None
+    open_title = fl_main_window_title() if fl_running else None
+    open_name = flp_transaction.parse_fl_window_title(open_title) if open_title else None
+    currently_open = bool(open_name and open_name.casefold() == filename.casefold())
+
+    if sys.platform == "darwin":
+        can_trigger_directly = True
+        requires_manual_recent_files = False
+        method = "open_apple_event"
+        guidance = (
+            f"Live reload can be triggered directly on macOS via reopen_project_in_fl() "
+            f"for '{filename}'."
+        )
+    elif sys.platform == "win32":
+        if fl_running:
+            can_trigger_directly = False
+            requires_manual_recent_files = True
+            method = "manual_recent_files" if in_mru else "manual_file_open"
+            if in_mru and mru_index is not None:
+                guidance = (
+                    f"FL Studio is running on Windows (CLI launch spawns a duplicate instance). "
+                    f"Reopen '{filename}' via File > Recent files (item #{mru_index + 1} in FL's MRU list)."
+                )
+            else:
+                guidance = (
+                    f"FL Studio is running on Windows (CLI launch spawns a duplicate instance). "
+                    f"'{filename}' is not in FL's File > Recent files list yet; open '{resolved}' via "
+                    f"File > Open (Ctrl+O), or close FL first to launch it directly."
+                )
+        else:
+            exe = fl_render.executable()
+            can_trigger_directly = exe is not None
+            requires_manual_recent_files = False
+            method = "launch_fl64" if exe is not None else "manual_file_open"
+            if exe is not None:
+                guidance = (
+                    f"FL Studio is closed on Windows; reopen_project_in_fl() can launch FL64.exe "
+                    f"directly with '{filename}'."
+                )
+            else:
+                guidance = (
+                    f"FL Studio is closed, but FL64.exe was not found. Set FLMCP_FL_BINARY or open "
+                    f"'{filename}' manually in FL Studio."
+                )
+    else:
+        can_trigger_directly = False
+        requires_manual_recent_files = False
+        method = "unsupported"
+        guidance = f"Automatic project reload is not supported on {sys.platform}. Open '{filename}' manually."
+
+    return {
+        "platform": sys.platform,
+        "path": str(resolved),
+        "filename": filename,
+        "exists": exists,
+        "fl_running": fl_running,
+        "fl_running_instances": instances,
+        "can_trigger_directly": can_trigger_directly,
+        "requires_manual_recent_files": requires_manual_recent_files,
+        "method": method,
+        "mru": {
+            "in_mru": in_mru,
+            "index": mru_index,
+            "position": mru_index + 1 if mru_index is not None else None,
+            "is_most_recent": mru_index == 0,
+            "recent_count": len(recent),
+            "filename_match": mru_filename_match,
+        },
+        "currently_open": currently_open,
+        "guidance": guidance,
+    }
+
+
 def reopen_project_in_fl(flp_path: str | Path, *, wait_load_sec: float = 0.0,
                          confirm_load_sec: float = 0.0) -> dict[str, Any]:
     """Ask FL Studio to open `flp_path` without spawning a duplicate Windows instance.
@@ -974,16 +1398,14 @@ def reopen_project_in_fl(flp_path: str | Path, *, wait_load_sec: float = 0.0,
                     "hint": f"Reopen {p.name} via FL Studio's File > Recent files menu."}
     elif sys.platform == "win32":
         if fl_render.fl_instance_count() > 0:
+            guidance = reload_project_guidance(p)
             return {
                 "ok": False,
                 "triggered": False,
                 "path": str(p),
                 "error": "fl_already_running_windows",
-                "hint": (
-                    "FL Studio on Windows opens a duplicate instance when launched via CLI, which "
-                    "would break the MIDI bridge and process loopback. Reopen the project via "
-                    "File > Recent files inside your running FL Studio window."
-                ),
+                "hint": guidance["guidance"],
+                "reload_guidance": guidance,
             }
         exe = fl_render.executable()
         if exe is None:

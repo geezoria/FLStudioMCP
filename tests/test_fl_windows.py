@@ -323,3 +323,264 @@ def test_audition_duration_sends_note_off_on_server(monkeypatch):
     assert [p["velocity"] for a, p in client.calls] == [100, 0, 100, 0, 100, 0]
     assert all(a == "channels.triggerNote" and (p["index"], p["note"]) == (3, 42)
                for a, p in client.calls)
+
+
+def test_scaled_tools_icon_point_scaling_dpi_fallback_and_clamping():
+    # 100%, 150%, 200% scaling from caption height.
+    assert fl_windows.scaled_tools_icon_point(500, 23) == (33, 11)
+    assert fl_windows.scaled_tools_icon_point(750, 35) == (round(33 * 35 / 23), round(11 * 35 / 23))
+    assert fl_windows.scaled_tools_icon_point(1000, 46, dpi=192) == (66, 22)
+
+    # Fallback to dpi / 96.0 when caption_height <= 0.
+    assert fl_windows.scaled_tools_icon_point(400, 0, dpi=144) == (50, 16)
+    assert fl_windows.scaled_tools_icon_point(400, -4, dpi=192) == (66, 22)
+    assert fl_windows.scaled_tools_icon_point(400, 0, dpi=None) == (33, 11)
+
+    # Clamped cleanly inside (1..caption_width-1, 1..caption_height-1).
+    assert fl_windows.scaled_tools_icon_point(20, 23) == (19, 11)
+    assert fl_windows.scaled_tools_icon_point(2, 2) == (1, 1)
+
+
+def test_tools_icon_coords_queries_get_dpi_for_window_when_present(monkeypatch):
+    class WithDpi:
+        def __init__(self):
+            self.seen = []
+
+        def GetDpiForWindow(self, hwnd):
+            self.seen.append(hwnd)
+            return 144
+
+    u_dpi = WithDpi()
+    monkeypatch.setattr(fl_windows, "_rect", lambda _u, _h: (100, 200, 500, 200))  # height == 0
+    assert fl_windows._tools_icon_coords(u_dpi, 77) == (50, 16)
+    assert u_dpi.seen == [77]
+
+    # Missing GetDpiForWindow (older Windows or mock) falls back safely without raising.
+    assert fl_windows._tools_icon_coords(object(), 77) == (33, 11)
+
+
+def test_run_piano_roll_script_uses_scaled_tools_icon_coords(tmp_path, monkeypatch):
+    user_scripts = tmp_path / "user"
+    sys_scripts = tmp_path / "fl" / "System" / "Config" / "Piano roll scripts"
+    user_scripts.mkdir(parents=True)
+    sys_scripts.mkdir(parents=True)
+    (user_scripts / "ComposeWithLLM.pyscript").write_text("", encoding="utf-8")
+
+    posted = []
+
+    class FakeUser32:
+        def IsWindowVisible(self, _hwnd):
+            return True
+
+        def GetParent(self, hwnd):
+            return 20 if hwnd == 30 else 0
+
+        def GetDpiForWindow(self, _hwnd):
+            return 192
+
+        def PostMessageW(self, hwnd, msg, wparam, lparam):
+            posted.append((hwnd, msg, wparam, lparam))
+            return 1
+
+    popup_state = iter([set(), set(), {99}])
+    monkeypatch.setattr(fl_windows.sys, "platform", "win32")
+    monkeypatch.setattr(fl_windows, "_user32", lambda: FakeUser32())
+    monkeypatch.setattr(fl_windows, "_process_dir", lambda _pid: tmp_path / "fl")
+    monkeypatch.setattr(
+        fl_windows,
+        "_windows",
+        lambda _u, parent=None: (
+            [(10, fl_windows.MAIN_FORM_CLASS, "FL Studio 2026", 42)]
+            if parent is None
+            else [(20, fl_windows.PIANO_ROLL_FORM_CLASS, "Piano roll - Lead", 42)]
+            if parent == 10
+            else [(30, fl_windows.CAPTION_CLASS, "", 42)]
+        ),
+    )
+    monkeypatch.setattr(fl_windows, "_rect", lambda _u, _h: (0, 0, 800, 46))  # 200% height
+    monkeypatch.setattr(fl_windows, "_popup_menus", lambda _u, _p: next(popup_state, {99}))
+
+    res = fl_windows.run_piano_roll_script("ComposeWithLLM", user_scripts, wait=0.1)
+    assert res == {"ok": True, "steps": 1}
+    click_msgs = [lp for hwnd, msg, _wp, lp in posted if hwnd == 30 and msg == fl_windows.WM_LBUTTONDOWN]
+    assert len(click_msgs) == 1
+    x = click_msgs[0] & 0xFFFF
+    y = (click_msgs[0] >> 16) & 0xFFFF
+    assert (x, y) == (66, 22)
+
+
+def test_answer_record_prompt_localized_fallback_and_false_positive_guards(monkeypatch):
+    def run_scenario(dialogs, children_by_hwnd, tops, choice=fl_windows.NOTES_AND_AUTOMATION):
+        clicked = []
+        monkeypatch.setattr(fl_windows.sys, "platform", "win32")
+        monkeypatch.setattr(fl_windows, "_user32", lambda: object())
+        monkeypatch.setattr(fl_windows, "_fl_dialogs", lambda _u: dialogs)
+        monkeypatch.setattr(fl_windows, "_windows", lambda _u, parent=None: children_by_hwnd[parent])
+        monkeypatch.setattr(fl_windows, "_top", lambda _u, hwnd: tops[hwnd])
+        monkeypatch.setattr(fl_windows, "_click", lambda _u, hwnd: clicked.append(hwnd))
+        res = fl_windows.answer_record_prompt(choice=choice, wait=0)
+        return res, clicked
+
+    # Localized French/German/Japanese title with 5 vertically stacked TQuickFocusBtn controls.
+    five_btns = [(200 + i, fl_windows.BUTTON_CLASS, "", 1) for i in range(5)]
+    tops_unsorted = {200: 300, 201: 100, 202: 500, 203: 200, 204: 400}
+    res, clicked = run_scenario([(100, "Enregistrement")], {100: five_btns}, tops_unsorted)
+    assert res == "Notes and automation"
+    assert clicked == [200]  # 3rd from top (100, 200, 300, 400, 500)
+
+    # Exact English title match still takes priority even if another localized dialog exists.
+    other_btns = [(300 + i, fl_windows.BUTTON_CLASS, "", 1) for i in range(5)]
+    tops_both = {**tops_unsorted, **{300 + i: 100 + i * 50 for i in range(5)}}
+    res, clicked = run_scenario(
+        [(100, "Enregistrement"), (101, fl_windows.RECORD_PROMPT_TITLE)],
+        {100: five_btns, 101: other_btns},
+        tops_both,
+    )
+    assert res == "Notes and automation"
+    assert clicked == [302]
+
+    # Rejects 5 buttons laid out horizontally (non-increasing tops).
+    tops_horiz = {200 + i: 200 for i in range(5)}
+    res, clicked = run_scenario([(100, "Dialog")], {100: five_btns}, tops_horiz)
+    assert res is None and clicked == []
+
+    # Rejects dialog with any file-dialog, list, or edit child control.
+    for bad_cls in ("SysListView32", "DUIViewWndClassName", "SHELLDLL_DefView", "Edit", "TEdit"):
+        mixed = [*five_btns, (299, bad_cls, "", 1)]
+        res, clicked = run_scenario([(100, "Save")], {100: mixed}, tops_unsorted)
+        assert res is None and clicked == [], bad_cls
+
+    # Rejects ambiguous case when two localized dialogs both match.
+    res, clicked = run_scenario(
+        [(100, "Aufnahme"), (101, "Enregistrement")],
+        {100: five_btns, 101: other_btns},
+        tops_both,
+    )
+    assert res is None and clicked == []
+
+    # Rejects localized dialog with wrong button count (e.g. Error / Confirm dialog).
+    res, clicked = run_scenario([(100, "Fehler")], {100: five_btns[:2]}, {200: 100, 201: 200})
+    assert res is None and clicked == []
+
+
+def test_piano_roll_trigger_diagnostics_windows_macos_and_linux(monkeypatch):
+    import json
+    from subprocess import CompletedProcess
+
+    # Windows: FL open, Piano Roll visible, DPI 144, no dialogs.
+    class FakeUser32:
+        def IsWindowVisible(self, _hwnd):
+            return True
+
+        def GetParent(self, hwnd):
+            return 20 if hwnd == 30 else 0
+
+        def GetDpiForWindow(self, _hwnd):
+            return 144
+
+    monkeypatch.setattr(fl_windows.sys, "platform", "win32")
+    monkeypatch.setattr(fl_windows, "_user32", lambda: FakeUser32())
+    monkeypatch.setattr(
+        fl_windows,
+        "_windows",
+        lambda _u, parent=None: (
+            [(10, fl_windows.MAIN_FORM_CLASS, "Beat.flp - FL Studio 2026", 42)]
+            if parent is None
+            else [(20, fl_windows.PIANO_ROLL_FORM_CLASS, "Piano roll - Kick", 42)]
+            if parent == 10
+            else [(30, fl_windows.CAPTION_CLASS, "", 42)]
+        ),
+    )
+    monkeypatch.setattr(fl_windows, "_rect", lambda _u, _h: (0, 0, 600, 35))
+    monkeypatch.setattr(fl_windows, "open_dialogs", lambda: [])
+    diag = fl_windows.piano_roll_trigger_diagnostics()
+    json.dumps(diag)
+    assert diag["platform"] == "win32"
+    assert diag["fl_window_found"] is True and diag["piano_roll_visible"] is True
+    assert diag["caption_found"] is True and diag["caption_height"] == 35
+    assert diag["dpi"] == 144 and diag["open_dialogs"] == [] and diag["can_trigger"] is True
+    assert diag["tools_icon_point"] == list(fl_windows.scaled_tools_icon_point(600, 35, dpi=144))
+
+    # Windows with open modal dialog blocks automated triggering.
+    monkeypatch.setattr(fl_windows, "open_dialogs", lambda: ["Recording"])
+    diag_blocked = fl_windows.piano_roll_trigger_diagnostics()
+    assert diag_blocked["can_trigger"] is False and diag_blocked["open_dialogs"] == ["Recording"]
+
+    # macOS trusted + frontmost + Piano Roll visible.
+    monkeypatch.setattr(fl_windows.sys, "platform", "darwin")
+    monkeypatch.setattr(fl_windows, "macos_accessibility_trusted", lambda: True)
+    monkeypatch.setattr(fl_windows, "open_dialogs", lambda: [])
+    monkeypatch.setattr(
+        fl_windows.subprocess,
+        "run",
+        lambda args, **kw: CompletedProcess(args, 0, "1\n1\n1\nFL Studio\ncom.image-line.flstudio\n", ""),
+    )
+    mac_diag = fl_windows.piano_roll_trigger_diagnostics()
+    json.dumps(mac_diag)
+    assert mac_diag["platform"] == "darwin" and mac_diag["accessibility_trusted"] is True
+    assert mac_diag["fl_frontmost"] is True and mac_diag["frontmost_app"] == "FL Studio"
+    assert mac_diag["fl_window_found"] is True and mac_diag["piano_roll_visible"] is True
+    assert mac_diag["can_trigger"] is True
+
+    # macOS without Accessibility permission does not invoke osascript.
+    monkeypatch.setattr(fl_windows, "macos_accessibility_trusted", lambda: False)
+    calls = []
+    monkeypatch.setattr(fl_windows.subprocess, "run", lambda *a, **kw: calls.append(a))
+    mac_untrusted = fl_windows.piano_roll_trigger_diagnostics()
+    assert calls == [] and mac_untrusted["can_trigger"] is False
+    assert "Privacy_Accessibility" in mac_untrusted["hint"]
+
+    # Linux is inert.
+    monkeypatch.setattr(fl_windows.sys, "platform", "linux")
+    lin_diag = fl_windows.piano_roll_trigger_diagnostics()
+    assert lin_diag["platform"] == "linux" and lin_diag["can_trigger"] is False
+
+
+def test_reload_project_guidance_platforms_and_mru_status(tmp_path, monkeypatch):
+    import json
+    from fl_studio_mcp import fl_render, flp_transaction
+
+    flp = tmp_path / "MyTrack.flp"
+    flp.write_bytes(b"FLhd")
+    other = tmp_path / "Other.flp"
+
+    # macOS: direct Apple Event reload.
+    monkeypatch.setattr(fl_windows.sys, "platform", "darwin")
+    monkeypatch.setattr(fl_render, "fl_instance_count", lambda: 1)
+    monkeypatch.setattr(flp_transaction, "recent_flp_paths", lambda: [flp])
+    monkeypatch.setattr(fl_windows, "fl_main_window_title", lambda: "MyTrack.flp - FL Studio 2026")
+    mac = fl_windows.reload_project_guidance(flp)
+    json.dumps(mac)
+    assert mac["can_trigger_directly"] is True and mac["requires_manual_recent_files"] is False
+    assert mac["method"] == "open_apple_event" and mac["filename"] == "MyTrack.flp"
+    assert mac["mru"]["in_mru"] is True and mac["mru"]["position"] == 1 and mac["currently_open"] is True
+
+    # Windows with FL running and project in MRU position #2.
+    monkeypatch.setattr(fl_windows.sys, "platform", "win32")
+    monkeypatch.setattr(flp_transaction, "recent_flp_paths", lambda: [other, flp])
+    monkeypatch.setattr(fl_windows, "fl_main_window_title", lambda: "Other.flp - FL Studio 2026")
+    win_mru = fl_windows.reload_project_guidance(flp)
+    assert win_mru["can_trigger_directly"] is False and win_mru["requires_manual_recent_files"] is True
+    assert win_mru["method"] == "manual_recent_files"
+    assert win_mru["mru"]["in_mru"] is True and win_mru["mru"]["index"] == 1
+    assert win_mru["mru"]["position"] == 2 and win_mru["mru"]["is_most_recent"] is False
+    assert "File > Recent files" in win_mru["guidance"] and "MyTrack.flp" in win_mru["guidance"]
+
+    # Windows with FL running and project NOT in MRU.
+    monkeypatch.setattr(flp_transaction, "recent_flp_paths", lambda: [other])
+    win_no_mru = fl_windows.reload_project_guidance(flp)
+    assert win_no_mru["can_trigger_directly"] is False and win_no_mru["method"] == "manual_file_open"
+    assert win_no_mru["mru"]["in_mru"] is False and win_no_mru["mru"]["position"] is None
+    assert "MyTrack.flp" in win_no_mru["guidance"]
+
+    # Windows with FL closed and FL64.exe found.
+    monkeypatch.setattr(fl_render, "fl_instance_count", lambda: 0)
+    monkeypatch.setattr(fl_render, "executable", lambda: tmp_path / "FL64.exe")
+    win_closed = fl_windows.reload_project_guidance(flp)
+    assert win_closed["can_trigger_directly"] is True and win_closed["method"] == "launch_fl64"
+    assert win_closed["requires_manual_recent_files"] is False
+
+    # Linux unsupported.
+    monkeypatch.setattr(fl_windows.sys, "platform", "linux")
+    lin = fl_windows.reload_project_guidance(flp)
+    assert lin["can_trigger_directly"] is False and lin["method"] == "unsupported"
