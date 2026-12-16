@@ -299,3 +299,121 @@ def test_compile_midi_dry_run_and_empty_midi_validation(tmp_path):
     empty_midi.write_bytes(_smf(EOT, fmt=0, ppq=480))
     with pytest.raises(ValueError, match="no notes"):
         midi_to_flp.compile_midi_to_flp(empty_midi, tmp_path / "x.flp")
+
+
+def _extract_ev213(path: Path) -> list[bytes]:
+    raw = path.read_bytes()
+    dlen = struct.unpack_from("<I", raw, 18)[0]
+    return [bytes(p) for k, p, _ in flp_parser._iter_raw_events(raw[22 : 22 + dlen]) if k == 213]
+
+
+def test_compile_midi_auto_grafts_factory_presets_by_default(tmp_path, monkeypatch):
+    """Default compile_midi_to_flp grafts installed factory .fst states so MIDI compiles audibly."""
+    from fl_studio_mcp import factory_patches
+
+    presets = tmp_path / "factory_presets"
+    osc_state = b"\x11\x22" * 32
+    fpc_state = b"\x33\x44" * 32
+    flex_state = b"\x55\x66" * 32
+    osc_fst = _make_generator_fst(presets, "Generators/3x Osc", "Default.fst", "3x Osc", "3x Osc", osc_state)
+    fpc_fst = _make_generator_fst(presets, "Generators/FPC", "Default.fst", "FPC", "FPC", fpc_state)
+    flex_fst = _make_generator_fst(presets, "Generators/FLEX", "Default.fst", "FLEX", "FLEX", flex_state)
+    monkeypatch.setenv("FLMCP_FL_PRESET_DIR", str(presets))
+    factory_patches.clear_cache()
+
+    midi_path = tmp_path / "trio.mid"
+    bass_tr = _tname(0, "Sub Bass") + _prog(0, 0, 38) + _note(0, 0, 36, 110) + _note(480, 0, 36, 0, on=False) + EOT
+    drum_tr = _tname(0, "Drums") + _note(0, 9, 36, 120) + _note(240, 9, 36, 0, on=False) + EOT
+    piano_tr = _tname(0, "Piano") + _prog(0, 1, 0) + _note(0, 1, 60, 100) + _note(480, 1, 60, 0, on=False) + EOT
+    midi_path.write_bytes(_smf(bass_tr, drum_tr, piano_tr, fmt=1, ppq=480))
+
+    out_flp = tmp_path / "audible.flp"
+    res = midi_to_flp.compile_midi_to_flp(midi_path, out_flp, dry_run=False)
+    assert res["ok"] is True
+    assert res["warnings"] == []
+    assert [c["plugin"] for c in res["channels"]] == ["3x Osc", "FPC", "FLEX"]
+    assert [c["factory_grafted"] for c in res["channels"]] == [True, True, True]
+    assert [c["patch_mine_matched"] for c in res["channels"]] == [False, False, False]
+    assert [Path(c["factory_preset_path"]).resolve() for c in res["channels"]] == [
+        osc_fst.resolve(), fpc_fst.resolve(), flex_fst.resolve()
+    ]
+    blobs = _extract_ev213(out_flp)
+    assert osc_state in blobs and fpc_state in blobs and flex_state in blobs
+
+
+def test_compile_midi_warns_truthfully_when_factory_graft_unavailable_or_disabled(tmp_path, monkeypatch):
+    """Missing factory presets or auto_graft_factory=False record factory_grafted=False and warn truthfully."""
+    from fl_studio_mcp import factory_patches
+
+    midi_path = tmp_path / "duo.mid"
+    bass_tr = _tname(0, "Sub Bass") + _prog(0, 0, 38) + _note(0, 0, 36, 110) + _note(480, 0, 36, 0, on=False) + EOT
+    drum_tr = _tname(0, "Drums") + _note(0, 9, 36, 120) + _note(240, 9, 36, 0, on=False) + EOT
+    midi_path.write_bytes(_smf(bass_tr, drum_tr, fmt=1, ppq=480))
+
+    # 1. Headless / missing FL install.
+    monkeypatch.setenv("FLMCP_FL_PRESET_DIR", "")
+    factory_patches.clear_cache()
+    out_missing = tmp_path / "missing_fl.flp"
+    res_miss = midi_to_flp.compile_midi_to_flp(midi_path, out_missing, dry_run=False)
+    assert res_miss["ok"] is True
+    assert all(c["factory_grafted"] is False and c["factory_preset_path"] is None for c in res_miss["channels"])
+    assert _extract_ev213(out_missing) == []
+    silent_warnings = [w for w in res_miss["warnings"] if "ev 213" in w and "silent" in w.lower()]
+    assert len(silent_warnings) == 2
+
+    # 2. Factory presets available, but auto_graft_factory=False explicitly opts out.
+    presets = tmp_path / "factory_presets"
+    _make_generator_fst(presets, "Generators/3x Osc", "Default.fst", "3x Osc", "3x Osc", b"\xAA" * 32)
+    _make_generator_fst(presets, "Generators/FPC", "Default.fst", "FPC", "FPC", b"\xBB" * 32)
+    monkeypatch.setenv("FLMCP_FL_PRESET_DIR", str(presets))
+    factory_patches.clear_cache()
+
+    out_off = tmp_path / "auto_off.flp"
+    res_off = midi_to_flp.compile_midi_to_flp(midi_path, out_off, auto_graft_factory=False, dry_run=False)
+    assert res_off["ok"] is True
+    assert all(c["factory_grafted"] is False and c["factory_preset_path"] is None for c in res_off["channels"])
+    assert _extract_ev213(out_off) == []
+    assert len([w for w in res_off["warnings"] if "ev 213" in w and "silent" in w.lower()]) == 2
+
+
+def test_compile_midi_patch_mine_priority_with_factory_fallback(tmp_path, monkeypatch):
+    """Patch Mine matches take priority; unmatched tracks transparently fall back to factory .fst grafts."""
+    from fl_studio_mcp import factory_patches
+
+    midi_path = tmp_path / "hybrid.mid"
+    bass_tr = _tname(0, "Sub Bass") + _prog(0, 0, 38) + _note(0, 0, 36, 110) + _note(480, 0, 36, 0, on=False) + EOT
+    drum_tr = _tname(0, "Drums") + _note(0, 9, 36, 120) + _note(240, 9, 36, 0, on=False) + EOT
+    midi_path.write_bytes(_smf(bass_tr, drum_tr, fmt=1, ppq=480))
+
+    pm_root = tmp_path / "pm_presets"
+    pm_bass_state = b"\xAB\xCD" * 48
+    _make_generator_fst(pm_root, "Generators/Sytrus", "Sub Bass.fst", "Sytrus", "Sub Bass", pm_bass_state)
+    db_path = tmp_path / "pm.sqlite3"
+    patch_mine.index_patches([pm_root], db_path=db_path)
+    monkeypatch.setenv("FLMCP_PATCH_MINE_DB", str(db_path))
+
+    factory_root = tmp_path / "factory_presets"
+    fpc_state = b"\x77\x88" * 48
+    _make_generator_fst(factory_root, "Generators/3x Osc", "Default.fst", "3x Osc", "3x Osc", b"\x11" * 48)
+    fpc_fst = _make_generator_fst(factory_root, "Generators/FPC", "Default.fst", "FPC", "FPC", fpc_state)
+    monkeypatch.setenv("FLMCP_FL_PRESET_DIR", str(factory_root))
+    factory_patches.clear_cache()
+
+    out = tmp_path / "hybrid.flp"
+    res = midi_to_flp.compile_midi_to_flp(
+        midi_path, out, patch_mine_match=True, auto_graft_factory=True, dry_run=False,
+    )
+    assert res["ok"] is True
+    assert res["warnings"] == []
+    ch_bass, ch_drums = res["channels"]
+    assert ch_bass["plugin"] == "Sytrus"
+    assert ch_bass["patch_mine_matched"] is True
+    assert ch_bass["factory_grafted"] is False
+    assert ch_bass["factory_preset_path"] is None
+    assert ch_drums["plugin"] == "FPC"
+    assert ch_drums["patch_mine_matched"] is False
+    assert ch_drums["factory_grafted"] is True
+    assert Path(ch_drums["factory_preset_path"]).resolve() == fpc_fst.resolve()
+
+    blobs = _extract_ev213(out)
+    assert pm_bass_state in blobs and fpc_state in blobs

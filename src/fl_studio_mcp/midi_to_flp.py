@@ -9,8 +9,9 @@ FL Studio `.flp` project (fresh or copy-on-write enriched) with:
 - Tempo & time-signature timeline markers plus explicit `time_sig_num`/`time_sig_den`
 - GM program / channel-9 drum / track-name musical role classification with
   role-coded colors and sequential Mixer insert routing
-- Optional Patch Mine `.fst`/`.flp` generator auto-grafting with clean fallback
-  to FL stock generators (`FPC`, `3x Osc`, `FLEX`)
+- Optional Patch Mine `.fst`/`.flp` generator auto-grafting plus automatic
+  installed FL Studio factory `.fst` grafting (`auto_graft_factory=True`) so
+  compiled stock generators (`FPC`, `3x Osc`, `FLEX`) play audibly out of the box
 
 Pure stdlib plus offline FLP modules. Never prints to stdout.
 """
@@ -431,6 +432,7 @@ def compile_midi_to_flp(
     *,
     source_path: str | Path | None = None,
     patch_mine_match: bool = False,
+    auto_graft_factory: bool = True,
     split_by_channel: bool = True,
     assign_mixer_tracks: bool = True,
     overwrite: bool = False,
@@ -441,7 +443,10 @@ def compile_midi_to_flp(
     Splits populated tracks (and optionally multi-channel tracks) into separate
     Channel Rack instruments, dedicated Patterns (`1..N`), dedicated Playlist lanes,
     role-coded colors, sequential Mixer inserts, tempo/time-signature markers, and
-    explicit project `time_sig_num`/`time_sig_den`. Never overwrites `source_path`.
+    explicit project `time_sig_num`/`time_sig_den`. When `auto_graft_factory=True`
+    (default) and Patch Mine does not supply a patch, grafts installed FL Studio
+    factory `.fst` states for stock generators so the compiled project plays audibly
+    right out of the box. Never overwrites `source_path`.
     """
     midi_file = Path(midi_path).expanduser().resolve()
     out_file = Path(output_path).expanduser().resolve()
@@ -597,13 +602,17 @@ def compile_midi_to_flp(
             mixer_track = None
 
         matched = False
+        factory_grafted = False
+        factory_preset_path: str | None = None
         chosen_plugin = stock_plugin
+        ch_spec: dict[str, Any] | None = None
+        pm_entry: dict[str, Any] | None = None
         if patch_mine_match:
             graft, match_meta, reason = _match_patch_mine(role, target_version=target_version)
             if graft is not None and match_meta is not None:
                 matched = True
                 chosen_plugin = str(match_meta["plugin"] or stock_plugin)
-                ch_spec: dict[str, Any] = {
+                ch_spec = {
                     "patch_graft": graft,
                     "name": voice["name"],
                     "color": color,
@@ -618,28 +627,52 @@ def compile_midi_to_flp(
                     **match_meta,
                 })
             else:
-                ch_spec = {
-                    "name": voice["name"],
-                    "kind": "generator",
-                    "plugin": stock_plugin,
-                    "color": color,
-                }
-                if mixer_track is not None:
-                    ch_spec["mixer_track"] = mixer_track
-                patch_mine_matches.append({
+                pm_entry = {
                     "channel_index": ch_idx,
                     "track_name": voice["name"],
                     "role": role,
                     "matched": False,
                     "fallback_plugin": stock_plugin,
                     "reason": reason,
-                })
+                }
+                patch_mine_matches.append(pm_entry)
                 if reason and "not built yet" in reason.lower() and not logged_no_index:
-                    warnings.append(
-                        "Patch Mine index not found; falling back to FL stock generators (FPC / 3x Osc / FLEX)."
-                    )
+                    if auto_graft_factory:
+                        warnings.append(
+                            "Patch Mine index not found; trying installed FL Studio factory presets "
+                            "for stock generators (FPC / 3x Osc / FLEX)."
+                        )
+                    else:
+                        warnings.append(
+                            "Patch Mine index not found and auto_graft_factory=False; bare stock "
+                            "generators without .fst state will load silent in FL Studio 2026."
+                        )
                     logged_no_index = True
-        else:
+
+        if ch_spec is None and auto_graft_factory:
+            from . import factory_patches
+
+            fg = factory_patches.load_factory_generator_graft(
+                stock_plugin,
+                role=role,
+                target_version=target_version,
+            )
+            if fg is not None:
+                factory_grafted = True
+                factory_preset_path = str(fg["source_path"]) if fg.get("source_path") else None
+                chosen_plugin = str(fg.get("plugin") or stock_plugin)
+                ch_spec = {
+                    "patch_graft": fg,
+                    "name": voice["name"],
+                    "color": color,
+                }
+                if mixer_track is not None:
+                    ch_spec["mixer_track"] = mixer_track
+                if pm_entry is not None:
+                    pm_entry["factory_grafted"] = True
+                    pm_entry["factory_preset_path"] = factory_preset_path
+
+        if ch_spec is None:
             ch_spec = {
                 "name": voice["name"],
                 "kind": "generator",
@@ -648,6 +681,11 @@ def compile_midi_to_flp(
             }
             if mixer_track is not None:
                 ch_spec["mixer_track"] = mixer_track
+            warnings.append(
+                f"Channel '{voice['name']}' (generator '{stock_plugin}') has no .fst plugin state (ev 213) "
+                "and will load silent in FL Studio 2026; ensure FL Studio factory presets are installed "
+                "or index presets with Patch Mine (patch_mine_match=True)."
+            )
 
         channel_specs.append(ch_spec)
 
@@ -697,6 +735,8 @@ def compile_midi_to_flp(
             "program": voice["program"],
             "note_count": len(fl_notes),
             "patch_mine_matched": matched,
+            "factory_grafted": factory_grafted,
+            "factory_preset_path": factory_preset_path,
         })
         pattern_summaries.append({
             "index": pat_idx,
@@ -745,6 +785,7 @@ def compile_midi_to_flp(
         time_sig_den=ts_den,
         overwrite=overwrite,
         dry_run=dry_run,
+        auto_graft_factory=False,
     )
 
     return {

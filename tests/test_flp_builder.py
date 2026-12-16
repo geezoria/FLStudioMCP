@@ -912,3 +912,144 @@ def test_replace_patterns_rewrites_notes_and_name_only(tmp_path):
         flp_builder.build_flp(tmp_path / "x.flp", source_path=src, replace_patterns=[{"index": 9, "notes": []}])
     with pytest.raises(ValueError):
         flp_builder.build_flp(tmp_path / "x.flp", replace_patterns=[{"index": 1, "notes": []}])
+
+
+# ---------------------------------------------------------------------------
+# Zero-Silence Factory Generator Auto-Graft
+# ---------------------------------------------------------------------------
+
+
+def _write_factory_fst(root: Path, plugin_folder: str, filename: str, plugin: str, state: bytes) -> Path:
+    from fl_studio_mcp import flp_writer
+
+    enc = flp_writer._encode_event
+    s_enc = flp_writer._encode_string
+    body = (
+        enc(199, b"24.2.0.4500\x00")
+        + enc(28, 3)
+        + enc(201, s_enc(plugin, True))
+        + enc(212, bytes(52))
+        + enc(203, s_enc(Path(filename).stem, True))
+        + enc(155, 0)
+        + enc(128, 0x112233)
+        + enc(213, state)
+    )
+    container = b"FLhd" + struct.pack("<IHHH", 6, 48, 0, 96) + b"FLdt" + struct.pack("<I", len(body)) + body
+    target = root / "Generators" / plugin_folder
+    target.mkdir(parents=True, exist_ok=True)
+    path = target / filename
+    path.write_bytes(container)
+    return path
+
+
+def _ev213_blobs(path: Path) -> list[bytes]:
+    raw = path.read_bytes()
+    dlen = struct.unpack_from("<I", raw, 18)[0]
+    return [bytes(p) for k, p, _ in flp_parser._iter_raw_events(memoryview(raw)[22 : 22 + dlen]) if k == 213]
+
+
+def _channel_colors(path: Path) -> list[int]:
+    raw = path.read_bytes()
+    dlen = struct.unpack_from("<I", raw, 18)[0]
+    return [int.from_bytes(p, "little") for k, p, _ in flp_parser._iter_raw_events(memoryview(raw)[22 : 22 + dlen]) if k == 128]
+
+
+def test_build_flp_auto_grafts_factory_generator_and_preserves_metadata(tmp_path, monkeypatch):
+    from fl_studio_mcp import factory_patches
+
+    presets = tmp_path / "factory_presets"
+    osc_state = b"\xDE\xAD\xBE\xEF" * 16
+    _write_factory_fst(presets, "3x Osc", "Default.fst", "3x Osc", osc_state)
+    monkeypatch.setenv("FLMCP_FL_PRESET_DIR", str(presets))
+    factory_patches.clear_cache()
+
+    out = tmp_path / "auto_graft.flp"
+    res = flp_builder.build_flp(
+        out,
+        tempo=132.0,
+        channels=[
+            {"name": "Acid Lead", "kind": "generator", "plugin": "3xOsc", "mixer_track": 4, "color": "#30B8E0"},
+        ],
+        dry_run=False,
+    )
+    assert res["ok"] is True
+    assert res["warnings"] == []
+    assert res["verified"]["warnings"] == []
+    assert osc_state in _ev213_blobs(out)
+    parsed = flp_parser.inspect_flp(out)
+    assert parsed["channels"][0]["name"] == "Acid Lead"
+    assert parsed["channels"][0]["plugin"] == "3x Osc"
+    assert parsed["channels"][0]["mixer_track"] == 4
+    # #30B8E0 RGB -> 0xE0B830 BGR
+    assert _channel_colors(out)[0] == 0xE0B830
+
+    # Also applies when enriching an existing .flp copy-on-write.
+    enriched = tmp_path / "auto_graft_enriched.flp"
+    res_e = flp_builder.build_flp(
+        enriched,
+        source_path=out,
+        channels=[
+            {"name": "Sub Bass", "kind": "generator", "plugin": "3x Osc", "mixer_track": 5, "color": "purple"},
+        ],
+        dry_run=False,
+    )
+    assert res_e["ok"] is True and res_e["warnings"] == []
+    assert _ev213_blobs(enriched).count(osc_state) == 2
+    parsed_e = flp_parser.inspect_flp(enriched)
+    assert parsed_e["channels"][1]["name"] == "Sub Bass"
+    assert parsed_e["channels"][1]["mixer_track"] == 5
+
+
+def test_build_flp_warns_on_bare_generator_when_missing_or_disabled(tmp_path, monkeypatch):
+    from fl_studio_mcp import factory_patches
+
+    presets = tmp_path / "factory_presets"
+    osc_state = b"\xCA\xFE\xBA\xBE" * 16
+    _write_factory_fst(presets, "3x Osc", "Default.fst", "3x Osc", osc_state)
+    monkeypatch.setenv("FLMCP_FL_PRESET_DIR", str(presets))
+    factory_patches.clear_cache()
+
+    # 1. Explicit auto_graft_factory=False emits bare ev 201 (no ev 213) + truthful warning.
+    bare = tmp_path / "bare_disabled.flp"
+    res_bare = flp_builder.build_flp(
+        bare,
+        channels=[{"name": "Lead", "kind": "generator", "plugin": "3x Osc", "mixer_track": 2}],
+        auto_graft_factory=False,
+        dry_run=False,
+    )
+    assert res_bare["ok"] is True
+    assert res_bare["verified"]["warnings"] == []
+    assert _ev213_blobs(bare) == []
+    assert res_bare["warnings"] == [
+        "Channel 'Lead' (generator '3x Osc') has no .fst plugin state (ev 213) and will load "
+        "silent in FL Studio 2026; pass patch_path/patch_graft or index FL's factory presets with Patch Mine."
+    ]
+    assert flp_parser.inspect_flp(bare)["channels"][0]["plugin"] == "3x Osc"
+
+    # 2. Unknown third-party plugin / missing FL install emits bare ev 201 + warning.
+    monkeypatch.setenv("FLMCP_FL_PRESET_DIR", "")
+    factory_patches.clear_cache()
+    missing = tmp_path / "bare_missing.flp"
+    res_miss = flp_builder.build_flp(
+        missing,
+        channels=[{"name": "Supersaw", "kind": "generator", "plugin": "Serum", "mixer_track": 3}],
+        dry_run=False,
+    )
+    assert res_miss["ok"] is True
+    assert _ev213_blobs(missing) == []
+    assert res_miss["warnings"] == [
+        "Channel 'Supersaw' (generator 'Serum') has no .fst plugin state (ev 213) and will load "
+        "silent in FL Studio 2026; pass patch_path/patch_graft or index FL's factory presets with Patch Mine."
+    ]
+
+    # 3. Enriching with missing factory preset also keeps bare ev 201 and reports warning.
+    enriched_bare = tmp_path / "enriched_bare.flp"
+    res_eb = flp_builder.build_flp(
+        enriched_bare,
+        source_path=missing,
+        channels=[{"name": "Keys", "kind": "generator", "plugin": "FL Keys", "mixer_track": 4}],
+        dry_run=False,
+    )
+    assert res_eb["ok"] is True
+    assert _ev213_blobs(enriched_bare) == []
+    assert len(res_eb["warnings"]) == 1 and "FL Keys" in res_eb["warnings"][0]
