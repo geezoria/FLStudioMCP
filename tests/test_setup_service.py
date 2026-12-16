@@ -383,17 +383,20 @@ def test_setup_self_test_when_fl_closed_and_when_live(fl, monkeypatch):
     assert live_steps["bridge_ping"]["details"]["version_matches"] is True
     assert isinstance(live_steps["bridge_ping"]["details"]["latency_ms"], float)
 
-    # 3) test_piano_roll=True runs read-only export_only without mutating notes.
+    # 3) test_piano_roll=True runs read-only export_only without hotkey fallback and clears on failure.
     staged = []
 
     def fake_stage(actions, **kw):
-        staged.append(actions)
+        staged.append((actions, kw))
         return {"ok": True, "trigger": "tools_menu", "state": {"noteCount": 7}}
 
     monkeypatch.setattr(file_bridge, "stage_and_run", fake_stage)
     pr_live = setup_service.setup_self_test(test_piano_roll=True)
     assert pr_live["ok"] is True
-    assert staged == [[{"action": "export_only"}]]
+    assert len(staged) == 1
+    assert staged[0][0] == [{"action": "export_only"}]
+    assert staged[0][1]["clear_on_trigger_failure"] is True
+    assert staged[0][1]["allow_hotkey_fallback"] is False
     pr_step = next(s for s in pr_live["steps"] if s["name"] == "piano_roll_diagnostics")
     assert pr_step["status"] == "pass"
     assert pr_step["details"]["live_trigger_tested"] is True
@@ -537,3 +540,169 @@ def test_setup_self_test_imports_no_heavy_modules():
     )
     r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
     assert r.returncode == 0 and r.stdout.strip() == "OK", r.stderr
+
+
+def test_self_test_piano_roll_never_wedges_queue_or_fires_hotkey(fl, tmp_path, monkeypatch):
+    """[R2-H6] stage_and_run(clear_on_trigger_failure=True, allow_hotkey_fallback=False) keeps queue clear."""
+    from fl_studio_mcp import bridge_client, file_bridge, fl_windows, keystroke
+
+    cli.install_fl_files()
+    pr_dir = paths.piano_roll_dir()
+    req_file = pr_dir / "fLMCP_request.json"
+    monkeypatch.setattr(setup_service, "is_loopmidi_running", lambda: True)
+    monkeypatch.setattr(
+        setup_service,
+        "capture_backends",
+        lambda: {"platform": "win32", "wasapi_process": {"available": True, "windows_build": 26100}},
+    )
+    fl.running = 1
+
+    class FakeBridge:
+        def ping(self):
+            return {"ok": True, "bridge_version": __version__, "fl_version": "26.2.0", "api_version": 45}
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(bridge_client, "BridgeClient", lambda **kw: FakeBridge())
+    monkeypatch.setattr(
+        fl_windows,
+        "piano_roll_trigger_diagnostics",
+        lambda: {
+            "platform": "win32",
+            "fl_window_found": True,
+            "piano_roll_visible": True,
+            "caption_found": True,
+            "caption_width": 600,
+            "caption_height": 23,
+            "dpi": 96,
+            "open_dialogs": [],
+            "can_trigger": True,
+        },
+    )
+
+    hotkeys = []
+    monkeypatch.setattr(keystroke, "send_hotkey_windows", lambda: hotkeys.append(True) or True)
+    monkeypatch.setattr(
+        fl_windows,
+        "run_piano_roll_script",
+        lambda script, folder, **_kw: {"ok": False, "reason": "menu did not open"},
+    )
+
+    res = setup_service.setup_self_test(test_piano_roll=True, timeout_sec=0.3)
+    assert res["ok"] is False
+    assert hotkeys == []  # hotkey fallback NEVER fired
+    assert json.loads(req_file.read_text(encoding="utf-8")) == []
+    # guard_piano_roll_actions must NOT be wedged afterward!
+    with file_bridge.guard_piano_roll_actions(("patterns.select",)):
+        pass
+
+    # Even if run_piano_roll_script raises an unexpected exception, queue is cleared defensively.
+    monkeypatch.setattr(
+        fl_windows,
+        "run_piano_roll_script",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("boom")),
+    )
+    res_err = setup_service.setup_self_test(test_piano_roll=True, timeout_sec=0.3)
+    assert res_err["ok"] is False
+    assert json.loads(req_file.read_text(encoding="utf-8")) == []
+    with file_bridge.guard_piano_roll_actions(("patterns.select",)):
+        pass
+
+
+def test_bootstrap_factory_patches_numeric_skipped_and_setup_fix_error_propagation(fl, monkeypatch):
+    """[R2-H4 / R2-L11] Numeric `skipped` file count is not action-skipped; failed actions fail setup_fix."""
+    import types
+    import fl_studio_mcp
+
+    fake_mod = types.ModuleType("fl_studio_mcp.factory_patches")
+    fake_mod.bootstrap_factory_patch_mine = lambda: {
+        "ok": True,
+        "scanned": 72,
+        "indexed": 50,
+        "unchanged": 10,
+        "skipped": 12,
+        "errors": 0,
+        "patches": {"channel": 45, "mixer": 15},
+    }
+    monkeypatch.setattr(fl_studio_mcp, "factory_patches", fake_mod, raising=False)
+    monkeypatch.setitem(sys.modules, "fl_studio_mcp.factory_patches", fake_mod)
+
+    res = setup_service.setup_fix(index_factory_patches=True)
+    assert res["ok"] is True
+    pm_act = next(a for a in res["actions"] if a["action"] == "index_factory_patches")
+    assert pm_act["done"] is True
+    assert pm_act.get("skipped") is None
+    assert pm_act["skipped_files"] == 12
+    assert pm_act["patches"] == {"channel": 45, "mixer": 15}
+
+    # Explicit string / bool skip markers are still treated as action-skipped (not a failure).
+    fake_mod.bootstrap_factory_patch_mine = lambda: {"ok": True, "skipped": "no_factory_dir"}
+    res_skip = setup_service.setup_fix(index_factory_patches=True)
+    pm_skip = next(a for a in res_skip["actions"] if a["action"] == "index_factory_patches")
+    assert pm_skip["done"] is False and pm_skip["skipped"] == "no_factory_dir"
+    assert res_skip["ok"] is True
+
+    # Failed bootstrap (`ok=False` / `error`) must propagate ok=False on setup_fix even when after["ok"] is True!
+    fake_mod.bootstrap_factory_patch_mine = lambda: {
+        "ok": False,
+        "skipped": 0,
+        "patches": {"channel": 0, "mixer": 0},
+        "error": "No FL Studio factory preset directories found",
+    }
+    res_fail = setup_service.setup_fix(index_factory_patches=True)
+    assert res_fail["after"]["ok"] is True
+    assert res_fail["ok"] is False
+    pm_fail = next(a for a in res_fail["actions"] if a["action"] == "index_factory_patches")
+    assert pm_fail["done"] is False and pm_fail["skipped_files"] == 0 and pm_fail.get("skipped") is None
+
+
+def test_self_test_caption_missing_warning_and_fs_probe_oserror(fl, monkeypatch):
+    """[R2-L11] Missing TNewCaption reports specific warning; broken FS probes never raise."""
+    from fl_studio_mcp import bridge_client, fl_windows
+
+    cli.install_fl_files()
+    fl.running = 1
+
+    class FakeBridge:
+        def ping(self):
+            return {"ok": True, "bridge_version": __version__, "fl_version": "26.2.0", "api_version": 45}
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(bridge_client, "BridgeClient", lambda **kw: FakeBridge())
+    monkeypatch.setattr(setup_service, "is_loopmidi_running", lambda: True)
+    monkeypatch.setattr(
+        setup_service,
+        "capture_backends",
+        lambda: {"platform": "win32", "wasapi_process": {"available": True, "windows_build": 26100}},
+    )
+    monkeypatch.setattr(
+        fl_windows,
+        "piano_roll_trigger_diagnostics",
+        lambda: {
+            "platform": "win32",
+            "fl_window_found": True,
+            "piano_roll_visible": True,
+            "caption_found": False,
+            "caption_width": None,
+            "caption_height": None,
+            "dpi": 96,
+            "open_dialogs": [],
+            "can_trigger": False,
+        },
+    )
+
+    rep = setup_service.setup_self_test()
+    pr_step = next(s for s in rep["steps"] if s["name"] == "piano_roll_diagnostics")
+    assert pr_step["status"] == "warn"
+    assert "caption" in pr_step["summary"].lower()
+    assert "not currently open" not in pr_step["summary"].lower()
+
+    # Broken filesystem probe in step 1 must return fail step without raising.
+    monkeypatch.setattr(setup_service, "_script_pairs", lambda: (_ for _ in ()).throw(PermissionError("denied")))
+    rep_err = setup_service.setup_self_test()
+    assert rep_err["ok"] is False
+    bf_step = next(s for s in rep_err["steps"] if s["name"] == "bridge_files")
+    assert bf_step["status"] == "fail" and "denied" in bf_step["summary"]

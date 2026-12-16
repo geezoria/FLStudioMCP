@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import re
+import sys
 import time
 from collections.abc import Callable
 from functools import partial
@@ -12,7 +14,7 @@ from anyio import to_thread
 from mcp.server.mcpserver import Context
 from pydantic import Field
 
-from .. import __version__, mcp_ux, session_console
+from .. import __version__, mcp_ux, path_guard, session_console
 from ..action_journal import ActionJournal, get_journal
 from ..bridge_client import get_client
 from ..file_bridge import is_installed as pr_installed, read_state as pr_state
@@ -300,6 +302,54 @@ _SETUP_MESSAGES: dict[str, str] = {
     "update_bridge": "Update the installed fLMCP bridge scripts to this server's version?",
 }
 
+_WIN_DRIVE_ABS_RE = re.compile(r"^[A-Za-z]:[/\\]")
+
+
+def _guard_optional_path(
+    raw: str | None,
+    *,
+    mode: Literal["read", "write"],
+    purpose: str,
+) -> str | None:
+    """Validate optional path args; treat None/'' as None and guard any other string (including whitespace)."""
+    if raw is None or raw == "":
+        return None
+    path_guard.guard_path(raw, mode=mode, purpose=purpose, allow_missing=True)
+    return raw
+
+
+def _guard_raw_bridge_action(action: str, params: dict[str, Any] | None) -> None:
+    """Guard filesystem paths supplied to raw/batch bridge commands such as `mixer.loadEffect`."""
+    if not isinstance(action, str) or action.strip().casefold() != "mixer.loadeffect":
+        return
+    if not isinstance(params, dict) or "preset" not in params or params["preset"] is None:
+        return
+    preset = params["preset"]
+    if not isinstance(preset, str):
+        return
+    if "\x00" in preset or any(ord(ch) < 0x20 for ch in preset):
+        raise ValueError("mixer.loadEffect preset must not contain control characters")
+    if not preset.strip():
+        raise ValueError("mixer.loadEffect preset must not be empty")
+    if ".." in re.split(r"[/\\]", preset):
+        raise ValueError("mixer.loadEffect preset must not contain '..' traversal")
+    if preset.startswith(("\\\\", "//")):
+        raise ValueError("mixer.loadEffect preset must not use UNC or device prefixes")
+    is_drive_abs = bool(_WIN_DRIVE_ABS_RE.match(preset))
+    is_root_abs = preset.startswith(("/", "\\"))
+    is_tilde = preset.startswith("~")
+    if is_drive_abs:
+        if ":" in preset[2:]:
+            raise ValueError("mixer.loadEffect preset contains an invalid ':' character")
+        if sys.platform != "win32":
+            raise ValueError("mixer.loadEffect preset must not use drive prefixes on this platform")
+        path_guard.guard_path(preset, mode="read", purpose="mixer effect preset", allow_missing=True)
+        return
+    if ":" in preset:
+        raise ValueError("mixer.loadEffect preset must not contain ':'")
+    if is_root_abs or is_tilde:
+        path_guard.guard_path(preset, mode="read", purpose="mixer effect preset", allow_missing=True)
+
 
 def register(
     tools: ToolRegistrar,
@@ -470,6 +520,7 @@ def register(
         Side effects, validation, and undoability depend on the target action; unknown actions
         or offline bridge state raise a tool error.
         """
+        _guard_raw_bridge_action(action, params)
         return get_client().call(action, **(params or {}))
 
     @tools.write("Run Bridge Actions in Order", destructive=True)
@@ -495,6 +546,7 @@ def register(
             action, params = item.get("action"), item.get("params", {})
             if not isinstance(action, str) or not action or not isinstance(params, dict):
                 raise ValueError("Each item requires an action name and an optional params object")
+            _guard_raw_bridge_action(action, params)
             batch.append((action, params))
         return {"results": get_client().call_batch(batch)}
 
@@ -766,6 +818,7 @@ def register(
         `takes` the variation takes (with Keep/Discard via `fl_take_keep`/`fl_take_discard`)
         and `jobs` the newest background jobs (cancel via `fl_job_cancel`).
         """
+        project_path = _guard_optional_path(project_path, mode="read", purpose="project")
         from .. import project_memory
         from .project import get_tx_manager
 
@@ -995,6 +1048,7 @@ def register(
         Returns the kept `take`, `discarded` ids and the refreshed `takes` for the Session
         Console. Raises a tool error for an unknown or already discarded take.
         """
+        flp_path = _guard_optional_path(flp_path, mode="write", purpose="project memory")
         from .. import variations
 
         bridge = _live_bridge()

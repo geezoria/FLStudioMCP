@@ -169,9 +169,16 @@ def open_piano_roll(channel: int | None = None, pattern: int | None = None) -> d
                 "reason": f"Could not select the requested piano roll ({e})."}
 
 
-def stage_and_run(actions: list[dict], wait_sec: float = 3.0,
-                  channel: int | None = None, pattern: int | None = None, *,
-                  require_target: bool = False) -> dict:
+def stage_and_run(
+    actions: list[dict],
+    wait_sec: float = 3.0,
+    channel: int | None = None,
+    pattern: int | None = None,
+    *,
+    require_target: bool = False,
+    clear_on_trigger_failure: bool = False,
+    allow_hotkey_fallback: bool = True,
+) -> dict:
     """Queue one or more piano-roll actions, run the pyscript, wait for state.
 
     Explicit channel or pattern selection must succeed before queueing.
@@ -179,6 +186,10 @@ def stage_and_run(actions: list[dict], wait_sec: float = 3.0,
 
     When the server triggered the script but no state came back, the queue is
     emptied, so the edits can't run later by surprise (on the next script run).
+    With `clear_on_trigger_failure=True`, the queue is also cleared whenever
+    triggering fails or raises so diagnostic probes never wedge subsequent
+    controller calls. With `allow_hotkey_fallback=False`, menu trigger failures
+    do not fall back to Ctrl+Alt+Y / Cmd+Opt+Y.
     """
     if not is_installed():
         return {
@@ -192,10 +203,27 @@ def stage_and_run(actions: list[dict], wait_sec: float = 3.0,
 
     request_path = _path("REQUEST_FILE")
     with _queue_lock(request_path, wait_sec + 15):
-        return _stage_locked(actions, wait_sec, channel, pattern, request_path)
+        return _stage_locked(
+            actions,
+            wait_sec,
+            channel,
+            pattern,
+            request_path,
+            clear_on_trigger_failure=clear_on_trigger_failure,
+            allow_hotkey_fallback=allow_hotkey_fallback,
+        )
 
 
-def _stage_locked(actions, wait_sec, channel, pattern, request_path):
+def _stage_locked(
+    actions,
+    wait_sec,
+    channel,
+    pattern,
+    request_path,
+    *,
+    clear_on_trigger_failure: bool = False,
+    allow_hotkey_fallback: bool = True,
+):
     from . import fl_windows
     from .keystroke import send_hotkey_windows
 
@@ -213,15 +241,38 @@ def _stage_locked(actions, wait_sec, channel, pattern, request_path):
     clear_state()
     _write_json(request_path, {"request_id": request_id, "actions": actions})
 
-    run = fl_windows.run_piano_roll_script(SCRIPT_NAME, _path("PR_DIR"))
-    if run["ok"]:
-        trigger = run.get("trigger", "tools_menu")
-    elif not run.get("ambiguous") and send_hotkey_windows():
-        trigger = "hotkey"
-    else:
-        trigger = None
-    state = wait_for_state(wait_sec, expected_request_id=request_id) if trigger else None
-    if trigger and state is None:
+    try:
+        if allow_hotkey_fallback:
+            run = fl_windows.run_piano_roll_script(SCRIPT_NAME, _path("PR_DIR"))
+        else:
+            try:
+                run = fl_windows.run_piano_roll_script(
+                    SCRIPT_NAME,
+                    _path("PR_DIR"),
+                    allow_hotkey_fallback=False,
+                )
+            except TypeError:
+                run = fl_windows.run_piano_roll_script(SCRIPT_NAME, _path("PR_DIR"))
+
+        if run["ok"]:
+            cand_trigger = run.get("trigger", "tools_menu")
+            if not allow_hotkey_fallback and cand_trigger == "hotkey":
+                trigger = None
+            else:
+                trigger = cand_trigger
+        elif allow_hotkey_fallback and not run.get("ambiguous") and send_hotkey_windows():
+            trigger = "hotkey"
+        else:
+            trigger = None
+        state = wait_for_state(wait_sec, expected_request_id=request_id) if trigger else None
+    except Exception:
+        if clear_on_trigger_failure:
+            _write_json(request_path, [])
+        raise
+
+    if (trigger and state is None) or (
+        clear_on_trigger_failure and (trigger is None or state is None or state.get("errors"))
+    ):
         _write_json(request_path, [])
 
     result = {
@@ -236,11 +287,17 @@ def _stage_locked(actions, wait_sec, channel, pattern, request_path):
     if state and state.get("errors"):
         result["error"] = state["errors"][0]["error"]
     if trigger is None:
-        result["note"] = (
-            f"Could not run {SCRIPT_NAME} ({run['reason']}). Keep the original Piano Roll open and "
-            f"run Tools > Scripts > {SCRIPT_NAME}, or press Ctrl+Alt+Y (Cmd+Opt+Y) "
-            "if it was the last script run. The edits are queued until then."
-        )
+        reason = run.get("reason") or "hotkey fallback disabled"
+        if clear_on_trigger_failure:
+            result["note"] = (
+                f"Could not run {SCRIPT_NAME} ({reason}). The request queue was cleared."
+            )
+        else:
+            result["note"] = (
+                f"Could not run {SCRIPT_NAME} ({reason}). Keep the original Piano Roll open and "
+                f"run Tools > Scripts > {SCRIPT_NAME}, or press Ctrl+Alt+Y (Cmd+Opt+Y) "
+                "if it was the last script run. The edits are queued until then."
+            )
     elif state is None:
         result["note"] = (
             f"No state received from {SCRIPT_NAME} within {wait_sec:g} s. The queue was emptied. "

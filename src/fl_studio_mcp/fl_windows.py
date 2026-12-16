@@ -13,6 +13,7 @@ Everything here is best effort and returns empty results on unsupported platform
 from __future__ import annotations
 
 import logging
+import math
 import os
 import subprocess
 import sys
@@ -60,6 +61,15 @@ _DISALLOWED_PROMPT_CHILD_CLASSES = frozenset({
     "tcombobox",
     "trichedit",
     "tquickedit",
+})
+_NON_RECORD_PROMPT_TITLES = frozenset({
+    "confirm",
+    "warning",
+    "error",
+    "fl studio",
+    "save",
+    "open",
+    "information",
 })
 WM_LBUTTONDOWN = 0x0201
 WM_LBUTTONUP = 0x0202
@@ -351,23 +361,50 @@ def _click(user32, hwnd: int) -> None:
     user32.PostMessageW(hwnd, WM_LBUTTONUP, 0, lparam)
 
 
-def _record_prompt_fallback_buttons(user32, hwnd: int) -> list[tuple[int, int]] | None:
+def _record_prompt_fallback_buttons(
+    user32,
+    hwnd: int,
+    title: str = "",
+) -> list[tuple[int, int]] | None:
     """Structural check for a localized FL Recording prompt on Windows.
 
-    Requires exactly `len(RECORD_PROMPT_CHOICES)` child `BUTTON_CLASS` controls
-    stacked vertically (strictly increasing top coordinates) and zero
-    file-dialog, list, or edit child controls.
+    Rejects known non-Recording dialog titles, requires zero file-dialog/list/edit
+    child controls, and requires exactly `len(RECORD_PROMPT_CHOICES)` visible,
+    untitled (`title == ""`) child `BUTTON_CLASS` controls stacked in a single
+    non-overlapping vertical column (`rect_i.bottom <= rect_{i+1}.top` with
+    consistent `left` and `width`).
     """
+    if title.strip().casefold() in _NON_RECORD_PROMPT_TITLES:
+        return None
     children = _windows(user32, hwnd)
     if any(cls.casefold() in _DISALLOWED_PROMPT_CHILD_CLASSES for _, cls, _, _ in children):
         return None
-    button_hwnds = [child for child, cls, _, _ in children if cls == BUTTON_CLASS]
-    if len(button_hwnds) != len(RECORD_PROMPT_CHOICES):
+    visible_buttons = [
+        (child, btn_title)
+        for child, cls, btn_title, _ in children
+        if cls == BUTTON_CLASS and user32.IsWindowVisible(child)
+    ]
+    if len(visible_buttons) != len(RECORD_PROMPT_CHOICES):
         return None
-    buttons = sorted((_top(user32, child), child) for child in button_hwnds)
-    if not all(buttons[i][0] < buttons[i + 1][0] for i in range(len(buttons) - 1)):
+    if any(btn_title != "" for _, btn_title in visible_buttons):
         return None
-    return buttons
+    rects: list[tuple[int, int, int, int, int]] = []
+    for child, _ in visible_buttons:
+        bounds = _rect(user32, child)
+        if bounds is None:
+            return None
+        left, top, right, bottom = bounds
+        if right <= left or bottom <= top:
+            return None
+        rects.append((top, left, right, bottom, child))
+    rects.sort(key=lambda item: item[0])
+    if not all(rects[i][3] <= rects[i + 1][0] for i in range(len(rects) - 1)):
+        return None
+    lefts = [r[1] for r in rects]
+    widths = [r[2] - r[1] for r in rects]
+    if max(lefts) - min(lefts) > 16 or max(widths) - min(widths) > 24:
+        return None
+    return [(top, child) for top, _left, _right, _bottom, child in rects]
 
 
 def answer_record_prompt(choice: int = NOTES_AND_AUTOMATION, wait: float = 1.0) -> str | None:
@@ -407,7 +444,7 @@ def answer_record_prompt(choice: int = NOTES_AND_AUTOMATION, wait: float = 1.0) 
             # Localized UI fallback: only when no dialog matched the English title.
             fallback_matches: list[tuple[int, str, list[tuple[int, int]]]] = []
             for hwnd, title in dialogs:
-                buttons = _record_prompt_fallback_buttons(user32, hwnd)
+                buttons = _record_prompt_fallback_buttons(user32, hwnd, title=title)
                 if buttons is not None:
                     fallback_matches.append((hwnd, title, buttons))
             if len(fallback_matches) == 1:
@@ -532,46 +569,75 @@ def _process_dir(pid: int):
         kernel32.CloseHandle(handle)
 
 
-def _rect(user32, hwnd: int) -> tuple[int, int, int, int]:
+def _rect(user32, hwnd: int) -> tuple[int, int, int, int] | None:
     import ctypes
     from ctypes import wintypes
 
     rect = wintypes.RECT()
-    user32.GetWindowRect(hwnd, ctypes.byref(rect))
+    if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+        return None
     return rect.left, rect.top, rect.right, rect.bottom
 
 
 def scaled_tools_icon_point(
     caption_width: int,
     caption_height: int,
-    dpi: int | None = None,
+    dpi: int | float | None = None,
 ) -> tuple[int, int]:
     """Return DPI- and scaling-aware `(x, y)` click coordinates for the Piano Roll Tools wrench.
 
     Scales `TOOLS_ICON` from `caption_height / CAPTION_HEIGHT` when `caption_height > 0`,
-    falling back to `dpi / 96.0` when `caption_height <= 0` (or `1.0` when DPI is unavailable),
-    and clamps coordinates cleanly inside `(1..caption_width-1, 1..caption_height-1)`.
+    falling back to `dpi / 96.0` when `caption_height <= 0` (or `1.0` when DPI is unavailable,
+    non-positive, or non-finite), and clamps coordinates cleanly inside
+    `(1..caption_width-1, 1..caption_height-1)`.
     """
-    if caption_height > 0:
-        scale = caption_height / CAPTION_HEIGHT
-    elif dpi is not None and not isinstance(dpi, bool) and dpi > 0:
-        scale = dpi / 96.0
+    w = (
+        int(caption_width)
+        if not isinstance(caption_width, bool)
+        and isinstance(caption_width, (int, float))
+        and math.isfinite(caption_width)
+        else 0
+    )
+    h = (
+        int(caption_height)
+        if not isinstance(caption_height, bool)
+        and isinstance(caption_height, (int, float))
+        and math.isfinite(caption_height)
+        else 0
+    )
+
+    valid_dpi: float | None = None
+    if (
+        dpi is not None
+        and not isinstance(dpi, bool)
+        and isinstance(dpi, (int, float))
+        and math.isfinite(dpi)
+        and dpi > 0
+    ):
+        valid_dpi = float(dpi)
+
+    if h > 0:
+        scale = h / CAPTION_HEIGHT
+    elif valid_dpi is not None:
+        scale = valid_dpi / 96.0
     else:
         scale = 1.0
+
+    scale = max(0.25, min(16.0, scale))
 
     x = round(TOOLS_ICON[0] * scale)
     y = round(TOOLS_ICON[1] * scale)
 
-    if caption_width >= 2:
-        x = max(1, min(caption_width - 1, x))
-    elif caption_width == 1:
+    if w >= 2:
+        x = max(1, min(w - 1, x))
+    elif w == 1:
         x = 0
     else:
         x = max(1, x)
 
-    if caption_height >= 2:
-        y = max(1, min(caption_height - 1, y))
-    elif caption_height == 1:
+    if h >= 2:
+        y = max(1, min(h - 1, y))
+    elif h == 1:
         y = 0
     else:
         y = max(1, y)
@@ -593,9 +659,34 @@ def _window_dpi(user32, hwnd: int) -> int | None:
 
 def _tools_icon_coords(user32, caption_hwnd: int) -> tuple[int, int]:
     """Compute scaled Tools-icon coordinates for a Piano Roll caption HWND."""
-    left, top, right, bottom = _rect(user32, caption_hwnd)
+    bounds = _rect(user32, caption_hwnd)
     dpi = _window_dpi(user32, caption_hwnd)
+    if bounds is None:
+        return scaled_tools_icon_point(0, 0, dpi=dpi)
+    left, top, right, bottom = bounds
     return scaled_tools_icon_point(right - left, bottom - top, dpi=dpi)
+
+
+def _find_piano_roll_caption(user32, form: int) -> tuple[int, tuple[int, int, int, int]] | None:
+    """Return `(caption_hwnd, (left, top, right, bottom))` for the topmost visible positive-sized caption."""
+    candidates: list[tuple[int, int, tuple[int, int, int, int]]] = []
+    for hwnd, cls, _, _ in _windows(user32, form):
+        if cls != CAPTION_CLASS or int(user32.GetParent(hwnd) or 0) != int(form):
+            continue
+        if not user32.IsWindowVisible(hwnd):
+            continue
+        bounds = _rect(user32, hwnd)
+        if bounds is None:
+            continue
+        left, top, right, bottom = bounds
+        if right <= left or bottom <= top:
+            continue
+        candidates.append((top, hwnd, bounds))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0])
+    _, caption_hwnd, caption_bounds = candidates[0]
+    return caption_hwnd, caption_bounds
 
 
 def _post_keys(user32, hwnd: int, keys) -> None:
@@ -618,14 +709,19 @@ def _find_piano_roll(user32, mains) -> int | None:
     return None
 
 
-def _mac_piano_roll_script(script_name: str = "ComposeWithLLM", *, timeout: float = 8.0) -> dict:
+def _mac_piano_roll_script(
+    script_name: str = "ComposeWithLLM",
+    *,
+    timeout: float = 8.0,
+    allow_hotkey_fallback: bool = True,
+) -> dict:
     """Trigger a Piano Roll script on macOS.
 
     When Accessibility (AX) permission is granted, first attempts a bounded,
     batch-filtered named menu lookup (Tools -> Scripts -> ``<script_stem>``)
     through System Events. Falls back to ``Cmd+Opt+Y`` (repeat last script)
     within the time/node budget when FL's AX hierarchy does not expose the named
-    menu item.
+    menu item (unless ``allow_hotkey_fallback=False``).
     """
     raw_clean = str(script_name or "ComposeWithLLM").replace("\x00", "").strip()
     if raw_clean.casefold().endswith(".pyscript"):
@@ -637,6 +733,12 @@ def _mac_piano_roll_script(script_name: str = "ComposeWithLLM", *, timeout: floa
     ax_budget_sec = max(1, int(eff_timeout) - 1)
     ax_trusted = macos_accessibility_trusted()
     manual_hint = f"Open FL Studio's Piano Roll and run Tools > Scripts > {clean_stem}."
+    fallback_block = (
+        '        tell fl to keystroke "y" using {command down, option down}\n'
+        '        return "hotkey"'
+        if allow_hotkey_fallback
+        else '        return "menu_not_found"'
+    )
     script = f"""
 global axStart, axVisited, axBudgetSec, axMaxNodes
 
@@ -734,8 +836,7 @@ on run argv
                 end if
             end try
         end if
-        tell fl to keystroke "y" using {{command down, option down}}
-        return "hotkey"
+{fallback_block}
     end tell
 end run
 """
@@ -803,6 +904,19 @@ end run
             "ax_checked": True,
             "manual_hint": manual_hint,
         }
+    if not allow_hotkey_fallback or stdout == "menu_not_found":
+        return {
+            "ok": False,
+            "reason": (
+                f"Named Piano Roll menu item {clean_stem!r} was not exposed by macOS Accessibility "
+                "(Cmd+Opt+Y fallback disabled)."
+            ),
+            "method": "manual_required",
+            "deterministic": False,
+            "script_name": clean_stem,
+            "ax_checked": ax_trusted,
+            "manual_hint": manual_hint,
+        }
     return {
         "ok": True,
         "trigger": "hotkey",
@@ -817,14 +931,24 @@ end run
     }
 
 
-def run_piano_roll_script(script: str, user_folder, wait: float = 1.5) -> dict:
+def run_piano_roll_script(
+    script: str,
+    user_folder,
+    wait: float = 1.5,
+    *,
+    allow_hotkey_fallback: bool = True,
+) -> dict:
     """Run a piano-roll script from the open piano roll's Tools menu.
 
     Returns {"ok": True, "steps": n} once Enter was posted on the script's menu
     item, or {"ok": False, "reason": ...}. It doesn't wait for the script to run.
     """
     if sys.platform == "darwin":
-        return _mac_piano_roll_script(script, timeout=max(2.0, float(wait)))
+        return _mac_piano_roll_script(
+            script,
+            timeout=max(2.0, float(wait)),
+            allow_hotkey_fallback=allow_hotkey_fallback,
+        )
     user32 = _user32()
     if user32 is None:
         return {"ok": False, "reason": "automatic triggering unavailable on this platform"}
@@ -855,13 +979,10 @@ def run_piano_roll_script(script: str, user_folder, wait: float = 1.5) -> dict:
         if steps is None:
             return {"ok": False, "reason": f"{script}.pyscript is not in {folders}"}
 
-        captions = sorted(
-            (_rect(user32, hwnd)[1], hwnd) for hwnd, cls, _, _ in _windows(user32, form)
-            if cls == CAPTION_CLASS and int(user32.GetParent(hwnd) or 0) == int(form)
-        )
-        if not captions:
+        caption_info = _find_piano_roll_caption(user32, form)
+        if caption_info is None:
             return {"ok": False, "reason": "the piano roll's caption bar was not found"}
-        caption = captions[0][1]
+        caption, _caption_bounds = caption_info
         x, y = _tools_icon_coords(user32, caption)
         lparam = ((y & 0xFFFF) << 16) | (x & 0xFFFF)
 
@@ -1016,14 +1137,10 @@ def piano_roll_trigger_diagnostics() -> dict[str, Any]:
         tools_icon_point: list[int] | None = None
 
         if form is not None:
-            captions = sorted(
-                (_rect(user32, hwnd)[1], hwnd) for hwnd, cls, _, _ in _windows(user32, form)
-                if cls == CAPTION_CLASS and int(user32.GetParent(hwnd) or 0) == int(form)
-            )
-            if captions:
-                caption_hwnd = captions[0][1]
+            caption_info = _find_piano_roll_caption(user32, form)
+            if caption_info is not None:
+                caption_hwnd, (left, top, right, bottom) = caption_info
                 caption_found = True
-                left, top, right, bottom = _rect(user32, caption_hwnd)
                 caption_width = right - left
                 caption_height = bottom - top
                 dpi = _window_dpi(user32, caption_hwnd)
@@ -1044,7 +1161,16 @@ def piano_roll_trigger_diagnostics() -> dict[str, Any]:
             "dpi": dpi,
             "tools_icon_point": tools_icon_point,
             "open_dialogs": dialogs,
-            "can_trigger": bool(fl_window_found and piano_roll_visible and caption_found and not dialogs),
+            "can_trigger": bool(
+                fl_window_found
+                and piano_roll_visible
+                and caption_found
+                and caption_width is not None
+                and caption_width > 0
+                and caption_height is not None
+                and caption_height > 0
+                and not dialogs
+            ),
         }
     except Exception as exc:
         log.debug("piano_roll_trigger_diagnostics failed", exc_info=True)
@@ -1359,8 +1485,6 @@ def reopen_project_in_fl(flp_path: str | Path, *, wait_load_sec: float = 0.0,
     for an `OnProjectLoad` newer than the request: `load_confirmed` is True (loaded),
     False (FL reported a load error) or None (no confirmation in time).
     Raises ValueError when the path isn't an existing .flp file or a wait is invalid."""
-    import math
-
     p = Path(flp_path).expanduser()
     if p.suffix.lower() != ".flp":
         raise ValueError("flp_path must end with .flp")

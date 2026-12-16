@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import inspect
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from types import UnionType
 from typing import Annotated, Any, Literal, Union, get_args, get_origin, get_type_hints
@@ -42,6 +42,7 @@ class RouterDef:
     prefixes: tuple[str, ...]
     selector: Callable[[ToolSpec], bool]
     passthrough_selector: Callable[[ToolSpec], bool] | None = None
+    passthrough_router: str | None = None
 
 
 _DISCOVERY_NAMES = frozenset({
@@ -74,19 +75,15 @@ _FLP_TOOL_NAMES = frozenset({
 })
 
 
-# Safe, unambiguous canonical argument alias groups: (allowed_target_keys, accepted_alias_keys).
+# Scoped, unambiguous canonical argument aliasing.
 # An alias is rewritten ONLY when the supplied key is not itself a valid parameter of the target
-# tool, the group maps unambiguously to a single valid target parameter, and that canonical
-# parameter was not already supplied.
+# tool, the alias is semantically valid for the target tool, it maps unambiguously to a single
+# valid target parameter, and that canonical parameter was not already supplied.
+_PATH_ALIAS_TARGETS = frozenset({"flp_path", "project_path", "source_path", "path"})
+_DESTINATION_ONLY_PATH_TOOLS = frozenset({"project_save_as"})
+_TRACK_ALIAS_TARGETS = frozenset({"mixer_track", "track"})
+
 _DIRECT_ALIAS_GROUPS: tuple[tuple[frozenset[str], frozenset[str]], ...] = (
-    (
-        frozenset({"flp_path", "project_path", "source_path", "path"}),
-        frozenset({"flp_path", "project_path", "source_path", "path"}),
-    ),
-    (
-        frozenset({"mixer_track", "track"}),
-        frozenset({"mixer_track", "track", "track_index"}),
-    ),
     (
         frozenset({"channel"}),
         frozenset({"channel", "channel_index"}),
@@ -100,9 +97,37 @@ _DIRECT_ALIAS_GROUPS: tuple[tuple[frozenset[str], frozenset[str]], ...] = (
 _BOOL_CONTROL_PARAMS = frozenset({"apply", "dry_run", "commit"})
 _INVERTED_BOOL_ALIASES: tuple[tuple[str, str], ...] = (
     ("apply", "dry_run"),
+    ("execute", "dry_run"),
     ("dry_run", "apply"),
-    ("dry_run", "commit"),
 )
+
+
+def _is_mixer_track_tool(tool_name: str | None) -> bool:
+    """True when a tool's `track` parameter refers to a Mixer track (never Playlist or MIDI track)."""
+    if not tool_name:
+        return False
+    name = tool_name.casefold()
+    return (
+        name.startswith(("mixer_", "mix_"))
+        or (name.startswith(("auto_", "automation_")) and "mixer" in name)
+        or name == "plugin_list_mixer_track"
+    )
+
+
+def _is_flp_project_tool(tool_name: str | None) -> bool:
+    """True when a tool's `path` parameter refers to an `.flp` / FL Studio project path."""
+    if not tool_name:
+        return False
+    name = tool_name.casefold()
+    return name.startswith("project_") or "flp" in name
+
+
+def _is_destination_only_path_tool(tool_name: str | None) -> bool:
+    """True when a tool's `path` parameter is a write destination, never a source input."""
+    if not tool_name:
+        return False
+    name = tool_name.casefold()
+    return name in _DESTINATION_ONLY_PATH_TOOLS or name.endswith("_save_as")
 
 
 ROUTER_DEFS: tuple[RouterDef, ...] = (
@@ -346,6 +371,7 @@ ROUTER_DEFS: tuple[RouterDef, ...] = (
             and s.name not in _FLP_TOOL_NAMES
         ),
         passthrough_selector=lambda s: s.name in _FLP_TOOL_NAMES,
+        passthrough_router="fl_flp",
     ),
 )
 
@@ -477,20 +503,73 @@ def format_expected_args(
     )
 
 
-def apply_canonical_aliases(call_args: dict[str, Any], valid_params: set[str]) -> dict[str, Any]:
-    """Rewrite safe, unambiguous alias parameter names into the target tool's canonical names.
+def apply_canonical_aliases(
+    call_args: dict[str, Any],
+    valid_params: set[str],
+    *,
+    tool_name: str | None = None,
+) -> dict[str, Any]:
+    """Rewrite safe, semantically-scoped alias parameter names into the target tool's canonical names.
 
     Guards:
     - Never touches a key that is already a valid parameter of the target tool.
     - Never overwrites an explicitly provided canonical target key.
     - Never aliases ambiguously when the target tool accepts multiple parameters in the same
       alias group, or when the caller supplied multiple conflicting alias keys for one target.
-    - Boolean-inverted aliases (`apply` <-> `dry_run`, `dry_run` -> `commit`) fire only for
-      real `bool` values and only when the target tool has a single bool-control parameter.
+    - Scopes `mixer_track` -> `track` strictly to mixer / mixer-automation tools (never
+      Playlist lanes, FLP automation lanes, or MIDI file tracks).
+    - Scopes `flp_path`/`project_path` -> `path` strictly to FLP/project tools, blocks
+      `path` -> `source_path` whenever `output_path` or `midi_path` is also valid, and
+      blocks `source_path` -> `path` on destination-only write tools such as `project_save_as`.
+    - Boolean-inverted aliases (`apply`/`execute` -> `dry_run`, `dry_run` -> `apply`) fire
+      only for real `bool` values and only when the target tool has a single bool-control
+      parameter; `dry_run` is never silently mapped to `commit`.
     """
     if not call_args:
         return {}
     out = dict(call_args)
+
+    # Scoped path aliases
+    path_targets = [k for k in _PATH_ALIAS_TARGETS if k in valid_params]
+    if len(path_targets) == 1:
+        target = path_targets[0]
+        if target not in out:
+            if target == "path":
+                allowed_path_aliases: set[str] = set()
+                if _is_flp_project_tool(tool_name):
+                    allowed_path_aliases.update({"flp_path", "project_path"})
+                if not _is_destination_only_path_tool(tool_name):
+                    allowed_path_aliases.add("source_path")
+            elif target == "source_path":
+                allowed_path_aliases = {"flp_path", "project_path"}
+                if "output_path" not in valid_params and "midi_path" not in valid_params:
+                    allowed_path_aliases.add("path")
+            elif target == "flp_path":
+                allowed_path_aliases = {"project_path", "path"}
+            else:  # target == "project_path"
+                allowed_path_aliases = {"flp_path", "path"}
+            supplied_paths = [k for k in _PATH_ALIAS_TARGETS if k in out and k not in valid_params]
+            if len(supplied_paths) == 1 and supplied_paths[0] in allowed_path_aliases:
+                out[target] = out.pop(supplied_paths[0])
+
+    # Scoped track aliases
+    track_targets = [k for k in _TRACK_ALIAS_TARGETS if k in valid_params]
+    if len(track_targets) == 1:
+        target = track_targets[0]
+        if target not in out:
+            if target == "mixer_track":
+                allowed_track_aliases = {"track", "track_index"}
+            elif _is_mixer_track_tool(tool_name):
+                allowed_track_aliases = {"mixer_track", "track_index"}
+            else:
+                allowed_track_aliases = set()
+            if allowed_track_aliases:
+                supplied_tracks = [
+                    k for k in ("mixer_track", "track", "track_index")
+                    if k in out and k not in valid_params
+                ]
+                if len(supplied_tracks) == 1 and supplied_tracks[0] in allowed_track_aliases:
+                    out[target] = out.pop(supplied_tracks[0])
 
     for target_candidates, group_keys in _DIRECT_ALIAS_GROUPS:
         matching_targets = [k for k in target_candidates if k in valid_params]
@@ -544,15 +623,17 @@ def build_router_lookup(
     disabled: set[str],
     unsupported: set[str],
     include_unsupported: bool,
+    active_routers: Collection[str] | None = None,
 ) -> dict[str, tuple[str, str]]:
     """Map each compact-routable tool name to `(router_name, short_action)`."""
     available = [
         spec for spec in catalog.values()
         if spec.name not in disabled and (include_unsupported or spec.name not in unsupported)
     ]
+    active_set = set(active_routers) if active_routers is not None else None
     lookup: dict[str, tuple[str, str]] = {}
     for rdef in ROUTER_DEFS:
-        if rdef.name in disabled:
+        if rdef.name in disabled or (active_set is not None and rdef.name not in active_set):
             continue
         members = [s for s in available if rdef.selector(s)]
         if not members:
@@ -569,6 +650,8 @@ def _make_router(
     journal: ActionJournal | None,
     owners: dict[str, list[tuple[str, str]]] | None = None,
     passthrough_specs: list[ToolSpec] | None = None,
+    passthrough_enabled: Callable[[], bool] | None = None,
+    active_routers: Callable[[], Collection[str]] | None = None,
 ) -> tuple[Callable[..., Any], str, ToolAnnotations]:
     alias_map, display_alias = _build_alias_map(specs, rdef.prefixes)
     passthrough_map, passthrough_display = (
@@ -606,13 +689,16 @@ def _make_router(
                 ],
             }
         spec = alias_map.get(key) or alias_map.get(key.lower())
-        if spec is None and passthrough_map:
+        if spec is None and passthrough_map and (passthrough_enabled is None or passthrough_enabled()):
             spec = passthrough_map.get(key) or passthrough_map.get(key.lower())
         if spec is None:
             hint = ""
             known = owners or {}
+            live_routers = set(active_routers()) if callable(active_routers) else None
             elsewhere = [
-                (r, a) for r, a in known.get(key) or known.get(key.lower()) or [] if r != rdef.name
+                (r, a)
+                for r, a in known.get(key) or known.get(key.lower()) or []
+                if r != rdef.name and (live_routers is None or r in live_routers)
             ]
             if elsewhere:
                 calls = " or ".join(f"{r}(action={a!r})" for r, a in elsewhere)
@@ -631,7 +717,11 @@ def _make_router(
             )
         tool_obj = tool_cache[spec.name]
         valid_params = set(tool_obj.fn_metadata.arg_model.model_fields)
-        call_args = apply_canonical_aliases(dict(args) if args is not None else {}, valid_params)
+        call_args = apply_canonical_aliases(
+            dict(args) if args is not None else {},
+            valid_params,
+            tool_name=spec.name,
+        )
         unknown = sorted(set(call_args) - valid_params)
         if unknown:
             valid_list = ", ".join(sorted(valid_params)) or "(none)"
@@ -674,12 +764,16 @@ def _make_router(
         except ToolError as exc:
             if isinstance(exc.__cause__, ValidationError):
                 expected_line = format_expected_args(rdef.name, resolved_action, spec)
-                err_msg = f"{exc}\n{expected_line}"
+                err_msg = f"ValidationError: {exc.__cause__}\n{expected_line}"
                 if journal is not None:
                     journal.record(spec.name, call_args, ok=False, error=err_msg)
                 raise ToolError(err_msg) from exc.__cause__
+            inner_prefix = f"Error executing tool {spec.name}: "
+            clean_msg = str(exc).removeprefix(inner_prefix)
             if journal is not None:
-                journal.record(spec.name, call_args, ok=False, error=str(exc))
+                journal.record(spec.name, call_args, ok=False, error=clean_msg)
+            if clean_msg != str(exc):
+                raise ToolError(clean_msg) from (exc.__cause__ or exc)
             raise
         except Exception as exc:
             if journal is not None:
@@ -729,11 +823,12 @@ def _make_router(
         "ctx": Context,
         "return": dict[str, Any],
     }
+    effective_specs = [*specs, *(passthrough_specs or ())]
     annotations = ToolAnnotations(
-        read_only_hint=all(bool(s.annotations.read_only_hint) for s in specs),
-        destructive_hint=any(bool(s.annotations.destructive_hint) for s in specs),
-        idempotent_hint=all(bool(s.annotations.idempotent_hint) for s in specs),
-        open_world_hint=any(bool(s.annotations.open_world_hint) for s in specs),
+        read_only_hint=all(bool(s.annotations.read_only_hint) for s in effective_specs),
+        destructive_hint=any(bool(s.annotations.destructive_hint) for s in effective_specs),
+        idempotent_hint=all(bool(s.annotations.idempotent_hint) for s in effective_specs),
+        open_world_hint=any(bool(s.annotations.open_world_hint) for s in effective_specs),
     )
     return router, description, annotations
 
@@ -763,23 +858,31 @@ def _accepts_ctx_kwarg(fn: Callable[..., Any]) -> bool:
 
 
 async def _run_async_tool_with_ctx(tool_obj: Tool, call_args: dict[str, Any], ctx: Context) -> Any:
-    """Validate arguments and await an async tool whose `ctx` param wasn't annotated as `Context`."""
-    parsed = tool_obj.fn_metadata.arg_model.model_validate(call_args)
-    kwargs = parsed.model_dump_one_level()
+    """Validate arguments (with MCP JSON pre-parsing) and await an async tool with untyped `ctx`."""
+    kwargs = tool_obj.fn_metadata.validate_arguments(call_args)
     kwargs["ctx"] = ctx
     return await tool_obj.fn(**kwargs)
 
 
 def _run_sync_tool(tool_obj: Tool, call_args: dict[str, Any], ctx: Context | None) -> Any:
-    """Validate arguments via the Tool's Pydantic metadata and call the underlying sync function."""
-    parsed = tool_obj.fn_metadata.arg_model.model_validate(call_args)
-    kwargs = parsed.model_dump_one_level()
+    """Validate arguments via the Tool's MCP metadata (including JSON pre-parsing) and call sync fn."""
+    kwargs = tool_obj.fn_metadata.validate_arguments(call_args)
     if ctx is not None:
         if tool_obj.context_kwarg:
             kwargs[tool_obj.context_kwarg] = ctx
         elif _accepts_ctx_kwarg(tool_obj.fn) and "ctx" not in kwargs:
             kwargs["ctx"] = ctx
     return tool_obj.fn(**kwargs)
+
+
+def _make_passthrough_predicate(
+    target_router: str,
+    active_routers: Callable[[], Collection[str]],
+) -> Callable[[], bool]:
+    def _is_enabled() -> bool:
+        return target_router in active_routers()
+
+    return _is_enabled
 
 
 def register_compact_routers(
@@ -791,10 +894,14 @@ def register_compact_routers(
     include_unsupported: bool,
     journal: ActionJournal | None,
     only: set[str] | None = None,
+    active_routers: Callable[[], Collection[str]] | Collection[str] | None = None,
 ) -> list[str]:
     """Register compact domain router tools on `mcp` and return their names.
 
     `only` limits registration to those router names (used to re-enable single routers).
+    `active_routers` supplies the live set (or callable returning it) of enabled compact
+    routers so passthrough actions (e.g. `fl_project` -> `fl_flp`) stay disabled whenever
+    their owning router is excluded or dynamically disabled.
     """
     available = [
         spec for spec in catalog.values()
@@ -808,16 +915,31 @@ def register_compact_routers(
         members = [s for s in available if rdef.selector(s)]
         if members:
             routed.append((rdef, members))
+    live_active_fn = active_routers if callable(active_routers) else None
+    current_active = (
+        set(live_active_fn()) if live_active_fn is not None
+        else (set(active_routers) if active_routers is not None else set())
+    )
+    effective_active = current_active | {rdef.name for rdef, _ in routed}
     owners = _router_owners(catalog, disabled=disabled, unsupported=unsupported,
                             include_unsupported=include_unsupported)
     for rdef, members in routed:
-        passthrough = (
-            [s for s in available if rdef.passthrough_selector(s)]
-            if rdef.passthrough_selector is not None
-            else None
-        )
+        passthrough: list[ToolSpec] | None = None
+        passthrough_gate: Callable[[], bool] | None = None
+        if rdef.passthrough_selector is not None:
+            target_router = rdef.passthrough_router
+            if target_router is None or (target_router not in disabled and target_router in effective_active):
+                passthrough = [s for s in available if rdef.passthrough_selector(s)]
+                if target_router is not None and live_active_fn is not None:
+                    passthrough_gate = _make_passthrough_predicate(target_router, live_active_fn)
         fn, description, annotations = _make_router(
-            rdef, members, journal, owners, passthrough_specs=passthrough,
+            rdef,
+            members,
+            journal,
+            owners,
+            passthrough_specs=passthrough,
+            passthrough_enabled=passthrough_gate,
+            active_routers=live_active_fn,
         )
         # A router never inherits a member's `_meta`: `fl_session_console`'s UI resource on
         # the whole `fl_project` router would open the console on every save or undo.

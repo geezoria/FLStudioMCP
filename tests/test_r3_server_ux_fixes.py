@@ -907,3 +907,160 @@ def test_job_list_active_count_ignores_limit(isolated_meta):
         anyio.run(exercise)
     finally:
         gate.set()
+
+
+# --------------------------------------------------------------------------- #
+# [R1-C1 / R2-C2a] path_guard enforcement in tools/meta.py
+# --------------------------------------------------------------------------- #
+
+def test_meta_session_console_and_take_keep_enforce_path_guard(monkeypatch, tmp_path):
+    import os
+    import sys
+    from fl_studio_mcp import path_guard
+
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+    monkeypatch.delenv(path_guard.ALLOWED_DIRS_ENV, raising=False)
+
+    reg = Registrar()
+    meta_tools.register(reg, lambda: {"groups": {}})
+    console_fn = reg.tools["fl_session_console"]
+    keep_fn = reg.tools["fl_take_keep"]
+
+    class Offline:
+        def is_connected(self):
+            return False
+
+    monkeypatch.setattr(meta_tools, "get_client", lambda: Offline())
+    monkeypatch.setattr(meta_tools, "_live_bridge", lambda: None)
+
+    store = variations.TakesStore()
+    batch = store.register_batch(
+        kind="compose",
+        label="guard-test",
+        takes=[{"label": "v1", "pattern_index": 2}, {"label": "v2", "pattern_index": 3}],
+    )
+    take_id = batch["takes"][0]["take_id"]
+    monkeypatch.setattr(variations, "get_takes_store", lambda: store)
+
+    # None and "" are treated as None (allowed)
+    assert console_fn(project_path=None)["ok"] is True
+    assert console_fn(project_path="")["ok"] is True
+
+    os_sensitive = (
+        str(Path(os.environ.get("SystemRoot") or r"C:\Windows") / "System32" / "drivers" / "etc" / "hosts")
+        if sys.platform == "win32"
+        else "/etc/passwd"
+    )
+    bad_paths = ["   ", "\t", "~/.ssh/id_rsa", os_sensitive, str(tmp_path / "bad\x00.flp")]
+
+    for bad in bad_paths:
+        with pytest.raises(ValueError):
+            console_fn(project_path=bad)
+        with pytest.raises(ValueError):
+            keep_fn(take_id=take_id, flp_path=bad)
+    # Failed guarded calls must not have resolved the take
+    assert store.list_takes()[0]["status"] == "pending"
+
+    # FLMCP_ALLOWED_DIRS enforced for both read (session_console) and write (take_keep)
+    allowed = tmp_path / "allowed"
+    outside = tmp_path / "outside"
+    allowed.mkdir()
+    outside.mkdir()
+    monkeypatch.setenv(path_guard.ALLOWED_DIRS_ENV, str(allowed))
+
+    with pytest.raises(ValueError, match="outside"):
+        console_fn(project_path=str(outside / "beat.flp"))
+    with pytest.raises(ValueError, match="outside"):
+        keep_fn(take_id=take_id, flp_path=str(outside / "beat.flp"))
+
+    # Empty string on fl_take_keep is treated as None (safe unsaved-project memory)
+    monkeypatch.setenv("FLMCP_BRIDGE_DIR", str(allowed))
+    res = keep_fn(take_id=take_id, discard_others=False, flp_path="")
+    assert res["ok"] is True
+
+
+def test_meta_call_raw_and_batch_guard_mixer_load_effect_preset(monkeypatch, tmp_path):
+    import os
+    import sys
+    from fl_studio_mcp import path_guard
+
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+    monkeypatch.delenv(path_guard.ALLOWED_DIRS_ENV, raising=False)
+
+    calls: list[tuple[str, Any]] = []
+
+    class SpyClient:
+        def call(self, action, **params):
+            calls.append(("call", action, params))
+            return {"ok": True}
+
+        def call_batch(self, batch):
+            calls.append(("batch", list(batch)))
+            return [{"ok": True} for _ in batch]
+
+    monkeypatch.setattr(meta_tools, "get_client", lambda: SpyClient())
+    reg = Registrar()
+    meta_tools.register(reg, lambda: {"groups": {}})
+    raw_fn = reg.tools["fl_call_raw"]
+    batch_fn = reg.tools["fl_batch"]
+
+    # Normal relative FL database names stay allowed
+    assert raw_fn("mixer.loadEffect", {"track": 1, "preset": "Patches/Plugin database/Effects/Fruity Limiter.fst"})["ok"]
+    assert raw_fn("mixer.loadEffect", {"track": 1, "preset": r"Effects\Fruity Reeverb 2.fst"})["ok"]
+    assert len(calls) == 2
+    calls.clear()
+
+    # Valid absolute preset inside allowed dir stays allowed
+    allowed = tmp_path / "presets"
+    allowed.mkdir()
+    safe_abs = str(allowed / "Fruity Limiter.fst")
+    monkeypatch.setenv(path_guard.ALLOWED_DIRS_ENV, str(allowed))
+    assert raw_fn("mixer.loadEffect", {"track": 1, "preset": safe_abs})["ok"]
+    assert len(calls) == 1
+    calls.clear()
+
+    # Outside FLMCP_ALLOWED_DIRS blocked
+    outside_abs = str(tmp_path / "other" / "Fruity Limiter.fst")
+    with pytest.raises(ValueError, match="outside"):
+        raw_fn("mixer.loadEffect", {"track": 1, "preset": outside_abs})
+    assert calls == []
+
+    monkeypatch.delenv(path_guard.ALLOWED_DIRS_ENV, raising=False)
+    os_sensitive = (
+        str(Path(os.environ.get("SystemRoot") or r"C:\Windows") / "System32" / "evil.fst")
+        if sys.platform == "win32"
+        else "/etc/passwd"
+    )
+    bad_presets = [
+        "",
+        "   ",
+        "../../etc/passwd",
+        r"Patches\..\..\Windows\System32\evil.fst",
+        str(allowed) + "/../secret.fst",
+        r"\\evil-server\share\x.fst",
+        "//evil-server/share/x.fst",
+        r"\\.\PhysicalDrive0",
+        "C:relative.fst",
+        "Patches/Fruity Limiter.fst:stream",
+        "file:///etc/passwd",
+        "Patches/evil\x00.fst",
+        "Patches/evil\n.fst",
+        "~/.ssh/id_rsa",
+        os_sensitive,
+    ]
+    for bad in bad_presets:
+        with pytest.raises(ValueError, match="preset|sensitive|NUL|control|empty"):
+            raw_fn("mixer.loadEffect", {"track": 1, "preset": bad})
+        # fl_batch must validate all items before executing any action in the batch
+        with pytest.raises(ValueError):
+            batch_fn([
+                {"action": "transport.status", "params": {}},
+                {"action": "mixer.loadEffect", "params": {"track": 1, "preset": bad}},
+            ])
+    assert calls == []

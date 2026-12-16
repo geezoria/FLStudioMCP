@@ -489,16 +489,14 @@ def cmd_install(a: argparse.Namespace) -> int:
         from . import setup_service
 
         pm_action = setup_service._bootstrap_factory_patches()
+        raw_skipped = pm_action.get("skipped")
+        action_skipped = (isinstance(raw_skipped, str) and bool(raw_skipped.strip())) or raw_skipped is True
         if pm_action.get("done"):
-            count = next(
-                (pm_action[k] for k in ("patches", "indexed", "indexed_patches", "total_patches", "added")
-                 if isinstance(pm_action.get(k), int) and not isinstance(pm_action.get(k), bool)),
-                None,
-            )
+            count = _bootstrap_preset_count(pm_action)
             detail = f" ({count} preset(s))" if count is not None else ""
             _ok(f"indexed FL Studio factory presets into Patch Mine{detail}")
-        elif pm_action.get("skipped"):
-            reason = pm_action.get("reason") or pm_action.get("hint") or pm_action["skipped"]
+        elif action_skipped:
+            reason = pm_action.get("reason") or pm_action.get("hint") or raw_skipped
             _info(f"factory Patch Mine bootstrap skipped: {reason}")
         else:
             err = pm_action.get("error") or pm_action.get("hint") or "unknown error"
@@ -520,6 +518,28 @@ def cmd_install(a: argparse.Namespace) -> int:
 AUDIO_EXTRA_MODULES = ("numpy", "scipy", "soundfile", "sounddevice", "librosa")
 AUDIO_EXTRA_HINT = 'pip install "flmcp-studio[audio]"'
 _TRUTHY = {"1", "true", "yes", "on"}
+_FALSY = {"0", "false", "no", "off"}
+
+
+def _bootstrap_preset_count(pm_action: dict[str, Any]) -> int | None:
+    """Extract total indexed preset count from `_bootstrap_factory_patches()` output."""
+    patches = pm_action.get("patches")
+    if isinstance(patches, dict):
+        vals = [v for v in patches.values() if isinstance(v, int) and not isinstance(v, bool)]
+        if vals:
+            return sum(vals)
+    if isinstance(patches, int) and not isinstance(patches, bool):
+        return patches
+    indexed = pm_action.get("indexed")
+    unchanged = pm_action.get("unchanged")
+    if isinstance(indexed, int) and not isinstance(indexed, bool):
+        extra = unchanged if (isinstance(unchanged, int) and not isinstance(unchanged, bool)) else 0
+        return indexed + extra
+    for key in ("indexed_patches", "total_patches", "added"):
+        val = pm_action.get(key)
+        if isinstance(val, int) and not isinstance(val, bool):
+            return val
+    return None
 
 
 def audio_extra_status(modules: tuple[str, ...] | None = None) -> dict[str, bool]:
@@ -570,15 +590,23 @@ def patch_mine_status() -> dict[str, Any]:
 
 def journal_status() -> dict[str, Any]:
     """Whether the server will persist its Action Journal, mirroring `server._make_journal`."""
-    persist = (os.environ.get("FLMCP_JOURNAL_PERSIST") or "").strip().lower() in _TRUTHY
+    from . import action_journal, state_store
+
+    raw_persist = (os.environ.get("FLMCP_JOURNAL_PERSIST") or "").strip().lower()
     explicit = (os.environ.get("FLMCP_JOURNAL_PATH") or "").strip()
-    if not (persist or explicit):
+    jp_disabled = raw_persist in _FALSY
+    jp_enabled = raw_persist in _TRUTHY
+    state_persist = state_store.env_requests_persistence()
+
+    if jp_disabled and not explicit:
         return {"persistent": False, "path": None}
     if explicit:
-        return {"persistent": True, "path": str(Path(explicit).expanduser())}
-    from .action_journal import default_journal_path
-
-    return {"persistent": True, "path": str(default_journal_path())}
+        return {"persistent": True, "path": str(Path(os.path.expandvars(explicit)).expanduser())}
+    if state_persist:
+        return {"persistent": True, "path": str(action_journal.default_state_journal_path())}
+    if jp_enabled:
+        return {"persistent": True, "path": str(action_journal.default_journal_path())}
+    return {"persistent": False, "path": None}
 
 
 def _windows_fl_version(exe: Path) -> tuple[int, int, int] | None:

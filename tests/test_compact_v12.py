@@ -186,61 +186,224 @@ def test_passthrough_respects_env_disabled_tools(monkeypatch):
     run(exercise)
 
 
+def test_disabling_fl_flp_via_env_or_runtime_blocks_fl_project_passthrough_and_search(monkeypatch, tmp_path: Path):
+    """[R2-C1] Disabling fl_flp via env or fl_enable_toolsets must immediately block fl_project passthrough and search."""
+    monkeypatch.setenv("FLMCP_PROFILE_PATH", str(tmp_path / "profile.json"))
+
+    # 1) Startup exclusion via FLMCP_DISABLE_TOOLS=fl_flp
+    monkeypatch.setenv("FLMCP_TOOLSETS", "compact")
+    monkeypatch.setenv("FLMCP_DISABLE_TOOLS", "fl_flp")
+
+    async def exercise_env():
+        async with Client(build_app()) as client:
+            names = {t.name for t in (await client.list_tools()).tools}
+            assert "fl_flp" not in names and "fl_project" in names
+            for act in ("style_dna", "flp_build", "inspect_flp"):
+                res = await client.call_tool("fl_project", {"action": act, "args": {}})
+                assert res.is_error
+                text = res.content[0].text
+                assert "Unknown fl_project action" in text
+                assert "fl_flp" not in text
+            found = (await client.call_tool("fl_search_tools", {"query": "inspect_flp"})).structured_content
+            row = next(r for r in found["tools"] if r["name"] == "project_inspect_flp")
+            assert "router" not in row and "router_action" not in row
+
+    run(exercise_env)
+
+    # 2) Runtime toggle via fl_enable_toolsets(disable=["fl_flp"]) and re-enable
+    monkeypatch.delenv("FLMCP_DISABLE_TOOLS", raising=False)
+
+    async def exercise_runtime():
+        async with Client(build_app()) as client:
+            # Active before disable
+            ok = await client.call_tool("fl_project", {"action": "style_dna", "args": {"action": "profile_get"}})
+            assert not ok.is_error and ok.structured_content["ok"] is True
+            found_before = (await client.call_tool("fl_search_tools", {"query": "inspect_flp"})).structured_content
+            row_before = next(r for r in found_before["tools"] if r["name"] == "project_inspect_flp")
+            assert row_before["router"] == "fl_flp"
+
+            # Disable fl_flp at runtime -> immediately blocks fl_project passthrough & clears search router
+            off = (await client.call_tool("fl_enable_toolsets", {"disable": ["fl_flp"]})).structured_content
+            assert off["ok"] is True and off["removed"] == ["fl_flp"]
+
+            for act in ("style_dna", "flp_build", "inspect_flp"):
+                blocked = await client.call_tool("fl_project", {"action": act, "args": {}})
+                assert blocked.is_error
+                text = blocked.content[0].text
+                assert "Unknown fl_project action" in text
+                assert "fl_flp" not in text
+
+            found_after = (await client.call_tool("fl_search_tools", {"query": "inspect_flp"})).structured_content
+            row_after = next(r for r in found_after["tools"] if r["name"] == "project_inspect_flp")
+            assert "router" not in row_after and "router_action" not in row_after
+
+            # Re-enable fl_flp -> restores passthrough and search router
+            on = (await client.call_tool("fl_enable_toolsets", {"enable": ["fl_flp"]})).structured_content
+            assert on["ok"] is True and on["added"] == ["fl_flp"]
+            restored = await client.call_tool("fl_project", {"action": "style_dna", "args": {"action": "profile_get"}})
+            assert not restored.is_error and restored.structured_content["ok"] is True
+            found_on = (await client.call_tool("fl_search_tools", {"query": "inspect_flp"})).structured_content
+            row_on = next(r for r in found_on["tools"] if r["name"] == "project_inspect_flp")
+            assert row_on["router"] == "fl_flp"
+
+    run(exercise_runtime)
+
+
+def test_router_annotations_include_active_passthrough_specs():
+    """[R2-C1] _make_router must include active passthrough_specs when computing ToolAnnotations."""
+    from mcp.types import ToolAnnotations
+    from fl_studio_mcp.tools._compact import RouterDef, _make_router
+    from fl_studio_mcp.tools._meta import ToolSpec
+
+    def ro_fn() -> dict[str, Any]:
+        return {"ok": True}
+
+    def rw_fn() -> dict[str, Any]:
+        return {"ok": True}
+
+    ro_spec = ToolSpec(
+        name="project_snapshot",
+        group="project",
+        fn=ro_fn,
+        wrapped=ro_fn,
+        title="Snapshot",
+        description="Read snapshot",
+        annotations=ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False),
+    )
+    mut_spec = ToolSpec(
+        name="project_flp_build",
+        group="project",
+        fn=rw_fn,
+        wrapped=rw_fn,
+        title="Build FLP",
+        description="Build FLP",
+        annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=False, open_world_hint=False),
+    )
+    rdef = RouterDef(
+        name="fl_project",
+        title="Project",
+        purpose="Purpose",
+        when_to_use="When",
+        behavior="Behavior",
+        args_hint="Args",
+        groups=("project",),
+        prefixes=("project_",),
+        selector=lambda s: s.name == "project_snapshot",
+        passthrough_selector=lambda s: s.name == "project_flp_build",
+        passthrough_router="fl_flp",
+    )
+
+    _, _, ann_without = _make_router(rdef, [ro_spec], None, passthrough_specs=None)
+    assert ann_without.read_only_hint is True
+    assert ann_without.destructive_hint is False
+
+    _, _, ann_with = _make_router(rdef, [ro_spec], None, passthrough_specs=[mut_spec])
+    assert ann_with.read_only_hint is False
+    assert ann_with.destructive_hint is True
+    assert ann_with.idempotent_hint is False
+
+
 # --------------------------------------------------------------------------- #
 # 2. Canonical parameter aliasing + ambiguity/overwrite guards
 # --------------------------------------------------------------------------- #
 
 
 def test_apply_canonical_aliases_unit_and_guards():
-    # Path aliases (single matching target)
-    assert apply_canonical_aliases({"flp_path": "a.flp"}, {"path"}) == {"path": "a.flp"}
-    assert apply_canonical_aliases({"project_path": "a.flp"}, {"path"}) == {"path": "a.flp"}
-    assert apply_canonical_aliases({"source_path": "a.flp"}, {"path"}) == {"path": "a.flp"}
-    assert apply_canonical_aliases({"path": "a.flp"}, {"project_path", "label"}) == {"project_path": "a.flp"}
-    assert apply_canonical_aliases({"project_path": "a.flp"}, {"flp_path", "auto_populate"}) == {"flp_path": "a.flp"}
-    assert apply_canonical_aliases({"project_path": "a.flp"}, {"source_path", "output_path"}) == {
+    # Path aliases scoped strictly to FLP/project tools for `path` target
+    assert apply_canonical_aliases({"flp_path": "a.flp"}, {"path"}, tool_name="project_inspect_flp") == {"path": "a.flp"}
+    assert apply_canonical_aliases({"project_path": "a.flp"}, {"path"}, tool_name="project_audit_flp") == {"path": "a.flp"}
+    assert apply_canonical_aliases({"source_path": "a.flp"}, {"path"}, tool_name="project_inspect_flp") == {"path": "a.flp"}
+    assert apply_canonical_aliases({"path": "a.flp"}, {"project_path", "label"}, tool_name="project_tx_begin") == {
+        "project_path": "a.flp"
+    }
+    assert apply_canonical_aliases({"project_path": "a.flp"}, {"flp_path", "auto_populate"}, tool_name="project_memory_get") == {
+        "flp_path": "a.flp"
+    }
+    assert apply_canonical_aliases({"project_path": "a.flp"}, {"source_path", "output_path"}, tool_name="project_flp_arrange") == {
         "source_path": "a.flp"
     }
 
+    # [R2-M7] NEVER map flp_path / project_path -> path on non-project/audio/MIDI tools or unknown tool_name
+    for non_flp in ("audio_analyze", "audio_loudness_report", "piano_roll_import_midi", "piano_roll_import_fsc", None):
+        assert apply_canonical_aliases({"flp_path": "a.flp"}, {"path"}, tool_name=non_flp) == {"flp_path": "a.flp"}
+        assert apply_canonical_aliases({"project_path": "a.flp"}, {"path"}, tool_name=non_flp) == {"project_path": "a.flp"}
+
+    # [R2-M7] NEVER map path -> source_path when output_path or midi_path is also valid
+    assert apply_canonical_aliases({"path": "a.flp"}, {"source_path", "output_path"}, tool_name="project_flp_arrange") == {
+        "path": "a.flp"
+    }
+    assert apply_canonical_aliases({"path": "a.mid"}, {"source_path", "midi_path", "output_path"}, tool_name="project_midi_to_flp") == {
+        "path": "a.mid"
+    }
+    assert apply_canonical_aliases({"path": "a.flp"}, {"source_path"}, tool_name="project_inspect_flp") == {
+        "source_path": "a.flp"
+    }
+
+    # [R2-M7] NEVER map source_path -> path on destination-only write tools like project_save_as
+    assert apply_canonical_aliases({"source_path": "a.flp"}, {"path"}, tool_name="project_save_as") == {
+        "source_path": "a.flp"
+    }
+    assert apply_canonical_aliases({"flp_path": "a.flp"}, {"path"}, tool_name="project_save_as") == {"path": "a.flp"}
+
     # Ambiguity guard: target accepts multiple path params (like project_render) -> do NOT alias
-    assert apply_canonical_aliases({"project_path": "a.flp"}, {"flp_path", "path"}) == {"project_path": "a.flp"}
+    assert apply_canonical_aliases({"project_path": "a.flp"}, {"flp_path", "path"}, tool_name="project_render") == {
+        "project_path": "a.flp"
+    }
 
     # Multi-alias input guard: caller passed two conflicting aliases -> do NOT pick arbitrarily
-    assert apply_canonical_aliases({"flp_path": "a.flp", "project_path": "b.flp"}, {"path"}) == {
+    assert apply_canonical_aliases({"flp_path": "a.flp", "project_path": "b.flp"}, {"path"}, tool_name="project_inspect_flp") == {
         "flp_path": "a.flp",
         "project_path": "b.flp",
     }
 
     # Non-overwrite guard: canonical key already supplied -> NEVER overwrite it
-    assert apply_canonical_aliases({"path": "real.flp", "flp_path": "other.flp"}, {"path"}) == {
+    assert apply_canonical_aliases({"path": "real.flp", "flp_path": "other.flp"}, {"path"}, tool_name="project_inspect_flp") == {
         "path": "real.flp",
         "flp_path": "other.flp",
     }
 
-    # Track & channel index aliases
-    assert apply_canonical_aliases({"mixer_track": 3}, {"track", "muted"}) == {"track": 3}
-    assert apply_canonical_aliases({"track_index": 4}, {"track", "muted"}) == {"track": 4}
-    assert apply_canonical_aliases({"track": 5}, {"index", "mixer_track"}) == {"mixer_track": 5}
-    assert apply_canonical_aliases({"track_index": 6}, {"index", "mixer_track"}) == {"mixer_track": 6}
+    # Track & channel index aliases: mixer_track -> track ONLY on mixer / mixer-automation tools
+    assert apply_canonical_aliases({"mixer_track": 3}, {"track", "muted"}, tool_name="mixer_mute") == {"track": 3}
+    assert apply_canonical_aliases({"track_index": 4}, {"track", "muted"}, tool_name="mixer_mute") == {"track": 4}
+    assert apply_canonical_aliases({"mixer_track": 2}, {"track", "points"}, tool_name="automation_record_mixer_volume") == {
+        "track": 2
+    }
+    assert apply_canonical_aliases({"mixer_track": 1}, {"track"}, tool_name="plugin_list_mixer_track") == {"track": 1}
+    assert apply_canonical_aliases({"track": 5}, {"index", "mixer_track"}, tool_name="channel_route_to_mixer") == {
+        "mixer_track": 5
+    }
+    assert apply_canonical_aliases({"track_index": 6}, {"index", "mixer_track"}, tool_name="channel_route_to_mixer") == {
+        "mixer_track": 6
+    }
+    # [R2-M7] NEVER map mixer_track -> track on playlist, FLP automation, MIDI import, or unknown tool
+    for bad_track_tool in ("playlist_mute_track", "project_flp_add_automation", "piano_roll_import_midi", None):
+        assert apply_canonical_aliases({"mixer_track": 3}, {"track"}, tool_name=bad_track_tool) == {"mixer_track": 3}
+        assert apply_canonical_aliases({"track_index": 3}, {"track"}, tool_name=bad_track_tool) == {"track_index": 3}
+
     assert apply_canonical_aliases({"channel_index": 2}, {"channel", "pattern"}) == {"channel": 2}
     # Ambiguous target with both track and mixer_track -> untouched
-    assert apply_canonical_aliases({"track_index": 1}, {"track", "mixer_track"}) == {"track_index": 1}
+    assert apply_canonical_aliases({"track_index": 1}, {"track", "mixer_track"}, tool_name="mixer_mute") == {
+        "track_index": 1
+    }
 
     # Tempo alias
     assert apply_canonical_aliases({"tempo": 140.0}, {"bpm"}) == {"bpm": 140.0}
     assert apply_canonical_aliases({"bpm": 128.0}, {"tempo", "output_path"}) == {"tempo": 128.0}
     assert apply_canonical_aliases({"bpm": 128.0, "tempo": 140.0}, {"bpm"}) == {"bpm": 128.0, "tempo": 140.0}
 
-    # Apply / dry_run / commit inverted bool aliases
+    # Apply / execute / dry_run inverted bool aliases; dry_run NEVER maps to commit
     assert apply_canonical_aliases({"apply": True}, {"dry_run"}) == {"dry_run": False}
     assert apply_canonical_aliases({"apply": False}, {"dry_run"}) == {"dry_run": True}
-    assert apply_canonical_aliases({"dry_run": False}, {"commit"}) == {"commit": True}
-    assert apply_canonical_aliases({"dry_run": True}, {"commit"}) == {"commit": False}
+    assert apply_canonical_aliases({"execute": True}, {"dry_run"}) == {"dry_run": False}
+    assert apply_canonical_aliases({"execute": False}, {"dry_run"}) == {"dry_run": True}
     assert apply_canonical_aliases({"dry_run": True}, {"apply"}) == {"apply": False}
     assert apply_canonical_aliases({"dry_run": False}, {"apply"}) == {"apply": True}
+    assert apply_canonical_aliases({"dry_run": False}, {"commit"}) == {"dry_run": False}
+    assert apply_canonical_aliases({"dry_run": True}, {"commit"}) == {"dry_run": True}
 
-    # Bool guards: non-bool values, already-supplied canonical key, ambiguous multi-target
+    # Bool guards: non-bool values, already-supplied canonical key, conflicting aliases, multi-target
     assert apply_canonical_aliases({"apply": "yes"}, {"dry_run"}) == {"apply": "yes"}
+    assert apply_canonical_aliases({"apply": True, "execute": False}, {"dry_run"}) == {"apply": True, "execute": False}
     assert apply_canonical_aliases({"apply": True, "dry_run": True}, {"dry_run"}) == {"apply": True, "dry_run": True}
     assert apply_canonical_aliases({"apply": True}, {"dry_run", "commit"}) == {"apply": True}
 
@@ -309,12 +472,31 @@ def test_canonical_aliasing_end_to_end_through_routers(monkeypatch, tmp_path: Pa
             )
             assert not r4.is_error and r4.structured_content["dry_run"] is False and out_real.is_file()
 
-            # dry_run=True -> commit=False (and flp_path -> project_path) on arrange_song
-            r5 = await client.call_tool(
+            # [R2-M7] dry_run must NOT silently alias to commit on arrange_song, while flp_path -> project_path works
+            r5_rejected = await client.call_tool(
                 "fl_flp",
                 {"action": "arrange_song", "args": {"flp_path": str(flp), "dry_run": True}},
             )
+            assert r5_rejected.is_error and "Unknown argument(s)" in r5_rejected.content[0].text
+            assert "commit" in r5_rejected.content[0].text
+
+            r5 = await client.call_tool(
+                "fl_flp",
+                {"action": "arrange_song", "args": {"flp_path": str(flp), "commit": False}},
+            )
             assert not r5.is_error and r5.structured_content["ok"] is True
+
+            # [R2-M7] Semantic boundary guards end-to-end across routers
+            for router, action, bad_args in (
+                ("fl_playlist", "mute_track", {"mixer_track": 1, "muted": True}),
+                ("fl_flp", "flp_add_automation", {"source_path": str(flp), "output_path": str(tmp_path / "o.flp"), "name": "A", "points": [], "mixer_track": 1}),
+                ("fl_piano_roll", "import_midi", {"path": "x.mid", "mixer_track": 1}),
+                ("fl_audio", "analyze", {"flp_path": str(flp)}),
+                ("fl_project", "save_as", {"source_path": str(flp)}),
+                ("fl_flp", "flp_arrange", {"path": str(flp)}),
+            ):
+                rej = await client.call_tool(router, {"action": action, "args": bad_args})
+                assert rej.is_error and "Unknown argument(s)" in rej.content[0].text, (router, action)
 
             # mixer_track -> track on fl_mixer(action='mute')
             r6 = await client.call_tool(
@@ -383,12 +565,15 @@ def test_self_healing_validation_errors_sync_async_nested_and_unknown(monkeypatc
             assert "Expected args for fl_mixer(action='mute'): required=[track: int]" in msg2
             assert "muted: bool=None" in msg2
 
-            # 3) Async tool invalid Literal (fl_setup via fl_project)
+            # 3) Async tool invalid Literal (fl_setup via fl_project): single clean prefix, no doubled wrapper
             bad_async = await client.call_tool(
                 "fl_project", {"action": "setup", "args": {"action": "bogus_mode"}}
             )
             assert bad_async.is_error
             msg3 = bad_async.content[0].text
+            assert "ValidationError:" in msg3
+            assert "Error executing tool fl_setup:" not in msg3
+            assert msg3.count("Error executing tool ") == 1
             assert "Expected args for fl_project(action='setup'):" in msg3
             assert "'self_test'" in msg3
 
@@ -411,6 +596,52 @@ def test_self_healing_validation_errors_sync_async_nested_and_unknown(monkeypatc
             assert "Expected args for fl_compose(action='chord_notes'):" in msg5
 
     run(exercise)
+
+
+def test_sync_compact_tool_pre_parses_json_string_args(monkeypatch, tmp_path: Path):
+    """[R2-L12] Sync compact tools must run MCP pre_parse_json just like flat/async tools."""
+    from fl_studio_mcp.tools import piano_roll
+
+    monkeypatch.setenv("FLMCP_TOOLSETS", "compact")
+    monkeypatch.delenv("FLMCP_DISABLE_TOOLS", raising=False)
+    staged: list[Any] = []
+    monkeypatch.setattr(
+        piano_roll,
+        "stage_and_run",
+        lambda actions, **_kw: staged.append(actions) or {"ok": True},
+    )
+
+    async def exercise():
+        async with Client(build_app()) as client:
+            res = await client.call_tool(
+                "fl_piano_roll",
+                {
+                    "action": "edit_notes",
+                    "args": {
+                        "filters": json.dumps({"midi": 60}),
+                        "updates": json.dumps({"slide": True, "velocity_delta": 0.1}),
+                    },
+                },
+            )
+            assert not res.is_error, res.content[0].text
+
+            out_flp = tmp_path / "preparsed.flp"
+            res_build = await client.call_tool(
+                "fl_flp",
+                {
+                    "action": "flp_build",
+                    "args": {
+                        "output_path": str(out_flp),
+                        "channels": json.dumps([{"name": "Kick", "kind": "sampler"}]),
+                        "dry_run": True,
+                    },
+                },
+            )
+            assert not res_build.is_error, res_build.content[0].text
+            assert res_build.structured_content["dry_run"] is True
+
+    run(exercise)
+    assert staged and staged[0][0]["filters"]["midi"] == 60 and staged[0][0]["updates"]["slide"] is True
 
 
 # --------------------------------------------------------------------------- #
@@ -638,7 +869,38 @@ def test_build_app_durable_state_wiring_isolated_in_tmp_path(monkeypatch, tmp_pa
         tx_id = project_tools.get_tx_manager().begin(flp, label="persist-tx")["tx_id"]
         assert (state_root / "transactions.json").is_file()
 
-        # 3) Simulated server restart: second build_app rehydrates all four durable stores!
+        # 3) Repeated build_app() with same FLMCP_STATE_DIR is a NO-OP: live jobs & singletons stay intact!
+        prev_tx_mgr = project_tools._TX_MANAGER
+        prev_store = variations._STORE
+        prev_job_mgr = job_manager._default
+        assert prev_tx_mgr._state_dir == state_root
+        assert prev_store._state_dir == state_root
+        assert prev_job_mgr._state_dir == state_root
+
+        started = threading.Event()
+        release = threading.Event()
+
+        def live_work(_ctx: Any) -> dict[str, Any]:
+            started.set()
+            release.wait(5.0)
+            return {"ok": True, "alive": True}
+
+        live_job_id = prev_job_mgr.submit("analysis", live_work, label="survives-rebuild")["job_id"]
+        assert started.wait(2.0)
+        try:
+            build_app()
+            assert project_tools._TX_MANAGER is prev_tx_mgr
+            assert variations._STORE is prev_store
+            assert job_manager._default is prev_job_mgr
+            assert prev_job_mgr._closed is False
+        finally:
+            release.set()
+        assert prev_job_mgr.result(live_job_id, wait_sec=5.0)["status"] == "completed"
+
+        # 4) Simulated server restart: resetting singletons + calling build_app rehydrates all four durable stores!
+        variations.reset_takes_store()
+        job_manager.reset_job_manager(wait=True)
+        project_tools._TX_MANAGER = orig_tx_mgr
         build_app()
         assert any(t["batch_id"] == batch["batch_id"] for t in variations.get_takes_store().list_takes())
         assert job_manager.get_job_manager().status(job_id)["status"] == "completed"
@@ -646,19 +908,23 @@ def test_build_app_durable_state_wiring_isolated_in_tmp_path(monkeypatch, tmp_pa
         journal2 = server_mod._make_journal()
         assert any(e["tool"] == "mixer_mute" and e.get("from_prior_session") for e in journal2.history()["entries"])
 
-        # 4) FLMCP_JOURNAL_PERSIST=0 keeps journal in memory even with FLMCP_STATE_DIR set.
+        # 5) FLMCP_JOURNAL_PERSIST=0 keeps journal in memory even with FLMCP_STATE_DIR set.
         monkeypatch.setenv("FLMCP_JOURNAL_PERSIST", "0")
         assert server_mod._make_journal().persist_path is None
 
-        # 5) FLMCP_PERSIST_STATE=0 disables all durable state even when FLMCP_STATE_DIR is set.
+        # 6) FLMCP_PERSIST_STATE=0 tears down persistence on ALL three singletons back to persist=False!
         monkeypatch.delenv("FLMCP_JOURNAL_PERSIST", raising=False)
         monkeypatch.setenv(state_store.PERSIST_STATE_ENV, "0")
         assert server_mod._configure_durable_state() is False
         assert server_mod._make_journal().persist_path is None
+        assert variations.get_takes_store()._persist is False
+        assert job_manager.get_job_manager()._persist is False
+        assert project_tools.get_tx_manager()._persist_pending is False
     finally:
         variations.reset_takes_store()
         job_manager.reset_job_manager(wait=True)
         project_tools._TX_MANAGER = orig_tx_mgr
+        server_mod._DURABLE_STATE_CONFIG = None
 
 
 def test_main_defaults_persist_state_to_1_without_clobbering_explicit_0(monkeypatch, tmp_path: Path):

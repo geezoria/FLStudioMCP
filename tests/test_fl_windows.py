@@ -339,6 +339,40 @@ def test_scaled_tools_icon_point_scaling_dpi_fallback_and_clamping():
     # Clamped cleanly inside (1..caption_width-1, 1..caption_height-1).
     assert fl_windows.scaled_tools_icon_point(20, 23) == (19, 11)
     assert fl_windows.scaled_tools_icon_point(2, 2) == (1, 1)
+    assert fl_windows.scaled_tools_icon_point(1, 1) == (0, 0)
+
+    # [R2-M8] Non-finite or <=0 dpi and non-positive bounds never raise OverflowError / ValueError.
+    for bad_dpi in (0, -96, float("nan"), float("inf"), float("-inf"), True):
+        assert fl_windows.scaled_tools_icon_point(400, 0, dpi=bad_dpi) == (33, 11)
+    assert fl_windows.scaled_tools_icon_point(0, 0, dpi=None) == (33, 11)
+    assert fl_windows.scaled_tools_icon_point(-20, -10, dpi=144) == (50, 16)
+
+
+def test_rect_returns_none_when_get_window_rect_fails():
+    class FailingUser32:
+        def GetWindowRect(self, _hwnd, _rect_ptr):
+            return 0
+
+    assert fl_windows._rect(FailingUser32(), 123) is None
+    assert fl_windows._tools_icon_coords(FailingUser32(), 123) == (33, 11)
+
+
+def test_mac_piano_roll_trigger_disables_hotkey_fallback(monkeypatch):
+    from subprocess import CompletedProcess
+
+    monkeypatch.setattr(fl_windows.sys, "platform", "darwin")
+    monkeypatch.setattr(fl_windows, "macos_accessibility_trusted", lambda: True)
+    seen = []
+
+    def fake_run(args, **kw):
+        seen.append(args)
+        return CompletedProcess(args, 0, "menu_not_found\n", "")
+
+    monkeypatch.setattr(fl_windows.subprocess, "run", fake_run)
+    res = fl_windows.run_piano_roll_script("ComposeWithLLM", ".", allow_hotkey_fallback=False)
+    assert res["ok"] is False
+    assert res["method"] == "manual_required"
+    assert "command down, option down" not in seen[0][2]
 
 
 def test_tools_icon_coords_queries_get_dpi_for_window_when_present(monkeypatch):
@@ -410,57 +444,188 @@ def test_run_piano_roll_script_uses_scaled_tools_icon_coords(tmp_path, monkeypat
 
 
 def test_answer_record_prompt_localized_fallback_and_false_positive_guards(monkeypatch):
-    def run_scenario(dialogs, children_by_hwnd, tops, choice=fl_windows.NOTES_AND_AUTOMATION):
+    def _column_rects(tops, *, left=10, width=260, height=40):
+        return {hwnd: (left, top, left + width, top + height) for hwnd, top in tops.items()}
+
+    def run_scenario(
+        dialogs,
+        children_by_hwnd,
+        rects,
+        *,
+        visible_hwnds=None,
+        choice=fl_windows.NOTES_AND_AUTOMATION,
+    ):
         clicked = []
+
+        class FakeUser32:
+            def IsWindowVisible(self, hwnd):
+                return True if visible_hwnds is None else (hwnd in visible_hwnds)
+
         monkeypatch.setattr(fl_windows.sys, "platform", "win32")
-        monkeypatch.setattr(fl_windows, "_user32", lambda: object())
+        monkeypatch.setattr(fl_windows, "_user32", lambda: FakeUser32())
         monkeypatch.setattr(fl_windows, "_fl_dialogs", lambda _u: dialogs)
         monkeypatch.setattr(fl_windows, "_windows", lambda _u, parent=None: children_by_hwnd[parent])
-        monkeypatch.setattr(fl_windows, "_top", lambda _u, hwnd: tops[hwnd])
+        monkeypatch.setattr(fl_windows, "_rect", lambda _u, hwnd: rects.get(hwnd))
+        monkeypatch.setattr(fl_windows, "_top", lambda _u, hwnd: rects[hwnd][1])
         monkeypatch.setattr(fl_windows, "_click", lambda _u, hwnd: clicked.append(hwnd))
         res = fl_windows.answer_record_prompt(choice=choice, wait=0)
         return res, clicked
 
-    # Localized French/German/Japanese title with 5 vertically stacked TQuickFocusBtn controls.
+    # Localized French/German/Japanese title with 5 visible, untitled, non-overlapping single-column buttons.
     five_btns = [(200 + i, fl_windows.BUTTON_CLASS, "", 1) for i in range(5)]
     tops_unsorted = {200: 300, 201: 100, 202: 500, 203: 200, 204: 400}
-    res, clicked = run_scenario([(100, "Enregistrement")], {100: five_btns}, tops_unsorted)
+    rects_unsorted = _column_rects(tops_unsorted)
+    res, clicked = run_scenario([(100, "Enregistrement")], {100: five_btns}, rects_unsorted)
     assert res == "Notes and automation"
     assert clicked == [200]  # 3rd from top (100, 200, 300, 400, 500)
 
     # Exact English title match still takes priority even if another localized dialog exists.
     other_btns = [(300 + i, fl_windows.BUTTON_CLASS, "", 1) for i in range(5)]
-    tops_both = {**tops_unsorted, **{300 + i: 100 + i * 50 for i in range(5)}}
+    rects_both = {**rects_unsorted, **_column_rects({300 + i: 100 + i * 50 for i in range(5)})}
     res, clicked = run_scenario(
         [(100, "Enregistrement"), (101, fl_windows.RECORD_PROMPT_TITLE)],
         {100: five_btns, 101: other_btns},
-        tops_both,
+        rects_both,
     )
     assert res == "Notes and automation"
     assert clicked == [302]
 
+    # [R2-H5] Rejects 5 buttons when any button is hidden (invisible).
+    res, clicked = run_scenario(
+        [(100, "Enregistrement")],
+        {100: five_btns},
+        rects_unsorted,
+        visible_hwnds={200, 201, 202, 203},
+    )
+    assert res is None and clicked == []
+
+    # [R2-H5] Ignores an extra hidden button so 5 visible valid buttons still match.
+    six_btns = [*five_btns, (299, fl_windows.BUTTON_CLASS, "Hidden", 1)]
+    res, clicked = run_scenario(
+        [(100, "Enregistrement")],
+        {100: six_btns},
+        rects_unsorted,
+        visible_hwnds={200, 201, 202, 203, 204},
+    )
+    assert res == "Notes and automation" and clicked == [200]
+
+    # [R2-H5] Rejects buttons with non-empty window text (FL Recording prompt buttons are owner-drawn / untitled).
+    labeled_btns = [*five_btns[:4], (204, fl_windows.BUTTON_CLASS, "Cancel", 1)]
+    res, clicked = run_scenario([(100, "Enregistrement")], {100: labeled_btns}, rects_unsorted)
+    assert res is None and clicked == []
+
+    # [R2-H5] Rejects overlapping vertical rects (bottom > next.top).
+    overlapping_rects = _column_rects({200 + i: 100 + i * 30 for i in range(5)}, height=45)
+    res, clicked = run_scenario([(100, "Enregistrement")], {100: five_btns}, overlapping_rects)
+    assert res is None and clicked == []
+
+    # [R2-H5] Rejects non-single-column misaligned lefts or mismatched widths.
+    misaligned_left = dict(rects_unsorted)
+    misaligned_left[204] = (60, 400, 320, 440)  # left shifted by 50 > 16
+    res, clicked = run_scenario([(100, "Enregistrement")], {100: five_btns}, misaligned_left)
+    assert res is None and clicked == []
+
+    mismatched_width = dict(rects_unsorted)
+    mismatched_width[204] = (10, 400, 120, 440)  # width 110 vs 260 (diff 150 > 24)
+    res, clicked = run_scenario([(100, "Enregistrement")], {100: five_btns}, mismatched_width)
+    assert res is None and clicked == []
+
+    # [R2-H5] Rejects known non-Recording dialog titles even if button geometry matches.
+    for excluded_title in ("Confirm", "WARNING", "Error", "FL Studio", "Save", "Open", "Information"):
+        res, clicked = run_scenario([(100, excluded_title)], {100: five_btns}, rects_unsorted)
+        assert res is None and clicked == [], excluded_title
+
+    # [R2-H5] Rejects when GetWindowRect fails (_rect returns None).
+    missing_rect = dict(rects_unsorted)
+    missing_rect.pop(202)
+    res, clicked = run_scenario([(100, "Enregistrement")], {100: five_btns}, missing_rect)
+    assert res is None and clicked == []
+
     # Rejects 5 buttons laid out horizontally (non-increasing tops).
-    tops_horiz = {200 + i: 200 for i in range(5)}
-    res, clicked = run_scenario([(100, "Dialog")], {100: five_btns}, tops_horiz)
+    rects_horiz = _column_rects({200 + i: 200 for i in range(5)})
+    res, clicked = run_scenario([(100, "Dialog")], {100: five_btns}, rects_horiz)
     assert res is None and clicked == []
 
     # Rejects dialog with any file-dialog, list, or edit child control.
     for bad_cls in ("SysListView32", "DUIViewWndClassName", "SHELLDLL_DefView", "Edit", "TEdit"):
         mixed = [*five_btns, (299, bad_cls, "", 1)]
-        res, clicked = run_scenario([(100, "Save")], {100: mixed}, tops_unsorted)
+        res, clicked = run_scenario([(100, "Enregistrement")], {100: mixed}, rects_unsorted)
         assert res is None and clicked == [], bad_cls
 
     # Rejects ambiguous case when two localized dialogs both match.
     res, clicked = run_scenario(
         [(100, "Aufnahme"), (101, "Enregistrement")],
         {100: five_btns, 101: other_btns},
-        tops_both,
+        rects_both,
     )
     assert res is None and clicked == []
 
     # Rejects localized dialog with wrong button count (e.g. Error / Confirm dialog).
-    res, clicked = run_scenario([(100, "Fehler")], {100: five_btns[:2]}, {200: 100, 201: 200})
+    res, clicked = run_scenario([(100, "Fehler")], {100: five_btns[:2]}, _column_rects({200: 100, 201: 200}))
     assert res is None and clicked == []
+
+
+def test_caption_filtering_skips_hidden_and_non_positive_bounds(tmp_path, monkeypatch):
+    """[R2-M8] run_piano_roll_script and piano_roll_trigger_diagnostics require visible positive-sized TNewCaption."""
+    user_scripts = tmp_path / "user"
+    sys_scripts = tmp_path / "fl" / "System" / "Config" / "Piano roll scripts"
+    user_scripts.mkdir(parents=True)
+    sys_scripts.mkdir(parents=True)
+    (user_scripts / "ComposeWithLLM.pyscript").write_text("", encoding="utf-8")
+
+    class FakeUser32:
+        def __init__(self, visible):
+            self._visible = visible
+
+        def IsWindowVisible(self, hwnd):
+            return hwnd in self._visible
+
+        def GetParent(self, hwnd):
+            return 20 if hwnd in (30, 31, 32) else 0
+
+        def GetDpiForWindow(self, _hwnd):
+            return 96
+
+        def PostMessageW(self, *_a):
+            return 1
+
+    captions = [
+        (30, fl_windows.CAPTION_CLASS, "", 42),  # hidden
+        (31, fl_windows.CAPTION_CLASS, "", 42),  # zero-height
+        (32, fl_windows.CAPTION_CLASS, "", 42),  # valid
+    ]
+    rects = {30: (0, 0, 600, 23), 31: (0, 5, 600, 5), 32: (0, 10, 600, 33)}
+
+    monkeypatch.setattr(fl_windows.sys, "platform", "win32")
+    monkeypatch.setattr(fl_windows, "_process_dir", lambda _pid: tmp_path / "fl")
+    monkeypatch.setattr(fl_windows, "open_dialogs", lambda: [])
+    monkeypatch.setattr(fl_windows, "_rect", lambda _u, h: rects.get(h))
+    monkeypatch.setattr(
+        fl_windows,
+        "_windows",
+        lambda _u, parent=None: (
+            [(10, fl_windows.MAIN_FORM_CLASS, "FL Studio 2026", 42)]
+            if parent is None
+            else [(20, fl_windows.PIANO_ROLL_FORM_CLASS, "Piano roll - Lead", 42)]
+            if parent == 10
+            else captions
+        ),
+    )
+
+    # Skips hidden (30) and zero-height (31), selects valid visible caption (32).
+    monkeypatch.setattr(fl_windows, "_user32", lambda: FakeUser32({10, 20, 31, 32}))
+    diag_ok = fl_windows.piano_roll_trigger_diagnostics()
+    assert diag_ok["caption_found"] is True and diag_ok["caption_height"] == 23 and diag_ok["can_trigger"] is True
+
+    # When only hidden/zero-height captions exist -> caption_found=False, can_trigger=False.
+    monkeypatch.setattr(fl_windows, "_user32", lambda: FakeUser32({10, 20, 31}))
+    diag_bad = fl_windows.piano_roll_trigger_diagnostics()
+    assert diag_bad["piano_roll_visible"] is True
+    assert diag_bad["caption_found"] is False
+    assert diag_bad["can_trigger"] is False
+
+    res_bad = fl_windows.run_piano_roll_script("ComposeWithLLM", user_scripts, wait=0.05)
+    assert res_bad["ok"] is False and "caption bar" in res_bad["reason"]
 
 
 def test_piano_roll_trigger_diagnostics_windows_macos_and_linux(monkeypatch):

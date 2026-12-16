@@ -248,9 +248,16 @@ def _bootstrap_factory_patches() -> dict[str, Any]:
         }
     if not isinstance(res, dict):
         return {"action": "index_factory_patches", "done": bool(res)}
-    skipped = bool(res.get("skipped"))
-    done = bool(res.get("ok", True)) and not skipped
-    return {"action": "index_factory_patches", "done": done, **res}
+    payload = dict(res)
+    raw_skipped = payload.get("skipped")
+    action_skipped = (isinstance(raw_skipped, str) and bool(raw_skipped.strip())) or raw_skipped is True
+    if isinstance(raw_skipped, int) and not isinstance(raw_skipped, bool):
+        payload.pop("skipped", None)
+        payload["skipped_files"] = int(raw_skipped)
+    elif not action_skipped:
+        payload.pop("skipped", None)
+    done = bool(payload.get("ok", True)) and not action_skipped
+    return {"action": "index_factory_patches", "done": done, **payload}
 
 
 # ---------------------------------------------------------------------------
@@ -741,7 +748,9 @@ def setup_fix(*, dry_run: bool = False, index_factory_patches: bool = False) -> 
             ]))
     else:
         next_steps = after["next_steps"]
-    return {"ok": after["ok"], "dry_run": dry_run, "actions": actions,
+    actions_failed = any(a.get("error") or a.get("ok") is False for a in actions)
+    ok = bool(after["ok"]) and not actions_failed
+    return {"ok": ok, "dry_run": dry_run, "actions": actions,
             "fixed": sorted(fixable - {i["id"] for i in after["issues"]}) if not dry_run else [],
             "remaining_issues": remaining, "next_steps": next_steps,
             "before": before, "after": after}
@@ -793,53 +802,63 @@ def setup_self_test(*, test_piano_roll: bool = False, timeout_sec: float = 5.0) 
     steps: list[dict[str, Any]] = []
 
     # 1. bridge_files
-    settings_ok = _settings_ready()
-    scripts = _script_pairs()
-    bridge, piano = scripts
-    installed_ver = bridge.get("installed_version")
-    version_matches = bool(installed_ver) and installed_ver == __version__
-    bf_details = {
-        "settings_dir": str(paths.settings_dir()),
-        "settings_ready": settings_ok,
-        "server_version": __version__,
-        "bridge": bridge,
-        "piano_roll": piano,
-        "version_matches": version_matches,
-    }
-    if not settings_ok:
+    try:
+        settings_dir = paths.settings_dir()
+        settings_ok = _settings_ready()
+        scripts = _script_pairs()
+    except OSError as exc:
         steps.append(_step(
             "bridge_files", "fail",
-            f"FL Studio settings folder not found: {paths.settings_dir()}",
-            details=bf_details,
-            hint="Start FL Studio once so it creates the settings folder, or set FLMCP_USER_DATA_DIR / FLMCP_BRIDGE_DIR.",
-        ))
-    elif bridge["state"] == "missing":
-        steps.append(_step(
-            "bridge_files", "fail",
-            f"Bridge script missing at {bridge['path']}",
-            details=bf_details,
-            hint="Run `flmcp install` or fl_setup(action='fix') to install the FL Studio bridge scripts.",
-        ))
-    elif bridge["state"] == "outdated" or (installed_ver is not None and not version_matches):
-        steps.append(_step(
-            "bridge_files", "fail",
-            f"Bridge script version mismatch ({installed_ver} installed vs {__version__} server)",
-            details=bf_details,
-            hint="Run `flmcp install` or fl_setup(action='update_bridge'), then restart FL Studio.",
-        ))
-    elif piano["state"] in ("missing", "outdated"):
-        steps.append(_step(
-            "bridge_files", "warn",
-            f"Bridge script {installed_ver or __version__} is up to date, but Piano Roll script is {piano['state']}",
-            details=bf_details,
-            hint="Run `flmcp doctor --fix` or fl_setup(action='update_bridge') to update ComposeWithLLM.pyscript.",
+            f"Could not inspect FL Studio bridge scripts: {exc}",
+            details={"server_version": __version__, "error": str(exc)},
+            hint="Check filesystem permissions or FLMCP_USER_DATA_DIR / FLMCP_BRIDGE_DIR.",
         ))
     else:
-        steps.append(_step(
-            "bridge_files", "pass",
-            f"Bridge ({installed_ver or __version__}) and Piano Roll scripts installed and up to date",
-            details=bf_details,
-        ))
+        bridge, piano = scripts
+        installed_ver = bridge.get("installed_version")
+        version_matches = bool(installed_ver) and installed_ver == __version__
+        bf_details = {
+            "settings_dir": str(settings_dir),
+            "settings_ready": settings_ok,
+            "server_version": __version__,
+            "bridge": bridge,
+            "piano_roll": piano,
+            "version_matches": version_matches,
+        }
+        if not settings_ok:
+            steps.append(_step(
+                "bridge_files", "fail",
+                f"FL Studio settings folder not found: {settings_dir}",
+                details=bf_details,
+                hint="Start FL Studio once so it creates the settings folder, or set FLMCP_USER_DATA_DIR / FLMCP_BRIDGE_DIR.",
+            ))
+        elif bridge["state"] == "missing":
+            steps.append(_step(
+                "bridge_files", "fail",
+                f"Bridge script missing at {bridge['path']}",
+                details=bf_details,
+                hint="Run `flmcp install` or fl_setup(action='fix') to install the FL Studio bridge scripts.",
+            ))
+        elif bridge["state"] == "outdated" or (installed_ver is not None and not version_matches):
+            steps.append(_step(
+                "bridge_files", "fail",
+                f"Bridge script version mismatch ({installed_ver} installed vs {__version__} server)",
+                details=bf_details,
+                hint="Run `flmcp install` or fl_setup(action='update_bridge'), then restart FL Studio.",
+            ))
+        elif piano["state"] in ("missing", "outdated"):
+            steps.append(_step(
+                "bridge_files", "warn",
+                f"Bridge script {installed_ver or __version__} is up to date, but Piano Roll script is {piano['state']}",
+                details=bf_details,
+                hint="Run `flmcp doctor --fix` or fl_setup(action='update_bridge') to update ComposeWithLLM.pyscript.",
+            ))
+        else:
+            steps.append(_step(
+                "bridge_files", "pass",
+                f"Bridge ({installed_ver or __version__}) and Piano Roll scripts installed and up to date",
+                details=bf_details,
+            ))
 
     # 2. midi_wake
     wake, outs = _wake_port()
@@ -1158,8 +1177,17 @@ def setup_self_test(*, test_piano_roll: bool = False, timeout_sec: float = 5.0) 
 
             pr_details["live_trigger_tested"] = True
             try:
-                pr_res = file_bridge.stage_and_run([{"action": "export_only"}], wait_sec=min(timeout, 5.0))
+                pr_res = file_bridge.stage_and_run(
+                    [{"action": "export_only"}],
+                    wait_sec=min(timeout, 5.0),
+                    clear_on_trigger_failure=True,
+                    allow_hotkey_fallback=False,
+                )
             except Exception as exc:  # noqa: BLE001
+                try:
+                    file_bridge.clear_request_queue()
+                except Exception:  # noqa: BLE001
+                    log.debug("Could not clear Piano Roll request queue after self_test error", exc_info=True)
                 pr_details["live_trigger_result"] = {"ok": False, "error": str(exc)}
                 steps.append(_step(
                     "piano_roll_diagnostics", "fail",
@@ -1231,6 +1259,13 @@ def setup_self_test(*, test_piano_roll: bool = False, timeout_sec: float = 5.0) 
                 f"Piano Roll visible, but FL Studio is not frontmost (frontmost: {front})",
                 details=pr_details,
                 hint="Bring FL Studio to the front when triggering Piano Roll scripts on macOS.",
+            ))
+        elif (sys.platform == "win32" or "caption_found" in pr_diag) and pr_diag.get("piano_roll_visible") and not pr_diag.get("caption_found"):
+            steps.append(_step(
+                "piano_roll_diagnostics", "warn",
+                "Piano Roll window is open, but its caption bar (TNewCaption) was not found",
+                details=pr_details,
+                hint="Ensure the Piano Roll is not minimized or collapsed, then re-run diagnostics.",
             ))
         else:
             steps.append(_step(
