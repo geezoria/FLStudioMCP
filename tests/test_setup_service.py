@@ -453,12 +453,14 @@ def test_setup_self_test_when_fl_closed_and_when_live(fl, monkeypatch):
 
 def test_setup_fix_index_factory_patches_opt_in_and_graceful_skip(fl, monkeypatch):
     import types
+    import fl_studio_mcp
 
     # Default (index_factory_patches=False) never touches factory_patches.
     res_default = setup_service.setup_fix()
     assert not any(a["action"] == "index_factory_patches" for a in res_default["actions"])
 
     # When factory_patches module is absent -> gracefully skipped.
+    monkeypatch.delattr(fl_studio_mcp, "factory_patches", raising=False)
     monkeypatch.setitem(sys.modules, "fl_studio_mcp.factory_patches", None)
     res_missing = setup_service.setup_fix(index_factory_patches=True)
     pm_act = next(a for a in res_missing["actions"] if a["action"] == "index_factory_patches")
@@ -468,6 +470,7 @@ def test_setup_fix_index_factory_patches_opt_in_and_graceful_skip(fl, monkeypatc
     calls = []
     fake_mod = types.ModuleType("fl_studio_mcp.factory_patches")
     fake_mod.bootstrap_factory_patch_mine = lambda: (calls.append(True) or {"ok": True, "patches": 88})
+    monkeypatch.setattr(fl_studio_mcp, "factory_patches", fake_mod, raising=False)
     monkeypatch.setitem(sys.modules, "fl_studio_mcp.factory_patches", fake_mod)
 
     dry = setup_service.setup_fix(dry_run=True, index_factory_patches=True)
@@ -487,6 +490,7 @@ def test_setup_fix_index_factory_patches_opt_in_and_graceful_skip(fl, monkeypatc
 
 def test_setup_service_respects_lazy_path_guard(fl, monkeypatch):
     import types
+    import fl_studio_mcp
 
     seen = []
 
@@ -496,6 +500,7 @@ def test_setup_service_respects_lazy_path_guard(fl, monkeypatch):
 
     guard_mod = types.ModuleType("fl_studio_mcp.path_guard")
     guard_mod.require_setup_write_allowed = deny
+    monkeypatch.setattr(fl_studio_mcp, "path_guard", guard_mod, raising=False)
     monkeypatch.setitem(sys.modules, "fl_studio_mcp.path_guard", guard_mod)
 
     # Dry runs must NOT be blocked by the write guard.
