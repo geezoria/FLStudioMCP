@@ -19,8 +19,10 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import tempfile
+import time
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -28,12 +30,13 @@ from pathlib import Path
 from threading import Lock
 from typing import Any
 
-from . import mix_session
+from . import mix_session, state_store
 from .bridge_client import get_client
 
 log = logging.getLogger(__name__)
 
 DEFAULT_MAX_ENTRIES = 200
+DEFAULT_JOURNAL_TTL_SEC = 7 * 24 * 60 * 60
 JOURNAL_PATH_ENV = "FLMCP_JOURNAL_PATH"
 JOURNAL_FILE_VERSION = 1
 _STRATEGIES = frozenset({"checkpoint", "inverse", "fl_undo", "manual", "noop"})
@@ -379,6 +382,11 @@ def default_journal_path() -> Path:
     return bridge_dir() / "action_journal.json"
 
 
+def default_state_journal_path() -> Path:
+    """Where durable local state keeps the journal: `<state dir>/action_journal.json`."""
+    return state_store.state_dir() / "action_journal.json"
+
+
 def _resolve_persist_path(persist_path: str | Path | None) -> Path | None:
     if persist_path is not None and str(persist_path).strip():
         return Path(persist_path).expanduser()
@@ -389,15 +397,22 @@ def _resolve_persist_path(persist_path: str | Path | None) -> Path | None:
 
 
 def _quarantine(path: Path, reason: str) -> Path | None:
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    target = path.with_name(f"{path.name}.corrupt-{stamp}")
+    return state_store.quarantine_file(path, reason)
+
+
+def _entry_is_expired(entry: JournalEntry, *, now_ts: float, max_age_sec: float) -> bool:
+    raw = str(entry.timestamp or "").strip()
+    if not raw:
+        return True
+    if raw.endswith(("Z", "z")):
+        raw = raw[:-1] + "+00:00"
     try:
-        os.replace(path, target)
-    except OSError as exc:
-        log.warning("Action journal %s is unreadable (%s) and could not be moved aside: %s", path, reason, exc)
-        return None
-    log.warning("Action journal %s is unreadable (%s); moved it to %s", path, reason, target)
-    return target
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return True
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return (now_ts - dt.timestamp()) > max_age_sec
 
 
 class ActionJournal:
@@ -405,7 +420,7 @@ class ActionJournal:
 
     `persist_path` (or the `FLMCP_JOURNAL_PATH` environment variable) turns on
     persistence; without either the journal stays in memory. The server passes
-    `default_journal_path()`.
+    `default_journal_path()` or `default_state_journal_path()`.
     """
 
     def __init__(
@@ -414,12 +429,22 @@ class ActionJournal:
         *,
         persist_path: str | Path | None = None,
         persist: bool = True,
+        max_age_sec: float | None = None,
     ) -> None:
+        if max_age_sec is not None and (
+            isinstance(max_age_sec, bool)
+            or not isinstance(max_age_sec, (int, float))
+            or not math.isfinite(max_age_sec)
+            or float(max_age_sec) < 0.0
+        ):
+            raise ValueError("max_age_sec must be a non-negative finite number")
         self._lock = Lock()
-        self._entries: deque[JournalEntry] = deque(maxlen=max(1, max_entries))
+        self._max_entries = max(1, max_entries)
+        self._entries: deque[JournalEntry] = deque(maxlen=self._max_entries)
         self._next_id = 1
         self._read_only_tools: set[str] = set()
         self._persist_path = _resolve_persist_path(persist_path) if persist else None
+        self._max_age_sec = float(max_age_sec) if max_age_sec is not None else None
         self.quarantined_path: Path | None = None
         # Set when the persisted file exists but couldn't be read (AV scan, sharing lock):
         # saving would replace the earlier sessions' history, so saves wait for a re-read.
@@ -468,7 +493,23 @@ class ActionJournal:
         next_id = max((e.id for e in entries), default=0) + 1
         if isinstance(stored_next, int) and not isinstance(stored_next, bool) and stored_next > next_id:
             next_id = stored_next
+        if self._max_age_sec is not None:
+            now_ts = time.time()
+            entries = [e for e in entries if not _entry_is_expired(e, now_ts=now_ts, max_age_sec=self._max_age_sec)]
         return entries, next_id
+
+    def _prune_expired_locked(self) -> int:
+        """Drop TTL-expired entries while keeping insertion order and `maxlen`. Caller holds `self._lock`."""
+        if self._max_age_sec is None or not self._entries:
+            return 0
+        now_ts = time.time()
+        before = len(self._entries)
+        kept = [e for e in self._entries if not _entry_is_expired(e, now_ts=now_ts, max_age_sec=self._max_age_sec)]
+        dropped = before - len(kept)
+        if dropped:
+            self._entries.clear()
+            self._entries.extend(kept)
+        return dropped
 
     def _load(self) -> None:
         try:
@@ -521,6 +562,7 @@ class ActionJournal:
             log.warning("Not saving action journal %s: the existing file still can't be read (%s), "
                         "and writing now would replace its history", path, self._load_error)
             return
+        self._prune_expired_locked()
         payload = {
             "version": JOURNAL_FILE_VERSION,
             "next_id": self._next_id,
@@ -535,7 +577,7 @@ class ActionJournal:
                 handle.write(body)
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.replace(tmp_name, path)
+            state_store._replace_with_retry(tmp_name, path)
             tmp_name = None
         except (OSError, TypeError, ValueError) as exc:
             log.warning("Could not save action journal to %s: %s", path, exc)
@@ -604,6 +646,7 @@ class ActionJournal:
             raise ValueError("limit must be at least 1")
         prefix = (tool_prefix or "").strip().lower()
         with self._lock:
+            self._prune_expired_locked()
             rows = list(reversed(self._entries))
             total = len(self._entries)
         filtered = []
@@ -685,6 +728,7 @@ class ActionJournal:
             if steps < 1:
                 raise ValueError("steps must be at least 1")
         with self._lock:
+            self._prune_expired_locked()
             candidates = [
                 e for e in reversed(self._entries)
                 if not e.rolled_back and e.strategy != "noop" and (e.ok or e.strategy == "checkpoint")

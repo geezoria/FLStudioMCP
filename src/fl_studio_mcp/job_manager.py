@@ -24,6 +24,7 @@ from __future__ import annotations
 import atexit
 import itertools
 import logging
+import math
 import os
 import threading
 import time
@@ -32,7 +33,10 @@ from collections import OrderedDict
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
+
+from . import state_store
 
 log = logging.getLogger(__name__)
 
@@ -41,8 +45,11 @@ RUNNING = "running"
 COMPLETED = "completed"
 FAILED = "failed"
 CANCELLED = "cancelled"
+INTERRUPTED = "interrupted"
+INTERRUPTED_ERROR = "MCP server restarted while job was running"
 ACTIVE_STATES = frozenset({QUEUED, RUNNING})
-FINISHED_STATES = frozenset({COMPLETED, FAILED, CANCELLED})
+FINISHED_STATES = frozenset({COMPLETED, FAILED, CANCELLED, INTERRUPTED})
+_JOBS_STATE_NAMESPACE = "jobs"
 
 #: Longest ``result(wait_sec=...)`` honours, so a tool call can't hang forever.
 MAX_WAIT_SEC = 600.0
@@ -133,6 +140,102 @@ class _Job:
             out["result"] = self.result
         return out
 
+    def summary_record(self) -> dict[str, Any]:
+        """Compact JSON-serializable metadata summary (no closures or large result payloads)."""
+        now = time.monotonic()
+        end = self.finished_mono if self.finished_mono is not None else now
+        out: dict[str, Any] = {
+            "job_id": self.job_id,
+            "kind": self.kind,
+            "label": self.label,
+            "status": self.status,
+            "progress": round(self.progress, 4),
+            "message": self.message,
+            "created_at": self.created_at,
+            "elapsed_sec": round(max(0.0, end - self.created_mono), 3),
+            "run_sec": round(max(0.0, end - self.started_mono), 3) if self.started_mono is not None else 0.0,
+            "cancel_requested": self.cancel_event.is_set(),
+        }
+        if self.conflict_paths:
+            out["conflict_paths"] = list(self.conflict_paths)
+        if self.error is not None:
+            out["error"] = self.error
+        return out
+
+    @classmethod
+    def from_record(cls, data: dict[str, Any], seq: int) -> tuple[_Job, bool] | None:
+        """Rebuild a job summary from persisted JSON; active jobs become ``interrupted``."""
+        if not isinstance(data, dict):
+            return None
+        job_id = data.get("job_id")
+        kind = data.get("kind")
+        status = data.get("status")
+        if (
+            not isinstance(job_id, str)
+            or not job_id.strip()
+            or not isinstance(kind, str)
+            or not kind.strip()
+            or status not in (ACTIVE_STATES | FINISHED_STATES)
+        ):
+            return None
+
+        raw_paths = data.get("conflict_paths")
+        conflict_paths = (
+            tuple(str(p) for p in raw_paths if isinstance(p, str) and p)
+            if isinstance(raw_paths, list)
+            else ()
+        )
+        job = cls(
+            job_id=job_id,
+            kind=kind,
+            label=str(data.get("label") or ""),
+            fn=None,  # type: ignore[arg-type]
+            conflict_paths=conflict_paths,
+            progress_callback=None,
+            seq=seq,
+        )
+        created_raw = data.get("created_at")
+        if isinstance(created_raw, (int, float)) and not isinstance(created_raw, bool) and math.isfinite(created_raw):
+            job.created_at = float(created_raw)
+
+        elapsed_raw = data.get("elapsed_sec", 0.0)
+        elapsed = (
+            max(0.0, float(elapsed_raw))
+            if isinstance(elapsed_raw, (int, float)) and not isinstance(elapsed_raw, bool) and math.isfinite(elapsed_raw)
+            else 0.0
+        )
+        run_raw = data.get("run_sec", 0.0)
+        run_sec = (
+            max(0.0, float(run_raw))
+            if isinstance(run_raw, (int, float)) and not isinstance(run_raw, bool) and math.isfinite(run_raw)
+            else 0.0
+        )
+        now_mono = time.monotonic()
+        job.finished_mono = now_mono
+        job.created_mono = now_mono - elapsed
+        job.started_mono = (now_mono - run_sec) if run_sec > 0.0 else None
+
+        prog_raw = data.get("progress", 0.0)
+        if isinstance(prog_raw, (int, float)) and not isinstance(prog_raw, bool) and math.isfinite(prog_raw):
+            job.progress = min(1.0, max(0.0, float(prog_raw)))
+        job.message = str(data.get("message") or "")
+        if data.get("cancel_requested"):
+            job.cancel_event.set()
+
+        was_interrupted = status in ACTIVE_STATES
+        if was_interrupted:
+            job.status = INTERRUPTED
+            job.error = INTERRUPTED_ERROR
+            if not job.message:
+                job.message = "interrupted"
+        else:
+            job.status = str(status)
+            err = data.get("error")
+            job.error = str(err) if isinstance(err, str) and err else None
+
+        job.done_event.set()
+        return job, was_interrupted
+
 
 def _run_hooks(job_id: str, hooks: list[Callable[[], None]]) -> int:
     ran = 0
@@ -188,7 +291,14 @@ class JobContext:
 class BackgroundJobManager:
     """Thread-safe bounded job runner. See the module docstring."""
 
-    def __init__(self, max_workers: int = 3, max_retained: int = 64) -> None:
+    def __init__(
+        self,
+        max_workers: int = 3,
+        max_retained: int = 64,
+        *,
+        persist: bool = False,
+        state_dir: Path | None = None,
+    ) -> None:
         if max_workers < 1:
             raise ValueError("max_workers must be >= 1")
         self.max_workers = int(max_workers)
@@ -201,6 +311,50 @@ class BackgroundJobManager:
         self._active_paths: dict[str, str] = {}
         self._seq = itertools.count(1)
         self._closed = False
+        self._persist = bool(persist)
+        self._state_dir = Path(state_dir).expanduser() if state_dir is not None else None
+        if self._persist and state_store.is_persistence_enabled():
+            self._load_persisted()
+
+    def _persist_locked(self) -> None:
+        """Persist bounded job metadata summaries to `state_store`. Caller holds `self._lock`."""
+        if not self._persist or not state_store.is_persistence_enabled():
+            return
+        ordered = sorted(self._jobs.values(), key=lambda j: j.seq)
+        active = [j for j in ordered if j.status in ACTIVE_STATES]
+        finished = [j for j in ordered if j.status in FINISHED_STATES]
+        kept = sorted(active + finished[-self.max_retained:], key=lambda j: j.seq)
+        state_store.save_state(
+            _JOBS_STATE_NAMESPACE,
+            {"jobs": [j.summary_record() for j in kept]},
+            base_dir=self._state_dir,
+        )
+
+    def _load_persisted(self) -> None:
+        data = state_store.load_state(_JOBS_STATE_NAMESPACE, base_dir=self._state_dir)
+        if not isinstance(data, dict):
+            return
+        raw_jobs = data.get("jobs")
+        if not isinstance(raw_jobs, list):
+            return
+        rebuilt: list[tuple[_Job, bool]] = []
+        dropped = False
+        for row in raw_jobs:
+            if not isinstance(row, dict):
+                dropped = True
+                continue
+            item = _Job.from_record(row, next(self._seq))
+            if item is None:
+                dropped = True
+                continue
+            rebuilt.append(item)
+        rebuilt = rebuilt[-self.max_retained:]
+        changed = dropped or any(was_int for _, was_int in rebuilt)
+        with self._lock:
+            for job, _ in rebuilt:
+                self._jobs[job.job_id] = job
+            if changed:
+                self._persist_locked()
 
     # ----------------------------------------------------------------- submit
     def submit(
@@ -243,6 +397,7 @@ class BackgroundJobManager:
                 self._jobs.pop(job.job_id, None)
                 self._release_paths(job)
                 raise
+            self._persist_locked()
             return job.snapshot()
 
     # -------------------------------------------------------------- execution
@@ -253,6 +408,7 @@ class BackgroundJobManager:
                 return
             job.status = RUNNING
             job.started_mono = time.monotonic()
+            self._persist_locked()
         ctx = JobContext(self, job)
         try:
             result = job.fn(ctx)
@@ -303,6 +459,7 @@ class BackgroundJobManager:
                 log.debug("closing progress callback for job %s failed", job.job_id, exc_info=True)
         job.done_event.set()
         self._evict()
+        self._persist_locked()
 
     def _release_paths(self, job: _Job) -> None:
         for p in job.conflict_paths:
@@ -421,6 +578,8 @@ class BackgroundJobManager:
             job.hooks.clear()
             if job.status == QUEUED and job.future is not None and job.future.cancel():
                 self._finish(job, CANCELLED)
+            else:
+                self._persist_locked()
         ran = _run_hooks(job.job_id, hooks)
         with self._lock:
             snap = job.snapshot(with_result=False)
@@ -441,12 +600,30 @@ class BackgroundJobManager:
 
 _default: BackgroundJobManager | None = None
 _default_lock = threading.Lock()
+_atexit_registered = False
 
 
 def _shutdown_default() -> None:
     mgr = _default
     if mgr is not None:
         mgr.shutdown(wait=False)
+
+
+def _ensure_atexit_registered() -> None:
+    """Register `_shutdown_default` once. Caller holds `_default_lock`."""
+    global _atexit_registered
+    if _atexit_registered:
+        return
+    # threading's exit hooks run before atexit's and in reverse order, so
+    # this cancels jobs before concurrent.futures joins the workers.
+    register = getattr(threading, "_register_atexit", None)
+    try:
+        if register is None:
+            raise RuntimeError
+        register(_shutdown_default)
+    except RuntimeError:
+        atexit.register(_shutdown_default)
+    _atexit_registered = True
 
 
 def get_job_manager() -> BackgroundJobManager:
@@ -458,17 +635,48 @@ def get_job_manager() -> BackgroundJobManager:
     global _default
     with _default_lock:
         if _default is None:
-            _default = BackgroundJobManager()
-            # threading's exit hooks run before atexit's and in reverse order, so
-            # this cancels jobs before concurrent.futures joins the workers.
-            register = getattr(threading, "_register_atexit", None)
-            try:
-                if register is None:
-                    raise RuntimeError
-                register(_shutdown_default)
-            except RuntimeError:
-                atexit.register(_shutdown_default)
+            _default = BackgroundJobManager(persist=state_store.env_requests_persistence())
+            _ensure_atexit_registered()
         return _default
+
+
+def configure_job_manager(
+    *,
+    max_workers: int = 3,
+    max_retained: int = 64,
+    persist: bool = True,
+    state_dir: Path | None = None,
+) -> BackgroundJobManager:
+    """Configure and replace the process-wide job manager with explicit persistence settings."""
+    global _default
+    with _default_lock:
+        prev = _default
+        _default = BackgroundJobManager(
+            max_workers=max_workers,
+            max_retained=max_retained,
+            persist=persist,
+            state_dir=state_dir,
+        )
+        _ensure_atexit_registered()
+        new_mgr = _default
+    if prev is not None:
+        prev.shutdown(wait=False)
+    return new_mgr
+
+
+def reset_job_manager(*, wait: bool = False, clear_persisted: bool = False) -> None:
+    """Shut down and clear the process-wide job manager (optionally removing persisted state)."""
+    global _default
+    with _default_lock:
+        prev = _default
+        _default = None
+    if prev is not None:
+        prev.shutdown(wait=wait)
+    if clear_persisted:
+        if prev is not None and prev._persist:
+            state_store.clear_state(_JOBS_STATE_NAMESPACE, base_dir=prev._state_dir)
+        elif prev is None and state_store.env_requests_persistence():
+            state_store.clear_state(_JOBS_STATE_NAMESPACE)
 
 
 __all__ = [
@@ -478,11 +686,15 @@ __all__ = [
     "COMPLETED",
     "FAILED",
     "FINISHED_STATES",
+    "INTERRUPTED",
+    "INTERRUPTED_ERROR",
     "JobCancelledError",
     "JobConflictError",
     "JobContext",
     "QUEUED",
     "RUNNING",
     "UnknownJobError",
+    "configure_job_manager",
     "get_job_manager",
+    "reset_job_manager",
 ]

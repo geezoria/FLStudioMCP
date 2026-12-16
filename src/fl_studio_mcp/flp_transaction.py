@@ -46,7 +46,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
-from . import flp_builder, flp_parser, flp_writer, paths
+from . import flp_builder, flp_parser, flp_writer, paths, state_store
 
 log = logging.getLogger(__name__)
 
@@ -55,6 +55,8 @@ MANIFEST_NAME = "manifest.json"
 MANIFEST_SCHEMA = 1
 MAX_PENDING_TRANSACTIONS = 16
 MAX_OPS_PER_TRANSACTION = 500
+PENDING_TX_TTL_SEC = 24 * 60 * 60
+_TX_STATE_NAMESPACE = "transactions"
 
 UNSAVED_HINT = (
     "Save the project once in FL Studio (Ctrl+S / Cmd+S) so it has a real .flp path on disk, then retry."
@@ -485,6 +487,7 @@ class _Transaction:
     base_bytes: bytes
     beats_per_bar: float
     created: str
+    created_at: float = field(default_factory=time.time)
     base_version: tuple[int, ...] | None = None
     ops: list[dict[str, Any]] = field(default_factory=list)
 
@@ -984,10 +987,175 @@ class FlpTransactionManager:
     file guards each version store against other processes.
     """
 
-    def __init__(self, *, lock_timeout_sec: float = 10.0) -> None:
+    def __init__(
+        self,
+        *,
+        lock_timeout_sec: float = 10.0,
+        state_dir: Path | None = None,
+        persist_pending: bool = False,
+    ) -> None:
         self._txs: dict[str, _Transaction] = {}
         self._lock = threading.RLock()
         self._lock_timeout = lock_timeout_sec
+        self._state_dir = Path(state_dir).expanduser() if state_dir is not None else None
+        self._persist_pending = bool(persist_pending)
+        if self._persist_pending and state_store.is_persistence_enabled():
+            self._load_pending()
+
+    # -- pending-transaction persistence -----------------------------------
+
+    def _persist_pending_locked(self) -> None:
+        """Persist pending transaction metadata to `state_store`. Caller holds `self._lock`."""
+        if not self._persist_pending or not state_store.is_persistence_enabled():
+            return
+        records = [
+            {
+                "tx_id": tx.tx_id,
+                "path": str(tx.path),
+                "label": tx.label,
+                "ops": list(tx.ops),
+                "base_sha256": tx.base_sha256,
+                "base_mtime_ns": tx.base_mtime_ns,
+                "beats_per_bar": tx.beats_per_bar,
+                "created": tx.created,
+                "created_at": tx.created_at,
+                "base_version": list(tx.base_version) if tx.base_version is not None else None,
+            }
+            for tx in self._txs.values()
+        ]
+        state_store.save_state(_TX_STATE_NAMESPACE, {"transactions": records}, base_dir=self._state_dir)
+
+    def _rehydrate_pending_tx(self, row: dict[str, Any], *, now: float) -> _Transaction | None:
+        tx_id = row.get("tx_id")
+        raw_path = row.get("path")
+        base_sha256 = row.get("base_sha256")
+        created_at = row.get("created_at")
+        if (
+            not isinstance(tx_id, str)
+            or not tx_id.strip()
+            or not isinstance(raw_path, str)
+            or not raw_path.strip()
+            or not isinstance(base_sha256, str)
+            or not base_sha256.strip()
+        ):
+            return None
+        if (
+            isinstance(created_at, bool)
+            or not isinstance(created_at, (int, float))
+            or not math.isfinite(created_at)
+        ):
+            return None
+        if now - float(created_at) > PENDING_TX_TTL_SEC:
+            return None
+
+        beats_raw = row.get("beats_per_bar", 4.0)
+        if (
+            isinstance(beats_raw, bool)
+            or not isinstance(beats_raw, (int, float))
+            or not math.isfinite(beats_raw)
+            or not 0.25 <= float(beats_raw) <= 32.0
+        ):
+            return None
+        beats_per_bar = float(beats_raw)
+
+        try:
+            p = _project_file(raw_path)
+        except ValueError:
+            return None
+        try:
+            if not p.is_file():
+                return None
+            st = p.stat()
+            if st.st_size > flp_parser._MAX_BYTES:
+                return None
+            data = p.read_bytes()
+        except OSError:
+            return None
+        if _sha256_bytes(data) != base_sha256:
+            log.debug("Skipping persisted transaction %s: %s changed on disk", tx_id, p)
+            return None
+
+        bv_raw = row.get("base_version")
+        base_version: tuple[int, ...] | None = None
+        if isinstance(bv_raw, list) and all(isinstance(v, int) and not isinstance(v, bool) for v in bv_raw):
+            base_version = tuple(bv_raw) or None
+
+        raw_ops = row.get("ops")
+        if not isinstance(raw_ops, list) or len(raw_ops) > MAX_OPS_PER_TRANSACTION:
+            return None
+        clean_ops: list[dict[str, Any]] = []
+        for item in raw_ops:
+            if not isinstance(item, dict):
+                return None
+            op = item.get("op")
+            payload = item.get("payload")
+            if not isinstance(op, str) or not isinstance(payload, dict):
+                return None
+            try:
+                validated = _validate_op(
+                    op,
+                    payload,
+                    beats_per_bar=beats_per_bar,
+                    target_version=base_version,
+                )
+            except ValueError:
+                return None
+            clean_ops.append({"op": op, "payload": validated})
+
+        created_raw = row.get("created")
+        if isinstance(created_raw, str) and created_raw.strip():
+            created = created_raw
+        else:
+            created = _dt.datetime.fromtimestamp(float(created_at), tz=_dt.timezone.utc).isoformat(timespec="seconds")
+        mtime_raw = row.get("base_mtime_ns")
+        base_mtime_ns = (
+            int(mtime_raw)
+            if isinstance(mtime_raw, int) and not isinstance(mtime_raw, bool)
+            else st.st_mtime_ns
+        )
+        return _Transaction(
+            tx_id=tx_id,
+            path=p,
+            label=str(row.get("label") or ""),
+            base_sha256=base_sha256,
+            base_mtime_ns=base_mtime_ns,
+            base_bytes=data,
+            beats_per_bar=beats_per_bar,
+            created=created,
+            created_at=float(created_at),
+            base_version=base_version,
+            ops=clean_ops,
+        )
+
+    def _load_pending(self) -> None:
+        data = state_store.load_state(
+            _TX_STATE_NAMESPACE,
+            base_dir=self._state_dir,
+            max_age_sec=PENDING_TX_TTL_SEC,
+        )
+        if not isinstance(data, dict):
+            return
+        raw_txs = data.get("transactions")
+        if not isinstance(raw_txs, list):
+            return
+        now = time.time()
+        loaded: dict[str, _Transaction] = {}
+        dropped = False
+        for row in raw_txs:
+            if not isinstance(row, dict):
+                dropped = True
+                continue
+            tx = self._rehydrate_pending_tx(row, now=now)
+            if tx is None:
+                dropped = True
+                continue
+            loaded[tx.tx_id] = tx
+            if len(loaded) >= MAX_PENDING_TRANSACTIONS:
+                break
+        with self._lock:
+            self._txs.update(loaded)
+            if dropped:
+                self._persist_pending_locked()
 
     # -- store helpers -----------------------------------------------------
 
@@ -1394,6 +1562,7 @@ class FlpTransactionManager:
                 base_version=base_version,
             )
             self._txs[tx.tx_id] = tx
+            self._persist_pending_locked()
         return {
             "ok": True,
             "tx_id": tx.tx_id,
@@ -1418,6 +1587,7 @@ class FlpTransactionManager:
                 target_version=tx.base_version,
             )
             tx.ops.append({"op": op, "payload": clean})
+            self._persist_pending_locked()
             return {"ok": True, "tx_id": tx_id, "op": op, "queued": len(tx.ops)}
 
     def summary(self, tx_id: str) -> dict[str, Any]:
@@ -1454,6 +1624,8 @@ class FlpTransactionManager:
         """Drop a pending transaction without touching any file."""
         with self._lock:
             tx = self._txs.pop(tx_id, None)
+            if tx is not None:
+                self._persist_pending_locked()
         if tx is None:
             raise ValueError(f"Unknown or finished transaction {tx_id!r}")
         return {"ok": True, "tx_id": tx_id, "discarded_ops": len(tx.ops)}
@@ -1518,6 +1690,7 @@ class FlpTransactionManager:
                         abort, reason = True, "project_changed_on_disk"
             if abort:
                 self._txs.pop(tx_id, None)
+                self._persist_pending_locked()
                 return {
                     "ok": False,
                     "error": "concurrent_edit",
@@ -1561,6 +1734,7 @@ class FlpTransactionManager:
                         manifest["events"].append(event)
                     self._save_manifest(root, manifest)
                     self._txs.pop(tx_id, None)
+                    self._persist_pending_locked()
                     return {"ok": False, "error": error, "path": str(out), "archive_path": str(archive_path),
                             **extra}
 
@@ -1625,6 +1799,7 @@ class FlpTransactionManager:
                 self._save_manifest(root, manifest)
                 # The commit is final: nothing below may fail it or leave the transaction open.
                 self._txs.pop(tx_id, None)
+                self._persist_pending_locked()
                 warnings: list[str] = []
                 try:
                     diff = flp_writer.diff_flp(self._safe_archived_path(root, base_entry.get("file")), archive_path)
@@ -1811,9 +1986,26 @@ class FlpTransactionManager:
         return out
 
 
+def default_manager(
+    *,
+    state_dir: Path | None = None,
+    persist_pending: bool | None = None,
+    lock_timeout_sec: float = 10.0,
+) -> FlpTransactionManager:
+    """Create a transaction manager configured for durable pending-transaction persistence."""
+    persist = state_store.is_persistence_enabled() if persist_pending is None else bool(persist_pending)
+    return FlpTransactionManager(
+        lock_timeout_sec=lock_timeout_sec,
+        state_dir=state_dir,
+        persist_pending=persist,
+    )
+
+
 __all__ = [
     "FlpTransactionManager",
+    "PENDING_TX_TTL_SEC",
     "SUPPORTED_OPS",
+    "default_manager",
     "parse_fl_window_title",
     "recent_flp_paths",
     "resolve_live_project_path",

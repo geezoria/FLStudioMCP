@@ -32,6 +32,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from . import state_store
+
 log = logging.getLogger(__name__)
 
 MIN_TAKES = 2
@@ -40,6 +42,7 @@ MAX_BATCHES = 64
 TAKE_STATUSES = ("pending", "kept", "discarded")
 BATCH_KINDS = ("compose", "plugin")
 COMPOSE_ROLES = ("bass_locked", "countermelody", "harmony_pad", "drum_variation")
+_TAKES_STATE_NAMESPACE = "takes"
 
 # Spread of densities around the requested one, per take index.
 _DENSITY_SPREAD = (0.0, -0.18, 0.16, -0.3, 0.26, -0.08)
@@ -125,13 +128,89 @@ def _safe_call(client: Any, errors: list[str], method: str, **params: Any) -> An
 
 
 class TakesStore:
-    """Thread-safe, in-process record of variation batches and the fate of each take."""
+    """Thread-safe record of variation batches and the fate of each take (optionally persisted)."""
 
-    def __init__(self, max_batches: int = MAX_BATCHES) -> None:
+    def __init__(
+        self,
+        max_batches: int = MAX_BATCHES,
+        *,
+        persist: bool = False,
+        state_dir: Path | None = None,
+    ) -> None:
         self._lock = threading.RLock()
         self._batches: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._batch_locks: dict[str, threading.RLock] = {}
         self._max = max(1, int(max_batches))
+        self._persist = bool(persist)
+        self._state_dir = Path(state_dir).expanduser() if state_dir is not None else None
+        if self._persist and state_store.is_persistence_enabled():
+            self._load_persisted()
+
+    def _persist_locked(self) -> None:
+        """Persist batches to `state_store`. Caller holds `self._lock`."""
+        if not self._persist or not state_store.is_persistence_enabled():
+            return
+        state_store.save_state(
+            _TAKES_STATE_NAMESPACE,
+            {"batches": list(self._batches.values())},
+            base_dir=self._state_dir,
+        )
+
+    def _load_persisted(self) -> None:
+        data = state_store.load_state(_TAKES_STATE_NAMESPACE, base_dir=self._state_dir)
+        if not isinstance(data, dict):
+            return
+        raw_batches = data.get("batches")
+        if not isinstance(raw_batches, list):
+            return
+        valid: list[dict[str, Any]] = []
+        for row in raw_batches:
+            if not isinstance(row, dict):
+                continue
+            batch_id = row.get("batch_id")
+            kind = row.get("kind")
+            raw_takes = row.get("takes")
+            if (
+                not isinstance(batch_id, str)
+                or not batch_id.strip()
+                or kind not in BATCH_KINDS
+                or not isinstance(raw_takes, list)
+                or not raw_takes
+            ):
+                continue
+            clean_takes: list[dict[str, Any]] = []
+            for t in raw_takes:
+                if not isinstance(t, dict):
+                    continue
+                tid = t.get("take_id")
+                idx = t.get("index")
+                status = t.get("status")
+                if (
+                    not isinstance(tid, str)
+                    or not tid.strip()
+                    or isinstance(idx, bool)
+                    or not isinstance(idx, int)
+                    or status not in TAKE_STATUSES
+                ):
+                    continue
+                take_copy = copy.deepcopy(t)
+                take_copy["batch_id"] = batch_id
+                clean_takes.append(take_copy)
+            if not clean_takes:
+                continue
+            valid.append({
+                "batch_id": batch_id,
+                "kind": kind,
+                "label": str(row.get("label") or ""),
+                "created_at": str(row.get("created_at") or _now_iso()),
+                "meta": copy.deepcopy(row["meta"]) if isinstance(row.get("meta"), dict) else {},
+                "takes": clean_takes,
+            })
+        with self._lock:
+            for batch in valid[-self._max:]:
+                bid = batch["batch_id"]
+                self._batches[bid] = batch
+                self._batch_locks[bid] = threading.RLock()
 
     def _get_batch_lock(self, take_id: str) -> threading.RLock:
         with self._lock:
@@ -183,6 +262,7 @@ class TakesStore:
             while len(self._batches) > self._max:
                 evicted_id, _ = self._batches.popitem(last=False)
                 self._batch_locks.pop(evicted_id, None)
+            self._persist_locked()
             return copy.deepcopy(batch)
 
     def get_batch(self, batch_id: str) -> dict[str, Any]:
@@ -223,6 +303,7 @@ class TakesStore:
         with self._lock:
             self._batches.clear()
             self._batch_locks.clear()
+            self._persist_locked()
 
     # -- resolution -------------------------------------------------------------
 
@@ -271,6 +352,7 @@ class TakesStore:
                             to_clear.append(copy.deepcopy(other))
                 batch_view = copy.deepcopy(batch)
                 take_view = copy.deepcopy(take)
+                self._persist_locked()
 
             cleared_ids: set[str] = set()
             cleared_patterns: list[int] = []
@@ -315,6 +397,7 @@ class TakesStore:
                         for other in cur_batch["takes"]:
                             if other["take_id"] in cleared_ids:
                                 other["fl_cleared"] = True
+                        self._persist_locked()
 
         warnings: list[str] = []
         memory_path: str | None = None
@@ -353,6 +436,7 @@ class TakesStore:
                 batch_id = batch["batch_id"]
                 take_view = copy.deepcopy(take)
                 kind = batch["kind"]
+                self._persist_locked()
             if client is not None and need_clear and pattern_idx is not None:
                 err_before = len(errors)
                 _safe_call(client, errors, "patterns.clear", index=pattern_idx)
@@ -366,6 +450,7 @@ class TakesStore:
                                 if t["take_id"] == take_id:
                                     t["fl_cleared"] = True
                                     break
+                            self._persist_locked()
         return {"ok": not errors, "take": take_view, "kind": kind, "cleared_pattern": cleared,
                 "bridge_errors": errors}
 
@@ -444,8 +529,34 @@ def get_takes_store() -> TakesStore:
     global _STORE
     with _STORE_LOCK:
         if _STORE is None:
-            _STORE = TakesStore()
+            _STORE = TakesStore(persist=state_store.env_requests_persistence())
         return _STORE
+
+
+def configure_takes_store(
+    *,
+    persist: bool = True,
+    state_dir: Path | None = None,
+    max_batches: int = MAX_BATCHES,
+) -> TakesStore:
+    """Configure and replace the process-wide takes store with explicit persistence settings."""
+    global _STORE
+    with _STORE_LOCK:
+        _STORE = TakesStore(max_batches=max_batches, persist=persist, state_dir=state_dir)
+        return _STORE
+
+
+def reset_takes_store(*, clear_persisted: bool = False) -> None:
+    """Reset the process-wide takes store (optionally removing its persisted state file)."""
+    global _STORE
+    with _STORE_LOCK:
+        prev = _STORE
+        _STORE = None
+    if clear_persisted:
+        if prev is not None and prev._persist:
+            state_store.clear_state(_TAKES_STATE_NAMESPACE, base_dir=prev._state_dir)
+        elif prev is None and state_store.env_requests_persistence():
+            state_store.clear_state(_TAKES_STATE_NAMESPACE)
 
 
 # ---------------------------------------------------------------------------
@@ -1014,9 +1125,11 @@ __all__ = [
     "MIN_TAKES",
     "TakesStore",
     "as_client",
+    "configure_takes_store",
     "default_context",
     "generate_compose_variations",
     "generate_plugin_variations",
     "get_takes_store",
+    "reset_takes_store",
     "restore_snapshot",
 ]
