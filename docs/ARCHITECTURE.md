@@ -4,7 +4,7 @@
 
 | Component | Runs in | Role |
 | --- | --- | --- |
-| `flmcp` server (`src/fl_studio_mcp/`) | Your AI app, as a stdio subprocess | MCP SDK 2.x `MCPServer`: **14** default compact tools (10 domain routers + 4 discovery tools covering **273 capabilities**, or `FLMCP_TOOLSETS=all` for all **273** flat typed tools), **10 resources** (7 live `fl://*` views + `fl://profile` + `fl://telemetry` + the `ui://flmcp/session-console` MCP App), and **12 prompts** with `@mcp.completion()` argument completions. Serializes live FL calls via `fl_state_lock`, runs pure-offline work concurrently, and talks to the bridge through files. |
+| `flmcp` server (`src/fl_studio_mcp/`) | Your AI app, as a stdio subprocess | MCP SDK 2.x `MCPServer`: **15** default compact tools (11 domain routers including `fl_flp` + 4 discovery tools covering **273 capabilities**, or `FLMCP_TOOLSETS=all` for all **273** flat typed tools), **10 resources** (7 live `fl://*` views + `fl://profile` + `fl://telemetry` + the `ui://flmcp/session-console` MCP App), and **12 prompts** with `@mcp.completion()` argument completions. Serializes live FL calls via `fl_state_lock`, runs pure-offline work concurrently, enforces `path_guard`, persists server state under `state_store`, and talks to the bridge through files. |
 | Controller bridge (`fl_bridge/device_FLStudioMCP.py`) | FL Studio, as a MIDI controller script | Reads commands, runs FL API calls on FL's main thread, writes responses and a heartbeat. |
 | Piano-roll script (`fl_bridge/piano_roll/ComposeWithLLM.pyscript`) | FL Studio's piano roll | The only place `flpianoroll` (add / delete / edit notes) is importable. |
 | CLI (`src/fl_studio_mcp/cli.py`) | Your terminal | `flmcp install / doctor / config / uninstall`. With no arguments it starts the server. |
@@ -307,7 +307,7 @@ and mostly with FL closed.
   input loopback. Every capture attaches structured `capture_provenance`
   (`backend`, `isolated_to_fl`, `fl_pid`, `fallback_used`, `signal_quality`),
   and `strict_fl_only=True` refuses non-isolated desktop fallback.
-- **Session Console 2.0** (`session_console.py`) — an MCP App served as
+- **Session Console 2.0** (`session_console.py` + `assets/session_console.{html,css,js}`) — an MCP App served as
   `ui://flmcp/session-console` (`text/html;profile=mcp-app`, strict CSP with
   `media-src data: blob:` and zero network domains). Renders the version
   timeline, musical `diff_flp` viewer, energy curve, loudness gauges, project
@@ -317,13 +317,13 @@ and mostly with FL closed.
   Calls back into diff, rollback, patch-morph, take, and job-cancel tools
   through the host, and merges `session_console.latest_telemetry()` (also
   exposed as JSON via `fl://telemetry`).
-- **Action Journal** (`action_journal.py`) — records every mutating tool call
-  for `fl_history` / `fl_rollback`; in memory by default, persisted atomically
-  to `action_journal.json` with `FLMCP_JOURNAL_PERSIST=1` or `FLMCP_JOURNAL_PATH`.
-- **FLBench** (`flbench.py`) — offline deterministic self-test & benchmark
-  suite (**65/65** tasks across 13 categories, runnable via `fl_run_benchmark`
+- **Durable Server State & Filesystem Sandbox** (`state_store.py`, `path_guard.py`, `action_journal.py`) — persists pending FLP transactions, variation takes, background job history (marking interrupted jobs after a restart), and the Action Journal under `~/.flmcp/state/` (`FLMCP_STATE_DIR` / `FLMCP_PERSIST_STATE`); `path_guard` blocks sensitive OS/credential directories by default and enforces opt-in `FLMCP_ALLOWED_DIRS` workspace boundaries across all file-touching tools.
+- **Factory Generator Auto-Graft** (`factory_patches.py`) — resolves FL Studio's installed factory `.fst` presets (`3x Osc`, `FL Keys`, `FPC`, `Sytrus`, `FLEX`, etc.) so `flp_build` and `midi_to_flp` graft real playable `ev 213` states out of the box (with explicit silence warnings when no `.fst` is available on disk).
+- **FLBench** (`flbench/` package) — offline deterministic self-test & benchmark
+  suite (**70/70** tasks across 14 categories, runnable via `fl_run_benchmark`
   or `scripts/run_flbench.py`), complemented by the real `FL64.exe`/`OsxFL`
-  behavioral E2E suite (`scripts/fl_smoke_e2e.py`).
+  behavioral E2E suite (`scripts/fl_smoke_e2e.py`) and Node.js Session Console
+  DOM tests (`tests/js/session_console.test.mjs`).
 
 `flmcp doctor` and `fl_setup(action="check")` report the state of these
 components (process loopback / CoreAudio tap availability, the `[audio]` extra,

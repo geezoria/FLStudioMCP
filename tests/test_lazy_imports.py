@@ -71,7 +71,7 @@ def test_build_app_does_not_import_audio_deps():
         assert not heavy, 'heavy deps imported at build time: %r' % heavy
         n = len(run(app_all.list_tools))
         nc = len(run(app_compact.list_tools))
-        assert n >= 200 and nc == 14, 'unexpected tool counts: all=%d compact=%d' % (n, nc)
+        assert n >= 200 and nc == 15, 'unexpected tool counts: all=%d compact=%d' % (n, nc)
         print('OK', n, nc)
         """
     )

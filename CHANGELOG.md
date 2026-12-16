@@ -5,6 +5,24 @@ All notable changes to fLMCP are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- **Zero-Silence Factory Generator Auto-Graft (`factory_patches.py`, `flp_builder.py`, `midi_to_flp.py`).**
+  Automatically resolves and grafts FL Studio's installed factory `.fst` generator presets (`3x Osc`, `FL Keys`, `FPC`, `Sytrus`, `FLEX`, `Harmless`, `Sawer`, `Sakura`, etc.) when building offline `.flp` channels or compiling multitrack MIDI (`auto_graft_factory=True`), preventing silent `-240 dBFS` channels in FL Studio 2026; emits explicit silence warnings when no `.fst` preset is available on disk, and adds `bootstrap_factory_patch_mine()` + `flmcp install --index-patches` / `fl_setup(action="fix", index_factory_patches=True)`.
+- **Compact Router Overhaul: `fl_flp` (15 Compact Tools), Zero-Round-Trip Search Schemas & Self-Healing Errors (`tools/_compact.py`, `tools/_toolsets.py`, `tools/meta.py`, `server.py`).**
+  Split the 19 offline `.flp`/transaction/version/memory/Style DNA actions out of the 64-action `fl_project` mega-router into a dedicated `fl_flp` router (**15 compact tools**, **93.6% schema reduction**, with 100% backwards-compatible runtime pass-through aliases on `fl_project`); added compact typed `args` schemas directly to `fl_search_tools` hits; added unambiguous canonical parameter aliasing (`flp_path`↔`project_path`, `mixer_track`↔`track`, `bpm`↔`tempo`, `apply`↔`dry_run`, `dry_run`→`commit`) and self-healing `ValidationError` messages listing expected args.
+- **OS/GUI Hardening & One-Click Live Self-Test (`fl_windows.py`, `setup_service.py`, `cli.py`, `tools/meta.py`).**
+  Added DPI-aware Tools-icon scaling (`GetDpiForWindow`), localized 5-button Recording modal detection fallback, structured `piano_roll_trigger_diagnostics()` and `reload_project_guidance()`, Windows `loopMIDI.exe` running-process checks, and non-destructive `fl_setup(action="self_test")` / `flmcp doctor --self-test`.
+- **Filesystem Security Sandbox (`path_guard.py`) & Durable Local State (`state_store.py`).**
+  Wired centralized `path_guard.guard_path` across all file-touching MCP tools (blocking sensitive OS/credential directories by default and enforcing opt-in `FLMCP_ALLOWED_DIRS` + `FLMCP_ALLOW_SETUP_WRITE=0`), and added atomic durable state persistence under `~/.flmcp/state/` (`FLMCP_STATE_DIR` / `FLMCP_PERSIST_STATE`) for pending FLP transactions, variation takes, background jobs (marking crashed jobs `interrupted` on restart), and the Action Journal.
+- **Permanent Real FL64/OsxFL Behavioral E2E Suite, Upgraded Live Checks, Node.js Frontend Tests & Docs Sync Guard (`scripts/fl_smoke_e2e.py`, `scripts/live_check.py`, `scripts/check_docs_sync.py`, `tests/js/session_console.test.mjs`, `.github/workflows/ci.yml`).**
+  Added 7 audio-physics proofs against real FL Studio executables, `--v11` / `--audio` live check profiles, a zero-dependency Node.js DOM test suite for Session Console 2.0 (wired into `pytest` and CI), automated doc/manifest count sync verification, and expanded **FLBench** from 65 → **70 tasks** across 14 categories (`v12_hardening`).
+
+### Changed
+
+- **Modularized Monoliths (`tools/mixer/`, `assets/session_console.{html,css,js}`, `flbench/`).**
+  Split the 4,527-line `tools/mixer.py` into a 7-module `tools/mixer/` package with 100% façade/monkeypatch compatibility, extracted Session Console 2.0's inline CSS/HTML/JS into standalone `src/fl_studio_mcp/assets/` files (shrinking `session_console.py` from 1,821 → 541 lines), and split the 2,616-line `flbench.py` into a 6-module `flbench/` package.
+
 ## [1.1.0] — 2026-12-15
 
 Major feature release covering **273 capabilities** behind **14 compact tools**, **10 live resources**, **12 guided prompts with argument completions**, and **FLBench 65/65**: MCP 2.x rich media (`ImageContent` / `AudioContent` / `ResourceLink`), progress reporting, elicitation, and non-blocking background jobs; Session Console 2.0 (in-app A/B audio player, Takes Keep/Discard panel, rich musical diff, background jobs strip); chat-native `fl_setup` and opt-in `flmcp-audio` Claude Desktop `.mcpb` bundle; binary `.flp` verified linked automation clips (`ev 227`/`ev 230`), offline mixer bus/sidechain routing (`ev 235`/`ev 225`), surgical transaction ops (`move_clips`, `delete_clips`, `duplicate_section`, `replace_pattern_notes`, `transpose_pattern`), odd-meter headers, full 24-byte note fields, and trustworthy musical diffs; multitrack MIDI-to-FLP orchestrator and reference blueprint song arranger; one-click drum/beat kit builder and Takes/Variations engine; role-based mix balancing, live multi-track solo stem bounce, strict FL-only capture provenance, and calibrated EQ2 width; Vocal Production Suite, auto-populated project memory, and cross-project Producer "Style DNA"; plus queued multi-format and `/Z` ZIP rendering.
