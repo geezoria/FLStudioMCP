@@ -17,18 +17,47 @@ from fl_studio_mcp.flbench import BENCHMARK_TASKS, CATEGORIES, format_markdown_r
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def test_registry_has_65_unique_tasks_in_13_categories() -> None:
-    assert len(BENCHMARK_TASKS) == 65
+def test_registry_has_70_unique_tasks_in_14_categories() -> None:
+    assert len(BENCHMARK_TASKS) == 70
     ids = [t.id for t in BENCHMARK_TASKS]
-    assert len(set(ids)) == 65
+    assert len(set(ids)) == 70
     counts = collections.Counter(t.category for t in BENCHMARK_TASKS)
     assert set(counts) == set(CATEGORIES)
-    assert len(CATEGORIES) == 13
+    assert len(CATEGORIES) == 14
     assert set(flbench.CATEGORY_TITLES) == set(CATEGORIES)
     assert all(n == 5 for n in counts.values())
     for task in BENCHMARK_TASKS:
         assert task.id.startswith(task.category + ".")
         assert task.title and callable(task.run)
+    # Backwards-compatible package aliases
+    assert flbench.TASKS is BENCHMARK_TASKS
+    assert flbench.run_benchmark is run_flbench
+    assert flbench.format_report is format_markdown_report
+
+
+def test_legacy_65_task_order_preserved() -> None:
+    ids = [t.id for t in BENCHMARK_TASKS]
+    assert ids[:5] == [
+        "discovery.compact_budget",
+        "discovery.router_dispatch",
+        "discovery.search_tools",
+        "discovery.enable_atomic",
+        "discovery.bulk_redos",
+    ]
+    assert ids[60:65] == [
+        "v11_ux_platform.mcp_rich_media_envelope",
+        "v11_ux_platform.background_jobs_cancel",
+        "v11_ux_platform.console_v2_and_resources",
+        "v11_ux_platform.setup_and_audio_bundle",
+        "v11_ux_platform.style_dna_and_prompts",
+    ]
+    assert ids[65:] == [
+        "v12_hardening.factory_patch_autograft",
+        "v12_hardening.path_guard_sandbox",
+        "v12_hardening.durable_state_roundtrip",
+        "v12_hardening.gui_dpi_and_selftest",
+        "v12_hardening.console_assets_and_docs_sync",
+    ]
 
 
 def test_v1_categories_cover_the_new_engines() -> None:
@@ -46,6 +75,9 @@ def test_v1_categories_cover_the_new_engines() -> None:
         "v11_ux_platform.mcp_rich_media_envelope", "v11_ux_platform.background_jobs_cancel",
         "v11_ux_platform.console_v2_and_resources", "v11_ux_platform.setup_and_audio_bundle",
         "v11_ux_platform.style_dna_and_prompts",
+        "v12_hardening.factory_patch_autograft", "v12_hardening.path_guard_sandbox",
+        "v12_hardening.durable_state_roundtrip", "v12_hardening.gui_dpi_and_selftest",
+        "v12_hardening.console_assets_and_docs_sync",
     } <= ids
 
 
@@ -53,19 +85,31 @@ def test_tasks_see_sandboxed_patch_mine_and_checkpoint_paths(monkeypatch: pytest
     seen: dict[str, str | None] = {}
 
     def probe(tmp: Path) -> dict:
-        for key in ("FLMCP_PATCH_MINE_DB", "FLMCP_CHECKPOINT_DIR", "FLMCP_JOURNAL_PATH"):
+        for key in (
+            "FLMCP_PATCH_MINE_DB",
+            "FLMCP_CHECKPOINT_DIR",
+            "FLMCP_JOURNAL_PATH",
+            "FLMCP_STATE_DIR",
+            "FLMCP_ALLOWED_DIRS",
+            "FLMCP_FL_PRESET_DIR",
+        ):
             seen[key] = os.environ.get(key)
         return {}
 
     fake = flbench.BenchmarkTask("v1_compiler.probe", "v1_compiler", "Probe", probe)
     monkeypatch.setattr(flbench, "BENCHMARK_TASKS", (fake,))
     monkeypatch.setenv("FLMCP_PATCH_MINE_DB", "C:/real/patch_mine.sqlite3")
+    monkeypatch.setenv("FLMCP_ALLOWED_DIRS", "C:/real/only_here")
     report = run_flbench()
     assert report["passed"] == 1
     assert seen["FLMCP_PATCH_MINE_DB"].endswith("_patch_mine.sqlite3") and "flbench_" in seen["FLMCP_PATCH_MINE_DB"]
     assert seen["FLMCP_CHECKPOINT_DIR"].endswith("_checkpoints") and "flbench_" in seen["FLMCP_CHECKPOINT_DIR"]
+    assert seen["FLMCP_STATE_DIR"].endswith("_state") and "flbench_" in seen["FLMCP_STATE_DIR"]
     assert seen["FLMCP_JOURNAL_PATH"] is None
+    assert seen["FLMCP_ALLOWED_DIRS"] is None
+    assert seen["FLMCP_FL_PRESET_DIR"] is None
     assert os.environ["FLMCP_PATCH_MINE_DB"] == "C:/real/patch_mine.sqlite3"
+    assert os.environ["FLMCP_ALLOWED_DIRS"] == "C:/real/only_here"
 
 
 def test_category_and_task_filters() -> None:
@@ -111,12 +155,12 @@ def test_markdown_report_formats_cleanly() -> None:
     json.dumps(report)  # the report is JSON-serialisable
 
 
-def test_full_run_is_65_of_65() -> None:
+def test_full_run_is_70_of_70() -> None:
     report = run_flbench()
     failures = {r["id"]: r["error"] for r in report["results"] if not r["passed"]}
     assert not failures, failures
     assert report["ok"] is True
-    assert report["total"] == 65 and report["passed"] == 65 and report["failed"] == 0
+    assert report["total"] == 70 and report["passed"] == 70 and report["failed"] == 0
     assert report["pass_rate"] == 100.0
     assert set(report["by_category"]) == set(CATEGORIES)
     assert report["total_ms"] < 120_000
