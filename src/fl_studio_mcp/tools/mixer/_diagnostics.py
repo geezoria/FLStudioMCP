@@ -9,7 +9,8 @@ from typing import Annotated, Any, Callable, Literal, Optional
 from mcp.server.mcpserver import Context
 from pydantic import Field
 
-from ._helpers import _get_ears_pro, _get_live_audio, _pkg
+from ... import path_guard
+from ._helpers import _get_ears_pro, _get_live_audio, _guard_optional_path, _pkg
 
 
 def _compare_masking_impl(
@@ -389,6 +390,8 @@ def register(
         import importlib.util
 
         pkg = _pkg()
+        reference_path = _guard_optional_path(reference_path, mode="read", purpose="reference audio")
+        output_path = _guard_optional_path(output_path, mode="write", purpose="capture output")
         missing = [dep for dep in ("numpy", "scipy", "soundfile") if importlib.util.find_spec(dep) is None]
         if missing:
             return {"ok": False, "error": f"missing optional audio dependencies ({', '.join(missing)}). Install with: pip install \"flmcp-studio[audio]\""}
@@ -643,6 +646,10 @@ def register(
         the Session Console's energy curve.
         """
         pkg = _pkg()
+        audio_path = str(path_guard.guard_path(audio_path, mode="read", purpose="mix audio", allow_missing=True))
+        reference_path = _guard_optional_path(reference_path, mode="read", purpose="reference audio")
+        spectrogram_png = _guard_optional_path(spectrogram_png, mode="write", purpose="spectrogram PNG")
+        comparison_png = _guard_optional_path(comparison_png, mode="write", purpose="comparison PNG")
         missing = pkg._audio_deps_error()
         if missing:
             return missing

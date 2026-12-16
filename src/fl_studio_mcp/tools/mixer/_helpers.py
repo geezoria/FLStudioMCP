@@ -15,6 +15,7 @@ from contextlib import ExitStack, contextmanager
 import functools
 import logging
 import math
+import os
 import re
 import shutil
 import struct
@@ -22,8 +23,10 @@ import sys
 import tempfile
 import wave
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 from uuid import uuid4
+
+from ... import path_guard
 
 log = logging.getLogger(__name__)
 
@@ -56,6 +59,123 @@ def _get_ears_pro() -> Any:
     from ... import ears_pro
 
     return ears_pro
+
+
+def _guard_optional_path(
+    raw: str | os.PathLike[str] | None,
+    *,
+    mode: Literal["read", "write"] = "read",
+    purpose: str = "file",
+) -> str | None:
+    """Validate an optional path argument via `path_guard.guard_path`.
+
+    Normalizes `None` and exact `""` to `None`. Every other value — including
+    whitespace-only strings (`"   "`, `"\\t"`, `"\\n"`) — is validated via
+    `path_guard.guard_path(..., allow_missing=True)` and returned normalized.
+    """
+    if raw is None or (isinstance(raw, str) and raw == ""):
+        return None
+    guarded = path_guard.guard_path(raw, mode=mode, purpose=purpose, allow_missing=True)
+    return str(guarded)
+
+
+def _fl_preset_roots() -> list[Path]:
+    """Resolved FL Studio plugin-database and preset root directories."""
+    from ... import paths, plugin_database
+
+    candidates: list[Path] = [paths.plugin_database_dir()]
+    candidates.extend(plugin_database._factory_plugin_db_dirs())
+    candidates.extend(root for _src, root in paths.plugin_preset_dirs())
+    candidates.extend(root for _src, root in paths.mixer_preset_dirs())
+    roots: list[Path] = []
+    seen: set[Path] = set()
+    for raw in candidates:
+        try:
+            resolved = path_guard._resolve_path(raw, purpose="FL preset root")
+        except ValueError:
+            continue
+        key = path_guard._path_key(resolved)
+        if key not in seen:
+            seen.add(key)
+            roots.append(resolved)
+    return roots
+
+
+def _is_within_fl_preset_roots(resolved: Path) -> bool:
+    """True when `resolved` lies inside FL's own preset/database trees and is not sensitive."""
+    if path_guard.is_sensitive_path(resolved) is not None:
+        return False
+    return any(path_guard._is_within(resolved, root) for root in _fl_preset_roots())
+
+
+def _guard_resolved_preset_path(raw: str | os.PathLike[str], *, purpose: str = "effect preset") -> Path:
+    """Enforce `path_guard` on any resolved `.fst` path outside FL's own preset/database trees."""
+    resolved = path_guard._resolve_path(raw, purpose=purpose)
+    if _is_within_fl_preset_roots(resolved):
+        return resolved
+    return path_guard.guard_path(resolved, mode="read", purpose=purpose, allow_missing=True)
+
+
+def _guard_preset_arg_if_path_like(
+    value: str | None,
+    *,
+    purpose: str = "effect preset",
+) -> str | None:
+    """Guard `plugin`/`effect`/`preset` arguments whenever they look like filesystem paths.
+
+    Plain plugin or preset names (e.g. ``"Fruity Parametric EQ 2"``, ``"Default"``)
+    pass through untouched. Explicit filesystem paths, ``.fst`` paths, traversals
+    (``..``), drive/ADS colons, home prefixes (``~``), and control/whitespace-only
+    strings are validated via ``path_guard.guard_path`` unless they resolve cleanly
+    inside FL Studio's own plugin-database or preset roots without traversal.
+    """
+    if value is None or (isinstance(value, str) and value == ""):
+        return None
+    if not isinstance(value, str):
+        return str(path_guard.guard_path(value, mode="read", purpose=purpose, allow_missing=True))
+    if "\x00" in value or any(ord(ch) < 0x20 for ch in value) or not value.strip():
+        path_guard.guard_path(value, mode="read", purpose=purpose, allow_missing=True)
+        return None  # unreachable
+
+    stripped = value.strip()
+    parts = [p for p in re.split(r"[/\\]+", stripped) if p]
+    has_sep = ("/" in stripped) or ("\\" in stripped)
+    has_colon = ":" in stripped
+    has_traversal = ".." in parts
+    starts_tilde = stripped.startswith("~")
+    is_fst = stripped.lower().endswith(".fst")
+    is_abs = Path(stripped).is_absolute() or stripped.startswith(("/", "\\"))
+
+    if not (has_sep or has_colon or has_traversal or starts_tilde or is_fst or is_abs):
+        return value
+
+    if path_guard._is_win_device_namespace(stripped):
+        path_guard.guard_path(value, mode="read", purpose=purpose, allow_missing=True)
+
+    has_drive_prefix = bool(re.match(r"^[A-Za-z]:[/\\]", stripped))
+    has_non_drive_colon = ":" in (stripped[2:] if has_drive_prefix else stripped)
+
+    if not has_traversal and not has_non_drive_colon and not starts_tilde:
+        if is_abs:
+            resolved = path_guard._resolve_path(stripped, purpose=purpose)
+            if _is_within_fl_preset_roots(resolved):
+                return value
+        elif is_fst:
+            # Allow a relative `.fst` only when it resolves inside FL's own preset/database
+            # roots and NOT to a local file in CWD outside the sandbox.
+            cwd_candidate = path_guard._resolve_path(stripped, purpose=purpose)
+            if not cwd_candidate.is_file():
+                for root in _fl_preset_roots():
+                    cand = path_guard._resolve_path(root / stripped, purpose=purpose)
+                    if (
+                        path_guard._is_within(cand, root)
+                        and cand.is_file()
+                        and path_guard.is_sensitive_path(cand) is None
+                    ):
+                        return value
+
+    path_guard.guard_path(value, mode="read", purpose=purpose, allow_missing=True)
+    return value
 
 
 class _DeferredRegistrar:

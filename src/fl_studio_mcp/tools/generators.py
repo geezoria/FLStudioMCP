@@ -7,6 +7,7 @@ drop in a full beat or progression without reasoning about MIDI numbers.
 
 from __future__ import annotations
 
+import os
 import random
 import re
 import tempfile
@@ -16,6 +17,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import Field
 
+from .. import path_guard
 from ..bridge_client import RPCError, get_client
 from ..file_bridge import stage_and_run
 from ._meta import ToolRegistrar
@@ -24,6 +26,18 @@ from .piano_roll import _PRChannelDesc
 _GenChannelDesc = "0-based global Channel Rack index whose Piano Roll will receive the generated notes."
 _GenPatternDesc = "Optional 1-based pattern index to select before writing; omit/None to write into the currently selected pattern."
 _GenClearDesc = "If True (default), clear existing notes in the target Piano Roll before writing; set False to append."
+
+
+def _guard_optional_path(
+    raw: str | os.PathLike[str] | None,
+    *,
+    mode: Literal["read", "write"] = "read",
+    purpose: str = "file",
+) -> str | None:
+    if raw is None or (isinstance(raw, str) and raw == ""):
+        return None
+    guarded = path_guard.guard_path(raw, mode=mode, purpose=purpose, allow_missing=True)
+    return str(guarded)
 
 
 def _ensure_pcm_wav(path: Path) -> Path:
@@ -958,6 +972,7 @@ def register(tools: ToolRegistrar) -> None:
         """
         from .. import session_console, variations
 
+        output_dir = _guard_optional_path(output_dir, mode="write", purpose="variations output directory")
         src = source_notes
         if src is None and source_channel is not None:
             res = stage_and_run(

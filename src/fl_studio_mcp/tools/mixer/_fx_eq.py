@@ -11,7 +11,13 @@ from typing import Annotated, Any, Callable, Literal, Optional
 from mcp.server.mcpserver import Context
 from pydantic import Field
 
-from ._helpers import _get_ears_pro, _pkg
+from ... import path_guard
+from ._helpers import (
+    _get_ears_pro,
+    _guard_preset_arg_if_path_like,
+    _guard_resolved_preset_path,
+    _pkg,
+)
 
 # Fruity Parametric EQ 2 band-type switch positions for the shapes the fitter plans with.
 _EQ2_SHAPES = {"low_shelf": (5 / 7, "Low shelf"), "peaking": (6 / 7, "Peaking"), "high_shelf": (1.0, "High shelf")}
@@ -20,6 +26,20 @@ EQ2_WIDTH_NOTE = (
     "planned `bw_q` to its width knob. The next bounce measures the real curve either way."
 )
 _READBACK_NUMBER = re.compile(r"([-+]?\d+(?:[.,]\d+)?)\s*(k)?\s*(hz|db)\b", re.IGNORECASE)
+
+
+def _known_eq2_genre_profiles(ears_pro: Any) -> set[str]:
+    """Built-in EQ2 mastering genre profile names (resolved lazily without eager heavy imports)."""
+    names: set[str] = set()
+    for attr in ("GENRE_PROFILES", "PROFILE_NAMES"):
+        val = getattr(ears_pro, attr, None)
+        if val:
+            names.update(str(k).strip().lower() for k in val)
+    if not names:
+        from ... import mix_converge
+
+        names.update(str(k).strip().lower() for k in getattr(mix_converge, "GENRE_PROFILES", ()))
+    return names
 
 
 def _eq2_limiter_slots(client, track: int) -> dict[str, Any]:
@@ -321,6 +341,8 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
         from ...plugin_database import resolve, resolve_preset
 
         pkg = _pkg()
+        plugin = _guard_preset_arg_if_path_like(plugin, purpose="effect plugin") or ""
+        preset = _guard_preset_arg_if_path_like(preset, purpose="effect preset")
         if preset:
             preset_entry = resolve_preset(preset, plugin=plugin or None, kind="effect")
             entry_path = preset_entry.path
@@ -331,6 +353,7 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
             entry_path = entry.path
             entry_name = entry.name
             preset_meta = None
+        _guard_resolved_preset_path(entry_path, purpose="effect preset" if preset else "effect plugin")
         install = paths.fl_install_dir()
         client = pkg.get_client()
         fl_dir = str(install) if install else None
@@ -643,12 +666,16 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
         preset), and saves a scoped rollback checkpoint when `dry_run=False`.
         """
         pkg = _pkg()
+        effect = _guard_preset_arg_if_path_like(effect, purpose="send effect") or ""
+        preset = _guard_preset_arg_if_path_like(preset, purpose="send effect preset")
         client = pkg.get_client()
         plan = pkg.mix_macros.plan_send(
             client, source_tracks,
             return_track=return_track, effect=effect, preset=preset,
             send_level=send_level, name=name, color=color,
         )
+        if plan.get("ok") and isinstance(plan.get("effect"), dict) and plan["effect"].get("preset"):
+            _guard_resolved_preset_path(plan["effect"]["preset"], purpose="send effect preset")
         if not plan.get("ok") or dry_run:
             return {**plan, "dry_run": dry_run}
         checkpoint = pkg.mix_session.automatic_name("pre-send")
@@ -736,6 +763,20 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
         Loudness is LUFS. Needs the `[audio]` extra.
         """
         pkg = _pkg()
+        audio_path = str(path_guard.guard_path(audio_path, mode="read", purpose="master audio", allow_missing=True))
+        if isinstance(target, str):
+            known_profiles = _known_eq2_genre_profiles(_get_ears_pro())
+            if (
+                "\x00" in target
+                or any(ord(ch) < 0x20 for ch in target)
+                or not target.strip()
+                or target.strip().lower() not in known_profiles
+            ):
+                target = str(
+                    path_guard.guard_path(
+                        target, mode="read", purpose="target reference audio", allow_missing=True,
+                    )
+                )
         missing = pkg._audio_deps_error()
         if missing:
             return missing

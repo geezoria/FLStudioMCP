@@ -5,7 +5,9 @@ from __future__ import annotations
 import inspect
 import logging
 import os
+import re
 import threading
+from pathlib import Path
 from typing import Annotated, Any, Literal, Optional
 
 from mcp.server.mcpserver import Context
@@ -40,14 +42,19 @@ _RENDER_LOCK_POLL_SEC = 0.5
 REOPEN_CONFIRM_SEC = 15.0
 
 
+_FL_MACRO_PATH_RE = re.compile(r"^%(?:FLStudio[A-Za-z0-9_]*|Data)%(.*)$", re.IGNORECASE | re.DOTALL)
+
+
 def _guard_optional_path(
     raw: str | os.PathLike[str] | None,
     *,
     mode: Literal["read", "write"] = "read",
     purpose: str = "file",
-) -> None:
-    if raw is not None and (not isinstance(raw, str) or raw.strip()):
-        path_guard.guard_path(raw, mode=mode, purpose=purpose, allow_missing=True)
+) -> str | None:
+    if raw is None or (isinstance(raw, str) and raw == ""):
+        return None
+    path_guard.guard_path(raw, mode=mode, purpose=purpose, allow_missing=True)
+    return os.fspath(raw)
 
 
 def _guard_path_list(
@@ -62,6 +69,46 @@ def _guard_path_list(
         path_guard.guard_path(item, mode=mode, purpose=purpose, allow_missing=True)
 
 
+def _guard_fl_macro_or_path(
+    raw: str | os.PathLike[str],
+    *,
+    mode: Literal["read", "write"] = "read",
+    purpose: str = "channel sample",
+) -> None:
+    """Validate a path or FL Studio symbolic macro (`%FLStudio*` / `%Data%`).
+
+    Never blind-skips validation for FL macros: rejects NUL/control characters
+    (``ord(c) < 32``), whitespace-only strings, ``..`` segments across both ``/``
+    and ``\\``, ``:`` (drive/ADS), and UNC/double-slash prefixes.
+    """
+    if not isinstance(raw, str):
+        path_guard.guard_path(raw, mode=mode, purpose=purpose, allow_missing=True)
+        return
+    if "\x00" in raw:
+        raise ValueError(f"{purpose} path must not contain NUL bytes")
+    if any(ord(c) < 0x20 for c in raw):
+        raise ValueError(f"{purpose} path must not contain ASCII control characters")
+    stripped = raw.strip()
+    if not stripped:
+        raise ValueError(f"{purpose} path must not be empty")
+
+    if stripped.casefold().startswith(("%flstudio", "%data%")):
+        m = _FL_MACRO_PATH_RE.match(stripped)
+        if not m:
+            raise ValueError(f"Malformed FL Studio macro in {purpose} path: {raw!r}")
+        rest = m.group(1)
+        if rest.startswith(("\\\\", "//")) or "\\\\" in stripped or "//" in stripped:
+            raise ValueError(f"{purpose} macro path must not contain UNC or double-slash prefixes: {raw!r}")
+        if ":" in stripped:
+            raise ValueError(f"{purpose} macro path must not contain ':' (drive or alternate data stream): {raw!r}")
+        segments = re.split(r"[/\\]+", stripped)
+        if any(seg == ".." or seg.strip() == ".." for seg in segments):
+            raise ValueError(f"{purpose} macro path must not contain parent-directory traversal ('..'): {raw!r}")
+        return
+
+    path_guard.guard_path(raw, mode=mode, purpose=purpose, allow_missing=True)
+
+
 def _guard_channel_specs(channels: list[dict[str, Any]] | None) -> None:
     if not isinstance(channels, list):
         return
@@ -69,13 +116,10 @@ def _guard_channel_specs(channels: list[dict[str, Any]] | None) -> None:
         if not isinstance(ch, dict):
             continue
         sample_path = ch.get("sample_path")
-        if sample_path is not None and (not isinstance(sample_path, str) or sample_path.strip()):
-            # Allow FL Studio symbolic path macros like %FLStudioFactoryData%\... unless malformed.
-            is_fl_macro = isinstance(sample_path, str) and sample_path.strip().startswith(("%FLStudio", "%Data%"))
-            if not is_fl_macro or "\x00" in sample_path or any(ord(c) < 0x20 for c in sample_path):
-                path_guard.guard_path(sample_path, mode="read", purpose="channel sample", allow_missing=True)
+        if sample_path is not None and (not isinstance(sample_path, str) or sample_path != ""):
+            _guard_fl_macro_or_path(sample_path, mode="read", purpose="channel sample")
         patch_path = ch.get("patch_path")
-        if patch_path is not None and (not isinstance(patch_path, str) or patch_path.strip()):
+        if patch_path is not None and (not isinstance(patch_path, str) or patch_path != ""):
             path_guard.guard_path(patch_path, mode="read", purpose="channel patch", allow_missing=True)
 
 
@@ -84,12 +128,45 @@ def _guard_mixer_chains(mixer_chains: dict[str, Any] | None) -> None:
         return
     for spec in mixer_chains.values():
         if isinstance(spec, (str, os.PathLike)):
-            if not isinstance(spec, str) or spec.strip():
+            if not isinstance(spec, str) or spec != "":
                 path_guard.guard_path(spec, mode="read", purpose="mixer chain preset", allow_missing=True)
         elif isinstance(spec, dict):
             patch_path = spec.get("patch_path")
-            if patch_path is not None and (not isinstance(patch_path, str) or patch_path.strip()):
+            if patch_path is not None and (not isinstance(patch_path, str) or patch_path != ""):
                 path_guard.guard_path(patch_path, mode="read", purpose="mixer chain preset", allow_missing=True)
+
+
+def _guard_tx_paths(tx_id: str, *, mode: Literal["read", "write"]) -> None:
+    """Re-validate a pending transaction's project path and queued op paths against `path_guard`.
+
+    Ensures a transaction created or rehydrated before `FLMCP_ALLOWED_DIRS` was narrowed
+    cannot preview or commit outside the active allowlist.
+    """
+    with _TX_MANAGER._lock:
+        tx = _TX_MANAGER._txs.get(tx_id)
+        if tx is None:
+            return
+        tx_path = tx.path
+        ops_snapshot = list(tx.ops)
+
+    path_guard.guard_path(tx_path, mode=mode, purpose="project", allow_missing=True)
+    for entry in ops_snapshot:
+        if not isinstance(entry, dict):
+            continue
+        op = str(entry.get("op") or "")
+        payload = entry.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        if op == "add_channels" or "channels" in payload:
+            _guard_channel_specs(payload.get("channels"))
+        if "mixer_chains" in payload:
+            _guard_mixer_chains(payload.get("mixer_chains"))
+        if "patch_path" in payload:
+            _guard_optional_path(payload.get("patch_path"), mode="read", purpose=f"{op or 'tx'} patch")
+        if "sample_path" in payload:
+            sample_path = payload.get("sample_path")
+            if sample_path is not None and (not isinstance(sample_path, str) or sample_path != ""):
+                _guard_fl_macro_or_path(sample_path, mode="read", purpose=f"{op or 'tx'} sample")
 
 
 def _bridge_unavailable(exc: BaseException) -> bool:
@@ -306,10 +383,8 @@ def _record_planned_energy(curve: Any) -> bool:
 def _journal_entries(limit: int = 500, journal: Any = None) -> list[dict[str, Any]]:
     """Recent Action Journal entries: the server's live journal (`journal`, else this
     process's fallback journal), and only when that is empty the persisted one
-    (`FLMCP_JOURNAL_PATH`, else `default_journal_path()`)."""
-    import os
-    from pathlib import Path
-
+    (`FLMCP_JOURNAL_PATH`, else durable state `default_state_journal_path()`, else
+    `default_journal_path()`)."""
     from .. import action_journal
 
     entries: list[dict[str, Any]] = []
@@ -322,10 +397,30 @@ def _journal_entries(limit: int = 500, journal: Any = None) -> list[dict[str, An
         return entries
     try:
         env_path = os.environ.get(action_journal.JOURNAL_PATH_ENV, "").strip()
-        path = Path(env_path).expanduser() if env_path else action_journal.default_journal_path()
-        if path.is_file():
+        candidates: list[Path] = []
+        if env_path:
+            candidates.append(Path(os.path.expandvars(env_path)).expanduser())
+        else:
+            state_path_fn = getattr(action_journal, "default_state_journal_path", None)
+            state_path = Path(state_path_fn()) if callable(state_path_fn) else None
+            default_path = Path(action_journal.default_journal_path())
+            if state_store.env_requests_persistence():
+                if state_path is not None:
+                    candidates.append(state_path)
+                candidates.append(default_path)
+            else:
+                candidates.append(default_path)
+                if state_path is not None and state_path.is_file():
+                    candidates.append(state_path)
+        seen: set[Path] = set()
+        for path in candidates:
+            if path in seen or not path.is_file():
+                continue
+            seen.add(path)
             persisted = action_journal.ActionJournal(persist_path=path)
             entries = list(persisted.history(limit=limit).get("entries") or [])
+            if entries:
+                break
     except Exception:  # noqa: BLE001
         log.debug("persisted journal unavailable", exc_info=True)
     return entries
@@ -705,7 +800,7 @@ def register(tools: ToolRegistrar, journal: Any = None) -> None:
         from ..flp_writer import arrange_flp
 
         path_guard.guard_path(source_path, mode="read", purpose="source project", allow_missing=True)
-        _guard_optional_path(output_path, mode="write", purpose="output project")
+        output_path = _guard_optional_path(output_path, mode="write", purpose="output project")
         return arrange_flp(
             source_path,
             output_path,
@@ -830,7 +925,7 @@ def register(tools: ToolRegistrar, journal: Any = None) -> None:
         from ..flp_builder import build_flp
 
         path_guard.guard_path(output_path, mode="write", purpose="output project", allow_missing=True)
-        _guard_optional_path(source_path, mode="read", purpose="source project")
+        source_path = _guard_optional_path(source_path, mode="read", purpose="source project")
         _guard_channel_specs(channels)
         _guard_mixer_chains(mixer_chains)
         return build_flp(
@@ -1050,9 +1145,9 @@ def register(tools: ToolRegistrar, journal: Any = None) -> None:
             flp_path, path = path, None
         if path and output_path and path != output_path:
             raise ValueError("Specify only one output path")
-        destination = output_path or path
-        _guard_optional_path(flp_path, mode="read", purpose="project")
-        _guard_optional_path(destination, mode="write", purpose="render output")
+        destination = output_path if output_path is not None and output_path != "" else path
+        flp_path = _guard_optional_path(flp_path, mode="read", purpose="project")
+        destination = _guard_optional_path(destination, mode="write", purpose="render output")
         options: dict[str, Any] = {
             "formats": list(formats) if formats else None,
             "export_zip": bool(export_zip),
@@ -1191,7 +1286,7 @@ def register(tools: ToolRegistrar, journal: Any = None) -> None:
         with `project_tx_commit`, which archives every version under a hidden `.flmcp` folder so
         `project_version_rollback` can restore it. Does not modify the file yet.
         """
-        _guard_optional_path(project_path, mode="write", purpose="project")
+        project_path = _guard_optional_path(project_path, mode="write", purpose="project")
         path, error = _resolve_project_path(project_path)
         if error:
             return error
@@ -1273,6 +1368,7 @@ def register(tools: ToolRegistrar, journal: Any = None) -> None:
         Read-only: the project file and its version history are untouched. Use it before
         `project_tx_commit` to confirm added channels, patterns, clips, markers and tempo.
         """
+        _guard_tx_paths(tx_id, mode="read")
         return _TX_MANAGER.preview(tx_id)
 
     @tools.write("Commit FLP Transaction", destructive=True)
@@ -1301,6 +1397,7 @@ def register(tools: ToolRegistrar, journal: Any = None) -> None:
         Clients that support elicitation are asked to confirm first; a declined commit returns
         `error='not_confirmed'` and leaves the transaction open.
         """
+        _guard_tx_paths(tx_id, mode="write")
         summary = _tx_summary(tx_id) if ctx is not None else None
         if summary is not None:
             summary["allow_inplace_update"] = bool(allow_inplace_update)
@@ -1348,7 +1445,7 @@ def register(tools: ToolRegistrar, journal: Any = None) -> None:
 
         Read-only. Use the ids with `project_version_diff` and `project_version_rollback`.
         """
-        _guard_optional_path(project_path, mode="read", purpose="project")
+        project_path = _guard_optional_path(project_path, mode="read", purpose="project")
         path, error = _resolve_project_path(project_path)
         if error:
             return error
@@ -1376,7 +1473,7 @@ def register(tools: ToolRegistrar, journal: Any = None) -> None:
 
         Read-only; archived files are integrity-checked before diffing.
         """
-        _guard_optional_path(project_path, mode="read", purpose="project")
+        project_path = _guard_optional_path(project_path, mode="read", purpose="project")
         path, error = _resolve_project_path(project_path)
         if error:
             return error
@@ -1408,7 +1505,7 @@ def register(tools: ToolRegistrar, journal: Any = None) -> None:
         True only once FL confirms the load). Clients that support elicitation are asked to
         confirm first; a declined rollback returns `error='not_confirmed'` and changes nothing.
         """
-        _guard_optional_path(project_path, mode="write", purpose="project")
+        project_path = _guard_optional_path(project_path, mode="write", purpose="project")
         path, error = _resolve_project_path(project_path)
         if error:
             return error
@@ -1469,7 +1566,7 @@ def register(tools: ToolRegistrar, journal: Any = None) -> None:
         """
         from .. import project_memory
 
-        _guard_optional_path(flp_path, mode="read", purpose="project memory")
+        flp_path = _guard_optional_path(flp_path, mode="read", purpose="project memory")
         memory = project_memory.load_memory(flp_path, project_name=project_name)
         path = project_memory.memory_path(flp_path, project_name=project_name)
         result: dict[str, Any] = {"ok": True, "path": str(path), "exists": path.is_file(), "memory": memory}
@@ -1520,7 +1617,7 @@ def register(tools: ToolRegistrar, journal: Any = None) -> None:
         """
         from .. import project_memory
 
-        _guard_optional_path(flp_path, mode="write", purpose="project memory")
+        flp_path = _guard_optional_path(flp_path, mode="write", purpose="project memory")
         memory = project_memory.load_memory(flp_path, project_name=project_name)
         if memory.get("_read_error"):
             # Saving now would replace the unreadable (but maybe intact) file with a fresh memory.
@@ -1678,7 +1775,7 @@ def register(tools: ToolRegistrar, journal: Any = None) -> None:
 
         path_guard.guard_path(midi_path, mode="read", purpose="MIDI file", allow_missing=True)
         path_guard.guard_path(output_path, mode="write", purpose="output project", allow_missing=True)
-        _guard_optional_path(source_path, mode="read", purpose="source project")
+        source_path = _guard_optional_path(source_path, mode="read", purpose="source project")
         compile_kwargs: dict[str, Any] = {
             "source_path": source_path,
             "patch_mine_match": patch_mine_match,
@@ -1759,8 +1856,8 @@ def register(tools: ToolRegistrar, journal: Any = None) -> None:
             purpose="project",
             allow_missing=True,
         )
-        _guard_optional_path(reference_path, mode="read", purpose="reference audio")
-        _guard_optional_path(assets_dir, mode="write", purpose="assets directory")
+        reference_path = _guard_optional_path(reference_path, mode="read", purpose="reference audio")
+        assets_dir = _guard_optional_path(assets_dir, mode="write", purpose="assets directory")
         result = song_arranger.arrange_song_from_blueprint(
             project_path,
             blueprint=blueprint,
@@ -1779,6 +1876,7 @@ def register(tools: ToolRegistrar, journal: Any = None) -> None:
         result["energy_recorded"] = _record_planned_energy(result.get("planned_energy_curve"))
         tx_id = result.get("tx_id")
         if commit and tx_id and result.get("ok"):
+            _guard_tx_paths(tx_id, mode="write")
             commit_res = _TX_MANAGER.commit(
                 tx_id,
                 check_changed_fn=_changed_flag_check(),

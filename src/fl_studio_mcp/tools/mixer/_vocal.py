@@ -9,7 +9,7 @@ from typing import Annotated, Any, Callable, Literal
 
 from pydantic import Field
 
-from ._helpers import _pkg
+from ._helpers import _guard_optional_path, _pkg
 
 log = logging.getLogger(__name__)
 
@@ -75,6 +75,7 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
         per-stage verification results. Always preview with `dry_run=True` first.
         """
         pkg = _pkg()
+        audio_path = _guard_optional_path(audio_path, mode="read", purpose="vocal audio")
         if isinstance(track, bool) or track < 0:
             raise ValueError("track must be a mixer track index >= 0")
         if isinstance(measure_seconds, bool) or not math.isfinite(measure_seconds) or measure_seconds < 0.0 or measure_seconds > 30.0:
@@ -450,6 +451,8 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
         transport state in `finally`. Requires the `[audio]` extra.
         """
         pkg = _pkg()
+        vocal_audio_path = _guard_optional_path(vocal_audio_path, mode="read", purpose="vocal audio")
+        beat_audio_path = _guard_optional_path(beat_audio_path, mode="read", purpose="beat audio")
         missing = pkg._audio_deps_error()
         if missing:
             return missing

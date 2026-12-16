@@ -10,7 +10,8 @@ from typing import Annotated, Any, Callable, Literal
 from mcp.server.mcpserver import Context
 from pydantic import Field
 
-from ._helpers import _get_live_audio, _pkg
+from ... import path_guard
+from ._helpers import _get_live_audio, _guard_optional_path, _pkg
 
 log = logging.getLogger(__name__)
 
@@ -173,6 +174,7 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
         Always preview with `dry_run=True` first; requires `[audio]` extras for BS.1770 analysis.
         """
         pkg = _pkg()
+        reference_path = _guard_optional_path(reference_path, mode="read", purpose="reference audio")
         if not 1 <= max_iterations <= 4:
             raise ValueError("max_iterations must be between 1 and 4")
         if reference_path is not None and not Path(reference_path).is_file():
@@ -663,6 +665,7 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
         captures exist. Always preview with `dry_run=True` first; requires `[audio]` extra.
         """
         pkg = _pkg()
+        reference_path = _guard_optional_path(reference_path, mode="read", purpose="reference audio")
         missing = pkg._audio_deps_error()
         if missing:
             return missing
@@ -846,6 +849,9 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
         Requires the `[audio]` extra.
         """
         pkg = _pkg()
+        output_dir = str(
+            path_guard.guard_path(output_dir, mode="write", purpose="stems output directory", allow_missing=True)
+        )
         missing = pkg._audio_deps_error()
         if missing:
             return missing

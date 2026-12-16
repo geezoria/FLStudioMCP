@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 import re
 import tempfile
 import time
@@ -28,6 +29,18 @@ _LocationDesc = (
     "Where the plugin lives: 'channel' (Channel Rack instrument/generator, default) or "
     "'mixer' (Mixer FX slot, requires a valid 0-based `slot`)."
 )
+
+
+def _guard_optional_path(
+    raw: str | os.PathLike[str] | None,
+    *,
+    mode: Literal["read", "write"] = "read",
+    purpose: str = "file",
+) -> str | None:
+    if raw is None or (isinstance(raw, str) and raw == ""):
+        return None
+    path_guard.guard_path(raw, mode=mode, purpose=purpose, allow_missing=True)
+    return os.fspath(raw)
 
 
 def _ensure_pcm_wav(path: Path) -> Path:
@@ -928,8 +941,7 @@ def register(tools: ToolRegistrar) -> None:
         """
         from .. import session_console, variations
 
-        if output_dir is not None and (not isinstance(output_dir, str) or output_dir.strip()):
-            path_guard.guard_path(output_dir, mode="write", purpose="variations output directory", allow_missing=True)
+        output_dir = _guard_optional_path(output_dir, mode="write", purpose="variations output directory")
         if audition and (isinstance(audition_note, bool) or not 0 <= int(audition_note) <= 127):
             raise ValueError("audition_note must be a MIDI note between 0 and 127")
 

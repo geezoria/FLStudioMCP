@@ -46,9 +46,11 @@ def _guard_optional_path(
     *,
     mode: Literal["read", "write"] = "read",
     purpose: str = "file",
-) -> None:
-    if raw is not None and (not isinstance(raw, str) or raw.strip()):
-        path_guard.guard_path(raw, mode=mode, purpose=purpose, allow_missing=True)
+) -> str | None:
+    if raw is None or (isinstance(raw, str) and raw == ""):
+        return None
+    path_guard.guard_path(raw, mode=mode, purpose=purpose, allow_missing=True)
+    return os.fspath(raw)
 
 
 def _check_audio_deps(polyphonic: bool = False) -> str | None:
@@ -414,8 +416,8 @@ def register(tools: ToolRegistrar) -> None:
         """
         from ..live_audio import capture_live
 
-        _guard_optional_path(output_path, mode="write", purpose="capture output")
-        _guard_optional_path(reference_path, mode="read", purpose="reference audio")
+        output_path = _guard_optional_path(output_path, mode="write", purpose="capture output")
+        reference_path = _guard_optional_path(reference_path, mode="read", purpose="reference audio")
         if seconds < 0.5 or seconds > 60.0:
             raise ValueError("seconds must be between 0.5 and 60.0")
         if reference_path is not None and not os.path.isfile(reference_path):
@@ -533,7 +535,7 @@ def register(tools: ToolRegistrar) -> None:
         FL Studio project; requires the `[audio]` extra (`ok=False` if missing or file not found).
         """
         path_guard.guard_path(path, mode="read", purpose="audio file", allow_missing=True)
-        _guard_optional_path(output_dir, mode="write", purpose="slice output directory")
+        output_dir = _guard_optional_path(output_dir, mode="write", purpose="slice output directory")
         err = ensure_audio_deps()
         if err:
             return {"ok": False, "error": err}
@@ -926,7 +928,7 @@ def register(tools: ToolRegistrar) -> None:
         """
         from ..sample_library import search_samples
 
-        _guard_optional_path(similar_to, mode="read", purpose="reference sample")
+        similar_to = _guard_optional_path(similar_to, mode="read", purpose="reference sample")
         return search_samples(
             query=query,
             category=category,
@@ -977,7 +979,7 @@ def register(tools: ToolRegistrar) -> None:
         `project_flp_build`.
         """
         path_guard.guard_path(path, mode="read", purpose="audio file", allow_missing=True)
-        _guard_optional_path(output_dir, mode="write", purpose="stems output directory")
+        output_dir = _guard_optional_path(output_dir, mode="write", purpose="stems output directory")
         src_p = Path(path).expanduser()
         target_dir = Path(output_dir).expanduser() if output_dir is not None else src_p.parent / f"{src_p.stem}_stems"
 
@@ -1074,8 +1076,8 @@ def register(tools: ToolRegistrar) -> None:
         """
         path_guard.guard_path(audio_path, mode="read", purpose="audio file", allow_missing=True)
         path_guard.guard_path(output_flp, mode="write", purpose="output project", allow_missing=True)
-        _guard_optional_path(stems_dir, mode="write", purpose="stems output directory")
-        _guard_optional_path(patch_mine_808, mode="read", purpose="808 patch")
+        stems_dir = _guard_optional_path(stems_dir, mode="write", purpose="stems output directory")
+        patch_mine_808 = _guard_optional_path(patch_mine_808, mode="read", purpose="808 patch")
         conflict: list[str] | None = None
         if not dry_run:
             flp_p = Path(output_flp).expanduser()
@@ -1336,8 +1338,8 @@ def register(tools: ToolRegistrar) -> None:
         """
         from .. import kit_builder
 
-        _guard_optional_path(project_path, mode="write" if commit else "read", purpose="project")
-        _guard_optional_path(output_dir, mode="write", purpose="kit output directory")
+        project_path = _guard_optional_path(project_path, mode="write" if commit else "read", purpose="project")
+        output_dir = _guard_optional_path(output_dir, mode="write", purpose="kit output directory")
         return kit_builder.build_kit(
             style=style,
             key=key,
