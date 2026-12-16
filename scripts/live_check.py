@@ -2,6 +2,8 @@
 
     python scripts/live_check.py            # read-only tools only
     python scripts/live_check.py --write    # also edits, each one restored afterwards
+    python scripts/live_check.py --v11      # non-destructive v1.0 & v1.1 tool + resource checks
+    python scripts/live_check.py --audio    # live audio capture + capture_provenance check
 
 Run it on a scratch project. With --write it changes channel 0, mixer
 insert 1 and the last two inserts, playlist track 1, the tempo and the swing, then puts
@@ -15,12 +17,16 @@ Exit status: 0 when every check passed, 1 on a failure, 2 when FL isn't reachabl
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import logging
+import math
 import os
+import struct
 import sys
 import tempfile
 import time
+import wave
 from typing import Any
 from unittest.mock import patch
 
@@ -415,6 +421,238 @@ async def _same(coro, value) -> bool:
     return (got.upper() == value.upper()) if isinstance(got, str) and isinstance(value, str) else got == value
 
 
+def _has_audio_extra() -> bool:
+    return all(importlib.util.find_spec(pkg) is not None for pkg in ("numpy", "scipy", "soundfile"))
+
+
+def _write_preview_wav(path: str, *, seconds: float = 0.6, sample_rate: int = 44100) -> str:
+    """Write a short deterministic 16-bit stereo sine WAV using only the stdlib."""
+    frames = max(1, int(round(seconds * sample_rate)))
+    buf = bytearray()
+    step = 2.0 * math.pi * 440.0 / float(sample_rate)
+    for i in range(frames):
+        pcm = int(round(12000.0 * math.sin(step * i)))
+        buf.extend(struct.pack("<hh", pcm, pcm))
+    with wave.open(path, "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(bytes(buf))
+    return path
+
+
+async def _expect_resource(c: Check, uri: str, check, /, label: str | None = None) -> None:
+    """Read an MCP resource URI and verify its text/MIME payload."""
+    name = label or f"resource {uri}"
+    try:
+        res = await c.client.read_resource(uri)
+    except Exception as exc:  # noqa: BLE001
+        c.record(name, False, f"{type(exc).__name__}: {exc}")
+        return
+    contents = getattr(res, "contents", None) or []
+    if not contents:
+        c.record(name, False, "empty resource response")
+        return
+    first = contents[0]
+    text = getattr(first, "text", None) or ""
+    mime = getattr(first, "mime_type", None) or getattr(first, "mimeType", None) or ""
+    try:
+        ok = bool(check(text, mime))
+    except Exception as exc:  # noqa: BLE001
+        c.record(name, False, f"validator raised {type(exc).__name__}: {exc}")
+        return
+    c.record(name, ok, "" if ok else f"unexpected resource content (mime={mime!r}, len={len(text)})")
+
+
+def _valid_json_dict(text: str, required_keys: tuple[str, ...] = ()) -> bool:
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return False
+    return isinstance(data, dict) and all(k in data for k in required_keys)
+
+
+async def v11_checks(c: Check) -> None:
+    """Non-destructive live checks of v1.0 & v1.1 tools and MCP resources."""
+    setup = await c.call("fl_setup", action="check")
+    if "_error" in setup:
+        c.record("v11 fl_setup(check)", False, setup["_error"].splitlines()[0])
+    elif isinstance(setup.get("checks"), dict) and isinstance(setup.get("issues"), list):
+        c.record(
+            "v11 fl_setup(check)",
+            True,
+            f"{len(setup['checks'])} checks, {len(setup['issues'])} issues",
+        )
+    else:
+        c.record("v11 fl_setup(check)", False, "unexpected result: " + json.dumps(setup)[:120])
+
+    await c.expect(
+        "fl_job_list",
+        lambda d: d.get("ok") is True and isinstance(d.get("jobs"), list),
+        label="v11 fl_job_list",
+    )
+    await c.expect(
+        "fl_take_list",
+        lambda d: d.get("ok") is True and isinstance(d.get("takes"), list),
+        label="v11 fl_take_list",
+    )
+    await c.expect(
+        "project_style_dna",
+        lambda d: d.get("ok") is True and isinstance(d.get("profile"), dict),
+        label="v11 project_style_dna(profile_get)",
+        action="profile_get",
+    )
+    await c.expect(
+        "project_memory_get",
+        lambda d: d.get("ok") is True and isinstance(d.get("memory"), dict),
+        label="v11 project_memory_get",
+        auto_populate=False,
+    )
+    await c.expect(
+        "mixer_diagnose",
+        lambda d: isinstance(d.get("findings"), list),
+        label="v11 mixer_diagnose",
+        listen_seconds=1,
+    )
+
+    # Preview-only / dry-run checks for mixing & mastering chains.
+    bal = await c.call("mixer_balance", dry_run=True, seconds=0.5, strict_fl_only=False)
+    if "_error" in bal:
+        c.record("v11 mixer_balance(dry_run)", False, bal["_error"].splitlines()[0])
+    elif bal.get("ok") is False:
+        reason = str(bal.get("error") or bal.get("hint") or bal)
+        low = reason.lower()
+        na_reasons = (
+            *NOT_SUPPORTED,
+            "missing optional audio",
+            "no active mixer tracks with recognized",
+            "loopback",
+            "[audio]",
+        )
+        c.record("v11 mixer_balance(dry_run)", False, reason, "N/A" if any(s in low for s in na_reasons) else None)
+    elif bal.get("dry_run") is True and bal.get("applied") is False:
+        c.record("v11 mixer_balance(dry_run)", True)
+    else:
+        c.record("v11 mixer_balance(dry_run)", False, "unexpected result: " + json.dumps(bal)[:120])
+
+    await c.expect(
+        "mixer_vocal_chain",
+        lambda d: d.get("ok") is True and d.get("dry_run") is True and d.get("applied") is False
+        and isinstance(d.get("chain"), list),
+        label="v11 mixer_vocal_chain(dry_run)",
+        track=1,
+        dry_run=True,
+    )
+
+    with tempfile.TemporaryDirectory(prefix="flmcp-v11-") as td:
+        wav_path = _write_preview_wav(os.path.join(td, "master_preview.wav"))
+        eq2 = await c.call("mixer_fit_eq2_master", audio_path=wav_path, target="streaming_pop", apply=False)
+        if "_error" in eq2:
+            c.record("v11 mixer_fit_eq2_master(preview)", False, eq2["_error"].splitlines()[0])
+        elif eq2.get("ok") is False:
+            reason = str(eq2.get("error") or eq2)
+            missing_audio = "audio" in reason.lower() or any(s in reason.lower() for s in NOT_SUPPORTED)
+            c.record("v11 mixer_fit_eq2_master(preview)", False, reason, "N/A" if missing_audio else None)
+        elif isinstance(eq2.get("eq"), dict) and isinstance(eq2.get("limiter"), dict):
+            c.record("v11 mixer_fit_eq2_master(preview)", True)
+        else:
+            c.record("v11 mixer_fit_eq2_master(preview)", False, "unexpected result: " + json.dumps(eq2)[:120])
+
+        await c.expect(
+            "audio_build_kit",
+            lambda d: d.get("ok") is True and d.get("style") == "trap" and isinstance(d.get("slots"), list),
+            label="v11 audio_build_kit(commit=False)",
+            style="trap",
+            prefer_local_samples=False,
+            output_dir=os.path.join(td, "kit"),
+            preview_wav=True,
+            commit=False,
+        )
+
+    await c.expect(
+        "fl_history",
+        lambda d: isinstance(d.get("entries"), list) and isinstance(d.get("total_recorded"), int),
+        label="v11 fl_history",
+    )
+    await c.expect(
+        "fl_run_benchmark",
+        lambda d: d.get("ok") is True and d.get("total", 0) > 0 and d.get("passed") == d.get("total"),
+        label="v11 fl_run_benchmark(discovery)",
+        categories=["discovery"],
+    )
+
+    await _expect_resource(
+        c,
+        "ui://flmcp/session-console",
+        lambda text, mime: "<html" in text.lower() and mime.startswith("text/html"),
+        label="v11 resource session-console",
+    )
+    await _expect_resource(
+        c,
+        "fl://profile",
+        lambda text, _mime: _valid_json_dict(text),
+        label="v11 resource fl://profile",
+    )
+    await _expect_resource(
+        c,
+        "fl://telemetry",
+        lambda text, _mime: _valid_json_dict(text, ("jobs", "active_job_count")),
+        label="v11 resource fl://telemetry",
+    )
+
+
+async def audio_checks(c: Check) -> None:
+    """Exercise live audio loopback discovery and mixer_listen with capture_provenance validation."""
+    await c.expect(
+        "audio_list_loopback_devices",
+        lambda d: d.get("ok") is True and "platform" in d,
+        label="audio loopback devices",
+    )
+    if not _has_audio_extra():
+        c.record(
+            "audio mixer_listen",
+            False,
+            'skipped: [audio] extra not installed (pip install "flmcp-studio[audio]")',
+            "N/A",
+        )
+        return
+
+    res = await c.call("mixer_listen", seconds=1.0, include_media=False)
+    if "_error" in res:
+        c.record("audio mixer_listen", False, res["_error"].splitlines()[0])
+        return
+    if res.get("ok") is False:
+        reason = str(res.get("error") or res.get("hint") or res)
+        unsupported = any(s in reason.lower() for s in (*NOT_SUPPORTED, "missing optional audio", "[audio]"))
+        c.record("audio mixer_listen", False, reason, "N/A" if unsupported else None)
+        return
+
+    loudness_ok = isinstance(res.get("loudness"), dict) and "sample_rate" in res["loudness"]
+    c.record("audio mixer_listen", loudness_ok, "" if loudness_ok else "missing loudness report")
+
+    prov = res.get("capture_provenance")
+    if not isinstance(prov, dict):
+        prov = (res.get("capture") or {}).get("capture_provenance")
+    sig = prov.get("signal_quality") if isinstance(prov, dict) else None
+    prov_ok = (
+        isinstance(prov, dict)
+        and isinstance(prov.get("backend"), str)
+        and bool(prov["backend"])
+        and isinstance(prov.get("isolated_to_fl"), bool)
+        and isinstance(prov.get("fallback_used"), bool)
+        and isinstance(sig, dict)
+        and "silence_ratio" in sig
+        and isinstance(sig.get("usable"), bool)
+    )
+    detail = (
+        f"backend={prov.get('backend')} isolated={prov.get('isolated_to_fl')} "
+        f"fallback={prov.get('fallback_used')} usable={sig.get('usable') if isinstance(sig, dict) else None}"
+        if isinstance(prov, dict)
+        else "capture_provenance missing"
+    )
+    c.record("audio capture_provenance", prov_ok, detail)
+
+
 async def main(args: argparse.Namespace) -> int:
     os.environ["FLMCP_TOOLSETS"] = "all"
     os.environ.pop("FLMCP_DISABLE_TOOLS", None)
@@ -455,6 +693,10 @@ async def main(args: argparse.Namespace) -> int:
                 sections=[{"name": "A", "bars": 2, "patterns": [1]}],
                 dry_run=True,
             )
+        if args.v11:
+            await v11_checks(c)
+        if args.audio:
+            await audio_checks(c)
         if args.write:
             await mixing_roundtrip(c)
             await writes(c, seen)
@@ -479,6 +721,8 @@ async def main(args: argparse.Namespace) -> int:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--write", action="store_true", help="also run edits (restored afterwards)")
+    parser.add_argument("--v11", action="store_true", help="also run non-destructive v1.0 & v1.1 tool and resource checks")
+    parser.add_argument("--audio", action="store_true", help="also run live loopback capture and capture_provenance checks")
     parser.add_argument("--flp", help="also inspect a saved .flp offline")
     parser.add_argument("--channel", type=int, help="0-based channel for the piano-roll checks")
     parser.add_argument("--verbose", action="store_true", help="show the server's log, tracebacks included")
