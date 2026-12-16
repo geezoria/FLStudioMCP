@@ -11,13 +11,16 @@ from pydantic import Field
 
 _START = (
     "Start with fl_ping. In the default `compact` mode, call the matching domain router "
-    "(e.g. fl_mixer, fl_piano_roll, fl_compose, fl_project) using the short action name from "
+    "(e.g. fl_mixer, fl_piano_roll, fl_compose, fl_flp, fl_project) using the short action name from "
     "its `enum` (strip the domain prefix, e.g. `mixer_diagnose` -> `fl_mixer(action='diagnose')`). "
+    "Offline `.flp` inspection, compilation, transactions, versions, project memory and Style DNA "
+    "route through `fl_flp` in compact mode (e.g. `fl_flp(action='inspect_flp')`, "
+    "`fl_flp(action='tx_begin')`, `fl_flp(action='memory_get')`). "
     "Non-discovery `fl_*` meta tools (`fl_setup`, `fl_job_*`, `fl_take_*`, `fl_history`, "
     "`fl_rollback`, `fl_session_console`) route through `fl_project` in default compact mode "
     "(e.g. `fl_project(action='setup', args={'action': 'check'})`). "
     "Audio-side `gen_*` and `song_*` tools (DnB flips, melody transcription) route through "
-    "fl_audio, not fl_compose: fl_search_tools reports each tool's `router` and `router_action`. "
+    "fl_audio, not fl_compose: fl_search_tools reports each tool's `router`, `router_action` and `args`. "
     "Use fl_search_tools / fl_enable_toolsets to inspect or load flat typed tools. "
     "If a required tool is unavailable, use fl_list_toolsets to inspect active groups. "
     "Follow the workflow using the available tools and report any step you could not verify.\n\n"
@@ -234,7 +237,8 @@ def register(mcp: MCPServer) -> None:
     ) -> str:
         """Plan an offline arrangement edit as one previewed, versioned FLP transaction."""
         return _START + dedent(f"""\
-            Edit the saved project `{project_path}` to {goal}, as one reversible transaction.
+            Edit the saved project `{project_path}` to {goal}, as one reversible transaction
+            (in default compact mode, these offline `.flp` actions route through `fl_flp`).
 
             1. Call project_memory_get for this project and respect saved track roles,
                preferences and past decisions. Call project_inspect_flp to map patterns,
@@ -377,7 +381,8 @@ def register(mcp: MCPServer) -> None:
                    sections and bar lengths for me before arranging.""")
             source = f"the {template} template"
         return _START + step1 + "\n" + dedent(f"""            2. Call project_memory_get for `{project_path}` and project_inspect_flp to map
-               the existing patterns and playlist tracks. Then call project_arrange_song on
+               the existing patterns and playlist tracks (in compact mode, route offline `.flp`,
+               transaction, version and memory actions through `fl_flp`). Then call project_arrange_song on
                `{project_path}` following {source}. It stages the arrangement as an offline
                transaction and returns its tx_id.
             3. Review the energy curve in the Session Console (fl_session_console) with me
@@ -406,7 +411,9 @@ def register(mcp: MCPServer) -> None:
                mode: `fl_project(action='setup', args={'action': 'fix'})`) will change,
                ask me first, then run it. Some fixes need FL Studio closed or restarted;
                tell me exactly when to close and start it again.
-            4. Call fl_ping again and report the capabilities it lists. If audio tools
+            4. Call fl_ping again (and optionally run `fl_setup` with `action='self_test'`,
+               compact: `fl_project(action='setup', args={'action': 'self_test'})`, to verify
+               the live end-to-end chain) and report the capabilities it lists. If audio tools
                (loudness, live listening, reference matching, stems) are unavailable,
                explain that they need the optional [audio] extra:
                `pip install "flmcp-studio[audio]"` (or `uvx --with "flmcp-studio[audio]" flmcp`,

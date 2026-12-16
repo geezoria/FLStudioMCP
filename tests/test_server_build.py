@@ -213,7 +213,7 @@ def test_mcp_prompts_list_and_render():
 @pytest.mark.parametrize(
     ("selection", "disabled", "count", "present", "absent"),
     [
-        ("compact", "", 14, {"fl_mixer", "fl_piano_roll", "fl_project", "fl_compose", "fl_search_tools", "fl_enable_toolsets"},
+        ("compact", "", 15, {"fl_mixer", "fl_piano_roll", "fl_flp", "fl_project", "fl_compose", "fl_search_tools", "fl_enable_toolsets"},
          {"mixer_set_volume", "gen_emit_bassline", "project_new"}),
         ("lean", "", 64, {"gen_emit_bassline", "gen_compose_companion", "gen_compose_variations", "piano_roll_read", "mixer_set_volume", "mixer_listen", "plugin_search_presets", "fl_history", "fl_rollback",
                           "project_memory_get", "project_memory_update"},
@@ -709,7 +709,7 @@ def test_organize_checkpoint_restores_tracks_and_channel_assignments(tmp_path, m
     assert client.channels[0]["fx_track"] == 1  # The old checkpoint had no channel data.
 
 
-@pytest.mark.parametrize("toolsets, rollback_tool", [("all", "project_version_rollback"), ("compact", "fl_project")])
+@pytest.mark.parametrize("toolsets, rollback_tool", [("all", "project_version_rollback"), ("compact", "fl_flp")])
 def test_session_console_resource_is_csp_hardened(monkeypatch, toolsets, rollback_tool):
     monkeypatch.setenv("FLMCP_TOOLSETS", toolsets)
 

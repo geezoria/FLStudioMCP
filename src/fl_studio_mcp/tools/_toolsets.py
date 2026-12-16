@@ -18,6 +18,7 @@ from ._compact import (
     COMPACT_ROUTER_NAMES,
     ROUTER_DEFS,
     build_router_lookup,
+    compact_args_schema,
     compact_params,
     register_compact_routers,
 )
@@ -44,7 +45,7 @@ GROUPS = (
 )
 
 PRESETS = {
-    "compact": "10 domain router tools + 4 discovery tools = 14 tools (~7k tokens, 90% smaller; default)",
+    "compact": "11 domain router tools + 4 discovery tools = 15 tools (~7k tokens, >90% smaller; default)",
     "all": "Every supported flat tool group (273 individual typed tools)",
     "unsupported": "Opt in to legacy placeholders for actions the public API cannot perform",
     "mix": "Playback, mixer and plugin controls, live listening, checkpoints and reference mastering",
@@ -168,7 +169,7 @@ def register(mcp: MCPServer, *, journal: ActionJournal | None = None) -> None:
             "disabled_tools": sorted(disabled & (known_tools | set(COMPACT_ROUTER_NAMES))),
             "enabled_tool_count": sum(d["enabled_count"] for d in group_map.values()),
             "configuration": (
-                "Defaults to 'compact' (10 domain routers + 4 discovery tools = 14 tools, ~7k tokens). "
+                "Defaults to 'compact' (11 domain routers + 4 discovery tools = 15 tools, ~7k tokens). "
                 "Set FLMCP_TOOLSETS to a comma-separated list of groups or presets (e.g. 'all', 'mix', "
                 "'lean', 'core', 'mixer,piano_roll'), or call fl_enable_toolsets at runtime. Selections "
                 "combine. Use all,unsupported to include legacy placeholders. fl_ping, fl_list_toolsets, "
@@ -228,6 +229,7 @@ def register(mcp: MCPServer, *, journal: ActionJournal | None = None) -> None:
                     row["blocked_by_env"] = True
                 if include_params:
                     row["params"] = compact_params(spec)
+                    row["args"] = compact_args_schema(spec, max_optional=12)
                 if not q_norm:
                     rank = 2
                 elif name_low == q_norm:

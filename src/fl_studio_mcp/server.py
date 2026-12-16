@@ -21,7 +21,7 @@ from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
 from mcp.server.mcpserver import MCPServer
 from mcp.types import CallToolResult, TextContent
 
-from . import __version__, action_journal, prompts, session_console
+from . import __version__, action_journal, prompts, session_console, state_store
 from .action_journal import ActionJournal
 from .resources import project as r_project
 from .tools import _toolsets, meta
@@ -103,6 +103,11 @@ _ROUTER_PREFIXES: dict[str, tuple[str, ...]] = {r.name: r.prefixes for r in ROUT
 
 
 def _is_non_blocking_setup(args: Any) -> bool:
+    """Only read-only offline `fl_setup(action='check')` skips `fl_state_lock`.
+
+    `self_test` pings the live bridge (and optionally tests the Piano Roll), and
+    mutating setup actions write scripts/registry, so all of them stay serialized.
+    """
     if not isinstance(args, dict):
         return True
     action = args.get("action")
@@ -213,23 +218,64 @@ def _record_call_outcome(journal: ActionJournal, name: str, args: Any, outcome: 
 
 
 _TRUTHY = {"1", "true", "yes", "on"}
+_FALSY = {"0", "false", "no", "off"}
+
+
+def _configure_durable_state() -> bool:
+    """Configure durable on-disk state managers when requested via `FLMCP_STATE_DIR` or `FLMCP_PERSIST_STATE`."""
+    if not state_store.env_requests_persistence():
+        return False
+    from . import flp_transaction, job_manager, variations
+    from .tools import project as project_tools
+
+    variations.configure_takes_store(persist=True)
+    job_manager.configure_job_manager(persist=True)
+    project_tools._TX_MANAGER = flp_transaction.default_manager(persist_pending=True)
+    return True
 
 
 def _make_journal() -> ActionJournal:
-    """In-memory journal by default; persisted when the env asks and the API allows it."""
-    persist = os.environ.get("FLMCP_JOURNAL_PERSIST", "").strip().lower() in _TRUTHY
+    """In-memory journal by default; persisted when durable state or journal env opts in."""
+    raw_persist = os.environ.get("FLMCP_JOURNAL_PERSIST", "").strip().lower()
     explicit = os.environ.get("FLMCP_JOURNAL_PATH", "").strip()
-    default_path_fn = getattr(action_journal, "default_journal_path", None)
-    if not (persist or explicit) or default_path_fn is None:
+    jp_disabled = raw_persist in _FALSY
+    jp_enabled = raw_persist in _TRUTHY
+    state_persist = state_store.env_requests_persistence()
+
+    if jp_disabled and not explicit:
         return ActionJournal(persist=False)
+
+    use_state_path = False
+    if explicit:
+        path: Any = explicit
+    elif state_persist:
+        path_fn = getattr(action_journal, "default_state_journal_path", None) or getattr(
+            action_journal, "default_journal_path", None,
+        )
+        if path_fn is None:
+            return ActionJournal(persist=False)
+        path = path_fn()
+        use_state_path = True
+    elif jp_enabled:
+        default_path_fn = getattr(action_journal, "default_journal_path", None)
+        if default_path_fn is None:
+            return ActionJournal(persist=False)
+        path = default_path_fn()
+    else:
+        return ActionJournal(persist=False)
+
     try:
-        path = explicit or default_path_fn()
         params = inspect.signature(ActionJournal).parameters
         key = next((k for k in ("path", "persist_path", "journal_path") if k in params), None)
         if key is None:
             log.warning("ActionJournal has no path parameter; journal stays in memory")
             return ActionJournal(persist=False)
-        return ActionJournal(**{key: path})
+        kwargs: dict[str, Any] = {key: path}
+        if use_state_path and "max_age_sec" in params:
+            ttl = getattr(action_journal, "DEFAULT_JOURNAL_TTL_SEC", None)
+            if ttl is not None:
+                kwargs["max_age_sec"] = ttl
+        return ActionJournal(**kwargs)
     except Exception as exc:  # never let a bad journal path stop the server
         log.warning("journal persistence disabled: %s", exc)
         return ActionJournal(persist=False)
@@ -249,7 +295,7 @@ def _register_session_console(mcp: MCPServer) -> None:
     )
     async def session_console_resource() -> str:
         names = {t.name for t in await mcp.list_tools()}
-        compact = "fl_project" in names
+        compact = "fl_project" in names or "fl_flp" in names
         initial_state: dict[str, Any] = {
             "tools": meta.console_tool_names(compact),
             "tool_actions": meta.console_tool_actions(compact),
@@ -319,6 +365,7 @@ def _register_live_resources(mcp: MCPServer) -> None:
 
 
 def build_app() -> MCPServer:
+    _configure_durable_state()
     fl_state_lock = Lock()
     journal = _make_journal()
 
@@ -381,13 +428,13 @@ def build_app() -> MCPServer:
             "Call fl_ping first to verify bridge health and piano-roll script availability. "
             "The fLMCP Bridge controller script must be enabled in FL Studio (Options > MIDI Settings, "
             "controller type 'fLMCP Bridge'). By default (`FLMCP_TOOLSETS=compact`), fLMCP exposes "
-            "14 tools: 4 discovery tools (`fl_ping`, `fl_list_toolsets`, `fl_search_tools`, "
-            "`fl_enable_toolsets`) and 10 domain routers (`fl_transport`, `fl_patterns`, `fl_channels`, "
+            "15 tools: 4 discovery tools (`fl_ping`, `fl_list_toolsets`, `fl_search_tools`, "
+            "`fl_enable_toolsets`) and 11 domain routers (`fl_transport`, `fl_patterns`, `fl_channels`, "
             "`fl_mixer`, `fl_plugins`, `fl_piano_roll`, `fl_playlist`, `fl_compose`, `fl_audio`, "
-            "`fl_project`) covering the full catalog. Call any router with `action='help'` for "
-            "exact parameter signatures, use `fl_search_tools` to find actions + router targets across "
-            "every capability, or call `fl_enable_toolsets` to load individual flat typed tools "
-            "(or set `FLMCP_TOOLSETS=all`, `mix`, `lean`, or `core`).\n\n"
+            "`fl_flp`, `fl_project`) covering the full catalog. Call any router with `action='help'` for "
+            "exact parameter signatures, use `fl_search_tools` to find actions, typed `args` schemas, "
+            "and router targets across every capability, or call `fl_enable_toolsets` to load individual "
+            "flat typed tools (or set `FLMCP_TOOLSETS=all`, `mix`, `lean`, or `core`).\n\n"
             "Index conventions: Channel Rack indices are global and 0-based; Pattern numbers are 1-based; "
             "Mixer track 0 is Master and inserts start at 1; FX slots are 0-based (0..N-1 per track: 10 on FL <2026.2, dynamic up to 25 on FL 2026.2+); Playlist track "
             "lanes are 1-based. Start with `fl_project(action='snapshot')` (or `project_snapshot` in flat mode) "
@@ -406,33 +453,33 @@ def build_app() -> MCPServer:
             "Read back target state after writes.\n\n"
             "Known FL Studio scripting API boundaries: live scripts cannot place/delete Playlist clips, "
             "read live marker bar coordinates, load Channel Rack instruments, or force pattern-only/stem "
-            "CLI exports. Use `fl_project` `inspect_flp`, `audit_flp`, `diff_flp`, `flp_arrange`, and "
+            "CLI exports. Use `fl_flp` `inspect_flp`, `audit_flp`, `diff_flp`, `flp_arrange`, and "
             "`flp_build` offline on `.flp` files for clips/markers/channels, `fl_audio` `separate_stems` / "
             "`remix_to_flp` for 4-stem separation and offline remix compilation, `fl_project` "
             "`show_picker(mode='plugin')` for live instrument loading, and FL's Export dialog for live stems.\n\n"
-            "v1.0 workflows: at session start read `fl_project(action='memory_get')` and save track roles, "
-            "preferences and decisions with `memory_update`. Batch structural offline `.flp` edits (clips, "
-            "grafted synths/FX chains, automation clips) as `tx_begin` -> `tx_queue` -> `tx_preview` -> "
+            "v1.0 workflows: at session start read `fl_flp(action='memory_get')` and save track roles, "
+            "preferences and decisions with `fl_flp(action='memory_update')`. Batch structural offline `.flp` edits (clips, "
+            "grafted synths/FX chains, automation clips) via `fl_flp` as `tx_begin` -> `tx_queue` -> `tx_preview` -> "
             "`tx_commit` (confirm with the user before committing), and use `versions` / `version_diff` / "
             "`version_rollback` to compare or undo commits. For real instrument/FX sounds offline, index once "
             "with `fl_plugins(action='patch_mine_index')`, find presets with `patch_mine_search`, and graft "
-            "them in `flp_build` or `tx_queue`. For closed-loop mastering and section checks use `fl_mixer` "
+            "them in `fl_flp` (`flp_build` or `tx_queue`). For closed-loop mastering and section checks use `fl_mixer` "
             "`fit_eq2_master` and `analyze_sections`; for royalty-free drums/808s use `fl_audio` "
             "`synthesize_oneshot` and `transcribe_drums`; for `.fsc` scores use `fl_piano_roll` `export_fsc` / "
             "`import_fsc`. On Windows 10 2004+/11, live capture isolates FL Studio's audio via `wasapi_process` "
             "loopback. Inspect the Session Console state with `fl_project(action='session_console')` (or open "
             "`ui://flmcp/session-console`).\n\n"
-            "v1.1: `fl_ping` also returns a `capabilities` report; diagnose or repair the install from chat "
-            "with `fl_setup` (`check`, `fix`, `install_bridge`, `update_bridge`; `dry_run=true` previews). "
-            "Audio tools attach rich media (images, short audio clips) and the Session Console plays A/B "
-            "audio. Long jobs run in the background: poll `fl_job_list` / `fl_job_status`, wait with "
-            "`fl_job_result`, stop with `fl_job_cancel`. Variation batches produce takes: list them with "
-            "`fl_take_list`, resolve with `fl_take_keep` / `fl_take_discard` (in compact mode these are "
-            "`fl_project` actions `setup`, `job_*`, `take_*`). Read `fl://profile` (Producer Style DNA, build it "
-            "with `project_style_dna`) and `fl://telemetry` (loudness/energy plus jobs). Offline FLP edits "
-            "support linked automation clips and mixer routing; also see `mixer_balance`, "
-            "`mixer_bounce_stems`, `mixer_vocal_chain`, `project_midi_to_flp`, `project_arrange_song` and "
-            "`audio_build_kit`."
+            "v1.1/v1.2: `fl_ping` also returns a `capabilities` report; diagnose, repair or live self-test "
+            "the install from chat with `fl_setup` (`check`, `fix`, `install_bridge`, `update_bridge`, "
+            "`self_test`; `dry_run=true` previews). Audio tools attach rich media (images, short audio clips) "
+            "and the Session Console plays A/B audio. Long jobs run in the background: poll `fl_job_list` / "
+            "`fl_job_status`, wait with `fl_job_result`, stop with `fl_job_cancel`. Variation batches produce "
+            "takes: list them with `fl_take_list`, resolve with `fl_take_keep` / `fl_take_discard` (in "
+            "compact mode these are `fl_project` actions `setup`, `job_*`, `take_*`). Read `fl://profile` "
+            "(Producer Style DNA, build it with `fl_flp(action='style_dna')` / `project_style_dna`) and "
+            "`fl://telemetry` (loudness/energy plus jobs). Offline FLP edits via `fl_flp` support linked "
+            "automation clips and mixer routing; also see `mixer_balance`, `mixer_bounce_stems`, "
+            "`mixer_vocal_chain`, `project_midi_to_flp`, `project_arrange_song` and `audio_build_kit`."
         ),
         middleware=[serialize_fl_calls],
     )
@@ -448,6 +495,7 @@ def build_app() -> MCPServer:
 
 
 def main() -> None:
+    os.environ.setdefault(state_store.PERSIST_STATE_ENV, "1")
     app = build_app()
     if sys.platform == "darwin":
         from .bridge_client import get_client

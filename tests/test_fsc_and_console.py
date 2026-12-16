@@ -714,8 +714,8 @@ def test_console_js_resolves_compact_and_flat_tool_payloads(tmp_path):
             refresh = {"name": "fl_project", "arguments": {"action": "session_console", "args": path}}
             assert out["calls"] == [
                 refresh,
-                {"name": "fl_project", "arguments": {"action": "version_diff", "args": {**path, "version_a": "v0001", "version_b": "v0002"}}},
-                {"name": "fl_project", "arguments": {"action": "version_rollback", "args": {**path, "version_id": "v0002"}}},
+                {"name": "fl_flp", "arguments": {"action": "version_diff", "args": {**path, "version_a": "v0001", "version_b": "v0002"}}},
+                {"name": "fl_flp", "arguments": {"action": "version_rollback", "args": {**path, "version_id": "v0002"}}},
                 refresh,
                 {"name": "fl_plugins", "arguments": {"action": "patch_morph", "args": morph_args}},
                 {"name": "fl_project", "arguments": {"action": "rollback", "args": {"steps": 1, "dry_run": False}}},

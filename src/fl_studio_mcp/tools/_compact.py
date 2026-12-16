@@ -1,9 +1,10 @@
 """Compact domain router tools (default `FLMCP_TOOLSETS=compact`).
 
-Collapses the full 273-tool catalog into 10 domain router tools plus the 4 core
-discovery tools (14 tools total, ~7.6k tokens instead of ~85k — 90% smaller), while preserving
-strict Pydantic argument validation, JSON Schema `enum` discovery, accurate MCP
-annotations, `ToolError` reporting, rich MCP media attachments, and session action journaling.
+Collapses the full 273-tool catalog into 11 domain router tools plus the 4 core
+discovery tools (15 tools total, ~7k tokens instead of ~109k — >93% smaller), while preserving
+strict Pydantic argument validation, canonical parameter aliasing, self-healing error messages,
+JSON Schema `enum` discovery, accurate MCP annotations, `ToolError` reporting, rich MCP media
+attachments, and session action journaling.
 """
 
 from __future__ import annotations
@@ -12,14 +13,15 @@ import inspect
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Annotated, Any
+from types import UnionType
+from typing import Annotated, Any, Literal, Union, get_args, get_origin, get_type_hints
 
 from anyio import to_thread
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.mcpserver.tools.base import Tool
 from mcp.types import CallToolResult, ToolAnnotations
-from pydantic import Field
+from pydantic import Field, ValidationError
 
 from .. import mcp_ux
 from ..action_journal import ActionJournal
@@ -39,6 +41,7 @@ class RouterDef:
     groups: tuple[str, ...]
     prefixes: tuple[str, ...]
     selector: Callable[[ToolSpec], bool]
+    passthrough_selector: Callable[[ToolSpec], bool] | None = None
 
 
 _DISCOVERY_NAMES = frozenset({
@@ -48,30 +51,77 @@ _DISCOVERY_NAMES = frozenset({
     "fl_enable_toolsets",
 })
 
+_FLP_TOOL_NAMES = frozenset({
+    "project_inspect_flp",
+    "project_audit_flp",
+    "project_diff_flp",
+    "project_flp_arrange",
+    "project_flp_build",
+    "project_flp_add_automation",
+    "project_midi_to_flp",
+    "project_arrange_song",
+    "project_tx_begin",
+    "project_tx_queue",
+    "project_tx_preview",
+    "project_tx_commit",
+    "project_tx_abort",
+    "project_versions",
+    "project_version_diff",
+    "project_version_rollback",
+    "project_memory_get",
+    "project_memory_update",
+    "project_style_dna",
+})
+
+
+# Safe, unambiguous canonical argument alias groups: (allowed_target_keys, accepted_alias_keys).
+# An alias is rewritten ONLY when the supplied key is not itself a valid parameter of the target
+# tool, the group maps unambiguously to a single valid target parameter, and that canonical
+# parameter was not already supplied.
+_DIRECT_ALIAS_GROUPS: tuple[tuple[frozenset[str], frozenset[str]], ...] = (
+    (
+        frozenset({"flp_path", "project_path", "source_path", "path"}),
+        frozenset({"flp_path", "project_path", "source_path", "path"}),
+    ),
+    (
+        frozenset({"mixer_track", "track"}),
+        frozenset({"mixer_track", "track", "track_index"}),
+    ),
+    (
+        frozenset({"channel"}),
+        frozenset({"channel", "channel_index"}),
+    ),
+    (
+        frozenset({"tempo", "bpm"}),
+        frozenset({"tempo", "bpm"}),
+    ),
+)
+
+_BOOL_CONTROL_PARAMS = frozenset({"apply", "dry_run", "commit"})
+_INVERTED_BOOL_ALIASES: tuple[tuple[str, str], ...] = (
+    ("apply", "dry_run"),
+    ("dry_run", "apply"),
+    ("dry_run", "commit"),
+)
+
 
 ROUTER_DEFS: tuple[RouterDef, ...] = (
     RouterDef(
         name="fl_transport",
         title="Control FL Studio Transport",
         purpose=(
-            "Control FL Studio playback, recording, tempo, time signature, song position, "
-            "loop mode, metronome, count-in, and recording options."
+            "Control playback, recording, tempo, time signature, song position, loop mode, "
+            "metronome, count-in, and recording options."
         ),
         when_to_use=(
-            "Use for transport state, tempo/meter changes, playback navigation, and recording switches. "
-            "Use `fl_playlist` for Playlist loop ranges and marker jumps, or `fl_project` for live "
-            "parameter/tempo automation recording and project snapshots."
+            "Use for transport state, tempo/meter, navigation, and recording switches. "
+            "Use `fl_playlist` for Playlist loop ranges/markers, or `fl_project` for live automation."
         ),
         behavior=(
-            "Requires a live FL Studio MIDI bridge (`fl_ping`). Read-only actions (`status`, "
-            "`song_length`, `recording_options`) never alter state; write actions are non-destructive "
-            "transport adjustments recorded in `fl_project` (`history`). Unknown actions or invalid "
-            "`args` fail validation before touching FL Studio."
+            "Needs live bridge (`fl_ping`). Reads (`status`, `song_length`, `recording_options`) are "
+            "side-effect-free; writes are non-destructive and logged in `fl_project` (`history`)."
         ),
-        args_hint=(
-            "JSON args for `action` (e.g. `bpm`, `position`, `numerator`/`denominator`, `mode`). "
-            "Use `action='help'` for schemas."
-        ),
+        args_hint="JSON args (e.g. `bpm`, `position`, `numerator`/`denominator`, `mode`). Use `action='help'` for schemas.",
         groups=("transport",),
         prefixes=("transport_",),
         selector=lambda s: s.group == "transport",
@@ -81,22 +131,17 @@ ROUTER_DEFS: tuple[RouterDef, ...] = (
         title="Manage FL Studio Patterns",
         purpose=(
             "Inspect, create, select, rename, color, clone, clear, resize, move, duplicate, "
-            "and find FL Studio patterns."
+            "and find patterns."
         ),
         when_to_use=(
-            "Use for pattern-level management and pattern selection. Use `fl_channels` to edit "
-            "step-sequencer grids inside a pattern, `fl_piano_roll` to edit notes, and "
-            "`fl_playlist` to work with Playlist lanes and markers."
+            "Use for pattern management and selection. Use `fl_channels` for step-sequencer grids, "
+            "`fl_piano_roll` for notes, and `fl_playlist` for Playlist lanes/markers."
         ),
         behavior=(
-            "Requires a live FL Studio MIDI bridge (`fl_ping`). Read actions (`count`, `current`, "
-            "`list`, `find_by_name`) never mutate state; destructive actions (`clear`, `delete`, "
-            "`move`, `duplicate_data`) modify pattern data and are logged in `fl_project` (`history`/`rollback`)."
+            "Needs live bridge (`fl_ping`). Reads (`count`, `current`, `list`, `find_by_name`) are "
+            "side-effect-free; destructive edits (`clear`, `delete`, `move`, `duplicate_data`) are journaled."
         ),
-        args_hint=(
-            "JSON args for `action`; pattern indices are 1-based (Pattern 1 = `1`). "
-            "Use `action='help'` for schemas."
-        ),
+        args_hint="JSON args; pattern indices are 1-based (Pattern 1 = `1`). Use `action='help'` for schemas.",
         groups=("patterns",),
         prefixes=("pattern_",),
         selector=lambda s: s.group == "patterns",
@@ -105,25 +150,19 @@ ROUTER_DEFS: tuple[RouterDef, ...] = (
         name="fl_channels",
         title="Control Channels and Step Sequencer",
         purpose=(
-            "Inspect and edit Channel Rack instruments, volume/pan/pitch/swing, mute/solo, "
-            "mixer routing, note auditioning, step-sequencer grids, per-step graph parameters, "
-            "and FL 2026 Loop Starter rerolls."
+            "Inspect/edit Channel Rack instruments, volume/pan/pitch/swing, mute/solo, mixer routing, "
+            "note auditioning, step-sequencer grids, per-step params, and Loop Starter rerolls."
         ),
         when_to_use=(
-            "Use for Channel Rack settings, mixer routing, and step-sequencer grids. "
-            "Use `fl_piano_roll` for melodic/polyphonic note editing, `fl_compose` to generate "
-            "drum grooves or basslines, and `fl_plugins` to edit generator plugin parameters."
+            "Use for Channel Rack settings, mixer routing, and step grids. Use `fl_piano_roll` for "
+            "melodic notes, `fl_compose` for generators, and `fl_plugins` for generator params."
         ),
         behavior=(
-            "Requires a live FL Studio MIDI bridge (`fl_ping`). Read actions (`count`, `info`, `all`, "
-            "`selected`, `get_*`) are side-effect-free; destructive actions (`set_step_sequence`, "
-            "`clear_step_sequence`, `fill_steps`, `reroll_loop_starter`) overwrite step data and "
-            "are logged in `fl_project` (`history`/`rollback`)."
+            "Needs live bridge (`fl_ping`). Reads (`count`, `info`, `all`, `selected`, `get_*`) are "
+            "side-effect-free; step overwrites (`set_step_sequence`, `clear_step_sequence`, `fill_steps`, "
+            "`reroll_loop_starter`) are journaled."
         ),
-        args_hint=(
-            "JSON args for `action`; Channel Rack & step indices are 0-based; mixer target tracks "
-            "use 0 = Master, 1..N = inserts."
-        ),
+        args_hint="JSON args; channels & steps 0-based; mixer target 0 = Master, 1..N = inserts.",
         groups=("channels",),
         prefixes=("channel_",),
         selector=lambda s: s.group == "channels",
@@ -132,32 +171,22 @@ ROUTER_DEFS: tuple[RouterDef, ...] = (
         name="fl_mixer",
         title="Mix Tracks, EQ, FX and Checkpoints",
         purpose=(
-            "Inspect and control FL Studio Mixer tracks, dB/normalized faders, pan, mute/solo/arm, "
-            "stereo separation, 3-band EQ in Hz/dB, routing/sends, FX slots and `.fst` loading, "
-            "peak meters, Mix Doctor diagnosis/auto-fix, live loopback listen, closed-loop reference "
-            "matching (`auto_match_reference`), auto-unmasking (`auto_unmask`), role-based multi-track "
-            "balancing (`balance`), live multi-track stem bounce (`bounce_stems`), vocal production "
-            "chain/balance (`vocal_chain`, `vocal_balance`), gain staging, bulk/organize, FX intents/chains, "
-            "sidechain/sends, EQ 2 master fits (`fit_eq2_master`), section analysis, and rollback checkpoints."
+            "Control Mixer faders (dB/norm), pan, mute/solo/arm, stereo sep, 3-band EQ (Hz/dB), "
+            "routing/sends, FX slots/`.fst` loading, meters, Mix Doctor, live loopback (`listen`, "
+            "`compare_masking`), reference matching/unmasking (`auto_match_reference`, `auto_unmask`), "
+            "`balance`, `bounce_stems`, `vocal_chain`/`vocal_balance`, gain staging, bulk/organize, "
+            "FX intents/chains, sidechain/sends, `fit_eq2_master`, sections, and checkpoints."
         ),
         when_to_use=(
-            "Use for every Mixer-track edit, mixing workflow, live mix loudness/masking check, and "
-            "checkpoint restore. Use `fl_plugins` to search/edit individual plugin parameters in real units, "
-            "`fl_channels` to route channels onto inserts, and `fl_audio` for standalone audio-file "
-            "analysis or raw loopback capture."
+            "Use for Mixer edits, mixing workflows, live loudness/masking, and checkpoints. "
+            "Use `fl_plugins` for plugin params, `fl_channels` for routing, `fl_audio` for standalone audio."
         ),
         behavior=(
-            "Requires a live FL Studio MIDI bridge (`fl_ping`); `listen`, `compare_masking`, "
-            "`auto_match_reference`, and `auto_unmask` also capture live audio. Preview-by-default "
-            "macros (`auto_fix`, `auto_match_reference`, `auto_unmask`, `gain_stage`, `organize`, "
-            "`apply_intent`, `apply_chain`, `setup_sidechain`, `setup_send`) default to `dry_run=true` "
-            "and save scoped rollback checkpoints when applied; `bulk` and `checkpoint_restore` "
-            "default to `dry_run=false` (pass `dry_run=true` to preview)."
+            "Needs live bridge (`fl_ping`); `listen`/`compare_masking`/`auto_match_reference`/`auto_unmask` "
+            "capture live audio. Macros default to `dry_run=true` with auto rollback checkpoints; "
+            "`bulk` and `checkpoint_restore` default to `dry_run=false`."
         ),
-        args_hint=(
-            "JSON args for `action`; Mixer track `0` = Master, inserts start at `1`, FX slots are "
-            "0-based. Prefer `set_volume_db` and Hz/dB EQ."
-        ),
+        args_hint="JSON args; track `0` = Master, inserts `1..N`, FX slots 0-based. Prefer `set_volume_db` and Hz/dB EQ.",
         groups=("mixer",),
         prefixes=("mixer_", "mix_"),
         selector=lambda s: s.group == "mixer",
@@ -166,27 +195,19 @@ ROUTER_DEFS: tuple[RouterDef, ...] = (
         name="fl_plugins",
         title="Inspect and Edit Plugins and Presets",
         purpose=(
-            "Search installed plugins and `.fst` presets, map any synth/FX into canonical controls "
-            "(`map_controls`), shape sound by musical intent (`shape_sound`), snapshot/mutate/morph "
-            "patches (`patch_morph`, `variations`), read or set parameters in normalized or real units, navigate "
-            "presets, mine saved patches (`patch_mine_search`), inspect FPC pads, and show plugin editors."
+            "Search plugins/`.fst` presets, map controls (`map_controls`), shape sound (`shape_sound`), "
+            "snapshot/mutate/morph patches (`patch_morph`, `variations`), read/set params (norm/real units), "
+            "step presets, mine patches (`patch_mine_*`), inspect FPC pads, and show editors."
         ),
         when_to_use=(
-            "Use to query or tweak loaded generator/effect plugins and search `.fst` presets. "
-            "Use `fl_mixer` (`load_effect`, `fx_slots`, `set_slot`, `apply_intent`, `apply_chain`) "
-            "to load effects onto Mixer tracks or manage FX slot bypass/mix levels."
+            "Use for loaded generator/FX params and preset search. Use `fl_mixer` (`load_effect`, "
+            "`fx_slots`, `set_slot`, `apply_intent`, `apply_chain`) to load/bypass Mixer FX."
         ),
         behavior=(
-            "Preset and plugin-database searches (`search`, `search_presets`) run locally from disk; "
-            "live parameter, FPC pad, mapping, and editor actions require the FL bridge (`fl_ping`). "
-            "`shape_sound` and `patch_morph` (`restore`/`mutate`/`morph`) default to `dry_run=true` "
-            "and `shape_sound` saves an automatic backup snapshot before applying; preset stepping "
-            "(`next_preset`, `prev_preset`) overwrites unsaved patch tweaks."
+            "Searches (`search`, `search_presets`, `patch_mine_*`) run locally; live params/FPC/editors "
+            "need `fl_ping`. `shape_sound` and `patch_morph` default to `dry_run=true` with backups."
         ),
-        args_hint=(
-            "JSON args for `action`; target a Channel generator (`index` 0-based, `slot=-1`) "
-            "or Mixer FX (`index` track, `slot` 0-based)."
-        ),
+        args_hint="JSON args; Channel generator (`index` 0-based, `slot=-1`) or Mixer FX (`index` track, `slot` 0-based).",
         groups=("plugins",),
         prefixes=("plugin_",),
         selector=lambda s: s.group == "plugins",
@@ -196,26 +217,18 @@ ROUTER_DEFS: tuple[RouterDef, ...] = (
         title="Edit Piano Roll Notes and MIDI Files",
         purpose=(
             "Read, add, filter-edit, delete, clear, quantize, transpose, humanize, and duplicate "
-            "Piano Roll notes (including native FL slide/portamento/color/per-note props), set "
-            "timeline selections, and import/export Standard MIDI (`.mid`) and `.fsc` score files."
+            "Piano Roll notes (slide/porta/color/per-note props), set timeline selections, and "
+            "import/export `.mid` and `.fsc` scores."
         ),
         when_to_use=(
-            "Use for direct note-level Piano Roll inspection, editing, and `.mid` file I/O. "
-            "Use `fl_compose` to generate scales, chords, progressions, basslines, melodies, or drum "
-            "grooves from music theory, `fl_channels` for step-sequencer grids, and `fl_audio` for "
-            "microphone or audio-file transcription into notes."
+            "Use for note-level Piano Roll I/O and `.mid`/`.fsc` files. Use `fl_compose` for theory "
+            "generators, `fl_channels` for step grids, and `fl_audio` for mic/audio transcription."
         ),
         behavior=(
-            "Operates via FL Studio's `ComposeWithLLM` Piano Roll script (auto-triggered on Windows "
-            "without stealing focus; best-effort shortcut/manual queue on macOS). Read actions "
-            "(`status`, `read`) are non-mutating; note edits (`add_notes`, `edit_notes`, `delete_notes`, "
-            "`clear`, `import_midi`) overwrite or remove notes in the target pattern and support "
-            "explicit `channel` (0-based) and `pattern` (1-based) targeting."
+            "Runs via FL's `ComposeWithLLM` script (auto-triggered on Windows; shortcut/queue on macOS). "
+            "`status`/`read` are read-only; note edits accept `channel` (0-based) and `pattern` (1-based)."
         ),
-        args_hint=(
-            "JSON args for `action`; times/durations use bars, pitches MIDI 0..127, "
-            "`channel` 0-based, `pattern` 1-based."
-        ),
+        args_hint="JSON args; times/durations in bars, pitches MIDI 0..127, `channel` 0-based, `pattern` 1-based.",
         groups=("piano_roll",),
         prefixes=("piano_roll_",),
         selector=lambda s: s.group == "piano_roll",
@@ -224,22 +237,18 @@ ROUTER_DEFS: tuple[RouterDef, ...] = (
         name="fl_playlist",
         title="Manage Playlist Tracks and Markers",
         purpose=(
-            "Inspect and control Playlist track names, colors, mute/solo states, editing tool "
-            "selection, timeline markers, arrangement loop selections, and marker navigation."
+            "Inspect/control Playlist track names, colors, mute/solo, editing tools, markers, "
+            "arrangement loop selections, and marker jumps."
         ),
         when_to_use=(
-            "Use for live Playlist track controls, markers, editing tools, and loop bar ranges. "
-            "FL's live API cannot place or delete Playlist clips—use `fl_project` (`inspect_flp`, "
-            "`flp_arrange`) for offline copy-on-write clip inspection and arrangement patching."
+            "Use for live Playlist tracks, markers, tools, and loop ranges. FL's live API cannot "
+            "place/delete clips—use `fl_flp` (`inspect_flp`, `flp_arrange`, `tx_begin`) offline."
         ),
         behavior=(
-            "Requires a live FL Studio MIDI bridge (`fl_ping`). Read actions (`track_count`, "
-            "`track_info`, `all_tracks`, `list_markers`, `current`, `play_time`) never mutate state; "
-            "write actions are non-destructive track/marker/selection updates recorded in `fl_project` (`history`)."
+            "Needs live bridge (`fl_ping`). Reads (`track_count`, `track_info`, `all_tracks`, "
+            "`list_markers`, `current`, `play_time`) are read-only; writes are non-destructive."
         ),
-        args_hint=(
-            "JSON args for `action`; Playlist track lanes and `start_bar`/`end_bar` ranges are 1-based."
-        ),
+        args_hint="JSON args; Playlist lanes and `start_bar`/`end_bar` ranges are 1-based.",
         groups=("playlist", "arrangement"),
         prefixes=("playlist_", "arrangement_"),
         selector=lambda s: s.group in {"playlist", "arrangement"},
@@ -248,26 +257,19 @@ ROUTER_DEFS: tuple[RouterDef, ...] = (
         name="fl_compose",
         title="Compose Scales, Chords and Generators",
         purpose=(
-            "Query music theory primitives, analyze existing Piano Roll key/chords/gaps/groove "
-            "(`analyze_musical_context`), compose harmony- and kick-locked companion parts "
-            "(`compose_companion`, `compose_variations`), transfer micro-timing grooves (`transfer_groove`), and emit "
-            "chord progressions, melodies, basslines, arpeggios, and drum grooves."
+            "Query music theory, analyze Piano Roll key/chords/gaps/groove (`analyze_musical_context`), "
+            "compose companions/variations (`compose_companion`, `compose_variations`), transfer grooves "
+            "(`transfer_groove`), and emit progressions, melodies, basslines, arps, and drum grooves."
         ),
         when_to_use=(
-            "Use for theory lookups and one-shot musical pattern generation. Use `fl_piano_roll` "
-            "to inspect or finely edit individual notes and `.mid` files, `fl_channels` for raw "
-            "step-sequencer bit edits, and `fl_audio` for DnB break flips or audio-to-MIDI workflows."
+            "Use for theory lookups and pattern generators. Use `fl_piano_roll` for direct note/`.mid` "
+            "edits, `fl_channels` for step grids, and `fl_audio` for DnB flips or audio-to-MIDI."
         ),
         behavior=(
-            "Pure theory queries (`list_*`, `scale_notes`, `chord_notes`) and offline note analysis "
-            "(`analyze_musical_context`) run with zero side effects. `compose_companion` and "
-            "`transfer_groove` default to `dry_run=true`; generator `emit_*` actions write into FL "
-            "Studio's Piano Roll or Step Sequencer (often `clear_first=true`) via the bridge / `ComposeWithLLM`."
+            "Theory queries and `analyze_musical_context` are read-only. `compose_companion` and "
+            "`transfer_groove` default to `dry_run=true`; `emit_*` write to Piano Roll or Step Sequencer."
         ),
-        args_hint=(
-            "JSON args for `action` (e.g. `root='C4'`, `scale='minor'`, `style`, `channel` 0-based, "
-            "`pattern` 1-based, `clear_first`)."
-        ),
+        args_hint="JSON args (e.g. `root='C4'`, `scale='minor'`, `style`, `channel` 0-based, `pattern` 1-based).",
         groups=("generators",),
         prefixes=("gen_",),
         selector=lambda s: s.group == "generators",
@@ -276,68 +278,74 @@ ROUTER_DEFS: tuple[RouterDef, ...] = (
         name="fl_audio",
         title="Analyze Live Audio, Stems and Voice",
         purpose=(
-            "Capture live loopback audio (Windows WASAPI / macOS 14.2+ CoreAudio Process Tap), "
-            "compute BS.1770 loudness and reference diffs, separate 4 stems (`separate_stems`) or "
-            "compile remix FLPs (`remix_to_flp`), build key-matched kits (`build_kit`), extract song "
-            "section structure (`extract_structure`), match acapellas (`acapella_match`), analyze/slice "
-            "files, index/search local samples by key/BPM/similarity (`index_samples`, `search_samples`), "
-            "synthesize one-shots, transcribe drum stems, run DnB flips, and transcribe voice."
+            "Capture live loopback (WASAPI / CoreAudio Tap), measure BS.1770 loudness/reference diffs, "
+            "separate 4 stems (`separate_stems`), compile remix FLPs (`remix_to_flp`), build kits "
+            "(`build_kit`), extract structure, match acapellas, analyze/slice files, index/search samples, "
+            "synth one-shots, transcribe drums/voice, and run DnB flips."
         ),
         when_to_use=(
-            "Use for standalone audio files, 4-stem separation, offline remix FLPs, loudness/reference "
-            "diffs, raw loopback capture, sample indexing, DnB flips, and mic hum-to-MIDI. Use "
-            "`fl_mixer` (`listen`, `compare_masking`) for transport-synced live mix auditioning."
+            "Use for audio files, stems, remix FLPs, loudness/reference diffs, raw capture, sample search, "
+            "DnB flips, and hum-to-MIDI. Use `fl_mixer` (`listen`/`compare_masking`) for synced mix checks."
         ),
         behavior=(
-            "Loudness, Windows WASAPI, and macOS CoreAudio Process Tap work without virtual drivers; "
-            "DSP stems/analysis use `[audio]` (`demucs` optional for MPS/GPU neural stems; `[polyphonic]` "
-            "for Basic Pitch). File/note writers (`separate_stems`, `remix_to_flp`, `slice`, "
-            "`melody_to_piano_roll`, `to_dnb_flip`) can write files or notes (`remix_to_flp` defaults "
-            "to `dry_run=true`)."
+            "Loudness and native loopback need no virtual drivers; DSP/stems use `[audio]` (`[polyphonic]` "
+            "for Basic Pitch). Writers can modify files/notes (`remix_to_flp` defaults to `dry_run=true`)."
         ),
-        args_hint=(
-            "JSON args for `action` (e.g. `path`/`audio_path`, `output_flp`, `seconds`, `backend`, "
-            "`target_bpm`, `channel` 0-based, `pattern` 1-based)."
-        ),
+        args_hint="JSON args (e.g. `path`/`audio_path`, `output_flp`, `seconds`, `target_bpm`, `channel`, `pattern`).",
         groups=("audio", "voice"),
         prefixes=("audio_", "voice_", "gen_", "song_"),
         selector=lambda s: s.group in {"audio", "voice"},
     ),
     RouterDef(
-        name="fl_project",
-        title="Manage Project, FLP, UI and Session",
+        name="fl_flp",
+        title="Compile, Edit, Version & Inspect .flp Files",
         purpose=(
-            "Inspect project snapshots and metadata, save/undo/redo, CLI render, inspect/audit/diff/"
-            "arrange or compile full `.flp` songs offline (`flp_build`, `midi_to_flp`, `arrange_song`), "
-            "record live automation, control FL UI windows/pickers, run setup/repair (`setup`), manage "
-            "background jobs (`job_*`) and takes (`take_*`), run batched/raw bridge calls, introspect "
-            "FL's API, review/roll back session history, FLP transactions/versions (`tx_*`), project "
-            "memory/Style DNA (`style_dna`), and the Session Console."
+            "Inspect, audit, diff, arrange, and compile `.flp` files offline (`inspect_flp`, `audit_flp`, "
+            "`diff_flp`, `flp_arrange`, `flp_build`, `flp_add_automation`, `midi_to_flp`, `arrange_song`), "
+            "run versioned transactions (`tx_begin`/`tx_queue`/`tx_preview`/`tx_commit`/`tx_abort`), "
+            "diff/roll back versions (`versions`, `version_diff`, `version_rollback`), and manage project "
+            "memory and Producer Style DNA (`memory_get`, `memory_update`, `style_dna`)."
         ),
         when_to_use=(
-            "Use for project-wide state, saving/undo/rollback, offline `.flp` files, live automation "
-            "recording, FL UI windows, bridge reconnect/introspection, and batched actions. Use "
-            "`fl_ping` for quick health checks, `fl_mixer` for mix checkpoints, and dedicated domain "
-            "routers (`fl_transport`, `fl_patterns`, `fl_channels`, `fl_mixer`, `fl_plugins`, "
-            "`fl_piano_roll`, `fl_playlist`) for normal domain edits."
+            "Use for offline `.flp` compile/inspect/diff, versioned arrangement transactions, memory, "
+            "and Style DNA. Use `fl_project` for live snapshots, save/undo/render, UI, setup, jobs, and takes."
         ),
         behavior=(
-            "Offline `.flp` tools (`inspect_flp`, `audit_flp`, `diff_flp`, `flp_arrange`, `flp_build`) "
-            "and `history` run without FL open (`flp_arrange`/`flp_build` are copy-on-write and default "
-            "to `dry_run=true`); `render` requires interactive FL closed. Destructive actions (`save`, "
-            "`save_as`, `undo`, `redo`, `rollback`, `render`, `call_raw`, `batch`, `flp_arrange`, "
-            "`flp_build`) mutate project or file state (`rollback` defaults to `dry_run=true`)."
+            "Runs offline (commits/rollbacks check live unsaved changes if FL runs). Copy-on-write "
+            "builders default to `dry_run=true`; `tx_commit`/`version_rollback` archive prior versions."
         ),
-        args_hint=(
-            "JSON args for `action` (e.g. `path`, `output_path`, `actions`, `steps`/`dry_run`, "
-            "`window`). Use `action='help'` for schemas."
+        args_hint="JSON args (e.g. `path`/`project_path`/`flp_path`, `output_path`, `tx_id`, `version_id`, `dry_run`).",
+        groups=("project",),
+        prefixes=("project_",),
+        selector=lambda s: s.name in _FLP_TOOL_NAMES,
+    ),
+    RouterDef(
+        name="fl_project",
+        title="Manage Project, Automation, UI and Session",
+        purpose=(
+            "Read live project snapshots/metadata/version/load/changed state, save/undo/redo, CLI render, "
+            "record live automation (`record_*`), control FL UI windows/browser/pickers, run setup/self-test "
+            "(`setup`), manage jobs (`job_*`) and takes (`take_*`), run batch/raw bridge calls, introspect "
+            "FL's API, review/roll back session history, and open Session Console."
         ),
+        when_to_use=(
+            "Use for live project state, save/undo/rollback, automation recording, UI, setup, jobs/takes, "
+            "and batches. Use `fl_flp` for offline `.flp` compile/transactions/versions/memory/Style DNA."
+        ),
+        behavior=(
+            "`history`, `job_*`, `take_list`, `run_benchmark`, and `setup(action='check')` run offline; "
+            "`render` needs interactive FL closed. Destructive actions mutate live/file state (`rollback` "
+            "defaults to `dry_run=true`)."
+        ),
+        args_hint="JSON args (e.g. `flp_path`, `actions`, `steps`/`dry_run`, `window`, `job_id`, `take_id`).",
         groups=("project", "automation", "meta", "ui"),
         prefixes=("project_", "automation_", "fl_", "ui_"),
         selector=lambda s: (
             s.group in {"project", "automation", "meta", "ui"}
             and s.name not in _DISCOVERY_NAMES
+            and s.name not in _FLP_TOOL_NAMES
         ),
+        passthrough_selector=lambda s: s.name in _FLP_TOOL_NAMES,
     ),
 )
 
@@ -353,6 +361,160 @@ def compact_params(spec: ToolSpec) -> list[str]:
             continue
         optional = param.default is not inspect.Parameter.empty
         out.append(f"{pname}?" if optional else pname)
+    return out
+
+
+def _format_type(ann: Any, *, drop_none: bool = False) -> str:
+    """Format a Python type annotation into a concise, LLM-readable type string."""
+    if ann is inspect.Parameter.empty or ann is Any:
+        return "any"
+    if isinstance(ann, str):
+        return ann
+    origin = get_origin(ann)
+    if origin is Annotated:
+        args = get_args(ann)
+        return _format_type(args[0], drop_none=drop_none) if args else "any"
+    if origin is Literal:
+        vals = get_args(ann)
+        if len(vals) <= 5:
+            return "|".join(repr(v) for v in vals)
+        head = "|".join(repr(v) for v in vals[:4])
+        return f"{head}|...(+{len(vals) - 4})"
+    if origin in (Union, UnionType):
+        args = get_args(ann)
+        if drop_none:
+            non_none = [a for a in args if a is not type(None)]
+            if len(non_none) == 1:
+                return _format_type(non_none[0], drop_none=False)
+            if non_none:
+                args = tuple(non_none)
+        return "|".join(_format_type(a, drop_none=False) for a in args)
+    if origin in (list, tuple, set, frozenset):
+        args = get_args(ann)
+        base = origin.__name__
+        if not args or args == (Any,):
+            return base
+        if origin is tuple and len(args) == 2 and args[1] is Ellipsis:
+            if args[0] is Any:
+                return base
+            return f"tuple[{_format_type(args[0])}, ...]"
+        inner = ", ".join(_format_type(a) for a in args)
+        return f"{base}[{inner}]"
+    if origin is dict:
+        args = get_args(ann)
+        if len(args) == 2 and args[0] is str and args[1] is Any:
+            return "dict"
+        if len(args) == 2 and args != (Any, Any):
+            return f"dict[{_format_type(args[0])}, {_format_type(args[1])}]"
+        return "dict"
+    if ann is type(None):
+        return "null"
+    if isinstance(ann, type):
+        return ann.__name__
+    return str(ann).replace("typing.", "")
+
+
+def _format_default(value: Any) -> str:
+    rendered = repr(value)
+    if len(rendered) > 28:
+        return rendered[:25] + "..."
+    return rendered
+
+
+def compact_args_schema(
+    spec: ToolSpec,
+    *,
+    max_optional: int | None = None,
+) -> dict[str, Any]:
+    """Return a concise zero-round-trip argument schema (`{required, optional}`) for search/errors."""
+    sig = inspect.signature(spec.fn)
+    try:
+        hints = get_type_hints(spec.fn, include_extras=False)
+    except Exception:
+        hints = {}
+    required: list[str] = []
+    optional_items: list[tuple[str, str]] = []
+    for pname, param in sig.parameters.items():
+        if pname == "ctx" or param.annotation is Context or str(param.annotation).endswith("Context"):
+            continue
+        ann = hints.get(pname, param.annotation)
+        if param.default is inspect.Parameter.empty:
+            required.append(f"{pname}: {_format_type(ann, drop_none=False)}")
+        else:
+            tname = _format_type(ann, drop_none=True)
+            optional_items.append((pname, f"{tname}={_format_default(param.default)}"))
+    omitted = 0
+    if max_optional is not None and len(optional_items) > max_optional:
+        omitted = len(optional_items) - max_optional
+        optional_items = optional_items[:max_optional]
+    out: dict[str, Any] = {
+        "required": required,
+        "optional": dict(optional_items),
+    }
+    if omitted:
+        out["optional_omitted"] = omitted
+    return out
+
+
+def format_expected_args(
+    router_name: str,
+    action: str,
+    spec: ToolSpec,
+    *,
+    max_optional: int = 16,
+) -> str:
+    """Single-line signature hint appended to compact router validation errors."""
+    schema = compact_args_schema(spec, max_optional=max_optional)
+    req_text = ", ".join(schema["required"])
+    opt_parts = [f"{k}: {v}" for k, v in schema["optional"].items()]
+    omitted = schema.get("optional_omitted", 0)
+    if omitted:
+        opt_parts.append(f"...(+{omitted} more)")
+    opt_text = ", ".join(opt_parts)
+    return (
+        f"Expected args for {router_name}(action={action!r}): "
+        f"required=[{req_text}], optional=[{opt_text}]"
+    )
+
+
+def apply_canonical_aliases(call_args: dict[str, Any], valid_params: set[str]) -> dict[str, Any]:
+    """Rewrite safe, unambiguous alias parameter names into the target tool's canonical names.
+
+    Guards:
+    - Never touches a key that is already a valid parameter of the target tool.
+    - Never overwrites an explicitly provided canonical target key.
+    - Never aliases ambiguously when the target tool accepts multiple parameters in the same
+      alias group, or when the caller supplied multiple conflicting alias keys for one target.
+    - Boolean-inverted aliases (`apply` <-> `dry_run`, `dry_run` -> `commit`) fire only for
+      real `bool` values and only when the target tool has a single bool-control parameter.
+    """
+    if not call_args:
+        return {}
+    out = dict(call_args)
+
+    for target_candidates, group_keys in _DIRECT_ALIAS_GROUPS:
+        matching_targets = [k for k in target_candidates if k in valid_params]
+        if len(matching_targets) != 1:
+            continue
+        target = matching_targets[0]
+        if target in out:
+            continue
+        supplied_aliases = [k for k in group_keys if k in out and k not in valid_params]
+        if len(supplied_aliases) == 1:
+            out[target] = out.pop(supplied_aliases[0])
+
+    bool_targets = [k for k in _BOOL_CONTROL_PARAMS if k in valid_params]
+    if len(bool_targets) == 1:
+        target = bool_targets[0]
+        if target not in out:
+            matching_rules = [
+                src for src, dst in _INVERTED_BOOL_ALIASES
+                if dst == target and src in out and src not in valid_params and isinstance(out[src], bool)
+            ]
+            if len(matching_rules) == 1:
+                src = matching_rules[0]
+                out[target] = not out.pop(src)
+
     return out
 
 
@@ -406,8 +568,12 @@ def _make_router(
     specs: list[ToolSpec],
     journal: ActionJournal | None,
     owners: dict[str, list[tuple[str, str]]] | None = None,
+    passthrough_specs: list[ToolSpec] | None = None,
 ) -> tuple[Callable[..., Any], str, ToolAnnotations]:
     alias_map, display_alias = _build_alias_map(specs, rdef.prefixes)
+    passthrough_map, passthrough_display = (
+        _build_alias_map(passthrough_specs, rdef.prefixes) if passthrough_specs else ({}, {})
+    )
     tool_cache: dict[str, Tool] = {}
     short_aliases = [display_alias[s.name] for s in specs]
     enum_values = ["help", *short_aliases]
@@ -440,6 +606,8 @@ def _make_router(
                 ],
             }
         spec = alias_map.get(key) or alias_map.get(key.lower())
+        if spec is None and passthrough_map:
+            spec = passthrough_map.get(key) or passthrough_map.get(key.lower())
         if spec is None:
             hint = ""
             known = owners or {}
@@ -452,7 +620,7 @@ def _make_router(
             raise ToolError(
                 f"Unknown {rdef.name} action {action!r}.{hint} Valid actions: {short_list} (or 'help')."
             )
-        call_args = dict(args) if args is not None else {}
+        resolved_action = display_alias.get(spec.name) or passthrough_display.get(spec.name) or key
         if spec.name not in tool_cache:
             tool_cache[spec.name] = Tool.from_function(
                 spec.wrapped,
@@ -463,12 +631,14 @@ def _make_router(
             )
         tool_obj = tool_cache[spec.name]
         valid_params = set(tool_obj.fn_metadata.arg_model.model_fields)
+        call_args = apply_canonical_aliases(dict(args) if args is not None else {}, valid_params)
         unknown = sorted(set(call_args) - valid_params)
         if unknown:
             valid_list = ", ".join(sorted(valid_params)) or "(none)"
+            expected_line = format_expected_args(rdef.name, resolved_action, spec)
             err_msg = (
                 f"Unknown argument(s) for {spec.name}: {', '.join(unknown)}. "
-                f"Valid parameters: {valid_list}."
+                f"Valid parameters: {valid_list}.\n{expected_line}"
             )
             if journal is not None:
                 journal.record(spec.name, call_args, ok=False, error=err_msg)
@@ -495,7 +665,19 @@ def _make_router(
                 )
             if inspect.isawaitable(result):
                 result = await result
+        except ValidationError as exc:
+            expected_line = format_expected_args(rdef.name, resolved_action, spec)
+            err_msg = f"ValidationError: {exc}\n{expected_line}"
+            if journal is not None:
+                journal.record(spec.name, call_args, ok=False, error=err_msg)
+            raise ToolError(err_msg) from exc
         except ToolError as exc:
+            if isinstance(exc.__cause__, ValidationError):
+                expected_line = format_expected_args(rdef.name, resolved_action, spec)
+                err_msg = f"{exc}\n{expected_line}"
+                if journal is not None:
+                    journal.record(spec.name, call_args, ok=False, error=err_msg)
+                raise ToolError(err_msg) from exc.__cause__
             if journal is not None:
                 journal.record(spec.name, call_args, ok=False, error=str(exc))
             raise
@@ -629,7 +811,14 @@ def register_compact_routers(
     owners = _router_owners(catalog, disabled=disabled, unsupported=unsupported,
                             include_unsupported=include_unsupported)
     for rdef, members in routed:
-        fn, description, annotations = _make_router(rdef, members, journal, owners)
+        passthrough = (
+            [s for s in available if rdef.passthrough_selector(s)]
+            if rdef.passthrough_selector is not None
+            else None
+        )
+        fn, description, annotations = _make_router(
+            rdef, members, journal, owners, passthrough_specs=passthrough,
+        )
         # A router never inherits a member's `_meta`: `fl_session_console`'s UI resource on
         # the whole `fl_project` router would open the console on every save or undo.
         mcp.add_tool(

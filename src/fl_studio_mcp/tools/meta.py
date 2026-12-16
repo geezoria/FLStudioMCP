@@ -61,8 +61,8 @@ def _piano_roll_status() -> dict:
 # Tools the Session Console's buttons call: router names in compact mode, flat tools otherwise.
 COMPACT_CONSOLE_TOOLS: dict[str, str] = {
     "refresh": "fl_project",
-    "diff": "fl_project",
-    "rollback": "fl_project",
+    "diff": "fl_flp",
+    "rollback": "fl_flp",
     "morph": "fl_plugins",
     "checkpoint_rollback": "fl_project",
     "take_keep": "fl_project",
@@ -94,8 +94,9 @@ COMPACT_CONSOLE_TOOL_ACTIONS: dict[str, str] = {
 
 
 def console_tool_names(compact: bool) -> dict[str, str]:
-    """Tool names for the Session Console buttons (meta tools such as `fl_rollback`,
-    `fl_take_keep` and `fl_job_cancel` are routed through `fl_project` when compact)."""
+    """Tool names for the Session Console buttons (version actions route through `fl_flp`
+    and session/meta tools such as `fl_rollback`, `fl_take_keep` and `fl_job_cancel` route
+    through `fl_project` when compact)."""
     return dict(COMPACT_CONSOLE_TOOLS if compact else FLAT_CONSOLE_TOOLS)
 
 
@@ -344,48 +345,69 @@ def register(
     @tools.write("Setup and Repair FL Studio Bridge")
     async def fl_setup(
         action: Annotated[
-            Literal["check", "fix", "install_bridge", "update_bridge"],
-            Field(description="'check' (default) diagnoses the install like `flmcp doctor`; 'fix' repairs scripts and the controller assignment; 'install_bridge' copies the bridge scripts and assigns the controller; 'update_bridge' refreshes outdated installed scripts."),
+            Literal["check", "fix", "install_bridge", "update_bridge", "self_test"],
+            Field(description="'check' (default) diagnoses the install like `flmcp doctor`; 'fix' repairs scripts and the controller assignment; 'install_bridge' copies the bridge scripts and assigns the controller; 'update_bridge' refreshes outdated installed scripts; 'self_test' runs a non-destructive live end-to-end verification of files, MIDI wake, bridge ping, audio capture, Patch Mine, and Piano Roll diagnostics."),
         ] = "check",
         dry_run: Annotated[
             bool,
-            Field(description="If True, report what 'fix', 'install_bridge' or 'update_bridge' would change without writing anything. Ignored by 'check'."),
+            Field(description="If True, report what 'fix', 'install_bridge' or 'update_bridge' would change without writing anything. Ignored by 'check' and 'self_test'."),
         ] = False,
         force_while_running: Annotated[
             bool,
             Field(description="'install_bridge' only: write the controller assignment even while FL Studio runs (FL rewrites it on exit, so close FL first when you can). Default False."),
         ] = False,
+        test_piano_roll: Annotated[
+            bool,
+            Field(description="'self_test' only: when True and the bridge is live, also run a read-only Piano Roll export check without modifying any notes. Default False."),
+        ] = False,
+        index_factory_patches: Annotated[
+            bool,
+            Field(description="'fix' only: when True (and dry_run=False), also bootstrap FL Studio's factory generator presets into Patch Mine. Default False."),
+        ] = False,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
-        """Check, repair, install or update the fLMCP bridge setup from chat (the JSON counterpart of `flmcp doctor [--fix]` and `flmcp install`).
+        """Check, repair, install, update or live self-test the fLMCP bridge setup from chat (the JSON counterpart of `flmcp doctor [--fix]`, `flmcp self-test`, and `flmcp install`).
 
-        `action='check'` is read-only: it returns every link of the chain (scripts, MIDI
-        port, controller assignment, FL instances), `issues` with fix hints and
-        `next_steps`. The other actions write FL's script folders and (Windows) the
-        controller registry values; pass `dry_run=True` to preview them. Clients with
-        elicitation get a confirmation dialog before a real write; declining returns
-        `ok=False, cancelled=True` without touching anything. After installing or
-        updating, restart FL Studio (or reload MIDI scripts) and call `fl_ping`.
+        `action='check'` is read-only and offline: it returns every link of the chain (scripts,
+        MIDI port, controller assignment, FL instances), `issues` with fix hints and `next_steps`.
+        `action='self_test'` is a non-destructive live check (pings the running bridge, checks
+        loopback capture, Patch Mine, and optional read-only Piano Roll trigger when
+        `test_piano_roll=True`) and never modifies FL state or prompts for confirmation. The other
+        actions write FL's script folders and (Windows) the controller registry values (with
+        `index_factory_patches=True` also bootstrapping factory presets in `'fix'`); pass
+        `dry_run=True` to preview them. Clients with elicitation get a confirmation dialog before
+        a real write; declining returns `ok=False, cancelled=True` without touching anything. After
+        installing or updating, restart FL Studio (or reload MIDI scripts) and call `fl_ping`.
         """
         from .. import setup_service
 
         if action == "check":
             return await to_thread.run_sync(setup_service.setup_check)
+        if action == "self_test":
+            return await to_thread.run_sync(
+                partial(setup_service.setup_self_test, test_piano_roll=test_piano_roll)
+            )
         if action == "fix":
-            run = partial(setup_service.setup_fix, dry_run=dry_run)
+            fix_kwargs: dict[str, Any] = {"dry_run": dry_run}
+            if index_factory_patches:
+                fix_kwargs["index_factory_patches"] = True
+            run = partial(setup_service.setup_fix, **fix_kwargs)
         elif action == "install_bridge":
             run = partial(setup_service.setup_install_bridge, dry_run=dry_run,
                           force_while_running=force_while_running)
         elif action == "update_bridge":
             run = partial(setup_service.setup_update_bridge, dry_run=dry_run)
         else:  # Literal validation normally stops this first
-            raise ValueError("action must be one of: check, fix, install_bridge, update_bridge")
+            raise ValueError("action must be one of: check, fix, install_bridge, update_bridge, self_test")
         confirmation: str | None = None
         if not dry_run and ctx is not None:
+            summary: dict[str, Any] = {"action": action, "force_while_running": force_while_running}
+            if action == "fix" and index_factory_patches:
+                summary["index_factory_patches"] = True
             decision = await mcp_ux.confirm_or_elicit(
                 ctx,
                 message=_SETUP_MESSAGES[action],
-                summary={"action": action, "force_while_running": force_while_running},
+                summary=summary,
                 fallback_approve=True,
             )
             if not decision.get("approved"):
@@ -543,7 +565,7 @@ def register(
         ] = None,
         include_params: Annotated[
             bool,
-            Field(description="If True (default), include each matching tool's concise parameter names (`name` required, `name?` optional)."),
+            Field(description="If True (default), include each matching tool's `params` names (`name` / `name?`) and compact typed `args` schema (`{required, optional}`)."),
         ] = True,
         limit: Annotated[
             int,
@@ -553,15 +575,15 @@ def register(
         """Search all fLMCP tools (including unloaded groups) by keyword or group without expanding full schemas into context.
 
         Use in `compact` (default) or focused presets (`core`, `lean`, `mix`) to find the exact
-        action name, parameter list, and compact `router`/`router_action` target before invoking
-        a domain router or activating full typed tools via `fl_enable_toolsets`. Use
+        action name, typed `args` schema, and compact `router`/`router_action` target before invoking
+        a domain router or activating flat typed tools via `fl_enable_toolsets`. Use
         `fl_list_toolsets` instead to inspect active presets and group counts.
 
         Read-only; runs locally in memory with FL Studio closed and never modifies state. Raises
         a tool error if `limit < 1` or `group` is unrecognized. Returns `{total_matches,
         returned, compact_active, tools}` where each item includes `name`, `group`, `title`,
-        `enabled`, `read_only`, `destructive`, `summary`, optional `params`, and (when compact
-        is active) `router` + `router_action`.
+        `enabled`, `read_only`, `destructive`, `summary`, optional `params` + compact `args`
+        (`{required, optional}`), and (when compact is active) `router` + `router_action`.
         """
         if search_tools is None:
             return {"ok": False, "error": "Tool catalog search is unavailable in this registration context"}
