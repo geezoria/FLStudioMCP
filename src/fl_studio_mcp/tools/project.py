@@ -2,22 +2,28 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
+import os
 import threading
 from typing import Annotated, Any, Literal, Optional
 
 from mcp.server.mcpserver import Context
 from pydantic import Field
 
-from .. import flp_transaction
+from .. import flp_transaction, path_guard, state_store
 from ..bridge_client import get_client
 from ..protocol import RPCError
 from ._meta import ToolRegistrar
 
 log = logging.getLogger(__name__)
 
-# One manager per server process: pending transactions live in memory between tool calls.
-_TX_MANAGER = flp_transaction.FlpTransactionManager()
+# One manager per server process: pending transactions live in memory between tool calls,
+# and persist to `~/.flmcp/state/transactions.json` when explicitly enabled via
+# `FLMCP_PERSIST_STATE=1` or `FLMCP_STATE_DIR`.
+_TX_MANAGER = flp_transaction.default_manager(
+    persist_pending=state_store.env_requests_persistence(),
+)
 
 
 def get_tx_manager() -> flp_transaction.FlpTransactionManager:
@@ -32,6 +38,58 @@ _RENDER_LOCK_POLL_SEC = 0.5
 
 # How long a reopen waits for FL's OnProjectLoad before reporting `reloaded=None`.
 REOPEN_CONFIRM_SEC = 15.0
+
+
+def _guard_optional_path(
+    raw: str | os.PathLike[str] | None,
+    *,
+    mode: Literal["read", "write"] = "read",
+    purpose: str = "file",
+) -> None:
+    if raw is not None and (not isinstance(raw, str) or raw.strip()):
+        path_guard.guard_path(raw, mode=mode, purpose=purpose, allow_missing=True)
+
+
+def _guard_path_list(
+    items: list[str] | None,
+    *,
+    mode: Literal["read", "write"] = "read",
+    purpose: str = "file",
+) -> None:
+    if items is None:
+        return
+    for item in items:
+        path_guard.guard_path(item, mode=mode, purpose=purpose, allow_missing=True)
+
+
+def _guard_channel_specs(channels: list[dict[str, Any]] | None) -> None:
+    if not isinstance(channels, list):
+        return
+    for ch in channels:
+        if not isinstance(ch, dict):
+            continue
+        sample_path = ch.get("sample_path")
+        if sample_path is not None and (not isinstance(sample_path, str) or sample_path.strip()):
+            # Allow FL Studio symbolic path macros like %FLStudioFactoryData%\... unless malformed.
+            is_fl_macro = isinstance(sample_path, str) and sample_path.strip().startswith(("%FLStudio", "%Data%"))
+            if not is_fl_macro or "\x00" in sample_path or any(ord(c) < 0x20 for c in sample_path):
+                path_guard.guard_path(sample_path, mode="read", purpose="channel sample", allow_missing=True)
+        patch_path = ch.get("patch_path")
+        if patch_path is not None and (not isinstance(patch_path, str) or patch_path.strip()):
+            path_guard.guard_path(patch_path, mode="read", purpose="channel patch", allow_missing=True)
+
+
+def _guard_mixer_chains(mixer_chains: dict[str, Any] | None) -> None:
+    if not isinstance(mixer_chains, dict):
+        return
+    for spec in mixer_chains.values():
+        if isinstance(spec, (str, os.PathLike)):
+            if not isinstance(spec, str) or spec.strip():
+                path_guard.guard_path(spec, mode="read", purpose="mixer chain preset", allow_missing=True)
+        elif isinstance(spec, dict):
+            patch_path = spec.get("patch_path")
+            if patch_path is not None and (not isinstance(patch_path, str) or patch_path.strip()):
+                path_guard.guard_path(patch_path, mode="read", purpose="mixer chain preset", allow_missing=True)
 
 
 def _bridge_unavailable(exc: BaseException) -> bool:
@@ -544,6 +602,8 @@ def register(tools: ToolRegistrar, journal: Any = None) -> None:
         Raises a tool error if `path` does not exist or is not a valid FLP file.
         """
         from ..flp_parser import inspect_flp
+
+        path_guard.guard_path(path, mode="read", purpose="project", allow_missing=True)
         return inspect_flp(path)
 
     @tools.read("Audit Saved FLP Project Assets")
@@ -564,6 +624,9 @@ def register(tools: ToolRegistrar, journal: Any = None) -> None:
         archiving, or running `project_render`. Runs locally without FL Studio open.
         """
         from ..flp_writer import audit_flp
+
+        path_guard.guard_path(path, mode="read", purpose="project", allow_missing=True)
+        _guard_path_list(search_dirs, mode="read", purpose="search directory")
         return audit_flp(path, search_dirs=search_dirs)
 
     @tools.read("Diff Two Saved FLP Projects")
@@ -583,6 +646,9 @@ def register(tools: ToolRegistrar, journal: Any = None) -> None:
         produced by `project_flp_arrange`. Runs offline without opening FL Studio.
         """
         from ..flp_writer import diff_flp
+
+        path_guard.guard_path(path_a, mode="read", purpose="project", allow_missing=True)
+        path_guard.guard_path(path_b, mode="read", purpose="project", allow_missing=True)
         return diff_flp(path_a, path_b)
 
     @tools.write("Arrange Playlist in Saved FLP", destructive=True)
@@ -637,6 +703,9 @@ def register(tools: ToolRegistrar, journal: Any = None) -> None:
         first, then open the generated `.flp` in FL Studio.
         """
         from ..flp_writer import arrange_flp
+
+        path_guard.guard_path(source_path, mode="read", purpose="source project", allow_missing=True)
+        _guard_optional_path(output_path, mode="write", purpose="output project")
         return arrange_flp(
             source_path,
             output_path,
@@ -740,6 +809,10 @@ def register(tools: ToolRegistrar, journal: Any = None) -> None:
             list[dict[str, Any]] | None,
             Field(description="When enriching `source_path`: rewrite existing patterns in place, `[{index (1-based), notes?, name?}]`. `notes` uses the same fields as `patterns[].notes` and replaces every note (an empty list clears the pattern)."),
         ] = None,
+        auto_graft_factory: Annotated[
+            bool,
+            Field(description="If True (default), bare `kind='generator'` channels with a `plugin` name automatically graft an installed FL Studio factory `.fst` preset state when available so the compiled `.flp` plays audibly out of the box."),
+        ] = True,
     ) -> dict[str, Any]:
         """Compile a complete FL Studio `.flp` project from scratch or enrich an existing `.flp` copy-on-write with channels, local WAV samples, binary pattern notes, mixer routing, and multi-section Playlist arrangements.
 
@@ -755,6 +828,11 @@ def register(tools: ToolRegistrar, journal: Any = None) -> None:
         (`replace_patterns`).
         """
         from ..flp_builder import build_flp
+
+        path_guard.guard_path(output_path, mode="write", purpose="output project", allow_missing=True)
+        _guard_optional_path(source_path, mode="read", purpose="source project")
+        _guard_channel_specs(channels)
+        _guard_mixer_chains(mixer_chains)
         return build_flp(
             output_path,
             source_path=source_path,
@@ -778,6 +856,7 @@ def register(tools: ToolRegistrar, journal: Any = None) -> None:
             time_sig_num=time_sig_num,
             time_sig_den=time_sig_den,
             replace_patterns=replace_patterns,
+            auto_graft_factory=auto_graft_factory,
         )
 
     @tools.read("Read Project Snapshot")
@@ -826,6 +905,7 @@ def register(tools: ToolRegistrar, journal: Any = None) -> None:
         Hidden from default toolsets (`unsupported` preset only); returns a limitation note
         instructing the user to open the project via File > Open in FL Studio.
         """
+        path_guard.guard_path(path, mode="read", purpose="project", allow_missing=True)
         return get_client().call("project.open", path=path)
 
     @tools.write("Save Current Project", destructive=True, idempotent=True)
@@ -852,6 +932,7 @@ def register(tools: ToolRegistrar, journal: Any = None) -> None:
         Save As dialog blocks bridge callbacks until dismissed, tell the user to confirm
         the filename in FL Studio before sending further tool calls.
         """
+        path_guard.guard_path(path, mode="write", purpose="project", allow_missing=True)
         return get_client().call("project.saveAs", path=path)
 
     @tools.write("Undo Project Edit", destructive=True)
@@ -970,6 +1051,8 @@ def register(tools: ToolRegistrar, journal: Any = None) -> None:
         if path and output_path and path != output_path:
             raise ValueError("Specify only one output path")
         destination = output_path or path
+        _guard_optional_path(flp_path, mode="read", purpose="project")
+        _guard_optional_path(destination, mode="write", purpose="render output")
         options: dict[str, Any] = {
             "formats": list(formats) if formats else None,
             "export_zip": bool(export_zip),
@@ -1108,9 +1191,12 @@ def register(tools: ToolRegistrar, journal: Any = None) -> None:
         with `project_tx_commit`, which archives every version under a hidden `.flmcp` folder so
         `project_version_rollback` can restore it. Does not modify the file yet.
         """
+        _guard_optional_path(project_path, mode="write", purpose="project")
         path, error = _resolve_project_path(project_path)
         if error:
             return error
+        if path is not None:
+            path_guard.guard_path(path, mode="write", purpose="project", allow_missing=True)
         return _TX_MANAGER.begin(path, label=label, beats_per_bar=beats_per_bar)
 
     @tools.write("Queue FLP Transaction Op", destructive=False)
@@ -1169,6 +1255,10 @@ def register(tools: ToolRegistrar, journal: Any = None) -> None:
         """
         if not isinstance(payload, dict):
             raise ValueError("payload must be an object of op fields")
+        if op == "add_channels":
+            _guard_channel_specs(payload.get("channels"))
+        elif op in ("graft_channel", "graft_mixer_chain"):
+            _guard_optional_path(payload.get("patch_path"), mode="read", purpose=f"{op} patch")
         return _TX_MANAGER.queue(tx_id, op, **payload)
 
     @tools.read("Preview FLP Transaction")
@@ -1258,9 +1348,12 @@ def register(tools: ToolRegistrar, journal: Any = None) -> None:
 
         Read-only. Use the ids with `project_version_diff` and `project_version_rollback`.
         """
+        _guard_optional_path(project_path, mode="read", purpose="project")
         path, error = _resolve_project_path(project_path)
         if error:
             return error
+        if path is not None:
+            path_guard.guard_path(path, mode="read", purpose="project", allow_missing=True)
         return _TX_MANAGER.list_versions(path)
 
     @tools.read("Diff Project Versions")
@@ -1283,9 +1376,12 @@ def register(tools: ToolRegistrar, journal: Any = None) -> None:
 
         Read-only; archived files are integrity-checked before diffing.
         """
+        _guard_optional_path(project_path, mode="read", purpose="project")
         path, error = _resolve_project_path(project_path)
         if error:
             return error
+        if path is not None:
+            path_guard.guard_path(path, mode="read", purpose="project", allow_missing=True)
         return _TX_MANAGER.diff_versions(path, version_a, version_b)
 
     @tools.write("Rollback Project Version", destructive=True)
@@ -1312,9 +1408,12 @@ def register(tools: ToolRegistrar, journal: Any = None) -> None:
         True only once FL confirms the load). Clients that support elicitation are asked to
         confirm first; a declined rollback returns `error='not_confirmed'` and changes nothing.
         """
+        _guard_optional_path(project_path, mode="write", purpose="project")
         path, error = _resolve_project_path(project_path)
         if error:
             return error
+        if path is not None:
+            path_guard.guard_path(path, mode="write", purpose="project", allow_missing=True)
         if ctx is not None:
             summary: dict[str, Any] = {"project_path": str(path), "version_id": version_id, "reopen": bool(reopen)}
             try:
@@ -1370,6 +1469,7 @@ def register(tools: ToolRegistrar, journal: Any = None) -> None:
         """
         from .. import project_memory
 
+        _guard_optional_path(flp_path, mode="read", purpose="project memory")
         memory = project_memory.load_memory(flp_path, project_name=project_name)
         path = project_memory.memory_path(flp_path, project_name=project_name)
         result: dict[str, Any] = {"ok": True, "path": str(path), "exists": path.is_file(), "memory": memory}
@@ -1420,6 +1520,7 @@ def register(tools: ToolRegistrar, journal: Any = None) -> None:
         """
         from .. import project_memory
 
+        _guard_optional_path(flp_path, mode="write", purpose="project memory")
         memory = project_memory.load_memory(flp_path, project_name=project_name)
         if memory.get("_read_error"):
             # Saving now would replace the unreadable (but maybe intact) file with a fresh memory.
@@ -1510,6 +1611,8 @@ def register(tools: ToolRegistrar, journal: Any = None) -> None:
         FL (right-click the knob > 'Link to controller'). Returns `channel_index` (0-based),
         `length_ticks`, `linked`, `target` and `verification`.
         """
+        path_guard.guard_path(source_path, mode="read", purpose="source project", allow_missing=True)
+        path_guard.guard_path(output_path, mode="write", purpose="output project", allow_missing=True)
         return _add_automation_clip(
             source_path,
             output_path,
@@ -1558,6 +1661,10 @@ def register(tools: ToolRegistrar, journal: Any = None) -> None:
             bool,
             Field(description="If True, compile and verify in memory without writing. Default False (write `output_path`)."),
         ] = False,
+        auto_graft_factory: Annotated[
+            bool,
+            Field(description="If True (default) and Patch Mine does not supply a patch, automatically graft an installed FL Studio factory `.fst` preset state for stock generators so the compiled `.flp` plays audibly out of the box."),
+        ] = True,
     ) -> dict[str, Any]:
         """Compile a multitrack MIDI file into a round-trip verified FL Studio `.flp` (offline; FL need not run).
 
@@ -1569,15 +1676,23 @@ def register(tools: ToolRegistrar, journal: Any = None) -> None:
         """
         from ..midi_to_flp import compile_midi_to_flp
 
+        path_guard.guard_path(midi_path, mode="read", purpose="MIDI file", allow_missing=True)
+        path_guard.guard_path(output_path, mode="write", purpose="output project", allow_missing=True)
+        _guard_optional_path(source_path, mode="read", purpose="source project")
+        compile_kwargs: dict[str, Any] = {
+            "source_path": source_path,
+            "patch_mine_match": patch_mine_match,
+            "split_by_channel": split_by_channel,
+            "assign_mixer_tracks": assign_mixer_tracks,
+            "overwrite": overwrite,
+            "dry_run": dry_run,
+        }
+        if not auto_graft_factory or "auto_graft_factory" in inspect.signature(compile_midi_to_flp).parameters:
+            compile_kwargs["auto_graft_factory"] = auto_graft_factory
         return compile_midi_to_flp(
             midi_path,
             output_path,
-            source_path=source_path,
-            patch_mine_match=patch_mine_match,
-            split_by_channel=split_by_channel,
-            assign_mixer_tracks=assign_mixer_tracks,
-            overwrite=overwrite,
-            dry_run=dry_run,
+            **compile_kwargs,
         )
 
     @tools.write("Arrange Song from Reference Blueprint", destructive=True)
@@ -1638,6 +1753,14 @@ def register(tools: ToolRegistrar, journal: Any = None) -> None:
         """
         from .. import song_arranger
 
+        path_guard.guard_path(
+            project_path,
+            mode="write" if commit else "read",
+            purpose="project",
+            allow_missing=True,
+        )
+        _guard_optional_path(reference_path, mode="read", purpose="reference audio")
+        _guard_optional_path(assets_dir, mode="write", purpose="assets directory")
         result = song_arranger.arrange_song_from_blueprint(
             project_path,
             blueprint=blueprint,
@@ -1729,6 +1852,8 @@ def register(tools: ToolRegistrar, journal: Any = None) -> None:
         """
         from .. import project_memory
 
+        _guard_path_list(flp_paths, mode="read", purpose="project")
+        _guard_path_list(roots, mode="read", purpose="projects directory")
         if action == "profile_get":
             profile = project_memory.load_producer_profile()
             out: dict[str, Any] = {"ok": True, "action": action, "profile": profile}

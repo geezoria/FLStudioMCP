@@ -15,6 +15,7 @@ from typing import Annotated, Any, Optional
 
 from pydantic import Field
 
+from .. import path_guard
 from ..file_bridge import stage_and_run
 from ..voice_to_midi import (
     Note,
@@ -193,6 +194,7 @@ def register(tools: ToolRegistrar) -> None:
         write directly into a Piano Roll in one call, or `audio_analyze` to also detect BPM,
         musical key, and onsets. Requires the `[audio]` extra (and `[polyphonic]` if `polyphonic=True`).
         """
+        path_guard.guard_path(audio_path, mode="read", purpose="audio file", allow_missing=True)
         err = _check_deps(polyphonic, need_mic=False)
         if err:
             return {"ok": False, "error": err}

@@ -28,7 +28,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from .. import midi_io
+from .. import midi_io, path_guard
 from ..bridge_client import get_client
 from ..file_bridge import stage_and_run
 from ..protocol import RPCError
@@ -332,6 +332,7 @@ def register(tools: ToolRegistrar) -> None:
         Use `piano_roll_add_notes` for inline note data or `piano_roll_export_midi` to save a
         Piano Roll as a MIDI file. Pass a channel and pattern to select the destination.
         """
+        path_guard.guard_path(path, mode="read", purpose="MIDI file", allow_missing=True)
         source = midi_io.read_midi(path, track=track, channel_filter=channel_filter,
                                    offset_bars=offset_bars, max_bars=max_bars)
         notes = source.pop("notes")
@@ -361,6 +362,7 @@ def register(tools: ToolRegistrar) -> None:
         change under MIDI FIFO pairing. Use `piano_roll_read` to inspect native FL fields
         or `piano_roll_import_midi` to load notes from a Standard MIDI File.
         """
+        path_guard.guard_path(output_path, mode="write", purpose="MIDI export", allow_missing=True)
         path = midi_io.validate_output_path(output_path)
         result = stage_and_run([{"action": "export_only"}], wait_sec=5.0,
                                channel=channel, pattern=pattern, require_target=True)
@@ -567,6 +569,7 @@ def register(tools: ToolRegistrar) -> None:
         """
         from .. import fsc_scores
 
+        path_guard.guard_path(output_path, mode="write", purpose="FL score export", allow_missing=True)
         return fsc_scores.write_fsc(
             output_path, notes, ppq=ppq, beats_per_bar=beats_per_bar, channel=channel, overwrite=overwrite,
         )
@@ -586,4 +589,5 @@ def register(tools: ToolRegistrar) -> None:
         """
         from .. import fsc_scores
 
+        path_guard.guard_path(path, mode="read", purpose="FL score", allow_missing=True)
         return fsc_scores.read_fsc(path)

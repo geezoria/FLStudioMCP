@@ -12,6 +12,7 @@ from typing import Annotated, Any, Literal, Optional
 from mcp.server.mcpserver import Context
 from pydantic import Field
 
+from .. import path_guard
 from ..bridge_client import get_client
 from ._meta import ToolRegistrar
 
@@ -798,6 +799,10 @@ def register(tools: ToolRegistrar) -> None:
         """
         from .. import mcp_ux, patch_mine
 
+        if roots is not None:
+            for root in roots:
+                path_guard.guard_path(root, mode="read", purpose="patch mine root", allow_missing=True)
+
         clamped_max = max(1, int(max_files))
 
         def _work() -> dict[str, Any]:
@@ -923,6 +928,8 @@ def register(tools: ToolRegistrar) -> None:
         """
         from .. import session_console, variations
 
+        if output_dir is not None and (not isinstance(output_dir, str) or output_dir.strip()):
+            path_guard.guard_path(output_dir, mode="write", purpose="variations output directory", allow_missing=True)
         if audition and (isinstance(audition_note, bool) or not 0 <= int(audition_note) <= 127):
             raise ValueError("audition_note must be a MIDI note between 0 and 127")
 
