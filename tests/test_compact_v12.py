@@ -941,15 +941,17 @@ def test_main_defaults_persist_state_to_1_without_clobbering_explicit_0(monkeypa
     monkeypatch.setattr(server_mod.sys, "platform", "linux")
 
     try:
-        # Unset -> main() defaults FLMCP_PERSIST_STATE="1"
+        # Unset -> main() defaults FLMCP_PERSIST_STATE="1" while running and cleans up on exit
         os.environ.pop(state_store.PERSIST_STATE_ENV, None)
         server_mod.main()
         assert seen[-1] == "1"
+        assert state_store.PERSIST_STATE_ENV not in os.environ
 
         # Explicit "0" -> main() preserves "0"
         os.environ[state_store.PERSIST_STATE_ENV] = "0"
         server_mod.main()
         assert seen[-1] == "0"
+        assert os.environ.get(state_store.PERSIST_STATE_ENV) == "0"
     finally:
         if had_prev and prev_val is not None:
             os.environ[state_store.PERSIST_STATE_ENV] = prev_val

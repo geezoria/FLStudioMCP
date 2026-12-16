@@ -543,19 +543,25 @@ def build_app() -> MCPServer:
 
 
 def main() -> None:
-    os.environ.setdefault(state_store.PERSIST_STATE_ENV, "1")
-    app = build_app()
-    if sys.platform == "darwin":
-        from .bridge_client import get_client
+    set_default_persist = state_store.PERSIST_STATE_ENV not in os.environ
+    if set_default_persist:
+        os.environ[state_store.PERSIST_STATE_ENV] = "1"
+    try:
+        app = build_app()
+        if sys.platform == "darwin":
+            from .bridge_client import get_client
 
-        client = get_client()
-        client.prepare_wake()
-        try:
+            client = get_client()
+            client.prepare_wake()
+            try:
+                app.run()
+            finally:
+                client.close()
+        else:
             app.run()
-        finally:
-            client.close()
-    else:
-        app.run()
+    finally:
+        if set_default_persist:
+            os.environ.pop(state_store.PERSIST_STATE_ENV, None)
 
 
 if __name__ == "__main__":
