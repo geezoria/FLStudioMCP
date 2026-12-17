@@ -454,7 +454,10 @@ def test_windows_unc_blocked_by_default_without_network_resolve(
 
     monkeypatch.setattr(Path, "resolve", spy_resolve)
 
-    assert path_guard.is_sensitive_path(Path(unc_path)) is not None
+    assert path_guard.is_sensitive_path(unc_path) is not None
+    # Python 3.10 WindowsPath collapses share-less `\\onlyserver` to `\onlyserver` at construction time.
+    if str(Path(unc_path)).startswith(("\\\\", "//")):
+        assert path_guard.is_sensitive_path(Path(unc_path)) is not None
     with pytest.raises(ValueError, match="Refusing"):
         path_guard.guard_path(unc_path, mode="read")
     # Must reject un-allowlisted UNC paths without touching SMB via Path.resolve().
@@ -621,3 +624,29 @@ def test_windows_trailing_dots_and_spaces_rejected_and_normalized_in_path_key(
     assert path_guard._path_key(tmp_path / ".ssh " / "authorized_keys.") == path_guard._path_key(base)
     assert path_guard._path_key(tmp_path / ".netrc.") == path_guard._path_key(tmp_path / ".netrc")
     assert path_guard._path_key(tmp_path / ".netrc ") == path_guard._path_key(tmp_path / ".netrc")
+
+
+def test_symlink_inside_sensitive_dir_pointing_outside_still_blocked(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Symlinks located inside a sensitive dir (e.g. Ubuntu /usr/bin/env -> /usr/lib/...) stay blocked."""
+    fake_home = tmp_path / "home"
+    ssh_dir = fake_home / ".ssh"
+    ssh_dir.mkdir(parents=True)
+    outside = tmp_path / "outside_target.txt"
+    outside.write_text("target", encoding="utf-8")
+
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    # Simulate a symlink inside ~/.ssh resolving to `outside` (works even without OS symlink privileges).
+    link_path = ssh_dir / "config_link"
+    real_resolve = path_guard._resolve_path
+
+    def fake_resolve(raw: str | os.PathLike[str], *, purpose: str = "file") -> Path:
+        if os.fspath(raw) == str(link_path):
+            return outside.resolve()
+        return real_resolve(raw, purpose=purpose)
+
+    monkeypatch.setattr(path_guard, "_resolve_path", fake_resolve)
+    assert path_guard.is_sensitive_path(link_path) == "SSH credentials (~/.ssh)"
+    with pytest.raises(ValueError, match="SSH credentials"):
+        path_guard.guard_path(link_path, mode="read")

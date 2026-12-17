@@ -484,7 +484,19 @@ class ProjectSyncTracker:
             base_dir=self._state_dir,
         )
 
+    def _resolve_key_locked(self, key: str) -> str:
+        """Return existing matching key in ``self._projects`` (case-insensitive on win32/darwin)."""
+        if key in self._projects:
+            return key
+        if sys.platform in ("win32", "darwin"):
+            folded = key.casefold()
+            for existing in self._projects:
+                if existing.casefold() == folded:
+                    return existing
+        return key
+
     def _put_record_locked(self, key: str, rec: dict[str, Any]) -> None:
+        key = self._resolve_key_locked(key)
         self._deleted_keys.discard(key)
         self._deferred_rows.pop(key, None)
         if key in self._projects:
@@ -500,7 +512,7 @@ class ProjectSyncTracker:
         key = _project_key(path)
         with self._lock:
             self._recover_failed_load_locked()
-            rec = self._projects.get(key)
+            rec = self._projects.get(self._resolve_key_locked(key))
             return copy.deepcopy(rec) if rec is not None else None
 
     def list_tracked(self) -> list[dict[str, Any]]:
@@ -521,6 +533,7 @@ class ProjectSyncTracker:
             path = _guard_project_path(flp_path)
             key = _project_key(path)
             self._recover_failed_load_locked()
+            key = self._resolve_key_locked(key)
             self._deleted_keys.add(key)
             removed = 0
             if key in self._projects:
@@ -553,6 +566,7 @@ class ProjectSyncTracker:
 
         with self._lock:
             self._recover_failed_load_locked()
+            key = self._resolve_key_locked(key)
             prev = self._projects.get(key) or {}
             rec: dict[str, Any] = {
                 "project_path": str(path),
@@ -612,6 +626,7 @@ class ProjectSyncTracker:
 
         with self._lock:
             self._recover_failed_load_locked()
+            key = self._resolve_key_locked(key)
             prev = self._projects.get(key) or {}
             rec: dict[str, Any] = {
                 "project_path": str(path),
@@ -667,6 +682,7 @@ class ProjectSyncTracker:
 
         with self._lock:
             self._recover_failed_load_locked()
+            key = self._resolve_key_locked(key)
             prev = self._projects.get(key) or {}
             manifest_ver = _read_manifest_version_id(path, fp["sha256"])
             synced_version = manifest_ver or prev.get("disk_version_id") or prev.get("live_version_id")
@@ -727,7 +743,7 @@ class ProjectSyncTracker:
 
         with self._lock:
             self._recover_failed_load_locked()
-            rec = copy.deepcopy(self._projects.get(key)) or {}
+            rec = copy.deepcopy(self._projects.get(self._resolve_key_locked(key))) or {}
 
         running = _is_fl_running() if fl_running is None else bool(fl_running)
         if running:
@@ -937,8 +953,16 @@ class ProjectSyncTracker:
         eff_wait = min(max(float(wait_sec), 0.0), MAX_SAVE_WAIT_SEC)
         eff_poll = max(0.005, float(poll_interval))
         deadline = time.monotonic() + eff_wait
+
+        def _is_changed_nonempty(fp: dict[str, Any]) -> bool:
+            return bool(
+                fp["exists"]
+                and int(fp.get("size") or 0) > 0
+                and (fp["exists"], fp["sha256"], fp["mtime_ns"]) != before_key
+            )
+
         after = file_fingerprint(path)
-        changed = bool(after["exists"] and (after["exists"], after["sha256"], after["mtime_ns"]) != before_key)
+        changed = _is_changed_nonempty(after)
 
         while not changed and time.monotonic() < deadline:
             remaining = deadline - time.monotonic()
@@ -946,7 +970,27 @@ class ProjectSyncTracker:
                 break
             time.sleep(min(eff_poll, remaining))
             after = file_fingerprint(path)
-            changed = bool(after["exists"] and (after["exists"], after["sha256"], after["mtime_ns"]) != before_key)
+            changed = _is_changed_nonempty(after)
+
+        # Wait one brief settle window when a change was detected so non-atomic
+        # truncate+write flushes (e.g. FL Studio saving a large .flp on NTFS) finish
+        # before we hash the baseline.
+        if changed and eff_wait > 0.0:
+            settle_step = min(eff_poll, 0.05)
+            prev_fp = (after["size"], after["sha256"], after["mtime_ns"])
+            while time.monotonic() < deadline:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(settle_step, remaining))
+                probe = file_fingerprint(path)
+                if not probe["exists"] or int(probe.get("size") or 0) <= 0:
+                    continue
+                cur_fp = (probe["size"], probe["sha256"], probe["mtime_ns"])
+                after = probe
+                if cur_fp == prev_fp:
+                    break
+                prev_fp = cur_fp
 
         if not after["exists"]:
             sync = self.get_sync_status(path, fl_running=eff_running, fl_title=fl_title)
@@ -1010,13 +1054,13 @@ class ProjectSyncTracker:
                     "hint": hint,
                 }
 
-        self.record_live_baseline(
+        baseline_rec = self.record_live_baseline(
             path,
             version_id=version_id,
             fl_title=fl_title,
             source="save_handoff",
         )
-        baseline_sha = after["sha256"]
+        baseline_sha = baseline_rec["live_sha256"]
         sync = self.get_sync_status(path, fl_running=eff_running, fl_title=fl_title)
         saved_to_disk = bool(changed)
 

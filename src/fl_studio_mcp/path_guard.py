@@ -209,6 +209,18 @@ def _is_within(path: Path, root: Path) -> bool:
         return False
 
 
+def _lexical_path(raw: str | os.PathLike[str]) -> Path:
+    """Normalize ``~`` and relative segments WITHOUT following symlinks."""
+    text = _strip_win_prefix(os.fspath(raw))
+    if sys.platform == "win32" and os.name != "nt":
+        if _parse_win_unc(text) is not None or _WIN_DRIVE_PREFIX_RE.match(text):
+            return Path(ntpath.normpath(text.replace("/", "\\")))
+    expanded = os.path.expanduser(text)
+    if sys.platform == "win32" and os.name == "nt":
+        return Path(_strip_win_prefix(os.path.abspath(expanded)))
+    return Path(os.path.abspath(expanded))
+
+
 def _resolve_path(raw: str | os.PathLike[str], *, purpose: str = "file") -> Path:
     text = _strip_win_prefix(os.fspath(raw))
     if sys.platform == "win32" and os.name != "nt":
@@ -354,6 +366,25 @@ def _match_sensitive_local(local_path: Path, roots: list[Path]) -> str | None:
     return None
 
 
+def _match_sensitive_local_or_lexical(
+    resolved: Path,
+    lexical: Path | None,
+    roots: list[Path],
+) -> str | None:
+    """Check sensitive rules against BOTH symlink-resolved and lexical paths.
+
+    Catches symlinks pointing *into* sensitive directories (via ``resolved``) as well
+    as symlinks living *inside* sensitive directories whose targets live elsewhere
+    (e.g. Ubuntu 25.10/26.04 ``/usr/bin/env -> /usr/lib/cargo/bin/coreutils/env``).
+    """
+    reason = _match_sensitive_local(resolved, roots)
+    if reason is not None:
+        return reason
+    if lexical is not None and _path_key(lexical) != _path_key(resolved):
+        return _match_sensitive_local(lexical, roots)
+    return None
+
+
 def _check_win_unc_policy(
     raw_text: str,
     roots: list[Path],
@@ -457,6 +488,7 @@ def is_sensitive_path(path: Path | PurePath | str) -> str | None:
             if unc_reason == _OUTSIDE_ALLOWED_UNC:
                 return "Windows UNC/network path"
             return unc_reason
+        return _match_sensitive_local_or_lexical(resolved, _lexical_path(raw_text), roots)
     return _match_sensitive_local(resolved, roots)
 
 
@@ -543,7 +575,7 @@ def guard_path(
                     f"Set {ALLOWED_DIRS_ENV} to explicitly allow a directory if intentional."
                 )
         else:
-            sensitive_reason = _match_sensitive_local(resolved, roots)
+            sensitive_reason = _match_sensitive_local_or_lexical(resolved, _lexical_path(text), roots)
             if sensitive_reason is not None:
                 raise ValueError(
                     f"Refusing {mode} access to sensitive {purpose} path ({sensitive_reason}): {resolved}. "

@@ -1672,3 +1672,51 @@ def test_sync_tools_reject_non_flp_suffix_and_cap_wait_sec(
             assert neg_wait.is_error
 
     run(exercise)
+
+
+def test_prepare_save_handoff_ignores_transient_zero_byte_truncation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Non-atomic truncate+write saves (e.g. FL Studio on NTFS) must not record an empty-file hash."""
+    tracker = project_sync.ProjectSyncTracker()
+    flp = _write_flp(tmp_path / "TruncateRace.flp", b"before-save-bytes")
+    before_fp = project_sync.file_fingerprint(flp)
+    after_bytes = b"settled-flp-payload-v2"
+
+    # Simulate polling sequence: initial read (before), transient 0-byte truncation, then final settled write.
+    empty_fp = {"exists": True, "size": 0, "mtime_ns": before_fp["mtime_ns"] + 100, "sha256": hashlib.sha256(b"").hexdigest()}
+    final_fp = {"exists": True, "size": len(after_bytes), "mtime_ns": before_fp["mtime_ns"] + 200, "sha256": hashlib.sha256(after_bytes).hexdigest()}
+    reads = iter([before_fp, empty_fp, empty_fp, final_fp, final_fp, final_fp, final_fp])
+    monkeypatch.setattr(project_sync, "file_fingerprint", lambda _p: next(reads, final_fp))
+
+    res = tracker.prepare_save_handoff(
+        flp,
+        save_fn=lambda: {"ok": True},
+        wait_sec=1.0,
+        poll_interval=0.005,
+        fl_running=True,
+        fl_title="TruncateRace.flp - FL Studio 2026",
+    )
+    assert res["ok"] is True
+    assert res["saved_to_disk"] is True
+    assert res["changed"] is True
+    assert res["baseline_sha256"] == final_fp["sha256"]
+    assert res["baseline_sha256"] != empty_fp["sha256"]
+
+
+def test_sync_tracker_case_insensitive_lookup_after_linux_to_win32_switch(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Case-insensitive platforms match records stored with mixed-case keys (e.g. from POSIX)."""
+    tracker = project_sync.ProjectSyncTracker()
+    flp = _write_flp(tmp_path / "MixedCase.flp", b"flp-v1")
+    monkeypatch.setattr(project_sync.sys, "platform", "linux")
+    tracker.record_live_baseline(flp, version_id="v0001", fl_title="MixedCase.flp - FL Studio 2026")
+    _write_flp(flp, b"flp-v2")
+    tracker.record_disk_commit(flp, version_id="v0002", summary="edit")
+
+    monkeypatch.setattr(project_sync.sys, "platform", "win32")
+    monkeypatch.setattr(fl_windows.sys, "platform", "win32")
+    status = tracker.get_sync_status(flp, fl_running=True, fl_title="MixedCase.flp - FL Studio 2026")
+    assert status["state"] == "disk_ahead"
+    assert status["disk_version_id"] == "v0002"
