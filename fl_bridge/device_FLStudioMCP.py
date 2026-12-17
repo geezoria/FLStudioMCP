@@ -1674,6 +1674,14 @@ def h_mixer_get_eq(p):
     return {"bands": bands, "band_count": band_count}
 
 
+def _eq_freq_position(hz):
+    """Exact inverse of FL Studio's built-in mixer EQ frequency law:
+    f(x) = 10 + 159.9 * (101**x - 1) over x in [0, 1] -> [10 Hz, 16000 Hz].
+    Verified on FL Studio 26.2 [build 5858] to within 0.0002 Hz across 10..16000 Hz."""
+    hz = max(10.0, min(16000.0, float(hz)))
+    return math.log(1.0 + (hz - 10.0) / 159.9) / math.log(101.0)
+
+
 def h_mixer_set_eq_band(p):
     tr = _mixer_track(p["track"])
     band = int(p["band"])
@@ -1707,11 +1715,21 @@ def h_mixer_set_eq_band(p):
             except TypeError:
                 return None
 
-        found = _bisect_control(frequency_at, float(p["freq_hz"]))
-        if found is None:
+        low = frequency_at(0.0)
+        high = frequency_at(1.0)
+        if low is None or high is None:
             mixer.setEqFrequency(tr, band, original_freq)
             return _unsupported("Setting mixer EQ in Hz", "mixer.getEqFrequency(track, band, 1)")
-        mixer.setEqFrequency(tr, band, found[0])
+        if abs(high - low) > 1e-6:
+            found = _bisect_control(frequency_at, float(p["freq_hz"]))
+            if found is None:
+                mixer.setEqFrequency(tr, band, original_freq)
+                return _unsupported("Setting mixer EQ in Hz", "mixer.getEqFrequency(track, band, 1)")
+            mixer.setEqFrequency(tr, band, found[0])
+        else:
+            # FL Studio 26.2+ lags mixer.getEqFrequency until after the callback ends,
+            # so probing 0.0 and 1.0 returns the same pre-edit Hz. Use FL's exact law.
+            mixer.setEqFrequency(tr, band, _eq_freq_position(p["freq_hz"]))
     elif p.get("frequency") is not None:
         mixer.setEqFrequency(tr, band, float(p["frequency"]))
     if p.get("gain_db") is not None:

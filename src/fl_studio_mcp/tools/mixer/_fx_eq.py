@@ -422,8 +422,26 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
         and real-unit readback; for surgical multi-band filtering, load `Fruity Parametric EQ 2`
         via `mixer_load_effect`.
         """
-        return _pkg().get_client().call("mixer.setEQBand", track=track, band=band, gain=gain,
-                                        frequency=frequency, gain_db=gain_db, freq_hz=freq_hz, bandwidth=bandwidth)
+        client = _pkg().get_client()
+        result = client.call(
+            "mixer.setEQBand",
+            track=track,
+            band=band,
+            gain=gain,
+            frequency=frequency,
+            gain_db=gain_db,
+            freq_hz=freq_hz,
+            bandwidth=bandwidth,
+        )
+        if isinstance(result, dict) and result.get("ok") is False:
+            return result
+        # FL Studio 26.2+ lags mixer EQ getter readbacks until the callback ends (just like
+        # mixer.setVolumeDb); follow up with mixer.getEQ so callers receive the applied state.
+        if any(v is not None for v in (gain, frequency, gain_db, freq_hz, bandwidth)):
+            fresh = client.call("mixer.getEQ", track=track)
+            if isinstance(fresh, dict) and isinstance(fresh.get("bands"), list):
+                return fresh
+        return result
 
     @tools.read("List Musical FX Intents")
     def mixer_list_intents() -> dict[str, Any]:

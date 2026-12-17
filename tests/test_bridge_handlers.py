@@ -995,6 +995,39 @@ def test_eq_real_units_readback_and_normalized_compatibility(monkeypatch):
     assert r["ok"] is False and state == before
 
 
+def test_set_eq_band_handles_fl262_lagged_readback(monkeypatch):
+    """FL Studio 26.2 [build 5858] lags mixer.getEq* getters until the callback ends."""
+    m = bridge.mixer
+    committed = {"gain": 0.5, "frequency": 0.0881500244140625, "bandwidth": 0.26702880859375}
+    pending = dict(committed)
+
+    def freq_law(x):
+        return 10.0 + 159.9 * (101.0 ** x - 1.0)
+
+    monkeypatch.setattr(m, "getEqBandCount", lambda: 3)
+    # Getters return `committed` (stale during the callback), setters stage into `pending`.
+    monkeypatch.setattr(m, "setEqGain", lambda t, b, v: pending.__setitem__("gain", v), raising=False)
+    monkeypatch.setattr(m, "setEqFrequency", lambda t, b, v: pending.__setitem__("frequency", v), raising=False)
+    monkeypatch.setattr(m, "setEqBandwidth", lambda t, b, v: pending.__setitem__("bandwidth", v), raising=False)
+    monkeypatch.setattr(m, "getEqGain", lambda t, b, mode=0: committed["gain"] * 36 - 18 if mode else committed["gain"])
+    monkeypatch.setattr(m, "getEqFrequency", lambda t, b, mode=0: freq_law(committed["frequency"]) if mode else committed["frequency"])
+    monkeypatch.setattr(m, "getEqBandwidth", lambda t, b: committed["bandwidth"])
+
+    bridge._execute("mixer.setEQBand", {"track": 1, "band": 0, "gain_db": -2.5, "freq_hz": 880.0, "bandwidth": 0.62})
+    # Callback finished -> FL commits the staged EQ values for the next callback.
+    committed.update(pending)
+    after = bridge._execute("mixer.getEQ", {"track": 1})["bands"][0]
+    assert after["gain_db"] == pytest.approx(-2.5, abs=1e-4)
+    assert after["freq_hz"] == pytest.approx(880.0, abs=0.05)
+    assert after["bandwidth"] == pytest.approx(0.62, abs=1e-4)
+
+    # Edge clamps (below 10 Hz / above 16000 Hz) stay cleanly within [0.0, 1.0].
+    assert bridge._eq_freq_position(10.0) == pytest.approx(0.0, abs=1e-9)
+    assert bridge._eq_freq_position(16000.0) == pytest.approx(1.0, abs=1e-9)
+    assert bridge._eq_freq_position(5.0) == 0.0
+    assert bridge._eq_freq_position(24000.0) == 1.0
+
+
 def test_time_signature_uses_native_setters(monkeypatch):
     calls = []
     for key in ("setNumerator", "setDenominator"):

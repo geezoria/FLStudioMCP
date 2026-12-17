@@ -40,8 +40,10 @@ SKIP_READS = {
     "piano_roll_read",  # needs a channel; checked in piano_roll()
     "mixer_peak_watch",  # plays for 8 s by default; checked with 1 s in reads()
     "mixer_vocal_balance",  # needs a vocal track + live loopback capture
+    "plugin_semantic_map",  # needs a channel, track+slot, or plugin_name; checked in plugins()
+    "project_sync_status",  # needs a saved .flp on disk; checked in v11_checks()
     "project_versions",  # needs a saved .flp on disk; scratch projects are unsaved
-    "fl_run_benchmark",  # offline 70-task suite; checked in v11_checks()
+    "fl_run_benchmark",  # offline 75-task suite; checked in v11_checks()
     "gen_analyze_musical_context",  # needs an open Piano Roll or explicit notes; checked offline in main()
     "fl_search_tools",  # checked explicitly with query in reads()
 }
@@ -166,7 +168,20 @@ async def mixing_roundtrip(c: Check) -> None:
     original = await c.call("fl_call_raw", action="arrangement.selectionStatus")
     await c.expect("mixer_peak_watch", lambda d: d["samples"] > 0, seconds=1, start_bar=1, end_bar=2)
     after = await c.call("fl_call_raw", action="arrangement.selectionStatus")
-    c.record("playlist selection restored", after == original and "_error" not in after)
+    # FL reports (start=0, end=-1) on a fresh project before any selection and (-1, -1) after
+    # selectionClear(); both represent an inactive selection, so compare bounds only when active.
+    sel_restored = (
+        "_error" not in after
+        and after.get("active") == original.get("active")
+        and (
+            not original.get("active")
+            or (
+                after.get("start_tick") == original.get("start_tick")
+                and after.get("end_tick") == original.get("end_tick")
+            )
+        )
+    )
+    c.record("playlist selection restored", sel_restored, "" if sel_restored else f"before={original} after={after}")
 
     with tempfile.TemporaryDirectory(prefix="flmcp-live-") as folder, patch.dict(
             os.environ, FLMCP_CHECKPOINT_DIR=folder):
@@ -326,6 +341,15 @@ async def plugins(c: Check, seen: dict[str, dict]) -> None:
         os.environ, FLMCP_PLUGIN_MAP_CACHE=os.path.join(pmap_dir, "maps.json")
     ):
         await c.expect("plugin_map_controls", lambda d: "controls" in d, index=idx)
+    await c.expect("plugin_semantic_map", lambda d: d.get("ok") is True and isinstance(d.get("controls"), dict), channel=idx)
+    await c.expect(
+        "plugin_shape_sound",
+        lambda d: d.get("ok") is True and d.get("dry_run") is True,
+        label="plugin_shape_sound(dry_run)",
+        channel=idx,
+        macro="brighter",
+        dry_run=True,
+    )
     await c.expect("plugin_preset_count", index=idx)
     first = (params.get("params") or [None])[0]
     if first:
@@ -489,6 +513,12 @@ async def v11_checks(c: Check) -> None:
     else:
         c.record("v11 fl_setup(check)", False, "unexpected result: " + json.dumps(setup)[:120])
 
+    await c.expect(
+        "fl_setup",
+        lambda d: d.get("ok") is True and isinstance(d.get("steps"), list) and len(d["steps"]) == 7,
+        label="v11 fl_setup(self_test)",
+        action="self_test",
+    )
     await c.expect(
         "fl_job_list",
         lambda d: d.get("ok") is True and isinstance(d.get("jobs"), list),
@@ -673,6 +703,21 @@ async def audio_checks(c: Check) -> None:
     )
     c.record("audio capture_provenance", prov_ok, detail)
 
+    crit = await c.call("mixer_critique_mix", duration_sec=1.5)
+    if "_error" in crit:
+        c.record("audio mixer_critique_mix", False, crit["_error"].splitlines()[0])
+    elif crit.get("ok") is False:
+        reason = str(crit.get("error") or crit.get("hint") or crit)
+        unsupported = any(s in reason.lower() for s in (*NOT_SUPPORTED, "missing optional audio", "[audio]"))
+        c.record("audio mixer_critique_mix", False, reason, "N/A" if unsupported else None)
+    else:
+        crit_ok = isinstance(crit.get("overall_score"), (int, float)) and isinstance(crit.get("issues"), list)
+        c.record(
+            "audio mixer_critique_mix",
+            crit_ok,
+            f"score={crit.get('overall_score')} silent={crit.get('silent')} issues={len(crit.get('issues') or [])}",
+        )
+
 
 async def main(args: argparse.Namespace) -> int:
     os.environ["FLMCP_TOOLSETS"] = "all"
@@ -687,6 +732,11 @@ async def main(args: argparse.Namespace) -> int:
         started = time.monotonic()
         if args.flp:
             await c.expect("project_inspect_flp", lambda d: d["ppq"] > 0 and not d["warnings"], path=args.flp)
+            await c.expect(
+                "project_sync_status",
+                lambda d: d.get("ok") is True and d.get("state") in ("in_sync", "live_ahead", "disk_ahead", "diverged", "untracked"),
+                project_path=args.flp,
+            )
         seen = await reads(c)
         await v1_bridge_reads(c)
         await c.expect("fl_batch", lambda d: len(d["results"]) == 2 and all(r["ok"] for r in d["results"]),
