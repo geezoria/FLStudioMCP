@@ -24,7 +24,14 @@ from typing import Any
 
 import pytest
 
-from fl_studio_mcp import agent_eval, job_manager, server as server_mod, variations
+from fl_studio_mcp import (
+    agent_eval,
+    job_manager,
+    project_sync,
+    server as server_mod,
+    session_console,
+    variations,
+)
 from fl_studio_mcp.tools import project as project_tools
 
 EXPECTED_SCENARIO_IDS: tuple[str, ...] = (
@@ -446,15 +453,242 @@ def test_live_llm_gemini_wire_format_loop(monkeypatch: pytest.MonkeyPatch) -> No
     assert first_req["headers"]["x-goog-api-key"] == "test-gemini-key"
     decls = first_req["body"]["tools"][0]["functionDeclarations"]
     assert len(decls) == 15
-    # Sanitized Gemini parameter schemas must not leak unsupported JSON Schema keywords.
+    # Gemini v1beta declarations must emit `parametersJsonSchema` (never legacy `parameters`),
+    # preserving empty `properties: {}`, `args` objects, `anyOf`, and `additionalProperties`.
+    assert all("parametersJsonSchema" in d and "parameters" not in d for d in decls)
+    by_name = {d["name"]: d["parametersJsonSchema"] for d in decls}
+    assert by_name["fl_ping"].get("properties") == {}
+    assert "args" in (by_name["fl_compose"].get("properties") or {})
     dumped = json.dumps(decls)
-    assert '"anyOf"' not in dumped
-    assert '"additionalProperties"' not in dumped
+    assert '"anyOf"' in dumped
+    assert '"additionalProperties"' in dumped
 
     turn2_parts = recorded[1]["body"]["contents"][-1]["parts"]
     assert len(turn2_parts) == 3
     assert all("functionResponse" in p for p in turn2_parts)
     assert turn2_parts[2]["functionResponse"]["name"] == "fl_search_tools"
+    assert isinstance(turn2_parts[2]["functionResponse"]["response"]["result"], str)
+    assert "gen_chord_notes" in turn2_parts[2]["functionResponse"]["response"]["result"]
+
+
+def test_gemini_response_capping_and_error_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    """[M7] Gemini functionResponse.response.result is capped via _serialize_tool_output and sends error text on is_error."""
+    huge = "x" * 20_000
+    assert agent_eval._serialize_tool_output({"blob": huge}, "", False).endswith("...[truncated]")
+    assert len(agent_eval._serialize_tool_output({"blob": huge}, "", False)) == 12_000 + len("...[truncated]")
+    assert agent_eval._serialize_tool_output({"path": Path("demo.flp")}, "", False) == '{"path": "demo.flp"}'
+    assert agent_eval._serialize_tool_output({"ignored": 1}, "real tool error text", True) == "real tool error text"
+    err_trunc = agent_eval._serialize_tool_output({}, "E" * 15_000, True)
+    assert err_trunc.endswith("...[truncated]") and len(err_trunc) == 12_000 + len("...[truncated]")
+
+    recorded = _install_mock_http(monkeypatch, [
+        {
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        # Trigger an MCP validation error so res.is_error is True.
+                        {"functionCall": {"name": "fl_compose", "args": {"action": "nonexistent_action_xyz"}}},
+                        # Large payload from fl_search_tools with high limit.
+                        {"functionCall": {"name": "fl_search_tools", "args": {"query": "", "limit": 200}}},
+                    ],
+                }
+            }]
+        },
+        {
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [{"text": "Done"}],
+                }
+            }]
+        },
+    ])
+
+    agent_eval.run_live_llm_trajectories(
+        "gemini",
+        "gemini-2.5-pro",
+        scenario_ids=["discovery.search_and_schema_grounding"],
+        api_key="test-gemini-key",
+        max_turns=3,
+    )
+    assert len(recorded) == 2
+    turn2_parts = recorded[1]["body"]["contents"][-1]["parts"]
+    err_resp = turn2_parts[0]["functionResponse"]["response"]
+    assert err_resp["is_error"] is True
+    assert isinstance(err_resp["result"], str)
+    assert "nonexistent_action_xyz" in err_resp["result"]
+    big_resp = turn2_parts[1]["functionResponse"]["response"]
+    assert big_resp["is_error"] is False
+    assert isinstance(big_resp["result"], str)
+    assert len(big_resp["result"]) <= 12_000 + len("...[truncated]")
+
+
+def test_openai_malformed_json_returns_tool_error_without_calling_tool(monkeypatch: pytest.MonkeyPatch) -> None:
+    """[L14] Malformed OpenAI tool JSON sends a role='tool' error back instead of calling the tool with {}."""
+    recorded = _install_mock_http(monkeypatch, [
+        {
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {"id": "call_bad_json", "type": "function", "function": {"name": "fl_compose", "arguments": "{bad json"}},
+                        {"id": "call_bad_type", "type": "function", "function": {"name": "fl_compose", "arguments": "[1, 2]"}},
+                        {"id": "call_ok_1", "type": "function", "function": {"name": "fl_ping", "arguments": "{}"}},
+                        {"id": "call_ok_2", "type": "function", "function": {"name": "fl_list_toolsets", "arguments": "{}"}},
+                        {"id": "call_ok_3", "type": "function", "function": {"name": "fl_search_tools", "arguments": json.dumps({"query": "chord_notes"})}},
+                    ],
+                }
+            }]
+        },
+        {
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_recover",
+                            "type": "function",
+                            "function": {
+                                "name": "fl_compose",
+                                "arguments": json.dumps({"action": "chord_notes", "args": {"root": "C4", "quality": "min7"}}),
+                            },
+                        }
+                    ],
+                }
+            }]
+        },
+        {
+            "choices": [{
+                "message": {"role": "assistant", "content": "Recovered: [60, 63, 67, 70]."}
+            }]
+        },
+    ])
+
+    report = agent_eval.run_live_llm_trajectories(
+        "openai",
+        "gpt-4o",
+        scenario_ids=["discovery.search_and_schema_grounding"],
+        api_key="test-openai-key",
+        max_turns=5,
+    )
+    assert report["ok"] is True
+    assert report["total_validation_errors"] == 2
+    assert len(recorded) == 3
+
+    turn2_tool_msgs = {
+        m["tool_call_id"]: m["content"]
+        for m in recorded[1]["body"]["messages"]
+        if m.get("role") == "tool"
+    }
+    assert "Invalid JSON arguments" in turn2_tool_msgs["call_bad_json"]
+    assert "expected JSON object" in turn2_tool_msgs["call_bad_type"]
+    # Neither malformed call invoked fl_compose with {} (which would have returned help/unknown action).
+    assert "action" not in turn2_tool_msgs["call_bad_json"] or "Invalid JSON arguments" in turn2_tool_msgs["call_bad_json"]
+
+
+def test_http_post_json_wraps_timeout_and_decode_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    """[L14] _http_post_json wraps TimeoutError and JSONDecodeError in RuntimeError with URL context."""
+    url = "https://example.invalid/v1/test"
+
+    def _raise_timeout(*_a: Any, **_kw: Any) -> Any:
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _raise_timeout)
+    with pytest.raises(RuntimeError, match=r"example\.invalid/v1/test.*timed out"):
+        agent_eval._http_post_json(url, {"a": 1}, {}, timeout_sec=1.5)
+
+    class _BadJsonResp:
+        def read(self) -> bytes:
+            return b"<html>502 bad gateway</html>"
+
+        def __enter__(self) -> _BadJsonResp:
+            return self
+
+        def __exit__(self, *_exc: Any) -> bool:
+            return False
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *_a, **_kw: _BadJsonResp())
+    with pytest.raises(RuntimeError, match=r"Invalid JSON response from https://example\.invalid/v1/test"):
+        agent_eval._http_post_json(url, {"a": 1}, {}, timeout_sec=1.5)
+
+
+def test_agent_eval_preserves_host_project_sync_and_session_console_state(tmp_path: Path) -> None:
+    """[H3] _run_scenario snapshots/resets/restores project_sync._default and session_console sync & telemetry."""
+    outer_tracker = project_sync.ProjectSyncTracker(persist=False)
+    outer_flp = tmp_path / "host_song.flp"
+    outer_flp.write_bytes(b"FLhd\x06\x00\x00\x00\x00\x00\x00\x00\x60\x00FLdt\x00\x00\x00\x00")
+    outer_tracker.record_live_baseline(outer_flp, version_id="v0001", fl_title="host_song.flp - FL Studio 2026")
+    outer_sync = {"state": "in_sync", "project_name": "host_song.flp"}
+    outer_meters = {"integrated_lufs": -11.5, "true_peak_dbtp": -1.2, "correlation": 0.92}
+
+    with project_sync._default_lock:
+        saved_tracker = project_sync._default
+        project_sync._default = outer_tracker
+    with session_console._TELEMETRY_LOCK:
+        saved_tel = dict(session_console._TELEMETRY)
+        saved_sync = session_console._SYNC_STATE
+    try:
+        session_console.clear_telemetry()
+        session_console.record_meters(outer_meters)
+        session_console.record_sync_state(outer_sync)
+        before_tel = session_console.latest_telemetry()
+
+        # Run scenarios that write FLPs (calling project_sync) and record audio loudness / console state.
+        report = agent_eval.run_offline_trajectories(
+            scenario_ids=[
+                "flp.compile_zero_silence_beat",
+                "audio.stem_separation_and_loudness",
+                "ux.session_console_takes_and_jobs",
+            ]
+        )
+        assert report["ok"] is True
+
+        # Host project_sync tracker must be untouched and contain zero leaked temp FLP paths.
+        with project_sync._default_lock:
+            assert project_sync._default is outer_tracker
+        assert len(outer_tracker._projects) == 1
+        assert all("flmcp_eval_" not in k for k in outer_tracker._projects)
+
+        # Host session_console telemetry & sync state must be restored verbatim.
+        assert session_console.get_sync_state() == outer_sync
+        assert session_console.latest_telemetry() == before_tel
+    finally:
+        with project_sync._default_lock:
+            project_sync._default = saved_tracker
+        with session_console._TELEMETRY_LOCK:
+            session_console._TELEMETRY.clear()
+            session_console._TELEMETRY.update(saved_tel)
+            session_console._SYNC_STATE = saved_sync
+
+
+def test_patches_18_setup_forwards_kwargs_including_test_audio_loopback(tmp_path: Path) -> None:
+    """[M11] _patches_18_setup forwards **kwargs (including test_audio_loopback) and bounds timeout."""
+    import contextlib
+    from fl_studio_mcp import setup_service
+
+    seen: list[dict[str, Any]] = []
+    orig = setup_service.setup_self_test
+
+    def _spy(**kwargs: Any) -> dict[str, Any]:
+        seen.append(dict(kwargs))
+        return {"ok": True, "steps": []}
+
+    ctx = agent_eval.TrajectoryContext(scenario_id="ux.setup_check_and_offline_selftest", tmp=tmp_path)
+    with agent_eval._patched(setup_service, "setup_self_test", _spy):
+        with contextlib.ExitStack() as stack:
+            agent_eval._patches_18_setup(ctx, stack)
+            res = setup_service.setup_self_test(
+                test_piano_roll=False,
+                test_audio_loopback=True,
+                timeout_sec=15.0,
+                timeout=30.0,
+            )
+            assert res == {"ok": True, "steps": []}
+    assert setup_service.setup_self_test is orig
+    assert seen == [{"test_piano_roll": False, "test_audio_loopback": True, "timeout_sec": 0.2, "timeout": 0.2}]
 
 
 def test_live_llm_validation_guards(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -470,11 +704,18 @@ def test_live_llm_validation_guards(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(ValueError, match="max_turns"):
         agent_eval.run_live_llm_trajectories("openai", "gpt-4o", api_key="k", max_turns=0)
 
+    with pytest.raises(ValueError, match="timeout_sec"):
+        agent_eval.run_live_llm_trajectories("openai", "gpt-4o", api_key="k", timeout_sec=0)
+
     with pytest.raises(ValueError, match="Unknown scenario"):
         agent_eval.run_offline_trajectories(["does.not.exist"])
 
 
-def test_eval_cli_script_flags(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_eval_cli_script_flags(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     script = Path(__file__).resolve().parents[1] / "scripts" / "eval_agent_trajectories.py"
     spec = importlib.util.spec_from_file_location("_test_eval_cli", script)
     assert spec is not None and spec.loader is not None
@@ -503,3 +744,50 @@ def test_eval_cli_script_flags(tmp_path: Path, capsys: pytest.CaptureFixture[str
     assert out_json.is_file()
     data = json.loads(out_json.read_text(encoding="utf-8"))
     assert data["total"] == 3 and data["passed"] == 3
+
+    # [L14] Conflicting flag combos rejected cleanly with argparse error (SystemExit 2).
+    for bad_argv in (
+        ["--offline", "--provider", "openai"],
+        ["--offline", "--json", "--markdown"],
+        ["--offline", "--model", "gpt-4o"],
+        ["--model", "gpt-4o"],
+        ["--offline", "--base-url", "https://example.invalid"],
+        ["--provider", "openai", "--timeout", "0"],
+    ):
+        with pytest.raises(SystemExit) as exc_info:
+            cli_mod.main(bad_argv)
+        assert exc_info.value.code == 2
+        capsys.readouterr()
+
+    # [L14] --timeout and --base-url forward cleanly into run_live_llm_trajectories.
+    forwarded: list[dict[str, Any]] = []
+
+    def _fake_live(provider: str, model: str | None = None, **kwargs: Any) -> dict[str, Any]:
+        forwarded.append({"provider": provider, "model": model, **kwargs})
+        return {
+            "ok": True, "mode": "live_llm", "provider": provider, "model": model, "version": "1.2.0",
+            "total": 1, "passed": 1, "failed": 0, "pass_rate": 1.0, "pass_rate_pct": 100.0,
+            "first_try_tool_accuracy": 1.0, "avg_turns": 1.0, "schema_chars": 100,
+            "total_duration_ms": 10.0, "routers_covered": [], "discovery_tools_covered": ["fl_ping"],
+            "per_scenario": [],
+        }
+
+    monkeypatch.setattr(cli_mod, "run_live_llm_trajectories", _fake_live)
+    rc_live = cli_mod.main([
+        "--provider", "gemini",
+        "--model", "gemini-2.5-pro",
+        "--timeout", "12.5",
+        "--base-url", "https://proxy.example/v1beta/models/gemini:generateContent",
+        "--only", "discovery.search_and_schema_grounding",
+        "--strict",
+    ])
+    assert rc_live == 0
+    capsys.readouterr()
+    assert forwarded == [{
+        "provider": "gemini",
+        "model": "gemini-2.5-pro",
+        "scenario_ids": ["discovery.search_and_schema_grounding"],
+        "max_turns": 10,
+        "timeout_sec": 12.5,
+        "base_url": "https://proxy.example/v1beta/models/gemini:generateContent",
+    }]

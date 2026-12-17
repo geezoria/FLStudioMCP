@@ -117,7 +117,8 @@ def fit_eq2_bands(current: Any, target: Any = None, *,
         capped_hi = min(hi_f, max_freq)
         eff_ranges.append((lo_f, capped_hi) if lo_f <= capped_hi else None)
 
-    start = _initial_bands(current_bands, rate / 2)
+    initial_bands_fn = _attr("_initial_bands", _initial_bands)
+    start = initial_bands_fn(current_bands, rate / 2)
     eq0 = [sum(col) for col in zip(*(resp_fn(b["shape"], b["freq"], b["gain"], b["q"])
                                    for b in start))]
     base = [d - e for d, e in zip(delta, eq0)]  # spectrum delta with the EQ removed
@@ -335,6 +336,7 @@ def apply_eq2_plan_live(
     eq2_plugin = _attr("EQ2_PLUGIN", EQ2_PLUGIN)
     lim_plugin = _attr("LIMITER_PLUGIN", LIMITER_PLUGIN)
     pick_slots = _attr("_pick_eq2_limiter_slots", _pick_eq2_limiter_slots)
+    bridge_call = _attr("_bridge_call", _bridge_call)
     q_to_w = _attr("q_to_eq2_width", q_to_eq2_width)
     w_to_q = _attr("eq2_width_to_q", eq2_width_to_q)
 
@@ -408,7 +410,7 @@ def apply_eq2_plan_live(
 
     loaded: list[str] = []
     if save_undo:
-        _bridge_call(bridge, "project.saveUndo", name="fLMCP EQ2 master fit")
+        bridge_call(bridge, "project.saveUndo", name="fLMCP EQ2 master fit")
 
     for plugin in missing:
         assert load_effect is not None
@@ -445,7 +447,7 @@ def apply_eq2_plan_live(
         )
 
     def _find_unique(loc: dict[str, Any], param_name: str) -> int | None:
-        found = _bridge_call(bridge, "plugins.findParam", **loc, name_contains=param_name)
+        found = bridge_call(bridge, "plugins.findParam", **loc, name_contains=param_name)
         matches = [m for m in (found.get("matches") or [])
                    if str(m.get("name", "")).casefold() == param_name.casefold()]
         return int(matches[0]["idx"]) if len(matches) == 1 else None
@@ -460,11 +462,11 @@ def apply_eq2_plan_live(
             if pid is None:
                 row.update(verified=False, error="No unique parameter with this name")
                 return row
-            written = _bridge_call(bridge, "plugins.setParamValue", **loc, param=pid, target=target_text)
+            written = bridge_call(bridge, "plugins.setParamValue", **loc, param=pid, target=target_text)
             if written.get("ok") is False:
                 row.update(verified=False, error=str(written.get("error") or "setParamValue failed"))
                 return row
-            actual = _bridge_call(bridge, "plugins.getParam", **loc, param=pid, target=target_text)
+            actual = bridge_call(bridge, "plugins.getParam", **loc, param=pid, target=target_text)
             row.update(
                 verified=actual.get("verified") is True,
                 value_string=actual.get("value_string", written.get("value_string")),
@@ -506,11 +508,11 @@ def apply_eq2_plan_live(
             if pid is None:
                 row.update(verified=False, error="No unique parameter with this name")
                 return row
-            written = _bridge_call(bridge, "plugins.setParam", **loc, param=pid, value=float(value))
+            written = bridge_call(bridge, "plugins.setParam", **loc, param=pid, value=float(value))
             if written.get("ok") is False:
                 row.update(verified=False, error=str(written.get("error") or "setParam failed"))
                 return row
-            actual = _bridge_call(bridge, "plugins.getParam", **loc, param=pid)
+            actual = bridge_call(bridge, "plugins.getParam", **loc, param=pid)
             rb_str = actual.get("value_string", written.get("value_string"))
             rb_val = actual.get("value")
             if numeric_verify:

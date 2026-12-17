@@ -182,7 +182,8 @@ def _finish(png: bytes, out_path: str | os.PathLike | None, return_base64: bool,
     out: dict[str, Any] = {"width": width, "height": height, "bytes": len(png), "mime_type": "image/png", **extra}
     media: list[dict[str, Any]] = []
     if out_path is not None:
-        saved = str(_atomic_write(out_path, png))
+        atomic_write_fn = _attr("_atomic_write", _atomic_write)
+        saved = str(atomic_write_fn(out_path, png))
         out["path"] = saved
         if media_kind:
             media.append({
@@ -309,10 +310,11 @@ def render_spectrogram_png(audio: str | os.PathLike, out_path: str | os.PathLike
             if 0 <= mt <= seconds:
                 xpix = _LEFT + mt / seconds * (pw - 1)
                 canvas.rect(xpix, 0, xpix + 2, ph, (90, 220, 255), 0.85)
-    return _finish(canvas.png(), out_path, return_base64,
-                   {"seconds": round(seconds, 3), "sample_rate": rate, "min_hz": min_hz,
-                    "max_hz": round(max_hz, 1), "db_range": db_range, "silent": silent},
-                   media_kind="spectrogram_png")
+    finish_fn = _attr("_finish", _finish)
+    return finish_fn(canvas.png(), out_path, return_base64,
+                     {"seconds": round(seconds, 3), "sample_rate": rate, "min_hz": min_hz,
+                      "max_hz": round(max_hz, 1), "db_range": db_range, "silent": silent},
+                     media_kind="spectrogram_png")
 
 
 def render_section_comparison_png(analysis: dict[str, Any] | str | os.PathLike,
@@ -407,10 +409,11 @@ def render_section_comparison_png(analysis: dict[str, Any] | str | os.PathLike,
         lx = min(width - _Canvas.text_width(label), max(0, xpix(t) - _Canvas.text_width(label) / 2))
         canvas.text(lx, plot_h + 3, label, _TEXT)
         t += step
-    return _finish(canvas.png(), out_path, return_base64,
-                   {"sections": len(sections), "reference_sections": len(ref_sections),
-                    "seconds": round(seconds, 3)},
-                   media_kind="comparison_png")
+    finish_fn = _attr("_finish", _finish)
+    return finish_fn(canvas.png(), out_path, return_base64,
+                     {"sections": len(sections), "reference_sections": len(ref_sections),
+                      "seconds": round(seconds, 3)},
+                     media_kind="comparison_png")
 
 
 render_comparison_png = render_section_comparison_png

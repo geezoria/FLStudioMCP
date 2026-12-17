@@ -758,6 +758,10 @@ def register(
         if mc is None:
             from ... import musical_critique as mc
 
+        mc._validate_bpm(bpm)
+        if expected_key is not None:
+            mc._parse_key(expected_key)
+
         if reference_path is not None and not Path(reference_path).is_file():
             return {"ok": False, "error": f"reference_path not found: {reference_path}"}
 

@@ -295,6 +295,8 @@ def test_run_flbench_does_not_leak_durable_singletons_or_user_state(
     prev_takes_store = variations._STORE
     prev_job_mgr = job_manager._default
     prev_sync_tracker = project_sync._default
+    with server._DURABLE_STATE_LOCK:
+        prev_durable_cfg = server._DURABLE_STATE_CONFIG
     prev_sync_state = session_console.get_sync_state()
     assert prev_tx_mgr._persist_pending is False
 
@@ -311,15 +313,20 @@ def test_run_flbench_does_not_leak_durable_singletons_or_user_state(
     assert variations._STORE is prev_takes_store
     assert job_manager._default is prev_job_mgr
     assert project_sync._default is prev_sync_tracker
+    with server._DURABLE_STATE_LOCK:
+        assert server._DURABLE_STATE_CONFIG == prev_durable_cfg
     assert session_console.get_sync_state() == prev_sync_state
     assert not (fake_home / ".flmcp" / "state").exists()
 
-    # Pre-existing sync tracker and console sync state must be preserved intact,
+    # Pre-existing sync tracker, durable state config, and console sync state must be preserved intact,
     # even when a task enables persistence and replaces all singletons.
     outer_tracker = project_sync.ProjectSyncTracker(persist=False)
     outer_sync_state = {"state": "in_sync", "project_name": "Outer.flp"}
+    outer_durable_cfg = (True, tmp_path / "outer_host_state")
     with project_sync._default_lock:
         project_sync._default = outer_tracker
+    with server._DURABLE_STATE_LOCK:
+        server._DURABLE_STATE_CONFIG = outer_durable_cfg
     session_console.record_sync_state(outer_sync_state)
     replaced_job_mgr: list[job_manager.BackgroundJobManager] = []
     replaced_sync_tracker: list[project_sync.ProjectSyncTracker] = []
@@ -355,11 +362,15 @@ def test_run_flbench_does_not_leak_durable_singletons_or_user_state(
         assert job_manager._default is prev_job_mgr
         assert project_sync._default is outer_tracker
         assert outer_tracker._projects == {}
+        with server._DURABLE_STATE_LOCK:
+            assert server._DURABLE_STATE_CONFIG == outer_durable_cfg
         assert session_console.get_sync_state() == {"state": "in_sync", "project_name": "Outer.flp"}
         assert not (fake_home / ".flmcp" / "state").exists()
     finally:
         with project_sync._default_lock:
             project_sync._default = prev_sync_tracker
+        with server._DURABLE_STATE_LOCK:
+            server._DURABLE_STATE_CONFIG = prev_durable_cfg
         if prev_sync_state is None:
             session_console.reset_sync_state()
         else:

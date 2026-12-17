@@ -221,7 +221,7 @@ def t_v13_musical_critique_ears_v2(tmp: Path) -> dict[str, Any]:
         right[idx:end] += seg
 
     stereo = np.clip(np.stack([left, right], axis=1), -0.98, 0.98).astype(np.float32)
-    report = musical_critique.critique_samples(stereo, sr, bpm=120.0, genre="trap")
+    report = musical_critique.critique_samples(stereo, sr, bpm=120.0, genre="modern_trap")
     json.dumps(report)
 
     _check(report["ok"] is True and report["silent"] is False, f"critique failed: {report}")

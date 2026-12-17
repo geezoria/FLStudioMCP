@@ -21,6 +21,7 @@ to stdout.
 from __future__ import annotations
 
 import contextlib
+import copy
 import importlib.util
 import json
 import logging
@@ -1810,16 +1811,24 @@ def _patches_18_setup(ctx: TrajectoryContext, stack: contextlib.ExitStack) -> No
     stack.enter_context(_patched(setup_service.cli, "fl_instance_count", lambda: 0))
     stack.enter_context(_patched(fl_windows, "piano_roll_trigger_diagnostics", lambda: dict(closed_diag)))
     orig_self_test = setup_service.setup_self_test
-    stack.enter_context(
-        _patched(
-            setup_service,
-            "setup_self_test",
-            lambda *, test_piano_roll=False, timeout_sec=0.2: orig_self_test(
-                test_piano_roll=test_piano_roll,
-                timeout_sec=min(float(timeout_sec), 0.2),
-            ),
+
+    def _bounded_self_test(
+        *,
+        test_piano_roll: bool = False,
+        test_audio_loopback: bool = False,
+        timeout_sec: float = 0.2,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        if "timeout" in kwargs and kwargs["timeout"] is not None:
+            kwargs["timeout"] = min(float(kwargs["timeout"]), 0.2)
+        return orig_self_test(
+            test_piano_roll=test_piano_roll,
+            test_audio_loopback=test_audio_loopback,
+            timeout_sec=min(float(timeout_sec), 0.2),
+            **kwargs,
         )
-    )
+
+    stack.enter_context(_patched(setup_service, "setup_self_test", _bounded_self_test))
 
 
 async def _off_18_setup(ctx: TrajectoryContext) -> None:
@@ -2249,7 +2258,12 @@ def _http_post_json(
         raise RuntimeError(f"HTTP {exc.code} from {url}: {body}") from exc
     except urllib.error.URLError as exc:
         raise RuntimeError(f"Request to {url} failed: {exc.reason}") from exc
-    parsed = json.loads(raw)
+    except TimeoutError as exc:
+        raise RuntimeError(f"Request to {url} timed out after {timeout_sec:g}s: {exc}") from exc
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"Invalid JSON response from {url}: {exc}") from exc
     if not isinstance(parsed, dict):
         raise RuntimeError(f"Unexpected non-object JSON response from {url}")
     return parsed
@@ -2269,49 +2283,10 @@ def _tool_to_dict(tool: Any) -> dict[str, Any]:
     }
 
 
-def _sanitize_gemini_schema(schema: Any) -> dict[str, Any]:
-    """Convert MCP JSON Schema into Gemini's OpenAPI-3.0 function parameter subset."""
-    if not isinstance(schema, dict):
-        return {"type": "object", "properties": {}}
-    if "anyOf" in schema and isinstance(schema["anyOf"], list):
-        non_null = [s for s in schema["anyOf"] if isinstance(s, dict) and s.get("type") != "null"]
-        nullable = len(non_null) < len(schema["anyOf"])
-        base = _sanitize_gemini_schema(non_null[0]) if non_null else {"type": "string"}
-        if "description" in schema and "description" not in base:
-            base["description"] = str(schema["description"])
-        if nullable:
-            base["nullable"] = True
-        return base
-    out: dict[str, Any] = {}
-    if "type" in schema:
-        t = schema["type"]
-        if isinstance(t, list):
-            non_null_t = [x for x in t if x != "null"]
-            out["type"] = non_null_t[0] if non_null_t else "string"
-            if "null" in t:
-                out["nullable"] = True
-        else:
-            out["type"] = str(t)
-    if "description" in schema:
-        out["description"] = str(schema["description"])
-    if "enum" in schema and isinstance(schema["enum"], list):
-        out["enum"] = list(schema["enum"])
-    if "properties" in schema and isinstance(schema["properties"], dict):
-        out["properties"] = {k: _sanitize_gemini_schema(v) for k, v in schema["properties"].items()}
-        out.setdefault("type", "object")
-    if "required" in schema and isinstance(schema["required"], list):
-        out["required"] = [str(r) for r in schema["required"]]
-    if "items" in schema and isinstance(schema["items"], dict):
-        out["items"] = _sanitize_gemini_schema(schema["items"])
-    if not out:
-        out["type"] = "object"
-    return out
-
-
 def _serialize_tool_output(payload: Any, text: str, is_error: bool) -> str:
     if is_error:
-        return text or json.dumps({"error": payload}, default=str)
-    if isinstance(payload, (dict, list)):
+        encoded = text or json.dumps({"error": payload}, default=str)
+    elif isinstance(payload, (dict, list)):
         encoded = json.dumps(payload, default=str)
     else:
         encoded = str(payload if payload is not None else text)
@@ -2425,17 +2400,51 @@ async def _run_openai_loop(
             fn = tc.get("function") or {}
             name = str(fn.get("name") or "")
             raw_args = fn.get("arguments")
+            parse_error: str | None = None
+            parsed_args: Any = None
             if isinstance(raw_args, str):
-                try:
-                    parsed_args = json.loads(raw_args) if raw_args.strip() else {}
-                except ValueError:
+                if raw_args.strip():
+                    try:
+                        parsed_args = json.loads(raw_args)
+                    except ValueError as exc:
+                        parse_error = f"Invalid JSON arguments for tool {name!r}: {exc}"
+                else:
                     parsed_args = {}
             elif isinstance(raw_args, dict):
                 parsed_args = raw_args
-            else:
+            elif raw_args is None:
                 parsed_args = {}
-            call_args = parsed_args if isinstance(parsed_args, dict) else {}
-            res, payload = await ctx.call(name, call_args, new_turn=False)
+            else:
+                parse_error = (
+                    f"Invalid arguments for tool {name!r}: expected JSON object, got {type(raw_args).__name__}"
+                )
+
+            if parse_error is None and not isinstance(parsed_args, dict):
+                parse_error = (
+                    f"Invalid JSON arguments for tool {name!r}: expected JSON object, got {type(parsed_args).__name__}"
+                )
+
+            if parse_error is not None:
+                ctx.calls.append({
+                    "turn": ctx.turns,
+                    "tool": name,
+                    "arguments": {"_raw_arguments": raw_args},
+                    "is_error": True,
+                    "is_validation_error": True,
+                    "expected_error": False,
+                    "payload": {"error": parse_error},
+                    "text": parse_error,
+                    "content_types": ["text"],
+                    "duration_ms": 0.0,
+                })
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": str(tc.get("id") or ""),
+                    "content": json.dumps({"error": parse_error}),
+                })
+                continue
+
+            res, payload = await ctx.call(name, parsed_args, new_turn=False)
             messages.append({
                 "role": "tool",
                 "tool_call_id": str(tc.get("id") or ""),
@@ -2459,7 +2468,7 @@ async def _run_gemini_loop(
         {
             "name": d["name"],
             "description": d["description"],
-            "parameters": _sanitize_gemini_schema(d["input_schema"]),
+            "parametersJsonSchema": d["input_schema"],
         }
         for d in (_tool_to_dict(t) for t in ctx.tools)
     ]
@@ -2499,7 +2508,7 @@ async def _run_gemini_loop(
                     "name": name,
                     "response": {
                         "is_error": bool(res.is_error),
-                        "result": payload if isinstance(payload, (dict, list)) else _extract_result_text(res),
+                        "result": _serialize_tool_output(payload, _extract_result_text(res), bool(res.is_error)),
                     },
                 }
             })
@@ -2548,7 +2557,15 @@ def _run_scenario(
     import anyio
     from mcp.client import Client
 
-    from . import factory_patches, flp_transaction, job_manager, server as server_mod, session_console, variations
+    from . import (
+        factory_patches,
+        flp_transaction,
+        job_manager,
+        project_sync,
+        server as server_mod,
+        session_console,
+        variations,
+    )
     from .tools import project as project_tools
 
     start = time.perf_counter()
@@ -2586,6 +2603,11 @@ def _run_scenario(
             prev_takes_store = variations._STORE
         with job_manager._default_lock:
             prev_job_mgr = job_manager._default
+        with project_sync._default_lock:
+            prev_sync_tracker = project_sync._default
+        with session_console._TELEMETRY_LOCK:
+            prev_telemetry = copy.deepcopy(session_console._TELEMETRY)
+            prev_sync_state = copy.deepcopy(session_console._SYNC_STATE)
         with server_mod._DURABLE_STATE_LOCK:
             prev_durable_cfg = server_mod._DURABLE_STATE_CONFIG
 
@@ -2598,6 +2620,8 @@ def _run_scenario(
                     variations._STORE = variations.TakesStore(persist=False)
                 with job_manager._default_lock:
                     job_manager._default = job_manager.BackgroundJobManager(max_workers=2, persist=False)
+                with project_sync._default_lock:
+                    project_sync._default = None
                 with server_mod._DURABLE_STATE_LOCK:
                     server_mod._DURABLE_STATE_CONFIG = (False, None)
                 session_console.clear_telemetry()
@@ -2662,7 +2686,6 @@ def _run_scenario(
                 log.debug("Trajectory %s failed", scenario.id, exc_info=True)
             finally:
                 try:
-                    session_console.clear_telemetry()
                     factory_patches.clear_cache()
                     with job_manager._default_lock:
                         cur_job_mgr = job_manager._default
@@ -2674,13 +2697,27 @@ def _run_scenario(
                         except Exception:
                             log.debug("BackgroundJobManager shutdown error", exc_info=True)
                 finally:
-                    with job_manager._default_lock:
-                        job_manager._default = prev_job_mgr
-                    with variations._STORE_LOCK:
-                        variations._STORE = prev_takes_store
-                    project_tools._TX_MANAGER = prev_tx_mgr
-                    with server_mod._DURABLE_STATE_LOCK:
-                        server_mod._DURABLE_STATE_CONFIG = prev_durable_cfg
+                    try:
+                        with project_sync._default_lock:
+                            cur_sync_tracker = project_sync._default
+                            if cur_sync_tracker is not prev_sync_tracker and cur_sync_tracker is not None:
+                                with cur_sync_tracker._lock:
+                                    cur_sync_tracker._persist = False
+                            project_sync._default = prev_sync_tracker
+                    finally:
+                        try:
+                            with session_console._TELEMETRY_LOCK:
+                                session_console._TELEMETRY.clear()
+                                session_console._TELEMETRY.update(copy.deepcopy(prev_telemetry))
+                                session_console._SYNC_STATE = copy.deepcopy(prev_sync_state)
+                        finally:
+                            with job_manager._default_lock:
+                                job_manager._default = prev_job_mgr
+                            with variations._STORE_LOCK:
+                                variations._STORE = prev_takes_store
+                            project_tools._TX_MANAGER = prev_tx_mgr
+                            with server_mod._DURABLE_STATE_LOCK:
+                                server_mod._DURABLE_STATE_CONFIG = prev_durable_cfg
 
     duration_ms = round((time.perf_counter() - start) * 1000.0, 1)
     calls = ctx.calls if ctx is not None else []
@@ -2783,6 +2820,13 @@ def run_live_llm_trajectories(
         raise ValueError(f"Unsupported provider {provider!r}; choose from {sorted(DEFAULT_PROVIDER_MODELS)}")
     if isinstance(max_turns, bool) or not isinstance(max_turns, int) or max_turns < 1:
         raise ValueError("max_turns must be an integer >= 1")
+    if (
+        isinstance(timeout_sec, bool)
+        or not isinstance(timeout_sec, (int, float))
+        or not math.isfinite(timeout_sec)
+        or timeout_sec <= 0
+    ):
+        raise ValueError("timeout_sec must be a positive finite number")
     resolved_model = (model or DEFAULT_PROVIDER_MODELS[prov]).strip()
     resolved_key = api_key
     if not resolved_key:

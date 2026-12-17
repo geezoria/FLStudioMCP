@@ -463,3 +463,253 @@ def test_musical_critique_imports_without_heavy_deps():
     )
     r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert r.returncode == 0, f"stdout={r.stdout!r} stderr={r.stderr!r}"
+
+
+# ---------------------------------------------------------------------------
+# 7. MR3 regressions: H2, H4, M5, M6, M10, L13
+# ---------------------------------------------------------------------------
+
+
+def test_chroma_decimation_low_notes_and_high_sample_rates():
+    """[H2] Pure C2/D2/F2/G2 at 44.1 kHz and chords at 96/192 kHz classify cleanly with zero false clashes."""
+    np, _sf = _audio_deps()
+    sr = 44100
+    t = np.arange(int(4.0 * sr), dtype=np.float64) / sr
+
+    # Pure low notes C2, D2, F2, G2 at 44.1 kHz must map to exact pitch classes with zero clashes in C major.
+    for expected_pc, freq in (("C", 65.4064), ("D", 73.4162), ("F", 87.3071), ("G", 97.9989)):
+        sig = 0.5 * np.sin(2.0 * math.pi * freq * t)
+        res = mc.analyze_tonal_and_harmonic_clash(
+            np.column_stack([sig, sig]), sr, expected_key="C major", bpm=120.0
+        )
+        top_pc = max(res["chroma_profile"], key=res["chroma_profile"].__getitem__)
+        assert top_pc == expected_pc, (expected_pc, res["chroma_profile"])
+        assert res["chroma_profile"][expected_pc] > 0.90
+        assert res["overall_in_scale_ratio"] > 0.95
+        assert res["clash_windows"] == []
+        assert not any(i["category"] == "tonal_clash" for i in res["issues"])
+
+    # Clean C major chords at 96 kHz and 192 kHz must infer C major with zero false clashes,
+    # while injecting F#4 + C#5 in bar 2 still flags tonal_clash accurately.
+    for high_sr in (96000, 192000):
+        th = np.arange(int(4.0 * high_sr), dtype=np.float64) / high_sr
+        chord = (
+            0.25 * np.sin(2.0 * math.pi * 261.6256 * th)
+            + 0.25 * np.sin(2.0 * math.pi * 329.6276 * th)
+            + 0.25 * np.sin(2.0 * math.pi * 391.9954 * th)
+        )
+        clean = mc.analyze_tonal_and_harmonic_clash(
+            np.column_stack([chord, chord]), high_sr, expected_key="C major", bpm=120.0
+        )
+        assert clean["detected_key"] == "C major"
+        assert clean["overall_in_scale_ratio"] > 0.95
+        assert clean["clash_windows"] == []
+
+        clashed = chord.copy()
+        bar2 = (th >= 2.0) & (th < 4.0)
+        clashed[bar2] += 0.55 * np.sin(2.0 * math.pi * 369.9944 * th[bar2])
+        res_clash = mc.analyze_tonal_and_harmonic_clash(
+            np.column_stack([clashed, clashed]), high_sr, expected_key="C major", bpm=120.0
+        )
+        assert any(i["category"] == "tonal_clash" and i["bar"] == 2 for i in res_clash["issues"])
+
+
+def test_dc_offset_treated_as_silent_and_removed_before_metrics():
+    """[H4] Pure DC offset reports silent=True; DC bias on real audio does not corrupt RMS/centroid/mud."""
+    np, _sf = _audio_deps()
+    sr = 44100
+    n = sr * 2
+
+    # Pure constant DC offset -> silent=True with recorded dc_offset.
+    pure_dc = np.column_stack([np.full(n, 0.5, dtype=np.float64), np.full(n, -0.35, dtype=np.float64)])
+    res_dc = mc.critique_samples(pure_dc, sr, bpm=120.0)
+    assert res_dc["silent"] is True
+    assert res_dc["overall_score"] == 0.0
+    assert res_dc["dc_offset"] == pytest.approx(0.5, abs=1e-4)
+    assert res_dc["low_end"]["silent"] is True
+
+    # Real audio + large asymmetric DC bias must match clean zero-DC metrics.
+    t = np.arange(n, dtype=np.float64) / sr
+    clean_tone = (
+        0.25 * np.sin(2.0 * math.pi * 60.0 * t)
+        + 0.20 * np.sin(2.0 * math.pi * 1000.0 * t)
+    )
+    clean_stereo = np.column_stack([clean_tone, clean_tone])
+    biased_stereo = np.column_stack([clean_tone + 0.6, clean_tone - 0.4])
+
+    res_clean = mc.critique_samples(clean_stereo, sr, bpm=120.0)
+    res_biased = mc.critique_samples(biased_stereo, sr, bpm=120.0)
+    assert res_biased["silent"] is False
+    assert res_biased["dc_offset"] == pytest.approx(0.6, abs=1e-3)
+    assert res_biased["low_end"]["mud_to_midhigh_db"] == pytest.approx(
+        res_clean["low_end"]["mud_to_midhigh_db"], abs=0.1
+    )
+    assert res_biased["arrangement"]["bars"][0]["rms_db"] == pytest.approx(
+        res_clean["arrangement"]["bars"][0]["rms_db"], abs=0.1
+    )
+    assert res_biased["arrangement"]["bars"][0]["centroid_hz"] == pytest.approx(
+        res_clean["arrangement"]["bars"][0]["centroid_hz"], abs=5.0
+    )
+
+
+def test_percussion_guard_zero_false_clashes_on_clean_drums_only_loop():
+    """[M10] Clean kick + 200Hz snare + hi-hat loop emits 0 tonal clashes; real dissonant notes still flag."""
+    np, _sf = _audio_deps()
+    from scipy import signal
+
+    sr = 44100
+    dur = 8.0
+    t = np.arange(int(dur * sr), dtype=np.float64) / sr
+    rng = np.random.default_rng(123)
+
+    drums = np.zeros_like(t)
+    sos_hat = signal.butter(4, 6000.0, btype="highpass", fs=sr, output="sos")
+    for bar in range(4):
+        for beat in (0, 2):
+            idx = int((bar * 2.0 + beat * 0.5) * sr)
+            kl = int(0.18 * sr)
+            tk = np.arange(kl, dtype=np.float64) / sr
+            ph = 2.0 * math.pi * (55.0 * tk + 120.0 * (1.0 - np.exp(-tk * 30.0)) / 30.0)
+            drums[idx : idx + kl] += 0.80 * np.sin(ph) * np.exp(-tk * 16.0)
+        for beat in (1, 3):
+            idx = int((bar * 2.0 + beat * 0.5) * sr)
+            sl = int(0.18 * sr)
+            ts = np.arange(sl, dtype=np.float64) / sr
+            drums[idx : idx + sl] += 0.50 * (
+                0.50 * np.sin(2.0 * math.pi * 200.0 * ts) * np.exp(-ts * 20.0)
+                + 0.50 * rng.standard_normal(sl) * np.exp(-ts * 22.0)
+            )
+        for step in range(8):
+            idx = int((bar * 2.0 + step * 0.25) * sr)
+            hl = int(0.05 * sr)
+            th = np.arange(hl, dtype=np.float64) / sr
+            hat = signal.sosfilt(sos_hat, rng.standard_normal(hl)) * np.exp(-th * 60.0) * 0.25
+            drums[idx : idx + hl] += hat
+
+    drums_stereo = np.column_stack([drums, drums])
+    for ek in (None, "C major", "C# major"):
+        res_drums = mc.analyze_tonal_and_harmonic_clash(drums_stereo, sr, expected_key=ek, bpm=120.0)
+        assert not any(i["category"] == "tonal_clash" for i in res_drums["issues"]), (ek, res_drums["issues"])
+        assert res_drums["clash_windows"] == []
+
+    # Real dissonant F#4 note over C-major chords WITH drums on top must still trigger tonal_clash!
+    chords = (
+        0.22 * np.sin(2.0 * math.pi * 261.6256 * t)
+        + 0.22 * np.sin(2.0 * math.pi * 329.6276 * t)
+        + 0.22 * np.sin(2.0 * math.pi * 391.9954 * t)
+    )
+    mixed = drums * 0.5 + chords
+    bar3 = (t >= 4.0) & (t < 6.0)
+    mixed[bar3] += 0.50 * np.sin(2.0 * math.pi * 369.9944 * t[bar3])
+    res_mix = mc.analyze_tonal_and_harmonic_clash(
+        np.column_stack([mixed, mixed]), sr, expected_key="C major", bpm=120.0
+    )
+    assert any(i["category"] == "tonal_clash" and i["bar"] == 3 for i in res_mix["issues"])
+
+
+def test_early_validation_before_live_capture_and_audio_load(tmp_path, monkeypatch):
+    """[M5] Invalid bpm / expected_key raise before _capture_live_section or load_audio_samples."""
+    _audio_deps()
+    tools = _all_critique_tools()
+
+    monkeypatch.setattr(
+        mc,
+        "load_audio_samples",
+        lambda *_a, **_kw: pytest.fail("load_audio_samples must not run on invalid bpm/key"),
+    )
+    for bad_kw in (
+        {"bpm": -120.0},
+        {"bpm": 0.0},
+        {"bpm": float("nan")},
+        {"bpm": float("inf")},
+        {"expected_key": "H# bogus"},
+    ):
+        with pytest.raises(ValueError):
+            mc.critique_audio(tmp_path / "never_loaded.wav", **bad_kw)
+
+    monkeypatch.setattr(mixer_tools, "get_client", lambda: pytest.fail("get_client must not run on invalid args"))
+    monkeypatch.setattr(
+        mixer_tools,
+        "_capture_live_section",
+        lambda *_a, **_kw: pytest.fail("_capture_live_section must not run on invalid args"),
+    )
+    for bad_kw in (
+        {"bpm": -10.0},
+        {"bpm": float("nan")},
+        {"expected_key": "Z minor"},
+    ):
+        with pytest.raises(ValueError):
+            tools["mixer_critique_mix"](duration_sec=2.0, **bad_kw)
+
+
+def test_audio_musical_critique_tilde_expansion_parity(tmp_path, monkeypatch):
+    """[M6] ~/file.wav works identically in audio_musical_critique and mixer_critique_mix."""
+    np, sf = _audio_deps()
+    tools = _all_critique_tools()
+    fake_home = tmp_path / "fake_home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+    monkeypatch.setenv(path_guard.ALLOWED_DIRS_ENV, str(fake_home))
+
+    sr = 22050
+    t = np.arange(sr * 2, dtype=np.float64) / sr
+    sig = 0.3 * np.sin(2.0 * math.pi * 261.63 * t)
+    mix_wav = fake_home / "mix_tilde.wav"
+    ref_wav = fake_home / "ref_tilde.wav"
+    sf.write(str(mix_wav), np.column_stack([sig, sig]), sr)
+    sf.write(str(ref_wav), np.column_stack([sig, sig]), sr)
+
+    res_audio = tools["audio_musical_critique"](path="~/mix_tilde.wav", reference_path="~/ref_tilde.wav")
+    res_mixer = tools["mixer_critique_mix"](audio_path="~/mix_tilde.wav", reference_path="~/ref_tilde.wav")
+    assert res_audio["ok"] is True and res_audio["reference_comparison"] is not None
+    assert res_mixer["ok"] is True and res_mixer["reference_comparison"] is not None
+    assert res_audio["overall_score"] == res_mixer["overall_score"]
+
+
+def test_edge_cases_hyphen_key_short_clip_consistency_and_no_dup_bar_labels(tmp_path):
+    """[L13] C-minor parses, short-clip scores align + validate reference_path, and bpm=None avoids dup bar=1."""
+    np, _sf = _audio_deps()
+
+    # Hyphenated keys parse cleanly; pure punctuation rejects cleanly.
+    assert mc._parse_key("C-minor") == (0, "minor", "C minor")
+    assert mc._parse_key("F#-harmonic-minor") == (6, "harmonic_minor", "F# harmonic_minor")
+    with pytest.raises(ValueError):
+        mc._parse_key("C---")
+
+    # Short clip (< MIN_CRITIQUE_SECONDS): all 4 sub-analyzers + overall_score agree on 50.0,
+    # and missing reference_path still raises FileNotFoundError before early return!
+    sr = 44100
+    t_short = np.arange(int(0.1 * sr), dtype=np.float64) / sr
+    short_sig = np.column_stack([0.3 * np.sin(2.0 * math.pi * 60.0 * t_short)] * 2)
+    res_short = mc.critique_samples(short_sig, sr)
+    assert res_short["too_short"] is True
+    assert res_short["overall_score"] == 50.0
+    assert all(v == 50.0 for v in res_short["sub_scores"].values())
+    assert res_short["low_end"]["too_short"] is True and res_short["low_end"]["score"] == 50.0
+    assert res_short["groove"]["too_short"] is True and res_short["groove"]["score"] == 50.0
+    assert res_short["tonal"]["too_short"] is True and res_short["tonal"]["score"] == 50.0
+    assert res_short["arrangement"]["too_short"] is True and res_short["arrangement"]["score"] == 50.0
+
+    with pytest.raises(FileNotFoundError):
+        mc.critique_samples(short_sig, sr, reference_path=tmp_path / "missing_ref.wav")
+    with pytest.raises(FileNotFoundError):
+        mc.critique_samples(np.zeros((sr, 2)), sr, reference_path=tmp_path / "missing_ref.wav")
+
+    # bpm=None with clashes across 0..2s must NOT emit duplicate bar=1 labels.
+    t3 = np.arange(int(3.0 * sr), dtype=np.float64) / sr
+    clashing = (
+        0.4 * np.sin(2.0 * math.pi * 369.9944 * t3)  # F#4
+        + 0.3 * np.sin(2.0 * math.pi * 554.3653 * t3)  # C#5
+    )
+    res_nobpm = mc.analyze_tonal_and_harmonic_clash(
+        np.column_stack([clashing, clashing]), sr, expected_key="C major", bpm=None
+    )
+    assert len(res_nobpm["clash_windows"]) >= 2
+    assert all(w["bar"] is None for w in res_nobpm["clash_windows"])
+    assert len({w["window"] for w in res_nobpm["clash_windows"]}) == len(res_nobpm["clash_windows"])
+    full_nobpm = mc.critique_samples(
+        np.column_stack([clashing, clashing]), sr, expected_key="C major", bpm=None
+    )
+    for rec in full_nobpm["recommendations"]:
+        assert "bar None" not in rec["why"]

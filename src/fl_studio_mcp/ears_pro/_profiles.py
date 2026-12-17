@@ -289,7 +289,8 @@ def _parse_plugin_display(text: Any, unit: str) -> float | None:
 def _pick_eq2_limiter_slots(bridge: Any, track: int) -> dict[str, Any]:
     eq2_plugin = _attr("EQ2_PLUGIN", EQ2_PLUGIN)
     lim_plugin = _attr("LIMITER_PLUGIN", LIMITER_PLUGIN)
-    slots = _bridge_call(bridge, "mixer.fxSlots", track=track).get("slots") or []
+    bridge_call = _attr("_bridge_call", _bridge_call)
+    slots = bridge_call(bridge, "mixer.fxSlots", track=track).get("slots") or []
 
     def named(plugin: str) -> list[int]:
         return [int(s["slot"]) for s in slots
@@ -309,18 +310,19 @@ def read_eq2_limiter_state_live(bridge: Any, track: int = 0) -> dict[str, Any]:
         raise ValueError("track must be a mixer track index >= 0")
     pick_slots = _attr("_pick_eq2_limiter_slots", _pick_eq2_limiter_slots)
     width_to_q = _attr("eq2_width_to_q", eq2_width_to_q)
+    bridge_call = _attr("_bridge_call", _bridge_call)
     picked = pick_slots(bridge, track)
     eq_slot, limiter_slot = picked["eq_slot"], picked["limiter_slot"]
 
     def read_params(slot: int, needle: str, wanted: set[str]) -> dict[str, dict[str, Any]]:
         loc = {"index": track, "slot": slot, "location": "mixer"}
-        found = _bridge_call(bridge, "plugins.findParam", **loc, name_contains=needle)
+        found = bridge_call(bridge, "plugins.findParam", **loc, name_contains=needle)
         out: dict[str, dict[str, Any]] = {}
         for match in found.get("matches") or []:
             name = str(match.get("name", ""))
             key = name.casefold()
             if key in wanted and key not in out:
-                got = _bridge_call(bridge, "plugins.getParam", **loc, param=match["idx"])
+                got = bridge_call(bridge, "plugins.getParam", **loc, param=match["idx"])
                 out[key] = got if isinstance(got, dict) else {}
         return out
 

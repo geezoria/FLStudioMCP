@@ -210,12 +210,34 @@ def find_forbidden_calls(tree: ast.AST) -> list[tuple[int, str]]:
                         path_aliases.add(alias.asname or alias.name)
 
     path_vars: set[str] = {"SCRIPT_DIR", "COMMAND_FILE", "RESPONSE_FILE", "HEARTBEAT_FILE", "LOG_FILE", "PR_REQUEST", "PR_STATE"}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
-            if isinstance(node.value.func, ast.Name) and node.value.func.id in path_aliases:
+
+    def _is_path_expr(expr: ast.AST) -> bool:
+        if isinstance(expr, ast.Name):
+            return expr.id in path_vars
+        if isinstance(expr, ast.Call):
+            if isinstance(expr.func, ast.Name) and expr.func.id in path_aliases:
+                return True
+            if isinstance(expr.func, ast.Attribute):
+                if expr.func.attr in path_aliases:
+                    return True
+                if _is_path_expr(expr.func.value):
+                    return True
+        if isinstance(expr, ast.Attribute):
+            return _is_path_expr(expr.value)
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Div):
+            return _is_path_expr(expr.left) or _is_path_expr(expr.right)
+        return False
+
+    assigns = [node for node in ast.walk(tree) if isinstance(node, ast.Assign)]
+    changed = True
+    while changed:
+        changed = False
+        for node in assigns:
+            if _is_path_expr(node.value):
                 for tgt in node.targets:
-                    if isinstance(tgt, ast.Name):
+                    if isinstance(tgt, ast.Name) and tgt.id not in path_vars:
                         path_vars.add(tgt.id)
+                        changed = True
 
     violations: list[tuple[int, str]] = []
     for node in ast.walk(tree):
@@ -235,10 +257,8 @@ def find_forbidden_calls(tree: ast.AST) -> list[tuple[int, str]]:
                     violations.append((node.lineno, f"time.{func.attr}(...)"))
                 elif func.value.id in path_vars and func.attr in FORBIDDEN_PATH_METHODS:
                     violations.append((node.lineno, f"{func.value.id}.{func.attr}(...)"))
-            elif isinstance(func.value, ast.Call):
-                if isinstance(func.value.func, ast.Name) and func.value.func.id in path_aliases:
-                    if func.attr in FORBIDDEN_PATH_METHODS:
-                        violations.append((node.lineno, f"Path(...).{func.attr}(...)"))
+            elif func.attr in FORBIDDEN_PATH_METHODS and _is_path_expr(func.value):
+                violations.append((node.lineno, f"Path(...).{func.attr}(...)"))
     return violations
 
 
@@ -632,17 +652,21 @@ def test_ast_auditors_catch_synthetic_violations() -> None:
         "from os import unlink as rm\n"
         "from pathlib import Path\n"
         "p = Path('x')\n"
+        "q = p / 'sub'\n"
         "s = 'a,b'.replace(',', '.')\n"
         "_o.remove('a')\n"
         "rm('b')\n"
         "_t.sleep(0.1)\n"
         "p.unlink()\n"
+        "(Path('a') / 'b').unlink()\n"
+        "(p / 'c' / 'd').mkdir()\n"
+        "q.stat()\n"
         "print('oops')\n",
         feature_version=(3, 12),
     )
     found_calls = find_forbidden_calls(bad_calls)
-    # str.replace must NOT be flagged, while the 5 bad calls MUST be flagged.
-    assert len(found_calls) == 5, found_calls
+    # str.replace must NOT be flagged, while the 8 bad calls (including Path / join receivers) MUST be flagged.
+    assert len(found_calls) == 8, found_calls
 
     bad_except = ast.parse(
         "def h_bad(p):\n"

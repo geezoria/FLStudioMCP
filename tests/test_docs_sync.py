@@ -200,3 +200,66 @@ def test_stale_70_flbench_counts_detected(tmp_path):
     # When truth says 70 tasks, 70/70 and 70 tasks must NOT be flagged as stale.
     truth_70 = {**truth_75, "flbench_tasks": 70, "flbench_categories": 14}
     assert checker._stale_doc_errors("README.md", "FLBench 70/70 (70 tasks).\n", truth_70) == []
+
+
+def test_mismatched_flat_capability_counts_rejected_across_all_docs(tmp_path):
+    """[MR3-M8] Any mismatched flat capability/tool/action count (!= flat_tools) must fail sync checks."""
+    checker = _load_checker()
+    truth_278 = {
+        "compact_tools": 15,
+        "compact_routers": 11,
+        "flat_tools": 278,
+        "resources": 10,
+        "prompts": 12,
+        "flbench_tasks": 75,
+        "flbench_categories": 15,
+    }
+    docs_dir = tmp_path / "docs"
+    docs_dir.mkdir()
+
+    # Even when 278 capabilities appears later in docs/ARCHITECTURE.md, a stale 273 on line 7 must fail.
+    (docs_dir / "ARCHITECTURE.md").write_text(
+        "**15** default compact tools (11 domain routers covering **273 capabilities**, "
+        "or all **273** flat typed tools), **10 resources**, **12 prompts**, FLBench 75/75.\n"
+        "Later paragraph: **278 capabilities**.\n",
+        encoding="utf-8",
+    )
+    arch_errs = checker.check_architecture_md(tmp_path, truth_278)
+    assert any("273" in e and "278" in e for e in arch_errs), arch_errs
+
+    # README with mismatched count alongside live count must also fail.
+    (tmp_path / "README.md").write_text(
+        "15 focused tools, 11 domain routers, 278 capabilities, 10 resources, 12 guided prompts, FLBench 75/75.\n"
+        "Old note: 274 flat typed tools and 275 flat actions.\n",
+        encoding="utf-8",
+    )
+    readme_errs = checker.check_readme_md(tmp_path, truth_278)
+    assert any("274" in e for e in readme_errs) and any("275" in e for e in readme_errs), readme_errs
+
+    # server.json and mcpb manifest with mismatched secondary counts must also fail.
+    (tmp_path / "server.json").write_text(
+        json.dumps({"description": "15 tools covering 278 capabilities (legacy: 273 flat tools)."}),
+        encoding="utf-8",
+    )
+    srv_errs = checker.check_server_json(tmp_path, truth_278)
+    assert any("273" in e for e in srv_errs), srv_errs
+
+    mcpb_dir = tmp_path / "mcpb"
+    mcpb_dir.mkdir()
+    (mcpb_dir / "manifest.json").write_text(
+        json.dumps({
+            "long_description": "15 compact router tools covering 278 capabilities (stale: 273 flat typed tools).",
+            "user_config": {"toolsets": {"description": "compact (15 tools), all (278 flat tools)"}},
+        }),
+        encoding="utf-8",
+    )
+    mcpb_errs = checker.check_mcpb_manifest(tmp_path, "mcpb/manifest.json", truth_278)
+    assert any("273" in e for e in mcpb_errs), mcpb_errs
+
+    # Clean 278 counts pass cleanly.
+    (docs_dir / "ARCHITECTURE.md").write_text(
+        "**15** default compact tools (11 domain routers covering **278 capabilities**, "
+        "or all **278** flat typed tools), **10 resources**, **12 prompts**, FLBench 75/75.\n",
+        encoding="utf-8",
+    )
+    assert checker.check_architecture_md(tmp_path, truth_278) == []

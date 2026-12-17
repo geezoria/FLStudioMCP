@@ -167,7 +167,7 @@ TASKS: tuple[BenchmarkTask, ...] = BENCHMARK_TASKS
 
 
 def _run_one(task: BenchmarkTask) -> dict[str, Any]:
-    from .. import job_manager, project_sync, session_console, variations
+    from .. import job_manager, project_sync, server as server_mod, session_console, variations
     from ..tools import project as project_tools
 
     start = time.perf_counter()
@@ -197,11 +197,15 @@ def _run_one(task: BenchmarkTask) -> dict[str, Any]:
             prev_job_mgr = job_manager._default
         with project_sync._default_lock:
             prev_sync_tracker = project_sync._default
+        with server_mod._DURABLE_STATE_LOCK:
+            prev_durable_cfg = server_mod._DURABLE_STATE_CONFIG
         prev_sync_state = session_console.get_sync_state()
         with _env(**isolation):
             try:
                 with project_sync._default_lock:
                     project_sync._default = None
+                with server_mod._DURABLE_STATE_LOCK:
+                    server_mod._DURABLE_STATE_CONFIG = (False, None)
                 session_console.reset_sync_state()
                 details = task.run(tmp) or {}
                 passed = True
@@ -242,6 +246,8 @@ def _run_one(task: BenchmarkTask) -> dict[str, Any]:
                             with variations._STORE_LOCK:
                                 variations._STORE = prev_takes_store
                             project_tools._TX_MANAGER = prev_tx_mgr
+                            with server_mod._DURABLE_STATE_LOCK:
+                                server_mod._DURABLE_STATE_CONFIG = prev_durable_cfg
     return {
         "id": task.id,
         "category": task.category,

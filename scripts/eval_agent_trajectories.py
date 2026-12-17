@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -73,6 +74,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Maximum LLM tool-use turns per scenario in live mode (default 10).",
     )
     parser.add_argument(
+        "--timeout",
+        type=float,
+        default=60.0,
+        help="HTTP timeout in seconds per LLM API turn in live mode (default 60.0).",
+    )
+    parser.add_argument(
+        "--base-url",
+        default=None,
+        help="Optional custom API endpoint URL override for --provider live mode.",
+    )
+    parser.add_argument(
         "--only",
         action="append",
         help="Run only matching scenario id(s); repeatable and comma-separated.",
@@ -118,6 +130,16 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.offline and args.provider:
         parser.error("Choose either --offline or --provider, not both.")
+    if args.json == "-" and args.markdown:
+        parser.error(
+            "Cannot combine --json (stdout) with --markdown; pass --json PATH to write JSON alongside --markdown."
+        )
+    if args.model is not None and not args.provider:
+        parser.error("--model requires --provider and cannot be combined with --offline.")
+    if args.base_url is not None and not args.provider:
+        parser.error("--base-url requires --provider and cannot be combined with --offline.")
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        parser.error("--timeout must be a positive finite number of seconds.")
 
     scenario_ids = _parse_only_ids(args.only)
 
@@ -128,6 +150,8 @@ def main(argv: list[str] | None = None) -> int:
                 args.model,
                 scenario_ids=scenario_ids,
                 max_turns=args.max_turns,
+                timeout_sec=args.timeout,
+                base_url=args.base_url,
             )
         else:
             report = run_offline_trajectories(scenario_ids=scenario_ids)

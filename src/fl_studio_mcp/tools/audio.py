@@ -49,8 +49,8 @@ def _guard_optional_path(
 ) -> str | None:
     if raw is None or (isinstance(raw, str) and raw == ""):
         return None
-    path_guard.guard_path(raw, mode=mode, purpose=purpose, allow_missing=True)
-    return os.fspath(raw)
+    guarded = path_guard.guard_path(raw, mode=mode, purpose=purpose, allow_missing=True)
+    return str(guarded)
 
 
 def _check_audio_deps(polyphonic: bool = False) -> str | None:
@@ -1468,16 +1468,20 @@ def register(tools: ToolRegistrar) -> None:
         `audio_loudness_report` for broadcast BS.1770 metering or `mixer_critique_mix` for
         live FL Studio loopback capture. Requires the `[audio]` extra (`numpy`, `scipy`, `soundfile`).
         """
-        path_guard.guard_path(path, mode="read", purpose="audio file", allow_missing=True)
+        path = str(path_guard.guard_path(path, mode="read", purpose="audio file", allow_missing=True))
         reference_path = _guard_optional_path(reference_path, mode="read", purpose="reference audio")
         err = _check_loudness_deps()
         if err:
             return {"ok": False, "error": err}
+        from .. import musical_critique
+
+        musical_critique._validate_bpm(bpm)
+        if expected_key is not None:
+            musical_critique._parse_key(expected_key)
         if not os.path.isfile(path):
             return {"ok": False, "error": f"file not found: {path}"}
         if reference_path is not None and not os.path.isfile(reference_path):
             return {"ok": False, "error": f"reference_path not found: {reference_path}"}
-        from .. import musical_critique
 
         return musical_critique.critique_audio(
             path,

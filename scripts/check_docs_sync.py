@@ -119,8 +119,31 @@ def _render_tools_doc_clean() -> str:
             os.environ["FLMCP_DISABLE_TOOLS"] = saved_disable
 
 
+_FLAT_COUNT_RE = re.compile(
+    r"\b(\d+)\*{0,2}\s+(?:capabilities|flat\s+(?:typed\s+)?(?:tools?|actions?))\b",
+    re.IGNORECASE,
+)
+
+
+def _mismatched_flat_count_errors(rel_path: str, text: str, truth: dict[str, Any]) -> list[str]:
+    """Reject any mismatched capability / flat tool / flat action count against live `flat_tools`."""
+    flat_n = truth.get("flat_tools")
+    if flat_n is None:
+        return []
+    errors: list[str] = []
+    seen: set[int] = set()
+    for match in _FLAT_COUNT_RE.finditer(text):
+        found_n = int(match.group(1))
+        if found_n != flat_n and found_n not in seen:
+            seen.add(found_n)
+            errors.append(
+                f"{rel_path} contains mismatched flat capability count '{match.group(0)}' (live: {flat_n})"
+            )
+    return errors
+
+
 def _stale_doc_errors(rel_path: str, text: str, truth: dict[str, Any]) -> list[str]:
-    """Reject stale compact tool, domain router, and FLBench counts in documentation."""
+    """Reject stale compact tool, domain router, flat capability, and FLBench counts in documentation."""
     errors: list[str] = []
     compact_n = truth["compact_tools"]
     router_n = truth.get("compact_routers")
@@ -157,6 +180,7 @@ def _stale_doc_errors(rel_path: str, text: str, truth: dict[str, Any]) -> list[s
     for desc, pat, active in stale_patterns:
         if active and re.search(pat, text, re.IGNORECASE):
             errors.append(f"{rel_path} contains {desc}")
+    errors.extend(_mismatched_flat_count_errors(rel_path, text, truth))
     return errors
 
 
@@ -309,6 +333,7 @@ def check_server_json(root: Path, truth: dict[str, Any]) -> list[str]:
     for old_flat in _HISTORICAL_FLAT_COUNTS:
         if old_flat != flat_n and re.search(rf"\b{old_flat}\b", raw):
             errors.append(f"server.json contains stale capability count '{old_flat}' (live: {flat_n})")
+    errors.extend(_mismatched_flat_count_errors("server.json", raw, truth))
 
     # Also check FLMCP_TOOLSETS env description if present.
     for pkg in data.get("packages") or []:
@@ -362,6 +387,7 @@ def check_mcpb_manifest(root: Path, rel_path: str, truth: dict[str, Any]) -> lis
     for old_flat in _HISTORICAL_FLAT_COUNTS:
         if old_flat != flat_n and re.search(rf"\b{old_flat}\b", raw):
             errors.append(f"{rel_path} contains stale capability count '{old_flat}' (live: {flat_n})")
+    errors.extend(_mismatched_flat_count_errors(rel_path, raw, truth))
     return errors
 
 

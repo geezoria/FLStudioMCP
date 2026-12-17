@@ -156,7 +156,10 @@ def _parse_key(text: str) -> tuple[int, str, str]:
     if note_key not in _NOTE_TO_PC:
         raise ValueError(f"Unknown pitch class in key {text!r}")
     root_pc = _NOTE_TO_PC[note_key]
-    raw_scale = re.sub(r"[\s-]+", "_", m.group(3).strip().lower())
+    tail = m.group(3).strip().lower()
+    raw_scale = re.sub(r"[\s_-]+", "_", tail).strip("_")
+    if tail and not raw_scale:
+        raise ValueError(f"Could not parse musical key {text!r} (examples: 'C major', 'Am', 'F# minor')")
     scale = _SCALE_ALIASES.get(raw_scale)
     if scale is None:
         raise ValueError(
@@ -166,15 +169,15 @@ def _parse_key(text: str) -> tuple[int, str, str]:
     return root_pc, scale, f"{_NOTE_NAMES[root_pc]} {scale}"
 
 
-def _prepare_audio(audio: Any, sr: int | float) -> tuple[Any, Any, int, bool, float, bool]:
-    """Normalize input array to (stereo_2d_f64, mono_1d_f64, sr_int, is_stereo, duration_sec, is_silent)."""
+def _prepare_audio_with_dc(audio: Any, sr: int | float) -> tuple[Any, Any, int, bool, float, bool, float]:
+    """Normalize input array, subtract per-channel DC mean, and measure silence + dc_offset."""
     import numpy as np
 
     rate = _validate_sr(sr)
     arr = np.asarray(audio, dtype=np.float64)
     if arr.size == 0:
         empty_2d = np.zeros((0, 1), dtype=np.float64)
-        return empty_2d, np.zeros(0, dtype=np.float64), rate, False, 0.0, True
+        return empty_2d, np.zeros(0, dtype=np.float64), rate, False, 0.0, True, 0.0
     if arr.ndim == 1:
         arr = arr[:, None]
     elif arr.ndim == 2:
@@ -184,12 +187,21 @@ def _prepare_audio(audio: Any, sr: int | float) -> tuple[Any, Any, int, bool, fl
         raise ValueError(f"audio must be 1D (frames,) or 2D (frames, channels), got shape {arr.shape}")
 
     arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
+    dc_mean = np.mean(arr, axis=0, keepdims=True)
+    dc_offset = float(np.max(np.abs(dc_mean))) if dc_mean.size else 0.0
+    arr = arr - dc_mean
     is_stereo = arr.shape[1] >= 2
     mono = arr.mean(axis=1) if is_stereo else arr[:, 0]
     duration_sec = len(mono) / float(rate)
     peak = float(np.max(np.abs(arr))) if arr.size else 0.0
     rms = float(np.sqrt(np.mean(arr * arr))) if arr.size else 0.0
     is_silent = peak < 1e-8 or rms < 1e-9
+    return arr, mono, rate, is_stereo, duration_sec, is_silent, dc_offset
+
+
+def _prepare_audio(audio: Any, sr: int | float) -> tuple[Any, Any, int, bool, float, bool]:
+    """Normalize input array to (stereo_2d_f64, mono_1d_f64, sr_int, is_stereo, duration_sec, is_silent)."""
+    arr, mono, rate, is_stereo, duration_sec, is_silent, _dc = _prepare_audio_with_dc(audio, sr)
     return arr, mono, rate, is_stereo, duration_sec, is_silent
 
 
@@ -321,9 +333,10 @@ def analyze_sub_phase_and_low_end(audio: Any, sr: int | float) -> dict[str, Any]
     import numpy as np
 
     arr, mono, rate, is_stereo, duration_sec, is_silent = _prepare_audio(audio, sr)
-    if is_silent or len(mono) < 32:
+    if is_silent or duration_sec < MIN_CRITIQUE_SECONDS or len(mono) < 32:
         return {
             "silent": is_silent,
+            "too_short": duration_sec < MIN_CRITIQUE_SECONDS,
             "is_stereo": is_stereo,
             "duration_sec": _rf(duration_sec, 3),
             "sub_correlation": 1.0,
@@ -339,7 +352,7 @@ def analyze_sub_phase_and_low_end(audio: Any, sr: int | float) -> dict[str, Any]
             "mud_to_midhigh_db": 0.0,
             "mud_energy_ratio": 0.0,
             "low_mid_energy_ratio": 0.0,
-            "score": 0.0 if is_silent else 100.0,
+            "score": 0.0 if is_silent else 50.0,
             "issues": [],
         }
 
@@ -496,6 +509,7 @@ def analyze_sub_phase_and_low_end(audio: Any, sr: int | float) -> dict[str, Any]
 
     return {
         "silent": False,
+        "too_short": False,
         "is_stereo": is_stereo,
         "duration_sec": _rf(duration_sec, 3),
         "sub_correlation": _rf(sub_corr, 3),
@@ -521,7 +535,7 @@ def analyze_sub_phase_and_low_end(audio: Any, sr: int | float) -> dict[str, Any]
 # ---------------------------------------------------------------------------
 
 
-def _stft_magnitude(mono: Any, sr: int, n_fft: int, hop: int) -> tuple[Any, Any, Any]:
+def _stft_magnitude(mono: Any, sr: int | float, n_fft: int, hop: int) -> tuple[Any, Any, Any]:
     """Compute magnitude STFT `(n_frames, n_bins)`, `freqs`, and `frame_times` with numpy."""
     import numpy as np
 
@@ -703,6 +717,7 @@ def analyze_groove_and_pocket(audio: Any, sr: int | float, *, bpm: float | None 
     if is_silent or duration_sec < MIN_CRITIQUE_SECONDS:
         return {
             "silent": is_silent,
+            "too_short": duration_sec < MIN_CRITIQUE_SECONDS,
             "duration_sec": _rf(duration_sec, 3),
             "bpm_estimated": _r(bpm_given, 1),
             "bpm_used": _r(bpm_given, 1),
@@ -713,7 +728,7 @@ def analyze_groove_and_pocket(audio: Any, sr: int | float, *, bpm: float | None 
             "swing_percent": 50.0,
             "swing_feel": "straight",
             "rhythmic_pulse_strength": 0.0,
-            "score": 0.0 if is_silent else 100.0,
+            "score": 0.0 if is_silent else 50.0,
             "issues": [],
         }
 
@@ -739,6 +754,7 @@ def analyze_groove_and_pocket(audio: Any, sr: int | float, *, bpm: float | None 
         })
         return {
             "silent": False,
+            "too_short": False,
             "duration_sec": _rf(duration_sec, 3),
             "bpm_estimated": _r(bpm_est, 1),
             "bpm_used": _r(bpm_used, 1),
@@ -902,6 +918,7 @@ def analyze_groove_and_pocket(audio: Any, sr: int | float, *, bpm: float | None 
 
     return {
         "silent": False,
+        "too_short": False,
         "duration_sec": _rf(duration_sec, 3),
         "bpm_estimated": _r(bpm_est, 1),
         "bpm_used": _rf(bpm_used, 1),
@@ -991,6 +1008,7 @@ def analyze_tonal_and_harmonic_clash(
     if is_silent or duration_sec < MIN_CRITIQUE_SECONDS or len(mono) < 256:
         return {
             "silent": is_silent,
+            "too_short": duration_sec < MIN_CRITIQUE_SECONDS,
             "duration_sec": _rf(duration_sec, 3),
             "detected_key": parsed_expected[2] if parsed_expected else None,
             "expected_key": parsed_expected[2] if parsed_expected else None,
@@ -1001,27 +1019,38 @@ def analyze_tonal_and_harmonic_clash(
             "low_mid_chroma_entropy": 0.0,
             "clash_windows": [],
             "chroma_profile": {name: 0.0 for name in _NOTE_NAMES},
-            "score": 0.0 if is_silent else 100.0,
+            "score": 0.0 if is_silent else 50.0,
             "issues": [],
         }
 
-    # High-resolution FFT so low-octave semitones resolve cleanly down to ~65 Hz.
-    target_fft = 8192 if rate >= 32000 else (4096 if rate >= 16000 else 2048)
-    max_pow2 = 2 ** int(math.floor(math.log2(max(len(mono), 512))))
-    n_fft = max(512, min(target_fft, max_pow2))
-    hop = max(128, n_fft // 4)
+    from scipy import signal
 
-    mag, freqs, frame_times = _stft_magnitude(mono, rate, n_fft, hop)
+    # Decimate to <= 11025 Hz so n_fft=8192 gives df <= 1.35 Hz across 11-192 kHz,
+    # resolving low-octave semitones cleanly down to C2 (~65.4 Hz).
+    if rate > 11025:
+        decim = int(math.ceil(rate / 11025.0))
+        mono_chroma = signal.resample_poly(mono, 1, decim)
+        eff_rate = float(rate) / float(decim)
+    else:
+        mono_chroma = mono
+        eff_rate = float(rate)
+
+    n_fft = 8192 if eff_rate >= 4000.0 else 2048
+    hop = max(256, n_fft // 16)
+
+    mag, freqs, frame_times = _stft_magnitude(mono_chroma, eff_rate, n_fft, hop)
     power = mag * mag
 
-    nyq = rate / 2.0
-    fb_main = _build_chroma_filterbank(freqs, 65.0, min(4200.0, nyq * 0.90))
+    nyq = eff_rate / 2.0
+    f_min = 60.0
+    f_max = min(4200.0, nyq * 0.90)
+    fb_main = _build_chroma_filterbank(freqs, f_min, f_max)
     fb_lowmid = _build_chroma_filterbank(freqs, 180.0, min(450.0, nyq * 0.90))
 
     chroma_frames = power @ fb_main.T  # (n_frames, 12)
     lowmid_frames = power @ fb_lowmid.T  # (n_frames, 12)
 
-    band_mask = (freqs >= 65.0) & (freqs <= min(4200.0, nyq * 0.90))
+    band_mask = (freqs >= f_min) & (freqs <= f_max)
     lm_mask = (freqs >= 180.0) & (freqs <= min(450.0, nyq * 0.90))
     band_power = power[:, band_mask] if band_mask.any() else power
 
@@ -1031,6 +1060,30 @@ def analyze_tonal_and_harmonic_clash(
     flatness = np.where(mean_bp > 1e-18, geo_bp / np.maximum(mean_bp, 1e-24), 1.0)
     tonality = np.clip(1.0 - flatness, 0.0, 1.0)
 
+    # Short-window (~46 ms) STFT for impulsive/percussive vs sustained tonal discrimination.
+    n_fft_s = max(128, min(512, 2 ** int(round(math.log2(max(128.0, eff_rate * 0.046))))))
+    hop_s = max(64, n_fft_s // 2)
+    mag_s, freqs_s, frame_times_s = _stft_magnitude(mono_chroma, eff_rate, n_fft_s, hop_s)
+    bmask_s = (freqs_s >= f_min) & (freqs_s <= f_max)
+    bm_s = mag_s[:, bmask_s] if bmask_s.any() else mag_s
+    bp_s = bm_s * bm_s
+    e_s = np.sum(bp_s, axis=1)
+    rms_s = np.sqrt(e_s)
+    mean_s = np.mean(bp_s, axis=1)
+    geo_s = np.exp(np.mean(np.log(np.maximum(bp_s, 1e-24)), axis=1))
+    flat_s = np.where(mean_s > 1e-18, geo_s / np.maximum(mean_s, 1e-24), 1.0)
+    ton_s = np.clip(1.0 - flat_s, 0.0, 1.0)
+    norms_s = np.linalg.norm(bm_s, axis=1)
+    if len(norms_s) >= 2:
+        dots_s = np.sum(bm_s[:-1] * bm_s[1:], axis=1)
+        denom_s = norms_s[:-1] * norms_s[1:]
+        cos_s = np.concatenate(
+            ([0.0], np.where(denom_s > 1e-18, dots_s / np.maximum(denom_s, 1e-18), 0.0))
+        )
+    else:
+        cos_s = np.zeros(len(norms_s), dtype=np.float64)
+    hop_s_sec = hop_s / float(eff_rate)
+
     frame_chroma_sum = np.sum(chroma_frames, axis=1)
     max_frame_c = float(np.max(frame_chroma_sum)) if len(frame_chroma_sum) else 0.0
     active_mask = frame_chroma_sum > max(1e-16, 0.02 * max_frame_c)
@@ -1038,6 +1091,7 @@ def analyze_tonal_and_harmonic_clash(
     if not np.any(active_mask):
         return {
             "silent": False,
+            "too_short": False,
             "duration_sec": _rf(duration_sec, 3),
             "detected_key": parsed_expected[2] if parsed_expected else None,
             "expected_key": parsed_expected[2] if parsed_expected else None,
@@ -1075,7 +1129,7 @@ def analyze_tonal_and_harmonic_clash(
         n_windows -= 1
 
     win_energies: list[float] = []
-    win_records: list[tuple[int, float, float, Any, float]] = []
+    win_records: list[tuple[int, float, float, Any, float, float, float, float]] = []
     for w_idx in range(n_windows):
         t_start = w_idx * win_sec
         t_end = duration_sec if w_idx == n_windows - 1 else min(duration_sec, (w_idx + 1) * win_sec)
@@ -1085,23 +1139,78 @@ def analyze_tonal_and_harmonic_clash(
         c_vec = np.sum(chroma_frames[w_mask], axis=0)
         c_sum = float(np.sum(c_vec))
         w_ton = float(np.mean(tonality[w_mask]))
+
+        ws_mask = (frame_times_s >= t_start) & (frame_times_s < t_end + 1e-9)
+        if np.any(ws_mask):
+            w_rms_s = rms_s[ws_mask]
+            w_e_s = e_s[ws_mask]
+            p95_s = float(np.percentile(w_rms_s, 95))
+            sustained = (
+                (w_rms_s >= 0.25 * p95_s)
+                & (ton_s[ws_mask] > 0.55)
+                & (cos_s[ws_mask] > 0.72)
+            )
+            sustained_duty = float(np.mean(sustained))
+            max_run = cur_run = 0
+            for flag in sustained:
+                if flag:
+                    cur_run += 1
+                    if cur_run > max_run:
+                        max_run = cur_run
+                else:
+                    cur_run = 0
+            sustained_run_sec = max_run * hop_s_sec
+            e_tot_s = float(np.sum(w_e_s))
+            ew_steadiness = (
+                float(np.sum(w_e_s * cos_s[ws_mask]) / max(e_tot_s, 1e-18))
+                if e_tot_s > 1e-18
+                else 0.0
+            )
+        else:
+            sustained_duty = 0.0
+            sustained_run_sec = 0.0
+            ew_steadiness = 0.0
+
         win_energies.append(c_sum)
-        win_records.append((w_idx, t_start, t_end, c_vec, w_ton))
+        win_records.append(
+            (w_idx, t_start, t_end, c_vec, w_ton, sustained_duty, sustained_run_sec, ew_steadiness)
+        )
 
     active_win_energies = [e for e in win_energies if e > 1e-16]
     med_win_e = float(np.median(active_win_energies)) if active_win_energies else 0.0
+
+    # When expected_key is inferred automatically, require sufficient key confidence
+    # before flagging out-of-key clashes.
+    allow_clash_scan = (parsed_expected is not None) or (det_conf >= 0.65)
 
     issues: list[dict[str, Any]] = []
     clash_windows: list[dict[str, Any]] = []
     score = 100.0
 
-    for w_idx, t_start, t_end, c_vec, w_ton in win_records:
+    for (
+        w_idx,
+        t_start,
+        t_end,
+        c_vec,
+        w_ton,
+        sustained_duty,
+        sustained_run_sec,
+        ew_steadiness,
+    ) in win_records:
+        if not allow_clash_scan:
+            continue
         c_sum = float(np.sum(c_vec))
         if c_sum <= max(1e-16, 0.05 * med_win_e):
             continue
         peakiness = float(np.max(c_vec)) / max(c_sum / 12.0, 1e-18)
-        # Skip percussive / broadband non-tonal windows (drum clicks, noise bursts).
-        if w_ton < 0.35 or peakiness < 1.8:
+        # Skip percussive / broadband / impulsive non-sustained windows (drum hits, noise bursts).
+        if (
+            w_ton < 0.35
+            or peakiness < 1.8
+            or sustained_run_sec < 0.15
+            or ew_steadiness < 0.72
+            or (sustained_duty < 0.25 and sustained_run_sec < 0.25)
+        ):
             continue
         in_e = float(sum(c_vec[pc] for pc in scale_pcs))
         out_ratio = _clamp(1.0 - (in_e / c_sum), 0.0, 1.0)
@@ -1113,9 +1222,10 @@ def analyze_tonal_and_harmonic_clash(
             clashing = [_NOTE_NAMES[pc] for share, pc in out_pcs if share >= 0.08][:3]
             if not clashing and out_pcs:
                 clashing = [_NOTE_NAMES[out_pcs[0][1]]]
-            bar_num = (w_idx + 1) if bpm_val is not None else int(t_start // 2.0) + 1
+            bar_num = (w_idx + 1) if bpm_val is not None else None
             entry = {
                 "bar": bar_num,
+                "window": w_idx + 1,
                 "start_sec": _rf(t_start, 2),
                 "end_sec": _rf(t_end, 2),
                 "in_scale_ratio": _rf(1.0 - out_ratio, 3),
@@ -1124,11 +1234,12 @@ def analyze_tonal_and_harmonic_clash(
             }
             clash_windows.append(entry)
             sev = "high" if out_ratio > 0.45 else "medium"
+            loc_str = f"{t_start:.1f}s (bar {bar_num})" if bar_num is not None else f"{t_start:.1f}s–{t_end:.1f}s"
             issues.append({
                 "severity": sev,
                 "category": "tonal_clash",
                 "message": (
-                    f"Out-of-key tonal clash at {t_start:.1f}s (bar {bar_num}) vs {key_used}: "
+                    f"Out-of-key tonal clash at {loc_str} vs {key_used}: "
                     f"{out_ratio * 100:.0f}% out-of-scale energy (prominent non-scale note(s): {', '.join(clashing)})."
                 ),
                 "bar": bar_num,
@@ -1187,6 +1298,7 @@ def analyze_tonal_and_harmonic_clash(
 
     return {
         "silent": False,
+        "too_short": False,
         "duration_sec": _rf(duration_sec, 3),
         "detected_key": detected_key,
         "expected_key": parsed_expected[2] if parsed_expected else None,
@@ -1222,6 +1334,7 @@ def analyze_arrangement_and_impact(
     if is_silent or duration_sec < MIN_CRITIQUE_SECONDS or len(mono) < 64:
         return {
             "silent": is_silent,
+            "too_short": duration_sec < MIN_CRITIQUE_SECONDS,
             "duration_sec": _rf(duration_sec, 3),
             "bar_sec": _rf(4.0 * 60.0 / bpm_val, 3) if bpm_val else 2.0,
             "bar_count": 0,
@@ -1234,7 +1347,7 @@ def analyze_arrangement_and_impact(
             "drop_brightness_change_hz": 0.0,
             "has_strong_drop": False,
             "static_run_bars": 0,
-            "score": 0.0 if is_silent else 100.0,
+            "score": 0.0 if is_silent else 50.0,
             "issues": [],
         }
 
@@ -1374,6 +1487,7 @@ def analyze_arrangement_and_impact(
 
     return {
         "silent": False,
+        "too_short": False,
         "duration_sec": _rf(duration_sec, 3),
         "bar_sec": _rf(bar_sec, 3),
         "bar_count": len(bars),
@@ -1463,13 +1577,19 @@ def _build_recommendations(
         elif cat == "tonal_clash":
             metric = issue.get("metric") or {}
             notes = ", ".join(metric.get("clashing_notes") or []) or "out-of-scale tones"
+            bar_val = issue.get("bar")
+            loc = (
+                f"bar {bar_val} ({issue.get('time_sec')}s)"
+                if bar_val is not None
+                else f"{issue.get('time_sec')}s"
+            )
             recs.append({
                 "tool": "piano_roll_read",
                 "router": "fl_piano_roll",
                 "action": "read",
                 "args": {},
                 "why": (
-                    f"Inspect notes around bar {issue.get('bar')} ({issue.get('time_sec')}s) to fix "
+                    f"Inspect notes around {loc} to fix "
                     f"{notes} clashing against {key_used or 'the song key'}."
                 ),
             })
@@ -1534,8 +1654,12 @@ def critique_samples(
     bpm_val = _validate_bpm(bpm)
     if expected_key is not None:
         _parse_key(expected_key)
+    if reference_path is not None:
+        ref_p = Path(reference_path).expanduser()
+        if not ref_p.is_file():
+            raise FileNotFoundError(f"Reference audio file not found: {ref_p}")
 
-    arr, _mono, rate, is_stereo, duration_sec, is_silent = _prepare_audio(audio, sr)
+    arr, _mono, rate, is_stereo, duration_sec, is_silent, dc_offset = _prepare_audio_with_dc(audio, sr)
 
     if is_silent or duration_sec < MIN_CRITIQUE_SECONDS:
         low_end = analyze_sub_phase_and_low_end(arr, rate)
@@ -1556,6 +1680,12 @@ def critique_samples(
             "time_sec": 0.0,
             "metric": {"duration_sec": _rf(duration_sec, 3), "silent": is_silent},
         }]
+        sub_scores = {
+            "low_end_phase": _rf(low_end["score"], 1),
+            "groove_pocket": _rf(groove["score"], 1),
+            "tonal_clarity": _rf(tonal["score"], 1),
+            "arrangement_dynamics": _rf(arrangement["score"], 1),
+        }
         return _sanitize_json({
             "ok": True,
             "silent": is_silent,
@@ -1563,14 +1693,10 @@ def critique_samples(
             "duration_sec": _rf(duration_sec, 3),
             "sample_rate": rate,
             "channels": int(arr.shape[1]),
+            "dc_offset": _rf(dc_offset, 5),
             "genre": genre,
             "overall_score": 0.0 if is_silent else 50.0,
-            "sub_scores": {
-                "low_end_phase": _rf(low_end["score"], 1),
-                "groove_pocket": _rf(groove["score"], 1),
-                "tonal_clarity": _rf(tonal["score"], 1),
-                "arrangement_dynamics": _rf(arrangement["score"], 1),
-            },
+            "sub_scores": sub_scores,
             "low_end": low_end,
             "groove": groove,
             "tonal": tonal,
@@ -1696,6 +1822,7 @@ def critique_samples(
         "duration_sec": _rf(duration_sec, 3),
         "sample_rate": rate,
         "channels": int(arr.shape[1]),
+        "dc_offset": _rf(dc_offset, 5),
         "genre": genre_key,
         "overall_score": overall_score,
         "sub_scores": sub_scores,
@@ -1718,6 +1845,13 @@ def critique_audio(
     genre: str | None = None,
 ) -> dict[str, Any]:
     """Load an audio file and run full musical & rhythmic critique."""
+    _validate_bpm(bpm)
+    if expected_key is not None:
+        _parse_key(expected_key)
+    if reference_path is not None:
+        ref_p = Path(reference_path).expanduser()
+        if not ref_p.is_file():
+            raise FileNotFoundError(f"Reference audio file not found: {ref_p}")
     samples, sr = load_audio_samples(audio_path)
     result = critique_samples(
         samples,
