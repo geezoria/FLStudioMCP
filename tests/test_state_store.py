@@ -766,6 +766,21 @@ def test_action_journal_fl_setup_self_test_is_noop_and_does_not_block_rollback(
 # ---------------------------------------------------------------------------
 
 
+def test_strip_win_verbatim_prefix_and_canonical_lock_key_stability(tmp_path: Path) -> None:
+    """Win32 ``\\\\?\\`` prefixes from concurrent os.replace must map to the identical lock key."""
+    assert state_store._strip_win_verbatim_prefix(r"\\?\C:\Users\Demo\state\journal.json") == r"C:\Users\Demo\state\journal.json"
+    assert state_store._strip_win_verbatim_prefix(r"\\?\UNC\server\share\journal.json") == r"\\server\share\journal.json"
+    assert state_store._strip_win_verbatim_prefix("/tmp/journal.json") == "/tmp/journal.json"
+
+    jpath = tmp_path / "state" / "action_journal.json"
+    key_before = state_store._canonical_lock_path_str(jpath)
+    jpath.parent.mkdir(parents=True, exist_ok=True)
+    jpath.write_text("{}", encoding="utf-8")
+    key_after = state_store._canonical_lock_path_str(jpath)
+    assert key_before == key_after
+    assert not key_after.startswith("\\\\?\\")
+
+
 def test_state_lock_reentrant_thread_exclusion_and_timeout(tmp_path: Path) -> None:
     lock_file = tmp_path / ".lock_demo.lock"
 

@@ -116,12 +116,37 @@ def _validate_max_age(max_age_sec: float | None) -> float | None:
     return float(max_age_sec)
 
 
-def _lock_key(lock_path: Path) -> str:
+def _strip_win_verbatim_prefix(path_str: str) -> str:
+    """Strip Windows ``\\\\?\\`` / ``\\\\?\\UNC\\`` verbatim prefixes from resolved paths."""
+    if path_str.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + path_str[8:]
+    if path_str.startswith("\\\\?\\") and len(path_str) >= 6 and path_str[5] == ":":
+        return path_str[4:]
+    return path_str
+
+
+def _canonical_lock_path_str(path: Path) -> str:
+    """Return a stable canonical path string for cross-process lock keys and hashes.
+
+    On Windows, calling ``Path.resolve()`` on a file while another process is
+    running ``os.replace`` can transiently return a ``\\\\?\\`` verbatim prefix,
+    causing two processes to hash different lock names for the same file.
+    Resolve the parent directory (or full path on POSIX / symlinks) and always
+    strip any Win32 verbatim prefix.
+    """
     try:
-        resolved = lock_path.resolve()
+        if os.name == "nt" and not path.is_symlink():
+            parent_str = _strip_win_verbatim_prefix(str(path.parent.resolve()))
+            raw = os.path.normpath(os.path.join(parent_str, path.name))
+        else:
+            raw = _strip_win_verbatim_prefix(str(path.resolve()))
     except OSError:
-        resolved = Path(os.path.abspath(str(lock_path)))
-    return os.path.normcase(str(resolved))
+        raw = _strip_win_verbatim_prefix(os.path.abspath(str(path)))
+    return os.path.normcase(raw)
+
+
+def _lock_key(lock_path: Path) -> str:
+    return _canonical_lock_path_str(lock_path)
 
 
 @contextmanager

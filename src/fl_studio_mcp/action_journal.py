@@ -489,11 +489,7 @@ def _journal_lock_target(path: Path) -> tuple[str, Path]:
     private directory under ``path.parent``) rather than world-accessible ``/tmp``.
     Raises ``OSError`` if no safe writable lock directory is available.
     """
-    try:
-        resolved = path.resolve()
-    except OSError:
-        resolved = Path(os.path.abspath(str(path)))
-    norm = os.path.normcase(str(resolved))
+    norm = state_store._canonical_lock_path_str(path)
     digest = hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
     ns = f"journal_{digest}"
 
