@@ -274,6 +274,8 @@ def _encode_channel_events(
     beats_per_bar: float = 4.0,
     target_version: tuple[int, ...] | None = None,
     auto_graft_factory: bool = False,
+    allow_version_bump: bool = False,
+    version_bumped: list[bool] | None = None,
     warnings_out: list[str] | None = None,
 ) -> bytes:
     if spec.get("patch_path") is not None or spec.get("patch_graft") is not None:
@@ -324,20 +326,35 @@ def _encode_channel_events(
         if auto_graft_factory:
             from . import factory_patches
 
-            raw_character = spec.get("character")
-            if raw_character is None or not str(raw_character).strip():
-                raw_character = spec.get("role")
-            character = (
-                str(raw_character).strip()
-                if raw_character is not None and str(raw_character).strip()
-                else None
+            raw_role = spec.get("role")
+            role_text = (
+                str(raw_role).strip()
+                if raw_role is not None and not isinstance(raw_role, bool)
+                else ""
             )
+            raw_character = spec.get("character")
+            char_text = (
+                str(raw_character).strip()
+                if raw_character is not None and not isinstance(raw_character, bool)
+                else ""
+            )
+            eff_role = role_text or None
+            eff_character = char_text or eff_role
             graft = factory_patches.load_factory_generator_graft(
                 plugin,
-                role=spec.get("role"),
-                character=character,
+                role=eff_role,
+                character=eff_character,
                 target_version=target_version,
             )
+            if graft is None and allow_version_bump:
+                graft = factory_patches.load_factory_generator_graft(
+                    plugin,
+                    role=eff_role,
+                    character=eff_character,
+                    target_version=(26, 99, 99),
+                )
+                if graft is not None and version_bumped is not None:
+                    version_bumped.append(True)
         if graft is not None:
             grafted_spec = dict(spec)
             grafted_spec["patch_graft"] = graft
@@ -953,17 +970,38 @@ def _build_fresh_flp_bytes(
     s_enc = flp_writer._encode_string
     body = bytearray()
 
-    # 1. Header metadata events (FL 24.2–26 UTF-16LE unicode mode, matching Empty.flp).
+    # 1. Resolve format version and encode channels (allowing FL 25+/26+ factory graft bump on fresh builds).
     from . import patch_mine
 
     chains = _resolve_mixer_chains(mixer_chains)
     slot_counts = {track: patch_mine._required_slots(graft["slots"]) for track, graft in chains.items()}
     dynamic = any(count > patch_mine._LEGACY_MAX_SLOTS for count in slot_counts.values())
-    version = _DYNAMIC_FL_VERSION if dynamic else _DEFAULT_FL_VERSION
     target_version = default_target_version(dynamic=dynamic)
-    clip_stride = 88 if dynamic else _DEFAULT_CLIP_STRIDE
     song_mode = 1 if placements else 0
     beats_per_bar, ts_num, ts_den = resolve_time_signature(beats_per_bar, time_sig_num, time_sig_den)
+
+    # 2. Channels (ensure at least one Sampler channel if none specified).
+    ch_specs = list(channels) if channels else [{"name": "Sampler", "kind": "sampler", "mixer_track": 1}]
+    channel_buf = bytearray()
+    version_bumped: list[bool] = []
+    for idx, ch in enumerate(ch_specs):
+        channel_buf.extend(_encode_channel_events(
+            idx,
+            ch,
+            unicode=True,
+            beats_per_bar=beats_per_bar,
+            target_version=target_version,
+            auto_graft_factory=auto_graft_factory,
+            allow_version_bump=True,
+            version_bumped=version_bumped,
+            warnings_out=warnings_out,
+        ))
+    if version_bumped:
+        dynamic = True
+
+    # Emit header metadata events (FL 24.2–26 UTF-16LE unicode mode, matching Empty.flp).
+    version = _DYNAMIC_FL_VERSION if dynamic else _DEFAULT_FL_VERSION
+    clip_stride = 88 if dynamic else _DEFAULT_CLIP_STRIDE
     body.extend(enc(199, (version + "\0").encode("ascii")))  # FL_Version
     body.extend(enc(159, _DYNAMIC_FL_BUILD if dynamic else _DEFAULT_FL_BUILD))
     body.extend(enc(169, 7))
@@ -991,19 +1029,7 @@ def _build_fresh_flp_bytes(
     body.extend(enc(231, s_enc("Unsorted", True)))
     body.extend(enc(146, -1))
     body.extend(enc(216, b""))
-
-    # 2. Channels (ensure at least one Sampler channel if none specified).
-    ch_specs = list(channels) if channels else [{"name": "Sampler", "kind": "sampler", "mixer_track": 1}]
-    for idx, ch in enumerate(ch_specs):
-        body.extend(_encode_channel_events(
-            idx,
-            ch,
-            unicode=True,
-            beats_per_bar=beats_per_bar,
-            target_version=target_version,
-            auto_graft_factory=auto_graft_factory,
-            warnings_out=warnings_out,
-        ))
+    body.extend(channel_buf)
 
     # 3. Patterns + binary 24-byte notes.
     for pat in patterns:

@@ -180,29 +180,38 @@ def _resolve_semantic_target(
     location: Literal["channel", "mixer"] = "channel",
 ) -> tuple[Literal["channel", "mixer"], int, int]:
     """Resolve `(location, index, slot)` from `channel` / `track`+`slot` or legacy `index`/`location`."""
+    for arg_name, arg_val in (("channel", channel), ("track", track), ("slot", slot), ("index", index)):
+        if isinstance(arg_val, bool):
+            raise ValueError(f"`{arg_name}` must be an integer, not bool ({arg_val!r})")
     if channel is not None and track is not None:
         raise ValueError(
             "Specify either `channel` (0-based Channel Rack index) or `track` + `slot` "
             "(0-based Mixer track and FX slot), not both."
         )
+    if index is not None and (channel is not None or track is not None):
+        raise ValueError(
+            "Specify either explicit `channel`/`track` or legacy `index`, not both."
+        )
     if channel is not None:
-        if isinstance(channel, bool) or int(channel) < 0:
+        if int(channel) < 0:
             raise ValueError(f"`channel` must be a 0-based integer >= 0, got {channel!r}")
         return "channel", int(channel), -1
     if track is not None:
-        if isinstance(track, bool) or int(track) < 0:
+        if int(track) < 0:
             raise ValueError(f"`track` must be a 0-based Mixer track integer >= 0 (0 = Master), got {track!r}")
-        if slot is None or isinstance(slot, bool) or int(slot) < 0:
+        if slot is None or int(slot) < 0:
             raise ValueError("Provide a 0-based Mixer FX `slot` (>= 0) when targeting a Mixer `track`.")
         return "mixer", int(track), int(slot)
     if index is not None:
-        if isinstance(index, bool) or int(index) < 0:
+        if int(index) < 0:
             raise ValueError(f"`index` must be a 0-based integer >= 0, got {index!r}")
         if location == "mixer":
-            if slot is None or isinstance(slot, bool) or int(slot) < 0:
+            if slot is None or int(slot) < 0:
                 raise ValueError("Provide a 0-based Mixer FX `slot` (>= 0) when `location='mixer'`.")
             return "mixer", int(index), int(slot)
-        return "channel", int(index), -1 if slot is None else int(slot)
+        if location != "channel":
+            raise ValueError(f"`location` must be 'channel' or 'mixer', got {location!r}")
+        return "channel", int(index), -1
     raise ValueError(
         "Specify `channel` (0-based Channel Rack index) or `track` + `slot` "
         "(0-based Mixer track and FX slot)."
@@ -253,12 +262,26 @@ def _fetch_live_plugin_params(
             if not isinstance(it, dict):
                 continue
             raw_idx = it.get("idx", it.get("index"))
-            if raw_idx is None:
+            if raw_idx is None or isinstance(raw_idx, bool):
                 continue
+            try:
+                param_idx = int(raw_idx)
+            except (TypeError, ValueError):
+                continue
+            raw_val = it.get("value", 0.0)
+            if raw_val is None or isinstance(raw_val, bool):
+                param_val = 0.0
+            else:
+                try:
+                    param_val = float(raw_val)
+                    if not math.isfinite(param_val):
+                        param_val = 0.0
+                except (TypeError, ValueError):
+                    param_val = 0.0
             all_params.append({
-                "index": int(raw_idx),
+                "index": param_idx,
                 "name": str(it.get("name") or ""),
-                "value": float(it.get("value", 0.0)),
+                "value": param_val,
                 "display": str(it.get("display", it.get("value_string", "")) or ""),
             })
         offset += len(items)
@@ -764,7 +787,7 @@ def register(tools: ToolRegistrar) -> None:
         values and display strings. Legacy `intent` mode preserves automatic patch backups and
         optional live loopback A/B auditioning.
         """
-        use_semantic = controls is not None or (macro is not None and str(macro).strip() != "")
+        use_semantic = bool(controls) or (macro is not None and str(macro).strip() != "")
         if intent is not None and use_semantic:
             raise ValueError("Specify either semantic `controls`/`macro` or legacy `intent`, not both.")
         if not use_semantic and intent is None:
@@ -805,30 +828,80 @@ def register(tools: ToolRegistrar) -> None:
             client.call("project.saveUndo", name=f"fLMCP shape {live_name} ({label_suffix})")
 
             applied: list[dict[str, Any]] = []
+            result_changes: list[dict[str, Any]] = []
+            errors: list[dict[str, Any]] = []
             for change in plan["changes"]:
-                if change["mode"] == "display":
-                    resp = client.call(
-                        "plugins.setParamValue",
-                        index=eff_index,
-                        param=change["index"],
-                        target=str(change["target"]),
-                        slot=eff_slot,
-                        location=eff_location,
-                    )
-                else:
-                    resp = client.call(
-                        "plugins.setParam",
-                        index=eff_index,
-                        param=change["index"],
-                        value=float(change["target"]),
-                        slot=eff_slot,
-                        location=eff_location,
-                    )
+                change_out = dict(change)
+                rpc_exc: Exception | None = None
+                resp: Any = None
+                try:
+                    if change["mode"] == "display":
+                        resp = client.call(
+                            "plugins.setParamValue",
+                            index=eff_index,
+                            param=change["index"],
+                            target=str(change["target"]),
+                            slot=eff_slot,
+                            location=eff_location,
+                        )
+                    else:
+                        resp = client.call(
+                            "plugins.setParam",
+                            index=eff_index,
+                            param=change["index"],
+                            value=float(change["target"]),
+                            slot=eff_slot,
+                            location=eff_location,
+                        )
+                except Exception as exc:  # noqa: BLE001 - report per-control RPC failures without aborting mid-batch
+                    rpc_exc = exc
+
+                if rpc_exc is not None:
+                    err_msg = str(rpc_exc) or type(rpc_exc).__name__
+                    entry = {
+                        "control": change["control"],
+                        "index": change["index"],
+                        "name": change["name"],
+                        "mode": change["mode"],
+                        "before": change["before"],
+                        "before_display": change["before_display"],
+                        "target": change["target"],
+                        "after": None,
+                        "after_display": "",
+                        "clamped": bool(change.get("clamped", False)),
+                        "ok": False,
+                        "error": err_msg,
+                    }
+                    if change["mode"] == "display":
+                        entry["verified"] = False
+                        change_out["verified"] = False
+                    change_out["ok"] = False
+                    change_out["error"] = err_msg
+                    errors.append({
+                        "control": change["control"],
+                        "index": change["index"],
+                        "name": change["name"],
+                        "error": err_msg,
+                    })
+                    applied.append(entry)
+                    result_changes.append(change_out)
+                    continue
+
                 resp_dict = resp if isinstance(resp, dict) else {}
-                item_ok = resp_dict.get("ok", True) is not False
-                after_val = resp_dict.get("value", change["target"] if change["mode"] == "normalized" else None)
+                rpc_ok = resp_dict.get("ok", True) is not False
+                after_val = resp_dict.get("value", change["target"] if change["mode"] == "normalized" and rpc_ok else None)
                 after_display = str(resp_dict.get("value_string", resp_dict.get("display", "")) or "")
-                entry: dict[str, Any] = {
+                clamped_val = bool(resp_dict["clamped"]) if "clamped" in resp_dict else bool(change.get("clamped", False))
+                has_verified = "verified" in resp_dict
+                verified_val: bool | None = bool(resp_dict["verified"]) if has_verified else (False if not rpc_ok and change["mode"] == "display" else None)
+                item_ok = bool(rpc_ok and (verified_val is not False))
+
+                if isinstance(after_val, (int, float)) and not isinstance(after_val, bool) and math.isfinite(float(after_val)):
+                    norm_after: Any = round(float(after_val), 6)
+                else:
+                    norm_after = None if isinstance(after_val, bool) else after_val
+
+                entry = {
                     "control": change["control"],
                     "index": change["index"],
                     "name": change["name"],
@@ -836,19 +909,41 @@ def register(tools: ToolRegistrar) -> None:
                     "before": change["before"],
                     "before_display": change["before_display"],
                     "target": change["target"],
-                    "after": round(float(after_val), 6) if isinstance(after_val, (int, float)) else after_val,
+                    "after": norm_after,
                     "after_display": after_display,
-                    "ok": bool(item_ok),
+                    "clamped": clamped_val,
+                    "ok": item_ok,
                 }
-                if "verified" in resp_dict:
-                    entry["verified"] = bool(resp_dict["verified"])
-                if not item_ok and resp_dict.get("error"):
-                    entry["error"] = resp_dict["error"]
+                change_out["clamped"] = clamped_val
+                change_out["ok"] = item_ok
+                if verified_val is not None:
+                    entry["verified"] = verified_val
+                    change_out["verified"] = verified_val
+                if "range" in resp_dict:
+                    entry["range"] = resp_dict["range"]
+                    change_out["range"] = resp_dict["range"]
+                if not rpc_ok:
+                    err_msg = str(resp_dict.get("error") or "Parameter update failed")
+                    entry["error"] = err_msg
+                    change_out["error"] = err_msg
+                    if resp_dict.get("hint"):
+                        entry["hint"] = resp_dict["hint"]
+                    errors.append({
+                        "control": change["control"],
+                        "index": change["index"],
+                        "name": change["name"],
+                        "error": err_msg,
+                    })
                 applied.append(entry)
+                result_changes.append(change_out)
 
+            all_verified = all(item.get("verified", item["ok"]) is True for item in applied)
             return {
                 **base_out,
-                "ok": all(item["ok"] for item in applied),
+                "changes": result_changes,
+                "ok": all(item["ok"] for item in applied) and all_verified,
+                "all_verified": all_verified,
+                "errors": errors,
                 "applied": applied,
             }
 

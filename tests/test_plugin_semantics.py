@@ -669,3 +669,369 @@ def test_compact_router_exposes_semantic_map_and_shape_sound(monkeypatch):
             assert shaped["applied"][0]["after"] > 0.4
 
     run(exercise)
+
+
+# ---------------------------------------------------------------------------
+# 5. Wave MF1 Regression Tests (MR1-H2, MR1-H3, MR1-L1, MR1-M4, MR1-L2)
+# ---------------------------------------------------------------------------
+
+
+def test_mr1_h2_inverted_stereo_separation_polarity_profile_and_fuzzy():
+    # Fruity Reeverb 2, Maximus, and fuzzy-matched FL "Stereo separation":
+    # 0.0 = 100% separated (widest), 0.5 = 0%, 1.0 = 100% merged (mono).
+    cases = [
+        ("Fruity Reeverb 2", [{"idx": 0, "name": "Stereo separation", "value": 0.5, "value_string": "0%"}]),
+        ("Maximus", [{"idx": 0, "name": "Master stereo separation", "value": 0.5, "value_string": "0%"}]),
+        ("Unknown FL Spatial FX", [{"idx": 0, "name": "Stereo separation", "value": 0.5, "value_string": "0%"}]),
+        ("Unknown FL Multi FX", [{"idx": 0, "name": "Mid StereoSeparation", "value": 0.5, "value_string": "0%"}]),
+    ]
+    for plugin_name, params in cases:
+        smap = plugin_semantics.map_plugin_parameters(plugin_name, params)
+        assert smap["controls"]["stereo_width"]["polarity"] == -1, plugin_name
+
+        wider = plugin_semantics.plan_sound_shape(smap, macro="wider", intensity=0.5)
+        w_ctrl = {c["control"]: c for c in wider["changes"]}["stereo_width"]
+        assert w_ctrl["target"] < 0.5 and w_ctrl["delta"] < 0, f"{plugin_name} wider: {w_ctrl}"
+
+        narrower = plugin_semantics.plan_sound_shape(smap, macro="narrower", intensity=0.5)
+        n_ctrl = {c["control"]: c for c in narrower["changes"]}["stereo_width"]
+        assert n_ctrl["target"] > 0.5 and n_ctrl["delta"] > 0, f"{plugin_name} narrower: {n_ctrl}"
+
+        tight = plugin_semantics.plan_sound_shape(smap, macro="tighter_bass", intensity=0.5)
+        t_ctrl = {c["control"]: c for c in tight["changes"]}["stereo_width"]
+        assert t_ctrl["target"] > 0.5 and t_ctrl["delta"] > 0, f"{plugin_name} tighter_bass: {t_ctrl}"
+
+        pad = plugin_semantics.plan_sound_shape(smap, macro="pad_swell", intensity=0.5)
+        p_ctrl = {c["control"]: c for c in pad["changes"]}["stereo_width"]
+        assert p_ctrl["target"] < 0.5, f"{plugin_name} pad_swell: {p_ctrl}"
+
+    # Hand-crafted semantic_map without explicit polarity still honors "Stereo separation" name.
+    manual_map = {
+        "plugin": "Custom FX",
+        "profile": None,
+        "profile_matched": False,
+        "controls": {
+            "stereo_width": {"index": 0, "name": "Stereo separation", "value": 0.5, "display": "0%", "confidence": 0.88},
+        },
+    }
+    w_manual = plugin_semantics.plan_sound_shape(manual_map, macro="wider", intensity=0.5)["changes"][0]
+    assert w_manual["target"] < 0.5
+
+    # Standard VST "Stereo Width" retains normal +1 polarity.
+    normal_map = plugin_semantics.map_plugin_parameters(
+        "Acme Stereo Synth",
+        [{"idx": 0, "name": "Stereo Width", "value": 0.5, "value_string": "100%"}],
+    )
+    assert normal_map["controls"]["stereo_width"]["polarity"] == 1
+    assert plugin_semantics.plan_sound_shape(normal_map, macro="wider", intensity=0.5)["changes"][0]["target"] > 0.5
+    assert plugin_semantics.plan_sound_shape(normal_map, macro="narrower", intensity=0.5)["changes"][0]["target"] < 0.5
+
+
+def test_mr1_h3_real_fl26_parameter_names_for_peq2_delay3_and_limiter():
+    # 1. Fruity Parametric EQ 2: real FL 26.1.7 "Band N width" labels must hit curated resonance
+    #    and must NEVER be hijacked as fuzzy stereo_width.
+    peq2_params = [
+        {"idx": 0, "name": "Main level", "value": 0.5, "value_string": "0.0 dB"},
+        {"idx": 1, "name": "Band 1 freq", "value": 0.1, "value_string": "40 Hz"},
+        {"idx": 2, "name": "Band 1 width", "value": 0.5, "value_string": "50%"},
+        {"idx": 3, "name": "Band 4 freq", "value": 0.5, "value_string": "1000 Hz"},
+        {"idx": 4, "name": "Band 4 width", "value": 0.4, "value_string": "40%"},
+        {"idx": 5, "name": "Band 7 freq", "value": 0.9, "value_string": "14 kHz"},
+        {"idx": 6, "name": "Band 7 width", "value": 0.5, "value_string": "50%"},
+    ]
+    peq2_map = plugin_semantics.map_plugin_parameters("Fruity Parametric EQ 2", peq2_params)
+    assert peq2_map["controls"]["resonance"]["index"] == 4
+    assert peq2_map["controls"]["resonance"]["confidence"] >= 0.95
+    assert "stereo_width" not in peq2_map["controls"]
+
+    # Band 1 width fallback when Band 4 is absent, plus fuzzy exclusion for band/filter/eq width.
+    peq2_b1 = plugin_semantics.map_plugin_parameters("Fruity Parametric EQ 2", [
+        {"idx": 1, "name": "Band 1 width", "value": 0.5, "value_string": "50%"},
+    ])
+    assert peq2_b1["controls"]["resonance"]["index"] == 1
+    assert peq2_b1["controls"]["resonance"]["confidence"] >= 0.95
+    assert "stereo_width" not in peq2_b1["controls"]
+
+    unknown_eq = plugin_semantics.map_plugin_parameters("Acme Parametric EQ", [
+        {"idx": 0, "name": "Band 1 width", "value": 0.5, "value_string": "50%"},
+        {"idx": 1, "name": "Filter width", "value": 0.5, "value_string": "50%"},
+        {"idx": 2, "name": "EQ width", "value": 0.5, "value_string": "50%"},
+    ])
+    assert "stereo_width" not in unknown_eq["controls"]
+
+    # 2. Fruity Delay 3: real FL 26.1.7 "Output wet"/"Output dry" beat "Input wet" (curated & fuzzy).
+    d3_params = [
+        {"idx": 0, "name": "Input wet", "value": 0.8, "value_string": "80%"},
+        {"idx": 1, "name": "Output wet", "value": 0.35, "value_string": "35%"},
+        {"idx": 2, "name": "Output dry", "value": 1.0, "value_string": "100%"},
+        {"idx": 3, "name": "Delay time", "value": 0.5, "value_string": "250 ms"},
+    ]
+    d3_map = plugin_semantics.map_plugin_parameters("Fruity Delay 3", d3_params)
+    assert d3_map["controls"]["wet"]["index"] == 1 and d3_map["controls"]["wet"]["confidence"] == 1.0
+    assert d3_map["controls"]["dry"]["index"] == 2 and d3_map["controls"]["dry"]["confidence"] == 1.0
+
+    unknown_delay = plugin_semantics.map_plugin_parameters("Acme Tape Echo", [
+        {"idx": 0, "name": "Input wet", "value": 0.8, "value_string": "80%"},
+        {"idx": 1, "name": "Output wet", "value": 0.3, "value_string": "30%"},
+    ])
+    assert unknown_delay["controls"]["wet"]["index"] == 1
+
+    # 3. Fruity Limiter: real FL 26.1.7 labels hit curated confidence >= 0.95.
+    lim_params = [
+        {"idx": 0, "name": "Gain", "value": 0.5, "value_string": "0.0 dB"},
+        {"idx": 1, "name": "Saturation threshold", "value": 1.0, "value_string": "0.0 dB"},
+        {"idx": 2, "name": "Limiter ceiling", "value": 0.8, "value_string": "-0.3 dB"},
+        {"idx": 3, "name": "Limiter attack time", "value": 0.1, "value_string": "2.0 ms"},
+        {"idx": 4, "name": "Limiter release time", "value": 0.3, "value_string": "60.0 ms"},
+        {"idx": 5, "name": "Comp threshold", "value": 0.6, "value_string": "-12.0 dB"},
+        {"idx": 6, "name": "Comp ratio", "value": 0.65, "value_string": "4.0:1"},
+        {"idx": 7, "name": "Comp attack time", "value": 0.2, "value_string": "10.0 ms"},
+        {"idx": 8, "name": "Comp release time", "value": 0.4, "value_string": "120.0 ms"},
+    ]
+    lim_map = plugin_semantics.map_plugin_parameters("Fruity Limiter", lim_params)
+    assert lim_map["controls"]["ceiling"]["index"] == 2 and lim_map["controls"]["ceiling"]["confidence"] >= 0.95
+    assert lim_map["controls"]["attack_ms"]["index"] == 7 and lim_map["controls"]["attack_ms"]["confidence"] >= 0.95
+    assert lim_map["controls"]["release_ms"]["index"] == 8 and lim_map["controls"]["release_ms"]["confidence"] >= 0.95
+
+    lim_only_map = plugin_semantics.map_plugin_parameters("Fruity Limiter", lim_params[:5])
+    assert lim_only_map["controls"]["attack_ms"]["index"] == 3 and lim_only_map["controls"]["attack_ms"]["confidence"] >= 0.95
+    assert lim_only_map["controls"]["release_ms"]["index"] == 4 and lim_only_map["controls"]["release_ms"]["confidence"] >= 0.95
+
+
+def test_mr1_l1_profile_lookup_rejects_unanchored_substring_collisions():
+    # Unrelated plugins containing alias substrings must NOT match curated profiles.
+    for unrelated in (
+        "Reflex",
+        "FlexVerb",
+        "TapeFlex",
+        "Revitalizer",
+        "SubMassive",
+        "SubMassive (x64)",
+        "HyperFlex VST3",
+    ):
+        assert plugin_semantics.get_plugin_profile(unrelated) is None, f"{unrelated!r} falsely matched"
+
+    # Legitimate versioned / vendor-wrapped plugins still resolve accurately.
+    for raw_name, expected in [
+        ("Xfer Records - Serum v1.36", "Serum"),
+        ("XferSerum v1.36", "Serum"),
+        ("Image-Line FLEX", "FLEX"),
+        ("FLEX (x64)", "FLEX"),
+        ("Vital v1.5.5", "Vital"),
+        ("Native Instruments Massive X v1.4", "Massive X"),
+        ("ValhallaVintageVerb 3.0", "Valhalla VintageVerb"),
+        ("Xfer Records OTT v1.37", "OTT"),
+    ]:
+        prof = plugin_semantics.get_plugin_profile(raw_name)
+        assert prof is not None and prof["canonical_name"] == expected, f"{raw_name!r} -> {prof}"
+
+
+def test_mr1_m4_plan_sound_shape_validates_display_targets_upfront():
+    smap = _full_synth_semantic_map(0.5)
+
+    # Valid finite numbers with recognized units and A:B ratios succeed.
+    plan = plugin_semantics.plan_sound_shape(
+        smap,
+        controls={
+            "cutoff": "2.4 kHz",
+            "ratio": "4:1",
+            "threshold": "-6.5 dB",
+            "mix": "35%",
+            "decay_time": "1.8 s",
+            "pre_delay": "25 ms",
+            "output_gain": "0.75",
+        },
+    )
+    by_ctrl = {c["control"]: c for c in plan["changes"]}
+    assert by_ctrl["ratio"]["mode"] == "display" and by_ctrl["ratio"]["target"] == "4:1"
+    assert by_ctrl["cutoff"]["target"] == "2.4 kHz"
+
+    # Non-numeric junk, inf/nan, zero-denominator ratios, and unknown units raise ValueError upfront.
+    for bad in ("", "   ", "off", "Off", "nan", "NaN", "inf", "-inf", "-inf dB", "∞", "loud", "1:0", "4:0.0", "50 bananas"):
+        with pytest.raises(ValueError):
+            plugin_semantics.plan_sound_shape(smap, controls={"cutoff": bad})
+
+
+def test_mr1_l2_resolve_semantic_target_and_fetch_live_params_edge_cases():
+    # Channel targets always normalize slot to -1 (including legacy location='channel' + slot=0).
+    assert plugin_tools._resolve_semantic_target(channel=0) == ("channel", 0, -1)
+    assert plugin_tools._resolve_semantic_target(channel=0, slot=0) == ("channel", 0, -1)
+    assert plugin_tools._resolve_semantic_target(index=0, slot=0, location="channel") == ("channel", 0, -1)
+    assert plugin_tools._resolve_semantic_target(track=2, slot=1) == ("mixer", 2, 1)
+    assert plugin_tools._resolve_semantic_target(index=2, slot=1, location="mixer") == ("mixer", 2, 1)
+
+    # Reject bools for channel, track, slot, and index.
+    for bad_kwargs in (
+        {"channel": True},
+        {"track": False, "slot": 0},
+        {"track": 1, "slot": True},
+        {"channel": 0, "slot": False},
+        {"index": True},
+        {"index": 0, "slot": True, "location": "channel"},
+        {"index": 1, "slot": False, "location": "mixer"},
+    ):
+        with pytest.raises(ValueError, match="not bool"):
+            plugin_tools._resolve_semantic_target(**bad_kwargs)
+
+    # Reject conflicting index alongside explicit channel or track.
+    for conflict_kwargs in (
+        {"channel": 0, "index": 0},
+        {"channel": 0, "index": 1},
+        {"track": 2, "slot": 0, "index": 2},
+        {"track": 2, "slot": 0, "index": 3},
+    ):
+        with pytest.raises(ValueError, match="not both"):
+            plugin_tools._resolve_semantic_target(**conflict_kwargs)
+
+    # _fetch_live_plugin_params rejects bool/bad raw_idx and guards None/non-numeric/non-finite values.
+    class _WeirdParamsBridge:
+        def call(self, action: str, **kw: Any) -> dict[str, Any]:
+            if action == "plugins.name":
+                return {"ok": True, "name": "Serum"}
+            if action == "plugins.params":
+                return {
+                    "total": 6,
+                    "params": [
+                        {"idx": True, "name": "BoolIdx", "value": 0.5},
+                        {"idx": "bad", "name": "StrIdx", "value": 0.5},
+                        {"idx": 0, "name": "Fil Cutoff", "value": None, "value_string": ""},
+                        {"idx": 1, "name": "Fil Reso", "value": "not-a-float", "value_string": ""},
+                        {"idx": 2, "name": "Dist Drive", "value": True, "value_string": ""},
+                        {"idx": 3, "name": "Rev Mix", "value": float("nan"), "value_string": ""},
+                    ],
+                }
+            return {"ok": True}
+
+    name, params = plugin_tools._fetch_live_plugin_params(
+        _WeirdParamsBridge(), location="channel", index=0, slot=-1,
+    )
+    assert name == "Serum"
+    assert [p["index"] for p in params] == [0, 1, 2, 3]
+    assert all(p["value"] == 0.0 for p in params)
+
+
+def test_mr1_m4_and_l2_plugin_shape_sound_errors_clamped_verified_and_empty_controls(monkeypatch, tmp_path):
+    class _PartialFailBridge(_MockPluginBridge):
+        def call(self, action: str, **p: Any) -> dict[str, Any]:
+            self.calls.append((action, dict(p)))
+            if action == "project.saveUndo":
+                return {"ok": True}
+            if action == "plugins.name":
+                return {"ok": True, "name": "Fruity Limiter"}
+            if action == "plugins.params":
+                return {
+                    "total": 3,
+                    "params": [
+                        {"idx": 0, "name": "Comp threshold", "value": 0.5, "value_string": "-12.0 dB"},
+                        {"idx": 1, "name": "Limiter ceiling", "value": 0.8, "value_string": "-0.3 dB"},
+                        {"idx": 2, "name": "Comp ratio", "value": 0.5, "value_string": "1:1.0"},
+                    ],
+                }
+            if action == "plugins.setParamValue":
+                pid = int(p["param"])
+                if pid == 1:
+                    raise ValueError("Bridge rejected parameter 1")
+                if pid == 2:
+                    return {
+                        "value": 1.0,
+                        "value_string": "20.0:1",
+                        "target": str(p["target"]),
+                        "clamped": True,
+                        "verified": False,
+                        "range": ["1:10.0", "20.0:1"],
+                    }
+                return {
+                    "value": 0.4,
+                    "value_string": "-18.0 dB",
+                    "target": str(p["target"]),
+                    "clamped": False,
+                    "verified": True,
+                    "range": ["-60.0 dB", "0.0 dB"],
+                }
+            return {"ok": True}
+
+    bridge = _PartialFailBridge({})
+    monkeypatch.setattr(plugin_tools, "get_client", lambda: bridge)
+    monkeypatch.setenv("FLMCP_TOOLSETS", "all")
+    monkeypatch.setenv("FLMCP_PLUGIN_MAP_CACHE", str(tmp_path / "plugin_map_cache.json"))
+    monkeypatch.setenv("FLMCP_STATE_DIR", str(tmp_path / "state"))
+
+    async def exercise() -> None:
+        async with Client(build_app(), mode="legacy") as client:
+            # 1. Invalid display target rejected upfront during dry_run=True (no writes!).
+            err_res = await client.call_tool("plugin_shape_sound", {
+                "track": 1,
+                "slot": 0,
+                "controls": {"threshold": "off"},
+                "dry_run": True,
+            })
+            assert err_res.is_error is True
+
+            # 2. Empty controls={} without macro/intent does not falsely enter semantic mode.
+            empty_res = await client.call_tool("plugin_shape_sound", {
+                "channel": 0,
+                "controls": {},
+            })
+            assert empty_res.is_error is True
+
+            # 2b. Empty controls={} alongside legacy intent does NOT raise semantic/intent conflict.
+            legacy_preview = (await client.call_tool("plugin_shape_sound", {
+                "index": 0,
+                "location": "channel",
+                "intent": "brighter",
+                "controls": {},
+                "dry_run": True,
+            })).structured_content
+            assert legacy_preview["ok"] is True and legacy_preview["dry_run"] is True
+
+            # 3. Mid-batch RPC ValueError + clamped/unverified propagation:
+            #    Does NOT crash; reports earlier success, middle error, and later clamped/unverified!
+            res = (await client.call_tool("plugin_shape_sound", {
+                "track": 1,
+                "slot": 0,
+                "controls": {
+                    "threshold": "-18 dB",
+                    "ceiling": "-1 dB",
+                    "ratio": "50:1",
+                },
+                "dry_run": False,
+            })).structured_content
+            assert res["ok"] is False
+            assert res["all_verified"] is False
+            assert len(res["errors"]) == 1
+            assert res["errors"][0]["control"] == "ceiling"
+            assert "Bridge rejected parameter 1" in res["errors"][0]["error"]
+
+            by_app = {row["control"]: row for row in res["applied"]}
+            assert by_app["threshold"]["ok"] is True
+            assert by_app["threshold"]["verified"] is True
+            assert by_app["threshold"]["clamped"] is False
+            assert by_app["threshold"]["range"] == ["-60.0 dB", "0.0 dB"]
+
+            assert by_app["ceiling"]["ok"] is False
+            assert by_app["ceiling"]["verified"] is False
+            assert "Bridge rejected parameter 1" in by_app["ceiling"]["error"]
+
+            assert by_app["ratio"]["ok"] is False
+            assert by_app["ratio"]["verified"] is False
+            assert by_app["ratio"]["clamped"] is True
+            assert by_app["ratio"]["range"] == ["1:10.0", "20.0:1"]
+
+            by_ch = {row["control"]: row for row in res["changes"]}
+            assert by_ch["ceiling"]["ok"] is False and "error" in by_ch["ceiling"]
+            assert by_ch["ratio"]["clamped"] is True and by_ch["ratio"]["verified"] is False
+
+            # 4. Unverified-only case (no RPC exceptions, just clamped verified=False) still sets ok=False & all_verified=False!
+            clamped_only = (await client.call_tool("plugin_shape_sound", {
+                "track": 1,
+                "slot": 0,
+                "controls": {"ratio": "50:1"},
+                "dry_run": False,
+            })).structured_content
+            assert clamped_only["ok"] is False
+            assert clamped_only["all_verified"] is False
+            assert clamped_only["errors"] == []
+            assert clamped_only["applied"][0]["clamped"] is True
+            assert clamped_only["applied"][0]["range"] == ["1:10.0", "20.0:1"]
+
+    run(exercise)

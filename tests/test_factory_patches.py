@@ -557,3 +557,296 @@ def test_real_fl26_sytrus_character_presets_when_installed():
         assert graft["plugin"] == "Sytrus"
         assert len(graft["ev213"]) > 0
         assert expected_folder_token in str(graft["source_path"]).casefold()
+
+
+# ---------------------------------------------------------------------------
+# Wave MF1 Regression Tests (MR1-H4, MR1-H5, MR1-M5, MR1-M6, MR1-M7)
+# ---------------------------------------------------------------------------
+
+
+def test_mr1_h4_subdir_mtime_invalidation_and_deleted_cached_file_recovery(tmp_path: Path):
+    import os
+
+    gen = tmp_path / "Generators"
+    pad_a = _make_generator_fst(gen, "Sytrus/Pad", "Airy Pad.fst", "Sytrus", b"\x11" * 24)
+    _make_generator_fst(gen, "Sytrus", "Default.fst", "Sytrus", b"\x01" * 24)
+    sytrus_root = gen / "Sytrus"
+    pad_dir = gen / "Sytrus" / "Pad"
+
+    # Populate cache; root mtime stays untouched while Pad subdir changes!
+    assert factory_patches.resolve_factory_generator_fst("Sytrus", character="warm pad", preset_roots=[tmp_path]) == pad_a.resolve()
+    root_st = sytrus_root.stat()
+    pad_st = pad_dir.stat()
+
+    pad_warm = _make_generator_fst(gen, "Sytrus/Pad", "Warm.fst", "Sytrus", b"\x22" * 24)
+    # Restore root dir mtime to prove invalidation detects subdirectory mtime change alone.
+    os.utime(sytrus_root, ns=(root_st.st_atime_ns, root_st.st_mtime_ns))
+    os.utime(pad_dir, ns=(pad_st.st_atime_ns, pad_st.st_mtime_ns + 2_000_000_000))
+
+    assert factory_patches.resolve_factory_generator_fst("Sytrus", character="warm pad", preset_roots=[tmp_path]) == pad_warm.resolve()
+
+    # Now delete Warm.fst AND pin BOTH root and subdir mtimes back (coarse-clock filesystem simulation):
+    # `cand.is_file()` must catch the stale entry, invalidate cache, and return Airy Pad.fst!
+    pad_st_after = pad_dir.stat()
+    pad_warm.unlink()
+    os.utime(sytrus_root, ns=(root_st.st_atime_ns, root_st.st_mtime_ns))
+    os.utime(pad_dir, ns=(pad_st_after.st_atime_ns, pad_st_after.st_mtime_ns))
+
+    assert factory_patches.resolve_factory_generator_fst("Sytrus", character="warm pad", preset_roots=[tmp_path]) == pad_a.resolve()
+
+    # Same stale-file recovery inside load_factory_generator_graft and list_factory_presets.
+    listed = factory_patches.list_factory_presets("Sytrus", character="pad", preset_roots=[tmp_path])
+    assert [Path(r["path"]).resolve() for r in listed] == [pad_a.resolve()]
+
+    pad_a.unlink()
+    os.utime(sytrus_root, ns=(root_st.st_atime_ns, root_st.st_mtime_ns))
+    os.utime(pad_dir, ns=(pad_st_after.st_atime_ns, pad_st_after.st_mtime_ns))
+
+    assert factory_patches.list_factory_presets("Sytrus", character="pad", preset_roots=[tmp_path]) == []
+    graft = factory_patches.load_factory_generator_graft("Sytrus", character="pad", preset_roots=[tmp_path])
+    assert graft is not None and Path(graft["source_path"]).name == "Default.fst"
+
+
+def test_mr1_h5_role_plus_adjective_character_prioritizes_role_category(tmp_path: Path):
+    gen = tmp_path / "Generators"
+    _make_generator_fst(gen, "Sytrus", "Default.fst", "Sytrus", b"\x00" * 24)
+    _make_generator_fst(gen, "Sytrus/Pad", "Warm.fst", "Sytrus", b"\x11" * 24)
+    _make_generator_fst(gen, "Sytrus/Keys", "KY Warm Keys.fst", "Sytrus", b"\x12" * 24)
+    bass_deep = _make_generator_fst(gen, "Sytrus/Bass", "Deep.fst", "Sytrus", b"\x21" * 24)
+    bass_acid = _make_generator_fst(gen, "Sytrus/Bass", "Acid Bass.fst", "Sytrus", b"\x22" * 24)
+
+    # role="bass" + character="warm" must pick Bass/Deep.fst (NOT Pad/Warm.fst or KY Warm Keys.fst!).
+    picked = factory_patches.resolve_factory_generator_fst("Sytrus", role="bass", character="warm", preset_roots=[tmp_path])
+    assert picked == bass_deep.resolve()
+
+    # Even when NO bass preset has a warm adjective keyword, role="bass" still beats Pad/Warm.fst & KY Warm Keys.fst!
+    bass_deep.unlink()
+    factory_patches.clear_cache()
+    picked_no_adj = factory_patches.resolve_factory_generator_fst("Sytrus", role="bass", character="warm", preset_roots=[tmp_path])
+    assert picked_no_adj == bass_acid.resolve()
+
+    # Explicit Bass/Warm.fst beats Bass/Acid Bass.fst!
+    bass_warm = _make_generator_fst(gen, "Sytrus/Bass", "Warm.fst", "Sytrus", b"\x23" * 24)
+    factory_patches.clear_cache()
+    assert factory_patches.resolve_factory_generator_fst("Sytrus", role="bass", character="warm", preset_roots=[tmp_path]) == bass_warm.resolve()
+
+    # End-to-end through flp_builder: role="bass" + character="warm" embeds Bass/Warm.fst (not Pad/Warm.fst!).
+    from fl_studio_mcp import flp_builder, flp_parser
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("FLMCP_FL_PRESET_DIR", str(tmp_path))
+        factory_patches.clear_cache()
+        out_flp = tmp_path / "warm_bass.flp"
+        res = flp_builder.build_flp(
+            out_flp,
+            channels=[{"name": "Warm Bass", "kind": "generator", "plugin": "Sytrus", "role": "bass", "character": "warm"}],
+            dry_run=False,
+        )
+        assert res["ok"] is True and res["warnings"] == []
+        raw = out_flp.read_bytes()
+        dlen = struct.unpack_from("<I", raw, 18)[0]
+        blobs = [bytes(p) for k, p, _ in flp_parser._iter_raw_events(memoryview(raw)[22 : 22 + dlen]) if k == 213]
+        assert b"\x23" * 24 in blobs and b"\x11" * 24 not in blobs and b"\x12" * 24 not in blobs
+
+
+def test_mr1_m6_non_string_role_and_character_coercion(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from fl_studio_mcp import flp_builder, flp_parser
+
+    presets = tmp_path / "factory_presets"
+    fpc_808_state = b"\x80\x80" * 24
+    fpc_def_state = b"\x01\x01" * 24
+    fpc_808 = _make_generator_fst(presets, "Generators/FPC/Electronic", "808.fst", "FPC", fpc_808_state)
+    fpc_def = _make_generator_fst(presets, "Generators/FPC", "Default.fst", "FPC", fpc_def_state)
+    _make_generator_fst(presets, "Generators/FPC/Electronic", "707.fst", "FPC", b"\x70\x70" * 24)
+
+    # Non-string JSON int role=808 / character=808 works across resolve, list, load, and flp_builder!
+    assert factory_patches.resolve_factory_generator_fst("FPC", role=808, preset_roots=[presets]) == fpc_def.resolve()
+    assert factory_patches.resolve_factory_generator_fst("FPC", role=808, character=808, preset_roots=[presets]) == fpc_808.resolve()
+    listed = factory_patches.list_factory_presets("FPC", character=808, preset_roots=[presets])
+    assert listed and listed[0]["name"] == "808"
+
+    # Without Default.fst, role=808 alone selects 808.fst via role fallback without raising AttributeError!
+    fpc_def.unlink()
+    factory_patches.clear_cache()
+    assert factory_patches.resolve_factory_generator_fst("FPC", role=808, preset_roots=[presets]) == fpc_808.resolve()
+    _make_generator_fst(presets, "Generators/FPC", "Default.fst", "FPC", fpc_def_state)
+    factory_patches.clear_cache()
+
+    graft = factory_patches.load_factory_generator_graft("FPC", role=808, character=808, preset_roots=[presets])
+    assert graft is not None and graft["ev213"] == fpc_808_state
+
+    monkeypatch.setenv("FLMCP_FL_PRESET_DIR", str(presets))
+    factory_patches.clear_cache()
+    out_flp = tmp_path / "int_role_808.flp"
+    res = flp_builder.build_flp(
+        out_flp,
+        channels=[{"name": "808 Kit", "kind": "generator", "plugin": "FPC", "role": 808, "mixer_track": 1}],
+        auto_graft_factory=True,
+        dry_run=False,
+    )
+    assert res["ok"] is True and res["warnings"] == []
+    raw = out_flp.read_bytes()
+    dlen = struct.unpack_from("<I", raw, 18)[0]
+    blobs = [bytes(p) for k, p, _ in flp_parser._iter_raw_events(memoryview(raw)[22 : 22 + dlen]) if k == 213]
+    assert fpc_808_state in blobs
+
+
+def test_mr1_m7_unified_cache_single_pass_skip_standalone_and_harvest_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    gen = tmp_path / "Generators"
+    _make_generator_fst(gen, "Sytrus", "Default.fst", "Sytrus", b"\x01" * 24)
+    _make_generator_fst(gen, "Sytrus/Bass", "Deep Bass.fst", "Sytrus", b"\x02" * 24)
+
+    # 1. Unified single cache between _list_fsts_in_dir and _list_preset_records!
+    assert factory_patches._list_fsts_in_dir_cached is factory_patches._list_preset_records_cached
+    factory_patches.clear_cache()
+    factory_patches.resolve_factory_generator_fst("Sytrus", character="bass", preset_roots=[tmp_path])
+    hits_before = factory_patches._list_preset_records_cached.cache_info().hits
+    rows = factory_patches.list_factory_presets("Sytrus", character="bass", preset_roots=[tmp_path])
+    assert rows and factory_patches._list_preset_records_cached.cache_info().hits > hits_before
+
+    # 2. Standalone scan skipped when a plugin folder already matched, and candidates computed ONCE!
+    standalone_calls = 0
+    orig_standalone = factory_patches._standalone_fst_candidates
+
+    def _spy_standalone(*args, **kwargs):
+        nonlocal standalone_calls
+        standalone_calls += 1
+        return orig_standalone(*args, **kwargs)
+
+    folder_calls = 0
+    orig_folder = factory_patches._folder_factory_generator_fsts
+
+    def _spy_folder(*args, **kwargs):
+        nonlocal folder_calls
+        folder_calls += 1
+        return orig_folder(*args, **kwargs)
+
+    monkeypatch.setattr(factory_patches, "_standalone_fst_candidates", _spy_standalone)
+    monkeypatch.setattr(factory_patches, "_folder_factory_generator_fsts", _spy_folder)
+
+    graft = factory_patches.load_factory_generator_graft("Sytrus", character="bass", preset_roots=[tmp_path])
+    assert graft is not None and graft["ev213"] == b"\x02" * 24
+    assert folder_calls == 1
+    assert standalone_calls == 0
+
+    # 3. Fallback harvest attempts are capped (e.g. 40 incompatible presets don't harvest all 40!)
+    #    while still checking preferred Default.fst if it sits beyond the top 16!
+    for i in range(40):
+        _make_generator_fst(gen, "HugeSynth/Bass", f"Bass_{i:02d}.fst", "HugeSynth", b"\x99" * 16, version="99.0.0.1")
+    def_compat_state = b"\x42" * 24
+    _make_generator_fst(gen, "HugeSynth", "Default.fst", "HugeSynth", def_compat_state, version="24.0.0.1")
+    factory_patches.clear_cache()
+
+    harvest_calls = 0
+    orig_harvest = patch_mine.harvest_file
+
+    def _spy_harvest(path):
+        nonlocal harvest_calls
+        harvest_calls += 1
+        return orig_harvest(path)
+
+    monkeypatch.setattr(patch_mine, "harvest_file", _spy_harvest)
+    graft_cap = factory_patches.load_factory_generator_graft(
+        "HugeSynth", character="bass", target_version=(24, 2, 99), preset_roots=[tmp_path],
+    )
+    assert graft_cap is not None and graft_cap["ev213"] == def_compat_state
+    assert harvest_calls <= 17  # top 16 incompatible Bass_* + preferred Default.fst
+
+    # When even Default.fst is incompatible, total harvest attempts stay capped (not 41!).
+    _make_generator_fst(gen, "HugeSynth", "Default.fst", "HugeSynth", b"\x99" * 24, version="99.0.0.1")
+    factory_patches.clear_cache()
+    harvest_calls = 0
+    assert factory_patches.load_factory_generator_graft(
+        "HugeSynth", character="bass", target_version=(24, 2, 99), preset_roots=[tmp_path],
+    ) is None
+    assert harvest_calls <= 17
+
+
+def test_mr1_m5_fresh_flp_bumps_version_for_fl25_plus_generator_while_keeping_flex_compat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    from fl_studio_mcp import flp_builder, flp_parser
+
+    fl_root = tmp_path / "FL Studio 2026"
+    slicer2_state = b"\x52\x26" * 24
+    flex_25_state = b"\x25\x25" * 24
+    flex_21_state = b"\x21\x21" * 24
+
+    # Fruity Slicer 2 only has an FL 25.2+ factory preset.
+    _make_generator_fst(
+        fl_root, "Data/Patches/Plugin presets/Generators/Fruity Slicer 2",
+        "Default.fst", "Fruity Slicer 2", slicer2_state, version="25.2.0.5098",
+    )
+    # FLEX has BOTH a newer 25.2 preset in Plugin database AND a compatible 21.0 preset in Data/System.
+    _make_generator_fst(
+        fl_root, "Data/Patches/Plugin database/Generators/Synth classic",
+        "FLEX.fst", "FLEX", flex_25_state, version="25.2.99.5000",
+    )
+    _make_generator_fst(
+        fl_root, "Data/System", "FLEX.fst", "FLEX", flex_21_state, version="21.0.0.1",
+    )
+    # FutureSynth has FL 99.0.0.1 (above (26, 99, 99)) -> must NOT graft or bump version!
+    _make_generator_fst(
+        fl_root, "Data/Patches/Plugin presets/Generators/FutureSynth",
+        "Default.fst", "FutureSynth", b"\x99" * 24, version="99.0.0.1",
+    )
+
+    monkeypatch.setenv("FLMCP_FL_PRESET_DIR", str(fl_root))
+    factory_patches.clear_cache()
+
+    # 1. Fresh FLP with Fruity Slicer 2 retries at (26, 99, 99), grafts ev 213, and bumps header to 26.2.0.5858.
+    out_s2 = tmp_path / "slicer2_fresh.flp"
+    res_s2 = flp_builder.build_flp(
+        out_s2,
+        tempo=130.0,
+        channels=[{"name": "Break Slicer", "kind": "generator", "plugin": "Fruity Slicer 2", "mixer_track": 1}],
+        patterns=[{"index": 1, "name": "Beat", "notes": [{"midi": 60, "start_bar": 0.0, "length_bars": 0.5, "channel": 0}]}],
+        placements=[{"pattern": 1, "track": 1, "start_bar": 1.0, "length_bars": 4.0}],
+        dry_run=False,
+    )
+    assert res_s2["ok"] is True
+    assert res_s2["warnings"] == []
+    assert res_s2["verified"]["fl_version"] == flp_builder._DYNAMIC_FL_VERSION
+    raw_s2 = out_s2.read_bytes()
+    dlen_s2 = struct.unpack_from("<I", raw_s2, 18)[0]
+    blobs_s2 = [bytes(p) for k, p, _ in flp_parser._iter_raw_events(memoryview(raw_s2)[22 : 22 + dlen_s2]) if k == 213]
+    assert slicer2_state in blobs_s2
+
+    # 2. Fresh FLP with FLEX keeps picking its compatible FL 21.0 Data/System/FLEX.fst on the first pass!
+    out_flex = tmp_path / "flex_fresh.flp"
+    res_flex = flp_builder.build_flp(
+        out_flex,
+        channels=[{"name": "Keys", "kind": "generator", "plugin": "FLEX", "mixer_track": 1}],
+        dry_run=False,
+    )
+    assert res_flex["ok"] is True
+    assert res_flex["warnings"] == []
+    assert res_flex["verified"]["fl_version"] == flp_builder._DEFAULT_FL_VERSION
+    raw_fx = out_flex.read_bytes()
+    dlen_fx = struct.unpack_from("<I", raw_fx, 18)[0]
+    blobs_fx = [bytes(p) for k, p, _ in flp_parser._iter_raw_events(memoryview(raw_fx)[22 : 22 + dlen_fx]) if k == 213]
+    assert flex_21_state in blobs_fx and flex_25_state not in blobs_fx
+
+    # 3. Fresh FLP with FL 99 FutureSynth still refuses grafting and keeps default 24.2 version.
+    out_fut = tmp_path / "future_fresh.flp"
+    res_fut = flp_builder.build_flp(
+        out_fut,
+        channels=[{"name": "Future", "kind": "generator", "plugin": "FutureSynth", "mixer_track": 1}],
+        dry_run=False,
+    )
+    assert res_fut["ok"] is True
+    assert res_fut["verified"]["fl_version"] == flp_builder._DEFAULT_FL_VERSION
+    assert any("FutureSynth" in w for w in res_fut["warnings"])
+
+    # 4. Enriching an existing FL 24.2 project (source_path != None) does NOT bump version for Slicer 2.
+    out_enrich = tmp_path / "enriched_s2.flp"
+    res_enrich = flp_builder.build_flp(
+        out_enrich,
+        source_path=out_flex,
+        channels=[{"name": "Break Slicer", "kind": "generator", "plugin": "Fruity Slicer 2", "mixer_track": 2}],
+        dry_run=False,
+    )
+    assert res_enrich["ok"] is True
+    assert res_enrich["verified"]["fl_version"] == flp_builder._DEFAULT_FL_VERSION
+    assert any("Fruity Slicer 2" in w for w in res_enrich["warnings"])

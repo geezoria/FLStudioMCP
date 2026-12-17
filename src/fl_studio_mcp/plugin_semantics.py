@@ -915,7 +915,7 @@ PLUGIN_PROFILES: dict[str, dict[str, Any]] = {
             "highpass_hz": _ctrl(r"^band\s*1\s*freq(?:uency)?$", r"\bhigh\s*pass\b"),
             "lowpass_hz": _ctrl(r"^band\s*7\s*freq(?:uency)?$", r"\blow\s*pass\b"),
             "cutoff": _ctrl(r"^band\s*4\s*freq(?:uency)?$", r"^band\s*5\s*freq(?:uency)?$"),
-            "resonance": _ctrl(r"^band\s*4\s*bandwidth$", r"^band\s*1\s*bandwidth$"),
+            "resonance": _ctrl(r"^band\s*4\s*(?:band)?width$", r"^band\s*1\s*(?:band)?width$"),
             "output_gain": _ctrl(r"^main\s*level$", r"^output\s*level$", safe_range=(0.05, 0.95)),
         },
     ),
@@ -927,9 +927,9 @@ PLUGIN_PROFILES: dict[str, dict[str, Any]] = {
         controls={
             "threshold": _ctrl(r"^comp\s*threshold$", r"^threshold$"),
             "ratio": _ctrl(r"^comp\s*ratio$", r"^ratio$"),
-            "attack_ms": _ctrl(r"^comp\s*attack$", r"^limit\s*attack$"),
-            "release_ms": _ctrl(r"^comp\s*release$", r"^limit\s*release$"),
-            "ceiling": _ctrl(r"^limit\s*ceiling$", r"^ceiling$"),
+            "attack_ms": _ctrl(r"^comp\s*attack(?:\s*time)?$", r"^limit(?:er)?\s*attack(?:\s*time)?$"),
+            "release_ms": _ctrl(r"^comp\s*release(?:\s*time)?$", r"^limit(?:er)?\s*release(?:\s*time)?$"),
+            "ceiling": _ctrl(r"^limit(?:er)?\s*ceiling$", r"^ceiling$"),
             "makeup_gain": _ctrl(r"^gain$", r"^comp\s*gain$"),
             "saturation": _ctrl(r"^saturation\s*threshold$", r"^sat$"),
             "output_gain": _ctrl(r"^output\s*gain$", safe_range=(0.05, 0.95)),
@@ -947,7 +947,7 @@ PLUGIN_PROFILES: dict[str, dict[str, Any]] = {
             "pre_delay": _ctrl(r"^pre\s*-?delay$", r"^predelay$"),
             "highpass_hz": _ctrl(r"^low\s*cut$", r"\blow\s*cut\b"),
             "lowpass_hz": _ctrl(r"^high\s*cut$", r"\bhigh\s*cut\b"),
-            "stereo_width": _ctrl(r"^stereo\s*separation$", r"\bstereo\b"),
+            "stereo_width": _ctrl(r"^stereo\s*separation$", r"\bstereo\b", polarity=-1),
             "cutoff": _ctrl(r"^high\s*damping$", r"^damping$"),
         },
     ),
@@ -957,8 +957,8 @@ PLUGIN_PROFILES: dict[str, dict[str, Any]] = {
         vendor="Image-Line",
         aliases=("Delay 3",),
         controls={
-            "wet": _ctrl(r"^wet\s*level$", r"^wet$"),
-            "dry": _ctrl(r"^dry\s*level$", r"^dry$"),
+            "wet": _ctrl(r"^output\s*wet$", r"^wet\s*level$", r"^wet$"),
+            "dry": _ctrl(r"^output\s*dry$", r"^dry\s*level$", r"^dry$"),
             "delay_time": _ctrl(r"^delay\s*time$", r"^time$"),
             "feedback": _ctrl(r"^feedback\s*level$", r"^feedback$"),
             "cutoff": _ctrl(r"^filter\s*cutoff$", r"^cutoff$"),
@@ -994,7 +994,7 @@ PLUGIN_PROFILES: dict[str, dict[str, Any]] = {
             "release_ms": _ctrl(r"^master\s*release$"),
             "mix": _ctrl(r"^master\s*lmh\s*mix$", r"\blmh\s*mix\b"),
             "saturation": _ctrl(r"^master\s*saturation\s*threshold$", r"\bsaturation\b"),
-            "stereo_width": _ctrl(r"^master\s*stereo\s*separation$", r"\bstereo\s*sep"),
+            "stereo_width": _ctrl(r"^master\s*stereo\s*separation$", r"\bstereo\s*sep", polarity=-1),
             "highpass_hz": _ctrl(r"^low\s*cut$"),
         },
     ),
@@ -1022,23 +1022,74 @@ _PLUGIN_SUFFIX_RE = re.compile(
     re.IGNORECASE,
 )
 _COMPACT_RE = re.compile(r"[^a-z0-9]+")
+_PLUGIN_CAMEL_RE = re.compile(r"([a-z0-9])([A-Z])")
+_PLUGIN_TOKEN_RE = re.compile(r"[a-z0-9]+")
 
 
-def _compact_plugin_key(name: str) -> str:
+def _strip_plugin_suffixes(name: str) -> str:
     cleaned = (name or "").strip()
     while True:
         stripped = _PLUGIN_SUFFIX_RE.sub("", cleaned).strip()
         if stripped == cleaned:
             break
         cleaned = stripped
-    return _COMPACT_RE.sub("", cleaned.casefold())
+    return cleaned
+
+
+def _compact_plugin_key(name: str) -> str:
+    return _COMPACT_RE.sub("", _strip_plugin_suffixes(name).casefold())
+
+
+def _plugin_tokens(name: str, *, split_camel: bool = False) -> tuple[str, ...]:
+    cleaned = _strip_plugin_suffixes(name)
+    if split_camel:
+        cleaned = _PLUGIN_CAMEL_RE.sub(r"\1 \2", cleaned)
+    return tuple(_PLUGIN_TOKEN_RE.findall(cleaned.casefold()))
+
+
+def _contains_token_seq(haystack: tuple[str, ...], needle: tuple[str, ...]) -> bool:
+    n = len(needle)
+    if n == 0 or n > len(haystack):
+        return False
+    return any(haystack[i : i + n] == needle for i in range(len(haystack) - n + 1))
 
 
 _PROFILE_LOOKUP: dict[str, str] = {}
+_PROFILE_TOKEN_PATTERNS_RAW: list[tuple[tuple[str, ...], str]] = []
+_PROFILE_CAMEL_PATTERNS_RAW: list[tuple[tuple[str, ...], str]] = []
+_SEEN_TOKEN_PATS: set[tuple[tuple[str, ...], str]] = set()
+_SEEN_CAMEL_PATS: set[tuple[tuple[str, ...], str]] = set()
+
 for _pname, _pdef in PLUGIN_PROFILES.items():
-    _PROFILE_LOOKUP[_compact_plugin_key(_pname)] = _pname
-    for _alias in _pdef["aliases"]:
-        _PROFILE_LOOKUP[_compact_plugin_key(_alias)] = _pname
+    for _raw_alias in (_pname, *_pdef["aliases"]):
+        _PROFILE_LOOKUP[_compact_plugin_key(_raw_alias)] = _pname
+        _toks = _plugin_tokens(_raw_alias, split_camel=False)
+        if _toks and (len(_toks) >= 2 or len(_toks[0]) >= 3):
+            _entry = (_toks, _pname)
+            if _entry not in _SEEN_TOKEN_PATS:
+                _SEEN_TOKEN_PATS.add(_entry)
+                _PROFILE_TOKEN_PATTERNS_RAW.append(_entry)
+        _ctoks = _plugin_tokens(_raw_alias, split_camel=True)
+        if len(_ctoks) >= 2:
+            _centry = (_ctoks, _pname)
+            if _centry not in _SEEN_CAMEL_PATS:
+                _SEEN_CAMEL_PATS.add(_centry)
+                _PROFILE_CAMEL_PATTERNS_RAW.append(_centry)
+
+_PROFILE_TOKEN_PATTERNS: tuple[tuple[tuple[str, ...], str], ...] = tuple(
+    sorted(
+        _PROFILE_TOKEN_PATTERNS_RAW,
+        key=lambda item: (len(item[0]), sum(len(t) for t in item[0])),
+        reverse=True,
+    )
+)
+_PROFILE_CAMEL_PATTERNS: tuple[tuple[tuple[str, ...], str], ...] = tuple(
+    sorted(
+        _PROFILE_CAMEL_PATTERNS_RAW,
+        key=lambda item: (len(item[0]), sum(len(t) for t in item[0])),
+        reverse=True,
+    )
+)
 
 
 def get_plugin_profile(plugin_name: str) -> dict[str, Any] | None:
@@ -1049,10 +1100,19 @@ def get_plugin_profile(plugin_name: str) -> dict[str, Any] | None:
     canonical = _PROFILE_LOOKUP.get(key)
     if canonical is not None:
         return PLUGIN_PROFILES[canonical]
-    # Substring fallback for versioned vendor wrappers (e.g. "Xfer Records - Serum v1.36")
-    for alias_key, canon in sorted(_PROFILE_LOOKUP.items(), key=lambda kv: len(kv[0]), reverse=True):
-        if len(alias_key) >= 4 and alias_key in key:
+    # Word/token-boundary fallback for versioned vendor wrappers (e.g. "Xfer Records - Serum v1.36"),
+    # avoiding unanchored substring collisions like "Reflex"/"FlexVerb"/"TapeFlex" -> FLEX,
+    # "Revitalizer" -> Vital, or "SubMassive" -> Massive X.
+    raw_toks = _plugin_tokens(plugin_name, split_camel=False)
+    for alias_toks, canon in _PROFILE_TOKEN_PATTERNS:
+        if _contains_token_seq(raw_toks, alias_toks):
             return PLUGIN_PROFILES[canon]
+    # CamelCase-split fallback strictly for multi-token vendor+plugin aliases (e.g. "XferSerum v1.3").
+    camel_toks = _plugin_tokens(plugin_name, split_camel=True)
+    if camel_toks != raw_toks:
+        for alias_toks, canon in _PROFILE_CAMEL_PATTERNS:
+            if _contains_token_seq(camel_toks, alias_toks):
+                return PLUGIN_PROFILES[canon]
     return None
 
 
@@ -1168,7 +1228,7 @@ _FUZZY_SPECS: tuple[tuple[str, tuple[tuple[str, float], ...], tuple[str, ...], t
     ("wet", (
         (r"\bwet\s*(?:level|gain|signal|mix)?\b", 0.86),
         (r"\b(?:reverb|delay)\s*wet\b", 0.82),
-    ), (r"\bdry\b",), ("wet",)),
+    ), (r"\bdry\b", r"\binput\b"), ("wet",)),
     ("dry", (
         (r"\bdry\s*(?:level|gain|signal)?\b", 0.86),
     ), (r"\bwet\b",), ("dry",)),
@@ -1193,11 +1253,11 @@ _FUZZY_SPECS: tuple[tuple[str, tuple[tuple[str, float], ...], tuple[str, ...], t
         (r"\b(?:comp(?:ressor)?)?\s*ratio\b", 0.88),
     ), (r"\bpitch\b", r"\bop\b", r"\bfm\b"), ("ratio",)),
     ("attack_ms", (
-        (r"\b(?:comp(?:ressor)?|limit(?:er)?|dyn(?:amics)?)\s*attack(?:\s*ms)?\b", 0.89),
+        (r"\b(?:comp(?:ressor)?|limit(?:er)?|dyn(?:amics)?)\s*attack(?:\s*(?:time|ms))?\b", 0.89),
         (r"\battack\s*\(?\s*ms\s*\)?\b", 0.84),
     ), (r"\benv\b", r"\bamp\b", r"\bfilter\b"), ("compressor", "attack", "ms")),
     ("release_ms", (
-        (r"\b(?:comp(?:ressor)?|limit(?:er)?|dyn(?:amics)?)\s*release(?:\s*ms)?\b", 0.89),
+        (r"\b(?:comp(?:ressor)?|limit(?:er)?|dyn(?:amics)?)\s*release(?:\s*(?:time|ms))?\b", 0.89),
         (r"\brelease\s*\(?\s*ms\s*\)?\b", 0.84),
     ), (r"\benv\b", r"\bamp\b", r"\bfilter\b"), ("compressor", "release", "ms")),
     ("makeup_gain", (
@@ -1216,7 +1276,7 @@ _FUZZY_SPECS: tuple[tuple[str, tuple[tuple[str, float], ...], tuple[str, ...], t
     ), (r"\bslope\b", r"\bmode\b", r"\bon\b", r"\benable\b", r"\bq\b"), ("lowpass", "lpf", "highcut")),
     ("stereo_width", (
         (r"\b(?:stereo\s*)?(?:width|separation|spread|dimension|imager)\b", 0.88),
-    ), (r"\bdetune\b",), ("stereo", "width", "separation")),
+    ), (r"\bdetune\b", r"\bband\b", r"\bfilter\b", r"\beq\b"), ("stereo", "width", "separation")),
     ("output_gain", (
         (r"\b(?:master|main|output|out|post)\s*(?:vol(?:ume)?|gain|level)\b", 0.88),
         (r"^(?:output|volume|level)$", 0.72),
@@ -1334,16 +1394,24 @@ def map_plugin_parameters(
     assigned_controls: dict[str, dict[str, Any]] = {}
     used_indices: set[int] = set()
 
-    for conf, _is_prof, _neg_len, _neg_idx, sem_key, p in candidates:
+    for conf, is_prof, _neg_len, _neg_idx, sem_key, p in candidates:
         if sem_key in assigned_controls or p["index"] in used_indices:
             continue
         used_indices.add(p["index"])
+        ctrl_polarity = int(SEMANTIC_CONTROLS.get(sem_key, {}).get("polarity", 1))
+        if is_prof and profile is not None:
+            prof_spec = (profile.get("controls") or {}).get(sem_key)
+            if prof_spec and "polarity" in prof_spec:
+                ctrl_polarity = int(prof_spec["polarity"])
+        if sem_key == "stereo_width" and "stereo separation" in p["norm"]:
+            ctrl_polarity = -1
         assigned_controls[sem_key] = {
             "index": p["index"],
             "name": p["name"],
             "value": round(p["value"], 6),
             "display": p["display"],
             "confidence": round(conf, 4),
+            "polarity": ctrl_polarity,
         }
 
     return {
@@ -1550,7 +1618,57 @@ def resolve_macro_name(macro: str) -> str:
     raise ValueError(f"Unknown sound macro {macro!r}. Choose from: {valid}")
 
 
-def _control_bounds(profile: dict[str, Any] | None, ctrl_key: str) -> tuple[int, float, float]:
+_DISPLAY_RATIO_RE = re.compile(r"^(\d+(?:\.\d*)?|\.\d+)\s*:\s*(\d+(?:\.\d*)?|\.\d+)$")
+_DISPLAY_AMOUNT_RE = re.compile(r"^([-+]?(?:\d+(?:\.\d*)?|\.\d+))\s*([a-z%]*)$")
+_RECOGNIZED_DISPLAY_UNITS: frozenset[str] = frozenset({
+    "",
+    "hz", "khz",
+    "ms", "s", "sec", "secs", "seconds",
+    "db", "dbfs",
+    "%",
+    "st", "semitone", "semitones", "cent", "cents", "ct",
+    "ratio", "x",
+    "bpm", "voices",
+})
+
+
+def _validate_display_target(ctrl_key: str, text: str) -> str:
+    """Validate a real-unit display string (finite number + recognized unit or A:B ratio)."""
+    cleaned = text.strip()
+    if not cleaned:
+        raise ValueError(f"Control {ctrl_key!r} display value cannot be empty")
+    norm = cleaned.lower().replace("−", "-").replace(",", ".")
+    rm = _DISPLAY_RATIO_RE.fullmatch(norm)
+    if rm is not None:
+        left = float(rm.group(1))
+        right = float(rm.group(2))
+        if not (math.isfinite(left) and math.isfinite(right)) or right == 0.0:
+            raise ValueError(
+                f"Control {ctrl_key!r} ratio target {cleaned!r} must have a finite non-zero denominator"
+            )
+        return cleaned
+    am = _DISPLAY_AMOUNT_RE.fullmatch(norm)
+    if am is None:
+        raise ValueError(
+            f"Control {ctrl_key!r} display target {cleaned!r} must be a finite number with an optional "
+            "recognized unit (e.g. '80 Hz', '2.4 s', '-6 dB', '35%') or A:B ratio (e.g. '4:1')"
+        )
+    num = float(am.group(1))
+    unit = am.group(2)
+    if not math.isfinite(num):
+        raise ValueError(f"Control {ctrl_key!r} display target {cleaned!r} must be finite")
+    if unit not in _RECOGNIZED_DISPLAY_UNITS:
+        raise ValueError(
+            f"Control {ctrl_key!r} has unrecognized unit {unit!r} in display target {cleaned!r}"
+        )
+    return cleaned
+
+
+def _control_bounds(
+    profile: dict[str, Any] | None,
+    ctrl_key: str,
+    control_info: Mapping[str, Any] | None = None,
+) -> tuple[int, float, float]:
     """Return `(polarity, safe_lo, safe_hi)` for a semantic control."""
     base = SEMANTIC_CONTROLS.get(ctrl_key, {})
     polarity = int(base.get("polarity", 1))
@@ -1561,6 +1679,12 @@ def _control_bounds(profile: dict[str, Any] | None, ctrl_key: str) -> tuple[int,
             polarity = int(prof_ctrl.get("polarity", polarity))
             if "safe_range" in prof_ctrl:
                 lo, hi = prof_ctrl["safe_range"]
+    if control_info is not None:
+        raw_pol = control_info.get("polarity")
+        if isinstance(raw_pol, int) and not isinstance(raw_pol, bool) and raw_pol in (-1, 1):
+            polarity = raw_pol
+        elif ctrl_key == "stereo_width" and "stereo separation" in _normalize_param_label(str(control_info.get("name") or "")):
+            polarity = -1
     return polarity, max(0.0, float(lo)), min(1.0, float(hi))
 
 
@@ -1609,7 +1733,7 @@ def plan_sound_shape(
                 continue
             info = mapped_controls[ctrl_key]
             cur = max(0.0, min(1.0, float(info.get("value", 0.0))))
-            polarity, lo, hi = _control_bounds(profile, ctrl_key)
+            polarity, lo, hi = _control_bounds(profile, ctrl_key, info)
             if mode == "relative":
                 raw_target = cur + float(raw_spec) * polarity * eff_intensity
             else:
@@ -1642,16 +1766,25 @@ def plan_sound_shape(
             if ctrl_key not in SEMANTIC_CONTROLS:
                 unknown.add(str(raw_key).strip() or ctrl_key)
                 continue
+            if isinstance(raw_val, str):
+                validated_text = _validate_display_target(ctrl_key, raw_val)
+            elif isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):
+                fval = float(raw_val)
+                if not math.isfinite(fval):
+                    raise ValueError(f"Control {ctrl_key!r} value must be finite, got {raw_val!r}")
+                validated_text = None
+            else:
+                raise ValueError(
+                    f"Control {ctrl_key!r} value must be a float (0.0..1.0) or unit string (e.g. '80 Hz'), "
+                    f"got {type(raw_val).__name__}"
+                )
             if ctrl_key not in mapped_controls:
                 skipped.add(ctrl_key)
                 continue
             info = mapped_controls[ctrl_key]
             cur = max(0.0, min(1.0, float(info.get("value", 0.0))))
 
-            if isinstance(raw_val, str):
-                text = raw_val.strip()
-                if not text:
-                    raise ValueError(f"Control {ctrl_key!r} display value cannot be empty")
+            if validated_text is not None:
                 planned_by_control[ctrl_key] = {
                     "control": ctrl_key,
                     "index": int(info["index"]),
@@ -1659,15 +1792,13 @@ def plan_sound_shape(
                     "mode": "display",
                     "before": round(cur, 6),
                     "before_display": str(info.get("display", "") or ""),
-                    "target": text,
+                    "target": validated_text,
                     "delta": None,
                     "clamped": False,
                     "source": "control",
                 }
-            elif isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):
+            else:
                 fval = float(raw_val)
-                if not math.isfinite(fval):
-                    raise ValueError(f"Control {ctrl_key!r} value must be finite, got {raw_val!r}")
                 clamped_val = max(0.0, min(1.0, fval))
                 planned_by_control[ctrl_key] = {
                     "control": ctrl_key,
@@ -1681,11 +1812,6 @@ def plan_sound_shape(
                     "clamped": not math.isclose(clamped_val, fval, abs_tol=1e-9),
                     "source": "control",
                 }
-            else:
-                raise ValueError(
-                    f"Control {ctrl_key!r} value must be a float (0.0..1.0) or unit string (e.g. '80 Hz'), "
-                    f"got {type(raw_val).__name__}"
-                )
 
     changes = list(planned_by_control.values())
     return {

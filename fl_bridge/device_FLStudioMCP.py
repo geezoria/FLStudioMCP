@@ -1771,7 +1771,7 @@ def _param_value_string(param, idx, slot, ug):
 # --- real-unit values: "-6 dB", "2.5 kHz", "120 ms", "30%" ---------------------
 
 _AMOUNT_RE = re.compile(r"([-+]?(?:inf|∞|\d+(?:\.\d*)?|\.\d+))\s*([a-z%]*)")
-_RATIO_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*:\s*(\d+(?:\.\d+)?)\s*$")
+_RATIO_RE = re.compile(r"^\s*(\d+(?:\.\d*)?|\.\d+)\s*:\s*(\d+(?:\.\d*)?|\.\d+)\s*$")
 _PARAM_UNIT_RE = re.compile(r"[\[(]\s*([a-z%]+)\s*[\])]\s*$", re.I)
 _UNIT_BASE = {"khz": ("hz", 1000.0), "hz": ("hz", 1.0), "ms": ("s", 0.001), "s": ("s", 1.0),
               "sec": ("s", 1.0), "secs": ("s", 1.0), "seconds": ("s", 1.0),
@@ -1781,11 +1781,16 @@ _UNIT_BASE = {"khz": ("hz", 1000.0), "hz": ("hz", 1.0), "ms": ("s", 0.001), "s":
 
 def _parse_amount(text):
     """'-6.0 dB' -> (-6.0, 'db'), '2.5 kHz' -> (2500.0, 'hz'), '120 ms' -> (0.12, 's'),
-    '-inf dB' -> (-inf, 'db'). Units FL shows that aren't listed keep their own name.
-    None when the text has no number (e.g. "Off")."""
+    '1:4' -> (0.25, 'ratio'), '4:1' -> (4.0, 'ratio'), '-inf dB' -> (-inf, 'db').
+    Units FL shows that aren't listed keep their own name.
+    None when the text has no number (e.g. "Off") or a zero-denominator ratio."""
     if text is None:
         return None
     s = str(text).strip().lower().replace("−", "-").replace(",", ".")
+    ratio = _RATIO_RE.fullmatch(s)
+    if ratio:
+        left, right = map(float, ratio.groups())
+        return (left / right, "ratio") if right else None
     m = _AMOUNT_RE.search(s)
     if not m:
         return None

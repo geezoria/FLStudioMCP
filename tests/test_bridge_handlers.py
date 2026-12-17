@@ -714,6 +714,55 @@ def test_parse_amount_handles_units_and_infinity():
     assert parse("30%") == (30.0, "%")
     assert parse("-inf dB") == (float("-inf"), "db")
     assert parse("Off") is None
+    # MR1-M4: A:B ratios parse cleanly as (a / b, "ratio"), rejecting zero denominator.
+    assert parse("1:4") == (0.25, "ratio")
+    assert parse("4:1") == (4.0, "ratio")
+    assert parse(" 1 : 4.0 ") == (0.25, "ratio")
+    assert parse("2.5 : 1") == (2.5, "ratio")
+    assert parse("1:0") is None
+    assert parse("4:0.0") is None
+
+
+def test_set_param_value_parses_ab_ratio_accurately_on_fruity_limiter(monkeypatch):
+    # Simulates Fruity Limiter Comp Ratio: 0.0 -> "1:10.0", 0.5 -> "1:1.0", 1.0 -> "20.0:1".
+    def display(v):
+        if v < 0.5:
+            denom = 10.0 - 18.0 * v  # 0.0 -> 10.0, 0.5 -> 1.0
+            return f"1:{denom:.1f}"
+        num = 1.0 + 38.0 * (v - 0.5)  # 0.5 -> 1.0, 1.0 -> 20.0
+        return f"{num:.1f}:1"
+
+    state = _fake_param(monkeypatch, display)
+    monkeypatch.setattr(bridge.plugins, "getParamName", lambda *a: "Comp ratio")
+
+    # Expansion target "1:4" must land on "1:4.0" (NOT "1:10.0"!).
+    r_exp = bridge._execute("plugins.setParamValue", {
+        "index": 1, "slot": 0, "location": "mixer", "param": 9, "target": "1:4",
+    })
+    assert r_exp["verified"] is True
+    assert r_exp["clamped"] is False
+    assert r_exp["value_string"] == "1:4.0"
+    assert abs(state["v"] - (1.0 / 3.0)) < 0.01
+    assert bridge._execute("plugins.getParam", {
+        "index": 1, "slot": 0, "location": "mixer", "param": 9, "target": "1:4",
+    })["verified"] is True
+
+    # Compression target "4:1" must land on "4.0:1".
+    r_comp = bridge._execute("plugins.setParamValue", {
+        "index": 1, "slot": 0, "location": "mixer", "param": 9, "target": "4:1",
+    })
+    assert r_comp["verified"] is True
+    assert r_comp["clamped"] is False
+    assert r_comp["value_string"] == "4.0:1"
+    assert bridge._execute("plugins.getParam", {
+        "index": 1, "slot": 0, "location": "mixer", "param": 9, "target": "4:1",
+    })["verified"] is True
+
+    # Zero-denominator ratio "1:0" raises ValueError cleanly.
+    with pytest.raises(ValueError, match="target must be a number"):
+        bridge._HANDLERS["plugins.setParamValue"]({
+            "index": 1, "slot": 0, "location": "mixer", "param": 9, "target": "1:0",
+        })
 
 
 def _fake_param(monkeypatch, display):
