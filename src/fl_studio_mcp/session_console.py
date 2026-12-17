@@ -106,6 +106,14 @@ V2_DEFAULT_TOOLS: dict[str, str] = {
     "job_cancel": "fl_job_cancel",
 }
 ALL_DEFAULT_TOOLS: dict[str, str] = {**DEFAULT_TOOLS, **V2_DEFAULT_TOOLS}
+# Live-sync handoff buttons (Wave M1-2). Kept apart from `DEFAULT_TOOLS` and
+# `V2_DEFAULT_TOOLS` while existing v1/v2 tests and `tools/meta.py` pin those
+# exact dicts before Wave M2 wires `tools/meta.py`; `session_console.js` falls
+# back to these when `state.tools` omits `sync_reload` / `sync_mark_reloaded`.
+SYNC_DEFAULT_TOOLS: dict[str, str] = {
+    "sync_reload": "project_sync_handoff",
+    "sync_mark_reloaded": "project_sync_handoff",
+}
 
 # Media the page will load: inline data only (the CSP blocks anything else anyway).
 AUDIO_URI_PREFIXES = ("data:audio/", "blob:")
@@ -141,7 +149,26 @@ def script_safe_json(value: Any) -> str:
     return "".join(_JSON_ESCAPES.get(ch, ch) for ch in text)
 
 
+def _sanitize_sync_state(sync_info: Any) -> dict[str, Any] | None:
+    """Validate and copy a Live <-> Offline sync status dict for the Session Console."""
+    if sync_info is None:
+        return None
+    if not isinstance(sync_info, dict):
+        raise ValueError("sync_info must be a dict or None")
+    cleaned = json.loads(json.dumps(sync_info, default=str, allow_nan=False))
+    raw_state = cleaned.get("state")
+    if not isinstance(raw_state, str) or not raw_state.strip():
+        return None
+    cleaned["state"] = raw_state.strip().lower()
+    if "reload_guidance" in cleaned and cleaned["reload_guidance"] is not None and not isinstance(
+        cleaned["reload_guidance"], dict
+    ):
+        cleaned["reload_guidance"] = None
+    return cleaned
+
+
 def _sanitize_state(initial_state: dict[str, Any] | None) -> dict[str, Any]:
+    explicit_sync = isinstance(initial_state, dict) and "sync" in initial_state
     if initial_state is None:
         state: dict[str, Any] = {}
     elif isinstance(initial_state, dict):
@@ -168,7 +195,22 @@ def _sanitize_state(initial_state: dict[str, Any] | None) -> dict[str, Any]:
                     item.pop("audio_uri", None)
                 else:
                     item["audio_uri"] = valid
+    if explicit_sync:
+        sanitized_sync = _sanitize_sync_state(state.get("sync"))
+        if sanitized_sync is None:
+            state.pop("sync", None)
+        else:
+            state["sync"] = sanitized_sync
+    else:
+        cached_sync = get_sync_state()
+        if cached_sync is not None:
+            state["sync"] = cached_sync
     return state
+
+
+def console_state(initial_state: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Return sanitized Session Console state, including cached `_SYNC_STATE` when present."""
+    return _sanitize_state(initial_state)
 
 
 # ---------------------------------------------------------------------------
@@ -177,6 +219,7 @@ def _sanitize_state(initial_state: dict[str, Any] | None) -> dict[str, Any]:
 
 _TELEMETRY_LOCK = threading.Lock()
 _TELEMETRY: dict[str, Any] = {}
+_SYNC_STATE: dict[str, Any] | None = None
 
 
 def _fnum(value: Any) -> float | None:
@@ -464,8 +507,35 @@ def record_takes(takes: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return copy.deepcopy(out)
 
 
+def record_sync_state(sync_info: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Remember the latest Live <-> Offline sync status for the console's sync banner.
+
+    Passing ``None`` (or a dict without a non-empty ``state``) clears the cached
+    sync state and returns ``None``. Raises ``ValueError`` if ``sync_info`` is
+    neither a dict nor None (or contains non-finite floats).
+    """
+    global _SYNC_STATE
+    sanitized = _sanitize_sync_state(sync_info)
+    with _TELEMETRY_LOCK:
+        _SYNC_STATE = copy.deepcopy(sanitized) if sanitized is not None else None
+    return copy.deepcopy(sanitized) if sanitized is not None else None
+
+
+def get_sync_state() -> dict[str, Any] | None:
+    """Return a copy of the cached Live <-> Offline sync state, or None."""
+    with _TELEMETRY_LOCK:
+        return copy.deepcopy(_SYNC_STATE) if _SYNC_STATE is not None else None
+
+
+def reset_sync_state() -> None:
+    """Clear the cached Live <-> Offline sync state."""
+    global _SYNC_STATE
+    with _TELEMETRY_LOCK:
+        _SYNC_STATE = None
+
+
 def latest_telemetry() -> dict[str, Any]:
-    """A copy of the cached `energy`, `meters`, `ab_audio` and `takes` (only the keys that were recorded)."""
+    """A copy of the cached `energy`, `meters`, `ab_audio`, `takes` and `sync` (only keys recorded)."""
     with _TELEMETRY_LOCK:
         out: dict[str, Any] = {}
         energy = _TELEMETRY.get("energy")
@@ -480,13 +550,17 @@ def latest_telemetry() -> dict[str, Any]:
         takes = _TELEMETRY.get("takes")
         if takes is not None:
             out["takes"] = copy.deepcopy(takes)
+        if _SYNC_STATE is not None:
+            out["sync"] = copy.deepcopy(_SYNC_STATE)
     return out
 
 
 def clear_telemetry() -> None:
-    """Forget every cached measurement, A/B pair and take."""
+    """Forget every cached measurement, A/B pair, take and sync state."""
+    global _SYNC_STATE
     with _TELEMETRY_LOCK:
         _TELEMETRY.clear()
+        _SYNC_STATE = None
 
 
 def console_tool_meta() -> dict[str, Any]:
@@ -522,7 +596,7 @@ def _load_asset(filename: str) -> str:
 
 def build_console_html(initial_state: dict[str, Any] | None = None) -> str:
     """Return the self-contained Session Console page with `initial_state` embedded safely."""
-    state = _sanitize_state(initial_state)
+    state = console_state(initial_state)
     js_tokens = {
         "PROTOCOL": script_safe_json(MCP_APPS_PROTOCOL_VERSION),
         "CONSOLE_URI": script_safe_json(CONSOLE_RESOURCE_URI),

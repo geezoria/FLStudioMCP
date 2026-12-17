@@ -5,6 +5,18 @@
   var CONSOLE_URI = __CONSOLE_URI__;
   // Session Console 2.0 tools, used when `state.tools` doesn't name them.
   var V2_TOOLS = __V2_TOOLS__;
+  var SYNC_TOOLS = {
+    sync_reload: "project_sync_handoff",
+    sync_mark_reloaded: "project_sync_handoff"
+  };
+  var SYNC_STATES = {
+    in_sync: { label: "IN SYNC", pill: "ok" },
+    disk_ahead: { label: "DISK AHEAD", pill: "busy" },
+    fl_dirty: { label: "FL DIRTY", pill: "bad" },
+    fl_closed: { label: "FL CLOSED", pill: "" },
+    different_project: { label: "OTHER PROJECT", pill: "" },
+    missing: { label: "MISSING", pill: "bad" }
+  };
   var stateEl = document.getElementById("flmcp-initial-state");
   var state = stateEl && stateEl.textContent
     ? JSON.parse(stateEl.textContent)
@@ -91,6 +103,10 @@
     }
   });
 
+  function isSyncPayload(v) {
+    return !!(v && typeof v === "object" && !Array.isArray(v) && typeof v.state === "string" && v.state.trim());
+  }
+
   // `kind` names the console button that made the call. Results the host pushes
   // have no kind: they only count when they are console state (`resource_uri`),
   // so another tool's `versions` or `project` key can never replace the console's.
@@ -115,12 +131,13 @@
         }
       } else if (kind === "refresh" || isConsole) {
         var keys = ["project", "bridge", "versions", "energy", "meters", "morph", "journal",
-                    "ab_audio", "takes", "jobs"];
-        var optionalKeys = ["ab_audio", "takes", "energy", "meters", "morph", "jobs"];
+                    "ab_audio", "takes", "jobs", "sync"];
+        var optionalKeys = ["ab_audio", "takes", "energy", "meters", "morph", "jobs", "sync"];
         keys.forEach(function (k) { if (k in data) state[k] = data[k]; });
         if (isConsole) {
           optionalKeys.forEach(function (k) { if (!(k in data)) delete state[k]; });
         }
+        if ("sync" in state && !isSyncPayload(state.sync)) delete state.sync;
         if (data.tools && typeof data.tools === "object") {
           state.tools = state.tools || {};
           for (var t in data.tools) if (typeof data.tools[t] === "string") state.tools[t] = data.tools[t];
@@ -129,6 +146,14 @@
           state.tool_actions = {};
           for (var a in acts) if (typeof acts[a] === "string") state.tool_actions[a] = acts[a];
         }
+      }
+      if (!result.isError && isSyncPayload(data.sync)) {
+        var syncKey = data.sync.state.trim().toLowerCase();
+        if (kind || isConsole || Object.prototype.hasOwnProperty.call(SYNC_STATES, syncKey)) {
+          state.sync = data.sync;
+        }
+      } else if (!result.isError && (kind === "sync_reload" || kind === "sync_mark_reloaded") && isSyncPayload(data)) {
+        state.sync = data;
       }
       if ((kind || isConsole) && data.journal_entry && typeof data.journal_entry === "object") {
         state.journal = [data.journal_entry].concat(Array.isArray(state.journal) ? state.journal : []);
@@ -149,11 +174,13 @@
     checkpoint_rollback: "rollback",
     take_keep: "take_keep",
     take_discard: "take_discard",
-    job_cancel: "job_cancel"
+    job_cancel: "job_cancel",
+    sync_reload: "sync_handoff",
+    sync_mark_reloaded: "sync_handoff"
   };
 
   function resolveToolCall(kind, rawArgs) {
-    var name = (state.tools && state.tools[kind]) || V2_TOOLS[kind];
+    var name = (state.tools && state.tools[kind]) || V2_TOOLS[kind] || SYNC_TOOLS[kind];
     if (!name) return null;
     var actions = state.tool_actions || {};
     var routerAction = typeof actions[kind] === "string" && actions[kind] ? actions[kind] : null;
@@ -188,6 +215,14 @@
       if (num(m.index) != null) args.index = m.index;
       if (num(m.slot) != null) args.slot = m.slot;
       if (m.location === "channel" || m.location === "mixer") args.location = m.location;
+    } else if ((kind === "sync_reload" || kind === "sync_mark_reloaded") &&
+               (name === "project_sync_handoff" || routerAction === "sync_handoff")) {
+      var s = state.sync && typeof state.sync === "object" ? state.sync : {};
+      var syncPath = args.project_path || s.project_path || p.path || "";
+      args = {
+        mode: kind === "sync_reload" ? "reload_after_edit" : "mark_reloaded"
+      };
+      if (syncPath) args.project_path = syncPath;
     }
     if (routerAction) {
       return { name: name, arguments: { action: routerAction, args: args } };
@@ -237,6 +272,16 @@
             }
           } else if (kind === "job_cancel") {
             toast("Cancel requested for " + label);
+          } else if (kind === "sync_reload") {
+            if (sc && sc.reloaded === true) {
+              toast("Reloaded in FL Studio");
+            } else if (sc && sc.manual_reload_required) {
+              toast(sc.hint || "Reopen in FL Studio via File > Recent files, then click Mark Reloaded");
+            } else {
+              toast((sc && sc.hint) || "Reload requested");
+            }
+          } else if (kind === "sync_mark_reloaded") {
+            toast((sc && sc.hint) || "Marked project as reloaded in FL Studio");
           } else {
             toast(label + " done");
           }
@@ -316,6 +361,59 @@
     var cls = busy ? "busy" : b.connected === true ? "ok" : b.connected === false ? "bad" : "";
     pill.className = "pill" + (cls ? " " + cls : "");
     text(pill, busy ? "Working…" : (b.status || (b.connected ? "Bridge connected" : b.connected === false ? "Bridge offline" : "Bridge unknown")));
+  }
+
+  function renderSyncBanner() {
+    var banner = $("sync-banner");
+    var s = state.sync;
+    if (!isSyncPayload(s)) {
+      banner.hidden = true;
+      banner.className = "sync-banner hidden";
+      return;
+    }
+    var key = String(s.state).trim().toLowerCase();
+    var cfg = Object.prototype.hasOwnProperty.call(SYNC_STATES, key)
+      ? SYNC_STATES[key]
+      : { label: key.toUpperCase().replace(/_/g, " "), pill: "" };
+    banner.hidden = false;
+    banner.className = "sync-banner sync-" + key.replace(/[^a-z0-9_-]/g, "");
+
+    var pill = $("sync-pill");
+    pill.className = "pill sync-pill" + (cfg.pill ? " " + cfg.pill : "");
+    text(pill, cfg.label);
+
+    var projName = s.project_name || (state.project && state.project.name) || "";
+    var projEl = $("sync-project");
+    text(projEl, projName);
+    projEl.title = s.project_path || "";
+
+    var metaParts = [];
+    if (s.live_version_id && s.disk_version_id && s.live_version_id !== s.disk_version_id) {
+      metaParts.push("FL " + s.live_version_id + " → Disk " + s.disk_version_id);
+    } else if (s.disk_version_id) {
+      metaParts.push("Disk " + s.disk_version_id);
+    } else if (s.live_version_id) {
+      metaParts.push("Live " + s.live_version_id);
+    }
+    if (s.commit_summary) metaParts.push(String(s.commit_summary));
+    text($("sync-meta"), metaParts.join(" · "));
+
+    var hintText = s.hint || (s.reload_guidance && typeof s.reload_guidance === "object" ? s.reload_guidance.guidance : "") || "";
+    text($("sync-hint"), hintText);
+
+    var isAhead = key === "disk_ahead";
+    $("sync-actions").hidden = !isAhead;
+    var btnReload = $("btn-sync-reload");
+    var btnAck = $("btn-sync-ack");
+    btnReload.hidden = !isAhead;
+    btnAck.hidden = !isAhead;
+    btnReload.disabled = busy || !isAhead;
+    btnAck.disabled = busy || !isAhead;
+    var reloadLabel = s.can_auto_reopen === false ? "Reload Steps" : "Reopen in FL";
+    text(btnReload, reloadLabel);
+    btnReload.setAttribute("aria-label", reloadLabel + (projName ? " (" + projName + ")" : ""));
+    text(btnAck, "Mark Reloaded");
+    btnAck.setAttribute("aria-label", "Mark " + (projName || "project") + " as reloaded in FL Studio");
   }
 
   function renderVersions() {
@@ -1073,7 +1171,7 @@
       ? "Morph " + (m.plugin || "the plugin") + " between " + m.from + " and " + m.to
       : "Save two patch snapshots of the same plugin first, then Refresh";
     showArmed($("checkpoint"), "checkpoint_rollback", "Undo Last Action");
-    renderHeader(); renderBridge(); renderJobs(); renderAB(); renderTakes();
+    renderHeader(); renderBridge(); renderSyncBanner(); renderJobs(); renderAB(); renderTakes();
     renderVersions(); renderDiff(); renderEnergy(); renderMeters(); renderMorph(); renderJournal();
   }
 
@@ -1115,6 +1213,14 @@
     ["pause", "ended"].forEach(function (ev) { el.addEventListener(ev, renderAB); });
   });
   $("refresh").addEventListener("click", function () { callTool("refresh", {}, "Refresh"); });
+  $("btn-sync-reload").addEventListener("click", function () {
+    var s = state.sync && typeof state.sync === "object" ? state.sync : {};
+    callTool("sync_reload", s.project_path ? { project_path: s.project_path } : {}, "Reload");
+  });
+  $("btn-sync-ack").addEventListener("click", function () {
+    var s = state.sync && typeof state.sync === "object" ? state.sync : {};
+    callTool("sync_mark_reloaded", s.project_path ? { project_path: s.project_path } : {}, "Mark Reloaded");
+  });
   $("morph").addEventListener("input", function () {
     renderMorph.touched = true;
     text($("morph-out"), $("morph").value + "%");

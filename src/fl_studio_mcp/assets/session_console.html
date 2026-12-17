@@ -17,6 +17,18 @@
   <span id="bridge" class="pill" role="status">Bridge unknown</span>
   <button id="refresh" type="button" aria-label="Refresh session state" title="Reload the session state">Refresh</button>
 </header>
+<section id="sync-banner" class="sync-banner hidden" role="status" aria-live="polite" aria-label="Project sync status" hidden>
+  <div class="sync-main">
+    <span id="sync-pill" class="pill sync-pill">IN SYNC</span>
+    <span id="sync-project" class="sync-project"></span>
+    <span id="sync-meta" class="sync-meta"></span>
+  </div>
+  <div id="sync-hint" class="sync-hint"></div>
+  <div id="sync-actions" class="sync-actions" hidden>
+    <button id="btn-sync-reload" type="button" class="primary" aria-label="Reopen or reload project in FL Studio">Reopen in FL</button>
+    <button id="btn-sync-ack" type="button" aria-label="Mark project as reloaded in FL Studio">Mark Reloaded</button>
+  </div>
+</section>
 <section id="jobs-panel" aria-label="Background jobs" hidden>
   <h2>Background jobs</h2>
   <ul id="jobs" class="jobs" aria-live="polite"></ul>

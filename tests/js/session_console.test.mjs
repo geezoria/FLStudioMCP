@@ -1592,3 +1592,226 @@ test("7. Keyboard accessibility: two-step destructive actions disarm cleanly on 
   // Zero destructive tool calls were sent during any of these arm/cancel sequences.
   assert.equal(env.toolCalls().length, callsAfterDiff);
 });
+
+// ---------------------------------------------------------------------------
+// 8. Live Sync Banner: states, XSS escaping, flat & compact dispatch, live updates
+// ---------------------------------------------------------------------------
+
+test("8. Live Sync Banner renders disk_ahead/in_sync, escapes XSS, dispatches flat & compact, and updates via applyToolResult", async (t) => {
+  const xssName = '<img src=x onerror=alert(1)>Beat.flp';
+  const xssSummary = '</script><svg onload=alert(2)>Added 808';
+  const xssHint = 'Reopen <script>evil()</script> via File > Recent files';
+
+  // 8a. Hidden cleanly when no sync state is provided.
+  const noSync = createConsoleSandbox({
+    initialState: { project: { name: "No Sync", path: "/studio/NoSync.flp" } },
+  });
+  t.after(() => noSync.cleanup());
+  await tick();
+  assert.equal(noSync.el("sync-banner").hidden, true);
+  assert.ok(noSync.el("sync-banner").classList.contains("hidden"));
+
+  // 8b. disk_ahead + XSS payloads + flat dispatch + live update via applyToolResult.
+  const flatReplies = {
+    reload_after_edit: {
+      ok: true,
+      reloaded: false,
+      manual_reload_required: true,
+      hint: "On Windows, reopen via File > Recent files, then click Mark Reloaded.",
+      sync: {
+        ok: true,
+        state: "disk_ahead",
+        project_name: xssName,
+        project_path: "/studio/SyncBeat.flp",
+        live_version_id: "v0001",
+        disk_version_id: "v0002",
+        commit_summary: xssSummary,
+        can_auto_reopen: false,
+        needs_reload: true,
+        hint: xssHint,
+      },
+    },
+    mark_reloaded: {
+      ok: true,
+      reloaded: true,
+      hint: "Synced live baseline to v0002",
+      sync: {
+        ok: true,
+        state: "in_sync",
+        project_name: xssName,
+        project_path: "/studio/SyncBeat.flp",
+        live_version_id: "v0002",
+        disk_version_id: "v0002",
+        commit_summary: "",
+        can_auto_reopen: false,
+        needs_reload: false,
+        hint: "In sync between FL Studio and disk.",
+      },
+    },
+  };
+
+  const flat = createConsoleSandbox({
+    initialState: {
+      project: { name: "SyncBeat", path: "/studio/SyncBeat.flp" },
+      sync: {
+        ok: true,
+        state: "disk_ahead",
+        project_name: xssName,
+        project_path: "/studio/SyncBeat.flp",
+        live_version_id: "v0001",
+        disk_version_id: "v0002",
+        commit_summary: xssSummary,
+        can_auto_reopen: false,
+        needs_reload: true,
+        hint: xssHint,
+      },
+    },
+    onToolCall(params) {
+      const mode = params.arguments && params.arguments.mode;
+      return { structuredContent: flatReplies[mode] || { ok: true } };
+    },
+  });
+  t.after(() => flat.cleanup());
+  await tick();
+
+  assert.equal(flat.el("sync-banner").hidden, false);
+  assert.equal(flat.el("sync-banner").classList.contains("hidden"), false);
+  assert.ok(flat.el("sync-banner").classList.contains("sync-disk_ahead"));
+  assert.equal(flat.el("sync-pill").textContent, "DISK AHEAD");
+  assert.ok(flat.el("sync-pill").classList.contains("busy"));
+  assert.equal(flat.el("sync-project").textContent, xssName);
+  assert.equal(flat.el("sync-meta").textContent, `FL v0001 → Disk v0002 · ${xssSummary}`);
+  assert.equal(flat.el("sync-hint").textContent, xssHint);
+  assert.equal(flat.el("sync-actions").hidden, false);
+  assert.equal(flat.el("btn-sync-reload").hidden, false);
+  assert.equal(flat.el("btn-sync-ack").hidden, false);
+  assert.equal(flat.el("btn-sync-reload").disabled, false);
+  assert.equal(flat.el("btn-sync-ack").disabled, false);
+  assert.equal(flat.el("btn-sync-reload").textContent, "Reload Steps");
+  assert.equal(flat.el("btn-sync-ack").textContent, "Mark Reloaded");
+
+  // XSS check: zero injected tags and escaped serialized output.
+  for (const id of ["sync-project", "sync-meta", "sync-hint"]) {
+    const node = flat.el(id);
+    assert.equal(node.children.length, 0, `${id} must only render plain textContent`);
+    const html = serializeHtml(node);
+    assert.ok(!html.includes("<img"), `${id} must escape <img>`);
+    assert.ok(!html.includes("<svg"), `${id} must escape <svg>`);
+    assert.ok(!html.includes("<script>"), `${id} must escape <script>`);
+  }
+
+  // Click Reload Steps -> flat project_sync_handoff(mode="reload_after_edit")
+  flat.el("btn-sync-reload").click();
+  await tick();
+  assert.deepEqual(flat.toolCalls().at(-1), {
+    name: "project_sync_handoff",
+    arguments: { mode: "reload_after_edit", project_path: "/studio/SyncBeat.flp" },
+  });
+  assert.ok(flat.el("toast").textContent.includes("File > Recent files"));
+  assert.equal(flat.el("sync-pill").textContent, "DISK AHEAD");
+
+  // Click Mark Reloaded -> flat project_sync_handoff(mode="mark_reloaded") + auto-transitions to IN SYNC!
+  flat.el("btn-sync-ack").click();
+  await tick();
+  assert.deepEqual(flat.toolCalls().at(-1), {
+    name: "project_sync_handoff",
+    arguments: { mode: "mark_reloaded", project_path: "/studio/SyncBeat.flp" },
+  });
+  assert.equal(flat.el("sync-pill").textContent, "IN SYNC");
+  assert.ok(flat.el("sync-pill").classList.contains("ok"));
+  assert.ok(flat.el("sync-banner").classList.contains("sync-in_sync"));
+  assert.equal(flat.el("sync-actions").hidden, true);
+  assert.equal(flat.el("btn-sync-reload").hidden, true);
+  assert.equal(flat.el("btn-sync-ack").hidden, true);
+
+  // Live tool-result push from an offline commit updates banner immediately (without resource_uri).
+  flat.pushToolResult({
+    ok: true,
+    version_id: "v0003",
+    sync: {
+      ok: true,
+      state: "disk_ahead",
+      project_name: "SyncBeat.flp",
+      project_path: "/studio/SyncBeat.flp",
+      live_version_id: "v0002",
+      disk_version_id: "v0003",
+      commit_summary: "New bridge section",
+      can_auto_reopen: true,
+      needs_reload: true,
+      hint: "Reopen in FL Studio",
+    },
+  });
+  assert.equal(flat.el("sync-pill").textContent, "DISK AHEAD");
+  assert.equal(flat.el("btn-sync-reload").textContent, "Reopen in FL");
+  assert.equal(flat.el("btn-sync-reload").hidden, false);
+
+  // Other status labels render accurately and hide reload buttons.
+  for (const [st, expectedPill] of [
+    ["fl_dirty", "FL DIRTY"],
+    ["fl_closed", "FL CLOSED"],
+    ["different_project", "OTHER PROJECT"],
+  ]) {
+    flat.pushToolResult({
+      resource_uri: CONSOLE_URI,
+      sync: { ok: true, state: st, project_name: "SyncBeat.flp", hint: "status " + st },
+    });
+    assert.equal(flat.el("sync-banner").hidden, false);
+    assert.equal(flat.el("sync-pill").textContent, expectedPill);
+    assert.equal(flat.el("sync-actions").hidden, true);
+  }
+
+  // Full console refresh omitting `sync` hides the banner cleanly.
+  flat.pushToolResult({ resource_uri: CONSOLE_URI, project: { name: "SyncBeat" } });
+  assert.equal(flat.el("sync-banner").hidden, true);
+  assert.ok(flat.el("sync-banner").classList.contains("hidden"));
+
+  // 8c. Compact `fl_flp` dispatch (both explicit tool_actions and implicit COMPACT_ACTIONS fallback).
+  for (const withExplicitActions of [true, false]) {
+    const compact = createConsoleSandbox({
+      initialState: {
+        project: { name: "CompactSync", path: "/studio/Compact.flp" },
+        tools: {
+          sync_reload: "fl_flp",
+          sync_mark_reloaded: "fl_flp",
+        },
+        tool_actions: withExplicitActions
+          ? { sync_reload: "sync_handoff", sync_mark_reloaded: "sync_handoff" }
+          : {},
+        sync: {
+          ok: true,
+          state: "disk_ahead",
+          project_name: "Compact.flp",
+          project_path: "/studio/Compact.flp",
+          can_auto_reopen: true,
+          needs_reload: true,
+          hint: "Disk ahead",
+        },
+      },
+      onToolCall: () => ({ structuredContent: { ok: true, reloaded: true } }),
+    });
+    t.after(() => compact.cleanup());
+    await tick();
+
+    compact.el("btn-sync-reload").click();
+    await tick();
+    compact.el("btn-sync-ack").click();
+    await tick();
+
+    assert.deepEqual(compact.toolCalls(), [
+      {
+        name: "fl_flp",
+        arguments: {
+          action: "sync_handoff",
+          args: { mode: "reload_after_edit", project_path: "/studio/Compact.flp" },
+        },
+      },
+      {
+        name: "fl_flp",
+        arguments: {
+          action: "sync_handoff",
+          args: { mode: "mark_reloaded", project_path: "/studio/Compact.flp" },
+        },
+      },
+    ]);
+  }
+});
