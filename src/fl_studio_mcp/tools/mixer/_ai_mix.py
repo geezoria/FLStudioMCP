@@ -739,7 +739,7 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
                         scoped_tracks = sorted({0, *tracks})
                 else:
                     try:
-                        all_t = (client.call("mixer.allTracks", include_empty=True) or {}).get("tracks") or []
+                        all_t = (client.call("mixer.allTracks", include_empty=True, layout=True) or {}).get("tracks") or []
                         all_c = (client.call("channels.all") or {}).get("channels") or []
                         inferred_t = pkg.mix_balance.infer_mixer_roles(all_t, all_c, memory_roles=memory_roles)
                         if inferred_t:

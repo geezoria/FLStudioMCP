@@ -713,3 +713,103 @@ def test_edge_cases_hyphen_key_short_clip_consistency_and_no_dup_bar_labels(tmp_
     )
     for rec in full_nobpm["recommendations"]:
         assert "bar None" not in rec["why"]
+
+
+# ---------------------------------------------------------------------------
+# 8. Review Fix Wave WF-3 regressions: WR2-C3, WR2-M1, WR2-L3
+# ---------------------------------------------------------------------------
+
+
+def test_sustained_bass_808_clash_detection_and_clean_sub_precision_wr2_c3():
+    """[WR2-C3] Out-of-key 60-175 Hz 808 is caught even with quiet diatonic pads; in-key 808 stays clean."""
+    np, _sf = _audio_deps()
+    sr = 44100
+    t = np.arange(int(8.0 * sr), dtype=np.float64) / sr
+    pad = 0.09 * (
+        np.sin(2.0 * math.pi * 220.0 * t)
+        + np.sin(2.0 * math.pi * 261.6256 * t)
+        + np.sin(2.0 * math.pi * 329.6276 * t)
+    )
+    # Bar 3 has sustained out-of-key C#2/C#3 808 while bars 1, 2, 4 play clean in-key A2 (110 Hz).
+    bass = np.where(
+        (t >= 4.0) & (t < 6.0),
+        0.65 * np.sin(2.0 * math.pi * 69.2957 * t) + 0.30 * np.sin(2.0 * math.pi * 138.5913 * t),
+        0.60 * np.sin(2.0 * math.pi * 110.0 * t),
+    )
+    mix = np.column_stack([pad + bass, pad + bass])
+    res = mc.analyze_tonal_and_harmonic_clash(mix, sr, expected_key="A minor", bpm=120.0)
+    assert [w["bar"] for w in res["clash_windows"]] == [3]
+    assert "C#" in res["clash_windows"][0]["clashing_notes"]
+    assert res["clash_windows"][0]["band"] == "bass"
+    assert res["score"] < 100.0
+    assert any(i["category"] == "tonal_clash" and i["bar"] == 3 for i in res["issues"])
+
+
+def test_musical_critique_log_and_facade_monkeypatch_parity_wr2_m1(monkeypatch):
+    """[WR2-M1] musical_critique.log exists and monkeypatching helpers on `musical_critique` takes effect."""
+    np, _sf = _audio_deps()
+    assert hasattr(mc, "log") and mc.log.name == "fl_studio_mcp.musical_critique"
+
+    sr = 22050
+    t = np.arange(int(2.0 * sr), dtype=np.float64) / sr
+    sig = np.column_stack([0.3 * np.sin(2.0 * math.pi * 220.0 * t)] * 2)
+
+    hits: dict[str, int] = {
+        "bandpass": 0,
+        "stft": 0,
+        "infer_key": 0,
+        "parse_key": 0,
+        "sanitize": 0,
+        "prepare_dc": 0,
+    }
+    orig_bp = mc._bandpass
+    orig_stft = mc._stft_magnitude
+    orig_ks = mc._infer_key_ks
+    orig_pk = mc._parse_key
+    orig_san = mc._sanitize_json
+    orig_prep = mc._prepare_audio_with_dc
+
+    def wrap_bp(*a, **kw):
+        hits["bandpass"] += 1
+        return orig_bp(*a, **kw)
+
+    def wrap_stft(*a, **kw):
+        hits["stft"] += 1
+        return orig_stft(*a, **kw)
+
+    def wrap_ks(*a, **kw):
+        hits["infer_key"] += 1
+        return orig_ks(*a, **kw)
+
+    def wrap_pk(*a, **kw):
+        hits["parse_key"] += 1
+        return orig_pk(*a, **kw)
+
+    def wrap_san(*a, **kw):
+        hits["sanitize"] += 1
+        return orig_san(*a, **kw)
+
+    def wrap_prep(*a, **kw):
+        hits["prepare_dc"] += 1
+        return orig_prep(*a, **kw)
+
+    monkeypatch.setattr(mc, "_bandpass", wrap_bp)
+    monkeypatch.setattr(mc, "_stft_magnitude", wrap_stft)
+    monkeypatch.setattr(mc, "_infer_key_ks", wrap_ks)
+    monkeypatch.setattr(mc, "_parse_key", wrap_pk)
+    monkeypatch.setattr(mc, "_sanitize_json", wrap_san)
+    monkeypatch.setattr(mc, "_prepare_audio_with_dc", wrap_prep)
+
+    res = mc.critique_samples(sig, sr, bpm=120.0, expected_key="A minor")
+    assert res["ok"] is True
+    assert all(v > 0 for v in hits.values()), hits
+
+
+def test_infer_key_ks_subnormal_blas_safety_wr2_l3():
+    """[WR2-L3] _infer_key_ks flushes subnormals and guards np.dot under strict FP errstate."""
+    np, _sf = _audio_deps()
+    subnormal_chroma = np.array([1e-320, 0.0, 1e-318, 0.0, 0.5, 0.0, 0.0, 0.8, 0.0, 0.0, 0.0, 1e-315], dtype=np.float64)
+    root, scale, conf = mc._infer_key_ks(subnormal_chroma)
+    assert 0 <= root <= 11
+    assert scale in ("major", "minor")
+    assert math.isfinite(conf) and 0.0 <= conf <= 1.0

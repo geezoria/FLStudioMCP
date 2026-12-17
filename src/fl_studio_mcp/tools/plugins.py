@@ -660,7 +660,7 @@ def register(tools: ToolRegistrar) -> None:
         ] = None,
         learn_profile: Annotated[
             bool,
-            Field(description="If True when mapping a live FL Studio plugin via `channel` or `track`+`slot`, persist the verified live parameter mapping to the local learned VST profile cache (ignored in offline `plugin_name` lookup; default False)."),
+            Field(description="If True when mapping a live FL Studio plugin via `channel` or `track`+`slot`, persist the verified live parameter mapping to the local learned VST profile cache keyed by the live plugin's actual name (ignored in offline `plugin_name` lookup; default False)."),
         ] = False,
     ) -> dict[str, Any]:
         """Map any FL Studio stock or 3rd-party synth/FX plugin's parameters into canonical semantic sound-design controls.
@@ -713,17 +713,23 @@ def register(tools: ToolRegistrar) -> None:
         mapped = plugin_semantics.map_plugin_parameters(eff_name, raw_params)
         profile_learned = False
         if learn_profile:
-            saved = plugin_semantics.save_learned_profile(
-                eff_name, mapped, param_count=len(raw_params),
-            )
-            profile_learned = bool(saved.get("persisted"))
-            if profile_learned:
-                mapped = {
-                    **mapped,
-                    "profile": saved["canonical_name"],
-                    "profile_matched": True,
-                    "profile_verification": "verified_live",
-                }
+            # Always key persisted learned profiles by the actual live plugin name (never
+            # by a user-supplied `plugin_name` override) to prevent profile-cache poisoning.
+            try:
+                saved = plugin_semantics.save_learned_profile(
+                    live_name, mapped, param_count=len(raw_params),
+                )
+            except ValueError as exc:
+                log.warning("Skipping learned profile save for %r: %s", live_name, exc)
+            else:
+                profile_learned = bool(saved.get("persisted"))
+                if profile_learned:
+                    mapped = {
+                        **mapped,
+                        "profile": saved["canonical_name"],
+                        "profile_matched": True,
+                        "profile_verification": "verified_live",
+                    }
         return {
             "ok": True,
             "offline": False,

@@ -15,10 +15,12 @@ from __future__ import annotations
 import logging
 import math
 import os
+import re
 import subprocess
 import sys
 import time
-from pathlib import Path
+from collections.abc import Callable
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 log = logging.getLogger("fl_studio_mcp.fl_windows")
@@ -544,32 +546,47 @@ def piano_roll_scripts(*folders) -> list[str]:
     return names
 
 
-def _process_dir(pid: int):
+def _process_image_path(pid: int) -> Path | None:
+    """Return the full executable path of Windows process `pid` via QueryFullProcessImageNameW."""
+    if sys.platform != "win32" or isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return None
     import ctypes
     from ctypes import wintypes
-    from pathlib import Path
 
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-    kernel32.OpenProcess.restype = wintypes.HANDLE
-    kernel32.QueryFullProcessImageNameW.argtypes = [
-        wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)
-    ]
-    kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
-    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-    kernel32.CloseHandle.restype = wintypes.BOOL
-
-    handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
-    if not handle:
+    win_dll = getattr(ctypes, "WinDLL", None)
+    if win_dll is None:
         return None
     try:
-        size = wintypes.DWORD(1024)
-        buf = ctypes.create_unicode_buffer(size.value)
-        if not kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+        kernel32 = win_dll("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)
+        ]
+        kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
             return None
-        return Path(buf.value).parent
-    finally:
-        kernel32.CloseHandle(handle)
+        try:
+            size = wintypes.DWORD(1024)
+            buf = ctypes.create_unicode_buffer(size.value)
+            if not kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                return None
+            raw = buf.value.strip()
+            return Path(raw) if raw else None
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        log.debug("could not query executable path for pid %s", pid, exc_info=True)
+        return None
+
+
+def _process_dir(pid: int):
+    img = _process_image_path(pid)
+    return img.parent if img is not None else None
 
 
 def _rect(user32, hwnd: int) -> tuple[int, int, int, int] | None:
@@ -1572,6 +1589,40 @@ def reopen_project_in_fl(flp_path: str | Path, *, wait_load_sec: float = 0.0,
     return out
 
 
+_FL_TITLE_SEGMENT_RE = re.compile(r"^FL Studio(?:\s+\d+(?:\.\d+)*)?$", re.IGNORECASE)
+_DIRTY_TAG_RE = re.compile(r"(?:\s*[\(\[]\s*(?:unsaved|modified)\s*[\)\]])+\s*$", re.IGNORECASE)
+
+
+def _fl_title_project_stem(title: str | None) -> str | None:
+    """Extract the open project stem from FL's main window caption.
+
+    Returns ``None`` when ``title`` is unavailable/blank, ``""`` when FL only
+    displays its own product title (empty/new project), or the project stem
+    without ``.flp`` or dirty markers.
+    """
+    if not isinstance(title, str):
+        return None
+    raw = title.strip()
+    if not raw:
+        return None
+    parts = [part.strip() for part in raw.split(" - ") if part.strip()]
+    kept: list[str] = []
+    for part in parts:
+        cleaned = _DIRTY_TAG_RE.sub("", part.rstrip("*").strip()).strip()
+        if not cleaned or _FL_TITLE_SEGMENT_RE.match(cleaned):
+            continue
+        kept.append(cleaned)
+    if not kept:
+        return ""
+    joined = _DIRTY_TAG_RE.sub("", " - ".join(kept).strip().rstrip("*").strip()).strip()
+    if not joined:
+        return ""
+    basename = PureWindowsPath(joined).name if ("\\" in joined or "/" in joined) else joined
+    if basename.casefold().endswith(".flp") and len(basename) > 4:
+        return basename[:-4].strip()
+    return basename.strip()
+
+
 def _title_indicates_unsaved_changes(title: str | None) -> bool:
     """Return True when FL Studio's main window caption indicates unsaved edits."""
     if not title:
@@ -1585,22 +1636,193 @@ def _title_indicates_unsaved_changes(title: str | None) -> bool:
     return any(part.strip().endswith("*") for part in stripped.split(" - "))
 
 
+def _fl_blocking_dialogs(
+    fl_pids: set[int] | None = None,
+    *,
+    user32: Any = None,
+    windows: list[tuple[int, str, str, int]] | None = None,
+) -> list[str]:
+    """Return visible blocking modal dialog titles (`TMsgForm` and `#32770`) owned by FL PIDs."""
+    u32 = _user32() if user32 is None else user32
+    if u32 is None and windows is None:
+        return []
+    try:
+        win_list = windows if windows is not None else _windows(u32)
+    except Exception:
+        log.debug("could not enumerate blocking FL dialogs", exc_info=True)
+        return []
+    pids = fl_pids if fl_pids is not None else {
+        pid for _, cls, _, pid in win_list if cls == MAIN_FORM_CLASS
+    }
+    if not pids:
+        return []
+    blocking_classes = (DIALOG_CLASS, FILE_DIALOG_CLASS)
+    found: list[str] = []
+    for _hwnd, cls, title, pid in win_list:
+        if pid in pids and cls in blocking_classes:
+            found.append(title.strip() or cls)
+    return found
+
+
+def _default_changed_flag() -> Any:
+    from .bridge_client import BridgeClient
+
+    return BridgeClient().call("project.changedFlag")
+
+
+def _query_fl_clean_state(changed_flag_fn: Callable[[], Any] | None = None) -> tuple[str, Any]:
+    """Query FL's authoritative changed flag. Returns ``('clean' | 'dirty' | 'unknown', raw)``."""
+    fn = _default_changed_flag if changed_flag_fn is None else changed_flag_fn
+    try:
+        raw = fn()
+    except Exception as exc:
+        log.debug("could not query FL project.changedFlag before relaunch: %s", exc)
+        return "unknown", {"error": f"{type(exc).__name__}: {exc}"}
+    if isinstance(raw, dict):
+        if raw.get("ok") is False:
+            return "unknown", raw
+        flag = raw.get("flag")
+        changed = raw.get("changed")
+        if isinstance(flag, int) and not isinstance(flag, bool):
+            if flag != 0 or changed is True:
+                return "dirty", raw
+            if changed in (False, None):
+                return "clean", raw
+            return "unknown", raw
+        if isinstance(changed, bool):
+            return ("dirty" if changed else "clean"), raw
+        return "unknown", raw
+    if isinstance(raw, bool):
+        return ("dirty" if raw else "clean"), raw
+    if isinstance(raw, int):
+        return ("dirty" if raw != 0 else "clean"), raw
+    return "unknown", raw
+
+
+def _open_process_sync_handle(pid: int) -> tuple[Any, Any] | None:
+    """Open a Windows SYNCHRONIZE handle for `pid`, or return None."""
+    if sys.platform != "win32" or isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        win_dll = getattr(ctypes, "WinDLL", None)
+        if win_dll is None:
+            return None
+        kernel32 = win_dll("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        handle = kernel32.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+        return (kernel32, handle) if handle else None
+    except Exception:
+        log.debug("could not open SYNCHRONIZE handle for pid %s", pid, exc_info=True)
+        return None
+
+
+def _close_win32_handle(sync_handle: tuple[Any, Any] | None) -> None:
+    if sync_handle is None:
+        return
+    kernel32, handle = sync_handle
+    try:
+        from ctypes import wintypes
+
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.CloseHandle(handle)
+    except Exception:
+        log.debug("could not close process handle", exc_info=True)
+
+
+def _wait_process_exit(pid: int, timeout_sec: float, *, sync_handle: tuple[Any, Any] | None = None) -> bool | None:
+    """Wait up to `timeout_sec` for Windows `pid` to exit via WaitForSingleObject.
+
+    Returns True (exited), False (timed out), or None (handle unavailable; fall back).
+    """
+    opened = sync_handle if sync_handle is not None else _open_process_sync_handle(pid)
+    if opened is None:
+        return None
+    kernel32, handle = opened
+    try:
+        from ctypes import wintypes
+
+        kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel32.WaitForSingleObject.restype = wintypes.DWORD
+        timeout_ms = int(max(0.0, min(float(timeout_sec), 120.0)) * 1000)
+        res = int(kernel32.WaitForSingleObject(handle, timeout_ms))
+        if res == 0x00000000:  # WAIT_OBJECT_0
+            return True
+        if res == 0x00000102:  # WAIT_TIMEOUT
+            return False
+        return None
+    except Exception:
+        log.debug("WaitForSingleObject failed for pid %s", pid, exc_info=True)
+        return None
+    finally:
+        if sync_handle is None:
+            _close_win32_handle(opened)
+
+
+def _confirm_relaunch_open(flp_path: Path, confirm_sec: float, launched_at: float) -> tuple[bool, str | None]:
+    """Poll FL's window title (and fresh heartbeat telemetry) until `flp_path.stem` is open."""
+    deadline = time.monotonic() + max(0.0, confirm_sec)
+    target_stem = flp_path.stem.casefold()
+    last_title: str | None = None
+    while True:
+        title = fl_main_window_title()
+        if title:
+            last_title = title
+            stem = _fl_title_project_stem(title)
+            if stem and stem.casefold() == target_stem:
+                return True, title
+        try:
+            from .bridge_client import BridgeClient
+
+            hb = BridgeClient().last_heartbeat_metadata()
+            hb_ts = hb.get("ts")
+            hb_title = hb.get("project_title")
+            if (
+                hb
+                and hb.get("stale") is False
+                and isinstance(hb_ts, (int, float))
+                and not isinstance(hb_ts, bool)
+                and hb_ts > launched_at
+                and isinstance(hb_title, str)
+                and hb_title.strip()
+            ):
+                hb_stem = _fl_title_project_stem(hb_title)
+                if hb_stem and hb_stem.casefold() == target_stem:
+                    return True, hb_title
+        except Exception:
+            log.debug("relaunch heartbeat poll failed", exc_info=True)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False, last_title
+        time.sleep(min(0.25, remaining))
+
+
 def relaunch_fl_project_safely(
     flp_path: str | Path,
     *,
     allow_restart: bool = False,
     fl_exe: str | Path | None = None,
     wait_close_sec: float = 10.0,
+    post_close_grace_sec: float = 2.0,
+    confirm_relaunch_sec: float = 0.0,
+    changed_flag_fn: Callable[[], Any] | None = None,
 ) -> dict[str, Any]:
     """Safely reload `flp_path` in FL Studio with opt-in clean restart on Windows.
 
     - macOS: delegates directly to `reopen_project_in_fl(flp_path)` (Apple Event).
     - Windows (`allow_restart=False`, default): never closes FL or spawns a duplicate
       instance; returns structured manual reload guidance with `restart_available=True`.
-    - Windows (`allow_restart=True`): refuses if FL's caption indicates unsaved edits
-      or any modal dialog is open; otherwise posts `WM_CLOSE` gracefully, waits up to
-      `wait_close_sec` for FL to exit (never force-killing FL), and launches a clean
-      detached FL instance with `flp_path`.
+    - Windows (`allow_restart=True`): refuses if multiple FL instances are open, if any
+      `TMsgForm` or `#32770` FL dialog is open, if a different project is open, if FL's
+      caption or authoritative `project.changedFlag` indicates unsaved edits (failing
+      closed when clean state cannot be verified), or if the executable cannot be
+      verified before closing FL; otherwise posts `WM_CLOSE` to the single verified FL
+      window, waits for PID exit + `post_close_grace_sec`, relaunches detached, and
+      optionally polls for relaunch confirmation when `confirm_relaunch_sec > 0`.
     """
     p = Path(flp_path).expanduser()
     if p.suffix.lower() != ".flp":
@@ -1611,16 +1833,27 @@ def relaunch_fl_project_safely(
         log.debug("could not resolve flp_path %s before relaunch", p, exc_info=True)
     if not p.is_file():
         raise ValueError(f"Project file not found: {p}")
-    if (
-        isinstance(wait_close_sec, bool)
-        or not isinstance(wait_close_sec, (int, float))
-        or not math.isfinite(wait_close_sec)
-        or wait_close_sec < 0
+    for arg_name, raw_val, cap in (
+        ("wait_close_sec", wait_close_sec, 120.0),
+        ("post_close_grace_sec", post_close_grace_sec, 30.0),
+        ("confirm_relaunch_sec", confirm_relaunch_sec, 120.0),
     ):
-        raise ValueError("wait_close_sec must be a finite non-negative number of seconds")
+        if (
+            isinstance(raw_val, bool)
+            or not isinstance(raw_val, (int, float))
+            or not math.isfinite(raw_val)
+            or raw_val < 0
+        ):
+            raise ValueError(f"{arg_name} must be a finite non-negative number of seconds")
+    if changed_flag_fn is not None and not callable(changed_flag_fn):
+        raise ValueError("changed_flag_fn must be callable or None")
     wait_sec = min(float(wait_close_sec), 120.0)
+    grace_sec = min(float(post_close_grace_sec), 30.0)
+    confirm_sec = min(float(confirm_relaunch_sec), 120.0)
 
     if sys.platform == "darwin":
+        if confirm_sec > 0:
+            return reopen_project_in_fl(p, confirm_load_sec=confirm_sec)
         return reopen_project_in_fl(p)
 
     if sys.platform != "win32":
@@ -1642,53 +1875,124 @@ def relaunch_fl_project_safely(
 
     from . import fl_render
 
-    title = fl_main_window_title()
-    if _title_indicates_unsaved_changes(title):
-        return {
-            "ok": False,
-            "error": "unsaved_edits_in_fl",
-            "reloaded": False,
-            "window_title": title,
-            "hint": "Save in FL Studio first before clean-restarting.",
-        }
-
-    dialogs = open_dialogs()
-    if dialogs:
-        return {
-            "ok": False,
-            "error": "fl_dialog_open",
-            "reloaded": False,
-            "open_dialogs": dialogs,
-            "hint": f"Close FL Studio's open dialog(s) ({', '.join(dialogs)}) before clean-restarting.",
-        }
-
     user32 = _user32()
-    main_windows: list[tuple[int, int]] = []
+    windows: list[tuple[int, str, str, int]] = []
+    main_windows: list[tuple[int, str, int]] = []
     if user32 is not None:
         try:
+            windows = _windows(user32)
             main_windows = [
-                (hwnd, pid)
-                for hwnd, cls, _t, pid in _windows(user32)
+                (hwnd, wtitle, pid)
+                for hwnd, cls, wtitle, pid in windows
                 if cls == MAIN_FORM_CLASS
             ]
         except Exception:
             log.debug("could not enumerate FL main windows for relaunch", exc_info=True)
+            windows = []
             main_windows = []
 
-    exe: Path | None = Path(fl_exe).expanduser() if fl_exe is not None else fl_render.executable()
-    if exe is None and main_windows:
-        proc_dir = _process_dir(main_windows[0][1])
-        if proc_dir is not None and (proc_dir / "FL64.exe").is_file():
-            exe = proc_dir / "FL64.exe"
+    fl_pids = {pid for _hwnd, _t, pid in main_windows}
+    try:
+        instance_count = int(fl_render.fl_instance_count())
+    except Exception:
+        instance_count = 0
+    was_running = bool(main_windows) or instance_count > 0
+
+    if was_running:
+        if len(main_windows) > 1 or len(fl_pids) > 1 or instance_count > 1:
+            return {
+                "ok": False,
+                "reloaded": False,
+                "error": "multiple_fl_instances",
+                "instance_count": max(len(main_windows), len(fl_pids), instance_count),
+                "hint": (
+                    "Multiple FL Studio instances are running. Close extra instances "
+                    "before clean-restarting so the wrong project is not closed."
+                ),
+            }
+
+        dialogs = list(open_dialogs())
+        for dlg in _fl_blocking_dialogs(fl_pids, user32=user32, windows=windows):
+            if dlg not in dialogs:
+                dialogs.append(dlg)
+        if dialogs:
+            return {
+                "ok": False,
+                "error": "fl_dialog_open",
+                "reloaded": False,
+                "open_dialogs": dialogs,
+                "hint": f"Close FL Studio's open dialog(s) ({', '.join(dialogs)}) before clean-restarting.",
+            }
+
+        title = fl_main_window_title()
+        if not title and main_windows and main_windows[0][1]:
+            title = main_windows[0][1]
+        active_stem = _fl_title_project_stem(title)
+        if active_stem and active_stem.casefold() != p.stem.casefold():
+            return {
+                "ok": False,
+                "error": "different_project_open",
+                "reloaded": False,
+                "window_title": title,
+                "project_path": str(p),
+                "hint": (
+                    f"FL Studio currently has a different project open ({title!r}), not '{p.name}'. "
+                    "Switch to the target project or reload manually before clean-restarting."
+                ),
+            }
+
+        if _title_indicates_unsaved_changes(title):
+            return {
+                "ok": False,
+                "error": "unsaved_edits_in_fl",
+                "reloaded": False,
+                "window_title": title,
+                "hint": "Save in FL Studio first before clean-restarting.",
+            }
+
+        clean_state, flag_info = _query_fl_clean_state(changed_flag_fn)
+        if clean_state == "dirty":
+            return {
+                "ok": False,
+                "error": "unsaved_edits_in_fl",
+                "reloaded": False,
+                "window_title": title,
+                "changed_flag": flag_info,
+                "hint": "Save in FL Studio first before clean-restarting (project.changedFlag is non-zero).",
+            }
+        if clean_state != "clean":
+            return {
+                "ok": False,
+                "error": "cannot_verify_clean_state",
+                "reloaded": False,
+                "window_title": title,
+                "changed_flag": flag_info,
+                "hint": (
+                    "Could not verify via the fLMCP Bridge that FL Studio has zero unsaved edits. "
+                    "Save and reload manually via File > Recent files."
+                ),
+            }
+
+    # Resolve and verify the exact executable BEFORE closing FL Studio.
+    exe: Path | None = None
+    if main_windows:
+        running_exe = _process_image_path(main_windows[0][2])
+        if running_exe is not None and running_exe.is_file():
+            exe = running_exe
     if exe is None:
+        if fl_exe is not None:
+            exe = Path(fl_exe).expanduser()
+        else:
+            detected = fl_render.executable()
+            exe = Path(detected).expanduser() if detected is not None else None
+    if exe is None or not exe.is_file():
         return {
             "ok": False,
             "error": "fl_executable_not_found",
             "reloaded": False,
-            "hint": "Set FLMCP_FL_BINARY or pass fl_exe pointing to FL64.exe.",
+            "hint": "Set FLMCP_FL_BINARY or pass an existing fl_exe pointing to FL64.exe.",
         }
 
-    was_running = bool(main_windows) or fl_render.fl_instance_count() > 0
     if was_running:
         if user32 is None or not main_windows:
             return {
@@ -1697,25 +2001,36 @@ def relaunch_fl_project_safely(
                 "reloaded": False,
                 "hint": "FL Studio is running but its main window could not be found; close it manually.",
             }
-        for hwnd, _pid in main_windows:
-            user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
-        deadline = time.monotonic() + wait_sec
-        exited = False
-        while True:
-            still_has_window = False
-            try:
-                still_has_window = any(
-                    cls == MAIN_FORM_CLASS for _h, cls, _t, _p in _windows(user32)
-                )
-            except Exception:
-                log.debug("could not check FL windows during close wait", exc_info=True)
-            if not still_has_window and fl_render.fl_instance_count() == 0:
-                exited = True
-                break
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            time.sleep(min(0.1, remaining))
+        target_hwnd, _target_title, target_pid = main_windows[0]
+        sync_handle = _open_process_sync_handle(target_pid)
+        try:
+            user32.PostMessageW(target_hwnd, WM_CLOSE, 0, 0)
+            exited_via_handle = _wait_process_exit(target_pid, wait_sec, sync_handle=sync_handle)
+        finally:
+            _close_win32_handle(sync_handle)
+
+        if exited_via_handle is True:
+            exited = True
+        elif exited_via_handle is False:
+            exited = False
+        else:
+            deadline = time.monotonic() + wait_sec
+            exited = False
+            while True:
+                still_has_window = False
+                try:
+                    still_has_window = any(
+                        cls == MAIN_FORM_CLASS for _h, cls, _t, _p in _windows(user32)
+                    )
+                except Exception:
+                    log.debug("could not check FL windows during close wait", exc_info=True)
+                if not still_has_window and fl_render.fl_instance_count() == 0:
+                    exited = True
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(0.1, remaining))
         if not exited:
             return {
                 "ok": False,
@@ -1723,7 +2038,10 @@ def relaunch_fl_project_safely(
                 "reloaded": False,
                 "hint": "FL Studio did not close (it may have prompted to save). Finish closing or reload manually.",
             }
+        if grace_sec > 0:
+            time.sleep(grace_sec)
 
+    launched_at = time.time()
     flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
     try:
         proc = subprocess.Popen(
@@ -1741,10 +2059,27 @@ def relaunch_fl_project_safely(
             "project_path": str(p),
         }
 
-    return {
+    load_confirmed: bool | None = None
+    confirmed_title: str | None = None
+    if confirm_sec > 0:
+        load_confirmed, confirmed_title = _confirm_relaunch_open(p, confirm_sec, launched_at)
+
+    reloaded = load_confirmed is not False
+    out: dict[str, Any] = {
         "ok": True,
-        "reloaded": True,
+        "reloaded": reloaded,
         "restarted": was_running,
+        "restart_launched": True,
+        "load_confirmed": load_confirmed,
+        "executable": str(exe),
         "project_path": str(p),
         "pid": getattr(proc, "pid", None),
     }
+    if confirmed_title is not None:
+        out["window_title"] = confirmed_title
+    if load_confirmed is False:
+        out["hint"] = (
+            f"Launched FL Studio for '{p.name}', but did not confirm the project finished loading "
+            f"within {confirm_sec:g}s."
+        )
+    return out

@@ -1246,9 +1246,13 @@ def h_mixer_all_tracks(p):
         info = _mx_info(i)
         if layout:
             _mx_routing_and_slots(info, top, can_route)
-            info["master_send_level"] = (_safe(mixer.getRouteToLevel, i, 0)
-                                         if 0 in (info["sends"] or []) and hasattr(mixer, "getRouteToLevel")
-                                         else None)
+            send_levels = info.get("send_levels")
+            if isinstance(send_levels, dict) and "0" in send_levels:
+                info["master_send_level"] = send_levels["0"]
+            else:
+                info["master_send_level"] = (_safe(mixer.getRouteToLevel, i, 0)
+                                             if 0 in (info["sends"] or []) and hasattr(mixer, "getRouteToLevel")
+                                             else None)
             eq = _safe(h_mixer_get_eq, {"track": i}) or {}
             # A flat but retuned band is still a customized insert.
             eq_default = len(eq.get("bands", [])) == 3 and all(
@@ -1599,6 +1603,8 @@ def _mx_routing_and_slots(info, top, can_route):
                 sends.append(dst)
         else:
             info["sends"] = sends
+            if hasattr(mixer, "getRouteToLevel"):
+                info["send_levels"] = {str(dst): _safe(mixer.getRouteToLevel, tr, dst) for dst in sends}
     info["slots"] = [{"slot": s, "name": name, "enabled": _slot_enabled(tr, s)}
                      for s, name in sorted(_slot_names(tr).items())]
     info["slots_enabled"] = _bool_or_none(_safe(mixer.isTrackSlotsEnabled, tr))

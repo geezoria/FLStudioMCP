@@ -468,26 +468,42 @@ class ProjectSyncTracker:
         while len(self._projects) > self._max_projects:
             self._projects.popitem(last=False)
 
-    def _persist_locked(self, *, full_clear: bool = False) -> None:
+    def _persist_locked(
+        self,
+        *,
+        full_clear: bool = False,
+        touched_key: str | None = None,
+        delete_only: bool = False,
+    ) -> bool:
+        """Persist sync records under cross-process lock. Returns True if disk had a deleted key."""
         if not self._persist or not state_store.is_persistence_enabled():
-            return
+            return False
         if full_clear:
-            state_store.save_state(
-                SYNC_STATE_NAMESPACE,
-                {"projects": []},
-                base_dir=self._state_dir,
-            )
-            return
+            try:
+                state_store.save_state(
+                    SYNC_STATE_NAMESPACE,
+                    {"projects": []},
+                    base_dir=self._state_dir,
+                )
+            except (TimeoutError, OSError) as exc:
+                log.warning("Failed to clear persisted project_sync state: %s", exc)
+            return False
         if self._load_failed and not self._recover_failed_load_locked():
             log.warning("Not saving project_sync state: existing file still cannot be read; refusing to overwrite")
-            return
+            return False
 
         case_insensitive = sys.platform in ("win32", "darwin")
         deleted_keys = set(self._deleted_keys)
         deleted_folded = {k.casefold() for k in deleted_keys} if case_insensitive else set()
+        touched_folded = touched_key.casefold() if (case_insensitive and touched_key is not None) else None
 
         def _is_deleted(k: str) -> bool:
             return (k.casefold() in deleted_folded) if case_insensitive else (k in deleted_keys)
+
+        def _is_touched(k: str) -> bool:
+            if touched_key is None:
+                return False
+            return (k.casefold() == touched_folded) if case_insensitive else (k == touched_key)
 
         local_projects = {
             _project_key(rec["project_path"]): copy.deepcopy(rec)
@@ -498,15 +514,27 @@ class ProjectSyncTracker:
             for k, raw_row in self._deferred_rows.items()
             if k not in local_projects and not _is_deleted(k)
         }
+        disk_had_deleted = False
+        merge_ran = False
 
-        def _merge(disk: dict[str, Any] | None) -> dict[str, Any]:
+        def _merge(disk: dict[str, Any] | None) -> dict[str, Any] | None:
+            nonlocal disk_had_deleted, merge_ran
+            merge_ran = True
             disk_records, disk_deferred = self._parse_persisted(disk)
             merged_active: dict[str, dict[str, Any]] = {}
             for rec in disk_records:
                 key = _project_key(rec["project_path"])
                 if _is_deleted(key):
+                    disk_had_deleted = True
                     continue
                 merged_active[key] = rec
+            for key in disk_deferred:
+                if _is_deleted(key):
+                    disk_had_deleted = True
+
+            if delete_only and not disk_had_deleted:
+                return None
+
             for key, rec in local_projects.items():
                 if _is_deleted(key):
                     continue
@@ -514,7 +542,7 @@ class ProjectSyncTracker:
                 if existing is not None:
                     disk_ts = float(existing.get("updated_at") or 0.0)
                     local_ts = float(rec.get("updated_at") or 0.0)
-                    if local_ts >= disk_ts:
+                    if (local_ts >= disk_ts) if _is_touched(key) else (local_ts > disk_ts):
                         merged_active[key] = rec
                 else:
                     merged_active[key] = rec
@@ -536,13 +564,16 @@ class ProjectSyncTracker:
             return {"projects": active_rows + list(merged_deferred.values())}
 
         try:
-            state_store.update_state(
+            updated = state_store.update_state(
                 SYNC_STATE_NAMESPACE,
                 _merge,
                 base_dir=self._state_dir,
             )
-        except TimeoutError as exc:
-            log.warning("Timed out persisting project_sync state: %s", exc)
+            if updated is not None or (delete_only and merge_ran and not disk_had_deleted):
+                self._deleted_keys.difference_update(deleted_keys)
+        except (TimeoutError, OSError) as exc:
+            log.warning("Failed to persist project_sync state: %s", exc)
+        return disk_had_deleted
 
     def _resolve_key_locked(self, key: str) -> str:
         """Return existing matching key in ``self._projects`` (case-insensitive on win32/darwin)."""
@@ -555,15 +586,22 @@ class ProjectSyncTracker:
                     return existing
         return key
 
+    def _discard_deleted_key_locked(self, key: str) -> None:
+        if sys.platform in ("win32", "darwin"):
+            folded = key.casefold()
+            self._deleted_keys = {k for k in self._deleted_keys if k.casefold() != folded}
+        else:
+            self._deleted_keys.discard(key)
+
     def _put_record_locked(self, key: str, rec: dict[str, Any]) -> None:
         key = self._resolve_key_locked(key)
-        self._deleted_keys.discard(key)
+        self._discard_deleted_key_locked(key)
         self._deferred_rows.pop(key, None)
         if key in self._projects:
             self._projects.move_to_end(key)
         self._projects[key] = rec
         self._evict_locked()
-        self._persist_locked()
+        self._persist_locked(touched_key=key)
 
     # -- inspection & maintenance --------------------------------------------
 
@@ -594,7 +632,6 @@ class ProjectSyncTracker:
             key = _project_key(path)
             self._recover_failed_load_locked()
             key = self._resolve_key_locked(key)
-            self._deleted_keys.add(key)
             removed = 0
             if key in self._projects:
                 del self._projects[key]
@@ -602,8 +639,17 @@ class ProjectSyncTracker:
             if key in self._deferred_rows:
                 del self._deferred_rows[key]
                 removed = 1
-            if removed:
-                self._persist_locked()
+            elif sys.platform in ("win32", "darwin"):
+                folded = key.casefold()
+                for dkey in list(self._deferred_rows):
+                    if dkey.casefold() == folded:
+                        del self._deferred_rows[dkey]
+                        removed = 1
+            if self._persist and state_store.is_persistence_enabled():
+                self._deleted_keys.add(key)
+                removed_on_disk = self._persist_locked(delete_only=(removed == 0))
+                if removed_on_disk:
+                    removed = 1
             return removed
 
     # -- core sync transitions -----------------------------------------------
@@ -1269,27 +1315,64 @@ class ProjectSyncTracker:
         # Opt-in Windows safe clean-restart path (refuses if FL has unsaved edits or modal dialogs).
         if sys.platform == "win32" and running and allow_restart:
             try:
-                res = (
-                    reopen_fn(path)
-                    if reopen_fn is not None
-                    else fl_windows.relaunch_fl_project_safely(path, allow_restart=True)
-                )
+                if reopen_fn is not None:
+                    res = reopen_fn(path)
+                else:
+                    fn = fl_windows.relaunch_fl_project_safely
+                    try:
+                        params = inspect.signature(fn).parameters
+                        accepts_confirm = "confirm_relaunch_sec" in params or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                        )
+                    except (TypeError, ValueError):
+                        accepts_confirm = True
+                    res = (
+                        fn(path, allow_restart=True, confirm_relaunch_sec=DEFAULT_MACOS_REOPEN_CONFIRM_SEC)
+                        if accepts_confirm
+                        else fn(path, allow_restart=True)
+                    )
             except Exception as exc:  # noqa: BLE001 - report structured error
                 res = {"ok": False, "reloaded": False, "error": f"{type(exc).__name__}: {exc}"}
-            if isinstance(res, dict) and res.get("ok") and res.get("reloaded"):
-                self.mark_reloaded(path, fl_title=fl_title)
-                sync = self.get_sync_status(path, fl_running=True, fl_title=fl_title)
-                return {
-                    "ok": True,
-                    "reloaded": True,
-                    "restarted": bool(res.get("restarted", True)),
-                    "manual_reload_required": False,
-                    "project_path": str(path),
-                    "project_name": pname,
-                    "reopen_result": res,
-                    "sync": sync,
-                    "hint": f"Clean-restarted FL Studio on '{pname}' and synced the live baseline.",
-                }
+            if isinstance(res, dict) and res.get("ok"):
+                if res.get("load_confirmed") is False:
+                    guidance = _build_reload_guidance(path, fl_running=running)
+                    sync = self.get_sync_status(path, fl_running=running, fl_title=fl_title)
+                    return {
+                        "ok": True,
+                        "reloaded": False,
+                        "restarted": bool(res.get("restarted", True)),
+                        "restart_launched": True,
+                        "load_confirmed": False,
+                        "manual_reload_required": True,
+                        "project_path": str(path),
+                        "project_name": pname,
+                        "reopen_result": res,
+                        "reload_guidance": guidance,
+                        "sync": sync,
+                        "hint": str(
+                            res.get("hint")
+                            or (
+                                f"Clean-restarted FL Studio for '{pname}', but FL has not confirmed loading the project "
+                                f"within {DEFAULT_MACOS_REOPEN_CONFIRM_SEC:g}s. Confirm '{pname}' is open in FL Studio, "
+                                "then call sync_handoff(mode='mark_reloaded') or click 'Mark Reloaded' in Session Console."
+                            )
+                        ),
+                    }
+                if res.get("reloaded"):
+                    self.mark_reloaded(path, fl_title=fl_title)
+                    sync = self.get_sync_status(path, fl_running=True, fl_title=fl_title)
+                    return {
+                        "ok": True,
+                        "reloaded": True,
+                        "restarted": bool(res.get("restarted", True)),
+                        "load_confirmed": res.get("load_confirmed"),
+                        "manual_reload_required": False,
+                        "project_path": str(path),
+                        "project_name": pname,
+                        "reopen_result": res,
+                        "sync": sync,
+                        "hint": f"Clean-restarted FL Studio on '{pname}' and synced the live baseline.",
+                    }
             guidance = _build_reload_guidance(path, fl_running=running)
             sync = self.get_sync_status(path, fl_running=running, fl_title=fl_title)
             return {

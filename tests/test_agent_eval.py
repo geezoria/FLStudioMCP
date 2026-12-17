@@ -993,8 +993,6 @@ def test_live_llm_ambiguous_producer_prompt_resolves_within_budget(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Ambiguous producer prompt resolves via fl_search_tools -> compact router actions within turn cap."""
-    from fl_studio_mcp.agent_eval import _runners as eval_runners
-
     home_state = Path.home() / ".flmcp" / "state"
     before_state = _snapshot_dir(home_state)
 
@@ -1003,7 +1001,7 @@ def test_live_llm_ambiguous_producer_prompt_resolves_within_budget(
         ctx.mock_bridge.channels[0]["name"] = "808 Bass"
         ctx.mock_bridge.channels[1]["name"] = "Lead Synth"
         ctx.mock_bridge.plugin_name_by_channel = {0: "Serum", 1: "Serum"}
-        ctx.mock_bridge.plugin_params = [
+        base_params = [
             {"idx": 0, "name": "MasterVol", "value": 0.75, "value_string": "-3.0 dB"},
             {"idx": 1, "name": "Fil Cutoff", "value": 0.72, "value_string": "3.4 kHz"},
             {"idx": 2, "name": "Fil Reso", "value": 0.30, "value_string": "30%"},
@@ -1011,6 +1009,10 @@ def test_live_llm_ambiguous_producer_prompt_resolves_within_budget(
             {"idx": 4, "name": "Dist Drive", "value": 0.25, "value_string": "25%"},
             {"idx": 5, "name": "Rev Mix", "value": 0.25, "value_string": "25%"},
         ]
+        ctx.mock_bridge.plugin_params = {
+            ("channel", 0, -1): [dict(p) for p in base_params],
+            ("channel", 1, -1): [dict(p) for p in base_params],
+        }
 
     async def _noop_offline(_ctx: agent_eval.TrajectoryContext) -> None:
         pass
@@ -1023,12 +1025,18 @@ def test_live_llm_ambiguous_producer_prompt_resolves_within_budget(
         agent_eval._check(len(shapes) >= 2, f"expected >= 2 fl_plugins shape_sound calls: {shapes}")
         macros_used = {(c["arguments"].get("args") or {}).get("macro") for c in shapes}
         agent_eval._check({"punchier", "darker"} <= macros_used, f"expected punchier & darker macros: {macros_used}")
-        # Verify real plugin parameters mutated on the mock bridge (cutoff lowered by darker, drive boosted by punchier).
-        by_name = {p["name"]: p["value"] for p in ctx.mock_bridge.plugin_params}
-        agent_eval._check(by_name["Fil Cutoff"] < 0.72, f"synth cutoff was not darkened: {by_name}")
-        agent_eval._check(by_name["Dist Drive"] > 0.25, f"bass drive did not increase: {by_name}")
+        # Verify per-channel isolation: ch0 (punchier) boosts drive & trims attack without changing cutoff;
+        # ch1 (darker) lowers cutoff & drive without changing attack.
+        ch0 = {p["name"]: p["value"] for p in ctx.mock_bridge.plugin_params[("channel", 0, -1)]}
+        ch1 = {p["name"]: p["value"] for p in ctx.mock_bridge.plugin_params[("channel", 1, -1)]}
+        agent_eval._check(ch0["Dist Drive"] > 0.25, f"bass drive did not increase: {ch0}")
+        agent_eval._check(ch0["Env1 Atk"] < 0.30, f"bass attack did not tighten: {ch0}")
+        agent_eval._check(ch0["Fil Cutoff"] == 0.72, f"bass cutoff aliased from synth: {ch0}")
+        agent_eval._check(ch1["Fil Cutoff"] < 0.72, f"synth cutoff was not darkened: {ch1}")
+        agent_eval._check(ch1["Dist Drive"] < 0.25, f"synth drive was not tamed by darker: {ch1}")
+        agent_eval._check(ch1["Env1 Atk"] == 0.30, f"synth attack aliased from bass: {ch1}")
         agent_eval._check(ctx.turns <= 5, f"exceeded turn budget: {ctx.turns}")
-        return {"cutoff_after": by_name["Fil Cutoff"], "drive_after": by_name["Dist Drive"]}
+        return {"cutoff_after": ch1["Fil Cutoff"], "drive_after": ch0["Dist Drive"]}
 
     ambiguous_scenario = agent_eval.TrajectoryScenario(
         id="ambiguous.make_bass_hit_harder_and_darken_synth",
@@ -1040,11 +1048,11 @@ def test_live_llm_ambiguous_producer_prompt_resolves_within_budget(
         verify=_verify_ambiguous,
         use_mock_bridge=True,
     )
-    monkeypatch.setitem(eval_runners.SCENARIO_BY_ID, ambiguous_scenario.id, ambiguous_scenario)
+    monkeypatch.setitem(agent_eval.SCENARIO_BY_ID, ambiguous_scenario.id, ambiguous_scenario)
     monkeypatch.setattr(
-        eval_runners,
+        agent_eval,
         "TRAJECTORY_SCENARIOS",
-        (*eval_runners.TRAJECTORY_SCENARIOS, ambiguous_scenario),
+        (*agent_eval.TRAJECTORY_SCENARIOS, ambiguous_scenario),
     )
 
     recorded = _install_mock_http(monkeypatch, [
@@ -1090,3 +1098,178 @@ def test_live_llm_ambiguous_producer_prompt_resolves_within_budget(
     turn3_results = _extract_last_turn_tool_results(provider, recorded[2]["body"])
     assert "curated_unverified_vst" in turn3_results[0][1]
     assert _snapshot_dir(home_state) == before_state
+
+
+# ---------------------------------------------------------------------------
+# Wave WF-4 Regression Tests (WR2-M1 façade parity & WR2-L2 loops/mock bridge)
+# ---------------------------------------------------------------------------
+
+
+def test_wr2_l2_anthropic_and_gemini_reject_non_dict_args_and_gemini_base_url_and_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Anthropic non-dict input (list, str) returns tool_result error without calling MCP tool.
+    anth_recorded = _install_mock_http(monkeypatch, [
+        {
+            "id": "msg_1",
+            "stop_reason": "tool_use",
+            "content": [
+                {"type": "tool_use", "id": "tu_bad_list", "name": "fl_compose", "input": ["not", "dict"]},
+                {"type": "tool_use", "id": "tu_bad_str", "name": "fl_compose", "input": "not-a-dict"},
+                {"type": "tool_use", "id": "tu_ok_1", "name": "fl_ping", "input": {}},
+                {"type": "tool_use", "id": "tu_ok_2", "name": "fl_list_toolsets", "input": {}},
+                {"type": "tool_use", "id": "tu_ok_3", "name": "fl_search_tools", "input": {"query": "chord_notes"}},
+            ],
+        },
+        {
+            "id": "msg_2",
+            "stop_reason": "tool_use",
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": "tu_recover",
+                    "name": "fl_compose",
+                    "input": {"action": "chord_notes", "args": {"root": "C4", "quality": "min7"}},
+                }
+            ],
+        },
+        {"id": "msg_3", "stop_reason": "end_turn", "content": [{"type": "text", "text": "Done."}]},
+    ])
+    anth_report = agent_eval.run_live_llm_trajectories(
+        "anthropic",
+        "claude-sonnet-4-20250514",
+        scenario_ids=["discovery.search_and_schema_grounding"],
+        api_key="anth-key",
+        max_turns=5,
+    )
+    assert anth_report["ok"] is True
+    assert anth_report["total_validation_errors"] == 2
+    t2_blocks = {b["tool_use_id"]: b for b in anth_recorded[1]["body"]["messages"][-1]["content"]}
+    assert t2_blocks["tu_bad_list"]["is_error"] is True and "expected JSON object" in t2_blocks["tu_bad_list"]["content"]
+    assert t2_blocks["tu_bad_str"]["is_error"] is True and "expected JSON object" in t2_blocks["tu_bad_str"]["content"]
+
+    # 2. Gemini non-dict args rejection + trailing-slash base_url normalization + fc.id preservation.
+    gem_recorded = _install_mock_http(monkeypatch, [
+        {
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        {"functionCall": {"id": "fc_bad", "name": "fl_compose", "args": [1, 2]}},
+                        {"functionCall": {"id": "fc_1", "name": "fl_ping", "args": {}}},
+                        {"functionCall": {"name": "fl_list_toolsets", "args": {}}},
+                        {"functionCall": {"id": "fc_3", "name": "fl_search_tools", "args": {"query": "chord_notes"}}},
+                    ],
+                }
+            }]
+        },
+        {
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [{
+                        "functionCall": {
+                            "id": "fc_4",
+                            "name": "fl_compose",
+                            "args": {"action": "chord_notes", "args": {"root": "C4", "quality": "min7"}},
+                        }
+                    }],
+                }
+            }]
+        },
+        {"candidates": [{"content": {"role": "model", "parts": [{"text": "Done."}]}}]},
+    ])
+    gem_report = agent_eval.run_live_llm_trajectories(
+        "gemini",
+        "gemini-2.5-pro",
+        scenario_ids=["discovery.search_and_schema_grounding"],
+        api_key="gem-key",
+        base_url="https://proxy.example/v1beta/models/gemini:generateContent///",
+        max_turns=5,
+    )
+    assert gem_report["ok"] is True
+    assert gem_report["total_validation_errors"] == 1
+    assert gem_recorded[0]["url"] == "https://proxy.example/v1beta/models/gemini:generateContent"
+    gem_t2 = [p["functionResponse"] for p in gem_recorded[1]["body"]["contents"][-1]["parts"]]
+    assert gem_t2[0]["id"] == "fc_bad" and gem_t2[0]["response"]["is_error"] is True
+    assert "expected JSON object" in gem_t2[0]["response"]["result"]
+    assert gem_t2[1]["id"] == "fc_1" and gem_t2[1]["response"]["is_error"] is False
+    assert "id" not in gem_t2[2]
+    assert gem_t2[3]["id"] == "fc_3"
+
+
+def test_wr2_l2_mock_bridge_plugin_params_isolated_per_target() -> None:
+    bridge = agent_eval.InMemoryMockBridge()
+    assert isinstance(bridge.plugin_params, dict)
+    assert ("channel", 0, -1) in bridge.plugin_params and ("channel", 1, -1) in bridge.plugin_params
+
+    bridge.call("plugins.setParam", location="channel", index=0, slot=-1, param=2, value=0.91)
+    bridge.call("plugins.setParam", location="mixer", index=1, slot=0, param=2, value=0.12)
+
+    ch0 = bridge.call("plugins.getParam", location="channel", index=0, slot=-1, param=2)
+    ch1 = bridge.call("plugins.getParam", location="channel", index=1, slot=-1, param=2)
+    mx1 = bridge.call("plugins.getParam", location="mixer", index=1, slot=0, param=2)
+    assert ch0["value"] == pytest.approx(0.91)
+    assert ch1["value"] == pytest.approx(0.50)
+    assert mx1["value"] == pytest.approx(0.12)
+
+
+def test_wr2_m1_agent_eval_facade_monkeypatch_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    # 1. Patching agent_eval._run_scenario takes effect in run_offline_trajectories.
+    seen_runs: list[str] = []
+
+    def _fake_run(scenario: agent_eval.TrajectoryScenario, **_kw: Any) -> dict[str, Any]:
+        seen_runs.append(scenario.id)
+        return {
+            "id": scenario.id, "category": scenario.category, "title": scenario.title,
+            "passed": True, "turns": 1, "tool_calls": 1, "non_probe_calls": 1,
+            "validation_errors": 0, "first_try_success_rate": 1.0, "schema_chars": 100,
+            "prompt_chars": 50, "duration_ms": 1.0, "routers_used": [], "discovery_tools_used": [],
+            "details": {}, "error": None,
+        }
+
+    with monkeypatch.context() as mp:
+        mp.setattr(agent_eval, "_run_scenario", _fake_run)
+        rep = agent_eval.run_offline_trajectories(["discovery.search_and_schema_grounding"])
+        assert rep["ok"] is True and seen_runs == ["discovery.search_and_schema_grounding"]
+
+    # 2. Patching agent_eval._http_post_json takes effect in live loops.
+    http_urls: list[str] = []
+
+    def _fake_post(url: str, _payload: dict[str, Any], _headers: dict[str, str], *, timeout_sec: float = 60.0) -> dict[str, Any]:
+        http_urls.append(url)
+        return {"id": "m", "stop_reason": "end_turn", "content": [{"type": "text", "text": "ok"}]}
+
+    with monkeypatch.context() as mp:
+        mp.setattr(agent_eval, "_http_post_json", _fake_post)
+        agent_eval.run_live_llm_trajectories(
+            "anthropic",
+            scenario_ids=["discovery.search_and_schema_grounding"],
+            api_key="k",
+            max_turns=2,
+        )
+        assert http_urls == ["https://api.anthropic.com/v1/messages"]
+
+    # 3. Patching agent_eval._run_anthropic_loop & InMemoryMockBridge takes effect in _run_scenario.
+    called_loop: list[str] = []
+    bridge_instances: list[Any] = []
+
+    class _CustomMockBridge(agent_eval.InMemoryMockBridge):
+        def __init__(self) -> None:
+            super().__init__()
+            bridge_instances.append(self)
+
+    async def _fake_loop(ctx: agent_eval.TrajectoryContext, **_kw: Any) -> None:
+        called_loop.append(ctx.scenario_id)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(agent_eval, "InMemoryMockBridge", _CustomMockBridge)
+        mp.setattr(agent_eval, "_run_anthropic_loop", _fake_loop)
+        agent_eval.run_live_llm_trajectories(
+            "anthropic",
+            scenario_ids=["live_mock.transport_patterns_channels_workflow"],
+            api_key="k",
+            max_turns=1,
+        )
+        assert called_loop == ["live_mock.transport_patterns_channels_workflow"]
+        assert len(bridge_instances) == 1

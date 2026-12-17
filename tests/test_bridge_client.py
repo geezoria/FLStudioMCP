@@ -137,6 +137,7 @@ def test_partial_write_retry_and_legacy_no_newline_compatibility(tmp_path, monke
 def test_last_heartbeat_metadata_returns_sync_telemetry_and_caches_last_valid(tmp_path):
     client = BridgeClient(bridge_dir=tmp_path)
     assert client.last_heartbeat_metadata() == {}
+    assert client.last_heartbeat_metadata(include_stale=True) == {}
 
     hb_payload = {
         "protocol": protocol.PROTOCOL,
@@ -151,6 +152,7 @@ def test_last_heartbeat_metadata_returns_sync_telemetry_and_caches_last_valid(tm
     meta = client.last_heartbeat_metadata()
     assert meta["changed_flag"] == 1
     assert meta["project_title"] == "Midnight Groove"
+    assert meta["stale"] is False
     # Returned dict must be a defensive copy.
     meta["changed_flag"] = 999
     assert client.last_heartbeat_metadata()["changed_flag"] == 1
@@ -163,13 +165,20 @@ def test_last_heartbeat_metadata_returns_sync_telemetry_and_caches_last_valid(tm
     updated = client.last_heartbeat_metadata()
     assert updated["changed_flag"] == 0
     assert updated["project_title"] == "Midnight Groove v2"
+    assert updated["stale"] is False
 
-    # When heartbeat ages out, last_heartbeat_metadata still exposes the latest parsed heartbeat.
+    # WR1-L1: When heartbeat ages out, default call returns {}; include_stale=True returns cached with stale=True.
     client.heartbeat_file.write_text(json.dumps({"protocol": protocol.PROTOCOL, "ts": 1}) + "\n", encoding="utf-8")
     assert not client.is_connected()
-    cached = client.last_heartbeat_metadata()
+    assert client.last_heartbeat_metadata() == {}
+
+    cached = client.last_heartbeat_metadata(include_stale=True)
     assert cached["changed_flag"] == 0
     assert cached["project_title"] == "Midnight Groove v2"
+    assert cached["stale"] is True
+    # Returned stale copy must also be defensive.
+    cached["project_title"] = "mutated"
+    assert client.last_heartbeat_metadata(include_stale=True)["project_title"] == "Midnight Groove v2"
 
 
 def test_bridge_writes_newline_delimiters_and_heartbeat_sync_telemetry(tmp_path, monkeypatch):

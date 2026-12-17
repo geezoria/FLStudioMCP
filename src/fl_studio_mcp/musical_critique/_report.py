@@ -8,13 +8,9 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from ._harmony_arrangement import _parse_key
 from ._phase_groove import (
-    MIN_CRITIQUE_SECONDS,
     _clamp,
-    _prepare_audio_with_dc,
     _rf,
-    _validate_bpm,
 )
 
 
@@ -169,17 +165,18 @@ def critique_samples(
 ) -> dict[str, Any]:
     """Run all 4 musical/rhythmic analyzers on in-memory samples and synthesize a scored critique."""
     pkg = _pkg()
-    bpm_val = _validate_bpm(bpm)
+    bpm_val = pkg._validate_bpm(bpm)
     if expected_key is not None:
-        _parse_key(expected_key)
+        pkg._parse_key(expected_key)
     if reference_path is not None:
         ref_p = Path(reference_path).expanduser()
         if not ref_p.is_file():
             raise FileNotFoundError(f"Reference audio file not found: {ref_p}")
 
-    arr, _mono, rate, is_stereo, duration_sec, is_silent, dc_offset = _prepare_audio_with_dc(audio, sr)
+    arr, _mono, rate, is_stereo, duration_sec, is_silent, dc_offset = pkg._prepare_audio_with_dc(audio, sr)
+    min_sec = pkg.MIN_CRITIQUE_SECONDS
 
-    if is_silent or duration_sec < MIN_CRITIQUE_SECONDS:
+    if is_silent or duration_sec < min_sec:
         low_end = pkg.analyze_sub_phase_and_low_end(arr, rate)
         groove = pkg.analyze_groove_and_pocket(arr, rate, bpm=bpm_val)
         tonal = pkg.analyze_tonal_and_harmonic_clash(arr, rate, expected_key=expected_key, bpm=bpm_val)
@@ -188,7 +185,7 @@ def critique_samples(
         edge_msg = (
             "Audio is silent; no musical or rhythmic content could be critiqued."
             if is_silent
-            else f"Audio clip is very short ({duration_sec:.2f} s < {MIN_CRITIQUE_SECONDS:g} s); need a longer phrase for reliable musical critique."
+            else f"Audio clip is very short ({duration_sec:.2f} s < {min_sec:g} s); need a longer phrase for reliable musical critique."
         )
         issues = [{
             "severity": "low", "category": edge_cat, "message": edge_msg,
@@ -201,8 +198,8 @@ def critique_samples(
             "tonal_clarity": _rf(tonal["score"], 1),
             "arrangement_dynamics": _rf(arrangement["score"], 1),
         }
-        return _sanitize_json({
-            "ok": True, "silent": is_silent, "too_short": duration_sec < MIN_CRITIQUE_SECONDS,
+        return pkg._sanitize_json({
+            "ok": True, "silent": is_silent, "too_short": duration_sec < min_sec,
             "duration_sec": _rf(duration_sec, 3), "sample_rate": rate,
             "channels": int(arr.shape[1]), "dc_offset": _rf(dc_offset, 5),
             "genre": genre, "overall_score": 0.0 if is_silent else 50.0,
@@ -300,7 +297,7 @@ def critique_samples(
     recs = pkg._build_recommendations(
         all_issues, genre=genre_key, bpm_used=effective_bpm, key_used=tonal.get("key_used"), audio_path=audio_path,
     )
-    return _sanitize_json({
+    return pkg._sanitize_json({
         "ok": True, "silent": False, "too_short": False,
         "duration_sec": _rf(duration_sec, 3), "sample_rate": rate,
         "channels": int(arr.shape[1]), "dc_offset": _rf(dc_offset, 5),
@@ -320,9 +317,9 @@ def critique_audio(
 ) -> dict[str, Any]:
     """Load an audio file and run full musical & rhythmic critique."""
     pkg = _pkg()
-    _validate_bpm(bpm)
+    pkg._validate_bpm(bpm)
     if expected_key is not None:
-        _parse_key(expected_key)
+        pkg._parse_key(expected_key)
     if reference_path is not None:
         ref_p = Path(reference_path).expanduser()
         if not ref_p.is_file():

@@ -1594,3 +1594,67 @@ def test_playlist_add_marker_falls_back_to_rec_ppb_and_4_4_on_fl2024(monkeypatch
         bridge._execute("playlist.addMarker", {"position_bars": -1, "name": "Bad"})
     with pytest.raises(ValueError, match="position_bars"):
         bridge._execute("playlist.addMarker", {"position_bars": float("nan"), "name": "Bad"})
+
+
+def test_mixer_all_tracks_layout_emits_send_levels_and_degrades_without_get_route_to_level(monkeypatch):
+    """WR2-C1: Emit send_levels for active sends (0.0 sidechain vs >0 audio) and degrade cleanly on older FL."""
+    from fl_studio_mcp import mix_balance
+
+    names = ["Master", "Kick", "Bass", "Drum Bus"]
+    active_routes = {
+        (1, 0): 1,
+        (1, 2): 1,  # 0% sidechain from Kick -> Bass
+        (2, 0): 1,
+        (2, 3): 1,  # audio send from Bass -> Bus
+        (3, 0): 1,
+    }
+    route_levels = {
+        (1, 0): 0.8,
+        (1, 2): 0.0,
+        (2, 0): 0.8,
+        (2, 3): 0.55,
+        (3, 0): 0.8,
+    }
+
+    monkeypatch.setattr(bridge.mixer, "trackCount", lambda: 5)  # Master + 3 inserts + Current
+    monkeypatch.setattr(bridge.mixer, "getTrackName", lambda i: names[i])
+    monkeypatch.setattr(bridge.mixer, "getTrackColor", lambda _i: 0x636C71)
+    monkeypatch.setattr(bridge.mixer, "getTrackVolume", lambda _i, *a: 0.8 if not a else 0.0)
+    monkeypatch.setattr(bridge.mixer, "getTrackPan", lambda _i: 0.0)
+    monkeypatch.setattr(bridge.mixer, "getTrackStereoSep", lambda _i: 0.0)
+    monkeypatch.setattr(bridge.mixer, "isTrackMuted", lambda _i: False)
+    monkeypatch.setattr(bridge.mixer, "isTrackSolo", lambda _i: False)
+    monkeypatch.setattr(bridge.mixer, "isTrackArmed", lambda _i: False)
+    monkeypatch.setattr(bridge.mixer, "isTrackSlotsEnabled", lambda _i: True)
+    monkeypatch.setattr(bridge.mixer, "getRouteSendActive", lambda src, dst: active_routes.get((src, dst), 0))
+    monkeypatch.setattr(bridge.mixer, "getRouteToLevel", lambda src, dst: route_levels[(src, dst)], raising=False)
+    monkeypatch.setattr(bridge.plugins, "isValid", lambda *_a: False)
+    monkeypatch.setattr(bridge.mixer, "getEqBandCount", lambda: 3)
+    monkeypatch.setattr(bridge.mixer, "getEqGain", lambda _tr, _b, mode=0: 0.0 if mode else 0.5)
+    monkeypatch.setattr(bridge.mixer, "getEqBandwidth", lambda _tr, _b: 0.267)
+    monkeypatch.setattr(bridge.mixer, "getEqFrequency", lambda _tr, b, mode=0: (90, 1500, 8000)[b] if mode else 0.5)
+
+    layout = bridge._execute("mixer.allTracks", {"include_empty": True, "layout": True})
+    by_idx = {t["index"]: t for t in layout["tracks"]}
+
+    assert by_idx[0]["sends"] is None
+    assert "send_levels" not in by_idx[0]
+    assert by_idx[1]["sends"] == [0, 2]
+    assert by_idx[1]["send_levels"] == {"0": 0.8, "2": 0.0}
+    assert by_idx[1]["master_send_level"] == 0.8
+    assert by_idx[2]["sends"] == [0, 3]
+    assert by_idx[2]["send_levels"] == {"0": 0.8, "3": 0.55}
+
+    # mix_balance distinguishes 0% sidechain sends from audio sends directly from bridge payload.
+    audio_sends, sidechain_sends, has_routing = mix_balance._extract_track_routes(by_idx[1])
+    assert has_routing is True
+    assert audio_sends == [0]
+    assert sidechain_sends == [2]
+
+    # Degrade cleanly when getRouteToLevel is absent on older FL.
+    monkeypatch.delattr(bridge.mixer, "getRouteToLevel", raising=False)
+    layout_old = bridge._execute("mixer.allTracks", {"include_empty": True, "layout": True})
+    old_by_idx = {t["index"]: t for t in layout_old["tracks"]}
+    assert old_by_idx[1]["sends"] == [0, 2]
+    assert "send_levels" not in old_by_idx[1]
+    assert old_by_idx[1]["master_send_level"] is None

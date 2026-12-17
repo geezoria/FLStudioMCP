@@ -594,24 +594,32 @@ def measure_vocal_sibilance(audio_path: str | Path) -> dict[str, Any]:
 
     sibilance_peak_hz = _clamp(sibilance_peak_hz, sib_lo, sib_hi)
 
-    # Sibilance severity & calibrated de-esser recommendation
+    # Sibilance severity & calibrated de-esser recommendation.
+    # Require measurable absolute energy in the 4–10 kHz sibilance band (> -65 dBFS)
+    # so out-of-band signals (e.g. a pure 15 kHz sine with only window-leakage energy
+    # in 4–10 kHz) are never misclassified as severe vocal sibilance.
     effective_sib_db = max(sibilance_to_body_db, peak_sibilance_to_body_db - 4.0)
-    if effective_sib_db > -4.0:
-        severity = "severe"
-    elif effective_sib_db > -10.0:
-        severity = "high"
-    elif effective_sib_db > -17.0:
-        severity = "moderate"
-    else:
+    if sibilance_band_db <= -65.0:
         severity = "low"
-
-    deess_needed = severity in ("moderate", "high", "severe")
-    if deess_needed:
-        cut_db = -round(_clamp(1.5 + (effective_sib_db + 17.0) * 0.28, 1.5, 6.5), 2)
-    elif effective_sib_db > -24.0:
-        cut_db = -1.0
-    else:
+        deess_needed = False
         cut_db = 0.0
+    else:
+        if effective_sib_db > -4.0:
+            severity = "severe"
+        elif effective_sib_db > -10.0:
+            severity = "high"
+        elif effective_sib_db > -17.0:
+            severity = "moderate"
+        else:
+            severity = "low"
+
+        deess_needed = severity in ("moderate", "high", "severe")
+        if deess_needed:
+            cut_db = -round(_clamp(1.5 + (effective_sib_db + 17.0) * 0.28, 1.5, 6.5), 2)
+        elif effective_sib_db > -24.0:
+            cut_db = -1.0
+        else:
+            cut_db = 0.0
 
     # Narrow resonant whistle gets higher Q; wide hiss gets wider Q
     deess_q = round(_clamp(1.8 + 0.35 * math.log10(max(1.0, peak_sharpness)), 1.8, 3.6), 2)

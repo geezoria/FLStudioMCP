@@ -57,6 +57,11 @@ def test_build_app_does_not_import_audio_deps():
         import fl_studio_mcp.fsc_scores
         import fl_studio_mcp.flp_automation
         import fl_studio_mcp.session_console
+        import fl_studio_mcp.musical_critique
+        import fl_studio_mcp.plugin_semantics
+        import fl_studio_mcp.agent_eval
+        import fl_studio_mcp.mix_balance
+        import fl_studio_mcp.console_server
         app_all = build_app()
         os.environ['FLMCP_TOOLSETS'] = 'compact'
         app_compact = build_app()

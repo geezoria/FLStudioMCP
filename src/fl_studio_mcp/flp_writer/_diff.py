@@ -6,18 +6,23 @@ from collections import Counter
 import hashlib
 import re
 import struct
+import sys
 from pathlib import Path
 from typing import Any
 
-from .. import flp_parser
 from ._events import _PATTERN_CONTEXT_END
-from ._notes import decode_full_notes
 
 _DIFF_LIST_CAP = 100
 
 
+def _pkg() -> Any:
+    """Resolve the package façade dynamically so monkeypatching `flp_writer.*` works."""
+    return sys.modules[__package__]
+
+
 def _scan_project(data: bytes) -> dict[str, Any]:
     """One pass over the raw events for what `flp_parser._inspect` doesn't decode."""
+    parser = _pkg().flp_parser
     version: tuple[int, ...] = ()
     time_sig: dict[str, int | None] = {"numerator": None, "denominator": None}
     patterns: dict[int, bytearray] = {}
@@ -37,7 +42,7 @@ def _scan_project(data: bytes) -> dict[str, Any]:
         if slot["plugin"] or slot["state"]:
             track = len(mixer) - 1
             if explicit_index is not None:
-                slot_idx = flp_parser._mixer_slot_index(explicit_index, track, slot["header"])
+                slot_idx = parser._mixer_slot_index(explicit_index, track, slot["header"])
             elif len(slot["header"]) >= 8:
                 hdr_track, hdr_slot = struct.unpack_from("<II", slot["header"])
                 slot_idx = hdr_slot if hdr_track == track and hdr_slot < 64 else len(mixer[-1])
@@ -51,10 +56,10 @@ def _scan_project(data: bytes) -> dict[str, Any]:
             })
         slot = None
 
-    for key, payload, raw in flp_parser._iter_raw_events(memoryview(data)[22:]):
+    for key, payload, raw in parser._iter_raw_events(memoryview(data)[22:]):
         events[(key, hashlib.blake2b(raw, digest_size=12).digest())] += 1
         if key == 199 and not version:
-            version = tuple(int(v) for v in re.findall(r"\d+", flp_parser._string(payload, False))[:3])
+            version = tuple(int(v) for v in re.findall(r"\d+", parser._string(payload, False))[:3])
         elif key in (17, 18) and time_sig["numerator" if key == 17 else "denominator"] is None:
             time_sig["numerator" if key == 17 else "denominator"] = int.from_bytes(payload, "little")
         if key == 65:
@@ -76,7 +81,7 @@ def _scan_project(data: bytes) -> dict[str, Any]:
         elif in_mixer:
             if key == 201:
                 _flush_slot()
-                slot = {"plugin": flp_parser._string(payload, version >= (11, 5)), "header": b"", "state": b""}
+                slot = {"plugin": parser._string(payload, version >= (11, 5)), "header": b"", "state": b""}
             elif key == 212:
                 slot = slot or {"plugin": None, "header": b"", "state": b""}
                 slot["header"] = bytes(payload)
@@ -100,12 +105,13 @@ def _note_key(note: dict[str, Any]) -> tuple:
 
 
 def _diff_pattern_notes(left: dict[int, bytes], right: dict[int, bytes]) -> list[dict[str, Any]]:
+    pkg = _pkg()
     out = []
     for index in sorted(left.keys() | right.keys()):
         raw_l, raw_r = left.get(index, b""), right.get(index, b"")
         if raw_l == raw_r:
             continue
-        notes_l, notes_r = decode_full_notes(raw_l), decode_full_notes(raw_r)
+        notes_l, notes_r = pkg.decode_full_notes(raw_l), pkg.decode_full_notes(raw_r)
         count_l = Counter(_note_key(n) for n in notes_l)
         count_r = Counter(_note_key(n) for n in notes_r)
         removed = [dict(k) for k in (count_l - count_r).elements()]
@@ -354,10 +360,12 @@ def diff_flp(path_a: str | Path, path_b: str | Path) -> dict[str, Any]:
     channel state or an unknown event): `changed_event_ids` then lists the event ids that
     differ, so such a change is never reported as identical.
     """
-    a = flp_parser.inspect_flp(path_a)
+    pkg = _pkg()
+    parser = pkg.flp_parser
+    a = parser.inspect_flp(path_a)
     if not a.get("ok"):
         return {"ok": False, "side": "path_a", "error": a.get("error"), "path": str(path_a)}
-    b = flp_parser.inspect_flp(path_b)
+    b = parser.inspect_flp(path_b)
     if not b.get("ok"):
         return {"ok": False, "side": "path_b", "error": b.get("error"), "path": str(path_b)}
     try:
@@ -440,19 +448,19 @@ def diff_flp(path_a: str | Path, path_b: str | Path) -> dict[str, Any]:
                 "tracks_changed": tracks_l != tracks_r,
             })
 
-    scan_a = _scan_project(data_a)
-    scan_b = _scan_project(data_b)
-    note_diffs = _diff_pattern_notes(scan_a["patterns"], scan_b["patterns"])
+    scan_a = pkg._scan_project(data_a)
+    scan_b = pkg._scan_project(data_b)
+    note_diffs = pkg._diff_pattern_notes(scan_a["patterns"], scan_b["patterns"])
     mixer_names = {t["index"]: t.get("name") for t in b.get("mixer_tracks", [])}
-    fx_diffs = _diff_mixer_slots(scan_a["mixer"], scan_b["mixer"], mixer_names)
+    fx_diffs = pkg._diff_mixer_slots(scan_a["mixer"], scan_b["mixer"], mixer_names)
     mixer_params_changed = scan_a["mixer_params_sha256"] != scan_b["mixer_params_sha256"]
     try:
-        auto_diff: dict[str, Any] = _diff_automation(_automation_summary(data_a), _automation_summary(data_b))
+        auto_diff: dict[str, Any] = pkg._diff_automation(pkg._automation_summary(data_a), pkg._automation_summary(data_b))
     except ValueError as exc:
         auto_diff = {"added": [], "removed": [], "changed": [], "error": str(exc)}
-    auto_links_diff = _diff_automation_links(data_a, data_b)
-    routing_diff = _diff_mixer_routing(data_a, data_b)
-    sig_markers_a, sig_markers_b = _marker_signatures(a), _marker_signatures(b)
+    auto_links_diff = pkg._diff_automation_links(data_a, data_b)
+    routing_diff = pkg._diff_mixer_routing(data_a, data_b)
+    sig_markers_a, sig_markers_b = pkg._marker_signatures(a), pkg._marker_signatures(b)
     project_sig_changed = scan_a["time_signature"] != scan_b["time_signature"]
     time_sig = {
         "changed": project_sig_changed or sig_markers_a != sig_markers_b,

@@ -716,7 +716,7 @@ def test_clean_genre_mixes_score_high_with_zero_critical_or_high_false_positives
         genre=meta["genre"],
     )
     assert res["ok"] is True and res["silent"] is False
-    assert res["overall_score"] >= 65.0, (name, res["overall_score"], res["sub_scores"], res["issues"])
+    assert res["overall_score"] >= 80.0, (name, res["overall_score"], res["sub_scores"], res["issues"])
 
     high_or_crit = [i for i in res["issues"] if i.get("severity") in ("critical", "high")]
     assert not high_or_crit, f"{name} triggered false high/critical issues: {high_or_crit}"
@@ -845,4 +845,41 @@ def test_musical_critique_package_aliases_and_monkeypatch_compat(tmp_path, monke
     monkeypatch.setattr(mc, "load_audio_samples", tracked_loader)
     res = mc.critique_mix(wav, bpm=meta["bpm"], expected_key=meta["expected_key"])
     assert res["ok"] is True and called["load"] == 1
+
+
+def test_out_of_key_sustained_808_with_quiet_diatonic_pad_flagged_wr2_c3():
+    """[WR2-C3] Sustained out-of-key C#2/C#3 808 over quiet A minor pad must be caught with high recall."""
+    t = np.arange(int(8.0 * SR), dtype=np.float64) / SR
+    pad = 0.09 * (
+        np.sin(2.0 * math.pi * 220.0 * t)
+        + np.sin(2.0 * math.pi * 261.6256 * t)
+        + np.sin(2.0 * math.pi * 329.6276 * t)
+    )
+    bad_808 = (
+        0.65 * np.sin(2.0 * math.pi * 69.2957 * t)   # C#2
+        + 0.30 * np.sin(2.0 * math.pi * 138.5913 * t)  # C#3
+    )
+    mix = np.column_stack([pad + bad_808, pad + bad_808])
+
+    res = mc.analyze_tonal_and_harmonic_clash(mix, SR, expected_key="A minor", bpm=120.0)
+    assert len(res["clash_windows"]) > 0, res
+    assert res["issues"], res
+    assert res["score"] < 100.0, res
+    assert any("C#" in w["clashing_notes"] for w in res["clash_windows"])
+    assert any(i["category"] == "tonal_clash" for i in res["issues"])
+
+
+@pytest.mark.parametrize("subtype", ["FLOAT", "PCM_16"])
+def test_pure_15khz_tone_does_not_trigger_severe_vocal_sibilance_wr2_l1(subtype, tmp_path):
+    """[WR2-L1] Out-of-band 15 kHz sine with negligible 4-10 kHz energy must not flag severe sibilance."""
+    t = np.arange(int(2.0 * SR), dtype=np.float64) / SR
+    sig = (0.5 * np.sin(2.0 * math.pi * 15000.0 * t)).astype(np.float32)
+    wav = tmp_path / f"tone_15khz_{subtype}.wav"
+    sf.write(str(wav), sig, SR, subtype=subtype)
+
+    res = ve.measure_vocal_sibilance(wav)
+    assert res["sibilance_band_db"] <= -65.0, res
+    assert res["sibilance_severity"] == "low", res
+    assert res["de_esser"]["needed"] is False, res
+    assert res["de_esser"]["cut_db"] == 0.0, res
 

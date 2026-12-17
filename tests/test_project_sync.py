@@ -3,6 +3,7 @@ and Session Console sync state helpers (`session_console.record_sync_state`)."""
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import math
@@ -1749,16 +1750,119 @@ def test_execute_reload_handoff_windows_opt_in_clean_restart(
     assert refused["manual_reload_required"] is True
 
     # 2) Clean restart succeeds -> marks reloaded and returns in_sync!
-    monkeypatch.setattr(
-        fl_windows,
-        "relaunch_fl_project_safely",
-        lambda p, **kw: {"ok": True, "reloaded": True, "restarted": True, "project_path": str(p), "pid": 4242},
-    )
+    seen_kwargs: list[dict[str, Any]] = []
+
+    def fake_relaunch_ok(p: Path, **kw: Any) -> dict[str, Any]:
+        seen_kwargs.append(dict(kw))
+        return {
+            "ok": True,
+            "reloaded": True,
+            "restarted": True,
+            "load_confirmed": True,
+            "project_path": str(p),
+            "pid": 4242,
+        }
+
+    monkeypatch.setattr(fl_windows, "relaunch_fl_project_safely", fake_relaunch_ok)
     ok_res = tracker.execute_reload_handoff(
         flp, fl_running=True, fl_title="RestartMe.flp - FL Studio 2026", allow_restart=True,
     )
+    assert seen_kwargs[-1]["confirm_relaunch_sec"] == pytest.approx(project_sync.DEFAULT_MACOS_REOPEN_CONFIRM_SEC)
     assert ok_res["ok"] is True
     assert ok_res["reloaded"] is True
     assert ok_res["restarted"] is True
     assert ok_res["manual_reload_required"] is False
     assert ok_res["sync"]["state"] == "in_sync"
+
+    # 3) WR1-H3: Unconfirmed restart (load_confirmed=False) leaves disk_ahead intact!
+    _write_flp(flp, b"flp-v3-unconfirmed")
+    tracker.record_disk_commit(flp, version_id="v0003", summary="new synth")
+    monkeypatch.setattr(
+        fl_windows,
+        "relaunch_fl_project_safely",
+        lambda p, **kw: {
+            "ok": True,
+            "reloaded": False,
+            "restarted": True,
+            "restart_launched": True,
+            "load_confirmed": False,
+            "project_path": str(p),
+            "pid": 4243,
+        },
+    )
+    unconf = tracker.execute_reload_handoff(
+        flp, fl_running=True, fl_title="RestartMe.flp - FL Studio 2026", allow_restart=True,
+    )
+    assert unconf["ok"] is True
+    assert unconf["reloaded"] is False
+    assert unconf["restart_launched"] is True
+    assert unconf["load_confirmed"] is False
+    assert unconf["manual_reload_required"] is True
+    assert unconf["sync"]["state"] == "disk_ahead"
+    rec = tracker.get_record(flp)
+    assert rec is not None and rec["disk_ahead"] is True
+
+
+def test_project_sync_clear_disk_only_and_equal_timestamp_touched_key_merge(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """WR1-M3: clear(flp_path) persists disk-only deletions without latent tombstones,
+    touched_key prevents equal-timestamp stale overwrites, and OSError is handled."""
+    state_root = tmp_path / "sync_state"
+    flp_a = _write_flp(tmp_path / "TrackA.flp", b"a-v1")
+    flp_b = _write_flp(tmp_path / "TrackB.flp", b"b-v1")
+
+    # 1. Peer A persists TrackA; Peer B (started earlier, without TrackA in memory) clears TrackA.
+    peer_b = project_sync.ProjectSyncTracker(persist=True, state_dir=state_root)
+    peer_a = project_sync.ProjectSyncTracker(persist=True, state_dir=state_root)
+    peer_a.record_live_baseline(flp_a, version_id="v0001")
+    assert peer_b.get_record(flp_a) is None
+
+    removed = peer_b.clear(flp_a)
+    assert removed == 1
+    assert project_sync.ProjectSyncTracker(persist=True, state_dir=state_root).get_record(flp_a) is None
+
+    # No latent _deleted_keys left in peer_b: if peer_a recreates TrackA and peer_b writes TrackB,
+    # TrackA MUST remain persisted on disk!
+    peer_a.record_live_baseline(flp_a, version_id="v0002")
+    peer_b.record_live_baseline(flp_b, version_id="v0001")
+    reloaded = project_sync.ProjectSyncTracker(persist=True, state_dir=state_root)
+    assert reloaded.get_record(flp_a) is not None
+    assert reloaded.get_record(flp_a)["live_version_id"] == "v0002"
+    assert reloaded.get_record(flp_b) is not None
+
+    # Clearing a nonexistent key does not fail and returns 0.
+    missing_flp = tmp_path / "NeverTracked.flp"
+    assert peer_b.clear(missing_flp) == 0
+
+    # 2. Equal-timestamp tie breaking: untouched stale local record must NOT overwrite peer update!
+    tie_root = tmp_path / "sync_state_tie"
+    frozen_ts = time.time() + 100.0
+    monkeypatch.setattr(project_sync.time, "time", lambda: frozen_ts)
+
+    t1 = project_sync.ProjectSyncTracker(persist=True, state_dir=tie_root)
+    t2 = project_sync.ProjectSyncTracker(persist=True, state_dir=tie_root)
+    t1.record_live_baseline(flp_a, version_id="v0001")
+    # Both t1 and t2 hold TrackA at frozen_ts (disk_ahead=False).
+    t2._projects = copy.deepcopy(t1._projects)
+
+    # t1 commits TrackA at the EXACT same frozen_ts (disk_ahead=True, v0002).
+    _write_flp(flp_a, b"a-v2-peer")
+    t1.record_disk_commit(flp_a, version_id="v0002", summary="Peer bass edit")
+
+    # t2 writes TrackB (touched_key=TrackB) while holding stale TrackA at the same frozen_ts.
+    t2.record_live_baseline(flp_b, version_id="v0003")
+
+    final_reader = project_sync.ProjectSyncTracker(persist=True, state_dir=tie_root)
+    rec_a = final_reader.get_record(flp_a)
+    rec_b = final_reader.get_record(flp_b)
+    assert rec_a is not None and rec_a["disk_ahead"] is True and rec_a["disk_version_id"] == "v0002"
+    assert rec_b is not None and rec_b["live_version_id"] == "v0003"
+
+    # 3. OSError during persist is caught cleanly without raising.
+    def _io_boom(*_a: Any, **_kw: Any) -> Any:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(state_store, "update_state", _io_boom)
+    res_io = t1.record_live_baseline(flp_b, version_id="v0004")
+    assert res_io["ok"] is True

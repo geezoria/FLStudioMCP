@@ -7,20 +7,28 @@ from __future__ import annotations
 
 import math
 import re
+import sys
 from typing import Any, Mapping
 
 from ._live_cache import _normalize_param_label
-from ._profiles import MACRO_ALIASES, PLUGIN_PROFILES, SEMANTIC_CONTROLS, SOUND_MACROS
+
+
+def _pkg() -> Any:
+    """Resolve the package façade dynamically so monkeypatching `plugin_semantics.*` works."""
+    return sys.modules[__package__]
 
 
 def resolve_macro_name(macro: str) -> str:
     """Resolve a macro name or alias into its canonical key in `SOUND_MACROS`."""
+    pkg = _pkg()
+    macros = pkg.SOUND_MACROS
+    aliases = pkg.MACRO_ALIASES
     norm = re.sub(r"[\s\-]+", "_", (macro or "").strip().casefold()).strip("_")
-    if norm in SOUND_MACROS:
+    if norm in macros:
         return norm
-    if norm in MACRO_ALIASES:
-        return MACRO_ALIASES[norm]
-    valid = ", ".join(sorted(SOUND_MACROS))
+    if norm in aliases:
+        return aliases[norm]
+    valid = ", ".join(sorted(macros))
     raise ValueError(f"Unknown sound macro {macro!r}. Choose from: {valid}")
 
 
@@ -76,22 +84,32 @@ def _control_bounds(
     control_info: Mapping[str, Any] | None = None,
 ) -> tuple[int, float, float]:
     """Return `(polarity, safe_lo, safe_hi)` for a semantic control."""
-    base = SEMANTIC_CONTROLS.get(ctrl_key, {})
+    base = _pkg().SEMANTIC_CONTROLS.get(ctrl_key, {})
     polarity = int(base.get("polarity", 1))
     lo, hi = base.get("safe_range", (0.0, 1.0))
     if profile is not None:
         prof_ctrl = (profile.get("controls") or {}).get(ctrl_key)
-        if prof_ctrl:
-            polarity = int(prof_ctrl.get("polarity", polarity))
-            if "safe_range" in prof_ctrl:
-                lo, hi = prof_ctrl["safe_range"]
+        if isinstance(prof_ctrl, Mapping):
+            raw_prof_pol = prof_ctrl.get("polarity")
+            if isinstance(raw_prof_pol, int) and not isinstance(raw_prof_pol, bool) and raw_prof_pol in (-1, 1):
+                polarity = raw_prof_pol
+            raw_sr = prof_ctrl.get("safe_range")
+            if isinstance(raw_sr, (list, tuple)) and len(raw_sr) == 2:
+                try:
+                    s_lo, s_hi = float(raw_sr[0]), float(raw_sr[1])
+                    if math.isfinite(s_lo) and math.isfinite(s_hi):
+                        lo, hi = (s_lo, s_hi) if s_lo <= s_hi else (s_hi, s_lo)
+                except (TypeError, ValueError):
+                    pass
     if control_info is not None:
         raw_pol = control_info.get("polarity")
         if isinstance(raw_pol, int) and not isinstance(raw_pol, bool) and raw_pol in (-1, 1):
             polarity = raw_pol
         elif ctrl_key == "stereo_width" and "stereo separation" in _normalize_param_label(str(control_info.get("name") or "")):
             polarity = -1
-    return polarity, max(0.0, float(lo)), min(1.0, float(hi))
+    eff_lo = max(0.0, min(1.0, float(lo)))
+    eff_hi = max(eff_lo, min(1.0, float(hi)))
+    return polarity, eff_lo, eff_hi
 
 
 def plan_sound_shape(
@@ -118,9 +136,24 @@ def plan_sound_shape(
     if not macro and not controls:
         raise ValueError("Provide `macro` and/or `controls` to shape sound")
 
+    pkg = _pkg()
     mapped_controls: Mapping[str, Mapping[str, Any]] = semantic_map.get("controls") or {}
     profile_name = semantic_map.get("profile")
-    profile = PLUGIN_PROFILES.get(str(profile_name)) if profile_name else None
+    plugin_label = str(semantic_map.get("plugin") or "").strip()
+    curated_profile = pkg.PLUGIN_PROFILES.get(str(profile_name)) if profile_name else None
+    learned_lookup = str(profile_name or plugin_label).strip()
+    learned_profile = pkg.get_learned_profile(learned_lookup) if learned_lookup else None
+    if learned_profile is None and plugin_label and plugin_label != learned_lookup:
+        learned_profile = pkg.get_learned_profile(plugin_label)
+
+    if learned_profile is not None and curated_profile is not None:
+        merged_controls = dict(curated_profile.get("controls") or {})
+        merged_controls.update(learned_profile.get("controls") or {})
+        profile: dict[str, Any] | None = {**curated_profile, **learned_profile, "controls": merged_controls}
+    elif learned_profile is not None:
+        profile = learned_profile
+    else:
+        profile = curated_profile
 
     planned_by_control: dict[str, dict[str, Any]] = {}
     skipped: set[str] = set()
@@ -128,8 +161,8 @@ def plan_sound_shape(
 
     canonical_macro: str | None = None
     if macro is not None and str(macro).strip():
-        canonical_macro = resolve_macro_name(str(macro))
-        recipe = SOUND_MACROS[canonical_macro]
+        canonical_macro = pkg.resolve_macro_name(str(macro))
+        recipe = pkg.SOUND_MACROS[canonical_macro]
         mode = recipe["mode"]
         entries: dict[str, float] = recipe["deltas"] if mode == "relative" else recipe["targets"]
 
@@ -139,7 +172,7 @@ def plan_sound_shape(
                 continue
             info = mapped_controls[ctrl_key]
             cur = max(0.0, min(1.0, float(info.get("value", 0.0))))
-            polarity, lo, hi = _control_bounds(profile, ctrl_key, info)
+            polarity, lo, hi = pkg._control_bounds(profile, ctrl_key, info)
             if mode == "relative":
                 raw_target = cur + float(raw_spec) * polarity * eff_intensity
             else:
@@ -169,11 +202,11 @@ def plan_sound_shape(
             raise ValueError("`controls` must be a mapping of semantic control names to target values")
         for raw_key, raw_val in controls.items():
             ctrl_key = re.sub(r"[\s\-]+", "_", str(raw_key).strip().casefold()).strip("_")
-            if ctrl_key not in SEMANTIC_CONTROLS:
+            if ctrl_key not in pkg.SEMANTIC_CONTROLS:
                 unknown.add(str(raw_key).strip() or ctrl_key)
                 continue
             if isinstance(raw_val, str):
-                validated_text = _validate_display_target(ctrl_key, raw_val)
+                validated_text = pkg._validate_display_target(ctrl_key, raw_val)
             elif isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):
                 fval = float(raw_val)
                 if not math.isfinite(fval):

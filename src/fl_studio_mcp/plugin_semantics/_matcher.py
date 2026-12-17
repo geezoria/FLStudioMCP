@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import math
 import re
+import sys
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -19,9 +20,20 @@ from ._live_cache import (
     _compact_plugin_key,
     _normalize_param_label,
     _strip_plugin_suffixes,
-    get_learned_profile,
 )
-from ._profiles import PLUGIN_PROFILES, SEMANTIC_CONTROLS, VERIFIED_LIVE_PLUGINS
+from ._profiles import PLUGIN_PROFILES
+
+
+def _pkg() -> Any:
+    """Resolve the package façade dynamically so monkeypatching `plugin_semantics.*` works."""
+    return sys.modules[__package__]
+
+
+def _safe_regex_search(pattern: str, text: str) -> bool:
+    try:
+        return re.search(pattern, text, re.IGNORECASE) is not None
+    except re.error:
+        return False
 
 # ---------------------------------------------------------------------------
 # Plugin Name Normalization & Profile Lookup
@@ -89,22 +101,23 @@ def _get_curated_profile(plugin_name: str) -> dict[str, Any] | None:
     key = _compact_plugin_key(plugin_name)
     if not key:
         return None
+    profiles = _pkg().PLUGIN_PROFILES
     canonical = _PROFILE_LOOKUP.get(key)
     if canonical is not None:
-        return PLUGIN_PROFILES[canonical]
+        return profiles.get(canonical)
     # Word/token-boundary fallback for versioned vendor wrappers (e.g. "Xfer Records - Serum v1.36"),
     # avoiding unanchored substring collisions like "Reflex"/"FlexVerb"/"TapeFlex" -> FLEX,
     # "Revitalizer" -> Vital, or "SubMassive" -> Massive X.
     raw_toks = _plugin_tokens(plugin_name, split_camel=False)
     for alias_toks, canon in _PROFILE_TOKEN_PATTERNS:
         if _contains_token_seq(raw_toks, alias_toks):
-            return PLUGIN_PROFILES[canon]
+            return profiles.get(canon)
     # CamelCase-split fallback strictly for multi-token vendor+plugin aliases (e.g. "XferSerum v1.3").
     camel_toks = _plugin_tokens(plugin_name, split_camel=True)
     if camel_toks != raw_toks:
         for alias_toks, canon in _PROFILE_CAMEL_PATTERNS:
             if _contains_token_seq(camel_toks, alias_toks):
-                return PLUGIN_PROFILES[canon]
+                return profiles.get(canon)
     return None
 
 
@@ -115,12 +128,13 @@ def _resolve_profiles(
     base_dir: Path | str | None = None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     """Return `(learned_profile, curated_profile)` for `plugin_name`."""
-    curated = _get_curated_profile(plugin_name)
+    pkg = _pkg()
+    curated = pkg._get_curated_profile(plugin_name)
     learned: dict[str, Any] | None = None
     if include_learned:
-        learned = get_learned_profile(plugin_name, base_dir=base_dir)
+        learned = pkg.get_learned_profile(plugin_name, base_dir=base_dir)
         if learned is None and curated is not None:
-            learned = get_learned_profile(curated["canonical_name"], base_dir=base_dir)
+            learned = pkg.get_learned_profile(curated["canonical_name"], base_dir=base_dir)
     return learned, curated
 
 
@@ -163,7 +177,7 @@ def is_noise_parameter(name: str) -> bool:
     cleaned = (name or "").strip()
     if not cleaned:
         return True
-    return any(rx.match(cleaned) for rx in _NOISE_PATTERNS)
+    return any(rx.match(cleaned) for rx in _pkg()._NOISE_PATTERNS)
 
 
 # ---------------------------------------------------------------------------
@@ -325,9 +339,26 @@ def _collect_profile_candidates(
     prof_controls = profile.get("controls") or {}
     if not isinstance(prof_controls, Mapping):
         return
+    sem_controls = _pkg().SEMANTIC_CONTROLS
     for sem_key, spec in prof_controls.items():
-        if sem_key not in SEMANTIC_CONTROLS or not isinstance(spec, Mapping):
+        if sem_key not in sem_controls or not isinstance(spec, Mapping):
             continue
+        raw_pol = spec.get("polarity")
+        spec_pol = int(raw_pol) if isinstance(raw_pol, int) and not isinstance(raw_pol, bool) and raw_pol in (-1, 1) else None
+        if tier == 2:
+            # Learned cache entries come from JSON on disk: match strictly via exact normalized
+            # parameter-label equality (never evaluate untrusted regexes from plugin_profiles.json).
+            raw_pname = spec.get("param_name")
+            if not isinstance(raw_pname, str):
+                continue
+            target_norm = _normalize_param_label(raw_pname)
+            if not target_norm:
+                continue
+            for p in useful:
+                if p["norm"] == target_norm:
+                    candidates.append((tier, 1.0, -len(p["name"]), -p["index"], sem_key, p, spec_pol))
+            continue
+
         raw_pats = spec.get("patterns")
         patterns: tuple[str, ...]
         if isinstance(raw_pats, (list, tuple)) and raw_pats:
@@ -339,15 +370,13 @@ def _collect_profile_candidates(
         if not patterns:
             continue
         excludes = tuple(str(x) for x in (spec.get("exclude") or ()) if x)
-        raw_pol = spec.get("polarity")
-        spec_pol = int(raw_pol) if isinstance(raw_pol, int) and not isinstance(raw_pol, bool) and raw_pol in (-1, 1) else None
         for p in useful:
             norm = p["norm"]
-            if excludes and any(re.search(ex, norm, re.IGNORECASE) for ex in excludes):
+            if excludes and any(_safe_regex_search(ex, norm) for ex in excludes):
                 continue
             for rank, pat in enumerate(patterns):
-                if re.search(pat, norm, re.IGNORECASE):
-                    conf = 1.0 if tier == 2 else max(0.95, round(1.0 - 0.02 * rank, 4))
+                if _safe_regex_search(pat, norm):
+                    conf = max(0.95, round(1.0 - 0.02 * rank, 4))
                     candidates.append((tier, conf, -len(p["name"]), -p["index"], sem_key, p, spec_pol))
                     break
 
@@ -362,33 +391,21 @@ def map_plugin_parameters(
     """Filter wrapper noise and map a plugin's raw parameters into canonical semantic controls.
 
     Resolution priority:
-    1. User live-learned profile cache (`profile_verification="verified_live"`, confidence 1.0).
+    1. User live-learned profile cache (`profile_verification="verified_live"`, confidence 1.0,
+       only when at least 1 control actually matches from the learned profile).
     2. Curated `PLUGIN_PROFILES` (`"verified_live"` for FL stock plugins in
        `VERIFIED_LIVE_PLUGINS`, else `"curated_unverified_vst"`, confidence 0.95..1.00).
     3. Fuzzy synonym/token auto-matcher (`"heuristic_fuzzy"`, confidence 0.60..0.90).
     """
+    pkg = _pkg()
     learned, curated = _resolve_profiles(
         plugin_name, include_learned=use_learned_cache, base_dir=base_dir,
     )
-    profile_matched = (learned is not None) or (curated is not None)
-    if learned is not None:
-        profile_name: str | None = str(
-            learned.get("canonical_name")
-            or (curated["canonical_name"] if curated is not None else _strip_plugin_suffixes(plugin_name))
-        )
-        profile_verification = "verified_live"
-    elif curated is not None:
-        profile_name = curated["canonical_name"]
-        profile_verification = (
-            "verified_live" if profile_name in VERIFIED_LIVE_PLUGINS else "curated_unverified_vst"
-        )
-    else:
-        profile_name = None
-        profile_verification = "heuristic_fuzzy"
 
     total_params = len(params)
     filtered_noise = 0
     useful: list[dict[str, Any]] = []
+    is_noise_fn = pkg.is_noise_parameter
 
     for raw in params:
         raw_idx = raw.get("idx", raw.get("index"))
@@ -396,7 +413,7 @@ def map_plugin_parameters(
             filtered_noise += 1
             continue
         pname = str(raw.get("name") or "").strip()
-        if is_noise_parameter(pname):
+        if is_noise_fn(pname):
             filtered_noise += 1
             continue
         raw_val = raw.get("value", 0.0)
@@ -426,15 +443,15 @@ def map_plugin_parameters(
     if curated is not None:
         _collect_profile_candidates(curated, useful, tier=1, candidates=candidates)
 
-    for sem_key, inc_rules, exc_rules, keywords in _FUZZY_SPECS:
+    for sem_key, inc_rules, exc_rules, keywords in pkg._FUZZY_SPECS:
         kw_set = set(keywords)
         for p in useful:
             norm = p["norm"]
-            if exc_rules and any(re.search(ex, norm, re.IGNORECASE) for ex in exc_rules):
+            if exc_rules and any(_safe_regex_search(ex, norm) for ex in exc_rules):
                 continue
             best_conf = 0.0
             for pat, conf in inc_rules:
-                if re.search(pat, norm, re.IGNORECASE):
+                if _safe_regex_search(pat, norm):
                     if conf > best_conf:
                         best_conf = conf
             if best_conf == 0.0 and len(kw_set) >= 2:
@@ -451,15 +468,19 @@ def map_plugin_parameters(
 
     assigned_controls: dict[str, dict[str, Any]] = {}
     used_indices: set[int] = set()
+    learned_matched = False
+    sem_controls = pkg.SEMANTIC_CONTROLS
 
-    for _tier, conf, _neg_len, _neg_idx, sem_key, p, pol_override in candidates:
+    for tier, conf, _neg_len, _neg_idx, sem_key, p, pol_override in candidates:
         if sem_key in assigned_controls or p["index"] in used_indices:
             continue
         used_indices.add(p["index"])
+        if tier == 2:
+            learned_matched = True
         ctrl_polarity = (
             pol_override
             if pol_override is not None
-            else int(SEMANTIC_CONTROLS.get(sem_key, {}).get("polarity", 1))
+            else int(sem_controls.get(sem_key, {}).get("polarity", 1))
         )
         if sem_key == "stereo_width" and "stereo separation" in p["norm"]:
             ctrl_polarity = -1
@@ -471,6 +492,24 @@ def map_plugin_parameters(
             "confidence": round(conf, 4),
             "polarity": ctrl_polarity,
         }
+
+    if learned is not None and learned_matched:
+        profile_matched = True
+        profile_name: str | None = str(
+            learned.get("canonical_name")
+            or (curated["canonical_name"] if curated is not None else _strip_plugin_suffixes(plugin_name))
+        )
+        profile_verification = "verified_live"
+    elif curated is not None:
+        profile_matched = True
+        profile_name = curated["canonical_name"]
+        profile_verification = (
+            "verified_live" if profile_name in pkg.VERIFIED_LIVE_PLUGINS else "curated_unverified_vst"
+        )
+    else:
+        profile_matched = False
+        profile_name = None
+        profile_verification = "heuristic_fuzzy"
 
     return {
         "plugin": str(plugin_name or "").strip(),

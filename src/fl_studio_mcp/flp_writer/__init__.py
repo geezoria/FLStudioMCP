@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import re
+import struct
 from pathlib import Path
 from typing import Any
 
@@ -71,9 +72,7 @@ from ._events import (
     _int_param,
     _int_set_param,
     _number_param,
-    _rebuild,
     _ticks_per_bar,
-    _verify,
     _version_of,
     _write_edit_file,
 )
@@ -89,6 +88,19 @@ from ._notes import (
     replace_pattern_notes,
     transpose_pattern,
 )
+
+def _rebuild(data: bytes, body: bytes) -> bytes:
+    if len(body) > flp_parser._MAX_BYTES:
+        raise ValueError("Patched FLP exceeds the 256 MiB limit")
+    return data[:18] + struct.pack("<I", len(body)) + body
+
+
+def _verify(rebuilt: bytes) -> dict[str, Any]:
+    info = flp_parser._inspect(rebuilt)
+    if info.get("warnings"):
+        raise ValueError(f"Round-trip verification warnings: {info['warnings']}")
+    return info
+
 
 # ---------------------------------------------------------------------------
 # Surgical edit dispatch & validation

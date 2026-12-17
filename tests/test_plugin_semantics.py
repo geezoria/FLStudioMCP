@@ -1395,3 +1395,371 @@ def test_verify_vst_profiles_cli_offline_mocked_and_unreachable(monkeypatch, tmp
     after_table = capsys.readouterr().out
     assert "verified_live=3, curated_unverified_vst=0, heuristic_fuzzy=0" in after_table
     assert _snapshot_dir(home_state) == before_home
+
+
+# ---------------------------------------------------------------------------
+# 7. Wave WF-4 Regression Tests (WR2-H2, WR2-H4, WR2-H5, WR2-M1, WR2-M2, WR2-L3)
+# ---------------------------------------------------------------------------
+
+
+def test_wr2_h2_learned_cache_exact_label_match_blocks_redos_and_guards_re_error(monkeypatch, tmp_path):
+    import json
+    import time
+
+    state_dir = tmp_path / "redos_state"
+    monkeypatch.setenv("FLMCP_STATE_DIR", str(state_dir))
+    monkeypatch.delenv("FLMCP_PERSIST_STATE", raising=False)
+
+    # Plant a tampered plugin_profiles.json with a catastrophic ReDoS regex in patterns/exclude.
+    state_dir.mkdir(parents=True, exist_ok=True)
+    poisoned = {
+        "schema_version": 1,
+        "generation": 1,
+        "saved_at": time.time(),
+        "data": {
+            "profiles": {
+                "Poison Synth": {
+                    "canonical_name": "Poison Synth",
+                    "plugin": "Poison Synth",
+                    "compact_key": "poisonsynth",
+                    "aliases": [],
+                    "verified_live": True,
+                    "verified_at": "2026-01-01T00:00:00Z",
+                    "param_count": 2,
+                    "controls": {
+                        "cutoff": {
+                            "param_name": "Main Cutoff",
+                            "patterns": ["^(a+)+$", "[unclosed"],
+                            "exclude": ["^(a+)+$"],
+                            "polarity": 1,
+                            "safe_range": [0.1, 0.9],
+                        },
+                    },
+                },
+            },
+        },
+    }
+    (state_dir / "plugin_profiles.json").write_text(json.dumps(poisoned), encoding="utf-8")
+
+    adversarial_params = [
+        {"idx": 0, "name": "a" * 35 + "!", "value": 0.5, "value_string": "50%"},
+        {"idx": 1, "name": "Main_Cutoff", "value": 0.6, "value_string": "2.0 kHz"},
+    ]
+    t0 = time.perf_counter()
+    mapped = plugin_semantics.map_plugin_parameters("Poison Synth", adversarial_params)
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 0.2, f"Potential ReDoS took {elapsed:.3f}s"
+    assert mapped["profile_verification"] == "verified_live"
+    assert mapped["controls"]["cutoff"]["index"] == 1
+    assert mapped["controls"]["cutoff"]["confidence"] == 1.0
+
+    # Invalid regex inside a curated profile is safely skipped via re.error guard.
+    bad_profiles = dict(plugin_semantics.PLUGIN_PROFILES)
+    bad_profiles["Serum"] = {
+        **plugin_semantics.PLUGIN_PROFILES["Serum"],
+        "controls": {
+            "cutoff": {"patterns": ["[unclosed", r"^fil cutoff$"], "exclude": ["[broken"]},
+        },
+    }
+    monkeypatch.setattr(plugin_semantics, "PLUGIN_PROFILES", bad_profiles)
+    safe_map = plugin_semantics.map_plugin_parameters(
+        "Serum", [{"idx": 0, "name": "Fil Cutoff", "value": 0.5, "value_string": "1 kHz"}],
+        use_learned_cache=False,
+    )
+    assert safe_map["controls"]["cutoff"]["index"] == 0
+
+
+def test_wr2_h5_live_cache_clear_respects_persist_disabled_with_base_dir_and_handles_oserror(monkeypatch, tmp_path):
+    from fl_studio_mcp import state_store
+
+    state_dir = tmp_path / "h5_state"
+    monkeypatch.delenv("FLMCP_PERSIST_STATE", raising=False)
+    saved = plugin_semantics.save_learned_profile(
+        "Acme Synth",
+        {"controls": {"cutoff": {"index": 0, "name": "Cutoff", "display": "1 kHz", "polarity": 1}}},
+        param_count=1,
+        base_dir=state_dir,
+    )
+    assert saved["persisted"] is True
+    cache_file = state_dir / "plugin_profiles.json"
+    assert cache_file.is_file()
+
+    # Even with explicit base_dir, clear_learned_profiles must refuse when persistence is disabled.
+    monkeypatch.setenv("FLMCP_PERSIST_STATE", "0")
+    assert plugin_semantics.clear_learned_profiles(base_dir=state_dir) is False
+    assert cache_file.is_file()
+
+    # OSError / TimeoutError during update_state must warn and return persisted=False (never crash).
+    monkeypatch.delenv("FLMCP_PERSIST_STATE", raising=False)
+    monkeypatch.setattr(state_store, "update_state", lambda *_a, **_kw: (_ for _ in ()).throw(TimeoutError("lock busy")))
+    failed = plugin_semantics.save_learned_profile(
+        "Acme Synth",
+        {"controls": {"cutoff": {"index": 0, "name": "Cutoff", "display": "1 kHz", "polarity": 1}}},
+        param_count=1,
+        base_dir=state_dir,
+    )
+    assert failed["persisted"] is False
+    assert failed["canonical_name"] == "Acme Synth"
+
+
+def test_wr2_m2_partial_relearn_honest_verified_live_learned_safe_range_and_no_override_poisoning(monkeypatch, tmp_path):
+    state_dir = tmp_path / "m2_state"
+    monkeypatch.setenv("FLMCP_STATE_DIR", str(state_dir))
+    monkeypatch.delenv("FLMCP_PERSIST_STATE", raising=False)
+    monkeypatch.setenv("FLMCP_TOOLSETS", "all")
+
+    # 1. Partial re-learn preserves previously learned controls not present in a simpler patch.
+    first = plugin_semantics.save_learned_profile(
+        "Acme Modular",
+        {
+            "total_params": 3,
+            "controls": {
+                "cutoff": {"index": 0, "name": "Main Cutoff", "display": "1 kHz", "polarity": 1},
+                "resonance": {"index": 1, "name": "Main Reso", "display": "25%", "polarity": 1},
+                "env_attack": {"index": 2, "name": "Amp Attack", "display": "10 ms", "polarity": 1},
+            },
+        },
+        param_count=3,
+    )
+    assert first["persisted"] is True
+    second = plugin_semantics.save_learned_profile(
+        "Acme Modular",
+        {
+            "total_params": 1,
+            "controls": {
+                "cutoff": {"index": 0, "name": "Filter Cutoff", "display": "2 kHz", "polarity": 1},
+            },
+        },
+        param_count=1,
+    )
+    assert second["persisted"] is True
+    cached = plugin_semantics.get_learned_profile("Acme Modular")
+    assert cached is not None
+    assert cached["controls"]["cutoff"]["param_name"] == "Filter Cutoff"
+    assert cached["controls"]["resonance"]["param_name"] == "Main Reso"
+    assert cached["controls"]["env_attack"]["param_name"] == "Amp Attack"
+
+    # 2. Honest verified_live: 0 learned matches must NOT claim verified_live.
+    empty_unknown = plugin_semantics.map_plugin_parameters("Acme Modular", [])
+    assert empty_unknown["controls"] == {}
+    assert empty_unknown["profile_verification"] == "heuristic_fuzzy"
+    assert empty_unknown["profile_matched"] is False
+
+    unmatched_unknown = plugin_semantics.map_plugin_parameters(
+        "Acme Modular", [{"idx": 0, "name": "Mystery Widget", "value": 0.5, "value_string": "50%"}],
+    )
+    assert unmatched_unknown["controls"] == {}
+    assert unmatched_unknown["profile_verification"] == "heuristic_fuzzy"
+
+    # Curated VST with learned profile whose learned controls don't match falls back to curated_unverified_vst.
+    plugin_semantics.save_learned_profile(
+        "Serum",
+        {"controls": {"cutoff": {"index": 9, "name": "Serum2 Special Cutoff", "display": "1 kHz", "polarity": 1}}},
+        param_count=10,
+    )
+    empty_serum = plugin_semantics.map_plugin_parameters("Serum", [])
+    assert empty_serum["controls"] == {}
+    assert empty_serum["profile_verification"] == "curated_unverified_vst"
+    assert empty_serum["profile_matched"] is True
+
+    curated_only_serum = plugin_semantics.map_plugin_parameters(
+        "Serum", [{"idx": 0, "name": "Fil Cutoff", "value": 0.5, "value_string": "1 kHz"}],
+    )
+    assert curated_only_serum["controls"]["cutoff"]["index"] == 0
+    assert curated_only_serum["profile_verification"] == "curated_unverified_vst"
+
+    # 3. Planner honors learned safe_range & polarity from get_learned_profile.
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            plugin_semantics,
+            "get_learned_profile",
+            lambda _name, **_kw: {
+                "canonical_name": "Acme Modular",
+                "controls": {
+                    "cutoff": {"param_name": "Filter Cutoff", "safe_range": [0.2, 0.65], "polarity": -1},
+                },
+            },
+        )
+        smap = {
+            "plugin": "Acme Modular",
+            "profile": "Acme Modular",
+            "profile_matched": True,
+            "controls": {
+                "cutoff": {"index": 0, "name": "Filter Cutoff", "value": 0.5, "display": "50%", "confidence": 1.0},
+            },
+        }
+        # brighter has positive cutoff delta, inverted by learned polarity=-1 -> moves downward, clamped >= 0.2.
+        plan = plugin_semantics.plan_sound_shape(smap, macro="brighter", intensity=1.0)
+        ch = plan["changes"][0]
+        assert ch["target"] < 0.5 and ch["target"] >= 0.2
+        # darker moves upward when polarity=-1, clamped at learned safe_range max 0.65!
+        plan_dark = plugin_semantics.plan_sound_shape(smap, macro="darker", intensity=1.0)
+        ch_d = plan_dark["changes"][0]
+        assert ch_d["target"] == pytest.approx(0.65) and ch_d["clamped"] is True
+
+    # 4. Prevent override poisoning: learn_profile=True ALWAYS keys cache by live_name, not plugin_name override.
+    plugin_semantics.clear_learned_profiles()
+    bridge = _MockPluginBridge({
+        ("channel", 0, -1): ("Acme Unrelated Synth", [
+            {"idx": 0, "name": "Fil Cutoff", "value": 0.5, "value_string": "1 kHz"},
+        ]),
+    })
+    monkeypatch.setattr(plugin_tools, "get_client", lambda: bridge)
+
+    async def exercise() -> None:
+        async with Client(build_app(), mode="legacy") as client:
+            tools = {t.name: t for t in (await client.list_tools()).tools}
+            assert tools["plugin_semantic_map"].annotations.read_only_hint is True
+            res = (await client.call_tool("plugin_semantic_map", {
+                "channel": 0,
+                "plugin_name": "Serum",
+                "learn_profile": True,
+            })).structured_content
+            assert res["ok"] is True and res["profile_learned"] is True
+            assert res["live_plugin"] == "Acme Unrelated Synth"
+            assert res["profile"] == "Acme Unrelated Synth"
+
+    run(exercise)
+    assert plugin_semantics.get_learned_profile("Serum") is None
+    assert plugin_semantics.get_learned_profile("Acme Unrelated Synth") is not None
+
+
+def test_wr2_m1_plugin_semantics_facade_monkeypatch_parity(monkeypatch):
+    # 1. load_learned_profiles patched on plugin_semantics takes effect in get_learned_profile.
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            plugin_semantics,
+            "load_learned_profiles",
+            lambda **_kw: {"Custom": {"canonical_name": "Custom", "compact_key": "custom", "controls": {}}},
+        )
+        assert plugin_semantics.get_learned_profile("Custom") is not None
+
+    # 2. get_learned_profile, is_noise_parameter, and VERIFIED_LIVE_PLUGINS patched on plugin_semantics.
+    with monkeypatch.context() as mp:
+        mp.setattr(plugin_semantics, "get_learned_profile", lambda *_a, **_kw: None)
+        mp.setattr(plugin_semantics, "VERIFIED_LIVE_PLUGINS", frozenset())
+        mp.setattr(plugin_semantics, "is_noise_parameter", lambda name: name == "SkipMe")
+        mapped = plugin_semantics.map_plugin_parameters(
+            "Sytrus",
+            [
+                {"idx": 0, "name": "SkipMe", "value": 0.5, "value_string": ""},
+                {"idx": 1, "name": "Filter 1 - Cutoff", "value": 0.5, "value_string": "50%"},
+            ],
+        )
+        assert mapped["filtered_noise_params"] == 1
+        assert mapped["profile_verification"] == "curated_unverified_vst"
+
+    # 3. resolve_macro_name patched on plugin_semantics takes effect in plan_sound_shape.
+    with monkeypatch.context() as mp:
+        mp.setattr(plugin_semantics, "resolve_macro_name", lambda _m: "darker")
+        plan = plugin_semantics.plan_sound_shape(_full_synth_semantic_map(0.5), macro="custom_alias", intensity=0.5)
+        assert plan["macro"] == "darker"
+
+
+def test_wr2_h4_l3_verify_vst_profiles_errors_layout_slots_punctuation_and_persist_warning(
+    monkeypatch, tmp_path, capsys,
+):
+    import importlib.util
+    import json
+    from pathlib import Path
+
+    from fl_studio_mcp import state_store
+
+    script = Path(__file__).resolve().parents[1] / "scripts" / "verify_vst_profiles.py"
+    spec = importlib.util.spec_from_file_location("_test_verify_vst_wf4", script)
+    assert spec is not None and spec.loader is not None
+    cli_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli_mod)
+
+    # 1. Mid-scan TimeoutError / ok=False on channels.all or mixer.allTracks exits 2 with JSON error (never plugin_count=0!).
+    class _MidFailBridge:
+        def __init__(self, mode: str) -> None:
+            self.mode = mode
+
+        def ping(self) -> dict[str, Any]:
+            return {"ok": True, "fl_version": "26.2.0", "bridge_version": "1.2.0"}
+
+        def call(self, action: str, **_p: Any) -> dict[str, Any]:
+            if self.mode == "timeout" and action == "channels.all":
+                raise TimeoutError("FL stopped responding")
+            if self.mode == "ok_false" and action == "channels.all":
+                return {"ok": False, "error": "bridge lost"}
+            if self.mode == "mixer_fail" and action == "mixer.allTracks":
+                return {"ok": False, "error": "mixer failed"}
+            if self.mode == "params_fail":
+                if action == "channels.all":
+                    return {"channels": [{"index": 0, "name": "Synth"}]}
+                if action == "plugins.isValid":
+                    return {"valid": True}
+                if action == "plugins.name":
+                    return {"ok": True, "name": "Serum"}
+                if action == "plugins.params":
+                    return {"ok": False, "error": "Operation unsafe at current time"}
+            return {"channels": [], "tracks": []}
+
+    for fail_mode in ("timeout", "ok_false", "mixer_fail", "params_fail"):
+        rc = cli_mod.main(["--json"], client=_MidFailBridge(fail_mode))
+        assert rc == 2, fail_mode
+        captured = capsys.readouterr()
+        err_doc = json.loads(captured.out)
+        assert err_doc["ok"] is False and err_doc["error"]
+
+    # 2. Layout slots from mixer.allTracks(include_empty=True, layout=True) avoid plugins.listMixerTrack calls,
+    #    and punctuation-only plugin names ("---") do not crash --learn.
+    class _LayoutAndPunctBridge:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, dict[str, Any]]] = []
+
+        def ping(self) -> dict[str, Any]:
+            return {"ok": True, "fl_version": "26.2.0", "bridge_version": "1.2.0"}
+
+        def call(self, action: str, **p: Any) -> dict[str, Any]:
+            self.calls.append((action, dict(p)))
+            if action == "channels.all":
+                return {"channels": [{"index": 0, "name": "Weird"}]}
+            if action == "mixer.allTracks":
+                return {
+                    "tracks": [
+                        {"index": 0, "name": "Master", "slots": []},
+                        {"index": 1, "name": "FX", "slots": [{"slot": 0, "name": "Acme Reverb", "enabled": True}]},
+                    ]
+                }
+            if action == "plugins.isValid":
+                return {"valid": True}
+            if action == "plugins.name":
+                if p.get("location") == "channel":
+                    return {"ok": True, "name": "---"}
+                return {"ok": True, "name": "Acme Reverb"}
+            if action == "plugins.params":
+                return {"total": 1, "params": [{"idx": 0, "name": "Filter 1 Cutoff", "value": 0.5, "value_string": "1 kHz"}]}
+            raise AssertionError(f"Unexpected bridge call: {action} {p}")
+
+    state_dir = tmp_path / "wf4_cli_state"
+    monkeypatch.setenv("FLMCP_STATE_DIR", str(state_dir))
+    monkeypatch.delenv("FLMCP_PERSIST_STATE", raising=False)
+    layout_bridge = _LayoutAndPunctBridge()
+    rc_ok = cli_mod.main(["--learn", "--json", "--state-dir", str(state_dir)], client=layout_bridge)
+    assert rc_ok == 0
+    doc = json.loads(capsys.readouterr().out)
+    assert doc["plugin_count"] == 2
+    assert doc["learned_count"] == 1  # "---" skipped cleanly, "Acme Reverb" persisted
+    assert ("mixer.allTracks", {"include_empty": True, "layout": True}) in layout_bridge.calls
+    assert not any(act == "plugins.listMixerTrack" for act, _ in layout_bridge.calls)
+
+    # 3. --learn with FLMCP_PERSIST_STATE=0 emits a clear warning to stderr and JSON.
+    monkeypatch.setenv("FLMCP_PERSIST_STATE", "0")
+    rc_warn = cli_mod.main(["--learn", "--json", "--state-dir", str(tmp_path / "no_persist")], client=layout_bridge)
+    assert rc_warn == 0
+    warn_cap = capsys.readouterr()
+    assert "FLMCP_PERSIST_STATE" in warn_cap.err
+    warn_doc = json.loads(warn_cap.out)
+    assert warn_doc["learned_count"] == 0
+    assert warn_doc.get("warnings")
+
+    # 4. --json PATH uses state_store.atomic_write_text and handles OSError cleanly.
+    monkeypatch.delenv("FLMCP_PERSIST_STATE", raising=False)
+    monkeypatch.setattr(state_store, "atomic_write_text", lambda *_a, **_kw: (_ for _ in ()).throw(PermissionError("denied")))
+    rc_io = cli_mod.main(["--json", str(tmp_path / "blocked.json")], client=layout_bridge)
+    assert rc_io == 1
+    io_cap = capsys.readouterr()
+    assert "Could not write JSON report" in io_cap.err

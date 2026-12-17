@@ -10,11 +10,17 @@ import logging
 import math
 import os
 import struct
+import sys
 import wave
 from pathlib import Path
 from typing import Any
 
 log = logging.getLogger(__name__)
+
+
+def _pkg() -> Any:
+    """Resolve the package façade dynamically so monkeypatching `musical_critique.*` always works."""
+    return sys.modules[__package__]
 
 MAX_CRITIQUE_SECONDS = 300.0
 MIN_CRITIQUE_SECONDS = 0.3
@@ -64,7 +70,7 @@ def _prepare_audio_with_dc(audio: Any, sr: int | float) -> tuple[Any, Any, int, 
     """Normalize input array, subtract per-channel DC mean, and measure silence + dc_offset."""
     import numpy as np
 
-    rate = _validate_sr(sr)
+    rate = _pkg()._validate_sr(sr)
     arr = np.asarray(audio, dtype=np.float64)
     if arr.size == 0:
         return np.zeros((0, 1), dtype=np.float64), np.zeros(0, dtype=np.float64), rate, False, 0.0, True, 0.0
@@ -88,7 +94,7 @@ def _prepare_audio_with_dc(audio: Any, sr: int | float) -> tuple[Any, Any, int, 
 
 
 def _prepare_audio(audio: Any, sr: int | float) -> tuple[Any, Any, int, bool, float, bool]:
-    arr, mono, rate, is_stereo, duration_sec, is_silent, _dc = _prepare_audio_with_dc(audio, sr)
+    arr, mono, rate, is_stereo, duration_sec, is_silent, _dc = _pkg()._prepare_audio_with_dc(audio, sr)
     return arr, mono, rate, is_stereo, duration_sec, is_silent
 
 
@@ -163,7 +169,7 @@ def load_audio_samples(path: str | os.PathLike[str], *, max_seconds: float = MAX
         except Exception:
             if p.suffix.lower() != ".wav":
                 raise
-    return _read_wav_stdlib(p, max_seconds)
+    return _pkg()._read_wav_stdlib(p, max_seconds)
 
 
 def _bandpass(x: Any, sr: int, lo_hz: float, hi_hz: float, order: int = 4) -> Any:
@@ -227,22 +233,24 @@ def analyze_sub_phase_and_low_end(audio: Any, sr: int | float) -> dict[str, Any]
     """Analyze 20-120 Hz mono-cancellation loss/phase, low-end sustain crowding, and 200-450 Hz mud."""
     import numpy as np
 
-    arr, mono, rate, is_stereo, duration_sec, is_silent = _prepare_audio(audio, sr)
+    pkg = _pkg()
+    arr, mono, rate, is_stereo, duration_sec, is_silent = pkg._prepare_audio(audio, sr)
+    min_sec = pkg.MIN_CRITIQUE_SECONDS
     base = {
-        "silent": is_silent, "too_short": duration_sec < MIN_CRITIQUE_SECONDS,
+        "silent": is_silent, "too_short": duration_sec < min_sec,
         "is_stereo": is_stereo, "duration_sec": _rf(duration_sec, 3),
         "sub_correlation": 1.0, "mono_loss_db": 0.0, "low_mid_correlation": 1.0, "low_mid_mono_loss_db": 0.0,
         "sub_rms_dbfs": -90.0, "sub_energy_ratio": 0.0, "sub_onset_count": 0, "sub_onset_density_per_sec": 0.0,
         "sub_sustain_ratio": 0.0, "sub_crest_db": 0.0, "mud_to_midhigh_db": 0.0, "mud_energy_ratio": 0.0,
         "low_mid_energy_ratio": 0.0, "score": 0.0 if is_silent else 50.0, "issues": [],
     }
-    if is_silent or duration_sec < MIN_CRITIQUE_SECONDS or len(mono) < 32:
+    if is_silent or duration_sec < min_sec or len(mono) < 32:
         return base
 
-    sub = _bandpass(arr, rate, 20.0, 120.0, order=4)
-    low_mid = _bandpass(arr, rate, 120.0, 300.0, order=4)
-    mud = _bandpass(mono, rate, 200.0, 450.0, order=4)
-    mid_high = _bandpass(mono, rate, 500.0, min(8000.0, rate * 0.45), order=4)
+    sub = pkg._bandpass(arr, rate, 20.0, 120.0, order=4)
+    low_mid = pkg._bandpass(arr, rate, 120.0, 300.0, order=4)
+    mud = pkg._bandpass(mono, rate, 200.0, 450.0, order=4)
+    mid_high = pkg._bandpass(mono, rate, 500.0, min(8000.0, rate * 0.45), order=4)
 
     total_energy = float(np.mean(arr * arr))
     sub_corr, mono_loss_db, sub_e_avg = _stereo_band_phase(sub)
@@ -349,7 +357,7 @@ def _detect_onsets_and_envelope(mono: Any, sr: int) -> tuple[Any, Any, float, fl
 
     hop = max(64, int(round(sr * 0.004)))
     n_fft = min(max(256, 2 ** int(round(math.log2(max(256, sr * 0.023))))), max(256, 2 ** int(math.floor(math.log2(max(len(mono), 256))))))
-    mag, freqs, frame_times = _stft_magnitude(mono, sr, n_fft, hop)
+    mag, freqs, frame_times = _pkg()._stft_magnitude(mono, sr, n_fft, hop)
     frame_rate = sr / float(hop)
 
     peak_mag = float(np.max(mag))
@@ -508,20 +516,22 @@ def analyze_groove_and_pocket(audio: Any, sr: int | float, *, bpm: float | None 
     """Measure rhythmic onset envelope, micro-timing pocket tightness, and swing percentage."""
     import numpy as np
 
-    bpm_given = _validate_bpm(bpm)
-    _arr, mono, rate, _is_stereo, duration_sec, is_silent = _prepare_audio(audio, sr)
+    pkg = _pkg()
+    bpm_given = pkg._validate_bpm(bpm)
+    _arr, mono, rate, _is_stereo, duration_sec, is_silent = pkg._prepare_audio(audio, sr)
+    min_sec = pkg.MIN_CRITIQUE_SECONDS
     base: dict[str, Any] = {
-        "silent": is_silent, "too_short": duration_sec < MIN_CRITIQUE_SECONDS,
+        "silent": is_silent, "too_short": duration_sec < min_sec,
         "duration_sec": _rf(duration_sec, 3), "bpm_estimated": _r(bpm_given, 1), "bpm_used": _r(bpm_given, 1),
         "onset_count": 0, "mean_abs_offset_ms": 0.0, "std_offset_ms": 0.0, "rushed_vs_dragged_bias_ms": 0.0,
         "swing_percent": 50.0, "swing_feel": "straight", "rhythmic_pulse_strength": 0.0,
         "score": 0.0 if is_silent else 50.0, "issues": [],
     }
-    if is_silent or duration_sec < MIN_CRITIQUE_SECONDS:
+    if is_silent or duration_sec < min_sec:
         return base
 
-    onsets, odf_net, frame_rate, pulse_strength = _detect_onsets_and_envelope(mono, rate)
-    bpm_est = _estimate_tempo(odf_net, onsets, frame_rate)
+    onsets, odf_net, frame_rate, pulse_strength = pkg._detect_onsets_and_envelope(mono, rate)
+    bpm_est = pkg._estimate_tempo(odf_net, onsets, frame_rate)
     bpm_used = bpm_given if bpm_given is not None else bpm_est
     issues: list[dict[str, Any]] = []
 
