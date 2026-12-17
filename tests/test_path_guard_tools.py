@@ -1180,3 +1180,129 @@ def test_project_style_dna_learn_journal_reads_durable_state_journal(
     assert res_explicit["ok"] is True
     assert res_explicit["entries_considered"] == 2
     assert "Explicit Only" in res_explicit["profile"]["preferred_fx_chains"]
+
+
+# ---------------------------------------------------------------------------
+# 8. patch_graft["sample_path"] path_guard enforcement (MR1-H1)
+# ---------------------------------------------------------------------------
+
+
+def test_patch_graft_sample_path_blocked_in_build_queue_and_tx_preview_commit(
+    all_tools: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MR1-H1: `patch_graft['sample_path']` is validated in `_guard_channel_specs`,
+    `project_tx_queue` (`graft_channel` & `add_channels`), and `_guard_tx_paths`."""
+    allowed = tmp_path / "allowed"
+    outside = tmp_path / "outside"
+    allowed.mkdir()
+    outside.mkdir()
+
+    safe_flp = allowed / "beat.flp"
+    flp_builder.build_flp(
+        safe_flp,
+        tempo=128.0,
+        channels=[{"name": "Kick", "kind": "sampler", "mixer_track": 1}],
+        dry_run=False,
+    )
+    out_sample = outside / "secret.wav"
+    out_sample.write_bytes(b"RIFF\x24\x00\x00\x00WAVE")
+    in_sample = allowed / "ok.wav"
+    in_sample.write_bytes(b"RIFF\x24\x00\x00\x00WAVE")
+
+    fake_graft_base = {"ok": True, "ev213": b"\x01\x02\x03\x04", "plugin": "Sampler"}
+
+    # 1) Sensitive, NUL, whitespace, and traversal macro paths rejected before touching disk.
+    monkeypatch.setattr(flp_builder, "build_flp", _never)
+    monkeypatch.setattr(project_tools._TX_MANAGER, "queue", _never)
+
+    bad_inputs = [
+        ("~/.ssh/id_rsa", "SSH"),
+        (_os_sensitive_path(), "sensitive"),
+        (str(allowed / "evil\x00.wav"), "NUL"),
+        ("   ", "empty"),
+        (r"%FLStudioFactoryData%\..\..\..\..\etc\passwd", "traversal"),
+    ]
+    for bad_path, match in bad_inputs:
+        graft = {**fake_graft_base, "sample_path": bad_path}
+        with pytest.raises(ValueError, match=match):
+            all_tools["project_flp_build"](
+                output_path=str(allowed / "out.flp"),
+                channels=[{"name": "G", "kind": "sampler", "patch_graft": graft}],
+                dry_run=True,
+            )
+        with pytest.raises(ValueError, match=match):
+            all_tools["project_tx_queue"](
+                tx_id="tx1",
+                op="graft_channel",
+                payload={"patch_graft": graft},
+            )
+        with pytest.raises(ValueError, match=match):
+            all_tools["project_tx_queue"](
+                tx_id="tx1",
+                op="add_channels",
+                payload={"channels": [{"name": "G", "kind": "sampler", "patch_graft": graft}]},
+            )
+
+    # 2) FLMCP_ALLOWED_DIRS blocks outside sample_path inside patch_graft on build and queue.
+    monkeypatch.setenv(path_guard.ALLOWED_DIRS_ENV, str(allowed))
+    outside_graft = {**fake_graft_base, "sample_path": str(out_sample)}
+    with pytest.raises(ValueError, match=path_guard.ALLOWED_DIRS_ENV):
+        all_tools["project_flp_build"](
+            output_path=str(allowed / "out.flp"),
+            channels=[{"name": "G", "kind": "sampler", "patch_graft": outside_graft}],
+            dry_run=True,
+        )
+    with pytest.raises(ValueError, match=path_guard.ALLOWED_DIRS_ENV):
+        all_tools["project_tx_queue"](
+            tx_id="tx1",
+            op="graft_channel",
+            payload={"patch_graft": outside_graft},
+        )
+    with pytest.raises(ValueError, match=path_guard.ALLOWED_DIRS_ENV):
+        all_tools["project_tx_queue"](
+            tx_id="tx1",
+            op="add_channels",
+            payload={"channels": [{"name": "G", "kind": "sampler", "patch_graft": outside_graft}]},
+        )
+
+    # 3) _guard_tx_paths blocks patch_graft['sample_path'] when FLMCP_ALLOWED_DIRS narrows after queue.
+    monkeypatch.delenv(path_guard.ALLOWED_DIRS_ENV, raising=False)
+    mgr = flp_transaction.FlpTransactionManager(persist_pending=False)
+    monkeypatch.setattr(project_tools, "_TX_MANAGER", mgr)
+    monkeypatch.setattr(project_tools, "_changed_flag_check", lambda: None)
+
+    tx_graft = mgr.begin(safe_flp, label="graft outside")["tx_id"]
+    mgr.queue(tx_graft, "graft_channel", patch_graft=outside_graft)
+
+    tx_add = mgr.begin(safe_flp, label="add_channels graft outside")["tx_id"]
+    mgr.queue(
+        tx_add,
+        "add_channels",
+        channels=[{"name": "G", "kind": "sampler", "patch_graft": outside_graft}],
+    )
+
+    tx_safe = mgr.begin(safe_flp, label="safe macro graft")["tx_id"]
+    mgr.queue(
+        tx_safe,
+        "graft_channel",
+        patch_graft={**fake_graft_base, "sample_path": r"%FLStudioFactoryData%\Packs\kick.wav"},
+    )
+    tx_safe_in = mgr.begin(safe_flp, label="safe inside graft")["tx_id"]
+    mgr.queue(
+        tx_safe_in,
+        "graft_channel",
+        patch_graft={**fake_graft_base, "sample_path": str(in_sample)},
+    )
+
+    monkeypatch.setenv(path_guard.ALLOWED_DIRS_ENV, str(allowed))
+    before_bytes = safe_flp.read_bytes()
+    for blocked_tx in (tx_graft, tx_add):
+        with pytest.raises(ValueError, match=path_guard.ALLOWED_DIRS_ENV):
+            all_tools["project_tx_preview"](tx_id=blocked_tx)
+        with pytest.raises(ValueError, match=path_guard.ALLOWED_DIRS_ENV):
+            all_tools["project_tx_commit"](tx_id=blocked_tx)
+    assert safe_flp.read_bytes() == before_bytes
+
+    # Safe FL macro and allowed-dir sample_path pass _guard_tx_paths cleanly.
+    project_tools._guard_tx_paths(tx_safe, mode="read")
+    project_tools._guard_tx_paths(tx_safe_in, mode="write")

@@ -15,7 +15,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
-from . import _compiler, _ops, _persistence
+from . import _compiler, _persistence
 from ._persistence import _Transaction, _pkg
 
 log = logging.getLogger(__name__)
@@ -131,7 +131,7 @@ class FlpTransactionManager:
         if isinstance(bv_raw, list) and all(isinstance(v, int) and not isinstance(v, bool) for v in bv_raw):
             base_version = tuple(bv_raw) or None
 
-        ops_outcome, clean_ops = _ops._rehydrate_ops(
+        ops_outcome, clean_ops = pkg._rehydrate_ops(
             row.get("ops"),
             beats_per_bar=beats_per_bar,
             base_version=base_version,
@@ -212,8 +212,13 @@ class FlpTransactionManager:
     _save_manifest = staticmethod(_persistence._save_manifest)
     _find_by_sha = staticmethod(_persistence._find_by_sha)
     _find_version = staticmethod(_persistence._find_version)
-    _run_reopen = staticmethod(_compiler._run_reopen)
-    _fl_has_unsaved_changes = staticmethod(_compiler._fl_has_unsaved_changes)
+    @staticmethod
+    def _run_reopen(reopen_fn: Callable[[str], Any] | None, path: Path) -> tuple[bool | None, str, bool]:
+        return _pkg()._run_reopen(reopen_fn, path)
+
+    @staticmethod
+    def _fl_has_unsaved_changes(check_changed_fn: Callable[[], Any] | None) -> tuple[bool, str | None]:
+        return _pkg()._fl_has_unsaved_changes(check_changed_fn)
 
     def _archive(
         self,
@@ -273,7 +278,7 @@ class FlpTransactionManager:
         return tx
 
     def _compile(self, tx: _Transaction, workdir: Path) -> tuple[bytes, dict[str, Any], Path, Path]:
-        return _compiler.compile_transaction(tx, workdir)
+        return _pkg().compile_transaction(tx, workdir)
 
     # -- public API --------------------------------------------------------
 
@@ -349,7 +354,7 @@ class FlpTransactionManager:
         """Thread-safe snapshot of a pending transaction's metadata and queued op counts."""
         with self._lock:
             tx = self._get_tx(tx_id)
-            counts, op_names = _ops._summarize_ops(tx.ops)
+            counts, op_names = _pkg()._summarize_ops(tx.ops)
             path = tx.path
             out: dict[str, Any] = {
                 "ok": True,
@@ -397,7 +402,7 @@ class FlpTransactionManager:
         """Compile the queue in a temp folder, verify it and diff it. Never writes the project."""
         with self._lock:
             tx = self._get_tx(tx_id)
-            return _compiler.preview_transaction(tx, compile_fn=self._compile)
+            return _pkg().preview_transaction(tx, compile_fn=self._compile)
 
     def commit(
         self,

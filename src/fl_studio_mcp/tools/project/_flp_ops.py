@@ -8,7 +8,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import Field
 
-from ._helpers import _mod, _pkg, get_tx_manager
+from ._helpers import _mod, _pkg
 
 _SYNC_HANDOFF_MODES = frozenset({"status", "save_and_prepare", "reload_after_edit", "mark_reloaded"})
 
@@ -299,7 +299,7 @@ def register(tools: Any) -> None:
         tx_id = result.get("tx_id")
         if commit and tx_id and result.get("ok"):
             pkg._guard_tx_paths(tx_id, mode="write")
-            commit_res = get_tx_manager().commit(
+            commit_res = pkg.get_tx_manager().commit(
                 tx_id,
                 check_changed_fn=pkg._changed_flag_check(),
                 reopen_fn=pkg._reopen_fn(reopen),
@@ -368,7 +368,7 @@ def register(tools: Any) -> None:
             Field(description="Sync handoff mode: `'status'` (read current live vs disk sync state), `'save_and_prepare'` (trigger FL Studio save, wait for disk flush, and record baseline), `'reload_after_edit'` (reopen on macOS/closed FL, or return Windows File > Recent files instructions without spawning a duplicate FL instance), or `'mark_reloaded'` (confirm manual reload and clear `disk_ahead`)."),
         ] = "status",
         project_path: Annotated[str | None, Field(description="Path to the saved `.flp` project file. Omit/None to resolve FL Studio's currently open saved project.")] = None,
-        wait_sec: Annotated[float, Field(description="Maximum seconds to wait for FL Studio to flush the `.flp` file to disk during `mode='save_and_prepare'` (non-negative finite float, default 5.0).")] = 5.0,
+        wait_sec: Annotated[float, Field(ge=0.0, le=60.0, description="Maximum seconds to wait for FL Studio to flush the `.flp` file to disk during `mode='save_and_prepare'` (0.0–60.0, default 5.0).")] = 5.0,
     ) -> dict[str, Any]:
         """Coordinate clean Live FL Studio <-> Offline `.flp` handoffs without losing unsaved edits or spawning duplicate FL Studio instances.
 
@@ -399,7 +399,7 @@ def register(tools: Any) -> None:
         if norm_mode == "save_and_prepare":
             def _save() -> Any:
                 try:
-                    return _mod("get_client")().call("project.save")
+                    return _pkg().get_client().call("project.save")
                 except Exception as exc:  # noqa: BLE001 - report structured bridge error
                     return {
                         "ok": False,

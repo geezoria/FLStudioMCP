@@ -19,9 +19,11 @@ from __future__ import annotations
 import copy
 import datetime as _dt
 import hashlib
+import inspect
 import json
 import logging
 import math
+import ntpath
 import os
 import re
 import sys
@@ -29,7 +31,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable
-from pathlib import Path, PureWindowsPath
+from pathlib import Path, PurePath, PureWindowsPath
 from typing import Any
 
 from . import fl_windows, flp_transaction, path_guard, state_store
@@ -46,6 +48,8 @@ SYNC_STATES: tuple[str, ...] = (
     "in_sync",
 )
 DEFAULT_MAX_PROJECTS = 128
+MAX_SAVE_WAIT_SEC = 60.0
+DEFAULT_MACOS_REOPEN_CONFIRM_SEC = 3.0
 _CHUNK_SIZE = 1 << 20
 
 _FL_TITLE_SEGMENT_RE = re.compile(r"^FL Studio(?:\s+\d+(?:\.\d+)*)?$", re.IGNORECASE)
@@ -60,9 +64,19 @@ def _guard_project_path(flp_path: str | Path) -> Path:
     return path_guard.guard_path(flp_path, mode="read", purpose="project", allow_missing=True)
 
 
-def _project_key(path: Path) -> str:
+def _pure_path(path: str | Path) -> PurePath:
+    """Return a PurePath honoring Windows separators when win32 is simulated on POSIX."""
+    if sys.platform == "win32" and os.name != "nt":
+        return PureWindowsPath(str(path))
+    return path if isinstance(path, PurePath) else Path(path)
+
+
+def _project_key(path: str | Path) -> str:
+    if sys.platform == "win32":
+        norm = ntpath.normpath(str(path).replace("/", "\\")).replace("\\", "/")
+        return norm.casefold()
     norm = os.path.normpath(str(path)).replace("\\", "/")
-    return norm.casefold() if sys.platform in ("win32", "darwin") else norm
+    return norm.casefold() if sys.platform == "darwin" else norm
 
 
 def _is_fl_running() -> bool:
@@ -132,7 +146,7 @@ def _parse_title_info(fl_title: str | None) -> tuple[str | None, bool]:
 
 def _read_manifest_version_id(path: Path, disk_sha256: str | None) -> str | None:
     """Read-only lookup of the archived version id matching ``disk_sha256``, if any."""
-    if not disk_sha256 or path.suffix.lower() != ".flp":
+    if not disk_sha256 or _pure_path(path).suffix.lower() != ".flp":
         return None
     try:
         manifest_path = flp_transaction.store_dir(path) / flp_transaction.MANIFEST_NAME
@@ -165,7 +179,7 @@ def _build_reload_guidance(path: Path, *, fl_running: bool) -> dict[str, Any]:
     if base and ("fl_running" not in base or bool(base["fl_running"]) == fl_running) and base.get("platform", sys.platform) == sys.platform:
         return base
 
-    filename = path.name
+    filename = _pure_path(path).name
     mru = base.get("mru") if isinstance(base.get("mru"), dict) else {
         "in_mru": False,
         "index": None,
@@ -209,10 +223,13 @@ def _build_reload_guidance(path: Path, *, fl_running: bool) -> dict[str, Any]:
                 f"directly with '{filename}'."
             )
     else:
-        can_trigger_directly = not fl_running
-        requires_manual = fl_running
-        method = "manual_file_open" if fl_running else "unsupported"
-        guidance = f"Open '{filename}' manually in FL Studio."
+        can_trigger_directly = False
+        requires_manual = True
+        method = "unsupported"
+        guidance = (
+            f"Automatic project reload is not supported on {sys.platform}. "
+            f"Open '{filename}' manually in FL Studio."
+        )
 
     return {
         **base,
@@ -282,16 +299,20 @@ def _clean_opt_int(value: Any) -> int | None:
     return int(value)
 
 
-def _normalize_persisted_record(raw: Any) -> dict[str, Any] | None:
+def _classify_persisted_record(raw: Any) -> tuple[str, dict[str, Any] | None, str | None]:
+    """Classify a persisted project_sync row as ``'ok'``, ``'defer'``, or ``'drop'``."""
     if not isinstance(raw, dict):
-        return None
+        return "drop", None, None
     raw_path = raw.get("project_path")
     if not isinstance(raw_path, str) or not raw_path.strip():
-        return None
+        return "drop", None, None
+    if "\x00" in raw_path or any(ord(ch) < 0x20 for ch in raw_path):
+        return "drop", None, None
     try:
         guarded = _guard_project_path(raw_path)
-    except ValueError:
-        return None
+    except ValueError as exc:
+        log.debug("Deferring persisted project_sync record blocked by path_guard: %s", exc)
+        return "defer", copy.deepcopy(raw), _project_key(raw_path)
 
     updated_raw = raw.get("updated_at")
     updated_at = (
@@ -307,9 +328,9 @@ def _normalize_persisted_record(raw: Any) -> dict[str, Any] | None:
         if not isinstance(op_count_raw, bool) and isinstance(op_count_raw, int)
         else 0
     )
-    return {
+    rec = {
         "project_path": str(guarded),
-        "project_name": str(raw.get("project_name") or guarded.name),
+        "project_name": str(raw.get("project_name") or _pure_path(guarded).name),
         "live_sha256": _clean_opt_str(raw.get("live_sha256")),
         "live_mtime_ns": _clean_opt_int(raw.get("live_mtime_ns")),
         "live_size": _clean_opt_int(raw.get("live_size")),
@@ -328,6 +349,12 @@ def _normalize_persisted_record(raw: Any) -> dict[str, Any] | None:
         "commit_at": _clean_opt_str(raw.get("commit_at")),
         "updated_at": updated_at,
     }
+    return "ok", rec, _project_key(guarded)
+
+
+def _normalize_persisted_record(raw: Any) -> dict[str, Any] | None:
+    status, rec, _key = _classify_persisted_record(raw)
+    return rec if status == "ok" else None
 
 
 class ProjectSyncTracker:
@@ -349,6 +376,8 @@ class ProjectSyncTracker:
             raise ValueError("max_projects must be an integer >= 1")
         self._lock = threading.RLock()
         self._projects: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._deferred_rows: dict[str, dict[str, Any]] = {}
+        self._deleted_keys: set[str] = set()
         self._max_projects = int(max_projects)
         self._state_dir: Path | None = Path(state_dir).expanduser() if state_dir is not None else None
         if persist is None:
@@ -373,52 +402,66 @@ class ProjectSyncTracker:
 
     # -- persistence ---------------------------------------------------------
 
-    def _parse_persisted(self, data: Any) -> list[dict[str, Any]]:
+    def _parse_persisted(self, data: Any) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
         if not isinstance(data, dict):
-            return []
+            return [], {}
         raw_list = data.get("projects")
         if not isinstance(raw_list, list):
-            return []
+            return [], {}
         out: list[dict[str, Any]] = []
+        deferred: dict[str, dict[str, Any]] = {}
         for row in raw_list:
-            rec = _normalize_persisted_record(row)
-            if rec is not None:
+            status, rec, key = _classify_persisted_record(row)
+            if status == "ok" and rec is not None:
                 out.append(rec)
+            elif status == "defer" and rec is not None and key is not None:
+                deferred[key] = rec
         out.sort(key=lambda r: float(r.get("updated_at") or 0.0))
-        return out[-self._max_projects:]
+        return out[-self._max_projects:], deferred
 
     def _load_persisted(self) -> None:
         status, data = state_store.load_state_status(SYNC_STATE_NAMESPACE, base_dir=self._state_dir)
         if status == "io_error":
-            self._load_failed = True
+            with self._lock:
+                self._load_failed = True
             return
-        self._load_failed = False
-        if status != "ok":
-            return
-        records = self._parse_persisted(data)
         with self._lock:
+            self._load_failed = False
+            if status != "ok":
+                return
+            records, deferred = self._parse_persisted(data)
             for rec in records:
-                key = _project_key(Path(rec["project_path"]))
+                key = _project_key(rec["project_path"])
                 self._projects[key] = rec
+            for key, raw_row in deferred.items():
+                if key not in self._projects:
+                    self._deferred_rows[key] = raw_row
             self._evict_locked()
 
     def _recover_failed_load_locked(self) -> bool:
+        if not self._load_failed:
+            return True
+        if not self._persist or not state_store.is_persistence_enabled():
+            return False
         status, data = state_store.load_state_status(SYNC_STATE_NAMESPACE, base_dir=self._state_dir)
         if status == "io_error":
             return False
         self._load_failed = False
         if status == "ok":
-            prior = self._parse_persisted(data)
+            prior, deferred = self._parse_persisted(data)
             if prior:
                 merged: OrderedDict[str, dict[str, Any]] = OrderedDict()
                 for rec in prior:
-                    key = _project_key(Path(rec["project_path"]))
-                    if key not in self._projects:
+                    key = _project_key(rec["project_path"])
+                    if key not in self._projects and key not in self._deleted_keys:
                         merged[key] = rec
                 for key, rec in self._projects.items():
                     merged[key] = rec
                 self._projects = merged
                 self._evict_locked()
+            for key, raw_row in deferred.items():
+                if key not in self._projects and key not in self._deleted_keys:
+                    self._deferred_rows.setdefault(key, raw_row)
         return True
 
     def _evict_locked(self) -> None:
@@ -431,13 +474,19 @@ class ProjectSyncTracker:
         if self._load_failed and not self._recover_failed_load_locked():
             log.warning("Not saving project_sync state: existing file still cannot be read; refusing to overwrite")
             return
+        projects = list(self._projects.values())
+        for key, raw_row in self._deferred_rows.items():
+            if key not in self._projects and key not in self._deleted_keys:
+                projects.append(copy.deepcopy(raw_row))
         state_store.save_state(
             SYNC_STATE_NAMESPACE,
-            {"projects": list(self._projects.values())},
+            {"projects": projects},
             base_dir=self._state_dir,
         )
 
     def _put_record_locked(self, key: str, rec: dict[str, Any]) -> None:
+        self._deleted_keys.discard(key)
+        self._deferred_rows.pop(key, None)
         if key in self._projects:
             self._projects.move_to_end(key)
         self._projects[key] = rec
@@ -450,27 +499,39 @@ class ProjectSyncTracker:
         path = _guard_project_path(flp_path)
         key = _project_key(path)
         with self._lock:
+            self._recover_failed_load_locked()
             rec = self._projects.get(key)
             return copy.deepcopy(rec) if rec is not None else None
 
     def list_tracked(self) -> list[dict[str, Any]]:
         with self._lock:
+            self._recover_failed_load_locked()
             return [copy.deepcopy(r) for r in reversed(self._projects.values())]
 
     def clear(self, flp_path: str | Path | None = None) -> int:
         with self._lock:
             if flp_path is None:
-                removed = len(self._projects)
+                removed = len(self._projects) + len(self._deferred_rows)
                 self._projects.clear()
+                self._deferred_rows.clear()
+                self._deleted_keys.clear()
+                self._load_failed = False
                 self._persist_locked()
                 return removed
             path = _guard_project_path(flp_path)
             key = _project_key(path)
+            self._recover_failed_load_locked()
+            self._deleted_keys.add(key)
+            removed = 0
             if key in self._projects:
                 del self._projects[key]
+                removed = 1
+            if key in self._deferred_rows:
+                del self._deferred_rows[key]
+                removed = 1
+            if removed:
                 self._persist_locked()
-                return 1
-            return 0
+            return removed
 
     # -- core sync transitions -----------------------------------------------
 
@@ -484,16 +545,18 @@ class ProjectSyncTracker:
     ) -> dict[str, Any]:
         """Record the `.flp` hash currently known to be loaded in interactive FL Studio."""
         path = _guard_project_path(flp_path)
+        pname = _pure_path(path).name
         fp = file_fingerprint(path)
         key = _project_key(path)
         now_iso = _now_iso()
         eff_version = _clean_opt_str(version_id) or _read_manifest_version_id(path, fp["sha256"])
 
         with self._lock:
+            self._recover_failed_load_locked()
             prev = self._projects.get(key) or {}
             rec: dict[str, Any] = {
                 "project_path": str(path),
-                "project_name": path.name,
+                "project_name": pname,
                 "live_sha256": fp["sha256"],
                 "live_mtime_ns": fp["mtime_ns"],
                 "live_size": fp["size"],
@@ -517,7 +580,7 @@ class ProjectSyncTracker:
         return {
             "ok": True,
             "project_path": str(path),
-            "project_name": path.name,
+            "project_name": pname,
             "exists": fp["exists"],
             "live_sha256": fp["sha256"],
             "disk_sha256": fp["sha256"],
@@ -539,6 +602,7 @@ class ProjectSyncTracker:
     ) -> dict[str, Any]:
         """Record that an offline FLP tool wrote a newer `.flp` revision to disk."""
         path = _guard_project_path(flp_path)
+        pname = _pure_path(path).name
         fp = file_fingerprint(path)
         key = _project_key(path)
         now_iso = _now_iso()
@@ -547,10 +611,11 @@ class ProjectSyncTracker:
         clean_summary = str(summary or "").strip()
 
         with self._lock:
+            self._recover_failed_load_locked()
             prev = self._projects.get(key) or {}
             rec: dict[str, Any] = {
                 "project_path": str(path),
-                "project_name": path.name,
+                "project_name": pname,
                 "live_sha256": prev.get("live_sha256"),
                 "live_mtime_ns": prev.get("live_mtime_ns"),
                 "live_size": prev.get("live_size"),
@@ -574,7 +639,7 @@ class ProjectSyncTracker:
         return {
             "ok": True,
             "project_path": str(path),
-            "project_name": path.name,
+            "project_name": pname,
             "exists": fp["exists"],
             "disk_sha256": fp["sha256"],
             "live_sha256": rec["live_sha256"],
@@ -595,17 +660,19 @@ class ProjectSyncTracker:
     ) -> dict[str, Any]:
         """Confirm FL Studio reloaded the disk `.flp`, syncing baseline and clearing ``disk_ahead``."""
         path = _guard_project_path(flp_path)
+        pname = _pure_path(path).name
         fp = file_fingerprint(path)
         key = _project_key(path)
         now_iso = _now_iso()
 
         with self._lock:
+            self._recover_failed_load_locked()
             prev = self._projects.get(key) or {}
             manifest_ver = _read_manifest_version_id(path, fp["sha256"])
             synced_version = manifest_ver or prev.get("disk_version_id") or prev.get("live_version_id")
             rec: dict[str, Any] = {
                 "project_path": str(path),
-                "project_name": path.name,
+                "project_name": pname,
                 "live_sha256": fp["sha256"],
                 "live_mtime_ns": fp["mtime_ns"],
                 "live_size": fp["size"],
@@ -630,7 +697,7 @@ class ProjectSyncTracker:
             "ok": True,
             "reloaded": True,
             "project_path": str(path),
-            "project_name": path.name,
+            "project_name": pname,
             "exists": fp["exists"],
             "live_sha256": fp["sha256"],
             "disk_sha256": fp["sha256"],
@@ -652,10 +719,14 @@ class ProjectSyncTracker:
     ) -> dict[str, Any]:
         """Compute the Live <-> Offline sync state for ``flp_path``."""
         path = _guard_project_path(flp_path)
+        pure = _pure_path(path)
+        pname = pure.name
+        pstem = pure.stem
         fp = file_fingerprint(path)
         key = _project_key(path)
 
         with self._lock:
+            self._recover_failed_load_locked()
             rec = copy.deepcopy(self._projects.get(key)) or {}
 
         running = _is_fl_running() if fl_running is None else bool(fl_running)
@@ -677,13 +748,15 @@ class ProjectSyncTracker:
         title_stem, title_dirty = _parse_title_info(eff_title) if running else (None, False)
         is_dirty = bool(title_dirty or has_unsaved_edits is True)
         different_project = bool(
-            running and title_stem is not None and title_stem.casefold() != path.stem.casefold()
+            running and title_stem is not None and title_stem.casefold() != pstem.casefold()
         )
         hash_differs = bool(fp["exists"] and live_sha is not None and disk_sha != live_sha)
         committed_ahead = bool(fp["exists"] and rec.get("disk_ahead"))
         is_disk_ahead = hash_differs or committed_ahead
 
-        can_auto_reopen = bool(fp["exists"] and (sys.platform == "darwin" or not running))
+        can_auto_reopen = bool(
+            fp["exists"] and (sys.platform == "darwin" or (sys.platform == "win32" and not running))
+        )
         reload_guidance: dict[str, Any] | None = None
 
         if not fp["exists"]:
@@ -693,7 +766,7 @@ class ProjectSyncTracker:
             safe_to_render_cli = False
             recommended_action = "save_new_project"
             hint = (
-                f"Project file '{path.name}' does not exist on disk yet. Save it in FL Studio "
+                f"Project file '{pname}' does not exist on disk yet. Save it in FL Studio "
                 "(Ctrl+S / Cmd+S) or build it offline first."
             )
         elif not running:
@@ -704,7 +777,7 @@ class ProjectSyncTracker:
             recommended_action = "edit_offline_or_reopen"
             reload_guidance = _build_reload_guidance(path, fl_running=False)
             hint = (
-                f"FL Studio is closed. Safe to edit '{path.name}' offline, render via CLI, "
+                f"FL Studio is closed. Safe to edit '{pname}' offline, render via CLI, "
                 "or reopen immediately in FL Studio."
             )
         elif different_project:
@@ -714,8 +787,8 @@ class ProjectSyncTracker:
             safe_to_render_cli = False
             recommended_action = "switch_project"
             hint = (
-                f"FL Studio is running with a different project ({eff_title!r}), not '{path.name}'. "
-                f"Safe to edit '{path.name}' offline; close FL before CLI rendering or open '{path.name}' in FL."
+                f"FL Studio is running with a different project ({eff_title!r}), not '{pname}'. "
+                f"Safe to edit '{pname}' offline; close FL before CLI rendering or open '{pname}' in FL."
             )
         elif is_disk_ahead:
             state = "disk_ahead"
@@ -726,16 +799,16 @@ class ProjectSyncTracker:
             if can_auto_reopen:
                 recommended_action = "reload_after_edit"
                 hint = (
-                    f"Disk revision of '{path.name}' is ahead of FL Studio"
+                    f"Disk revision of '{pname}' is ahead of FL Studio"
                     + (f" ({commit_summary})" if commit_summary else "")
                     + ". Run sync_handoff(mode='reload_after_edit') to reopen it in FL Studio."
                 )
             else:
                 recommended_action = "manual_reload_in_fl"
                 hint = (
-                    f"Disk revision of '{path.name}' is ahead of FL Studio"
+                    f"Disk revision of '{pname}' is ahead of FL Studio"
                     + (f" ({commit_summary})" if commit_summary else "")
-                    + f". On Windows while FL is running, reopen via File -> Recent files -> {path.name}, "
+                    + f". On Windows while FL is running, reopen via File -> Recent files -> {pname}, "
                     "then call sync_handoff(mode='mark_reloaded') or click 'Mark Reloaded' in Session Console."
                 )
             if is_dirty:
@@ -745,10 +818,10 @@ class ProjectSyncTracker:
             needs_reload = False
             safe_to_edit_offline = False
             safe_to_render_cli = False
-            recommended_action = "save_before_edit"
+            recommended_action = "save_and_prepare"
             hint = (
-                f"FL Studio has unsaved edits to '{path.name}' in memory. Save in FL Studio "
-                "(Ctrl+S / Cmd+S or sync_handoff(mode='save_before_edit')) before running offline FLP edits."
+                f"FL Studio has unsaved edits to '{pname}' in memory. Save in FL Studio "
+                "(Ctrl+S / Cmd+S or sync_handoff(mode='save_and_prepare')) before running offline FLP edits."
             )
         else:
             state = "in_sync"
@@ -757,7 +830,7 @@ class ProjectSyncTracker:
             safe_to_render_cli = False
             recommended_action = "none"
             hint = (
-                f"'{path.name}' is in sync between FL Studio and disk. "
+                f"'{pname}' is in sync between FL Studio and disk. "
                 "Safe to edit live or start an offline fl_flp transaction."
             )
 
@@ -765,7 +838,7 @@ class ProjectSyncTracker:
             "ok": True,
             "state": state,
             "project_path": str(path),
-            "project_name": path.name,
+            "project_name": pname,
             "fl_running": running,
             "fl_title": eff_title,
             "disk_sha256": disk_sha,
@@ -814,25 +887,54 @@ class ProjectSyncTracker:
             raise ValueError("poll_interval must be a positive finite number")
 
         path = _guard_project_path(flp_path)
+        pure = _pure_path(path)
+        pname = pure.name
+        pstem = pure.stem
+        eff_running = True if (fl_running is None and fl_title is not None) else fl_running
         before = file_fingerprint(path)
         before_key = (before["exists"], before["sha256"], before["mtime_ns"])
 
+        pre_sync = self.get_sync_status(path, fl_running=eff_running, fl_title=fl_title)
+        pre_title_stem, _ = (
+            _parse_title_info(pre_sync.get("fl_title")) if pre_sync.get("fl_running") else (None, False)
+        )
+        if pre_sync["state"] == "different_project" or (
+            pre_sync.get("fl_running")
+            and pre_title_stem
+            and pre_title_stem.casefold() != pstem.casefold()
+        ):
+            return {
+                "ok": False,
+                "saved_to_disk": False,
+                "changed": False,
+                "error": "different_project_open",
+                "project_path": str(path),
+                "project_name": pname,
+                "baseline_sha256": pre_sync.get("live_sha256"),
+                "save_result": None,
+                "sync": pre_sync,
+                "hint": (
+                    f"Refused to save because FL Studio has a different project open "
+                    f"({pre_sync.get('fl_title')!r}), not '{pname}'. Open '{pname}' in FL Studio first."
+                ),
+            }
+
         save_result = save_fn()
         if isinstance(save_result, dict) and save_result.get("ok") is False:
-            sync = self.get_sync_status(path, fl_running=fl_running, fl_title=fl_title)
+            sync = self.get_sync_status(path, fl_running=eff_running, fl_title=fl_title)
             return {
                 "ok": False,
                 "saved_to_disk": False,
                 "changed": False,
                 "project_path": str(path),
-                "project_name": path.name,
+                "project_name": pname,
                 "baseline_sha256": before["sha256"],
                 "save_result": save_result,
                 "sync": sync,
                 "hint": str(save_result.get("hint") or save_result.get("error") or "FL Studio save failed."),
             }
 
-        eff_wait = float(wait_sec)
+        eff_wait = min(max(float(wait_sec), 0.0), MAX_SAVE_WAIT_SEC)
         eff_poll = max(0.005, float(poll_interval))
         deadline = time.monotonic() + eff_wait
         after = file_fingerprint(path)
@@ -846,39 +948,92 @@ class ProjectSyncTracker:
             after = file_fingerprint(path)
             changed = bool(after["exists"] and (after["exists"], after["sha256"], after["mtime_ns"]) != before_key)
 
-        baseline_sha: str | None = None
-        if after["exists"]:
-            self.record_live_baseline(
-                path,
-                version_id=version_id,
-                fl_title=fl_title,
-                source="save_handoff",
-            )
-            baseline_sha = after["sha256"]
+        if not after["exists"]:
+            sync = self.get_sync_status(path, fl_running=eff_running, fl_title=fl_title)
+            return {
+                "ok": False,
+                "saved_to_disk": False,
+                "changed": False,
+                "project_path": str(path),
+                "project_name": pname,
+                "baseline_sha256": None,
+                "save_result": save_result if isinstance(save_result, dict) else {"ok": True},
+                "sync": sync,
+                "hint": (
+                    f"'{pname}' was not found on disk after save. If this is an unsaved project, "
+                    "use File -> Save As in FL Studio first."
+                ),
+            }
 
-        eff_running = True if (fl_running is None and fl_title is not None) else fl_running
+        if not changed:
+            post_sync = self.get_sync_status(path, fl_running=eff_running, fl_title=fl_title)
+            if (
+                post_sync["state"] in ("disk_ahead", "fl_dirty", "different_project")
+                or post_sync.get("fl_running") is False
+            ):
+                if post_sync["state"] == "disk_ahead":
+                    err_code = "disk_ahead_unchanged"
+                    hint = (
+                        f"No disk change detected for '{pname}' within {eff_wait:g}s while disk is already "
+                        "ahead of FL Studio; preserved disk_ahead without overwriting the live baseline. "
+                        "Reload the disk revision in FL Studio or save explicitly."
+                    )
+                elif post_sync["state"] == "fl_dirty":
+                    err_code = "fl_still_dirty"
+                    hint = (
+                        f"No disk change detected for '{pname}' within {eff_wait:g}s and FL Studio still "
+                        "reports unsaved edits; did not record a clean baseline. Save manually in FL Studio "
+                        "(Ctrl+S / Cmd+S) and retry."
+                    )
+                elif post_sync["state"] == "different_project":
+                    err_code = "different_project_open"
+                    hint = (
+                        f"No disk change detected for '{pname}' because FL Studio has a different project "
+                        f"open ({post_sync.get('fl_title')!r}); preserved the existing sync baseline."
+                    )
+                else:
+                    err_code = "fl_not_running"
+                    hint = (
+                        f"No disk change detected for '{pname}' within {eff_wait:g}s while FL Studio is not "
+                        "running; preserved the existing sync baseline."
+                    )
+                return {
+                    "ok": False,
+                    "saved_to_disk": False,
+                    "changed": False,
+                    "error": err_code,
+                    "project_path": str(path),
+                    "project_name": pname,
+                    "baseline_sha256": post_sync.get("live_sha256"),
+                    "save_result": save_result if isinstance(save_result, dict) else {"ok": True},
+                    "sync": post_sync,
+                    "hint": hint,
+                }
+
+        self.record_live_baseline(
+            path,
+            version_id=version_id,
+            fl_title=fl_title,
+            source="save_handoff",
+        )
+        baseline_sha = after["sha256"]
         sync = self.get_sync_status(path, fl_running=eff_running, fl_title=fl_title)
-        saved_to_disk = bool(after["exists"] and changed)
+        saved_to_disk = bool(changed)
 
         if saved_to_disk:
-            hint = f"Saved '{path.name}' to disk and recorded the live sync baseline."
-        elif after["exists"]:
-            hint = (
-                f"No disk change detected for '{path.name}' within {eff_wait:g}s "
-                "(normal if FL Studio already had no unsaved edits); recorded current disk baseline."
-            )
+            hint = f"Saved '{pname}' to disk and recorded the live sync baseline."
         else:
             hint = (
-                f"'{path.name}' was not found on disk after save. If this is an unsaved project, "
-                "use File -> Save As in FL Studio first."
+                f"No disk change detected for '{pname}' within {eff_wait:g}s "
+                "(normal if FL Studio already had no unsaved edits); recorded current disk baseline."
             )
 
         return {
-            "ok": bool(after["exists"]),
+            "ok": True,
             "saved_to_disk": saved_to_disk,
             "changed": changed,
             "project_path": str(path),
-            "project_name": path.name,
+            "project_name": pname,
             "baseline_sha256": baseline_sha,
             "save_result": save_result if isinstance(save_result, dict) else {"ok": True},
             "sync": sync,
@@ -895,6 +1050,7 @@ class ProjectSyncTracker:
     ) -> dict[str, Any]:
         """Reopen ``flp_path`` in FL Studio when safe, or return crisp Windows manual-reload steps."""
         path = _guard_project_path(flp_path)
+        pname = _pure_path(path).name
         running = _is_fl_running() if fl_running is None else bool(fl_running)
 
         if not path.is_file():
@@ -905,41 +1061,92 @@ class ProjectSyncTracker:
                 "manual_reload_required": False,
                 "error": "project_missing",
                 "project_path": str(path),
-                "project_name": path.name,
+                "project_name": pname,
                 "sync": sync,
                 "hint": f"Project file not found on disk: {path}",
             }
 
-        can_reopen = (not running) or (sys.platform == "darwin")
+        can_reopen = (sys.platform == "darwin") or (sys.platform == "win32" and not running)
         if can_reopen:
-            fn = reopen_fn if reopen_fn is not None else fl_windows.reopen_project_in_fl
+            requested_confirm = False
             try:
-                res = fn(path)
+                if reopen_fn is not None:
+                    res = reopen_fn(path)
+                elif sys.platform == "darwin" and running:
+                    requested_confirm = True
+                    fn = fl_windows.reopen_project_in_fl
+                    try:
+                        params = inspect.signature(fn).parameters
+                        accepts_confirm = "confirm_load_sec" in params or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                        )
+                    except (TypeError, ValueError):
+                        accepts_confirm = True
+                    res = (
+                        fn(path, confirm_load_sec=DEFAULT_MACOS_REOPEN_CONFIRM_SEC)
+                        if accepts_confirm
+                        else fn(path)
+                    )
+                else:
+                    res = fl_windows.reopen_project_in_fl(path)
             except Exception as exc:  # noqa: BLE001 - report structured error
                 res = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
-            reopen_ok = bool(res.get("ok")) if isinstance(res, dict) else bool(res)
+            explicit_load_failure = isinstance(res, dict) and (
+                res.get("load_confirmed") is False or res.get("loaded") is False
+            )
+            reopen_ok = (bool(res.get("ok")) if isinstance(res, dict) else bool(res)) and not explicit_load_failure
             if reopen_ok:
+                if requested_confirm:
+                    confirmed = isinstance(res, dict) and (
+                        res.get("load_confirmed") is True or res.get("loaded") is True
+                    )
+                    if not confirmed:
+                        guidance = _build_reload_guidance(path, fl_running=running)
+                        sync = self.get_sync_status(path, fl_running=running, fl_title=fl_title)
+                        return {
+                            "ok": True,
+                            "reloaded": False,
+                            "reload_requested": True,
+                            "load_confirmed": res.get("load_confirmed") if isinstance(res, dict) else None,
+                            "manual_reload_required": True,
+                            "project_path": str(path),
+                            "project_name": pname,
+                            "reopen_result": res if isinstance(res, dict) else {"ok": True},
+                            "reload_guidance": guidance,
+                            "sync": sync,
+                            "hint": (
+                                f"Requested FL Studio to reopen '{pname}', but FL has not confirmed the load "
+                                f"within {DEFAULT_MACOS_REOPEN_CONFIRM_SEC:g}s (it may be waiting on a save prompt). "
+                                f"Confirm '{pname}' is open in FL Studio, then call "
+                                "sync_handoff(mode='mark_reloaded') or click 'Mark Reloaded' in Session Console."
+                            ),
+                        }
+
                 self.mark_reloaded(path, fl_title=fl_title)
-                sync = self.get_sync_status(path, fl_running=running, fl_title=fl_title)
+                post_title = fl_title if fl_title is not None else ("" if not running else None)
+                sync = self.get_sync_status(path, fl_running=True, fl_title=post_title)
                 return {
                     "ok": True,
                     "reloaded": True,
                     "manual_reload_required": False,
                     "project_path": str(path),
-                    "project_name": path.name,
+                    "project_name": pname,
                     "reopen_result": res if isinstance(res, dict) else {"ok": True},
                     "sync": sync,
-                    "hint": f"Reopened '{path.name}' in FL Studio and synced the live baseline.",
+                    "hint": f"Reopened '{pname}' in FL Studio and synced the live baseline.",
                 }
 
             guidance = _build_reload_guidance(path, fl_running=running)
             sync = self.get_sync_status(path, fl_running=running, fl_title=fl_title)
-            err = (res.get("error") if isinstance(res, dict) else None) or "reopen_failed"
+            err = (
+                (res.get("error") if isinstance(res, dict) else None)
+                or ("load_failed" if explicit_load_failure else "reopen_failed")
+            )
             hint = (
                 (res.get("hint") if isinstance(res, dict) else None)
-                or f"Could not automatically reopen '{path.name}'. Open it via File -> Recent files -> "
-                f"{path.name}, then call sync_handoff(mode='mark_reloaded') or click 'Mark Reloaded' in Session Console."
+                or f"Could not automatically reopen '{pname}'. Open it via File -> Recent files -> "
+                f"{pname}, then call sync_handoff(mode='mark_reloaded') or click 'Mark Reloaded' in Session Console."
             )
             return {
                 "ok": False,
@@ -947,32 +1154,39 @@ class ProjectSyncTracker:
                 "manual_reload_required": True,
                 "error": str(err),
                 "project_path": str(path),
-                "project_name": path.name,
+                "project_name": pname,
                 "reopen_result": res if isinstance(res, dict) else {"ok": False},
                 "reload_guidance": guidance,
                 "sync": sync,
                 "hint": str(hint),
             }
 
-        # Windows (or other non-macOS) while FL Studio is running: never launch a duplicate instance.
-        guidance = _build_reload_guidance(path, fl_running=True)
-        sync = self.get_sync_status(path, fl_running=True, fl_title=fl_title)
+        # Windows while FL Studio is running, or platforms without auto-reopen: never spawn a duplicate instance.
+        guidance = _build_reload_guidance(path, fl_running=running)
+        sync = self.get_sync_status(path, fl_running=running, fl_title=fl_title)
         steps = [
-            f"In FL Studio, choose File -> Recent files -> {path.name} (or File -> Open '{path}').",
+            f"In FL Studio, choose File -> Recent files -> {pname} (or File -> Open '{path}').",
             "Reload the updated disk revision (confirming/discarding any prompt as appropriate).",
             "Call sync_handoff(mode='mark_reloaded') or click 'Mark Reloaded' in the Session Console.",
         ]
-        hint = (
-            f"FL Studio is running on Windows (auto-launch would spawn a duplicate instance). "
-            f"Reopen '{path.name}' via File -> Recent files -> {path.name}, then call "
-            "sync_handoff(mode='mark_reloaded') or click 'Mark Reloaded' in Session Console."
-        )
+        if sys.platform == "win32":
+            hint = (
+                f"FL Studio is running on Windows (auto-launch would spawn a duplicate instance). "
+                f"Reopen '{pname}' via File -> Recent files -> {pname}, then call "
+                "sync_handoff(mode='mark_reloaded') or click 'Mark Reloaded' in Session Console."
+            )
+        else:
+            hint = (
+                f"Automatic project reload is not supported on {sys.platform}. "
+                f"Open '{pname}' manually in FL Studio, then call "
+                "sync_handoff(mode='mark_reloaded') or click 'Mark Reloaded' in Session Console."
+            )
         return {
             "ok": True,
             "reloaded": False,
             "manual_reload_required": True,
             "project_path": str(path),
-            "project_name": path.name,
+            "project_name": pname,
             "steps": steps,
             "reload_guidance": guidance,
             "sync": sync,

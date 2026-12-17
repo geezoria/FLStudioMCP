@@ -13,7 +13,7 @@ from typing import Annotated, Any, Literal, Optional
 from mcp.server.mcpserver import Context
 from pydantic import Field
 
-from ._helpers import _mod, _pkg, get_tx_manager
+from ._helpers import _mod, _pkg
 
 log = logging.getLogger(__name__)
 
@@ -63,7 +63,7 @@ def _not_confirmed(answer: dict[str, Any], **extra: Any) -> dict[str, Any]:
 
 def _tx_is_open(tx_id: Any) -> bool:
     """Whether `tx_id` is still a pending transaction of the shared manager."""
-    mgr = get_tx_manager()
+    mgr = _pkg().get_tx_manager()
     try:
         with mgr._lock:
             return str(tx_id) in mgr._txs
@@ -73,7 +73,7 @@ def _tx_is_open(tx_id: Any) -> bool:
 
 def _tx_summary(tx_id: str) -> dict[str, Any] | None:
     """Label, project, queued ops and current head of an open transaction, or None if unknown."""
-    mgr = get_tx_manager()
+    mgr = _pkg().get_tx_manager()
     public = getattr(mgr, "summary", None)
     if callable(public):
         try:
@@ -138,7 +138,7 @@ def register(tools: Any) -> None:
             return error
         if path is not None:
             pkg.path_guard.guard_path(path, mode="write", purpose="project", allow_missing=True)
-        return get_tx_manager().begin(path, label=label, beats_per_bar=beats_per_bar)
+        return pkg.get_tx_manager().begin(path, label=label, beats_per_bar=beats_per_bar)
 
     @tools.write("Queue FLP Transaction Op", destructive=False)
     def project_tx_queue(
@@ -201,7 +201,12 @@ def register(tools: Any) -> None:
             pkg._guard_channel_specs(payload.get("channels"))
         elif op in ("graft_channel", "graft_mixer_chain"):
             pkg._guard_optional_path(payload.get("patch_path"), mode="read", purpose=f"{op} patch")
-        return get_tx_manager().queue(tx_id, op, **payload)
+            graft = payload.get("patch_graft")
+            if isinstance(graft, dict):
+                graft_sample = graft.get("sample_path")
+                if graft_sample is not None and (not isinstance(graft_sample, str) or graft_sample != ""):
+                    pkg._guard_fl_macro_or_path(graft_sample, mode="read", purpose="graft sample")
+        return pkg.get_tx_manager().queue(tx_id, op, **payload)
 
     @tools.read("Preview FLP Transaction")
     def project_tx_preview(
@@ -215,8 +220,9 @@ def register(tools: Any) -> None:
         Read-only: the project file and its version history are untouched. Use it before
         `project_tx_commit` to confirm added channels, patterns, clips, markers and tempo.
         """
-        _pkg()._guard_tx_paths(tx_id, mode="read")
-        return get_tx_manager().preview(tx_id)
+        pkg = _pkg()
+        pkg._guard_tx_paths(tx_id, mode="read")
+        return pkg.get_tx_manager().preview(tx_id)
 
     @tools.write("Commit FLP Transaction", destructive=True)
     def project_tx_commit(
@@ -245,7 +251,7 @@ def register(tools: Any) -> None:
         `error='not_confirmed'` and leaves the transaction open.
         """
         pkg = _pkg()
-        mgr = get_tx_manager()
+        mgr = pkg.get_tx_manager()
         pkg._guard_tx_paths(tx_id, mode="write")
         tx_path: Any = None
         tx_label = ""
@@ -310,7 +316,7 @@ def register(tools: Any) -> None:
         Use when `project_tx_preview` looks wrong or when you want to cancel a pending batch cleanly
         instead of committing. Raises a tool error if `tx_id` is unknown or already closed.
         """
-        return get_tx_manager().abort(tx_id)
+        return _pkg().get_tx_manager().abort(tx_id)
 
     @tools.read("List Project Versions")
     def project_versions(
@@ -330,7 +336,7 @@ def register(tools: Any) -> None:
             return error
         if path is not None:
             pkg.path_guard.guard_path(path, mode="read", purpose="project", allow_missing=True)
-        return get_tx_manager().list_versions(path)
+        return pkg.get_tx_manager().list_versions(path)
 
     @tools.read("Diff Project Versions")
     def project_version_diff(
@@ -359,7 +365,7 @@ def register(tools: Any) -> None:
             return error
         if path is not None:
             pkg.path_guard.guard_path(path, mode="read", purpose="project", allow_missing=True)
-        return get_tx_manager().diff_versions(path, version_a, version_b)
+        return pkg.get_tx_manager().diff_versions(path, version_a, version_b)
 
     @tools.write("Rollback Project Version", destructive=True)
     def project_version_rollback(
@@ -386,7 +392,7 @@ def register(tools: Any) -> None:
         confirm first; a declined rollback returns `error='not_confirmed'` and changes nothing.
         """
         pkg = _pkg()
-        mgr = get_tx_manager()
+        mgr = pkg.get_tx_manager()
         project_path = pkg._guard_optional_path(project_path, mode="write", purpose="project")
         path, error = pkg._resolve_project_path(project_path)
         if error:

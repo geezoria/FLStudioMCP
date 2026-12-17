@@ -21,7 +21,6 @@ import re
 import stat
 import sys
 import tempfile
-import time
 import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -59,7 +58,7 @@ class _Transaction:
     base_bytes: bytes
     beats_per_bar: float
     created: str
-    created_at: float = field(default_factory=time.time)
+    created_at: float = field(default_factory=lambda: _pkg().time.time())
     base_version: tuple[int, ...] | None = None
     ops: list[dict[str, Any]] = field(default_factory=list)
 
@@ -275,7 +274,7 @@ def _parse_persisted_tx_header(
         or not math.isfinite(created_at)
     ):
         return None
-    if _is_tx_expired(float(created_at), now=now):
+    if _pkg()._is_tx_expired(float(created_at), now=now):
         return None
 
     beats_raw = row.get("beats_per_bar", 4.0)

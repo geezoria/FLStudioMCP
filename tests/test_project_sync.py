@@ -108,7 +108,7 @@ def test_sync_state_missing(tmp_path: Path) -> None:
     assert status["safe_to_render_cli"] is False
 
 
-def test_sync_state_fl_closed(tmp_path: Path) -> None:
+def test_sync_state_fl_closed(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     tracker = project_sync.ProjectSyncTracker()
     flp = _write_flp(tmp_path / "Closed.flp", b"v1")
     status = tracker.get_sync_status(flp, fl_running=False)
@@ -117,11 +117,21 @@ def test_sync_state_fl_closed(tmp_path: Path) -> None:
     assert status["state"] == "fl_closed"
     assert status["fl_running"] is False
     assert status["fl_title"] is None
-    assert status["can_auto_reopen"] is True
+    assert status["can_auto_reopen"] is (project_sync.sys.platform in ("win32", "darwin"))
     assert status["needs_reload"] is False
     assert status["safe_to_edit_offline"] is True
     assert status["safe_to_render_cli"] is True
     assert isinstance(status["reload_guidance"], dict)
+
+    # Explicit platform checks for fl_closed: win32 & darwin can auto-reopen; linux cannot.
+    for plat, expected_auto in (("win32", True), ("darwin", True), ("linux", False)):
+        monkeypatch.setattr(project_sync.sys, "platform", plat)
+        monkeypatch.setattr(fl_windows.sys, "platform", plat)
+        st = tracker.get_sync_status(flp, fl_running=False)
+        assert st["state"] == "fl_closed"
+        assert st["can_auto_reopen"] is expected_auto
+        if not expected_auto:
+            assert st["reload_guidance"]["can_trigger_directly"] is False
 
 
 @pytest.mark.parametrize(
@@ -168,7 +178,9 @@ def test_sync_state_fl_dirty(tmp_path: Path, dirty_title: str) -> None:
     assert status["needs_reload"] is False
     assert status["safe_to_edit_offline"] is False
     assert status["safe_to_render_cli"] is False
-    assert "save" in status["hint"].lower()
+    assert status["recommended_action"] == "save_and_prepare"
+    assert "sync_handoff(mode='save_and_prepare')" in status["hint"]
+    assert "save_before_edit" not in status["hint"]
 
 
 def test_sync_state_disk_ahead_and_mark_reloaded_to_in_sync(
@@ -393,6 +405,8 @@ def test_execute_reload_handoff_windows_closed_launches_and_marks_reloaded(
     assert res["ok"] is True
     assert res["reloaded"] is True
     assert res["manual_reload_required"] is False
+    assert res["sync"]["fl_running"] is True
+    assert res["sync"]["state"] == "in_sync"
     assert res["sync"]["live_sha256"] == res["sync"]["disk_sha256"]
     assert res["sync"]["live_version_id"] == "v0002"
     assert res["sync"]["needs_reload"] is False
@@ -1225,3 +1239,436 @@ def test_lock_classification_action_journal_and_instructions_for_wave_m2() -> No
             assert "plugin_semantic_map" in beat and "plugin_shape_sound" in beat
 
     anyio_run(check_prompts)
+
+
+# ---------------------------------------------------------------------------
+# Wave MF2 Regression Tests (MR1 & MR2 Findings)
+# ---------------------------------------------------------------------------
+
+
+def test_load_failed_recovery_reads_writes_and_clear_no_resurrection(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """MR2-H1: `_recover_failed_load_locked` runs on all reads, before reading `prev` on all writes,
+    and `clear()` never resurrects deleted records."""
+    state_root = tmp_path / "sync_state"
+    flp_a = _write_flp(tmp_path / "BeatA.flp", b"a-v1")
+    flp_b = _write_flp(tmp_path / "BeatB.flp", b"b-v1")
+
+    t_init = project_sync.ProjectSyncTracker(persist=True, state_dir=state_root)
+    t_init.record_live_baseline(flp_a, version_id="v0001", fl_title="BeatA.flp - FL Studio 2026")
+    t_init.record_live_baseline(flp_b, version_id="v0001", fl_title="BeatB.flp - FL Studio 2026")
+    base_sha_a = project_sync.file_fingerprint(flp_a)["sha256"]
+    _write_flp(flp_a, b"a-v2")
+    t_init.record_disk_commit(flp_a, version_id="v0002", summary="Bass edit")
+
+    real_load = state_store.load_state_status
+    fail_io = True
+
+    def flaky_load(ns: str, **kwargs: Any) -> tuple[str, Any]:
+        if fail_io:
+            return "io_error", None
+        return real_load(ns, **kwargs)
+
+    monkeypatch.setattr(state_store, "load_state_status", flaky_load)
+
+    # 1) Reads (`get_record`, `list_tracked`, `get_sync_status`) recover after transient io_error.
+    t_read1 = project_sync.ProjectSyncTracker(persist=True, state_dir=state_root)
+    t_read2 = project_sync.ProjectSyncTracker(persist=True, state_dir=state_root)
+    t_read3 = project_sync.ProjectSyncTracker(persist=True, state_dir=state_root)
+    assert t_read1._load_failed is True
+    fail_io = False
+
+    rec_a = t_read1.get_record(flp_a)
+    assert rec_a is not None and rec_a["live_sha256"] == base_sha_a and rec_a["disk_version_id"] == "v0002"
+    tracked_names = {r["project_name"] for r in t_read2.list_tracked()}
+    assert tracked_names == {"BeatA.flp", "BeatB.flp"}
+    st_a = t_read3.get_sync_status(flp_a, fl_running=True, fl_title="BeatA.flp - FL Studio 2026")
+    assert st_a["state"] == "disk_ahead"
+    assert st_a["live_version_id"] == "v0001"
+    assert st_a["disk_version_id"] == "v0002"
+
+    # 2) Writes (`record_disk_commit`, `mark_reloaded`, `record_live_baseline`) recover BEFORE reading `prev`.
+    fail_io = True
+    t_write = project_sync.ProjectSyncTracker(persist=True, state_dir=state_root)
+    assert t_write._load_failed is True
+    fail_io = False
+    _write_flp(flp_a, b"a-v3")
+    commit_res = t_write.record_disk_commit(flp_a, version_id="v0003", summary="Snare edit")
+    # Must preserve live_sha256 and live_version_id recovered from disk!
+    assert commit_res["live_sha256"] == base_sha_a
+    assert commit_res["live_version_id"] == "v0001"
+    assert commit_res["disk_version_id"] == "v0003"
+    assert t_write.get_record(flp_b) is not None
+
+    # mark_reloaded also recovers prev.disk_version_id before building rec.
+    fail_io = True
+    t_reload = project_sync.ProjectSyncTracker(persist=True, state_dir=state_root)
+    fail_io = False
+    mr = t_reload.mark_reloaded(flp_a)
+    assert mr["live_version_id"] == "v0003"
+
+    # record_live_baseline preserves recovered reloaded_at from prev.
+    fail_io = True
+    t_base = project_sync.ProjectSyncTracker(persist=True, state_dir=state_root)
+    fail_io = False
+    t_base.record_live_baseline(flp_a, version_id="v0003")
+    assert t_base.get_record(flp_a)["reloaded_at"] is not None
+
+    # 3) Single-key `clear(flp_path)` during active outage never resurrects key when I/O recovers.
+    fail_io = True
+    t_del = project_sync.ProjectSyncTracker(persist=True, state_dir=state_root)
+    assert t_del._load_failed is True
+    t_del.clear(flp_a)  # still failing I/O -> records tombstone in _deleted_keys
+    fail_io = False
+    assert t_del.get_record(flp_a) is None
+    assert [r["project_name"] for r in t_del.list_tracked()] == ["BeatB.flp"]
+    # Subsequent write persists without resurrecting BeatA.
+    t_del.record_live_baseline(flp_b, version_id="v0002")
+    t_check = project_sync.ProjectSyncTracker(persist=True, state_dir=state_root)
+    assert t_check.get_record(flp_a) is None
+    assert t_check.get_record(flp_b) is not None
+
+    # 4) Single-key `clear(flp_path)` after I/O recovers deletes persisted key immediately.
+    t_check.record_live_baseline(flp_a, version_id="v0004")
+    fail_io = True
+    t_del2 = project_sync.ProjectSyncTracker(persist=True, state_dir=state_root)
+    fail_io = False
+    assert t_del2.clear(flp_a) == 1
+    t_check2 = project_sync.ProjectSyncTracker(persist=True, state_dir=state_root)
+    assert t_check2.get_record(flp_a) is None
+    assert t_check2.get_record(flp_b) is not None
+
+    # 5) Full `clear(None)` while `_load_failed=True` resets `_load_failed` and wipes disk without resurrection.
+    fail_io = True
+    t_full = project_sync.ProjectSyncTracker(persist=True, state_dir=state_root)
+    assert t_full._load_failed is True
+    fail_io = False
+    t_full.clear(None)
+    assert t_full._load_failed is False
+    assert t_full.list_tracked() == []
+    t_after_full = project_sync.ProjectSyncTracker(persist=True, state_dir=state_root)
+    assert t_after_full.list_tracked() == []
+
+
+def test_allowed_dirs_narrowing_preserves_out_of_scope_rows(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """MR2-L3: Temporarily narrowing FLMCP_ALLOWED_DIRS defers out-of-scope rows and re-emits them on save."""
+    state_root = tmp_path / "sync_state"
+    dir_a = tmp_path / "proj_a"
+    dir_b = tmp_path / "proj_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    flp_a = _write_flp(dir_a / "Alpha.flp", b"alpha-v1")
+    flp_b = _write_flp(dir_b / "Beta.flp", b"beta-v1")
+
+    t1 = project_sync.ProjectSyncTracker(persist=True, state_dir=state_root)
+    t1.record_live_baseline(flp_a, version_id="v0001")
+    t1.record_live_baseline(flp_b, version_id="v0001")
+
+    # Narrow sandbox to dir_b only.
+    monkeypatch.setenv("FLMCP_ALLOWED_DIRS", str(dir_b))
+    t2 = project_sync.ProjectSyncTracker(persist=True, state_dir=state_root)
+    assert [r["project_name"] for r in t2.list_tracked()] == ["Beta.flp"]
+
+    # Mutating Beta persists project_sync.json — Alpha's persisted row MUST survive.
+    _write_flp(flp_b, b"beta-v2")
+    t2.record_disk_commit(flp_b, version_id="v0002", summary="Beta chorus")
+    raw_saved = json.loads((state_root / "project_sync.json").read_text(encoding="utf-8"))
+    saved_names = {row["project_name"] for row in raw_saved["data"]["projects"]}
+    assert saved_names == {"Alpha.flp", "Beta.flp"}
+
+    # Widen sandbox back: fresh tracker reloads BOTH Alpha and Beta intact!
+    monkeypatch.delenv("FLMCP_ALLOWED_DIRS", raising=False)
+    t3 = project_sync.ProjectSyncTracker(persist=True, state_dir=state_root)
+    rec_a = t3.get_record(flp_a)
+    rec_b = t3.get_record(flp_b)
+    assert rec_a is not None and rec_a["live_version_id"] == "v0001"
+    assert rec_b is not None and rec_b["disk_version_id"] == "v0002" and rec_b["disk_ahead"] is True
+
+    # Full clear(None) under narrowed sandbox wipes deferred rows too.
+    monkeypatch.setenv("FLMCP_ALLOWED_DIRS", str(dir_b))
+    t4 = project_sync.ProjectSyncTracker(persist=True, state_dir=state_root)
+    assert t4.clear(None) == 2
+    monkeypatch.delenv("FLMCP_ALLOWED_DIRS", raising=False)
+    t5 = project_sync.ProjectSyncTracker(persist=True, state_dir=state_root)
+    assert t5.list_tracked() == []
+
+
+def test_prepare_save_handoff_refuses_different_project_and_preserves_disk_ahead(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """MR1-M3 & MR2-H3: Refuse save when different_project is open; never clear disk_ahead/fl_dirty/fl_closed on changed=False."""
+    tracker = project_sync.ProjectSyncTracker()
+    flp = _write_flp(tmp_path / "TargetBeat.flp", b"v1")
+    tracker.record_live_baseline(flp, version_id="v0001", fl_title="TargetBeat.flp - FL Studio 2026")
+
+    # 1) Different project open -> refuse BEFORE calling save_fn.
+    save_called = False
+
+    def spy_save() -> dict[str, Any]:
+        nonlocal save_called
+        save_called = True
+        return {"ok": True}
+
+    diff_res = tracker.prepare_save_handoff(
+        flp,
+        save_fn=spy_save,
+        wait_sec=0.05,
+        poll_interval=0.01,
+        fl_running=True,
+        fl_title="UnrelatedSong.flp - FL Studio 2026",
+    )
+    assert save_called is False, "save_fn must NOT be called when a different project is open"
+    assert diff_res["ok"] is False
+    assert diff_res["saved_to_disk"] is False
+    assert diff_res["changed"] is False
+    assert diff_res["error"] == "different_project_open"
+    assert diff_res["sync"]["state"] == "different_project"
+
+    # 2) Project is already disk_ahead and save produces changed=False -> preserve disk_ahead=True!
+    _write_flp(flp, b"v2-offline")
+    tracker.record_disk_commit(flp, version_id="v0002", summary="Offline bassline")
+    ahead_res = tracker.prepare_save_handoff(
+        flp,
+        save_fn=lambda: {"ok": True},
+        wait_sec=0.02,
+        poll_interval=0.01,
+        fl_running=True,
+        fl_title="TargetBeat.flp - FL Studio 2026",
+    )
+    assert ahead_res["ok"] is False
+    assert ahead_res["saved_to_disk"] is False
+    assert ahead_res["changed"] is False
+    assert ahead_res["sync"]["state"] == "disk_ahead"
+    rec = tracker.get_record(flp)
+    assert rec is not None and rec["disk_ahead"] is True
+    assert rec["live_version_id"] == "v0001"
+
+    # 3) fl_running=False and changed=False -> preserve disk_ahead=True and return ok=False!
+    closed_res = tracker.prepare_save_handoff(
+        flp,
+        save_fn=lambda: {"ok": True},
+        wait_sec=0.02,
+        poll_interval=0.01,
+        fl_running=False,
+    )
+    assert closed_res["ok"] is False
+    assert closed_res["saved_to_disk"] is False
+    assert closed_res["changed"] is False
+    assert tracker.get_record(flp)["disk_ahead"] is True
+
+    # 4) fl_dirty and changed=False -> do not record clean baseline, return ok=False!
+    tracker.mark_reloaded(flp)
+    dirty_res = tracker.prepare_save_handoff(
+        flp,
+        save_fn=lambda: {"ok": True},
+        wait_sec=0.02,
+        poll_interval=0.01,
+        fl_running=True,
+        fl_title="TargetBeat.flp* - FL Studio 2026",
+    )
+    assert dirty_res["ok"] is False
+    assert dirty_res["saved_to_disk"] is False
+    assert dirty_res["changed"] is False
+    assert dirty_res["sync"]["state"] == "fl_dirty"
+
+    # 5) wait_sec is clamped to 60.0s inside prepare_save_handoff.
+    clock = [100.0]
+
+    def fake_monotonic() -> float:
+        return clock[0]
+
+    def fake_sleep(sec: float) -> None:
+        clock[0] += sec
+
+    monkeypatch.setattr(project_sync.time, "monotonic", fake_monotonic)
+    monkeypatch.setattr(project_sync.time, "sleep", fake_sleep)
+    clamped = tracker.prepare_save_handoff(
+        flp,
+        save_fn=lambda: {"ok": True},
+        wait_sec=9999.0,
+        poll_interval=10.0,
+        fl_running=True,
+        fl_title="TargetBeat.flp - FL Studio 2026",
+    )
+    assert clamped["ok"] is True
+    assert clock[0] - 100.0 == pytest.approx(60.0)
+
+
+def test_execute_reload_handoff_load_confirmation_and_macos_confirm_sec(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """MR2-H4: Reject load_confirmed=False / loaded=False; pass confirm_load_sec=3.0 on running macOS default path."""
+    monkeypatch.setattr(project_sync.sys, "platform", "darwin")
+    monkeypatch.setattr(fl_windows.sys, "platform", "darwin")
+
+    tracker = project_sync.ProjectSyncTracker()
+    flp = _write_flp(tmp_path / "ConfirmMac.flp", b"v1")
+    tracker.record_live_baseline(flp, version_id="v0001")
+    _write_flp(flp, b"v2")
+    tracker.record_disk_commit(flp, version_id="v0002", summary="Arp layer")
+
+    # 1) Custom reopen_fn returning load_confirmed=False -> failure, disk_ahead preserved.
+    res_lc_false = tracker.execute_reload_handoff(
+        flp,
+        fl_running=True,
+        fl_title="ConfirmMac.flp - FL Studio 2026",
+        reopen_fn=lambda _p: {"ok": True, "load_confirmed": False},
+    )
+    assert res_lc_false["ok"] is False
+    assert res_lc_false["reloaded"] is False
+    assert res_lc_false["sync"]["state"] == "disk_ahead"
+    assert tracker.get_record(flp)["disk_ahead"] is True
+
+    # 2) Custom reopen_fn returning loaded=False -> failure, disk_ahead preserved.
+    res_loaded_false = tracker.execute_reload_handoff(
+        flp,
+        fl_running=True,
+        fl_title="ConfirmMac.flp - FL Studio 2026",
+        reopen_fn=lambda _p: {"ok": True, "loaded": False},
+    )
+    assert res_loaded_false["ok"] is False
+    assert res_loaded_false["reloaded"] is False
+    assert res_loaded_false["sync"]["state"] == "disk_ahead"
+    assert tracker.get_record(flp)["disk_ahead"] is True
+
+    # 3) Default fl_windows.reopen_project_in_fl on running macOS passes confirm_load_sec=3.0.
+    seen_kwargs: list[dict[str, Any]] = []
+    next_reply: dict[str, Any] = {"ok": True, "triggered": True, "load_confirmed": None}
+
+    def fake_default_reopen(path: Path, *, wait_load_sec: float = 0.0, confirm_load_sec: float = 0.0) -> dict[str, Any]:
+        seen_kwargs.append({"path": path, "wait_load_sec": wait_load_sec, "confirm_load_sec": confirm_load_sec})
+        return dict(next_reply)
+
+    monkeypatch.setattr(fl_windows, "reopen_project_in_fl", fake_default_reopen)
+
+    # 3a) Unconfirmed (load_confirmed=None) -> do NOT call mark_reloaded, keep disk_ahead.
+    unconf = tracker.execute_reload_handoff(
+        flp, fl_running=True, fl_title="ConfirmMac.flp - FL Studio 2026",
+    )
+    assert seen_kwargs[-1]["confirm_load_sec"] == pytest.approx(3.0)
+    assert unconf["reloaded"] is False
+    assert unconf["manual_reload_required"] is True
+    assert unconf["sync"]["state"] == "disk_ahead"
+    assert tracker.get_record(flp)["disk_ahead"] is True
+
+    # 3b) Explicit load error (load_confirmed=False) -> ok=False, reloaded=False, keep disk_ahead.
+    next_reply = {"ok": True, "triggered": True, "load_confirmed": False}
+    err_res = tracker.execute_reload_handoff(
+        flp, fl_running=True, fl_title="ConfirmMac.flp - FL Studio 2026",
+    )
+    assert err_res["ok"] is False
+    assert err_res["reloaded"] is False
+    assert err_res["sync"]["state"] == "disk_ahead"
+    assert tracker.get_record(flp)["disk_ahead"] is True
+
+    # 3c) Confirmed (load_confirmed=True) -> marks reloaded and transitions to in_sync!
+    next_reply = {"ok": True, "triggered": True, "load_confirmed": True}
+    ok_res = tracker.execute_reload_handoff(
+        flp, fl_running=True, fl_title="ConfirmMac.flp - FL Studio 2026",
+    )
+    assert ok_res["ok"] is True
+    assert ok_res["reloaded"] is True
+    assert ok_res["manual_reload_required"] is False
+    assert ok_res["sync"]["state"] == "in_sync"
+    assert tracker.get_record(flp)["disk_ahead"] is False
+
+
+def test_posix_win32_simulation_and_linux_auto_reopen_gating(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """MR2-M3 & MR2-M4: POSIX win32 simulation uses PureWindowsPath & ntpath.normpath; Linux disables auto-reopen."""
+    # 1) Simulate POSIX running with sys.platform == 'win32' (scoped so os.name restores immediately).
+    with monkeypatch.context() as mp:
+        mp.setattr(project_sync.sys, "platform", "win32")
+        mp.setattr(project_sync.os, "name", "posix")
+        pure = project_sync._pure_path(r"C:\Studio\Projects\DarkTrap.flp")
+        k1 = project_sync._project_key(r"C:\Studio\Sub\..\Projects\DarkTrap.flp")
+        k2 = project_sync._project_key("c:/studio/projects/darktrap.flp")
+    assert pure.name == "DarkTrap.flp"
+    assert pure.stem == "DarkTrap"
+    assert pure.suffix == ".flp"
+    assert k1 == k2 == "c:/studio/projects/darktrap.flp"
+
+    # 2) Linux disables auto-reopen regardless of whether FL is running or closed.
+    monkeypatch.setattr(project_sync.sys, "platform", "linux")
+    monkeypatch.setattr(fl_windows.sys, "platform", "linux")
+
+    tracker = project_sync.ProjectSyncTracker()
+    flp = _write_flp(tmp_path / "LinuxBeat.flp", b"v1")
+    st_closed = tracker.get_sync_status(flp, fl_running=False)
+    assert st_closed["state"] == "fl_closed"
+    assert st_closed["can_auto_reopen"] is False
+    assert st_closed["reload_guidance"]["can_trigger_directly"] is False
+    assert st_closed["reload_guidance"]["method"] == "unsupported"
+
+    called: list[Path] = []
+    rel = tracker.execute_reload_handoff(
+        flp,
+        fl_running=False,
+        reopen_fn=lambda p: (called.append(p), {"ok": True})[1],
+    )
+    assert called == [], "Linux must never invoke auto-reopen"
+    assert rel["reloaded"] is False
+    assert rel["manual_reload_required"] is True
+    assert rel["reload_guidance"]["can_trigger_directly"] is False
+    assert "Windows" not in rel["hint"]
+
+
+def test_sync_tools_reject_non_flp_suffix_and_cap_wait_sec(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """MR2-L4 & MR1-L3: Reject non-.flp files in _resolve_sync_path and cap wait_sec to [0, 60]."""
+    from anyio import run
+    from mcp.client import Client
+
+    from fl_studio_mcp import server as server_mod
+    from fl_studio_mcp.tools import project as project_tools
+
+    txt = tmp_path / "notes.txt"
+    txt.write_text("not an flp", encoding="utf-8")
+    flp = _write_flp(tmp_path / "Valid.flp", b"FLhd-v1")
+
+    with pytest.raises(ValueError, match=r"\.flp"):
+        project_tools._resolve_sync_path(str(txt), mode="read")
+
+    # Live-resolved non-.flp path is rejected too.
+    monkeypatch.setattr(project_tools, "_resolve_project_path", lambda _p: (str(txt), None))
+    with pytest.raises(ValueError, match=r"\.flp"):
+        project_tools._resolve_sync_path(None, mode="read")
+
+    # Via MCP surface: non-.flp rejected and wait_sec > 60 rejected by schema Field(ge=0.0, le=60.0).
+    monkeypatch.setenv("FLMCP_TOOLSETS", "compact")
+    monkeypatch.delenv("FLMCP_DISABLE_TOOLS", raising=False)
+    monkeypatch.setattr(project_sync, "_is_fl_running", lambda: True)
+    monkeypatch.setattr(project_sync, "_read_fl_title", lambda: "Valid.flp - FL Studio 2026")
+
+    async def exercise() -> None:
+        async with Client(server_mod.build_app()) as client:
+            bad_ext = await client.call_tool(
+                "fl_flp", {"action": "sync_status", "args": {"project_path": str(txt)}},
+            )
+            assert bad_ext.is_error
+            assert ".flp" in bad_ext.content[0].text
+
+            bad_wait = await client.call_tool(
+                "fl_flp",
+                {
+                    "action": "sync_handoff",
+                    "args": {"mode": "save_and_prepare", "project_path": str(flp), "wait_sec": 61.0},
+                },
+            )
+            assert bad_wait.is_error
+
+            neg_wait = await client.call_tool(
+                "fl_flp",
+                {
+                    "action": "sync_handoff",
+                    "args": {"mode": "save_and_prepare", "project_path": str(flp), "wait_sec": -0.5},
+                },
+            )
+            assert neg_wait.is_error
+
+    run(exercise)

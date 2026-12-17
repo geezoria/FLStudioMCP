@@ -467,3 +467,182 @@ def test_packages_keep_heavy_audio_imports_lazy():
     res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert res.returncode == 0, f"stdout={res.stdout!r} stderr={res.stderr!r}"
     assert res.stdout.strip() == "OK"
+
+
+def test_monkeypatch_get_tx_manager_propagates_across_project_submodules(monkeypatch, tmp_path):
+    """MR1-M1: Monkeypatching `project.get_tx_manager` propagates to `_helpers`, `_flp_ops`, and `_tx_versions`."""
+    flp = tmp_path / "song.flp"
+    flp.write_bytes(b"FLhd")
+    calls: list[str] = []
+
+    class PatchedMgr:
+        def __init__(self) -> None:
+            self._lock = threading.RLock()
+            self._txs: dict[str, Any] = {
+                "tx-mp": SimpleNamespace(tx_id="tx-mp", path=flp, label="mp", ops=[]),
+            }
+
+        def begin(self, path: Any, **kw: Any) -> dict[str, Any]:
+            calls.append("begin")
+            return {"ok": True, "tx_id": "tx-mp"}
+
+        def queue(self, tx_id: str, op: str, **payload: Any) -> dict[str, Any]:
+            calls.append("queue")
+            return {"ok": True, "tx_id": tx_id, "op": op, "queued": 1}
+
+        def preview(self, tx_id: str) -> dict[str, Any]:
+            calls.append("preview")
+            return {"ok": True, "tx_id": tx_id}
+
+        def commit(self, tx_id: str, **kw: Any) -> dict[str, Any]:
+            calls.append("commit")
+            return {"ok": True, "tx_id": tx_id, "version_id": "v0002"}
+
+        def abort(self, tx_id: str) -> dict[str, Any]:
+            calls.append("abort")
+            return {"ok": True, "tx_id": tx_id, "discarded_ops": 0}
+
+        def list_versions(self, path: Any) -> dict[str, Any]:
+            calls.append("list_versions")
+            return {"ok": True, "head": "v0002", "versions": []}
+
+        def diff_versions(self, path: Any, a: str, b: str) -> dict[str, Any]:
+            calls.append("diff_versions")
+            return {"ok": True, "version_a": a, "version_b": b}
+
+        def rollback(self, path: Any, version_id: str, **kw: Any) -> dict[str, Any]:
+            calls.append("rollback")
+            return {"ok": True, "version_id": version_id}
+
+        def summary(self, tx_id: str) -> dict[str, Any]:
+            calls.append("summary")
+            return {"tx_id": tx_id, "project_path": str(flp), "op_count": 0, "ops": {}}
+
+    patched_mgr = PatchedMgr()
+    monkeypatch.setattr(project_tools, "get_tx_manager", lambda: patched_mgr)
+    monkeypatch.setattr(project_tools, "_changed_flag_check", lambda: None)
+    monkeypatch.setattr(
+        project_tools,
+        "song_arranger",
+        SimpleNamespace(arrange_song_from_blueprint=lambda *a, **k: {"ok": True, "tx_id": "tx-mp", "committed": False}),
+    )
+
+    reg = _register_project()
+    assert project_tools._tx_is_open("tx-mp") is True
+    assert project_tools._tx_summary("tx-mp")["tx_id"] == "tx-mp"
+    project_tools._guard_tx_paths("tx-mp", mode="read")
+
+    assert reg.tools["project_tx_begin"](project_path=str(flp))["tx_id"] == "tx-mp"
+    assert reg.tools["project_tx_queue"](tx_id="tx-mp", op="set_tempo", payload={"tempo": 128})["ok"] is True
+    assert reg.tools["project_tx_preview"](tx_id="tx-mp")["ok"] is True
+    assert reg.tools["project_tx_commit"](tx_id="tx-mp")["version_id"] == "v0002"
+    assert reg.tools["project_tx_abort"](tx_id="tx-mp")["ok"] is True
+    assert reg.tools["project_versions"](project_path=str(flp))["head"] == "v0002"
+    assert reg.tools["project_version_diff"](project_path=str(flp), version_a="v0001", version_b="v0002")["ok"] is True
+    assert reg.tools["project_version_rollback"](project_path=str(flp), version_id="v0001")["ok"] is True
+    assert reg.tools["project_arrange_song"](project_path=str(flp), commit=True)["committed"] is True
+
+    assert calls == [
+        "summary",
+        "begin",
+        "queue",
+        "preview",
+        "commit",
+        "abort",
+        "list_versions",
+        "diff_versions",
+        "rollback",
+        "commit",
+    ]
+
+
+def test_monkeypatch_flp_transaction_dynamic_dispatch_targets(monkeypatch, tmp_path):
+    """MR1-M2: Monkeypatching time, _is_tx_expired, _rehydrate_ops, _summarize_ops,
+    compile_transaction, preview_transaction, _fl_has_unsaved_changes, and _run_reopen
+    on `flp_transaction` dynamically dispatches across `_persistence`, `_ops`, and `_manager`."""
+    flp = _make_tiny_flp(tmp_path / "dyn_tx.flp")
+    hits: list[str] = []
+
+    # 1) _Transaction.created_at uses _pkg().time.time().
+    fake_time = SimpleNamespace(time=lambda: 123456.75, monotonic=time.monotonic, sleep=time.sleep)
+    monkeypatch.setattr(flp_transaction, "time", fake_time)
+    mgr = flp_transaction.FlpTransactionManager(persist_pending=False)
+    tx_id = mgr.begin(flp, label="ts-test")["tx_id"]
+    assert mgr._txs[tx_id].created_at == 123456.75
+    mgr.queue(tx_id, "set_tempo", tempo=132.0)
+
+    # 2) summary() dispatches _summarize_ops through _pkg().
+    orig_summarize = flp_transaction._summarize_ops
+
+    def spy_summarize(ops: list[dict[str, Any]]) -> tuple[dict[str, int], list[str]]:
+        hits.append("_summarize_ops")
+        return orig_summarize(ops)
+
+    monkeypatch.setattr(flp_transaction, "_summarize_ops", spy_summarize)
+    assert mgr.summary(tx_id)["op_count"] == 1
+
+    # 3) _compile() and preview() dispatch compile_transaction and preview_transaction through _pkg().
+    orig_compile = flp_transaction.compile_transaction
+    orig_preview = flp_transaction.preview_transaction
+
+    def spy_compile(tx: Any, workdir: Path) -> Any:
+        hits.append("compile_transaction")
+        return orig_compile(tx, workdir)
+
+    def spy_preview(tx: Any, *, compile_fn: Any = None) -> dict[str, Any]:
+        hits.append("preview_transaction")
+        return orig_preview(tx, compile_fn=compile_fn or orig_compile)
+
+    monkeypatch.setattr(flp_transaction, "compile_transaction", spy_compile)
+    monkeypatch.setattr(flp_transaction, "preview_transaction", spy_preview)
+    assert mgr.preview(tx_id)["ok"] is True
+
+    # 4) commit() dispatches _fl_has_unsaved_changes and _run_reopen through _pkg().
+    def spy_unsaved(fn: Any) -> tuple[bool, str | None]:
+        hits.append("_fl_has_unsaved_changes")
+        return False, None
+
+    def spy_reopen(fn: Any, path: Path) -> tuple[bool | None, str, bool]:
+        hits.append("_run_reopen")
+        return True, "patched reopen", True
+
+    monkeypatch.setattr(flp_transaction, "_fl_has_unsaved_changes", spy_unsaved)
+    monkeypatch.setattr(flp_transaction, "_run_reopen", spy_reopen)
+    com = mgr.commit(tx_id)
+    assert com["ok"] is True and com["reloaded"] is True and com["reload_note"] == "patched reopen"
+
+    # 5) _rehydrate_pending_tx dispatches _is_tx_expired and _rehydrate_ops through _pkg().
+    row = {
+        "tx_id": "tx-rehyd",
+        "path": str(flp),
+        "base_sha256": flp_transaction._sha256_file(flp),
+        "created_at": 123456.75,
+        "beats_per_bar": 4.0,
+        "ops": [{"op": "set_tempo", "payload": {"tempo": 140.0}}],
+    }
+
+    def spy_expired(created_at: float, *, now: float | None = None) -> bool:
+        hits.append("_is_tx_expired")
+        return False
+
+    orig_rehydrate = flp_transaction._rehydrate_ops
+
+    def spy_rehydrate_ops(raw_ops: Any, *, beats_per_bar: float, base_version: Any) -> Any:
+        hits.append("_rehydrate_ops")
+        return orig_rehydrate(raw_ops, beats_per_bar=beats_per_bar, base_version=base_version)
+
+    monkeypatch.setattr(flp_transaction, "_is_tx_expired", spy_expired)
+    monkeypatch.setattr(flp_transaction, "_rehydrate_ops", spy_rehydrate_ops)
+    outcome, rehydrated = mgr._rehydrate_pending_tx(row, now=123460.0)
+    assert outcome == "ok" and rehydrated is not None
+
+    for expected in (
+        "_summarize_ops",
+        "preview_transaction",
+        "compile_transaction",
+        "_fl_has_unsaved_changes",
+        "_run_reopen",
+        "_is_tx_expired",
+        "_rehydrate_ops",
+    ):
+        assert expected in hits, f"Expected dynamic dispatch through flp_transaction for {expected}; got {hits!r}"

@@ -160,6 +160,11 @@ def _guard_channel_specs(channels: list[dict[str, Any]] | None) -> None:
         patch_path = ch.get("patch_path")
         if patch_path is not None and (not isinstance(patch_path, str) or patch_path != ""):
             pkg.path_guard.guard_path(patch_path, mode="read", purpose="channel patch", allow_missing=True)
+        graft = ch.get("patch_graft")
+        if isinstance(graft, dict):
+            graft_sample = graft.get("sample_path")
+            if graft_sample is not None and (not isinstance(graft_sample, str) or graft_sample != ""):
+                pkg._guard_fl_macro_or_path(graft_sample, mode="read", purpose="graft sample")
 
 
 def _guard_mixer_chains(mixer_chains: dict[str, Any] | None) -> None:
@@ -183,7 +188,7 @@ def _guard_tx_paths(tx_id: str, *, mode: Literal["read", "write"]) -> None:
     cannot preview or commit outside the active allowlist.
     """
     pkg = _pkg()
-    mgr = get_tx_manager()
+    mgr = pkg.get_tx_manager()
     with mgr._lock:
         tx = mgr._txs.get(tx_id)
         if tx is None:
@@ -209,6 +214,11 @@ def _guard_tx_paths(tx_id: str, *, mode: Literal["read", "write"]) -> None:
             sample_path = payload.get("sample_path")
             if sample_path is not None and (not isinstance(sample_path, str) or sample_path != ""):
                 pkg._guard_fl_macro_or_path(sample_path, mode="read", purpose=f"{op or 'tx'} sample")
+        graft = payload.get("patch_graft")
+        if isinstance(graft, dict):
+            graft_sample = graft.get("sample_path")
+            if graft_sample is not None and (not isinstance(graft_sample, str) or graft_sample != ""):
+                pkg._guard_fl_macro_or_path(graft_sample, mode="read", purpose="graft sample")
 
 
 # ---------------------------------------------------------------------------

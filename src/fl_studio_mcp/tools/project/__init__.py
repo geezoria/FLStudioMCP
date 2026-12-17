@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 from typing import Any, Callable
 
 from ... import (
@@ -174,6 +175,8 @@ def _resolve_sync_path(
     """Guard an explicit `project_path` or gracefully resolve FL Studio's open project path."""
     guarded = _guard_optional_path(project_path, mode=mode, purpose="project")  # type: ignore[arg-type]
     if guarded is not None:
+        if Path(guarded).suffix.lower() != ".flp":
+            raise ValueError(f"Expected a .flp project path for sync, got {guarded!r}")
         return guarded, None
     try:
         resolved, err = _resolve_project_path(None)
@@ -182,6 +185,8 @@ def _resolve_sync_path(
         resolved, err = None, {"ok": False, "error": "project_path_unresolved", "detail": str(exc)}
     if resolved:
         path_guard.guard_path(resolved, mode=mode, purpose="project", allow_missing=True)  # type: ignore[arg-type]
+        if Path(resolved).suffix.lower() != ".flp":
+            raise ValueError(f"Expected a .flp project path for sync, got {resolved!r}")
         return resolved, None
     ps = _helpers._mod("project_sync")
     running = bool(ps._is_fl_running()) if hasattr(ps, "_is_fl_running") else False
