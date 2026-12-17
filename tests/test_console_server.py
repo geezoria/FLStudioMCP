@@ -497,3 +497,489 @@ def test_cli_http_and_console_argument_parsing(monkeypatch, capsys):
     assert cli.main(["--http", "--host", "0.0.0.0"]) == 2
     err = capsys.readouterr().err
     assert "non-loopback" in err
+
+
+# --------------------------------------------------------------------------- Wave WF-2 Security & Hardening Tests
+
+
+def test_build_app_toolsets_param_does_not_mutate_os_environ(monkeypatch):
+    """WR1-M4: server.build_app(toolsets='all') must not touch process-global os.environ."""
+    import os
+    from anyio import run
+    from mcp.client import Client
+
+    monkeypatch.setenv("FLMCP_TOOLSETS", "compact")
+    monkeypatch.delenv("FLMCP_DISABLE_TOOLS", raising=False)
+
+    app_all = server.build_app(toolsets="all")
+    assert os.environ.get("FLMCP_TOOLSETS") == "compact"
+
+    app_default = server.build_app()
+    assert os.environ.get("FLMCP_TOOLSETS") == "compact"
+
+    async def _list_names(app: Any) -> set[str]:
+        async with Client(app) as client:
+            return {t.name for t in (await client.list_tools()).tools}
+
+    all_names = run(_list_names, app_all)
+    default_names = run(_list_names, app_default)
+    assert "project_sync_handoff" in all_names
+    assert "plugin_patch_morph" in all_names
+    assert "fl_flp" in default_names and len(default_names) == 15
+
+    with pytest.raises(ValueError, match="toolsets"):
+        server.build_app(toolsets=123)  # type: ignore[arg-type]
+
+
+def test_argument_level_allowlist_guards_and_project_pinning(tmp_path):
+    """WR1-H1 & WR1-H4: Enforce strict argument guards across flat & compact calls and project pinning."""
+    pinned = tmp_path / "Pinned.flp"
+    pinned.write_bytes(b"FLhd")
+    other = tmp_path / "Other.flp"
+    other.write_bytes(b"FLhd")
+    txt = tmp_path / "notes.txt"
+    txt.write_text("hi", encoding="utf-8")
+
+    # 1. project_sync_handoff / fl_flp.sync_handoff: allow only status/reload_after_edit/mark_reloaded & reject allow_restart.
+    for mode in ("status", "reload_after_edit", "mark_reloaded"):
+        assert console_server.is_action_allowed(
+            "project_sync_handoff", {"mode": mode, "project_path": str(pinned)}, pinned_project_path=pinned,
+        )
+        assert console_server.is_action_allowed(
+            "fl_flp",
+            {"action": "sync_handoff", "args": {"mode": mode, "project_path": str(pinned)}},
+            pinned_project_path=pinned,
+        )
+    assert not console_server.is_action_allowed("project_sync_handoff", {"mode": "save_and_prepare"})
+    assert not console_server.is_action_allowed(
+        "fl_flp", {"action": "sync_handoff", "args": {"mode": "save_and_prepare"}},
+    )
+    assert not console_server.is_action_allowed(
+        "project_sync_handoff", {"mode": "reload_after_edit", "allow_restart": True},
+    )
+    assert not console_server.is_action_allowed(
+        "fl_flp", {"action": "sync_handoff", "args": {"mode": "reload_after_edit", "allow_restart": True}},
+    )
+
+    # 2. fl_rollback / fl_project.rollback: require 1 <= steps <= 10, reject allow_global_undo=True & entry_id.
+    assert console_server.is_action_allowed("fl_rollback", {"steps": 1, "dry_run": False})
+    assert console_server.is_action_allowed("fl_project", {"action": "rollback", "args": {"steps": 10}})
+    for bad_rb in (
+        {"steps": 0},
+        {"steps": -2},
+        {"steps": 11},
+        {"steps": True},
+        {"steps": 1, "allow_global_undo": True},
+        {"entry_id": 1},
+    ):
+        assert not console_server.is_action_allowed("fl_rollback", bad_rb), bad_rb
+        assert not console_server.is_action_allowed("fl_project", {"action": "rollback", "args": bad_rb}), bad_rb
+
+    # 3. Project-scoped tools validate .flp suffix and pinned_project_path.
+    assert console_server.is_action_allowed(
+        "project_version_rollback",
+        {"project_path": str(pinned), "version_id": "v0001"},
+        pinned_project_path=pinned,
+    )
+    assert not console_server.is_action_allowed(
+        "project_version_rollback",
+        {"project_path": str(other), "version_id": "v0001"},
+        pinned_project_path=pinned,
+    )
+    assert not console_server.is_action_allowed(
+        "project_version_diff",
+        {"project_path": str(txt), "version_a": "v0001", "version_b": "v0002"},
+    )
+    assert not console_server.is_action_allowed(
+        "project_sync_status",
+        {"project_path": str(other)},
+        pinned_project_path=pinned,
+    )
+    assert not console_server.is_action_allowed(
+        "fl_flp",
+        {"action": "sync_status", "args": {"flp_path": str(other)}},
+        pinned_project_path=pinned,
+    )
+
+    # 4. plugin_patch_morph / fl_plugins.patch_morph: ONLY action='morph' with valid t/alpha and bool dry_run.
+    assert console_server.is_action_allowed(
+        "plugin_patch_morph",
+        {"action": "morph", "snapshot_a": "a", "snapshot_b": "b", "t": 0.5, "dry_run": False},
+    )
+    assert console_server.is_action_allowed(
+        "fl_plugins",
+        {"action": "patch_morph", "args": {"action": "morph", "alpha": 0.25, "dry_run": True}},
+    )
+    for bad_morph in (
+        {"action": "snapshot", "name": "evil"},
+        {"action": "restore", "name": "a"},
+        {"action": "mutate", "amount": 0.5},
+        {"action": "list"},
+        {"action": "morph", "t": 1.5},
+        {"action": "morph", "alpha": -0.1},
+        {"action": "morph", "t": True},
+        {"action": "morph", "dry_run": "false"},
+    ):
+        assert not console_server.is_action_allowed("plugin_patch_morph", bad_morph), bad_morph
+        assert not console_server.is_action_allowed(
+            "fl_plugins", {"action": "patch_morph", "args": bad_morph},
+        ), bad_morph
+
+    # Live loopback enforcement of pinned_project_path on POST /api/action.
+    with console_server.ConsoleServer(
+        port=0,
+        project_path=str(pinned),
+        dispatcher=lambda n, a: {"ok": True, "n": n},
+        state_provider=lambda pp: _sample_state(project_path=pp),
+    ) as srv:
+        st_other, _, raw_other = _http_request(
+            f"{srv.url}api/action",
+            method="POST",
+            headers={"Content-Type": "application/json", "X-FLMCP-Token": srv.token},
+            body=json.dumps({
+                "name": "project_version_rollback",
+                "arguments": {"project_path": str(other), "version_id": "v0001"},
+            }).encode("utf-8"),
+        )
+        assert st_other == 403 and json.loads(raw_other)["error"] == "action_not_allowed"
+
+        st_pin, _, raw_pin = _http_request(
+            f"{srv.url}api/action",
+            method="POST",
+            headers={"Content-Type": "application/json", "X-FLMCP-Token": srv.token},
+            body=json.dumps({
+                "name": "project_version_rollback",
+                "arguments": {"project_path": str(pinned), "version_id": "v0001"},
+            }).encode("utf-8"),
+        )
+        assert st_pin == 200 and json.loads(raw_pin)["ok"] is True
+
+
+def test_http_hardening_fetch_site_query_guards_csp_methods_and_drain(tmp_path, monkeypatch):
+    """WR1-M1, WR1-M4, WR1-L3: Sec-Fetch-Site, root query ignore, /api/state .flp + size guard,
+    HTTP CSP header vs meta, unsupported HTTP methods, handler timeout, and monotonic drain cap."""
+    project_file = tmp_path / "Pinned.flp"
+    project_file.write_bytes(b"FLhd")
+    other_file = tmp_path / "Other.flp"
+    other_file.write_bytes(b"FLhd")
+    txt_file = tmp_path / "readme.txt"
+    txt_file.write_text("not an flp", encoding="utf-8")
+
+    seen_paths: list[str | None] = []
+
+    def provider(pp: str | None) -> dict[str, Any]:
+        seen_paths.append(pp)
+        return _sample_state(project_path=pp)
+
+    # Handler timeout is set to 10s, and _drain_oversized_body enforces a 1s monotonic deadline.
+    assert console_server._ConsoleRequestHandler.timeout == 10.0
+
+    clock = [100.0]
+    reads = [0]
+    shutdown_calls: list[int] = []
+
+    class _FakeConn:
+        def settimeout(self, _t: float) -> None:
+            pass
+
+        def shutdown(self, how: int) -> None:
+            shutdown_calls.append(how)
+
+    class _SlowRfile:
+        def read(self, _n: int) -> bytes:
+            reads[0] += 1
+            clock[0] += 0.35
+            return b"x"
+
+    fake_handler = console_server._ConsoleRequestHandler.__new__(console_server._ConsoleRequestHandler)
+    fake_handler.connection = _FakeConn()
+    fake_handler.rfile = _SlowRfile()
+    monkeypatch.setattr(console_server.time, "monotonic", lambda: clock[0])
+    fake_handler._drain_oversized_body(console_server.MAX_BODY_BYTES * 2)
+    assert 1 <= reads[0] <= 4
+    assert clock[0] - 100.0 <= 1.5
+    assert len(shutdown_calls) == 1
+    monkeypatch.undo()
+
+    with console_server.ConsoleServer(
+        port=0,
+        project_path=str(project_file),
+        dispatcher=lambda n, a: {"ok": True},
+        state_provider=provider,
+    ) as srv:
+        # 1. Cross-site Sec-Fetch-Site on GET / -> 403.
+        for bad_site in ("cross-site", "same-site", "evil"):
+            st, hdrs, body = _http_request(srv.url, headers={"Sec-Fetch-Site": bad_site})
+            assert st == 403, (bad_site, st)
+            assert json.loads(body)["error"] == "forbidden_fetch_site"
+            assert hdrs["x-content-type-options"] == "nosniff"
+
+        # Same-origin / none Sec-Fetch-Site allowed + HTTP CSP header vs <meta> CSP!
+        for ok_site in ("none", "same-origin"):
+            st, hdrs, body = _http_request(srv.url, headers={"Sec-Fetch-Site": ok_site})
+            assert st == 200
+            http_csp = hdrs["content-security-policy"]
+            assert "frame-ancestors 'none'" in http_csp
+            assert "base-uri 'none'" in http_csp
+            assert "form-action 'none'" in http_csp
+            html = body.decode("utf-8")
+            assert session_console.CONSOLE_STANDALONE_CSP_META in html
+            meta_tag = re.search(r'<meta http-equiv="Content-Security-Policy"[^>]+>', html)
+            assert meta_tag is not None and "frame-ancestors" not in meta_tag.group(0)
+
+        # 2. Unauthenticated GET / ignores ?project_path= override!
+        seen_paths.clear()
+        q = urllib.parse.urlencode({"project_path": str(other_file)})
+        st, _, _ = _http_request(f"{srv.url}?{q}")
+        assert st == 200
+        assert seen_paths == [str(project_file.resolve())]
+
+        # 3. Authenticated GET /api/state rejects non-.flp and oversized > 256 MiB files.
+        st_txt, _, raw_txt = _http_request(
+            f"{srv.url}api/state?{urllib.parse.urlencode({'project_path': str(txt_file)})}",
+            headers={"X-FLMCP-Token": srv.token},
+        )
+        assert st_txt == 400 and ".flp" in json.loads(raw_txt)["error"]
+
+        real_stat = Path.stat
+
+        def _huge_stat(self: Path, *a: Any, **kw: Any) -> Any:
+            st_res = real_stat(self, *a, **kw)
+            if self.name == "Other.flp":
+                from types import SimpleNamespace
+
+                return SimpleNamespace(st_size=console_server.MAX_FLP_FILE_BYTES + 1, st_mode=st_res.st_mode)
+            return st_res
+
+        monkeypatch.setattr(Path, "stat", _huge_stat)
+        st_big, _, raw_big = _http_request(
+            f"{srv.url}api/state?{urllib.parse.urlencode({'project_path': str(other_file)})}",
+            headers={"X-FLMCP-Token": srv.token},
+        )
+        assert st_big == 400 and "256 MiB" in json.loads(raw_big)["error"]
+        monkeypatch.setattr(Path, "stat", real_stat)
+
+        # 4. HEAD, PUT, DELETE, PATCH, TRACE enforce Host/Origin and emit _SECURITY_HEADERS.
+        for method in ("HEAD", "PUT", "DELETE", "PATCH", "TRACE"):
+            # Bad Host -> 403 + security headers
+            conn = http.client.HTTPConnection("127.0.0.1", srv.port, timeout=5)
+            try:
+                conn.putrequest(method, "/api/action", skip_host=True)
+                conn.putheader("Host", "evil.example")
+                conn.endheaders()
+                resp = conn.getresponse()
+                resp.read()
+                assert resp.status == 403, (method, resp.status)
+                assert resp.getheader("X-Frame-Options") == "DENY"
+                assert resp.getheader("X-Content-Type-Options") == "nosniff"
+            finally:
+                conn.close()
+
+            # Valid Host -> 405 (or 501 for TRACE) + security headers
+            conn = http.client.HTTPConnection("127.0.0.1", srv.port, timeout=5)
+            try:
+                conn.putrequest(method, "/api/action")
+                conn.endheaders()
+                resp = conn.getresponse()
+                resp.read()
+                expected_status = 501 if method == "TRACE" else 405
+                assert resp.status == expected_status, (method, resp.status)
+                assert resp.getheader("X-Frame-Options") == "DENY"
+                assert resp.getheader("X-Content-Type-Options") == "nosniff"
+            finally:
+                conn.close()
+
+        # 5. Post-action refresh preserves action's project_path when server is unpinned!
+    seen_refresh: list[str | None] = []
+    with console_server.ConsoleServer(
+        port=0,
+        project_path=None,
+        dispatcher=lambda n, a: {"ok": True},
+        state_provider=lambda pp: (seen_refresh.append(pp), _sample_state(project_path=pp))[1],
+    ) as unpinned_srv:
+        st_act, _, raw_act = _http_request(
+            f"{unpinned_srv.url}api/action",
+            method="POST",
+            headers={"Content-Type": "application/json", "X-FLMCP-Token": unpinned_srv.token},
+            body=json.dumps({
+                "name": "project_sync_status",
+                "arguments": {"project_path": str(other_file)},
+            }).encode("utf-8"),
+        )
+        assert st_act == 200
+        assert seen_refresh[-1] is not None and Path(seen_refresh[-1]).resolve() == other_file.resolve()
+        assert Path(json.loads(raw_act)["state"]["project"]["path"]).resolve() == other_file.resolve()
+
+
+def test_collect_console_state_readonly_cross_process_snapshots_and_peer_undo(tmp_path, monkeypatch):
+    """WR1-H4, WR1-M1, WR1-L2: Live cross-process disk snapshots never mutate jobs.json / _SYNC_STATE /
+    telemetry, skip pending-tx rehydration, honor journal TTL, and rollback peer top entry cleanly."""
+    from datetime import datetime, timedelta, timezone
+    from fl_studio_mcp import (
+        action_journal,
+        bridge_client,
+        flp_transaction,
+        job_manager,
+        project_sync,
+        state_store,
+        variations,
+    )
+
+    state_dir = tmp_path / "shared_state"
+    monkeypatch.setenv(state_store.STATE_DIR_ENV, str(state_dir))
+    monkeypatch.setenv(state_store.PERSIST_STATE_ENV, "1")
+    monkeypatch.delenv("FLMCP_JOURNAL_PATH", raising=False)
+    monkeypatch.delenv("FLMCP_JOURNAL_PERSIST", raising=False)
+
+    project_sync.reset_sync_tracker()
+    variations.reset_takes_store()
+    job_manager.reset_job_manager()
+    session_console.clear_telemetry()
+
+    flp = tmp_path / "CrossProc.flp"
+    flp.write_bytes(b"FLhd-v1")
+
+    # Simulate peer MCP server writing project_sync, takes, running job, and journal (1 expired + 1 fresh).
+    peer_sync = project_sync.ProjectSyncTracker(persist=True, state_dir=state_dir)
+    peer_sync.record_live_baseline(flp, version_id="v0001")
+    flp.write_bytes(b"FLhd-v2")
+    peer_sync.record_disk_commit(flp, version_id="v0002", summary="Peer arrangement")
+
+    peer_takes = variations.TakesStore(persist=True, state_dir=state_dir)
+    peer_takes.register_batch(
+        kind="compose",
+        label="Bassline",
+        takes=[{"label": "Take A", "note_count": 8}, {"label": "Take B", "note_count": 12}],
+    )
+
+    state_store.save_state(
+        "jobs",
+        {
+            "jobs": [
+                {
+                    "job_id": "peer-job-1",
+                    "kind": "render",
+                    "label": "Bounce Stems",
+                    "status": "running",
+                    "progress": 0.42,
+                    "message": "rendering",
+                    "created_at": 1700000000.0,
+                    "elapsed_sec": 3.5,
+                    "run_sec": 3.2,
+                    "cancel_requested": False,
+                }
+            ]
+        },
+        base_dir=state_dir,
+    )
+    jobs_before = (state_dir / "jobs.json").read_text(encoding="utf-8")
+
+    # Write a state-dir journal with one expired (> 7d) entry and one fresh reversible inverse entry.
+    j_path = action_journal.default_state_journal_path()
+    old_ts = (datetime.now(timezone.utc) - timedelta(days=10)).isoformat()
+    fresh_ts = datetime.now(timezone.utc).isoformat()
+    j_path.parent.mkdir(parents=True, exist_ok=True)
+    j_path.write_text(
+        json.dumps({
+            "version": 1,
+            "next_id": 3,
+            "entries": [
+                {
+                    "id": 1,
+                    "timestamp": old_ts,
+                    "tool": "transport_set_tempo",
+                    "args": {"bpm": 120},
+                    "ok": True,
+                    "strategy": "inverse",
+                    "checkpoint": None,
+                    "inverse": ["transport.setTempo", {"bpm": 110}],
+                    "error": None,
+                    "rolled_back": False,
+                    "note": "expired",
+                },
+                {
+                    "id": 2,
+                    "timestamp": fresh_ts,
+                    "tool": "transport_set_tempo",
+                    "args": {"bpm": 140},
+                    "ok": True,
+                    "strategy": "inverse",
+                    "checkpoint": None,
+                    "inverse": ["transport.setTempo", {"bpm": 128}],
+                    "error": None,
+                    "rolled_back": False,
+                    "note": "tempo bump",
+                },
+            ],
+        }),
+        encoding="utf-8",
+    )
+
+    # Ensure offline bridge, and fail loudly if default_manager() or get_job_manager() is ever called on poll!
+    class _OfflineBridge:
+        def is_connected(self) -> bool:
+            return False
+
+    monkeypatch.setattr(bridge_client, "get_client", lambda: _OfflineBridge())
+    monkeypatch.setattr(
+        flp_transaction,
+        "default_manager",
+        lambda *a, **kw: pytest.fail("collect_console_state must use FlpTransactionManager(persist_pending=False)"),
+    )
+    monkeypatch.setattr(
+        job_manager,
+        "get_job_manager",
+        lambda *a, **kw: pytest.fail("collect_console_state must NEVER call get_job_manager() on read-only poll"),
+    )
+    monkeypatch.setattr(project_sync, "_is_fl_running", lambda: True)
+    monkeypatch.setattr(project_sync, "_read_fl_title", lambda: "CrossProc.flp - FL Studio 2026")
+
+    snap = console_server.collect_console_state(str(flp))
+    assert snap["sync"]["state"] == "disk_ahead"
+    assert snap["sync"]["commit_summary"] == "Peer arrangement"
+    assert len(snap["takes"]) == 2
+    assert snap["jobs"] and snap["jobs"][0]["job_id"] == "peer-job-1"
+    assert snap["jobs"][0]["status"] == "running" and snap["jobs"][0]["done"] is False
+    # WR1-L2: Expired entry (#1) filtered out by DEFAULT_JOURNAL_TTL_SEC; only fresh entry (#2) returned.
+    assert [e["id"] for e in snap["journal"]] == [2]
+
+    # Read-only poll MUST NOT mutate jobs.json, global _SYNC_STATE, or global telemetry takes!
+    assert (state_dir / "jobs.json").read_text(encoding="utf-8") == jobs_before
+    assert session_console.get_sync_state() is None
+    assert "takes" not in session_console.latest_telemetry()
+
+    # WR1-H4: POST /api/action for fl_rollback reloads persisted journal & rolls back top peer inverse entry!
+    bridge_calls: list[tuple[str, dict[str, Any]]] = []
+
+    class _FakeBridge:
+        def is_connected(self) -> bool:
+            return False
+
+        def call(self, action: str, **params: Any) -> dict[str, Any]:
+            bridge_calls.append((action, params))
+            return {"ok": True}
+
+    monkeypatch.setattr(action_journal, "get_client", lambda: _FakeBridge())
+    with console_server.ConsoleServer(port=0, project_path=str(flp)) as srv:
+        st, _, raw = _http_request(
+            f"{srv.url}api/action",
+            method="POST",
+            headers={"Content-Type": "application/json", "X-FLMCP-Token": srv.token},
+            body=json.dumps({
+                "name": "fl_rollback",
+                "arguments": {"steps": 1, "dry_run": False},
+            }).encode("utf-8"),
+        )
+        assert st == 200, raw
+        body = json.loads(raw)
+        assert body["ok"] is True
+        assert body["result"]["ok"] is True
+        assert body["result"]["count"] == 1
+        assert bridge_calls == [("transport.setTempo", {"bpm": 128})]
+        # Refreshed console state shows the entry as rolled back!
+        assert "(rolled back)" in body["state"]["journal"][0]["summary"]
+
+    project_sync.reset_sync_tracker()
+    variations.reset_takes_store()
+    job_manager.reset_job_manager()
+    session_console.clear_telemetry()

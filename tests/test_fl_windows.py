@@ -833,14 +833,22 @@ def test_relaunch_fl_project_safely_windows_and_macos(tmp_path, monkeypatch):
     assert posted == [] and popen_calls == []
 
     # Path 4: Close timeout NEVER kills FL and does NOT launch a duplicate.
+    clean_flag = lambda: {"ok": True, "changed": False, "flag": 0}  # noqa: E731
     monkeypatch.setattr(fl_windows, "open_dialogs", lambda: [])
+    monkeypatch.setattr(fl_windows, "_process_image_path", lambda _pid: None)
+    monkeypatch.setattr(fl_windows, "_open_process_sync_handle", lambda _pid: None)
     monkeypatch.setattr(
         fl_windows,
         "_windows",
         lambda _u, parent=None: [(777, fl_windows.MAIN_FORM_CLASS, "MyTrack.flp - FL Studio 2026", 99)],
     )
     monkeypatch.setattr(fl_render, "fl_instance_count", lambda: 1)
-    res_timeout = fl_windows.relaunch_fl_project_safely(flp, allow_restart=True, wait_close_sec=0.0)
+    res_timeout = fl_windows.relaunch_fl_project_safely(
+        flp,
+        allow_restart=True,
+        wait_close_sec=0.0,
+        changed_flag_fn=clean_flag,
+    )
     assert res_timeout["ok"] is False
     assert res_timeout["error"] == "fl_close_timeout"
     assert res_timeout["reloaded"] is False
@@ -863,11 +871,15 @@ def test_relaunch_fl_project_safely_windows_and_macos(tmp_path, monkeypatch):
         allow_restart=True,
         fl_exe=fake_exe,
         wait_close_sec=2.0,
+        changed_flag_fn=clean_flag,
     )
     assert res_ok == {
         "ok": True,
         "reloaded": True,
         "restarted": True,
+        "restart_launched": True,
+        "load_confirmed": None,
+        "executable": str(fake_exe),
         "project_path": str(flp.resolve()),
         "pid": 43210,
     }
@@ -879,6 +891,184 @@ def test_relaunch_fl_project_safely_windows_and_macos(tmp_path, monkeypatch):
         fl_windows.subprocess, "CREATE_NEW_PROCESS_GROUP", 0
     )
     assert run_calls == []
+
+
+def test_relaunch_fl_project_safely_hardened_guards_and_confirmation(tmp_path, monkeypatch):
+    """WR1-C1 & WR1-H3: Verify multi-instance, #32770 dialog, different project, fail-closed changedFlag,
+    pre-close exe verification, FL64 (scaled).exe, PID wait, grace sleep, and relaunch confirmation."""
+    from types import SimpleNamespace
+    from fl_studio_mcp import fl_render
+
+    target_flp = tmp_path / "Target.flp"
+    target_flp.write_bytes(b"FLhd")
+    scaled_exe = tmp_path / "FL64 (scaled).exe"
+    scaled_exe.write_bytes(b"MZ")
+
+    posted: list[tuple[int, int, int, int]] = []
+    popen_calls: list[list[str]] = []
+    sleeps: list[float] = []
+
+    class FakeUser32:
+        def PostMessageW(self, hwnd, msg, wparam, lparam):
+            posted.append((hwnd, msg, wparam, lparam))
+            return 1
+
+    monkeypatch.setattr(fl_windows.sys, "platform", "win32")
+    monkeypatch.setattr(fl_windows, "_user32", lambda: FakeUser32())
+    monkeypatch.setattr(fl_windows, "open_dialogs", lambda: [])
+    monkeypatch.setattr(fl_windows, "fl_main_window_title", lambda: "Target.flp - FL Studio 2026")
+    monkeypatch.setattr(fl_windows, "_process_image_path", lambda _pid: scaled_exe)
+    monkeypatch.setattr(fl_windows, "_open_process_sync_handle", lambda _pid: None)
+    monkeypatch.setattr(fl_render, "fl_instance_count", lambda: 1)
+    monkeypatch.setattr(fl_render, "executable", lambda: None)
+    monkeypatch.setattr(
+        fl_windows.subprocess,
+        "Popen",
+        lambda cmd, **kw: popen_calls.append(list(cmd)) or SimpleNamespace(pid=54321),
+    )
+    monkeypatch.setattr(fl_windows.time, "sleep", lambda dt: sleeps.append(dt))
+
+    clean = lambda: {"ok": True, "changed": False, "flag": 0}  # noqa: E731
+
+    # 1. Multiple FL instances -> refuse without WM_CLOSE.
+    monkeypatch.setattr(
+        fl_windows,
+        "_windows",
+        lambda _u, parent=None: [
+            (101, fl_windows.MAIN_FORM_CLASS, "Target.flp - FL Studio 2026", 11),
+            (102, fl_windows.MAIN_FORM_CLASS, "Other.flp - FL Studio 2026", 22),
+        ],
+    )
+    r_multi = fl_windows.relaunch_fl_project_safely(target_flp, allow_restart=True, changed_flag_fn=clean)
+    assert r_multi["ok"] is False and r_multi["reloaded"] is False
+    assert r_multi["error"] == "multiple_fl_instances"
+    assert posted == [] and popen_calls == []
+
+    # 2. Win32 #32770 dialog owned by FL PID blocks restart; unrelated PID #32770 does not.
+    monkeypatch.setattr(
+        fl_windows,
+        "_windows",
+        lambda _u, parent=None: [
+            (101, fl_windows.MAIN_FORM_CLASS, "Target.flp - FL Studio 2026", 11),
+            (201, fl_windows.FILE_DIALOG_CLASS, "Save As", 11),
+        ],
+    )
+    r_dlg = fl_windows.relaunch_fl_project_safely(target_flp, allow_restart=True, changed_flag_fn=clean)
+    assert r_dlg["ok"] is False and r_dlg["error"] == "fl_dialog_open"
+    assert "Save As" in r_dlg["open_dialogs"]
+    assert posted == [] and popen_calls == []
+
+    # Helper _fl_blocking_dialogs detects both TMsgForm and #32770 for FL PIDs only.
+    assert fl_windows._fl_blocking_dialogs(
+        {11},
+        windows=[
+            (101, fl_windows.MAIN_FORM_CLASS, "Target.flp - FL Studio 2026", 11),
+            (201, fl_windows.DIALOG_CLASS, "Confirm", 11),
+            (202, fl_windows.FILE_DIALOG_CLASS, "Open", 11),
+            (203, fl_windows.FILE_DIALOG_CLASS, "Notepad Save", 999),
+        ],
+    ) == ["Confirm", "Open"]
+
+    # 3. Different project open -> refuse with different_project_open without WM_CLOSE.
+    monkeypatch.setattr(
+        fl_windows,
+        "_windows",
+        lambda _u, parent=None: [(101, fl_windows.MAIN_FORM_CLASS, "OtherSong.flp - FL Studio 2026", 11)],
+    )
+    monkeypatch.setattr(fl_windows, "fl_main_window_title", lambda: "OtherSong.flp - FL Studio 2026")
+    r_diff = fl_windows.relaunch_fl_project_safely(target_flp, allow_restart=True, changed_flag_fn=clean)
+    assert r_diff["ok"] is False and r_diff["error"] == "different_project_open"
+    assert posted == [] and popen_calls == []
+
+    # 4. Authoritative changed_flag_fn reports dirty even when title lacks '*' -> refuse.
+    monkeypatch.setattr(
+        fl_windows,
+        "_windows",
+        lambda _u, parent=None: [(101, fl_windows.MAIN_FORM_CLASS, "Target.flp - FL Studio 2026", 11)],
+    )
+    monkeypatch.setattr(fl_windows, "fl_main_window_title", lambda: "Target.flp - FL Studio 2026")
+    r_dirty_flag = fl_windows.relaunch_fl_project_safely(
+        target_flp,
+        allow_restart=True,
+        changed_flag_fn=lambda: {"ok": True, "changed": True, "flag": 1},
+    )
+    assert r_dirty_flag["ok"] is False and r_dirty_flag["error"] == "unsaved_edits_in_fl"
+    assert posted == [] and popen_calls == []
+
+    # 5. Bridge unavailable / raises / returns ok=False -> fail CLOSED with cannot_verify_clean_state!
+    def _boom():
+        raise RuntimeError("bridge offline")
+
+    for bad_fn in (_boom, lambda: {"ok": False, "error": "unsupported"}, lambda: None):
+        r_unver = fl_windows.relaunch_fl_project_safely(
+            target_flp,
+            allow_restart=True,
+            changed_flag_fn=bad_fn,
+        )
+        assert r_unver["ok"] is False and r_unver["error"] == "cannot_verify_clean_state"
+    assert posted == [] and popen_calls == []
+
+    # 6. Invalid / missing executable is refused BEFORE posting WM_CLOSE.
+    monkeypatch.setattr(fl_windows, "_process_image_path", lambda _pid: None)
+    r_no_exe = fl_windows.relaunch_fl_project_safely(
+        target_flp,
+        allow_restart=True,
+        fl_exe=tmp_path / "MissingFL64.exe",
+        changed_flag_fn=clean,
+    )
+    assert r_no_exe["ok"] is False and r_no_exe["error"] == "fl_executable_not_found"
+    assert posted == [] and popen_calls == []
+
+    # 7. Running FL64 (scaled).exe + PID handle exit + post_close_grace_sec + confirmed relaunch.
+    monkeypatch.setattr(fl_windows, "_process_image_path", lambda _pid: scaled_exe)
+    monkeypatch.setattr(fl_windows, "_wait_process_exit", lambda pid, timeout, sync_handle=None: True)
+    titles = iter([
+        "Target.flp - FL Studio 2026",  # pre-close check
+        None,                           # relaunch poll 1: still starting
+        "Target.flp - FL Studio 2026",  # relaunch poll 2: confirmed!
+    ])
+    monkeypatch.setattr(fl_windows, "fl_main_window_title", lambda: next(titles, "Target.flp - FL Studio 2026"))
+    sleeps.clear()
+    r_confirmed = fl_windows.relaunch_fl_project_safely(
+        target_flp,
+        allow_restart=True,
+        post_close_grace_sec=2.0,
+        confirm_relaunch_sec=2.0,
+        changed_flag_fn=clean,
+    )
+    assert r_confirmed["ok"] is True
+    assert r_confirmed["reloaded"] is True
+    assert r_confirmed["restarted"] is True
+    assert r_confirmed["load_confirmed"] is True
+    assert r_confirmed["executable"] == str(scaled_exe)
+    assert posted == [(101, fl_windows.WM_CLOSE, 0, 0)]
+    assert popen_calls[-1] == [str(scaled_exe), str(target_flp.resolve())]
+    assert 2.0 in sleeps
+
+    # 8. Unconfirmed relaunch (timeout) -> ok=True, reloaded=False, load_confirmed=False.
+    posted.clear()
+    popen_calls.clear()
+    clock = [100.0]
+
+    def _adv_sleep(dt: float) -> None:
+        clock[0] += dt
+
+    monkeypatch.setattr(fl_windows.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(fl_windows.time, "sleep", _adv_sleep)
+    relaunch_titles = iter(["Target.flp - FL Studio 2026", None, None, None])
+    monkeypatch.setattr(fl_windows, "fl_main_window_title", lambda: next(relaunch_titles, None))
+    r_unconf = fl_windows.relaunch_fl_project_safely(
+        target_flp,
+        allow_restart=True,
+        post_close_grace_sec=0.0,
+        confirm_relaunch_sec=0.5,
+        changed_flag_fn=clean,
+    )
+    assert r_unconf["ok"] is True
+    assert r_unconf["reloaded"] is False
+    assert r_unconf["restart_launched"] is True
+    assert r_unconf["load_confirmed"] is False
+    assert len(popen_calls) == 1
 
 
 def test_fl_render_running_includes_live_alternative(tmp_path, monkeypatch):

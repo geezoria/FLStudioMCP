@@ -204,13 +204,24 @@ class BridgeClient:
             return heartbeat
         return {}
 
-    def last_heartbeat_metadata(self) -> dict[str, Any]:
+    def last_heartbeat_metadata(self, *, include_stale: bool = False) -> dict[str, Any]:
         """Return the latest parsed heartbeat dict (including optional `changed_flag`
-        and `project_title` sync telemetry when present)."""
+        and `project_title` sync telemetry when present).
+
+        Returns ``{}`` when no fresh heartbeat is available unless ``include_stale=True``
+        (in which case the last cached valid heartbeat is returned with ``"stale": True``).
+        Fresh heartbeats include ``"stale": False``.
+        """
         fresh = self._fresh_heartbeat()
         if fresh:
-            return dict(fresh)
-        return dict(self._last_heartbeat)
+            meta = dict(fresh)
+            meta["stale"] = False
+            return meta
+        if include_stale and self._last_heartbeat:
+            meta = dict(self._last_heartbeat)
+            meta["stale"] = True
+            return meta
+        return {}
 
     def is_connected(self) -> bool:
         return bool(self._fresh_heartbeat())

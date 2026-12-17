@@ -369,7 +369,7 @@ def register(tools: Any) -> None:
         ] = "status",
         project_path: Annotated[str | None, Field(description="Path to the saved `.flp` project file. Omit/None to resolve FL Studio's currently open saved project.")] = None,
         wait_sec: Annotated[float, Field(ge=0.0, le=60.0, description="Maximum seconds to wait for FL Studio to flush the `.flp` file to disk during `mode='save_and_prepare'` (0.0–60.0, default 5.0).")] = 5.0,
-        allow_restart: Annotated[bool, Field(description="Windows opt-in for `mode='reload_after_edit'`: when True and FL Studio has zero unsaved edits and no open dialogs, gracefully closes FL Studio (`WM_CLOSE`) and relaunches it on the updated `.flp`. False (default) never closes FL Studio and returns manual `File > Recent files` instructions.")] = False,
+        allow_restart: Annotated[bool, Field(description="Windows opt-in for `mode='reload_after_edit'`: when True and a single FL Studio instance is open on the target project with bridge-verified zero unsaved edits and no open dialogs (`TMsgForm` or `#32770`), gracefully closes FL Studio (`WM_CLOSE`) and relaunches its exact executable on the updated `.flp` (waiting for confirmation before clearing `disk_ahead`). False (default) never closes FL Studio and returns manual `File > Recent files` instructions.")] = False,
     ) -> dict[str, Any]:
         """Coordinate clean Live FL Studio <-> Offline `.flp` handoffs without losing unsaved edits or spawning duplicate FL Studio instances.
 

@@ -86,12 +86,17 @@ CONSOLE_CSP = (
 CONSOLE_CSP_META = f'<meta http-equiv="Content-Security-Policy" content="{CONSOLE_CSP}">'
 # Standalone loopback browser mode (`flmcp console`): adds `connect-src 'self'` so the
 # page can talk to its own local `/api/state` and `/api/action` endpoints only.
+# Keep `<meta>` free of `frame-ancestors` (ignored in meta tags per CSP spec); the HTTP
+# response header uses `CONSOLE_STANDALONE_HTTP_CSP` below.
 CONSOLE_STANDALONE_CSP = (
     "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
     "media-src data: blob:; img-src data:; connect-src 'self';"
 )
 CONSOLE_STANDALONE_CSP_META = (
     f'<meta http-equiv="Content-Security-Policy" content="{CONSOLE_STANDALONE_CSP}">'
+)
+CONSOLE_STANDALONE_HTTP_CSP = (
+    f"{CONSOLE_STANDALONE_CSP} frame-ancestors 'none'; base-uri 'none'; form-action 'none';"
 )
 # `_meta` of the `ui://` resource: no connect or resource domains at all.
 CONSOLE_RESOURCE_META: dict[str, Any] = {

@@ -8,6 +8,7 @@ or:
 
 from __future__ import annotations
 
+import contextvars
 import copy
 import inspect
 import json
@@ -227,6 +228,30 @@ _FALSY = {"0", "false", "no", "off"}
 _DURABLE_STATE_LOCK = threading.Lock()
 _DURABLE_STATE_CONFIG: tuple[bool, Path | None] | None = None
 
+_TOOLSETS_OVERRIDE: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "_flmcp_toolsets_override",
+    default=None,
+)
+_TOOLSETS_HOOK_LOCK = threading.Lock()
+
+
+def _install_toolsets_env_hook() -> None:
+    """Wrap `_toolsets._env_names` once so `build_app(toolsets=...)` never mutates `os.environ`."""
+    with _TOOLSETS_HOOK_LOCK:
+        current = _toolsets._env_names
+        if getattr(current, "_flmcp_toolsets_override_hook", False):
+            return
+
+        def _env_names_with_override(key: str) -> set[str]:
+            if key == "FLMCP_TOOLSETS":
+                override = _TOOLSETS_OVERRIDE.get()
+                if override is not None:
+                    return {name.strip().lower() for name in override.split(",") if name.strip()}
+            return current(key)
+
+        _env_names_with_override._flmcp_toolsets_override_hook = True  # type: ignore[attr-defined]
+        _toolsets._env_names = _env_names_with_override
+
 
 def _configure_durable_state() -> bool:
     """Configure durable on-disk state managers when requested via `FLMCP_STATE_DIR` or `FLMCP_PERSIST_STATE`.
@@ -425,7 +450,9 @@ def _register_live_resources(mcp: MCPServer) -> None:
             return json.dumps({"ok": False, "error": str(exc)}, indent=2)
 
 
-def build_app() -> MCPServer:
+def build_app(*, toolsets: str | None = None) -> MCPServer:
+    if toolsets is not None and not isinstance(toolsets, str):
+        raise ValueError(f"toolsets must be a string or None, got {type(toolsets).__name__}")
     _configure_durable_state()
     fl_state_lock = Lock()
     journal = _make_journal()
@@ -549,7 +576,19 @@ def build_app() -> MCPServer:
         middleware=[serialize_fl_calls],
     )
 
-    _toolsets.register(mcp, journal=journal)
+    if toolsets is not None:
+        reg_params = inspect.signature(_toolsets.register).parameters
+        if "toolsets" in reg_params:
+            _toolsets.register(mcp, journal=journal, toolsets=toolsets)  # type: ignore[call-arg]
+        else:
+            _install_toolsets_env_hook()
+            token = _TOOLSETS_OVERRIDE.set(toolsets)
+            try:
+                _toolsets.register(mcp, journal=journal)
+            finally:
+                _TOOLSETS_OVERRIDE.reset(token)
+    else:
+        _toolsets.register(mcp, journal=journal)
     r_project.register(mcp)
     _register_live_resources(mcp)
     _register_session_console(mcp)
