@@ -1835,7 +1835,7 @@ def _ver_18_setup(ctx: TrajectoryContext) -> dict[str, Any]:
     setups = [c for c in ctx.find_calls("fl_project", "setup") if not c["is_error"]]
     by_act = {(c["arguments"].get("args") or {}).get("action", "check"): c["payload"] for c in setups}
     _check("check" in by_act and "checks" in by_act["check"], f"setup check invalid: {by_act}")
-    _check("self_test" in by_act and len(by_act["self_test"].get("steps") or []) == 6, f"self_test invalid: {by_act}")
+    _check("self_test" in by_act and len(by_act["self_test"].get("steps") or []) == 7, f"self_test invalid: {by_act}")
     _check(_is_non_blocking_tool_call("fl_project", {"action": "setup", "args": {"action": "check"}}) is True,
            "setup(action='check') must be non-blocking")
     _check(not (ctx.tmp / "_user_data").exists() and not (ctx.tmp / "_state").exists(),

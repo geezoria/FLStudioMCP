@@ -211,8 +211,8 @@ and 80-byte playlist rows.
 - `tools/_toolsets.py` & `tools/_compact.py` — `FLMCP_TOOLSETS` /
   `FLMCP_DISABLE_TOOLS` selection. Default `compact` mode exposes **15 tools**
   (4 discovery tools `fl_ping`, `fl_list_toolsets`, `fl_search_tools`,
-  `fl_enable_toolsets` + 11 domain routers covering all **273 capabilities**).
-  Flat presets (`core` 56, `lean` 64, `mix` 81, `all` 273) or individual groups
+  `fl_enable_toolsets` + 11 domain routers covering all **278 capabilities**).
+  Flat presets (`core` 56, `lean` 64, `mix` 82, `all` 278) or individual groups
   can be chosen at startup or loaded dynamically via `fl_enable_toolsets`
   (`tools/list_changed`).
 - `prompts.py` — **12 guided prompts** (`make_beat`, `write_chord_progression`,
@@ -318,11 +318,12 @@ and mostly with FL closed.
   through the host, and merges `session_console.latest_telemetry()` (also
   exposed as JSON via `fl://telemetry`).
 - **Durable Server State & Filesystem Sandbox** (`state_store.py`, `path_guard.py`, `action_journal.py`) — persists pending FLP transactions, variation takes, background job history (marking interrupted jobs after a restart), and the Action Journal under `~/.flmcp/state/` (`FLMCP_STATE_DIR` / `FLMCP_PERSIST_STATE`); `path_guard` blocks sensitive OS/credential directories by default and enforces opt-in `FLMCP_ALLOWED_DIRS` workspace boundaries across all file-touching tools.
-- **Factory Generator Auto-Graft** (`factory_patches.py`) — resolves FL Studio's installed factory `.fst` presets (`3x Osc`, `FL Keys`, `FPC`, `Sytrus`, `FLEX`, etc.) so `flp_build` and `midi_to_flp` graft real playable `ev 213` states out of the box (with explicit silence warnings when no `.fst` is available on disk).
-- **FLBench** (`flbench/` package) — offline deterministic self-test & benchmark
-  suite (**70/70** tasks across 14 categories, runnable via `fl_run_benchmark`
-  or `scripts/run_flbench.py`), complemented by the real `FL64.exe`/`OsxFL`
-  behavioral E2E suite (`scripts/fl_smoke_e2e.py`) and Node.js Session Console
+- **Semantic Plugin Ontology & Character-Aware Factory Presets** (`plugin_semantics.py`, `factory_patches.py`) — maps 35 canonical sound-design controls and 12 musical macros across 33+ FL stock and top 3rd-party VST profiles (filtering wrapper `MIDI CC #` noise, exposed via `plugin_semantic_map` and `plugin_shape_sound`), and ranks FL Studio's installed factory `.fst` generator presets by musical character/role (`Sytrus`, `FLEX`, `3x Osc`, `FPC`, etc.) so `flp_build` and `midi_to_flp` graft real playable `ev 213` states out of the box (with explicit silence warnings when no `.fst` is available on disk).
+- **Live ↔ Offline Project Sync & Musical Ears 2.0** (`project_sync.py`, `musical_critique.py`) — tracks live FL vs disk `.flp` fingerprints (`in_sync` / `disk_ahead` / `fl_dirty` / `fl_closed` / `different_project`) with `project_sync_status`, `project_sync_handoff`, and a live Sync Banner in Session Console 2.0; analyzes sub-band `20–120 Hz` mono phase cancellation, onset groove pocket & swing, chroma tonal clashes, and bar-level arrangement dynamics via `mixer_critique_mix` and `audio_musical_critique`.
+- **FLBench, Agent Trajectory Evals & Bridge AST Audit** (`flbench/` package, `agent_eval.py`) — offline deterministic self-test & benchmark
+  suite (**75/75** tasks across 15 categories, runnable via `fl_run_benchmark`
+  or `scripts/run_flbench.py`), **20/20** end-to-end producer agent trajectories (`scripts/eval_agent_trajectories.py` offline contract + live Anthropic/OpenAI/Gemini runner), strict bridge AST sandbox audit (`tests/test_bridge_audit.py`), real `FL64.exe`/`OsxFL`
+  behavioral E2E suite (`scripts/fl_smoke_e2e.py`), and Node.js Session Console
   DOM tests (`tests/js/session_console.test.mjs`).
 
 `flmcp doctor` and `fl_setup(action="check")` report the state of these

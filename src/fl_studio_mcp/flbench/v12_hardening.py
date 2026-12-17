@@ -321,18 +321,23 @@ def t_v12_gui_dpi_and_selftest(tmp: Path) -> dict[str, Any]:
         "capture_backend",
         "patch_mine",
         "piano_roll_diagnostics",
+        "audio_loopback",
     ]
     names = [s.get("name") for s in steps]
     _check(names == expected_steps, f"unexpected self-test steps: {names}")
     valid_statuses = {"pass", "warn", "fail", "skipped"}
     _check(all(s.get("status") in valid_statuses and s.get("summary") for s in steps), f"malformed steps: {steps}")
     counts = report.get("counts") or {}
-    _check(sum(counts.values()) == 6, f"step counts do not sum to 6: {counts}")
+    _check(sum(counts.values()) == 7, f"step counts do not sum to 7: {counts}")
     by_name = {s["name"]: s for s in steps}
     _check(by_name["bridge_ping"]["status"] == "fail", f"bridge_ping should fail when FL closed: {by_name['bridge_ping']}")
     _check(
         by_name["piano_roll_diagnostics"]["status"] == "skipped",
         f"piano_roll_diagnostics should skip when FL closed: {by_name['piano_roll_diagnostics']}",
+    )
+    _check(
+        by_name["audio_loopback"]["status"] == "skipped",
+        f"audio_loopback should skip by default: {by_name['audio_loopback']}",
     )
     _check(report.get("ok") is False and bool(report.get("next_steps")), f"self-test summary unexpected: {report}")
     return {

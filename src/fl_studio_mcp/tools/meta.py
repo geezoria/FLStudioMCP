@@ -1144,7 +1144,7 @@ def register(
             Field(description="If True, also return a README-ready Markdown scorecard under `markdown`. Default False."),
         ] = False,
     ) -> dict[str, Any]:
-        """Run the offline FLBench producer benchmark (70 tasks across 14 categories: discovery, composition, FLP compiling, stems, mixing, sound design, samples, reliability, v1_compiler, v1_production, v11_binary, v11_studio, v11_ux_platform, v12_hardening) and return a pass/fail scorecard.
+        """Run the offline FLBench producer benchmark (75 tasks across 15 categories: discovery, composition, FLP compiling, stems, mixing, sound design, samples, reliability, v1_compiler, v1_production, v11_binary, v11_studio, v11_ux_platform, v12_hardening, v13_masterpiece) and return a pass/fail scorecard.
 
         Needs no FL Studio and writes only to temporary folders. Takes a few seconds to a
         minute depending on the selection. Returns `{ok, passed, total, pass_rate, by_category, results}`.
