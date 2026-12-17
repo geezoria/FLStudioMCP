@@ -650,3 +650,30 @@ def test_symlink_inside_sensitive_dir_pointing_outside_still_blocked(
     assert path_guard.is_sensitive_path(link_path) == "SSH credentials (~/.ssh)"
     with pytest.raises(ValueError, match="SSH credentials"):
         path_guard.guard_path(link_path, mode="read")
+
+
+def test_usr_merged_symlinked_sensitive_dir_still_blocks_external_target(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Simulates Ubuntu usr-merge: /sbin -> /usr/sbin and /sbin/init -> /usr/lib/systemd/systemd."""
+    monkeypatch.setattr(sys, "platform", "linux")
+    fake_sbin = Path("/sbin")
+    fake_usr_sbin = tmp_path / "usr_sbin"
+    fake_systemd = tmp_path / "systemd"
+    fake_usr_sbin.mkdir()
+    fake_systemd.write_text("elf", encoding="utf-8")
+
+    real_resolve = path_guard._resolve_path
+
+    def fake_resolve(raw: str | os.PathLike[str], *, purpose: str = "file") -> Path:
+        norm = str(raw).replace("\\", "/")
+        if norm.endswith("/sbin") or norm == "/sbin":
+            return fake_usr_sbin.resolve()
+        if norm.endswith("/sbin/init"):
+            return fake_systemd.resolve()
+        return real_resolve(raw, purpose=purpose)
+
+    monkeypatch.setattr(path_guard, "_resolve_path", fake_resolve)
+    assert path_guard.is_sensitive_path(fake_sbin / "init") is not None
+    with pytest.raises(ValueError, match="Refusing"):
+        path_guard.guard_path(fake_sbin / "init", mode="read")

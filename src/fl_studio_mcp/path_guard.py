@@ -282,6 +282,12 @@ def _sensitive_rules() -> list[tuple[Path, str, bool]]:
         except ValueError:
             return
         rules.append((resolved, category, is_dir))
+        try:
+            lexical = _lexical_path(p)
+        except ValueError:
+            return
+        if _path_key(lexical) != _path_key(resolved):
+            rules.append((lexical, category, is_dir))
 
     try:
         home = _resolve_path(Path.home())
@@ -338,16 +344,20 @@ def _explicitly_allowed(resolved: Path, target: Path, roots: list[Path], *, is_d
     """True when an ``FLMCP_ALLOWED_DIRS`` root explicitly targets ``target`` (or inside it)."""
     if not roots:
         return False
+    try:
+        target_resolved = _resolve_path(target)
+    except ValueError:
+        target_resolved = target
     for root in roots:
         if not _is_within(resolved, root):
             continue
         if is_dir:
             # Explicit opt-in: the allowed root itself must lie at or beneath the sensitive dir.
             # Allowing a broad parent (e.g. $HOME) does NOT implicitly unlock ~/.ssh.
-            if _is_within(root, target):
+            if _is_within(root, target) or _is_within(root, target_resolved):
                 return True
         else:
-            if _path_key(root) == _path_key(target):
+            if _path_key(root) in (_path_key(target), _path_key(target_resolved)):
                 return True
     return False
 
@@ -355,12 +365,18 @@ def _explicitly_allowed(resolved: Path, target: Path, roots: list[Path], *, is_d
 _OUTSIDE_ALLOWED_UNC = "__outside_allowed_unc__"
 
 
-def _match_sensitive_local(local_path: Path, roots: list[Path]) -> str | None:
+def _match_sensitive_local(
+    local_path: Path,
+    roots: list[Path],
+    *,
+    resolved_path: Path | None = None,
+) -> str | None:
     """Return blocked category name if ``local_path`` matches a sensitive rule without explicit opt-in."""
+    allow_check = resolved_path if resolved_path is not None else local_path
     for target, category, is_dir in _sensitive_rules():
         matched = _is_within(local_path, target) if is_dir else (_path_key(local_path) == _path_key(target))
         if matched:
-            if _explicitly_allowed(local_path, target, roots, is_dir=is_dir):
+            if _explicitly_allowed(allow_check, target, roots, is_dir=is_dir):
                 return None
             return category
     return None
@@ -374,14 +390,15 @@ def _match_sensitive_local_or_lexical(
     """Check sensitive rules against BOTH symlink-resolved and lexical paths.
 
     Catches symlinks pointing *into* sensitive directories (via ``resolved``) as well
-    as symlinks living *inside* sensitive directories whose targets live elsewhere
-    (e.g. Ubuntu 25.10/26.04 ``/usr/bin/env -> /usr/lib/cargo/bin/coreutils/env``).
+    as symlinks living *inside* sensitive (or symlinked sensitive) directories whose
+    targets live elsewhere (e.g. Ubuntu ``/usr/bin/env -> /usr/lib/...`` or
+    ``/sbin -> /usr/sbin`` with ``/sbin/init -> /usr/lib/systemd/systemd``).
     """
-    reason = _match_sensitive_local(resolved, roots)
+    reason = _match_sensitive_local(resolved, roots, resolved_path=resolved)
     if reason is not None:
         return reason
     if lexical is not None and _path_key(lexical) != _path_key(resolved):
-        return _match_sensitive_local(lexical, roots)
+        return _match_sensitive_local(lexical, roots, resolved_path=resolved)
     return None
 
 
