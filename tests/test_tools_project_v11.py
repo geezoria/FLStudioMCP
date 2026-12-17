@@ -296,6 +296,9 @@ def test_style_dna_learn_journal(tools, profile_path, monkeypatch):
 def test_journal_entries_falls_back_to_persisted_journal(monkeypatch, tmp_path):
     from fl_studio_mcp import action_journal
 
+    monkeypatch.setenv("FLMCP_STATE_DIR", str(tmp_path / "_flmcp_state"))
+    monkeypatch.setenv("FLMCP_PERSIST_STATE", "0")
+
     class Empty:
         def history(self, limit=50):
             return {"entries": []}

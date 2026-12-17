@@ -25,7 +25,7 @@ from ..audio_analysis import (
     analyze_audio,
     slice_at_onsets,
 )
-from .. import session_console
+from .. import path_guard, session_console
 from ..file_bridge import stage_and_run
 from ..voice_to_midi import (
     SCALE_INTERVALS,
@@ -39,6 +39,18 @@ from ..voice_to_midi import (
 from ._meta import ToolRegistrar
 
 log = logging.getLogger(__name__)
+
+
+def _guard_optional_path(
+    raw: str | os.PathLike[str] | None,
+    *,
+    mode: Literal["read", "write"] = "read",
+    purpose: str = "file",
+) -> str | None:
+    if raw is None or (isinstance(raw, str) and raw == ""):
+        return None
+    guarded = path_guard.guard_path(raw, mode=mode, purpose=purpose, allow_missing=True)
+    return str(guarded)
 
 
 def _check_audio_deps(polyphonic: bool = False) -> str | None:
@@ -299,6 +311,7 @@ def register(tools: ToolRegistrar) -> None:
         for live peak metering inside FL Studio. Runs locally (no FL needed); requires the
         `[audio]` extra (`numpy`, `scipy`, `soundfile`) and returns `ok=False` if missing.
         """
+        path_guard.guard_path(path, mode="read", purpose="audio file", allow_missing=True)
         err = _check_loudness_deps()
         if err:
             return {"ok": False, "error": err}
@@ -327,6 +340,8 @@ def register(tools: ToolRegistrar) -> None:
         locally without FL Studio; requires the `[audio]` extra (`ok=False` if missing or
         either file does not exist).
         """
+        path_guard.guard_path(mix_path, mode="read", purpose="mix audio", allow_missing=True)
+        path_guard.guard_path(reference_path, mode="read", purpose="reference audio", allow_missing=True)
         err = _check_loudness_deps()
         if err:
             return {"ok": False, "error": err}
@@ -401,6 +416,8 @@ def register(tools: ToolRegistrar) -> None:
         """
         from ..live_audio import capture_live
 
+        output_path = _guard_optional_path(output_path, mode="write", purpose="capture output")
+        reference_path = _guard_optional_path(reference_path, mode="read", purpose="reference audio")
         if seconds < 0.5 or seconds > 60.0:
             raise ValueError("seconds must be between 0.5 and 60.0")
         if reference_path is not None and not os.path.isfile(reference_path):
@@ -482,6 +499,7 @@ def register(tools: ToolRegistrar) -> None:
         or `voice_transcribe_file` for standalone note transcription with pitch-range controls.
         Requires the `[audio]` extra (`ok=False` if missing or file not found).
         """
+        path_guard.guard_path(path, mode="read", purpose="audio file", allow_missing=True)
         err = _check_audio_deps(polyphonic and extract_melody)
         if err:
             return {"ok": False, "error": err}
@@ -516,6 +534,8 @@ def register(tools: ToolRegistrar) -> None:
         (FPC/Slicex/Channel Rack). Writes files to `output_dir` without modifying the open
         FL Studio project; requires the `[audio]` extra (`ok=False` if missing or file not found).
         """
+        path_guard.guard_path(path, mode="read", purpose="audio file", allow_missing=True)
+        output_dir = _guard_optional_path(output_dir, mode="write", purpose="slice output directory")
         err = ensure_audio_deps()
         if err:
             return {"ok": False, "error": err}
@@ -572,6 +592,7 @@ def register(tools: ToolRegistrar) -> None:
         Requires the `[audio]` extra (`[polyphonic]` if `polyphonic=True`) and a valid target
         channel or open Piano Roll.
         """
+        path_guard.guard_path(path, mode="read", purpose="audio file", allow_missing=True)
         err = _check_audio_deps(polyphonic)
         if err:
             return {"ok": False, "error": err}
@@ -721,6 +742,7 @@ def register(tools: ToolRegistrar) -> None:
         Studio's live project tempo automatically—follow up with `transport_set_tempo` to
         audition at `target_bpm`. Requires the `[audio]` extra (`[polyphonic]` if `polyphonic=True`).
         """
+        path_guard.guard_path(audio_path, mode="read", purpose="audio file", allow_missing=True)
         err = _check_audio_deps(polyphonic and include_melody)
         if err:
             return {"ok": False, "error": err}
@@ -832,6 +854,10 @@ def register(tools: ToolRegistrar) -> None:
         """
         from .. import paths
 
+        if folders is not None:
+            for folder in folders:
+                path_guard.guard_path(folder, mode="read", purpose="sample folder", allow_missing=True)
+
         def _work(check_cancelled: Callable[[], None]) -> dict[str, Any]:
             from ..sample_library import index_samples
 
@@ -901,6 +927,8 @@ def register(tools: ToolRegistrar) -> None:
         `audio_slice`. Runs completely offline without FL Studio open.
         """
         from ..sample_library import search_samples
+
+        similar_to = _guard_optional_path(similar_to, mode="read", purpose="reference sample")
         return search_samples(
             query=query,
             category=category,
@@ -950,6 +978,8 @@ def register(tools: ToolRegistrar) -> None:
         to build a ready-to-open `.flp` remix project from the stems, or load the output WAVs via
         `project_flp_build`.
         """
+        path_guard.guard_path(path, mode="read", purpose="audio file", allow_missing=True)
+        output_dir = _guard_optional_path(output_dir, mode="write", purpose="stems output directory")
         src_p = Path(path).expanduser()
         target_dir = Path(output_dir).expanduser() if output_dir is not None else src_p.parent / f"{src_p.stem}_stems"
 
@@ -1044,6 +1074,10 @@ def register(tools: ToolRegistrar) -> None:
         `audio_separate_stems` when you only want the 4 stem WAVs, or `song_to_dnb_flip` to write
         MIDI notes directly into a live FL Studio session.
         """
+        path_guard.guard_path(audio_path, mode="read", purpose="audio file", allow_missing=True)
+        path_guard.guard_path(output_flp, mode="write", purpose="output project", allow_missing=True)
+        stems_dir = _guard_optional_path(stems_dir, mode="write", purpose="stems output directory")
+        patch_mine_808 = _guard_optional_path(patch_mine_808, mode="read", purpose="808 patch")
         conflict: list[str] | None = None
         if not dry_run:
             flp_p = Path(output_flp).expanduser()
@@ -1150,6 +1184,7 @@ def register(tools: ToolRegistrar) -> None:
         """
         from .. import audio_synth
 
+        path_guard.guard_path(output_path, mode="write", purpose="output audio", allow_missing=True)
         key = kind.strip().lower()
         params: dict[str, Any] = {"sample_rate": sample_rate, "overwrite": overwrite}
         if key != "riser" and duration_sec is not None:
@@ -1220,6 +1255,7 @@ def register(tools: ToolRegistrar) -> None:
         """
         from .. import drum_transcribe
 
+        path_guard.guard_path(audio_path, mode="read", purpose="drum stem audio", allow_missing=True)
         return drum_transcribe.transcribe_drum_stem(
             audio_path,
             bpm=bpm,
@@ -1302,6 +1338,8 @@ def register(tools: ToolRegistrar) -> None:
         """
         from .. import kit_builder
 
+        project_path = _guard_optional_path(project_path, mode="write" if commit else "read", purpose="project")
+        output_dir = _guard_optional_path(output_dir, mode="write", purpose="kit output directory")
         return kit_builder.build_kit(
             style=style,
             key=key,
@@ -1352,6 +1390,7 @@ def register(tools: ToolRegistrar) -> None:
         """
         from .. import song_arranger
 
+        path_guard.guard_path(audio_path, mode="read", purpose="audio file", allow_missing=True)
         result = song_arranger.extract_audio_structure(
             audio_path,
             bpm=bpm,
@@ -1390,9 +1429,64 @@ def register(tools: ToolRegistrar) -> None:
         """
         from .. import vocal_engine
 
+        path_guard.guard_path(acapella_path, mode="read", purpose="acapella audio", allow_missing=True)
         return vocal_engine.plan_acapella_match(
             acapella_path,
             project_bpm=project_bpm,
             project_key=project_key,
             project_scale=project_scale,
+        )
+
+    @tools.read("Musical & Rhythmic Mix Critique")
+    def audio_musical_critique(
+        path: Annotated[
+            str,
+            Field(description="Path to an audio file (WAV, FLAC, OGG) to analyze for sub phase, groove pocket, tonal clashes, and arrangement dynamics."),
+        ],
+        reference_path: Annotated[
+            str | None,
+            Field(description="Optional path to a reference audio file (WAV, FLAC, OGG) for comparative musical and rhythmic critique."),
+        ] = None,
+        bpm: Annotated[
+            float | None,
+            Field(description="Optional tempo override in BPM (20..400) for bar/16th-note pocket alignment; omit to estimate from audio."),
+        ] = None,
+        expected_key: Annotated[
+            str | None,
+            Field(description="Optional expected musical key (e.g. 'C major', 'F# minor', 'Am') to audit out-of-key tonal clashes against; omit to infer."),
+        ] = None,
+        genre: Annotated[
+            str | None,
+            Field(description="Optional target genre profile (e.g. 'modern_trap', 'dnb', 'house_club', 'streaming_pop') for low-end phase and mastering context."),
+        ] = None,
+    ) -> dict[str, Any]:
+        """Critique an audio file offline for sub-bass mono phase cancellation, rhythmic groove pocket & swing, out-of-key tonal clashes, and arrangement impact.
+
+        Runs locally without FL Studio open and returns a 0–100 musical score, sub-scores
+        (`low_end_phase`, `groove_pocket`, `tonal_clarity`, `arrangement_dynamics`),
+        bar/timestamped `issues`, and actionable fLMCP tool `recommendations`. Pair with
+        `audio_loudness_report` for broadcast BS.1770 metering or `mixer_critique_mix` for
+        live FL Studio loopback capture. Requires the `[audio]` extra (`numpy`, `scipy`, `soundfile`).
+        """
+        path = str(path_guard.guard_path(path, mode="read", purpose="audio file", allow_missing=True))
+        reference_path = _guard_optional_path(reference_path, mode="read", purpose="reference audio")
+        err = _check_loudness_deps()
+        if err:
+            return {"ok": False, "error": err}
+        from .. import musical_critique
+
+        musical_critique._validate_bpm(bpm)
+        if expected_key is not None:
+            musical_critique._parse_key(expected_key)
+        if not os.path.isfile(path):
+            return {"ok": False, "error": f"file not found: {path}"}
+        if reference_path is not None and not os.path.isfile(reference_path):
+            return {"ok": False, "error": f"reference_path not found: {reference_path}"}
+
+        return musical_critique.critique_audio(
+            path,
+            reference_path=reference_path,
+            bpm=bpm,
+            expected_key=expected_key,
+            genre=genre,
         )

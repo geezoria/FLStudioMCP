@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from fl_studio_mcp import project_memory, variations
+from fl_studio_mcp import project_memory, state_store, variations
 
 PARAM_NAMES = ["Filter cutoff", "Filter resonance", "Amp attack", "Amp decay", "Amp release", "Master volume",
                "Coarse pitch", "Drive", "Chorus mix", "Reverb mix", "Unison detune"]
@@ -416,3 +416,71 @@ def test_keep_plugin_take_refuses_a_different_plugin():
     plugin.name = "3x Osc"
     keep = store.keep_take(res["takes"][0]["take_id"], call_bridge=plugin, log_memory=False)
     assert keep["ok"] is False and "Sytrus" in keep["bridge_errors"][0]
+
+
+def test_takes_store_merges_per_take_id_without_clobbering_peers(tmp_path: Path):
+    state_root = tmp_path / "takes_merge"
+    s1 = variations.TakesStore(persist=True, state_dir=state_root)
+    batch = s1.register_batch(
+        kind="compose",
+        label="shared x3",
+        takes=[
+            {"label": "v1", "pattern_index": 2, "owned_pattern": True},
+            {"label": "v2", "pattern_index": 3, "owned_pattern": True},
+            {"label": "v3", "pattern_index": 4, "owned_pattern": True},
+        ],
+    )
+    bid = batch["batch_id"]
+    t1, t2, t3 = (t["take_id"] for t in batch["takes"])
+
+    # Peer loads the batch before either peer resolves anything.
+    s2 = variations.TakesStore(persist=True, state_dir=state_root)
+
+    # Peer 1 discards t1; Peer 2 keeps t2 (without discarding others).
+    s1.discard_take(t1)
+    s2.keep_take(t2, discard_others=False, log_memory=False)
+
+    reloaded = variations.TakesStore(persist=True, state_dir=state_root)
+    statuses = {t["take_id"]: t["status"] for t in reloaded.get_batch(bid)["takes"]}
+    assert statuses == {t1: "discarded", t2: "kept", t3: "pending"}
+
+    # Switching the kept take on a persisted store demotes the previous winner cleanly.
+    reloaded.keep_take(t3, discard_others=False, log_memory=False)
+    after_switch = variations.TakesStore(persist=True, state_dir=state_root)
+    switched = {t["take_id"]: t["status"] for t in after_switch.get_batch(bid)["takes"]}
+    assert switched == {t1: "discarded", t2: "pending", t3: "kept"}
+
+
+def test_takes_store_clear_persists_tombstones_blocks_resurrection_and_catches_oserror(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+):
+    state_root = tmp_path / "takes_clear"
+    s1 = variations.TakesStore(persist=True, state_dir=state_root)
+    b1 = s1.register_batch(kind="compose", label="Old Batch", takes=[{"label": "a"}, {"label": "b"}])
+
+    s2 = variations.TakesStore(persist=True, state_dir=state_root)
+    s2.clear()
+    saved = state_store.load_state("takes", base_dir=state_root)
+    assert saved is not None
+    assert saved["batches"] == []
+    assert isinstance(saved.get("cleared_at"), float)
+    assert b1["batch_id"] in saved.get("cleared_batch_ids", [])
+
+    # Stale s1 still holds b1 in memory; registering b2 MUST NOT resurrect b1 on disk!
+    b2 = s1.register_batch(kind="compose", label="New Batch", takes=[{"label": "c"}, {"label": "d"}])
+    reloaded = variations.TakesStore(persist=True, state_dir=state_root)
+    labels = {t["label"] for t in reloaded.list_takes(include_resolved=True)}
+    assert labels == {"c", "d"}
+    assert reloaded.get_batch(b2["batch_id"])["label"] == "New Batch"
+    with pytest.raises(ValueError, match="Unknown takes batch"):
+        reloaded.get_batch(b1["batch_id"])
+
+    # OSError during persistence is caught cleanly without crashing callers.
+    monkeypatch.setattr(
+        variations.state_store,
+        "update_state",
+        lambda *_a, **_k: (_ for _ in ()).throw(PermissionError("disk read-only")),
+    )
+    b3 = reloaded.register_batch(kind="compose", label="Mem Fallback", takes=[{"label": "e"}, {"label": "f"}])
+    assert b3["label"] == "Mem Fallback"
+    reloaded.clear()

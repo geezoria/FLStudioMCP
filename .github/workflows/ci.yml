@@ -44,17 +44,25 @@ jobs:
       - name: docs/TOOLS.md is in sync with the tool registry
         if: matrix.os == 'ubuntu-latest' && matrix.python == '3.12'
         run: python scripts/gen_tools_doc.py --check
-      - name: FLBench (65/65)
+      - name: Docs and manifests are in sync with live code
+        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.12'
+        run: python scripts/check_docs_sync.py
+      - name: FLBench (75/75)
         if: matrix.os == 'ubuntu-latest' && matrix.python == '3.12'
         run: python scripts/run_flbench.py --strict
+      - name: Agent trajectory evals (20/20 offline)
+        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.12'
+        run: python scripts/eval_agent_trajectories.py --offline --strict
 
   test-macos:
     name: test (macos-latest, py${{ matrix.python }})
     runs-on: macos-latest
+    timeout-minutes: 25
     strategy:
       fail-fast: false
-      # Limit demand for hosted Apple Silicon runners without slowing Windows or Linux.
-      max-parallel: 1
+      # Dispatch macOS matrix jobs in parallel (max-parallel: 1 previously stalled
+      # queued Apple Silicon runs behind a single serial runner) with bounded timeout.
+      max-parallel: 3
       matrix:
         python: ["3.10", "3.12", "3.13"]
     steps:
@@ -69,6 +77,12 @@ jobs:
         run: python -m py_compile fl_bridge/device_FLStudioMCP.py
       - name: Tests
         run: python -m pytest -q
+      - name: FLBench (75/75)
+        if: matrix.python == '3.12'
+        run: python scripts/run_flbench.py --strict
+      - name: Agent trajectory evals (20/20 offline)
+        if: matrix.python == '3.12'
+        run: python scripts/eval_agent_trajectories.py --offline --strict
 
   build:
     runs-on: ubuntu-latest
@@ -80,7 +94,7 @@ jobs:
         run: |
           uv venv /tmp/wheeltest
           uv pip install --python /tmp/wheeltest dist/*.whl
-          /tmp/wheeltest/bin/python -c "import fl_studio_mcp, fl_studio_mcp.server as s; s.build_app(); print(fl_studio_mcp.__version__)"
+          /tmp/wheeltest/bin/python -c "import fl_studio_mcp, fl_studio_mcp.server as s, fl_studio_mcp.session_console; s.build_app(); assert 'default-src' in fl_studio_mcp.session_console.build_console_html(); print(fl_studio_mcp.__version__)"
       - uses: actions/upload-artifact@v7
         with:
           name: dist
@@ -94,6 +108,8 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 22
+      - name: Session Console frontend tests (Node.js)
+        run: node --test tests/js/session_console.test.mjs
       - run: npx -y @anthropic-ai/mcpb@2.1.2 validate mcpb/manifest.json
       - run: npx -y @anthropic-ai/mcpb@2.1.2 validate mcpb-audio/manifest.json
       - run: npx -y @anthropic-ai/mcpb@2.1.2 pack mcpb flmcp.mcpb

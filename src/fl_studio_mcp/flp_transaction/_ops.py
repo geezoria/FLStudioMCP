@@ -1,0 +1,434 @@
+"""Operation catalog, validation, conflict checks, and description helpers for
+`fl_studio_mcp.flp_transaction`."""
+
+from __future__ import annotations
+
+import math
+import os
+from collections.abc import Callable
+from typing import Any
+
+from .. import flp_writer
+from ._persistence import _pkg
+
+SUPPORTED_OPS: dict[str, tuple[str, ...]] = {
+    "set_tempo": ("tempo",),
+    "set_metadata": ("title", "author", "genre"),
+    "add_channels": ("channels",),
+    "add_patterns": ("patterns",),
+    "add_placements": ("placements",),
+    "replace_clips": ("placements",),
+    "add_markers": ("markers",),
+    "set_track_names": ("track_names",),
+    # Patch Mine: a generator channel carrying a plugin state from a .fst/.flp.
+    "graft_channel": (
+        "patch_path",
+        "patch_graft",
+        "patch_channel_index",
+        "allow_newer",
+        "name",
+        "mixer_track",
+        "color",
+    ),
+    # Patch Mine: replace one mixer track's FX slots (0 = Master) with a preset's chain.
+    "graft_mixer_chain": ("mixer_track", "patch_path", "patch_graft", "source_mixer_track", "allow_newer"),
+    # An Automation Clip channel (ev 234 envelope), optionally placed and linked (ev 227/230).
+    "add_automation_clip": ("name", "points", "color", "track", "start_bar", "target", "formula"),
+    # Surgical edits of what the project already holds (flp_writer.apply_edit).
+    **{op: flp_writer.edit_param_names(op) for op in flp_writer.SURGICAL_OPS},
+    # Rewire mixer sends/buses/sidechains via flp_routing (supports flat routes or per-track shape).
+    "set_mixer_routing": ("mixer_track", "routes", "replace"),
+}
+VALID_OPS: frozenset[str] = frozenset(SUPPORTED_OPS)
+SURGICAL_OPS: tuple[str, ...] = flp_writer.SURGICAL_OPS
+# Ops applied to the built project bytes after the additive build, in queue order.
+_POST_BUILD_OPS = frozenset((*SURGICAL_OPS, "set_mixer_routing"))
+
+
+def _require_list_of_dicts(op: str, key: str, value: Any) -> list[dict[str, Any]]:
+    if not isinstance(value, list) or not value:
+        raise ValueError(f"{op}: '{key}' must be a non-empty list")
+    for i, item in enumerate(value):
+        if not isinstance(item, dict):
+            raise ValueError(f"{op}: {key}[{i}] must be an object")
+    return [dict(item) for item in value]
+
+
+def _optional_int(op: str, name: str, value: Any, lo: int, hi: int) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or not lo <= value <= hi:
+        raise ValueError(f"{op}: '{name}' must be an integer {lo}..{hi}")
+    return int(value)
+
+
+def _validate_graft_op(op: str, payload: dict[str, Any]) -> dict[str, Any]:
+    pkg = _pkg()
+    path = payload.get("patch_path")
+    graft = payload.get("patch_graft")
+    if (path is None) == (graft is None):
+        raise ValueError(f"{op}: give exactly one of 'patch_path' or 'patch_graft'")
+    if path is not None and (not isinstance(path, (str, os.PathLike)) or not str(path).strip()):
+        raise ValueError(f"{op}: 'patch_path' must be a path to a .fst or .flp file")
+    if graft is not None and (not isinstance(graft, dict) or graft.get("ok") is False):
+        raise ValueError(f"{op}: 'patch_graft' must be a successful Patch Mine graft object")
+    allow_newer = payload.get("allow_newer", False)
+    if not isinstance(allow_newer, bool):
+        raise ValueError(f"{op}: 'allow_newer' must be true or false")
+    out: dict[str, Any] = {"allow_newer": allow_newer}
+    if path is not None:
+        out["patch_path"] = str(path)
+    else:
+        out["patch_graft"] = dict(graft)
+    if op == "graft_channel":
+        if graft is not None and not graft.get("ev213"):
+            raise ValueError("graft_channel: 'patch_graft' must come from extract_channel_graft")
+        index = pkg._optional_int(op, "patch_channel_index", payload.get("patch_channel_index"), 0, 0xFFFF)
+        if index is not None:
+            out["patch_channel_index"] = index
+        mixer_track = pkg._optional_int(op, "mixer_track", payload.get("mixer_track"), 0, 500)
+        if mixer_track is not None:
+            out["mixer_track"] = mixer_track
+        for key in ("name", "color"):
+            value = payload.get(key)
+            if value is None:
+                continue
+            if key == "name" and not isinstance(value, str):
+                raise ValueError("graft_channel: 'name' must be a string")
+            if isinstance(value, bool) or not isinstance(value, (str, int)):
+                raise ValueError("graft_channel: 'color' must be '#RRGGBB', a color name or an RGB int")
+            out[key] = value
+        return out
+    if graft is not None and not isinstance(graft.get("slots"), list):
+        raise ValueError("graft_mixer_chain: 'patch_graft' must come from extract_mixer_chain_graft")
+    mixer_track = pkg._optional_int(op, "mixer_track", payload.get("mixer_track"), 0, 125)
+    if mixer_track is None:
+        raise ValueError("graft_mixer_chain: 'mixer_track' (0 = Master) is required")
+    out["mixer_track"] = mixer_track
+    source = pkg._optional_int(op, "source_mixer_track", payload.get("source_mixer_track"), 0, 126)
+    if source is not None:
+        out["source_mixer_track"] = source
+    return out
+
+
+def _validate_automation_op(
+    payload: dict[str, Any],
+    *,
+    beats_per_bar: float = 4.0,
+    target_version: tuple[int, ...] | None = None,
+) -> dict[str, Any]:
+    pkg = _pkg()
+    op = "add_automation_clip"
+    points = pkg._require_list_of_dicts(op, "points", payload.get("points"))
+    out: dict[str, Any] = {"points": points}
+    name = payload.get("name")
+    if name is not None:
+        if not isinstance(name, str):
+            raise ValueError(f"{op}: 'name' must be a string")
+        out["name"] = name
+    color = payload.get("color")
+    if color is not None:
+        if isinstance(color, bool) or not isinstance(color, (str, int)):
+            raise ValueError(f"{op}: 'color' must be '#RRGGBB', a color name or an RGB int")
+        out["color"] = color
+    track = pkg._optional_int(op, "track", payload.get("track"), 1, 500)
+    start_bar = payload.get("start_bar")
+    if start_bar is not None:
+        if (
+            isinstance(start_bar, bool)
+            or not isinstance(start_bar, (int, float))
+            or not math.isfinite(start_bar)
+            or start_bar < 1.0
+        ):
+            raise ValueError(f"{op}: 'start_bar' must be a number >= 1 (1-based)")
+        if track is None:
+            raise ValueError(f"{op}: 'start_bar' needs a Playlist 'track'")
+    if track is not None:
+        out["track"] = track
+        out["start_bar"] = float(start_bar) if start_bar is not None else 1.0
+    target = payload.get("target")
+    formula = payload.get("formula")
+    if target is not None:
+        if not isinstance(target, dict) or not target:
+            raise ValueError(f"{op}: 'target' must be a non-empty object naming the automated parameter")
+        if not pkg.flp_builder.automation_target_supported():
+            raise ValueError(f"{op}: 'target' (linking the clip to a parameter) is not available in this build")
+        out["target"] = dict(target)
+    if formula is not None:
+        if target is None:
+            raise ValueError(f"{op}: 'formula' requires 'target'")
+        if not isinstance(formula, str):
+            raise ValueError(f"{op}: 'formula' must be a string")
+        out["formula"] = formula
+    # Encode once now so bad points or bad link targets fail at queue time, not at commit.
+    from .. import flp_automation
+
+    flp_automation.encode_automation_envelope(points, beats_per_bar=beats_per_bar)
+    if target is not None:
+        link_target = dict(target)
+        if formula is not None:
+            link_target["formula"] = formula
+        flp_automation.encode_automation_link(0, link_target, target_version=target_version)
+    return out
+
+
+def _routing_backend() -> Callable[..., Any] | None:
+    """`flp_routing.apply_mixer_routing` when this build ships it, else None."""
+    try:
+        from .. import flp_routing
+    except ImportError:
+        return None
+    fn = getattr(flp_routing, "apply_mixer_routing", None)
+    return fn if callable(fn) else None
+
+
+def _validate_route_flags(
+    op: str,
+    idx: int,
+    route: dict[str, Any],
+) -> tuple[bool | None, float | None, bool | None]:
+    enabled_raw = route.get("enabled")
+    if enabled_raw is not None and not isinstance(enabled_raw, bool):
+        raise ValueError(f"{op}: routes[{idx}].enabled must be true or false")
+    sidechain_raw = route.get("sidechain")
+    if sidechain_raw is not None and not isinstance(sidechain_raw, bool):
+        raise ValueError(f"{op}: routes[{idx}].sidechain must be true or false")
+    level_raw = route.get("level")
+    level: float | None = None
+    if level_raw is not None:
+        if (
+            isinstance(level_raw, bool)
+            or not isinstance(level_raw, (int, float))
+            or not math.isfinite(level_raw)
+            or not 0.0 <= float(level_raw) <= 1.0
+        ):
+            raise ValueError(f"{op}: routes[{idx}].level must be a number 0..1")
+        level = float(level_raw)
+    if sidechain_raw is True:
+        if enabled_raw is False:
+            raise ValueError(f"{op}: routes[{idx}]: sidechain=True cannot be combined with enabled=False")
+        if level is not None and level != 0.0:
+            raise ValueError(f"{op}: routes[{idx}]: sidechain=True requires level=0.0 (or omitted)")
+    return enabled_raw, level, sidechain_raw
+
+
+def _validate_routing_op(payload: dict[str, Any]) -> dict[str, Any]:
+    pkg = _pkg()
+    op = "set_mixer_routing"
+    has_track = payload.get("mixer_track") is not None
+    if has_track:
+        mixer_track = pkg._optional_int(op, "mixer_track", payload.get("mixer_track"), 0, 510)
+        if mixer_track == 0:
+            raise ValueError(f"{op}: cannot route Master track (0) to another mixer track")
+        assert mixer_track is not None
+        replace = payload.get("replace", False)
+        if not isinstance(replace, bool):
+            raise ValueError(f"{op}: 'replace' must be true or false")
+        raw_routes = payload.get("routes")
+        if replace and isinstance(raw_routes, list) and len(raw_routes) == 0:
+            routes: list[dict[str, Any]] = []
+        else:
+            routes = pkg._require_list_of_dicts(op, "routes", raw_routes)
+        clean_routes: list[dict[str, Any]] = []
+        seen: set[int] = set()
+        for i, route in enumerate(routes):
+            unknown = sorted(set(route) - {"to", "dst", "enabled", "level", "sidechain"})
+            if unknown:
+                raise ValueError(
+                    f"{op}: routes[{i}] has unexpected field(s) {unknown}; "
+                    "allowed: ['to', 'dst', 'enabled', 'level', 'sidechain']"
+                )
+            has_to = route.get("to") is not None
+            has_dst = route.get("dst") is not None
+            if not has_to and not has_dst:
+                raise ValueError(f"{op}: routes[{i}].to (or dst) destination mixer track (0 = Master) is required")
+            to_val = pkg._optional_int(op, f"routes[{i}].to", route.get("to"), 0, 510) if has_to else None
+            dst_val = pkg._optional_int(op, f"routes[{i}].dst", route.get("dst"), 0, 510) if has_dst else None
+            if to_val is not None and dst_val is not None and to_val != dst_val:
+                raise ValueError(f"{op}: routes[{i}] gives conflicting 'to' ({to_val}) and 'dst' ({dst_val})")
+            dest = to_val if to_val is not None else dst_val
+            assert dest is not None
+            if dest == mixer_track:
+                raise ValueError(f"{op}: routes[{i}] sends mixer track {mixer_track} to itself")
+            if dest in seen:
+                raise ValueError(f"{op}: routes[{i}] repeats destination {dest}")
+            seen.add(dest)
+            enabled_raw, level, sidechain_raw = pkg._validate_route_flags(op, i, route)
+            entry: dict[str, Any] = {"to": dest} if has_to else {"dst": dest}
+            if enabled_raw is not None:
+                entry["enabled"] = enabled_raw
+            if level is not None:
+                entry["level"] = level
+            if sidechain_raw is not None:
+                entry["sidechain"] = sidechain_raw
+            clean_routes.append(entry)
+        if pkg._routing_backend() is None:
+            raise ValueError(f"{op}: mixer routing edits are not available in this build")
+        return {"mixer_track": mixer_track, "routes": clean_routes, "replace": replace}
+
+    # Flat flp_routing shape: {"routes": [{"src", "dst", "enabled"?, "level"?, "sidechain"?}]}
+    replace_raw = payload.get("replace")
+    if replace_raw is not None:
+        if not isinstance(replace_raw, bool):
+            raise ValueError(f"{op}: 'replace' must be true or false")
+        if replace_raw:
+            raise ValueError(f"{op}: 'replace=True' requires 'mixer_track'")
+    routes = pkg._require_list_of_dicts(op, "routes", payload.get("routes"))
+    clean_flat: list[dict[str, Any]] = []
+    for i, route in enumerate(routes):
+        unknown = sorted(set(route) - {"src", "dst", "enabled", "level", "sidechain"})
+        if unknown:
+            raise ValueError(
+                f"{op}: routes[{i}] has unexpected field(s) {unknown}; "
+                "allowed: ['src', 'dst', 'enabled', 'level', 'sidechain']"
+            )
+        src = pkg._optional_int(op, f"routes[{i}].src", route.get("src"), 0, 510)
+        if src is None:
+            raise ValueError(f"{op}: routes[{i}].src is required (or pass top-level 'mixer_track')")
+        if src == 0:
+            raise ValueError(f"{op}: routes[{i}]: cannot route Master track (0) to another mixer track")
+        dst = pkg._optional_int(op, f"routes[{i}].dst", route.get("dst"), 0, 510)
+        if dst is None:
+            raise ValueError(f"{op}: routes[{i}].dst (destination mixer track, 0 = Master) is required")
+        if src == dst:
+            raise ValueError(f"{op}: routes[{i}] sends mixer track {src} to itself")
+        enabled_raw, level, sidechain_raw = pkg._validate_route_flags(op, i, route)
+        entry = {"src": src, "dst": dst}
+        if enabled_raw is not None:
+            entry["enabled"] = enabled_raw
+        if level is not None:
+            entry["level"] = level
+        if sidechain_raw is not None:
+            entry["sidechain"] = sidechain_raw
+        clean_flat.append(entry)
+    if pkg._routing_backend() is None:
+        raise ValueError(f"{op}: mixer routing edits are not available in this build")
+    return {"routes": clean_flat}
+
+
+def _validate_op(
+    op: str,
+    payload: dict[str, Any],
+    *,
+    beats_per_bar: float = 4.0,
+    target_version: tuple[int, ...] | None = None,
+) -> dict[str, Any]:
+    pkg = _pkg()
+    supported = pkg.SUPPORTED_OPS
+    if op not in supported:
+        raise ValueError(f"Unknown op {op!r}. Supported: {', '.join(supported)}")
+    allowed = supported[op]
+    unknown = sorted(set(payload) - set(allowed))
+    if unknown:
+        raise ValueError(f"{op}: unexpected field(s) {unknown}; allowed: {list(allowed)}")
+    if op == "set_tempo":
+        tempo = payload.get("tempo")
+        if isinstance(tempo, bool) or not isinstance(tempo, (int, float)) or not 10.0 <= float(tempo) <= 999.0:
+            raise ValueError("set_tempo: 'tempo' must be a number between 10 and 999 BPM")
+        return {"tempo": float(tempo)}
+    if op == "set_metadata":
+        meta = {k: v for k, v in payload.items() if v is not None}
+        if not meta:
+            raise ValueError("set_metadata: give at least one of title, author, genre")
+        for k, v in meta.items():
+            if not isinstance(v, str):
+                raise ValueError(f"set_metadata: '{k}' must be a string")
+        return meta
+    if op == "set_track_names":
+        names = payload.get("track_names")
+        if not isinstance(names, dict) or not names:
+            raise ValueError("set_track_names: 'track_names' must be a non-empty {track: name} object")
+        out: dict[str, str] = {}
+        for k, v in names.items():
+            try:
+                track = int(k)
+            except (TypeError, ValueError):
+                raise ValueError(f"set_track_names: track {k!r} must be an integer (1-based)") from None
+            if track < 1 or not isinstance(v, str):
+                raise ValueError(f"set_track_names: track {k!r} must be >= 1 with a string name")
+            out[str(track)] = v
+        return {"track_names": out}
+    if op in ("graft_channel", "graft_mixer_chain"):
+        return pkg._validate_graft_op(op, payload)
+    if op == "add_automation_clip":
+        return pkg._validate_automation_op(payload, beats_per_bar=beats_per_bar, target_version=target_version)
+    if op in pkg.SURGICAL_OPS:
+        return pkg.flp_writer.validate_edit_params(op, payload)
+    if op == "set_mixer_routing":
+        return pkg._validate_routing_op(payload)
+    key = allowed[0]
+    items = pkg._require_list_of_dicts(op, key, payload.get(key))
+    if op == "add_patterns":
+        for i, pat in enumerate(items):
+            idx = pat.get("index")
+            if isinstance(idx, bool) or not isinstance(idx, int) or idx < 1:
+                raise ValueError(f"add_patterns: patterns[{i}].index must be an integer >= 1")
+    return {key: items}
+
+
+def _check_pattern_conflicts(base_info: dict[str, Any], patterns: list[dict[str, Any]] | None) -> None:
+    if not patterns:
+        return
+    existing = {int(p["index"]) for p in base_info.get("patterns", [])}
+    seen: set[int] = set()
+    for pat in patterns:
+        idx = int(pat["index"])
+        if idx in existing:
+            raise ValueError(f"Pattern {idx} already exists in the project; queue new patterns with unused indices")
+        if idx in seen:
+            raise ValueError(f"Pattern {idx} is queued twice")
+        seen.add(idx)
+
+
+def _summarize_ops(ops: list[dict[str, Any]]) -> tuple[dict[str, int], list[str]]:
+    """Return `(counts_by_op, ordered_op_names)` for a transaction's queued ops."""
+    counts: dict[str, int] = {}
+    op_names: list[str] = []
+    for item in ops:
+        name = str(item.get("op") or "?") if isinstance(item, dict) else "?"
+        op_names.append(name)
+        counts[name] = counts.get(name, 0) + 1
+    return counts, op_names
+
+
+def _rehydrate_ops(
+    raw_ops: Any,
+    *,
+    beats_per_bar: float,
+    base_version: tuple[int, ...] | None,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Decode, validate, and asset-guard persisted transaction ops.
+
+    Returns ``('ok', clean_ops)``, ``('defer', [])``, or ``('drop', [])``.
+    """
+    pkg = _pkg()
+    if not isinstance(raw_ops, list) or len(raw_ops) > pkg.MAX_OPS_PER_TRANSACTION:
+        return "drop", []
+    clean_ops: list[dict[str, Any]] = []
+    deferred_by_op = False
+    for item in raw_ops:
+        if not isinstance(item, dict):
+            return "drop", []
+        op = item.get("op")
+        raw_payload = item.get("payload")
+        if not isinstance(op, str) or not isinstance(raw_payload, dict):
+            return "drop", []
+        try:
+            payload = pkg._decode_json_safe(raw_payload)
+            validated = pkg._validate_op(
+                op,
+                payload,
+                beats_per_bar=beats_per_bar,
+                target_version=base_version,
+            )
+        except ValueError:
+            return "drop", []
+        asset_status = pkg._check_op_asset_paths(op, validated)
+        if asset_status == "drop":
+            return "drop", []
+        if asset_status == "defer":
+            deferred_by_op = True
+        clean_ops.append({"op": op, "payload": validated})
+    if deferred_by_op:
+        return "defer", []
+    return "ok", clean_ops

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import logging
+import re
+import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from functools import partial
 from typing import Annotated, Any, Literal
 
@@ -12,7 +14,7 @@ from anyio import to_thread
 from mcp.server.mcpserver import Context
 from pydantic import Field
 
-from .. import __version__, mcp_ux, session_console
+from .. import __version__, mcp_ux, path_guard, session_console
 from ..action_journal import ActionJournal, get_journal
 from ..bridge_client import get_client
 from ..file_bridge import is_installed as pr_installed, read_state as pr_state
@@ -61,13 +63,15 @@ def _piano_roll_status() -> dict:
 # Tools the Session Console's buttons call: router names in compact mode, flat tools otherwise.
 COMPACT_CONSOLE_TOOLS: dict[str, str] = {
     "refresh": "fl_project",
-    "diff": "fl_project",
-    "rollback": "fl_project",
+    "diff": "fl_flp",
+    "rollback": "fl_flp",
     "morph": "fl_plugins",
     "checkpoint_rollback": "fl_project",
     "take_keep": "fl_project",
     "take_discard": "fl_project",
     "job_cancel": "fl_project",
+    "sync_reload": "fl_flp",
+    "sync_mark_reloaded": "fl_flp",
 }
 FLAT_CONSOLE_TOOLS: dict[str, str] = {
     "refresh": "fl_session_console",
@@ -78,6 +82,8 @@ FLAT_CONSOLE_TOOLS: dict[str, str] = {
     "take_keep": "fl_take_keep",
     "take_discard": "fl_take_discard",
     "job_cancel": "fl_job_cancel",
+    "sync_reload": "project_sync_handoff",
+    "sync_mark_reloaded": "project_sync_handoff",
 }
 
 
@@ -90,18 +96,47 @@ COMPACT_CONSOLE_TOOL_ACTIONS: dict[str, str] = {
     "take_keep": "take_keep",
     "take_discard": "take_discard",
     "job_cancel": "job_cancel",
+    "sync_reload": "sync_handoff",
+    "sync_mark_reloaded": "sync_handoff",
 }
+COMPACT_CONSOLE_ACTIONS = COMPACT_CONSOLE_TOOL_ACTIONS
 
 
-def console_tool_names(compact: bool) -> dict[str, str]:
-    """Tool names for the Session Console buttons (meta tools such as `fl_rollback`,
-    `fl_take_keep` and `fl_job_cancel` are routed through `fl_project` when compact)."""
-    return dict(COMPACT_CONSOLE_TOOLS if compact else FLAT_CONSOLE_TOOLS)
+def console_tool_names(
+    compact: bool,
+    *,
+    active_routers: Collection[str] | None = None,
+) -> dict[str, str]:
+    """Tool names for the Session Console buttons (version/sync actions route through `fl_flp`
+    and session/meta tools such as `fl_rollback`, `fl_take_keep` and `fl_job_cancel` route
+    through `fl_project` when compact and those routers are active)."""
+    if not compact:
+        return dict(FLAT_CONSOLE_TOOLS)
+    if active_routers is None:
+        return dict(COMPACT_CONSOLE_TOOLS)
+    active = set(active_routers)
+    return {
+        kind: (router if router in active else FLAT_CONSOLE_TOOLS[kind])
+        for kind, router in COMPACT_CONSOLE_TOOLS.items()
+    }
 
 
-def console_tool_actions(compact: bool) -> dict[str, str]:
+def console_tool_actions(
+    compact: bool,
+    *,
+    active_routers: Collection[str] | None = None,
+) -> dict[str, str]:
     """Compact router `action` names paired with `console_tool_names(compact)` (empty in flat mode)."""
-    return dict(COMPACT_CONSOLE_TOOL_ACTIONS) if compact else {}
+    if not compact:
+        return {}
+    if active_routers is None:
+        return dict(COMPACT_CONSOLE_TOOL_ACTIONS)
+    active = set(active_routers)
+    return {
+        kind: action
+        for kind, action in COMPACT_CONSOLE_TOOL_ACTIONS.items()
+        if COMPACT_CONSOLE_TOOLS[kind] in active
+    }
 
 
 def _console_project(project_path: str | None, project_name: str | None, memory: dict[str, Any] | None,
@@ -299,6 +334,54 @@ _SETUP_MESSAGES: dict[str, str] = {
     "update_bridge": "Update the installed fLMCP bridge scripts to this server's version?",
 }
 
+_WIN_DRIVE_ABS_RE = re.compile(r"^[A-Za-z]:[/\\]")
+
+
+def _guard_optional_path(
+    raw: str | None,
+    *,
+    mode: Literal["read", "write"],
+    purpose: str,
+) -> str | None:
+    """Validate optional path args; treat None/'' as None and guard any other string (including whitespace)."""
+    if raw is None or raw == "":
+        return None
+    path_guard.guard_path(raw, mode=mode, purpose=purpose, allow_missing=True)
+    return raw
+
+
+def _guard_raw_bridge_action(action: str, params: dict[str, Any] | None) -> None:
+    """Guard filesystem paths supplied to raw/batch bridge commands such as `mixer.loadEffect`."""
+    if not isinstance(action, str) or action.strip().casefold() != "mixer.loadeffect":
+        return
+    if not isinstance(params, dict) or "preset" not in params or params["preset"] is None:
+        return
+    preset = params["preset"]
+    if not isinstance(preset, str):
+        return
+    if "\x00" in preset or any(ord(ch) < 0x20 for ch in preset):
+        raise ValueError("mixer.loadEffect preset must not contain control characters")
+    if not preset.strip():
+        raise ValueError("mixer.loadEffect preset must not be empty")
+    if ".." in re.split(r"[/\\]", preset):
+        raise ValueError("mixer.loadEffect preset must not contain '..' traversal")
+    if preset.startswith(("\\\\", "//")):
+        raise ValueError("mixer.loadEffect preset must not use UNC or device prefixes")
+    is_drive_abs = bool(_WIN_DRIVE_ABS_RE.match(preset))
+    is_root_abs = preset.startswith(("/", "\\"))
+    is_tilde = preset.startswith("~")
+    if is_drive_abs:
+        if ":" in preset[2:]:
+            raise ValueError("mixer.loadEffect preset contains an invalid ':' character")
+        if sys.platform != "win32":
+            raise ValueError("mixer.loadEffect preset must not use drive prefixes on this platform")
+        path_guard.guard_path(preset, mode="read", purpose="mixer effect preset", allow_missing=True)
+        return
+    if ":" in preset:
+        raise ValueError("mixer.loadEffect preset must not contain ':'")
+    if is_root_abs or is_tilde:
+        path_guard.guard_path(preset, mode="read", purpose="mixer effect preset", allow_missing=True)
+
 
 def register(
     tools: ToolRegistrar,
@@ -344,48 +427,83 @@ def register(
     @tools.write("Setup and Repair FL Studio Bridge")
     async def fl_setup(
         action: Annotated[
-            Literal["check", "fix", "install_bridge", "update_bridge"],
-            Field(description="'check' (default) diagnoses the install like `flmcp doctor`; 'fix' repairs scripts and the controller assignment; 'install_bridge' copies the bridge scripts and assigns the controller; 'update_bridge' refreshes outdated installed scripts."),
+            Literal["check", "fix", "install_bridge", "update_bridge", "self_test"],
+            Field(description="'check' (default) diagnoses the install like `flmcp doctor`; 'fix' repairs scripts and the controller assignment; 'install_bridge' copies the bridge scripts and assigns the controller; 'update_bridge' refreshes outdated installed scripts; 'self_test' runs a non-destructive live end-to-end verification of files, MIDI wake, bridge ping, audio capture, Patch Mine, and Piano Roll diagnostics."),
         ] = "check",
         dry_run: Annotated[
             bool,
-            Field(description="If True, report what 'fix', 'install_bridge' or 'update_bridge' would change without writing anything. Ignored by 'check'."),
+            Field(description="If True, report what 'fix', 'install_bridge' or 'update_bridge' would change without writing anything. Ignored by 'check' and 'self_test'."),
         ] = False,
         force_while_running: Annotated[
             bool,
             Field(description="'install_bridge' only: write the controller assignment even while FL Studio runs (FL rewrites it on exit, so close FL first when you can). Default False."),
         ] = False,
+        test_piano_roll: Annotated[
+            bool,
+            Field(description="'self_test' only: when True and the bridge is live, also run a read-only Piano Roll export check without modifying any notes. Default False."),
+        ] = False,
+        test_audio_loopback: Annotated[
+            bool,
+            Field(description="'self_test' only: when True and FL Studio is running with the [audio] extra, run a short passive FL-only loopback capture to verify live audio and diagnose exclusive ASIO silence or macOS permissions. Default False."),
+        ] = False,
+        timeout_sec: Annotated[
+            float | None,
+            Field(description="'self_test' only: optional timeout in seconds for the live bridge ping and Piano Roll check (positive finite float, default 5.0 when omitted)."),
+        ] = None,
+        index_factory_patches: Annotated[
+            bool,
+            Field(description="'fix' only: when True (and dry_run=False), also bootstrap FL Studio's factory generator presets into Patch Mine. Default False."),
+        ] = False,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
-        """Check, repair, install or update the fLMCP bridge setup from chat (the JSON counterpart of `flmcp doctor [--fix]` and `flmcp install`).
+        """Check, repair, install, update or live self-test the fLMCP bridge setup from chat (the JSON counterpart of `flmcp doctor [--fix]`, `flmcp doctor --self-test`, and `flmcp install`).
 
-        `action='check'` is read-only: it returns every link of the chain (scripts, MIDI
-        port, controller assignment, FL instances), `issues` with fix hints and
-        `next_steps`. The other actions write FL's script folders and (Windows) the
-        controller registry values; pass `dry_run=True` to preview them. Clients with
-        elicitation get a confirmation dialog before a real write; declining returns
-        `ok=False, cancelled=True` without touching anything. After installing or
-        updating, restart FL Studio (or reload MIDI scripts) and call `fl_ping`.
+        `action='check'` is read-only and offline: it returns every link of the chain (scripts,
+        MIDI port, controller assignment, FL instances), `issues` with fix hints and `next_steps`.
+        `action='self_test'` is a non-destructive live check (pings the running bridge, checks
+        loopback capture, Patch Mine, optional read-only Piano Roll trigger when
+        `test_piano_roll=True`, and optional passive FL-only audio loopback check when
+        `test_audio_loopback=True`) and never modifies FL state or prompts for confirmation. The
+        other actions write FL's script folders and (Windows) the controller registry values (with
+        `index_factory_patches=True` also bootstrapping factory presets in `'fix'`); pass
+        `dry_run=True` to preview them. Clients with elicitation get a confirmation dialog before
+        a real write; declining returns `ok=False, cancelled=True` without touching anything. After
+        installing or updating, restart FL Studio (or reload MIDI scripts) and call `fl_ping`.
         """
         from .. import setup_service
 
         if action == "check":
             return await to_thread.run_sync(setup_service.setup_check)
+        if action == "self_test":
+            st_kwargs: dict[str, Any] = {"test_piano_roll": test_piano_roll}
+            if test_audio_loopback:
+                st_kwargs["test_audio_loopback"] = True
+            if timeout_sec is not None:
+                st_kwargs["timeout_sec"] = timeout_sec
+            return await to_thread.run_sync(
+                partial(setup_service.setup_self_test, **st_kwargs)
+            )
         if action == "fix":
-            run = partial(setup_service.setup_fix, dry_run=dry_run)
+            fix_kwargs: dict[str, Any] = {"dry_run": dry_run}
+            if index_factory_patches:
+                fix_kwargs["index_factory_patches"] = True
+            run = partial(setup_service.setup_fix, **fix_kwargs)
         elif action == "install_bridge":
             run = partial(setup_service.setup_install_bridge, dry_run=dry_run,
                           force_while_running=force_while_running)
         elif action == "update_bridge":
             run = partial(setup_service.setup_update_bridge, dry_run=dry_run)
         else:  # Literal validation normally stops this first
-            raise ValueError("action must be one of: check, fix, install_bridge, update_bridge")
+            raise ValueError("action must be one of: check, fix, install_bridge, update_bridge, self_test")
         confirmation: str | None = None
         if not dry_run and ctx is not None:
+            summary: dict[str, Any] = {"action": action, "force_while_running": force_while_running}
+            if action == "fix" and index_factory_patches:
+                summary["index_factory_patches"] = True
             decision = await mcp_ux.confirm_or_elicit(
                 ctx,
                 message=_SETUP_MESSAGES[action],
-                summary={"action": action, "force_while_running": force_while_running},
+                summary=summary,
                 fallback_approve=True,
             )
             if not decision.get("approved"):
@@ -448,6 +566,7 @@ def register(
         Side effects, validation, and undoability depend on the target action; unknown actions
         or offline bridge state raise a tool error.
         """
+        _guard_raw_bridge_action(action, params)
         return get_client().call(action, **(params or {}))
 
     @tools.write("Run Bridge Actions in Order", destructive=True)
@@ -473,6 +592,7 @@ def register(
             action, params = item.get("action"), item.get("params", {})
             if not isinstance(action, str) or not action or not isinstance(params, dict):
                 raise ValueError("Each item requires an action name and an optional params object")
+            _guard_raw_bridge_action(action, params)
             batch.append((action, params))
         return {"results": get_client().call_batch(batch)}
 
@@ -543,7 +663,7 @@ def register(
         ] = None,
         include_params: Annotated[
             bool,
-            Field(description="If True (default), include each matching tool's concise parameter names (`name` required, `name?` optional)."),
+            Field(description="If True (default), include each matching tool's `params` names (`name` / `name?`) and compact typed `args` schema (`{required, optional}`)."),
         ] = True,
         limit: Annotated[
             int,
@@ -553,15 +673,15 @@ def register(
         """Search all fLMCP tools (including unloaded groups) by keyword or group without expanding full schemas into context.
 
         Use in `compact` (default) or focused presets (`core`, `lean`, `mix`) to find the exact
-        action name, parameter list, and compact `router`/`router_action` target before invoking
-        a domain router or activating full typed tools via `fl_enable_toolsets`. Use
+        action name, typed `args` schema, and compact `router`/`router_action` target before invoking
+        a domain router or activating flat typed tools via `fl_enable_toolsets`. Use
         `fl_list_toolsets` instead to inspect active presets and group counts.
 
         Read-only; runs locally in memory with FL Studio closed and never modifies state. Raises
         a tool error if `limit < 1` or `group` is unrecognized. Returns `{total_matches,
         returned, compact_active, tools}` where each item includes `name`, `group`, `title`,
-        `enabled`, `read_only`, `destructive`, `summary`, optional `params`, and (when compact
-        is active) `router` + `router_action`.
+        `enabled`, `read_only`, `destructive`, `summary`, optional `params` + compact `args`
+        (`{required, optional}`), and (when compact is active) `router` + `router_action`.
         """
         if search_tools is None:
             return {"ok": False, "error": "Tool catalog search is unavailable in this registration context"}
@@ -744,6 +864,7 @@ def register(
         `takes` the variation takes (with Keep/Discard via `fl_take_keep`/`fl_take_discard`)
         and `jobs` the newest background jobs (cancel via `fl_job_cancel`).
         """
+        project_path = _guard_optional_path(project_path, mode="read", purpose="project")
         from .. import project_memory
         from .project import get_tx_manager
 
@@ -786,9 +907,33 @@ def register(
             except Exception as exc:  # noqa: BLE001
                 notes.append(f"version history unavailable: {exc}")
 
+        sync_info: dict[str, Any] | None = None
+        if project_path:
+            try:
+                from .. import project_sync
+
+                raw_unsaved = live.get("has_unsaved_changes") if isinstance(live, dict) else None
+                sync_info = project_sync.get_sync_status(
+                    project_path,
+                    fl_running=True if connected else None,
+                    has_unsaved_edits=raw_unsaved if isinstance(raw_unsaved, bool) else None,
+                )
+                session_console.record_sync_state(sync_info)
+            except Exception as exc:  # noqa: BLE001 - live sync status is best effort
+                notes.append(f"project sync status unavailable: {exc}")
+
         history = active_journal.history(limit=25)
+        active_routers: set[str] | None = None
         try:
-            compact = "compact" in (describe_toolsets().get("groups") or {})
+            groups_map = describe_toolsets().get("groups") or {}
+            compact_group = groups_map.get("compact")
+            if isinstance(compact_group, dict) and isinstance(
+                compact_group.get("enabled_tools"), (list, tuple, set)
+            ):
+                active_routers = {str(name) for name in compact_group["enabled_tools"]}
+                compact = bool(active_routers)
+            else:
+                compact = "compact" in groups_map
         except Exception:  # noqa: BLE001
             compact = True
         morph: dict[str, Any] | None = None
@@ -797,8 +942,8 @@ def register(
         except Exception as exc:  # noqa: BLE001 - the console still works without the morph pair
             notes.append(f"patch snapshots unavailable: {exc}")
 
-        tool_names = console_tool_names(compact)
-        tool_actions = console_tool_actions(compact)
+        tool_names = console_tool_names(compact, active_routers=active_routers)
+        tool_actions = console_tool_actions(compact, active_routers=active_routers)
         state: dict[str, Any] = {
             "ok": True,
             "resource_uri": session_console.CONSOLE_RESOURCE_URI,
@@ -818,6 +963,10 @@ def register(
         for key in ("energy", "meters", "ab_audio"):
             if telemetry.get(key):
                 state[key] = telemetry[key]
+        if sync_info is not None:
+            state["sync"] = sync_info
+        elif telemetry.get("sync"):
+            state["sync"] = telemetry["sync"]
         try:
             takes = _sync_console_takes()
         except Exception as exc:  # noqa: BLE001 - takes are a nicety
@@ -973,6 +1122,7 @@ def register(
         Returns the kept `take`, `discarded` ids and the refreshed `takes` for the Session
         Console. Raises a tool error for an unknown or already discarded take.
         """
+        flp_path = _guard_optional_path(flp_path, mode="write", purpose="project memory")
         from .. import variations
 
         bridge = _live_bridge()
@@ -1022,7 +1172,7 @@ def register(
     def fl_run_benchmark(
         categories: Annotated[
             list[str] | None,
-            Field(description="Optional FLBench categories to run: 'discovery', 'composition', 'flp_compiler', 'stems_remix', 'mixing_audio', 'sound_design', 'sample_library', 'reliability', 'v1_compiler', 'v1_production'. None runs all."),
+            Field(description="Optional FLBench categories to run: 'discovery', 'composition', 'flp_compiler', 'stems_remix', 'mixing_audio', 'sound_design', 'sample_library', 'reliability', 'v1_compiler', 'v1_production', 'v11_binary', 'v11_studio', 'v11_ux_platform', 'v12_hardening', 'v13_masterpiece'. None runs all."),
         ] = None,
         task_ids: Annotated[
             list[str] | None,
@@ -1033,7 +1183,7 @@ def register(
             Field(description="If True, also return a README-ready Markdown scorecard under `markdown`. Default False."),
         ] = False,
     ) -> dict[str, Any]:
-        """Run the offline FLBench producer benchmark (65 tasks across 13 categories: discovery, composition, FLP compiling, stems, mixing, sound design, samples, reliability, v1_compiler, v1_production, v11_binary, v11_studio, v11_ux_platform) and return a pass/fail scorecard.
+        """Run the offline FLBench producer benchmark (75 tasks across 15 categories: discovery, composition, FLP compiling, stems, mixing, sound design, samples, reliability, v1_compiler, v1_production, v11_binary, v11_studio, v11_ux_platform, v12_hardening, v13_masterpiece) and return a pass/fail scorecard.
 
         Needs no FL Studio and writes only to temporary folders. Takes a few seconds to a
         minute depending on the selection. Returns `{ok, passed, total, pass_rate, by_category, results}`.
@@ -1077,7 +1227,9 @@ def _run_flbench_isolated(
     for tid in task_ids or ():
         cmd += ["--task", tid]
     env = dict(os.environ)
-    src = str(Path(flbench.__file__).resolve().parents[1])  # make the same package importable
+    import fl_studio_mcp as _pkg
+
+    src = str(Path(_pkg.__file__).resolve().parents[1])  # make the same package importable
     env["PYTHONPATH"] = os.pathsep.join(p for p in (src, env.get("PYTHONPATH", "")) if p)
     env["PYTHONIOENCODING"] = "utf-8"
     try:

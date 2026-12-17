@@ -1,0 +1,1393 @@
+(function () {
+  "use strict";
+  var SVGNS = "http://www.w3.org/2000/svg";
+  var PROTOCOL = __PROTOCOL__;
+  var CONSOLE_URI = __CONSOLE_URI__;
+  // Session Console 2.0 & Live-Sync tools, used when `state.tools` doesn't name them.
+  var V2_TOOLS = __V2_TOOLS__;
+  var SYNC_TOOLS = __SYNC_TOOLS__;
+  var SYNC_STATES = {
+    in_sync: { label: "IN SYNC", pill: "ok" },
+    disk_ahead: { label: "DISK AHEAD", pill: "busy" },
+    fl_dirty: { label: "FL DIRTY", pill: "bad" },
+    fl_closed: { label: "FL CLOSED", pill: "" },
+    different_project: { label: "OTHER PROJECT", pill: "" },
+    missing: { label: "MISSING", pill: "bad" }
+  };
+  var stateEl = document.getElementById("flmcp-initial-state");
+  var state = stateEl && stateEl.textContent
+    ? JSON.parse(stateEl.textContent)
+    : (window.__INITIAL_STATE__ && typeof window.__INITIAL_STATE__ === "object" && !Array.isArray(window.__INITIAL_STATE__)
+      ? JSON.parse(JSON.stringify(window.__INITIAL_STATE__))
+      : {});
+  var nextId = 1;
+  var pending = new Map();
+  var busy = false;
+  var diffState = null;
+  // The armed two-click confirmation lives here, not on a button: every render
+  // rebuilds the version rows, so a refresh between the clicks must not disarm it.
+  var armedKey = null;
+  var armedTimer = null;
+  // A/B audition: the URI loaded in each <audio>, and the side played last.
+  var abSrc = { a: null, b: null };
+  var abLast = null;
+  // Take previews survive re-renders (moving a playing <audio> keeps it playing).
+  var takeAudio = new Map();
+  var pendingSeek = new WeakMap();
+  var TAKE_STATUSES = { pending: true, kept: true, discarded: true };
+  var DATA_AUDIO_URI_RE = /^data:audio\/[a-z0-9.+-]+;base64,(?=\s*[A-Za-z0-9+/=])[A-Za-z0-9+/=\s]+$/i;
+  var BLOB_URI_RE = /^blob:\S+$/;
+
+  function $(id) { return document.getElementById(id); }
+  function num(v) { return typeof v === "number" && isFinite(v) ? v : null; }
+  function audioUri(v) {
+    return typeof v === "string" && (DATA_AUDIO_URI_RE.test(v) || BLOB_URI_RE.test(v)) ? v : null;
+  }
+  function text(el, v) { el.textContent = v == null ? "" : String(v); return el; }
+  function make(tag, cls, content) {
+    var el = document.createElement(tag);
+    if (cls) el.className = cls;
+    if (content != null) el.textContent = String(content);
+    return el;
+  }
+  function svg(tag, attrs, content) {
+    var el = document.createElementNS(SVGNS, tag);
+    for (var k in attrs) if (Object.prototype.hasOwnProperty.call(attrs, k)) el.setAttribute(k, String(attrs[k]));
+    if (content != null) el.textContent = String(content);
+    return el;
+  }
+  function toast(msg, isErr) {
+    var t = $("toast");
+    text(t, msg);
+    t.className = "show" + (isErr ? " err" : "");
+    clearTimeout(toast.timer);
+    toast.timer = setTimeout(function () { t.className = ""; }, 3500);
+  }
+
+  // ---- JSON-RPC over postMessage (MCP Apps) ---------------------------------
+  function post(msg) { window.parent.postMessage(msg, "*"); }
+  function notify(method, params) { post({ jsonrpc: "2.0", method: method, params: params || {} }); }
+  function request(method, params) {
+    var id = nextId++;
+    return new Promise(function (resolve, reject) {
+      var timer = setTimeout(function () {
+        pending.delete(id);
+        reject(new Error(method + " timed out"));
+      }, 60000);
+      pending.set(id, { resolve: resolve, reject: reject, timer: timer });
+      post({ jsonrpc: "2.0", id: id, method: method, params: params || {} });
+    });
+  }
+  window.addEventListener("message", function (event) {
+    if (event.source !== window.parent) return;
+    var msg = event.data;
+    if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0") return;
+    if (msg.id != null && !msg.method) {
+      var p = pending.get(msg.id);
+      if (!p) return;
+      pending.delete(msg.id);
+      clearTimeout(p.timer);
+      if (msg.error) p.reject(new Error(msg.error.message || "Host error"));
+      else p.resolve(msg.result);
+      return;
+    }
+    if (msg.method === "ui/notifications/tool-result") {
+      applyToolResult(msg.params);
+    } else if (msg.method === "ui/resource-teardown" && msg.id != null) {
+      post({ jsonrpc: "2.0", id: msg.id, result: {} });
+    } else if (msg.method === "ping" && msg.id != null) {
+      post({ jsonrpc: "2.0", id: msg.id, result: {} });
+    }
+  });
+
+  function isSyncPayload(v) {
+    return !!(v && typeof v === "object" && !Array.isArray(v) && typeof v.state === "string" && v.state.trim());
+  }
+
+  function applyConsoleState(data, fullReplace) {
+    if (!data || typeof data !== "object" || Array.isArray(data)) return;
+    var keys = ["project", "bridge", "versions", "energy", "meters", "morph", "journal",
+                "ab_audio", "takes", "jobs", "sync"];
+    var optionalKeys = ["ab_audio", "takes", "energy", "meters", "morph", "jobs", "sync"];
+    keys.forEach(function (k) { if (k in data) state[k] = data[k]; });
+    if (fullReplace) {
+      optionalKeys.forEach(function (k) { if (!(k in data)) delete state[k]; });
+    }
+    if ("sync" in state && !isSyncPayload(state.sync)) delete state.sync;
+    if (data.tools && typeof data.tools === "object") {
+      // Replace, never merge: switching compact -> flat with partial `data.tools`
+      // must drop stale router names (e.g. `fl_flp`) and stale router actions.
+      state.tools = {};
+      for (var t in data.tools) if (typeof data.tools[t] === "string") state.tools[t] = data.tools[t];
+      var acts = data.tool_actions && typeof data.tool_actions === "object" ? data.tool_actions : {};
+      state.tool_actions = {};
+      for (var a in acts) if (typeof acts[a] === "string") state.tool_actions[a] = acts[a];
+    }
+  }
+
+  // ---- Standalone loopback HTTP bridge (`flmcp console`) --------------------
+  function httpApi() {
+    var api = window.__FLMCP_HTTP_API__;
+    return api && typeof api === "object" && typeof api.token === "string" && api.token ? api : null;
+  }
+  function httpBase(api) {
+    return typeof api.baseUrl === "string" ? api.baseUrl.replace(/\/+$/, "") : "";
+  }
+  function stateUrl(api, projectPath) {
+    var url = httpBase(api) + "/api/state";
+    var p = projectPath || (state.project && state.project.path) || "";
+    if (p) url += "?project_path=" + encodeURIComponent(String(p));
+    return url;
+  }
+  function parseHttpBody(resp) {
+    if (resp && typeof resp.json === "function") {
+      return resp.json().catch(function () { return null; });
+    }
+    if (resp && typeof resp.text === "function") {
+      return resp.text().then(function (raw) {
+        if (!raw) return null;
+        try { return JSON.parse(raw); } catch (e) { return null; }
+      });
+    }
+    return Promise.resolve(null);
+  }
+  function fetchJson(url, opts) {
+    var fn = typeof window.fetch === "function" ? window.fetch : (typeof fetch === "function" ? fetch : null);
+    if (!fn) return Promise.reject(new Error("fetch is not available"));
+    return fn(url, opts).then(function (resp) {
+      return parseHttpBody(resp).then(function (body) {
+        if (!resp || !resp.ok) {
+          var msg = (body && typeof body === "object" && (body.error || body.message)) ||
+            ("HTTP " + (resp && resp.status != null ? resp.status : "error"));
+          throw new Error(String(msg));
+        }
+        if (!body || typeof body !== "object") {
+          throw new Error("Invalid JSON response");
+        }
+        return body;
+      });
+    });
+  }
+  function fetchState(api, projectPath) {
+    return fetchJson(stateUrl(api, projectPath), {
+      method: "GET",
+      headers: { "X-FLMCP-Token": api.token }
+    });
+  }
+  function callToolHttp(api, kind, req) {
+    if (kind === "refresh") {
+      var args = (req && req.arguments) || {};
+      var pp = args.project_path || (args.args && args.args.project_path) || "";
+      return fetchState(api, pp).then(function (data) {
+        return { structuredContent: data, isError: false, _stateRefreshed: true };
+      });
+    }
+    return fetchJson(httpBase(api) + "/api/action", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-FLMCP-Token": api.token
+      },
+      body: JSON.stringify({ name: req.name, arguments: req.arguments || {} })
+    }).then(function (body) {
+      var hasState = !!(body.state && typeof body.state === "object" && !Array.isArray(body.state));
+      if (hasState) {
+        applyConsoleState(body.state, body.state.resource_uri === CONSOLE_URI);
+      }
+      if (body.ok === false) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: String(body.error || "Action failed") }],
+          structuredContent: body.result && typeof body.result === "object"
+            ? body.result
+            : { ok: false, error: body.error || "Action failed" },
+          _stateRefreshed: hasState
+        };
+      }
+      var resData = body.result && typeof body.result === "object" ? body.result : {};
+      return {
+        isError: false,
+        structuredContent: resData,
+        _stateRefreshed: hasState
+      };
+    });
+  }
+
+  // `kind` names the console button that made the call. Results the host pushes
+  // have no kind: they only count when they are console state (`resource_uri`),
+  // so another tool's `versions` or `project` key can never replace the console's.
+  function applyToolResult(result, kind) {
+    if (!result || typeof result !== "object") return;
+    var data = result.structuredContent;
+    if (data && typeof data === "object" && !Array.isArray(data)) {
+      var isConsole = data.resource_uri === CONSOLE_URI;
+      if (kind === "diff") {
+        if (!result.isError && data.ok !== false) diffState = data;
+      } else if (kind === "job_cancel" && !isConsole) {
+        if (!result.isError) {
+          if (Array.isArray(data.jobs)) state.jobs = data.jobs;
+          else {
+            var jobUpdate = data.job && typeof data.job === "object" ? data.job : data;
+            if (jobUpdate && jobUpdate.job_id != null) mergeJob(jobUpdate);
+          }
+        }
+      } else if ((kind === "take_keep" || kind === "take_discard") && !isConsole) {
+        if (!result.isError && data.ok !== false && Array.isArray(data.takes)) {
+          state.takes = data.takes;
+        }
+      } else if (kind === "refresh" || isConsole) {
+        applyConsoleState(data, isConsole);
+      }
+      if (!result.isError && isSyncPayload(data.sync)) {
+        var syncKey = data.sync.state.trim().toLowerCase();
+        if (kind || isConsole || Object.prototype.hasOwnProperty.call(SYNC_STATES, syncKey)) {
+          state.sync = data.sync;
+        }
+      } else if (!result.isError && isSyncPayload(data) && (
+        kind === "sync_reload" || kind === "sync_mark_reloaded" ||
+        (Object.prototype.hasOwnProperty.call(SYNC_STATES, data.state.trim().toLowerCase()) &&
+         ("needs_reload" in data || "safe_to_edit_offline" in data))
+      )) {
+        state.sync = data;
+      }
+      if ((kind || isConsole) && data.journal_entry && typeof data.journal_entry === "object") {
+        state.journal = [data.journal_entry].concat(Array.isArray(state.journal) ? state.journal : []);
+      }
+    }
+    if (result.isError) {
+      var first = Array.isArray(result.content) && result.content[0];
+      toast((first && first.text) || "Tool call failed", true);
+    }
+    render();
+  }
+
+  var COMPACT_ACTIONS = {
+    refresh: "session_console",
+    diff: "version_diff",
+    rollback: "version_rollback",
+    morph: "patch_morph",
+    checkpoint_rollback: "rollback",
+    take_keep: "take_keep",
+    take_discard: "take_discard",
+    job_cancel: "job_cancel",
+    sync_reload: "sync_handoff",
+    sync_mark_reloaded: "sync_handoff"
+  };
+
+  function resolveToolCall(kind, rawArgs) {
+    var name = (state.tools && state.tools[kind]) || V2_TOOLS[kind] || SYNC_TOOLS[kind];
+    if (!name) return null;
+    var actions = state.tool_actions || {};
+    var routerAction = typeof actions[kind] === "string" && actions[kind] ? actions[kind] : null;
+    if (!routerAction && (name === "fl_project" || name === "fl_plugins" || name === "fl_flp")) {
+      routerAction = COMPACT_ACTIONS[kind] || null;
+    }
+    var p = state.project || {};
+    var args = Object.assign({}, rawArgs || {});
+    if (kind === "refresh") {
+      if (p.path && !("project_path" in args)) args.project_path = p.path;
+    } else if (kind === "diff" && (name === "project_version_diff" || routerAction === "version_diff")) {
+      args = {
+        project_path: p.path || "",
+        version_a: args.against || "v0001",
+        version_b: args.version || "head"
+      };
+    } else if (kind === "rollback" && (name === "project_version_rollback" || routerAction === "version_rollback")) {
+      args = {
+        project_path: p.path || "",
+        version_id: args.version || ""
+      };
+    } else if (kind === "morph" && (name === "plugin_patch_morph" || routerAction === "patch_morph")) {
+      var m = state.morph || {};
+      args = {
+        action: "morph",
+        snapshot_a: args.from || "",
+        snapshot_b: args.to || "",
+        t: args.amount,
+        dry_run: false
+      };
+      // Send the morph to the plugin the snapshots were taken from, not the tool's default channel 0.
+      if (num(m.index) != null) args.index = m.index;
+      if (num(m.slot) != null) args.slot = m.slot;
+      if (m.location === "channel" || m.location === "mixer") args.location = m.location;
+    } else if ((kind === "sync_reload" || kind === "sync_mark_reloaded") &&
+               (name === "project_sync_handoff" || routerAction === "sync_handoff")) {
+      var s = state.sync && typeof state.sync === "object" ? state.sync : {};
+      var syncPath = args.project_path || s.project_path || p.path || "";
+      args = {
+        mode: kind === "sync_reload" ? "reload_after_edit" : "mark_reloaded"
+      };
+      if (syncPath) args.project_path = syncPath;
+    }
+    if (routerAction) {
+      return { name: name, arguments: { action: routerAction, args: args } };
+    }
+    return { name: name, arguments: args };
+  }
+
+  function callTool(kind, args, label, quiet) {
+    var req = resolveToolCall(kind, args);
+    if (!req || busy) return Promise.resolve();
+    var api = httpApi();
+    var done = false;
+    var stateRefreshed = false;
+    setBusy(true);
+    var callPromise = api ? callToolHttp(api, kind, req) : request("tools/call", req);
+    return callPromise
+      .then(function (res) {
+        if (res && res._stateRefreshed) stateRefreshed = true;
+        applyToolResult(res, kind);
+        if (!(res && res.isError)) {
+          var sc = res && res.structuredContent;
+          if (sc && typeof sc === "object" && sc.ok === false) {
+            toast(sc.hint || sc.reason || sc.error || (label + " skipped"), true);
+            return;
+          }
+          done = true;
+          if (quiet) return;
+          if (kind === "diff" && sc && typeof sc === "object" && sc.version_a && sc.version_b) {
+            toast(sc.identical === true ? "Versions " + sc.version_a + " and " + sc.version_b + " are identical"
+              : "Diff " + sc.version_a + " → " + sc.version_b + " shown below the timeline");
+          } else if (kind === "rollback") {
+            if (sc && sc.reloaded === true) {
+              toast("Reloaded in FL Studio");
+            } else if (sc && sc.reload_requested && sc.reloaded == null) {
+              toast(sc.reload_note || "Reload requested — FL Studio has not confirmed the load yet");
+            } else {
+              toast((sc && sc.reload_note) ||
+                "Restored — reopen the project in FL Studio (File > Recent files)");
+            }
+          } else if (kind === "take_keep") {
+            if (sc && sc.fl_applied === false) {
+              toast(sc.hint || ("Kept " + label + " (not applied in FL Studio)"), true);
+            } else {
+              toast("Kept " + label);
+            }
+          } else if (kind === "take_discard") {
+            if (sc && sc.fl_applied === false) {
+              toast(sc.hint || ("Discarded " + label + " (not applied in FL Studio)"), true);
+            } else {
+              toast("Discarded " + label);
+            }
+          } else if (kind === "job_cancel") {
+            toast("Cancel requested for " + label);
+          } else if (kind === "sync_reload") {
+            if (sc && sc.reloaded === true) {
+              toast("Reloaded in FL Studio");
+            } else if (sc && sc.manual_reload_required) {
+              toast(sc.hint || "Reopen in FL Studio via File > Recent files, then click Mark Reloaded");
+            } else {
+              toast((sc && sc.hint) || "Reload requested");
+            }
+          } else if (kind === "sync_mark_reloaded") {
+            toast((sc && sc.hint) || "Marked project as reloaded in FL Studio");
+          } else {
+            toast(label + " done");
+          }
+        }
+      })
+      .catch(function (err) { toast(label + " failed: " + err.message, true); })
+      .then(function () {
+        setBusy(false);
+        // A rollback or undo moves HEAD and the journal: reload them without replacing the toast.
+        if (done && !stateRefreshed && (kind === "rollback" || kind === "checkpoint_rollback")) {
+          return callTool("refresh", {}, "Refresh", true).then(function () { return done; });
+        }
+        return done;
+      });
+  }
+
+  function mergeJob(update) {
+    var jobs = Array.isArray(state.jobs) ? state.jobs : [];
+    jobs.forEach(function (j) {
+      if (!j || typeof j !== "object" || String(j.job_id) !== String(update.job_id)) return;
+      ["status", "progress", "message", "cancel_requested", "error"].forEach(function (k) {
+        if (k in update) j[k] = update[k];
+      });
+    });
+  }
+  function setTakeStatus(id, status) {
+    (Array.isArray(state.takes) ? state.takes : []).forEach(function (t) {
+      if (t && typeof t === "object" && String(t.take_id) === String(id)) t.status = status;
+    });
+  }
+
+  function setBusy(on) {
+    busy = on;
+    render();
+  }
+
+  // Two-step confirmation (sandboxed iframes often block window.confirm).
+  // `key` is action + version id; the armed key survives re-renders for 4 s.
+  function disarm() {
+    clearTimeout(armedTimer);
+    armedTimer = null;
+    armedKey = null;
+  }
+  function armed(key, onConfirm) {
+    if (armedKey === key) {
+      disarm();
+      render();
+      onConfirm();
+      return;
+    }
+    disarm();
+    armedKey = key;
+    armedTimer = setTimeout(function () { disarm(); render(); }, 4000);
+    render();
+  }
+  function showArmed(button, key, label, description) {
+    var on = armedKey === key && !button.disabled;
+    if (on) button.classList.add("armed"); else button.classList.remove("armed");
+    text(button, on ? "Confirm?" : label);
+    button.setAttribute("aria-label", (on ? "Confirm " : "") + (description || label));
+  }
+
+  // ---- rendering -------------------------------------------------------------
+  function renderHeader() {
+    var p = state.project || {};
+    text($("project-name"), p.name || "FL Studio session");
+    $("project-name").title = p.path || "";
+    var bpm = num(p.bpm);
+    text($("bpm"), bpm == null ? "–" : (Math.round(bpm * 100) / 100));
+    var key = [p.key, p.scale].filter(Boolean).join(" ");
+    text($("key"), key || "–");
+  }
+
+  function renderBridge() {
+    var b = state.bridge || {};
+    var pill = $("bridge");
+    var cls = busy ? "busy" : b.connected === true ? "ok" : b.connected === false ? "bad" : "";
+    pill.className = "pill" + (cls ? " " + cls : "");
+    text(pill, busy ? "Working…" : (b.status || (b.connected ? "Bridge connected" : b.connected === false ? "Bridge offline" : "Bridge unknown")));
+  }
+
+  function renderSyncBanner() {
+    var banner = $("sync-banner");
+    var s = state.sync;
+    if (!isSyncPayload(s)) {
+      banner.hidden = true;
+      banner.className = "sync-banner hidden";
+      return;
+    }
+    var key = String(s.state).trim().toLowerCase();
+    var cfg = Object.prototype.hasOwnProperty.call(SYNC_STATES, key)
+      ? SYNC_STATES[key]
+      : { label: key.toUpperCase().replace(/_/g, " "), pill: "" };
+    banner.hidden = false;
+    banner.className = "sync-banner sync-" + key.replace(/[^a-z0-9_-]/g, "");
+
+    var pill = $("sync-pill");
+    pill.className = "pill sync-pill" + (cfg.pill ? " " + cfg.pill : "");
+    text(pill, cfg.label);
+
+    var projName = s.project_name || (state.project && state.project.name) || "";
+    var projEl = $("sync-project");
+    text(projEl, projName);
+    projEl.title = s.project_path || "";
+
+    var metaParts = [];
+    if (s.live_version_id && s.disk_version_id && s.live_version_id !== s.disk_version_id) {
+      metaParts.push("FL " + s.live_version_id + " → Disk " + s.disk_version_id);
+    } else if (s.disk_version_id) {
+      metaParts.push("Disk " + s.disk_version_id);
+    } else if (s.live_version_id) {
+      metaParts.push("Live " + s.live_version_id);
+    }
+    if (s.commit_summary) metaParts.push(String(s.commit_summary));
+    text($("sync-meta"), metaParts.join(" · "));
+
+    var hintText = s.hint || (s.reload_guidance && typeof s.reload_guidance === "object" ? s.reload_guidance.guidance : "") || "";
+    text($("sync-hint"), hintText);
+
+    var isAhead = key === "disk_ahead";
+    $("sync-actions").hidden = !isAhead;
+    var btnReload = $("btn-sync-reload");
+    var btnAck = $("btn-sync-ack");
+    btnReload.hidden = !isAhead;
+    btnAck.hidden = !isAhead;
+    btnReload.disabled = busy || !isAhead;
+    btnAck.disabled = busy || !isAhead;
+    var reloadLabel = s.can_auto_reopen === false ? "Reload Steps" : "Reopen in FL";
+    text(btnReload, reloadLabel);
+    btnReload.setAttribute("aria-label", reloadLabel + (projName ? " (" + projName + ")" : ""));
+    text(btnAck, "Mark Reloaded");
+    btnAck.setAttribute("aria-label", "Mark " + (projName || "project") + " as reloaded in FL Studio");
+  }
+
+  function renderVersions() {
+    var list = $("versions");
+    var focusedKey = document.activeElement && document.activeElement.dataset && document.activeElement.dataset.rollbackKey;
+    list.replaceChildren();
+    var versions = Array.isArray(state.versions) ? state.versions : [];
+    if (!versions.length) { list.appendChild(make("li", "empty", "No snapshots in .flmcp/versions yet.")); return; }
+    versions.forEach(function (v) {
+      if (!v || typeof v !== "object") return;
+      var li = make("li", v.current ? "current" : "");
+      var label = make("div", "vlabel");
+      label.appendChild(make("div", null, v.label || v.id));
+      var meta = [v.id, v.created].filter(Boolean).join(" · ");
+      if (v.parent) meta += "  ← " + v.parent;
+      label.appendChild(make("small", null, meta));
+      li.appendChild(label);
+      if (v.current) li.appendChild(make("span", "badge cur", "HEAD"));
+      var ops = num(v.ops);
+      if (ops) {
+        var opsBadge = make("span", "badge", ops + (ops === 1 ? " op" : " ops"));
+        opsBadge.title = v.ops_summary || "";
+        li.appendChild(opsBadge);
+      }
+      var d = v.diff || {};
+      if (num(d.added)) li.appendChild(make("span", "badge add", "+" + d.added));
+      if (num(d.removed)) li.appendChild(make("span", "badge del", "−" + d.removed));
+      if (num(d.changed)) li.appendChild(make("span", "badge chg", "~" + d.changed));
+      var diff = make("button", null, "Diff");
+      diff.type = "button";
+      diff.setAttribute("aria-label", "Diff " + v.id + (v.parent ? " against " + v.parent : ""));
+      diff.setAttribute("aria-controls", "diff-view");
+      // A root version has no parent to diff against.
+      diff.disabled = busy || !v.parent;
+      if (!v.parent) diff.title = "First version: nothing to diff against";
+      diff.addEventListener("click", function () {
+        if (!v.parent) return;
+        callTool("diff", { version: v.id, against: v.parent }, "Diff");
+      });
+      var rb = make("button", "danger", "Rollback");
+      rb.type = "button";
+      rb.disabled = busy || !!v.current;
+      var rbKey = "rollback:" + v.id;
+      rb.dataset.rollbackKey = rbKey;
+      showArmed(rb, rbKey, "Rollback", "Rollback to " + v.id);
+      rb.addEventListener("click", function () {
+        armed(rbKey, function () { callTool("rollback", { version: v.id }, "Rollback"); });
+      });
+      li.appendChild(diff);
+      li.appendChild(rb);
+      list.appendChild(li);
+      // Arming rebuilds the row. Keep keyboard focus on the confirmation.
+      if (focusedKey === rbKey && !rb.disabled) rb.focus();
+    });
+  }
+
+  function diffRow(root, key, value) {
+    var row = make("div", "drow");
+    row.appendChild(make("span", "dkey", key));
+    row.appendChild(make("span", "dval", value));
+    root.appendChild(row);
+  }
+  function shown(v) { return v == null || v === "" ? "(none)" : String(v); }
+  function itemNames(items, byIndex) {
+    var out = items.slice(0, 4).map(function (it) {
+      if (!it || typeof it !== "object") return "?";
+      return !byIndex && it.name != null && it.name !== "" ? String(it.name) : "#" + it.index;
+    });
+    if (items.length > 4) out.push("+" + (items.length - 4) + " more");
+    return out.join(", ");
+  }
+  function indexedSummary(d) {
+    if (!d || typeof d !== "object") return "";
+    var parts = [];
+    var added = Array.isArray(d.added) ? d.added : [];
+    var removed = Array.isArray(d.removed) ? d.removed : [];
+    var changed = Array.isArray(d.changed) ? d.changed : [];
+    if (added.length) parts.push("+" + added.length + " added (" + itemNames(added) + ")");
+    if (removed.length) parts.push("−" + removed.length + " removed (" + itemNames(removed) + ")");
+    if (changed.length) parts.push("~" + changed.length + " changed (" + itemNames(changed, true) + ")");
+    return parts.join("; ");
+  }
+
+  // ---- musical diff (flp_writer.diff_flp) ------------------------------------
+  var RICH_DIFF_KEYS = ["byte_identical", "musically_identical", "unclassified_binary_changes", "mixer_fx_slots",
+    "mixer_routing", "automation_envelopes", "automation_links", "pattern_notes", "time_signature",
+    "changed_event_ids"];
+
+  // Read-only summary of the last Diff reply, built from text nodes only.
+  function renderDiff() {
+    var root = $("diff-view");
+    root.replaceChildren();
+    var d = diffState;
+    if (!d || typeof d !== "object") { root.hidden = true; return; }
+    root.hidden = false;
+    root.appendChild(make("div", "dhead", shown(d.version_a) + " → " + shown(d.version_b)));
+    var rich = RICH_DIFF_KEYS.some(function (k) { return k in d; });
+    if (d.identical === true || (rich && d.byte_identical === true)) {
+      root.appendChild(make("div", "empty", "Identical"));
+      return;
+    }
+    var binaryOnly = d.unclassified_binary_changes === true ||
+      (d.byte_identical === false && d.musically_identical === true);
+    if (rich) {
+      var badges = make("div", "dbadges");
+      var nBadges = 0;
+      if (d.musically_identical === false) { badges.appendChild(make("span", "badge chg", "Musical Changes")); nBadges++; }
+      if (binaryOnly) { badges.appendChild(make("span", "badge del", "Binary-Only Changes")); nBadges++; }
+      if (nBadges) root.appendChild(badges);
+    }
+    var rows = 0;
+    var meta = d.metadata && typeof d.metadata === "object" ? d.metadata : {};
+    Object.keys(meta).forEach(function (field) {
+      var ch = meta[field] && typeof meta[field] === "object" ? meta[field] : {};
+      var value = shown(ch.before) + " → " + shown(ch.after);
+      if (field === "tempo" && num(ch.before) != null && num(ch.after) != null) {
+        var delta = Math.round((ch.after - ch.before) * 1000) / 1000;
+        value += " (" + (delta > 0 ? "+" : "") + delta + " BPM)";
+      }
+      diffRow(root, field === "tempo" ? "Tempo" : field, value);
+      rows++;
+    });
+    [["Channels", d.channels], ["Patterns", d.patterns], ["Mixer tracks", d.mixer_tracks]].forEach(function (pair) {
+      var summary = indexedSummary(pair[1]);
+      if (summary) { diffRow(root, pair[0], summary); rows++; }
+    });
+    var clipsAdded = 0, clipsRemoved = 0, markers = [], tracks = 0, other = [];
+    (Array.isArray(d.arrangements) ? d.arrangements : []).forEach(function (a) {
+      if (!a || typeof a !== "object") return;
+      var hit = false;
+      if (num(a.clips_added_count)) { clipsAdded += a.clips_added_count; hit = true; }
+      if (num(a.clips_removed_count)) { clipsRemoved += a.clips_removed_count; hit = true; }
+      if (num(a.markers_before) != null && num(a.markers_after) != null && a.markers_before !== a.markers_after) {
+        markers.push(a.markers_before + " → " + a.markers_after);
+        hit = true;
+      } else if (a.markers_changed === true) {
+        markers.push("edited");
+        hit = true;
+      }
+      if (a.tracks_changed) { tracks++; hit = true; }
+      if (!hit) other.push("#" + a.index);
+    });
+    if (clipsAdded || clipsRemoved) { diffRow(root, "Clips", "+" + clipsAdded + " added; −" + clipsRemoved + " removed"); rows++; }
+    if (markers.length) { diffRow(root, "Markers", markers.join(", ")); rows++; }
+    if (tracks) { diffRow(root, "Playlist tracks", "names or settings changed"); rows++; }
+    if (other.length) { diffRow(root, "Arrangements", other.join(", ") + " changed"); rows++; }
+    if (rich) {
+      rows += diffSection(root, "Time signature", timeSignatureRows(d.time_signature));
+      rows += diffSection(root, "Pattern notes", patternNoteRows(d.pattern_notes));
+      rows += diffSection(root, "Mixer FX slots", fxSlotRows(d.mixer_fx_slots, d.mixer_params_changed === true));
+      rows += diffSection(root, "Mixer routing", mixerRoutingRows(d.mixer_routing));
+      rows += diffSection(root, "Automation", automationRows(d.automation_envelopes));
+      rows += diffSection(root, "Automation links", automationLinkRows(d.automation_links));
+      if (binaryOnly) {
+        var ids = Array.isArray(d.changed_event_ids) ? d.changed_event_ids : [];
+        rows += diffSection(root, "Binary-only", [["Events", ids.length
+          ? "FLP event ids " + capList(ids.map(String), 12) + " differ; no musical field explains them"
+          : "bytes differ; no musical field explains them"]]);
+      }
+    }
+    if (!rows) root.appendChild(make("div", "empty", "No structural changes reported."));
+  }
+
+  function capList(parts, max) {
+    var out = parts.slice(0, max);
+    if (parts.length > max) out.push("+" + (parts.length - max) + " more");
+    return out.join(", ");
+  }
+  function capCountList(parts, max, total) {
+    var out = parts.slice(0, max);
+    var extra = Math.max(parts.length, num(total) || 0) - out.length;
+    if (extra > 0) out.push("+" + extra + " more");
+    return out.join(", ");
+  }
+  function trackLabel(i) {
+    return i === 0 ? "Master" : (num(i) != null ? "Insert " + i : "track ?");
+  }
+  function diffSection(root, title, rowList) {
+    if (!rowList.length) return 0;
+    root.appendChild(make("div", "dsub", title));
+    rowList.forEach(function (r) { diffRow(root, r[0], r[1]); });
+    return rowList.length;
+  }
+  function sig(v) {
+    if (Array.isArray(v) && v.length >= 2 && v[0] != null && v[1] != null) return v[0] + "/" + v[1];
+    if (v && typeof v === "object" && v.numerator != null && v.denominator != null) return v.numerator + "/" + v.denominator;
+    return shown(v);
+  }
+  function timeSignatureRows(ts) {
+    if (!ts || typeof ts !== "object" || ts.changed !== true) return [];
+    var out = [];
+    var before = sig(ts.before), after = sig(ts.after);
+    if (before !== after) out.push(["Project", before + " → " + after]);
+    var mb = Array.isArray(ts.markers_before) ? ts.markers_before : [];
+    var ma = Array.isArray(ts.markers_after) ? ts.markers_after : [];
+    if (JSON.stringify(mb) !== JSON.stringify(ma)) {
+      var list = ma.map(function (m) {
+        if (!m || typeof m !== "object") return "?";
+        var at = num(m.position_ticks) != null ? " @ tick " + m.position_ticks : "";
+        return sig([m.numerator, m.denominator]) + at;
+      });
+      out.push(["Markers", mb.length + " → " + ma.length + " meter markers" + (list.length ? " (" + capList(list, 4) + ")" : "")]);
+    }
+    if (!out.length) out.push(["Meter", "changed"]);
+    return out;
+  }
+  function patternNoteRows(list) {
+    if (!Array.isArray(list)) return [];
+    var rowsOut = list.slice(0, 8).map(function (p) {
+      if (!p || typeof p !== "object") return ["Pattern ?", "changed"];
+      var parts = [];
+      if (num(p.added_count)) parts.push("+" + p.added_count + " added");
+      if (num(p.removed_count)) parts.push("−" + p.removed_count + " removed");
+      if (num(p.changed_count)) parts.push("~" + p.changed_count + " changed");
+      if (p.reordered === true) parts.push("reordered");
+      var value = parts.length ? parts.join(", ") : "changed";
+      if (num(p.notes_before) != null && num(p.notes_after) != null) value += " (" + p.notes_before + " → " + p.notes_after + " notes)";
+      return ["Pattern " + shown(p.index), value];
+    });
+    if (list.length > 8) rowsOut.push(["…", "+" + (list.length - 8) + " more patterns"]);
+    return rowsOut;
+  }
+  function slotPlugin(slots, index) {
+    var hit = (Array.isArray(slots) ? slots : []).filter(function (s) { return s && s.slot === index; })[0];
+    return hit && hit.plugin ? String(hit.plugin) : "slot " + index;
+  }
+  function fxSlotRows(list, paramsChanged) {
+    var rowsOut = [];
+    (Array.isArray(list) ? list : []).slice(0, 8).forEach(function (t) {
+      if (!t || typeof t !== "object") return;
+      var parts = [];
+      (Array.isArray(t.slots_added) ? t.slots_added : []).forEach(function (s) {
+        parts.push("slot " + s + " added (" + slotPlugin(t.after, s) + ")");
+      });
+      (Array.isArray(t.slots_removed) ? t.slots_removed : []).forEach(function (s) {
+        parts.push("slot " + s + " removed (" + slotPlugin(t.before, s) + ")");
+      });
+      (Array.isArray(t.plugins_changed) ? t.plugins_changed : []).forEach(function (s) {
+        parts.push("slot " + s + ": " + slotPlugin(t.before, s) + " → " + slotPlugin(t.after, s));
+      });
+      (Array.isArray(t.states_changed) ? t.states_changed : []).forEach(function (s) {
+        parts.push("slot " + s + " settings changed (" + slotPlugin(t.after, s) + ")");
+      });
+      var key = t.index === 0 ? "Master" : "Insert " + shown(t.index);
+      var name = t.name != null && t.name !== "" ? String(t.name) + ": " : "";
+      rowsOut.push([key, name + (parts.length ? capList(parts, 4) : "slots changed")]);
+    });
+    if (Array.isArray(list) && list.length > 8) rowsOut.push(["…", "+" + (list.length - 8) + " more tracks"]);
+    if (paramsChanged) rowsOut.push(["Mixer params", "levels, routing or track settings changed"]);
+    return rowsOut;
+  }
+  function envName(e) {
+    if (!e || typeof e !== "object") return "?";
+    var name = e.name != null && e.name !== "" ? e.name : (e.name_after != null && e.name_after !== "" ? e.name_after : null);
+    return name != null ? String(name) : "channel " + shown(e.channel);
+  }
+  function automationRows(a) {
+    if (!a || typeof a !== "object") return [];
+    var out = [];
+    var added = Array.isArray(a.added) ? a.added : [];
+    var removed = Array.isArray(a.removed) ? a.removed : [];
+    var changed = Array.isArray(a.changed) ? a.changed : [];
+    if (added.length) out.push(["Added", capList(added.map(envName), 4)]);
+    if (removed.length) out.push(["Removed", capList(removed.map(envName), 4)]);
+    if (changed.length) {
+      out.push(["Changed", capList(changed.map(function (c) {
+        var what = [];
+        var pc = c && c.point_count && typeof c.point_count === "object" ? c.point_count : {};
+        if (num(pc.before) != null && num(pc.after) != null && pc.before !== pc.after) what.push(pc.before + " → " + pc.after + " points");
+        if (c && c.values_changed) what.push("values");
+        if (c && c.curve_changed) what.push("curve");
+        if (c && c.header_or_tail_changed) what.push("settings");
+        return envName(c) + (what.length ? " (" + what.join(", ") + ")" : "");
+      }), 4)]);
+    }
+    if (a.error) out.push(["Error", String(a.error)]);
+    return out;
+  }
+  function fmtSendLevel(v) {
+    return num(v) != null ? Math.round(v * 100) + "%" : "default";
+  }
+  function routeLabel(rt) {
+    if (!rt || typeof rt !== "object") return "?";
+    var base = trackLabel(rt.src) + " → " + trackLabel(rt.dst);
+    if (rt.sidechain === true) return base + " (sidechain)";
+    if (num(rt.level) != null) return base + " (" + Math.round(rt.level * 100) + "%)";
+    return base;
+  }
+  function mixerRoutingRows(r) {
+    if (!r || typeof r !== "object") return [];
+    var out = [];
+    var added = Array.isArray(r.added) ? r.added : [];
+    var removed = Array.isArray(r.removed) ? r.removed : [];
+    var changed = Array.isArray(r.changed) ? r.changed : [];
+    if (added.length || num(r.added_count)) {
+      out.push(["Added", added.length ? capCountList(added.map(routeLabel), 4, r.added_count)
+        : r.added_count + " routes"]);
+    }
+    if (removed.length || num(r.removed_count)) {
+      out.push(["Removed", removed.length ? capCountList(removed.map(routeLabel), 4, r.removed_count)
+        : r.removed_count + " routes"]);
+    }
+    if (changed.length || num(r.changed_count)) {
+      out.push(["Changed", changed.length ? capCountList(changed.map(function (c) {
+        if (!c || typeof c !== "object") return "?";
+        var what = [];
+        var ch = c.changes && typeof c.changes === "object" ? c.changes : {};
+        if (ch.sidechain && typeof ch.sidechain === "object") {
+          what.push(ch.sidechain.after ? "sidechain on" : "sidechain off");
+        }
+        if (ch.level && typeof ch.level === "object") {
+          what.push("level " + fmtSendLevel(ch.level.before) + " → " + fmtSendLevel(ch.level.after));
+        }
+        return trackLabel(c.src) + " → " + trackLabel(c.dst) + (what.length ? " (" + what.join(", ") + ")" : "");
+      }), 4, r.changed_count) : r.changed_count + " routes"]);
+    }
+    if (r.error) out.push(["Error", String(r.error)]);
+    return out;
+  }
+  function linkLabel(lk) {
+    if (!lk || typeof lk !== "object") return "?";
+    var src = lk.source_kind === "automation_clip" && num(lk.channel_index) != null
+      ? "Clip ch " + lk.channel_index
+      : (lk.source_kind ? String(lk.source_kind).replace(/_/g, " ") : "source " + shown(lk.source_id));
+    var target = lk.kind ? String(lk.kind).replace(/_/g, " ") : "param " + shown(lk.param_id);
+    var loc = [];
+    if (num(lk.track) != null) {
+      loc.push(trackLabel(lk.track) + (num(lk.dst) != null ? " → " + trackLabel(lk.dst) : ""));
+      if (num(lk.slot) != null) loc.push("slot " + lk.slot);
+      if (num(lk.param) != null) loc.push("param " + lk.param);
+    } else if (num(lk.channel) != null) {
+      loc.push("ch " + lk.channel);
+      if (num(lk.param) != null) loc.push("param " + lk.param);
+    }
+    if (loc.length) target += " (" + loc.join(" ") + ")";
+    return src + " → " + target;
+  }
+  function automationLinkRows(al) {
+    if (!al || typeof al !== "object") return [];
+    var out = [];
+    var added = Array.isArray(al.added) ? al.added : [];
+    var removed = Array.isArray(al.removed) ? al.removed : [];
+    var changed = Array.isArray(al.changed) ? al.changed : [];
+    if (added.length || num(al.added_count)) {
+      out.push(["Added", added.length ? capCountList(added.map(linkLabel), 4, al.added_count)
+        : al.added_count + " links"]);
+    }
+    if (removed.length || num(al.removed_count)) {
+      out.push(["Removed", removed.length ? capCountList(removed.map(linkLabel), 4, al.removed_count)
+        : al.removed_count + " links"]);
+    }
+    if (changed.length || num(al.changed_count)) {
+      out.push(["Changed", changed.length ? capCountList(changed.map(function (c) {
+        if (!c || typeof c !== "object") return "?";
+        var fields = c.changes && typeof c.changes === "object" ? Object.keys(c.changes) : [];
+        return linkLabel(c) + (fields.length ? " (" + capList(fields, 4) + ")" : "");
+      }), 4, al.changed_count) : al.changed_count + " links"]);
+    }
+    if (al.error) out.push(["Error", String(al.error)]);
+    return out;
+  }
+
+  function renderEnergy() {
+    var root = $("energy");
+    root.replaceChildren();
+    var e = state.energy || {};
+    var cur = (Array.isArray(e.current) ? e.current : []).filter(function (p) { return p && num(p.bar) != null && num(p.lufs) != null; });
+    var ref = (Array.isArray(e.reference) ? e.reference : []).filter(function (p) { return p && num(p.bar) != null && num(p.lufs) != null; });
+    var sections = Array.isArray(e.sections) ? e.sections : [];
+    var W = 640, H = 200, L = 40, R = 8, T = 10, B = 24;
+    var maxBar = 1;
+    cur.concat(ref).forEach(function (p) { maxBar = Math.max(maxBar, p.bar); });
+    sections.forEach(function (s) { if (s && num(s.end_bar) != null) maxBar = Math.max(maxBar, s.end_bar); });
+    var lo = -36, hi = 0;
+    cur.concat(ref).forEach(function (p) { lo = Math.min(lo, Math.floor(p.lufs / 6) * 6); });
+    function x(bar) { return L + (bar / maxBar) * (W - L - R); }
+    function y(l) { return T + (1 - (Math.max(lo, Math.min(hi, l)) - lo) / (hi - lo)) * (H - T - B); }
+    sections.forEach(function (s, i) {
+      if (!s || num(s.start_bar) == null || num(s.end_bar) == null) return;
+      root.appendChild(svg("rect", { x: x(s.start_bar), y: T, width: Math.max(0, x(s.end_bar) - x(s.start_bar)),
+        height: H - T - B, fill: i % 2 ? "#1d2026" : "#22262d" }));
+      root.appendChild(svg("text", { x: x(s.start_bar) + 4, y: T + 12, fill: "#8b939e", "font-size": 10 }, s.name || ""));
+    });
+    for (var g = lo; g <= hi; g += 6) {
+      root.appendChild(svg("line", { x1: L, x2: W - R, y1: y(g), y2: y(g), stroke: "#2c3138", "stroke-width": 1 }));
+      root.appendChild(svg("text", { x: L - 6, y: y(g) + 3, fill: "#8b939e", "font-size": 10, "text-anchor": "end" }, g));
+    }
+    if (num(e.target_lufs) != null) {
+      root.appendChild(svg("line", { x1: L, x2: W - R, y1: y(e.target_lufs), y2: y(e.target_lufs),
+        stroke: "#4cc38a", "stroke-dasharray": "2 4", "stroke-width": 1 }));
+    }
+    function line(points, color, dash) {
+      if (points.length < 2) return;
+      var pts = points.slice().sort(function (a, b) { return a.bar - b.bar; })
+        .map(function (p) { return x(p.bar).toFixed(1) + "," + y(p.lufs).toFixed(1); }).join(" ");
+      var attrs = { points: pts, fill: "none", stroke: color, "stroke-width": 2, "stroke-linejoin": "round" };
+      if (dash) attrs["stroke-dasharray"] = dash;
+      root.appendChild(svg("polyline", attrs));
+    }
+    line(ref, "#5ab0f0", "6 4");
+    line(cur, "#f29b38");
+    root.appendChild(svg("text", { x: W - R, y: H - 6, fill: "#8b939e", "font-size": 10, "text-anchor": "end" },
+      e.axis_unit === "sec" ? Math.round(maxBar) + " s" : "bar " + Math.round(maxBar)));
+    if (!cur.length && !ref.length) {
+      root.appendChild(svg("text", { x: W / 2, y: H / 2, fill: "#8b939e", "font-size": 12, "text-anchor": "middle" }, "No loudness analysis yet"));
+    }
+  }
+
+  function gauge(id, value, fmt, frac, color) {
+    text($("g-" + id), value == null ? "–" : fmt(value));
+    var fill = $("f-" + id);
+    fill.style.width = value == null ? "0" : Math.round(Math.max(0, Math.min(1, frac)) * 100) + "%";
+    fill.style.background = color;
+  }
+
+  function renderMeters() {
+    var m = state.meters || {};
+    var lufs = num(m.lufs_integrated), tp = num(m.true_peak_db), corr = num(m.correlation);
+    gauge("lufs", lufs, function (v) { return v.toFixed(1); }, lufs == null ? 0 : (lufs + 30) / 30,
+      lufs != null && lufs > -7 ? "var(--warn)" : "var(--ok)");
+    gauge("tp", tp, function (v) { return (v > 0 ? "+" : "") + v.toFixed(1); }, tp == null ? 0 : (tp + 12) / 15,
+      tp != null && tp > -1 ? "var(--bad)" : "var(--ok)");
+    gauge("corr", corr, function (v) { return v.toFixed(2); }, corr == null ? 0 : (corr + 1) / 2,
+      corr != null && corr < 0 ? "var(--bad)" : corr != null && corr < 0.3 ? "var(--warn)" : "var(--ok)");
+  }
+
+  function renderMorph() {
+    var m = state.morph || {};
+    text($("morph-from"), m.from || "Snapshot A");
+    text($("morph-to"), m.to || "Snapshot B");
+    var amount = num(m.amount);
+    if (amount != null && !renderMorph.touched) {
+      $("morph").value = String(Math.round(Math.max(0, Math.min(1, amount)) * 20) * 5);
+    }
+    text($("morph-out"), $("morph").value + "%");
+  }
+
+  function renderJournal() {
+    var list = $("journal");
+    list.replaceChildren();
+    var items = Array.isArray(state.journal) ? state.journal.slice(0, 50) : [];
+    if (!items.length) { list.appendChild(make("li", "empty", "No actions recorded.")); return; }
+    items.forEach(function (j) {
+      if (!j || typeof j !== "object") return;
+      var li = make("li", j.ok === false ? "fail" : "");
+      li.appendChild(make("time", null, j.time || ""));
+      li.appendChild(make("span", "tool", j.tool || ""));
+      li.appendChild(make("span", null, j.summary || ""));
+      list.appendChild(li);
+    });
+  }
+
+  // ---- A / B audition -----------------------------------------------------------
+  function abState() { return state.ab_audio && typeof state.ab_audio === "object" ? state.ab_audio : {}; }
+  function abUri(side) { var ab = abState(); return audioUri(side === "a" ? ab.before_uri : ab.after_uri); }
+  function abEl(side) { return $(side === "a" ? "ab-a" : "ab-b"); }
+  function isPlaying(el) { return !!el && el.paused === false && el.ended !== true; }
+  function clearPendingSeek(el) {
+    if (!el) return;
+    var prev = pendingSeek.get(el);
+    if (prev) {
+      if (el.removeEventListener) el.removeEventListener("loadedmetadata", prev.fn);
+      prev.cancelled = true;
+      pendingSeek.delete(el);
+    }
+  }
+  function unloadAudio(el) {
+    if (!el) return;
+    clearPendingSeek(el);
+    if (el.pause) el.pause();
+    if (el.removeAttribute) el.removeAttribute("src");
+    else el.src = "";
+    if (el.load) el.load();
+  }
+  function pauseTakeAudios(exceptEl) {
+    takeAudio.forEach(function (v) {
+      var el = v && v.el;
+      if (el && el !== exceptEl && el.pause && el.paused === false) el.pause();
+    });
+  }
+  function pauseABAudios() {
+    var changed = false;
+    ["a", "b"].forEach(function (side) {
+      var el = abEl(side);
+      if (el && el.pause && el.paused === false) {
+        el.pause();
+        changed = true;
+      }
+    });
+    if (changed) renderAB();
+  }
+  function applySeek(el, t) {
+    var d = num(el.duration);
+    if (d != null && d > 0) t = Math.min(t, Math.max(0, d - 0.05));
+    try { el.currentTime = Math.max(0, t); } catch (e) { /* not seekable yet */ }
+  }
+  function seek(el, t) {
+    clearPendingSeek(el);
+    if (typeof el.readyState === "number" && el.readyState < 1) {
+      var entry = { cancelled: false, fn: null };
+      entry.fn = function () {
+        if (entry.cancelled) return;
+        clearPendingSeek(el);
+        applySeek(el, t);
+      };
+      pendingSeek.set(el, entry);
+      if (el.addEventListener) el.addEventListener("loadedmetadata", entry.fn, { once: true });
+      return;
+    }
+    applySeek(el, t);
+  }
+  function startPlayback(el) {
+    var p = el.play && el.play();
+    if (p && typeof p.catch === "function") {
+      p.catch(function (err) { toast("Playback blocked: " + ((err && err.message) || "the host refused audio"), true); renderAB(); });
+    }
+  }
+  // Play one side. Switching sides starts the new one where the last one was,
+  // so A and B are compared at the same point of the music.
+  function playSide(side) {
+    if (!abUri(side)) return;
+    var el = abEl(side), other = abEl(side === "a" ? "b" : "a");
+    if (isPlaying(el)) {
+      el.pause();
+      abLast = side;
+      renderAB();
+      return;
+    }
+    if (abLast && abLast !== side) {
+      var prev = abEl(abLast);
+      var t = prev && prev.ended === true ? 0 : num(prev && prev.currentTime);
+      if (t != null) seek(el, t);
+    } else if (el.ended === true) {
+      seek(el, 0);
+    }
+    if (other && other.pause && other.paused === false) other.pause();
+    pauseTakeAudios();
+    abLast = side;
+    startPlayback(el);
+    renderAB();
+  }
+  function toggleAB() {
+    if (!abUri("a") || !abUri("b")) return;
+    if (isPlaying(abEl("a"))) playSide("b");
+    else if (isPlaying(abEl("b"))) playSide("a");
+    else playSide(abLast === "a" ? "b" : "a");
+  }
+  function signed(v, digits) { return (v > 0 ? "+" : "") + v.toFixed(digits); }
+  function renderAB() {
+    var ab = abState();
+    var uris = { a: abUri("a"), b: abUri("b") };
+    $("ab-panel").hidden = !(uris.a || uris.b);
+    ["a", "b"].forEach(function (side) {
+      if (abSrc[side] === uris[side]) return;
+      var el = abEl(side);
+      clearPendingSeek(el);
+      if (el.pause) el.pause();
+      abSrc[side] = uris[side];
+      if (uris[side]) el.src = uris[side];
+      else if (el.removeAttribute) el.removeAttribute("src");
+      if (el.load) el.load();
+      abLast = null;
+    });
+    var names = [ab.label, [ab.before_name, ab.after_name].filter(Boolean).join(" → ")].filter(Boolean);
+    text($("ab-label"), names.join(" · "));
+    [["a", "ab-play-a", "Play A (Before)", "Pause A (Before)"], ["b", "ab-play-b", "Play B (After)", "Pause B (After)"]]
+      .forEach(function (cfg) {
+        var btn = $(cfg[1]);
+        var on = isPlaying(abEl(cfg[0]));
+        btn.disabled = !uris[cfg[0]];
+        text(btn, on ? cfg[3] : cfg[2]);
+        btn.setAttribute("aria-label", on ? cfg[3] : cfg[2]);
+        btn.setAttribute("aria-pressed", on ? "true" : "false");
+        if (on) btn.classList.add("on"); else btn.classList.remove("on");
+        btn.title = cfg[0] === "a" ? (ab.before_error || "") : (ab.after_error || "");
+      });
+    $("ab-toggle").disabled = !(uris.a && uris.b);
+    var badges = $("ab-badges");
+    badges.replaceChildren();
+    function badge(cls, label, title) {
+      var b = make("span", "badge" + (cls ? " " + cls : ""), label);
+      if (title) b.title = title;
+      badges.appendChild(b);
+    }
+    var bl = num(ab.before_lufs), al = num(ab.after_lufs), bt = num(ab.before_tp_db), at = num(ab.after_tp_db);
+    if (bl != null) badge("", "A " + bl.toFixed(1) + " LUFS");
+    if (al != null) badge("", "B " + al.toFixed(1) + " LUFS");
+    var dl = num(ab.lufs_delta);
+    if (dl == null && bl != null && al != null) dl = al - bl;
+    if (dl != null) badge(Math.abs(dl) < 0.5 ? "ok" : "chg", "ΔLUFS " + signed(dl, 1), "Loudness change, After − Before");
+    if (bt != null) badge(bt > -1 ? "bad" : "", "A TP " + signed(bt, 1) + " dBTP");
+    if (at != null) badge(at > -1 ? "bad" : "", "B TP " + signed(at, 1) + " dBTP");
+    var dt = num(ab.tp_delta);
+    if (dt == null && bt != null && at != null) dt = at - bt;
+    if (dt != null) badge(at != null && at > -1 ? "bad" : "ok", "ΔTP " + signed(dt, 1) + " dB", "True-peak change, After − Before");
+    if (ab.before_truncated || ab.after_truncated) badge("", "preview clipped", "Only the first seconds are inlined");
+  }
+
+  // ---- takes & variations ---------------------------------------------------------
+  function takePreview(take, uri) {
+    var key = String(take.take_id);
+    var cached = takeAudio.get(key);
+    if (cached && cached.uri === uri) {
+      cached.el.setAttribute("aria-label", "Preview " + (take.label || key));
+      return cached.el;
+    }
+    if (cached) unloadAudio(cached.el);
+    var el = make("audio");
+    el.controls = true;
+    el.preload = "none";
+    el.src = uri;
+    el.setAttribute("aria-label", "Preview " + (take.label || key));
+    el.addEventListener("play", function () {
+      pauseABAudios();
+      pauseTakeAudios(el);
+    });
+    takeAudio.set(key, { uri: uri, el: el });
+    return el;
+  }
+  function renderTakes() {
+    var list = $("takes");
+    var focusedKey = document.activeElement && document.activeElement.dataset && document.activeElement.dataset.takeKey;
+    list.replaceChildren();
+    var takes = (Array.isArray(state.takes) ? state.takes : []).filter(function (t) {
+      return t && typeof t === "object" && t.take_id != null && t.take_id !== "";
+    });
+    $("takes-panel").hidden = !takes.length;
+    var live = {};
+    takes.slice(0, 48).forEach(function (t) {
+      var id = String(t.take_id);
+      var rawStatus = String(t.status || "pending").trim().toLowerCase();
+      var status = TAKE_STATUSES[rawStatus] ? rawStatus : "pending";
+      var isPending = status === "pending";
+      var name = t.label || id;
+      var li = make("li", isPending ? "" : "done");
+      var label = make("div", "tlabel");
+      label.appendChild(make("div", null, name));
+      var meta = [t.kind, num(t.pattern_index) != null ? "pattern " + t.pattern_index : null,
+        t.snapshot_name ? "snapshot " + t.snapshot_name : null].filter(Boolean).join(" · ");
+      if (t.summary) meta += (meta ? " — " : "") + t.summary;
+      if (meta) label.appendChild(make("small", null, meta));
+      li.appendChild(label);
+      var uri = audioUri(t.audio_uri);
+      if (uri) { li.appendChild(takePreview(t, uri)); live[id] = true; }
+      if (!isPending) {
+        li.appendChild(make("span", "badge " + (status === "kept" ? "ok" : status === "discarded" ? "del" : ""), status));
+      } else {
+        var keep = make("button", "primary", "Keep");
+        keep.type = "button";
+        keep.disabled = busy;
+        keep.setAttribute("aria-label", "Keep " + name);
+        keep.dataset.takeKey = "keep:" + id;
+        keep.addEventListener("click", function () {
+          disarm();
+          callTool("take_keep", { take_id: id }, name).then(function (ok) {
+            if (ok) { setTakeStatus(id, "kept"); render(); }
+          });
+        });
+        var discard = make("button", "danger", "Discard");
+        discard.type = "button";
+        discard.disabled = busy;
+        var dKey = "discard:" + id;
+        discard.dataset.takeKey = dKey;
+        showArmed(discard, dKey, "Discard", "Discard " + name);
+        discard.addEventListener("click", function () {
+          armed(dKey, function () {
+            callTool("take_discard", { take_id: id }, name).then(function (ok) {
+              if (ok) { setTakeStatus(id, "discarded"); render(); }
+            });
+          });
+        });
+        li.appendChild(keep);
+        li.appendChild(discard);
+        list.appendChild(li);
+        if (focusedKey === dKey && !discard.disabled) discard.focus();
+        else if (focusedKey === "keep:" + id && !keep.disabled) keep.focus();
+        return;
+      }
+      list.appendChild(li);
+    });
+    // Forget previews of takes that are gone.
+    takeAudio.forEach(function (v, k) {
+      if (!live[k]) {
+        unloadAudio(v && v.el);
+        takeAudio.delete(k);
+      }
+    });
+  }
+
+  // ---- background jobs --------------------------------------------------------------
+  function jobPercent(j) {
+    var status = String(j.status || "").toLowerCase();
+    if (status === "completed") return 100;
+    var p = num(j.progress);
+    if (p == null) return null;
+    return Math.round(Math.max(0, Math.min(100, p > 1 ? p : p * 100)));
+  }
+  function renderJobs() {
+    var list = $("jobs");
+    list.replaceChildren();
+    var jobs = (Array.isArray(state.jobs) ? state.jobs : []).filter(function (j) {
+      return j && typeof j === "object" && j.job_id != null && j.job_id !== "";
+    });
+    $("jobs-panel").hidden = !jobs.length;
+    jobs.slice(0, 12).forEach(function (j) {
+      var id = String(j.job_id);
+      var status = String(j.status || "queued").toLowerCase();
+      var active = status === "queued" || status === "running";
+      var name = j.label || j.kind || id;
+      var li = make("li");
+      li.appendChild(make("span", "jname", name + (j.kind && j.label ? " · " + j.kind : "")));
+      var badgeCls = status === "completed" ? "ok" : status === "failed" ? "bad" : status === "cancelled" ? "del" : "chg";
+      var pct = jobPercent(j);
+      li.appendChild(make("span", "badge " + badgeCls,
+        status + (active && pct != null ? " " + pct + "%" : "") + (j.cancel_requested === true && active ? " · cancelling" : "")));
+      if (active) {
+        var cancel = make("button", "danger", "Cancel");
+        cancel.type = "button";
+        cancel.disabled = busy || j.cancel_requested === true;
+        cancel.setAttribute("aria-label", "Cancel " + name);
+        cancel.addEventListener("click", function () {
+          callTool("job_cancel", { job_id: id }, name).then(function (ok) {
+            if (ok) { mergeJob({ job_id: id, cancel_requested: true }); render(); }
+          });
+        });
+        li.appendChild(cancel);
+      } else {
+        li.appendChild(make("span"));
+      }
+      var bar = make("div", "bar");
+      var fill = make("div", "fill");
+      fill.style.width = (pct == null ? 0 : pct) + "%";
+      if (status === "failed") fill.style.background = "var(--bad)";
+      else if (status === "completed") fill.style.background = "var(--ok)";
+      bar.setAttribute("role", "progressbar");
+      bar.setAttribute("aria-label", name + " progress");
+      bar.setAttribute("aria-valuemin", "0");
+      bar.setAttribute("aria-valuemax", "100");
+      if (pct != null) bar.setAttribute("aria-valuenow", String(pct));
+      bar.appendChild(fill);
+      li.appendChild(bar);
+      var msg = j.error || j.message;
+      if (msg) li.appendChild(make("span", "jmsg", msg));
+      list.appendChild(li);
+    });
+  }
+
+  function render() {
+    ["refresh", "checkpoint"].forEach(function (id) { $(id).disabled = busy; });
+    var m = state.morph || {};
+    var morphReady = !!(m.from && m.to);
+    var apply = $("apply-morph");
+    apply.disabled = busy || !morphReady;
+    apply.title = morphReady
+      ? "Morph " + (m.plugin || "the plugin") + " between " + m.from + " and " + m.to
+      : "Save two patch snapshots of the same plugin first, then Refresh";
+    showArmed($("checkpoint"), "checkpoint_rollback", "Undo Last Action");
+    renderHeader(); renderBridge(); renderSyncBanner(); renderJobs(); renderAB(); renderTakes();
+    renderVersions(); renderDiff(); renderEnergy(); renderMeters(); renderMorph(); renderJournal();
+  }
+
+  // ---- controls ---------------------------------------------------------------
+  window.addEventListener("keydown", function (event) {
+    if (event.key !== "Escape") return;
+    if (armedKey) {
+      disarm();
+      render();
+      return;
+    }
+    if (diffState) {
+      diffState = null;
+      render();
+    }
+  });
+  // `a` / `b` audition the A/B pair, unless the user is typing or using a slider.
+  window.addEventListener("keydown", function (event) {
+    if (event.repeat) return;
+    var key = typeof event.key === "string" ? event.key.toLowerCase() : "";
+    if ((key !== "a" && key !== "b") || event.ctrlKey || event.metaKey || event.altKey) return;
+    var target = event.target;
+    var tag = target && typeof target.tagName === "string" ? target.tagName.toUpperCase() : "";
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (target && target.isContentEditable)) return;
+    if (!abUri(key)) return;
+    if (typeof event.preventDefault === "function") event.preventDefault();
+    playSide(key);
+  });
+  $("ab-play-a").addEventListener("click", function () { playSide("a"); });
+  $("ab-play-b").addEventListener("click", function () { playSide("b"); });
+  $("ab-toggle").addEventListener("click", toggleAB);
+  ["a", "b"].forEach(function (side) {
+    var el = abEl(side), other = abEl(side === "a" ? "b" : "a");
+    el.addEventListener("play", function () {
+      if (other && other.pause && other.paused === false) other.pause();
+      pauseTakeAudios();
+      renderAB();
+    });
+    ["pause", "ended"].forEach(function (ev) { el.addEventListener(ev, renderAB); });
+  });
+  $("refresh").addEventListener("click", function () { callTool("refresh", {}, "Refresh"); });
+  $("btn-sync-reload").addEventListener("click", function () {
+    var s = state.sync && typeof state.sync === "object" ? state.sync : {};
+    callTool("sync_reload", s.project_path ? { project_path: s.project_path } : {}, "Reload");
+  });
+  $("btn-sync-ack").addEventListener("click", function () {
+    var s = state.sync && typeof state.sync === "object" ? state.sync : {};
+    callTool("sync_mark_reloaded", s.project_path ? { project_path: s.project_path } : {}, "Mark Reloaded");
+  });
+  $("morph").addEventListener("input", function () {
+    renderMorph.touched = true;
+    text($("morph-out"), $("morph").value + "%");
+  });
+  $("apply-morph").addEventListener("click", function () {
+    var m = state.morph || {};
+    if (!(m.from && m.to)) return;
+    callTool("morph", { from: m.from || null, to: m.to || null, amount: Number($("morph").value) / 100 }, "Morph")
+      .then(function () { renderMorph.touched = false; });
+  });
+  $("checkpoint").addEventListener("click", function () {
+    armed("checkpoint_rollback", function () {
+      callTool("checkpoint_rollback", { steps: 1, dry_run: false }, "Undo");
+    });
+  });
+
+  var pollTimer = null;
+  var pollInFlight = false;
+  function startStandalonePolling(api) {
+    var rawMs = num(api.pollMs);
+    if (api.pollMs === false || rawMs === 0) return;
+    var intervalMs = rawMs != null && rawMs > 0 ? Math.max(50, Math.floor(rawMs)) : 2500;
+    function scheduleNext() {
+      clearTimeout(pollTimer);
+      pollTimer = setTimeout(pollOnce, intervalMs);
+    }
+    function pollOnce() {
+      pollTimer = null;
+      if (document.visibilityState === "hidden" || busy || pollInFlight) {
+        scheduleNext();
+        return;
+      }
+      pollInFlight = true;
+      fetchState(api)
+        .then(function (data) {
+          applyConsoleState(data, data.resource_uri === CONSOLE_URI);
+          render();
+        })
+        .catch(function () { /* keep current UI if server is briefly unreachable */ })
+        .then(function () {
+          pollInFlight = false;
+          scheduleNext();
+        });
+    }
+    scheduleNext();
+    if (typeof window.addEventListener === "function") {
+      window.addEventListener("beforeunload", function () {
+        clearTimeout(pollTimer);
+        pollTimer = null;
+      });
+    }
+  }
+
+  render();
+  var standaloneApi = httpApi();
+  if (standaloneApi) {
+    startStandalonePolling(standaloneApi);
+  } else {
+    if (typeof ResizeObserver === "function") {
+      new ResizeObserver(function () {
+        notify("ui/notifications/size-changed", { height: Math.ceil(document.documentElement.scrollHeight) });
+      }).observe(document.body);
+    }
+    request("ui/initialize", {
+      protocolVersion: PROTOCOL,
+      appInfo: { name: "fLMCP Session Console", version: "1" },
+      appCapabilities: {}
+    }).then(function () { notify("ui/notifications/initialized", {}); })
+      .catch(function () { /* standalone preview: no host */ });
+  }
+})();

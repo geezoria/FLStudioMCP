@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import threading
@@ -11,12 +12,14 @@ from pathlib import Path
 
 import pytest
 
+from fl_studio_mcp import job_manager, state_store
 from fl_studio_mcp.job_manager import (
     BackgroundJobManager,
     JobConflictError,
     JobContext,
     UnknownJobError,
     get_job_manager,
+    read_persisted_jobs,
 )
 
 
@@ -295,3 +298,252 @@ def test_shutdown_cancels_active_jobs_and_refuses_new():
 
 def test_default_singleton():
     assert get_job_manager() is get_job_manager()
+
+
+def test_pid_is_alive_cross_platform():
+    assert job_manager._pid_is_alive(os.getpid()) is True
+    assert job_manager._pid_is_alive(0) is False
+    assert job_manager._pid_is_alive(-5) is False
+    assert job_manager._pid_is_alive(True) is False  # type: ignore[arg-type]
+
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import sys; sys.stdin.read()"],
+        stdin=subprocess.PIPE,
+    )
+    try:
+        assert job_manager._pid_is_alive(proc.pid) is True
+    finally:
+        assert proc.stdin is not None
+        proc.stdin.close()
+        proc.wait(timeout=5)
+    assert job_manager._pid_is_alive(proc.pid) is False
+
+
+def test_live_peer_jobs_stay_running_and_survive_clear(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    state_root = tmp_path / "jobs_state"
+
+    # Spawn a real live peer process AND a freshly exited dead PID.
+    dead_proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    dead_proc.wait(timeout=5)
+    dead_pid = dead_proc.pid
+
+    live_proc = subprocess.Popen(
+        [sys.executable, "-c", "import sys; sys.stdin.read()"],
+        stdin=subprocess.PIPE,
+    )
+    try:
+        now = time.time()
+        state_store.save_state(
+            "jobs",
+            {
+                "jobs": [
+                    {
+                        "job_id": "peer_run_001",
+                        "kind": "render",
+                        "label": "Peer Running",
+                        "status": "running",
+                        "progress": 0.4,
+                        "message": "rendering",
+                        "created_at": now - 10,
+                        "updated_at": now - 1,
+                        "owner_pid": live_proc.pid,
+                        "elapsed_sec": 10.0,
+                        "run_sec": 9.5,
+                        "cancel_requested": False,
+                    },
+                    {
+                        "job_id": "peer_que_002",
+                        "kind": "stems",
+                        "label": "Peer Queued",
+                        "status": "queued",
+                        "progress": 0.0,
+                        "message": "",
+                        "created_at": now - 8,
+                        "updated_at": now - 1,
+                        "owner_pid": live_proc.pid,
+                        "elapsed_sec": 8.0,
+                        "run_sec": 0.0,
+                        "cancel_requested": False,
+                    },
+                    {
+                        "job_id": "dead_run_003",
+                        "kind": "render",
+                        "label": "Dead Peer Running",
+                        "status": "running",
+                        "progress": 0.2,
+                        "message": "working",
+                        "created_at": now - 20,
+                        "updated_at": now - 15,
+                        "owner_pid": dead_pid,
+                        "elapsed_sec": 20.0,
+                        "run_sec": 19.0,
+                        "cancel_requested": False,
+                    },
+                    {
+                        "job_id": "legacy_no_pid",
+                        "kind": "analysis",
+                        "label": "Legacy Active",
+                        "status": "running",
+                        "progress": 0.1,
+                        "message": "",
+                        "created_at": now - 30,
+                        "elapsed_sec": 30.0,
+                        "run_sec": 29.0,
+                        "cancel_requested": False,
+                    },
+                    {
+                        "job_id": "peer_done_004",
+                        "kind": "analysis",
+                        "label": "Peer Finished",
+                        "status": "completed",
+                        "progress": 1.0,
+                        "message": "ok",
+                        "created_at": now - 25,
+                        "updated_at": now - 20,
+                        "owner_pid": live_proc.pid,
+                        "elapsed_sec": 5.0,
+                        "run_sec": 4.5,
+                        "cancel_requested": False,
+                    },
+                ]
+            },
+            base_dir=state_root,
+        )
+
+        mgr = BackgroundJobManager(max_workers=1, persist=True, state_dir=state_root)
+        try:
+            # Live peer active jobs stay active read-only snapshots; dead & legacy become interrupted.
+            assert mgr.status("peer_run_001")["status"] == "running"
+            assert mgr.status("peer_run_001")["done"] is False
+            assert mgr.status("peer_run_001")["read_only"] is True
+            assert mgr.status("peer_que_002")["status"] == "queued"
+            assert mgr.status("dead_run_003")["status"] == "interrupted"
+            assert mgr.status("legacy_no_pid")["status"] == "interrupted"
+
+            # Refuses to cancel a peer-owned job.
+            cancel_peer = mgr.cancel("peer_run_001")
+            assert cancel_peer["ok"] is False and "another live process" in cancel_peer["reason"]
+
+            # Persisted file did NOT corrupt live peer jobs into "interrupted".
+            disk = state_store.load_state("jobs", base_dir=state_root)
+            assert disk is not None
+            by_id = {row["job_id"]: row for row in disk["jobs"]}
+            assert by_id["peer_run_001"]["status"] == "running"
+            assert by_id["peer_que_002"]["status"] == "queued"
+            assert by_id["dead_run_003"]["status"] == "interrupted"
+            assert by_id["legacy_no_pid"]["status"] == "interrupted"
+
+            # Submitting a local job persists owner_pid + updated_at and preserves live peer jobs.
+            local_id = mgr.submit("analysis", lambda _ctx: "ok", label="Local Job")["job_id"]
+            assert mgr.result(local_id, wait_sec=5)["status"] == "completed"
+            disk_after = state_store.load_state("jobs", base_dir=state_root)
+            assert disk_after is not None
+            after_by_id = {row["job_id"]: row for row in disk_after["jobs"]}
+            assert after_by_id[local_id]["owner_pid"] == os.getpid()
+            assert isinstance(after_by_id[local_id]["updated_at"], float)
+            assert after_by_id["peer_run_001"]["status"] == "running"
+
+            # clear() drops finished jobs & local-PID jobs while preserving live peer active jobs!
+            cleared = mgr.clear()
+            assert cleared == 4  # dead_run_003, legacy_no_pid, peer_done_004, local_id
+            disk_cleared = state_store.load_state("jobs", base_dir=state_root)
+            assert disk_cleared is not None
+            cleared_ids = {row["job_id"]: row["status"] for row in disk_cleared["jobs"]}
+            assert cleared_ids == {"peer_run_001": "running", "peer_que_002": "queued"}
+
+            # OSError in _persist_locked() never crashes submit().
+            monkeypatch.setattr(
+                job_manager.state_store,
+                "update_state",
+                lambda *_a, **_k: (_ for _ in ()).throw(PermissionError("read-only")),
+            )
+            j_ro = mgr.submit("analysis", lambda _ctx: "still_ok", label="ReadOnlyDisk")["job_id"]
+            assert mgr.result(j_ro, wait_sec=5)["status"] == "completed"
+        finally:
+            mgr.shutdown(wait=True)
+    finally:
+        assert live_proc.stdin is not None
+        live_proc.stdin.close()
+        live_proc.wait(timeout=5)
+
+
+def test_read_persisted_jobs_is_pure_read_only(tmp_path: Path):
+    state_root = tmp_path / "ro_jobs_state"
+    dead_proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    dead_proc.wait(timeout=5)
+    live_proc = subprocess.Popen(
+        [sys.executable, "-c", "import sys; sys.stdin.read()"],
+        stdin=subprocess.PIPE,
+    )
+    try:
+        now = time.time()
+        path = state_store.save_state(
+            "jobs",
+            {
+                "jobs": [
+                    {
+                        "job_id": "ro_done",
+                        "kind": "analysis",
+                        "label": "Done",
+                        "status": "completed",
+                        "progress": 1.0,
+                        "message": "",
+                        "created_at": now - 30,
+                        "updated_at": now - 25,
+                        "owner_pid": live_proc.pid,
+                        "elapsed_sec": 5.0,
+                        "run_sec": 5.0,
+                        "cancel_requested": False,
+                    },
+                    {
+                        "job_id": "ro_dead",
+                        "kind": "render",
+                        "label": "Dead",
+                        "status": "running",
+                        "progress": 0.5,
+                        "message": "half",
+                        "created_at": now - 20,
+                        "updated_at": now - 15,
+                        "owner_pid": dead_proc.pid,
+                        "elapsed_sec": 20.0,
+                        "run_sec": 19.0,
+                        "cancel_requested": False,
+                    },
+                    {
+                        "job_id": "ro_live",
+                        "kind": "stems",
+                        "label": "Live",
+                        "status": "running",
+                        "progress": 0.25,
+                        "message": "running",
+                        "created_at": now - 5,
+                        "updated_at": now - 1,
+                        "owner_pid": live_proc.pid,
+                        "elapsed_sec": 5.0,
+                        "run_sec": 4.5,
+                        "cancel_requested": False,
+                    },
+                ]
+            },
+            base_dir=state_root,
+        )
+        assert path is not None
+        before_bytes = path.read_bytes()
+
+        snaps = read_persisted_jobs(state_dir=state_root)
+        assert [s["job_id"] for s in snaps] == ["ro_live", "ro_dead", "ro_done"]
+        by_id = {s["job_id"]: s for s in snaps}
+        assert by_id["ro_live"]["status"] == "running" and by_id["ro_live"]["done"] is False
+        assert by_id["ro_dead"]["status"] == "interrupted" and by_id["ro_dead"]["done"] is True
+        assert by_id["ro_done"]["status"] == "completed" and by_id["ro_done"]["done"] is True
+
+        # Active-only filter and limit work cleanly.
+        assert [s["job_id"] for s in read_persisted_jobs(state_dir=state_root, include_finished=False)] == ["ro_live"]
+        assert len(read_persisted_jobs(state_dir=state_root, limit=2)) == 2
+
+        # Zero mutation on disk!
+        assert path.read_bytes() == before_bytes
+    finally:
+        assert live_proc.stdin is not None
+        live_proc.stdin.close()
+        live_proc.wait(timeout=5)

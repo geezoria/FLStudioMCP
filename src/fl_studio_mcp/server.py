@@ -8,12 +8,15 @@ or:
 
 from __future__ import annotations
 
+import contextvars
 import copy
 import inspect
 import json
 import logging
 import os
 import sys
+import threading
+from pathlib import Path
 from typing import Any
 
 from anyio import Lock
@@ -21,7 +24,7 @@ from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
 from mcp.server.mcpserver import MCPServer
 from mcp.types import CallToolResult, TextContent
 
-from . import __version__, action_journal, prompts, session_console
+from . import __version__, action_journal, prompts, session_console, state_store
 from .action_journal import ActionJournal
 from .resources import project as r_project
 from .tools import _toolsets, meta
@@ -53,10 +56,11 @@ OFFLINE_NON_BLOCKING_TOOLS: frozenset[str] = frozenset({
     "audio_synthesize_oneshot",
     "audio_transcribe_drums",
     "audio_extract_structure",
+    "audio_musical_critique",
     # Local Patch Mine SQLite / preset disk indexing & search
     "plugin_patch_mine_index",
     "plugin_patch_mine_search",
-    # Offline FLP inspection, diffing, compilation, versions, memory & Style DNA
+    # Offline FLP inspection, diffing, compilation, versions, sync status, memory & Style DNA
     "project_inspect_flp",
     "project_audit_flp",
     "project_diff_flp",
@@ -66,6 +70,7 @@ OFFLINE_NON_BLOCKING_TOOLS: frozenset[str] = frozenset({
     "project_midi_to_flp",
     "project_versions",
     "project_version_diff",
+    "project_sync_status",
     # `project_memory_get` is non-blocking only with `auto_populate=False`: its default
     # auto-population reads the live FL project (see `_is_non_blocking_memory_get`).
     "project_memory_update",
@@ -103,6 +108,11 @@ _ROUTER_PREFIXES: dict[str, tuple[str, ...]] = {r.name: r.prefixes for r in ROUT
 
 
 def _is_non_blocking_setup(args: Any) -> bool:
+    """Only read-only offline `fl_setup(action='check')` skips `fl_state_lock`.
+
+    `self_test` pings the live bridge (and optionally tests the Piano Roll), and
+    mutating setup actions write scripts/registry, so all of them stay serialized.
+    """
     if not isinstance(args, dict):
         return True
     action = args.get("action")
@@ -213,23 +223,144 @@ def _record_call_outcome(journal: ActionJournal, name: str, args: Any, outcome: 
 
 
 _TRUTHY = {"1", "true", "yes", "on"}
+_FALSY = {"0", "false", "no", "off"}
+
+_DURABLE_STATE_LOCK = threading.Lock()
+_DURABLE_STATE_CONFIG: tuple[bool, Path | None] | None = None
+
+_TOOLSETS_OVERRIDE: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "_flmcp_toolsets_override",
+    default=None,
+)
+_TOOLSETS_HOOK_LOCK = threading.Lock()
+
+
+def _install_toolsets_env_hook() -> None:
+    """Wrap `_toolsets._env_names` once so `build_app(toolsets=...)` never mutates `os.environ`."""
+    with _TOOLSETS_HOOK_LOCK:
+        current = _toolsets._env_names
+        if getattr(current, "_flmcp_toolsets_override_hook", False):
+            return
+
+        def _env_names_with_override(key: str) -> set[str]:
+            if key == "FLMCP_TOOLSETS":
+                override = _TOOLSETS_OVERRIDE.get()
+                if override is not None:
+                    return {name.strip().lower() for name in override.split(",") if name.strip()}
+            return current(key)
+
+        _env_names_with_override._flmcp_toolsets_override_hook = True  # type: ignore[attr-defined]
+        _toolsets._env_names = _env_names_with_override
+
+
+def _configure_durable_state() -> bool:
+    """Configure durable on-disk state managers when requested via `FLMCP_STATE_DIR` or `FLMCP_PERSIST_STATE`.
+
+    Idempotent for repeated `build_app()` calls with the same configuration (never
+    tears down active background jobs or replaces live managers), and tears down
+    persistence back to in-memory singletons whenever persistence is turned off.
+    """
+    global _DURABLE_STATE_CONFIG
+    with _DURABLE_STATE_LOCK:
+        from . import flp_transaction, job_manager, project_sync, variations
+        from .tools import project as project_tools
+
+        if not state_store.env_requests_persistence():
+            if bool(getattr(variations._STORE, "_persist", False)):
+                variations.configure_takes_store(persist=False)
+            if bool(getattr(job_manager._default, "_persist", False)):
+                job_manager.configure_job_manager(persist=False)
+            if bool(getattr(project_tools._TX_MANAGER, "_persist_pending", False)):
+                project_tools._TX_MANAGER = flp_transaction.default_manager(persist_pending=False)
+            if bool(getattr(project_sync._default, "_persist", False)):
+                project_sync.configure_sync_tracker(persist=False)
+            _DURABLE_STATE_CONFIG = (False, None)
+            return False
+
+        target_dir = state_store.state_dir().expanduser()
+        takes_store = variations._STORE
+        jobs_mgr = job_manager._default
+        tx_mgr = project_tools._TX_MANAGER
+        sync_tracker = project_sync._default
+
+        if not (
+            takes_store is not None
+            and bool(getattr(takes_store, "_persist", False))
+            and getattr(takes_store, "_state_dir", None) == target_dir
+        ):
+            variations.configure_takes_store(persist=True, state_dir=target_dir)
+
+        if not (
+            jobs_mgr is not None
+            and not bool(getattr(jobs_mgr, "_closed", False))
+            and bool(getattr(jobs_mgr, "_persist", False))
+            and getattr(jobs_mgr, "_state_dir", None) == target_dir
+        ):
+            job_manager.configure_job_manager(persist=True, state_dir=target_dir)
+
+        if not (
+            tx_mgr is not None
+            and bool(getattr(tx_mgr, "_persist_pending", False))
+            and getattr(tx_mgr, "_state_dir", None) == target_dir
+        ):
+            project_tools._TX_MANAGER = flp_transaction.default_manager(
+                persist_pending=True,
+                state_dir=target_dir,
+            )
+
+        if not (
+            sync_tracker is not None
+            and bool(getattr(sync_tracker, "_persist", False))
+            and getattr(sync_tracker, "_state_dir", None) == target_dir
+        ):
+            project_sync.configure_sync_tracker(persist=True, state_dir=target_dir)
+
+        _DURABLE_STATE_CONFIG = (True, target_dir)
+        return True
 
 
 def _make_journal() -> ActionJournal:
-    """In-memory journal by default; persisted when the env asks and the API allows it."""
-    persist = os.environ.get("FLMCP_JOURNAL_PERSIST", "").strip().lower() in _TRUTHY
+    """In-memory journal by default; persisted when durable state or journal env opts in."""
+    raw_persist = os.environ.get("FLMCP_JOURNAL_PERSIST", "").strip().lower()
     explicit = os.environ.get("FLMCP_JOURNAL_PATH", "").strip()
-    default_path_fn = getattr(action_journal, "default_journal_path", None)
-    if not (persist or explicit) or default_path_fn is None:
+    jp_disabled = raw_persist in _FALSY
+    jp_enabled = raw_persist in _TRUTHY
+    state_persist = state_store.env_requests_persistence()
+
+    if jp_disabled and not explicit:
         return ActionJournal(persist=False)
+
+    use_state_path = False
+    if explicit:
+        path: Any = explicit
+    elif state_persist:
+        path_fn = getattr(action_journal, "default_state_journal_path", None) or getattr(
+            action_journal, "default_journal_path", None,
+        )
+        if path_fn is None:
+            return ActionJournal(persist=False)
+        path = path_fn()
+        use_state_path = True
+    elif jp_enabled:
+        default_path_fn = getattr(action_journal, "default_journal_path", None)
+        if default_path_fn is None:
+            return ActionJournal(persist=False)
+        path = default_path_fn()
+    else:
+        return ActionJournal(persist=False)
+
     try:
-        path = explicit or default_path_fn()
         params = inspect.signature(ActionJournal).parameters
         key = next((k for k in ("path", "persist_path", "journal_path") if k in params), None)
         if key is None:
             log.warning("ActionJournal has no path parameter; journal stays in memory")
             return ActionJournal(persist=False)
-        return ActionJournal(**{key: path})
+        kwargs: dict[str, Any] = {key: path}
+        if use_state_path and "max_age_sec" in params:
+            ttl = getattr(action_journal, "DEFAULT_JOURNAL_TTL_SEC", None)
+            if ttl is not None:
+                kwargs["max_age_sec"] = ttl
+        return ActionJournal(**kwargs)
     except Exception as exc:  # never let a bad journal path stop the server
         log.warning("journal persistence disabled: %s", exc)
         return ActionJournal(persist=False)
@@ -249,10 +380,11 @@ def _register_session_console(mcp: MCPServer) -> None:
     )
     async def session_console_resource() -> str:
         names = {t.name for t in await mcp.list_tools()}
-        compact = "fl_project" in names
+        active_routers = names & COMPACT_ROUTER_NAMES
+        compact = bool(active_routers & {"fl_project", "fl_flp", "fl_plugins"})
         initial_state: dict[str, Any] = {
-            "tools": meta.console_tool_names(compact),
-            "tool_actions": meta.console_tool_actions(compact),
+            "tools": meta.console_tool_names(compact, active_routers=active_routers),
+            "tool_actions": meta.console_tool_actions(compact, active_routers=active_routers),
         }
         initial_state.update(_latest_console_telemetry())
         return session_console.build_console_html(initial_state)
@@ -318,7 +450,10 @@ def _register_live_resources(mcp: MCPServer) -> None:
             return json.dumps({"ok": False, "error": str(exc)}, indent=2)
 
 
-def build_app() -> MCPServer:
+def build_app(*, toolsets: str | None = None) -> MCPServer:
+    if toolsets is not None and not isinstance(toolsets, str):
+        raise ValueError(f"toolsets must be a string or None, got {type(toolsets).__name__}")
+    _configure_durable_state()
     fl_state_lock = Lock()
     journal = _make_journal()
 
@@ -381,13 +516,13 @@ def build_app() -> MCPServer:
             "Call fl_ping first to verify bridge health and piano-roll script availability. "
             "The fLMCP Bridge controller script must be enabled in FL Studio (Options > MIDI Settings, "
             "controller type 'fLMCP Bridge'). By default (`FLMCP_TOOLSETS=compact`), fLMCP exposes "
-            "14 tools: 4 discovery tools (`fl_ping`, `fl_list_toolsets`, `fl_search_tools`, "
-            "`fl_enable_toolsets`) and 10 domain routers (`fl_transport`, `fl_patterns`, `fl_channels`, "
+            "15 tools: 4 discovery tools (`fl_ping`, `fl_list_toolsets`, `fl_search_tools`, "
+            "`fl_enable_toolsets`) and 11 domain routers (`fl_transport`, `fl_patterns`, `fl_channels`, "
             "`fl_mixer`, `fl_plugins`, `fl_piano_roll`, `fl_playlist`, `fl_compose`, `fl_audio`, "
-            "`fl_project`) covering the full catalog. Call any router with `action='help'` for "
-            "exact parameter signatures, use `fl_search_tools` to find actions + router targets across "
-            "every capability, or call `fl_enable_toolsets` to load individual flat typed tools "
-            "(or set `FLMCP_TOOLSETS=all`, `mix`, `lean`, or `core`).\n\n"
+            "`fl_flp`, `fl_project`) covering the full catalog. Call any router with `action='help'` for "
+            "exact parameter signatures, use `fl_search_tools` to find actions, typed `args` schemas, "
+            "and router targets across every capability, or call `fl_enable_toolsets` to load individual "
+            "flat typed tools (or set `FLMCP_TOOLSETS=all`, `mix`, `lean`, or `core`).\n\n"
             "Index conventions: Channel Rack indices are global and 0-based; Pattern numbers are 1-based; "
             "Mixer track 0 is Master and inserts start at 1; FX slots are 0-based (0..N-1 per track: 10 on FL <2026.2, dynamic up to 25 on FL 2026.2+); Playlist track "
             "lanes are 1-based. Start with `fl_project(action='snapshot')` (or `project_snapshot` in flat mode) "
@@ -406,38 +541,54 @@ def build_app() -> MCPServer:
             "Read back target state after writes.\n\n"
             "Known FL Studio scripting API boundaries: live scripts cannot place/delete Playlist clips, "
             "read live marker bar coordinates, load Channel Rack instruments, or force pattern-only/stem "
-            "CLI exports. Use `fl_project` `inspect_flp`, `audit_flp`, `diff_flp`, `flp_arrange`, and "
+            "CLI exports. Use `fl_flp` `inspect_flp`, `audit_flp`, `diff_flp`, `flp_arrange`, and "
             "`flp_build` offline on `.flp` files for clips/markers/channels, `fl_audio` `separate_stems` / "
             "`remix_to_flp` for 4-stem separation and offline remix compilation, `fl_project` "
             "`show_picker(mode='plugin')` for live instrument loading, and FL's Export dialog for live stems.\n\n"
-            "v1.0 workflows: at session start read `fl_project(action='memory_get')` and save track roles, "
-            "preferences and decisions with `memory_update`. Batch structural offline `.flp` edits (clips, "
-            "grafted synths/FX chains, automation clips) as `tx_begin` -> `tx_queue` -> `tx_preview` -> "
+            "v1.0 workflows: at session start read `fl_flp(action='memory_get')` and save track roles, "
+            "preferences and decisions with `fl_flp(action='memory_update')`. Batch structural offline `.flp` edits (clips, "
+            "grafted synths/FX chains, automation clips) via `fl_flp` as `tx_begin` -> `tx_queue` -> `tx_preview` -> "
             "`tx_commit` (confirm with the user before committing), and use `versions` / `version_diff` / "
             "`version_rollback` to compare or undo commits. For real instrument/FX sounds offline, index once "
             "with `fl_plugins(action='patch_mine_index')`, find presets with `patch_mine_search`, and graft "
-            "them in `flp_build` or `tx_queue`. For closed-loop mastering and section checks use `fl_mixer` "
+            "them in `fl_flp` (`flp_build` or `tx_queue`). For closed-loop mastering and section checks use `fl_mixer` "
             "`fit_eq2_master` and `analyze_sections`; for royalty-free drums/808s use `fl_audio` "
             "`synthesize_oneshot` and `transcribe_drums`; for `.fsc` scores use `fl_piano_roll` `export_fsc` / "
             "`import_fsc`. On Windows 10 2004+/11, live capture isolates FL Studio's audio via `wasapi_process` "
             "loopback. Inspect the Session Console state with `fl_project(action='session_console')` (or open "
             "`ui://flmcp/session-console`).\n\n"
-            "v1.1: `fl_ping` also returns a `capabilities` report; diagnose or repair the install from chat "
-            "with `fl_setup` (`check`, `fix`, `install_bridge`, `update_bridge`; `dry_run=true` previews). "
-            "Audio tools attach rich media (images, short audio clips) and the Session Console plays A/B "
-            "audio. Long jobs run in the background: poll `fl_job_list` / `fl_job_status`, wait with "
-            "`fl_job_result`, stop with `fl_job_cancel`. Variation batches produce takes: list them with "
-            "`fl_take_list`, resolve with `fl_take_keep` / `fl_take_discard` (in compact mode these are "
-            "`fl_project` actions `setup`, `job_*`, `take_*`). Read `fl://profile` (Producer Style DNA, build it "
-            "with `project_style_dna`) and `fl://telemetry` (loudness/energy plus jobs). Offline FLP edits "
-            "support linked automation clips and mixer routing; also see `mixer_balance`, "
-            "`mixer_bounce_stems`, `mixer_vocal_chain`, `project_midi_to_flp`, `project_arrange_song` and "
-            "`audio_build_kit`."
+            "v1.1/v1.2: `fl_ping` also returns a `capabilities` report; diagnose, repair or live self-test "
+            "the install from chat with `fl_setup` (`check`, `fix`, `install_bridge`, `update_bridge`, "
+            "`self_test`; pass `fl_setup(action='self_test', test_audio_loopback=True)` to also verify "
+            "live FL audio loopback; `dry_run=true` previews). Audio tools attach rich media (images, short "
+            "audio clips) and the Session Console plays A/B audio. Long jobs run in the background: poll "
+            "`fl_job_list` / `fl_job_status`, wait with `fl_job_result`, stop with `fl_job_cancel`. Variation "
+            "batches produce takes: list them with `fl_take_list`, resolve with `fl_take_keep` / "
+            "`fl_take_discard` (in compact mode these are `fl_project` actions `setup`, `job_*`, `take_*`). "
+            "Read `fl://profile` (Producer Style DNA, build it with `fl_flp(action='style_dna')` / "
+            "`project_style_dna`) and `fl://telemetry` (loudness/energy plus jobs). Coordinate Live FL <-> "
+            "Offline `.flp` edits with `fl_flp(action='sync_status'/'sync_handoff')`, sculpt loaded synths/FX "
+            "semantically with `plugin_semantic_map` / `plugin_shape_sound`, and run musical/rhythmic critiques "
+            "with `mixer_critique_mix` / `audio_musical_critique`. Offline FLP edits via `fl_flp` support "
+            "linked automation clips and mixer routing; also see `mixer_balance`, `mixer_bounce_stems`, "
+            "`mixer_vocal_chain`, `project_midi_to_flp`, `project_arrange_song` and `audio_build_kit`."
         ),
         middleware=[serialize_fl_calls],
     )
 
-    _toolsets.register(mcp, journal=journal)
+    if toolsets is not None:
+        reg_params = inspect.signature(_toolsets.register).parameters
+        if "toolsets" in reg_params:
+            _toolsets.register(mcp, journal=journal, toolsets=toolsets)  # type: ignore[call-arg]
+        else:
+            _install_toolsets_env_hook()
+            token = _TOOLSETS_OVERRIDE.set(toolsets)
+            try:
+                _toolsets.register(mcp, journal=journal)
+            finally:
+                _TOOLSETS_OVERRIDE.reset(token)
+    else:
+        _toolsets.register(mcp, journal=journal)
     r_project.register(mcp)
     _register_live_resources(mcp)
     _register_session_console(mcp)
@@ -447,19 +598,87 @@ def build_app() -> MCPServer:
     return mcp
 
 
-def main() -> None:
-    app = build_app()
-    if sys.platform == "darwin":
-        from .bridge_client import get_client
+DEFAULT_HTTP_HOST = "127.0.0.1"
+DEFAULT_HTTP_PORT = 8765
+LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 
-        client = get_client()
-        client.prepare_wake()
-        try:
-            app.run()
-        finally:
-            client.close()
-    else:
-        app.run()
+
+def _normalize_http_host(host: str) -> str:
+    if not isinstance(host, str) or not host.strip():
+        raise ValueError("HTTP host must be a non-empty string")
+    cleaned = host.strip()
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1].strip()
+    if cleaned.casefold() == "localhost":
+        return "localhost"
+    return cleaned
+
+
+def _validate_http_binding(host: str, port: int, *, allow_remote: bool) -> tuple[str, int]:
+    clean_host = _normalize_http_host(host)
+    if not allow_remote and clean_host.casefold() not in LOOPBACK_HOSTS:
+        raise ValueError(
+            f"Refusing to bind Streamable HTTP transport to non-loopback host {host!r} "
+            "without allow_remote=True. Use 127.0.0.1, localhost, or ::1, or pass --allow-remote."
+        )
+    if isinstance(port, bool) or not isinstance(port, int) or not (0 <= port <= 65535):
+        raise ValueError(f"HTTP port must be an integer 0..65535, got {port!r}")
+    return clean_host, port
+
+
+def main(
+    *,
+    transport: str = "stdio",
+    host: str = DEFAULT_HTTP_HOST,
+    port: int = DEFAULT_HTTP_PORT,
+    allow_remote: bool = False,
+) -> None:
+    if not isinstance(transport, str):
+        raise ValueError(f"Unsupported transport {transport!r}; expected 'stdio' or 'streamable-http'")
+    norm_transport = transport.strip().lower()
+    if norm_transport == "http":
+        norm_transport = "streamable-http"
+    if norm_transport not in {"stdio", "streamable-http"}:
+        raise ValueError(f"Unsupported transport {transport!r}; expected 'stdio' or 'streamable-http'")
+
+    clean_host = DEFAULT_HTTP_HOST
+    clean_port = DEFAULT_HTTP_PORT
+    if norm_transport == "streamable-http":
+        clean_host, clean_port = _validate_http_binding(host, port, allow_remote=allow_remote)
+        if allow_remote and clean_host.casefold() not in LOOPBACK_HOSTS:
+            log.warning(
+                "Binding Streamable HTTP MCP server to non-loopback host %s:%d (--allow-remote)",
+                clean_host,
+                clean_port,
+            )
+
+    set_default_persist = state_store.PERSIST_STATE_ENV not in os.environ
+    if set_default_persist:
+        os.environ[state_store.PERSIST_STATE_ENV] = "1"
+    try:
+        app = build_app()
+
+        def _run_app() -> None:
+            if norm_transport == "streamable-http":
+                log.info("Starting fLMCP Streamable HTTP server on http://%s:%d/mcp", clean_host, clean_port)
+                app.run(transport="streamable-http", host=clean_host, port=clean_port)
+            else:
+                app.run()
+
+        if sys.platform == "darwin":
+            from .bridge_client import get_client
+
+            client = get_client()
+            client.prepare_wake()
+            try:
+                _run_app()
+            finally:
+                client.close()
+        else:
+            _run_app()
+    finally:
+        if set_default_persist:
+            os.environ.pop(state_store.PERSIST_STATE_ENV, None)
 
 
 if __name__ == "__main__":

@@ -90,6 +90,8 @@ def test_console_tool_names_include_v2_buttons():
     for kind in ("take_keep", "take_discard", "job_cancel"):
         assert compact[kind] == "fl_project"
         assert actions[kind] == kind
+    assert compact["diff"] == "fl_flp" and actions["diff"] == "version_diff"
+    assert compact["rollback"] == "fl_flp" and actions["rollback"] == "version_rollback"
     assert set(compact) == set(actions) == set(flat)
     assert meta_tools.console_tool_actions(False) == {}
     # The console's built-in defaults agree with the flat names.
@@ -106,9 +108,14 @@ def test_compact_router_exposes_new_meta_actions(monkeypatch):
             assert not set(NEW_TOOLS) & names
             help_ = (await client.call_tool("fl_project", {"action": "help"})).structured_content
             routed = {a["action"]: a["tool"] for a in help_["actions"]}
+            flp_help = (await client.call_tool("fl_flp", {"action": "help"})).structured_content
+            flp_routed = {a["action"]: a["tool"] for a in flp_help["actions"]}
             for kind, action in meta_tools.console_tool_actions(True).items():
-                if meta_tools.console_tool_names(True)[kind] == "fl_project":
+                router = meta_tools.console_tool_names(True)[kind]
+                if router == "fl_project":
                     assert action in routed, action
+                elif router == "fl_flp":
+                    assert action in flp_routed, action
             for action in ("setup", "job_list", "job_status", "job_cancel", "job_result",
                            "take_list", "take_keep", "take_discard"):
                 assert routed[action] == f"fl_{action}"
@@ -139,7 +146,7 @@ def test_new_tools_annotations_and_schema_quality():
             assert tools["fl_setup"].annotations.read_only_hint is False
             assert "ctx" not in (tools["fl_rollback"].input_schema or {}).get("properties", {})
             assert tools["fl_setup"].input_schema["properties"]["action"]["enum"] == [
-                "check", "fix", "install_bridge", "update_bridge"]
+                "check", "fix", "install_bridge", "update_bridge", "self_test"]
 
     run(exercise)
 
@@ -205,6 +212,7 @@ def setup_calls(monkeypatch):
     monkeypatch.setattr(setup_service, "setup_fix", fake("fix"))
     monkeypatch.setattr(setup_service, "setup_install_bridge", fake("install_bridge"))
     monkeypatch.setattr(setup_service, "setup_update_bridge", fake("update_bridge"))
+    monkeypatch.setattr(setup_service, "setup_self_test", fake("self_test"))
     return calls
 
 
@@ -214,11 +222,19 @@ def test_fl_setup_dispatch_without_elicitation(setup_calls):
             assert (await client.call_tool("fl_setup", {})).structured_content["action"] == "check"
             fixed = (await client.call_tool("fl_setup", {"action": "fix", "dry_run": True})).structured_content
             assert fixed == {"ok": True, "action": "fix", "dry_run": True}
+            fixed_patches = (await client.call_tool(
+                "fl_setup", {"action": "fix", "dry_run": False, "index_factory_patches": True},
+            )).structured_content
+            assert fixed_patches == {"ok": True, "action": "fix", "dry_run": False, "index_factory_patches": True}
             # A client without elicitation still runs the action (fallback_approve).
             inst = (await client.call_tool(
                 "fl_setup", {"action": "install_bridge", "force_while_running": True})).structured_content
             assert inst["action"] == "install_bridge" and "confirmation" not in inst
             await client.call_tool("fl_setup", {"action": "update_bridge"})
+            tested = (await client.call_tool(
+                "fl_setup", {"action": "self_test", "test_piano_roll": True},
+            )).structured_content
+            assert tested == {"ok": True, "action": "self_test", "test_piano_roll": True}
             bad = await client.call_tool("fl_setup", {"action": "nuke"})
             assert bad.is_error
 
@@ -226,8 +242,10 @@ def test_fl_setup_dispatch_without_elicitation(setup_calls):
     assert setup_calls == [
         ("check", {}),
         ("fix", {"dry_run": True}),
+        ("fix", {"dry_run": False, "index_factory_patches": True}),
         ("install_bridge", {"dry_run": False, "force_while_running": True}),
         ("update_bridge", {"dry_run": False}),
+        ("self_test", {"test_piano_roll": True}),
     ]
 
 
@@ -239,9 +257,10 @@ def test_fl_setup_elicitation_accept_and_decline(setup_calls):
             declined = (await client.call_tool("fl_setup", {"action": "fix"})).structured_content
             assert declined["ok"] is False and declined["cancelled"] is True
             assert declined["confirmation"] == "decline"
-            # dry runs and checks never ask
+            # dry runs, checks and live self_test never ask
             await client.call_tool("fl_setup", {"action": "fix", "dry_run": True})
             await client.call_tool("fl_setup", {"action": "check"})
+            await client.call_tool("fl_setup", {"action": "self_test"})
         async with Client(build_app(), mode="legacy", elicitation_callback=_elicit("accept", log=prompts)) as client:
             done = (await client.call_tool("fl_setup", {"action": "update_bridge"})).structured_content
             assert done["action"] == "update_bridge" and done["confirmation"] == "elicited"
@@ -250,7 +269,7 @@ def test_fl_setup_elicitation_accept_and_decline(setup_calls):
             assert unticked["cancelled"] is True and unticked["confirmation"] == "unconfirmed"
 
     run(exercise)
-    assert [name for name, _ in setup_calls] == ["fix", "check", "update_bridge"]
+    assert [name for name, _ in setup_calls] == ["fix", "check", "self_test", "update_bridge"]
     assert len(prompts) == 2 and "Repair" in prompts[0] and "Update" in prompts[1]
 
 
@@ -525,8 +544,10 @@ def test_lock_classification_for_new_tools():
         assert _is_non_blocking_tool_call("fl_project", {"action": name[3:], "args": {}}) is False
     assert _is_non_blocking_tool_call("fl_setup", {"action": "check"}) is True
     assert _is_non_blocking_tool_call("fl_setup", {"action": "install_bridge"}) is False
+    assert _is_non_blocking_tool_call("fl_setup", {"action": "self_test"}) is False
     assert _is_non_blocking_tool_call("fl_project", {"action": "take_list"}) is True
     assert _is_non_blocking_tool_call("fl_project", {"action": "setup", "args": {"action": "fix"}}) is False
+    assert _is_non_blocking_tool_call("fl_project", {"action": "setup", "args": {"action": "self_test"}}) is False
 
 
 def test_console_resource_meta_and_instructions(monkeypatch):

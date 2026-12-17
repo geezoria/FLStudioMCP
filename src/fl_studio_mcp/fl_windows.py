@@ -13,10 +13,14 @@ Everything here is best effort and returns empty results on unsupported platform
 from __future__ import annotations
 
 import logging
+import math
+import os
+import re
 import subprocess
 import sys
 import time
-from pathlib import Path
+from collections.abc import Callable
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 log = logging.getLogger("fl_studio_mcp.fl_windows")
@@ -38,6 +42,37 @@ NOTES_AND_AUTOMATION = 2
 
 WM_CLOSE = 0x0010
 FILE_DIALOG_CLASS = "#32770"   # Windows common dialogs (FL's Save as / Open)
+# Child window classes that indicate a file picker, list, or text-entry dialog
+# rather than FL's 5-button Recording prompt (Win32 + Delphi VCL).
+_DISALLOWED_PROMPT_CHILD_CLASSES = frozenset({
+    "duiviewwndclassname",
+    "shelldll_defview",
+    "syslistview32",
+    "systreeview32",
+    "edit",
+    "richedit20w",
+    "richedit20a",
+    "combobox",
+    "comboboxex32",
+    "listbox",
+    "tedit",
+    "tmemo",
+    "tlistbox",
+    "tlistview",
+    "ttreeview",
+    "tcombobox",
+    "trichedit",
+    "tquickedit",
+})
+_NON_RECORD_PROMPT_TITLES = frozenset({
+    "confirm",
+    "warning",
+    "error",
+    "fl studio",
+    "save",
+    "open",
+    "information",
+})
 WM_LBUTTONDOWN = 0x0201
 WM_LBUTTONUP = 0x0202
 MK_LBUTTON = 0x0001
@@ -235,7 +270,10 @@ def _user32():
     import ctypes
     from ctypes import wintypes
 
-    u = ctypes.WinDLL("user32", use_last_error=True)
+    win_dll = getattr(ctypes, "WinDLL", None)
+    if win_dll is None:
+        return None
+    u = win_dll("user32", use_last_error=True)
     u.IsWindowVisible.argtypes = [wintypes.HWND]
     u.IsWindowVisible.restype = wintypes.BOOL
     u.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
@@ -254,6 +292,10 @@ def _user32():
     u.EnumWindows.restype = wintypes.BOOL
     u.EnumChildWindows.argtypes = [wintypes.HWND, ctypes.c_void_p, wintypes.LPARAM]
     u.EnumChildWindows.restype = wintypes.BOOL
+    get_dpi = getattr(u, "GetDpiForWindow", None)
+    if get_dpi is not None:
+        get_dpi.argtypes = [wintypes.HWND]
+        get_dpi.restype = wintypes.UINT
     _USER32_CACHE = u
     return u
 
@@ -324,8 +366,59 @@ def _click(user32, hwnd: int) -> None:
     user32.PostMessageW(hwnd, WM_LBUTTONUP, 0, lparam)
 
 
+def _record_prompt_fallback_buttons(
+    user32,
+    hwnd: int,
+    title: str = "",
+) -> list[tuple[int, int]] | None:
+    """Structural check for a localized FL Recording prompt on Windows.
+
+    Rejects known non-Recording dialog titles, requires zero file-dialog/list/edit
+    child controls, and requires exactly `len(RECORD_PROMPT_CHOICES)` visible,
+    untitled (`title == ""`) child `BUTTON_CLASS` controls stacked in a single
+    non-overlapping vertical column (`rect_i.bottom <= rect_{i+1}.top` with
+    consistent `left` and `width`).
+    """
+    if title.strip().casefold() in _NON_RECORD_PROMPT_TITLES:
+        return None
+    children = _windows(user32, hwnd)
+    if any(cls.casefold() in _DISALLOWED_PROMPT_CHILD_CLASSES for _, cls, _, _ in children):
+        return None
+    visible_buttons = [
+        (child, btn_title)
+        for child, cls, btn_title, _ in children
+        if cls == BUTTON_CLASS and user32.IsWindowVisible(child)
+    ]
+    if len(visible_buttons) != len(RECORD_PROMPT_CHOICES):
+        return None
+    if any(btn_title != "" for _, btn_title in visible_buttons):
+        return None
+    rects: list[tuple[int, int, int, int, int]] = []
+    for child, _ in visible_buttons:
+        bounds = _rect(user32, child)
+        if bounds is None:
+            return None
+        left, top, right, bottom = bounds
+        if right <= left or bottom <= top:
+            return None
+        rects.append((top, left, right, bottom, child))
+    rects.sort(key=lambda item: item[0])
+    if not all(rects[i][3] <= rects[i + 1][0] for i in range(len(rects) - 1)):
+        return None
+    lefts = [r[1] for r in rects]
+    widths = [r[2] - r[1] for r in rects]
+    if max(lefts) - min(lefts) > 16 or max(widths) - min(widths) > 24:
+        return None
+    return [(top, child) for top, _left, _right, _bottom, child in rects]
+
+
 def answer_record_prompt(choice: int = NOTES_AND_AUTOMATION, wait: float = 1.0) -> str | None:
     """Answer FL's "What would you like to record?" prompt if it appears within `wait` s.
+
+    Matches the English dialog title (`RECORD_PROMPT_TITLE`) first; when no dialog
+    matches that title, falls back to a unique visible FL `DIALOG_CLASS` window
+    belonging to FL's PID that holds exactly `len(RECORD_PROMPT_CHOICES)` vertically
+    stacked `BUTTON_CLASS` controls and no file-dialog/list/edit child controls.
 
     Returns the label of the button clicked, or None when no prompt showed up."""
     if not 0 <= choice < len(RECORD_PROMPT_CHOICES):
@@ -338,7 +431,8 @@ def answer_record_prompt(choice: int = NOTES_AND_AUTOMATION, wait: float = 1.0) 
     deadline = time.monotonic() + wait
     try:
         while True:
-            for hwnd, title in _fl_dialogs(user32):
+            dialogs = _fl_dialogs(user32)
+            for hwnd, title in dialogs:
                 if title != RECORD_PROMPT_TITLE:
                     continue
                 buttons = sorted(
@@ -351,6 +445,24 @@ def answer_record_prompt(choice: int = NOTES_AND_AUTOMATION, wait: float = 1.0) 
                     return None
                 _click(user32, buttons[choice][1])
                 return RECORD_PROMPT_CHOICES[choice]
+
+            # Localized UI fallback: only when no dialog matched the English title.
+            fallback_matches: list[tuple[int, str, list[tuple[int, int]]]] = []
+            for hwnd, title in dialogs:
+                buttons = _record_prompt_fallback_buttons(user32, hwnd, title=title)
+                if buttons is not None:
+                    fallback_matches.append((hwnd, title, buttons))
+            if len(fallback_matches) == 1:
+                _hwnd, matched_title, buttons = fallback_matches[0]
+                log.debug("Matched localized FL record prompt %r via 5-button vertical fallback",
+                          matched_title)
+                _click(user32, buttons[choice][1])
+                return RECORD_PROMPT_CHOICES[choice]
+            if len(fallback_matches) > 1:
+                log.warning("Multiple FL dialogs (%d) matched localized record-prompt heuristic; not answering",
+                            len(fallback_matches))
+                return None
+
             if time.monotonic() >= deadline:
                 return None
             time.sleep(0.05)
@@ -434,41 +546,167 @@ def piano_roll_scripts(*folders) -> list[str]:
     return names
 
 
-def _process_dir(pid: int):
+def _process_image_path(pid: int) -> Path | None:
+    """Return the full executable path of Windows process `pid` via QueryFullProcessImageNameW."""
+    if sys.platform != "win32" or isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return None
     import ctypes
     from ctypes import wintypes
-    from pathlib import Path
 
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-    kernel32.OpenProcess.restype = wintypes.HANDLE
-    kernel32.QueryFullProcessImageNameW.argtypes = [
-        wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)
-    ]
-    kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
-    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-    kernel32.CloseHandle.restype = wintypes.BOOL
-
-    handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
-    if not handle:
+    win_dll = getattr(ctypes, "WinDLL", None)
+    if win_dll is None:
         return None
     try:
-        size = wintypes.DWORD(1024)
-        buf = ctypes.create_unicode_buffer(size.value)
-        if not kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+        kernel32 = win_dll("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)
+        ]
+        kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
             return None
-        return Path(buf.value).parent
-    finally:
-        kernel32.CloseHandle(handle)
+        try:
+            size = wintypes.DWORD(1024)
+            buf = ctypes.create_unicode_buffer(size.value)
+            if not kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                return None
+            raw = buf.value.strip()
+            return Path(raw) if raw else None
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        log.debug("could not query executable path for pid %s", pid, exc_info=True)
+        return None
 
 
-def _rect(user32, hwnd: int) -> tuple[int, int, int, int]:
+def _process_dir(pid: int):
+    img = _process_image_path(pid)
+    return img.parent if img is not None else None
+
+
+def _rect(user32, hwnd: int) -> tuple[int, int, int, int] | None:
     import ctypes
     from ctypes import wintypes
 
     rect = wintypes.RECT()
-    user32.GetWindowRect(hwnd, ctypes.byref(rect))
+    if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+        return None
     return rect.left, rect.top, rect.right, rect.bottom
+
+
+def scaled_tools_icon_point(
+    caption_width: int,
+    caption_height: int,
+    dpi: int | float | None = None,
+) -> tuple[int, int]:
+    """Return DPI- and scaling-aware `(x, y)` click coordinates for the Piano Roll Tools wrench.
+
+    Scales `TOOLS_ICON` from `caption_height / CAPTION_HEIGHT` when `caption_height > 0`,
+    falling back to `dpi / 96.0` when `caption_height <= 0` (or `1.0` when DPI is unavailable,
+    non-positive, or non-finite), and clamps coordinates cleanly inside
+    `(1..caption_width-1, 1..caption_height-1)`.
+    """
+    w = (
+        int(caption_width)
+        if not isinstance(caption_width, bool)
+        and isinstance(caption_width, (int, float))
+        and math.isfinite(caption_width)
+        else 0
+    )
+    h = (
+        int(caption_height)
+        if not isinstance(caption_height, bool)
+        and isinstance(caption_height, (int, float))
+        and math.isfinite(caption_height)
+        else 0
+    )
+
+    valid_dpi: float | None = None
+    if (
+        dpi is not None
+        and not isinstance(dpi, bool)
+        and isinstance(dpi, (int, float))
+        and math.isfinite(dpi)
+        and dpi > 0
+    ):
+        valid_dpi = float(dpi)
+
+    if h > 0:
+        scale = h / CAPTION_HEIGHT
+    elif valid_dpi is not None:
+        scale = valid_dpi / 96.0
+    else:
+        scale = 1.0
+
+    scale = max(0.25, min(16.0, scale))
+
+    x = round(TOOLS_ICON[0] * scale)
+    y = round(TOOLS_ICON[1] * scale)
+
+    if w >= 2:
+        x = max(1, min(w - 1, x))
+    elif w == 1:
+        x = 0
+    else:
+        x = max(1, x)
+
+    if h >= 2:
+        y = max(1, min(h - 1, y))
+    elif h == 1:
+        y = 0
+    else:
+        y = max(1, y)
+
+    return int(x), int(y)
+
+
+def _window_dpi(user32, hwnd: int) -> int | None:
+    """Query Win32 `GetDpiForWindow(hwnd)` when supported, else None."""
+    get_dpi = getattr(user32, "GetDpiForWindow", None)
+    if get_dpi is None:
+        return None
+    try:
+        dpi = int(get_dpi(hwnd))
+        return dpi if dpi > 0 else None
+    except Exception:
+        return None
+
+
+def _tools_icon_coords(user32, caption_hwnd: int) -> tuple[int, int]:
+    """Compute scaled Tools-icon coordinates for a Piano Roll caption HWND."""
+    bounds = _rect(user32, caption_hwnd)
+    dpi = _window_dpi(user32, caption_hwnd)
+    if bounds is None:
+        return scaled_tools_icon_point(0, 0, dpi=dpi)
+    left, top, right, bottom = bounds
+    return scaled_tools_icon_point(right - left, bottom - top, dpi=dpi)
+
+
+def _find_piano_roll_caption(user32, form: int) -> tuple[int, tuple[int, int, int, int]] | None:
+    """Return `(caption_hwnd, (left, top, right, bottom))` for the topmost visible positive-sized caption."""
+    candidates: list[tuple[int, int, tuple[int, int, int, int]]] = []
+    for hwnd, cls, _, _ in _windows(user32, form):
+        if cls != CAPTION_CLASS or int(user32.GetParent(hwnd) or 0) != int(form):
+            continue
+        if not user32.IsWindowVisible(hwnd):
+            continue
+        bounds = _rect(user32, hwnd)
+        if bounds is None:
+            continue
+        left, top, right, bottom = bounds
+        if right <= left or bottom <= top:
+            continue
+        candidates.append((top, hwnd, bounds))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0])
+    _, caption_hwnd, caption_bounds = candidates[0]
+    return caption_hwnd, caption_bounds
 
 
 def _post_keys(user32, hwnd: int, keys) -> None:
@@ -491,14 +729,19 @@ def _find_piano_roll(user32, mains) -> int | None:
     return None
 
 
-def _mac_piano_roll_script(script_name: str = "ComposeWithLLM", *, timeout: float = 8.0) -> dict:
+def _mac_piano_roll_script(
+    script_name: str = "ComposeWithLLM",
+    *,
+    timeout: float = 8.0,
+    allow_hotkey_fallback: bool = True,
+) -> dict:
     """Trigger a Piano Roll script on macOS.
 
     When Accessibility (AX) permission is granted, first attempts a bounded,
     batch-filtered named menu lookup (Tools -> Scripts -> ``<script_stem>``)
     through System Events. Falls back to ``Cmd+Opt+Y`` (repeat last script)
     within the time/node budget when FL's AX hierarchy does not expose the named
-    menu item.
+    menu item (unless ``allow_hotkey_fallback=False``).
     """
     raw_clean = str(script_name or "ComposeWithLLM").replace("\x00", "").strip()
     if raw_clean.casefold().endswith(".pyscript"):
@@ -510,6 +753,12 @@ def _mac_piano_roll_script(script_name: str = "ComposeWithLLM", *, timeout: floa
     ax_budget_sec = max(1, int(eff_timeout) - 1)
     ax_trusted = macos_accessibility_trusted()
     manual_hint = f"Open FL Studio's Piano Roll and run Tools > Scripts > {clean_stem}."
+    fallback_block = (
+        '        tell fl to keystroke "y" using {command down, option down}\n'
+        '        return "hotkey"'
+        if allow_hotkey_fallback
+        else '        return "menu_not_found"'
+    )
     script = f"""
 global axStart, axVisited, axBudgetSec, axMaxNodes
 
@@ -607,8 +856,7 @@ on run argv
                 end if
             end try
         end if
-        tell fl to keystroke "y" using {{command down, option down}}
-        return "hotkey"
+{fallback_block}
     end tell
 end run
 """
@@ -676,6 +924,19 @@ end run
             "ax_checked": True,
             "manual_hint": manual_hint,
         }
+    if not allow_hotkey_fallback or stdout == "menu_not_found":
+        return {
+            "ok": False,
+            "reason": (
+                f"Named Piano Roll menu item {clean_stem!r} was not exposed by macOS Accessibility "
+                "(Cmd+Opt+Y fallback disabled)."
+            ),
+            "method": "manual_required",
+            "deterministic": False,
+            "script_name": clean_stem,
+            "ax_checked": ax_trusted,
+            "manual_hint": manual_hint,
+        }
     return {
         "ok": True,
         "trigger": "hotkey",
@@ -690,14 +951,24 @@ end run
     }
 
 
-def run_piano_roll_script(script: str, user_folder, wait: float = 1.5) -> dict:
+def run_piano_roll_script(
+    script: str,
+    user_folder,
+    wait: float = 1.5,
+    *,
+    allow_hotkey_fallback: bool = True,
+) -> dict:
     """Run a piano-roll script from the open piano roll's Tools menu.
 
     Returns {"ok": True, "steps": n} once Enter was posted on the script's menu
     item, or {"ok": False, "reason": ...}. It doesn't wait for the script to run.
     """
     if sys.platform == "darwin":
-        return _mac_piano_roll_script(script, timeout=max(2.0, float(wait)))
+        return _mac_piano_roll_script(
+            script,
+            timeout=max(2.0, float(wait)),
+            allow_hotkey_fallback=allow_hotkey_fallback,
+        )
     user32 = _user32()
     if user32 is None:
         return {"ok": False, "reason": "automatic triggering unavailable on this platform"}
@@ -728,16 +999,11 @@ def run_piano_roll_script(script: str, user_folder, wait: float = 1.5) -> dict:
         if steps is None:
             return {"ok": False, "reason": f"{script}.pyscript is not in {folders}"}
 
-        captions = sorted(
-            (_rect(user32, hwnd)[1], hwnd) for hwnd, cls, _, _ in _windows(user32, form)
-            if cls == CAPTION_CLASS and int(user32.GetParent(hwnd) or 0) == int(form)
-        )
-        if not captions:
+        caption_info = _find_piano_roll_caption(user32, form)
+        if caption_info is None:
             return {"ok": False, "reason": "the piano roll's caption bar was not found"}
-        caption = captions[0][1]
-        left, top, _, bottom = _rect(user32, caption)
-        scale = (bottom - top) / CAPTION_HEIGHT or 1.0
-        x, y = round(TOOLS_ICON[0] * scale), round(TOOLS_ICON[1] * scale)
+        caption, _caption_bounds = caption_info
+        x, y = _tools_icon_coords(user32, caption)
         lparam = ((y & 0xFFFF) << 16) | (x & 0xFFFF)
 
         for menu in _popup_menus(user32, pids):  # a menu left open would take the keys
@@ -760,6 +1026,187 @@ def run_piano_roll_script(script: str, user_folder, wait: float = 1.5) -> dict:
     except Exception as exc:
         log.debug("could not run %s from the piano roll", script, exc_info=True)
         return {"ok": False, "reason": f"{type(exc).__name__}: {exc}"}
+
+
+def _mac_piano_roll_diagnostics() -> dict[str, Any]:
+    """Read-only macOS diagnostics for automated Piano Roll script triggering."""
+    ax_trusted = macos_accessibility_trusted()
+    dialogs = open_dialogs()
+    fl_window_found = False
+    piano_roll_visible = False
+    fl_frontmost = False
+    frontmost_app: str | None = None
+    frontmost_bundle: str | None = None
+
+    if ax_trusted:
+        script = f"""
+tell application "System Events"
+    set frontApp to ""
+    set frontBundle to ""
+    try
+        set fp to first application process whose frontmost is true
+        set frontApp to name of fp as text
+        try
+            set rawB to bundle identifier of fp
+            if rawB is not missing value then set frontBundle to rawB as text
+        end try
+    end try
+    set flFound to "0"
+    set prVisible to "0"
+    set flFront to "0"
+    set matches to (application processes whose bundle identifier is "{MAC_FL_BUNDLE_ID}")
+    if (count of matches) > 0 then
+        set fl to item 1 of matches
+        if frontmost of fl then set flFront to "1"
+        try
+            if (count of windows of fl) > 0 then set flFound to "1"
+            repeat with w in (windows of fl)
+                try
+                    set rawN to name of w
+                    if rawN is not missing value and (rawN as text) contains "{PIANO_ROLL_TITLE}" then
+                        set prVisible to "1"
+                        exit repeat
+                    end if
+                end try
+            end repeat
+        end try
+    end if
+    return flFound & linefeed & prVisible & linefeed & flFront & linefeed & frontApp & linefeed & frontBundle
+end tell
+"""
+        try:
+            res = subprocess.run(
+                ["/usr/bin/osascript", "-e", script],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+            )
+            if res.returncode == 0:
+                lines = res.stdout.splitlines()
+                fl_window_found = len(lines) > 0 and lines[0].strip() == "1"
+                piano_roll_visible = len(lines) > 1 and lines[1].strip() == "1"
+                fl_frontmost = len(lines) > 2 and lines[2].strip() == "1"
+                frontmost_app = lines[3].strip() or None if len(lines) > 3 else None
+                frontmost_bundle = lines[4].strip() or None if len(lines) > 4 else None
+        except (OSError, subprocess.TimeoutExpired):
+            log.debug("macOS piano roll diagnostics osascript failed", exc_info=True)
+
+    out: dict[str, Any] = {
+        "platform": "darwin",
+        "fl_window_found": fl_window_found,
+        "piano_roll_visible": piano_roll_visible,
+        "accessibility_trusted": ax_trusted,
+        "frontmost_app": frontmost_app,
+        "frontmost_bundle": frontmost_bundle,
+        "fl_frontmost": fl_frontmost,
+        "open_dialogs": dialogs,
+        "can_trigger": bool(ax_trusted and fl_window_found and fl_frontmost and piano_roll_visible and not dialogs),
+    }
+    if not ax_trusted:
+        out["hint"] = (
+            "Allow Accessibility for the calling app in System Settings > Privacy & Security "
+            f"({MAC_ACCESSIBILITY_SETTINGS_URL})."
+        )
+    return out
+
+
+def piano_roll_trigger_diagnostics() -> dict[str, Any]:
+    """Structured read-only diagnostics for automated Piano Roll script triggering.
+
+    Reports platform, whether FL Studio's main window is found, whether a Piano Roll
+    window is visible, caption height & DPI (Windows) or Accessibility trust &
+    frontmost app (macOS), and any currently open modal dialogs. Never raises.
+    """
+    if sys.platform == "darwin":
+        return _mac_piano_roll_diagnostics()
+    if sys.platform != "win32":
+        return {
+            "platform": sys.platform,
+            "fl_window_found": False,
+            "piano_roll_visible": False,
+            "open_dialogs": [],
+            "can_trigger": False,
+            "reason": f"automatic triggering unavailable on {sys.platform}",
+        }
+    user32 = _user32()
+    if user32 is None:
+        return {
+            "platform": "win32",
+            "fl_window_found": False,
+            "piano_roll_visible": False,
+            "caption_found": False,
+            "caption_width": None,
+            "caption_height": None,
+            "dpi": None,
+            "tools_icon_point": None,
+            "open_dialogs": [],
+            "can_trigger": False,
+            "reason": "user32 unavailable",
+        }
+    try:
+        windows = _windows(user32)
+        mains = [(hwnd, pid) for hwnd, cls, _, pid in windows if cls == MAIN_FORM_CLASS]
+        fl_window_found = bool(mains)
+        dialogs = open_dialogs()
+        form = _find_piano_roll(user32, [hwnd for hwnd, _ in mains]) if mains else None
+        piano_roll_visible = form is not None
+        caption_found = False
+        caption_width: int | None = None
+        caption_height: int | None = None
+        dpi: int | None = None
+        tools_icon_point: list[int] | None = None
+
+        if form is not None:
+            caption_info = _find_piano_roll_caption(user32, form)
+            if caption_info is not None:
+                caption_hwnd, (left, top, right, bottom) = caption_info
+                caption_found = True
+                caption_width = right - left
+                caption_height = bottom - top
+                dpi = _window_dpi(user32, caption_hwnd)
+                px, py = scaled_tools_icon_point(caption_width, caption_height, dpi=dpi)
+                tools_icon_point = [px, py]
+            else:
+                dpi = _window_dpi(user32, form)
+        elif mains:
+            dpi = _window_dpi(user32, mains[0][0])
+
+        return {
+            "platform": "win32",
+            "fl_window_found": fl_window_found,
+            "piano_roll_visible": piano_roll_visible,
+            "caption_found": caption_found,
+            "caption_width": caption_width,
+            "caption_height": caption_height,
+            "dpi": dpi,
+            "tools_icon_point": tools_icon_point,
+            "open_dialogs": dialogs,
+            "can_trigger": bool(
+                fl_window_found
+                and piano_roll_visible
+                and caption_found
+                and caption_width is not None
+                and caption_width > 0
+                and caption_height is not None
+                and caption_height > 0
+                and not dialogs
+            ),
+        }
+    except Exception as exc:
+        log.debug("piano_roll_trigger_diagnostics failed", exc_info=True)
+        return {
+            "platform": "win32",
+            "fl_window_found": False,
+            "piano_roll_visible": False,
+            "caption_found": False,
+            "caption_width": None,
+            "caption_height": None,
+            "dpi": None,
+            "tools_icon_point": None,
+            "open_dialogs": [],
+            "can_trigger": False,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
 
 
 # --- Main window, Save-as dialog and reopening a project -----------------------
@@ -918,6 +1365,129 @@ def _confirm_project_load(since: float, timeout: float) -> bool | None:
         time.sleep(0.25)
 
 
+def _norm_path_key(path: Path) -> str:
+    raw = os.path.normpath(str(path)).replace("\\", "/")
+    return raw.casefold() if sys.platform in ("win32", "darwin") else raw
+
+
+def reload_project_guidance(flp_path: str | Path) -> dict[str, Any]:
+    """Summarize how to reload `flp_path` in FL Studio on the current platform.
+
+    Reports whether live reload can be triggered directly (macOS Apple Event or
+    Windows while FL is closed) or requires `File > Recent files` (Windows while
+    FL is running, because launching `FL64.exe` again opens a duplicate instance),
+    along with the exact project filename and FL's MRU status.
+    """
+    from . import fl_render, flp_transaction
+
+    p = Path(flp_path).expanduser()
+    try:
+        resolved = p.resolve()
+    except OSError:
+        resolved = p
+    filename = p.name
+    exists = resolved.is_file()
+
+    try:
+        instances = int(fl_render.fl_instance_count())
+    except Exception:
+        instances = 0
+    fl_running = instances > 0
+
+    try:
+        recent = flp_transaction.recent_flp_paths()
+    except Exception:
+        recent = []
+
+    target_keys = {_norm_path_key(p), _norm_path_key(resolved)}
+    mru_index: int | None = None
+    mru_filename_match = False
+    for idx, entry in enumerate(recent):
+        entry_keys = {_norm_path_key(entry)}
+        try:
+            entry_keys.add(_norm_path_key(entry.resolve()))
+        except OSError:
+            log.debug("could not resolve MRU entry %s", entry, exc_info=True)
+        if target_keys & entry_keys:
+            mru_index = idx
+            mru_filename_match = True
+            break
+        if entry.name.casefold() == filename.casefold():
+            mru_filename_match = True
+
+    in_mru = mru_index is not None
+    open_title = fl_main_window_title() if fl_running else None
+    open_name = flp_transaction.parse_fl_window_title(open_title) if open_title else None
+    currently_open = bool(open_name and open_name.casefold() == filename.casefold())
+
+    if sys.platform == "darwin":
+        can_trigger_directly = True
+        requires_manual_recent_files = False
+        method = "open_apple_event"
+        guidance = (
+            f"Live reload can be triggered directly on macOS via reopen_project_in_fl() "
+            f"for '{filename}'."
+        )
+    elif sys.platform == "win32":
+        if fl_running:
+            can_trigger_directly = False
+            requires_manual_recent_files = True
+            method = "manual_recent_files" if in_mru else "manual_file_open"
+            if in_mru and mru_index is not None:
+                guidance = (
+                    f"FL Studio is running on Windows (CLI launch spawns a duplicate instance). "
+                    f"Reopen '{filename}' via File > Recent files (item #{mru_index + 1} in FL's MRU list)."
+                )
+            else:
+                guidance = (
+                    f"FL Studio is running on Windows (CLI launch spawns a duplicate instance). "
+                    f"'{filename}' is not in FL's File > Recent files list yet; open '{resolved}' via "
+                    f"File > Open (Ctrl+O), or close FL first to launch it directly."
+                )
+        else:
+            exe = fl_render.executable()
+            can_trigger_directly = exe is not None
+            requires_manual_recent_files = False
+            method = "launch_fl64" if exe is not None else "manual_file_open"
+            if exe is not None:
+                guidance = (
+                    f"FL Studio is closed on Windows; reopen_project_in_fl() can launch FL64.exe "
+                    f"directly with '{filename}'."
+                )
+            else:
+                guidance = (
+                    f"FL Studio is closed, but FL64.exe was not found. Set FLMCP_FL_BINARY or open "
+                    f"'{filename}' manually in FL Studio."
+                )
+    else:
+        can_trigger_directly = False
+        requires_manual_recent_files = False
+        method = "unsupported"
+        guidance = f"Automatic project reload is not supported on {sys.platform}. Open '{filename}' manually."
+
+    return {
+        "platform": sys.platform,
+        "path": str(resolved),
+        "filename": filename,
+        "exists": exists,
+        "fl_running": fl_running,
+        "fl_running_instances": instances,
+        "can_trigger_directly": can_trigger_directly,
+        "requires_manual_recent_files": requires_manual_recent_files,
+        "method": method,
+        "mru": {
+            "in_mru": in_mru,
+            "index": mru_index,
+            "position": mru_index + 1 if mru_index is not None else None,
+            "is_most_recent": mru_index == 0,
+            "recent_count": len(recent),
+            "filename_match": mru_filename_match,
+        },
+        "currently_open": currently_open,
+        "guidance": guidance,
+    }
+
+
 def reopen_project_in_fl(flp_path: str | Path, *, wait_load_sec: float = 0.0,
                          confirm_load_sec: float = 0.0) -> dict[str, Any]:
     """Ask FL Studio to open `flp_path` without spawning a duplicate Windows instance.
@@ -935,15 +1505,13 @@ def reopen_project_in_fl(flp_path: str | Path, *, wait_load_sec: float = 0.0,
     for an `OnProjectLoad` newer than the request: `load_confirmed` is True (loaded),
     False (FL reported a load error) or None (no confirmation in time).
     Raises ValueError when the path isn't an existing .flp file or a wait is invalid."""
-    import math
-
     p = Path(flp_path).expanduser()
     if p.suffix.lower() != ".flp":
         raise ValueError("flp_path must end with .flp")
     try:
         p = p.resolve()
     except OSError:
-        pass
+        log.debug("could not resolve flp_path %s before reopen", p, exc_info=True)
     if not p.is_file():
         raise ValueError(f"Project file not found: {p}")
     if isinstance(wait_load_sec, bool) or not isinstance(wait_load_sec, (int, float)) or not math.isfinite(wait_load_sec):
@@ -974,16 +1542,14 @@ def reopen_project_in_fl(flp_path: str | Path, *, wait_load_sec: float = 0.0,
                     "hint": f"Reopen {p.name} via FL Studio's File > Recent files menu."}
     elif sys.platform == "win32":
         if fl_render.fl_instance_count() > 0:
+            guidance = reload_project_guidance(p)
             return {
                 "ok": False,
                 "triggered": False,
                 "path": str(p),
                 "error": "fl_already_running_windows",
-                "hint": (
-                    "FL Studio on Windows opens a duplicate instance when launched via CLI, which "
-                    "would break the MIDI bridge and process loopback. Reopen the project via "
-                    "File > Recent files inside your running FL Studio window."
-                ),
+                "hint": guidance["guidance"],
+                "reload_guidance": guidance,
             }
         exe = fl_render.executable()
         if exe is None:
@@ -1020,4 +1586,500 @@ def reopen_project_in_fl(flp_path: str | Path, *, wait_load_sec: float = 0.0,
         out["loaded"] = bool(parsed and parsed.casefold() == target_name)
     if confirm > 0:
         out["load_confirmed"] = _confirm_project_load(requested_at, confirm)
+    return out
+
+
+_FL_TITLE_SEGMENT_RE = re.compile(r"^FL Studio(?:\s+\d+(?:\.\d+)*)?$", re.IGNORECASE)
+_DIRTY_TAG_RE = re.compile(r"(?:\s*[\(\[]\s*(?:unsaved|modified)\s*[\)\]])+\s*$", re.IGNORECASE)
+
+
+def _fl_title_project_stem(title: str | None) -> str | None:
+    """Extract the open project stem from FL's main window caption.
+
+    Returns ``None`` when ``title`` is unavailable/blank, ``""`` when FL only
+    displays its own product title (empty/new project), or the project stem
+    without ``.flp`` or dirty markers.
+    """
+    if not isinstance(title, str):
+        return None
+    raw = title.strip()
+    if not raw:
+        return None
+    parts = [part.strip() for part in raw.split(" - ") if part.strip()]
+    kept: list[str] = []
+    for part in parts:
+        cleaned = _DIRTY_TAG_RE.sub("", part.rstrip("*").strip()).strip()
+        if not cleaned or _FL_TITLE_SEGMENT_RE.match(cleaned):
+            continue
+        kept.append(cleaned)
+    if not kept:
+        return ""
+    joined = _DIRTY_TAG_RE.sub("", " - ".join(kept).strip().rstrip("*").strip()).strip()
+    if not joined:
+        return ""
+    basename = PureWindowsPath(joined).name if ("\\" in joined or "/" in joined) else joined
+    if basename.casefold().endswith(".flp") and len(basename) > 4:
+        return basename[:-4].strip()
+    return basename.strip()
+
+
+def _title_indicates_unsaved_changes(title: str | None) -> bool:
+    """Return True when FL Studio's main window caption indicates unsaved edits."""
+    if not title:
+        return False
+    stripped = title.strip()
+    if stripped.endswith("*"):
+        return True
+    lower = stripped.casefold()
+    if "(unsaved)" in lower or "[modified]" in lower:
+        return True
+    return any(part.strip().endswith("*") for part in stripped.split(" - "))
+
+
+def _fl_blocking_dialogs(
+    fl_pids: set[int] | None = None,
+    *,
+    user32: Any = None,
+    windows: list[tuple[int, str, str, int]] | None = None,
+) -> list[str]:
+    """Return visible blocking modal dialog titles (`TMsgForm` and `#32770`) owned by FL PIDs."""
+    u32 = _user32() if user32 is None else user32
+    if u32 is None and windows is None:
+        return []
+    try:
+        win_list = windows if windows is not None else _windows(u32)
+    except Exception:
+        log.debug("could not enumerate blocking FL dialogs", exc_info=True)
+        return []
+    pids = fl_pids if fl_pids is not None else {
+        pid for _, cls, _, pid in win_list if cls == MAIN_FORM_CLASS
+    }
+    if not pids:
+        return []
+    blocking_classes = (DIALOG_CLASS, FILE_DIALOG_CLASS)
+    found: list[str] = []
+    for _hwnd, cls, title, pid in win_list:
+        if pid in pids and cls in blocking_classes:
+            found.append(title.strip() or cls)
+    return found
+
+
+def _default_changed_flag() -> Any:
+    from .bridge_client import BridgeClient
+
+    return BridgeClient().call("project.changedFlag")
+
+
+def _query_fl_clean_state(changed_flag_fn: Callable[[], Any] | None = None) -> tuple[str, Any]:
+    """Query FL's authoritative changed flag. Returns ``('clean' | 'dirty' | 'unknown', raw)``."""
+    fn = _default_changed_flag if changed_flag_fn is None else changed_flag_fn
+    try:
+        raw = fn()
+    except Exception as exc:
+        log.debug("could not query FL project.changedFlag before relaunch: %s", exc)
+        return "unknown", {"error": f"{type(exc).__name__}: {exc}"}
+    if isinstance(raw, dict):
+        if raw.get("ok") is False:
+            return "unknown", raw
+        flag = raw.get("flag")
+        changed = raw.get("changed")
+        if isinstance(flag, int) and not isinstance(flag, bool):
+            if flag != 0 or changed is True:
+                return "dirty", raw
+            if changed in (False, None):
+                return "clean", raw
+            return "unknown", raw
+        if isinstance(changed, bool):
+            return ("dirty" if changed else "clean"), raw
+        return "unknown", raw
+    if isinstance(raw, bool):
+        return ("dirty" if raw else "clean"), raw
+    if isinstance(raw, int):
+        return ("dirty" if raw != 0 else "clean"), raw
+    return "unknown", raw
+
+
+def _open_process_sync_handle(pid: int) -> tuple[Any, Any] | None:
+    """Open a Windows SYNCHRONIZE handle for `pid`, or return None."""
+    if sys.platform != "win32" or isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        win_dll = getattr(ctypes, "WinDLL", None)
+        if win_dll is None:
+            return None
+        kernel32 = win_dll("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        handle = kernel32.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+        return (kernel32, handle) if handle else None
+    except Exception:
+        log.debug("could not open SYNCHRONIZE handle for pid %s", pid, exc_info=True)
+        return None
+
+
+def _close_win32_handle(sync_handle: tuple[Any, Any] | None) -> None:
+    if sync_handle is None:
+        return
+    kernel32, handle = sync_handle
+    try:
+        from ctypes import wintypes
+
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.CloseHandle(handle)
+    except Exception:
+        log.debug("could not close process handle", exc_info=True)
+
+
+def _wait_process_exit(pid: int, timeout_sec: float, *, sync_handle: tuple[Any, Any] | None = None) -> bool | None:
+    """Wait up to `timeout_sec` for Windows `pid` to exit via WaitForSingleObject.
+
+    Returns True (exited), False (timed out), or None (handle unavailable; fall back).
+    """
+    opened = sync_handle if sync_handle is not None else _open_process_sync_handle(pid)
+    if opened is None:
+        return None
+    kernel32, handle = opened
+    try:
+        from ctypes import wintypes
+
+        kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel32.WaitForSingleObject.restype = wintypes.DWORD
+        timeout_ms = int(max(0.0, min(float(timeout_sec), 120.0)) * 1000)
+        res = int(kernel32.WaitForSingleObject(handle, timeout_ms))
+        if res == 0x00000000:  # WAIT_OBJECT_0
+            return True
+        if res == 0x00000102:  # WAIT_TIMEOUT
+            return False
+        return None
+    except Exception:
+        log.debug("WaitForSingleObject failed for pid %s", pid, exc_info=True)
+        return None
+    finally:
+        if sync_handle is None:
+            _close_win32_handle(opened)
+
+
+def _confirm_relaunch_open(flp_path: Path, confirm_sec: float, launched_at: float) -> tuple[bool, str | None]:
+    """Poll FL's window title (and fresh heartbeat telemetry) until `flp_path.stem` is open."""
+    deadline = time.monotonic() + max(0.0, confirm_sec)
+    target_stem = flp_path.stem.casefold()
+    last_title: str | None = None
+    while True:
+        title = fl_main_window_title()
+        if title:
+            last_title = title
+            stem = _fl_title_project_stem(title)
+            if stem and stem.casefold() == target_stem:
+                return True, title
+        try:
+            from .bridge_client import BridgeClient
+
+            hb = BridgeClient().last_heartbeat_metadata()
+            hb_ts = hb.get("ts")
+            hb_title = hb.get("project_title")
+            if (
+                hb
+                and hb.get("stale") is False
+                and isinstance(hb_ts, (int, float))
+                and not isinstance(hb_ts, bool)
+                and hb_ts > launched_at
+                and isinstance(hb_title, str)
+                and hb_title.strip()
+            ):
+                hb_stem = _fl_title_project_stem(hb_title)
+                if hb_stem and hb_stem.casefold() == target_stem:
+                    return True, hb_title
+        except Exception:
+            log.debug("relaunch heartbeat poll failed", exc_info=True)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False, last_title
+        time.sleep(min(0.25, remaining))
+
+
+def relaunch_fl_project_safely(
+    flp_path: str | Path,
+    *,
+    allow_restart: bool = False,
+    fl_exe: str | Path | None = None,
+    wait_close_sec: float = 10.0,
+    post_close_grace_sec: float = 2.0,
+    confirm_relaunch_sec: float = 0.0,
+    changed_flag_fn: Callable[[], Any] | None = None,
+) -> dict[str, Any]:
+    """Safely reload `flp_path` in FL Studio with opt-in clean restart on Windows.
+
+    - macOS: delegates directly to `reopen_project_in_fl(flp_path)` (Apple Event).
+    - Windows (`allow_restart=False`, default): never closes FL or spawns a duplicate
+      instance; returns structured manual reload guidance with `restart_available=True`.
+    - Windows (`allow_restart=True`): refuses if multiple FL instances are open, if any
+      `TMsgForm` or `#32770` FL dialog is open, if a different project is open, if FL's
+      caption or authoritative `project.changedFlag` indicates unsaved edits (failing
+      closed when clean state cannot be verified), or if the executable cannot be
+      verified before closing FL; otherwise posts `WM_CLOSE` to the single verified FL
+      window, waits for PID exit + `post_close_grace_sec`, relaunches detached, and
+      optionally polls for relaunch confirmation when `confirm_relaunch_sec > 0`.
+    """
+    p = Path(flp_path).expanduser()
+    if p.suffix.lower() != ".flp":
+        raise ValueError("flp_path must end with .flp")
+    try:
+        p = p.resolve()
+    except OSError:
+        log.debug("could not resolve flp_path %s before relaunch", p, exc_info=True)
+    if not p.is_file():
+        raise ValueError(f"Project file not found: {p}")
+    for arg_name, raw_val, cap in (
+        ("wait_close_sec", wait_close_sec, 120.0),
+        ("post_close_grace_sec", post_close_grace_sec, 30.0),
+        ("confirm_relaunch_sec", confirm_relaunch_sec, 120.0),
+    ):
+        if (
+            isinstance(raw_val, bool)
+            or not isinstance(raw_val, (int, float))
+            or not math.isfinite(raw_val)
+            or raw_val < 0
+        ):
+            raise ValueError(f"{arg_name} must be a finite non-negative number of seconds")
+    if changed_flag_fn is not None and not callable(changed_flag_fn):
+        raise ValueError("changed_flag_fn must be callable or None")
+    wait_sec = min(float(wait_close_sec), 120.0)
+    grace_sec = min(float(post_close_grace_sec), 30.0)
+    confirm_sec = min(float(confirm_relaunch_sec), 120.0)
+
+    if sys.platform == "darwin":
+        if confirm_sec > 0:
+            return reopen_project_in_fl(p, confirm_load_sec=confirm_sec)
+        return reopen_project_in_fl(p)
+
+    if sys.platform != "win32":
+        return {
+            "ok": False,
+            "reloaded": False,
+            "project_path": str(p),
+            "error": f"Safe project relaunch is not supported on {sys.platform}",
+        }
+
+    if not allow_restart:
+        return {
+            "ok": True,
+            "reloaded": False,
+            "manual_reload_required": True,
+            "restart_available": True,
+            "guidance": reload_project_guidance(p),
+        }
+
+    from . import fl_render
+
+    user32 = _user32()
+    windows: list[tuple[int, str, str, int]] = []
+    main_windows: list[tuple[int, str, int]] = []
+    if user32 is not None:
+        try:
+            windows = _windows(user32)
+            main_windows = [
+                (hwnd, wtitle, pid)
+                for hwnd, cls, wtitle, pid in windows
+                if cls == MAIN_FORM_CLASS
+            ]
+        except Exception:
+            log.debug("could not enumerate FL main windows for relaunch", exc_info=True)
+            windows = []
+            main_windows = []
+
+    fl_pids = {pid for _hwnd, _t, pid in main_windows}
+    try:
+        instance_count = int(fl_render.fl_instance_count())
+    except Exception:
+        instance_count = 0
+    was_running = bool(main_windows) or instance_count > 0
+
+    if was_running:
+        if len(main_windows) > 1 or len(fl_pids) > 1 or instance_count > 1:
+            return {
+                "ok": False,
+                "reloaded": False,
+                "error": "multiple_fl_instances",
+                "instance_count": max(len(main_windows), len(fl_pids), instance_count),
+                "hint": (
+                    "Multiple FL Studio instances are running. Close extra instances "
+                    "before clean-restarting so the wrong project is not closed."
+                ),
+            }
+
+        dialogs = list(open_dialogs())
+        for dlg in _fl_blocking_dialogs(fl_pids, user32=user32, windows=windows):
+            if dlg not in dialogs:
+                dialogs.append(dlg)
+        if dialogs:
+            return {
+                "ok": False,
+                "error": "fl_dialog_open",
+                "reloaded": False,
+                "open_dialogs": dialogs,
+                "hint": f"Close FL Studio's open dialog(s) ({', '.join(dialogs)}) before clean-restarting.",
+            }
+
+        title = fl_main_window_title()
+        if not title and main_windows and main_windows[0][1]:
+            title = main_windows[0][1]
+        active_stem = _fl_title_project_stem(title)
+        if active_stem and active_stem.casefold() != p.stem.casefold():
+            return {
+                "ok": False,
+                "error": "different_project_open",
+                "reloaded": False,
+                "window_title": title,
+                "project_path": str(p),
+                "hint": (
+                    f"FL Studio currently has a different project open ({title!r}), not '{p.name}'. "
+                    "Switch to the target project or reload manually before clean-restarting."
+                ),
+            }
+
+        if _title_indicates_unsaved_changes(title):
+            return {
+                "ok": False,
+                "error": "unsaved_edits_in_fl",
+                "reloaded": False,
+                "window_title": title,
+                "hint": "Save in FL Studio first before clean-restarting.",
+            }
+
+        clean_state, flag_info = _query_fl_clean_state(changed_flag_fn)
+        if clean_state == "dirty":
+            return {
+                "ok": False,
+                "error": "unsaved_edits_in_fl",
+                "reloaded": False,
+                "window_title": title,
+                "changed_flag": flag_info,
+                "hint": "Save in FL Studio first before clean-restarting (project.changedFlag is non-zero).",
+            }
+        if clean_state != "clean":
+            return {
+                "ok": False,
+                "error": "cannot_verify_clean_state",
+                "reloaded": False,
+                "window_title": title,
+                "changed_flag": flag_info,
+                "hint": (
+                    "Could not verify via the fLMCP Bridge that FL Studio has zero unsaved edits. "
+                    "Save and reload manually via File > Recent files."
+                ),
+            }
+
+    # Resolve and verify the exact executable BEFORE closing FL Studio.
+    exe: Path | None = None
+    if main_windows:
+        running_exe = _process_image_path(main_windows[0][2])
+        if running_exe is not None and running_exe.is_file():
+            exe = running_exe
+    if exe is None:
+        if fl_exe is not None:
+            exe = Path(fl_exe).expanduser()
+        else:
+            detected = fl_render.executable()
+            exe = Path(detected).expanduser() if detected is not None else None
+    if exe is None or not exe.is_file():
+        return {
+            "ok": False,
+            "error": "fl_executable_not_found",
+            "reloaded": False,
+            "hint": "Set FLMCP_FL_BINARY or pass an existing fl_exe pointing to FL64.exe.",
+        }
+
+    if was_running:
+        if user32 is None or not main_windows:
+            return {
+                "ok": False,
+                "error": "fl_window_not_found",
+                "reloaded": False,
+                "hint": "FL Studio is running but its main window could not be found; close it manually.",
+            }
+        target_hwnd, _target_title, target_pid = main_windows[0]
+        sync_handle = _open_process_sync_handle(target_pid)
+        try:
+            user32.PostMessageW(target_hwnd, WM_CLOSE, 0, 0)
+            exited_via_handle = _wait_process_exit(target_pid, wait_sec, sync_handle=sync_handle)
+        finally:
+            _close_win32_handle(sync_handle)
+
+        if exited_via_handle is True:
+            exited = True
+        elif exited_via_handle is False:
+            exited = False
+        else:
+            deadline = time.monotonic() + wait_sec
+            exited = False
+            while True:
+                still_has_window = False
+                try:
+                    still_has_window = any(
+                        cls == MAIN_FORM_CLASS for _h, cls, _t, _p in _windows(user32)
+                    )
+                except Exception:
+                    log.debug("could not check FL windows during close wait", exc_info=True)
+                if not still_has_window and fl_render.fl_instance_count() == 0:
+                    exited = True
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(0.1, remaining))
+        if not exited:
+            return {
+                "ok": False,
+                "error": "fl_close_timeout",
+                "reloaded": False,
+                "hint": "FL Studio did not close (it may have prompted to save). Finish closing or reload manually.",
+            }
+        if grace_sec > 0:
+            time.sleep(grace_sec)
+
+    launched_at = time.time()
+    flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    try:
+        proc = subprocess.Popen(
+            [str(exe), str(p)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=flags,
+        )
+    except OSError as exc:
+        return {
+            "ok": False,
+            "error": f"{type(exc).__name__}: {exc}",
+            "reloaded": False,
+            "project_path": str(p),
+        }
+
+    load_confirmed: bool | None = None
+    confirmed_title: str | None = None
+    if confirm_sec > 0:
+        load_confirmed, confirmed_title = _confirm_relaunch_open(p, confirm_sec, launched_at)
+
+    reloaded = load_confirmed is not False
+    out: dict[str, Any] = {
+        "ok": True,
+        "reloaded": reloaded,
+        "restarted": was_running,
+        "restart_launched": True,
+        "load_confirmed": load_confirmed,
+        "executable": str(exe),
+        "project_path": str(p),
+        "pid": getattr(proc, "pid", None),
+    }
+    if confirmed_title is not None:
+        out["window_title"] = confirmed_title
+    if load_confirmed is False:
+        out["hint"] = (
+            f"Launched FL Studio for '{p.name}', but did not confirm the project finished loading "
+            f"within {confirm_sec:g}s."
+        )
     return out

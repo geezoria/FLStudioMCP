@@ -244,9 +244,12 @@ def _fst_kind(path: Path, events: list[tuple[int, memoryview]]) -> str:
     if keys & {236, 98, 42} or (225 in keys and keys & {204, 149}):
         return "mixer"
     parts = [p.lower() for p in path.parts]
-    if "effects" in parts:
-        return "effect"
-    if "generators" in parts or 28 in keys:
+    for part in reversed(parts):
+        if part == "generators":
+            return "generator"
+        if part == "effects":
+            return "effect"
+    if 28 in keys:
         return "generator"
     plugin = next((bytes(p) for k, p in events if k == 201), b"")
     header_version = next((_version_tuple(bytes(p).decode("cp1252", "replace")) for k, p in events if k == 199), None)

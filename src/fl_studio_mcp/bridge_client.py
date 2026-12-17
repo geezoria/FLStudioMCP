@@ -32,7 +32,11 @@ from .protocol import (
 
 log = logging.getLogger("fl_studio_mcp.bridge")
 
+POLL_INITIAL = 0.002
+POLL_MID = 0.005
 POLL_INTERVAL = 0.008
+POLL_FAST_WINDOW = 0.050
+POLL_MID_WINDOW = 0.200
 HEARTBEAT_MAX_AGE = 5.0
 WAKE_PROBE_TIMEOUT = 0.20
 WAKE_RETRY_INTERVAL = 0.10
@@ -49,8 +53,24 @@ _request_lock = threading.Lock()
 
 def _read_object(path: Path) -> dict[str, Any]:
     try:
-        value = json.loads(path.read_bytes().decode("utf-8"))
-    except (OSError, ValueError, RecursionError):
+        raw = path.read_bytes()
+    except OSError:
+        return {}
+    if not raw:
+        return {}
+    has_newline = raw.endswith(b"\n")
+    trimmed = raw.rstrip()
+    # Fast truncated-write guard before JSON decode: complete bridge payloads are
+    # JSON objects ending in '}' (and modern bridges append a trailing '\n').
+    if not trimmed.startswith(b"{") or not trimmed.endswith(b"}"):
+        if not has_newline:
+            log.debug("ignoring truncated bridge file %s (no delimiter/closing brace)", path.name)
+        return {}
+    try:
+        value = json.loads(trimmed.decode("utf-8"))
+    except (ValueError, RecursionError):
+        if not has_newline:
+            log.debug("ignoring incomplete bridge JSON in %s; will retry", path.name)
         return {}
     return value if isinstance(value, dict) else {}
 
@@ -70,6 +90,15 @@ def _explain(error: str) -> str:
 
 def _finite_non_negative(value: Any) -> bool:
     return type(value) in (int, float) and math.isfinite(value) and value >= 0
+
+
+def _adaptive_poll_interval(elapsed: float) -> float:
+    """Return adaptive poll sleep (2 ms -> 5 ms -> 8 ms) based on elapsed wait time."""
+    if elapsed < POLL_FAST_WINDOW:
+        return POLL_INITIAL
+    if elapsed < POLL_MID_WINDOW:
+        return POLL_MID
+    return POLL_INTERVAL
 
 
 def _sleep_until(deadline: float, interval: float = POLL_INTERVAL) -> None:
@@ -133,6 +162,7 @@ class BridgeClient:
         self.response_file = self.bridge_dir / RESPONSE_NAME
         self.heartbeat_file = self.bridge_dir / HEARTBEAT_NAME
         self._last_id = 0
+        self._last_heartbeat: dict[str, Any] = {}
         self._pump_lock = threading.Lock()
         self._pump_until = 0.0
         self._pump_limit = 0.0
@@ -170,7 +200,27 @@ class BridgeClient:
             and ts > 0
             and now - HEARTBEAT_MAX_AGE <= ts <= now + HEARTBEAT_MAX_AGE
         ):
+            self._last_heartbeat = dict(heartbeat)
             return heartbeat
+        return {}
+
+    def last_heartbeat_metadata(self, *, include_stale: bool = False) -> dict[str, Any]:
+        """Return the latest parsed heartbeat dict (including optional `changed_flag`
+        and `project_title` sync telemetry when present).
+
+        Returns ``{}`` when no fresh heartbeat is available unless ``include_stale=True``
+        (in which case the last cached valid heartbeat is returned with ``"stale": True``).
+        Fresh heartbeats include ``"stale": False``.
+        """
+        fresh = self._fresh_heartbeat()
+        if fresh:
+            meta = dict(fresh)
+            meta["stale"] = False
+            return meta
+        if include_stale and self._last_heartbeat:
+            meta = dict(self._last_heartbeat)
+            meta["stale"] = True
+            return meta
         return {}
 
     def is_connected(self) -> bool:
@@ -185,7 +235,8 @@ class BridgeClient:
         # Probe before writing anything so a dead controller leaves no queued edit.
         sender = self._wake_sender
         if sender is not None:
-            probe_deadline = min(deadline, time.monotonic() + WAKE_PROBE_TIMEOUT)
+            probe_start = time.monotonic()
+            probe_deadline = min(deadline, probe_start + WAKE_PROBE_TIMEOUT)
             next_wake = 0.0
             while time.monotonic() < probe_deadline:
                 now = time.monotonic()
@@ -195,7 +246,7 @@ class BridgeClient:
                 heartbeat = self._fresh_heartbeat()
                 if heartbeat:
                     return heartbeat
-                _sleep_until(probe_deadline)
+                _sleep_until(probe_deadline, _adaptive_poll_interval(now - probe_start))
         raise RPCError(action, UNAVAILABLE)
 
     def _next_id(self, heartbeat: dict[str, Any]) -> int:
@@ -236,8 +287,9 @@ class BridgeClient:
 
     def _wait_for_response(self, action: str, request_id: int, deadline: float) -> dict[str, Any]:
         sender = self._wake_sender
+        start = time.monotonic()
         next_wake = 0.0
-        next_health_check = time.monotonic() + 0.25
+        next_health_check = start + 0.25
         while time.monotonic() < deadline:
             now = time.monotonic()
             if now >= next_wake:
@@ -253,7 +305,7 @@ class BridgeClient:
                 except RPCError as error:
                     raise RPCError(action, f"{error.message}; execution status unknown") from error
                 next_health_check = now + 0.25
-            _sleep_until(deadline)
+            _sleep_until(deadline, _adaptive_poll_interval(now - start))
         raise RPCError(action, f"no response within {self.timeout:g}s; execution status unknown")
 
     def _start_async_wake_pump(self, results: list[Any], idle_calls: int) -> None:

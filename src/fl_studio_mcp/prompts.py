@@ -11,13 +11,16 @@ from pydantic import Field
 
 _START = (
     "Start with fl_ping. In the default `compact` mode, call the matching domain router "
-    "(e.g. fl_mixer, fl_piano_roll, fl_compose, fl_project) using the short action name from "
+    "(e.g. fl_mixer, fl_piano_roll, fl_compose, fl_flp, fl_project) using the short action name from "
     "its `enum` (strip the domain prefix, e.g. `mixer_diagnose` -> `fl_mixer(action='diagnose')`). "
+    "Offline `.flp` inspection, compilation, transactions, versions, project memory and Style DNA "
+    "route through `fl_flp` in compact mode (e.g. `fl_flp(action='inspect_flp')`, "
+    "`fl_flp(action='tx_begin')`, `fl_flp(action='memory_get')`). "
     "Non-discovery `fl_*` meta tools (`fl_setup`, `fl_job_*`, `fl_take_*`, `fl_history`, "
     "`fl_rollback`, `fl_session_console`) route through `fl_project` in default compact mode "
     "(e.g. `fl_project(action='setup', args={'action': 'check'})`). "
     "Audio-side `gen_*` and `song_*` tools (DnB flips, melody transcription) route through "
-    "fl_audio, not fl_compose: fl_search_tools reports each tool's `router` and `router_action`. "
+    "fl_audio, not fl_compose: fl_search_tools reports each tool's `router`, `router_action` and `args`. "
     "Use fl_search_tools / fl_enable_toolsets to inspect or load flat typed tools. "
     "If a required tool is unavailable, use fl_list_toolsets to inspect active groups. "
     "Follow the workflow using the available tools and report any step you could not verify.\n\n"
@@ -115,7 +118,10 @@ def register(mcp: MCPServer) -> None:
                with step_bars=0.0625 for 16 steps per bar and clear_first=false.
                Read back with piano_roll_read and verify pitches and loop length.
             4. Report the pattern, style, tempo and verified drum parts. If the
-               groove is ready to audition, offer to switch to Pattern mode.
+               user wants to sculpt a drum synth or FX tone semantically, inspect
+               its controls with plugin_semantic_map and shape them with
+               plugin_shape_sound. If the groove is ready to audition, offer to
+               switch to Pattern mode.
             """)
 
     @mcp.prompt(title="Write a Chord Progression")
@@ -138,7 +144,9 @@ def register(mcp: MCPServer) -> None:
                position. Keep clear_first=false unless the user requests replacement.
             3. Write the selected chords in bars. Read back with piano_roll_read,
                checking actual pitches, starts and durations. Summarize the chords
-               and voicings, including the target channel and pattern.
+               and voicings, including the target channel and pattern, and offer to
+               sculpt the instrument tone semantically via plugin_semantic_map and
+               plugin_shape_sound if desired.
             """)
 
     @mcp.prompt(title="Hum to Melody")
@@ -199,15 +207,19 @@ def register(mcp: MCPServer) -> None:
                clipping, headroom, routing, solo, bypass and fader problems, worst
                first, each with evidence and the tool call that fixes it.
             2. For context, use mixer_track_info and mixer_get_eq on the tracks
-               involved and plugin_list_mixer_track for their effects. Ask about
-               a rendered reference and use audio_compare_reference when both audio paths are available.
+               involved and plugin_list_mixer_track for their effects. Run
+               mixer_critique_mix (live or on a bounce) to flag sub-bass mono phase
+               cancellation, groove pocket drift, tonal clashes, and arrangement
+               dynamics. Ask about a rendered reference and use
+               audio_compare_reference when both audio paths are available.
                Preview fader changes with mixer_gain_stage in dry_run mode. When a
                bounce of the mix exists, use mixer_analyze_sections on it to compare
                per-section loudness, dynamics and width and flag sections that sag or jump.
             3. Present prioritized suggestions with exact tracks and values and get
                my agreement before changing anything. Apply approved fixes one at a
-               time after mix_checkpoint_save (mixer_set_volume_db for levels in dB, plugin_set_param_value
-               for effect settings in their own units), then run mixer_diagnose
+               time after mix_checkpoint_save (mixer_set_volume_db for levels in dB,
+               plugin_semantic_map + plugin_shape_sound or plugin_set_param_value
+               for semantic/exact effect settings), then run mixer_diagnose
                again to confirm the problem is gone. For tonal balance on the master,
                plan a step with mixer_fit_eq2_master on a bounce (Fruity Parametric EQ 2
                gains plus a limiter ceiling towards a genre or reference curve) and
@@ -234,10 +246,13 @@ def register(mcp: MCPServer) -> None:
     ) -> str:
         """Plan an offline arrangement edit as one previewed, versioned FLP transaction."""
         return _START + dedent(f"""\
-            Edit the saved project `{project_path}` to {goal}, as one reversible transaction.
+            Edit the saved project `{project_path}` to {goal}, as one reversible transaction
+            (in default compact mode, these offline `.flp` actions route through `fl_flp`).
 
             1. Call project_memory_get for this project and respect saved track roles,
-               preferences and past decisions. Call project_inspect_flp to map patterns,
+               preferences and past decisions. Check Live <-> Disk sync first (use
+               fl_flp(action="sync_handoff") with mode="save_and_prepare" if FL has
+               unsaved edits), then call project_inspect_flp to map patterns,
                channels, playlist tracks, clips and markers before planning.
             2. Call project_tx_begin on the project. If the change needs real instrument
                or FX sounds, find them with plugin_patch_mine_search (run
@@ -249,7 +264,10 @@ def register(mcp: MCPServer) -> None:
                markers, channels and any warnings. Wait for my explicit confirmation.
                If I decline, call project_tx_abort and stop.
             5. After I confirm, call project_tx_commit. Report the new version id and
-               output path, and mention project_versions, project_version_diff and
+               output path, coordinate reloading the updated `.flp` back into FL with
+               fl_flp(action="sync_handoff") (mode="reload_after_edit", then
+               mode="mark_reloaded" after manual File > Recent files reload on
+               Windows), and mention project_versions, project_version_diff and
                project_version_rollback for comparing or undoing it.
             6. Save the goal, what changed and the version id with project_memory_update.
             """)
@@ -268,9 +286,10 @@ def register(mcp: MCPServer) -> None:
                reference tracks or mastering decisions.
             2. Run mixer_diagnose first. Fix clipping, routing or headroom problems it
                reports (with my agreement) before touching the master chain.
-            3. Measure the mix live with mixer_listen. Render or bounce it, then compare
-               song sections with mixer_analyze_sections (pass the reference as
-               reference_path) so the drop and quieter parts are judged fairly.
+            3. Measure the mix live with mixer_listen and audit sub phase, pocket,
+               and tonal clashes with mixer_critique_mix. Render or bounce it, then
+               compare song sections with mixer_analyze_sections (pass the reference
+               as reference_path) so the drop and quieter parts are judged fairly.
             4. Call mix_checkpoint_save, then plan one closed-loop step with
                mixer_fit_eq2_master on the bounce, targeting the reference (or use
                mixer_auto_match_reference for EQ plus loudness). Present the proposed
@@ -353,10 +372,14 @@ def register(mcp: MCPServer) -> None:
                Wait for my explicit approval. If I want changes, abort with
                project_tx_abort and rebuild with adjusted options; if I decline, abort.
             4. After I approve, call project_tx_commit with reopen=true so FL Studio loads
-               the committed project. Report the version id and output path.
+               the committed project (or use fl_flp(action="sync_handoff") to
+               coordinate reload and mark_reloaded if FL is running on Windows).
+               Report the version id and output path.
             5. Once FL has reopened the project, apply each entry of the `live_fx_plan`
                from Step 2's `audio_build_kit` result (mixer_apply_chain calls — not from
                `project_tx_commit`) and verify the slots with plugin_list_mixer_track.
+               Optionally refine the 808 or drum bus tone semantically via
+               plugin_semantic_map and plugin_shape_sound.
                Then save the kit style and key with project_memory_update.
             """)
 
@@ -377,14 +400,17 @@ def register(mcp: MCPServer) -> None:
                    sections and bar lengths for me before arranging.""")
             source = f"the {template} template"
         return _START + step1 + "\n" + dedent(f"""            2. Call project_memory_get for `{project_path}` and project_inspect_flp to map
-               the existing patterns and playlist tracks. Then call project_arrange_song on
+               the existing patterns and playlist tracks (in compact mode, route offline `.flp`,
+               transaction, version and memory actions through `fl_flp`). Then call project_arrange_song on
                `{project_path}` following {source}. It stages the arrangement as an offline
                transaction and returns its tx_id.
             3. Review the energy curve in the Session Console (fl_session_console) with me
                and call project_tx_preview with the tx_id to show the planned clips,
                markers and warnings. Wait for my explicit confirmation; if I decline,
                call project_tx_abort and stop.
-            4. After I confirm, call project_tx_commit with reopen=true. Report the new
+            4. After I confirm, call project_tx_commit with reopen=true (and use
+               fl_flp(action="sync_handoff") with mode="reload_after_edit" /
+               "mark_reloaded" if manual reload is needed on Windows). Report the new
                version id and output path, and mention project_version_diff and
                project_version_rollback.
             5. Save the template, reference and section plan with project_memory_update.
@@ -406,7 +432,9 @@ def register(mcp: MCPServer) -> None:
                mode: `fl_project(action='setup', args={'action': 'fix'})`) will change,
                ask me first, then run it. Some fixes need FL Studio closed or restarted;
                tell me exactly when to close and start it again.
-            4. Call fl_ping again and report the capabilities it lists. If audio tools
+            4. Call fl_ping again (and optionally run `fl_setup` with `action='self_test'`,
+               compact: `fl_project(action='setup', args={'action': 'self_test', 'test_audio_loopback': True})`,
+               to verify the live end-to-end chain and audio loopback) and report the capabilities it lists. If audio tools
                (loudness, live listening, reference matching, stems) are unavailable,
                explain that they need the optional [audio] extra:
                `pip install "flmcp-studio[audio]"` (or `uvx --with "flmcp-studio[audio]" flmcp`,

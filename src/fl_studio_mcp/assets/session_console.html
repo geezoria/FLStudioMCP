@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+{{CSP_META}}
+<title>fLMCP Session Console</title>
+<style>
+{{CSS}}</style>
+</head>
+<body>
+
+<header>
+  <h1 id="project-name">FL Studio session</h1>
+  <div class="stat"><span>BPM</span><b id="bpm">–</b></div>
+  <div class="stat"><span>Key</span><b id="key">–</b></div>
+  <span id="bridge" class="pill" role="status">Bridge unknown</span>
+  <button id="refresh" type="button" aria-label="Refresh session state" title="Reload the session state">Refresh</button>
+</header>
+<section id="sync-banner" class="sync-banner hidden" role="status" aria-live="polite" aria-label="Project sync status" hidden>
+  <div class="sync-main">
+    <span id="sync-pill" class="pill sync-pill">IN SYNC</span>
+    <span id="sync-project" class="sync-project"></span>
+    <span id="sync-meta" class="sync-meta"></span>
+  </div>
+  <div id="sync-hint" class="sync-hint"></div>
+  <div id="sync-actions" class="sync-actions" hidden>
+    <button id="btn-sync-reload" type="button" class="primary" aria-label="Reopen or reload project in FL Studio">Reopen in FL</button>
+    <button id="btn-sync-ack" type="button" aria-label="Mark project as reloaded in FL Studio">Mark Reloaded</button>
+  </div>
+</section>
+<section id="jobs-panel" aria-label="Background jobs" hidden>
+  <h2>Background jobs</h2>
+  <ul id="jobs" class="jobs" aria-live="polite"></ul>
+</section>
+<main>
+  <section id="ab-panel" class="wide" aria-label="A / B audition" hidden>
+    <h2>A / B Audition</h2>
+    <div id="ab-label" class="ab-label"></div>
+    <div class="ab-row">
+      <button id="ab-play-a" type="button" aria-label="Play A (Before)" aria-pressed="false">Play A (Before)</button>
+      <button id="ab-play-b" type="button" aria-label="Play B (After)" aria-pressed="false">Play B (After)</button>
+      <button id="ab-toggle" type="button" class="primary" aria-label="Toggle between A and B at the same position">Toggle A↔B</button>
+    </div>
+    <div id="ab-badges" class="badges" aria-label="Loudness and true peak, before and after"></div>
+    <div class="hint">Keys: <kbd>a</kbd> plays Before, <kbd>b</kbd> plays After; switching keeps the playback position.</div>
+    <audio id="ab-a" preload="auto"></audio>
+    <audio id="ab-b" preload="auto"></audio>
+  </section>
+  <section id="takes-panel" class="wide" aria-label="Takes and variations" hidden>
+    <h2>Takes &amp; variations</h2>
+    <ul id="takes" class="takes" aria-label="Takes"></ul>
+  </section>
+  <section>
+    <h2>Version timeline</h2>
+    <ol id="versions" class="timeline" aria-label="Project versions"></ol>
+    <div id="diff-view" role="region" aria-label="Version diff" aria-live="polite" hidden></div>
+  </section>
+  <section>
+    <h2>Patch morph &amp; checkpoints</h2>
+    <div class="morph-row">
+      <input id="morph" type="range" min="0" max="100" step="5" value="0" aria-label="Morph amount">
+      <output id="morph-out" for="morph">0%</output>
+      <button id="apply-morph" type="button" class="primary" aria-label="Apply Morph to the selected plugin">Apply Morph</button>
+    </div>
+    <div class="ends"><span id="morph-from">Snapshot A</span><span id="morph-to">Snapshot B</span></div>
+    <div class="actions">
+      <button id="checkpoint" type="button" class="danger" aria-label="Undo Last Action" title="Undo the most recent journaled fLMCP action">Undo Last Action</button>
+    </div>
+    <ul id="journal" class="journal" aria-label="Action journal"></ul>
+  </section>
+  <section class="wide">
+    <h2>Section energy vs reference</h2>
+    <svg id="energy" viewBox="0 0 640 200" role="img" aria-label="Section loudness, current mix and reference"></svg>
+    <div class="legend"><span>Current mix</span><span class="ref">Reference</span></div>
+    <div class="gauges">
+      <div class="gauge"><div class="name">Integrated LUFS</div><div class="val" id="g-lufs">–</div><div class="track"><div class="fill" id="f-lufs"></div></div></div>
+      <div class="gauge"><div class="name">True peak dBTP</div><div class="val" id="g-tp">–</div><div class="track"><div class="fill" id="f-tp"></div></div></div>
+      <div class="gauge"><div class="name">Stereo correlation</div><div class="val" id="g-corr">–</div><div class="track"><div class="fill" id="f-corr"></div></div></div>
+    </div>
+  </section>
+</main>
+<div id="toast" role="status" aria-label="Session updates" aria-live="polite" aria-atomic="true"></div>
+
+<script type="application/json" id="flmcp-initial-state">{{INITIAL_STATE}}</script>
+<script>
+{{JS}}</script>
+</body>
+</html>

@@ -1297,3 +1297,130 @@ def test_media_candidates_emitted_when_pngs_are_written(tmp_path):
     assert Path(by_kind["comparison_png"]["path"]) == cmp_path and cmp_path.is_file()
     assert by_kind["spectrogram_png"]["mime_type"] == "image/png"
     assert ep.collect_media_candidates(out, out["renders"]["spectrogram"]) == cands  # deduplicated
+
+
+def test_ears_pro_package_modularization_and_compat(tmp_path, monkeypatch):
+    import importlib
+
+    assert hasattr(ep, "__path__"), "fl_studio_mcp.ears_pro must be a package"
+    pkg_dir = Path(ep.__file__).parent
+    assert Path(ep.__file__).name == "__init__.py"
+    for sub in ("_dsp", "_profiles", "_eq2_fit", "_visuals"):
+        mod = importlib.import_module(f"fl_studio_mcp.ears_pro.{sub}")
+        assert getattr(ep, sub) is mod
+        src_path = pkg_dir / f"{sub}.py"
+        assert src_path.is_file()
+        assert len(src_path.read_text(encoding="utf-8").splitlines()) < 650
+    assert len((pkg_dir / "__init__.py").read_text(encoding="utf-8").splitlines()) < 650
+
+    # Required public/private facade exports & aliases.
+    for attr in (
+        "GENRE_PROFILES",
+        "PROFILE_NAMES",
+        "EQ2_LAYOUT",
+        "EQ2_BANDS",
+        "EQ2_PLUGIN",
+        "LIMITER_PLUGIN",
+        "BAND_CENTERS",
+        "band_spectrum",
+        "spectral_delta_db",
+        "fit_eq2_bands",
+        "fit_eq2_master",
+        "plan_eq2_limiter_iteration",
+        "apply_eq2_plan_live",
+        "read_eq2_limiter_state_live",
+        "converge_eq2_master",
+        "analyze_sections",
+        "render_spectrogram_png",
+        "render_section_comparison_png",
+        "render_comparison_png",
+        "encode_png",
+        "png_dimensions",
+        "_read_audio",
+        "_genre_bands",
+        "_Canvas",
+    ):
+        assert hasattr(ep, attr), f"Missing ears_pro facade export: {attr}"
+
+    # Dynamic package-level monkeypatching is respected inside submodules.
+    seen: list[str] = []
+    monkeypatch.setattr(ep, "analyze_sections", lambda path, **kw: seen.append(str(path)) or {
+        "sections": [{"index": 0, "label": "s1", "start_sec": 0.0, "end_sec": 2.0, "energy_score": 50.0}],
+        "seconds": 2.0,
+        "envelope": {"hop_sec": 0.5, "start_sec": 0.4, "lufs": [-20.0, -18.0]},
+    })
+    out = ep.render_comparison_png(tmp_path / "dummy.wav", width=128, height=96)
+    assert seen == [str(tmp_path / "dummy.wav")]
+    assert out["width"] == 128 and out["height"] == 96
+
+
+def test_ears_pro_monkeypatch_parity_for_internal_hooks(tmp_path, monkeypatch):
+    """[MR3-L12] Package-level monkeypatching of _atomic_write, _finish, _bridge_call, and _initial_bands works."""
+    # 1. _atomic_write monkeypatch honored by _finish (and renderers)
+    writes: list[tuple[Path, int]] = []
+    orig_atomic = ep._atomic_write
+
+    def fake_atomic(path, data):
+        p = Path(path)
+        writes.append((p, len(data)))
+        return orig_atomic(p, data)
+
+    monkeypatch.setattr(ep, "_atomic_write", fake_atomic)
+    png_bytes = ep.encode_png(64, 64, bytes([10, 20, 30]) * (64 * 64))
+    out_png = tmp_path / "hooked.png"
+    res_fin = ep._finish(png_bytes, out_png, False, {"tag": "ok"}, media_kind="spectrogram_png")
+    assert res_fin["path"] == str(out_png)
+    assert writes == [(out_png, len(png_bytes))]
+
+    # 2. _finish monkeypatch honored by render_section_comparison_png
+    finish_calls: list[dict] = []
+    monkeypatch.setattr(ep, "_finish", lambda png, out_p, ret_b64, extra, **kw: finish_calls.append(kw) or {"hooked": True, **extra})
+    analysis = {
+        "sections": [{"index": 0, "label": "s1", "start_sec": 0.0, "end_sec": 2.0, "energy_score": 50.0}],
+        "seconds": 2.0,
+        "envelope": {"hop_sec": 0.5, "start_sec": 0.4, "lufs": [-20.0, -18.0]},
+    }
+    cmp_res = ep.render_section_comparison_png(analysis, width=128, height=96)
+    assert cmp_res["hooked"] is True and finish_calls == [{"media_kind": "comparison_png"}]
+
+    # 3. _initial_bands monkeypatch honored by fit_eq2_bands
+    init_calls: list[float] = []
+    orig_init = ep._initial_bands
+
+    def fake_init(current_bands, nyquist):
+        init_calls.append(nyquist)
+        return orig_init(current_bands, nyquist)
+
+    monkeypatch.setattr(ep, "_initial_bands", fake_init)
+    fit_res = ep.fit_eq2_bands([0.0] * 30)
+    assert fit_res["converged"] is True and init_calls == [22050.0]
+
+    # 4. _bridge_call monkeypatch honored by _profiles (_pick_eq2_limiter_slots, read_eq2_limiter_state_live)
+    #    and _eq2_fit (apply_eq2_plan_live).
+    bridge_actions: list[str] = []
+    chain = _LiveEQChain([_EQ, _LIM])
+    orig_bridge_call = ep._bridge_call
+
+    def spy_bridge_call(bridge, action, **params):
+        bridge_actions.append(action)
+        return orig_bridge_call(bridge, action, **params)
+
+    monkeypatch.setattr(ep, "_bridge_call", spy_bridge_call)
+    state = ep.read_eq2_limiter_state_live(chain, track=0)
+    assert state["readback"]["eq_slot"] == 0 and "mixer.fxSlots" in bridge_actions
+    bridge_actions.clear()
+    apply_res = ep.apply_eq2_plan_live(
+        chain,
+        {
+            "eq": {
+                "plugin": _EQ,
+                "edits": [{"band": 1, "freq_hz": 60.0, "gain_db": 1.0, "bw_q": 0.707, "shape": "low_shelf"}],
+            },
+            "limiter": {"plugin": _LIM, "ceiling_db": -1.2, "intersample_overshoot_db": 0.1},
+        },
+        track=0,
+    )
+    assert apply_res["ok"] is True
+    assert "project.saveUndo" in bridge_actions
+    assert "plugins.setParamValue" in bridge_actions
+    assert "plugins.setParam" in bridge_actions

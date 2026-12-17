@@ -1269,3 +1269,37 @@ def test_mixer_bulk_and_mixer_organize_elicitation_accept_decline_and_fallback(m
 
     anyio.run(exercise)
     assert len(seen_messages) == 6
+
+
+def test_mixer_set_eq_band_refreshes_lagged_fl262_readback(monkeypatch):
+    """FL 26.2 lags EQ getters within a callback; mixer_set_eq_band follows up with mixer.getEQ."""
+    monkeypatch.setenv("FLMCP_TOOLSETS", "all")
+    calls: list[tuple[str, dict[str, Any]]] = []
+    stale = {"band": 0, "gain": 0.5, "gain_db": 0.0, "freq_hz": 90.28, "frequency": 0.088, "bandwidth": 0.267}
+    updated = {"band": 0, "gain": 0.4306, "gain_db": -2.5, "freq_hz": 880.0, "frequency": 0.391, "bandwidth": 0.62}
+
+    class LaggingEqBridge:
+        def call(self, action: str, **params: Any) -> dict[str, Any]:
+            calls.append((action, dict(params)))
+            if action == "mixer.setEQBand":
+                return {"bands": [dict(stale)], "band_count": 3}
+            if action == "mixer.getEQ":
+                return {"bands": [dict(updated)], "band_count": 3}
+            raise AssertionError(f"unexpected action: {action}")
+
+    monkeypatch.setattr(mixer_tools, "get_client", lambda: LaggingEqBridge())
+
+    async def exercise():
+        async with Client(build_app(), mode="legacy") as client:
+            res = await client.call_tool(
+                "mixer_set_eq_band",
+                {"track": 1, "band": 0, "gain_db": -2.5, "freq_hz": 880.0, "bandwidth": 0.62},
+            )
+            assert not res.is_error
+            band0 = res.structured_content["bands"][0]
+            assert band0["gain_db"] == pytest.approx(-2.5)
+            assert band0["freq_hz"] == pytest.approx(880.0)
+            assert band0["bandwidth"] == pytest.approx(0.62)
+
+    anyio.run(exercise)
+    assert [a for a, _ in calls] == ["mixer.setEQBand", "mixer.getEQ"]

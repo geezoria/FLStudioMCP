@@ -17,18 +17,55 @@ from fl_studio_mcp.flbench import BENCHMARK_TASKS, CATEGORIES, format_markdown_r
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def test_registry_has_65_unique_tasks_in_13_categories() -> None:
-    assert len(BENCHMARK_TASKS) == 65
+def test_registry_has_75_unique_tasks_in_15_categories() -> None:
+    assert len(BENCHMARK_TASKS) == 75
     ids = [t.id for t in BENCHMARK_TASKS]
-    assert len(set(ids)) == 65
+    assert len(set(ids)) == 75
     counts = collections.Counter(t.category for t in BENCHMARK_TASKS)
     assert set(counts) == set(CATEGORIES)
-    assert len(CATEGORIES) == 13
+    assert len(CATEGORIES) == 15
     assert set(flbench.CATEGORY_TITLES) == set(CATEGORIES)
+    assert flbench.CATEGORY_TITLES["v13_masterpiece"] == "v1.3 Masterpiece Capabilities"
     assert all(n == 5 for n in counts.values())
     for task in BENCHMARK_TASKS:
         assert task.id.startswith(task.category + ".")
         assert task.title and callable(task.run)
+    # Backwards-compatible package aliases
+    assert flbench.TASKS is BENCHMARK_TASKS
+    assert flbench.run_benchmark is run_flbench
+    assert flbench.format_report is format_markdown_report
+
+
+def test_legacy_65_task_order_preserved() -> None:
+    ids = [t.id for t in BENCHMARK_TASKS]
+    assert ids[:5] == [
+        "discovery.compact_budget",
+        "discovery.router_dispatch",
+        "discovery.search_tools",
+        "discovery.enable_atomic",
+        "discovery.bulk_redos",
+    ]
+    assert ids[60:65] == [
+        "v11_ux_platform.mcp_rich_media_envelope",
+        "v11_ux_platform.background_jobs_cancel",
+        "v11_ux_platform.console_v2_and_resources",
+        "v11_ux_platform.setup_and_audio_bundle",
+        "v11_ux_platform.style_dna_and_prompts",
+    ]
+    assert ids[65:70] == [
+        "v12_hardening.factory_patch_autograft",
+        "v12_hardening.path_guard_sandbox",
+        "v12_hardening.durable_state_roundtrip",
+        "v12_hardening.gui_dpi_and_selftest",
+        "v12_hardening.console_assets_and_docs_sync",
+    ]
+    assert ids[70:] == [
+        "v13_masterpiece.plugin_semantics_and_character",
+        "v13_masterpiece.project_sync_handoff_and_banner",
+        "v13_masterpiece.musical_critique_ears_v2",
+        "v13_masterpiece.agent_trajectories_contract",
+        "v13_masterpiece.bridge_ast_and_asio_selftest",
+    ]
 
 
 def test_v1_categories_cover_the_new_engines() -> None:
@@ -46,6 +83,12 @@ def test_v1_categories_cover_the_new_engines() -> None:
         "v11_ux_platform.mcp_rich_media_envelope", "v11_ux_platform.background_jobs_cancel",
         "v11_ux_platform.console_v2_and_resources", "v11_ux_platform.setup_and_audio_bundle",
         "v11_ux_platform.style_dna_and_prompts",
+        "v12_hardening.factory_patch_autograft", "v12_hardening.path_guard_sandbox",
+        "v12_hardening.durable_state_roundtrip", "v12_hardening.gui_dpi_and_selftest",
+        "v12_hardening.console_assets_and_docs_sync",
+        "v13_masterpiece.plugin_semantics_and_character", "v13_masterpiece.project_sync_handoff_and_banner",
+        "v13_masterpiece.musical_critique_ears_v2", "v13_masterpiece.agent_trajectories_contract",
+        "v13_masterpiece.bridge_ast_and_asio_selftest",
     } <= ids
 
 
@@ -53,19 +96,31 @@ def test_tasks_see_sandboxed_patch_mine_and_checkpoint_paths(monkeypatch: pytest
     seen: dict[str, str | None] = {}
 
     def probe(tmp: Path) -> dict:
-        for key in ("FLMCP_PATCH_MINE_DB", "FLMCP_CHECKPOINT_DIR", "FLMCP_JOURNAL_PATH"):
+        for key in (
+            "FLMCP_PATCH_MINE_DB",
+            "FLMCP_CHECKPOINT_DIR",
+            "FLMCP_JOURNAL_PATH",
+            "FLMCP_STATE_DIR",
+            "FLMCP_ALLOWED_DIRS",
+            "FLMCP_FL_PRESET_DIR",
+        ):
             seen[key] = os.environ.get(key)
         return {}
 
     fake = flbench.BenchmarkTask("v1_compiler.probe", "v1_compiler", "Probe", probe)
     monkeypatch.setattr(flbench, "BENCHMARK_TASKS", (fake,))
     monkeypatch.setenv("FLMCP_PATCH_MINE_DB", "C:/real/patch_mine.sqlite3")
+    monkeypatch.setenv("FLMCP_ALLOWED_DIRS", "C:/real/only_here")
     report = run_flbench()
     assert report["passed"] == 1
     assert seen["FLMCP_PATCH_MINE_DB"].endswith("_patch_mine.sqlite3") and "flbench_" in seen["FLMCP_PATCH_MINE_DB"]
     assert seen["FLMCP_CHECKPOINT_DIR"].endswith("_checkpoints") and "flbench_" in seen["FLMCP_CHECKPOINT_DIR"]
+    assert seen["FLMCP_STATE_DIR"].endswith("_state") and "flbench_" in seen["FLMCP_STATE_DIR"]
     assert seen["FLMCP_JOURNAL_PATH"] is None
+    assert seen["FLMCP_ALLOWED_DIRS"] is None
+    assert seen["FLMCP_FL_PRESET_DIR"] is None
     assert os.environ["FLMCP_PATCH_MINE_DB"] == "C:/real/patch_mine.sqlite3"
+    assert os.environ["FLMCP_ALLOWED_DIRS"] == "C:/real/only_here"
 
 
 def test_category_and_task_filters() -> None:
@@ -111,12 +166,23 @@ def test_markdown_report_formats_cleanly() -> None:
     json.dumps(report)  # the report is JSON-serialisable
 
 
-def test_full_run_is_65_of_65() -> None:
+def test_v13_masterpiece_category_passes_5_of_5() -> None:
+    report = run_flbench(categories=["v13_masterpiece"])
+    failures = {r["id"]: r["error"] for r in report["results"] if not r["passed"]}
+    assert not failures, failures
+    assert report["ok"] is True
+    assert report["total"] == 5 and report["passed"] == 5 and report["failed"] == 0
+    assert report["pass_rate"] == 100.0
+    md = format_markdown_report(report)
+    assert "| v1.3 Masterpiece Capabilities | 5/5 | 100.0% |" in md
+
+
+def test_full_run_is_75_of_75() -> None:
     report = run_flbench()
     failures = {r["id"]: r["error"] for r in report["results"] if not r["passed"]}
     assert not failures, failures
     assert report["ok"] is True
-    assert report["total"] == 65 and report["passed"] == 65 and report["failed"] == 0
+    assert report["total"] == 75 and report["passed"] == 75 and report["failed"] == 0
     assert report["pass_rate"] == 100.0
     assert set(report["by_category"]) == set(CATEGORIES)
     assert report["total_ms"] < 120_000
@@ -210,3 +276,102 @@ def test_fl_run_benchmark_runs_isolated_from_the_server(monkeypatch: pytest.Monk
     assert dict(os.environ) == env_before
     assert bridge_client.get_client().bridge_dir == bridge_before
     assert (action_journal.get_client, mix_session.restore) == globals_before
+
+
+def test_run_flbench_does_not_leak_durable_singletons_or_user_state(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from fl_studio_mcp import job_manager, project_sync, server, session_console, state_store, variations
+    from fl_studio_mcp.tools import project as project_tools
+
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+    monkeypatch.delenv(state_store.STATE_DIR_ENV, raising=False)
+    monkeypatch.delenv(state_store.PERSIST_STATE_ENV, raising=False)
+
+    prev_tx_mgr = project_tools._TX_MANAGER
+    prev_takes_store = variations._STORE
+    prev_job_mgr = job_manager._default
+    prev_sync_tracker = project_sync._default
+    with server._DURABLE_STATE_LOCK:
+        prev_durable_cfg = server._DURABLE_STATE_CONFIG
+    prev_sync_state = session_console.get_sync_state()
+    assert prev_tx_mgr._persist_pending is False
+
+    report = run_flbench(
+        task_ids=[
+            "discovery.compact_budget",
+            "v12_hardening.durable_state_roundtrip",
+            "v13_masterpiece.project_sync_handoff_and_banner",
+        ]
+    )
+    assert report["ok"] is True and report["passed"] == 3
+    assert project_tools._TX_MANAGER is prev_tx_mgr
+    assert project_tools._TX_MANAGER._persist_pending is False
+    assert variations._STORE is prev_takes_store
+    assert job_manager._default is prev_job_mgr
+    assert project_sync._default is prev_sync_tracker
+    with server._DURABLE_STATE_LOCK:
+        assert server._DURABLE_STATE_CONFIG == prev_durable_cfg
+    assert session_console.get_sync_state() == prev_sync_state
+    assert not (fake_home / ".flmcp" / "state").exists()
+
+    # Pre-existing sync tracker, durable state config, and console sync state must be preserved intact,
+    # even when a task enables persistence and replaces all singletons.
+    outer_tracker = project_sync.ProjectSyncTracker(persist=False)
+    outer_sync_state = {"state": "in_sync", "project_name": "Outer.flp"}
+    outer_durable_cfg = (True, tmp_path / "outer_host_state")
+    with project_sync._default_lock:
+        project_sync._default = outer_tracker
+    with server._DURABLE_STATE_LOCK:
+        server._DURABLE_STATE_CONFIG = outer_durable_cfg
+    session_console.record_sync_state(outer_sync_state)
+    replaced_job_mgr: list[job_manager.BackgroundJobManager] = []
+    replaced_sync_tracker: list[project_sync.ProjectSyncTracker] = []
+    seen_persist_env: list[str | None] = []
+
+    def mutate_singletons(task_tmp: Path) -> dict:
+        seen_persist_env.append(os.environ.get(state_store.PERSIST_STATE_ENV))
+        with flbench._env(FLMCP_PERSIST_STATE="1", FLMCP_STATE_DIR=str(task_tmp / "mut_state")):
+            assert server._configure_durable_state() is True
+            jm = job_manager.get_job_manager()
+            replaced_job_mgr.append(jm)
+            snap = jm.submit("probe", lambda _j: {"ok": True}, label="mut-job")
+            jm.result(snap["job_id"], wait_sec=5.0)
+            st = project_sync.configure_sync_tracker(persist=True, state_dir=task_tmp / "mut_state")
+            replaced_sync_tracker.append(st)
+            session_console.record_sync_state({"state": "disk_ahead", "project_name": "Inner.flp"})
+        return {}
+
+    fake_task = flbench.BenchmarkTask("v12_hardening.mutate_probe", "v12_hardening", "Mutate probe", mutate_singletons)
+    monkeypatch.setattr(flbench, "BENCHMARK_TASKS", (fake_task,))
+    try:
+        mut_report = run_flbench()
+        assert mut_report["ok"] is True and mut_report["passed"] == 1
+        assert seen_persist_env == ["0"]
+        assert len(replaced_job_mgr) == 1
+        assert replaced_job_mgr[0]._persist is False
+        assert replaced_job_mgr[0]._closed is True
+        assert len(replaced_sync_tracker) == 1
+        assert replaced_sync_tracker[0]._persist is False
+        assert project_tools._TX_MANAGER is prev_tx_mgr
+        assert project_tools._TX_MANAGER._persist_pending is False
+        assert variations._STORE is prev_takes_store
+        assert job_manager._default is prev_job_mgr
+        assert project_sync._default is outer_tracker
+        assert outer_tracker._projects == {}
+        with server._DURABLE_STATE_LOCK:
+            assert server._DURABLE_STATE_CONFIG == outer_durable_cfg
+        assert session_console.get_sync_state() == {"state": "in_sync", "project_name": "Outer.flp"}
+        assert not (fake_home / ".flmcp" / "state").exists()
+    finally:
+        with project_sync._default_lock:
+            project_sync._default = prev_sync_tracker
+        with server._DURABLE_STATE_LOCK:
+            server._DURABLE_STATE_CONFIG = prev_durable_cfg
+        if prev_sync_state is None:
+            session_console.reset_sync_state()
+        else:
+            session_console.record_sync_state(prev_sync_state)

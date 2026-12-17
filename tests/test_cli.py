@@ -277,9 +277,12 @@ def test_mac_doctor_does_not_create_a_second_virtual_source(tmp_path, monkeypatc
 
 def test_loopmidi_winget_opt_in_and_error_fallback(tmp_path, monkeypatch, capsys):
     from subprocess import CompletedProcess
+    from fl_studio_mcp import setup_service
+
     monkeypatch.setenv("FLMCP_USER_DATA_DIR", str(tmp_path))
     monkeypatch.setattr(cli.sys, "platform", "win32")
     monkeypatch.setattr(cli, "loopmidi_exe", lambda: None)
+    monkeypatch.setattr(setup_service, "is_loopmidi_running", lambda: None)
     monkeypatch.setattr(cli, "fl_midi_inputs", lambda: [])
     monkeypatch.setattr(cli, "fl_instance_count", lambda: 1)
     monkeypatch.setattr(cli, "midi_output_names", lambda: [])
@@ -384,6 +387,8 @@ def test_patch_mine_status_reads_row_count_read_only(tmp_path, monkeypatch):
 ])
 def test_journal_status_mirrors_server_env(tmp_path, monkeypatch, persist, path, expected):
     monkeypatch.setenv("FLMCP_BRIDGE_DIR", str(tmp_path))
+    monkeypatch.delenv("FLMCP_PERSIST_STATE", raising=False)
+    monkeypatch.delenv("FLMCP_STATE_DIR", raising=False)
     monkeypatch.setenv("FLMCP_JOURNAL_PERSIST", persist)
     monkeypatch.setenv("FLMCP_JOURNAL_PATH", str(tmp_path / path) if path else "")
     status = cli.journal_status()
@@ -394,6 +399,65 @@ def test_journal_status_mirrors_server_env(tmp_path, monkeypatch, persist, path,
         assert status["path"] == str(tmp_path / "custom.json")
     else:
         assert status["path"] is None
+
+
+@pytest.mark.parametrize(
+    ("env", "expected_persist", "expected_kind"),
+    [
+        ({}, False, None),
+        ({"FLMCP_STATE_DIR": "STATE"}, True, "state"),
+        ({"FLMCP_PERSIST_STATE": "1"}, True, "home_state"),
+        ({"FLMCP_STATE_DIR": "STATE", "FLMCP_JOURNAL_PERSIST": "0"}, False, None),
+        ({"FLMCP_PERSIST_STATE": "1", "FLMCP_JOURNAL_PERSIST": "false"}, False, None),
+        ({"FLMCP_STATE_DIR": "STATE", "FLMCP_PERSIST_STATE": "0"}, False, None),
+        ({"FLMCP_STATE_DIR": "STATE", "FLMCP_PERSIST_STATE": "0", "FLMCP_JOURNAL_PERSIST": "1"}, True, "bridge"),
+        ({"FLMCP_STATE_DIR": "STATE", "FLMCP_JOURNAL_PERSIST": "0", "FLMCP_JOURNAL_PATH": "CUSTOM"}, True, "custom"),
+        ({"FLMCP_PERSIST_STATE": "1", "FLMCP_JOURNAL_PATH": "CUSTOM"}, True, "custom"),
+    ],
+)
+def test_journal_status_matches_server_make_journal_precedence(tmp_path, monkeypatch, env, expected_persist, expected_kind):
+    """[R2-L10] cli.journal_status() must mirror server._make_journal() env precedence identically."""
+    from fl_studio_mcp import server as server_mod
+
+    fake_home = tmp_path / "home"
+    bridge_dir = tmp_path / "bridge"
+    state_dir = tmp_path / "state_dir"
+    custom_path = tmp_path / "custom_journal.json"
+    fake_home.mkdir()
+    bridge_dir.mkdir()
+
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+    monkeypatch.setenv("FLMCP_BRIDGE_DIR", str(bridge_dir))
+    for var in ("FLMCP_PERSIST_STATE", "FLMCP_STATE_DIR", "FLMCP_JOURNAL_PERSIST", "FLMCP_JOURNAL_PATH"):
+        monkeypatch.delenv(var, raising=False)
+    for k, v in env.items():
+        if v == "STATE":
+            monkeypatch.setenv(k, str(state_dir))
+        elif v == "CUSTOM":
+            monkeypatch.setenv(k, str(custom_path))
+        else:
+            monkeypatch.setenv(k, v)
+
+    status = cli.journal_status()
+    journal = server_mod._make_journal()
+
+    assert status["persistent"] is expected_persist
+    assert (journal.persist_path is not None) is expected_persist
+    if expected_kind is None:
+        assert status["path"] is None and journal.persist_path is None
+    elif expected_kind == "state":
+        want = str(state_dir / "action_journal.json")
+        assert status["path"] == want and str(journal.persist_path) == want
+    elif expected_kind == "home_state":
+        want = str(fake_home / ".flmcp" / "state" / "action_journal.json")
+        assert status["path"] == want and str(journal.persist_path) == want
+    elif expected_kind == "bridge":
+        want = str(bridge_dir / "action_journal.json")
+        assert status["path"] == want and str(journal.persist_path) == want
+    elif expected_kind == "custom":
+        want = str(custom_path)
+        assert status["path"] == want and str(journal.persist_path) == want
 
 
 @pytest.mark.parametrize("version,expected", [
@@ -527,3 +591,142 @@ def test_doctor_survives_a_cp1252_stdout(monkeypatch):
         cli.cmd_doctor(SimpleNamespace(fix=True, install_loopmidi=False))
     stream.flush()
     assert b"fLMCP 1.0 \\u2713 doctor" in raw.getvalue()
+
+
+def test_doctor_self_test_flag_prints_checklist_and_exit_code(monkeypatch, capsys):
+    from fl_studio_mcp import setup_service
+
+    monkeypatch.setattr(
+        setup_service,
+        "setup_self_test",
+        lambda: {
+            "ok": True,
+            "summary": "Self-test passed (6 pass, 0 warn, 0 skipped)",
+            "steps": [
+                {"name": "bridge_files", "status": "pass", "summary": "scripts up to date"},
+                {"name": "bridge_ping", "status": "pass", "summary": "answered in 12.0 ms"},
+            ],
+            "next_steps": ["All live checks passed."],
+        },
+    )
+    assert cli.main(["doctor", "--self-test"]) == 0
+    out = capsys.readouterr().out
+    assert "Live self-test" in out
+    assert "[ok]   bridge_files: scripts up to date" in out
+    assert "[ok]   bridge_ping: answered in 12.0 ms" in out
+    assert "Self-test passed" in out
+
+    monkeypatch.setattr(
+        setup_service,
+        "setup_self_test",
+        lambda: {
+            "ok": False,
+            "summary": "Self-test failed (1 fail, 4 pass, 1 warn, 0 skipped)",
+            "steps": [
+                {"name": "bridge_files", "status": "pass", "summary": "scripts up to date"},
+                {"name": "bridge_ping", "status": "fail", "summary": "FL Studio is not running",
+                 "hint": "Start FL Studio and re-run."},
+                {"name": "patch_mine", "status": "warn", "summary": "not built yet",
+                 "hint": "Run flmcp install --index-patches"},
+            ],
+            "next_steps": ["Start FL Studio and re-run."],
+        },
+    )
+    assert cli.main(["doctor", "--self-test"]) == 1
+    out2 = capsys.readouterr().out
+    assert "[FAIL] bridge_ping: FL Studio is not running" in out2
+    assert "[warn] patch_mine: not built yet" in out2
+    assert "Next steps" in out2 and "Start FL Studio and re-run." in out2
+
+
+def test_doctor_windows_reports_loopmidi_process_when_port_missing(tmp_path, monkeypatch, capsys):
+    from fl_studio_mcp import setup_service
+
+    monkeypatch.setenv("FLMCP_BRIDGE_DIR", str(tmp_path))
+    monkeypatch.setattr(cli.sys, "platform", "win32")
+    monkeypatch.setattr(cli, "midi_output_names", lambda: [])
+    monkeypatch.setattr(cli, "fl_midi_inputs", lambda: [])
+    monkeypatch.setattr(cli, "fl_instance_count", lambda: 0)
+    monkeypatch.setattr(cli, "loopmidi_exe", lambda: tmp_path / "loopMIDI.exe")
+    monkeypatch.setattr(setup_service, "is_loopmidi_running", lambda: False)
+
+    assert cli.main(["doctor"]) == 1
+    out = capsys.readouterr().out
+    assert "loopMIDI.exe is not running" in out
+
+    monkeypatch.setattr(setup_service, "is_loopmidi_running", lambda: True)
+    assert cli.main(["doctor"]) == 1
+    out2 = capsys.readouterr().out
+    assert "loopMIDI.exe is running, but no 'fLMCP' port is configured" in out2
+
+
+def test_install_index_patches_flag_bootstraps_factory_patch_mine(tmp_path, monkeypatch, capsys):
+    from fl_studio_mcp import setup_service
+
+    monkeypatch.setenv("FLMCP_USER_DATA_DIR", str(tmp_path / "fl"))
+    cli.paths.settings_dir().mkdir(parents=True)
+
+    calls = []
+    monkeypatch.setattr(
+        setup_service,
+        "_bootstrap_factory_patches",
+        lambda: (calls.append(True) or {"action": "index_factory_patches", "done": True, "patches": 64}),
+    )
+
+    # Without --index-patches, bootstrap is not called.
+    assert cli.main(["install", "--no-midi", "--no-clients"]) == 0
+    assert calls == []
+    capsys.readouterr()
+
+    # With --index-patches, bootstrap runs and prints success count.
+    assert cli.main(["install", "--no-midi", "--no-clients", "--index-patches"]) == 0
+    assert calls == [True]
+    out = capsys.readouterr().out
+    assert "Patch Mine" in out and "64 preset(s)" in out
+
+    # Graceful skip still exits 0.
+    monkeypatch.setattr(
+        setup_service,
+        "_bootstrap_factory_patches",
+        lambda: {"action": "index_factory_patches", "done": False, "skipped": "module_unavailable",
+                 "hint": "Factory patch bootstrap module is not available."},
+    )
+    assert cli.main(["install", "--no-midi", "--no-clients", "--index-patches"]) == 0
+    out_skip = capsys.readouterr().out
+    assert "bootstrap skipped" in out_skip
+
+    # [R2-H4 / R2-L11] Dict patches count sums values, fallback sums indexed+unchanged, int skipped is not action-skipped.
+    monkeypatch.setattr(
+        setup_service,
+        "_bootstrap_factory_patches",
+        lambda: {
+            "action": "index_factory_patches",
+            "done": True,
+            "patches": {"channel": 40, "mixer": 24},
+            "indexed": 50,
+            "unchanged": 14,
+            "skipped_files": 7,
+        },
+    )
+    assert cli.main(["install", "--no-midi", "--no-clients", "--index-patches"]) == 0
+    out_dict = capsys.readouterr().out
+    assert "64 preset(s)" in out_dict
+
+    monkeypatch.setattr(
+        setup_service,
+        "_bootstrap_factory_patches",
+        lambda: {"action": "index_factory_patches", "done": True, "indexed": 12, "unchanged": 8},
+    )
+    assert cli.main(["install", "--no-midi", "--no-clients", "--index-patches"]) == 0
+    out_sum = capsys.readouterr().out
+    assert "20 preset(s)" in out_sum
+
+    monkeypatch.setattr(
+        setup_service,
+        "_bootstrap_factory_patches",
+        lambda: {"action": "index_factory_patches", "done": False, "skipped": 5, "error": "disk full"},
+    )
+    assert cli.main(["install", "--no-midi", "--no-clients", "--index-patches"]) == 0
+    out_fail = capsys.readouterr().out
+    assert "bootstrap failed: disk full" in out_fail
+    assert "bootstrap skipped" not in out_fail

@@ -1,6 +1,8 @@
-"""`flmcp` command line: run the server, install the FL Studio side, diagnose.
+"""`flmcp` command line: run the server, standalone console, install, diagnose.
 
     flmcp                 run the MCP server over stdio (what MCP clients launch)
+    flmcp --http          run the MCP server over localhost Streamable HTTP
+    flmcp console         open the standalone Session Console in a local browser
     flmcp install         copy the bridge scripts into FL Studio, enable the
                           controller and register the server with MCP clients
     flmcp doctor          check every link of the chain and say what to fix
@@ -13,6 +15,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -30,6 +33,8 @@ from . import paths
 from .midi_wake import midi_output_names, virtual_wake_available, virtual_wake_port_name, wake_port_name
 from .bridge_client import HEARTBEAT_MAX_AGE
 from .protocol import PROTOCOL
+
+log = logging.getLogger(__name__)
 
 SERVER_NAME = "flmcp"
 LEGACY_SERVER_NAMES = ("fl-studio-mcp",)
@@ -208,7 +213,7 @@ def install_loopmidi() -> str:
             if result.returncode == 0:
                 return "loopMIDI installer completed"
         except (OSError, subprocess.TimeoutExpired):
-            pass
+            log.debug("winget loopMIDI installer failed", exc_info=True)
     return f"Could not install loopMIDI with winget. Download it from {LOOPMIDI_URL}"
 
 
@@ -321,7 +326,7 @@ def _atomic_write_text(path: Path, text: str) -> None:
         try:
             os.unlink(tmp_name)
         except OSError:
-            pass
+            log.debug("Could not unlink temporary config file %s", tmp_name, exc_info=True)
         raise
 
 
@@ -484,6 +489,24 @@ def cmd_install(a: argparse.Namespace) -> int:
         if "claude-code" in targets:
             _info(register_claude_code(command, args))
 
+    if getattr(a, "index_patches", False):
+        print("\nPatch Mine")
+        from . import setup_service
+
+        pm_action = setup_service._bootstrap_factory_patches()
+        raw_skipped = pm_action.get("skipped")
+        action_skipped = (isinstance(raw_skipped, str) and bool(raw_skipped.strip())) or raw_skipped is True
+        if pm_action.get("done"):
+            count = _bootstrap_preset_count(pm_action)
+            detail = f" ({count} preset(s))" if count is not None else ""
+            _ok(f"indexed FL Studio factory presets into Patch Mine{detail}")
+        elif action_skipped:
+            reason = pm_action.get("reason") or pm_action.get("hint") or raw_skipped
+            _info(f"factory Patch Mine bootstrap skipped: {reason}")
+        else:
+            err = pm_action.get("error") or pm_action.get("hint") or "unknown error"
+            _warn(f"factory Patch Mine bootstrap failed: {err}")
+
     print("\nNext steps")
     print("  1. Start (or restart) FL Studio. If `flmcp doctor` says the bridge is offline, close FL")
     print("     and re-run this install, or set it by hand: Options > MIDI Settings > Input: select")
@@ -500,6 +523,28 @@ def cmd_install(a: argparse.Namespace) -> int:
 AUDIO_EXTRA_MODULES = ("numpy", "scipy", "soundfile", "sounddevice", "librosa")
 AUDIO_EXTRA_HINT = 'pip install "flmcp-studio[audio]"'
 _TRUTHY = {"1", "true", "yes", "on"}
+_FALSY = {"0", "false", "no", "off"}
+
+
+def _bootstrap_preset_count(pm_action: dict[str, Any]) -> int | None:
+    """Extract total indexed preset count from `_bootstrap_factory_patches()` output."""
+    patches = pm_action.get("patches")
+    if isinstance(patches, dict):
+        vals = [v for v in patches.values() if isinstance(v, int) and not isinstance(v, bool)]
+        if vals:
+            return sum(vals)
+    if isinstance(patches, int) and not isinstance(patches, bool):
+        return patches
+    indexed = pm_action.get("indexed")
+    unchanged = pm_action.get("unchanged")
+    if isinstance(indexed, int) and not isinstance(indexed, bool):
+        extra = unchanged if (isinstance(unchanged, int) and not isinstance(unchanged, bool)) else 0
+        return indexed + extra
+    for key in ("indexed_patches", "total_patches", "added"):
+        val = pm_action.get(key)
+        if isinstance(val, int) and not isinstance(val, bool):
+            return val
+    return None
 
 
 def audio_extra_status(modules: tuple[str, ...] | None = None) -> dict[str, bool]:
@@ -550,15 +595,23 @@ def patch_mine_status() -> dict[str, Any]:
 
 def journal_status() -> dict[str, Any]:
     """Whether the server will persist its Action Journal, mirroring `server._make_journal`."""
-    persist = (os.environ.get("FLMCP_JOURNAL_PERSIST") or "").strip().lower() in _TRUTHY
+    from . import action_journal, state_store
+
+    raw_persist = (os.environ.get("FLMCP_JOURNAL_PERSIST") or "").strip().lower()
     explicit = (os.environ.get("FLMCP_JOURNAL_PATH") or "").strip()
-    if not (persist or explicit):
+    jp_disabled = raw_persist in _FALSY
+    jp_enabled = raw_persist in _TRUTHY
+    state_persist = state_store.env_requests_persistence()
+
+    if jp_disabled and not explicit:
         return {"persistent": False, "path": None}
     if explicit:
-        return {"persistent": True, "path": str(Path(explicit).expanduser())}
-    from .action_journal import default_journal_path
-
-    return {"persistent": True, "path": str(default_journal_path())}
+        return {"persistent": True, "path": str(Path(os.path.expandvars(explicit)).expanduser())}
+    if state_persist:
+        return {"persistent": True, "path": str(action_journal.default_state_journal_path())}
+    if jp_enabled:
+        return {"persistent": True, "path": str(action_journal.default_journal_path())}
+    return {"persistent": False, "path": None}
 
 
 def _windows_fl_version(exe: Path) -> tuple[int, int, int] | None:
@@ -681,6 +734,41 @@ def _doctor_v1_features() -> None:
                   "FLMCP_JOURNAL_PATH to keep rollback history across server restarts")
 
 
+_SELF_TEST_TAGS = {
+    "pass": "[ok]  ",
+    "warn": "[warn]",
+    "fail": "[FAIL]",
+    "skipped": "[skip]",
+}
+
+
+def _run_doctor_self_test(*, test_audio_loopback: bool = False) -> int:
+    from . import setup_service
+
+    report = (
+        setup_service.setup_self_test(test_audio_loopback=True)
+        if test_audio_loopback
+        else setup_service.setup_self_test()
+    )
+    print("Live self-test")
+    any_failed = False
+    for step in report.get("steps") or []:
+        status = str(step.get("status") or "")
+        if status == "fail":
+            any_failed = True
+        tag = _SELF_TEST_TAGS.get(status, "[..]  ")
+        print(f"  {tag} {step.get('name', '?')}: {step.get('summary', '')}")
+        if step.get("hint") and status in ("fail", "warn"):
+            print(f"         -> {step['hint']}")
+    print(f"\n{report.get('summary', '')}")
+    next_steps = report.get("next_steps") or []
+    if next_steps and (any_failed or not report.get("ok")):
+        print("\nNext steps")
+        for idx, item in enumerate(next_steps, 1):
+            print(f"  {idx}. {item}")
+    return 1 if (any_failed or not report.get("ok")) else 0
+
+
 def cmd_doctor(a: argparse.Namespace) -> int:
     # A redirected stdout may be cp1252: never let a Unicode path raise UnicodeEncodeError.
     stdout = getattr(sys, "stdout", None)
@@ -688,7 +776,7 @@ def cmd_doctor(a: argparse.Namespace) -> int:
         try:
             stdout.reconfigure(errors="backslashreplace")
         except (ValueError, OSError):
-            pass
+            log.debug("Could not reconfigure stdout encoding error handler", exc_info=True)
     problems = 0
     virtual_source = False
     running = None
@@ -717,6 +805,10 @@ def cmd_doctor(a: argparse.Namespace) -> int:
                     _ok(f"updated macOS reg.xml controller assignment for '{port}'")
             else:
                 _info("Close FL Studio and re-run `flmcp doctor --fix` to update macOS reg.xml, or reload scripts in FL.")
+    if getattr(a, "self_test", False) or getattr(a, "audio", False):
+        if a.fix:
+            print()
+        return _run_doctor_self_test(test_audio_loopback=bool(getattr(a, "audio", False)))
     print("Files")
     bdir = paths.bridge_dir()
     installed = bdir / BRIDGE_SCRIPT
@@ -762,6 +854,19 @@ def cmd_doctor(a: argparse.Namespace) -> int:
             _warn("no loopMIDI/fLMCP MIDI port - the server cannot wake the bridge. FL 2026 "
                   "does not poll scripts on idle, so calls will time out. Create a loopMIDI "
                   "port named 'fLMCP'.")
+            from .setup_service import is_loopmidi_running
+
+            lm_running = is_loopmidi_running()
+            if lm_running is False:
+                if loopmidi_exe() is not None:
+                    _warn("loopMIDI.exe is not running - start loopMIDI (or run `flmcp doctor --fix`) "
+                          "so the 'fLMCP' port comes online.")
+                else:
+                    _info(f"loopMIDI.exe is not running (not installed) - download from {LOOPMIDI_URL} "
+                          "or run `flmcp install --install-loopmidi`.")
+            elif lm_running is True:
+                _info("loopMIDI.exe is running, but no 'fLMCP' port is configured - open loopMIDI "
+                      "or run `flmcp doctor --fix` to create it.")
     if sys.platform in ("win32", "darwin"):
         def _row_val(row: dict[str, Any], key: str, default: str = "") -> str:
             want = key.casefold()
@@ -905,9 +1010,77 @@ def cmd_uninstall(a: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_serve(a: argparse.Namespace) -> int:
+    from .server import DEFAULT_HTTP_HOST, DEFAULT_HTTP_PORT, main as serve
+
+    if not getattr(a, "http", False):
+        serve()
+        return 0
+    host = a.http_host if a.http_host is not None else DEFAULT_HTTP_HOST
+    port = a.http_port if a.http_port is not None else DEFAULT_HTTP_PORT
+    try:
+        serve(
+            transport="streamable-http",
+            host=host,
+            port=port,
+            allow_remote=bool(getattr(a, "allow_remote", False)),
+        )
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
+def cmd_console(a: argparse.Namespace) -> int:
+    from . import console_server
+
+    try:
+        console_server.serve_console(
+            port=a.port,
+            project_path=a.project,
+            open_browser=not a.no_browser,
+        )
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
+def _add_serve_flags(target: argparse.ArgumentParser, *, suppress_defaults: bool = False) -> None:
+    d_bool: Any = argparse.SUPPRESS if suppress_defaults else False
+    d_none: Any = argparse.SUPPRESS if suppress_defaults else None
+    target.add_argument(
+        "--http",
+        action="store_true",
+        default=d_bool,
+        help="run the MCP server over Streamable HTTP instead of stdio",
+    )
+    target.add_argument(
+        "--host",
+        dest="http_host",
+        metavar="HOST",
+        default=d_none,
+        help="bind host for --http (default: 127.0.0.1)",
+    )
+    target.add_argument(
+        "--port",
+        dest="http_port",
+        metavar="PORT",
+        type=int,
+        default=d_none,
+        help="bind port for --http (default: 8765)",
+    )
+    target.add_argument(
+        "--allow-remote",
+        action="store_true",
+        default=d_bool,
+        help="allow binding --http to a non-loopback host",
+    )
+
+
 def main(argv: list[str] | None = None) -> int | None:
     argv = sys.argv[1:] if argv is None else argv
-    if not argv or argv[0] == "serve":
+    if not argv:
         from .server import main as serve
 
         serve()
@@ -916,7 +1089,21 @@ def main(argv: list[str] | None = None) -> int | None:
     parser = argparse.ArgumentParser(prog="flmcp", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--version", action="version", version=f"flmcp {__version__}")
-    sub = parser.add_subparsers(dest="cmd", required=True)
+    _add_serve_flags(parser, suppress_defaults=False)
+    sub = parser.add_subparsers(dest="cmd", required=False)
+
+    p = sub.add_parser("serve", help="run the MCP server (stdio by default, or --http)")
+    _add_serve_flags(p, suppress_defaults=True)
+    p.set_defaults(func=cmd_serve)
+
+    p = sub.add_parser("console", help="launch the standalone Session Console in a local browser")
+    p.add_argument("--port", type=int, default=0,
+                   help="loopback port on 127.0.0.1 (default: 0 for an ephemeral port)")
+    p.add_argument("--project", default=None,
+                   help="optional .flp project path to inspect in the console")
+    p.add_argument("--no-browser", action="store_true",
+                   help="do not open the browser automatically")
+    p.set_defaults(func=cmd_console)
 
     p = sub.add_parser("install", help="install FL scripts and register MCP clients")
     p.add_argument("--client", action="append",
@@ -928,11 +1115,17 @@ def main(argv: list[str] | None = None) -> int | None:
     p.add_argument("--port", default=DEFAULT_MIDI_PORT, help="MIDI port name (default: fLMCP)")
     p.add_argument("--command", choices=["auto", "python", "uvx"], default="auto",
                    help="how clients launch the server")
+    p.add_argument("--index-patches", action="store_true",
+                   help="bootstrap the Patch Mine index with FL Studio's factory presets")
     p.set_defaults(func=cmd_install)
 
     p = sub.add_parser("doctor", help="diagnose the setup")
     p.add_argument("--fix", action="store_true", help="repair scripts and safe MIDI setup, then verify")
     p.add_argument("--install-loopmidi", action="store_true", help="with --fix, install loopMIDI via winget")
+    p.add_argument("--self-test", action="store_true",
+                   help="run a non-destructive end-to-end live self-test checklist")
+    p.add_argument("--audio", action="store_true",
+                   help="with --self-test (or standalone), also verify live FL audio loopback / exclusive ASIO")
     p.set_defaults(func=cmd_doctor)
 
     p = sub.add_parser("config", help="print MCP client config snippets")
@@ -944,8 +1137,15 @@ def main(argv: list[str] | None = None) -> int | None:
     p.set_defaults(func=cmd_uninstall)
 
     a = parser.parse_args(argv)
+    has_http_opts = a.http_host is not None or a.http_port is not None or bool(a.allow_remote)
+    if a.cmd not in (None, "serve") and (a.http or has_http_opts):
+        parser.error("--http, --host, --port, and --allow-remote only apply when serving MCP")
+    if a.cmd in (None, "serve") and not a.http and has_http_opts:
+        parser.error("--host, --port, and --allow-remote require --http")
     if a.cmd == "doctor" and a.install_loopmidi and not a.fix:
         parser.error("--install-loopmidi requires doctor --fix")
+    if a.cmd is None:
+        return cmd_serve(a)
     return a.func(a)
 
 

@@ -18,6 +18,7 @@ from ._compact import (
     COMPACT_ROUTER_NAMES,
     ROUTER_DEFS,
     build_router_lookup,
+    compact_args_schema,
     compact_params,
     register_compact_routers,
 )
@@ -44,8 +45,8 @@ GROUPS = (
 )
 
 PRESETS = {
-    "compact": "10 domain router tools + 4 discovery tools = 14 tools (~7k tokens, 90% smaller; default)",
-    "all": "Every supported flat tool group (273 individual typed tools)",
+    "compact": "11 domain router tools + 4 discovery tools = 15 tools (~7k tokens, >90% smaller; default)",
+    "all": "Every supported flat tool group (278 individual typed tools)",
     "unsupported": "Opt in to legacy placeholders for actions the public API cannot perform",
     "mix": "Playback, mixer and plugin controls, live listening, checkpoints and reference mastering",
     "core": "Bridge tools, transport and essential project operations",
@@ -168,7 +169,7 @@ def register(mcp: MCPServer, *, journal: ActionJournal | None = None) -> None:
             "disabled_tools": sorted(disabled & (known_tools | set(COMPACT_ROUTER_NAMES))),
             "enabled_tool_count": sum(d["enabled_count"] for d in group_map.values()),
             "configuration": (
-                "Defaults to 'compact' (10 domain routers + 4 discovery tools = 14 tools, ~7k tokens). "
+                "Defaults to 'compact' (11 domain routers + 4 discovery tools = 15 tools, ~7k tokens). "
                 "Set FLMCP_TOOLSETS to a comma-separated list of groups or presets (e.g. 'all', 'mix', "
                 "'lean', 'core', 'mixer,piano_roll'), or call fl_enable_toolsets at runtime. Selections "
                 "combine. Use all,unsupported to include legacy placeholders. fl_ping, fl_list_toolsets, "
@@ -198,6 +199,7 @@ def register(mcp: MCPServer, *, journal: ActionJournal | None = None) -> None:
                 disabled=disabled,
                 unsupported=UNSUPPORTED,
                 include_unsupported=include_unsupported,
+                active_routers=compact_routers,
             )
             if compact_routers
             else {}
@@ -228,6 +230,7 @@ def register(mcp: MCPServer, *, journal: ActionJournal | None = None) -> None:
                     row["blocked_by_env"] = True
                 if include_params:
                     row["params"] = compact_params(spec)
+                    row["args"] = compact_args_schema(spec, max_optional=12)
                 if not q_norm:
                     rank = 2
                 elif name_low == q_norm:
@@ -329,6 +332,7 @@ def register(mcp: MCPServer, *, journal: ActionJournal | None = None) -> None:
                 routers = register_compact_routers(
                     mcp, catalog, disabled=disabled, unsupported=UNSUPPORTED,
                     include_unsupported="unsupported" in requested, journal=journal, only=wanted,
+                    active_routers=lambda: compact_routers,
                 )
                 compact_routers.extend(routers)
                 compact_routers.sort(key=_ROUTER_ORDER.index)
@@ -351,6 +355,31 @@ def register(mcp: MCPServer, *, journal: ActionJournal | None = None) -> None:
                 compact_routers.remove(rname)
                 removed.append(rname)
             requested.difference_update(t for t in disable_tokens if t in groups or t in PRESETS)
+
+        # Keep routers with passthrough actions (e.g. fl_project -> fl_flp) and their
+        # ToolAnnotations in sync whenever their target router is enabled or disabled.
+        changed_routers = {r for r in (*added, *removed) if r in COMPACT_ROUTER_NAMES}
+        if changed_routers:
+            to_rebuild = {
+                rdef.name
+                for rdef in ROUTER_DEFS
+                if rdef.passthrough_router in changed_routers
+                and rdef.name in compact_routers
+                and rdef.name not in changed_routers
+            }
+            if to_rebuild:
+                for dep in sorted(to_rebuild):
+                    mcp.remove_tool(dep)
+                register_compact_routers(
+                    mcp,
+                    catalog,
+                    disabled=disabled,
+                    unsupported=UNSUPPORTED,
+                    include_unsupported="unsupported" in requested,
+                    journal=journal,
+                    only=to_rebuild,
+                    active_routers=lambda: compact_routers,
+                )
 
         return {
             "ok": True,
@@ -387,6 +416,7 @@ def register(mcp: MCPServer, *, journal: ActionJournal | None = None) -> None:
                 unsupported=UNSUPPORTED,
                 include_unsupported="unsupported" in requested,
                 journal=journal,
+                active_routers=lambda: compact_routers,
             )
         )
 

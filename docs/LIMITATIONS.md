@@ -2,7 +2,9 @@
 
 Most live editing limits come from FL Studio's public Python API
 ([FL Studio API Stubs reference](https://il-group.github.io/FL-Studio-API-Stubs/)).
-Offline tools work directly with saved files and have separate limits.
+Offline tools operate directly on saved `.flp` files and have different
+capabilities and constraints — many operations that FL's live scripting API
+cannot perform are now supported offline with round-trip verification.
 
 ## FL Studio 2026.2 compatibility and security
 
@@ -20,9 +22,22 @@ the shared bitmap parser. See [Image-Line’s security advisory](https://support
 `.flp` files offline in pure Python without launching FL Studio or running plugin
 parsers. These checks cannot establish that a project is safe to open.
 
+## Supported offline vs. live API limits (summary)
+
+| Capability | Live FL API (open project) | Offline `.flp` / CLI path |
+| --- | --- | --- |
+| Playlist clip placement, deletion, move & section duplication | ❌ Not exposed in FL's Python API | ✅ Full support via `project_flp_arrange`, `project_flp_build`, `project_arrange_song`, and surgical `project_tx_queue` ops (`move_clips`, `delete_clips`, `duplicate_section`) |
+| Pattern note edits & odd time signatures (`7/8`, `5/4`, …) | ✅ Piano Roll script uses active score's base meter (no per-marker shifts) | ✅ `ev 17`/`ev 18` project meters, mid-song meter markers, full 24-byte `ev 224` notes (`fine_pitch`, `release`, `mod_x`, `mod_y`, `group`), surgical `replace_pattern_notes` / `transpose_pattern` |
+| Automation clips & parameter links | ⚠️ Live transport recording only (`automation_record_*`, follows FL's recording filter) | ✅ Native `ev 234` envelopes **and** `ev 227`/`ev 230` parameter links + mapping formulas (e.g. `"1-Input"`) verified on FL 2026 |
+| Mixer routing, bus sends & silent sidechains | ✅ `mixer_route` / `mixer_set_send_level` | ✅ `ev 235` routing bitmasks + `ev 225` send levels (`0.0` sidechain to `1.0`), cycle-checked, via `flp_build` and `set_mixer_routing` |
+| Loading instruments (generators) | ❌ Not exposed (`ui_show_picker("plugin")` opens picker) | ✅ `project_flp_build` and `project_midi_to_flp` default to `auto_graft_factory=True`, automatically grafting installed FL Studio factory generator `.fst` presets (including character-matched presets from FL's factory library, e.g. `Sytrus`, `FLEX`, `3x Osc`, `FPC`) so generated tracks are immediately audible without manual Patch Mine setup — plus explicit `patch_path`/`patch_graft`/`patch_mine_match` grafting. Bare generator channels emit truthful warnings only when no matching `.fst` exists or `auto_graft_factory=False` (see [Plugins](#plugins)). |
+| Project rendering | ❌ Requires interactive FL to be closed (live stem bounce via `mixer_bounce_stems` captures audio live) | ✅ Multi-format (`wav`, `mp3`, `flac`, `ogg`), `/Z` zipped loop package export, `wait_for_fl_close_sec` queueing, cancellation, and BS.1770 loudness analysis |
+| Opening / creating projects | ❌ `project_new` / `project_open` require FL's UI (reopen works on macOS via `open -a` and on Windows only when FL is closed) | ✅ Compile standalone `.flp` files from scratch (`project_flp_build`, `project_midi_to_flp`, `audio_remix_to_flp`) |
+
 ## Tool verification status
 
-Tools are validated against the public API stubs. Legend:
+Live tools are validated against the public API stubs and checked against a
+running FL Studio 2026 instance. Legend:
 
 - ✅ **verified** — function exists in the public stubs, signature matches,
   the bridge calls it correctly.
@@ -43,10 +58,13 @@ Legacy placeholders for unavailable operations can be enabled with `FLMCP_TOOLSE
   (26.1 / 26.1.3) or newer**, via `patterns.setPatternLength` /
   `patterns.clearPattern`. Older FL returns `ok: false` with a hint; there,
   length still follows the notes / step grid.
-- ⚠️ `pattern_clear` cleared notes and steps at once on FL 26.1.7. An earlier
+- ⚠️ `pattern_clear` cleared notes and steps at once on FL 26.1.7+. An earlier
   check saw FL show a **Confirm dialog** first. FL (and the bridge) then wait
   until the user answers it, and the tool reports `pending_confirmation`.
 - ✅ `pattern_clone` into a chosen pattern (`dest_index`) — FL 2026.1.1+.
+- ✅ **Offline surgical pattern edits** — `replace_pattern_notes` and
+  `transpose_pattern` in `project_tx_queue` edit existing pattern `ev 224` notes
+  on saved `.flp` files while preserving every other event byte-for-byte.
 
 ### Channels
 
@@ -65,13 +83,18 @@ Legacy placeholders for unavailable operations can be enabled with `FLMCP_TOOLSE
   `pattern` and restores the previous selection afterwards.
 
 ### Playlist
-- ✅ track vol/pan/mute/solo/name/color
-- ❌ `playlist_place_pattern`, `playlist_delete_clip`, `playlist_list_clips`
-  — FL's public API has no clip-level accessors.
-- ❌ `playlist_delete_marker` — not exposed.
-- ⚠️ `playlist_add_marker` — works via `arrangement.addAutoTimeMarker`.
-- ⚠️ `playlist_list_markers` — names only (FL exposes no marker positions);
-  use `arrangement_jump_marker(+1/-1)` to step through them.
+- ✅ track vol/pan/mute/solo/name/color, editing tool selection (`playlist_select_tool`).
+- ❌ **Live** `playlist_place_pattern`, `playlist_delete_clip`, `playlist_list_clips`
+  — FL's public API has no clip-level accessors. **Offline workaround:** use
+  `project_inspect_flp` to read saved clip positions, and `project_flp_arrange`,
+  `project_flp_build`, `project_arrange_song`, or versioned surgical transactions
+  (`project_tx_queue`: `add_placements`, `move_clips`, `delete_clips`,
+  `duplicate_section`) on saved `.flp` files.
+- ❌ **Live** `playlist_delete_marker` — not exposed.
+- ⚠️ `playlist_add_marker` — works live via `arrangement.addAutoTimeMarker`.
+- ⚠️ `playlist_list_markers` — live API exposes names only (no bar/tick positions);
+  use `arrangement_jump_marker(+1/-1)` to step through them live, or
+  `project_inspect_flp` to read exact tick coordinates and meter markers offline.
 - ⚠️ `playlist_refresh` — no general "repaint the playlist" function is exposed
   (FL repaints automatically); the tool is effectively a no-op that nudges
   performance-mode live clips where available.
@@ -79,19 +102,41 @@ Legacy placeholders for unavailable operations can be enabled with `FLMCP_TOOLSE
 ### Arrangement
 - ⚠️ `arrangement_jump_marker(direction)` — works (single function: `jumpToMarker`).
 - ❌ `arrangement_select`, `arrangement_list`, `arrangement_current` —
-  multi-arrangement switching is **not** exposed in the current stubs.
+  multi-arrangement switching is **not** exposed in the current stubs (offline
+  `project_inspect_flp` and surgical edits accept an explicit `arrangement_index`).
 
 ### Project
 
-- `project_inspect_flp` reads a saved file offline (including binary pattern notes, clips and marker positions in ticks, sample and plugin paths, and track names). Copy-on-write offline `.flp` patching and full song compilation are available via `project_flp_arrange` and `project_flp_build` (round-trip verified before writing); live in-place editing of an open project still goes through FL's controller/piano-roll bridge.
-- `project_new` and `project_open` require FL's UI. Legacy placeholders are
-  available with `FLMCP_TOOLSETS=all,unsupported`.
-- `project_render` exports a saved FLP through the FL executable. Close the
-  interactive instance first. On Windows 26.1.7, another invocation exited
-  successfully without producing a file. FL documents output name, folder and
-  format switches. The default export follows the saved project context. A
-  pattern-mode test project with an empty playlist produced audible pattern
-  audio. Use the export dialog to force a mode or split mixer tracks.
+- ✅ **Offline `.flp` inspection, compilation & versioned surgical edits** —
+  `project_inspect_flp`, `project_audit_flp`, and `project_diff_flp` inspect and
+  diff saved projects offline (including 24-byte pattern notes, clips, marker
+  positions, odd meters, automation links, and mixer routing).
+  `project_flp_build`, `project_flp_arrange`, `project_midi_to_flp`,
+  `project_arrange_song`, and batched `project_tx_*` transactions compile and
+  surgically edit `.flp` files with round-trip verification and immutable version
+  archives under `.flmcp/versions/`. Use `project_sync_status` and
+  `project_sync_handoff` for live ↔ offline coordination (detecting
+  dirty/diverged state and guiding safe save/reopen handoffs between live FL
+  Studio and offline `.flp` edits). Live in-place editing of an open project
+  still goes through FL's controller/piano-roll bridge.
+- ❌ `project_new` and `project_open` require FL's UI. Legacy placeholders are
+  available with `FLMCP_TOOLSETS=all,unsupported`. On Windows, launching
+  `FL64.exe <file>` while FL is already open spawns a second FL instance, so
+  `reopen=True` refuses while FL is running and instructs you to use
+  *File → Recent files*; on macOS, `open -a` sends an Apple Event to the running
+  FL instance.
+- ✅ / ⚠️ `project_render` exports a saved `.flp` through the FL executable with
+  **multi-format** output (`formats=["wav", "mp3", "flac", "ogg"]` via `/E`),
+  **`/Z` zipped project export** (`export_zip=True`), cancellable background
+  jobs, `wait_for_fl_close_sec` queueing, and automatic **BS.1770 loudness
+  analysis** (`analyze_loudness=True`). **Close the interactive FL instance
+  first** (or pass `wait_for_fl_close_sec`): while interactive FL is running, a
+  second invocation hands its arguments to the running process and exits 0
+  without writing audio. FL's CLI has no documented switch to force pattern-only
+  mode or split mixer tracks — the default export follows the saved project
+  context (a pattern-mode project with an empty playlist renders pattern audio).
+  Use FL's Export dialog for split-track CLI exports, or `mixer_bounce_stems` to
+  capture live stems while FL is open.
   [Image-Line command-line export reference](https://www.image-line.com/fl-studio-learning-content/fl-studio-online-manual/html/fformats_save_export.htm#commandline_export).
 - ✅ `project_save`, `project_save_as` — via `transport.globalTransport(FPT_Save)`.
 - ✅ `project_undo` / `project_redo` via `general.undoUp/Down`.
@@ -111,12 +156,26 @@ Legacy placeholders for unavailable operations can be enabled with `FLMCP_TOOLSE
 - Loudness analysis handles mono and stereo. A full 400 ms block is needed for
   integrated or momentary loudness and 3 s for short-term loudness or LRA.
   Silence and unavailable measurements return JSON null.
+- ✅ **Live audio loopback & exclusive ASIO diagnostics** — On Windows 10 2004+
+  (`wasapi_process`) and macOS 14.2+ (`coreaudio_tap`), live capture isolates FL
+  Studio's own audio stream. On Windows, exclusive third-party ASIO drivers
+  (Focusrite, UAD, ASIO4ALL) bypass Windows' audio engine so WASAPI process
+  loopback captures silence — switch FL Studio's *Options → Audio Settings →
+  Device* to **FL Studio ASIO**. Run
+  `fl_setup(action="self_test", test_audio_loopback=True)` or
+  `flmcp doctor --self-test --audio` while FL Studio is playing to actively
+  verify live loopback capture and diagnose exclusive ASIO or macOS recording
+  permission issues.
 
-### Mixer EQ
+### Mixer EQ & routing
 - ✅ `mixer_get_eq`, `mixer_set_eq_band` — use the real API (`getEqGain`,
-  `setEqGain`, `getEqFrequency`, `setEqFrequency`, `getEqBandwidth`, `setEqBandwidth`). Hz and dB reads were checked on FL 26.1.7. Normalized inputs retain their existing handling.
-- ✅ `mixer_route`, `mixer_set_send_level` — use `setRouteTo`,
+  `setEqGain`, `getEqFrequency`, `setEqFrequency`, `getEqBandwidth`, `setEqBandwidth`). Hz and dB reads were checked on FL 26.1.7+. Normalized inputs retain their existing handling.
+- ✅ **Live** `mixer_route`, `mixer_set_send_level` — use `setRouteTo`,
   `setRouteToLevel`, `getRouteToLevel`, `afterRoutingChanged`.
+- ✅ **Offline mixer routing** — `project_flp_build(mixer_routes=...)` and
+  `project_tx_queue(op="set_mixer_routing")` write `ev 235` routing bitmasks and
+  `ev 225` send levels (including `0.0` silent sidechains and bus topologies)
+  with full cycle detection and Master/Current guards.
 - ✅ `mixer_select` — `setActiveTrack` (exclusive selection).
 
 ### Plugins
@@ -125,40 +184,64 @@ Legacy placeholders for unavailable operations can be enabled with `FLMCP_TOOLSE
 - ✅ `plugin_is_valid / name / params / get_param / set_param / show_editor` —
   all map to the public API on already-loaded plugins. `setParamValue` takes
   `pickupMode` before `useGlobalIndex`. `getParamValueString` takes 5 arguments
-  in the stubs but at most 4 on FL 26.1.7, and the bridge handles both. On a
+  in the stubs but at most 4 on FL 26.1.7+, and the bridge handles both. On a
   sampler or an empty slot the tools return `no plugin at …` with a hint.
+- ✅ **Semantic stock & 3rd-party VST control** — `plugin_semantic_map` and
+  `plugin_shape_sound` map high-level musical descriptors onto both stock FL
+  plugins and scanned third-party VST parameters.
 - ✅ Preset navigation: `plugin_preset_count / next_preset / prev_preset`.
 - ❌ `plugin_set_preset` (jump to a numeric preset) — `plugins.setPreset` is not
   exposed by FL's public Python API. The tool returns a structured error
   pointing at `plugin_next_preset` / `plugin_prev_preset`.
 - ✅ **Loading effects into a mixer slot** — `mixer_load_effect` finds the
-  plugin in FL's Plugin database (`plugin_search` lists it) and loads its .fst
+  plugin in FL's Plugin database (`plugin_search` lists it) and loads its `.fst`
   preset with `ui.launchAudioEditor`, which puts it in the track's next free
   slot. The Plugin Manager must have scanned third-party plugins first. Verified
-  on FL 26.1.7. `mixer_set_slot` turns a slot on or off and sets its mix.
-- ❌ **Loading instruments (generators) into the channel rack** — no API. On
-  FL Studio 2026, `ui_show_picker("plugin")` opens the plugin picker so the
-  user can choose one in a click; after that fLMCP fully automates the
-  parameters.
+  on FL 26.1.7+. `mixer_set_slot` turns a slot on or off and sets its mix.
+- ❌ **Loading instruments (generators) live into the channel rack** — no FL
+  Python API. On FL Studio 2026, `ui_show_picker("plugin")` opens the plugin
+  picker so the user can choose one in a click; after that fLMCP fully automates
+  the parameters.
+- ✅ / ⚠️ **Offline generator grafting (`auto_graft_factory=True` by default)** —
+  When compiling `.flp` files offline (`project_flp_build`, `project_midi_to_flp`),
+  `auto_graft_factory=True` (default) automatically grafts installed FL Studio
+  factory generator `.fst` presets (including character-matched presets from FL's
+  factory library, e.g. `Sytrus`, `FLEX`, `3x Osc`, `FPC`) so generated tracks are
+  immediately audible without manual Patch Mine setup. You can also supply an
+  explicit `.fst` preset or Patch Mine graft (`patch_path`, `patch_graft`, or
+  `patch_mine_match=True` after `plugin_patch_mine_index`), or use `sampler` /
+  `audio_clip` channels backed by WAV files. Bare `kind="generator"` channels
+  without a binary `ev 213` plugin state are silent in FL Studio 2026 and still
+  emit truthful warnings only when no matching `.fst` exists or when
+  `auto_graft_factory=False`.
 
 ### Piano roll
 - ✅ add / delete / clear / read / quantize / transpose / humanize /
-  duplicate — all via `flpianoroll.score` (verified live on FL 26.1.7).
-- ✅ On Windows the server runs `ComposeWithLLM` from the piano roll's *Tools*
-  menu with posted window messages: no setup, no focus change, and it doesn't
-  touch the mouse or keyboard. A piano roll must be visible; tools given a
-  `channel` open it. The result's `trigger` says `tools_menu`, or `hotkey` when
-  it fell back to `Ctrl+Alt+Y`.
+  duplicate — all via `flpianoroll.score` (verified live on FL 26.1.7+).
+- ✅ **Windows**: the server runs `ComposeWithLLM` from the piano roll's *Tools*
+  menu with posted window messages (`trigger="tools_menu"`): no setup, no focus
+  change, and it doesn't touch the mouse or keyboard. A piano roll must be
+  visible; tools given a `channel` open it. Falls back to `Ctrl+Alt+Y`
+  (`trigger="hotkey"`) if menu navigation cannot run.
 - Windows menu navigation accounts for promoted single-script subfolders. An
   ambiguous name requires selecting the intended script by hand.
 - If a trigger succeeds but the script times out, inspect the piano roll before
   retrying. The server discards the pending queue and cannot confirm the edit.
-- macOS attempts `Cmd+Opt+Y` with frontmost FL and Accessibility permission.
-  Run *Tools → Scripts → ComposeWithLLM* once per session and again whenever
-  another script becomes the last one run. A failed trigger leaves edits queued.
-- Note and generator times follow the active score’s base meter. An individual
-  note can carry FL’s slide, portamento, color, cutoff, resonance, fine pitch,
-  release and mute flags. Per-marker meter changes are outside this conversion.
+- ✅ / ⚠️ **macOS**: with Accessibility permission (`AXIsProcessTrusted`) and FL
+  Studio frontmost, fLMCP attempts a **deterministic macOS Accessibility (AX)
+  named-menu trigger** (`method="ax_menu_named"`, `deterministic=True`) that
+  locates and clicks `ComposeWithLLM` directly in FL's menu hierarchy without
+  relying on whichever script ran last. If FL's AX hierarchy does not expose the
+  named menu item within the budget, it falls back to `Cmd+Opt+Y`
+  (`method="hotkey_last_script"`, `deterministic=False`), which repeats the last
+  run script (run *Tools → Scripts → ComposeWithLLM* once if another script ran
+  last). When Accessibility permission or focus prevents triggering, the queue is
+  preserved for a manual menu run.
+- Live note and generator times follow the active score’s base meter. An
+  individual note can carry FL’s slide, portamento, color, cutoff, resonance,
+  fine pitch, release and mute flags. Per-marker mid-song meter changes are
+  outside live score conversion (use offline `.flp` compilation /
+  `project_midi_to_flp` when mid-song meter markers are needed).
 
 ### Transport constants
 The bridge gracefully degrades if specific `midi.FPT_*` / `midi.REC_*`
@@ -173,15 +256,21 @@ error: "...not available"}` rather than raising.
 - `project_save` needs `FPT_Save` (FL 20+ has this)
 
 ### Automation
-- `automation_record_*` record **live** automation clips: the bridge arms +
-  plays the transport and writes values at the right musical times, counted
-  from when playback starts. This is
+- ✅ **Offline linked automation clips** — `project_flp_build` and
+  `project_tx_queue(op="add_automation_clip")` write native `ev 234` envelopes
+  together with verified `ev 227` (`FL_RemoteCtrl_Int`) controller links and
+  optional `ev 230` mapping formulas (such as `"1-Input"`) for channel, global,
+  mixer track, send, FX slot, and plugin parameters. No transport recording or
+  modal prompts are involved, and edits are verified end-to-end against FL
+  Studio 2026.
+- ⚠️ **Live automation recording** — `automation_record_*` record live
+  automation clips: the bridge arms + plays the transport and writes values at
+  the right musical times, counted from when playback starts. This is
   **asynchronous and non-blocking** — the tool returns immediately
   (`{"mode": "async", "scheduled": N}`) and the clip finishes on its own a few
-  seconds later. FL's UI stays responsive throughout (earlier versions slept
-  inside `OnIdle`, freezing FL for the clip's duration).
-- Timing uses a tempo snapshot taken at call time; if you change tempo mid-clip
-  the later points may drift slightly.
+  seconds later. FL's UI stays responsive throughout. Timing uses a tempo
+  snapshot taken at call time; if you change tempo mid-clip the later points may
+  drift slightly.
 
 ### Colors
 - ✅ Set/read on patterns, channels, mixer and playlist tracks. FL stores colors
@@ -202,10 +291,11 @@ error: "...not available"}` rather than raising.
   hint and the monophonic engine still works.
 
 ### File transport
-- One command at a time. Calls from every MCP client on the machine are
-  serialized through `mcp_command.lock`, which keeps FL's main thread
-  predictable. Use batched actions (the server does this internally where it
-  matters) rather than many tiny calls.
+- One live FL command at a time. Live calls from every MCP client on the machine
+  are serialized through `mcp_command.lock` (and `fl_state_lock` in the server),
+  which keeps FL's main thread predictable. Pure-offline tools and local
+  resources bypass `fl_state_lock` and run concurrently. Use batched actions (the
+  server does this internally where it matters) rather than many tiny calls.
 - If the bridge's heartbeat is older than 5 s the server refuses to queue a
   command and returns `bridge unavailable` — nothing is left waiting to fire when
   FL comes back.
@@ -214,14 +304,15 @@ error: "...not available"}` rather than raising.
 
 ### Latency
 With the `fLMCP` loopMIDI wake port, a round-trip is typically a few tens of
-milliseconds (FL 2026.1.7: median 42 ms, p95 56 ms). FL 2026 does not call the
+milliseconds (FL 2026.1.7+: median 42 ms, p95 56 ms). FL 2026 does not call the
 script's `OnIdle`, so without the wake port the bridge never sees commands.
 Older FL versions that call `OnIdle` answer without it, at FL's idle rate.
 
 ### Modal dialogs
 Some FL functions open a modal dialog (arming Record asks what to record, and
-`pattern_clear` has been seen to ask for confirmation). While it is open FL's UI thread, and with it the bridge, waits.
-Calls time out until the user answers it in FL.
+`pattern_clear` has been seen to ask for confirmation). While it is open FL's UI
+thread, and with it the bridge, waits. Calls time out until the user answers it
+in FL.
 
 ### Automation recording follows FL's recording filter
 The `automation_record_*` tools arm Record and play the song, then send the

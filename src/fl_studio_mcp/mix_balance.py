@@ -30,6 +30,7 @@ import os
 import re
 import tempfile
 import time
+from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -251,6 +252,13 @@ _HEURISTIC_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
     )
 )
 
+_DYNAMICS_PLUGIN_RE = re.compile(
+    r"comp(?:ressor)?|limiter|maximus|soundgoodizer|\bott\b|transient|gate|expand|"
+    r"duck|sidechain|glue|bus[\s_-]*comp|\bssl\b|1176|la-?2a|pro-?[cl]|pro-?mb|"
+    r"ozone|soft[\s_-]*clipper|clipper|saturat|distort|waveshaper|overdrive|multiband",
+    re.IGNORECASE,
+)
+
 
 # ---------------------------------------------------------------------------
 # Internal helpers
@@ -308,6 +316,12 @@ def _bridge_call(call_bridge: Any, action: str, **params: Any) -> dict[str, Any]
     raise TypeError("call_bridge must be callable `(action, **params)` or expose `.call(action, **params)`")
 
 
+def _check_bridge_ok(resp: Any, label: str) -> None:
+    """Raise RuntimeError when a bridge call explicitly reports ``{"ok": False}``."""
+    if isinstance(resp, dict) and resp.get("ok") is False:
+        raise RuntimeError(f"{label} failed: {resp.get('error') or 'unknown error'}")
+
+
 def _bridge_batch(call_bridge: Any, edits: list[tuple[str, dict[str, Any]]]) -> list[str]:
     """Run `edits` (batched when supported) and return one message per failed edit.
 
@@ -331,6 +345,14 @@ def _bridge_batch(call_bridge: Any, edits: list[tuple[str, dict[str, Any]]]) -> 
             for (action, params), item in zip(chunk, results):
                 if isinstance(item, dict) and item.get("ok") is False:
                     failures.append(f"{action}({params}) failed: {item.get('error') or 'unknown error'}")
+                elif (
+                    isinstance(item, dict)
+                    and isinstance(item.get("result"), dict)
+                    and item["result"].get("ok") is False
+                ):
+                    failures.append(
+                        f"{action}({params}) failed: {item['result'].get('error') or 'unknown error'}"
+                    )
     else:
         for action, params in edits:
             try:
@@ -603,6 +625,496 @@ def infer_mixer_roles(
             inferred[idx] = best
 
     return inferred
+
+
+# ---------------------------------------------------------------------------
+# 1b. Topology-aware bus / sidechain / send solo analysis
+# ---------------------------------------------------------------------------
+
+def _parse_track_int(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return None
+
+
+def _parse_level(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)) and math.isfinite(float(value)):
+        return float(value)
+    return None
+
+
+def _extract_track_routes(track: dict[str, Any]) -> tuple[list[int], list[int], bool]:
+    """Extract `(audio_sends, sidechain_sends, has_routing_info)` from a mixer track dict.
+
+    Supports FL bridge `sends: [0, 10]`, `master_send_level`, optional
+    `send_levels: {10: 0.8, 12: 0.0}`, `routes` lists/dicts containing per-send levels,
+    and explicit `sidechain_to`/`sidechains` lists. A route with explicit `level == 0.0`
+    (<= 1e-6) or listed in `sidechain_to`/`sidechains` (when level-less) is classified
+    as a 0% FL sidechain send; routes without explicit levels default to audio sends.
+    """
+    src_idx = _parse_track_int(track.get("index"))
+    levels_by_dst: dict[int, float | None] = {}
+    has_routing = False
+
+    raw_levels = track.get("send_levels")
+    if isinstance(raw_levels, dict):
+        has_routing = True
+        for k, v in raw_levels.items():
+            dst = _parse_track_int(k)
+            lvl = _parse_level(v)
+            if dst is not None and dst != src_idx and lvl is not None:
+                levels_by_dst[dst] = lvl
+
+    master_lvl = _parse_level(track.get("master_send_level"))
+    if master_lvl is not None and src_idx != 0:
+        has_routing = True
+        if 0 not in levels_by_dst or levels_by_dst[0] is None:
+            levels_by_dst[0] = master_lvl
+
+    raw_routes = track.get("routes")
+    if isinstance(raw_routes, dict):
+        has_routing = True
+        for k, v in raw_routes.items():
+            dst = _parse_track_int(k)
+            if dst is None or dst == src_idx:
+                continue
+            if isinstance(v, dict):
+                if v.get("active") is False or v.get("enabled") is False:
+                    continue
+                lvl = _parse_level(v.get("level", v.get("send_level", v.get("gain"))))
+            else:
+                lvl = _parse_level(v)
+            if dst not in levels_by_dst or lvl is not None:
+                levels_by_dst[dst] = lvl
+    elif isinstance(raw_routes, (list, tuple)):
+        has_routing = True
+        for item in raw_routes:
+            if isinstance(item, dict):
+                if item.get("active") is False or item.get("enabled") is False:
+                    continue
+                dst = None
+                for key in ("track", "dest", "destination", "target", "to", "index"):
+                    dst = _parse_track_int(item.get(key))
+                    if dst is not None:
+                        break
+                if dst is None or dst == src_idx:
+                    continue
+                lvl = _parse_level(item.get("level", item.get("send_level", item.get("gain"))))
+                if dst not in levels_by_dst or lvl is not None:
+                    levels_by_dst[dst] = lvl
+            else:
+                dst = _parse_track_int(item)
+                if dst is not None and dst != src_idx and dst not in levels_by_dst:
+                    levels_by_dst[dst] = None
+
+    raw_sends = track.get("sends")
+    if isinstance(raw_sends, (list, tuple)):
+        has_routing = True
+        for item in raw_sends:
+            if isinstance(item, dict):
+                if item.get("active") is False or item.get("enabled") is False:
+                    continue
+                dst = None
+                for key in ("track", "dest", "destination", "target", "to", "index"):
+                    dst = _parse_track_int(item.get(key))
+                    if dst is not None:
+                        break
+                if dst is None or dst == src_idx:
+                    continue
+                lvl = _parse_level(item.get("level", item.get("send_level", item.get("gain"))))
+                if dst not in levels_by_dst or lvl is not None:
+                    levels_by_dst[dst] = lvl
+            else:
+                dst = _parse_track_int(item)
+                if dst is not None and dst != src_idx and dst not in levels_by_dst:
+                    levels_by_dst[dst] = None
+
+    # Explicit sidechain lists override level-less `sends`/`routes` entries while preserving known numeric levels.
+    for sc_key in ("sidechain_to", "sidechains"):
+        raw_sc = track.get(sc_key)
+        if isinstance(raw_sc, (list, tuple)):
+            has_routing = True
+            for item in raw_sc:
+                dst = _parse_track_int(item)
+                if dst is not None and dst != src_idx and (dst not in levels_by_dst or levels_by_dst[dst] is None):
+                    levels_by_dst[dst] = 0.0
+
+    audio_sends: list[int] = []
+    sidechain_sends: list[int] = []
+    for dst, lvl in levels_by_dst.items():
+        if lvl is not None and abs(lvl) <= 1e-6:
+            sidechain_sends.append(dst)
+        else:
+            audio_sends.append(dst)
+
+    return audio_sends, sorted(set(sidechain_sends)), has_routing
+
+
+def _extract_dynamics_plugins(track: dict[str, Any]) -> list[str]:
+    """Return active dynamics/compression/nonlinear plugin names on a mixer track."""
+    if track.get("slots_enabled") is False:
+        return []
+    found: list[str] = []
+    seen: set[str] = set()
+    for key in ("slots", "fx_plugins", "plugins", "slot_names"):
+        raw = track.get(key)
+        if not isinstance(raw, (list, tuple)):
+            continue
+        for item in raw:
+            if isinstance(item, str):
+                name = item.strip()
+            elif isinstance(item, dict):
+                if item.get("enabled") is False or item.get("bypassed") is True:
+                    continue
+                name = str(item.get("name") or item.get("plugin") or item.get("plugin_name") or "").strip()
+            else:
+                continue
+            if name and name not in seen and _DYNAMICS_PLUGIN_RE.search(name):
+                seen.add(name)
+                found.append(name)
+    return found
+
+
+def analyze_solo_topology(
+    tracks: list[dict[str, Any]],
+    target_track: int,
+) -> dict[str, Any]:
+    """Analyze mixer routing around `target_track` to plan topology-preserving soloing.
+
+    Computes:
+      * ``upstream_feeders``: transitive originally-unmuted non-Master (`> 0`) tracks
+        feeding audio (`level > 0`) into `target_track` (so isolating an intermediate bus
+        keeps its active sources unmuted rather than capturing digital silence).
+      * ``downstream_buses``: transitive originally-unmuted non-Master (`> 0`) tracks
+        receiving audio from `target_track`, traversed with cycle-safe BFS stopping at
+        muted buses (`is_muted=True`).
+      * ``sidechain_triggers``: active tracks sending 0% sidechain triggers into
+        `target_track` or any of its active `downstream_buses`, warning that soloing
+        silences the trigger.
+      * ``shared_bus_warnings``: warnings when an active downstream bus receives other
+        active tracks (especially when hosting dynamics/compression FX), because soloing
+        one child track hits bus dynamics differently than the full mix.
+      * ``keep_unmuted_tracks``: sorted non-Master track indices
+        ``{target_track} | set(upstream_feeders) | set(downstream_buses)``.
+    """
+    if isinstance(target_track, bool) or not isinstance(target_track, int) or target_track < 0:
+        raise ValueError(f"target_track must be a non-negative integer, got {target_track!r}")
+
+    by_idx: dict[int, dict[str, Any]] = {}
+    for t in tracks or ():
+        if not isinstance(t, dict):
+            continue
+        idx = _parse_track_int(t.get("index"))
+        if idx is not None:
+            by_idx[idx] = t
+
+    audio_sends_map: dict[int, list[int]] = {}
+    has_routing_map: dict[int, bool] = {}
+    audio_feeders: dict[int, list[int]] = {}
+    sidechain_feeders: dict[int, list[int]] = {}
+
+    for idx, t in by_idx.items():
+        a_sends, sc_sends, has_r = _extract_track_routes(t)
+        audio_sends_map[idx] = a_sends
+        has_routing_map[idx] = has_r
+        for dst in a_sends:
+            audio_feeders.setdefault(dst, []).append(idx)
+        for dst in sc_sends:
+            if dst > 0:
+                sidechain_feeders.setdefault(dst, []).append(idx)
+
+    target_info = by_idx.get(target_track) or {}
+    target_name = str(target_info.get("name") or ("Master" if target_track == 0 else f"Insert {target_track}"))
+
+    # Cycle-safe BFS for transitive active (unmuted) non-Master downstream audio buses.
+    downstream_buses: list[int] = []
+    if target_track > 0:
+        visited: set[int] = {target_track}
+        queue: deque[int] = deque([target_track])
+        while queue:
+            cur = queue.popleft()
+            for dst in audio_sends_map.get(cur, ()):
+                if dst <= 0 or dst in visited:
+                    continue
+                if (by_idx.get(dst) or {}).get("is_muted"):
+                    continue
+                visited.add(dst)
+                downstream_buses.append(dst)
+                if dst in by_idx:
+                    queue.append(dst)
+
+    # Cycle-safe reverse BFS for transitive active (originally unmuted) upstream audio feeders.
+    upstream_feeders: list[int] = []
+    if target_track > 0:
+        up_visited: set[int] = {target_track}
+        up_queue: deque[int] = deque([target_track])
+        while up_queue:
+            cur = up_queue.popleft()
+            for src in audio_feeders.get(cur, ()):
+                if src <= 0 or src in up_visited:
+                    continue
+                if (by_idx.get(src) or {}).get("is_muted"):
+                    continue
+                up_visited.add(src)
+                upstream_feeders.append(src)
+                if src in by_idx:
+                    up_queue.append(src)
+    upstream_feeders.sort()
+
+    # 3-color DFS detects genuine routing cycles along active (unmuted) routes without misclassifying parallel bus DAGs.
+    has_cycle = False
+    if target_track > 0:
+        color: dict[int, int] = {}
+
+        def _dfs(node: int) -> None:
+            nonlocal has_cycle
+            color[node] = 1
+            for nxt in audio_sends_map.get(node, ()):
+                if nxt <= 0 or (nxt != target_track and (by_idx.get(nxt) or {}).get("is_muted")):
+                    continue
+                st = color.get(nxt, 0)
+                if st == 1:
+                    has_cycle = True
+                elif st == 0 and nxt in by_idx:
+                    _dfs(nxt)
+            color[node] = 2
+
+        _dfs(target_track)
+
+    keep_unmuted_tracks = (
+        sorted(({target_track} | set(upstream_feeders) | set(downstream_buses)) - {0})
+        if target_track > 0
+        else []
+    )
+    keep_set = set(keep_unmuted_tracks)
+
+    # Active 0%-send sidechain triggers targeting `target_track` or any active downstream bus.
+    all_sidechain_triggers: set[int] = set()
+    sidechain_warnings: list[str] = []
+    if target_track > 0:
+        for sc_node in (target_track, *downstream_buses):
+            node_triggers = sorted(
+                {
+                    src
+                    for src in sidechain_feeders.get(sc_node, ())
+                    if src > 0 and src not in keep_set and not (by_idx.get(src) or {}).get("is_muted")
+                }
+            )
+            if not node_triggers:
+                continue
+            all_sidechain_triggers.update(node_triggers)
+            trig_desc = ", ".join(
+                f"track {s} ({(by_idx.get(s) or {}).get('name') or f'Insert {s}'})"
+                for s in node_triggers
+            )
+            if sc_node == target_track:
+                sidechain_warnings.append(
+                    f"Track {target_track} ({target_name}) receives 0% sidechain trigger(s) from {trig_desc}; "
+                    "soloing it silences the trigger so sidechain ducking will not engage during capture."
+                )
+            else:
+                bus_name = str((by_idx.get(sc_node) or {}).get("name") or f"Insert {sc_node}")
+                sidechain_warnings.append(
+                    f"Downstream bus track {sc_node} ({bus_name}) receives 0% sidechain trigger(s) from {trig_desc}; "
+                    f"soloing track {target_track} ({target_name}) silences the trigger so bus sidechain ducking will not engage during capture."
+                )
+    sidechain_triggers = sorted(all_sidechain_triggers)
+
+    # Shared downstream bus warnings (other active sources + dynamics/compression FX).
+    shared_buses: list[dict[str, Any]] = []
+    shared_bus_warnings: list[str] = []
+    for bus in downstream_buses:
+        bus_info = by_idx.get(bus) or {}
+        if bus_info.get("is_muted"):
+            continue
+        other_sources = sorted(
+            {
+                src
+                for src in audio_feeders.get(bus, ())
+                if src > 0
+                and src not in keep_set
+                and not (by_idx.get(src) or {}).get("is_muted")
+            }
+        )
+        if not other_sources:
+            continue
+        dyn_plugins = _extract_dynamics_plugins(bus_info)
+        bus_name = str(bus_info.get("name") or f"Insert {bus}")
+        src_desc = ", ".join(
+            f"track {s} ({(by_idx.get(s) or {}).get('name') or f'Insert {s}'})"
+            for s in other_sources
+        )
+        shared_buses.append({
+            "bus": bus,
+            "name": bus_name,
+            "other_sources": other_sources,
+            "dynamics_plugins": dyn_plugins,
+        })
+        if dyn_plugins:
+            shared_bus_warnings.append(
+                f"Downstream bus track {bus} ({bus_name}) also receives {src_desc} and hosts dynamics FX "
+                f"({', '.join(dyn_plugins)}); soloing track {target_track} ({target_name}) alone hits "
+                "bus compression differently than the full mix."
+            )
+        else:
+            shared_bus_warnings.append(
+                f"Downstream bus track {bus} ({bus_name}) is shared with {src_desc}; soloing track "
+                f"{target_track} ({target_name}) alone may hit bus dynamics/nonlinear processing "
+                "differently than the full mix."
+            )
+
+    cycle_warnings: list[str] = []
+    if has_cycle:
+        cycle_warnings.append(
+            f"Routing cycle detected reachable from track {target_track} ({target_name}); "
+            "bus traversal stopped safely, but feedback routing may affect solo capture."
+        )
+
+    warnings = [*sidechain_warnings, *shared_bus_warnings, *cycle_warnings]
+    routes_directly_to_master = (
+        (0 in audio_sends_map.get(target_track, ()))
+        if (target_track > 0 and has_routing_map.get(target_track))
+        else True
+    )
+
+    return {
+        "target_track": target_track,
+        "target_name": target_name,
+        "routes_directly_to_master": routes_directly_to_master,
+        "upstream_feeders": upstream_feeders,
+        "downstream_buses": downstream_buses,
+        "keep_unmuted_tracks": keep_unmuted_tracks,
+        "sidechain_triggers": sidechain_triggers,
+        "shared_buses": shared_buses,
+        "shared_bus_warnings": shared_bus_warnings,
+        "sidechain_warnings": sidechain_warnings,
+        "warnings": warnings,
+        "has_cycle": has_cycle,
+        "requires_topology_solo": bool(downstream_buses or upstream_feeders or sidechain_triggers),
+    }
+
+
+def _isolate_track_for_capture(
+    call_bridge: Any,
+    tr_idx: int,
+    effective_states: dict[int, tuple[bool, bool]],
+    topo: dict[str, Any],
+    *,
+    preserve_routing: bool,
+    solo_ctx: dict[str, Any],
+) -> None:
+    """Isolate `tr_idx` for live audio capture, preserving bus routing and preventing sidechain leaks.
+
+    Uses explicit mute isolation when ``preserve_routing=True`` and ``tr_idx`` has active
+    ``downstream_buses`` or ``upstream_feeders``, OR whenever ``tr_idx`` has active
+    ``sidechain_triggers`` (avoiding FL's native ``mixer.solo(mode=3)`` unmuting source
+    sidechain tracks and leaking their audio into the capture). Tracks every track
+    soloed via ``mixer.solo(solo=True)`` in ``solo_ctx["soloed_tracks"]`` before calling
+    the bridge so ``finally`` unconditionally unsolos all potentially soloed tracks.
+    """
+    soloed_tracks: set[int] = solo_ctx.setdefault("soloed_tracks", set())
+    use_explicit_mute = (
+        (preserve_routing and bool(topo["downstream_buses"] or topo.get("upstream_feeders")))
+        or bool(topo.get("sidechain_triggers"))
+    )
+    if use_explicit_mute:
+        for s_idx in sorted(list(soloed_tracks)):
+            resp = _bridge_call(call_bridge, "mixer.solo", track=s_idx, solo=False)
+            _check_bridge_ok(resp, f"mixer.solo(track={s_idx}, solo=False)")
+            soloed_tracks.discard(s_idx)
+        solo_ctx["last_soloed"] = None
+
+        cleared_orig: set[int] = solo_ctx.setdefault("cleared_orig_solos", set())
+        for idx, (_orig_muted, orig_solo) in sorted(effective_states.items()):
+            if orig_solo and idx not in cleared_orig:
+                resp = _bridge_call(call_bridge, "mixer.solo", track=idx, solo=False)
+                _check_bridge_ok(resp, f"mixer.solo(track={idx}, solo=False)")
+                cleared_orig.add(idx)
+
+        keep_set = set(topo["keep_unmuted_tracks"]) if preserve_routing else {tr_idx}
+        mute_edits: list[tuple[str, dict[str, Any]]] = []
+        for idx in sorted(effective_states):
+            if idx == 0:
+                continue
+            if idx == tr_idx:
+                want_muted = False
+            elif idx in keep_set:
+                # Preserve bus routing without unmuting tracks that were originally muted.
+                want_muted = bool(effective_states[idx][0])
+            else:
+                want_muted = True
+            mute_edits.append(("mixer.mute", {"track": idx, "muted": want_muted}))
+        failures = _bridge_batch(call_bridge, mute_edits)
+        if failures:
+            raise RuntimeError(
+                f"Failed isolating track {tr_idx} with topology-preserving mute: {'; '.join(failures)}"
+            )
+        return
+
+    # Fast native FL solo path when routing directly to Master with no bus/sidechain dependencies.
+    soloed_tracks.add(tr_idx)  # before the call: a raised-but-applied solo must be undone
+    solo_ctx["last_soloed"] = tr_idx
+    resp = _bridge_call(call_bridge, "mixer.solo", track=tr_idx, solo=True)
+    _check_bridge_ok(resp, f"mixer.solo(track={tr_idx}, solo=True)")
+
+
+def _collect_routing_report(
+    all_tracks: list[dict[str, Any]],
+    track_indices: list[int],
+    *,
+    preserve_routing: bool,
+) -> tuple[dict[int, dict[str, Any]], dict[str, dict[str, Any]], list[str]]:
+    """Pre-compute solo topology per track and build sparse string-keyed report dicts.
+
+    ``reported_topology`` uses stringified track-index keys (e.g. ``"1"``) so Python
+    return values match ``stems_manifest.json`` and JSON/MCP payloads identically.
+    """
+    topo_by_track: dict[int, dict[str, Any]] = {}
+    reported_topology: dict[str, dict[str, Any]] = {}
+    warnings: list[str] = []
+    seen_warnings: set[str] = set()
+
+    for idx in track_indices:
+        if idx <= 0:
+            continue
+        topo = analyze_solo_topology(all_tracks, idx)
+        topo_by_track[idx] = topo
+        if (
+            topo["downstream_buses"]
+            or topo["upstream_feeders"]
+            or topo["sidechain_triggers"]
+            or topo["shared_bus_warnings"]
+            or topo["has_cycle"]
+        ):
+            reported_topology[str(idx)] = topo
+        for msg in topo["warnings"]:
+            if msg not in seen_warnings:
+                seen_warnings.add(msg)
+                warnings.append(msg)
+        if not preserve_routing and topo["downstream_buses"]:
+            msg = (
+                f"Track {idx} ({topo['target_name']}) routes through downstream bus(es) "
+                f"{topo['downstream_buses']} with preserve_routing=False; native solo may mute the bus."
+            )
+            if msg not in seen_warnings:
+                seen_warnings.add(msg)
+                warnings.append(msg)
+        if not preserve_routing and topo["upstream_feeders"]:
+            msg = (
+                f"Track {idx} ({topo['target_name']}) receives audio from upstream feeder(s) "
+                f"{topo['upstream_feeders']} with preserve_routing=False; native solo may alter feeder mute states."
+            )
+            if msg not in seen_warnings:
+                seen_warnings.add(msg)
+                warnings.append(msg)
+
+    return topo_by_track, reported_topology, warnings
 
 
 # ---------------------------------------------------------------------------
@@ -1183,18 +1695,30 @@ def _restore_transport_and_section(call_bridge: Any, state: dict[str, Any] | Non
 def _restore_mixer_solo_mute(
     call_bridge: Any,
     orig_states: dict[int, tuple[bool, bool]],
-    last_soloed: int | None,
+    last_soloed: int | set[int] | list[int] | tuple[int, ...] | None,
 ) -> list[str]:
     """Unconditionally restore original solo/mute states for every mixer track.
 
-    ``orig_states`` is always reapplied (even when no track was recorded as soloed,
+    ``last_soloed`` accepts either a single track index, a collection of all tracks
+    potentially soloed during capture, or ``None``. Every tracked solo is cleared first,
+    then ``orig_states`` is always reapplied (even when no track was recorded as soloed,
     e.g. when ``mixer.solo`` raised after FL applied it). Returns one warning per
     failed step.
     """
     warnings: list[str] = []
-    if last_soloed is not None:
-        _restore_step(warnings, f"mixer.solo(track={last_soloed}, solo=False)",
-                      lambda: _bridge_call(call_bridge, "mixer.solo", track=last_soloed, solo=False))
+    if last_soloed is None:
+        to_unsolo: list[int] = []
+    elif isinstance(last_soloed, int) and not isinstance(last_soloed, bool):
+        to_unsolo = [last_soloed]
+    else:
+        to_unsolo = sorted({int(t) for t in last_soloed})
+
+    for tr_idx in to_unsolo:
+        _restore_step(
+            warnings,
+            f"mixer.solo(track={tr_idx}, solo=False)",
+            lambda idx=tr_idx: _bridge_call(call_bridge, "mixer.solo", track=idx, solo=False),
+        )
     restore_edits: list[tuple[str, dict[str, Any]]] = [
         ("mixer.solo", {"track": idx, "solo": True})
         for idx, (_muted, soloed) in sorted(orig_states.items())
@@ -1282,6 +1806,38 @@ def _active_insert_tracks(all_tracks: list[dict[str, Any]], channels: list[dict[
 # 5. Live multi-track role balancing
 # ---------------------------------------------------------------------------
 
+def _clear_preexisting_solos(
+    call_bridge: Any,
+    all_tracks: list[dict[str, Any]],
+    by_idx: dict[int, dict[str, Any]],
+    orig_states: dict[int, tuple[bool, bool]],
+    solo_ctx: dict[str, Any],
+) -> tuple[list[dict[str, Any]], dict[int, dict[str, Any]], dict[int, tuple[bool, bool]], bool]:
+    """Clear any pre-existing soloed track(s) and re-read true non-solo mute states.
+
+    Must be invoked inside the caller's ``try: ... finally:`` block so ``orig_states``
+    is unconditionally restored if any subsequent step fails or returns early.
+    """
+    orig_soloed = [idx for idx, (_m, s) in sorted(orig_states.items()) if s]
+    if not orig_soloed:
+        return all_tracks, by_idx, dict(orig_states), False
+
+    for idx in orig_soloed:
+        resp = _bridge_call(call_bridge, "mixer.solo", track=idx, solo=False)
+        _check_bridge_ok(resp, f"mixer.solo(track={idx}, solo=False)")
+        solo_ctx.setdefault("cleared_orig_solos", set()).add(idx)
+
+    refreshed = (_bridge_call(call_bridge, "mixer.allTracks", include_empty=True, layout=True) or {}).get("tracks") or []
+    if refreshed:
+        new_by_idx = {int(t["index"]): t for t in refreshed if isinstance(t, dict) and isinstance(t.get("index"), int)}
+        new_states = {
+            idx: (bool(t.get("is_muted")), bool(t.get("is_solo")))
+            for idx, t in new_by_idx.items()
+        }
+        return refreshed, new_by_idx, new_states, True
+    return all_tracks, by_idx, dict(orig_states), True
+
+
 def balance_mix_live(
     call_bridge: Any,
     capture_fn: Callable[..., dict[str, Any]],
@@ -1294,15 +1850,21 @@ def balance_mix_live(
     end_bar: float | None = None,
     max_step_db: float = 6.0,
     strict_fl_only: bool = True,
+    preserve_routing: bool = True,
     dry_run: bool = True,
     progress_cb: Callable[[dict[str, Any]], None] | None = None,
     memory_roles: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Solo each active role track/bus, measure live short-term LUFS + tonal bands, plan, and optionally apply.
 
-    Unconditionally restores all mixer solo/mute flags and transport state in ``finally``
-    even if capture fails mid-way. When ``reference_path`` is supplied (audio file or
-    pre-split stems directory), derives reference role ratios automatically.
+    When ``preserve_routing=True`` (default) and a track routes through non-Master
+    downstream buses or receives upstream bus feeders/sidechains, uses explicit mute
+    isolation instead of native solo. If any track starts soloed, clears existing
+    solo(s) inside ``try:`` and re-reads ``mixer.allTracks`` to discover true non-solo
+    mute states while unconditionally restoring ``orig_states`` and transport state in
+    ``finally``. When present, ``routing_topology`` is keyed by stringified track index
+    (e.g. ``"1"``) for JSON consistency. When ``reference_path`` is supplied (audio file
+    or pre-split stems directory), derives reference role ratios automatically.
     """
     if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not math.isfinite(seconds) or not 0.5 <= seconds <= 60.0:
         raise ValueError("seconds must be finite and between 0.5 and 60.0")
@@ -1311,7 +1873,7 @@ def balance_mix_live(
     profile_name, _ = _resolve_profile(profile)
     norm_start, norm_end = _validate_bar_range(start_bar, end_bar)
 
-    all_tracks = (_bridge_call(call_bridge, "mixer.allTracks", include_empty=True) or {}).get("tracks") or []
+    all_tracks = (_bridge_call(call_bridge, "mixer.allTracks", include_empty=True, layout=True) or {}).get("tracks") or []
     channels = (_bridge_call(call_bridge, "channels.all") or {}).get("channels") or []
     by_idx = {int(t["index"]): t for t in all_tracks if isinstance(t, dict) and isinstance(t.get("index"), int)}
     orig_states = {
@@ -1319,10 +1881,9 @@ def balance_mix_live(
         for idx, t in by_idx.items()
     }
 
-    inferred = infer_mixer_roles(all_tracks, channels, memory_roles=memory_roles)
-
+    validated_tracks: list[int] | None = None
     if tracks is not None:
-        target_tracks: list[int] = []
+        validated_tracks = []
         seen: set[int] = set()
         for raw_t in tracks:
             if isinstance(raw_t, bool) or not isinstance(raw_t, int) or raw_t <= 0:
@@ -1331,49 +1892,70 @@ def balance_mix_live(
                 raise ValueError(f"Mixer track {raw_t} is out of range for this project")
             if raw_t not in seen:
                 seen.add(raw_t)
-                target_tracks.append(raw_t)
-        target_roles = {t: inferred.get(t) for t in target_tracks if t in inferred}
-    else:
-        target_tracks = [
-            idx for idx in sorted(inferred)
-            if idx in by_idx and not by_idx[idx].get("is_muted")
-        ]
-        target_roles = {t: inferred[t] for t in target_tracks}
-
-    if not target_roles:
-        return {
-            "ok": False,
-            "dry_run": dry_run,
-            "applied": False,
-            "profile": profile_name,
-            "error": "No active mixer tracks with recognized musical roles were found to balance.",
-            "hint": "Name mixer tracks (e.g. Kick, 808, Drums, Vocal, Lead, Pad) or pass explicit `tracks` / `memory_roles`.",
-            "roles": {},
-        }
-
-    # Optional reference role ratio derivation.
-    ref_info: dict[str, Any] | None = None
-    ref_role_levels: dict[str, float] | None = None
-    if reference_path is not None:
-        ref_info = derive_reference_role_levels(reference_path)
-        if ref_info.get("ok") and ref_info.get("role_levels"):
-            ref_role_levels = ref_info["role_levels"]
+                validated_tracks.append(raw_t)
 
     from . import loudness
 
     role_measurements: dict[str, dict[str, Any]] = {}
     provenances: list[dict[str, Any]] = []
-    role_counts: dict[str, int] = {}
-    for r in target_roles.values():
-        role_counts[r] = role_counts.get(r, 0) + 1
+    ref_info: dict[str, Any] | None = None
+    ref_role_levels: dict[str, float] | None = None
+    target_roles: dict[int, str] = {}
+    routing_topology: dict[str, dict[str, Any]] = {}
+    routing_warnings: list[str] = []
 
     transport_state: dict[str, Any] = {}
-    last_soloed: int | None = None
+    solo_ctx: dict[str, Any] = {"soloed_tracks": set(), "last_soloed": None, "cleared_orig_solos": set()}
     restore_warnings: list[str] = []
-    measured_tracks = [t for t in target_tracks if t in target_roles]
+    mixer_dirty = False
 
     try:
+        if any(s for _m, s in orig_states.values()):
+            mixer_dirty = True
+        all_tracks, by_idx, effective_states, cleared_any = _clear_preexisting_solos(
+            call_bridge, all_tracks, by_idx, orig_states, solo_ctx,
+        )
+        mixer_dirty = mixer_dirty or cleared_any
+
+        inferred = infer_mixer_roles(all_tracks, channels, memory_roles=memory_roles)
+        if validated_tracks is not None:
+            target_tracks = validated_tracks
+            target_roles = {t: inferred[t] for t in target_tracks if t in inferred}
+        else:
+            target_tracks = [
+                idx for idx in sorted(inferred)
+                if idx in by_idx and not by_idx[idx].get("is_muted")
+            ]
+            target_roles = {t: inferred[t] for t in target_tracks}
+
+        if not target_roles:
+            return {
+                "ok": False,
+                "dry_run": dry_run,
+                "applied": False,
+                "profile": profile_name,
+                "error": "No active mixer tracks with recognized musical roles were found to balance.",
+                "hint": "Name mixer tracks (e.g. Kick, 808, Drums, Vocal, Lead, Pad) or pass explicit `tracks` / `memory_roles`.",
+                "roles": {},
+            }
+
+        # Optional reference role ratio derivation.
+        if reference_path is not None:
+            ref_info = derive_reference_role_levels(reference_path)
+            if ref_info.get("ok") and ref_info.get("role_levels"):
+                ref_role_levels = ref_info["role_levels"]
+
+        role_counts: dict[str, int] = {}
+        for r in target_roles.values():
+            role_counts[r] = role_counts.get(r, 0) + 1
+
+        measured_tracks = [t for t in target_tracks if t in target_roles]
+        topo_by_track, routing_topology, routing_warnings = _collect_routing_report(
+            all_tracks, measured_tracks, preserve_routing=bool(preserve_routing),
+        )
+
         _snapshot_transport_and_section(call_bridge, norm_start, norm_end, transport_state)
+        mixer_dirty = True
         for pos, tr_idx in enumerate(measured_tracks, start=1):
             role = target_roles[tr_idx]
             tr_info = by_idx[tr_idx]
@@ -1387,8 +1969,14 @@ def balance_mix_live(
                     "role": role,
                     "name": tr_name,
                 })
-            last_soloed = tr_idx  # before the call: a raised-but-applied solo must be undone
-            _bridge_call(call_bridge, "mixer.solo", track=tr_idx, solo=True)
+            _isolate_track_for_capture(
+                call_bridge,
+                tr_idx,
+                effective_states,
+                topo_by_track[tr_idx],
+                preserve_routing=bool(preserve_routing),
+                solo_ctx=solo_ctx,
+            )
             cap = _capture_with_transport(
                 call_bridge,
                 capture_fn,
@@ -1421,8 +2009,15 @@ def balance_mix_live(
                 "silent": bool(cap.get("silent_capture") or st_lufs is None),
             }
     finally:
-        restore_warnings.extend(_restore_mixer_solo_mute(call_bridge, orig_states, last_soloed))
+        if mixer_dirty:
+            restore_warnings.extend(_restore_mixer_solo_mute(call_bridge, orig_states, solo_ctx["soloed_tracks"]))
         restore_warnings.extend(_restore_transport_and_section(call_bridge, transport_state))
+
+    routing_extra: dict[str, Any] = {}
+    if routing_topology:
+        routing_extra["routing_topology"] = routing_topology
+    if routing_warnings:
+        routing_extra["routing_warnings"] = routing_warnings
 
     plan = plan_role_balance(
         role_measurements,
@@ -1440,6 +2035,7 @@ def balance_mix_live(
             "reference": ref_info,
             "capture_provenance": provenances,
             "restore_warnings": restore_warnings,
+            **routing_extra,
         }
 
     if dry_run or not plan["adjustments"]:
@@ -1456,6 +2052,7 @@ def balance_mix_live(
             "reference": ref_info,
             "capture_provenance": provenances,
             "restore_warnings": restore_warnings,
+            **routing_extra,
         }
 
     # Apply bounded dB fader moves.
@@ -1499,6 +2096,7 @@ def balance_mix_live(
         "reference": ref_info,
         "capture_provenance": provenances,
         "restore_warnings": restore_warnings,
+        **routing_extra,
     }
 
 
@@ -1517,14 +2115,19 @@ def bounce_live_stems(
     start_bar: float | None = None,
     end_bar: float | None = None,
     strict_fl_only: bool = True,
+    preserve_routing: bool = True,
     normalize_db: float | None = None,
     progress_cb: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Solo active mixer tracks one-by-one and record live FL-only stems + BS.1770 manifest.
 
-    Unconditionally restores all original mixer mute/solo flags and transport state in
-    ``finally``. Writes sanitized ``<index>_<name>.wav`` files and ``stems_manifest.json``
-    into ``output_dir``.
+    When ``preserve_routing=True`` (default) and a track routes through non-Master
+    downstream buses or receives upstream bus feeders/sidechains, keeps required buses
+    unmuted via explicit mute isolation instead of native solo. If any track starts
+    soloed, clears existing solo(s) inside ``try:`` and re-reads ``mixer.allTracks``
+    to discover true non-solo mute states while unconditionally restoring ``orig_states``
+    and transport state in ``finally``. Writes sanitized ``<index>_<name>.wav`` files
+    and ``stems_manifest.json`` (with string-keyed ``routing_topology``) into ``output_dir``.
     """
     if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not math.isfinite(seconds) or not 0.5 <= seconds <= 60.0:
         raise ValueError("seconds must be finite and between 0.5 and 60.0")
@@ -1538,17 +2141,17 @@ def bounce_live_stems(
     out_dir = Path(output_dir).expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    all_tracks = (_bridge_call(call_bridge, "mixer.allTracks", include_empty=True) or {}).get("tracks") or []
+    all_tracks = (_bridge_call(call_bridge, "mixer.allTracks", include_empty=True, layout=True) or {}).get("tracks") or []
     channels = (_bridge_call(call_bridge, "channels.all") or {}).get("channels") or []
     by_idx = {int(t["index"]): t for t in all_tracks if isinstance(t, dict) and isinstance(t.get("index"), int)}
     orig_states = {
         idx: (bool(t.get("is_muted")), bool(t.get("is_solo")))
         for idx, t in by_idx.items()
     }
-    roles = infer_mixer_roles(all_tracks, channels)
 
-    insert_tracks: list[int] = []
+    explicit_inserts: list[int] | None = None
     if tracks is not None:
+        explicit_inserts = []
         seen: set[int] = set()
         for raw_t in tracks:
             if isinstance(raw_t, bool) or not isinstance(raw_t, int) or raw_t < 0:
@@ -1560,32 +2163,47 @@ def bounce_live_stems(
                 continue
             if raw_t not in seen:
                 seen.add(raw_t)
-                insert_tracks.append(raw_t)
-    else:
-        insert_tracks = _active_insert_tracks(all_tracks, channels)
-
-    capture_queue: list[tuple[int, bool]] = []
-    if include_master and 0 in by_idx:
-        capture_queue.append((0, True))
-    capture_queue.extend((idx, False) for idx in insert_tracks)
-
-    if not capture_queue:
-        return {
-            "ok": False,
-            "output_dir": str(out_dir),
-            "error": "No active mixer tracks available to bounce.",
-            "stem_count": 0,
-            "stems": [],
-        }
+                explicit_inserts.append(raw_t)
 
     from . import loudness
 
     stems: list[dict[str, Any]] = []
+    routing_topology: dict[str, dict[str, Any]] = {}
+    routing_warnings: list[str] = []
     transport_state: dict[str, Any] = {}
-    last_soloed: int | None = None
+    solo_ctx: dict[str, Any] = {"soloed_tracks": set(), "last_soloed": None, "cleared_orig_solos": set()}
     restore_warnings: list[str] = []
+    mixer_dirty = False
 
     try:
+        if any(s for _m, s in orig_states.values()):
+            mixer_dirty = True
+        all_tracks, by_idx, effective_states, cleared_any = _clear_preexisting_solos(
+            call_bridge, all_tracks, by_idx, orig_states, solo_ctx,
+        )
+        mixer_dirty = mixer_dirty or cleared_any
+
+        roles = infer_mixer_roles(all_tracks, channels)
+        insert_tracks = explicit_inserts if explicit_inserts is not None else _active_insert_tracks(all_tracks, channels)
+
+        capture_queue: list[tuple[int, bool]] = []
+        if include_master and 0 in by_idx:
+            capture_queue.append((0, True))
+        capture_queue.extend((idx, False) for idx in insert_tracks)
+
+        if not capture_queue:
+            return {
+                "ok": False,
+                "output_dir": str(out_dir),
+                "error": "No active mixer tracks available to bounce.",
+                "stem_count": 0,
+                "stems": [],
+            }
+
+        topo_by_track, routing_topology, routing_warnings = _collect_routing_report(
+            all_tracks, insert_tracks, preserve_routing=bool(preserve_routing),
+        )
+
         _snapshot_transport_and_section(call_bridge, norm_start, norm_end, transport_state)
         for pos, (tr_idx, is_master) in enumerate(capture_queue, start=1):
             tr_info = by_idx[tr_idx]
@@ -1603,8 +2221,15 @@ def bounce_live_stems(
                     "filename": filename,
                 })
             if not is_master:
-                last_soloed = tr_idx  # before the call: a raised-but-applied solo must be undone
-                _bridge_call(call_bridge, "mixer.solo", track=tr_idx, solo=True)
+                mixer_dirty = True
+                _isolate_track_for_capture(
+                    call_bridge,
+                    tr_idx,
+                    effective_states,
+                    topo_by_track[tr_idx],
+                    preserve_routing=bool(preserve_routing),
+                    solo_ctx=solo_ctx,
+                )
             cap = _capture_with_transport(
                 call_bridge,
                 capture_fn,
@@ -1634,10 +2259,17 @@ def bounce_live_stems(
                 "capture_provenance": cap.get("capture_provenance"),
             })
     finally:
-        restore_warnings.extend(_restore_mixer_solo_mute(call_bridge, orig_states, last_soloed))
+        if mixer_dirty:
+            restore_warnings.extend(_restore_mixer_solo_mute(call_bridge, orig_states, solo_ctx["soloed_tracks"]))
         restore_warnings.extend(_restore_transport_and_section(call_bridge, transport_state))
 
-    manifest = {
+    routing_extra: dict[str, Any] = {}
+    if routing_topology:
+        routing_extra["routing_topology"] = routing_topology
+    if routing_warnings:
+        routing_extra["routing_warnings"] = routing_warnings
+
+    manifest: dict[str, Any] = {
         "schema_version": 1,
         "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "output_dir": str(out_dir),
@@ -1645,9 +2277,11 @@ def bounce_live_stems(
         "start_bar": norm_start,
         "end_bar": norm_end,
         "strict_fl_only": bool(strict_fl_only),
+        "preserve_routing": bool(preserve_routing),
         "normalize_db": float(normalize_db) if normalize_db is not None else None,
         "stem_count": len(stems),
         "stems": stems,
+        **routing_extra,
     }
     manifest_path = _atomic_write_json(out_dir / "stems_manifest.json", manifest)
 
@@ -1660,6 +2294,7 @@ def bounce_live_stems(
         "strict_fl_only": bool(strict_fl_only),
         "normalize_db": manifest["normalize_db"],
         "restore_warnings": restore_warnings,
+        **routing_extra,
     }
 
 
@@ -1667,6 +2302,7 @@ __all__ = [
     "CANONICAL_ROLES",
     "FL_FADER_MAX_DB",
     "ROLE_BALANCE_PROFILES",
+    "analyze_solo_topology",
     "balance_mix_live",
     "bounce_live_stems",
     "derive_reference_role_levels",

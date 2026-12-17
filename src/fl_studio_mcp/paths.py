@@ -32,7 +32,10 @@ def _registry_path(name: str) -> str | None:
     """A value under HKCU\\Software\\Image-Line\\Shared\\Paths (Windows only)."""
     if sys.platform != "win32":
         return None
-    import winreg
+    try:
+        import winreg
+    except ImportError:
+        return None
 
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _SHARED_PATHS_KEY) as key:

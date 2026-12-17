@@ -1,0 +1,1515 @@
+"""Standalone loopback HTTP server for the fLMCP Session Console 2.0.
+
+Serves the interactive Session Console (A/B audio audition, Takes Keep/Discard,
+Musical Diff, Background Jobs strip, Live <-> Offline Sync Banner, Action Journal)
+to any local browser so terminal/CLI MCP hosts without MCP Apps iframe support
+(Codex CLI, Cursor, Claude Code, etc.) get the full interactive UI.
+
+Security model (strict by default):
+- Binds strictly to IPv4 loopback ``127.0.0.1`` (non-loopback hosts raise ``ValueError``).
+- Generates a per-server cryptographic session token (``secrets.token_urlsafe(24)``).
+- Validates ``Host`` (DNS-rebinding defense) on every request and ``Origin`` (CSRF
+  defense) whenever present.
+- Requires ``X-FLMCP-Token`` (validated via ``hmac.compare_digest``) on ``/api/state``
+  and ``POST /api/action``.
+- Caps ``POST /api/action`` request bodies at 1 MiB (HTTP 413).
+- Restricts ``POST /api/action`` to a strict allowlist of Session Console tools
+  (never arbitrary shell, raw bridge, or FLP build calls).
+
+Pure standard library at import time (Python 3.10+). ``ConsoleServer`` never
+prints to stdout.
+"""
+
+from __future__ import annotations
+
+import copy
+import hmac
+import http.server
+import json
+import logging
+import math
+import os
+import secrets
+import socket
+import tempfile
+import threading
+import time
+import urllib.parse
+import webbrowser
+from collections.abc import Callable
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from . import path_guard, session_console
+
+log = logging.getLogger(__name__)
+
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_POLL_MS = 2500
+MAX_BODY_BYTES = 1_048_576  # 1 MiB
+MAX_FLP_FILE_BYTES = 256 * 1024 * 1024  # 256 MiB
+_DRAIN_CAP_BYTES = 4 * MAX_BODY_BYTES
+_DRAIN_DEADLINE_SEC = 1.0
+_HANDLER_TIMEOUT_SEC = 10.0
+_MAX_ROLLBACK_STEPS = 10
+TOKEN_HEADER = "X-FLMCP-Token"
+
+_ALLOWED_BIND_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost"})
+_ALLOWED_FETCH_SITES: frozenset[str] = frozenset({"none", "same-origin"})
+_ALLOWED_SYNC_HANDOFF_MODES: frozenset[str] = frozenset({"status", "reload_after_edit", "mark_reloaded"})
+_PROJECT_SCOPED_TOOLS: frozenset[str] = frozenset({
+    "project_sync_status",
+    "project_sync_handoff",
+    "project_version_diff",
+    "project_version_rollback",
+})
+_PROJECT_REQUIRED_TOOLS: frozenset[str] = frozenset({
+    "project_version_diff",
+    "project_version_rollback",
+})
+_PATH_ALIAS_KEYS: tuple[str, ...] = ("project_path", "flp_path", "path", "source_path")
+
+# Strict allowlist of Session Console actions dispatchable through POST /api/action.
+ALLOWED_FLAT_TOOLS: frozenset[str] = frozenset({
+    "project_sync_status",
+    "project_sync_handoff",
+    "project_version_diff",
+    "project_version_rollback",
+    "plugin_patch_morph",
+    "fl_take_keep",
+    "fl_take_discard",
+    "fl_take_list",
+    "fl_job_cancel",
+    "fl_job_list",
+    "fl_history",
+    "fl_rollback",
+})
+
+ALLOWED_COMPACT_ACTIONS: dict[str, frozenset[str]] = {
+    "fl_flp": frozenset({
+        "sync_status",
+        "sync_handoff",
+        "version_diff",
+        "version_rollback",
+    }),
+    "fl_plugins": frozenset({
+        "patch_morph",
+    }),
+    "fl_project": frozenset({
+        "history",
+        "rollback",
+        "take_keep",
+        "take_discard",
+        "take_list",
+        "job_cancel",
+        "job_list",
+    }),
+}
+
+_COMPACT_TO_FLAT: dict[tuple[str, str], str] = {
+    ("fl_flp", "sync_status"): "project_sync_status",
+    ("fl_flp", "sync_handoff"): "project_sync_handoff",
+    ("fl_flp", "version_diff"): "project_version_diff",
+    ("fl_flp", "version_rollback"): "project_version_rollback",
+    ("fl_plugins", "patch_morph"): "plugin_patch_morph",
+    ("fl_project", "history"): "fl_history",
+    ("fl_project", "rollback"): "fl_rollback",
+    ("fl_project", "take_keep"): "fl_take_keep",
+    ("fl_project", "take_discard"): "fl_take_discard",
+    ("fl_project", "take_list"): "fl_take_list",
+    ("fl_project", "job_cancel"): "fl_job_cancel",
+    ("fl_project", "job_list"): "fl_job_list",
+}
+
+_SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
+    ("X-Content-Type-Options", "nosniff"),
+    ("X-Frame-Options", "DENY"),
+    ("Referrer-Policy", "no-referrer"),
+    ("Cache-Control", "no-store"),
+)
+
+
+def _validate_bind_host(host: str) -> str:
+    """Validate that ``host`` is strictly loopback; always bind to ``127.0.0.1``."""
+    if not isinstance(host, str):
+        raise ValueError(f"ConsoleServer host must be a string, got {type(host).__name__}")
+    cleaned = host.strip().casefold()
+    if cleaned not in _ALLOWED_BIND_HOSTS:
+        raise ValueError(
+            f"ConsoleServer only binds to loopback 127.0.0.1; refusing non-loopback host {host!r}"
+        )
+    return DEFAULT_HOST
+
+
+def _validate_port(port: int) -> int:
+    if isinstance(port, bool) or not isinstance(port, int) or not (0 <= port <= 65535):
+        raise ValueError(f"port must be an integer 0..65535, got {port!r}")
+    return port
+
+
+def _console_allowed_roots(pinned_project_path: str | Path | None = None) -> tuple[str, ...]:
+    """Return normalized trusted server-side root directories for HTTP console project paths.
+
+    Honors ``FLMCP_ALLOWED_DIRS`` strictly when set; otherwise allows the pinned
+    ``--project`` parent directory, directories of projects already tracked in
+    ``project_sync`` state, FL Studio's user data / factory Projects directories,
+    and the OS temporary directory.
+    """
+    candidates: list[Path] = []
+    explicit_roots = path_guard.allowed_roots()
+    if explicit_roots:
+        candidates.extend(explicit_roots)
+    else:
+        if pinned_project_path is not None and str(pinned_project_path).strip():
+            try:
+                candidates.append(Path(pinned_project_path).expanduser().resolve(strict=False).parent)
+            except (OSError, ValueError):
+                pass
+        try:
+            from . import paths as fl_paths
+
+            candidates.append(fl_paths.user_data_dir())
+            install = fl_paths.fl_install_dir()
+            if install is not None:
+                candidates.append(install / "Data" / "Projects")
+        except Exception:  # noqa: BLE001
+            log.debug("console_http: could not inspect FL Studio roots", exc_info=True)
+        try:
+            from . import project_sync, state_store
+
+            if state_store.env_requests_persistence():
+                disk = state_store.load_state(project_sync.SYNC_STATE_NAMESPACE)
+                if isinstance(disk, dict):
+                    for rec in disk.get("projects") or []:
+                        if isinstance(rec, dict) and isinstance(rec.get("project_path"), str) and rec["project_path"]:
+                            candidates.append(Path(rec["project_path"]).parent)
+            existing = project_sync._default
+            if existing is not None:
+                with existing._lock:
+                    for rec in existing._projects.values():
+                        pp = rec.get("project_path")
+                        if isinstance(pp, str) and pp:
+                            candidates.append(Path(pp).parent)
+        except Exception:  # noqa: BLE001
+            log.debug("console_http: could not inspect project_sync roots", exc_info=True)
+        candidates.append(Path(tempfile.gettempdir()))
+
+    out: list[str] = []
+    seen: set[str] = set()
+    for root in candidates:
+        variants: list[str] = [os.path.abspath(str(root)), os.path.realpath(str(root))]
+        try:
+            variants.append(str(root.expanduser().resolve(strict=False)))
+        except (OSError, ValueError):
+            pass
+        for variant in variants:
+            norm = os.path.normpath(variant)
+            if not explicit_roots and norm == os.path.dirname(norm):
+                continue
+            key = os.path.normcase(norm)
+            if key not in seen:
+                seen.add(key)
+                out.append(norm)
+    return tuple(out)
+
+
+def _match_confined_root(candidate: str, roots: tuple[str, ...]) -> str | None:
+    """Return a normalized path confined inside one of ``roots``, or ``None``.
+
+    Enforces ``os.path.normpath`` + ``startswith(prefix)`` directly on every
+    return path before any filesystem operation.
+    """
+    norm = os.path.normpath(candidate)
+    for root in roots:
+        base = os.path.normpath(os.path.abspath(root))
+        prefix = base if base.endswith(os.sep) else base + os.sep
+        if norm.startswith(prefix):
+            return norm
+        if os.name == "nt":
+            try:
+                rel = os.path.relpath(norm, base)
+            except ValueError:
+                continue
+            rebuilt = os.path.normpath(os.path.join(base, rel))
+            if rebuilt.startswith(prefix):
+                return rebuilt
+    return None
+
+
+def _confine_http_project_path(
+    raw: str,
+    *,
+    pinned_project_path: str | Path | None = None,
+    require_flp: bool = True,
+    roots: tuple[str, ...] | None = None,
+) -> str:
+    """Validate and lexically confine an HTTP-supplied ``project_path`` to trusted roots."""
+    if not isinstance(raw, str) or not raw or raw != raw.strip():
+        raise ValueError("project_path must be a non-empty string without leading/trailing whitespace")
+    if "\x00" in raw or any(ord(c) < 0x20 for c in raw):
+        raise ValueError("project_path contains invalid control characters")
+    if require_flp and not raw.lower().endswith(".flp"):
+        raise ValueError("project_path must end with .flp")
+
+    norm = os.path.normpath(os.path.abspath(os.path.expanduser(raw)))
+    if pinned_project_path is not None and str(pinned_project_path).strip():
+        pinned_norm = os.path.normpath(os.path.abspath(os.path.expanduser(str(pinned_project_path))))
+        if os.path.normcase(norm) == os.path.normcase(pinned_norm):
+            return pinned_norm
+
+    allowed = _console_allowed_roots(pinned_project_path) if roots is None else roots
+    confined = _match_confined_root(norm, allowed)
+    if confined is None:
+        raise ValueError(
+            "project_path is outside allowed console project directories "
+            "(pass --project, open the project in FL Studio, or set FLMCP_ALLOWED_DIRS)"
+        )
+    return confined
+
+
+def _guard_http_project_path(
+    raw: str | None,
+    *,
+    pinned_project_path: str | Path | None = None,
+    require_flp: bool = True,
+    max_bytes: int | None = MAX_FLP_FILE_BYTES,
+) -> str | None:
+    """Confine and validate an HTTP-supplied project path (lexical + symlink + size)."""
+    if raw is None or raw == "":
+        return None
+    roots = _console_allowed_roots(pinned_project_path)
+    confined = _confine_http_project_path(
+        raw,
+        pinned_project_path=pinned_project_path,
+        require_flp=require_flp,
+        roots=roots,
+    )
+    guarded = path_guard.guard_path(confined, mode="read", purpose="project", allow_missing=True)
+    if require_flp and guarded.suffix.lower() != ".flp":
+        raise ValueError("project_path must end with .flp")
+    resolved_str = os.path.normpath(str(guarded))
+    is_pinned = False
+    if pinned_project_path is not None and str(pinned_project_path).strip():
+        try:
+            pinned_resolved = os.path.normpath(str(path_guard.guard_path(
+                pinned_project_path, mode="read", purpose="project", allow_missing=True,
+            )))
+            is_pinned = os.path.normcase(resolved_str) == os.path.normcase(pinned_resolved)
+        except ValueError:
+            is_pinned = False
+    if not is_pinned and _match_confined_root(resolved_str, roots) is None:
+        raise ValueError("project_path resolves outside allowed console project directories")
+    if max_bytes is not None:
+        try:
+            if guarded.is_file() and guarded.stat().st_size > max_bytes:
+                raise ValueError(
+                    f"project_path exceeds maximum supported size ({max_bytes // (1024 * 1024)} MiB)"
+                )
+        except OSError:
+            pass
+    return str(guarded)
+
+
+def _guard_optional_project_path(
+    raw: str | Path | None,
+    *,
+    require_flp: bool = False,
+    max_bytes: int | None = None,
+) -> str | None:
+    if raw is None:
+        return None
+    if isinstance(raw, str) and raw == "":
+        return None
+    guarded = path_guard.guard_path(raw, mode="read", purpose="project", allow_missing=True)
+    if require_flp and guarded.suffix.lower() != ".flp":
+        raise ValueError("project_path must end with .flp")
+    if max_bytes is not None:
+        try:
+            if guarded.is_file() and guarded.stat().st_size > max_bytes:
+                raise ValueError(
+                    f"project_path exceeds maximum supported size ({max_bytes // (1024 * 1024)} MiB)"
+                )
+        except OSError:
+            pass
+    return str(guarded)
+
+
+def _normalize_path_key(path: str | Path) -> str:
+    return os.path.normcase(os.path.normpath(str(path)))
+
+
+def _canonicalize_action(name: str, arguments: dict[str, Any] | None) -> tuple[str, dict[str, Any]] | None:
+    """Validate tool/router membership and return canonical ``(flat_name, flat_args)`` or None."""
+    if not isinstance(name, str) or not name or name != name.strip():
+        return None
+    args = {} if arguments is None else arguments
+    if not isinstance(args, dict):
+        return None
+    if name in ALLOWED_FLAT_TOOLS:
+        return name, dict(args)
+    allowed_actions = ALLOWED_COMPACT_ACTIONS.get(name)
+    if allowed_actions is None:
+        return None
+    if not set(args).issubset({"action", "args"}):
+        return None
+    raw_action = args.get("action")
+    if not isinstance(raw_action, str) or not raw_action or raw_action != raw_action.strip():
+        return None
+    if raw_action not in allowed_actions:
+        return None
+    inner_args = args.get("args")
+    if inner_args is not None and not isinstance(inner_args, dict):
+        return None
+    flat_name = _COMPACT_TO_FLAT[(name, raw_action)]
+    return flat_name, dict(inner_args) if isinstance(inner_args, dict) else {}
+
+
+def _validate_and_sanitize_action(
+    name: str,
+    arguments: dict[str, Any] | None = None,
+    *,
+    pinned_project_path: str | Path | None = None,
+) -> tuple[dict[str, Any], str | None] | None:
+    """Validate ``(name, arguments)`` and return ``(sanitized_arguments, action_project_path)`` or None."""
+    canonical = _canonicalize_action(name, arguments)
+    if canonical is None:
+        return None
+    flat_name, flat_args = canonical
+
+    if flat_name == "project_sync_handoff":
+        raw_mode = flat_args.get("mode", "status")
+        if not isinstance(raw_mode, str) or raw_mode.strip().lower() not in _ALLOWED_SYNC_HANDOFF_MODES:
+            return None
+        if "allow_restart" in flat_args and flat_args["allow_restart"] is not False:
+            return None
+
+    if flat_name == "fl_rollback":
+        if "allow_global_undo" in flat_args and flat_args["allow_global_undo"] is not False:
+            return None
+        if "entry_id" in flat_args and flat_args["entry_id"] is not None:
+            return None
+        raw_steps = flat_args.get("steps", 1)
+        if isinstance(raw_steps, bool) or not isinstance(raw_steps, int):
+            return None
+        if not (1 <= raw_steps <= _MAX_ROLLBACK_STEPS):
+            return None
+
+    if flat_name == "plugin_patch_morph":
+        raw_pm_action = flat_args.get("action")
+        if not isinstance(raw_pm_action, str) or raw_pm_action != "morph":
+            return None
+        if "dry_run" in flat_args and not isinstance(flat_args["dry_run"], bool):
+            return None
+        for blend_key in ("t", "alpha"):
+            if blend_key in flat_args:
+                val = flat_args[blend_key]
+                if (
+                    isinstance(val, bool)
+                    or not isinstance(val, (int, float))
+                    or not math.isfinite(val)
+                    or not (0.0 <= float(val) <= 1.0)
+                ):
+                    return None
+        if "location" in flat_args and flat_args["location"] not in ("channel", "mixer"):
+            return None
+        for int_key in ("index", "slot"):
+            if int_key in flat_args:
+                val = flat_args[int_key]
+                if isinstance(val, bool) or not isinstance(val, int):
+                    return None
+        for snap_key in ("snapshot_a", "snapshot_b"):
+            if snap_key in flat_args and flat_args[snap_key] is not None and not isinstance(flat_args[snap_key], str):
+                return None
+
+    action_project_path: str | None = None
+    sanitized_flat = dict(flat_args)
+    if flat_name in _PROJECT_SCOPED_TOOLS:
+        pinned_key: str | None = None
+        if pinned_project_path is not None and str(pinned_project_path) != "":
+            try:
+                pinned_guarded = _guard_optional_project_path(pinned_project_path)
+            except ValueError:
+                return None
+            if pinned_guarded is not None:
+                pinned_key = _normalize_path_key(pinned_guarded)
+
+        found_path = False
+        for path_key in _PATH_ALIAS_KEYS:
+            if path_key not in flat_args:
+                continue
+            raw_p = flat_args[path_key]
+            if raw_p is None or (flat_name not in _PROJECT_REQUIRED_TOOLS and raw_p == ""):
+                continue
+            if not isinstance(raw_p, str) or not raw_p.strip():
+                return None
+            try:
+                guarded = _guard_http_project_path(
+                    raw_p,
+                    pinned_project_path=pinned_project_path,
+                    require_flp=True,
+                    max_bytes=MAX_FLP_FILE_BYTES,
+                )
+            except ValueError:
+                return None
+            if guarded is None:
+                return None
+            if pinned_key is not None and _normalize_path_key(guarded) != pinned_key:
+                return None
+            sanitized_flat[path_key] = guarded
+            if action_project_path is None:
+                action_project_path = guarded
+            found_path = True
+
+        if flat_name in _PROJECT_REQUIRED_TOOLS and not found_path:
+            return None
+
+    if name in ALLOWED_COMPACT_ACTIONS:
+        raw_args = arguments if isinstance(arguments, dict) else {}
+        sanitized_arguments: dict[str, Any] = {"action": raw_args["action"]}
+        if "args" in raw_args or sanitized_flat:
+            sanitized_arguments["args"] = sanitized_flat
+    else:
+        sanitized_arguments = sanitized_flat
+    return sanitized_arguments, action_project_path
+
+
+def is_action_allowed(
+    name: str,
+    arguments: dict[str, Any] | None = None,
+    *,
+    pinned_project_path: str | Path | None = None,
+) -> bool:
+    """Return True iff ``(name, arguments)`` passes the strict Session Console allowlist and argument guards."""
+    return (
+        _validate_and_sanitize_action(
+            name,
+            arguments,
+            pinned_project_path=pinned_project_path,
+        )
+        is not None
+    )
+
+
+def _resolve_flat_call(name: str, arguments: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """Map an allowlisted flat or compact router call to its canonical flat tool call."""
+    if name in ALLOWED_COMPACT_ACTIONS:
+        action = str(arguments["action"])
+        flat_name = _COMPACT_TO_FLAT[(name, action)]
+        inner = arguments.get("args")
+        flat_args = dict(inner) if isinstance(inner, dict) else {}
+    else:
+        flat_name, flat_args = name, dict(arguments)
+    if flat_name == "plugin_patch_morph" and "alpha" in flat_args and "t" not in flat_args:
+        flat_args["t"] = flat_args.pop("alpha")
+    return flat_name, flat_args
+
+
+def _ops_summary(ops: Any) -> tuple[int, str]:
+    names = [str(op) for op in ops if op] if isinstance(ops, (list, tuple)) else []
+    counts: dict[str, int] = {}
+    for item in names:
+        counts[item] = counts.get(item, 0) + 1
+    parts = [k.replace("_", " ") + (f" ×{n}" if n > 1 else "") for k, n in counts.items()]
+    return len(names), ", ".join(parts)
+
+
+def _format_versions(listing: dict[str, Any] | None) -> list[dict[str, Any]]:
+    if not listing or not listing.get("ok"):
+        return []
+    current = listing.get("current_version_id")
+    rows: list[dict[str, Any]] = []
+    for v in listing.get("versions") or []:
+        if not isinstance(v, dict):
+            continue
+        ops, summary = _ops_summary(v.get("ops"))
+        rows.append({
+            "id": v.get("id"),
+            "label": v.get("label") or v.get("kind") or "",
+            "created": v.get("created"),
+            "parent": v.get("parent"),
+            "kind": v.get("kind"),
+            "current": v.get("id") == current,
+            "ops": ops,
+            "ops_summary": summary,
+        })
+    return rows
+
+
+def _resolve_console_journal_path() -> tuple[Path | None, float | None]:
+    """Return ``(persist_path, max_age_sec)`` for persisted console journal access, or ``(None, None)``."""
+    from . import action_journal, state_store
+
+    raw_persist = (os.environ.get("FLMCP_JOURNAL_PERSIST") or "").strip().lower()
+    explicit = (os.environ.get("FLMCP_JOURNAL_PATH") or "").strip()
+    if raw_persist in {"0", "false", "no", "off"} and not explicit:
+        return None, None
+    if explicit:
+        return Path(os.path.expandvars(explicit)).expanduser(), None
+    if state_store.env_requests_persistence():
+        return action_journal.default_state_journal_path(), action_journal.DEFAULT_JOURNAL_TTL_SEC
+    if raw_persist in {"1", "true", "yes", "on"}:
+        return action_journal.default_journal_path(), None
+    return None, None
+
+
+def _read_console_history(limit: int = 25) -> dict[str, Any]:
+    """Read recent journal entries, honoring durable state persistence and state-dir TTL."""
+    from . import action_journal
+
+    path, max_age_sec = _resolve_console_journal_path()
+    if path is not None:
+        return action_journal.ActionJournal(persist_path=path, max_age_sec=max_age_sec).history(limit=limit)
+    return action_journal.get_journal().history(limit=limit)
+
+
+def _format_journal(history: dict[str, Any] | None) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for entry in (history or {}).get("entries") or []:
+        if not isinstance(entry, dict):
+            continue
+        summary = entry.get("note") or entry.get("error") or entry.get("strategy") or ""
+        if entry.get("rolled_back"):
+            summary = f"{summary} (rolled back)".strip()
+        rows.append({
+            "id": entry.get("id"),
+            "time": entry.get("timestamp"),
+            "tool": entry.get("tool"),
+            "summary": summary,
+            "ok": bool(entry.get("ok")),
+        })
+    return rows
+
+
+def _normalize_console_takes_readonly(takes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Normalize take dicts for console rendering without mutating global telemetry."""
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for raw in takes:
+        take = session_console._norm_take(raw)
+        if take is None or take["take_id"] in seen:
+            continue
+        seen.add(take["take_id"])
+        out.append(take)
+        if len(out) >= session_console.MAX_TAKES:
+            break
+    return out
+
+
+def _collect_takes(telemetry_takes: Any) -> list[dict[str, Any]]:
+    """Read-only snapshot of takes from disk (or an already-live in-memory store), never mutating telemetry."""
+    cached = [t for t in telemetry_takes if isinstance(t, dict)] if isinstance(telemetry_takes, list) else []
+    rows: list[dict[str, Any]] = []
+    known: set[str] = set()
+    try:
+        from . import state_store, variations
+
+        if state_store.env_requests_persistence():
+            disk = state_store.load_state(variations._TAKES_STATE_NAMESPACE)
+            batches = variations.TakesStore._parse_persisted_batches(disk) if isinstance(disk, dict) else []
+            for batch in reversed(batches):
+                for take in batch["takes"]:
+                    known.add(str(take["take_id"]))
+                    if len(rows) < 24:
+                        row: dict[str, Any] = {
+                            "take_id": take["take_id"],
+                            "batch_id": batch["batch_id"],
+                            "kind": batch["kind"],
+                            "batch_label": batch["label"],
+                            "label": take.get("label"),
+                            "index": take["index"],
+                            "status": take["status"],
+                            "seed": take.get("seed"),
+                            "summary": variations._take_summary(batch["kind"], take),
+                            "created_at": batch["created_at"],
+                        }
+                        for key in ("pattern_index", "snapshot_name", "audio_path"):
+                            if take.get(key) is not None:
+                                row[key] = take[key]
+                        rows.append(row)
+        if not rows and variations._STORE is not None:
+            store = variations._STORE
+            rows = store.console_takes_payload()
+            known.update(str(t.get("take_id")) for t in store.list_takes(include_resolved=True))
+    except Exception:  # noqa: BLE001
+        log.debug("console state: takes snapshot unavailable", exc_info=True)
+        return copy.deepcopy(cached)
+    if not rows:
+        return copy.deepcopy(cached)
+    known.update(str(r.get("take_id")) for r in rows)
+    extras = [t for t in cached if str(t.get("take_id")) not in known]
+    return _normalize_console_takes_readonly([*rows, *extras])
+
+
+def _collect_jobs(limit: int = 15) -> list[dict[str, Any]]:
+    """Read-only snapshot of background jobs from disk (or existing in-process manager).
+
+    NEVER calls ``job_manager.get_job_manager()`` on a poll (which would rewrite active
+    peer jobs in ``jobs.json`` as ``interrupted``).
+    """
+    from . import job_manager, state_store
+
+    jobs_by_id: dict[str, dict[str, Any]] = {}
+    ordered_ids: list[str] = []
+
+    if state_store.env_requests_persistence():
+        disk = state_store.load_state(job_manager._JOBS_STATE_NAMESPACE)
+        raw_jobs = disk.get("jobs") if isinstance(disk, dict) else None
+        if isinstance(raw_jobs, list):
+            for row in reversed(raw_jobs):
+                if not isinstance(row, dict):
+                    continue
+                jid = row.get("job_id")
+                kind = row.get("kind")
+                status = row.get("status")
+                if (
+                    not isinstance(jid, str)
+                    or not jid.strip()
+                    or not isinstance(kind, str)
+                    or not kind.strip()
+                    or not isinstance(status, str)
+                ):
+                    continue
+                created_raw = row.get("created_at")
+                if (
+                    isinstance(created_raw, (int, float))
+                    and not isinstance(created_raw, bool)
+                    and math.isfinite(created_raw)
+                ):
+                    created_at: Any = datetime.fromtimestamp(float(created_raw), tz=timezone.utc).isoformat(
+                        timespec="seconds"
+                    )
+                else:
+                    created_at = created_raw
+                prog_raw = row.get("progress", 0.0)
+                progress = (
+                    round(min(1.0, max(0.0, float(prog_raw))), 4)
+                    if isinstance(prog_raw, (int, float)) and not isinstance(prog_raw, bool) and math.isfinite(prog_raw)
+                    else 0.0
+                )
+                entry: dict[str, Any] = {
+                    "job_id": jid,
+                    "kind": kind,
+                    "label": str(row.get("label") or ""),
+                    "status": status,
+                    "progress": progress,
+                    "message": str(row.get("message") or ""),
+                    "created_at": created_at,
+                    "elapsed_sec": row.get("elapsed_sec", 0.0),
+                    "run_sec": row.get("run_sec", 0.0),
+                    "done": status in job_manager.FINISHED_STATES,
+                    "cancel_requested": bool(row.get("cancel_requested", False)),
+                }
+                if isinstance(row.get("conflict_paths"), list):
+                    entry["conflict_paths"] = list(row["conflict_paths"])
+                if row.get("error") is not None:
+                    entry["error"] = str(row["error"])
+                if jid not in jobs_by_id:
+                    ordered_ids.append(jid)
+                jobs_by_id[jid] = entry
+
+    existing_mgr = job_manager._default
+    if existing_mgr is not None and not bool(getattr(existing_mgr, "_closed", False)):
+        for live_job in existing_mgr.list_jobs(include_finished=True, limit=limit):
+            jid = str(live_job.get("job_id") or "")
+            if not jid:
+                continue
+            if jid not in jobs_by_id:
+                ordered_ids.insert(0, jid)
+            jobs_by_id[jid] = live_job
+
+    return [jobs_by_id[jid] for jid in ordered_ids[:limit]]
+
+
+def _read_console_sync_status(
+    guarded_path: str,
+    *,
+    fl_running: bool | None,
+    has_unsaved_edits: bool | None,
+) -> dict[str, Any]:
+    """Read-only Live <-> Offline sync snapshot without mutating global `_SYNC_STATE` or disk."""
+    from . import project_sync, state_store
+
+    tracker = project_sync.ProjectSyncTracker(persist=False)
+    if state_store.env_requests_persistence():
+        disk = state_store.load_state(project_sync.SYNC_STATE_NAMESPACE)
+        if isinstance(disk, dict):
+            records, _deferred = tracker._parse_persisted(disk)
+            for rec in records:
+                tracker._projects[project_sync._project_key(rec["project_path"])] = rec
+
+    existing = project_sync._default
+    if existing is not None:
+        with existing._lock:
+            local_rows = [copy.deepcopy(r) for r in existing._projects.values()]
+        for rec in local_rows:
+            key = tracker._resolve_key_locked(project_sync._project_key(rec["project_path"]))
+            disk_rec = tracker._projects.get(key)
+            if disk_rec is None or float(rec.get("updated_at") or 0.0) > float(disk_rec.get("updated_at") or 0.0):
+                tracker._projects[key] = rec
+
+    return tracker.get_sync_status(
+        guarded_path,
+        fl_running=fl_running,
+        has_unsaved_edits=has_unsaved_edits,
+    )
+
+
+def _collect_morph() -> dict[str, Any] | None:
+    try:
+        from . import sound_design
+
+        def saved_at(snap: dict[str, Any]) -> float:
+            val = snap.get("saved_at")
+            return float(val) if isinstance(val, (int, float)) and not isinstance(val, bool) else 0.0
+
+        snaps = [
+            s for s in (sound_design.list_patch_snapshots() or {}).get("snapshots") or []
+            if isinstance(s, dict) and s.get("name") and s.get("plugin")
+        ]
+        snaps.sort(key=saved_at, reverse=True)
+        for pos, newer in enumerate(snaps):
+            older = next((s for s in snaps[pos + 1:] if s["plugin"] == newer["plugin"]), None)
+            if older is None:
+                continue
+            morph: dict[str, Any] = {
+                "from": older["name"],
+                "to": newer["name"],
+                "amount": 0.0,
+                "plugin": newer["plugin"],
+            }
+            try:
+                target = sound_design.load_patch_snapshot(str(newer["name"]))
+            except (OSError, ValueError):
+                target = {}
+            for key in ("index", "slot"):
+                val = target.get(key) if isinstance(target, dict) else None
+                if isinstance(val, int) and not isinstance(val, bool):
+                    morph[key] = val
+            if isinstance(target, dict) and target.get("location") in ("channel", "mixer"):
+                morph["location"] = target["location"]
+            return morph
+    except Exception:  # noqa: BLE001
+        log.debug("console state: patch snapshots unavailable", exc_info=True)
+    return None
+
+
+def collect_console_state(project_path: str | None = None) -> dict[str, Any]:
+    """Collect a fresh JSON-safe Session Console snapshot for standalone browser mode.
+
+    Validates ``project_path`` via ``path_guard.guard_path`` when supplied. Never
+    raises when FL Studio is offline or optional runtime stores are empty.
+    """
+    guarded_path = _guard_optional_project_path(project_path, max_bytes=MAX_FLP_FILE_BYTES)
+
+    connected = False
+    live: dict[str, Any] | None = None
+    try:
+        from .bridge_client import get_client
+
+        client = get_client()
+        connected = bool(client.is_connected())
+        if connected:
+            try:
+                reply = client.call("project.metadata")
+                if isinstance(reply, dict):
+                    live = reply
+            except Exception:  # noqa: BLE001
+                log.debug("console state: project.metadata failed", exc_info=True)
+    except Exception:  # noqa: BLE001
+        log.debug("console state: bridge client unavailable", exc_info=True)
+
+    if guarded_path is None and connected:
+        try:
+            from . import fl_windows, flp_transaction
+
+            title_fn = getattr(fl_windows, "fl_main_window_title", None)
+            title = title_fn() if callable(title_fn) else None
+            if title:
+                resolved = flp_transaction.resolve_live_project_path(window_title=str(title))
+                if resolved.get("ok") and resolved.get("path"):
+                    guarded_path = _guard_optional_project_path(resolved["path"])
+        except Exception:  # noqa: BLE001
+            log.debug("console state: live project path lookup failed", exc_info=True)
+
+    memory: dict[str, Any] | None = None
+    try:
+        from . import project_memory
+
+        memory = project_memory.load_memory(guarded_path)
+    except Exception:  # noqa: BLE001
+        log.debug("console state: project memory unavailable", exc_info=True)
+
+    listing: dict[str, Any] | None = None
+    if guarded_path:
+        try:
+            from . import flp_transaction
+
+            listing = flp_transaction.FlpTransactionManager(persist_pending=False).list_versions(guarded_path)
+        except Exception:  # noqa: BLE001
+            log.debug("console state: version listing unavailable", exc_info=True)
+
+    sync_info: dict[str, Any] | None = None
+    if guarded_path:
+        try:
+            raw_unsaved = live.get("has_unsaved_changes") if isinstance(live, dict) else None
+            sync_info = _read_console_sync_status(
+                guarded_path,
+                fl_running=True if connected else None,
+                has_unsaved_edits=raw_unsaved if isinstance(raw_unsaved, bool) else None,
+            )
+        except Exception:  # noqa: BLE001
+            log.debug("console state: project sync status unavailable", exc_info=True)
+
+    history: dict[str, Any] = {}
+    try:
+        history = _read_console_history(limit=25)
+    except Exception:  # noqa: BLE001
+        log.debug("console state: action journal unavailable", exc_info=True)
+
+    jobs: list[dict[str, Any]] = []
+    try:
+        jobs = _collect_jobs(limit=15)
+    except Exception:  # noqa: BLE001
+        log.debug("console state: background jobs unavailable", exc_info=True)
+
+    telemetry = session_console.latest_telemetry()
+    takes = _collect_takes(telemetry.get("takes"))
+    morph = _collect_morph()
+
+    context = (memory or {}).get("musical_context") or {}
+    proj_name = Path(guarded_path).stem if guarded_path else None
+    if not proj_name and live:
+        proj_name = live.get("title") or None
+    bpm = context.get("bpm")
+    if bpm is None and live:
+        bpm = live.get("tempo") or live.get("bpm")
+
+    state: dict[str, Any] = {
+        "ok": True,
+        "resource_uri": session_console.CONSOLE_RESOURCE_URI,
+        "mode": "flat",
+        "project": {
+            "name": proj_name or "Untitled",
+            "path": guarded_path,
+            "bpm": bpm,
+            "key": context.get("key"),
+            "scale": context.get("scale"),
+        },
+        "bridge": {
+            "connected": connected,
+            "status": "online" if connected else "offline",
+        },
+        "versions": _format_versions(listing),
+        "head": (listing or {}).get("head"),
+        "journal": _format_journal(history),
+        "takes": takes,
+        "jobs": jobs,
+        "tools": dict(session_console.ALL_DEFAULT_TOOLS),
+        "tool_actions": {},
+    }
+    if memory is not None:
+        state["memory"] = memory
+    if morph is not None:
+        state["morph"] = morph
+    for key in ("energy", "meters", "ab_audio"):
+        if telemetry.get(key):
+            state[key] = telemetry[key]
+    if sync_info is not None:
+        state["sync"] = sync_info
+    elif telemetry.get("sync"):
+        state["sync"] = telemetry["sync"]
+    return state
+
+
+def _extract_mcp_result(result: Any) -> dict[str, Any]:
+    """Convert an MCP ``CallToolResult`` into a plain dict; raise ``ValueError`` on tool errors."""
+    if getattr(result, "is_error", False):
+        content = getattr(result, "content", None) or []
+        err_text = next(
+            (
+                getattr(block, "text")
+                for block in content
+                if isinstance(getattr(block, "text", None), str) and getattr(block, "text")
+            ),
+            "Tool call failed",
+        )
+        raise ValueError(str(err_text))
+    structured = getattr(result, "structured_content", None)
+    if isinstance(structured, dict):
+        return structured
+    content = getattr(result, "content", None) or []
+    for block in content:
+        text = getattr(block, "text", None)
+        if isinstance(text, str) and text.strip():
+            try:
+                parsed = json.loads(text)
+            except ValueError:
+                return {"ok": True, "text": text}
+            return parsed if isinstance(parsed, dict) else {"ok": True, "value": parsed}
+    return {"ok": True}
+
+
+class _LoopbackHTTPServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        handler_class: type[http.server.BaseHTTPRequestHandler],
+        console_server: ConsoleServer,
+    ) -> None:
+        self.console_server = console_server
+        super().__init__(server_address, handler_class)
+
+
+class _ConsoleRequestHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    timeout = _HANDLER_TIMEOUT_SEC
+    server: _LoopbackHTTPServer
+
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        log.debug("console_http: " + format, *args)
+
+    def _allowed_hosts(self) -> set[str]:
+        port = self.server.console_server.port
+        allowed = {f"127.0.0.1:{port}", f"localhost:{port}"}
+        if port == 80:
+            allowed.update({"127.0.0.1", "localhost"})
+        return allowed
+
+    def _allowed_origins(self) -> set[str]:
+        port = self.server.console_server.port
+        allowed = {f"http://127.0.0.1:{port}", f"http://localhost:{port}"}
+        if port == 80:
+            allowed.update({"http://127.0.0.1", "http://localhost"})
+        return allowed
+
+    def _send_bytes(
+        self,
+        status: int,
+        body: bytes,
+        *,
+        content_type: str,
+        extra_headers: tuple[tuple[str, str], ...] = (),
+        close_after: bool = False,
+        head_only: bool = False,
+    ) -> None:
+        if close_after:
+            self.close_connection = True
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        if close_after:
+            self.send_header("Connection", "close")
+        for key, value in _SECURITY_HEADERS:
+            self.send_header(key, value)
+        for key, value in extra_headers:
+            self.send_header(key, value)
+        self.end_headers()
+        if not head_only:
+            self.wfile.write(body)
+        self.wfile.flush()
+
+    def _send_json(
+        self,
+        status: int,
+        payload: dict[str, Any],
+        *,
+        close_after: bool = False,
+        head_only: bool = False,
+    ) -> None:
+        raw = json.dumps(payload, ensure_ascii=False, default=str, allow_nan=False).encode("utf-8")
+        self._send_bytes(
+            status,
+            raw,
+            content_type="application/json; charset=utf-8",
+            close_after=close_after,
+            head_only=head_only,
+        )
+
+    def _validate_host_and_origin(self, *, head_only: bool = False) -> bool:
+        hosts = self.headers.get_all("Host") or []
+        if len(hosts) != 1 or not isinstance(hosts[0], str) or hosts[0].strip().casefold() not in self._allowed_hosts():
+            self._send_json(403, {"ok": False, "error": "forbidden_host"}, close_after=True, head_only=head_only)
+            return False
+        origins = self.headers.get_all("Origin") or []
+        if len(origins) > 1:
+            self._send_json(403, {"ok": False, "error": "forbidden_origin"}, close_after=True, head_only=head_only)
+            return False
+        if len(origins) == 1:
+            origin = origins[0]
+            if not isinstance(origin, str) or origin.strip().casefold() not in self._allowed_origins():
+                self._send_json(403, {"ok": False, "error": "forbidden_origin"}, close_after=True, head_only=head_only)
+                return False
+        return True
+
+    def _validate_fetch_site(self, *, head_only: bool = False) -> bool:
+        sites = self.headers.get_all("Sec-Fetch-Site") or []
+        if len(sites) > 1:
+            self._send_json(403, {"ok": False, "error": "forbidden_fetch_site"}, close_after=True, head_only=head_only)
+            return False
+        if len(sites) == 1:
+            site = sites[0]
+            if not isinstance(site, str) or site.strip().casefold() not in _ALLOWED_FETCH_SITES:
+                self._send_json(
+                    403,
+                    {"ok": False, "error": "forbidden_fetch_site"},
+                    close_after=True,
+                    head_only=head_only,
+                )
+                return False
+        return True
+
+    def _validate_token(self) -> bool:
+        tokens = self.headers.get_all(TOKEN_HEADER) or []
+        expected = self.server.console_server.token
+        if (
+            len(tokens) != 1
+            or not isinstance(tokens[0], str)
+            or not tokens[0]
+            or not hmac.compare_digest(tokens[0], expected)
+        ):
+            self._send_json(403, {"ok": False, "error": "invalid_token"}, close_after=True)
+            return False
+        return True
+
+    def _parse_project_query(self, query: str) -> tuple[bool, str | None]:
+        params = urllib.parse.parse_qs(query, keep_blank_values=True)
+        if "project_path" not in params:
+            return True, self.server.console_server.project_path
+        raw_val = params["project_path"][0]
+        try:
+            return True, _guard_http_project_path(
+                raw_val,
+                pinned_project_path=self.server.console_server.project_path,
+                require_flp=True,
+                max_bytes=MAX_FLP_FILE_BYTES,
+            )
+        except ValueError as exc:
+            self._send_json(400, {"ok": False, "error": str(exc)})
+            return False, None
+
+    def _drain_oversized_body(self, remaining: int) -> None:
+        """Discard a modest unread oversized body within a 1s monotonic deadline so Windows reads HTTP 413 cleanly."""
+        to_drain = min(remaining, _DRAIN_CAP_BYTES)
+        deadline = time.monotonic() + _DRAIN_DEADLINE_SEC
+        try:
+            while to_drain > 0:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                self.connection.settimeout(min(0.25, left))
+                chunk = self.rfile.read(min(65536, to_drain))
+                if not chunk:
+                    break
+                to_drain -= len(chunk)
+        except OSError:
+            log.debug("console_http: oversized body drain ended early", exc_info=True)
+        try:
+            self.connection.shutdown(socket.SHUT_WR)
+        except OSError:
+            log.debug("console_http: shutdown(SHUT_WR) after 413 ignored", exc_info=True)
+
+    def send_error(self, code: int, message: str | None = None, explain: str | None = None) -> None:
+        self.log_error("code %d, message %s", code, message or "")
+        head_only = getattr(self, "command", None) == "HEAD"
+        if code == 501 and getattr(self, "headers", None) is not None:
+            if not self._validate_host_and_origin(head_only=head_only):
+                return
+        err = "method_not_allowed" if code == 405 else (
+            "not_implemented" if code == 501 else (message or f"http_{code}")
+        )
+        self._send_json(int(code), {"ok": False, "error": str(err)}, close_after=True, head_only=head_only)
+
+    def do_GET(self) -> None:  # noqa: N802
+        if not self._validate_host_and_origin():
+            return
+        parsed = urllib.parse.urlsplit(self.path)
+        if parsed.path == "/":
+            if not self._validate_fetch_site():
+                return
+            cs = self.server.console_server
+            # Ignore any unauthenticated `?project_path=` override on GET /.
+            state = cs.get_state(cs.project_path)
+            html = session_console.build_console_html(
+                state,
+                standalone_api={"baseUrl": "", "token": cs.token, "pollMs": cs.poll_ms},
+            )
+            self._send_bytes(
+                200,
+                html.encode("utf-8"),
+                content_type="text/html; charset=utf-8",
+                extra_headers=(("Content-Security-Policy", session_console.CONSOLE_STANDALONE_HTTP_CSP),),
+            )
+            return
+        if parsed.path == "/api/state":
+            if not self._validate_token():
+                return
+            ok, proj_path = self._parse_project_query(parsed.query)
+            if not ok:
+                return
+            state = self.server.console_server.get_state(proj_path)
+            self._send_json(200, state)
+            return
+        if parsed.path == "/api/action":
+            self._send_json(405, {"ok": False, "error": "method_not_allowed"})
+            return
+        self._send_json(404, {"ok": False, "error": "not_found"})
+
+    def do_POST(self) -> None:  # noqa: N802
+        if not self._validate_host_and_origin():
+            return
+        parsed = urllib.parse.urlsplit(self.path)
+        if parsed.path in ("/", "/api/state"):
+            self._send_json(405, {"ok": False, "error": "method_not_allowed"})
+            return
+        if parsed.path != "/api/action":
+            self._send_json(404, {"ok": False, "error": "not_found"})
+            return
+        if not self._validate_token():
+            return
+
+        transfer_encoding = (self.headers.get("Transfer-Encoding") or "").strip().casefold()
+        if transfer_encoding and transfer_encoding != "identity":
+            self._send_json(400, {"ok": False, "error": "chunked_encoding_not_supported"}, close_after=True)
+            return
+
+        raw_lengths = self.headers.get_all("Content-Length") or []
+        if not raw_lengths:
+            self._send_json(411, {"ok": False, "error": "content_length_required"}, close_after=True)
+            return
+        if len(raw_lengths) != 1:
+            self._send_json(400, {"ok": False, "error": "invalid_content_length"}, close_after=True)
+            return
+        try:
+            content_length = int(raw_lengths[0].strip())
+        except ValueError:
+            self._send_json(400, {"ok": False, "error": "invalid_content_length"}, close_after=True)
+            return
+        if content_length < 0:
+            self._send_json(400, {"ok": False, "error": "invalid_content_length"}, close_after=True)
+            return
+        if content_length > MAX_BODY_BYTES:
+            self._send_json(413, {"ok": False, "error": "payload_too_large"}, close_after=True)
+            self._drain_oversized_body(content_length)
+            return
+
+        body = self.rfile.read(content_length) if content_length else b""
+        if len(body) > MAX_BODY_BYTES:
+            self._send_json(413, {"ok": False, "error": "payload_too_large"}, close_after=True)
+            return
+
+        try:
+            payload = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            self._send_json(400, {"ok": False, "error": "invalid_json"})
+            return
+        if not isinstance(payload, dict):
+            self._send_json(400, {"ok": False, "error": "invalid_request"})
+            return
+
+        name = payload.get("name")
+        arguments = payload.get("arguments")
+        if not isinstance(name, str) or not name:
+            self._send_json(400, {"ok": False, "error": "invalid_request"})
+            return
+        if arguments is None:
+            arguments = {}
+        if not isinstance(arguments, dict):
+            self._send_json(400, {"ok": False, "error": "invalid_request"})
+            return
+
+        cs = self.server.console_server
+        validated = _validate_and_sanitize_action(name, arguments, pinned_project_path=cs.project_path)
+        if validated is None:
+            self._send_json(403, {"ok": False, "error": "action_not_allowed"})
+            return
+        sanitized_arguments, action_project_path = validated
+
+        try:
+            result = cs.dispatch(name, sanitized_arguments)
+        except ValueError as exc:
+            self._send_json(400, {"ok": False, "error": str(exc)})
+            return
+        except Exception as exc:  # noqa: BLE001
+            log.debug("console action %s failed", name, exc_info=True)
+            self._send_json(500, {"ok": False, "error": str(exc) or "action_failed"})
+            return
+
+        refresh_path = action_project_path or cs.project_path
+
+        try:
+            refreshed_state = cs.get_state(refresh_path)
+        except Exception:  # noqa: BLE001
+            log.debug("console state refresh after %s failed", name, exc_info=True)
+            refreshed_state = {}
+
+        self._send_json(200, {"ok": True, "result": result, "state": refreshed_state})
+
+    def _reject_unsupported_method(self, *, head_only: bool = False) -> None:
+        if not self._validate_host_and_origin(head_only=head_only):
+            return
+        self._send_json(405, {"ok": False, "error": "method_not_allowed"}, head_only=head_only)
+
+    def do_OPTIONS(self) -> None:  # noqa: N802
+        self._reject_unsupported_method()
+
+    def do_HEAD(self) -> None:  # noqa: N802
+        self._reject_unsupported_method(head_only=True)
+
+    def do_PUT(self) -> None:  # noqa: N802
+        self._reject_unsupported_method()
+
+    def do_DELETE(self) -> None:  # noqa: N802
+        self._reject_unsupported_method()
+
+    def do_PATCH(self) -> None:  # noqa: N802
+        self._reject_unsupported_method()
+
+
+class ConsoleServer:
+    """Loopback-only HTTP server exposing Session Console 2.0 to a local browser."""
+
+    def __init__(
+        self,
+        *,
+        host: str = DEFAULT_HOST,
+        port: int = 0,
+        project_path: str | None = None,
+        token: str | None = None,
+        poll_ms: int = DEFAULT_POLL_MS,
+        dispatcher: Callable[[str, dict[str, Any]], Any] | None = None,
+        state_provider: Callable[[str | None], dict[str, Any]] | None = None,
+    ) -> None:
+        self._host = _validate_bind_host(host)
+        self._requested_port = _validate_port(port)
+        self._port = self._requested_port
+        self._project_path = _guard_optional_project_path(project_path)
+        if token is None:
+            self._token = secrets.token_urlsafe(24)
+        else:
+            if not isinstance(token, str) or not token.strip() or any(ord(c) < 0x20 for c in token):
+                raise ValueError("token must be a non-empty string without control characters")
+            self._token = token
+        if isinstance(poll_ms, bool) or not isinstance(poll_ms, int) or poll_ms < 0:
+            raise ValueError(f"poll_ms must be a non-negative integer, got {poll_ms!r}")
+        self._poll_ms = poll_ms
+        self._dispatcher = dispatcher
+        self._state_provider = state_provider
+        self._httpd: _LoopbackHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+        self._lifecycle_lock = threading.Lock()
+        self._mcp_lock = threading.Lock()
+        self._mcp_app: Any = None
+
+    @property
+    def host(self) -> str:
+        return self._host
+
+    @property
+    def port(self) -> int:
+        return self._port
+
+    @property
+    def token(self) -> str:
+        return self._token
+
+    @property
+    def poll_ms(self) -> int:
+        return self._poll_ms
+
+    @property
+    def project_path(self) -> str | None:
+        return self._project_path
+
+    @property
+    def url(self) -> str:
+        return f"http://{self._host}:{self._port}/"
+
+    def start(self) -> None:
+        with self._lifecycle_lock:
+            if self._httpd is not None:
+                return
+            httpd = _LoopbackHTTPServer((self._host, self._requested_port), _ConsoleRequestHandler, self)
+            self._port = int(httpd.server_address[1])
+            thread = threading.Thread(
+                target=httpd.serve_forever,
+                kwargs={"poll_interval": 0.1},
+                name=f"flmcp-console-{self._port}",
+                daemon=True,
+            )
+            self._httpd = httpd
+            self._thread = thread
+            thread.start()
+            log.info("fLMCP Session Console listening on %s", self.url)
+
+    def stop(self) -> None:
+        with self._lifecycle_lock:
+            httpd = self._httpd
+            thread = self._thread
+            self._httpd = None
+            self._thread = None
+        if httpd is not None:
+            try:
+                httpd.shutdown()
+            finally:
+                httpd.server_close()
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=5.0)
+
+    def __enter__(self) -> ConsoleServer:
+        self.start()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.stop()
+
+    def get_state(self, project_path: str | None = None) -> dict[str, Any]:
+        provider = self._state_provider or collect_console_state
+        state = provider(project_path)
+        if not isinstance(state, dict):
+            return {"ok": True, "resource_uri": session_console.CONSOLE_RESOURCE_URI, "mode": "flat"}
+        return state
+
+    def _get_mcp_app(self) -> Any:
+        if self._mcp_app is not None:
+            return self._mcp_app
+        from . import server as server_mod
+
+        self._mcp_app = server_mod.build_app(toolsets="all")
+        return self._mcp_app
+
+    def _dispatch_persisted_journal(self, flat_name: str, flat_args: dict[str, Any]) -> dict[str, Any] | None:
+        """Reload persisted journal directly so standalone console undo/history sees peer MCP entries."""
+        from . import action_journal
+
+        path, max_age_sec = _resolve_console_journal_path()
+        if path is None:
+            return None
+        journal = action_journal.ActionJournal(persist_path=path, max_age_sec=max_age_sec)
+        if flat_name == "fl_history":
+            limit = flat_args.get("limit", 25)
+            if isinstance(limit, bool) or not isinstance(limit, int):
+                raise ValueError("limit must be an integer >= 1")
+            return journal.history(
+                limit=limit,
+                include_failed=bool(flat_args.get("include_failed", True)),
+                include_rolled_back=bool(flat_args.get("include_rolled_back", True)),
+                tool_prefix=flat_args.get("tool_prefix"),
+            )
+
+        steps = flat_args.get("steps", 1)
+        if "allow_prior_session" in flat_args:
+            allow_prior = bool(flat_args["allow_prior_session"])
+        else:
+            allow_prior = False
+            if steps == 1:
+                with journal._lock:
+                    journal._prune_expired_locked()
+                    top = next(
+                        (
+                            entry
+                            for entry in reversed(journal._entries)
+                            if not entry.rolled_back
+                            and entry.strategy != "noop"
+                            and (entry.ok or entry.strategy == "checkpoint")
+                        ),
+                        None,
+                    )
+                if top is not None and top.from_prior_session and top.strategy in {"checkpoint", "inverse"}:
+                    allow_prior = True
+
+        return journal.rollback(
+            steps=steps,
+            dry_run=bool(flat_args.get("dry_run", True)),
+            allow_fl_undo=bool(flat_args.get("allow_fl_undo", True)),
+            allow_global_undo=False,
+            allow_prior_session=allow_prior,
+            skip_blocked=bool(flat_args.get("skip_blocked", False)),
+        )
+
+    def _default_dispatch(self, name: str, arguments: dict[str, Any]) -> Any:
+        import anyio
+        from mcp.client import Client
+
+        flat_name, flat_args = _resolve_flat_call(name, arguments)
+        if self._project_path is not None and flat_name in _PROJECT_SCOPED_TOOLS:
+            has_any_path = any(
+                isinstance(flat_args.get(k), str) and str(flat_args.get(k)).strip()
+                for k in _PATH_ALIAS_KEYS
+            )
+            if not has_any_path:
+                flat_args["project_path"] = self._project_path
+
+        if flat_name in ("fl_rollback", "fl_history"):
+            with self._mcp_lock:
+                persisted_result = self._dispatch_persisted_journal(flat_name, flat_args)
+            if persisted_result is not None:
+                return persisted_result
+
+        with self._mcp_lock:
+            app = self._get_mcp_app()
+
+            async def _invoke() -> Any:
+                async with Client(app) as client:
+                    return await client.call_tool(flat_name, flat_args)
+
+            raw_result = anyio.run(_invoke)
+        return _extract_mcp_result(raw_result)
+
+    def dispatch(self, name: str, arguments: dict[str, Any]) -> Any:
+        """Dispatch an allowlisted Session Console action."""
+        if not is_action_allowed(name, arguments, pinned_project_path=self._project_path):
+            raise ValueError(f"Action {name!r} is not allowed in Session Console")
+        if self._dispatcher is not None:
+            return self._dispatcher(name, arguments)
+        return self._default_dispatch(name, arguments)
+
+
+def serve_console(
+    *,
+    port: int = 0,
+    project_path: str | None = None,
+    open_browser: bool = True,
+    stop_event: threading.Event | None = None,
+) -> None:
+    """Run the standalone loopback Session Console until interrupted (or ``stop_event`` is set)."""
+    from . import state_store
+
+    set_default_persist = state_store.PERSIST_STATE_ENV not in os.environ
+    if set_default_persist:
+        os.environ[state_store.PERSIST_STATE_ENV] = "1"
+    waiter = stop_event if stop_event is not None else threading.Event()
+    try:
+        with ConsoleServer(port=port, project_path=project_path) as srv:
+            print(f"fLMCP Session Console running at {srv.url}", flush=True)
+            print("Press Ctrl+C to stop.", flush=True)
+            if open_browser:
+                try:
+                    webbrowser.open(srv.url)
+                except Exception:  # noqa: BLE001
+                    log.debug("Could not open browser for %s", srv.url, exc_info=True)
+            try:
+                while not waiter.wait(0.25):
+                    pass
+            except KeyboardInterrupt:
+                pass
+    finally:
+        if set_default_persist:
+            os.environ.pop(state_store.PERSIST_STATE_ENV, None)
+
+
+__all__ = [
+    "ALLOWED_COMPACT_ACTIONS",
+    "ALLOWED_FLAT_TOOLS",
+    "ConsoleServer",
+    "DEFAULT_HOST",
+    "DEFAULT_POLL_MS",
+    "MAX_BODY_BYTES",
+    "TOKEN_HEADER",
+    "collect_console_state",
+    "is_action_allowed",
+    "serve_console",
+]

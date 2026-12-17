@@ -36,6 +36,13 @@ _DEFAULT_CLIP_STRIDE = 80
 _DEFAULT_PPQ = 96
 _DEFAULT_CHANNEL_COLOR_BGR = 0x006A645C  # neutral FL gray-blue
 
+
+def default_target_version(*, dynamic: bool = False) -> tuple[int, int, int]:
+    """Return the ``(major, minor, patch)`` FL version tuple stamped on fresh ``.flp`` builds."""
+    ver = _DYNAMIC_FL_VERSION if dynamic else _DEFAULT_FL_VERSION
+    parts = [int(v) for v in ver.split(".")[:3]]
+    return (parts[0], parts[1], parts[2])
+
 # Canonical FL Studio 24.2–26 binary defaults extracted from FL's factory `Empty.flp`
 # so standalone `.flp` files open and render cleanly on FL Studio 2024–2026 without warnings.
 _FL_PROJ_237_DEFAULT = bytes.fromhex("538c412c4d85e440000000d290a2643f")
@@ -180,6 +187,7 @@ def _encode_grafted_channel(
     *,
     unicode: bool,
     target_version: tuple[int, ...] | None = None,
+    warnings_out: list[str] | None = None,
 ) -> bytes:
     """A channel carrying a Patch Mine plugin state (`patch_path` or `patch_graft`)."""
     from . import patch_mine  # lazy: patch_mine imports this module back
@@ -203,6 +211,10 @@ def _encode_grafted_channel(
         )
     elif not isinstance(graft, dict):
         raise ValueError("patch_graft must be an extract_channel_graft result object")
+    if warnings_out is not None:
+        for w in graft.get("warnings") or ():
+            if isinstance(w, str) and w and w not in warnings_out:
+                warnings_out.append(w)
     return patch_mine.build_grafted_channel_events(
         index,
         graft,
@@ -261,9 +273,19 @@ def _encode_channel_events(
     unicode: bool = True,
     beats_per_bar: float = 4.0,
     target_version: tuple[int, ...] | None = None,
+    auto_graft_factory: bool = False,
+    allow_version_bump: bool = False,
+    version_bumped: list[bool] | None = None,
+    warnings_out: list[str] | None = None,
 ) -> bytes:
     if spec.get("patch_path") is not None or spec.get("patch_graft") is not None:
-        return _encode_grafted_channel(index, spec, unicode=unicode, target_version=target_version)
+        return _encode_grafted_channel(
+            index,
+            spec,
+            unicode=unicode,
+            target_version=target_version,
+            warnings_out=warnings_out,
+        )
     kind = str(spec.get("kind", "sampler")).strip().lower()
     if kind in ("automation_clip", "automation"):
         from . import flp_automation  # lazy: flp_automation imports this module back
@@ -299,6 +321,56 @@ def _encode_channel_events(
     ch_type = _CHANNEL_KIND_TO_TYPE[kind]
     name = str(spec.get("name") or f"Channel {index + 1}").strip()
     plugin = str(spec.get("plugin") or "").strip()
+    if kind == "generator" and plugin:
+        graft: dict[str, Any] | None = None
+        if auto_graft_factory:
+            from . import factory_patches
+
+            raw_role = spec.get("role")
+            role_text = (
+                str(raw_role).strip()
+                if raw_role is not None and not isinstance(raw_role, bool)
+                else ""
+            )
+            raw_character = spec.get("character")
+            char_text = (
+                str(raw_character).strip()
+                if raw_character is not None and not isinstance(raw_character, bool)
+                else ""
+            )
+            eff_role = role_text or None
+            eff_character = char_text or eff_role
+            graft = factory_patches.load_factory_generator_graft(
+                plugin,
+                role=eff_role,
+                character=eff_character,
+                target_version=target_version,
+            )
+            if graft is None and allow_version_bump:
+                graft = factory_patches.load_factory_generator_graft(
+                    plugin,
+                    role=eff_role,
+                    character=eff_character,
+                    target_version=(26, 99, 99),
+                )
+                if graft is not None and version_bumped is not None:
+                    version_bumped.append(True)
+        if graft is not None:
+            grafted_spec = dict(spec)
+            grafted_spec["patch_graft"] = graft
+            grafted_spec["name"] = name
+            return _encode_grafted_channel(
+                index,
+                grafted_spec,
+                unicode=unicode,
+                target_version=target_version,
+                warnings_out=warnings_out,
+            )
+        if warnings_out is not None:
+            warnings_out.append(
+                f"Channel '{name}' (generator '{plugin}') has no .fst plugin state (ev 213) and will load "
+                "silent in FL Studio 2026; pass patch_path/patch_graft or index FL's factory presets with Patch Mine."
+            )
     sample_path = spec.get("sample_path")
     if sample_path is not None:
         sample_path = str(sample_path).strip()
@@ -881,6 +953,8 @@ def _build_fresh_flp_bytes(
     mixer_routes: list[dict[str, Any]] | None = None,
     time_sig_num: int | None = None,
     time_sig_den: int | None = None,
+    auto_graft_factory: bool = True,
+    warnings_out: list[str] | None = None,
 ) -> bytes:
     """Compile a valid standalone FL Studio 26 `.flp` binary from scratch.
 
@@ -896,16 +970,38 @@ def _build_fresh_flp_bytes(
     s_enc = flp_writer._encode_string
     body = bytearray()
 
-    # 1. Header metadata events (FL 24.2–26 UTF-16LE unicode mode, matching Empty.flp).
+    # 1. Resolve format version and encode channels (allowing FL 25+/26+ factory graft bump on fresh builds).
     from . import patch_mine
 
     chains = _resolve_mixer_chains(mixer_chains)
     slot_counts = {track: patch_mine._required_slots(graft["slots"]) for track, graft in chains.items()}
     dynamic = any(count > patch_mine._LEGACY_MAX_SLOTS for count in slot_counts.values())
-    version = _DYNAMIC_FL_VERSION if dynamic else _DEFAULT_FL_VERSION
-    clip_stride = 88 if dynamic else _DEFAULT_CLIP_STRIDE
+    target_version = default_target_version(dynamic=dynamic)
     song_mode = 1 if placements else 0
     beats_per_bar, ts_num, ts_den = resolve_time_signature(beats_per_bar, time_sig_num, time_sig_den)
+
+    # 2. Channels (ensure at least one Sampler channel if none specified).
+    ch_specs = list(channels) if channels else [{"name": "Sampler", "kind": "sampler", "mixer_track": 1}]
+    channel_buf = bytearray()
+    version_bumped: list[bool] = []
+    for idx, ch in enumerate(ch_specs):
+        channel_buf.extend(_encode_channel_events(
+            idx,
+            ch,
+            unicode=True,
+            beats_per_bar=beats_per_bar,
+            target_version=target_version,
+            auto_graft_factory=auto_graft_factory,
+            allow_version_bump=True,
+            version_bumped=version_bumped,
+            warnings_out=warnings_out,
+        ))
+    if version_bumped:
+        dynamic = True
+
+    # Emit header metadata events (FL 24.2–26 UTF-16LE unicode mode, matching Empty.flp).
+    version = _DYNAMIC_FL_VERSION if dynamic else _DEFAULT_FL_VERSION
+    clip_stride = 88 if dynamic else _DEFAULT_CLIP_STRIDE
     body.extend(enc(199, (version + "\0").encode("ascii")))  # FL_Version
     body.extend(enc(159, _DYNAMIC_FL_BUILD if dynamic else _DEFAULT_FL_BUILD))
     body.extend(enc(169, 7))
@@ -933,11 +1029,7 @@ def _build_fresh_flp_bytes(
     body.extend(enc(231, s_enc("Unsorted", True)))
     body.extend(enc(146, -1))
     body.extend(enc(216, b""))
-
-    # 2. Channels (ensure at least one Sampler channel if none specified).
-    ch_specs = list(channels) if channels else [{"name": "Sampler", "kind": "sampler", "mixer_track": 1}]
-    for idx, ch in enumerate(ch_specs):
-        body.extend(_encode_channel_events(idx, ch, unicode=True, beats_per_bar=beats_per_bar))
+    body.extend(channel_buf)
 
     # 3. Patterns + binary 24-byte notes.
     for pat in patterns:
@@ -1111,6 +1203,8 @@ def _patch_existing_flp_bytes(
     mixer_routes: list[dict[str, Any]] | None = None,
     replace_patterns: list[dict[str, Any]] | None = None,
     time_signature: tuple[int, int] | None = None,
+    auto_graft_factory: bool = True,
+    warnings_out: list[str] | None = None,
 ) -> bytes:
     """Enrich an existing `.flp` binary while preserving all untouched FL chunks verbatim.
 
@@ -1163,6 +1257,8 @@ def _patch_existing_flp_bytes(
                 new_body.extend(_encode_channel_events(
                     existing_ch_count + offset, ch, unicode=unicode,
                     beats_per_bar=beats_per_bar, target_version=version or None,
+                    auto_graft_factory=auto_graft_factory,
+                    warnings_out=warnings_out,
                 ))
             for pat in extra_patterns:
                 new_body.extend(_encode_pattern_events(pat, ppq=ppq, beats_per_bar=beats_per_bar, unicode=unicode))
@@ -1185,6 +1281,8 @@ def _patch_existing_flp_bytes(
             new_body.extend(_encode_channel_events(
                 existing_ch_count + offset, ch, unicode=unicode,
                 beats_per_bar=beats_per_bar, target_version=version or None,
+                auto_graft_factory=auto_graft_factory,
+                warnings_out=warnings_out,
             ))
         for pat in extra_patterns:
             new_body.extend(_encode_pattern_events(pat, ppq=ppq, beats_per_bar=beats_per_bar, unicode=unicode))
@@ -1349,6 +1447,7 @@ def build_flp(
     time_sig_num: int | None = None,
     time_sig_den: int | None = None,
     replace_patterns: list[dict[str, Any]] | None = None,
+    auto_graft_factory: bool = True,
 ) -> dict[str, Any]:
     """Build a new `.flp` from scratch or enrich an existing `.flp` copy-on-write.
 
@@ -1356,6 +1455,11 @@ def build_flp(
     `.fst`/`.flp`, optional `patch_channel_index` and `allow_newer`, or a pre-extracted
     `patch_graft`) or be `kind="automation_clip"` with envelope `points` and optional
     parameter link `target` (plus optional `formula` string, encoded as `ev 227`/`ev 230`).
+    When `auto_graft_factory=True` (default), bare `kind="generator"` specs with a
+    `plugin` name automatically graft an installed FL Studio factory `.fst` state (if
+    found) while preserving the caller's `name`, `color`, and `mixer_track`; if no
+    factory `.fst` is available, the legacy bare `ev 201` block is written and a
+    warning is appended to `warnings`.
     `mixer_chains` maps 0-based mixer track indices (0 = Master) to a mixer `.fst`/`.flp`
     path or an `extract_mixer_chain_graft` result; those tracks get the grafted FX slots
     and their `ev 225` parameters. Slots 10..24 require FL Studio 2026.2+ and
@@ -1395,6 +1499,7 @@ def build_flp(
         all_placements.extend(sec_clips)
         all_markers.extend(sec_markers)
 
+    build_warnings: list[str] = []
     if src_file is not None:
         if src_file.stat().st_size > flp_parser._MAX_BYTES:
             raise ValueError("source_path exceeds the 256 MiB FLP limit")
@@ -1415,6 +1520,8 @@ def build_flp(
             mixer_routes=mixer_routes,
             replace_patterns=replace_patterns,
             time_signature=(ts_num, ts_den) if explicit_sig else None,
+            auto_graft_factory=auto_graft_factory,
+            warnings_out=build_warnings,
         )
     else:
         if replace_patterns:
@@ -1436,6 +1543,8 @@ def build_flp(
             mixer_routes=mixer_routes,
             time_sig_num=ts_num,
             time_sig_den=ts_den,
+            auto_graft_factory=auto_graft_factory,
+            warnings_out=build_warnings,
         )
 
     # Mandatory round-trip parse verification before writing any bytes to disk.
@@ -1474,6 +1583,7 @@ def build_flp(
         "output_path": str(out_file),
         "bytes": len(built),
         "verified": summary,
+        "warnings": build_warnings,
         "hint": (
             "Preview verified via round-trip parse. Re-run with dry_run=False to write the `.flp`, "
             "then open it in FL Studio or render offline with `project_render`."

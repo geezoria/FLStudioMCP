@@ -84,10 +84,15 @@ result with a hint.
   `pPitch`, `pVelocity`, `pRelease`, `pFinePitch`, `pPan`, `pModX`, `pModY`,
   `pShift` and `pRepeat` are numbered 0 through 8. Repeat 7 and velocity 75
   round-tripped. The separate `getStepParam` accepts at most five arguments.
-* The track EQ’s mode-1 gain and frequency getters report dB and Hz during
-  the same callback as a write. Normalized gain 0, 0.5 and 1 correspond to
-  −18, 0 and +18 dB. Frequency is nonlinear. A request for −2.5 dB, 880 Hz and
-  bandwidth 0.62 read back as −2.5 dB, 879.97 Hz and 0.619995.
+* The track EQ’s mode-1 gain and frequency getters reported dB and Hz during
+  the same callback as a write on FL 26.1.7, whereas **FL 26.2.0 [build 5858]
+  lags `mixer.getEqGain`, `mixer.getEqFrequency` and `mixer.getEqBandwidth`
+  until the callback returns** (just like `mixer.setTrackVolume`). Normalized
+  gain 0, 0.5 and 1 correspond to −18, 0 and +18 dB; frequency follows
+  `f(x) = 10 + 159.9 * (101**x - 1)` over `[0, 1] -> [10 Hz, 16000 Hz]`
+  (verified to within 0.0002 Hz on 26.2.0.5858). The bridge detects lagged
+  probes (`probe(0.0) == probe(1.0)`) and uses the analytical inverse directly,
+  and `mixer_set_eq_band` performs a follow-up `mixer.getEQ` readback.
 * The piano-roll score’s `tsden` counts sixteenths per beat. Multiply
   `tsnum * tsden / 4` for quarters per bar. In 7/8, 6/8 and 3/4 a note at bar 1
   landed at 3.5, 3 and 3 quarters. Live round-trips covered slide, portamento,

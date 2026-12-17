@@ -21,11 +21,11 @@ def test_compact_preset_is_default_and_covers_all_tools(monkeypatch):
         all_names = {t.name for t in all_tools}
         all_chars = len(json.dumps([t.model_dump(mode="json", exclude_none=True) for t in all_tools]))
 
-        # Unset FLMCP_TOOLSETS must default to the 14-tool compact surface.
+        # Unset FLMCP_TOOLSETS must default to the 15-tool compact surface.
         monkeypatch.delenv("FLMCP_TOOLSETS", raising=False)
         async with Client(build_app()) as client:
             compact_tools = (await client.list_tools()).tools
-            assert len(compact_tools) == 14
+            assert len(compact_tools) == 15
             by_name = {t.name: t for t in compact_tools}
             compact_chars = len(json.dumps([t.model_dump(mode="json", exclude_none=True) for t in compact_tools]))
             # At least 88% smaller schema footprint than `all` (~6–7k vs ~70k+ tokens).
@@ -264,21 +264,21 @@ def test_compact_routers_dispatch_wave1_engines(monkeypatch, tmp_path):
     async def exercise():
         async with Client(build_app()) as client:
             tools = (await client.list_tools()).tools
-            assert len(tools) == 14
+            assert len(tools) == 15
             enums = {t.name: t.input_schema["properties"]["action"]["enum"]
                      for t in tools if t.name in COMPACT_ROUTER_NAMES}
             for router, action in [
                 ("fl_plugins", "patch_mine_index"), ("fl_plugins", "patch_mine_search"),
                 ("fl_audio", "synthesize_oneshot"), ("fl_audio", "transcribe_drums"),
                 ("fl_mixer", "fit_eq2_master"), ("fl_mixer", "analyze_sections"),
-                ("fl_project", "tx_begin"), ("fl_project", "tx_queue"), ("fl_project", "tx_preview"),
-                ("fl_project", "tx_commit"), ("fl_project", "tx_abort"),
+                ("fl_flp", "tx_begin"), ("fl_flp", "tx_queue"), ("fl_flp", "tx_preview"),
+                ("fl_flp", "tx_commit"), ("fl_flp", "tx_abort"),
                 ("fl_project", "load_status"), ("fl_project", "changed_flag"),
                 ("fl_project", "browser_navigate"), ("fl_project", "browser_select"), ("fl_project", "snap_mode"),
                 ("fl_transport", "step_edit"),
-                ("fl_project", "versions"), ("fl_project", "version_diff"),
-                ("fl_project", "version_rollback"), ("fl_project", "memory_get"),
-                ("fl_project", "memory_update"), ("fl_project", "flp_add_automation"),
+                ("fl_flp", "versions"), ("fl_flp", "version_diff"),
+                ("fl_flp", "version_rollback"), ("fl_flp", "memory_get"),
+                ("fl_flp", "memory_update"), ("fl_flp", "flp_add_automation"),
                 ("fl_project", "session_console"), ("fl_project", "run_benchmark"),
                 ("fl_piano_roll", "export_fsc"), ("fl_piano_roll", "import_fsc"),
             ]:
@@ -302,7 +302,7 @@ def test_compact_routers_dispatch_wave1_engines(monkeypatch, tmp_path):
 
             console = await call("fl_project", "session_console", {"project_path": str(flp)})
             assert console["ok"] is True and console["bridge"]["connected"] is False
-            assert console["tools"]["rollback"] == "fl_project"
+            assert console["tools"]["rollback"] == "fl_flp"
             assert console["tool_actions"]["rollback"] == "version_rollback"
             assert console["resource_uri"] == "ui://flmcp/session-console"
 

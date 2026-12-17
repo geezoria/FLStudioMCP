@@ -45,7 +45,7 @@ except ImportError:  # pragma: no cover - exercised only outside FL Studio
 # Configuration
 # ----------------------------------------------------------------------------
 
-BRIDGE_VERSION = "1.1.0"
+BRIDGE_VERSION = "1.2.0"
 PROTOCOL = 2
 MAX_COMMAND_BYTES = 16 * 1024 * 1024
 MAX_BATCH_ACTIONS = 32
@@ -214,9 +214,25 @@ def _read_command():
 
 
 def _write_json(path, data):
-    body = json.dumps(data, ensure_ascii=True, separators=(",", ":"))
-    with open(path, "w", encoding="utf-8") as output:
+    body = json.dumps(data, ensure_ascii=True, separators=(",", ":")) + "\n"
+    with open(path, "w", encoding="utf-8", newline="\n") as output:
         output.write(body)
+
+
+def _heartbeat_sync_telemetry():
+    changed_flag = (
+        _safe(general.getChangedFlag)
+        if general is not None and hasattr(general, "getChangedFlag")
+        else None
+    )
+    if isinstance(changed_flag, bool) or not isinstance(changed_flag, int):
+        changed_flag = None
+    telemetry = {"changed_flag": changed_flag}
+    if general is not None and hasattr(general, "getProjectTitle"):
+        title = _safe(general.getProjectTitle)
+        if isinstance(title, str):
+            telemetry["project_title"] = title
+    return telemetry
 
 
 def _bridge_status():
@@ -239,6 +255,7 @@ def _heartbeat_status():
     status = _bridge_status()
     if status["last_project_load"] is None:
         del status["last_project_load"]
+    status.update(_heartbeat_sync_telemetry())
     return status
 
 
@@ -301,12 +318,12 @@ def _poll_command():
     if "results" not in response:
         response["elapsed_ms"] = elapsed_ms
     try:
-        _pending_response = json.dumps(response, ensure_ascii=True, separators=(",", ":"))
+        _pending_response = json.dumps(response, ensure_ascii=True, separators=(",", ":")) + "\n"
     except Exception as e:
         _pending_response = json.dumps({
             "id": request_id, "ok": False, "error": "cannot serialize response: %s" % e,
             "elapsed_ms": elapsed_ms,
-        })
+        }) + "\n"
 
 
 def _run_bridge_tick():
@@ -318,7 +335,7 @@ def _run_bridge_tick():
         _poll_command()
         if _pending_response is not None:
             try:
-                with open(RESPONSE_FILE, "w", encoding="utf-8") as response_file:
+                with open(RESPONSE_FILE, "w", encoding="utf-8", newline="\n") as response_file:
                     response_file.write(_pending_response)
                 _pending_response = None
             except Exception as e:
@@ -1229,9 +1246,13 @@ def h_mixer_all_tracks(p):
         info = _mx_info(i)
         if layout:
             _mx_routing_and_slots(info, top, can_route)
-            info["master_send_level"] = (_safe(mixer.getRouteToLevel, i, 0)
-                                         if 0 in (info["sends"] or []) and hasattr(mixer, "getRouteToLevel")
-                                         else None)
+            send_levels = info.get("send_levels")
+            if isinstance(send_levels, dict) and "0" in send_levels:
+                info["master_send_level"] = send_levels["0"]
+            else:
+                info["master_send_level"] = (_safe(mixer.getRouteToLevel, i, 0)
+                                             if 0 in (info["sends"] or []) and hasattr(mixer, "getRouteToLevel")
+                                             else None)
             eq = _safe(h_mixer_get_eq, {"track": i}) or {}
             # A flat but retuned band is still a customized insert.
             eq_default = len(eq.get("bands", [])) == 3 and all(
@@ -1582,6 +1603,8 @@ def _mx_routing_and_slots(info, top, can_route):
                 sends.append(dst)
         else:
             info["sends"] = sends
+            if hasattr(mixer, "getRouteToLevel"):
+                info["send_levels"] = {str(dst): _safe(mixer.getRouteToLevel, tr, dst) for dst in sends}
     info["slots"] = [{"slot": s, "name": name, "enabled": _slot_enabled(tr, s)}
                      for s, name in sorted(_slot_names(tr).items())]
     info["slots_enabled"] = _bool_or_none(_safe(mixer.isTrackSlotsEnabled, tr))
@@ -1674,6 +1697,14 @@ def h_mixer_get_eq(p):
     return {"bands": bands, "band_count": band_count}
 
 
+def _eq_freq_position(hz):
+    """Exact inverse of FL Studio's built-in mixer EQ frequency law:
+    f(x) = 10 + 159.9 * (101**x - 1) over x in [0, 1] -> [10 Hz, 16000 Hz].
+    Verified on FL Studio 26.2 [build 5858] to within 0.0002 Hz across 10..16000 Hz."""
+    hz = max(10.0, min(16000.0, float(hz)))
+    return math.log(1.0 + (hz - 10.0) / 159.9) / math.log(101.0)
+
+
 def h_mixer_set_eq_band(p):
     tr = _mixer_track(p["track"])
     band = int(p["band"])
@@ -1707,11 +1738,21 @@ def h_mixer_set_eq_band(p):
             except TypeError:
                 return None
 
-        found = _bisect_control(frequency_at, float(p["freq_hz"]))
-        if found is None:
+        low = frequency_at(0.0)
+        high = frequency_at(1.0)
+        if low is None or high is None:
             mixer.setEqFrequency(tr, band, original_freq)
             return _unsupported("Setting mixer EQ in Hz", "mixer.getEqFrequency(track, band, 1)")
-        mixer.setEqFrequency(tr, band, found[0])
+        if abs(high - low) > 1e-6:
+            found = _bisect_control(frequency_at, float(p["freq_hz"]))
+            if found is None:
+                mixer.setEqFrequency(tr, band, original_freq)
+                return _unsupported("Setting mixer EQ in Hz", "mixer.getEqFrequency(track, band, 1)")
+            mixer.setEqFrequency(tr, band, found[0])
+        else:
+            # FL Studio 26.2+ lags mixer.getEqFrequency until after the callback ends,
+            # so probing 0.0 and 1.0 returns the same pre-edit Hz. Use FL's exact law.
+            mixer.setEqFrequency(tr, band, _eq_freq_position(p["freq_hz"]))
     elif p.get("frequency") is not None:
         mixer.setEqFrequency(tr, band, float(p["frequency"]))
     if p.get("gain_db") is not None:
@@ -1771,7 +1812,7 @@ def _param_value_string(param, idx, slot, ug):
 # --- real-unit values: "-6 dB", "2.5 kHz", "120 ms", "30%" ---------------------
 
 _AMOUNT_RE = re.compile(r"([-+]?(?:inf|∞|\d+(?:\.\d*)?|\.\d+))\s*([a-z%]*)")
-_RATIO_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*:\s*(\d+(?:\.\d+)?)\s*$")
+_RATIO_RE = re.compile(r"^\s*(\d+(?:\.\d*)?|\.\d+)\s*:\s*(\d+(?:\.\d*)?|\.\d+)\s*$")
 _PARAM_UNIT_RE = re.compile(r"[\[(]\s*([a-z%]+)\s*[\])]\s*$", re.I)
 _UNIT_BASE = {"khz": ("hz", 1000.0), "hz": ("hz", 1.0), "ms": ("s", 0.001), "s": ("s", 1.0),
               "sec": ("s", 1.0), "secs": ("s", 1.0), "seconds": ("s", 1.0),
@@ -1781,11 +1822,16 @@ _UNIT_BASE = {"khz": ("hz", 1000.0), "hz": ("hz", 1.0), "ms": ("s", 0.001), "s":
 
 def _parse_amount(text):
     """'-6.0 dB' -> (-6.0, 'db'), '2.5 kHz' -> (2500.0, 'hz'), '120 ms' -> (0.12, 's'),
-    '-inf dB' -> (-inf, 'db'). Units FL shows that aren't listed keep their own name.
-    None when the text has no number (e.g. "Off")."""
+    '1:4' -> (0.25, 'ratio'), '4:1' -> (4.0, 'ratio'), '-inf dB' -> (-inf, 'db').
+    Units FL shows that aren't listed keep their own name.
+    None when the text has no number (e.g. "Off") or a zero-denominator ratio."""
     if text is None:
         return None
     s = str(text).strip().lower().replace("−", "-").replace(",", ".")
+    ratio = _RATIO_RE.fullmatch(s)
+    if ratio:
+        left, right = map(float, ratio.groups())
+        return (left / right, "ratio") if right else None
     m = _AMOUNT_RE.search(s)
     if not m:
         return None

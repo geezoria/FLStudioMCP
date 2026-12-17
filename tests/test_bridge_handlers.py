@@ -714,6 +714,55 @@ def test_parse_amount_handles_units_and_infinity():
     assert parse("30%") == (30.0, "%")
     assert parse("-inf dB") == (float("-inf"), "db")
     assert parse("Off") is None
+    # MR1-M4: A:B ratios parse cleanly as (a / b, "ratio"), rejecting zero denominator.
+    assert parse("1:4") == (0.25, "ratio")
+    assert parse("4:1") == (4.0, "ratio")
+    assert parse(" 1 : 4.0 ") == (0.25, "ratio")
+    assert parse("2.5 : 1") == (2.5, "ratio")
+    assert parse("1:0") is None
+    assert parse("4:0.0") is None
+
+
+def test_set_param_value_parses_ab_ratio_accurately_on_fruity_limiter(monkeypatch):
+    # Simulates Fruity Limiter Comp Ratio: 0.0 -> "1:10.0", 0.5 -> "1:1.0", 1.0 -> "20.0:1".
+    def display(v):
+        if v < 0.5:
+            denom = 10.0 - 18.0 * v  # 0.0 -> 10.0, 0.5 -> 1.0
+            return f"1:{denom:.1f}"
+        num = 1.0 + 38.0 * (v - 0.5)  # 0.5 -> 1.0, 1.0 -> 20.0
+        return f"{num:.1f}:1"
+
+    state = _fake_param(monkeypatch, display)
+    monkeypatch.setattr(bridge.plugins, "getParamName", lambda *a: "Comp ratio")
+
+    # Expansion target "1:4" must land on "1:4.0" (NOT "1:10.0"!).
+    r_exp = bridge._execute("plugins.setParamValue", {
+        "index": 1, "slot": 0, "location": "mixer", "param": 9, "target": "1:4",
+    })
+    assert r_exp["verified"] is True
+    assert r_exp["clamped"] is False
+    assert r_exp["value_string"] == "1:4.0"
+    assert abs(state["v"] - (1.0 / 3.0)) < 0.01
+    assert bridge._execute("plugins.getParam", {
+        "index": 1, "slot": 0, "location": "mixer", "param": 9, "target": "1:4",
+    })["verified"] is True
+
+    # Compression target "4:1" must land on "4.0:1".
+    r_comp = bridge._execute("plugins.setParamValue", {
+        "index": 1, "slot": 0, "location": "mixer", "param": 9, "target": "4:1",
+    })
+    assert r_comp["verified"] is True
+    assert r_comp["clamped"] is False
+    assert r_comp["value_string"] == "4.0:1"
+    assert bridge._execute("plugins.getParam", {
+        "index": 1, "slot": 0, "location": "mixer", "param": 9, "target": "4:1",
+    })["verified"] is True
+
+    # Zero-denominator ratio "1:0" raises ValueError cleanly.
+    with pytest.raises(ValueError, match="target must be a number"):
+        bridge._HANDLERS["plugins.setParamValue"]({
+            "index": 1, "slot": 0, "location": "mixer", "param": 9, "target": "1:0",
+        })
 
 
 def _fake_param(monkeypatch, display):
@@ -944,6 +993,39 @@ def test_eq_real_units_readback_and_normalized_compatibility(monkeypatch):
     monkeypatch.setattr(m, "getEqFrequency", lambda t, b: state["frequency"])
     r = bridge._execute("mixer.setEQBand", {"track": 0, "band": 2, "freq_hz": 440})
     assert r["ok"] is False and state == before
+
+
+def test_set_eq_band_handles_fl262_lagged_readback(monkeypatch):
+    """FL Studio 26.2 [build 5858] lags mixer.getEq* getters until the callback ends."""
+    m = bridge.mixer
+    committed = {"gain": 0.5, "frequency": 0.0881500244140625, "bandwidth": 0.26702880859375}
+    pending = dict(committed)
+
+    def freq_law(x):
+        return 10.0 + 159.9 * (101.0 ** x - 1.0)
+
+    monkeypatch.setattr(m, "getEqBandCount", lambda: 3)
+    # Getters return `committed` (stale during the callback), setters stage into `pending`.
+    monkeypatch.setattr(m, "setEqGain", lambda t, b, v: pending.__setitem__("gain", v), raising=False)
+    monkeypatch.setattr(m, "setEqFrequency", lambda t, b, v: pending.__setitem__("frequency", v), raising=False)
+    monkeypatch.setattr(m, "setEqBandwidth", lambda t, b, v: pending.__setitem__("bandwidth", v), raising=False)
+    monkeypatch.setattr(m, "getEqGain", lambda t, b, mode=0: committed["gain"] * 36 - 18 if mode else committed["gain"])
+    monkeypatch.setattr(m, "getEqFrequency", lambda t, b, mode=0: freq_law(committed["frequency"]) if mode else committed["frequency"])
+    monkeypatch.setattr(m, "getEqBandwidth", lambda t, b: committed["bandwidth"])
+
+    bridge._execute("mixer.setEQBand", {"track": 1, "band": 0, "gain_db": -2.5, "freq_hz": 880.0, "bandwidth": 0.62})
+    # Callback finished -> FL commits the staged EQ values for the next callback.
+    committed.update(pending)
+    after = bridge._execute("mixer.getEQ", {"track": 1})["bands"][0]
+    assert after["gain_db"] == pytest.approx(-2.5, abs=1e-4)
+    assert after["freq_hz"] == pytest.approx(880.0, abs=0.05)
+    assert after["bandwidth"] == pytest.approx(0.62, abs=1e-4)
+
+    # Edge clamps (below 10 Hz / above 16000 Hz) stay cleanly within [0.0, 1.0].
+    assert bridge._eq_freq_position(10.0) == pytest.approx(0.0, abs=1e-9)
+    assert bridge._eq_freq_position(16000.0) == pytest.approx(1.0, abs=1e-9)
+    assert bridge._eq_freq_position(5.0) == 0.0
+    assert bridge._eq_freq_position(24000.0) == 1.0
 
 
 def test_time_signature_uses_native_setters(monkeypatch):
@@ -1512,3 +1594,67 @@ def test_playlist_add_marker_falls_back_to_rec_ppb_and_4_4_on_fl2024(monkeypatch
         bridge._execute("playlist.addMarker", {"position_bars": -1, "name": "Bad"})
     with pytest.raises(ValueError, match="position_bars"):
         bridge._execute("playlist.addMarker", {"position_bars": float("nan"), "name": "Bad"})
+
+
+def test_mixer_all_tracks_layout_emits_send_levels_and_degrades_without_get_route_to_level(monkeypatch):
+    """WR2-C1: Emit send_levels for active sends (0.0 sidechain vs >0 audio) and degrade cleanly on older FL."""
+    from fl_studio_mcp import mix_balance
+
+    names = ["Master", "Kick", "Bass", "Drum Bus"]
+    active_routes = {
+        (1, 0): 1,
+        (1, 2): 1,  # 0% sidechain from Kick -> Bass
+        (2, 0): 1,
+        (2, 3): 1,  # audio send from Bass -> Bus
+        (3, 0): 1,
+    }
+    route_levels = {
+        (1, 0): 0.8,
+        (1, 2): 0.0,
+        (2, 0): 0.8,
+        (2, 3): 0.55,
+        (3, 0): 0.8,
+    }
+
+    monkeypatch.setattr(bridge.mixer, "trackCount", lambda: 5)  # Master + 3 inserts + Current
+    monkeypatch.setattr(bridge.mixer, "getTrackName", lambda i: names[i])
+    monkeypatch.setattr(bridge.mixer, "getTrackColor", lambda _i: 0x636C71)
+    monkeypatch.setattr(bridge.mixer, "getTrackVolume", lambda _i, *a: 0.8 if not a else 0.0)
+    monkeypatch.setattr(bridge.mixer, "getTrackPan", lambda _i: 0.0)
+    monkeypatch.setattr(bridge.mixer, "getTrackStereoSep", lambda _i: 0.0)
+    monkeypatch.setattr(bridge.mixer, "isTrackMuted", lambda _i: False)
+    monkeypatch.setattr(bridge.mixer, "isTrackSolo", lambda _i: False)
+    monkeypatch.setattr(bridge.mixer, "isTrackArmed", lambda _i: False)
+    monkeypatch.setattr(bridge.mixer, "isTrackSlotsEnabled", lambda _i: True)
+    monkeypatch.setattr(bridge.mixer, "getRouteSendActive", lambda src, dst: active_routes.get((src, dst), 0))
+    monkeypatch.setattr(bridge.mixer, "getRouteToLevel", lambda src, dst: route_levels[(src, dst)], raising=False)
+    monkeypatch.setattr(bridge.plugins, "isValid", lambda *_a: False)
+    monkeypatch.setattr(bridge.mixer, "getEqBandCount", lambda: 3)
+    monkeypatch.setattr(bridge.mixer, "getEqGain", lambda _tr, _b, mode=0: 0.0 if mode else 0.5)
+    monkeypatch.setattr(bridge.mixer, "getEqBandwidth", lambda _tr, _b: 0.267)
+    monkeypatch.setattr(bridge.mixer, "getEqFrequency", lambda _tr, b, mode=0: (90, 1500, 8000)[b] if mode else 0.5)
+
+    layout = bridge._execute("mixer.allTracks", {"include_empty": True, "layout": True})
+    by_idx = {t["index"]: t for t in layout["tracks"]}
+
+    assert by_idx[0]["sends"] is None
+    assert "send_levels" not in by_idx[0]
+    assert by_idx[1]["sends"] == [0, 2]
+    assert by_idx[1]["send_levels"] == {"0": 0.8, "2": 0.0}
+    assert by_idx[1]["master_send_level"] == 0.8
+    assert by_idx[2]["sends"] == [0, 3]
+    assert by_idx[2]["send_levels"] == {"0": 0.8, "3": 0.55}
+
+    # mix_balance distinguishes 0% sidechain sends from audio sends directly from bridge payload.
+    audio_sends, sidechain_sends, has_routing = mix_balance._extract_track_routes(by_idx[1])
+    assert has_routing is True
+    assert audio_sends == [0]
+    assert sidechain_sends == [2]
+
+    # Degrade cleanly when getRouteToLevel is absent on older FL.
+    monkeypatch.delattr(bridge.mixer, "getRouteToLevel", raising=False)
+    layout_old = bridge._execute("mixer.allTracks", {"include_empty": True, "layout": True})
+    old_by_idx = {t["index"]: t for t in layout_old["tracks"]}
+    assert old_by_idx[1]["sends"] == [0, 2]
+    assert "send_levels" not in old_by_idx[1]
+    assert old_by_idx[1]["master_send_level"] is None

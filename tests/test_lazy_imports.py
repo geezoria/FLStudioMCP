@@ -57,6 +57,11 @@ def test_build_app_does_not_import_audio_deps():
         import fl_studio_mcp.fsc_scores
         import fl_studio_mcp.flp_automation
         import fl_studio_mcp.session_console
+        import fl_studio_mcp.musical_critique
+        import fl_studio_mcp.plugin_semantics
+        import fl_studio_mcp.agent_eval
+        import fl_studio_mcp.mix_balance
+        import fl_studio_mcp.console_server
         app_all = build_app()
         os.environ['FLMCP_TOOLSETS'] = 'compact'
         app_compact = build_app()
@@ -71,7 +76,7 @@ def test_build_app_does_not_import_audio_deps():
         assert not heavy, 'heavy deps imported at build time: %r' % heavy
         n = len(run(app_all.list_tools))
         nc = len(run(app_compact.list_tools))
-        assert n >= 200 and nc == 14, 'unexpected tool counts: all=%d compact=%d' % (n, nc)
+        assert n >= 200 and nc == 15, 'unexpected tool counts: all=%d compact=%d' % (n, nc)
         print('OK', n, nc)
         """
     )

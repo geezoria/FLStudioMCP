@@ -390,3 +390,105 @@ def test_apply_edit_validates_parameters():
         flp_writer.edit_param_names("explode")
     assert flp_writer.validate_edit_params("transpose_pattern", {"pattern": 1, "semitones": 2, "channel": 3}) == {
         "pattern": 1, "semitones": 2, "channel": [3]}
+
+
+def test_flp_writer_package_structure_loc_and_exports():
+    import importlib
+
+    assert hasattr(flp_writer, "__path__"), "fl_studio_mcp.flp_writer must be a package"
+    pkg_dir = Path(flp_writer.__file__).parent
+    assert Path(flp_writer.__file__).name == "__init__.py"
+    for sub in ("_events", "_clips", "_notes", "_diff"):
+        mod = importlib.import_module(f"fl_studio_mcp.flp_writer.{sub}")
+        assert getattr(flp_writer, sub) is mod
+        assert (pkg_dir / f"{sub}.py").is_file()
+    for py_file in sorted(pkg_dir.glob("*.py")):
+        loc = len(py_file.read_text(encoding="utf-8").splitlines())
+        assert loc < 650, f"{py_file.name} has {loc} LOC (must be < 650)"
+    for name in (
+        "SURGICAL_OPS", "arrange_flp", "move_clips", "delete_clips", "duplicate_section",
+        "replace_pattern_notes", "transpose_pattern", "audit_flp", "diff_flp", "decode_full_notes",
+        "apply_edit", "validate_edit_params", "edit_param_names",
+        "_encode_event", "_encode_string", "_atomic_write", "_build_pattern_clip", "_build_channel_clip",
+        "_expand_placements", "_expand_markers", "_build_marker_events", "_replace_pattern_body",
+        "_pattern_note_payloads", "_resolve_asset_path", "_scan_project", "_diff_mixer_slots",
+    ):
+        assert hasattr(flp_writer, name), f"Missing flp_writer export: {name}"
+
+
+def test_wr2_m1_flp_writer_facade_monkeypatch_parity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Monkeypatching `flp_writer.{apply_edit,flp_parser,_verify,_edit_arrangement}` takes effect."""
+    src = _song(tmp_path)
+
+    # 1. Patching flp_writer.apply_edit intercepts all 5 file-level surgical edit wrappers.
+    seen_ops: list[str] = []
+    real_apply = flp_writer.apply_edit
+
+    def _spy_apply(data: bytes, op: str, params: dict, *, beats_per_bar: float = 4.0):
+        seen_ops.append(op)
+        return real_apply(data, op, params, beats_per_bar=beats_per_bar)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(flp_writer, "apply_edit", _spy_apply)
+        flp_writer.move_clips(src, tmp_path / "m.flp", pattern=1, delta_bars=1, dry_run=True)
+        flp_writer.delete_clips(src, tmp_path / "d.flp", pattern=1, dry_run=True)
+        flp_writer.duplicate_section(src, tmp_path / "dup.flp", start_bar=1, end_bar=2, dest_bar=5, dry_run=True)
+        flp_writer.replace_pattern_notes(src, tmp_path / "r.flp", pattern=2, name="Bass 2", dry_run=True)
+        flp_writer.transpose_pattern(src, tmp_path / "t.flp", pattern=2, semitones=2, dry_run=True)
+    assert seen_ops == [
+        "move_clips", "delete_clips", "duplicate_section", "replace_pattern_notes", "transpose_pattern",
+    ]
+
+    # 2. Patching flp_writer._edit_arrangement takes effect in clip edit transforms.
+    arr_calls: list[int] = []
+    real_edit_arr = flp_writer._edit_arrangement
+
+    def _spy_edit_arr(data: bytes, *, arrangement_index: int, clip_fn, marker_fn=None):
+        arr_calls.append(arrangement_index)
+        return real_edit_arr(data, arrangement_index=arrangement_index, clip_fn=clip_fn, marker_fn=marker_fn)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(flp_writer, "_edit_arrangement", _spy_edit_arr)
+        flp_writer.move_clips(src, tmp_path / "m2.flp", pattern=1, delta_bars=1, dry_run=True)
+        flp_writer.delete_clips(src, tmp_path / "d2.flp", pattern=1, dry_run=True)
+        flp_writer.duplicate_section(src, tmp_path / "dup2.flp", start_bar=1, end_bar=2, dest_bar=5, dry_run=True)
+    assert arr_calls == [0, 0, 0]
+
+    # 3. Patching flp_writer._verify takes effect in arrange_flp, replace_pattern_notes, and transpose_pattern.
+    verify_calls = 0
+    real_verify = flp_writer._verify
+
+    def _spy_verify(rebuilt: bytes):
+        nonlocal verify_calls
+        verify_calls += 1
+        return real_verify(rebuilt)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(flp_writer, "_verify", _spy_verify)
+        flp_writer.arrange_flp(src, tmp_path / "a.flp", markers=[{"name": "Hook", "bar": 3}], dry_run=True)
+        flp_writer.replace_pattern_notes(src, tmp_path / "r2.flp", pattern=2, name="Bass 2", dry_run=True)
+        flp_writer.transpose_pattern(src, tmp_path / "t2.flp", pattern=2, semitones=2, dry_run=True)
+    assert verify_calls == 3
+
+    # 4. Patching flp_writer.flp_parser takes effect in diff_flp, arrange_flp, and transpose_pattern.
+    inspect_calls: list[str] = []
+
+    class _ProxyParser:
+        def __getattr__(self, name: str):
+            return getattr(flp_parser, name)
+
+        def inspect_flp(self, p):
+            inspect_calls.append("inspect_flp")
+            return flp_parser.inspect_flp(p)
+
+        def _inspect(self, raw):
+            inspect_calls.append("_inspect")
+            return flp_parser._inspect(raw)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(flp_writer, "flp_parser", _ProxyParser())
+        flp_writer.diff_flp(src, src)
+        flp_writer.arrange_flp(src, tmp_path / "a2.flp", markers=[{"name": "Hook", "bar": 3}], dry_run=True)
+        flp_writer.transpose_pattern(src, tmp_path / "t3.flp", pattern=2, semitones=2, dry_run=True)
+    assert inspect_calls.count("inspect_flp") >= 2
+    assert inspect_calls.count("_inspect") >= 4
