@@ -221,39 +221,37 @@ def save_learned_profile(
         return {**entry, "persisted": False}
 
     eff_dir = _coerce_base_dir(base_dir)
-    status, existing = state_store.load_state_status(LEARNED_PROFILES_NAMESPACE, base_dir=eff_dir)
-    if status == "io_error":
-        log.warning("Skipping learned plugin profile write for %r due to transient state read error", canonical_name)
-        return {**entry, "persisted": False}
+    saved_entry: dict[str, Any] = dict(entry)
 
-    profiles: dict[str, dict[str, Any]] = {}
-    if status == "ok" and isinstance(existing, dict) and isinstance(existing.get("profiles"), dict):
-        for k, v in existing["profiles"].items():
-            if isinstance(k, str) and isinstance(v, dict):
-                profiles[k] = dict(v)
+    def _merge(existing: dict[str, Any] | None) -> dict[str, Any]:
+        profiles: dict[str, dict[str, Any]] = {}
+        if isinstance(existing, dict) and isinstance(existing.get("profiles"), dict):
+            for k, v in existing["profiles"].items():
+                if isinstance(k, str) and isinstance(v, dict):
+                    profiles[k] = dict(v)
 
-    # Deduplicate any older key mapping to the same compact_key, merging aliases.
-    merged_aliases = list(aliases)
-    for old_k in list(profiles):
-        old_v = profiles[old_k]
-        old_ck = str(old_v.get("compact_key") or _compact_plugin_key(str(old_v.get("canonical_name") or old_k)))
-        if old_ck == compact_key:
-            for al in old_v.get("aliases") or ():
-                if isinstance(al, str) and al and al != canonical_name and al not in merged_aliases:
-                    merged_aliases.append(al)
-            if old_k != canonical_name:
-                profiles.pop(old_k, None)
+        merged_aliases = list(aliases)
+        for old_k in list(profiles):
+            old_v = profiles[old_k]
+            old_ck = str(old_v.get("compact_key") or _compact_plugin_key(str(old_v.get("canonical_name") or old_k)))
+            if old_ck == compact_key:
+                for al in old_v.get("aliases") or ():
+                    if isinstance(al, str) and al and al != canonical_name and al not in merged_aliases:
+                        merged_aliases.append(al)
+                if old_k != canonical_name:
+                    profiles.pop(old_k, None)
 
-    entry["aliases"] = merged_aliases
-    profiles[canonical_name] = entry
+        saved_entry["aliases"] = merged_aliases
+        profiles[canonical_name] = dict(saved_entry)
+        return {"profiles": profiles}
 
-    written = state_store.save_state(
+    written = state_store.update_state(
         LEARNED_PROFILES_NAMESPACE,
-        {"profiles": profiles},
+        _merge,
         base_dir=eff_dir,
         schema_version=1,
     )
-    return {**entry, "persisted": written is not None}
+    return {**saved_entry, "persisted": written is not None}
 
 
 def clear_learned_profiles(*, base_dir: Path | str | None = None) -> bool:

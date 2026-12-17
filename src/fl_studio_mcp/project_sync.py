@@ -1151,6 +1151,7 @@ class ProjectSyncTracker:
         fl_running: bool | None = None,
         fl_title: str | None = None,
         reopen_fn: Callable[[Path], Any] | None = None,
+        allow_restart: bool = False,
     ) -> dict[str, Any]:
         """Reopen ``flp_path`` in FL Studio when safe, or return crisp Windows manual-reload steps."""
         path = _guard_project_path(flp_path)
@@ -1263,6 +1264,48 @@ class ProjectSyncTracker:
                 "reload_guidance": guidance,
                 "sync": sync,
                 "hint": str(hint),
+            }
+
+        # Opt-in Windows safe clean-restart path (refuses if FL has unsaved edits or modal dialogs).
+        if sys.platform == "win32" and running and allow_restart:
+            try:
+                res = (
+                    reopen_fn(path)
+                    if reopen_fn is not None
+                    else fl_windows.relaunch_fl_project_safely(path, allow_restart=True)
+                )
+            except Exception as exc:  # noqa: BLE001 - report structured error
+                res = {"ok": False, "reloaded": False, "error": f"{type(exc).__name__}: {exc}"}
+            if isinstance(res, dict) and res.get("ok") and res.get("reloaded"):
+                self.mark_reloaded(path, fl_title=fl_title)
+                sync = self.get_sync_status(path, fl_running=True, fl_title=fl_title)
+                return {
+                    "ok": True,
+                    "reloaded": True,
+                    "restarted": bool(res.get("restarted", True)),
+                    "manual_reload_required": False,
+                    "project_path": str(path),
+                    "project_name": pname,
+                    "reopen_result": res,
+                    "sync": sync,
+                    "hint": f"Clean-restarted FL Studio on '{pname}' and synced the live baseline.",
+                }
+            guidance = _build_reload_guidance(path, fl_running=running)
+            sync = self.get_sync_status(path, fl_running=running, fl_title=fl_title)
+            return {
+                "ok": False,
+                "reloaded": False,
+                "manual_reload_required": True,
+                "error": str((res.get("error") if isinstance(res, dict) else None) or "restart_refused"),
+                "project_path": str(path),
+                "project_name": pname,
+                "reopen_result": res if isinstance(res, dict) else {"ok": False},
+                "reload_guidance": guidance,
+                "sync": sync,
+                "hint": str(
+                    (res.get("hint") if isinstance(res, dict) else None)
+                    or f"Clean restart was not performed for '{pname}'; reload manually via File -> Recent files."
+                ),
             }
 
         # Windows while FL Studio is running, or platforms without auto-reopen: never spawn a duplicate instance.
@@ -1433,12 +1476,14 @@ def execute_reload_handoff(
     fl_running: bool | None = None,
     fl_title: str | None = None,
     reopen_fn: Callable[[Path], Any] | None = None,
+    allow_restart: bool = False,
 ) -> dict[str, Any]:
     return get_sync_tracker().execute_reload_handoff(
         flp_path,
         fl_running=fl_running,
         fl_title=fl_title,
         reopen_fn=reopen_fn,
+        allow_restart=allow_restart,
     )
 
 

@@ -123,8 +123,10 @@ def test_idle_ping_echo_and_heartbeat(idle):
     assert resp["elapsed_ms"] >= 0
     assert not list(idle.SCRIPT_DIR.glob("*.tmp"))
     heartbeat = _read(idle.HEARTBEAT_FILE)
-    assert {"bridge_version", "protocol", "api_version", "fl_version", "pid",
-            "last_id", "idle_calls", "midi_wakes", "automation", "ts"} == heartbeat.keys()
+    base_keys = {"bridge_version", "protocol", "api_version", "fl_version", "pid",
+                 "last_id", "idle_calls", "midi_wakes", "automation", "ts", "changed_flag"}
+    assert base_keys <= set(heartbeat.keys())
+    assert set(heartbeat.keys()) <= (base_keys | {"project_title"})
     assert heartbeat["pid"] == os.getpid()
     assert abs(heartbeat["ts"] - time.time()) < 2
 

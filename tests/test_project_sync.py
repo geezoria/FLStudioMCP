@@ -1720,3 +1720,45 @@ def test_sync_tracker_case_insensitive_lookup_after_linux_to_win32_switch(
     status = tracker.get_sync_status(flp, fl_running=True, fl_title="MixedCase.flp - FL Studio 2026")
     assert status["state"] == "disk_ahead"
     assert status["disk_version_id"] == "v0002"
+
+
+def test_execute_reload_handoff_windows_opt_in_clean_restart(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Opt-in allow_restart=True delegates to relaunch_fl_project_safely and syncs on success."""
+    tracker = project_sync.ProjectSyncTracker()
+    flp = _write_flp(tmp_path / "RestartMe.flp", b"flp-v1")
+    monkeypatch.setattr(project_sync.sys, "platform", "win32")
+    monkeypatch.setattr(fl_windows.sys, "platform", "win32")
+    tracker.record_live_baseline(flp, version_id="v0001", fl_title="RestartMe.flp - FL Studio 2026")
+    _write_flp(flp, b"flp-v2-updated")
+    tracker.record_disk_commit(flp, version_id="v0002", summary="added drums")
+
+    # 1) Refusal when dirty -> stays disk_ahead, ok=False.
+    monkeypatch.setattr(
+        fl_windows,
+        "relaunch_fl_project_safely",
+        lambda p, **kw: {"ok": False, "reloaded": False, "error": "unsaved_edits_in_fl", "hint": "Save first."},
+    )
+    refused = tracker.execute_reload_handoff(
+        flp, fl_running=True, fl_title="RestartMe.flp* - FL Studio 2026", allow_restart=True,
+    )
+    assert refused["ok"] is False
+    assert refused["reloaded"] is False
+    assert refused["error"] == "unsaved_edits_in_fl"
+    assert refused["manual_reload_required"] is True
+
+    # 2) Clean restart succeeds -> marks reloaded and returns in_sync!
+    monkeypatch.setattr(
+        fl_windows,
+        "relaunch_fl_project_safely",
+        lambda p, **kw: {"ok": True, "reloaded": True, "restarted": True, "project_path": str(p), "pid": 4242},
+    )
+    ok_res = tracker.execute_reload_handoff(
+        flp, fl_running=True, fl_title="RestartMe.flp - FL Studio 2026", allow_restart=True,
+    )
+    assert ok_res["ok"] is True
+    assert ok_res["reloaded"] is True
+    assert ok_res["restarted"] is True
+    assert ok_res["manual_reload_required"] is False
+    assert ok_res["sync"]["state"] == "in_sync"
