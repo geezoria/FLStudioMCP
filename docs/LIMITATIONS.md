@@ -227,16 +227,17 @@ Legacy placeholders for unavailable operations can be enabled with `FLMCP_TOOLSE
   ambiguous name requires selecting the intended script by hand.
 - If a trigger succeeds but the script times out, inspect the piano roll before
   retrying. The server discards the pending queue and cannot confirm the edit.
-- ✅ / ⚠️ **macOS**: with Accessibility permission (`AXIsProcessTrusted`) and FL
-  Studio frontmost, fLMCP attempts a **deterministic macOS Accessibility (AX)
-  named-menu trigger** (`method="ax_menu_named"`, `deterministic=True`) that
-  locates and clicks `ComposeWithLLM` directly in FL's menu hierarchy without
-  relying on whichever script ran last. If FL's AX hierarchy does not expose the
-  named menu item within the budget, it falls back to `Cmd+Opt+Y`
+- ✅ / ⚠️ **macOS**: with Accessibility permission (`AXIsProcessTrusted`), an unlocked desktop session, and FL
+  Studio frontmost, fLMCP attempts a named Accessibility menu lookup
+  (`method="ax_menu_named"`, `deterministic=True`) and falls back to `Cmd+Opt+Y`
   (`method="hotkey_last_script"`, `deterministic=False`), which repeats the last
   run script (run *Tools → Scripts → ComposeWithLLM* once if another script ran
-  last). When Accessibility permission or focus prevents triggering, the queue is
-  preserved for a manual menu run.
+  last). Note: on FL Studio 2026 macOS (`OsxFL` / `MacVclCocoa_x64`), FL exposes
+  `0` `AXWindow` elements and only `Apple / FL Studio / Edit` in the macOS menu
+  bar, so `Cmd+Opt+Y` is the active trigger path while window/dialog inspection
+  uses CoreGraphics (`CGWindowListCopyWindowInfo`). When Accessibility permission,
+  screen lock, or focus prevents triggering, the queue is preserved for a manual
+  menu run.
 - Live note and generator times follow the active score’s base meter. An
   individual note can carry FL’s slide, portamento, color, cutoff, resonance,
   fine pitch, release and mute flags. Per-marker mid-song meter changes are

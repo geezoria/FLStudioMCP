@@ -357,12 +357,12 @@ async def plugins(c: Check, seen: dict[str, dict]) -> None:
                        {"index": idx, "param": first["idx"], "value": first["value"]})
 
 
-async def piano_roll(c: Check, channel: int) -> None:
+async def piano_roll(c: Check, channel: int) -> bool:
     before = await c.call("pattern_current")
     created = await c.expect("pattern_create", name="fLMCP check")
     pattern = created.get("index")
     if not pattern:
-        return
+        return True
     await c.expect("pattern_set_color", index=pattern, color="#AA33CC")
     await c.expect("pattern_set_length", index=pattern, bars=2)
     pr = {"channel": channel, "pattern": pattern}
@@ -371,7 +371,13 @@ async def piano_roll(c: Check, channel: int) -> None:
                                      {"midi": 64, "time_bars": 0.27, "duration_bars": 0.25}],
                               clear_first=True, **pr)
     state = original.get("state") or {}
-    if state:
+    if not state:
+        # Clear any queued scratch request so non-Piano-Roll checks below aren't blocked.
+        from fl_studio_mcp import file_bridge
+
+        file_bridge.clear_request_queue()
+        c.record("piano_roll (remaining script checks)", False, "skipped after trigger failure", "N/A")
+    else:
         bar = state["ppq"] * state["quarters_per_bar"]
         await c.expect("piano_roll_set_timeline_selection",
                        lambda d: (d["start_tick"], d["end_tick"]) == (round(bar / 4), round(bar * 3 / 4)),
@@ -386,24 +392,24 @@ async def piano_roll(c: Check, channel: int) -> None:
             if os.path.isfile(path):
                 await c.expect("piano_roll_import_midi", lambda d: _notes(d) == _notes(original),
                                path=path, clear_first=True, **pr)
-    await c.expect("piano_roll_edit_notes", lambda d: [n["midi"] for n in d["state"]["notes"] if n["slide"]] == [64],
-                   updates={"slide": True, "release": .75}, filters={"midi": 64}, **pr)
-    await c.expect("piano_roll_quantize", lambda d: (64, 0.25) in _notes(d), grid_bars=0.25, **pr)
-    await c.expect("piano_roll_add_chord", lambda d: len(_notes(d)) == 5,
-                   midi_notes=[48, 52, 55], time_bars=1, duration_bars=1, **pr)
-    await c.expect("piano_roll_add_arpeggio", lambda d: len(_notes(d)) == 8,
-                   midi_notes=[72, 76, 79], time_bars=1.5, step_bars=0.125, **pr)
-    await c.expect("piano_roll_transpose", lambda d: _notes(d)[0][0] == 50, semitones=2, **pr)
-    await c.expect("piano_roll_duplicate", lambda d: len(_notes(d)) == 11,
-                   source_time_bars=1, length_bars=0.5, dest_time_bars=3, **pr)
-    await c.expect("piano_roll_delete_notes", lambda d: len(_notes(d)) == 10,
-                   notes=[{"midi": 50, "time_bars": 3}], **pr)
-    await c.expect("piano_roll_humanize", lambda d: len(_notes(d)) == 10,
-                   timing_jitter_bars=0.005, velocity_jitter=0.1, **pr)
-    await c.expect("piano_roll_read", lambda d: len(_notes(d)) == 10, **pr)
-    await c.expect("gen_emit_chord_progression", lambda d: len(_notes(d)) > 0,
-                   channel=channel, pattern=pattern, clear_first=True)
-    await c.expect("piano_roll_clear", lambda d: _notes(d) == [], **pr)
+        await c.expect("piano_roll_edit_notes", lambda d: [n["midi"] for n in d["state"]["notes"] if n["slide"]] == [64],
+                       updates={"slide": True, "release": .75}, filters={"midi": 64}, **pr)
+        await c.expect("piano_roll_quantize", lambda d: (64, 0.25) in _notes(d), grid_bars=0.25, **pr)
+        await c.expect("piano_roll_add_chord", lambda d: len(_notes(d)) == 5,
+                       midi_notes=[48, 52, 55], time_bars=1, duration_bars=1, **pr)
+        await c.expect("piano_roll_add_arpeggio", lambda d: len(_notes(d)) == 8,
+                       midi_notes=[72, 76, 79], time_bars=1.5, step_bars=0.125, **pr)
+        await c.expect("piano_roll_transpose", lambda d: _notes(d)[0][0] == 50, semitones=2, **pr)
+        await c.expect("piano_roll_duplicate", lambda d: len(_notes(d)) == 11,
+                       source_time_bars=1, length_bars=0.5, dest_time_bars=3, **pr)
+        await c.expect("piano_roll_delete_notes", lambda d: len(_notes(d)) == 10,
+                       notes=[{"midi": 50, "time_bars": 3}], **pr)
+        await c.expect("piano_roll_humanize", lambda d: len(_notes(d)) == 10,
+                       timing_jitter_bars=0.005, velocity_jitter=0.1, **pr)
+        await c.expect("piano_roll_read", lambda d: len(_notes(d)) == 10, **pr)
+        await c.expect("gen_emit_chord_progression", lambda d: len(_notes(d)) > 0,
+                       channel=channel, pattern=pattern, clear_first=True)
+        await c.expect("piano_roll_clear", lambda d: _notes(d) == [], **pr)
     await c.expect("channel_set_step_sequence", index=channel, steps=[1, 0, 0, 0] * 4, pattern=pattern)
     await c.expect("pattern_select", index=pattern)
     await c.expect("channel_fill_steps", lambda d: d["steps"][:8] == [1, 0, 0, 0] * 2,
@@ -411,7 +417,11 @@ async def piano_roll(c: Check, channel: int) -> None:
     await c.expect("channel_set_step_param", index=channel, step=0, param="repeat", value=7)
     await c.expect("channel_get_step_params", lambda d: d["params"]["repeat"] == 7, index=channel, step=0)
     await c.expect("pattern_duplicate_data", index=pattern)
-    await c.expect("pattern_clear", index=pattern)
+    clear_res = await c.call("pattern_clear", index=pattern)
+    if clear_res.get("pending_confirmation"):
+        c.record("pattern_clear", False, "FL showed Confirm dialog (pending_confirmation)", "N/A")
+        return False
+    c.record("pattern_clear", bool(clear_res.get("ok") and "_error" not in clear_res), json.dumps(clear_res)[:100])
     steps = (await c.call("channel_get_step_sequence", index=channel, pattern=pattern)).get("steps") or []
     c.record("pattern_clear (steps gone)", not any(steps[:16]))
     clone = await c.expect("pattern_clone", index=pattern, new_name="fLMCP check copy")
@@ -424,6 +434,7 @@ async def piano_roll(c: Check, channel: int) -> None:
             c.record("pattern_delete", gone.get("soft_deleted") == index, json.dumps(gone)[:100])
     if before.get("index"):
         await c.expect("pattern_select", index=before["index"])
+    return True
 
 
 async def _eq(coro, field, value) -> bool:
@@ -722,71 +733,91 @@ async def audio_checks(c: Check) -> None:
 async def main(args: argparse.Namespace) -> int:
     os.environ["FLMCP_TOOLSETS"] = "all"
     os.environ.pop("FLMCP_DISABLE_TOOLS", None)
-    async with Client(build_app(), mode="legacy") as client:
-        c = Check(client)
-        ping = await c.call("fl_ping")
-        if "_error" in ping or not ping.get("midi_bridge", {}).get("online"):
-            print("FL Studio isn't reachable:", ping.get("_error") or ping)
-            print("Start FL with the fLMCP Bridge enabled; `python -m fl_studio_mcp doctor` explains why.")
-            return 2
-        started = time.monotonic()
-        if args.flp:
-            await c.expect("project_inspect_flp", lambda d: d["ppq"] > 0 and not d["warnings"], path=args.flp)
-            await c.expect(
-                "project_sync_status",
-                lambda d: d.get("ok") is True and d.get("state") in ("in_sync", "live_ahead", "disk_ahead", "diverged", "untracked"),
-                project_path=args.flp,
-            )
-        seen = await reads(c)
-        await v1_bridge_reads(c)
-        await c.expect("fl_batch", lambda d: len(d["results"]) == 2 and all(r["ok"] for r in d["results"]),
-                       actions=[{"action": "transport.status"}, {"action": "project.metadata"}])
-        await c.expect("mixer_apply_chain", lambda d: bool(d["plan"]), track=1, chain="vocal_clean")
-        await c.expect("mixer_gain_stage", lambda d: d["dry_run"], listen_seconds=1)
-        await c.expect(
-            "gen_analyze_musical_context",
-            lambda d: d.get("ok") and "key" in d,
-            notes=[
-                {"midi": 57, "time_bars": 0.0, "duration_bars": 1.0},
-                {"midi": 60, "time_bars": 0.0, "duration_bars": 1.0},
-                {"midi": 64, "time_bars": 0.0, "duration_bars": 1.0},
-            ],
-            bars=2,
-        )
-        with tempfile.TemporaryDirectory(prefix="flmcp-flp-check-") as td:
-            await c.expect(
-                "project_flp_build",
-                lambda d: d.get("ok") and d.get("dry_run") is True,
-                output_path=os.path.join(td, "smoke.flp"),
-                tempo=130.0,
-                channels=[{"name": "Lead", "kind": "generator", "plugin": "3x Osc"}],
-                patterns=[{"index": 1, "name": "Main", "notes": [{"midi": 60, "time_bars": 0.0, "duration_bars": 0.5}]}],
-                sections=[{"name": "A", "bars": 2, "patterns": [1]}],
-                dry_run=True,
-            )
-        if args.v11:
-            await v11_checks(c)
-        if args.audio:
-            await audio_checks(c)
-        if args.write:
-            await mixing_roundtrip(c)
-            await writes(c, seen)
-            channel = args.channel
-            if channel is None:
-                plugin = next((x for x in seen["channel_all"].get("channels", []) if x.get("type") == 2), None)
-                channel = plugin["index"] if plugin else 0
-            await piano_roll(c, channel)
-            await c.expect("playlist_select_tool", lambda d: d["tool_id"] == 1, tool="brush")
-            await c.expect("playlist_select_tool", lambda d: d["tool_id"] == 0,
-                           tool="pencil", label="playlist_select_tool (pencil)")
+    mac_bridge = None
+    if sys.platform == "darwin":
+        from fl_studio_mcp.bridge_client import get_client as _get_bridge
+        from fl_studio_mcp.midi_wake import CoreMidiVirtualSource
 
-    counts = {s: sum(1 for r in c.results if r[0] == s) for s in ("PASS", "FAIL", "N/A")}
-    print(f"\n{counts['PASS']} passed, {counts['FAIL']} failed, {counts['N/A']} not supported by this FL "
-          f"in {time.monotonic() - started:.0f} s")
-    for status, name, detail in c.results:
-        if status == "FAIL":
-            print(f"  FAIL {name}: {detail}")
-    return 1 if counts["FAIL"] else 0
+        mac_bridge = _get_bridge()
+        mac_bridge.prepare_wake()
+        if isinstance(mac_bridge._wake_sender, CoreMidiVirtualSource):
+            # FL Studio 26.2+ auto-attaches to a newly published virtual CoreMIDI source in ~0.3-0.6 s.
+            time.sleep(0.8)
+    try:
+        async with Client(build_app(), mode="legacy") as client:
+            c = Check(client)
+            ping = await c.call("fl_ping")
+            if sys.platform == "darwin" and ("_error" in ping or not ping.get("midi_bridge", {}).get("online")):
+                time.sleep(0.8)
+                ping = await c.call("fl_ping")
+            if "_error" in ping or not ping.get("midi_bridge", {}).get("online"):
+                print("FL Studio isn't reachable:", ping.get("_error") or ping)
+                print("Start FL with the fLMCP Bridge enabled; `python -m fl_studio_mcp doctor` explains why.")
+                return 2
+            started = time.monotonic()
+            if args.flp:
+                await c.expect("project_inspect_flp", lambda d: d["ppq"] > 0 and not d["warnings"], path=args.flp)
+                await c.expect(
+                    "project_sync_status",
+                    lambda d: d.get("ok") is True and d.get("state") in ("in_sync", "live_ahead", "disk_ahead", "diverged", "untracked"),
+                    project_path=args.flp,
+                )
+            seen = await reads(c)
+            await v1_bridge_reads(c)
+            await c.expect("fl_batch", lambda d: len(d["results"]) == 2 and all(r["ok"] for r in d["results"]),
+                           actions=[{"action": "transport.status"}, {"action": "project.metadata"}])
+            await c.expect("mixer_apply_chain", lambda d: bool(d["plan"]), track=1, chain="vocal_clean")
+            await c.expect("mixer_gain_stage", lambda d: d["dry_run"], listen_seconds=1)
+            await c.expect(
+                "gen_analyze_musical_context",
+                lambda d: d.get("ok") and "key" in d,
+                notes=[
+                    {"midi": 57, "time_bars": 0.0, "duration_bars": 1.0},
+                    {"midi": 60, "time_bars": 0.0, "duration_bars": 1.0},
+                    {"midi": 64, "time_bars": 0.0, "duration_bars": 1.0},
+                ],
+                bars=2,
+            )
+            with tempfile.TemporaryDirectory(prefix="flmcp-flp-check-") as td:
+                await c.expect(
+                    "project_flp_build",
+                    lambda d: d.get("ok") and d.get("dry_run") is True,
+                    output_path=os.path.join(td, "smoke.flp"),
+                    tempo=130.0,
+                    channels=[{"name": "Lead", "kind": "generator", "plugin": "3x Osc"}],
+                    patterns=[{"index": 1, "name": "Main", "notes": [{"midi": 60, "time_bars": 0.0, "duration_bars": 0.5}]}],
+                    sections=[{"name": "A", "bars": 2, "patterns": [1]}],
+                    dry_run=True,
+                )
+            if args.v11:
+                await v11_checks(c)
+            if args.audio:
+                await audio_checks(c)
+            if args.write:
+                await mixing_roundtrip(c)
+                await writes(c, seen)
+                channel = args.channel
+                if channel is None:
+                    plugin = next((x for x in seen["channel_all"].get("channels", []) if x.get("type") == 2), None)
+                    channel = plugin["index"] if plugin else 0
+                pr_ok = await piano_roll(c, channel)
+                if pr_ok:
+                    await c.expect("playlist_select_tool", lambda d: d["tool_id"] == 1, tool="brush")
+                    await c.expect("playlist_select_tool", lambda d: d["tool_id"] == 0,
+                                   tool="pencil", label="playlist_select_tool (pencil)")
+                else:
+                    c.record("playlist_select_tool", False, "skipped while FL Confirm dialog is pending", "N/A")
+
+        counts = {s: sum(1 for r in c.results if r[0] == s) for s in ("PASS", "FAIL", "N/A")}
+        print(f"\n{counts['PASS']} passed, {counts['FAIL']} failed, {counts['N/A']} not supported by this FL "
+              f"in {time.monotonic() - started:.0f} s")
+        for status, name, detail in c.results:
+            if status == "FAIL":
+                print(f"  FAIL {name}: {detail}")
+        return 1 if counts["FAIL"] else 0
+    finally:
+        if mac_bridge is not None:
+            mac_bridge.close()
 
 
 if __name__ == "__main__":

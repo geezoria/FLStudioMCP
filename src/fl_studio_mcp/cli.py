@@ -934,13 +934,13 @@ def cmd_doctor(a: argparse.Namespace) -> int:
                     )
         except OSError:
             pass
-        if sys.platform == "win32" and running:
+        if sys.platform in ("win32", "darwin") and running:
             from . import fl_windows
 
             if fl_windows.fl_welcome_wizard_open():
                 _info(
-                    "FL Studio's 'Welcome to FL Studio' startup window is open - "
-                    "dismiss it or open a project so MIDI controller scripts initialize."
+                    "FL Studio's startup modal / 'Welcome to FL Studio' window is open - "
+                    "dismiss it (Esc) or open a project so MIDI controller scripts initialize."
                 )
     elif not ts_val:
         problems += 1

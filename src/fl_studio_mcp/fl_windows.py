@@ -82,6 +82,157 @@ MAC_ACCESSIBILITY_SETTINGS_URL = (
     "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
 )
 _MAC_MODAL_TITLES = ("Recording", "Confirm", "Warning", "Error", "Save changes")
+_MAC_FL_OWNER_NAMES = ("OsxFL", "FL Studio", "FL Studio 2026", "FL Studio 2025", "FL Studio 2024")
+_MAC_WELCOME_TITLES = ("Welcome to FL Studio",)
+
+
+def _mac_cf_string_to_py(cf: Any, cf_str: Any) -> str | None:
+    if not cf_str:
+        return None
+    import ctypes
+
+    k_utf8 = 0x08000100
+    buf = ctypes.create_string_buffer(1024)
+    if cf.CFStringGetCString(cf_str, buf, len(buf), k_utf8):
+        return buf.value.decode("utf-8", errors="replace")
+    return None
+
+
+def _mac_screen_locked() -> bool:
+    """Return True when macOS reports `CGSSessionScreenIsLocked` on the active GUI session."""
+    if sys.platform != "darwin":
+        return False
+    try:
+        import ctypes
+
+        cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+        cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+        cg.CGSessionCopyCurrentDictionary.argtypes = []
+        cg.CGSessionCopyCurrentDictionary.restype = ctypes.c_void_p
+        cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+        cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+        cf.CFDictionaryGetValue.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        cf.CFDictionaryGetValue.restype = ctypes.c_void_p
+        cf.CFBooleanGetValue.argtypes = [ctypes.c_void_p]
+        cf.CFBooleanGetValue.restype = ctypes.c_bool
+        cf.CFRelease.argtypes = [ctypes.c_void_p]
+        cf.CFRelease.restype = None
+
+        session = cg.CGSessionCopyCurrentDictionary()
+        if not session:
+            return False
+        key = cf.CFStringCreateWithCString(None, b"CGSSessionScreenIsLocked", 0x08000100)
+        try:
+            if not key:
+                return False
+            val = cf.CFDictionaryGetValue(session, key)
+            return bool(val and cf.CFBooleanGetValue(val))
+        finally:
+            if key:
+                cf.CFRelease(key)
+            cf.CFRelease(session)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _mac_cg_fl_windows() -> list[dict[str, Any]]:
+    """Inspect on-screen FL Studio windows via CoreGraphics (`CGWindowListCopyWindowInfo`).
+
+    FL Studio's macOS GUI toolkit (`MacVclCocoa_x64`) exposes 0 `AXWindow` elements to
+    System Events, so CoreGraphics window metadata is used alongside Accessibility to
+    detect FL's main window, modal `Confirm`/`Recording` dialogs, and startup modals.
+    """
+    if sys.platform != "darwin":
+        return []
+    try:
+        import ctypes
+
+        cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+        cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+
+        k_utf8 = 0x08000100
+        k_on_screen = 1 << 0  # kCGWindowListOptionOnScreenOnly
+        k_exclude_desktop = 1 << 4  # kCGWindowListExcludeDesktopElements
+        k_int64 = 4  # kCFNumberSInt64Type
+        k_double = 6  # kCFNumberFloat64Type
+
+        cg.CGWindowListCopyWindowInfo.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+        cg.CGWindowListCopyWindowInfo.restype = ctypes.c_void_p
+        cf.CFArrayGetCount.argtypes = [ctypes.c_void_p]
+        cf.CFArrayGetCount.restype = ctypes.c_long
+        cf.CFArrayGetValueAtIndex.argtypes = [ctypes.c_void_p, ctypes.c_long]
+        cf.CFArrayGetValueAtIndex.restype = ctypes.c_void_p
+        cf.CFDictionaryGetValue.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        cf.CFDictionaryGetValue.restype = ctypes.c_void_p
+        cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+        cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+        cf.CFStringGetCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long, ctypes.c_uint32]
+        cf.CFStringGetCString.restype = ctypes.c_bool
+        cf.CFNumberGetValue.argtypes = [ctypes.c_void_p, ctypes.c_long, ctypes.c_void_p]
+        cf.CFNumberGetValue.restype = ctypes.c_bool
+        cf.CFRelease.argtypes = [ctypes.c_void_p]
+        cf.CFRelease.restype = None
+
+        win_list = cg.CGWindowListCopyWindowInfo(k_on_screen | k_exclude_desktop, 0)
+        if not win_list:
+            return []
+
+        key_names = (
+            b"kCGWindowOwnerName",
+            b"kCGWindowName",
+            b"kCGWindowOwnerPID",
+            b"kCGWindowLayer",
+            b"kCGWindowBounds",
+            b"Width",
+            b"Height",
+        )
+        keys = {name: cf.CFStringCreateWithCString(None, name, k_utf8) for name in key_names}
+        try:
+            def _cf_int(num_ref: Any) -> int:
+                if not num_ref:
+                    return 0
+                out = ctypes.c_int64()
+                return int(out.value) if cf.CFNumberGetValue(num_ref, k_int64, ctypes.byref(out)) else 0
+
+            def _cf_float(num_ref: Any) -> float:
+                if not num_ref:
+                    return 0.0
+                out = ctypes.c_double()
+                return float(out.value) if cf.CFNumberGetValue(num_ref, k_double, ctypes.byref(out)) else 0.0
+
+            results: list[dict[str, Any]] = []
+            count = cf.CFArrayGetCount(win_list)
+            for idx in range(count):
+                item = cf.CFArrayGetValueAtIndex(win_list, idx)
+                if not item:
+                    continue
+                owner = _mac_cf_string_to_py(cf, cf.CFDictionaryGetValue(item, keys[b"kCGWindowOwnerName"])) or ""
+                owner_cf = owner.casefold()
+                if not (owner_cf == "osxfl" or owner_cf.startswith("fl studio")):
+                    continue
+                name = _mac_cf_string_to_py(cf, cf.CFDictionaryGetValue(item, keys[b"kCGWindowName"])) or ""
+                pid = _cf_int(cf.CFDictionaryGetValue(item, keys[b"kCGWindowOwnerPID"]))
+                layer = _cf_int(cf.CFDictionaryGetValue(item, keys[b"kCGWindowLayer"]))
+                bounds = cf.CFDictionaryGetValue(item, keys[b"kCGWindowBounds"])
+                width = _cf_float(cf.CFDictionaryGetValue(bounds, keys[b"Width"])) if bounds else 0.0
+                height = _cf_float(cf.CFDictionaryGetValue(bounds, keys[b"Height"])) if bounds else 0.0
+                results.append({
+                    "pid": pid,
+                    "owner": owner,
+                    "name": name,
+                    "layer": layer,
+                    "width": width,
+                    "height": height,
+                })
+            return results
+        finally:
+            for k in keys.values():
+                if k:
+                    cf.CFRelease(k)
+            cf.CFRelease(win_list)
+    except Exception:  # noqa: BLE001
+        log.debug("CoreGraphics window enumeration failed on macOS", exc_info=True)
+        return []
 
 
 def macos_accessibility_trusted() -> bool:
@@ -103,10 +254,10 @@ def macos_accessibility_trusted() -> bool:
 
 
 def _mac_open_dialogs() -> list[str]:
-    if not macos_accessibility_trusted():
-        return []
-    title_checks = " or ".join(f'wName is "{t}"' for t in _MAC_MODAL_TITLES)
-    script = f"""
+    dialogs: list[str] = []
+    if macos_accessibility_trusted():
+        title_checks = " or ".join(f'wName is "{t}"' for t in _MAC_MODAL_TITLES)
+        script = f"""
 tell application "System Events"
     set matches to (application processes whose bundle identifier is "{MAC_FL_BUNDLE_ID}")
     if (count of matches) is 0 then return ""
@@ -146,13 +297,21 @@ tell application "System Events"
     return outLines as text
 end tell
 """
-    try:
-        res = subprocess.run(["/usr/bin/osascript", "-e", script], capture_output=True, text=True, timeout=1.5)
-    except (OSError, subprocess.TimeoutExpired):
-        return []
-    if res.returncode != 0:
-        return []
-    return [line.strip() for line in res.stdout.splitlines() if line.strip()]
+        try:
+            res = subprocess.run(["/usr/bin/osascript", "-e", script], capture_output=True, text=True, timeout=1.5)
+            if res.returncode == 0:
+                dialogs.extend(line.strip() for line in res.stdout.splitlines() if line.strip())
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    modal_lower = {t.casefold() for t in _MAC_MODAL_TITLES}
+    seen = {d.casefold() for d in dialogs}
+    for win in _mac_cg_fl_windows():
+        name = str(win.get("name") or "").strip()
+        if name and name.casefold() in modal_lower and name.casefold() not in seen:
+            dialogs.append(name)
+            seen.add(name.casefold())
+    return dialogs
 
 
 def _mac_answer_record_prompt(choice: int = NOTES_AND_AUTOMATION, wait: float = 1.0) -> str | None:
@@ -1092,6 +1251,15 @@ end tell
         except (OSError, subprocess.TimeoutExpired):
             log.debug("macOS piano roll diagnostics osascript failed", exc_info=True)
 
+    cg_wins = _mac_cg_fl_windows()
+    if cg_wins:
+        fl_window_found = True
+        if not piano_roll_visible:
+            pr_cf = PIANO_ROLL_TITLE.casefold()
+            if any(pr_cf in str(w.get("name") or "").casefold() for w in cg_wins):
+                piano_roll_visible = True
+    screen_locked = _mac_screen_locked()
+
     out: dict[str, Any] = {
         "platform": "darwin",
         "fl_window_found": fl_window_found,
@@ -1100,13 +1268,21 @@ end tell
         "frontmost_app": frontmost_app,
         "frontmost_bundle": frontmost_bundle,
         "fl_frontmost": fl_frontmost,
+        "screen_locked": screen_locked,
         "open_dialogs": dialogs,
-        "can_trigger": bool(ax_trusted and fl_window_found and fl_frontmost and piano_roll_visible and not dialogs),
+        "can_trigger": bool(
+            ax_trusted and fl_window_found and fl_frontmost and piano_roll_visible and not dialogs and not screen_locked
+        ),
     }
     if not ax_trusted:
         out["hint"] = (
             "Allow Accessibility for the calling app in System Settings > Privacy & Security "
             f"({MAC_ACCESSIBILITY_SETTINGS_URL})."
+        )
+    elif screen_locked:
+        out["hint"] = (
+            "macOS display session is locked; unlock the screen so FL Studio can become frontmost "
+            "for automated Piano Roll shortcuts."
         )
     return out
 
@@ -1214,9 +1390,8 @@ def piano_roll_trigger_diagnostics() -> dict[str, Any]:
 
 
 def _mac_main_window_title() -> str | None:
-    if not macos_accessibility_trusted():
-        return None
-    script = f"""
+    if macos_accessibility_trusted():
+        script = f"""
 tell application "System Events"
     set matches to (application processes whose bundle identifier is "{MAC_FL_BUNDLE_ID}")
     if (count of matches) is 0 then return ""
@@ -1235,21 +1410,34 @@ tell application "System Events"
     return wName as text
 end tell
 """
-    try:
-        res = subprocess.run(["/usr/bin/osascript", "-e", script], capture_output=True, text=True, timeout=1.5)
-    except (OSError, subprocess.TimeoutExpired):
+        try:
+            res = subprocess.run(["/usr/bin/osascript", "-e", script], capture_output=True, text=True, timeout=1.5)
+            if res.returncode == 0:
+                title = res.stdout.strip()
+                if title:
+                    return title
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    modal_lower = {t.casefold() for t in _MAC_MODAL_TITLES}
+    candidates = [
+        w for w in _mac_cg_fl_windows()
+        if int(w.get("layer", 0)) == 0
+        and str(w.get("name") or "").strip()
+        and str(w.get("name") or "").strip().casefold() not in modal_lower
+    ]
+    if not candidates:
         return None
-    if res.returncode != 0:
-        return None
-    title = res.stdout.strip()
-    return title or None
+    # Prefer the largest non-modal on-screen FL Studio window (main workspace frame).
+    best = max(candidates, key=lambda w: float(w.get("width") or 0.0) * float(w.get("height") or 0.0))
+    return str(best["name"]).strip() or None
 
 
 def fl_main_window_title() -> str | None:
     """Caption of FL Studio's main window (it names the open project), or None.
 
-    Windows reads the `TFruityLoopsMainForm` window; macOS asks System Events
-    (needs Accessibility); other platforms return None."""
+    Windows reads the `TFruityLoopsMainForm` window; macOS tries System Events
+    and falls back to CoreGraphics window metadata; other platforms return None."""
     if sys.platform == "darwin":
         return _mac_main_window_title()
     user32 = _user32()
@@ -1265,7 +1453,24 @@ def fl_main_window_title() -> str | None:
 
 
 def fl_welcome_wizard_open() -> bool:
-    """True when FL Studio's modal 'Welcome to FL Studio' startup window is open (Windows)."""
+    """True when FL Studio's modal startup Welcome dialog is open (Windows or macOS)."""
+    if sys.platform == "darwin":
+        wins = _mac_cg_fl_windows()
+        if not wins:
+            return False
+        layer0 = [w for w in wins if int(w.get("layer", 0)) == 0 and float(w.get("width") or 0.0) > 100]
+        if not layer0:
+            return False
+        for w in layer0:
+            name = str(w.get("name") or "").strip().casefold()
+            if any(t.casefold() in name for t in _MAC_WELCOME_TITLES):
+                return True
+        # FL 2026 macOS also displays an untitled centered modal (~858x563) before the main frame finishes init.
+        max_w = max(float(w.get("width") or 0.0) for w in layer0)
+        max_h = max(float(w.get("height") or 0.0) for w in layer0)
+        if max_w < 1100.0 and max_h < 750.0 and all(not str(w.get("name") or "").strip() for w in layer0):
+            return True
+        return False
     if sys.platform != "win32":
         return False
     user32 = _user32()
