@@ -423,6 +423,49 @@ def test_script_directory_falls_back_without_dunder_file(controller, monkeypatch
     assert controller._script_dir() == expected / "Hardware" / "fLMCP Bridge"
 
 
+def test_script_directory_resolves_custom_fl_user_data_via_sys_path_and_cwd_without_dunder_file(
+    monkeypatch, tmp_path,
+):
+    """Issues #24/#26: FL executes controller scripts as <string> (no __file__),
+    while appending the loaded folder to sys.path and setting cwd to it."""
+    pytest.importorskip("channels", reason="fl-studio-api-stubs not installed")
+    custom_bridge = tmp_path / "FL Data" / "FL Studio" / "Settings" / "Hardware" / "fLMCP Bridge"
+    custom_bridge.mkdir(parents=True)
+    installed = custom_bridge / DEVICE_SCRIPT.name
+    installed.write_bytes(DEVICE_SCRIPT.read_bytes())
+
+    monkeypatch.delenv("FLMCP_BRIDGE_DIR", raising=False)
+    monkeypatch.delenv("FLMCP_USER_DATA_DIR", raising=False)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "empty_home")
+
+    # 1. Exact FL Studio 26.2 runtime: __file__ omitted, sys.path[-1] has trailing slash.
+    monkeypatch.setattr(sys, "path", [*sys.path, str(custom_bridge) + os.sep])
+    ns: dict[str, object] = {"__name__": "__main__"}
+    exec(compile(installed.read_text(encoding="utf-8"), "<string>", "exec"), ns)
+    assert ns["SCRIPT_DIR"] == custom_bridge
+    assert ns["HEARTBEAT_FILE"] == custom_bridge / "mcp_heartbeat.json"
+    assert ns["PR_REQUEST"] == tmp_path / "FL Data" / "FL Studio" / "Settings" / "Piano roll scripts" / "fLMCP_request.json"
+    ns["OnInit"]()
+    assert (custom_bridge / "mcp_heartbeat.json").is_file()
+    assert (custom_bridge / "fLMCP_log.txt").is_file()
+
+    # 2. Fallback to os.getcwd() when neither __file__ nor sys.path includes the folder.
+    monkeypatch.setattr(sys, "path", [p for p in sys.path if Path(p) != custom_bridge])
+    monkeypatch.chdir(custom_bridge)
+    assert ns["_script_dir"]() == custom_bridge
+
+    # 3. Explicit FLMCP_BRIDGE_DIR and FLMCP_USER_DATA_DIR overrides.
+    monkeypatch.chdir(tmp_path)
+    override_dir = tmp_path / "ExplicitBridge"
+    monkeypatch.setenv("FLMCP_BRIDGE_DIR", str(override_dir))
+    assert ns["_script_dir"]() == override_dir
+    monkeypatch.delenv("FLMCP_BRIDGE_DIR", raising=False)
+    monkeypatch.setenv("FLMCP_USER_DATA_DIR", str(tmp_path / "RelocatedData"))
+    assert ns["_script_dir"]() == (
+        tmp_path / "RelocatedData" / "FL Studio" / "Settings" / "Hardware" / "fLMCP Bridge"
+    )
+
+
 def test_timeout_and_directory_env(monkeypatch, tmp_path):
     monkeypatch.setenv("FLMCP_BRIDGE_DIR", str(tmp_path))
     monkeypatch.setenv("FLMCP_TIMEOUT", "2.5")

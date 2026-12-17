@@ -26,6 +26,7 @@ from typing import Any
 log = logging.getLogger("fl_studio_mcp.fl_windows")
 
 MAIN_FORM_CLASS = "TFruityLoopsMainForm"
+WELCOME_WIZARD_CLASS = "TWelcomeWizard"
 DIALOG_CLASS = "TMsgForm"
 BUTTON_CLASS = "TQuickFocusBtn"
 RECORD_PROMPT_TITLE = "Recording"
@@ -1261,6 +1262,24 @@ def fl_main_window_title() -> str | None:
     except Exception:
         log.debug("could not read FL's main window title", exc_info=True)
     return None
+
+
+def fl_welcome_wizard_open() -> bool:
+    """True when FL Studio's modal 'Welcome to FL Studio' startup window is open (Windows)."""
+    if sys.platform != "win32":
+        return False
+    user32 = _user32()
+    if user32 is None:
+        return False
+    try:
+        wins = _windows(user32)
+        fl_pids = {pid for _hwnd, cls, _title, pid in wins if cls == MAIN_FORM_CLASS}
+        if not fl_pids:
+            return False
+        return any(cls == WELCOME_WIZARD_CLASS and pid in fl_pids for _hwnd, cls, _title, pid in wins)
+    except Exception:
+        log.debug("could not inspect FL Welcome wizard state", exc_info=True)
+        return False
 
 
 def _fl_file_dialogs(user32) -> list[int]:

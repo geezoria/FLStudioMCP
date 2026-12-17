@@ -5,6 +5,11 @@ All notable changes to fLMCP are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Fixed
+
+- **Custom FL Studio User Data Folders & OneDrive Documents (`fl_bridge/device_FLStudioMCP.py`, `fl_bridge/piano_roll/ComposeWithLLM.pyscript`, `src/fl_studio_mcp/cli.py`, `src/fl_studio_mcp/fl_windows.py`).**
+  FL Studio's embedded Python MIDI subinterpreter executes controller scripts without setting `__file__` (`None`, `co_filename == "<string>"`), causing `_script_dir()` to fall back to hardcoded `~/Documents/Image-Line/...` and silently fail to write `mcp_heartbeat.json` or `fLMCP_log.txt` whenever FL Studio used a custom user data folder (e.g. `C:\FL Data\`, `C:\FlStudioData\`) or OneDrive-redirected Documents (#24, #26). `_script_dir()` in both `device_FLStudioMCP.py` and `ComposeWithLLM.pyscript` now resolves the active folder from `reversed(sys.path)` and `os.getcwd()` (which FL sets to the loaded script's directory) using sandbox-safe `open()` probes, plus `FLMCP_BRIDGE_DIR` / `FLMCP_PIANO_ROLL_DIR` / `FLMCP_USER_DATA_DIR` overrides; `flmcp doctor` also detects legacy-folder heartbeats and FL's modal `Welcome to FL Studio` startup dialog.
+
 ## [1.2.0] — 2026-12-17
 
 Production hardening, architectural modularization, security/durability, and Masterpiece capabilities covering **278 capabilities** behind **15 compact tools** (`-93.6%` schema footprint), **10 live resources**, **12 guided prompts**, **FLBench 75/75** (15 categories), and **20/20 agent trajectory evals** — verified live on Windows 11 **FL Studio 26.2 [build 5858]** and Apple Silicon macOS **OsxFL 26.2.1**.

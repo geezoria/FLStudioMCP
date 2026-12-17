@@ -106,6 +106,35 @@ def test_runtime_data_folder_override_and_script_location(tmp_path, monkeypatch)
     assert Path(script["STATE"]) == file_bridge.STATE_FILE
 
 
+def test_compose_pyscript_resolves_custom_folder_without_dunder_file(tmp_path, monkeypatch):
+    """Issues #24/#26: ComposeWithLLM.pyscript finds custom FL data folders even when __file__ is omitted."""
+    import os
+    import sys
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    pr_dir = tmp_path / "FlStudioData" / "FL Studio" / "Settings" / "Piano roll scripts"
+    pr_dir.mkdir(parents=True)
+    source = Path(__file__).parents[1] / "fl_bridge" / "piano_roll" / "ComposeWithLLM.pyscript"
+    installed = pr_dir / source.name
+    installed.write_bytes(source.read_bytes())
+
+    monkeypatch.setitem(sys.modules, "flpianoroll", SimpleNamespace())
+    monkeypatch.delenv("FLMCP_PIANO_ROLL_DIR", raising=False)
+    monkeypatch.delenv("FLMCP_USER_DATA_DIR", raising=False)
+    monkeypatch.setattr(sys, "path", [*sys.path, str(pr_dir) + os.sep])
+
+    ns: dict[str, object] = {"__name__": "__main__"}
+    exec(compile(installed.read_text(encoding="utf-8"), "<string>", "exec"), ns)
+    assert Path(ns["REQUEST"]) == pr_dir / "fLMCP_request.json"
+    assert Path(ns["STATE"]) == pr_dir / "fLMCP_state.json"
+
+    # Without sys.path entry, cwd resolves cleanly too.
+    monkeypatch.setattr(sys, "path", [p for p in sys.path if Path(p) != pr_dir])
+    monkeypatch.chdir(pr_dir)
+    assert Path(ns["_script_dir"]()) == pr_dir
+
+
 def test_explicit_audio_target_failure_does_not_queue_edit(tmp_path, monkeypatch):
     monkeypatch.setenv("FLMCP_USER_DATA_DIR", str(tmp_path))
     file_bridge.PR_DIR.mkdir(parents=True)

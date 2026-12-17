@@ -730,3 +730,37 @@ def test_install_index_patches_flag_bootstraps_factory_patch_mine(tmp_path, monk
     out_fail = capsys.readouterr().out
     assert "bootstrap failed: disk full" in out_fail
     assert "bootstrap skipped" not in out_fail
+
+
+def test_doctor_warns_on_legacy_heartbeat_and_welcome_wizard(tmp_path, monkeypatch, capsys):
+    from fl_studio_mcp import fl_windows
+
+    fake_home = tmp_path / "home"
+    custom_data = tmp_path / "FLData"
+    bdir = custom_data / "FL Studio" / "Settings" / "Hardware" / "fLMCP Bridge"
+    prdir = custom_data / "FL Studio" / "Settings" / "Piano roll scripts"
+    bdir.mkdir(parents=True)
+    prdir.mkdir(parents=True)
+    bundled = cli.bundled_bridge_dir()
+    (bdir / cli.BRIDGE_SCRIPT).write_bytes((bundled / cli.BRIDGE_SCRIPT).read_bytes())
+    (prdir / cli.PIANO_ROLL_SCRIPT).write_bytes((bundled / "piano_roll" / cli.PIANO_ROLL_SCRIPT).read_bytes())
+
+    legacy_dir = fake_home / "Documents" / "Image-Line" / "FL Studio" / "Settings" / "Hardware" / "fLMCP Bridge"
+    legacy_dir.mkdir(parents=True)
+    (legacy_dir / "mcp_heartbeat.json").write_text('{"bridge_version":"1.2.0","ts":1700000000}', encoding="utf-8")
+
+    monkeypatch.setattr(cli.Path, "home", lambda: fake_home)
+    monkeypatch.setenv("FLMCP_USER_DATA_DIR", str(custom_data))
+    monkeypatch.delenv("FLMCP_BRIDGE_DIR", raising=False)
+    monkeypatch.setattr(cli.sys, "platform", "win32")
+    monkeypatch.setattr(cli, "midi_output_names", lambda: ["fLMCP"])
+    monkeypatch.setattr(cli, "fl_midi_inputs", lambda: [{"fl": "FL Studio 26", "port": "fLMCP", "Type": "-3", "ScriptFolder": "fLMCP Bridge", "Enabled": "1"}])
+    monkeypatch.setattr(cli, "fl_instance_count", lambda: 1)
+    monkeypatch.setattr(fl_windows, "fl_welcome_wizard_open", lambda: True)
+    monkeypatch.setattr(cli, "_doctor_v1_features", lambda: None)
+
+    rc = cli.main(["doctor"])
+    assert rc == 1
+    out = capsys.readouterr().out
+    assert "found a bridge heartbeat in" in out
+    assert "Welcome to FL Studio" in out
