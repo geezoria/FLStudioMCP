@@ -1297,3 +1297,58 @@ def test_media_candidates_emitted_when_pngs_are_written(tmp_path):
     assert Path(by_kind["comparison_png"]["path"]) == cmp_path and cmp_path.is_file()
     assert by_kind["spectrogram_png"]["mime_type"] == "image/png"
     assert ep.collect_media_candidates(out, out["renders"]["spectrogram"]) == cands  # deduplicated
+
+
+def test_ears_pro_package_modularization_and_compat(tmp_path, monkeypatch):
+    import importlib
+
+    assert hasattr(ep, "__path__"), "fl_studio_mcp.ears_pro must be a package"
+    pkg_dir = Path(ep.__file__).parent
+    assert Path(ep.__file__).name == "__init__.py"
+    for sub in ("_dsp", "_profiles", "_eq2_fit", "_visuals"):
+        mod = importlib.import_module(f"fl_studio_mcp.ears_pro.{sub}")
+        assert getattr(ep, sub) is mod
+        src_path = pkg_dir / f"{sub}.py"
+        assert src_path.is_file()
+        assert len(src_path.read_text(encoding="utf-8").splitlines()) < 650
+    assert len((pkg_dir / "__init__.py").read_text(encoding="utf-8").splitlines()) < 650
+
+    # Required public/private facade exports & aliases.
+    for attr in (
+        "GENRE_PROFILES",
+        "PROFILE_NAMES",
+        "EQ2_LAYOUT",
+        "EQ2_BANDS",
+        "EQ2_PLUGIN",
+        "LIMITER_PLUGIN",
+        "BAND_CENTERS",
+        "band_spectrum",
+        "spectral_delta_db",
+        "fit_eq2_bands",
+        "fit_eq2_master",
+        "plan_eq2_limiter_iteration",
+        "apply_eq2_plan_live",
+        "read_eq2_limiter_state_live",
+        "converge_eq2_master",
+        "analyze_sections",
+        "render_spectrogram_png",
+        "render_section_comparison_png",
+        "render_comparison_png",
+        "encode_png",
+        "png_dimensions",
+        "_read_audio",
+        "_genre_bands",
+        "_Canvas",
+    ):
+        assert hasattr(ep, attr), f"Missing ears_pro facade export: {attr}"
+
+    # Dynamic package-level monkeypatching is respected inside submodules.
+    seen: list[str] = []
+    monkeypatch.setattr(ep, "analyze_sections", lambda path, **kw: seen.append(str(path)) or {
+        "sections": [{"index": 0, "label": "s1", "start_sec": 0.0, "end_sec": 2.0, "energy_score": 50.0}],
+        "seconds": 2.0,
+        "envelope": {"hop_sec": 0.5, "start_sec": 0.4, "lufs": [-20.0, -18.0]},
+    })
+    out = ep.render_comparison_png(tmp_path / "dummy.wav", width=128, height=96)
+    assert seen == [str(tmp_path / "dummy.wav")]
+    assert out["width"] == 128 and out["height"] == 96

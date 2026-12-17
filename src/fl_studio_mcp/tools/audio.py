@@ -1436,3 +1436,53 @@ def register(tools: ToolRegistrar) -> None:
             project_key=project_key,
             project_scale=project_scale,
         )
+
+    @tools.read("Musical & Rhythmic Mix Critique")
+    def audio_musical_critique(
+        path: Annotated[
+            str,
+            Field(description="Path to an audio file (WAV, FLAC, OGG) to analyze for sub phase, groove pocket, tonal clashes, and arrangement dynamics."),
+        ],
+        reference_path: Annotated[
+            str | None,
+            Field(description="Optional path to a reference audio file (WAV, FLAC, OGG) for comparative musical and rhythmic critique."),
+        ] = None,
+        bpm: Annotated[
+            float | None,
+            Field(description="Optional tempo override in BPM (20..400) for bar/16th-note pocket alignment; omit to estimate from audio."),
+        ] = None,
+        expected_key: Annotated[
+            str | None,
+            Field(description="Optional expected musical key (e.g. 'C major', 'F# minor', 'Am') to audit out-of-key tonal clashes against; omit to infer."),
+        ] = None,
+        genre: Annotated[
+            str | None,
+            Field(description="Optional target genre profile (e.g. 'modern_trap', 'dnb', 'house_club', 'streaming_pop') for low-end phase and mastering context."),
+        ] = None,
+    ) -> dict[str, Any]:
+        """Critique an audio file offline for sub-bass mono phase cancellation, rhythmic groove pocket & swing, out-of-key tonal clashes, and arrangement impact.
+
+        Runs locally without FL Studio open and returns a 0–100 musical score, sub-scores
+        (`low_end_phase`, `groove_pocket`, `tonal_clarity`, `arrangement_dynamics`),
+        bar/timestamped `issues`, and actionable fLMCP tool `recommendations`. Pair with
+        `audio_loudness_report` for broadcast BS.1770 metering or `mixer_critique_mix` for
+        live FL Studio loopback capture. Requires the `[audio]` extra (`numpy`, `scipy`, `soundfile`).
+        """
+        path_guard.guard_path(path, mode="read", purpose="audio file", allow_missing=True)
+        reference_path = _guard_optional_path(reference_path, mode="read", purpose="reference audio")
+        err = _check_loudness_deps()
+        if err:
+            return {"ok": False, "error": err}
+        if not os.path.isfile(path):
+            return {"ok": False, "error": f"file not found: {path}"}
+        if reference_path is not None and not os.path.isfile(reference_path):
+            return {"ok": False, "error": f"reference_path not found: {reference_path}"}
+        from .. import musical_critique
+
+        return musical_critique.critique_audio(
+            path,
+            reference_path=reference_path,
+            bpm=bpm,
+            expected_key=expected_key,
+            genre=genre,
+        )

@@ -17,6 +17,7 @@ from ... import (
     mix_doctor,
     mix_macros,
     mix_session,
+    musical_critique,
     session_console,
     vocal_engine,
 )
@@ -84,7 +85,7 @@ from ._helpers import (
 
 log = logging.getLogger(__name__)
 
-# Canonical 50-tool registration order matching the original monolithic tools/mixer.py.
+# Canonical 51-tool registration order matching the modularized tools/mixer package.
 _TOOL_ORDER: tuple[str, ...] = (
     "mixer_count",
     "mixer_track_info",
@@ -136,11 +137,12 @@ _TOOL_ORDER: tuple[str, ...] = (
     "mixer_bounce_stems",
     "mixer_vocal_chain",
     "mixer_vocal_balance",
+    "mixer_critique_mix",
 )
 
 
 def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
-    """Register all 50 mixer tools in their exact canonical order."""
+    """Register all 51 mixer tools in their exact canonical order."""
     refs: dict[str, Callable[..., Any]] = {}
     collector = _DeferredRegistrar(refs=refs)
     _core.register(collector, refs=refs)
@@ -233,6 +235,7 @@ __all__ = [
     "mix_doctor",
     "mix_macros",
     "mix_session",
+    "musical_critique",
     "register",
     "session_console",
     "time",

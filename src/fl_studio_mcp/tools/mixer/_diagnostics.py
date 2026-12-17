@@ -708,3 +708,100 @@ def register(
         # Feeds the Session Console's energy curve and gauges; bars when the tempo is known.
         pkg.session_console.record_sections(result, bpm=bpm)
         return result
+
+    @tools.read("Musical & Rhythmic Mix Critique")
+    def mixer_critique_mix(
+        audio_path: Annotated[
+            str | None,
+            Field(description="Optional path to an offline bounce/audio file (WAV/FLAC/OGG) to critique. Omit/None to capture live FL Studio audio output."),
+        ] = None,
+        reference_path: Annotated[
+            str | None,
+            Field(description="Optional path to a reference audio file (WAV/FLAC/OGG) for comparative musical and rhythmic critique."),
+        ] = None,
+        bpm: Annotated[
+            float | None,
+            Field(description="Optional song tempo in BPM (20..400) for bar/16th-note pocket alignment; omit to estimate from audio."),
+        ] = None,
+        expected_key: Annotated[
+            str | None,
+            Field(description="Optional expected musical key (e.g. 'C major', 'F# minor', 'Am') to flag out-of-key tonal clashes against; omit to infer."),
+        ] = None,
+        genre: Annotated[
+            str | None,
+            Field(description="Optional target genre profile (e.g. 'modern_trap', 'dnb', 'house_club', 'streaming_pop') for low-end phase and mastering context."),
+        ] = None,
+        duration_sec: Annotated[
+            float,
+            Field(description="Duration in seconds to capture live FL Studio output when `audio_path` is omitted (0.5 to 60.0, default 8.0)."),
+        ] = 8.0,
+        strict_fl_audio: Annotated[
+            bool,
+            Field(description="When capturing live FL audio, require process-isolated FL-only capture and refuse unisolated desktop fallback (default False)."),
+        ] = False,
+    ) -> dict[str, Any]:
+        """Critique sub-bass phase & mono loss, rhythmic groove pocket & swing, tonal clashes, and arrangement impact on a bounce or live FL capture.
+
+        Goes beyond raw LUFS and EQ tilt meters: flags out-of-phase 20–120 Hz sub cancellation,
+        kick/808 sustain crowding, 200–450 Hz mud, sloppy micro-timing, off-key tonal clashes
+        by bar/timestamp, and static-loop arrangement fatigue, with actionable fLMCP tool
+        recommendations. Pass `audio_path` for offline analysis without touching FL Studio, or
+        omit it to audition and capture live FL Studio audio automatically. Needs the `[audio]` extra.
+        """
+        pkg = _pkg()
+        audio_path = _guard_optional_path(audio_path, mode="read", purpose="mix audio")
+        reference_path = _guard_optional_path(reference_path, mode="read", purpose="reference audio")
+        missing = pkg._audio_deps_error()
+        if missing:
+            return missing
+        mc = getattr(pkg, "musical_critique", None)
+        if mc is None:
+            from ... import musical_critique as mc
+
+        if reference_path is not None and not Path(reference_path).is_file():
+            return {"ok": False, "error": f"reference_path not found: {reference_path}"}
+
+        if audio_path is not None:
+            if not Path(audio_path).is_file():
+                return {"ok": False, "error": f"audio_path not found: {audio_path}"}
+            res = mc.critique_audio(
+                audio_path,
+                reference_path=reference_path,
+                bpm=bpm,
+                expected_key=expected_key,
+                genre=genre,
+            )
+            res["mode"] = "offline_file"
+            return res
+
+        if isinstance(duration_sec, bool) or not math.isfinite(duration_sec) or not 0.5 <= duration_sec <= 60.0:
+            raise ValueError("duration_sec must be finite and between 0.5 and 60.0")
+
+        client = pkg.get_client()
+        cap, section, started = pkg._capture_live_section(
+            client,
+            duration_sec,
+            strict_fl_only=strict_fl_audio,
+        )
+        wav = Path(cap["path"])
+        try:
+            samples, sr = mc.load_audio_samples(wav)
+            res = mc.critique_samples(
+                samples,
+                sr,
+                reference_path=reference_path,
+                bpm=bpm,
+                expected_key=expected_key,
+                genre=genre,
+            )
+            res["mode"] = "live_capture"
+            res["section"] = section
+            res["started_playback"] = started
+            res["capture"] = cap
+            if isinstance(cap.get("capture_provenance"), dict):
+                res["capture_provenance"] = cap["capture_provenance"]
+            return res
+        finally:
+            if cap.get("temporary"):
+                wav.unlink(missing_ok=True)
+                cap["path"] = None
