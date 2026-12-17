@@ -233,7 +233,8 @@ def allowed_roots() -> list[Path]:
         return []
     roots: list[Path] = []
     seen: set[PurePath] = set()
-    for part in raw.split(os.pathsep):
+    sep = ";" if sys.platform == "win32" else os.pathsep
+    for part in raw.split(sep):
         entry = part.strip()
         if not entry:
             continue

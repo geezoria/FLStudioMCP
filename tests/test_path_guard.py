@@ -390,9 +390,11 @@ def test_windows_device_namespace_and_bare_verbatim_drive_unconditionally_reject
     monkeypatch: pytest.MonkeyPatch, dev_path: str,
 ) -> None:
     monkeypatch.setattr(sys, "platform", "win32")
-    dev_obj = Path(dev_path) if os.name == "nt" else PureWindowsPath(dev_path)
-    assert path_guard.is_sensitive_path(dev_obj) == "Windows device namespace"
     assert path_guard.is_sensitive_path(dev_path) == "Windows device namespace"
+    # Python <3.12 pathlib collapses bare r"\\." / r"\\?" before our code sees them.
+    if sys.version_info >= (3, 12):
+        dev_obj = Path(dev_path) if os.name == "nt" else PureWindowsPath(dev_path)
+        assert path_guard.is_sensitive_path(dev_obj) == "Windows device namespace"
     with pytest.raises(ValueError, match="Windows device namespace"):
         path_guard.guard_path(dev_path, mode="read")
     with pytest.raises(ValueError, match="Windows device namespace"):
