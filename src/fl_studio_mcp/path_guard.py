@@ -15,7 +15,7 @@ import ntpath
 import os
 import re
 import sys
-from pathlib import Path
+from pathlib import Path, PurePath, PureWindowsPath
 from typing import Literal
 
 log = logging.getLogger(__name__)
@@ -187,13 +187,14 @@ def _strip_win_segment_tails(text: str) -> str:
     return "".join(out)
 
 
-def _path_key(path: Path) -> Path:
-    """Platform-normalized Path for containment checks (case-insensitive on Windows/macOS)."""
+def _path_key(path: Path) -> PurePath:
+    """Platform-normalized PurePath for containment checks (case-insensitive on Windows/macOS)."""
     text = _strip_win_prefix(str(path))
     if sys.platform == "win32":
         normed = os.path.normcase(text)
         if os.name != "nt":
             normed = normed.casefold()
+            return PureWindowsPath(_strip_win_segment_tails(normed))
         return Path(_strip_win_segment_tails(normed))
     if sys.platform == "darwin":
         return Path(text.casefold())
@@ -231,7 +232,7 @@ def allowed_roots() -> list[Path]:
     if not raw or not raw.strip():
         return []
     roots: list[Path] = []
-    seen: set[Path] = set()
+    seen: set[PurePath] = set()
     for part in raw.split(os.pathsep):
         entry = part.strip()
         if not entry:
@@ -424,7 +425,7 @@ def _check_win_unc_policy(
     return None, resolved
 
 
-def is_sensitive_path(path: Path) -> str | None:
+def is_sensitive_path(path: Path | PurePath | str) -> str | None:
     """Return the blocked category name if ``path`` resolves into a sensitive directory, else None.
 
     Resolves symlinks (``strict=False``) before checking. Sensitive paths are allowed

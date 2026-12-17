@@ -268,7 +268,10 @@ def _user32():
     import ctypes
     from ctypes import wintypes
 
-    u = ctypes.WinDLL("user32", use_last_error=True)
+    win_dll = getattr(ctypes, "WinDLL", None)
+    if win_dll is None:
+        return None
+    u = win_dll("user32", use_last_error=True)
     u.IsWindowVisible.argtypes = [wintypes.HWND]
     u.IsWindowVisible.restype = wintypes.BOOL
     u.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]

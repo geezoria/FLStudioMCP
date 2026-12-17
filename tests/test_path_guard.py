@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import pytest
 
@@ -390,7 +390,9 @@ def test_windows_device_namespace_and_bare_verbatim_drive_unconditionally_reject
     monkeypatch: pytest.MonkeyPatch, dev_path: str,
 ) -> None:
     monkeypatch.setattr(sys, "platform", "win32")
-    assert path_guard.is_sensitive_path(Path(dev_path)) == "Windows device namespace"
+    dev_obj = Path(dev_path) if os.name == "nt" else PureWindowsPath(dev_path)
+    assert path_guard.is_sensitive_path(dev_obj) == "Windows device namespace"
+    assert path_guard.is_sensitive_path(dev_path) == "Windows device namespace"
     with pytest.raises(ValueError, match="Windows device namespace"):
         path_guard.guard_path(dev_path, mode="read")
     with pytest.raises(ValueError, match="Windows device namespace"):
@@ -520,7 +522,7 @@ def test_windows_unc_with_allowed_dirs_enforces_unc_root_and_admin_share_sensiti
         with pytest.raises(ValueError, match="System32"):
             path_guard.guard_path(rf"\\{host}\{drive}$\{rel_sys}", mode="read")
         ok = path_guard.guard_path(rf"\\{host}\{drive}$\{rel_ok}", mode="write")
-        assert ok.name == "beat.flp"
+        assert PureWindowsPath(str(ok)).name == "beat.flp"
         # Different host/share still blocked.
         with pytest.raises(ValueError, match="Refusing"):
             path_guard.guard_path(r"\\192.0.2.1\share\x.wav", mode="read")
@@ -534,7 +536,7 @@ def test_windows_unc_with_allowed_dirs_enforces_unc_root_and_admin_share_sensiti
 
     monkeypatch.setenv(path_guard.ALLOWED_DIRS_ENV, r"\\localhost\ADMIN$\System32")
     allowed_sys = path_guard.guard_path(r"\\localhost\ADMIN$\System32\drivers\etc\hosts", mode="read")
-    assert allowed_sys.name == "hosts"
+    assert PureWindowsPath(str(allowed_sys)).name == "hosts"
 
     # 4. Explicit opt-in on a sensitive UNC directory unlocks ONLY that directory.
     if os.name == "nt":
@@ -544,7 +546,8 @@ def test_windows_unc_with_allowed_dirs_enforces_unc_root_and_admin_share_sensiti
         rel_ssh_dir = r"Users\tester\.ssh"
         rel_aws_file = r"Users\tester\.aws\credentials"
     monkeypatch.setenv(path_guard.ALLOWED_DIRS_ENV, rf"\\localhost\{drive}$\{rel_ssh_dir}")
-    assert path_guard.guard_path(rf"\\localhost\{drive}$\{rel_ssh_dir}\config", mode="read").name == "config"
+    allowed_ssh = path_guard.guard_path(rf"\\localhost\{drive}$\{rel_ssh_dir}\config", mode="read")
+    assert PureWindowsPath(str(allowed_ssh)).name == "config"
     with pytest.raises(ValueError, match="Refusing"):
         path_guard.guard_path(rf"\\localhost\{drive}$\{rel_aws_file}", mode="read")
 

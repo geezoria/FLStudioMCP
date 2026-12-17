@@ -277,9 +277,12 @@ def test_mac_doctor_does_not_create_a_second_virtual_source(tmp_path, monkeypatc
 
 def test_loopmidi_winget_opt_in_and_error_fallback(tmp_path, monkeypatch, capsys):
     from subprocess import CompletedProcess
+    from fl_studio_mcp import setup_service
+
     monkeypatch.setenv("FLMCP_USER_DATA_DIR", str(tmp_path))
     monkeypatch.setattr(cli.sys, "platform", "win32")
     monkeypatch.setattr(cli, "loopmidi_exe", lambda: None)
+    monkeypatch.setattr(setup_service, "is_loopmidi_running", lambda: None)
     monkeypatch.setattr(cli, "fl_midi_inputs", lambda: [])
     monkeypatch.setattr(cli, "fl_instance_count", lambda: 1)
     monkeypatch.setattr(cli, "midi_output_names", lambda: [])
