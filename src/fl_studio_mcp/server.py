@@ -559,23 +559,84 @@ def build_app() -> MCPServer:
     return mcp
 
 
-def main() -> None:
+DEFAULT_HTTP_HOST = "127.0.0.1"
+DEFAULT_HTTP_PORT = 8765
+LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _normalize_http_host(host: str) -> str:
+    if not isinstance(host, str) or not host.strip():
+        raise ValueError("HTTP host must be a non-empty string")
+    cleaned = host.strip()
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1].strip()
+    if cleaned.casefold() == "localhost":
+        return "localhost"
+    return cleaned
+
+
+def _validate_http_binding(host: str, port: int, *, allow_remote: bool) -> tuple[str, int]:
+    clean_host = _normalize_http_host(host)
+    if not allow_remote and clean_host.casefold() not in LOOPBACK_HOSTS:
+        raise ValueError(
+            f"Refusing to bind Streamable HTTP transport to non-loopback host {host!r} "
+            "without allow_remote=True. Use 127.0.0.1, localhost, or ::1, or pass --allow-remote."
+        )
+    if isinstance(port, bool) or not isinstance(port, int) or not (0 <= port <= 65535):
+        raise ValueError(f"HTTP port must be an integer 0..65535, got {port!r}")
+    return clean_host, port
+
+
+def main(
+    *,
+    transport: str = "stdio",
+    host: str = DEFAULT_HTTP_HOST,
+    port: int = DEFAULT_HTTP_PORT,
+    allow_remote: bool = False,
+) -> None:
+    if not isinstance(transport, str):
+        raise ValueError(f"Unsupported transport {transport!r}; expected 'stdio' or 'streamable-http'")
+    norm_transport = transport.strip().lower()
+    if norm_transport == "http":
+        norm_transport = "streamable-http"
+    if norm_transport not in {"stdio", "streamable-http"}:
+        raise ValueError(f"Unsupported transport {transport!r}; expected 'stdio' or 'streamable-http'")
+
+    clean_host = DEFAULT_HTTP_HOST
+    clean_port = DEFAULT_HTTP_PORT
+    if norm_transport == "streamable-http":
+        clean_host, clean_port = _validate_http_binding(host, port, allow_remote=allow_remote)
+        if allow_remote and clean_host.casefold() not in LOOPBACK_HOSTS:
+            log.warning(
+                "Binding Streamable HTTP MCP server to non-loopback host %s:%d (--allow-remote)",
+                clean_host,
+                clean_port,
+            )
+
     set_default_persist = state_store.PERSIST_STATE_ENV not in os.environ
     if set_default_persist:
         os.environ[state_store.PERSIST_STATE_ENV] = "1"
     try:
         app = build_app()
+
+        def _run_app() -> None:
+            if norm_transport == "streamable-http":
+                log.info("Starting fLMCP Streamable HTTP server on http://%s:%d/mcp", clean_host, clean_port)
+                app.run(transport="streamable-http", host=clean_host, port=clean_port)
+            else:
+                app.run()
+
         if sys.platform == "darwin":
             from .bridge_client import get_client
 
             client = get_client()
             client.prepare_wake()
             try:
-                app.run()
+                _run_app()
             finally:
                 client.close()
         else:
-            app.run()
+            _run_app()
     finally:
         if set_default_persist:
             os.environ.pop(state_store.PERSIST_STATE_ENV, None)

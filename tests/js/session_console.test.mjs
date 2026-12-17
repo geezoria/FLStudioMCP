@@ -327,6 +327,9 @@ function createConsoleSandbox(options = {}) {
     useWindowInitialState = true,
     onToolCall = null,
     autoReplyInitialize = true,
+    standaloneApi = null,
+    fetchImpl = null,
+    visibilityState = "visible",
   } = options;
 
   const elements = new Map();
@@ -371,6 +374,7 @@ function createConsoleSandbox(options = {}) {
     body: null,
     documentElement: { scrollHeight: 480 },
     activeElement: null,
+    visibilityState,
     write() {
       throw new Error("XSS sink guard: document.write must not be called");
     },
@@ -472,6 +476,12 @@ function createConsoleSandbox(options = {}) {
   };
   if (useWindowInitialState && initialState !== undefined) {
     windowObj.__INITIAL_STATE__ = initialState;
+  }
+  if (standaloneApi !== null) {
+    windowObj.__FLMCP_HTTP_API__ = standaloneApi;
+  }
+  if (fetchImpl !== null) {
+    windowObj.fetch = fetchImpl;
   }
 
   class MockResizeObserver {
@@ -1947,4 +1957,229 @@ test("8b. Top-level project_sync_status push updates banner (MR2-M1) and compact
       arguments: { mode: "mark_reloaded", project_path: "/studio/Switch.flp" },
     },
   ]);
+});
+
+// ---------------------------------------------------------------------------
+// 9. Standalone Browser Mode (`window.__FLMCP_HTTP_API__`)
+// ---------------------------------------------------------------------------
+
+test("9. Standalone browser mode dispatches POST /api/action with X-FLMCP-Token, handles errors, and polls GET /api/state", async (t) => {
+  const requests = [];
+  let nextActionResponse = null;
+  let pollResponse = {
+    ok: true,
+    resource_uri: CONSOLE_URI,
+    mode: "flat",
+    project: { name: "BrowserBeat", path: "/studio/BrowserBeat.flp", bpm: 132 },
+    bridge: { connected: true, status: "online" },
+    sync: {
+      ok: true,
+      state: "in_sync",
+      project_name: "BrowserBeat.flp",
+      project_path: "/studio/BrowserBeat.flp",
+      needs_reload: false,
+      hint: "Live FL Studio matches disk",
+    },
+    takes: [{ take_id: "t1", label: "Lead A", status: "kept" }],
+    jobs: [{ job_id: "j1", kind: "render", label: "Bounce", status: "completed", progress: 1.0 }],
+    journal: [{ id: 2, time: "12:05", tool: "fl_take_keep", summary: "Kept Lead A", ok: true }],
+  };
+
+  async function mockFetch(url, opts = {}) {
+    requests.push({
+      url,
+      method: opts.method || "GET",
+      headers: Object.assign({}, opts.headers || {}),
+      body: opts.body ? JSON.parse(opts.body) : null,
+    });
+    if ((opts.method || "GET") === "GET") {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return JSON.parse(JSON.stringify(pollResponse));
+        },
+      };
+    }
+    const resp = nextActionResponse || { ok: true, status: 200, body: { ok: true, result: { ok: true }, state: pollResponse } };
+    return {
+      ok: resp.ok,
+      status: resp.status,
+      async json() {
+        return JSON.parse(JSON.stringify(resp.body));
+      },
+    };
+  }
+
+  const env = createConsoleSandbox({
+    initialState: {
+      project: { name: "BrowserBeat", path: "/studio/BrowserBeat.flp", bpm: 128 },
+      bridge: { connected: false, status: "offline" },
+      sync: {
+        ok: true,
+        state: "disk_ahead",
+        project_name: "BrowserBeat.flp",
+        project_path: "/studio/BrowserBeat.flp",
+        live_version_id: "v0001",
+        disk_version_id: "v0002",
+        needs_reload: true,
+        can_auto_reopen: true,
+        hint: "Reopen in FL Studio",
+      },
+      takes: [{ take_id: "t1", label: "Lead A", status: "pending" }],
+      jobs: [{ job_id: "j1", kind: "render", label: "Bounce", status: "running", progress: 0.5 }],
+      versions: [
+        { id: "v0001", parent: null, label: "Init", current: false },
+        { id: "v0002", parent: "v0001", label: "Drop", current: true },
+      ],
+      tools: Object.assign({}, DEFAULT_TOOLS, V2_DEFAULT_TOOLS),
+      tool_actions: {},
+    },
+    standaloneApi: { baseUrl: "", token: "secret-tok-123", pollMs: 2500 },
+    fetchImpl: mockFetch,
+  });
+  t.after(() => env.cleanup());
+  await tick();
+
+  // Standalone browser mode must NOT post MCP Apps JSON-RPC messages to window.parent.
+  assert.equal(env.posted.length, 0);
+  assert.equal(env.el("sync-pill").textContent, "DISK AHEAD");
+  assert.equal(env.el("bpm").textContent, "128");
+
+  // 9a. Keep Take -> POST /api/action with X-FLMCP-Token + updates state from response.
+  nextActionResponse = {
+    ok: true,
+    status: 200,
+    body: {
+      ok: true,
+      result: { ok: true, take_id: "t1", fl_applied: true },
+      state: {
+        ok: true,
+        resource_uri: CONSOLE_URI,
+        project: { name: "BrowserBeat", path: "/studio/BrowserBeat.flp", bpm: 130 },
+        bridge: { connected: true, status: "online" },
+        sync: {
+          ok: true,
+          state: "disk_ahead",
+          project_name: "BrowserBeat.flp",
+          project_path: "/studio/BrowserBeat.flp",
+          needs_reload: true,
+          can_auto_reopen: true,
+          hint: "Reopen in FL Studio",
+        },
+        takes: [{ take_id: "t1", label: "Lead A", status: "kept" }],
+        jobs: [{ job_id: "j1", kind: "render", label: "Bounce", status: "running", progress: 0.6 }],
+        journal: [{ id: 1, time: "12:01", tool: "fl_take_keep", summary: "Kept Lead A", ok: true }],
+      },
+    },
+  };
+  buttonsOf(env.el("takes").children[0])[0].click();
+  await tick();
+
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].url, "/api/action");
+  assert.equal(requests[0].method, "POST");
+  assert.equal(requests[0].headers["X-FLMCP-Token"], "secret-tok-123");
+  assert.equal(requests[0].headers["Content-Type"], "application/json");
+  assert.deepEqual(requests[0].body, {
+    name: "fl_take_keep",
+    arguments: { take_id: "t1" },
+  });
+  assert.equal(env.el("toast").textContent, "Kept Lead A");
+  assert.ok(!env.el("toast").classList.contains("err"));
+  assert.equal(env.el("bpm").textContent, "130");
+  assert.deepEqual(collectTexts(env.el("takes").children[0]), ["Lead A", "kept"]);
+  assert.equal(env.el("journal").children.length, 1);
+
+  // 9b. Diff button -> POST /api/action renders musical diff panel cleanly alongside refreshed state.
+  nextActionResponse = {
+    ok: true,
+    status: 200,
+    body: {
+      ok: true,
+      result: {
+        ok: true,
+        version_a: "v0001",
+        version_b: "v0002",
+        identical: false,
+        byte_identical: false,
+        musically_identical: false,
+        metadata: { tempo: { before: 128, after: 130 } },
+      },
+      state: {
+        ok: true,
+        resource_uri: CONSOLE_URI,
+        project: { name: "BrowserBeat", path: "/studio/BrowserBeat.flp", bpm: 130 },
+        versions: [
+          { id: "v0001", parent: null, label: "Init", current: false },
+          { id: "v0002", parent: "v0001", label: "Drop", current: true },
+        ],
+        jobs: [{ job_id: "j1", kind: "render", label: "Bounce", status: "running", progress: 0.6 }],
+        takes: [{ take_id: "t1", label: "Lead A", status: "kept" }],
+      },
+    },
+  };
+  buttonsOf(env.el("versions").children[1])[0].click(); // Diff v0002 against v0001
+  await tick();
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].url, "/api/action");
+  assert.deepEqual(requests[1].body, {
+    name: "project_version_diff",
+    arguments: { project_path: "/studio/BrowserBeat.flp", version_a: "v0001", version_b: "v0002" },
+  });
+  assert.equal(env.el("diff-view").hidden, false);
+  assert.ok(collectTexts(env.el("diff-view")).includes("Musical Changes"));
+
+  // 9c. HTTP 403 error from /api/action -> shows error toast and clears busy state.
+  nextActionResponse = {
+    ok: false,
+    status: 403,
+    body: { ok: false, error: "action_not_allowed" },
+  };
+  buttonsOf(env.el("jobs").children[0])[0].click(); // Cancel Bounce
+  await tick();
+
+  assert.equal(requests.length, 3);
+  assert.equal(requests[2].url, "/api/action");
+  assert.equal(requests[2].body.name, "fl_job_cancel");
+  assert.ok(env.el("toast").classList.contains("err"));
+  assert.ok(env.el("toast").textContent.includes("action_not_allowed"));
+  assert.equal(env.el("refresh").disabled, false);
+
+  // 9d. Refresh button uses GET /api/state with X-FLMCP-Token and encoded project_path.
+  env.el("refresh").click();
+  await tick();
+  assert.equal(requests.length, 4);
+  assert.equal(requests[3].method, "GET");
+  assert.equal(requests[3].url, "/api/state?project_path=%2Fstudio%2FBrowserBeat.flp");
+  assert.equal(requests[3].headers["X-FLMCP-Token"], "secret-tok-123");
+  assert.equal(env.el("sync-pill").textContent, "IN SYNC");
+  assert.equal(env.el("bpm").textContent, "132");
+
+  // 9e. Polling skips while document.visibilityState === "hidden", and polls when visible.
+  env.document.visibilityState = "hidden";
+  env.advanceTimers(2500);
+  await tick();
+  assert.equal(requests.length, 4, "must not poll while tab is hidden");
+
+  pollResponse = Object.assign({}, pollResponse, {
+    project: { name: "BrowserBeat", path: "/studio/BrowserBeat.flp", bpm: 140 },
+    sync: {
+      ok: true,
+      state: "fl_dirty",
+      project_name: "BrowserBeat.flp",
+      project_path: "/studio/BrowserBeat.flp",
+      safe_to_edit_offline: false,
+      hint: "Save in FL Studio first",
+    },
+  });
+  env.document.visibilityState = "visible";
+  env.advanceTimers(2500);
+  await tick();
+  assert.equal(requests.length, 5);
+  assert.equal(requests[4].method, "GET");
+  assert.equal(requests[4].headers["X-FLMCP-Token"], "secret-tok-123");
+  assert.equal(env.el("bpm").textContent, "140");
+  assert.equal(env.el("sync-pill").textContent, "FL DIRTY");
+  assert.equal(env.posted.length, 0);
 });

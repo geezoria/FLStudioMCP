@@ -104,6 +104,115 @@
     return !!(v && typeof v === "object" && !Array.isArray(v) && typeof v.state === "string" && v.state.trim());
   }
 
+  function applyConsoleState(data, fullReplace) {
+    if (!data || typeof data !== "object" || Array.isArray(data)) return;
+    var keys = ["project", "bridge", "versions", "energy", "meters", "morph", "journal",
+                "ab_audio", "takes", "jobs", "sync"];
+    var optionalKeys = ["ab_audio", "takes", "energy", "meters", "morph", "jobs", "sync"];
+    keys.forEach(function (k) { if (k in data) state[k] = data[k]; });
+    if (fullReplace) {
+      optionalKeys.forEach(function (k) { if (!(k in data)) delete state[k]; });
+    }
+    if ("sync" in state && !isSyncPayload(state.sync)) delete state.sync;
+    if (data.tools && typeof data.tools === "object") {
+      // Replace, never merge: switching compact -> flat with partial `data.tools`
+      // must drop stale router names (e.g. `fl_flp`) and stale router actions.
+      state.tools = {};
+      for (var t in data.tools) if (typeof data.tools[t] === "string") state.tools[t] = data.tools[t];
+      var acts = data.tool_actions && typeof data.tool_actions === "object" ? data.tool_actions : {};
+      state.tool_actions = {};
+      for (var a in acts) if (typeof acts[a] === "string") state.tool_actions[a] = acts[a];
+    }
+  }
+
+  // ---- Standalone loopback HTTP bridge (`flmcp console`) --------------------
+  function httpApi() {
+    var api = window.__FLMCP_HTTP_API__;
+    return api && typeof api === "object" && typeof api.token === "string" && api.token ? api : null;
+  }
+  function httpBase(api) {
+    return typeof api.baseUrl === "string" ? api.baseUrl.replace(/\/+$/, "") : "";
+  }
+  function stateUrl(api, projectPath) {
+    var url = httpBase(api) + "/api/state";
+    var p = projectPath || (state.project && state.project.path) || "";
+    if (p) url += "?project_path=" + encodeURIComponent(String(p));
+    return url;
+  }
+  function parseHttpBody(resp) {
+    if (resp && typeof resp.json === "function") {
+      return resp.json().catch(function () { return null; });
+    }
+    if (resp && typeof resp.text === "function") {
+      return resp.text().then(function (raw) {
+        if (!raw) return null;
+        try { return JSON.parse(raw); } catch (e) { return null; }
+      });
+    }
+    return Promise.resolve(null);
+  }
+  function fetchJson(url, opts) {
+    var fn = typeof window.fetch === "function" ? window.fetch : (typeof fetch === "function" ? fetch : null);
+    if (!fn) return Promise.reject(new Error("fetch is not available"));
+    return fn(url, opts).then(function (resp) {
+      return parseHttpBody(resp).then(function (body) {
+        if (!resp || !resp.ok) {
+          var msg = (body && typeof body === "object" && (body.error || body.message)) ||
+            ("HTTP " + (resp && resp.status != null ? resp.status : "error"));
+          throw new Error(String(msg));
+        }
+        if (!body || typeof body !== "object") {
+          throw new Error("Invalid JSON response");
+        }
+        return body;
+      });
+    });
+  }
+  function fetchState(api, projectPath) {
+    return fetchJson(stateUrl(api, projectPath), {
+      method: "GET",
+      headers: { "X-FLMCP-Token": api.token }
+    });
+  }
+  function callToolHttp(api, kind, req) {
+    if (kind === "refresh") {
+      var args = (req && req.arguments) || {};
+      var pp = args.project_path || (args.args && args.args.project_path) || "";
+      return fetchState(api, pp).then(function (data) {
+        return { structuredContent: data, isError: false, _stateRefreshed: true };
+      });
+    }
+    return fetchJson(httpBase(api) + "/api/action", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-FLMCP-Token": api.token
+      },
+      body: JSON.stringify({ name: req.name, arguments: req.arguments || {} })
+    }).then(function (body) {
+      var hasState = !!(body.state && typeof body.state === "object" && !Array.isArray(body.state));
+      if (hasState) {
+        applyConsoleState(body.state, body.state.resource_uri === CONSOLE_URI);
+      }
+      if (body.ok === false) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: String(body.error || "Action failed") }],
+          structuredContent: body.result && typeof body.result === "object"
+            ? body.result
+            : { ok: false, error: body.error || "Action failed" },
+          _stateRefreshed: hasState
+        };
+      }
+      var resData = body.result && typeof body.result === "object" ? body.result : {};
+      return {
+        isError: false,
+        structuredContent: resData,
+        _stateRefreshed: hasState
+      };
+    });
+  }
+
   // `kind` names the console button that made the call. Results the host pushes
   // have no kind: they only count when they are console state (`resource_uri`),
   // so another tool's `versions` or `project` key can never replace the console's.
@@ -127,23 +236,7 @@
           state.takes = data.takes;
         }
       } else if (kind === "refresh" || isConsole) {
-        var keys = ["project", "bridge", "versions", "energy", "meters", "morph", "journal",
-                    "ab_audio", "takes", "jobs", "sync"];
-        var optionalKeys = ["ab_audio", "takes", "energy", "meters", "morph", "jobs", "sync"];
-        keys.forEach(function (k) { if (k in data) state[k] = data[k]; });
-        if (isConsole) {
-          optionalKeys.forEach(function (k) { if (!(k in data)) delete state[k]; });
-        }
-        if ("sync" in state && !isSyncPayload(state.sync)) delete state.sync;
-        if (data.tools && typeof data.tools === "object") {
-          // Replace, never merge: switching compact -> flat with partial `data.tools`
-          // must drop stale router names (e.g. `fl_flp`) and stale router actions.
-          state.tools = {};
-          for (var t in data.tools) if (typeof data.tools[t] === "string") state.tools[t] = data.tools[t];
-          var acts = data.tool_actions && typeof data.tool_actions === "object" ? data.tool_actions : {};
-          state.tool_actions = {};
-          for (var a in acts) if (typeof acts[a] === "string") state.tool_actions[a] = acts[a];
-        }
+        applyConsoleState(data, isConsole);
       }
       if (!result.isError && isSyncPayload(data.sync)) {
         var syncKey = data.sync.state.trim().toLowerCase();
@@ -235,10 +328,14 @@
   function callTool(kind, args, label, quiet) {
     var req = resolveToolCall(kind, args);
     if (!req || busy) return Promise.resolve();
+    var api = httpApi();
     var done = false;
+    var stateRefreshed = false;
     setBusy(true);
-    return request("tools/call", req)
+    var callPromise = api ? callToolHttp(api, kind, req) : request("tools/call", req);
+    return callPromise
       .then(function (res) {
+        if (res && res._stateRefreshed) stateRefreshed = true;
         applyToolResult(res, kind);
         if (!(res && res.isError)) {
           var sc = res && res.structuredContent;
@@ -293,7 +390,7 @@
       .then(function () {
         setBusy(false);
         // A rollback or undo moves HEAD and the journal: reload them without replacing the toast.
-        if (done && (kind === "rollback" || kind === "checkpoint_rollback")) {
+        if (done && !stateRefreshed && (kind === "rollback" || kind === "checkpoint_rollback")) {
           return callTool("refresh", {}, "Refresh", true).then(function () { return done; });
         }
         return done;
@@ -1239,16 +1336,58 @@
     });
   });
 
-  render();
-  if (typeof ResizeObserver === "function") {
-    new ResizeObserver(function () {
-      notify("ui/notifications/size-changed", { height: Math.ceil(document.documentElement.scrollHeight) });
-    }).observe(document.body);
+  var pollTimer = null;
+  var pollInFlight = false;
+  function startStandalonePolling(api) {
+    var rawMs = num(api.pollMs);
+    if (api.pollMs === false || rawMs === 0) return;
+    var intervalMs = rawMs != null && rawMs > 0 ? Math.max(50, Math.floor(rawMs)) : 2500;
+    function scheduleNext() {
+      clearTimeout(pollTimer);
+      pollTimer = setTimeout(pollOnce, intervalMs);
+    }
+    function pollOnce() {
+      pollTimer = null;
+      if (document.visibilityState === "hidden" || busy || pollInFlight) {
+        scheduleNext();
+        return;
+      }
+      pollInFlight = true;
+      fetchState(api)
+        .then(function (data) {
+          applyConsoleState(data, data.resource_uri === CONSOLE_URI);
+          render();
+        })
+        .catch(function () { /* keep current UI if server is briefly unreachable */ })
+        .then(function () {
+          pollInFlight = false;
+          scheduleNext();
+        });
+    }
+    scheduleNext();
+    if (typeof window.addEventListener === "function") {
+      window.addEventListener("beforeunload", function () {
+        clearTimeout(pollTimer);
+        pollTimer = null;
+      });
+    }
   }
-  request("ui/initialize", {
-    protocolVersion: PROTOCOL,
-    appInfo: { name: "fLMCP Session Console", version: "1" },
-    appCapabilities: {}
-  }).then(function () { notify("ui/notifications/initialized", {}); })
-    .catch(function () { /* standalone preview: no host */ });
+
+  render();
+  var standaloneApi = httpApi();
+  if (standaloneApi) {
+    startStandalonePolling(standaloneApi);
+  } else {
+    if (typeof ResizeObserver === "function") {
+      new ResizeObserver(function () {
+        notify("ui/notifications/size-changed", { height: Math.ceil(document.documentElement.scrollHeight) });
+      }).observe(document.body);
+    }
+    request("ui/initialize", {
+      protocolVersion: PROTOCOL,
+      appInfo: { name: "fLMCP Session Console", version: "1" },
+      appCapabilities: {}
+    }).then(function () { notify("ui/notifications/initialized", {}); })
+      .catch(function () { /* standalone preview: no host */ });
+  }
 })();

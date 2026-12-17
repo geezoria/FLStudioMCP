@@ -84,6 +84,15 @@ CONSOLE_CSP = (
     "img-src data:; media-src data: blob:"
 )
 CONSOLE_CSP_META = f'<meta http-equiv="Content-Security-Policy" content="{CONSOLE_CSP}">'
+# Standalone loopback browser mode (`flmcp console`): adds `connect-src 'self'` so the
+# page can talk to its own local `/api/state` and `/api/action` endpoints only.
+CONSOLE_STANDALONE_CSP = (
+    "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+    "media-src data: blob:; img-src data:; connect-src 'self';"
+)
+CONSOLE_STANDALONE_CSP_META = (
+    f'<meta http-equiv="Content-Security-Policy" content="{CONSOLE_STANDALONE_CSP}">'
+)
 # `_meta` of the `ui://` resource: no connect or resource domains at all.
 CONSOLE_RESOURCE_META: dict[str, Any] = {
     "ui": {"prefersBorder": True, "csp": {"connectDomains": [], "resourceDomains": []}},
@@ -594,9 +603,28 @@ def _load_asset(filename: str) -> str:
     return text.replace("\r\n", "\n")
 
 
-def build_console_html(initial_state: dict[str, Any] | None = None) -> str:
-    """Return the self-contained Session Console page with `initial_state` embedded safely."""
+def _sanitize_standalone_api(standalone_api: dict[str, Any] | None) -> dict[str, Any] | None:
+    if standalone_api is None:
+        return None
+    if not isinstance(standalone_api, dict):
+        raise ValueError("standalone_api must be a dict or None")
+    return json.loads(json.dumps(standalone_api, default=str, allow_nan=False))
+
+
+def build_console_html(
+    initial_state: dict[str, Any] | None = None,
+    standalone_api: dict[str, Any] | None = None,
+) -> str:
+    """Return the self-contained Session Console page with `initial_state` embedded safely.
+
+    When `standalone_api` is ``None`` (default MCP Apps iframe mode), the strict
+    ``default-src 'none'`` CSP (without ``connect-src``) is used and no HTTP API
+    config is injected. When `standalone_api` is provided (standalone browser
+    mode), ``window.__FLMCP_HTTP_API__`` is safely JSON-injected and
+    ``connect-src 'self'`` is added to the page's CSP meta tag.
+    """
     state = console_state(initial_state)
+    api_cfg = _sanitize_standalone_api(standalone_api)
     js_tokens = {
         "PROTOCOL": script_safe_json(MCP_APPS_PROTOCOL_VERSION),
         "CONSOLE_URI": script_safe_json(CONSOLE_RESOURCE_URI),
@@ -604,8 +632,10 @@ def build_console_html(initial_state: dict[str, Any] | None = None) -> str:
         "SYNC_TOOLS": script_safe_json(SYNC_DEFAULT_TOOLS),
     }
     js = _JS_TOKEN_RE.sub(lambda match: js_tokens[match.group(1)], _load_asset("session_console.js"))
+    if api_cfg is not None:
+        js = f"window.__FLMCP_HTTP_API__ = {script_safe_json(api_cfg)};\n{js}"
     html_tokens = {
-        "CSP_META": CONSOLE_CSP_META,
+        "CSP_META": CONSOLE_STANDALONE_CSP_META if api_cfg is not None else CONSOLE_CSP_META,
         "CSS": _load_asset("session_console.css"),
         "INITIAL_STATE": script_safe_json(state),
         "JS": js,
