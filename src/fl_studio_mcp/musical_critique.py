@@ -1041,14 +1041,18 @@ def analyze_tonal_and_harmonic_clash(
     mag, freqs, frame_times = _stft_magnitude(mono_chroma, eff_rate, n_fft, hop)
     power = mag * mag
 
+    power = np.where(power < 1e-30, 0.0, power)
+
     nyq = eff_rate / 2.0
     f_min = 60.0
     f_max = min(4200.0, nyq * 0.90)
     fb_main = _build_chroma_filterbank(freqs, f_min, f_max)
     fb_lowmid = _build_chroma_filterbank(freqs, 180.0, min(450.0, nyq * 0.90))
 
-    chroma_frames = power @ fb_main.T  # (n_frames, 12)
-    lowmid_frames = power @ fb_lowmid.T  # (n_frames, 12)
+    # Guard against spurious Apple Accelerate BLAS FP-flag warnings on numpy 2.2 arm64.
+    with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+        chroma_frames = np.nan_to_num(power @ fb_main.T, nan=0.0, posinf=0.0, neginf=0.0)  # (n_frames, 12)
+        lowmid_frames = np.nan_to_num(power @ fb_lowmid.T, nan=0.0, posinf=0.0, neginf=0.0)  # (n_frames, 12)
 
     band_mask = (freqs >= f_min) & (freqs <= f_max)
     lm_mask = (freqs >= 180.0) & (freqs <= min(450.0, nyq * 0.90))
