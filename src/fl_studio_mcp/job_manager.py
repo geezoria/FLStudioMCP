@@ -309,6 +309,8 @@ class BackgroundJobManager:
         self._lock = threading.RLock()
         self._jobs: OrderedDict[str, _Job] = OrderedDict()
         self._active_paths: dict[str, str] = {}
+        self._evicted_ids: OrderedDict[str, None] = OrderedDict()
+        self._cleared_ids: set[str] = set()
         self._seq = itertools.count(1)
         self._closed = False
         self._persist = bool(persist)
@@ -358,22 +360,85 @@ class BackgroundJobManager:
                 log.info("Merged %d persisted jobs after an earlier read failure", len(prior_jobs))
         return True
 
-    def _persist_locked(self) -> None:
+    def _persist_locked(self, *, full_clear: bool = False) -> None:
         """Persist bounded job metadata summaries to `state_store`. Caller holds `self._lock`."""
         if not self._persist or not state_store.is_persistence_enabled():
+            return
+        if full_clear:
+            active_only = [
+                j.summary_record()
+                for j in sorted(self._jobs.values(), key=lambda j: j.seq)
+                if j.status in ACTIVE_STATES
+            ]
+            state_store.save_state(
+                _JOBS_STATE_NAMESPACE,
+                {"jobs": active_only},
+                base_dir=self._state_dir,
+            )
             return
         if self._load_failed and not self._recover_failed_load_locked():
             log.warning("Not saving jobs state: existing file still cannot be read; refusing to overwrite")
             return
+
         ordered = sorted(self._jobs.values(), key=lambda j: j.seq)
-        active = [j for j in ordered if j.status in ACTIVE_STATES]
-        finished = [j for j in ordered if j.status in FINISHED_STATES]
-        kept = sorted(active + finished[-self.max_retained:], key=lambda j: j.seq)
-        state_store.save_state(
-            _JOBS_STATE_NAMESPACE,
-            {"jobs": [j.summary_record() for j in kept]},
-            base_dir=self._state_dir,
-        )
+        local_active_jobs = [j for j in ordered if j.status in ACTIVE_STATES]
+        local_finished_jobs = [j for j in ordered if j.status in FINISHED_STATES]
+        local_active = [j.summary_record() for j in local_active_jobs]
+        local_finished = [j.summary_record() for j in local_finished_jobs]
+        local_ids = {j.job_id for j in ordered}
+        ignored_ids = set(self._evicted_ids) | self._cleared_ids
+
+        def _created_ts(row: dict[str, Any]) -> float:
+            raw = row.get("created_at")
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw):
+                return float(raw)
+            return 0.0
+
+        def _merge(disk: dict[str, Any] | None) -> dict[str, Any]:
+            disk_active: list[dict[str, Any]] = []
+            disk_finished: list[dict[str, Any]] = []
+            if isinstance(disk, dict) and isinstance(disk.get("jobs"), list):
+                for row in disk["jobs"]:
+                    if not isinstance(row, dict):
+                        continue
+                    jid = row.get("job_id")
+                    kind = row.get("kind")
+                    status = row.get("status")
+                    if (
+                        not isinstance(jid, str)
+                        or not jid.strip()
+                        or not isinstance(kind, str)
+                        or not kind.strip()
+                        or status not in (ACTIVE_STATES | FINISHED_STATES)
+                    ):
+                        continue
+                    if jid in local_ids or jid in ignored_ids:
+                        continue
+                    if status in ACTIVE_STATES:
+                        disk_active.append(dict(row))
+                    else:
+                        disk_finished.append(dict(row))
+
+            if not disk_active and not disk_finished:
+                kept = sorted(
+                    local_active_jobs + local_finished_jobs[-self.max_retained:],
+                    key=lambda j: j.seq,
+                )
+                return {"jobs": [j.summary_record() for j in kept]}
+
+            merged_finished = disk_finished + local_finished
+            merged_finished.sort(key=_created_ts)
+            kept_finished = merged_finished[-self.max_retained:]
+            return {"jobs": kept_finished + disk_active + local_active}
+
+        try:
+            state_store.update_state(
+                _JOBS_STATE_NAMESPACE,
+                _merge,
+                base_dir=self._state_dir,
+            )
+        except TimeoutError as exc:
+            log.warning("Timed out persisting jobs state: %s", exc)
 
     def _load_persisted(self) -> None:
         status, data = state_store.load_state_status(_JOBS_STATE_NAMESPACE, base_dir=self._state_dir)
@@ -510,6 +575,10 @@ class BackgroundJobManager:
         finished.sort(key=lambda j: (j.finished_mono or 0.0, j.seq))
         for j in finished[:excess]:
             self._jobs.pop(j.job_id, None)
+            self._evicted_ids[j.job_id] = None
+            self._evicted_ids.move_to_end(j.job_id)
+            while len(self._evicted_ids) > 512:
+                self._evicted_ids.popitem(last=False)
 
     def _set_progress(self, job: _Job, fraction: float, message: str) -> None:
         try:
@@ -620,6 +689,17 @@ class BackgroundJobManager:
         with self._lock:
             snap = job.snapshot(with_result=False)
         return {**snap, "ok": True, "hooks_run": ran}
+
+    def clear(self) -> int:
+        """Drop finished jobs and clear persisted finished history while active jobs keep running."""
+        with self._lock:
+            finished_ids = [jid for jid, j in self._jobs.items() if j.status in FINISHED_STATES]
+            for jid in finished_ids:
+                self._jobs.pop(jid, None)
+                self._cleared_ids.add(jid)
+            self._load_failed = False
+            self._persist_locked(full_clear=True)
+            return len(finished_ids)
 
     def shutdown(self, wait: bool = False) -> None:
         """Cancel every active job (running hooks) and stop the worker pool."""

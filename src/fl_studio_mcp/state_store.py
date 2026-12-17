@@ -10,13 +10,17 @@ Pure standard library. Python 3.10+ compatible. Never prints to stdout.
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import math
 import os
 import re
 import tempfile
+import threading
 import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +35,20 @@ _NAMESPACE_RE = re.compile(r"^[a-z0-9_-]{1,64}$")
 
 _REPLACE_ATTEMPTS = 5
 _REPLACE_BACKOFF_SEC = 0.02
+_LOCK_MIN_BACKOFF_SEC = 0.005
+_LOCK_MAX_BACKOFF_SEC = 0.02
+
+
+class _LockSlot:
+    __slots__ = ("rlock", "depth")
+
+    def __init__(self) -> None:
+        self.rlock = threading.RLock()
+        self.depth = 0
+
+
+_INPROC_LOCKS_GUARD = threading.Lock()
+_INPROC_LOCKS: dict[str, _LockSlot] = {}
 
 
 def state_dir() -> Path:
@@ -71,6 +89,138 @@ def state_path(namespace: str, *, base_dir: Path | None = None) -> Path:
     ns = _validate_namespace(namespace)
     root = Path(base_dir).expanduser() if base_dir is not None else state_dir()
     return root / f"{ns}.json"
+
+
+def _validate_timeout(timeout: float) -> float:
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not math.isfinite(timeout)
+        or float(timeout) < 0.0
+    ):
+        raise ValueError("timeout must be a non-negative finite number")
+    return float(timeout)
+
+
+def _validate_max_age(max_age_sec: float | None) -> float | None:
+    if max_age_sec is None:
+        return None
+    if (
+        isinstance(max_age_sec, bool)
+        or not isinstance(max_age_sec, (int, float))
+        or not math.isfinite(max_age_sec)
+        or float(max_age_sec) < 0.0
+    ):
+        raise ValueError("max_age_sec must be a non-negative finite number")
+    return float(max_age_sec)
+
+
+def _lock_key(lock_path: Path) -> str:
+    try:
+        resolved = lock_path.resolve()
+    except OSError:
+        resolved = Path(os.path.abspath(str(lock_path)))
+    return os.path.normcase(str(resolved))
+
+
+@contextmanager
+def state_lock(
+    namespace: str,
+    *,
+    base_dir: Path | None = None,
+    timeout: float = 5.0,
+) -> Iterator[None]:
+    """Acquire an exclusive in-process + cross-process lock for ``namespace``.
+
+    Acquires an in-process per-lock-path :class:`threading.RLock` first so
+    reentrant or multi-threaded calls within one process serialize without
+    self-deadlocking on Windows ``msvcrt.locking`` or POSIX ``fcntl.flock``,
+    then acquires a cross-process exclusive lock on ``<dir>/.<namespace>.lock``.
+    Never deletes the lock file on release. Yields immediately without touching
+    disk when :func:`is_persistence_enabled` is False.
+    """
+    path = state_path(namespace, base_dir=base_dir)
+    eff_timeout = _validate_timeout(timeout)
+    if not is_persistence_enabled():
+        yield
+        return
+
+    lock_path = path.parent / f".{path.stem}.lock"
+    key = _lock_key(lock_path)
+    with _INPROC_LOCKS_GUARD:
+        slot = _INPROC_LOCKS.get(key)
+        if slot is None:
+            slot = _LockSlot()
+            _INPROC_LOCKS[key] = slot
+
+    deadline = time.monotonic() + eff_timeout
+    if eff_timeout <= 0.0:
+        got_inproc = slot.rlock.acquire(blocking=False)
+    else:
+        got_inproc = slot.rlock.acquire(timeout=eff_timeout)
+    if not got_inproc:
+        raise TimeoutError(f"Timed out after {eff_timeout:g}s waiting for state lock {lock_path}")
+
+    try:
+        if slot.depth > 0:
+            slot.depth += 1
+            try:
+                yield
+            finally:
+                slot.depth -= 1
+            return
+
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        # Never delete the lock file: waiters must lock the same inode/file even
+        # while a holder exits. Windows permits byte-range locking past EOF.
+        with lock_path.open("a+b") as lock_file:
+            fd = lock_file.fileno()
+            if os.name == "nt":
+                import msvcrt
+
+                def acquire() -> None:
+                    lock_file.seek(0)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+
+                def release() -> None:
+                    lock_file.seek(0)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                def acquire() -> None:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+                def release() -> None:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+
+            delay = _LOCK_MIN_BACKOFF_SEC
+            while True:
+                try:
+                    acquire()
+                    break
+                except OSError as exc:
+                    if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                        raise
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        raise TimeoutError(
+                            f"Timed out after {eff_timeout:g}s waiting for state lock {lock_path}"
+                        ) from exc
+                    time.sleep(min(delay, remaining))
+                    delay = min(delay * 1.5, _LOCK_MAX_BACKOFF_SEC)
+
+            slot.depth = 1
+            try:
+                yield
+            finally:
+                slot.depth = 0
+                try:
+                    release()
+                except OSError:
+                    log.debug("Could not unlock state lock %s before closing", lock_path, exc_info=True)
+    finally:
+        slot.rlock.release()
 
 
 def _json_safe(value: Any) -> Any:
@@ -137,10 +287,7 @@ def _load_state_record_status(
 ) -> tuple[str, dict[str, Any] | None]:
     """Load the state record along with a status: ``'ok' | 'missing' | 'corrupt' | 'io_error'``."""
     path = state_path(namespace, base_dir=base_dir)
-    if max_age_sec is not None:
-        if (isinstance(max_age_sec, bool) or not isinstance(max_age_sec, (int, float))
-                or not math.isfinite(max_age_sec) or float(max_age_sec) < 0.0):
-            raise ValueError("max_age_sec must be a non-negative finite number")
+    eff_max_age = _validate_max_age(max_age_sec)
     if not is_persistence_enabled():
         return "missing", None
     try:
@@ -162,6 +309,13 @@ def _load_state_record_status(
         quarantine_file(path, "invalid state record envelope")
         return "corrupt", None
 
+    gen_raw = record.get("generation")
+    if gen_raw is None:
+        record = {**record, "generation": 0}
+    elif isinstance(gen_raw, bool) or not isinstance(gen_raw, int) or gen_raw < 0:
+        quarantine_file(path, "invalid generation counter")
+        return "corrupt", None
+
     saved_at = record.get("saved_at")
     if saved_at is not None and (
         isinstance(saved_at, bool) or not isinstance(saved_at, (int, float)) or not math.isfinite(saved_at)
@@ -169,11 +323,11 @@ def _load_state_record_status(
         quarantine_file(path, "invalid saved_at timestamp")
         return "corrupt", None
 
-    if max_age_sec is not None:
+    if eff_max_age is not None:
         if saved_at is None:
             quarantine_file(path, "missing saved_at timestamp")
             return "corrupt", None
-        if time.time() - float(saved_at) > float(max_age_sec):
+        if time.time() - float(saved_at) > eff_max_age:
             return "missing", None
 
     return "ok", record
@@ -211,7 +365,7 @@ def load_state_record(
     base_dir: Path | None = None,
     max_age_sec: float | None = None,
 ) -> dict[str, Any] | None:
-    """Load the full envelope ``{"schema_version", "saved_at", "data"}`` for ``namespace``, or None.
+    """Load the full envelope ``{"schema_version", "generation", "saved_at", "data"}`` for ``namespace``, or None.
 
     * Validates ``namespace`` (raises ``ValueError`` if invalid).
     * Returns ``None`` when persistence is disabled or the file does not exist.
@@ -235,14 +389,31 @@ def load_state(
     return record["data"]
 
 
+def _peek_generation(path: Path) -> int:
+    """Best-effort read of the current ``generation`` counter from ``path`` (0 if absent/legacy)."""
+    try:
+        raw = path.read_bytes()
+        record = json.loads(raw.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return 0
+    if not isinstance(record, dict):
+        return 0
+    gen = record.get("generation")
+    if isinstance(gen, int) and not isinstance(gen, bool) and gen >= 0:
+        return gen
+    return 0
+
+
 def save_state(
     namespace: str,
     payload: dict[str, Any],
     *,
     base_dir: Path | None = None,
     schema_version: int = 1,
+    generation: int | None = None,
+    timeout: float = 5.0,
 ) -> Path | None:
-    """Atomically persist ``payload`` under ``namespace``.
+    """Atomically persist ``payload`` under ``namespace`` while holding :func:`state_lock`.
 
     Returns the written ``Path``, or ``None`` when persistence is disabled or an I/O
     error prevented saving (warnings are logged; callers are never crashed).
@@ -252,29 +423,98 @@ def save_state(
         raise ValueError("State payload must be a dict")
     if isinstance(schema_version, bool) or not isinstance(schema_version, int) or schema_version < 1:
         raise ValueError("schema_version must be an integer >= 1")
+    if generation is not None and (isinstance(generation, bool) or not isinstance(generation, int) or generation < 0):
+        raise ValueError("generation must be a non-negative integer")
+    eff_timeout = _validate_timeout(timeout)
     if not is_persistence_enabled():
         return None
 
-    envelope = {
-        "schema_version": schema_version,
-        "saved_at": time.time(),
-        "data": _json_safe(payload),
-    }
     try:
-        body = json.dumps(envelope, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
-        atomic_write_text(path, body)
+        with state_lock(namespace, base_dir=base_dir, timeout=eff_timeout):
+            eff_gen = (_peek_generation(path) + 1) if generation is None else generation
+            envelope = {
+                "schema_version": schema_version,
+                "generation": eff_gen,
+                "saved_at": time.time(),
+                "data": _json_safe(payload),
+            }
+            body = json.dumps(envelope, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+            atomic_write_text(path, body)
     except (OSError, TypeError, ValueError) as exc:
         log.warning("Could not persist state namespace %r to %s: %s", namespace, path, exc)
         return None
     return path
 
 
+def update_state(
+    namespace: str,
+    updater: Callable[[dict[str, Any] | None], dict[str, Any] | None],
+    *,
+    base_dir: Path | None = None,
+    schema_version: int = 1,
+    max_age_sec: float | None = None,
+    timeout: float = 5.0,
+) -> dict[str, Any] | None:
+    """Atomically read-modify-write ``namespace`` under :func:`state_lock`.
+
+    Returns ``None`` without touching disk when persistence is disabled, when the
+    existing file hits a transient ``io_error`` (preventing blind overwrites), or
+    when ``updater`` returns ``None``. Otherwise writes the updated dict with a
+    monotonically incremented ``generation`` counter and returns it.
+    """
+    path = state_path(namespace, base_dir=base_dir)
+    if not callable(updater):
+        raise ValueError("updater must be callable")
+    if isinstance(schema_version, bool) or not isinstance(schema_version, int) or schema_version < 1:
+        raise ValueError("schema_version must be an integer >= 1")
+    eff_max_age = _validate_max_age(max_age_sec)
+    eff_timeout = _validate_timeout(timeout)
+    if not is_persistence_enabled():
+        return None
+
+    with state_lock(namespace, base_dir=base_dir, timeout=eff_timeout):
+        status, record = _load_state_record_status(namespace, base_dir=base_dir, max_age_sec=eff_max_age)
+        if status == "io_error":
+            log.warning(
+                "Could not read state namespace %r at %s for update; skipping write without overwriting",
+                namespace,
+                path,
+            )
+            return None
+        current_data = record["data"] if (status == "ok" and record is not None) else None
+        raw_gen = record.get("generation", 0) if (status == "ok" and record is not None) else 0
+        prev_gen = raw_gen if (isinstance(raw_gen, int) and not isinstance(raw_gen, bool) and raw_gen >= 0) else 0
+
+        new_data = updater(current_data)
+        if new_data is None:
+            return None
+        if not isinstance(new_data, dict):
+            raise ValueError("State updater must return a dict or None")
+
+        envelope = {
+            "schema_version": schema_version,
+            "generation": prev_gen + 1,
+            "saved_at": time.time(),
+            "data": _json_safe(new_data),
+        }
+        try:
+            body = json.dumps(envelope, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+            atomic_write_text(path, body)
+        except (OSError, TypeError, ValueError) as exc:
+            log.warning("Could not persist state namespace %r to %s: %s", namespace, path, exc)
+            return None
+        return new_data
+
+
 def clear_state(namespace: str, *, base_dir: Path | None = None) -> bool:
     """Remove ``<dir>/<namespace>.json`` if present. Returns True if a file was removed."""
     path = state_path(namespace, base_dir=base_dir)
+    if not path.parent.exists() or not os.path.lexists(path):
+        return False
     try:
-        path.unlink()
-        return True
+        with state_lock(namespace, base_dir=base_dir):
+            path.unlink()
+            return True
     except FileNotFoundError:
         return False
     except OSError as exc:
@@ -295,5 +535,7 @@ __all__ = [
     "quarantine_file",
     "save_state",
     "state_dir",
+    "state_lock",
     "state_path",
+    "update_state",
 ]

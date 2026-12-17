@@ -754,3 +754,249 @@ def test_action_journal_fl_setup_self_test_is_noop_and_does_not_block_rollback(
     res = j2.rollback(steps=1, dry_run=False)
     assert res["ok"] is True
     assert calls == [("patterns.move", {"direction": -1})]
+
+
+# ---------------------------------------------------------------------------
+# Cross-process locking (`state_lock`), atomic RMW (`update_state`) & generation
+# ---------------------------------------------------------------------------
+
+
+def test_state_lock_reentrant_thread_exclusion_and_timeout(tmp_path: Path) -> None:
+    lock_file = tmp_path / ".lock_demo.lock"
+
+    # Reentrant locking on the same thread must never self-deadlock (even on Windows msvcrt).
+    with state_store.state_lock("lock_demo", base_dir=tmp_path):
+        assert lock_file.is_file()
+        with state_store.state_lock("lock_demo", base_dir=tmp_path):
+            saved = state_store.save_state("lock_demo", {"nested": True}, base_dir=tmp_path)
+            assert saved == tmp_path / "lock_demo.json"
+            updated = state_store.update_state(
+                "lock_demo",
+                lambda cur: {**(cur or {}), "nested_update": True},
+                base_dir=tmp_path,
+            )
+            assert updated == {"nested": True, "nested_update": True}
+
+    # Lock file is intentionally never deleted on release.
+    assert lock_file.is_file()
+
+    # Another thread attempting to lock while held times out cleanly.
+    entered = threading.Event()
+    release = threading.Event()
+    holder_err: list[BaseException] = []
+
+    def holder() -> None:
+        try:
+            with state_store.state_lock("lock_demo", base_dir=tmp_path, timeout=2.0):
+                entered.set()
+                release.wait(5.0)
+        except BaseException as exc:  # noqa: BLE001
+            holder_err.append(exc)
+
+    t = threading.Thread(target=holder, daemon=True)
+    t.start()
+    try:
+        assert entered.wait(5.0)
+        with pytest.raises(TimeoutError):
+            with state_store.state_lock("lock_demo", base_dir=tmp_path, timeout=0.05):
+                pass
+    finally:
+        release.set()
+        t.join(timeout=5.0)
+    assert not holder_err
+
+    # Validation errors on bad namespace or timeout.
+    with pytest.raises(ValueError, match="Invalid state namespace"):
+        with state_store.state_lock("../escape", base_dir=tmp_path):
+            pass
+    with pytest.raises(ValueError, match="timeout"):
+        with state_store.state_lock("lock_demo", base_dir=tmp_path, timeout=-1.0):
+            pass
+
+
+def test_update_state_generation_monotonic_and_legacy_v1_compat(tmp_path: Path) -> None:
+    # Legacy v1 file without a `generation` field defaults to generation=0 on read.
+    legacy_path = tmp_path / "legacy_ns.json"
+    legacy_path.write_text(
+        json.dumps({"schema_version": 1, "saved_at": time.time(), "data": {"count": 10}}),
+        encoding="utf-8",
+    )
+    rec0 = state_store.load_state_record("legacy_ns", base_dir=tmp_path)
+    assert rec0 is not None
+    assert rec0["generation"] == 0
+    assert rec0["data"] == {"count": 10}
+
+    # First update_state increments 0 -> 1.
+    out1 = state_store.update_state(
+        "legacy_ns",
+        lambda cur: {"count": (cur or {}).get("count", 0) + 1},
+        base_dir=tmp_path,
+    )
+    assert out1 == {"count": 11}
+    rec1 = state_store.load_state_record("legacy_ns", base_dir=tmp_path)
+    assert rec1 is not None and rec1["generation"] == 1 and rec1["data"] == {"count": 11}
+
+    # Second update_state increments 1 -> 2.
+    out2 = state_store.update_state(
+        "legacy_ns",
+        lambda cur: {"count": (cur or {}).get("count", 0) + 5},
+        base_dir=tmp_path,
+    )
+    assert out2 == {"count": 16}
+    rec2 = state_store.load_state_record("legacy_ns", base_dir=tmp_path)
+    assert rec2 is not None and rec2["generation"] == 2 and rec2["data"] == {"count": 16}
+
+    # Returning None from updater leaves file & generation untouched.
+    assert state_store.update_state("legacy_ns", lambda _cur: None, base_dir=tmp_path) is None
+    rec_same = state_store.load_state_record("legacy_ns", base_dir=tmp_path)
+    assert rec_same is not None and rec_same["generation"] == 2 and rec_same["data"] == {"count": 16}
+
+    # save_state increments existing generation by default, or honors explicit generation=.
+    state_store.save_state("legacy_ns", {"count": 99}, base_dir=tmp_path)
+    rec3 = state_store.load_state_record("legacy_ns", base_dir=tmp_path)
+    assert rec3 is not None and rec3["generation"] == 3 and rec3["data"] == {"count": 99}
+
+    state_store.save_state("legacy_ns", {"count": 100}, base_dir=tmp_path, generation=42)
+    rec4 = state_store.load_state_record("legacy_ns", base_dir=tmp_path)
+    assert rec4 is not None and rec4["generation"] == 42 and rec4["data"] == {"count": 100}
+
+    # Non-dict return from updater raises ValueError without clobbering disk.
+    with pytest.raises(ValueError, match="dict or None"):
+        state_store.update_state("legacy_ns", lambda _cur: ["not", "a", "dict"], base_dir=tmp_path)  # type: ignore[arg-type, return-value]
+    assert state_store.load_state("legacy_ns", base_dir=tmp_path) == {"count": 100}
+
+
+def test_update_state_preserves_disk_on_io_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    path = state_store.save_state("io_guard", {"important": "data"}, base_dir=tmp_path)
+    assert path is not None
+    original_bytes = path.read_bytes()
+
+    real_read_bytes = Path.read_bytes
+    updater_called = {"n": 0}
+
+    def fail_read(self: Path) -> bytes:
+        if self == path:
+            raise PermissionError("AV scanner lock")
+        return real_read_bytes(self)
+
+    def updater(cur: dict | None) -> dict:
+        updater_called["n"] += 1
+        return {"overwritten": True}
+
+    monkeypatch.setattr(Path, "read_bytes", fail_read)
+    assert state_store.update_state("io_guard", updater, base_dir=tmp_path) is None
+    assert updater_called["n"] == 0
+    assert real_read_bytes(path) == original_bytes
+    assert not list(tmp_path.glob("*.corrupt-*"))
+
+
+def test_persistence_disabled_creates_no_lock_files_and_clear_creates_no_orphan_dirs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    # clear_state on a missing namespace/dir creates neither dir nor lock file.
+    missing_dir = tmp_path / "never_created"
+    assert state_store.clear_state("missing_ns", base_dir=missing_dir) is False
+    assert not missing_dir.exists()
+
+    # FLMCP_PERSIST_STATE=0 makes state_lock and update_state pure no-ops with zero disk writes.
+    monkeypatch.setenv(state_store.PERSIST_STATE_ENV, "0")
+    disabled_dir = tmp_path / "disabled_state"
+    with state_store.state_lock("no_lock", base_dir=disabled_dir):
+        pass
+    updater_called = {"n": 0}
+    res = state_store.update_state(
+        "no_lock",
+        lambda cur: (updater_called.__setitem__("n", updater_called["n"] + 1), {"x": 1})[1],
+        base_dir=disabled_dir,
+    )
+    assert res is None
+    assert updater_called["n"] == 0
+    assert not disabled_dir.exists()
+
+
+def test_durable_managers_merge_concurrent_instances_and_honor_tombstones(tmp_path: Path) -> None:
+    from fl_studio_mcp import project_sync
+
+    state_root = tmp_path / "shared_state"
+
+    # 1. ProjectSyncTracker: two instances merge distinct projects & respect delete tombstones + clear(None).
+    flp_a = _make_flp(tmp_path / "SyncA.flp", tempo=120.0)
+    flp_b = _make_flp(tmp_path / "SyncB.flp", tempo=128.0)
+    t1 = project_sync.ProjectSyncTracker(persist=True, state_dir=state_root)
+    t2 = project_sync.ProjectSyncTracker(persist=True, state_dir=state_root)
+    t1.record_live_baseline(flp_a, version_id="v0001")
+    t2.record_live_baseline(flp_b, version_id="v0001")
+
+    t_check = project_sync.ProjectSyncTracker(persist=True, state_dir=state_root)
+    assert {r["project_name"] for r in t_check.list_tracked()} == {"SyncA.flp", "SyncB.flp"}
+
+    # Single-key clear removes SyncA without dropping peer's SyncB.
+    assert t1.clear(flp_a) == 1
+    t_after_del = project_sync.ProjectSyncTracker(persist=True, state_dir=state_root)
+    assert [r["project_name"] for r in t_after_del.list_tracked()] == ["SyncB.flp"]
+
+    # Full clear(None) wipes everything on disk.
+    t1.clear(None)
+    assert project_sync.ProjectSyncTracker(persist=True, state_dir=state_root).list_tracked() == []
+
+    # 2. FlpTransactionManager: two instances merge pending txs & honor commit/abort tombstones.
+    m1 = flp_transaction.FlpTransactionManager(state_dir=state_root, persist_pending=True)
+    m2 = flp_transaction.FlpTransactionManager(state_dir=state_root, persist_pending=True)
+    tx_a = m1.begin(flp_a, label="From M1")["tx_id"]
+    tx_b = m2.begin(flp_b, label="From M2")["tx_id"]
+    m1.queue(tx_a, "set_tempo", tempo=132.0)
+
+    m_check = flp_transaction.FlpTransactionManager(state_dir=state_root, persist_pending=True)
+    assert {t["tx_id"] for t in m_check.pending()} == {tx_a, tx_b}
+
+    m1.abort(tx_a)
+    m_after_abort = flp_transaction.FlpTransactionManager(state_dir=state_root, persist_pending=True)
+    assert [t["tx_id"] for t in m_after_abort.pending()] == [tx_b]
+
+    # 3. TakesStore: two instances merge batches, preserve peer resolutions, and honor clear().
+    s1 = variations.TakesStore(persist=True, state_dir=state_root)
+    s2 = variations.TakesStore(persist=True, state_dir=state_root)
+    b1 = s1.register_batch(kind="compose", label="B1", takes=[{"label": "a1"}, {"label": "a2"}])
+    b2 = s2.register_batch(kind="compose", label="B2", takes=[{"label": "b1"}, {"label": "b2"}])
+
+    # Peer loads B1 and keeps a1; original s1 later registers B3 without clobbering B1's resolution.
+    s_peer = variations.TakesStore(persist=True, state_dir=state_root)
+    s_peer.keep_take(b1["takes"][0]["take_id"], log_memory=False)
+    b3 = s1.register_batch(kind="compose", label="B3", takes=[{"label": "c1"}, {"label": "c2"}])
+
+    s_final = variations.TakesStore(persist=True, state_dir=state_root)
+    assert {s_final.get_batch(bid)["label"] for bid in (b1["batch_id"], b2["batch_id"], b3["batch_id"])} == {
+        "B1", "B2", "B3",
+    }
+    b1_statuses = {t["label"]: t["status"] for t in s_final.get_batch(b1["batch_id"])["takes"]}
+    assert b1_statuses == {"a1": "kept", "a2": "discarded"}
+
+    s_final.clear()
+    assert variations.TakesStore(persist=True, state_dir=state_root).list_takes(include_resolved=True) == []
+
+    # 4. BackgroundJobManager: two instances merge jobs and honor clear().
+    jm1 = job_manager.BackgroundJobManager(max_workers=1, persist=True, state_dir=state_root)
+    jm2 = job_manager.BackgroundJobManager(max_workers=1, persist=True, state_dir=state_root)
+    try:
+        j1 = jm1.submit("render", lambda _ctx: "r1", label="JM1 Job")["job_id"]
+        j2 = jm2.submit("stems", lambda _ctx: "r2", label="JM2 Job")["job_id"]
+        assert jm1.result(j1, wait_sec=5)["status"] == "completed"
+        assert jm2.result(j2, wait_sec=5)["status"] == "completed"
+
+        jm_check = job_manager.BackgroundJobManager(max_workers=1, persist=True, state_dir=state_root)
+        try:
+            assert {row["job_id"] for row in jm_check.list_jobs()} == {j1, j2}
+            assert jm_check.clear() == 2
+        finally:
+            jm_check.shutdown(wait=True)
+
+        jm_empty = job_manager.BackgroundJobManager(max_workers=1, persist=True, state_dir=state_root)
+        try:
+            assert jm_empty.list_jobs() == []
+        finally:
+            jm_empty.shutdown(wait=True)
+    finally:
+        jm1.shutdown(wait=True)
+        jm2.shutdown(wait=True)

@@ -21,7 +21,10 @@ import re
 import stat
 import sys
 import tempfile
+import threading
 import uuid
+import weakref
+from collections import OrderedDict
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -110,13 +113,9 @@ def _check_rehydrated_asset_path(raw: Any, *, purpose: str) -> str:
     stripped = text.strip()
     lower = stripped.casefold()
     if lower.startswith("%flstudio") or lower.startswith("%data%"):
-        if "\x00" in text or any(ord(ch) < 0x20 for ch in text):
-            return "drop"
-        if not _FL_MACRO_PREFIX_RE.match(stripped):
-            return "drop"
-        if ":" in stripped or "\\\\" in stripped or "//" in stripped:
-            return "drop"
-        if any(seg == ".." for seg in re.split(r"[/\\]", stripped)):
+        if ("\x00" in text or any(ord(ch) < 0x20 for ch in text) or not _FL_MACRO_PREFIX_RE.match(stripped)
+                or ":" in stripped or "\\\\" in stripped or "//" in stripped
+                or any(seg == ".." for seg in re.split(r"[/\\]", stripped))):
             return "drop"
         return "ok"
     try:
@@ -249,62 +248,33 @@ def _is_tx_expired(created_at: float, *, now: float | None = None) -> bool:
     return cur - float(created_at) > pkg.PENDING_TX_TTL_SEC
 
 
-def _parse_persisted_tx_header(
-    row: dict[str, Any],
-    *,
-    now: float,
-) -> tuple[str, str, str, float, float] | None:
+def _parse_persisted_tx_header(row: dict[str, Any], *, now: float) -> tuple[str, str, str, float, float] | None:
     """Validate scalar fields and TTL of a persisted tx row, or None to drop it."""
-    tx_id = row.get("tx_id")
-    raw_path = row.get("path")
-    base_sha256 = row.get("base_sha256")
-    created_at = row.get("created_at")
-    if (
-        not isinstance(tx_id, str)
-        or not tx_id.strip()
-        or not isinstance(raw_path, str)
-        or not raw_path.strip()
-        or not isinstance(base_sha256, str)
-        or not base_sha256.strip()
-    ):
+    tx_id, raw_path, base_sha256, created_at = row.get("tx_id"), row.get("path"), row.get("base_sha256"), row.get("created_at")
+    if not all(isinstance(v, str) and v.strip() for v in (tx_id, raw_path, base_sha256)):
         return None
-    if (
-        isinstance(created_at, bool)
-        or not isinstance(created_at, (int, float))
-        or not math.isfinite(created_at)
-    ):
+    if isinstance(created_at, bool) or not isinstance(created_at, (int, float)) or not math.isfinite(created_at):
         return None
     if _pkg()._is_tx_expired(float(created_at), now=now):
         return None
-
     beats_raw = row.get("beats_per_bar", 4.0)
-    if (
-        isinstance(beats_raw, bool)
-        or not isinstance(beats_raw, (int, float))
-        or not math.isfinite(beats_raw)
-        or not 0.25 <= float(beats_raw) <= 32.0
-    ):
+    if (isinstance(beats_raw, bool) or not isinstance(beats_raw, (int, float))
+            or not math.isfinite(beats_raw) or not 0.25 <= float(beats_raw) <= 32.0):
         return None
     return tx_id, raw_path, base_sha256, float(created_at), float(beats_raw)
 
 
 def _serialize_pending_records(
-    txs: dict[str, _Transaction],
-    deferred_rows: dict[str, dict[str, Any]],
+    txs: dict[str, _Transaction], deferred_rows: dict[str, dict[str, Any]],
 ) -> list[dict[str, Any]]:
     """Build JSON-safe records for live pending transactions plus deferred rows."""
     pkg = _pkg()
     records: list[dict[str, Any]] = [
         {
-            "tx_id": tx.tx_id,
-            "path": str(tx.path),
-            "label": tx.label,
+            "tx_id": tx.tx_id, "path": str(tx.path), "label": tx.label,
             "ops": pkg._encode_json_safe(list(tx.ops)),
-            "base_sha256": tx.base_sha256,
-            "base_mtime_ns": tx.base_mtime_ns,
-            "beats_per_bar": tx.beats_per_bar,
-            "created": tx.created,
-            "created_at": tx.created_at,
+            "base_sha256": tx.base_sha256, "base_mtime_ns": tx.base_mtime_ns,
+            "beats_per_bar": tx.beats_per_bar, "created": tx.created, "created_at": tx.created_at,
             "base_version": list(tx.base_version) if tx.base_version is not None else None,
         }
         for tx in txs.values()
@@ -315,13 +285,54 @@ def _serialize_pending_records(
     return records
 
 
+_TX_TOMBSTONE_LIMIT = 512
+_TX_SYNC_LOCK = threading.Lock()
+_TX_SYNC_STATES: weakref.WeakKeyDictionary[Any, tuple[set[str], OrderedDict[str, None]]] = weakref.WeakKeyDictionary()
+
+
+def _caller_manager() -> Any | None:
+    try:
+        frame = sys._getframe(2)
+    except (AttributeError, ValueError):
+        return None
+    try:
+        mgr_cls = getattr(_pkg(), "FlpTransactionManager", None)
+        for _ in range(6):
+            if frame is None or mgr_cls is None:
+                return None
+            self_obj = frame.f_locals.get("self")
+            if isinstance(self_obj, mgr_cls):
+                return self_obj
+            frame = frame.f_back
+        return None
+    finally:
+        del frame
+
+
+def _tx_sync_pair(mgr: Any) -> tuple[set[str], OrderedDict[str, None]]:
+    state = _TX_SYNC_STATES.get(mgr)
+    if state is None:
+        state = (set(), OrderedDict())
+        _TX_SYNC_STATES[mgr] = state
+    return state
+
+
 def _load_pending_state_status(state_dir: Path | None) -> tuple[str, Any]:
     pkg = _pkg()
-    return pkg.state_store.load_state_status(
-        pkg._TX_STATE_NAMESPACE,
-        base_dir=state_dir,
-        max_age_sec=pkg.PENDING_TX_TTL_SEC,
+    status, data = pkg.state_store.load_state_status(
+        pkg._TX_STATE_NAMESPACE, base_dir=state_dir, max_age_sec=pkg.PENDING_TX_TTL_SEC,
     )
+    if status == "ok" and isinstance(data, dict) and isinstance(data.get("transactions"), list):
+        mgr = _caller_manager()
+        if mgr is not None:
+            with _TX_SYNC_LOCK:
+                known, deleted = _tx_sync_pair(mgr)
+                for row in data["transactions"]:
+                    row_id = row.get("tx_id") if isinstance(row, dict) else None
+                    if isinstance(row_id, str) and row_id.strip():
+                        known.add(row_id)
+                        deleted.pop(row_id, None)
+    return status, data
 
 
 def _save_pending_state(
@@ -329,10 +340,57 @@ def _save_pending_state(
     deferred_rows: dict[str, dict[str, Any]],
     *,
     state_dir: Path | None,
+    deleted_tx_ids: set[str] | frozenset[str] | None = None,
 ) -> None:
     pkg = _pkg()
-    records = _serialize_pending_records(txs, deferred_rows)
-    pkg.state_store.save_state(pkg._TX_STATE_NAMESPACE, {"transactions": records}, base_dir=state_dir)
+    local_by_id = {
+        rec["tx_id"]: rec
+        for rec in _serialize_pending_records(txs, deferred_rows)
+        if isinstance(rec.get("tx_id"), str) and rec["tx_id"].strip()
+    }
+    current_ids = set(local_by_id)
+    tombstones: set[str] = set(deleted_tx_ids or ())
+    mgr = _caller_manager()
+    if mgr is not None:
+        with _TX_SYNC_LOCK:
+            known, deleted = _tx_sync_pair(mgr)
+            for tx_id in known - current_ids:
+                deleted[tx_id] = None
+                deleted.move_to_end(tx_id)
+                while len(deleted) > _TX_TOMBSTONE_LIMIT:
+                    deleted.popitem(last=False)
+            for tx_id in current_ids:
+                deleted.pop(tx_id, None)
+            known.clear()
+            known.update(current_ids)
+            tombstones.update(deleted)
+
+    now = pkg.time.time()
+
+    def _merge(disk: dict[str, Any] | None) -> dict[str, Any]:
+        merged: dict[str, dict[str, Any]] = {}
+        rows = disk.get("transactions") if isinstance(disk, dict) and isinstance(disk.get("transactions"), list) else ()
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            row_id = row.get("tx_id")
+            if not isinstance(row_id, str) or not row_id.strip() or row_id in tombstones or row_id in local_by_id:
+                continue
+            ts = row.get("created_at")
+            if not isinstance(ts, bool) and isinstance(ts, (int, float)) and math.isfinite(ts) and pkg._is_tx_expired(float(ts), now=now):
+                continue
+            merged[row_id] = copy.deepcopy(row)
+        merged.update(local_by_id)
+        return {"transactions": list(merged.values())}
+
+    updater_fn = getattr(pkg.state_store, "update_state", None)
+    try:
+        if callable(updater_fn):
+            updater_fn(pkg._TX_STATE_NAMESPACE, _merge, base_dir=state_dir, max_age_sec=pkg.PENDING_TX_TTL_SEC)
+        else:
+            pkg.state_store.save_state(pkg._TX_STATE_NAMESPACE, _merge(None), base_dir=state_dir)
+    except TimeoutError as exc:
+        log.warning("Timed out persisting pending transactions: %s", exc)
 
 
 # ---------------------------------------------------------------------------
@@ -395,13 +453,7 @@ def _load_manifest(root: Path, project: Path) -> dict[str, Any]:
     pkg = _pkg()
     mpath = root / pkg.MANIFEST_NAME
     if not mpath.is_file():
-        return {
-            "schema": pkg.MANIFEST_SCHEMA,
-            "project": str(project),
-            "head": None,
-            "versions": [],
-            "events": [],
-        }
+        return {"schema": pkg.MANIFEST_SCHEMA, "project": str(project), "head": None, "versions": [], "events": []}
     try:
         data = json.loads(mpath.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
@@ -454,15 +506,8 @@ def _find_version(manifest: dict[str, Any], version_id: str | int) -> dict[str, 
 
 
 def _archive_version(
-    root: Path,
-    manifest: dict[str, Any],
-    data: bytes,
-    *,
-    kind: str,
-    parent: str | None,
-    label: str = "",
-    tx_id: str | None = None,
-    ops: list[str] | None = None,
+    root: Path, manifest: dict[str, Any], data: bytes, *, kind: str, parent: str | None,
+    label: str = "", tx_id: str | None = None, ops: list[str] | None = None,
 ) -> dict[str, Any]:
     pkg = _pkg()
     sha = pkg._sha256_bytes(data)
@@ -476,16 +521,9 @@ def _archive_version(
     else:
         pkg._atomic_write_bytes(target, data)
     entry = {
-        "id": vid,
-        "file": fname,
-        "sha256": sha,
-        "bytes": len(data),
-        "created": pkg._now_iso(),
-        "kind": kind,
-        "parent": parent,
-        "label": label,
-        "tx_id": tx_id,
-        "ops": ops or [],
+        "id": vid, "file": fname, "sha256": sha, "bytes": len(data),
+        "created": pkg._now_iso(), "kind": kind, "parent": parent,
+        "label": label, "tx_id": tx_id, "ops": ops or [],
     }
     manifest["versions"].append(entry)
     return entry
@@ -559,11 +597,8 @@ def _reconcile_pending(root: Path, manifest: dict[str, Any], project: Path) -> l
             entry["applied"] = False
             outcome = "commit_interrupted"
         event = {
-            "type": outcome,
-            "version_id": entry.get("id"),
-            "tx_id": entry.get("tx_id"),
-            "ts": pkg._now_iso(),
-            "path": str(out),
+            "type": outcome, "version_id": entry.get("id"), "tx_id": entry.get("tx_id"),
+            "ts": pkg._now_iso(), "path": str(out),
         }
         manifest.setdefault("events", []).append(event)
         settled.append(event)
@@ -594,14 +629,9 @@ def _list_versions_in_store(mgr: Any, project_path: str | Path) -> dict[str, Any
         {**v, "path": str(mgr._safe_archived_path(root, v.get("file")))} for v in manifest["versions"]
     ]
     out: dict[str, Any] = {
-        "ok": True,
-        "path": str(p),
-        "store": str(root),
-        "head": manifest.get("head"),
-        "current_version_id": current,
-        "current_is_unrecorded": p.is_file() and current is None and bool(versions),
-        "versions": versions,
-        "events": manifest.get("events", []),
+        "ok": True, "path": str(p), "store": str(root), "head": manifest.get("head"),
+        "current_version_id": current, "current_is_unrecorded": p.is_file() and current is None and bool(versions),
+        "versions": versions, "events": manifest.get("events", []),
     }
     if recovered:
         out["recovered_pending"] = recovered

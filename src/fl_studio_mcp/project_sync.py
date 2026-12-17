@@ -468,21 +468,81 @@ class ProjectSyncTracker:
         while len(self._projects) > self._max_projects:
             self._projects.popitem(last=False)
 
-    def _persist_locked(self) -> None:
+    def _persist_locked(self, *, full_clear: bool = False) -> None:
         if not self._persist or not state_store.is_persistence_enabled():
+            return
+        if full_clear:
+            state_store.save_state(
+                SYNC_STATE_NAMESPACE,
+                {"projects": []},
+                base_dir=self._state_dir,
+            )
             return
         if self._load_failed and not self._recover_failed_load_locked():
             log.warning("Not saving project_sync state: existing file still cannot be read; refusing to overwrite")
             return
-        projects = list(self._projects.values())
-        for key, raw_row in self._deferred_rows.items():
-            if key not in self._projects and key not in self._deleted_keys:
-                projects.append(copy.deepcopy(raw_row))
-        state_store.save_state(
-            SYNC_STATE_NAMESPACE,
-            {"projects": projects},
-            base_dir=self._state_dir,
-        )
+
+        case_insensitive = sys.platform in ("win32", "darwin")
+        deleted_keys = set(self._deleted_keys)
+        deleted_folded = {k.casefold() for k in deleted_keys} if case_insensitive else set()
+
+        def _is_deleted(k: str) -> bool:
+            return (k.casefold() in deleted_folded) if case_insensitive else (k in deleted_keys)
+
+        local_projects = {
+            _project_key(rec["project_path"]): copy.deepcopy(rec)
+            for rec in self._projects.values()
+        }
+        local_deferred = {
+            k: copy.deepcopy(raw_row)
+            for k, raw_row in self._deferred_rows.items()
+            if k not in local_projects and not _is_deleted(k)
+        }
+
+        def _merge(disk: dict[str, Any] | None) -> dict[str, Any]:
+            disk_records, disk_deferred = self._parse_persisted(disk)
+            merged_active: dict[str, dict[str, Any]] = {}
+            for rec in disk_records:
+                key = _project_key(rec["project_path"])
+                if _is_deleted(key):
+                    continue
+                merged_active[key] = rec
+            for key, rec in local_projects.items():
+                if _is_deleted(key):
+                    continue
+                existing = merged_active.get(key)
+                if existing is not None:
+                    disk_ts = float(existing.get("updated_at") or 0.0)
+                    local_ts = float(rec.get("updated_at") or 0.0)
+                    if local_ts >= disk_ts:
+                        merged_active[key] = rec
+                else:
+                    merged_active[key] = rec
+
+            active_rows = sorted(
+                merged_active.values(),
+                key=lambda r: float(r.get("updated_at") or 0.0),
+            )[-self._max_projects:]
+            active_keys = {_project_key(r["project_path"]) for r in active_rows}
+
+            merged_deferred: dict[str, dict[str, Any]] = {}
+            for key, raw_row in disk_deferred.items():
+                if key not in active_keys and not _is_deleted(key):
+                    merged_deferred[key] = copy.deepcopy(raw_row)
+            for key, raw_row in local_deferred.items():
+                if key not in active_keys and not _is_deleted(key):
+                    merged_deferred[key] = raw_row
+
+            return {"projects": active_rows + list(merged_deferred.values())}
+
+        try:
+            state_store.update_state(
+                SYNC_STATE_NAMESPACE,
+                _merge,
+                base_dir=self._state_dir,
+            )
+        except TimeoutError as exc:
+            log.warning("Timed out persisting project_sync state: %s", exc)
 
     def _resolve_key_locked(self, key: str) -> str:
         """Return existing matching key in ``self._projects`` (case-insensitive on win32/darwin)."""
@@ -528,7 +588,7 @@ class ProjectSyncTracker:
                 self._deferred_rows.clear()
                 self._deleted_keys.clear()
                 self._load_failed = False
-                self._persist_locked()
+                self._persist_locked(full_clear=True)
                 return removed
             path = _guard_project_path(flp_path)
             key = _project_key(path)

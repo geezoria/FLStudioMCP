@@ -17,6 +17,7 @@ after every change, so it survives server restarts.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -411,6 +412,47 @@ def _quarantine(path: Path, reason: str) -> Path | None:
     return state_store.quarantine_file(path, reason)
 
 
+def _journal_lock_target(path: Path) -> tuple[str, Path]:
+    """Return ``(namespace, lock_base_dir)`` for cross-process locking of ``path``.
+
+    Keeps lock files in the temp directory (per-user on POSIX) rather than
+    ``path.parent`` so the journal directory stays free of sidecar lock files.
+    """
+    try:
+        resolved = path.resolve()
+    except OSError:
+        resolved = Path(os.path.abspath(str(path)))
+    norm = os.path.normcase(str(resolved))
+    digest = hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
+    uid_fn = getattr(os, "getuid", None)
+    subdir = f"flmcp-locks-{uid_fn()}" if callable(uid_fn) else "flmcp-locks"
+    return f"journal_{digest}", Path(tempfile.gettempdir()) / subdir
+
+
+def _write_journal_atomic(path: Path, payload: dict[str, Any]) -> bool:
+    tmp_name: str | None = None
+    try:
+        body = json.dumps(payload, ensure_ascii=False, default=str, separators=(",", ":"))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(body)
+            handle.flush()
+            os.fsync(handle.fileno())
+        state_store._replace_with_retry(tmp_name, path)
+        tmp_name = None
+        return True
+    except (OSError, TypeError, ValueError) as exc:
+        log.warning("Could not save action journal to %s: %s", path, exc)
+        return False
+    finally:
+        if tmp_name is not None:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+
 def _entry_is_expired(entry: JournalEntry, *, now_ts: float, max_age_sec: float) -> bool:
     raw = str(entry.timestamp or "").strip()
     if not raw:
@@ -453,6 +495,7 @@ class ActionJournal:
         self._max_entries = max(1, max_entries)
         self._entries: deque[JournalEntry] = deque(maxlen=self._max_entries)
         self._next_id = 1
+        self._persisted_ids: set[int] = set()
         self._read_only_tools: set[str] = set()
         self._persist_path = _resolve_persist_path(persist_path) if persist else None
         self._max_age_sec = float(max_age_sec) if max_age_sec is not None else None
@@ -537,6 +580,7 @@ class ActionJournal:
         with self._lock:
             self._entries.extend(entries)
             self._next_id = next_id
+            self._persisted_ids = {e.id for e in self._entries}
 
     def _recover_failed_load_locked(self) -> bool:
         """After a failed initial read, merge the persisted history back in. True when saving is safe.
@@ -561,43 +605,142 @@ class ActionJournal:
         self._next_id = max(self._next_id + offset, prior_next)
         self._entries.clear()
         self._entries.extend(prior + current)
+        self._persisted_ids.update(e.id for e in prior)
         log.info("Merged %d persisted action journal entries after an earlier read failure", len(prior))
         return True
 
-    def _save_locked(self) -> None:
-        """Write the journal atomically. Call with `self._lock` held; never raises."""
+    def _merge_and_save_locked(
+        self,
+        *,
+        new_entry: JournalEntry | None = None,
+        rolled_back_id: int | None = None,
+        full_clear: bool = False,
+    ) -> None:
+        """Atomically read-modify-write the journal under a cross-process lock.
+
+        Caller holds ``self._lock``. Never raises.
+        """
         path = self._persist_path
         if path is None:
+            if new_entry is not None:
+                new_entry.id = self._next_id
+                self._next_id += 1
+                self._entries.append(new_entry)
             return
-        if self._load_failed and not self._recover_failed_load_locked():
-            log.warning("Not saving action journal %s: the existing file still can't be read (%s), "
-                        "and writing now would replace its history", path, self._load_error)
-            return
-        self._prune_expired_locked()
-        payload = {
-            "version": JOURNAL_FILE_VERSION,
-            "next_id": self._next_id,
-            "entries": [e.to_json() for e in self._entries],
-        }
-        tmp_name: str | None = None
+
+        lock_ns, lock_dir = _journal_lock_target(path)
         try:
-            body = json.dumps(payload, ensure_ascii=False, default=str, separators=(",", ":"))
-            path.parent.mkdir(parents=True, exist_ok=True)
-            fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(body)
-                handle.flush()
-                os.fsync(handle.fileno())
-            state_store._replace_with_retry(tmp_name, path)
-            tmp_name = None
-        except (OSError, TypeError, ValueError) as exc:
-            log.warning("Could not save action journal to %s: %s", path, exc)
-        finally:
-            if tmp_name is not None:
-                try:
-                    os.unlink(tmp_name)
-                except OSError:
-                    pass
+            with state_store.state_lock(lock_ns, base_dir=lock_dir):
+                if full_clear:
+                    try:
+                        loaded = self._read_persisted()
+                    except OSError:
+                        loaded = None
+                    if loaded is not None:
+                        _, disk_next = loaded
+                        self._next_id = max(self._next_id, disk_next)
+                    self._entries.clear()
+                    self._persisted_ids.clear()
+                    self._load_failed = False
+                    self._load_error = None
+                    payload = {
+                        "version": JOURNAL_FILE_VERSION,
+                        "next_id": self._next_id,
+                        "entries": [],
+                    }
+                    _write_journal_atomic(path, payload)
+                    return
+
+                just_recovered = False
+                if self._load_failed:
+                    if not self._recover_failed_load_locked():
+                        if new_entry is not None:
+                            new_entry.id = self._next_id
+                            self._next_id += 1
+                            self._entries.append(new_entry)
+                        log.warning(
+                            "Not saving action journal %s: the existing file still can't be read (%s), "
+                            "and writing now would replace its history",
+                            path,
+                            self._load_error,
+                        )
+                        return
+                    just_recovered = True
+
+                disk_entries: list[JournalEntry] = []
+                disk_next_id = 1
+                if not just_recovered:
+                    try:
+                        loaded = self._read_persisted()
+                    except OSError as exc:
+                        if new_entry is not None:
+                            new_entry.id = self._next_id
+                            self._next_id += 1
+                            self._entries.append(new_entry)
+                        log.warning(
+                            "Not saving action journal %s: existing file could not be read (%s)",
+                            path,
+                            exc,
+                        )
+                        return
+                    if loaded is not None:
+                        disk_entries, disk_next_id = loaded
+
+                disk_by_id = {e.id: e for e in disk_entries}
+                local_entries = list(self._entries)
+                next_free_id = max(self._next_id, disk_next_id, max(disk_by_id, default=0) + 1)
+
+                # Renumber any unsynced local entries if a peer process already claimed their id.
+                for local_entry in local_entries:
+                    if local_entry.id not in self._persisted_ids and local_entry.id in disk_by_id:
+                        local_entry.id = next_free_id
+                        next_free_id += 1
+
+                if new_entry is not None:
+                    new_entry.id = next_free_id
+                    next_free_id += 1
+                    local_entries.append(new_entry)
+
+                merged_by_id: dict[int, JournalEntry] = dict(disk_by_id)
+                for local_entry in local_entries:
+                    existing = merged_by_id.get(local_entry.id)
+                    if existing is not None and existing.rolled_back:
+                        local_entry.rolled_back = True
+                    merged_by_id[local_entry.id] = local_entry
+
+                if rolled_back_id is not None and rolled_back_id in merged_by_id:
+                    merged_by_id[rolled_back_id].rolled_back = True
+
+                merged = sorted(merged_by_id.values(), key=lambda e: e.id)
+                if self._max_age_sec is not None:
+                    now_ts = time.time()
+                    merged = [
+                        e for e in merged
+                        if not _entry_is_expired(e, now_ts=now_ts, max_age_sec=self._max_age_sec)
+                    ]
+                merged = merged[-self._max_entries:]
+
+                self._next_id = max(next_free_id, max((e.id for e in merged), default=0) + 1)
+                self._entries.clear()
+                self._entries.extend(merged)
+
+                payload = {
+                    "version": JOURNAL_FILE_VERSION,
+                    "next_id": self._next_id,
+                    "entries": [e.to_json() for e in self._entries],
+                }
+                if _write_journal_atomic(path, payload):
+                    self._persisted_ids = {e.id for e in self._entries}
+        except TimeoutError as exc:
+            if new_entry is not None and new_entry.id <= 0:
+                new_entry.id = self._next_id
+                self._next_id += 1
+                self._entries.append(new_entry)
+            log.warning("Timed out locking action journal %s: %s", path, exc)
+
+    def _save_locked(self) -> None:
+        """Write the journal atomically. Call with `self._lock` held; never raises."""
+        self._merge_and_save_locked()
 
     def mark_read_only(self, tool_name: str) -> None:
         with self._lock:
@@ -629,7 +772,7 @@ class ActionJournal:
         strategy, checkpoint, inverse, note = _extract_strategy(tool, safe_args, result, effective_ok)
         with self._lock:
             entry = JournalEntry(
-                id=self._next_id,
+                id=0,
                 timestamp=datetime.now(timezone.utc).isoformat(),
                 tool=tool,
                 args=_summarize_args(safe_args),
@@ -640,9 +783,7 @@ class ActionJournal:
                 error=effective_err,
                 note=note,
             )
-            self._next_id += 1
-            self._entries.append(entry)
-            self._save_locked()
+            self._merge_and_save_locked(new_entry=entry)
             return entry
 
     def history(
@@ -689,9 +830,13 @@ class ActionJournal:
         """Drop every entry, including the persisted history (even one that couldn't be read)."""
         with self._lock:
             count = len(self._entries)
-            self._entries.clear()
-            self._load_failed = False
-            self._save_locked()
+            if self._persist_path is None:
+                self._entries.clear()
+                self._persisted_ids.clear()
+                self._load_failed = False
+                self._load_error = None
+            else:
+                self._merge_and_save_locked(full_clear=True)
             return count
 
     def mark_rolled_back(self, entry_id: int) -> bool:
@@ -700,7 +845,7 @@ class ActionJournal:
             for entry in self._entries:
                 if entry.id == entry_id:
                     entry.rolled_back = True
-                    self._save_locked()
+                    self._merge_and_save_locked(rolled_back_id=entry_id)
                     return True
         return False
 

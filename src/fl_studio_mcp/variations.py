@@ -140,6 +140,7 @@ class TakesStore:
         self._lock = threading.RLock()
         self._batches: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._batch_locks: dict[str, threading.RLock] = {}
+        self._cleared_batch_ids: set[str] = set()
         self._max = max(1, int(max_batches))
         self._persist = bool(persist)
         self._state_dir = Path(state_dir).expanduser() if state_dir is not None else None
@@ -211,7 +212,7 @@ class TakesStore:
                 merged: OrderedDict[str, dict[str, Any]] = OrderedDict()
                 for batch in prior:
                     bid = batch["batch_id"]
-                    if bid not in self._batches:
+                    if bid not in self._batches and bid not in self._cleared_batch_ids:
                         merged[bid] = batch
                         self._batch_locks.setdefault(bid, threading.RLock())
                 for bid, batch in self._batches.items():
@@ -223,18 +224,91 @@ class TakesStore:
                 log.info("Merged %d persisted takes batches after an earlier read failure", len(prior))
         return True
 
-    def _persist_locked(self) -> None:
+    @staticmethod
+    def _batch_resolution_key(batch: dict[str, Any]) -> tuple[str, int, int]:
+        takes = batch.get("takes") or []
+        resolved_times = [str(t.get("resolved_at") or "") for t in takes if t.get("resolved_at")]
+        max_resolved = max(resolved_times, default="")
+        resolved_count = sum(1 for t in takes if t.get("status") in ("kept", "discarded"))
+        cleared_count = sum(1 for t in takes if t.get("fl_cleared"))
+        return (max_resolved, resolved_count, cleared_count)
+
+    @classmethod
+    def _merge_batch_records(
+        cls,
+        disk_batch: dict[str, Any],
+        local_batch: dict[str, Any],
+        *,
+        prefer_local: bool,
+    ) -> dict[str, Any]:
+        if prefer_local or cls._batch_resolution_key(local_batch) > cls._batch_resolution_key(disk_batch):
+            winner, other = copy.deepcopy(local_batch), disk_batch
+        else:
+            winner, other = copy.deepcopy(disk_batch), local_batch
+        other_cleared = {
+            t["take_id"]
+            for t in (other.get("takes") or ())
+            if isinstance(t, dict) and t.get("fl_cleared") and isinstance(t.get("take_id"), str)
+        }
+        if other_cleared:
+            for take in winner.get("takes") or ():
+                if isinstance(take, dict) and take.get("take_id") in other_cleared:
+                    take["fl_cleared"] = True
+        return winner
+
+    def _persist_locked(
+        self,
+        *,
+        full_clear: bool = False,
+        touched_batch_id: str | None = None,
+    ) -> None:
         """Persist batches to `state_store`. Caller holds `self._lock`."""
         if not self._persist or not state_store.is_persistence_enabled():
+            return
+        if full_clear:
+            state_store.save_state(
+                _TAKES_STATE_NAMESPACE,
+                {"batches": []},
+                base_dir=self._state_dir,
+            )
             return
         if self._load_failed and not self._recover_failed_load_locked():
             log.warning("Not saving takes state: existing file still cannot be read; refusing to overwrite")
             return
-        state_store.save_state(
-            _TAKES_STATE_NAMESPACE,
-            {"batches": list(self._batches.values())},
-            base_dir=self._state_dir,
-        )
+
+        local_batches = OrderedDict((bid, copy.deepcopy(b)) for bid, b in self._batches.items())
+        cleared_ids = set(self._cleared_batch_ids)
+
+        def _merge(disk: dict[str, Any] | None) -> dict[str, Any]:
+            disk_batches = self._parse_persisted_batches(disk)
+            merged: OrderedDict[str, dict[str, Any]] = OrderedDict()
+            for db in disk_batches:
+                bid = db["batch_id"]
+                if bid in cleared_ids:
+                    continue
+                if bid in local_batches:
+                    merged[bid] = self._merge_batch_records(
+                        db,
+                        local_batches[bid],
+                        prefer_local=(bid == touched_batch_id),
+                    )
+                else:
+                    merged[bid] = db
+            for bid, lb in local_batches.items():
+                if bid not in merged:
+                    merged[bid] = lb
+            while len(merged) > self._max:
+                merged.popitem(last=False)
+            return {"batches": list(merged.values())}
+
+        try:
+            state_store.update_state(
+                _TAKES_STATE_NAMESPACE,
+                _merge,
+                base_dir=self._state_dir,
+            )
+        except TimeoutError as exc:
+            log.warning("Timed out persisting takes state: %s", exc)
 
     def _load_persisted(self) -> None:
         status, data = state_store.load_state_status(_TAKES_STATE_NAMESPACE, base_dir=self._state_dir)
@@ -296,12 +370,13 @@ class TakesStore:
             "takes": stored_takes,
         }
         with self._lock:
+            self._cleared_batch_ids.discard(batch_id)
             self._batches[batch_id] = batch
             self._batch_locks[batch_id] = threading.RLock()
             while len(self._batches) > self._max:
                 evicted_id, _ = self._batches.popitem(last=False)
                 self._batch_locks.pop(evicted_id, None)
-            self._persist_locked()
+            self._persist_locked(touched_batch_id=batch_id)
             return copy.deepcopy(batch)
 
     def get_batch(self, batch_id: str) -> dict[str, Any]:
@@ -340,10 +415,11 @@ class TakesStore:
 
     def clear(self) -> None:
         with self._lock:
+            self._cleared_batch_ids.update(self._batches.keys())
             self._batches.clear()
             self._batch_locks.clear()
             self._load_failed = False
-            self._persist_locked()
+            self._persist_locked(full_clear=True)
 
     # -- resolution -------------------------------------------------------------
 
@@ -392,7 +468,7 @@ class TakesStore:
                             to_clear.append(copy.deepcopy(other))
                 batch_view = copy.deepcopy(batch)
                 take_view = copy.deepcopy(take)
-                self._persist_locked()
+                self._persist_locked(touched_batch_id=batch["batch_id"])
 
             cleared_ids: set[str] = set()
             cleared_patterns: list[int] = []
@@ -437,7 +513,7 @@ class TakesStore:
                         for other in cur_batch["takes"]:
                             if other["take_id"] in cleared_ids:
                                 other["fl_cleared"] = True
-                        self._persist_locked()
+                        self._persist_locked(touched_batch_id=batch_view["batch_id"])
 
         warnings: list[str] = []
         memory_path: str | None = None
@@ -476,7 +552,7 @@ class TakesStore:
                 batch_id = batch["batch_id"]
                 take_view = copy.deepcopy(take)
                 kind = batch["kind"]
-                self._persist_locked()
+                self._persist_locked(touched_batch_id=batch_id)
             if client is not None and need_clear and pattern_idx is not None:
                 err_before = len(errors)
                 _safe_call(client, errors, "patterns.clear", index=pattern_idx)
@@ -490,7 +566,7 @@ class TakesStore:
                                 if t["take_id"] == take_id:
                                     t["fl_cleared"] = True
                                     break
-                            self._persist_locked()
+                            self._persist_locked(touched_batch_id=batch_id)
         return {"ok": not errors, "take": take_view, "kind": kind, "cleared_pattern": cleared,
                 "bridge_errors": errors}
 
