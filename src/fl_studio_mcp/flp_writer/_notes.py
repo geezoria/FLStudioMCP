@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import struct
+import sys
 from pathlib import Path
 from typing import Any
 
-from .. import flp_parser
 from ._events import (
     _BIG,
     _PATTERN_CONTEXT_END,
@@ -14,11 +14,13 @@ from ._events import (
     _encode_string,
     _int_param,
     _int_set_param,
-    _rebuild,
-    _verify,
     _version_of,
-    _write_edit_file,
 )
+
+
+def _pkg() -> Any:
+    """Resolve the package façade dynamically so monkeypatching `flp_writer.*` works."""
+    return sys.modules[__package__]
 
 
 def decode_full_notes(raw: bytes | memoryview) -> list[dict[str, Any]]:
@@ -94,7 +96,7 @@ def _replace_pattern_body(
     is copied verbatim. An empty `note_payload` removes the notes; a pattern without a
     name or notes gets them right after its first `ev 65`.
     """
-    events = list(flp_parser._iter_raw_events(memoryview(body)))
+    events = list(_pkg().flp_parser._iter_raw_events(memoryview(body)))
     cur: int | None = None
     found = has_notes = has_name = False
     for key, payload, _raw in events:
@@ -148,7 +150,7 @@ def _pattern_note_payloads(body: bytes | memoryview) -> dict[int, bytes]:
     """Every pattern's concatenated `ev 224` payload, keyed by 1-based pattern index."""
     found: dict[int, bytearray] = {}
     cur: int | None = None
-    for key, payload, _raw in flp_parser._iter_raw_events(memoryview(body)):
+    for key, payload, _raw in _pkg().flp_parser._iter_raw_events(memoryview(body)):
         if key == 65:
             cur = int.from_bytes(payload, "little")
             found.setdefault(cur, bytearray())
@@ -170,7 +172,9 @@ def _find_pattern(info: dict[str, Any], pattern: int) -> dict[str, Any]:
 
 
 def _replace_notes_bytes(data: bytes, params: dict[str, Any], beats_per_bar: float) -> tuple[bytes, dict[str, Any]]:
-    before = flp_parser._inspect(data)
+    pkg = _pkg()
+    parser = pkg.flp_parser
+    before = parser._inspect(data)
     unicode = _version_of(before) >= (11, 5)
     pattern = params["pattern"]
     pat_before = _find_pattern(before, pattern)
@@ -181,19 +185,19 @@ def _replace_notes_bytes(data: bytes, params: dict[str, Any], beats_per_bar: flo
         payload = flp_builder.encode_note_records(
             params["notes"], ppq=int(before["ppq"]), beats_per_bar=beats_per_bar, where=f"Pattern {pattern}",
         )
-    body = _replace_pattern_body(
+    body = pkg._replace_pattern_body(
         bytes(data[22:]),
         pattern=pattern,
         note_payload=payload,
         name=params.get("name"),
         unicode=unicode,
     )
-    rebuilt = _rebuild(data, body)
-    after = _verify(rebuilt)
+    rebuilt = pkg._rebuild(data, body)
+    after = pkg._verify(rebuilt)
     pat_after = _find_pattern(after, pattern)
     if payload is not None:
-        expected = flp_parser._decode_pattern_notes(payload, _BIG) if payload else []
-        written = _pattern_note_payloads(memoryview(rebuilt)[22:]).get(pattern)
+        expected = parser._decode_pattern_notes(payload, _BIG) if payload else []
+        written = pkg._pattern_note_payloads(memoryview(rebuilt)[22:]).get(pattern)
         if pat_after.get("notes", []) != expected or written != payload:
             raise ValueError(f"Round-trip verification: pattern {pattern} notes don't match what was written")
     if "name" in params and pat_after.get("name") != params["name"]:
@@ -215,7 +219,9 @@ def _replace_notes_bytes(data: bytes, params: dict[str, Any], beats_per_bar: flo
 
 def _transpose_bytes(data: bytes, params: dict[str, Any], beats_per_bar: float) -> tuple[bytes, dict[str, Any]]:
     del beats_per_bar  # pitch only
-    before = flp_parser._inspect(data)
+    pkg = _pkg()
+    parser = pkg.flp_parser
+    before = parser._inspect(data)
     pattern = params["pattern"]
     semitones = params["semitones"]
     channels = set(params.get("channel") or ())
@@ -224,7 +230,7 @@ def _transpose_bytes(data: bytes, params: dict[str, Any], beats_per_bar: float) 
     cur: int | None = None
     total = moved = clamped = 0
     expected: list[int] = []
-    for key, payload, raw in flp_parser._iter_raw_events(memoryview(data)[22:]):
+    for key, payload, raw in parser._iter_raw_events(memoryview(data)[22:]):
         if key == 65:
             cur = int.from_bytes(payload, "little")
         elif key in _PATTERN_CONTEXT_END:
@@ -251,8 +257,8 @@ def _transpose_bytes(data: bytes, params: dict[str, Any], beats_per_bar: float) 
         out += raw
     if moved == 0:
         raise ValueError("transpose_pattern: no notes matched the pattern/channel filter")
-    rebuilt = _rebuild(data, bytes(out))
-    after = _verify(rebuilt)
+    rebuilt = pkg._rebuild(data, bytes(out))
+    after = pkg._verify(rebuilt)
     if [n["midi"] for n in _find_pattern(after, pattern).get("notes", [])] != expected:
         raise ValueError(f"Round-trip verification: pattern {pattern} keys don't match the transposition")
     return rebuilt, {
@@ -286,11 +292,11 @@ def replace_pattern_notes(
     and compared before anything is saved.
     """
     params = {"pattern": pattern, "notes": notes, "name": name}
-    clean = _norm_replace_notes({k: v for k, v in params.items() if v is not None})
-    return _write_edit_file(
+    return _pkg()._edit_file(
+        "replace_pattern_notes",
         source_path,
         output_path,
-        lambda data: _replace_notes_bytes(data, clean, beats_per_bar),
+        params,
         beats_per_bar=beats_per_bar,
         overwrite=overwrite,
         dry_run=dry_run,
@@ -313,11 +319,11 @@ def transpose_pattern(
     fine pitch, release, modulation, group, color and flags stay as they were.
     """
     params = {"pattern": pattern, "semitones": semitones, "channel": channel}
-    clean = _norm_transpose({k: v for k, v in params.items() if v is not None})
-    return _write_edit_file(
+    return _pkg()._edit_file(
+        "transpose_pattern",
         source_path,
         output_path,
-        lambda data: _transpose_bytes(data, clean, 4.0),
+        params,
         beats_per_bar=4.0,
         overwrite=overwrite,
         dry_run=dry_run,

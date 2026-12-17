@@ -30,25 +30,59 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
-from fl_studio_mcp import plugin_semantics  # noqa: E402
+from fl_studio_mcp import plugin_semantics, state_store  # noqa: E402
 from fl_studio_mcp.bridge_client import BridgeClient  # noqa: E402
 from fl_studio_mcp.protocol import RPCError  # noqa: E402
 from fl_studio_mcp.tools.plugins import _fetch_live_plugin_params  # noqa: E402
 
 log = logging.getLogger(__name__)
 
+_BRIDGE_ERRORS = (RPCError, ConnectionError, TimeoutError, OSError)
+
 
 class FLUnreachableError(RuntimeError):
     """Raised when FL Studio's bridge cannot be reached."""
 
 
-def _is_valid_plugin(client: Any, *, location: str, index: int, slot: int) -> bool:
+def _call_bridge(client: Any, action: str, **kwargs: Any) -> dict[str, Any]:
     try:
-        resp = client.call("plugins.isValid", index=index, slot=slot, location=location)
-    except (RPCError, ValueError, RuntimeError):
-        log.debug("plugins.isValid failed at %s index=%s slot=%s", location, index, slot, exc_info=True)
-        return False
-    return bool(isinstance(resp, dict) and resp.get("valid"))
+        resp = client.call(action, **kwargs)
+    except _BRIDGE_ERRORS as exc:
+        raise FLUnreachableError(f"FL Studio bridge call {action!r} failed: {exc}") from exc
+    if not isinstance(resp, dict):
+        raise FLUnreachableError(f"FL Studio bridge call {action!r} returned unexpected response: {resp!r}")
+    if resp.get("ok") is False:
+        err = str(resp.get("error") or f"{action} returned ok=False")
+        raise FLUnreachableError(f"FL Studio bridge call {action!r} failed: {err}")
+    return resp
+
+
+class _CheckedPluginBridge:
+    """Proxy converting bridge connectivity and error responses into `FLUnreachableError`."""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+
+    def call(self, action: str, **kwargs: Any) -> dict[str, Any]:
+        try:
+            resp = self._inner.call(action, **kwargs)
+        except _BRIDGE_ERRORS as exc:
+            raise FLUnreachableError(f"FL Studio bridge call {action!r} failed: {exc}") from exc
+        if not isinstance(resp, dict):
+            raise FLUnreachableError(
+                f"FL Studio bridge call {action!r} returned unexpected response: {resp!r}"
+            )
+        if resp.get("ok") is False:
+            err = str(resp.get("error") or f"{action} returned ok=False")
+            if "no plugin" in err.lower():
+                return resp
+            raise FLUnreachableError(f"FL Studio bridge call {action!r} failed: {err}")
+        return resp
+
+
+def _is_valid_plugin(client: Any, *, location: str, index: int, slot: int) -> bool:
+    resp = _call_bridge(client, "plugins.isValid", index=index, slot=slot, location=location)
+    return bool(resp.get("valid"))
 
 
 def _inspect_one_plugin(
@@ -63,32 +97,36 @@ def _inspect_one_plugin(
 ) -> dict[str, Any] | None:
     try:
         live_name, raw_params = _fetch_live_plugin_params(
-            client,
+            _CheckedPluginBridge(client),
             location="channel" if location == "channel" else "mixer",
             index=index,
             slot=slot,
         )
-    except (RPCError, ValueError):
+    except ValueError:
         log.debug("Skipping unreadable plugin at %s index=%s slot=%s", location, index, slot, exc_info=True)
         return None
 
     mapped = plugin_semantics.map_plugin_parameters(live_name, raw_params, base_dir=base_dir)
     profile_learned = False
     if learn and mapped["controls"]:
-        saved = plugin_semantics.save_learned_profile(
-            live_name,
-            mapped,
-            param_count=len(raw_params),
-            base_dir=base_dir,
-        )
-        profile_learned = bool(saved.get("persisted"))
-        if profile_learned:
-            mapped = {
-                **mapped,
-                "profile": saved["canonical_name"],
-                "profile_matched": True,
-                "profile_verification": "verified_live",
-            }
+        try:
+            saved = plugin_semantics.save_learned_profile(
+                live_name,
+                mapped,
+                param_count=len(raw_params),
+                base_dir=base_dir,
+            )
+        except ValueError as exc:
+            log.warning("Skipping learned profile save for %r: %s", live_name, exc)
+        else:
+            profile_learned = bool(saved.get("persisted"))
+            if profile_learned:
+                mapped = {
+                    **mapped,
+                    "profile": saved["canonical_name"],
+                    "profile_matched": True,
+                    "profile_verification": "verified_live",
+                }
 
     mapped_count = len(mapped["controls"])
     useful_total = mapped_count + int(mapped["unmapped_useful_count"])
@@ -124,16 +162,26 @@ def scan_live_plugins(
     """Scan all loaded channel generators and mixer FX plugins on a running FL Studio instance."""
     try:
         ping = client.ping()
-    except (RPCError, ConnectionError, TimeoutError, OSError) as exc:
+    except _BRIDGE_ERRORS as exc:
         raise FLUnreachableError(f"FL Studio is unreachable: {exc}") from exc
     if not isinstance(ping, dict) or ping.get("ok") is False:
-        raise FLUnreachableError(f"FL Studio ping failed: {ping!r}")
+        err = ping.get("error") if isinstance(ping, dict) else None
+        raise FLUnreachableError(f"FL Studio ping failed: {err or ping!r}")
+
+    warnings: list[str] = []
+    if learn and not state_store.is_persistence_enabled():
+        warn = (
+            "--learn was requested while FLMCP_PERSIST_STATE disables persistence; "
+            "learned profiles will not be saved."
+        )
+        log.warning(warn)
+        warnings.append(warn)
 
     rows: list[dict[str, Any]] = []
 
     if include_channels:
-        ch_resp = client.call("channels.all")
-        channels = ch_resp.get("channels") or [] if isinstance(ch_resp, dict) else []
+        ch_resp = _call_bridge(client, "channels.all")
+        channels = ch_resp.get("channels") or []
         for ch in channels:
             if not isinstance(ch, dict) or "index" not in ch:
                 continue
@@ -153,17 +201,23 @@ def scan_live_plugins(
                 rows.append(row)
 
     if include_mixer:
-        mx_resp = client.call("mixer.allTracks", include_empty=True)
-        tracks = mx_resp.get("tracks") or [] if isinstance(mx_resp, dict) else []
+        mx_resp = _call_bridge(client, "mixer.allTracks", include_empty=True, layout=True)
+        tracks = mx_resp.get("tracks") or []
         for tr in tracks:
             if not isinstance(tr, dict) or "index" not in tr:
                 continue
             tr_idx = int(tr["index"])
             tr_name = str(tr.get("name") or ("Master" if tr_idx == 0 else f"Insert {tr_idx}"))
-            slot_resp = client.call("plugins.listMixerTrack", track=tr_idx)
-            slots = slot_resp.get("slots") or [] if isinstance(slot_resp, dict) else []
+            raw_slots = tr.get("slots")
+            if isinstance(raw_slots, list):
+                slots = raw_slots
+            else:
+                slot_resp = _call_bridge(client, "plugins.listMixerTrack", track=tr_idx)
+                slots = slot_resp.get("slots") or []
             for sl in slots:
-                if not isinstance(sl, dict) or not sl.get("valid"):
+                if not isinstance(sl, dict) or "slot" not in sl:
+                    continue
+                if not sl.get("valid", True):
                     continue
                 slot_idx = int(sl["slot"])
                 row = _inspect_one_plugin(
@@ -183,7 +237,7 @@ def scan_live_plugins(
         "curated_unverified_vst": sum(1 for r in rows if r["profile_verification"] == "curated_unverified_vst"),
         "heuristic_fuzzy": sum(1 for r in rows if r["profile_verification"] == "heuristic_fuzzy"),
     }
-    return {
+    report: dict[str, Any] = {
         "ok": True,
         "fl_version": ping.get("fl_version"),
         "bridge_version": ping.get("bridge_version"),
@@ -193,6 +247,9 @@ def scan_live_plugins(
         "by_verification": by_verification,
         "plugins": rows,
     }
+    if warnings:
+        report["warnings"] = warnings
+    return report
 
 
 def _format_table(report: dict[str, Any]) -> str:
@@ -272,6 +329,15 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _write_json_file(path: Path, payload: dict[str, Any]) -> bool:
+    try:
+        state_store.atomic_write_text(path, json.dumps(payload, indent=2) + "\n")
+    except OSError as exc:
+        sys.stderr.write(f"ERROR: Could not write JSON report to {path}: {exc}\n")
+        return False
+    return True
+
+
 def main(argv: list[str] | None = None, *, client: Any = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -284,6 +350,12 @@ def main(argv: list[str] | None = None, *, client: Any = None) -> int:
         parser.error("Choose at most one of --channels-only or --mixer-only.")
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error("--timeout must be a positive finite number of seconds.")
+
+    if args.learn and not state_store.is_persistence_enabled():
+        sys.stderr.write(
+            "WARNING: --learn was requested while FLMCP_PERSIST_STATE disables persistence; "
+            "learned profiles will not be saved.\n"
+        )
 
     owned_client = client is None
     active_client = BridgeClient(timeout=args.timeout) if owned_client else client
@@ -300,9 +372,7 @@ def main(argv: list[str] | None = None, *, client: Any = None) -> int:
         if args.json == "-":
             sys.stdout.write(json.dumps(err_payload, indent=2) + "\n")
         elif args.json:
-            out_path = Path(args.json)
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-            out_path.write_text(json.dumps(err_payload, indent=2) + "\n", encoding="utf-8")
+            _write_json_file(Path(args.json), err_payload)
         sys.stderr.write(f"ERROR: {exc}\n")
         return 2
     finally:
@@ -312,9 +382,8 @@ def main(argv: list[str] | None = None, *, client: Any = None) -> int:
     if args.json == "-":
         sys.stdout.write(json.dumps(report, indent=2) + "\n")
     elif args.json:
-        out_path = Path(args.json)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        if not _write_json_file(Path(args.json), report):
+            return 1
         sys.stdout.write(_format_table(report))
     else:
         sys.stdout.write(_format_table(report))

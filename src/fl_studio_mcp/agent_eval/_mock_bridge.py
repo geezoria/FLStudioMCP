@@ -418,7 +418,15 @@ class InMemoryMockBridge:
         }
         self.markers: list[dict[str, Any]] = []
         self.plugin_name_by_channel: dict[int, str] = {0: "Serum", 1: "Serum"}
-        self.plugin_params: list[dict[str, Any]] = [
+        self.plugin_params: dict[tuple[str, int, int], list[dict[str, Any]]] = {
+            ("channel", ch, -1): self._default_plugin_params()
+            for ch in self.plugin_name_by_channel
+        }
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+
+    @staticmethod
+    def _default_plugin_params() -> list[dict[str, Any]]:
+        return [
             {"idx": 0, "name": "Master Vol", "value": 0.75, "value_string": "-3.0 dB"},
             {"idx": 1, "name": "Osc A Level", "value": 0.80, "value_string": "80%"},
             {"idx": 2, "name": "Filter 1 Cutoff", "value": 0.50, "value_string": "1.2 kHz"},
@@ -427,7 +435,25 @@ class InMemoryMockBridge:
             {"idx": 5, "name": "Env 1 Release", "value": 0.35, "value_string": "220 ms"},
             {"idx": 6, "name": "Reverb Mix", "value": 0.15, "value_string": "15%"},
         ]
-        self.calls: list[tuple[str, dict[str, Any]]] = []
+
+    @staticmethod
+    def _plugin_key(p: dict[str, Any]) -> tuple[str, int, int]:
+        loc = str(p.get("location") or "channel")
+        idx = int(p.get("index", 0))
+        slot = -1 if loc == "channel" else int(p.get("slot", 0))
+        return (loc, idx, slot)
+
+    def _params_for(self, p: dict[str, Any]) -> list[dict[str, Any]]:
+        key = self._plugin_key(p)
+        if key not in self.plugin_params:
+            self.plugin_params[key] = self._default_plugin_params()
+        return self.plugin_params[key]
+
+    @staticmethod
+    def _param_row(plist: list[dict[str, Any]], pid: int) -> dict[str, Any]:
+        if 0 <= pid < len(plist) and plist[pid].get("idx") == pid:
+            return plist[pid]
+        return next(r for r in plist if r.get("idx") == pid)
 
     @staticmethod
     def _mk_track(index: int, name: str) -> dict[str, Any]:
@@ -593,39 +619,42 @@ class InMemoryMockBridge:
 
         # Plugins
         if action == "plugins.isValid":
-            idx = int(p["index"])
-            return {"valid": idx in self.plugin_name_by_channel}
+            key = self._plugin_key(p)
+            return {"valid": key in self.plugin_params or (key[0] == "channel" and key[1] in self.plugin_name_by_channel)}
         if action == "plugins.name":
-            idx = int(p["index"])
-            return {"name": self.plugin_name_by_channel.get(idx, "Serum")}
+            key = self._plugin_key(p)
+            if key[0] == "channel":
+                return {"name": self.plugin_name_by_channel.get(key[1], "Serum")}
+            return {"name": self.plugin_name_by_channel.get(key[1], "Fruity Reeverb 2")}
         if action == "plugins.paramCount":
-            return {"count": len(self.plugin_params)}
+            return {"count": len(self._params_for(p))}
         if action == "plugins.params":
+            plist = self._params_for(p)
             off = int(p.get("offset", 0))
             lim = int(p.get("limit", 128))
-            return {"total": len(self.plugin_params), "params": [dict(r) for r in self.plugin_params[off : off + lim]]}
+            return {"total": len(plist), "params": [dict(r) for r in plist[off : off + lim]]}
         if action == "plugins.findParam":
             needle = str(p.get("name_contains") or "").lower()
             hits = [
                 {"idx": r["idx"], "name": r["name"], "value": r["value"]}
-                for r in self.plugin_params
+                for r in self._params_for(p)
                 if needle in r["name"].lower()
             ]
             return {"matches": hits}
         if action == "plugins.getParam":
-            row = self.plugin_params[int(p["param"])]
+            row = self._param_row(self._params_for(p), int(p["param"]))
             return {"value": row["value"], "value_string": row["value_string"]}
         if action == "plugins.setParam":
-            pid = int(p["param"])
+            row = self._param_row(self._params_for(p), int(p["param"]))
             val = float(p["value"])
-            self.plugin_params[pid]["value"] = val
-            self.plugin_params[pid]["value_string"] = f"{val * 100:.0f}%"
-            return {"value": val, "value_string": self.plugin_params[pid]["value_string"]}
+            row["value"] = val
+            row["value_string"] = f"{val * 100:.0f}%"
+            return {"value": val, "value_string": row["value_string"]}
         if action == "plugins.setParamValue":
-            pid = int(p["param"])
+            row = self._param_row(self._params_for(p), int(p["param"]))
             target = str(p.get("target") or "")
-            self.plugin_params[pid]["value_string"] = target
-            return {"value": self.plugin_params[pid]["value"], "value_string": target, "target": target, "verified": True}
+            row["value_string"] = target
+            return {"value": row["value"], "value_string": target, "target": target, "verified": True}
         if action == "plugins.listMixerTrack":
             return {"slots": []}
 

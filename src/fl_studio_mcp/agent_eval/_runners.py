@@ -13,6 +13,7 @@ import json
 import logging
 import math
 import os
+import sys
 import tempfile
 import time
 import urllib.error
@@ -27,15 +28,32 @@ from ._mock_bridge import (
     COMPACT_ROUTER_NAMES,
     DEFAULT_PROVIDER_MODELS,
     DISCOVERY_TOOL_NAMES,
-    InMemoryMockBridge,
     _env,
-    _patch_mock_bridge,
     _patched,
 )
-from ._scenarios import SCENARIO_BY_ID, TRAJECTORY_SCENARIOS
 from ._scenarios_core import TrajectoryContext, TrajectoryScenario, _extract_result_text
 
 log = logging.getLogger(__name__)
+
+
+def _pkg() -> Any:
+    """Resolve the package façade dynamically so monkeypatching `agent_eval.*` works."""
+    return sys.modules[__package__]
+
+
+def _record_arg_error(ctx: TrajectoryContext, name: str, raw_args: Any, error: str) -> None:
+    ctx.calls.append({
+        "turn": ctx.turns,
+        "tool": name,
+        "arguments": {"_raw_arguments": raw_args},
+        "is_error": True,
+        "is_validation_error": True,
+        "expected_error": False,
+        "payload": {"error": error},
+        "text": error,
+        "content_types": ["text"],
+        "duration_ms": 0.0,
+    })
 
 
 # ---------------------------------------------------------------------------
@@ -133,7 +151,7 @@ async def _run_anthropic_loop(
             "messages": messages,
         }
         ctx.prompt_chars += len(json.dumps(req_body))
-        resp = _http_post_json(url, req_body, headers, timeout_sec=timeout_sec)
+        resp = _pkg()._http_post_json(url, req_body, headers, timeout_sec=timeout_sec)
         blocks = resp.get("content") or []
         messages.append({"role": "assistant", "content": blocks})
         tool_uses = [b for b in blocks if isinstance(b, dict) and b.get("type") == "tool_use"]
@@ -143,6 +161,16 @@ async def _run_anthropic_loop(
         for tu in tool_uses:
             name = str(tu.get("name") or "")
             raw_input = tu.get("input")
+            if raw_input is not None and not isinstance(raw_input, dict):
+                err = f"Invalid arguments for tool {name!r}: expected JSON object, got {type(raw_input).__name__}"
+                _record_arg_error(ctx, name, raw_input, err)
+                results.append({
+                    "type": "tool_result",
+                    "tool_use_id": str(tu.get("id") or ""),
+                    "content": json.dumps({"error": err}),
+                    "is_error": True,
+                })
+                continue
             call_args = raw_input if isinstance(raw_input, dict) else {}
             res, payload = await ctx.call(name, call_args, new_turn=False)
             results.append({
@@ -193,7 +221,7 @@ async def _run_openai_loop(
             "messages": messages,
         }
         ctx.prompt_chars += len(json.dumps(req_body))
-        resp = _http_post_json(url, req_body, headers, timeout_sec=timeout_sec)
+        resp = _pkg()._http_post_json(url, req_body, headers, timeout_sec=timeout_sec)
         choices = resp.get("choices") or []
         if not choices:
             break
@@ -231,18 +259,7 @@ async def _run_openai_loop(
                 )
 
             if parse_error is not None:
-                ctx.calls.append({
-                    "turn": ctx.turns,
-                    "tool": name,
-                    "arguments": {"_raw_arguments": raw_args},
-                    "is_error": True,
-                    "is_validation_error": True,
-                    "expected_error": False,
-                    "payload": {"error": parse_error},
-                    "text": parse_error,
-                    "content_types": ["text"],
-                    "duration_ms": 0.0,
-                })
+                _record_arg_error(ctx, name, raw_args, parse_error)
                 messages.append({
                     "role": "tool",
                     "tool_call_id": str(tc.get("id") or ""),
@@ -269,7 +286,7 @@ async def _run_gemini_loop(
     timeout_sec: float,
     base_url: str | None,
 ) -> None:
-    url = base_url or f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    url = (base_url or f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent").rstrip("/")
     fn_decls = [
         {
             "name": d["name"],
@@ -293,7 +310,7 @@ async def _run_gemini_loop(
             "contents": contents,
         }
         ctx.prompt_chars += len(json.dumps(req_body))
-        resp = _http_post_json(url, req_body, headers, timeout_sec=timeout_sec)
+        resp = _pkg()._http_post_json(url, req_body, headers, timeout_sec=timeout_sec)
         candidates = resp.get("candidates") or []
         if not candidates:
             break
@@ -306,18 +323,31 @@ async def _run_gemini_loop(
         response_parts: list[dict[str, Any]] = []
         for fc in fn_calls:
             name = str(fc.get("name") or "")
+            fc_id = fc.get("id")
             raw_args = fc.get("args")
+            if raw_args is not None and not isinstance(raw_args, dict):
+                err = f"Invalid arguments for tool {name!r}: expected JSON object, got {type(raw_args).__name__}"
+                _record_arg_error(ctx, name, raw_args, err)
+                fn_resp: dict[str, Any] = {
+                    "name": name,
+                    "response": {"is_error": True, "result": json.dumps({"error": err})},
+                }
+                if fc_id:
+                    fn_resp["id"] = fc_id
+                response_parts.append({"functionResponse": fn_resp})
+                continue
             call_args = raw_args if isinstance(raw_args, dict) else {}
             res, payload = await ctx.call(name, call_args, new_turn=False)
-            response_parts.append({
-                "functionResponse": {
-                    "name": name,
-                    "response": {
-                        "is_error": bool(res.is_error),
-                        "result": _serialize_tool_output(payload, _extract_result_text(res), bool(res.is_error)),
-                    },
-                }
-            })
+            fn_resp = {
+                "name": name,
+                "response": {
+                    "is_error": bool(res.is_error),
+                    "result": _serialize_tool_output(payload, _extract_result_text(res), bool(res.is_error)),
+                },
+            }
+            if fc_id:
+                fn_resp["id"] = fc_id
+            response_parts.append({"functionResponse": fn_resp})
         contents.append({"role": "user", "parts": response_parts})
 
 
@@ -327,13 +357,20 @@ async def _run_gemini_loop(
 
 
 def _select_scenarios(scenario_ids: list[str] | None) -> list[TrajectoryScenario]:
+    pkg = _pkg()
+    scenarios = pkg.TRAJECTORY_SCENARIOS
+    by_id = pkg.SCENARIO_BY_ID
     if not scenario_ids:
-        return list(TRAJECTORY_SCENARIOS)
-    unknown = sorted(set(scenario_ids) - set(SCENARIO_BY_ID))
+        return list(scenarios)
+    unknown = sorted(set(scenario_ids) - set(by_id))
     if unknown:
-        raise ValueError(f"Unknown scenario id(s): {unknown}. Available: {[s.id for s in TRAJECTORY_SCENARIOS]}")
+        raise ValueError(f"Unknown scenario id(s): {unknown}. Available: {[s.id for s in scenarios]}")
     wanted = set(scenario_ids)
-    return [s for s in TRAJECTORY_SCENARIOS if s.id in wanted]
+    matched = [s for s in scenarios if s.id in wanted]
+    if len(matched) < len(wanted):
+        seen = {s.id for s in matched}
+        matched.extend(by_id[sid] for sid in scenario_ids if sid not in seen and sid in by_id)
+    return matched
 
 
 def _compute_call_metrics(calls: list[dict[str, Any]]) -> tuple[int, int, int, float]:
@@ -430,11 +467,12 @@ def _run_scenario(
                     server_mod._DURABLE_STATE_CONFIG = (False, None)
                 session_console.clear_telemetry()
 
+                pkg = _pkg()
                 with contextlib.ExitStack() as stack:
                     stack.enter_context(_patched(project_tools, "_fl_closed", lambda: True))
                     if scenario.use_mock_bridge:
-                        ctx.mock_bridge = InMemoryMockBridge()
-                        _patch_mock_bridge(stack, ctx.mock_bridge)
+                        ctx.mock_bridge = pkg.InMemoryMockBridge()
+                        pkg._patch_mock_bridge(stack, ctx.mock_bridge)
                     if scenario.setup is not None:
                         scenario.setup(ctx)
                     if scenario.extra_patches is not None:
@@ -460,26 +498,18 @@ def _run_scenario(
                                     + str(getattr(app, "instructions", "") or "")
                                 )
                                 assert provider is not None and model is not None and api_key is not None
-                                if provider == "anthropic":
-                                    await _run_anthropic_loop(
-                                        ctx, model=model, api_key=api_key, system_prompt=sys_prompt,
-                                        user_prompt=user_prompt, max_turns=max_turns,
-                                        timeout_sec=timeout_sec, base_url=base_url,
-                                    )
-                                elif provider == "openai":
-                                    await _run_openai_loop(
-                                        ctx, model=model, api_key=api_key, system_prompt=sys_prompt,
-                                        user_prompt=user_prompt, max_turns=max_turns,
-                                        timeout_sec=timeout_sec, base_url=base_url,
-                                    )
-                                elif provider == "gemini":
-                                    await _run_gemini_loop(
-                                        ctx, model=model, api_key=api_key, system_prompt=sys_prompt,
-                                        user_prompt=user_prompt, max_turns=max_turns,
-                                        timeout_sec=timeout_sec, base_url=base_url,
-                                    )
-                                else:
+                                loop_fn = {
+                                    "anthropic": pkg._run_anthropic_loop,
+                                    "openai": pkg._run_openai_loop,
+                                    "gemini": pkg._run_gemini_loop,
+                                }.get(provider)
+                                if loop_fn is None:
                                     raise ValueError(f"Unsupported provider: {provider!r}")
+                                await loop_fn(
+                                    ctx, model=model, api_key=api_key, system_prompt=sys_prompt,
+                                    user_prompt=user_prompt, max_turns=max_turns,
+                                    timeout_sec=timeout_sec, base_url=base_url,
+                                )
 
                     anyio.run(_execute)
                     details = scenario.verify(ctx) or {}
@@ -595,10 +625,11 @@ def _aggregate_report(
 
 def run_offline_trajectories(scenario_ids: list[str] | None = None) -> dict[str, Any]:
     """Run deterministic offline producer trajectories through real compact MCP tools."""
-    selected = _select_scenarios(scenario_ids)
+    pkg = _pkg()
+    selected = pkg._select_scenarios(scenario_ids)
     t0 = time.perf_counter()
-    rows = [_run_scenario(s, mode="offline") for s in selected]
-    return _aggregate_report(
+    rows = [pkg._run_scenario(s, mode="offline") for s in selected]
+    return pkg._aggregate_report(
         rows,
         mode="offline",
         provider=None,
@@ -642,10 +673,11 @@ def run_live_llm_trajectories(
         envs = " or ".join(_PROVIDER_API_KEY_ENVS[prov])
         raise ValueError(f"API key required for provider {prov!r}: pass api_key=... or set {envs}")
 
-    selected = _select_scenarios(scenario_ids)
+    pkg = _pkg()
+    selected = pkg._select_scenarios(scenario_ids)
     t0 = time.perf_counter()
     rows = [
-        _run_scenario(
+        pkg._run_scenario(
             s,
             mode="live_llm",
             provider=prov,
@@ -657,7 +689,7 @@ def run_live_llm_trajectories(
         )
         for s in selected
     ]
-    return _aggregate_report(
+    return pkg._aggregate_report(
         rows,
         mode="live_llm",
         provider=prov,

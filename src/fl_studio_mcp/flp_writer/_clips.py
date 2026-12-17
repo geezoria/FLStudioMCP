@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import re
 import struct
+import sys
 from pathlib import Path
 from typing import Any
 
-from .. import flp_parser
 from ._events import (
     _CLIP_UID_OFFSET,
     _MAX_MARKER_TICKS,
@@ -21,8 +21,6 @@ from ._events import (
     _clip_matches,
     _clip_view,
     _detect_stride,
-    _dispatch_atomic_write,
-    _edit_arrangement,
     _encode_event,
     _encode_string,
     _expand_markers,
@@ -32,8 +30,12 @@ from ._events import (
     _int_set_param,
     _number_param,
     _ticks_per_bar,
-    _write_edit_file,
 )
+
+
+def _pkg() -> Any:
+    """Resolve the package façade dynamically so monkeypatching `flp_writer.*` works."""
+    return sys.modules[__package__]
 
 
 def arrange_flp(
@@ -70,11 +72,13 @@ def arrange_flp(
     if not dry_run and dst.exists() and not overwrite:
         raise FileExistsError(f"Output file already exists: {dst}. Pass overwrite=True or pick a new output_path.")
 
+    pkg = _pkg()
+    parser = pkg.flp_parser
     size = src.stat().st_size
-    if size > flp_parser._MAX_BYTES:
+    if size > parser._MAX_BYTES:
         return {"ok": False, "error": "FLP exceeds the 256 MiB limit"}
     data = src.read_bytes()
-    before = flp_parser._inspect(data)
+    before = parser._inspect(data)
     ppq = before["ppq"]
     ver_str = before.get("fl_version") or ""
     version = tuple(int(v) for v in re.findall(r"\d+", ver_str)[:3])
@@ -93,7 +97,7 @@ def arrange_flp(
     if not expanded_clips and not expanded_markers and not norm_track_names and not replace_clips:
         raise ValueError("Provide at least one placement, marker, track_name, or replace_clips=True")
 
-    events = list(flp_parser._iter_raw_events(memoryview(data)[22:]))
+    events = list(parser._iter_raw_events(memoryview(data)[22:]))
     has_arr_events = any(k == 99 for k, _, _ in events)
     cur_arr: int | None = None if has_arr_events else 0
     arr_found = not has_arr_events and arrangement_index == 0
@@ -211,13 +215,11 @@ def arrange_flp(
             markers_inserted = True
 
     new_body = b"".join(out_chunks)
-    if len(new_body) > flp_parser._MAX_BYTES:
+    if len(new_body) > parser._MAX_BYTES:
         raise ValueError("Patched FLP exceeds the 256 MiB limit")
     rebuilt = data[:18] + struct.pack("<I", len(new_body)) + new_body
     # Mandatory round-trip parse check before touching disk.
-    verified = flp_parser._inspect(rebuilt)
-    if verified.get("warnings"):
-        raise ValueError(f"Round-trip verification warnings: {verified['warnings']}")
+    verified = pkg._verify(rebuilt)
     arr_after = next((a for a in verified["arrangements"] if a["index"] == arrangement_index), None)
     arr_before = next((a for a in before["arrangements"] if a["index"] == arrangement_index), None)
 
@@ -258,7 +260,7 @@ def arrange_flp(
         summary["planned_markers"] = expanded_markers
         return summary
 
-    _dispatch_atomic_write(dst, rebuilt)
+    pkg._atomic_write(dst, rebuilt)
     return summary
 
 
@@ -356,7 +358,7 @@ def _move_clips_bytes(data: bytes, params: dict[str, Any], beats_per_bar: float)
         return out
 
     index = params["arrangement_index"]
-    rebuilt, before, after = _edit_arrangement(data, arrangement_index=index, clip_fn=clip_fn)
+    rebuilt, before, after = _pkg()._edit_arrangement(data, arrangement_index=index, clip_fn=clip_fn)
     left, right = _arr_clips(before, index), _arr_clips(after, index)
     moved_idx = {m["clip_index"] for m in moved}
     if [c for i, c in enumerate(left) if i not in moved_idx] != [c for i, c in enumerate(right) if i not in moved_idx]:
@@ -381,7 +383,7 @@ def _delete_clips_bytes(data: bytes, params: dict[str, Any], beats_per_bar: floa
         return out
 
     index = params["arrangement_index"]
-    rebuilt, before, after = _edit_arrangement(data, arrangement_index=index, clip_fn=clip_fn)
+    rebuilt, before, after = _pkg()._edit_arrangement(data, arrangement_index=index, clip_fn=clip_fn)
     left = _arr_clips(before, index)
     gone = set(deleted)
     if [c for i, c in enumerate(left) if i not in gone] != _arr_clips(after, index):
@@ -453,7 +455,7 @@ def _duplicate_bytes(data: bytes, params: dict[str, Any], beats_per_bar: float) 
         return bytes(blob)
 
     index = params["arrangement_index"]
-    rebuilt, before, after = _edit_arrangement(
+    rebuilt, before, after = _pkg()._edit_arrangement(
         data,
         arrangement_index=index,
         clip_fn=clip_fn,
@@ -514,11 +516,11 @@ def move_clips(
         "start_bar_min": start_bar_min, "start_bar_max": start_bar_max, "clip_indices": clip_indices,
         "delta_bars": delta_bars, "target_track": target_track, "delta_tracks": delta_tracks,
     }
-    clean = _norm_move({k: v for k, v in params.items() if v is not None})
-    return _write_edit_file(
+    return _pkg()._edit_file(
+        "move_clips",
         source_path,
         output_path,
-        lambda data: _move_clips_bytes(data, clean, beats_per_bar),
+        params,
         beats_per_bar=beats_per_bar,
         overwrite=overwrite,
         dry_run=dry_run,
@@ -545,11 +547,11 @@ def delete_clips(
         "arrangement_index": arrangement_index, "pattern": pattern, "channel": channel, "track": track,
         "start_bar_min": start_bar_min, "start_bar_max": start_bar_max, "clip_indices": clip_indices,
     }
-    clean = _norm_delete({k: v for k, v in params.items() if v is not None})
-    return _write_edit_file(
+    return _pkg()._edit_file(
+        "delete_clips",
         source_path,
         output_path,
-        lambda data: _delete_clips_bytes(data, clean, beats_per_bar),
+        params,
         beats_per_bar=beats_per_bar,
         overwrite=overwrite,
         dry_run=dry_run,
@@ -582,11 +584,11 @@ def duplicate_section(
         "arrangement_index": arrangement_index, "start_bar": start_bar, "end_bar": end_bar,
         "dest_bar": dest_bar, "repeats": repeats, "include_markers": include_markers, "track": track,
     }
-    clean = _norm_duplicate({k: v for k, v in params.items() if v is not None})
-    return _write_edit_file(
+    return _pkg()._edit_file(
+        "duplicate_section",
         source_path,
         output_path,
-        lambda data: _duplicate_bytes(data, clean, beats_per_bar),
+        params,
         beats_per_bar=beats_per_bar,
         overwrite=overwrite,
         dry_run=dry_run,

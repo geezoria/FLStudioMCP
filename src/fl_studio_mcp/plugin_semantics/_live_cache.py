@@ -10,14 +10,20 @@ from __future__ import annotations
 
 import logging
 import re
+import sys
 import time
 from pathlib import Path
 from typing import Any, Mapping
 
 from .. import state_store
-from ._profiles import PLUGIN_PROFILES, SEMANTIC_CONTROLS
+from ._profiles import PLUGIN_PROFILES
 
 log = logging.getLogger(__name__)
+
+
+def _pkg() -> Any:
+    """Resolve the package façade dynamically so monkeypatching `plugin_semantics.*` works."""
+    return sys.modules[__package__]
 
 LEARNED_PROFILES_NAMESPACE = "plugin_profiles"
 
@@ -93,7 +99,7 @@ def get_learned_profile(
     key = _compact_plugin_key(plugin_name)
     if not key:
         return None
-    profiles = load_learned_profiles(base_dir=base_dir)
+    profiles = _pkg().load_learned_profiles(base_dir=base_dir)
     if not profiles:
         return None
 
@@ -145,8 +151,10 @@ def save_learned_profile(
     if not compact_key:
         raise ValueError("plugin_name must be a non-empty plugin name")
 
+    pkg = _pkg()
+    sem_controls = pkg.SEMANTIC_CONTROLS
     curated_canon = _CURATED_ALIAS_TO_CANONICAL.get(compact_key)
-    curated_prof = PLUGIN_PROFILES.get(curated_canon) if curated_canon else None
+    curated_prof = pkg.PLUGIN_PROFILES.get(curated_canon) if curated_canon else None
     if curated_canon is not None:
         canonical_name = curated_canon
         compact_key = _compact_plugin_key(canonical_name)
@@ -155,7 +163,7 @@ def save_learned_profile(
     learned_controls: dict[str, dict[str, Any]] = {}
     if isinstance(raw_controls, Mapping):
         for sem_key, info in raw_controls.items():
-            if sem_key not in SEMANTIC_CONTROLS or not isinstance(info, Mapping):
+            if sem_key not in sem_controls or not isinstance(info, Mapping):
                 continue
             pname = str(info.get("name") or "").strip()
             if not pname:
@@ -164,7 +172,7 @@ def save_learned_profile(
             if not norm_name:
                 continue
 
-            base_spec = SEMANTIC_CONTROLS[sem_key]
+            base_spec = sem_controls[sem_key]
             polarity = int(base_spec.get("polarity", 1))
             safe_lo, safe_hi = base_spec.get("safe_range", (0.0, 1.0))
             if curated_prof is not None:
@@ -231,31 +239,47 @@ def save_learned_profile(
                     profiles[k] = dict(v)
 
         merged_aliases = list(aliases)
-        for old_k in list(profiles):
+        merged_controls: dict[str, dict[str, Any]] = {}
+        matching_keys = [
+            old_k
+            for old_k, old_v in profiles.items()
+            if str(old_v.get("compact_key") or _compact_plugin_key(str(old_v.get("canonical_name") or old_k))) == compact_key
+        ]
+        matching_keys.sort(key=lambda k: (k == canonical_name, k))
+        for old_k in matching_keys:
             old_v = profiles[old_k]
-            old_ck = str(old_v.get("compact_key") or _compact_plugin_key(str(old_v.get("canonical_name") or old_k)))
-            if old_ck == compact_key:
-                for al in old_v.get("aliases") or ():
-                    if isinstance(al, str) and al and al != canonical_name and al not in merged_aliases:
-                        merged_aliases.append(al)
-                if old_k != canonical_name:
-                    profiles.pop(old_k, None)
+            old_ctrls = old_v.get("controls")
+            if isinstance(old_ctrls, Mapping):
+                for sem_k, spec in old_ctrls.items():
+                    if sem_k in sem_controls and isinstance(spec, Mapping):
+                        merged_controls[sem_k] = dict(spec)
+            for al in old_v.get("aliases") or ():
+                if isinstance(al, str) and al and al != canonical_name and al not in merged_aliases:
+                    merged_aliases.append(al)
+            if old_k != canonical_name:
+                profiles.pop(old_k, None)
 
+        merged_controls.update(learned_controls)
         saved_entry["aliases"] = merged_aliases
+        saved_entry["controls"] = merged_controls
         profiles[canonical_name] = dict(saved_entry)
         return {"profiles": profiles}
 
-    written = state_store.update_state(
-        LEARNED_PROFILES_NAMESPACE,
-        _merge,
-        base_dir=eff_dir,
-        schema_version=1,
-    )
+    try:
+        written = state_store.update_state(
+            LEARNED_PROFILES_NAMESPACE,
+            _merge,
+            base_dir=eff_dir,
+            schema_version=1,
+        )
+    except OSError as exc:
+        log.warning("Could not persist learned plugin profile %r: %s", canonical_name, exc)
+        return {**saved_entry, "persisted": False}
     return {**saved_entry, "persisted": written is not None}
 
 
 def clear_learned_profiles(*, base_dir: Path | str | None = None) -> bool:
     """Remove persisted live-learned plugin profiles. Returns True if a cache file was deleted."""
-    if base_dir is None and not state_store.is_persistence_enabled():
+    if not state_store.is_persistence_enabled():
         return False
     return state_store.clear_state(LEARNED_PROFILES_NAMESPACE, base_dir=_coerce_base_dir(base_dir))
