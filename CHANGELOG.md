@@ -5,6 +5,10 @@ All notable changes to fLMCP are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [1.2.0] — 2026-12-17
+
+Production hardening, architectural modularization, security/durability, and Masterpiece capabilities covering **278 capabilities** behind **15 compact tools** (`-93.6%` schema footprint), **10 live resources**, **12 guided prompts**, **FLBench 75/75** (15 categories), and **20/20 agent trajectory evals** — verified live on Windows 11 **FL Studio 26.2 [build 5858]** and Apple Silicon macOS **OsxFL 26.2.1**.
+
 ### Added
 
 - **Semantic Plugin Ontology & Character-Aware Factory Sound Design (`plugin_semantics.py`, `factory_patches.py`, `flp_builder.py`, `midi_to_flp.py`, `tools/plugins.py`).**
