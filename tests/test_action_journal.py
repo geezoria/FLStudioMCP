@@ -3,16 +3,25 @@
 from __future__ import annotations
 
 import json
+import stat
+import tempfile
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from anyio import run
 from mcp.client import Client
 
-from fl_studio_mcp import action_journal
+from fl_studio_mcp import action_journal, state_store
 from fl_studio_mcp.action_journal import ActionJournal
 from fl_studio_mcp.server import build_app
 from fl_studio_mcp.tools import mixer as mixer_tools
+
+
+@pytest.fixture(autouse=True)
+def _isolate_state_dir(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv(state_store.STATE_DIR_ENV, str(tmp_path / "_flmcp_state"))
+    monkeypatch.delenv(state_store.PERSIST_STATE_ENV, raising=False)
 
 
 def test_journal_strategies_and_history_filters():
@@ -410,3 +419,115 @@ def test_mcp_fl_rollback_forwards_skip_blocked(monkeypatch):
             assert older_id not in continued.get("skipped", [])
 
     run(exercise)
+
+
+def test_journal_lock_target_uses_private_state_locks_dir_and_falls_back_safely(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    state_root = tmp_path / "private_state"
+    monkeypatch.setenv(state_store.STATE_DIR_ENV, str(state_root))
+    jpath = tmp_path / "custom" / "journal.json"
+
+    ns, lock_dir = action_journal._journal_lock_target(jpath)
+    assert ns.startswith("journal_")
+    assert lock_dir == state_root / ".locks"
+    assert lock_dir.is_dir()
+    assert str(Path(tempfile.gettempdir()) / "flmcp-locks") not in str(lock_dir)
+
+    # When state_dir is blocked by a regular file, fall back safely to persist_path.parent / ".locks".
+    blocked_state = tmp_path / "not_a_dir"
+    blocked_state.write_text("file", encoding="utf-8")
+    monkeypatch.setenv(state_store.STATE_DIR_ENV, str(blocked_state))
+    ns2, lock_dir2 = action_journal._journal_lock_target(jpath)
+    assert ns2 == ns
+    assert lock_dir2 == jpath.parent / ".locks"
+    assert lock_dir2.is_dir()
+
+    # Symlink rejection via lstat check in _ensure_private_lock_dir.
+    fake_symlink = tmp_path / "sym_locks"
+    fake_symlink.mkdir()
+    real_lstat = action_journal.os.lstat
+
+    def symlink_lstat(p):
+        if Path(p) == fake_symlink:
+            return SimpleNamespace(st_mode=stat.S_IFLNK | 0o777, st_uid=0)
+        return real_lstat(p)
+
+    monkeypatch.setattr(action_journal.os, "lstat", symlink_lstat)
+    assert action_journal._ensure_private_lock_dir(fake_symlink, check_parent=False) is False
+
+
+def test_journal_explicit_path_locks_even_when_persist_state_disabled(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    state_root = tmp_path / "locks_state"
+    monkeypatch.setenv(state_store.STATE_DIR_ENV, str(state_root))
+    monkeypatch.setenv(state_store.PERSIST_STATE_ENV, "0")
+    jpath = tmp_path / "explicit" / "journal.json"
+    monkeypatch.setenv(action_journal.JOURNAL_PATH_ENV, str(jpath))
+
+    seen_calls: list[dict[str, object]] = []
+    real_state_lock = state_store.state_lock
+
+    def spy_lock(ns: str, **kwargs: object):
+        seen_calls.append({"ns": ns, **kwargs})
+        return real_state_lock(ns, **kwargs)
+
+    monkeypatch.setattr(state_store, "state_lock", spy_lock)
+    j = ActionJournal()
+    e = j.record("pattern_rename", {"index": 1}, result={"ok": True})
+    assert e is not None and e.id == 1
+    assert seen_calls and seen_calls[-1]["always_lock"] is True
+    lock_files = list((state_root / ".locks").glob(".journal_*.lock"))
+    assert len(lock_files) == 1
+
+
+def test_journal_record_and_clear_handle_lock_oserror_safely(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    jpath = tmp_path / "journal.json"
+    j = ActionJournal(persist_path=jpath)
+    j.record("pattern_rename", {"index": 1}, result={"ok": True})
+    j.record("pattern_rename", {"index": 2}, result={"ok": True})
+    before = jpath.read_bytes()
+
+    for exc in (PermissionError("lock dir unwritable"), TimeoutError("lock busy")):
+        def fail_lock(*_a: object, _exc: BaseException = exc, **_k: object):
+            raise _exc
+
+        monkeypatch.setattr(state_store, "state_lock", fail_lock)
+        # clear() MUST return 0 and leave entries intact when lock fails.
+        assert j.clear() == 0
+        assert j.history()["total_recorded"] == 2
+        assert jpath.read_bytes() == before
+
+        # record() MUST never raise on OSError / PermissionError.
+        e = j.record("pattern_rename", {"index": 3}, result={"ok": True})
+        assert e is not None and e.id >= 3
+        # Pop the extra in-memory entry to keep count clean for next iteration.
+        j._entries.pop()
+        j._next_id -= 1
+
+
+def test_journal_clear_persists_cleared_at_and_blocks_stale_peer_resurrection(tmp_path: Path) -> None:
+    jpath = tmp_path / "shared_journal.json"
+    peer_a = ActionJournal(persist_path=jpath)
+    peer_a.record("pattern_rename", {"index": 1, "name": "Old1"}, result={"ok": True})
+    peer_a.record("pattern_rename", {"index": 2, "name": "Old2"}, result={"ok": True})
+
+    peer_b = ActionJournal(persist_path=jpath)
+    assert peer_b.clear() == 2
+    saved = json.loads(jpath.read_text(encoding="utf-8"))
+    assert saved["entries"] == []
+    assert isinstance(saved.get("cleared_at"), float)
+
+    # Stale Peer A still has Old1 & Old2 in memory; recording a new entry MUST NOT resurrect them!
+    e_new = peer_a.record("pattern_rename", {"index": 3, "name": "Fresh"}, result={"ok": True})
+    assert e_new is not None
+    after = json.loads(jpath.read_text(encoding="utf-8"))
+    assert [row["args"]["name"] for row in after["entries"]] == ["Fresh"]
+    assert after["entries"][0]["id"] == e_new.id
+    assert isinstance(after.get("cleared_at"), float)
+
+    reloaded = ActionJournal(persist_path=jpath)
+    assert [e["args"]["name"] for e in reloaded.history()["entries"]] == ["Fresh"]

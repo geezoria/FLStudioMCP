@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import errno
+import gc
 import json
 import os
 import threading
@@ -138,6 +140,9 @@ def test_persistence_opt_out_disables_disk_io(
     assert state_store.load_state("opt", base_dir=tmp_path) is None
     assert state_store.save_state("opt2", {"k": "v2"}, base_dir=tmp_path) is None
     assert not (tmp_path / "opt2.json").exists()
+    # clear_state must also be a no-op without unlinking existing files when persistence is disabled.
+    assert state_store.clear_state("opt", base_dir=tmp_path) is False
+    assert (tmp_path / "opt.json").is_file()
 
 
 def test_windows_permission_error_retry_and_exhaustion(
@@ -1000,3 +1005,168 @@ def test_durable_managers_merge_concurrent_instances_and_honor_tombstones(tmp_pa
     finally:
         jm1.shutdown(wait=True)
         jm2.shutdown(wait=True)
+
+
+# ---------------------------------------------------------------------------
+# WF-1: always_lock, update_state OSError degradation, WeakValueDictionary, tx overflow
+# ---------------------------------------------------------------------------
+
+
+def test_state_lock_always_lock_overrides_disabled_persistence(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    monkeypatch.setenv(state_store.PERSIST_STATE_ENV, "0")
+    lock_file = tmp_path / ".explicit_lock.lock"
+
+    # Default always_lock=False yields without creating the lock file.
+    with state_store.state_lock("explicit_lock", base_dir=tmp_path):
+        assert not lock_file.exists()
+
+    # always_lock=True creates the lock file and excludes concurrent threads even when PERSIST_STATE=0.
+    entered = threading.Event()
+    release = threading.Event()
+    errors: list[BaseException] = []
+
+    def holder() -> None:
+        try:
+            with state_store.state_lock("explicit_lock", base_dir=tmp_path, timeout=2.0, always_lock=True):
+                entered.set()
+                release.wait(5.0)
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    t = threading.Thread(target=holder, daemon=True)
+    t.start()
+    try:
+        assert entered.wait(5.0)
+        assert lock_file.is_file()
+        with pytest.raises(TimeoutError):
+            with state_store.state_lock("explicit_lock", base_dir=tmp_path, timeout=0.05, always_lock=True):
+                pass
+    finally:
+        release.set()
+        t.join(timeout=5.0)
+    assert not errors
+
+
+def test_update_state_degrades_gracefully_on_lock_timeout_and_oserror(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    path = state_store.save_state("graceful_ns", {"v": 1}, base_dir=tmp_path)
+    assert path is not None
+    original = path.read_bytes()
+
+    # 1. Lock timeout returns None instead of crashing caller.
+    entered = threading.Event()
+    release = threading.Event()
+
+    def holder() -> None:
+        with state_store.state_lock("graceful_ns", base_dir=tmp_path, timeout=2.0):
+            entered.set()
+            release.wait(5.0)
+
+    t = threading.Thread(target=holder, daemon=True)
+    t.start()
+    try:
+        assert entered.wait(5.0)
+        assert state_store.update_state(
+            "graceful_ns", lambda cur: {"v": 2}, base_dir=tmp_path, timeout=0.05,
+        ) is None
+    finally:
+        release.set()
+        t.join(timeout=5.0)
+    assert path.read_bytes() == original
+
+    # 2. PermissionError / EROFS from state_lock also returns None without raising.
+    for exc in (PermissionError("read-only dir"), OSError(errno.EROFS, "read-only filesystem")):
+        def _fail_lock(*_a: object, _exc: BaseException = exc, **_k: object) -> object:
+            raise _exc
+
+        monkeypatch.setattr(state_store, "state_lock", _fail_lock)
+        assert state_store.update_state("graceful_ns", lambda cur: {"v": 3}, base_dir=tmp_path) is None
+    assert path.read_bytes() == original
+
+
+def test_inproc_locks_weakref_reclaims_temporary_dirs(tmp_path: Path) -> None:
+    keys: list[str] = []
+    for i in range(16):
+        sub = tmp_path / f"ephemeral_{i}"
+        lock_path = sub / ".tmp_ns.lock"
+        key = state_store._lock_key(lock_path)
+        keys.append(key)
+        with state_store.state_lock("tmp_ns", base_dir=sub):
+            assert key in state_store._INPROC_LOCKS
+    gc.collect()
+    for key in keys:
+        assert key not in state_store._INPROC_LOCKS
+
+
+def test_flp_transaction_overflow_rows_are_not_tombstoned_and_oserror_is_caught(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    state_root = tmp_path / "tx_overflow_state"
+    proj = _make_flp(tmp_path / "Overflow.flp", tempo=120.0)
+    data_bytes = proj.read_bytes()
+    sha = flp_transaction._sha256_bytes(data_bytes)
+    mtime_ns = proj.stat().st_mtime_ns
+    now = time.time()
+
+    total = flp_transaction.MAX_PENDING_TRANSACTIONS + 3
+    rows = [
+        {
+            "tx_id": f"tx_{i:02d}",
+            "path": str(proj),
+            "label": f"peer-{i}",
+            "ops": [{"op": "set_tempo", "payload": {"tempo": 120.0 + i}}],
+            "base_sha256": sha,
+            "base_mtime_ns": mtime_ns,
+            "beats_per_bar": 4.0,
+            "created": "2026-01-01T00:00:00+00:00",
+            "created_at": now,
+            "base_version": None,
+        }
+        for i in range(total)
+    ]
+    # Also include one genuinely invalid/expired row to ensure cleanup preserves overflow rows.
+    rows.append({
+        "tx_id": "tx_expired",
+        "path": str(proj),
+        "label": "stale",
+        "ops": [],
+        "base_sha256": sha,
+        "base_mtime_ns": mtime_ns,
+        "beats_per_bar": 4.0,
+        "created": "2020-01-01T00:00:00+00:00",
+        "created_at": now - (flp_transaction.PENDING_TX_TTL_SEC + 3600),
+        "base_version": None,
+    })
+    state_store.save_state("transactions", {"transactions": rows}, base_dir=state_root)
+
+    mgr = flp_transaction.FlpTransactionManager(state_dir=state_root, persist_pending=True)
+    assert len(mgr.pending()) == flp_transaction.MAX_PENDING_TRANSACTIONS
+
+    # Expired row was cleaned up, while ALL 3 overflow peer rows remain intact on disk!
+    doc_after_load = state_store.load_state("transactions", base_dir=state_root)
+    assert doc_after_load is not None
+    ids_after_load = {r["tx_id"] for r in doc_after_load["transactions"]}
+    assert "tx_expired" not in ids_after_load
+    assert ids_after_load == {f"tx_{i:02d}" for i in range(total)}
+
+    # Queueing and aborting managed transactions still preserves overflow peer transactions!
+    mgr.queue("tx_00", "set_metadata", title="Updated")
+    mgr.abort("tx_01")
+    doc_after_mut = state_store.load_state("transactions", base_dir=state_root)
+    assert doc_after_mut is not None
+    ids_after_mut = {r["tx_id"] for r in doc_after_mut["transactions"]}
+    assert "tx_01" not in ids_after_mut
+    for overflow_i in range(flp_transaction.MAX_PENDING_TRANSACTIONS, total):
+        assert f"tx_{overflow_i:02d}" in ids_after_mut
+
+    # OSError during persistence is caught cleanly without raising from queue/begin.
+    monkeypatch.setattr(
+        flp_transaction.state_store,
+        "update_state",
+        lambda *_a, **_k: (_ for _ in ()).throw(PermissionError("disk read-only")),
+    )
+    queued = mgr.queue("tx_00", "set_tempo", tempo=140.0)
+    assert queued["ok"] is True

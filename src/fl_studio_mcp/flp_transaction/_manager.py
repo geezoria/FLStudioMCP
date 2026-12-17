@@ -57,6 +57,7 @@ class FlpTransactionManager:
         self._load_failed = False
         if status == "ok" and isinstance(data, dict) and isinstance(data.get("transactions"), list):
             now = pkg.time.time()
+            known_ids: list[str] = []
             for row in data["transactions"]:
                 if not isinstance(row, dict):
                     continue
@@ -67,8 +68,13 @@ class FlpTransactionManager:
                 if outcome == "ok" and tx is not None:
                     if len(self._txs) < pkg.MAX_PENDING_TRANSACTIONS:
                         self._txs[tx.tx_id] = tx
+                        known_ids.append(tx.tx_id)
                 elif outcome == "defer":
                     self._deferred_rows.setdefault(row_id, copy.deepcopy(row))
+                    known_ids.append(row_id)
+                else:
+                    known_ids.append(row_id)
+            _persistence._record_known_tx_ids(self, known_ids)
         return True
 
     def _persist_pending_locked(self) -> None:
@@ -78,7 +84,7 @@ class FlpTransactionManager:
         if self._load_failed and not self._recover_failed_load_locked():
             log.warning("Not saving transactions state: existing file still cannot be read; refusing to overwrite")
             return
-        _persistence._save_pending_state(self._txs, self._deferred_rows, state_dir=self._state_dir)
+        _persistence._save_pending_state(self._txs, self._deferred_rows, state_dir=self._state_dir, mgr=self)
 
     def _rehydrate_pending_tx(self, row: dict[str, Any], *, now: float) -> tuple[str, _Transaction | None]:
         """Rehydrate one persisted row. Returns ``('ok', tx)``, ``('defer', None)``, or ``('drop', None)``."""
@@ -179,26 +185,31 @@ class FlpTransactionManager:
         now = pkg.time.time()
         loaded: dict[str, _Transaction] = {}
         deferred: dict[str, dict[str, Any]] = {}
+        known_ids: list[str] = []
         dropped = False
         for row in raw_txs:
             if not isinstance(row, dict):
                 dropped = True
                 continue
+            row_id = row.get("tx_id")
             outcome, tx = self._rehydrate_pending_tx(row, now=now)
             if outcome == "ok" and tx is not None:
-                if len(loaded) < pkg.MAX_PENDING_TRANSACTIONS:
+                if tx.tx_id in loaded or len(loaded) < pkg.MAX_PENDING_TRANSACTIONS:
                     loaded[tx.tx_id] = tx
-                else:
-                    dropped = True
+                    known_ids.append(tx.tx_id)
+                # Overflow valid rows stay unmanaged so later saves preserve peer transactions on disk.
             elif outcome == "defer":
-                row_id = row.get("tx_id")
                 if isinstance(row_id, str) and row_id.strip():
                     deferred[row_id] = copy.deepcopy(row)
+                    known_ids.append(row_id)
             else:
                 dropped = True
+                if isinstance(row_id, str) and row_id.strip():
+                    known_ids.append(row_id)
         with self._lock:
             self._txs.update(loaded)
             self._deferred_rows.update(deferred)
+            _persistence._record_known_tx_ids(self, known_ids)
             if dropped:
                 self._persist_pending_locked()
 

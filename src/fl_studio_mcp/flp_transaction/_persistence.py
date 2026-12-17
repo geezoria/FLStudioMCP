@@ -290,25 +290,6 @@ _TX_SYNC_LOCK = threading.Lock()
 _TX_SYNC_STATES: weakref.WeakKeyDictionary[Any, tuple[set[str], OrderedDict[str, None]]] = weakref.WeakKeyDictionary()
 
 
-def _caller_manager() -> Any | None:
-    try:
-        frame = sys._getframe(2)
-    except (AttributeError, ValueError):
-        return None
-    try:
-        mgr_cls = getattr(_pkg(), "FlpTransactionManager", None)
-        for _ in range(6):
-            if frame is None or mgr_cls is None:
-                return None
-            self_obj = frame.f_locals.get("self")
-            if isinstance(self_obj, mgr_cls):
-                return self_obj
-            frame = frame.f_back
-        return None
-    finally:
-        del frame
-
-
 def _tx_sync_pair(mgr: Any) -> tuple[set[str], OrderedDict[str, None]]:
     state = _TX_SYNC_STATES.get(mgr)
     if state is None:
@@ -317,22 +298,21 @@ def _tx_sync_pair(mgr: Any) -> tuple[set[str], OrderedDict[str, None]]:
     return state
 
 
+def _record_known_tx_ids(mgr: Any, tx_ids: Any) -> None:
+    """Record transaction IDs loaded/owned by ``mgr`` (never overflow peer rows)."""
+    with _TX_SYNC_LOCK:
+        known, deleted = _tx_sync_pair(mgr)
+        for tx_id in tx_ids:
+            if isinstance(tx_id, str) and tx_id.strip():
+                known.add(tx_id)
+                deleted.pop(tx_id, None)
+
+
 def _load_pending_state_status(state_dir: Path | None) -> tuple[str, Any]:
     pkg = _pkg()
-    status, data = pkg.state_store.load_state_status(
+    return pkg.state_store.load_state_status(
         pkg._TX_STATE_NAMESPACE, base_dir=state_dir, max_age_sec=pkg.PENDING_TX_TTL_SEC,
     )
-    if status == "ok" and isinstance(data, dict) and isinstance(data.get("transactions"), list):
-        mgr = _caller_manager()
-        if mgr is not None:
-            with _TX_SYNC_LOCK:
-                known, deleted = _tx_sync_pair(mgr)
-                for row in data["transactions"]:
-                    row_id = row.get("tx_id") if isinstance(row, dict) else None
-                    if isinstance(row_id, str) and row_id.strip():
-                        known.add(row_id)
-                        deleted.pop(row_id, None)
-    return status, data
 
 
 def _save_pending_state(
@@ -341,6 +321,7 @@ def _save_pending_state(
     *,
     state_dir: Path | None,
     deleted_tx_ids: set[str] | frozenset[str] | None = None,
+    mgr: Any | None = None,
 ) -> None:
     pkg = _pkg()
     local_by_id = {
@@ -350,7 +331,6 @@ def _save_pending_state(
     }
     current_ids = set(local_by_id)
     tombstones: set[str] = set(deleted_tx_ids or ())
-    mgr = _caller_manager()
     if mgr is not None:
         with _TX_SYNC_LOCK:
             known, deleted = _tx_sync_pair(mgr)
@@ -389,8 +369,8 @@ def _save_pending_state(
             updater_fn(pkg._TX_STATE_NAMESPACE, _merge, base_dir=state_dir, max_age_sec=pkg.PENDING_TX_TTL_SEC)
         else:
             pkg.state_store.save_state(pkg._TX_STATE_NAMESPACE, _merge(None), base_dir=state_dir)
-    except TimeoutError as exc:
-        log.warning("Timed out persisting pending transactions: %s", exc)
+    except OSError as exc:
+        log.warning("Could not persist pending transactions: %s", exc)
 
 
 # ---------------------------------------------------------------------------

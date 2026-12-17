@@ -19,6 +19,7 @@ import re
 import tempfile
 import threading
 import time
+import weakref
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -40,7 +41,7 @@ _LOCK_MAX_BACKOFF_SEC = 0.02
 
 
 class _LockSlot:
-    __slots__ = ("rlock", "depth")
+    __slots__ = ("rlock", "depth", "__weakref__")
 
     def __init__(self) -> None:
         self.rlock = threading.RLock()
@@ -48,7 +49,7 @@ class _LockSlot:
 
 
 _INPROC_LOCKS_GUARD = threading.Lock()
-_INPROC_LOCKS: dict[str, _LockSlot] = {}
+_INPROC_LOCKS: weakref.WeakValueDictionary[str, _LockSlot] = weakref.WeakValueDictionary()
 
 
 def state_dir() -> Path:
@@ -129,6 +130,7 @@ def state_lock(
     *,
     base_dir: Path | None = None,
     timeout: float = 5.0,
+    always_lock: bool = False,
 ) -> Iterator[None]:
     """Acquire an exclusive in-process + cross-process lock for ``namespace``.
 
@@ -137,11 +139,13 @@ def state_lock(
     self-deadlocking on Windows ``msvcrt.locking`` or POSIX ``fcntl.flock``,
     then acquires a cross-process exclusive lock on ``<dir>/.<namespace>.lock``.
     Never deletes the lock file on release. Yields immediately without touching
-    disk when :func:`is_persistence_enabled` is False.
+    disk when ``always_lock`` is False and :func:`is_persistence_enabled` is False;
+    pass ``always_lock=True`` when locking an explicitly configured persistence
+    path independent of ``FLMCP_PERSIST_STATE``.
     """
     path = state_path(namespace, base_dir=base_dir)
     eff_timeout = _validate_timeout(timeout)
-    if not is_persistence_enabled():
+    if not always_lock and not is_persistence_enabled():
         yield
         return
 
@@ -458,9 +462,11 @@ def update_state(
     """Atomically read-modify-write ``namespace`` under :func:`state_lock`.
 
     Returns ``None`` without touching disk when persistence is disabled, when the
-    existing file hits a transient ``io_error`` (preventing blind overwrites), or
-    when ``updater`` returns ``None``. Otherwise writes the updated dict with a
-    monotonically incremented ``generation`` counter and returns it.
+    existing file hits a transient ``io_error`` (preventing blind overwrites), when
+    lock acquisition or persistence raises an ``OSError`` (including ``TimeoutError``,
+    ``PermissionError``, or read-only filesystem errors), or when ``updater`` returns
+    ``None``. Otherwise writes the updated dict with a monotonically incremented
+    ``generation`` counter and returns it.
     """
     path = state_path(namespace, base_dir=base_dir)
     if not callable(updater):
@@ -472,43 +478,49 @@ def update_state(
     if not is_persistence_enabled():
         return None
 
-    with state_lock(namespace, base_dir=base_dir, timeout=eff_timeout):
-        status, record = _load_state_record_status(namespace, base_dir=base_dir, max_age_sec=eff_max_age)
-        if status == "io_error":
-            log.warning(
-                "Could not read state namespace %r at %s for update; skipping write without overwriting",
-                namespace,
-                path,
-            )
-            return None
-        current_data = record["data"] if (status == "ok" and record is not None) else None
-        raw_gen = record.get("generation", 0) if (status == "ok" and record is not None) else 0
-        prev_gen = raw_gen if (isinstance(raw_gen, int) and not isinstance(raw_gen, bool) and raw_gen >= 0) else 0
+    try:
+        with state_lock(namespace, base_dir=base_dir, timeout=eff_timeout):
+            status, record = _load_state_record_status(namespace, base_dir=base_dir, max_age_sec=eff_max_age)
+            if status == "io_error":
+                log.warning(
+                    "Could not read state namespace %r at %s for update; skipping write without overwriting",
+                    namespace,
+                    path,
+                )
+                return None
+            current_data = record["data"] if (status == "ok" and record is not None) else None
+            raw_gen = record.get("generation", 0) if (status == "ok" and record is not None) else 0
+            prev_gen = raw_gen if (isinstance(raw_gen, int) and not isinstance(raw_gen, bool) and raw_gen >= 0) else 0
 
-        new_data = updater(current_data)
-        if new_data is None:
-            return None
-        if not isinstance(new_data, dict):
-            raise ValueError("State updater must return a dict or None")
+            new_data = updater(current_data)
+            if new_data is None:
+                return None
+            if not isinstance(new_data, dict):
+                raise ValueError("State updater must return a dict or None")
 
-        envelope = {
-            "schema_version": schema_version,
-            "generation": prev_gen + 1,
-            "saved_at": time.time(),
-            "data": _json_safe(new_data),
-        }
-        try:
-            body = json.dumps(envelope, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
-            atomic_write_text(path, body)
-        except (OSError, TypeError, ValueError) as exc:
-            log.warning("Could not persist state namespace %r to %s: %s", namespace, path, exc)
-            return None
-        return new_data
+            envelope = {
+                "schema_version": schema_version,
+                "generation": prev_gen + 1,
+                "saved_at": time.time(),
+                "data": _json_safe(new_data),
+            }
+            try:
+                body = json.dumps(envelope, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+                atomic_write_text(path, body)
+            except (OSError, TypeError, ValueError) as exc:
+                log.warning("Could not persist state namespace %r to %s: %s", namespace, path, exc)
+                return None
+            return new_data
+    except OSError as exc:
+        log.warning("Could not persist state namespace %r to %s: %s", namespace, path, exc)
+        return None
 
 
 def clear_state(namespace: str, *, base_dir: Path | None = None) -> bool:
     """Remove ``<dir>/<namespace>.json`` if present. Returns True if a file was removed."""
     path = state_path(namespace, base_dir=base_dir)
+    if not is_persistence_enabled():
+        return False
     if not path.parent.exists() or not os.path.lexists(path):
         return False
     try:

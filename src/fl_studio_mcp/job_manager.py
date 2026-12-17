@@ -22,6 +22,7 @@ may not share a ``conflict_paths`` entry (same output file or folder).
 from __future__ import annotations
 
 import atexit
+import ctypes
 import itertools
 import logging
 import math
@@ -54,6 +55,71 @@ _JOBS_STATE_NAMESPACE = "jobs"
 #: Longest ``result(wait_sec=...)`` honours, so a tool call can't hang forever.
 MAX_WAIT_SEC = 600.0
 _PROGRESS_FORWARD_INTERVAL = 0.25
+_WIN_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_WIN_STILL_ACTIVE = 259
+_WIN_ERROR_ACCESS_DENIED = 5
+
+_WIN_KERNEL32: Any | None = None
+_WIN_KERNEL32_LOCK = threading.Lock()
+
+
+def _parse_pid(raw: Any) -> int | None:
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+        return int(raw)
+    return None
+
+
+def _get_win_kernel32() -> Any:
+    global _WIN_KERNEL32
+    with _WIN_KERNEL32_LOCK:
+        if _WIN_KERNEL32 is None:
+            import ctypes.wintypes as wintypes
+
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            k32.OpenProcess.restype = wintypes.HANDLE
+            k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            k32.GetExitCodeProcess.restype = wintypes.BOOL
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            k32.CloseHandle.restype = wintypes.BOOL
+            _WIN_KERNEL32 = k32
+        return _WIN_KERNEL32
+
+
+def _pid_is_alive(pid: int) -> bool:
+    """Return True iff OS process ``pid`` is currently running (cross-platform)."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes.wintypes as wintypes
+
+        try:
+            k32 = _get_win_kernel32()
+            handle = k32.OpenProcess(_WIN_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        except (OSError, OverflowError):
+            return False
+        if not handle:
+            return ctypes.get_last_error() == _WIN_ERROR_ACCESS_DENIED
+        try:
+            exit_code = wintypes.DWORD()
+            if not k32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return False
+            return exit_code.value == _WIN_STILL_ACTIVE
+        finally:
+            k32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _is_live_peer_pid(pid: int | None) -> bool:
+    return pid is not None and pid != os.getpid() and _pid_is_alive(pid)
 
 
 class JobCancelledError(Exception):
@@ -79,7 +145,8 @@ def _iso(ts: float) -> str:
 class _Job:
     __slots__ = (
         "job_id", "kind", "label", "fn", "status", "progress", "message",
-        "created_at", "created_mono", "started_mono", "finished_mono", "result", "error",
+        "created_at", "updated_at", "owner_pid", "read_only",
+        "created_mono", "started_mono", "finished_mono", "result", "error",
         "cancel_event", "done_event", "hooks", "conflict_paths", "future",
         "progress_callback", "last_forward", "seq",
     )
@@ -102,6 +169,9 @@ class _Job:
         self.progress = 0.0
         self.message = ""
         self.created_at = time.time()
+        self.updated_at = self.created_at
+        self.owner_pid: int | None = os.getpid()
+        self.read_only = False
         self.created_mono = time.monotonic()
         self.started_mono: float | None = None
         self.finished_mono: float | None = None
@@ -132,6 +202,10 @@ class _Job:
             "done": self.status in FINISHED_STATES,
             "cancel_requested": self.cancel_event.is_set(),
         }
+        if self.owner_pid is not None:
+            out["owner_pid"] = self.owner_pid
+        if self.read_only:
+            out["read_only"] = True
         if self.conflict_paths:
             out["conflict_paths"] = list(self.conflict_paths)
         if self.error is not None:
@@ -152,6 +226,8 @@ class _Job:
             "progress": round(self.progress, 4),
             "message": self.message,
             "created_at": self.created_at,
+            "updated_at": self.updated_at,
+            "owner_pid": self.owner_pid if self.owner_pid is not None else os.getpid(),
             "elapsed_sec": round(max(0.0, end - self.created_mono), 3),
             "run_sec": round(max(0.0, end - self.started_mono), 3) if self.started_mono is not None else 0.0,
             "cancel_requested": self.cancel_event.is_set(),
@@ -163,8 +239,19 @@ class _Job:
         return out
 
     @classmethod
-    def from_record(cls, data: dict[str, Any], seq: int) -> tuple[_Job, bool] | None:
-        """Rebuild a job summary from persisted JSON; active jobs become ``interrupted``."""
+    def from_record(
+        cls,
+        data: dict[str, Any],
+        seq: int,
+        *,
+        allow_same_pid_alive: bool = False,
+    ) -> tuple[_Job, bool] | None:
+        """Rebuild a job summary from persisted JSON.
+
+        Active jobs whose owning PID is missing or no longer alive transition to
+        ``interrupted``; active jobs owned by another live process are preserved
+        as read-only snapshots without mutating disk state.
+        """
         if not isinstance(data, dict):
             return None
         job_id = data.get("job_id")
@@ -198,6 +285,15 @@ class _Job:
         if isinstance(created_raw, (int, float)) and not isinstance(created_raw, bool) and math.isfinite(created_raw):
             job.created_at = float(created_raw)
 
+        updated_raw = data.get("updated_at")
+        if isinstance(updated_raw, (int, float)) and not isinstance(updated_raw, bool) and math.isfinite(updated_raw):
+            job.updated_at = float(updated_raw)
+        else:
+            job.updated_at = job.created_at
+
+        owner_pid = _parse_pid(data.get("owner_pid"))
+        job.owner_pid = owner_pid
+
         elapsed_raw = data.get("elapsed_sec", 0.0)
         elapsed = (
             max(0.0, float(elapsed_raw))
@@ -211,7 +307,6 @@ class _Job:
             else 0.0
         )
         now_mono = time.monotonic()
-        job.finished_mono = now_mono
         job.created_mono = now_mono - elapsed
         job.started_mono = (now_mono - run_sec) if run_sec > 0.0 else None
 
@@ -222,18 +317,33 @@ class _Job:
         if data.get("cancel_requested"):
             job.cancel_event.set()
 
-        was_interrupted = status in ACTIVE_STATES
-        if was_interrupted:
-            job.status = INTERRUPTED
-            job.error = INTERRUPTED_ERROR
-            if not job.message:
-                job.message = "interrupted"
+        was_interrupted = False
+        if status in ACTIVE_STATES:
+            owner_alive = (
+                owner_pid is not None
+                and (allow_same_pid_alive or owner_pid != os.getpid())
+                and _pid_is_alive(owner_pid)
+            )
+            if owner_alive:
+                job.status = str(status)
+                job.read_only = True
+                job.finished_mono = None
+            else:
+                was_interrupted = True
+                job.status = INTERRUPTED
+                job.error = INTERRUPTED_ERROR
+                job.updated_at = time.time()
+                job.finished_mono = now_mono
+                if not job.message:
+                    job.message = "interrupted"
+                job.done_event.set()
         else:
             job.status = str(status)
             err = data.get("error")
             job.error = str(err) if isinstance(err, str) and err else None
+            job.finished_mono = now_mono
+            job.done_event.set()
 
-        job.done_event.set()
         return job, was_interrupted
 
 
@@ -338,6 +448,11 @@ class BackgroundJobManager:
             rebuilt.append(item)
         return rebuilt, dropped
 
+    def _retain_rebuilt(self, rebuilt: list[tuple[_Job, bool]]) -> list[tuple[_Job, bool]]:
+        active = [(j, w) for j, w in rebuilt if j.status in ACTIVE_STATES]
+        finished = [(j, w) for j, w in rebuilt if j.status in FINISHED_STATES][-self.max_retained:]
+        return sorted(active + finished, key=lambda item: item[0].seq)
+
     def _recover_failed_load_locked(self) -> bool:
         """Retry reading persisted jobs after a startup I/O error. Caller holds ``self._lock``."""
         status, data = state_store.load_state_status(_JOBS_STATE_NAMESPACE, base_dir=self._state_dir)
@@ -346,7 +461,7 @@ class BackgroundJobManager:
         self._load_failed = False
         if status == "ok":
             rebuilt, _dropped = self._parse_persisted_jobs(data)
-            rebuilt = rebuilt[-self.max_retained:]
+            rebuilt = self._retain_rebuilt(rebuilt)
             prior_jobs = [job for job, _ in rebuilt if job.job_id not in self._jobs]
             if prior_jobs:
                 current_jobs = sorted(self._jobs.values(), key=lambda j: j.seq)
@@ -365,22 +480,49 @@ class BackgroundJobManager:
         if not self._persist or not state_store.is_persistence_enabled():
             return
         if full_clear:
-            active_only = [
+            local_active = [
                 j.summary_record()
                 for j in sorted(self._jobs.values(), key=lambda j: j.seq)
-                if j.status in ACTIVE_STATES
+                if j.status in ACTIVE_STATES and not j.read_only
             ]
-            state_store.save_state(
-                _JOBS_STATE_NAMESPACE,
-                {"jobs": active_only},
-                base_dir=self._state_dir,
-            )
+            local_active_ids = {row["job_id"] for row in local_active}
+
+            def _merge_clear(disk: dict[str, Any] | None) -> dict[str, Any]:
+                peer_active: list[dict[str, Any]] = []
+                if isinstance(disk, dict) and isinstance(disk.get("jobs"), list):
+                    for row in disk["jobs"]:
+                        if not isinstance(row, dict):
+                            continue
+                        jid = row.get("job_id")
+                        kind = row.get("kind")
+                        status = row.get("status")
+                        if (
+                            not isinstance(jid, str)
+                            or not jid.strip()
+                            or not isinstance(kind, str)
+                            or not kind.strip()
+                            or status not in ACTIVE_STATES
+                            or jid in local_active_ids
+                        ):
+                            continue
+                        if _is_live_peer_pid(_parse_pid(row.get("owner_pid"))):
+                            peer_active.append(dict(row))
+                return {"jobs": peer_active + local_active}
+
+            try:
+                state_store.update_state(
+                    _JOBS_STATE_NAMESPACE,
+                    _merge_clear,
+                    base_dir=self._state_dir,
+                )
+            except OSError as exc:
+                log.warning("Could not persist cleared jobs state: %s", exc)
             return
         if self._load_failed and not self._recover_failed_load_locked():
             log.warning("Not saving jobs state: existing file still cannot be read; refusing to overwrite")
             return
 
-        ordered = sorted(self._jobs.values(), key=lambda j: j.seq)
+        ordered = [j for j in sorted(self._jobs.values(), key=lambda j: j.seq) if not j.read_only]
         local_active_jobs = [j for j in ordered if j.status in ACTIVE_STATES]
         local_finished_jobs = [j for j in ordered if j.status in FINISHED_STATES]
         local_active = [j.summary_record() for j in local_active_jobs]
@@ -437,8 +579,8 @@ class BackgroundJobManager:
                 _merge,
                 base_dir=self._state_dir,
             )
-        except TimeoutError as exc:
-            log.warning("Timed out persisting jobs state: %s", exc)
+        except OSError as exc:
+            log.warning("Could not persist jobs state: %s", exc)
 
     def _load_persisted(self) -> None:
         status, data = state_store.load_state_status(_JOBS_STATE_NAMESPACE, base_dir=self._state_dir)
@@ -449,7 +591,7 @@ class BackgroundJobManager:
         if status != "ok":
             return
         rebuilt, dropped = self._parse_persisted_jobs(data)
-        rebuilt = rebuilt[-self.max_retained:]
+        rebuilt = self._retain_rebuilt(rebuilt)
         changed = dropped or any(was_int for _, was_int in rebuilt)
         with self._lock:
             for job, _ in rebuilt:
@@ -509,6 +651,7 @@ class BackgroundJobManager:
                 return
             job.status = RUNNING
             job.started_mono = time.monotonic()
+            job.updated_at = time.time()
             self._persist_locked()
         ctx = JobContext(self, job)
         try:
@@ -541,6 +684,7 @@ class BackgroundJobManager:
             return
         job.status = status
         job.finished_mono = time.monotonic()
+        job.updated_at = time.time()
         if status == CANCELLED and job.message in ("", "cancelling"):
             job.message = "cancelled"
         job.hooks.clear()
@@ -592,6 +736,7 @@ class BackgroundJobManager:
             if job.status in FINISHED_STATES:
                 return
             job.progress = value
+            job.updated_at = time.time()
             if message:
                 job.message = str(message)
             msg = job.message
@@ -677,8 +822,16 @@ class BackgroundJobManager:
             if job.status in FINISHED_STATES:
                 snap = job.snapshot(with_result=False)
                 return {**snap, "ok": False, "reason": f"job already {job.status}"}
+            if job.read_only:
+                snap = job.snapshot(with_result=False)
+                return {
+                    **snap,
+                    "ok": False,
+                    "reason": f"job is owned by another live process (pid {job.owner_pid})",
+                }
             job.cancel_event.set()
             job.message = "cancelling"
+            job.updated_at = time.time()
             hooks = list(job.hooks)
             job.hooks.clear()
             if job.status == QUEUED and job.future is not None and job.future.cancel():
@@ -691,12 +844,21 @@ class BackgroundJobManager:
         return {**snap, "ok": True, "hooks_run": ran}
 
     def clear(self) -> int:
-        """Drop finished jobs and clear persisted finished history while active jobs keep running."""
+        """Drop finished jobs and clear persisted finished history while active jobs keep running.
+
+        Preserves active ``queued``/``running`` jobs owned by other live PIDs on disk.
+        """
         with self._lock:
             finished_ids = [jid for jid, j in self._jobs.items() if j.status in FINISHED_STATES]
             for jid in finished_ids:
                 self._jobs.pop(jid, None)
                 self._cleared_ids.add(jid)
+            stale_peer_ids = [
+                jid for jid, j in self._jobs.items()
+                if j.read_only and not _is_live_peer_pid(j.owner_pid)
+            ]
+            for jid in stale_peer_ids:
+                self._jobs.pop(jid, None)
             self._load_failed = False
             self._persist_locked(full_clear=True)
             return len(finished_ids)
@@ -705,13 +867,53 @@ class BackgroundJobManager:
         """Cancel every active job (running hooks) and stop the worker pool."""
         with self._lock:
             self._closed = True
-            active = [j.job_id for j in self._jobs.values() if j.status in ACTIVE_STATES]
+            active = [
+                j.job_id for j in self._jobs.values()
+                if j.status in ACTIVE_STATES and not j.read_only
+            ]
         for job_id in active:
             try:
                 self.cancel(job_id)
             except UnknownJobError:
                 pass
         self._executor.shutdown(wait=wait, cancel_futures=True)
+
+
+def read_persisted_jobs(
+    *,
+    state_dir: Path | None = None,
+    include_finished: bool = True,
+    limit: int | None = None,
+) -> list[dict[str, Any]]:
+    """Read persisted job snapshots from ``jobs.json`` without mutating disk.
+
+    Pure read-only helper (safe for concurrent observers such as ``console_server``):
+    reads through :func:`state_store.load_state`, never writes ``jobs.json``, and
+    returns newest jobs first in the same snapshot shape as
+    :meth:`BackgroundJobManager.list_jobs`.
+    """
+    base_dir = Path(state_dir).expanduser() if state_dir is not None else None
+    data = state_store.load_state(_JOBS_STATE_NAMESPACE, base_dir=base_dir)
+    if not isinstance(data, dict):
+        return []
+    raw_jobs = data.get("jobs")
+    if not isinstance(raw_jobs, list):
+        return []
+    rebuilt: list[_Job] = []
+    for seq, row in enumerate(raw_jobs, start=1):
+        if not isinstance(row, dict):
+            continue
+        item = _Job.from_record(row, seq, allow_same_pid_alive=True)
+        if item is None:
+            continue
+        job, _was_interrupted = item
+        if not include_finished and job.status not in ACTIVE_STATES:
+            continue
+        rebuilt.append(job)
+    rebuilt.reverse()
+    if limit is not None:
+        rebuilt = rebuilt[: max(0, int(limit))]
+    return [j.snapshot(with_result=False) for j in rebuilt]
 
 
 _default: BackgroundJobManager | None = None
@@ -822,5 +1024,6 @@ __all__ = [
     "UnknownJobError",
     "configure_job_manager",
     "get_job_manager",
+    "read_persisted_jobs",
     "reset_job_manager",
 ]

@@ -399,3 +399,214 @@ def test_multiprocess_transactions_takes_and_jobs_preserve_concurrent_writes(tmp
     assert not list(state_root.glob("*.tmp"))
     assert not list(state_root.glob("*.corrupt-*"))
     _assert_no_home_leak(tmp_path)
+
+
+def test_multiprocess_live_peer_job_not_corrupted_by_peer_startup_or_clear(tmp_path: Path) -> None:
+    """A second process starting BackgroundJobManager or calling clear() never interrupts a live peer's job."""
+    state_root = tmp_path / "state"
+    running_flag = tmp_path / "job_running"
+    release_flag = tmp_path / "job_release"
+    env = _worker_env(tmp_path, state_root)
+
+    peer1_code = textwrap.dedent(
+        """
+        import os, sys, time
+        from pathlib import Path
+        from fl_studio_mcp import job_manager, state_store
+
+        running_flag = Path(sys.argv[1])
+        release_flag = Path(sys.argv[2])
+        mgr = job_manager.BackgroundJobManager(max_workers=1, persist=True, state_dir=state_store.state_dir())
+        try:
+            def long_work(_ctx):
+                running_flag.write_text(str(os.getpid()), encoding="utf-8")
+                deadline = time.monotonic() + 20.0
+                while not release_flag.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                return {"done": True}
+
+            jid = mgr.submit("render", long_work, label="Peer1 Live Render")["job_id"]
+            deadline = time.monotonic() + 20.0
+            while not running_flag.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            res = mgr.result(jid, wait_sec=20.0)
+            assert res["status"] == "completed", res
+        finally:
+            mgr.shutdown(wait=True)
+        """
+    )
+
+    peer2_code = textwrap.dedent(
+        """
+        from fl_studio_mcp import job_manager, state_store
+
+        sdir = state_store.state_dir()
+        # 1. Pure read-only observer sees peer1's running job intact.
+        ro = job_manager.read_persisted_jobs(state_dir=sdir)
+        assert len(ro) == 1 and ro[0]["label"] == "Peer1 Live Render" and ro[0]["status"] == "running", ro
+
+        # 2. Peer2 manager startup does NOT mark peer1's live job interrupted.
+        mgr2 = job_manager.BackgroundJobManager(max_workers=1, persist=True, state_dir=sdir)
+        try:
+            peer1_id = ro[0]["job_id"]
+            snap = mgr2.status(peer1_id)
+            assert snap["status"] == "running" and snap["done"] is False, snap
+
+            # 3. Peer2 submits + finishes its own job, then calls clear(): peer1's live job survives!
+            j2 = mgr2.submit("analysis", lambda _ctx: "ok", label="Peer2 Local")["job_id"]
+            assert mgr2.result(j2, wait_sec=10.0)["status"] == "completed"
+            assert mgr2.clear() == 1
+        finally:
+            mgr2.shutdown(wait=True)
+        """
+    )
+
+    proc1 = subprocess.Popen(
+        [sys.executable, "-c", peer1_code, str(running_flag), str(release_flag)],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 15.0
+        while not running_flag.exists():
+            assert proc1.poll() is None, proc1.communicate(timeout=5)
+            assert time.monotonic() < deadline, "Timed out waiting for peer1 job to start"
+            time.sleep(0.01)
+        # Wait briefly so _run()'s _persist_locked() finishes writing status="running".
+        while True:
+            disk = state_store.load_state("jobs", base_dir=state_root)
+            if disk and any(r["status"] == "running" for r in disk["jobs"]):
+                break
+            assert time.monotonic() < deadline, "Timed out waiting for peer1 running status on disk"
+            time.sleep(0.01)
+
+        proc2 = subprocess.run(
+            [sys.executable, "-c", peer2_code],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20.0,
+        )
+        assert proc2.returncode == 0, f"Peer2 failed: stdout={proc2.stdout!r} stderr={proc2.stderr!r}"
+
+        # While peer1 is still alive, jobs.json MUST still show peer1's job as "running" (never "interrupted").
+        peer1_pid = int(running_flag.read_text(encoding="utf-8").strip())
+        mid_disk = state_store.load_state("jobs", base_dir=state_root)
+        assert mid_disk is not None
+        assert len(mid_disk["jobs"]) == 1
+        assert mid_disk["jobs"][0]["label"] == "Peer1 Live Render"
+        assert mid_disk["jobs"][0]["status"] == "running"
+        assert mid_disk["jobs"][0]["owner_pid"] == peer1_pid
+
+        release_flag.write_text("go", encoding="utf-8")
+        out1, err1 = proc1.communicate(timeout=15.0)
+        assert proc1.returncode == 0, f"Peer1 failed: stdout={out1!r} stderr={err1!r}"
+
+        final_disk = state_store.load_state("jobs", base_dir=state_root)
+        assert final_disk is not None
+        assert any(r["label"] == "Peer1 Live Render" and r["status"] == "completed" for r in final_disk["jobs"])
+    finally:
+        release_flag.write_text("go", encoding="utf-8")
+        if proc1.poll() is None:
+            proc1.kill()
+            proc1.wait(timeout=5)
+    _assert_no_home_leak(tmp_path)
+
+
+def test_multiprocess_explicit_journal_locked_even_when_persist_state_disabled(tmp_path: Path) -> None:
+    """3 subprocesses with FLMCP_PERSIST_STATE=0 + explicit FLMCP_JOURNAL_PATH still lock & preserve all 30 entries."""
+    state_root = tmp_path / "state"
+    jpath = tmp_path / "explicit_journal.json"
+    worker_code = textwrap.dedent(
+        """
+        import os, sys, time
+        from pathlib import Path
+        from fl_studio_mcp import action_journal, state_store
+
+        os.environ[state_store.PERSIST_STATE_ENV] = "0"
+        ready = Path(sys.argv[1])
+        go = Path(sys.argv[2])
+        wid = int(sys.argv[3])
+        jpath = Path(sys.argv[4])
+
+        journal = action_journal.ActionJournal(persist_path=jpath)
+        ready.write_text("ready", encoding="utf-8")
+        while not go.exists():
+            time.sleep(0.002)
+
+        for i in range(10):
+            entry = journal.record("pattern_rename", {"worker": wid, "seq": i}, result={"ok": True})
+            assert entry is not None and entry.id >= 1
+        """
+    )
+
+    results = _run_barrier_workers(
+        tmp_path,
+        state_root,
+        worker_code,
+        [[str(wid), str(jpath)] for wid in range(3)],
+    )
+    for rc, out, err in results:
+        assert rc == 0, f"Worker failed (rc={rc}): stdout={out!r} stderr={err!r}"
+
+    doc = json.loads(jpath.read_text(encoding="utf-8"))
+    assert len(doc["entries"]) == 30
+    assert [row["id"] for row in doc["entries"]] == list(range(1, 31))
+    assert {(row["args"]["worker"], row["args"]["seq"]) for row in doc["entries"]} == {
+        (wid, i) for wid in range(3) for i in range(10)
+    }
+    _assert_no_home_leak(tmp_path)
+
+
+def test_multiprocess_takes_per_take_merge_inside_shared_batch(tmp_path: Path) -> None:
+    """3 subprocesses concurrently resolving distinct takes in the SAME batch preserve all resolutions."""
+    from fl_studio_mcp import variations
+
+    state_root = tmp_path / "state"
+    seed = variations.TakesStore(persist=True, state_dir=state_root)
+    batch = seed.register_batch(
+        kind="compose",
+        label="Shared Batch",
+        takes=[{"label": f"v{i}"} for i in range(1, 5)],
+    )
+    bid = batch["batch_id"]
+    t1, t2, t3, t4 = (t["take_id"] for t in batch["takes"])
+
+    worker_code = textwrap.dedent(
+        """
+        import sys, time
+        from pathlib import Path
+        from fl_studio_mcp import state_store, variations
+
+        ready = Path(sys.argv[1])
+        go = Path(sys.argv[2])
+        action = sys.argv[3]
+        take_id = sys.argv[4]
+
+        store = variations.TakesStore(persist=True, state_dir=state_store.state_dir())
+        ready.write_text("ready", encoding="utf-8")
+        while not go.exists():
+            time.sleep(0.002)
+
+        if action == "keep":
+            store.keep_take(take_id, discard_others=False, log_memory=False)
+        else:
+            store.discard_take(take_id)
+        """
+    )
+
+    results = _run_barrier_workers(
+        tmp_path,
+        state_root,
+        worker_code,
+        [["discard", t1], ["keep", t2], ["discard", t3]],
+    )
+    for rc, out, err in results:
+        assert rc == 0, f"Worker failed (rc={rc}): stdout={out!r} stderr={err!r}"
+
+    final_store = variations.TakesStore(persist=True, state_dir=state_root)
+    statuses = {t["take_id"]: t["status"] for t in final_store.get_batch(bid)["takes"]}
+    assert statuses == {t1: "discarded", t2: "kept", t3: "discarded", t4: "pending"}
+    _assert_no_home_leak(tmp_path)

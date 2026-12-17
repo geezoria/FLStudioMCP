@@ -23,9 +23,11 @@ from __future__ import annotations
 import copy
 import datetime as _dt
 import logging
+import math
 import random
 import re
 import threading
+import time
 import uuid
 from collections import OrderedDict
 from collections.abc import Callable
@@ -39,6 +41,7 @@ log = logging.getLogger(__name__)
 MIN_TAKES = 2
 MAX_TAKES = 6
 MAX_BATCHES = 64
+_MAX_CLEARED_TOMBSTONES = 512
 TAKE_STATUSES = ("pending", "kept", "discarded")
 BATCH_KINDS = ("compose", "plugin")
 COMPOSE_ROLES = ("bass_locked", "countermelody", "harmony_pad", "drum_variation")
@@ -66,6 +69,76 @@ _NOTE_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
 
 def _now_iso() -> str:
     return _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds")
+
+
+def _parse_iso_ts(raw: Any) -> float | None:
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = _dt.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=_dt.timezone.utc)
+    return dt.timestamp()
+
+
+def _batch_created_ts(batch: dict[str, Any]) -> float | None:
+    raw = batch.get("created_ts")
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw):
+        return float(raw)
+    return _parse_iso_ts(batch.get("created_at"))
+
+
+def _take_sort_ts(take: dict[str, Any]) -> float:
+    raw = take.get("updated_at")
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw):
+        return float(raw)
+    parsed = _parse_iso_ts(take.get("resolved_at"))
+    return parsed if parsed is not None else 0.0
+
+
+def _parse_cleared_meta(data: Any) -> tuple[float | None, list[str]]:
+    if not isinstance(data, dict):
+        return None, []
+    cleared_at_raw = data.get("cleared_at")
+    cleared_at = (
+        float(cleared_at_raw)
+        if isinstance(cleared_at_raw, (int, float))
+        and not isinstance(cleared_at_raw, bool)
+        and math.isfinite(cleared_at_raw)
+        else None
+    )
+    raw_ids = data.get("cleared_batch_ids")
+    ids: list[str] = []
+    if isinstance(raw_ids, list):
+        for item in raw_ids:
+            if isinstance(item, str) and item.strip():
+                ids.append(item)
+    return cleared_at, ids[-_MAX_CLEARED_TOMBSTONES:]
+
+
+def _batch_is_cleared(
+    batch: dict[str, Any],
+    cleared_at: float | None,
+    cleared_ids: set[str] | OrderedDict[str, None],
+) -> bool:
+    if batch.get("batch_id") in cleared_ids:
+        return True
+    if cleared_at is None:
+        return False
+    ts = _batch_created_ts(batch)
+    return ts is None or ts < cleared_at
+
+
+def _trim_tombstones(tombstones: OrderedDict[str, None]) -> None:
+    while len(tombstones) > _MAX_CLEARED_TOMBSTONES:
+        tombstones.popitem(last=False)
 
 
 def _check_count(count: Any) -> int:
@@ -140,7 +213,8 @@ class TakesStore:
         self._lock = threading.RLock()
         self._batches: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._batch_locks: dict[str, threading.RLock] = {}
-        self._cleared_batch_ids: set[str] = set()
+        self._cleared_batch_ids: OrderedDict[str, None] = OrderedDict()
+        self._cleared_at: float | None = None
         self._max = max(1, int(max_batches))
         self._persist = bool(persist)
         self._state_dir = Path(state_dir).expanduser() if state_dir is not None else None
@@ -190,14 +264,22 @@ class TakesStore:
                 clean_takes.append(take_copy)
             if not clean_takes:
                 continue
-            valid.append({
+            entry: dict[str, Any] = {
                 "batch_id": batch_id,
                 "kind": kind,
                 "label": str(row.get("label") or ""),
                 "created_at": str(row.get("created_at") or _now_iso()),
                 "meta": copy.deepcopy(row["meta"]) if isinstance(row.get("meta"), dict) else {},
                 "takes": clean_takes,
-            })
+            }
+            created_ts_raw = row.get("created_ts")
+            if (
+                isinstance(created_ts_raw, (int, float))
+                and not isinstance(created_ts_raw, bool)
+                and math.isfinite(created_ts_raw)
+            ):
+                entry["created_ts"] = float(created_ts_raw)
+            valid.append(entry)
         return valid
 
     def _recover_failed_load_locked(self) -> bool:
@@ -207,16 +289,28 @@ class TakesStore:
             return False
         self._load_failed = False
         if status == "ok":
+            disk_cleared_at, disk_cleared_ids = _parse_cleared_meta(data)
+            if disk_cleared_at is not None:
+                self._cleared_at = (
+                    disk_cleared_at
+                    if self._cleared_at is None
+                    else max(self._cleared_at, disk_cleared_at)
+                )
+            for bid in disk_cleared_ids:
+                self._cleared_batch_ids[bid] = None
+                self._cleared_batch_ids.move_to_end(bid)
+            _trim_tombstones(self._cleared_batch_ids)
             prior = self._parse_persisted_batches(data)
             if prior:
                 merged: OrderedDict[str, dict[str, Any]] = OrderedDict()
                 for batch in prior:
                     bid = batch["batch_id"]
-                    if bid not in self._batches and bid not in self._cleared_batch_ids:
+                    if bid not in self._batches and not _batch_is_cleared(batch, self._cleared_at, self._cleared_batch_ids):
                         merged[bid] = batch
                         self._batch_locks.setdefault(bid, threading.RLock())
                 for bid, batch in self._batches.items():
-                    merged[bid] = batch
+                    if not _batch_is_cleared(batch, self._cleared_at, self._cleared_batch_ids):
+                        merged[bid] = batch
                 while len(merged) > self._max:
                     evicted_id, _ = merged.popitem(last=False)
                     self._batch_locks.pop(evicted_id, None)
@@ -225,13 +319,34 @@ class TakesStore:
         return True
 
     @staticmethod
-    def _batch_resolution_key(batch: dict[str, Any]) -> tuple[str, int, int]:
-        takes = batch.get("takes") or []
-        resolved_times = [str(t.get("resolved_at") or "") for t in takes if t.get("resolved_at")]
-        max_resolved = max(resolved_times, default="")
-        resolved_count = sum(1 for t in takes if t.get("status") in ("kept", "discarded"))
-        cleared_count = sum(1 for t in takes if t.get("fl_cleared"))
-        return (max_resolved, resolved_count, cleared_count)
+    def _merge_take_records(
+        disk_take: dict[str, Any],
+        local_take: dict[str, Any],
+        *,
+        prefer_local: bool,
+    ) -> dict[str, Any]:
+        """Merge two versions of the same ``take_id`` without dropping peer resolutions."""
+        d_status = str(disk_take.get("status") or "pending")
+        l_status = str(local_take.get("status") or "pending")
+        d_ts = _take_sort_ts(disk_take)
+        l_ts = _take_sort_ts(local_take)
+
+        if d_status == l_status:
+            local_wins = l_ts > d_ts or (l_ts == d_ts and prefer_local)
+        elif d_status == "pending":
+            local_wins = True
+        elif l_status == "pending":
+            local_wins = False
+        else:
+            # Conflict between "kept" and "discarded" on the same take_id.
+            local_wins = l_ts > d_ts or (l_ts == d_ts and prefer_local)
+
+        winner, other = (local_take, disk_take) if local_wins else (disk_take, local_take)
+        merged = copy.deepcopy(other)
+        merged.update(copy.deepcopy(winner))
+        if disk_take.get("fl_cleared") or local_take.get("fl_cleared"):
+            merged["fl_cleared"] = True
+        return merged
 
     @classmethod
     def _merge_batch_records(
@@ -241,50 +356,153 @@ class TakesStore:
         *,
         prefer_local: bool,
     ) -> dict[str, Any]:
-        if prefer_local or cls._batch_resolution_key(local_batch) > cls._batch_resolution_key(disk_batch):
-            winner, other = copy.deepcopy(local_batch), disk_batch
-        else:
-            winner, other = copy.deepcopy(disk_batch), local_batch
-        other_cleared = {
-            t["take_id"]
-            for t in (other.get("takes") or ())
-            if isinstance(t, dict) and t.get("fl_cleared") and isinstance(t.get("take_id"), str)
+        base = copy.deepcopy(local_batch if prefer_local else disk_batch)
+        disk_takes = {
+            t["take_id"]: t
+            for t in (disk_batch.get("takes") or ())
+            if isinstance(t, dict) and isinstance(t.get("take_id"), str)
         }
-        if other_cleared:
-            for take in winner.get("takes") or ():
-                if isinstance(take, dict) and take.get("take_id") in other_cleared:
-                    take["fl_cleared"] = True
-        return winner
+        local_takes = {
+            t["take_id"]: t
+            for t in (local_batch.get("takes") or ())
+            if isinstance(t, dict) and isinstance(t.get("take_id"), str)
+        }
+        local_kept_ids = {tid for tid, t in local_takes.items() if t.get("status") == "kept"}
+
+        seen_ids: list[str] = list(dict.fromkeys([*disk_takes.keys(), *local_takes.keys()]))
+        merged_takes: list[dict[str, Any]] = []
+        for tid in seen_ids:
+            dt = disk_takes.get(tid)
+            lt = local_takes.get(tid)
+            if dt is not None and lt is not None:
+                merged_takes.append(cls._merge_take_records(dt, lt, prefer_local=prefer_local))
+            elif lt is not None:
+                merged_takes.append(copy.deepcopy(lt))
+            elif dt is not None:
+                merged_takes.append(copy.deepcopy(dt))
+
+        # Preserve batch invariant: at most one take is "kept" at a time (handles keep switching).
+        kept_takes = [t for t in merged_takes if t.get("status") == "kept"]
+        if len(kept_takes) > 1:
+            winner_take = max(
+                kept_takes,
+                key=lambda t: (
+                    _take_sort_ts(t),
+                    1 if (prefer_local and t.get("take_id") in local_kept_ids) else 0,
+                    str(t.get("resolved_at") or ""),
+                    str(t.get("take_id") or ""),
+                ),
+            )
+            for t in kept_takes:
+                if t is not winner_take:
+                    t["status"] = "pending"
+                    t.pop("resolved_at", None)
+                    t.pop("updated_at", None)
+
+        merged_takes.sort(key=lambda t: (int(t.get("index", 0)), str(t.get("take_id") or "")))
+        base["takes"] = merged_takes
+        disk_ts = _batch_created_ts(disk_batch)
+        local_ts = _batch_created_ts(local_batch)
+        if disk_ts is not None and local_ts is not None:
+            base["created_ts"] = min(disk_ts, local_ts)
+        elif disk_ts is not None:
+            base["created_ts"] = disk_ts
+        elif local_ts is not None:
+            base["created_ts"] = local_ts
+        return base
 
     def _persist_locked(
         self,
         *,
         full_clear: bool = False,
         touched_batch_id: str | None = None,
+        is_new_batch: bool = False,
+        clear_floor_ts: float = 0.0,
     ) -> None:
         """Persist batches to `state_store`. Caller holds `self._lock`."""
         if not self._persist or not state_store.is_persistence_enabled():
             return
         if full_clear:
-            state_store.save_state(
-                _TAKES_STATE_NAMESPACE,
-                {"batches": []},
-                base_dir=self._state_dir,
-            )
+            local_tombstones = list(self._cleared_batch_ids.keys())
+            local_cleared_at = self._cleared_at
+            result_meta: dict[str, Any] = {}
+
+            def _merge_clear(disk: dict[str, Any] | None) -> dict[str, Any]:
+                disk_batches = self._parse_persisted_batches(disk)
+                disk_cleared_at, disk_cleared_ids = _parse_cleared_meta(disk)
+                tombstones: OrderedDict[str, None] = OrderedDict()
+                for bid in disk_cleared_ids:
+                    tombstones[bid] = None
+                    tombstones.move_to_end(bid)
+                for db in disk_batches:
+                    bid = db["batch_id"]
+                    tombstones[bid] = None
+                    tombstones.move_to_end(bid)
+                for bid in local_tombstones:
+                    tombstones[bid] = None
+                    tombstones.move_to_end(bid)
+                _trim_tombstones(tombstones)
+
+                disk_max_ts = max(
+                    (ts for ts in (_batch_created_ts(b) for b in disk_batches) if ts is not None),
+                    default=0.0,
+                )
+                floor_ts = max(clear_floor_ts, disk_max_ts, disk_cleared_at or 0.0, local_cleared_at or 0.0)
+                cleared_at = time.time()
+                if floor_ts > 0.0 and cleared_at <= floor_ts:
+                    cleared_at = floor_ts + 1e-6
+                result_meta["cleared_at"] = cleared_at
+                result_meta["tombstones"] = list(tombstones.keys())
+                out: dict[str, Any] = {"batches": [], "cleared_at": cleared_at}
+                if tombstones:
+                    out["cleared_batch_ids"] = list(tombstones.keys())
+                return out
+
+            try:
+                written = state_store.update_state(
+                    _TAKES_STATE_NAMESPACE,
+                    _merge_clear,
+                    base_dir=self._state_dir,
+                )
+            except OSError as exc:
+                log.warning("Could not persist cleared takes state: %s", exc)
+                return
+            if written is not None and "cleared_at" in result_meta:
+                self._cleared_at = result_meta["cleared_at"]
+                self._cleared_batch_ids = OrderedDict((bid, None) for bid in result_meta["tombstones"])
             return
         if self._load_failed and not self._recover_failed_load_locked():
             log.warning("Not saving takes state: existing file still cannot be read; refusing to overwrite")
             return
 
         local_batches = OrderedDict((bid, copy.deepcopy(b)) for bid, b in self._batches.items())
-        cleared_ids = set(self._cleared_batch_ids)
+        local_tombstones = list(self._cleared_batch_ids.keys())
+        local_cleared_at = self._cleared_at
+        synced_meta: dict[str, Any] = {}
 
         def _merge(disk: dict[str, Any] | None) -> dict[str, Any]:
             disk_batches = self._parse_persisted_batches(disk)
+            disk_cleared_at, disk_cleared_ids = _parse_cleared_meta(disk)
+            eff_cleared_at = local_cleared_at
+            if disk_cleared_at is not None:
+                eff_cleared_at = (
+                    disk_cleared_at if eff_cleared_at is None else max(eff_cleared_at, disk_cleared_at)
+                )
+            eff_tombstones: OrderedDict[str, None] = OrderedDict()
+            for bid in disk_cleared_ids:
+                eff_tombstones[bid] = None
+                eff_tombstones.move_to_end(bid)
+            for bid in local_tombstones:
+                eff_tombstones[bid] = None
+                eff_tombstones.move_to_end(bid)
+            if is_new_batch and touched_batch_id is not None:
+                eff_tombstones.pop(touched_batch_id, None)
+            _trim_tombstones(eff_tombstones)
+
             merged: OrderedDict[str, dict[str, Any]] = OrderedDict()
             for db in disk_batches:
                 bid = db["batch_id"]
-                if bid in cleared_ids:
+                if _batch_is_cleared(db, eff_cleared_at, eff_tombstones):
                     continue
                 if bid in local_batches:
                     merged[bid] = self._merge_batch_records(
@@ -295,20 +513,42 @@ class TakesStore:
                 else:
                     merged[bid] = db
             for bid, lb in local_batches.items():
-                if bid not in merged:
+                if bid in merged:
+                    continue
+                if is_new_batch and bid == touched_batch_id:
+                    if eff_cleared_at is not None:
+                        lb_ts = _batch_created_ts(lb)
+                        if lb_ts is None or lb_ts <= eff_cleared_at:
+                            lb["created_ts"] = max(time.time(), eff_cleared_at + 1e-6)
                     merged[bid] = lb
+                    continue
+                if _batch_is_cleared(lb, eff_cleared_at, eff_tombstones):
+                    continue
+                merged[bid] = lb
             while len(merged) > self._max:
                 merged.popitem(last=False)
-            return {"batches": list(merged.values())}
+
+            synced_meta["cleared_at"] = eff_cleared_at
+            synced_meta["tombstones"] = list(eff_tombstones.keys())
+            out: dict[str, Any] = {"batches": list(merged.values())}
+            if eff_cleared_at is not None:
+                out["cleared_at"] = eff_cleared_at
+            if eff_tombstones:
+                out["cleared_batch_ids"] = list(eff_tombstones.keys())
+            return out
 
         try:
-            state_store.update_state(
+            written = state_store.update_state(
                 _TAKES_STATE_NAMESPACE,
                 _merge,
                 base_dir=self._state_dir,
             )
-        except TimeoutError as exc:
-            log.warning("Timed out persisting takes state: %s", exc)
+        except OSError as exc:
+            log.warning("Could not persist takes state: %s", exc)
+            return
+        if written is not None and synced_meta:
+            self._cleared_at = synced_meta["cleared_at"]
+            self._cleared_batch_ids = OrderedDict((bid, None) for bid in synced_meta["tombstones"])
 
     def _load_persisted(self) -> None:
         status, data = state_store.load_state_status(_TAKES_STATE_NAMESPACE, base_dir=self._state_dir)
@@ -318,9 +558,19 @@ class TakesStore:
         self._load_failed = False
         if status != "ok":
             return
+        disk_cleared_at, disk_cleared_ids = _parse_cleared_meta(data)
         valid = self._parse_persisted_batches(data)
         with self._lock:
-            for batch in valid[-self._max:]:
+            self._cleared_at = disk_cleared_at
+            for bid in disk_cleared_ids:
+                self._cleared_batch_ids[bid] = None
+                self._cleared_batch_ids.move_to_end(bid)
+            _trim_tombstones(self._cleared_batch_ids)
+            filtered = [
+                b for b in valid
+                if not _batch_is_cleared(b, self._cleared_at, self._cleared_batch_ids)
+            ]
+            for batch in filtered[-self._max:]:
                 bid = batch["batch_id"]
                 self._batches[bid] = batch
                 self._batch_locks[bid] = threading.RLock()
@@ -366,17 +616,20 @@ class TakesStore:
             "kind": kind,
             "label": str(label or ""),
             "created_at": _now_iso(),
+            "created_ts": time.time(),
             "meta": copy.deepcopy(meta or {}),
             "takes": stored_takes,
         }
         with self._lock:
-            self._cleared_batch_ids.discard(batch_id)
+            if self._cleared_at is not None and batch["created_ts"] <= self._cleared_at:
+                batch["created_ts"] = self._cleared_at + 1e-6
+            self._cleared_batch_ids.pop(batch_id, None)
             self._batches[batch_id] = batch
             self._batch_locks[batch_id] = threading.RLock()
             while len(self._batches) > self._max:
                 evicted_id, _ = self._batches.popitem(last=False)
                 self._batch_locks.pop(evicted_id, None)
-            self._persist_locked(touched_batch_id=batch_id)
+            self._persist_locked(touched_batch_id=batch_id, is_new_batch=True)
             return copy.deepcopy(batch)
 
     def get_batch(self, batch_id: str) -> dict[str, Any]:
@@ -415,11 +668,23 @@ class TakesStore:
 
     def clear(self) -> None:
         with self._lock:
-            self._cleared_batch_ids.update(self._batches.keys())
+            max_local_ts = max(
+                (ts for ts in (_batch_created_ts(b) for b in self._batches.values()) if ts is not None),
+                default=0.0,
+            )
+            for bid in self._batches:
+                self._cleared_batch_ids[bid] = None
+                self._cleared_batch_ids.move_to_end(bid)
+            _trim_tombstones(self._cleared_batch_ids)
+            floor_ts = max(max_local_ts, self._cleared_at or 0.0)
+            cleared_at = time.time()
+            if floor_ts > 0.0 and cleared_at <= floor_ts:
+                cleared_at = floor_ts + 1e-6
+            self._cleared_at = cleared_at
             self._batches.clear()
             self._batch_locks.clear()
             self._load_failed = False
-            self._persist_locked(full_clear=True)
+            self._persist_locked(full_clear=True, clear_floor_ts=max_local_ts)
 
     # -- resolution -------------------------------------------------------------
 
@@ -448,11 +713,16 @@ class TakesStore:
                 if take["status"] == "discarded":
                     raise ValueError(f"Take {take_id} was discarded; generate a new batch instead")
                 already = take["status"] == "kept"
+                max_prev_ts = max((_take_sort_ts(t) for t in batch["takes"]), default=0.0)
+                now_ts = max(time.time(), max_prev_ts + 1e-6) if max_prev_ts > 0.0 else time.time()
                 for other in batch["takes"]:
                     if other is not take and other["status"] == "kept":
                         other["status"] = "pending"
+                        other.pop("resolved_at", None)
+                        other.pop("updated_at", None)
                 take["status"] = "kept"
                 take["resolved_at"] = _now_iso()
+                take["updated_at"] = now_ts
                 discarded: list[dict[str, Any]] = []
                 to_clear: list[dict[str, Any]] = []
                 if discard_others:
@@ -462,6 +732,7 @@ class TakesStore:
                         if other["status"] == "pending":
                             other["status"] = "discarded"
                             other["resolved_at"] = take["resolved_at"]
+                            other["updated_at"] = now_ts
                             discarded.append(copy.deepcopy(other))
                         if (other["status"] == "discarded" and other.get("owned_pattern")
                                 and other.get("pattern_index") and not other.get("fl_cleared")):
@@ -545,6 +816,8 @@ class TakesStore:
                     raise ValueError(f"Take {take_id} is the kept take; keep another take first")
                 take["status"] = "discarded"
                 take.setdefault("resolved_at", _now_iso())
+                prev_ts = _take_sort_ts(take)
+                take["updated_at"] = max(time.time(), prev_ts + 1e-6) if prev_ts > 0.0 else time.time()
                 need_clear = bool(
                     take.get("owned_pattern") and take.get("pattern_index") and not take.get("fl_cleared")
                 )
