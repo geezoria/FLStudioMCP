@@ -33,7 +33,7 @@ Groups or presets can be selected with `FLMCP_TOOLSETS` (default `compact`, or `
 | Tool | Parameters | Kind | Description |
 | --- | --- | --- | --- |
 | `fl_ping` |  | read | Check FL Studio MIDI bridge connectivity and piano-roll script availability. |
-| `fl_setup` | action?, dry_run?, force_while_running?, test_piano_roll?, test_audio_loopback?, timeout_sec?, index_factory_patches? | write | Check, repair, install, update or live self-test the fLMCP bridge setup from chat (the JSON counterpart of `flmcp doctor [--fix]`, `flmcp self-test`, and `flmcp install`). |
+| `fl_setup` | action?, dry_run?, force_while_running?, test_piano_roll?, test_audio_loopback?, timeout_sec?, index_factory_patches? | write | Check, repair, install, update or live self-test the fLMCP bridge setup from chat (the JSON counterpart of `flmcp doctor [--fix]`, `flmcp doctor --self-test`, and `flmcp install`). |
 | `fl_reconnect` |  | write | Reset the controller bridge client connection and return the refreshed health status. |
 | `fl_bridge_info` |  | read | Retrieve detailed runtime metadata from the live FL Studio MIDI bridge. |
 | `fl_call_raw` | action, params? | write ⚠ | Invoke any low-level FL Studio MIDI bridge action directly with arbitrary parameters. |
