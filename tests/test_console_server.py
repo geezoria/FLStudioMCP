@@ -298,9 +298,11 @@ def test_post_action_security_checks_real_loopback():
         assert calls == []
 
 
-def test_post_action_dispatches_allowlisted_actions_and_refreshes_state():
+def test_post_action_dispatches_allowlisted_actions_and_refreshes_state(tmp_path):
     calls: list[tuple[str, dict[str, Any]]] = []
     take_status = {"t1": "pending"}
+    demo_flp = tmp_path / "Demo.flp"
+    demo_flp.write_bytes(b"FLhd")
 
     def state_provider(pp: str | None) -> dict[str, Any]:
         return _sample_state(
@@ -331,12 +333,12 @@ def test_post_action_dispatches_allowlisted_actions_and_refreshes_state():
 
     with console_server.ConsoleServer(port=0, dispatcher=dispatcher, state_provider=state_provider) as srv:
         allowed_cases = [
-            ("project_sync_status", {"project_path": "/studio/Demo.flp"}, f"http://127.0.0.1:{srv.port}"),
+            ("project_sync_status", {"project_path": str(demo_flp)}, f"http://127.0.0.1:{srv.port}"),
             ("fl_take_keep", {"take_id": "t1"}, f"http://localhost:{srv.port}"),
             ("fl_job_cancel", {"job_id": "j1"}, None),
             (
                 "fl_flp",
-                {"action": "version_diff", "args": {"project_path": "/studio/Demo.flp", "version_a": "v0001", "version_b": "v0002"}},
+                {"action": "version_diff", "args": {"project_path": str(demo_flp), "version_a": "v0001", "version_b": "v0002"}},
                 f"http://127.0.0.1:{srv.port}",
             ),
             ("fl_project", {"action": "history", "args": {"limit": 10}}, None),
@@ -983,3 +985,86 @@ def test_collect_console_state_readonly_cross_process_snapshots_and_peer_undo(tm
     variations.reset_takes_store()
     job_manager.reset_job_manager()
     session_console.clear_telemetry()
+
+
+def test_http_project_path_confinement_blocks_outside_roots_and_allows_explicit_dirs(tmp_path, monkeypatch):
+    """HTTP ?project_path= and POST /api/action project paths are confined to trusted roots."""
+    from fl_studio_mcp import path_guard
+
+    allowed_dir = tmp_path / "allowed"
+    outside_dir = tmp_path / "outside"
+    allowed_dir.mkdir()
+    outside_dir.mkdir()
+    inside_flp = allowed_dir / "Track.flp"
+    outside_flp = outside_dir / "Outside.flp"
+    inside_flp.write_bytes(b"FLhd")
+    outside_flp.write_bytes(b"FLhd")
+
+    # Restrict strictly to allowed_dir via FLMCP_ALLOWED_DIRS.
+    monkeypatch.setenv(path_guard.ALLOWED_DIRS_ENV, str(allowed_dir))
+
+    with console_server.ConsoleServer(
+        port=0,
+        dispatcher=lambda n, a: {"ok": True, "name": n, "args": a},
+        state_provider=lambda pp: _sample_state(project_path=pp),
+    ) as srv:
+        # 1. Inside allowed root -> 200 on GET /api/state & POST /api/action.
+        st_ok, _, raw_ok = _http_request(
+            f"{srv.url}api/state?{urllib.parse.urlencode({'project_path': str(inside_flp)})}",
+            headers={"X-FLMCP-Token": srv.token},
+        )
+        assert st_ok == 200 and Path(json.loads(raw_ok)["project"]["path"]).resolve() == inside_flp.resolve()
+
+        st_act_ok, _, raw_act_ok = _http_request(
+            f"{srv.url}api/action",
+            method="POST",
+            headers={"Content-Type": "application/json", "X-FLMCP-Token": srv.token},
+            body=json.dumps({
+                "name": "project_sync_status",
+                "arguments": {"project_path": str(inside_flp)},
+            }).encode("utf-8"),
+        )
+        assert st_act_ok == 200 and json.loads(raw_act_ok)["ok"] is True
+
+        # 2. Outside allowed root (including traversal attempt) -> 400 on GET /api/state, 403 on POST /api/action.
+        traversal = str(allowed_dir / ".." / "outside" / "Outside.flp")
+        for bad_path in (str(outside_flp), traversal):
+            st_bad, _, raw_bad = _http_request(
+                f"{srv.url}api/state?{urllib.parse.urlencode({'project_path': bad_path})}",
+                headers={"X-FLMCP-Token": srv.token},
+            )
+            assert st_bad == 400 and "outside" in json.loads(raw_bad)["error"].lower()
+
+            st_act_bad, _, raw_act_bad = _http_request(
+                f"{srv.url}api/action",
+                method="POST",
+                headers={"Content-Type": "application/json", "X-FLMCP-Token": srv.token},
+                body=json.dumps({
+                    "name": "project_sync_status",
+                    "arguments": {"project_path": bad_path},
+                }).encode("utf-8"),
+            )
+            assert st_act_bad == 403 and json.loads(raw_act_bad)["error"] == "action_not_allowed"
+
+        # 3. Symlink escape inside allowed_dir pointing to outside_flp -> rejected!
+        escape_link = allowed_dir / "Escape.flp"
+        try:
+            escape_link.symlink_to(outside_flp)
+        except OSError:
+            escape_link = None  # Windows without developer-mode symlink privileges
+        if escape_link is not None:
+            st_sym, _, _ = _http_request(
+                f"{srv.url}api/state?{urllib.parse.urlencode({'project_path': str(escape_link)})}",
+                headers={"X-FLMCP-Token": srv.token},
+            )
+            assert st_sym == 400
+            st_sym_act, _, _ = _http_request(
+                f"{srv.url}api/action",
+                method="POST",
+                headers={"Content-Type": "application/json", "X-FLMCP-Token": srv.token},
+                body=json.dumps({
+                    "name": "project_sync_status",
+                    "arguments": {"project_path": str(escape_link)},
+                }).encode("utf-8"),
+            )
+            assert st_sym_act == 403

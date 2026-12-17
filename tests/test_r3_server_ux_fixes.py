@@ -109,6 +109,8 @@ def test_learn_journal_uses_the_registered_live_journal(monkeypatch):
 
 
 def test_journal_entries_prefers_live_journal_then_persisted(monkeypatch, tmp_path):
+    monkeypatch.setenv("FLMCP_STATE_DIR", str(tmp_path / "_flmcp_state"))
+    monkeypatch.setenv("FLMCP_PERSIST_STATE", "0")
     live = ActionJournal(persist=False)
     live.record("mixer_mute", {"track": 2, "muted": True}, result={"ok": True})
     assert [e["tool"] for e in project._journal_entries(journal=live)] == ["mixer_mute"]

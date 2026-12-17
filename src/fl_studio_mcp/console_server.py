@@ -31,6 +31,7 @@ import math
 import os
 import secrets
 import socket
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -147,6 +148,169 @@ def _validate_port(port: int) -> int:
     return port
 
 
+def _console_allowed_roots(pinned_project_path: str | Path | None = None) -> tuple[str, ...]:
+    """Return normalized trusted server-side root directories for HTTP console project paths.
+
+    Honors ``FLMCP_ALLOWED_DIRS`` strictly when set; otherwise allows the pinned
+    ``--project`` parent directory, directories of projects already tracked in
+    ``project_sync`` state, FL Studio's user data / factory Projects directories,
+    and the OS temporary directory.
+    """
+    candidates: list[Path] = []
+    explicit_roots = path_guard.allowed_roots()
+    if explicit_roots:
+        candidates.extend(explicit_roots)
+    else:
+        if pinned_project_path is not None and str(pinned_project_path).strip():
+            try:
+                candidates.append(Path(pinned_project_path).expanduser().resolve(strict=False).parent)
+            except (OSError, ValueError):
+                pass
+        try:
+            from . import paths as fl_paths
+
+            candidates.append(fl_paths.user_data_dir())
+            install = fl_paths.fl_install_dir()
+            if install is not None:
+                candidates.append(install / "Data" / "Projects")
+        except Exception:  # noqa: BLE001
+            log.debug("console_http: could not inspect FL Studio roots", exc_info=True)
+        try:
+            from . import project_sync, state_store
+
+            if state_store.env_requests_persistence():
+                disk = state_store.load_state(project_sync.SYNC_STATE_NAMESPACE)
+                if isinstance(disk, dict):
+                    for rec in disk.get("projects") or []:
+                        if isinstance(rec, dict) and isinstance(rec.get("project_path"), str) and rec["project_path"]:
+                            candidates.append(Path(rec["project_path"]).parent)
+            existing = project_sync._default
+            if existing is not None:
+                with existing._lock:
+                    for rec in existing._projects.values():
+                        pp = rec.get("project_path")
+                        if isinstance(pp, str) and pp:
+                            candidates.append(Path(pp).parent)
+        except Exception:  # noqa: BLE001
+            log.debug("console_http: could not inspect project_sync roots", exc_info=True)
+        candidates.append(Path(tempfile.gettempdir()))
+
+    out: list[str] = []
+    seen: set[str] = set()
+    for root in candidates:
+        variants: list[str] = [os.path.abspath(str(root)), os.path.realpath(str(root))]
+        try:
+            variants.append(str(root.expanduser().resolve(strict=False)))
+        except (OSError, ValueError):
+            pass
+        for variant in variants:
+            norm = os.path.normpath(variant)
+            if not explicit_roots and norm == os.path.dirname(norm):
+                continue
+            key = os.path.normcase(norm)
+            if key not in seen:
+                seen.add(key)
+                out.append(norm)
+    return tuple(out)
+
+
+def _match_confined_root(candidate: str, roots: tuple[str, ...]) -> str | None:
+    """Return a normalized path confined inside one of ``roots``, or ``None``.
+
+    Enforces ``os.path.normpath`` + ``startswith(prefix)`` directly on every
+    return path before any filesystem operation.
+    """
+    norm = os.path.normpath(candidate)
+    for root in roots:
+        base = os.path.normpath(os.path.abspath(root))
+        prefix = base if base.endswith(os.sep) else base + os.sep
+        if norm.startswith(prefix):
+            return norm
+        if os.name == "nt":
+            try:
+                rel = os.path.relpath(norm, base)
+            except ValueError:
+                continue
+            rebuilt = os.path.normpath(os.path.join(base, rel))
+            if rebuilt.startswith(prefix):
+                return rebuilt
+    return None
+
+
+def _confine_http_project_path(
+    raw: str,
+    *,
+    pinned_project_path: str | Path | None = None,
+    require_flp: bool = True,
+    roots: tuple[str, ...] | None = None,
+) -> str:
+    """Validate and lexically confine an HTTP-supplied ``project_path`` to trusted roots."""
+    if not isinstance(raw, str) or not raw or raw != raw.strip():
+        raise ValueError("project_path must be a non-empty string without leading/trailing whitespace")
+    if "\x00" in raw or any(ord(c) < 0x20 for c in raw):
+        raise ValueError("project_path contains invalid control characters")
+    if require_flp and not raw.lower().endswith(".flp"):
+        raise ValueError("project_path must end with .flp")
+
+    norm = os.path.normpath(os.path.abspath(os.path.expanduser(raw)))
+    if pinned_project_path is not None and str(pinned_project_path).strip():
+        pinned_norm = os.path.normpath(os.path.abspath(os.path.expanduser(str(pinned_project_path))))
+        if os.path.normcase(norm) == os.path.normcase(pinned_norm):
+            return pinned_norm
+
+    allowed = _console_allowed_roots(pinned_project_path) if roots is None else roots
+    confined = _match_confined_root(norm, allowed)
+    if confined is None:
+        raise ValueError(
+            "project_path is outside allowed console project directories "
+            "(pass --project, open the project in FL Studio, or set FLMCP_ALLOWED_DIRS)"
+        )
+    return confined
+
+
+def _guard_http_project_path(
+    raw: str | None,
+    *,
+    pinned_project_path: str | Path | None = None,
+    require_flp: bool = True,
+    max_bytes: int | None = MAX_FLP_FILE_BYTES,
+) -> str | None:
+    """Confine and validate an HTTP-supplied project path (lexical + symlink + size)."""
+    if raw is None or raw == "":
+        return None
+    roots = _console_allowed_roots(pinned_project_path)
+    confined = _confine_http_project_path(
+        raw,
+        pinned_project_path=pinned_project_path,
+        require_flp=require_flp,
+        roots=roots,
+    )
+    guarded = path_guard.guard_path(confined, mode="read", purpose="project", allow_missing=True)
+    if require_flp and guarded.suffix.lower() != ".flp":
+        raise ValueError("project_path must end with .flp")
+    resolved_str = os.path.normpath(str(guarded))
+    is_pinned = False
+    if pinned_project_path is not None and str(pinned_project_path).strip():
+        try:
+            pinned_resolved = os.path.normpath(str(path_guard.guard_path(
+                pinned_project_path, mode="read", purpose="project", allow_missing=True,
+            )))
+            is_pinned = os.path.normcase(resolved_str) == os.path.normcase(pinned_resolved)
+        except ValueError:
+            is_pinned = False
+    if not is_pinned and _match_confined_root(resolved_str, roots) is None:
+        raise ValueError("project_path resolves outside allowed console project directories")
+    if max_bytes is not None:
+        try:
+            if guarded.is_file() and guarded.stat().st_size > max_bytes:
+                raise ValueError(
+                    f"project_path exceeds maximum supported size ({max_bytes // (1024 * 1024)} MiB)"
+                )
+        except OSError:
+            pass
+    return str(guarded)
+
+
 def _guard_optional_project_path(
     raw: str | Path | None,
     *,
@@ -201,42 +365,42 @@ def _canonicalize_action(name: str, arguments: dict[str, Any] | None) -> tuple[s
     return flat_name, dict(inner_args) if isinstance(inner_args, dict) else {}
 
 
-def is_action_allowed(
+def _validate_and_sanitize_action(
     name: str,
     arguments: dict[str, Any] | None = None,
     *,
     pinned_project_path: str | Path | None = None,
-) -> bool:
-    """Return True iff ``(name, arguments)`` passes the strict Session Console allowlist and argument guards."""
+) -> tuple[dict[str, Any], str | None] | None:
+    """Validate ``(name, arguments)`` and return ``(sanitized_arguments, action_project_path)`` or None."""
     canonical = _canonicalize_action(name, arguments)
     if canonical is None:
-        return False
+        return None
     flat_name, flat_args = canonical
 
     if flat_name == "project_sync_handoff":
         raw_mode = flat_args.get("mode", "status")
         if not isinstance(raw_mode, str) or raw_mode.strip().lower() not in _ALLOWED_SYNC_HANDOFF_MODES:
-            return False
+            return None
         if "allow_restart" in flat_args and flat_args["allow_restart"] is not False:
-            return False
+            return None
 
     if flat_name == "fl_rollback":
         if "allow_global_undo" in flat_args and flat_args["allow_global_undo"] is not False:
-            return False
+            return None
         if "entry_id" in flat_args and flat_args["entry_id"] is not None:
-            return False
+            return None
         raw_steps = flat_args.get("steps", 1)
         if isinstance(raw_steps, bool) or not isinstance(raw_steps, int):
-            return False
+            return None
         if not (1 <= raw_steps <= _MAX_ROLLBACK_STEPS):
-            return False
+            return None
 
     if flat_name == "plugin_patch_morph":
         raw_pm_action = flat_args.get("action")
         if not isinstance(raw_pm_action, str) or raw_pm_action != "morph":
-            return False
+            return None
         if "dry_run" in flat_args and not isinstance(flat_args["dry_run"], bool):
-            return False
+            return None
         for blend_key in ("t", "alpha"):
             if blend_key in flat_args:
                 val = flat_args[blend_key]
@@ -246,25 +410,27 @@ def is_action_allowed(
                     or not math.isfinite(val)
                     or not (0.0 <= float(val) <= 1.0)
                 ):
-                    return False
+                    return None
         if "location" in flat_args and flat_args["location"] not in ("channel", "mixer"):
-            return False
+            return None
         for int_key in ("index", "slot"):
             if int_key in flat_args:
                 val = flat_args[int_key]
                 if isinstance(val, bool) or not isinstance(val, int):
-                    return False
+                    return None
         for snap_key in ("snapshot_a", "snapshot_b"):
             if snap_key in flat_args and flat_args[snap_key] is not None and not isinstance(flat_args[snap_key], str):
-                return False
+                return None
 
+    action_project_path: str | None = None
+    sanitized_flat = dict(flat_args)
     if flat_name in _PROJECT_SCOPED_TOOLS:
         pinned_key: str | None = None
         if pinned_project_path is not None and str(pinned_project_path) != "":
             try:
                 pinned_guarded = _guard_optional_project_path(pinned_project_path)
             except ValueError:
-                return False
+                return None
             if pinned_guarded is not None:
                 pinned_key = _normalize_path_key(pinned_guarded)
 
@@ -276,21 +442,53 @@ def is_action_allowed(
             if raw_p is None or (flat_name not in _PROJECT_REQUIRED_TOOLS and raw_p == ""):
                 continue
             if not isinstance(raw_p, str) or not raw_p.strip():
-                return False
+                return None
             try:
-                guarded = _guard_optional_project_path(raw_p, require_flp=True, max_bytes=MAX_FLP_FILE_BYTES)
+                guarded = _guard_http_project_path(
+                    raw_p,
+                    pinned_project_path=pinned_project_path,
+                    require_flp=True,
+                    max_bytes=MAX_FLP_FILE_BYTES,
+                )
             except ValueError:
-                return False
+                return None
             if guarded is None:
-                return False
+                return None
             if pinned_key is not None and _normalize_path_key(guarded) != pinned_key:
-                return False
+                return None
+            sanitized_flat[path_key] = guarded
+            if action_project_path is None:
+                action_project_path = guarded
             found_path = True
 
         if flat_name in _PROJECT_REQUIRED_TOOLS and not found_path:
-            return False
+            return None
 
-    return True
+    if name in ALLOWED_COMPACT_ACTIONS:
+        raw_args = arguments if isinstance(arguments, dict) else {}
+        sanitized_arguments: dict[str, Any] = {"action": raw_args["action"]}
+        if "args" in raw_args or sanitized_flat:
+            sanitized_arguments["args"] = sanitized_flat
+    else:
+        sanitized_arguments = sanitized_flat
+    return sanitized_arguments, action_project_path
+
+
+def is_action_allowed(
+    name: str,
+    arguments: dict[str, Any] | None = None,
+    *,
+    pinned_project_path: str | Path | None = None,
+) -> bool:
+    """Return True iff ``(name, arguments)`` passes the strict Session Console allowlist and argument guards."""
+    return (
+        _validate_and_sanitize_action(
+            name,
+            arguments,
+            pinned_project_path=pinned_project_path,
+        )
+        is not None
+    )
 
 
 def _resolve_flat_call(name: str, arguments: dict[str, Any]) -> tuple[str, dict[str, Any]]:
@@ -883,8 +1081,9 @@ class _ConsoleRequestHandler(http.server.BaseHTTPRequestHandler):
             return True, self.server.console_server.project_path
         raw_val = params["project_path"][0]
         try:
-            return True, _guard_optional_project_path(
+            return True, _guard_http_project_path(
                 raw_val,
+                pinned_project_path=self.server.console_server.project_path,
                 require_flp=True,
                 max_bytes=MAX_FLP_FILE_BYTES,
             )
@@ -1023,12 +1222,14 @@ class _ConsoleRequestHandler(http.server.BaseHTTPRequestHandler):
             return
 
         cs = self.server.console_server
-        if not is_action_allowed(name, arguments, pinned_project_path=cs.project_path):
+        validated = _validate_and_sanitize_action(name, arguments, pinned_project_path=cs.project_path)
+        if validated is None:
             self._send_json(403, {"ok": False, "error": "action_not_allowed"})
             return
+        sanitized_arguments, action_project_path = validated
 
         try:
-            result = cs.dispatch(name, arguments)
+            result = cs.dispatch(name, sanitized_arguments)
         except ValueError as exc:
             self._send_json(400, {"ok": False, "error": str(exc)})
             return
@@ -1037,18 +1238,7 @@ class _ConsoleRequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(500, {"ok": False, "error": str(exc) or "action_failed"})
             return
 
-        refresh_path = cs.project_path
-        _flat_name, flat_args = _resolve_flat_call(name, arguments)
-        for path_key in _PATH_ALIAS_KEYS:
-            raw_p = flat_args.get(path_key)
-            if isinstance(raw_p, str) and raw_p.strip():
-                try:
-                    guarded_p = _guard_optional_project_path(raw_p, require_flp=True, max_bytes=MAX_FLP_FILE_BYTES)
-                except ValueError:
-                    guarded_p = None
-                if guarded_p is not None:
-                    refresh_path = guarded_p
-                    break
+        refresh_path = action_project_path or cs.project_path
 
         try:
             refreshed_state = cs.get_state(refresh_path)
