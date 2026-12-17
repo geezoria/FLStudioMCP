@@ -47,9 +47,12 @@ jobs:
       - name: Docs and manifests are in sync with live code
         if: matrix.os == 'ubuntu-latest' && matrix.python == '3.12'
         run: python scripts/check_docs_sync.py
-      - name: FLBench (70/70)
+      - name: FLBench (75/75)
         if: matrix.os == 'ubuntu-latest' && matrix.python == '3.12'
         run: python scripts/run_flbench.py --strict
+      - name: Agent trajectory evals (20/20 offline)
+        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.12'
+        run: python scripts/eval_agent_trajectories.py --offline --strict
 
   test-macos:
     name: test (macos-latest, py${{ matrix.python }})
@@ -74,6 +77,12 @@ jobs:
         run: python -m py_compile fl_bridge/device_FLStudioMCP.py
       - name: Tests
         run: python -m pytest -q
+      - name: FLBench (75/75)
+        if: matrix.python == '3.12'
+        run: python scripts/run_flbench.py --strict
+      - name: Agent trajectory evals (20/20 offline)
+        if: matrix.python == '3.12'
+        run: python scripts/eval_agent_trajectories.py --offline --strict
 
   build:
     runs-on: ubuntu-latest

@@ -1,13 +1,15 @@
 """FLBench: fLMCP's offline engine self-test & benchmark suite.
 
-70 deterministic tasks across 14 categories exercise the real engines (MCP
+75 deterministic tasks across 15 categories exercise the real engines (MCP
 routing, composition, FLP compiler, stem separation, mixing, sound design,
 sample library, reliability, v1.0 engines, v1.1 binary linking/routing,
 surgical FLP edits, MIDI-to-FLP, blueprint arranger, kit builder, takes,
 vocal engine, role balancing, MCP media/jobs, Session Console 2.0, setup,
-Style DNA, and v1.2 factory grafting, path sandbox, durable state, DPI &
-console asset hardening) against synthetic data, each inside its own
-temporary directory. No FL Studio is needed.
+Style DNA, v1.2 factory grafting, path sandbox, durable state, DPI &
+console asset hardening, and v1.3 Masterpiece semantic plugin ontology,
+Live <-> Offline project sync, Ears 2.0 musical critique, 20-trajectory
+agent eval, and bridge AST/ASIO self-test) against synthetic data, each
+inside its own temporary directory. No FL Studio is needed.
 
 Heavy dependencies (numpy, scipy, soundfile, librosa) are imported lazily inside
 the tasks that need them, and this package never writes to stdout.
@@ -24,10 +26,10 @@ from pathlib import Path
 from typing import Any
 
 from .. import __version__
-from . import v0_core, v1_studio, v11_modern, v12_hardening
+from . import v0_core, v1_studio, v11_modern, v12_hardening, v13_masterpiece
 from ._common import (
-    CATEGORIES,
-    CATEGORY_TITLES,
+    CATEGORIES as _BASE_CATEGORIES,
+    CATEGORY_TITLES as _BASE_CATEGORY_TITLES,
     _ISOLATED_ENV,
     BenchmarkFailure,
     BenchmarkTask,
@@ -138,20 +140,34 @@ from .v12_hardening import (
     t_v12_gui_dpi_and_selftest,
     t_v12_path_guard_sandbox,
 )
+from .v13_masterpiece import (
+    t_v13_agent_trajectories_contract,
+    t_v13_bridge_ast_and_asio_selftest,
+    t_v13_musical_critique_ears_v2,
+    t_v13_plugin_semantics_and_character,
+    t_v13_project_sync_handoff_and_banner,
+)
 
 log = logging.getLogger(__name__)
+
+CATEGORIES: tuple[str, ...] = (*_BASE_CATEGORIES, "v13_masterpiece")
+CATEGORY_TITLES: dict[str, str] = {
+    **_BASE_CATEGORY_TITLES,
+    "v13_masterpiece": "v1.3 Masterpiece Capabilities",
+}
 
 BENCHMARK_TASKS: tuple[BenchmarkTask, ...] = (
     *v0_core.TASKS,
     *v1_studio.TASKS,
     *v11_modern.TASKS,
     *v12_hardening.TASKS,
+    *v13_masterpiece.TASKS,
 )
 TASKS: tuple[BenchmarkTask, ...] = BENCHMARK_TASKS
 
 
 def _run_one(task: BenchmarkTask) -> dict[str, Any]:
-    from .. import job_manager, variations
+    from .. import job_manager, project_sync, session_console, variations
     from ..tools import project as project_tools
 
     start = time.perf_counter()
@@ -179,8 +195,14 @@ def _run_one(task: BenchmarkTask) -> dict[str, Any]:
             prev_takes_store = variations._STORE
         with job_manager._default_lock:
             prev_job_mgr = job_manager._default
+        with project_sync._default_lock:
+            prev_sync_tracker = project_sync._default
+        prev_sync_state = session_console.get_sync_state()
         with _env(**isolation):
             try:
+                with project_sync._default_lock:
+                    project_sync._default = None
+                session_console.reset_sync_state()
                 details = task.run(tmp) or {}
                 passed = True
             except Exception as exc:  # noqa: BLE001 - every failure becomes a result row
@@ -203,9 +225,23 @@ def _run_one(task: BenchmarkTask) -> dict[str, Any]:
                             with job_manager._default_lock:
                                 job_manager._default = prev_job_mgr
                 finally:
-                    with variations._STORE_LOCK:
-                        variations._STORE = prev_takes_store
-                    project_tools._TX_MANAGER = prev_tx_mgr
+                    try:
+                        with project_sync._default_lock:
+                            cur_sync_tracker = project_sync._default
+                            if cur_sync_tracker is not prev_sync_tracker and cur_sync_tracker is not None:
+                                with cur_sync_tracker._lock:
+                                    cur_sync_tracker._persist = False
+                            project_sync._default = prev_sync_tracker
+                    finally:
+                        try:
+                            if prev_sync_state is None:
+                                session_console.reset_sync_state()
+                            else:
+                                session_console.record_sync_state(prev_sync_state)
+                        finally:
+                            with variations._STORE_LOCK:
+                                variations._STORE = prev_takes_store
+                            project_tools._TX_MANAGER = prev_tx_mgr
     return {
         "id": task.id,
         "category": task.category,
@@ -218,7 +254,7 @@ def _run_one(task: BenchmarkTask) -> dict[str, Any]:
 
 
 def run_flbench(*, categories: list[str] | None = None, task_ids: list[str] | None = None) -> dict[str, Any]:
-    """Run the selected FLBench tasks (all 70 by default) and return a scorecard."""
+    """Run the selected FLBench tasks (all 75 by default) and return a scorecard."""
     if categories:
         unknown = sorted(set(categories) - set(CATEGORIES))
         if unknown:
@@ -455,4 +491,9 @@ _REEXPORTS = (
     t_v12_factory_patch_autograft,
     t_v12_gui_dpi_and_selftest,
     t_v12_path_guard_sandbox,
+    t_v13_agent_trajectories_contract,
+    t_v13_bridge_ast_and_asio_selftest,
+    t_v13_musical_critique_ears_v2,
+    t_v13_plugin_semantics_and_character,
+    t_v13_project_sync_handoff_and_banner,
 )

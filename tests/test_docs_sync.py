@@ -32,8 +32,8 @@ def test_ground_truth_counts_consistent():
     assert truth["flat_tools"] > truth["compact_tools"]
     assert truth["resources"] >= 10
     assert truth["prompts"] >= 12
-    assert truth["flbench_tasks"] >= 70
-    assert truth["flbench_categories"] >= 14
+    assert truth["flbench_tasks"] >= 75
+    assert truth["flbench_categories"] >= 15
 
 
 def test_stale_architecture_counts_detected(tmp_path):
@@ -148,3 +148,55 @@ def test_stale_compact_router_and_flbench_counts_detected(tmp_path):
     assert "10 domain routers" in tools_joined
     assert "65/65" in tools_joined
     assert "11 domain routers" in tools_joined
+
+
+def test_stale_70_flbench_counts_detected(tmp_path):
+    checker = _load_checker()
+    truth_75 = {
+        "compact_tools": 15,
+        "compact_routers": 11,
+        "flat_tools": 276,
+        "resources": 10,
+        "prompts": 12,
+        "flbench_tasks": 75,
+        "flbench_categories": 15,
+    }
+    stale_errs = checker._stale_doc_errors(
+        "README.md",
+        "FLBench passes **70/70** tasks (70 tasks across 14 categories) and old 65/65 (65 tasks).\n",
+        truth_75,
+    )
+    joined = "\n".join(stale_errs)
+    assert "70/70" in joined and "75/75" in joined
+    assert "70 tasks" in joined and "75 tasks" in joined
+    assert "65/65" in joined and "65 tasks" in joined
+
+    # Dynamic fallback to live len(flbench.BENCHMARK_TASKS) when flbench_tasks is omitted.
+    fallback_errs = checker._stale_doc_errors(
+        "README.md",
+        "FLBench **70/70** (70 tasks).\n",
+        {"compact_tools": 15, "compact_routers": 11},
+    )
+    fallback_joined = "\n".join(fallback_errs)
+    assert "70/70" in fallback_joined and "70 tasks" in fallback_joined
+
+    # Clean 75/75 doc text must pass with zero stale errors.
+    docs_dir = tmp_path / "docs"
+    docs_dir.mkdir()
+    (tmp_path / "README.md").write_text(
+        "15 focused tools, 11 domain routers, 276 capabilities, 10 resources, 12 guided prompts, "
+        "FLBench **75/75** (75 tasks across 15 categories).\n",
+        encoding="utf-8",
+    )
+    assert checker.check_readme_md(tmp_path, truth_75) == []
+
+    (docs_dir / "ARCHITECTURE.md").write_text(
+        "**15** default compact tools (11 domain routers, **276 capabilities**, 10 resources, 12 prompts, "
+        "FLBench **75/75** across 15 categories).\n",
+        encoding="utf-8",
+    )
+    assert checker.check_architecture_md(tmp_path, truth_75) == []
+
+    # When truth says 70 tasks, 70/70 and 70 tasks must NOT be flagged as stale.
+    truth_70 = {**truth_75, "flbench_tasks": 70, "flbench_categories": 14}
+    assert checker._stale_doc_errors("README.md", "FLBench 70/70 (70 tasks).\n", truth_70) == []

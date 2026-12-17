@@ -39,6 +39,7 @@ if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
 _HISTORICAL_FLAT_COUNTS: tuple[int, ...] = (253, 188)
+_HISTORICAL_FLBENCH_COUNTS: tuple[int, ...] = (65, 70)
 
 
 def _load_gen_tools_doc() -> Any:
@@ -123,7 +124,11 @@ def _stale_doc_errors(rel_path: str, text: str, truth: dict[str, Any]) -> list[s
     errors: list[str] = []
     compact_n = truth["compact_tools"]
     router_n = truth.get("compact_routers")
-    bench_n = truth["flbench_tasks"]
+    bench_n = truth.get("flbench_tasks")
+    if bench_n is None:
+        from fl_studio_mcp import flbench
+
+        bench_n = len(flbench.BENCHMARK_TASKS)
     router_stale = router_n != 10 if router_n is not None else compact_n != 14
 
     stale_patterns: list[tuple[str, str, bool]] = [
@@ -137,17 +142,18 @@ def _stale_doc_errors(rel_path: str, text: str, truth: dict[str, Any]) -> list[s
             r"\b10\*{0,2}\s+domain\s+routers?\b",
             router_stale,
         ),
-        (
-            f"stale FLBench count '65/65' (live: {bench_n}/{bench_n})",
-            r"\b65/65\b",
-            bench_n != 65,
-        ),
-        (
-            f"stale FLBench count '65 tasks' (live: {bench_n} tasks)",
-            r"\b65\*{0,2}\s+tasks?\b",
-            bench_n != 65,
-        ),
     ]
+    for old_bench in _HISTORICAL_FLBENCH_COUNTS:
+        stale_patterns.append((
+            f"stale FLBench count '{old_bench}/{old_bench}' (live: {bench_n}/{bench_n})",
+            rf"\b{old_bench}/{old_bench}\b",
+            bench_n != old_bench,
+        ))
+        stale_patterns.append((
+            f"stale FLBench count '{old_bench} tasks' (live: {bench_n} tasks)",
+            rf"\b{old_bench}\*{{0,2}}\s+tasks?\b",
+            bench_n != old_bench,
+        ))
     for desc, pat, active in stale_patterns:
         if active and re.search(pat, text, re.IGNORECASE):
             errors.append(f"{rel_path} contains {desc}")
