@@ -937,7 +937,7 @@ def cmd_doctor(a: argparse.Namespace) -> int:
         if sys.platform in ("win32", "darwin") and running:
             from . import fl_windows
 
-            if fl_windows.fl_welcome_wizard_open():
+            if fl_windows.fl_welcome_wizard_open(bridge_offline=True):
                 _info(
                     "FL Studio's startup modal / 'Welcome to FL Studio' window is open - "
                     "dismiss it (Esc) or open a project so MIDI controller scripts initialize."

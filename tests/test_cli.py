@@ -756,7 +756,7 @@ def test_doctor_warns_on_legacy_heartbeat_and_welcome_wizard(tmp_path, monkeypat
     monkeypatch.setattr(cli, "midi_output_names", lambda: ["fLMCP"])
     monkeypatch.setattr(cli, "fl_midi_inputs", lambda: [{"fl": "FL Studio 26", "port": "fLMCP", "Type": "-3", "ScriptFolder": "fLMCP Bridge", "Enabled": "1"}])
     monkeypatch.setattr(cli, "fl_instance_count", lambda: 1)
-    monkeypatch.setattr(fl_windows, "fl_welcome_wizard_open", lambda: True)
+    monkeypatch.setattr(fl_windows, "fl_welcome_wizard_open", lambda **_kw: True)
     monkeypatch.setattr(cli, "_doctor_v1_features", lambda: None)
 
     rc = cli.main(["doctor"])

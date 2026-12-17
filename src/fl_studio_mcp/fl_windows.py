@@ -1452,8 +1452,15 @@ def fl_main_window_title() -> str | None:
     return None
 
 
-def fl_welcome_wizard_open() -> bool:
-    """True when FL Studio's modal startup Welcome dialog is open (Windows or macOS)."""
+def fl_welcome_wizard_open(*, bridge_offline: bool = False) -> bool:
+    """True when FL Studio's modal startup Welcome dialog is open (Windows or macOS).
+
+    On macOS FL 2026 (`OsxFL`), the startup modal (`~858x563`, untitled) sits at
+    z-order index 0 in front of the `FL Studio 2026` main frame while blocking
+    MIDI controller init. Pass `bridge_offline=True` (as `flmcp doctor` does when
+    no heartbeat exists yet) to detect that modal without false-positiving on
+    normal untitled child windows once the bridge is running.
+    """
     if sys.platform == "darwin":
         wins = _mac_cg_fl_windows()
         if not wins:
@@ -1465,10 +1472,10 @@ def fl_welcome_wizard_open() -> bool:
             name = str(w.get("name") or "").strip().casefold()
             if any(t.casefold() in name for t in _MAC_WELCOME_TITLES):
                 return True
-        # FL 2026 macOS also displays an untitled centered modal (~858x563) before the main frame finishes init.
-        max_w = max(float(w.get("width") or 0.0) for w in layer0)
-        max_h = max(float(w.get("height") or 0.0) for w in layer0)
-        if max_w < 1100.0 and max_h < 750.0 and all(not str(w.get("name") or "").strip() for w in layer0):
+        front = layer0[0]
+        front_untitled = not str(front.get("name") or "").strip()
+        front_modal_sized = float(front.get("width") or 0.0) < 1100.0 and float(front.get("height") or 0.0) < 750.0
+        if front_untitled and front_modal_sized and (len(layer0) == 1 or bridge_offline):
             return True
         return False
     if sys.platform != "win32":

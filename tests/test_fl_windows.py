@@ -675,6 +675,8 @@ def test_piano_roll_trigger_diagnostics_windows_macos_and_linux(monkeypatch):
     monkeypatch.setattr(fl_windows.sys, "platform", "darwin")
     monkeypatch.setattr(fl_windows, "macos_accessibility_trusted", lambda: True)
     monkeypatch.setattr(fl_windows, "open_dialogs", lambda: [])
+    monkeypatch.setattr(fl_windows, "_mac_screen_locked", lambda: False)
+    monkeypatch.setattr(fl_windows, "_mac_cg_fl_windows", lambda: [])
     monkeypatch.setattr(
         fl_windows.subprocess,
         "run",
@@ -1140,3 +1142,16 @@ def test_mac_coregraphics_window_dialog_title_and_welcome_fallback(monkeypatch):
         lambda: [{"pid": 123, "owner": "OsxFL", "name": "", "layer": 0, "width": 858.0, "height": 563.0}],
     )
     assert fl_windows.fl_welcome_wizard_open() is True
+
+    # Real FL 26.2.1 macOS startup layout: untitled 858x563 modal in front of 1882x947 main frame.
+    # Detected when bridge_offline=True (doctor), without false-positiving when bridge is live.
+    monkeypatch.setattr(
+        fl_windows,
+        "_mac_cg_fl_windows",
+        lambda: [
+            {"pid": 123, "owner": "FL Studio", "name": "", "layer": 0, "width": 858.0, "height": 563.0},
+            {"pid": 123, "owner": "FL Studio", "name": "FL Studio 2026", "layer": 0, "width": 1882.0, "height": 947.0},
+        ],
+    )
+    assert fl_windows.fl_welcome_wizard_open() is False
+    assert fl_windows.fl_welcome_wizard_open(bridge_offline=True) is True
