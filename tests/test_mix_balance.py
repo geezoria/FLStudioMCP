@@ -511,3 +511,247 @@ def test_mix_balance_imports_lazily_without_heavy_audio_deps():
     )
     res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert res.returncode == 0, res.stderr
+
+
+# ---------------------------------------------------------------------------
+# 5. Topology-aware bus / sidechain / send soloing
+# ---------------------------------------------------------------------------
+
+
+def test_analyze_solo_topology_transitive_buses_sidechain_shared_bus_and_cycles():
+    tracks = [
+        {"index": 0, "name": "Master", "is_muted": False, "is_solo": False},
+        {
+            "index": 1,
+            "name": "Kick",
+            "is_muted": False,
+            "sends": [10, 3],
+            "send_levels": {10: 0.8, 3: 0.0},  # 0% sidechain into 808 Bass (track 3)
+        },
+        {"index": 2, "name": "Snare", "is_muted": False, "sends": [10]},
+        {"index": 3, "name": "808 Bass", "is_muted": False, "sends": [0]},
+        {
+            "index": 10,
+            "name": "Drum Bus",
+            "is_muted": False,
+            "sends": [20],
+            "slots": [{"slot": 0, "name": "Fruity Limiter", "enabled": True}],
+        },
+        {
+            "index": 20,
+            "name": "Mix Bus",
+            "is_muted": False,
+            "sends": [0],
+            "fx_plugins": ["Maximus"],
+        },
+    ]
+
+    topo_kick = mb.analyze_solo_topology(tracks, 1)
+    assert topo_kick["downstream_buses"] == [10, 20]
+    assert topo_kick["keep_unmuted_tracks"] == [1, 10, 20]
+    assert 0 not in topo_kick["keep_unmuted_tracks"]
+    assert topo_kick["routes_directly_to_master"] is False
+    assert topo_kick["requires_topology_solo"] is True
+    assert topo_kick["has_cycle"] is False
+    assert topo_kick["sidechain_triggers"] == []
+    assert topo_kick["shared_bus_warnings"]
+    assert any("Drum Bus" in w and "Fruity Limiter" in w for w in topo_kick["shared_bus_warnings"])
+
+    topo_bass = mb.analyze_solo_topology(tracks, 3)
+    assert topo_bass["downstream_buses"] == []
+    assert topo_bass["keep_unmuted_tracks"] == [3]
+    assert topo_bass["requires_topology_solo"] is False
+    assert topo_bass["sidechain_triggers"] == [1]
+    assert topo_bass["sidechain_warnings"]
+    assert any("sidechain" in w.lower() and "Kick" in w for w in topo_bass["warnings"])
+
+    # Diamond DAG (parallel bus routing) is NOT misclassified as a cycle.
+    diamond = [
+        {"index": 0, "name": "Master"},
+        {"index": 1, "name": "Kick", "routes": [{"dest": 10, "level": 0.8}, {"dest": 11, "level": 0.5}]},
+        {"index": 10, "name": "Dry Bus", "sends": [20]},
+        {"index": 11, "name": "Parallel Bus", "sends": [20], "plugins": ["SSL Comp"]},
+        {"index": 20, "name": "Mix Bus", "sends": [0]},
+    ]
+    topo_diamond = mb.analyze_solo_topology(diamond, 1)
+    assert set(topo_diamond["downstream_buses"]) == {10, 11, 20}
+    assert len(topo_diamond["downstream_buses"]) == 3
+    assert topo_diamond["has_cycle"] is False
+
+    # Routing cycles terminate safely via cycle-safe BFS and set has_cycle=True.
+    cyclic = [
+        {"index": 0, "name": "Master"},
+        {"index": 1, "name": "Synth", "sends": [10]},
+        {"index": 10, "name": "Delay Bus", "sends": [11]},
+        {"index": 11, "name": "Reverb Bus", "sends": [10, 1]},
+    ]
+    topo_cyc = mb.analyze_solo_topology(cyclic, 1)
+    assert topo_cyc["downstream_buses"] == [10, 11]
+    assert topo_cyc["keep_unmuted_tracks"] == [1, 10, 11]
+    assert topo_cyc["has_cycle"] is True
+
+
+def test_balance_mix_live_preserves_downstream_bus_and_restores_on_error(tmp_path, monkeypatch):
+    monkeypatch.setattr(mb, "_PLAY_SETTLE_SEC", 0.0)
+    tracks = [
+        {"index": 0, "name": "Master", "volume_db": 0.0, "is_muted": False, "is_solo": False},
+        {
+            "index": 1,
+            "name": "Kick",
+            "volume_db": 0.0,
+            "is_muted": False,
+            "is_solo": False,
+            "sends": [10, 4, 2],
+            "send_levels": {10: 0.8, 4: 0.4, 2: 0.0},  # 10=Drum Bus, 4=Muted FX, 2=0% sidechain
+        },
+        {"index": 2, "name": "808 Bass", "volume_db": 0.0, "is_muted": False, "is_solo": False, "sends": [0]},
+        {"index": 3, "name": "Snare", "volume_db": 0.0, "is_muted": False, "is_solo": False, "sends": [10]},
+        {"index": 4, "name": "Muted Reverb", "volume_db": 0.0, "is_muted": True, "is_solo": False, "sends": [0]},
+        {"index": 5, "name": "Muted Scratch", "volume_db": 0.0, "is_muted": True, "is_solo": False, "sends": [0]},
+        {
+            "index": 10,
+            "name": "Drum Bus",
+            "volume_db": 0.0,
+            "is_muted": False,
+            "is_solo": False,
+            "sends": [0],
+            "slots": [{"slot": 0, "name": "Fruity Limiter", "enabled": True}],
+        },
+    ]
+    bridge = _FakeMixerBridge(tracks)
+    kick_wav = _write_tone(tmp_path / "k.wav", 65.0, amp=0.14, seconds=1.0)
+    bass_wav = _write_tone(tmp_path / "b.wav", 55.0, amp=0.35, seconds=1.0)
+    snare_wav = _write_tone(tmp_path / "s.wav", 210.0, amp=0.18, seconds=1.0)
+    snapshots: list[dict[int, tuple[bool, bool]]] = []
+
+    def fake_capture(seconds, output_path=None, strict_fl_only=True):
+        snap = {i: (bool(t["is_muted"]), bool(t["is_solo"])) for i, t in bridge.tracks.items()}
+        snapshots.append(snap)
+        if not bridge.tracks[1]["is_muted"]:
+            src = kick_wav
+        elif not bridge.tracks[2]["is_muted"]:
+            src = bass_wav
+        else:
+            src = snare_wav
+        dest = Path(output_path) if output_path else tmp_path / f"topo_cap_{len(snapshots)}.wav"
+        dest.write_bytes(src.read_bytes())
+        return {
+            "ok": True,
+            "path": str(dest),
+            "silent_capture": False,
+            "temporary": output_path is None,
+            "capture_provenance": {"isolated_to_fl": True},
+        }
+
+    res = mb.balance_mix_live(
+        bridge,
+        fake_capture,
+        tracks=[1, 2, 3],
+        profile="trap",
+        seconds=1.0,
+        preserve_routing=True,
+        dry_run=True,
+    )
+    assert res["ok"] is True
+    assert len(snapshots) == 3
+
+    # Pass 1 (Kick -> Drum Bus 10): Kick (1) & Drum Bus (10) unmuted; others & originally muted Reverb (4) muted!
+    snap_kick = snapshots[0]
+    assert snap_kick[1] == (False, False)
+    assert snap_kick[10] == (False, False)
+    assert snap_kick[2][0] is True and snap_kick[3][0] is True
+    assert snap_kick[4][0] is True and snap_kick[5][0] is True
+
+    # Pass 2 (808 Bass -> Master directly): uses fast native solo path!
+    snap_bass = snapshots[1]
+    assert snap_bass[2] == (False, True)
+    assert snap_bass[10][0] is True
+
+    # Pass 3 (Snare -> Drum Bus 10): unsoloed track 2 first, then kept Snare (3) & Drum Bus (10) unmuted!
+    snap_snare = snapshots[2]
+    assert snap_snare[3] == (False, False)
+    assert snap_snare[10] == (False, False)
+    assert snap_snare[1][0] is True and snap_snare[2][0] is True
+
+    # Topology & warnings surfaced cleanly.
+    assert "routing_topology" in res and 1 in res["routing_topology"] and 2 in res["routing_topology"]
+    assert "routing_warnings" in res
+    assert any("sidechain" in w.lower() for w in res["routing_warnings"])
+    assert any("Drum Bus" in w and "Fruity Limiter" in w for w in res["routing_warnings"])
+
+    # Exact original mute/solo restored!
+    assert bridge.active_solo is None
+    assert bridge.tracks[1]["is_muted"] is False and bridge.tracks[10]["is_muted"] is False
+    assert bridge.tracks[2]["is_muted"] is False and bridge.tracks[3]["is_muted"] is False
+    assert bridge.tracks[4]["is_muted"] is True and bridge.tracks[5]["is_muted"] is True
+
+    # Failure mid-way during bus-preserving capture STILL restores exact original mute/solo in finally!
+    def boom_on_kick(seconds, output_path=None, strict_fl_only=True):
+        # Verify bus 10 is unmuted right before failure
+        assert bridge.tracks[1]["is_muted"] is False and bridge.tracks[10]["is_muted"] is False
+        assert bridge.tracks[2]["is_muted"] is True
+        raise RuntimeError("capture crashed mid-solo")
+
+    with pytest.raises(RuntimeError, match="capture crashed mid-solo"):
+        mb.balance_mix_live(bridge, boom_on_kick, tracks=[1, 2], seconds=1.0, preserve_routing=True)
+
+    assert bridge.tracks[1]["is_muted"] is False and bridge.tracks[2]["is_muted"] is False
+    assert bridge.tracks[3]["is_muted"] is False and bridge.tracks[10]["is_muted"] is False
+    assert bridge.tracks[4]["is_muted"] is True and bridge.tracks[5]["is_muted"] is True
+
+
+def test_bounce_live_stems_preserves_downstream_bus_routing_and_manifest(tmp_path, monkeypatch):
+    monkeypatch.setattr(mb, "_PLAY_SETTLE_SEC", 0.0)
+    tracks = [
+        {"index": 0, "name": "Master", "volume_db": 0.0, "is_muted": False, "is_solo": False},
+        {"index": 1, "name": "Kick", "volume_db": 0.0, "is_muted": False, "is_solo": False, "sends": [10]},
+        {"index": 2, "name": "Snare", "volume_db": 0.0, "is_muted": False, "is_solo": False, "sends": [10]},
+        {"index": 3, "name": "Muted Ref", "volume_db": 0.0, "is_muted": True, "is_solo": False, "sends": [0]},
+        {
+            "index": 10,
+            "name": "Drum Bus",
+            "volume_db": 0.0,
+            "is_muted": False,
+            "is_solo": False,
+            "sends": [0],
+            "slot_names": ["Fruity Compressor"],
+        },
+    ]
+    bridge = _FakeMixerBridge(tracks)
+    out_dir = tmp_path / "bus_stems"
+    seen_unmuted: list[set[int]] = []
+
+    def fake_capture(seconds, output_path=None, strict_fl_only=True):
+        unmuted = {i for i, t in bridge.tracks.items() if i > 0 and not t["is_muted"]}
+        seen_unmuted.append(unmuted)
+        _write_tone(Path(output_path), 120.0, amp=0.20, seconds=0.8)
+        return {
+            "ok": True,
+            "path": str(output_path),
+            "sample_rate": 48000,
+            "channels": 2,
+            "seconds": 0.8,
+            "silent_capture": False,
+            "capture_provenance": {"isolated_to_fl": True},
+        }
+
+    res = mb.bounce_live_stems(
+        bridge,
+        fake_capture,
+        output_dir=out_dir,
+        tracks=[1, 2],
+        include_master=True,
+        seconds=0.8,
+        preserve_routing=True,
+    )
+    assert res["ok"] is True and res["stem_count"] == 3
+    # Pass 0 (Master): all originally active tracks unmuted; Pass 1 (Kick): {1, 10}; Pass 2 (Snare): {2, 10}
+    assert seen_unmuted == [{1, 2, 10}, {1, 10}, {2, 10}]
+    assert "routing_topology" in res and "routing_warnings" in res
+    manifest = json.loads(Path(res["manifest_path"]).read_text(encoding="utf-8"))
+    assert manifest["preserve_routing"] is True
+    assert "routing_topology" in manifest and "routing_warnings" in manifest
+
+    # Original mute/solo restored cleanly!
+    assert bridge.tracks[1]["is_muted"] is False and bridge.tracks[2]["is_muted"] is False
+    assert bridge.tracks[10]["is_muted"] is False and bridge.tracks[3]["is_muted"] is True

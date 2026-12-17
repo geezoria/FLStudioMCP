@@ -7,6 +7,7 @@ drop in a full beat or progression without reasoning about MIDI numbers.
 
 from __future__ import annotations
 
+import logging
 import os
 import random
 import re
@@ -22,6 +23,8 @@ from ..bridge_client import RPCError, get_client
 from ..file_bridge import stage_and_run
 from ._meta import ToolRegistrar
 from .piano_roll import _PRChannelDesc
+
+log = logging.getLogger(__name__)
 
 _GenChannelDesc = "0-based global Channel Rack index whose Piano Roll will receive the generated notes."
 _GenPatternDesc = "Optional 1-based pattern index to select before writing; omit/None to write into the currently selected pattern."
@@ -52,7 +55,7 @@ def _ensure_pcm_wav(path: Path) -> Path:
             if wf.getcomptype() == "NONE" and wf.getsampwidth() in (1, 2, 3, 4):
                 return path
     except (wave.Error, EOFError, OSError):
-        pass
+        log.debug("WAV %s is not standard PCM; converting to 16-bit PCM", path, exc_info=True)
     try:
         from ..kit_builder import _read_wav_frames
 
@@ -78,7 +81,7 @@ def _ensure_pcm_wav(path: Path) -> Path:
             wf.writeframes(pcm.tobytes())
         os.replace(tmp, path)
     except Exception:
-        pass
+        log.debug("could not convert %s to 16-bit PCM WAV", path, exc_info=True)
     return path
 
 
@@ -1023,7 +1026,7 @@ def register(tools: ToolRegistrar) -> None:
                     if isinstance(st, dict):
                         status = st
                 except Exception:
-                    pass
+                    log.debug("could not read transport.status before take audition", exc_info=True)
                 # transport.status reports the tempo as "bpm"; "tempo" is the legacy key.
                 tempo_val = status.get("bpm") or status.get("tempo") or 120.0
                 tempo = (
@@ -1058,11 +1061,11 @@ def register(tools: ToolRegistrar) -> None:
                             bridge.call("transport.setLoopMode", mode="pattern")
                             changed_mode = True
                         except Exception:
-                            pass
+                            log.debug("could not switch transport loop mode to pattern", exc_info=True)
                     try:
                         bridge.call("transport.setPosition", unit="ticks", position=0)
                     except Exception:
-                        pass
+                        log.debug("could not reset transport position before take audition", exc_info=True)
                     bridge.call("transport.start")
                     started = True
                     time.sleep(0.08)
@@ -1073,27 +1076,27 @@ def register(tools: ToolRegistrar) -> None:
                         try:
                             bridge.call("transport.stop")
                         except Exception:
-                            pass
+                            log.debug("could not stop transport after take audition", exc_info=True)
                     if changed_mode and prev_loop_mode:
                         try:
                             bridge.call("transport.setLoopMode", mode=str(prev_loop_mode))
                         except Exception:
-                            pass
+                            log.debug("could not restore transport loop mode after take audition", exc_info=True)
                     if changed_pattern and prev_pattern is not None:
                         try:
                             bridge.call("patterns.select", index=prev_pattern)
                         except Exception:
-                            pass
+                            log.debug("could not restore previous pattern after take audition", exc_info=True)
                     if isinstance(prev_position, (int, float)) and not isinstance(prev_position, bool):
                         try:
                             bridge.call("transport.setPosition", unit="ticks", position=int(prev_position))
                         except Exception:
-                            pass
+                            log.debug("could not restore transport position after take audition", exc_info=True)
                     if was_playing:
                         try:
                             bridge.call("transport.start")
                         except Exception:
-                            pass
+                            log.debug("could not resume playback after take audition", exc_info=True)
 
                 saved = Path(cap.get("path") or wav_path)
                 if saved.is_file():

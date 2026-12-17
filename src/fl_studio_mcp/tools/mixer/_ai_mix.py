@@ -648,6 +648,10 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
             bool,
             Field(description="If True (default), require process-isolated FL-only live audio capture and refuse desktop/browser fallback."),
         ] = True,
+        preserve_routing: Annotated[
+            bool,
+            Field(description="If True (default), preserve downstream bus routing during solo capture by keeping non-Master destination buses unmuted and surfacing sidechain/shared-bus warnings."),
+        ] = True,
         dry_run: Annotated[
             bool,
             Field(description="If True (default), solo-measure active role tracks and return bounded dB fader adjustments without editing FL; set False to checkpoint and apply."),
@@ -757,6 +761,7 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
                 end_bar=end_bar,
                 max_step_db=max_step_db,
                 strict_fl_only=strict_fl_only,
+                preserve_routing=preserve_routing,
                 dry_run=dry_run,
                 progress_cb=progress_cb,
                 memory_roles=memory_roles,
@@ -833,6 +838,10 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
             bool,
             Field(description="If True (default), require process-isolated FL-only live audio capture and refuse desktop/browser fallback."),
         ] = True,
+        preserve_routing: Annotated[
+            bool,
+            Field(description="If True (default), preserve downstream bus routing during solo capture by keeping non-Master destination buses unmuted and surfacing sidechain/shared-bus warnings."),
+        ] = True,
         normalize_db: Annotated[
             float | None,
             Field(description="Optional per-stem peak normalization ceiling in dBFS (-24.0..0.0, e.g. -1.0); omit/None to preserve raw levels."),
@@ -877,6 +886,7 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
                 start_bar=start_bar,
                 end_bar=end_bar,
                 strict_fl_only=strict_fl_only,
+                preserve_routing=preserve_routing,
                 normalize_db=normalize_db,
                 progress_cb=progress_cb,
             )

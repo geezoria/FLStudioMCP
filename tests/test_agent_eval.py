@@ -791,3 +791,302 @@ def test_eval_cli_script_flags(
         "timeout_sec": 12.5,
         "base_url": "https://proxy.example/v1beta/models/gemini:generateContent",
     }]
+
+
+# ---------------------------------------------------------------------------
+# End-to-End Multi-Provider Error Recovery & Ambiguous Producer Prompt Tests
+# ---------------------------------------------------------------------------
+
+
+def _make_provider_turn(
+    provider: str,
+    turn_idx: int,
+    calls: list[tuple[str, dict[str, Any]]] | None = None,
+    *,
+    final_text: str = "Completed.",
+) -> dict[str, Any]:
+    """Build a realistic provider HTTP JSON response for Anthropic, OpenAI, or Gemini."""
+    if provider == "anthropic":
+        if not calls:
+            return {
+                "id": f"msg_{turn_idx}",
+                "stop_reason": "end_turn",
+                "content": [{"type": "text", "text": final_text}],
+            }
+        return {
+            "id": f"msg_{turn_idx}",
+            "stop_reason": "tool_use",
+            "content": [
+                {"type": "tool_use", "id": f"tu_{turn_idx}_{i}", "name": name, "input": args}
+                for i, (name, args) in enumerate(calls, start=1)
+            ],
+        }
+    if provider == "openai":
+        if not calls:
+            return {"choices": [{"message": {"role": "assistant", "content": final_text}}]}
+        return {
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": f"call_{turn_idx}_{i}",
+                            "type": "function",
+                            "function": {"name": name, "arguments": json.dumps(args)},
+                        }
+                        for i, (name, args) in enumerate(calls, start=1)
+                    ],
+                }
+            }]
+        }
+    if provider == "gemini":
+        if not calls:
+            return {"candidates": [{"content": {"role": "model", "parts": [{"text": final_text}]}}]}
+        return {
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        {"functionCall": {"name": name, "args": args}}
+                        for name, args in calls
+                    ],
+                }
+            }]
+        }
+    raise AssertionError(f"Unexpected provider: {provider!r}")
+
+
+def _assert_provider_request_wire_schema(provider: str, req: dict[str, Any], api_key: str) -> None:
+    if provider == "anthropic":
+        assert req["url"] == "https://api.anthropic.com/v1/messages"
+        assert req["headers"]["x-api-key"] == api_key
+        assert req["headers"]["anthropic-version"] == "2023-06-01"
+        tools = req["body"]["tools"]
+        assert len(tools) == 15
+        assert all("input_schema" in t for t in tools)
+    elif provider == "openai":
+        assert req["url"] == "https://api.openai.com/v1/chat/completions"
+        assert req["headers"]["authorization"] == f"Bearer {api_key}"
+        tools = req["body"]["tools"]
+        assert len(tools) == 15
+        assert all(t["type"] == "function" and "parameters" in t["function"] for t in tools)
+    elif provider == "gemini":
+        assert req["url"].endswith(":generateContent")
+        assert req["headers"]["x-goog-api-key"] == api_key
+        decls = req["body"]["tools"][0]["functionDeclarations"]
+        assert len(decls) == 15
+        assert all("parametersJsonSchema" in d and "parameters" not in d for d in decls)
+    else:
+        raise AssertionError(f"Unexpected provider: {provider!r}")
+
+
+def _extract_last_turn_tool_results(provider: str, req_body: dict[str, Any]) -> list[tuple[bool | None, str]]:
+    """Return `[(is_error_or_None, content_text), ...]` sent to the provider for the previous turn."""
+    if provider == "anthropic":
+        blocks = req_body["messages"][-1]["content"]
+        return [(bool(b["is_error"]), str(b["content"])) for b in blocks if b.get("type") == "tool_result"]
+    if provider == "openai":
+        msgs = req_body["messages"]
+        tail: list[tuple[bool | None, str]] = []
+        for msg in reversed(msgs):
+            if msg.get("role") != "tool":
+                break
+            tail.append((None, str(msg.get("content") or "")))
+        return list(reversed(tail))
+    if provider == "gemini":
+        parts = req_body["contents"][-1]["parts"]
+        out: list[tuple[bool | None, str]] = []
+        for p in parts:
+            resp = p["functionResponse"]["response"]
+            out.append((bool(resp["is_error"]), str(resp["result"])))
+        return out
+    raise AssertionError(f"Unexpected provider: {provider!r}")
+
+
+@pytest.mark.parametrize("provider", ["anthropic", "openai", "gemini"])
+def test_live_llm_all_providers_error_recovery_and_stateful_progression(
+    provider: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """All 3 real HTTP loops propagate fLMCP self-healing ToolError hints and verify stateful recovery."""
+    home_state = Path.home() / ".flmcp" / "state"
+    before_state = _snapshot_dir(home_state)
+
+    recorded = _install_mock_http(monkeypatch, [
+        # Turn 1: model makes a bad action alias and omits a required arg -> triggers self-healing ToolErrors!
+        _make_provider_turn(provider, 1, [
+            ("fl_transport", {"action": "change_bpm_alias", "args": {"bpm": 134.0}}),
+            ("fl_channels", {"action": "route_to_mixer", "args": {"index": 0}}),
+        ]),
+        # Turn 2: model reads fLMCP's hints, corrects both calls, and advances project state.
+        _make_provider_turn(provider, 2, [
+            ("fl_transport", {"action": "set_tempo", "args": {"bpm": 134.0}}),
+            ("fl_patterns", {"action": "create", "args": {"name": "Drill Hook"}}),
+            ("fl_channels", {"action": "set_step_sequence", "args": {"index": 0, "steps": [1, 0, 0, 0] * 4}}),
+            ("fl_channels", {"action": "route_to_mixer", "args": {"index": 0, "mixer_track": 1}}),
+        ]),
+        # Turn 3: model reads back created pattern/channel state and finishes playlist edits.
+        _make_provider_turn(provider, 3, [
+            ("fl_patterns", {"action": "select", "args": {"index": 2}}),
+            ("fl_patterns", {"action": "list", "args": {}}),
+            ("fl_channels", {"action": "all", "args": {}}),
+            ("fl_playlist", {"action": "set_track_name", "args": {"track": 1, "name": "Drums"}}),
+            ("fl_playlist", {"action": "add_marker", "args": {"position_bars": 1.0, "name": "Intro"}}),
+            ("fl_playlist", {"action": "list_markers", "args": {}}),
+        ]),
+        # Turn 4: plain text completion.
+        _make_provider_turn(provider, 4, final_text="Recovered from validation errors and updated FL state."),
+    ])
+
+    api_key = f"test-{provider}-key"
+    report = agent_eval.run_live_llm_trajectories(
+        provider,  # type: ignore[arg-type]
+        scenario_ids=["live_mock.transport_patterns_channels_workflow"],
+        api_key=api_key,
+        max_turns=6,
+    )
+
+    assert report["ok"] is True, report["per_scenario"]
+    assert report["passed"] == 1 and report["failed"] == 0
+    assert report["total_validation_errors"] == 2
+    row = report["per_scenario"][0]
+    assert row["turns"] == 4
+    assert row["tool_calls"] == 12
+    assert row["details"]["bpm"] == 134.0
+    assert row["details"]["patterns"] == 2
+    assert row["details"]["markers"] == 1
+
+    assert len(recorded) == 4
+    _assert_provider_request_wire_schema(provider, recorded[0], api_key)
+
+    # Turn 2 wire request must carry BOTH real fLMCP self-healing ToolError hints from Turn 1.
+    turn2_results = _extract_last_turn_tool_results(provider, recorded[1]["body"])
+    assert len(turn2_results) == 2
+    err0_flag, err0_text = turn2_results[0]
+    err1_flag, err1_text = turn2_results[1]
+    if provider in ("anthropic", "gemini"):
+        assert err0_flag is True and err1_flag is True
+    assert "Unknown fl_transport action" in err0_text and "set_tempo" in err0_text
+    assert "Expected args for fl_channels(action='route_to_mixer')" in err1_text
+    assert "mixer_track" in err1_text
+
+    # Turn 3 wire request must reflect real stateful MCP tool outputs from Turn 2.
+    turn3_results = _extract_last_turn_tool_results(provider, recorded[2]["body"])
+    assert len(turn3_results) == 4
+    joined_t3 = "\n".join(txt for _, txt in turn3_results)
+    assert "134.0" in joined_t3
+    assert "Drill Hook" in joined_t3
+    assert '"mixer_track": 1' in joined_t3
+
+    # Turn 4 wire request must contain final playlist & marker readbacks.
+    turn4_results = _extract_last_turn_tool_results(provider, recorded[3]["body"])
+    assert len(turn4_results) == 6
+    joined_t4 = "\n".join(txt for _, txt in turn4_results)
+    assert "Drums" in joined_t4 and "Intro" in joined_t4
+    assert _snapshot_dir(home_state) == before_state
+
+
+@pytest.mark.parametrize("provider", ["anthropic", "openai", "gemini"])
+def test_live_llm_ambiguous_producer_prompt_resolves_within_budget(
+    provider: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ambiguous producer prompt resolves via fl_search_tools -> compact router actions within turn cap."""
+    from fl_studio_mcp.agent_eval import _runners as eval_runners
+
+    home_state = Path.home() / ".flmcp" / "state"
+    before_state = _snapshot_dir(home_state)
+
+    def _setup_ambiguous(ctx: agent_eval.TrajectoryContext) -> None:
+        assert ctx.mock_bridge is not None
+        ctx.mock_bridge.channels[0]["name"] = "808 Bass"
+        ctx.mock_bridge.channels[1]["name"] = "Lead Synth"
+        ctx.mock_bridge.plugin_name_by_channel = {0: "Serum", 1: "Serum"}
+        ctx.mock_bridge.plugin_params = [
+            {"idx": 0, "name": "MasterVol", "value": 0.75, "value_string": "-3.0 dB"},
+            {"idx": 1, "name": "Fil Cutoff", "value": 0.72, "value_string": "3.4 kHz"},
+            {"idx": 2, "name": "Fil Reso", "value": 0.30, "value_string": "30%"},
+            {"idx": 3, "name": "Env1 Atk", "value": 0.30, "value_string": "30 ms"},
+            {"idx": 4, "name": "Dist Drive", "value": 0.25, "value_string": "25%"},
+            {"idx": 5, "name": "Rev Mix", "value": 0.25, "value_string": "25%"},
+        ]
+
+    async def _noop_offline(_ctx: agent_eval.TrajectoryContext) -> None:
+        pass
+
+    def _verify_ambiguous(ctx: agent_eval.TrajectoryContext) -> dict[str, Any]:
+        assert ctx.mock_bridge is not None
+        searches = [c for c in ctx.find_calls("fl_search_tools") if not c["is_error"]]
+        agent_eval._check(len(searches) >= 1, "expected fl_search_tools grounding call")
+        shapes = [c for c in ctx.find_calls("fl_plugins", "shape_sound") if not c["is_error"]]
+        agent_eval._check(len(shapes) >= 2, f"expected >= 2 fl_plugins shape_sound calls: {shapes}")
+        macros_used = {(c["arguments"].get("args") or {}).get("macro") for c in shapes}
+        agent_eval._check({"punchier", "darker"} <= macros_used, f"expected punchier & darker macros: {macros_used}")
+        # Verify real plugin parameters mutated on the mock bridge (cutoff lowered by darker, drive boosted by punchier).
+        by_name = {p["name"]: p["value"] for p in ctx.mock_bridge.plugin_params}
+        agent_eval._check(by_name["Fil Cutoff"] < 0.72, f"synth cutoff was not darkened: {by_name}")
+        agent_eval._check(by_name["Dist Drive"] > 0.25, f"bass drive did not increase: {by_name}")
+        agent_eval._check(ctx.turns <= 5, f"exceeded turn budget: {ctx.turns}")
+        return {"cutoff_after": by_name["Fil Cutoff"], "drive_after": by_name["Dist Drive"]}
+
+    ambiguous_scenario = agent_eval.TrajectoryScenario(
+        id="ambiguous.make_bass_hit_harder_and_darken_synth",
+        category="live_mock",
+        title="Resolve ambiguous producer intent via search -> semantic map -> shape_sound",
+        prompt=lambda _ctx: "Make the bass hit harder and darken the synth.",
+        setup=_setup_ambiguous,
+        offline_script=_noop_offline,
+        verify=_verify_ambiguous,
+        use_mock_bridge=True,
+    )
+    monkeypatch.setitem(eval_runners.SCENARIO_BY_ID, ambiguous_scenario.id, ambiguous_scenario)
+    monkeypatch.setattr(
+        eval_runners,
+        "TRAJECTORY_SCENARIOS",
+        (*eval_runners.TRAJECTORY_SCENARIOS, ambiguous_scenario),
+    )
+
+    recorded = _install_mock_http(monkeypatch, [
+        # Turn 1: model grounds ambiguous prompt via fl_search_tools and inspects channels.
+        _make_provider_turn(provider, 1, [
+            ("fl_search_tools", {"query": "shape_sound"}),
+            ("fl_channels", {"action": "all", "args": {}}),
+        ]),
+        # Turn 2: model inspects semantic controls on the synth channel.
+        _make_provider_turn(provider, 2, [
+            ("fl_plugins", {"action": "semantic_map", "args": {"channel": 1}}),
+        ]),
+        # Turn 3: model executes grounded compact router macros for both bass and synth.
+        _make_provider_turn(provider, 3, [
+            ("fl_plugins", {"action": "shape_sound", "args": {"channel": 0, "macro": "punchier", "intensity": 0.6, "dry_run": False}}),
+            ("fl_plugins", {"action": "shape_sound", "args": {"channel": 1, "macro": "darker", "intensity": 0.6, "dry_run": False}}),
+        ]),
+        # Turn 4: final answer.
+        _make_provider_turn(provider, 4, final_text="Boosted punch/drive on 808 Bass and darkened Lead Synth cutoff."),
+    ])
+
+    api_key = f"ambig-{provider}-key"
+    report = agent_eval.run_live_llm_trajectories(
+        provider,  # type: ignore[arg-type]
+        scenario_ids=[ambiguous_scenario.id],
+        api_key=api_key,
+        max_turns=5,
+    )
+
+    assert report["ok"] is True, report["per_scenario"]
+    assert report["total_validation_errors"] == 0
+    assert report["first_try_tool_accuracy"] == 1.0
+    row = report["per_scenario"][0]
+    assert row["turns"] == 4 <= 5
+    assert "fl_search_tools" in row["discovery_tools_used"]
+    assert {"fl_channels", "fl_plugins"} <= set(row["routers_used"])
+
+    assert len(recorded) == 4
+    _assert_provider_request_wire_schema(provider, recorded[0], api_key)
+    turn2_results = _extract_last_turn_tool_results(provider, recorded[1]["body"])
+    assert "fl_plugins" in turn2_results[0][1] and "shape_sound" in turn2_results[0][1]
+    assert "808 Bass" in turn2_results[1][1] and "Lead Synth" in turn2_results[1][1]
+    turn3_results = _extract_last_turn_tool_results(provider, recorded[2]["body"])
+    assert "curated_unverified_vst" in turn3_results[0][1]
+    assert _snapshot_dir(home_state) == before_state

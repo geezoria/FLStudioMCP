@@ -1,6 +1,8 @@
-"""`flmcp` command line: run the server, install the FL Studio side, diagnose.
+"""`flmcp` command line: run the server, standalone console, install, diagnose.
 
     flmcp                 run the MCP server over stdio (what MCP clients launch)
+    flmcp --http          run the MCP server over localhost Streamable HTTP
+    flmcp console         open the standalone Session Console in a local browser
     flmcp install         copy the bridge scripts into FL Studio, enable the
                           controller and register the server with MCP clients
     flmcp doctor          check every link of the chain and say what to fix
@@ -13,6 +15,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -30,6 +33,8 @@ from . import paths
 from .midi_wake import midi_output_names, virtual_wake_available, virtual_wake_port_name, wake_port_name
 from .bridge_client import HEARTBEAT_MAX_AGE
 from .protocol import PROTOCOL
+
+log = logging.getLogger(__name__)
 
 SERVER_NAME = "flmcp"
 LEGACY_SERVER_NAMES = ("fl-studio-mcp",)
@@ -208,7 +213,7 @@ def install_loopmidi() -> str:
             if result.returncode == 0:
                 return "loopMIDI installer completed"
         except (OSError, subprocess.TimeoutExpired):
-            pass
+            log.debug("winget loopMIDI installer failed", exc_info=True)
     return f"Could not install loopMIDI with winget. Download it from {LOOPMIDI_URL}"
 
 
@@ -321,7 +326,7 @@ def _atomic_write_text(path: Path, text: str) -> None:
         try:
             os.unlink(tmp_name)
         except OSError:
-            pass
+            log.debug("Could not unlink temporary config file %s", tmp_name, exc_info=True)
         raise
 
 
@@ -771,7 +776,7 @@ def cmd_doctor(a: argparse.Namespace) -> int:
         try:
             stdout.reconfigure(errors="backslashreplace")
         except (ValueError, OSError):
-            pass
+            log.debug("Could not reconfigure stdout encoding error handler", exc_info=True)
     problems = 0
     virtual_source = False
     running = None
@@ -1005,9 +1010,77 @@ def cmd_uninstall(a: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_serve(a: argparse.Namespace) -> int:
+    from .server import DEFAULT_HTTP_HOST, DEFAULT_HTTP_PORT, main as serve
+
+    if not getattr(a, "http", False):
+        serve()
+        return 0
+    host = a.http_host if a.http_host is not None else DEFAULT_HTTP_HOST
+    port = a.http_port if a.http_port is not None else DEFAULT_HTTP_PORT
+    try:
+        serve(
+            transport="streamable-http",
+            host=host,
+            port=port,
+            allow_remote=bool(getattr(a, "allow_remote", False)),
+        )
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
+def cmd_console(a: argparse.Namespace) -> int:
+    from . import console_server
+
+    try:
+        console_server.serve_console(
+            port=a.port,
+            project_path=a.project,
+            open_browser=not a.no_browser,
+        )
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
+def _add_serve_flags(target: argparse.ArgumentParser, *, suppress_defaults: bool = False) -> None:
+    d_bool: Any = argparse.SUPPRESS if suppress_defaults else False
+    d_none: Any = argparse.SUPPRESS if suppress_defaults else None
+    target.add_argument(
+        "--http",
+        action="store_true",
+        default=d_bool,
+        help="run the MCP server over Streamable HTTP instead of stdio",
+    )
+    target.add_argument(
+        "--host",
+        dest="http_host",
+        metavar="HOST",
+        default=d_none,
+        help="bind host for --http (default: 127.0.0.1)",
+    )
+    target.add_argument(
+        "--port",
+        dest="http_port",
+        metavar="PORT",
+        type=int,
+        default=d_none,
+        help="bind port for --http (default: 8765)",
+    )
+    target.add_argument(
+        "--allow-remote",
+        action="store_true",
+        default=d_bool,
+        help="allow binding --http to a non-loopback host",
+    )
+
+
 def main(argv: list[str] | None = None) -> int | None:
     argv = sys.argv[1:] if argv is None else argv
-    if not argv or argv[0] == "serve":
+    if not argv:
         from .server import main as serve
 
         serve()
@@ -1016,7 +1089,21 @@ def main(argv: list[str] | None = None) -> int | None:
     parser = argparse.ArgumentParser(prog="flmcp", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--version", action="version", version=f"flmcp {__version__}")
-    sub = parser.add_subparsers(dest="cmd", required=True)
+    _add_serve_flags(parser, suppress_defaults=False)
+    sub = parser.add_subparsers(dest="cmd", required=False)
+
+    p = sub.add_parser("serve", help="run the MCP server (stdio by default, or --http)")
+    _add_serve_flags(p, suppress_defaults=True)
+    p.set_defaults(func=cmd_serve)
+
+    p = sub.add_parser("console", help="launch the standalone Session Console in a local browser")
+    p.add_argument("--port", type=int, default=0,
+                   help="loopback port on 127.0.0.1 (default: 0 for an ephemeral port)")
+    p.add_argument("--project", default=None,
+                   help="optional .flp project path to inspect in the console")
+    p.add_argument("--no-browser", action="store_true",
+                   help="do not open the browser automatically")
+    p.set_defaults(func=cmd_console)
 
     p = sub.add_parser("install", help="install FL scripts and register MCP clients")
     p.add_argument("--client", action="append",
@@ -1050,8 +1137,15 @@ def main(argv: list[str] | None = None) -> int | None:
     p.set_defaults(func=cmd_uninstall)
 
     a = parser.parse_args(argv)
+    has_http_opts = a.http_host is not None or a.http_port is not None or bool(a.allow_remote)
+    if a.cmd not in (None, "serve") and (a.http or has_http_opts):
+        parser.error("--http, --host, --port, and --allow-remote only apply when serving MCP")
+    if a.cmd in (None, "serve") and not a.http and has_http_opts:
+        parser.error("--host, --port, and --allow-remote require --http")
     if a.cmd == "doctor" and a.install_loopmidi and not a.fix:
         parser.error("--install-loopmidi requires doctor --fix")
+    if a.cmd is None:
+        return cmd_serve(a)
     return a.func(a)
 
 

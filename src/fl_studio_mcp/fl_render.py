@@ -51,6 +51,13 @@ _WAIT_POLL_SEC = 1.0
 _POST_CLOSE_GRACE_SEC = 2.0
 # Lossless first: a lossy decode shifts true peak and band levels slightly.
 _LOUDNESS_PREFERENCE = ("wav", "flac", "ogg", "mp3")
+_LIVE_RENDER_ALTERNATIVE = {
+    "tool": "mixer_bounce_stems",
+    "hint": (
+        "Keep FL Studio open and use mixer_bounce_stems (or mixer_listen) "
+        "for real-time FL-only loopback capture without closing FL."
+    ),
+}
 
 
 class RenderCancelled(Exception):
@@ -208,12 +215,12 @@ def _stop_process(proc: Any, grace_sec: float = 5.0) -> None:
             try:
                 proc.terminate()
             except OSError:
-                pass
+                log.debug("failed to terminate render process %s", pid, exc_info=True)
         try:
             proc.wait(timeout=grace_sec)
             return
         except subprocess.TimeoutExpired:
-            pass
+            log.debug("render process %s did not exit within %.1fs grace period", pid, grace_sec, exc_info=True)
         killed = False
         if has_pid and hasattr(os, "killpg"):
             try:
@@ -225,11 +232,11 @@ def _stop_process(proc: Any, grace_sec: float = 5.0) -> None:
             try:
                 proc.kill()
             except OSError:
-                pass
+                log.debug("failed to kill render process %s", pid, exc_info=True)
         try:
             proc.wait(timeout=3.0)
         except (subprocess.TimeoutExpired, OSError):
-            pass
+            log.debug("render process %s did not finish exiting after kill", pid, exc_info=True)
         return
 
     # Windows: prefer tree termination so child processes (e.g. ilbridge.exe) are not orphaned.
@@ -239,12 +246,12 @@ def _stop_process(proc: Any, grace_sec: float = 5.0) -> None:
                 try:
                     proc.terminate()
                 except OSError:
-                    pass
+                    log.debug("failed to terminate Windows render process %s", pid, exc_info=True)
     else:
         try:
             proc.terminate()
         except OSError:
-            pass
+            log.debug("failed to terminate Windows render process", exc_info=True)
     try:
         proc.wait(timeout=grace_sec)
     except subprocess.TimeoutExpired:
@@ -254,11 +261,11 @@ def _stop_process(proc: Any, grace_sec: float = 5.0) -> None:
             try:
                 proc.kill()
             except OSError:
-                pass
+                log.debug("failed to kill Windows render process %s", pid, exc_info=True)
         try:
             proc.wait(timeout=3.0)
         except (subprocess.TimeoutExpired, OSError):
-            pass
+            log.debug("Windows render process %s did not finish exiting after kill", pid, exc_info=True)
 
 
 def _popen_kwargs(cwd: Path) -> dict[str, Any]:
@@ -568,7 +575,7 @@ def _move_to_staging(src: Path, dst: Path) -> None:
         os.replace(src, dst)
         return
     except OSError:
-        pass
+        log.debug("direct os.replace %s -> %s failed; falling back to atomic copy", src, dst, exc_info=True)
     fd, tmp_name = tempfile.mkstemp(prefix=".flmcp-zip-", suffix=".tmp", dir=str(dst.parent))
     tmp_path = Path(tmp_name)
     try:
@@ -582,7 +589,7 @@ def _move_to_staging(src: Path, dst: Path) -> None:
         try:
             tmp_path.unlink()
         except OSError:
-            pass
+            log.debug("could not remove staging temp file %s", tmp_path, exc_info=True)
         raise
     _unlink_with_retry(src)
 
@@ -732,13 +739,15 @@ def render(flp_path, output_path=None, format="wav", mode="song", split_mixer_tr
             return {"ok": False, "error": "FL Studio is already running",
                     "hint": "Save and close the interactive instance before rendering, or pass "
                             "wait_for_fl_close_sec to queue the render until it closes. FL can "
-                            "exit 0 without exporting."}
+                            "exit 0 without exporting.",
+                    "live_alternative": dict(_LIVE_RENDER_ALTERNATIVE)}
         state, waited = _wait_for_fl_close(wait_for_fl_close_sec, cancel_event, progress_cb)
         if state == "cancelled":
             return _cancelled_result(waited_for_fl_sec=round(waited, 1))
         if state == "timeout":
             return {"ok": False, "error": "FL Studio is still running", "waited_for_fl_sec": round(waited, 1),
-                    "hint": "Save and close FL Studio, then render again (or raise wait_for_fl_close_sec)."}
+                    "hint": "Save and close FL Studio, then render again (or raise wait_for_fl_close_sec).",
+                    "live_alternative": dict(_LIVE_RENDER_ALTERNATIVE)}
 
     primary = fmts[0]
     dest_dir = targets[primary].parent

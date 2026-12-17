@@ -544,8 +544,19 @@ def measure_vocal_sibilance(audio_path: str | Path) -> dict[str, Any]:
         if len(active_idx) == 0:
             active_idx = np.arange(power_tf.shape[1])
 
+        # Floor frame body power against typical voiced body (-3 dB) so quiet inter-phrase
+        # breath gaps cannot explode the sibilance-to-body ratio into false severe alerts.
+        active_body = frame_body[active_idx]
+        max_body = float(np.max(active_body)) if len(active_body) else 0.0
+        if max_body > 1e-24:
+            voiced_body = active_body[active_body >= max_body * (10.0 ** (-25.0 / 10.0))]
+            body_ref = float(np.median(voiced_body)) if len(voiced_body) else max_body
+            body_floor = body_ref * 0.5
+        else:
+            body_floor = 0.0
+
         ratios_db = np.array(
-            [_db10(float(frame_sib[i])) - _db10(float(frame_body[i])) for i in active_idx],
+            [_db10(float(frame_sib[i])) - _db10(max(float(frame_body[i]), body_floor)) for i in active_idx],
             dtype=np.float64,
         )
         peak_sibilance_to_body_db = float(np.percentile(ratios_db, 95))
