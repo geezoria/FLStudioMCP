@@ -12,14 +12,10 @@ import re
 from typing import Any
 
 from ._phase_groove import (
-    MIN_CRITIQUE_SECONDS,
-    _bandpass,
     _clamp,
-    _prepare_audio,
+    _pkg,
     _r,
     _rf,
-    _stft_magnitude,
-    _validate_bpm,
 )
 
 _NOTE_NAMES: tuple[str, ...] = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
@@ -112,22 +108,25 @@ def _infer_key_ks(chroma_12: Any) -> tuple[int, str, float]:
     import numpy as np
 
     vec = np.asarray(chroma_12, dtype=np.float64)
+    vec = np.where(np.abs(vec) < 1e-15, 0.0, vec)
     if float(np.std(vec)) <= 1e-12:
         return 0, "major", 0.0
     v_norm = vec - float(np.mean(vec))
+    v_norm = np.where(np.abs(v_norm) < 1e-15, 0.0, v_norm)
     v_den = float(np.linalg.norm(v_norm))
     if v_den <= 1e-12:
         return 0, "major", 0.0
 
     best_corr, best_root, best_scale = -2.0, 0, "major"
-    for scale_name, prof_tuple in (("major", _KS_MAJOR), ("minor", _KS_MINOR)):
-        prof = np.asarray(prof_tuple, dtype=np.float64)
-        p_norm = prof - float(np.mean(prof))
-        p_den = float(np.linalg.norm(p_norm))
-        for root in range(12):
-            corr = float(np.dot(v_norm, np.roll(p_norm, root))) / (v_den * p_den)
-            if corr > best_corr:
-                best_corr, best_root, best_scale = corr, root, scale_name
+    with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+        for scale_name, prof_tuple in (("major", _KS_MAJOR), ("minor", _KS_MINOR)):
+            prof = np.asarray(prof_tuple, dtype=np.float64)
+            p_norm = prof - float(np.mean(prof))
+            p_den = float(np.linalg.norm(p_norm))
+            for root in range(12):
+                corr = float(np.dot(v_norm, np.roll(p_norm, root))) / (v_den * p_den)
+                if corr > best_corr:
+                    best_corr, best_root, best_scale = corr, root, scale_name
     return best_root, best_scale, _clamp((best_corr + 1.0) * 0.5, 0.0, 1.0)
 
 
@@ -157,16 +156,18 @@ def analyze_tonal_and_harmonic_clash(
     expected_key: str | None = None,
     bpm: float | None = None,
 ) -> dict[str, Any]:
-    """Pure-numpy 12-bin chroma key inference, per-window out-of-key clash detection, and 180-450 Hz mud entropy."""
+    """Pure-numpy 12-bin chroma key inference, per-window melodic & sustained-bass clash detection, and 180-450 Hz mud entropy."""
     import numpy as np
 
-    bpm_val = _validate_bpm(bpm)
-    parsed_expected = _parse_key(expected_key) if expected_key is not None else None
-    _arr, mono, rate, _is_stereo, duration_sec, is_silent = _prepare_audio(audio, sr)
+    pkg = _pkg()
+    bpm_val = pkg._validate_bpm(bpm)
+    parsed_expected = pkg._parse_key(expected_key) if expected_key is not None else None
+    _arr, mono, rate, _is_stereo, duration_sec, is_silent = pkg._prepare_audio(audio, sr)
+    min_sec = pkg.MIN_CRITIQUE_SECONDS
 
-    if is_silent or duration_sec < MIN_CRITIQUE_SECONDS or len(mono) < 256:
+    if is_silent or duration_sec < min_sec or len(mono) < 256:
         return _empty_tonal_result(
-            is_silent=is_silent, too_short=duration_sec < MIN_CRITIQUE_SECONDS,
+            is_silent=is_silent, too_short=duration_sec < min_sec,
             duration_sec=duration_sec, parsed_expected=parsed_expected,
             score=0.0 if is_silent else 50.0,
         )
@@ -184,20 +185,22 @@ def analyze_tonal_and_harmonic_clash(
 
     n_fft = 8192 if eff_rate >= 4000.0 else 2048
     hop = max(256, n_fft // 16)
-    mag, freqs, frame_times = _stft_magnitude(mono_chroma, eff_rate, n_fft, hop)
+    mag, freqs, frame_times = pkg._stft_magnitude(mono_chroma, eff_rate, n_fft, hop)
     power = mag * mag
     power = np.where(power < 1e-30, 0.0, power)
 
     nyq = eff_rate / 2.0
     f_min, f_max = 60.0, min(4200.0, nyq * 0.90)
-    fb_main = _build_chroma_filterbank(freqs, f_min, f_max)
-    fb_harmonic = _build_chroma_filterbank(freqs, 175.0, f_max)
-    fb_lowmid = _build_chroma_filterbank(freqs, 180.0, min(450.0, nyq * 0.90))
+    fb_main = pkg._build_chroma_filterbank(freqs, f_min, f_max)
+    fb_harmonic = pkg._build_chroma_filterbank(freqs, 175.0, f_max)
+    fb_bass = pkg._build_chroma_filterbank(freqs, f_min, min(175.0, nyq * 0.90))
+    fb_lowmid = pkg._build_chroma_filterbank(freqs, 180.0, min(450.0, nyq * 0.90))
 
     # Guard against spurious Apple Accelerate BLAS FP-flag warnings on numpy 2.2 arm64.
     with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
         chroma_frames = np.nan_to_num(power @ fb_main.T, nan=0.0, posinf=0.0, neginf=0.0)
         harmonic_frames = np.nan_to_num(power @ fb_harmonic.T, nan=0.0, posinf=0.0, neginf=0.0)
+        bass_frames = np.nan_to_num(power @ fb_bass.T, nan=0.0, posinf=0.0, neginf=0.0)
         lowmid_frames = np.nan_to_num(power @ fb_lowmid.T, nan=0.0, posinf=0.0, neginf=0.0)
 
     band_mask = (freqs >= f_min) & (freqs <= f_max)
@@ -211,7 +214,7 @@ def analyze_tonal_and_harmonic_clash(
     # Short-window (~46 ms) STFT for impulsive/percussive vs sustained tonal discrimination.
     n_fft_s = max(128, min(512, 2 ** int(round(math.log2(max(128.0, eff_rate * 0.046))))))
     hop_s = max(64, n_fft_s // 2)
-    mag_s, freqs_s, frame_times_s = _stft_magnitude(mono_chroma, eff_rate, n_fft_s, hop_s)
+    mag_s, freqs_s, frame_times_s = pkg._stft_magnitude(mono_chroma, eff_rate, n_fft_s, hop_s)
     bmask_s = (freqs_s >= f_min) & (freqs_s <= f_max)
     bm_s = mag_s[:, bmask_s] if bmask_s.any() else mag_s
     bp_s = bm_s * bm_s
@@ -227,6 +230,20 @@ def analyze_tonal_and_harmonic_clash(
         cos_s = np.concatenate(([0.0], np.where(denom_s > 1e-18, dots_s / np.maximum(denom_s, 1e-18), 0.0)))
     else:
         cos_s = np.zeros(len(norms_s), dtype=np.float64)
+
+    # Dedicated low-band (55-185 Hz) short-window steadiness separates sustained out-of-key 808s
+    # from brief pitch-sweeping kicks without an extra FFT.
+    bmask_low_s = (freqs_s >= 55.0) & (freqs_s <= min(185.0, nyq * 0.90))
+    bm_low_s = mag_s[:, bmask_low_s] if bmask_low_s.any() else bm_s
+    e_low_s = np.sum(bm_low_s * bm_low_s, axis=1)
+    rms_low_s = np.sqrt(e_low_s)
+    norms_low_s = np.linalg.norm(bm_low_s, axis=1)
+    if len(norms_low_s) >= 2:
+        dots_low_s = np.sum(bm_low_s[:-1] * bm_low_s[1:], axis=1)
+        denom_low_s = norms_low_s[:-1] * norms_low_s[1:]
+        cos_low_s = np.concatenate(([0.0], np.where(denom_low_s > 1e-18, dots_low_s / np.maximum(denom_low_s, 1e-18), 0.0)))
+    else:
+        cos_low_s = np.zeros(len(norms_low_s), dtype=np.float64)
     hop_s_sec = hop_s / float(eff_rate)
 
     frame_chroma_sum = np.sum(chroma_frames, axis=1)
@@ -239,7 +256,7 @@ def analyze_tonal_and_harmonic_clash(
         )
 
     mean_chroma_amp = np.mean(np.sqrt(np.maximum(chroma_frames[active_mask], 0.0)), axis=0)
-    det_root, det_scale, det_conf = _infer_key_ks(mean_chroma_amp)
+    det_root, det_scale, det_conf = pkg._infer_key_ks(mean_chroma_amp)
     detected_key = f"{_NOTE_NAMES[det_root]} {det_scale}"
     use_root, use_scale, key_used = parsed_expected if parsed_expected is not None else (det_root, det_scale, detected_key)
 
@@ -255,8 +272,16 @@ def analyze_tonal_and_harmonic_clash(
     if n_windows > 1 and duration_sec - (n_windows - 1) * win_sec < 0.25 * win_sec:
         n_windows -= 1
 
+    def _longest_run_sec(mask_flags: Any) -> float:
+        max_run = cur_run = 0
+        for flag in mask_flags:
+            cur_run = cur_run + 1 if flag else 0
+            if cur_run > max_run:
+                max_run = cur_run
+        return max_run * hop_s_sec
+
     win_energies: list[float] = []
-    win_records: list[tuple[int, float, float, Any, Any, Any, float, float, float, float]] = []
+    win_records: list[tuple[Any, ...]] = []
     for w_idx in range(n_windows):
         t_start = w_idx * win_sec
         t_end = duration_sec if w_idx == n_windows - 1 else min(duration_sec, (w_idx + 1) * win_sec)
@@ -265,6 +290,7 @@ def analyze_tonal_and_harmonic_clash(
             continue
         c_vec = np.sum(chroma_frames[w_mask], axis=0)
         h_vec = np.sum(harmonic_frames[w_mask], axis=0)
+        b_vec = np.sum(bass_frames[w_mask], axis=0)
         lm_w_vec = np.sum(lowmid_frames[w_mask], axis=0)
         c_sum = float(np.sum(c_vec))
         w_ton = float(np.mean(tonality[w_mask]))
@@ -275,19 +301,30 @@ def analyze_tonal_and_harmonic_clash(
             p95_s = float(np.percentile(w_rms_s, 95))
             sustained = (w_rms_s >= 0.25 * p95_s) & (ton_s[ws_mask] > 0.55) & (cos_s[ws_mask] > 0.72)
             sustained_duty = float(np.mean(sustained))
-            max_run = cur_run = 0
-            for flag in sustained:
-                cur_run = cur_run + 1 if flag else 0
-                if cur_run > max_run:
-                    max_run = cur_run
-            sustained_run_sec = max_run * hop_s_sec
+            sustained_run_sec = _longest_run_sec(sustained)
             e_tot_s = float(np.sum(w_e_s))
             ew_steadiness = float(np.sum(w_e_s * cos_s[ws_mask]) / max(e_tot_s, 1e-18)) if e_tot_s > 1e-18 else 0.0
+
+            w_rms_b, w_e_b = rms_low_s[ws_mask], e_low_s[ws_mask]
+            p95_b = float(np.percentile(w_rms_b, 95))
+            if p95_b > 1e-12:
+                sust_b = (w_rms_b >= 0.25 * p95_b) & (cos_low_s[ws_mask] > 0.82)
+                bass_duty = float(np.mean(sust_b))
+                bass_run_sec = _longest_run_sec(sust_b)
+                e_tot_b = float(np.sum(w_e_b))
+                bass_ew_steadiness = float(np.sum(w_e_b * cos_low_s[ws_mask]) / max(e_tot_b, 1e-18)) if e_tot_b > 1e-18 else 0.0
+            else:
+                bass_duty = bass_run_sec = bass_ew_steadiness = 0.0
         else:
             sustained_duty = sustained_run_sec = ew_steadiness = 0.0
+            bass_duty = bass_run_sec = bass_ew_steadiness = 0.0
 
         win_energies.append(c_sum)
-        win_records.append((w_idx, t_start, t_end, c_vec, h_vec, lm_w_vec, w_ton, sustained_duty, sustained_run_sec, ew_steadiness))
+        win_records.append((
+            w_idx, t_start, t_end, c_vec, h_vec, lm_w_vec, w_ton,
+            sustained_duty, sustained_run_sec, ew_steadiness,
+            b_vec, bass_duty, bass_run_sec, bass_ew_steadiness,
+        ))
 
     active_win_energies = [e for e in win_energies if e > 1e-16]
     med_win_e = float(np.median(active_win_energies)) if active_win_energies else 0.0
@@ -297,46 +334,73 @@ def analyze_tonal_and_harmonic_clash(
     clash_windows: list[dict[str, Any]] = []
     score = 100.0
 
-    for w_idx, t_start, t_end, c_vec, h_vec, _lm_w_vec, w_ton, sustained_duty, sustained_run_sec, ew_steadiness in win_records:
+    for (
+        w_idx, t_start, t_end, c_vec, h_vec, _lm_w_vec, w_ton,
+        sustained_duty, sustained_run_sec, ew_steadiness,
+        b_vec, bass_duty, bass_run_sec, bass_ew_steadiness,
+    ) in win_records:
         if not allow_clash_scan:
             continue
         c_sum = float(np.sum(c_vec))
         if c_sum <= max(1e-16, 0.05 * med_win_e):
             continue
-        # Prefer >= 175 Hz melodic/harmonic chroma when present so rhythmic 60-165 Hz kick
-        # pitch sweeps and pulsing bass sidebands don't produce false out-of-key clashes.
+
+        # 1. Melodic/harmonic clash check (>= 175 Hz when present; full band otherwise).
         h_sum = float(np.sum(h_vec))
         eval_vec, eval_sum = (h_vec, h_sum) if h_sum >= 0.03 * c_sum else (c_vec, c_sum)
         peakiness = float(np.max(eval_vec)) / max(eval_sum / 12.0, 1e-18)
-        if (
+        clash_vec: Any = None
+        clash_sum = 0.0
+        clash_out_ratio = 0.0
+        clash_band = "harmonic"
+        if not (
             w_ton < 0.35 or peakiness < 1.8 or sustained_run_sec < 0.15
             or ew_steadiness < 0.72 or (sustained_duty < 0.25 and sustained_run_sec < 0.25)
         ):
-            continue
-        out_ratio = _clamp(1.0 - (float(sum(eval_vec[pc] for pc in scale_pcs)) / eval_sum), 0.0, 1.0)
-        if out_ratio > 0.28:
-            out_pcs = sorted(((float(eval_vec[pc]) / eval_sum, pc) for pc in range(12) if pc not in scale_pcs), reverse=True)
+            out_ratio = _clamp(1.0 - (float(sum(eval_vec[pc] for pc in scale_pcs)) / eval_sum), 0.0, 1.0)
+            if out_ratio > 0.28:
+                clash_vec, clash_sum, clash_out_ratio = eval_vec, eval_sum, out_ratio
+
+        # 2. Dedicated sustained-bass tonal clash check (60-175 Hz): catches sustained out-of-key
+        # 808s/sub-bass even when quiet diatonic pads exist above 175 Hz, while ignoring brief
+        # pitch-sweeping kicks via pitch-class concentration & short-window persistence gates.
+        if clash_vec is None:
+            b_sum = float(np.sum(b_vec))
+            if b_sum >= 0.12 * c_sum and b_sum > max(1e-16, 0.05 * med_win_e):
+                b_conc = float(np.max(b_vec)) / b_sum
+                b_out_ratio = _clamp(1.0 - (float(sum(b_vec[pc] for pc in scale_pcs)) / b_sum), 0.0, 1.0)
+                b_top_out_share = max((float(b_vec[pc]) / b_sum for pc in range(12) if pc not in scale_pcs), default=0.0)
+                if (
+                    b_conc >= 0.45 and b_out_ratio > 0.35 and b_top_out_share >= 0.30
+                    and bass_ew_steadiness >= 0.80 and bass_run_sec >= 0.18
+                    and (bass_duty >= 0.25 or bass_run_sec >= 0.25)
+                ):
+                    clash_vec, clash_sum, clash_out_ratio, clash_band = b_vec, b_sum, b_out_ratio, "bass"
+
+        if clash_vec is not None:
+            out_pcs = sorted(((float(clash_vec[pc]) / clash_sum, pc) for pc in range(12) if pc not in scale_pcs), reverse=True)
             clashing = [_NOTE_NAMES[pc] for share, pc in out_pcs if share >= 0.08][:3]
             if not clashing and out_pcs:
                 clashing = [_NOTE_NAMES[out_pcs[0][1]]]
             bar_num = (w_idx + 1) if bpm_val is not None else None
             clash_windows.append({
                 "bar": bar_num, "window": w_idx + 1, "start_sec": _rf(t_start, 2), "end_sec": _rf(t_end, 2),
-                "in_scale_ratio": _rf(1.0 - out_ratio, 3), "out_of_scale_ratio": _rf(out_ratio, 3),
-                "clashing_notes": clashing,
+                "in_scale_ratio": _rf(1.0 - clash_out_ratio, 3), "out_of_scale_ratio": _rf(clash_out_ratio, 3),
+                "clashing_notes": clashing, "band": clash_band,
             })
-            sev = "high" if out_ratio > 0.45 else "medium"
+            sev = "high" if clash_out_ratio > 0.45 else "medium"
             loc_str = f"{t_start:.1f}s (bar {bar_num})" if bar_num is not None else f"{t_start:.1f}s–{t_end:.1f}s"
+            band_label = "bass (60–175 Hz) tonal clash" if clash_band == "bass" else "tonal clash"
             issues.append({
                 "severity": sev, "category": "tonal_clash",
                 "message": (
-                    f"Out-of-key tonal clash at {loc_str} vs {key_used}: "
-                    f"{out_ratio * 100:.0f}% out-of-scale energy (prominent non-scale note(s): {', '.join(clashing)})."
+                    f"Out-of-key {band_label} at {loc_str} vs {key_used}: "
+                    f"{clash_out_ratio * 100:.0f}% out-of-scale energy (prominent non-scale note(s): {', '.join(clashing)})."
                 ),
                 "bar": bar_num, "time_sec": _rf(t_start, 2),
                 "metric": {
-                    "out_of_scale_ratio": _rf(out_ratio, 3), "in_scale_ratio": _rf(1.0 - out_ratio, 3),
-                    "clashing_notes": clashing, "key_used": key_used,
+                    "out_of_scale_ratio": _rf(clash_out_ratio, 3), "in_scale_ratio": _rf(1.0 - clash_out_ratio, 3),
+                    "clashing_notes": clashing, "key_used": key_used, "band": clash_band,
                 },
             })
 
@@ -407,11 +471,13 @@ def analyze_arrangement_and_impact(
     """Compute bar-level energy, sub-energy, and centroid trajectories for drop impact & static-loop fatigue."""
     import numpy as np
 
-    bpm_val = _validate_bpm(bpm)
-    _arr, mono, rate, _is_stereo, duration_sec, is_silent = _prepare_audio(audio, sr)
-    if is_silent or duration_sec < MIN_CRITIQUE_SECONDS or len(mono) < 64:
+    pkg = _pkg()
+    bpm_val = pkg._validate_bpm(bpm)
+    _arr, mono, rate, _is_stereo, duration_sec, is_silent = pkg._prepare_audio(audio, sr)
+    min_sec = pkg.MIN_CRITIQUE_SECONDS
+    if is_silent or duration_sec < min_sec or len(mono) < 64:
         return {
-            "silent": is_silent, "too_short": duration_sec < MIN_CRITIQUE_SECONDS,
+            "silent": is_silent, "too_short": duration_sec < min_sec,
             "duration_sec": _rf(duration_sec, 3), "bar_sec": _rf(4.0 * 60.0 / bpm_val, 3) if bpm_val else 2.0,
             "bar_count": 0, "bars": [], "dynamic_range_db": 0.0,
             "drop_impact_db": 0.0, "drop_bar": None, "drop_time_sec": None,
@@ -421,7 +487,7 @@ def analyze_arrangement_and_impact(
         }
 
     bar_sec = (4.0 * 60.0 / bpm_val) if bpm_val is not None else 2.0
-    sub_mono = _bandpass(mono, rate, 20.0, 120.0, order=4)
+    sub_mono = pkg._bandpass(mono, rate, 20.0, 120.0, order=4)
     n_bars = max(1, int(math.floor(duration_sec / bar_sec + 1e-6)))
     if duration_sec - n_bars * bar_sec >= 0.35 * bar_sec:
         n_bars += 1

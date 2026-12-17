@@ -26,6 +26,10 @@ module import time.
 
 from __future__ import annotations
 
+import logging
+
+log = logging.getLogger(__name__)
+
 from ._harmony_arrangement import (
     _KEY_RE,
     _KS_MAJOR,
@@ -112,4 +116,5 @@ __all__ = [
     "critique_mix",
     "critique_samples",
     "load_audio_samples",
+    "log",
 ]
