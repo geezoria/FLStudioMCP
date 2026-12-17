@@ -30,7 +30,7 @@ parsers. These checks cannot establish that a project is safe to open.
 | Pattern note edits & odd time signatures (`7/8`, `5/4`, …) | ✅ Piano Roll script uses active score's base meter (no per-marker shifts) | ✅ `ev 17`/`ev 18` project meters, mid-song meter markers, full 24-byte `ev 224` notes (`fine_pitch`, `release`, `mod_x`, `mod_y`, `group`), surgical `replace_pattern_notes` / `transpose_pattern` |
 | Automation clips & parameter links | ⚠️ Live transport recording only (`automation_record_*`, follows FL's recording filter) | ✅ Native `ev 234` envelopes **and** `ev 227`/`ev 230` parameter links + mapping formulas (e.g. `"1-Input"`) verified on FL 2026 |
 | Mixer routing, bus sends & silent sidechains | ✅ `mixer_route` / `mixer_set_send_level` | ✅ `ev 235` routing bitmasks + `ev 225` send levels (`0.0` sidechain to `1.0`), cycle-checked, via `flp_build` and `set_mixer_routing` |
-| Loading instruments (generators) | ❌ Not exposed (`ui_show_picker("plugin")` opens picker) | ✅ Graft real `.fst`/`.flp` binary states via **Patch Mine** (`patch_path`/`patch_graft`/`patch_mine_match`). Bare generator channels without a preset graft are silent in FL 2026 (see [Plugins](#plugins)). |
+| Loading instruments (generators) | ❌ Not exposed (`ui_show_picker("plugin")` opens picker) | ✅ `project_flp_build` and `project_midi_to_flp` default to `auto_graft_factory=True`, automatically grafting installed FL Studio factory generator `.fst` presets (including character-matched presets from FL's factory library, e.g. `Sytrus`, `FLEX`, `3x Osc`, `FPC`) so generated tracks are immediately audible without manual Patch Mine setup — plus explicit `patch_path`/`patch_graft`/`patch_mine_match` grafting. Bare generator channels emit truthful warnings only when no matching `.fst` exists or `auto_graft_factory=False` (see [Plugins](#plugins)). |
 | Project rendering | ❌ Requires interactive FL to be closed (live stem bounce via `mixer_bounce_stems` captures audio live) | ✅ Multi-format (`wav`, `mp3`, `flac`, `ogg`), `/Z` zipped loop package export, `wait_for_fl_close_sec` queueing, cancellation, and BS.1770 loudness analysis |
 | Opening / creating projects | ❌ `project_new` / `project_open` require FL's UI (reopen works on macOS via `open -a` and on Windows only when FL is closed) | ✅ Compile standalone `.flp` files from scratch (`project_flp_build`, `project_midi_to_flp`, `audio_remix_to_flp`) |
 
@@ -114,7 +114,10 @@ Legacy placeholders for unavailable operations can be enabled with `FLMCP_TOOLSE
   `project_flp_build`, `project_flp_arrange`, `project_midi_to_flp`,
   `project_arrange_song`, and batched `project_tx_*` transactions compile and
   surgically edit `.flp` files with round-trip verification and immutable version
-  archives under `.flmcp/versions/`. Live in-place editing of an open project
+  archives under `.flmcp/versions/`. Use `project_sync_status` and
+  `project_sync_handoff` for live ↔ offline coordination (detecting
+  dirty/diverged state and guiding safe save/reopen handoffs between live FL
+  Studio and offline `.flp` edits). Live in-place editing of an open project
   still goes through FL's controller/piano-roll bridge.
 - ❌ `project_new` and `project_open` require FL's UI. Legacy placeholders are
   available with `FLMCP_TOOLSETS=all,unsupported`. On Windows, launching
@@ -153,6 +156,16 @@ Legacy placeholders for unavailable operations can be enabled with `FLMCP_TOOLSE
 - Loudness analysis handles mono and stereo. A full 400 ms block is needed for
   integrated or momentary loudness and 3 s for short-term loudness or LRA.
   Silence and unavailable measurements return JSON null.
+- ✅ **Live audio loopback & exclusive ASIO diagnostics** — On Windows 10 2004+
+  (`wasapi_process`) and macOS 14.2+ (`coreaudio_tap`), live capture isolates FL
+  Studio's own audio stream. On Windows, exclusive third-party ASIO drivers
+  (Focusrite, UAD, ASIO4ALL) bypass Windows' audio engine so WASAPI process
+  loopback captures silence — switch FL Studio's *Options → Audio Settings →
+  Device* to **FL Studio ASIO**. Run
+  `fl_setup(action="self_test", test_audio_loopback=True)` or
+  `flmcp doctor --self-test --audio` while FL Studio is playing to actively
+  verify live loopback capture and diagnose exclusive ASIO or macOS recording
+  permission issues.
 
 ### Mixer EQ & routing
 - ✅ `mixer_get_eq`, `mixer_set_eq_band` — use the real API (`getEqGain`,
@@ -173,6 +186,9 @@ Legacy placeholders for unavailable operations can be enabled with `FLMCP_TOOLSE
   `pickupMode` before `useGlobalIndex`. `getParamValueString` takes 5 arguments
   in the stubs but at most 4 on FL 26.1.7+, and the bridge handles both. On a
   sampler or an empty slot the tools return `no plugin at …` with a hint.
+- ✅ **Semantic stock & 3rd-party VST control** — `plugin_semantic_map` and
+  `plugin_shape_sound` map high-level musical descriptors onto both stock FL
+  plugins and scanned third-party VST parameters.
 - ✅ Preset navigation: `plugin_preset_count / next_preset / prev_preset`.
 - ❌ `plugin_set_preset` (jump to a numeric preset) — `plugins.setPreset` is not
   exposed by FL's public Python API. The tool returns a structured error
@@ -186,13 +202,18 @@ Legacy placeholders for unavailable operations can be enabled with `FLMCP_TOOLSE
   Python API. On FL Studio 2026, `ui_show_picker("plugin")` opens the plugin
   picker so the user can choose one in a click; after that fLMCP fully automates
   the parameters.
-- ⚠️ **Bare generator channels offline need an `.fst` preset / Patch Mine graft** —
+- ✅ / ⚠️ **Offline generator grafting (`auto_graft_factory=True` by default)** —
   When compiling `.flp` files offline (`project_flp_build`, `project_midi_to_flp`),
-  a bare `kind="generator"` channel without a binary `ev 213` plugin state loads
-  silently in FL Studio 2026 and produces no audio on render. To produce sound
-  offline, supply a real `.fst` preset or Patch Mine graft (`patch_path`,
-  `patch_graft`, or `patch_mine_match=True` after `plugin_patch_mine_index`), or
-  use `sampler` / `audio_clip` channels backed by WAV files.
+  `auto_graft_factory=True` (default) automatically grafts installed FL Studio
+  factory generator `.fst` presets (including character-matched presets from FL's
+  factory library, e.g. `Sytrus`, `FLEX`, `3x Osc`, `FPC`) so generated tracks are
+  immediately audible without manual Patch Mine setup. You can also supply an
+  explicit `.fst` preset or Patch Mine graft (`patch_path`, `patch_graft`, or
+  `patch_mine_match=True` after `plugin_patch_mine_index`), or use `sampler` /
+  `audio_clip` channels backed by WAV files. Bare `kind="generator"` channels
+  without a binary `ev 213` plugin state are silent in FL Studio 2026 and still
+  emit truthful warnings only when no matching `.fst` exists or when
+  `auto_graft_factory=False`.
 
 ### Piano roll
 - ✅ add / delete / clear / read / quantize / transpose / humanize /

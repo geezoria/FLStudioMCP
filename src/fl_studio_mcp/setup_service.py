@@ -779,7 +779,275 @@ def _step(
     return out
 
 
-def setup_self_test(*, test_piano_roll: bool = False, timeout_sec: float = 5.0) -> dict[str, Any]:
+def _classify_audio_loopback_error(exc: Exception) -> tuple[str, str]:
+    """Return `(classification, hint)` for a live audio loopback capture exception."""
+    msg = str(exc) or type(exc).__name__
+    low = msg.casefold()
+    perm_markers = (
+        "permission",
+        "screen recording",
+        "screen & system audio",
+        "system audio recording",
+        "privacy_audiocapture",
+        "not authorized",
+        "access denied",
+        "tcc",
+    )
+    if isinstance(exc, PermissionError) or any(m in low for m in perm_markers):
+        if sys.platform == "darwin":
+            return (
+                "permission_needed",
+                "Grant Screen & System Audio Recording permission in System Settings -> Privacy & Security -> "
+                "Screen & System Audio Recording (or route FL output through BlackHole with backend='input').",
+            )
+        return (
+            "permission_needed",
+            "Grant audio capture permission to your terminal/MCP host and ensure no security policy blocks "
+            "WASAPI loopback capture.",
+        )
+    if sys.platform == "win32" and any(k in low for k in ("wasapi", "asio", "loopback")):
+        return (
+            "capture_error",
+            "Switch FL Studio's Options -> Audio Settings -> Device to 'FL Studio ASIO' (or Primary Sound Driver) "
+            "instead of an exclusive ASIO driver, and ensure only one FL Studio instance is running.",
+        )
+    if sys.platform == "darwin" and any(k in low for k in ("coreaudio", "tap")):
+        return (
+            "capture_error",
+            "Check macOS System Settings -> Privacy & Security -> Screen & System Audio Recording and "
+            "Xcode Command Line Tools (`xcode-select --install`), or route FL output to BlackHole.",
+        )
+    if sys.platform == "win32":
+        return (
+            "capture_error",
+            "Ensure FL Studio is playing through a shared driver ('FL Studio ASIO' in Options -> Audio Settings -> Device) "
+            "and re-run with test_audio_loopback=True / --audio.",
+        )
+    if sys.platform == "darwin":
+        return (
+            "capture_error",
+            "Ensure FL Studio is playing and macOS System Settings -> Privacy & Security -> "
+            "Screen & System Audio Recording is granted (or use BlackHole), then re-run.",
+        )
+    return (
+        "capture_error",
+        "Check audio capture backend and driver configuration, then re-run the loopback check.",
+    )
+
+
+def _audio_loopback_step(
+    *,
+    test_audio_loopback: bool,
+    instances: int,
+    bridge_live: bool,
+    backends: dict[str, Any],
+) -> dict[str, Any]:
+    """Step 7 (`audio_loopback`): non-destructive passive FL audio loopback & ASIO diagnostic."""
+    if not test_audio_loopback:
+        return _step(
+            "audio_loopback",
+            "skipped",
+            "Skipped (pass test_audio_loopback=True / --audio to verify live FL audio loopback)",
+            details={"classification": "skipped", "tested": False},
+        )
+
+    required_audio = ("numpy", "soundfile")
+    try:
+        found_audio = cli.audio_extra_status(required_audio)
+    except Exception:  # noqa: BLE001
+        found_audio = {m: False for m in required_audio}
+    missing_audio = [m for m in required_audio if not (isinstance(found_audio, dict) and found_audio.get(m))]
+    if missing_audio:
+        return _step(
+            "audio_loopback",
+            "warn",
+            f"Skipped live audio loopback check: [audio] extra missing ({', '.join(missing_audio)})",
+            details={
+                "classification": "missing_audio_extra",
+                "tested": False,
+                "missing": missing_audio,
+                "install_command": cli.AUDIO_EXTRA_HINT,
+            },
+            hint=(
+                f"Install the [audio] extra ({cli.AUDIO_EXTRA_HINT}) or use the flmcp-audio.mcpb bundle, "
+                "then re-run with test_audio_loopback=True / --audio."
+            ),
+        )
+
+    fl_running = instances > 0
+    if (sys.platform in ("win32", "darwin") and not fl_running) or not bridge_live:
+        summary = (
+            "FL Studio is not running — skipped live audio loopback check"
+            if not fl_running
+            else "Live FL Studio bridge ping failed — skipped audio loopback check"
+        )
+        return _step(
+            "audio_loopback",
+            "warn",
+            summary,
+            details={
+                "classification": "fl_not_running",
+                "tested": False,
+                "fl_running": fl_running,
+                "bridge_live": bridge_live,
+            },
+            hint=(
+                "Open FL Studio and press Play, then re-run with test_audio_loopback=True / --audio "
+                "for a quick capture check."
+            ),
+        )
+
+    backends_dict = backends if isinstance(backends, dict) else {}
+    if sys.platform == "win32":
+        wp = backends_dict.get("wasapi_process")
+        has_backend = isinstance(wp, dict) and bool(wp.get("available"))
+        no_backend_hint = (
+            "FL-only WASAPI process loopback requires Windows 10 2004+ (build 19041+)."
+        )
+    elif sys.platform == "darwin":
+        tap = backends_dict.get("coreaudio_tap")
+        has_backend = isinstance(tap, dict) and bool(tap.get("available"))
+        no_backend_hint = (
+            "FL-only live audio capture requires macOS 14.2+ CoreAudio Process Tap "
+            "(`xcode-select --install`), or route FL Studio output through BlackHole (backend='input')."
+        )
+    else:
+        has_backend = False
+        no_backend_hint = (
+            "FL-only live audio loopback requires Windows 10 2004+ (WASAPI process loopback) "
+            "or macOS 14.2+ (CoreAudio Process Tap or BlackHole)."
+        )
+
+    if not has_backend:
+        return _step(
+            "audio_loopback",
+            "warn",
+            f"No FL-only live audio loopback/tap backend available on {sys.platform}",
+            details={
+                "classification": "no_backend",
+                "tested": False,
+                "platform": sys.platform,
+                "backends": backends_dict,
+            },
+            hint=no_backend_hint,
+        )
+
+    cap: Any = None
+    try:
+        from . import live_audio
+
+        cap = live_audio.capture_live(0.6, strict_fl_only=True)
+    except Exception as exc:  # noqa: BLE001
+        classification, hint = _classify_audio_loopback_error(exc)
+        err_text = str(exc) or type(exc).__name__
+        return _step(
+            "audio_loopback",
+            "warn",
+            f"Live audio loopback capture failed ({classification}): {err_text}",
+            details={
+                "classification": classification,
+                "tested": True,
+                "platform": sys.platform,
+                "error": err_text,
+            },
+            hint=hint,
+        )
+    finally:
+        if isinstance(cap, dict) and cap.get("temporary") and cap.get("path"):
+            try:
+                Path(str(cap["path"])).unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    if not isinstance(cap, dict):
+        return _step(
+            "audio_loopback",
+            "warn",
+            "Live audio loopback capture returned an unexpected response",
+            details={"classification": "capture_error", "tested": True, "platform": sys.platform},
+            hint="Ensure FL Studio is playing through a supported shared audio driver and re-run.",
+        )
+
+    prov = cap.get("capture_provenance") if isinstance(cap.get("capture_provenance"), dict) else {}
+    sig = prov.get("signal_quality") if isinstance(prov.get("signal_quality"), dict) else {}
+
+    raw_peak = sig.get("peak_db") if sig.get("peak_db") is not None else cap.get("peak_db")
+    peak_db: float | None = None
+    if isinstance(raw_peak, (int, float)) and not isinstance(raw_peak, bool) and math.isfinite(float(raw_peak)):
+        peak_db = round(float(raw_peak), 2)
+
+    raw_rms = sig.get("rms_db") if sig.get("rms_db") is not None else cap.get("rms_db")
+    rms_db: float | None = None
+    if isinstance(raw_rms, (int, float)) and not isinstance(raw_rms, bool) and math.isfinite(float(raw_rms)):
+        rms_db = round(float(raw_rms), 2)
+
+    backend_name = str(prov.get("backend") or cap.get("backend") or "unknown")
+    if "isolated_to_fl" in prov:
+        source_isolated = bool(prov["isolated_to_fl"])
+    elif "source_isolated" in cap:
+        source_isolated = bool(cap["source_isolated"])
+    elif "isolated" in cap:
+        source_isolated = bool(cap["isolated"])
+    else:
+        source_isolated = False
+
+    base_details: dict[str, Any] = {
+        "tested": True,
+        "backend": backend_name,
+        "peak_db": peak_db,
+        "rms_db": rms_db,
+        "source_isolated": source_isolated,
+    }
+
+    if peak_db is not None and peak_db > -60.0:
+        return _step(
+            "audio_loopback",
+            "pass",
+            f"Captured live FL audio via {backend_name} (peak {peak_db:.1f} dBFS, isolated={source_isolated})",
+            details={"classification": "audible", **base_details},
+        )
+
+    peak_txt = f"peak {peak_db:.1f} dBFS" if peak_db is not None else "digital silence"
+    if sys.platform == "win32":
+        return _step(
+            "audio_loopback",
+            "warn",
+            f"Captured silence via {backend_name} ({peak_txt}) — FL may be stopped or using exclusive ASIO",
+            details={"classification": "silent_possible_asio", **base_details},
+            hint=(
+                "1) Ensure FL Studio is playing audio (or unmuted). "
+                "2) If using an exclusive ASIO driver (Focusrite / UAD / ASIO4ALL), switch FL's "
+                "Options -> Audio Settings -> Device to 'FL Studio ASIO' so WASAPI process loopback can hear FL."
+            ),
+        )
+    if sys.platform == "darwin":
+        return _step(
+            "audio_loopback",
+            "warn",
+            f"Captured silence via {backend_name} ({peak_txt}) — check playback or macOS recording permission",
+            details={"classification": "silent_or_permission", **base_details},
+            hint=(
+                "1) Ensure FL Studio is playing audio (or unmuted). "
+                "2) Check macOS System Settings -> Privacy & Security -> Screen & System Audio Recording "
+                "(or route FL output through BlackHole with backend='input')."
+            ),
+        )
+    return _step(
+        "audio_loopback",
+        "warn",
+        f"Captured silence via {backend_name} ({peak_txt})",
+        details={"classification": "silent", **base_details},
+        hint="Ensure FL Studio is playing audio and routed to a supported loopback backend.",
+    )
+
+
+def setup_self_test(
+    *,
+    test_piano_roll: bool = False,
+    test_audio_loopback: bool = False,
+    timeout_sec: float = 5.0,
+    timeout: float | None = None,
+) -> dict[str, Any]:
     """Non-destructive end-to-end live verification of the fLMCP <-> FL Studio chain.
 
     Checks:
@@ -791,14 +1059,18 @@ def setup_self_test(*, test_piano_roll: bool = False, timeout_sec: float = 5.0) 
       6. `piano_roll_diagnostics`: structured Piano Roll trigger diagnostics (and when
          `test_piano_roll=True` and the bridge is live, runs a read-only `export_only` check
          without modifying any notes).
+      7. `audio_loopback`: optional passive FL audio loopback check (`test_audio_loopback=True`
+         / `flmcp doctor --self-test --audio`) that diagnoses exclusive ASIO silence on Windows
+         and Screen & System Audio Recording permission on macOS without touching FL transport.
 
     Never raises when FL Studio is closed — returns structured step statuses
     (`pass` / `warn` / `fail` / `skipped`) and actionable `next_steps`.
     """
-    if (isinstance(timeout_sec, bool) or not isinstance(timeout_sec, (int, float))
-            or not math.isfinite(timeout_sec) or timeout_sec <= 0):
+    eff_timeout = timeout_sec if timeout is None else timeout
+    if (isinstance(eff_timeout, bool) or not isinstance(eff_timeout, (int, float))
+            or not math.isfinite(eff_timeout) or eff_timeout <= 0):
         raise ValueError("timeout_sec must be a positive finite number of seconds")
-    timeout = min(max(0.2, float(timeout_sec)), 60.0)
+    timeout = min(max(0.2, float(eff_timeout)), 60.0)
     steps: list[dict[str, Any]] = []
 
     # 1. bridge_files
@@ -1274,6 +1546,14 @@ def setup_self_test(*, test_piano_roll: bool = False, timeout_sec: float = 5.0) 
                 details=pr_details,
                 hint="Open a Piano Roll window (F7) or pass a `channel` to Piano Roll tools to auto-open it.",
             ))
+
+    # 7. audio_loopback (optional passive live loopback / exclusive ASIO check)
+    steps.append(_audio_loopback_step(
+        test_audio_loopback=bool(test_audio_loopback),
+        instances=instances,
+        bridge_live=bridge_live,
+        backends=backends,
+    ))
 
     ok = not any(s["status"] == "fail" for s in steps)
     counts = {st: sum(1 for s in steps if s["status"] == st) for st in ("pass", "warn", "fail", "skipped")}

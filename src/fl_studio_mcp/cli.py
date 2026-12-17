@@ -737,10 +737,14 @@ _SELF_TEST_TAGS = {
 }
 
 
-def _run_doctor_self_test() -> int:
+def _run_doctor_self_test(*, test_audio_loopback: bool = False) -> int:
     from . import setup_service
 
-    report = setup_service.setup_self_test()
+    report = (
+        setup_service.setup_self_test(test_audio_loopback=True)
+        if test_audio_loopback
+        else setup_service.setup_self_test()
+    )
     print("Live self-test")
     any_failed = False
     for step in report.get("steps") or []:
@@ -796,10 +800,10 @@ def cmd_doctor(a: argparse.Namespace) -> int:
                     _ok(f"updated macOS reg.xml controller assignment for '{port}'")
             else:
                 _info("Close FL Studio and re-run `flmcp doctor --fix` to update macOS reg.xml, or reload scripts in FL.")
-    if getattr(a, "self_test", False):
+    if getattr(a, "self_test", False) or getattr(a, "audio", False):
         if a.fix:
             print()
-        return _run_doctor_self_test()
+        return _run_doctor_self_test(test_audio_loopback=bool(getattr(a, "audio", False)))
     print("Files")
     bdir = paths.bridge_dir()
     installed = bdir / BRIDGE_SCRIPT
@@ -1033,6 +1037,8 @@ def main(argv: list[str] | None = None) -> int | None:
     p.add_argument("--install-loopmidi", action="store_true", help="with --fix, install loopMIDI via winget")
     p.add_argument("--self-test", action="store_true",
                    help="run a non-destructive end-to-end live self-test checklist")
+    p.add_argument("--audio", action="store_true",
+                   help="with --self-test (or standalone), also verify live FL audio loopback / exclusive ASIO")
     p.set_defaults(func=cmd_doctor)
 
     p = sub.add_parser("config", help="print MCP client config snippets")

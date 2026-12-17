@@ -3,7 +3,8 @@ from unittest.mock import Mock
 
 import pytest
 
-from fl_studio_mcp import midi_wake as wake
+from fl_studio_mcp import bridge_client, midi_wake as wake, server
+from fl_studio_mcp.tools import meta
 
 
 @pytest.fixture
@@ -94,14 +95,12 @@ def test_virtual_source_fallback_override_and_lifecycle(mac, monkeypatch, config
     assert midi.MIDIEndpointDispose.call_count == midi.MIDIClientDispose.call_count == 1
 
 
-def test_bridge_holds_virtual_source_until_closed(mac, monkeypatch, tmp_path):
-    from fl_studio_mcp.bridge_client import BridgeClient
-    from fl_studio_mcp.tools import meta
+def test_bridge_holds_virtual_source_until_closed(tmp_path, mac, monkeypatch):
     from test_fl_windows import Registrar
 
     midi, _ = mac
     monkeypatch.setenv("FLMCP_MIDI_PORT", "virtual")
-    client = BridgeClient(bridge_dir=tmp_path)
+    client = bridge_client.BridgeClient(bridge_dir=tmp_path)
     client.prepare_wake()
     sender = client._wake_sender
     assert sender() and client._wake_sender is sender
@@ -120,8 +119,6 @@ def test_bridge_holds_virtual_source_until_closed(mac, monkeypatch, tmp_path):
 
 
 def test_bridge_reconnect_rediscovers_external_destination(tmp_path, monkeypatch):
-    from fl_studio_mcp import bridge_client
-
     discover = Mock(side_effect=[Mock(), Mock()])
     monkeypatch.setattr(bridge_client, "find_wake_sender", discover)
     client = bridge_client.BridgeClient(bridge_dir=tmp_path)
@@ -130,9 +127,7 @@ def test_bridge_reconnect_rediscovers_external_destination(tmp_path, monkeypatch
     assert client._wake_sender is not original and discover.call_count == 2
 
 
-def test_stdio_server_publishes_virtual_source_before_run(mac, monkeypatch, tmp_path):
-    from fl_studio_mcp import bridge_client, server
-
+def test_stdio_server_publishes_virtual_source_before_run(tmp_path, mac, monkeypatch):
     midi, _ = mac
     monkeypatch.setenv("FLMCP_MIDI_PORT", "virtual")
     client = bridge_client.BridgeClient(bridge_dir=tmp_path)

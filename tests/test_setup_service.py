@@ -332,6 +332,7 @@ def test_setup_self_test_when_fl_closed_and_when_live(fl, monkeypatch):
         "capture_backend",
         "patch_mine",
         "piano_roll_diagnostics",
+        "audio_loopback",
     ]
     by_name = {s["name"]: s for s in closed["steps"]}
     assert by_name["bridge_files"]["status"] == "pass"
@@ -340,6 +341,8 @@ def test_setup_self_test_when_fl_closed_and_when_live(fl, monkeypatch):
     assert by_name["capture_backend"]["status"] == "pass"
     assert by_name["patch_mine"]["status"] == "pass"
     assert by_name["piano_roll_diagnostics"]["status"] == "skipped"
+    assert by_name["audio_loopback"]["status"] == "skipped"
+    assert by_name["audio_loopback"]["details"]["classification"] == "skipped"
     assert closed["next_steps"]
 
     # 2) FL running + live ping + Piano Roll visible -> all 6 steps pass.
@@ -377,7 +380,8 @@ def test_setup_self_test_when_fl_closed_and_when_live(fl, monkeypatch):
     json.dumps(live)
     assert live["ok"] is True
     live_steps = {s["name"]: s for s in live["steps"]}
-    assert all(s["status"] == "pass" for s in live["steps"])
+    assert all(s["status"] == "pass" for s in live["steps"] if s["name"] != "audio_loopback")
+    assert live_steps["audio_loopback"]["status"] == "skipped"
     assert live_steps["bridge_ping"]["details"]["fl_version"] == "26.2.0"
     assert live_steps["bridge_ping"]["details"]["api_version"] == 45
     assert live_steps["bridge_ping"]["details"]["version_matches"] is True
@@ -451,7 +455,8 @@ def test_setup_self_test_when_fl_closed_and_when_live(fl, monkeypatch):
     )
     mac_res = setup_service.setup_self_test()
     assert mac_res["ok"] is True
-    assert all(s["status"] == "pass" for s in mac_res["steps"])
+    assert all(s["status"] == "pass" for s in mac_res["steps"] if s["name"] != "audio_loopback")
+    assert next(s for s in mac_res["steps"] if s["name"] == "audio_loopback")["status"] == "skipped"
 
 
 def test_setup_fix_index_factory_patches_opt_in_and_graceful_skip(fl, monkeypatch):
@@ -706,3 +711,353 @@ def test_self_test_caption_missing_warning_and_fs_probe_oserror(fl, monkeypatch)
     assert rep_err["ok"] is False
     bf_step = next(s for s in rep_err["steps"] if s["name"] == "bridge_files")
     assert bf_step["status"] == "fail" and "denied" in bf_step["summary"]
+
+
+def _wire_live_self_test(fl, monkeypatch, *, platform: str = "win32", ping_error: Exception | None = None):
+    """Prepare a live 6-step environment so Step 7 (`audio_loopback`) scenarios can be tested cleanly."""
+    from fl_studio_mcp import bridge_client, fl_windows
+
+    cli.install_fl_files()
+    monkeypatch.setattr(sys, "platform", platform)
+    fl.running = 1
+
+    class FakeBridge:
+        def ping(self):
+            if ping_error is not None:
+                raise ping_error
+            return {"ok": True, "bridge_version": __version__, "fl_version": "26.2.0", "api_version": 45}
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(bridge_client, "BridgeClient", lambda **kw: FakeBridge())
+    if platform == "win32":
+        fl.outputs = ["fLMCP"]
+        monkeypatch.setattr(setup_service, "is_loopmidi_running", lambda: True)
+        monkeypatch.setattr(
+            setup_service,
+            "capture_backends",
+            lambda: {
+                "platform": "win32",
+                "wasapi_process": {"available": True, "windows_build": 26100, "min_build": 19041},
+                "wasapi_loopback": {"available": True},
+            },
+        )
+        monkeypatch.setattr(
+            fl_windows,
+            "piano_roll_trigger_diagnostics",
+            lambda: {
+                "platform": "win32",
+                "fl_window_found": True,
+                "piano_roll_visible": True,
+                "caption_found": True,
+                "caption_height": 23,
+                "dpi": 96,
+                "open_dialogs": [],
+                "can_trigger": True,
+            },
+        )
+    else:
+        fl.outputs = ["IAC Bus 1"]
+        monkeypatch.setattr(
+            setup_service,
+            "capture_backends",
+            lambda: {
+                "platform": "darwin",
+                "coreaudio_tap": {"available": True},
+                "input": {"available": True},
+            },
+        )
+        monkeypatch.setattr(
+            fl_windows,
+            "piano_roll_trigger_diagnostics",
+            lambda: {
+                "platform": "darwin",
+                "fl_window_found": True,
+                "piano_roll_visible": True,
+                "accessibility_trusted": True,
+                "fl_frontmost": True,
+                "frontmost_app": "FL Studio",
+                "open_dialogs": [],
+                "can_trigger": True,
+            },
+        )
+
+
+def _step7(report: dict) -> dict:
+    return next(s for s in report["steps"] if s["name"] == "audio_loopback")
+
+
+def test_self_test_audio_loopback_prerequisites(fl, monkeypatch):
+    """Step 7 covers skipped default, missing_audio_extra, fl_not_running, and no_backend."""
+    from fl_studio_mcp import live_audio
+
+    _wire_live_self_test(fl, monkeypatch, platform="win32")
+    monkeypatch.setattr(
+        live_audio,
+        "capture_live",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("capture_live must not be called")),
+    )
+
+    # 1) Default (test_audio_loopback=False): skipped, 6-step ok=True preserved.
+    default_rep = setup_service.setup_self_test()
+    json.dumps(default_rep)
+    assert default_rep["ok"] is True
+    s7 = _step7(default_rep)
+    assert s7["status"] == "skipped"
+    assert s7["details"]["classification"] == "skipped"
+    assert "test_audio_loopback=True" in s7["summary"]
+    assert "hint" not in s7
+
+    # 2) Missing [audio] extra (numpy/soundfile).
+    monkeypatch.setattr(cli, "audio_extra_status", lambda modules=None: {m: m != "soundfile" for m in modules})
+    rep_missing = setup_service.setup_self_test(test_audio_loopback=True)
+    json.dumps(rep_missing)
+    assert rep_missing["ok"] is True
+    s7 = _step7(rep_missing)
+    assert s7["status"] == "warn"
+    assert s7["details"]["classification"] == "missing_audio_extra"
+    assert s7["details"]["missing"] == ["soundfile"]
+    assert 'pip install "flmcp-studio[audio]"' in s7["hint"]
+    assert "flmcp-audio.mcpb" in s7["hint"]
+
+    # Restore audio extra for remaining prerequisite checks.
+    monkeypatch.setattr(cli, "audio_extra_status", lambda modules=None: {m: True for m in modules})
+
+    # 3a) FL Studio closed -> fl_not_running.
+    fl.running = 0
+    rep_closed = setup_service.setup_self_test(test_audio_loopback=True)
+    s7 = _step7(rep_closed)
+    assert s7["status"] == "warn"
+    assert s7["details"]["classification"] == "fl_not_running"
+    assert "Play" in s7["hint"]
+
+    # 3b) FL Studio running but bridge ping failed -> fl_not_running.
+    _wire_live_self_test(fl, monkeypatch, platform="win32", ping_error=RuntimeError("bridge unavailable"))
+    rep_ping_fail = setup_service.setup_self_test(test_audio_loopback=True)
+    s7 = _step7(rep_ping_fail)
+    assert s7["status"] == "warn"
+    assert s7["details"]["classification"] == "fl_not_running"
+
+    # 4a) Windows without wasapi_process -> no_backend (even if endpoint wasapi_loopback exists).
+    _wire_live_self_test(fl, monkeypatch, platform="win32")
+    monkeypatch.setattr(
+        setup_service,
+        "capture_backends",
+        lambda: {
+            "platform": "win32",
+            "wasapi_process": {"available": False, "windows_build": 18363, "min_build": 19041},
+            "wasapi_loopback": {"available": True},
+        },
+    )
+    rep_no_win = setup_service.setup_self_test(test_audio_loopback=True)
+    s7 = _step7(rep_no_win)
+    assert s7["status"] == "warn"
+    assert s7["details"]["classification"] == "no_backend"
+    assert "Windows 10 2004+" in s7["hint"] and "WASAPI process loopback" in s7["hint"]
+
+    # 4b) macOS without coreaudio_tap -> no_backend (even if input fallback exists).
+    _wire_live_self_test(fl, monkeypatch, platform="darwin")
+    monkeypatch.setattr(
+        setup_service,
+        "capture_backends",
+        lambda: {
+            "platform": "darwin",
+            "coreaudio_tap": {"available": False},
+            "input": {"available": True},
+        },
+    )
+    rep_no_mac = setup_service.setup_self_test(test_audio_loopback=True)
+    s7 = _step7(rep_no_mac)
+    assert s7["status"] == "warn"
+    assert s7["details"]["classification"] == "no_backend"
+    assert "macOS 14.2+" in s7["hint"] and "BlackHole" in s7["hint"]
+
+
+def test_self_test_audio_loopback_audible_silence_and_errors(fl, tmp_path, monkeypatch):
+    """Step 7 covers audible pass, silent_possible_asio (Win), silent_or_permission (macOS), and exceptions."""
+    from fl_studio_mcp import live_audio
+
+    _wire_live_self_test(fl, monkeypatch, platform="win32")
+
+    # 1) Audible live capture -> pass, cleans up temporary WAV file.
+    calls = []
+    tmp_wav = tmp_path / "flmcp-live-test.wav"
+    tmp_wav.write_bytes(b"RIFFtest")
+
+    def fake_audible(seconds, **kw):
+        calls.append((seconds, kw))
+        return {
+            "ok": True,
+            "backend": "wasapi_process_loopback",
+            "isolated": True,
+            "path": str(tmp_wav),
+            "temporary": True,
+            "capture_provenance": {
+                "backend": "wasapi_process_loopback",
+                "isolated_to_fl": True,
+                "signal_quality": {"rms_db": -16.2, "peak_db": -8.4, "silence_ratio": 0.0, "usable": True},
+            },
+        }
+
+    monkeypatch.setattr(live_audio, "capture_live", fake_audible)
+    rep_ok = setup_service.setup_self_test(test_audio_loopback=True)
+    json.dumps(rep_ok)
+    assert rep_ok["ok"] is True
+    assert calls == [(0.6, {"strict_fl_only": True})]
+    assert not tmp_wav.exists()  # temporary WAV cleaned up
+    s7 = _step7(rep_ok)
+    assert s7["status"] == "pass"
+    assert s7["details"]["classification"] == "audible"
+    assert s7["details"]["backend"] == "wasapi_process_loopback"
+    assert s7["details"]["peak_db"] == -8.4
+    assert s7["details"]["source_isolated"] is True
+
+    # 2) Windows silence (both peak_db=None and peak_db=-60.0 boundary) -> silent_possible_asio.
+    for silent_peak in (None, -60.0):
+        monkeypatch.setattr(
+            live_audio,
+            "capture_live",
+            lambda _s, _p=silent_peak, **_kw: {
+                "ok": True,
+                "backend": "wasapi_process_loopback",
+                "isolated": True,
+                "silent_capture": True,
+                "capture_provenance": {
+                    "backend": "wasapi_process_loopback",
+                    "isolated_to_fl": True,
+                    "signal_quality": {"rms_db": None, "peak_db": _p, "silence_ratio": 1.0, "usable": False},
+                },
+            },
+        )
+        rep_win_silent = setup_service.setup_self_test(test_audio_loopback=True)
+        assert rep_win_silent["ok"] is True
+        s7 = _step7(rep_win_silent)
+        assert s7["status"] == "warn"
+        assert s7["details"]["classification"] == "silent_possible_asio"
+        assert "FL Studio ASIO" in s7["hint"]
+        assert "Options -> Audio Settings -> Device" in s7["hint"]
+        assert "Focusrite" in s7["hint"]
+
+    # 3) macOS silence -> silent_or_permission.
+    _wire_live_self_test(fl, monkeypatch, platform="darwin")
+    monkeypatch.setattr(
+        live_audio,
+        "capture_live",
+        lambda _s, **_kw: {
+            "ok": True,
+            "backend": "coreaudio_tap",
+            "isolated_pid": 4242,
+            "silent_capture": True,
+            "capture_provenance": {
+                "backend": "coreaudio_tap",
+                "isolated_to_fl": True,
+                "signal_quality": {"rms_db": None, "peak_db": -72.5, "silence_ratio": 1.0, "usable": False},
+            },
+        },
+    )
+    rep_mac_silent = setup_service.setup_self_test(test_audio_loopback=True)
+    assert rep_mac_silent["ok"] is True
+    s7 = _step7(rep_mac_silent)
+    assert s7["status"] == "warn"
+    assert s7["details"]["classification"] == "silent_or_permission"
+    assert "Screen & System Audio Recording" in s7["hint"]
+    assert "BlackHole" in s7["hint"]
+
+    # 4) Permission exception on macOS -> permission_needed (never raises).
+    monkeypatch.setattr(
+        live_audio,
+        "capture_live",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            RuntimeError(
+                "CoreAudio Process Tap timed out — approve the macOS 'System Audio Recording Only' permission"
+            )
+        ),
+    )
+    rep_perm = setup_service.setup_self_test(test_audio_loopback=True, timeout=2.0)
+    assert rep_perm["ok"] is True
+    s7 = _step7(rep_perm)
+    assert s7["status"] == "warn"
+    assert s7["details"]["classification"] == "permission_needed"
+    assert "Screen & System Audio Recording" in s7["hint"]
+
+    # Explicit PermissionError also classifies as permission_needed.
+    monkeypatch.setattr(
+        live_audio,
+        "capture_live",
+        lambda *_a, **_kw: (_ for _ in ()).throw(PermissionError("Screen Recording denied")),
+    )
+    rep_perm2 = setup_service.setup_self_test(test_audio_loopback=True)
+    assert _step7(rep_perm2)["details"]["classification"] == "permission_needed"
+
+    # 5) WASAPI / ASIO exception on Windows -> capture_error with FL Studio ASIO remediation (never raises).
+    _wire_live_self_test(fl, monkeypatch, platform="win32")
+    monkeypatch.setattr(
+        live_audio,
+        "capture_live",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            RuntimeError("FL-only WASAPI process loopback failed: exclusive ASIO device")
+        ),
+    )
+    rep_err = setup_service.setup_self_test(test_audio_loopback=True)
+    assert rep_err["ok"] is True
+    s7 = _step7(rep_err)
+    assert s7["status"] == "warn"
+    assert s7["details"]["classification"] == "capture_error"
+    assert "FL Studio ASIO" in s7["hint"]
+
+
+def test_doctor_self_test_audio_cli_wiring(monkeypatch, capsys):
+    """`flmcp doctor --self-test --audio` and `flmcp doctor --audio` forward test_audio_loopback=True."""
+    calls: list[dict] = []
+
+    def fake_self_test(**kw):
+        calls.append(dict(kw))
+        audio_on = bool(kw.get("test_audio_loopback"))
+        step7 = (
+            {
+                "name": "audio_loopback",
+                "status": "warn",
+                "summary": "Captured silence via wasapi_process_loopback — FL may be stopped or using exclusive ASIO",
+                "details": {"classification": "silent_possible_asio"},
+                "hint": "Switch FL's Options -> Audio Settings -> Device to 'FL Studio ASIO'.",
+            }
+            if audio_on
+            else {
+                "name": "audio_loopback",
+                "status": "skipped",
+                "summary": "Skipped (pass test_audio_loopback=True / --audio to verify live FL audio loopback)",
+                "details": {"classification": "skipped"},
+            }
+        )
+        return {
+            "ok": True,
+            "summary": "Self-test passed (6 pass, 1 warn, 0 skipped)" if audio_on else "Self-test passed (6 pass, 0 warn, 1 skipped)",
+            "steps": [
+                {"name": "bridge_files", "status": "pass", "summary": "scripts up to date"},
+                step7,
+            ],
+            "next_steps": [step7["hint"]] if audio_on else ["All live checks passed."],
+        }
+
+    monkeypatch.setattr(setup_service, "setup_self_test", fake_self_test)
+
+    # Without --audio: setup_self_test called with no args, Step 7 displayed as [skip].
+    assert cli.main(["doctor", "--self-test"]) == 0
+    out_default = capsys.readouterr().out
+    assert calls[-1] == {}
+    assert "[skip] audio_loopback:" in out_default
+
+    # With --self-test --audio: forwards test_audio_loopback=True and displays Step 7 + hint.
+    assert cli.main(["doctor", "--self-test", "--audio"]) == 0
+    out_audio = capsys.readouterr().out
+    assert calls[-1] == {"test_audio_loopback": True}
+    assert "[warn] audio_loopback:" in out_audio
+    assert "FL Studio ASIO" in out_audio
+
+    # With --audio alone: also runs setup_self_test(test_audio_loopback=True) cleanly.
+    assert cli.main(["doctor", "--audio"]) == 0
+    out_standalone = capsys.readouterr().out
+    assert calls[-1] == {"test_audio_loopback": True}
+    assert "Live self-test" in out_standalone
+    assert "[warn] audio_loopback:" in out_standalone
