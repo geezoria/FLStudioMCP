@@ -53,6 +53,8 @@ EXPECTED_PROJECT_TOOLS = (
     "project_midi_to_flp",
     "project_arrange_song",
     "project_style_dna",
+    "project_sync_status",
+    "project_sync_handoff",
 )
 
 
@@ -134,9 +136,9 @@ def test_tools_project_is_package_with_submodules_under_600_loc():
         assert loc < 600, f"{py_file.name} has {loc} LOC (must be < 600)"
 
 
-def test_project_registers_exact_33_tools_in_canonical_order():
+def test_project_registers_exact_35_tools_in_canonical_order():
     reg = _register_project()
-    assert len(reg.order) == 33
+    assert len(reg.order) == 35
     assert tuple(reg.order) == EXPECTED_PROJECT_TOOLS
     assert tuple(project_tools._TOOL_ORDER) == EXPECTED_PROJECT_TOOLS
 
@@ -226,6 +228,7 @@ def test_packages_export_all_legacy_symbols():
         "mcp_ux",
         "job_manager",
         "project_memory",
+        "project_sync",
         "song_arranger",
         "session_console",
         "path_guard",

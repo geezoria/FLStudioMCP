@@ -55,10 +55,11 @@ OFFLINE_NON_BLOCKING_TOOLS: frozenset[str] = frozenset({
     "audio_synthesize_oneshot",
     "audio_transcribe_drums",
     "audio_extract_structure",
+    "audio_musical_critique",
     # Local Patch Mine SQLite / preset disk indexing & search
     "plugin_patch_mine_index",
     "plugin_patch_mine_search",
-    # Offline FLP inspection, diffing, compilation, versions, memory & Style DNA
+    # Offline FLP inspection, diffing, compilation, versions, sync status, memory & Style DNA
     "project_inspect_flp",
     "project_audit_flp",
     "project_diff_flp",
@@ -68,6 +69,7 @@ OFFLINE_NON_BLOCKING_TOOLS: frozenset[str] = frozenset({
     "project_midi_to_flp",
     "project_versions",
     "project_version_diff",
+    "project_sync_status",
     # `project_memory_get` is non-blocking only with `auto_populate=False`: its default
     # auto-population reads the live FL project (see `_is_non_blocking_memory_get`).
     "project_memory_update",
@@ -235,7 +237,7 @@ def _configure_durable_state() -> bool:
     """
     global _DURABLE_STATE_CONFIG
     with _DURABLE_STATE_LOCK:
-        from . import flp_transaction, job_manager, variations
+        from . import flp_transaction, job_manager, project_sync, variations
         from .tools import project as project_tools
 
         if not state_store.env_requests_persistence():
@@ -244,11 +246,13 @@ def _configure_durable_state() -> bool:
                 bool(getattr(project_tools._TX_MANAGER, "_persist_pending", False))
                 or bool(getattr(variations._STORE, "_persist", False))
                 or bool(getattr(job_manager._default, "_persist", False))
+                or bool(getattr(project_sync._default, "_persist", False))
             )
             if was_persisting or any_persisting:
                 variations.configure_takes_store(persist=False)
                 job_manager.configure_job_manager(persist=False)
                 project_tools._TX_MANAGER = flp_transaction.default_manager(persist_pending=False)
+                project_sync.configure_sync_tracker(persist=False)
             _DURABLE_STATE_CONFIG = (False, None)
             return False
 
@@ -256,6 +260,7 @@ def _configure_durable_state() -> bool:
         tx_mgr = project_tools._TX_MANAGER
         takes_store = variations._STORE
         jobs_mgr = job_manager._default
+        sync_tracker = project_sync._default
 
         if (
             _DURABLE_STATE_CONFIG == (True, target_dir)
@@ -269,6 +274,9 @@ def _configure_durable_state() -> bool:
             and not bool(getattr(jobs_mgr, "_closed", False))
             and bool(getattr(jobs_mgr, "_persist", False))
             and getattr(jobs_mgr, "_state_dir", None) == target_dir
+            and sync_tracker is not None
+            and bool(getattr(sync_tracker, "_persist", False))
+            and getattr(sync_tracker, "_state_dir", None) == target_dir
         ):
             return True
 
@@ -278,6 +286,7 @@ def _configure_durable_state() -> bool:
             persist_pending=True,
             state_dir=target_dir,
         )
+        project_sync.configure_sync_tracker(persist=True, state_dir=target_dir)
         _DURABLE_STATE_CONFIG = (True, target_dir)
         return True
 
@@ -519,14 +528,18 @@ def build_app() -> MCPServer:
             "`ui://flmcp/session-console`).\n\n"
             "v1.1/v1.2: `fl_ping` also returns a `capabilities` report; diagnose, repair or live self-test "
             "the install from chat with `fl_setup` (`check`, `fix`, `install_bridge`, `update_bridge`, "
-            "`self_test`; `dry_run=true` previews). Audio tools attach rich media (images, short audio clips) "
-            "and the Session Console plays A/B audio. Long jobs run in the background: poll `fl_job_list` / "
-            "`fl_job_status`, wait with `fl_job_result`, stop with `fl_job_cancel`. Variation batches produce "
-            "takes: list them with `fl_take_list`, resolve with `fl_take_keep` / `fl_take_discard` (in "
-            "compact mode these are `fl_project` actions `setup`, `job_*`, `take_*`). Read `fl://profile` "
-            "(Producer Style DNA, build it with `fl_flp(action='style_dna')` / `project_style_dna`) and "
-            "`fl://telemetry` (loudness/energy plus jobs). Offline FLP edits via `fl_flp` support linked "
-            "automation clips and mixer routing; also see `mixer_balance`, `mixer_bounce_stems`, "
+            "`self_test`; pass `fl_setup(action='self_test', test_audio_loopback=True)` to also verify "
+            "live FL audio loopback; `dry_run=true` previews). Audio tools attach rich media (images, short "
+            "audio clips) and the Session Console plays A/B audio. Long jobs run in the background: poll "
+            "`fl_job_list` / `fl_job_status`, wait with `fl_job_result`, stop with `fl_job_cancel`. Variation "
+            "batches produce takes: list them with `fl_take_list`, resolve with `fl_take_keep` / "
+            "`fl_take_discard` (in compact mode these are `fl_project` actions `setup`, `job_*`, `take_*`). "
+            "Read `fl://profile` (Producer Style DNA, build it with `fl_flp(action='style_dna')` / "
+            "`project_style_dna`) and `fl://telemetry` (loudness/energy plus jobs). Coordinate Live FL <-> "
+            "Offline `.flp` edits with `fl_flp(action='sync_status'/'sync_handoff')`, sculpt loaded synths/FX "
+            "semantically with `plugin_semantic_map` / `plugin_shape_sound`, and run musical/rhythmic critiques "
+            "with `mixer_critique_mix` / `audio_musical_critique`. Offline FLP edits via `fl_flp` support "
+            "linked automation clips and mixer routing; also see `mixer_balance`, `mixer_bounce_stems`, "
             "`mixer_vocal_chain`, `project_midi_to_flp`, `project_arrange_song` and `audio_build_kit`."
         ),
         middleware=[serialize_fl_calls],

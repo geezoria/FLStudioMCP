@@ -1,18 +1,20 @@
 """Offline FLP inspection, auditing, diffing, building, arranging, automation,
-MIDI-to-FLP compilation, and blueprint song arrangement tools."""
+MIDI-to-FLP compilation, blueprint song arrangement, and Live <-> Offline sync tools."""
 
 from __future__ import annotations
 
 import inspect
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from pydantic import Field
 
 from ._helpers import _mod, _pkg, get_tx_manager
 
+_SYNC_HANDOFF_MODES = frozenset({"status", "save_and_prepare", "reload_after_edit", "mark_reloaded"})
+
 
 def register(tools: Any) -> None:
-    """Register the 8 offline FLP inspection, build, MIDI, automation, and arrangement tools."""
+    """Register the 10 offline FLP inspection, build, MIDI, automation, arrangement, and sync tools."""
 
     @tools.read("Inspect Saved FL Studio Project")
     def project_inspect_flp(
@@ -77,46 +79,16 @@ def register(tools: Any) -> None:
 
     @tools.write("Arrange Playlist in Saved FLP", destructive=True)
     def project_flp_arrange(
-        source_path: Annotated[
-            str,
-            Field(description="Path to an existing saved `.flp` project file (read-only input; never overwritten in place)."),
-        ],
-        output_path: Annotated[
-            str | None,
-            Field(description="Destination `.flp` path for the patched copy (must differ from `source_path`). Omit to write `<stem>_arranged.flp` beside the source."),
-        ] = None,
-        placements: Annotated[
-            list[dict[str, Any]] | None,
-            Field(description="List of pattern clip objects: `pattern` (1-based int), `track` (1-based Playlist lane, default 1), `start_bar` (1-based float) or `position_ticks`, `length_bars` or `length_ticks`, plus optional `repeat` (1–512) and `step_bars`/`step_ticks`."),
-        ] = None,
-        markers: Annotated[
-            list[dict[str, Any]] | None,
-            Field(description="Optional list of timeline markers: `name` (str), `bar` (1-based float) or `position_ticks`, plus optional time-signature `numerator` (1–32) and `denominator` (power of 2)."),
-        ] = None,
-        track_names: Annotated[
-            dict[str, str] | None,
-            Field(description="Optional mapping of 1-based Playlist track index string (e.g. `'1'`) to replacement track label."),
-        ] = None,
-        arrangement_index: Annotated[
-            int,
-            Field(description="0-based arrangement index to patch inside the `.flp` (default 0, the primary arrangement)."),
-        ] = 0,
-        beats_per_bar: Annotated[
-            float,
-            Field(description="Quarter-note beats per bar used when converting `start_bar`/`length_bars`/`bar` into project ticks (default 4.0 for 4/4)."),
-        ] = 4.0,
-        replace_clips: Annotated[
-            bool,
-            Field(description="If True, replace existing clips in the target arrangement with `placements`; False (default) appends to existing clips."),
-        ] = False,
-        overwrite: Annotated[
-            bool,
-            Field(description="If True, allow replacing an existing `output_path` file (still refuses overwriting `source_path`). Default False."),
-        ] = False,
-        dry_run: Annotated[
-            bool,
-            Field(description="If True (default), validate and round-trip verify the patched `.flp` in memory without writing to disk; set False to publish atomically."),
-        ] = True,
+        source_path: Annotated[str, Field(description="Path to an existing saved `.flp` project file (read-only input; never overwritten in place).")],
+        output_path: Annotated[str | None, Field(description="Destination `.flp` path for the patched copy (must differ from `source_path`). Omit to write `<stem>_arranged.flp` beside the source.")] = None,
+        placements: Annotated[list[dict[str, Any]] | None, Field(description="List of pattern clip objects: `pattern` (1-based int), `track` (1-based Playlist lane, default 1), `start_bar` (1-based float) or `position_ticks`, `length_bars` or `length_ticks`, plus optional `repeat` (1–512) and `step_bars`/`step_ticks`.")] = None,
+        markers: Annotated[list[dict[str, Any]] | None, Field(description="Optional list of timeline markers: `name` (str), `bar` (1-based float) or `position_ticks`, plus optional time-signature `numerator` (1–32) and `denominator` (power of 2).")] = None,
+        track_names: Annotated[dict[str, str] | None, Field(description="Optional mapping of 1-based Playlist track index string (e.g. `'1'`) to replacement track label.")] = None,
+        arrangement_index: Annotated[int, Field(description="0-based arrangement index to patch inside the `.flp` (default 0, the primary arrangement).")] = 0,
+        beats_per_bar: Annotated[float, Field(description="Quarter-note beats per bar used when converting `start_bar`/`length_bars`/`bar` into project ticks (default 4.0 for 4/4).")] = 4.0,
+        replace_clips: Annotated[bool, Field(description="If True, replace existing clips in the target arrangement with `placements`; False (default) appends to existing clips.")] = False,
+        overwrite: Annotated[bool, Field(description="If True, allow replacing an existing `output_path` file (still refuses overwriting `source_path`). Default False.")] = False,
+        dry_run: Annotated[bool, Field(description="If True (default), validate and round-trip verify the patched `.flp` in memory without writing to disk; set False to publish atomically.")] = True,
     ) -> dict[str, Any]:
         """Place pattern clips, timeline markers, and Playlist track names offline in a copy of a saved `.flp` project (copy-on-write).
 
@@ -129,113 +101,42 @@ def register(tools: Any) -> None:
         pkg = _pkg()
         pkg.path_guard.guard_path(source_path, mode="read", purpose="source project", allow_missing=True)
         output_path = pkg._guard_optional_path(output_path, mode="write", purpose="output project")
-        return _mod("flp_writer").arrange_flp(
-            source_path,
-            output_path,
-            placements=placements,
-            markers=markers,
-            track_names=track_names,
-            arrangement_index=arrangement_index,
-            beats_per_bar=beats_per_bar,
-            replace_clips=replace_clips,
-            overwrite=overwrite,
-            dry_run=dry_run,
+        res = _mod("flp_writer").arrange_flp(
+            source_path, output_path, placements=placements, markers=markers,
+            track_names=track_names, arrangement_index=arrangement_index,
+            beats_per_bar=beats_per_bar, replace_clips=replace_clips,
+            overwrite=overwrite, dry_run=dry_run,
         )
+        if not dry_run and isinstance(res, dict) and res.get("ok"):
+            out = res.get("output_path") or res.get("path") or output_path
+            pkg._safe_record_disk_commit(out, summary="Arranged FLP playlist", source="flp_arrange")
+        return res
 
     @tools.write("Compile or Enrich FLP Project Offline", destructive=True)
     def project_flp_build(
-        output_path: Annotated[
-            str,
-            Field(description="Destination `.flp` file path to write (must end with `.flp` and differ from `source_path` if supplied)."),
-        ],
-        source_path: Annotated[
-            str | None,
-            Field(description="Optional existing `.flp` project to enrich copy-on-write (preserving untouched chunks verbatim). Omit to compile a brand-new standalone FL Studio 26 `.flp` from scratch."),
-        ] = None,
-        tempo: Annotated[
-            float | None,
-            Field(description="Project tempo in BPM (10–999; default 128.0 when compiling from scratch, or preserve source tempo when enriching)."),
-        ] = None,
-        title: Annotated[
-            str | None,
-            Field(description="Optional project title metadata written into the `.flp`."),
-        ] = None,
-        author: Annotated[
-            str | None,
-            Field(description="Optional project author metadata written into the `.flp`."),
-        ] = None,
-        genre: Annotated[
-            str | None,
-            Field(description="Optional project genre metadata written into the `.flp`."),
-        ] = None,
-        channels: Annotated[
-            list[dict[str, Any]] | None,
-            Field(description="List of Channel Rack channel specs to add: `name`, `kind` ('sampler'|'generator'|'audio_clip'|'automation_clip'), optional `sample_path` (local WAV path), `plugin` (e.g. '3x Osc', 'FLEX', 'Sytrus', 'FPC'), Patch Mine `patch_path` / `patch_graft` (real `.fst`/`.flp` binary state), `points` (for `automation_clip`), `mixer_track` (0..500), and `color` ('#RRGGBB' or named color)."),
-        ] = None,
-        patterns: Annotated[
-            list[dict[str, Any]] | None,
-            Field(description="List of pattern specs with real binary notes: `index` (1-based), optional `name`, and `notes` list (`channel` 0-based, `midi` 0..127, `start_bar`/`position_ticks`, `length_bars`/`length_ticks`, optional `velocity`, `pan`, `color`, `slide`, `porta`, `muted`)."),
-        ] = None,
-        sections: Annotated[
-            list[dict[str, Any]] | None,
-            Field(description="Optional high-level song arrangement sections (e.g. `[{'name': 'Intro', 'bars': 8, 'patterns': [1, 2]}, {'name': 'Drop', 'bars': 16, 'patterns': [1, 2, 3]}]`) automatically expanded into stacked Playlist clips and timeline markers."),
-        ] = None,
-        placements: Annotated[
-            list[dict[str, Any]] | None,
-            Field(description="Optional explicit Playlist pattern clip placements (`pattern`, `track`, `start_bar`/`position_ticks`, `length_bars`/`length_ticks`, optional `repeat`, `step_bars`)."),
-        ] = None,
-        markers: Annotated[
-            list[dict[str, Any]] | None,
-            Field(description="Optional explicit Playlist timeline markers (`name`, `bar`/`position_ticks`, optional `numerator`/`denominator`)."),
-        ] = None,
-        track_names: Annotated[
-            dict[str, str] | None,
-            Field(description="Optional mapping of 1-based Playlist lane index strings (e.g. `'1'`) to labels."),
-        ] = None,
-        mixer_tracks: Annotated[
-            dict[str, str] | None,
-            Field(description="Optional mapping of 0-based Mixer track index strings (e.g. `'1': 'Kick'`, `'2': '808'`) to track names (used when compiling a new `.flp`)."),
-        ] = None,
-        mixer_chains: Annotated[
-            dict[str, Any] | None,
-            Field(description="Optional mapping of 0-based Mixer track index strings (e.g. `'0'` for Master, `'1'` for Insert 1) to a mixer preset `.fst`/`.flp` path, a Patch Mine `extract_mixer_chain_graft` dict, or `{patch_path, source_mixer_track?, allow_newer?}` to graft full FX chains and `ev 225` plugin states."),
-        ] = None,
-        beats_per_bar: Annotated[
-            float | None,
-            Field(description="Quarter-note beats per bar used to convert bar coordinates into ticks. Omit for 4.0 (4/4), or for the bar length of `time_sig_num`/`time_sig_den` when given (7/8 → 3.5)."),
-        ] = None,
-        replace_clips: Annotated[
-            bool,
-            Field(description="When enriching `source_path`, set True to replace existing Playlist clips instead of appending (default False)."),
-        ] = False,
-        overwrite: Annotated[
-            bool,
-            Field(description="If True, allow replacing an existing `output_path` (still refuses overwriting `source_path`). Default False."),
-        ] = False,
-        dry_run: Annotated[
-            bool,
-            Field(description="If True (default), compile and round-trip verify the `.flp` in memory without writing to disk; set False to write atomically."),
-        ] = True,
-        mixer_routes: Annotated[
-            list[dict[str, Any]] | None,
-            Field(description="Optional Mixer routing edits: `[{src, dst, enabled?=True, level?, sidechain?=False}]` with 0-based Mixer track numbers (src 1..500, dst 0 = Master). `level` is a linear send level (0.8 = unity); `sidechain=True` routes at level 0 (sidechain-only); `enabled=False` removes the route. Master can't route out and feedback loops are refused."),
-        ] = None,
-        time_sig_num: Annotated[
-            int | None,
-            Field(description="Optional project time-signature numerator (1–16). Overrides the meter derived from `beats_per_bar`; bars are then counted in this meter."),
-        ] = None,
-        time_sig_den: Annotated[
-            int | None,
-            Field(description="Optional project time-signature denominator (2, 4, 8 or 16). E.g. 7/8 → `time_sig_num=7, time_sig_den=8`."),
-        ] = None,
-        replace_patterns: Annotated[
-            list[dict[str, Any]] | None,
-            Field(description="When enriching `source_path`: rewrite existing patterns in place, `[{index (1-based), notes?, name?}]`. `notes` uses the same fields as `patterns[].notes` and replaces every note (an empty list clears the pattern)."),
-        ] = None,
-        auto_graft_factory: Annotated[
-            bool,
-            Field(description="If True (default), bare `kind='generator'` channels with a `plugin` name automatically graft an installed FL Studio factory `.fst` preset state when available so the compiled `.flp` plays audibly out of the box."),
-        ] = True,
+        output_path: Annotated[str, Field(description="Destination `.flp` file path to write (must end with `.flp` and differ from `source_path` if supplied).")],
+        source_path: Annotated[str | None, Field(description="Optional existing `.flp` project to enrich copy-on-write (preserving untouched chunks verbatim). Omit to compile a brand-new standalone FL Studio 26 `.flp` from scratch.")] = None,
+        tempo: Annotated[float | None, Field(description="Project tempo in BPM (10–999; default 128.0 when compiling from scratch, or preserve source tempo when enriching).")] = None,
+        title: Annotated[str | None, Field(description="Optional project title metadata written into the `.flp`.")] = None,
+        author: Annotated[str | None, Field(description="Optional project author metadata written into the `.flp`.")] = None,
+        genre: Annotated[str | None, Field(description="Optional project genre metadata written into the `.flp`.")] = None,
+        channels: Annotated[list[dict[str, Any]] | None, Field(description="List of Channel Rack channel specs to add: `name`, `kind` ('sampler'|'generator'|'audio_clip'|'automation_clip'), optional `sample_path` (local WAV path), `plugin` (e.g. '3x Osc', 'FLEX', 'Sytrus', 'FPC'), Patch Mine `patch_path` / `patch_graft` (real `.fst`/`.flp` binary state), `points` (for `automation_clip`), `mixer_track` (0..500), and `color` ('#RRGGBB' or named color).")] = None,
+        patterns: Annotated[list[dict[str, Any]] | None, Field(description="List of pattern specs with real binary notes: `index` (1-based), optional `name`, and `notes` list (`channel` 0-based, `midi` 0..127, `start_bar`/`position_ticks`, `length_bars`/`length_ticks`, optional `velocity`, `pan`, `color`, `slide`, `porta`, `muted`).")] = None,
+        sections: Annotated[list[dict[str, Any]] | None, Field(description="Optional high-level song arrangement sections (e.g. `[{'name': 'Intro', 'bars': 8, 'patterns': [1, 2]}, {'name': 'Drop', 'bars': 16, 'patterns': [1, 2, 3]}]`) automatically expanded into stacked Playlist clips and timeline markers.")] = None,
+        placements: Annotated[list[dict[str, Any]] | None, Field(description="Optional explicit Playlist pattern clip placements (`pattern`, `track`, `start_bar`/`position_ticks`, `length_bars`/`length_ticks`, optional `repeat`, `step_bars`).")] = None,
+        markers: Annotated[list[dict[str, Any]] | None, Field(description="Optional explicit Playlist timeline markers (`name`, `bar`/`position_ticks`, optional `numerator`/`denominator`).")] = None,
+        track_names: Annotated[dict[str, str] | None, Field(description="Optional mapping of 1-based Playlist lane index strings (e.g. `'1'`) to labels.")] = None,
+        mixer_tracks: Annotated[dict[str, str] | None, Field(description="Optional mapping of 0-based Mixer track index strings (e.g. `'1': 'Kick'`, `'2': '808'`) to track names (used when compiling a new `.flp`).")] = None,
+        mixer_chains: Annotated[dict[str, Any] | None, Field(description="Optional mapping of 0-based Mixer track index strings (e.g. `'0'` for Master, `'1'` for Insert 1) to a mixer preset `.fst`/`.flp` path, a Patch Mine `extract_mixer_chain_graft` dict, or `{patch_path, source_mixer_track?, allow_newer?}` to graft full FX chains and `ev 225` plugin states.")] = None,
+        beats_per_bar: Annotated[float | None, Field(description="Quarter-note beats per bar used to convert bar coordinates into ticks. Omit for 4.0 (4/4), or for the bar length of `time_sig_num`/`time_sig_den` when given (7/8 → 3.5).")] = None,
+        replace_clips: Annotated[bool, Field(description="When enriching `source_path`, set True to replace existing Playlist clips instead of appending (default False).")] = False,
+        overwrite: Annotated[bool, Field(description="If True, allow replacing an existing `output_path` (still refuses overwriting `source_path`). Default False.")] = False,
+        dry_run: Annotated[bool, Field(description="If True (default), compile and round-trip verify the `.flp` in memory without writing to disk; set False to write atomically.")] = True,
+        mixer_routes: Annotated[list[dict[str, Any]] | None, Field(description="Optional Mixer routing edits: `[{src, dst, enabled?=True, level?, sidechain?=False}]` with 0-based Mixer track numbers (src 1..500, dst 0 = Master). `level` is a linear send level (0.8 = unity); `sidechain=True` routes at level 0 (sidechain-only); `enabled=False` removes the route. Master can't route out and feedback loops are refused.")] = None,
+        time_sig_num: Annotated[int | None, Field(description="Optional project time-signature numerator (1–16). Overrides the meter derived from `beats_per_bar`; bars are then counted in this meter.")] = None,
+        time_sig_den: Annotated[int | None, Field(description="Optional project time-signature denominator (2, 4, 8 or 16). E.g. 7/8 → `time_sig_num=7, time_sig_den=8`.")] = None,
+        replace_patterns: Annotated[list[dict[str, Any]] | None, Field(description="When enriching `source_path`: rewrite existing patterns in place, `[{index (1-based), notes?, name?}]`. `notes` uses the same fields as `patterns[].notes` and replaces every note (an empty list clears the pattern).")] = None,
+        auto_graft_factory: Annotated[bool, Field(description="If True (default), bare `kind='generator'` channels with a `plugin` name automatically graft an installed FL Studio factory `.fst` preset state when available so the compiled `.flp` plays audibly out of the box.")] = True,
     ) -> dict[str, Any]:
         """Compile a complete FL Studio `.flp` project from scratch or enrich an existing `.flp` copy-on-write with channels, local WAV samples, binary pattern notes, mixer routing, and multi-section Playlist arrangements.
 
@@ -255,70 +156,32 @@ def register(tools: Any) -> None:
         source_path = pkg._guard_optional_path(source_path, mode="read", purpose="source project")
         pkg._guard_channel_specs(channels)
         pkg._guard_mixer_chains(mixer_chains)
-        return _mod("flp_builder").build_flp(
-            output_path,
-            source_path=source_path,
-            tempo=tempo,
-            title=title,
-            author=author,
-            genre=genre,
-            channels=channels,
-            patterns=patterns,
-            sections=sections,
-            placements=placements,
-            markers=markers,
-            track_names=track_names,
-            mixer_tracks=mixer_tracks,
-            mixer_chains=mixer_chains,
-            beats_per_bar=beats_per_bar,
-            replace_clips=replace_clips,
-            overwrite=overwrite,
-            dry_run=dry_run,
-            mixer_routes=mixer_routes,
-            time_sig_num=time_sig_num,
-            time_sig_den=time_sig_den,
-            replace_patterns=replace_patterns,
-            auto_graft_factory=auto_graft_factory,
+        res = _mod("flp_builder").build_flp(
+            output_path, source_path=source_path, tempo=tempo, title=title, author=author,
+            genre=genre, channels=channels, patterns=patterns, sections=sections,
+            placements=placements, markers=markers, track_names=track_names,
+            mixer_tracks=mixer_tracks, mixer_chains=mixer_chains, beats_per_bar=beats_per_bar,
+            replace_clips=replace_clips, overwrite=overwrite, dry_run=dry_run,
+            mixer_routes=mixer_routes, time_sig_num=time_sig_num, time_sig_den=time_sig_den,
+            replace_patterns=replace_patterns, auto_graft_factory=auto_graft_factory,
         )
+        if not dry_run and isinstance(res, dict) and res.get("ok"):
+            out = res.get("output_path") or res.get("path") or output_path
+            summary = f"Built FLP ({title})" if title else "Built FLP project"
+            pkg._safe_record_disk_commit(out, summary=summary, source="flp_build")
+        return res
 
     @tools.write("Add FLP Automation Clip", destructive=True)
     def project_flp_add_automation(
-        source_path: Annotated[
-            str,
-            Field(description="Existing saved `.flp` to copy from (never modified)."),
-        ],
-        output_path: Annotated[
-            str,
-            Field(description="Destination `.flp` path; must differ from `source_path`."),
-        ],
-        name: Annotated[
-            str,
-            Field(description="Automation Clip channel name shown in the Channel Rack and Playlist (e.g. 'Filter Sweep')."),
-        ],
-        points: Annotated[
-            list[dict[str, Any]],
-            Field(description="Envelope points in time order: {value 0..1, bar (0-based bars from clip start) or position_beats, tension -1..1 optional, mode optional e.g. 'single_curve', 'hold', 'smooth'}. The last point sets the clip length."),
-        ],
-        start_bar: Annotated[
-            float,
-            Field(description="1-based Playlist bar where the clip starts (default 1.0)."),
-        ] = 1.0,
-        track: Annotated[
-            int,
-            Field(description="1-based Playlist track for the clip (default 1)."),
-        ] = 1,
-        beats_per_bar: Annotated[
-            float,
-            Field(description="Beats per bar for bar-to-tick conversion (default 4.0)."),
-        ] = 4.0,
-        overwrite: Annotated[
-            bool,
-            Field(description="If True, replace an existing `output_path`; False (default) refuses."),
-        ] = False,
-        dry_run: Annotated[
-            bool,
-            Field(description="If True (default), build and round-trip verify in memory without writing; set False to write `output_path`."),
-        ] = True,
+        source_path: Annotated[str, Field(description="Existing saved `.flp` to copy from (never modified).")],
+        output_path: Annotated[str, Field(description="Destination `.flp` path; must differ from `source_path`.")],
+        name: Annotated[str, Field(description="Automation Clip channel name shown in the Channel Rack and Playlist (e.g. 'Filter Sweep').")],
+        points: Annotated[list[dict[str, Any]], Field(description="Envelope points in time order: {value 0..1, bar (0-based bars from clip start) or position_beats, tension -1..1 optional, mode optional e.g. 'single_curve', 'hold', 'smooth'}. The last point sets the clip length.")],
+        start_bar: Annotated[float, Field(description="1-based Playlist bar where the clip starts (default 1.0).")] = 1.0,
+        track: Annotated[int, Field(description="1-based Playlist track for the clip (default 1).")] = 1,
+        beats_per_bar: Annotated[float, Field(description="Beats per bar for bar-to-tick conversion (default 4.0).")] = 4.0,
+        overwrite: Annotated[bool, Field(description="If True, replace an existing `output_path`; False (default) refuses.")] = False,
+        dry_run: Annotated[bool, Field(description="If True (default), build and round-trip verify in memory without writing; set False to write `output_path`.")] = True,
         target: Annotated[
             dict[str, Any] | None,
             Field(description=(
@@ -330,10 +193,7 @@ def register(tools: Any) -> None:
                 "tempo; master_volume. Mixer tracks are 0-based (0 = Master). Omit to leave the clip unlinked."
             )),
         ] = None,
-        formula: Annotated[
-            str | None,
-            Field(description="Optional FL link formula applied to the clip value (e.g. 'Input*0.5'); needs `target`."),
-        ] = None,
+        formula: Annotated[str | None, Field(description="Optional FL link formula applied to the clip value (e.g. 'Input*0.5'); needs `target`.")] = None,
     ) -> dict[str, Any]:
         """Add a native FL Automation Clip (channel with an `ev 234` envelope) plus its Playlist clip to a copy of a saved `.flp`, verified by re-parsing.
 
@@ -345,58 +205,27 @@ def register(tools: Any) -> None:
         pkg = _pkg()
         pkg.path_guard.guard_path(source_path, mode="read", purpose="source project", allow_missing=True)
         pkg.path_guard.guard_path(output_path, mode="write", purpose="output project", allow_missing=True)
-        return pkg._add_automation_clip(
-            source_path,
-            output_path,
-            name=name,
-            points=points,
-            start_bar=start_bar,
-            track=track,
-            beats_per_bar=beats_per_bar,
-            overwrite=overwrite,
-            dry_run=dry_run,
-            target=target,
-            formula=formula,
+        res = pkg._add_automation_clip(
+            source_path, output_path, name=name, points=points, start_bar=start_bar,
+            track=track, beats_per_bar=beats_per_bar, overwrite=overwrite,
+            dry_run=dry_run, target=target, formula=formula,
         )
+        if not dry_run and isinstance(res, dict) and res.get("ok"):
+            out = res.get("output_path") or res.get("path") or output_path
+            pkg._safe_record_disk_commit(out, summary=f"Added automation clip '{name}'", source="flp_add_automation")
+        return res
 
     @tools.write("Compile Multitrack MIDI to FLP", destructive=True)
     def project_midi_to_flp(
-        midi_path: Annotated[
-            str,
-            Field(description="Standard MIDI file (`.mid`/`.midi`, type 0 or 1) to compile."),
-        ],
-        output_path: Annotated[
-            str,
-            Field(description="Destination `.flp` path (must end with `.flp` and differ from `source_path`)."),
-        ],
-        source_path: Annotated[
-            str | None,
-            Field(description="Optional saved `.flp` to add the MIDI tracks to, copy-on-write (never modified). New channels, patterns, Playlist lanes and Mixer inserts go after the existing ones. Omit to compile a new project."),
-        ] = None,
-        patch_mine_match: Annotated[
-            bool,
-            Field(description="If True, give each part a generator patch from the user's Patch Mine that matches its inferred role (bass, lead, pad…), when one is found; otherwise a default generator. Default False."),
-        ] = False,
-        split_by_channel: Annotated[
-            bool,
-            Field(description="If True (default), a MIDI track that uses several MIDI channels becomes one instrument per channel."),
-        ] = True,
-        assign_mixer_tracks: Annotated[
-            bool,
-            Field(description="If True (default), route each instrument to its own named Mixer insert."),
-        ] = True,
-        overwrite: Annotated[
-            bool,
-            Field(description="If True, replace an existing `output_path`; False (default) refuses."),
-        ] = False,
-        dry_run: Annotated[
-            bool,
-            Field(description="If True, compile and verify in memory without writing. Default False (write `output_path`)."),
-        ] = False,
-        auto_graft_factory: Annotated[
-            bool,
-            Field(description="If True (default) and Patch Mine does not supply a patch, automatically graft an installed FL Studio factory `.fst` preset state for stock generators so the compiled `.flp` plays audibly out of the box."),
-        ] = True,
+        midi_path: Annotated[str, Field(description="Standard MIDI file (`.mid`/`.midi`, type 0 or 1) to compile.")],
+        output_path: Annotated[str, Field(description="Destination `.flp` path (must end with `.flp` and differ from `source_path`).")],
+        source_path: Annotated[str | None, Field(description="Optional saved `.flp` to add the MIDI tracks to, copy-on-write (never modified). New channels, patterns, Playlist lanes and Mixer inserts go after the existing ones. Omit to compile a new project.")] = None,
+        patch_mine_match: Annotated[bool, Field(description="If True, give each part a generator patch from the user's Patch Mine that matches its inferred role (bass, lead, pad…), when one is found; otherwise a default generator. Default False.")] = False,
+        split_by_channel: Annotated[bool, Field(description="If True (default), a MIDI track that uses several MIDI channels becomes one instrument per channel.")] = True,
+        assign_mixer_tracks: Annotated[bool, Field(description="If True (default), route each instrument to its own named Mixer insert.")] = True,
+        overwrite: Annotated[bool, Field(description="If True, replace an existing `output_path`; False (default) refuses.")] = False,
+        dry_run: Annotated[bool, Field(description="If True, compile and verify in memory without writing. Default False (write `output_path`).")] = False,
+        auto_graft_factory: Annotated[bool, Field(description="If True (default) and Patch Mine does not supply a patch, automatically graft an installed FL Studio factory `.fst` preset state for stock generators so the compiled `.flp` plays audibly out of the box.")] = True,
     ) -> dict[str, Any]:
         """Compile a multitrack MIDI file into a round-trip verified FL Studio `.flp` (offline; FL need not run).
 
@@ -421,58 +250,25 @@ def register(tools: Any) -> None:
         }
         if not auto_graft_factory or "auto_graft_factory" in inspect.signature(compile_midi_to_flp).parameters:
             compile_kwargs["auto_graft_factory"] = auto_graft_factory
-        return compile_midi_to_flp(
-            midi_path,
-            output_path,
-            **compile_kwargs,
-        )
+        res = compile_midi_to_flp(midi_path, output_path, **compile_kwargs)
+        if not dry_run and isinstance(res, dict) and res.get("ok"):
+            out = res.get("output_path") or res.get("path") or output_path
+            pkg._safe_record_disk_commit(out, summary="Compiled MIDI to FLP", source="midi_to_flp")
+        return res
 
     @tools.write("Arrange Song from Reference Blueprint", destructive=True)
     def project_arrange_song(
-        project_path: Annotated[
-            str,
-            Field(description="Saved `.flp` sketch (loop or a few patterns) to arrange into a full song."),
-        ],
-        blueprint: Annotated[
-            dict[str, Any] | None,
-            Field(description="Optional explicit structure: {sections: [{name, bars (or start_bar/end_bar), density 0..1?, energy_target 0..1?, energy_lufs?, active_roles? (e.g. ['kick','bass']), transition_in? ('riser'|'fill'|'impact'), filter_sweep?}]}. Takes precedence over `reference_path` and `template`."),
-        ] = None,
-        reference_path: Annotated[
-            str | None,
-            Field(description="Optional reference track (audio file) whose section structure and energy curve to follow (needs the `[audio]` extra). Used when `blueprint` is omitted."),
-        ] = None,
-        template: Annotated[
-            str,
-            Field(description="Built-in structure used when neither `blueprint` nor `reference_path` is given: pop_standard (default), edm_festival, house_club, trap_banger or dnb_roller."),
-        ] = "pop_standard",
-        include_fills: Annotated[
-            bool,
-            Field(description="Add 1-bar drum fills before section changes (default True)."),
-        ] = True,
-        include_transitions: Annotated[
-            bool,
-            Field(description="Add tempo-synced riser/impact Audio Clips at transitions (default True)."),
-        ] = True,
-        include_automation: Annotated[
-            bool,
-            Field(description="Add filter-sweep / energy Automation Clips into builds (default True)."),
-        ] = True,
-        assets_dir: Annotated[
-            str | None,
-            Field(description="Folder for generated transition WAVs; default next to the project."),
-        ] = None,
-        beats_per_bar: Annotated[
-            float,
-            Field(description="Quarter-note beats per bar (0.25..32, default 4.0)."),
-        ] = 4.0,
-        commit: Annotated[
-            bool,
-            Field(description="False (default) previews: the transaction stays open, so `project_tx_preview`/`project_tx_commit`/`project_tx_abort` take its `tx_id`. True writes the arranged `.flp` as a new archived version (restorable with `project_version_rollback`)."),
-        ] = False,
-        reopen: Annotated[
-            bool,
-            Field(description="With `commit=True`, ask FL Studio to reload the arranged file and wait up to 15 s for it to confirm."),
-        ] = False,
+        project_path: Annotated[str, Field(description="Saved `.flp` sketch (loop or a few patterns) to arrange into a full song.")],
+        blueprint: Annotated[dict[str, Any] | None, Field(description="Optional explicit structure: {sections: [{name, bars (or start_bar/end_bar), density 0..1?, energy_target 0..1?, energy_lufs?, active_roles? (e.g. ['kick','bass']), transition_in? ('riser'|'fill'|'impact'), filter_sweep?}]}. Takes precedence over `reference_path` and `template`.")] = None,
+        reference_path: Annotated[str | None, Field(description="Optional reference track (audio file) whose section structure and energy curve to follow (needs the `[audio]` extra). Used when `blueprint` is omitted.")] = None,
+        template: Annotated[str, Field(description="Built-in structure used when neither `blueprint` nor `reference_path` is given: pop_standard (default), edm_festival, house_club, trap_banger or dnb_roller.")] = "pop_standard",
+        include_fills: Annotated[bool, Field(description="Add 1-bar drum fills before section changes (default True).")] = True,
+        include_transitions: Annotated[bool, Field(description="Add tempo-synced riser/impact Audio Clips at transitions (default True).")] = True,
+        include_automation: Annotated[bool, Field(description="Add filter-sweep / energy Automation Clips into builds (default True).")] = True,
+        assets_dir: Annotated[str | None, Field(description="Folder for generated transition WAVs; default next to the project.")] = None,
+        beats_per_bar: Annotated[float, Field(description="Quarter-note beats per bar (0.25..32, default 4.0).")] = 4.0,
+        commit: Annotated[bool, Field(description="False (default) previews: the transaction stays open, so `project_tx_preview`/`project_tx_commit`/`project_tx_abort` take its `tx_id`. True writes the arranged `.flp` as a new archived version (restorable with `project_version_rollback`).")] = False,
+        reopen: Annotated[bool, Field(description="With `commit=True`, ask FL Studio to reload the arranged file and wait up to 15 s for it to confirm.")] = False,
     ) -> dict[str, Any]:
         """Arrange a saved `.flp` sketch into a full song following a blueprint, a reference track or a genre template (offline transaction).
 
@@ -487,25 +283,15 @@ def register(tools: Any) -> None:
         song_arranger = _mod("song_arranger")
 
         pkg.path_guard.guard_path(
-            project_path,
-            mode="write" if commit else "read",
-            purpose="project",
-            allow_missing=True,
+            project_path, mode="write" if commit else "read", purpose="project", allow_missing=True,
         )
         reference_path = pkg._guard_optional_path(reference_path, mode="read", purpose="reference audio")
         assets_dir = pkg._guard_optional_path(assets_dir, mode="write", purpose="assets directory")
         result = song_arranger.arrange_song_from_blueprint(
-            project_path,
-            blueprint=blueprint,
-            reference_path=reference_path,
-            template=template,
-            include_fills=include_fills,
-            include_transitions=include_transitions,
-            include_automation=include_automation,
-            assets_dir=assets_dir,
-            beats_per_bar=beats_per_bar,
-            commit=False,
-            reopen=False,
+            project_path, blueprint=blueprint, reference_path=reference_path, template=template,
+            include_fills=include_fills, include_transitions=include_transitions,
+            include_automation=include_automation, assets_dir=assets_dir,
+            beats_per_bar=beats_per_bar, commit=False, reopen=False,
         )
         if not isinstance(result, dict):
             return result
@@ -520,7 +306,18 @@ def register(tools: Any) -> None:
             )
             result["commit"] = commit_res
             result["committed"] = bool(commit_res.get("ok"))
-            if not result["committed"]:
+            if result["committed"]:
+                committed_path = commit_res.get("path") or commit_res.get("output_path") or project_path
+                if commit_res.get("reloaded") is True:
+                    pkg._safe_record_reloaded(committed_path)
+                else:
+                    pkg._safe_record_disk_commit(
+                        committed_path,
+                        version_id=commit_res.get("version_id"),
+                        summary=f"Arranged song ({template})",
+                        source="arrange_song",
+                    )
+            else:
                 still_open = pkg._tx_is_open(tx_id)
                 result["ok"] = False
                 result["error"] = commit_res.get("error") or "commit_failed"
@@ -544,3 +341,83 @@ def register(tools: Any) -> None:
                 "arrangement or project_tx_abort(tx_id) to discard it."
             )
         return result
+
+    @tools.read("Project Live vs Disk Sync Status")
+    def project_sync_status(
+        project_path: Annotated[str | None, Field(description="Path to the saved `.flp` project file to check. Omit/None to resolve FL Studio's currently open saved project when running.")] = None,
+    ) -> dict[str, Any]:
+        """Compare the `.flp` revision loaded in live FL Studio against the file on disk and report the sync state (`in_sync`, `disk_ahead`, `fl_dirty`, `fl_closed`, `different_project`, or `missing`).
+
+        Read-only; never modifies files or FL Studio state and updates the Session Console's
+        Live Sync banner. Reports SHA-256 hashes, archived version ids, `needs_reload`,
+        `safe_to_edit_offline`, `safe_to_render_cli`, and platform-specific reload guidance.
+        Pair with `project_sync_handoff` to save before offline edits or reload afterwards.
+        """
+        pkg = _pkg()
+        resolved, err = pkg._resolve_sync_path(project_path, mode="read")
+        if err is not None:
+            return err
+        status = _mod("project_sync").get_sync_status(resolved)
+        pkg._safe_record_console_sync(status)
+        return status
+
+    @tools.write("Coordinate Live FL & Offline .flp Sync")
+    def project_sync_handoff(
+        mode: Annotated[
+            Literal["status", "save_and_prepare", "reload_after_edit", "mark_reloaded"],
+            Field(description="Sync handoff mode: `'status'` (read current live vs disk sync state), `'save_and_prepare'` (trigger FL Studio save, wait for disk flush, and record baseline), `'reload_after_edit'` (reopen on macOS/closed FL, or return Windows File > Recent files instructions without spawning a duplicate FL instance), or `'mark_reloaded'` (confirm manual reload and clear `disk_ahead`)."),
+        ] = "status",
+        project_path: Annotated[str | None, Field(description="Path to the saved `.flp` project file. Omit/None to resolve FL Studio's currently open saved project.")] = None,
+        wait_sec: Annotated[float, Field(description="Maximum seconds to wait for FL Studio to flush the `.flp` file to disk during `mode='save_and_prepare'` (non-negative finite float, default 5.0).")] = 5.0,
+    ) -> dict[str, Any]:
+        """Coordinate clean Live FL Studio <-> Offline `.flp` handoffs without losing unsaved edits or spawning duplicate FL Studio instances.
+
+        Use `mode='save_and_prepare'` before offline `fl_flp` edits so FL flushes its current
+        state and records a baseline hash; use `mode='reload_after_edit'` after offline commits
+        or builds (auto-reopens on macOS or when FL is closed, and gives Windows `File > Recent
+        files` steps when FL is running); use `mode='mark_reloaded'` once the user has reopened
+        the file in FL Studio to clear `disk_ahead` and refresh the Session Console banner.
+        """
+        norm_mode = str(mode or "").strip().lower()
+        if norm_mode not in _SYNC_HANDOFF_MODES:
+            raise ValueError(
+                f"Unknown sync handoff mode {mode!r}. "
+                "Choose one of: 'status', 'save_and_prepare', 'reload_after_edit', 'mark_reloaded'."
+            )
+        pkg = _pkg()
+        guard_mode = "write" if norm_mode == "save_and_prepare" else "read"
+        resolved, err = pkg._resolve_sync_path(project_path, mode=guard_mode)
+        if err is not None:
+            return err
+
+        ps = _mod("project_sync")
+        if norm_mode == "status":
+            status = ps.get_sync_status(resolved)
+            pkg._safe_record_console_sync(status)
+            return status
+
+        if norm_mode == "save_and_prepare":
+            def _save() -> Any:
+                try:
+                    return _mod("get_client")().call("project.save")
+                except Exception as exc:  # noqa: BLE001 - report structured bridge error
+                    return {
+                        "ok": False,
+                        "error": f"{type(exc).__name__}: {exc}",
+                        "hint": "Ensure FL Studio is running with the fLMCP Bridge enabled, or save manually (Ctrl+S / Cmd+S).",
+                    }
+
+            res = ps.prepare_save_handoff(resolved, save_fn=_save, wait_sec=wait_sec)
+            pkg._safe_record_console_sync(res.get("sync"))
+            return res
+
+        if norm_mode == "reload_after_edit":
+            res = ps.execute_reload_handoff(resolved)
+            pkg._safe_record_console_sync(res.get("sync"))
+            return res
+
+        # norm_mode == "mark_reloaded"
+        ps.mark_reloaded(resolved)
+        status = ps.get_sync_status(resolved)
+        pkg._safe_record_console_sync(status)
+        return {"ok": True, "reloaded": True, "sync": status}

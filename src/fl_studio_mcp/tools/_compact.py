@@ -72,6 +72,8 @@ _FLP_TOOL_NAMES = frozenset({
     "project_memory_get",
     "project_memory_update",
     "project_style_dna",
+    "project_sync_status",
+    "project_sync_handoff",
 })
 
 
@@ -327,9 +329,9 @@ ROUTER_DEFS: tuple[RouterDef, ...] = (
         purpose=(
             "Inspect, audit, diff, arrange, and compile `.flp` files offline (`inspect_flp`, `audit_flp`, "
             "`diff_flp`, `flp_arrange`, `flp_build`, `flp_add_automation`, `midi_to_flp`, `arrange_song`), "
-            "run versioned transactions (`tx_begin`/`tx_queue`/`tx_preview`/`tx_commit`/`tx_abort`), "
-            "diff/roll back versions (`versions`, `version_diff`, `version_rollback`), and manage project "
-            "memory and Producer Style DNA (`memory_get`, `memory_update`, `style_dna`)."
+            "run versioned transactions (`tx_*`), diff/roll back versions (`versions`, `version_diff`, "
+            "`version_rollback`), coordinate Live/Disk sync (`sync_status`, `sync_handoff`), and manage "
+            "project memory and Producer Style DNA (`memory_get`, `memory_update`, `style_dna`)."
         ),
         when_to_use=(
             "Use for offline `.flp` compile/inspect/diff, versioned arrangement transactions, memory, "

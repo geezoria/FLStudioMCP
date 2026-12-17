@@ -132,7 +132,18 @@ def register(tools: Any) -> None:
         `project_save_as` to prompt for a new filename, or `mix_checkpoint_save` for a
         reversible in-session mixer snapshot.
         """
-        return _pkg().get_client().call("project.save")
+        pkg = _pkg()
+        res = pkg.get_client().call("project.save")
+        if isinstance(res, dict) and res.get("ok") is not False:
+            saved_path = res.get("path") or res.get("project_path")
+            if not saved_path:
+                try:
+                    saved_path, _err = pkg._resolve_project_path(None)
+                except Exception:  # noqa: BLE001 - best-effort sync baseline update
+                    saved_path = None
+            if saved_path and str(saved_path).lower().endswith(".flp"):
+                pkg._safe_record_live_baseline(saved_path, source="project_save")
+        return res
 
     @tools.write("Save Project As", destructive=True)
     def project_save_as(
@@ -149,7 +160,12 @@ def register(tools: Any) -> None:
         """
         pkg = _pkg()
         pkg.path_guard.guard_path(path, mode="write", purpose="project", allow_missing=True)
-        return pkg.get_client().call("project.saveAs", path=path)
+        res = pkg.get_client().call("project.saveAs", path=path)
+        if isinstance(res, dict) and res.get("ok") is not False:
+            saved_path = res.get("path") or res.get("project_path") or path
+            if saved_path and str(saved_path).lower().endswith(".flp"):
+                pkg._safe_record_live_baseline(saved_path, source="project_save_as")
+        return res
 
     @tools.write("Undo Project Edit", destructive=True)
     def project_undo() -> dict[str, Any]:

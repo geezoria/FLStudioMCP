@@ -583,3 +583,645 @@ def test_session_console_record_sync_state_and_html_embedding(tmp_path: Path) ->
         session_console.record_sync_state("bad")  # type: ignore[arg-type]
     with pytest.raises(ValueError):
         session_console.record_sync_state({"state": "in_sync", "bad": math.nan})
+
+
+# ---------------------------------------------------------------------------
+# Wave M2-1 End-to-End MCP / Compact Router / Console / Durable State Tests
+# ---------------------------------------------------------------------------
+
+
+def _build_valid_flp(path: Path, *, tempo: float = 126.0, title: str = "SyncDemo") -> Path:
+    from fl_studio_mcp import flp_builder
+
+    flp_builder.build_flp(
+        path,
+        tempo=tempo,
+        title=title,
+        channels=[{"name": "Kick", "kind": "sampler", "mixer_track": 1}],
+        patterns=[
+            {
+                "index": 1,
+                "name": "Pat 1",
+                "notes": [{"channel": 0, "midi": 36, "start_bar": 0.0, "length_bars": 0.25}],
+            }
+        ],
+        placements=[{"pattern": 1, "track": 1, "start_bar": 1.0, "length_bars": 1.0}],
+        dry_run=False,
+    )
+    return path
+
+
+def test_compact_fl_flp_sync_status_and_handoff_modes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from anyio import run
+    from mcp.client import Client
+
+    from fl_studio_mcp import server as server_mod
+    from fl_studio_mcp.tools import project as project_tools
+
+    monkeypatch.setenv("FLMCP_TOOLSETS", "compact")
+    monkeypatch.delenv("FLMCP_DISABLE_TOOLS", raising=False)
+    monkeypatch.setattr(project_sync, "_is_fl_running", lambda: True)
+    monkeypatch.setattr(project_sync, "_read_fl_title", lambda: "SyncTrack.flp - FL Studio 2026")
+    monkeypatch.setattr(project_sync.sys, "platform", "win32")
+    monkeypatch.setattr(fl_windows.sys, "platform", "win32")
+
+    flp = _write_flp(tmp_path / "SyncTrack.flp", b"FLhd-v1")
+    save_calls: list[str] = []
+
+    class StubBridge:
+        def call(self, action: str, **params: Any) -> dict[str, Any]:
+            save_calls.append(action)
+            if action == "project.save":
+                flp.write_bytes(b"FLhd-v1-saved")
+                return {"ok": True}
+            return {"ok": True}
+
+    monkeypatch.setattr(project_tools, "get_client", lambda: StubBridge())
+
+    async def exercise() -> None:
+        async with Client(server_mod.build_app()) as client:
+            tools = (await client.list_tools()).tools
+            assert len(tools) == 15
+            compact_chars = len(
+                json.dumps([t.model_dump(mode="json", exclude_none=True) for t in tools])
+            )
+            assert compact_chars < 30_000, f"compact_chars={compact_chars}"
+
+            # Verify sync actions on fl_flp + M1 tools on fl_plugins, fl_mixer, fl_audio.
+            enums = {
+                t.name: t.input_schema["properties"]["action"]["enum"]
+                for t in tools
+                if "action" in (t.input_schema.get("properties") or {})
+            }
+            assert "sync_status" in enums["fl_flp"]
+            assert "sync_handoff" in enums["fl_flp"]
+            assert "semantic_map" in enums["fl_plugins"]
+            assert "shape_sound" in enums["fl_plugins"]
+            assert "critique_mix" in enums["fl_mixer"]
+            assert "musical_critique" in enums["fl_audio"]
+
+            # 1) sync_status (also tests flp_path canonical alias -> project_path)
+            st_res = await client.call_tool(
+                "fl_flp", {"action": "sync_status", "args": {"flp_path": str(flp)}},
+            )
+            assert not st_res.is_error, st_res.content[0].text
+            st = st_res.structured_content
+            assert st["ok"] is True and st["state"] == "in_sync"
+            assert session_console.get_sync_state()["state"] == "in_sync"
+
+            # 2) sync_handoff(mode="save_and_prepare")
+            save_res = await client.call_tool(
+                "fl_flp",
+                {
+                    "action": "sync_handoff",
+                    "args": {"mode": "save_and_prepare", "project_path": str(flp), "wait_sec": 1.0},
+                },
+            )
+            assert not save_res.is_error, save_res.content[0].text
+            saved = save_res.structured_content
+            assert saved["ok"] is True
+            assert saved["saved_to_disk"] is True
+            assert saved["sync"]["state"] == "in_sync"
+            assert session_console.get_sync_state()["live_sha256"] == saved["baseline_sha256"]
+
+            # Simulate offline write -> disk_ahead
+            _write_flp(flp, b"FLhd-v2-offline-edit")
+            project_sync.record_disk_commit(flp, version_id="v0002", summary="Added chorus clips")
+
+            # 3) sync_handoff(mode="reload_after_edit") on Windows while FL runs -> manual guidance
+            rel_res = await client.call_tool(
+                "fl_flp",
+                {"action": "sync_handoff", "args": {"mode": "reload_after_edit", "project_path": str(flp)}},
+            )
+            assert not rel_res.is_error, rel_res.content[0].text
+            rel = rel_res.structured_content
+            assert rel["ok"] is True
+            assert rel["reloaded"] is False
+            assert rel["manual_reload_required"] is True
+            assert rel["sync"]["state"] == "disk_ahead"
+            assert session_console.get_sync_state()["state"] == "disk_ahead"
+
+            # 4) sync_handoff(mode="mark_reloaded") -> clears disk_ahead and returns {ok, reloaded, sync}
+            ack_res = await client.call_tool(
+                "fl_flp",
+                {"action": "sync_handoff", "args": {"mode": "mark_reloaded", "project_path": str(flp)}},
+            )
+            assert not ack_res.is_error, ack_res.content[0].text
+            ack = ack_res.structured_content
+            assert ack["ok"] is True and ack["reloaded"] is True
+            assert ack["sync"]["state"] == "in_sync"
+            assert ack["sync"]["needs_reload"] is False
+            assert session_console.get_sync_state()["state"] == "in_sync"
+
+            # 5) Unknown mode is rejected cleanly
+            bad_mode = await client.call_tool(
+                "fl_flp",
+                {"action": "sync_handoff", "args": {"mode": "bogus", "project_path": str(flp)}},
+            )
+            assert bad_mode.is_error
+
+    run(exercise)
+    assert "project.save" in save_calls
+
+
+def test_sync_status_graceful_when_fl_closed_and_path_omitted(monkeypatch: pytest.MonkeyPatch) -> None:
+    from anyio import run
+    from mcp.client import Client
+
+    from fl_studio_mcp import server as server_mod
+
+    monkeypatch.setenv("FLMCP_TOOLSETS", "compact")
+    monkeypatch.delenv("FLMCP_DISABLE_TOOLS", raising=False)
+    monkeypatch.setattr(project_sync, "_is_fl_running", lambda: False)
+    monkeypatch.setattr(fl_windows, "fl_main_window_title", lambda: None)
+
+    async def exercise() -> None:
+        async with Client(server_mod.build_app()) as client:
+            res = await client.call_tool("fl_flp", {"action": "sync_status", "args": {}})
+            assert not res.is_error, res.content[0].text
+            data = res.structured_content
+            assert data["ok"] is False
+            assert data["state"] == "fl_closed"
+            assert data["fl_running"] is False
+            assert "project_path" in data and data["project_path"] is None
+            assert data.get("hint")
+
+    run(exercise)
+
+
+def test_session_console_populates_live_sync_and_sync_buttons(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from anyio import run
+    from mcp.client import Client
+
+    from fl_studio_mcp import server as server_mod
+    from fl_studio_mcp.tools import meta as meta_tools
+
+    monkeypatch.setenv("FLMCP_TOOLSETS", "compact")
+    monkeypatch.delenv("FLMCP_DISABLE_TOOLS", raising=False)
+    monkeypatch.setattr(project_sync, "_is_fl_running", lambda: True)
+    monkeypatch.setattr(project_sync, "_read_fl_title", lambda: "ConsoleBeat.flp - FL Studio 2026")
+
+    class Offline:
+        def is_connected(self) -> bool:
+            return False
+
+    monkeypatch.setattr(meta_tools, "get_client", Offline)
+
+    flp = _write_flp(tmp_path / "ConsoleBeat.flp", b"v1")
+    project_sync.record_live_baseline(flp, version_id="v0001")
+    _write_flp(flp, b"v2-edited")
+    project_sync.record_disk_commit(flp, version_id="v0002", summary="Bounced chorus")
+
+    async def exercise() -> None:
+        async with Client(server_mod.build_app()) as client:
+            res = await client.call_tool(
+                "fl_project",
+                {"action": "session_console", "args": {"project_path": str(flp), "include_html": True}},
+            )
+            assert not res.is_error, res.content[0].text
+            data = res.structured_content
+            assert data["ok"] is True
+            assert data["sync"]["state"] == "disk_ahead"
+            assert data["sync"]["disk_version_id"] == "v0002"
+            assert data["tools"]["sync_reload"] == "fl_flp"
+            assert data["tools"]["sync_mark_reloaded"] == "fl_flp"
+            assert data["tool_actions"]["sync_reload"] == "sync_handoff"
+            assert data["tool_actions"]["sync_mark_reloaded"] == "sync_handoff"
+            assert session_console.get_sync_state()["state"] == "disk_ahead"
+            assert "Bounced chorus" in data["html"]
+
+    run(exercise)
+
+    # Flat tool wiring matches SYNC_DEFAULT_TOOLS too.
+    flat_tools = meta_tools.console_tool_names(False)
+    assert flat_tools["sync_reload"] == "project_sync_handoff"
+    assert flat_tools["sync_mark_reloaded"] == "project_sync_handoff"
+    assert meta_tools.console_tool_actions(False) == {}
+
+
+def test_fl_setup_self_test_forwards_test_audio_loopback_via_compact_router(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from anyio import run
+    from mcp.client import Client
+
+    from fl_studio_mcp import server as server_mod, setup_service
+
+    monkeypatch.setenv("FLMCP_TOOLSETS", "compact")
+    monkeypatch.delenv("FLMCP_DISABLE_TOOLS", raising=False)
+    seen: list[dict[str, Any]] = []
+
+    def fake_self_test(**kwargs: Any) -> dict[str, Any]:
+        seen.append(kwargs)
+        return {
+            "ok": True,
+            "steps": [{"name": "audio_loopback", "status": "pass"}],
+            "received": kwargs,
+        }
+
+    monkeypatch.setattr(setup_service, "setup_self_test", fake_self_test)
+
+    async def exercise() -> None:
+        async with Client(server_mod.build_app()) as client:
+            res = await client.call_tool(
+                "fl_project",
+                {
+                    "action": "setup",
+                    "args": {
+                        "action": "self_test",
+                        "test_audio_loopback": True,
+                        "timeout_sec": 3.5,
+                    },
+                },
+            )
+            assert not res.is_error, res.content[0].text
+            data = res.structured_content
+            assert data["ok"] is True
+            assert data["received"] == {
+                "test_piano_roll": False,
+                "test_audio_loopback": True,
+                "timeout_sec": 3.5,
+            }
+
+    run(exercise)
+    assert seen == [{"test_piano_roll": False, "test_audio_loopback": True, "timeout_sec": 3.5}]
+
+
+def test_project_tx_commit_rollback_flp_writes_and_live_save_update_sync(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from anyio import run
+    from mcp.client import Client
+
+    from fl_studio_mcp import flp_transaction, server as server_mod
+    from fl_studio_mcp.tools import project as project_tools
+
+    monkeypatch.setenv("FLMCP_TOOLSETS", "compact")
+    monkeypatch.delenv("FLMCP_DISABLE_TOOLS", raising=False)
+
+    orig_mgr = project_tools._TX_MANAGER
+    flp = _build_valid_flp(tmp_path / "TxSync.flp", tempo=124.0, title="TxSync")
+    built_out = tmp_path / "BuiltSync.flp"
+    arranged_out = tmp_path / "ArrangedSync.flp"
+
+    # FL is running with TxSync.flp open; live baseline recorded via project_save.
+    monkeypatch.setattr(project_sync, "_is_fl_running", lambda: True)
+    monkeypatch.setattr(project_sync, "_read_fl_title", lambda: "TxSync.flp - FL Studio 2026")
+    monkeypatch.setattr(project_tools, "_changed_flag_check", lambda: (lambda: False))
+
+    class SaveBridge:
+        def call(self, action: str, **params: Any) -> dict[str, Any]:
+            if action == "project.save":
+                return {"ok": True, "path": str(flp)}
+            if action == "project.saveAs":
+                return {"ok": True, "path": params.get("path")}
+            return {"ok": True}
+
+    monkeypatch.setattr(project_tools, "get_client", lambda: SaveBridge())
+
+    try:
+        project_tools._TX_MANAGER = flp_transaction.FlpTransactionManager(persist_pending=False)
+
+        async def exercise() -> None:
+            async with Client(server_mod.build_app()) as client:
+                # 1) Live project_save records live baseline -> in_sync
+                sv = await client.call_tool("fl_project", {"action": "save", "args": {}})
+                assert not sv.is_error, sv.content[0].text
+                st0 = project_sync.get_sync_status(flp)
+                assert st0["state"] == "in_sync"
+                assert st0["live_sha256"] == st0["disk_sha256"]
+
+                # 2) Transaction commit automatically marks disk_ahead & updates Session Console
+                beg = (
+                    await client.call_tool(
+                        "fl_flp",
+                        {"action": "tx_begin", "args": {"project_path": str(flp), "label": "Raise BPM"}},
+                    )
+                ).structured_content
+                tx_id = beg["tx_id"]
+                await client.call_tool(
+                    "fl_flp",
+                    {"action": "tx_queue", "args": {"tx_id": tx_id, "op": "set_tempo", "payload": {"tempo": 140.0}}},
+                )
+                com = (
+                    await client.call_tool(
+                        "fl_flp", {"action": "tx_commit", "args": {"tx_id": tx_id}},
+                    )
+                ).structured_content
+                assert com["ok"] is True
+
+                st1 = project_sync.get_sync_status(flp)
+                assert st1["state"] == "disk_ahead"
+                assert st1["needs_reload"] is True
+                assert st1["disk_version_id"] == com["version_id"]
+                assert "Raise BPM" in st1["commit_summary"]
+                assert session_console.get_sync_state()["state"] == "disk_ahead"
+
+                # 3) Version rollback also marks disk_ahead (unless reopen confirmed reload)
+                project_sync.mark_reloaded(flp)
+                assert project_sync.get_sync_status(flp)["state"] == "in_sync"
+                rb = (
+                    await client.call_tool(
+                        "fl_flp",
+                        {
+                            "action": "version_rollback",
+                            "args": {"project_path": str(flp), "version_id": com["parent_version_id"]},
+                        },
+                    )
+                ).structured_content
+                assert rb["ok"] is True
+                assert project_sync.get_sync_status(flp)["state"] == "disk_ahead"
+
+                # 4) Offline project_flp_build(dry_run=False) & project_flp_arrange(dry_run=False) mark disk_ahead
+                b_res = await client.call_tool(
+                    "fl_flp",
+                    {
+                        "action": "flp_build",
+                        "args": {"output_path": str(built_out), "tempo": 132.0, "title": "BuiltSync", "dry_run": False},
+                    },
+                )
+                assert not b_res.is_error and built_out.is_file()
+                assert project_sync.get_sync_tracker().get_record(built_out)["disk_ahead"] is True
+
+                a_res = await client.call_tool(
+                    "fl_flp",
+                    {
+                        "action": "flp_arrange",
+                        "args": {
+                            "source_path": str(flp),
+                            "output_path": str(arranged_out),
+                            "markers": [{"name": "Drop", "bar": 9.0}],
+                            "dry_run": False,
+                        },
+                    },
+                )
+                assert not a_res.is_error and arranged_out.is_file()
+                assert project_sync.get_sync_tracker().get_record(arranged_out)["disk_ahead"] is True
+
+                # 5) Live project_save_as records live baseline for the destination .flp
+                sa = await client.call_tool(
+                    "fl_project", {"action": "save_as", "args": {"path": str(built_out)}},
+                )
+                assert not sa.is_error
+                rec_sa = project_sync.get_sync_tracker().get_record(built_out)
+                assert rec_sa is not None and rec_sa["disk_ahead"] is False
+
+                # 6) project_flp_add_automation(dry_run=False) marks disk_ahead
+                auto_out = tmp_path / "AutoSync.flp"
+                auto_res = await client.call_tool(
+                    "fl_flp",
+                    {
+                        "action": "flp_add_automation",
+                        "args": {
+                            "source_path": str(flp),
+                            "output_path": str(auto_out),
+                            "name": "Cutoff",
+                            "points": [{"bar": 0.0, "value": 0.2}, {"bar": 1.0, "value": 0.8}],
+                            "dry_run": False,
+                        },
+                    },
+                )
+                assert not auto_res.is_error and auto_out.is_file()
+                assert project_sync.get_sync_tracker().get_record(auto_out)["disk_ahead"] is True
+
+                # 7) project_tx_commit(reopen=True) when reopen confirms reload marks in_sync
+                monkeypatch.setattr(
+                    project_tools,
+                    "_reopen_fn",
+                    lambda reopen: (lambda _p: {"ok": True, "load_confirmed": True}) if reopen else None,
+                )
+                beg2 = (
+                    await client.call_tool(
+                        "fl_flp",
+                        {"action": "tx_begin", "args": {"project_path": str(flp), "label": "Reopened BPM"}},
+                    )
+                ).structured_content
+                tx2 = beg2["tx_id"]
+                await client.call_tool(
+                    "fl_flp",
+                    {"action": "tx_queue", "args": {"tx_id": tx2, "op": "set_tempo", "payload": {"tempo": 128.0}}},
+                )
+                com2 = (
+                    await client.call_tool(
+                        "fl_flp", {"action": "tx_commit", "args": {"tx_id": tx2, "reopen": True}},
+                    )
+                ).structured_content
+                assert com2["ok"] is True and com2["reloaded"] is True
+                st2 = project_sync.get_sync_status(flp)
+                assert st2["state"] == "in_sync"
+                assert st2["needs_reload"] is False
+
+        run(exercise)
+    finally:
+        project_tools._TX_MANAGER = orig_mgr
+
+
+def test_midi_to_flp_and_arrange_song_commit_record_disk_commit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from types import SimpleNamespace
+
+    from fl_studio_mcp.tools import project as project_tools
+
+    orig_mgr = project_tools._TX_MANAGER
+    flp = _write_flp(tmp_path / "ArrSync.flp", b"v1")
+    midi_out = tmp_path / "MidiSync.flp"
+    midi_in = tmp_path / "demo.mid"
+    midi_in.write_bytes(b"MThd")
+
+    class _RecordingReg:
+        def __init__(self) -> None:
+            self.tools: dict[str, Any] = {}
+
+        def _dec(self, *_a: Any, **_k: Any) -> Any:
+            def wrap(fn: Any) -> Any:
+                self.tools[fn.__name__] = fn
+                return fn
+            return wrap
+
+        read = write = _dec
+
+    reg = _RecordingReg()
+    project_tools.register(reg)
+
+    monkeypatch.setattr(
+        project_tools,
+        "midi_to_flp",
+        SimpleNamespace(
+            compile_midi_to_flp=lambda _m, out, **_kw: (_write_flp(Path(out), b"midi-flp"), {"ok": True, "output_path": str(out)})[1]
+        ),
+    )
+    monkeypatch.setattr(
+        project_tools,
+        "song_arranger",
+        SimpleNamespace(
+            arrange_song_from_blueprint=lambda *_a, **_k: {"ok": True, "tx_id": "tx-arr", "committed": False}
+        ),
+    )
+    monkeypatch.setattr(project_tools, "_changed_flag_check", lambda: (lambda: False))
+    monkeypatch.setattr(project_tools, "_guard_tx_paths", lambda *_a, **_k: None)
+
+    class _FakeMgr:
+        def commit(self, tx_id: str, **_kw: Any) -> dict[str, Any]:
+            _write_flp(flp, b"v2-arranged")
+            return {"ok": True, "tx_id": tx_id, "path": str(flp), "version_id": "v0002", "reloaded": False}
+
+    try:
+        project_tools._TX_MANAGER = _FakeMgr()
+        m_res = reg.tools["project_midi_to_flp"](midi_path=str(midi_in), output_path=str(midi_out), dry_run=False)
+        assert m_res["ok"] is True
+        assert project_sync.get_sync_tracker().get_record(midi_out)["disk_ahead"] is True
+
+        arr_res = reg.tools["project_arrange_song"](project_path=str(flp), template="trap_banger", commit=True)
+        assert arr_res["ok"] is True and arr_res["committed"] is True
+        rec = project_sync.get_sync_tracker().get_record(flp)
+        assert rec is not None and rec["disk_ahead"] is True and rec["disk_version_id"] == "v0002"
+
+        # Direct Python ValueError on unknown mode for project_sync_handoff.
+        with pytest.raises(ValueError, match="Unknown sync handoff mode"):
+            reg.tools["project_sync_handoff"](mode="invalid_mode", project_path=str(flp))
+    finally:
+        project_tools._TX_MANAGER = orig_mgr
+
+
+def test_server_configure_durable_state_persists_and_tears_down_project_sync(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from fl_studio_mcp import job_manager, server as server_mod, variations
+    from fl_studio_mcp.tools import project as project_tools
+
+    orig_tx_mgr = project_tools._TX_MANAGER
+    flp = _write_flp(tmp_path / "DurableSync.flp", b"v1")
+    state_root = tmp_path / "durable_sync_state"
+
+    try:
+        # 1) Default (no persistence env) stays in memory, zero writes.
+        assert server_mod._configure_durable_state() is False
+        assert project_sync.get_sync_tracker().persist is False
+
+        # 2) Enabling FLMCP_STATE_DIR configures durable project_sync under tmp_path only.
+        monkeypatch.setenv(state_store.STATE_DIR_ENV, str(state_root))
+        assert server_mod._configure_durable_state() is True
+        tracker1 = project_sync.get_sync_tracker()
+        assert tracker1.persist is True
+        assert tracker1.state_dir == state_root
+
+        project_sync.record_live_baseline(flp, version_id="v0001")
+        _write_flp(flp, b"v2-durable")
+        project_sync.record_disk_commit(flp, version_id="v0002", summary="Durable edit")
+        assert (state_root / "project_sync.json").is_file()
+
+        # 3) Idempotent repeated call keeps the exact same tracker instance.
+        assert server_mod._configure_durable_state() is True
+        assert project_sync.get_sync_tracker() is tracker1
+
+        # 4) Simulated restart: resetting tracker + _configure_durable_state() rehydrates from disk.
+        project_sync.reset_sync_tracker()
+        assert server_mod._configure_durable_state() is True
+        rehydrated = project_sync.get_sync_tracker().get_sync_status(
+            flp, fl_running=True, fl_title="DurableSync.flp - FL Studio 2026",
+        )
+        assert rehydrated["state"] == "disk_ahead"
+        assert rehydrated["disk_version_id"] == "v0002"
+        assert rehydrated["commit_summary"] == "Durable edit"
+
+        # 5) Turning persistence off tears project_sync cleanly back to persist=False.
+        monkeypatch.setenv(state_store.PERSIST_STATE_ENV, "0")
+        assert server_mod._configure_durable_state() is False
+        assert project_sync.get_sync_tracker().persist is False
+    finally:
+        variations.reset_takes_store()
+        job_manager.reset_job_manager(wait=True)
+        project_tools._TX_MANAGER = orig_tx_mgr
+        project_sync.reset_sync_tracker()
+        server_mod._DURABLE_STATE_CONFIG = None
+
+
+def test_lock_classification_action_journal_and_instructions_for_wave_m2() -> None:
+    from fl_studio_mcp import action_journal, server as server_mod
+
+    # Lock classification: sync_status & audio_musical_critique bypass fl_state_lock; sync_handoff locks.
+    assert "project_sync_status" in server_mod.OFFLINE_NON_BLOCKING_TOOLS
+    assert "audio_musical_critique" in server_mod.OFFLINE_NON_BLOCKING_TOOLS
+    assert "project_sync_handoff" not in server_mod.OFFLINE_NON_BLOCKING_TOOLS
+    assert server_mod._is_non_blocking_tool_call("project_sync_status", {}) is True
+    assert server_mod._is_non_blocking_tool_call("fl_flp", {"action": "sync_status"}) is True
+    assert server_mod._is_non_blocking_tool_call("audio_musical_critique", {}) is True
+    assert server_mod._is_non_blocking_tool_call("fl_audio", {"action": "musical_critique"}) is True
+    assert server_mod._is_non_blocking_tool_call("project_sync_handoff", {"mode": "save_and_prepare"}) is False
+    assert server_mod._is_non_blocking_tool_call("fl_flp", {"action": "sync_handoff"}) is False
+
+    # ActionJournal strategies for project_sync_handoff and plugin_shape_sound.
+    j = action_journal.ActionJournal(persist=False)
+    e_status = j.record("project_sync_handoff", {"mode": "status"}, result={"ok": True})
+    e_default = j.record("project_sync_handoff", {}, result={"ok": True})
+    e_ack = j.record("project_sync_handoff", {"mode": "mark_reloaded"}, result={"ok": True, "reloaded": True})
+    e_save = j.record("project_sync_handoff", {"mode": "save_and_prepare"}, result={"ok": True})
+    e_reload = j.record("project_sync_handoff", {"mode": "reload_after_edit"}, result={"ok": True})
+    e_shape_dry = j.record("plugin_shape_sound", {"channel": 0, "macro": "brighter", "dry_run": True}, result={"ok": True, "dry_run": True})
+    e_shape_live = j.record(
+        "plugin_shape_sound",
+        {"channel": 0, "macro": "brighter", "dry_run": False},
+        result={"ok": True, "dry_run": False, "applied": [{"control": "cutoff", "ok": True}]},
+    )
+
+    assert e_status is not None and e_status.strategy == "noop"
+    assert e_default is not None and e_default.strategy == "noop"
+    assert e_ack is not None and e_ack.strategy == "noop"
+    assert e_save is not None and e_save.strategy == "manual"
+    assert e_reload is not None and e_reload.strategy == "manual"
+    assert e_shape_dry is not None and e_shape_dry.strategy == "noop"
+    assert e_shape_live is not None and e_shape_live.strategy == "fl_undo"
+
+    # Read-only sync handoff modes ("status", "mark_reloaded") must never block fl_rollback.
+    j_rb = action_journal.ActionJournal(persist=False)
+    j_rb.record(
+        "mixer_set_volume_db",
+        {"track": 1, "db": -3.0},
+        result={"ok": True, "previous_db": 0.0},
+    )
+    j_rb.record("project_sync_handoff", {"mode": "status"}, result={"ok": True})
+    j_rb.record("project_sync_handoff", {"mode": "mark_reloaded"}, result={"ok": True, "reloaded": True})
+    rb_plan = j_rb.rollback(steps=1, dry_run=True)
+    assert rb_plan["ok"] is True
+    assert rb_plan["count"] == 1
+    assert rb_plan["plan"][0]["tool"] == "mixer_set_volume_db"
+    assert rb_plan["plan"][0]["actionable"] is True
+
+    # Server instructions advertise the Wave M1/M2 capabilities concisely.
+    app = server_mod.build_app()
+    instructions = app.instructions or ""
+    for needle in (
+        "plugin_semantic_map",
+        "plugin_shape_sound",
+        "mixer_critique_mix",
+        "audio_musical_critique",
+        "fl_flp(action='sync_status'/'sync_handoff')",
+        "fl_setup(action='self_test', test_audio_loopback=True)",
+    ):
+        assert needle in instructions, f"Missing from server instructions: {needle}"
+
+    # Guided prompts reference semantic sculpting, musical critique, and sync_handoff.
+    from anyio import run as anyio_run
+    from mcp.client import Client
+
+    async def check_prompts() -> None:
+        async with Client(app) as client:
+            mix = (await client.get_prompt("mix_check", {})).messages[0].content.text
+            assert "mixer_critique_mix" in mix
+            assert "plugin_semantic_map" in mix and "plugin_shape_sound" in mix
+
+            arr = (await client.get_prompt("version_safe_arrange", {"project_path": "Beat.flp"})).messages[0].content.text
+            assert 'fl_flp(action="sync_handoff")' in arr
+
+            ref = (await client.get_prompt("arrange_from_reference", {"project_path": "Beat.flp"})).messages[0].content.text
+            assert 'fl_flp(action="sync_handoff")' in ref
+
+            beat = (await client.get_prompt("make_beat", {"genre": "trap", "bpm": "140", "bars": "4"})).messages[0].content.text
+            assert "plugin_semantic_map" in beat and "plugin_shape_sound" in beat
+
+    anyio_run(check_prompts)

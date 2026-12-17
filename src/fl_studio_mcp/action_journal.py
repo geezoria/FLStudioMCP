@@ -136,6 +136,7 @@ _MANUAL_TOOLS = frozenset({
     "project_midi_to_flp",
     "project_arrange_song",
     "project_style_dna",
+    "project_sync_handoff",
     "audio_build_kit",
     "mixer_bounce_stems",
 })
@@ -348,6 +349,11 @@ def _v11_preview_note(tool: str, args: dict[str, Any], result: Any) -> str | Non
     if tool == "project_arrange_song":
         if args.get("commit") is not True or not res.get("committed"):
             return "Arrangement preview: no transaction was committed to the project."
+        return None
+    if tool == "project_sync_handoff":
+        mode = str(args.get("mode") or "status").strip().lower()
+        if mode in ("status", "mark_reloaded"):
+            return f"Project sync handoff ({mode}) made no FL Studio or file edits."
         return None
     if tool == "audio_build_kit":
         if args.get("commit") is not True:

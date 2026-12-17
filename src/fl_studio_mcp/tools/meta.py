@@ -70,6 +70,8 @@ COMPACT_CONSOLE_TOOLS: dict[str, str] = {
     "take_keep": "fl_project",
     "take_discard": "fl_project",
     "job_cancel": "fl_project",
+    "sync_reload": "fl_flp",
+    "sync_mark_reloaded": "fl_flp",
 }
 FLAT_CONSOLE_TOOLS: dict[str, str] = {
     "refresh": "fl_session_console",
@@ -80,6 +82,8 @@ FLAT_CONSOLE_TOOLS: dict[str, str] = {
     "take_keep": "fl_take_keep",
     "take_discard": "fl_take_discard",
     "job_cancel": "fl_job_cancel",
+    "sync_reload": "project_sync_handoff",
+    "sync_mark_reloaded": "project_sync_handoff",
 }
 
 
@@ -92,7 +96,10 @@ COMPACT_CONSOLE_TOOL_ACTIONS: dict[str, str] = {
     "take_keep": "take_keep",
     "take_discard": "take_discard",
     "job_cancel": "job_cancel",
+    "sync_reload": "sync_handoff",
+    "sync_mark_reloaded": "sync_handoff",
 }
+COMPACT_CONSOLE_ACTIONS = COMPACT_CONSOLE_TOOL_ACTIONS
 
 
 def console_tool_names(compact: bool) -> dict[str, str]:
@@ -410,6 +417,14 @@ def register(
             bool,
             Field(description="'self_test' only: when True and the bridge is live, also run a read-only Piano Roll export check without modifying any notes. Default False."),
         ] = False,
+        test_audio_loopback: Annotated[
+            bool,
+            Field(description="'self_test' only: when True and FL Studio is running with the [audio] extra, run a short passive FL-only loopback capture to verify live audio and diagnose exclusive ASIO silence or macOS permissions. Default False."),
+        ] = False,
+        timeout_sec: Annotated[
+            float | None,
+            Field(description="'self_test' only: optional timeout in seconds for the live bridge ping and Piano Roll check (positive finite float, default 5.0 when omitted)."),
+        ] = None,
         index_factory_patches: Annotated[
             bool,
             Field(description="'fix' only: when True (and dry_run=False), also bootstrap FL Studio's factory generator presets into Patch Mine. Default False."),
@@ -421,9 +436,10 @@ def register(
         `action='check'` is read-only and offline: it returns every link of the chain (scripts,
         MIDI port, controller assignment, FL instances), `issues` with fix hints and `next_steps`.
         `action='self_test'` is a non-destructive live check (pings the running bridge, checks
-        loopback capture, Patch Mine, and optional read-only Piano Roll trigger when
-        `test_piano_roll=True`) and never modifies FL state or prompts for confirmation. The other
-        actions write FL's script folders and (Windows) the controller registry values (with
+        loopback capture, Patch Mine, optional read-only Piano Roll trigger when
+        `test_piano_roll=True`, and optional passive FL-only audio loopback check when
+        `test_audio_loopback=True`) and never modifies FL state or prompts for confirmation. The
+        other actions write FL's script folders and (Windows) the controller registry values (with
         `index_factory_patches=True` also bootstrapping factory presets in `'fix'`); pass
         `dry_run=True` to preview them. Clients with elicitation get a confirmation dialog before
         a real write; declining returns `ok=False, cancelled=True` without touching anything. After
@@ -434,8 +450,13 @@ def register(
         if action == "check":
             return await to_thread.run_sync(setup_service.setup_check)
         if action == "self_test":
+            st_kwargs: dict[str, Any] = {"test_piano_roll": test_piano_roll}
+            if test_audio_loopback:
+                st_kwargs["test_audio_loopback"] = True
+            if timeout_sec is not None:
+                st_kwargs["timeout_sec"] = timeout_sec
             return await to_thread.run_sync(
-                partial(setup_service.setup_self_test, test_piano_roll=test_piano_roll)
+                partial(setup_service.setup_self_test, **st_kwargs)
             )
         if action == "fix":
             fix_kwargs: dict[str, Any] = {"dry_run": dry_run}
@@ -861,6 +882,16 @@ def register(
             except Exception as exc:  # noqa: BLE001
                 notes.append(f"version history unavailable: {exc}")
 
+        sync_info: dict[str, Any] | None = None
+        if project_path:
+            try:
+                from .. import project_sync
+
+                sync_info = project_sync.get_sync_status(project_path)
+                session_console.record_sync_state(sync_info)
+            except Exception as exc:  # noqa: BLE001 - live sync status is best effort
+                notes.append(f"project sync status unavailable: {exc}")
+
         history = active_journal.history(limit=25)
         try:
             compact = "compact" in (describe_toolsets().get("groups") or {})
@@ -893,6 +924,10 @@ def register(
         for key in ("energy", "meters", "ab_audio"):
             if telemetry.get(key):
                 state[key] = telemetry[key]
+        if sync_info is not None:
+            state["sync"] = sync_info
+        elif telemetry.get("sync"):
+            state["sync"] = telemetry["sync"]
         try:
             takes = _sync_console_takes()
         except Exception as exc:  # noqa: BLE001 - takes are a nicety

@@ -19,6 +19,7 @@ from ... import (
     midi_to_flp,
     path_guard,
     project_memory,
+    project_sync,
     session_console,
     song_arranger,
     state_store,
@@ -60,7 +61,7 @@ _TX_MANAGER = flp_transaction.default_manager(
     persist_pending=state_store.env_requests_persistence(),
 )
 
-# Canonical 33-tool registration order matching the original monolithic tools/project.py.
+# Canonical 35-tool registration order matching the modularized tools/project package.
 _TOOL_ORDER: tuple[str, ...] = (
     "project_inspect_flp",
     "project_audit_flp",
@@ -95,7 +96,108 @@ _TOOL_ORDER: tuple[str, ...] = (
     "project_midi_to_flp",
     "project_arrange_song",
     "project_style_dna",
+    "project_sync_status",
+    "project_sync_handoff",
 )
+
+
+def _safe_record_console_sync(status: Any) -> None:
+    """Push a sync status dict into the Session Console cache without ever failing callers."""
+    if not isinstance(status, dict):
+        return
+    try:
+        _helpers._mod("session_console").record_sync_state(status)
+    except Exception:  # noqa: BLE001 - console telemetry must never break project ops
+        log.debug("could not record sync state to session console", exc_info=True)
+
+
+def _safe_record_disk_commit(
+    out_path: Any,
+    *,
+    version_id: str | None = None,
+    summary: str = "",
+    op_count: int = 0,
+    source: str = "offline_commit",
+) -> None:
+    """Record an offline disk write in `project_sync` and refresh Session Console sync state."""
+    if not out_path:
+        return
+    try:
+        ps = _helpers._mod("project_sync")
+        ps.record_disk_commit(
+            out_path,
+            version_id=version_id,
+            summary=summary,
+            op_count=op_count,
+            source=source,
+        )
+        _safe_record_console_sync(ps.get_sync_status(out_path))
+    except Exception:  # noqa: BLE001 - sync tracking must never break offline project ops
+        log.debug("could not record disk commit sync state for %s", out_path, exc_info=True)
+
+
+def _safe_record_reloaded(out_path: Any, *, fl_title: str | None = None) -> None:
+    """Record a confirmed FL reload in `project_sync` and refresh Session Console sync state."""
+    if not out_path:
+        return
+    try:
+        ps = _helpers._mod("project_sync")
+        ps.mark_reloaded(out_path, fl_title=fl_title)
+        _safe_record_console_sync(ps.get_sync_status(out_path))
+    except Exception:  # noqa: BLE001 - sync tracking must never break project ops
+        log.debug("could not record reloaded sync state for %s", out_path, exc_info=True)
+
+
+def _safe_record_live_baseline(
+    flp_path: Any,
+    *,
+    version_id: str | None = None,
+    fl_title: str | None = None,
+    source: str = "live_save",
+) -> None:
+    """Record a live FL save baseline in `project_sync` and refresh Session Console sync state."""
+    if not flp_path:
+        return
+    try:
+        ps = _helpers._mod("project_sync")
+        ps.record_live_baseline(flp_path, version_id=version_id, fl_title=fl_title, source=source)
+        _safe_record_console_sync(ps.get_sync_status(flp_path))
+    except Exception:  # noqa: BLE001 - sync tracking must never break live save ops
+        log.debug("could not record live baseline sync state for %s", flp_path, exc_info=True)
+
+
+def _resolve_sync_path(
+    project_path: str | None,
+    *,
+    mode: str = "read",
+) -> tuple[str | None, dict[str, Any] | None]:
+    """Guard an explicit `project_path` or gracefully resolve FL Studio's open project path."""
+    guarded = _guard_optional_path(project_path, mode=mode, purpose="project")  # type: ignore[arg-type]
+    if guarded is not None:
+        return guarded, None
+    try:
+        resolved, err = _resolve_project_path(None)
+    except Exception as exc:  # noqa: BLE001 - best-effort live resolution
+        log.debug("live project path resolution failed for sync: %s", exc)
+        resolved, err = None, {"ok": False, "error": "project_path_unresolved", "detail": str(exc)}
+    if resolved:
+        path_guard.guard_path(resolved, mode=mode, purpose="project", allow_missing=True)  # type: ignore[arg-type]
+        return resolved, None
+    ps = _helpers._mod("project_sync")
+    running = bool(ps._is_fl_running()) if hasattr(ps, "_is_fl_running") else False
+    err_dict = err if isinstance(err, dict) else {}
+    return None, {
+        "ok": False,
+        "state": "fl_closed" if not running else "missing",
+        "project_path": None,
+        "fl_running": running,
+        "needs_reload": False,
+        "safe_to_edit_offline": False,
+        "safe_to_render_cli": False,
+        "error": err_dict.get("error") or ("fl_closed" if not running else "unsaved_project"),
+        "hint": err_dict.get("hint")
+        or "Pass `project_path` explicitly (path to the saved `.flp`) or save the project in FL Studio first.",
+    }
 
 
 def register(tools: ToolRegistrar, journal: Any = None) -> None:
@@ -153,6 +255,11 @@ __all__ = [
     "_record_planned_energy",
     "_reopen_fn",
     "_resolve_project_path",
+    "_resolve_sync_path",
+    "_safe_record_console_sync",
+    "_safe_record_disk_commit",
+    "_safe_record_live_baseline",
+    "_safe_record_reloaded",
     "_same_file",
     "_tx_is_open",
     "_tx_summary",
@@ -173,6 +280,7 @@ __all__ = [
     "midi_to_flp",
     "path_guard",
     "project_memory",
+    "project_sync",
     "register",
     "session_console",
     "song_arranger",

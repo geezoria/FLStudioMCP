@@ -245,7 +245,20 @@ def register(tools: Any) -> None:
         `error='not_confirmed'` and leaves the transaction open.
         """
         pkg = _pkg()
+        mgr = get_tx_manager()
         pkg._guard_tx_paths(tx_id, mode="write")
+        tx_path: Any = None
+        tx_label = ""
+        tx_op_count = 0
+        try:
+            with mgr._lock:
+                tx_obj = mgr._txs.get(tx_id)
+                if tx_obj is not None:
+                    tx_path = getattr(tx_obj, "path", None)
+                    tx_label = str(getattr(tx_obj, "label", "") or "")
+                    tx_op_count = len(getattr(tx_obj, "ops", ()) or ())
+        except Exception:  # noqa: BLE001 - best-effort sync metadata lookup
+            pass
         summary = pkg._tx_summary(tx_id) if ctx is not None else None
         if summary is not None:
             summary["allow_inplace_update"] = bool(allow_inplace_update)
@@ -264,12 +277,26 @@ def register(tools: Any) -> None:
                     tx_id=tx_id,
                     hint="The transaction is still open: call project_tx_commit again or project_tx_abort.",
                 )
-        return get_tx_manager().commit(
+        res = mgr.commit(
             tx_id,
             check_changed_fn=pkg._changed_flag_check(),
             reopen_fn=pkg._reopen_fn(reopen),
             allow_inplace_update=allow_inplace_update,
         )
+        if isinstance(res, dict) and res.get("ok"):
+            committed_path = res.get("path") or res.get("output_path") or tx_path
+            if res.get("reloaded") is True:
+                pkg._safe_record_reloaded(committed_path)
+            else:
+                commit_summary = tx_label or (f"Committed {tx_op_count} transaction op(s)" if tx_op_count else "Committed FLP transaction")
+                pkg._safe_record_disk_commit(
+                    committed_path,
+                    version_id=res.get("version_id"),
+                    summary=commit_summary,
+                    op_count=tx_op_count,
+                    source="tx_commit",
+                )
+        return res
 
     @tools.write("Abort FLP Transaction", destructive=False)
     def project_tx_abort(
@@ -390,9 +417,22 @@ def register(tools: Any) -> None:
             )
             if answer is not None and not answer.get("approved"):
                 return pkg._not_confirmed(answer, project_path=str(path), version_id=version_id)
-        return mgr.rollback(
+        res = mgr.rollback(
             path,
             version_id,
             check_changed_fn=pkg._changed_flag_check(),
             reopen_fn=pkg._reopen_fn(reopen),
         )
+        if isinstance(res, dict) and res.get("ok"):
+            rb_path = res.get("path") or path
+            if res.get("reloaded") is True:
+                pkg._safe_record_reloaded(rb_path)
+            else:
+                ver_label = res.get("version_id") or version_id
+                pkg._safe_record_disk_commit(
+                    rb_path,
+                    version_id=res.get("version_id"),
+                    summary=f"Rolled back to {ver_label}",
+                    source="version_rollback",
+                )
+        return res

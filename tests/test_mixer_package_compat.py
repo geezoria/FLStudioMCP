@@ -62,6 +62,7 @@ EXPECTED_MIXER_TOOLS = (
     "mixer_bounce_stems",
     "mixer_vocal_chain",
     "mixer_vocal_balance",
+    "mixer_critique_mix",
 )
 
 
@@ -108,9 +109,9 @@ def test_mixer_is_package_with_expected_submodules():
         assert (pkg_dir / f"{sub}.py").is_file()
 
 
-def test_mixer_registers_exact_50_tools_in_canonical_order():
+def test_mixer_registers_exact_51_tools_in_canonical_order():
     reg = _register_all()
-    assert len(reg.order) == 50
+    assert len(reg.order) == 51
     assert tuple(reg.order) == EXPECTED_MIXER_TOOLS
     assert tuple(mixer_tools._TOOL_ORDER) == EXPECTED_MIXER_TOOLS
 
