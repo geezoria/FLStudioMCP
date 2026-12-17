@@ -749,3 +749,157 @@ def test_reload_project_guidance_platforms_and_mru_status(tmp_path, monkeypatch)
     monkeypatch.setattr(fl_windows.sys, "platform", "linux")
     lin = fl_windows.reload_project_guidance(flp)
     assert lin["can_trigger_directly"] is False and lin["method"] == "unsupported"
+
+
+def test_relaunch_fl_project_safely_windows_and_macos(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from fl_studio_mcp import fl_render, flp_transaction
+
+    flp = tmp_path / "MyTrack.flp"
+    flp.write_bytes(b"FLhd")
+    fake_exe = tmp_path / "FL64.exe"
+    fake_exe.write_bytes(b"MZ")
+
+    # macOS delegates directly to reopen_project_in_fl.
+    monkeypatch.setattr(fl_windows.sys, "platform", "darwin")
+    mac_calls = []
+    monkeypatch.setattr(
+        fl_windows,
+        "reopen_project_in_fl",
+        lambda path: mac_calls.append(path) or {"ok": True, "triggered": True, "path": str(path)},
+    )
+    mac_res = fl_windows.relaunch_fl_project_safely(flp)
+    assert mac_res["ok"] is True and mac_calls == [flp.resolve()]
+
+    # Switch to Windows for the 5 safety paths.
+    monkeypatch.setattr(fl_windows.sys, "platform", "win32")
+    monkeypatch.setattr(flp_transaction, "recent_flp_paths", lambda: [flp])
+    monkeypatch.setattr(fl_render, "executable", lambda: fake_exe)
+
+    posted: list[tuple[int, int, int, int]] = []
+    popen_calls: list[tuple[list[str], dict]] = []
+    run_calls: list[tuple] = []
+
+    class FakeUser32:
+        def PostMessageW(self, hwnd, msg, wparam, lparam):
+            posted.append((hwnd, msg, wparam, lparam))
+            return 1
+
+    monkeypatch.setattr(fl_windows, "_user32", lambda: FakeUser32())
+    monkeypatch.setattr(
+        fl_windows.subprocess,
+        "Popen",
+        lambda cmd, **kw: popen_calls.append((list(cmd), kw)) or SimpleNamespace(pid=43210),
+    )
+    monkeypatch.setattr(fl_windows.subprocess, "run", lambda *a, **kw: run_calls.append((a, kw)))
+    monkeypatch.setattr(fl_windows.time, "sleep", lambda _dt: None)
+
+    # Path 1: allow_restart=False (safe default) never closes FL or spawns a duplicate.
+    monkeypatch.setattr(fl_render, "fl_instance_count", lambda: 1)
+    monkeypatch.setattr(fl_windows, "fl_main_window_title", lambda: "MyTrack.flp - FL Studio 2026")
+    res_default = fl_windows.relaunch_fl_project_safely(flp, allow_restart=False)
+    assert res_default["ok"] is True
+    assert res_default["reloaded"] is False
+    assert res_default["manual_reload_required"] is True
+    assert res_default["restart_available"] is True
+    assert isinstance(res_default["guidance"], dict)
+    assert res_default["guidance"]["filename"] == "MyTrack.flp"
+    assert posted == [] and popen_calls == []
+
+    # Path 2: Dirty window title (unsaved edits) refuses cleanly without posting WM_CLOSE.
+    monkeypatch.setattr(fl_windows, "open_dialogs", lambda: [])
+    for dirty_title in (
+        "MyTrack.flp - FL Studio 2026*",
+        "MyTrack.flp* - FL Studio 2026",
+        "MyTrack.flp (unsaved) - FL Studio 2026",
+        "MyTrack.flp [modified] - FL Studio 2026",
+    ):
+        monkeypatch.setattr(fl_windows, "fl_main_window_title", lambda t=dirty_title: t)
+        res_dirty = fl_windows.relaunch_fl_project_safely(flp, allow_restart=True)
+        assert res_dirty["ok"] is False
+        assert res_dirty["error"] == "unsaved_edits_in_fl"
+        assert res_dirty["reloaded"] is False
+        assert "Save in FL Studio first" in res_dirty["hint"]
+    assert posted == [] and popen_calls == []
+
+    # Path 3: Open modal dialog refuses cleanly without posting WM_CLOSE.
+    monkeypatch.setattr(fl_windows, "fl_main_window_title", lambda: "MyTrack.flp - FL Studio 2026")
+    monkeypatch.setattr(fl_windows, "open_dialogs", lambda: ["Recording"])
+    res_dialog = fl_windows.relaunch_fl_project_safely(flp, allow_restart=True)
+    assert res_dialog["ok"] is False
+    assert res_dialog["error"] == "fl_dialog_open"
+    assert res_dialog["reloaded"] is False
+    assert res_dialog["open_dialogs"] == ["Recording"]
+    assert posted == [] and popen_calls == []
+
+    # Path 4: Close timeout NEVER kills FL and does NOT launch a duplicate.
+    monkeypatch.setattr(fl_windows, "open_dialogs", lambda: [])
+    monkeypatch.setattr(
+        fl_windows,
+        "_windows",
+        lambda _u, parent=None: [(777, fl_windows.MAIN_FORM_CLASS, "MyTrack.flp - FL Studio 2026", 99)],
+    )
+    monkeypatch.setattr(fl_render, "fl_instance_count", lambda: 1)
+    res_timeout = fl_windows.relaunch_fl_project_safely(flp, allow_restart=True, wait_close_sec=0.0)
+    assert res_timeout["ok"] is False
+    assert res_timeout["error"] == "fl_close_timeout"
+    assert res_timeout["reloaded"] is False
+    assert "did not close" in res_timeout["hint"]
+    assert posted == [(777, fl_windows.WM_CLOSE, 0, 0)]
+    assert popen_calls == [] and run_calls == []
+
+    # Path 5: Clean close + relaunch success.
+    posted.clear()
+    win_states = iter([
+        [(888, fl_windows.MAIN_FORM_CLASS, "MyTrack.flp - FL Studio 2026", 99)],  # initial enumerate
+        [(888, fl_windows.MAIN_FORM_CLASS, "MyTrack.flp - FL Studio 2026", 99)],  # poll 1: still closing
+        [],  # poll 2: window closed
+    ])
+    inst_counts = iter([1, 0])
+    monkeypatch.setattr(fl_windows, "_windows", lambda _u, parent=None: next(win_states, []))
+    monkeypatch.setattr(fl_render, "fl_instance_count", lambda: next(inst_counts, 0))
+    res_ok = fl_windows.relaunch_fl_project_safely(
+        flp,
+        allow_restart=True,
+        fl_exe=fake_exe,
+        wait_close_sec=2.0,
+    )
+    assert res_ok == {
+        "ok": True,
+        "reloaded": True,
+        "restarted": True,
+        "project_path": str(flp.resolve()),
+        "pid": 43210,
+    }
+    assert posted == [(888, fl_windows.WM_CLOSE, 0, 0)]
+    assert len(popen_calls) == 1
+    cmd, kw = popen_calls[0]
+    assert cmd == [str(fake_exe), str(flp.resolve())]
+    assert kw["creationflags"] & getattr(fl_windows.subprocess, "CREATE_NEW_PROCESS_GROUP", 0) == getattr(
+        fl_windows.subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+    )
+    assert run_calls == []
+
+
+def test_fl_render_running_includes_live_alternative(tmp_path, monkeypatch):
+    from pathlib import Path
+    from fl_studio_mcp import fl_render
+
+    flp = tmp_path / "Track.flp"
+    flp.write_bytes(b"FLhd")
+    monkeypatch.setattr(fl_render, "executable", lambda: Path("FL64.exe"))
+    monkeypatch.setattr(fl_render, "fl_instance_count", lambda: 1)
+    monkeypatch.setattr(fl_render, "_WAIT_POLL_SEC", 0.01)
+
+    immediate = fl_render.render(flp)
+    assert immediate["ok"] is False
+    assert immediate["error"] == "FL Studio is already running"
+    assert immediate["live_alternative"]["tool"] == "mixer_bounce_stems"
+    assert "mixer_listen" in immediate["live_alternative"]["hint"]
+
+    timed_out = fl_render.render(flp, wait_for_fl_close_sec=0.03)
+    assert timed_out["ok"] is False
+    assert timed_out["error"] == "FL Studio is still running"
+    assert "waited_for_fl_sec" in timed_out and "hint" in timed_out
+    assert timed_out["live_alternative"]["tool"] == "mixer_bounce_stems"
+    assert "mixer_listen" in timed_out["live_alternative"]["hint"]

@@ -390,3 +390,27 @@ def test_apply_edit_validates_parameters():
         flp_writer.edit_param_names("explode")
     assert flp_writer.validate_edit_params("transpose_pattern", {"pattern": 1, "semitones": 2, "channel": 3}) == {
         "pattern": 1, "semitones": 2, "channel": [3]}
+
+
+def test_flp_writer_package_structure_loc_and_exports():
+    import importlib
+
+    assert hasattr(flp_writer, "__path__"), "fl_studio_mcp.flp_writer must be a package"
+    pkg_dir = Path(flp_writer.__file__).parent
+    assert Path(flp_writer.__file__).name == "__init__.py"
+    for sub in ("_events", "_clips", "_notes", "_diff"):
+        mod = importlib.import_module(f"fl_studio_mcp.flp_writer.{sub}")
+        assert getattr(flp_writer, sub) is mod
+        assert (pkg_dir / f"{sub}.py").is_file()
+    for py_file in sorted(pkg_dir.glob("*.py")):
+        loc = len(py_file.read_text(encoding="utf-8").splitlines())
+        assert loc < 650, f"{py_file.name} has {loc} LOC (must be < 650)"
+    for name in (
+        "SURGICAL_OPS", "arrange_flp", "move_clips", "delete_clips", "duplicate_section",
+        "replace_pattern_notes", "transpose_pattern", "audit_flp", "diff_flp", "decode_full_notes",
+        "apply_edit", "validate_edit_params", "edit_param_names",
+        "_encode_event", "_encode_string", "_atomic_write", "_build_pattern_clip", "_build_channel_clip",
+        "_expand_placements", "_expand_markers", "_build_marker_events", "_replace_pattern_body",
+        "_pattern_note_payloads", "_resolve_asset_path", "_scan_project", "_diff_mixer_slots",
+    ):
+        assert hasattr(flp_writer, name), f"Missing flp_writer export: {name}"

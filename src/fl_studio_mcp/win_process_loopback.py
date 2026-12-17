@@ -182,7 +182,7 @@ def windows_build_number() -> int:
         try:
             build = max(build, int(pv[2]))
         except (TypeError, ValueError):
-            pass
+            log.debug("could not parse Windows platform_version build from %r", pv, exc_info=True)
     return build
 
 
@@ -425,7 +425,7 @@ class _CompletionHandler:
             try:
                 self._k32.CloseHandle(self.event)
             except Exception:  # pragma: no cover
-                pass
+                log.debug("CloseHandle failed during process loopback finalize", exc_info=True)
             self.event = None
         if self._deferred_op_ptr:
             op = self._deferred_op_ptr
@@ -433,7 +433,7 @@ class _CompletionHandler:
             try:
                 _release(op)
             except Exception:  # pragma: no cover
-                pass
+                log.debug("COM Release failed for deferred loopback operation", exc_info=True)
         self._pinned_payload = None
         if not from_com:
             # No thunk is running: break the bound-method reference cycle now.
@@ -477,7 +477,7 @@ class _CompletionHandler:
             if ev:
                 self._k32.SetEvent(ev)
         except Exception:  # pragma: no cover
-            pass
+            log.debug("SetEvent failed in ActivateCompleted callback", exc_info=True)
         return S_OK
 
     def wait(self, timeout_ms: int) -> bool:
@@ -636,7 +636,7 @@ def _stop_client(client_ptr: int) -> None:
     try:
         _vcall(client_ptr, 11, ctypes.c_long, ())
     except Exception:
-        pass
+        log.debug("IAudioClient.Stop failed during cleanup", exc_info=True)
 
 
 def _pump_capture(cap_ptr: int, seconds: float, sample_rate: int) -> tuple[bytes, int, int]:
@@ -740,7 +740,7 @@ def capture_windows_process_loopback(
             try:
                 staged.unlink(missing_ok=True)
             except OSError:
-                pass
+                log.debug("could not remove partial process loopback WAV %s", staged, exc_info=True)
         if did_init:
             if activation_in_flight:
                 # COM can still complete the activation on an MTA worker thread and call the

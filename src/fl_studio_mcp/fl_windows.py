@@ -1072,7 +1072,7 @@ end tell
                 frontmost_app = lines[3].strip() or None if len(lines) > 3 else None
                 frontmost_bundle = lines[4].strip() or None if len(lines) > 4 else None
         except (OSError, subprocess.TimeoutExpired):
-            pass
+            log.debug("macOS piano roll diagnostics osascript failed", exc_info=True)
 
     out: dict[str, Any] = {
         "platform": "darwin",
@@ -1390,7 +1390,7 @@ def reload_project_guidance(flp_path: str | Path) -> dict[str, Any]:
         try:
             entry_keys.add(_norm_path_key(entry.resolve()))
         except OSError:
-            pass
+            log.debug("could not resolve MRU entry %s", entry, exc_info=True)
         if target_keys & entry_keys:
             mru_index = idx
             mru_filename_match = True
@@ -1494,7 +1494,7 @@ def reopen_project_in_fl(flp_path: str | Path, *, wait_load_sec: float = 0.0,
     try:
         p = p.resolve()
     except OSError:
-        pass
+        log.debug("could not resolve flp_path %s before reopen", p, exc_info=True)
     if not p.is_file():
         raise ValueError(f"Project file not found: {p}")
     if isinstance(wait_load_sec, bool) or not isinstance(wait_load_sec, (int, float)) or not math.isfinite(wait_load_sec):
@@ -1570,3 +1570,181 @@ def reopen_project_in_fl(flp_path: str | Path, *, wait_load_sec: float = 0.0,
     if confirm > 0:
         out["load_confirmed"] = _confirm_project_load(requested_at, confirm)
     return out
+
+
+def _title_indicates_unsaved_changes(title: str | None) -> bool:
+    """Return True when FL Studio's main window caption indicates unsaved edits."""
+    if not title:
+        return False
+    stripped = title.strip()
+    if stripped.endswith("*"):
+        return True
+    lower = stripped.casefold()
+    if "(unsaved)" in lower or "[modified]" in lower:
+        return True
+    return any(part.strip().endswith("*") for part in stripped.split(" - "))
+
+
+def relaunch_fl_project_safely(
+    flp_path: str | Path,
+    *,
+    allow_restart: bool = False,
+    fl_exe: str | Path | None = None,
+    wait_close_sec: float = 10.0,
+) -> dict[str, Any]:
+    """Safely reload `flp_path` in FL Studio with opt-in clean restart on Windows.
+
+    - macOS: delegates directly to `reopen_project_in_fl(flp_path)` (Apple Event).
+    - Windows (`allow_restart=False`, default): never closes FL or spawns a duplicate
+      instance; returns structured manual reload guidance with `restart_available=True`.
+    - Windows (`allow_restart=True`): refuses if FL's caption indicates unsaved edits
+      or any modal dialog is open; otherwise posts `WM_CLOSE` gracefully, waits up to
+      `wait_close_sec` for FL to exit (never force-killing FL), and launches a clean
+      detached FL instance with `flp_path`.
+    """
+    p = Path(flp_path).expanduser()
+    if p.suffix.lower() != ".flp":
+        raise ValueError("flp_path must end with .flp")
+    try:
+        p = p.resolve()
+    except OSError:
+        log.debug("could not resolve flp_path %s before relaunch", p, exc_info=True)
+    if not p.is_file():
+        raise ValueError(f"Project file not found: {p}")
+    if (
+        isinstance(wait_close_sec, bool)
+        or not isinstance(wait_close_sec, (int, float))
+        or not math.isfinite(wait_close_sec)
+        or wait_close_sec < 0
+    ):
+        raise ValueError("wait_close_sec must be a finite non-negative number of seconds")
+    wait_sec = min(float(wait_close_sec), 120.0)
+
+    if sys.platform == "darwin":
+        return reopen_project_in_fl(p)
+
+    if sys.platform != "win32":
+        return {
+            "ok": False,
+            "reloaded": False,
+            "project_path": str(p),
+            "error": f"Safe project relaunch is not supported on {sys.platform}",
+        }
+
+    if not allow_restart:
+        return {
+            "ok": True,
+            "reloaded": False,
+            "manual_reload_required": True,
+            "restart_available": True,
+            "guidance": reload_project_guidance(p),
+        }
+
+    from . import fl_render
+
+    title = fl_main_window_title()
+    if _title_indicates_unsaved_changes(title):
+        return {
+            "ok": False,
+            "error": "unsaved_edits_in_fl",
+            "reloaded": False,
+            "window_title": title,
+            "hint": "Save in FL Studio first before clean-restarting.",
+        }
+
+    dialogs = open_dialogs()
+    if dialogs:
+        return {
+            "ok": False,
+            "error": "fl_dialog_open",
+            "reloaded": False,
+            "open_dialogs": dialogs,
+            "hint": f"Close FL Studio's open dialog(s) ({', '.join(dialogs)}) before clean-restarting.",
+        }
+
+    user32 = _user32()
+    main_windows: list[tuple[int, int]] = []
+    if user32 is not None:
+        try:
+            main_windows = [
+                (hwnd, pid)
+                for hwnd, cls, _t, pid in _windows(user32)
+                if cls == MAIN_FORM_CLASS
+            ]
+        except Exception:
+            log.debug("could not enumerate FL main windows for relaunch", exc_info=True)
+            main_windows = []
+
+    exe: Path | None = Path(fl_exe).expanduser() if fl_exe is not None else fl_render.executable()
+    if exe is None and main_windows:
+        proc_dir = _process_dir(main_windows[0][1])
+        if proc_dir is not None and (proc_dir / "FL64.exe").is_file():
+            exe = proc_dir / "FL64.exe"
+    if exe is None:
+        return {
+            "ok": False,
+            "error": "fl_executable_not_found",
+            "reloaded": False,
+            "hint": "Set FLMCP_FL_BINARY or pass fl_exe pointing to FL64.exe.",
+        }
+
+    was_running = bool(main_windows) or fl_render.fl_instance_count() > 0
+    if was_running:
+        if user32 is None or not main_windows:
+            return {
+                "ok": False,
+                "error": "fl_window_not_found",
+                "reloaded": False,
+                "hint": "FL Studio is running but its main window could not be found; close it manually.",
+            }
+        for hwnd, _pid in main_windows:
+            user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+        deadline = time.monotonic() + wait_sec
+        exited = False
+        while True:
+            still_has_window = False
+            try:
+                still_has_window = any(
+                    cls == MAIN_FORM_CLASS for _h, cls, _t, _p in _windows(user32)
+                )
+            except Exception:
+                log.debug("could not check FL windows during close wait", exc_info=True)
+            if not still_has_window and fl_render.fl_instance_count() == 0:
+                exited = True
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(0.1, remaining))
+        if not exited:
+            return {
+                "ok": False,
+                "error": "fl_close_timeout",
+                "reloaded": False,
+                "hint": "FL Studio did not close (it may have prompted to save). Finish closing or reload manually.",
+            }
+
+    flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    try:
+        proc = subprocess.Popen(
+            [str(exe), str(p)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=flags,
+        )
+    except OSError as exc:
+        return {
+            "ok": False,
+            "error": f"{type(exc).__name__}: {exc}",
+            "reloaded": False,
+            "project_path": str(p),
+        }
+
+    return {
+        "ok": True,
+        "reloaded": True,
+        "restarted": was_running,
+        "project_path": str(p),
+        "pid": getattr(proc, "pid", None),
+    }

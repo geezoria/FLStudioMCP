@@ -214,9 +214,25 @@ def _read_command():
 
 
 def _write_json(path, data):
-    body = json.dumps(data, ensure_ascii=True, separators=(",", ":"))
-    with open(path, "w", encoding="utf-8") as output:
+    body = json.dumps(data, ensure_ascii=True, separators=(",", ":")) + "\n"
+    with open(path, "w", encoding="utf-8", newline="\n") as output:
         output.write(body)
+
+
+def _heartbeat_sync_telemetry():
+    changed_flag = (
+        _safe(general.getChangedFlag)
+        if general is not None and hasattr(general, "getChangedFlag")
+        else None
+    )
+    if isinstance(changed_flag, bool) or not isinstance(changed_flag, int):
+        changed_flag = None
+    telemetry = {"changed_flag": changed_flag}
+    if general is not None and hasattr(general, "getProjectTitle"):
+        title = _safe(general.getProjectTitle)
+        if isinstance(title, str):
+            telemetry["project_title"] = title
+    return telemetry
 
 
 def _bridge_status():
@@ -239,6 +255,7 @@ def _heartbeat_status():
     status = _bridge_status()
     if status["last_project_load"] is None:
         del status["last_project_load"]
+    status.update(_heartbeat_sync_telemetry())
     return status
 
 
@@ -301,12 +318,12 @@ def _poll_command():
     if "results" not in response:
         response["elapsed_ms"] = elapsed_ms
     try:
-        _pending_response = json.dumps(response, ensure_ascii=True, separators=(",", ":"))
+        _pending_response = json.dumps(response, ensure_ascii=True, separators=(",", ":")) + "\n"
     except Exception as e:
         _pending_response = json.dumps({
             "id": request_id, "ok": False, "error": "cannot serialize response: %s" % e,
             "elapsed_ms": elapsed_ms,
-        })
+        }) + "\n"
 
 
 def _run_bridge_tick():
@@ -318,7 +335,7 @@ def _run_bridge_tick():
         _poll_command()
         if _pending_response is not None:
             try:
-                with open(RESPONSE_FILE, "w", encoding="utf-8") as response_file:
+                with open(RESPONSE_FILE, "w", encoding="utf-8", newline="\n") as response_file:
                     response_file.write(_pending_response)
                 _pending_response = None
             except Exception as e:
