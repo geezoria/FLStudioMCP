@@ -241,52 +241,55 @@ def _configure_durable_state() -> bool:
         from .tools import project as project_tools
 
         if not state_store.env_requests_persistence():
-            was_persisting = _DURABLE_STATE_CONFIG is not None and _DURABLE_STATE_CONFIG[0]
-            any_persisting = (
-                bool(getattr(project_tools._TX_MANAGER, "_persist_pending", False))
-                or bool(getattr(variations._STORE, "_persist", False))
-                or bool(getattr(job_manager._default, "_persist", False))
-                or bool(getattr(project_sync._default, "_persist", False))
-            )
-            if was_persisting or any_persisting:
+            if bool(getattr(variations._STORE, "_persist", False)):
                 variations.configure_takes_store(persist=False)
+            if bool(getattr(job_manager._default, "_persist", False)):
                 job_manager.configure_job_manager(persist=False)
+            if bool(getattr(project_tools._TX_MANAGER, "_persist_pending", False)):
                 project_tools._TX_MANAGER = flp_transaction.default_manager(persist_pending=False)
+            if bool(getattr(project_sync._default, "_persist", False)):
                 project_sync.configure_sync_tracker(persist=False)
             _DURABLE_STATE_CONFIG = (False, None)
             return False
 
         target_dir = state_store.state_dir().expanduser()
-        tx_mgr = project_tools._TX_MANAGER
         takes_store = variations._STORE
         jobs_mgr = job_manager._default
+        tx_mgr = project_tools._TX_MANAGER
         sync_tracker = project_sync._default
 
-        if (
-            _DURABLE_STATE_CONFIG == (True, target_dir)
-            and tx_mgr is not None
-            and bool(getattr(tx_mgr, "_persist_pending", False))
-            and getattr(tx_mgr, "_state_dir", None) == target_dir
-            and takes_store is not None
+        if not (
+            takes_store is not None
             and bool(getattr(takes_store, "_persist", False))
             and getattr(takes_store, "_state_dir", None) == target_dir
-            and jobs_mgr is not None
+        ):
+            variations.configure_takes_store(persist=True, state_dir=target_dir)
+
+        if not (
+            jobs_mgr is not None
             and not bool(getattr(jobs_mgr, "_closed", False))
             and bool(getattr(jobs_mgr, "_persist", False))
             and getattr(jobs_mgr, "_state_dir", None) == target_dir
-            and sync_tracker is not None
+        ):
+            job_manager.configure_job_manager(persist=True, state_dir=target_dir)
+
+        if not (
+            tx_mgr is not None
+            and bool(getattr(tx_mgr, "_persist_pending", False))
+            and getattr(tx_mgr, "_state_dir", None) == target_dir
+        ):
+            project_tools._TX_MANAGER = flp_transaction.default_manager(
+                persist_pending=True,
+                state_dir=target_dir,
+            )
+
+        if not (
+            sync_tracker is not None
             and bool(getattr(sync_tracker, "_persist", False))
             and getattr(sync_tracker, "_state_dir", None) == target_dir
         ):
-            return True
+            project_sync.configure_sync_tracker(persist=True, state_dir=target_dir)
 
-        variations.configure_takes_store(persist=True, state_dir=target_dir)
-        job_manager.configure_job_manager(persist=True, state_dir=target_dir)
-        project_tools._TX_MANAGER = flp_transaction.default_manager(
-            persist_pending=True,
-            state_dir=target_dir,
-        )
-        project_sync.configure_sync_tracker(persist=True, state_dir=target_dir)
         _DURABLE_STATE_CONFIG = (True, target_dir)
         return True
 
@@ -352,10 +355,11 @@ def _register_session_console(mcp: MCPServer) -> None:
     )
     async def session_console_resource() -> str:
         names = {t.name for t in await mcp.list_tools()}
-        compact = "fl_project" in names or "fl_flp" in names
+        active_routers = names & COMPACT_ROUTER_NAMES
+        compact = bool(active_routers & {"fl_project", "fl_flp", "fl_plugins"})
         initial_state: dict[str, Any] = {
-            "tools": meta.console_tool_names(compact),
-            "tool_actions": meta.console_tool_actions(compact),
+            "tools": meta.console_tool_names(compact, active_routers=active_routers),
+            "tool_actions": meta.console_tool_actions(compact, active_routers=active_routers),
         }
         initial_state.update(_latest_console_telemetry())
         return session_console.build_console_html(initial_state)

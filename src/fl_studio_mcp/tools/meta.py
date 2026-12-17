@@ -6,7 +6,7 @@ import logging
 import re
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from functools import partial
 from typing import Annotated, Any, Literal
 
@@ -102,16 +102,41 @@ COMPACT_CONSOLE_TOOL_ACTIONS: dict[str, str] = {
 COMPACT_CONSOLE_ACTIONS = COMPACT_CONSOLE_TOOL_ACTIONS
 
 
-def console_tool_names(compact: bool) -> dict[str, str]:
-    """Tool names for the Session Console buttons (version actions route through `fl_flp`
+def console_tool_names(
+    compact: bool,
+    *,
+    active_routers: Collection[str] | None = None,
+) -> dict[str, str]:
+    """Tool names for the Session Console buttons (version/sync actions route through `fl_flp`
     and session/meta tools such as `fl_rollback`, `fl_take_keep` and `fl_job_cancel` route
-    through `fl_project` when compact)."""
-    return dict(COMPACT_CONSOLE_TOOLS if compact else FLAT_CONSOLE_TOOLS)
+    through `fl_project` when compact and those routers are active)."""
+    if not compact:
+        return dict(FLAT_CONSOLE_TOOLS)
+    if active_routers is None:
+        return dict(COMPACT_CONSOLE_TOOLS)
+    active = set(active_routers)
+    return {
+        kind: (router if router in active else FLAT_CONSOLE_TOOLS[kind])
+        for kind, router in COMPACT_CONSOLE_TOOLS.items()
+    }
 
 
-def console_tool_actions(compact: bool) -> dict[str, str]:
+def console_tool_actions(
+    compact: bool,
+    *,
+    active_routers: Collection[str] | None = None,
+) -> dict[str, str]:
     """Compact router `action` names paired with `console_tool_names(compact)` (empty in flat mode)."""
-    return dict(COMPACT_CONSOLE_TOOL_ACTIONS) if compact else {}
+    if not compact:
+        return {}
+    if active_routers is None:
+        return dict(COMPACT_CONSOLE_TOOL_ACTIONS)
+    active = set(active_routers)
+    return {
+        kind: action
+        for kind, action in COMPACT_CONSOLE_TOOL_ACTIONS.items()
+        if COMPACT_CONSOLE_TOOLS[kind] in active
+    }
 
 
 def _console_project(project_path: str | None, project_name: str | None, memory: dict[str, Any] | None,
@@ -431,7 +456,7 @@ def register(
         ] = False,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
-        """Check, repair, install, update or live self-test the fLMCP bridge setup from chat (the JSON counterpart of `flmcp doctor [--fix]`, `flmcp self-test`, and `flmcp install`).
+        """Check, repair, install, update or live self-test the fLMCP bridge setup from chat (the JSON counterpart of `flmcp doctor [--fix]`, `flmcp doctor --self-test`, and `flmcp install`).
 
         `action='check'` is read-only and offline: it returns every link of the chain (scripts,
         MIDI port, controller assignment, FL instances), `issues` with fix hints and `next_steps`.
@@ -887,14 +912,28 @@ def register(
             try:
                 from .. import project_sync
 
-                sync_info = project_sync.get_sync_status(project_path)
+                raw_unsaved = live.get("has_unsaved_changes") if isinstance(live, dict) else None
+                sync_info = project_sync.get_sync_status(
+                    project_path,
+                    fl_running=True if connected else None,
+                    has_unsaved_edits=raw_unsaved if isinstance(raw_unsaved, bool) else None,
+                )
                 session_console.record_sync_state(sync_info)
             except Exception as exc:  # noqa: BLE001 - live sync status is best effort
                 notes.append(f"project sync status unavailable: {exc}")
 
         history = active_journal.history(limit=25)
+        active_routers: set[str] | None = None
         try:
-            compact = "compact" in (describe_toolsets().get("groups") or {})
+            groups_map = describe_toolsets().get("groups") or {}
+            compact_group = groups_map.get("compact")
+            if isinstance(compact_group, dict) and isinstance(
+                compact_group.get("enabled_tools"), (list, tuple, set)
+            ):
+                active_routers = {str(name) for name in compact_group["enabled_tools"]}
+                compact = bool(active_routers)
+            else:
+                compact = "compact" in groups_map
         except Exception:  # noqa: BLE001
             compact = True
         morph: dict[str, Any] | None = None
@@ -903,8 +942,8 @@ def register(
         except Exception as exc:  # noqa: BLE001 - the console still works without the morph pair
             notes.append(f"patch snapshots unavailable: {exc}")
 
-        tool_names = console_tool_names(compact)
-        tool_actions = console_tool_actions(compact)
+        tool_names = console_tool_names(compact, active_routers=active_routers)
+        tool_actions = console_tool_actions(compact, active_routers=active_routers)
         state: dict[str, Any] = {
             "ok": True,
             "resource_uri": session_console.CONSOLE_RESOURCE_URI,
@@ -1133,7 +1172,7 @@ def register(
     def fl_run_benchmark(
         categories: Annotated[
             list[str] | None,
-            Field(description="Optional FLBench categories to run: 'discovery', 'composition', 'flp_compiler', 'stems_remix', 'mixing_audio', 'sound_design', 'sample_library', 'reliability', 'v1_compiler', 'v1_production', 'v11_binary', 'v11_studio', 'v11_ux_platform', 'v12_hardening'. None runs all."),
+            Field(description="Optional FLBench categories to run: 'discovery', 'composition', 'flp_compiler', 'stems_remix', 'mixing_audio', 'sound_design', 'sample_library', 'reliability', 'v1_compiler', 'v1_production', 'v11_binary', 'v11_studio', 'v11_ux_platform', 'v12_hardening', 'v13_masterpiece'. None runs all."),
         ] = None,
         task_ids: Annotated[
             list[str] | None,

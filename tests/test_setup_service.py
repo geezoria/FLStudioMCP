@@ -789,7 +789,7 @@ def _step7(report: dict) -> dict:
 
 
 def test_self_test_audio_loopback_prerequisites(fl, monkeypatch):
-    """Step 7 covers skipped default, missing_audio_extra, fl_not_running, and no_backend."""
+    """Step 7 covers skipped default, missing_audio_extra, fl_not_running, bridge_offline, and no_backend."""
     from fl_studio_mcp import live_audio
 
     _wire_live_self_test(fl, monkeypatch, platform="win32")
@@ -832,12 +832,15 @@ def test_self_test_audio_loopback_prerequisites(fl, monkeypatch):
     assert s7["details"]["classification"] == "fl_not_running"
     assert "Play" in s7["hint"]
 
-    # 3b) FL Studio running but bridge ping failed -> fl_not_running.
+    # 3b) FL Studio running on Windows but bridge ping failed -> bridge_offline (not fl_not_running).
     _wire_live_self_test(fl, monkeypatch, platform="win32", ping_error=RuntimeError("bridge unavailable"))
     rep_ping_fail = setup_service.setup_self_test(test_audio_loopback=True)
     s7 = _step7(rep_ping_fail)
     assert s7["status"] == "warn"
-    assert s7["details"]["classification"] == "fl_not_running"
+    assert s7["details"]["classification"] == "bridge_offline"
+    assert s7["details"]["fl_running"] is True
+    assert s7["details"]["bridge_live"] is False
+    assert "fLMCP Bridge" in s7["hint"]
 
     # 4a) Windows without wasapi_process -> no_backend (even if endpoint wasapi_loopback exists).
     _wire_live_self_test(fl, monkeypatch, platform="win32")
@@ -1061,3 +1064,64 @@ def test_doctor_self_test_audio_cli_wiring(monkeypatch, capsys):
     assert calls[-1] == {"test_audio_loopback": True}
     assert "Live self-test" in out_standalone
     assert "[warn] audio_loopback:" in out_standalone
+
+
+def test_self_test_audio_loopback_macos_virtual_coremidi_runs_when_fl_running(fl, tmp_path, monkeypatch):
+    """[MR2-M6] On macOS, CoreAudio Process Tap isolates OsxFL directly without needing the MIDI bridge."""
+    from fl_studio_mcp import bridge_client, live_audio
+
+    _wire_live_self_test(fl, monkeypatch, platform="darwin")
+    # Virtual CoreMIDI mode with NO heartbeat -> Step 3 bridge_ping warns (bridge_live=False).
+    fl.outputs = []
+    monkeypatch.setattr(cli, "virtual_wake_available", lambda: True)
+    monkeypatch.setattr(cli, "virtual_wake_port_name", lambda: "fLMCP")
+    monkeypatch.setattr(
+        bridge_client,
+        "BridgeClient",
+        lambda **kw: (_ for _ in ()).throw(AssertionError("must not open second virtual source")),
+    )
+    hb_path = paths.bridge_dir() / "mcp_heartbeat.json"
+    if hb_path.exists():
+        hb_path.unlink()
+
+    capture_calls: list[tuple[float, dict]] = []
+    tmp_wav = tmp_path / "mac-tap.wav"
+    tmp_wav.write_bytes(b"RIFFmac")
+
+    def fake_mac_capture(seconds, **kw):
+        capture_calls.append((seconds, kw))
+        return {
+            "ok": True,
+            "backend": "coreaudio_tap",
+            "isolated": True,
+            "path": str(tmp_wav),
+            "temporary": True,
+            "capture_provenance": {
+                "backend": "coreaudio_tap",
+                "isolated_to_fl": True,
+                "signal_quality": {"rms_db": -14.0, "peak_db": -6.5, "silence_ratio": 0.0, "usable": True},
+            },
+        }
+
+    monkeypatch.setattr(live_audio, "capture_live", fake_mac_capture)
+
+    fl.running = 1
+    rep = setup_service.setup_self_test(test_audio_loopback=True)
+    json.dumps(rep)
+    assert rep["ok"] is True
+    by_name = {s["name"]: s for s in rep["steps"]}
+    assert by_name["bridge_ping"]["status"] == "warn"
+    assert by_name["audio_loopback"]["status"] == "pass"
+    assert by_name["audio_loopback"]["details"]["classification"] == "audible"
+    assert by_name["audio_loopback"]["details"]["backend"] == "coreaudio_tap"
+    assert capture_calls == [(0.6, {"strict_fl_only": True})]
+    assert not tmp_wav.exists()
+
+    # When FL Studio is NOT running on macOS, Step 7 still skips with fl_not_running without capturing.
+    capture_calls.clear()
+    fl.running = 0
+    rep_closed = setup_service.setup_self_test(test_audio_loopback=True)
+    s7_closed = _step7(rep_closed)
+    assert s7_closed["status"] == "warn"
+    assert s7_closed["details"]["classification"] == "fl_not_running"
+    assert capture_calls == []

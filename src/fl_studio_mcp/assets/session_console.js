@@ -3,12 +3,9 @@
   var SVGNS = "http://www.w3.org/2000/svg";
   var PROTOCOL = __PROTOCOL__;
   var CONSOLE_URI = __CONSOLE_URI__;
-  // Session Console 2.0 tools, used when `state.tools` doesn't name them.
+  // Session Console 2.0 & Live-Sync tools, used when `state.tools` doesn't name them.
   var V2_TOOLS = __V2_TOOLS__;
-  var SYNC_TOOLS = {
-    sync_reload: "project_sync_handoff",
-    sync_mark_reloaded: "project_sync_handoff"
-  };
+  var SYNC_TOOLS = __SYNC_TOOLS__;
   var SYNC_STATES = {
     in_sync: { label: "IN SYNC", pill: "ok" },
     disk_ahead: { label: "DISK AHEAD", pill: "busy" },
@@ -139,9 +136,10 @@
         }
         if ("sync" in state && !isSyncPayload(state.sync)) delete state.sync;
         if (data.tools && typeof data.tools === "object") {
-          state.tools = state.tools || {};
+          // Replace, never merge: switching compact -> flat with partial `data.tools`
+          // must drop stale router names (e.g. `fl_flp`) and stale router actions.
+          state.tools = {};
           for (var t in data.tools) if (typeof data.tools[t] === "string") state.tools[t] = data.tools[t];
-          // Replace, never merge: switching compact -> flat must drop the stale router actions.
           var acts = data.tool_actions && typeof data.tool_actions === "object" ? data.tool_actions : {};
           state.tool_actions = {};
           for (var a in acts) if (typeof acts[a] === "string") state.tool_actions[a] = acts[a];
@@ -152,7 +150,11 @@
         if (kind || isConsole || Object.prototype.hasOwnProperty.call(SYNC_STATES, syncKey)) {
           state.sync = data.sync;
         }
-      } else if (!result.isError && (kind === "sync_reload" || kind === "sync_mark_reloaded") && isSyncPayload(data)) {
+      } else if (!result.isError && isSyncPayload(data) && (
+        kind === "sync_reload" || kind === "sync_mark_reloaded" ||
+        (Object.prototype.hasOwnProperty.call(SYNC_STATES, data.state.trim().toLowerCase()) &&
+         ("needs_reload" in data || "safe_to_edit_offline" in data))
+      )) {
         state.sync = data;
       }
       if ((kind || isConsole) && data.journal_entry && typeof data.journal_entry === "object") {

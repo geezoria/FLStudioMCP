@@ -875,26 +875,49 @@ def _audio_loopback_step(
         )
 
     fl_running = instances > 0
-    if (sys.platform in ("win32", "darwin") and not fl_running) or not bridge_live:
-        summary = (
-            "FL Studio is not running — skipped live audio loopback check"
-            if not fl_running
-            else "Live FL Studio bridge ping failed — skipped audio loopback check"
-        )
+    if sys.platform in ("win32", "darwin") and not fl_running:
         return _step(
             "audio_loopback",
             "warn",
-            summary,
+            "FL Studio is not running — skipped live audio loopback check",
             details={
                 "classification": "fl_not_running",
                 "tested": False,
-                "fl_running": fl_running,
+                "fl_running": False,
                 "bridge_live": bridge_live,
             },
             hint=(
                 "Open FL Studio and press Play, then re-run with test_audio_loopback=True / --audio "
                 "for a quick capture check."
             ),
+        )
+    # CoreAudio Process Tap on macOS isolates OsxFL directly without needing the MIDI bridge,
+    # so allow Step 7 to run whenever FL is running on darwin even when virtual CoreMIDI ping warned.
+    if sys.platform != "darwin" and not bridge_live:
+        classification = "bridge_offline" if fl_running else "fl_not_running"
+        summary = (
+            "Live FL Studio bridge ping failed — skipped audio loopback check"
+            if fl_running
+            else "FL Studio is not running — skipped live audio loopback check"
+        )
+        hint = (
+            "Ensure 'fLMCP Bridge' is enabled in FL Studio's Options -> MIDI Settings (and no modal "
+            "dialog is blocking FL), then re-run with test_audio_loopback=True / --audio."
+            if fl_running
+            else "Open FL Studio and press Play, then re-run with test_audio_loopback=True / --audio "
+                 "for a quick capture check."
+        )
+        return _step(
+            "audio_loopback",
+            "warn",
+            summary,
+            details={
+                "classification": classification,
+                "tested": False,
+                "fl_running": fl_running,
+                "bridge_live": bridge_live,
+            },
+            hint=hint,
         )
 
     backends_dict = backends if isinstance(backends, dict) else {}

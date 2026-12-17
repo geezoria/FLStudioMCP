@@ -354,6 +354,11 @@ def _v11_preview_note(tool: str, args: dict[str, Any], result: Any) -> str | Non
         mode = str(args.get("mode") or "status").strip().lower()
         if mode in ("status", "mark_reloaded"):
             return f"Project sync handoff ({mode}) made no FL Studio or file edits."
+        if mode == "reload_after_edit" and res.get("reloaded") is False and res.get("manual_reload_required") is True:
+            return (
+                "Project sync handoff (reload_after_edit) returned manual reload guidance "
+                "without modifying FL Studio or disk."
+            )
         return None
     if tool == "audio_build_kit":
         if args.get("commit") is not True:

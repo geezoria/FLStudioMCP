@@ -109,17 +109,27 @@ def test_v2_tool_defaults_keep_v1_defaults_intact():
     assert sc.V2_DEFAULT_TOOLS == {
         "take_keep": "fl_take_keep", "take_discard": "fl_take_discard", "job_cancel": "fl_job_cancel",
     }
+    assert sc.SYNC_DEFAULT_TOOLS == {
+        "sync_reload": "project_sync_handoff", "sync_mark_reloaded": "project_sync_handoff",
+    }
     assert sc.ALL_DEFAULT_TOOLS == {**sc.DEFAULT_TOOLS, **sc.V2_DEFAULT_TOOLS}
     assert set(sc.DEFAULT_TOOLS) == {"refresh", "diff", "rollback", "morph", "checkpoint_rollback"}
     html = sc.build_console_html()
     script = _script(html)
     assert sc.script_safe_json(sc.V2_DEFAULT_TOOLS) in script
     assert "__V2_TOOLS__" not in script
-    for kind in ("take_keep", "take_discard", "job_cancel"):
+    assert sc.script_safe_json(sc.SYNC_DEFAULT_TOOLS) in script
+    assert "__SYNC_TOOLS__" not in script
+    for kind in ("take_keep", "take_discard", "job_cancel", "sync_reload", "sync_mark_reloaded"):
         assert f'callTool("{kind}"' in script
     # Overrides from the state still reach the page.
-    tools = _state_json(sc.build_console_html({"tools": {"take_keep": "my_keep"}}))["tools"]
-    assert tools["take_keep"] == "my_keep"
+    tools = _state_json(sc.build_console_html({"tools": {"take_keep": "my_keep", "sync_reload": "my_sync"}}))["tools"]
+    assert tools["take_keep"] == "my_keep" and tools["sync_reload"] == "my_sync"
+    # Placeholder tokens in project state stay inert and never collide with JS token injection.
+    tricky_name = "__SYNC_TOOLS__ __V2_TOOLS__ __PROTOCOL__ __CONSOLE_URI__"
+    tricky_html = sc.build_console_html({"project": {"name": tricky_name}})
+    assert _state_json(tricky_html)["project"]["name"] == tricky_name
+    assert "__SYNC_TOOLS__" not in _script(tricky_html)
 
 
 def test_v2_page_structure_and_accessibility():

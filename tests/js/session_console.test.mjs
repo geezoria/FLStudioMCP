@@ -40,6 +40,10 @@ const V2_DEFAULT_TOOLS = {
   take_discard: "fl_take_discard",
   job_cancel: "fl_job_cancel",
 };
+const SYNC_DEFAULT_TOOLS = {
+  sync_reload: "project_sync_handoff",
+  sync_mark_reloaded: "project_sync_handoff",
+};
 
 // ---------------------------------------------------------------------------
 // Lightweight DOM / Window / Audio / postMessage / Timer sandbox
@@ -500,6 +504,7 @@ function createConsoleSandbox(options = {}) {
     __PROTOCOL__: PROTOCOL_VERSION,
     __CONSOLE_URI__: CONSOLE_URI,
     __V2_TOOLS__: V2_DEFAULT_TOOLS,
+    __SYNC_TOOLS__: SYNC_DEFAULT_TOOLS,
   };
   sandbox.globalThis = sandbox;
 
@@ -1814,4 +1819,132 @@ test("8. Live Sync Banner renders disk_ahead/in_sync, escapes XSS, dispatches fl
       },
     ]);
   }
+});
+
+test("8b. Top-level project_sync_status push updates banner (MR2-M1) and compact->flat resets stale tools (MR2-M5)", async (t) => {
+  // MR2-M1: top-level sync status dict (no nested `sync` key, no `resource_uri`) from
+  // `project_sync_status` or `sync_handoff(mode="status")` updates the sync banner cleanly.
+  const env = createConsoleSandbox({
+    initialState: {
+      project: { name: "TopLevelSync", path: "/studio/TopLevel.flp" },
+    },
+    onToolCall: () => ({ structuredContent: { ok: true, reloaded: true } }),
+  });
+  t.after(() => env.cleanup());
+  await tick();
+
+  assert.equal(env.el("sync-banner").hidden, true);
+
+  // Top-level payload with known state + `needs_reload` updates banner to DISK AHEAD.
+  env.pushToolResult({
+    ok: true,
+    state: "DISK_AHEAD",
+    project_name: "TopLevel.flp",
+    project_path: "/studio/TopLevel.flp",
+    live_version_id: "v0001",
+    disk_version_id: "v0002",
+    commit_summary: "Top-level status push",
+    can_auto_reopen: false,
+    needs_reload: true,
+    safe_to_edit_offline: false,
+    hint: "Reopen TopLevel.flp in FL Studio",
+  });
+  assert.equal(env.el("sync-banner").hidden, false);
+  assert.equal(env.el("sync-pill").textContent, "DISK AHEAD");
+  assert.equal(env.el("sync-meta").textContent, "FL v0001 → Disk v0002 · Top-level status push");
+  assert.equal(env.el("btn-sync-reload").hidden, false);
+
+  // Unrelated tool payloads without sync markers or with unknown state or isError must NOT clobber `state.sync`.
+  env.pushToolResult({ ok: true, state: "in_sync" }); // missing needs_reload / safe_to_edit_offline
+  assert.equal(env.el("sync-pill").textContent, "DISK AHEAD");
+  env.pushToolResult({ ok: true, state: "not_a_sync_state", needs_reload: false, safe_to_edit_offline: true });
+  assert.equal(env.el("sync-pill").textContent, "DISK AHEAD");
+  env.pushToolResult(
+    { ok: false, state: "in_sync", needs_reload: false, safe_to_edit_offline: true },
+    { isError: true },
+  );
+  assert.equal(env.el("sync-pill").textContent, "DISK AHEAD");
+
+  // Top-level payload with `safe_to_edit_offline` alone also updates banner cleanly.
+  env.pushToolResult({
+    ok: true,
+    state: "fl_dirty",
+    project_name: "TopLevel.flp",
+    project_path: "/studio/TopLevel.flp",
+    safe_to_edit_offline: false,
+    hint: "Save in FL Studio first",
+  });
+  assert.equal(env.el("sync-pill").textContent, "FL DIRTY");
+  assert.equal(env.el("sync-actions").hidden, true);
+
+  // MR2-M5: refreshing from compact mode (`fl_flp`) to flat mode with partial `data.tools`
+  // must reset `state.tools` so stale `fl_flp` entries never leak into subsequent button calls.
+  const switcher = createConsoleSandbox({
+    initialState: {
+      project: { name: "SwitchSync", path: "/studio/Switch.flp" },
+      tools: {
+        refresh: "fl_project",
+        diff: "fl_flp",
+        rollback: "fl_flp",
+        sync_reload: "fl_flp",
+        sync_mark_reloaded: "fl_flp",
+      },
+      tool_actions: {
+        refresh: "session_console",
+        diff: "version_diff",
+        rollback: "version_rollback",
+        sync_reload: "sync_handoff",
+        sync_mark_reloaded: "sync_handoff",
+      },
+      sync: {
+        ok: true,
+        state: "disk_ahead",
+        project_name: "Switch.flp",
+        project_path: "/studio/Switch.flp",
+        needs_reload: true,
+        safe_to_edit_offline: false,
+        can_auto_reopen: true,
+      },
+    },
+    onToolCall: () => ({ structuredContent: { ok: true, reloaded: true } }),
+  });
+  t.after(() => switcher.cleanup());
+  await tick();
+
+  // Push a partial flat refresh omitting sync_reload/sync_mark_reloaded.
+  switcher.pushToolResult({
+    resource_uri: CONSOLE_URI,
+    project: { name: "SwitchSync", path: "/studio/Switch.flp" },
+    tools: {
+      refresh: "fl_session_console",
+      diff: "project_version_diff",
+      rollback: "project_version_rollback",
+    },
+    tool_actions: {},
+    sync: {
+      ok: true,
+      state: "disk_ahead",
+      project_name: "Switch.flp",
+      project_path: "/studio/Switch.flp",
+      needs_reload: true,
+      safe_to_edit_offline: false,
+      can_auto_reopen: true,
+    },
+  });
+
+  switcher.el("btn-sync-reload").click();
+  await tick();
+  switcher.el("btn-sync-ack").click();
+  await tick();
+
+  assert.deepEqual(switcher.toolCalls(), [
+    {
+      name: "project_sync_handoff",
+      arguments: { mode: "reload_after_edit", project_path: "/studio/Switch.flp" },
+    },
+    {
+      name: "project_sync_handoff",
+      arguments: { mode: "mark_reloaded", project_path: "/studio/Switch.flp" },
+    },
+  ]);
 });

@@ -106,10 +106,10 @@ V2_DEFAULT_TOOLS: dict[str, str] = {
     "job_cancel": "fl_job_cancel",
 }
 ALL_DEFAULT_TOOLS: dict[str, str] = {**DEFAULT_TOOLS, **V2_DEFAULT_TOOLS}
-# Live-sync handoff buttons (Wave M1-2). Kept apart from `DEFAULT_TOOLS` and
-# `V2_DEFAULT_TOOLS` while existing v1/v2 tests and `tools/meta.py` pin those
-# exact dicts before Wave M2 wires `tools/meta.py`; `session_console.js` falls
-# back to these when `state.tools` omits `sync_reload` / `sync_mark_reloaded`.
+# Live-sync handoff buttons. Kept apart from `DEFAULT_TOOLS` and `V2_DEFAULT_TOOLS`
+# (whose exact shapes existing v1/v2 tests rely on): `build_console_html()` injects
+# this dict as `__SYNC_TOOLS__`, and `session_console.js` falls back to it when
+# `state.tools` omits `sync_reload` / `sync_mark_reloaded`.
 SYNC_DEFAULT_TOOLS: dict[str, str] = {
     "sync_reload": "project_sync_handoff",
     "sync_mark_reloaded": "project_sync_handoff",
@@ -581,7 +581,7 @@ def console_resource(initial_state: dict[str, Any] | None = None) -> dict[str, A
 _ASSETS_PACKAGE = "fl_studio_mcp.assets"
 _ASSETS_FALLBACK_DIR = Path(__file__).parent / "assets"
 _TEMPLATE_TOKEN_RE = re.compile(r"\{\{(CSP_META|CSS|INITIAL_STATE|JS)\}\}")
-_JS_TOKEN_RE = re.compile(r"__(PROTOCOL|CONSOLE_URI|V2_TOOLS)__")
+_JS_TOKEN_RE = re.compile(r"__(PROTOCOL|CONSOLE_URI|V2_TOOLS|SYNC_TOOLS)__")
 
 
 @functools.lru_cache(maxsize=None)
@@ -601,6 +601,7 @@ def build_console_html(initial_state: dict[str, Any] | None = None) -> str:
         "PROTOCOL": script_safe_json(MCP_APPS_PROTOCOL_VERSION),
         "CONSOLE_URI": script_safe_json(CONSOLE_RESOURCE_URI),
         "V2_TOOLS": script_safe_json(V2_DEFAULT_TOOLS),
+        "SYNC_TOOLS": script_safe_json(SYNC_DEFAULT_TOOLS),
     }
     js = _JS_TOKEN_RE.sub(lambda match: js_tokens[match.group(1)], _load_asset("session_console.js"))
     html_tokens = {

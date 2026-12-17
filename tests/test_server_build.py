@@ -25,7 +25,7 @@ def default_toolsets(monkeypatch):
 def test_build_app():
     app = build_app()
     tools = run(app.list_tools)
-    assert len(tools) == 273
+    assert len(tools) == 278
     names = {t.name for t in tools}
     from fl_studio_mcp.tools._toolsets import UNSUPPORTED
     assert names.isdisjoint(UNSUPPORTED)
@@ -97,7 +97,7 @@ def test_mcp_discovery_and_pure_tool():
             assert client.server_info.website_url == "https://github.com/geezoria/FLStudioMCP"
 
             tools = {tool.name: tool for tool in (await client.list_tools()).tools}
-            assert len(tools) == 273
+            assert len(tools) == 278
             assert (tools["fl_session_console"].meta or {}).get("ui") == {
                 "resourceUri": "ui://flmcp/session-console"
             }
@@ -218,7 +218,7 @@ def test_mcp_prompts_list_and_render():
         ("lean", "", 64, {"gen_emit_bassline", "gen_compose_companion", "gen_compose_variations", "piano_roll_read", "mixer_set_volume", "mixer_listen", "plugin_search_presets", "fl_history", "fl_rollback",
                           "project_memory_get", "project_memory_update"},
          {"fl_call_raw", "voice_to_piano_roll", "mixer_set_eq_band", "project_save"}),
-        ("mix", "", 81, {"audio_compare_reference", "audio_capture_live", "project_render", "mix_checkpoint_restore",
+        ("mix", "", 82, {"audio_compare_reference", "audio_capture_live", "project_render", "mix_checkpoint_restore",
                          "mix_checkpoint_delete", "mixer_gain_stage", "mixer_apply_chain", "plugin_set_param_value",
                          "plugin_search_presets", "mixer_apply_intent", "mixer_list_intents", "mixer_bulk",
                          "mixer_organize", "mixer_listen", "mixer_compare_masking", "mixer_auto_match_reference",
@@ -228,17 +228,17 @@ def test_mcp_prompts_list_and_render():
                          "project_memory_get", "project_memory_update"},
          {"channel_all", "gen_emit_bassline", "project_new"}),
         ("unsupported", "", 13, {"project_new", "plugin_set_preset"}, {"project_render"}),
-        ("all,unsupported", "", 282, {"project_new", "project_render"}, set()),
+        ("all,unsupported", "", 287, {"project_new", "project_render"}, set()),
         ("core", "", 56, {"fl_setup", "fl_job_list", "fl_take_list", "transport_tap_tempo", "transport_step_edit", "project_undo", "project_save", "project_audit_flp", "project_diff_flp",
                           "project_memory_get", "project_memory_update", "project_tx_begin", "project_tx_queue",
                           "project_tx_preview", "project_tx_commit", "project_tx_abort", "project_versions",
                           "project_version_diff", "project_version_rollback"},
          {"project_render", "channel_all"}),
-        (" patterns, MIXER ", "", 70, {"pattern_list", "mixer_get_eq", "mixer_organize", "mixer_auto_unmask", "mixer_balance"},
+        (" patterns, MIXER ", "", 71, {"pattern_list", "mixer_get_eq", "mixer_organize", "mixer_auto_unmask", "mixer_balance"},
          {"fl_bridge_info", "channel_all", "transport_play"}),
         ("core, patterns", "project_save, pattern_list", 70, {"pattern_create", "transport_play"},
          {"project_save", "pattern_list"}),
-        ("all", "fl_ping, gen_chord_notes", 271, {"channel_all"}, {"fl_ping", "gen_chord_notes"}),
+        ("all", "fl_ping, gen_chord_notes", 276, {"channel_all"}, {"fl_ping", "gen_chord_notes"}),
     ],
 )
 def test_toolset_selection(monkeypatch, selection, disabled, count, present, absent):
@@ -413,7 +413,7 @@ def test_tool_schema_and_description_quality(monkeypatch):
     async def exercise():
         async with Client(build_app()) as client:
             tools = (await client.list_tools()).tools
-            assert len(tools) == 282
+            assert len(tools) == 287
             for tool in tools:
                 doc = tool.description or ""
                 assert len(doc) >= 120, f"{tool.name} description too short ({len(doc)} chars)"
@@ -863,3 +863,242 @@ def test_session_console_root_diff_armed_state_and_flat_switch(tmp_path):
     # The confirm survived the re-render: rollback, then the quiet refresh that follows it.
     assert out["rollbackCalls"] == ["version_rollback", "session_console"]
     assert out["flatRefresh"] == {"name": "fl_session_console", "arguments": {"project_path": "/tmp/Track.flp"}}
+
+
+def test_session_console_detects_fl_dirty_from_live_metadata_without_asterisk(monkeypatch, tmp_path):
+    """[MR2-M2] fl_session_console forwards fl_running & has_unsaved_edits from live metadata."""
+    from fl_studio_mcp import project_sync, session_console
+
+    flp = tmp_path / "DirtyLive.flp"
+    flp.write_bytes(b"FLhd-live")
+    project_sync.reset_sync_tracker()
+    session_console.clear_telemetry()
+    try:
+        project_sync.record_live_baseline(flp, version_id="v0001", fl_title="DirtyLive.flp - FL Studio 2026")
+        # Caption omits `*`, and process count probe would even say False — live bridge metadata must win.
+        monkeypatch.setattr(project_sync, "_is_fl_running", lambda: False)
+        monkeypatch.setattr(project_sync, "_read_fl_title", lambda: "DirtyLive.flp - FL Studio 2026")
+
+        class LiveDirtyBridge:
+            def is_connected(self):
+                return True
+
+            def call(self, action, **params):
+                if action == "project.metadata":
+                    return {"title": "DirtyLive", "tempo": 128.0, "has_unsaved_changes": True}
+                return {}
+
+        monkeypatch.setattr(meta_tools, "get_client", lambda: LiveDirtyBridge())
+
+        async def exercise():
+            async with Client(build_app()) as client:
+                res = await client.call_tool("fl_session_console", {"project_path": str(flp)})
+                assert not res.is_error
+                data = res.structured_content
+                assert data["sync"]["state"] == "fl_dirty"
+                assert data["sync"]["fl_running"] is True
+                assert data["sync"]["safe_to_edit_offline"] is False
+
+        run(exercise)
+    finally:
+        project_sync.reset_sync_tracker()
+        session_console.clear_telemetry()
+
+
+def test_session_console_omits_fl_flp_when_disabled_via_env_or_runtime(monkeypatch, tmp_path):
+    """[MR2-L2] Console tool names/actions and ui:// resource omit fl_flp when fl_flp is disabled."""
+    import re
+    from fl_studio_mcp import session_console
+
+    class Offline:
+        def is_connected(self):
+            return False
+
+        def call(self, *a, **k):
+            raise ConnectionError("offline")
+
+    monkeypatch.setattr(meta_tools, "get_client", lambda: Offline())
+    flp = tmp_path / "NoFlp.flp"
+
+    def _decode_resource_state(html: str) -> dict:
+        match = re.search(
+            r'<script type="application/json" id="flmcp-initial-state">(.*?)</script>', html, re.S,
+        )
+        assert match is not None
+        return json.loads(match.group(1))
+
+    # 1) Startup exclusion via FLMCP_DISABLE_TOOLS=fl_flp
+    monkeypatch.setenv("FLMCP_TOOLSETS", "compact")
+    monkeypatch.setenv("FLMCP_DISABLE_TOOLS", "fl_flp")
+
+    async def exercise_env():
+        async with Client(build_app(), mode="legacy") as client:
+            res = await client.call_tool(
+                "fl_project", {"action": "session_console", "args": {"project_path": str(flp)}},
+            )
+            assert not res.is_error
+            data = res.structured_content
+            assert "fl_flp" not in data["tools"].values()
+            assert data["tools"]["refresh"] == "fl_project"
+            assert data["tools"]["diff"] == "project_version_diff"
+            assert data["tools"]["rollback"] == "project_version_rollback"
+            assert data["tools"]["sync_reload"] == "project_sync_handoff"
+            assert data["tools"]["sync_mark_reloaded"] == "project_sync_handoff"
+            for kind in ("diff", "rollback", "sync_reload", "sync_mark_reloaded"):
+                assert kind not in data["tool_actions"]
+            assert data["tool_actions"]["refresh"] == "session_console"
+
+            ui_res = await client.read_resource(session_console.CONSOLE_RESOURCE_URI)
+            state = _decode_resource_state(ui_res.contents[0].text)
+            assert "fl_flp" not in state["tools"].values()
+            assert state["tools"]["rollback"] == "project_version_rollback"
+            assert state["tools"]["sync_reload"] == "project_sync_handoff"
+            for kind in ("diff", "rollback", "sync_reload", "sync_mark_reloaded"):
+                assert kind not in state["tool_actions"]
+
+    run(exercise_env)
+
+    # 2) Runtime toggle via fl_enable_toolsets(disable=["fl_flp"]) and re-enable
+    monkeypatch.delenv("FLMCP_DISABLE_TOOLS", raising=False)
+
+    async def exercise_runtime():
+        async with Client(build_app(), mode="legacy") as client:
+            off = (await client.call_tool("fl_enable_toolsets", {"disable": ["fl_flp"]})).structured_content
+            assert off["ok"] is True and off["removed"] == ["fl_flp"]
+
+            data = (
+                await client.call_tool(
+                    "fl_project", {"action": "session_console", "args": {"project_path": str(flp)}},
+                )
+            ).structured_content
+            assert "fl_flp" not in data["tools"].values()
+            assert data["tools"]["sync_reload"] == "project_sync_handoff"
+            assert "rollback" not in data["tool_actions"]
+
+            ui_off = _decode_resource_state(
+                (await client.read_resource(session_console.CONSOLE_RESOURCE_URI)).contents[0].text
+            )
+            assert "fl_flp" not in ui_off["tools"].values()
+            assert "sync_reload" not in ui_off["tool_actions"]
+
+            # Re-enable restores fl_flp routing
+            on = (await client.call_tool("fl_enable_toolsets", {"enable": ["fl_flp"]})).structured_content
+            assert on["ok"] is True and on["added"] == ["fl_flp"]
+            data_on = (
+                await client.call_tool(
+                    "fl_project", {"action": "session_console", "args": {"project_path": str(flp)}},
+                )
+            ).structured_content
+            assert data_on["tools"]["rollback"] == "fl_flp"
+            assert data_on["tools"]["sync_reload"] == "fl_flp"
+            assert data_on["tool_actions"]["sync_reload"] == "sync_handoff"
+
+    run(exercise_runtime)
+
+
+def test_configure_durable_state_checks_each_manager_independently(monkeypatch, tmp_path):
+    """[MR2-M8] Resetting project_sync must NOT shut down a live BackgroundJobManager or replace healthy managers."""
+    import threading
+    from fl_studio_mcp import job_manager, project_sync, server as server_mod, state_store, variations
+    from fl_studio_mcp.tools import project as project_tools
+
+    orig_tx_mgr = project_tools._TX_MANAGER
+    state_root = tmp_path / "indep_state"
+    flp = tmp_path / "KeepJobs.flp"
+    flp.write_bytes(b"FLhd-v1")
+
+    monkeypatch.setenv(state_store.STATE_DIR_ENV, str(state_root))
+    monkeypatch.delenv(state_store.PERSIST_STATE_ENV, raising=False)
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def live_job(_ctx):
+        started.set()
+        release.wait(5.0)
+        return {"ok": True}
+
+    try:
+        assert server_mod._configure_durable_state() is True
+        prev_takes = variations._STORE
+        prev_jobs = job_manager._default
+        prev_tx = project_tools._TX_MANAGER
+        prev_sync = project_sync._default
+        assert prev_takes is not None and prev_jobs is not None and prev_tx is not None and prev_sync is not None
+
+        project_sync.record_live_baseline(flp, version_id="v0001")
+        flp.write_bytes(b"FLhd-v2")
+        project_sync.record_disk_commit(flp, version_id="v0002", summary="Persisted")
+
+        job_id = prev_jobs.submit("analysis", live_job, label="must-stay-alive")["job_id"]
+        assert started.wait(2.0)
+
+        # Reset ONLY project_sync and call _configure_durable_state():
+        # only project_sync is recreated/rehydrated; healthy job_manager, takes & tx stay intact!
+        project_sync.reset_sync_tracker()
+        assert project_sync._default is None
+        assert server_mod._configure_durable_state() is True
+
+        assert job_manager._default is prev_jobs
+        assert prev_jobs._closed is False
+        assert variations._STORE is prev_takes
+        assert project_tools._TX_MANAGER is prev_tx
+        assert project_sync._default is not None and project_sync._default is not prev_sync
+        assert project_sync.get_sync_tracker().get_record(flp)["disk_version_id"] == "v0002"
+
+        release.set()
+        assert prev_jobs.result(job_id, wait_sec=5.0)["status"] == "completed"
+    finally:
+        release.set()
+        variations.reset_takes_store()
+        job_manager.reset_job_manager(wait=True)
+        project_tools._TX_MANAGER = orig_tx_mgr
+        project_sync.reset_sync_tracker()
+        server_mod._DURABLE_STATE_CONFIG = None
+
+
+def test_action_journal_manual_reload_guidance_is_noop_and_does_not_block_rollback():
+    """[MR2-M7] Windows reload_after_edit manual guidance is a noop and never blocks fl_rollback."""
+    from fl_studio_mcp.action_journal import ActionJournal
+
+    j = ActionJournal(persist=False)
+    j.record("mixer_set_volume_db", {"track": 1, "db": -3.0}, result={"ok": True, "previous_db": 0.0})
+    e_guidance = j.record(
+        "project_sync_handoff",
+        {"mode": "reload_after_edit", "project_path": "Song.flp"},
+        result={"ok": True, "reloaded": False, "manual_reload_required": True},
+    )
+    assert e_guidance is not None and e_guidance.strategy == "noop"
+
+    # Rollback skips the noop guidance and targets the real edit underneath cleanly.
+    plan = j.rollback(steps=1, dry_run=True)
+    assert plan["ok"] is True and plan["count"] == 1
+    assert plan["plan"][0]["tool"] == "mixer_set_volume_db"
+    assert plan["plan"][0]["actionable"] is True
+
+    # An actual reload (macOS reopen / Windows closed launch) remains strategy="manual".
+    e_reloaded = j.record(
+        "project_sync_handoff",
+        {"mode": "reload_after_edit", "project_path": "Song.flp"},
+        result={"ok": True, "reloaded": True, "manual_reload_required": False},
+    )
+    assert e_reloaded is not None and e_reloaded.strategy == "manual"
+
+
+def test_mr2_l5_metadata_and_descriptions():
+    """[MR2-L5] Verify v13_masterpiece category, doctor --self-test CLI wording, and 278 tool count strings."""
+    from fl_studio_mcp.tools import _compact, _toolsets
+
+    assert "278" in (_compact.__doc__ or "")
+    assert "278" in _toolsets.PRESETS["all"]
+
+    async def exercise():
+        async with Client(build_app()) as client:
+            tools = {t.name: t for t in (await client.list_tools()).tools}
+            cat_desc = tools["fl_run_benchmark"].input_schema["properties"]["categories"]["description"]
+            assert "'v13_masterpiece'" in cat_desc
+            setup_doc = tools["fl_setup"].description or ""
+            assert "`flmcp doctor --self-test`" in setup_doc
+            assert "`flmcp self-test`" not in setup_doc
+
+    run(exercise)

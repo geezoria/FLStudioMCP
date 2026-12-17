@@ -46,7 +46,7 @@ GROUPS = (
 
 PRESETS = {
     "compact": "11 domain router tools + 4 discovery tools = 15 tools (~7k tokens, >90% smaller; default)",
-    "all": "Every supported flat tool group (273 individual typed tools)",
+    "all": "Every supported flat tool group (278 individual typed tools)",
     "unsupported": "Opt in to legacy placeholders for actions the public API cannot perform",
     "mix": "Playback, mixer and plugin controls, live listening, checkpoints and reference mastering",
     "core": "Bridge tools, transport and essential project operations",
