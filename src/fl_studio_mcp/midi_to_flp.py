@@ -660,6 +660,7 @@ def compile_midi_to_flp(
             fg = factory_patches.load_factory_generator_graft(
                 stock_plugin,
                 role=role,
+                character=role,
                 target_version=target_version,
             )
             if fg is not None:
@@ -673,6 +674,8 @@ def compile_midi_to_flp(
                     "patch_graft": fg,
                     "name": voice["name"],
                     "color": color,
+                    "role": role,
+                    "character": role,
                 }
                 if mixer_track is not None:
                     ch_spec["mixer_track"] = mixer_track
@@ -685,6 +688,8 @@ def compile_midi_to_flp(
                 "name": voice["name"],
                 "kind": "generator",
                 "plugin": stock_plugin,
+                "role": role,
+                "character": role,
                 "color": color,
             }
             if mixer_track is not None:

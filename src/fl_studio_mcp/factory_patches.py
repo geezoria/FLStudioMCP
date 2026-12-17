@@ -90,6 +90,37 @@ _PLUGIN_COMPACT_ALIASES: dict[str, str] = {
     "wavetraveller": "Wave Traveller",
 }
 
+CHARACTER_FOLDER_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "bass": ("bass", "basses", "sub", "reese", "808", "low"),
+    "808": ("808", "sub", "bass", "kick"),
+    "sub": ("sub", "808", "deep", "bass", "sine"),
+    "lead": ("lead", "leads", "synth lead", "solo", "short synth", "saw", "supersaw"),
+    "pad": ("pad", "pads", "atmos", "atmosphere", "atmospheres", "ambient", "swell", "texture"),
+    "pluck": ("pluck", "plucked", "plucks", "mallet", "marimba", "harp", "pizz", "kalimba"),
+    "keys": ("keys", "key", "keyboard", "keyboards", "piano", "epiano", "rhodes", "clav", "organ"),
+    "piano": ("piano", "grand", "concert", "epiano", "rhodes", "clavi"),
+    "strings": ("strings", "string", "synth string", "orchestral", "violin", "cello", "ensemble"),
+    "brass": ("brass", "brasses", "horn", "horns", "trumpet", "sax", "synhornz"),
+    "arp": ("arp", "arps", "arpeggio", "arpeggios", "sequence", "seq"),
+    "acid": ("acid", "303", "3o3", "squelch", "tb", "reso"),
+    "organ": ("organ", "drawbar", "drawbars", "hammond", "church", "reed"),
+    "bell": ("bell", "bells", "chime", "glock", "celesta", "glass", "chromatics"),
+    "guitar": ("guitar", "guitars", "gtr", "nylon", "steel", "acoustic", "mando"),
+    "fx": ("fx", "sfx", "sound fx", "noise", "sweep", "riser", "impact", "drone"),
+    "drums": ("drum", "drums", "kit", "percussion", "perc", "electronic", "acoustic", "808", "707", "909"),
+    "kick": ("kick", "kicks", "bd", "bassdrum", "808"),
+    "snare": ("snare", "snares", "sd", "clap", "rim"),
+    "hat": ("hat", "hats", "hihat", "hihats", "hi hat", "cymbal", "cymbals"),
+    "warm": ("warm", "analog", "analogue", "vintage", "soft", "fat", "lush", "mellow", "classic", "deep"),
+    "dark": ("dark", "deep", "gloom", "shadow", "noir", "moody", "sub", "hollow"),
+    "bright": ("bright", "sparkle", "crystal", "glass", "shimmer", "air", "crisp", "sharp"),
+    "clean": ("clean", "classic", "plain", "pure", "basic", "concert", "natural", "acoustic"),
+    "soft": ("soft", "gentle", "mellow", "warm", "smooth", "dreamy", "sweet", "delicate"),
+    "aggressive": ("aggressive", "distort", "distorto", "grit", "hard", "heavy", "dirty", "acid", "harsh", "raw", "growl", "razor"),
+    "synth": ("synth", "synths", "synthesizer", "short synth", "saw", "poly"),
+    "vocal": ("vocal", "vox", "voice", "choir", "chorus", "formant"),
+}
+
 _ROLE_KEYWORDS: dict[str, tuple[str, ...]] = {
     "808": ("808", "sub", "bass"),
     "bass": ("bass", "sub", "808", "reese"),
@@ -106,6 +137,18 @@ _ROLE_KEYWORDS: dict[str, tuple[str, ...]] = {
     "vocal": ("vocal", "vox", "voice", "choir"),
     "fx": ("fx", "sfx", "noise", "sweep", "riser"),
 }
+
+_UNWANTED_FOLDER_TOKENS: frozenset[str] = frozenset({
+    "fx", "sfx", "experimental", "randomized", "tutorial", "tutorials", "tricks",
+    "template", "vocoder",
+})
+_UNWANTED_STEM_TOKENS: frozenset[str] = frozenset({
+    "empty", "broken", "weird", "crazy", "sfx", "noise", "bird", "cricket",
+    "crickets", "alarm", "siren", "fart", "laughter", "tutorial", "demo", "test",
+})
+_SFX_REQUEST_TOKENS: frozenset[str] = frozenset({
+    "fx", "sfx", "experimental", "noise", "weird", "broken",
+})
 
 _X64_SUFFIX_RE = re.compile(r"(?:[ _]x64|\s*\(x64\))$", re.IGNORECASE)
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
@@ -349,10 +392,47 @@ def _list_plugin_db_fsts(db_gen_dir: Path) -> tuple[tuple[str, int, str, Path], 
     return _list_plugin_db_fsts_cached(db_gen_dir, _dir_mtime_ns(db_gen_dir))
 
 
+@functools.lru_cache(maxsize=256)
+def _list_preset_records_cached(
+    plugin_dir: Path,
+    mtime_ns: int,
+) -> tuple[tuple[str, str, str, str, int, Path], ...]:
+    """Cached `(rel_posix, rel_lower, fname_lower, category, depth, resolved_path)` for `.fst` files."""
+    del mtime_ns
+    rows: list[tuple[str, str, str, str, int, Path]] = []
+    try:
+        for fst in plugin_dir.rglob("*.fst"):
+            try:
+                if not fst.is_file():
+                    continue
+                rel = fst.relative_to(plugin_dir)
+                rel_posix = rel.as_posix()
+                category = "/".join(rel.parts[:-1]) if len(rel.parts) > 1 else ""
+                rows.append((
+                    rel_posix,
+                    rel_posix.casefold(),
+                    fst.name.casefold(),
+                    category,
+                    len(rel.parts),
+                    fst.resolve(),
+                ))
+            except OSError:
+                continue
+    except OSError:
+        return ()
+    rows.sort(key=lambda item: item[1])
+    return tuple(rows)
+
+
+def _list_preset_records(plugin_dir: Path) -> tuple[tuple[str, str, str, str, int, Path], ...]:
+    return _list_preset_records_cached(plugin_dir, _dir_mtime_ns(plugin_dir))
+
+
 def clear_cache() -> None:
     """Clear all cached factory preset directory lookups."""
     _list_plugin_folders_cached.cache_clear()
     _list_fsts_in_dir_cached.cache_clear()
+    _list_preset_records_cached.cache_clear()
     _list_direct_fsts_cached.cache_clear()
     _list_plugin_db_fsts_cached.cache_clear()
 
@@ -385,11 +465,106 @@ def _generator_search_roots(roots: Sequence[Path]) -> list[Path]:
     return _dedupe_existing_dirs(out)
 
 
+def _score_preset_for_character(
+    rel_lower: str,
+    fname_lower: str,
+    depth: int,
+    character: str,
+) -> int:
+    """Score how well a preset's relative folder/filename matches a musical `character` query.
+
+    Returns `0` when the preset does not match `character`. Higher scores prefer exact
+    category folder matches, clean non-SFX/non-weird presets, native categories over
+    artist banks, and shallower folder depth.
+    """
+    raw_tokens = re.findall(r"[a-z0-9]+", (character or "").strip().casefold())
+    if not raw_tokens:
+        return 0
+    if fname_lower == "empty.fst" and "empty" not in raw_tokens:
+        return 0
+
+    parts = rel_lower.split("/")
+    folder_segments = parts[:-1]
+    folder_joined = " ".join(folder_segments)
+    folder_tokens = set(re.findall(r"[a-z0-9]+", folder_joined))
+    stem = fname_lower[:-4] if fname_lower.endswith(".fst") else fname_lower
+    stem_tokens = set(re.findall(r"[a-z0-9]+", stem))
+
+    total_score = 0
+    for tok in raw_tokens:
+        kw_list = CHARACTER_FOLDER_KEYWORDS.get(tok)
+        if kw_list:
+            primary = tuple(dict.fromkeys((tok, *kw_list[:3])))
+            secondary = tuple(k for k in kw_list[3:] if k not in primary)
+        else:
+            primary = (tok,)
+            secondary = ()
+
+        folder_score = 0
+        # Folder match (strongest signal across categorized FL factory subtrees).
+        if any(seg in primary for seg in folder_segments):
+            folder_score = 120
+        elif any(
+            (kw in folder_joined if " " in kw else kw in folder_tokens)
+            for kw in primary
+        ):
+            folder_score = 80
+        elif any(
+            (kw in folder_joined if " " in kw else kw in folder_tokens)
+            for kw in secondary
+        ):
+            folder_score = 40
+
+        stem_score = 0
+        # Filename stem match (refines within a category or matches flat folders like FL Keys).
+        if tok in stem_tokens:
+            stem_score = 65
+        elif any(
+            (kw in stem if " " in kw else kw in stem_tokens)
+            for kw in primary
+        ):
+            stem_score = 50
+        elif any(
+            (kw in stem if " " in kw else kw in stem_tokens)
+            for kw in secondary
+        ):
+            stem_score = 22
+        elif any(len(kw) >= 4 and kw in stem for kw in primary):
+            stem_score = 18
+        elif any(len(kw) >= 4 and kw in stem for kw in secondary):
+            stem_score = 10
+
+        word_score = max(folder_score, stem_score)
+        if folder_score > 0 and stem_score > 0:
+            word_score += 15
+        total_score += word_score
+
+    if total_score <= 0:
+        return 0
+
+    want_sfx = bool(set(raw_tokens) & _SFX_REQUEST_TOKENS)
+    if not want_sfx:
+        if "sound fx" in folder_joined or bool(folder_tokens & _UNWANTED_FOLDER_TOKENS):
+            total_score -= 90
+        if bool(stem_tokens & _UNWANTED_STEM_TOKENS):
+            total_score -= 45
+
+    if any(seg.startswith("x ") for seg in folder_segments):
+        total_score -= 12
+    if "multi audio output" in folder_joined:
+        total_score -= 15
+
+    # Prefer shallower canonical folders slightly on otherwise equal matches.
+    total_score -= max(0, depth - 1)
+    return max(0, total_score)
+
+
 def _rank_plugin_folder_fsts(
     canonical_plugin: str,
     fsts: tuple[tuple[str, str, int, Path], ...],
     *,
     role: str | None = None,
+    character: str | None = None,
 ) -> list[Path]:
     """Order `.fst` candidates inside a plugin's preset directory."""
     if not fsts:
@@ -401,6 +576,18 @@ def _rank_plugin_folder_fsts(
         if path not in seen:
             seen.add(path)
             ordered.append(path)
+
+    # 0. Character-aware ranking across the plugin's categorized factory subtree when requested.
+    char_clean = (character or "").strip()
+    if char_clean:
+        char_hits: list[tuple[int, int, str, Path]] = []
+        for rel_lower, fname, depth, path in fsts:
+            score = _score_preset_for_character(rel_lower, fname, depth, char_clean)
+            if score > 0:
+                char_hits.append((-score, depth, rel_lower, path))
+        char_hits.sort(key=lambda item: (item[0], item[1], item[2]))
+        for _neg_score, _depth, _rel, path in char_hits:
+            _add(path)
 
     # 1. Preferred relative filenames (exact relative path first, then shallowest basename match).
     preferred = STOCK_GENERATOR_PREFERRED_FSTS.get(canonical_plugin, ("Default.fst",))
@@ -510,6 +697,7 @@ def _candidate_factory_generator_fsts(
     plugin: str,
     *,
     role: str | None = None,
+    character: str | None = None,
     preset_roots: Sequence[Path] | None = None,
 ) -> list[Path]:
     """Return ordered candidate factory `.fst` paths for `plugin`."""
@@ -537,7 +725,7 @@ def _candidate_factory_generator_fsts(
             matched_dirs = [path for _exact, comp, path in folders if comp == compact]
         for plugin_dir in matched_dirs:
             fsts = _list_fsts_in_dir(plugin_dir)
-            for path in _rank_plugin_folder_fsts(canonical, fsts, role=role):
+            for path in _rank_plugin_folder_fsts(canonical, fsts, role=role, character=character):
                 if path not in seen:
                     seen.add(path)
                     candidates.append(path)
@@ -550,20 +738,124 @@ def _candidate_factory_generator_fsts(
     return candidates
 
 
+def list_factory_presets(
+    plugin: str,
+    *,
+    character: str | None = None,
+    limit: int = 20,
+    preset_roots: Sequence[Path] | None = None,
+) -> list[dict[str, Any]]:
+    """List installed FL Studio factory `.fst` presets for `plugin`, optionally ranked by `character`.
+
+    Uses mtime-keyed directory caching so repeated queries across FL's 5,812+ presets are fast.
+    When `character` is provided, returns matching presets sorted by relevance (descending),
+    folder depth (ascending), and relative path (alphabetical).
+    """
+    if limit <= 0:
+        return []
+    canonical, compact = _normalize_plugin_name(plugin)
+    if not canonical or not compact:
+        return []
+
+    if preset_roots is not None:
+        gen_roots = _generator_search_roots(preset_roots)
+    else:
+        gen_roots = _generator_search_roots(find_fl_install_data_dirs())
+
+    canon_lower = canonical.casefold()
+    raw_lower = (plugin or "").strip().casefold()
+    char_clean = (character or "").strip()
+
+    seen: set[Path] = set()
+    scored_rows: list[tuple[int, int, str, dict[str, Any]]] = []
+    unfiltered_rows: list[dict[str, Any]] = []
+
+    for gen_root in gen_roots:
+        folders = _list_plugin_folders(gen_root)
+        matched_dirs: list[Path] = [
+            path for exact, _comp, path in folders if exact in (canon_lower, raw_lower)
+        ]
+        if not matched_dirs:
+            matched_dirs = [path for _exact, comp, path in folders if comp == compact]
+        for plugin_dir in matched_dirs:
+            records = _list_preset_records(plugin_dir)
+            if char_clean:
+                for rel_posix, rel_lower, fname_lower, category, depth, path in records:
+                    if path in seen:
+                        continue
+                    score = _score_preset_for_character(rel_lower, fname_lower, depth, char_clean)
+                    if score <= 0:
+                        continue
+                    seen.add(path)
+                    scored_rows.append((
+                        -score,
+                        depth,
+                        rel_lower,
+                        {
+                            "plugin": canonical,
+                            "name": path.stem,
+                            "category": category,
+                            "relative_path": rel_posix,
+                            "path": str(path),
+                            "score": score,
+                        },
+                    ))
+            else:
+                fsts = tuple((rel_lower, fname_lower, depth, path) for _rp, rel_lower, fname_lower, _cat, depth, path in records)
+                by_path = {path: (rel_posix, category) for rel_posix, _rl, _fl, category, _d, path in records}
+                for path in _rank_plugin_folder_fsts(canonical, fsts):
+                    if path in seen:
+                        continue
+                    seen.add(path)
+                    rel_posix, category = by_path[path]
+                    unfiltered_rows.append({
+                        "plugin": canonical,
+                        "name": path.stem,
+                        "category": category,
+                        "relative_path": rel_posix,
+                        "path": str(path),
+                        "score": 0,
+                    })
+
+    if char_clean:
+        scored_rows.sort(key=lambda item: (item[0], item[1], item[2]))
+        return [item[3] for item in scored_rows[: int(limit)]]
+
+    if not unfiltered_rows:
+        for path in _standalone_fst_candidates(compact, preset_roots=preset_roots):
+            if path in seen:
+                continue
+            seen.add(path)
+            unfiltered_rows.append({
+                "plugin": canonical,
+                "name": path.stem,
+                "category": "",
+                "relative_path": path.name,
+                "path": str(path),
+                "score": 0,
+            })
+
+    return unfiltered_rows[: int(limit)]
+
+
 def resolve_factory_generator_fst(
     plugin: str,
     *,
     role: str | None = None,
+    character: str | None = None,
     preset_roots: Sequence[Path] | None = None,
 ) -> Path | None:
     """Resolve an installed FL Studio factory `.fst` preset for `plugin`.
 
-    Normalizes common plugin spellings (e.g. `"3xOsc"` -> `"3x Osc"`), prefers
+    Normalizes common plugin spellings (e.g. `"3xOsc"` -> `"3x Osc"`), ranks by `character`
+    across categorized factory subfolders when given, otherwise prefers
     `STOCK_GENERATOR_PREFERRED_FSTS`, optionally uses `role` when no preferred preset
     is present, and falls back to the first alphabetical `.fst` in the plugin folder
     (or a factory Plugin database launcher `.fst` such as `FLEX.fst`).
     """
-    candidates = _candidate_factory_generator_fsts(plugin, role=role, preset_roots=preset_roots)
+    candidates = _candidate_factory_generator_fsts(
+        plugin, role=role, character=character, preset_roots=preset_roots,
+    )
     return candidates[0] if candidates else None
 
 
@@ -610,6 +902,7 @@ def load_factory_generator_graft(
     plugin: str,
     *,
     role: str | None = None,
+    character: str | None = None,
     target_version: tuple[int, ...] | None = None,
     preset_roots: Sequence[Path] | None = None,
 ) -> dict[str, Any] | None:
@@ -622,7 +915,9 @@ def load_factory_generator_graft(
     if not compact_plugin:
         return None
     try:
-        primary = resolve_factory_generator_fst(plugin, role=role, preset_roots=preset_roots)
+        primary = resolve_factory_generator_fst(
+            plugin, role=role, character=character, preset_roots=preset_roots,
+        )
     except Exception as exc:  # noqa: BLE001 - never crash builds on discovery errors
         log.debug("Factory preset lookup failed for %r: %s", plugin, exc)
         return None
@@ -636,7 +931,9 @@ def load_factory_generator_graft(
     # If the primary candidate failed (e.g., newer FL version than target_version for FLEX.fst),
     # try any alternate discovered candidates for the same plugin/roots.
     try:
-        candidates = _candidate_factory_generator_fsts(plugin, role=role, preset_roots=preset_roots)
+        candidates = _candidate_factory_generator_fsts(
+            plugin, role=role, character=character, preset_roots=preset_roots,
+        )
     except Exception:  # noqa: BLE001
         return None
     try:
@@ -700,10 +997,12 @@ def bootstrap_factory_patch_mine(
 
 
 __all__ = [
+    "CHARACTER_FOLDER_KEYWORDS",
     "STOCK_GENERATOR_PREFERRED_FSTS",
     "bootstrap_factory_patch_mine",
     "clear_cache",
     "find_fl_install_data_dirs",
+    "list_factory_presets",
     "load_factory_generator_graft",
     "resolve_factory_generator_fst",
 ]

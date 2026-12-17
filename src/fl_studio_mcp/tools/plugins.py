@@ -171,6 +171,103 @@ def _audition_channel_with_wav(
     return out
 
 
+def _resolve_semantic_target(
+    *,
+    channel: int | None = None,
+    track: int | None = None,
+    slot: int | None = None,
+    index: int | None = None,
+    location: Literal["channel", "mixer"] = "channel",
+) -> tuple[Literal["channel", "mixer"], int, int]:
+    """Resolve `(location, index, slot)` from `channel` / `track`+`slot` or legacy `index`/`location`."""
+    if channel is not None and track is not None:
+        raise ValueError(
+            "Specify either `channel` (0-based Channel Rack index) or `track` + `slot` "
+            "(0-based Mixer track and FX slot), not both."
+        )
+    if channel is not None:
+        if isinstance(channel, bool) or int(channel) < 0:
+            raise ValueError(f"`channel` must be a 0-based integer >= 0, got {channel!r}")
+        return "channel", int(channel), -1
+    if track is not None:
+        if isinstance(track, bool) or int(track) < 0:
+            raise ValueError(f"`track` must be a 0-based Mixer track integer >= 0 (0 = Master), got {track!r}")
+        if slot is None or isinstance(slot, bool) or int(slot) < 0:
+            raise ValueError("Provide a 0-based Mixer FX `slot` (>= 0) when targeting a Mixer `track`.")
+        return "mixer", int(track), int(slot)
+    if index is not None:
+        if isinstance(index, bool) or int(index) < 0:
+            raise ValueError(f"`index` must be a 0-based integer >= 0, got {index!r}")
+        if location == "mixer":
+            if slot is None or isinstance(slot, bool) or int(slot) < 0:
+                raise ValueError("Provide a 0-based Mixer FX `slot` (>= 0) when `location='mixer'`.")
+            return "mixer", int(index), int(slot)
+        return "channel", int(index), -1 if slot is None else int(slot)
+    raise ValueError(
+        "Specify `channel` (0-based Channel Rack index) or `track` + `slot` "
+        "(0-based Mixer track and FX slot)."
+    )
+
+
+def _fetch_live_plugin_params(
+    client: Any,
+    *,
+    location: Literal["channel", "mixer"],
+    index: int,
+    slot: int,
+    max_params: int = 2048,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Fetch live plugin display name and paginated parameter inventory via the FL bridge."""
+    name_resp = client.call("plugins.name", index=index, slot=slot, location=location)
+    live_name = str(name_resp.get("name") or "").strip() if isinstance(name_resp, dict) else ""
+    if (isinstance(name_resp, dict) and name_resp.get("ok") is False) or not live_name:
+        err = name_resp.get("error") if isinstance(name_resp, dict) else None
+        raise ValueError(err or f"No plugin loaded at {location} index={index}, slot={slot}")
+
+    all_params: list[dict[str, Any]] = []
+    page = 128
+    offset = 0
+    total_cap = max_params
+
+    while offset < total_cap:
+        resp = client.call(
+            "plugins.params",
+            index=index,
+            slot=slot,
+            location=location,
+            limit=min(page, total_cap - offset),
+            offset=offset,
+        )
+        if not isinstance(resp, dict) or resp.get("ok") is False:
+            err = resp.get("error") if isinstance(resp, dict) else None
+            raise ValueError(err or f"Failed to read parameters for {live_name!r}")
+        if resp.get("total") is not None:
+            try:
+                total_cap = min(max_params, max(0, int(resp["total"])))
+            except (TypeError, ValueError):
+                pass
+        items = resp.get("params") or []
+        if not items:
+            break
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            raw_idx = it.get("idx", it.get("index"))
+            if raw_idx is None:
+                continue
+            all_params.append({
+                "index": int(raw_idx),
+                "name": str(it.get("name") or ""),
+                "value": float(it.get("value", 0.0)),
+                "display": str(it.get("display", it.get("value_string", "")) or ""),
+            })
+        offset += len(items)
+        if len(items) < page:
+            break
+
+    return live_name, all_params
+
+
 def register(tools: ToolRegistrar) -> None:
     @tools.read("Search Installed Plugins")
     def plugin_search(
@@ -517,53 +614,252 @@ def register(tools: ToolRegistrar) -> None:
         from ..sound_design import map_plugin_controls
         return map_plugin_controls(get_client(), index=index, slot=slot, location=location, refresh=refresh)
 
-    @tools.write("Shape Plugin Sound by Musical Intent", destructive=True)
+    @tools.read("Map Plugin Semantic Controls")
+    def plugin_semantic_map(
+        channel: Annotated[
+            int | None,
+            Field(description="0-based global Channel Rack index hosting a generator plugin (mutually exclusive with `track`)."),
+        ] = None,
+        track: Annotated[
+            int | None,
+            Field(description="0-based Mixer track index (0 = Master, 1..N = insert tracks) hosting an FX plugin; requires 0-based `slot` (mutually exclusive with `channel`)."),
+        ] = None,
+        slot: Annotated[
+            int | None,
+            Field(description="0-based Mixer FX slot index when targeting a Mixer `track` (ignored when targeting `channel`)."),
+        ] = None,
+        plugin_name: Annotated[
+            str | None,
+            Field(description="Optional plugin name override for profile matching, or offline profile lookup when neither `channel` nor `track` is supplied (e.g. 'Serum', 'FabFilter Pro-Q 3', 'Sytrus')."),
+        ] = None,
+    ) -> dict[str, Any]:
+        """Map any FL Studio stock or 3rd-party synth/FX plugin's parameters into canonical semantic sound-design controls.
+
+        Inspects a live Channel Rack generator (`channel`, 0-based) or Mixer FX slot (`track`,
+        0 = Master / 1..N inserts, plus 0-based `slot`) via the bridge, strips VST wrapper noise
+        (`MIDI CC #0..127`, aftertouch, pitch bend, blank/placeholder parameters), applies curated
+        profiles for 33 FL stock and top 3rd-party plugins, and falls back to fuzzy token scoring
+        for unknown VSTs. Supply only `plugin_name` without `channel`/`track` to inspect profile
+        coverage and available macros offline. Pair with `plugin_shape_sound`.
+        """
+        from .. import plugin_semantics
+
+        if channel is None and track is None:
+            override = (plugin_name or "").strip()
+            if not override:
+                raise ValueError(
+                    "Provide `channel` (0-based), `track` + `slot` (0-based), "
+                    "or `plugin_name` for offline profile lookup."
+                )
+            profile = plugin_semantics.get_plugin_profile(override)
+            mapped = plugin_semantics.map_plugin_parameters(override, [])
+            return {
+                "ok": True,
+                "offline": True,
+                "location": None,
+                "index": None,
+                "slot": None,
+                "channel": None,
+                "track": None,
+                **mapped,
+                "profile_controls": sorted(profile["controls"]) if profile is not None else [],
+                "semantic_controls": sorted(plugin_semantics.SEMANTIC_CONTROLS),
+                "available_macros": sorted(plugin_semantics.SOUND_MACROS),
+                "macro_aliases": dict(plugin_semantics.MACRO_ALIASES),
+            }
+
+        eff_location, eff_index, eff_slot = _resolve_semantic_target(
+            channel=channel, track=track, slot=slot,
+        )
+        client = get_client()
+        live_name, raw_params = _fetch_live_plugin_params(
+            client, location=eff_location, index=eff_index, slot=eff_slot,
+        )
+        eff_name = (plugin_name or "").strip() or live_name
+        mapped = plugin_semantics.map_plugin_parameters(eff_name, raw_params)
+        return {
+            "ok": True,
+            "offline": False,
+            "location": eff_location,
+            "index": eff_index,
+            "slot": eff_slot,
+            "channel": eff_index if eff_location == "channel" else None,
+            "track": eff_index if eff_location == "mixer" else None,
+            "live_plugin": live_name,
+            **mapped,
+            "available_macros": sorted(plugin_semantics.SOUND_MACROS),
+            "macro_aliases": dict(plugin_semantics.MACRO_ALIASES),
+        }
+
+    @tools.write("Shape Plugin Sound Semantically", destructive=True)
     def plugin_shape_sound(
-        index: Annotated[int, Field(description=_IndexDesc)],
+        index: Annotated[
+            int | None,
+            Field(description="Legacy target index: 0-based global Channel Rack index when `location='channel'` or Mixer track (0 = Master, 1..N = insert) when `location='mixer'`. Prefer `channel` or `track` + `slot` for semantic shaping."),
+        ] = None,
         intent: Annotated[
             Literal[
                 "plucky_lead", "warm_pad", "reese_bass", "tight_808", "acid_303",
                 "brighter", "darker", "snappier", "lush", "wider", "tighter", "gritty",
-            ],
-            Field(description="Musical sound-design archetype or sculpting intent (e.g. 'plucky_lead', 'warm_pad', 'reese_bass', 'tight_808', 'brighter', 'snappier', 'lush', 'gritty')."),
-        ],
+            ] | None,
+            Field(description="Legacy musical sound-design archetype or sculpting intent (e.g. 'plucky_lead', 'warm_pad', 'reese_bass', 'tight_808', 'brighter', 'snappier', 'lush', 'gritty'). Use `macro` and/or `controls` for ontology-driven semantic shaping."),
+        ] = None,
         amount: Annotated[
             float,
-            Field(description="Intent intensity multiplier between 0.1 and 2.0 (default 1.0)."),
+            Field(description="Legacy intent intensity multiplier between 0.1 and 2.0 (default 1.0; used with `intent`)."),
         ] = 1.0,
         lock_groups: Annotated[
             list[str] | None,
-            Field(description="Optional semantic groups or control names to keep untouched (e.g. `['amp_env', 'pitch']`, `['reverb_mix']`)."),
+            Field(description="Optional semantic groups or control names to keep untouched when using `intent` (e.g. `['amp_env', 'pitch']`, `['reverb_mix']`)."),
         ] = None,
-        slot: Annotated[int, Field(description=_SlotDesc)] = -1,
-        location: Annotated[Literal["channel", "mixer"], Field(description=_LocationDesc)] = "channel",
+        slot: Annotated[
+            int | None,
+            Field(description="0-based Mixer FX slot index when targeting a Mixer `track` or `location='mixer'`; omit or pass -1 for Channel Rack generators."),
+        ] = None,
+        location: Annotated[
+            Literal["channel", "mixer"],
+            Field(description="Legacy target location when using `index`: 'channel' (Channel Rack generator, default) or 'mixer' (Mixer FX slot)."),
+        ] = "channel",
         audition: Annotated[
             bool,
-            Field(description="If True (for `location='channel'` and `dry_run=False`), trigger a test note before and after via live loopback audio to measure brightness, sub weight, and punch changes (default False)."),
+            Field(description="If True (for Channel Rack generators in `intent` mode with `dry_run=False`), trigger a test note before and after via live loopback audio to measure brightness, sub weight, and punch changes (default False)."),
         ] = False,
         audition_note: Annotated[
             int,
-            Field(description="MIDI note number triggered when `audition=True` (default 48 = C3)."),
+            Field(description="MIDI note number (0..127, default 48 = C3) triggered when `audition=True`."),
         ] = 48,
         dry_run: Annotated[
-            bool,
-            Field(description="If True (default), preview every planned parameter change without modifying the plugin; set False to save an automatic backup snapshot and apply."),
-        ] = True,
+            bool | None,
+            Field(description="If True, preview every planned parameter change without modifying FL Studio; if False, apply changes in a single undoable edit. Defaults to True for legacy `intent` mode and False for semantic `controls`/`macro` mode."),
+        ] = None,
+        channel: Annotated[
+            int | None,
+            Field(description="0-based global Channel Rack index hosting a generator plugin (mutually exclusive with `track`)."),
+        ] = None,
+        track: Annotated[
+            int | None,
+            Field(description="0-based Mixer track index (0 = Master, 1..N = insert tracks) hosting an FX plugin; requires 0-based `slot` (mutually exclusive with `channel`)."),
+        ] = None,
+        controls: Annotated[
+            dict[str, float | int | str] | None,
+            Field(description="Semantic control targets mapping canonical keys (e.g. `'cutoff'`, `'resonance'`, `'mix'`, `'decay_time'`, `'highpass_hz'`) to normalized 0.0..1.0 floats or real-unit display strings (e.g. `'80 Hz'`, `'2.4 s'`, `'-6 dB'`)."),
+        ] = None,
+        macro: Annotated[
+            str | None,
+            Field(description="Semantic sound-design macro name or alias: `'brighter'`, `'darker'`, `'pluck'`, `'pad_swell'`, `'punchier'`, `'warmer'`, `'wider'`, `'narrower'`, `'wetter'`, `'drier'`, `'tighter_bass'`, `'snappier'`, or aliases such as `'sub_heavy'`."),
+        ] = None,
+        intensity: Annotated[
+            float,
+            Field(description="Relative macro intensity between 0.0 and 1.0 (clamped to 0.0..1.0, default 0.5; used with `macro`)."),
+        ] = 0.5,
     ) -> dict[str, Any]:
-        """Sculpt any mapped FL stock or 3rd-party synth/FX plugin using a high-level musical sound-design intent with optional live audio audition.
+        """Sculpt any FL Studio stock or 3rd-party synth/FX plugin semantically via canonical controls, macros, or musical intents.
 
-        Automatically maps the target plugin's controls via `plugin_map_controls`, computes
-        bounded normalized changes for the requested `intent`, saves an automatic backup patch
-        snapshot (`pre-shape-...`) before applying when `dry_run=False`, and optionally auditions
-        before/after spectral brightness, sub energy, and transient punch via live loopback capture.
+        Target a Channel Rack generator with 0-based `channel` (or legacy `index` + `location='channel'`)
+        or a Mixer FX slot with 0-based `track` (0 = Master, 1..N = inserts) + 0-based `slot`.
+        Semantic mode (`controls` and/or `macro` with `intensity` in 0.0..1.0) maps parameters via
+        `plugin_semantic_map`, previews edits when `dry_run=True`, and applies real-unit display
+        targets (`'80 Hz'`, `'2.4 s'`) via `plugins.setParamValue` or normalized 0.0..1.0 targets via
+        `plugins.setParam` in a single undoable edit (`project.saveUndo`), returning before/after
+        values and display strings. Legacy `intent` mode preserves automatic patch backups and
+        optional live loopback A/B auditioning.
         """
+        use_semantic = controls is not None or (macro is not None and str(macro).strip() != "")
+        if intent is not None and use_semantic:
+            raise ValueError("Specify either semantic `controls`/`macro` or legacy `intent`, not both.")
+        if not use_semantic and intent is None:
+            raise ValueError("Provide `controls`, `macro`, or `intent` to shape plugin sound.")
+
+        eff_location, eff_index, eff_slot = _resolve_semantic_target(
+            channel=channel, track=track, slot=slot, index=index, location=location,
+        )
+
+        if use_semantic:
+            from .. import plugin_semantics
+
+            eff_dry_run = False if dry_run is None else bool(dry_run)
+            client = get_client()
+            live_name, raw_params = _fetch_live_plugin_params(
+                client, location=eff_location, index=eff_index, slot=eff_slot,
+            )
+            semantic_map = plugin_semantics.map_plugin_parameters(live_name, raw_params)
+            plan = plugin_semantics.plan_sound_shape(
+                semantic_map,
+                controls=controls,
+                macro=macro,
+                intensity=intensity,
+            )
+            base_out: dict[str, Any] = {
+                **plan,
+                "location": eff_location,
+                "index": eff_index,
+                "slot": eff_slot,
+                "channel": eff_index if eff_location == "channel" else None,
+                "track": eff_index if eff_location == "mixer" else None,
+                "dry_run": eff_dry_run,
+            }
+            if eff_dry_run or not plan["changes"]:
+                return base_out
+
+            label_suffix = plan["macro"] or "controls"
+            client.call("project.saveUndo", name=f"fLMCP shape {live_name} ({label_suffix})")
+
+            applied: list[dict[str, Any]] = []
+            for change in plan["changes"]:
+                if change["mode"] == "display":
+                    resp = client.call(
+                        "plugins.setParamValue",
+                        index=eff_index,
+                        param=change["index"],
+                        target=str(change["target"]),
+                        slot=eff_slot,
+                        location=eff_location,
+                    )
+                else:
+                    resp = client.call(
+                        "plugins.setParam",
+                        index=eff_index,
+                        param=change["index"],
+                        value=float(change["target"]),
+                        slot=eff_slot,
+                        location=eff_location,
+                    )
+                resp_dict = resp if isinstance(resp, dict) else {}
+                item_ok = resp_dict.get("ok", True) is not False
+                after_val = resp_dict.get("value", change["target"] if change["mode"] == "normalized" else None)
+                after_display = str(resp_dict.get("value_string", resp_dict.get("display", "")) or "")
+                entry: dict[str, Any] = {
+                    "control": change["control"],
+                    "index": change["index"],
+                    "name": change["name"],
+                    "mode": change["mode"],
+                    "before": change["before"],
+                    "before_display": change["before_display"],
+                    "target": change["target"],
+                    "after": round(float(after_val), 6) if isinstance(after_val, (int, float)) else after_val,
+                    "after_display": after_display,
+                    "ok": bool(item_ok),
+                }
+                if "verified" in resp_dict:
+                    entry["verified"] = bool(resp_dict["verified"])
+                if not item_ok and resp_dict.get("error"):
+                    entry["error"] = resp_dict["error"]
+                applied.append(entry)
+
+            return {
+                **base_out,
+                "ok": all(item["ok"] for item in applied),
+                "applied": applied,
+            }
+
         from .. import sound_design
 
+        eff_dry_run = True if dry_run is None else bool(dry_run)
         client = get_client()
-        mapped = sound_design.map_plugin_controls(client, index=index, slot=slot, location=location)
+        mapped = sound_design.map_plugin_controls(client, index=eff_index, slot=eff_slot, location=eff_location)
         plan = sound_design.plan_shape_sound(mapped, intent=intent, amount=amount, lock_groups=lock_groups)
-        if dry_run or not plan["changes"]:
-            return {**plan, "dry_run": dry_run}
+        if eff_dry_run or not plan["changes"]:
+            return {**plan, "dry_run": eff_dry_run}
 
         import secrets
 
@@ -571,9 +867,9 @@ def register(tools: ToolRegistrar) -> None:
         backup = sound_design.save_patch_snapshot(
             client,
             f"pre-shape-{intent}-{run_tag}",
-            index=index,
-            slot=slot,
-            location=location,
+            index=eff_index,
+            slot=eff_slot,
+            location=eff_location,
             mapped_only=True,
         )
 
@@ -586,39 +882,39 @@ def register(tools: ToolRegistrar) -> None:
         aud_dir = Path(tempfile.gettempdir()) / "fLMCP_auditions"
 
         before_audio = None
-        if audition and location == "channel":
+        if audition and eff_location == "channel":
             if aud_patched:
-                before_audio = aud_fn(client, channel=index, note=audition_note)
+                before_audio = aud_fn(client, channel=eff_index, note=audition_note)
             else:
                 before_audio = _audition_channel_with_wav(
                     client,
-                    channel=index,
+                    channel=eff_index,
                     note=audition_note,
                     output_path=aud_dir / f"shape_{intent}_{run_tag}_before.wav",
                 )
 
         client.call("project.saveUndo", name=f"fLMCP shape {mapped['plugin']} ({intent})")
-        applied = sound_design.apply_param_changes(
-            client, index=index, slot=slot, location=location, changes=plan["changes"]
+        applied_legacy = sound_design.apply_param_changes(
+            client, index=eff_index, slot=eff_slot, location=eff_location, changes=plan["changes"]
         )
         after_audio = None
-        if audition and location == "channel":
+        if audition and eff_location == "channel":
             if aud_patched:
-                after_audio = aud_fn(client, channel=index, note=audition_note)
+                after_audio = aud_fn(client, channel=eff_index, note=audition_note)
             else:
                 after_audio = _audition_channel_with_wav(
                     client,
-                    channel=index,
+                    channel=eff_index,
                     note=audition_note,
                     output_path=aud_dir / f"shape_{intent}_{run_tag}_after.wav",
                 )
 
         result: dict[str, Any] = {
             **plan,
-            "ok": all(r["ok"] for r in applied),
+            "ok": all(r["ok"] for r in applied_legacy),
             "dry_run": False,
             "backup_snapshot": backup["name"],
-            "applied": applied,
+            "applied": applied_legacy,
             "audition_before": before_audio,
             "audition_after": after_audio,
         }

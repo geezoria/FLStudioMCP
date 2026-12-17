@@ -324,9 +324,18 @@ def _encode_channel_events(
         if auto_graft_factory:
             from . import factory_patches
 
+            raw_character = spec.get("character")
+            if raw_character is None or not str(raw_character).strip():
+                raw_character = spec.get("role")
+            character = (
+                str(raw_character).strip()
+                if raw_character is not None and str(raw_character).strip()
+                else None
+            )
             graft = factory_patches.load_factory_generator_graft(
                 plugin,
                 role=spec.get("role"),
+                character=character,
                 target_version=target_version,
             )
         if graft is not None:

@@ -365,3 +365,195 @@ def test_patch_mine_fst_kind_uses_deepest_generators_or_effects_segment(tmp_path
     h_eff = patch_mine.harvest_file(eff_under_generators)
     assert h_eff["skipped"] == "effect preset"
     assert h_eff["channels"] == []
+
+
+# ---------------------------------------------------------------------------
+# Wave M1-1: Character-aware factory preset selection & listing
+# ---------------------------------------------------------------------------
+
+
+def test_character_folder_keywords_covers_required_vocabulary():
+    required = {
+        "bass", "808", "sub", "lead", "pad", "pluck", "keys", "piano", "strings",
+        "brass", "arp", "acid", "organ", "bell", "guitar", "fx", "drums",
+        "kick", "snare", "hat", "warm", "dark", "bright", "clean", "soft", "aggressive",
+    }
+    assert required <= set(factory_patches.CHARACTER_FOLDER_KEYWORDS)
+    for key in required:
+        assert len(factory_patches.CHARACTER_FOLDER_KEYWORDS[key]) >= 1
+
+
+def test_character_aware_resolution_clean_ranking_fallback_and_version_safety(tmp_path: Path):
+    gen = tmp_path / "Generators"
+    def_state = b"\x00\x01" * 24
+    pad_clean_state = b"\x11\x22" * 24
+    pad_warm_state = b"\x11\x33" * 24
+    bass_state = b"\x22\x44" * 24
+    pluck_state = b"\x33\x55" * 24
+    lead_state = b"\x44\x66" * 24
+    fx_state = b"\x55\x77" * 24
+
+    syt_def = _make_generator_fst(gen, "Sytrus", "Default.fst", "Sytrus", def_state)
+    _make_generator_fst(gen, "Sytrus", "Empty.fst", "Sytrus", b"\xEE" * 24)
+    _make_generator_fst(gen, "Sytrus/FX", "Weird Pad.fst", "Sytrus", b"\x99" * 24)
+    _make_generator_fst(gen, "Sytrus/Experimental", "Broken Pad.fst", "Sytrus", b"\x98" * 24)
+    pad_clean = _make_generator_fst(gen, "Sytrus/Pad", "Ambient Pad.fst", "Sytrus", pad_clean_state)
+    pad_warm = _make_generator_fst(gen, "Sytrus/Pad", "Warm.fst", "Sytrus", pad_warm_state)
+    bass_deep = _make_generator_fst(gen, "Sytrus/Bass", "Deep Bass.fst", "Sytrus", bass_state)
+    pluck_harp = _make_generator_fst(gen, "Sytrus/Plucked", "Classic Pluck.fst", "Sytrus", pluck_state)
+    lead_saw = _make_generator_fst(gen, "Sytrus/Synth lead", "Saw Lead.fst", "Sytrus", lead_state)
+    fx_sweep = _make_generator_fst(gen, "Sytrus/FX", "Noise Sweep.fst", "Sytrus", fx_state)
+    osc_def = _make_generator_fst(gen, "3x Osc", "Default.fst", "3x Osc", b"\xAA" * 24)
+
+    # 1. character=None stays 100% backwards-compatible -> Default.fst wins.
+    assert factory_patches.resolve_factory_generator_fst("Sytrus", preset_roots=[tmp_path]) == syt_def.resolve()
+
+    # 2. Categorized character selection picks clean non-SFX/non-weird presets deterministically.
+    assert factory_patches.resolve_factory_generator_fst("Sytrus", character="pad", preset_roots=[tmp_path]) == pad_clean.resolve()
+    assert factory_patches.resolve_factory_generator_fst("Sytrus", character="warm pad", preset_roots=[tmp_path]) == pad_warm.resolve()
+    assert factory_patches.resolve_factory_generator_fst("Sytrus", character="bass", preset_roots=[tmp_path]) == bass_deep.resolve()
+    assert factory_patches.resolve_factory_generator_fst("Sytrus", character="pluck", preset_roots=[tmp_path]) == pluck_harp.resolve()
+    assert factory_patches.resolve_factory_generator_fst("Sytrus", character="lead", preset_roots=[tmp_path]) == lead_saw.resolve()
+    assert factory_patches.resolve_factory_generator_fst("Sytrus", character="fx", preset_roots=[tmp_path]) == fx_sweep.resolve()
+
+    # 3. Unknown character or plugin with only Default.fst falls back cleanly to Default.fst.
+    assert factory_patches.resolve_factory_generator_fst("Sytrus", character="quantum_kazoo", preset_roots=[tmp_path]) == syt_def.resolve()
+    assert factory_patches.resolve_factory_generator_fst("3x Osc", character="bass", preset_roots=[tmp_path]) == osc_def.resolve()
+
+    # 4. Version compatibility + plugin identity strictly enforced when harvesting character presets!
+    # Put a too-new preset and a mislabeled preset alphabetically ahead of valid Bass/Deep Bass.fst.
+    _make_generator_fst(gen, "Sytrus/Bass", "00_Future Bass.fst", "Sytrus", b"\xF1" * 24, version="99.0.0.1")
+    _make_generator_fst(gen, "Sytrus/Bass", "01_Fake Bass.fst", "Harmor", b"\xF2" * 24, version="24.0.0.1")
+    factory_patches.clear_cache()
+
+    graft = factory_patches.load_factory_generator_graft(
+        "Sytrus", character="bass", target_version=(24, 2, 99), preset_roots=[tmp_path],
+    )
+    assert graft is not None
+    assert graft["plugin"] == "Sytrus"
+    assert graft["ev213"] == bass_state
+    assert Path(graft["source_path"]).resolve() == bass_deep.resolve()
+
+
+def test_list_factory_presets_character_ranking_and_mtime_cache(tmp_path: Path):
+    gen = tmp_path / "Generators"
+    _make_generator_fst(gen, "Sytrus", "Default.fst", "Sytrus", b"\x01" * 16)
+    _make_generator_fst(gen, "Sytrus/Pad", "Warm.fst", "Sytrus", b"\x02" * 16)
+    _make_generator_fst(gen, "Sytrus/Pad", "Airy.fst", "Sytrus", b"\x03" * 16)
+    _make_generator_fst(gen, "Sytrus/Bass", "Sub Bass.fst", "Sytrus", b"\x04" * 16)
+
+    all_rows = factory_patches.list_factory_presets("Sytrus", limit=10, preset_roots=[tmp_path])
+    assert len(all_rows) == 4
+    assert all_rows[0]["name"] == "Default"
+
+    warm_rows = factory_patches.list_factory_presets("Sytrus", character="warm pad", limit=2, preset_roots=[tmp_path])
+    assert len(warm_rows) == 2
+    assert warm_rows[0]["relative_path"] == "Pad/Warm.fst"
+    assert warm_rows[0]["category"] == "Pad"
+    assert warm_rows[0]["score"] > warm_rows[1]["score"] > 0
+
+    # Cache hit verified on repeat call, and clear_cache resets it cleanly.
+    hits_before = factory_patches._list_preset_records_cached.cache_info().hits
+    again = factory_patches.list_factory_presets("Sytrus", character="warm pad", limit=2, preset_roots=[tmp_path])
+    assert again == warm_rows
+    assert factory_patches._list_preset_records_cached.cache_info().hits > hits_before
+
+    factory_patches.clear_cache()
+    assert factory_patches._list_preset_records_cached.cache_info().currsize == 0
+
+    # Non-matching character returns empty list; limit <= 0 returns empty list.
+    assert factory_patches.list_factory_presets("Sytrus", character="unmatched_xyz", preset_roots=[tmp_path]) == []
+    assert factory_patches.list_factory_presets("Sytrus", limit=0, preset_roots=[tmp_path]) == []
+
+
+def test_flp_builder_and_midi_to_flp_wire_character_into_factory_graft(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from fl_studio_mcp import flp_builder, flp_parser, midi_io, midi_to_flp
+
+    presets = tmp_path / "factory_presets"
+    syt_def = b"\x01\x01" * 24
+    syt_pad = b"\x22\x22" * 24
+    syt_bass = b"\x33\x33" * 24
+    _make_generator_fst(presets, "Generators/Sytrus", "Default.fst", "Sytrus", syt_def)
+    _make_generator_fst(presets, "Generators/Sytrus/Pad", "Warm Pad.fst", "Sytrus", syt_pad)
+    _make_generator_fst(presets, "Generators/Sytrus/Bass", "Deep Bass.fst", "Sytrus", syt_bass)
+    monkeypatch.setenv("FLMCP_FL_PRESET_DIR", str(presets))
+    factory_patches.clear_cache()
+
+    # 1. flp_builder uses explicit `character` and falls back to `role`.
+    flp_out = tmp_path / "char_build.flp"
+    res = flp_builder.build_flp(
+        flp_out,
+        tempo=124.0,
+        channels=[
+            {"name": "Lush Pad", "kind": "generator", "plugin": "Sytrus", "character": "warm pad", "mixer_track": 1},
+            {"name": "Sub Bass", "kind": "generator", "plugin": "Sytrus", "role": "bass", "mixer_track": 2},
+        ],
+        auto_graft_factory=True,
+        dry_run=False,
+    )
+    assert res["ok"] is True and res["warnings"] == []
+    raw = flp_out.read_bytes()
+    dlen = struct.unpack_from("<I", raw, 18)[0]
+    blobs = [bytes(p) for k, p, _ in flp_parser._iter_raw_events(memoryview(raw)[22 : 22 + dlen]) if k == 213]
+    assert syt_pad in blobs and syt_bass in blobs and syt_def not in blobs
+
+    # 2. midi_to_flp passes character=role so stock plugins with categorized presets pick role-matched presets!
+    monkeypatch.setitem(midi_to_flp.ROLE_STOCK_PLUGINS, "pad", "Sytrus")
+    monkeypatch.setitem(midi_to_flp.ROLE_STOCK_PLUGINS, "bass", "Sytrus")
+    t_pad = (
+        midi_io._vlq(0) + b"\xff\x03\x08Warm Pad"
+        + midi_io._vlq(0) + bytes((0xC0, 89))
+        + midi_io._vlq(0) + bytes((0x90, 60, 96))
+        + midi_io._vlq(480) + bytes((0x80, 60, 0))
+        + b"\x00\xff\x2f\x00"
+    )
+    t_bass = (
+        midi_io._vlq(0) + b"\xff\x03\x08Sub Bass"
+        + midi_io._vlq(0) + bytes((0xC1, 38))
+        + midi_io._vlq(0) + bytes((0x91, 36, 110))
+        + midi_io._vlq(480) + bytes((0x81, 36, 0))
+        + b"\x00\xff\x2f\x00"
+    )
+    smf = (
+        b"MThd" + struct.pack(">IHHH", 6, 1, 2, 480)
+        + b"MTrk" + struct.pack(">I", len(t_pad)) + t_pad
+        + b"MTrk" + struct.pack(">I", len(t_bass)) + t_bass
+    )
+    midi_path = tmp_path / "roles.mid"
+    midi_path.write_bytes(smf)
+    midi_flp = tmp_path / "roles.flp"
+
+    mres = midi_to_flp.compile_midi_to_flp(midi_path, midi_flp, auto_graft_factory=True, dry_run=False)
+    assert mres["ok"] is True
+    assert Path(mres["channels"][0]["factory_preset_path"]).name == "Warm Pad.fst"
+    assert Path(mres["channels"][1]["factory_preset_path"]).name == "Deep Bass.fst"
+
+
+def test_real_fl26_sytrus_character_presets_when_installed():
+    dirs = factory_patches.find_fl_install_data_dirs()
+    if not dirs:
+        pytest.skip("FL Studio factory presets not installed")
+    sytrus_dirs = [d / "Sytrus" for d in dirs if (d / "Sytrus").is_dir()]
+    if not sytrus_dirs:
+        pytest.skip("FL Studio Sytrus factory presets not installed")
+
+    for char, expected_folder_token in [
+        ("pad", "pad"),
+        ("warm pad", "pad"),
+        ("bass", "bass"),
+        ("piano", "piano"),
+        ("pluck", "pluck"),
+        ("brass", "brass"),
+        ("bell", "bell"),
+        ("arp", "arp"),
+        ("lead", "lead"),
+    ]:
+        listed = factory_patches.list_factory_presets("Sytrus", character=char, limit=5)
+        assert listed, f"Expected real Sytrus presets for character={char!r}"
+        assert expected_folder_token in listed[0]["relative_path"].casefold()
+
+        graft = factory_patches.load_factory_generator_graft("Sytrus", character=char)
+        assert graft is not None and graft["ok"] is True
+        assert graft["plugin"] == "Sytrus"
+        assert len(graft["ev213"]) > 0
+        assert expected_folder_token in str(graft["source_path"]).casefold()
