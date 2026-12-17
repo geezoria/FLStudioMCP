@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import os
 import re
@@ -16,6 +17,8 @@ from pydantic import Field
 from .. import path_guard
 from ..bridge_client import get_client
 from ._meta import ToolRegistrar
+
+log = logging.getLogger(__name__)
 
 _IndexDesc = (
     "0-based global Channel Rack index when `location='channel'`, or Mixer track index "
@@ -55,7 +58,7 @@ def _ensure_pcm_wav(path: Path) -> Path:
             if wf.getcomptype() == "NONE" and wf.getsampwidth() in (1, 2, 3, 4):
                 return path
     except (wave.Error, EOFError, OSError):
-        pass
+        log.debug("WAV header check failed for %s; attempting PCM conversion", path, exc_info=True)
     try:
         from ..kit_builder import _read_wav_frames
 
@@ -81,7 +84,7 @@ def _ensure_pcm_wav(path: Path) -> Path:
             wf.writeframes(pcm.tobytes())
         os.replace(tmp, path)
     except Exception:
-        pass
+        log.debug("Could not convert WAV %s to 16-bit PCM", path, exc_info=True)
     return path
 
 
@@ -145,7 +148,7 @@ def _audition_channel_with_wav(
         try:
             client.call("channels.triggerNote", index=channel, note=int(note), velocity=0)
         except Exception:
-            pass
+            log.debug("Could not send audition note-off on channel %s", channel, exc_info=True)
     wav = Path(cap.get("path") or output_path)
     if wav.is_file():
         _ensure_pcm_wav(wav)
@@ -167,7 +170,7 @@ def _audition_channel_with_wav(
             "attack_ms": feat["attack_ms"],
         })
     except Exception:
-        pass
+        log.debug("Could not extract tonal features from audition WAV %s", wav, exc_info=True)
     return out
 
 
@@ -254,7 +257,7 @@ def _fetch_live_plugin_params(
             try:
                 total_cap = min(max_params, max(0, int(resp["total"])))
             except (TypeError, ValueError):
-                pass
+                log.debug("Ignoring non-integer parameter total %r for %r", resp.get("total"), live_name, exc_info=True)
         items = resp.get("params") or []
         if not items:
             break
@@ -655,15 +658,22 @@ def register(tools: ToolRegistrar) -> None:
             str | None,
             Field(description="Optional plugin name override for profile matching, or offline profile lookup when neither `channel` nor `track` is supplied (e.g. 'Serum', 'FabFilter Pro-Q 3', 'Sytrus')."),
         ] = None,
+        learn_profile: Annotated[
+            bool,
+            Field(description="If True when mapping a live FL Studio plugin via `channel` or `track`+`slot`, persist the verified live parameter mapping to the local learned VST profile cache (ignored in offline `plugin_name` lookup; default False)."),
+        ] = False,
     ) -> dict[str, Any]:
         """Map any FL Studio stock or 3rd-party synth/FX plugin's parameters into canonical semantic sound-design controls.
 
         Inspects a live Channel Rack generator (`channel`, 0-based) or Mixer FX slot (`track`,
         0 = Master / 1..N inserts, plus 0-based `slot`) via the bridge, strips VST wrapper noise
-        (`MIDI CC #0..127`, aftertouch, pitch bend, blank/placeholder parameters), applies curated
-        profiles for 33 FL stock and top 3rd-party plugins, and falls back to fuzzy token scoring
-        for unknown VSTs. Supply only `plugin_name` without `channel`/`track` to inspect profile
-        coverage and available macros offline. Pair with `plugin_shape_sound`.
+        (`MIDI CC #0..127`, aftertouch, pitch bend, blank/placeholder parameters), prioritizes
+        user live-learned profiles over curated profiles for 33 FL stock and top 3rd-party plugins,
+        and falls back to fuzzy token scoring for unknown VSTs. Reports honest
+        `profile_verification` (`verified_live`, `curated_unverified_vst`, or `heuristic_fuzzy`);
+        pass `learn_profile=True` on a live plugin to cache its verified live mapping locally.
+        Supply only `plugin_name` without `channel`/`track` to inspect profile coverage and
+        available macros offline. Pair with `plugin_shape_sound`.
         """
         from .. import plugin_semantics
 
@@ -685,6 +695,7 @@ def register(tools: ToolRegistrar) -> None:
                 "channel": None,
                 "track": None,
                 **mapped,
+                "profile_learned": False,
                 "profile_controls": sorted(profile["controls"]) if profile is not None else [],
                 "semantic_controls": sorted(plugin_semantics.SEMANTIC_CONTROLS),
                 "available_macros": sorted(plugin_semantics.SOUND_MACROS),
@@ -700,6 +711,19 @@ def register(tools: ToolRegistrar) -> None:
         )
         eff_name = (plugin_name or "").strip() or live_name
         mapped = plugin_semantics.map_plugin_parameters(eff_name, raw_params)
+        profile_learned = False
+        if learn_profile:
+            saved = plugin_semantics.save_learned_profile(
+                eff_name, mapped, param_count=len(raw_params),
+            )
+            profile_learned = bool(saved.get("persisted"))
+            if profile_learned:
+                mapped = {
+                    **mapped,
+                    "profile": saved["canonical_name"],
+                    "profile_matched": True,
+                    "profile_verification": "verified_live",
+                }
         return {
             "ok": True,
             "offline": False,
@@ -710,6 +734,7 @@ def register(tools: ToolRegistrar) -> None:
             "track": eff_index if eff_location == "mixer" else None,
             "live_plugin": live_name,
             **mapped,
+            "profile_learned": profile_learned,
             "available_macros": sorted(plugin_semantics.SOUND_MACROS),
             "macro_aliases": dict(plugin_semantics.MACRO_ALIASES),
         }
@@ -1025,14 +1050,14 @@ def register(tools: ToolRegistrar) -> None:
                         "audio", before_wav, label=f"{mapped['plugin']} before ({intent})",
                     ))
                 except (OSError, ValueError):
-                    pass
+                    log.debug("Could not attach before-audition media for %s", before_wav, exc_info=True)
             if after_wav is not None:
                 try:
                     media.append(mcp_ux.make_media_entry(
                         "audio", after_wav, label=f"{mapped['plugin']} after ({intent})",
                     ))
                 except (OSError, ValueError):
-                    pass
+                    log.debug("Could not attach after-audition media for %s", after_wav, exc_info=True)
         if media:
             result["_media"] = media
         if before_wav is not None and after_wav is not None:
@@ -1363,14 +1388,14 @@ def register(tools: ToolRegistrar) -> None:
                         try:
                             client.call("channels.triggerNote", index=index, note=int(audition_note), velocity=0)
                         except Exception:
-                            pass
+                            log.debug("Could not send take-capture note-off on channel %s", index, exc_info=True)
                 else:
                     was_playing = False
                     try:
                         st = client.call("transport.status")
                         was_playing = bool(isinstance(st, dict) and st.get("is_playing"))
                     except Exception:
-                        pass
+                        log.debug("Could not read transport status before mixer take capture", exc_info=True)
                     started = False
                     try:
                         if not was_playing:
@@ -1383,7 +1408,7 @@ def register(tools: ToolRegistrar) -> None:
                             try:
                                 client.call("transport.stop")
                             except Exception:
-                                pass
+                                log.debug("Could not stop transport after mixer take capture", exc_info=True)
 
                 saved = Path(cap.get("path") or wav_path)
                 if saved.is_file():

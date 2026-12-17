@@ -1035,3 +1035,363 @@ def test_mr1_m4_and_l2_plugin_shape_sound_errors_clamped_verified_and_empty_cont
             assert clamped_only["applied"][0]["range"] == ["1:10.0", "20.0:1"]
 
     run(exercise)
+
+
+# ---------------------------------------------------------------------------
+# 6. Honest Verification Metadata, Live Learned Profile Cache & Verify CLI
+# ---------------------------------------------------------------------------
+
+
+def _snapshot_dir(path: Any) -> dict[str, tuple[int, int]]:
+    from pathlib import Path
+
+    p = Path(path)
+    if not p.exists():
+        return {}
+    return {
+        str(f.relative_to(p)): (f.stat().st_size, f.stat().st_mtime_ns)
+        for f in p.rglob("*")
+        if f.is_file()
+    }
+
+
+def test_profile_verification_honest_classification(monkeypatch, tmp_path):
+    monkeypatch.setenv("FLMCP_STATE_DIR", str(tmp_path / "empty_state"))
+    monkeypatch.delenv("FLMCP_PERSIST_STATE", raising=False)
+
+    expected_verified = frozenset({
+        "Sytrus",
+        "3x Osc",
+        "FLEX",
+        "Fruity Parametric EQ 2",
+        "Fruity Limiter",
+        "Fruity Reeverb 2",
+        "Fruity Delay 3",
+    })
+    assert plugin_semantics.VERIFIED_LIVE_PLUGINS == expected_verified
+
+    for plugin_name in sorted(_PROFILE_SAMPLE_PARAMS):
+        raw_params = [
+            {"idx": i, "name": label, "value": 0.5, "value_string": "50%"}
+            for i, (label, _sem) in enumerate(_PROFILE_SAMPLE_PARAMS[plugin_name])
+        ]
+        mapped = plugin_semantics.map_plugin_parameters(plugin_name, raw_params)
+        expected_ver = "verified_live" if plugin_name in expected_verified else "curated_unverified_vst"
+        assert mapped["profile_matched"] is True
+        assert mapped["profile_verification"] == expected_ver, f"{plugin_name}: {mapped}"
+
+    unknown = plugin_semantics.map_plugin_parameters(
+        "Acme Nebula Synth 9000",
+        [{"idx": 0, "name": "Filter 1 Cutoff", "value": 0.5, "value_string": "1.2 kHz"}],
+    )
+    assert unknown["profile_matched"] is False
+    assert unknown["profile_verification"] == "heuristic_fuzzy"
+
+
+def test_live_learned_profile_roundtrip_and_priority_override(monkeypatch, tmp_path):
+    from pathlib import Path
+
+    home_state = Path.home() / ".flmcp" / "state"
+    before_home = _snapshot_dir(home_state)
+    state_dir = tmp_path / "learned_state"
+    monkeypatch.setenv("FLMCP_STATE_DIR", str(state_dir))
+    monkeypatch.delenv("FLMCP_PERSIST_STATE", raising=False)
+    monkeypatch.setenv("FLMCP_TOOLSETS", "all")
+
+    custom_params = [
+        {"idx": 0, "name": "MIDI CC #1", "value": 0.0, "value_string": "0"},
+        {"idx": 1, "name": "Filter 1 Cutoff", "value": 0.55, "value_string": "1.8 kHz"},
+        {"idx": 2, "name": "Filter 1 Resonance", "value": 0.30, "value_string": "30%"},
+        {"idx": 3, "name": "Stereo separation", "value": 0.50, "value_string": "0%"},
+        {"idx": 4, "name": "Master Volume", "value": 0.80, "value_string": "-2.0 dB"},
+    ]
+    verb_params = [
+        {"idx": 0, "name": "Mix", "value": 0.25, "value_string": "25%"},
+        {"idx": 1, "name": "Decay", "value": 0.40, "value_string": "1.8 s"},
+        {"idx": 2, "name": "LowCut", "value": 0.15, "value_string": "80 Hz"},
+    ]
+    bridge = _MockPluginBridge({
+        ("channel", 0, -1): ("Acme Custom Synth", custom_params),
+        ("mixer", 1, 0): ("Valhalla VintageVerb", verb_params),
+    })
+    monkeypatch.setattr(plugin_tools, "get_client", lambda: bridge)
+
+    async def exercise() -> None:
+        async with Client(build_app(), mode="legacy") as client:
+            # 1. Before learning: unknown VST is heuristic_fuzzy, curated 3rd-party is curated_unverified_vst.
+            m0 = (await client.call_tool("plugin_semantic_map", {"channel": 0})).structured_content
+            assert m0["ok"] is True and m0["profile_matched"] is False
+            assert m0["profile_verification"] == "heuristic_fuzzy"
+            assert m0["profile_learned"] is False
+
+            v0 = (await client.call_tool("plugin_semantic_map", {"track": 1, "slot": 0})).structured_content
+            assert v0["profile_matched"] is True
+            assert v0["profile_verification"] == "curated_unverified_vst"
+            assert v0["profile_learned"] is False
+
+            # 2. Offline lookup with learn_profile=True must NEVER persist to cache.
+            off_try = (await client.call_tool("plugin_semantic_map", {
+                "plugin_name": "Acme Custom Synth",
+                "learn_profile": True,
+            })).structured_content
+            assert off_try["offline"] is True
+            assert off_try["profile_learned"] is False
+            assert plugin_semantics.get_learned_profile("Acme Custom Synth") is None
+
+            # 3. Live channel learning persists verified_live profile and returns profile_learned=True.
+            m1 = (await client.call_tool("plugin_semantic_map", {
+                "channel": 0,
+                "learn_profile": True,
+            })).structured_content
+            assert m1["profile_learned"] is True
+            assert m1["profile_matched"] is True
+            assert m1["profile_verification"] == "verified_live"
+            assert m1["profile"] == "Acme Custom Synth"
+            assert (state_dir / "plugin_profiles.json").is_file()
+
+            cached = plugin_semantics.get_learned_profile("Acme Custom Synth")
+            assert cached is not None
+            assert cached["verified_live"] is True
+            assert isinstance(cached["verified_at"], str) and cached["verified_at"].endswith("Z")
+            assert cached["param_count"] == len(custom_params)
+            assert cached["controls"]["cutoff"]["param_name"] == "Filter 1 Cutoff"
+            assert cached["controls"]["cutoff"]["display_sample"] == "1.8 kHz"
+            assert cached["controls"]["stereo_width"]["polarity"] == -1
+
+            # 4. Subsequent live read without learn_profile=True uses learned cache (verified_live, conf 1.0).
+            m2 = (await client.call_tool("plugin_semantic_map", {"channel": 0})).structured_content
+            assert m2["profile_learned"] is False
+            assert m2["profile_matched"] is True
+            assert m2["profile_verification"] == "verified_live"
+            assert m2["controls"]["cutoff"]["confidence"] == 1.0
+            assert m2["controls"]["stereo_width"]["polarity"] == -1
+
+            # 5. Mixer FX live learning upgrades curated_unverified_vst -> verified_live.
+            v1 = (await client.call_tool("plugin_semantic_map", {
+                "track": 1,
+                "slot": 0,
+                "learn_profile": True,
+            })).structured_content
+            assert v1["profile_learned"] is True
+            assert v1["profile_verification"] == "verified_live"
+
+    run(exercise)
+
+    # 6. User live-learned profile takes priority OVER static curated PLUGIN_PROFILES!
+    serum_params = [
+        {"idx": 0, "name": "Fil Cutoff", "value": 0.40, "value_string": "800 Hz"},
+        {"idx": 1, "name": "Serum2 Main Cutoff", "value": 0.65, "value_string": "2.4 kHz"},
+        {"idx": 2, "name": "Stereo separation", "value": 0.50, "value_string": "0%"},
+    ]
+    before_override = plugin_semantics.map_plugin_parameters("Serum", serum_params)
+    assert before_override["profile_verification"] == "curated_unverified_vst"
+    assert before_override["controls"]["cutoff"]["index"] == 0
+
+    plugin_semantics.save_learned_profile(
+        "Serum",
+        {
+            "total_params": 3,
+            "controls": {
+                "cutoff": {"index": 1, "name": "Serum2 Main Cutoff", "display": "2.4 kHz", "polarity": 1},
+                "stereo_width": {"index": 2, "name": "Stereo separation", "display": "0%", "polarity": -1},
+            },
+        },
+        param_count=3,
+    )
+    after_override = plugin_semantics.map_plugin_parameters("Xfer Serum VST3", serum_params)
+    assert after_override["profile_verification"] == "verified_live"
+    assert after_override["profile_matched"] is True
+    assert after_override["controls"]["cutoff"]["index"] == 1
+    assert after_override["controls"]["cutoff"]["name"] == "Serum2 Main Cutoff"
+    assert after_override["controls"]["cutoff"]["confidence"] == 1.0
+    assert after_override["controls"]["stereo_width"]["polarity"] == -1
+
+    # 7. clear_learned_profiles removes cache and restores static curated behavior.
+    assert plugin_semantics.clear_learned_profiles() is True
+    assert plugin_semantics.load_learned_profiles() == {}
+    reverted = plugin_semantics.map_plugin_parameters("Serum", serum_params)
+    assert reverted["profile_verification"] == "curated_unverified_vst"
+    assert reverted["controls"]["cutoff"]["index"] == 0
+    assert _snapshot_dir(home_state) == before_home
+
+
+def test_learned_profile_respects_persist_state_disabled(monkeypatch, tmp_path):
+    from pathlib import Path
+
+    home_state = Path.home() / ".flmcp" / "state"
+    before_home = _snapshot_dir(home_state)
+    disabled_dir = tmp_path / "disabled_state"
+    monkeypatch.setenv("FLMCP_STATE_DIR", str(disabled_dir))
+    monkeypatch.setenv("FLMCP_PERSIST_STATE", "0")
+    monkeypatch.setenv("FLMCP_TOOLSETS", "all")
+
+    res = plugin_semantics.save_learned_profile(
+        "Serum",
+        {"controls": {"cutoff": {"index": 0, "name": "Fil Cutoff", "display": "1 kHz", "polarity": 1}}},
+        param_count=1,
+    )
+    assert res["verified_live"] is True
+    assert res["persisted"] is False
+    assert not disabled_dir.exists()
+    assert plugin_semantics.load_learned_profiles() == {}
+    assert plugin_semantics.get_learned_profile("Serum") is None
+    assert plugin_semantics.clear_learned_profiles() is False
+
+    bridge = _MockPluginBridge({
+        ("channel", 0, -1): ("Serum", [{"idx": 0, "name": "Fil Cutoff", "value": 0.5, "value_string": "1 kHz"}]),
+    })
+    monkeypatch.setattr(plugin_tools, "get_client", lambda: bridge)
+
+    async def exercise() -> None:
+        async with Client(build_app(), mode="legacy") as client:
+            live = (await client.call_tool("plugin_semantic_map", {
+                "channel": 0,
+                "learn_profile": True,
+            })).structured_content
+            assert live["ok"] is True
+            assert live["profile_learned"] is False
+            assert live["profile_verification"] == "curated_unverified_vst"
+
+    run(exercise)
+    assert not disabled_dir.exists()
+    assert _snapshot_dir(home_state) == before_home
+
+
+def test_verify_vst_profiles_cli_offline_mocked_and_unreachable(monkeypatch, tmp_path, capsys):
+    import importlib.util
+    import json
+    from pathlib import Path
+
+    from fl_studio_mcp.protocol import RPCError
+
+    home_state = Path.home() / ".flmcp" / "state"
+    before_home = _snapshot_dir(home_state)
+    state_dir = tmp_path / "cli_state"
+    monkeypatch.setenv("FLMCP_STATE_DIR", str(state_dir))
+    monkeypatch.delenv("FLMCP_PERSIST_STATE", raising=False)
+
+    script = Path(__file__).resolve().parents[1] / "scripts" / "verify_vst_profiles.py"
+    spec = importlib.util.spec_from_file_location("_test_verify_vst_cli", script)
+    assert spec is not None and spec.loader is not None
+    cli_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli_mod)
+
+    # 1. Unreachable FL Studio exits cleanly with code 2.
+    class _DeadBridge:
+        def ping(self) -> dict[str, Any]:
+            raise RPCError("meta.ping", "bridge unavailable: FL Studio not running")
+
+    assert cli_mod.main([], client=_DeadBridge()) == 2
+    dead_cap = capsys.readouterr()
+    assert "unreachable" in dead_cap.err.lower()
+
+    assert cli_mod.main(["--json"], client=_DeadBridge()) == 2
+    dead_json = capsys.readouterr()
+    parsed_err = json.loads(dead_json.out)
+    assert parsed_err["ok"] is False and "unreachable" in parsed_err["error"].lower()
+
+    # 2. Mocked live FL Studio with channels (stock, empty sampler, 3rd-party) + mixer FX (unknown VST).
+    class _LiveScanBridge:
+        def __init__(self) -> None:
+            self._plugins: dict[tuple[str, int, int], tuple[str, list[dict[str, Any]]]] = {
+                ("channel", 0, -1): ("Sytrus", [
+                    {"idx": 0, "name": "Filter 1 - Cutoff", "value": 0.5, "value_string": "50%"},
+                    {"idx": 1, "name": "Filter 1 - Resonance", "value": 0.2, "value_string": "20%"},
+                    {"idx": 2, "name": "MIDI CC #1", "value": 0.0, "value_string": "0"},
+                ]),
+                ("channel", 2, -1): ("Serum", [
+                    {"idx": 0, "name": "Fil Cutoff", "value": 0.6, "value_string": "2.0 kHz"},
+                    {"idx": 1, "name": "Fil Reso", "value": 0.25, "value_string": "25%"},
+                    {"idx": 2, "name": "MasterVol", "value": 0.75, "value_string": "-3 dB"},
+                    {"idx": 100, "name": "MIDI CC #0", "value": 0.0, "value_string": "0"},
+                    {"idx": 101, "name": "MIDI CC #1", "value": 0.0, "value_string": "0"},
+                ]),
+                ("mixer", 1, 0): ("Acme Custom Reverb", [
+                    {"idx": 0, "name": "Mix", "value": 0.30, "value_string": "30%"},
+                    {"idx": 1, "name": "Reverb Decay", "value": 0.50, "value_string": "2.2 s"},
+                    {"idx": 2, "name": "Low Cut", "value": 0.15, "value_string": "80 Hz"},
+                    {"idx": 3, "name": "Pitch bend", "value": 0.5, "value_string": "0"},
+                    {"idx": 4, "name": "Unmapped Widget", "value": 0.1, "value_string": "1"},
+                ]),
+            }
+
+        def ping(self) -> dict[str, Any]:
+            return {"ok": True, "fl_version": "26.2.0 (mock)", "bridge_version": "1.2.0"}
+
+        def call(self, action: str, **p: Any) -> dict[str, Any]:
+            if action == "channels.all":
+                return {
+                    "channels": [
+                        {"index": 0, "name": "Sytrus Lead"},
+                        {"index": 1, "name": "Kick Sampler"},
+                        {"index": 2, "name": "Serum Bass"},
+                    ]
+                }
+            if action == "mixer.allTracks":
+                return {"tracks": [{"index": 0, "name": "Master"}, {"index": 1, "name": "Lead"}]}
+            if action == "plugins.listMixerTrack":
+                tr = int(p["track"])
+                if tr == 1:
+                    return {"slots": [{"slot": 0, "valid": True, "name": "Acme Custom Reverb"}]}
+                return {"slots": [{"slot": 0, "valid": False, "name": None}]}
+            key = (str(p.get("location", "channel")), int(p.get("index", 0)), int(p.get("slot", -1)))
+            if action == "plugins.isValid":
+                return {"valid": key in self._plugins}
+            if key not in self._plugins:
+                return {"ok": False, "error": f"No plugin at {key}"}
+            name, plist = self._plugins[key]
+            if action == "plugins.name":
+                return {"ok": True, "name": name}
+            if action == "plugins.params":
+                off = int(p.get("offset", 0))
+                lim = int(p.get("limit", 128))
+                return {"total": len(plist), "params": plist[off : off + lim]}
+            return {"ok": True}
+
+    live_bridge = _LiveScanBridge()
+    out_json = tmp_path / "vst_report.json"
+
+    # Read-only scan writing JSON report + table.
+    rc = cli_mod.main(["--json", str(out_json), "--state-dir", str(state_dir)], client=live_bridge)
+    assert rc == 0
+    table_out = capsys.readouterr().out
+    assert "Sytrus" in table_out and "Serum" in table_out and "Acme Custom Reverb" in table_out
+    report = json.loads(out_json.read_text(encoding="utf-8"))
+    assert report["ok"] is True
+    assert report["plugin_count"] == 3
+    assert report["learned_count"] == 0
+    assert report["by_verification"] == {
+        "verified_live": 1,
+        "curated_unverified_vst": 1,
+        "heuristic_fuzzy": 1,
+    }
+    by_name = {row["plugin_name"]: row for row in report["plugins"]}
+    assert by_name["Sytrus"]["profile_verification"] == "verified_live"
+    assert by_name["Serum"]["profile_verification"] == "curated_unverified_vst"
+    assert by_name["Serum"]["filtered_noise_params"] == 2
+    assert by_name["Acme Custom Reverb"]["profile_verification"] == "heuristic_fuzzy"
+    assert by_name["Acme Custom Reverb"]["location"] == "mixer"
+    assert by_name["Acme Custom Reverb"]["track"] == 1 and by_name["Acme Custom Reverb"]["slot"] == 0
+    assert by_name["Acme Custom Reverb"]["mapped_controls_count"] == 3
+    assert by_name["Acme Custom Reverb"]["filtered_noise_params"] == 1
+
+    # Learn scan persists all 3 plugins and upgrades every row to verified_live.
+    rc_learn = cli_mod.main(["--learn", "--json", "--state-dir", str(state_dir)], client=live_bridge)
+    assert rc_learn == 0
+    learned_report = json.loads(capsys.readouterr().out)
+    assert learned_report["ok"] is True
+    assert learned_report["learned_count"] == 3
+    assert learned_report["by_verification"] == {
+        "verified_live": 3,
+        "curated_unverified_vst": 0,
+        "heuristic_fuzzy": 0,
+    }
+    cached_all = plugin_semantics.load_learned_profiles(base_dir=state_dir)
+    assert {"Sytrus", "Serum", "Acme Custom Reverb"} <= set(cached_all)
+
+    # Subsequent non-learn run sees all 3 plugins as verified_live.
+    rc_verify = cli_mod.main(["--state-dir", str(state_dir)], client=live_bridge)
+    assert rc_verify == 0
+    after_table = capsys.readouterr().out
+    assert "verified_live=3, curated_unverified_vst=0, heuristic_fuzzy=0" in after_table
+    assert _snapshot_dir(home_state) == before_home
