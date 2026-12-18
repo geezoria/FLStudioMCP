@@ -705,6 +705,48 @@ def test_self_test_caption_missing_warning_and_fs_probe_oserror(fl, monkeypatch)
     assert "caption" in pr_step["summary"].lower()
     assert "not currently open" not in pr_step["summary"].lower()
 
+    # When fl_window_found is False while bridge is live, never falsely claim "FL Studio window found".
+    monkeypatch.setattr(
+        fl_windows,
+        "piano_roll_trigger_diagnostics",
+        lambda: {
+            "platform": "darwin",
+            "fl_window_found": False,
+            "piano_roll_visible": False,
+            "accessibility_trusted": True,
+            "fl_frontmost": False,
+            "screen_locked": False,
+            "open_dialogs": [],
+            "can_trigger": False,
+        },
+    )
+    monkeypatch.setattr(sys, "platform", "darwin")
+    rep_no_win = setup_service.setup_self_test()
+    pr_no_win = next(s for s in rep_no_win["steps"] if s["name"] == "piano_roll_diagnostics")
+    assert pr_no_win["status"] == "warn"
+    assert "FL Studio window found" not in pr_no_win["summary"]
+
+    # Locked macOS display session reports an explicit screen-lock warning.
+    monkeypatch.setattr(
+        fl_windows,
+        "piano_roll_trigger_diagnostics",
+        lambda: {
+            "platform": "darwin",
+            "fl_window_found": True,
+            "piano_roll_visible": False,
+            "accessibility_trusted": True,
+            "fl_frontmost": False,
+            "screen_locked": True,
+            "open_dialogs": [],
+            "can_trigger": False,
+        },
+    )
+    rep_locked = setup_service.setup_self_test()
+    pr_locked = next(s for s in rep_locked["steps"] if s["name"] == "piano_roll_diagnostics")
+    assert pr_locked["status"] == "warn"
+    assert "locked" in pr_locked["summary"].lower()
+    monkeypatch.setattr(sys, "platform", "win32")
+
     # Broken filesystem probe in step 1 must return fail step without raising.
     monkeypatch.setattr(setup_service, "_script_pairs", lambda: (_ for _ in ()).throw(PermissionError("denied")))
     rep_err = setup_service.setup_self_test()

@@ -5,6 +5,17 @@ All notable changes to fLMCP are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [1.2.1] — 2026-12-18
+
+Patch release fixing FL Studio custom user data folders & OneDrive Documents in the MIDI bridge and Piano Roll script (#24, #26), plus macOS FL Studio 26.2.1 (`OsxFL`) CoreGraphics window/dialog/startup-modal detection and `live_check.py` hardening (#17).
+
+### Fixed
+
+- **Custom FL Studio User Data Folders & OneDrive Documents (`fl_bridge/device_FLStudioMCP.py`, `fl_bridge/piano_roll/ComposeWithLLM.pyscript`, `src/fl_studio_mcp/cli.py`, `src/fl_studio_mcp/fl_windows.py`).**
+  FL Studio's embedded Python MIDI subinterpreter executes controller scripts without setting `__file__` (`None`, `co_filename == "<string>"`), causing `_script_dir()` to fall back to hardcoded `~/Documents/Image-Line/...` and silently fail to write `mcp_heartbeat.json` or `fLMCP_log.txt` whenever FL Studio used a custom user data folder (e.g. `C:\FL Data\`, `C:\FlStudioData\`) or OneDrive-redirected Documents (#24, #26). `_script_dir()` in both `device_FLStudioMCP.py` and `ComposeWithLLM.pyscript` now resolves the active folder from `reversed(sys.path)` and `os.getcwd()` (which FL sets to the loaded script's directory) using sandbox-safe `open()` probes, plus `FLMCP_BRIDGE_DIR` / `FLMCP_PIANO_ROLL_DIR` / `FLMCP_USER_DATA_DIR` overrides; `flmcp doctor` also detects legacy-folder heartbeats and FL's modal `Welcome to FL Studio` startup dialog on both Windows and macOS.
+- **macOS FL Studio 26.2.1 (`OsxFL`) CoreGraphics Window/Dialog Detection, Virtual CoreMIDI Settle & `live_check.py` Hardening (`src/fl_studio_mcp/fl_windows.py`, `src/fl_studio_mcp/setup_service.py`, `scripts/live_check.py`, `docs/LIMITATIONS.md`).**
+  Verified live on Apple Silicon macOS (`OsxFL 26.2.1 [build 5725]`): `OsxFL` (`MacVclCocoa_x64`) exposes 0 `AXWindow` elements to System Events, so `_mac_main_window_title`, `_mac_open_dialogs`, `_mac_piano_roll_diagnostics`, and `fl_welcome_wizard_open` now augment Accessibility with CoreGraphics (`CGWindowListCopyWindowInfo`) and `CGSessionCopyCurrentDictionary` (`screen_locked`), fixing missed `Confirm` dialogs, empty main window titles, and contradictory `setup_self_test` summaries (#17). `scripts/live_check.py` also settles macOS virtual CoreMIDI hot-plug (`~0.8 s`) and handles FL 26.2.1 macOS's `pattern_clear` `Confirm` modal (`pending_confirmation`) without cascading timeouts.
+
 ## [1.2.0] — 2026-12-17
 
 Production hardening, architectural modularization, security/durability, and Masterpiece capabilities covering **278 capabilities** behind **15 compact tools** (`-93.6%` schema footprint), **10 live resources**, **12 guided prompts**, **FLBench 75/75** (15 categories), and **20/20 agent trajectory evals** — verified live on Windows 11 **FL Studio 26.2 [build 5858]** and Apple Silicon macOS **OsxFL 26.2.1**.

@@ -675,6 +675,8 @@ def test_piano_roll_trigger_diagnostics_windows_macos_and_linux(monkeypatch):
     monkeypatch.setattr(fl_windows.sys, "platform", "darwin")
     monkeypatch.setattr(fl_windows, "macos_accessibility_trusted", lambda: True)
     monkeypatch.setattr(fl_windows, "open_dialogs", lambda: [])
+    monkeypatch.setattr(fl_windows, "_mac_screen_locked", lambda: False)
+    monkeypatch.setattr(fl_windows, "_mac_cg_fl_windows", lambda: [])
     monkeypatch.setattr(
         fl_windows.subprocess,
         "run",
@@ -1093,3 +1095,63 @@ def test_fl_render_running_includes_live_alternative(tmp_path, monkeypatch):
     assert "waited_for_fl_sec" in timed_out and "hint" in timed_out
     assert timed_out["live_alternative"]["tool"] == "mixer_bounce_stems"
     assert "mixer_listen" in timed_out["live_alternative"]["hint"]
+
+
+def test_mac_coregraphics_window_dialog_title_and_welcome_fallback(monkeypatch):
+    """Issue #17 live Mac Mini finding: OsxFL (MacVclCocoa_x64) exposes 0 AXWindows to System Events,
+    so CoreGraphics CGWindowList augments main title, modal dialogs, diagnostics, and startup modals."""
+    from subprocess import CompletedProcess
+
+    monkeypatch.setattr(fl_windows.sys, "platform", "darwin")
+    monkeypatch.setattr(fl_windows, "macos_accessibility_trusted", lambda: True)
+    # System Events reports 0 windows for OsxFL (exact real FL 26.2.1 macOS behavior).
+    monkeypatch.setattr(
+        fl_windows.subprocess,
+        "run",
+        lambda args, **kw: CompletedProcess(args, 0, "0\n0\n0\n\n\n" if "frontmost is true" in args[2] else "", ""),
+    )
+    monkeypatch.setattr(fl_windows, "_mac_screen_locked", lambda: False)
+    monkeypatch.setattr(
+        fl_windows,
+        "_mac_cg_fl_windows",
+        lambda: [
+            {"pid": 123, "owner": "OsxFL", "name": "Confirm", "layer": 0, "width": 344.0, "height": 208.0},
+            {"pid": 123, "owner": "OsxFL", "name": "MyTrack.flp - FL Studio 2026", "layer": 0, "width": 1882.0, "height": 947.0},
+        ],
+    )
+
+    assert fl_windows.fl_main_window_title() == "MyTrack.flp - FL Studio 2026"
+    assert fl_windows.open_dialogs() == ["Confirm"]
+    diag = fl_windows.piano_roll_trigger_diagnostics()
+    assert diag["fl_window_found"] is True
+    assert diag["open_dialogs"] == ["Confirm"]
+    assert diag["screen_locked"] is False
+    assert diag["can_trigger"] is False
+    assert fl_windows.fl_welcome_wizard_open() is False
+
+    # Screen locked reports screen_locked=True with an actionable hint.
+    monkeypatch.setattr(fl_windows, "_mac_screen_locked", lambda: True)
+    locked_diag = fl_windows.piano_roll_trigger_diagnostics()
+    assert locked_diag["screen_locked"] is True
+    assert "locked" in locked_diag.get("hint", "").lower()
+
+    # Centered untitled startup modal (858x563) before main frame appears -> fl_welcome_wizard_open() is True.
+    monkeypatch.setattr(
+        fl_windows,
+        "_mac_cg_fl_windows",
+        lambda: [{"pid": 123, "owner": "OsxFL", "name": "", "layer": 0, "width": 858.0, "height": 563.0}],
+    )
+    assert fl_windows.fl_welcome_wizard_open() is True
+
+    # Real FL 26.2.1 macOS startup layout: untitled 858x563 modal in front of 1882x947 main frame.
+    # Detected when bridge_offline=True (doctor), without false-positiving when bridge is live.
+    monkeypatch.setattr(
+        fl_windows,
+        "_mac_cg_fl_windows",
+        lambda: [
+            {"pid": 123, "owner": "FL Studio", "name": "", "layer": 0, "width": 858.0, "height": 563.0},
+            {"pid": 123, "owner": "FL Studio", "name": "FL Studio 2026", "layer": 0, "width": 1882.0, "height": 947.0},
+        ],
+    )
+    assert fl_windows.fl_welcome_wizard_open() is False
+    assert fl_windows.fl_welcome_wizard_open(bridge_offline=True) is True

@@ -24,12 +24,45 @@ import flpianoroll as flp
 import json
 import os
 import random
+import sys
+
+
+_SCRIPT_FILENAME = "ComposeWithLLM.pyscript"
+
+
+def _has_file(path):
+    try:
+        with open(path, "rb") as handle:
+            return bool(handle.read(1))
+    except Exception:
+        return False
 
 
 def _script_dir():
+    override = (os.environ.get("FLMCP_PIANO_ROLL_DIR") or "").strip()
+    if override:
+        return os.path.expanduser(os.path.expandvars(override))
     script_file = globals().get("__file__")
     if script_file:
         return os.path.dirname(os.path.abspath(script_file))
+    for entry in reversed(getattr(sys, "path", ()) or ()):
+        if not entry or not isinstance(entry, str) or entry.lower().endswith(".zip"):
+            continue
+        candidate = os.path.abspath(entry)
+        if _has_file(os.path.join(candidate, _SCRIPT_FILENAME)):
+            return candidate
+    try:
+        cwd = os.getcwd()
+        if _has_file(os.path.join(cwd, _SCRIPT_FILENAME)):
+            return cwd
+    except Exception:
+        pass
+    user_data = (os.environ.get("FLMCP_USER_DATA_DIR") or "").strip()
+    if user_data:
+        return os.path.join(
+            os.path.expanduser(os.path.expandvars(user_data)),
+            "FL Studio", "Settings", "Piano roll scripts",
+        )
     return os.path.expanduser("~/Documents/Image-Line/FL Studio/Settings/Piano roll scripts")
 
 

@@ -921,6 +921,27 @@ def cmd_doctor(a: argparse.Namespace) -> int:
     if hb is None:
         problems += 1
         _warn("no heartbeat - the controller script has never run. Enable it in MIDI Settings.")
+        try:
+            legacy_hb = (
+                Path.home() / "Documents" / "Image-Line" / "FL Studio"
+                / "Settings" / "Hardware" / "fLMCP Bridge" / "mcp_heartbeat.json"
+            )
+            if os.path.normcase(str(legacy_hb.resolve(strict=False))) != os.path.normcase(str(hb_path.resolve(strict=False))):
+                if _read_heartbeat(legacy_hb):
+                    _warn(
+                        f"found a bridge heartbeat in {legacy_hb.parent} instead of {bdir} - "
+                        "an older bridge script is running; run `flmcp install` and restart FL Studio."
+                    )
+        except OSError:
+            pass
+        if sys.platform in ("win32", "darwin") and running:
+            from . import fl_windows
+
+            if fl_windows.fl_welcome_wizard_open(bridge_offline=True):
+                _info(
+                    "FL Studio's startup modal / 'Welcome to FL Studio' window is open - "
+                    "dismiss it (Esc) or open a project so MIDI controller scripts initialize."
+                )
     elif not ts_val:
         problems += 1
         _warn("bridge stopped cleanly (FL closed or script disabled)")

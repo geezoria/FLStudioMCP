@@ -109,9 +109,15 @@ and run `live_check.py --write` too: the stubs can't tell you what FL really doe
 - **Meters hold their level.** `mixer.getTrackPeaks` is linear (1.0 = 0 dBFS)
   and keeps showing the last level for a moment after playback stops, so peak
   watching skips the first 0.3 s after it starts playback itself.
-- **The user data folder moves.** `paths.user_data_dir()` reads
+- **The user data folder moves, and FL runs MIDI scripts without `__file__`.** `paths.user_data_dir()` reads
   `HKCU\Software\Image-Line\Shared\Paths\Shared data`, then the real
   Documents folder (OneDrive), and `FLMCP_USER_DATA_DIR` overrides both.
+  Inside FL Studio's embedded Python subinterpreter, `globals().get("__file__")` is
+  `None` (`co_filename == "<string>"`) and `winreg`/`ctypes` fail, while FL appends
+  the loaded script's folder to `sys.path` and sets `os.getcwd()` to it. Keep
+  `_script_dir()` in `device_FLStudioMCP.py` and `ComposeWithLLM.pyscript` checking
+  `reversed(sys.path)` and `os.getcwd()` via pure `open()` so custom user data
+  folders and OneDrive Documents work reliably.
 - **No background tick on FL 2026.** FL 26.1.7 calls neither `OnIdle` nor
   `OnUpdateMeters` for the bridge, so commands only run when the MIDI wake (CC 119,
   ch 16 on the `fLMCP` port) fires `OnMidiMsg`. Anything "async" (automation

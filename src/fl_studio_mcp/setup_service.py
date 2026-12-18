@@ -1538,6 +1538,13 @@ def setup_self_test(
                 details=pr_details,
                 hint=pr_diag.get("hint") or f"Allow Accessibility in System Settings ({fl_windows.MAC_ACCESSIBILITY_SETTINGS_URL}).",
             ))
+        elif sys.platform == "darwin" and pr_diag.get("screen_locked"):
+            steps.append(_step(
+                "piano_roll_diagnostics", "warn",
+                "macOS display session is locked — cannot focus FL Studio for Piano Roll shortcuts",
+                details=pr_details,
+                hint=pr_diag.get("hint") or "Unlock macOS and bring FL Studio to the front for Piano Roll shortcuts.",
+            ))
         elif pr_diag.get("can_trigger"):
             if sys.platform == "win32":
                 cap_h = pr_diag.get("caption_height")
@@ -1561,6 +1568,13 @@ def setup_self_test(
                 "Piano Roll window is open, but its caption bar (TNewCaption) was not found",
                 details=pr_details,
                 hint="Ensure the Piano Roll is not minimized or collapsed, then re-run diagnostics.",
+            ))
+        elif not pr_diag.get("fl_window_found"):
+            steps.append(_step(
+                "piano_roll_diagnostics", "warn",
+                "FL Studio bridge is live, but OS window inspection did not see an FL Studio window",
+                details=pr_details,
+                hint="Ensure FL Studio is visible on screen (not hidden or on a locked desktop), then re-run diagnostics.",
             ))
         else:
             steps.append(_step(

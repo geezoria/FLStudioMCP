@@ -45,7 +45,7 @@ except ImportError:  # pragma: no cover - exercised only outside FL Studio
 # Configuration
 # ----------------------------------------------------------------------------
 
-BRIDGE_VERSION = "1.2.0"
+BRIDGE_VERSION = "1.2.1"
 PROTOCOL = 2
 MAX_COMMAND_BYTES = 16 * 1024 * 1024
 MAX_BATCH_ACTIONS = 32
@@ -54,18 +54,72 @@ WAKE_STATUS = 0xBF
 WAKE_CONTROLLER = 119
 
 
+_SCRIPT_FILENAME = "device_FLStudioMCP.py"
+
+
+def _has_file(path):
+    try:
+        with open(path, "rb") as handle:
+            return bool(handle.read(1))
+    except Exception:
+        return False
+
+
 def _script_dir():
+    env = getattr(os, "environ", None)
+    expandvars = getattr(getattr(os, "path", None), "expandvars", None)
+    if env is not None and hasattr(env, "get"):
+        override = (env.get("FLMCP_BRIDGE_DIR") or "").strip()
+        if override:
+            try:
+                expanded = expandvars(override) if callable(expandvars) else override
+                return Path(expanded).expanduser()
+            except Exception:
+                pass
     script_file = globals().get("__file__")
     if script_file:
         try:
             path = Path(script_file)
-            return path.parent if path.is_absolute() else Path(os.path.abspath(path)).parent
+            if path.is_absolute():
+                return path.parent
+            abspath = getattr(getattr(os, "path", None), "abspath", None)
+            if callable(abspath):
+                return Path(abspath(path)).parent
         except Exception:
             pass
+    # FL Studio executes controller scripts as <string> without __file__, but
+    # appends the loaded script's own hardware folder to sys.path and sets cwd
+    # to it — including for custom user data folders and OneDrive Documents.
+    for entry in reversed(getattr(sys, "path", ()) or ()):
+        if not entry or not isinstance(entry, str) or entry.lower().endswith(".zip"):
+            continue
+        try:
+            candidate = Path(entry)
+            if _has_file(candidate / _SCRIPT_FILENAME):
+                return candidate
+        except Exception:
+            continue
+    getcwd = getattr(os, "getcwd", None)
+    if callable(getcwd):
+        try:
+            cwd = Path(getcwd())
+            if _has_file(cwd / _SCRIPT_FILENAME):
+                return cwd
+        except Exception:
+            pass
+    if env is not None and hasattr(env, "get"):
+        user_data = (env.get("FLMCP_USER_DATA_DIR") or "").strip()
+        if user_data:
+            try:
+                expanded = expandvars(user_data) if callable(expandvars) else user_data
+                return Path(expanded).expanduser() / "FL Studio" / "Settings" / "Hardware" / "fLMCP Bridge"
+            except Exception:
+                pass
     try:
         home = Path.home()
     except Exception:
-        home = Path(os.environ.get("USERPROFILE") or os.environ.get("HOME") or ".")
+        fallback = (env.get("USERPROFILE") or env.get("HOME")) if (env is not None and hasattr(env, "get")) else None
+        home = Path(fallback or ".")
     return home / "Documents" / "Image-Line" / "FL Studio" / "Settings" / "Hardware" / "fLMCP Bridge"
 
 
