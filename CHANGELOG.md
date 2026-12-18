@@ -5,6 +5,10 @@ All notable changes to fLMCP are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [1.2.1] — 2026-12-18
+
+Patch release fixing FL Studio custom user data folders & OneDrive Documents in the MIDI bridge and Piano Roll script (#24, #26), plus macOS FL Studio 26.2.1 (`OsxFL`) CoreGraphics window/dialog/startup-modal detection and `live_check.py` hardening (#17).
+
 ### Fixed
 
 - **Custom FL Studio User Data Folders & OneDrive Documents (`fl_bridge/device_FLStudioMCP.py`, `fl_bridge/piano_roll/ComposeWithLLM.pyscript`, `src/fl_studio_mcp/cli.py`, `src/fl_studio_mcp/fl_windows.py`).**
