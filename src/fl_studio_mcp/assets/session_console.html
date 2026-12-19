@@ -15,8 +15,37 @@
   <div class="stat"><span>BPM</span><b id="bpm">–</b></div>
   <div class="stat"><span>Key</span><b id="key">–</b></div>
   <span id="bridge" class="pill" role="status">Bridge unknown</span>
+  <span id="conn-mode" class="pill conn-pill" role="status" aria-label="Live update mode" hidden>POLL</span>
   <button id="refresh" type="button" aria-label="Refresh session state" title="Reload the session state">Refresh</button>
 </header>
+<section id="live-meter-strip" class="meter-strip" aria-label="Live transport and peak meters">
+  <div class="meter-transport">
+    <span id="transport-badge" class="pill" role="status">STOPPED</span>
+    <span id="transport-pos" class="meter-readout">–</span>
+  </div>
+  <div class="meter-bars" aria-label="Stereo peak and LUFS meters">
+    <div class="mbar">
+      <span class="mlabel">L</span>
+      <div class="mtrack"><div class="mfill" id="meter-peak-l"></div></div>
+      <span class="mval" id="meter-peak-l-val">–</span>
+    </div>
+    <div class="mbar">
+      <span class="mlabel">R</span>
+      <div class="mtrack"><div class="mfill" id="meter-peak-r"></div></div>
+      <span class="mval" id="meter-peak-r-val">–</span>
+    </div>
+    <div class="mbar">
+      <span class="mlabel">LUFS</span>
+      <div class="mtrack"><div class="mfill" id="meter-lufs"></div></div>
+      <span class="mval" id="meter-lufs-val">–</span>
+    </div>
+    <div class="mbar">
+      <span class="mlabel">TP</span>
+      <div class="mtrack"><div class="mfill" id="meter-tp"></div></div>
+      <span class="mval" id="meter-tp-val">–</span>
+    </div>
+  </div>
+</section>
 <section id="sync-banner" class="sync-banner hidden" role="status" aria-live="polite" aria-label="Project sync status" hidden>
   <div class="sync-main">
     <span id="sync-pill" class="pill sync-pill">IN SYNC</span>
@@ -41,6 +70,9 @@
       <button id="ab-play-a" type="button" aria-label="Play A (Before)" aria-pressed="false">Play A (Before)</button>
       <button id="ab-play-b" type="button" aria-label="Play B (After)" aria-pressed="false">Play B (After)</button>
       <button id="ab-toggle" type="button" class="primary" aria-label="Toggle between A and B at the same position">Toggle A↔B</button>
+    </div>
+    <div class="ab-wave-wrap">
+      <canvas id="ab-waveform" width="600" height="84" role="img" aria-label="Interactive A and B audio waveform preview"></canvas>
     </div>
     <div id="ab-badges" class="badges" aria-label="Loudness and true peak, before and after"></div>
     <div class="hint">Keys: <kbd>a</kbd> plays Before, <kbd>b</kbd> plays After; switching keeps the playback position.</div>

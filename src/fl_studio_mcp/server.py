@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextvars
 import copy
+import functools
 import inspect
 import json
 import logging
@@ -24,7 +25,7 @@ from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
 from mcp.server.mcpserver import MCPServer
 from mcp.types import CallToolResult, TextContent
 
-from . import __version__, action_journal, prompts, session_console, state_store
+from . import __version__, action_journal, http_auth, prompts, session_console, state_store
 from .action_journal import ActionJournal
 from .resources import project as r_project
 from .tools import _toolsets, meta
@@ -450,9 +451,17 @@ def _register_live_resources(mcp: MCPServer) -> None:
             return json.dumps({"ok": False, "error": str(exc)}, indent=2)
 
 
-def build_app(*, toolsets: str | None = None) -> MCPServer:
+def build_app(
+    *,
+    toolsets: str | None = None,
+    token_verifier: Any = None,
+    auth_settings: Any = None,
+    transport_security: Any = None,
+) -> MCPServer:
     if toolsets is not None and not isinstance(toolsets, str):
         raise ValueError(f"toolsets must be a string or None, got {type(toolsets).__name__}")
+    if (token_verifier is None) != (auth_settings is None):
+        raise ValueError("token_verifier and auth_settings must both be provided or both be None")
     _configure_durable_state()
     fl_state_lock = Lock()
     journal = _make_journal()
@@ -574,7 +583,20 @@ def build_app(*, toolsets: str | None = None) -> MCPServer:
             "`mixer_vocal_chain`, `project_midi_to_flp`, `project_arrange_song` and `audio_build_kit`."
         ),
         middleware=[serialize_fl_calls],
+        token_verifier=token_verifier,
+        auth=auth_settings,
     )
+
+    if transport_security is not None:
+        orig_streamable_http_app = mcp.streamable_http_app
+
+        @functools.wraps(orig_streamable_http_app)
+        def _streamable_http_app_with_security(*args: Any, **kwargs: Any) -> Any:
+            if kwargs.get("transport_security") is None:
+                kwargs["transport_security"] = transport_security
+            return orig_streamable_http_app(*args, **kwargs)
+
+        mcp.streamable_http_app = _streamable_http_app_with_security  # type: ignore[method-assign]
 
     if toolsets is not None:
         reg_params = inspect.signature(_toolsets.register).parameters
@@ -632,6 +654,8 @@ def main(
     host: str = DEFAULT_HTTP_HOST,
     port: int = DEFAULT_HTTP_PORT,
     allow_remote: bool = False,
+    token: str | None = None,
+    allow_insecure_no_auth: bool = False,
 ) -> None:
     if not isinstance(transport, str):
         raise ValueError(f"Unsupported transport {transport!r}; expected 'stdio' or 'streamable-http'")
@@ -643,11 +667,37 @@ def main(
 
     clean_host = DEFAULT_HTTP_HOST
     clean_port = DEFAULT_HTTP_PORT
+    auth_cfg: dict[str, Any] | None = None
     if norm_transport == "streamable-http":
         clean_host, clean_port = _validate_http_binding(host, port, allow_remote=allow_remote)
+        auth_cfg = http_auth.resolve_http_auth(
+            host=clean_host,
+            port=clean_port,
+            token=token,
+            allow_remote=allow_remote,
+            allow_insecure_no_auth=allow_insecure_no_auth,
+        )
         if allow_remote and clean_host.casefold() not in LOOPBACK_HOSTS:
             log.warning(
                 "Binding Streamable HTTP MCP server to non-loopback host %s:%d (--allow-remote)",
+                clean_host,
+                clean_port,
+            )
+        if auth_cfg["auto_generated"]:
+            log.warning(
+                "Remote Streamable HTTP bearer auth auto-enabled with ephemeral token: %s "
+                "(set %s for a persistent token)",
+                auth_cfg["token"],
+                http_auth.HTTP_TOKEN_ENV,
+            )
+        elif auth_cfg["auth_enabled"]:
+            log.info(
+                "Streamable HTTP bearer authentication enabled (source=%s)",
+                auth_cfg["token_source"],
+            )
+        elif allow_remote and allow_insecure_no_auth:
+            log.warning(
+                "Streamable HTTP authentication explicitly disabled via allow_insecure_no_auth=True on %s:%d",
                 clean_host,
                 clean_port,
             )
@@ -656,7 +706,15 @@ def main(
     if set_default_persist:
         os.environ[state_store.PERSIST_STATE_ENV] = "1"
     try:
-        app = build_app()
+        build_kwargs: dict[str, Any] = {}
+        if auth_cfg is not None:
+            build_params = inspect.signature(build_app).parameters
+            if "token_verifier" in build_params and "auth_settings" in build_params:
+                build_kwargs["token_verifier"] = auth_cfg["token_verifier"]
+                build_kwargs["auth_settings"] = auth_cfg["auth_settings"]
+            if "transport_security" in build_params:
+                build_kwargs["transport_security"] = auth_cfg["transport_security"]
+        app = build_app(**build_kwargs) if build_kwargs else build_app()
 
         def _run_app() -> None:
             if norm_transport == "streamable-http":

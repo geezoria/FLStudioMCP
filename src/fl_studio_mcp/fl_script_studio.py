@@ -1,0 +1,2107 @@
+"""FL Studio 2026 VFX & Piano-Roll Script Studio.
+
+Generates, AST-audits, deterministically simulates offline, and safely installs
+custom FL Studio 2025/2026 Patcher VFX Scripts (``vfx`` / ``flfx`` Python API)
+and Piano Roll ``.pyscript`` generators/processors (``flpianoroll`` API).
+
+Every script is validated through a strict Python AST sandbox auditor before it
+can ever be simulated or written to FL Studio's script folders.
+
+Pure standard library at import time (Python 3.10+). Never prints to stdout.
+"""
+
+from __future__ import annotations
+
+import ast
+import copy
+import inspect
+import logging
+import math
+import os
+import random as _stdlib_random
+import re
+import tempfile
+import time as _stdlib_time
+import types
+from pathlib import Path
+from typing import Any, Literal
+
+from . import path_guard, paths
+
+log = logging.getLogger(__name__)
+
+ScriptKind = Literal["vfx", "piano_roll"]
+VALID_KINDS: frozenset[str] = frozenset({"vfx", "piano_roll"})
+
+# Modules allowed inside FL Studio's sandboxed VFX / Piano Roll script runtimes.
+ALLOWED_IMPORTS: frozenset[str] = frozenset({
+    "math",
+    "random",
+    "flpianoroll",
+    "flfx",
+    "flvfx",
+    "vfx",
+    "time",
+})
+
+# Explicitly dangerous modules (reported with specific security messages).
+FORBIDDEN_IMPORTS: frozenset[str] = frozenset({
+    "os",
+    "sys",
+    "subprocess",
+    "socket",
+    "urllib",
+    "http",
+    "pathlib",
+    "ctypes",
+    "shutil",
+    "importlib",
+    "builtins",
+    "pickle",
+    "tempfile",
+    "io",
+    "glob",
+    "multiprocessing",
+    "threading",
+    "signal",
+    "code",
+    "inspect",
+    "gc",
+    "marshal",
+    "shelve",
+    "webbrowser",
+    "ftplib",
+    "smtplib",
+    "ssl",
+})
+
+# Dangerous builtin / reflection calls forbidden inside FL scripts.
+FORBIDDEN_CALLS: frozenset[str] = frozenset({
+    "open",
+    "eval",
+    "exec",
+    "compile",
+    "__import__",
+    "input",
+    "breakpoint",
+    "globals",
+    "locals",
+    "vars",
+    "memoryview",
+    "delattr",
+    "setattr",
+})
+
+# Reflection / sandbox-escape dunder names forbidden as attribute, name, or getattr target.
+FORBIDDEN_DUNDERS: frozenset[str] = frozenset({
+    "__subclasses__",
+    "__builtins__",
+    "__globals__",
+    "__class__",
+    "__bases__",
+    "__base__",
+    "__mro__",
+    "__code__",
+    "__closure__",
+    "__dict__",
+    "__import__",
+    "__loader__",
+    "__spec__",
+    "__getattribute__",
+    "__setattr__",
+    "__delattr__",
+    "__reduce__",
+    "__reduce_ex__",
+    "__init_subclass__",
+    "__func__",
+    "__self__",
+    "__module__",
+})
+
+# Dialog control registration methods recognized in both flpianoroll (PascalCase) & vfx (camelCase).
+_CONTROL_METHOD_MAP: dict[str, str] = {
+    "addinput": "float",
+    "addinputknob": "knob",
+    "addinputknobint": "knob_int",
+    "addinputcombo": "combo",
+    "addinputcheckbox": "checkbox",
+    "addinputtext": "text",
+    "addinputsurface": "surface",
+}
+
+_PROTECTED_FILENAMES: frozenset[str] = frozenset({
+    "composewithllm.pyscript",
+})
+
+_WIN_RESERVED_STEMS: frozenset[str] = frozenset({
+    "con", "prn", "aux", "nul",
+    *(f"com{i}" for i in range(1, 10)),
+    *(f"lpt{i}" for i in range(1, 10)),
+})
+
+_SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _.-]{0,95}$")
+
+_SCALE_INTERVALS: dict[str, tuple[int, ...]] = {
+    "minor": (0, 2, 3, 5, 7, 8, 10),
+    "major": (0, 2, 4, 5, 7, 9, 11),
+    "dorian": (0, 2, 3, 5, 7, 9, 10),
+    "phrygian": (0, 1, 3, 5, 7, 8, 10),
+    "lydian": (0, 2, 4, 6, 7, 9, 11),
+    "mixolydian": (0, 2, 4, 5, 7, 9, 10),
+    "harmonic_minor": (0, 2, 3, 5, 7, 8, 11),
+    "pentatonic_minor": (0, 3, 5, 7, 10),
+    "pentatonic_major": (0, 2, 4, 7, 9),
+    "blues": (0, 3, 5, 6, 7, 10),
+}
+
+_ROOT_NAMES: tuple[str, ...] = (
+    "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+)
+
+_MAX_SIM_NOTES = 4096
+_MAX_SIM_VOICES = 4096
+
+
+# ---------------------------------------------------------------------------
+# Template Builders (6 VFX + 6 Piano Roll = 12 production FL 2026 templates)
+# ---------------------------------------------------------------------------
+
+def _render_vfx_euclidean_arp(p: dict[str, Any], title: str) -> str:
+    return f'''"""{title} — FL Studio 2026 Patcher VFX Script.
+
+Real-time Euclidean rhythmic arpeggiator across held MIDI chord voices.
+"""
+
+import math
+import vfx
+
+_held_voices = []
+_active_outputs = []
+_step_index = 0
+_last_step_tick = -1
+
+
+def _euclidean_pattern(steps, pulses, rotation):
+    steps = max(1, int(steps))
+    pulses = max(0, min(steps, int(pulses)))
+    rot = int(rotation) % steps
+    if pulses == 0:
+        return [0] * steps
+    pattern = []
+    bucket = 0
+    for _ in range(steps):
+        bucket += pulses
+        if bucket >= steps:
+            bucket -= steps
+            pattern.append(1)
+        else:
+            pattern.append(0)
+    return pattern[rot:] + pattern[:rot]
+
+
+def createDialog():
+    form = vfx.ScriptDialog("{title}", "Real-time Euclidean arpeggiator over held notes.")
+    form.addInputKnobInt("Steps", {int(p["steps"])}, 2, 32)
+    form.addInputKnobInt("Pulses", {int(p["pulses"])}, 1, 32)
+    form.addInputKnobInt("Rotation", {int(p["rotation"])}, 0, 31)
+    form.addInputKnobInt("Rate Ticks", {int(p["rate_ticks"])}, 1, 48)
+    form.addInputKnobInt("Octave Span", {int(p["octave_span"])}, 1, 4)
+    form.addInputKnob("Gate", {float(p["gate"]):.2f}, 0.1, 1.0)
+    return form
+
+
+def onTriggerVoice(incomingVoice):
+    _held_voices.append(incomingVoice)
+    _held_voices.sort(key=lambda voice: voice.note)
+
+
+def onReleaseVoice(incomingVoice):
+    if incomingVoice in _held_voices:
+        _held_voices.remove(incomingVoice)
+    if not _held_voices:
+        for out_v in list(_active_outputs):
+            out_v.release()
+        _active_outputs.clear()
+
+
+def onTick():
+    global _step_index, _last_step_tick
+    if not _held_voices:
+        return
+    form = vfx.context.form
+    steps = max(1, int(form.getInputValue("Steps")))
+    pulses = max(1, min(steps, int(form.getInputValue("Pulses"))))
+    rotation = int(form.getInputValue("Rotation"))
+    rate = max(1, int(form.getInputValue("Rate Ticks")))
+    oct_span = max(1, int(form.getInputValue("Octave Span")))
+    gate = max(0.1, min(1.0, float(form.getInputValue("Gate"))))
+
+    tick = int(vfx.context.ticks)
+    if tick % rate != 0 or tick == _last_step_tick:
+        return
+    _last_step_tick = tick
+
+    for out_v in list(_active_outputs):
+        out_v.release()
+    _active_outputs.clear()
+
+    pattern = _euclidean_pattern(steps, pulses, rotation)
+    slot = _step_index % steps
+    _step_index += 1
+    if not pattern[slot]:
+        return
+
+    total_notes = len(_held_voices) * oct_span
+    idx = (slot % total_notes)
+    base = _held_voices[idx % len(_held_voices)]
+    oct_offset = (idx // len(_held_voices)) * 12
+
+    out = vfx.Voice(base)
+    out.note = max(0, min(127, int(base.note) + oct_offset))
+    accent = 1.08 if slot == 0 else 0.96
+    out.velocity = max(0.05, min(1.0, float(base.velocity) * accent))
+    out.length = max(1, int(math.floor(rate * gate)))
+    out.trigger()
+    _active_outputs.append(out)
+'''
+
+
+def _render_vfx_chord_strummer(p: dict[str, Any], title: str) -> str:
+    return f'''"""{title} — FL Studio 2026 Patcher VFX Script.
+
+Schedules micro-timed chord strums across simultaneous incoming voices.
+"""
+
+import random
+import vfx
+
+_pending_batch = []
+_scheduled = []
+_active = []
+
+
+def createDialog():
+    form = vfx.ScriptDialog("{title}", "Real-time chord strummer with velocity ramp.")
+    form.addInputKnobInt("Strum Ticks", {int(p["strum_ticks"])}, 1, 24)
+    form.addInputCombo("Direction", ["Up", "Down", "Alternate"], {int(p["direction"])})
+    form.addInputKnob("Vel Curve", {float(p["vel_curve"]):.2f}, -0.5, 0.5)
+    form.addInputKnob("Humanize", {float(p["humanize"]):.2f}, 0.0, 0.25)
+    return form
+
+
+def onTriggerVoice(incomingVoice):
+    _pending_batch.append(incomingVoice)
+
+
+def onReleaseVoice(incomingVoice):
+    for voice in list(_active):
+        if voice.parentVoice is incomingVoice:
+            voice.release()
+            _active.remove(voice)
+
+
+def onTick():
+    tick = int(vfx.context.ticks)
+    form = vfx.context.form
+    strum = max(1, int(form.getInputValue("Strum Ticks")))
+    direction = int(form.getInputValue("Direction"))
+    vel_curve = float(form.getInputValue("Vel Curve"))
+    humanize = max(0.0, min(0.25, float(form.getInputValue("Humanize"))))
+
+    if _pending_batch:
+        ordered = sorted(_pending_batch, key=lambda voice: voice.note)
+        if direction == 1 or (direction == 2 and (tick % 2 == 1)):
+            ordered.reverse()
+        count = max(1, len(ordered) - 1)
+        for idx, src in enumerate(ordered):
+            frac = idx / float(count) if len(ordered) > 1 else 0.0
+            jitter = (random.random() * 2.0 - 1.0) * humanize
+            vel = max(0.05, min(1.0, float(src.velocity) * (1.0 + vel_curve * frac + jitter)))
+            _scheduled.append((tick + idx * strum, src, vel))
+        _pending_batch.clear()
+
+    still_waiting = []
+    for due_tick, src, vel in _scheduled:
+        if tick >= due_tick:
+            out = vfx.Voice(src)
+            out.velocity = vel
+            out.trigger()
+            _active.append(out)
+        else:
+            still_waiting.append((due_tick, src, vel))
+    _scheduled[:] = still_waiting
+'''
+
+
+def _render_vfx_scale_harmonizer(p: dict[str, Any], title: str) -> str:
+    return f'''"""{title} — FL Studio 2026 Patcher VFX Script.
+
+Generates diatonic scale-locked harmony voices for every triggered MIDI note.
+"""
+
+import vfx
+
+_SCALES = [
+    [0, 2, 3, 5, 7, 8, 10],  # Minor
+    [0, 2, 4, 5, 7, 9, 11],  # Major
+    [0, 2, 3, 5, 7, 9, 10],  # Dorian
+    [0, 1, 3, 5, 7, 8, 10],  # Phrygian
+    [0, 2, 4, 6, 7, 9, 11],  # Lydian
+]
+_children = {{}}
+
+
+def _diatonic_shift(midi_note, root_pc, scale, degree_offset):
+    if degree_offset == 0:
+        return int(midi_note)
+    rel = int(midi_note) - root_pc
+    octave = rel // 12
+    pc = rel % 12
+    nearest = min(range(len(scale)), key=lambda i: abs(scale[i] - pc))
+    target_deg = nearest + int(degree_offset)
+    oct_shift = target_deg // len(scale)
+    deg_mod = target_deg % len(scale)
+    return max(0, min(127, (octave + oct_shift) * 12 + root_pc + scale[deg_mod]))
+
+
+def createDialog():
+    form = vfx.ScriptDialog("{title}", "Diatonic scale-aware harmony generator.")
+    form.addInputCombo("Root", ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"], {int(p["root_key"])})
+    form.addInputCombo("Scale", ["Minor", "Major", "Dorian", "Phrygian", "Lydian"], {int(p["scale"])})
+    form.addInputKnobInt("Interval 1 (deg)", {int(p["interval_1"])}, -7, 7)
+    form.addInputKnobInt("Interval 2 (deg)", {int(p["interval_2"])}, -7, 7)
+    form.addInputKnob("Harmony Vel", {float(p["harmony_vel"]):.2f}, 0.2, 1.0)
+    return form
+
+
+def onTriggerVoice(incomingVoice):
+    form = vfx.context.form
+    root_pc = int(form.getInputValue("Root")) % 12
+    scale_idx = int(form.getInputValue("Scale")) % len(_SCALES)
+    scale = _SCALES[scale_idx]
+    deg1 = int(form.getInputValue("Interval 1 (deg)"))
+    deg2 = int(form.getInputValue("Interval 2 (deg)"))
+    h_vel = max(0.1, min(1.0, float(form.getInputValue("Harmony Vel"))))
+
+    emitted = []
+    lead = vfx.Voice(incomingVoice)
+    lead.trigger()
+    emitted.append(lead)
+
+    for deg in (deg1, deg2):
+        if deg == 0:
+            continue
+        harm = vfx.Voice(incomingVoice)
+        harm.note = _diatonic_shift(incomingVoice.note, root_pc, scale, deg)
+        harm.velocity = max(0.05, min(1.0, float(incomingVoice.velocity) * h_vel))
+        harm.trigger()
+        emitted.append(harm)
+
+    _children[id(incomingVoice)] = emitted
+
+
+def onReleaseVoice(incomingVoice):
+    for voice in _children.pop(id(incomingVoice), []):
+        voice.release()
+'''
+
+
+def _render_vfx_velocity_humanizer(p: dict[str, Any], title: str) -> str:
+    return f'''"""{title} — FL Studio 2026 Patcher VFX Script.
+
+Adds organic velocity and fine-pitch micro-variations to incoming voices.
+"""
+
+import random
+import vfx
+
+_active = {{}}
+_rng = random.Random({int(p["seed"])})
+
+
+def createDialog():
+    form = vfx.ScriptDialog("{title}", "Organic velocity & fine-pitch humanizer.")
+    form.addInputKnob("Vel Amount", {float(p["vel_amount"]):.2f}, 0.0, 0.5)
+    form.addInputKnob("Pitch Cents", {float(p["pitch_cents"]):.1f}, 0.0, 25.0)
+    form.addInputKnob("Min Vel", {float(p["min_vel"]):.2f}, 0.05, 0.9)
+    form.addInputKnob("Max Vel", {float(p["max_vel"]):.2f}, 0.1, 1.0)
+    form.addInputKnobInt("Seed", {int(p["seed"])}, 1, 9999)
+    return form
+
+
+def onTriggerVoice(incomingVoice):
+    form = vfx.context.form
+    vel_amt = max(0.0, min(0.5, float(form.getInputValue("Vel Amount"))))
+    pitch_cents = max(0.0, min(25.0, float(form.getInputValue("Pitch Cents"))))
+    min_v = max(0.01, min(0.99, float(form.getInputValue("Min Vel"))))
+    max_v = max(min_v, min(1.0, float(form.getInputValue("Max Vel"))))
+
+    out = vfx.Voice(incomingVoice)
+    vel_delta = (_rng.random() * 2.0 - 1.0) * vel_amt
+    out.velocity = max(min_v, min(max_v, float(incomingVoice.velocity) + vel_delta))
+    pitch_delta = (_rng.random() * 2.0 - 1.0) * (pitch_cents / 100.0)
+    out.finePitch = float(incomingVoice.finePitch) + pitch_delta
+    out.trigger()
+    _active[id(incomingVoice)] = out
+
+
+def onReleaseVoice(incomingVoice):
+    out = _active.pop(id(incomingVoice), None)
+    if out is not None:
+        out.release()
+'''
+
+
+def _render_vfx_probability_gate(p: dict[str, Any], title: str) -> str:
+    return f'''"""{title} — FL Studio 2026 Patcher VFX Script.
+
+Probabilistic note gate with optional soft ghost-note fallback for groove variation.
+"""
+
+import random
+import vfx
+
+_active = {{}}
+_rng = random.Random({int(p["seed"])})
+
+
+def createDialog():
+    form = vfx.ScriptDialog("{title}", "Stochastic note probability gate with ghost notes.")
+    form.addInputKnob("Probability", {float(p["probability"]):.2f}, 0.0, 1.0)
+    form.addInputKnob("Ghost Prob", {float(p["ghost_prob"]):.2f}, 0.0, 1.0)
+    form.addInputKnob("Ghost Vel Scale", {float(p["ghost_vel_scale"]):.2f}, 0.15, 0.75)
+    form.addInputKnobInt("Seed", {int(p["seed"])}, 1, 9999)
+    return form
+
+
+def onTriggerVoice(incomingVoice):
+    form = vfx.context.form
+    prob = max(0.0, min(1.0, float(form.getInputValue("Probability"))))
+    ghost_prob = max(0.0, min(1.0, float(form.getInputValue("Ghost Prob"))))
+    ghost_scale = max(0.1, min(0.85, float(form.getInputValue("Ghost Vel Scale"))))
+
+    roll = _rng.random()
+    if roll <= prob:
+        out = vfx.Voice(incomingVoice)
+        out.trigger()
+        _active[id(incomingVoice)] = out
+    elif _rng.random() <= ghost_prob:
+        ghost = vfx.Voice(incomingVoice)
+        ghost.velocity = max(0.05, min(1.0, float(incomingVoice.velocity) * ghost_scale))
+        ghost.trigger()
+        _active[id(incomingVoice)] = ghost
+
+
+def onReleaseVoice(incomingVoice):
+    out = _active.pop(id(incomingVoice), None)
+    if out is not None:
+        out.release()
+'''
+
+
+def _render_vfx_octave_doubler(p: dict[str, Any], title: str) -> str:
+    return f'''"""{title} — FL Studio 2026 Patcher VFX Script.
+
+Layers an octave-shifted and optional sub-octave doubled voice with stereo spread.
+"""
+
+import vfx
+
+_children = {{}}
+
+
+def createDialog():
+    form = vfx.ScriptDialog("{title}", "Stereo octave and sub-bass voice doubler.")
+    form.addInputKnobInt("Octave Shift", {int(p["oct_shift"])}, -2, 2)
+    form.addInputCheckbox("Sub Enable", {1 if p["sub_enable"] else 0})
+    form.addInputKnob("Pan Spread", {float(p["pan_spread"]):.2f}, 0.0, 0.8)
+    form.addInputKnob("Layer Vel", {float(p["vel_scale"]):.2f}, 0.2, 1.0)
+    form.addInputKnobInt("Split Note", {int(p["split_note"])}, 24, 96)
+    return form
+
+
+def onTriggerVoice(incomingVoice):
+    form = vfx.context.form
+    oct_shift = int(form.getInputValue("Octave Shift"))
+    sub_on = bool(form.getInputValue("Sub Enable"))
+    spread = max(0.0, min(0.8, float(form.getInputValue("Pan Spread"))))
+    vel_scale = max(0.1, min(1.0, float(form.getInputValue("Layer Vel"))))
+    split_note = int(form.getInputValue("Split Note"))
+
+    emitted = []
+    main = vfx.Voice(incomingVoice)
+    main.pan = max(-1.0, min(1.0, float(incomingVoice.pan) - spread * 0.5))
+    main.trigger()
+    emitted.append(main)
+
+    if oct_shift != 0 and int(incomingVoice.note) >= split_note:
+        dbl = vfx.Voice(incomingVoice)
+        dbl.note = max(0, min(127, int(incomingVoice.note) + oct_shift * 12))
+        dbl.velocity = max(0.05, min(1.0, float(incomingVoice.velocity) * vel_scale))
+        dbl.pan = max(-1.0, min(1.0, float(incomingVoice.pan) + spread * 0.5))
+        dbl.trigger()
+        emitted.append(dbl)
+
+    if sub_on and int(incomingVoice.note) >= 36:
+        sub = vfx.Voice(incomingVoice)
+        sub.note = max(0, int(incomingVoice.note) - 12)
+        sub.velocity = max(0.05, min(1.0, float(incomingVoice.velocity) * (vel_scale * 0.85)))
+        sub.pan = 0.0
+        sub.trigger()
+        emitted.append(sub)
+
+    _children[id(incomingVoice)] = emitted
+
+
+def onReleaseVoice(incomingVoice):
+    for voice in _children.pop(id(incomingVoice), []):
+        voice.release()
+'''
+
+
+def _render_pr_euclidean_rhythm(p: dict[str, Any], title: str) -> str:
+    return f'''"""{title} — FL Studio 2026 Piano Roll Script.
+
+Generates a Euclidean rhythmic pattern across one or more bars.
+"""
+
+import flpianoroll as flp
+
+
+def _euclidean_steps(steps, pulses, rotation):
+    steps = max(1, int(steps))
+    pulses = max(0, min(steps, int(pulses)))
+    rot = int(rotation) % steps
+    if pulses == 0:
+        return [0] * steps
+    out = []
+    acc = 0
+    for _ in range(steps):
+        acc += pulses
+        if acc >= steps:
+            acc -= steps
+            out.append(1)
+        else:
+            out.append(0)
+    return out[rot:] + out[:rot]
+
+
+def createDialog():
+    form = flp.ScriptDialog("{title}", "Generate a Euclidean rhythm in the Piano Roll.")
+    form.AddInputKnobInt("Steps", {int(p["steps"])}, 2, 32)
+    form.AddInputKnobInt("Pulses", {int(p["pulses"])}, 1, 32)
+    form.AddInputKnobInt("Rotation", {int(p["rotation"])}, 0, 31)
+    form.AddInputKnobInt("MIDI Note", {int(p["midi_note"])}, 24, 96)
+    form.AddInputKnobInt("Bars", {int(p["bars"])}, 1, 8)
+    form.AddInputKnob("Velocity", {float(p["velocity"]):.2f}, 0.1, 1.0)
+    form.AddInputKnob("Accent", {float(p["accent"]):.2f}, 0.0, 0.35)
+    return form
+
+
+def apply(form):
+    steps = max(1, int(form.GetInputValue("Steps")))
+    pulses = max(1, min(steps, int(form.GetInputValue("Pulses"))))
+    rotation = int(form.GetInputValue("Rotation"))
+    midi_note = max(0, min(127, int(form.GetInputValue("MIDI Note"))))
+    bars = max(1, int(form.GetInputValue("Bars")))
+    base_vel = max(0.05, min(1.0, float(form.GetInputValue("Velocity"))))
+    accent = max(0.0, min(0.35, float(form.GetInputValue("Accent"))))
+
+    ppq = int(flp.score.PPQ)
+    bar_ticks = ppq * 4
+    step_ticks = max(1, bar_ticks // steps)
+    note_len = max(1, int(step_ticks * 0.8))
+    pattern = _euclidean_steps(steps, pulses, rotation)
+
+    flp.score.clearNotes()
+    for bar_idx in range(bars):
+        bar_offset = bar_idx * bar_ticks
+        for idx, hit in enumerate(pattern):
+            if not hit:
+                continue
+            note = flp.Note()
+            note.number = midi_note
+            note.time = bar_offset + idx * step_ticks
+            note.length = note_len
+            note.velocity = min(1.0, base_vel + (accent if idx % 4 == 0 else 0.0))
+            flp.score.addNote(note)
+'''
+
+
+def _render_pr_chord_strum(p: dict[str, Any], title: str) -> str:
+    return f'''"""{title} — FL Studio 2026 Piano Roll Script.
+
+Strums simultaneous chord tones with configurable direction and velocity ramp.
+"""
+
+import flpianoroll as flp
+
+
+def createDialog():
+    form = flp.ScriptDialog("{title}", "Strum chords in the Piano Roll with velocity slope.")
+    form.AddInputKnobInt("Strum Ticks", {int(p["strum_ticks"])}, 1, 48)
+    form.AddInputCombo("Direction", ["Up", "Down", "Alternate"], {int(p["direction"])})
+    form.AddInputKnob("Vel Ramp", {float(p["vel_ramp"]):.2f}, -0.4, 0.4)
+    form.AddInputCheckbox("Preserve End", {1 if p["preserve_end"] else 0})
+    return form
+
+
+def apply(form):
+    strum_ticks = max(1, int(form.GetInputValue("Strum Ticks")))
+    direction = int(form.GetInputValue("Direction"))
+    vel_ramp = float(form.GetInputValue("Vel Ramp"))
+    preserve_end = bool(form.GetInputValue("Preserve End"))
+
+    groups = {{}}
+    for i in range(flp.score.noteCount):
+        note = flp.score.getNote(i)
+        key = int(note.time)
+        groups.setdefault(key, []).append(note)
+
+    for chord_idx, start_time in enumerate(sorted(groups.keys())):
+        chord = groups[start_time]
+        if len(chord) < 2:
+            continue
+        chord.sort(key=lambda n: n.number)
+        if direction == 1 or (direction == 2 and chord_idx % 2 == 1):
+            chord.reverse()
+        denom = float(len(chord) - 1)
+        for pos, note in enumerate(chord):
+            shift = pos * strum_ticks
+            end_time = note.time + note.length
+            note.time = start_time + shift
+            if preserve_end:
+                note.length = max(1, end_time - note.time)
+            frac = pos / denom
+            note.velocity = max(0.05, min(1.0, float(note.velocity) + vel_ramp * (frac - 0.5)))
+'''
+
+
+def _render_pr_scale_quantize_humanize(p: dict[str, Any], title: str) -> str:
+    return f'''"""{title} — FL Studio 2026 Piano Roll Script.
+
+Snaps notes to a musical scale and applies subtle timing and velocity humanization.
+"""
+
+import random
+import flpianoroll as flp
+
+_SCALES = [
+    [0, 2, 3, 5, 7, 8, 10],  # Minor
+    [0, 2, 4, 5, 7, 9, 11],  # Major
+    [0, 2, 3, 5, 7, 9, 10],  # Dorian
+    [0, 3, 5, 7, 10],        # Minor Pentatonic
+    [0, 2, 3, 5, 7, 8, 11],  # Harmonic Minor
+]
+
+
+def _snap_to_scale(midi_num, root_pc, intervals):
+    best_note = int(midi_num)
+    best_dist = 999
+    for candidate in range(max(0, int(midi_num) - 6), min(127, int(midi_num) + 7)):
+        if (candidate - root_pc) % 12 in intervals:
+            dist = abs(candidate - int(midi_num))
+            if dist < best_dist:
+                best_dist = dist
+                best_note = candidate
+    return best_note
+
+
+def createDialog():
+    form = flp.ScriptDialog("{title}", "Quantize pitches to scale and humanize groove.")
+    form.AddInputCombo("Root", ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"], {int(p["root"])})
+    form.AddInputCombo("Scale", ["Minor", "Major", "Dorian", "Pentatonic", "Harmonic Minor"], {int(p["scale"])})
+    form.AddInputKnobInt("Timing Jitter", {int(p["timing_ticks"])}, 0, 24)
+    form.AddInputKnob("Vel Jitter", {float(p["vel_jitter"]):.2f}, 0.0, 0.35)
+    form.AddInputKnobInt("Seed", {int(p["seed"])}, 1, 9999)
+    return form
+
+
+def apply(form):
+    root_pc = int(form.GetInputValue("Root")) % 12
+    scale_idx = int(form.GetInputValue("Scale")) % len(_SCALES)
+    intervals = _SCALES[scale_idx]
+    timing_jitter = max(0, int(form.GetInputValue("Timing Jitter")))
+    vel_jitter = max(0.0, min(0.35, float(form.GetInputValue("Vel Jitter"))))
+    rng = random.Random(int(form.GetInputValue("Seed")))
+
+    for i in range(flp.score.noteCount):
+        note = flp.score.getNote(i)
+        note.number = _snap_to_scale(note.number, root_pc, intervals)
+        if timing_jitter > 0:
+            offset = rng.randint(-timing_jitter, timing_jitter)
+            note.time = max(0, int(note.time) + offset)
+        if vel_jitter > 0.0:
+            delta = (rng.random() * 2.0 - 1.0) * vel_jitter
+            note.velocity = max(0.08, min(1.0, float(note.velocity) + delta))
+'''
+
+
+def _render_pr_bass_slide_generator(p: dict[str, Any], title: str) -> str:
+    return f'''"""{title} — FL Studio 2026 Piano Roll Script.
+
+Adds FL Studio native slide notes between bass transitions and optional octave jumps.
+"""
+
+import flpianoroll as flp
+
+
+def createDialog():
+    form = flp.ScriptDialog("{title}", "Insert FL Studio native 808/bass slide notes.")
+    form.AddInputKnobInt("Slide Length", {int(p["slide_length_ticks"])}, 6, 96)
+    form.AddInputCheckbox("Octave Jump", {1 if p["octave_jump"] else 0})
+    form.AddInputKnob("Slide Vel Scale", {float(p["slide_vel_scale"]):.2f}, 0.4, 1.0)
+    form.AddInputKnobInt("Min Gap Ticks", {int(p["min_gap_ticks"])}, 12, 192)
+    return form
+
+
+def apply(form):
+    slide_len = max(6, int(form.GetInputValue("Slide Length")))
+    octave_jump = bool(form.GetInputValue("Octave Jump"))
+    vel_scale = max(0.3, min(1.0, float(form.GetInputValue("Slide Vel Scale"))))
+    min_gap = max(12, int(form.GetInputValue("Min Gap Ticks")))
+
+    existing = [flp.score.getNote(i) for i in range(flp.score.noteCount)]
+    existing.sort(key=lambda n: (n.time, n.number))
+    new_slides = []
+
+    for idx in range(len(existing)):
+        cur = existing[idx]
+        nxt = existing[idx + 1] if idx + 1 < len(existing) else None
+        if nxt is not None and (nxt.time - cur.time) >= min_gap and nxt.number != cur.number:
+            glide = flp.Note()
+            glide.number = max(0, min(127, int(nxt.number) + (12 if octave_jump else 0)))
+            glide.time = max(cur.time + 1, cur.time + cur.length - slide_len)
+            glide.length = min(slide_len, max(4, cur.length // 2))
+            glide.velocity = max(0.1, min(1.0, float(cur.velocity) * vel_scale))
+            glide.slide = True
+            glide.color = cur.color
+            new_slides.append(glide)
+        elif octave_jump and cur.length >= slide_len * 2:
+            jump = flp.Note()
+            jump.number = min(127, int(cur.number) + 12)
+            jump.time = cur.time + cur.length - slide_len
+            jump.length = slide_len
+            jump.velocity = max(0.1, min(1.0, float(cur.velocity) * vel_scale))
+            jump.slide = True
+            jump.color = cur.color
+            new_slides.append(jump)
+
+    for s_note in new_slides:
+        flp.score.addNote(s_note)
+'''
+
+
+def _render_pr_velocity_crescendo(p: dict[str, Any], title: str) -> str:
+    return f'''"""{title} — FL Studio 2026 Piano Roll Script.
+
+Shapes note velocities across a phrase with linear, exponential, or S-curve swells.
+"""
+
+import math
+import flpianoroll as flp
+
+
+def _shape(t, curve_mode):
+    t = max(0.0, min(1.0, float(t)))
+    if curve_mode == 1:
+        return t * t
+    if curve_mode == 2:
+        return 0.5 - 0.5 * math.cos(math.pi * t)
+    return t
+
+
+def createDialog():
+    form = flp.ScriptDialog("{title}", "Apply velocity crescendo/decrescendo across notes.")
+    form.AddInputKnob("Start Vel", {float(p["start_vel"]):.2f}, 0.05, 1.0)
+    form.AddInputKnob("End Vel", {float(p["end_vel"]):.2f}, 0.05, 1.0)
+    form.AddInputCombo("Curve", ["Linear", "Exponential", "S-Curve"], {int(p["curve"])})
+    form.AddInputCheckbox("Accent Downbeats", {1 if p["accent_downbeats"] else 0})
+    return form
+
+
+def apply(form):
+    start_v = max(0.05, min(1.0, float(form.GetInputValue("Start Vel"))))
+    end_v = max(0.05, min(1.0, float(form.GetInputValue("End Vel"))))
+    curve_mode = int(form.GetInputValue("Curve"))
+    accent_downbeats = bool(form.GetInputValue("Accent Downbeats"))
+
+    count = flp.score.noteCount
+    if count == 0:
+        return
+    notes = [flp.score.getNote(i) for i in range(count)]
+    t_min = min(n.time for n in notes)
+    t_max = max(n.time for n in notes)
+    span = max(1, t_max - t_min)
+    bar_ticks = max(1, int(flp.score.PPQ) * 4)
+
+    for note in notes:
+        frac = (note.time - t_min) / float(span) if t_max > t_min else 1.0
+        curved = _shape(frac, curve_mode)
+        vel = start_v + (end_v - start_v) * curved
+        if accent_downbeats and (int(note.time) % bar_ticks == 0):
+            vel = min(1.0, vel + 0.08)
+        note.velocity = max(0.05, min(1.0, vel))
+'''
+
+
+def _render_pr_call_response_echo(p: dict[str, Any], title: str) -> str:
+    return f'''"""{title} — FL Studio 2026 Piano Roll Script.
+
+Generates rhythmic MIDI call-and-response echoes with velocity decay and pan ping-pong.
+"""
+
+import flpianoroll as flp
+
+
+def createDialog():
+    form = flp.ScriptDialog("{title}", "Create MIDI call-and-response delay echoes.")
+    form.AddInputKnobInt("Repeats", {int(p["repeats"])}, 1, 6)
+    form.AddInputKnob("Delay Beats", {float(p["delay_beats"]):.2f}, 0.25, 4.0)
+    form.AddInputKnob("Vel Decay", {float(p["vel_decay"]):.2f}, 0.25, 0.9)
+    form.AddInputKnobInt("Transpose", {int(p["transpose"])}, -12, 12)
+    form.AddInputKnob("Pan Ping-Pong", {float(p["pan_pingpong"]):.2f}, 0.0, 0.5)
+    return form
+
+
+def apply(form):
+    repeats = max(1, min(6, int(form.GetInputValue("Repeats"))))
+    delay_beats = max(0.25, float(form.GetInputValue("Delay Beats")))
+    vel_decay = max(0.2, min(0.95, float(form.GetInputValue("Vel Decay"))))
+    transpose = int(form.GetInputValue("Transpose"))
+    pingpong = max(0.0, min(0.5, float(form.GetInputValue("Pan Ping-Pong"))))
+
+    delay_ticks = max(1, int(round(delay_beats * float(flp.score.PPQ))))
+    originals = [flp.score.getNote(i) for i in range(flp.score.noteCount)]
+    echoes = []
+
+    for rep in range(1, repeats + 1):
+        gain = vel_decay ** rep
+        pan_shift = pingpong if (rep % 2 == 1) else -pingpong
+        for src in originals:
+            copy_note = src.clone()
+            copy_note.time = int(src.time) + delay_ticks * rep
+            copy_note.number = max(0, min(127, int(src.number) + transpose * rep))
+            copy_note.velocity = max(0.05, min(1.0, float(src.velocity) * gain))
+            copy_note.pan = max(0.0, min(1.0, float(src.pan) + pan_shift))
+            echoes.append(copy_note)
+
+    for echo in echoes:
+        flp.score.addNote(echo)
+'''
+
+
+# ---------------------------------------------------------------------------
+# Curated Template Catalog (12 templates: 6 VFX + 6 Piano Roll)
+# ---------------------------------------------------------------------------
+
+_TEMPLATE_SPECS: tuple[dict[str, Any], ...] = (
+    {
+        "id": "vfx_euclidean_arp",
+        "name": "Euclidean Arpeggiator",
+        "kind": "vfx",
+        "category": "arpeggiator",
+        "description": "Real-time Euclidean rhythmic arpeggiator over held Patcher chord voices.",
+        "entrypoints": ["createDialog", "onTriggerVoice", "onReleaseVoice", "onTick"],
+        "builder": _render_vfx_euclidean_arp,
+        "parameters": [
+            {"name": "steps", "type": "int", "default": 8, "min": 2, "max": 32, "description": "Total pattern steps"},
+            {"name": "pulses", "type": "int", "default": 5, "min": 1, "max": 32, "description": "Active hits distributed across steps"},
+            {"name": "rotation", "type": "int", "default": 0, "min": 0, "max": 31, "description": "Step rotation offset"},
+            {"name": "rate_ticks", "type": "int", "default": 2, "min": 1, "max": 48, "description": "Ticks per arp step"},
+            {"name": "octave_span", "type": "int", "default": 2, "min": 1, "max": 4, "description": "Octave cycling span"},
+            {"name": "gate", "type": "float", "default": 0.75, "min": 0.1, "max": 1.0, "description": "Note gate ratio"},
+        ],
+    },
+    {
+        "id": "vfx_chord_strummer",
+        "name": "Chord Strummer",
+        "kind": "vfx",
+        "category": "articulation",
+        "description": "Micro-timed real-time strum delay and velocity slope across chord voices.",
+        "entrypoints": ["createDialog", "onTriggerVoice", "onReleaseVoice", "onTick"],
+        "builder": _render_vfx_chord_strummer,
+        "parameters": [
+            {"name": "strum_ticks", "type": "int", "default": 2, "min": 1, "max": 24, "description": "Ticks between chord notes"},
+            {"name": "direction", "type": "int", "default": 0, "min": 0, "max": 2, "choices": ["Up", "Down", "Alternate"], "description": "Strum direction"},
+            {"name": "vel_curve", "type": "float", "default": 0.12, "min": -0.5, "max": 0.5, "description": "Velocity ramp across strum"},
+            {"name": "humanize", "type": "float", "default": 0.05, "min": 0.0, "max": 0.25, "description": "Subtle velocity humanization"},
+        ],
+    },
+    {
+        "id": "vfx_scale_harmonizer",
+        "name": "Scale Harmonizer",
+        "kind": "vfx",
+        "category": "harmony",
+        "description": "Diatonic scale-locked voice harmonizer generating 3rds, 5ths, or custom intervals.",
+        "entrypoints": ["createDialog", "onTriggerVoice", "onReleaseVoice"],
+        "builder": _render_vfx_scale_harmonizer,
+        "parameters": [
+            {"name": "root_key", "type": "int", "default": 0, "min": 0, "max": 11, "choices": list(_ROOT_NAMES), "description": "Scale root pitch class"},
+            {"name": "scale", "type": "int", "default": 0, "min": 0, "max": 4, "choices": ["Minor", "Major", "Dorian", "Phrygian", "Lydian"], "description": "Scale mode"},
+            {"name": "interval_1", "type": "int", "default": 2, "min": -7, "max": 7, "description": "First harmony degree offset (2 = 3rd)"},
+            {"name": "interval_2", "type": "int", "default": 4, "min": -7, "max": 7, "description": "Second harmony degree offset (4 = 5th)"},
+            {"name": "harmony_vel", "type": "float", "default": 0.78, "min": 0.2, "max": 1.0, "description": "Harmony velocity scaling"},
+        ],
+    },
+    {
+        "id": "vfx_velocity_humanizer",
+        "name": "Velocity & Pitch Humanizer",
+        "kind": "vfx",
+        "category": "expression",
+        "description": "Deterministic organic velocity and fine-pitch micro-variations for MIDI voices.",
+        "entrypoints": ["createDialog", "onTriggerVoice", "onReleaseVoice"],
+        "builder": _render_vfx_velocity_humanizer,
+        "parameters": [
+            {"name": "vel_amount", "type": "float", "default": 0.14, "min": 0.0, "max": 0.5, "description": "Velocity randomization depth"},
+            {"name": "pitch_cents", "type": "float", "default": 6.0, "min": 0.0, "max": 25.0, "description": "Fine-pitch drift in cents"},
+            {"name": "min_vel", "type": "float", "default": 0.2, "min": 0.05, "max": 0.9, "description": "Velocity floor"},
+            {"name": "max_vel", "type": "float", "default": 0.98, "min": 0.1, "max": 1.0, "description": "Velocity ceiling"},
+            {"name": "seed", "type": "int", "default": 42, "min": 1, "max": 9999, "description": "Deterministic RNG seed"},
+        ],
+    },
+    {
+        "id": "vfx_probability_gate",
+        "name": "Probability Gate & Ghost Notes",
+        "kind": "vfx",
+        "category": "generative",
+        "description": "Probabilistic voice gate with quiet ghost-note fallback for evolving grooves.",
+        "entrypoints": ["createDialog", "onTriggerVoice", "onReleaseVoice"],
+        "builder": _render_vfx_probability_gate,
+        "parameters": [
+            {"name": "probability", "type": "float", "default": 0.75, "min": 0.0, "max": 1.0, "description": "Main note pass probability"},
+            {"name": "ghost_prob", "type": "float", "default": 0.5, "min": 0.0, "max": 1.0, "description": "Ghost-note fallback probability"},
+            {"name": "ghost_vel_scale", "type": "float", "default": 0.4, "min": 0.15, "max": 0.75, "description": "Ghost-note velocity multiplier"},
+            {"name": "seed", "type": "int", "default": 108, "min": 1, "max": 9999, "description": "Deterministic RNG seed"},
+        ],
+    },
+    {
+        "id": "vfx_octave_doubler",
+        "name": "Stereo Octave & Sub Doubler",
+        "kind": "vfx",
+        "category": "layering",
+        "description": "Adds octave-shifted and sub-octave doubled voices with stereo pan spread.",
+        "entrypoints": ["createDialog", "onTriggerVoice", "onReleaseVoice"],
+        "builder": _render_vfx_octave_doubler,
+        "parameters": [
+            {"name": "oct_shift", "type": "int", "default": 1, "min": -2, "max": 2, "description": "Octave shift for upper/lower layer"},
+            {"name": "sub_enable", "type": "bool", "default": True, "description": "Enable centered sub-octave layer"},
+            {"name": "pan_spread", "type": "float", "default": 0.35, "min": 0.0, "max": 0.8, "description": "Stereo pan width"},
+            {"name": "vel_scale", "type": "float", "default": 0.72, "min": 0.2, "max": 1.0, "description": "Doubled layer velocity scale"},
+            {"name": "split_note", "type": "int", "default": 48, "min": 24, "max": 96, "description": "Minimum MIDI note for octave doubling"},
+        ],
+    },
+    {
+        "id": "pr_euclidean_rhythm",
+        "name": "Euclidean Rhythm Generator",
+        "kind": "piano_roll",
+        "category": "rhythm",
+        "description": "Generates accented Euclidean percussion or melodic rhythms in the Piano Roll.",
+        "entrypoints": ["createDialog", "apply"],
+        "builder": _render_pr_euclidean_rhythm,
+        "parameters": [
+            {"name": "steps", "type": "int", "default": 16, "min": 2, "max": 32, "description": "Steps per bar"},
+            {"name": "pulses", "type": "int", "default": 5, "min": 1, "max": 32, "description": "Hits per bar"},
+            {"name": "rotation", "type": "int", "default": 0, "min": 0, "max": 31, "description": "Pattern rotation"},
+            {"name": "midi_note", "type": "int", "default": 60, "min": 24, "max": 96, "description": "Target MIDI note number"},
+            {"name": "bars", "type": "int", "default": 2, "min": 1, "max": 8, "description": "Number of bars to generate"},
+            {"name": "velocity", "type": "float", "default": 0.78, "min": 0.1, "max": 1.0, "description": "Base velocity"},
+            {"name": "accent", "type": "float", "default": 0.15, "min": 0.0, "max": 0.35, "description": "Downbeat velocity boost"},
+        ],
+    },
+    {
+        "id": "pr_chord_strum",
+        "name": "Piano Roll Chord Strummer",
+        "kind": "piano_roll",
+        "category": "articulation",
+        "description": "Spreads simultaneous Piano Roll chord notes with velocity ramp and end preservation.",
+        "entrypoints": ["createDialog", "apply"],
+        "builder": _render_pr_chord_strum,
+        "parameters": [
+            {"name": "strum_ticks", "type": "int", "default": 6, "min": 1, "max": 48, "description": "Ticks between chord voices"},
+            {"name": "direction", "type": "int", "default": 0, "min": 0, "max": 2, "choices": ["Up", "Down", "Alternate"], "description": "Strum direction"},
+            {"name": "vel_ramp", "type": "float", "default": 0.15, "min": -0.4, "max": 0.4, "description": "Velocity slope across chord"},
+            {"name": "preserve_end", "type": "bool", "default": True, "description": "Keep original chord release alignment"},
+        ],
+    },
+    {
+        "id": "pr_scale_quantize_humanize",
+        "name": "Scale Quantize & Humanize",
+        "kind": "piano_roll",
+        "category": "editing",
+        "description": "Snaps Piano Roll notes to a musical scale with natural timing and velocity feel.",
+        "entrypoints": ["createDialog", "apply"],
+        "builder": _render_pr_scale_quantize_humanize,
+        "parameters": [
+            {"name": "root", "type": "int", "default": 0, "min": 0, "max": 11, "choices": list(_ROOT_NAMES), "description": "Scale root pitch class"},
+            {"name": "scale", "type": "int", "default": 0, "min": 0, "max": 4, "choices": ["Minor", "Major", "Dorian", "Pentatonic", "Harmonic Minor"], "description": "Scale preset"},
+            {"name": "timing_ticks", "type": "int", "default": 4, "min": 0, "max": 24, "description": "Max timing jitter in ticks"},
+            {"name": "vel_jitter", "type": "float", "default": 0.1, "min": 0.0, "max": 0.35, "description": "Max velocity jitter"},
+            {"name": "seed", "type": "int", "default": 77, "min": 1, "max": 9999, "description": "Deterministic RNG seed"},
+        ],
+    },
+    {
+        "id": "pr_bass_slide_generator",
+        "name": "808 & Bass Slide Generator",
+        "kind": "piano_roll",
+        "category": "bass",
+        "description": "Inserts native FL Studio slide notes and octave glides between bass notes.",
+        "entrypoints": ["createDialog", "apply"],
+        "builder": _render_pr_bass_slide_generator,
+        "parameters": [
+            {"name": "slide_length_ticks", "type": "int", "default": 24, "min": 6, "max": 96, "description": "Slide note duration in ticks"},
+            {"name": "octave_jump", "type": "bool", "default": True, "description": "Add +12 semitone drill/trap slide jumps"},
+            {"name": "slide_vel_scale", "type": "float", "default": 0.85, "min": 0.4, "max": 1.0, "description": "Slide note velocity multiplier"},
+            {"name": "min_gap_ticks", "type": "int", "default": 48, "min": 12, "max": 192, "description": "Minimum gap between notes for glide"},
+        ],
+    },
+    {
+        "id": "pr_velocity_crescendo",
+        "name": "Velocity Crescendo & Swell",
+        "kind": "piano_roll",
+        "category": "dynamics",
+        "description": "Applies linear, exponential, or S-curve velocity swells across Piano Roll notes.",
+        "entrypoints": ["createDialog", "apply"],
+        "builder": _render_pr_velocity_crescendo,
+        "parameters": [
+            {"name": "start_vel", "type": "float", "default": 0.35, "min": 0.05, "max": 1.0, "description": "Phrase start velocity"},
+            {"name": "end_vel", "type": "float", "default": 0.95, "min": 0.05, "max": 1.0, "description": "Phrase end velocity"},
+            {"name": "curve", "type": "int", "default": 2, "min": 0, "max": 2, "choices": ["Linear", "Exponential", "S-Curve"], "description": "Velocity interpolation curve"},
+            {"name": "accent_downbeats", "type": "bool", "default": True, "description": "Boost bar downbeats by +0.08"},
+        ],
+    },
+    {
+        "id": "pr_call_response_echo",
+        "name": "Call & Response MIDI Echo",
+        "kind": "piano_roll",
+        "category": "melody",
+        "description": "Duplicates phrases into decaying, transposed, ping-pong panned MIDI echoes.",
+        "entrypoints": ["createDialog", "apply"],
+        "builder": _render_pr_call_response_echo,
+        "parameters": [
+            {"name": "repeats", "type": "int", "default": 2, "min": 1, "max": 6, "description": "Number of echo repeats"},
+            {"name": "delay_beats", "type": "float", "default": 0.75, "min": 0.25, "max": 4.0, "description": "Echo delay in beats"},
+            {"name": "vel_decay", "type": "float", "default": 0.65, "min": 0.25, "max": 0.9, "description": "Velocity decay per repeat"},
+            {"name": "transpose", "type": "int", "default": 0, "min": -12, "max": 12, "description": "Semitone shift per repeat"},
+            {"name": "pan_pingpong", "type": "float", "default": 0.2, "min": 0.0, "max": 0.5, "description": "Stereo pan alternation amount"},
+        ],
+    },
+)
+
+_TEMPLATES_BY_ID: dict[str, dict[str, Any]] = {spec["id"]: spec for spec in _TEMPLATE_SPECS}
+
+
+def _validate_kind(kind: str) -> ScriptKind:
+    if not isinstance(kind, str) or kind not in VALID_KINDS:
+        raise ValueError(f"kind must be one of {sorted(VALID_KINDS)}, got {kind!r}")
+    return kind  # type: ignore[return-value]
+
+
+def list_script_templates(kind: str | None = None) -> list[dict[str, Any]]:
+    """Return curated FL Studio 2026 VFX and Piano-Roll script templates."""
+    filter_kind = _validate_kind(kind) if kind is not None else None
+    out: list[dict[str, Any]] = []
+    for spec in _TEMPLATE_SPECS:
+        if filter_kind is not None and spec["kind"] != filter_kind:
+            continue
+        out.append({
+            "id": spec["id"],
+            "name": spec["name"],
+            "kind": spec["kind"],
+            "category": spec["category"],
+            "description": spec["description"],
+            "entrypoints": list(spec["entrypoints"]),
+            "parameters": copy.deepcopy(spec["parameters"]),
+        })
+    return out
+
+
+def _coerce_param(spec: dict[str, Any], raw: Any) -> Any:
+    ptype = spec["type"]
+    name = spec["name"]
+    if ptype == "bool":
+        if isinstance(raw, bool):
+            return raw
+        if isinstance(raw, int) and raw in (0, 1):
+            return bool(raw)
+        raise ValueError(f"Parameter {name!r} must be a boolean, got {raw!r}")
+    if ptype == "int":
+        if isinstance(raw, bool) or not isinstance(raw, int):
+            raise ValueError(f"Parameter {name!r} must be an integer, got {raw!r}")
+        lo = spec.get("min")
+        hi = spec.get("max")
+        val = raw
+        if lo is not None:
+            val = max(int(lo), val)
+        if hi is not None:
+            val = min(int(hi), val)
+        return val
+    if ptype == "float":
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(float(raw)):
+            raise ValueError(f"Parameter {name!r} must be a finite number, got {raw!r}")
+        val = float(raw)
+        lo = spec.get("min")
+        hi = spec.get("max")
+        if lo is not None:
+            val = max(float(lo), val)
+        if hi is not None:
+            val = min(float(hi), val)
+        return val
+    return str(raw)
+
+
+def _sanitize_title(raw: str) -> str:
+    cleaned = re.sub(r'["\\\r\n\t\x00-\x1f]+', " ", raw).strip()
+    return cleaned[:80] or "FL Script"
+
+
+def generate_fl_script(
+    template_id: str,
+    *,
+    params: dict[str, Any] | None = None,
+    custom_name: str | None = None,
+) -> dict[str, Any]:
+    """Generate a documented FL Studio 2026 VFX or Piano-Roll script from a template."""
+    if not isinstance(template_id, str) or template_id not in _TEMPLATES_BY_ID:
+        available = ", ".join(sorted(_TEMPLATES_BY_ID))
+        raise ValueError(f"Unknown template_id {template_id!r}. Available: {available}")
+    spec = _TEMPLATES_BY_ID[template_id]
+    if params is not None and not isinstance(params, dict):
+        raise ValueError("params must be a dict or None")
+
+    merged: dict[str, Any] = {}
+    spec_by_name = {p["name"]: p for p in spec["parameters"]}
+    if params:
+        unknown = sorted(set(params) - set(spec_by_name))
+        if unknown:
+            raise ValueError(
+                f"Unknown parameter(s) for {template_id!r}: {unknown}. "
+                f"Valid parameters: {sorted(spec_by_name)}"
+            )
+    for p_spec in spec["parameters"]:
+        pname = p_spec["name"]
+        raw_val = params[pname] if (params and pname in params) else p_spec["default"]
+        merged[pname] = _coerce_param(p_spec, raw_val)
+
+    title = _sanitize_title(custom_name if (isinstance(custom_name, str) and custom_name.strip()) else spec["name"])
+    code = spec["builder"](merged, title)
+    slug = re.sub(r"[^A-Za-z0-9]+", "_", title).strip("_") or template_id
+    filename = f"{slug}.pyscript"
+
+    return {
+        "ok": True,
+        "template_id": template_id,
+        "name": title,
+        "kind": spec["kind"],
+        "filename_suggestion": filename,
+        "params": merged,
+        "entrypoints": list(spec["entrypoints"]),
+        "code": code,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Strict Python AST Sandbox Auditor
+# ---------------------------------------------------------------------------
+
+def _extract_const_str(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    return None
+
+
+def validate_fl_script(
+    code: str,
+    *,
+    kind: ScriptKind = "piano_roll",
+) -> dict[str, Any]:
+    """Audit FL Studio Python script source via AST before simulation or installation."""
+    norm_kind = _validate_kind(kind)
+    if not isinstance(code, str) or not code.strip():
+        return {
+            "ok": False,
+            "kind": norm_kind,
+            "errors": ["Script source code must be a non-empty string."],
+            "warnings": [],
+            "entrypoints": [],
+            "controls_detected": [],
+        }
+
+    try:
+        tree = ast.parse(code)
+    except SyntaxError as exc:
+        line = f"line {exc.lineno}" if exc.lineno is not None else "unknown line"
+        return {
+            "ok": False,
+            "kind": norm_kind,
+            "errors": [f"SyntaxError at {line}: {exc.msg}"],
+            "warnings": [],
+            "entrypoints": [],
+            "controls_detected": [],
+        }
+
+    errors: list[str] = []
+    warnings: list[str] = []
+    controls_detected: list[dict[str, str]] = []
+    top_level_funcs: list[str] = [
+        node.name for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    ]
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root_mod = alias.name.split(".", 1)[0]
+                if root_mod not in ALLOWED_IMPORTS:
+                    tag = "Forbidden" if root_mod in FORBIDDEN_IMPORTS else "Disallowed"
+                    errors.append(
+                        f"Line {node.lineno}: {tag} import {alias.name!r} "
+                        f"(allowed modules: {', '.join(sorted(ALLOWED_IMPORTS))})."
+                    )
+        elif isinstance(node, ast.ImportFrom):
+            if node.level and node.level > 0:
+                errors.append(f"Line {node.lineno}: Relative imports are not allowed in FL scripts.")
+                continue
+            mod_name = node.module or ""
+            root_mod = mod_name.split(".", 1)[0]
+            if root_mod not in ALLOWED_IMPORTS:
+                tag = "Forbidden" if root_mod in FORBIDDEN_IMPORTS else "Disallowed"
+                errors.append(
+                    f"Line {node.lineno}: {tag} import from {mod_name!r} "
+                    f"(allowed modules: {', '.join(sorted(ALLOWED_IMPORTS))})."
+                )
+        elif isinstance(node, ast.Name):
+            if node.id in FORBIDDEN_DUNDERS:
+                errors.append(f"Line {node.lineno}: Access to dunder symbol {node.id!r} is forbidden.")
+        elif isinstance(node, ast.Attribute):
+            attr = node.attr
+            if attr in FORBIDDEN_DUNDERS or (attr.startswith("__") and attr.endswith("__")):
+                errors.append(f"Line {node.lineno}: Access to dunder attribute '.{attr}' is forbidden.")
+        elif isinstance(node, ast.Subscript):
+            slc = node.slice
+            s_val = _extract_const_str(slc)
+            if s_val is not None and (s_val in FORBIDDEN_DUNDERS or (s_val.startswith("__") and s_val.endswith("__"))):
+                errors.append(f"Line {node.lineno}: Subscript access to dunder key {s_val!r} is forbidden.")
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name):
+                fname = node.func.id
+                if fname in FORBIDDEN_CALLS:
+                    errors.append(f"Line {node.lineno}: Forbidden call to {fname!r}.")
+                elif fname == "getattr":
+                    if len(node.args) < 2:
+                        errors.append(f"Line {node.lineno}: Invalid getattr() call.")
+                    else:
+                        attr_lit = _extract_const_str(node.args[1])
+                        if attr_lit is None:
+                            errors.append(
+                                f"Line {node.lineno}: Dynamic getattr() attribute name is forbidden in sandbox."
+                            )
+                        elif attr_lit in FORBIDDEN_DUNDERS or (
+                            attr_lit.startswith("__") and attr_lit.endswith("__")
+                        ):
+                            errors.append(
+                                f"Line {node.lineno}: Forbidden getattr() access to dunder attribute {attr_lit!r}."
+                            )
+                elif fname == "type" and len(node.args) >= 3:
+                    errors.append(f"Line {node.lineno}: Dynamic 3-argument type() class creation is forbidden.")
+            elif isinstance(node.func, ast.Attribute):
+                method_name = node.func.attr
+                if method_name in FORBIDDEN_CALLS:
+                    errors.append(f"Line {node.lineno}: Forbidden method call '.{method_name}()'.")
+                ctrl_kind = _CONTROL_METHOD_MAP.get(method_name.lower())
+                if ctrl_kind is not None:
+                    label = _extract_const_str(node.args[0]) if node.args else None
+                    controls_detected.append({
+                        "type": ctrl_kind,
+                        "method": method_name,
+                        "name": label or "<unnamed>",
+                    })
+
+    # Entrypoint checks per script kind
+    if norm_kind == "piano_roll":
+        if "apply" not in top_level_funcs:
+            errors.append("Missing required piano_roll entrypoint: def apply(form):")
+        if "createDialog" not in top_level_funcs:
+            warnings.append("No createDialog() function defined; script will run without UI controls.")
+    else:
+        if "onTriggerVoice" not in top_level_funcs and "onTick" not in top_level_funcs:
+            errors.append("Missing required vfx entrypoint: def onTriggerVoice(...) or def onTick().")
+        if "createDialog" not in top_level_funcs:
+            warnings.append("No createDialog() function defined; VFX script will expose no Patcher knobs.")
+
+    return {
+        "ok": len(errors) == 0,
+        "kind": norm_kind,
+        "errors": errors,
+        "warnings": warnings,
+        "entrypoints": top_level_funcs,
+        "controls_detected": controls_detected,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Restricted Sandbox Execution & Faithful FL Mock Runtimes
+# ---------------------------------------------------------------------------
+
+class _MockScriptDialog:
+    """Faithful mock of FL Studio's ``ScriptDialog`` supporting Piano Roll & VFX APIs."""
+
+    def __init__(self, title: str = "", description: str = "", form_values: dict[str, Any] | None = None) -> None:
+        self.title = str(title)
+        self.description = str(description)
+        self._overrides = dict(form_values) if isinstance(form_values, dict) else {}
+        self._controls: list[dict[str, Any]] = []
+        self._values: dict[str, Any] = {}
+
+    def _register(self, ctrl_type: str, name: str, default: Any, **extra: Any) -> None:
+        key = str(name)
+        val = self._overrides[key] if key in self._overrides else default
+        entry: dict[str, Any] = {"name": key, "type": ctrl_type, "default": default, "value": val}
+        entry.update(extra)
+        self._controls.append(entry)
+        self._values[key] = val
+
+    # Piano Roll (PascalCase) & VFX (camelCase) methods
+    def AddInput(self, name: str, value: float = 0.0) -> None:
+        self._register("float", name, float(value))
+
+    def AddInputKnob(self, name: str, value: float, min_val: float, max_val: float) -> None:
+        self._register("knob", name, float(value), min=float(min_val), max=float(max_val))
+
+    def AddInputKnobInt(self, name: str, value: int, min_val: int, max_val: int) -> None:
+        self._register("knob_int", name, int(value), min=int(min_val), max=int(max_val))
+
+    def AddInputCombo(self, name: str, value_list: Any, value: int = 0) -> None:
+        choices = (
+            [s.strip() for s in value_list.split(",")]
+            if isinstance(value_list, str)
+            else list(value_list)
+        )
+        self._register("combo", name, int(value), choices=choices)
+
+    def AddInputCheckbox(self, name: str, value: Any = 0) -> None:
+        self._register("checkbox", name, bool(value))
+
+    def AddInputText(self, name: str, value: str = "") -> None:
+        self._register("text", name, str(value))
+
+    def GetInputValue(self, name: str) -> Any:
+        key = str(name)
+        if key in self._values:
+            return self._values[key]
+        if key in self._overrides:
+            return self._overrides[key]
+        raise KeyError(f"Unknown ScriptDialog control {key!r}")
+
+    # camelCase aliases used by Patcher VFX Script
+    addInput = AddInput
+    addInputKnob = AddInputKnob
+    addInputKnobInt = AddInputKnobInt
+    addInputCombo = AddInputCombo
+    addInputCheckbox = AddInputCheckbox
+    addInputText = AddInputText
+    getInputValue = GetInputValue
+
+    def snapshot_controls(self) -> list[dict[str, Any]]:
+        return copy.deepcopy(self._controls)
+
+
+class _MockPRNote:
+    """Faithful mock of ``flpianoroll.Note``."""
+
+    def __init__(self) -> None:
+        self.number: int = 60
+        self.time: int = 0
+        self.length: int = 96
+        self.group: int = 0
+        self.pan: float = 0.5
+        self.velocity: float = 0.8
+        self.release: float = 0.5
+        self.color: int = 0
+        self.fcut: float = 0.5
+        self.fres: float = 0.5
+        self.pitchofs: int = 0
+        self.slide: bool = False
+        self.porta: bool = False
+        self.muted: bool = False
+        self.selected: bool = True
+        self.repeats: int = 0
+
+    def clone(self) -> _MockPRNote:
+        dup = _MockPRNote()
+        dup.number = self.number
+        dup.time = self.time
+        dup.length = self.length
+        dup.group = self.group
+        dup.pan = self.pan
+        dup.velocity = self.velocity
+        dup.release = self.release
+        dup.color = self.color
+        dup.fcut = self.fcut
+        dup.fres = self.fres
+        dup.pitchofs = self.pitchofs
+        dup.slide = self.slide
+        dup.porta = self.porta
+        dup.muted = self.muted
+        dup.selected = self.selected
+        dup.repeats = self.repeats
+        return dup
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "midi": max(0, min(127, int(self.number))),
+            "time": max(0, int(self.time)),
+            "length": max(1, int(self.length)),
+            "velocity": round(max(0.0, min(1.0, float(self.velocity))), 4),
+            "pan": round(max(0.0, min(1.0, float(self.pan))), 4),
+            "color": max(0, min(15, int(self.color))),
+            "pitchofs": int(self.pitchofs),
+            "slide": bool(self.slide),
+            "porta": bool(self.porta),
+            "muted": bool(self.muted),
+            "selected": bool(self.selected),
+        }
+
+
+class _MockPRScore:
+    """Faithful mock of ``flpianoroll.score``."""
+
+    def __init__(self, *, ppq: int = 96, notes: list[_MockPRNote] | None = None) -> None:
+        self.PPQ: int = int(ppq)
+        self.tsnum: int = 4
+        self.tsden: int = 4
+        self._notes: list[_MockPRNote] = list(notes or [])
+
+    @property
+    def noteCount(self) -> int:  # noqa: N802
+        return len(self._notes)
+
+    @property
+    def length(self) -> int:
+        if not self._notes:
+            return 0
+        return max(int(n.time) + max(1, int(n.length)) for n in self._notes)
+
+    def getNote(self, index: int) -> _MockPRNote:  # noqa: N802
+        return self._notes[int(index)]
+
+    def addNote(self, note: _MockPRNote) -> None:  # noqa: N802
+        if len(self._notes) >= _MAX_SIM_NOTES:
+            raise RuntimeError(f"Simulation note cap exceeded ({_MAX_SIM_NOTES})")
+        self._notes.append(note)
+
+    def deleteNote(self, index: int) -> None:  # noqa: N802
+        del self._notes[int(index)]
+
+    def clearNotes(self, all_notes: bool = False) -> None:  # noqa: N802
+        if all_notes:
+            self._notes.clear()
+        else:
+            self._notes.clear()
+
+    clear = clearNotes
+
+
+def _safe_builtins(allowed_modules: dict[str, Any]) -> dict[str, Any]:
+    def _safe_import(
+        name: str,
+        globals_: Any = None,
+        locals_: Any = None,
+        fromlist: Any = (),
+        level: int = 0,
+    ) -> Any:
+        if level != 0:
+            raise ImportError("Relative imports are disabled in sandbox")
+        root = name.split(".", 1)[0]
+        if root not in allowed_modules:
+            raise ImportError(f"Module {name!r} is not allowed in FL script sandbox")
+        return allowed_modules[root]
+
+    def _noop_print(*_args: Any, **_kwargs: Any) -> None:
+        # Never write to stdout from simulated scripts.
+        return None
+
+    return {
+        "__import__": _safe_import,
+        "abs": abs,
+        "all": all,
+        "any": any,
+        "bool": bool,
+        "chr": chr,
+        "dict": dict,
+        "divmod": divmod,
+        "enumerate": enumerate,
+        "filter": filter,
+        "float": float,
+        "id": id,
+        "int": int,
+        "isinstance": isinstance,
+        "len": len,
+        "list": list,
+        "map": map,
+        "max": max,
+        "min": min,
+        "ord": ord,
+        "pow": pow,
+        "print": _noop_print,
+        "range": range,
+        "reversed": reversed,
+        "round": round,
+        "set": set,
+        "slice": slice,
+        "sorted": sorted,
+        "str": str,
+        "sum": sum,
+        "tuple": tuple,
+        "zip": zip,
+        "Exception": Exception,
+        "ValueError": ValueError,
+        "TypeError": TypeError,
+        "IndexError": IndexError,
+        "KeyError": KeyError,
+        "RuntimeError": RuntimeError,
+        "StopIteration": StopIteration,
+        "ZeroDivisionError": ZeroDivisionError,
+        "True": True,
+        "False": False,
+        "None": None,
+    }
+
+
+def _make_safe_random_module(seed: int = 12345) -> types.ModuleType:
+    mod = types.ModuleType("random")
+    rng = _stdlib_random.Random(seed)
+    mod.Random = _stdlib_random.Random
+    mod.seed = rng.seed
+    mod.random = rng.random
+    mod.uniform = rng.uniform
+    mod.randint = rng.randint
+    mod.randrange = rng.randrange
+    mod.choice = rng.choice
+    mod.shuffle = rng.shuffle
+    mod.gauss = rng.gauss
+    return mod
+
+
+def _make_safe_time_module() -> types.ModuleType:
+    mod = types.ModuleType("time")
+    mod.time = _stdlib_time.time
+    mod.monotonic = _stdlib_time.monotonic
+    mod.perf_counter = _stdlib_time.perf_counter
+    return mod
+
+
+def _default_pr_notes(ppq: int) -> list[dict[str, Any]]:
+    return [
+        {"midi": 60, "time": 0, "length": ppq, "velocity": 0.82},
+        {"midi": 63, "time": 0, "length": ppq, "velocity": 0.78},
+        {"midi": 67, "time": 0, "length": ppq, "velocity": 0.80},
+        {"midi": 70, "time": 0, "length": ppq, "velocity": 0.76},
+        {"midi": 65, "time": ppq * 2, "length": ppq, "velocity": 0.85},
+    ]
+
+
+def simulate_piano_roll_script(
+    code: str,
+    *,
+    input_notes: list[dict[str, Any]] | None = None,
+    form_values: dict[str, Any] | None = None,
+    ppq: int = 96,
+) -> dict[str, Any]:
+    """Run an AST-validated Piano Roll script offline against a faithful mock ``flpianoroll``."""
+    validation = validate_fl_script(code, kind="piano_roll")
+    if not validation["ok"]:
+        return {
+            "ok": False,
+            "error": "; ".join(validation["errors"]),
+            "validation": validation,
+            "input_count": 0,
+            "output_count": 0,
+            "output_notes": [],
+            "dialog_controls": [],
+        }
+
+    if isinstance(ppq, bool) or not isinstance(ppq, int) or not (24 <= ppq <= 960):
+        raise ValueError(f"ppq must be an integer 24..960, got {ppq!r}")
+
+    raw_notes = _default_pr_notes(ppq) if input_notes is None else list(input_notes)
+    pr_notes: list[_MockPRNote] = []
+    for item in raw_notes:
+        if not isinstance(item, dict):
+            raise ValueError("Each input note must be a dict")
+        n = _MockPRNote()
+        n.number = max(0, min(127, int(item.get("midi", item.get("number", 60)))))
+        n.time = max(0, int(item.get("time", 0)))
+        n.length = max(1, int(item.get("length", ppq)))
+        n.velocity = max(0.0, min(1.0, float(item.get("velocity", 0.8))))
+        n.pan = max(0.0, min(1.0, float(item.get("pan", 0.5))))
+        n.color = max(0, min(15, int(item.get("color", 0))))
+        n.slide = bool(item.get("slide", False))
+        n.porta = bool(item.get("porta", False))
+        n.muted = bool(item.get("muted", False))
+        n.selected = bool(item.get("selected", True))
+        pr_notes.append(n)
+
+    score = _MockPRScore(ppq=ppq, notes=pr_notes)
+    dialogs: list[_MockScriptDialog] = []
+
+    def _dialog_factory(title: str = "", description: str = "") -> _MockScriptDialog:
+        dlg = _MockScriptDialog(title, description, form_values=form_values)
+        dialogs.append(dlg)
+        return dlg
+
+    flp_mod = types.ModuleType("flpianoroll")
+    flp_mod.Note = _MockPRNote
+    flp_mod.ScriptDialog = _dialog_factory
+    flp_mod.score = score
+
+    allowed_mods: dict[str, Any] = {
+        "math": math,
+        "random": _make_safe_random_module(),
+        "time": _make_safe_time_module(),
+        "flpianoroll": flp_mod,
+    }
+    env: dict[str, Any] = {"__builtins__": _safe_builtins(allowed_mods)}
+
+    try:
+        compiled = compile(code, "<fl_piano_roll_script>", "exec")
+        exec(compiled, env, env)  # noqa: S102 — gated by strict AST sandbox above
+
+        form: _MockScriptDialog | None = None
+        if callable(env.get("createDialog")):
+            res_dlg = env["createDialog"]()
+            if isinstance(res_dlg, _MockScriptDialog):
+                form = res_dlg
+        if form is None:
+            form = dialogs[-1] if dialogs else _MockScriptDialog("Default", "", form_values=form_values)
+
+        apply_fn = env["apply"]
+        sig = inspect.signature(apply_fn)
+        if len(sig.parameters) == 0:
+            apply_fn()
+        else:
+            apply_fn(form)
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "ok": False,
+            "error": f"{type(exc).__name__}: {exc}",
+            "input_count": len(raw_notes),
+            "output_count": score.noteCount,
+            "output_notes": [],
+            "dialog_controls": dialogs[-1].snapshot_controls() if dialogs else [],
+        }
+
+    output_notes = [score.getNote(i).to_dict() for i in range(score.noteCount)]
+    output_notes.sort(key=lambda item: (item["time"], item["midi"]))
+    return {
+        "ok": True,
+        "ppq": ppq,
+        "input_count": len(raw_notes),
+        "output_count": len(output_notes),
+        "output_notes": output_notes,
+        "dialog_controls": form.snapshot_controls(),
+    }
+
+
+def _default_vfx_voices() -> list[dict[str, Any]]:
+    return [
+        {"note": 60, "velocity": 0.85, "pan": 0.0, "finePitch": 0.0, "length": 12},
+        {"note": 63, "velocity": 0.80, "pan": 0.0, "finePitch": 0.0, "length": 12},
+        {"note": 67, "velocity": 0.78, "pan": 0.0, "finePitch": 0.0, "length": 12},
+    ]
+
+
+def simulate_vfx_script(
+    code: str,
+    *,
+    trigger_voices: list[dict[str, Any]] | None = None,
+    form_values: dict[str, Any] | None = None,
+    ticks: int = 16,
+) -> dict[str, Any]:
+    """Run an AST-validated Patcher VFX script offline against a faithful mock ``vfx`` runtime."""
+    validation = validate_fl_script(code, kind="vfx")
+    if not validation["ok"]:
+        return {
+            "ok": False,
+            "error": "; ".join(validation["errors"]),
+            "validation": validation,
+            "input_voices": [],
+            "emitted_voices": [],
+            "emitted_count": 0,
+            "dialog_controls": [],
+        }
+
+    if isinstance(ticks, bool) or not isinstance(ticks, int) or not (1 <= ticks <= 2048):
+        raise ValueError(f"ticks must be an integer 1..2048, got {ticks!r}")
+
+    raw_voices = _default_vfx_voices() if trigger_voices is None else list(trigger_voices)
+    emitted_log: list[dict[str, Any]] = []
+    dialogs: list[_MockScriptDialog] = []
+
+    class _MockVfxContext:
+        def __init__(self) -> None:
+            self.ticks: int = 0
+            self.PPQ: int = 96
+            self.tempo: float = 128.0
+            self.isPlaying: bool = True
+            self.form: _MockScriptDialog = _MockScriptDialog("VFX", "", form_values=form_values)
+            self.voices: list[Any] = []
+
+    ctx = _MockVfxContext()
+
+    class _MockVoice:
+        def __init__(self, incoming_voice: Any = None) -> None:
+            self.note: int = 60
+            self.velocity: float = 0.8
+            self.pan: float = 0.0
+            self.finePitch: float = 0.0
+            self.fcut: float = 0.0
+            self.fres: float = 0.0
+            self.color: int = 0
+            self.length: int = 8
+            self.output: int = 0
+            self.parentVoice: Any = incoming_voice
+            self._triggered: bool = False
+            self._released: bool = False
+            if incoming_voice is not None:
+                self.copyFrom(incoming_voice)
+
+        def copyFrom(self, other: Any) -> None:  # noqa: N802
+            self.note = int(getattr(other, "note", 60))
+            self.velocity = float(getattr(other, "velocity", 0.8))
+            self.pan = float(getattr(other, "pan", 0.0))
+            self.finePitch = float(getattr(other, "finePitch", 0.0))
+            self.fcut = float(getattr(other, "fcut", 0.0))
+            self.fres = float(getattr(other, "fres", 0.0))
+            self.color = int(getattr(other, "color", 0))
+            self.length = int(getattr(other, "length", 8))
+            self.output = int(getattr(other, "output", 0))
+
+        def trigger(self) -> None:
+            if len(emitted_log) >= _MAX_SIM_VOICES:
+                raise RuntimeError(f"Simulation voice cap exceeded ({_MAX_SIM_VOICES})")
+            self._triggered = True
+            self._released = False
+            if self not in ctx.voices:
+                ctx.voices.append(self)
+            emitted_log.append({
+                "tick": int(ctx.ticks),
+                "note": max(0, min(127, int(self.note))),
+                "velocity": round(max(0.0, min(1.0, float(self.velocity))), 4),
+                "pan": round(max(-1.0, min(1.0, float(self.pan))), 4),
+                "finePitch": round(float(self.finePitch), 4),
+                "color": int(self.color),
+                "length": max(1, int(self.length)),
+                "output": int(self.output),
+            })
+
+        def release(self) -> None:
+            self._released = True
+            if self in ctx.voices:
+                ctx.voices.remove(self)
+
+    def _dialog_factory(title: str = "", description: str = "") -> _MockScriptDialog:
+        dlg = _MockScriptDialog(title, description, form_values=form_values)
+        dialogs.append(dlg)
+        return dlg
+
+    vfx_mod = types.ModuleType("vfx")
+    vfx_mod.Voice = _MockVoice
+    vfx_mod.ScriptDialog = _dialog_factory
+    vfx_mod.context = ctx
+    vfx_mod.addOutputController = lambda *_a, **_kw: None
+    vfx_mod.setOutputController = lambda *_a, **_kw: None
+
+    allowed_mods: dict[str, Any] = {
+        "math": math,
+        "random": _make_safe_random_module(),
+        "time": _make_safe_time_module(),
+        "vfx": vfx_mod,
+        "flfx": vfx_mod,
+        "flvfx": vfx_mod,
+    }
+    env: dict[str, Any] = {"__builtins__": _safe_builtins(allowed_mods)}
+
+    incoming_objects: list[tuple[_MockVoice, int, int]] = []
+    normalized_inputs: list[dict[str, Any]] = []
+    for raw in raw_voices:
+        if not isinstance(raw, dict):
+            raise ValueError("Each trigger voice must be a dict")
+        v = _MockVoice()
+        v.note = max(0, min(127, int(raw.get("note", raw.get("midi", 60)))))
+        v.velocity = max(0.0, min(1.0, float(raw.get("velocity", 0.8))))
+        v.pan = max(-1.0, min(1.0, float(raw.get("pan", 0.0))))
+        v.finePitch = float(raw.get("finePitch", 0.0))
+        v.color = int(raw.get("color", 0))
+        v.length = max(1, int(raw.get("length", 8)))
+        start_tick = max(0, int(raw.get("tick", 0)))
+        end_tick = start_tick + v.length
+        incoming_objects.append((v, start_tick, end_tick))
+        normalized_inputs.append({
+            "tick": start_tick,
+            "note": v.note,
+            "velocity": round(v.velocity, 4),
+            "pan": round(v.pan, 4),
+            "length": v.length,
+        })
+
+    try:
+        compiled = compile(code, "<fl_vfx_script>", "exec")
+        exec(compiled, env, env)  # noqa: S102 — gated by strict AST sandbox above
+
+        if callable(env.get("createDialog")):
+            res_dlg = env["createDialog"]()
+            if isinstance(res_dlg, _MockScriptDialog):
+                ctx.form = res_dlg
+        elif dialogs:
+            ctx.form = dialogs[-1]
+
+        on_trigger = env.get("onTriggerVoice")
+        on_release = env.get("onReleaseVoice")
+        on_tick = env.get("onTick")
+
+        for current_tick in range(ticks):
+            ctx.ticks = current_tick
+            if callable(on_trigger):
+                for voice_obj, st_tick, _end_tick in incoming_objects:
+                    if st_tick == current_tick:
+                        on_trigger(voice_obj)
+            if callable(on_tick):
+                on_tick()
+            if callable(on_release):
+                for voice_obj, _st_tick, end_tick in incoming_objects:
+                    if end_tick == current_tick:
+                        on_release(voice_obj)
+
+        # Cleanly release any still-held voices at end of simulation window.
+        if callable(on_release):
+            ctx.ticks = ticks
+            for voice_obj, _st_tick, end_tick in incoming_objects:
+                if end_tick >= ticks:
+                    on_release(voice_obj)
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "ok": False,
+            "error": f"{type(exc).__name__}: {exc}",
+            "input_voices": normalized_inputs,
+            "emitted_voices": emitted_log,
+            "emitted_count": len(emitted_log),
+            "dialog_controls": ctx.form.snapshot_controls(),
+        }
+
+    return {
+        "ok": True,
+        "ticks": ticks,
+        "input_voices": normalized_inputs,
+        "emitted_voices": emitted_log,
+        "emitted_count": len(emitted_log),
+        "dialog_controls": ctx.form.snapshot_controls(),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Safe Script Installation & Inventory
+# ---------------------------------------------------------------------------
+
+def default_scripts_dir(kind: ScriptKind) -> Path:
+    """Resolve FL Studio's default user folder for Piano Roll or Patcher VFX scripts."""
+    norm_kind = _validate_kind(kind)
+    if norm_kind == "piano_roll":
+        return paths.user_data_dir() / "FL Studio" / "Settings" / "Piano roll scripts"
+    return paths.user_data_dir() / "FL Studio" / "Presets" / "Plugin presets" / "Effects" / "VFX Script"
+
+
+def _sanitize_script_filename(name: str) -> str:
+    """Validate and normalize a script filename, preventing traversal and protected overwrites."""
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("Script name must be a non-empty string")
+    raw = name.strip()
+    if any(ch in raw for ch in ("/", "\\", "\x00", ":")) or ".." in raw:
+        raise ValueError(f"Script name must not contain path separators or traversal sequences: {name!r}")
+    if any(ord(c) < 0x20 for c in raw):
+        raise ValueError(f"Script name contains invalid control characters: {name!r}")
+    if not _SAFE_NAME_RE.fullmatch(raw):
+        raise ValueError(
+            f"Script name {name!r} contains unsupported characters; "
+            "use letters, digits, spaces, underscores, hyphens, or dots."
+        )
+
+    stem = raw
+    for ext in (".pyscript", ".py"):
+        if stem.lower().endswith(ext):
+            stem = stem[: -len(ext)]
+            break
+    stem = stem.strip(" .")
+    if not stem or ".." in stem:
+        raise ValueError(f"Script name has an empty or invalid stem: {name!r}")
+    if stem.casefold() in _WIN_RESERVED_STEMS:
+        raise ValueError(f"Script name {name!r} conflicts with a reserved OS device name.")
+
+    filename = f"{stem}.pyscript"
+    if filename.casefold() in _PROTECTED_FILENAMES:
+        raise ValueError(
+            f"Refusing to overwrite protected built-in fLMCP script {filename!r}."
+        )
+    return filename
+
+
+def _resolve_confined_target(
+    filename: str,
+    kind: ScriptKind,
+    target_dir: str | Path | None,
+) -> tuple[Path, Path]:
+    base_raw = Path(target_dir) if target_dir is not None else default_scripts_dir(kind)
+    guarded_dir = path_guard.guard_path(base_raw, mode="write", purpose="script directory", allow_missing=True)
+    base_norm = os.path.normpath(str(guarded_dir))
+    candidate = os.path.normpath(os.path.join(base_norm, filename))
+    prefix = base_norm if base_norm.endswith(os.sep) else base_norm + os.sep
+    if not candidate.startswith(prefix):
+        raise ValueError(f"Target script path escapes directory {base_norm!r}")
+    guarded_dest = path_guard.guard_path(candidate, mode="write", purpose="FL script", allow_missing=True)
+    dest_norm = os.path.normpath(str(guarded_dest))
+    if not dest_norm.startswith(prefix):
+        raise ValueError(f"Resolved script path escapes directory {base_norm!r}")
+    return guarded_dir, guarded_dest
+
+
+def install_fl_script(
+    code: str,
+    *,
+    name: str,
+    kind: ScriptKind = "piano_roll",
+    target_dir: str | Path | None = None,
+    overwrite: bool = False,
+    dry_run: bool = True,
+) -> dict[str, Any]:
+    """Validate and safely install a VFX or Piano Roll ``.pyscript`` into FL Studio."""
+    norm_kind = _validate_kind(kind)
+    filename = _sanitize_script_filename(name)
+    validation = validate_fl_script(code, kind=norm_kind)
+    if not validation["ok"]:
+        return {
+            "ok": False,
+            "installed": False,
+            "dry_run": bool(dry_run),
+            "kind": norm_kind,
+            "filename": filename,
+            "error": "Refused to install script that failed AST sandbox validation: "
+            + "; ".join(validation["errors"]),
+            "validation": validation,
+        }
+
+    guarded_dir, guarded_dest = _resolve_confined_target(filename, norm_kind, target_dir)
+    already_exists = guarded_dest.exists()
+    if already_exists and not overwrite:
+        if not dry_run:
+            raise ValueError(
+                f"Script already exists at {guarded_dest}; pass overwrite=True to replace it."
+            )
+        return {
+            "ok": False,
+            "installed": False,
+            "dry_run": True,
+            "kind": norm_kind,
+            "filename": filename,
+            "path": str(guarded_dest),
+            "exists": True,
+            "error": f"Script already exists at {guarded_dest}; pass overwrite=True to replace it.",
+            "validation": validation,
+        }
+
+    if dry_run:
+        return {
+            "ok": True,
+            "installed": False,
+            "dry_run": True,
+            "kind": norm_kind,
+            "filename": filename,
+            "path": str(guarded_dest),
+            "exists": already_exists,
+            "bytes": len(code.encode("utf-8")),
+            "validation": validation,
+        }
+
+    guarded_dir.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".flmcp-script-", suffix=".pyscript", dir=str(guarded_dir))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(code)
+        os.replace(tmp_name, guarded_dest)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            log.debug("Could not unlink temporary script %s", tmp_name, exc_info=True)
+        raise
+
+    return {
+        "ok": True,
+        "installed": True,
+        "dry_run": False,
+        "kind": norm_kind,
+        "filename": filename,
+        "path": str(guarded_dest),
+        "overwritten": already_exists,
+        "bytes": len(code.encode("utf-8")),
+        "validation": validation,
+    }
+
+
+def list_installed_fl_scripts(
+    kind: str | None = None,
+    target_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """List installed FL Studio Piano Roll and/or Patcher VFX scripts."""
+    kinds_to_scan: tuple[ScriptKind, ...]
+    if kind is not None:
+        kinds_to_scan = (_validate_kind(kind),)
+    else:
+        kinds_to_scan = ("piano_roll", "vfx")
+
+    directories: dict[str, str] = {}
+    scripts: list[dict[str, Any]] = []
+    for k in kinds_to_scan:
+        raw_dir = Path(target_dir) if target_dir is not None else default_scripts_dir(k)
+        guarded_dir = path_guard.guard_path(raw_dir, mode="read", purpose="script directory", allow_missing=True)
+        directories[k] = str(guarded_dir)
+        if not guarded_dir.is_dir():
+            continue
+        for entry in sorted(guarded_dir.iterdir(), key=lambda p: p.name.casefold()):
+            if not entry.is_file():
+                continue
+            if entry.suffix.lower() not in (".pyscript", ".py"):
+                continue
+            try:
+                size = entry.stat().st_size
+            except OSError:
+                size = 0
+            scripts.append({
+                "name": entry.name,
+                "kind": k,
+                "path": str(entry),
+                "size_bytes": size,
+                "built_in_bridge": entry.name.casefold() in _PROTECTED_FILENAMES,
+            })
+
+    return {
+        "ok": True,
+        "count": len(scripts),
+        "directories": directories,
+        "scripts": scripts,
+    }
+
+
+__all__ = [
+    "ALLOWED_IMPORTS",
+    "FORBIDDEN_CALLS",
+    "FORBIDDEN_DUNDERS",
+    "FORBIDDEN_IMPORTS",
+    "VALID_KINDS",
+    "default_scripts_dir",
+    "generate_fl_script",
+    "install_fl_script",
+    "list_installed_fl_scripts",
+    "list_script_templates",
+    "simulate_piano_roll_script",
+    "simulate_vfx_script",
+    "validate_fl_script",
+]
