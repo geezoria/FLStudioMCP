@@ -424,7 +424,7 @@ def register(tools: Any) -> None:
         pkg._safe_record_console_sync(status)
         return {"ok": True, "reloaded": True, "sync": status}
 
-    @tools.read("Preview FLP Audio Headless")
+    @tools.write("Preview FLP Audio Headless", destructive=True)
     def project_flp_preview(
         path: Annotated[
             str,
@@ -432,8 +432,12 @@ def register(tools: Any) -> None:
         ],
         output_path: Annotated[
             str | None,
-            Field(description="Optional destination `.wav` path for the 16-bit stereo preview; omit to write to a temporary file."),
+            Field(description="Optional destination `.wav` path for the 16-bit stereo preview; omit to write to a fresh unique temporary file."),
         ] = None,
+        overwrite: Annotated[
+            bool,
+            Field(description="If True, allow replacing an existing `.wav` file at `output_path`; False (default) refuses to overwrite existing files (ignored when `output_path` is omitted)."),
+        ] = False,
         sample_rate: Annotated[
             int,
             Field(description="Output sample rate in Hz (8000..96000, default 22050 for sub-second previews)."),
@@ -471,6 +475,7 @@ def register(tools: Any) -> None:
 
         Parses binary `FLhd`/`FLdt` notes, Audio Clips, Sampler pitches, role-aware synths,
         automation curves, and mixer routing directly in Python (no external FL CLI launch).
+        Refuses to overwrite an existing file at `output_path` unless `overwrite=True`.
         Returns `output_path`, `audit` (silence, clipping, missing samples, per-track RMS,
         BS.1770 LUFS, and stereo/low-end phase correlation), optional `critique`, and an
         inline audio attachment when `include_media=True`. Use `project_render` when you
@@ -483,6 +488,7 @@ def register(tools: Any) -> None:
         res = _mod("flp_preview").render_flp_preview(
             path,
             output_path=output_path,
+            overwrite=overwrite,
             sample_rate=sample_rate,
             max_seconds=max_seconds,
             start_bar=start_bar,

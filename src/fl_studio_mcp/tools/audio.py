@@ -53,6 +53,13 @@ def _guard_optional_path(
     return str(guarded)
 
 
+def _validate_max_notes(max_notes: int) -> int:
+    """Validate and clamp `max_notes` to 1..2048, rejecting booleans and non-integers."""
+    if isinstance(max_notes, bool) or not isinstance(max_notes, int):
+        raise ValueError(f"max_notes must be an integer between 1 and 2048, got {max_notes!r}")
+    return max(1, min(2048, max_notes))
+
+
 def _check_audio_deps(polyphonic: bool = False) -> str | None:
     """Audio tools always need the audio extra (librosa); polyphonic also needs
     Basic Pitch. Returns a dep-missing message or None."""
@@ -831,7 +838,7 @@ def register(tools: ToolRegistrar) -> None:
         ] = None,
         max_files: Annotated[
             int,
-            Field(description="Maximum audio files to scan in one pass (default 5000, >= 1). Unchanged files are skipped incrementally by mtime/size."),
+            Field(strict=True, description="Maximum audio files to scan in one pass (default 5000, >= 1). Unchanged files are skipped incrementally by mtime/size."),
         ] = 5000,
         prune_missing: Annotated[
             bool,
@@ -858,6 +865,8 @@ def register(tools: ToolRegistrar) -> None:
         """
         from .. import paths
 
+        if isinstance(max_files, bool) or not isinstance(max_files, int) or max_files < 1:
+            raise ValueError(f"max_files must be an integer >= 1, got {max_files!r}")
         if folders is not None:
             for folder in folders:
                 path_guard.guard_path(folder, mode="read", purpose="sample folder", allow_missing=True)
@@ -898,11 +907,11 @@ def register(tools: ToolRegistrar) -> None:
         ] = None,
         bpm: Annotated[
             float | None,
-            Field(description="Optional target tempo in BPM for loops/breaks (matches within `bpm_tolerance`, including half/double-time)."),
+            Field(strict=True, description="Optional target tempo in BPM for loops/breaks (matches within `bpm_tolerance`, including half/double-time)."),
         ] = None,
         bpm_tolerance: Annotated[
             float,
-            Field(description="Allowed +/- BPM window around `bpm` (default 6.0)."),
+            Field(strict=True, description="Allowed +/- BPM window around `bpm` (default 6.0)."),
         ] = 6.0,
         character: Annotated[
             Literal["dark", "bright", "punchy", "subby", "short", "long", "tonal"] | None,
@@ -910,11 +919,11 @@ def register(tools: ToolRegistrar) -> None:
         ] = None,
         duration_min: Annotated[
             float | None,
-            Field(description="Optional minimum sample length in seconds."),
+            Field(strict=True, description="Optional minimum sample length in seconds."),
         ] = None,
         duration_max: Annotated[
             float | None,
-            Field(description="Optional maximum sample length in seconds."),
+            Field(strict=True, description="Optional maximum sample length in seconds."),
         ] = None,
         similar_to: Annotated[
             str | None,
@@ -926,7 +935,7 @@ def register(tools: ToolRegistrar) -> None:
         ] = "auto",
         limit: Annotated[
             int,
-            Field(description="Maximum matching samples to return (default 20, >= 1)."),
+            Field(strict=True, description="Maximum matching samples to return (1..200, default 20)."),
         ] = 20,
     ) -> dict[str, Any]:
         """Search the indexed local sample library by category, musical key/root note, BPM, tonal character, natural-language timbre (`semantic_mode`), or acoustic similarity to a reference sample.
@@ -937,8 +946,10 @@ def register(tools: ToolRegistrar) -> None:
         file paths can be passed directly into `project_flp_build` (`channels[].sample_path`)
         or `audio_slice`. Runs completely offline without FL Studio open.
         """
-        from ..sample_library import search_samples
+        from ..sample_library import MAX_SEARCH_LIMIT, search_samples
 
+        if isinstance(limit, bool) or not isinstance(limit, int) or not (1 <= limit <= MAX_SEARCH_LIMIT):
+            raise ValueError(f"limit must be an integer between 1 and {MAX_SEARCH_LIMIT}, got {limit!r}")
         similar_to = _guard_optional_path(similar_to, mode="read", purpose="reference sample")
         return search_samples(
             query=query,
@@ -990,26 +1001,37 @@ def register(tools: ToolRegistrar) -> None:
         to build a ready-to-open `.flp` remix project from the stems, or load the output WAVs via
         `project_flp_build`.
         """
-        path_guard.guard_path(path, mode="read", purpose="audio file", allow_missing=True)
+        from ..stem_separation import validate_stem_model
+
+        guarded_src = path_guard.guard_path(path, mode="read", purpose="audio file", allow_missing=True)
         output_dir = _guard_optional_path(output_dir, mode="write", purpose="stems output directory")
-        src_p = Path(path).expanduser()
-        target_dir = Path(output_dir).expanduser() if output_dir is not None else src_p.parent / f"{src_p.stem}_stems"
+        target_dir = (
+            Path(output_dir)
+            if output_dir is not None
+            else path_guard.guard_path(
+                guarded_src.parent / f"{guarded_src.stem}_stems",
+                mode="write",
+                purpose="stems output directory",
+                allow_missing=True,
+            )
+        )
+        validated_model = validate_stem_model(model, backend=backend)
 
         def _work(check_cancelled: Callable[[], None]) -> dict[str, Any]:
             from ..stem_separation import separate_stems
 
             return _call_cancellable(
                 separate_stems, check_cancelled,
-                path, output_dir=output_dir, backend=backend, model=model, device=device,
+                path, output_dir=output_dir, backend=backend, model=validated_model, device=device,
             )
 
         return _run_maybe_background(
             background=background,
             ctx=ctx,
             kind="stem_separation",
-            label=f"Separate stems: {src_p.name}",
-            start_msg=f"Separating stems ({backend}) for {src_p.name}",
-            done_msg=f"Stem separation complete for {src_p.name}",
+            label=f"Separate stems: {guarded_src.name}",
+            start_msg=f"Separating stems ({backend}) for {guarded_src.name}",
+            done_msg=f"Stem separation complete for {guarded_src.name}",
             work_fn=_work,
             conflict_paths=[str(target_dir)],
         )
@@ -1099,14 +1121,22 @@ def register(tools: ToolRegistrar) -> None:
         MIDI notes directly into a live FL Studio session.
         """
         path_guard.guard_path(audio_path, mode="read", purpose="audio file", allow_missing=True)
-        path_guard.guard_path(output_flp, mode="write", purpose="output project", allow_missing=True)
+        guarded_flp = path_guard.guard_path(output_flp, mode="write", purpose="output project", allow_missing=True)
         stems_dir = _guard_optional_path(stems_dir, mode="write", purpose="stems output directory")
+        guarded_stems_dir = (
+            Path(stems_dir)
+            if stems_dir is not None
+            else path_guard.guard_path(
+                guarded_flp.parent / f"{guarded_flp.stem}_stems",
+                mode="write",
+                purpose="stems output directory",
+                allow_missing=True,
+            )
+        )
         patch_mine_808 = _guard_optional_path(patch_mine_808, mode="read", purpose="808 patch")
         conflict: list[str] | None = None
         if not dry_run:
-            flp_p = Path(output_flp).expanduser()
-            stems_p = Path(stems_dir).expanduser() if stems_dir is not None else flp_p.parent / f"{flp_p.stem}_stems"
-            conflict = [str(flp_p), str(stems_p)]
+            conflict = [str(guarded_flp), str(guarded_stems_dir)]
 
         def _work(check_cancelled: Callable[[], None]) -> dict[str, Any]:
             from ..stem_separation import remix_audio_to_flp
@@ -1544,6 +1574,10 @@ def register(tools: ToolRegistrar) -> None:
             float,
             Field(description="Quarter-note beats per bar for meter alignment (1.0..16.0, default 4.0)."),
         ] = 4.0,
+        max_notes: Annotated[
+            int,
+            Field(strict=True, description="Maximum transcribed bass notes returned in `notes` (clamped 1..2048, default 256; exact count remains in `total_notes`)."),
+        ] = 256,
     ) -> dict[str, Any]:
         """Transcribe an isolated bass or 808 audio stem into FL-ready MIDI notes (MIDI 21..64) with automatic pitch-glide slide note detection.
 
@@ -1555,8 +1589,9 @@ def register(tools: ToolRegistrar) -> None:
         """
         from .. import stem_transcription
 
+        cap = _validate_max_notes(max_notes)
         guarded = path_guard.guard_path(audio_path, mode="read", purpose="bass stem audio", allow_missing=True)
-        return stem_transcription.transcribe_bass_stem(
+        res = stem_transcription.transcribe_bass_stem(
             guarded,
             bpm=bpm,
             key=key,
@@ -1564,6 +1599,17 @@ def register(tools: ToolRegistrar) -> None:
             min_note_sec=min_note_sec,
             beats_per_bar=beats_per_bar,
         )
+        if isinstance(res, dict) and isinstance(res.get("notes"), list):
+            out = dict(res)
+            orig_notes = out["notes"]
+            total_notes = len(orig_notes)
+            truncated = total_notes > cap
+            if truncated:
+                out["notes"] = orig_notes[:cap]
+            out["total_notes"] = total_notes
+            out["truncated"] = truncated
+            return out
+        return res
 
     @tools.read("Transcribe Chords & Lead Melody")
     def audio_transcribe_chords(
@@ -1587,6 +1633,10 @@ def register(tools: ToolRegistrar) -> None:
             float,
             Field(description="Quarter-note beats per bar for meter alignment (1.0..16.0, default 4.0)."),
         ] = 4.0,
+        max_notes: Annotated[
+            int,
+            Field(strict=True, description="Maximum entries returned per array (`chords`, `chord_notes`, `melody_notes`; clamped 1..2048, default 256; exact counts remain in `total_notes`)."),
+        ] = 256,
     ) -> dict[str, Any]:
         """Recognize chords (`major`, `minor`, `maj7`, `min7`, `dom7`, `sus2`, `sus4`, `dim`), voice-led MIDI `chord_notes`, and optional top-voice `melody_notes` from a harmonic stem.
 
@@ -1597,14 +1647,41 @@ def register(tools: ToolRegistrar) -> None:
         """
         from .. import stem_transcription
 
+        cap = _validate_max_notes(max_notes)
         guarded = path_guard.guard_path(audio_path, mode="read", purpose="harmonic stem audio", allow_missing=True)
-        return stem_transcription.transcribe_harmonic_stem(
+        res = stem_transcription.transcribe_harmonic_stem(
             guarded,
             bpm=bpm,
             beats_per_chord=beats_per_chord,
             extract_melody=extract_melody,
             beats_per_bar=beats_per_bar,
         )
+        if isinstance(res, dict):
+            out = dict(res)
+            orig_chords = out.get("chords") if isinstance(out.get("chords"), list) else []
+            orig_chord_notes = out.get("chord_notes") if isinstance(out.get("chord_notes"), list) else []
+            orig_melody_notes = out.get("melody_notes") if isinstance(out.get("melody_notes"), list) else []
+            total_chords = len(orig_chords)
+            total_chord_notes = len(orig_chord_notes)
+            total_melody_notes = len(orig_melody_notes)
+            truncated = (
+                total_chords > cap
+                or total_chord_notes > cap
+                or total_melody_notes > cap
+            )
+            if total_chords > cap:
+                out["chords"] = orig_chords[:cap]
+            if total_chord_notes > cap:
+                out["chord_notes"] = orig_chord_notes[:cap]
+            if total_melody_notes > cap:
+                out["melody_notes"] = orig_melody_notes[:cap]
+            out["total_chords"] = total_chords
+            out["total_chord_notes"] = total_chord_notes
+            out["total_melody_notes"] = total_melody_notes
+            out["total_notes"] = total_chord_notes + total_melody_notes
+            out["truncated"] = truncated
+            return out
+        return res
 
     @tools.read("Extract Micro-Timing Groove")
     def audio_extract_groove(

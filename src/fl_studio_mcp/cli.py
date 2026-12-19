@@ -1033,7 +1033,13 @@ def cmd_uninstall(a: argparse.Namespace) -> int:
 
 def cmd_serve(a: argparse.Namespace) -> int:
     from . import http_auth
-    from .server import DEFAULT_HTTP_HOST, DEFAULT_HTTP_PORT, LOOPBACK_HOSTS, main as serve
+    from .server import (
+        DEFAULT_HTTP_HOST,
+        DEFAULT_HTTP_PORT,
+        LOOPBACK_HOSTS,
+        _validate_http_binding,
+        main as serve,
+    )
 
     if not getattr(a, "http", False):
         serve()
@@ -1044,42 +1050,63 @@ def cmd_serve(a: argparse.Namespace) -> int:
     token = getattr(a, "http_token", None)
     allow_insecure_no_auth = bool(getattr(a, "allow_insecure_no_auth", False))
 
-    clean_host = host.strip().strip("[]").casefold()
-    is_loopback = clean_host in LOOPBACK_HOSTS
-    if allow_remote or is_loopback:
-        env_tok = os.environ.get(http_auth.HTTP_TOKEN_ENV, "").strip()
+    try:
+        clean_host, clean_port = _validate_http_binding(host, port, allow_remote=allow_remote)
+        http_auth._normalize_host(clean_host)
+        is_loopback = clean_host.casefold() in LOOPBACK_HOSTS
+        env_raw = os.environ.get(http_auth.HTTP_TOKEN_ENV)
         if token is not None:
-            if len(token.strip()) >= http_auth.DEFAULT_MIN_TOKEN_LENGTH:
-                print(
-                    f"fLMCP Streamable HTTP ({host}:{port}): bearer authentication enabled (--token).",
-                    file=sys.stderr,
+            if not isinstance(token, str) or not token.strip():
+                raise ValueError("Explicit HTTP bearer token must be a non-empty string")
+            http_auth._validate_token_string(token, min_length=http_auth.DEFAULT_MIN_TOKEN_LENGTH)
+            auth_notice_mode = "token_arg"
+        elif env_raw is not None:
+            if not env_raw.strip():
+                raise ValueError(
+                    f"{http_auth.HTTP_TOKEN_ENV} is set to an empty or whitespace value; "
+                    f"provide a valid token (minimum {http_auth.DEFAULT_MIN_TOKEN_LENGTH} chars) "
+                    f"or unset {http_auth.HTTP_TOKEN_ENV}"
                 )
-        elif env_tok:
-            print(
-                f"fLMCP Streamable HTTP ({host}:{port}): bearer authentication enabled "
-                f"({http_auth.HTTP_TOKEN_ENV}).",
-                file=sys.stderr,
-            )
+            http_auth._validate_token_string(env_raw.strip(), min_length=http_auth.DEFAULT_MIN_TOKEN_LENGTH)
+            auth_notice_mode = "token_env"
         elif allow_remote or not is_loopback:
-            if allow_insecure_no_auth:
-                print(
-                    f"fLMCP Streamable HTTP ({host}:{port}): WARNING authentication disabled "
-                    "(--allow-insecure-no-auth).",
-                    file=sys.stderr,
-                )
-            else:
-                print(
-                    f"fLMCP Streamable HTTP ({host}:{port}): remote mode fail-closed — "
-                    f"auto-generating ephemeral bearer token (pass --token or set "
-                    f"{http_auth.HTTP_TOKEN_ENV} for a persistent token).",
-                    file=sys.stderr,
-                )
+            auth_notice_mode = "insecure_disabled" if allow_insecure_no_auth else "ephemeral"
         else:
-            print(
-                f"fLMCP Streamable HTTP ({host}:{port}): loopback-only with DNS-rebinding "
-                f"protection (pass --token or set {http_auth.HTTP_TOKEN_ENV} to require bearer auth).",
-                file=sys.stderr,
-            )
+            auth_notice_mode = "loopback_no_auth"
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    if auth_notice_mode == "token_arg":
+        print(
+            f"fLMCP Streamable HTTP ({host}:{clean_port}): bearer authentication enabled (--token).",
+            file=sys.stderr,
+        )
+    elif auth_notice_mode == "token_env":
+        print(
+            f"fLMCP Streamable HTTP ({host}:{clean_port}): bearer authentication enabled "
+            f"({http_auth.HTTP_TOKEN_ENV}).",
+            file=sys.stderr,
+        )
+    elif auth_notice_mode == "insecure_disabled":
+        print(
+            f"fLMCP Streamable HTTP ({host}:{clean_port}): WARNING authentication disabled "
+            "(--allow-insecure-no-auth).",
+            file=sys.stderr,
+        )
+    elif auth_notice_mode == "ephemeral":
+        print(
+            f"fLMCP Streamable HTTP ({host}:{clean_port}): remote mode fail-closed — "
+            f"auto-generating ephemeral bearer token (pass --token or set "
+            f"{http_auth.HTTP_TOKEN_ENV} for a persistent token).",
+            file=sys.stderr,
+        )
+    else:
+        print(
+            f"fLMCP Streamable HTTP ({host}:{clean_port}): loopback-only with DNS-rebinding "
+            f"protection (pass --token or set {http_auth.HTTP_TOKEN_ENV} to require bearer auth).",
+            file=sys.stderr,
+        )
 
     serve_kwargs: dict[str, Any] = {
         "transport": "streamable-http",

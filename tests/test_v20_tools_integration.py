@@ -777,6 +777,9 @@ def test_pillar4_fl_script_studio_tools_via_fl_piano_roll(monkeypatch, tmp_path:
             assert gen_bad.structured_content["ok"] is False
             assert gen_bad.structured_content["validation"]["ok"] is False
             assert gen_bad.structured_content["simulation"] is None
+            assert "code" not in gen_bad.structured_content
+            assert gen_bad.structured_content["code_provided"] is True
+            assert gen_bad.structured_content["code_chars"] == len(evil)
 
             inst_bad = await client.call_tool(
                 "fl_piano_roll",

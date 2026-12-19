@@ -141,6 +141,9 @@ _MANUAL_TOOLS = frozenset({
     "project_sync_handoff",
     "audio_build_kit",
     "mixer_bounce_stems",
+    # v2.0 offline file writers that never touch FL Studio's live undo stack.
+    "fl_script_install",
+    "project_flp_preview",
 })
 
 
@@ -283,6 +286,12 @@ def _extract_strategy(
     if isinstance(result, dict):
         if result.get("dry_run") is True:
             return "noop", None, None, "Dry-run preview made no edits."
+        if (
+            tool == "plugin_design_to_target"
+            and result.get("iterations_used") == 0
+            and not isinstance(result.get("iterations_used"), bool)
+        ):
+            return "noop", None, None, "Closed-loop sound design ran 0 iterations; no plugin parameters were modified."
         if tool == "mixer_auto_match_reference" and (
             not result.get("iterations")
             or (result.get("rolled_back") and result.get("best_checkpoint") == checkpoint)
