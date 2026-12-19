@@ -155,11 +155,20 @@ def test_get_root_and_api_state_over_real_loopback(tmp_path):
         assert st_no_tok == 403
         assert json.loads(body_no_tok)["error"] == "invalid_token"
 
-        # Valid X-FLMCP-Token returns full JSON state snapshot.
+        # Pinned server rejects reading a different ?project_path (SEC-H8).
         other_flp = tmp_path / "Other.flp"
-        query = urllib.parse.urlencode({"project_path": str(other_flp)})
+        other_query = urllib.parse.urlencode({"project_path": str(other_flp)})
+        st_other, _, body_other = _http_request(
+            f"{srv.url}api/state?{other_query}",
+            headers={"X-FLMCP-Token": srv.token},
+        )
+        assert st_other == 403
+        assert json.loads(body_other)["ok"] is False
+
+        # Valid X-FLMCP-Token for the pinned project returns full JSON state snapshot.
+        pinned_query = urllib.parse.urlencode({"project_path": str(project_file)})
         st_ok, _, body_ok = _http_request(
-            f"{srv.url}api/state?{query}",
+            f"{srv.url}api/state?{pinned_query}",
             headers={"X-FLMCP-Token": srv.token},
         )
         assert st_ok == 200
@@ -170,8 +179,8 @@ def test_get_root_and_api_state_over_real_loopback(tmp_path):
         assert payload["takes"][0]["take_id"] == "t1"
         assert payload["jobs"][0]["job_id"] == "j1"
         assert payload["ab_audio"]["before_uri"] == "data:audio/wav;base64,AAAA"
-        assert Path(payload["project"]["path"]).resolve() == other_flp.resolve()
-        assert seen_paths[-1] is not None and Path(seen_paths[-1]).resolve() == other_flp.resolve()
+        assert Path(payload["project"]["path"]).resolve() == project_file.resolve()
+        assert seen_paths[-1] is not None and Path(seen_paths[-1]).resolve() == project_file.resolve()
 
         # Sensitive ?project_path is rejected via path_guard.guard_path (400).
         bad_query = urllib.parse.urlencode({"project_path": str(Path.home() / ".ssh" / "id_rsa")})
@@ -181,6 +190,16 @@ def test_get_root_and_api_state_over_real_loopback(tmp_path):
         )
         assert st_bad == 400
         assert json.loads(body_bad)["ok"] is False
+
+    # Unpinned server allows selecting an allowed ?project_path via query string.
+    with console_server.ConsoleServer(port=0, state_provider=provider) as unpinned:
+        st_u, _, body_u = _http_request(
+            f"{unpinned.url}api/state?{other_query}",
+            headers={"X-FLMCP-Token": unpinned.token},
+        )
+        assert st_u == 200
+        upayload = json.loads(body_u)
+        assert Path(upayload["project"]["path"]).resolve() == other_flp.resolve()
 
 
 def test_post_action_security_checks_real_loopback():

@@ -14,6 +14,7 @@ lazily when available.
 
 from __future__ import annotations
 
+import heapq
 import importlib.util
 import io
 import json
@@ -1514,7 +1515,7 @@ def _row_get(row: sqlite3.Row, key: str, default: Any = None) -> Any:
         return default
 
 
-def _perceptual_profile(row: sqlite3.Row) -> dict[str, float]:
+def _perceptual_profile(row: sqlite3.Row, *, has_v2: bool | None = None) -> dict[str, float]:
     """Compute normalized `[0, 1]` perceptual acoustic & archetype features for a sample row."""
     dur = float(row["duration_sec"])
     centroid = float(row["centroid_hz"])
@@ -1528,14 +1529,24 @@ def _perceptual_profile(row: sqlite3.Row) -> dict[str, float]:
     cat = str(row["category"]).lower()
 
     # Safely degrade when reading legacy unmigrated v1 rows.
-    rolloff = float(_row_get(row, "rolloff_hz", min(11000.0, centroid * 1.8)))
-    flat_raw = _row_get(row, "flatness", None)
+    if has_v2 is True:
+        r_raw = row["rolloff_hz"]
+        rolloff = float(r_raw) if r_raw is not None else min(11000.0, centroid * 1.8)
+        flat_raw = row["flatness"]
+        decay_raw = row["decay_ms"]
+    elif has_v2 is False:
+        rolloff = min(11000.0, centroid * 1.8)
+        flat_raw = None
+        decay_raw = None
+    else:
+        rolloff = float(_row_get(row, "rolloff_hz", min(11000.0, centroid * 1.8)))
+        flat_raw = _row_get(row, "flatness", None)
+        decay_raw = _row_get(row, "decay_ms", None)
     if flat_raw is None:
         # Estimate flatness cleanly for legacy v1 rows from tonality & band spread.
         flatness = max(0.0, min(1.0, (1.0 - tonal_raw) * (0.45 + 0.55 * (mid_r + hi_r))))
     else:
         flatness = max(0.0, min(1.0, float(flat_raw)))
-    decay_raw = _row_get(row, "decay_ms", None)
     decay_ms = float(decay_raw) if decay_raw is not None else max(40.0, dur * 650.0)
 
     sub = min(1.0, sub_r / 0.65)
@@ -1678,26 +1689,38 @@ def _tokenize_query(query: str) -> tuple[list[str], list[str], list[str]]:
     return raw_words, sem_tokens, lit_tokens
 
 
-def _semantic_query_score(row: sqlite3.Row, sem_tokens: list[str]) -> float:
-    """Score how well a sample's acoustic profile matches a list of semantic descriptor tokens."""
-    if not sem_tokens:
-        return 0.0
-    prof = _perceptual_profile(row)
-    total = 0.0
+def _compile_semantic_weights(sem_tokens: list[str]) -> tuple[tuple[str, float], ...]:
+    """Pre-merge per-token acoustic weights into a single flat feature-weight tuple once per query."""
+    merged: dict[str, float] = {}
     weight_sum = 0.0
     for tok in sem_tokens:
         weights = SEMANTIC_DESCRIPTOR_WEIGHTS.get(tok)
         if not weights:
             continue
-        tok_score = 0.0
-        pos_norm = 0.0
+        pos_norm = sum(w for w in weights.values() if w > 0.0)
+        scale = 1.0 / max(1.0, pos_norm)
         for feat_name, w in weights.items():
-            tok_score += w * prof.get(feat_name, 0.0)
-            if w > 0:
-                pos_norm += w
-        total += tok_score / max(1.0, pos_norm)
+            merged[feat_name] = merged.get(feat_name, 0.0) + w * scale
         weight_sum += 1.0
-    return total / max(1.0, weight_sum)
+    if weight_sum <= 0.0:
+        return ()
+    inv = 1.0 / weight_sum
+    return tuple((k, v * inv) for k, v in merged.items())
+
+
+def _semantic_query_score(
+    row: sqlite3.Row,
+    sem_tokens: list[str],
+    *,
+    compiled: tuple[tuple[str, float], ...] | None = None,
+    has_v2: bool | None = None,
+) -> float:
+    """Score how well a sample's acoustic profile matches a list of semantic descriptor tokens."""
+    weights = compiled if compiled is not None else _compile_semantic_weights(sem_tokens)
+    if not weights:
+        return 0.0
+    prof = _perceptual_profile(row, has_v2=has_v2)
+    return sum(w * prof.get(feat_name, 0.0) for feat_name, w in weights)
 
 
 def _character_score(row: sqlite3.Row, character: str) -> float:
@@ -1789,10 +1812,6 @@ def search_samples(
         where.append("duration_sec <= ?")
         params.append(float(duration_max))
 
-    sql = "SELECT * FROM samples"
-    if where:
-        sql += " WHERE " + " AND ".join(where)
-
     raw_words, sem_tokens, lit_tokens = _tokenize_query(query)
     q_words = [w for w in query.strip().casefold().split() if w]
 
@@ -1801,21 +1820,39 @@ def search_samples(
     clap_rows: dict[str, list[float]] = {}
     want_clap = bool(query.strip()) and semantic_mode in {"auto", "clap"} and (clap_provider is not None or clap_backend != "none")
 
+    base_cols = (
+        "path, filename, folder, category, duration_sec, root_note, key_scale, bpm, "
+        "centroid_hz, crest_db, sub_ratio, low_mid_ratio, mid_ratio, high_ratio, "
+        "attack_ms, tonality, rms_dbfs"
+    )
+    has_v2_cols = False
+    has_vec_v2 = False
     conn = _open_db(target_db, read_only=True)
     try:
-        try:
-            rows = conn.execute(sql, params).fetchall()
-        except sqlite3.OperationalError as exc:
-            if "no such table" in str(exc).lower():
-                return {
-                    "ok": False,
-                    "error": (
-                        "Sample library index is empty or uninitialized (missing `samples` table). "
-                        "Run `audio_index_samples` first."
-                    ),
-                    "db_path": str(target_db),
-                }
-            raise
+        col_rows = conn.execute("PRAGMA table_info(samples)").fetchall()
+        if not col_rows:
+            return {
+                "ok": False,
+                "error": (
+                    "Sample library index is empty or uninitialized (missing `samples` table). "
+                    "Run `audio_index_samples` first."
+                ),
+                "db_path": str(target_db),
+            }
+        col_names = {r["name"] for r in col_rows}
+        has_v2_cols = {"rolloff_hz", "flatness", "decay_ms"}.issubset(col_names)
+        has_vec_v2 = "feature_vec_v2" in col_names
+        select_cols = base_cols
+        if has_v2_cols:
+            select_cols += ", rolloff_hz, flatness, decay_ms"
+        if anchor_vec_v1 is not None:
+            select_cols += ", feature_vec"
+            if has_vec_v2:
+                select_cols += ", feature_vec_v2"
+        sql = f"SELECT {select_cols} FROM samples"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        rows = conn.execute(sql, params).fetchall()
         if want_clap and rows:
             try:
                 has_clap_tbl = conn.execute(
@@ -1837,7 +1874,7 @@ def search_samples(
         conn.close()
 
     # Pre-filter by anchor exclusion and BPM before query matching.
-    eligible: list[tuple[sqlite3.Row, float, str]] = []
+    eligible: list[tuple[sqlite3.Row, float, str, str]] = []
     for row in rows:
         if anchor_resolved and row["path"] == anchor_resolved:
             continue
@@ -1853,8 +1890,9 @@ def search_samples(
             if best_diff > bpm_tolerance:
                 continue
             bpm_bonus = max(0.0, 1.0 - best_diff / max(1.0, bpm_tolerance))
-        haystack = f"{row['filename']} {row['folder']} {row['category']} {row['root_note'] or ''}".casefold()
-        eligible.append((row, bpm_bonus, haystack))
+        fn_hay = f"{row['filename']} {row['folder']}".casefold()
+        haystack = f"{fn_hay} {row['category']} {row['root_note'] or ''}".casefold()
+        eligible.append((row, bpm_bonus, haystack, fn_hay))
 
     # Decide effective search strategy while preserving 100% literal precision on named packs.
     effective_mode = semantic_mode
@@ -1888,37 +1926,43 @@ def search_samples(
         else:
             effective_mode = "acoustic"
 
-    scored: list[tuple[float, dict[str, Any]]] = []
-    for row, bpm_bonus, haystack in active_rows:
+    compiled_sem = _compile_semantic_weights(sem_tokens) if sem_tokens else ()
+    raw_cat_syns = frozenset(_TOKEN_SYNONYMS.get(w, w) for w in raw_words)
+    inv_raw_len = 1.0 / max(1, len(raw_words))
+    inv_q_len = 1.0 / max(1, len(q_words))
+    clap_weight = 2.6 if semantic_mode == "clap" else 1.8
+    clap_dim = len(clap_query_vec) if clap_query_vec is not None else 0
+
+    # Score lightweight tuples first and materialize full result dicts ONLY for top-K winners.
+    ranked: list[tuple[float, str, sqlite3.Row, float | None, float | None]] = []
+    for row, bpm_bonus, _haystack, fn_hay in active_rows:
         score = 1.0 + bpm_bonus
 
         # Hybrid acoustic-semantic + literal filename bonus + optional CLAP cosine similarity.
         sem_score: float | None = None
         clap_sim: float | None = None
         if q_words and effective_mode != "literal":
-            fn_hay = f"{row['filename']} {row['folder']}".casefold()
             literal_hits = sum(1 for w in raw_words if w in fn_hay)
-            cat_hit = 1 if any(_TOKEN_SYNONYMS.get(w, w) == str(row["category"]).lower() for w in raw_words) else 0
-            filename_bonus = (0.55 * literal_hits / max(1, len(raw_words))) + (0.12 * cat_hit)
-            if sem_tokens:
-                sem_score = _semantic_query_score(row, sem_tokens)
+            cat_hit = 1 if str(row["category"]).lower() in raw_cat_syns else 0
+            filename_bonus = (0.55 * literal_hits * inv_raw_len) + (0.12 * cat_hit)
+            if compiled_sem:
+                sem_score = _semantic_query_score(row, sem_tokens, compiled=compiled_sem, has_v2=has_v2_cols)
                 score += sem_score * 2.4 + filename_bonus
             else:
                 score += filename_bonus
-            if clap_query_vec is not None and row["path"] in clap_rows:
-                cvec = clap_rows[row["path"]]
-                if len(cvec) == len(clap_query_vec):
+            if clap_query_vec is not None:
+                cvec = clap_rows.get(row["path"])
+                if cvec is not None and len(cvec) == clap_dim:
                     clap_sim = round(_cosine(clap_query_vec, cvec), 4)
-                    score += clap_sim * (2.6 if semantic_mode == "clap" else 1.8)
+                    score += clap_sim * clap_weight
         elif q_words:
-            fn_hay = f"{row['filename']} {row['folder']}".casefold()
             exact_hits = sum(1 for w in q_words if w in fn_hay)
-            score += 0.35 * (exact_hits / max(1, len(q_words)))
+            score += 0.35 * (exact_hits * inv_q_len)
 
         sim: float | None = None
         if anchor_vec_v1 is not None:
             v1_sim = _cosine(anchor_vec_v1, json.loads(row["feature_vec"]))
-            raw_v2 = _row_get(row, "feature_vec_v2", None)
+            raw_v2 = row["feature_vec_v2"] if has_vec_v2 else None
             if raw_v2 and anchor_vec_v2 is not None:
                 v2_vec = json.loads(raw_v2) if isinstance(raw_v2, str) else list(raw_v2)
                 if len(v2_vec) == len(anchor_vec_v2):
@@ -1933,6 +1977,11 @@ def search_samples(
         if character:
             score += _character_score(row, character) * 1.5
 
+        ranked.append((score, row["filename"], row, sim, clap_sim))
+
+    top_rows = heapq.nsmallest(limit, ranked, key=lambda entry: (-entry[0], entry[1]))
+    results: list[dict[str, Any]] = []
+    for score, _fname, row, sim, clap_sim in top_rows:
         item: dict[str, Any] = {
             "path": row["path"],
             "filename": row["filename"],
@@ -1948,28 +1997,23 @@ def search_samples(
             "rms_dbfs": row["rms_dbfs"],
             "score": round(score, 4),
         }
-        rolloff_v = _row_get(row, "rolloff_hz", None)
-        if rolloff_v is not None:
-            item["rolloff_hz"] = rolloff_v
-        flat_v = _row_get(row, "flatness", None)
-        if flat_v is not None:
-            item["flatness"] = flat_v
-        decay_v = _row_get(row, "decay_ms", None)
-        if decay_v is not None:
-            item["decay_ms"] = decay_v
+        if has_v2_cols:
+            if row["rolloff_hz"] is not None:
+                item["rolloff_hz"] = row["rolloff_hz"]
+            if row["flatness"] is not None:
+                item["flatness"] = row["flatness"]
+            if row["decay_ms"] is not None:
+                item["decay_ms"] = row["decay_ms"]
         if sim is not None:
             item["similarity"] = sim
         if clap_sim is not None:
             item["clap_similarity"] = clap_sim
-        scored.append((score, item))
-
-    scored.sort(key=lambda pair: (-pair[0], pair[1]["filename"]))
-    results = [item for _, item in scored[:limit]]
+        results.append(item)
     return {
         "ok": True,
         "db_path": str(target_db),
         "search_mode": effective_mode,
-        "total_matches": len(scored),
+        "total_matches": len(ranked),
         "returned": len(results),
         "results": results,
     }
