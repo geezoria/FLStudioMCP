@@ -1,18 +1,23 @@
-"""Local semantic sample library indexer & acoustic similarity search ("AI Crate Digger").
+"""Local semantic sample library indexer & acoustic similarity search ("AI Crate Digger 2.0").
 
 Scans FL Studio's sample folders (or user-specified sample packs), extracts
 musical & acoustic metadata (category, duration, root pitch/key, BPM, spectral
-centroid, sub/low-mid/mid/high band ratios, crest factor, attack time, LUFS/RMS,
-and an 8-D acoustic similarity vector), and persists an incremental SQLite index.
+centroid, rolloff, flatness, zero-crossing rate, decay time, sub/low-mid/mid/high
+band ratios, crest factor, attack time, RMS/peak, legacy 8-D vector, and a 40-D
+multi-scale timbral fingerprint), and persists an incremental SQLite index with
+optional local CLAP embeddings.
 
-Pure-stdlib WAV decoding + DSP works with zero optional packages; `numpy` and
-`soundfile` are imported lazily when available for accelerated FFT and FLAC/OGG/MP3.
+Pure-stdlib WAV decoding + DSP works with zero optional packages; `numpy`,
+`soundfile`, `onnxruntime`, `transformers`, and `torch` are imported strictly
+lazily when available.
 """
 
 from __future__ import annotations
 
+import importlib.util
 import io
 import json
+import logging
 import math
 import os
 import re
@@ -24,7 +29,11 @@ from typing import Any
 
 from . import paths
 
+log = logging.getLogger(__name__)
+
 AUDIO_EXTENSIONS = frozenset({".wav", ".flac", ".ogg", ".mp3", ".aif", ".aiff"})
+FEATURE_VEC_V2_DIM = 40
+_DEFAULT_CLAP_MODEL = "laion/larger_clap_music_and_audioset"
 
 _NOTE_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
 _ENHARMONIC: dict[str, str] = {
@@ -413,8 +422,315 @@ def _freq_to_note(freq_hz: float) -> tuple[str, int]:
     return _NOTE_NAMES[midi % 12], midi
 
 
+def _hz_to_mel(hz: float) -> float:
+    return 2595.0 * math.log10(1.0 + max(0.0, hz) / 700.0)
+
+
+def _mel_to_hz(mel: float) -> float:
+    return 700.0 * (10.0 ** (mel / 2595.0) - 1.0)
+
+
+def _mel_edges_hz(n_bands: int, fmin: float, fmax: float) -> list[float]:
+    m_lo = _hz_to_mel(fmin)
+    m_hi = _hz_to_mel(max(fmin + 10.0, fmax))
+    return [_mel_to_hz(m_lo + (m_hi - m_lo) * i / (n_bands + 1)) for i in range(n_bands + 2)]
+
+
+def _l2_normalize(vec: list[float]) -> list[float]:
+    norm = math.sqrt(sum(v * v for v in vec))
+    if norm <= 1e-12:
+        return [0.0] * len(vec)
+    return [round(v / norm, 5) for v in vec]
+
+
+def _build_feature_vec_v2(
+    *,
+    mel_12: list[float],
+    delta_6: list[float],
+    env_6: list[float],
+    sub_ratio: float,
+    low_mid_ratio: float,
+    mid_ratio: float,
+    high_ratio: float,
+    centroid_hz: float,
+    rolloff_hz: float,
+    flatness: float,
+    zcr: float,
+    tonality: float,
+    crest_db: float,
+    attack_ms: float,
+    decay_ms: float,
+    duration: float,
+) -> list[float]:
+    """Assemble and L2-normalize the 40-D multi-scale timbral fingerprint."""
+    low_to_high_slope = max(
+        0.0,
+        min(1.0, 0.5 + 0.5 * ((sub_ratio + low_mid_ratio) - (mid_ratio + high_ratio))),
+    )
+    noise_ratio = max(0.0, min(1.0, flatness * (1.0 - 0.55 * tonality)))
+    band_sum = max(0.05, sub_ratio + low_mid_ratio + mid_ratio + high_ratio)
+    sub_dominance = max(0.0, min(1.0, (sub_ratio / band_sum) * (1.0 if duration >= 0.4 else 0.65)))
+    scalars_12 = [
+        min(1.0, math.log1p(max(0.0, centroid_hz)) / math.log1p(12000.0)),
+        min(1.0, math.log1p(max(0.0, rolloff_hz)) / math.log1p(12000.0)),
+        max(0.0, min(1.0, flatness)),
+        max(0.0, min(1.0, zcr * 2.5)),
+        max(0.0, min(1.0, tonality)),
+        max(0.0, min(1.0, crest_db / 24.0)),
+        min(1.0, math.log1p(max(0.0, attack_ms)) / math.log1p(500.0)),
+        min(1.0, math.log1p(max(0.0, decay_ms)) / math.log1p(2500.0)),
+        min(1.0, math.log1p(max(0.0, duration)) / math.log1p(10.0)),
+        low_to_high_slope,
+        noise_ratio,
+        sub_dominance,
+    ]
+    raw_40 = (
+        list(mel_12[:12])
+        + list(delta_6[:6])
+        + list(env_6[:6])
+        + [
+            max(0.0, min(1.0, sub_ratio)),
+            max(0.0, min(1.0, low_mid_ratio)),
+            max(0.0, min(1.0, mid_ratio)),
+            max(0.0, min(1.0, high_ratio)),
+        ]
+        + scalars_12
+    )
+    assert len(raw_40) == FEATURE_VEC_V2_DIM
+    return _l2_normalize(raw_40)
+
+
+def _compute_extra_features_np(
+    samples: Any,
+    sr: int,
+    peak_idx: int,
+    peak: float,
+    freqs: Any,
+    pwr: Any,
+    total_p: float,
+) -> tuple[float, float, float, float, list[float], list[float], list[float]]:
+    """Compute rolloff, active-band flatness, normalized ZCR, decay_ms, mel12, delta6, env6 with numpy."""
+    import numpy as np
+
+    n = int(len(samples))
+    # 1. Spectral rolloff (85% cumulative energy)
+    cum = np.cumsum(pwr)
+    roll_idx = int(np.searchsorted(cum, 0.85 * total_p))
+    roll_idx = min(max(0, roll_idx), len(freqs) - 1)
+    rolloff_hz = float(freqs[roll_idx])
+
+    # 2. Active-band spectral flatness (between 5% and 95% cumulative spectral energy)
+    lo_idx = int(np.searchsorted(cum, 0.05 * total_p))
+    hi_idx = int(np.searchsorted(cum, 0.95 * total_p))
+    if hi_idx - lo_idx < 8:
+        mid_i = (lo_idx + hi_idx) // 2
+        lo_idx = max(1, mid_i - 4)
+        hi_idx = min(len(pwr), lo_idx + 8)
+    active_p = np.maximum(pwr[max(1, lo_idx) : max(2, hi_idx)], 1e-18)
+    arith = float(np.mean(active_p))
+    geo = float(math.exp(float(np.mean(np.log(active_p))))) if arith > 1e-18 else 0.0
+    flatness = max(0.0, min(1.0, geo / arith)) if arith > 1e-18 else 0.0
+
+    # 3. Sample-rate-normalized Zero-Crossing Rate over active frames (>= 10% peak)
+    abs_s = np.abs(samples)
+    active_mask = abs_s >= (0.10 * peak) if peak > 1e-9 else np.ones(n, dtype=bool)
+    active_idx = np.flatnonzero(active_mask)
+    if active_idx.size >= 4:
+        a0, a1 = int(active_idx[0]), int(active_idx[-1]) + 1
+        seg_z = samples[a0:a1]
+    else:
+        seg_z = samples
+    if len(seg_z) >= 2:
+        crossings = int(np.sum((seg_z[:-1] >= 0.0) != (seg_z[1:] >= 0.0)))
+        zcr_per_sec = crossings * (sr / max(1.0, float(len(seg_z) - 1)))
+        zcr = max(0.0, min(1.0, zcr_per_sec / 44100.0))
+    else:
+        zcr = 0.0
+
+    # 4. Decay time (-20 dB RMS drop after peak_idx)
+    win_ms = max(1, int(round(sr * 0.010)))  # 10 ms RMS blocks
+    tail = samples[peak_idx:]
+    n_blocks = max(1, len(tail) // win_ms)
+    if n_blocks >= 2:
+        trimmed = tail[: n_blocks * win_ms].reshape(n_blocks, win_ms)
+        block_rms = np.sqrt(np.mean(trimmed * trimmed, axis=1) + 1e-18)
+        pk_rms = float(np.max(block_rms))
+        thresh = pk_rms * 0.10  # -20 dB
+        below = np.flatnonzero(block_rms <= thresh)
+        if below.size > 0:
+            decay_ms = float(below[0]) * (win_ms * 1000.0 / sr)
+        else:
+            decay_ms = len(tail) * 1000.0 / sr
+    else:
+        decay_ms = len(tail) * 1000.0 / sr
+
+    # 5. 12 log-mel band energies
+    fmax = min(11000.0, sr * 0.48)
+    edges = _mel_edges_hz(12, 30.0, fmax)
+    mel_energies: list[float] = []
+    for k in range(12):
+        f_lo, f_mid, f_hi = edges[k], edges[k + 1], edges[k + 2]
+        mask = (freqs >= f_lo) & (freqs <= f_hi)
+        if not np.any(mask):
+            mel_energies.append(0.0)
+            continue
+        f_sub = freqs[mask]
+        p_sub = pwr[mask]
+        w_up = np.clip((f_sub - f_lo) / max(1e-6, f_mid - f_lo), 0.0, 1.0)
+        w_dn = np.clip((f_hi - f_sub) / max(1e-6, f_hi - f_mid), 0.0, 1.0)
+        w = np.minimum(w_up, w_dn)
+        mel_energies.append(float(np.sum(p_sub * w)))
+    mel_sum = sum(mel_energies) + 1e-18
+    log_denom = math.log1p(40.0)
+    mel_raw = [math.log1p(40.0 * e / mel_sum) / log_denom for e in mel_energies]
+    # Mild auditory-band smoothing keeps same-timbre instruments at different pitches aligned.
+    mel_12 = [
+        0.18 * mel_raw[max(0, i - 1)] + 0.64 * mel_raw[i] + 0.18 * mel_raw[min(11, i + 1)]
+        for i in range(12)
+    ]
+
+    # 6. 6 early-vs-late spectral contrast deltas (zero-centered so stationary sounds don't share a DC bias)
+    split_pt = min(max(64, int(round(sr * 0.060))), max(64, n // 3))
+    coarse_edges = _mel_edges_hz(6, 30.0, fmax)
+
+    def _coarse6(chunk: Any) -> list[float]:
+        if len(chunk) < 32:
+            return [0.0] * 6
+        c_len = min(4096, 1 << (len(chunk) - 1).bit_length())
+        sub = chunk[:c_len]
+        if len(sub) < c_len:
+            sub = np.pad(sub, (0, c_len - len(sub)))
+        cp = np.abs(np.fft.rfft(sub * np.hanning(c_len))) ** 2
+        cf = np.fft.rfftfreq(c_len, d=1.0 / sr)
+        ctot = float(cp.sum()) + 1e-18
+        vals = []
+        for idx_b in range(6):
+            m = (cf >= coarse_edges[idx_b]) & (cf < coarse_edges[idx_b + 2])
+            vals.append(float(cp[m].sum()) / ctot)
+        return vals
+
+    if n >= 192 and split_pt < n - 32:
+        early6 = _coarse6(samples[:split_pt])
+        late6 = _coarse6(samples[split_pt : min(n, split_pt + 8192)])
+        delta_6 = [0.6 * math.tanh(2.5 * (l_v - e_v)) for e_v, l_v in zip(early6, late6)]
+    else:
+        delta_6 = [0.0] * 6
+
+    # 7. 6-segment normalized RMS temporal envelope profile
+    seg_rms: list[float] = []
+    for i in range(6):
+        s0 = (i * n) // 6
+        s1 = max(s0 + 1, ((i + 1) * n) // 6)
+        seg_rms.append(math.sqrt(float(np.mean(samples[s0:s1] ** 2)) + 1e-18))
+    max_seg = max(seg_rms) + 1e-18
+    env_6 = [v / max_seg for v in seg_rms]
+
+    return rolloff_hz, flatness, zcr, decay_ms, mel_12, delta_6, env_6
+
+
+def _compute_extra_features_stdlib(
+    samples: list[float],
+    sr: int,
+    peak_idx: int,
+    peak: float,
+    probe: list[float],
+) -> tuple[float, float, float, float, list[float], list[float], list[float]]:
+    """Pure-stdlib equivalent of rolloff, flatness, ZCR, decay_ms, mel12, delta6, env6."""
+    n = len(samples)
+    fmax = min(11000.0, sr * 0.48)
+    edges = _mel_edges_hz(12, 30.0, fmax)
+    centers = edges[1:-1]
+    powers = [_goertzel_power(probe, sr, f) for f in centers]
+    p_sum = sum(powers) + 1e-18
+
+    # 1. Rolloff (85% cumulative energy across mel probe frequencies)
+    acc = 0.0
+    rolloff_hz = centers[-1]
+    for f, p in zip(centers, powers):
+        acc += p
+        if acc >= 0.85 * p_sum:
+            rolloff_hz = f
+            break
+
+    # 2. Active-band flatness across mel probe bins carrying energy
+    active_p = [max(p, 1e-18) for p in powers if p >= 0.01 * max(powers)] or [1e-18]
+    arith = sum(active_p) / len(active_p)
+    geo = math.exp(sum(math.log(p) for p in active_p) / len(active_p))
+    flatness = max(0.0, min(1.0, geo / arith)) if arith > 1e-18 else 0.0
+
+    # 3. Sample-rate-normalized ZCR over active region
+    thresh_z = 0.10 * peak if peak > 1e-9 else 0.0
+    a0 = 0
+    a1 = n
+    for i, x in enumerate(samples):
+        if abs(x) >= thresh_z:
+            a0 = i
+            break
+    for i in range(n - 1, a0, -1):
+        if abs(samples[i]) >= thresh_z:
+            a1 = i + 1
+            break
+    seg_len = max(2, a1 - a0)
+    crossings = 0
+    for i in range(a0, a1 - 1):
+        if (samples[i] >= 0.0) != (samples[i + 1] >= 0.0):
+            crossings += 1
+    zcr = max(0.0, min(1.0, (crossings * (sr / max(1.0, float(seg_len - 1)))) / 44100.0))
+
+    # 4. Decay time (-20 dB RMS drop after peak_idx)
+    win_ms = max(1, int(round(sr * 0.010)))
+    tail = samples[peak_idx:]
+    n_blocks = max(1, len(tail) // win_ms)
+    if n_blocks >= 2:
+        b_rms = [
+            math.sqrt(sum(x * x for x in tail[b * win_ms : (b + 1) * win_ms]) / win_ms + 1e-18)
+            for b in range(n_blocks)
+        ]
+        thresh_d = max(b_rms) * 0.10
+        decay_ms = len(tail) * 1000.0 / sr
+        for b_i, rv in enumerate(b_rms):
+            if rv <= thresh_d:
+                decay_ms = b_i * (win_ms * 1000.0 / sr)
+                break
+    else:
+        decay_ms = len(tail) * 1000.0 / sr
+
+    # 5. 12 log-mel band energies
+    log_denom = math.log1p(40.0)
+    mel_raw = [math.log1p(40.0 * p / p_sum) / log_denom for p in powers]
+    mel_12 = [
+        0.18 * mel_raw[max(0, i - 1)] + 0.64 * mel_raw[i] + 0.18 * mel_raw[min(11, i + 1)]
+        for i in range(12)
+    ]
+
+    # 6. 6 early-vs-late contrast deltas (zero-centered)
+    coarse_centers = _mel_edges_hz(6, 30.0, fmax)[1:-1]
+    split_pt = min(max(64, int(round(sr * 0.060))), max(64, n // 3))
+    if n >= 192 and split_pt < n - 32:
+        early_chunk = samples[: min(split_pt, 1024)]
+        late_chunk = samples[split_pt : min(n, split_pt + 2048)]
+        ep = [_goertzel_power(early_chunk, sr, f) for f in coarse_centers]
+        lp = [_goertzel_power(late_chunk, sr, f) for f in coarse_centers]
+        es, ls = sum(ep) + 1e-18, sum(lp) + 1e-18
+        delta_6 = [0.6 * math.tanh(2.5 * (lv / ls - ev / es)) for ev, lv in zip(ep, lp)]
+    else:
+        delta_6 = [0.0] * 6
+
+    # 7. 6-segment normalized RMS temporal envelope
+    seg_rms: list[float] = []
+    for i in range(6):
+        s0 = (i * n) // 6
+        s1 = max(s0 + 1, ((i + 1) * n) // 6)
+        chunk = samples[s0:s1]
+        seg_rms.append(math.sqrt(sum(x * x for x in chunk) / len(chunk) + 1e-18))
+    max_seg = max(seg_rms) + 1e-18
+    env_6 = [v / max_seg for v in seg_rms]
+
+    return rolloff_hz, flatness, zcr, decay_ms, mel_12, delta_6, env_6
+
+
 def _extract_features(path: Path) -> dict[str, Any]:
-    """Compute acoustic + filename features for a single audio file."""
+    """Compute acoustic + filename features (v1 + v2 40-D fingerprint) for a single audio file."""
     hints = _parse_filename_hints(path)
     samples, orig_sr, sr, ch, duration, is_np = _load_audio_mono(path)
 
@@ -449,13 +765,17 @@ def _extract_features(path: Path) -> dict[str, Any]:
         mid_ratio = float(pwr[(freqs >= 600) & (freqs < 2500)].sum() / total_p)
         high_ratio = float(pwr[freqs >= 2500].sum() / total_p)
 
+        rolloff_hz, flatness, zcr, decay_ms, mel_12, delta_6, env_6 = _compute_extra_features_np(
+            samples, sr, peak_idx, peak, freqs, pwr, total_p,
+        )
+
         # Autocorrelation pitch on downsampled window centered around peak energy (handles fade-ins!).
         step = max(1, sr // 8000)
         ds_all = samples[::step]
         ds_peak = min(len(ds_all) - 1, peak_idx // step) if len(ds_all) else 0
         w_start = max(0, min(max(0, len(ds_all) - 1600), ds_peak - 200))
         ds = ds_all[w_start : w_start + 1600].tolist()
-        f0_hz, tonality = _estimate_pitch_autocorr(ds, max(1, sr // step))
+        f0_hz, tonality = _estimate_pitch_autocorr(ds, max(1, sr // step), fmin=30.0, fmax=1000.0)
     else:
         n = len(samples)
         if n == 0:
@@ -494,12 +814,16 @@ def _extract_features(path: Path) -> dict[str, Any]:
         mid_ratio = band_p["mid"] / total_p
         high_ratio = band_p["high"] / total_p
 
+        rolloff_hz, flatness, zcr, decay_ms, mel_12, delta_6, env_6 = _compute_extra_features_stdlib(
+            samples, sr, peak_idx, peak, probe,
+        )
+
         step = max(1, sr // 8000)
         ds_all = samples[::step]
         ds_peak = min(len(ds_all) - 1, peak_idx // step) if ds_all else 0
         w_start = max(0, min(max(0, len(ds_all) - 1600), ds_peak - 200))
         ds = ds_all[w_start : w_start + 1600]
-        f0_hz, tonality = _estimate_pitch_autocorr(ds, max(1, sr // step))
+        f0_hz, tonality = _estimate_pitch_autocorr(ds, max(1, sr // step), fmin=30.0, fmax=1000.0)
 
     rms_dbfs = round(20.0 * math.log10(rms), 2) if rms > 1e-9 else -96.0
     peak_dbfs = round(20.0 * math.log10(peak), 2) if peak > 1e-9 else -96.0
@@ -515,22 +839,24 @@ def _extract_features(path: Path) -> dict[str, Any]:
     # Infer category acoustically if filename/folder didn't give one.
     category = hints["category"]
     if category is None:
-        if duration >= 2.2:
-            category = "pad" if attack_ms > 120.0 else "loop"
+        if duration >= 1.5 and attack_ms >= 100.0:
+            category = "pad"
+        elif duration >= 2.2:
+            category = "loop"
         elif sub_ratio >= 0.45 and duration >= 0.45 and tonality >= 0.6:
             category = "808"
         elif sub_ratio + low_mid_ratio >= 0.65 and attack_ms < 45.0 and duration < 0.8:
             category = "kick"
         elif high_ratio >= 0.50 and duration < 0.6:
             category = "hat"
-        elif crest_db >= 10.0 and duration < 0.7:
+        elif (crest_db >= 10.0 or (mid_ratio >= 0.25 and flatness >= 0.15)) and duration < 0.7 and high_ratio < 0.55 and sub_ratio < 0.35:
             category = "snare"
-        elif tonality >= 0.68:
+        elif tonality >= 0.65:
             category = "synth"
         else:
             category = "perc"
 
-    # Build unit-normalized 8-D acoustic similarity vector.
+    # Build unit-normalized legacy 8-D acoustic similarity vector (kept for v1 compat).
     raw_vec = [
         min(1.0, math.log1p(duration) / math.log1p(10.0)),
         min(1.0, math.log1p(max(0.0, centroid_hz)) / math.log1p(12000.0)),
@@ -541,8 +867,25 @@ def _extract_features(path: Path) -> dict[str, Any]:
         min(1.0, crest_db / 24.0),
         min(1.0, tonality),
     ]
-    norm = math.sqrt(sum(v * v for v in raw_vec)) or 1.0
-    vec = [round(v / norm, 5) for v in raw_vec]
+    vec = _l2_normalize(raw_vec)
+    vec_v2 = _build_feature_vec_v2(
+        mel_12=mel_12,
+        delta_6=delta_6,
+        env_6=env_6,
+        sub_ratio=sub_ratio,
+        low_mid_ratio=low_mid_ratio,
+        mid_ratio=mid_ratio,
+        high_ratio=high_ratio,
+        centroid_hz=centroid_hz,
+        rolloff_hz=rolloff_hz,
+        flatness=flatness,
+        zcr=zcr,
+        tonality=tonality,
+        crest_db=crest_db,
+        attack_ms=attack_ms,
+        decay_ms=decay_ms,
+        duration=duration,
+    )
 
     return {
         "path": str(path.resolve()),
@@ -556,6 +899,10 @@ def _extract_features(path: Path) -> dict[str, Any]:
         "peak_dbfs": peak_dbfs,
         "crest_db": crest_db,
         "centroid_hz": round(centroid_hz, 1),
+        "rolloff_hz": round(rolloff_hz, 1),
+        "flatness": round(flatness, 4),
+        "zcr": round(zcr, 5),
+        "decay_ms": round(decay_ms, 2),
         "sub_ratio": round(sub_ratio, 4),
         "low_mid_ratio": round(low_mid_ratio, 4),
         "mid_ratio": round(mid_ratio, 4),
@@ -567,7 +914,144 @@ def _extract_features(path: Path) -> dict[str, Any]:
         "key_scale": hints["key_scale"],
         "bpm": hints["bpm"],
         "feature_vec": vec,
+        "feature_vec_v2": vec_v2,
     }
+
+
+# ---------------------------------------------------------------------------
+# Optional Tier B: Local CLAP Embeddings (strictly lazy-imported!)
+# ---------------------------------------------------------------------------
+
+
+def detect_clap_capabilities() -> dict[str, Any]:
+    """Detect optional local CLAP embedding runtimes (`onnxruntime`, `transformers`+`torch`) without importing them."""
+    has_onnx = importlib.util.find_spec("onnxruntime") is not None
+    has_transformers = importlib.util.find_spec("transformers") is not None
+    has_torch = importlib.util.find_spec("torch") is not None
+    if has_onnx:
+        recommended = "onnx"
+    elif has_transformers and has_torch:
+        recommended = "transformers"
+    else:
+        recommended = "acoustic_40d"
+    return {
+        "onnxruntime_available": has_onnx,
+        "transformers_available": has_transformers,
+        "torch_available": has_torch,
+        "recommended_backend": recommended,
+        "default_model": _DEFAULT_CLAP_MODEL,
+    }
+
+
+def _encode_vec_blob(vec: list[float]) -> bytes:
+    return struct.pack(f"<{len(vec)}f", *(float(x) for x in vec))
+
+
+def _decode_vec_blob(raw: Any) -> list[float]:
+    if raw is None:
+        return []
+    if isinstance(raw, (bytes, bytearray, memoryview)):
+        buf = bytes(raw)
+        if len(buf) % 4 == 0 and len(buf) > 0:
+            n = len(buf) // 4
+            return list(struct.unpack(f"<{n}f", buf))
+        return json.loads(buf.decode("utf-8"))
+    if isinstance(raw, str):
+        return [float(x) for x in json.loads(raw)]
+    return [float(x) for x in raw]
+
+
+class _TransformersClapProvider:
+    """Lazy HuggingFace CLAP embedding provider (loaded only when explicitly requested and installed)."""
+
+    def __init__(self, model_name: str = _DEFAULT_CLAP_MODEL) -> None:
+        self.model_name = model_name
+        self._model: Any = None
+        self._processor: Any = None
+
+    def _ensure_loaded(self) -> None:
+        if self._model is not None:
+            return
+        from transformers import ClapModel, ClapProcessor
+
+        self._processor = ClapProcessor.from_pretrained(self.model_name)
+        self._model = ClapModel.from_pretrained(self.model_name)
+        self._model.eval()
+
+    def embed_audio(self, path: Path) -> list[float]:
+        import numpy as np
+        import torch
+
+        self._ensure_loaded()
+        samples, _orig_sr, sr, _ch, _dur, is_np = _load_audio_mono(path, max_seconds=10.0)
+        arr = np.asarray(samples, dtype=np.float32) if not is_np else samples.astype(np.float32, copy=False)
+        target_sr = 48000
+        if sr != target_sr and arr.size > 1:
+            n_out = max(1, int(round(arr.size * target_sr / sr)))
+            arr = np.interp(
+                np.linspace(0.0, arr.size - 1, n_out),
+                np.arange(arr.size),
+                arr,
+            ).astype(np.float32)
+        inputs = self._processor(audios=arr, sampling_rate=target_sr, return_tensors="pt")
+        with torch.no_grad():
+            feat = self._model.get_audio_features(**inputs)[0].cpu().numpy().tolist()
+        return _l2_normalize([float(x) for x in feat])
+
+    def embed_text(self, text: str) -> list[float]:
+        import torch
+
+        self._ensure_loaded()
+        inputs = self._processor(text=[text], return_tensors="pt", padding=True)
+        with torch.no_grad():
+            feat = self._model.get_text_features(**inputs)[0].cpu().numpy().tolist()
+        return _l2_normalize([float(x) for x in feat])
+
+
+def _resolve_clap_provider(clap_backend: str = "auto", clap_provider: Any = None) -> tuple[Any, str]:
+    """Resolve an optional CLAP provider or gracefully return `(None, 'acoustic_40d')`."""
+    if clap_backend not in {"auto", "onnx", "transformers", "none"}:
+        raise ValueError("clap_backend must be 'auto', 'onnx', 'transformers', or 'none'")
+    if clap_provider is not None:
+        return clap_provider, getattr(clap_provider, "backend_name", "custom")
+    if clap_backend == "none":
+        return None, "acoustic_40d"
+    caps = detect_clap_capabilities()
+    chosen = caps["recommended_backend"] if clap_backend == "auto" else clap_backend
+    if chosen == "transformers" and caps["transformers_available"] and caps["torch_available"]:
+        try:
+            return _TransformersClapProvider(), "transformers"
+        except Exception as exc:  # noqa: BLE001 - graceful fallback
+            log.info("CLAP transformers backend unavailable (%s); falling back to 40-D acoustic search", exc)
+    # ONNX CLAP requires local exported audio/text ONNX graphs via FLMCP_CLAP_ONNX_DIR or a custom provider.
+    return None, "acoustic_40d"
+
+
+_V2_SAMPLE_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("feature_vec_v2", "TEXT"),
+    ("rolloff_hz", "REAL"),
+    ("flatness", "REAL"),
+    ("zcr", "REAL"),
+    ("decay_ms", "REAL"),
+)
+
+
+def _migrate_db(conn: sqlite3.Connection) -> None:
+    """Safely upgrade existing v1 sample index databases in place with v2 columns & CLAP table."""
+    cols = {row["name"] for row in conn.execute("PRAGMA table_info(samples)")}
+    for col_name, col_type in _V2_SAMPLE_COLUMNS:
+        if col_name not in cols:
+            conn.execute(f"ALTER TABLE samples ADD COLUMN {col_name} {col_type}")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS clap_embeddings (
+            path TEXT PRIMARY KEY,
+            model TEXT NOT NULL,
+            dim INTEGER NOT NULL,
+            vec BLOB NOT NULL
+        )
+        """
+    )
 
 
 def _open_db(db_path: Path | None = None, *, read_only: bool = False) -> sqlite3.Connection:
@@ -609,10 +1093,16 @@ def _open_db(db_path: Path | None = None, *, read_only: bool = False) -> sqlite3
                 root_midi INTEGER,
                 key_scale TEXT,
                 bpm REAL,
-                feature_vec TEXT NOT NULL
+                feature_vec TEXT NOT NULL,
+                feature_vec_v2 TEXT,
+                rolloff_hz REAL,
+                flatness REAL,
+                zcr REAL,
+                decay_ms REAL
             )
             """
         )
+        _migrate_db(conn)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_samples_cat ON samples(category)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_samples_root ON samples(root_note)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_samples_bpm ON samples(bpm)")
@@ -628,10 +1118,15 @@ def index_samples(
     db_path: Path | None = None,
     max_files: int = 5000,
     prune_missing: bool = True,
+    compute_clap: bool = False,
+    clap_backend: str = "auto",
+    clap_provider: Any = None,
 ) -> dict[str, Any]:
-    """Incrementally scan sample folders into the local SQLite semantic sample index."""
+    """Incrementally scan sample folders into the local SQLite semantic sample index (v2 40-D + optional CLAP)."""
     if max_files < 1:
         raise ValueError("max_files must be >= 1")
+    if clap_backend not in {"auto", "onnx", "transformers", "none"}:
+        raise ValueError("clap_backend must be 'auto', 'onnx', 'transformers', or 'none'")
     if folders:
         roots = [Path(f).expanduser().resolve() for f in folders]
         missing = [str(r) for r in roots if not r.is_dir()]
@@ -645,17 +1140,27 @@ def index_samples(
                 "error": "No FL Studio sample directories found automatically; pass `folders=[...]` explicitly.",
             }
 
+    provider: Any = None
+    clap_backend_used = "acoustic_40d"
+    if compute_clap or clap_provider is not None:
+        provider, clap_backend_used = _resolve_clap_provider(clap_backend, clap_provider)
+
     target_db = db_path or paths.sample_index_db_path()
     conn = _open_db(target_db)
-    indexed = updated = skipped = errors = removed = 0
+    indexed = updated = skipped = errors = removed = clap_indexed = 0
     seen_paths: set[str] = set()
     sample_errors: list[dict[str, str]] = []
 
     try:
         existing = {
-            row["path"]: (row["mtime_ns"], row["size_bytes"])
-            for row in conn.execute("SELECT path, mtime_ns, size_bytes FROM samples")
+            row["path"]: (row["mtime_ns"], row["size_bytes"], row["feature_vec_v2"] is not None)
+            for row in conn.execute("SELECT path, mtime_ns, size_bytes, feature_vec_v2 FROM samples")
         }
+        existing_clap = (
+            {row["path"] for row in conn.execute("SELECT path FROM clap_embeddings")}
+            if provider is not None
+            else set()
+        )
         analyzed = 0
         for root in roots:
             for dirpath, _dirnames, filenames in os.walk(root):
@@ -672,40 +1177,61 @@ def index_samples(
                     key = str(p.resolve())
                     seen_paths.add(key)
                     prev = existing.get(key)
-                    if prev is not None and prev == (st.st_mtime_ns, st.st_size):
+                    needs_acoustic = prev is None or prev[0] != st.st_mtime_ns or prev[1] != st.st_size or not prev[2]
+                    needs_clap = provider is not None and (needs_acoustic or key not in existing_clap)
+                    if not needs_acoustic and not needs_clap:
                         skipped += 1
                         continue
                     analyzed += 1
-                    try:
-                        feat = _extract_features(p)
-                    except Exception as exc:
-                        errors += 1
-                        if len(sample_errors) < 10:
-                            sample_errors.append({"path": key, "error": str(exc)})
-                        continue
-                    conn.execute(
-                        """
-                        INSERT OR REPLACE INTO samples (
-                            path, mtime_ns, size_bytes, filename, folder, category,
-                            duration_sec, sample_rate, channels, rms_dbfs, peak_dbfs,
-                            crest_db, centroid_hz, sub_ratio, low_mid_ratio, mid_ratio,
-                            high_ratio, attack_ms, tonality, root_note, root_midi,
-                            key_scale, bpm, feature_vec
-                        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                        """,
-                        (
-                            feat["path"], st.st_mtime_ns, st.st_size, feat["filename"], feat["folder"],
-                            feat["category"], feat["duration_sec"], feat["sample_rate"], feat["channels"],
-                            feat["rms_dbfs"], feat["peak_dbfs"], feat["crest_db"], feat["centroid_hz"],
-                            feat["sub_ratio"], feat["low_mid_ratio"], feat["mid_ratio"], feat["high_ratio"],
-                            feat["attack_ms"], feat["tonality"], feat["root_note"], feat["root_midi"],
-                            feat["key_scale"], feat["bpm"], json.dumps(feat["feature_vec"], allow_nan=False),
-                        ),
-                    )
-                    if prev is None:
-                        indexed += 1
+                    if needs_acoustic:
+                        try:
+                            feat = _extract_features(p)
+                        except Exception as exc:
+                            errors += 1
+                            if len(sample_errors) < 10:
+                                sample_errors.append({"path": key, "error": str(exc)})
+                            continue
+                        conn.execute(
+                            """
+                            INSERT OR REPLACE INTO samples (
+                                path, mtime_ns, size_bytes, filename, folder, category,
+                                duration_sec, sample_rate, channels, rms_dbfs, peak_dbfs,
+                                crest_db, centroid_hz, sub_ratio, low_mid_ratio, mid_ratio,
+                                high_ratio, attack_ms, tonality, root_note, root_midi,
+                                key_scale, bpm, feature_vec,
+                                feature_vec_v2, rolloff_hz, flatness, zcr, decay_ms
+                            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                            """,
+                            (
+                                feat["path"], st.st_mtime_ns, st.st_size, feat["filename"], feat["folder"],
+                                feat["category"], feat["duration_sec"], feat["sample_rate"], feat["channels"],
+                                feat["rms_dbfs"], feat["peak_dbfs"], feat["crest_db"], feat["centroid_hz"],
+                                feat["sub_ratio"], feat["low_mid_ratio"], feat["mid_ratio"], feat["high_ratio"],
+                                feat["attack_ms"], feat["tonality"], feat["root_note"], feat["root_midi"],
+                                feat["key_scale"], feat["bpm"], json.dumps(feat["feature_vec"], allow_nan=False),
+                                json.dumps(feat["feature_vec_v2"], allow_nan=False),
+                                feat["rolloff_hz"], feat["flatness"], feat["zcr"], feat["decay_ms"],
+                            ),
+                        )
+                        if prev is None:
+                            indexed += 1
+                        else:
+                            updated += 1
                     else:
-                        updated += 1
+                        skipped += 1
+
+                    if needs_clap and provider is not None:
+                        try:
+                            cvec = _l2_normalize([float(x) for x in provider.embed_audio(p)])
+                            if cvec:
+                                model_id = str(getattr(provider, "model_name", _DEFAULT_CLAP_MODEL))
+                                conn.execute(
+                                    "INSERT OR REPLACE INTO clap_embeddings (path, model, dim, vec) VALUES (?,?,?,?)",
+                                    (key, model_id, len(cvec), _encode_vec_blob(cvec)),
+                                )
+                                clap_indexed += 1
+                        except Exception as exc:  # noqa: BLE001 - optional CLAP failure never blocks indexing
+                            log.info("CLAP audio embedding failed for %s: %s", key, exc)
                 if analyzed >= max_files:
                     break
 
@@ -713,6 +1239,7 @@ def index_samples(
             for old_path in list(existing):
                 if old_path not in seen_paths and not Path(old_path).exists():
                     conn.execute("DELETE FROM samples WHERE path = ?", (old_path,))
+                    conn.execute("DELETE FROM clap_embeddings WHERE path = ?", (old_path,))
                     removed += 1
 
         conn.commit()
@@ -736,11 +1263,372 @@ def index_samples(
         "errors": errors,
         "sample_errors": sample_errors,
         "categories": cat_counts,
+        "clap_backend": clap_backend_used,
+        "clap_indexed": clap_indexed,
     }
 
 
 def _cosine(a: list[float], b: list[float]) -> float:
     return sum(x * y for x, y in zip(a, b))
+
+
+# ---------------------------------------------------------------------------
+# Acoustic-Semantic Descriptor Ontology (AI Crate Digger 2.0)
+# ---------------------------------------------------------------------------
+
+_TOKEN_SYNONYMS: dict[str, str] = {
+    "hi-hat": "hihat",
+    "hi_hat": "hihat",
+    "hats": "hihat",
+    "hh": "hihat",
+    "chh": "hihat",
+    "ohh": "hihat",
+    "lo-fi": "lofi",
+    "lo_fi": "lofi",
+    "sub-bass": "sub",
+    "subbass": "sub",
+    "808s": "808",
+    "kicks": "kick",
+    "bd": "kick",
+    "bassdrum": "kick",
+    "snares": "snare",
+    "snr": "snare",
+    "sd": "snare",
+    "claps": "clap",
+    "pads": "pad",
+    "leads": "lead",
+    "synths": "synth",
+    "vocals": "vocal",
+    "voice": "vocal",
+    "chords": "chord",
+    "loops": "loop",
+    "breaks": "loop",
+    "percs": "perc",
+    "percussion": "perc",
+    "cymbals": "cymbal",
+    "shakers": "shaker",
+    "crisp": "crispy",
+    "sub-heavy": "subby",
+    "bass-heavy": "subby",
+    "lowend": "sub",
+    "atmospheric": "ambient",
+    "atmo": "ambient",
+    "reverby": "wet",
+    "washed": "wet",
+    "overdriven": "distorted",
+    "fuzzy": "distorted",
+    "grit": "gritty",
+    "crunch": "crunchy",
+    "tape": "vintage",
+    "retro": "vintage",
+    "oldschool": "vintage",
+    "warmth": "warm",
+    "punch": "punchy",
+    "snappy": "punchy",
+    "knocking": "punchy",
+    "thumpy": "punchy",
+    "plucked": "pluck",
+    "plucky": "pluck",
+    "melodic": "tonal",
+    "pitched": "tonal",
+    "pure": "clean",
+    "glassy": "bright",
+    "sparkly": "bright",
+    "shimmery": "airy",
+    "tinny": "metallic",
+    "sizzly": "crispy",
+    "sizzling": "crispy",
+    "muffled": "dark",
+    "muddy": "dark",
+    "deepest": "deep",
+    "boomy": "deep",
+    "sustained": "long",
+    "evolving": "slow",
+    "swell": "slow",
+    "swelling": "slow",
+    "staccato": "short",
+    "quick": "short",
+    "fast": "short",
+    "snare-like": "snare",
+}
+
+# Maps normalized semantic producer descriptors & instrument archetypes to signed
+# weights over `_perceptual_profile(row)` keys.
+SEMANTIC_DESCRIPTOR_WEIGHTS: dict[str, dict[str, float]] = {
+    # --- Low-end & 808 / Bass descriptors ---
+    "deep": {"sub": 1.4, "dark": 0.8, "sustain": 0.4, "high": -1.0, "bright": -0.6},
+    "sub": {"sub": 1.6, "dark": 0.6, "tonal": 0.4, "high": -1.1, "mid": -0.5},
+    "subby": {"sub": 1.7, "dark": 0.7, "tonal": 0.4, "high": -1.1, "mid": -0.5},
+    "808": {"arch_808": 2.4, "sub": 1.2, "sustain": 0.9, "tonal": 0.6, "short": -0.9, "high": -1.0, "noisy": -0.7},
+    "bass": {"arch_808": 1.2, "sub": 1.3, "low_mid": 0.6, "tonal": 0.7, "sustain": 0.5, "high": -1.0, "noisy": -0.6},
+    "reese": {"sub": 1.0, "low_mid": 0.9, "sustain": 0.8, "long": 0.6, "dark": 0.6, "high": -0.8},
+    "fat": {"sub": 0.8, "low_mid": 0.8, "warm": 0.6, "saturated": 0.4, "high": -0.5},
+    "thick": {"sub": 0.7, "low_mid": 0.9, "warm": 0.6, "saturated": 0.5, "high": -0.5},
+    "heavy": {"sub": 1.0, "low_mid": 0.6, "punchy": 0.6, "high": -0.6},
+    # --- Kick / Transient / Punch descriptors ---
+    "kick": {"arch_kick": 2.4, "sub": 0.7, "low_mid": 0.9, "short": 0.9, "tight": 0.9, "punchy": 0.8, "sustain": -1.1, "high": -0.9, "slow_attack": -1.0},
+    "punchy": {"punchy": 1.4, "fast_attack": 0.9, "tight": 0.7, "short": 0.5, "slow_attack": -1.2, "sustain": -0.5},
+    "dry": {"dry": 1.2, "tight": 1.0, "short": 0.7, "fast_attack": 0.5, "sustain": -0.9, "slow_attack": -0.9, "long": -0.8},
+    "tight": {"tight": 1.4, "short": 0.9, "fast_attack": 0.6, "sustain": -1.0, "long": -0.9, "slow_attack": -0.8},
+    "short": {"short": 1.4, "tight": 0.7, "long": -1.2, "sustain": -0.9, "slow_attack": -0.6},
+    "hard": {"punchy": 1.1, "fast_attack": 0.8, "saturated": 0.5, "slow_attack": -0.9},
+    # --- Snare / Dusty / Vintage / Lo-Fi descriptors ---
+    "snare": {"arch_snare": 2.5, "mid": 1.1, "noisy": 1.0, "short": 0.8, "fast_attack": 0.6, "sub": -1.1, "ultra_high": -0.7, "slow_attack": -0.9},
+    "dusty": {"dusty": 1.6, "mid": 0.9, "noisy": 0.8, "warm": 0.5, "ultra_high": -0.9, "sub": -0.7, "clean": -0.6},
+    "vintage": {"dusty": 1.2, "warm": 0.9, "mid": 0.8, "noisy": 0.5, "ultra_high": -0.9, "high": -0.6},
+    "lofi": {"dusty": 1.5, "warm": 0.8, "mid": 0.8, "noisy": 0.7, "ultra_high": -1.0, "high": -0.7},
+    "vinyl": {"dusty": 1.3, "noisy": 0.9, "mid": 0.7, "warm": 0.5, "ultra_high": -0.8},
+    "warm": {"warm": 1.3, "dark": 0.6, "low_mid": 0.5, "ultra_high": -1.0, "high": -0.8},
+    "analog": {"warm": 1.0, "low_mid": 0.6, "saturated": 0.5, "ultra_high": -0.6},
+    "gritty": {"noisy": 0.9, "dusty": 0.8, "saturated": 0.7, "mid": 0.5, "clean": -0.7},
+    "raw": {"noisy": 0.7, "punchy": 0.5, "dusty": 0.6, "clean": -0.4},
+    "crunchy": {"noisy": 0.9, "mid": 0.7, "saturated": 0.7, "dusty": 0.6},
+    "clap": {"arch_snare": 1.5, "mid": 1.0, "high": 0.5, "noisy": 1.1, "short": 0.8, "sub": -1.1},
+    "perc": {"short": 0.9, "fast_attack": 0.8, "punchy": 0.7, "mid": 0.6, "long": -0.8},
+    "rim": {"short": 1.1, "fast_attack": 0.9, "mid": 0.9, "tight": 0.9, "sub": -0.9},
+    "tom": {"low_mid": 1.1, "short": 0.8, "punchy": 0.7, "tonal": 0.5, "high": -0.7},
+    # --- Hi-Hat / Bright / Crispy / Metallic descriptors ---
+    "hat": {"arch_hat": 2.5, "ultra_high": 1.5, "high": 1.3, "short": 0.9, "noisy": 0.7, "sub": -1.2, "low_mid": -1.0},
+    "hihat": {"arch_hat": 2.5, "ultra_high": 1.5, "high": 1.3, "short": 0.9, "noisy": 0.7, "sub": -1.2, "low_mid": -1.0},
+    "cymbal": {"arch_hat": 1.8, "ultra_high": 1.4, "high": 1.3, "noisy": 0.8, "sub": -1.2},
+    "shaker": {"arch_hat": 1.5, "high": 1.2, "ultra_high": 1.0, "noisy": 1.0, "sub": -1.1},
+    "crispy": {"ultra_high": 1.4, "high": 1.2, "bright": 0.9, "fast_attack": 0.6, "short": 0.6, "noisy": 0.5, "dark": -0.9, "sub": -0.8},
+    "bright": {"bright": 1.4, "high": 0.9, "dark": -1.2, "sub": -0.7},
+    "metallic": {"ultra_high": 1.4, "high": 1.2, "bright": 0.8, "noisy": 0.7, "short": 0.5, "sub": -1.0, "warm": -0.7},
+    "airy": {"high": 1.1, "ultra_high": 0.9, "bright": 0.8, "sub": -0.8},
+    "harsh": {"high": 1.1, "bright": 1.0, "noisy": 0.8, "warm": -0.8},
+    "thin": {"high": 0.8, "mid": 0.5, "sub": -1.1, "low_mid": -0.7},
+    # --- Pad / Ambient / Dark / Lush / Slow descriptors ---
+    "pad": {"arch_pad": 2.5, "slow_attack": 1.4, "long": 1.3, "sustain": 1.1, "tonal": 0.7, "short": -1.2, "fast_attack": -1.0},
+    "dark": {"dark": 1.4, "warm": 0.7, "bright": -1.2, "high": -1.0, "ultra_high": -1.0},
+    "lush": {"sustain": 1.2, "long": 1.1, "slow_attack": 1.1, "tonal": 0.8, "warm": 0.5, "short": -1.0, "noisy": -0.7},
+    "ambient": {"slow_attack": 1.3, "long": 1.3, "sustain": 1.1, "wet": 1.0, "short": -1.2, "fast_attack": -0.9},
+    "slow": {"slow_attack": 1.5, "long": 1.1, "sustain": 0.9, "fast_attack": -1.2, "short": -1.0},
+    "long": {"long": 1.5, "sustain": 1.1, "short": -1.3, "tight": -0.9},
+    "wet": {"wet": 1.2, "sustain": 1.0, "long": 0.8, "slow_attack": 0.6, "dry": -1.0, "tight": -0.8},
+    "soft": {"slow_attack": 0.9, "warm": 0.7, "tonal": 0.5, "punchy": -0.8, "noisy": -0.6},
+    "mellow": {"warm": 0.9, "dark": 0.7, "tonal": 0.6, "sustain": 0.5, "harsh": -0.5, "high": -0.7},
+    "smooth": {"tonal": 0.8, "clean": 0.7, "sustain": 0.6, "noisy": -0.8},
+    "strings": {"arch_pad": 1.8, "slow_attack": 1.1, "long": 1.1, "tonal": 0.9, "sustain": 0.9},
+    "drone": {"arch_pad": 1.6, "long": 1.4, "sustain": 1.2, "dark": 0.6, "short": -1.1},
+    "texture": {"long": 1.1, "sustain": 0.9, "slow_attack": 0.8, "noisy": 0.4},
+    # --- Synth / Lead / Tonal / Clean / Harmonic descriptors ---
+    "lead": {"arch_lead": 2.4, "tonal": 1.2, "clean": 1.1, "bright": 0.8, "fast_attack": 0.6, "sub": -1.0, "noisy": -1.1, "slow_attack": -0.8},
+    "synth": {"arch_lead": 2.0, "tonal": 1.2, "clean": 1.0, "bright": 0.6, "noisy": -1.0, "sub": -0.6},
+    "tonal": {"tonal": 1.6, "clean": 1.1, "noisy": -1.3},
+    "clean": {"clean": 1.5, "tonal": 1.2, "noisy": -1.3, "dusty": -0.8},
+    "harmonic": {"tonal": 1.4, "clean": 1.2, "bright": 0.5, "noisy": -1.2, "sub": -0.5},
+    "chord": {"tonal": 1.1, "clean": 0.8, "sustain": 0.7, "mid": 0.5, "noisy": -0.9},
+    "keys": {"arch_lead": 1.2, "tonal": 1.2, "clean": 0.9, "fast_attack": 0.6, "mid": 0.5, "noisy": -0.9},
+    "piano": {"arch_lead": 1.2, "tonal": 1.2, "clean": 1.0, "fast_attack": 0.7, "mid": 0.5, "noisy": -0.9},
+    "bell": {"arch_lead": 1.2, "tonal": 1.1, "bright": 1.0, "clean": 0.9, "fast_attack": 0.7, "sub": -0.9},
+    "pluck": {"arch_lead": 1.1, "tonal": 1.1, "fast_attack": 1.0, "short": 0.7, "tight": 0.7, "noisy": -0.8},
+    # --- Misc / Production descriptors ---
+    "vocal": {"mid": 1.1, "tonal": 0.9, "sub": -0.9, "ultra_high": -0.7},
+    "vox": {"mid": 1.1, "tonal": 0.9, "sub": -0.9, "ultra_high": -0.7},
+    "loop": {"long": 1.2, "fast_attack": 0.5, "short": -1.1},
+    "distorted": {"saturated": 1.2, "noisy": 0.6, "mid": 0.5, "clean": -0.9},
+    "saturated": {"saturated": 1.2, "warm": 0.6, "low_mid": 0.5, "clean": -0.6},
+    "wide": {"sustain": 0.6, "long": 0.5, "tonal": 0.4},
+    "mono": {"sub": 0.5, "tight": 0.5, "dry": 0.5},
+    "fx": {"long": 0.8, "noisy": 0.6},
+    "riser": {"long": 1.2, "slow_attack": 1.2, "bright": 0.5},
+    "impact": {"sub": 1.0, "long": 1.0, "punchy": 0.8, "fast_attack": 0.7},
+}
+
+
+def _row_get(row: sqlite3.Row, key: str, default: Any = None) -> Any:
+    try:
+        val = row[key]
+        return default if val is None else val
+    except (IndexError, KeyError):
+        return default
+
+
+def _perceptual_profile(row: sqlite3.Row) -> dict[str, float]:
+    """Compute normalized `[0, 1]` perceptual acoustic & archetype features for a sample row."""
+    dur = float(row["duration_sec"])
+    centroid = float(row["centroid_hz"])
+    sub_r = float(row["sub_ratio"])
+    lm_r = float(row["low_mid_ratio"])
+    mid_r = float(row["mid_ratio"])
+    hi_r = float(row["high_ratio"])
+    crest = float(row["crest_db"])
+    attack = float(row["attack_ms"])
+    tonal_raw = float(row["tonality"])
+    cat = str(row["category"]).lower()
+
+    # Safely degrade when reading legacy unmigrated v1 rows.
+    rolloff = float(_row_get(row, "rolloff_hz", min(11000.0, centroid * 1.8)))
+    flat_raw = _row_get(row, "flatness", None)
+    if flat_raw is None:
+        # Estimate flatness cleanly for legacy v1 rows from tonality & band spread.
+        flatness = max(0.0, min(1.0, (1.0 - tonal_raw) * (0.45 + 0.55 * (mid_r + hi_r))))
+    else:
+        flatness = max(0.0, min(1.0, float(flat_raw)))
+    decay_raw = _row_get(row, "decay_ms", None)
+    decay_ms = float(decay_raw) if decay_raw is not None else max(40.0, dur * 650.0)
+
+    sub = min(1.0, sub_r / 0.65)
+    low_mid = min(1.0, lm_r / 0.55)
+    mid = min(1.0, mid_r / 0.55)
+    high = min(1.0, hi_r / 0.55)
+
+    bright = min(
+        1.0,
+        max(0.0, (math.log1p(max(0.0, centroid)) - math.log1p(320.0)) / (math.log1p(6500.0) - math.log1p(320.0))),
+    )
+    dark = 1.0 - bright
+    ultra_high = 0.5 * min(1.0, max(0.0, (rolloff - 3800.0) / 5000.0)) + 0.5 * min(1.0, hi_r / 0.60)
+    warm = max(0.0, min(1.0, (sub_r + lm_r + 0.55 * mid_r) * (1.0 - min(1.0, hi_r * 2.4))))
+    tonal = max(0.0, min(1.0, tonal_raw * (1.0 - 0.55 * flatness)))
+    noisy = max(0.0, min(1.0, 0.65 * flatness + 0.35 * (1.0 - tonal_raw)))
+    clean = max(0.0, min(1.0, tonal * (1.0 - flatness) * (1.0 - 0.35 * sub_r)))
+    dusty = max(
+        0.0,
+        min(1.0, (0.65 * mid + 0.35 * (1.0 - high)) * (0.35 + 0.65 * noisy) * max(0.0, 1.0 - sub)),
+    )
+
+    fast_attack = max(0.0, min(1.0, 1.0 - attack / 85.0))
+    slow_attack = max(0.0, min(1.0, (attack - 55.0) / 240.0))
+    punchy = min(1.0, crest / 15.0) * (1.0 if attack < 35.0 else max(0.15, 1.0 - attack / 220.0))
+    short = max(0.0, min(1.0, 1.0 - (dur - 0.12) / 0.85))
+    long_f = max(0.0, min(1.0, (dur - 0.60) / 1.60))
+    tight = max(0.0, min(1.0, 1.0 - (decay_ms - 60.0) / 360.0)) * fast_attack
+    sustain = max(0.0, min(1.0, (decay_ms - 220.0) / 950.0))
+    dry = tight * (0.45 + 0.55 * min(1.0, crest / 14.0))
+    wet = sustain * (0.35 + 0.65 * slow_attack)
+    saturated = max(0.0, min(1.0, (1.0 - min(1.0, crest / 18.0)) * (1.0 - 0.35 * hi_r)))
+
+    # Soft continuous acoustic instrument archetypes (work identically on opaque S001.wav filenames!).
+    arch_808 = (
+        0.38 * sub
+        + 0.26 * sustain
+        + 0.20 * tonal
+        + 0.16 * (1.0 - short)
+        - 0.25 * high
+        + (0.20 if cat == "808" else 0.0)
+    )
+    arch_kick = (
+        0.32 * min(1.0, (sub_r + lm_r) / 0.70)
+        + 0.26 * tight
+        + 0.22 * short
+        + 0.20 * fast_attack
+        - 0.30 * sustain
+        - 0.25 * high
+        + (0.20 if cat == "kick" else 0.0)
+    )
+    arch_hat = (
+        0.48 * ultra_high
+        + 0.27 * high
+        + 0.15 * short
+        + 0.10 * noisy
+        - 0.30 * sub
+        + (0.20 if cat == "hat" else 0.0)
+    )
+    arch_snare = (
+        0.32 * mid
+        + 0.26 * noisy
+        + 0.22 * short
+        + 0.12 * fast_attack
+        + 0.08 * (1.0 - ultra_high)
+        - 0.30 * sub
+        - 0.25 * ultra_high
+        + (0.20 if cat in ("snare", "clap") else 0.0)
+    )
+    arch_pad = (
+        0.38 * slow_attack
+        + 0.28 * long_f
+        + 0.20 * sustain
+        + 0.14 * tonal
+        - 0.25 * short
+        + (0.20 if cat == "pad" else 0.0)
+    )
+    arch_lead = (
+        0.34 * clean
+        + 0.26 * tonal
+        + 0.20 * bright
+        + 0.12 * fast_attack
+        + 0.08 * (1.0 - slow_attack)
+        - 0.30 * noisy
+        - 0.25 * sub
+        - 0.20 * slow_attack
+        + (0.20 if cat == "synth" else 0.0)
+    )
+
+    return {
+        "sub": sub,
+        "low_mid": low_mid,
+        "mid": mid,
+        "high": high,
+        "bright": bright,
+        "dark": dark,
+        "ultra_high": ultra_high,
+        "warm": warm,
+        "tonal": tonal,
+        "noisy": noisy,
+        "clean": clean,
+        "dusty": dusty,
+        "fast_attack": fast_attack,
+        "slow_attack": slow_attack,
+        "punchy": punchy,
+        "short": short,
+        "long": long_f,
+        "tight": tight,
+        "sustain": sustain,
+        "dry": dry,
+        "wet": wet,
+        "saturated": saturated,
+        "arch_808": max(0.0, min(1.2, arch_808)),
+        "arch_kick": max(0.0, min(1.2, arch_kick)),
+        "arch_hat": max(0.0, min(1.2, arch_hat)),
+        "arch_snare": max(0.0, min(1.2, arch_snare)),
+        "arch_pad": max(0.0, min(1.2, arch_pad)),
+        "arch_lead": max(0.0, min(1.2, arch_lead)),
+    }
+
+
+def _tokenize_query(query: str) -> tuple[list[str], list[str], list[str]]:
+    """Split a natural-language query into `(raw_words, semantic_tokens, literal_tokens)`."""
+    raw_words = [w for w in re.findall(r"[a-z0-9#\-_]+", query.casefold()) if w]
+    sem_tokens: list[str] = []
+    lit_tokens: list[str] = []
+    for raw in raw_words:
+        canon = _TOKEN_SYNONYMS.get(raw, raw)
+        if canon in SEMANTIC_DESCRIPTOR_WEIGHTS:
+            sem_tokens.append(canon)
+            continue
+        # Handle compound tokens like "hi_hat" or "sub-808".
+        parts = [p for p in re.split(r"[\-_]+", raw) if p]
+        if len(parts) > 1:
+            part_sems = [_TOKEN_SYNONYMS.get(p, p) for p in parts]
+            if all(ps in SEMANTIC_DESCRIPTOR_WEIGHTS for ps in part_sems):
+                sem_tokens.extend(part_sems)
+                continue
+        lit_tokens.append(raw)
+    return raw_words, sem_tokens, lit_tokens
+
+
+def _semantic_query_score(row: sqlite3.Row, sem_tokens: list[str]) -> float:
+    """Score how well a sample's acoustic profile matches a list of semantic descriptor tokens."""
+    if not sem_tokens:
+        return 0.0
+    prof = _perceptual_profile(row)
+    total = 0.0
+    weight_sum = 0.0
+    for tok in sem_tokens:
+        weights = SEMANTIC_DESCRIPTOR_WEIGHTS.get(tok)
+        if not weights:
+            continue
+        tok_score = 0.0
+        pos_norm = 0.0
+        for feat_name, w in weights.items():
+            tok_score += w * prof.get(feat_name, 0.0)
+            if w > 0:
+                pos_norm += w
+        total += tok_score / max(1.0, pos_norm)
+        weight_sum += 1.0
+    return total / max(1.0, weight_sum)
 
 
 def _character_score(row: sqlite3.Row, character: str) -> float:
@@ -759,6 +1647,9 @@ def _character_score(row: sqlite3.Row, character: str) -> float:
         return min(1.0, row["duration_sec"] / 4.0)
     if c == "tonal":
         return float(row["tonality"])
+    canon = _TOKEN_SYNONYMS.get(c, c)
+    if canon in SEMANTIC_DESCRIPTOR_WEIGHTS:
+        return max(0.0, _semantic_query_score(row, [canon]))
     return 0.0
 
 
@@ -776,12 +1667,20 @@ def search_samples(
     similar_to: str | None = None,
     limit: int = 20,
     db_path: Path | None = None,
+    semantic_mode: str = "auto",
+    clap_backend: str = "auto",
+    clap_provider: Any = None,
 ) -> dict[str, Any]:
-    """Search the local semantic sample index by text, category, pitch/key, BPM, character, or audio similarity."""
+    """Search the local semantic sample index by natural-language timbre, category, key, BPM, character, or audio similarity."""
     if limit < 1:
         raise ValueError("limit must be >= 1")
     if not math.isfinite(bpm_tolerance) or bpm_tolerance < 0:
         raise ValueError("bpm_tolerance must be finite and >= 0")
+    if semantic_mode not in {"auto", "acoustic", "clap", "literal"}:
+        raise ValueError("semantic_mode must be 'auto', 'acoustic', 'clap', or 'literal'")
+    if clap_backend not in {"auto", "onnx", "transformers", "none"}:
+        raise ValueError("clap_backend must be 'auto', 'onnx', 'transformers', or 'none'")
+
     target_db = db_path or paths.sample_index_db_path()
     if not target_db.is_file():
         return {
@@ -794,7 +1693,8 @@ def search_samples(
     if key and norm_key is None:
         raise ValueError(f"Could not parse musical key/note {key!r} (e.g. 'F#', 'C minor', 'Gb')")
 
-    anchor_vec: list[float] | None = None
+    anchor_vec_v1: list[float] | None = None
+    anchor_vec_v2: list[float] | None = None
     anchor_resolved: str | None = None
     if similar_to:
         anchor_path = Path(similar_to).expanduser().resolve()
@@ -802,7 +1702,8 @@ def search_samples(
         if not anchor_path.is_file():
             raise ValueError(f"similar_to file not found: {anchor_path}")
         anchor_feat = _extract_features(anchor_path)
-        anchor_vec = anchor_feat["feature_vec"]
+        anchor_vec_v1 = anchor_feat["feature_vec"]
+        anchor_vec_v2 = anchor_feat["feature_vec_v2"]
 
     where: list[str] = []
     params: list[Any] = []
@@ -823,22 +1724,42 @@ def search_samples(
     if where:
         sql += " WHERE " + " AND ".join(where)
 
+    raw_words, sem_tokens, lit_tokens = _tokenize_query(query)
     q_words = [w for w in query.strip().casefold().split() if w]
+
+    # Optional CLAP query text embedding (graceful fallback if unavailable).
+    clap_query_vec: list[float] | None = None
+    clap_rows: dict[str, list[float]] = {}
+    want_clap = bool(query.strip()) and semantic_mode in {"auto", "clap"} and (clap_provider is not None or clap_backend != "none")
+
     conn = _open_db(target_db, read_only=True)
     try:
         rows = conn.execute(sql, params).fetchall()
+        if want_clap and rows:
+            try:
+                has_clap_tbl = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='clap_embeddings'"
+                ).fetchone()
+                if has_clap_tbl:
+                    clap_raw = conn.execute("SELECT path, vec FROM clap_embeddings").fetchall()
+                    if clap_raw:
+                        provider, _backend_used = _resolve_clap_provider(clap_backend, clap_provider)
+                        if provider is not None:
+                            try:
+                                clap_query_vec = _l2_normalize([float(x) for x in provider.embed_text(query.strip())])
+                                clap_rows = {r["path"]: _decode_vec_blob(r["vec"]) for r in clap_raw}
+                            except Exception as exc:  # noqa: BLE001
+                                log.info("CLAP text query failed (%s); falling back to 40-D acoustic search", exc)
+            except sqlite3.Error:
+                pass
     finally:
         conn.close()
 
-    scored: list[tuple[float, dict[str, Any]]] = []
+    # Pre-filter by anchor exclusion and BPM before query matching.
+    eligible: list[tuple[sqlite3.Row, float, str]] = []
     for row in rows:
         if anchor_resolved and row["path"] == anchor_resolved:
             continue
-        haystack = f"{row['filename']} {row['folder']} {row['category']} {row['root_note'] or ''}".casefold()
-        if q_words and not all(w in haystack for w in q_words):
-            continue
-
-        # BPM match (supporting exact, half-time, and double-time).
         bpm_bonus = 0.0
         if bpm is not None:
             rbpm = row["bpm"]
@@ -851,13 +1772,75 @@ def search_samples(
             if best_diff > bpm_tolerance:
                 continue
             bpm_bonus = max(0.0, 1.0 - best_diff / max(1.0, bpm_tolerance))
+        haystack = f"{row['filename']} {row['folder']} {row['category']} {row['root_note'] or ''}".casefold()
+        eligible.append((row, bpm_bonus, haystack))
 
+    # Decide effective search strategy while preserving 100% literal precision on named packs.
+    effective_mode = semantic_mode
+    active_rows = eligible
+    if q_words:
+        if semantic_mode == "literal":
+            active_rows = [item for item in eligible if all(w in item[2] for w in q_words)]
+        elif semantic_mode == "auto":
+            if lit_tokens:
+                lit_matched = [item for item in eligible if all(w in item[2] for w in lit_tokens)]
+                if lit_matched:
+                    active_rows = lit_matched
+                    effective_mode = "hybrid" if sem_tokens else "literal"
+                else:
+                    # Fallback to full acoustic/CLAP semantic ranking when literal substring yields 0 matches!
+                    active_rows = eligible
+                    effective_mode = "clap" if clap_query_vec is not None else "acoustic"
+            elif sem_tokens:
+                active_rows = eligible
+                effective_mode = "clap" if clap_query_vec is not None else "acoustic"
+        elif semantic_mode == "clap":
+            effective_mode = "clap" if clap_query_vec is not None else "acoustic"
+        else:
+            effective_mode = "acoustic"
+
+    scored: list[tuple[float, dict[str, Any]]] = []
+    for row, bpm_bonus, haystack in active_rows:
         score = 1.0 + bpm_bonus
+
+        # Hybrid acoustic-semantic + literal filename bonus + optional CLAP cosine similarity.
+        sem_score: float | None = None
+        clap_sim: float | None = None
+        if q_words and effective_mode != "literal":
+            fn_hay = f"{row['filename']} {row['folder']}".casefold()
+            literal_hits = sum(1 for w in raw_words if w in fn_hay)
+            cat_hit = 1 if any(_TOKEN_SYNONYMS.get(w, w) == str(row["category"]).lower() for w in raw_words) else 0
+            filename_bonus = (0.55 * literal_hits / max(1, len(raw_words))) + (0.12 * cat_hit)
+            if sem_tokens:
+                sem_score = _semantic_query_score(row, sem_tokens)
+                score += sem_score * 2.4 + filename_bonus
+            else:
+                score += filename_bonus
+            if clap_query_vec is not None and row["path"] in clap_rows:
+                cvec = clap_rows[row["path"]]
+                if len(cvec) == len(clap_query_vec):
+                    clap_sim = round(_cosine(clap_query_vec, cvec), 4)
+                    score += clap_sim * (2.6 if semantic_mode == "clap" else 1.8)
+        elif q_words:
+            fn_hay = f"{row['filename']} {row['folder']}".casefold()
+            exact_hits = sum(1 for w in q_words if w in fn_hay)
+            score += 0.35 * (exact_hits / max(1, len(q_words)))
+
         sim: float | None = None
-        if anchor_vec is not None:
-            vec = json.loads(row["feature_vec"])
-            sim = round(_cosine(anchor_vec, vec), 4)
-            score = sim * 2.0 + bpm_bonus * 0.3
+        if anchor_vec_v1 is not None:
+            v1_sim = _cosine(anchor_vec_v1, json.loads(row["feature_vec"]))
+            raw_v2 = _row_get(row, "feature_vec_v2", None)
+            if raw_v2 and anchor_vec_v2 is not None:
+                v2_vec = json.loads(raw_v2) if isinstance(raw_v2, str) else list(raw_v2)
+                if len(v2_vec) == len(anchor_vec_v2):
+                    v2_sim = _cosine(anchor_vec_v2, v2_vec)
+                    sim = round(0.85 * v2_sim + 0.15 * v1_sim, 4)
+                else:
+                    sim = round(v1_sim, 4)
+            else:
+                sim = round(v1_sim, 4)
+            score = sim * 2.0 + bpm_bonus * 0.3 + (sem_score * 0.6 if sem_score is not None else 0.0)
+
         if character:
             score += _character_score(row, character) * 1.5
 
@@ -876,8 +1859,19 @@ def search_samples(
             "rms_dbfs": row["rms_dbfs"],
             "score": round(score, 4),
         }
+        rolloff_v = _row_get(row, "rolloff_hz", None)
+        if rolloff_v is not None:
+            item["rolloff_hz"] = rolloff_v
+        flat_v = _row_get(row, "flatness", None)
+        if flat_v is not None:
+            item["flatness"] = flat_v
+        decay_v = _row_get(row, "decay_ms", None)
+        if decay_v is not None:
+            item["decay_ms"] = decay_v
         if sim is not None:
             item["similarity"] = sim
+        if clap_sim is not None:
+            item["clap_similarity"] = clap_sim
         scored.append((score, item))
 
     scored.sort(key=lambda pair: (-pair[0], pair[1]["filename"]))
@@ -885,6 +1879,7 @@ def search_samples(
     return {
         "ok": True,
         "db_path": str(target_db),
+        "search_mode": effective_mode,
         "total_matches": len(scored),
         "returned": len(results),
         "results": results,
