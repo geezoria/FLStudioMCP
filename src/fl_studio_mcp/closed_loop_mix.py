@@ -1565,7 +1565,8 @@ def _plan_multitrack_iteration(
     actions.extend(planned_gain[k] for k in sorted(planned_gain))
 
     # 6. Master True-Peak Ceiling & LUFS Guard
-    tp = float(_pick_float(measured, "true_peak_dbtp", default=-3.0) or -3.0)
+    _tp_raw = _pick_float(measured, "true_peak_dbtp", default=-3.0)
+    tp = float(_tp_raw) if _tp_raw is not None else -3.0
     lufs = float(_pick_float(measured, "integrated_lufs", default=-14.0) or -14.0)
     cur_master_db = float(_pick_float(measured, "master_gain_db", default=0.0) or 0.0)
     cur_lim_db = _pick_float(measured, "limiter_ceiling_db")
@@ -1710,7 +1711,8 @@ def converge_multitrack_mix(
 
     base_score = float(base_scored["score"])
     base_mask = float(_pick_float(base_meas, "overall_masking_db", "kick_bass_masking_db", default=0.0) or 0.0)
-    base_tp = float(_pick_float(base_meas, "true_peak_dbtp", default=-3.0) or -3.0)
+    _base_tp_raw = _pick_float(base_meas, "true_peak_dbtp", default=-3.0)
+    base_tp = float(_base_tp_raw) if _base_tp_raw is not None else -3.0
 
     best_meas = base_meas
     best_scored = base_scored

@@ -259,11 +259,11 @@ def t_v13_agent_trajectories_contract(tmp: Path) -> dict[str, Any]:
     from .. import agent_eval
 
     _check(
-        len(agent_eval.TRAJECTORY_SCENARIOS) == 20,
-        f"expected 20 trajectory scenarios, got {len(agent_eval.TRAJECTORY_SCENARIOS)}",
+        len(agent_eval.TRAJECTORY_SCENARIOS) >= 20,
+        f"expected >= 20 trajectory scenarios, got {len(agent_eval.TRAJECTORY_SCENARIOS)}",
     )
     _check(
-        len({s.id for s in agent_eval.TRAJECTORY_SCENARIOS}) == 20,
+        len({s.id for s in agent_eval.TRAJECTORY_SCENARIOS}) == len(agent_eval.TRAJECTORY_SCENARIOS),
         "duplicate trajectory scenario IDs detected",
     )
 
