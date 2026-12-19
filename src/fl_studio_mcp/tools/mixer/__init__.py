@@ -7,6 +7,7 @@ import time
 from typing import Any, Callable
 
 from ... import (
+    closed_loop_mix,
     ears_pro,
     fx_chains,
     fx_intents,
@@ -85,7 +86,7 @@ from ._helpers import (
 
 log = logging.getLogger(__name__)
 
-# Canonical 51-tool registration order matching the modularized tools/mixer package.
+# Canonical 52-tool registration order matching the modularized tools/mixer package.
 _TOOL_ORDER: tuple[str, ...] = (
     "mixer_count",
     "mixer_track_info",
@@ -138,11 +139,12 @@ _TOOL_ORDER: tuple[str, ...] = (
     "mixer_vocal_chain",
     "mixer_vocal_balance",
     "mixer_critique_mix",
+    "mixer_converge_mix",
 )
 
 
 def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
-    """Register all 51 mixer tools in their exact canonical order."""
+    """Register all 52 mixer tools in their exact canonical order."""
     refs: dict[str, Callable[..., Any]] = {}
     collector = _DeferredRegistrar(refs=refs)
     _core.register(collector, refs=refs)
@@ -223,6 +225,7 @@ __all__ = [
     "_watch_peaks",
     "_wav_bytes_sampwidth",
     "_write_pcm16_wav_bytes",
+    "closed_loop_mix",
     "ears_pro",
     "fx_chains",
     "fx_intents",

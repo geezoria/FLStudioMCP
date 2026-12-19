@@ -55,6 +55,7 @@ EXPECTED_PROJECT_TOOLS = (
     "project_style_dna",
     "project_sync_status",
     "project_sync_handoff",
+    "project_flp_preview",
 )
 
 
@@ -136,9 +137,9 @@ def test_tools_project_is_package_with_submodules_under_600_loc():
         assert loc < 600, f"{py_file.name} has {loc} LOC (must be < 600)"
 
 
-def test_project_registers_exact_35_tools_in_canonical_order():
+def test_project_registers_exact_36_tools_in_canonical_order():
     reg = _register_project()
-    assert len(reg.order) == 35
+    assert len(reg.order) == 36
     assert tuple(reg.order) == EXPECTED_PROJECT_TOOLS
     assert tuple(project_tools._TOOL_ORDER) == EXPECTED_PROJECT_TOOLS
 
@@ -219,6 +220,7 @@ def test_packages_export_all_legacy_symbols():
         "flp_transaction",
         "flp_builder",
         "flp_parser",
+        "flp_preview",
         "flp_writer",
         "flp_automation",
         "midi_to_flp",

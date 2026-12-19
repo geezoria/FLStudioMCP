@@ -42,6 +42,15 @@ audio = [
 gui = [
     "dearpygui>=1.9",
 ]
+vst = [
+    "pedalboard>=0.9",
+]
+neural = [
+    "onnxruntime>=1.16",
+]
+stems = [
+    "audio-separator>=0.20",
+]
 # Polyphonic transcription via Spotify Basic Pitch (chords / full-mix content).
 # These are the runtime deps Basic Pitch needs, all of which install cleanly on
 # Python 3.10–3.12. Basic Pitch ITSELF must be installed separately with

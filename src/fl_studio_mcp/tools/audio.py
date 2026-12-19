@@ -837,6 +837,10 @@ def register(tools: ToolRegistrar) -> None:
             bool,
             Field(description="If True (default) and using default folders, remove deleted files from the SQLite index."),
         ] = True,
+        compute_clap: Annotated[
+            bool,
+            Field(description="If True, also compute optional local CLAP neural embeddings for natural-language semantic search when a local CLAP runtime (`onnxruntime`/`transformers`/`torch`) is available (default False; degrades cleanly to 40-D acoustic vectors)."),
+        ] = False,
         background: Annotated[
             bool,
             Field(description="If True, run sample indexing asynchronously in a background job and return `{ok, background, job_id, status}` immediately; poll with `fl_job_status` / `fl_job_result` (default False)."),
@@ -847,10 +851,10 @@ def register(tools: ToolRegistrar) -> None:
 
         Extracts category (`kick`, `808`, `snare`, `clap`, `hat`, `perc`, `loop`, `vox`, `pad`,
         `synth`, `fx`), duration, root pitch/key, BPM, brightness (centroid Hz), punch (crest dB),
-        sub energy ratio, and an 8-D acoustic similarity vector. WAV files index with pure stdlib;
-        FLAC/OGG/MP3 use optional `[audio]` packages. Pass `background=True` for large sample
-        libraries to avoid blocking. Pair with `audio_search_samples`, `audio_build_kit`, and
-        `project_flp_build`.
+        sub energy ratio, a 40-D multi-scale timbral fingerprint, and optional local CLAP embeddings
+        (`compute_clap=True`). WAV files index with pure stdlib; FLAC/OGG/MP3 use optional `[audio]`
+        packages. Pass `background=True` for large sample libraries to avoid blocking. Pair with
+        `audio_search_samples`, `audio_build_kit`, and `project_flp_build`.
         """
         from .. import paths
 
@@ -864,6 +868,7 @@ def register(tools: ToolRegistrar) -> None:
             return _call_cancellable(
                 index_samples, check_cancelled,
                 folders=folders, max_files=max_files, prune_missing=prune_missing,
+                compute_clap=compute_clap,
             )
 
         return _run_maybe_background(
@@ -913,18 +918,24 @@ def register(tools: ToolRegistrar) -> None:
         ] = None,
         similar_to: Annotated[
             str | None,
-            Field(description="Optional path to a reference WAV/audio sample; ranks indexed samples by 8-D acoustic cosine similarity to that sound."),
+            Field(description="Optional path to a reference WAV/audio sample; ranks indexed samples by multi-scale acoustic cosine similarity to that sound."),
         ] = None,
+        semantic_mode: Annotated[
+            Literal["auto", "acoustic", "clap", "literal"],
+            Field(description="Natural-language query matching mode: `'auto'` (default: CLAP if indexed, else 40-D acoustic-adjective + literal fusion), `'acoustic'` (40-D timbral descriptor query), `'clap'` (CLAP embeddings with fallback), or `'literal'` (filename/folder token substring matching only)."),
+        ] = "auto",
         limit: Annotated[
             int,
             Field(description="Maximum matching samples to return (default 20, >= 1)."),
         ] = 20,
     ) -> dict[str, Any]:
-        """Search the indexed local sample library by category, musical key/root note, BPM, tonal character, text, or acoustic similarity to a reference sample.
+        """Search the indexed local sample library by category, musical key/root note, BPM, tonal character, natural-language timbre (`semantic_mode`), or acoustic similarity to a reference sample.
 
-        Run `audio_index_samples` once first to populate the local SQLite index. Returned file
-        paths can be passed directly into `project_flp_build` (`channels[].sample_path`) or
-        `audio_slice`. Runs completely offline without FL Studio open.
+        Run `audio_index_samples` once first to populate the local SQLite index. Supports
+        AI Crate Digger 2.0 natural-language queries (e.g. `'dusty vintage snare'`,
+        `'deep subby 808'`) via 40-D acoustic descriptors or optional CLAP embeddings. Returned
+        file paths can be passed directly into `project_flp_build` (`channels[].sample_path`)
+        or `audio_slice`. Runs completely offline without FL Studio open.
         """
         from ..sample_library import search_samples
 
@@ -939,6 +950,7 @@ def register(tools: ToolRegistrar) -> None:
             duration_min=duration_min,
             duration_max=duration_max,
             similar_to=similar_to,
+            semantic_mode=semantic_mode,
             limit=limit,
         )
 
@@ -953,12 +965,12 @@ def register(tools: ToolRegistrar) -> None:
             Field(description="Optional destination directory where `vocals.wav`, `drums.wav`, `bass.wav`, and `other.wav` will be written (overwrites existing stems in that directory). Omit to write into `<stem>_stems` beside the source file."),
         ] = None,
         backend: Annotated[
-            Literal["auto", "demucs", "dsp"],
-            Field(description="Separation backend: 'auto' (Demucs neural model with Apple Silicon MPS / CUDA / CPU if installed, otherwise built-in zero-download DSP), 'demucs' (neural 4-stem separation), or 'dsp' (fast built-in STFT HPSS + Mid/Side + LR4 crossover)."),
+            Literal["auto", "bs_roformer", "demucs", "dsp"],
+            Field(description="Separation backend: `'auto'` (BS-Roformer -> Demucs MPS/CUDA/CPU -> built-in DSP), `'bs_roformer'` (high-SDR neural separation via `audio-separator`), `'demucs'` (neural 4-stem separation), or `'dsp'` (fast built-in STFT HPSS + Mid/Side + LR4 crossover)."),
         ] = "auto",
         model: Annotated[
             str,
-            Field(description="Demucs model name when `backend` uses Demucs (default `'htdemucs'`; e.g. `'htdemucs_ft'`, `'mdx_extra'`). Ignored by `'dsp'`."),
+            Field(description="Neural model name when `backend` uses BS-Roformer or Demucs (default `'htdemucs'`; e.g. `'htdemucs_ft'`, `'mdx_extra'`, or a `.ckpt`/`.onnx` BS-Roformer checkpoint). Ignored by `'dsp'`."),
         ] = "htdemucs",
         device: Annotated[
             Literal["auto", "mps", "cuda", "cpu"],
@@ -1025,12 +1037,12 @@ def register(tools: ToolRegistrar) -> None:
             Field(description="Optional project tempo override in BPM; omit to use the detected tempo: the source mix's, else the drum stem's, else the style default (reported as `musical_analysis.bpm_source`: 'source_mix', 'drum_stem' or 'style_default')."),
         ] = None,
         backend: Annotated[
-            Literal["auto", "demucs", "dsp"],
-            Field(description="Stem separation backend: 'auto' (Demucs MPS/CUDA/CPU if installed, else built-in DSP), 'demucs', or 'dsp'."),
+            Literal["auto", "bs_roformer", "demucs", "dsp"],
+            Field(description="Stem separation backend: `'auto'` (BS-Roformer -> Demucs MPS/CUDA/CPU -> built-in DSP), `'bs_roformer'`, `'demucs'`, or `'dsp'`."),
         ] = "auto",
         include_bass: Annotated[
             bool,
-            Field(description="If True (default), analyze the separated melodic stem's key/harmony and synthesize a kick-locked 808 bassline pattern with slides."),
+            Field(description="If True (default), analyze the separated melodic/bass stem and include a bassline/808 pattern with slides."),
         ] = True,
         include_drums: Annotated[
             bool,
@@ -1039,6 +1051,18 @@ def register(tools: ToolRegistrar) -> None:
         use_transcribed_drums: Annotated[
             bool,
             Field(description="If True (default), transcribe the separated drum stem's real Kick/Snare/Hi-Hat hits and groove swing instead of using a static style grid (falls back to the style grid when fewer than 2 hits are detected)."),
+        ] = True,
+        transcribe_bass: Annotated[
+            bool,
+            Field(description="If True (default), transcribe real bass MIDI notes & pitch-glide slides from the separated `bass` stem via `stem_transcription.transcribe_bass_stem` instead of generating a synthetic root-only bassline."),
+        ] = True,
+        transcribe_chords: Annotated[
+            bool,
+            Field(description="If True (default), transcribe voice-led MIDI chords and optional top-voice melody from the separated `other` stem via `stem_transcription.transcribe_harmonic_stem`."),
+        ] = True,
+        extract_groove: Annotated[
+            bool,
+            Field(description="If True (default), extract micro-timing groove offsets and swing from the separated `drums` stem and apply them to compiled MIDI patterns."),
         ] = True,
         synthesize_oneshots: Annotated[
             bool,
@@ -1098,6 +1122,9 @@ def register(tools: ToolRegistrar) -> None:
                 include_bass=include_bass,
                 include_drums=include_drums,
                 use_transcribed_drums=use_transcribed_drums,
+                transcribe_bass=transcribe_bass,
+                transcribe_chords=transcribe_chords,
+                extract_groove=extract_groove,
                 synthesize_oneshots=synthesize_oneshots,
                 patch_mine_808=patch_mine_808,
                 bars=bars,
@@ -1489,4 +1516,128 @@ def register(tools: ToolRegistrar) -> None:
             bpm=bpm,
             expected_key=expected_key,
             genre=genre,
+        )
+
+    @tools.read("Transcribe Bass Stem to MIDI")
+    def audio_transcribe_bass(
+        audio_path: Annotated[
+            str,
+            Field(description="Path to an isolated bass or 808 stem audio file (WAV, FLAC, OGG, MP3; e.g. `bass.wav` from `audio_separate_stems`)."),
+        ],
+        bpm: Annotated[
+            float | None,
+            Field(description="Optional tempo override in BPM (20..350) used to map note times into project bars; omit to estimate from audio."),
+        ] = None,
+        key: Annotated[
+            str | None,
+            Field(description="Optional musical key hint (e.g. `'C minor'`, `'F#m'`, `'G major'`) used to break half-semitone pitch rounding ties into the scale."),
+        ] = None,
+        include_slides: Annotated[
+            bool,
+            Field(description="If True (default), detect sustained pitch glides (>= 1.5 semitones) and emit native FL Studio Piano Roll `slide=True` notes."),
+        ] = True,
+        min_note_sec: Annotated[
+            float,
+            Field(description="Minimum note duration in seconds (0.02..2.0, default 0.08) to suppress short tracking blips."),
+        ] = 0.08,
+        beats_per_bar: Annotated[
+            float,
+            Field(description="Quarter-note beats per bar for meter alignment (1.0..16.0, default 4.0)."),
+        ] = 4.0,
+    ) -> dict[str, Any]:
+        """Transcribe an isolated bass or 808 audio stem into FL-ready MIDI notes (MIDI 21..64) with automatic pitch-glide slide note detection.
+
+        Band-limits the signal below 320 Hz, tracks fundamental pitch via YIN (28–260 Hz) with
+        median smoothing and octave-jump sanity checks, segments legato transitions and RMS
+        re-articulations, and emits native `slide=True` notes on sustained glides. Runs offline
+        without FL Studio; requires `[audio]` (`numpy`, `scipy`). Feed returned `notes` directly
+        to `piano_roll_add_notes` or `project_flp_build`.
+        """
+        from .. import stem_transcription
+
+        guarded = path_guard.guard_path(audio_path, mode="read", purpose="bass stem audio", allow_missing=True)
+        return stem_transcription.transcribe_bass_stem(
+            guarded,
+            bpm=bpm,
+            key=key,
+            include_slides=include_slides,
+            min_note_sec=min_note_sec,
+            beats_per_bar=beats_per_bar,
+        )
+
+    @tools.read("Transcribe Chords & Lead Melody")
+    def audio_transcribe_chords(
+        audio_path: Annotated[
+            str,
+            Field(description="Path to a harmonic audio stem (`other.wav`, keys, pads, guitar, or synth audio file: WAV/FLAC/OGG/MP3)."),
+        ],
+        bpm: Annotated[
+            float | None,
+            Field(description="Optional tempo override in BPM (20..350) used for bar/beat chord windowing; omit to estimate from audio."),
+        ] = None,
+        beats_per_chord: Annotated[
+            float,
+            Field(description="Analysis window length per chord slot in beats (0.5..32.0, default 4.0 = 1 chord per bar in 4/4)."),
+        ] = 4.0,
+        extract_melody: Annotated[
+            bool,
+            Field(description="If True (default), also extract top-voice lead melody MIDI notes (`melody_notes`) alongside `chord_notes`."),
+        ] = True,
+        beats_per_bar: Annotated[
+            float,
+            Field(description="Quarter-note beats per bar for meter alignment (1.0..16.0, default 4.0)."),
+        ] = 4.0,
+    ) -> dict[str, Any]:
+        """Recognize chords (`major`, `minor`, `maj7`, `min7`, `dom7`, `sus2`, `sus4`, `dim`), voice-led MIDI `chord_notes`, and optional top-voice `melody_notes` from a harmonic stem.
+
+        Uses stereo-incoherent 12-bin chromagrams (55–2200 Hz) so wide stereo pads never phase-cancel,
+        merges consecutive identical chords, applies minimal voice leading, and tracks optional top-voice
+        melodies (using Basic Pitch if installed, else harmonic salience). Runs offline without FL Studio;
+        requires `[audio]` (`numpy`, `scipy`). Feed `chord_notes`/`melody_notes` to `piano_roll_add_notes`.
+        """
+        from .. import stem_transcription
+
+        guarded = path_guard.guard_path(audio_path, mode="read", purpose="harmonic stem audio", allow_missing=True)
+        return stem_transcription.transcribe_harmonic_stem(
+            guarded,
+            bpm=bpm,
+            beats_per_chord=beats_per_chord,
+            extract_melody=extract_melody,
+            beats_per_bar=beats_per_bar,
+        )
+
+    @tools.read("Extract Micro-Timing Groove")
+    def audio_extract_groove(
+        audio_path: Annotated[
+            str,
+            Field(description="Path to a drum, breakbeat, or percussion audio file (WAV, FLAC, OGG, MP3) to extract micro-timing groove from."),
+        ],
+        bpm: Annotated[
+            float | None,
+            Field(description="Optional tempo override in BPM (20..350) for grid alignment; omit to estimate from audio."),
+        ] = None,
+        grid_steps: Annotated[
+            Literal[8, 12, 16, 24, 32],
+            Field(description="Quantization groove grid steps per bar: `8`, `12` (triplets), `16` (16th notes, default), `24`, or `32`."),
+        ] = 16,
+        beats_per_bar: Annotated[
+            float,
+            Field(description="Quarter-note beats per bar for meter alignment (1.0..16.0, default 4.0)."),
+        ] = 4.0,
+    ) -> dict[str, Any]:
+        """Extract per-step micro-timing offsets (`offset_ms`, `offset_fraction`), velocity profile, and swing percentage (`swing_pct`) from a drum or percussion audio file.
+
+        Detects broadband transient onsets, refines leading edges to 1 ms, maps hits to `grid_steps`,
+        and returns a `groove_template` (including `source_notes`) ready to feed directly into
+        `gen_transfer_groove` / `compose_context.transfer_groove` so MIDI basslines and chords lock
+        to a live breakbeat's pocket. Runs offline without FL Studio; requires `[audio]` (`numpy`, `scipy`).
+        """
+        from .. import stem_transcription
+
+        guarded = path_guard.guard_path(audio_path, mode="read", purpose="drum/percussion audio", allow_missing=True)
+        return stem_transcription.extract_audio_groove(
+            guarded,
+            bpm=bpm,
+            grid_steps=int(grid_steps),
+            beats_per_bar=beats_per_bar,
         )

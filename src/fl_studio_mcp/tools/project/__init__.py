@@ -13,6 +13,7 @@ from ... import (
     flp_automation,
     flp_builder,
     flp_parser,
+    flp_preview,
     flp_transaction,
     flp_writer,
     job_manager,
@@ -62,7 +63,7 @@ _TX_MANAGER = flp_transaction.default_manager(
     persist_pending=state_store.env_requests_persistence(),
 )
 
-# Canonical 35-tool registration order matching the modularized tools/project package.
+# Canonical 36-tool registration order matching the modularized tools/project package.
 _TOOL_ORDER: tuple[str, ...] = (
     "project_inspect_flp",
     "project_audit_flp",
@@ -99,6 +100,7 @@ _TOOL_ORDER: tuple[str, ...] = (
     "project_style_dna",
     "project_sync_status",
     "project_sync_handoff",
+    "project_flp_preview",
 )
 
 
@@ -275,6 +277,7 @@ __all__ = [
     "flp_automation",
     "flp_builder",
     "flp_parser",
+    "flp_preview",
     "flp_transaction",
     "flp_writer",
     "get_client",

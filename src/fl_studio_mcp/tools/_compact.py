@@ -1,7 +1,7 @@
 """Compact domain router tools (default `FLMCP_TOOLSETS=compact`).
 
-Collapses the full 278-tool catalog into 11 domain router tools plus the 4 core
-discovery tools (15 tools total, ~7k tokens instead of ~109k — >93% smaller), while preserving
+Collapses the full 287-tool catalog into 11 domain router tools plus the 4 core
+discovery tools (15 tools total, ~7k tokens instead of ~115k — >93% smaller), while preserving
 strict Pydantic argument validation, canonical parameter aliasing, self-healing error messages,
 JSON Schema `enum` discovery, accurate MCP annotations, `ToolError` reporting, rich MCP media
 attachments, and session action journaling.
@@ -59,6 +59,7 @@ _FLP_TOOL_NAMES = frozenset({
     "project_flp_arrange",
     "project_flp_build",
     "project_flp_add_automation",
+    "project_flp_preview",
     "project_midi_to_flp",
     "project_arrange_song",
     "project_tx_begin",
@@ -200,7 +201,7 @@ ROUTER_DEFS: tuple[RouterDef, ...] = (
         purpose=(
             "Control Mixer faders (dB/norm), pan, mute/solo/arm, stereo sep, 3-band EQ (Hz/dB), "
             "routing/sends, FX slots/`.fst` loading, meters, Mix Doctor, live loopback (`listen`, "
-            "`compare_masking`), reference matching/unmasking (`auto_match_reference`, `auto_unmask`), "
+            "`compare_masking`), closed-loop mixing (`converge_mix`, `auto_match_reference`, `auto_unmask`), "
             "`balance`, `bounce_stems`, `vocal_chain`/`vocal_balance`, gain staging, bulk/organize, "
             "FX intents/chains, sidechain/sends, `fit_eq2_master`, sections, and checkpoints."
         ),
@@ -222,9 +223,10 @@ ROUTER_DEFS: tuple[RouterDef, ...] = (
         name="fl_plugins",
         title="Inspect and Edit Plugins and Presets",
         purpose=(
-            "Search plugins/`.fst` presets, map controls (`map_controls`), shape sound (`shape_sound`), "
-            "snapshot/mutate/morph patches (`patch_morph`, `variations`), read/set params (norm/real units), "
-            "step presets, mine patches (`patch_mine_*`), inspect FPC pads, and show editors."
+            "Search plugins/`.fst` presets, map controls (`map_controls`), shape/design sound "
+            "(`shape_sound`, `design_to_target`), snapshot/mutate/morph patches (`patch_morph`, "
+            "`variations`), read/set params (norm/real units), step presets, mine patches "
+            "(`patch_mine_*`), inspect FPC pads, and show editors."
         ),
         when_to_use=(
             "Use for loaded generator/FX params and preset search. Use `fl_mixer` (`load_effect`, "
@@ -244,20 +246,20 @@ ROUTER_DEFS: tuple[RouterDef, ...] = (
         title="Edit Piano Roll Notes and MIDI Files",
         purpose=(
             "Read, add, filter-edit, delete, clear, quantize, transpose, humanize, and duplicate "
-            "Piano Roll notes (slide/porta/color/per-note props), set timeline selections, and "
-            "import/export `.mid` and `.fsc` scores."
+            "Piano Roll notes (slide/porta/color/per-note props), set timeline selections, "
+            "import/export `.mid`/`.fsc` scores, and build/simulate/install FL 2026 VFX & Piano Roll scripts (`script_*`)."
         ),
         when_to_use=(
-            "Use for note-level Piano Roll I/O and `.mid`/`.fsc` files. Use `fl_compose` for theory "
-            "generators, `fl_channels` for step grids, and `fl_audio` for mic/audio transcription."
+            "Use for note-level Piano Roll I/O, `.mid`/`.fsc` files, and FL 2026 scripts. Use `fl_compose` "
+            "for theory generators, `fl_channels` for step grids, and `fl_audio` for audio transcription."
         ),
         behavior=(
             "Runs via FL's `ComposeWithLLM` script (auto-triggered on Windows; shortcut/queue on macOS). "
-            "`status`/`read` are read-only; note edits accept `channel` (0-based) and `pattern` (1-based)."
+            "`status`/`read`/`script_list`/`script_generate` are read-only; `script_install` defaults `dry_run=true`."
         ),
         args_hint="JSON args; times/durations in bars, pitches MIDI 0..127, `channel` 0-based, `pattern` 1-based.",
         groups=("piano_roll",),
-        prefixes=("piano_roll_",),
+        prefixes=("piano_roll_", "fl_"),
         selector=lambda s: s.group == "piano_roll",
     ),
     RouterDef(
@@ -307,8 +309,8 @@ ROUTER_DEFS: tuple[RouterDef, ...] = (
         purpose=(
             "Capture live loopback (WASAPI / CoreAudio Tap), measure BS.1770 loudness/reference diffs, "
             "separate 4 stems (`separate_stems`), compile remix FLPs (`remix_to_flp`), build kits "
-            "(`build_kit`), extract structure, match acapellas, analyze/slice files, index/search samples, "
-            "synth one-shots, transcribe drums/voice, and run DnB flips."
+            "(`build_kit`), extract structure/groove (`extract_groove`), match acapellas, analyze/slice, "
+            "index/search samples, synth one-shots, transcribe drums/bass/chords/voice, and DnB flips."
         ),
         when_to_use=(
             "Use for audio files, stems, remix FLPs, loudness/reference diffs, raw capture, sample search, "
@@ -327,11 +329,10 @@ ROUTER_DEFS: tuple[RouterDef, ...] = (
         name="fl_flp",
         title="Compile, Edit, Version & Inspect .flp Files",
         purpose=(
-            "Inspect, audit, diff, arrange, and compile `.flp` files offline (`inspect_flp`, `audit_flp`, "
-            "`diff_flp`, `flp_arrange`, `flp_build`, `flp_add_automation`, `midi_to_flp`, `arrange_song`), "
-            "run versioned transactions (`tx_*`), diff/roll back versions (`versions`, `version_diff`, "
-            "`version_rollback`), coordinate Live/Disk sync (`sync_status`, `sync_handoff`), and manage "
-            "project memory and Producer Style DNA (`memory_get`, `memory_update`, `style_dna`)."
+            "Inspect, audit, diff, preview audio headlessly (`flp_preview`), arrange, and compile `.flp` "
+            "files offline (`flp_arrange`, `flp_build`, `flp_add_automation`, `midi_to_flp`, `arrange_song`), "
+            "run versioned transactions (`tx_*`), diff/roll back versions (`versions`, `version_*`), "
+            "sync Live/Disk (`sync_*`), and manage project memory and Style DNA (`memory_*`, `style_dna`)."
         ),
         when_to_use=(
             "Use for offline `.flp` compile/inspect/diff, versioned arrangement transactions, memory, "

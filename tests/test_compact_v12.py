@@ -92,7 +92,7 @@ def test_compact_15_tools_fl_flp_split_and_schema_budget(monkeypatch):
 
             flp_enum = flp_tool.input_schema["properties"]["action"]["enum"]
             proj_enum = proj_tool.input_schema["properties"]["action"]["enum"]
-            assert flp_enum[0] == "help" and len(flp_enum) - 1 == 21
+            assert flp_enum[0] == "help" and len(flp_enum) - 1 == 22
             assert proj_enum[0] == "help" and len(proj_enum) - 1 == 45
 
             # Offline FLP actions are exclusively advertised in fl_flp's schema enum, never fl_project's.

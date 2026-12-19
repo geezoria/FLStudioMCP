@@ -1032,20 +1032,67 @@ def cmd_uninstall(a: argparse.Namespace) -> int:
 
 
 def cmd_serve(a: argparse.Namespace) -> int:
-    from .server import DEFAULT_HTTP_HOST, DEFAULT_HTTP_PORT, main as serve
+    from . import http_auth
+    from .server import DEFAULT_HTTP_HOST, DEFAULT_HTTP_PORT, LOOPBACK_HOSTS, main as serve
 
     if not getattr(a, "http", False):
         serve()
         return 0
     host = a.http_host if a.http_host is not None else DEFAULT_HTTP_HOST
     port = a.http_port if a.http_port is not None else DEFAULT_HTTP_PORT
+    allow_remote = bool(getattr(a, "allow_remote", False))
+    token = getattr(a, "http_token", None)
+    allow_insecure_no_auth = bool(getattr(a, "allow_insecure_no_auth", False))
+
+    clean_host = host.strip().strip("[]").casefold()
+    is_loopback = clean_host in LOOPBACK_HOSTS
+    if allow_remote or is_loopback:
+        env_tok = os.environ.get(http_auth.HTTP_TOKEN_ENV, "").strip()
+        if token is not None:
+            if len(token.strip()) >= http_auth.DEFAULT_MIN_TOKEN_LENGTH:
+                print(
+                    f"fLMCP Streamable HTTP ({host}:{port}): bearer authentication enabled (--token).",
+                    file=sys.stderr,
+                )
+        elif env_tok:
+            print(
+                f"fLMCP Streamable HTTP ({host}:{port}): bearer authentication enabled "
+                f"({http_auth.HTTP_TOKEN_ENV}).",
+                file=sys.stderr,
+            )
+        elif allow_remote or not is_loopback:
+            if allow_insecure_no_auth:
+                print(
+                    f"fLMCP Streamable HTTP ({host}:{port}): WARNING authentication disabled "
+                    "(--allow-insecure-no-auth).",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    f"fLMCP Streamable HTTP ({host}:{port}): remote mode fail-closed — "
+                    f"auto-generating ephemeral bearer token (pass --token or set "
+                    f"{http_auth.HTTP_TOKEN_ENV} for a persistent token).",
+                    file=sys.stderr,
+                )
+        else:
+            print(
+                f"fLMCP Streamable HTTP ({host}:{port}): loopback-only with DNS-rebinding "
+                f"protection (pass --token or set {http_auth.HTTP_TOKEN_ENV} to require bearer auth).",
+                file=sys.stderr,
+            )
+
+    serve_kwargs: dict[str, Any] = {
+        "transport": "streamable-http",
+        "host": host,
+        "port": port,
+        "allow_remote": allow_remote,
+    }
+    if token is not None:
+        serve_kwargs["token"] = token
+    if allow_insecure_no_auth:
+        serve_kwargs["allow_insecure_no_auth"] = True
     try:
-        serve(
-            transport="streamable-http",
-            host=host,
-            port=port,
-            allow_remote=bool(getattr(a, "allow_remote", False)),
-        )
+        serve(**serve_kwargs)
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -1096,6 +1143,19 @@ def _add_serve_flags(target: argparse.ArgumentParser, *, suppress_defaults: bool
         action="store_true",
         default=d_bool,
         help="allow binding --http to a non-loopback host",
+    )
+    target.add_argument(
+        "--token",
+        dest="http_token",
+        metavar="TOKEN",
+        default=d_none,
+        help="bearer token for --http authentication (or set FLMCP_HTTP_TOKEN)",
+    )
+    target.add_argument(
+        "--allow-insecure-no-auth",
+        action="store_true",
+        default=d_bool,
+        help="explicitly disable bearer auth when binding --http with --allow-remote (unsafe)",
     )
 
 
@@ -1158,11 +1218,22 @@ def main(argv: list[str] | None = None) -> int | None:
     p.set_defaults(func=cmd_uninstall)
 
     a = parser.parse_args(argv)
-    has_http_opts = a.http_host is not None or a.http_port is not None or bool(a.allow_remote)
+    has_http_opts = (
+        a.http_host is not None
+        or a.http_port is not None
+        or bool(a.allow_remote)
+        or a.http_token is not None
+        or bool(a.allow_insecure_no_auth)
+    )
     if a.cmd not in (None, "serve") and (a.http or has_http_opts):
-        parser.error("--http, --host, --port, and --allow-remote only apply when serving MCP")
+        parser.error(
+            "--http, --host, --port, --allow-remote, --token, and --allow-insecure-no-auth "
+            "only apply when serving MCP"
+        )
     if a.cmd in (None, "serve") and not a.http and has_http_opts:
-        parser.error("--host, --port, and --allow-remote require --http")
+        parser.error(
+            "--host, --port, --allow-remote, --token, and --allow-insecure-no-auth require --http"
+        )
     if a.cmd == "doctor" and a.install_loopmidi and not a.fix:
         parser.error("--install-loopmidi requires doctor --fix")
     if a.cmd is None:

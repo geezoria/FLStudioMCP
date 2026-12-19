@@ -4,7 +4,7 @@
 
 | Component | Runs in | Role |
 | --- | --- | --- |
-| `flmcp` server (`src/fl_studio_mcp/`) | Your AI app, as a stdio subprocess | MCP SDK 2.x `MCPServer`: **15** default compact tools (11 domain routers including `fl_flp` + 4 discovery tools covering **278 capabilities**, or `FLMCP_TOOLSETS=all` for all **278** flat typed tools), **10 resources** (7 live `fl://*` views + `fl://profile` + `fl://telemetry` + the `ui://flmcp/session-console` MCP App), and **12 prompts** with `@mcp.completion()` argument completions. Serializes live FL calls via `fl_state_lock`, runs pure-offline work concurrently, enforces `path_guard`, persists server state under `state_store`, and talks to the bridge through files. |
+| `flmcp` server (`src/fl_studio_mcp/`) | Your AI app, as a stdio subprocess | MCP SDK 2.x `MCPServer`: **15** default compact tools (11 domain routers including `fl_flp` + 4 discovery tools covering **287 capabilities**, or `FLMCP_TOOLSETS=all` for all **287** flat typed tools), **10 resources** (7 live `fl://*` views + `fl://profile` + `fl://telemetry` + the `ui://flmcp/session-console` MCP App), and **12 prompts** with `@mcp.completion()` argument completions. Serializes live FL calls via `fl_state_lock`, runs pure-offline work concurrently, enforces `path_guard`, persists server state under `state_store`, and talks to the bridge through files. |
 | Controller bridge (`fl_bridge/device_FLStudioMCP.py`) | FL Studio, as a MIDI controller script | Reads commands, runs FL API calls on FL's main thread, writes responses and a heartbeat. |
 | Piano-roll script (`fl_bridge/piano_roll/ComposeWithLLM.pyscript`) | FL Studio's piano roll | The only place `flpianoroll` (add / delete / edit notes) is importable. |
 | CLI (`src/fl_studio_mcp/cli.py`) | Your terminal | `flmcp install / doctor / config / uninstall`. With no arguments it starts the server. |
@@ -211,8 +211,8 @@ and 80-byte playlist rows.
 - `tools/_toolsets.py` & `tools/_compact.py` — `FLMCP_TOOLSETS` /
   `FLMCP_DISABLE_TOOLS` selection. Default `compact` mode exposes **15 tools**
   (4 discovery tools `fl_ping`, `fl_list_toolsets`, `fl_search_tools`,
-  `fl_enable_toolsets` + 11 domain routers covering all **278 capabilities**).
-  Flat presets (`core` 56, `lean` 64, `mix` 82, `all` 278) or individual groups
+  `fl_enable_toolsets` + 11 domain routers covering all **287 capabilities**).
+  Flat presets (`core` 56, `lean` 64, `mix` 83, `all` 287) or individual groups
   can be chosen at startup or loaded dynamically via `fl_enable_toolsets`
   (`tools/list_changed`).
 - `prompts.py` — **12 guided prompts** (`make_beat`, `write_chord_progression`,

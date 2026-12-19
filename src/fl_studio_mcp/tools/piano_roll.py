@@ -591,3 +591,248 @@ def register(tools: ToolRegistrar) -> None:
 
         path_guard.guard_path(path, mode="read", purpose="FL score", allow_missing=True)
         return fsc_scores.read_fsc(path)
+
+    @tools.read("List FL 2026 Script Templates & Installed Scripts")
+    def fl_script_list(
+        kind: Annotated[
+            Literal["vfx", "piano_roll"] | None,
+            Field(description="Optional filter: `'vfx'` (FL 2026 Patcher VFX Scripts), `'piano_roll'` (Piano Roll `.pyscript` scripts), or None (default) to list both."),
+        ] = None,
+        include_installed: Annotated[
+            bool,
+            Field(description="If True (default), also scan FL Studio's user Piano Roll / VFX Scripts folders to list installed scripts."),
+        ] = True,
+        target_dir: Annotated[
+            str | None,
+            Field(description="Optional directory override to scan for installed scripts instead of FL Studio's default script folders."),
+        ] = None,
+    ) -> dict[str, Any]:
+        """List curated FL Studio 2026 Patcher VFX & Piano Roll script templates alongside scripts currently installed in FL Studio's user folders.
+
+        Returns template IDs, categories, descriptions, parameter schemas (defaults, min/max,
+        choices), and entrypoints (`createDialog`, `apply`, `onTriggerVoice`, `onTick`) so you
+        can generate and simulate scripts with `fl_script_generate` and safely install validated
+        `.pyscript` files with `fl_script_install`. Runs completely offline without FL Studio.
+        """
+        from .. import fl_script_studio
+
+        if target_dir is not None and target_dir != "":
+            path_guard.guard_path(target_dir, mode="read", purpose="script directory", allow_missing=True)
+        else:
+            target_dir = None
+
+        templates = fl_script_studio.list_script_templates(kind=kind)
+        installed = (
+            fl_script_studio.list_installed_fl_scripts(kind=kind, target_dir=target_dir)
+            if include_installed
+            else None
+        )
+        return {
+            "ok": True,
+            "kind": kind,
+            "template_count": len(templates),
+            "templates": templates,
+            "installed": installed,
+        }
+
+    @tools.read("Generate, Validate & Simulate FL 2026 Script")
+    def fl_script_generate(
+        template_id: Annotated[
+            str | None,
+            Field(description="Curated template ID from `fl_script_list` (e.g. `'vfx_euclidean_arp'`, `'pr_euclidean_rhythm'`, `'pr_bass_slide_generator'`; mutually exclusive with `code`)."),
+        ] = None,
+        code: Annotated[
+            str | None,
+            Field(description="Optional custom FL Studio Python script source to AST-audit and simulate offline (mutually exclusive with `template_id`)."),
+        ] = None,
+        kind: Annotated[
+            Literal["vfx", "piano_roll"] | None,
+            Field(description="Script runtime kind (`'vfx'` for Patcher VFX Script or `'piano_roll'` for Piano Roll `.pyscript`). Inferred from `template_id` when omitted; defaults to `'piano_roll'` for custom `code`."),
+        ] = None,
+        params: Annotated[
+            dict[str, Any] | None,
+            Field(description="Optional parameter overrides for `template_id` (discover valid parameter names and ranges via `fl_script_list`)."),
+        ] = None,
+        custom_name: Annotated[
+            str | None,
+            Field(description="Optional custom script display title embedded in `ScriptDialog(...)` and suggested filename when generating from `template_id`."),
+        ] = None,
+        simulate: Annotated[
+            bool,
+            Field(description="If True (default) and AST sandbox validation passes, execute the script offline against a faithful deterministic `flpianoroll` or `vfx` mock runtime."),
+        ] = True,
+        input_notes: Annotated[
+            list[dict[str, Any]] | None,
+            Field(description="Optional Piano Roll mock input notes (`[{midi, time, length, velocity?}]`) used when simulating a `'piano_roll'` script; omit for a built-in test chord phrase."),
+        ] = None,
+        trigger_voices: Annotated[
+            list[dict[str, Any]] | None,
+            Field(description="Optional Patcher VFX incoming voices (`[{note, velocity?, tick?, length?}]`) used when simulating a `'vfx'` script; omit for a built-in C-minor triad."),
+        ] = None,
+        form_values: Annotated[
+            dict[str, Any] | None,
+            Field(description="Optional ScriptDialog control overrides (`{control_name: value}`) passed into the offline simulation."),
+        ] = None,
+        ppq: Annotated[
+            int,
+            Field(description="Ticks per quarter note (24..960, default 96) for Piano Roll simulation."),
+        ] = 96,
+        ticks: Annotated[
+            int,
+            Field(description="Number of simulation ticks (1..2048, default 16) for Patcher VFX simulation."),
+        ] = 16,
+    ) -> dict[str, Any]:
+        """Generate an FL Studio 2026 Patcher VFX or Piano Roll `.pyscript` from a curated template (or audit custom Python code), run strict AST sandbox validation, and simulate deterministically offline.
+
+        Rejects dangerous imports (`os`, `sys`, `subprocess`, `socket`, etc.), reflection dunders,
+        and `eval`/`exec`/`open` before any simulation runs. When `simulate=True` (default),
+        executes the script inside a restricted mock `flpianoroll` or `vfx` runtime and returns
+        emitted notes/voices and detected dialog knobs. Pair with `fl_script_install` to save
+        validated scripts into FL Studio's script folders. Read-only; never writes files.
+        """
+        from .. import fl_script_studio
+
+        has_tpl = bool(template_id and str(template_id).strip())
+        has_code = code is not None
+        if has_tpl == has_code:
+            raise ValueError("Provide either `template_id` or custom `code`, not both.")
+
+        gen_meta: dict[str, Any] = {}
+        if has_tpl:
+            assert template_id is not None
+            gen = fl_script_studio.generate_fl_script(
+                template_id.strip(),
+                params=params,
+                custom_name=custom_name,
+            )
+            eff_kind = gen["kind"]
+            if kind is not None and kind != eff_kind:
+                raise ValueError(
+                    f"Template {template_id!r} has kind={eff_kind!r}, which conflicts with requested kind={kind!r}."
+                )
+            eff_code = gen["code"]
+            gen_meta = {
+                "template_id": gen["template_id"],
+                "name": gen["name"],
+                "filename_suggestion": gen["filename_suggestion"],
+                "params": gen["params"],
+            }
+        else:
+            assert code is not None
+            eff_kind = kind or "piano_roll"
+            eff_code = code
+            gen_meta = {
+                "template_id": None,
+                "name": custom_name or "Custom Script",
+                "filename_suggestion": None,
+                "params": None,
+            }
+
+        validation = fl_script_studio.validate_fl_script(eff_code, kind=eff_kind)
+        simulation: dict[str, Any] | None = None
+        if simulate and validation["ok"]:
+            if eff_kind == "piano_roll":
+                simulation = fl_script_studio.simulate_piano_roll_script(
+                    eff_code,
+                    input_notes=input_notes,
+                    form_values=form_values,
+                    ppq=ppq,
+                )
+            else:
+                simulation = fl_script_studio.simulate_vfx_script(
+                    eff_code,
+                    trigger_voices=trigger_voices,
+                    form_values=form_values,
+                    ticks=ticks,
+                )
+
+        overall_ok = bool(validation["ok"]) and (True if simulation is None else bool(simulation.get("ok")))
+        return {
+            "ok": overall_ok,
+            "kind": eff_kind,
+            **gen_meta,
+            "code": eff_code,
+            "validation": validation,
+            "simulation": simulation,
+        }
+
+    @tools.write("Install Validated FL 2026 Script", destructive=False)
+    def fl_script_install(
+        name: Annotated[
+            str,
+            Field(description="Target script filename or stem (e.g. `'My_Euclidean_Arp'` -> `My_Euclidean_Arp.pyscript`; rejects path separators, traversal, and protected built-in bridge files)."),
+        ],
+        code: Annotated[
+            str | None,
+            Field(description="Validated FL Studio Python script source to install (mutually exclusive with `template_id`)."),
+        ] = None,
+        template_id: Annotated[
+            str | None,
+            Field(description="Optional curated template ID from `fl_script_list` to generate and install directly (mutually exclusive with `code`)."),
+        ] = None,
+        params: Annotated[
+            dict[str, Any] | None,
+            Field(description="Optional parameter overrides when installing directly from `template_id`."),
+        ] = None,
+        kind: Annotated[
+            Literal["vfx", "piano_roll"] | None,
+            Field(description="Target script folder kind: `'piano_roll'` (FL Piano Roll scripts) or `'vfx'` (FL 2026 Patcher VFX Scripts). Inferred from `template_id` when omitted; defaults to `'piano_roll'` for custom `code`."),
+        ] = None,
+        target_dir: Annotated[
+            str | None,
+            Field(description="Optional destination directory override (confined and guarded via `path_guard`); omit to install into FL Studio's default user script folder for `kind`."),
+        ] = None,
+        overwrite: Annotated[
+            bool,
+            Field(description="If True, allow replacing an existing `.pyscript` file with the same name (still refuses protected `ComposeWithLLM.pyscript`); default False."),
+        ] = False,
+        dry_run: Annotated[
+            bool,
+            Field(description="If True (default), validate via AST sandbox and preview destination path/size without writing to disk; set False to install atomically."),
+        ] = True,
+    ) -> dict[str, Any]:
+        """Validate via strict AST sandbox and safely install an FL Studio 2026 Patcher VFX or Piano Roll `.pyscript` into FL Studio's user scripts folder.
+
+        Defaults to `dry_run=True` for safe preview. Enforces `fl_script_studio.validate_fl_script`
+        (blocking forbidden imports/calls/dunders), protects `ComposeWithLLM.pyscript` from
+        overwrite, confines destination filenames against traversal, and enforces `path_guard`
+        workspace rules before writing atomically with UTF-8 LF endings.
+        """
+        from .. import fl_script_studio
+
+        if target_dir is not None and target_dir != "":
+            path_guard.guard_path(target_dir, mode="write", purpose="script directory", allow_missing=True)
+        else:
+            target_dir = None
+
+        has_tpl = bool(template_id and str(template_id).strip())
+        has_code = code is not None
+        if has_tpl == has_code:
+            raise ValueError("Provide either `code` or `template_id`, not both.")
+
+        if has_tpl:
+            assert template_id is not None
+            gen = fl_script_studio.generate_fl_script(
+                template_id.strip(),
+                params=params,
+                custom_name=name,
+            )
+            eff_kind = gen["kind"]
+            if kind is not None and kind != eff_kind:
+                raise ValueError(
+                    f"Template {template_id!r} has kind={eff_kind!r}, which conflicts with requested kind={kind!r}."
+                )
+            eff_code = gen["code"]
+        else:
+            assert code is not None
+            eff_kind = kind or "piano_roll"
+            eff_code = code
+
+        return fl_script_studio.install_fl_script(
+            eff_code,
+            name=name,
+            kind=eff_kind,
+            target_dir=target_dir,
+            overwrite=overwrite,
+            dry_run=dry_run,
+        )

@@ -911,3 +911,552 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
         finally:
             if forwarder is not None:
                 forwarder.close()
+
+    @tools.write("Converge Multi-Track Mix Closed-Loop", destructive=True)
+    def mixer_converge_mix(
+        mode: Annotated[
+            Literal["full", "kick_bass", "vocal_pocket"],
+            Field(description="Closed-loop mix mode: `'full'` (all active role tracks + Master LUFS/True Peak), `'kick_bass'` (40–140 Hz kick/bass unmasking & mono correlation), or `'vocal_pocket'` (1.5–4 kHz instrumental pocket carving, 5–9 kHz de-essing, and vocal level balance)."),
+        ] = "full",
+        kick_track: Annotated[
+            int | None,
+            Field(description="Optional 1-based Mixer insert track index for Kick (auto-inferred from Mixer/Channel roles if omitted)."),
+        ] = None,
+        bass_track: Annotated[
+            int | None,
+            Field(description="Optional 1-based Mixer insert track index for 808/Bass (auto-inferred from Mixer/Channel roles if omitted)."),
+        ] = None,
+        vocal_track: Annotated[
+            int | None,
+            Field(description="Optional 1-based Mixer insert track index for Lead Vocal (auto-inferred from Mixer/Channel roles if omitted)."),
+        ] = None,
+        instrumental_tracks: Annotated[
+            list[int] | None,
+            Field(description="Optional list of 1-based Mixer insert track indices for instrumental/melodic tracks competing with vocals (auto-inferred if omitted)."),
+        ] = None,
+        target_lufs: Annotated[
+            float,
+            Field(description="Target Master integrated loudness in LUFS (-30.0..-3.0, default -14.0)."),
+        ] = -14.0,
+        ceiling_dbtp: Annotated[
+            float,
+            Field(description="Strict Master True Peak ceiling in dBTP (-6.0..0.0, default -1.0); exceeding this ceiling triggers automatic checkpoint rollback."),
+        ] = -1.0,
+        max_iterations: Annotated[
+            int,
+            Field(description="Maximum closed-loop Measure -> Adjust -> Verify iterations when `dry_run=False` (1..16, default 4)."),
+        ] = 4,
+        seconds: Annotated[
+            float,
+            Field(description="Live loopback capture duration in seconds per measurement pass (0.5..30.0, default 3.0)."),
+        ] = 3.0,
+        start_bar: Annotated[
+            float | None,
+            Field(description="Optional 1-based inclusive Playlist start bar to audition (e.g. main chorus/drop)."),
+        ] = None,
+        end_bar: Annotated[
+            float | None,
+            Field(description="Optional 1-based exclusive Playlist end bar to loop during capture."),
+        ] = None,
+        backend: Annotated[
+            Literal["auto", "wasapi_process", "wasapi", "coreaudio_tap", "input"],
+            Field(description="Live audio capture backend: `'auto'` (Windows WASAPI process/endpoint loopback / macOS CoreAudio Process Tap), `'wasapi_process'`, `'wasapi'`, `'coreaudio_tap'`, or `'input'`."),
+        ] = "auto",
+        device: Annotated[
+            str | None,
+            Field(description="Optional case-insensitive loopback/input device name substring (or PID for `'wasapi_process'`)."),
+        ] = None,
+        dry_run: Annotated[
+            bool,
+            Field(description="If True (default), measure baseline mix metrics and preview planned EQ/fader/stereo edits without changing FL Studio; set False to save mix checkpoints and run closed-loop convergence with guaranteed rollback."),
+        ] = True,
+    ) -> dict[str, Any]:
+        """Run a closed-loop multi-track mix convergence pass (`full`, `kick_bass`, or `vocal_pocket`) with live audio feedback, mix checkpoints, and guaranteed non-regression rollback.
+
+        Coordinates `closed_loop_mix` (`converge_multitrack_mix`, `converge_kick_bass_unmask`,
+        or `converge_vocal_pocket`) over live FL Studio Mixer tracks via `mixer_listen`,
+        `mixer_compare_masking`, `mixer_set_volume_db`, `mixer_set_eq_band`, `mixer_set_pan`,
+        and `mixer_set_stereo_separation`. Saves scoped `mix_session` checkpoints before live
+        edits and guarantees automatic rollback if Master True Peak exceeds `ceiling_dbtp` or
+        the composite mix score worsens. Always preview with `dry_run=True` first; requires
+        `[audio]` extra.
+        """
+        pkg = _pkg()
+        if mode not in ("full", "kick_bass", "vocal_pocket"):
+            raise ValueError(f"Unknown mode {mode!r}. Choose from: 'full', 'kick_bass', 'vocal_pocket'")
+        if isinstance(max_iterations, bool) or not isinstance(max_iterations, int) or not 1 <= max_iterations <= 16:
+            raise ValueError("max_iterations must be an integer between 1 and 16")
+        if isinstance(seconds, bool) or not math.isfinite(seconds) or not 0.5 <= seconds <= 30.0:
+            raise ValueError("seconds must be finite and between 0.5 and 30.0")
+        if isinstance(target_lufs, bool) or not math.isfinite(target_lufs) or not -30.0 <= target_lufs <= -3.0:
+            raise ValueError("target_lufs must be finite and between -30.0 and -3.0")
+        if isinstance(ceiling_dbtp, bool) or not math.isfinite(ceiling_dbtp) or not -6.0 <= ceiling_dbtp <= 0.0:
+            raise ValueError("ceiling_dbtp must be finite and between -6.0 and 0.0")
+        for label, val in (("kick_track", kick_track), ("bass_track", bass_track), ("vocal_track", vocal_track)):
+            if val is not None and (isinstance(val, bool) or not isinstance(val, int) or val < 1):
+                raise ValueError(f"{label} must be a 1-based Mixer insert track index (>= 1), got {val!r}")
+        if instrumental_tracks is not None:
+            for item in instrumental_tracks:
+                if isinstance(item, bool) or not isinstance(item, int) or item < 1:
+                    raise ValueError(f"instrumental_tracks must contain 1-based insert indices (>= 1), got {item!r}")
+
+        missing = pkg._audio_deps_error()
+        if missing:
+            return missing
+
+        client = pkg.get_client()
+        all_tracks = (client.call("mixer.allTracks", include_empty=True, layout=True) or {}).get("tracks") or []
+        all_channels = (client.call("channels.all") or {}).get("channels") or []
+        memory_roles = pkg._load_live_memory_roles(client)
+        inferred = pkg.mix_balance.infer_mixer_roles(all_tracks, all_channels, memory_roles=memory_roles)
+
+        def _first_role(target_role: str, exclude: set[int] | None = None) -> int | None:
+            skip = exclude or set()
+            for t_idx in sorted(inferred):
+                if t_idx not in skip and inferred[t_idx] == target_role:
+                    return t_idx
+            return None
+
+        def _read_track_eq_map(track_idx: int) -> dict[int, dict[str, float]]:
+            eq_resp = client.call("mixer.getEQ", track=track_idx) or {}
+            out_eq: dict[int, dict[str, float]] = {}
+            for row in eq_resp.get("bands") or ():
+                if not isinstance(row, dict) or row.get("band") is None:
+                    continue
+                b = int(row["band"])
+                out_eq[b] = {
+                    "gain_db": float(row.get("gain_db") or 0.0),
+                    "freq_hz": float(row.get("freq_hz") or (80.0 if b == 0 else (1200.0 if b == 1 else 6800.0))),
+                    "bandwidth": float(row.get("bandwidth") or 0.5),
+                }
+            return out_eq
+
+        def _read_track_info(track_idx: int) -> dict[str, Any]:
+            resp = client.call("mixer.trackInfo", track=track_idx)
+            return resp if isinstance(resp, dict) else {}
+
+        def _apply_eq(*, track: int, band: int, freq_hz: float, gain_db: float, bandwidth: float = 0.5) -> dict[str, Any]:
+            return tool_refs["mixer_set_eq_band"](
+                track=track, band=band, gain_db=gain_db, freq_hz=freq_hz, bandwidth=bandwidth,
+            )
+
+        def _apply_gain(*, track: int, gain_db: float) -> dict[str, Any]:
+            return tool_refs["mixer_set_volume_db"](track=track, db=gain_db)
+
+        def _listen_master() -> dict[str, Any]:
+            return tool_refs["mixer_listen"](
+                seconds=seconds,
+                start_bar=start_bar,
+                end_bar=end_bar,
+                target_lufs=target_lufs,
+                backend=backend,
+                device=device,
+                include_media=False,
+            )
+
+        clm = pkg.closed_loop_mix
+
+        # ------------------------------------------------------------------
+        # Mode 1: Kick / Bass low-end unmasking
+        # ------------------------------------------------------------------
+        if mode == "kick_bass":
+            eff_kick = kick_track if kick_track is not None else _first_role("kick")
+            eff_bass = bass_track if bass_track is not None else _first_role("bass_808", exclude={eff_kick} if eff_kick else set())
+            if eff_kick is None or eff_bass is None:
+                raise ValueError(
+                    "Could not auto-infer both kick and bass tracks; pass explicit `kick_track` and `bass_track` (1-based inserts)."
+                )
+            scoped = sorted({0, eff_kick, eff_bass})
+            init_cp: str | None = None
+            if not dry_run:
+                init_cp = pkg.mix_session.automatic_name("pre-converge-kb")
+                pkg.mix_session.save(init_cp, include_plugin_params=False, track_indices=scoped)
+                client.call("project.saveUndo", name=f"fLMCP converge kick/bass ({eff_kick}/{eff_bass})")
+
+            last_tp: list[float | None] = [None]
+            base_tp: list[float | None] = [None]
+
+            def _measure_kb() -> dict[str, Any]:
+                mask, _ = pkg._compare_masking_impl(
+                    eff_kick,
+                    eff_bass,
+                    seconds=seconds,
+                    start_bar=start_bar,
+                    end_bar=end_bar,
+                    backend=backend,
+                    device=device,
+                )
+                if not isinstance(mask, dict) or not mask.get("ok") or mask.get("silent_a") or mask.get("silent_b"):
+                    return {"ok": False, "silent": True}
+                bands = mask.get("bands") or {}
+                sub_b = bands.get("sub") or {}
+                bass_b = bands.get("bass") or {}
+                sub_m = (
+                    clm._compute_band_masking_db(float(sub_b["a_dbfs"]), float(sub_b["b_dbfs"]))
+                    if sub_b.get("a_dbfs") is not None and sub_b.get("b_dbfs") is not None
+                    else 0.0
+                )
+                bass_m = (
+                    clm._compute_band_masking_db(float(bass_b["a_dbfs"]), float(bass_b["b_dbfs"]))
+                    if bass_b.get("a_dbfs") is not None and bass_b.get("b_dbfs") is not None
+                    else 0.0
+                )
+                if sub_m >= bass_m and sub_m > 0.0:
+                    mask_db, clash_hz = sub_m, 60.0
+                    kick_low, bass_low = sub_b.get("a_dbfs"), sub_b.get("b_dbfs")
+                elif bass_m > 0.0:
+                    mask_db, clash_hz = bass_m, 105.0
+                    kick_low, bass_low = bass_b.get("a_dbfs"), bass_b.get("b_dbfs")
+                else:
+                    mask_db = round(float(mask.get("overall_overlap") or 0.0) * 10.0, 3)
+                    clash_hz = 75.0
+                    kick_low, bass_low = mask.get("rms_a_dbfs"), mask.get("rms_b_dbfs")
+
+                low_corr = 0.85
+                try:
+                    ml = _listen_master()
+                    loud = ml.get("loudness") if isinstance(ml, dict) else None
+                    if isinstance(loud, dict):
+                        if loud.get("low_end_correlation") is not None:
+                            low_corr = float(loud["low_end_correlation"])
+                        if loud.get("true_peak_dbtp") is not None:
+                            tp_val = float(loud["true_peak_dbtp"])
+                            if base_tp[0] is None:
+                                base_tp[0] = tp_val
+                            last_tp[0] = tp_val
+                except Exception:
+                    log.debug("Optional master listen during kick_bass skipped", exc_info=True)
+
+                bass_eq = _read_track_eq_map(eff_bass)
+                kick_eq = _read_track_eq_map(eff_kick)
+                bass_info = _read_track_info(eff_bass)
+                return {
+                    "ok": True,
+                    "silent": False,
+                    "masking_db": mask_db,
+                    "clash_freq_hz": clash_hz,
+                    "low_end_correlation": low_corr,
+                    "kick_low_db": kick_low,
+                    "bass_low_db": bass_low,
+                    "bass_eq_db": float((bass_eq.get(0) or {}).get("gain_db", 0.0)),
+                    "kick_eq_db": float((kick_eq.get(0) or {}).get("gain_db", 0.0)),
+                    "bass_gain_db": float(bass_info.get("volume_db") if bass_info.get("volume_db") is not None else 0.0),
+                }
+
+            try:
+                res = clm.converge_kick_bass_unmask(
+                    kick_track=eff_kick,
+                    bass_track=eff_bass,
+                    measure_pair_fn=_measure_kb,
+                    apply_eq_fn=_apply_eq,
+                    apply_gain_fn=_apply_gain,
+                    max_iterations=max_iterations,
+                    dry_run=dry_run,
+                )
+            except Exception as exc:
+                if init_cp is not None:
+                    try:
+                        pkg.mix_session.restore(init_cp)
+                    except Exception:
+                        log.debug("Rollback restore failed for %s", init_cp, exc_info=True)
+                return {"ok": False, "mode": mode, "dry_run": dry_run, "checkpoint": init_cp, "rolled_back_to_best": init_cp is not None, "error": str(exc)}
+
+            if (
+                not dry_run
+                and init_cp is not None
+                and last_tp[0] is not None
+                and last_tp[0] > ceiling_dbtp + 0.05
+                and (base_tp[0] is None or last_tp[0] > base_tp[0] + 0.05)
+            ):
+                pkg.mix_session.restore(init_cp)
+                res["rolled_back_to_best"] = True
+                res["true_peak_rollback"] = True
+            return {**res, "mode": mode, "checkpoint": init_cp}
+
+        # ------------------------------------------------------------------
+        # Mode 2: Vocal pocket carving & sibilance control
+        # ------------------------------------------------------------------
+        if mode == "vocal_pocket":
+            eff_vocal = vocal_track if vocal_track is not None else _first_role("vocal")
+            if eff_vocal is None:
+                raise ValueError("Could not auto-infer vocal track; pass explicit `vocal_track` (1-based insert).")
+            if instrumental_tracks is not None:
+                eff_inst = [t for t in instrumental_tracks if t != eff_vocal]
+            else:
+                eff_inst = [
+                    t for t, r in sorted(inferred.items())
+                    if t != eff_vocal and r in ("lead", "chords_pad", "drums", "fx_perc")
+                ]
+            if not eff_inst:
+                raise ValueError(
+                    "Could not auto-infer competing instrumental tracks; pass explicit `instrumental_tracks` (1-based inserts)."
+                )
+            scoped = sorted({0, eff_vocal, *eff_inst})
+            init_cp = None
+            if not dry_run:
+                init_cp = pkg.mix_session.automatic_name("pre-converge-vocal")
+                pkg.mix_session.save(init_cp, include_plugin_params=False, track_indices=scoped)
+                client.call("project.saveUndo", name=f"fLMCP converge vocal pocket (track {eff_vocal})")
+
+            last_tp_v: list[float | None] = [None]
+            base_tp_v: list[float | None] = [None]
+
+            def _measure_vocal() -> dict[str, Any]:
+                mask, _ = pkg._compare_masking_impl(
+                    eff_vocal,
+                    eff_inst[0],
+                    seconds=seconds,
+                    start_bar=start_bar,
+                    end_bar=end_bar,
+                    backend=backend,
+                    device=device,
+                )
+                if not isinstance(mask, dict) or not mask.get("ok") or mask.get("silent_a") or mask.get("silent_b"):
+                    return {"ok": False, "silent": True}
+                bands = mask.get("bands") or {}
+                pres = bands.get("presence") or bands.get("high_mid") or bands.get("mid") or {}
+                air = bands.get("air") or bands.get("sibilance") or {}
+                if pres.get("a_dbfs") is not None and pres.get("b_dbfs") is not None:
+                    intel_db = float(pres["a_dbfs"]) - float(pres["b_dbfs"])
+                elif mask.get("rms_a_dbfs") is not None and mask.get("rms_b_dbfs") is not None:
+                    intel_db = float(mask["rms_a_dbfs"]) - float(mask["rms_b_dbfs"])
+                else:
+                    intel_db = 0.0
+                vox_rms = float(mask.get("rms_a_dbfs") if mask.get("rms_a_dbfs") is not None else -18.0)
+                inst_rms = float(mask.get("rms_b_dbfs") if mask.get("rms_b_dbfs") is not None else -18.0)
+                sib_db = air.get("a_dbfs")
+                if sib_db is not None:
+                    sib_ratio = max(0.05, min(0.9, 10.0 ** ((float(sib_db) - vox_rms) / 20.0)))
+                else:
+                    sib_ratio = 0.20
+
+                try:
+                    ml = _listen_master()
+                    loud = ml.get("loudness") if isinstance(ml, dict) else None
+                    if isinstance(loud, dict) and loud.get("true_peak_dbtp") is not None:
+                        tp_val = float(loud["true_peak_dbtp"])
+                        if base_tp_v[0] is None:
+                            base_tp_v[0] = tp_val
+                        last_tp_v[0] = tp_val
+                except Exception:
+                    log.debug("Optional master listen during vocal_pocket skipped", exc_info=True)
+
+                inst_eq_db = {t: float((_read_track_eq_map(t).get(1) or {}).get("gain_db", 0.0)) for t in eff_inst}
+                vox_eq = _read_track_eq_map(eff_vocal)
+                vox_info = _read_track_info(eff_vocal)
+                return {
+                    "ok": True,
+                    "silent": False,
+                    "intelligibility_db": round(intel_db, 3),
+                    "sibilance_ratio": round(sib_ratio, 4),
+                    "vocal_to_inst_db": round(vox_rms - inst_rms, 3),
+                    "inst_eq_db": inst_eq_db,
+                    "vocal_deess_db": float((vox_eq.get(2) or {}).get("gain_db", 0.0)),
+                    "vocal_gain_db": float(vox_info.get("volume_db") if vox_info.get("volume_db") is not None else 0.0),
+                }
+
+            try:
+                res = clm.converge_vocal_pocket(
+                    vocal_track=eff_vocal,
+                    instrumental_tracks=eff_inst,
+                    measure_fn=_measure_vocal,
+                    apply_eq_fn=_apply_eq,
+                    apply_gain_fn=_apply_gain,
+                    max_iterations=max_iterations,
+                    dry_run=dry_run,
+                )
+            except Exception as exc:
+                if init_cp is not None:
+                    try:
+                        pkg.mix_session.restore(init_cp)
+                    except Exception:
+                        log.debug("Rollback restore failed for %s", init_cp, exc_info=True)
+                return {"ok": False, "mode": mode, "dry_run": dry_run, "checkpoint": init_cp, "rolled_back_to_best": init_cp is not None, "error": str(exc)}
+
+            if (
+                not dry_run
+                and init_cp is not None
+                and last_tp_v[0] is not None
+                and last_tp_v[0] > ceiling_dbtp + 0.05
+                and (base_tp_v[0] is None or last_tp_v[0] > base_tp_v[0] + 0.05)
+            ):
+                pkg.mix_session.restore(init_cp)
+                res["rolled_back_to_best"] = True
+                res["true_peak_rollback"] = True
+            return {**res, "mode": mode, "checkpoint": init_cp}
+
+        # ------------------------------------------------------------------
+        # Mode 3: Full multi-track mix convergence
+        # ------------------------------------------------------------------
+        role_map = dict(inferred)
+        if kick_track is not None:
+            role_map[kick_track] = "kick"
+        if bass_track is not None:
+            role_map[bass_track] = "bass_808"
+        if vocal_track is not None:
+            role_map[vocal_track] = "vocal"
+        if instrumental_tracks:
+            for idx_i in instrumental_tracks:
+                role_map.setdefault(idx_i, "lead")
+        if not role_map:
+            for row in all_tracks:
+                if isinstance(row, dict) and isinstance(row.get("index"), int) and row["index"] >= 1:
+                    if not row.get("is_muted") and (row.get("customized") or row.get("slots")):
+                        role_map[row["index"]] = "other"
+
+        tracks_spec = [{"track": t_idx, "role": role} for t_idx, role in sorted(role_map.items())]
+        scoped_tracks = sorted({0, *(t["track"] for t in tracks_spec)})
+        init_cp = None
+        if not dry_run:
+            init_cp = pkg.mix_session.automatic_name("pre-converge-mix")
+            pkg.mix_session.save(init_cp, include_plugin_params=False, track_indices=scoped_tracks)
+            client.call("project.saveUndo", name="fLMCP converge multi-track mix")
+
+        snap_counter = [0]
+
+        def _measure_full() -> dict[str, Any]:
+            listen = _listen_master()
+            if not isinstance(listen, dict) or not listen.get("ok"):
+                return {"ok": False, "silent": True}
+            loud = listen.get("loudness")
+            if not isinstance(loud, dict) or loud.get("integrated_lufs") is None or loud.get("true_peak_dbtp") is None:
+                return {"ok": False, "silent": True}
+
+            bands = loud.get("bands") or {}
+            hm_rel = (bands.get("High-Mid") or {}).get("relative_db")
+            lm_rel = (bands.get("Low-Mid") or {}).get("relative_db")
+            harsh_db = max(0.0, float(hm_rel) - (-10.0)) if hm_rel is not None else 0.0
+            mud_db = max(0.0, float(lm_rel) - (-8.0)) if lm_rel is not None else 0.0
+
+            master_info = _read_track_info(0)
+            master_gain_db = float(master_info.get("volume_db") if master_info.get("volume_db") is not None else 0.0)
+            per_track: dict[int, dict[str, Any]] = {}
+            for spec in tracks_spec:
+                t_idx = int(spec["track"])
+                t_info = _read_track_info(t_idx)
+                per_track[t_idx] = {
+                    "track": t_idx,
+                    "role": spec["role"],
+                    "gain_db": float(t_info.get("volume_db") if t_info.get("volume_db") is not None else 0.0),
+                    "pan": float(t_info.get("pan") if t_info.get("pan") is not None else 0.0),
+                    "stereo_separation": float(t_info.get("stereo_separation") if t_info.get("stereo_separation") is not None else 0.0),
+                    "eq": _read_track_eq_map(t_idx),
+                }
+
+            kb_mask_db = 0.0
+            eff_k = kick_track if kick_track is not None else _first_role("kick")
+            eff_b = bass_track if bass_track is not None else _first_role("bass_808", exclude={eff_k} if eff_k else set())
+            if eff_k is not None and eff_b is not None:
+                try:
+                    mk, _ = pkg._compare_masking_impl(
+                        eff_k, eff_b, seconds=min(seconds, 2.0), start_bar=start_bar, end_bar=end_bar,
+                        backend=backend, device=device,
+                    )
+                    if isinstance(mk, dict) and mk.get("ok"):
+                        b_map = mk.get("bands") or {}
+                        vals = []
+                        for bk in ("sub", "bass"):
+                            bm = b_map.get(bk) or {}
+                            if bm.get("a_dbfs") is not None and bm.get("b_dbfs") is not None:
+                                vals.append(clm._compute_band_masking_db(float(bm["a_dbfs"]), float(bm["b_dbfs"])))
+                        kb_mask_db = max(vals) if vals else round(float(mk.get("overall_overlap") or 0.0) * 10.0, 3)
+                except Exception:
+                    log.debug("Optional kick/bass masking check inside full converge skipped", exc_info=True)
+
+            snap_tag: str | None = init_cp
+            if not dry_run:
+                idx_s = snap_counter[0]
+                snap_counter[0] += 1
+                if idx_s > 0:
+                    snap_tag = pkg.mix_session.automatic_name(f"converge-iter-{idx_s}")
+                    pkg.mix_session.save(snap_tag, include_plugin_params=False, track_indices=scoped_tracks)
+
+            return {
+                "ok": True,
+                "silent": False,
+                "integrated_lufs": float(loud["integrated_lufs"]),
+                "true_peak_dbtp": float(loud["true_peak_dbtp"]),
+                "low_end_correlation": float(loud["low_end_correlation"]) if loud.get("low_end_correlation") is not None else 0.85,
+                "overall_correlation": float(loud["correlation"]) if loud.get("correlation") is not None else 0.75,
+                "width_side_mid": float(loud["width_side_mid"]) if loud.get("width_side_mid") is not None else 0.45,
+                "harshness_db": round(harsh_db, 3),
+                "mud_db": round(mud_db, 3),
+                "kick_bass_masking_db": round(kb_mask_db, 3),
+                "overall_masking_db": round(kb_mask_db, 3),
+                "master_gain_db": master_gain_db,
+                "tracks": per_track,
+                "snapshot": snap_tag,
+            }
+
+        def _apply_full(actions: list[dict[str, Any]]) -> dict[str, Any]:
+            for act in actions:
+                kind = act.get("kind")
+                if kind == "eq_band":
+                    r = _apply_eq(
+                        track=int(act["track"]),
+                        band=int(act["band"]),
+                        freq_hz=float(act["freq_hz"]),
+                        gain_db=float(act["after_db"]),
+                        bandwidth=float(act.get("bandwidth", 0.5)),
+                    )
+                elif kind in ("gain_db", "master_volume_db"):
+                    r = _apply_gain(track=int(act["track"]), gain_db=float(act["after_db"]))
+                elif kind == "pan":
+                    r = tool_refs["mixer_set_pan"](track=int(act["track"]), pan=float(act["after"]))
+                elif kind == "stereo_separation":
+                    r = tool_refs["mixer_set_stereo_separation"](track=int(act["track"]), separation=float(act["after"]))
+                else:
+                    r = {"ok": True}
+                if isinstance(r, dict) and r.get("ok") is False:
+                    return {"ok": False, "error": str(r.get("error") or f"Action {kind!r} failed")}
+            return {"ok": True}
+
+        def _restore_full(snapshot: Any) -> dict[str, Any]:
+            target_cp = snapshot if isinstance(snapshot, str) and snapshot else init_cp
+            if target_cp:
+                return pkg.mix_session.restore(target_cp)
+            return {"ok": True}
+
+        try:
+            res = clm.converge_multitrack_mix(
+                tracks=tracks_spec,
+                measure_fn=_measure_full,
+                apply_fn=_apply_full,
+                restore_fn=_restore_full,
+                max_iterations=max_iterations,
+                ceiling_dbtp=ceiling_dbtp,
+                target_lufs=target_lufs,
+                dry_run=dry_run,
+            )
+        except Exception as exc:
+            if init_cp is not None:
+                try:
+                    pkg.mix_session.restore(init_cp)
+                except Exception:
+                    log.debug("Rollback restore failed for %s", init_cp, exc_info=True)
+            return {
+                "ok": False,
+                "mode": mode,
+                "dry_run": dry_run,
+                "checkpoint": init_cp,
+                "rolled_back_to_best": init_cp is not None,
+                "error": str(exc),
+            }
+
+        # Guaranteed hard safety rollback if final state ever worsened or breached True Peak.
+        if not dry_run and init_cp is not None and isinstance(res, dict):
+            base_s = float(res.get("baseline_score") or 0.0)
+            fin_s = float(res.get("final_score") or 0.0)
+            fin_tp = res.get("final_true_peak_dbtp")
+            base_tp_f = res.get("baseline_true_peak_dbtp")
+            tp_breach = (
+                fin_tp is not None
+                and float(fin_tp) > ceiling_dbtp + 0.05
+                and (base_tp_f is None or float(fin_tp) > float(base_tp_f) + 0.05)
+            )
+            if fin_s < base_s - 0.01 or tp_breach:
+                pkg.mix_session.restore(init_cp)
+                res["rolled_back_to_best"] = True
+                res["final_score"] = base_s
+
+        return {**res, "mode": mode, "checkpoint": init_cp, "tracks": tracks_spec}

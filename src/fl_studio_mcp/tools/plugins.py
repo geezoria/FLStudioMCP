@@ -294,6 +294,140 @@ def _fetch_live_plugin_params(
     return live_name, all_params
 
 
+def _build_closed_loop_controls(
+    client: Any,
+    *,
+    location: Literal["channel", "mixer"],
+    index: int,
+    slot: int,
+) -> tuple[str, dict[str, dict[str, Any]]]:
+    """Merge `sound_design.map_plugin_controls` with `plugin_semantics.map_plugin_parameters`."""
+    from .. import plugin_semantics, sound_design
+
+    mapped_sd: dict[str, Any] = {}
+    try:
+        mapped_sd = sound_design.map_plugin_controls(
+            client, index=index, slot=slot, location=location,
+        )
+    except Exception as exc:
+        log.debug("sound_design.map_plugin_controls failed; trying plugin_semantics: %s", exc)
+
+    plugin_name = str(mapped_sd.get("plugin") or "").strip()
+    controls: dict[str, dict[str, Any]] = {}
+    used_indices: dict[int, str] = {}
+    for key, info in (mapped_sd.get("controls") or {}).items():
+        if not isinstance(info, dict):
+            continue
+        raw_idx = info.get("idx", info.get("index"))
+        if raw_idx is None or isinstance(raw_idx, bool):
+            continue
+        idx = int(raw_idx)
+        entry: dict[str, Any] = {
+            "idx": idx,
+            "index": idx,
+            "name": str(info.get("name") or key),
+            "group": str(info.get("group") or "other"),
+            "value": float(info.get("value", 0.5)),
+            "polarity": int(info.get("polarity", 1)),
+        }
+        if "safe_range" in info:
+            entry["safe_range"] = info["safe_range"]
+        controls[key] = entry
+        used_indices[idx] = key
+
+    try:
+        live_name, raw_params = _fetch_live_plugin_params(
+            client, location=location, index=index, slot=slot,
+        )
+        if live_name:
+            plugin_name = plugin_name or live_name
+        sem = plugin_semantics.map_plugin_parameters(live_name or plugin_name, raw_params)
+        for sem_key, s_info in (sem.get("controls") or {}).items():
+            if not isinstance(s_info, dict) or s_info.get("index") is None:
+                continue
+            s_idx = int(s_info["index"])
+            if s_idx in used_indices:
+                existing = controls[used_indices[s_idx]]
+                if "polarity" in s_info:
+                    existing["polarity"] = int(s_info["polarity"])
+                if "safe_range" in s_info:
+                    existing["safe_range"] = s_info["safe_range"]
+            elif sem_key not in controls:
+                entry = {
+                    "idx": s_idx,
+                    "index": s_idx,
+                    "name": str(s_info.get("name") or sem_key),
+                    "group": str(s_info.get("group") or "other"),
+                    "value": float(s_info.get("value", 0.5)),
+                    "polarity": int(s_info.get("polarity", 1)),
+                }
+                if "safe_range" in s_info:
+                    entry["safe_range"] = s_info["safe_range"]
+                controls[sem_key] = entry
+                used_indices[s_idx] = sem_key
+    except Exception as exc:
+        log.debug("plugin_semantics enrichment skipped: %s", exc)
+        if not plugin_name:
+            raise
+
+    if not plugin_name:
+        raise ValueError(f"No plugin loaded at {location} index={index}, slot={slot}")
+    return plugin_name, controls
+
+
+def _audition_mixer_fx_sound(
+    client: Any,
+    *,
+    seconds: float,
+    backend: str,
+    device: str | None,
+) -> dict[str, Any]:
+    """Capture live audio through a mixer FX slot and extract 6-D timbre features."""
+    from .. import closed_loop_sound
+    from ..live_audio import capture_live
+    from ..sample_library import _extract_features
+
+    was_playing = False
+    try:
+        st = client.call("transport.status")
+        was_playing = bool(isinstance(st, dict) and st.get("is_playing"))
+    except Exception:
+        log.debug("Could not read transport status before FX audition", exc_info=True)
+    started = False
+    cap: dict[str, Any] | None = None
+    try:
+        if not was_playing:
+            client.call("transport.start")
+            started = True
+            time.sleep(0.08)
+        cap = capture_live(max(0.4, min(5.0, float(seconds))), backend=backend, device=device)
+    finally:
+        if started:
+            try:
+                client.call("transport.stop")
+            except Exception:
+                log.debug("Could not stop transport after FX audition", exc_info=True)
+
+    wav = Path(str(cap["path"]))
+    try:
+        feat = _extract_features(wav)
+        stereo_w = closed_loop_sound._measure_wav_stereo_width(wav)
+        return {
+            "ok": True,
+            "silent": bool(cap.get("silent_capture")),
+            "centroid_hz": feat["centroid_hz"],
+            "sub_ratio": feat["sub_ratio"],
+            "high_ratio": feat["high_ratio"],
+            "crest_db": feat["crest_db"],
+            "rms_dbfs": feat["rms_dbfs"],
+            "attack_ms": feat["attack_ms"],
+            "stereo_width": stereo_w,
+        }
+    finally:
+        if cap and cap.get("temporary"):
+            wav.unlink(missing_ok=True)
+
+
 def register(tools: ToolRegistrar) -> None:
     @tools.read("Search Installed Plugins")
     def plugin_search(
@@ -1451,3 +1585,236 @@ def register(tools: ToolRegistrar) -> None:
         if isinstance(result.get("console_takes"), list):
             session_console.record_takes(result["console_takes"])
         return result
+
+    @tools.write("Design Synth Sound Closed-Loop", destructive=True)
+    def plugin_design_to_target(
+        channel: Annotated[
+            int | None,
+            Field(description="0-based global Channel Rack index hosting a generator synth (mutually exclusive with `track`)."),
+        ] = None,
+        track: Annotated[
+            int | None,
+            Field(description="0-based Mixer track index (0 = Master, 1..N = inserts) hosting an FX plugin; uses `slot` (mutually exclusive with `channel`)."),
+        ] = None,
+        slot: Annotated[
+            int,
+            Field(description="0-based Mixer FX slot index when targeting a Mixer `track` (default 0; ignored when targeting `channel`)."),
+        ] = 0,
+        intent: Annotated[
+            str | None,
+            Field(description="Named acoustic archetype or relative intent (e.g. `'plucky_lead'`, `'warm_pad'`, `'reese_bass'`, `'sub_bass'`, `'bright_lead'`, `'dark_pad'`, `'punchy_bass'`, `'brighter'`, `'darker'`, `'snappier'`, `'wider'`, `'tighter_bass'`)."),
+        ] = None,
+        reference_path: Annotated[
+            str | None,
+            Field(description="Optional path to a reference WAV/audio file whose 6-D timbral profile (`centroid_hz`, `attack_ms`, `sub_ratio`, `high_ratio`, `crest_db`, `stereo_width`) becomes the optimization target."),
+        ] = None,
+        target_features: Annotated[
+            dict[str, float] | None,
+            Field(description="Optional explicit target feature overrides mapping timbral metrics (`centroid_hz`, `attack_ms`, `sub_ratio`, `high_ratio`, `crest_db`, `stereo_width`) to numeric goals."),
+        ] = None,
+        max_iterations: Annotated[
+            int,
+            Field(description="Maximum closed-loop Apply -> Audition -> Refine iterations when `dry_run=False` (1..16, default 6)."),
+        ] = 6,
+        lock_groups: Annotated[
+            list[str] | None,
+            Field(description="Optional semantic control groups or control names to keep untouched (e.g. `['amp_env', 'pitch']`, `['stereo_width']`)."),
+        ] = None,
+        note: Annotated[
+            int,
+            Field(description="MIDI note number (0..127, default 48 = C3) triggered on a Channel Rack synth during each live audition pass."),
+        ] = 48,
+        audition_seconds: Annotated[
+            float,
+            Field(description="Live loopback audition capture duration in seconds per iteration (0.4..5.0, default 1.0)."),
+        ] = 1.0,
+        backend: Annotated[
+            Literal["auto", "wasapi_process", "wasapi", "coreaudio_tap", "input"],
+            Field(description="Live audio capture backend: `'auto'` (Windows WASAPI process/endpoint loopback / macOS CoreAudio Process Tap), `'wasapi_process'`, `'wasapi'`, `'coreaudio_tap'`, or `'input'`."),
+        ] = "auto",
+        device: Annotated[
+            str | None,
+            Field(description="Optional loopback/input device name substring (or PID for `'wasapi_process'`)."),
+        ] = None,
+        dry_run: Annotated[
+            bool,
+            Field(description="If True (default), run one baseline audition and preview the Phase A planned parameter step without mutating FL Studio; set False to optimize iteratively with automatic snapshot rollback."),
+        ] = True,
+    ) -> dict[str, Any]:
+        """Iteratively drive a live synth or FX plugin toward an acoustic target (named intent, reference WAV, or explicit timbral features) using live audio feedback and guaranteed rollback.
+
+        Maps controls via `sound_design.map_plugin_controls` enriched with `plugin_semantics`
+        curated VST profiles, resolves the 6-D timbral goal (`centroid_hz`, `attack_ms`,
+        `sub_ratio`, `high_ratio`, `crest_db`, `stereo_width`), runs physics-guided
+        Levenberg-Marquardt + sparse-Broyden convergence (`closed_loop_sound.converge_sound_design`),
+        and automatically saves a patch snapshot before mutating with guaranteed rollback to
+        the lowest-distance state if any iteration regresses or hits silence. Preview with
+        `dry_run=True` first; requires live loopback audio capture.
+        """
+        from .. import closed_loop_sound, sound_design
+
+        reference_path = _guard_optional_path(reference_path, mode="read", purpose="reference audio")
+        eff_location, eff_index, eff_slot = _resolve_semantic_target(
+            channel=channel, track=track, slot=slot,
+        )
+        if isinstance(max_iterations, bool) or not isinstance(max_iterations, int) or not 1 <= max_iterations <= 16:
+            raise ValueError("max_iterations must be an integer between 1 and 16")
+        if isinstance(note, bool) or not isinstance(note, int) or not 0 <= note <= 127:
+            raise ValueError("note must be a MIDI integer between 0 and 127")
+        if (
+            isinstance(audition_seconds, bool)
+            or not isinstance(audition_seconds, (int, float))
+            or not math.isfinite(float(audition_seconds))
+            or not 0.4 <= float(audition_seconds) <= 5.0
+        ):
+            raise ValueError("audition_seconds must be a finite number between 0.4 and 5.0")
+
+        # Validate target specification (and extract reference WAV timbre) before touching live FL.
+        initial_target = closed_loop_sound.resolve_sound_target(
+            intent=intent,
+            reference_path=reference_path,
+            target_features=target_features,
+        )
+
+        client = get_client()
+        plugin_name, controls = _build_closed_loop_controls(
+            client, location=eff_location, index=eff_index, slot=eff_slot,
+        )
+
+        def _live_audition() -> dict[str, Any]:
+            if eff_location == "channel":
+                aud = sound_design.audition_channel_sound(
+                    client,
+                    channel=eff_index,
+                    note=note,
+                    seconds=audition_seconds,
+                    backend=backend,
+                    device=device,
+                )
+            else:
+                aud = _audition_mixer_fx_sound(
+                    client,
+                    seconds=audition_seconds,
+                    backend=backend,
+                    device=device,
+                )
+            if isinstance(aud, dict) and "stereo_width" not in aud and aud.get("path"):
+                p = Path(str(aud["path"]))
+                if p.is_file():
+                    aud = {**aud, "stereo_width": closed_loop_sound._measure_wav_stereo_width(p)}
+            return aud
+
+        # Capture baseline once so relative intents anchor to the live patch without double-auditioning.
+        baseline_aud = _live_audition()
+        resolved_target = initial_target
+        if (
+            initial_target.get("mode") == "relative"
+            and isinstance(baseline_aud, dict)
+            and baseline_aud.get("ok") is not False
+            and not baseline_aud.get("silent")
+        ):
+            resolved_target = closed_loop_sound.resolve_sound_target(
+                intent=intent,
+                reference_path=None,
+                target_features=target_features,
+                baseline_features=baseline_aud,
+            )
+
+        cached_first = [baseline_aud]
+
+        def _audition_fn() -> dict[str, Any]:
+            if cached_first:
+                return cached_first.pop(0)
+            return _live_audition()
+
+        backup_name: str | None = None
+        baseline_restore = [
+            {"param": int(spec["idx"]), "after": float(spec["value"])}
+            for spec in controls.values()
+        ]
+        if not dry_run:
+            import secrets
+
+            run_tag = f"{int(time.time())}-{secrets.token_hex(2)}"
+            try:
+                snap = sound_design.save_patch_snapshot(
+                    client,
+                    f"pre-design-{run_tag}",
+                    index=eff_index,
+                    slot=eff_slot,
+                    location=eff_location,
+                    mapped_only=True,
+                )
+                backup_name = str(snap.get("name") or f"pre-design-{run_tag}")
+            except Exception as exc:
+                log.debug("Could not persist pre-design snapshot file: %s", exc)
+                backup_name = f"in-memory-{run_tag}"
+            try:
+                client.call("project.saveUndo", name=f"fLMCP design {plugin_name}")
+            except Exception:
+                log.debug("project.saveUndo skipped before closed-loop design", exc_info=True)
+
+        def _apply_fn(changes: list[dict[str, Any]]) -> dict[str, Any]:
+            applied = sound_design.apply_param_changes(
+                client, index=eff_index, slot=eff_slot, location=eff_location, changes=changes,
+            )
+            return {"ok": all(r.get("ok", True) for r in applied), "applied": applied}
+
+        try:
+            res = closed_loop_sound.converge_sound_design(
+                controls=controls,
+                target=resolved_target,
+                apply_fn=_apply_fn,
+                audition_fn=_audition_fn,
+                max_iterations=max_iterations,
+                lock_groups=lock_groups,
+                dry_run=dry_run,
+            )
+        except Exception as exc:
+            rollback_ok = False
+            if not dry_run and baseline_restore:
+                try:
+                    rb = sound_design.apply_param_changes(
+                        client,
+                        index=eff_index,
+                        slot=eff_slot,
+                        location=eff_location,
+                        changes=baseline_restore,
+                    )
+                    rollback_ok = all(r.get("ok", True) for r in rb)
+                except Exception:
+                    log.debug("Baseline restore after closed-loop failure failed", exc_info=True)
+            return {
+                "ok": False,
+                "dry_run": dry_run,
+                "plugin": plugin_name,
+                "location": eff_location,
+                "index": eff_index,
+                "slot": eff_slot,
+                "channel": eff_index if eff_location == "channel" else None,
+                "track": eff_index if eff_location == "mixer" else None,
+                "backup_snapshot": backup_name,
+                "rolled_back_to_best": rollback_ok,
+                "error": str(exc),
+            }
+
+        out: dict[str, Any] = {
+            **res,
+            "plugin": plugin_name,
+            "location": eff_location,
+            "index": eff_index,
+            "slot": eff_slot,
+            "channel": eff_index if eff_location == "channel" else None,
+            "track": eff_index if eff_location == "mixer" else None,
+            "mapped_controls": len(controls),
+            "target": {
+                "source": resolved_target["source"],
+                "mode": resolved_target["mode"],
+                "intent": resolved_target.get("intent"),
+                "reference_path": resolved_target.get("reference_path"),
+                "features": resolved_target["features"],
+            },
+        }
+        if backup_name is not None:
+            out["backup_snapshot"] = backup_name
+        return out

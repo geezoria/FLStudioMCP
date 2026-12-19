@@ -4,6 +4,7 @@ MIDI-to-FLP compilation, blueprint song arrangement, and Live <-> Offline sync t
 from __future__ import annotations
 
 import inspect
+from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from pydantic import Field
@@ -14,7 +15,7 @@ _SYNC_HANDOFF_MODES = frozenset({"status", "save_and_prepare", "reload_after_edi
 
 
 def register(tools: Any) -> None:
-    """Register the 10 offline FLP inspection, build, MIDI, automation, arrangement, and sync tools."""
+    """Register the 11 offline FLP inspection, preview, build, MIDI, automation, arrangement, and sync tools."""
 
     @tools.read("Inspect Saved FL Studio Project")
     def project_inspect_flp(
@@ -422,3 +423,86 @@ def register(tools: Any) -> None:
         status = ps.get_sync_status(resolved)
         pkg._safe_record_console_sync(status)
         return {"ok": True, "reloaded": True, "sync": status}
+
+    @tools.read("Preview FLP Audio Headless")
+    def project_flp_preview(
+        path: Annotated[
+            str,
+            Field(description="Path to an existing saved `.flp` project file to render headlessly without closing FL Studio."),
+        ],
+        output_path: Annotated[
+            str | None,
+            Field(description="Optional destination `.wav` path for the 16-bit stereo preview; omit to write to a temporary file."),
+        ] = None,
+        sample_rate: Annotated[
+            int,
+            Field(description="Output sample rate in Hz (8000..96000, default 22050 for sub-second previews)."),
+        ] = 22050,
+        max_seconds: Annotated[
+            float,
+            Field(description="Maximum preview render duration in seconds (0 < max_seconds <= 300.0, default 20.0)."),
+        ] = 20.0,
+        start_bar: Annotated[
+            float | None,
+            Field(description="Optional 1-based inclusive starting Playlist bar to render (defaults to bar 1)."),
+        ] = None,
+        end_bar: Annotated[
+            float | None,
+            Field(description="Optional 1-based exclusive ending Playlist bar to render (must exceed `start_bar`)."),
+        ] = None,
+        use_pedalboard: Annotated[
+            bool,
+            Field(description="If True, enable optional Spotify `pedalboard` Tier 2 Master hosting/limiting when installed (falls back cleanly to built-in DSP)."),
+        ] = False,
+        vst_plugins: Annotated[
+            list[str] | None,
+            Field(description="Optional list of local VST3/AU plugin paths to chain on Master via `pedalboard` when installed."),
+        ] = None,
+        run_critique: Annotated[
+            bool,
+            Field(description="If True, also run `musical_critique.critique_audio` on the rendered preview WAV (default False)."),
+        ] = False,
+        include_media: Annotated[
+            bool,
+            Field(description="If True (default), attach an inline playable audio preview in `_media` for Claude and Session Console."),
+        ] = True,
+    ) -> dict[str, Any]:
+        """Render any saved `.flp` project headlessly to stereo 16-bit WAV in under a second while FL Studio stays open, with automated audio sanity auditing.
+
+        Parses binary `FLhd`/`FLdt` notes, Audio Clips, Sampler pitches, role-aware synths,
+        automation curves, and mixer routing directly in Python (no external FL CLI launch).
+        Returns `output_path`, `audit` (silence, clipping, missing samples, per-track RMS,
+        BS.1770 LUFS, and stereo/low-end phase correlation), optional `critique`, and an
+        inline audio attachment when `include_media=True`. Use `project_render` when you
+        need bit-exact FL Studio plugin rendering while interactive FL is closed.
+        """
+        pkg = _pkg()
+        pkg.path_guard.guard_path(path, mode="read", purpose="project", allow_missing=True)
+        output_path = pkg._guard_optional_path(output_path, mode="write", purpose="preview audio")
+        pkg._guard_path_list(vst_plugins, mode="read", purpose="VST plugin")
+        res = _mod("flp_preview").render_flp_preview(
+            path,
+            output_path=output_path,
+            sample_rate=sample_rate,
+            max_seconds=max_seconds,
+            start_bar=start_bar,
+            end_bar=end_bar,
+            use_pedalboard=use_pedalboard,
+            vst_plugins=vst_plugins,
+            run_critique=run_critique,
+        )
+        if include_media and isinstance(res, dict) and res.get("ok") and res.get("output_path"):
+            wav_path = Path(str(res["output_path"]))
+            if wav_path.is_file() and wav_path.stat().st_size > 0:
+                try:
+                    res["_media"] = [
+                        pkg.mcp_ux.make_media_entry(
+                            "audio",
+                            wav_path,
+                            label=f"FLP Preview: {Path(path).stem}",
+                            max_audio_sec=min(float(max_seconds), 15.0),
+                        )
+                    ]
+                except (OSError, ValueError):
+                    pass
+        return res
