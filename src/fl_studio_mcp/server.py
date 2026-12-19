@@ -57,18 +57,22 @@ OFFLINE_NON_BLOCKING_TOOLS: frozenset[str] = frozenset({
     "audio_slice",
     "audio_synthesize_oneshot",
     "audio_transcribe_drums",
+    "audio_transcribe_bass",
+    "audio_transcribe_chords",
+    "audio_extract_groove",
     "audio_extract_structure",
     "audio_musical_critique",
     # Local Patch Mine SQLite / preset disk indexing & search
     "plugin_patch_mine_index",
     "plugin_patch_mine_search",
-    # Offline FLP inspection, diffing, compilation, versions, sync status, memory & Style DNA
+    # Offline FLP inspection, preview, diffing, compilation, versions, sync status, memory & Style DNA
     "project_inspect_flp",
     "project_audit_flp",
     "project_diff_flp",
     "project_flp_arrange",
     "project_flp_build",
     "project_flp_add_automation",
+    "project_flp_preview",
     "project_midi_to_flp",
     "project_versions",
     "project_version_diff",
@@ -77,9 +81,12 @@ OFFLINE_NON_BLOCKING_TOOLS: frozenset[str] = frozenset({
     # auto-population reads the live FL project (see `_is_non_blocking_memory_get`).
     "project_memory_update",
     "project_style_dna",
-    # Offline .fsc score I/O
+    # Offline .fsc score I/O & FL 2026 script studio tools
     "piano_roll_export_fsc",
     "piano_roll_import_fsc",
+    "fl_script_list",
+    "fl_script_generate",
+    "fl_script_install",
     # Local server discovery, benchmark, journal, background jobs & the takes store.
     # `fl_setup` is non-blocking only for `action='check'` (see `_is_non_blocking_setup`);
     # `fl_take_keep`/`fl_take_discard` drive the live bridge and stay serialized.

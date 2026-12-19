@@ -105,6 +105,14 @@ _INVERTED_BOOL_ALIASES: tuple[tuple[str, str], ...] = (
 )
 
 
+_MIXER_TRACK_PLUGIN_TOOLS = frozenset({
+    "plugin_list_mixer_track",
+    "plugin_design_to_target",
+    "plugin_semantic_map",
+    "plugin_shape_sound",
+})
+
+
 def _is_mixer_track_tool(tool_name: str | None) -> bool:
     """True when a tool's `track` parameter refers to a Mixer track (never Playlist or MIDI track)."""
     if not tool_name:
@@ -113,7 +121,7 @@ def _is_mixer_track_tool(tool_name: str | None) -> bool:
     return (
         name.startswith(("mixer_", "mix_"))
         or (name.startswith(("auto_", "automation_")) and "mixer" in name)
-        or name == "plugin_list_mixer_track"
+        or name in _MIXER_TRACK_PLUGIN_TOOLS
     )
 
 

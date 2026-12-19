@@ -289,7 +289,7 @@ Groups or presets can be selected with `FLMCP_TOOLSETS` (default `compact`, or `
 | `project_style_dna` | action?, flp_paths?, roots?, max_files?, updates?, save_to_profile? | write | Read, update or learn the global producer profile and mine Style DNA from saved projects. |
 | `project_sync_status` | project_path? | read | Compare the `.flp` revision loaded in live FL Studio against the file on disk and report the sync state (`in_sync`, `disk_ahead`, `fl_dirty`, `fl_closed`, `different_project`, or `missing`). |
 | `project_sync_handoff` | mode?, project_path?, wait_sec?, allow_restart? | write | Coordinate clean Live FL Studio <-> Offline `.flp` handoffs without losing unsaved edits or spawning duplicate FL Studio instances. |
-| `project_flp_preview` | path, output_path?, sample_rate?, max_seconds?, start_bar?, end_bar?, use_pedalboard?, vst_plugins?, run_critique?, include_media? | read | Render any saved `.flp` project headlessly to stereo 16-bit WAV in under a second while FL Studio stays open, with automated audio sanity auditing. |
+| `project_flp_preview` | path, output_path?, overwrite?, sample_rate?, max_seconds?, start_bar?, end_bar?, use_pedalboard?, vst_plugins?, run_critique?, include_media? | write ⚠ | Render any saved `.flp` project headlessly to stereo 16-bit WAV in under a second while FL Studio stays open, with automated audio sanity auditing. |
 
 ## `ui` — FL Studio windows and Channel Rack focus (11)
 
@@ -329,7 +329,7 @@ Groups or presets can be selected with `FLMCP_TOOLSETS` (default `compact`, or `
 | `piano_roll_export_fsc` | output_path, notes, ppq?, beats_per_bar?, channel?, overwrite? | write ⚠ | Write notes to a native FL Studio Score file (`.fsc`) offline, verified by re-parsing the bytes before an atomic write. |
 | `piano_roll_import_fsc` | path | read | Parse an FL Studio Score (`.fsc`) file offline into note dicts without touching FL Studio. |
 | `fl_script_list` | kind?, include_installed?, target_dir? | read | List curated FL Studio 2026 Patcher VFX & Piano Roll script templates alongside scripts currently installed in FL Studio's user folders. |
-| `fl_script_generate` | template_id?, code?, kind?, params?, custom_name?, simulate?, input_notes?, trigger_voices?, form_values?, ppq?, ticks? | read | Generate an FL Studio 2026 Patcher VFX or Piano Roll `.pyscript` from a curated template (or audit custom Python code), run strict AST sandbox validation, and simulate deterministically offline. |
+| `fl_script_generate` | template_id?, code?, kind?, params?, custom_name?, simulate?, input_notes?, trigger_voices?, form_values?, ppq?, ticks?, max_preview_events? | read | Generate an FL Studio 2026 Patcher VFX or Piano Roll `.pyscript` from a curated template (or audit custom Python code), run strict AST sandbox validation, and simulate deterministically offline. |
 | `fl_script_install` | name, code?, template_id?, params?, kind?, target_dir?, overwrite?, dry_run? | write | Validate via strict AST sandbox and safely install an FL Studio 2026 Patcher VFX or Piano Roll `.pyscript` into FL Studio's user scripts folder. |
 
 ## `generators` — Scales, chords, melodies, basslines and drum patterns (16)
@@ -388,8 +388,8 @@ Groups or presets can be selected with `FLMCP_TOOLSETS` (default `compact`, or `
 | `audio_extract_structure` | audio_path, bpm?, min_section_bars?, max_sections?, beats_per_bar? | read | Segment a reference audio track into labeled musical sections (`Intro`, `Verse`, `Build`, `Drop`/`Chorus`, `Breakdown`, `Outro`) with bar boundaries and an energy curve. |
 | `audio_acapella_match` | acapella_path, project_bpm?, project_key?, project_scale? | read | Detect an acapella's BPM and musical key and compute exact tempo candidates, shortest semitone transposition, and ready-to-run FL Studio MCP tool calls. |
 | `audio_musical_critique` | path, reference_path?, bpm?, expected_key?, genre? | read | Critique an audio file offline for sub-bass mono phase cancellation, rhythmic groove pocket & swing, out-of-key tonal clashes, and arrangement impact. |
-| `audio_transcribe_bass` | audio_path, bpm?, key?, include_slides?, min_note_sec?, beats_per_bar? | read | Transcribe an isolated bass or 808 audio stem into FL-ready MIDI notes (MIDI 21..64) with automatic pitch-glide slide note detection. |
-| `audio_transcribe_chords` | audio_path, bpm?, beats_per_chord?, extract_melody?, beats_per_bar? | read | Recognize chords (`major`, `minor`, `maj7`, `min7`, `dom7`, `sus2`, `sus4`, `dim`), voice-led MIDI `chord_notes`, and optional top-voice `melody_notes` from a harmonic stem. |
+| `audio_transcribe_bass` | audio_path, bpm?, key?, include_slides?, min_note_sec?, beats_per_bar?, max_notes? | read | Transcribe an isolated bass or 808 audio stem into FL-ready MIDI notes (MIDI 21..64) with automatic pitch-glide slide note detection. |
+| `audio_transcribe_chords` | audio_path, bpm?, beats_per_chord?, extract_melody?, beats_per_bar?, max_notes? | read | Recognize chords (`major`, `minor`, `maj7`, `min7`, `dom7`, `sus2`, `sus4`, `dim`), voice-led MIDI `chord_notes`, and optional top-voice `melody_notes` from a harmonic stem. |
 | `audio_extract_groove` | audio_path, bpm?, grid_steps?, beats_per_bar? | read | Extract per-step micro-timing offsets (`offset_ms`, `offset_fraction`), velocity profile, and swing percentage (`swing_pct`) from a drum or percussion audio file. |
 
 ## Resources

@@ -31,12 +31,72 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import compose_context, flp_builder
+from . import compose_context, flp_builder, path_guard
 
 log = logging.getLogger(__name__)
 
 STEM_NAMES: tuple[str, ...] = ("vocals", "drums", "bass", "other")
 DEFAULT_BS_ROFORMER_MODEL = "model_bs_roformer_ep_317_sdr_12.9755.ckpt"
+_BARE_MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_MODEL_CHECKPOINT_EXTENSIONS: frozenset[str] = frozenset({".onnx", ".ckpt", ".pth", ".th"})
+
+
+def validate_stem_model(model: str, *, backend: str = "auto") -> str:
+    """Strictly validate a stem separation model name or local checkpoint path.
+
+    * Bare model names/filenames (e.g. ``'htdemucs'``, ``'model_bs_roformer_ep_317_sdr_12.9755.ckpt'``)
+      must match ``^[A-Za-z0-9._-]+$`` and must not start with ``'-'`` or contain ``'..'``
+      or control characters.
+    * Path-like checkpoints (containing ``'/'``, ``'\\'``, or a Windows drive prefix) are
+      rejected for ``demucs`` and ``dsp`` (preventing CLI flag / path injection), and for
+      ``bs_roformer`` / ``auto`` must pass ``path_guard.guard_path(..., mode='read',
+      purpose='model checkpoint', allow_missing=False)`` and end with ``.onnx``, ``.ckpt``,
+      ``.pth``, or ``.th``.
+    """
+    if not isinstance(model, str):
+        raise ValueError(f"model must be a string, got {type(model).__name__}")
+    if not model or not model.strip():
+        raise ValueError("model must not be empty")
+    if "\x00" in model or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in model):
+        raise ValueError(f"model must not contain control characters: {model!r}")
+
+    has_sep = ("/" in model) or ("\\" in model)
+    has_win_drive = len(model) >= 2 and model[0].isascii() and model[0].isalpha() and model[1] == ":"
+    is_path_like = has_sep or has_win_drive
+
+    if is_path_like:
+        if backend == "demucs":
+            raise ValueError(
+                f"Path-like model checkpoint {model!r} is not allowed for backend='demucs'; "
+                "pass a bare model name such as 'htdemucs'."
+            )
+        if backend == "dsp":
+            raise ValueError(
+                f"Path-like model checkpoint {model!r} is not supported for backend='dsp'; "
+                "pass a bare model name."
+            )
+        guarded = path_guard.guard_path(
+            model, mode="read", purpose="model checkpoint", allow_missing=False
+        )
+        if not guarded.is_file():
+            raise ValueError(f"model checkpoint must be an existing file: {guarded}")
+        if guarded.suffix.lower() not in _MODEL_CHECKPOINT_EXTENSIONS:
+            allowed = ", ".join(sorted(_MODEL_CHECKPOINT_EXTENSIONS))
+            raise ValueError(
+                f"Unsupported model checkpoint extension {guarded.suffix!r} for {model!r}; "
+                f"expected one of: {allowed}"
+            )
+        return str(guarded)
+
+    if model.startswith("-"):
+        raise ValueError(f"Invalid stem model name {model!r}: must not start with '-'")
+    if model in (".", "..") or ".." in model:
+        raise ValueError(f"Invalid stem model name {model!r}: must not contain '..'")
+    if not _BARE_MODEL_NAME_RE.fullmatch(model):
+        raise ValueError(
+            f"Invalid stem model name {model!r}: only letters, digits, '.', '_', and '-' are allowed"
+        )
+    return model
 PREVIEW_PREFIX = "flmcp-remix-preview-"
 _SAMPLER_ROOT_MIDI = 60  # FL's Sampler plays a sample at its own pitch on C5 (MIDI 60)
 _DRUM_PARTS: tuple[str, ...] = ("kick", "snare", "hihat")
@@ -235,6 +295,7 @@ def _separate_demucs(audio_path: Path, out_dir: Path, *, model: str = "htdemucs"
     """Run neural 4-stem separation via Demucs CLI, auto-selecting Apple Silicon MPS or CUDA."""
     import soundfile as sf
 
+    model = validate_stem_model(model, backend="demucs")
     caps = detect_stem_capabilities()
     if not caps["demucs_available"]:
         raise RuntimeError("`demucs` (with `torch`) is not installed. Install with `pip install demucs` or use backend='dsp'.")
@@ -391,7 +452,11 @@ def _separate_bs_roformer(
     import soundfile as sf
     from audio_separator.separator import Separator
 
-    roformer_model = DEFAULT_BS_ROFORMER_MODEL if model in ("", "htdemucs") else model
+    roformer_model = (
+        DEFAULT_BS_ROFORMER_MODEL
+        if model in ("", "htdemucs")
+        else validate_stem_model(model, backend="bs_roformer")
+    )
     req_device = (device or "auto").strip().lower()
     detected_device = caps["torch_device"] if caps["torch_device"] != "none" else "cpu"
     chosen_device = detected_device if req_device == "auto" else req_device
@@ -531,11 +596,17 @@ def separate_stems(
     device: str = "auto",
 ) -> dict[str, Any]:
     """Split an audio file into 4 WAV stems (`vocals`, `drums`, `bass`, `other`)."""
-    src = Path(audio_path).expanduser().resolve()
-    if not src.is_file():
-        return {"ok": False, "error": f"Audio file not found: {src}"}
     if backend not in {"auto", "bs_roformer", "demucs", "dsp"}:
         raise ValueError("backend must be 'auto', 'bs_roformer', 'demucs', or 'dsp'")
+    validated_model = validate_stem_model(model, backend=backend)
+
+    src = path_guard.guard_path(audio_path, mode="read", purpose="audio file", allow_missing=True)
+    raw_target_dir = output_dir if output_dir is not None else src.parent / f"{src.stem}_stems"
+    target_dir = path_guard.guard_path(
+        raw_target_dir, mode="write", purpose="stems output directory", allow_missing=True
+    )
+    if not src.is_file():
+        return {"ok": False, "error": f"Audio file not found: {src}"}
 
     caps = detect_stem_capabilities()
     chosen = caps["recommended_backend"] if backend == "auto" else backend
@@ -544,16 +615,12 @@ def separate_stems(
             "ok": False,
             "error": 'Stem separation requires optional `[audio]` dependencies (`numpy`, `scipy`, `soundfile`). Install with: pip install "flmcp-studio[audio]"',
         }
+    validated_model = validate_stem_model(validated_model, backend=chosen)
 
-    target_dir = (
-        Path(output_dir).expanduser().resolve()
-        if output_dir is not None
-        else src.parent / f"{src.stem}_stems"
-    )
     if chosen == "bs_roformer":
-        return _separate_bs_roformer(src, target_dir, model=model, device=device)
+        return _separate_bs_roformer(src, target_dir, model=validated_model, device=device)
     if chosen == "demucs":
-        return _separate_demucs(src, target_dir, model=model, device=device)
+        return _separate_demucs(src, target_dir, model=validated_model, device=device)
     return _separate_dsp(src, target_dir)
 
 
@@ -779,10 +846,14 @@ def remix_audio_to_flp(
     if target_bpm is not None and (not math.isfinite(target_bpm) or not 10.0 <= target_bpm <= 999.0):
         raise ValueError("target_bpm must be finite and between 10 and 999 BPM")
 
-    src = Path(audio_path).expanduser().resolve()
+    src = path_guard.guard_path(audio_path, mode="read", purpose="audio file", allow_missing=True)
+    out_flp = path_guard.guard_path(output_flp, mode="write", purpose="output project", allow_missing=True)
+    raw_stems_dir = stems_dir if stems_dir is not None else out_flp.parent / f"{out_flp.stem}_stems"
+    final_stems_dir = path_guard.guard_path(
+        raw_stems_dir, mode="write", purpose="stems output directory", allow_missing=True
+    )
     if not src.is_file():
         return {"ok": False, "error": f"Audio file not found: {src}"}
-    out_flp = Path(output_flp).expanduser().resolve()
     if out_flp.suffix.lower() != ".flp":
         raise ValueError("output_flp must end with .flp")
     # Fail fast BEFORE running expensive stem separation if output already exists!
@@ -792,15 +863,12 @@ def remix_audio_to_flp(
         patch_mine_808 = None  # an empty form field means "no Patch Mine 808"
     graft_808: dict[str, Any] | None = None
     if patch_mine_808 is not None and include_bass:
+        patch_mine_808 = str(
+            path_guard.guard_path(patch_mine_808, mode="read", purpose="808 patch", allow_missing=True)
+        )
         from . import patch_mine
 
         graft_808 = patch_mine.extract_channel_graft(patch_mine_808)  # raises ValueError early
-
-    final_stems_dir = (
-        Path(stems_dir).expanduser().resolve()
-        if stems_dir is not None
-        else out_flp.parent / f"{out_flp.stem}_stems"
-    )
     if not overwrite and not dry_run:
         existing_stems = [f"{n}.wav" for n in STEM_NAMES if (final_stems_dir / f"{n}.wav").exists()]
         if existing_stems:
@@ -1262,7 +1330,19 @@ def remix_audio_to_flp(
 
     if dry_run:
         # Preview in a throwaway folder (stems and one-shots included) that never outlives the call.
-        tmp = tempfile.TemporaryDirectory(prefix=PREVIEW_PREFIX, ignore_cleanup_errors=True)
+        tmp_parent: str | None = None
+        roots = path_guard.allowed_roots()
+        if roots:
+            sys_tmp = Path(tempfile.gettempdir()).resolve(strict=False)
+            if not any(path_guard._is_within(sys_tmp, r) for r in roots):
+                if out_flp.parent.is_dir():
+                    tmp_parent = str(out_flp.parent)
+                else:
+                    for r in roots:
+                        if r.is_dir():
+                            tmp_parent = str(r)
+                            break
+        tmp = tempfile.TemporaryDirectory(prefix=PREVIEW_PREFIX, dir=tmp_parent, ignore_cleanup_errors=True)
         tmp_path = Path(tmp.name)
         try:
             return _run_pipeline(tmp_path)

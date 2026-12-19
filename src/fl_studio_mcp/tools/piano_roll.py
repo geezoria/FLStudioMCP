@@ -681,16 +681,32 @@ def register(tools: ToolRegistrar) -> None:
             int,
             Field(description="Number of simulation ticks (1..2048, default 16) for Patcher VFX simulation."),
         ] = 16,
+        max_preview_events: Annotated[
+            int,
+            Field(strict=True, description="Maximum simulated notes or voices returned in preview arrays (`output_notes`, `emitted_voices`, `input_voices`; 1..1024, default 128). Exact totals stay in `output_count`/`emitted_count`/`total_emitted`."),
+        ] = 128,
     ) -> dict[str, Any]:
         """Generate an FL Studio 2026 Patcher VFX or Piano Roll `.pyscript` from a curated template (or audit custom Python code), run strict AST sandbox validation, and simulate deterministically offline.
 
         Rejects dangerous imports (`os`, `sys`, `subprocess`, `socket`, etc.), reflection dunders,
         and `eval`/`exec`/`open` before any simulation runs. When `simulate=True` (default),
         executes the script inside a restricted mock `flpianoroll` or `vfx` runtime and returns
-        emitted notes/voices and detected dialog knobs. Pair with `fl_script_install` to save
-        validated scripts into FL Studio's script folders. Read-only; never writes files.
+        capped preview notes/voices (up to `max_preview_events`, preserving exact counts) and
+        detected dialog knobs. Returns `code` when generated from `template_id`, or
+        `code_provided=True` + `code_chars` without echoing custom `code` back. Pair with
+        `fl_script_install` to save validated scripts into FL Studio's script folders.
+        Read-only; never writes files.
         """
         from .. import fl_script_studio
+
+        if (
+            isinstance(max_preview_events, bool)
+            or not isinstance(max_preview_events, int)
+            or not (1 <= max_preview_events <= 1024)
+        ):
+            raise ValueError(
+                f"max_preview_events must be an integer between 1 and 1024, got {max_preview_events!r}"
+            )
 
         has_tpl = bool(template_id and str(template_id).strip())
         has_code = code is not None
@@ -732,29 +748,63 @@ def register(tools: ToolRegistrar) -> None:
         simulation: dict[str, Any] | None = None
         if simulate and validation["ok"]:
             if eff_kind == "piano_roll":
-                simulation = fl_script_studio.simulate_piano_roll_script(
+                raw_sim = fl_script_studio.simulate_piano_roll_script(
                     eff_code,
                     input_notes=input_notes,
                     form_values=form_values,
                     ppq=ppq,
                 )
             else:
-                simulation = fl_script_studio.simulate_vfx_script(
+                raw_sim = fl_script_studio.simulate_vfx_script(
                     eff_code,
                     trigger_voices=trigger_voices,
                     form_values=form_values,
                     ticks=ticks,
                 )
+            if isinstance(raw_sim, dict):
+                sim_out = dict(raw_sim)
+                truncated = False
+                if isinstance(sim_out.get("output_notes"), list):
+                    orig_notes = sim_out["output_notes"]
+                    total_out = sim_out.get("output_count", len(orig_notes))
+                    sim_out["output_count"] = total_out
+                    if len(orig_notes) > max_preview_events:
+                        sim_out["output_notes"] = orig_notes[:max_preview_events]
+                        truncated = True
+                if isinstance(sim_out.get("emitted_voices"), list):
+                    orig_emitted = sim_out["emitted_voices"]
+                    total_emitted = sim_out.get("emitted_count", len(orig_emitted))
+                    sim_out["emitted_count"] = total_emitted
+                    sim_out["total_emitted"] = total_emitted
+                    if len(orig_emitted) > max_preview_events:
+                        sim_out["emitted_voices"] = orig_emitted[:max_preview_events]
+                        truncated = True
+                if isinstance(sim_out.get("input_voices"), list):
+                    orig_in = sim_out["input_voices"]
+                    sim_out["input_voice_count"] = len(orig_in)
+                    if len(orig_in) > max_preview_events:
+                        sim_out["input_voices"] = orig_in[:max_preview_events]
+                        truncated = True
+                sim_out["truncated"] = truncated
+                sim_out["max_preview_events"] = max_preview_events
+                simulation = sim_out
+            else:
+                simulation = raw_sim
 
         overall_ok = bool(validation["ok"]) and (True if simulation is None else bool(simulation.get("ok")))
-        return {
+        result: dict[str, Any] = {
             "ok": overall_ok,
             "kind": eff_kind,
             **gen_meta,
-            "code": eff_code,
             "validation": validation,
             "simulation": simulation,
         }
+        if has_tpl:
+            result["code"] = eff_code
+        else:
+            result["code_provided"] = True
+            result["code_chars"] = len(eff_code)
+        return result
 
     @tools.write("Install Validated FL 2026 Script", destructive=False)
     def fl_script_install(

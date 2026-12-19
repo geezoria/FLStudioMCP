@@ -2000,10 +2000,12 @@ def _soft_clip_master(stereo: Any, ceiling_dbfs: float = _SOFT_CLIP_CEILING_DBFS
     return np.clip(out, -ceiling, ceiling)
 
 
-def _write_stereo_wav_atomic(path: Path, stereo: Any, sr: int) -> None:
+def _write_stereo_wav_atomic(path: Path, stereo: Any, sr: int, *, overwrite: bool = True) -> None:
     """Write ``(N, 2)`` float array as 16-bit stereo PCM WAV atomically."""
     import numpy as np
 
+    if not overwrite and path.exists():
+        raise FileExistsError(f"output_path already exists: {path}; pass overwrite=True to replace it")
     path.parent.mkdir(parents=True, exist_ok=True)
     clipped = np.clip(np.nan_to_num(stereo, nan=0.0, posinf=0.0, neginf=0.0), -1.0, 1.0)
     interleaved = np.round(clipped * 32767.0).astype("<i2")
@@ -2016,6 +2018,8 @@ def _write_stereo_wav_atomic(path: Path, stereo: Any, sr: int) -> None:
             wf.setsampwidth(2)
             wf.setframerate(int(sr))
             wf.writeframes(interleaved.tobytes())
+        if not overwrite and path.exists():
+            raise FileExistsError(f"output_path already exists: {path}; pass overwrite=True to replace it")
         os.replace(tmp_path, path)
     finally:
         if tmp_path.exists():
@@ -2025,7 +2029,12 @@ def _write_stereo_wav_atomic(path: Path, stereo: Any, sr: int) -> None:
                 pass
 
 
-def _resolve_output_path(output_path: str | Path | None, flp_stem: str) -> Path:
+def _resolve_output_path(
+    output_path: str | Path | None,
+    flp_stem: str,
+    *,
+    overwrite: bool = False,
+) -> Path:
     if output_path is None:
         safe_stem = (re.sub(r"[^A-Za-z0-9._-]+", "_", flp_stem).strip("_") or "preview")[:64]
         temp_dir = Path(tempfile.gettempdir()) / "flmcp_preview"
@@ -2038,6 +2047,10 @@ def _resolve_output_path(output_path: str | Path | None, flp_stem: str) -> Path:
         raise ValueError(f"output_path must end in .wav, got {str(guarded)!r}")
     if guarded.exists() and guarded.is_dir():
         raise ValueError(f"output_path is a directory: {str(guarded)!r}")
+    if guarded.exists() and not overwrite:
+        raise FileExistsError(
+            f"output_path already exists: {guarded}; pass overwrite=True to replace it"
+        )
     return guarded
 
 
@@ -2151,6 +2164,7 @@ def render_flp_preview(
     flp_path: str | Path,
     *,
     output_path: str | Path | None = None,
+    overwrite: bool = False,
     sample_rate: int = 22050,
     max_seconds: float = 30.0,
     start_bar: float | None = None,
@@ -2165,11 +2179,15 @@ def render_flp_preview(
 
     Runs completely headlessly while FL Studio stays open. Guards ``flp_path``,
     ``output_path``, ``vst_plugins``, and every resolved sample file via
-    ``path_guard.guard_path``.
+    ``path_guard.guard_path``. Refuses to overwrite an existing file at
+    ``output_path`` unless ``overwrite=True`` (always succeeds when
+    ``output_path=None`` by writing to a fresh unique temporary file).
     """
     t_start = time.perf_counter()
 
-    # Validate numeric arguments up front.
+    # Validate arguments up front.
+    if not isinstance(overwrite, bool):
+        raise ValueError(f"overwrite must be a bool, got {overwrite!r}")
     if isinstance(sample_rate, bool) or not isinstance(sample_rate, int):
         raise ValueError(f"sample_rate must be an integer, got {sample_rate!r}")
     if not _MIN_SAMPLE_RATE <= sample_rate <= _MAX_SAMPLE_RATE:
@@ -2205,7 +2223,7 @@ def render_flp_preview(
     # Parse & guard input FLP and output path.
     graph = inspect_flp_render_graph(flp_path, fallback_pattern_mode=fallback_pattern_mode)
     guarded_flp = Path(graph["flp_path"])
-    out_wav = _resolve_output_path(output_path, guarded_flp.stem)
+    out_wav = _resolve_output_path(output_path, guarded_flp.stem, overwrite=overwrite)
     warnings: list[str] = list(graph["warnings"])
 
     import numpy as np
@@ -2823,7 +2841,12 @@ def render_flp_preview(
                 allow_missing=True,
             )
             t_peak = float(np.max(np.abs(buf)))
-            _write_stereo_wav_atomic(stem_path, _soft_clip_master(buf), sample_rate)
+            _write_stereo_wav_atomic(
+                stem_path,
+                _soft_clip_master(buf),
+                sample_rate,
+                overwrite=overwrite or (output_path is None),
+            )
             stems_result[str(t_idx)] = {
                 "track": t_idx,
                 "name": mt_info["name"],
@@ -2900,7 +2923,12 @@ def render_flp_preview(
         warnings.append("Rendered audio is silent.")
 
     # Write 16-bit stereo PCM WAV atomically.
-    _write_stereo_wav_atomic(out_wav, master_out, sample_rate)
+    _write_stereo_wav_atomic(
+        out_wav,
+        master_out,
+        sample_rate,
+        overwrite=overwrite or (output_path is None),
+    )
 
     # Automated BS.1770 loudness & phase audit.
     integrated_lufs: float | None = None

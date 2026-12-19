@@ -35,7 +35,45 @@ log = logging.getLogger(__name__)
 
 AUDIO_EXTENSIONS = frozenset({".wav", ".flac", ".ogg", ".mp3", ".aif", ".aiff"})
 FEATURE_VEC_V2_DIM = 40
+MAX_SEARCH_LIMIT = 200
 _DEFAULT_CLAP_MODEL = "laion/larger_clap_music_and_audioset"
+
+
+def _validate_int_arg(
+    name: str,
+    value: Any,
+    *,
+    min_val: int,
+    max_val: int | None = None,
+) -> int:
+    """Validate an integer argument, rejecting booleans, non-ints, NaN/Inf, and out-of-range values."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be an integer, got {value!r}")
+    if value < min_val or (max_val is not None and value > max_val):
+        if max_val is not None:
+            raise ValueError(f"{name} must be between {min_val} and {max_val}, got {value}")
+        raise ValueError(f"{name} must be >= {min_val}, got {value}")
+    return value
+
+
+def _validate_finite_float_arg(
+    name: str,
+    value: Any,
+    *,
+    min_val: float | None = None,
+    exclusive_min: bool = False,
+) -> float:
+    """Validate a finite numeric argument, rejecting booleans, NaN, Inf, and out-of-range values."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    fval = float(value)
+    if not math.isfinite(fval):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    if min_val is not None:
+        if (exclusive_min and fval <= min_val) or (not exclusive_min and fval < min_val):
+            op = ">" if exclusive_min else ">="
+            raise ValueError(f"{name} must be {op} {min_val}, got {fval}")
+    return fval
 
 _NOTE_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
 _ENHARMONIC: dict[str, str] = {
@@ -1193,8 +1231,7 @@ def index_samples(
     clap_provider: Any = None,
 ) -> dict[str, Any]:
     """Incrementally scan sample folders into the local SQLite semantic sample index (v2 40-D + optional CLAP)."""
-    if max_files < 1:
-        raise ValueError("max_files must be >= 1")
+    max_files = _validate_int_arg("max_files", max_files, min_val=1)
     if clap_backend not in {"auto", "onnx", "transformers", "none"}:
         raise ValueError("clap_backend must be 'auto', 'onnx', 'transformers', or 'none'")
     if folders:
@@ -1764,10 +1801,14 @@ def search_samples(
     clap_provider: Any = None,
 ) -> dict[str, Any]:
     """Search the local semantic sample index by natural-language timbre, category, key, BPM, character, or audio similarity."""
-    if limit < 1:
-        raise ValueError("limit must be >= 1")
-    if not math.isfinite(bpm_tolerance) or bpm_tolerance < 0:
-        raise ValueError("bpm_tolerance must be finite and >= 0")
+    limit = _validate_int_arg("limit", limit, min_val=1, max_val=MAX_SEARCH_LIMIT)
+    bpm_tolerance = _validate_finite_float_arg("bpm_tolerance", bpm_tolerance, min_val=0.0)
+    if bpm is not None:
+        bpm = _validate_finite_float_arg("bpm", bpm, min_val=0.0, exclusive_min=True)
+    if duration_min is not None:
+        duration_min = _validate_finite_float_arg("duration_min", duration_min, min_val=0.0)
+    if duration_max is not None:
+        duration_max = _validate_finite_float_arg("duration_max", duration_max, min_val=0.0)
     if semantic_mode not in {"auto", "acoustic", "clap", "literal"}:
         raise ValueError("semantic_mode must be 'auto', 'acoustic', 'clap', or 'literal'")
     if clap_backend not in {"auto", "onnx", "transformers", "none"}:
