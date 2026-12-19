@@ -189,3 +189,18 @@ and run `live_check.py --write` too: the stubs can't tell you what FL really doe
    then to the MCP Registry (GitHub OIDC), and creates the GitHub release with
    the wheel, the sdist and `flmcp-X.Y.Z.mcpb`. Agents push a release tag only
    when the maintainer asks.
+
+## Workspace & Worktree Hygiene
+
+- **Clean up worktrees after merging or finishing a task.** Once a worktree's
+  changes are merged into `main` (or pushed to remote and no longer needed) and
+  `git status --porcelain` is clean, remove it with `git worktree remove <path>`
+  and run `git worktree prune`. Avoid leaving idle worktrees or duplicate
+  `.venv` folders in `.t3/worktrees/fLMCP`.
+- **Never follow junctions or symlinks on Windows** when deleting directories.
+  Prefer `git worktree remove`; if only gitignored files block removal on a
+  verified-clean worktree, clear it with
+  `robocopy <empty_dir> <target> /MIR /XJ /R:2 /W:1` before pruning.
+- **Clean up temporary and runtime files** created during work or testing
+  (`mcp_*.json`, `fLMCP_*.json`, `fLMCP_log.txt`, scratch WAVs/renders, stale
+  `dist/` artifacts) and never commit them.
