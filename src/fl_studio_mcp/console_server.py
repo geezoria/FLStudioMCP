@@ -30,7 +30,9 @@ import logging
 import math
 import os
 import queue
+import re
 import secrets
+import select
 import socket
 import tempfile
 import threading
@@ -49,8 +51,10 @@ log = logging.getLogger(__name__)
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_POLL_MS = 2500
 SSE_EVENTS_PATH = "/api/events"
+SSE_TOKEN_COOKIE = "flmcp_console_token"
 MAX_SSE_SUBSCRIBERS = 16
 SSE_HEARTBEAT_SEC = 15.0
+SSE_EOF_POLL_SEC = 0.5
 SSE_WATCH_POLL_SEC = 0.5
 MAX_BODY_BYTES = 1_048_576  # 1 MiB
 MAX_FLP_FILE_BYTES = 256 * 1024 * 1024  # 256 MiB
@@ -59,6 +63,9 @@ _DRAIN_DEADLINE_SEC = 1.0
 _HANDLER_TIMEOUT_SEC = 10.0
 _MAX_ROLLBACK_STEPS = 10
 TOKEN_HEADER = "X-FLMCP-Token"
+
+_TOKEN_LOG_RE = re.compile(r"(?i)token=[^&\s\"']+")
+_CTRL_LOG_RE = re.compile(r"[\x00-\x1f\x7f]+")
 
 _ALLOWED_BIND_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost"})
 _ALLOWED_FETCH_SITES: frozenset[str] = frozenset({"none", "same-origin"})
@@ -982,6 +989,40 @@ def _extract_mcp_result(result: Any) -> dict[str, Any]:
     return {"ok": True}
 
 
+def _scrub_http_log_message(message: str) -> str:
+    """Redact query tokens and strip control chars so HTTP debug logs never leak secrets."""
+    redacted = _TOKEN_LOG_RE.sub("token=[REDACTED]", message)
+    return _CTRL_LOG_RE.sub(" ", redacted)
+
+
+def _is_socket_closed(sock: socket.socket) -> bool:
+    """Return True if peer has closed or reset ``sock`` (non-blocking select + MSG_PEEK)."""
+    try:
+        readable, _, errored = select.select([sock], [], [sock], 0.0)
+        if errored:
+            return True
+        if readable:
+            peek = sock.recv(1, socket.MSG_PEEK)
+            if not peek:
+                return True
+    except (OSError, ValueError):
+        return True
+    return False
+
+
+def _payload_matches_project(state: dict[str, Any] | None, target_proj_path: str | None) -> bool:
+    """Return True iff broadcast ``state`` belongs to ``target_proj_path`` (prevents cross-project leaks)."""
+    if not isinstance(state, dict):
+        return False
+    proj = state.get("project")
+    p_path = proj.get("path") if isinstance(proj, dict) else None
+    if target_proj_path is None:
+        return p_path is None or p_path == ""
+    if not isinstance(p_path, str) or not p_path:
+        return False
+    return _normalize_path_key(p_path) == _normalize_path_key(target_proj_path)
+
+
 class _LoopbackHTTPServer(http.server.ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -1002,7 +1043,11 @@ class _ConsoleRequestHandler(http.server.BaseHTTPRequestHandler):
     server: _LoopbackHTTPServer
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-        log.debug("console_http: " + format, *args)
+        try:
+            rendered = format % args if args else str(format)
+        except Exception:  # noqa: BLE001
+            rendered = f"{format} {args!r}"
+        log.debug("console_http: %s", _scrub_http_log_message(rendered))
 
     def _allowed_hosts(self) -> set[str]:
         port = self.server.console_server.port
@@ -1107,12 +1152,29 @@ class _ConsoleRequestHandler(http.server.BaseHTTPRequestHandler):
             return False
         return True
 
-    def _validate_sse_token(self, query: str) -> bool:
-        """Validate ``X-FLMCP-Token`` header OR ``?token=`` query param in constant time.
+    def _extract_sse_cookie_tokens(self) -> list[str]:
+        found: list[str] = []
+        for raw_hdr in self.headers.get_all("Cookie") or []:
+            if not isinstance(raw_hdr, str):
+                continue
+            for part in raw_hdr.split(";"):
+                name, sep, val = part.partition("=")
+                if not sep:
+                    continue
+                if name.strip() == SSE_TOKEN_COOKIE:
+                    cleaned = val.strip()
+                    if len(cleaned) >= 2 and cleaned[0] == '"' and cleaned[-1] == '"':
+                        cleaned = cleaned[1:-1]
+                    found.append(urllib.parse.unquote(cleaned))
+        return found
 
-        Browsers' native ``EventSource`` cannot set custom HTTP headers, so SSE
-        permits ``?token=<session_token>`` alongside strict Host/Origin/Fetch-Site
-        validation. If ``X-FLMCP-Token`` IS present, it is authoritative.
+    def _validate_sse_token(self, query: str) -> bool:
+        """Validate SSE auth via ``X-FLMCP-Token`` header, ``HttpOnly`` cookie, or ``?token=`` fallback.
+
+        Precedence (fail-closed if a higher-priority credential is present):
+        1. ``X-FLMCP-Token`` header (authoritative when present).
+        2. ``flmcp_console_token`` ``HttpOnly; SameSite=Strict; Path=/api/events`` cookie.
+        3. ``?token=`` query parameter fallback.
         """
         expected = self.server.console_server.token
         hdr_tokens = self.headers.get_all(TOKEN_HEADER) or []
@@ -1126,6 +1188,19 @@ class _ConsoleRequestHandler(http.server.BaseHTTPRequestHandler):
                 return True
             self._send_json(403, {"ok": False, "error": "invalid_token"}, close_after=True)
             return False
+
+        cookie_tokens = self._extract_sse_cookie_tokens()
+        if cookie_tokens:
+            if (
+                len(cookie_tokens) == 1
+                and isinstance(cookie_tokens[0], str)
+                and cookie_tokens[0]
+                and hmac.compare_digest(cookie_tokens[0], expected)
+            ):
+                return True
+            self._send_json(403, {"ok": False, "error": "invalid_token"}, close_after=True)
+            return False
+
         params = urllib.parse.parse_qs(query, keep_blank_values=True)
         q_tokens = params.get("token") or []
         if (
@@ -1162,7 +1237,7 @@ class _ConsoleRequestHandler(http.server.BaseHTTPRequestHandler):
         if not ok:
             return
         cs = self.server.console_server
-        sub_queue = cs._subscribe_sse()
+        sub_queue = cs._subscribe_sse(proj_path)
         if sub_queue is None:
             self._send_json(503, {"ok": False, "error": "too_many_subscribers"}, close_after=True)
             return
@@ -1184,14 +1259,23 @@ class _ConsoleRequestHandler(http.server.BaseHTTPRequestHandler):
             self.wfile.flush()
 
             heartbeat = cs._sse_heartbeat_sec
+            poll_sec = min(SSE_EOF_POLL_SEC, heartbeat)
+            last_write = time.monotonic()
             while not cs._stop_event.is_set():
+                remaining_hb = heartbeat - (time.monotonic() - last_write)
+                wait_sec = min(poll_sec, max(0.05, remaining_hb))
                 try:
-                    item = sub_queue.get(timeout=heartbeat)
+                    item = sub_queue.get(timeout=wait_sec)
                 except queue.Empty:
                     if cs._stop_event.is_set():
                         break
-                    self.wfile.write(b": heartbeat\n\n")
-                    self.wfile.flush()
+                    if _is_socket_closed(self.connection):
+                        break
+                    now = time.monotonic()
+                    if now - last_write >= heartbeat:
+                        self.wfile.write(b": heartbeat\n\n")
+                        self.wfile.flush()
+                        last_write = now
                     continue
                 if item is None:
                     break
@@ -1201,26 +1285,42 @@ class _ConsoleRequestHandler(http.server.BaseHTTPRequestHandler):
                     ev_state = cs.get_state(proj_path)
                 self.wfile.write(self._encode_sse_frame(ev_name, ev_state))
                 self.wfile.flush()
+                last_write = time.monotonic()
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, OSError):
             log.debug("console_sse: client disconnected", exc_info=True)
         finally:
             cs._unsubscribe_sse(sub_queue)
 
     def _parse_project_query(self, query: str) -> tuple[bool, str | None]:
+        pinned = self.server.console_server.project_path
         params = urllib.parse.parse_qs(query, keep_blank_values=True)
         if "project_path" not in params:
-            return True, self.server.console_server.project_path
-        raw_val = params["project_path"][0]
+            return True, pinned
+        values = params["project_path"]
+        if len(values) != 1:
+            self._send_json(400, {"ok": False, "error": "duplicate_project_path"})
+            return False, None
+        raw_val = values[0]
+        if raw_val == "":
+            if pinned is not None:
+                self._send_json(403, {"ok": False, "error": "project_path_pinned"})
+                return False, None
+            return True, None
         try:
-            return True, _guard_http_project_path(
+            guarded = _guard_http_project_path(
                 raw_val,
-                pinned_project_path=self.server.console_server.project_path,
+                pinned_project_path=pinned,
                 require_flp=True,
                 max_bytes=MAX_FLP_FILE_BYTES,
             )
         except ValueError as exc:
             self._send_json(400, {"ok": False, "error": str(exc)})
             return False, None
+        if pinned is not None:
+            if guarded is None or _normalize_path_key(guarded) != _normalize_path_key(pinned):
+                self._send_json(403, {"ok": False, "error": "project_path_pinned"})
+                return False, None
+        return True, guarded
 
     def _drain_oversized_body(self, remaining: int) -> None:
         """Discard a modest unread oversized body within a 1s monotonic deadline so Windows reads HTTP 413 cleanly."""
@@ -1283,13 +1383,19 @@ class _ConsoleRequestHandler(http.server.BaseHTTPRequestHandler):
                     "token": cs.token,
                     "pollMs": cs.poll_ms,
                     "eventsPath": SSE_EVENTS_PATH,
+                    "sseCookieAuth": True,
                 },
             )
+            cookie_val = urllib.parse.quote(cs.token, safe="-_~.")
+            set_cookie = f"{SSE_TOKEN_COOKIE}={cookie_val}; HttpOnly; SameSite=Strict; Path={SSE_EVENTS_PATH}"
             self._send_bytes(
                 200,
                 html.encode("utf-8"),
                 content_type="text/html; charset=utf-8",
-                extra_headers=(("Content-Security-Policy", session_console.CONSOLE_STANDALONE_HTTP_CSP),),
+                extra_headers=(
+                    ("Content-Security-Policy", session_console.CONSOLE_STANDALONE_HTTP_CSP),
+                    ("Set-Cookie", set_cookie),
+                ),
             )
             return
         if req_path == "/api/state":
@@ -1472,7 +1578,7 @@ class ConsoleServer:
         self._mcp_lock = threading.Lock()
         self._mcp_app: Any = None
         self._sse_lock = threading.Lock()
-        self._sse_subscribers: set[queue.Queue[dict[str, Any] | None]] = set()
+        self._sse_subscribers: dict[queue.Queue[dict[str, Any] | None], str | None] = {}
         self._stop_event = threading.Event()
         self._last_fingerprint: str | None = None
 
@@ -1505,17 +1611,31 @@ class ConsoleServer:
         with self._sse_lock:
             return len(self._sse_subscribers)
 
-    def _subscribe_sse(self) -> queue.Queue[dict[str, Any] | None] | None:
+    def _subscribe_sse(self, proj_path: str | None = None) -> queue.Queue[dict[str, Any] | None] | None:
         with self._sse_lock:
             if self._stop_event.is_set() or len(self._sse_subscribers) >= self._max_sse_subscribers:
                 return None
-            q: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=32)
-            self._sse_subscribers.add(q)
+            need_fp = not self._sse_subscribers or self._last_fingerprint is None
+        if need_fp:
+            fp = self._compute_state_fingerprint()
+            with self._sse_lock:
+                if self._stop_event.is_set() or len(self._sse_subscribers) >= self._max_sse_subscribers:
+                    return None
+                if not self._sse_subscribers or self._last_fingerprint is None:
+                    self._last_fingerprint = fp
+                q: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=32)
+                self._sse_subscribers[q] = proj_path
+                return q
+        with self._sse_lock:
+            if self._stop_event.is_set() or len(self._sse_subscribers) >= self._max_sse_subscribers:
+                return None
+            q = queue.Queue(maxsize=32)
+            self._sse_subscribers[q] = proj_path
             return q
 
     def _unsubscribe_sse(self, q: queue.Queue[dict[str, Any] | None]) -> None:
         with self._sse_lock:
-            self._sse_subscribers.discard(q)
+            self._sse_subscribers.pop(q, None)
 
     def _enqueue_subscriber(
         self,
@@ -1541,26 +1661,32 @@ class ConsoleServer:
     ) -> int:
         """Push a real-time SSE ``state`` update to all connected subscribers (<10 ms)."""
         with self._sse_lock:
-            subscribers = list(self._sse_subscribers)
+            subscribers = list(self._sse_subscribers.items())
         if not subscribers:
             return 0
-        if isinstance(payload, dict):
-            state_payload = dict(payload)
-        else:
-            try:
-                state_payload = self.get_state(self._project_path)
-            except Exception:  # noqa: BLE001
-                log.debug("console_sse: get_state failed during notify", exc_info=True)
-                state_payload = {
-                    "ok": True,
-                    "resource_uri": session_console.CONSOLE_RESOURCE_URI,
-                }
-        event_item: dict[str, Any] = {
-            "event": "state",
-            "reason": str(reason or "update"),
-            "state": state_payload,
-        }
-        for q in subscribers:
+        cached_by_key: dict[str | None, dict[str, Any]] = {}
+        for q, sub_proj_path in subscribers:
+            sub_key = _normalize_path_key(sub_proj_path) if sub_proj_path is not None else None
+            if sub_key in cached_by_key:
+                sub_state = cached_by_key[sub_key]
+            elif isinstance(payload, dict) and _payload_matches_project(payload, sub_proj_path):
+                sub_state = dict(payload)
+                cached_by_key[sub_key] = sub_state
+            else:
+                try:
+                    sub_state = self.get_state(sub_proj_path)
+                except Exception:  # noqa: BLE001
+                    log.debug("console_sse: get_state failed during notify", exc_info=True)
+                    sub_state = {
+                        "ok": True,
+                        "resource_uri": session_console.CONSOLE_RESOURCE_URI,
+                    }
+                cached_by_key[sub_key] = sub_state
+            event_item: dict[str, Any] = {
+                "event": "state",
+                "reason": str(reason or "update"),
+                "state": sub_state,
+            }
             self._enqueue_subscriber(q, event_item)
         return len(subscribers)
 
@@ -1595,11 +1721,14 @@ class ConsoleServer:
             if not has_subs:
                 continue
             fp = self._compute_state_fingerprint()
-            if self._last_fingerprint is None:
-                self._last_fingerprint = fp
-                continue
-            if fp != self._last_fingerprint:
-                self._last_fingerprint = fp
+            changed = False
+            with self._sse_lock:
+                if self._last_fingerprint is None:
+                    self._last_fingerprint = fp
+                elif fp != self._last_fingerprint:
+                    self._last_fingerprint = fp
+                    changed = True
+            if changed:
                 self.notify_state_changed("state_changed")
 
     def start(self) -> None:
@@ -1607,7 +1736,9 @@ class ConsoleServer:
             if self._httpd is not None:
                 return
             self._stop_event.clear()
-            self._last_fingerprint = None
+            initial_fp = self._compute_state_fingerprint()
+            with self._sse_lock:
+                self._last_fingerprint = initial_fp
             httpd = _LoopbackHTTPServer((self._host, self._requested_port), _ConsoleRequestHandler, self)
             self._port = int(httpd.server_address[1])
             thread = threading.Thread(
@@ -1638,7 +1769,7 @@ class ConsoleServer:
             self._watcher_thread = None
             self._stop_event.set()
         with self._sse_lock:
-            for q in list(self._sse_subscribers):
+            for q in list(self._sse_subscribers.keys()):
                 self._enqueue_subscriber(q, None)
         if watcher is not None and watcher.is_alive():
             watcher.join(timeout=1.0)
@@ -1801,6 +1932,7 @@ __all__ = [
     "MAX_BODY_BYTES",
     "MAX_SSE_SUBSCRIBERS",
     "SSE_EVENTS_PATH",
+    "SSE_TOKEN_COOKIE",
     "TOKEN_HEADER",
     "collect_console_state",
     "is_action_allowed",

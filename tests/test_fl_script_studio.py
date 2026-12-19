@@ -417,3 +417,201 @@ def test_install_and_list_fl_scripts_with_security_guards(tmp_path, monkeypatch)
         gen_pr["code"], name="AllowedOne", kind="piano_roll", target_dir=allowed, dry_run=False
     )
     assert ok_inside["ok"] is True and Path(ok_inside["path"]).is_file()
+
+
+# ---------------------------------------------------------------------------
+# Wave 1 Audit Adversarial Security & Isolation Regression Tests (WF-P4)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        # [SEC-C1] Frame / code / generator / coroutine / traceback / cell / func introspection & private attrs
+        "g = (x for x in [1])\n    _ = g.gi_frame",
+        "g = (x for x in [1])\n    _ = g.gi_code",
+        "g = (x for x in [1])\n    _ = g.gi_yieldfrom",
+        "x.cr_frame",
+        "x.ag_frame",
+        "x.tb_frame",
+        "x.tb_next",
+        "x.f_globals",
+        "x.f_builtins",
+        "x.f_locals",
+        "x.f_back",
+        "x.co_code",
+        "x.co_consts",
+        "x.func_globals",
+        "x.im_func",
+        "x.cell_contents",
+        "import random\n    _ = random._os",
+        "x._private",
+        # [SEC-C1] Generator / async syntax
+        "yield 1",
+        "yield from [1, 2]",
+        # [SEC-H1] format / format_map attribute & builtin
+        "'{0.__class__.__mro__}'.format(1)",
+        "'{x.__globals__}'.format_map({'x': apply})",
+        "f = str.format",
+        "f = str.format_map",
+        "format(1)",
+        "f = format",
+        # [SEC-H2] Bare Name aliasing (not just direct Call!)
+        "f = eval",
+        "f = exec",
+        "f = open",
+        "g = getattr",
+        "s = setattr",
+        "d = delattr",
+        "h = hasattr",
+        "t = type",
+        "o = object",
+        "d = dir",
+        "v = vars",
+        "gl = globals",
+        "lo = locals",
+        "sp = super",
+        "cm = classmethod",
+        "sm = staticmethod",
+        "pr = property",
+        "bp = breakpoint",
+        "inp = input",
+        "mv = memoryview",
+        "x = __loader__",
+        "x = __spec__",
+        "x = __name__",
+        "x = __hidden",
+    ],
+)
+def test_adversarial_ast_blocks_c1_h1_h2_escapes(snippet):
+    code = f"import flpianoroll as flp\ndef apply(form):\n    {snippet}\n"
+    res = studio.validate_fl_script(code, kind="piano_roll")
+    assert res["ok"] is False, f"Expected AST rejection for: {snippet}"
+    assert res["errors"]
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        # [SEC-C1] Async function / await
+        "import flpianoroll as flp\nasync def helper():\n    return 1\ndef apply(form):\n    pass\n",
+        "import flpianoroll as flp\nasync def apply(form):\n    await form\n",
+        # [SEC-C2] ImportFrom star / dunder / private symbol / private alias
+        "from math import *\ndef apply(form):\n    pass\n",
+        "from math import __spec__\ndef apply(form):\n    pass\n",
+        "from math import __loader__\ndef apply(form):\n    pass\n",
+        "from random import _os\ndef apply(form):\n    pass\n",
+        "from math import sin as _sin\ndef apply(form):\n    pass\n",
+        "import math as _m\ndef apply(form):\n    pass\n",
+        "import math.sub\ndef apply(form):\n    pass\n",
+        "from math.sub import sin\ndef apply(form):\n    pass\n",
+        # [SEC-C3] Structural pattern matching (match/case MatchClass attribute extraction)
+        (
+            "import flpianoroll as flp\n"
+            "def apply(form):\n"
+            "    try:\n"
+            "        1 / 0\n"
+            "    except ZeroDivisionError as e:\n"
+            "        match e:\n"
+            "            case ZeroDivisionError(__traceback__=tb):\n"
+            "                pass\n"
+        ),
+        (
+            "import flpianoroll as flp\n"
+            "def apply(form):\n"
+            "    match '':\n"
+            "        case str(__class__=c):\n"
+            "            pass\n"
+        ),
+    ],
+)
+def test_adversarial_ast_blocks_c1_async_c2_importfrom_c3_match(code):
+    res = studio.validate_fl_script(code, kind="piano_roll")
+    assert res["ok"] is False, f"Expected AST rejection for:\n{code}"
+    assert res["errors"]
+
+
+def test_safe_wrappers_input_caps_and_isolated_subprocess_timeout_and_env(monkeypatch):
+    import random as stdlib_random
+    import time as stdlib_time
+
+    # [SEC-H3] Clean math & random wrappers do not expose raw stdlib internals
+    safe_math = studio._make_safe_math_module()
+    assert safe_math.__loader__ is None
+    assert safe_math.__spec__ is None
+    assert safe_math.sin(0.0) == 0.0
+    assert not hasattr(safe_math, "_private")
+
+    safe_rand = studio._make_safe_random_module(seed=7)
+    assert safe_rand.Random is not stdlib_random.Random
+    assert not hasattr(safe_rand, "_os")
+    rng_a = safe_rand.Random(42)
+    rng_b = safe_rand.Random(42)
+    assert rng_a.random() == rng_b.random()
+
+    # [SEC-H3] Clean worker env excludes host secrets like FLMCP_HTTP_TOKEN
+    monkeypatch.setenv("FLMCP_HTTP_TOKEN", "top-secret-bearer-token-9999")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-should-not-leak")
+    worker_env = studio._clean_worker_env()
+    assert "FLMCP_HTTP_TOKEN" not in worker_env
+    assert "OPENAI_API_KEY" not in worker_env
+
+    # [SEC-H3] Input note / trigger voice caps enforced before subprocess launch
+    with pytest.raises(ValueError, match="input_notes"):
+        studio.simulate_piano_roll_script(
+            "import flpianoroll as flp\ndef apply(form):\n    pass\n",
+            input_notes=[{"midi": 60}] * (studio._MAX_SIM_NOTES + 1),
+        )
+    with pytest.raises(ValueError, match="trigger_voices"):
+        studio.simulate_vfx_script(
+            "import vfx\ndef onTick():\n    pass\n",
+            trigger_voices=[{"note": 60}] * (studio._MAX_SIM_VOICES + 1),
+        )
+
+    # [SEC-H3] Real isolated subprocess enforces wall-clock timeout on infinite loops & giant exponentiation
+    t0 = stdlib_time.perf_counter()
+    inf_pr = studio.simulate_piano_roll_script(
+        "import flpianoroll as flp\ndef apply(form):\n    while True:\n        pass\n",
+        timeout_sec=0.5,
+    )
+    elapsed_pr = stdlib_time.perf_counter() - t0
+    assert inf_pr["ok"] is False
+    assert inf_pr.get("timed_out") is True
+    assert "timed out" in inf_pr["error"].lower()
+    assert elapsed_pr < 3.0
+
+    t1 = stdlib_time.perf_counter()
+    inf_vfx = studio.simulate_vfx_script(
+        "import vfx\ndef onTick():\n    while True:\n        pass\n",
+        ticks=4,
+        timeout_sec=0.5,
+    )
+    elapsed_vfx = stdlib_time.perf_counter() - t1
+    assert inf_vfx["ok"] is False
+    assert inf_vfx.get("timed_out") is True
+    assert elapsed_vfx < 3.0
+
+    # [SEC-H3] Giant exponentiation DoS never hangs or crashes parent server
+    big_pow = studio.simulate_piano_roll_script(
+        "import flpianoroll as flp\ndef apply(form):\n    x = 2 ** 100_000_000\n    return len(str(x))\n",
+        timeout_sec=0.5,
+    )
+    assert big_pow["ok"] is False
+
+
+def test_l2_windows_dotted_reserved_stems_and_list_deduplication(tmp_path, monkeypatch):
+    monkeypatch.delenv(path_guard.ALLOWED_DIRS_ENV, raising=False)
+    gen_pr = studio.generate_fl_script("pr_euclidean_rhythm")
+
+    # [SEC-L2] Dotted Windows reserved device stems like CON.foo.pyscript must be rejected
+    for bad_name in ("CON.foo.pyscript", "nul.bar.py", "PRN.anything", "COM1.test.pyscript", "lpt9.evil"):
+        with pytest.raises(ValueError, match="reserved"):
+            studio.install_fl_script(gen_pr["code"], name=bad_name, kind="piano_roll", target_dir=tmp_path, dry_run=False)
+
+    # [SEC-L2] list_installed_fl_scripts(kind=None, target_dir=...) must not scan target_dir twice
+    target = tmp_path / "custom_scripts"
+    studio.install_fl_script(gen_pr["code"], name="SingleScript", kind="piano_roll", target_dir=target, dry_run=False)
+    listed = studio.list_installed_fl_scripts(kind=None, target_dir=target)
+    assert listed["ok"] is True
+    assert listed["count"] == 1
+    assert [s["name"] for s in listed["scripts"]] == ["SingleScript.pyscript"]

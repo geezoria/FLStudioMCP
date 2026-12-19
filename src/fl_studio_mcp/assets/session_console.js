@@ -37,8 +37,13 @@
   var connMode = "poll";
   var sseSource = null;
   var sseReconnectTimer = null;
+  var sseStableTimer = null;
   var sseRetryMs = 500;
   var sseErrorCount = 0;
+  var sseAuthRejected = false;
+  var ssePendingReconnect = false;
+  var MAX_WAV_DECODE_BYTES = 4 * 1024 * 1024;
+  var MAX_FALLBACK_SEED_CHARS = 1024;
   // Take previews survive re-renders (moving a playing <audio> keeps it playing).
   var takeAudio = new Map();
   var pendingSeek = new WeakMap();
@@ -149,10 +154,13 @@
   }
   function eventsUrl(api, projectPath) {
     var ep = typeof api.eventsPath === "string" && api.eventsPath ? api.eventsPath : "/api/events";
-    var url = httpBase(api) + ep + "?token=" + encodeURIComponent(api.token);
+    var params = [];
+    if (!api.sseCookieAuth) {
+      params.push("token=" + encodeURIComponent(api.token));
+    }
     var p = projectPath || (state.project && state.project.path) || "";
-    if (p) url += "&project_path=" + encodeURIComponent(String(p));
-    return url;
+    if (p) params.push("project_path=" + encodeURIComponent(String(p)));
+    return httpBase(api) + ep + (params.length ? "?" + params.join("&") : "");
   }
   function parseHttpBody(resp) {
     if (resp && typeof resp.json === "function") {
@@ -174,7 +182,12 @@
         if (!resp || !resp.ok) {
           var msg = (body && typeof body === "object" && (body.error || body.message)) ||
             ("HTTP " + (resp && resp.status != null ? resp.status : "error"));
-          throw new Error(String(msg));
+          var err = new Error(String(msg));
+          err.status = resp && resp.status != null ? Number(resp.status) : 0;
+          if (body && typeof body === "object" && typeof body.error === "string") {
+            err.errorCode = body.error;
+          }
+          throw err;
         }
         if (!body || typeof body !== "object") {
           throw new Error("Invalid JSON response");
@@ -1166,25 +1179,30 @@
   function signed(v, digits) { return (v > 0 ? "+" : "") + v.toFixed(digits); }
   // ---- A / B waveform preview canvas --------------------------------------------
   var B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  function decodeBase64Bytes(b64) {
-    var cleaned = String(b64 || "").replace(/\s+/g, "");
-    var len = cleaned.length;
-    if (!len) return [];
-    var out = [];
+  function decodeBase64Bytes(b64, maxBytes) {
+    var s = String(b64 || "");
+    var cap = num(maxBytes) != null && maxBytes > 0 ? Math.floor(maxBytes) : MAX_WAV_DECODE_BYTES;
+    var est = Math.min(cap, Math.ceil((s.length * 3) / 4));
+    var hasU8 = typeof Uint8Array === "function";
+    if (est <= 0) return hasU8 ? new Uint8Array(0) : [];
+    var out = hasU8 ? new Uint8Array(est) : [];
+    var outLen = 0;
     var buf = 0, bits = 0;
-    for (var i = 0; i < len; i++) {
-      var ch = cleaned.charAt(i);
-      if (ch === "=") break;
-      var idx = B64_CHARS.indexOf(ch);
-      if (idx < 0) return [];
+    for (var i = 0; i < s.length; i++) {
+      var code = s.charCodeAt(i);
+      if (code <= 32) continue;
+      if (code === 61) break;
+      var idx = B64_CHARS.indexOf(s.charAt(i));
+      if (idx < 0) return hasU8 ? new Uint8Array(0) : [];
       buf = (buf << 6) | idx;
       bits += 6;
       if (bits >= 8) {
         bits -= 8;
-        out.push((buf >> bits) & 255);
+        if (outLen >= cap) break;
+        out[outLen++] = (buf >> bits) & 255;
       }
     }
-    return out;
+    return hasU8 ? out.subarray(0, outLen) : out;
   }
   function u16le(bytes, off) { return (bytes[off] || 0) | ((bytes[off + 1] || 0) << 8); }
   function u32le(bytes, off) {
@@ -1192,10 +1210,11 @@
       ((bytes[off + 2] || 0) << 16) | ((bytes[off + 3] || 0) << 24)) >>> 0;
   }
   function fallbackPeaks(seedText, bins) {
+    var sample = String(seedText || "").slice(0, MAX_FALLBACK_SEED_CHARS);
     var out = [];
     var h = 2166136261 >>> 0;
-    for (var i = 0; i < seedText.length; i++) {
-      h = Math.imul(h ^ seedText.charCodeAt(i), 16777619) >>> 0;
+    for (var i = 0; i < sample.length; i++) {
+      h = Math.imul(h ^ sample.charCodeAt(i), 16777619) >>> 0;
     }
     for (var b = 0; b < bins; b++) {
       h = (Math.imul(h, 1664525) + 1013904223) >>> 0;
@@ -1207,60 +1226,67 @@
   function extractWavPeaks(uri, bins) {
     if (!uri) return null;
     var comma = uri.indexOf(",");
-    if (uri.indexOf("data:audio/") === 0 && comma > 0) {
-      var bytes = decodeBase64Bytes(uri.slice(comma + 1));
-      if (bytes.length >= 44 &&
-          bytes[0] === 82 && bytes[1] === 73 && bytes[2] === 70 && bytes[3] === 70 &&
-          bytes[8] === 87 && bytes[9] === 65 && bytes[10] === 86 && bytes[11] === 69) {
-        var channels = 1, bitsPerSample = 16, dataOff = -1, dataLen = 0;
-        var pos = 12;
-        while (pos + 8 <= bytes.length) {
-          var cid = String.fromCharCode(bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]);
-          var clen = u32le(bytes, pos + 4);
-          var body = pos + 8;
-          if (cid === "fmt " && body + 16 <= bytes.length) {
-            channels = Math.max(1, u16le(bytes, body + 2));
-            bitsPerSample = u16le(bytes, body + 14) || 16;
-          } else if (cid === "data") {
-            dataOff = body;
-            dataLen = Math.min(clen, bytes.length - body);
-            break;
-          }
-          pos = body + clen + (clen & 1);
-        }
-        var bytesPerSample = Math.max(1, Math.floor(bitsPerSample / 8));
-        var frameBytes = bytesPerSample * channels;
-        if (dataOff >= 0 && dataLen >= frameBytes && frameBytes > 0) {
-          var totalFrames = Math.floor(dataLen / frameBytes);
-          var peaks = [];
-          for (var b = 0; b < bins; b++) {
-            var f0 = Math.floor((b * totalFrames) / bins);
-            var f1 = Math.max(f0 + 1, Math.floor(((b + 1) * totalFrames) / bins));
-            var step = Math.max(1, Math.floor((f1 - f0) / 32));
-            var peak = 0;
-            for (var f = f0; f < f1 && f < totalFrames; f += step) {
-              var sOff = dataOff + f * frameBytes;
-              var val = 0;
-              if (bitsPerSample === 8) {
-                val = Math.abs((bytes[sOff] - 128) / 128);
-              } else if (bitsPerSample === 16 && sOff + 1 < bytes.length) {
-                var s16 = bytes[sOff] | (bytes[sOff + 1] << 8);
-                if (s16 >= 32768) s16 -= 65536;
-                val = Math.abs(s16 / 32768);
-              } else if (bitsPerSample === 24 && sOff + 2 < bytes.length) {
-                var s24 = bytes[sOff] | (bytes[sOff + 1] << 8) | (bytes[sOff + 2] << 16);
-                if (s24 >= 8388608) s24 -= 16777216;
-                val = Math.abs(s24 / 8388608);
-              } else if (sOff + 1 < bytes.length) {
-                var sAlt = bytes[sOff] | (bytes[sOff + 1] << 8);
-                if (sAlt >= 32768) sAlt -= 65536;
-                val = Math.abs(sAlt / 32768);
-              }
-              if (val > peak) peak = val;
+    if (/^data:audio\//i.test(uri) && comma > 0) {
+      var b64Part = uri.slice(comma + 1);
+      var head = "";
+      for (var hi = 0; hi < b64Part.length && head.length < 16; hi++) {
+        if (b64Part.charCodeAt(hi) > 32) head += b64Part.charAt(hi);
+      }
+      if (head.indexOf("UklGR") === 0) {
+        var bytes = decodeBase64Bytes(b64Part, MAX_WAV_DECODE_BYTES);
+        if (bytes.length >= 44 &&
+            bytes[0] === 82 && bytes[1] === 73 && bytes[2] === 70 && bytes[3] === 70 &&
+            bytes[8] === 87 && bytes[9] === 65 && bytes[10] === 86 && bytes[11] === 69) {
+          var channels = 1, bitsPerSample = 16, dataOff = -1, dataLen = 0;
+          var pos = 12;
+          while (pos + 8 <= bytes.length) {
+            var cid = String.fromCharCode(bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]);
+            var clen = u32le(bytes, pos + 4);
+            var body = pos + 8;
+            if (cid === "fmt " && body + 16 <= bytes.length) {
+              channels = Math.max(1, u16le(bytes, body + 2));
+              bitsPerSample = u16le(bytes, body + 14) || 16;
+            } else if (cid === "data") {
+              dataOff = body;
+              dataLen = Math.min(clen, bytes.length - body);
+              break;
             }
-            peaks.push(Math.min(1, peak));
+            pos = body + clen + (clen & 1);
           }
-          return peaks;
+          var bytesPerSample = Math.max(1, Math.floor(bitsPerSample / 8));
+          var frameBytes = bytesPerSample * channels;
+          if (dataOff >= 0 && dataLen >= frameBytes && frameBytes > 0) {
+            var totalFrames = Math.floor(dataLen / frameBytes);
+            var peaks = [];
+            for (var b = 0; b < bins; b++) {
+              var f0 = Math.floor((b * totalFrames) / bins);
+              var f1 = Math.max(f0 + 1, Math.floor(((b + 1) * totalFrames) / bins));
+              var step = Math.max(1, Math.floor((f1 - f0) / 32));
+              var peak = 0;
+              for (var f = f0; f < f1 && f < totalFrames; f += step) {
+                var sOff = dataOff + f * frameBytes;
+                var val = 0;
+                if (bitsPerSample === 8) {
+                  val = Math.abs((bytes[sOff] - 128) / 128);
+                } else if (bitsPerSample === 16 && sOff + 1 < bytes.length) {
+                  var s16 = bytes[sOff] | (bytes[sOff + 1] << 8);
+                  if (s16 >= 32768) s16 -= 65536;
+                  val = Math.abs(s16 / 32768);
+                } else if (bitsPerSample === 24 && sOff + 2 < bytes.length) {
+                  var s24 = bytes[sOff] | (bytes[sOff + 1] << 8) | (bytes[sOff + 2] << 16);
+                  if (s24 >= 8388608) s24 -= 16777216;
+                  val = Math.abs(s24 / 8388608);
+                } else if (sOff + 1 < bytes.length) {
+                  var sAlt = bytes[sOff] | (bytes[sOff + 1] << 8);
+                  if (sAlt >= 32768) sAlt -= 65536;
+                  val = Math.abs(sAlt / 32768);
+                }
+                if (val > peak) peak = val;
+              }
+              peaks.push(Math.min(1, peak));
+            }
+            return peaks;
+          }
         }
       }
     }
@@ -1651,19 +1677,19 @@
     pollTimer = null;
   }
   function startStandalonePolling(api) {
-    if (pollActive) return;
+    if (pollActive || sseAuthRejected) return;
     var rawMs = num(api.pollMs);
     if (api.pollMs === false || rawMs === 0) return;
     pollActive = true;
     var intervalMs = rawMs != null && rawMs > 0 ? Math.max(50, Math.floor(rawMs)) : 2500;
     function scheduleNext() {
-      if (!pollActive) return;
+      if (!pollActive || sseAuthRejected) return;
       clearTimeout(pollTimer);
       pollTimer = setTimeout(pollOnce, intervalMs);
     }
     function pollOnce() {
       pollTimer = null;
-      if (!pollActive) return;
+      if (!pollActive || sseAuthRejected) return;
       if (document.visibilityState === "hidden" || busy || pollInFlight) {
         scheduleNext();
         return;
@@ -1674,10 +1700,19 @@
           applyConsoleState(data, data.resource_uri === CONSOLE_URI);
           render();
         })
-        .catch(function () { /* keep current UI if server is briefly unreachable */ })
+        .catch(function (err) {
+          if (err && err.status === 403) {
+            sseAuthRejected = true;
+            closeSse();
+            stopStandalonePolling();
+            connMode = "poll";
+            renderConnMode();
+            toast("Session token rejected (HTTP 403) — reload the console", true);
+          }
+        })
         .then(function () {
           pollInFlight = false;
-          scheduleNext();
+          if (!sseAuthRejected) scheduleNext();
         });
     }
     scheduleNext();
@@ -1686,6 +1721,9 @@
   function closeSse() {
     clearTimeout(sseReconnectTimer);
     sseReconnectTimer = null;
+    clearTimeout(sseStableTimer);
+    sseStableTimer = null;
+    ssePendingReconnect = false;
     if (sseSource) {
       try { sseSource.close(); } catch (e) { /* ignore */ }
       sseSource = null;
@@ -1710,16 +1748,59 @@
       startStandalonePolling(api);
       return;
     }
+    function markSseHealthy() {
+      clearTimeout(sseStableTimer);
+      sseStableTimer = null;
+      sseRetryMs = 500;
+      sseErrorCount = 0;
+    }
     function handlePayload(raw) {
-      if (typeof raw !== "string" || !raw) return;
+      if (typeof raw !== "string" || !raw) return false;
       var parsed = null;
-      try { parsed = JSON.parse(raw); } catch (e) { return; }
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+      try { parsed = JSON.parse(raw); } catch (e) { return false; }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
       applyConsoleState(parsed, parsed.resource_uri === CONSOLE_URI);
       render();
+      return true;
+    }
+    function scheduleReconnect() {
+      if (closed || sseAuthRejected) return;
+      if (document.visibilityState === "hidden") {
+        ssePendingReconnect = true;
+        return;
+      }
+      var baseDelay = sseRetryMs;
+      var jitter = Math.floor(Math.random() * Math.max(1, Math.round(baseDelay * 0.25)));
+      var delay = baseDelay + jitter;
+      sseRetryMs = Math.min(8000, sseRetryMs * 2);
+      clearTimeout(sseReconnectTimer);
+      sseReconnectTimer = setTimeout(function () {
+        sseReconnectTimer = null;
+        if (closed || sseAuthRejected) return;
+        if (document.visibilityState === "hidden") {
+          ssePendingReconnect = true;
+          return;
+        }
+        connect();
+      }, delay);
+    }
+    if (typeof document.addEventListener === "function") {
+      document.addEventListener("visibilitychange", function () {
+        if (closed || sseAuthRejected) return;
+        if (document.visibilityState !== "hidden" && ssePendingReconnect && !sseSource) {
+          ssePendingReconnect = false;
+          connect();
+        }
+      });
     }
     function connect() {
-      if (closed) return;
+      if (closed || sseAuthRejected) return;
+      if (document.visibilityState === "hidden") {
+        ssePendingReconnect = true;
+        return;
+      }
+      clearTimeout(sseStableTimer);
+      sseStableTimer = null;
       if (sseSource) {
         try { sseSource.close(); } catch (e) { /* ignore */ }
         sseSource = null;
@@ -1735,21 +1816,40 @@
       }
       sseSource = es;
       var onOpen = function () {
-        if (closed || sseSource !== es) return;
-        sseRetryMs = 500;
-        sseErrorCount = 0;
+        if (closed || sseAuthRejected || sseSource !== es) return;
         connMode = "sse";
         stopStandalonePolling();
         renderConnMode();
+        clearTimeout(sseStableTimer);
+        sseStableTimer = setTimeout(function () {
+          sseStableTimer = null;
+          if (!closed && !sseAuthRejected && sseSource === es) {
+            markSseHealthy();
+          }
+        }, 5000);
       };
       var onState = function (ev) {
-        if (closed || sseSource !== es) return;
-        handlePayload(ev && ev.data);
+        if (closed || sseAuthRejected || sseSource !== es) return;
+        if (handlePayload(ev && ev.data)) {
+          markSseHealthy();
+        }
       };
-      var onError = function () {
+      var onError = function (ev) {
         if (closed || sseSource !== es) return;
+        clearTimeout(sseStableTimer);
+        sseStableTimer = null;
         try { es.close(); } catch (e) { /* ignore */ }
         sseSource = null;
+        var status = (ev && num(ev.status)) || (es && num(es.status));
+        if (status === 403) {
+          sseAuthRejected = true;
+          closeSse();
+          stopStandalonePolling();
+          connMode = "poll";
+          renderConnMode();
+          toast("SSE authentication rejected (HTTP 403) — reload the console", true);
+          return;
+        }
         sseErrorCount += 1;
         if (sseErrorCount >= 3) {
           connMode = "poll";
@@ -1758,13 +1858,7 @@
           connMode = "reconnecting";
         }
         renderConnMode();
-        var delay = sseRetryMs;
-        sseRetryMs = Math.min(8000, sseRetryMs * 2);
-        clearTimeout(sseReconnectTimer);
-        sseReconnectTimer = setTimeout(function () {
-          sseReconnectTimer = null;
-          connect();
-        }, delay);
+        scheduleReconnect();
       };
       if (typeof es.addEventListener === "function") {
         es.addEventListener("open", onOpen);
