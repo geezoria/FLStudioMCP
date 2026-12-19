@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import io
+import logging
 import math
 import os
 import struct
 import subprocess
 import sys
+import tempfile
 import textwrap
 import types
 import wave
@@ -21,6 +23,7 @@ import soundfile as sf
 from fl_studio_mcp import (
     audio_synth,
     flp_builder,
+    flp_parser,
     flp_preview,
     flp_writer,
     path_guard,
@@ -1189,4 +1192,741 @@ def test_muted_notes_and_parameter_validation(tmp_path: Path):
         flp_preview.render_flp_preview(flp_path, start_bar=3.0, end_bar=2.0)
     with pytest.raises(ValueError, match=r"\.wav"):
         flp_preview.render_flp_preview(flp_path, output_path=tmp_path / "bad.mp3")
+
+
+# ---------------------------------------------------------------------------
+# 11. Wave 1 Audit Regression Tests (DSP-C1..M18 & SEC-C4..L3)
+# ---------------------------------------------------------------------------
+
+def _pack_raw_flp(body: bytes, *, ch_count: int = 1, ppq: int = 96) -> bytes:
+    return (
+        b"FLhd"
+        + struct.pack("<IHHH", 6, 0, ch_count, ppq)
+        + b"FLdt"
+        + struct.pack("<I", len(body))
+        + body
+    )
+
+
+def _pack_ev224_note(
+    *,
+    tick: int = 0,
+    flags: int = 0x4000,
+    channel: int = 0,
+    length: int = 96,
+    midi: int = 60,
+    vel: int = 100,
+    pan: int = 64,
+    fine: int = 120,
+    release: int = 64,
+    color: int = 0,
+    modx: int = 128,
+    mody: int = 128,
+) -> bytes:
+    return struct.pack(
+        "<IHHIHHBBBBBBBB",
+        tick, flags, channel, length, midi, 0, fine, 0, release, color, pan, vel, modx, mody,
+    )
+
+
+def _pack_ev233_clip(
+    *,
+    start: int = 0,
+    item: int = 20481,
+    length: int = 384,
+    track: int = 1,
+    max_tracks: int = 500,
+    clip_flags: int = 0x0040,
+    offset_pair: tuple[float, float] | tuple[int, int] | None = None,
+    stride: int = 80,
+) -> bytes:
+    buf = bytearray(stride)
+    reverse = max_tracks - track
+    struct.pack_into("<IHHIH", buf, 0, start, 20480, item, length, reverse)
+    struct.pack_into("<H", buf, 18, clip_flags)
+    if offset_pair is not None:
+        if item > 20480:
+            struct.pack_into("<II", buf, 24, int(offset_pair[0]), int(offset_pair[1]))
+        else:
+            struct.pack_into("<ff", buf, 24, float(offset_pair[0]), float(offset_pair[1]))
+    else:
+        struct.pack_into("<II", buf, 24, 0xFFFFFFFF, 0xFFFFFFFF)
+    return bytes(buf)
+
+
+def _pack_ev238_track(track_idx: int, *, enabled: bool = True, size: int = 70) -> bytes:
+    buf = bytearray(size)
+    struct.pack_into("<I", buf, 0, track_idx)
+    buf[12] = 1 if enabled else 0
+    return bytes(buf)
+
+
+def test_dsp_c1_eight_byte_and_five_byte_ev236_no_crash(tmp_path: Path):
+    """[DSP-C1] 8-byte (FL 12/25/26) and 5-byte (FL 10.9) ev 236 records parse cleanly."""
+    enc = flp_writer._encode_event
+    body = b"".join([
+        enc(199, b"25.1.0\0"),
+        enc(156, 120000),
+        enc(64, 0),
+        enc(21, 2),
+        enc(203, "Lead\0".encode("utf-16le")),
+        enc(22, 1),
+        enc(65, 1),
+        enc(224, _pack_ev224_note(tick=0, channel=0, length=192, midi=60, vel=110)),
+        enc(236, struct.pack("<II", 0, 0x0C)),      # 8-byte Master (enabled)
+        enc(236, struct.pack("<II", 0, 0x4C)),      # 8-byte Insert 1 (enabled)
+        enc(235, b"\x01"),
+        enc(236, b"\x00\x00\x00\x00\x01"),          # 5-byte legacy track (flags absent -> unmuted)
+    ])
+    flp_path = tmp_path / "ev236_8byte.flp"
+    flp_path.write_bytes(_pack_raw_flp(body))
+
+    graph = flp_preview.inspect_flp_render_graph(flp_path)
+    assert graph["ok"] is True
+    assert len(graph["mixer_tracks"]) == 3
+    assert graph["mixer_tracks"][0]["flags"] == 0x0C
+    assert graph["mixer_tracks"][0]["muted"] is False
+    assert graph["mixer_tracks"][1]["flags"] == 0x4C
+    assert graph["mixer_tracks"][1]["muted"] is False
+    assert graph["mixer_tracks"][2]["flags"] is None
+    assert graph["mixer_tracks"][2]["muted"] is False
+
+    res = flp_preview.render_flp_preview(flp_path, output_path=tmp_path / "ev236_8byte.wav", max_seconds=2.0)
+    assert res["ok"] is True
+    assert res["audit"]["silent"] is False
+
+
+def test_dsp_c2_trimmed_audio_clip_offset_ms_vs_automation_beats(tmp_path: Path):
+    """[DSP-C2] Audio Clip ev 233 offset +24 is in milliseconds; Automation Clip is in beats."""
+    sr = 22050
+    half = int(sr * 0.5)
+    t_half = np.arange(half, dtype=np.float32) / sr
+    # First 500 ms = 220 Hz, second 500 ms = 880 Hz.
+    wave_2part = np.concatenate([
+        0.75 * np.sin(2.0 * math.pi * 220.0 * t_half),
+        0.75 * np.sin(2.0 * math.pi * 880.0 * t_half),
+    ])
+    sample_wav = _write_wav(tmp_path / "two_part.wav", wave_2part, sr=sr)
+
+    enc = flp_writer._encode_event
+    body = b"".join([
+        enc(199, b"25.1.0\0"),
+        enc(156, 120000),
+        enc(64, 0),
+        enc(21, 4),  # audio_clip
+        enc(203, "VocalTrim\0".encode("utf-16le")),
+        enc(196, (str(sample_wav) + "\0").encode("utf-16le")),
+        enc(22, 1),
+        enc(99, 0),
+        # Trimmed audio clip starting at 500.0 ms into source sample!
+        enc(233, _pack_ev233_clip(start=0, item=0, length=96, track=1, offset_pair=(500.0, 1000.0))),
+    ])
+    ac_flp = tmp_path / "trimmed_audio.flp"
+    ac_flp.write_bytes(_pack_raw_flp(body))
+
+    g = flp_preview.inspect_flp_render_graph(ac_flp)
+    assert g["placements"][0]["clip_type"] == "audio_clip"
+    assert g["placements"][0]["start_offset_raw"] == pytest.approx(500.0)
+    assert g["placements"][0]["start_offset_sec"] == pytest.approx(0.5)
+    assert g["placements"][0]["start_offset_beats"] == 0.0
+
+    ac_out = tmp_path / "trimmed_audio.wav"
+    res = flp_preview.render_flp_preview(ac_flp, output_path=ac_out, sample_rate=sr, max_seconds=1.5)
+    assert res["ok"] is True
+    assert res["audio_clips_rendered"] == 1
+    assert res["audit"]["silent"] is False
+    data, _ = _read_stereo(ac_out)
+    freq = _dominant_freq_hz(data[: int(sr * 0.45)].mean(axis=1), sr, fmin=100.0, fmax=2000.0)
+    assert 850.0 <= freq <= 910.0, f"expected ~880 Hz from 500 ms offset, got {freq:.1f} Hz"
+
+    # Automation clip trimmed at +2.0 beats (beats 0..2 silent, beats 2..4 loud).
+    auto_flp = tmp_path / "trimmed_auto.flp"
+    flp_builder.build_flp(
+        auto_flp,
+        tempo=120.0,
+        channels=[
+            {"name": "Tone", "kind": "generator", "plugin": "3x Osc", "mixer_track": 1},
+            {
+                "name": "TrimAuto",
+                "kind": "automation_clip",
+                "target": {"kind": "mixer_volume", "track": 1},
+                "points": [
+                    {"bar": 0.0, "value": 0.0, "tension": 0.0},
+                    {"bar": 0.48, "value": 0.0, "tension": 0.0},
+                    {"bar": 0.50, "value": 0.9, "tension": 0.0},  # beat 2.0
+                    {"bar": 1.0, "value": 0.9, "tension": 0.0},
+                ],
+            },
+        ],
+        patterns=[{"index": 1, "name": "P1", "notes": [{"channel": 0, "midi": 60, "start_bar": 0.0, "length_bars": 0.5}]}],
+        placements=[
+            {"pattern": 1, "track": 1, "start_bar": 1.0, "length_bars": 0.5},
+            {"channel": 1, "track": 2, "start_bar": 1.0, "length_bars": 0.5},
+        ],
+        auto_graft_factory=False,
+        overwrite=True,
+        dry_run=False,
+    )
+    # Patch the automation clip's ev 233 offset +24 to (2.0, 4.0) beats.
+    raw_bytes = bytearray(auto_flp.read_bytes())
+    new_events = bytearray()
+    for key, payload, raw_ev in flp_parser._iter_raw_events(memoryview(raw_bytes)[22:]):
+        if key == 233 and len(payload) == 160:
+            patched = bytearray(payload)
+            # Second 80-byte clip is channel 1 (automation clip).
+            struct.pack_into("<ff", patched, 80 + 24, 2.0, 4.0)
+            new_events.extend(flp_writer._encode_event(233, bytes(patched)))
+        else:
+            new_events.extend(raw_ev)
+    auto_flp.write_bytes(bytes(raw_bytes[:18]) + struct.pack("<I", len(new_events)) + bytes(new_events))
+
+    g_auto = flp_preview.inspect_flp_render_graph(auto_flp)
+    aclip = [c for c in g_auto["placements"] if c["clip_type"] == "automation_clip"][0]
+    assert aclip["start_offset_raw"] == pytest.approx(2.0)
+    assert aclip["start_offset_beats"] == pytest.approx(2.0)
+    assert aclip["start_offset_sec"] == 0.0
+    r_auto = flp_preview.render_flp_preview(auto_flp, output_path=tmp_path / "trimmed_auto.wav", sample_rate=sr, max_seconds=2.0)
+    assert r_auto["ok"] is True
+    assert r_auto["audit"]["silent"] is False
+
+
+def test_dsp_h6_lowpass_sweep_dc_no_transient_spikes(monkeypatch: pytest.MonkeyPatch):
+    """[DSP-H6] Unit DC swept across abrupt cutoff jumps & bypass transitions stays <= 1.001."""
+    sr = 22050
+    block_size = 128
+    n_blocks = 24
+    dc = np.ones((n_blocks * block_size, 2), dtype=np.float32)
+    # Abruptly alternate low, mid, high, and bypass cutoffs every block.
+    cutoffs = np.array(
+        [80.0, 9900.0, 120.0, 10200.0, 60.0, 5000.0, 10200.0, 90.0] * 3,
+        dtype=np.float64,
+    )
+
+    out_scipy = flp_preview._apply_lowpass_sweep(dc, cutoffs, sr, block_size)
+    assert float(np.max(out_scipy)) <= 1.001, f"DF2T transient spike detected: max={float(np.max(out_scipy))}"
+    assert float(np.min(out_scipy)) >= -1e-6
+
+    # Also verify pure-numpy fallback stays click-free <= 1.001.
+    monkeypatch.setitem(sys.modules, "scipy", None)
+    out_np = flp_preview._apply_lowpass_sweep(dc, cutoffs, sr, block_size)
+    assert float(np.max(out_np)) <= 1.001
+    assert float(np.min(out_np)) >= -1e-6
+
+
+def test_dsp_h7_ev236_without_ev235_routes_to_master(tmp_path: Path):
+    """[DSP-H7] FLPs with ev 236 mixer blocks but no ev 235 arrays still route inserts to Master."""
+    enc = flp_writer._encode_event
+    common = b"".join([
+        enc(199, b"25.1.0\0"),
+        enc(156, 120000),
+        enc(64, 0),
+        enc(21, 2),
+        enc(203, "Lead\0".encode("utf-16le")),
+        enc(22, 1),
+        enc(65, 1),
+        enc(224, _pack_ev224_note(tick=0, channel=0, length=192, midi=64, vel=110)),
+        enc(99, 0),
+        enc(233, _pack_ev233_clip(start=0, item=20481, length=384, track=1)),
+    ])
+    # Case 1: ev 236 present for Master + Insert 1, NO ev 235 anywhere -> must render audio!
+    no_ev235_body = common + b"".join([
+        enc(236, struct.pack("<III", 0, 0x0C, 0)),
+        enc(236, struct.pack("<III", 0, 0x4C, 0)),
+    ])
+    flp_no235 = tmp_path / "no_ev235.flp"
+    flp_no235.write_bytes(_pack_raw_flp(no_ev235_body))
+    res = flp_preview.render_flp_preview(flp_no235, output_path=tmp_path / "no_ev235.wav", max_seconds=2.0)
+    assert res["ok"] is True
+    assert res["audit"]["silent"] is False
+    assert res["audit"]["track_rms_dbfs"]["1"] > -40.0
+    assert res["audit"]["track_rms_dbfs"]["0"] > -40.0
+
+    # Case 2: Insert 1 explicitly writes ev 235 = b"\x00" -> disconnected from Master!
+    explicit_off_body = common + b"".join([
+        enc(236, struct.pack("<III", 0, 0x0C, 0)),
+        enc(236, struct.pack("<III", 0, 0x4C, 0)),
+        enc(235, b"\x00"),
+    ])
+    flp_off = tmp_path / "explicit_off_ev235.flp"
+    flp_off.write_bytes(_pack_raw_flp(explicit_off_body))
+    res_off = flp_preview.render_flp_preview(flp_off, output_path=tmp_path / "off_ev235.wav", max_seconds=2.0)
+    assert res_off["ok"] is True
+    assert res_off["audit"]["silent"] is True
+
+
+def test_dsp_h11_muted_clips_playlist_tracks_and_mixer_tracks(tmp_path: Path):
+    """[DSP-H11] Honor muted ev 233 clips, disabled ev 238 playlist lanes, and muted ev 236 mixer tracks."""
+    enc = flp_writer._encode_event
+    base_header = b"".join([
+        enc(199, b"25.1.0\0"),
+        enc(156, 120000),
+        enc(64, 0),
+        enc(21, 2),
+        enc(203, "Lead\0".encode("utf-16le")),
+        enc(22, 1),
+        enc(65, 1),
+        enc(224, _pack_ev224_note(tick=0, channel=0, length=192, midi=60, vel=110)),
+    ])
+
+    # 1. Muted ev 233 clip (u16@+18 & 0x2000).
+    muted_clip_flp = tmp_path / "muted_clip.flp"
+    muted_clip_flp.write_bytes(_pack_raw_flp(
+        base_header
+        + enc(99, 0)
+        + enc(233, _pack_ev233_clip(start=0, item=20481, length=384, track=1, clip_flags=0x2040))
+    ))
+    g_mc = flp_preview.inspect_flp_render_graph(muted_clip_flp)
+    assert g_mc["placements"][0]["muted"] is True
+    r_mc = flp_preview.render_flp_preview(muted_clip_flp, output_path=tmp_path / "mc.wav", max_seconds=2.0)
+    assert r_mc["notes_rendered"] == 0
+    assert r_mc["audit"]["silent"] is True
+
+    # 2. Disabled ev 238 playlist track (offset +12 == 0).
+    muted_lane_flp = tmp_path / "muted_lane.flp"
+    muted_lane_flp.write_bytes(_pack_raw_flp(
+        base_header
+        + enc(99, 0)
+        + enc(233, _pack_ev233_clip(start=0, item=20481, length=384, track=1, clip_flags=0x0040))
+        + enc(238, _pack_ev238_track(1, enabled=False))
+        + enc(238, _pack_ev238_track(2, enabled=True))
+    ))
+    g_ml = flp_preview.inspect_flp_render_graph(muted_lane_flp)
+    assert 1 in g_ml["muted_playlist_tracks"]
+    assert g_ml["placements"][0]["track_muted"] is True
+    r_ml = flp_preview.render_flp_preview(muted_lane_flp, output_path=tmp_path / "ml.wav", max_seconds=2.0)
+    assert r_ml["notes_rendered"] == 0
+    assert r_ml["audit"]["silent"] is True
+
+    # 3. Muted ev 236 mixer track (flags present and (flags & 0x04) == 0).
+    muted_mixer_flp = tmp_path / "muted_mixer.flp"
+    muted_mixer_flp.write_bytes(_pack_raw_flp(
+        base_header
+        + enc(99, 0)
+        + enc(233, _pack_ev233_clip(start=0, item=20481, length=384, track=1, clip_flags=0x0040))
+        + enc(236, struct.pack("<III", 0, 0x0C, 0))   # Master enabled
+        + enc(236, struct.pack("<III", 0, 0x48, 0))   # Insert 1 MUTED (bit 0x04 cleared!)
+        + enc(235, b"\x01")
+    ))
+    g_mm = flp_preview.inspect_flp_render_graph(muted_mixer_flp)
+    assert g_mm["mixer_tracks"][1]["muted"] is True
+    r_mm = flp_preview.render_flp_preview(muted_mixer_flp, output_path=tmp_path / "mm.wav", max_seconds=2.0)
+    assert r_mm["audit"]["track_rms_dbfs"]["1"] <= -85.0
+    assert r_mm["audit"]["silent"] is True
+
+
+def test_sec_c4_malicious_tiny_tempo_and_huge_note_duration_no_oom(tmp_path: Path):
+    """[SEC-C4] 70-byte malicious FLP with tiny tempo & 0xFFFFFFFF note duration renders safely."""
+    enc = flp_writer._encode_event
+    # Tiny ~65-byte FLP: ppq=1, ev 156 = 1 (0.001 BPM), 1 note with length_ticks=0xFFFFFFFF.
+    mal_body = b"".join([
+        enc(156, 1),
+        enc(64, 0),
+        enc(21, 2),
+        enc(65, 1),
+        enc(224, _pack_ev224_note(tick=0, channel=0, length=0xFFFFFFFF, midi=60, vel=100)),
+    ])
+    mal_raw = _pack_raw_flp(mal_body, ch_count=1, ppq=1)
+    assert len(mal_raw) <= 80
+    mal_flp = tmp_path / "oom_bomb.flp"
+    mal_flp.write_bytes(mal_raw)
+
+    g = flp_preview.inspect_flp_render_graph(mal_flp)
+    assert g["tempo"] == pytest.approx(10.0)  # clamped to [10.0, 999.0]
+
+    res = flp_preview.render_flp_preview(mal_flp, output_path=tmp_path / "oom_bomb.wav", max_seconds=1.5)
+    assert res["ok"] is True
+    assert res["duration_sec"] <= 1.6
+    assert res["audit"]["silent"] is False
+
+    # Tempo extremes: 0 -> 130.0 default, 5000 -> 999.0 clamp.
+    flp_zero = tmp_path / "zero_tempo.flp"
+    flp_zero.write_bytes(_pack_raw_flp(enc(156, 0) + enc(64, 0)))
+    assert flp_preview.inspect_flp_render_graph(flp_zero)["tempo"] == pytest.approx(130.0)
+    flp_fast = tmp_path / "fast_tempo.flp"
+    flp_fast.write_bytes(_pack_raw_flp(enc(156, 5_000_000) + enc(64, 0)))
+    assert flp_preview.inspect_flp_render_graph(flp_fast)["tempo"] == pytest.approx(999.0)
+
+    # Hard max_voice_samples ceiling directly inside voice synths.
+    gv = flp_preview._synth_generator_voice(
+        "lead", 60.0, 1e9, 0.8, 128, 64, 22050, 0.0, [], 1, "Lead", max_voice_samples=4096
+    )
+    assert gv.shape[0] <= 4096
+    samp = np.ones((22050, 2), dtype=np.float32) * 0.5
+    sv = flp_preview._render_sampler_voice(
+        samp, 0.0, 1e9, 960000, 0.8, 64, 22050, 0.0, [], max_voice_samples=4096
+    )
+    assert sv.shape[0] <= 4096
+
+
+def test_sec_h4_sample_size_sr_frame_cap_and_cache_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """[SEC-H4] Enforce MAX_SAMPLE_FILE_BYTES, orig_sr bounds, frame caps, and sample cache cap."""
+    # 1. File size cap.
+    big_wav = _write_wav(tmp_path / "big.wav", np.zeros((2000, 2), dtype=np.float32), sr=22050)
+    monkeypatch.setattr(flp_preview, "MAX_SAMPLE_FILE_BYTES", 512)
+    with pytest.raises(ValueError, match="limit"):
+        flp_preview._load_stereo_sample(big_wav, 22050)
+    monkeypatch.setattr(flp_preview, "MAX_SAMPLE_FILE_BYTES", 64 * 1024 * 1024)
+
+    # 2. Invalid low / high orig_sr rejected before resampling OOM.
+    low_sr_wav = tmp_path / "low_sr.wav"
+    with wave.open(str(low_sr_wav), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(1)
+        wf.writeframes(b"\x00\x10" * 100)
+    with pytest.raises(ValueError, match="sample rate"):
+        flp_preview._load_stereo_sample(low_sr_wav, 22050)
+
+    high_sr_wav = tmp_path / "high_sr.wav"
+    with wave.open(str(high_sr_wav), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(500000)
+        wf.writeframes(b"\x00\x10" * 100)
+    with pytest.raises(ValueError, match="sample rate"):
+        flp_preview._load_stereo_sample(high_sr_wav, 22050)
+
+    # 3. Ogg-in-WAV decompression bomb capped to max_sample_sec frames.
+    long_ogg_wav = _make_ogg_in_wav(tmp_path / "long_ogg.wav", freq_hz=440.0, duration=8.0, sr=22050)
+    arr, orig_sr = flp_preview._load_stereo_sample(long_ogg_wav, 22050, max_sample_sec=1.5)
+    assert orig_sr == 22050
+    assert arr.shape[0] <= int(22050 * 1.6)
+
+    # 4. Decoded sample cache memory cap across a render.
+    sr = 22050
+    t = np.arange(sr, dtype=np.float32) / sr  # 1s stereo float32 = ~176 KiB
+    w1 = _write_wav(tmp_path / "c1.wav", 0.5 * np.sin(2.0 * math.pi * 220.0 * t), sr=sr)
+    w2 = _write_wav(tmp_path / "c2.wav", 0.5 * np.sin(2.0 * math.pi * 440.0 * t), sr=sr)
+    cache_flp = tmp_path / "cache_cap.flp"
+    flp_builder.build_flp(
+        cache_flp,
+        tempo=120.0,
+        channels=[
+            {"name": "S1", "kind": "sampler", "sample_path": str(w1), "mixer_track": 1},
+            {"name": "S2", "kind": "sampler", "sample_path": str(w2), "mixer_track": 2},
+        ],
+        patterns=[{
+            "index": 1,
+            "name": "Hits",
+            "notes": [
+                {"channel": 0, "midi": 60, "start_bar": 0.0, "length_bars": 0.25},
+                {"channel": 1, "midi": 60, "start_bar": 0.25, "length_bars": 0.25},
+            ],
+        }],
+        placements=[{"pattern": 1, "track": 1, "start_bar": 1.0, "length_bars": 1.0}],
+        auto_graft_factory=False,
+        overwrite=True,
+        dry_run=False,
+    )
+    monkeypatch.setattr(flp_preview, "_MAX_SAMPLE_CACHE_BYTES", 200 * 1024)  # fits 1st (~176 KiB), skips 2nd
+    res = flp_preview.render_flp_preview(cache_flp, output_path=tmp_path / "cache_cap.wav", sample_rate=sr, max_seconds=2.0)
+    assert res["ok"] is True
+    assert any("sample cache limit" in w.lower() for w in res["warnings"])
+
+
+def test_sec_h5_ev224_precheck_expansion_caps_and_mixer_buffer_cap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """[SEC-H5] Pre-check ev 224 budget, cap expanded notes/clips, and bound mixer buffer RAM."""
+    enc = flp_writer._encode_event
+
+    # 1. ev 224 pre-check must fire BEFORE decode_full_notes allocates anything!
+    monkeypatch.setattr(flp_parser, "_MAX_RECORDS", 10)
+    called = False
+
+    def _boom_decode(raw: bytes | memoryview) -> list[dict[str, Any]]:
+        nonlocal called
+        called = True
+        return []
+
+    monkeypatch.setattr(flp_writer, "decode_full_notes", _boom_decode)
+    bomb_flp = tmp_path / "ev224_bomb.flp"
+    bomb_flp.write_bytes(_pack_raw_flp(
+        enc(64, 0) + enc(65, 1) + enc(224, _pack_ev224_note() * 20)
+    ))
+    with pytest.raises(ValueError, match="Pattern notes exceed inspection limit"):
+        flp_preview.inspect_flp_render_graph(bomb_flp)
+    assert called is False
+    monkeypatch.undo()
+
+    # 2. Expanded notes & audio clips caps + out-of-window pattern clip pre-skip.
+    sample_wav = _write_wav(tmp_path / "tiny.wav", np.ones((2048, 2), dtype=np.float32) * 0.3, sr=22050)
+    cap_flp = tmp_path / "exp_cap.flp"
+    flp_builder.build_flp(
+        cap_flp,
+        tempo=120.0,
+        channels=[
+            {"name": "Lead", "kind": "generator", "plugin": "3x Osc", "mixer_track": 1},
+            {"name": "Clip", "kind": "audio_clip", "sample_path": str(sample_wav), "mixer_track": 2},
+        ],
+        patterns=[{
+            "index": 1,
+            "name": "Dense",
+            "notes": [
+                {"channel": 0, "midi": 60, "start_bar": i * 0.02, "length_bars": 0.02}
+                for i in range(40)
+            ],
+        }],
+        placements=[
+            {"pattern": 1, "track": 1, "start_bar": 1.0, "length_bars": 1.0},
+            {"pattern": 1, "track": 1, "start_bar": 1.0, "length_bars": 1.0},
+            # Far outside 2-second render window (bar 100) -> pre-skipped!
+            {"pattern": 1, "track": 1, "start_bar": 100.0, "length_bars": 1.0},
+            *[
+                {"channel": 1, "track": 2, "start_bar": 1.0 + i * 0.05, "length_bars": 0.05}
+                for i in range(10)
+            ],
+        ],
+        auto_graft_factory=False,
+        overwrite=True,
+        dry_run=False,
+    )
+    monkeypatch.setattr(flp_preview, "_MAX_EXPANDED_NOTES", 15)
+    monkeypatch.setattr(flp_preview, "_MAX_EXPANDED_AUDIO_CLIPS", 4)
+    res_cap = flp_preview.render_flp_preview(cap_flp, output_path=tmp_path / "exp_cap.wav", max_seconds=2.0)
+    assert res_cap["ok"] is True
+    assert res_cap["notes_rendered"] <= 15
+    assert res_cap["audio_clips_rendered"] <= 4
+    assert any("note limit" in w.lower() for w in res_cap["warnings"])
+    assert any("audio clip limit" in w.lower() for w in res_cap["warnings"])
+    monkeypatch.undo()
+
+    # 3. Mixer buffer memory cap: single track exceeding limit raises ValueError cleanly.
+    monkeypatch.setattr(flp_preview, "_MAX_MIXER_BUFFER_BYTES", 1024)
+    with pytest.raises(ValueError, match="mixer buffer memory limit"):
+        flp_preview.render_flp_preview(cap_flp, output_path=tmp_path / "mb_err.wav", max_seconds=1.0)
+
+    # Multi-track cap exceeding budget warns cleanly instead of OOMing.
+    multi_flp = tmp_path / "multi_mix.flp"
+    flp_builder.build_flp(
+        multi_flp,
+        tempo=120.0,
+        channels=[
+            {"name": f"Ch{i}", "kind": "generator", "plugin": "3x Osc", "mixer_track": i + 1}
+            for i in range(4)
+        ],
+        patterns=[{
+            "index": 1,
+            "name": "All",
+            "notes": [{"channel": i, "midi": 60 + i, "start_bar": 0.0, "length_bars": 0.25} for i in range(4)],
+        }],
+        placements=[{"pattern": 1, "track": 1, "start_bar": 1.0, "length_bars": 0.5}],
+        auto_graft_factory=False,
+        overwrite=True,
+        dry_run=False,
+    )
+    # 1.25s @ 22050 Hz -> ~220 KiB per buffer; cap at 500 KiB fits Master + 1 insert, folds others.
+    monkeypatch.setattr(flp_preview, "_MAX_MIXER_BUFFER_BYTES", 500 * 1024)
+    res_mb = flp_preview.render_flp_preview(multi_flp, output_path=tmp_path / "mb_warn.wav", max_seconds=1.25)
+    assert res_mb["ok"] is True
+    assert res_mb["audit"]["silent"] is False
+    assert any("mixer buffer memory limit" in w.lower() for w in res_mb["warnings"])
+
+
+def test_sec_h6_sample_trusted_roots_oracle_and_extension_enforcement(tmp_path: Path):
+    """[SEC-H6] Confine absolute sample paths to trusted roots & audio extensions; prevent existence oracle."""
+    proj_dir = tmp_path / "project"
+    outside_dir = tmp_path / "outside_untrusted"
+    proj_dir.mkdir()
+    outside_dir.mkdir()
+
+    sr = 22050
+    tone = 0.6 * np.sin(2.0 * math.pi * 440.0 * np.arange(4410, dtype=np.float32) / sr)
+    outside_existing = _write_wav(outside_dir / "secret_exists.wav", tone, sr=sr)
+    outside_missing = outside_dir / "secret_missing.wav"
+    non_audio = proj_dir / "credentials.txt"
+    non_audio.write_text("top-secret", encoding="utf-8")
+    portable_wav = _write_wav(proj_dir / "portable_kick.wav", tone, sr=sr)
+    sub_wav = _write_wav(proj_dir / "samples" / "sub_kick.wav", tone, sr=sr)
+    assert outside_existing.is_file() and portable_wav.is_file() and sub_wav.is_file()
+
+    def _build_and_render(name: str, sample_path: str) -> dict[str, Any]:
+        flp = proj_dir / f"{name}.flp"
+        flp_builder.build_flp(
+            flp,
+            tempo=120.0,
+            channels=[{"name": "S", "kind": "sampler", "sample_path": sample_path, "mixer_track": 1}],
+            patterns=[{"index": 1, "name": "P", "notes": [{"channel": 0, "midi": 60, "start_bar": 0.0, "length_bars": 0.25}]}],
+            placements=[{"pattern": 1, "track": 1, "start_bar": 1.0, "length_bars": 0.5}],
+            auto_graft_factory=False,
+            overwrite=True,
+            dry_run=False,
+        )
+        return flp_preview.render_flp_preview(flp, output_path=proj_dir / f"{name}.wav", sample_rate=sr, max_seconds=1.5)
+
+    # 1. Existing vs missing file outside trusted roots produce identical blocked behavior (no oracle!).
+    r_exists = _build_and_render("oracle_exists", str(outside_existing))
+    r_missing = _build_and_render("oracle_missing", str(outside_missing))
+    assert r_exists["audit"]["silent"] is True
+    assert r_missing["audit"]["silent"] is True
+    assert len(r_exists["audit"]["missing_samples"]) == 1
+    assert len(r_missing["audit"]["missing_samples"]) == 1
+    assert any("outside trusted audio roots" in w.lower() for w in r_exists["warnings"])
+    assert any("outside trusted audio roots" in w.lower() for w in r_missing["warnings"])
+
+    # 2. Non-audio file inside project_dir is still blocked by extension allowlist.
+    r_txt = _build_and_render("non_audio", str(non_audio))
+    assert r_txt["audit"]["silent"] is True
+    assert any("non-audio extension" in w.lower() for w in r_txt["warnings"])
+
+    # 3. Portable basename lookup (project_dir / basename) & subdirectory inside project_dir work.
+    r_port = _build_and_render("portable", r"Z:\OtherStudio\Drums\portable_kick.wav")
+    assert r_port["audit"]["silent"] is False
+    assert r_port["audit"]["missing_samples"] == []
+
+    r_sub = _build_and_render("subdir", str(sub_wav))
+    assert r_sub["audit"]["silent"] is False
+    assert r_sub["audit"]["missing_samples"] == []
+
+
+def test_sec_m2_formula_ast_depth_nodes_length_and_log_truncation(caplog: pytest.LogCaptureFixture):
+    """[SEC-M2] Guard ev 230 formulas against length/depth/node DoS & truncate logged formulas."""
+    with caplog.at_level(logging.WARNING, logger="fl_studio_mcp.flp_preview"):
+        # Over-length formula (> 512 chars).
+        long_formula = "Input+" + "+".join(["0"] * 300)
+        assert len(long_formula) > 512
+        assert flp_preview._compile_fl_formula(long_formula) is None
+
+        # Deeply nested formula (> 16 AST depth / RecursionError bomb).
+        deep_sin = "sin(" * 25 + "Input" + ")" * 25
+        assert flp_preview._compile_fl_formula(deep_sin) is None
+        deep_parens = "(" * 500 + "Input" + ")" * 500
+        assert flp_preview._compile_fl_formula(deep_parens) is None
+        deep_unary = "-" * 25 + "Input"
+        assert flp_preview._compile_fl_formula(deep_unary) is None
+
+        # Too many AST nodes (> 64 nodes) while staying <= 512 chars.
+        many_nodes = "+".join(["0"] * 40) + "+Input"
+        assert len(many_nodes) <= 512
+        assert flp_preview._compile_fl_formula(many_nodes) is None
+
+    # Every logged formula message must be truncated (no 500-char formula dumped verbatim).
+    for rec in caplog.records:
+        assert len(rec.getMessage()) < 260
+
+
+def test_sec_m3_out_of_range_midi_note_clamped_no_overflow(tmp_path: Path):
+    """[SEC-M3] Out-of-range ev 224 MIDI note (u16 > 12350) clamps cleanly with zero OverflowError."""
+    enc = flp_writer._encode_event
+    flp_path = tmp_path / "huge_midi.flp"
+    flp_path.write_bytes(_pack_raw_flp(b"".join([
+        enc(199, b"25.1.0\0"),
+        enc(156, 120000),
+        enc(64, 0),
+        enc(21, 2),
+        enc(203, "Lead\0".encode("utf-16le")),
+        enc(65, 1),
+        enc(224, _pack_ev224_note(tick=0, channel=0, length=96, midi=65000, vel=100)),
+        enc(99, 0),
+        enc(233, _pack_ev233_clip(start=0, item=20481, length=192, track=1)),
+    ])))
+    res = flp_preview.render_flp_preview(flp_path, output_path=tmp_path / "huge_midi.wav", max_seconds=1.5)
+    assert res["ok"] is True
+    assert res["notes_rendered"] == 1
+
+    # Direct voice synth calls with extreme MIDI values also stay finite with no OverflowError.
+    g = flp_preview._synth_generator_voice("lead", 65000.0, 0.2, 0.8, 128, 64, 22050, 0.0, [], 1, "Lead")
+    assert np.all(np.isfinite(g))
+    d = flp_preview._synth_gm_drum_voice(65000, "perc", 22050, 0.8, 1)
+    assert np.all(np.isfinite(d))
+    s = flp_preview._render_sampler_voice(np.ones((1000, 2), dtype=np.float32) * 0.5, 65000.0, 0.2, 96, 0.8, 64, 22050, 0.0, [])
+    assert np.all(np.isfinite(s))
+
+
+def test_dsp_m16_flush_subnormals_after_iir_and_before_dot():
+    """[DSP-M16] IIR lowpass sweep & stereo correlation flush subnormal magnitudes (< 1e-30)."""
+    sr = 22050
+    imp = np.zeros((4096, 2), dtype=np.float32)
+    imp[0] = 1e-25  # decays rapidly below 1e-30 under low-cutoff IIR
+    cutoffs = np.full(32, 40.0, dtype=np.float64)
+    out = flp_preview._apply_lowpass_sweep(imp, cutoffs, sr, 128)
+    nonzero = out[out != 0.0]
+    assert np.all(np.abs(nonzero) >= 1e-30)
+
+    subnormal_arr = np.full((64, 2), 1e-315, dtype=np.float64)
+    assert flp_preview._stereo_correlation(subnormal_arr) is None
+
+
+def test_dsp_m18_sec_l3_upfront_vst_guard_tempdir_guard_and_stem_slug_truncation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """[DSP-M18 & SEC-L3] Validate vst_plugins upfront, guard temp_dir before mkdir, truncate stem slug[:64]."""
+    long_name = "VeryLongTrackName_" + ("X" * 180)
+    flp_path = tmp_path / "stem_and_vst.flp"
+    flp_builder.build_flp(
+        flp_path,
+        tempo=120.0,
+        channels=[{"name": "Lead", "kind": "generator", "plugin": "3x Osc", "mixer_track": 1}],
+        patterns=[{"index": 1, "name": "P1", "notes": [{"channel": 0, "midi": 60, "start_bar": 0.0, "length_bars": 0.5}]}],
+        placements=[{"pattern": 1, "track": 1, "start_bar": 1.0, "length_bars": 1.0}],
+        auto_graft_factory=False,
+        overwrite=True,
+        dry_run=False,
+    )
+
+    # 1. Invalid vst_plugins fails UP FRONT before creating output WAV or writing any stems!
+    out_wav = tmp_path / "should_not_exist.wav"
+    stems_dir = tmp_path / "should_not_exist_stems"
+    with pytest.raises(ValueError, match="VST plugin"):
+        flp_preview.render_flp_preview(
+            flp_path,
+            output_path=out_wav,
+            include_track_stems=True,
+            vst_plugins=[str(tmp_path / "missing_plugin.vst3")],
+        )
+    assert not out_wav.exists()
+    assert not stems_dir.exists()
+
+    with pytest.raises(ValueError, match="Refusing read access"):
+        flp_preview.render_flp_preview(
+            flp_path,
+            output_path=out_wav,
+            include_track_stems=True,
+            vst_plugins=[str(Path.home() / ".ssh" / "evil.vst3")],
+        )
+    assert not stems_dir.exists()
+
+    # 2. guard_path runs BEFORE temp_dir.mkdir when output_path=None and FLMCP_ALLOWED_DIRS blocks temp dir.
+    allowed_dir = tmp_path / "allowed_only"
+    allowed_dir.mkdir()
+    allowed_flp = allowed_dir / "ok.flp"
+    allowed_flp.write_bytes(flp_path.read_bytes())
+    blocked_tmp = tmp_path / "blocked_temp_root"
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(blocked_tmp))
+    monkeypatch.setenv(path_guard.ALLOWED_DIRS_ENV, str(allowed_dir))
+    with pytest.raises(ValueError, match="outside FLMCP_ALLOWED_DIRS"):
+        flp_preview.render_flp_preview(allowed_flp, output_path=None)
+    assert not (blocked_tmp / "flmcp_preview").exists()
+    monkeypatch.undo()
+
+    # 3. Stem filename slug truncated to <= 64 chars.
+    enc = flp_writer._encode_event
+    long_track_flp = tmp_path / "long_track.flp"
+    long_track_flp.write_bytes(_pack_raw_flp(b"".join([
+        enc(199, b"25.1.0\0"),
+        enc(156, 120000),
+        enc(64, 0),
+        enc(21, 2),
+        enc(203, "Lead\0".encode("utf-16le")),
+        enc(22, 1),
+        enc(65, 1),
+        enc(224, _pack_ev224_note(tick=0, channel=0, length=192, midi=60, vel=110)),
+        enc(99, 0),
+        enc(233, _pack_ev233_clip(start=0, item=20481, length=384, track=1)),
+        enc(204, "Master\0".encode("utf-16le")),
+        enc(236, struct.pack("<III", 0, 0x0C, 0)),
+        enc(204, (long_name + "\0").encode("utf-16le")),
+        enc(236, struct.pack("<III", 0, 0x4C, 0)),
+        enc(235, b"\x01"),
+    ])))
+    res_stem = flp_preview.render_flp_preview(
+        long_track_flp,
+        output_path=tmp_path / "long_stem.wav",
+        include_track_stems=True,
+        max_seconds=1.5,
+    )
+    assert res_stem["ok"] is True
+    assert "1" in res_stem["stems"]
+    stem_p = Path(res_stem["stems"]["1"]["path"])
+    assert stem_p.is_file()
+    assert len(stem_p.stem) <= len("track_01_") + 64
 
