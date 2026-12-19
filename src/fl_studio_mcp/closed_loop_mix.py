@@ -94,6 +94,15 @@ def _pick_float(mapping: Mapping[str, Any], *keys: str, default: float | None = 
     return default
 
 
+def _lookup_track_float(mapping: Mapping[Any, Any], track: int, default: float) -> float:
+    """Look up a finite float by either integer or JSON-string track key."""
+    t_int = int(track)
+    raw = mapping.get(t_int)
+    if not _is_finite(raw):
+        raw = mapping.get(str(t_int))
+    return float(raw) if _is_finite(raw) else default
+
+
 def _call_eq(
     apply_eq_fn: Callable[..., Any],
     *,
@@ -113,16 +122,16 @@ def _call_eq(
     }
     try:
         sig = inspect.signature(apply_eq_fn)
-        params = sig.parameters
-        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-        if has_var_kw:
-            return apply_eq_fn(**payload)
-        filtered = {k: v for k, v in payload.items() if k in params}
-        if "db" in params and "gain_db" not in params:
-            filtered["db"] = payload["gain_db"]
-        return apply_eq_fn(**filtered)
     except (TypeError, ValueError):
         return apply_eq_fn(**payload)
+    params = sig.parameters
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    if has_var_kw:
+        return apply_eq_fn(**payload)
+    filtered = {k: v for k, v in payload.items() if k in params}
+    if "db" in params and "gain_db" not in params:
+        filtered["db"] = payload["gain_db"]
+    return apply_eq_fn(**filtered)
 
 
 def _call_gain(
@@ -135,17 +144,17 @@ def _call_gain(
     val = round(float(gain_db), 2)
     try:
         sig = inspect.signature(apply_gain_fn)
-        params = sig.parameters
-        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-        if has_var_kw or "gain_db" in params:
-            return apply_gain_fn(track=int(track), gain_db=val)
-        if "db" in params:
-            return apply_gain_fn(track=int(track), db=val)
-        if "volume_db" in params:
-            return apply_gain_fn(track=int(track), volume_db=val)
-        return apply_gain_fn(int(track), val)
     except (TypeError, ValueError):
         return apply_gain_fn(track=int(track), gain_db=val)
+    params = sig.parameters
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    if has_var_kw or "gain_db" in params:
+        return apply_gain_fn(track=int(track), gain_db=val)
+    if "db" in params:
+        return apply_gain_fn(track=int(track), db=val)
+    if "volume_db" in params:
+        return apply_gain_fn(track=int(track), volume_db=val)
+    return apply_gain_fn(int(track), val)
 
 
 def _eq_transfer_db(freq_hz: float, center_hz: float, gain_db: float, bandwidth: float = 0.5) -> float:
@@ -201,7 +210,22 @@ def converge_kick_bass_unmask(
     if not _is_finite(min_correlation) or not -1.0 <= float(min_correlation) <= 1.0:
         raise ValueError("min_correlation must be finite and between -1.0 and 1.0")
 
-    base_meas = measure_pair_fn()
+    try:
+        base_meas = measure_pair_fn()
+    except Exception as exc:  # noqa: BLE001
+        err_msg = str(exc) or type(exc).__name__
+        return {
+            "ok": False,
+            "dry_run": dry_run,
+            "error": f"Baseline kick/bass measurement failed: {err_msg}",
+            "converged": False,
+            "kick_track": kick_track,
+            "bass_track": bass_track,
+            "iterations_used": 0,
+            "best_iteration": 0,
+            "rolled_back_to_best": False,
+            "history": [],
+        }
     if (
         not isinstance(base_meas, Mapping)
         or base_meas.get("ok") is False
@@ -244,11 +268,21 @@ def converge_kick_bass_unmask(
     def _pair_cost(mask_db: float, corr: float) -> float:
         return float(mask_db) + max(0.0, float(min_correlation) - float(corr)) * 14.0
 
+    default_kick_hz = 95.0 if base_clash_hz <= 75.0 else 58.0
+    init_bass_hz = _pick_float(base_meas, "bass_eq_hz", default=base_clash_hz)
+    init_bass_bw = _pick_float(base_meas, "bass_eq_bw", "bass_eq_bandwidth", default=0.5)
+    init_kick_hz = _pick_float(base_meas, "kick_eq_hz", default=default_kick_hz)
+    init_kick_bw = _pick_float(base_meas, "kick_eq_bw", "kick_eq_bandwidth", default=0.5)
+    assert init_bass_hz is not None and init_bass_bw is not None
+    assert init_kick_hz is not None and init_kick_bw is not None
+
     init_state = {
         "bass_eq_db": float(_pick_float(base_meas, "bass_eq_db", default=0.0) or 0.0),
-        "bass_eq_hz": base_clash_hz,
+        "bass_eq_hz": _clamp(init_bass_hz, 20.0, 18000.0),
+        "bass_eq_bw": _clamp(init_bass_bw, 0.15, 1.5),
         "kick_eq_db": float(_pick_float(base_meas, "kick_eq_db", default=0.0) or 0.0),
-        "kick_eq_hz": 95.0 if base_clash_hz <= 75.0 else 58.0,
+        "kick_eq_hz": _clamp(init_kick_hz, 20.0, 18000.0),
+        "kick_eq_bw": _clamp(init_kick_bw, 0.15, 1.5),
         "bass_gain_db": float(_pick_float(base_meas, "bass_gain_db", default=0.0) or 0.0),
     }
 
@@ -284,6 +318,7 @@ def converge_kick_bass_unmask(
             if abs(new_bass_eq - st["bass_eq_db"]) >= 0.2:
                 next_state["bass_eq_db"] = new_bass_eq
                 next_state["bass_eq_hz"] = round(eff_hz, 1)
+                next_state["bass_eq_bw"] = round(eff_bw, 3)
                 eq_edits.append({
                     "track": bass_track,
                     "band": 0,
@@ -297,17 +332,19 @@ def converge_kick_bass_unmask(
             # Modest complementary kick punch lift away from the clash if masking is heavy.
             if excess >= 3.5 and st["kick_eq_db"] < 1.5:
                 kick_hz = 78.0
+                kick_bw = 0.60
                 new_kick_eq = round(_clamp(st["kick_eq_db"] + 0.8 * damping, 0.0, 1.8), 2)
                 if abs(new_kick_eq - st["kick_eq_db"]) >= 0.2:
                     next_state["kick_eq_db"] = new_kick_eq
                     next_state["kick_eq_hz"] = kick_hz
+                    next_state["kick_eq_bw"] = kick_bw
                     eq_edits.append({
                         "track": kick_track,
                         "band": 0,
                         "freq_hz": kick_hz,
                         "before_db": round(st["kick_eq_db"], 2),
                         "after_db": new_kick_eq,
-                        "bandwidth": 0.60,
+                        "bandwidth": kick_bw,
                         "reason": f"Complementary kick clarity nudge at {kick_hz:.0f} Hz",
                     })
 
@@ -334,29 +371,81 @@ def converge_kick_bass_unmask(
 
         return {"eq_edits": eq_edits, "gain_edits": gain_edits, "next_state": next_state}
 
-    def _restore_to(target_st: dict[str, float]) -> None:
+    def _mark_eq_edit(edit: Mapping[str, Any]) -> None:
+        t_id = int(edit["track"])
+        if t_id == bass_track:
+            cur_state["bass_eq_db"] = float(edit["after_db"])
+            cur_state["bass_eq_hz"] = float(edit["freq_hz"])
+            cur_state["bass_eq_bw"] = float(edit["bandwidth"])
+        elif t_id == kick_track:
+            cur_state["kick_eq_db"] = float(edit["after_db"])
+            cur_state["kick_eq_hz"] = float(edit["freq_hz"])
+            cur_state["kick_eq_bw"] = float(edit["bandwidth"])
+
+    def _mark_gain_edit(edit: Mapping[str, Any]) -> None:
+        if int(edit["track"]) == bass_track:
+            cur_state["bass_gain_db"] = float(edit["after_db"])
+
+    def _restore_to(target_st: dict[str, float]) -> tuple[bool, str | None]:
         nonlocal cur_state
-        if abs(cur_state["bass_eq_db"] - target_st["bass_eq_db"]) >= 1e-4:
-            _call_eq(
-                apply_eq_fn,
-                track=bass_track,
-                band=0,
-                freq_hz=target_st["bass_eq_hz"],
-                gain_db=target_st["bass_eq_db"],
-                bandwidth=0.45,
-            )
-        if abs(cur_state["kick_eq_db"] - target_st["kick_eq_db"]) >= 1e-4:
-            _call_eq(
-                apply_eq_fn,
-                track=kick_track,
-                band=0,
-                freq_hz=target_st["kick_eq_hz"],
-                gain_db=target_st["kick_eq_db"],
-                bandwidth=0.50,
-            )
+        errors: list[str] = []
+        if (
+            abs(cur_state["bass_eq_db"] - target_st["bass_eq_db"]) >= 1e-4
+            or abs(cur_state["bass_eq_hz"] - target_st["bass_eq_hz"]) >= 1e-3
+            or abs(cur_state["bass_eq_bw"] - target_st["bass_eq_bw"]) >= 1e-4
+        ):
+            try:
+                rb = _call_eq(
+                    apply_eq_fn,
+                    track=bass_track,
+                    band=0,
+                    freq_hz=target_st["bass_eq_hz"],
+                    gain_db=target_st["bass_eq_db"],
+                    bandwidth=target_st["bass_eq_bw"],
+                )
+                if isinstance(rb, Mapping) and rb.get("ok") is False:
+                    errors.append(str(rb.get("error") or "restore bass EQ returned ok=False"))
+                else:
+                    cur_state["bass_eq_db"] = target_st["bass_eq_db"]
+                    cur_state["bass_eq_hz"] = target_st["bass_eq_hz"]
+                    cur_state["bass_eq_bw"] = target_st["bass_eq_bw"]
+            except Exception as exc:  # noqa: BLE001
+                errors.append(str(exc) or type(exc).__name__)
+        if (
+            abs(cur_state["kick_eq_db"] - target_st["kick_eq_db"]) >= 1e-4
+            or abs(cur_state["kick_eq_hz"] - target_st["kick_eq_hz"]) >= 1e-3
+            or abs(cur_state["kick_eq_bw"] - target_st["kick_eq_bw"]) >= 1e-4
+        ):
+            try:
+                rb = _call_eq(
+                    apply_eq_fn,
+                    track=kick_track,
+                    band=0,
+                    freq_hz=target_st["kick_eq_hz"],
+                    gain_db=target_st["kick_eq_db"],
+                    bandwidth=target_st["kick_eq_bw"],
+                )
+                if isinstance(rb, Mapping) and rb.get("ok") is False:
+                    errors.append(str(rb.get("error") or "restore kick EQ returned ok=False"))
+                else:
+                    cur_state["kick_eq_db"] = target_st["kick_eq_db"]
+                    cur_state["kick_eq_hz"] = target_st["kick_eq_hz"]
+                    cur_state["kick_eq_bw"] = target_st["kick_eq_bw"]
+            except Exception as exc:  # noqa: BLE001
+                errors.append(str(exc) or type(exc).__name__)
         if abs(cur_state["bass_gain_db"] - target_st["bass_gain_db"]) >= 1e-4:
-            _call_gain(apply_gain_fn, track=bass_track, gain_db=target_st["bass_gain_db"])
+            try:
+                rb = _call_gain(apply_gain_fn, track=bass_track, gain_db=target_st["bass_gain_db"])
+                if isinstance(rb, Mapping) and rb.get("ok") is False:
+                    errors.append(str(rb.get("error") or "restore bass gain returned ok=False"))
+                else:
+                    cur_state["bass_gain_db"] = target_st["bass_gain_db"]
+            except Exception as exc:  # noqa: BLE001
+                errors.append(str(exc) or type(exc).__name__)
+        if errors:
+            return False, "; ".join(errors)
         cur_state = dict(target_st)
+        return True, None
 
     already_ok = best_mask <= float(target_masking_db) and best_corr >= float(min_correlation)
     if dry_run or already_ok:
@@ -389,6 +478,8 @@ def converge_kick_bass_unmask(
     applied_gain: list[dict[str, Any]] = []
     history: list[dict[str, Any]] = []
     iterations_used = 0
+    fatal_error: str | None = None
+    rollback_error: str | None = None
 
     for step in range(1, max_iterations + 1):
         plan = _plan_step(cur_meas, best_state, damping, eq_enabled)
@@ -396,20 +487,101 @@ def converge_kick_bass_unmask(
             break
 
         iterations_used += 1
+        step_error: str | None = None
         for edit in plan["eq_edits"]:
-            _call_eq(
-                apply_eq_fn,
-                track=edit["track"],
-                band=edit["band"],
-                freq_hz=edit["freq_hz"],
-                gain_db=edit["after_db"],
-                bandwidth=edit["bandwidth"],
-            )
-        for edit in plan["gain_edits"]:
-            _call_gain(apply_gain_fn, track=edit["track"], gain_db=edit["after_db"])
+            _mark_eq_edit(edit)
+            try:
+                eq_res = _call_eq(
+                    apply_eq_fn,
+                    track=edit["track"],
+                    band=edit["band"],
+                    freq_hz=edit["freq_hz"],
+                    gain_db=edit["after_db"],
+                    bandwidth=edit["bandwidth"],
+                )
+            except Exception as exc:  # noqa: BLE001
+                step_error = str(exc) or type(exc).__name__
+                break
+            if isinstance(eq_res, Mapping) and eq_res.get("ok") is False:
+                step_error = str(eq_res.get("error") or "apply_eq_fn returned ok=False")
+                break
+
+        if step_error is None:
+            for edit in plan["gain_edits"]:
+                _mark_gain_edit(edit)
+                try:
+                    gain_res = _call_gain(apply_gain_fn, track=edit["track"], gain_db=edit["after_db"])
+                except Exception as exc:  # noqa: BLE001
+                    step_error = str(exc) or type(exc).__name__
+                    break
+                if isinstance(gain_res, Mapping) and gain_res.get("ok") is False:
+                    step_error = str(gain_res.get("error") or "apply_gain_fn returned ok=False")
+                    break
+
+        if step_error is not None:
+            fatal_error = step_error
+            rb_ok, rb_err = _restore_to(best_state)
+            if rb_ok:
+                rolled_back = True
+            if rb_err is not None:
+                rollback_error = rb_err
+            entry: dict[str, Any] = {
+                "iteration": step,
+                "eq_edits": plan["eq_edits"],
+                "gain_edits": plan["gain_edits"],
+                "accepted": False,
+                "rolled_back": rb_ok,
+                "error": step_error,
+            }
+            if rb_err is not None:
+                entry["rollback_error"] = rb_err
+            history.append(entry)
+            break
+
         cur_state = dict(plan["next_state"])
 
-        cand = measure_pair_fn()
+        try:
+            cand = measure_pair_fn()
+        except Exception as exc:  # noqa: BLE001
+            fatal_error = str(exc) or type(exc).__name__
+            rb_ok, rb_err = _restore_to(best_state)
+            if rb_ok:
+                rolled_back = True
+            if rb_err is not None:
+                rollback_error = rb_err
+            entry = {
+                "iteration": step,
+                "eq_edits": plan["eq_edits"],
+                "gain_edits": plan["gain_edits"],
+                "accepted": False,
+                "rolled_back": rb_ok,
+                "error": fatal_error,
+            }
+            if rb_err is not None:
+                entry["rollback_error"] = rb_err
+            history.append(entry)
+            break
+
+        if isinstance(cand, Mapping) and cand.get("ok") is False:
+            fatal_error = str(cand.get("error") or "measure_pair_fn returned ok=False")
+            rb_ok, rb_err = _restore_to(best_state)
+            if rb_ok:
+                rolled_back = True
+            if rb_err is not None:
+                rollback_error = rb_err
+            entry = {
+                "iteration": step,
+                "eq_edits": plan["eq_edits"],
+                "gain_edits": plan["gain_edits"],
+                "accepted": False,
+                "rolled_back": rb_ok,
+                "error": fatal_error,
+            }
+            if rb_err is not None:
+                entry["rollback_error"] = rb_err
+            history.append(entry)
+            break
+
         cand_mask = (
             _pick_float(cand, "masking_db", "low_end_masking_db", "overlap_db")
             if isinstance(cand, Mapping) and cand.get("ok") is not False and cand.get("silent") is not True
@@ -422,14 +594,20 @@ def converge_kick_bass_unmask(
         )
 
         if cand_mask is None or cand_corr is None:
-            _restore_to(best_state)
-            rolled_back = True
-            history.append({
+            rb_ok, rb_err = _restore_to(best_state)
+            if rb_ok:
+                rolled_back = True
+            if rb_err is not None:
+                rollback_error = rb_err
+            entry = {
                 "iteration": step,
                 "accepted": False,
-                "rolled_back": True,
+                "rolled_back": rb_ok,
                 "reason": "Measurement returned silence or invalid masking value",
-            })
+            }
+            if rb_err is not None:
+                entry["rollback_error"] = rb_err
+            history.append(entry)
             break
 
         cand_cost = _pair_cost(cand_mask, cand_corr)
@@ -458,31 +636,41 @@ def converge_kick_bass_unmask(
                 break
         else:
             # Roll back immediately on any masking or correlation regression.
-            _restore_to(best_state)
-            rolled_back = True
-            history.append({
+            rb_ok, rb_err = _restore_to(best_state)
+            if rb_ok:
+                rolled_back = True
+            if rb_err is not None:
+                rollback_error = rb_err
+            entry = {
                 "iteration": step,
                 "masking_db": round(float(cand_mask), 3),
                 "low_end_correlation": round(float(cand_corr), 3),
                 "eq_edits": plan["eq_edits"],
                 "gain_edits": plan["gain_edits"],
                 "accepted": False,
-                "rolled_back": True,
-            })
+                "rolled_back": rb_ok,
+            }
+            if rb_err is not None:
+                entry["rollback_error"] = rb_err
+            history.append(entry)
+            if rb_err is not None:
+                break
             if plan["eq_edits"] and cand_mask > best_mask + 0.2:
-                # Likely inverted or broken EQ on bass track: disable EQ and stop or fall back safely.
+                # Likely inverted or broken EQ on bass track: disable EQ and continue into gain fallback.
+                was_eq_enabled = eq_enabled
                 eq_enabled = False
-                if not plan["gain_edits"]:
+                if not was_eq_enabled:
                     break
             else:
                 damping *= 0.5
                 if damping < 0.2:
                     break
 
-    return {
-        "ok": True,
+    ok = (rollback_error is None) and (fatal_error is None or best_iteration > 0)
+    result: dict[str, Any] = {
+        "ok": ok,
         "dry_run": False,
-        "converged": bool(best_mask <= float(target_masking_db) and best_corr >= float(min_correlation)),
+        "converged": bool(ok and best_mask <= float(target_masking_db) and best_corr >= float(min_correlation)),
         "kick_track": kick_track,
         "bass_track": bass_track,
         "baseline_masking_db": round(float(base_mask), 3),
@@ -497,6 +685,15 @@ def converge_kick_bass_unmask(
         "applied_gain": applied_gain,
         "history": history,
     }
+    if fatal_error is not None and rollback_error is not None:
+        result["error"] = f"{fatal_error}; rollback failed: {rollback_error}"
+    elif rollback_error is not None:
+        result["error"] = f"Rollback failed: {rollback_error}"
+    elif fatal_error is not None:
+        result["error"] = fatal_error
+    if rollback_error is not None:
+        result["rollback_error"] = rollback_error
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -535,7 +732,22 @@ def converge_vocal_pocket(
     if not _is_finite(max_sibilance_ratio) or not 0.05 <= float(max_sibilance_ratio) <= 0.95:
         raise ValueError("max_sibilance_ratio must be finite and between 0.05 and 0.95")
 
-    base_meas = measure_fn()
+    try:
+        base_meas = measure_fn()
+    except Exception as exc:  # noqa: BLE001
+        err_msg = str(exc) or type(exc).__name__
+        return {
+            "ok": False,
+            "dry_run": dry_run,
+            "error": f"Baseline vocal pocket measurement failed: {err_msg}",
+            "converged": False,
+            "vocal_track": vocal_track,
+            "instrumental_tracks": clean_inst,
+            "iterations_used": 0,
+            "best_iteration": 0,
+            "rolled_back_to_best": False,
+            "history": [],
+        }
     if (
         not isinstance(base_meas, Mapping)
         or base_meas.get("ok") is False
@@ -582,7 +794,7 @@ def converge_vocal_pocket(
 
     raw_inst_eq = base_meas.get("inst_eq_db") if isinstance(base_meas.get("inst_eq_db"), Mapping) else {}
     init_state: dict[str, Any] = {
-        "inst_eq_db": {t: float(raw_inst_eq.get(t, 0.0)) for t in clean_inst},
+        "inst_eq_db": {t: _lookup_track_float(raw_inst_eq, t, 0.0) for t in clean_inst},
         "vocal_deess_db": float(_pick_float(base_meas, "vocal_deess_db", default=0.0) or 0.0),
         "vocal_gain_db": float(_pick_float(base_meas, "vocal_gain_db", default=0.0) or 0.0),
     }
@@ -609,7 +821,7 @@ def converge_vocal_pocket(
         intel_def = max(0.0, float(target_intelligibility_db) - intel)
         if eq_enabled and intel_def > 0.15:
             for t in clean_inst:
-                w = _clamp(float(weights_raw.get(t, 1.0)), 0.25, 1.25) if _is_finite(weights_raw.get(t)) else 1.0
+                w = _clamp(_lookup_track_float(weights_raw, t, 1.0), 0.25, 1.25)
                 cut = -min(4.0, max(0.9, intel_def * 0.62)) * w * damping
                 cur_eq = float(st["inst_eq_db"][t])
                 new_eq = round(_clamp(cur_eq + cut, -8.5, 0.0), 2)
@@ -671,30 +883,66 @@ def converge_vocal_pocket(
 
         return {"eq_edits": eq_edits, "gain_edits": gain_edits, "next_state": next_st}
 
-    def _restore_to(target_st: dict[str, Any]) -> None:
+    def _mark_eq_edit(edit: Mapping[str, Any]) -> None:
+        t_id = int(edit["track"])
+        if t_id == vocal_track and int(edit["band"]) == 2:
+            cur_state["vocal_deess_db"] = float(edit["after_db"])
+        elif t_id in cur_state["inst_eq_db"]:
+            cur_state["inst_eq_db"][t_id] = float(edit["after_db"])
+
+    def _mark_gain_edit(edit: Mapping[str, Any]) -> None:
+        if int(edit["track"]) == vocal_track:
+            cur_state["vocal_gain_db"] = float(edit["after_db"])
+
+    def _restore_to(target_st: dict[str, Any]) -> tuple[bool, str | None]:
         nonlocal cur_state
+        errors: list[str] = []
         for t in clean_inst:
             if abs(cur_state["inst_eq_db"][t] - target_st["inst_eq_db"][t]) >= 1e-4:
-                _call_eq(
-                    apply_eq_fn,
-                    track=t,
-                    band=1,
-                    freq_hz=pocket_hz,
-                    gain_db=target_st["inst_eq_db"][t],
-                    bandwidth=0.45,
-                )
+                try:
+                    rb = _call_eq(
+                        apply_eq_fn,
+                        track=t,
+                        band=1,
+                        freq_hz=pocket_hz,
+                        gain_db=target_st["inst_eq_db"][t],
+                        bandwidth=0.45,
+                    )
+                    if isinstance(rb, Mapping) and rb.get("ok") is False:
+                        errors.append(str(rb.get("error") or f"restore track {t} EQ returned ok=False"))
+                    else:
+                        cur_state["inst_eq_db"][t] = target_st["inst_eq_db"][t]
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(str(exc) or type(exc).__name__)
         if abs(cur_state["vocal_deess_db"] - target_st["vocal_deess_db"]) >= 1e-4:
-            _call_eq(
-                apply_eq_fn,
-                track=vocal_track,
-                band=2,
-                freq_hz=sib_hz,
-                gain_db=target_st["vocal_deess_db"],
-                bandwidth=0.35,
-            )
+            try:
+                rb = _call_eq(
+                    apply_eq_fn,
+                    track=vocal_track,
+                    band=2,
+                    freq_hz=sib_hz,
+                    gain_db=target_st["vocal_deess_db"],
+                    bandwidth=0.35,
+                )
+                if isinstance(rb, Mapping) and rb.get("ok") is False:
+                    errors.append(str(rb.get("error") or "restore vocal de-ess EQ returned ok=False"))
+                else:
+                    cur_state["vocal_deess_db"] = target_st["vocal_deess_db"]
+            except Exception as exc:  # noqa: BLE001
+                errors.append(str(exc) or type(exc).__name__)
         if abs(cur_state["vocal_gain_db"] - target_st["vocal_gain_db"]) >= 1e-4:
-            _call_gain(apply_gain_fn, track=vocal_track, gain_db=target_st["vocal_gain_db"])
+            try:
+                rb = _call_gain(apply_gain_fn, track=vocal_track, gain_db=target_st["vocal_gain_db"])
+                if isinstance(rb, Mapping) and rb.get("ok") is False:
+                    errors.append(str(rb.get("error") or "restore vocal gain returned ok=False"))
+                else:
+                    cur_state["vocal_gain_db"] = target_st["vocal_gain_db"]
+            except Exception as exc:  # noqa: BLE001
+                errors.append(str(exc) or type(exc).__name__)
+        if errors:
+            return False, "; ".join(errors)
         cur_state = copy.deepcopy(target_st)
+        return True, None
 
     already_ok = best_intel >= float(target_intelligibility_db) - 0.15 and best_sib <= float(max_sibilance_ratio) + 0.01
     if dry_run or already_ok:
@@ -727,6 +975,8 @@ def converge_vocal_pocket(
     applied_gain: list[dict[str, Any]] = []
     history: list[dict[str, Any]] = []
     iterations_used = 0
+    fatal_error: str | None = None
+    rollback_error: str | None = None
 
     for step in range(1, max_iterations + 1):
         plan = _plan_step(cur_meas, best_state, damping, eq_enabled)
@@ -734,20 +984,101 @@ def converge_vocal_pocket(
             break
 
         iterations_used += 1
+        step_error: str | None = None
         for edit in plan["eq_edits"]:
-            _call_eq(
-                apply_eq_fn,
-                track=edit["track"],
-                band=edit["band"],
-                freq_hz=edit["freq_hz"],
-                gain_db=edit["after_db"],
-                bandwidth=edit["bandwidth"],
-            )
-        for edit in plan["gain_edits"]:
-            _call_gain(apply_gain_fn, track=edit["track"], gain_db=edit["after_db"])
+            _mark_eq_edit(edit)
+            try:
+                eq_res = _call_eq(
+                    apply_eq_fn,
+                    track=edit["track"],
+                    band=edit["band"],
+                    freq_hz=edit["freq_hz"],
+                    gain_db=edit["after_db"],
+                    bandwidth=edit["bandwidth"],
+                )
+            except Exception as exc:  # noqa: BLE001
+                step_error = str(exc) or type(exc).__name__
+                break
+            if isinstance(eq_res, Mapping) and eq_res.get("ok") is False:
+                step_error = str(eq_res.get("error") or "apply_eq_fn returned ok=False")
+                break
+
+        if step_error is None:
+            for edit in plan["gain_edits"]:
+                _mark_gain_edit(edit)
+                try:
+                    gain_res = _call_gain(apply_gain_fn, track=edit["track"], gain_db=edit["after_db"])
+                except Exception as exc:  # noqa: BLE001
+                    step_error = str(exc) or type(exc).__name__
+                    break
+                if isinstance(gain_res, Mapping) and gain_res.get("ok") is False:
+                    step_error = str(gain_res.get("error") or "apply_gain_fn returned ok=False")
+                    break
+
+        if step_error is not None:
+            fatal_error = step_error
+            rb_ok, rb_err = _restore_to(best_state)
+            if rb_ok:
+                rolled_back = True
+            if rb_err is not None:
+                rollback_error = rb_err
+            entry: dict[str, Any] = {
+                "iteration": step,
+                "eq_edits": plan["eq_edits"],
+                "gain_edits": plan["gain_edits"],
+                "accepted": False,
+                "rolled_back": rb_ok,
+                "error": step_error,
+            }
+            if rb_err is not None:
+                entry["rollback_error"] = rb_err
+            history.append(entry)
+            break
+
         cur_state = copy.deepcopy(plan["next_state"])
 
-        cand = measure_fn()
+        try:
+            cand = measure_fn()
+        except Exception as exc:  # noqa: BLE001
+            fatal_error = str(exc) or type(exc).__name__
+            rb_ok, rb_err = _restore_to(best_state)
+            if rb_ok:
+                rolled_back = True
+            if rb_err is not None:
+                rollback_error = rb_err
+            entry = {
+                "iteration": step,
+                "eq_edits": plan["eq_edits"],
+                "gain_edits": plan["gain_edits"],
+                "accepted": False,
+                "rolled_back": rb_ok,
+                "error": fatal_error,
+            }
+            if rb_err is not None:
+                entry["rollback_error"] = rb_err
+            history.append(entry)
+            break
+
+        if isinstance(cand, Mapping) and cand.get("ok") is False:
+            fatal_error = str(cand.get("error") or "measure_fn returned ok=False")
+            rb_ok, rb_err = _restore_to(best_state)
+            if rb_ok:
+                rolled_back = True
+            if rb_err is not None:
+                rollback_error = rb_err
+            entry = {
+                "iteration": step,
+                "eq_edits": plan["eq_edits"],
+                "gain_edits": plan["gain_edits"],
+                "accepted": False,
+                "rolled_back": rb_ok,
+                "error": fatal_error,
+            }
+            if rb_err is not None:
+                entry["rollback_error"] = rb_err
+            history.append(entry)
+            break
+
         cand_intel = (
             _pick_float(cand, "intelligibility_db", "vocal_intelligibility_db", "vocal_presence_margin_db")
             if isinstance(cand, Mapping) and cand.get("ok") is not False and cand.get("silent") is not True
@@ -757,14 +1088,20 @@ def converge_vocal_pocket(
         cand_v2i = _pick_float(cand, "vocal_to_inst_db", "vocal_to_beat_db", default=best_v2i) if isinstance(cand, Mapping) else None
 
         if cand_intel is None or cand_sib is None or cand_v2i is None:
-            _restore_to(best_state)
-            rolled_back = True
-            history.append({
+            rb_ok, rb_err = _restore_to(best_state)
+            if rb_ok:
+                rolled_back = True
+            if rb_err is not None:
+                rollback_error = rb_err
+            entry = {
                 "iteration": step,
                 "accepted": False,
-                "rolled_back": True,
+                "rolled_back": rb_ok,
                 "reason": "Measurement returned silence or invalid vocal metrics",
-            })
+            }
+            if rb_err is not None:
+                entry["rollback_error"] = rb_err
+            history.append(entry)
             break
 
         cand_cost = _vocal_cost(cand_intel, cand_sib, cand_v2i)
@@ -794,31 +1131,42 @@ def converge_vocal_pocket(
             if best_intel >= float(target_intelligibility_db) - 0.15 and best_sib <= float(max_sibilance_ratio) + 0.01:
                 break
         else:
-            _restore_to(best_state)
-            rolled_back = True
-            history.append({
+            rb_ok, rb_err = _restore_to(best_state)
+            if rb_ok:
+                rolled_back = True
+            if rb_err is not None:
+                rollback_error = rb_err
+            entry = {
                 "iteration": step,
                 "intelligibility_db": round(float(cand_intel), 3),
                 "sibilance_ratio": round(float(cand_sib), 4),
                 "eq_edits": plan["eq_edits"],
                 "gain_edits": plan["gain_edits"],
                 "accepted": False,
-                "rolled_back": True,
-            })
+                "rolled_back": rb_ok,
+            }
+            if rb_err is not None:
+                entry["rollback_error"] = rb_err
+            history.append(entry)
+            if rb_err is not None:
+                break
             if plan["eq_edits"] and (cand_intel < best_intel - 0.2 or cand_sib > best_sib + 0.02):
+                was_eq_enabled = eq_enabled
                 eq_enabled = False
-                if not plan["gain_edits"]:
+                if not was_eq_enabled:
                     break
             else:
                 damping *= 0.5
                 if damping < 0.2:
                     break
 
-    return {
-        "ok": True,
+    ok = (rollback_error is None) and (fatal_error is None or best_iteration > 0)
+    result: dict[str, Any] = {
+        "ok": ok,
         "dry_run": False,
         "converged": bool(
-            best_intel >= float(target_intelligibility_db) - 0.15
+            ok
+            and best_intel >= float(target_intelligibility_db) - 0.15
             and best_sib <= float(max_sibilance_ratio) + 0.01
         ),
         "vocal_track": vocal_track,
@@ -835,6 +1183,15 @@ def converge_vocal_pocket(
         "applied_gain": applied_gain,
         "history": history,
     }
+    if fatal_error is not None and rollback_error is not None:
+        result["error"] = f"{fatal_error}; rollback failed: {rollback_error}"
+    elif rollback_error is not None:
+        result["error"] = f"Rollback failed: {rollback_error}"
+    elif fatal_error is not None:
+        result["error"] = fatal_error
+    if rollback_error is not None:
+        result["rollback_error"] = rollback_error
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -1301,7 +1658,29 @@ def converge_multitrack_mix(
             if _is_finite(v):
                 offsets[str(k)] = float(v)
 
-    base_meas = measure_fn()
+    try:
+        base_meas = measure_fn()
+    except Exception as exc:  # noqa: BLE001
+        err_msg = str(exc) or type(exc).__name__
+        return {
+            "ok": False,
+            "dry_run": dry_run,
+            "error": f"Baseline multi-track measurement failed: {err_msg}",
+            "converged": False,
+            "baseline_score": 0.0,
+            "final_score": 0.0,
+            "score_gain": 0.0,
+            "baseline_masking_db": 0.0,
+            "final_masking_db": 0.0,
+            "masking_reduction_db": 0.0,
+            "baseline_true_peak_dbtp": None,
+            "final_true_peak_dbtp": None,
+            "true_peak_violation": False,
+            "iterations_used": 0,
+            "best_iteration": 0,
+            "rolled_back_to_best": False,
+            "history": [],
+        }
     base_scored = score_multitrack_mix(base_meas, ceiling_dbtp=ceiling_dbtp, target_lufs=target_lufs)
     if not base_scored["valid"]:
         return {
@@ -1380,6 +1759,17 @@ def converge_multitrack_mix(
     rolled_back = False
     history: list[dict[str, Any]] = []
     iterations_used = 0
+    fatal_error: str | None = None
+    rollback_error: str | None = None
+
+    def _safe_restore() -> tuple[bool, str | None]:
+        try:
+            rb_res = restore_fn(copy.deepcopy(best_snapshot))
+        except Exception as rb_exc:  # noqa: BLE001
+            return False, str(rb_exc) or type(rb_exc).__name__
+        if isinstance(rb_res, Mapping) and rb_res.get("ok") is False:
+            return False, str(rb_res.get("error") or "restore_fn returned ok=False")
+        return True, None
 
     for step in range(1, max_iterations + 1):
         actions = _plan_multitrack_iteration(
@@ -1399,41 +1789,100 @@ def converge_multitrack_mix(
         try:
             apply_res = apply_fn(actions)
         except Exception as exc:  # noqa: BLE001 - guarantee rollback on apply error
-            restore_fn(copy.deepcopy(best_snapshot))
-            rolled_back = True
-            history.append({
+            fatal_error = str(exc) or type(exc).__name__
+            rb_ok, rb_err = _safe_restore()
+            if rb_ok:
+                rolled_back = True
+            if rb_err is not None:
+                rollback_error = rb_err
+            entry: dict[str, Any] = {
                 "iteration": step,
                 "actions": actions,
                 "accepted": False,
-                "rolled_back": True,
-                "error": str(exc) or type(exc).__name__,
-            })
+                "rolled_back": rb_ok,
+                "error": fatal_error,
+            }
+            if rb_err is not None:
+                entry["rollback_error"] = rb_err
+            history.append(entry)
             break
 
         if isinstance(apply_res, Mapping) and apply_res.get("ok") is False:
-            restore_fn(copy.deepcopy(best_snapshot))
-            rolled_back = True
-            history.append({
+            fatal_error = str(apply_res.get("error") or "apply_fn returned ok=False")
+            rb_ok, rb_err = _safe_restore()
+            if rb_ok:
+                rolled_back = True
+            if rb_err is not None:
+                rollback_error = rb_err
+            entry = {
                 "iteration": step,
                 "actions": actions,
                 "accepted": False,
-                "rolled_back": True,
-                "error": str(apply_res.get("error") or "apply_fn returned ok=False"),
-            })
+                "rolled_back": rb_ok,
+                "error": fatal_error,
+            }
+            if rb_err is not None:
+                entry["rollback_error"] = rb_err
+            history.append(entry)
             break
 
-        cand_meas = measure_fn()
-        cand_scored = score_multitrack_mix(cand_meas, ceiling_dbtp=ceiling_dbtp, target_lufs=target_lufs)
-        if not cand_scored["valid"]:
-            restore_fn(copy.deepcopy(best_snapshot))
-            rolled_back = True
-            history.append({
+        try:
+            cand_meas = measure_fn()
+        except Exception as exc:  # noqa: BLE001 - guarantee rollback on measure error
+            fatal_error = str(exc) or type(exc).__name__
+            rb_ok, rb_err = _safe_restore()
+            if rb_ok:
+                rolled_back = True
+            if rb_err is not None:
+                rollback_error = rb_err
+            entry = {
                 "iteration": step,
                 "actions": actions,
                 "accepted": False,
-                "rolled_back": True,
+                "rolled_back": rb_ok,
+                "error": fatal_error,
+            }
+            if rb_err is not None:
+                entry["rollback_error"] = rb_err
+            history.append(entry)
+            break
+
+        if isinstance(cand_meas, Mapping) and cand_meas.get("ok") is False:
+            fatal_error = str(cand_meas.get("error") or "measure_fn returned ok=False")
+            rb_ok, rb_err = _safe_restore()
+            if rb_ok:
+                rolled_back = True
+            if rb_err is not None:
+                rollback_error = rb_err
+            entry = {
+                "iteration": step,
+                "actions": actions,
+                "accepted": False,
+                "rolled_back": rb_ok,
+                "error": fatal_error,
+            }
+            if rb_err is not None:
+                entry["rollback_error"] = rb_err
+            history.append(entry)
+            break
+
+        cand_scored = score_multitrack_mix(cand_meas, ceiling_dbtp=ceiling_dbtp, target_lufs=target_lufs)
+        if not cand_scored["valid"]:
+            rb_ok, rb_err = _safe_restore()
+            if rb_ok:
+                rolled_back = True
+            if rb_err is not None:
+                rollback_error = rb_err
+            entry = {
+                "iteration": step,
+                "actions": actions,
+                "accepted": False,
+                "rolled_back": rb_ok,
                 "reason": "Re-measurement returned silence or invalid metrics",
-            })
+            }
+            if rb_err is not None:
+                entry["rollback_error"] = rb_err
+            history.append(entry)
             break
 
         cand_score = float(cand_scored["score"])
@@ -1466,17 +1915,25 @@ def converge_multitrack_mix(
                 break
         else:
             # Strict non-regression: restore best checkpoint immediately!
-            restore_fn(copy.deepcopy(best_snapshot))
-            rolled_back = True
-            history.append({
+            rb_ok, rb_err = _safe_restore()
+            if rb_ok:
+                rolled_back = True
+            if rb_err is not None:
+                rollback_error = rb_err
+            entry = {
                 "iteration": step,
                 "actions": actions,
                 "score": round(cand_score, 2),
                 "masking_db": round(cand_mask, 3),
                 "true_peak_dbtp": round(cand_tp, 2),
                 "accepted": False,
-                "rolled_back": True,
-            })
+                "rolled_back": rb_ok,
+            }
+            if rb_err is not None:
+                entry["rollback_error"] = rb_err
+            history.append(entry)
+            if rb_err is not None:
+                break
 
             # Online fault isolation: disable any subsystem whose edits actively worsened its target metrics.
             fault_isolated = False
@@ -1539,10 +1996,11 @@ def converge_multitrack_mix(
                 if damping < 0.2:
                     break
 
-    return {
-        "ok": True,
+    ok = (rollback_error is None) and (fatal_error is None or best_iteration > 0)
+    result: dict[str, Any] = {
+        "ok": ok,
         "dry_run": False,
-        "converged": bool(best_score >= 82.0 and not best_scored["true_peak_violation"]),
+        "converged": bool(ok and best_score >= 82.0 and not best_scored["true_peak_violation"]),
         "baseline_score": round(base_score, 2),
         "final_score": round(best_score, 2),
         "score_gain": round(best_score - base_score, 2),
@@ -1562,6 +2020,15 @@ def converge_multitrack_mix(
         "final_breakdown": best_scored["subscores"],
         "history": history,
     }
+    if fatal_error is not None and rollback_error is not None:
+        result["error"] = f"{fatal_error}; rollback failed: {rollback_error}"
+    elif rollback_error is not None:
+        result["error"] = f"Rollback failed: {rollback_error}"
+    elif fatal_error is not None:
+        result["error"] = fatal_error
+    if rollback_error is not None:
+        result["rollback_error"] = rollback_error
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -1996,7 +2463,11 @@ class SimulatedMixerEngine:
             "kick_low_db": max(tk["bands"]["sub"], tk["bands"]["bass"]),
             "bass_low_db": max(tb["bands"]["sub"], tb["bands"]["bass"]),
             "kick_eq_db": tk["eq"][0]["gain_db"],
+            "kick_eq_hz": tk["eq"][0]["freq_hz"],
+            "kick_eq_bw": tk["eq"][0]["bandwidth"],
             "bass_eq_db": tb["eq"][0]["gain_db"],
+            "bass_eq_hz": tb["eq"][0]["freq_hz"],
+            "bass_eq_bw": tb["eq"][0]["bandwidth"],
             "bass_gain_db": tb["gain_db"],
         }
 
