@@ -262,6 +262,109 @@ class MockAudioElement extends MockElement {
   }
 }
 
+class MockCanvas2DContext {
+  constructor() {
+    this.ops = [];
+    this.fillStyle = "";
+    this.strokeStyle = "";
+    this.lineWidth = 1;
+  }
+  clearRect(x, y, w, h) {
+    this.ops.push({ op: "clearRect", x, y, w, h });
+  }
+  fillRect(x, y, w, h) {
+    this.ops.push({ op: "fillRect", x, y, w, h, fillStyle: this.fillStyle });
+  }
+  beginPath() {
+    this.ops.push({ op: "beginPath" });
+  }
+  moveTo(x, y) {
+    this.ops.push({ op: "moveTo", x, y });
+  }
+  lineTo(x, y) {
+    this.ops.push({ op: "lineTo", x, y });
+  }
+  stroke() {
+    this.ops.push({ op: "stroke", strokeStyle: this.strokeStyle, lineWidth: this.lineWidth });
+  }
+}
+
+class MockCanvasElement extends MockElement {
+  constructor(doc) {
+    super("canvas", doc);
+    this.width = 600;
+    this.height = 84;
+    this._ctx2d = new MockCanvas2DContext();
+  }
+  setAttribute(name, value) {
+    super.setAttribute(name, value);
+    if (name === "width") this.width = Number(value) || 600;
+    if (name === "height") this.height = Number(value) || 84;
+  }
+  getContext(type) {
+    return type === "2d" ? this._ctx2d : null;
+  }
+  getBoundingClientRect() {
+    return { left: 10, top: 0, width: this.width, height: this.height };
+  }
+}
+
+function createMockEventSourceFactory(options = {}) {
+  const { throwOnConstruct = false } = options;
+  const instances = [];
+  class MockEventSource {
+    constructor(url) {
+      if (throwOnConstruct) {
+        throw new Error("EventSource blocked");
+      }
+      this.url = String(url);
+      this.closed = false;
+      this.readyState = 0;
+      this.listeners = {};
+      instances.push(this);
+    }
+    addEventListener(type, fn) {
+      (this.listeners[type] = this.listeners[type] || []).push(fn);
+    }
+    close() {
+      this.closed = true;
+      this.readyState = 2;
+    }
+    emit(type, ev = {}) {
+      if (type === "open") this.readyState = 1;
+      for (const fn of (this.listeners[type] || []).slice()) {
+        fn(ev);
+      }
+      const prop = this["on" + type];
+      if (typeof prop === "function") prop(ev);
+    }
+  }
+  return { MockEventSource, instances };
+}
+
+function makeTestWavDataUri(samples, sampleRate = 8000) {
+  const dataBytes = samples.length * 2;
+  const buf = Buffer.alloc(44 + dataBytes);
+  buf.write("RIFF", 0, "ascii");
+  buf.writeUInt32LE(36 + dataBytes, 4);
+  buf.write("WAVE", 8, "ascii");
+  buf.write("fmt ", 12, "ascii");
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20); // PCM
+  buf.writeUInt16LE(1, 22); // mono
+  buf.writeUInt32LE(sampleRate, 24);
+  buf.writeUInt32LE(sampleRate * 2, 28);
+  buf.writeUInt16LE(2, 32);
+  buf.writeUInt16LE(16, 34);
+  buf.write("data", 36, "ascii");
+  buf.writeUInt32LE(dataBytes, 40);
+  for (let i = 0; i < samples.length; i += 1) {
+    const clamped = Math.max(-1, Math.min(1, samples[i]));
+    buf.writeInt16LE(Math.round(clamped * 32767), 44 + i * 2);
+  }
+  return "data:audio/wav;base64," + buf.toString("base64");
+}
+
 /**
  * Parse every `<tag ... id="..." ...>` from the real `session_console.html`
  * so the sandbox DOM mirrors the exact IDs, tag names, and attributes shipped.
@@ -328,7 +431,9 @@ function createConsoleSandbox(options = {}) {
     onToolCall = null,
     autoReplyInitialize = true,
     standaloneApi = null,
+    standaloneGlobalKey = "__FLMCP_HTTP_API__",
     fetchImpl = null,
+    eventSourceClass = null,
     visibilityState = "visible",
   } = options;
 
@@ -336,6 +441,7 @@ function createConsoleSandbox(options = {}) {
   const posted = [];
   const msgListeners = [];
   const keyListeners = [];
+  const beforeUnloadListeners = [];
   const resizeCallbacks = [];
 
   // Deterministic virtual timer queue (no real dangling timers in Node).
@@ -382,9 +488,10 @@ function createConsoleSandbox(options = {}) {
       throw new Error("XSS sink guard: document.writeln must not be called");
     },
     createElement(tag) {
-      return String(tag).toLowerCase() === "audio"
-        ? new MockAudioElement(documentObj)
-        : new MockElement(tag, documentObj);
+      const lower = String(tag).toLowerCase();
+      if (lower === "audio") return new MockAudioElement(documentObj);
+      if (lower === "canvas") return new MockCanvasElement(documentObj);
+      return new MockElement(tag, documentObj);
     },
     createElementNS(ns, tag) {
       return new MockElement(tag, documentObj, ns);
@@ -416,7 +523,9 @@ function createConsoleSandbox(options = {}) {
     const el =
       spec.tag === "audio"
         ? new MockAudioElement(documentObj)
-        : new MockElement(spec.tag, documentObj);
+        : spec.tag === "canvas"
+          ? new MockCanvasElement(documentObj)
+          : new MockElement(spec.tag, documentObj);
     for (const [k, v] of Object.entries(spec.attrs)) {
       el.setAttribute(k, v);
     }
@@ -472,16 +581,20 @@ function createConsoleSandbox(options = {}) {
     addEventListener(ev, fn) {
       if (ev === "message") msgListeners.push(fn);
       if (ev === "keydown") keyListeners.push(fn);
+      if (ev === "beforeunload") beforeUnloadListeners.push(fn);
     },
   };
   if (useWindowInitialState && initialState !== undefined) {
     windowObj.__INITIAL_STATE__ = initialState;
   }
   if (standaloneApi !== null) {
-    windowObj.__FLMCP_HTTP_API__ = standaloneApi;
+    windowObj[standaloneGlobalKey] = standaloneApi;
   }
   if (fetchImpl !== null) {
     windowObj.fetch = fetchImpl;
+  }
+  if (eventSourceClass !== null) {
+    windowObj.EventSource = eventSourceClass;
   }
 
   class MockResizeObserver {
@@ -572,6 +685,9 @@ function createConsoleSandbox(options = {}) {
       for (const cb of resizeCallbacks) cb();
     },
     advanceTimers,
+    fireBeforeUnload() {
+      for (const fn of beforeUnloadListeners.slice()) fn({ type: "beforeunload" });
+    },
     pendingTimerCount() {
       return timers.size;
     },
@@ -2182,4 +2298,479 @@ test("9. Standalone browser mode dispatches POST /api/action with X-FLMCP-Token,
   assert.equal(env.el("bpm").textContent, "140");
   assert.equal(env.el("sync-pill").textContent, "FL DIRTY");
   assert.equal(env.posted.length, 0);
+});
+
+// ---------------------------------------------------------------------------
+// 10-19. Session Console 3.0 Real-Time SSE Lifecycle & Fallback Tests
+// ---------------------------------------------------------------------------
+
+test("10. SSE connects to /api/events?token=..., sets LIVE SSE badge, and skips polling while live", async (t) => {
+  const { MockEventSource, instances } = createMockEventSourceFactory();
+  let fetchCount = 0;
+  const env = createConsoleSandbox({
+    initialState: {
+      project: { name: "SSE Track", path: "/studio/SSE.flp", bpm: 126 },
+    },
+    standaloneApi: { baseUrl: "", token: "tok-live-1", pollMs: 500, eventsPath: "/api/events" },
+    eventSourceClass: MockEventSource,
+    fetchImpl: async () => {
+      fetchCount += 1;
+      return { ok: true, status: 200, async json() { return {}; } };
+    },
+  });
+  t.after(() => env.cleanup());
+
+  assert.equal(instances.length, 1);
+  assert.equal(instances[0].url, "/api/events?token=tok-live-1&project_path=%2Fstudio%2FSSE.flp");
+  assert.equal(env.el("conn-mode").hidden, false);
+
+  instances[0].emit("open");
+  assert.equal(env.el("conn-mode").textContent, "LIVE SSE");
+  assert.ok(env.el("conn-mode").classList.contains("ok"));
+
+  // While SSE is healthy, advancing time never fires HTTP polling requests.
+  env.advanceTimers(5000);
+  await tick();
+  assert.equal(fetchCount, 0);
+  assert.equal(env.posted.length, 0);
+});
+
+test("11. SSE state events push live updates to header, takes, jobs, sync, and meters", async (t) => {
+  const { MockEventSource, instances } = createMockEventSourceFactory();
+  const env = createConsoleSandbox({
+    initialState: { project: { name: "Initial", bpm: 120 } },
+    standaloneApi: { baseUrl: "", token: "tok-push" },
+    eventSourceClass: MockEventSource,
+  });
+  t.after(() => env.cleanup());
+
+  instances[0].emit("open");
+  instances[0].emit("state", {
+    data: JSON.stringify({
+      resource_uri: CONSOLE_URI,
+      project: { name: "Pushed Live", bpm: 174, key: "D", scale: "minor" },
+      bridge: { connected: true, status: "online" },
+      transport: { playing: true, recording: false, bar: 17 },
+      meters: { lufs_integrated: -8.2, true_peak_db: -0.7, correlation: 0.85, peak_l: -1.4, peak_r: -1.8 },
+      takes: [{ take_id: "t9", label: "Breakbeat", status: "pending" }],
+      jobs: [{ job_id: "j9", label: "Master", status: "running", progress: 0.75 }],
+      sync: { state: "in_sync", project_name: "Pushed Live.flp", hint: "Synced" },
+    }),
+  });
+
+  assert.equal(env.el("project-name").textContent, "Pushed Live");
+  assert.equal(env.el("bpm").textContent, "174");
+  assert.equal(env.el("key").textContent, "D minor");
+  assert.equal(env.el("transport-badge").textContent, "PLAYING");
+  assert.equal(env.el("transport-pos").textContent, "Bar 17");
+  assert.equal(env.el("meter-peak-l-val").textContent, "-1.4 dB");
+  assert.equal(env.el("meter-peak-r-val").textContent, "-1.8 dB");
+  assert.equal(env.el("meter-lufs-val").textContent, "-8.2");
+  assert.equal(env.el("takes").children.length, 1);
+  assert.equal(env.el("jobs").children.length, 1);
+  assert.equal(env.el("sync-pill").textContent, "IN SYNC");
+});
+
+test("12. SSE message fallback works and malformed JSON frames are safely ignored", async (t) => {
+  const { MockEventSource, instances } = createMockEventSourceFactory();
+  const env = createConsoleSandbox({
+    initialState: { project: { name: "Stable", bpm: 128 } },
+    standaloneApi: { baseUrl: "", token: "tok-msg" },
+    eventSourceClass: MockEventSource,
+  });
+  t.after(() => env.cleanup());
+
+  instances[0].emit("open");
+  assert.doesNotThrow(() => {
+    instances[0].emit("state", { data: "{not-valid-json" });
+    instances[0].emit("state", { data: "[]" });
+    instances[0].emit("state", { data: "" });
+    instances[0].emit("state", { data: null });
+  });
+  assert.equal(env.el("project-name").textContent, "Stable");
+
+  instances[0].emit("message", {
+    data: JSON.stringify({ resource_uri: CONSOLE_URI, project: { name: "Via Message", bpm: 130 } }),
+  });
+  assert.equal(env.el("project-name").textContent, "Via Message");
+  assert.equal(env.el("bpm").textContent, "130");
+});
+
+test("13. SSE error schedules exponential reconnect backoff (500 -> 1000 -> 2000 ms) with RECONNECTING badge", async (t) => {
+  const { MockEventSource, instances } = createMockEventSourceFactory();
+  const env = createConsoleSandbox({
+    initialState: { project: { name: "Backoff" } },
+    standaloneApi: { baseUrl: "", token: "tok-backoff", pollMs: 5000 },
+    eventSourceClass: MockEventSource,
+  });
+  t.after(() => env.cleanup());
+
+  assert.equal(instances.length, 1);
+  instances[0].emit("error");
+  assert.equal(instances[0].closed, true);
+  assert.equal(env.el("conn-mode").textContent, "RECONNECTING");
+  assert.ok(env.el("conn-mode").classList.contains("busy"));
+
+  env.advanceTimers(499);
+  assert.equal(instances.length, 1);
+  env.advanceTimers(1);
+  assert.equal(instances.length, 2);
+
+  // Second error backs off to 1000 ms
+  instances[1].emit("error");
+  assert.equal(env.el("conn-mode").textContent, "RECONNECTING");
+  env.advanceTimers(999);
+  assert.equal(instances.length, 2);
+  env.advanceTimers(1);
+  assert.equal(instances.length, 3);
+});
+
+test("14. SSE falls back automatically to HTTP POLL mode after 3 consecutive errors", async (t) => {
+  const { MockEventSource, instances } = createMockEventSourceFactory();
+  const pollUrls = [];
+  const env = createConsoleSandbox({
+    initialState: { project: { name: "Fallback", bpm: 120 } },
+    standaloneApi: { baseUrl: "", token: "tok-fb", pollMs: 500 },
+    eventSourceClass: MockEventSource,
+    fetchImpl: async (url) => {
+      pollUrls.push(url);
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { resource_uri: CONSOLE_URI, project: { name: "Polled State", bpm: 136 } };
+        },
+      };
+    },
+  });
+  t.after(() => env.cleanup());
+
+  instances[0].emit("error");
+  env.advanceTimers(500);
+  instances[1].emit("error");
+  env.advanceTimers(1000);
+  instances[2].emit("error");
+
+  assert.equal(env.el("conn-mode").textContent, "POLL");
+  assert.equal(env.el("conn-mode").classList.contains("ok"), false);
+
+  env.advanceTimers(500);
+  await tick();
+  assert.ok(pollUrls.length >= 1);
+  assert.equal(pollUrls[0], "/api/state");
+  assert.equal(env.el("project-name").textContent, "Polled State");
+  assert.equal(env.el("bpm").textContent, "136");
+});
+
+test("15. SSE recovery after fallback cancels polling and restores LIVE SSE badge", async (t) => {
+  const { MockEventSource, instances } = createMockEventSourceFactory();
+  let pollCount = 0;
+  const env = createConsoleSandbox({
+    initialState: { project: { name: "Recover" } },
+    standaloneApi: { baseUrl: "", token: "tok-rec", pollMs: 400 },
+    eventSourceClass: MockEventSource,
+    fetchImpl: async () => {
+      pollCount += 1;
+      return { ok: true, status: 200, async json() { return { resource_uri: CONSOLE_URI }; } };
+    },
+  });
+  t.after(() => env.cleanup());
+
+  // Trigger 3 errors -> fallback to POLL
+  instances[0].emit("error");
+  env.advanceTimers(500);
+  instances[1].emit("error");
+  env.advanceTimers(1000);
+  instances[2].emit("error");
+  assert.equal(env.el("conn-mode").textContent, "POLL");
+
+  // Wait 2000 ms for 4th SSE reconnect attempt, then open it!
+  env.advanceTimers(2000);
+  await tick();
+  const pollsBeforeRecovery = pollCount;
+  assert.ok(pollsBeforeRecovery >= 1);
+  assert.equal(instances.length, 4);
+
+  instances[3].emit("open");
+  assert.equal(env.el("conn-mode").textContent, "LIVE SSE");
+  assert.ok(env.el("conn-mode").classList.contains("ok"));
+
+  // Advancing time after SSE recovery triggers zero further polls.
+  env.advanceTimers(4000);
+  await tick();
+  assert.equal(pollCount, pollsBeforeRecovery);
+});
+
+test("16. SSE constructor throw falls back immediately to POLL mode without throwing", async (t) => {
+  const { MockEventSource } = createMockEventSourceFactory({ throwOnConstruct: true });
+  let polled = 0;
+  const env = createConsoleSandbox({
+    initialState: { project: { name: "ThrowFallback" } },
+    standaloneApi: { baseUrl: "", token: "tok-throw", pollMs: 300 },
+    eventSourceClass: MockEventSource,
+    fetchImpl: async () => {
+      polled += 1;
+      return { ok: true, status: 200, async json() { return { resource_uri: CONSOLE_URI }; } };
+    },
+  });
+  t.after(() => env.cleanup());
+
+  assert.equal(env.el("conn-mode").textContent, "POLL");
+  env.advanceTimers(300);
+  await tick();
+  assert.equal(polled, 1);
+});
+
+test("17. Explicit standaloneApi.sse === false bypasses EventSource and uses HTTP polling", async (t) => {
+  const { MockEventSource, instances } = createMockEventSourceFactory();
+  let polled = 0;
+  const env = createConsoleSandbox({
+    initialState: { project: { name: "OptOutSSE" } },
+    standaloneApi: { baseUrl: "", token: "tok-nosse", pollMs: 250, sse: false },
+    eventSourceClass: MockEventSource,
+    fetchImpl: async () => {
+      polled += 1;
+      return { ok: true, status: 200, async json() { return { resource_uri: CONSOLE_URI }; } };
+    },
+  });
+  t.after(() => env.cleanup());
+
+  assert.equal(instances.length, 0);
+  assert.equal(env.el("conn-mode").textContent, "POLL");
+  env.advanceTimers(250);
+  await tick();
+  assert.equal(polled, 1);
+});
+
+test("18. beforeunload closes active EventSource and cancels pending reconnect timers", async (t) => {
+  const { MockEventSource, instances } = createMockEventSourceFactory();
+  const env = createConsoleSandbox({
+    initialState: { project: { name: "Unload" } },
+    standaloneApi: { baseUrl: "", token: "tok-unload", pollMs: 500 },
+    eventSourceClass: MockEventSource,
+  });
+  t.after(() => env.cleanup());
+
+  instances[0].emit("open");
+  assert.equal(instances[0].closed, false);
+
+  env.fireBeforeUnload();
+  assert.equal(instances[0].closed, true);
+
+  // Even if a late error arrives after unload, no reconnect occurs.
+  instances[0].emit("error");
+  env.advanceTimers(10000);
+  assert.equal(instances.length, 1);
+  assert.equal(env.pendingTimerCount(), 0);
+});
+
+test("19. window.__FLMCP_STANDALONE__ alias activates standalone SSE mode", async (t) => {
+  const { MockEventSource, instances } = createMockEventSourceFactory();
+  const env = createConsoleSandbox({
+    initialState: { project: { name: "StandaloneAlias" } },
+    standaloneApi: { baseUrl: "", token: "tok-alias" },
+    standaloneGlobalKey: "__FLMCP_STANDALONE__",
+    eventSourceClass: MockEventSource,
+  });
+  t.after(() => env.cleanup());
+
+  assert.equal(instances.length, 1);
+  assert.equal(instances[0].url, "/api/events?token=tok-alias");
+  instances[0].emit("open");
+  assert.equal(env.el("conn-mode").textContent, "LIVE SSE");
+  assert.equal(env.posted.length, 0);
+});
+
+// ---------------------------------------------------------------------------
+// 20-22. Live Transport & Peak/LUFS Meter Strip Tests
+// ---------------------------------------------------------------------------
+
+test("20. Live meter strip renders L/R peak dBFS, LUFS, and True Peak color thresholds", async (t) => {
+  const env = createConsoleSandbox({
+    initialState: {
+      project: { name: "Meter Check" },
+      meters: {
+        peak_l: -12.0,      // green (< -6)
+        peak_r: -3.5,       // amber (-6..-1)
+        lufs_integrated: -6.2, // warn (> -7)
+        true_peak_db: -0.3, // red (> -1)
+      },
+    },
+  });
+  t.after(() => env.cleanup());
+
+  assert.equal(env.el("meter-peak-l-val").textContent, "-12.0 dB");
+  assert.equal(env.el("meter-peak-l").style.background, "var(--ok)");
+  assert.equal(env.el("meter-peak-l").style.width, "80%");
+
+  assert.equal(env.el("meter-peak-r-val").textContent, "-3.5 dB");
+  assert.equal(env.el("meter-peak-r").style.background, "var(--warn)");
+
+  assert.equal(env.el("meter-lufs-val").textContent, "-6.2");
+  assert.equal(env.el("meter-lufs").style.background, "var(--warn)");
+
+  assert.equal(env.el("meter-tp-val").textContent, "-0.3");
+  assert.equal(env.el("meter-tp").style.background, "var(--bad)");
+});
+
+test("21. Live transport strip renders STOPPED, PLAYING, RECORDING and position readouts", async (t) => {
+  const env = createConsoleSandbox({
+    initialState: { project: { name: "Transport" } },
+  });
+  t.after(() => env.cleanup());
+
+  assert.equal(env.el("transport-badge").textContent, "STOPPED");
+  assert.equal(env.el("transport-pos").textContent, "–");
+
+  env.pushToolResult({
+    resource_uri: CONSOLE_URI,
+    transport: { playing: true, recording: false, time_str: "01:12.4" },
+  });
+  assert.equal(env.el("transport-badge").textContent, "PLAYING");
+  assert.ok(env.el("transport-badge").classList.contains("ok"));
+  assert.equal(env.el("transport-pos").textContent, "01:12.4");
+
+  env.pushToolResult({
+    resource_uri: CONSOLE_URI,
+    transport: { playing: true, recording: true, bar: 33.5 },
+  });
+  assert.equal(env.el("transport-badge").textContent, "RECORDING");
+  assert.ok(env.el("transport-badge").classList.contains("bad"));
+  assert.equal(env.el("transport-pos").textContent, "Bar 33.5");
+});
+
+test("22. Live meter strip derives L/R peaks from true_peak_db fallback and resets on null values", async (t) => {
+  const env = createConsoleSandbox({
+    initialState: {
+      project: { name: "FallbackMeters" },
+      meters: { lufs_integrated: -14.0, true_peak_db: -2.0 },
+    },
+  });
+  t.after(() => env.cleanup());
+
+  assert.equal(env.el("meter-peak-l-val").textContent, "-2.0 dB");
+  assert.equal(env.el("meter-peak-r-val").textContent, "-2.0 dB");
+  assert.equal(env.el("meter-lufs-val").textContent, "-14.0");
+  assert.equal(env.el("meter-lufs").style.background, "var(--ok)");
+
+  env.pushToolResult({
+    resource_uri: CONSOLE_URI,
+    meters: { lufs_integrated: null, true_peak_db: null, peak_l: null, peak_r: null },
+  });
+  assert.equal(env.el("meter-peak-l-val").textContent, "–");
+  assert.equal(env.el("meter-peak-l").style.width, "0");
+  assert.equal(env.el("meter-tp-val").textContent, "–");
+});
+
+// ---------------------------------------------------------------------------
+// 23-24. Interactive A/B Waveform Preview Canvas Tests
+// ---------------------------------------------------------------------------
+
+test("23. A/B waveform canvas decodes real 16-bit PCM WAV data URIs and draws A, B, and playhead", async (t) => {
+  const samplesA = Array.from({ length: 400 }, (_, i) => 0.8 * Math.sin((2 * Math.PI * i) / 20));
+  const samplesB = Array.from({ length: 400 }, (_, i) => 0.4 * Math.sin((2 * Math.PI * i) / 10));
+  const uriA = makeTestWavDataUri(samplesA);
+  const uriB = makeTestWavDataUri(samplesB);
+
+  const env = createConsoleSandbox({
+    initialState: {
+      project: { name: "Waveform" },
+      ab_audio: { label: "Master A/B", before_uri: uriA, after_uri: uriB },
+    },
+  });
+  t.after(() => env.cleanup());
+
+  const canvas = env.el("ab-waveform");
+  const ctx = canvas.getContext("2d");
+  const aBars = ctx.ops.filter((o) => o.op === "fillRect" && o.fillStyle === "rgba(242,155,56,0.78)");
+  const bBars = ctx.ops.filter((o) => o.op === "fillRect" && o.fillStyle === "rgba(90,176,240,0.78)");
+  assert.equal(aBars.length, 96, "expected 96 decoded waveform bars for A");
+  assert.equal(bBars.length, 96, "expected 96 decoded waveform bars for B");
+  // Waveform A has higher amplitude (~0.8) than Waveform B (~0.4)
+  assert.ok(aBars[10].h > bBars[10].h, "decoded WAV A amplitude should exceed WAV B");
+
+  // Play A at 50% duration -> draws bright playhead cursor at x = 300
+  env.el("ab-play-a").click();
+  env.el("ab-a").currentTime = 6.0; // duration is 12
+  ctx.ops.length = 0;
+  env.el("ab-a").fire("timeupdate");
+  const playhead = ctx.ops.find((o) => o.op === "stroke" && o.strokeStyle === "#e4e7eb");
+  assert.ok(playhead, "playhead cursor should be drawn on timeupdate");
+  const movePlayhead = ctx.ops.find((o) => o.op === "moveTo" && Math.abs(o.x - 300) < 1);
+  assert.ok(movePlayhead, "playhead x should match 50% of 600px canvas");
+});
+
+test("24. A/B waveform canvas handles non-WAV URIs safely and click-to-seek updates audio currentTime", async (t) => {
+  const env = createConsoleSandbox({
+    initialState: {
+      project: { name: "SeekWave" },
+      ab_audio: {
+        label: "Blob & Short",
+        before_uri: "data:audio/wav;base64,AAAA",
+        after_uri: "blob:null/550e8400-e29b-41d4-a716-446655440000",
+      },
+    },
+  });
+  t.after(() => env.cleanup());
+
+  const canvas = env.el("ab-waveform");
+  const ctx = canvas.getContext("2d");
+  assert.ok(ctx.ops.some((o) => o.op === "fillRect" && o.fillStyle === "rgba(242,155,56,0.78)"));
+  assert.ok(ctx.ops.some((o) => o.op === "fillRect" && o.fillStyle === "rgba(90,176,240,0.78)"));
+
+  // Start playing B (duration = 12), click at 25% of width (rect.left=10, rect.width=600 -> clientX=160)
+  env.el("ab-play-b").click();
+  canvas.fire("click", { clientX: 160 });
+  assert.equal(env.el("ab-b").currentTime, 3.0);
+});
+
+// ---------------------------------------------------------------------------
+// 25. SSE XSS Safety & MCP Apps Iframe Backwards Compatibility
+// ---------------------------------------------------------------------------
+
+test("25. SSE XSS payloads stay inert and MCP Apps iframe mode hides conn-mode without touching EventSource", async (t) => {
+  const { MockEventSource, instances } = createMockEventSourceFactory();
+
+  // 25a. Iframe mode: EventSource is present on window, yet iframe mode NEVER opens it & hides conn-mode.
+  const iframe = createConsoleSandbox({
+    initialState: { project: { name: "IframeMode" } },
+    standaloneApi: null,
+    eventSourceClass: MockEventSource,
+  });
+  t.after(() => iframe.cleanup());
+  await tick();
+
+  assert.equal(instances.length, 0, "iframe mode must never open EventSource");
+  assert.equal(iframe.el("conn-mode").hidden, true);
+  assert.equal(iframe.posted[0].msg.method, "ui/initialize");
+
+  // 25b. Standalone SSE receiving hostile XSS strings renders strictly via textContent.
+  const xss = '<img src=x onerror=alert(1)><script>evil()</script>';
+  const sseEnv = createConsoleSandbox({
+    initialState: { project: { name: "Safe" } },
+    standaloneApi: { baseUrl: "", token: "tok-xss" },
+    eventSourceClass: MockEventSource,
+  });
+  t.after(() => sseEnv.cleanup());
+
+  instances[0].emit("open");
+  instances[0].emit("state", {
+    data: JSON.stringify({
+      resource_uri: CONSOLE_URI,
+      project: { name: xss, bpm: 128 },
+      transport: { playing: true, time_str: xss },
+      sync: { state: "disk_ahead", project_name: xss, hint: xss },
+      takes: [{ take_id: "tx", label: xss, status: "pending" }],
+    }),
+  });
+
+  for (const id of ["project-name", "transport-pos", "sync-project", "sync-hint"]) {
+    const node = sseEnv.el(id);
+    assert.equal(node.children.length, 0);
+    const out = serializeHtml(node);
+    assert.ok(!out.includes("<img"), `${id} leaked raw <img>`);
+    assert.ok(!out.includes("<script>"), `${id} leaked raw <script>`);
+  }
+  const takeHtml = serializeHtml(sseEnv.el("takes"));
+  assert.ok(!takeHtml.includes("<img") && !takeHtml.includes("<script>"));
 });

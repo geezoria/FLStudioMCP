@@ -31,6 +31,14 @@
   // A/B audition: the URI loaded in each <audio>, and the side played last.
   var abSrc = { a: null, b: null };
   var abLast = null;
+  var abPeaks = { a: null, b: null };
+  var abPeakUris = { a: null, b: null };
+  // Connection mode for standalone browser SSE / polling lifecycle.
+  var connMode = "poll";
+  var sseSource = null;
+  var sseReconnectTimer = null;
+  var sseRetryMs = 500;
+  var sseErrorCount = 0;
   // Take previews survive re-renders (moving a playing <audio> keeps it playing).
   var takeAudio = new Map();
   var pendingSeek = new WeakMap();
@@ -106,9 +114,9 @@
 
   function applyConsoleState(data, fullReplace) {
     if (!data || typeof data !== "object" || Array.isArray(data)) return;
-    var keys = ["project", "bridge", "versions", "energy", "meters", "morph", "journal",
+    var keys = ["project", "bridge", "transport", "versions", "energy", "meters", "morph", "journal",
                 "ab_audio", "takes", "jobs", "sync"];
-    var optionalKeys = ["ab_audio", "takes", "energy", "meters", "morph", "jobs", "sync"];
+    var optionalKeys = ["ab_audio", "takes", "energy", "meters", "morph", "jobs", "sync", "transport"];
     keys.forEach(function (k) { if (k in data) state[k] = data[k]; });
     if (fullReplace) {
       optionalKeys.forEach(function (k) { if (!(k in data)) delete state[k]; });
@@ -127,7 +135,7 @@
 
   // ---- Standalone loopback HTTP bridge (`flmcp console`) --------------------
   function httpApi() {
-    var api = window.__FLMCP_HTTP_API__;
+    var api = window.__FLMCP_HTTP_API__ || window.__FLMCP_STANDALONE__;
     return api && typeof api === "object" && typeof api.token === "string" && api.token ? api : null;
   }
   function httpBase(api) {
@@ -137,6 +145,13 @@
     var url = httpBase(api) + "/api/state";
     var p = projectPath || (state.project && state.project.path) || "";
     if (p) url += "?project_path=" + encodeURIComponent(String(p));
+    return url;
+  }
+  function eventsUrl(api, projectPath) {
+    var ep = typeof api.eventsPath === "string" && api.eventsPath ? api.eventsPath : "/api/events";
+    var url = httpBase(api) + ep + "?token=" + encodeURIComponent(api.token);
+    var p = projectPath || (state.project && state.project.path) || "";
+    if (p) url += "&project_path=" + encodeURIComponent(String(p));
     return url;
   }
   function parseHttpBody(resp) {
@@ -460,6 +475,94 @@
     var cls = busy ? "busy" : b.connected === true ? "ok" : b.connected === false ? "bad" : "";
     pill.className = "pill" + (cls ? " " + cls : "");
     text(pill, busy ? "Working…" : (b.status || (b.connected ? "Bridge connected" : b.connected === false ? "Bridge offline" : "Bridge unknown")));
+  }
+
+  function renderConnMode() {
+    var badge = $("conn-mode");
+    if (!badge) return;
+    if (!httpApi()) {
+      badge.hidden = true;
+      return;
+    }
+    badge.hidden = false;
+    if (connMode === "sse") {
+      badge.className = "pill conn-pill ok";
+      text(badge, "LIVE SSE");
+    } else if (connMode === "reconnecting") {
+      badge.className = "pill conn-pill busy";
+      text(badge, "RECONNECTING");
+    } else {
+      badge.className = "pill conn-pill";
+      text(badge, "POLL");
+    }
+  }
+
+  function dbColor(db) {
+    if (db == null) return "var(--ok)";
+    if (db > -1) return "var(--bad)";
+    if (db > -6) return "var(--warn)";
+    return "var(--ok)";
+  }
+
+  function setMeterBar(barId, valId, value, frac, fmt, color) {
+    var fill = $(barId);
+    var readout = $(valId);
+    if (!fill || !readout) return;
+    if (value == null) {
+      fill.style.width = "0";
+      fill.style.background = "var(--ok)";
+      text(readout, "–");
+      return;
+    }
+    var pct = Math.round(Math.max(0, Math.min(1, frac)) * 100);
+    fill.style.width = pct + "%";
+    fill.style.background = color;
+    text(readout, fmt(value));
+  }
+
+  function renderLiveMeterStrip() {
+    var tr = state.transport && typeof state.transport === "object" ? state.transport : {};
+    var badge = $("transport-badge");
+    if (badge) {
+      if (tr.recording === true) {
+        badge.className = "pill bad";
+        text(badge, "RECORDING");
+      } else if (tr.playing === true) {
+        badge.className = "pill ok";
+        text(badge, "PLAYING");
+      } else {
+        badge.className = "pill";
+        text(badge, "STOPPED");
+      }
+    }
+    var posEl = $("transport-pos");
+    if (posEl) {
+      var posText = "–";
+      if (typeof tr.time_str === "string" && tr.time_str.trim()) posText = tr.time_str.trim();
+      else if (typeof tr.position === "string" && tr.position.trim()) posText = tr.position.trim();
+      else if (num(tr.bar) != null) posText = "Bar " + (Math.round(tr.bar * 100) / 100);
+      else if (typeof tr.song_pos === "string" && tr.song_pos.trim()) posText = tr.song_pos.trim();
+      else if (num(tr.song_pos) != null) posText = String(Math.round(tr.song_pos * 100) / 100);
+      text(posEl, posText);
+    }
+
+    var m = state.meters && typeof state.meters === "object" ? state.meters : {};
+    var tp = num(m.true_peak_db);
+    var peakL = num(m.peak_l);
+    var peakR = num(m.peak_r);
+    if (peakL == null && tp != null) peakL = tp;
+    if (peakR == null && tp != null) peakR = tp;
+    var lufs = num(m.short_term_lufs);
+    if (lufs == null) lufs = num(m.lufs_integrated);
+
+    setMeterBar("meter-peak-l", "meter-peak-l-val", peakL, peakL == null ? 0 : (peakL + 60) / 60,
+      function (v) { return v.toFixed(1) + " dB"; }, dbColor(peakL));
+    setMeterBar("meter-peak-r", "meter-peak-r-val", peakR, peakR == null ? 0 : (peakR + 60) / 60,
+      function (v) { return v.toFixed(1) + " dB"; }, dbColor(peakR));
+    setMeterBar("meter-lufs", "meter-lufs-val", lufs, lufs == null ? 0 : (lufs + 36) / 36,
+      function (v) { return v.toFixed(1); }, lufs != null && lufs > -7 ? "var(--warn)" : "var(--ok)");
+    setMeterBar("meter-tp", "meter-tp-val", tp, tp == null ? 0 : (tp + 12) / 15,
+      function (v) { return (v > 0 ? "+" : "") + v.toFixed(1); }, dbColor(tp));
   }
 
   function renderSyncBanner() {
@@ -1061,6 +1164,185 @@
     else playSide(abLast === "a" ? "b" : "a");
   }
   function signed(v, digits) { return (v > 0 ? "+" : "") + v.toFixed(digits); }
+  // ---- A / B waveform preview canvas --------------------------------------------
+  var B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  function decodeBase64Bytes(b64) {
+    var cleaned = String(b64 || "").replace(/\s+/g, "");
+    var len = cleaned.length;
+    if (!len) return [];
+    var out = [];
+    var buf = 0, bits = 0;
+    for (var i = 0; i < len; i++) {
+      var ch = cleaned.charAt(i);
+      if (ch === "=") break;
+      var idx = B64_CHARS.indexOf(ch);
+      if (idx < 0) return [];
+      buf = (buf << 6) | idx;
+      bits += 6;
+      if (bits >= 8) {
+        bits -= 8;
+        out.push((buf >> bits) & 255);
+      }
+    }
+    return out;
+  }
+  function u16le(bytes, off) { return (bytes[off] || 0) | ((bytes[off + 1] || 0) << 8); }
+  function u32le(bytes, off) {
+    return ((bytes[off] || 0) | ((bytes[off + 1] || 0) << 8) |
+      ((bytes[off + 2] || 0) << 16) | ((bytes[off + 3] || 0) << 24)) >>> 0;
+  }
+  function fallbackPeaks(seedText, bins) {
+    var out = [];
+    var h = 2166136261 >>> 0;
+    for (var i = 0; i < seedText.length; i++) {
+      h = Math.imul(h ^ seedText.charCodeAt(i), 16777619) >>> 0;
+    }
+    for (var b = 0; b < bins; b++) {
+      h = (Math.imul(h, 1664525) + 1013904223) >>> 0;
+      var env = Math.sin((b + 0.5) / bins * Math.PI);
+      out.push(Math.max(0.08, Math.min(0.92, (0.25 + ((h & 255) / 255) * 0.65) * (0.4 + 0.6 * env))));
+    }
+    return out;
+  }
+  function extractWavPeaks(uri, bins) {
+    if (!uri) return null;
+    var comma = uri.indexOf(",");
+    if (uri.indexOf("data:audio/") === 0 && comma > 0) {
+      var bytes = decodeBase64Bytes(uri.slice(comma + 1));
+      if (bytes.length >= 44 &&
+          bytes[0] === 82 && bytes[1] === 73 && bytes[2] === 70 && bytes[3] === 70 &&
+          bytes[8] === 87 && bytes[9] === 65 && bytes[10] === 86 && bytes[11] === 69) {
+        var channels = 1, bitsPerSample = 16, dataOff = -1, dataLen = 0;
+        var pos = 12;
+        while (pos + 8 <= bytes.length) {
+          var cid = String.fromCharCode(bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]);
+          var clen = u32le(bytes, pos + 4);
+          var body = pos + 8;
+          if (cid === "fmt " && body + 16 <= bytes.length) {
+            channels = Math.max(1, u16le(bytes, body + 2));
+            bitsPerSample = u16le(bytes, body + 14) || 16;
+          } else if (cid === "data") {
+            dataOff = body;
+            dataLen = Math.min(clen, bytes.length - body);
+            break;
+          }
+          pos = body + clen + (clen & 1);
+        }
+        var bytesPerSample = Math.max(1, Math.floor(bitsPerSample / 8));
+        var frameBytes = bytesPerSample * channels;
+        if (dataOff >= 0 && dataLen >= frameBytes && frameBytes > 0) {
+          var totalFrames = Math.floor(dataLen / frameBytes);
+          var peaks = [];
+          for (var b = 0; b < bins; b++) {
+            var f0 = Math.floor((b * totalFrames) / bins);
+            var f1 = Math.max(f0 + 1, Math.floor(((b + 1) * totalFrames) / bins));
+            var step = Math.max(1, Math.floor((f1 - f0) / 32));
+            var peak = 0;
+            for (var f = f0; f < f1 && f < totalFrames; f += step) {
+              var sOff = dataOff + f * frameBytes;
+              var val = 0;
+              if (bitsPerSample === 8) {
+                val = Math.abs((bytes[sOff] - 128) / 128);
+              } else if (bitsPerSample === 16 && sOff + 1 < bytes.length) {
+                var s16 = bytes[sOff] | (bytes[sOff + 1] << 8);
+                if (s16 >= 32768) s16 -= 65536;
+                val = Math.abs(s16 / 32768);
+              } else if (bitsPerSample === 24 && sOff + 2 < bytes.length) {
+                var s24 = bytes[sOff] | (bytes[sOff + 1] << 8) | (bytes[sOff + 2] << 16);
+                if (s24 >= 8388608) s24 -= 16777216;
+                val = Math.abs(s24 / 8388608);
+              } else if (sOff + 1 < bytes.length) {
+                var sAlt = bytes[sOff] | (bytes[sOff + 1] << 8);
+                if (sAlt >= 32768) sAlt -= 65536;
+                val = Math.abs(sAlt / 32768);
+              }
+              if (val > peak) peak = val;
+            }
+            peaks.push(Math.min(1, peak));
+          }
+          return peaks;
+        }
+      }
+    }
+    return fallbackPeaks(uri, bins);
+  }
+  function canvasDim(el, prop, fallback) {
+    var direct = num(el && el[prop]);
+    if (direct != null && direct > 0) return direct;
+    if (el && typeof el.getAttribute === "function") {
+      var parsed = Number(el.getAttribute(prop));
+      if (isFinite(parsed) && parsed > 0) return parsed;
+    }
+    return fallback;
+  }
+  function renderABWaveform() {
+    var canvas = $("ab-waveform");
+    if (!canvas || typeof canvas.getContext !== "function") return;
+    var ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    var w = canvasDim(canvas, "width", 600);
+    var h = canvasDim(canvas, "height", 84);
+    var bins = 96;
+    ["a", "b"].forEach(function (side) {
+      var u = abUri(side);
+      if (abPeakUris[side] !== u) {
+        abPeakUris[side] = u;
+        abPeaks[side] = u ? extractWavPeaks(u, bins) : null;
+      }
+    });
+    ctx.clearRect(0, 0, w, h);
+    ctx.fillStyle = "#0c0e10";
+    ctx.fillRect(0, 0, w, h);
+    var mid = h / 2;
+    ctx.strokeStyle = "#2c3138";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(0, mid);
+    ctx.lineTo(w, mid);
+    ctx.stroke();
+
+    function drawWave(peaks, color, upperBias) {
+      if (!peaks || !peaks.length) return;
+      var bw = w / peaks.length;
+      ctx.fillStyle = color;
+      for (var i = 0; i < peaks.length; i++) {
+        var amp = Math.max(1.5, peaks[i] * (mid - 6));
+        var x = i * bw;
+        var barW = Math.max(1, bw - 1);
+        if (upperBias < 0) {
+          ctx.fillRect(x, mid - amp, barW, amp);
+        } else if (upperBias > 0) {
+          ctx.fillRect(x, mid, barW, amp);
+        } else {
+          ctx.fillRect(x, mid - amp, barW, amp * 2);
+        }
+      }
+    }
+    if (abPeaks.a && abPeaks.b) {
+      drawWave(abPeaks.a, "rgba(242,155,56,0.78)", -1);
+      drawWave(abPeaks.b, "rgba(90,176,240,0.78)", 1);
+    } else if (abPeaks.a) {
+      drawWave(abPeaks.a, "rgba(242,155,56,0.78)", 0);
+    } else if (abPeaks.b) {
+      drawWave(abPeaks.b, "rgba(90,176,240,0.78)", 0);
+    }
+
+    var activeSide = isPlaying(abEl("a")) ? "a" : isPlaying(abEl("b")) ? "b" : abLast;
+    if (activeSide) {
+      var activeEl = abEl(activeSide);
+      var dur = num(activeEl && activeEl.duration);
+      var cur = num(activeEl && activeEl.currentTime);
+      if (dur != null && dur > 0 && cur != null) {
+        var px = Math.max(0, Math.min(w, (cur / dur) * w));
+        ctx.strokeStyle = "#e4e7eb";
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(px, 0);
+        ctx.lineTo(px, h);
+        ctx.stroke();
+      }
+    }
+  }
   function renderAB() {
     var ab = abState();
     var uris = { a: abUri("a"), b: abUri("b") };
@@ -1109,6 +1391,7 @@
     if (dt == null && bt != null && at != null) dt = at - bt;
     if (dt != null) badge(at != null && at > -1 ? "bad" : "ok", "ΔTP " + signed(dt, 1) + " dB", "True-peak change, After − Before");
     if (ab.before_truncated || ab.after_truncated) badge("", "preview clipped", "Only the first seconds are inlined");
+    renderABWaveform();
   }
 
   // ---- takes & variations ---------------------------------------------------------
@@ -1270,7 +1553,8 @@
       ? "Morph " + (m.plugin || "the plugin") + " between " + m.from + " and " + m.to
       : "Save two patch snapshots of the same plugin first, then Refresh";
     showArmed($("checkpoint"), "checkpoint_rollback", "Undo Last Action");
-    renderHeader(); renderBridge(); renderSyncBanner(); renderJobs(); renderAB(); renderTakes();
+    renderHeader(); renderBridge(); renderConnMode(); renderLiveMeterStrip();
+    renderSyncBanner(); renderJobs(); renderAB(); renderTakes();
     renderVersions(); renderDiff(); renderEnergy(); renderMeters(); renderMorph(); renderJournal();
   }
 
@@ -1309,8 +1593,30 @@
       pauseTakeAudios();
       renderAB();
     });
+    ["pause", "ended", "timeupdate"].forEach(function (ev) { el.addEventListener(ev, renderABWaveform); });
     ["pause", "ended"].forEach(function (ev) { el.addEventListener(ev, renderAB); });
   });
+  var waveCanvas = $("ab-waveform");
+  if (waveCanvas && typeof waveCanvas.addEventListener === "function") {
+    waveCanvas.addEventListener("click", function (event) {
+      var side = isPlaying(abEl("a")) ? "a" : isPlaying(abEl("b")) ? "b" : (abLast || (abUri("a") ? "a" : abUri("b") ? "b" : null));
+      if (!side) return;
+      var targetEl = abEl(side);
+      var dur = num(targetEl && targetEl.duration);
+      if (dur == null || dur <= 0) return;
+      var rect = typeof waveCanvas.getBoundingClientRect === "function"
+        ? waveCanvas.getBoundingClientRect()
+        : { left: 0, width: canvasDim(waveCanvas, "width", 600) };
+      var width = num(rect && rect.width) || canvasDim(waveCanvas, "width", 600);
+      var left = num(rect && rect.left) || 0;
+      var cx = num(event && event.clientX);
+      if (cx == null || width <= 0) return;
+      var frac = Math.max(0, Math.min(1, (cx - left) / width));
+      abLast = side;
+      seek(targetEl, frac * dur);
+      renderABWaveform();
+    });
+  }
   $("refresh").addEventListener("click", function () { callTool("refresh", {}, "Refresh"); });
   $("btn-sync-reload").addEventListener("click", function () {
     var s = state.sync && typeof state.sync === "object" ? state.sync : {};
@@ -1338,16 +1644,26 @@
 
   var pollTimer = null;
   var pollInFlight = false;
+  var pollActive = false;
+  function stopStandalonePolling() {
+    pollActive = false;
+    clearTimeout(pollTimer);
+    pollTimer = null;
+  }
   function startStandalonePolling(api) {
+    if (pollActive) return;
     var rawMs = num(api.pollMs);
     if (api.pollMs === false || rawMs === 0) return;
+    pollActive = true;
     var intervalMs = rawMs != null && rawMs > 0 ? Math.max(50, Math.floor(rawMs)) : 2500;
     function scheduleNext() {
+      if (!pollActive) return;
       clearTimeout(pollTimer);
       pollTimer = setTimeout(pollOnce, intervalMs);
     }
     function pollOnce() {
       pollTimer = null;
+      if (!pollActive) return;
       if (document.visibilityState === "hidden" || busy || pollInFlight) {
         scheduleNext();
         return;
@@ -1365,18 +1681,109 @@
         });
     }
     scheduleNext();
+  }
+
+  function closeSse() {
+    clearTimeout(sseReconnectTimer);
+    sseReconnectTimer = null;
+    if (sseSource) {
+      try { sseSource.close(); } catch (e) { /* ignore */ }
+      sseSource = null;
+    }
+  }
+
+  function startStandaloneRealtime(api) {
+    var closed = false;
     if (typeof window.addEventListener === "function") {
       window.addEventListener("beforeunload", function () {
-        clearTimeout(pollTimer);
-        pollTimer = null;
+        closed = true;
+        closeSse();
+        stopStandalonePolling();
       });
     }
+    var ES = typeof window.EventSource === "function"
+      ? window.EventSource
+      : (typeof EventSource === "function" ? EventSource : null);
+    if (!ES || api.sse === false) {
+      connMode = "poll";
+      renderConnMode();
+      startStandalonePolling(api);
+      return;
+    }
+    function handlePayload(raw) {
+      if (typeof raw !== "string" || !raw) return;
+      var parsed = null;
+      try { parsed = JSON.parse(raw); } catch (e) { return; }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+      applyConsoleState(parsed, parsed.resource_uri === CONSOLE_URI);
+      render();
+    }
+    function connect() {
+      if (closed) return;
+      if (sseSource) {
+        try { sseSource.close(); } catch (e) { /* ignore */ }
+        sseSource = null;
+      }
+      var es;
+      try {
+        es = new ES(eventsUrl(api));
+      } catch (e) {
+        connMode = "poll";
+        renderConnMode();
+        startStandalonePolling(api);
+        return;
+      }
+      sseSource = es;
+      var onOpen = function () {
+        if (closed || sseSource !== es) return;
+        sseRetryMs = 500;
+        sseErrorCount = 0;
+        connMode = "sse";
+        stopStandalonePolling();
+        renderConnMode();
+      };
+      var onState = function (ev) {
+        if (closed || sseSource !== es) return;
+        handlePayload(ev && ev.data);
+      };
+      var onError = function () {
+        if (closed || sseSource !== es) return;
+        try { es.close(); } catch (e) { /* ignore */ }
+        sseSource = null;
+        sseErrorCount += 1;
+        if (sseErrorCount >= 3) {
+          connMode = "poll";
+          startStandalonePolling(api);
+        } else {
+          connMode = "reconnecting";
+        }
+        renderConnMode();
+        var delay = sseRetryMs;
+        sseRetryMs = Math.min(8000, sseRetryMs * 2);
+        clearTimeout(sseReconnectTimer);
+        sseReconnectTimer = setTimeout(function () {
+          sseReconnectTimer = null;
+          connect();
+        }, delay);
+      };
+      if (typeof es.addEventListener === "function") {
+        es.addEventListener("open", onOpen);
+        es.addEventListener("state", onState);
+        es.addEventListener("message", onState);
+        es.addEventListener("error", onError);
+      } else {
+        es.onopen = onOpen;
+        es.onmessage = onState;
+        es.onerror = onError;
+      }
+    }
+    connect();
   }
 
   render();
   var standaloneApi = httpApi();
   if (standaloneApi) {
-    startStandalonePolling(standaloneApi);
+    startStandaloneRealtime(standaloneApi);
   } else {
     if (typeof ResizeObserver === "function") {
       new ResizeObserver(function () {
