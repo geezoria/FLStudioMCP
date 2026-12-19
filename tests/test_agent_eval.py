@@ -1,14 +1,15 @@
 """Tests for `fl_studio_mcp.agent_eval` and `scripts/eval_agent_trajectories.py`.
 
 Covers:
-1. Full 20/20 offline trajectory eval execution through compact MCP mode.
+1. Full 30/30 offline trajectory eval execution through compact MCP mode.
 2. Complete coverage of all 11 domain routers + all 4 discovery tools.
-3. >= 95% first-try accuracy (excluding intentional security/validation probes).
-4. Zero state leakage into `~/.flmcp/state` and clean restoration of singletons.
-5. Lazy-import and stdout-cleanliness guarantees for `agent_eval`.
-6. Markdown scorecard formatting (`format_eval_markdown`).
-7. Mocked HTTP multi-turn tool-use wire-format loops for Anthropic, OpenAI, and Gemini.
-8. CLI entry point (`--list`, `--only`, `--json`, `--markdown`, `--strict`).
+3. 100% first-try accuracy (excluding intentional security/validation probes).
+4. Response payload-size telemetry (`mean_response_chars`, `p95_response_chars`, `max_response_chars`).
+5. Zero state leakage into `~/.flmcp/state` and clean restoration of singletons.
+6. Lazy-import and stdout-cleanliness guarantees for `agent_eval`.
+7. Markdown scorecard formatting (`format_eval_markdown`).
+8. Mocked HTTP multi-turn tool-use wire-format loops for Anthropic, OpenAI, and Gemini.
+9. CLI entry point (`--list`, `--only`, `--json`, `--markdown`, `--strict`).
 """
 
 from __future__ import annotations
@@ -55,6 +56,16 @@ EXPECTED_SCENARIO_IDS: tuple[str, ...] = (
     "ux.setup_check_and_offline_selftest",
     "security.adversarial_path_injection_blocked",
     "security.disabled_router_isolation",
+    "v20.compile_and_instant_flp_preview",
+    "v20.preview_catches_broken_flp_and_recovers",
+    "v20.crate_digger_opaque_semantic_search",
+    "v20.multi_stem_bass_chords_groove_deconstruct",
+    "v20.remix_to_flp_with_bass_chords_and_preview",
+    "v20.vfx_and_piano_roll_script_workflow",
+    "v20.script_sandbox_attack_blocked",
+    "v20.closed_loop_sound_design_dryrun_and_mock",
+    "v20.closed_loop_mix_convergence_dryrun_and_mock",
+    "v20.adversarial_v20_path_guard_blocked",
 )
 
 
@@ -68,11 +79,11 @@ def _snapshot_dir(path: Path) -> dict[str, tuple[int, int]]:
     }
 
 
-def test_scenario_registry_matches_20_required_ids() -> None:
+def test_scenario_registry_matches_30_required_ids() -> None:
     ids = tuple(s.id for s in agent_eval.TRAJECTORY_SCENARIOS)
-    assert len(ids) == 20
+    assert len(ids) == 30
     assert ids == EXPECTED_SCENARIO_IDS
-    assert len(set(ids)) == 20
+    assert len(set(ids)) == 30
 
 
 def test_agent_eval_lazy_imports_and_no_stdout() -> None:
@@ -81,16 +92,17 @@ def test_agent_eval_lazy_imports_and_no_stdout() -> None:
         "import sys\n"
         "import fl_studio_mcp.agent_eval as ae\n"
         "heavy = [m for m in ('numpy', 'scipy', 'soundfile', 'librosa', 'sounddevice', "
-        "'torch', 'demucs', 'basic_pitch', 'dearpygui') if m in sys.modules]\n"
+        "'torch', 'demucs', 'basic_pitch', 'dearpygui', 'pedalboard', 'onnxruntime', "
+        "'audio_separator', 'transformers') if m in sys.modules]\n"
         "assert not heavy, f'heavy deps imported eagerly: {heavy!r}'\n"
-        "assert len(ae.TRAJECTORY_SCENARIOS) == 20\n"
+        "assert len(ae.TRAJECTORY_SCENARIOS) == 30\n"
     )
     res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert res.returncode == 0, f"stdout={res.stdout!r} stderr={res.stderr!r}"
     assert res.stdout == "", f"unexpected stdout during import: {res.stdout!r}"
 
 
-def test_run_offline_trajectories_full_20_of_20_and_zero_state_leak() -> None:
+def test_run_offline_trajectories_full_30_of_30_and_zero_state_leak() -> None:
     home_state = Path.home() / ".flmcp" / "state"
     before_state = _snapshot_dir(home_state)
     existed_before = home_state.exists()
@@ -102,7 +114,7 @@ def test_run_offline_trajectories_full_20_of_20_and_zero_state_leak() -> None:
 
     report = agent_eval.run_offline_trajectories()
 
-    # Singletons and ~/.flmcp/state must remain untouched after running all 20 scenarios.
+    # Singletons and ~/.flmcp/state must remain untouched after running all 30 scenarios.
     assert project_tools._TX_MANAGER is prev_tx
     assert variations._STORE is prev_takes
     assert job_manager._default is prev_jobs
@@ -110,24 +122,31 @@ def test_run_offline_trajectories_full_20_of_20_and_zero_state_leak() -> None:
     assert home_state.exists() == existed_before
     assert _snapshot_dir(home_state) == before_state
 
-    # 20/20 passed (100%).
+    # 30/30 passed (100%) with 100% first-try success.
     assert report["ok"] is True, [r for r in report["per_scenario"] if not r["passed"]]
     assert report["mode"] == "offline"
-    assert report["total"] == 20
-    assert report["passed"] == 20
+    assert report["total"] == 30
+    assert report["passed"] == 30
     assert report["failed"] == 0
     assert report["pass_rate"] == 1.0
     assert report["pass_rate_pct"] == 100.0
-    assert report["first_try_success_rate"] >= 0.95
-    assert report["first_try_tool_accuracy"] >= 0.95
+    assert report["first_try_success_rate"] == 1.0
+    assert report["first_try_tool_accuracy"] == 1.0
     assert report["schema_chars"] > 1000
     assert report["total_prompt_chars"] > 0
+
+    # UX response payload budget telemetry reported and reasonable.
+    assert isinstance(report["mean_response_chars"], float) and report["mean_response_chars"] > 0
+    assert isinstance(report["p95_response_chars"], int) and report["p95_response_chars"] > 0
+    assert isinstance(report["max_response_chars"], int) and report["max_response_chars"] >= report["p95_response_chars"]
+    assert report["p95_response_chars"] < 30_000, f"p95 tool response payload too bloated: {report['p95_response_chars']}"
+    assert report["max_response_chars"] < 250_000, f"max tool response payload unexpectedly huge: {report['max_response_chars']}"
 
     # All 11 domain routers + all 4 discovery tools exercised.
     assert set(report["routers_covered"]) == agent_eval.COMPACT_ROUTER_NAMES
     assert set(report["discovery_tools_covered"]) == agent_eval.DISCOVERY_TOOL_NAMES
 
-    # Verify required per-scenario fields and per-scenario accuracy.
+    # Verify required per-scenario fields and per-scenario accuracy + payload stats.
     required_keys = {
         "id",
         "passed",
@@ -136,6 +155,10 @@ def test_run_offline_trajectories_full_20_of_20_and_zero_state_leak() -> None:
         "validation_errors",
         "first_try_success_rate",
         "schema_chars",
+        "call_response_chars",
+        "mean_response_chars",
+        "p95_response_chars",
+        "max_response_chars",
         "duration_ms",
         "routers_used",
         "error",
@@ -145,20 +168,88 @@ def test_run_offline_trajectories_full_20_of_20_and_zero_state_leak() -> None:
         assert row["passed"] is True, f"{row['id']} failed: {row['error']}"
         assert row["turns"] >= 1
         assert row["tool_calls"] >= 1
-        assert row["first_try_success_rate"] >= 0.95, f"low accuracy on {row['id']}: {row}"
+        assert row["first_try_success_rate"] == 1.0, f"non-100% accuracy on {row['id']}: {row}"
         assert row["schema_chars"] > 0
+        assert len(row["call_response_chars"]) == row["tool_calls"]
+        assert all(isinstance(v, int) and v > 0 for v in row["call_response_chars"])
+        assert row["mean_response_chars"] > 0
+        assert 0 < row["p95_response_chars"] <= row["max_response_chars"]
         assert row["duration_ms"] >= 0.0
         assert row["error"] is None
 
     # Markdown scorecard format check.
     md = agent_eval.format_eval_markdown(report)
     assert "## fLMCP Agent Trajectory Eval" in md
-    assert "| Scenario | Status | Turns | Calls | 1st-Try | Val Err | Routers | Time |" in md
-    assert "| --- | :---: | ---: | ---: | ---: | ---: | --- | ---: |" in md
-    assert "**20/20 trajectories passed (100.0%)**" in md
+    assert "Response chars (mean/p95/max):" in md
+    assert f"**{report['mean_response_chars']:,.1f} / {report['p95_response_chars']:,} / {report['max_response_chars']:,}**" in md
+    assert "| Scenario | Status | Turns | Calls | 1st-Try | Val Err | Max Resp | Routers | Time |" in md
+    assert "| --- | :---: | ---: | ---: | ---: | ---: | ---: | --- | ---: |" in md
+    assert "**30/30 trajectories passed (100.0%)**" in md
     for sid in EXPECTED_SCENARIO_IDS:
         assert f"`{sid}`" in md
     assert "### Failures" not in md
+
+
+def test_response_payload_telemetry_aggregation_and_markdown() -> None:
+    """Verify exact mean/p95/max response-char telemetry aggregation and markdown rendering."""
+    # 20 calls: 18 at 100 chars, 1 at 5000 chars (95th percentile), 1 at 20000 chars (max).
+    rows = [
+        {
+            "id": "s1",
+            "passed": True,
+            "turns": 1,
+            "tool_calls": 10,
+            "non_probe_calls": 10,
+            "validation_errors": 0,
+            "first_try_success_rate": 1.0,
+            "schema_chars": 1000,
+            "prompt_chars": 200,
+            "call_response_chars": [100] * 10,
+            "mean_response_chars": 100.0,
+            "p95_response_chars": 100,
+            "max_response_chars": 100,
+            "duration_ms": 10.0,
+            "routers_used": ["fl_flp"],
+            "discovery_tools_used": [],
+            "error": None,
+        },
+        {
+            "id": "s2",
+            "passed": True,
+            "turns": 1,
+            "tool_calls": 10,
+            "non_probe_calls": 10,
+            "validation_errors": 0,
+            "first_try_success_rate": 1.0,
+            "schema_chars": 1000,
+            "prompt_chars": 200,
+            "call_response_chars": [100] * 8 + [5000, 20000],
+            "mean_response_chars": 2580.0,
+            "p95_response_chars": 20000,
+            "max_response_chars": 20000,
+            "duration_ms": 12.0,
+            "routers_used": ["fl_audio"],
+            "discovery_tools_used": [],
+            "error": None,
+        },
+    ]
+    report = agent_eval._aggregate_report(
+        rows, mode="offline", provider=None, model=None, total_duration_ms=22.0,
+    )
+    assert report["mean_response_chars"] == pytest.approx(1340.0)
+    assert report["p95_response_chars"] == 5000
+    assert report["max_response_chars"] == 20000
+    md = agent_eval.format_eval_markdown(report)
+    assert "Response chars (mean/p95/max): **1,340.0 / 5,000 / 20,000**" in md
+    assert "| `s2` | PASS | 1 | 10 | 100% | 0 | 20,000 |" in md
+
+    # Legacy/minimal rows without `call_response_chars` degrade cleanly to zeros.
+    empty_rep = agent_eval._aggregate_report(
+        [], mode="offline", provider=None, model=None, total_duration_ms=0.0,
+    )
+    assert empty_rep["mean_response_chars"] == 0.0
+    assert empty_rep["p95_response_chars"] == 0
+    assert empty_rep["max_response_chars"] == 0
 
 
 def test_format_eval_markdown_renders_failures_and_live_header() -> None:
@@ -727,6 +818,7 @@ def test_eval_cli_script_flags(
     listed = capsys.readouterr().out
     assert "discovery.search_and_schema_grounding" in listed
     assert "security.disabled_router_isolation" in listed
+    assert "v20.adversarial_v20_path_guard_blocked" in listed
 
     # --only repeatable + comma-separated + --json file + --markdown + --strict
     out_json = tmp_path / "eval_report.json"
@@ -950,6 +1042,8 @@ def test_live_llm_all_providers_error_recovery_and_stateful_progression(
     assert report["ok"] is True, report["per_scenario"]
     assert report["passed"] == 1 and report["failed"] == 0
     assert report["total_validation_errors"] == 2
+    assert report["mean_response_chars"] > 0
+    assert 0 < report["p95_response_chars"] <= report["max_response_chars"]
     row = report["per_scenario"][0]
     assert row["turns"] == 4
     assert row["tool_calls"] == 12

@@ -53,7 +53,34 @@ def _record_arg_error(ctx: TrajectoryContext, name: str, raw_args: Any, error: s
         "text": error,
         "content_types": ["text"],
         "duration_ms": 0.0,
+        "response_chars": len(error),
     })
+
+
+def _serialized_response_chars(call: dict[str, Any]) -> int:
+    """Measure the unclipped serialized response character count for one tool call."""
+    if call.get("is_error"):
+        text = str(call.get("text") or "")
+        encoded = text if text else json.dumps({"error": call.get("payload")}, default=str)
+    else:
+        payload = call.get("payload")
+        if isinstance(payload, (dict, list)):
+            encoded = json.dumps(payload, default=str)
+        elif payload is not None:
+            encoded = str(payload)
+        else:
+            encoded = str(call.get("text") or "")
+    return len(encoded)
+
+
+def _summarize_response_chars(samples: list[int]) -> tuple[float, int, int]:
+    """Return `(mean_response_chars, p95_response_chars, max_response_chars)`."""
+    if not samples:
+        return 0.0, 0, 0
+    ordered = sorted(int(v) for v in samples)
+    mean_val = round(sum(ordered) / len(ordered), 1)
+    p95_idx = min(len(ordered) - 1, max(0, math.ceil(0.95 * len(ordered)) - 1))
+    return mean_val, ordered[p95_idx], ordered[-1]
 
 
 # ---------------------------------------------------------------------------
@@ -555,6 +582,12 @@ def _run_scenario(
     duration_ms = round((time.perf_counter() - start) * 1000.0, 1)
     calls = ctx.calls if ctx is not None else []
     tool_calls, non_probe_calls, val_errors, first_try = _compute_call_metrics(calls)
+    call_response_chars: list[int] = []
+    for call_row in calls:
+        n_chars = _serialized_response_chars(call_row)
+        call_row["response_chars"] = n_chars
+        call_response_chars.append(n_chars)
+    mean_resp_chars, p95_resp_chars, max_resp_chars = _summarize_response_chars(call_response_chars)
     routers_used = sorted({c["tool"] for c in calls if c["tool"] in COMPACT_ROUTER_NAMES})
     discovery_used = sorted({c["tool"] for c in calls if c["tool"] in DISCOVERY_TOOL_NAMES})
     return {
@@ -569,6 +602,10 @@ def _run_scenario(
         "first_try_success_rate": first_try,
         "schema_chars": ctx.schema_chars if ctx is not None else 0,
         "prompt_chars": ctx.prompt_chars if ctx is not None else 0,
+        "call_response_chars": call_response_chars,
+        "mean_response_chars": mean_resp_chars,
+        "p95_response_chars": p95_resp_chars,
+        "max_response_chars": max_resp_chars,
         "duration_ms": duration_ms,
         "routers_used": routers_used,
         "discovery_tools_used": discovery_used,
@@ -596,6 +633,12 @@ def _aggregate_report(
     avg_turns = round(sum(int(r["turns"]) for r in rows) / total, 2) if total > 0 else 0.0
     total_prompt_chars = sum(int(r["prompt_chars"]) for r in rows)
     schema_chars = max((int(r["schema_chars"]) for r in rows), default=0)
+    all_resp_chars: list[int] = []
+    for row in rows:
+        per_call = row.get("call_response_chars")
+        if isinstance(per_call, list) and per_call:
+            all_resp_chars.extend(int(v) for v in per_call)
+    mean_resp_chars, p95_resp_chars, max_resp_chars = _summarize_response_chars(all_resp_chars)
     routers_covered = sorted({rt for r in rows for rt in r["routers_used"]})
     discovery_covered = sorted({dt for r in rows for dt in r["discovery_tools_used"]})
     return {
@@ -616,6 +659,9 @@ def _aggregate_report(
         "total_validation_errors": total_val_errs,
         "total_prompt_chars": total_prompt_chars,
         "schema_chars": schema_chars,
+        "mean_response_chars": mean_resp_chars,
+        "p95_response_chars": p95_resp_chars,
+        "max_response_chars": max_resp_chars,
         "total_duration_ms": round(total_duration_ms, 1),
         "routers_covered": routers_covered,
         "discovery_tools_covered": discovery_covered,
@@ -705,6 +751,9 @@ def format_eval_markdown(report: dict[str, Any]) -> str:
         header = f"## fLMCP Agent Trajectory Eval — {report.get('provider')}/{report.get('model')} (v{report.get('version', '?')})"
     else:
         header = f"## fLMCP Agent Trajectory Eval — Offline Compact Mode (v{report.get('version', '?')})"
+    mean_resp = float(report.get("mean_response_chars") or 0.0)
+    p95_resp = int(report.get("p95_response_chars") or 0)
+    max_resp = int(report.get("max_response_chars") or 0)
     lines = [
         header,
         "",
@@ -712,20 +761,22 @@ def format_eval_markdown(report: dict[str, Any]) -> str:
         f"1st-try accuracy: **{report['first_try_tool_accuracy'] * 100:.1f}%** | "
         f"Avg turns: **{report['avg_turns']:.2f}** | "
         f"Compact schema: **{report['schema_chars']:,} chars** | "
+        f"Response chars (mean/p95/max): **{mean_resp:,.1f} / {p95_resp:,} / {max_resp:,}** | "
         f"Routers: **{len(report.get('routers_covered') or [])}/11** | "
         f"Discovery: **{len(report.get('discovery_tools_covered') or [])}/4** | "
         f"Time: **{report['total_duration_ms'] / 1000.0:.2f} s**",
         "",
-        "| Scenario | Status | Turns | Calls | 1st-Try | Val Err | Routers | Time |",
-        "| --- | :---: | ---: | ---: | ---: | ---: | --- | ---: |",
+        "| Scenario | Status | Turns | Calls | 1st-Try | Val Err | Max Resp | Routers | Time |",
+        "| --- | :---: | ---: | ---: | ---: | ---: | ---: | --- | ---: |",
     ]
     for row in report.get("per_scenario") or []:
         mark = "PASS" if row["passed"] else "FAIL"
         routers = ", ".join(row.get("routers_used") or row.get("discovery_tools_used") or ["-"])
+        row_max_resp = int(row.get("max_response_chars") or 0)
         lines.append(
             f"| `{row['id']}` | {mark} | {row['turns']} | {row['tool_calls']} | "
             f"{row['first_try_success_rate'] * 100:.0f}% | {row['validation_errors']} | "
-            f"{routers} | {row['duration_ms']:.0f} ms |"
+            f"{row_max_resp:,} | {routers} | {row['duration_ms']:.0f} ms |"
         )
     failures = [r for r in (report.get("per_scenario") or []) if not r["passed"]]
     if failures:
