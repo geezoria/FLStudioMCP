@@ -579,6 +579,7 @@ def save_patch_snapshot(
     slot: int = -1,
     location: str = "channel",
     mapped_only: bool = False,
+    extra_params: dict[int | str, float] | None = None,
 ) -> dict[str, Any]:
     """Save a plugin's current parameter vector to a named JSON patch snapshot."""
     safe = _sanitize_patch_name(name)
@@ -589,6 +590,18 @@ def save_patch_snapshot(
     else:
         plugin_name, inventory = fetch_all_params(client, index=index, slot=slot, location=location)
         params = {str(p["idx"]): round(float(p["value"]), 5) for p in inventory}
+
+    if extra_params:
+        for raw_k, raw_v in extra_params.items():
+            if isinstance(raw_k, bool):
+                continue
+            try:
+                key_str = str(int(raw_k))
+                val_f = float(raw_v)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(val_f) and key_str not in params:
+                params[key_str] = round(val_f, 5)
 
     payload = {
         "name": safe,
@@ -748,6 +761,7 @@ def audition_channel_sound(
     device: str | None = None,
 ) -> dict[str, Any]:
     """Trigger a test note on a channel synth, capture live loopback audio, and return tonal metrics."""
+    from . import closed_loop_sound
     from .live_audio import capture_live
     from .sample_library import _extract_features
 
@@ -770,6 +784,10 @@ def audition_channel_sound(
     wav = Path(cap["path"])
     try:
         feat = _extract_features(wav)
+        try:
+            stereo_width = closed_loop_sound._measure_wav_stereo_width(wav)
+        except Exception:
+            stereo_width = 0.0
         return {
             "ok": True,
             "silent": bool(cap.get("silent_capture")),
@@ -779,6 +797,7 @@ def audition_channel_sound(
             "crest_db": feat["crest_db"],
             "rms_dbfs": feat["rms_dbfs"],
             "attack_ms": feat["attack_ms"],
+            "stereo_width": stereo_width,
         }
     finally:
         if cap.get("temporary"):

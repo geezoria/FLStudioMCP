@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 import math
 import os
@@ -294,6 +295,48 @@ def _fetch_live_plugin_params(
     return live_name, all_params
 
 
+_SEMANTIC_GROUP_CANONICAL: dict[str, str] = {
+    "filter": "filter",
+    "amp_env": "amp_env",
+    "osc": "osc",
+    "pitch": "pitch",
+    "mod": "mod",
+    "fx": "fx",
+    "level": "level",
+    "drive": "fx",
+    "mix": "fx",
+    "time_fx": "fx",
+    "spatial": "fx",
+    "output": "level",
+    "dynamics": "dynamics",
+    "eq": "filter",
+}
+
+
+def _resolve_control_group(
+    key: str,
+    explicit_group: Any,
+    sem_controls: dict[str, Any],
+    sd_groups: dict[str, str],
+) -> str | None:
+    """Resolve canonical control group from explicit metadata or ontologies; never stamp `'other'`."""
+    if isinstance(explicit_group, str):
+        g = explicit_group.strip().lower()
+        if g and g != "other":
+            return _SEMANTIC_GROUP_CANONICAL.get(g, g)
+    sem_meta = sem_controls.get(key)
+    if isinstance(sem_meta, dict):
+        g = str(sem_meta.get("group") or "").strip().lower()
+        if g and g != "other":
+            return _SEMANTIC_GROUP_CANONICAL.get(g, g)
+    sd_g = sd_groups.get(key)
+    if isinstance(sd_g, str):
+        g = sd_g.strip().lower()
+        if g and g != "other":
+            return _SEMANTIC_GROUP_CANONICAL.get(g, g)
+    return None
+
+
 def _build_closed_loop_controls(
     client: Any,
     *,
@@ -303,6 +346,9 @@ def _build_closed_loop_controls(
 ) -> tuple[str, dict[str, dict[str, Any]]]:
     """Merge `sound_design.map_plugin_controls` with `plugin_semantics.map_plugin_parameters`."""
     from .. import plugin_semantics, sound_design
+
+    sem_controls = getattr(plugin_semantics, "SEMANTIC_CONTROLS", {})
+    sd_groups = getattr(sound_design, "CONTROL_GROUPS", {})
 
     mapped_sd: dict[str, Any] = {}
     try:
@@ -326,10 +372,12 @@ def _build_closed_loop_controls(
             "idx": idx,
             "index": idx,
             "name": str(info.get("name") or key),
-            "group": str(info.get("group") or "other"),
             "value": float(info.get("value", 0.5)),
             "polarity": int(info.get("polarity", 1)),
         }
+        resolved_grp = _resolve_control_group(key, info.get("group"), sem_controls, sd_groups)
+        if resolved_grp is not None:
+            entry["group"] = resolved_grp
         if "safe_range" in info:
             entry["safe_range"] = info["safe_range"]
         controls[key] = entry
@@ -346,23 +394,32 @@ def _build_closed_loop_controls(
             if not isinstance(s_info, dict) or s_info.get("index") is None:
                 continue
             s_idx = int(s_info["index"])
+            sem_meta = sem_controls.get(sem_key) if isinstance(sem_controls, dict) else None
+            resolved_grp = _resolve_control_group(sem_key, s_info.get("group"), sem_controls, sd_groups)
             if s_idx in used_indices:
                 existing = controls[used_indices[s_idx]]
                 if "polarity" in s_info:
                     existing["polarity"] = int(s_info["polarity"])
                 if "safe_range" in s_info:
                     existing["safe_range"] = s_info["safe_range"]
+                elif isinstance(sem_meta, dict) and "safe_range" in sem_meta and "safe_range" not in existing:
+                    existing["safe_range"] = sem_meta["safe_range"]
+                if "group" not in existing and resolved_grp is not None:
+                    existing["group"] = resolved_grp
             elif sem_key not in controls:
                 entry = {
                     "idx": s_idx,
                     "index": s_idx,
                     "name": str(s_info.get("name") or sem_key),
-                    "group": str(s_info.get("group") or "other"),
                     "value": float(s_info.get("value", 0.5)),
                     "polarity": int(s_info.get("polarity", 1)),
                 }
+                if resolved_grp is not None:
+                    entry["group"] = resolved_grp
                 if "safe_range" in s_info:
                     entry["safe_range"] = s_info["safe_range"]
+                elif isinstance(sem_meta, dict) and "safe_range" in sem_meta:
+                    entry["safe_range"] = sem_meta["safe_range"]
                 controls[sem_key] = entry
                 used_indices[s_idx] = sem_key
     except Exception as exc:
@@ -375,43 +432,168 @@ def _build_closed_loop_controls(
     return plugin_name, controls
 
 
+def _read_playhead_state(client: Any) -> dict[str, Any]:
+    """Best-effort read of FL transport playback state and current playhead ticks/bars."""
+    state: dict[str, Any] = {
+        "was_playing": False,
+        "position_ticks": None,
+        "position_bars": None,
+    }
+    try:
+        st = client.call("transport.status")
+        if isinstance(st, dict) and st.get("ok") is not False:
+            state["was_playing"] = bool(st.get("is_playing"))
+            raw_ticks = st.get("position_ticks")
+            if isinstance(raw_ticks, (int, float)) and not isinstance(raw_ticks, bool) and math.isfinite(float(raw_ticks)):
+                state["position_ticks"] = int(round(float(raw_ticks)))
+            raw_bars = st.get("position_bars")
+            if isinstance(raw_bars, (int, float)) and not isinstance(raw_bars, bool) and math.isfinite(float(raw_bars)):
+                state["position_bars"] = float(raw_bars)
+    except Exception:
+        log.debug("Could not read transport status before FX audition", exc_info=True)
+    if state["position_ticks"] is None and state["position_bars"] is None:
+        try:
+            pos_resp = client.call("transport.getSongPos")
+            if isinstance(pos_resp, (int, float)) and not isinstance(pos_resp, bool) and math.isfinite(float(pos_resp)):
+                state["position_ticks"] = int(round(float(pos_resp)))
+            elif isinstance(pos_resp, dict) and pos_resp.get("ok") is not False:
+                raw_t = pos_resp.get("position_ticks", pos_resp.get("ticks", pos_resp.get("position")))
+                if isinstance(raw_t, (int, float)) and not isinstance(raw_t, bool) and math.isfinite(float(raw_t)):
+                    state["position_ticks"] = int(round(float(raw_t)))
+                raw_b = pos_resp.get("position_bars", pos_resp.get("bars"))
+                if isinstance(raw_b, (int, float)) and not isinstance(raw_b, bool) and math.isfinite(float(raw_b)):
+                    state["position_bars"] = float(raw_b)
+        except Exception:
+            log.debug("Optional transport.getSongPos fallback unavailable", exc_info=True)
+    return state
+
+
 def _audition_mixer_fx_sound(
     client: Any,
     *,
     seconds: float,
     backend: str,
     device: str | None,
+    track: int = 0,
+    anchor_ticks: int | None = None,
+    anchor_bars: float | None = None,
 ) -> dict[str, Any]:
-    """Capture live audio through a mixer FX slot and extract 6-D timbre features."""
-    from .. import closed_loop_sound
+    """Capture live audio through a mixer FX slot (soloing insert `track >= 1` and rewinding playhead) and extract 6-D timbre features."""
+    from .. import closed_loop_sound, mix_balance
     from ..live_audio import capture_live
     from ..sample_library import _extract_features
 
-    was_playing = False
-    try:
-        st = client.call("transport.status")
-        was_playing = bool(isinstance(st, dict) and st.get("is_playing"))
-    except Exception:
-        log.debug("Could not read transport status before FX audition", exc_info=True)
+    playhead = _read_playhead_state(client)
+    was_playing = bool(playhead["was_playing"])
+    saved_ticks = playhead["position_ticks"]
+    saved_bars = playhead["position_bars"]
+    rewind_ticks = anchor_ticks if anchor_ticks is not None else saved_ticks
+    rewind_bars = anchor_bars if anchor_bars is not None else saved_bars
+
+    orig_states: dict[int, tuple[bool, bool]] = {}
+    solo_ctx: dict[str, Any] = {"soloed_tracks": set(), "last_soloed": None, "cleared_orig_solos": set()}
+    mixer_dirty = False
+    stopped_for_seek = False
     started = False
+    repositioned = False
     cap: dict[str, Any] | None = None
+
     try:
-        if not was_playing:
+        # Isolate insert tracks (`track >= 1`) so the optimizer measures this track, not the full Master mix.
+        if isinstance(track, int) and not isinstance(track, bool) and track >= 1:
+            all_tracks: list[dict[str, Any]] = []
+            try:
+                resp = client.call("mixer.allTracks", include_empty=True, layout=True)
+                if isinstance(resp, dict) and isinstance(resp.get("tracks"), list):
+                    all_tracks = [t for t in resp["tracks"] if isinstance(t, dict) and isinstance(t.get("index"), int)]
+            except Exception:
+                log.debug("Could not fetch mixer layout for topology-aware FX solo", exc_info=True)
+
+            if all_tracks:
+                by_idx = {int(t["index"]): t for t in all_tracks}
+                orig_states = {
+                    idx: (bool(t.get("is_muted")), bool(t.get("is_solo")))
+                    for idx, t in by_idx.items()
+                }
+            if orig_states and track in orig_states:
+                mixer_dirty = True
+                eff_tracks, _eff_by_idx, effective_states, _cleared = mix_balance._clear_preexisting_solos(
+                    client, all_tracks, by_idx, orig_states, solo_ctx,
+                )
+                topo = mix_balance.analyze_solo_topology(eff_tracks, track)
+                mix_balance._isolate_track_for_capture(
+                    client, track, effective_states, topo, preserve_routing=True, solo_ctx=solo_ctx,
+                )
+            else:
+                # Minimal stub / layout unavailable: use direct bridge solo and guarantee un-solo in finally.
+                solo_ctx["soloed_tracks"].add(track)
+                mixer_dirty = True
+                client.call("mixer.solo", track=track, solo=True)
+
+        # Rewind playhead before every capture so finite-difference iterations audition the exact same bar.
+        if rewind_ticks is not None or rewind_bars is not None:
+            if was_playing:
+                try:
+                    client.call("transport.stop")
+                    stopped_for_seek = True
+                except Exception:
+                    log.debug("Could not pause transport before playhead rewind", exc_info=True)
+            try:
+                if rewind_ticks is not None:
+                    client.call("transport.setPosition", unit="ticks", position=rewind_ticks)
+                else:
+                    client.call("transport.setPosition", unit="bars", position=rewind_bars)
+                repositioned = True
+            except Exception:
+                log.debug("Could not rewind playhead before FX audition", exc_info=True)
+
+        if not was_playing or stopped_for_seek:
             client.call("transport.start")
             started = True
             time.sleep(0.08)
+
         cap = capture_live(max(0.4, min(5.0, float(seconds))), backend=backend, device=device)
     finally:
-        if started:
+        if started and not was_playing:
             try:
                 client.call("transport.stop")
             except Exception:
                 log.debug("Could not stop transport after FX audition", exc_info=True)
+        if repositioned or saved_ticks is not None or saved_bars is not None:
+            restore_ticks = saved_ticks if saved_ticks is not None else rewind_ticks
+            restore_bars = saved_bars if saved_bars is not None else rewind_bars
+            try:
+                if restore_ticks is not None:
+                    client.call("transport.setPosition", unit="ticks", position=restore_ticks)
+                elif restore_bars is not None:
+                    client.call("transport.setPosition", unit="bars", position=restore_bars)
+            except Exception:
+                log.debug("Could not restore playhead after FX audition", exc_info=True)
+        if was_playing and stopped_for_seek and not started:
+            try:
+                client.call("transport.start")
+            except Exception:
+                log.debug("Could not resume transport after FX audition", exc_info=True)
+        if mixer_dirty:
+            if orig_states:
+                try:
+                    mix_balance._restore_mixer_solo_mute(client, orig_states, solo_ctx["soloed_tracks"])
+                except Exception:
+                    log.debug("Topology solo/mute restore failed after FX audition", exc_info=True)
+            else:
+                for s_idx in sorted(solo_ctx["soloed_tracks"]):
+                    try:
+                        client.call("mixer.solo", track=s_idx, solo=False)
+                    except Exception:
+                        log.debug("Could not unsolo track %s after FX audition", s_idx, exc_info=True)
 
     wav = Path(str(cap["path"]))
     try:
         feat = _extract_features(wav)
-        stereo_w = closed_loop_sound._measure_wav_stereo_width(wav)
+        try:
+            stereo_w = closed_loop_sound._measure_wav_stereo_width(wav)
+        except Exception:
+            stereo_w = 0.0
         return {
             "ok": True,
             "silent": bool(cap.get("silent_capture")),
@@ -1681,6 +1863,10 @@ def register(tools: ToolRegistrar) -> None:
             client, location=eff_location, index=eff_index, slot=eff_slot,
         )
 
+        fx_playhead: dict[str, Any] | None = None
+        if eff_location == "mixer":
+            fx_playhead = _read_playhead_state(client)
+
         def _live_audition() -> dict[str, Any]:
             if eff_location == "channel":
                 aud = sound_design.audition_channel_sound(
@@ -1697,11 +1883,18 @@ def register(tools: ToolRegistrar) -> None:
                     seconds=audition_seconds,
                     backend=backend,
                     device=device,
+                    track=eff_index,
+                    anchor_ticks=(fx_playhead or {}).get("position_ticks"),
+                    anchor_bars=(fx_playhead or {}).get("position_bars"),
                 )
             if isinstance(aud, dict) and "stereo_width" not in aud and aud.get("path"):
                 p = Path(str(aud["path"]))
                 if p.is_file():
-                    aud = {**aud, "stereo_width": closed_loop_sound._measure_wav_stereo_width(p)}
+                    try:
+                        sw = closed_loop_sound._measure_wav_stereo_width(p)
+                    except Exception:
+                        sw = 0.0
+                    aud = {**aud, "stereo_width": sw}
             return aud
 
         # Capture baseline once so relative intents anchor to the live patch without double-auditioning.
@@ -1737,13 +1930,29 @@ def register(tools: ToolRegistrar) -> None:
 
             run_tag = f"{int(time.time())}-{secrets.token_hex(2)}"
             try:
+                snap_kwargs: dict[str, Any] = {
+                    "index": eff_index,
+                    "slot": eff_slot,
+                    "location": eff_location,
+                    "mapped_only": False,
+                }
+                extra_ctrl_params = {
+                    int(spec["idx"]): float(spec["value"])
+                    for spec in controls.values()
+                }
+                try:
+                    sig = inspect.signature(sound_design.save_patch_snapshot)
+                    has_extra = "extra_params" in sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                    )
+                except (TypeError, ValueError):
+                    has_extra = False
+                if has_extra:
+                    snap_kwargs["extra_params"] = extra_ctrl_params
                 snap = sound_design.save_patch_snapshot(
                     client,
                     f"pre-design-{run_tag}",
-                    index=eff_index,
-                    slot=eff_slot,
-                    location=eff_location,
-                    mapped_only=True,
+                    **snap_kwargs,
                 )
                 backup_name = str(snap.get("name") or f"pre-design-{run_tag}")
             except Exception as exc:
@@ -1753,6 +1962,26 @@ def register(tools: ToolRegistrar) -> None:
                 client.call("project.saveUndo", name=f"fLMCP design {plugin_name}")
             except Exception:
                 log.debug("project.saveUndo skipped before closed-loop design", exc_info=True)
+
+        # Support both `sound_design` canonical group names and raw `plugin_semantics` group names in `lock_groups`.
+        eff_lock_groups = list(lock_groups) if lock_groups else None
+        if eff_lock_groups:
+            from .. import plugin_semantics
+
+            norm_locks = {
+                re.sub(r"[\s\-]+", "_", str(g).strip().lower()).strip("_")
+                for g in eff_lock_groups
+                if str(g).strip()
+            }
+            sem_controls = getattr(plugin_semantics, "SEMANTIC_CONTROLS", {})
+            for ctrl_key in controls:
+                sem_meta = sem_controls.get(ctrl_key) if isinstance(sem_controls, dict) else None
+                if isinstance(sem_meta, dict):
+                    raw_sem_g = re.sub(
+                        r"[\s\-]+", "_", str(sem_meta.get("group") or "").strip().lower(),
+                    ).strip("_")
+                    if raw_sem_g and raw_sem_g in norm_locks and ctrl_key not in norm_locks:
+                        eff_lock_groups.append(ctrl_key)
 
         def _apply_fn(changes: list[dict[str, Any]]) -> dict[str, Any]:
             applied = sound_design.apply_param_changes(
@@ -1767,7 +1996,7 @@ def register(tools: ToolRegistrar) -> None:
                 apply_fn=_apply_fn,
                 audition_fn=_audition_fn,
                 max_iterations=max_iterations,
-                lock_groups=lock_groups,
+                lock_groups=eff_lock_groups,
                 dry_run=dry_run,
             )
         except Exception as exc:

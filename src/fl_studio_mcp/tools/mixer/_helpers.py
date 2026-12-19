@@ -250,15 +250,33 @@ def _watch_peaks(
     return held, names, samples, started
 
 
+def _validate_section_bars(start_bar: Any, end_bar: Any) -> tuple[float | None, float | None]:
+    """Validate optional 1-based Playlist `start_bar`/`end_bar`, rejecting booleans and non-finite values."""
+    if start_bar is None and end_bar is None:
+        return None, None
+    for label, raw in (("start_bar", start_bar), ("end_bar", end_bar)):
+        if raw is None:
+            continue
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(float(raw)):
+            raise ValueError(f"{label} must be a finite number >= 1 (not bool), got {raw!r}")
+    start = 1.0 if start_bar is None else float(start_bar)
+    if start < 1.0:
+        raise ValueError("Use 1-based bars with end_bar greater than start_bar")
+    if end_bar is not None:
+        end = float(end_bar)
+        if end <= start:
+            raise ValueError("Use 1-based bars with end_bar greater than start_bar")
+        return start, end
+    return start, None
+
+
 @contextmanager
 def _section(start_bar, end_bar):
     if start_bar is None and end_bar is None:
         yield {}, False
         return
+    _validate_section_bars(start_bar, end_bar)
     start = 1 if start_bar is None else start_bar
-    if not math.isfinite(start) or start < 1 or (end_bar is not None and
-            (not math.isfinite(end_bar) or end_bar <= start)):
-        raise ValueError("Use 1-based bars with end_bar greater than start_bar")
     client = _pkg().get_client()
     status = client.call("transport.status")
     if status["is_recording"]:
