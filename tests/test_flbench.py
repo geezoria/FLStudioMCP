@@ -17,15 +17,20 @@ from fl_studio_mcp.flbench import BENCHMARK_TASKS, CATEGORIES, format_markdown_r
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def test_registry_has_75_unique_tasks_in_15_categories() -> None:
-    assert len(BENCHMARK_TASKS) == 75
+def test_registry_has_100_unique_tasks_in_20_categories() -> None:
+    assert len(BENCHMARK_TASKS) == 100
     ids = [t.id for t in BENCHMARK_TASKS]
-    assert len(set(ids)) == 75
+    assert len(set(ids)) == 100
     counts = collections.Counter(t.category for t in BENCHMARK_TASKS)
     assert set(counts) == set(CATEGORIES)
-    assert len(CATEGORIES) == 15
+    assert len(CATEGORIES) == 20
     assert set(flbench.CATEGORY_TITLES) == set(CATEGORIES)
     assert flbench.CATEGORY_TITLES["v13_masterpiece"] == "v1.3 Masterpiece Capabilities"
+    assert flbench.CATEGORY_TITLES["v20_preview"] == "v2.0 Headless FLP Preview"
+    assert flbench.CATEGORY_TITLES["v20_convergence"] == "v2.0 Closed-Loop Sound & Mix Convergence"
+    assert flbench.CATEGORY_TITLES["v20_audio_ai"] == "v2.0 Neural Audio Intelligence"
+    assert flbench.CATEGORY_TITLES["v20_platform"] == "v2.0 Script Studio, HTTP Auth & Console SSE"
+    assert flbench.CATEGORY_TITLES["v20_ux_bench"] == "v2.0 Benchmark Suite & Compact UX Budget"
     assert all(n == 5 for n in counts.values())
     for task in BENCHMARK_TASKS:
         assert task.id.startswith(task.category + ".")
@@ -36,7 +41,7 @@ def test_registry_has_75_unique_tasks_in_15_categories() -> None:
     assert flbench.format_report is format_markdown_report
 
 
-def test_legacy_65_task_order_preserved() -> None:
+def test_legacy_75_task_order_preserved() -> None:
     ids = [t.id for t in BENCHMARK_TASKS]
     assert ids[:5] == [
         "discovery.compact_budget",
@@ -59,12 +64,39 @@ def test_legacy_65_task_order_preserved() -> None:
         "v12_hardening.gui_dpi_and_selftest",
         "v12_hardening.console_assets_and_docs_sync",
     ]
-    assert ids[70:] == [
+    assert ids[70:75] == [
         "v13_masterpiece.plugin_semantics_and_character",
         "v13_masterpiece.project_sync_handoff_and_banner",
         "v13_masterpiece.musical_critique_ears_v2",
         "v13_masterpiece.agent_trajectories_contract",
         "v13_masterpiece.bridge_ast_and_asio_selftest",
+    ]
+    assert ids[75:] == [
+        "v20_preview.beat_render_speed_and_fidelity",
+        "v20_preview.automation_volume_sweep",
+        "v20_preview.muted_clip_and_track_honored",
+        "v20_preview.broken_flp_audit_catches",
+        "v20_preview.compact_fl_flp_preview_dispatch",
+        "v20_convergence.synth_archetype_convergence",
+        "v20_convergence.inverted_knob_adaptation_and_rollback",
+        "v20_convergence.kick_bass_unmask_convergence",
+        "v20_convergence.vocal_pocket_and_deess_convergence",
+        "v20_convergence.multitrack_6_scenario_benchmark",
+        "v20_audio_ai.crate_digger_opaque_semantic_ir",
+        "v20_audio_ai.sqlite_v1_migration_and_40d_similarity",
+        "v20_audio_ai.bass_stem_transcription_with_808_glide",
+        "v20_audio_ai.harmonic_chord_transcription",
+        "v20_audio_ai.groove_extraction_and_compact_dispatch",
+        "v20_platform.script_studio_templates_and_simulation",
+        "v20_platform.script_sandbox_blocks_escapes",
+        "v20_platform.http_bearer_auth_and_transport_security",
+        "v20_platform.console_sse_push_and_pin_isolation",
+        "v20_platform.compact_script_generate_and_install_dryrun",
+        "v20_ux_bench.compact_router_15_tools_under_30k",
+        "v20_ux_bench.search_tools_finds_all_9_v20_tools",
+        "v20_ux_bench.v20_path_guard_security",
+        "v20_ux_bench.bench_suite_compare_engine",
+        "v20_ux_bench.compile_preview_and_critique_e2e",
     ]
 
 
@@ -89,6 +121,21 @@ def test_v1_categories_cover_the_new_engines() -> None:
         "v13_masterpiece.plugin_semantics_and_character", "v13_masterpiece.project_sync_handoff_and_banner",
         "v13_masterpiece.musical_critique_ears_v2", "v13_masterpiece.agent_trajectories_contract",
         "v13_masterpiece.bridge_ast_and_asio_selftest",
+        "v20_preview.beat_render_speed_and_fidelity", "v20_preview.automation_volume_sweep",
+        "v20_preview.muted_clip_and_track_honored", "v20_preview.broken_flp_audit_catches",
+        "v20_preview.compact_fl_flp_preview_dispatch",
+        "v20_convergence.synth_archetype_convergence", "v20_convergence.inverted_knob_adaptation_and_rollback",
+        "v20_convergence.kick_bass_unmask_convergence", "v20_convergence.vocal_pocket_and_deess_convergence",
+        "v20_convergence.multitrack_6_scenario_benchmark",
+        "v20_audio_ai.crate_digger_opaque_semantic_ir", "v20_audio_ai.sqlite_v1_migration_and_40d_similarity",
+        "v20_audio_ai.bass_stem_transcription_with_808_glide", "v20_audio_ai.harmonic_chord_transcription",
+        "v20_audio_ai.groove_extraction_and_compact_dispatch",
+        "v20_platform.script_studio_templates_and_simulation", "v20_platform.script_sandbox_blocks_escapes",
+        "v20_platform.http_bearer_auth_and_transport_security", "v20_platform.console_sse_push_and_pin_isolation",
+        "v20_platform.compact_script_generate_and_install_dryrun",
+        "v20_ux_bench.compact_router_15_tools_under_30k", "v20_ux_bench.search_tools_finds_all_9_v20_tools",
+        "v20_ux_bench.v20_path_guard_security", "v20_ux_bench.bench_suite_compare_engine",
+        "v20_ux_bench.compile_preview_and_critique_e2e",
     } <= ids
 
 
@@ -177,12 +224,29 @@ def test_v13_masterpiece_category_passes_5_of_5() -> None:
     assert "| v1.3 Masterpiece Capabilities | 5/5 | 100.0% |" in md
 
 
-def test_full_run_is_75_of_75() -> None:
+def test_v20_categories_pass_25_of_25() -> None:
+    v20_cats = ["v20_preview", "v20_convergence", "v20_audio_ai", "v20_platform", "v20_ux_bench"]
+    report = run_flbench(categories=v20_cats)
+    failures = {r["id"]: r["error"] for r in report["results"] if not r["passed"]}
+    assert not failures, failures
+    assert report["ok"] is True
+    assert report["total"] == 25 and report["passed"] == 25 and report["failed"] == 0
+    assert report["pass_rate"] == 100.0
+    assert set(report["by_category"]) == set(v20_cats)
+    md = format_markdown_report(report)
+    assert "| v2.0 Headless FLP Preview | 5/5 | 100.0% |" in md
+    assert "| v2.0 Closed-Loop Sound & Mix Convergence | 5/5 | 100.0% |" in md
+    assert "| v2.0 Neural Audio Intelligence | 5/5 | 100.0% |" in md
+    assert "| v2.0 Script Studio, HTTP Auth & Console SSE | 5/5 | 100.0% |" in md
+    assert "| v2.0 Benchmark Suite & Compact UX Budget | 5/5 | 100.0% |" in md
+
+
+def test_full_run_is_100_of_100() -> None:
     report = run_flbench()
     failures = {r["id"]: r["error"] for r in report["results"] if not r["passed"]}
     assert not failures, failures
     assert report["ok"] is True
-    assert report["total"] == 75 and report["passed"] == 75 and report["failed"] == 0
+    assert report["total"] == 100 and report["passed"] == 100 and report["failed"] == 0
     assert report["pass_rate"] == 100.0
     assert set(report["by_category"]) == set(CATEGORIES)
     assert report["total_ms"] < 120_000
@@ -305,9 +369,11 @@ def test_run_flbench_does_not_leak_durable_singletons_or_user_state(
             "discovery.compact_budget",
             "v12_hardening.durable_state_roundtrip",
             "v13_masterpiece.project_sync_handoff_and_banner",
+            "v20_preview.compact_fl_flp_preview_dispatch",
+            "v20_platform.console_sse_push_and_pin_isolation",
         ]
     )
-    assert report["ok"] is True and report["passed"] == 3
+    assert report["ok"] is True and report["passed"] == 5
     assert project_tools._TX_MANAGER is prev_tx_mgr
     assert project_tools._TX_MANAGER._persist_pending is False
     assert variations._STORE is prev_takes_store

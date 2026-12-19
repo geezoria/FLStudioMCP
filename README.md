@@ -50,7 +50,7 @@ was clicked by hand.</sub>
   and track project roles/decisions in persistent `<Song>.flmcp.json` memory.
 - **Toolsets, FLBench & Agent Evals:** `compact` stays at 15 tools (flat presets `core`, `lean`,
   `mix`, `all` 287), **FLBench** (`fl_run_benchmark` / `scripts/run_flbench.py`) passes
-  **75/75** tasks across 15 categories without FL Studio running, and
+  **100/100** tasks across 20 categories without FL Studio running, and
   `scripts/eval_agent_trajectories.py` verifies **20/20** end-to-end producer trajectories.
 
 > fLMCP is an independent community project, not affiliated with or endorsed by
@@ -209,7 +209,7 @@ appear in clients that support MCP prompts (e.g. the `/` menu in Claude).
 
 | Group | Tools | Highlights |
 | --- | :-: | --- |
-| `meta` | 21 | ping/health with live capability discovery, `fl_setup` (`check`/`fix`/`install_bridge`/`update_bridge`/`self_test` w/ active ASIO audio loopback), reconnect, bridge info, API introspection, raw action, **batch**, toolsets, **zero-round-trip `fl_search_tools` with arg schemas**, **persistent session history & scoped rollback**, **background jobs & takes management**, **Session Console 2.0 w/ live Sync Banner**, **FLBench offline engine self-test & benchmark (75 tasks, 15 categories)** |
+| `meta` | 21 | ping/health with live capability discovery, `fl_setup` (`check`/`fix`/`install_bridge`/`update_bridge`/`self_test` w/ active ASIO audio loopback), reconnect, bridge info, API introspection, raw action, **batch**, toolsets, **zero-round-trip `fl_search_tools` with arg schemas**, **persistent session history & scoped rollback**, **background jobs & takes management**, **Session Console 2.0 w/ live Sync Banner**, **FLBench offline engine self-test & benchmark (100 tasks, 20 categories)** |
 | `transport` | 17 | play / stop / record, position, tempo, time signature, metronome, count-in, loop record, overdub, **Step Edit mode + MIDI note passthrough** |
 | `patterns` | 16 | create, rename, clone, clear, color, set length, move selected patterns, double pattern data, find by name |
 | `channels` | 26 | channel rack, step fills and per-step velocity, pitch, pan, shift and repeats, routing, timed note audition, Loop Starter reroll |
@@ -279,7 +279,7 @@ are welcome.
 | Voice and audio | hum into the mic → MIDI, file analysis, BS.1770 LUFS / True Peak / stereo, 4-stem separation (Demucs MPS/CUDA/CPU + built-in DSP), playable `audio_remix_to_flp` (transcribed drums + 24-bit synthesized 808/Kick/Snare/Hat), `audio_synthesize_oneshot`, `audio_transcribe_drums`, semantic sample indexer/similarity search, slicing, DnB flip | — | melody, chords and drums to MIDI from audio files | transcription, loudness, spectrum |
 | Project files and rendering | offline `.flp` inspection (incl. binary notes), asset audit, diff, copy-on-write Playlist arrangement (`project_flp_arrange`), full standalone `.flp` compiler with **Patch Mine `.fst`/`.flp` synth & mixer chain grafting** (`project_flp_build`), batched `.flp` transactions (`project_tx_*`), native `.fsc` score I/O, persistent project memory, CLI render | — | — | writes `.flp` projects, renders from the command line |
 | FL versions | 2024, 2025, 2026 (checked live on 26.2) | 20.7+ | 2025+ (tested on 26.1) | 2024+ (checked live on 2025) |
-| Tests & benchmark | 2,000+ offline tests + Node.js Session Console tests + **FLBench 75/75** across 15 categories + **20/20** agent trajectory evals + real `FL64.exe`/`OsxFL` behavioral E2E smoke suite; CI on Windows, macOS and Linux (Python 3.10–3.13) | — | test suite and CI | `fl-mcp selftest`, a fake FL |
+| Tests & benchmark | 2,000+ offline tests + Node.js Session Console tests + **FLBench 100/100** across 20 categories + **20/20** agent trajectory evals + real `FL64.exe`/`OsxFL` behavioral E2E smoke suite; CI on Windows, macOS and Linux (Python 3.10–3.13) | — | test suite and CI | `fl-mcp selftest`, a fake FL |
 
 For example, `project_inspect_flp(path)` reads a saved arrangement while FL is
 closed. Clip positions and lengths are in project ticks. In an open project,
