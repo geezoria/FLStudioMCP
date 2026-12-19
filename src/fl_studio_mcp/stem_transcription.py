@@ -167,7 +167,9 @@ def _load_stereo_audio(audio_path: str | os.PathLike[str]) -> tuple[Any, int]:
             stereo = np.repeat(arr, 2, axis=1)
         else:
             stereo = arr[:, :2]
-        return np.ascontiguousarray(stereo, dtype=np.float64), sr
+        stereo = np.ascontiguousarray(stereo, dtype=np.float64)
+        stereo[np.abs(stereo) < 1e-30] = 0.0
+        return stereo, sr
 
     if path.suffix.lower() != ".wav":
         raise RuntimeError(
@@ -176,12 +178,13 @@ def _load_stereo_audio(audio_path: str | os.PathLike[str]) -> tuple[Any, int]:
     stereo, sr = _read_wav_stdlib_stereo(path)
     if not np.all(np.isfinite(stereo)):
         raise ValueError(f"Audio contains non-finite (NaN/Inf) samples: {path.name}")
+    stereo[np.abs(stereo) < 1e-30] = 0.0
     return stereo, sr
 
 
 def _resolve_bpm(audio_path: Path, bpm: float | None, beats_per_bar: float) -> float:
     if bpm is not None:
-        return round(_validate_num("bpm", bpm, 20.0, 350.0), 3)
+        return round(_validate_num("bpm", bpm, 10.0, 522.0), 3)
     try:
         from . import drum_transcribe
 
@@ -236,6 +239,7 @@ def _yin_frame_f0(
         return None, 0.0
 
     x = frame - float(np.mean(frame))
+    x[np.abs(x) < 1e-30] = 0.0
     # Window length for difference comparisons: W_eff = w - max_tau
     w_eff = w - max_tau
     if w_eff < 16:
@@ -299,7 +303,7 @@ def _yin_frame_f0(
 
 
 def _median_smooth_voiced(midi_arr: Any, voiced: Any, radius: int = 2) -> Any:
-    """Apply median filter strictly inside contiguous voiced runs and fix isolated octave jumps."""
+    """Apply local 5-frame octave-spike filter and median smoothing strictly inside contiguous voiced runs."""
     np, _ = _require_dsp()
     out = midi_arr.copy()
     n = len(out)
@@ -314,18 +318,24 @@ def _median_smooth_voiced(midi_arr: Any, voiced: Any, radius: int = 2) -> Any:
         seg = midi_arr[i:j]
         seg_len = j - i
         if seg_len >= 3:
-            smoothed = np.empty_like(seg)
+            # Local 5-frame neighborhood spike filter (k-2..k+2, edge-clamped when seg_len >= 5):
+            # fixes isolated 1-2 frame octave glitches without folding genuine sustained 1-octave glides.
+            deglitched = seg.copy()
+            win_size = min(seg_len, 5)
+            for k in range(seg_len):
+                lo = max(0, min(k - 2, seg_len - win_size))
+                hi = lo + win_size
+                local_med = float(np.median(seg[lo:hi]))
+                if abs(seg[k] - local_med) > 10.5 and abs((seg[k] - 12.0) - local_med) < 2.0:
+                    deglitched[k] = seg[k] - 12.0
+                elif abs(seg[k] - local_med) > 10.5 and abs((seg[k] + 12.0) - local_med) < 2.0:
+                    deglitched[k] = seg[k] + 12.0
+
+            smoothed = np.empty_like(deglitched)
             for k in range(seg_len):
                 lo = max(0, k - radius)
                 hi = min(seg_len, k + radius + 1)
-                smoothed[k] = float(np.median(seg[lo:hi]))
-            # Guard against 1-frame octave jumps relative to segment median.
-            seg_med = float(np.median(smoothed))
-            for k in range(seg_len):
-                if abs(smoothed[k] - seg_med) > 10.5 and abs((smoothed[k] - 12.0) - seg_med) < 2.0:
-                    smoothed[k] -= 12.0
-                elif abs(smoothed[k] - seg_med) > 10.5 and abs((smoothed[k] + 12.0) - seg_med) < 2.0:
-                    smoothed[k] += 12.0
+                smoothed[k] = float(np.median(deglitched[lo:hi]))
             out[i:j] = smoothed
         i = j
     return out
@@ -396,6 +406,7 @@ def transcribe_bass_stem(
     sos_bp = signal.butter(4, [hp_hz, lp_hz], btype="bandpass", fs=sr, output="sos")
     padlen = min(27, max(0, n_samples - 1))
     bass_sig = signal.sosfiltfilt(sos_bp, mono, padlen=padlen) if n_samples > 30 else mono.copy()
+    bass_sig[np.abs(bass_sig) < 1e-30] = 0.0
 
     # 2. Decimate to ~4410 Hz for fast, high-resolution YIN pitch tracking.
     decim = max(1, int(sr // 4410))
@@ -816,9 +827,14 @@ def _extract_top_voice_melody(
         if max_sal <= 1e-14:
             step_picks.append(None)
             continue
-        # Pick highest-pitched salient peak >= 60% of max salience (top voice of a chord/melody).
-        prominent = np.flatnonzero(sal >= 0.60 * max_sal)
-        best_ci = int(prominent[-1])
+        # Pick highest-pitched salient peak >= 60% of max salience (top voice of a chord/melody),
+        # suppressing octave-above overtone candidates whenever `cand_midi - 12` has equal or higher salience.
+        prominent = [
+            int(ci)
+            for ci in np.flatnonzero(sal >= 0.60 * max_sal)
+            if not (ci >= 12 and float(sal[ci - 12]) >= float(sal[ci]))
+        ]
+        best_ci = prominent[-1] if prominent else int(np.argmax(sal))
         conf = max(0.0, min(1.0, (float(sal[best_ci]) / tot_p) * 3.0))
         if conf < 0.25:
             step_picks.append(None)
@@ -921,6 +937,7 @@ def transcribe_harmonic_stem(
             raw_windows.append(None)
             continue
         c_unit = chroma / c_norm
+        c_unit[np.abs(c_unit) < 1e-30] = 0.0
 
         # Polyphony gate: require at least 2 distinct pitch classes with >= 18% of peak bin
         # so single monophonic tones don't hallucinate phantom chords.
@@ -1048,8 +1065,8 @@ def extract_audio_groove(
     whose `source_notes` plugs directly into `compose_context.transfer_groove`.
     """
     np, _ = _require_dsp()
-    if isinstance(grid_steps, bool) or int(grid_steps) not in (8, 12, 16, 24, 32):
-        raise ValueError("grid_steps must be one of 8, 12, 16, 24, 32")
+    if isinstance(grid_steps, bool) or not isinstance(grid_steps, numbers.Integral) or not (4 <= int(grid_steps) <= 64):
+        raise ValueError("grid_steps must be an integer between 4 and 64")
     grid = int(grid_steps)
     bpb = _validate_num("beats_per_bar", beats_per_bar, 1.0, 16.0)
     path = Path(audio_path).expanduser().resolve()
@@ -1057,6 +1074,9 @@ def extract_audio_groove(
     eff_bpm = _resolve_bpm(path, bpm, bpb)
 
     mono = stereo.mean(axis=1)
+    if len(mono) > 0:
+        mono = mono - float(np.mean(mono))
+        mono[np.abs(mono) < 1e-30] = 0.0
     n_samples = len(mono)
     bar_sec = bpb * 60.0 / eff_bpm
     step_sec = bar_sec / grid

@@ -17,9 +17,12 @@ from __future__ import annotations
 
 import gc
 import importlib.util
+import inspect
 import io
 import logging
 import math
+import os
+import re
 import shutil
 import subprocess
 import sys
@@ -310,29 +313,65 @@ def _separate_demucs(audio_path: Path, out_dir: Path, *, model: str = "htdemucs"
     }
 
 
-def _classify_roformer_stem(path: Path) -> str | None:
+_ROFORMER_PAREN_RE = re.compile(
+    r"\((vocals|drums|bass|other|instrumental|no[\s_-]?vocals)\)",
+    re.IGNORECASE,
+)
+_ROFORMER_WORD_RE = re.compile(
+    r"(?<![a-z0-9])(no[\s_-]?vocals|instrumental|vocals|drums|bass|other)(?![a-z0-9])",
+    re.IGNORECASE,
+)
+
+
+def _normalize_roformer_label(label: str) -> str:
+    norm = re.sub(r"[\s_-]+", "_", label.strip().lower())
+    return "instrumental" if norm in ("no_vocals", "novocals") else norm
+
+
+def _classify_roformer_stem(path: Path, *, source_stem: str | None = None) -> str | None:
     """Map an `audio-separator` output filename to a canonical stem name or `'instrumental'`."""
     lower = path.stem.lower()
-    for token, canonical in (
-        ("(vocals)", "vocals"),
-        ("_vocals", "vocals"),
-        ("(drums)", "drums"),
-        ("_drums", "drums"),
-        ("(bass)", "bass"),
-        ("_bass", "bass"),
-        ("(other)", "other"),
-        ("_other", "other"),
-        ("(instrumental)", "instrumental"),
-        ("_instrumental", "instrumental"),
-        ("(no_vocals)", "instrumental"),
-        ("no_vocals", "instrumental"),
-    ):
-        if token in lower:
-            return canonical
-    for name in ("vocals", "drums", "bass", "other", "instrumental"):
-        if name in lower:
-            return name
+    target = lower
+    if source_stem:
+        src_l = source_stem.lower()
+        if target.startswith(src_l) and len(target) > len(src_l) and target[len(src_l)] in " _-(":
+            target = target[len(src_l) :]
+
+    # 1. Check parenthesized stem labels FIRST (last match wins if source filename had parens).
+    paren_matches = _ROFORMER_PAREN_RE.findall(target)
+    if paren_matches:
+        return _normalize_roformer_label(paren_matches[-1])
+
+    # 2. Strict word-boundary fallback only when no parenthesized label exists.
+    word_matches = _ROFORMER_WORD_RE.findall(target)
+    if word_matches:
+        return _normalize_roformer_label(word_matches[-1])
     return None
+
+
+def _detect_separator_device(separator: Any, fallback: str) -> str:
+    """Read the actual runtime execution device from an `audio_separator.Separator` instance."""
+    for attr in ("torch_device", "device"):
+        val = getattr(separator, attr, None)
+        if val is None:
+            continue
+        if isinstance(val, str) and val.strip():
+            return val.strip().lower()
+        dev_type = getattr(val, "type", None)
+        if isinstance(dev_type, str) and dev_type.strip():
+            return dev_type.strip().lower()
+    ep = getattr(separator, "onnx_execution_provider", None)
+    if ep:
+        joined = " ".join(str(x) for x in ep).lower() if isinstance(ep, (list, tuple)) else str(ep).lower()
+        if "cuda" in joined:
+            return "cuda"
+        if "coreml" in joined:
+            return "mps"
+        if "dml" in joined or "directml" in joined:
+            return "directml"
+        if "cpu" in joined:
+            return "cpu"
+    return fallback
 
 
 def _separate_bs_roformer(
@@ -353,7 +392,9 @@ def _separate_bs_roformer(
     from audio_separator.separator import Separator
 
     roformer_model = DEFAULT_BS_ROFORMER_MODEL if model in ("", "htdemucs") else model
-    chosen_device = caps["torch_device"] if device == "auto" else device
+    req_device = (device or "auto").strip().lower()
+    detected_device = caps["torch_device"] if caps["torch_device"] != "none" else "cpu"
+    chosen_device = detected_device if req_device == "auto" else req_device
     out_dir.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory(dir=str(out_dir), prefix=".flmcp-roformer-") as tmp:
@@ -373,9 +414,58 @@ def _separate_bs_roformer(
         except Exception:
             pass
 
-        separator = Separator(output_dir=str(sep_out), output_format="WAV")
-        separator.load_model(model_filename=roformer_model)
-        raw_outputs = separator.separate(str(sep_input)) or []
+        sep_kwargs: dict[str, Any] = {
+            "output_dir": str(sep_out),
+            "output_format": "WAV",
+        }
+        try:
+            sig_params = inspect.signature(Separator).parameters
+        except (TypeError, ValueError):
+            sig_params = {}
+
+        passed_device_kw = False
+        if req_device != "auto":
+            if "device" in sig_params:
+                sep_kwargs["device"] = chosen_device
+                passed_device_kw = True
+            elif "use_cpu" in sig_params and chosen_device == "cpu":
+                sep_kwargs["use_cpu"] = True
+                passed_device_kw = True
+            elif "cpu" in sig_params and chosen_device == "cpu":
+                sep_kwargs["cpu"] = True
+                passed_device_kw = True
+        if "use_autocast" in sig_params:
+            sep_kwargs["use_autocast"] = chosen_device.startswith(("cuda", "mps"))
+
+        use_cpu_env_guard = req_device == "cpu" and not passed_device_kw
+        had_cuda_visible = False
+        prev_cuda_visible: str | None = None
+        if use_cpu_env_guard:
+            had_cuda_visible = "CUDA_VISIBLE_DEVICES" in os.environ
+            prev_cuda_visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+            os.environ["CUDA_VISIBLE_DEVICES"] = ""
+        try:
+            separator = Separator(**sep_kwargs)
+            if req_device == "cpu" and not passed_device_kw:
+                cpu_dev = getattr(separator, "torch_device_cpu", None)
+                if cpu_dev is not None and hasattr(separator, "torch_device"):
+                    separator.torch_device = cpu_dev
+                if hasattr(separator, "onnx_execution_provider"):
+                    separator.onnx_execution_provider = ["CPUExecutionProvider"]
+            separator.load_model(model_filename=roformer_model)
+            raw_outputs = separator.separate(str(sep_input)) or []
+            fallback_dev = (
+                chosen_device
+                if passed_device_kw
+                else ("cpu" if (use_cpu_env_guard and detected_device != "mps") else detected_device)
+            )
+            actual_device = _detect_separator_device(separator, fallback_dev)
+        finally:
+            if use_cpu_env_guard:
+                if had_cuda_visible and prev_cuda_visible is not None:
+                    os.environ["CUDA_VISIBLE_DEVICES"] = prev_cuda_visible
+                else:
+                    os.environ.pop("CUDA_VISIBLE_DEVICES", None)
 
         found: dict[str, Path] = {}
         for raw_item in raw_outputs:
@@ -384,7 +474,7 @@ def _separate_bs_roformer(
                 cand = sep_out / cand.name
             if not cand.is_file():
                 continue
-            kind = _classify_roformer_stem(cand)
+            kind = _classify_roformer_stem(cand, source_stem=sep_input.stem)
             if kind and kind not in found:
                 found[kind] = cand
 
@@ -424,7 +514,7 @@ def _separate_bs_roformer(
         "ok": True,
         "backend": "bs_roformer",
         "model": roformer_model,
-        "device": chosen_device,
+        "device": actual_device,
         "sample_rate": sr,
         "duration_sec": round(duration, 3),
         "output_dir": str(out_dir.resolve()),
@@ -684,8 +774,8 @@ def remix_audio_to_flp(
     """
     if style not in _REMIX_DRUM_GRIDS:
         raise ValueError(f"Unknown remix style {style!r}. Choose from {', '.join(_REMIX_DRUM_GRIDS)}")
-    if isinstance(bars, bool) or not 2 <= bars <= 64:
-        raise ValueError("bars must be between 2 and 64")
+    if not isinstance(bars, int) or isinstance(bars, bool) or not 2 <= bars <= 64:
+        raise ValueError("bars must be an integer between 2 and 64")
     if target_bpm is not None and (not math.isfinite(target_bpm) or not 10.0 <= target_bpm <= 999.0):
         raise ValueError("target_bpm must be finite and between 10 and 999 BPM")
 

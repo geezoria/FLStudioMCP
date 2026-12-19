@@ -23,6 +23,7 @@ import os
 import re
 import sqlite3
 import struct
+import time
 import wave
 from pathlib import Path
 from typing import Any
@@ -321,7 +322,7 @@ def _load_audio_mono(path: Path, max_seconds: float = 12.0) -> tuple[Any, int, i
             duration = fh.frames / sr if sr > 0 else 0.0
             n_read = min(fh.frames, int(sr * max_seconds))
             arr = fh.read(n_read, dtype="float32", always_2d=True)
-        mono = arr.mean(axis=1) if arr.size else np.empty(0, dtype=np.float32)
+        mono = arr.mean(axis=1, dtype=np.float64) if arr.size else np.empty(0, dtype=np.float64)
         return mono, sr, sr, ch, duration, True
     except Exception:
         pass
@@ -340,7 +341,7 @@ def _load_audio_mono(path: Path, max_seconds: float = 12.0) -> tuple[Any, int, i
                     duration = fh.frames / sr if sr > 0 else 0.0
                     n_read = min(fh.frames, int(sr * max_seconds))
                     arr = fh.read(n_read, dtype="float32", always_2d=True)
-                mono = arr.mean(axis=1) if arr.size else np.empty(0, dtype=np.float32)
+                mono = arr.mean(axis=1, dtype=np.float64) if arr.size else np.empty(0, dtype=np.float64)
                 return mono, sr, sr, ch, duration, True
             raise RuntimeError(
                 "FL Studio Ogg-compressed WAV (0x674F/0x6750) requires optional `[audio]` dependencies "
@@ -515,9 +516,12 @@ def _compute_extra_features_np(
     n = int(len(samples))
     # 1. Spectral rolloff (85% cumulative energy)
     cum = np.cumsum(pwr)
-    roll_idx = int(np.searchsorted(cum, 0.85 * total_p))
-    roll_idx = min(max(0, roll_idx), len(freqs) - 1)
-    rolloff_hz = float(freqs[roll_idx])
+    if cum.size == 0 or float(cum[-1]) <= 1e-16:
+        rolloff_hz = 0.0
+    else:
+        roll_idx = int(np.searchsorted(cum, 0.85 * float(cum[-1])))
+        roll_idx = min(max(0, roll_idx), len(freqs) - 1)
+        rolloff_hz = float(freqs[roll_idx])
 
     # 2. Active-band spectral flatness (between 5% and 95% cumulative spectral energy)
     lo_idx = int(np.searchsorted(cum, 0.05 * total_p))
@@ -641,16 +645,20 @@ def _compute_extra_features_stdlib(
     edges = _mel_edges_hz(12, 30.0, fmax)
     centers = edges[1:-1]
     powers = [_goertzel_power(probe, sr, f) for f in centers]
-    p_sum = sum(powers) + 1e-18
+    raw_p_sum = sum(powers)
+    p_sum = raw_p_sum + 1e-18
 
     # 1. Rolloff (85% cumulative energy across mel probe frequencies)
-    acc = 0.0
-    rolloff_hz = centers[-1]
-    for f, p in zip(centers, powers):
-        acc += p
-        if acc >= 0.85 * p_sum:
-            rolloff_hz = f
-            break
+    if raw_p_sum <= 1e-16:
+        rolloff_hz = 0.0
+    else:
+        acc = 0.0
+        rolloff_hz = centers[-1]
+        for f, p in zip(centers, powers):
+            acc += p
+            if acc >= 0.85 * raw_p_sum:
+                rolloff_hz = f
+                break
 
     # 2. Active-band flatness across mel probe bins carrying energy
     active_p = [max(p, 1e-18) for p in powers if p >= 0.01 * max(powers)] or [1e-18]
@@ -737,6 +745,7 @@ def _extract_features(path: Path) -> dict[str, Any]:
     if is_np:
         import numpy as np
 
+        samples = np.asarray(samples, dtype=np.float64)
         n = int(len(samples))
         if n == 0:
             raise ValueError("Audio file contains zero frames")
@@ -744,14 +753,26 @@ def _extract_features(path: Path) -> dict[str, Any]:
             raise ValueError("Audio contains non-finite (NaN/Inf) samples")
         abs_s = np.abs(samples)
         peak = float(abs_s.max())
-        rms = float(math.sqrt(float(np.mean(samples * samples))))
+        if peak > 0.0:
+            scaled = samples / peak
+            rms = float(peak * math.sqrt(float(np.mean(scaled * scaled))))
+        else:
+            rms = 0.0
         peak_idx = int(np.argmax(abs_s))
         attack_ms = round((peak_idx / sr) * 1000.0, 2) if sr > 0 else 0.0
+
+        # Scale-invariant spectral/temporal analysis avoids overflow on extreme finite float values.
+        if peak > 1e6:
+            work_samples = samples / peak
+            work_peak = 1.0
+        else:
+            work_samples = samples
+            work_peak = peak
 
         # FFT spectral features on up to 65536 samples centered near peak energy.
         fft_len = min(65536, 1 << (n - 1).bit_length()) if n >= 256 else max(256, n)
         seg_start = max(0, min(n - fft_len, peak_idx - fft_len // 4)) if n > fft_len else 0
-        seg = samples[seg_start : seg_start + fft_len]
+        seg = work_samples[seg_start : seg_start + fft_len]
         if len(seg) < fft_len:
             seg = np.pad(seg, (0, fft_len - len(seg)))
         win = np.hanning(len(seg))
@@ -766,12 +787,12 @@ def _extract_features(path: Path) -> dict[str, Any]:
         high_ratio = float(pwr[freqs >= 2500].sum() / total_p)
 
         rolloff_hz, flatness, zcr, decay_ms, mel_12, delta_6, env_6 = _compute_extra_features_np(
-            samples, sr, peak_idx, peak, freqs, pwr, total_p,
+            work_samples, sr, peak_idx, work_peak, freqs, pwr, total_p,
         )
 
         # Autocorrelation pitch on downsampled window centered around peak energy (handles fade-ins!).
         step = max(1, sr // 8000)
-        ds_all = samples[::step]
+        ds_all = work_samples[::step]
         ds_peak = min(len(ds_all) - 1, peak_idx // step) if len(ds_all) else 0
         w_start = max(0, min(max(0, len(ds_all) - 1600), ds_peak - 200))
         ds = ds_all[w_start : w_start + 1600].tolist()
@@ -783,13 +804,16 @@ def _extract_features(path: Path) -> dict[str, Any]:
         if not all(math.isfinite(x) for x in samples):
             raise ValueError("Audio contains non-finite (NaN/Inf) samples")
         peak = max(abs(x) for x in samples)
-        rms = math.sqrt(sum(x * x for x in samples) / n)
+        rms = peak * math.sqrt(sum((x / peak) ** 2 for x in samples) / n) if peak > 0.0 else 0.0
         peak_idx = max(range(n), key=lambda i: abs(samples[i]))
         attack_ms = round((peak_idx / sr) * 1000.0, 2) if sr > 0 else 0.0
 
+        work_samples_std = [x / peak for x in samples] if peak > 1e6 else samples
+        work_peak_std = 1.0 if peak > 1e6 else peak
+
         # Probe representative frequencies across bands with Goertzel.
         probe_start = max(0, min(max(0, n - 4096), peak_idx - 512))
-        probe = samples[probe_start : probe_start + min(n, 4096)]
+        probe = work_samples_std[probe_start : probe_start + min(n, 4096)]
         band_freqs = {
             "sub": (40.0, 65.0, 90.0),
             "low_mid": (150.0, 280.0, 450.0),
@@ -815,11 +839,11 @@ def _extract_features(path: Path) -> dict[str, Any]:
         high_ratio = band_p["high"] / total_p
 
         rolloff_hz, flatness, zcr, decay_ms, mel_12, delta_6, env_6 = _compute_extra_features_stdlib(
-            samples, sr, peak_idx, peak, probe,
+            work_samples_std, sr, peak_idx, work_peak_std, probe,
         )
 
         step = max(1, sr // 8000)
-        ds_all = samples[::step]
+        ds_all = work_samples_std[::step]
         ds_peak = min(len(ds_all) - 1, peak_idx // step) if ds_all else 0
         w_start = max(0, min(max(0, len(ds_all) - 1600), ds_peak - 200))
         ds = ds_all[w_start : w_start + 1600]
@@ -1036,22 +1060,51 @@ _V2_SAMPLE_COLUMNS: tuple[tuple[str, str], ...] = (
 )
 
 
+def _begin_immediate(conn: sqlite3.Connection, attempts: int = 20) -> None:
+    """Start a write transaction, retrying briefly on transient SQLite lock/WAL-transition contention."""
+    for attempt in range(attempts):
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            return
+        except sqlite3.OperationalError as exc:
+            msg = str(exc).lower()
+            if "locked" not in msg and "busy" not in msg:
+                raise
+            if attempt == attempts - 1:
+                raise
+            time.sleep(0.01 * (attempt + 1))
+
+
 def _migrate_db(conn: sqlite3.Connection) -> None:
     """Safely upgrade existing v1 sample index databases in place with v2 columns & CLAP table."""
-    cols = {row["name"] for row in conn.execute("PRAGMA table_info(samples)")}
-    for col_name, col_type in _V2_SAMPLE_COLUMNS:
-        if col_name not in cols:
-            conn.execute(f"ALTER TABLE samples ADD COLUMN {col_name} {col_type}")
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS clap_embeddings (
-            path TEXT PRIMARY KEY,
-            model TEXT NOT NULL,
-            dim INTEGER NOT NULL,
-            vec BLOB NOT NULL
+    started_tx = not conn.in_transaction
+    if started_tx:
+        _begin_immediate(conn)
+    try:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(samples)")}
+        for col_name, col_type in _V2_SAMPLE_COLUMNS:
+            if col_name not in cols:
+                try:
+                    conn.execute(f"ALTER TABLE samples ADD COLUMN {col_name} {col_type}")
+                except sqlite3.OperationalError as exc:
+                    if "duplicate column name" not in str(exc).lower():
+                        raise
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS clap_embeddings (
+                path TEXT PRIMARY KEY,
+                model TEXT NOT NULL,
+                dim INTEGER NOT NULL,
+                vec BLOB NOT NULL
+            )
+            """
         )
-        """
-    )
+        if started_tx:
+            conn.commit()
+    except Exception:
+        if started_tx and conn.in_transaction:
+            conn.rollback()
+        raise
 
 
 def _open_db(db_path: Path | None = None, *, read_only: bool = False) -> sqlite3.Connection:
@@ -1065,47 +1118,63 @@ def _open_db(db_path: Path | None = None, *, read_only: bool = False) -> sqlite3
     conn = sqlite3.connect(str(target), timeout=10.0)
     try:
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("PRAGMA busy_timeout = 10000")
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS samples (
-                path TEXT PRIMARY KEY,
-                mtime_ns INTEGER NOT NULL,
-                size_bytes INTEGER NOT NULL,
-                filename TEXT NOT NULL,
-                folder TEXT NOT NULL,
-                category TEXT NOT NULL,
-                duration_sec REAL NOT NULL,
-                sample_rate INTEGER NOT NULL,
-                channels INTEGER NOT NULL,
-                rms_dbfs REAL NOT NULL,
-                peak_dbfs REAL NOT NULL,
-                crest_db REAL NOT NULL,
-                centroid_hz REAL NOT NULL,
-                sub_ratio REAL NOT NULL,
-                low_mid_ratio REAL NOT NULL,
-                mid_ratio REAL NOT NULL,
-                high_ratio REAL NOT NULL,
-                attack_ms REAL NOT NULL,
-                tonality REAL NOT NULL,
-                root_note TEXT,
-                root_midi INTEGER,
-                key_scale TEXT,
-                bpm REAL,
-                feature_vec TEXT NOT NULL,
-                feature_vec_v2 TEXT,
-                rolloff_hz REAL,
-                flatness REAL,
-                zcr REAL,
-                decay_ms REAL
+        for attempt in range(10):
+            try:
+                conn.execute("PRAGMA journal_mode = WAL")
+                break
+            except sqlite3.OperationalError as exc:
+                msg = str(exc).lower()
+                if "locked" not in msg and "busy" not in msg:
+                    raise
+                if attempt < 9:
+                    time.sleep(0.01 * (attempt + 1))
+        _begin_immediate(conn)
+        try:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS samples (
+                    path TEXT PRIMARY KEY,
+                    mtime_ns INTEGER NOT NULL,
+                    size_bytes INTEGER NOT NULL,
+                    filename TEXT NOT NULL,
+                    folder TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    duration_sec REAL NOT NULL,
+                    sample_rate INTEGER NOT NULL,
+                    channels INTEGER NOT NULL,
+                    rms_dbfs REAL NOT NULL,
+                    peak_dbfs REAL NOT NULL,
+                    crest_db REAL NOT NULL,
+                    centroid_hz REAL NOT NULL,
+                    sub_ratio REAL NOT NULL,
+                    low_mid_ratio REAL NOT NULL,
+                    mid_ratio REAL NOT NULL,
+                    high_ratio REAL NOT NULL,
+                    attack_ms REAL NOT NULL,
+                    tonality REAL NOT NULL,
+                    root_note TEXT,
+                    root_midi INTEGER,
+                    key_scale TEXT,
+                    bpm REAL,
+                    feature_vec TEXT NOT NULL,
+                    feature_vec_v2 TEXT,
+                    rolloff_hz REAL,
+                    flatness REAL,
+                    zcr REAL,
+                    decay_ms REAL
+                )
+                """
             )
-            """
-        )
-        _migrate_db(conn)
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_samples_cat ON samples(category)")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_samples_root ON samples(root_note)")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_samples_bpm ON samples(bpm)")
+            _migrate_db(conn)
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_samples_cat ON samples(category)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_samples_root ON samples(root_note)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_samples_bpm ON samples(bpm)")
+            conn.commit()
+        except Exception:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
     except Exception:
         conn.close()
         raise
@@ -1590,7 +1659,7 @@ def _perceptual_profile(row: sqlite3.Row) -> dict[str, float]:
 
 def _tokenize_query(query: str) -> tuple[list[str], list[str], list[str]]:
     """Split a natural-language query into `(raw_words, semantic_tokens, literal_tokens)`."""
-    raw_words = [w for w in re.findall(r"[a-z0-9#\-_]+", query.casefold()) if w]
+    raw_words = [w for w in re.findall(r"[\w#\-]+", query.casefold()) if w]
     sem_tokens: list[str] = []
     lit_tokens: list[str] = []
     for raw in raw_words:
@@ -1734,7 +1803,19 @@ def search_samples(
 
     conn = _open_db(target_db, read_only=True)
     try:
-        rows = conn.execute(sql, params).fetchall()
+        try:
+            rows = conn.execute(sql, params).fetchall()
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                return {
+                    "ok": False,
+                    "error": (
+                        "Sample library index is empty or uninitialized (missing `samples` table). "
+                        "Run `audio_index_samples` first."
+                    ),
+                    "db_path": str(target_db),
+                }
+            raise
         if want_clap and rows:
             try:
                 has_clap_tbl = conn.execute(
@@ -1787,13 +1868,21 @@ def search_samples(
                 if lit_matched:
                     active_rows = lit_matched
                     effective_mode = "hybrid" if sem_tokens else "literal"
-                else:
-                    # Fallback to full acoustic/CLAP semantic ranking when literal substring yields 0 matches!
+                elif clap_query_vec is not None:
                     active_rows = eligible
-                    effective_mode = "clap" if clap_query_vec is not None else "acoustic"
+                    effective_mode = "clap"
+                else:
+                    active_rows = []
+                    effective_mode = "hybrid" if sem_tokens else "literal"
             elif sem_tokens:
                 active_rows = eligible
                 effective_mode = "clap" if clap_query_vec is not None else "acoustic"
+            elif clap_query_vec is not None:
+                active_rows = eligible
+                effective_mode = "clap"
+            else:
+                active_rows = [item for item in eligible if all(w in item[2] for w in q_words)]
+                effective_mode = "literal"
         elif semantic_mode == "clap":
             effective_mode = "clap" if clap_query_vec is not None else "acoustic"
         else:
