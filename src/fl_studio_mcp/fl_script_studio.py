@@ -14,12 +14,14 @@ from __future__ import annotations
 
 import ast
 import copy
-import inspect
+import json
 import logging
 import math
 import os
 import random as _stdlib_random
 import re
+import subprocess
+import sys
 import tempfile
 import time as _stdlib_time
 import types
@@ -90,9 +92,52 @@ FORBIDDEN_CALLS: frozenset[str] = frozenset({
     "memoryview",
     "delattr",
     "setattr",
+    "format",
 })
 
-# Reflection / sandbox-escape dunder names forbidden as attribute, name, or getattr target.
+# Any identifier reference (not only direct calls) to these symbols is forbidden.
+FORBIDDEN_NAMES: frozenset[str] = FORBIDDEN_CALLS | frozenset({
+    "getattr",
+    "setattr",
+    "delattr",
+    "hasattr",
+    "type",
+    "object",
+    "dir",
+    "vars",
+    "globals",
+    "locals",
+    "super",
+    "classmethod",
+    "staticmethod",
+    "property",
+    "format",
+    "breakpoint",
+    "input",
+    "memoryview",
+    "__build_class__",
+    "__builtins__",
+})
+
+# Frame, code, generator, coroutine, traceback, cell, and function introspection attributes.
+_FORBIDDEN_ATTR_PREFIXES: tuple[str, ...] = (
+    "gi_",
+    "cr_",
+    "ag_",
+    "tb_",
+    "f_",
+    "co_",
+    "func_",
+    "im_",
+)
+
+_FORBIDDEN_ATTR_NAMES: frozenset[str] = frozenset({
+    "cell_contents",
+    "format",
+    "format_map",
+})
+
+# Reflection / sandbox-escape dunder names forbidden as attribute, name, or subscript target.
 FORBIDDEN_DUNDERS: frozenset[str] = frozenset({
     "__subclasses__",
     "__builtins__",
@@ -116,6 +161,7 @@ FORBIDDEN_DUNDERS: frozenset[str] = frozenset({
     "__func__",
     "__self__",
     "__module__",
+    "__traceback__",
 })
 
 # Dialog control registration methods recognized in both flpianoroll (PascalCase) & vfx (camelCase).
@@ -160,6 +206,9 @@ _ROOT_NAMES: tuple[str, ...] = (
 
 _MAX_SIM_NOTES = 4096
 _MAX_SIM_VOICES = 4096
+_MAX_SCRIPT_CHARS = 256_000
+_SIM_TIMEOUT_SEC = 5.0
+_MAX_WORKER_STDOUT_BYTES = 16 * 1024 * 1024
 
 
 # ---------------------------------------------------------------------------
@@ -1210,6 +1259,34 @@ def _extract_const_str(node: ast.AST) -> str | None:
     return None
 
 
+def _is_forbidden_attr(attr: str) -> bool:
+    if attr.startswith("_"):
+        return True
+    if attr in FORBIDDEN_DUNDERS or attr in _FORBIDDEN_ATTR_NAMES:
+        return True
+    return any(attr.startswith(prefix) for prefix in _FORBIDDEN_ATTR_PREFIXES)
+
+
+def _is_forbidden_name(name: str) -> bool:
+    if name in FORBIDDEN_NAMES or name in FORBIDDEN_DUNDERS:
+        return True
+    return name.startswith("__")
+
+
+_FORBIDDEN_ASYNC_GEN_NODES: tuple[type[ast.AST], ...] = (
+    ast.Yield,
+    ast.YieldFrom,
+    ast.AsyncFunctionDef,
+    ast.Await,
+    ast.AsyncFor,
+    ast.AsyncWith,
+)
+
+_MATCH_NODES: tuple[type[ast.AST], ...] = tuple(
+    cls for cls in (getattr(ast, "Match", None), getattr(ast, "MatchClass", None)) if cls is not None
+)
+
+
 def validate_fl_script(
     code: str,
     *,
@@ -1222,6 +1299,15 @@ def validate_fl_script(
             "ok": False,
             "kind": norm_kind,
             "errors": ["Script source code must be a non-empty string."],
+            "warnings": [],
+            "entrypoints": [],
+            "controls_detected": [],
+        }
+    if len(code) > _MAX_SCRIPT_CHARS:
+        return {
+            "ok": False,
+            "kind": norm_kind,
+            "errors": [f"Script source exceeds maximum allowed size ({_MAX_SCRIPT_CHARS} chars)."],
             "warnings": [],
             "entrypoints": [],
             "controls_detected": [],
@@ -1244,18 +1330,33 @@ def validate_fl_script(
     warnings: list[str] = []
     controls_detected: list[dict[str, str]] = []
     top_level_funcs: list[str] = [
-        node.name for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        node.name for node in tree.body if isinstance(node, ast.FunctionDef)
     ]
 
     for node in ast.walk(tree):
+        lineno = getattr(node, "lineno", 0)
+        if isinstance(node, _FORBIDDEN_ASYNC_GEN_NODES):
+            errors.append(
+                f"Line {lineno}: Generator/async syntax ({type(node).__name__}) is forbidden in FL script sandbox."
+            )
+            continue
+        if _MATCH_NODES and isinstance(node, _MATCH_NODES):
+            errors.append(
+                f"Line {lineno}: Structural pattern matching ({type(node).__name__}) is forbidden in FL script sandbox."
+            )
+            continue
         if isinstance(node, ast.Import):
             for alias in node.names:
                 root_mod = alias.name.split(".", 1)[0]
-                if root_mod not in ALLOWED_IMPORTS:
+                if root_mod not in ALLOWED_IMPORTS or "." in alias.name:
                     tag = "Forbidden" if root_mod in FORBIDDEN_IMPORTS else "Disallowed"
                     errors.append(
                         f"Line {node.lineno}: {tag} import {alias.name!r} "
                         f"(allowed modules: {', '.join(sorted(ALLOWED_IMPORTS))})."
+                    )
+                if alias.asname is not None and (alias.asname.startswith("_") or _is_forbidden_name(alias.asname)):
+                    errors.append(
+                        f"Line {node.lineno}: Forbidden import alias {alias.asname!r}."
                     )
         elif isinstance(node, ast.ImportFrom):
             if node.level and node.level > 0:
@@ -1263,49 +1364,64 @@ def validate_fl_script(
                 continue
             mod_name = node.module or ""
             root_mod = mod_name.split(".", 1)[0]
-            if root_mod not in ALLOWED_IMPORTS:
+            if root_mod not in ALLOWED_IMPORTS or "." in mod_name:
                 tag = "Forbidden" if root_mod in FORBIDDEN_IMPORTS else "Disallowed"
                 errors.append(
                     f"Line {node.lineno}: {tag} import from {mod_name!r} "
                     f"(allowed modules: {', '.join(sorted(ALLOWED_IMPORTS))})."
                 )
+            for alias in node.names:
+                if alias.name == "*":
+                    errors.append(f"Line {node.lineno}: Wildcard import '*' from {mod_name!r} is forbidden.")
+                elif alias.name.startswith("_") or _is_forbidden_name(alias.name):
+                    errors.append(
+                        f"Line {node.lineno}: Importing private or forbidden symbol {alias.name!r} "
+                        f"from {mod_name!r} is forbidden."
+                    )
+                if alias.asname is not None and (alias.asname.startswith("_") or _is_forbidden_name(alias.asname)):
+                    errors.append(
+                        f"Line {node.lineno}: Forbidden import alias {alias.asname!r}."
+                    )
+        elif isinstance(node, ast.FunctionDef):
+            if _is_forbidden_name(node.name):
+                errors.append(f"Line {node.lineno}: Defining forbidden function name {node.name!r} is not allowed.")
+        elif isinstance(node, ast.ClassDef):
+            if _is_forbidden_name(node.name):
+                errors.append(f"Line {node.lineno}: Defining forbidden class name {node.name!r} is not allowed.")
+            for kw in node.keywords:
+                if kw.arg == "metaclass":
+                    errors.append(f"Line {node.lineno}: Custom metaclasses are forbidden in FL script sandbox.")
+        elif isinstance(node, ast.arg):
+            if _is_forbidden_name(node.arg):
+                errors.append(f"Line {lineno}: Forbidden parameter name {node.arg!r}.")
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            for sym in node.names:
+                if _is_forbidden_name(sym):
+                    errors.append(f"Line {node.lineno}: Forbidden symbol {sym!r} in global/nonlocal declaration.")
         elif isinstance(node, ast.Name):
-            if node.id in FORBIDDEN_DUNDERS:
-                errors.append(f"Line {node.lineno}: Access to dunder symbol {node.id!r} is forbidden.")
+            if _is_forbidden_name(node.id):
+                errors.append(f"Line {node.lineno}: Reference to forbidden symbol {node.id!r} is not allowed.")
         elif isinstance(node, ast.Attribute):
             attr = node.attr
-            if attr in FORBIDDEN_DUNDERS or (attr.startswith("__") and attr.endswith("__")):
-                errors.append(f"Line {node.lineno}: Access to dunder attribute '.{attr}' is forbidden.")
+            if _is_forbidden_attr(attr):
+                errors.append(f"Line {node.lineno}: Access to forbidden attribute '.{attr}' is not allowed.")
         elif isinstance(node, ast.Subscript):
-            slc = node.slice
-            s_val = _extract_const_str(slc)
-            if s_val is not None and (s_val in FORBIDDEN_DUNDERS or (s_val.startswith("__") and s_val.endswith("__"))):
-                errors.append(f"Line {node.lineno}: Subscript access to dunder key {s_val!r} is forbidden.")
+            s_val = _extract_const_str(node.slice)
+            if s_val is not None and (
+                s_val in FORBIDDEN_DUNDERS
+                or s_val.startswith("__")
+                or s_val in _FORBIDDEN_ATTR_NAMES
+                or any(s_val.startswith(prefix) for prefix in _FORBIDDEN_ATTR_PREFIXES)
+            ):
+                errors.append(f"Line {node.lineno}: Subscript access to forbidden key {s_val!r} is not allowed.")
         elif isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name):
                 fname = node.func.id
                 if fname in FORBIDDEN_CALLS:
                     errors.append(f"Line {node.lineno}: Forbidden call to {fname!r}.")
-                elif fname == "getattr":
-                    if len(node.args) < 2:
-                        errors.append(f"Line {node.lineno}: Invalid getattr() call.")
-                    else:
-                        attr_lit = _extract_const_str(node.args[1])
-                        if attr_lit is None:
-                            errors.append(
-                                f"Line {node.lineno}: Dynamic getattr() attribute name is forbidden in sandbox."
-                            )
-                        elif attr_lit in FORBIDDEN_DUNDERS or (
-                            attr_lit.startswith("__") and attr_lit.endswith("__")
-                        ):
-                            errors.append(
-                                f"Line {node.lineno}: Forbidden getattr() access to dunder attribute {attr_lit!r}."
-                            )
-                elif fname == "type" and len(node.args) >= 3:
-                    errors.append(f"Line {node.lineno}: Dynamic 3-argument type() class creation is forbidden.")
             elif isinstance(node.func, ast.Attribute):
                 method_name = node.func.attr
-                if method_name in FORBIDDEN_CALLS:
+                if method_name in FORBIDDEN_CALLS or _is_forbidden_attr(method_name):
                     errors.append(f"Line {node.lineno}: Forbidden method call '.{method_name}()'.")
                 ctrl_kind = _CONTROL_METHOD_MAP.get(method_name.lower())
                 if ctrl_kind is not None:
@@ -1511,10 +1627,13 @@ def _safe_builtins(allowed_modules: dict[str, Any]) -> dict[str, Any]:
     ) -> Any:
         if level != 0:
             raise ImportError("Relative imports are disabled in sandbox")
-        root = name.split(".", 1)[0]
-        if root not in allowed_modules:
+        if "." in name or name not in allowed_modules:
             raise ImportError(f"Module {name!r} is not allowed in FL script sandbox")
-        return allowed_modules[root]
+        if fromlist:
+            for item in fromlist:
+                if not isinstance(item, str) or item == "*" or item.startswith("_"):
+                    raise ImportError(f"Import of {item!r} from {name!r} is disabled in sandbox")
+        return allowed_modules[name]
 
     def _noop_print(*_args: Any, **_kwargs: Any) -> None:
         # Never write to stdout from simulated scripts.
@@ -1567,18 +1686,53 @@ def _safe_builtins(allowed_modules: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _make_safe_math_module() -> types.ModuleType:
+    """Return a clean ``math`` module copy containing only public numeric callables & constants."""
+    mod = types.ModuleType("math")
+    for name in dir(math):
+        if name.startswith("_"):
+            continue
+        val = getattr(math, name)
+        if callable(val) or isinstance(val, (int, float)):
+            setattr(mod, name, val)
+    return mod
+
+
+class _SafeRandom:
+    """Safe wrapper around stdlib PRNG without exposing raw ``random.Random`` globals."""
+
+    def __init__(self, seed: Any = None) -> None:
+        rng = _stdlib_random.Random(seed)
+        self.seed = rng.seed
+        self.random = rng.random
+        self.uniform = rng.uniform
+        self.randint = rng.randint
+        self.randrange = rng.randrange
+        self.choice = rng.choice
+        self.choices = rng.choices
+        self.sample = rng.sample
+        self.shuffle = rng.shuffle
+        self.gauss = rng.gauss
+        self.triangular = rng.triangular
+        self.getrandbits = rng.getrandbits
+
+
 def _make_safe_random_module(seed: int = 12345) -> types.ModuleType:
     mod = types.ModuleType("random")
-    rng = _stdlib_random.Random(seed)
-    mod.Random = _stdlib_random.Random
+    rng = _SafeRandom(seed)
+    mod.Random = _SafeRandom
     mod.seed = rng.seed
     mod.random = rng.random
     mod.uniform = rng.uniform
     mod.randint = rng.randint
     mod.randrange = rng.randrange
     mod.choice = rng.choice
+    mod.choices = rng.choices
+    mod.sample = rng.sample
     mod.shuffle = rng.shuffle
     mod.gauss = rng.gauss
+    mod.triangular = rng.triangular
+    mod.getrandbits = rng.getrandbits
     return mod
 
 
@@ -1590,61 +1744,335 @@ def _make_safe_time_module() -> types.ModuleType:
     return mod
 
 
-def _default_pr_notes(ppq: int) -> list[dict[str, Any]]:
-    return [
-        {"midi": 60, "time": 0, "length": ppq, "velocity": 0.82},
-        {"midi": 63, "time": 0, "length": ppq, "velocity": 0.78},
-        {"midi": 67, "time": 0, "length": ppq, "velocity": 0.80},
-        {"midi": 70, "time": 0, "length": ppq, "velocity": 0.76},
-        {"midi": 65, "time": ppq * 2, "length": ppq, "velocity": 0.85},
-    ]
+def _clean_worker_env() -> dict[str, str]:
+    """Minimal environment for the isolated simulation subprocess (zero host secrets)."""
+    allowed = ("SYSTEMROOT", "WINDIR", "COMSPEC", "LANG", "LC_ALL", "LC_CTYPE")
+    env = {key: os.environ[key] for key in allowed if key in os.environ}
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
+    return env
 
 
-def simulate_piano_roll_script(
-    code: str,
-    *,
-    input_notes: list[dict[str, Any]] | None = None,
-    form_values: dict[str, Any] | None = None,
-    ppq: int = 96,
-) -> dict[str, Any]:
-    """Run an AST-validated Piano Roll script offline against a faithful mock ``flpianoroll``."""
-    validation = validate_fl_script(code, kind="piano_roll")
-    if not validation["ok"]:
+def _validate_sim_timeout(timeout_sec: float) -> float:
+    if (
+        isinstance(timeout_sec, bool)
+        or not isinstance(timeout_sec, (int, float))
+        or not math.isfinite(float(timeout_sec))
+        or not (0.1 <= float(timeout_sec) <= 30.0)
+    ):
+        raise ValueError(f"timeout_sec must be a finite number 0.1..30.0, got {timeout_sec!r}")
+    return float(timeout_sec)
+
+
+_SIM_WORKER_CODE = r'''
+import copy
+import inspect
+import io
+import json
+import math
+import random as _stdlib_random
+import sys
+import time as _stdlib_time
+import types
+
+_REAL_STDOUT = sys.stdout
+_REAL_STDIN = sys.stdin
+
+_MAX_SIM_NOTES = 4096
+_MAX_SIM_VOICES = 4096
+
+
+class _MockScriptDialog:
+    def __init__(self, title="", description="", form_values=None):
+        self.title = str(title)[:200]
+        self.description = str(description)[:400]
+        self._overrides = dict(form_values) if isinstance(form_values, dict) else {}
+        self._controls = []
+        self._values = {}
+
+    def _register(self, ctrl_type, name, default, **extra):
+        key = str(name)[:120]
+        val = self._overrides[key] if key in self._overrides else default
+        entry = {"name": key, "type": ctrl_type, "default": default, "value": val}
+        entry.update(extra)
+        if len(self._controls) < 256:
+            self._controls.append(entry)
+        self._values[key] = val
+
+    def AddInput(self, name, value=0.0):
+        self._register("float", name, float(value))
+
+    def AddInputKnob(self, name, value, min_val, max_val):
+        self._register("knob", name, float(value), min=float(min_val), max=float(max_val))
+
+    def AddInputKnobInt(self, name, value, min_val, max_val):
+        self._register("knob_int", name, int(value), min=int(min_val), max=int(max_val))
+
+    def AddInputCombo(self, name, value_list, value=0):
+        choices = (
+            [s.strip() for s in value_list.split(",")]
+            if isinstance(value_list, str)
+            else list(value_list)
+        )
+        self._register("combo", name, int(value), choices=choices)
+
+    def AddInputCheckbox(self, name, value=0):
+        self._register("checkbox", name, bool(value))
+
+    def AddInputText(self, name, value=""):
+        self._register("text", name, str(value))
+
+    def GetInputValue(self, name):
+        key = str(name)
+        if key in self._values:
+            return self._values[key]
+        if key in self._overrides:
+            return self._overrides[key]
+        raise KeyError(f"Unknown ScriptDialog control {key!r}")
+
+    addInput = AddInput
+    addInputKnob = AddInputKnob
+    addInputKnobInt = AddInputKnobInt
+    addInputCombo = AddInputCombo
+    addInputCheckbox = AddInputCheckbox
+    addInputText = AddInputText
+    getInputValue = GetInputValue
+
+    def snapshot_controls(self):
+        return copy.deepcopy(self._controls)
+
+
+class _MockPRNote:
+    def __init__(self):
+        self.number = 60
+        self.time = 0
+        self.length = 96
+        self.group = 0
+        self.pan = 0.5
+        self.velocity = 0.8
+        self.release = 0.5
+        self.color = 0
+        self.fcut = 0.5
+        self.fres = 0.5
+        self.pitchofs = 0
+        self.slide = False
+        self.porta = False
+        self.muted = False
+        self.selected = True
+        self.repeats = 0
+
+    def clone(self):
+        dup = _MockPRNote()
+        dup.number = self.number
+        dup.time = self.time
+        dup.length = self.length
+        dup.group = self.group
+        dup.pan = self.pan
+        dup.velocity = self.velocity
+        dup.release = self.release
+        dup.color = self.color
+        dup.fcut = self.fcut
+        dup.fres = self.fres
+        dup.pitchofs = self.pitchofs
+        dup.slide = self.slide
+        dup.porta = self.porta
+        dup.muted = self.muted
+        dup.selected = self.selected
+        dup.repeats = self.repeats
+        return dup
+
+    def to_dict(self):
         return {
-            "ok": False,
-            "error": "; ".join(validation["errors"]),
-            "validation": validation,
-            "input_count": 0,
-            "output_count": 0,
-            "output_notes": [],
-            "dialog_controls": [],
+            "midi": max(0, min(127, int(self.number))),
+            "time": max(0, int(self.time)),
+            "length": max(1, int(self.length)),
+            "velocity": round(max(0.0, min(1.0, float(self.velocity))), 4),
+            "pan": round(max(0.0, min(1.0, float(self.pan))), 4),
+            "color": max(0, min(15, int(self.color))),
+            "pitchofs": int(self.pitchofs),
+            "slide": bool(self.slide),
+            "porta": bool(self.porta),
+            "muted": bool(self.muted),
+            "selected": bool(self.selected),
         }
 
-    if isinstance(ppq, bool) or not isinstance(ppq, int) or not (24 <= ppq <= 960):
-        raise ValueError(f"ppq must be an integer 24..960, got {ppq!r}")
 
-    raw_notes = _default_pr_notes(ppq) if input_notes is None else list(input_notes)
-    pr_notes: list[_MockPRNote] = []
+class _MockPRScore:
+    def __init__(self, ppq=96, notes=None):
+        self.PPQ = int(ppq)
+        self.tsnum = 4
+        self.tsden = 4
+        self._notes = list(notes or [])
+
+    @property
+    def noteCount(self):
+        return len(self._notes)
+
+    @property
+    def length(self):
+        if not self._notes:
+            return 0
+        return max(int(n.time) + max(1, int(n.length)) for n in self._notes)
+
+    def getNote(self, index):
+        return self._notes[int(index)]
+
+    def addNote(self, note):
+        if len(self._notes) >= _MAX_SIM_NOTES:
+            raise RuntimeError(f"Simulation note cap exceeded ({_MAX_SIM_NOTES})")
+        self._notes.append(note)
+
+    def deleteNote(self, index):
+        del self._notes[int(index)]
+
+    def clearNotes(self, all_notes=False):
+        self._notes.clear()
+
+    clear = clearNotes
+
+
+class _SafeRandom:
+    def __init__(self, seed=None):
+        rng = _stdlib_random.Random(seed)
+        self.seed = rng.seed
+        self.random = rng.random
+        self.uniform = rng.uniform
+        self.randint = rng.randint
+        self.randrange = rng.randrange
+        self.choice = rng.choice
+        self.choices = rng.choices
+        self.sample = rng.sample
+        self.shuffle = rng.shuffle
+        self.gauss = rng.gauss
+        self.triangular = rng.triangular
+        self.getrandbits = rng.getrandbits
+
+
+def _make_safe_math():
+    mod = types.ModuleType("math")
+    for name in dir(math):
+        if name.startswith("_"):
+            continue
+        val = getattr(math, name)
+        if callable(val) or isinstance(val, (int, float)):
+            setattr(mod, name, val)
+    return mod
+
+
+def _make_safe_random(seed=12345):
+    mod = types.ModuleType("random")
+    rng = _SafeRandom(seed)
+    mod.Random = _SafeRandom
+    mod.seed = rng.seed
+    mod.random = rng.random
+    mod.uniform = rng.uniform
+    mod.randint = rng.randint
+    mod.randrange = rng.randrange
+    mod.choice = rng.choice
+    mod.choices = rng.choices
+    mod.sample = rng.sample
+    mod.shuffle = rng.shuffle
+    mod.gauss = rng.gauss
+    mod.triangular = rng.triangular
+    mod.getrandbits = rng.getrandbits
+    return mod
+
+
+def _make_safe_time():
+    mod = types.ModuleType("time")
+    mod.time = _stdlib_time.time
+    mod.monotonic = _stdlib_time.monotonic
+    mod.perf_counter = _stdlib_time.perf_counter
+    return mod
+
+
+def _safe_builtins(allowed_modules):
+    def _safe_import(name, globals_=None, locals_=None, fromlist=(), level=0):
+        if level != 0:
+            raise ImportError("Relative imports are disabled in sandbox")
+        if "." in name or name not in allowed_modules:
+            raise ImportError(f"Module {name!r} is not allowed in FL script sandbox")
+        if fromlist:
+            for item in fromlist:
+                if not isinstance(item, str) or item == "*" or item.startswith("_"):
+                    raise ImportError(f"Import of {item!r} from {name!r} is disabled in sandbox")
+        return allowed_modules[name]
+
+    def _noop_print(*_args, **_kwargs):
+        return None
+
+    return {
+        "__import__": _safe_import,
+        "abs": abs,
+        "all": all,
+        "any": any,
+        "bool": bool,
+        "chr": chr,
+        "dict": dict,
+        "divmod": divmod,
+        "enumerate": enumerate,
+        "filter": filter,
+        "float": float,
+        "id": id,
+        "int": int,
+        "isinstance": isinstance,
+        "len": len,
+        "list": list,
+        "map": map,
+        "max": max,
+        "min": min,
+        "ord": ord,
+        "pow": pow,
+        "print": _noop_print,
+        "range": range,
+        "reversed": reversed,
+        "round": round,
+        "set": set,
+        "slice": slice,
+        "sorted": sorted,
+        "str": str,
+        "sum": sum,
+        "tuple": tuple,
+        "zip": zip,
+        "Exception": Exception,
+        "ValueError": ValueError,
+        "TypeError": TypeError,
+        "IndexError": IndexError,
+        "KeyError": KeyError,
+        "RuntimeError": RuntimeError,
+        "StopIteration": StopIteration,
+        "ZeroDivisionError": ZeroDivisionError,
+        "True": True,
+        "False": False,
+        "None": None,
+    }
+
+
+def _run_piano_roll(req):
+    code = req["code"]
+    ppq = int(req["ppq"])
+    form_values = req.get("form_values")
+    raw_notes = req["input_notes"]
+
+    pr_notes = []
     for item in raw_notes:
-        if not isinstance(item, dict):
-            raise ValueError("Each input note must be a dict")
         n = _MockPRNote()
-        n.number = max(0, min(127, int(item.get("midi", item.get("number", 60)))))
-        n.time = max(0, int(item.get("time", 0)))
-        n.length = max(1, int(item.get("length", ppq)))
-        n.velocity = max(0.0, min(1.0, float(item.get("velocity", 0.8))))
-        n.pan = max(0.0, min(1.0, float(item.get("pan", 0.5))))
-        n.color = max(0, min(15, int(item.get("color", 0))))
-        n.slide = bool(item.get("slide", False))
-        n.porta = bool(item.get("porta", False))
-        n.muted = bool(item.get("muted", False))
-        n.selected = bool(item.get("selected", True))
+        n.number = item["midi"]
+        n.time = item["time"]
+        n.length = item["length"]
+        n.velocity = item["velocity"]
+        n.pan = item["pan"]
+        n.color = item["color"]
+        n.slide = item["slide"]
+        n.porta = item["porta"]
+        n.muted = item["muted"]
+        n.selected = item["selected"]
         pr_notes.append(n)
 
     score = _MockPRScore(ppq=ppq, notes=pr_notes)
-    dialogs: list[_MockScriptDialog] = []
+    dialogs = []
 
-    def _dialog_factory(title: str = "", description: str = "") -> _MockScriptDialog:
+    def _dialog_factory(title="", description=""):
         dlg = _MockScriptDialog(title, description, form_values=form_values)
         dialogs.append(dlg)
         return dlg
@@ -1654,19 +2082,19 @@ def simulate_piano_roll_script(
     flp_mod.ScriptDialog = _dialog_factory
     flp_mod.score = score
 
-    allowed_mods: dict[str, Any] = {
-        "math": math,
-        "random": _make_safe_random_module(),
-        "time": _make_safe_time_module(),
+    allowed_mods = {
+        "math": _make_safe_math(),
+        "random": _make_safe_random(),
+        "time": _make_safe_time(),
         "flpianoroll": flp_mod,
     }
-    env: dict[str, Any] = {"__builtins__": _safe_builtins(allowed_mods)}
+    env = {"__builtins__": _safe_builtins(allowed_mods)}
 
     try:
         compiled = compile(code, "<fl_piano_roll_script>", "exec")
-        exec(compiled, env, env)  # noqa: S102 — gated by strict AST sandbox above
+        exec(compiled, env, env)
 
-        form: _MockScriptDialog | None = None
+        form = None
         if callable(env.get("createDialog")):
             res_dlg = env["createDialog"]()
             if isinstance(res_dlg, _MockScriptDialog):
@@ -1680,7 +2108,7 @@ def simulate_piano_roll_script(
             apply_fn()
         else:
             apply_fn(form)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         return {
             "ok": False,
             "error": f"{type(exc).__name__}: {exc}",
@@ -1702,70 +2130,44 @@ def simulate_piano_roll_script(
     }
 
 
-def _default_vfx_voices() -> list[dict[str, Any]]:
-    return [
-        {"note": 60, "velocity": 0.85, "pan": 0.0, "finePitch": 0.0, "length": 12},
-        {"note": 63, "velocity": 0.80, "pan": 0.0, "finePitch": 0.0, "length": 12},
-        {"note": 67, "velocity": 0.78, "pan": 0.0, "finePitch": 0.0, "length": 12},
-    ]
+def _run_vfx(req):
+    code = req["code"]
+    ticks = int(req["ticks"])
+    form_values = req.get("form_values")
+    raw_voices = req["trigger_voices"]
 
-
-def simulate_vfx_script(
-    code: str,
-    *,
-    trigger_voices: list[dict[str, Any]] | None = None,
-    form_values: dict[str, Any] | None = None,
-    ticks: int = 16,
-) -> dict[str, Any]:
-    """Run an AST-validated Patcher VFX script offline against a faithful mock ``vfx`` runtime."""
-    validation = validate_fl_script(code, kind="vfx")
-    if not validation["ok"]:
-        return {
-            "ok": False,
-            "error": "; ".join(validation["errors"]),
-            "validation": validation,
-            "input_voices": [],
-            "emitted_voices": [],
-            "emitted_count": 0,
-            "dialog_controls": [],
-        }
-
-    if isinstance(ticks, bool) or not isinstance(ticks, int) or not (1 <= ticks <= 2048):
-        raise ValueError(f"ticks must be an integer 1..2048, got {ticks!r}")
-
-    raw_voices = _default_vfx_voices() if trigger_voices is None else list(trigger_voices)
-    emitted_log: list[dict[str, Any]] = []
-    dialogs: list[_MockScriptDialog] = []
+    emitted_log = []
+    dialogs = []
 
     class _MockVfxContext:
-        def __init__(self) -> None:
-            self.ticks: int = 0
-            self.PPQ: int = 96
-            self.tempo: float = 128.0
-            self.isPlaying: bool = True
-            self.form: _MockScriptDialog = _MockScriptDialog("VFX", "", form_values=form_values)
-            self.voices: list[Any] = []
+        def __init__(self):
+            self.ticks = 0
+            self.PPQ = 96
+            self.tempo = 128.0
+            self.isPlaying = True
+            self.form = _MockScriptDialog("VFX", "", form_values=form_values)
+            self.voices = []
 
     ctx = _MockVfxContext()
 
     class _MockVoice:
-        def __init__(self, incoming_voice: Any = None) -> None:
-            self.note: int = 60
-            self.velocity: float = 0.8
-            self.pan: float = 0.0
-            self.finePitch: float = 0.0
-            self.fcut: float = 0.0
-            self.fres: float = 0.0
-            self.color: int = 0
-            self.length: int = 8
-            self.output: int = 0
-            self.parentVoice: Any = incoming_voice
-            self._triggered: bool = False
-            self._released: bool = False
+        def __init__(self, incoming_voice=None):
+            self.note = 60
+            self.velocity = 0.8
+            self.pan = 0.0
+            self.finePitch = 0.0
+            self.fcut = 0.0
+            self.fres = 0.0
+            self.color = 0
+            self.length = 8
+            self.output = 0
+            self.parentVoice = incoming_voice
+            self._triggered = False
+            self._released = False
             if incoming_voice is not None:
                 self.copyFrom(incoming_voice)
 
-        def copyFrom(self, other: Any) -> None:  # noqa: N802
+        def copyFrom(self, other):
             self.note = int(getattr(other, "note", 60))
             self.velocity = float(getattr(other, "velocity", 0.8))
             self.pan = float(getattr(other, "pan", 0.0))
@@ -1776,7 +2178,7 @@ def simulate_vfx_script(
             self.length = int(getattr(other, "length", 8))
             self.output = int(getattr(other, "output", 0))
 
-        def trigger(self) -> None:
+        def trigger(self):
             if len(emitted_log) >= _MAX_SIM_VOICES:
                 raise RuntimeError(f"Simulation voice cap exceeded ({_MAX_SIM_VOICES})")
             self._triggered = True
@@ -1794,12 +2196,12 @@ def simulate_vfx_script(
                 "output": int(self.output),
             })
 
-        def release(self) -> None:
+        def release(self):
             self._released = True
             if self in ctx.voices:
                 ctx.voices.remove(self)
 
-    def _dialog_factory(title: str = "", description: str = "") -> _MockScriptDialog:
+    def _dialog_factory(title="", description=""):
         dlg = _MockScriptDialog(title, description, form_values=form_values)
         dialogs.append(dlg)
         return dlg
@@ -1811,29 +2213,27 @@ def simulate_vfx_script(
     vfx_mod.addOutputController = lambda *_a, **_kw: None
     vfx_mod.setOutputController = lambda *_a, **_kw: None
 
-    allowed_mods: dict[str, Any] = {
-        "math": math,
-        "random": _make_safe_random_module(),
-        "time": _make_safe_time_module(),
+    allowed_mods = {
+        "math": _make_safe_math(),
+        "random": _make_safe_random(),
+        "time": _make_safe_time(),
         "vfx": vfx_mod,
         "flfx": vfx_mod,
         "flvfx": vfx_mod,
     }
-    env: dict[str, Any] = {"__builtins__": _safe_builtins(allowed_mods)}
+    env = {"__builtins__": _safe_builtins(allowed_mods)}
 
-    incoming_objects: list[tuple[_MockVoice, int, int]] = []
-    normalized_inputs: list[dict[str, Any]] = []
+    incoming_objects = []
+    normalized_inputs = []
     for raw in raw_voices:
-        if not isinstance(raw, dict):
-            raise ValueError("Each trigger voice must be a dict")
         v = _MockVoice()
-        v.note = max(0, min(127, int(raw.get("note", raw.get("midi", 60)))))
-        v.velocity = max(0.0, min(1.0, float(raw.get("velocity", 0.8))))
-        v.pan = max(-1.0, min(1.0, float(raw.get("pan", 0.0))))
-        v.finePitch = float(raw.get("finePitch", 0.0))
-        v.color = int(raw.get("color", 0))
-        v.length = max(1, int(raw.get("length", 8)))
-        start_tick = max(0, int(raw.get("tick", 0)))
+        v.note = raw["note"]
+        v.velocity = raw["velocity"]
+        v.pan = raw["pan"]
+        v.finePitch = raw["finePitch"]
+        v.color = raw["color"]
+        v.length = raw["length"]
+        start_tick = raw["tick"]
         end_tick = start_tick + v.length
         incoming_objects.append((v, start_tick, end_tick))
         normalized_inputs.append({
@@ -1846,7 +2246,7 @@ def simulate_vfx_script(
 
     try:
         compiled = compile(code, "<fl_vfx_script>", "exec")
-        exec(compiled, env, env)  # noqa: S102 — gated by strict AST sandbox above
+        exec(compiled, env, env)
 
         if callable(env.get("createDialog")):
             res_dlg = env["createDialog"]()
@@ -1872,13 +2272,12 @@ def simulate_vfx_script(
                     if end_tick == current_tick:
                         on_release(voice_obj)
 
-        # Cleanly release any still-held voices at end of simulation window.
         if callable(on_release):
             ctx.ticks = ticks
             for voice_obj, _st_tick, end_tick in incoming_objects:
                 if end_tick >= ticks:
                     on_release(voice_obj)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         return {
             "ok": False,
             "error": f"{type(exc).__name__}: {exc}",
@@ -1896,6 +2295,238 @@ def simulate_vfx_script(
         "emitted_count": len(emitted_log),
         "dialog_controls": ctx.form.snapshot_controls(),
     }
+
+
+def _main():
+    req = json.loads(_REAL_STDIN.read())
+    sys.stdout = io.StringIO()
+    if req.get("mode") == "piano_roll":
+        res = _run_piano_roll(req)
+    elif req.get("mode") == "vfx":
+        res = _run_vfx(req)
+    else:
+        res = {"ok": False, "error": f"Unknown simulation mode: {req.get('mode')!r}"}
+    _REAL_STDOUT.write(json.dumps(res, ensure_ascii=False))
+    _REAL_STDOUT.flush()
+
+
+_main()
+'''
+
+
+def _run_isolated_simulation(payload: dict[str, Any], *, timeout_sec: float) -> dict[str, Any]:
+    """Execute a validated script simulation inside an isolated ``python -I`` subprocess."""
+    encoded = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    proc = subprocess.run(
+        [sys.executable, "-I", "-c", _SIM_WORKER_CODE],
+        input=encoded,
+        capture_output=True,
+        env=_clean_worker_env(),
+        timeout=timeout_sec,
+        check=False,
+    )
+    if len(proc.stdout) > _MAX_WORKER_STDOUT_BYTES:
+        raise RuntimeError("Simulation worker output exceeded size limit")
+    if proc.returncode != 0:
+        stderr_msg = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"Simulation worker exited with code {proc.returncode}: {stderr_msg[:300]}")
+    try:
+        parsed = json.loads(proc.stdout.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise RuntimeError(f"Simulation worker returned invalid JSON: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise RuntimeError("Simulation worker returned non-dict payload")
+    return parsed
+
+
+def _default_pr_notes(ppq: int) -> list[dict[str, Any]]:
+    return [
+        {"midi": 60, "time": 0, "length": ppq, "velocity": 0.82},
+        {"midi": 63, "time": 0, "length": ppq, "velocity": 0.78},
+        {"midi": 67, "time": 0, "length": ppq, "velocity": 0.80},
+        {"midi": 70, "time": 0, "length": ppq, "velocity": 0.76},
+        {"midi": 65, "time": ppq * 2, "length": ppq, "velocity": 0.85},
+    ]
+
+
+def simulate_piano_roll_script(
+    code: str,
+    *,
+    input_notes: list[dict[str, Any]] | None = None,
+    form_values: dict[str, Any] | None = None,
+    ppq: int = 96,
+    timeout_sec: float = _SIM_TIMEOUT_SEC,
+) -> dict[str, Any]:
+    """Run an AST-validated Piano Roll script offline in an isolated subprocess."""
+    validation = validate_fl_script(code, kind="piano_roll")
+    if not validation["ok"]:
+        return {
+            "ok": False,
+            "error": "; ".join(validation["errors"]),
+            "validation": validation,
+            "input_count": 0,
+            "output_count": 0,
+            "output_notes": [],
+            "dialog_controls": [],
+        }
+
+    if isinstance(ppq, bool) or not isinstance(ppq, int) or not (24 <= ppq <= 960):
+        raise ValueError(f"ppq must be an integer 24..960, got {ppq!r}")
+    if form_values is not None and not isinstance(form_values, dict):
+        raise ValueError("form_values must be a dict or None")
+    timeout = _validate_sim_timeout(timeout_sec)
+
+    raw_notes = _default_pr_notes(ppq) if input_notes is None else list(input_notes)
+    if len(raw_notes) > _MAX_SIM_NOTES:
+        raise ValueError(f"input_notes exceeds maximum allowed count ({_MAX_SIM_NOTES})")
+
+    normalized_notes: list[dict[str, Any]] = []
+    for item in raw_notes:
+        if not isinstance(item, dict):
+            raise ValueError("Each input note must be a dict")
+        normalized_notes.append({
+            "midi": max(0, min(127, int(item.get("midi", item.get("number", 60))))),
+            "time": max(0, int(item.get("time", 0))),
+            "length": max(1, int(item.get("length", ppq))),
+            "velocity": max(0.0, min(1.0, float(item.get("velocity", 0.8)))),
+            "pan": max(0.0, min(1.0, float(item.get("pan", 0.5)))),
+            "color": max(0, min(15, int(item.get("color", 0)))),
+            "slide": bool(item.get("slide", False)),
+            "porta": bool(item.get("porta", False)),
+            "muted": bool(item.get("muted", False)),
+            "selected": bool(item.get("selected", True)),
+        })
+
+    try:
+        return _run_isolated_simulation(
+            {
+                "mode": "piano_roll",
+                "code": code,
+                "ppq": ppq,
+                "input_notes": normalized_notes,
+                "form_values": form_values,
+            },
+            timeout_sec=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return {
+            "ok": False,
+            "error": f"Simulation timed out after {timeout:.1f}s (infinite loop or excessive computation).",
+            "timed_out": True,
+            "input_count": len(normalized_notes),
+            "output_count": 0,
+            "output_notes": [],
+            "dialog_controls": [],
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "ok": False,
+            "error": f"{type(exc).__name__}: {exc}",
+            "input_count": len(normalized_notes),
+            "output_count": 0,
+            "output_notes": [],
+            "dialog_controls": [],
+        }
+
+
+def _default_vfx_voices() -> list[dict[str, Any]]:
+    return [
+        {"note": 60, "velocity": 0.85, "pan": 0.0, "finePitch": 0.0, "length": 12},
+        {"note": 63, "velocity": 0.80, "pan": 0.0, "finePitch": 0.0, "length": 12},
+        {"note": 67, "velocity": 0.78, "pan": 0.0, "finePitch": 0.0, "length": 12},
+    ]
+
+
+def simulate_vfx_script(
+    code: str,
+    *,
+    trigger_voices: list[dict[str, Any]] | None = None,
+    form_values: dict[str, Any] | None = None,
+    ticks: int = 16,
+    timeout_sec: float = _SIM_TIMEOUT_SEC,
+) -> dict[str, Any]:
+    """Run an AST-validated Patcher VFX script offline in an isolated subprocess."""
+    validation = validate_fl_script(code, kind="vfx")
+    if not validation["ok"]:
+        return {
+            "ok": False,
+            "error": "; ".join(validation["errors"]),
+            "validation": validation,
+            "input_voices": [],
+            "emitted_voices": [],
+            "emitted_count": 0,
+            "dialog_controls": [],
+        }
+
+    if isinstance(ticks, bool) or not isinstance(ticks, int) or not (1 <= ticks <= 2048):
+        raise ValueError(f"ticks must be an integer 1..2048, got {ticks!r}")
+    if form_values is not None and not isinstance(form_values, dict):
+        raise ValueError("form_values must be a dict or None")
+    timeout = _validate_sim_timeout(timeout_sec)
+
+    raw_voices = _default_vfx_voices() if trigger_voices is None else list(trigger_voices)
+    if len(raw_voices) > _MAX_SIM_VOICES:
+        raise ValueError(f"trigger_voices exceeds maximum allowed count ({_MAX_SIM_VOICES})")
+
+    normalized_voices: list[dict[str, Any]] = []
+    normalized_inputs: list[dict[str, Any]] = []
+    for raw in raw_voices:
+        if not isinstance(raw, dict):
+            raise ValueError("Each trigger voice must be a dict")
+        note_num = max(0, min(127, int(raw.get("note", raw.get("midi", 60)))))
+        vel = max(0.0, min(1.0, float(raw.get("velocity", 0.8))))
+        pan = max(-1.0, min(1.0, float(raw.get("pan", 0.0))))
+        fine_pitch = float(raw.get("finePitch", 0.0))
+        color = int(raw.get("color", 0))
+        length = max(1, int(raw.get("length", 8)))
+        start_tick = max(0, int(raw.get("tick", 0)))
+        normalized_voices.append({
+            "tick": start_tick,
+            "note": note_num,
+            "velocity": vel,
+            "pan": pan,
+            "finePitch": fine_pitch,
+            "color": color,
+            "length": length,
+        })
+        normalized_inputs.append({
+            "tick": start_tick,
+            "note": note_num,
+            "velocity": round(vel, 4),
+            "pan": round(pan, 4),
+            "length": length,
+        })
+
+    try:
+        return _run_isolated_simulation(
+            {
+                "mode": "vfx",
+                "code": code,
+                "ticks": ticks,
+                "trigger_voices": normalized_voices,
+                "form_values": form_values,
+            },
+            timeout_sec=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return {
+            "ok": False,
+            "error": f"Simulation timed out after {timeout:.1f}s (infinite loop or excessive computation).",
+            "timed_out": True,
+            "input_voices": normalized_inputs,
+            "emitted_voices": [],
+            "emitted_count": 0,
+            "dialog_controls": [],
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "ok": False,
+            "error": f"{type(exc).__name__}: {exc}",
+            "input_voices": normalized_inputs,
+            "emitted_voices": [],
+            "emitted_count": 0,
+            "dialog_controls": [],
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -1933,7 +2564,7 @@ def _sanitize_script_filename(name: str) -> str:
     stem = stem.strip(" .")
     if not stem or ".." in stem:
         raise ValueError(f"Script name has an empty or invalid stem: {name!r}")
-    if stem.casefold() in _WIN_RESERVED_STEMS:
+    if stem.split(".", 1)[0].casefold() in _WIN_RESERVED_STEMS:
         raise ValueError(f"Script name {name!r} conflicts with a reserved OS device name.")
 
     filename = f"{stem}.pyscript"
@@ -2059,10 +2690,16 @@ def list_installed_fl_scripts(
 
     directories: dict[str, str] = {}
     scripts: list[dict[str, Any]] = []
+    seen_dirs: set[str] = set()
+    seen_paths: set[str] = set()
     for k in kinds_to_scan:
         raw_dir = Path(target_dir) if target_dir is not None else default_scripts_dir(k)
         guarded_dir = path_guard.guard_path(raw_dir, mode="read", purpose="script directory", allow_missing=True)
         directories[k] = str(guarded_dir)
+        dir_key = os.path.normcase(os.path.normpath(str(guarded_dir)))
+        if dir_key in seen_dirs:
+            continue
+        seen_dirs.add(dir_key)
         if not guarded_dir.is_dir():
             continue
         for entry in sorted(guarded_dir.iterdir(), key=lambda p: p.name.casefold()):
@@ -2070,6 +2707,10 @@ def list_installed_fl_scripts(
                 continue
             if entry.suffix.lower() not in (".pyscript", ".py"):
                 continue
+            entry_key = os.path.normcase(os.path.normpath(str(entry)))
+            if entry_key in seen_paths:
+                continue
+            seen_paths.add(entry_key)
             try:
                 size = entry.stat().st_size
             except OSError:
@@ -2095,6 +2736,7 @@ __all__ = [
     "FORBIDDEN_CALLS",
     "FORBIDDEN_DUNDERS",
     "FORBIDDEN_IMPORTS",
+    "FORBIDDEN_NAMES",
     "VALID_KINDS",
     "default_scripts_dir",
     "generate_fl_script",

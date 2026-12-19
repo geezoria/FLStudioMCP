@@ -15,6 +15,7 @@ import inspect
 import json
 import logging
 import os
+import socket
 import sys
 import threading
 from pathlib import Path
@@ -648,6 +649,15 @@ def _validate_http_binding(host: str, port: int, *, allow_remote: bool) -> tuple
     return clean_host, port
 
 
+def _resolve_ephemeral_http_port(host: str) -> int:
+    """Resolve an available local TCP port when ``port == 0`` is requested."""
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    bind_host = "127.0.0.1" if host == "localhost" else host
+    with socket.socket(family, socket.SOCK_STREAM) as sock:
+        sock.bind((bind_host, 0))
+        return int(sock.getsockname()[1])
+
+
 def main(
     *,
     transport: str = "stdio",
@@ -667,9 +677,13 @@ def main(
 
     clean_host = DEFAULT_HTTP_HOST
     clean_port = DEFAULT_HTTP_PORT
+    fmt_host = DEFAULT_HTTP_HOST
     auth_cfg: dict[str, Any] | None = None
+    ephemeral_token_path: Path | None = None
     if norm_transport == "streamable-http":
         clean_host, clean_port = _validate_http_binding(host, port, allow_remote=allow_remote)
+        if clean_port == 0:
+            clean_port = _resolve_ephemeral_http_port(clean_host)
         auth_cfg = http_auth.resolve_http_auth(
             host=clean_host,
             port=clean_port,
@@ -677,28 +691,45 @@ def main(
             allow_remote=allow_remote,
             allow_insecure_no_auth=allow_insecure_no_auth,
         )
+        fmt_host = http_auth.format_host_for_url(clean_host)
         if allow_remote and clean_host.casefold() not in LOOPBACK_HOSTS:
             log.warning(
                 "Binding Streamable HTTP MCP server to non-loopback host %s:%d (--allow-remote)",
-                clean_host,
+                fmt_host,
                 clean_port,
             )
         if auth_cfg["auto_generated"]:
+            fp = auth_cfg["token_sha256_prefix"]
             log.warning(
-                "Remote Streamable HTTP bearer auth auto-enabled with ephemeral token: %s "
-                "(set %s for a persistent token)",
-                auth_cfg["token"],
+                "Remote Streamable HTTP bearer auth auto-enabled "
+                "(token_sha256_prefix=%s; set %s for a persistent token)",
+                fp,
                 http_auth.HTTP_TOKEN_ENV,
             )
+            if sys.stderr.isatty():
+                sys.stderr.write(
+                    f"fLMCP ephemeral Streamable HTTP bearer token (sha256:{fp}): "
+                    f"{auth_cfg['token']}\n"
+                )
+                sys.stderr.flush()
+            else:
+                ephemeral_token_path = http_auth.write_ephemeral_token_file(str(auth_cfg["token"]))
+                auth_cfg["token_file"] = str(ephemeral_token_path)
+                log.info(
+                    "Ephemeral Streamable HTTP bearer token written to %s (mode 0600, sha256=%s)",
+                    ephemeral_token_path,
+                    fp,
+                )
         elif auth_cfg["auth_enabled"]:
             log.info(
-                "Streamable HTTP bearer authentication enabled (source=%s)",
+                "Streamable HTTP bearer authentication enabled (source=%s, token_sha256_prefix=%s)",
                 auth_cfg["token_source"],
+                auth_cfg["token_sha256_prefix"],
             )
         elif allow_remote and allow_insecure_no_auth:
             log.warning(
                 "Streamable HTTP authentication explicitly disabled via allow_insecure_no_auth=True on %s:%d",
-                clean_host,
+                fmt_host,
                 clean_port,
             )
 
@@ -718,7 +749,7 @@ def main(
 
         def _run_app() -> None:
             if norm_transport == "streamable-http":
-                log.info("Starting fLMCP Streamable HTTP server on http://%s:%d/mcp", clean_host, clean_port)
+                log.info("Starting fLMCP Streamable HTTP server on http://%s:%d/mcp", fmt_host, clean_port)
                 app.run(transport="streamable-http", host=clean_host, port=clean_port)
             else:
                 app.run()
@@ -735,6 +766,11 @@ def main(
         else:
             _run_app()
     finally:
+        if ephemeral_token_path is not None:
+            try:
+                ephemeral_token_path.unlink(missing_ok=True)
+            except OSError:
+                log.debug("Could not unlink ephemeral token file %s", ephemeral_token_path, exc_info=True)
         if set_default_persist:
             os.environ.pop(state_store.PERSIST_STATE_ENV, None)
 

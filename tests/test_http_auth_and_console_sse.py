@@ -81,28 +81,33 @@ def test_static_bearer_token_verifier_validation_and_constant_time():
 
 
 def test_build_transport_security_hosts_ipv6_and_env(monkeypatch):
-    monkeypatch.setenv(http_auth.ALLOWED_HOSTS_ENV, "studio.ts.net, daw.local:9999")
+    monkeypatch.setenv(http_auth.ALLOWED_HOSTS_ENV, "Studio.ts.net, DAW.Local:9999, 2001:DB8::1")
     ts = http_auth.build_transport_security(
         "100.64.0.42",
         8765,
-        extra_allowed_hosts=["mixing-mac.tailnet.ts.net"],
+        extra_allowed_hosts=["Mixing-Mac.Tailnet.ts.net", "[FD7A:115C:A1E0::2]:9443"],
     )
     assert ts.enable_dns_rebinding_protection is True
     assert "127.0.0.1:8765" in ts.allowed_hosts
     assert "localhost:8765" in ts.allowed_hosts
     assert "[::1]:8765" in ts.allowed_hosts
     assert "100.64.0.42:8765" in ts.allowed_hosts
+    # Lowercased DNS hostnames & IPv6 hex (fixes RFC Host normalization 421s)
     assert "mixing-mac.tailnet.ts.net:8765" in ts.allowed_hosts
     assert "studio.ts.net:8765" in ts.allowed_hosts
     assert "daw.local:9999" in ts.allowed_hosts
+    assert "[2001:db8::1]:8765" in ts.allowed_hosts
+    assert "[fd7a:115c:a1e0::2]:9443" in ts.allowed_hosts
     assert "http://100.64.0.42:8765" in ts.allowed_origins
     assert "https://studio.ts.net:8765" in ts.allowed_origins
+    assert "http://[2001:db8::1]:8765" in ts.allowed_origins
+    # Zero wildcard ':*' entries ever emitted
+    assert all(not h.endswith(":*") for h in ts.allowed_hosts)
+    assert all(not o.endswith(":*") for o in ts.allowed_origins)
 
-    # Ephemeral port=0 uses wildcard port pattern supported by MCP TransportSecurityMiddleware
-    ts0 = http_auth.build_transport_security("::1", 0)
-    assert ts0.enable_dns_rebinding_protection is True
-    assert "127.0.0.1:*" in ts0.allowed_hosts
-    assert "[::1]:*" in ts0.allowed_hosts
+    # [SEC-M1] Ephemeral port=0 MUST be rejected (never emit 127.0.0.1:* wildcards)
+    with pytest.raises(ValueError, match="1..65535"):
+        http_auth.build_transport_security("::1", 0)
 
 
 def test_resolve_http_auth_precedence_and_fail_closed_remote(monkeypatch):
@@ -545,5 +550,336 @@ def test_collect_console_state_includes_meters_and_transport(monkeypatch):
         assert snap["meters"]["peak_l"] == -0.8
         assert snap["meters"]["peak_r"] == -0.8
         assert snap["meters"]["correlation"] == 0.72
+    finally:
+        session_console.clear_telemetry()
+
+
+# ---------------------------------------------------------------------------
+# 4. Wave 1 Audit Adversarial Security & Reliability Regression Tests (WF-P4)
+# ---------------------------------------------------------------------------
+
+
+def test_http_auth_m1_host_validation_no_wildcard_and_l4_empty_env_token(monkeypatch):
+    from mcp.server.transport_security import TransportSecurityMiddleware
+
+    monkeypatch.delenv(http_auth.ALLOWED_HOSTS_ENV, raising=False)
+    monkeypatch.delenv(http_auth.HTTP_TOKEN_ENV, raising=False)
+
+    # [SEC-M1] Malicious characters rejected in host and extra_allowed_hosts
+    bad_hosts = [
+        "127.0.0.1:80@evil.com",
+        "evil.com/path",
+        "evil.com?x=1",
+        "evil.com#frag",
+        "127.0.0.1:*",
+        "*.local",
+        "good.local evil.com",
+        "good.local\r\nX-Injected: 1",
+        "good.local\x00",
+        "good.local\x7f",
+        "[not-ipv6]",
+        "2001:db8:::1",
+        "999.999.999.999",
+    ]
+    for bad in bad_hosts:
+        with pytest.raises(ValueError):
+            http_auth.build_transport_security(bad, 8765)
+        with pytest.raises(ValueError):
+            http_auth.build_transport_security("127.0.0.1", 8765, extra_allowed_hosts=[bad])
+
+    # [SEC-M1] TransportSecurityMiddleware rejects 127.0.0.1:80@evil.com and accepts lowercased host
+    ts = http_auth.build_transport_security("StudioPC.Local", 8765)
+    mw = TransportSecurityMiddleware(ts)
+    assert mw._validate_host("studiopc.local:8765") is True
+    assert mw._validate_host("127.0.0.1:80@evil.com") is False
+    assert mw._validate_host("localhost:80@evil.com") is False
+
+    # [SEC-L4] Empty / whitespace FLMCP_HTTP_TOKEN fails closed (raises ValueError!)
+    for empty_val in ("", "   ", "\t\n"):
+        monkeypatch.setenv(http_auth.HTTP_TOKEN_ENV, empty_val)
+        with pytest.raises(ValueError, match=http_auth.HTTP_TOKEN_ENV):
+            http_auth.resolve_http_auth(host="127.0.0.1", port=8765, allow_remote=False)
+
+
+def test_server_h7_no_cleartext_token_in_logs_and_l4_ipv6_brackets(monkeypatch, caplog, capsys):
+    import logging
+
+    class _FakeApp:
+        def run(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+    captured_cfg: list[dict[str, Any]] = []
+    real_resolve = http_auth.resolve_http_auth
+
+    def _spy_resolve(**kwargs: Any) -> dict[str, Any]:
+        res = real_resolve(**kwargs)
+        captured_cfg.append(res)
+        return res
+
+    monkeypatch.delenv(http_auth.HTTP_TOKEN_ENV, raising=False)
+    monkeypatch.setattr(http_auth, "resolve_http_auth", _spy_resolve)
+    monkeypatch.setattr(server, "build_app", lambda **kw: _FakeApp())
+    monkeypatch.setattr(server.sys, "platform", "linux")
+
+    # 1. Non-TTY remote bind: NEVER logs raw token; logs sha256 fingerprint + cleans up 0600 file!
+    monkeypatch.setattr(server.sys.stderr, "isatty", lambda: False)
+    with caplog.at_level(logging.DEBUG, logger="fl_studio_mcp"):
+        caplog.clear()
+        server.main(transport="streamable-http", host="0.0.0.0", port=8912, allow_remote=True)
+
+    assert len(captured_cfg) == 1
+    raw_token = captured_cfg[0]["token"]
+    fp = captured_cfg[0]["token_sha256_prefix"]
+    assert raw_token and fp and len(fp) == 12
+    all_log_text = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert raw_token not in all_log_text, "Raw bearer token leaked into logging!"
+    assert fp in all_log_text
+    # Ephemeral token file was created and cleaned up on exit
+    tok_file = captured_cfg[0].get("token_file")
+    assert tok_file and not Path(tok_file).exists()
+
+    # 2. TTY remote bind: writes ephemeral notice directly to sys.stderr (still ZERO token in logging!)
+    monkeypatch.setattr(server.sys.stderr, "isatty", lambda: True)
+    with caplog.at_level(logging.DEBUG, logger="fl_studio_mcp"):
+        caplog.clear()
+        capsys.readouterr()
+        server.main(transport="streamable-http", host="0.0.0.0", port=8913, allow_remote=True)
+
+    raw_token2 = captured_cfg[1]["token"]
+    fp2 = captured_cfg[1]["token_sha256_prefix"]
+    log_text2 = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert raw_token2 not in log_text2
+    assert fp2 in log_text2
+    stderr_out = capsys.readouterr().err
+    assert raw_token2 in stderr_out
+
+    # 3. [SEC-L4] IPv6 host formatted with RFC 3986 brackets in startup log
+    with caplog.at_level(logging.INFO, logger="fl_studio_mcp"):
+        caplog.clear()
+        server.main(transport="streamable-http", host="::1", port=9001, allow_remote=False)
+    ipv6_logs = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert "http://[::1]:9001/mcp" in ipv6_logs
+
+
+def test_console_h7_log_scrubbing_and_httponly_cookie_sse_auth(caplog):
+    import logging
+
+    # Direct scrubber checks
+    scrubbed = console_server._scrub_http_log_message(
+        '"GET /api/events?token=superSecretToken123&project_path=a.flp HTTP/1.1"\r\nFAKE_LOG\x7f'
+    )
+    assert "superSecretToken123" not in scrubbed
+    assert "token=[REDACTED]" in scrubbed
+    assert "\r" not in scrubbed and "\n" not in scrubbed and "\x7f" not in scrubbed
+
+    with console_server.ConsoleServer(port=0, state_provider=lambda _pp: _make_state()) as srv:
+        # 1. GET / sets HttpOnly; SameSite=Strict; Path=/api/events cookie & enables sseCookieAuth
+        st_root, hdrs_root, body_root = _http_req(srv.url)
+        assert st_root == 200
+        set_cookie = hdrs_root.get("set-cookie", "")
+        assert f"{console_server.SSE_TOKEN_COOKIE}=" in set_cookie
+        assert "HttpOnly" in set_cookie
+        assert "SameSite=Strict" in set_cookie
+        assert f"Path={console_server.SSE_EVENTS_PATH}" in set_cookie
+        assert '"sseCookieAuth":true' in body_root.decode("utf-8")
+
+        cookie_pair = set_cookie.split(";", 1)[0]
+
+        # 2. GET /api/events authenticates with Cookie ONLY (no ?token= in URL!)
+        got_state = threading.Event()
+        err: list[str] = []
+
+        def _read_cookie_sse() -> None:
+            try:
+                req = urllib.request.Request(
+                    f"{srv.url}api/events",
+                    headers={"Cookie": cookie_pair, "Accept": "text/event-stream"},
+                )
+                with urllib.request.urlopen(req, timeout=3.0) as resp:
+                    for raw_line in resp:
+                        if raw_line.decode("utf-8", errors="replace").strip().startswith("data:"):
+                            got_state.set()
+                            break
+            except Exception as exc:  # noqa: BLE001
+                err.append(str(exc))
+                got_state.set()
+
+        th = threading.Thread(target=_read_cookie_sse, daemon=True)
+        th.start()
+        assert got_state.wait(timeout=3.0) and not err, err
+        th.join(timeout=2.0)
+
+        # 3. Wrong cookie -> 403 invalid_token (even if valid ?token= is passed)
+        st_bad_c, _, body_bad_c = _http_req(
+            f"{srv.url}api/events?token={urllib.parse.quote(srv.token)}",
+            headers={"Cookie": f"{console_server.SSE_TOKEN_COOKIE}=wrong-cookie-token"},
+        )
+        assert st_bad_c == 403 and json.loads(body_bad_c)["error"] == "invalid_token"
+
+        # 4. ?token= request NEVER writes raw token to console_http debug logs
+        with caplog.at_level(logging.DEBUG, logger="fl_studio_mcp.console_server"):
+            caplog.clear()
+            st_bad_q, _, _ = _http_req(f"{srv.url}api/events?token=SecretQueryTokenXYZ987")
+            assert st_bad_q == 403
+        debug_text = "\n".join(rec.getMessage() for rec in caplog.records)
+        assert "SecretQueryTokenXYZ987" not in debug_text
+        assert "token=[REDACTED]" in debug_text
+
+
+def test_console_h8_cross_project_sse_isolation_and_pinned_project_enforcement(tmp_path):
+    proj_a = tmp_path / "ProjA.flp"
+    proj_b = tmp_path / "ProjB.flp"
+    proj_a.write_bytes(b"FLhd-A")
+    proj_b.write_bytes(b"FLhd-B")
+
+    def provider(pp: str | None) -> dict[str, Any]:
+        name = Path(pp).stem if pp else "Default"
+        return _make_state(
+            bpm=128.0 if name == "ProjA" else 140.0,
+            project={"name": name, "path": pp, "bpm": 128.0 if name == "ProjA" else 140.0},
+        )
+
+    # 1. Unpinned server with 2 subscribers on different projects: NO cross-project broadcast leak!
+    with console_server.ConsoleServer(
+        port=0,
+        project_path=None,
+        state_provider=provider,
+        sse_heartbeat_sec=5.0,
+    ) as srv:
+        frames_a: list[dict[str, Any]] = []
+        frames_b: list[dict[str, Any]] = []
+        ready_a = threading.Event()
+        ready_b = threading.Event()
+        got_second_a = threading.Event()
+        got_second_b = threading.Event()
+
+        def _sub(path: Path, out: list[dict[str, Any]], ev1: threading.Event, ev2: threading.Event) -> None:
+            q = urllib.parse.urlencode({"project_path": str(path)})
+            req = urllib.request.Request(
+                f"{srv.url}api/events?{q}",
+                headers={console_server.TOKEN_HEADER: srv.token, "Accept": "text/event-stream"},
+            )
+            with urllib.request.urlopen(req, timeout=5.0) as resp:
+                for raw_line in resp:
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if line.startswith("data:"):
+                        out.append(json.loads(line.split(":", 1)[1].strip()))
+                        if len(out) == 1:
+                            ev1.set()
+                        elif len(out) >= 2:
+                            ev2.set()
+                            break
+
+        ta = threading.Thread(target=_sub, args=(proj_a, frames_a, ready_a, got_second_a), daemon=True)
+        tb = threading.Thread(target=_sub, args=(proj_b, frames_b, ready_b, got_second_b), daemon=True)
+        ta.start()
+        tb.start()
+        assert ready_a.wait(timeout=3.0) and ready_b.wait(timeout=3.0)
+
+        # Broadcast a payload belonging ONLY to ProjA
+        srv.notify_state_changed("action:a", payload=provider(str(proj_a.resolve())))
+        assert got_second_a.wait(timeout=3.0) and got_second_b.wait(timeout=3.0)
+        ta.join(timeout=2.0)
+        tb.join(timeout=2.0)
+
+        assert all(Path(f["project"]["path"]).resolve() == proj_a.resolve() for f in frames_a)
+        assert all(Path(f["project"]["path"]).resolve() == proj_b.resolve() for f in frames_b)
+
+    # 2. Pinned server enforces --project on BOTH GET /api/state AND GET /api/events!
+    with console_server.ConsoleServer(
+        port=0,
+        project_path=str(proj_a),
+        state_provider=provider,
+    ) as pinned_srv:
+        hdrs = {console_server.TOKEN_HEADER: pinned_srv.token}
+        for ep in ("api/state", "api/events"):
+            # Duplicate project_path params -> 400
+            dup_q = f"project_path={urllib.parse.quote(str(proj_a))}&project_path={urllib.parse.quote(str(proj_b))}"
+            st_dup, _, body_dup = _http_req(f"{pinned_srv.url}{ep}?{dup_q}", headers=hdrs)
+            assert st_dup == 400 and json.loads(body_dup)["error"] == "duplicate_project_path"
+
+            # Empty ?project_path= when pinned -> 403
+            st_emp, _, body_emp = _http_req(f"{pinned_srv.url}{ep}?project_path=", headers=hdrs)
+            assert st_emp == 403 and json.loads(body_emp)["error"] == "project_path_pinned"
+
+            # Different project_path when pinned -> 403
+            st_oth, _, body_oth = _http_req(
+                f"{pinned_srv.url}{ep}?{urllib.parse.urlencode({'project_path': str(proj_b)})}",
+                headers=hdrs,
+            )
+            assert st_oth == 403 and json.loads(body_oth)["error"] == "project_path_pinned"
+
+        # Matching pinned project_path -> 200
+        st_match, _, body_match = _http_req(
+            f"{pinned_srv.url}api/state?{urllib.parse.urlencode({'project_path': str(proj_a)})}",
+            headers=hdrs,
+        )
+        assert st_match == 200 and Path(json.loads(body_match)["project"]["path"]).resolve() == proj_a.resolve()
+
+
+def test_console_m4_prompt_eof_reclaim_and_l1_first_state_change_not_swallowed():
+    # [SEC-M4] Closed SSE client socket is reclaimed promptly even with long 15s heartbeat
+    with console_server.ConsoleServer(
+        port=0,
+        state_provider=lambda _pp: _make_state(),
+        sse_heartbeat_sec=15.0,
+        max_sse_subscribers=1,
+    ) as srv:
+        conn = http.client.HTTPConnection("127.0.0.1", srv.port, timeout=3.0)
+        conn.request("GET", "/api/events", headers={console_server.TOKEN_HEADER: srv.token})
+        resp = conn.getresponse()
+        assert resp.status == 200
+        # Read initial SSE frame line
+        line = resp.readline()
+        assert line
+        assert srv.subscriber_count == 1
+
+        # Abruptly close client socket and verify server reclaims slot well before 15s heartbeat!
+        resp.close()
+        conn.close()
+        deadline = time.monotonic() + 3.0
+        while srv.subscriber_count > 0 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert srv.subscriber_count == 0, "Disconnected SSE client slot was not reclaimed promptly!"
+
+    # [SEC-L1] First state change after connect is NEVER swallowed by _watch_state_loop!
+    session_console.clear_telemetry()
+    session_console.record_meters({"integrated_lufs": -14.0, "true_peak_dbtp": -2.0})
+    try:
+        with console_server.ConsoleServer(
+            port=0,
+            state_provider=lambda _pp: _make_state(meters=session_console.latest_telemetry().get("meters")),
+            sse_heartbeat_sec=15.0,
+        ) as srv:
+            received: list[dict[str, Any]] = []
+            ev1 = threading.Event()
+            ev2 = threading.Event()
+
+            def _watch_reader() -> None:
+                req = urllib.request.Request(
+                    f"{srv.url}api/events",
+                    headers={console_server.TOKEN_HEADER: srv.token, "Accept": "text/event-stream"},
+                )
+                with urllib.request.urlopen(req, timeout=5.0) as resp:
+                    for raw_line in resp:
+                        text_line = raw_line.decode("utf-8", errors="replace").strip()
+                        if text_line.startswith("data:"):
+                            received.append(json.loads(text_line.split(":", 1)[1].strip()))
+                            if len(received) == 1:
+                                ev1.set()
+                            elif len(received) >= 2:
+                                ev2.set()
+                                break
+
+            th = threading.Thread(target=_watch_reader, daemon=True)
+            th.start()
+            assert ev1.wait(timeout=3.0)
+            assert received[0]["meters"]["lufs_integrated"] == -14.0
+
+            # Immediately mutate telemetry once — MUST be pushed on the very first watcher tick!
+            session_console.record_meters({"integrated_lufs": -8.5, "true_peak_dbtp": -0.5})
+            assert ev2.wait(timeout=2.5), "First state change after connect was swallowed!"
+            assert received[1]["meters"]["lufs_integrated"] == -8.5
+            th.join(timeout=2.0)
     finally:
         session_console.clear_telemetry()

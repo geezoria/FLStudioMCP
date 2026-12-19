@@ -435,6 +435,8 @@ function createConsoleSandbox(options = {}) {
     fetchImpl = null,
     eventSourceClass = null,
     visibilityState = "visible",
+    randomFn = null,
+    uint8ArrayClass = Uint8Array,
   } = options;
 
   const elements = new Map();
@@ -442,6 +444,7 @@ function createConsoleSandbox(options = {}) {
   const msgListeners = [];
   const keyListeners = [];
   const beforeUnloadListeners = [];
+  const visibilityListeners = [];
   const resizeCallbacks = [];
 
   // Deterministic virtual timer queue (no real dangling timers in Node).
@@ -481,6 +484,9 @@ function createConsoleSandbox(options = {}) {
     documentElement: { scrollHeight: 480 },
     activeElement: null,
     visibilityState,
+    addEventListener(ev, fn) {
+      if (ev === "visibilitychange") visibilityListeners.push(fn);
+    },
     write() {
       throw new Error("XSS sink guard: document.write must not be called");
     },
@@ -606,6 +612,7 @@ function createConsoleSandbox(options = {}) {
     disconnect() {}
   }
 
+  const sandboxMath = randomFn ? Object.assign(Object.create(Math), { random: randomFn }) : Math;
   const sandbox = {
     window: windowObj,
     document: documentObj,
@@ -615,8 +622,9 @@ function createConsoleSandbox(options = {}) {
     Promise,
     Map,
     WeakMap,
+    Uint8Array: uint8ArrayClass,
     JSON,
-    Math,
+    Math: sandboxMath,
     Number,
     String,
     Array,
@@ -687,6 +695,10 @@ function createConsoleSandbox(options = {}) {
     advanceTimers,
     fireBeforeUnload() {
       for (const fn of beforeUnloadListeners.slice()) fn({ type: "beforeunload" });
+    },
+    setVisibility(nextState) {
+      documentObj.visibilityState = nextState;
+      for (const fn of visibilityListeners.slice()) fn({ type: "visibilitychange" });
     },
     pendingTimerCount() {
       return timers.size;
@@ -2402,6 +2414,7 @@ test("13. SSE error schedules exponential reconnect backoff (500 -> 1000 -> 2000
     initialState: { project: { name: "Backoff" } },
     standaloneApi: { baseUrl: "", token: "tok-backoff", pollMs: 5000 },
     eventSourceClass: MockEventSource,
+    randomFn: () => 0,
   });
   t.after(() => env.cleanup());
 
@@ -2446,9 +2459,9 @@ test("14. SSE falls back automatically to HTTP POLL mode after 3 consecutive err
   t.after(() => env.cleanup());
 
   instances[0].emit("error");
-  env.advanceTimers(500);
+  env.advanceTimers(650);
   instances[1].emit("error");
-  env.advanceTimers(1000);
+  env.advanceTimers(1300);
   instances[2].emit("error");
 
   assert.equal(env.el("conn-mode").textContent, "POLL");
@@ -2478,14 +2491,14 @@ test("15. SSE recovery after fallback cancels polling and restores LIVE SSE badg
 
   // Trigger 3 errors -> fallback to POLL
   instances[0].emit("error");
-  env.advanceTimers(500);
+  env.advanceTimers(650);
   instances[1].emit("error");
-  env.advanceTimers(1000);
+  env.advanceTimers(1300);
   instances[2].emit("error");
   assert.equal(env.el("conn-mode").textContent, "POLL");
 
-  // Wait 2000 ms for 4th SSE reconnect attempt, then open it!
-  env.advanceTimers(2000);
+  // Wait for 4th SSE reconnect attempt (2000..2500 ms with jitter), then open it!
+  env.advanceTimers(2600);
   await tick();
   const pollsBeforeRecovery = pollCount;
   assert.ok(pollsBeforeRecovery >= 1);
@@ -2773,4 +2786,252 @@ test("25. SSE XSS payloads stay inert and MCP Apps iframe mode hides conn-mode w
   }
   const takeHtml = serializeHtml(sseEnv.el("takes"));
   assert.ok(!takeHtml.includes("<img") && !takeHtml.includes("<script>"));
+});
+
+// ---------------------------------------------------------------------------
+// 26-31. Wave 1 Audit Hardening Tests (H7 Cookie SSE, M4 Reconnect, M5 WAV)
+// ---------------------------------------------------------------------------
+
+test("26. [H7] sseCookieAuth omits ?token= from EventSource URL while preserving project_path", async (t) => {
+  const { MockEventSource, instances } = createMockEventSourceFactory();
+  const env = createConsoleSandbox({
+    initialState: { project: { name: "CookieProj", path: "/studio/Cookie.flp" } },
+    standaloneApi: { baseUrl: "", token: "secret-cookie-tok", sseCookieAuth: true, eventsPath: "/api/events" },
+    eventSourceClass: MockEventSource,
+  });
+  t.after(() => env.cleanup());
+
+  assert.equal(instances.length, 1);
+  assert.equal(instances[0].url, "/api/events?project_path=%2Fstudio%2FCookie.flp");
+  assert.ok(!instances[0].url.includes("secret-cookie-tok"), "token must not appear in EventSource URL");
+
+  const { MockEventSource: ES2, instances: inst2 } = createMockEventSourceFactory();
+  const env2 = createConsoleSandbox({
+    initialState: { project: { name: "NoPath" } },
+    standaloneApi: { baseUrl: "", token: "secret-cookie-tok-2", sseCookieAuth: true },
+    eventSourceClass: ES2,
+  });
+  t.after(() => env2.cleanup());
+  assert.equal(inst2[0].url, "/api/events");
+});
+
+test("27. [M4] SSE backoff does not reset on open->error flap; resets only on valid state event or >=5s open", async (t) => {
+  const { MockEventSource, instances } = createMockEventSourceFactory();
+  const env = createConsoleSandbox({
+    initialState: { project: { name: "FlapGuard" } },
+    standaloneApi: { baseUrl: "", token: "tok-flap", pollMs: 5000 },
+    eventSourceClass: MockEventSource,
+    randomFn: () => 0,
+  });
+  t.after(() => env.cleanup());
+
+  // 1. Open then immediately error -> delay must be 500ms, next error must NOT reset to 500ms!
+  instances[0].emit("open");
+  instances[0].emit("error");
+  env.advanceTimers(500);
+  assert.equal(instances.length, 2);
+
+  // Flap again after 1000ms (< 5s, no state event) -> delay MUST double to 1000ms!
+  instances[1].emit("open");
+  env.advanceTimers(1000);
+  instances[1].emit("error");
+  env.advanceTimers(999);
+  assert.equal(instances.length, 2, "open<5s without state event must not reset sseRetryMs to 500ms");
+  env.advanceTimers(1);
+  assert.equal(instances.length, 3);
+
+  // 2. Receiving a valid state event DOES reset sseRetryMs back to 500ms!
+  instances[2].emit("open");
+  instances[2].emit("state", {
+    data: JSON.stringify({ resource_uri: CONSOLE_URI, project: { name: "Healthy", bpm: 132 } }),
+  });
+  instances[2].emit("error");
+  env.advanceTimers(500);
+  assert.equal(instances.length, 4, "valid state event should reset sseRetryMs to 500ms");
+
+  // 3. Staying open >= 5000ms ALSO resets sseRetryMs back to 500ms!
+  instances[3].emit("error"); // previous error escalated sseRetryMs to 1000ms (next becomes 2000ms)
+  env.advanceTimers(1000);
+  assert.equal(instances.length, 5);
+  instances[4].emit("open");
+  env.advanceTimers(5000); // stable open >= 5s -> resets sseRetryMs back to 500ms
+  instances[4].emit("error");
+  env.advanceTimers(499);
+  assert.equal(instances.length, 5);
+  env.advanceTimers(1);
+  assert.equal(instances.length, 6, "staying open >= 5s should reset sseRetryMs to 500ms");
+});
+
+test("28. [M4] SSE reconnect adds jitter and pauses while tab is hidden until visibilitychange", async (t) => {
+  const { MockEventSource, instances } = createMockEventSourceFactory();
+  const env = createConsoleSandbox({
+    initialState: { project: { name: "JitterVis" } },
+    standaloneApi: { baseUrl: "", token: "tok-jv", pollMs: 5000 },
+    eventSourceClass: MockEventSource,
+    randomFn: () => 0.8, // 500 + floor(0.8 * 125) = 600 ms
+  });
+  t.after(() => env.cleanup());
+
+  // Jitter shifts 500ms base delay to 600ms
+  instances[0].emit("error");
+  env.advanceTimers(599);
+  assert.equal(instances.length, 1, "jitter should delay reconnect beyond base 500ms");
+  env.advanceTimers(1);
+  assert.equal(instances.length, 2);
+
+  // Hide document before error -> reconnect pauses indefinitely while hidden
+  env.setVisibility("hidden");
+  instances[1].emit("error");
+  env.advanceTimers(30000);
+  assert.equal(instances.length, 2, "must not reconnect SSE while document is hidden");
+
+  // Returning to visible resumes SSE connection immediately
+  env.setVisibility("visible");
+  assert.equal(instances.length, 3, "visibilitychange to visible should resume paused SSE reconnect");
+});
+
+test("29. [M4] SSE stops retrying permanently on HTTP 403 (direct 403 error and fallback fetch 403)", async (t) => {
+  // 29a. Direct 403 status on EventSource error event
+  const { MockEventSource, instances } = createMockEventSourceFactory();
+  const env1 = createConsoleSandbox({
+    initialState: { project: { name: "Auth403Direct" } },
+    standaloneApi: { baseUrl: "", token: "tok-bad", pollMs: 500 },
+    eventSourceClass: MockEventSource,
+  });
+  t.after(() => env1.cleanup());
+
+  assert.equal(instances.length, 1);
+  instances[0].emit("error", { status: 403 });
+  assert.equal(instances[0].closed, true);
+  assert.ok(env1.el("toast").classList.contains("err"));
+  assert.ok(env1.el("toast").textContent.includes("403"));
+  env1.advanceTimers(60000);
+  env1.setVisibility("hidden");
+  env1.setVisibility("visible");
+  assert.equal(instances.length, 1, "must NEVER retry SSE after HTTP 403");
+
+  // 29b. Fallback fetch /api/state returns HTTP 403 -> stops both SSE reconnects and polling
+  const { MockEventSource: ES2, instances: inst2 } = createMockEventSourceFactory();
+  let fetchCalls = 0;
+  const env2 = createConsoleSandbox({
+    initialState: { project: { name: "Auth403Fetch" } },
+    standaloneApi: { baseUrl: "", token: "tok-expired", pollMs: 400 },
+    eventSourceClass: ES2,
+    randomFn: () => 0,
+    fetchImpl: async () => {
+      fetchCalls += 1;
+      return {
+        ok: false,
+        status: 403,
+        async json() {
+          return { ok: false, error: "invalid_token" };
+        },
+      };
+    },
+  });
+  t.after(() => env2.cleanup());
+
+  inst2[0].emit("error");
+  env2.advanceTimers(500);
+  inst2[1].emit("error");
+  env2.advanceTimers(1000);
+  inst2[2].emit("error"); // falls back to POLL
+  env2.advanceTimers(400); // triggers fetchState -> 403
+  await tick();
+  assert.equal(fetchCalls, 1);
+  assert.ok(env2.el("toast").classList.contains("err"));
+  assert.ok(env2.el("toast").textContent.includes("403"));
+
+  const esCountAfter403 = inst2.length;
+  env2.advanceTimers(60000);
+  await tick();
+  assert.equal(inst2.length, esCountAfter403, "SSE retries must stop after fallback HTTP 403");
+  assert.equal(fetchCalls, 1, "polling must stop after fallback HTTP 403");
+});
+
+test("30. [M5] Waveform handles uppercase DATA:AUDIO/WAV, skips non-RIFF decode, and caps WAV at 4 MiB in Uint8Array", async (t) => {
+  // 30a. Uppercase DATA:AUDIO/WAV;BASE64,... still decodes real PCM WAV peaks (not fallback)
+  const loudSamples = Array.from({ length: 400 }, (_, i) => 0.9 * Math.sin((2 * Math.PI * i) / 16));
+  const quietSamples = Array.from({ length: 400 }, (_, i) => 0.15 * Math.sin((2 * Math.PI * i) / 16));
+  const upperLoud = makeTestWavDataUri(loudSamples).replace("data:audio/wav;base64,", "DATA:AUDIO/WAV;BASE64,");
+  const upperQuiet = makeTestWavDataUri(quietSamples).replace("data:audio/wav;base64,", "DATA:AUDIO/WAV;BASE64,");
+
+  const envUpper = createConsoleSandbox({
+    initialState: {
+      project: { name: "UpperWav" },
+      ab_audio: { label: "Case", before_uri: upperLoud, after_uri: upperQuiet },
+    },
+  });
+  t.after(() => envUpper.cleanup());
+  const ctxUpper = envUpper.el("ab-waveform").getContext("2d");
+  const aBars = ctxUpper.ops.filter((o) => o.op === "fillRect" && o.fillStyle === "rgba(242,155,56,0.78)");
+  const bBars = ctxUpper.ops.filter((o) => o.op === "fillRect" && o.fillStyle === "rgba(90,176,240,0.78)");
+  assert.equal(aBars.length, 96);
+  assert.equal(bBars.length, 96);
+  assert.ok(aBars[20].h > bBars[20].h * 2, "uppercase DATA:AUDIO/WAV must decode real PCM samples");
+
+  // 30b. Non-RIFF audio/mpeg URI skips base64 decoding (never allocates Uint8Array)
+  let u8Sizes = [];
+  class SpyUint8Array extends Uint8Array {
+    constructor(...args) {
+      super(...args);
+      u8Sizes.push(this.byteLength);
+    }
+  }
+  const nonRiffUri = "data:audio/mpeg;base64," + "//uQx".repeat(2000);
+  const envMpeg = createConsoleSandbox({
+    initialState: {
+      project: { name: "NonRiff" },
+      ab_audio: { label: "MP3", before_uri: nonRiffUri },
+    },
+    uint8ArrayClass: SpyUint8Array,
+  });
+  t.after(() => envMpeg.cleanup());
+  assert.equal(
+    envMpeg.el("ab-waveform").getContext("2d").ops.filter((o) => o.op === "fillRect" && o.fillStyle === "rgba(242,155,56,0.78)").length,
+    96,
+  );
+  assert.deepEqual(u8Sizes, [], "non-RIFF audio URI must skip base64 decoding before allocating Uint8Array");
+
+  // 30c. Huge > 4 MiB RIFF WAV URI caps decoded Uint8Array strictly at <= 4 MiB
+  u8Sizes = [];
+  const hugeRiff = makeTestWavDataUri(loudSamples) + "A".repeat(6_000_000);
+  const envHuge = createConsoleSandbox({
+    initialState: {
+      project: { name: "HugeWav" },
+      ab_audio: { label: "Huge", before_uri: hugeRiff },
+    },
+    uint8ArrayClass: SpyUint8Array,
+  });
+  t.after(() => envHuge.cleanup());
+  assert.ok(u8Sizes.length >= 1, "expected Uint8Array allocation for RIFF WAV");
+  assert.ok(
+    u8Sizes.every((sz) => sz <= 4 * 1024 * 1024),
+    `Uint8Array allocation exceeded 4 MiB cap: ${JSON.stringify(u8Sizes)}`,
+  );
+});
+
+test("31. [M5] fallbackPeaks bounds hashing to first 1024 chars so huge non-WAV URIs stay O(1)", async (t) => {
+  const sharedHead = "data:audio/ogg;base64," + "T2dnUw".repeat(200); // > 1024 chars, non-RIFF
+  const uri1 = sharedHead + "AAAA".repeat(5000);
+  const uri2 = sharedHead + "ZZZZ".repeat(5000);
+
+  const env1 = createConsoleSandbox({
+    initialState: { project: { name: "Seed1" }, ab_audio: { before_uri: uri1 } },
+  });
+  t.after(() => env1.cleanup());
+  const env2 = createConsoleSandbox({
+    initialState: { project: { name: "Seed2" }, ab_audio: { before_uri: uri2 } },
+  });
+  t.after(() => env2.cleanup());
+
+  const bars1 = env1.el("ab-waveform").getContext("2d").ops
+    .filter((o) => o.op === "fillRect" && o.fillStyle === "rgba(242,155,56,0.78)")
+    .map((o) => o.h);
+  const bars2 = env2.el("ab-waveform").getContext("2d").ops
+    .filter((o) => o.op === "fillRect" && o.fillStyle === "rgba(242,155,56,0.78)")
+    .map((o) => o.h);
+
+  assert.equal(bars1.length, 96);
+  assert.deepEqual(bars1, bars2, "bytes beyond 1024 chars must not affect fallbackPeaks hash");
 });

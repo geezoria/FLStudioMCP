@@ -15,6 +15,7 @@ stays 100% green. Python 3.10+ compatible. Never prints to stdout.
 
 from __future__ import annotations
 
+import io
 import logging
 import math
 import random
@@ -386,6 +387,37 @@ def _canonical_role(ctrl_key: str) -> str:
     return _CONTROL_ROLE_ALIASES.get(norm, norm)
 
 
+def _infer_control_group_candidates(key: str, role: str) -> tuple[str, set[str]]:
+    """Infer canonical control group (plus all matching group aliases) from ontology tables."""
+    from .plugin_semantics import SEMANTIC_CONTROLS
+    from .sound_design import CONTROL_GROUPS
+
+    norm_key = _normalize_key(key)
+    norm_role = _normalize_key(role)
+
+    candidates: list[str] = []
+
+    def _collect(lookup_key: str) -> None:
+        sem_entry = SEMANTIC_CONTROLS.get(lookup_key)
+        if isinstance(sem_entry, Mapping):
+            g = str(sem_entry.get("group") or "").strip().lower()
+            if g and g not in candidates:
+                candidates.append(g)
+        sd_group = CONTROL_GROUPS.get(lookup_key)
+        if isinstance(sd_group, str):
+            g = sd_group.strip().lower()
+            if g and g not in candidates:
+                candidates.append(g)
+
+    for direct_key in (key, norm_key):
+        _collect(direct_key)
+    if not candidates and norm_role:
+        _collect(norm_role)
+
+    primary = candidates[0] if candidates else "other"
+    return primary, {_normalize_key(g) for g in candidates} | {_normalize_key(primary)}
+
+
 def _solve_linear_system(a_in: list[list[float]], b_in: list[float]) -> list[float]:
     """Solve ``A x = b`` via Gaussian elimination with partial pivoting (pure stdlib)."""
     n = len(b_in)
@@ -445,12 +477,9 @@ def _norm2(v: list[float]) -> float:
 
 def _measure_wav_stereo_width(path: Path, max_seconds: float = 12.0) -> float:
     """Measure normalized Side/Mid stereo width in ``[0.0, 1.0]`` from a WAV/audio file."""
-    # Prefer soundfile + numpy lazily when installed (supports WAV/FLAC/OGG/MP3).
-    try:
-        import numpy as np
-        import soundfile as sf
-
-        with sf.SoundFile(str(path)) as fh:
+    # Prefer soundfile + numpy lazily when installed (supports WAV/FLAC/OGG/MP3 + FL Ogg-in-WAV).
+    def _width_from_soundfile(source: Any, np_mod: Any, sf_mod: Any) -> float:
+        with sf_mod.SoundFile(source) as fh:
             if fh.channels < 2:
                 return 0.0
             n_read = min(fh.frames, int(fh.samplerate * max_seconds))
@@ -461,13 +490,39 @@ def _measure_wav_stereo_width(path: Path, max_seconds: float = 12.0) -> float:
         right = data[:, 1]
         mid = 0.5 * (left + right)
         side = 0.5 * (left - right)
-        mid_pwr = float(np.mean(mid * mid))
-        side_pwr = float(np.mean(side * side))
+        mid_pwr = float(np_mod.mean(mid * mid))
+        side_pwr = float(np_mod.mean(side * side))
         if mid_pwr <= 1e-12:
             return 1.0 if side_pwr > 1e-12 else 0.0
         return round(_clamp(math.sqrt(side_pwr / mid_pwr), 0.0, 1.0), 4)
+
+    have_sf = False
+    np_mod: Any = None
+    sf_mod: Any = None
+    try:
+        import numpy as np
+        import soundfile as sf
+
+        np_mod = np
+        sf_mod = sf
+        have_sf = True
     except Exception:
-        pass
+        have_sf = False
+
+    if have_sf:
+        try:
+            return _width_from_soundfile(str(path), np_mod, sf_mod)
+        except Exception:
+            pass
+        # FL Studio factory Packs store `.wav` samples as Ogg-Vorbis-in-WAV (0x674F / 0x6750).
+        try:
+            from .sample_library import _extract_embedded_ogg
+
+            ogg_bytes = _extract_embedded_ogg(path)
+            if ogg_bytes is not None:
+                return _width_from_soundfile(io.BytesIO(ogg_bytes), np_mod, sf_mod)
+        except Exception:
+            pass
 
     # Pure-stdlib PCM WAV fallback.
     try:
@@ -794,10 +849,11 @@ def _build_change_list(
     to_vec: list[float],
     *,
     min_delta: float = 1e-5,
+    force_keys: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     changes: list[dict[str, Any]] = []
     for spec, before, after in zip(ctrl_specs, from_vec, to_vec):
-        if abs(after - before) < min_delta:
+        if abs(after - before) < min_delta and (not force_keys or spec["key"] not in force_keys):
             continue
         changes.append({
             "control": spec["key"],
@@ -937,13 +993,18 @@ def converge_sound_design(
         cur_val = _clamp(float(raw_val), 0.0, 1.0) if _is_finite_number(raw_val) else 0.5
         all_baseline[key] = round(cur_val, 6)
 
-        group = str(info.get("group") or "other").strip().lower()
         role = _canonical_role(key)
-        if _normalize_key(group) in locked or _normalize_key(key) in locked or role in locked:
+        raw_group = str(info.get("group") or "").strip().lower()
+        if raw_group:
+            group = raw_group
+            group_tokens = {_normalize_key(group)}
+        else:
+            group, group_tokens = _infer_control_group_candidates(key, role)
+        if (group_tokens & locked) or _normalize_key(key) in locked or role in locked:
             continue
 
         raw_pol = info.get("polarity", 1)
-        polarity = -1 if (isinstance(raw_pol, int) and not isinstance(raw_pol, bool) and raw_pol < 0) else 1
+        polarity = -1 if (_is_finite_number(raw_pol) and float(raw_pol) < 0.0) else 1
         lo, hi = 0.0, 1.0
         raw_sr = info.get("safe_range")
         if isinstance(raw_sr, (list, tuple)) and len(raw_sr) == 2:
@@ -951,8 +1012,12 @@ def converge_sound_design(
                 s0, s1 = float(raw_sr[0]), float(raw_sr[1])
                 lo = _clamp(min(s0, s1), 0.0, 1.0)
                 hi = _clamp(max(s0, s1), lo, 1.0)
-        raw_idx = info.get("idx", info.get("index", fallback_idx))
-        param_idx = int(raw_idx) if isinstance(raw_idx, int) and not isinstance(raw_idx, bool) else fallback_idx
+        param_idx = fallback_idx
+        for idx_key in ("idx", "index", "param_idx"):
+            raw_idx = info.get(idx_key)
+            if isinstance(raw_idx, int) and not isinstance(raw_idx, bool):
+                param_idx = int(raw_idx)
+                break
 
         ctrl_specs.append({
             "key": key,
@@ -963,11 +1028,31 @@ def converge_sound_design(
             "polarity": polarity,
             "lo": lo,
             "hi": hi,
-            "initial": _clamp(cur_val, lo, hi),
+            "initial": cur_val,
         })
 
     # 1. Baseline audition (NEVER mutate before confirming audible baseline).
-    baseline_aud = audition_fn()
+    try:
+        baseline_aud = audition_fn()
+    except Exception as exc:  # noqa: BLE001
+        err_msg = str(exc) or type(exc).__name__
+        return {
+            "ok": False,
+            "dry_run": dry_run,
+            "error": f"Baseline audition failed: {err_msg}",
+            "audition_error": err_msg,
+            "converged": False,
+            "baseline_distance": None,
+            "final_distance": None,
+            "reduction_pct": 0.0,
+            "iterations_used": 0,
+            "best_iteration": 0,
+            "rolled_back_to_best": False,
+            "final_params": dict(all_baseline),
+            "history": [],
+            "baseline_features": {},
+            "final_features": {},
+        }
     baseline_score = score_timbral_distance(baseline_aud, tgt_features, eff_weights, tolerance=tolerance)
     baseline_features = _extract_audition_features(baseline_aud) if isinstance(baseline_aud, Mapping) else {}
 
@@ -1048,7 +1133,12 @@ def converge_sound_design(
     # Dry-run: compute Phase A planned jump without calling apply_fn.
     if dry_run:
         delta0 = _lm_step(j_mat, r_baseline, lam=0.22, step_cap=0.60)
-        cand0 = [_clamp(theta_baseline[j] + delta0[j], ctrl_specs[j]["lo"], ctrl_specs[j]["hi"]) for j in range(p)]
+        cand0 = [
+            _clamp(theta_baseline[j] + delta0[j], ctrl_specs[j]["lo"], ctrl_specs[j]["hi"])
+            if abs(delta0[j]) >= 1e-6
+            else theta_baseline[j]
+            for j in range(p)
+        ]
         proposed = _build_change_list(ctrl_specs, theta_baseline, cand0)
         return {
             "ok": True,
@@ -1084,6 +1174,8 @@ def converge_sound_design(
     history: list[dict[str, Any]] = []
     iterations_used = 0
     apply_error: str | None = None
+    audition_error: str | None = None
+    failed_apply_keys: set[str] = set()
 
     def _pick_probe_column(worst_metric_name: str | None) -> int:
         """Select the best control column to empirically probe for `worst_metric_name`."""
@@ -1137,6 +1229,8 @@ def converge_sound_design(
             delta = _lm_step(j_mat, best_r, lam=lam, step_cap=step_cap)
             cand_vec = [
                 _clamp(best_vec[j] + delta[j], ctrl_specs[j]["lo"], ctrl_specs[j]["hi"])
+                if abs(delta[j]) >= 1e-6
+                else best_vec[j]
                 for j in range(p)
             ]
 
@@ -1163,10 +1257,15 @@ def converge_sound_design(
             break
 
         iterations_used += 1
+        touched_keys = {c["control"] for c in changes}
         try:
             apply_res = apply_fn(changes)
         except Exception as exc:  # noqa: BLE001 - guarantee rollback on apply failure
             apply_error = str(exc) or type(exc).__name__
+            failed_apply_keys.update(touched_keys)
+            for j, spec in enumerate(ctrl_specs):
+                if spec["key"] in touched_keys and abs(cand_vec[j] - best_vec[j]) >= abs(current_vec[j] - best_vec[j]):
+                    current_vec[j] = cand_vec[j]
             history.append({
                 "iteration": step_idx,
                 "phase": phase,
@@ -1178,6 +1277,10 @@ def converge_sound_design(
 
         if isinstance(apply_res, Mapping) and apply_res.get("ok") is False:
             apply_error = str(apply_res.get("error") or "apply_fn returned ok=False")
+            failed_apply_keys.update(touched_keys)
+            for j, spec in enumerate(ctrl_specs):
+                if spec["key"] in touched_keys and abs(cand_vec[j] - best_vec[j]) >= abs(current_vec[j] - best_vec[j]):
+                    current_vec[j] = cand_vec[j]
             history.append({
                 "iteration": step_idx,
                 "phase": phase,
@@ -1188,7 +1291,18 @@ def converge_sound_design(
             break
 
         current_vec = list(cand_vec)
-        cand_aud = audition_fn()
+        try:
+            cand_aud = audition_fn()
+        except Exception as exc:  # noqa: BLE001 - guarantee rollback on audition failure
+            audition_error = str(exc) or type(exc).__name__
+            history.append({
+                "iteration": step_idx,
+                "phase": phase,
+                "applied_changes": changes,
+                "accepted": False,
+                "error": audition_error,
+            })
+            break
         cand_score = score_timbral_distance(cand_aud, tgt_features, eff_weights, tolerance=tolerance)
         cand_r = _compute_residual_vec(cand_aud, active_metrics, tgt_features, sqrt_w)
         cand_features = _extract_audition_features(cand_aud) if isinstance(cand_aud, Mapping) else {}
@@ -1273,10 +1387,17 @@ def converge_sound_design(
         if best_dist <= float(tolerance):
             break
 
-    # Strict Non-Regression Invariant: restore best_vec if final applied state != best_vec.
+    # Strict Non-Regression Invariant: restore best_vec if final applied state != best_vec
+    # or if a partial apply_fn failure touched any control.
     rolled_back = False
     rollback_error: str | None = None
-    restore_changes = _build_change_list(ctrl_specs, current_vec, best_vec, min_delta=1e-6)
+    restore_changes = _build_change_list(
+        ctrl_specs,
+        current_vec,
+        best_vec,
+        min_delta=1e-6,
+        force_keys=failed_apply_keys or None,
+    )
     if restore_changes:
         try:
             rb_res = apply_fn(restore_changes)
@@ -1294,10 +1415,13 @@ def converge_sound_design(
         else 0.0
     )
 
+    step_error = apply_error or audition_error
+    ok = (rollback_error is None) and (step_error is None or best_iteration > 0)
+
     result: dict[str, Any] = {
-        "ok": rollback_error is None and (apply_error is None or rolled_back or best_iteration > 0),
+        "ok": ok,
         "dry_run": False,
-        "converged": bool(best_dist <= float(tolerance)),
+        "converged": bool(ok and best_dist <= float(tolerance)),
         "baseline_distance": round(baseline_dist, 6),
         "final_distance": round(best_dist, 6),
         "reduction_pct": reduction_pct,
@@ -1309,8 +1433,16 @@ def converge_sound_design(
         "baseline_features": baseline_features,
         "final_features": best_features,
     }
+    if step_error is not None and rollback_error is not None:
+        result["error"] = f"{step_error}; rollback failed: {rollback_error}"
+    elif rollback_error is not None:
+        result["error"] = f"Rollback failed: {rollback_error}"
+    elif step_error is not None:
+        result["error"] = step_error
     if apply_error is not None:
         result["apply_error"] = apply_error
+    if audition_error is not None:
+        result["audition_error"] = audition_error
     if rollback_error is not None:
         result["rollback_error"] = rollback_error
     return result

@@ -506,6 +506,8 @@ def test_converge_multitrack_mix_error_and_silence_recovery() -> None:
         restore_fn=_restore,
         max_iterations=3,
     )
+    assert res_fail["ok"] is False
+    assert "simulated bridge failure" in res_fail["error"]
     assert res_fail["rolled_back_to_best"] is True
     assert len(restored_snaps) == 1
     assert eng_fail.snapshot() == snap0
@@ -791,3 +793,839 @@ def test_bench_convergence_kpi_targets() -> None:
     assert report["masking_reduction_db"] >= 4.0
     assert report["mix_true_peak_violations"] == 0
     assert report["mix_non_regression_rate"] == 1.0
+
+
+# ---------------------------------------------------------------------------
+# 6. Wave 1 Audit Fix Pass WF-P2 Regression Tests
+# ---------------------------------------------------------------------------
+
+def test_dsp_c3_sound_audition_exception_rolls_back() -> None:
+    """[DSP-C3] Exception in audition_fn restores best_vec and sets ok=False when best_iteration==0."""
+    # Case A: audition raises on iteration 1 after apply_fn mutated live synth.
+    eng0 = SimulatedSynthEngine({"filter_cutoff": 0.15, "amp_attack": 0.65, "stereo_width": 0.20})
+    snap0 = eng0.snapshot()
+    calls = {"n": 0}
+
+    def _boom_on_iter1() -> dict[str, Any]:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return eng0.audition()
+        raise RuntimeError("audio bridge disconnected during audition")
+
+    res0 = converge_sound_design(
+        controls=eng0.controls_map(),
+        target=SOUND_TARGET_PROFILES["plucky_lead"],
+        apply_fn=eng0.apply,
+        audition_fn=_boom_on_iter1,
+        max_iterations=4,
+    )
+    assert res0["ok"] is False
+    assert res0["best_iteration"] == 0
+    assert res0["rolled_back_to_best"] is True
+    assert "audio bridge disconnected" in res0["error"]
+    assert "audio bridge disconnected" in res0["audition_error"]
+    assert eng0.snapshot() == snap0
+    assert res0["final_params"]["filter_cutoff"] == pytest.approx(snap0["filter_cutoff"])
+
+    # Case B: audition improves on iteration 1, then raises on iteration 2 -> rolls back to iter 1!
+    eng1 = SimulatedSynthEngine({"filter_cutoff": 0.15, "amp_attack": 0.65, "stereo_width": 0.20})
+    iter1_snap: dict[str, float] = {}
+    calls1 = {"n": 0}
+
+    def _boom_on_iter2() -> dict[str, Any]:
+        calls1["n"] += 1
+        if calls1["n"] == 2:
+            out = eng1.audition()
+            iter1_snap.update(eng1.snapshot())
+            return out
+        if calls1["n"] == 3:
+            raise RuntimeError("transient audition timeout")
+        return eng1.audition()
+
+    res1 = converge_sound_design(
+        controls=eng1.controls_map(),
+        target=SOUND_TARGET_PROFILES["plucky_lead"],
+        apply_fn=eng1.apply,
+        audition_fn=_boom_on_iter2,
+        max_iterations=5,
+        tolerance=0.001,
+    )
+    assert res1["best_iteration"] == 1
+    assert res1["ok"] is True
+    assert res1["rolled_back_to_best"] is True
+    assert "transient audition timeout" in res1["audition_error"]
+    assert eng1.snapshot() == iter1_snap
+
+    # Case C: baseline audition raises -> zero mutations, ok=False.
+    eng_base = SimulatedSynthEngine()
+    res_base = converge_sound_design(
+        controls=eng_base.controls_map(),
+        target=SOUND_TARGET_PROFILES["plucky_lead"],
+        apply_fn=eng_base.apply,
+        audition_fn=lambda: (_ for _ in ()).throw(RuntimeError("baseline audio offline")),
+    )
+    assert res_base["ok"] is False
+    assert res_base["rolled_back_to_best"] is False
+    assert eng_base.apply_count == 0
+    assert "baseline audio offline" in res_base["error"]
+
+
+def test_dsp_c3_sound_partial_apply_failure_forces_full_rollback() -> None:
+    """[DSP-C3] Partial apply_fn failure on iter 1 forces rollback even when current_vec == best_vec."""
+    # Case A: apply_fn mutates first control then raises before finishing the batch.
+    eng_exc = SimulatedSynthEngine({"filter_cutoff": 0.15, "amp_attack": 0.70, "stereo_width": 0.15})
+    snap_exc = eng_exc.snapshot()
+    state_exc = {"calls": 0}
+
+    def _partial_raising_apply(changes: list[dict[str, Any]]) -> dict[str, Any]:
+        state_exc["calls"] += 1
+        if state_exc["calls"] == 1:
+            assert len(changes) >= 2
+            eng_exc.apply(changes[:1])  # Partial mutation before failure!
+            raise RuntimeError("midi write interrupted")
+        return eng_exc.apply(changes)
+
+    res_exc = converge_sound_design(
+        controls=eng_exc.controls_map(),
+        target=SOUND_TARGET_PROFILES["plucky_lead"],
+        apply_fn=_partial_raising_apply,
+        audition_fn=eng_exc.audition,
+        max_iterations=4,
+    )
+    assert state_exc["calls"] == 2  # Failed apply + forced rollback apply
+    assert res_exc["ok"] is False
+    assert res_exc["rolled_back_to_best"] is True
+    assert "midi write interrupted" in res_exc["error"]
+    assert "midi write interrupted" in res_exc["apply_error"]
+    assert eng_exc.snapshot() == snap_exc
+
+    # Case B: apply_fn mutates first control then returns {"ok": False}.
+    eng_okf = SimulatedSynthEngine({"filter_cutoff": 0.15, "amp_attack": 0.70, "stereo_width": 0.15})
+    snap_okf = eng_okf.snapshot()
+    state_okf = {"calls": 0}
+
+    def _partial_false_apply(changes: list[dict[str, Any]]) -> dict[str, Any]:
+        state_okf["calls"] += 1
+        if state_okf["calls"] == 1:
+            eng_okf.apply(changes[:1])
+            return {"ok": False, "error": "partial param rejection"}
+        return eng_okf.apply(changes)
+
+    res_okf = converge_sound_design(
+        controls=eng_okf.controls_map(),
+        target=SOUND_TARGET_PROFILES["plucky_lead"],
+        apply_fn=_partial_false_apply,
+        audition_fn=eng_okf.audition,
+        max_iterations=4,
+    )
+    assert state_okf["calls"] == 2
+    assert res_okf["ok"] is False
+    assert res_okf["rolled_back_to_best"] is True
+    assert "partial param rejection" in res_okf["error"]
+    assert eng_okf.snapshot() == snap_okf
+
+
+def test_dsp_c4_multitrack_mix_exception_rollback_and_ok_false() -> None:
+    """[DSP-C4] converge_multitrack_mix rolls back on measure_fn/apply_fn exceptions and returns ok=False."""
+    def _make_eng() -> SimulatedMixerEngine:
+        return SimulatedMixerEngine(
+            tracks=[
+                {"track": 1, "name": "Kick", "role": "kick", "bands": {"sub": -15.0, "bass": -18.0, "mid": -26.0}},
+                {"track": 2, "name": "808", "role": "bass_808", "gain_db": 2.0, "bands": {"sub": -14.0, "bass": -17.0, "mid": -32.0}},
+            ],
+        )
+
+    # 1. apply_fn raises on iter 1 -> restore_fn called, ok=False + top-level error.
+    eng_a = _make_eng()
+    snap_a = eng_a.snapshot()
+    restores_a: list[Any] = []
+
+    def _raising_apply(acts: list[dict[str, Any]]) -> dict[str, Any]:
+        eng_a.apply(acts[:1])
+        raise RuntimeError("mixer bridge dropped")
+
+    res_a = converge_multitrack_mix(
+        tracks=eng_a.track_descriptors(),
+        measure_fn=eng_a.measure,
+        apply_fn=_raising_apply,
+        restore_fn=lambda s: (restores_a.append(s), eng_a.restore(s))[1],
+        max_iterations=3,
+    )
+    assert res_a["ok"] is False
+    assert res_a["converged"] is False
+    assert res_a["rolled_back_to_best"] is True
+    assert "mixer bridge dropped" in res_a["error"]
+    assert len(restores_a) == 1
+    assert eng_a.snapshot() == snap_a
+
+    # 2. measure_fn raises on iter 1 AFTER apply_fn mutated mixer -> restore_fn called, ok=False!
+    eng_m = _make_eng()
+    snap_m = eng_m.snapshot()
+    restores_m: list[Any] = []
+    m_calls = {"n": 0}
+
+    def _raising_measure() -> dict[str, Any]:
+        m_calls["n"] += 1
+        if m_calls["n"] == 1:
+            return eng_m.measure()
+        raise RuntimeError("meter capture failed")
+
+    res_m = converge_multitrack_mix(
+        tracks=eng_m.track_descriptors(),
+        measure_fn=_raising_measure,
+        apply_fn=eng_m.apply,
+        restore_fn=lambda s: (restores_m.append(s), eng_m.restore(s))[1],
+        max_iterations=3,
+    )
+    assert res_m["ok"] is False
+    assert res_m["rolled_back_to_best"] is True
+    assert "meter capture failed" in res_m["error"]
+    assert len(restores_m) == 1
+    assert eng_m.snapshot() == snap_m
+
+    # 3. measure_fn raises on iter 2 after iter 1 succeeded -> restores iter-1 snapshot, ok=True!
+    eng_m2 = _make_eng()
+    iter1_snap: dict[str, Any] = {}
+    m2_calls = {"n": 0}
+
+    def _raising_measure_iter2() -> dict[str, Any]:
+        m2_calls["n"] += 1
+        if m2_calls["n"] == 2:
+            out = eng_m2.measure()
+            iter1_snap.update(eng_m2.snapshot())
+            return out
+        if m2_calls["n"] == 3:
+            raise RuntimeError("iter2 audio glitch")
+        return eng_m2.measure()
+
+    res_m2 = converge_multitrack_mix(
+        tracks=eng_m2.track_descriptors(),
+        measure_fn=_raising_measure_iter2,
+        apply_fn=eng_m2.apply,
+        restore_fn=eng_m2.restore,
+        max_iterations=4,
+    )
+    assert res_m2["best_iteration"] == 1
+    assert res_m2["ok"] is True
+    assert res_m2["rolled_back_to_best"] is True
+    assert "iter2 audio glitch" in res_m2["error"]
+    assert eng_m2.snapshot() == iter1_snap
+
+
+def test_dsp_c4_kick_bass_and_vocal_pocket_exception_and_partial_apply_rollback() -> None:
+    """[DSP-C4] Partial apply / exception / ok=False rollback in kick/bass and vocal pocket controllers."""
+    # --- Kick/Bass: partial EQ failure (edit #1 mutates bass, edit #2 kick raises) ---
+    eng_kb = SimulatedMixerEngine(
+        tracks=[
+            {"track": 1, "name": "Kick", "role": "kick", "bands": {"sub": -15.0, "bass": -18.0, "mid": -28.0}},
+            {"track": 2, "name": "808", "role": "bass_808", "gain_db": 2.0, "bands": {"sub": -14.0, "bass": -17.0, "mid": -32.0}},
+        ],
+    )
+    kb_snap = eng_kb.snapshot()
+    eq_seen = {"n": 0}
+
+    def _partial_kb_eq(**kw: Any) -> dict[str, Any]:
+        eq_seen["n"] += 1
+        if eq_seen["n"] == 2:
+            raise RuntimeError("kick EQ write fault")
+        return eng_kb.apply_eq(**kw)
+
+    res_kb_eq = converge_kick_bass_unmask(
+        kick_track=1,
+        bass_track=2,
+        measure_pair_fn=lambda: eng_kb.measure_kick_bass_pair(1, 2),
+        apply_eq_fn=_partial_kb_eq,
+        apply_gain_fn=eng_kb.apply_gain,
+        max_iterations=3,
+    )
+    assert res_kb_eq["ok"] is False
+    assert res_kb_eq["rolled_back_to_best"] is True
+    assert "kick EQ write fault" in res_kb_eq["error"]
+    assert eng_kb.snapshot() == kb_snap
+
+    # --- Kick/Bass: apply_gain_fn returns {"ok": False} after EQ applied ---
+    eng_kbg = SimulatedMixerEngine(
+        tracks=[
+            {"track": 1, "name": "Kick", "role": "kick", "bands": {"sub": -15.0, "bass": -18.0, "mid": -28.0}},
+            {"track": 2, "name": "808", "role": "bass_808", "gain_db": 2.5, "bands": {"sub": -13.0, "bass": -16.0, "mid": -32.0}},
+        ],
+    )
+    kbg_snap = eng_kbg.snapshot()
+    gain_calls = {"n": 0}
+
+    def _fail_once_gain(track: int, gain_db: float) -> dict[str, Any]:
+        gain_calls["n"] += 1
+        if gain_calls["n"] == 1:
+            eng_kbg.apply_gain(track=track, gain_db=gain_db)
+            return {"ok": False, "error": "bass fader locked"}
+        return eng_kbg.apply_gain(track=track, gain_db=gain_db)
+
+    res_kbg = converge_kick_bass_unmask(
+        kick_track=1,
+        bass_track=2,
+        measure_pair_fn=lambda: eng_kbg.measure_kick_bass_pair(1, 2),
+        apply_eq_fn=eng_kbg.apply_eq,
+        apply_gain_fn=_fail_once_gain,
+        max_iterations=3,
+    )
+    assert res_kbg["ok"] is False
+    assert res_kbg["rolled_back_to_best"] is True
+    assert "bass fader locked" in res_kbg["error"]
+    assert eng_kbg.snapshot() == kbg_snap
+
+    # --- Kick/Bass: measure_pair_fn raises after edits applied ---
+    eng_kbm = SimulatedMixerEngine(
+        tracks=[
+            {"track": 1, "name": "Kick", "role": "kick", "bands": {"sub": -15.0, "bass": -18.0, "mid": -28.0}},
+            {"track": 2, "name": "808", "role": "bass_808", "gain_db": 2.0, "bands": {"sub": -14.0, "bass": -17.0, "mid": -32.0}},
+        ],
+    )
+    kbm_snap = eng_kbm.snapshot()
+    kbm_calls = {"n": 0}
+
+    def _boom_kb_measure() -> dict[str, Any]:
+        kbm_calls["n"] += 1
+        if kbm_calls["n"] == 1:
+            return eng_kbm.measure_kick_bass_pair(1, 2)
+        raise RuntimeError("pair analyzer crashed")
+
+    res_kbm = converge_kick_bass_unmask(
+        kick_track=1,
+        bass_track=2,
+        measure_pair_fn=_boom_kb_measure,
+        apply_eq_fn=eng_kbm.apply_eq,
+        apply_gain_fn=eng_kbm.apply_gain,
+        max_iterations=3,
+    )
+    assert res_kbm["ok"] is False
+    assert res_kbm["rolled_back_to_best"] is True
+    assert "pair analyzer crashed" in res_kbm["error"]
+    assert eng_kbm.snapshot() == kbm_snap
+
+    # --- Vocal Pocket: partial EQ ok=False + ValueError in gain + measure exception ---
+    def _make_vp_eng() -> SimulatedMixerEngine:
+        return SimulatedMixerEngine(
+            tracks=[
+                {"track": 1, "name": "Vocal", "role": "vocal", "gain_db": -3.0, "bands": {"mid": -22.0, "presence": -22.5, "sibilance": -17.5}},
+                {"track": 2, "name": "Synth", "role": "lead", "gain_db": 2.0, "bands": {"mid": -22.0, "presence": -18.5, "sibilance": -26.0}},
+                {"track": 3, "name": "Pad", "role": "chords_pad", "bands": {"mid": -24.0, "presence": -23.0, "sibilance": -32.0}},
+            ],
+        )
+
+    eng_vp1 = _make_vp_eng()
+    vp1_snap = eng_vp1.snapshot()
+    vp_eq_calls = {"n": 0}
+
+    def _partial_vp_eq(**kw: Any) -> dict[str, Any]:
+        vp_eq_calls["n"] += 1
+        if vp_eq_calls["n"] == 2:
+            eng_vp1.apply_eq(**kw)
+            return {"ok": False, "error": "pad EQ slot busy"}
+        return eng_vp1.apply_eq(**kw)
+
+    res_vp1 = converge_vocal_pocket(
+        vocal_track=1,
+        instrumental_tracks=[2, 3],
+        measure_fn=lambda: eng_vp1.measure_vocal_pocket(1, [2, 3]),
+        apply_eq_fn=_partial_vp_eq,
+        apply_gain_fn=eng_vp1.apply_gain,
+        max_iterations=3,
+    )
+    assert res_vp1["ok"] is False
+    assert res_vp1["rolled_back_to_best"] is True
+    assert "pad EQ slot busy" in res_vp1["error"]
+    assert eng_vp1.snapshot()["tracks"][2]["eq"][1]["gain_db"] == vp1_snap["tracks"][2]["eq"][1]["gain_db"]
+    assert eng_vp1.snapshot()["tracks"][3]["eq"][1]["gain_db"] == vp1_snap["tracks"][3]["eq"][1]["gain_db"]
+
+    # ValueError in apply_gain_fn (must not double-invoke and must restore prior EQ edits!)
+    eng_vp2 = _make_vp_eng()
+    vp2_snap = eng_vp2.snapshot()
+    vp_gain_calls = {"n": 0}
+
+    def _vp_gain_value_error(track: int, gain_db: float) -> dict[str, Any]:
+        vp_gain_calls["n"] += 1
+        if vp_gain_calls["n"] == 1:
+            raise ValueError("vocal gain out of range")
+        return eng_vp2.apply_gain(track=track, gain_db=gain_db)
+
+    res_vp2 = converge_vocal_pocket(
+        vocal_track=1,
+        instrumental_tracks=[2, 3],
+        measure_fn=lambda: eng_vp2.measure_vocal_pocket(1, [2, 3]),
+        apply_eq_fn=eng_vp2.apply_eq,
+        apply_gain_fn=_vp_gain_value_error,
+        max_iterations=3,
+    )
+    assert res_vp2["ok"] is False
+    assert res_vp2["rolled_back_to_best"] is True
+    assert "vocal gain out of range" in res_vp2["error"]
+    assert vp_gain_calls["n"] == 2  # 1 failing call + 1 restore call (no double-invoke!)
+    assert eng_vp2.snapshot()["tracks"][2]["eq"][1]["gain_db"] == vp2_snap["tracks"][2]["eq"][1]["gain_db"]
+    assert eng_vp2.snapshot()["tracks"][1]["eq"][2]["gain_db"] == vp2_snap["tracks"][1]["eq"][2]["gain_db"]
+    assert eng_vp2.snapshot()["tracks"][1]["gain_db"] == vp2_snap["tracks"][1]["gain_db"]
+
+    # measure_fn raises after edits applied
+    eng_vp3 = _make_vp_eng()
+    vp3_snap = eng_vp3.snapshot()
+    vp3_calls = {"n": 0}
+
+    def _vp_measure_boom() -> dict[str, Any]:
+        vp3_calls["n"] += 1
+        if vp3_calls["n"] == 1:
+            return eng_vp3.measure_vocal_pocket(1, [2, 3])
+        raise RuntimeError("vocal bus meter lost")
+
+    res_vp3 = converge_vocal_pocket(
+        vocal_track=1,
+        instrumental_tracks=[2, 3],
+        measure_fn=_vp_measure_boom,
+        apply_eq_fn=eng_vp3.apply_eq,
+        apply_gain_fn=eng_vp3.apply_gain,
+        max_iterations=3,
+    )
+    assert res_vp3["ok"] is False
+    assert res_vp3["rolled_back_to_best"] is True
+    assert "vocal bus meter lost" in res_vp3["error"]
+    assert eng_vp3.snapshot()["tracks"][2]["eq"][1]["gain_db"] == vp3_snap["tracks"][2]["eq"][1]["gain_db"]
+    assert eng_vp3.snapshot()["tracks"][1]["gain_db"] == vp3_snap["tracks"][1]["gain_db"]
+
+
+def test_dsp_h10_plugin_semantics_compat_lock_groups_param_idx_and_float_polarity() -> None:
+    """[DSP-H10] Group inference on map_plugin_parameters output, param_idx, and float polarity."""
+    from fl_studio_mcp import plugin_semantics
+
+    raw_params = [
+        {"idx": 10, "name": "Filter 1 Cutoff", "value": 0.25},
+        {"idx": 11, "name": "Filter 1 Reso", "value": 0.20},
+        {"idx": 20, "name": "Env 1 Attack", "value": 0.65},
+        {"idx": 21, "name": "Env 1 Sustain", "value": 0.80},
+        {"idx": 30, "name": "Sub Osc Level", "value": 0.75},
+        {"idx": 40, "name": "Reverb Width", "value": 0.15},
+    ]
+    mapped = plugin_semantics.map_plugin_parameters("Serum", raw_params, use_learned_cache=False)
+    controls = mapped["controls"]
+    assert "cutoff" in controls and "group" not in controls["cutoff"]
+    assert "env_attack" in controls and "group" not in controls["env_attack"]
+
+    state = {k: float(v["value"]) for k, v in controls.items()}
+
+    def _apply(changes: list[dict[str, Any]]) -> dict[str, Any]:
+        for ch in changes:
+            state[ch["control"]] = float(ch["after"])
+        return {"ok": True}
+
+    def _aud() -> dict[str, Any]:
+        return {
+            "ok": True,
+            "silent": False,
+            "centroid_hz": 300.0 + 4000.0 * state["cutoff"],
+            "attack_ms": 2.0 + 300.0 * state["env_attack"],
+            "sub_ratio": 0.10 + 0.70 * state["sub_level"],
+            "stereo_width": 0.05 + 0.90 * state["stereo_width"],
+        }
+
+    res = converge_sound_design(
+        controls=controls,
+        target={"centroid_hz": 3200.0, "attack_ms": 8.0, "sub_ratio": 0.18, "stereo_width": 0.75},
+        apply_fn=_apply,
+        audition_fn=_aud,
+        lock_groups=["filter", "amp_env"],
+        max_iterations=6,
+    )
+    assert res["ok"] is True
+    # Filter & amp_env controls had no "group" key yet were inferred and locked!
+    assert state["cutoff"] == pytest.approx(0.25)
+    assert state["resonance"] == pytest.approx(0.20)
+    assert state["env_attack"] == pytest.approx(0.65)
+    assert state["env_sustain"] == pytest.approx(0.80)
+    # Unlocked controls converged cleanly.
+    assert state["sub_level"] < 0.30
+    assert state["stereo_width"] > 0.65
+
+    # param_idx + float polarity (-1.0 and -0.5 -> -1; bool / NaN -> +1)
+    p_state = {"cutoff": 0.85, "stereo_width": 0.20}
+    recorded_changes: list[dict[str, Any]] = []
+    controls_float_pol = {
+        "cutoff": {"param_idx": 77, "name": "Float Inv Cutoff", "value": 0.85, "polarity": -1.0},
+        "stereo_width": {"param_idx": 88, "name": "Bool Pol Width", "value": 0.20, "polarity": False},
+    }
+
+    def _apply_fp(changes: list[dict[str, Any]]) -> dict[str, Any]:
+        recorded_changes.extend(changes)
+        for ch in changes:
+            p_state[ch["control"]] = float(ch["after"])
+        return {"ok": True}
+
+    def _aud_fp() -> dict[str, Any]:
+        return {
+            "ok": True,
+            "silent": False,
+            "centroid_hz": 200.0 + 4500.0 * (1.0 - p_state["cutoff"]),
+            "stereo_width": 0.05 + 0.90 * p_state["stereo_width"],
+        }
+
+    dry_fp = converge_sound_design(
+        controls=controls_float_pol,
+        target={"centroid_hz": 3200.0, "stereo_width": 0.75},
+        apply_fn=_apply_fp,
+        audition_fn=_aud_fp,
+        dry_run=True,
+    )
+    by_ctrl = {c["control"]: c for c in dry_fp["proposed_changes"]}
+    assert by_ctrl["cutoff"]["param"] == 77
+    assert by_ctrl["cutoff"]["index"] == 77
+    assert by_ctrl["cutoff"]["group"] == "filter"
+    # Float polarity -1.0 makes Phase A move cutoff DOWNWARD to raise centroid!
+    assert by_ctrl["cutoff"]["after"] < 0.85
+    assert by_ctrl["stereo_width"]["param"] == 88
+    # Bool polarity False must NOT become -1 -> moves UPWARD to increase stereo_width!
+    assert by_ctrl["stereo_width"]["after"] > 0.20
+
+
+def test_dsp_m12_kick_bass_rollback_preserves_eq_bandwidth() -> None:
+    """[DSP-M12] converge_kick_bass_unmask preserves exact bass_eq_bw and kick_eq_bw on rollback."""
+    # Case A: rollback to custom initial bandwidths on iteration 1 regression.
+    eq_calls: list[dict[str, Any]] = []
+    state = {"bass_eq_db": -1.0, "bass_eq_hz": 62.0, "bass_eq_bw": 0.72, "kick_eq_db": 0.5, "kick_eq_hz": 88.0, "kick_eq_bw": 0.64}
+    meas_n = {"n": 0}
+
+    def _meas_a() -> dict[str, Any]:
+        meas_n["n"] += 1
+        if meas_n["n"] == 1:
+            return {
+                "ok": True, "silent": False, "masking_db": 9.0, "clash_freq_hz": 62.0, "clash_bw": 0.82,
+                "low_end_correlation": 0.85, **state, "bass_gain_db": 0.0,
+            }
+        # Always regress to force immediate rollback to init_state.
+        return {
+            "ok": True, "silent": False, "masking_db": 12.0, "clash_freq_hz": 62.0, "clash_bw": 0.82,
+            "low_end_correlation": 0.85, **state, "bass_gain_db": 0.0,
+        }
+
+    def _apply_eq_a(track: int, band: int, freq_hz: float, gain_db: float, bandwidth: float = 0.5) -> dict[str, Any]:
+        eq_calls.append({"track": track, "band": band, "freq_hz": freq_hz, "gain_db": gain_db, "bandwidth": bandwidth})
+        if track == 2:
+            state["bass_eq_db"], state["bass_eq_hz"], state["bass_eq_bw"] = gain_db, freq_hz, bandwidth
+        elif track == 1:
+            state["kick_eq_db"], state["kick_eq_hz"], state["kick_eq_bw"] = gain_db, freq_hz, bandwidth
+        return {"ok": True}
+
+    res_a = converge_kick_bass_unmask(
+        kick_track=1,
+        bass_track=2,
+        measure_pair_fn=_meas_a,
+        apply_eq_fn=_apply_eq_a,
+        apply_gain_fn=lambda track, gain_db: {"ok": True},
+        max_iterations=1,
+    )
+    assert res_a["rolled_back_to_best"] is True
+    assert state["bass_eq_bw"] == pytest.approx(0.72)
+    assert state["kick_eq_bw"] == pytest.approx(0.64)
+
+    # Case B: iter 1 accepted with bass_eq_bw=0.78 & kick_eq_bw=0.60, iter 2 regresses -> restores 0.78 & 0.60!
+    state_b = {"bass_eq_db": 0.0, "bass_eq_hz": 60.0, "bass_eq_bw": 0.50, "kick_eq_db": 0.0, "kick_eq_hz": 95.0, "kick_eq_bw": 0.50}
+    meas_b_n = {"n": 0}
+
+    def _meas_b() -> dict[str, Any]:
+        meas_b_n["n"] += 1
+        if meas_b_n["n"] == 1:
+            return {
+                "ok": True, "silent": False, "masking_db": 9.5, "clash_freq_hz": 60.0, "clash_bw": 0.78,
+                "low_end_correlation": 0.85, **state_b, "bass_gain_db": 0.0,
+            }
+        if meas_b_n["n"] == 2:
+            return {
+                "ok": True, "silent": False, "masking_db": 5.5, "clash_freq_hz": 60.0, "clash_bw": 0.78,
+                "low_end_correlation": 0.85, **state_b, "bass_gain_db": 0.0,
+            }
+        # Iteration 2 regresses -> roll back to iteration 1!
+        return {
+            "ok": True, "silent": False, "masking_db": 9.8, "clash_freq_hz": 60.0, "clash_bw": 0.78,
+            "low_end_correlation": 0.85, **state_b, "bass_gain_db": 0.0,
+        }
+
+    def _apply_eq_b(track: int, band: int, freq_hz: float, gain_db: float, bandwidth: float = 0.5) -> dict[str, Any]:
+        if track == 2:
+            state_b["bass_eq_db"], state_b["bass_eq_hz"], state_b["bass_eq_bw"] = gain_db, freq_hz, bandwidth
+        elif track == 1:
+            state_b["kick_eq_db"], state_b["kick_eq_hz"], state_b["kick_eq_bw"] = gain_db, freq_hz, bandwidth
+        return {"ok": True}
+
+    res_b = converge_kick_bass_unmask(
+        kick_track=1,
+        bass_track=2,
+        measure_pair_fn=_meas_b,
+        apply_eq_fn=_apply_eq_b,
+        apply_gain_fn=lambda track, gain_db: {"ok": True},
+        max_iterations=2,
+    )
+    assert res_b["best_iteration"] == 1
+    assert res_b["rolled_back_to_best"] is True
+    assert state_b["bass_eq_bw"] == pytest.approx(0.78)
+    assert state_b["kick_eq_bw"] == pytest.approx(0.60)
+
+
+def test_dsp_m13_inverted_eq_gain_fallback_and_vocal_string_keys() -> None:
+    """[DSP-M13] Gain fallback continues after inverted EQ AND vocal pocket honors JSON string keys."""
+    # 1. Kick/Bass: bass_low <= kick_low + 1.2 so iter 1 proposes ONLY EQ (no gain_edits).
+    # Inverted EQ fails on iter 1 -> disables EQ -> iter 2+ falls back to bass gain trim!
+    eng_kb = SimulatedMixerEngine(
+        tracks=[
+            {
+                "track": 1, "name": "Kick", "role": "kick", "crest_db": 10.0, "stereo_width": 0.05,
+                "bands": {"sub": -15.0, "bass": -18.0, "low_mid": -28.0, "mid": -27.0, "presence": -32.0, "sibilance": -40.0, "air": -46.0},
+            },
+            {
+                "track": 2, "name": "808", "role": "bass_808", "crest_db": 5.5, "stereo_width": 0.10, "gain_db": 0.0,
+                "bands": {"sub": -15.5, "bass": -18.5, "low_mid": -26.0, "mid": -32.0, "presence": -42.0, "sibilance": -48.0, "air": -52.0},
+            },
+        ],
+        inverted_eq_tracks={2},
+    )
+    res_kb = converge_kick_bass_unmask(
+        kick_track=1,
+        bass_track=2,
+        measure_pair_fn=lambda: eng_kb.measure_kick_bass_pair(1, 2),
+        apply_eq_fn=eng_kb.apply_eq,
+        apply_gain_fn=eng_kb.apply_gain,
+        max_iterations=4,
+        target_masking_db=3.0,
+    )
+    assert res_kb["ok"] is True
+    assert res_kb["rolled_back_to_best"] is True
+    assert len(res_kb["history"]) >= 2
+    assert res_kb["history"][0]["accepted"] is False
+    assert res_kb["history"][0]["gain_edits"] == []  # Confirmed iter 1 had no gain edits
+    assert len(res_kb["applied_gain"]) >= 1  # Gain fallback ran on subsequent iterations!
+    assert res_kb["final_masking_db"] < res_kb["baseline_masking_db"] - 2.0
+    assert eng_kb.snapshot()["tracks"][2]["eq"][0]["gain_db"] == pytest.approx(0.0)
+
+    # 2. Vocal Pocket: v2i >= 1.8 so iter 1 proposes ONLY EQ (no gain_edits).
+    # Inverted EQ fails on iter 1 -> disables EQ -> iter 2+ falls back to vocal gain boost!
+    vp_state = {"inst_eq": 0.0, "vocal_gain": 0.0}
+
+    def _vp_inv_meas() -> dict[str, Any]:
+        # Inverted EQ makes inst_eq cut actually BOOST instrumental presence!
+        eff_inst_pres = -18.0 - vp_state["inst_eq"]
+        eff_vox_pres = -17.5 + vp_state["vocal_gain"]
+        return {
+            "ok": True,
+            "silent": False,
+            "intelligibility_db": round(eff_vox_pres - eff_inst_pres, 3),
+            "sibilance_ratio": 0.18,
+            "vocal_to_inst_db": round(2.0 + vp_state["vocal_gain"], 3),
+            "inst_eq_db": {"2": vp_state["inst_eq"]},
+            "vocal_deess_db": 0.0,
+            "vocal_gain_db": vp_state["vocal_gain"],
+        }
+
+    def _vp_inv_eq(track: int, band: int, freq_hz: float, gain_db: float, bandwidth: float = 0.45) -> dict[str, Any]:
+        if track == 2:
+            vp_state["inst_eq"] = gain_db
+        return {"ok": True}
+
+    def _vp_inv_gain(track: int, gain_db: float) -> dict[str, Any]:
+        if track == 1:
+            vp_state["vocal_gain"] = gain_db
+        return {"ok": True}
+
+    res_vp = converge_vocal_pocket(
+        vocal_track=1,
+        instrumental_tracks=[2],
+        measure_fn=_vp_inv_meas,
+        apply_eq_fn=_vp_inv_eq,
+        apply_gain_fn=_vp_inv_gain,
+        max_iterations=4,
+        target_intelligibility_db=2.5,
+    )
+    assert res_vp["ok"] is True
+    assert res_vp["rolled_back_to_best"] is True
+    assert len(res_vp["history"]) >= 2
+    assert res_vp["history"][0]["accepted"] is False
+    assert res_vp["history"][0]["gain_edits"] == []
+    assert len(res_vp["applied_gain"]) >= 1
+    assert res_vp["final_intelligibility_db"] > res_vp["baseline_intelligibility_db"] + 1.0
+    assert vp_state["inst_eq"] == pytest.approx(0.0)
+
+    # 3. Vocal Pocket: JSON string track keys in inst_eq_db and instrumental_clash_weights!
+    str_state = {2: -3.0, 3: -1.0}
+    str_calls = {"n": 0}
+
+    def _str_key_meas() -> dict[str, Any]:
+        str_calls["n"] += 1
+        return {
+            "ok": True,
+            "silent": False,
+            # Regress on iter 1 so rollback verifies initial string-keyed inst_eq_db values!
+            "intelligibility_db": 0.5 if str_calls["n"] == 1 else -1.0,
+            "sibilance_ratio": 0.18,
+            "vocal_to_inst_db": 2.0,
+            "inst_eq_db": {"2": str_state[2], "3": str_state[3]},
+            "instrumental_clash_weights": {"2": 1.0, "3": 0.35},
+            "vocal_deess_db": 0.0,
+            "vocal_gain_db": 0.0,
+        }
+
+    dry_str = converge_vocal_pocket(
+        vocal_track=1,
+        instrumental_tracks=[2, 3],
+        measure_fn=_str_key_meas,
+        apply_eq_fn=lambda **kw: {"ok": True},
+        apply_gain_fn=lambda **kw: {"ok": True},
+        dry_run=True,
+    )
+    by_t = {e["track"]: e for e in dry_str["proposed_eq"]}
+    assert by_t[2]["before_db"] == pytest.approx(-3.0)
+    assert by_t[3]["before_db"] == pytest.approx(-1.0)
+    # Weight 1.0 on "2" produces a deeper cut than weight 0.35 on "3".
+    cut2 = by_t[2]["before_db"] - by_t[2]["after_db"]
+    cut3 = by_t[3]["before_db"] - by_t[3]["after_db"]
+    assert cut2 > cut3 * 2.0
+
+    # Rollback preserves string-keyed baseline EQ (-3.0 and -1.0, not 0.0!).
+    str_calls["n"] = 0
+
+    def _str_apply_eq(track: int, band: int, freq_hz: float, gain_db: float, bandwidth: float = 0.45) -> dict[str, Any]:
+        str_state[track] = gain_db
+        return {"ok": True}
+
+    res_str_rb = converge_vocal_pocket(
+        vocal_track=1,
+        instrumental_tracks=[2, 3],
+        measure_fn=_str_key_meas,
+        apply_eq_fn=_str_apply_eq,
+        apply_gain_fn=lambda **kw: {"ok": True},
+        max_iterations=1,
+    )
+    assert res_str_rb["rolled_back_to_best"] is True
+    assert str_state[2] == pytest.approx(-3.0)
+    assert str_state[3] == pytest.approx(-1.0)
+
+
+def test_dsp_m17_ogg_in_wav_stereo_width_extraction(tmp_path: Path) -> None:
+    """[DSP-M17] _measure_wav_stereo_width decodes FL Studio Ogg-in-WAV (0x674F / 0x6750)."""
+    import io
+    import struct
+
+    np = pytest.importorskip("numpy")
+    sf = pytest.importorskip("soundfile")
+
+    def _write_ogg_in_wav(dest: Path, stereo: Any, sr: int, fmt_tag: int) -> Path:
+        ogg_buf = io.BytesIO()
+        sf.write(ogg_buf, stereo, sr, format="OGG", subtype="VORBIS")
+        ogg_bytes = ogg_buf.getvalue()
+        assert ogg_bytes.startswith(b"OggS")
+
+        fmt_body = struct.pack("<HHIIHH", fmt_tag, 2, sr, sr * 4, 4, 16)
+        fmt_chunk = b"fmt " + struct.pack("<I", len(fmt_body)) + fmt_body
+        data_pad = b"\x00" if (len(ogg_bytes) & 1) else b""
+        data_chunk = b"data" + struct.pack("<I", len(ogg_bytes)) + ogg_bytes + data_pad
+        riff_body = b"WAVE" + fmt_chunk + data_chunk
+        dest.write_bytes(b"RIFF" + struct.pack("<I", len(riff_body)) + riff_body)
+        return dest
+
+    sr = 22050
+    t = np.linspace(0.0, 0.4, int(sr * 0.4), endpoint=False)
+    left = 0.5 * np.sin(2.0 * math.pi * 220.0 * t)
+    # Wide signal: R is 90-deg quadrature + counter-phase harmonic -> high Side/Mid ratio.
+    right_wide = 0.5 * np.cos(2.0 * math.pi * 220.0 * t) - 0.35 * np.sin(2.0 * math.pi * 440.0 * t)
+    stereo_wide = np.column_stack([left, right_wide]).astype(np.float32)
+    stereo_mono = np.column_stack([left, left]).astype(np.float32)
+
+    wide_674f = _write_ogg_in_wav(tmp_path / "fl_wide_674f.wav", stereo_wide, sr, 0x674F)
+    mono_6750 = _write_ogg_in_wav(tmp_path / "fl_mono_6750.wav", stereo_mono, sr, 0x6750)
+
+    # Confirm direct sf.SoundFile rejects the FL Ogg-in-WAV wrapper (proving fallback is exercised).
+    with pytest.raises(Exception):
+        with sf.SoundFile(str(wide_674f)):
+            pass
+
+    w_wide = closed_loop_sound._measure_wav_stereo_width(wide_674f)
+    w_mono = closed_loop_sound._measure_wav_stereo_width(mono_6750)
+    assert w_wide >= 0.55
+    assert w_mono <= 0.05
+
+    # End-to-end through resolve_sound_target(reference_path=...)
+    ref_target = resolve_sound_target(reference_path=wide_674f)
+    assert ref_target["ok"] is True
+    assert ref_target["features"]["stereo_width"] >= 0.55
+
+
+def test_dsp_l22_unclamped_baseline_outside_safe_range() -> None:
+    """[DSP-L22] Live baseline outside safe_range is preserved when converged/dry-run/rolled back."""
+    state = {"filter_cutoff": 0.98}
+    controls = {
+        "filter_cutoff": {
+            "idx": 0,
+            "name": "Cutoff",
+            "group": "filter",
+            "value": 0.98,
+            "safe_range": (0.1, 0.9),
+        },
+    }
+    apply_calls: list[list[dict[str, Any]]] = []
+
+    def _apply(changes: list[dict[str, Any]]) -> dict[str, Any]:
+        apply_calls.append(changes)
+        for ch in changes:
+            state[ch["control"]] = float(ch["after"])
+        return {"ok": True}
+
+    def _aud() -> dict[str, Any]:
+        return {"ok": True, "silent": False, "centroid_hz": 400.0 + 4000.0 * state["filter_cutoff"]}
+
+    # Case A: already converged at baseline -> final_params keeps 0.98 (NOT clamped 0.9), zero applies!
+    conv_res = converge_sound_design(
+        controls=controls,
+        target={"centroid_hz": 400.0 + 4000.0 * 0.98},
+        apply_fn=_apply,
+        audition_fn=_aud,
+    )
+    assert conv_res["ok"] is True
+    assert conv_res["converged"] is True
+    assert conv_res["iterations_used"] == 0
+    assert apply_calls == []
+    assert conv_res["final_params"]["filter_cutoff"] == pytest.approx(0.98)
+
+    # Case B: dry_run reports live baseline 0.98 while clamping proposed optimization step into [0.1, 0.9].
+    dry_res = converge_sound_design(
+        controls=controls,
+        target={"centroid_hz": 1200.0},
+        apply_fn=_apply,
+        audition_fn=_aud,
+        dry_run=True,
+    )
+    assert dry_res["final_params"]["filter_cutoff"] == pytest.approx(0.98)
+    assert dry_res["proposed_changes"][0]["before"] == pytest.approx(0.98)
+    assert 0.1 <= dry_res["proposed_changes"][0]["after"] <= 0.9
+
+    # Case C: optimization improves -> proposed step is clamped inside [0.1, 0.9].
+    opt_res = converge_sound_design(
+        controls=controls,
+        target={"centroid_hz": 3800.0},
+        apply_fn=_apply,
+        audition_fn=_aud,
+        max_iterations=4,
+    )
+    assert opt_res["ok"] is True
+    assert 0.1 <= state["filter_cutoff"] <= 0.9
+    assert 0.1 <= opt_res["final_params"]["filter_cutoff"] <= 0.9
+
+    # Case D: optimization worsens -> strict rollback restores exact unclamped baseline 0.98!
+    state["filter_cutoff"] = 0.98
+    w_calls = {"n": 0}
+
+    def _worse_aud() -> dict[str, Any]:
+        w_calls["n"] += 1
+        return {"ok": True, "silent": False, "centroid_hz": 2000.0 if w_calls["n"] == 1 else 9000.0}
+
+    rb_res = converge_sound_design(
+        controls=controls,
+        target={"centroid_hz": 1600.0},
+        apply_fn=_apply,
+        audition_fn=_worse_aud,
+        max_iterations=2,
+    )
+    assert rb_res["rolled_back_to_best"] is True
+    assert state["filter_cutoff"] == pytest.approx(0.98)
+    assert rb_res["final_params"]["filter_cutoff"] == pytest.approx(0.98)

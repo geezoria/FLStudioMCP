@@ -75,10 +75,29 @@ _MIXER_PAN_SCALE = 6400.0
 _MIN_SAMPLE_RATE = 8000
 _MAX_SAMPLE_RATE = 96000
 _MAX_RENDER_SECONDS = 300.0
+_MIN_TEMPO_BPM = 10.0
+_MAX_TEMPO_BPM = 999.0
+_DEFAULT_TEMPO_BPM = 130.0
 _AUTO_BLOCK_SIZE = 128
 _SILENCE_DBFS = -120.0
 _SILENCE_RMS_THRESH_DBFS = -85.0
 _SOFT_CLIP_CEILING_DBFS = -0.3
+
+# Security & resource ceilings (prevent OOM, decompression bombs, AST DoS, oracle reads).
+MAX_SAMPLE_FILE_BYTES = 64 * 1024 * 1024
+_MIN_SOURCE_SAMPLE_RATE = 4000
+_MAX_SOURCE_SAMPLE_RATE = 384000
+_MAX_SAMPLE_CHANNELS = 32
+_MAX_SAMPLE_CACHE_BYTES = 128 * 1024 * 1024
+_MAX_EXPANDED_NOTES = 50_000
+_MAX_EXPANDED_AUDIO_CLIPS = 10_000
+_MAX_MIXER_BUFFER_BYTES = 256 * 1024 * 1024
+_MAX_FORMULA_LEN = 512
+_MAX_FORMULA_AST_NODES = 64
+_MAX_FORMULA_AST_DEPTH = 16
+_ALLOWED_SAMPLE_EXTENSIONS: frozenset[str] = frozenset({
+    ".wav", ".flac", ".ogg", ".mp3", ".aif", ".aiff", ".wv",
+})
 
 # FL Studio default Sampler attenuation (~-5.2 dB headroom law vs full-scale synth generators).
 _SAMPLER_HEADROOM_GAIN = 0.48
@@ -256,7 +275,7 @@ _SAFE_BINOPS: dict[type[ast.AST], Any] = {
     ast.Sub: operator.sub,
     ast.Mult: operator.mul,
     ast.Div: lambda a, b: a / b if abs(b) > 1e-12 else 0.0,
-    ast.Pow: lambda a, b: (a ** b) if (a >= 0 or b == int(b)) and abs(b) <= 32 else 0.0,
+    ast.Pow: lambda a, b: (a ** b) if (a >= 0 or b == int(b)) and abs(a) <= 1e6 and abs(b) <= 32 else 0.0,
     ast.Mod: lambda a, b: a % b if abs(b) > 1e-12 else 0.0,
 }
 _SAFE_UNARYOPS: dict[type[ast.AST], Any] = {
@@ -300,12 +319,36 @@ def _compile_fl_formula(formula: str | None) -> Any | None:
     cleaned = formula.strip()
     if not cleaned or cleaned.casefold() == "input":
         return None
+    if len(cleaned) > _MAX_FORMULA_LEN:
+        log.warning(
+            "Ignoring overly long FL automation formula (%d chars): %r",
+            len(cleaned),
+            cleaned[:120],
+        )
+        return None
     expr_text = cleaned.replace("^", "**")
     try:
         tree = ast.parse(expr_text, mode="eval")
-    except SyntaxError:
-        log.warning("Ignoring unparseable FL automation formula %r", formula)
+    except (SyntaxError, RecursionError, MemoryError, ValueError):
+        log.warning("Ignoring unparseable FL automation formula %r", cleaned[:120])
         return None
+
+    # Iteratively enforce AST node count & depth caps to prevent RecursionError / CPU DoS.
+    node_count = 0
+    stack: list[tuple[ast.AST, int]] = [(tree, 0)]
+    while stack:
+        cur_node, depth = stack.pop()
+        node_count += 1
+        if node_count > _MAX_FORMULA_AST_NODES or depth > _MAX_FORMULA_AST_DEPTH:
+            log.warning(
+                "Ignoring overly complex FL automation formula (nodes>%d or depth>%d): %r",
+                _MAX_FORMULA_AST_NODES,
+                _MAX_FORMULA_AST_DEPTH,
+                cleaned[:120],
+            )
+            return None
+        for child in ast.iter_child_nodes(cur_node):
+            stack.append((child, depth + 1))
 
     def _eval_node(node: ast.AST, inp: float) -> float:
         if isinstance(node, ast.Expression):
@@ -342,7 +385,7 @@ def _compile_fl_formula(formula: str | None) -> Any | None:
         if not math.isfinite(test_val):
             raise ValueError("non-finite")
     except Exception:
-        log.warning("Ignoring unsupported FL automation formula %r", formula)
+        log.warning("Ignoring unsupported FL automation formula %r", cleaned[:120])
         return None
 
     def _apply(val: float) -> float:
@@ -378,15 +421,37 @@ def _split_clean_rel_parts(raw_tail: str) -> list[str] | None:
     return parts or None
 
 
+def _trusted_sample_roots(project_dir: Path) -> list[Path]:
+    """Return resolved trusted roots allowed for direct absolute ``ev 196`` sample reads."""
+    roots: list[Path] = []
+    for candidate in (project_dir, paths.fl_install_dir(), paths.user_data_dir(), *path_guard.allowed_roots()):
+        if candidate is None:
+            continue
+        try:
+            roots.append(candidate.expanduser().resolve(strict=False))
+        except (OSError, RuntimeError, ValueError):
+            continue
+    return roots
+
+
+def _has_allowed_audio_ext(path_or_text: Path | str) -> bool:
+    if isinstance(path_or_text, Path):
+        return path_or_text.suffix.lower() in _ALLOWED_SAMPLE_EXTENSIONS
+    return Path(path_or_text.replace("\\", "/")).suffix.lower() in _ALLOWED_SAMPLE_EXTENSIONS
+
+
 def _resolve_sample_path_safe(
     raw_path: str,
     project_dir: Path,
     warnings_out: list[str],
 ) -> Path | None:
-    """Resolve a channel's ``sample_path`` safely with FL macro & ``path_guard`` enforcement.
+    """Resolve a channel's ``sample_path`` safely with FL macro, audio-ext, & root enforcement.
 
-    Never traverses ``..`` in FL macro paths or relative paths, and validates every
-    resolved candidate with ``path_guard.guard_path`` before any file read.
+    Never traverses ``..`` in FL macro paths or relative paths, restricts reads to
+    known audio extensions, confines absolute paths to trusted audio roots
+    (``project_dir``, FL install/user data dirs, ``FLMCP_ALLOWED_DIRS``, or portable
+    ``project_dir / basename``) without leaking file existence outside those roots,
+    and validates every candidate with ``path_guard.guard_path`` before any file read.
     """
     text = (raw_path or "").strip()
     if not text:
@@ -412,6 +477,9 @@ def _resolve_sample_path_safe(
         if parts is None:
             warnings_out.append(f"Blocked unsafe '..' traversal in FL macro sample path: {raw_path!r}")
             return None
+        if not _has_allowed_audio_ext(parts[-1]):
+            warnings_out.append(f"Blocked sample path with unsupported non-audio extension: {raw_path!r}")
+            return None
 
         install = paths.fl_install_dir()
         udd = paths.user_data_dir()
@@ -436,6 +504,9 @@ def _resolve_sample_path_safe(
             if not path_guard._is_within(cand_resolved, root_resolved):
                 warnings_out.append(f"Blocked FL macro path escaping root ({matched_macro}): {raw_path!r}")
                 return None
+            if not _has_allowed_audio_ext(cand_resolved):
+                warnings_out.append(f"Blocked sample path resolving to non-audio extension: {raw_path!r}")
+                return None
             try:
                 guarded = path_guard.guard_path(
                     cand_resolved, mode="read", purpose="sample audio", allow_missing=True
@@ -443,7 +514,7 @@ def _resolve_sample_path_safe(
             except ValueError as exc:
                 warnings_out.append(f"Blocked sample path by security guard ({raw_path!r}): {exc}")
                 return None
-            if guarded.is_file():
+            if _has_allowed_audio_ext(guarded) and guarded.is_file():
                 return guarded
         return None
 
@@ -454,12 +525,16 @@ def _resolve_sample_path_safe(
         or bool(_WIN_DRIVE_RE.match(text))
         or text.startswith(("\\\\", "//"))
     )
+    proj_resolved = project_dir.resolve(strict=False)
+
     if not is_abs:
         parts = _split_clean_rel_parts(text)
         if parts is None:
             warnings_out.append(f"Blocked unsafe relative sample path traversal: {raw_path!r}")
             return None
-        proj_resolved = project_dir.resolve(strict=False)
+        if not _has_allowed_audio_ext(parts[-1]):
+            warnings_out.append(f"Blocked sample path with unsupported non-audio extension: {raw_path!r}")
+            return None
         candidate = proj_resolved.joinpath(*parts)
         try:
             cand_resolved = candidate.resolve(strict=False)
@@ -468,6 +543,9 @@ def _resolve_sample_path_safe(
         if not path_guard._is_within(cand_resolved, proj_resolved):
             warnings_out.append(f"Blocked relative sample path escaping project directory: {raw_path!r}")
             return None
+        if not _has_allowed_audio_ext(cand_resolved):
+            warnings_out.append(f"Blocked sample path resolving to non-audio extension: {raw_path!r}")
+            return None
         try:
             guarded = path_guard.guard_path(
                 cand_resolved, mode="read", purpose="sample audio", allow_missing=True
@@ -475,29 +553,66 @@ def _resolve_sample_path_safe(
         except ValueError as exc:
             warnings_out.append(f"Blocked sample path by security guard ({raw_path!r}): {exc}")
             return None
-        return guarded if guarded.is_file() else None
+        return guarded if (_has_allowed_audio_ext(guarded) and guarded.is_file()) else None
 
-    # Absolute path: guard BEFORE any stat/is_file call (blocks UNC/device/sensitive paths).
+    # Absolute path: reject non-audio extensions before touching the filesystem.
+    if not _has_allowed_audio_ext(text):
+        warnings_out.append(f"Blocked sample path with unsupported non-audio extension: {raw_path!r}")
+        return None
+
+    # Guard BEFORE any stat/is_file call (blocks UNC/device/ADS/sensitive paths).
     try:
         guarded = path_guard.guard_path(norm_text, mode="read", purpose="sample audio", allow_missing=True)
     except ValueError as exc:
-        warnings_out.append(f"Blocked sample path by security guard ({raw_path!r}): {exc}")
-        return None
-    if guarded.is_file():
-        return guarded
+        if "outside FLMCP_ALLOWED_DIRS" not in str(exc):
+            warnings_out.append(f"Blocked sample path by security guard ({raw_path!r}): {exc}")
+            return None
+        guarded = None
+
+    trusted_roots = _trusted_sample_roots(proj_resolved)
+    in_trusted = False
+    if guarded is not None:
+        if not _has_allowed_audio_ext(guarded):
+            warnings_out.append(f"Blocked sample path resolving to non-audio extension: {raw_path!r}")
+            return None
+        in_trusted = any(path_guard._is_within(guarded, root) for root in trusted_roots)
+        if in_trusted and guarded.is_file():
+            return guarded
 
     # Safe same-directory basename fallback (portable project zip/folder).
     basename = Path(text.replace("\\", "/")).name
-    if basename and basename not in (".", "..") and "/" not in basename and "\\" not in basename:
-        sibling = project_dir.resolve(strict=False) / basename
+    if (
+        basename
+        and basename not in (".", "..")
+        and "/" not in basename
+        and "\\" not in basename
+        and _has_allowed_audio_ext(basename)
+    ):
         try:
-            guarded_sib = path_guard.guard_path(
-                sibling, mode="read", purpose="sample audio", allow_missing=True
-            )
-        except ValueError:
-            return None
-        if guarded_sib.is_file():
-            return guarded_sib
+            sibling = (proj_resolved / basename).resolve(strict=False)
+        except (OSError, RuntimeError, ValueError):
+            sibling = None
+        if (
+            sibling is not None
+            and path_guard._is_within(sibling, proj_resolved)
+            and _has_allowed_audio_ext(sibling)
+        ):
+            try:
+                guarded_sib = path_guard.guard_path(
+                    sibling, mode="read", purpose="sample audio", allow_missing=True
+                )
+            except ValueError:
+                guarded_sib = None
+            if (
+                guarded_sib is not None
+                and path_guard._is_within(guarded_sib, proj_resolved)
+                and _has_allowed_audio_ext(guarded_sib)
+                and guarded_sib.is_file()
+            ):
+                return guarded_sib
+
+    if not in_trusted:
+        warnings_out.append(f"Blocked sample path outside trusted audio roots: {raw_path!r}")
     return None
 
 
@@ -510,7 +625,7 @@ def _decode_clips_extended(
     version: tuple[int, ...],
     remaining: int,
 ) -> list[dict[str, Any]]:
-    """Decode ``ev 233`` playlist clips including start/end trim offsets."""
+    """Decode ``ev 233`` playlist clips including start/end trim offsets and mute flags."""
     if not raw:
         return []
     max_tracks = 500 if version >= (12, 9, 1) else 199
@@ -527,12 +642,16 @@ def _decode_clips_extended(
             if base != 20480 or reverse >= max_tracks:
                 valid = False
                 break
+            clip_flags = struct.unpack_from("<H", raw, pos + 18)[0]
             row: dict[str, Any] = {
                 "track": max_tracks - reverse,
                 "position_ticks": int(start),
                 "length_ticks": int(length),
                 "start_offset_ticks": 0,
+                "start_offset_raw": 0.0,
                 "start_offset_beats": 0.0,
+                "start_offset_sec": 0.0,
+                "muted": bool(clip_flags & 0x2000),
             }
             if item > base:
                 row["kind"] = "pattern"
@@ -547,7 +666,7 @@ def _decode_clips_extended(
                 if stride >= 32:
                     s_off_f, _e_off_f = struct.unpack_from("<ff", raw, pos + 24)
                     if math.isfinite(s_off_f) and s_off_f > 0.0:
-                        row["start_offset_beats"] = float(s_off_f)
+                        row["start_offset_raw"] = float(s_off_f)
             rows.append(row)
         if valid:
             return rows
@@ -635,7 +754,7 @@ def inspect_flp_render_graph(
     patterns_map: dict[int, dict[str, Any]] = {}
     cur_pattern: dict[str, Any] | None = None
     arrangements: list[dict[str, Any]] = []
-    cur_arr: dict[str, Any] = {"index": 0, "name": None, "clips": []}
+    cur_arr: dict[str, Any] = {"index": 0, "name": None, "clips": [], "tracks": {}}
     explicit_arr = False
     mixer_tracks: list[dict[str, Any]] = []
     cur_mixer: dict[str, Any] | None = None
@@ -702,11 +821,18 @@ def inspect_flp_render_graph(
             cur_pattern = None
             cur_mixer = None
             explicit_arr = True
-            cur_arr = {"index": int(value), "name": None, "clips": []}
+            cur_arr = {"index": int(value), "name": None, "clips": [], "tracks": {}}
             arrangements.append(cur_arr)
             records += 1
         elif key == 241:
             cur_arr["name"] = flp_parser._string(raw, unicode_str)
+        elif key == 238 and len(raw) >= 4:
+            cur_channel = None
+            cur_pattern = None
+            tr_idx = struct.unpack_from("<I", raw, 0)[0]
+            tr_enabled = bool(raw[12]) if len(raw) >= 13 else True
+            cur_arr["tracks"][int(tr_idx)] = {"index": int(tr_idx), "enabled": tr_enabled}
+            records += 1
         elif key == 233:
             cur_channel = None
             cur_pattern = None
@@ -725,11 +851,13 @@ def inspect_flp_render_graph(
             cur_channel = None
             cur_pattern = None
             idx = len(mixer_tracks)
-            flags = struct.unpack_from("<III", raw, 0)[1] if len(raw) >= 8 else 0
+            flags: int | None = struct.unpack_from("<II", raw, 0)[1] if len(raw) >= 8 else None
             cur_mixer = {
                 "index": idx,
                 "name": pending_mixer_name or ("Master" if idx == 0 else f"Insert {idx}"),
                 "flags": flags,
+                "muted": (flags is not None and (flags & 0x04) == 0),
+                "has_ev235": False,
                 "volume": _MIXER_VOL_DEFAULT_RAW / float(_MIXER_VOL_MAX_RAW),
                 "pan": 0.0,
                 "stereo_sep": 0.0,
@@ -774,24 +902,34 @@ def inspect_flp_render_graph(
             if key == 193:
                 cur_pattern["name"] = flp_parser._string(raw, unicode_str)
             elif key == 224:
-                decoded_notes = flp_writer.decode_full_notes(raw)
-                if decoded_notes:
-                    cur_pattern["notes"].extend(decoded_notes)
-                    records += len(decoded_notes)
+                if raw and len(raw) % 24 == 0:
+                    note_count = len(raw) // 24
+                    if note_count > flp_parser._MAX_RECORDS - records:
+                        raise ValueError("Pattern notes exceed inspection limit")
+                    decoded_notes = flp_writer.decode_full_notes(raw)
+                    if decoded_notes:
+                        cur_pattern["notes"].extend(decoded_notes)
+                        records += len(decoded_notes)
         elif cur_mixer is not None:
             if key == 201:
                 cur_mixer["slots"].append(flp_parser._string(raw, unicode_str))
+            elif key == 235 and len(raw) > 0:
+                cur_mixer["has_ev235"] = True
 
         if records > flp_parser._MAX_RECORDS:
             raise ValueError("Project exceeds inspection limit")
 
-    if not explicit_arr and cur_arr["clips"]:
+    if not explicit_arr and (cur_arr["clips"] or cur_arr["tracks"]):
         arrangements.append(cur_arr)
 
     if tempo is None:
-        tempo = (coarse_tempo + fine_tempo / 1000.0) if coarse_tempo else 130.0
-    if not math.isfinite(tempo) or tempo <= 0:
-        tempo = 130.0
+        tempo = (coarse_tempo + fine_tempo / 1000.0) if coarse_tempo else _DEFAULT_TEMPO_BPM
+    if not math.isfinite(tempo) or tempo <= 0.0:
+        tempo = _DEFAULT_TEMPO_BPM
+    elif tempo < _MIN_TEMPO_BPM or tempo > _MAX_TEMPO_BPM:
+        raw_tempo = tempo
+        tempo = max(_MIN_TEMPO_BPM, min(_MAX_TEMPO_BPM, tempo))
+        warnings.append(f"Clamped out-of-range tempo {raw_tempo} BPM to {tempo} BPM")
 
     time_sig = flp_parser._resolve_header_time_signature(ts_num, ts_den, ts_mode) or {
         "numerator": 4,
@@ -865,24 +1003,41 @@ def inspect_flp_render_graph(
         patterns_list.append(pat)
 
     # Select primary arrangement clips (first arrangement with clips, else arrangement 0).
-    primary_clips: list[dict[str, Any]] = []
+    primary_arr: dict[str, Any] | None = None
     for arr in arrangements:
         if arr["clips"]:
-            primary_clips = list(arr["clips"])
+            primary_arr = arr
             break
+    if primary_arr is None and arrangements:
+        primary_arr = arrangements[0]
 
-    # Annotate channel clips as audio_clip vs automation_clip.
+    primary_clips: list[dict[str, Any]] = list(primary_arr["clips"]) if primary_arr is not None else []
+    primary_tracks: dict[int, dict[str, Any]] = primary_arr["tracks"] if primary_arr is not None else {}
+    muted_playlist_tracks: set[int] = {
+        int(idx) for idx, info in primary_tracks.items() if not info.get("enabled", True)
+    }
+
+    # Annotate channel clips as audio_clip vs automation_clip and convert raw ev 233 offsets.
+    # Audio clips store offset +24 in milliseconds; automation clips store it in beats.
     placements: list[dict[str, Any]] = []
     for clip in primary_clips:
         row = dict(clip)
+        raw_off = float(row.get("start_offset_raw", 0.0))
+        row["track_muted"] = int(row["track"]) in muted_playlist_tracks
         if row["kind"] == "channel":
             ch_info = channels_by_index.get(row["channel"])
             if ch_info is not None and (ch_info["kind"] == "automation_clip" or ch_info["envelope"] is not None):
                 row["clip_type"] = "automation_clip"
+                row["start_offset_beats"] = raw_off
+                row["start_offset_sec"] = 0.0
             else:
                 row["clip_type"] = "audio_clip"
+                row["start_offset_beats"] = 0.0
+                row["start_offset_sec"] = raw_off / 1000.0
         else:
             row["clip_type"] = "pattern"
+            row["start_offset_beats"] = 0.0
+            row["start_offset_sec"] = 0.0
         placements.append(row)
 
     # Pattern-only fallback when playlist placements are empty.
@@ -902,7 +1057,11 @@ def inspect_flp_render_graph(
                     "position_ticks": cursor,
                     "length_ticks": plen,
                     "start_offset_ticks": 0,
+                    "start_offset_raw": 0.0,
                     "start_offset_beats": 0.0,
+                    "start_offset_sec": 0.0,
+                    "muted": False,
+                    "track_muted": False,
                 })
                 cursor += plen
             warnings.append("no_playlist_placements: rendered non-empty patterns sequentially")
@@ -925,7 +1084,9 @@ def inspect_flp_render_graph(
             mixer_tracks.append({
                 "index": idx,
                 "name": "Master" if idx == 0 else f"Insert {idx}",
-                "flags": 0,
+                "flags": None,
+                "muted": False,
+                "has_ev235": False,
                 "volume": _MIXER_VOL_DEFAULT_RAW / float(_MIXER_VOL_MAX_RAW),
                 "pan": 0.0,
                 "stereo_sep": 0.0,
@@ -979,6 +1140,7 @@ def inspect_flp_render_graph(
         "channels": channels_list,
         "patterns": patterns_list,
         "placements": placements,
+        "muted_playlist_tracks": sorted(muted_playlist_tracks),
         "mixer_tracks": mixer_tracks,
         "mixer_routing": routing,
         "automation_links": automation_links,
@@ -992,44 +1154,92 @@ def inspect_flp_render_graph(
 # Lazy-import DSP helpers (numpy / scipy / soundfile only inside functions)
 # ---------------------------------------------------------------------------
 
+def _validate_source_sample_rate(sr_val: int) -> int:
+    if not (_MIN_SOURCE_SAMPLE_RATE <= sr_val <= _MAX_SOURCE_SAMPLE_RATE):
+        raise ValueError(
+            f"Unsupported audio sample rate {sr_val} Hz "
+            f"(must be in {_MIN_SOURCE_SAMPLE_RATE}..{_MAX_SOURCE_SAMPLE_RATE} Hz)"
+        )
+    return sr_val
+
+
+def _flush_subnormals(arr: Any) -> Any:
+    """Zero IEEE-754 subnormal magnitudes in-place to avoid IIR slowdowns & BLAS warnings."""
+    import numpy as np
+
+    arr[np.abs(arr) < 1e-30] = 0.0
+    return arr
+
+
 def _load_stereo_sample(
     path: Path,
     target_sr: int,
+    *,
+    max_sample_sec: float = _MAX_RENDER_SECONDS + 5.0,
 ) -> tuple[Any, int]:
     """Load an audio file as ``(N, 2)`` float32 stereo resampled to ``target_sr``."""
     import numpy as np
     from . import sample_library
 
+    file_size = path.stat().st_size
+    if file_size > MAX_SAMPLE_FILE_BYTES:
+        raise ValueError(
+            f"Sample file exceeds {MAX_SAMPLE_FILE_BYTES // (1024 * 1024)} MiB limit "
+            f"({file_size} bytes): {path.name}"
+        )
+
+    eff_max_sec = max(0.5, min(float(max_sample_sec), _MAX_RENDER_SECONDS + 5.0))
     arr: Any = None
     orig_sr = target_sr
 
-    # 1. Try soundfile (WAV/FLAC/OGG/MP3/AIFF/float32).
+    # 1. Try soundfile (WAV/FLAC/OGG/MP3/AIFF/float32) with explicit frame cap.
     sf_mod: Any = None
     try:
         import soundfile as sf
 
         sf_mod = sf
-        data, sr = sf.read(str(path), dtype="float32", always_2d=True)
-        arr = data
-        orig_sr = int(sr)
     except Exception:
-        arr = None
+        sf_mod = None
+
+    if sf_mod is not None:
+        sf_err_types = (getattr(sf_mod, "SoundFileError", RuntimeError), RuntimeError, OSError)
+        try:
+            with sf_mod.SoundFile(str(path), "r") as fh:
+                orig_sr = _validate_source_sample_rate(int(fh.samplerate))
+                if fh.channels < 1 or fh.channels > _MAX_SAMPLE_CHANNELS:
+                    raise ValueError(f"Unsupported audio channel count: {fh.channels}")
+                max_frames = max(1, int(orig_sr * eff_max_sec))
+                total_frames = int(fh.frames)
+                frames_to_read = min(total_frames, max_frames) if total_frames > 0 else max_frames
+                arr = fh.read(frames=frames_to_read, dtype="float32", always_2d=True)
+        except sf_err_types:
+            arr = None
 
     # 2. FL Studio Ogg-in-WAV (0x674F/0x6750) fallback via sample_library._extract_embedded_ogg.
     if arr is None and path.suffix.lower() == ".wav":
         ogg_bytes = sample_library._extract_embedded_ogg(path)
         if ogg_bytes is not None and sf_mod is not None:
             with sf_mod.SoundFile(io.BytesIO(ogg_bytes)) as fh:
-                arr = fh.read(dtype="float32", always_2d=True)
-                orig_sr = int(fh.samplerate)
+                orig_sr = _validate_source_sample_rate(int(fh.samplerate))
+                if fh.channels < 1 or fh.channels > _MAX_SAMPLE_CHANNELS:
+                    raise ValueError(f"Unsupported audio channel count: {fh.channels}")
+                max_frames = max(1, int(orig_sr * eff_max_sec))
+                total_frames = int(fh.frames)
+                frames_to_read = min(total_frames, max_frames) if total_frames > 0 else max_frames
+                arr = fh.read(frames=frames_to_read, dtype="float32", always_2d=True)
 
-    # 3. Pure-stdlib PCM WAV fallback.
+    # 3. Pure-stdlib PCM WAV fallback with explicit frame cap.
     if arr is None and path.suffix.lower() == ".wav":
         with wave.open(str(path), "rb") as wf:
             ch = wf.getnchannels()
             sw = wf.getsampwidth()
-            orig_sr = int(wf.getframerate())
-            raw = wf.readframes(wf.getnframes())
+            orig_sr = _validate_source_sample_rate(int(wf.getframerate()))
+            if ch < 1 or ch > _MAX_SAMPLE_CHANNELS:
+                raise ValueError(f"Unsupported WAV channel count: {ch}")
+            total_frames = int(wf.getnframes())
+            max_frames = max(1, int(orig_sr * eff_max_sec))
+            frames_to_read = min(total_frames, max_frames) if total_frames >= 0 else max_frames
+            raw = wf.readframes(frames_to_read)
         if sw == 2:
             pcm = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
         elif sw == 1:
@@ -1061,6 +1271,7 @@ def _load_stereo_sample(
     if orig_sr != target_sr and orig_sr > 0 and arr.shape[0] > 1:
         arr = _resample_stereo(arr, orig_sr, target_sr)
 
+    _flush_subnormals(arr)
     return np.ascontiguousarray(arr, dtype=np.float32), orig_sr
 
 
@@ -1068,6 +1279,8 @@ def _resample_stereo(arr: Any, src_sr: int, dst_sr: int) -> Any:
     """Fast high-quality stereo resampler (polyphase when clean ratio, else linear)."""
     import numpy as np
 
+    if src_sr <= 0 or dst_sr <= 0:
+        raise ValueError(f"Invalid resample rates: src_sr={src_sr}, dst_sr={dst_sr}")
     if src_sr == dst_sr or arr.shape[0] < 2:
         return arr
     g = math.gcd(int(src_sr), int(dst_sr))
@@ -1078,6 +1291,7 @@ def _resample_stereo(arr: Any, src_sr: int, dst_sr: int) -> Any:
             from scipy import signal
 
             out = signal.resample_poly(arr.astype(np.float64), up, down, axis=0)
+            _flush_subnormals(out)
             return out.astype(np.float32)
         except Exception:
             pass
@@ -1086,7 +1300,9 @@ def _resample_stereo(arr: Any, src_sr: int, dst_sr: int) -> Any:
     x_new = np.linspace(0.0, 1.0, n_out, dtype=np.float64)
     left = np.interp(x_new, x_old, arr[:, 0])
     right = np.interp(x_new, x_old, arr[:, 1])
-    return np.stack([left, right], axis=1).astype(np.float32)
+    out_lin = np.stack([left, right], axis=1).astype(np.float32)
+    _flush_subnormals(out_lin)
+    return out_lin
 
 
 def _apply_lowpass_sweep(stereo: Any, cutoff_blocks_hz: Any, sr: int, block_size: int) -> Any:
@@ -1104,8 +1320,9 @@ def _apply_lowpass_sweep(stereo: Any, cutoff_blocks_hz: Any, sr: int, block_size
 
     out = np.empty_like(stereo, dtype=np.float32)
     if signal is not None:
-        zi1 = np.zeros((1, 2), dtype=np.float64)
-        zi2 = np.zeros((1, 2), dtype=np.float64)
+        # Track previous stage outputs directly; SciPy DF2T lfilter([1-a], [1, -a]) expects zi = a * y_prev.
+        y1_prev = np.zeros((1, 2), dtype=np.float64)
+        y2_prev = np.zeros((1, 2), dtype=np.float64)
         x64 = stereo.astype(np.float64, copy=False)
         for bi, start in enumerate(range(0, n, block_size)):
             end = min(n, start + block_size)
@@ -1114,36 +1331,61 @@ def _apply_lowpass_sweep(stereo: Any, cutoff_blocks_hz: Any, sr: int, block_size
             if fc >= nyq_cap * 0.96:
                 seg = x64[start:end]
                 # Keep filter states tracking the dry signal to avoid clicks when sweeping back down.
-                zi1[:] = seg[-1:]
-                zi2[:] = seg[-1:]
-                out[start:end] = seg
+                y1_prev[:] = seg[-1:]
+                y2_prev[:] = seg[-1:]
+                _flush_subnormals(y1_prev)
+                _flush_subnormals(y2_prev)
+                out[start:end] = seg.astype(np.float32)
                 continue
             a = math.exp(-2.0 * math.pi * fc / sr)
             b = [1.0 - a]
             aa = [1.0, -a]
-            y1, zi1 = signal.lfilter(b, aa, x64[start:end], axis=0, zi=zi1)
-            y2, zi2 = signal.lfilter(b, aa, y1, axis=0, zi=zi2)
+            y1, _ = signal.lfilter(b, aa, x64[start:end], axis=0, zi=a * y1_prev)
+            _flush_subnormals(y1)
+            y1_prev[:] = y1[-1:]
+            y2, _ = signal.lfilter(b, aa, y1, axis=0, zi=a * y2_prev)
+            _flush_subnormals(y2)
+            y2_prev[:] = y2[-1:]
             out[start:end] = y2.astype(np.float32)
+        _flush_subnormals(out)
         return out
 
-    # Pure-numpy 1-pole fallback if scipy is absent.
+    # Pure-numpy 2-pole fallback if scipy is absent.
     y1_prev = np.zeros(2, dtype=np.float64)
     y2_prev = np.zeros(2, dtype=np.float64)
     for bi, start in enumerate(range(0, n, block_size)):
         end = min(n, start + block_size)
         fc = max(30.0, min(nyq_cap, float(cutoff_blocks_hz[min(bi, len(cutoff_blocks_hz) - 1)])))
+        if fc >= nyq_cap * 0.96:
+            seg = stereo[start:end]
+            y1_prev[:] = seg[-1]
+            y2_prev[:] = seg[-1]
+            _flush_subnormals(y1_prev)
+            _flush_subnormals(y2_prev)
+            out[start:end] = seg
+            continue
         a = math.exp(-2.0 * math.pi * fc / sr)
         one_minus_a = 1.0 - a
         for idx in range(start, end):
             y1_prev = one_minus_a * stereo[idx] + a * y1_prev
             y2_prev = one_minus_a * y1_prev + a * y2_prev
             out[idx] = y2_prev
+        _flush_subnormals(y1_prev)
+        _flush_subnormals(y2_prev)
+    _flush_subnormals(out)
     return out
 
 
 # ---------------------------------------------------------------------------
 # Voice synthesizers (Sampler + Role-Aware Polyphonic Generators + Slides)
 # ---------------------------------------------------------------------------
+
+def _clamp_midi(midi: float) -> float:
+    m = float(midi)
+    if not math.isfinite(m):
+        return 60.0
+    return max(0.0, min(127.0, m))
+
 
 def _build_note_midi_curve(
     n_samples: int,
@@ -1157,15 +1399,24 @@ def _build_note_midi_curve(
 
     if not slides:
         return None
-    curve = np.full(n_samples, base_midi, dtype=np.float64)
-    cur_pitch = base_midi
+    clamped_base = _clamp_midi(base_midi)
+    curve = np.full(n_samples, clamped_base, dtype=np.float64)
+    cur_pitch = clamped_base
+    max_span_sec = n_samples / float(sr)
     for sl in slides:
-        sl_start = max(0, int(round((sl["start_sec"] - note_start_sec) * sr)))
-        sl_dur = max(1, int(round(sl["duration_sec"] * sr)))
-        sl_end = min(n_samples, sl_start + sl_dur)
+        dt_start = float(sl["start_sec"]) - note_start_sec
+        if not math.isfinite(dt_start) or dt_start >= max_span_sec:
+            continue
+        sl_start = max(0, int(round(dt_start * sr)))
         if sl_start >= n_samples:
             continue
-        target_pitch = float(sl["target_midi"])
+        raw_sl_dur = float(sl["duration_sec"])
+        if not math.isfinite(raw_sl_dur) or raw_sl_dur <= 0.0:
+            raw_sl_dur = 0.005
+        sl_dur_sec = min(raw_sl_dur, max_span_sec + 1.0)
+        sl_dur = max(1, int(round(sl_dur_sec * sr)))
+        sl_end = min(n_samples, sl_start + sl_dur)
+        target_pitch = _clamp_midi(sl["target_midi"])
         seg_len = sl_end - sl_start
         if seg_len > 0:
             frac = np.linspace(0.0, seg_len / float(sl_dur), seg_len, endpoint=False)
@@ -1187,6 +1438,7 @@ def _synth_gm_drum_voice(
     """Synthesize a crisp stereo percussion voice (GM / FL FPC mapped)."""
     import numpy as np
 
+    midi = max(0, min(127, int(midi)))
     rng = np.random.default_rng(seed)
     hint = role_hint.casefold()
 
@@ -1292,16 +1544,29 @@ def _synth_generator_voice(
     slides: list[dict[str, Any]],
     voice_seed: int,
     channel_name: str,
+    *,
+    max_voice_samples: int | None = None,
 ) -> Any:
     """Render a single role-aware polyphonic synth voice as ``(M, 2)`` float32 stereo."""
     import numpy as np
 
+    midi = _clamp_midi(midi)
+    cap_samples = (
+        max(16, int(max_voice_samples))
+        if max_voice_samples is not None
+        else max(16, int(round((_MAX_RENDER_SECONDS + 2.0) * sr)))
+    )
+
     if role == "drums":
-        return _synth_gm_drum_voice(int(round(midi)), channel_name, sr, velocity, voice_seed)
+        drum_voice = _synth_gm_drum_voice(int(round(midi)), channel_name, sr, velocity, voice_seed)
+        return drum_voice[:cap_samples]
 
     vel_gain = max(0.0, min(1.2, float(velocity))) ** 1.15
     bright = max(0.25, min(1.8, (float(mod_x) / 128.0)))
     rel_scale = max(0.3, min(2.5, float(release_byte) / 64.0))
+
+    raw_dur = float(duration_sec) if math.isfinite(float(duration_sec)) else 0.02
+    hold_sec = max(0.02, min(raw_dur, cap_samples / float(sr)))
 
     # Role-specific ADSR timings.
     if role == "808":
@@ -1309,16 +1574,15 @@ def _synth_generator_voice(
     elif role == "bass":
         atk_s, dec_s, sus_lvl, rel_s = 0.008, 0.12, 0.78, 0.055 * rel_scale
     elif role == "pad":
-        atk_s = min(0.18, max(0.03, duration_sec * 0.35))
+        atk_s = min(0.18, max(0.03, hold_sec * 0.35))
         dec_s, sus_lvl, rel_s = 0.20, 0.85, 0.22 * rel_scale
     elif role == "pluck":
         atk_s, dec_s, sus_lvl, rel_s = 0.004, 0.11, 0.22, 0.09 * rel_scale
     else:  # lead / synth / 3x Osc / Sytrus / FLEX
         atk_s, dec_s, sus_lvl, rel_s = 0.009, 0.085, 0.78, 0.040 * rel_scale
 
-    hold_sec = max(0.02, float(duration_sec))
-    total_sec = hold_sec + rel_s
-    n = max(16, int(round(total_sec * sr)))
+    total_sec = min(hold_sec + rel_s, cap_samples / float(sr))
+    n = max(16, min(cap_samples, int(round(total_sec * sr))))
     hold_n = min(n, max(8, int(round(hold_sec * sr))))
     t = np.arange(n, dtype=np.float64) / sr
 
@@ -1440,6 +1704,8 @@ def _render_sampler_voice(
     sr: int,
     note_start_sec: float,
     slides: list[dict[str, Any]],
+    *,
+    max_voice_samples: int | None = None,
 ) -> Any:
     """Render one pitch-shifted Sampler channel hit with optional FL slide glide."""
     import numpy as np
@@ -1448,17 +1714,25 @@ def _render_sampler_voice(
     if src_len == 0:
         return np.zeros((0, 2), dtype=np.float32)
 
+    midi = _clamp_midi(midi)
+    cap_samples = (
+        max(1, int(max_voice_samples))
+        if max_voice_samples is not None
+        else max(1, int(round((_MAX_RENDER_SECONDS + 2.0) * sr)))
+    )
+    eff_dur = max(0.02, min(float(duration_sec) if math.isfinite(float(duration_sec)) else 0.02, cap_samples / float(sr)))
+
     vel_gain = (max(0.0, min(1.2, float(velocity))) ** 1.2) * _SAMPLER_HEADROOM_GAIN
     base_rate = max(0.0625, min(16.0, 2.0 ** ((midi - 60.0) / 12.0)))
     sample_dur = src_len / (sr * base_rate)
 
     # One-shot behavior for drums/short samples & step-sequencer hits (length_ticks == 0).
-    is_oneshot = length_ticks == 0 or sample_dur <= max(duration_sec + 0.35, 0.65)
+    is_oneshot = length_ticks == 0 or sample_dur <= max(eff_dur + 0.35, 0.65)
     rel_s = max(0.02, 0.08 * (float(release_byte) / 64.0))
     if is_oneshot:
-        out_len = max(1, int(round(sample_dur * sr)))
+        out_len = max(1, min(cap_samples, int(round(sample_dur * sr))))
     else:
-        out_len = max(1, min(int(round(sample_dur * sr)), int(round((duration_sec + rel_s) * sr))))
+        out_len = max(1, min(cap_samples, int(round(sample_dur * sr)), int(round((eff_dur + rel_s) * sr))))
 
     if slides:
         midi_curve = _build_note_midi_curve(out_len, sr, midi, note_start_sec, slides)
@@ -1489,7 +1763,7 @@ def _render_sampler_voice(
 
     # Clean release tail for gated long samples, or 4 ms tail fade for one-shots.
     if not is_oneshot:
-        gate_n = min(out_len, max(1, int(round(duration_sec * sr))))
+        gate_n = min(out_len, max(1, int(round(eff_dur * sr))))
         if out_len > gate_n:
             rt = np.linspace(0.0, 1.0, out_len - gate_n, dtype=np.float32)
             fade = (np.exp(-rt * 4.5) * (1.0 - rt))[:, None]
@@ -1516,6 +1790,8 @@ def _build_automation_lanes(
     channels_by_idx = {ch["index"]: ch for ch in graph["channels"]}
     clips_by_ch: dict[int, list[dict[str, Any]]] = {}
     for clip in graph["placements"]:
+        if clip.get("muted") or clip.get("track_muted"):
+            continue
         if clip.get("clip_type") == "automation_clip" and "channel" in clip:
             clips_by_ch.setdefault(int(clip["channel"]), []).append(clip)
 
@@ -1751,11 +2027,12 @@ def _write_stereo_wav_atomic(path: Path, stereo: Any, sr: int) -> None:
 
 def _resolve_output_path(output_path: str | Path | None, flp_stem: str) -> Path:
     if output_path is None:
-        safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", flp_stem).strip("_") or "preview"
+        safe_stem = (re.sub(r"[^A-Za-z0-9._-]+", "_", flp_stem).strip("_") or "preview")[:64]
         temp_dir = Path(tempfile.gettempdir()) / "flmcp_preview"
-        temp_dir.mkdir(parents=True, exist_ok=True)
         raw_out = temp_dir / f"{safe_stem}_{uuid.uuid4().hex[:10]}.wav"
-        return path_guard.guard_path(raw_out, mode="write", purpose="preview WAV output", allow_missing=True)
+        guarded = path_guard.guard_path(raw_out, mode="write", purpose="preview WAV output", allow_missing=True)
+        guarded.parent.mkdir(parents=True, exist_ok=True)
+        return guarded
     guarded = path_guard.guard_path(output_path, mode="write", purpose="preview WAV output", allow_missing=True)
     if guarded.suffix.lower() != ".wav":
         raise ValueError(f"output_path must end in .wav, got {str(guarded)!r}")
@@ -1842,8 +2119,10 @@ def _stereo_correlation(stereo: Any) -> float | None:
 
     if stereo.shape[0] < 32:
         return None
-    left = stereo[:, 0].astype(np.float64)
-    right = stereo[:, 1].astype(np.float64)
+    left = np.nan_to_num(stereo[:, 0].astype(np.float64), nan=0.0, posinf=0.0, neginf=0.0)
+    right = np.nan_to_num(stereo[:, 1].astype(np.float64), nan=0.0, posinf=0.0, neginf=0.0)
+    _flush_subnormals(left)
+    _flush_subnormals(right)
     el = float(np.dot(left, left))
     er = float(np.dot(right, right))
     if el <= 1e-12 or er <= 1e-12:
@@ -1913,6 +2192,16 @@ def render_flp_preview(
         if float(end_bar) <= eff_start:
             raise ValueError(f"end_bar ({end_bar}) must be greater than start_bar ({eff_start})")
 
+    # Validate all explicit VST plugin paths UP FRONT before creating output dirs, rendering, or writing stems.
+    guarded_vst_plugins: list[str] | None = None
+    if vst_plugins is not None:
+        if isinstance(vst_plugins, (str, os.PathLike)) or not isinstance(vst_plugins, (list, tuple)):
+            raise ValueError("vst_plugins must be a list of file path strings")
+        guarded_vst_plugins = [
+            str(path_guard.guard_path(raw_plug, mode="read", purpose="VST plugin", allow_missing=False))
+            for raw_plug in vst_plugins
+        ]
+
     # Parse & guard input FLP and output path.
     graph = inspect_flp_render_graph(flp_path, fallback_pattern_mode=fallback_pattern_mode)
     guarded_flp = Path(graph["flp_path"])
@@ -1940,6 +2229,15 @@ def render_flp_preview(
 
     dur_sec = max(0.05, win_end_sec - win_start_sec)
     n_samples = max(64, int(round(dur_sec * sample_rate)))
+    max_voice_samples = n_samples + sample_rate
+
+    buf_bytes_per_track = n_samples * 2 * 4
+    if buf_bytes_per_track > _MAX_MIXER_BUFFER_BYTES:
+        raise ValueError(
+            f"Requested render buffer ({buf_bytes_per_track // (1024 * 1024)} MiB per track) "
+            f"exceeds mixer buffer memory limit ({_MAX_MIXER_BUFFER_BYTES // (1024 * 1024)} MiB). "
+            "Lower sample_rate or max_seconds."
+        )
 
     patterns_by_idx = {p["index"]: p for p in graph["patterns"]}
     project_dir = guarded_flp.parent
@@ -1952,20 +2250,38 @@ def render_flp_preview(
     channel_notes: dict[int, list[dict[str, Any]]] = {}
     channel_audio_clips: dict[int, list[dict[str, Any]]] = {}
     triggered_channels: set[int] = set()
+    total_expanded_notes = 0
+    total_expanded_slides = 0
+    total_expanded_audio_clips = 0
+    notes_capped = False
+    audio_clips_capped = False
 
     for clip in graph["placements"]:
+        if clip.get("muted") or clip.get("track_muted"):
+            continue
         ctype = clip.get("clip_type")
         c_pos = int(clip["position_ticks"])
         c_len = int(clip["length_ticks"])
+        if c_len <= 0:
+            continue
         c_end = c_pos + c_len
 
         if ctype == "pattern":
+            if total_expanded_notes >= _MAX_EXPANDED_NOTES:
+                notes_capped = True
+                continue
+            clip_start_s = c_pos * sec_per_tick
+            clip_end_s = c_end * sec_per_tick
+            # Skip pattern clips wholly outside the render window BEFORE scanning pattern notes.
+            if clip_start_s >= win_end_sec or clip_end_s < (win_start_sec - 1.0):
+                continue
             pat = patterns_by_idx.get(int(clip["pattern"]))
             if pat is None or not pat["notes"]:
                 continue
             s_off = int(clip.get("start_offset_ticks", 0))
             normals: list[dict[str, Any]] = []
             slides_by_key: dict[tuple[int, int], list[dict[str, Any]]] = {}
+            rem_note_budget = _MAX_EXPANDED_NOTES - total_expanded_notes
 
             for note in pat["notes"]:
                 if note.get("muted"):
@@ -1978,18 +2294,25 @@ def render_flp_preview(
                 eff_len = raw_len if raw_len == 0 else min(raw_len, c_end - abs_tick)
                 start_s = abs_tick * sec_per_tick
                 dur_s = (max(1, ppq // 4) if eff_len == 0 else eff_len) * sec_per_tick
+                if start_s >= win_end_sec or (start_s + dur_s + 0.5) < win_start_sec:
+                    continue
                 ch_i = int(note["channel"])
                 color = int(note.get("color", 0))
                 fine_cents = (int(note.get("fine_pitch", 120)) - 120) * 10.0
-                midi_f = float(note["midi"]) + fine_cents / 100.0
+                midi_f = _clamp_midi(float(note["midi"]) + fine_cents / 100.0)
 
                 if note.get("slide"):
-                    slides_by_key.setdefault((ch_i, color), []).append({
-                        "start_sec": start_s,
-                        "duration_sec": max(0.005, dur_s),
-                        "target_midi": midi_f,
-                    })
+                    if total_expanded_slides < _MAX_EXPANDED_NOTES:
+                        slides_by_key.setdefault((ch_i, color), []).append({
+                            "start_sec": start_s,
+                            "duration_sec": max(0.005, min(dur_s, max_sec + 1.0)),
+                            "target_midi": midi_f,
+                        })
+                        total_expanded_slides += 1
                 else:
+                    if len(normals) >= rem_note_budget:
+                        notes_capped = True
+                        break
                     normals.append({
                         "channel": ch_i,
                         "color": color,
@@ -2008,8 +2331,6 @@ def render_flp_preview(
 
             for ev in normals:
                 note_end = ev["start_sec"] + ev["duration_sec"]
-                if ev["start_sec"] >= win_end_sec or (note_end + 0.5) < win_start_sec:
-                    continue
                 matching_slides = [
                     sl
                     for sl in slides_by_key.get((ev["channel"], ev["color"]), ())
@@ -2018,6 +2339,7 @@ def render_flp_preview(
                 ev["slides"] = matching_slides
                 channel_notes.setdefault(ev["channel"], []).append(ev)
                 triggered_channels.add(ev["channel"])
+                total_expanded_notes += 1
 
         elif ctype == "audio_clip":
             ch_i = int(clip["channel"])
@@ -2025,15 +2347,33 @@ def render_flp_preview(
             dur_s = c_len * sec_per_tick
             if start_s >= win_end_sec or (start_s + dur_s) <= win_start_sec:
                 continue
+            if total_expanded_audio_clips >= _MAX_EXPANDED_AUDIO_CLIPS:
+                audio_clips_capped = True
+                continue
+            raw_off = float(clip.get("start_offset_raw", 0.0))
+            start_off_sec = float(clip["start_offset_sec"]) if "start_offset_sec" in clip else (raw_off / 1000.0)
             channel_audio_clips.setdefault(ch_i, []).append({
                 "start_sec": start_s,
                 "duration_sec": dur_s,
-                "start_offset_sec": float(clip.get("start_offset_beats", 0.0)) * 60.0 / tempo,
+                "start_offset_sec": max(0.0, start_off_sec) if math.isfinite(start_off_sec) else 0.0,
             })
             triggered_channels.add(ch_i)
+            total_expanded_audio_clips += 1
+
+    if notes_capped:
+        warnings.append(
+            f"Expanded note limit ({_MAX_EXPANDED_NOTES}) reached; remaining notes were truncated."
+        )
+    if audio_clips_capped:
+        warnings.append(
+            f"Expanded audio clip limit ({_MAX_EXPANDED_AUDIO_CLIPS}) reached; remaining audio clips were truncated."
+        )
 
     # Audit every sample path safely, and decode/cache audio only for channels triggered in this window.
     sample_cache: dict[Path, Any] = {}
+    sample_cache_bytes = 0
+    sample_cache_warned = False
+    max_sample_sec = max_sec + 5.0
     channel_samples: dict[int, Any] = {}
     missing_samples: list[str] = []
     missing_sample_channels: set[int] = set()
@@ -2051,27 +2391,65 @@ def render_flp_preview(
         if ch["index"] not in triggered_channels or not ch.get("enabled", True):
             continue
         if resolved_sp not in sample_cache:
+            if sample_cache_bytes >= _MAX_SAMPLE_CACHE_BYTES:
+                if not sample_cache_warned:
+                    warnings.append(
+                        f"Decoded sample cache limit ({_MAX_SAMPLE_CACHE_BYTES // (1024 * 1024)} MiB) reached; "
+                        "skipping additional samples."
+                    )
+                    sample_cache_warned = True
+                missing_samples.append(raw_sp)
+                missing_sample_channels.add(ch["index"])
+                continue
             try:
-                stereo_samp, _orig_sr = _load_stereo_sample(resolved_sp, sample_rate)
-                sample_cache[resolved_sp] = stereo_samp
+                stereo_samp, _orig_sr = _load_stereo_sample(
+                    resolved_sp, sample_rate, max_sample_sec=max_sample_sec
+                )
             except Exception as exc:
                 missing_samples.append(raw_sp)
                 missing_sample_channels.add(ch["index"])
                 warnings.append(f"Failed to decode sample for channel '{ch['name']}' ({raw_sp}): {exc}")
                 continue
+            samp_bytes = int(stereo_samp.nbytes)
+            if sample_cache_bytes + samp_bytes > _MAX_SAMPLE_CACHE_BYTES:
+                if not sample_cache_warned:
+                    warnings.append(
+                        f"Decoded sample cache limit ({_MAX_SAMPLE_CACHE_BYTES // (1024 * 1024)} MiB) reached; "
+                        f"skipping sample for channel '{ch['name']}'."
+                    )
+                    sample_cache_warned = True
+                missing_samples.append(raw_sp)
+                missing_sample_channels.add(ch["index"])
+                continue
+            sample_cache[resolved_sp] = stereo_samp
+            sample_cache_bytes += samp_bytes
         channel_samples[ch["index"]] = sample_cache[resolved_sp]
 
     # Render each active channel and accumulate into assigned mixer tracks.
-    mixer_buffers: dict[int, Any] = {}
+    mixer_info_by_idx = {int(mt["index"]): mt for mt in graph["mixer_tracks"]}
+    mixer_buffers: dict[int, Any] = {0: np.zeros((n_samples, 2), dtype=np.float32)}
+    mixer_buffer_bytes = buf_bytes_per_track
+    mixer_cap_warned = False
     silent_channels: list[str] = []
     notes_rendered = 0
     audio_clips_rendered = 0
 
-    def _get_mixer_buf(track_idx: int) -> Any:
+    def _get_mixer_buf(track_idx: int) -> Any | None:
+        nonlocal mixer_buffer_bytes, mixer_cap_warned
         buf = mixer_buffers.get(track_idx)
-        if buf is None:
-            buf = np.zeros((n_samples, 2), dtype=np.float32)
-            mixer_buffers[track_idx] = buf
+        if buf is not None:
+            return buf
+        if mixer_buffer_bytes + buf_bytes_per_track > _MAX_MIXER_BUFFER_BYTES:
+            if not mixer_cap_warned:
+                warnings.append(
+                    f"Mixer buffer memory limit ({_MAX_MIXER_BUFFER_BYTES // (1024 * 1024)} MiB) reached; "
+                    "folding overflow mixer tracks into Master."
+                )
+                mixer_cap_warned = True
+            return None
+        buf = np.zeros((n_samples, 2), dtype=np.float32)
+        mixer_buffers[track_idx] = buf
+        mixer_buffer_bytes += buf_bytes_per_track
         return buf
 
     for ch in graph["channels"]:
@@ -2097,10 +2475,17 @@ def render_flp_preview(
         for ac in aclips_for_ch:
             if samp_audio is None:
                 continue
-            offset_samp = max(0, int(round(ac["start_offset_sec"] * sample_rate)))
-            clip_len_samp = max(1, int(round(ac["duration_sec"] * sample_rate)))
+            off_s = float(ac["start_offset_sec"])
+            dur_ac = float(ac["duration_sec"])
+            if not math.isfinite(off_s) or off_s < 0.0 or not math.isfinite(dur_ac) or dur_ac <= 0.0:
+                continue
+            max_samp_dur = samp_audio.shape[0] / float(sample_rate)
+            if off_s >= max_samp_dur:
+                continue
+            offset_samp = max(0, int(round(off_s * sample_rate)))
             if offset_samp >= samp_audio.shape[0]:
                 continue
+            clip_len_samp = max(1, int(round(min(dur_ac, max_samp_dur) * sample_rate)))
             avail = min(clip_len_samp, samp_audio.shape[0] - offset_samp)
             seg = samp_audio[offset_samp : offset_samp + avail].copy()
             # 4 ms anti-click edge fades on trimmed audio clips.
@@ -2128,27 +2513,36 @@ def render_flp_preview(
                 role = ch["role"]
                 ch_pitch_lane = auto_lanes.get(("channel_pitch", None, ch_idx, None, None, None))
                 for nv_idx, ev in enumerate(notes_for_ch):
-                    eff_midi = ev["midi"]
+                    eff_midi = _clamp_midi(ev["midi"])
                     if ch_pitch_lane:
                         pv = _eval_lane_at_time(ch_pitch_lane, 0.5, ev["start_sec"], tempo)
-                        eff_midi = max(0.0, min(127.0, eff_midi + (pv - 0.5) * 4.0))
+                        eff_midi = _clamp_midi(eff_midi + (pv - 0.5) * 4.0)
+                    eff_dur = max(
+                        0.02,
+                        min(
+                            float(ev["duration_sec"]),
+                            max_sec + 1.0,
+                            max(0.02, win_end_sec - max(win_start_sec, float(ev["start_sec"]))) + 0.5,
+                        ),
+                    )
                     if use_sampler and samp_audio is not None:
                         voice = _render_sampler_voice(
                             samp_audio,
                             midi=eff_midi,
-                            duration_sec=ev["duration_sec"],
+                            duration_sec=eff_dur,
                             length_ticks=ev["length_ticks"],
                             velocity=ev["velocity"],
                             release_byte=ev["release"],
                             sr=sample_rate,
                             note_start_sec=ev["start_sec"],
                             slides=ev["slides"],
+                            max_voice_samples=max_voice_samples,
                         )
                     else:
                         voice = _synth_generator_voice(
                             role=role,
                             midi=eff_midi,
-                            duration_sec=ev["duration_sec"],
+                            duration_sec=eff_dur,
                             velocity=ev["velocity"],
                             mod_x=ev["mod_x"],
                             release_byte=ev["release"],
@@ -2157,6 +2551,7 @@ def render_flp_preview(
                             slides=ev["slides"],
                             voice_seed=(ch_idx + 1) * 100003 + nv_idx,
                             channel_name=ch["name"],
+                            max_voice_samples=max_voice_samples,
                         )
                     if voice.shape[0] == 0:
                         continue
@@ -2240,15 +2635,25 @@ def render_flp_preview(
             silent_channels.append(ch["name"])
 
         mt_idx = max(0, int(ch.get("mixer_track") or 0))
-        _get_mixer_buf(mt_idx)[:] += ch_buf
+        target_buf = _get_mixer_buf(mt_idx)
+        if target_buf is not None:
+            target_buf[:] += ch_buf
+        else:
+            mt_meta = mixer_info_by_idx.get(mt_idx)
+            mt_flags = mt_meta.get("flags") if mt_meta else None
+            mt_is_muted = bool(mt_meta.get("muted")) if mt_meta else False
+            if not mt_is_muted and not (mt_flags is not None and (int(mt_flags) & 0x04) == 0):
+                mixer_buffers[0][:] += ch_buf
 
     # Build mixer bus routing table from decoded ev 235 + ev 225.
     routing = graph["mixer_routing"]
     by_track_routes: dict[int, list[dict[str, Any]]] = routing.get("by_track") or {}
-    mixer_info_by_idx = {int(mt["index"]): mt for mt in graph["mixer_tracks"]}
 
-    # Track whether the FLP had any explicit ev 235 routing data.
-    has_explicit_routing = bool(routing.get("routes")) or routing.get("track_count", 0) > 0
+    # Only treat routing as explicit when ev 235 payloads actually exist (never from ev 236 alone).
+    tracks_with_ev235: set[int] = {
+        int(mt["index"]) for mt in graph["mixer_tracks"] if mt.get("has_ev235")
+    }
+    has_explicit_routing = bool(routing.get("routes")) or bool(tracks_with_ev235)
     edges: dict[int, list[tuple[int, float | None, bool]]] = {}
     active_tracks: set[int] = set(mixer_buffers.keys()) | {0}
 
@@ -2277,14 +2682,16 @@ def render_flp_preview(
                     frontier.append(dst)
             edges[src] = out_list
         elif not has_explicit_routing:
-            # Minimal FLP with no mixer routing blocks: default route insert -> Master (0).
+            # FLP has no ev 235 routing arrays: default route insert -> Master (0).
+            edges[src] = [(0, None, False)]
+        elif src in tracks_with_ev235:
+            # Track had an explicit ev 235 routing array (e.g. b"\x00") with zero active routes.
+            edges[src] = []
+        elif src not in by_track_routes:
+            # Track index past mixer track table: default route -> Master (0).
             edges[src] = [(0, None, False)]
         else:
-            # Explicitly disconnected track (ev 235 == 0x00) or track past mixer_count.
-            if src not in by_track_routes:
-                edges[src] = [(0, None, False)]
-            else:
-                edges[src] = []
+            edges[src] = []
 
     topo_order = _topological_mixer_order(active_tracks, edges, warnings)
 
@@ -2298,92 +2705,107 @@ def render_flp_preview(
     for t_idx in topo_order:
         buf = mixer_buffers.get(t_idx)
         if buf is None:
-            buf = np.zeros((n_samples, 2), dtype=np.float32)
-            mixer_buffers[t_idx] = buf
+            buf = _get_mixer_buf(t_idx)
+            if buf is None:
+                track_rms_dbfs[str(t_idx)] = _SILENCE_DBFS
+                continue
         mt_info = mixer_info_by_idx.get(
             t_idx,
-            {"index": t_idx, "name": "Master" if t_idx == 0 else f"Insert {t_idx}", "volume": _FADER_UNITY, "pan": 0.0, "stereo_sep": 0.0},
+            {
+                "index": t_idx,
+                "name": "Master" if t_idx == 0 else f"Insert {t_idx}",
+                "flags": None,
+                "muted": False,
+                "volume": _FADER_UNITY,
+                "pan": 0.0,
+                "stereo_sep": 0.0,
+            },
         )
+        mt_flags = mt_info.get("flags")
+        mt_muted = bool(mt_info.get("muted")) or (mt_flags is not None and (int(mt_flags) & 0x04) == 0)
 
-        # 1. Mixer track filter cutoff sweep (if any mixer FX slot param link hints filter/cutoff).
-        for lk_key, segs in auto_lanes.items():
-            if lk_key[0] == "plugin_param" and lk_key[1] == t_idx:
-                if any(_FILTER_PARAM_HINT_RE.search(s["channel_name"]) for s in segs):
-                    blk = _eval_lane_blocks(
-                        segs,
-                        default_val=1.0,
-                        win_start_sec=win_start_sec,
-                        n_samples=n_samples,
-                        sr=sample_rate,
-                        tempo=tempo,
-                    )
-                    nyq_top = 0.45 * sample_rate
-                    fc_blocks = 40.0 * ((nyq_top / 40.0) ** np.clip(blk[:-1], 0.0, 1.0))
-                    buf = _apply_lowpass_sweep(buf, fc_blocks, sample_rate, _AUTO_BLOCK_SIZE)
-                    mixer_buffers[t_idx] = buf
-                    break
-
-        # 2. Track stereo separation (ev 225 + mixer_stereo_sep automation).
-        sep_lane = auto_lanes.get(("mixer_stereo_sep", t_idx, None, None, None, None))
-        if sep_lane:
-            blk = _eval_lane_blocks(
-                sep_lane,
-                default_val=0.5 + 0.5 * float(mt_info.get("stereo_sep", 0.0)),
-                win_start_sec=win_start_sec,
-                n_samples=n_samples,
-                sr=sample_rate,
-                tempo=tempo,
-            )
-            sep_s = (_expand_blocks_to_samples(blk, n_samples) - np.float32(0.5)) * np.float32(2.0)
-            mid = np.float32(0.5) * (buf[:, 0] + buf[:, 1])
-            side = np.float32(0.5) * (buf[:, 0] - buf[:, 1]) * (np.float32(1.0) - sep_s)
-            buf[:, 0] = mid + side
-            buf[:, 1] = mid - side
-        elif abs(float(mt_info.get("stereo_sep", 0.0))) > 1e-4:
-            sep_v = np.float32(mt_info["stereo_sep"])
-            mid = np.float32(0.5) * (buf[:, 0] + buf[:, 1])
-            side = np.float32(0.5) * (buf[:, 0] - buf[:, 1]) * (np.float32(1.0) - sep_v)
-            buf[:, 0] = mid + side
-            buf[:, 1] = mid - side
-
-        # 3. Track pan (ev 225 + mixer_pan automation).
-        pan_lane = auto_lanes.get(("mixer_pan", t_idx, None, None, None, None))
-        if pan_lane:
-            blk = _eval_lane_blocks(
-                pan_lane,
-                default_val=0.5 + 0.5 * float(mt_info.get("pan", 0.0)),
-                win_start_sec=win_start_sec,
-                n_samples=n_samples,
-                sr=sample_rate,
-                tempo=tempo,
-            )
-            pan_curve = (_expand_blocks_to_samples(blk, n_samples) - np.float32(0.5)) * np.float32(2.0)
-            _apply_pan_automation(buf, pan_curve)
-        elif abs(float(mt_info.get("pan", 0.0))) > 1e-4:
-            g_l, g_r = _pan_gains(float(mt_info["pan"]))
-            buf[:, 0] *= np.float32(g_l)
-            buf[:, 1] *= np.float32(g_r)
-
-        # 4. Track volume (ev 225 + mixer_volume / master_volume automation).
-        vol_lane = auto_lanes.get(("mixer_volume", t_idx, None, None, None, None))
-        if t_idx == 0 and vol_lane is None:
-            vol_lane = auto_lanes.get(("master_volume", None, None, None, None, None))
-        base_vol_pos = float(mt_info.get("volume", _FADER_UNITY))
-        if vol_lane:
-            blk = _eval_lane_blocks(
-                vol_lane,
-                default_val=base_vol_pos,
-                win_start_sec=win_start_sec,
-                n_samples=n_samples,
-                sr=sample_rate,
-                tempo=tempo,
-            )
-            gains = np.array([_fl_fader_gain(v) for v in blk], dtype=np.float64)
-            buf *= _expand_blocks_to_samples(gains, n_samples)[:, None]
+        if mt_muted:
+            buf.fill(0.0)
         else:
-            gain = _fl_fader_gain(base_vol_pos)
-            if abs(gain - 1.0) > 1e-4:
-                buf *= np.float32(gain)
+            # 1. Mixer track filter cutoff sweep (if any mixer FX slot param link hints filter/cutoff).
+            for lk_key, segs in auto_lanes.items():
+                if lk_key[0] == "plugin_param" and lk_key[1] == t_idx:
+                    if any(_FILTER_PARAM_HINT_RE.search(s["channel_name"]) for s in segs):
+                        blk = _eval_lane_blocks(
+                            segs,
+                            default_val=1.0,
+                            win_start_sec=win_start_sec,
+                            n_samples=n_samples,
+                            sr=sample_rate,
+                            tempo=tempo,
+                        )
+                        nyq_top = 0.45 * sample_rate
+                        fc_blocks = 40.0 * ((nyq_top / 40.0) ** np.clip(blk[:-1], 0.0, 1.0))
+                        buf = _apply_lowpass_sweep(buf, fc_blocks, sample_rate, _AUTO_BLOCK_SIZE)
+                        mixer_buffers[t_idx] = buf
+                        break
+
+            # 2. Track stereo separation (ev 225 + mixer_stereo_sep automation).
+            sep_lane = auto_lanes.get(("mixer_stereo_sep", t_idx, None, None, None, None))
+            if sep_lane:
+                blk = _eval_lane_blocks(
+                    sep_lane,
+                    default_val=0.5 + 0.5 * float(mt_info.get("stereo_sep", 0.0)),
+                    win_start_sec=win_start_sec,
+                    n_samples=n_samples,
+                    sr=sample_rate,
+                    tempo=tempo,
+                )
+                sep_s = (_expand_blocks_to_samples(blk, n_samples) - np.float32(0.5)) * np.float32(2.0)
+                mid = np.float32(0.5) * (buf[:, 0] + buf[:, 1])
+                side = np.float32(0.5) * (buf[:, 0] - buf[:, 1]) * (np.float32(1.0) - sep_s)
+                buf[:, 0] = mid + side
+                buf[:, 1] = mid - side
+            elif abs(float(mt_info.get("stereo_sep", 0.0))) > 1e-4:
+                sep_v = np.float32(mt_info["stereo_sep"])
+                mid = np.float32(0.5) * (buf[:, 0] + buf[:, 1])
+                side = np.float32(0.5) * (buf[:, 0] - buf[:, 1]) * (np.float32(1.0) - sep_v)
+                buf[:, 0] = mid + side
+                buf[:, 1] = mid - side
+
+            # 3. Track pan (ev 225 + mixer_pan automation).
+            pan_lane = auto_lanes.get(("mixer_pan", t_idx, None, None, None, None))
+            if pan_lane:
+                blk = _eval_lane_blocks(
+                    pan_lane,
+                    default_val=0.5 + 0.5 * float(mt_info.get("pan", 0.0)),
+                    win_start_sec=win_start_sec,
+                    n_samples=n_samples,
+                    sr=sample_rate,
+                    tempo=tempo,
+                )
+                pan_curve = (_expand_blocks_to_samples(blk, n_samples) - np.float32(0.5)) * np.float32(2.0)
+                _apply_pan_automation(buf, pan_curve)
+            elif abs(float(mt_info.get("pan", 0.0))) > 1e-4:
+                g_l, g_r = _pan_gains(float(mt_info["pan"]))
+                buf[:, 0] *= np.float32(g_l)
+                buf[:, 1] *= np.float32(g_r)
+
+            # 4. Track volume (ev 225 + mixer_volume / master_volume automation).
+            vol_lane = auto_lanes.get(("mixer_volume", t_idx, None, None, None, None))
+            if t_idx == 0 and vol_lane is None:
+                vol_lane = auto_lanes.get(("master_volume", None, None, None, None, None))
+            base_vol_pos = float(mt_info.get("volume", _FADER_UNITY))
+            if vol_lane:
+                blk = _eval_lane_blocks(
+                    vol_lane,
+                    default_val=base_vol_pos,
+                    win_start_sec=win_start_sec,
+                    n_samples=n_samples,
+                    sr=sample_rate,
+                    tempo=tempo,
+                )
+                gains = np.array([_fl_fader_gain(v) for v in blk], dtype=np.float64)
+                buf *= _expand_blocks_to_samples(gains, n_samples)[:, None]
+            else:
+                gain = _fl_fader_gain(base_vol_pos)
+                if abs(gain - 1.0) > 1e-4:
+                    buf *= np.float32(gain)
 
         # Measure per-track post-fader RMS.
         t_rms = math.sqrt(float(np.mean(buf.astype(np.float64) ** 2)))
@@ -2392,7 +2814,8 @@ def render_flp_preview(
 
         # Optional per-track stem WAV export.
         if include_track_stems and stems_dir is not None and t_idx != 0 and t_rms_db > _SILENCE_RMS_THRESH_DBFS:
-            slug = re.sub(r"[^A-Za-z0-9._-]+", "_", str(mt_info["name"])).strip("_") or f"track_{t_idx}"
+            raw_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", str(mt_info["name"])).strip("_") or f"track_{t_idx}"
+            slug = raw_slug[:64].strip("_.") or f"track_{t_idx}"
             stem_path = path_guard.guard_path(
                 stems_dir / f"track_{t_idx:02d}_{slug}.wav",
                 mode="write",
@@ -2409,32 +2832,38 @@ def render_flp_preview(
                 "peak_dbfs": round(_linear_to_dbfs(t_peak), 2),
             }
 
-        # Route post-fader audio to downstream mixer buses / Master.
+        # Route post-fader audio to downstream mixer buses / Master, then release upstream buffer.
         if t_idx != 0:
-            for dst, lvl, is_sc in edges.get(t_idx, ()):
-                if is_sc:
-                    continue
-                dst_buf = _get_mixer_buf(dst)
-                send_lane = auto_lanes.get(("mixer_send", t_idx, None, None, dst, None))
-                if send_lane:
-                    base_send = _FADER_UNITY if lvl is None else float(lvl)
-                    blk = _eval_lane_blocks(
-                        send_lane,
-                        default_val=base_send,
-                        win_start_sec=win_start_sec,
-                        n_samples=n_samples,
-                        sr=sample_rate,
-                        tempo=tempo,
-                    )
-                    s_gains = np.array([_fl_fader_gain(v) for v in blk], dtype=np.float64)
-                    dst_buf += buf * _expand_blocks_to_samples(s_gains, n_samples)[:, None]
-                else:
-                    s_gain = 1.0 if lvl is None else _fl_fader_gain(float(lvl))
-                    if s_gain > 1e-6:
-                        if abs(s_gain - 1.0) < 1e-4:
-                            dst_buf += buf
-                        else:
-                            dst_buf += buf * np.float32(s_gain)
+            if not mt_muted:
+                for dst, lvl, is_sc in edges.get(t_idx, ()):
+                    if is_sc:
+                        continue
+                    dst_buf = _get_mixer_buf(dst)
+                    if dst_buf is None:
+                        continue
+                    send_lane = auto_lanes.get(("mixer_send", t_idx, None, None, dst, None))
+                    if send_lane:
+                        base_send = _FADER_UNITY if lvl is None else float(lvl)
+                        blk = _eval_lane_blocks(
+                            send_lane,
+                            default_val=base_send,
+                            win_start_sec=win_start_sec,
+                            n_samples=n_samples,
+                            sr=sample_rate,
+                            tempo=tempo,
+                        )
+                        s_gains = np.array([_fl_fader_gain(v) for v in blk], dtype=np.float64)
+                        dst_buf += buf * _expand_blocks_to_samples(s_gains, n_samples)[:, None]
+                    else:
+                        s_gain = 1.0 if lvl is None else _fl_fader_gain(float(lvl))
+                        if s_gain > 1e-6:
+                            if abs(s_gain - 1.0) < 1e-4:
+                                dst_buf += buf
+                            else:
+                                dst_buf += buf * np.float32(s_gain)
+            if t_idx in mixer_buffers:
+                del mixer_buffers[t_idx]
+                mixer_buffer_bytes = max(0, mixer_buffer_bytes - buf_bytes_per_track)
 
     master = mixer_buffers.get(0)
     if master is None:
@@ -2445,12 +2874,13 @@ def render_flp_preview(
         master,
         sample_rate,
         use_pedalboard=use_pedalboard,
-        vst_plugins=vst_plugins,
+        vst_plugins=guarded_vst_plugins,
         warnings_out=warnings,
     )
 
     # Pre-limiter peak & clipping audit, then transparent -0.3 dBFS soft-clip safety ceiling.
     master = np.nan_to_num(master, nan=0.0, posinf=0.0, neginf=0.0)
+    _flush_subnormals(master)
     raw_peak = float(np.max(np.abs(master))) if master.size else 0.0
     raw_peak_dbfs = _linear_to_dbfs(raw_peak)
     clipping = raw_peak > 1.0
@@ -2460,6 +2890,7 @@ def render_flp_preview(
         )
 
     master_out = _soft_clip_master(master, ceiling_dbfs=_SOFT_CLIP_CEILING_DBFS)
+    _flush_subnormals(master_out)
     final_peak = float(np.max(np.abs(master_out))) if master_out.size else 0.0
     final_rms = math.sqrt(float(np.mean(master_out.astype(np.float64) ** 2))) if master_out.size else 0.0
     peak_dbfs = _linear_to_dbfs(final_peak)
