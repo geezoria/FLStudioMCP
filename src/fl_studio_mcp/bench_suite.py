@@ -277,6 +277,7 @@ def bench_preview() -> dict[str, Any]:
             ],
             auto_graft_factory=False,
             overwrite=True,
+            dry_run=False,
         )
 
         out_wav = tmp / "beat_preview.wav"
@@ -309,28 +310,32 @@ def bench_preview() -> dict[str, Any]:
             auto_flp,
             tempo=120.0,
             title="Auto Sweep",
-            channels=[{"name": "Tone", "kind": "generator", "plugin": "3x Osc", "mixer_track": 1}],
+            channels=[
+                {"name": "Tone", "kind": "generator", "plugin": "3x Osc", "mixer_track": 1},
+                {
+                    "name": "Track 1 Vol",
+                    "kind": "automation_clip",
+                    "target": {"kind": "mixer_volume", "track": 1},
+                    "points": [
+                        {"bar": 0.0, "value": 0.85, "tension": 0.0},
+                        {"bar": 1.0, "value": 0.85, "tension": 0.0},
+                        {"bar": 1.05, "value": 0.0, "tension": 0.0},
+                        {"bar": 2.0, "value": 0.0, "tension": 0.0},
+                    ],
+                },
+            ],
             patterns=[{
                 "index": 1,
                 "name": "Hold",
                 "notes": [{"channel": 0, "midi": 60, "time_bars": 0.0, "duration_bars": 2.0, "velocity": 0.9}],
             }],
-            placements=[{"pattern": 1, "track": 1, "start_bar": 1.0, "length_bars": 2.0}],
-            automation_clips=[{
-                "name": "Track 1 Vol",
-                "track": 2,
-                "start_bar": 1.0,
-                "length_bars": 2.0,
-                "target": {"kind": "mixer_volume", "track": 1},
-                "points": [
-                    {"time_bars": 0.0, "value": 0.85, "tension": 0.0},
-                    {"time_bars": 1.0, "value": 0.85, "tension": 0.0},
-                    {"time_bars": 1.05, "value": 0.0, "tension": 0.0},
-                    {"time_bars": 2.0, "value": 0.0, "tension": 0.0},
-                ],
-            }],
+            placements=[
+                {"pattern": 1, "track": 1, "start_bar": 1.0, "length_bars": 2.0},
+                {"channel": 1, "track": 2, "start_bar": 1.0, "length_bars": 2.0},
+            ],
             auto_graft_factory=False,
             overwrite=True,
+            dry_run=False,
         )
         auto_wav = tmp / "auto_preview.wav"
         ares = render_fn(auto_flp, output_path=auto_wav, max_seconds=6.0)
@@ -355,6 +360,7 @@ def bench_preview() -> dict[str, Any]:
             placements=[{"pattern": 1, "track": 1, "start_bar": 1.0, "length_bars": 1.0}],
             auto_graft_factory=False,
             overwrite=True,
+            dry_run=False,
         )
         bres1 = render_fn(broken_missing, output_path=tmp / "b1.wav", max_seconds=4.0)
         audit1 = bres1.get("audit") or {}
@@ -370,6 +376,7 @@ def bench_preview() -> dict[str, Any]:
             placements=[],
             auto_graft_factory=False,
             overwrite=True,
+            dry_run=False,
         )
         bres2 = render_fn(broken_empty, output_path=tmp / "b2.wav", max_seconds=4.0)
         audit2 = bres2.get("audit") or {}
