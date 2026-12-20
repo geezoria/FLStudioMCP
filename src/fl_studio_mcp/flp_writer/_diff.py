@@ -524,6 +524,7 @@ def diff_flp(path_a: str | Path, path_b: str | Path) -> dict[str, Any]:
         "sha256_before": sha_a,
         "sha256_after": sha_b,
         "changed_event_ids": changed_ids,
+        "tempo_changed": bool("tempo" in meta_changes),
         "metadata": meta_changes,
         "time_signature": time_sig,
         "channels": ch_diff,
@@ -576,7 +577,7 @@ def summarize_diff(diff: dict[str, Any]) -> dict[str, Any]:
         "byte_identical": bool(diff.get("byte_identical")),
         "musically_identical": bool(diff.get("musically_identical")),
         "unclassified_binary_changes": bool(diff.get("unclassified_binary_changes")),
-        "tempo_changed": "tempo" in meta,
+        "tempo_changed": bool(diff["tempo_changed"]) if isinstance(diff.get("tempo_changed"), bool) else bool("tempo" in meta),
         "metadata": dict(meta),
         "channels": {
             "added_count": int(ch.get("added_count", len(ch_added))),

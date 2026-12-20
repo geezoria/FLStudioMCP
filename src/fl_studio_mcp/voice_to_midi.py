@@ -219,6 +219,112 @@ def _nan_median_filter(seq, window: int):
     return out
 
 
+def _is_vibrato_am_valley(
+    midi_seq,
+    *,
+    v_start: int,
+    v_end: int,
+    pk_frame: int,
+    v_val: float,
+    recent_peak: float,
+    frame_sec: float,
+) -> bool:
+    """Return True when a short cyclic RMS valley matches continuous 4–8 Hz vocal vibrato + AM.
+
+    Suppresses false splits on `±40c` vibrato even under extreme `50% AM` (`-6 dB`) tremolo
+    while never suppressing deep breath dips (`< 0.30 * recent_peak`), unvoiced gaps,
+    steady-pitch legato repeated notes, or pitch-changing note boundaries.
+    """
+    import numpy as np
+
+    if midi_seq is None:
+        return False
+    # True deep breath dips (< -10.5 dB) still split even on vibrato voices.
+    if recent_peak <= 1e-9 or v_val < 0.30 * recent_peak:
+        return False
+    # Only short cyclic dips (< 110 ms) match 4–8 Hz vibrato AM troughs.
+    valley_sec = (v_end - v_start + 1) * frame_sec
+    if valley_sec >= 0.110:
+        return False
+
+    n = len(midi_seq)
+    side = max(4, int(round(0.22 / frame_sec)))
+    pre_lo = max(0, v_start - side)
+    post_hi = min(n, max(pk_frame + 3, v_end + 1 + side))
+    pre_p = midi_seq[pre_lo:v_start]
+    pre_p = pre_p[~np.isnan(pre_p)]
+    post_p = midi_seq[v_end + 1 : post_hi]
+    post_p = post_p[~np.isnan(post_p)]
+    if pre_p.size < 3 or post_p.size < 3:
+        return False
+    # Full-cycle pre/post windows must share the same center pitch (<= 0.35 st);
+    # near a note's start/end (< ~1 cycle on one side), a half-cycle vibrato swing can bias
+    # that side's median slightly (up to ~0.45 st) while still clearly on the same note.
+    one_cycle_frames = max(12, int(round(0.18 / frame_sec)))
+    max_center_diff = 0.35 if (pre_p.size >= one_cycle_frames and post_p.size >= one_cycle_frames) else 0.48
+    if abs(float(np.median(pre_p)) - float(np.median(post_p))) > max_center_diff:
+        return False
+
+    # Require continuous voicing across the dip (no unvoiced breath gap).
+    dip_seg = midi_seq[max(0, v_start) : min(n, v_end + 1)]
+    if dip_seg.size and float(np.mean(~np.isnan(dip_seg))) < 0.50:
+        return False
+
+    # Inspect pitch oscillation in a ~0.70 s window around the valley, shifting inside
+    # the voiced span if the valley sits near the start or end of a sustained note.
+    win_len = max(24, int(round(0.70 / frame_sec)))
+    center = (v_start + v_end) // 2
+    w_lo = max(0, center - win_len // 2)
+    w_hi = min(n, w_lo + win_len)
+    w_lo = max(0, w_hi - win_len)
+    seg = np.asarray(midi_seq[w_lo:w_hi], dtype=np.float64)
+    valid = ~np.isnan(seg)
+    if np.any(valid):
+        # Trim leading/trailing unvoiced silence (note boundaries) so edge valleys keep
+        # a clean contiguous voiced contour for FFT rate estimation.
+        v_indices = np.flatnonzero(valid)
+        seg = seg[v_indices[0] : v_indices[-1] + 1]
+        valid = ~np.isnan(seg)
+    if int(np.sum(valid)) < 16 or float(np.mean(valid)) < 0.70:
+        return False
+
+    idx = np.arange(seg.size, dtype=np.float64)
+    interp = np.interp(idx, idx[valid], seg[valid])
+    # Detrend (remove DC + slow linear pitch drift) to isolate cyclic oscillation.
+    t_centered = idx - float(np.mean(idx))
+    denom = float(np.dot(t_centered, t_centered))
+    slope = float(np.dot(t_centered, interp - float(np.mean(interp)))) / denom if denom > 1e-12 else 0.0
+    osc = (interp - float(np.mean(interp))) - slope * t_centered
+
+    osc_std = float(np.std(osc))
+    osc_span = float(np.percentile(osc, 90) - np.percentile(osc, 10))
+    if osc_std < 0.085 or osc_span < 0.22:
+        return False
+
+    # Symmetric oscillation above and below center pitch.
+    pos_ext = float(np.percentile(osc, 90))
+    neg_ext = float(-np.percentile(osc, 10))
+    if pos_ext < 0.085 or neg_ext < 0.085:
+        return False
+    if max(pos_ext, neg_ext) > 2.5 * min(pos_ext, neg_ext):
+        return False
+
+    # Spectral dominance in the 4–8 Hz vocal vibrato band (with FFT resolution margin).
+    win = np.hanning(osc.size)
+    nfft = max(256, 1 << (osc.size * 4 - 1).bit_length())
+    spec = np.abs(np.fft.rfft(osc * win, n=nfft)) ** 2
+    freqs = np.fft.rfftfreq(nfft, d=frame_sec)
+    ac_mask = freqs >= 1.5
+    ac_total = float(np.sum(spec[ac_mask]))
+    if ac_total <= 1e-12:
+        return False
+    vib_mask = (freqs >= 3.5) & (freqs <= 8.5)
+    vib_energy = float(np.sum(spec[vib_mask]))
+    peak_idx = int(np.argmax(spec * ac_mask))
+    peak_hz = float(freqs[peak_idx])
+    return (3.5 <= peak_hz <= 8.5) and (vib_energy / ac_total >= 0.45)
+
+
 def _detect_reattack_splits(
     rms,
     onset_env,
@@ -342,6 +448,16 @@ def _detect_reattack_splits(
                             p_span = float(np.percentile(win_p, 90) - np.percentile(win_p, 10))
                             if p_std > 0.11 or p_span > 0.30:
                                 rebound_ok = False
+                    if rebound_ok and midi_seq is not None and _is_vibrato_am_valley(
+                        midi_seq,
+                        v_start=v_start,
+                        v_end=v_end,
+                        pk_frame=pk_frame,
+                        v_val=v_val,
+                        recent_peak=recent_peak,
+                        frame_sec=frame_sec,
+                    ):
+                        rebound_ok = False
                     if rebound_ok:
                         # New note onset is the first frame rising cleanly out of the valley.
                         rise_thresh = v_val + 0.25 * (pk_val - v_val)
@@ -379,6 +495,31 @@ def _detect_reattack_splits(
                 if win_p.size >= 5:
                     if float(np.std(win_p)) > 0.11 or float(np.percentile(win_p, 90) - np.percentile(win_p, 10)) > 0.30:
                         continue
+            if midi_seq is not None:
+                b_floor = max(
+                    min(v_val * 1.35, v_val + 0.30 * max(0.0, recent_peak - v_val)),
+                    0.16 * recent_peak,
+                )
+                bv_start = v_idx
+                while bv_start > pre_lo and rms[bv_start - 1] <= b_floor:
+                    bv_start -= 1
+                    if v_idx - bv_start > max_breath_frames:
+                        break
+                bv_end = v_idx
+                while bv_end + 1 < n and rms[bv_end + 1] <= b_floor:
+                    bv_end += 1
+                    if bv_end - bv_start > max_breath_frames:
+                        break
+                if _is_vibrato_am_valley(
+                    midi_seq,
+                    v_start=bv_start,
+                    v_end=bv_end,
+                    pk_frame=k,
+                    v_val=v_val,
+                    recent_peak=recent_peak,
+                    frame_sec=frame_sec,
+                ):
+                    continue
             candidates.append((v_idx, k))
 
     # Sort and enforce minimum refractory spacing between re-attack splits.

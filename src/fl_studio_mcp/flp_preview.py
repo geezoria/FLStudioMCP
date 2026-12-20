@@ -1188,9 +1188,9 @@ def inspect_flp_render_graph(
                 "index": idx,
                 "name": pending_mixer_name or ("Master" if idx == 0 else f"Insert {idx}"),
                 "flags": flags,
-                # FL64.exe verified: bit 0x08 is track enabled/unmute (0 = muted); keep bit 0x04
-                # check for backwards compatibility with legacy synthetic fixtures.
-                "muted": (flags is not None and ((flags & 0x08) == 0 or (flags & 0x04) == 0)),
+                # FL64.exe / OsxFL verified: bit 0x08 is track enabled/unmute (0 = muted);
+                # bit 0x04 is EnableEffects (FX bypass only, NOT track mute).
+                "muted": (flags is not None and (flags & 0x08) == 0),
                 "has_ev235": False,
                 "volume": _MIXER_VOL_DEFAULT_RAW / float(_MIXER_VOL_MAX_RAW),
                 "pan": 0.0,
@@ -4271,7 +4271,7 @@ def render_flp_preview(
         )
         mt_flags = mt_info.get("flags")
         mt_muted = bool(mt_info.get("muted")) or (
-            mt_flags is not None and ((int(mt_flags) & 0x08) == 0 or (int(mt_flags) & 0x04) == 0)
+            mt_flags is not None and (int(mt_flags) & 0x08) == 0
         )
 
         mx_hpf_direct = (

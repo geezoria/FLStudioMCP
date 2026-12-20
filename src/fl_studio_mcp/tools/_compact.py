@@ -127,6 +127,42 @@ _FLP_TOOL_NAMES = frozenset({
     "project_sync_handoff",
 })
 
+_SCRIPT_STUDIO_TOOL_NAMES = frozenset({
+    "fl_script_list",
+    "fl_script_generate",
+    "fl_script_install",
+})
+
+_SCRIPT_STUDIO_ACTION_ALIASES: dict[str, str] = {
+    "script_list": "fl_script_list",
+    "vfx_script_list": "fl_script_list",
+    "fl_script_list": "fl_script_list",
+    "pr_script_list": "fl_script_list",
+    "script_generate": "fl_script_generate",
+    "vfx_script_generate": "fl_script_generate",
+    "fl_script_generate": "fl_script_generate",
+    "pr_script_generate": "fl_script_generate",
+    "script_validate": "fl_script_generate",
+    "vfx_script_validate": "fl_script_generate",
+    "fl_script_validate": "fl_script_generate",
+    "pr_script_validate": "fl_script_generate",
+    "script_simulate": "fl_script_generate",
+    "vfx_script_simulate": "fl_script_generate",
+    "fl_script_simulate": "fl_script_generate",
+    "pr_script_simulate": "fl_script_generate",
+    "script_install": "fl_script_install",
+    "vfx_script_install": "fl_script_install",
+    "fl_script_install": "fl_script_install",
+    "pr_script_install": "fl_script_install",
+}
+
+_SCRIPT_VALIDATE_ALIASES = frozenset({
+    "script_validate",
+    "vfx_script_validate",
+    "fl_script_validate",
+    "pr_script_validate",
+})
+
 
 # Scoped, unambiguous canonical argument aliasing.
 # An alias is rewritten ONLY when the supplied key is not itself a valid parameter of the target
@@ -334,17 +370,20 @@ ROUTER_DEFS: tuple[RouterDef, ...] = (
         purpose=(
             "Search plugins/`.fst` presets, map controls, shape/design sound (`shape_sound`, "
             "`design_to_target`), morph/mutate patches (`patch_morph`, `variations`), read/set params, "
-            "step presets, mine patches (`patch_mine_*`), FPC pads, and editors."
+            "step presets, mine patches (`patch_mine_*`), FPC pads, editors, and Patcher VFX scripts "
+            "(`script_*`/`vfx_script_*`)."
         ),
-        when_to_use="Use for generator/FX params & presets; use `fl_mixer` (`load_effect`, `set_slot`, `apply_chain`) for Mixer FX.",
+        when_to_use="Use for generator/FX params, presets & VFX scripts; use `fl_mixer` (`load_effect`, `set_slot`, `apply_chain`) for Mixer FX.",
         behavior=(
-            "Searches & `patch_mine_*` run locally; live params need `fl_ping`. "
-            "`shape_sound` and `patch_morph` default `dry_run=true`."
+            "Searches, `patch_mine_*` & VFX scripts run offline; live params need `fl_ping`. "
+            "`shape_sound`, `patch_morph` & `script_install` default `dry_run=true`."
         ),
         args_hint="Args; generator (`index` 0-based, `slot=-1`) or Mixer FX (`index` track, `slot` 0-based).",
         groups=("plugins",),
         prefixes=("plugin_",),
         selector=lambda s: s.group == "plugins",
+        passthrough_selector=lambda s: s.name in _SCRIPT_STUDIO_TOOL_NAMES,
+        passthrough_router="fl_piano_roll",
     ),
     RouterDef(
         name="fl_piano_roll",
@@ -453,6 +492,40 @@ ROUTER_DEFS: tuple[RouterDef, ...] = (
 )
 
 COMPACT_ROUTER_NAMES: frozenset[str] = frozenset(r.name for r in ROUTER_DEFS)
+_ROUTER_DEFS_BY_NAME: dict[str, RouterDef] = {r.name: r for r in ROUTER_DEFS}
+
+
+def resolve_router_action_candidates(router_name: str, action: str) -> list[str]:
+    """Normalize a compact router action (including stripped/symmetric `fl_flp` aliases
+    and `fl_plugins`/`fl_piano_roll` VFX Script Studio aliases) into candidate flat tool names."""
+    rname = router_name.strip().lower()
+    act = action.strip().lower()
+    if not act or act == "help":
+        return []
+    rdef = _ROUTER_DEFS_BY_NAME.get(rname)
+    if rdef is None:
+        return []
+    candidates: list[str] = []
+    seen: set[str] = set()
+
+    def _add(name: str) -> None:
+        if name and name not in seen:
+            seen.add(name)
+            candidates.append(name)
+
+    for pref in rdef.prefixes:
+        _add(f"{pref}{act}")
+        if act.startswith(pref):
+            _add(act)
+    if rname in ("fl_flp", "fl_project") and not act.startswith(("flp_", "project_")):
+        _add(f"project_flp_{act}")
+        if act.endswith("_flp") and len(act) > 4:
+            _add(f"project_flp_{act[:-4]}")
+    if rname in ("fl_plugins", "fl_piano_roll"):
+        mapped = _SCRIPT_STUDIO_ACTION_ALIASES.get(act)
+        if mapped is not None:
+            _add(mapped)
+    return candidates
 
 
 def compact_params(spec: ToolSpec) -> list[str]:
@@ -508,10 +581,15 @@ def extract_param_descriptions(spec: ToolSpec) -> dict[str, str]:
                 out[role_param] = f"{desc} Valid roles: {_VALID_MEMORY_ROLES_ENUM}."
     elif spec.name in {"project_tx_queue", "project_tx_preview", "project_tx_commit", "project_tx_abort"}:
         tx_desc = out.get("tx_id")
-        if tx_desc and "`project_tx_begin`" in tx_desc and "`tx_begin`" not in tx_desc:
+        if (
+            tx_desc
+            and "`project_tx_begin`" in tx_desc
+            and "action='tx_begin'" not in tx_desc
+            and "`tx_begin`" not in tx_desc
+        ):
             out["tx_id"] = tx_desc.replace(
                 "`project_tx_begin`",
-                "`fl_flp(action='tx_begin')` (flat `project_tx_begin`)",
+                "`fl_flp(action='tx_begin')` (flat: `project_tx_begin`)",
             )
     return out
 
@@ -1186,18 +1264,28 @@ def _add_flp_stripped_aliases(
                 mapping[symmetric] = spec
 
 
+def _add_script_studio_aliases(mapping: dict[str, ToolSpec]) -> None:
+    """Register `vfx_script_*`, `pr_script_*`, `script_validate`, and `script_simulate`
+    aliases onto a router alias or passthrough map containing FL 2026 Script Studio specs."""
+    by_tool = {spec.name: spec for spec in mapping.values()}
+    for alias, target_tool in _SCRIPT_STUDIO_ACTION_ALIASES.items():
+        spec = by_tool.get(target_tool)
+        if spec is not None and alias not in mapping:
+            mapping[alias] = spec
+
+
 def _rewrite_tx_help_text(text: str) -> str:
     """Clarify compact `fl_flp` action names alongside flat `project_tx_*` tool names in help."""
     replacements = (
-        ("`project_tx_begin`", "`fl_flp(action='tx_begin')` (`project_tx_begin`)"),
-        ("`project_tx_queue`", "`fl_flp(action='tx_queue')` (`project_tx_queue`)"),
-        ("`project_tx_preview`", "`fl_flp(action='tx_preview')` (`project_tx_preview`)"),
-        ("`project_tx_commit`", "`fl_flp(action='tx_commit')` (`project_tx_commit`)"),
-        ("`project_tx_abort`", "`fl_flp(action='tx_abort')` (`project_tx_abort`)"),
+        ("tx_begin", "`project_tx_begin`", "`fl_flp(action='tx_begin')` (`project_tx_begin`)"),
+        ("tx_queue", "`project_tx_queue`", "`fl_flp(action='tx_queue')` (`project_tx_queue`)"),
+        ("tx_preview", "`project_tx_preview`", "`fl_flp(action='tx_preview')` (`project_tx_preview`)"),
+        ("tx_commit", "`project_tx_commit`", "`fl_flp(action='tx_commit')` (`project_tx_commit`)"),
+        ("tx_abort", "`project_tx_abort`", "`fl_flp(action='tx_abort')` (`project_tx_abort`)"),
     )
     out = text
-    for old, new in replacements:
-        if old in out and new not in out:
+    for short, old, new in replacements:
+        if old in out and f"action='{short}'" not in out and f"`{short}`" not in out:
             out = out.replace(old, new)
     return out
 
@@ -1261,11 +1349,20 @@ def _make_router(
     alias_map, display_alias = _build_alias_map(specs, rdef.prefixes)
     if rdef.name == "fl_flp":
         _add_flp_stripped_aliases(alias_map, display_alias)
+    elif rdef.name == "fl_piano_roll":
+        _add_script_studio_aliases(alias_map)
+    passthrough_prefixes = (
+        _ROUTER_DEFS_BY_NAME[rdef.passthrough_router].prefixes
+        if rdef.passthrough_router and rdef.passthrough_router in _ROUTER_DEFS_BY_NAME
+        else rdef.prefixes
+    )
     passthrough_map, passthrough_display = (
-        _build_alias_map(passthrough_specs, rdef.prefixes) if passthrough_specs else ({}, {})
+        _build_alias_map(passthrough_specs, passthrough_prefixes) if passthrough_specs else ({}, {})
     )
     if passthrough_map and rdef.passthrough_router == "fl_flp":
         _add_flp_stripped_aliases(passthrough_map, passthrough_display)
+    elif passthrough_map and rdef.passthrough_router == "fl_piano_roll":
+        _add_script_studio_aliases(passthrough_map)
     tool_cache: dict[str, Tool] = {}
     int_params_cache: dict[str, set[str]] = {}
     short_aliases = [display_alias[s.name] for s in specs]
@@ -1431,6 +1528,18 @@ def _make_router(
             tool_name=spec.name,
             mapped_aliases=param_aliases,
         )
+        if spec.name in _SCRIPT_STUDIO_TOOL_NAMES:
+            key_low = key.lower()
+            if key_low in _SCRIPT_VALIDATE_ALIASES and "simulate" in valid_params and "simulate" not in call_args:
+                call_args["simulate"] = False
+            if (
+                key_low.startswith("vfx_")
+                and "kind" in valid_params
+                and "kind" not in call_args
+                and not call_args.get("template_id")
+                and call_args.get("code") is not None
+            ):
+                call_args["kind"] = "vfx"
         unknown = sorted(set(call_args) - valid_params)
         if unknown:
             valid_list = ", ".join(sorted(valid_params)) or "(none)"

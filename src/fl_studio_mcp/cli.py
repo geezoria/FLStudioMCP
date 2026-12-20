@@ -570,8 +570,9 @@ def config_snippets(command: str, args: list[str]) -> str:
     )
     quoted_parts = [_quote_shell_arg(part) for part in (command, *args)]
     claude = " ".join(["claude mcp add --scope user", SERVER_NAME, "--", *quoted_parts])
+    claude_heading = "# Claude Code (PowerShell)" if sys.platform == "win32" else "# Claude Code"
     return (f"# Claude Desktop / Cursor / Windsurf / most clients\n{generic}\n\n"
-            f"# Claude Code\n{claude}\n\n# Codex (~/.codex/config.toml)\n{codex}\n")
+            f"{claude_heading}\n{claude}\n\n# Codex (~/.codex/config.toml)\n{codex}\n")
 
 
 # ---------------------------------------------------------------------------

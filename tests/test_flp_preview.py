@@ -1497,14 +1497,14 @@ def test_dsp_h11_muted_clips_playlist_tracks_and_mixer_tracks(tmp_path: Path):
     assert r_ml["notes_rendered"] == 0
     assert r_ml["audit"]["silent"] is True
 
-    # 3. Muted ev 236 mixer track (flags present and (flags & 0x04) == 0).
+    # 3. Muted ev 236 mixer track (flags present and (flags & 0x08) == 0).
     muted_mixer_flp = tmp_path / "muted_mixer.flp"
     muted_mixer_flp.write_bytes(_pack_raw_flp(
         base_header
         + enc(99, 0)
         + enc(233, _pack_ev233_clip(start=0, item=20481, length=384, track=1, clip_flags=0x0040))
-        + enc(236, struct.pack("<III", 0, 0x0C, 0))   # Master enabled
-        + enc(236, struct.pack("<III", 0, 0x48, 0))   # Insert 1 MUTED (bit 0x04 cleared!)
+        + enc(236, struct.pack("<III", 0, 0x0C, 0))   # Master enabled (0x08 + 0x04 set)
+        + enc(236, struct.pack("<III", 0, 0x44, 0))   # Insert 1 MUTED (bit 0x08 cleared!)
         + enc(235, b"\x01")
     ))
     g_mm = flp_preview.inspect_flp_render_graph(muted_mixer_flp)
@@ -1512,6 +1512,22 @@ def test_dsp_h11_muted_clips_playlist_tracks_and_mixer_tracks(tmp_path: Path):
     r_mm = flp_preview.render_flp_preview(muted_mixer_flp, output_path=tmp_path / "mm.wav", max_seconds=2.0)
     assert r_mm["audit"]["track_rms_dbfs"]["1"] <= -85.0
     assert r_mm["audit"]["silent"] is True
+
+    # 4. Active FX-bypassed ev 236 mixer track (flags=0x48: bit 0x08 set, bit 0x04 cleared) MUST stay audible!
+    fx_bypassed_flp = tmp_path / "fx_bypassed_mixer.flp"
+    fx_bypassed_flp.write_bytes(_pack_raw_flp(
+        base_header
+        + enc(99, 0)
+        + enc(233, _pack_ev233_clip(start=0, item=20481, length=384, track=1, clip_flags=0x0040))
+        + enc(236, struct.pack("<III", 0, 0x0C, 0))   # Master enabled
+        + enc(236, struct.pack("<III", 0, 0x48, 0))   # Insert 1 ACTIVE with FX bypassed (0x08 set, 0x04 cleared)
+        + enc(235, b"\x01")
+    ))
+    g_fx = flp_preview.inspect_flp_render_graph(fx_bypassed_flp)
+    assert g_fx["mixer_tracks"][1]["muted"] is False
+    r_fx = flp_preview.render_flp_preview(fx_bypassed_flp, output_path=tmp_path / "fx_bypass.wav", max_seconds=2.0)
+    assert r_fx["audit"]["track_rms_dbfs"]["1"] > -50.0
+    assert r_fx["audit"]["silent"] is False
 
 
 def test_sec_c4_malicious_tiny_tempo_and_huge_note_duration_no_oom(tmp_path: Path):

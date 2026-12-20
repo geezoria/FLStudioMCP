@@ -30,7 +30,7 @@ from . import __version__, action_journal, http_auth, prompts, session_console, 
 from .action_journal import ActionJournal
 from .resources import project as r_project
 from .tools import _toolsets, meta
-from .tools._compact import COMPACT_ROUTER_NAMES, ROUTER_DEFS
+from .tools._compact import COMPACT_ROUTER_NAMES, ROUTER_DEFS, resolve_router_action_candidates
 from .tools.mixer import _PREFLIGHT_BULK_PATTERN, _compile_bulk_pattern
 
 LOG_LEVEL = os.environ.get("FL_MCP_LOG_LEVEL", "INFO").upper()
@@ -164,12 +164,7 @@ def _is_non_blocking_tool_call(tool_name: str | None, tool_args: Any) -> bool:
         act = raw_action.strip().lower()
         if not act or act == "help":
             return True
-        prefixes = _ROUTER_PREFIXES[name]
-        candidates = [f"{pref}{act}" for pref in prefixes]
-        if name in ("fl_flp", "fl_project") and not act.startswith(("flp_", "project_")):
-            candidates.append(f"project_flp_{act}")
-        if any(act.startswith(pref) for pref in prefixes):
-            candidates.append(act)
+        candidates = resolve_router_action_candidates(name, act)
         if any(cand in OFFLINE_NON_BLOCKING_TOOLS for cand in candidates):
             return True
         if "fl_setup" in candidates:
@@ -268,7 +263,13 @@ def _install_toolsets_env_hook() -> None:
             if key == "FLMCP_TOOLSETS":
                 override = _TOOLSETS_OVERRIDE.get()
                 if override is not None:
-                    return {name.strip().lower() for name in override.split(",") if name.strip()}
+                    out: set[str] = set()
+                    for raw_part in override.split(","):
+                        token = raw_part.strip()
+                        if not token or _toolsets._MCPB_PLACEHOLDER_RE.fullmatch(token):
+                            continue
+                        out.add(token.lower())
+                    return out
             return current(key)
 
         _env_names_with_override._flmcp_toolsets_override_hook = True  # type: ignore[attr-defined]

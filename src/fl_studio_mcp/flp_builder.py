@@ -19,6 +19,7 @@ binary through `flp_parser._inspect()`, and publishes atomically on disk.
 
 from __future__ import annotations
 
+import inspect
 import math
 import os
 import re
@@ -2517,7 +2518,22 @@ def build_flp(
 # 1-Call Beat Sketch Compiler (`sketch_beat_flp`)
 # ---------------------------------------------------------------------------
 
-SKETCH_STYLES: tuple[str, ...] = ("dark_trap", "uk_drill", "trap", "boom_bap", "house", "dnb", "lofi")
+SKETCH_STYLES: tuple[str, ...] = (
+    "dark_trap",
+    "uk_drill",
+    "trap",
+    "boom_bap",
+    "house",
+    "dnb",
+    "lofi",
+    "amapiano",
+    "afrobeats",
+    "uk_garage",
+    "melodic_techno",
+    "rnb_neosoul",
+    "phonk",
+)
+BEAT_SKETCH_STYLES: tuple[str, ...] = SKETCH_STYLES
 
 _SKETCH_STYLE_ALIASES: dict[str, str] = {
     "darktrap": "dark_trap",
@@ -2529,6 +2545,7 @@ _SKETCH_STYLE_ALIASES: dict[str, str] = {
     "hiphop": "boom_bap",
     "drum_and_bass": "dnb",
     "drum_n_bass": "dnb",
+    "drum_&_bass": "dnb",
     "jungle": "dnb",
     "deep_house": "house",
     "tech_house": "house",
@@ -2538,7 +2555,53 @@ _SKETCH_STYLE_ALIASES: dict[str, str] = {
     "chillhop": "lofi",
     "chill_hop": "lofi",
     "study_beats": "lofi",
+    # Studio Beat Sketch 2.5 modern genres
+    "ama_piano": "amapiano",
+    "piano_house": "amapiano",
+    "sa_house": "amapiano",
+    "afrobeat": "afrobeats",
+    "afro_beats": "afrobeats",
+    "afro": "afrobeats",
+    "afropop": "afrobeats",
+    "afro_pop": "afrobeats",
+    "ukg": "uk_garage",
+    "2step": "uk_garage",
+    "2_step": "uk_garage",
+    "two_step": "uk_garage",
+    "garage": "uk_garage",
+    "ukgarage": "uk_garage",
+    "speed_garage": "uk_garage",
+    "afterlife": "melodic_techno",
+    "acid_techno": "melodic_techno",
+    "techno": "melodic_techno",
+    "melodictechno": "melodic_techno",
+    "melodic_house": "melodic_techno",
+    "neosoul": "rnb_neosoul",
+    "neo_soul": "rnb_neosoul",
+    "rnb": "rnb_neosoul",
+    "r_n_b": "rnb_neosoul",
+    "r_and_b": "rnb_neosoul",
+    "r&b": "rnb_neosoul",
+    "r_&_b": "rnb_neosoul",
+    "soul": "rnb_neosoul",
+    "drift_phonk": "phonk",
+    "driftphonk": "phonk",
+    "memphis": "phonk",
+    "memphis_phonk": "phonk",
+    "cowbell_phonk": "phonk",
 }
+
+
+def resolve_sketch_style(style: str | None) -> str:
+    """Resolve a beat sketch style name or alias into a canonical entry in `SKETCH_STYLES`."""
+    style_norm = str(style or "dark_trap").strip().lower().replace("-", "_").replace(" ", "_")
+    style_key = _SKETCH_STYLE_ALIASES.get(style_norm, style_norm)
+    if style_key not in _SKETCH_BLUEPRINTS:
+        raise ValueError(
+            f"Unknown sketch style {style!r}; choose from {', '.join(SKETCH_STYLES)} "
+            f"(aliases: {', '.join(sorted(_SKETCH_STYLE_ALIASES))})"
+        )
+    return style_key
 
 _SKETCH_BLUEPRINTS: dict[str, dict[str, Any]] = {
     "dark_trap": {
@@ -2845,6 +2908,364 @@ _SKETCH_BLUEPRINTS: dict[str, dict[str, Any]] = {
         "sidechain_auto": True,
         "sidechain_pattern": "dnb_2step",
     },
+    "amapiano": {
+        "label": "Amapiano",
+        "bpm": 113.0,
+        "chords": (0, 3, 5, 4),
+        "seventh": True,
+        "ninth": True,
+        "pad_name": "Warm Piano Pad",
+        "pad_role": ("keys", "warm"),
+        "pad_plugins": ("Sytrus", "FL Keys"),
+        "pad_prefer": ("rhodes", "chorus ep", "soft e piano", "warm", "classic pad"),
+        "pad_avoid": ("organ", "harpsichord", "another fat saw", "dance piano", "broken piano", "pathetic"),
+        "lead_name": "Amapiano Pluck",
+        "lead_role": ("bell", "warm"),
+        "lead_plugins": ("Sytrus",),
+        "lead_prefer": ("dream ep", "dream bell", "lounge e.piano", "smooth", "pluck", "bell"),
+        "lead_avoid": ("harpsichord", "another fat saw", "supersaw", "wobble", "cat lead", "arcade", "tacobell"),
+        "snare_name": "Rimshot",
+        "hat_name": "Shaker",
+        "bass_name": "Log Drum",
+        "bass_pattern": "amapiano",
+        "mixer_overrides": {
+            "1": {"volume_db": -6.8},
+            "2": {"volume_db": -6.2},
+            "4": {"volume_db": -6.5},
+            "6": {"volume_db": -4.6},
+            "7": {"volume_db": -5.8},
+            "8": {"volume_db": -8.2},
+        },
+        "kit": {
+            "kick": ("kick", {"style": "house", "pitch_hz": 49.0, "punch": 0.78, "duration_sec": 0.36}),
+            "snare": (
+                "rimshot",
+                {"duration_sec": 0.14, "brightness": 0.68},
+                ("snare", {"style": "house", "tone_hz": 310.0, "snap": 0.82, "duration_sec": 0.14}),
+            ),
+            "clap": ("clap", {"duration_sec": 0.20, "spread_ms": 12.0, "brightness": 0.62}),
+            "hihat_closed": (
+                "shaker",
+                {"duration_sec": 0.08, "brightness": 0.62},
+                ("hihat", {"brightness": 0.58, "duration_sec": 0.075}),
+            ),
+            "hihat_open": ("open_hat", {"brightness": 0.58, "duration_sec": 0.30}),
+            "808": (
+                "log_drum",
+                {"duration_sec": 0.55, "punch": 0.85, "decay_ms": 380.0},
+                ("808", {"duration_sec": 0.55, "punch": 0.88, "grit": 0.22, "decay_ms": 320.0, "glide_semitones": 0.0}),
+            ),
+        },
+        "kick_steps": [(0, 0.96), (4, 0.86), (8, 0.96), (12, 0.86)],
+        "kick_steps_b": [(0, 0.96), (4, 0.86), (8, 0.96), (12, 0.86), (14.5, 0.54)],
+        "snare_steps": [(3, 0.74), (6, 0.80), (11, 0.74), (14, 0.82)],
+        "snare_steps_b": [(3, 0.74), (6, 0.80), (10, 0.66), (14, 0.84)],
+        "clap_steps": [(4, 0.50), (12, 0.68)],
+        "clap_steps_b": [(4, 0.50), (12, 0.68)],
+        "hat_steps": [
+            (0.0, 0.54), (1.0, 0.38), (2.12, 0.72), (3.0, 0.44),
+            (4.0, 0.54), (5.0, 0.38), (6.12, 0.74), (7.0, 0.44),
+            (8.0, 0.54), (9.0, 0.38), (10.12, 0.72), (11.0, 0.44),
+            (12.0, 0.54), (13.0, 0.38), (14.12, 0.76), (15.0, 0.46),
+        ],
+        "ohat_steps": [(2.12, 0.46), (10.12, 0.48)],
+        "fill_steps": ((13.0, 0.50), (14.0, 0.62), (15.0, 0.72)),
+        "motif_grid_a": [(0.0, 2, 0.22), (6.0, 4, 0.20), (10.0, 2, 0.22), (14.0, 0, 0.14)],
+        "motif_grid_b": [(0.0, 4, 0.22), (4.0, 2, 0.18), (10.0, 4, 0.22), (14.0, 2, 0.14)],
+        "slide_808": False,
+        "sidechain_auto": False,
+    },
+    "afrobeats": {
+        "label": "Afrobeats",
+        "bpm": 104.0,
+        "chords": (0, 5, 3, 4),
+        "seventh": True,
+        "pad_name": "Afro Warm Pad",
+        "pad_role": ("pad", "warm"),
+        "pad_plugins": ("Sytrus", "FL Keys"),
+        "pad_prefer": ("rhodes", "warm", "classic pad", "chorus ep", "atmosphere", "pad"),
+        "pad_avoid": ("organ", "harpsichord", "another fat saw", "dance piano", "broken piano", "pathetic"),
+        "lead_name": "Afro Pluck",
+        "lead_role": ("pluck", "bright"),
+        "lead_plugins": ("Sytrus",),
+        "lead_prefer": ("pluck calido", "pluck future", "smooth", "dream bell", "pluck"),
+        "lead_avoid": ("harpsichord", "another fat saw", "atari", "animals", "arpa", "tacobell"),
+        "snare_name": "Rimshot",
+        "hat_name": "Shaker",
+        "bass_name": "Afro Sub",
+        "bass_pattern": "afrobeats",
+        "mixer_overrides": {
+            "1": {"volume_db": -7.2},
+            "2": {"volume_db": -5.8},
+            "4": {"volume_db": -6.2},
+            "6": {"volume_db": -4.8},
+            "7": {"volume_db": -6.0},
+            "8": {"volume_db": -8.4},
+        },
+        "kit": {
+            "kick": ("kick", {"style": "house", "pitch_hz": 52.0, "punch": 0.82, "duration_sec": 0.34}),
+            "snare": (
+                "rimshot",
+                {"duration_sec": 0.14, "brightness": 0.72},
+                ("snare", {"style": "house", "tone_hz": 325.0, "snap": 0.80, "duration_sec": 0.14}),
+            ),
+            "clap": ("clap", {"duration_sec": 0.20, "spread_ms": 11.0, "brightness": 0.65}),
+            "hihat_closed": (
+                "shaker",
+                {"duration_sec": 0.075, "brightness": 0.66},
+                ("hihat", {"brightness": 0.62, "duration_sec": 0.07}),
+            ),
+            "hihat_open": ("open_hat", {"brightness": 0.64, "duration_sec": 0.28}),
+            "808": ("808", {"duration_sec": 0.95, "punch": 0.54, "grit": 0.16, "decay_ms": 620.0, "glide_semitones": 0.0}),
+        },
+        "kick_steps": [(0, 1.0), (6, 0.88), (8, 0.72), (12, 0.92)],
+        "kick_steps_b": [(0, 1.0), (3, 0.68), (6, 0.88), (12, 0.92), (14, 0.70)],
+        "snare_steps": [(3, 0.86), (6, 0.92), (10, 0.84), (14, 0.88)],
+        "snare_steps_b": [(3, 0.86), (6, 0.92), (11, 0.84), (14, 0.88)],
+        "clap_steps": [(6, 0.54), (14, 0.62)],
+        "clap_steps_b": [(6, 0.54), (14, 0.62)],
+        "hat_steps": [
+            (float(s), 0.70 if s % 4 == 2 else (0.52 if s % 2 == 0 else 0.36))
+            for s in range(16)
+        ],
+        "ohat_steps": [(10, 0.48)],
+        "fill_steps": ((13.0, 0.56), (14.0, 0.70), (15.0, 0.78)),
+        "motif_grid_a": [(0.0, 0, 0.16), (3.0, 2, 0.14), (6.0, 4, 0.18), (10.0, 2, 0.16), (12.0, 4, 0.16), (14.0, 2, 0.12)],
+        "motif_grid_b": [(0.0, 4, 0.16), (3.0, 5, 0.14), (6.0, 4, 0.18), (10.0, 2, 0.16), (14.0, 0, 0.12)],
+        "slide_808": False,
+        "sidechain_auto": False,
+    },
+    "uk_garage": {
+        "label": "UK Garage",
+        "bpm": 132.0,
+        "chords": (0, 5, 3, 6),
+        "seventh": True,
+        "ninth": True,
+        "chord_rhythm": "uk_garage",
+        "pad_name": "UKG 9th Keys",
+        "pad_role": ("keys", "warm"),
+        "pad_plugins": ("Sytrus", "FL Keys"),
+        "pad_prefer": ("rhodes", "chorus ep", "soft e piano", "warm", "classic pad"),
+        "pad_avoid": ("organ", "harpsichord", "another fat saw", "dance piano", "broken piano", "pathetic"),
+        "lead_name": "UKG Pluck",
+        "lead_role": ("pluck", "bright"),
+        "lead_plugins": ("Sytrus",),
+        "lead_prefer": ("pluck future", "pluck calido", "smooth", "dream ep", "pluck"),
+        "lead_avoid": ("harpsichord", "another fat saw", "atari", "animals", "arpa", "tacobell"),
+        "bass_name": "UKG Organ Sub",
+        "bass_pattern": "uk_garage",
+        "mixer_overrides": {
+            "1": {"volume_db": -6.8},
+            "2": {"volume_db": -5.0},
+            "6": {"volume_db": -5.0},
+            "7": {"volume_db": -5.8},
+            "8": {"volume_db": -7.6},
+        },
+        "kit": {
+            "kick": ("kick", {"style": "house", "pitch_hz": 55.0, "punch": 0.86, "duration_sec": 0.28}),
+            "snare": ("snare", {"style": "house", "tone_hz": 225.0, "snap": 0.82, "duration_sec": 0.18}),
+            "clap": ("clap", {"duration_sec": 0.20, "spread_ms": 9.0, "brightness": 0.78}),
+            "hihat_closed": ("hihat", {"brightness": 0.84, "duration_sec": 0.045}),
+            "hihat_open": ("open_hat", {"brightness": 0.80, "duration_sec": 0.26}),
+            "808": ("808", {"duration_sec": 0.65, "punch": 0.72, "grit": 0.28, "decay_ms": 420.0, "glide_semitones": 0.0}),
+        },
+        # Authentic 2-step swung drums: shuffled offbeat hats & syncopated ghost kicks.
+        "kick_steps": [(0.0, 1.0), (6.22, 0.68), (10.22, 0.90)],
+        "kick_steps_b": [(0.0, 1.0), (2.22, 0.56), (6.22, 0.72), (10.22, 0.90), (14.22, 0.64)],
+        "snare_steps": [(4.0, 0.96), (9.22, 0.42), (12.0, 0.96)],
+        "snare_steps_b": [(4.0, 0.96), (7.22, 0.44), (12.0, 0.96), (15.22, 0.50)],
+        "clap_steps": [(4.0, 0.72), (12.0, 0.76)],
+        "clap_steps_b": [(4.0, 0.72), (12.0, 0.76)],
+        "hat_steps": [
+            (2.22, 0.82), (3.22, 0.52), (6.22, 0.80), (8.0, 0.56),
+            (10.22, 0.82), (11.22, 0.52), (14.22, 0.80), (15.22, 0.58),
+        ],
+        "ohat_steps": [(2.22, 0.58), (10.22, 0.60)],
+        "motif_grid_a": [(0.0, 0, 0.14), (3.22, 2, 0.14), (6.22, 4, 0.16), (10.22, 2, 0.16), (14.22, 4, 0.12)],
+        "motif_grid_b": [(0.0, 4, 0.14), (3.22, 6, 0.14), (6.22, 4, 0.16), (10.22, 2, 0.16), (14.22, 0, 0.12)],
+        "slide_808": False,
+        "sidechain_auto": False,
+    },
+    "melodic_techno": {
+        "label": "Melodic Techno",
+        "bpm": 126.0,
+        "chords": (0, 5, 6, 4),
+        "seventh": False,
+        "pad_name": "Afterlife Pad",
+        "pad_role": ("pad", "dark"),
+        "pad_plugins": ("Sytrus",),
+        "pad_prefer": ("dark woods", "dark heaven", "atmosphere", "warm", "classic pad", "pad"),
+        "pad_avoid": ("pathetic", "bajo", "bass"),
+        "lead_name": "Melodic Arp",
+        "lead_role": ("pluck", "dark"),
+        "lead_plugins": ("Sytrus",),
+        "lead_prefer": ("pluck future", "pluck calido", "dream bell", "smooth", "pluck"),
+        "lead_avoid": ("harpsichord", "another fat saw", "atari", "animals", "arpa", "tacobell"),
+        "bass_name": "Rolling Tech Bass",
+        "bass_pattern": "melodic_techno",
+        "mixer_overrides": {
+            "1": {"volume_db": -6.8},
+            "3": {"volume_db": -6.2},
+            "6": {"volume_db": -5.6},
+            "7": {"volume_db": -5.4},
+            "8": {"volume_db": -7.8},
+        },
+        "kit": {
+            "kick": ("kick", {"style": "house", "pitch_hz": 50.0, "punch": 0.90, "duration_sec": 0.34}),
+            "snare": ("snare", {"style": "house", "tone_hz": 205.0, "snap": 0.72, "duration_sec": 0.18}),
+            "clap": ("clap", {"duration_sec": 0.22, "spread_ms": 10.0, "brightness": 0.76}),
+            "hihat_closed": ("hihat", {"brightness": 0.82, "duration_sec": 0.045}),
+            "hihat_open": ("open_hat", {"brightness": 0.80, "duration_sec": 0.26}),
+            "808": ("808", {"duration_sec": 0.38, "punch": 0.78, "grit": 0.36, "decay_ms": 220.0, "glide_semitones": 0.0}),
+        },
+        "kick_steps": [(0, 1.0), (4, 1.0), (8, 1.0), (12, 1.0)],
+        "kick_steps_b": [(0, 1.0), (4, 1.0), (8, 1.0), (12, 1.0)],
+        "snare_steps": [(4, 0.44), (12, 0.48)],
+        "snare_steps_b": [(4, 0.44), (12, 0.48)],
+        "clap_steps": [(4, 0.78), (12, 0.82)],
+        "clap_steps_b": [(4, 0.78), (12, 0.82)],
+        "hat_steps": [
+            (0, 0.42), (1, 0.34), (3, 0.56), (4, 0.42),
+            (5, 0.34), (7, 0.58), (8, 0.42), (9, 0.34),
+            (11, 0.56), (12, 0.42), (13, 0.34), (15, 0.60),
+        ],
+        "ohat_steps": [(2, 0.76), (6, 0.76), (10, 0.76), (14, 0.76)],
+        "fill_steps": ((14.0, 0.56), (15.0, 0.68), (15.5, 0.72)),
+        "motif_grid_a": [
+            (0.0, 0, 0.10), (2.0, 2, 0.10), (4.0, 4, 0.10), (6.0, 2, 0.10),
+            (8.0, 6, 0.12), (10.0, 4, 0.10), (12.0, 2, 0.10), (14.0, 4, 0.10),
+        ],
+        "motif_grid_b": [
+            (0.0, 4, 0.10), (2.0, 6, 0.10), (4.0, 4, 0.10), (6.0, 2, 0.10),
+            (8.0, 4, 0.12), (10.0, 2, 0.10), (12.0, 1, 0.10), (14.0, 0, 0.10),
+        ],
+        "slide_808": False,
+        "sidechain_auto": True,
+        "sidechain_pattern": "4x4",
+        "sidechain_depth": 0.58,
+    },
+    "rnb_neosoul": {
+        "label": "R&B / Neo-Soul",
+        "bpm": 84.0,
+        "chords": (0, 3, 5, 4),
+        "seventh": True,
+        "ninth": True,
+        "eleventh": True,
+        "pad_name": "Neo-Soul Rhodes",
+        "pad_role": ("keys", "warm"),
+        "pad_plugins": ("Sytrus", "FL Keys"),
+        "pad_prefer": ("rhodes", "chorus ep", "soft e piano", "epiano", "piano", "warm"),
+        "pad_avoid": ("organ", "harpsichord", "another fat saw", "supersaw", "dance piano", "broken piano"),
+        "lead_name": "Velvet Lead",
+        "lead_role": ("keys", "warm"),
+        "lead_plugins": ("Sytrus",),
+        "lead_prefer": ("dream ep", "lounge e.piano", "lead rhodes", "soft e piano", "smooth", "dream bell"),
+        "lead_avoid": (
+            "another fat saw", "harpsichord", "supersaw", "wobble", "cat lead",
+            "arcade", "brass", "acid", "drum", "bass", "tacobell",
+        ),
+        "bass_name": "Warm Soul Bass",
+        "bass_pattern": "rnb_neosoul",
+        "mixer_overrides": {
+            "1": {"volume_db": -6.8},
+            "2": {"volume_db": -5.2},
+            "6": {"volume_db": -3.8},
+            "7": {"volume_db": -6.0},
+            "8": {"volume_db": -13.5},
+        },
+        "kit": {
+            "kick": ("kick", {"style": "boom_bap", "pitch_hz": 54.0, "punch": 0.64, "duration_sec": 0.34}),
+            "snare": ("snare", {"style": "boom_bap", "tone_hz": 178.0, "snap": 0.58, "duration_sec": 0.24}),
+            "clap": ("clap", {"duration_sec": 0.22, "spread_ms": 14.0, "brightness": 0.48}),
+            "hihat_closed": ("hihat", {"brightness": 0.46, "duration_sec": 0.065}),
+            "hihat_open": ("open_hat", {"brightness": 0.44, "duration_sec": 0.34}),
+            "808": ("808", {"duration_sec": 1.15, "punch": 0.45, "grit": 0.12, "decay_ms": 840.0, "glide_semitones": 0.0}),
+        },
+        # Laid-back Dilla micro-swing pocket (late snares + swung kicks & hats).
+        "kick_steps": [(0.0, 0.96), (6.24, 0.72), (10.0, 0.86)],
+        "kick_steps_b": [(0.0, 0.96), (3.24, 0.56), (6.24, 0.74), (10.0, 0.86), (13.24, 0.58)],
+        "snare_steps": [(4.10, 0.90), (12.10, 0.92)],
+        "snare_steps_b": [(4.10, 0.90), (9.24, 0.36), (12.10, 0.92)],
+        "clap_steps": [(12.10, 0.42)],
+        "clap_steps_b": [(12.10, 0.42)],
+        "hat_steps": [
+            (0.0, 0.64), (2.22, 0.44), (4.04, 0.60), (6.24, 0.46),
+            (8.0, 0.64), (10.22, 0.44), (12.04, 0.60), (14.24, 0.48), (15.24, 0.38),
+        ],
+        "ohat_steps": [(14.24, 0.42)],
+        "fill_steps": ((14.10, 0.52), (15.10, 0.64)),
+        "motif_grid_a": [(0.0, 2, 0.28), (3.24, 4, 0.24), (7.24, 6, 0.26), (11.24, 4, 0.22)],
+        "motif_grid_b": [(0.0, 4, 0.26), (4.10, 2, 0.22), (8.24, 4, 0.24), (12.10, 1, 0.18), (14.24, 0, 0.14)],
+        "slide_808": False,
+        "sidechain_auto": False,
+    },
+    "phonk": {
+        "label": "Phonk",
+        "bpm": 138.0,
+        "chords": (0, 5, 4, 0),
+        "seventh": False,
+        "pad_name": "Memphis Dark Pad",
+        "pad_role": ("pad", "dark"),
+        "pad_plugins": ("Sytrus",),
+        "pad_prefer": ("dark woods", "dark heaven", "alone in the dark", "dark", "atmosphere", "pad"),
+        "pad_avoid": ("pathetic",),
+        "lead_name": "Cowbell Hook",
+        "lead_role": ("bell", "dark"),
+        "lead_plugins": ("Sytrus",),
+        "lead_prefer": ("dream bell", "glass", "bellarina", "bell"),
+        "lead_avoid": ("tacobell", "harpsichord", "another fat saw"),
+        "lead_synth": (
+            "cowbell",
+            {"duration_sec": 0.26, "brightness": 0.85},
+            ("bell", {"duration_sec": 0.34, "brightness": 0.88}),
+        ),
+        "bass_name": "Phonk 808",
+        "mixer_overrides": {
+            "1": {"volume_db": -7.0},
+            "2": {"volume_db": -5.2},
+            "6": {"volume_db": -6.6},
+            "7": {"volume_db": -7.0},
+            "8": {"volume_db": -7.4},
+        },
+        "kit": {
+            "kick": ("kick", {"style": "trap", "pitch_hz": 50.0, "punch": 0.90, "duration_sec": 0.36}),
+            "snare": ("snare", {"style": "trap", "tone_hz": 190.0, "snap": 0.84, "duration_sec": 0.22}),
+            "clap": ("clap", {"duration_sec": 0.22, "spread_ms": 10.0, "brightness": 0.72}),
+            "hihat_closed": ("hihat", {"brightness": 0.76, "duration_sec": 0.05}),
+            "hihat_open": ("open_hat", {"brightness": 0.72, "duration_sec": 0.34}),
+            "808": ("808", {"duration_sec": 1.4, "punch": 0.85, "grit": 0.82, "decay_ms": 950.0, "glide_semitones": 0.0}),
+        },
+        "kick_steps": [(0, 1.0), (3, 0.80), (6, 0.78), (10, 0.94)],
+        "kick_steps_b": [(0, 1.0), (3, 0.80), (6, 0.78), (10, 0.94), (14, 0.76)],
+        "snare_steps": [(8, 0.96)],
+        "snare_steps_b": [(8, 0.96)],
+        "clap_steps": [(8, 0.82)],
+        "clap_steps_b": [(8, 0.82)],
+        # Memphis trap hats with genuine 1/24 triplet rolls and pitch drops.
+        "hat_steps": [
+            (0.0, 0.84, 60), (2.0, 0.58, 60), (4.0, 0.78, 60), (6.0, 0.56, 60),
+            (8.0, 0.84, 60), (10.0, 0.58, 60),
+            (12.0, 0.78, 60), (12.0 + 2.0 / 3.0, 0.66, 59), (12.0 + 4.0 / 3.0, 0.60, 58),
+            (14.0, 0.74, 60), (15.0, 0.58, 59),
+        ],
+        "hat_steps_b": [
+            (0.0, 0.84, 60), (2.0, 0.56, 60), (4.0, 0.78, 60),
+            (6.0, 0.70, 60), (6.0 + 2.0 / 3.0, 0.60, 59), (6.0 + 4.0 / 3.0, 0.54, 58),
+            (8.0, 0.84, 60), (10.0, 0.58, 60), (12.0, 0.78, 60),
+            (14.0, 0.74, 59), (14.0 + 2.0 / 3.0, 0.66, 58), (14.0 + 4.0 / 3.0, 0.60, 55),
+        ],
+        "ohat_steps": [(2, 0.56), (10, 0.56)],
+        "motif_grid_a": [
+            (0.0, 0, 0.12), (2.0, 2, 0.12), (3.0, 4, 0.12), (6.0, 2, 0.14),
+            (8.0, 4, 0.12), (10.0, 5, 0.12), (12.0, 4, 0.12), (14.0, 2, 0.12),
+        ],
+        "motif_grid_b": [
+            (0.0, 4, 0.12), (2.0, 5, 0.12), (4.0, 4, 0.12), (6.0, 2, 0.14),
+            (8.0, 4, 0.12), (11.0, 2, 0.12), (13.0, 1, 0.10), (14.0, 0, 0.12),
+        ],
+        "slide_808": True,
+        "sidechain_auto": False,
+    },
 }
 
 
@@ -2855,6 +3276,7 @@ def _voice_lead_progression(
     *,
     seventh: bool = False,
     ninth: bool = False,
+    eleventh: bool = False,
     center_midi: int = 62,
 ) -> list[list[int]]:
     """Build smooth voice-led chords around `center_midi` for a progression of scale degrees."""
@@ -2863,10 +3285,14 @@ def _voice_lead_progression(
     prev_voicing: list[int] | None = None
 
     for deg in degrees:
-        if ninth:
+        second_iv = (scale_steps[(deg + 1) % n_deg] - scale_steps[deg % n_deg]) % 12
+        fourth_iv = (scale_steps[(deg + 3) % n_deg] - scale_steps[deg % n_deg]) % 12
+        if eleventh and fourth_iv == 5:
+            # Extended neo-soul 9th/11th voicing (root, 3rd, 7th, 9th, 11th) or shell when 9th is b9.
+            chord_offsets: tuple[int, ...] = (0, 2, 6, 8, 10) if second_iv == 2 else (0, 2, 6, 10)
+        elif ninth:
             # Jazz 9th shell (root, 3rd, 7th, 9th) when scale has a consonant major 9th (+2st), else clean 7th.
-            second_iv = (scale_steps[(deg + 1) % n_deg] - scale_steps[deg % n_deg]) % 12
-            chord_offsets: tuple[int, ...] = (0, 2, 6, 8) if second_iv == 2 else (0, 2, 4, 6)
+            chord_offsets = (0, 2, 6, 8) if second_iv == 2 else (0, 2, 4, 6)
         elif seventh:
             chord_offsets = (0, 2, 4, 6)
         else:
@@ -3019,6 +3445,77 @@ def _probe_factory_melodic_graft(
         return None
 
 
+def _synthesize_sketch_slot(
+    audio_synth: Any,
+    target_wav: Path,
+    spec: tuple[Any, ...],
+    *,
+    root_note: str | None = None,
+    overwrite: bool = False,
+) -> str:
+    """Synthesize a sketch kit/lead WAV slot with graceful fallback for newer synth kinds.
+
+    Automatically uses dedicated `log_drum`/`shaker`/`cowbell`/`rimshot` synths in `audio_synth`
+    whenever registered, and falls back cleanly to tuned `808`/`hihat`/`snare`/`bell` synths
+    when absent. Returns the synth kind actually rendered.
+    """
+    synth_kind = str(spec[0])
+    raw_params = dict(spec[1])
+    fallback = spec[2] if len(spec) >= 3 else None
+
+    def _run_one(kind: str, params_in: dict[str, Any]) -> None:
+        params = dict(params_in)
+        if kind == "reese":
+            if root_note is not None:
+                params["root_note"] = root_note
+            audio_synth.synthesize_reese_oneshot(target_wav, overwrite=overwrite, **params)
+            return
+        if kind == "bell":
+            if root_note is not None:
+                params["root_note"] = root_note
+            audio_synth.synthesize_bell_oneshot(target_wav, overwrite=overwrite, **params)
+            return
+        if kind == "pad":
+            if root_note is not None:
+                params["root_note"] = root_note
+            audio_synth.synthesize_pad_oneshot(target_wav, overwrite=overwrite, **params)
+            return
+
+        available = (
+            set(getattr(audio_synth, "SYNTH_KINDS", ()))
+            | set(getattr(audio_synth, "KINDS", ()))
+            | set(getattr(audio_synth, "_GENERATORS", ()))
+        )
+        if kind not in available:
+            raise ValueError(f"Synth kind {kind!r} not available in audio_synth")
+
+        generators = getattr(audio_synth, "_GENERATORS", {}) or {}
+        fn = generators.get(kind)
+        if callable(fn):
+            sig = inspect.signature(fn)
+            has_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+            allowed = set(sig.parameters) - {"output_path", "overwrite"}
+            if root_note is not None and (has_var_kw or "root_note" in allowed):
+                params.setdefault("root_note", root_note)
+            if not has_var_kw:
+                params = {k: v for k, v in params.items() if k in allowed}
+        elif root_note is not None and kind in ("808", "log_drum", "cowbell"):
+            params.setdefault("root_note", root_note)
+        audio_synth.synthesize_one_shot(kind, target_wav, overwrite=overwrite, **params)
+
+    try:
+        _run_one(synth_kind, raw_params)
+        return synth_kind
+    except ValueError:
+        if fallback is None:
+            raise
+        fb_kind, fb_params = str(fallback[0]), dict(fallback[1])
+        _run_one(fb_kind, fb_params)
+        return fb_kind
+
+
 def sketch_beat_flp(
     output_path: str | Path,
     *,
@@ -3034,28 +3531,20 @@ def sketch_beat_flp(
     overwrite: bool = False,
     dry_run: bool = True,
 ) -> dict[str, Any]:
-    """Compile a full, mix-balanced Studio 2.0 beat sketch `.flp` (+ tuned kit + optional preview WAV) in 1 call.
+    """Compile a full, mix-balanced Studio 2.5 beat sketch `.flp` (+ tuned kit + optional preview WAV) in 1 call.
 
-    Builds a pitch-accurate tuned drum + 808/Reese kit (`glide_semitones=0.0`, `cut_self=True`,
-    RIFF `smpl` unity note), voice-led chord progression, octave-folded in-scale motif
-    counter-melody, kick-locked sliding 808 in the `E1..E2` sub sweet spot, style-authentic
-    2-bar drums with triplet hat rolls/pitch drops and clean turnaround fills, Kick->808 `0.0`
-    sidechain routing, verified `.flp` binary, and optional true-peak-safe 44.1 kHz preview WAV.
-    When `auto_graft_factory=True` (default), FLEX/Sytrus channels graft real installed FL
-    factory `.fst` states when FL is installed, and fall back cleanly to key-tuned warm Pad &
-    Bell Sampler WAVs (with `root_note` set) in headless environments so all 8 channels sound
-    audibly when opened in FL Studio 2026.
+    Builds a pitch-accurate tuned drum + 808/Reese/Log Drum kit (`glide_semitones=0.0`,
+    `cut_self=True`, RIFF `smpl` unity note), voice-led chord progression, octave-folded
+    in-scale motif counter-melody, style-authentic basslines (sliding 808s, syncopated
+    log drums, rolling 16th techno bass, bouncy UKG sub, warm neo-soul bass), 2-bar drums
+    with triplet hat rolls/pitch drops or micro-swing grooves, Kick->Bass `0.0` sidechain
+    routing, verified `.flp` binary, compact bar-based `motif_notes` + `beats_per_bar` for
+    instant `compose_variations` handoff, and optional true-peak-safe 44.1 kHz preview WAV.
     """
     t0 = time.perf_counter()
     from . import audio_synth, kit_builder
 
-    style_norm = str(style or "dark_trap").strip().lower().replace("-", "_").replace(" ", "_")
-    style_key = _SKETCH_STYLE_ALIASES.get(style_norm, style_norm)
-    if style_key not in _SKETCH_BLUEPRINTS:
-        raise ValueError(
-            f"Unknown sketch style {style!r}; choose from {', '.join(SKETCH_STYLES)} "
-            f"(aliases: {', '.join(sorted(_SKETCH_STYLE_ALIASES))})"
-        )
+    style_key = resolve_sketch_style(style)
     bp = _SKETCH_BLUEPRINTS[style_key]
 
     if isinstance(bars, bool) or not isinstance(bars, int) or not 1 <= bars <= 64:
@@ -3102,6 +3591,8 @@ def sketch_beat_flp(
 
     # Probe genre-matched factory .fst grafts read-only when auto_graft_factory=True so we know upfront
     # whether headless Pad/Bell Sampler fallback WAVs are needed (never grafts bare Data\System\FLEX.fst).
+    # Styles with a dedicated signature `lead_synth` (e.g. Phonk cowbell hook) synthesize that sampler directly.
+    lead_synth_spec = bp.get("lead_synth")
     pad_graft: dict[str, Any] | None = None
     lead_graft: dict[str, Any] | None = None
     if auto_graft_factory:
@@ -3115,16 +3606,17 @@ def sketch_beat_flp(
             avoid_keywords=tuple(bp.get("pad_avoid") or ()),
             plugin_candidates=tuple(bp.get("pad_plugins") or ("Sytrus",)),
         )
-        lead_graft = _probe_factory_melodic_graft(
-            "Sytrus",
-            role=lead_r,
-            character=lead_c,
-            prefer_keywords=tuple(bp.get("lead_prefer") or ()),
-            avoid_keywords=tuple(bp.get("lead_avoid") or ()),
-            plugin_candidates=tuple(bp.get("lead_plugins") or ("Sytrus",)),
-        )
+        if lead_synth_spec is None:
+            lead_graft = _probe_factory_melodic_graft(
+                "Sytrus",
+                role=lead_r,
+                character=lead_c,
+                prefer_keywords=tuple(bp.get("lead_prefer") or ()),
+                avoid_keywords=tuple(bp.get("lead_avoid") or ()),
+                plugin_candidates=tuple(bp.get("lead_plugins") or ("Sytrus",)),
+            )
     use_pad_sampler_fallback = auto_graft_factory and pad_graft is None
-    use_lead_sampler_fallback = auto_graft_factory and lead_graft is None
+    use_lead_sampler_fallback = (lead_synth_spec is not None) or (auto_graft_factory and lead_graft is None)
 
     slot_file_map: dict[str, str] = {
         "kick": f"{style_key}_kick.wav",
@@ -3137,7 +3629,8 @@ def sketch_beat_flp(
     if use_pad_sampler_fallback:
         slot_file_map["pad"] = f"{style_key}_pad_{root_slug}.wav"
     if use_lead_sampler_fallback:
-        slot_file_map["lead"] = f"{style_key}_bell_{root_slug}.wav"
+        lead_stem = str(lead_synth_spec[0]) if lead_synth_spec is not None else "bell"
+        slot_file_map["lead"] = f"{style_key}_{lead_stem}_{root_slug}.wav"
 
     guarded_kit_paths: dict[str, Path] = {}
     for slot, fname in slot_file_map.items():
@@ -3162,7 +3655,7 @@ def sketch_beat_flp(
                     f"Refusing to overwrite existing file: {planned} (pass overwrite=True to replace)"
                 )
 
-    # 1. Synthesize pitch-accurate tuned kit (and headless Pad/Bell WAVs if no factory .fst exists).
+    # 1. Synthesize pitch-accurate tuned kit (and headless Pad/Bell or signature Cowbell WAVs).
     kit_files: dict[str, str] = {}
     if not dry_run:
         eff_kit_dir.mkdir(parents=True, exist_ok=True)
@@ -3175,29 +3668,36 @@ def sketch_beat_flp(
                     overwrite=overwrite,
                 )
             elif slot == "lead":
-                audio_synth.synthesize_bell_oneshot(
+                if lead_synth_spec is not None:
+                    _synthesize_sketch_slot(
+                        audio_synth,
+                        target_wav,
+                        lead_synth_spec,
+                        root_note=bell_root_note,
+                        overwrite=overwrite,
+                    )
+                else:
+                    audio_synth.synthesize_bell_oneshot(
+                        target_wav,
+                        root_note=bell_root_note,
+                        brightness=0.72 if "pluck" in bp["lead_name"].lower() else 0.62,
+                        overwrite=overwrite,
+                    )
+            else:
+                _synthesize_sketch_slot(
+                    audio_synth,
                     target_wav,
-                    root_note=bell_root_note,
-                    brightness=0.72 if "pluck" in bp["lead_name"].lower() else 0.62,
+                    bp["kit"][slot],
+                    root_note=root_808_note if slot == "808" else None,
                     overwrite=overwrite,
                 )
-            else:
-                synth_kind, raw_params = bp["kit"][slot]
-                params = dict(raw_params)
-                if synth_kind == "reese":
-                    params["root_note"] = root_808_note
-                    audio_synth.synthesize_reese_oneshot(target_wav, overwrite=overwrite, **params)
-                else:
-                    if slot == "808":
-                        params["root_note"] = root_808_note
-                    audio_synth.synthesize_one_shot(synth_kind, target_wav, overwrite=overwrite, **params)
             kit_files[slot] = str(target_wav)
     else:
         for slot, target_wav in guarded_kit_paths.items():
             kit_files[slot] = str(target_wav)
 
     # 2. Compose musical patterns across `bars`: drums (2-bar phrasing, triplet rolls, clean fills),
-    #    kick-locked sliding 808/Reese in E1..E2 sub sweet spot, voice-led chords, and
+    #    style-authentic basslines in the sub sweet spot, voice-led chords, and
     #    octave-folded in-scale genre-distinct motif counter-melody.
     chord_degrees: tuple[int, ...] = bp["chords"]
     voicings = _voice_lead_progression(
@@ -3206,8 +3706,10 @@ def sketch_beat_flp(
         chord_degrees,
         seventh=bool(bp["seventh"]),
         ninth=bool(bp.get("ninth")),
+        eleventh=bool(bp.get("eleventh")),
     )
     chord_span = 2 if bars >= 4 else 1
+    beats_per_bar = 4.0
     ticks_per_bar = _DEFAULT_PPQ * 4
 
     drum_notes: list[dict[str, Any]] = []
@@ -3227,6 +3729,11 @@ def sketch_beat_flp(
         while midi < 28:
             midi += 12
         return midi
+
+    default_fill_steps = ((13.0, 0.65), (14.0, 0.78), (15.0, 0.88), (15.5, 0.92))
+    fill_steps = bp.get("fill_steps", default_fill_steps)
+    bass_pattern = bp.get("bass_pattern")
+    chord_rhythm = bp.get("chord_rhythm")
 
     for b in range(bars):
         is_b_bar = (b % 2) == 1
@@ -3268,33 +3775,111 @@ def sketch_beat_flp(
                 "channel": 4, "midi": 60, "start_bar": b + step / 16.0, "length_bars": 2.0 / 16.0, "velocity": vel,
             })
         if is_fill_bar:
-            # Turnaround snare fill in the last beat of bar 4 / bar 8 (no conflict with cleared ghost snares).
-            for f_step, f_vel in ((13.0, 0.65), (14.0, 0.78), (15.0, 0.88), (15.5, 0.92)):
+            # Turnaround snare/rim fill in the last beat of bar 4 / bar 8 (no conflict with cleared ghost snares).
+            for f_step, f_vel in fill_steps:
                 drum_notes.append({
                     "channel": 1, "midi": 60, "start_bar": b + f_step / 16.0, "length_bars": 0.5 / 16.0, "velocity": f_vel,
                 })
 
-        # Kick-locked 808/Reese bassline (+ strictly carrier-bounded musical FL slide notes).
+        # Style-authentic bassline (+ strictly carrier-bounded musical FL slide notes when enabled).
         c_idx = _bar_chord_idx(b)
         deg = chord_degrees[c_idx]
         bass_midi = _degree_root_808(deg)
+        next_bass = _degree_root_808(chord_degrees[(c_idx + 1) % len(chord_degrees)]) if is_b_bar else bass_midi
+        fifth_m = bass_midi + 7 if ((bass_midi + 7 - root_pc) % 12 in scale_steps) else (bass_midi + 12)
+        oct_m = bass_midi + 12
+
         if style_key == "house":
-            fifth_m = bass_midi + 7 if ((bass_midi + 7 - root_pc) % 12 in scale_steps) else (bass_midi + 12)
             b_hits = [(2.0, 2.0, bass_midi), (6.0, 2.0, bass_midi), (10.0, 2.0, bass_midi), (14.0, 2.0, fifth_m)]
         elif bp.get("reese_bass"):
             # Sustained 2-step rolling DnB Reese/Sub bass anchored to chord roots.
-            next_bass = _degree_root_808(chord_degrees[(c_idx + 1) % len(chord_degrees)]) if is_b_bar else bass_midi
             b_hits = [(0.0, 10.0, bass_midi), (10.0, 6.0, next_bass)]
+        elif bass_pattern == "amapiano":
+            # Syncopated pitched log-drum pocket with South African rolling double-taps on B bars.
+            if is_b_bar:
+                b_hits = [
+                    (0.0, 2.0, bass_midi),
+                    (3.0, 2.0, bass_midi),
+                    (6.0, 1.5, fifth_m),
+                    (7.5, 1.5, oct_m),
+                    (10.0, 2.0, bass_midi),
+                    (12.5, 1.5, next_bass),
+                    (14.0, 2.0, next_bass),
+                ]
+            else:
+                b_hits = [
+                    (0.0, 2.0, bass_midi),
+                    (3.0, 2.0, bass_midi),
+                    (6.0, 2.0, fifth_m),
+                    (10.0, 2.0, bass_midi),
+                    (14.0, 2.0, fifth_m),
+                ]
+        elif bass_pattern == "afrobeats":
+            # Warm syncopated sub bass aligned with tresillo / clave groove.
+            if is_b_bar:
+                b_hits = [
+                    (0.0, 3.0, bass_midi),
+                    (6.0, 3.0, bass_midi),
+                    (10.0, 2.0, fifth_m),
+                    (12.0, 4.0, next_bass),
+                ]
+            else:
+                b_hits = [
+                    (0.0, 3.0, bass_midi),
+                    (6.0, 4.0, bass_midi),
+                    (12.0, 4.0, fifth_m),
+                ]
+        elif bass_pattern == "uk_garage":
+            # Bouncy 2-step UKG sub/organ bass with swung skips and octave pops.
+            if is_b_bar:
+                b_hits = [
+                    (0.0, 2.0, bass_midi),
+                    (3.22, 2.0, oct_m),
+                    (6.22, 2.5, bass_midi),
+                    (10.22, 2.5, next_bass),
+                    (13.22, 2.5, next_bass),
+                ]
+            else:
+                b_hits = [
+                    (0.0, 2.0, bass_midi),
+                    (3.22, 2.5, fifth_m),
+                    (6.22, 2.5, bass_midi),
+                    (10.22, 3.0, bass_midi),
+                    (14.22, 1.5, fifth_m),
+                ]
+        elif bass_pattern == "melodic_techno":
+            # Hypnotic rolling 16th bass leaving kick downbeats (0, 4, 8, 12) breathing cleanly.
+            b_hits = []
+            for beat_i in range(4):
+                base_s = beat_i * 4.0
+                for sub_s in (1.0, 2.0, 3.0):
+                    step_pos = base_s + sub_s
+                    pitch = oct_m if (is_b_bar and step_pos == 15.0) else (
+                        fifth_m if (step_pos == 11.0 and not is_b_bar) else bass_midi
+                    )
+                    b_hits.append((step_pos, 0.85, pitch))
+        elif bass_pattern == "rnb_neosoul":
+            # Warm smooth laid-back bass with Dilla micro-swing and bar-B turnaround lead-in.
+            if is_b_bar:
+                b_hits = [
+                    (0.0, 6.24, bass_midi),
+                    (6.24, 3.76, fifth_m),
+                    (10.0, 4.24, bass_midi),
+                    (14.24, 1.76, next_bass),
+                ]
+            else:
+                b_hits = [
+                    (0.0, 6.24, bass_midi),
+                    (6.24, 3.76, bass_midi),
+                    (10.0, 6.0, bass_midi),
+                ]
         else:
             sorted_k = sorted(k_steps, key=lambda item: item[0])
             b_hits = []
             for idx_k, (st, _v) in enumerate(sorted_k):
                 nxt = sorted_k[idx_k + 1][0] if idx_k + 1 < len(sorted_k) else 16.0
                 dur_st = max(1.5, min(8.0, nxt - st))
-                note_m = bass_midi if idx_k < len(sorted_k) - 1 else (
-                    _degree_root_808(chord_degrees[(c_idx + 1) % len(chord_degrees)])
-                    if is_b_bar else bass_midi
-                )
+                note_m = bass_midi if idx_k < len(sorted_k) - 1 else next_bass
                 b_hits.append((float(st), float(dur_st), int(note_m)))
 
         # Emit carrier bass notes with exact tick coordinates so slides clamp strictly inside parent carriers.
@@ -3304,13 +3889,19 @@ def sketch_beat_flp(
             s_tick = bar_base_tick + int(round(st * ticks_per_bar / 16.0))
             nxt_st = b_hits[idx_b + 1][0] if idx_b + 1 < len(b_hits) else 16.0
             nxt_tick = bar_base_tick + int(round(nxt_st * ticks_per_bar / 16.0))
-            len_tick = max(24, min(int(round(dur_st * ticks_per_bar / 16.0)), max(24, nxt_tick - s_tick)))
+            min_len = 18 if bass_pattern == "melodic_techno" else 24
+            len_tick = max(min_len, min(int(round(dur_st * ticks_per_bar / 16.0)), max(min_len, nxt_tick - s_tick)))
+            b_vel = (
+                (0.76 if int(round(st)) % 4 == 1 else (0.86 if int(round(st)) % 4 == 2 else 0.72))
+                if bass_pattern == "melodic_techno"
+                else 0.90
+            )
             bass_notes.append({
                 "channel": 5,
                 "midi": note_m,
                 "position_ticks": s_tick,
                 "length_ticks": len_tick,
-                "velocity": 0.90,
+                "velocity": b_vel,
                 "color": 0,
             })
             emitted_carriers.append((s_tick, s_tick + len_tick, nxt_tick, note_m))
@@ -3342,7 +3933,7 @@ def sketch_beat_flp(
                     "color": 0,
                 })
 
-        # Voice-led chords placed at chord boundaries (or rhythmic stabs for house).
+        # Voice-led chords placed at chord boundaries (or rhythmic stabs for house / UK garage).
         if b % chord_span == 0:
             dur_bars = float(min(chord_span, bars - b))
             for cm in voicings[c_idx]:
@@ -3352,6 +3943,13 @@ def sketch_beat_flp(
                             chord_notes.append({
                                 "channel": 6, "midi": cm, "start_bar": b + sub_b + stab_s,
                                 "length_bars": stab_d, "velocity": 0.70,
+                            })
+                elif chord_rhythm == "uk_garage":
+                    for stab_s, stab_d in ((0.0, 0.22), (3.22 / 16.0, 0.16), (6.22 / 16.0, 0.20), (10.22 / 16.0, 0.22)):
+                        for sub_b in range(int(dur_bars)):
+                            chord_notes.append({
+                                "channel": 6, "midi": cm, "start_bar": b + sub_b + stab_s,
+                                "length_bars": stab_d, "velocity": 0.66,
                             })
                 else:
                     chord_notes.append({
@@ -3378,7 +3976,7 @@ def sketch_beat_flp(
             })
 
     # Build melodic channel specs: real factory .fst graft when FL is installed,
-    # clean key-tuned Pad/Bell Sampler WAV fallback when headless (so all 8 channels sound in FL 2026!).
+    # clean key-tuned Pad/Bell/Cowbell Sampler WAV when headless or signature-synth driven.
     pad_spec: dict[str, Any]
     if pad_graft is not None:
         pad_spec = {
@@ -3443,12 +4041,14 @@ def sketch_beat_flp(
         }
         lead_source = "bare_generator"
 
+    snare_name = str(bp.get("snare_name") or "Snare")
+    hat_name = str(bp.get("hat_name") or "Closed Hat")
     bass_name = str(bp.get("bass_name") or "808 Sub")
     channels: list[dict[str, Any]] = [
         {"name": "Kick", "kind": "sampler", "sample_path": kit_files["kick"], "mixer_track": 1, "color": "#E0533D", "cut_self": True},
-        {"name": "Snare", "kind": "sampler", "sample_path": kit_files["snare"], "mixer_track": 2, "color": "#E8A33D"},
+        {"name": snare_name, "kind": "sampler", "sample_path": kit_files["snare"], "mixer_track": 2, "color": "#E8A33D"},
         {"name": "Clap", "kind": "sampler", "sample_path": kit_files["clap"], "mixer_track": 3, "color": "#E8C93D"},
-        {"name": "Closed Hat", "kind": "sampler", "sample_path": kit_files["hihat_closed"], "mixer_track": 4, "color": "#7FCF5A", "cut_group": 4, "cut_by": 4},
+        {"name": hat_name, "kind": "sampler", "sample_path": kit_files["hihat_closed"], "mixer_track": 4, "color": "#7FCF5A", "cut_group": 4, "cut_by": 4},
         {"name": "Open Hat", "kind": "sampler", "sample_path": kit_files["hihat_open"], "mixer_track": 5, "color": "#4FC79A", "cut_group": 5, "cut_by": 4},
         {"name": bass_name, "kind": "sampler", "sample_path": kit_files["808"], "mixer_track": 6, "color": "#8F5AE8", "cut_self": True, "root_note": root_808_note},
         pad_spec,
@@ -3457,7 +4057,7 @@ def sketch_beat_flp(
 
     patterns: list[dict[str, Any]] = [
         {"index": 1, "name": f"{bp['label']} Drums", "length_bars": float(bars), "notes": drum_notes},
-        {"index": 2, "name": f"{bp['label']} 808", "length_bars": float(bars), "notes": bass_notes},
+        {"index": 2, "name": f"{bp['label']} Bass", "length_bars": float(bars), "notes": bass_notes},
         {"index": 3, "name": f"{bp['label']} Chords", "length_bars": float(bars), "notes": chord_notes},
         {"index": 4, "name": f"{bp['label']} Motif", "length_bars": float(bars), "notes": motif_notes},
     ]
@@ -3471,25 +4071,26 @@ def sketch_beat_flp(
 
     if bp["sidechain_auto"]:
         sc_pat = str(bp.get("sidechain_pattern") or "4x4")
+        sc_depth = float(bp.get("sidechain_depth", 0.78))
         channels.append({
             "name": "Chords Sidechain",
             "kind": "automation_clip",
             "curve_preset": "sidechain_duck",
-            "curve_params": {"pattern": sc_pat, "bars": float(bars), "depth": 0.78, "ceiling": 0.8},
+            "curve_params": {"pattern": sc_pat, "bars": float(bars), "depth": sc_depth, "ceiling": 0.8},
             "target": {"kind": "mixer_volume", "track": 7},
             "color": "#9858E0",
         })
         placements.append({"channel": 8, "track": 5, "start_bar": 1.0, "length_bars": float(bars)})
 
     # Gain-staged with ~-3.2 dB headroom trim so raw_peak_dbfs <= -1.0 dBFS & true_peak_dbtp <= -1.0 dBTP
-    # across all 7 styles at both 22050 and 44100 Hz (streaming delivery safe out of the box!).
+    # across all 13 styles at both 22050 and 44100 Hz (streaming delivery safe out of the box!).
     lead_trim_db = -8.8 if "lead" in bp["lead_name"].lower() else -5.8
     pad_trim_db = -6.0 if "supersaw" in bp["pad_name"].lower() else -4.4
     mixer_tracks: dict[str, Any] = {
         "1": {"name": "Kick", "volume_db": -6.8},
-        "2": {"name": "Snare", "volume_db": -4.2},
+        "2": {"name": snare_name, "volume_db": -4.2},
         "3": {"name": "Clap", "volume_db": -5.4},
-        "4": {"name": "Closed Hat", "volume_db": -5.2, "pan": -0.12},
+        "4": {"name": hat_name, "volume_db": -5.2, "pan": -0.12},
         "5": {"name": "Open Hat", "volume_db": -6.7, "pan": 0.14},
         "6": {"name": bass_name, "volume_db": -5.2},
         "7": {"name": bp["pad_name"], "volume_db": pad_trim_db},
@@ -3499,7 +4100,7 @@ def sketch_beat_flp(
         if tr_key in mixer_tracks and isinstance(ov, dict):
             mixer_tracks[tr_key] = {**mixer_tracks[tr_key], **ov}
 
-    # Kick (1) -> 808/Reese (6) 0.0 sidechain route!
+    # Kick (1) -> 808/Reese/Log Drum (6) 0.0 sidechain route!
     mixer_routes = [{"src": 1, "dst": 6, "sidechain": True}]
 
     built = build_flp(
@@ -3533,6 +4134,18 @@ def sketch_beat_flp(
             emulate_sidechain=True,
         )
 
+    # Compact bar-based motif notes (up to 32 notes) for 0-extra-call handoff into `compose_variations`.
+    handoff_src = motif_notes if motif_notes else chord_notes
+    compact_motif_notes: list[dict[str, Any]] = [
+        {
+            "midi": int(n["midi"]),
+            "time_bars": round(float(n["start_bar"]), 5),
+            "length_bars": round(float(n["length_bars"]), 5),
+            "velocity": round(float(n["velocity"]), 3),
+        }
+        for n in handoff_src[:32]
+    ]
+
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     dry_summary = (
         f"dry_run=True (no files written; pass dry_run=False to compile) — "
@@ -3552,6 +4165,8 @@ def sketch_beat_flp(
         "root_808_note": root_808_note,
         "bpm": eff_bpm,
         "bars": bars,
+        "beats_per_bar": beats_per_bar,
+        "motif_notes": compact_motif_notes,
         "preview_sample_rate": preview_sample_rate,
         "melodic_sources": {"pad": pad_source, "lead": lead_source},
         "output_path": str(out_file),

@@ -134,6 +134,13 @@ def _clear_corrupt_request(path: Path, reason: str) -> None:
         log.warning("Could not clear corrupt Piano Roll request file %s", path, exc_info=True)
 
 
+def _is_valid_action_item(item: Any) -> bool:
+    if not isinstance(item, dict):
+        return False
+    action = item.get("action")
+    return isinstance(action, str) and bool(action.strip())
+
+
 def _has_pending_request(path: Path) -> bool:
     if not path.exists():
         return False
@@ -154,7 +161,15 @@ def _has_pending_request(path: Path) -> bool:
         _clear_corrupt_request(path, f"invalid JSON: {exc}")
         return False
     if isinstance(data, list):
-        return bool(data)
+        if not data:
+            return False
+        if not all(_is_valid_action_item(item) for item in data):
+            _clear_corrupt_request(
+                path,
+                "corrupt request list (every item must be a dict with a non-empty string 'action')",
+            )
+            return False
+        return True
     if isinstance(data, dict):
         if "actions" in data:
             actions = data["actions"]
@@ -164,11 +179,16 @@ def _has_pending_request(path: Path) -> bool:
                     f"corrupt request envelope ('actions' must be a list, got {type(actions).__name__})",
                 )
                 return False
+            if actions and not all(_is_valid_action_item(item) for item in actions):
+                _clear_corrupt_request(
+                    path,
+                    "corrupt request envelope ('actions' items must be dicts with a non-empty string 'action')",
+                )
+                return False
             if not actions and data.get("request_id") is None:
                 return False
             return True
-        action = data.get("action")
-        if isinstance(action, str) and action.strip():
+        if _is_valid_action_item(data):
             return True
         _clear_corrupt_request(
             path,

@@ -549,26 +549,31 @@ class BridgeClient:
                 self._pumping = False
                 log.warning("could not start automation wake pump", exc_info=True)
 
-    def _pump_wakes(self, sender: Callable[[], bool], idle_calls: int) -> None:
+    def _pump_wakes(self, sender: Callable[[], bool] | None, idle_calls: int) -> None:
         idle_active_until = 0.0
-        while True:
-            now = time.monotonic()
-            heartbeat = self._fresh_heartbeat()
+        current_sender: Callable[[], bool] | None = sender
+        try:
+            while True:
+                now = time.monotonic()
+                heartbeat = self._fresh_heartbeat()
+                with self._pump_lock:
+                    recording = bool(heartbeat.get("automation")) and now < self._pump_limit
+                    if now >= self._pump_until and not recording:
+                        self._pumping = False
+                        return
+                observed = heartbeat.get("idle_calls", idle_calls)
+                if type(observed) is int and observed != idle_calls:
+                    if observed > idle_calls:
+                        idle_active_until = now + IDLE_OBSERVATION_WINDOW
+                    else:
+                        idle_active_until = 0.0  # Controller reloaded since the previous sample.
+                    idle_calls = observed
+                if now >= idle_active_until:
+                    _, current_sender = self._send_wake(current_sender)
+                time.sleep(AUTOMATION_WAKE_INTERVAL)
+        finally:
             with self._pump_lock:
-                recording = bool(heartbeat.get("automation")) and now < self._pump_limit
-                if now >= self._pump_until and not recording:
-                    self._pumping = False
-                    return
-            observed = heartbeat.get("idle_calls", idle_calls)
-            if type(observed) is int and observed != idle_calls:
-                if observed > idle_calls:
-                    idle_active_until = now + IDLE_OBSERVATION_WINDOW
-                else:
-                    idle_active_until = 0.0  # Controller reloaded since the previous sample.
-                idle_calls = observed
-            if now >= idle_active_until:
-                _try_wake(sender)
-            time.sleep(AUTOMATION_WAKE_INTERVAL)
+                self._pumping = False
 
     def _exchange(self, action: str, payload: dict[str, Any]) -> dict[str, Any]:
         deadline = time.monotonic() + self.timeout

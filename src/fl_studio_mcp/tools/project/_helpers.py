@@ -452,6 +452,7 @@ def _add_automation_clip(
     through `flp_automation.inject_automation_links`.
     """
     flp_automation = _mod("flp_automation")
+    flp_builder = _mod("flp_builder")
     flp_parser = _mod("flp_parser")
     flp_writer = _mod("flp_writer")
 
@@ -465,6 +466,8 @@ def _add_automation_clip(
         raise ValueError("output_path must differ from source_path (copy-on-write safety)")
     if not dry_run and dst.exists() and not overwrite:
         raise FileExistsError(f"Output file already exists: {dst}. Pass overwrite=True or pick a new output_path.")
+    if overwrite and not dry_run and dst.exists() and flp_builder.is_file_read_only(dst):
+        raise PermissionError(flp_builder.read_only_hint(dst))
     if isinstance(track, bool) or int(track) < 1:
         raise ValueError("track must be a 1-based Playlist track number (>= 1)")
     if curve_preset is not None:

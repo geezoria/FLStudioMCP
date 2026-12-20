@@ -44,9 +44,14 @@ MAX_FRAMES = int(MAX_DURATION_SEC * MAX_SAMPLE_RATE)
 
 KINDS: tuple[str, ...] = (
     "808", "kick", "snare", "clap", "hihat", "open_hat", "crash", "riser", "downlifter", "impact",
+    "log_drum", "shaker", "cowbell",
 )
-KICK_STYLES: tuple[str, ...] = ("trap", "house", "dnb", "boom_bap")
-SNARE_STYLES: tuple[str, ...] = ("trap", "house", "dnb", "boom_bap")
+KICK_STYLES: tuple[str, ...] = (
+    "trap", "house", "dnb", "boom_bap", "amapiano", "uk_garage", "melodic_techno", "phonk",
+)
+SNARE_STYLES: tuple[str, ...] = (
+    "trap", "house", "dnb", "boom_bap", "rim", "phonk",
+)
 RISER_STYLES: tuple[str, ...] = ("noise_sweep", "pitch_up", "sub_swell")
 DOWNLIFTER_STYLES: tuple[str, ...] = ("noise_sweep", "pitch_down", "sub_drop")
 
@@ -68,6 +73,15 @@ _KIND_ALIASES = {
     "downsweep": "downlifter",
     "fall": "downlifter",
     "boom": "impact",
+    "logdrum": "log_drum",
+    "amapiano_log_drum": "log_drum",
+    "amapiano_log": "log_drum",
+    "cabasa": "shaker",
+    "maraca": "shaker",
+    "amapiano_shaker": "shaker",
+    "808_cowbell": "cowbell",
+    "phonk_cowbell": "cowbell",
+    "memphis_cowbell": "cowbell",
 }
 
 # Kick styles: pitch sweep start multiple, sweep time constant (s), body decay as a
@@ -81,6 +95,14 @@ _KICK_PRESETS: dict[str, dict[str, float]] = {
             "click_lp": 8000.0, "drive": 2.0},
     "boom_bap": {"sweep_mult": 3.5, "sweep_tau": 0.026, "body_frac": 0.30, "click": 0.35,
                  "click_lp": 4000.0, "drive": 3.0},
+    "amapiano": {"sweep_mult": 3.2, "sweep_tau": 0.022, "body_frac": 0.34, "click": 0.25,
+                 "click_lp": 3200.0, "drive": 1.4},
+    "uk_garage": {"sweep_mult": 4.6, "sweep_tau": 0.014, "body_frac": 0.22, "click": 0.68,
+                  "click_lp": 7200.0, "drive": 2.0},
+    "melodic_techno": {"sweep_mult": 4.8, "sweep_tau": 0.020, "body_frac": 0.32, "click": 0.65,
+                       "click_lp": 6500.0, "drive": 2.6},
+    "phonk": {"sweep_mult": 5.5, "sweep_tau": 0.024, "body_frac": 0.30, "click": 0.55,
+              "click_lp": 5200.0, "drive": 4.2},
 }
 
 # Snare styles: noise band (Hz), noise decay (s at 0.25 s length), shell decay (s),
@@ -94,6 +116,10 @@ _SNARE_PRESETS: dict[str, dict[str, Any]] = {
             "noise_mix": 0.60, "shell_mix": 0.55, "drop_st": 5.0},
     "boom_bap": {"band": (900.0, 6000.0), "noise_tau": 0.090, "shell_tau": 0.060,
                  "noise_mix": 0.60, "shell_mix": 0.55, "drop_st": 2.5},
+    "rim": {"band": (1600.0, 6200.0), "noise_tau": 0.022, "shell_tau": 0.018,
+            "noise_mix": 0.35, "shell_mix": 0.85, "drop_st": 6.0},
+    "phonk": {"band": (1100.0, 6500.0), "noise_tau": 0.068, "shell_tau": 0.042,
+              "noise_mix": 0.75, "shell_mix": 0.50, "drop_st": 4.5},
 }
 
 # The TR-808 cymbal/hat oscillator bank (Hz), before the brightness shift.
@@ -1228,6 +1254,220 @@ def synthesize_reese_oneshot(
     )
 
 
+def synthesize_log_drum(
+    output_path: str | os.PathLike[str],
+    *,
+    root_note: str | int | float = "C2",
+    note: str | int | float | None = None,
+    pitch_hz: float | None = None,
+    duration_sec: float = 0.55,
+    knock: float = 0.75,
+    warmth: float = 0.55,
+    decay_ms: float = 340.0,
+    sample_rate: int = 44100,
+    overwrite: bool = False,
+) -> dict[str, Any]:
+    """Render an authentic Amapiano Log Drum one-shot: woody FM knock attack + warm sub decay.
+
+    Tuned cleanly by `pitch_hz`, `note`, or `root_note` (default `"C2"` = 65.41 Hz).
+    Combines a fast pitch-drop + hollow 2:1 / 3:1 FM wooden knock transient with a warm
+    saturated sub fundamental and embeds a RIFF `smpl` unity note for chromatic FL Sampler use.
+    """
+    np = _np()
+    sr = _sample_rate(sample_rate)
+    if pitch_hz is not None:
+        f0 = _num("pitch_hz", pitch_hz, 24.0, 500.0)
+        eff_label: Any = f"{f0:.2f} Hz"
+    else:
+        chosen_note = note if note is not None else root_note
+        f0 = note_to_hz(chosen_note)
+        if f0 < 24.0 or f0 > 500.0:
+            raise ValueError(f"log_drum note must be between 24 and 500 Hz, got {f0:.2f} Hz")
+        eff_label = chosen_note
+    duration = _num("duration_sec", duration_sec, 0.08, 6.0)
+    knock = _unit("knock", knock)
+    warmth = _unit("warmth", warmth)
+    decay_s = _num("decay_ms", decay_ms, 25.0, 6000.0) / 1000.0
+    path = _prepare_output(output_path, overwrite)
+
+    t = _time_axis(duration, sr)
+    n = len(t)
+    # Fast hollow-log pitch knock (+14..+22 semitones collapsing in ~9 ms onto exact f0)
+    drop_st = 12.0 + 10.0 * knock
+    freq = f0 * (2.0 ** (drop_st * np.exp(-t / 0.0085) / 12.0))
+    carrier_phase = _phase_from_freq(freq, sr)
+
+    # Classic DX10-style woody FM modulation (2x + 3x harmonic modulators decaying quickly in ~26 ms)
+    fm_idx_2 = (1.1 + 2.4 * knock) * np.exp(-t / 0.024)
+    fm_idx_3 = (0.45 + 1.25 * knock) * np.exp(-t / 0.014)
+    fm_wave = np.sin(
+        carrier_phase
+        + fm_idx_2 * np.sin(2.0 * carrier_phase)
+        + fm_idx_3 * np.sin(3.0 * carrier_phase)
+    )
+
+    # Warm sub body reinforcing exact fundamental pitch
+    sub_body = 0.78 * np.sin(carrier_phase) + 0.22 * _bl_triangle(carrier_phase, freq, sr)
+    atk = 1.0 - np.exp(-t / 0.0007)
+    amp_body = atk * np.exp(-t * math.log(40.0) / decay_s)
+    amp_fm = atk * np.exp(-t / max(0.035, 0.35 * decay_s))
+
+    x = (0.58 * sub_body * amp_body) + (0.55 * fm_wave * amp_fm)
+
+    # Short woody mallet click transient (550-2800 Hz)
+    rng = np.random.default_rng(0x106D)
+    wood_click = _fft_filter(rng.standard_normal(n), sr, hp=550.0, lp=2800.0, order=2)
+    wood_click /= max(1e-9, float(np.max(np.abs(wood_click[: int(0.015 * sr) + 1]))))
+    x = x + (0.18 * knock) * wood_click * np.exp(-t / 0.0032)
+
+    # Warm harmonic drive + low-pass polish to keep the knock woody rather than buzzy
+    if warmth > 0.0:
+        drive = 1.0 + 3.2 * warmth
+        x = (1.0 - 0.55 * warmth) * x + (0.55 * warmth) * _soft_clip(x, drive)
+    x = _fft_filter(x, sr, hp=22.0, lp=min(0.42 * sr, 1800.0 + 2600.0 * knock), order=2)
+
+    return _render(
+        "log_drum", path, x, sr, overwrite, dc_hz=20.0, fade_in_ms=0.4,
+        fade_out_ms=min(25.0, 100.0 * duration),
+        midi_unity_note=_hz_to_midi_float(f0),
+        extra={
+            "fundamental_hz": round(f0, 3),
+            "root_note": eff_label,
+            "knock": knock,
+            "warmth": warmth,
+            "decay_ms": round(decay_s * 1000.0, 1),
+        },
+    )
+
+
+def synthesize_shaker(
+    output_path: str | os.PathLike[str],
+    *,
+    duration_sec: float = 0.14,
+    brightness: float = 0.75,
+    tightness: float = 0.65,
+    sample_rate: int = 44100,
+    overwrite: bool = False,
+) -> dict[str, Any]:
+    """Render a crisp stereo brushed/beaded shaker one-shot (Amapiano / Afrobeats pocket)."""
+    np = _np()
+    sr = _sample_rate(sample_rate)
+    duration = _num("duration_sec", duration_sec, 0.03, 2.0)
+    brightness = _unit("brightness", brightness)
+    tightness = _unit("tightness", tightness)
+    path = _prepare_output(output_path, overwrite)
+
+    t = _time_axis(duration, sr)
+    n = len(t)
+    rng = np.random.default_rng(0x54A4)
+    common = rng.standard_normal(n)
+    noise = np.stack([
+        common + 0.75 * rng.standard_normal(n),
+        common + 0.75 * rng.standard_normal(n),
+    ], axis=1)
+
+    hp = 3600.0 + 2800.0 * brightness
+    lp = min(0.45 * sr, 12500.0 + 3500.0 * brightness)
+    band = _fft_filter(noise, sr, hp=hp, lp=lp, order=3)
+    band /= max(1e-9, float(np.max(np.abs(band))))
+
+    # Characteristic soft-attack bead swell + subtle double-grain micro-modulation
+    atk_s = max(0.004, (0.022 - 0.015 * tightness) * min(1.5, duration / 0.14))
+    dec_s = max(0.012, (0.048 - 0.024 * tightness) * (duration / 0.14))
+    peak_t = min(0.35 * duration, atk_s * 1.4)
+    rise = np.clip(t / max(peak_t, 1e-4), 0.0, 1.0) ** 1.4
+    fall = np.exp(-np.maximum(0.0, t - peak_t) / dec_s)
+    grains = 0.78 + 0.22 * np.sin(2.0 * math.pi * (42.0 + 35.0 * tightness) * t)
+    env = rise * fall * grains
+    x = band * env[:, None]
+
+    return _render(
+        "shaker", path, x, sr, overwrite, dc_hz=40.0, fade_in_ms=0.5,
+        fade_out_ms=min(12.0, 100.0 * duration),
+        extra={"brightness": brightness, "tightness": tightness},
+    )
+
+
+def synthesize_cowbell(
+    output_path: str | os.PathLike[str],
+    *,
+    root_note: str | int | float | None = None,
+    note: str | int | float | None = None,
+    pitch_hz: float | None = None,
+    duration_sec: float = 0.35,
+    decay_ms: float = 220.0,
+    grit: float = 0.45,
+    sample_rate: int = 44100,
+    overwrite: bool = False,
+) -> dict[str, Any]:
+    """Render a classic TR-808 / Memphis Phonk Cowbell: dual detuned 540/800 Hz square waves + metallic bandpass.
+
+    Defaults to the iconic Roland TR-808 pair (`540.0 Hz` and `800.0 Hz`). Supplying `note`,
+    `root_note`, or `pitch_hz` shifts both oscillators proportionally (preserving the classic
+    `800/540` metallic interval) for chromatic Phonk cowbell melodies.
+    """
+    np = _np()
+    sr = _sample_rate(sample_rate)
+    if pitch_hz is not None:
+        f1 = _num("pitch_hz", pitch_hz, 120.0, 4000.0)
+        eff_label: Any = f"{f1:.2f} Hz"
+    elif note is not None or root_note is not None:
+        chosen = note if note is not None else root_note
+        assert chosen is not None
+        f1 = note_to_hz(chosen)
+        if f1 < 120.0 or f1 > 4000.0:
+            raise ValueError(f"cowbell note must be between 120 and 4000 Hz, got {f1:.2f} Hz")
+        eff_label = chosen
+    else:
+        f1 = 540.0
+        eff_label = "540 Hz (TR-808)"
+    f2 = f1 * (800.0 / 540.0)
+
+    duration = _num("duration_sec", duration_sec, 0.05, 4.0)
+    decay_s = _num("decay_ms", decay_ms, 20.0, 4000.0) / 1000.0
+    grit = _unit("grit", grit)
+    path = _prepare_output(output_path, overwrite)
+
+    t = _time_axis(duration, sr)
+    # Dual detuned band-limited square oscillators (classic 808 cowbell 540 / 800 Hz ratio)
+    sq_l = _bl_square(t, f1, sr) + 0.92 * _bl_square(t, f2, sr)
+    sq_r = _bl_square(t, f1 * 1.0018, sr) + 0.92 * _bl_square(t, f2 * 0.9982, sr)
+    raw = np.stack([sq_l, sq_r], axis=1)
+
+    # Metallic resonant bandpass filter centered around the iconic 808 clang band
+    bp_lo = max(160.0, min(0.38 * sr, f1 * 0.85))
+    bp_hi = max(bp_lo + 400.0, min(0.44 * sr, f2 * 3.8))
+    metallic = _fft_filter(raw, sr, hp=bp_lo, lp=bp_hi, order=3)
+    # Accentuate upper-mid resonant clang around ~2.6 * f1
+    res_lo = max(200.0, min(0.36 * sr, f1 * 2.1))
+    res_hi = max(res_lo + 250.0, min(0.43 * sr, f1 * 3.5))
+    clang = _fft_filter(raw, sr, hp=res_lo, lp=res_hi, order=2)
+    bell = 0.65 * metallic + 0.55 * clang
+
+    # Classic TR-808 dual-stage VCA envelope: sharp metallic strike + ringing body tail
+    atk = 1.0 - np.exp(-t / 0.0005)
+    env_fast = np.exp(-t / 0.015)
+    env_tail = np.exp(-t * math.log(25.0) / decay_s)
+    env = atk * (0.55 * env_fast + 0.60 * env_tail)
+    x = bell * env[:, None]
+
+    if grit > 0.0:
+        x = _soft_clip(x, 1.0 + 4.5 * grit)
+
+    return _render(
+        "cowbell", path, x, sr, overwrite, dc_hz=35.0, fade_in_ms=0.2,
+        fade_out_ms=min(18.0, 100.0 * duration),
+        midi_unity_note=_hz_to_midi_float(f1),
+        extra={
+            "fundamental_hz": round(f1, 3),
+            "osc_hz": [round(f1, 2), round(f2, 2)],
+            "root_note": eff_label,
+            "grit": grit,
+            "decay_ms": round(decay_s * 1000.0, 1),
+        },
+    )
+
+
 _GENERATORS: dict[str, Any] = {
     "808": synthesize_808,
     "kick": synthesize_kick,
@@ -1239,12 +1479,15 @@ _GENERATORS: dict[str, Any] = {
     "riser": synthesize_riser,
     "downlifter": synthesize_downlifter,
     "impact": synthesize_impact,
+    "log_drum": synthesize_log_drum,
+    "shaker": synthesize_shaker,
+    "cowbell": synthesize_cowbell,
 }
 
 
 def synthesize_one_shot(kind: str, output_path: str | os.PathLike[str], **kwargs: Any
                         ) -> dict[str, Any]:
-    """Render one one-shot (`808`, `kick`, `snare`, `clap`, `hihat`, `open_hat`, `crash`, `riser`, `downlifter`, `impact`).
+    """Render one one-shot (`808`, `kick`, `snare`, `clap`, `hihat`, `open_hat`, `crash`, `riser`, `downlifter`, `impact`, `log_drum`, `shaker`, `cowbell`).
 
     Keyword arguments go to the matching `synthesize_*` function.
     """
