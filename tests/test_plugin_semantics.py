@@ -211,6 +211,37 @@ _PROFILE_SAMPLE_PARAMS: dict[str, list[tuple[str, str]]] = {
     "Fruity Fast Dist": [
         ("Pre", "drive"), ("Threshold", "threshold"), ("Mix", "mix"), ("Post", "output_gain"),
     ],
+    "Fruity Love Philter": [
+        ("Bank 1 - Filter 1 - Cut", "cutoff"), ("Bank 1 - Filter 1 - Res", "resonance"),
+        ("Bank 1 - Filter 1 - Mode", "filter_type"), ("Bank 1 - Filter drive", "filter_drive"),
+        ("Bank 1 - Filter env amount", "filter_env_amount"), ("Bank 1 - Cut LFO speed", "lfo_rate"),
+        ("Bank 1 - Cut LFO amount", "lfo_depth"), ("Bank 1 - Out mix", "mix"),
+        ("Bank 1 - Out vol", "output_gain"),
+    ],
+    "Gross Beat": [
+        ("Volume mix level", "mix"), ("Time mix level", "wet"),
+        ("Volume attack", "attack_ms"), ("Volume release", "release_ms"),
+        ("Time slot", "lfo_rate"), ("Volume depth", "lfo_depth"),
+        ("Main level", "output_gain"),
+    ],
+    "Fruity Balance": [
+        ("Volume", "output_gain"), ("Panning", "stereo_width"),
+    ],
+    "Fruity WaveShaper": [
+        ("Pre-amp", "drive"), ("Tension", "saturation"),
+        ("Mix", "mix"), ("Post", "output_gain"),
+    ],
+    "Distructor": [
+        ("Dist - Pre-amp", "drive"), ("Dist - Asymmetry", "saturation"),
+        ("Filter - Cutoff", "cutoff"), ("Filter - Resonance", "resonance"),
+        ("Filter - Mode", "filter_type"), ("Dist - Mix", "mix"),
+        ("Chorus - Width", "stereo_width"), ("Dist - Post gain", "output_gain"),
+    ],
+    "Fruity Peak Controller": [
+        ("Peak: Base", "threshold"), ("Peak: Vol", "makeup_gain"),
+        ("Peak: Decay", "release_ms"), ("LFO: Speed", "lfo_rate"),
+        ("LFO: Vol", "lfo_depth"), ("Peak: Tension", "saturation"),
+    ],
 }
 
 
@@ -361,6 +392,27 @@ def test_unknown_vst_filters_500_noise_params_and_fuzzy_matches_cleanly():
     assert mapped["unmapped_useful_count"] == len(real_controls) - len(controls)
 
 
+def test_unknown_electronic_vst_fuzzy_matches_wt_fm_lfo_and_filter_type():
+    raw_params = [
+        {"idx": 10, "name": "Osc A Wavetable Position", "value": 0.35, "value_string": "35%"},
+        {"idx": 11, "name": "Osc A WT Warp", "value": 0.40, "value_string": "40%"},
+        {"idx": 12, "name": "FM Amount", "value": 0.25, "value_string": "25%"},
+        {"idx": 13, "name": "LFO 1 Rate", "value": 0.50, "value_string": "1/8"},
+        {"idx": 14, "name": "LFO 1 Depth", "value": 0.60, "value_string": "60%"},
+        {"idx": 15, "name": "Filter 1 Mode", "value": 0.0, "value_string": "LP 24"},
+        {"idx": 16, "name": "Mono / Legato", "value": 1.0, "value_string": "On"},
+    ]
+    mapped = plugin_semantics.map_plugin_parameters("Acme NeuroBass Pro 3", raw_params)
+    assert mapped["profile_matched"] is False
+    ctrls = mapped["controls"]
+    for key, idx in [
+        ("wt_pos", 10), ("wt_warp", 11), ("fm_amount", 12),
+        ("lfo_rate", 13), ("lfo_depth", 14), ("filter_type", 15), ("mono_legato", 16),
+    ]:
+        assert key in ctrls and ctrls[key]["index"] == idx
+        assert 0.60 <= ctrls[key]["confidence"] <= 0.90
+
+
 # ---------------------------------------------------------------------------
 # 3. All 12 Musical Macros, Aliases, Clamping, and Real-Unit Planning
 # ---------------------------------------------------------------------------
@@ -393,7 +445,7 @@ def _full_synth_semantic_map(base_value: float = 0.5) -> dict[str, Any]:
     "wider", "narrower", "wetter", "drier", "tighter_bass", "snappier",
 ])
 def test_all_12_macros_produce_bounded_musical_changes(macro_name: str):
-    assert len(plugin_semantics.SOUND_MACROS) == 12
+    assert len(plugin_semantics.SOUND_MACROS) >= 19
     smap = _full_synth_semantic_map(0.5)
     plan_half = plugin_semantics.plan_sound_shape(smap, macro=macro_name, intensity=0.5)
     plan_full = plugin_semantics.plan_sound_shape(smap, macro=macro_name, intensity=1.0)

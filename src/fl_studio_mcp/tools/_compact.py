@@ -1,6 +1,6 @@
 """Compact domain router tools (default `FLMCP_TOOLSETS=compact`).
 
-Collapses the full 287-tool catalog into 11 domain router tools plus the 4 core
+Collapses the full 289-tool catalog into 11 domain router tools plus the 4 core
 discovery tools (15 tools total, ~7k tokens instead of ~115k — >93% smaller), while preserving
 strict Pydantic argument validation, canonical parameter aliasing, self-healing error messages,
 JSON Schema `enum` discovery, accurate MCP annotations, `ToolError` reporting, rich MCP media
@@ -61,6 +61,7 @@ _FLP_TOOL_NAMES = frozenset({
     "project_flp_build",
     "project_flp_add_automation",
     "project_flp_preview",
+    "project_flp_sketch_beat",
     "project_midi_to_flp",
     "project_arrange_song",
     "project_tx_begin",
@@ -363,10 +364,11 @@ ROUTER_DEFS: tuple[RouterDef, ...] = (
         name="fl_audio",
         title="Analyze Live Audio, Stems and Voice",
         purpose=(
-            "Capture live loopback (WASAPI / CoreAudio Tap), measure BS.1770 loudness/reference diffs, "
-            "separate 4 stems (`separate_stems`), compile remix FLPs (`remix_to_flp`), build kits "
-            "(`build_kit`), extract structure/groove (`extract_groove`), match acapellas, analyze/slice, "
-            "index/search samples, synth one-shots, transcribe drums/bass/chords/voice, and DnB flips."
+            "Capture live loopback (WASAPI / CoreAudio Tap), measure BS.1770 loudness, delivery "
+            "compliance (`delivery_check`), and reference diffs, separate 4 stems (`separate_stems`), "
+            "compile remix FLPs (`remix_to_flp`), build kits (`build_kit`), extract structure/groove "
+            "(`extract_groove`), match acapellas, analyze/slice, index/search samples, synth one-shots, "
+            "transcribe drums/bass/chords/voice, and DnB flips."
         ),
         when_to_use=(
             "Use for audio files, stems, remix FLPs, loudness/reference diffs, raw capture, sample search, "
@@ -385,10 +387,11 @@ ROUTER_DEFS: tuple[RouterDef, ...] = (
         name="fl_flp",
         title="Compile, Edit, Version & Inspect .flp Files",
         purpose=(
-            "Inspect, audit, diff, preview audio headlessly (`flp_preview`), arrange, and compile `.flp` "
-            "files offline (`flp_arrange`, `flp_build`, `flp_add_automation`, `midi_to_flp`, `arrange_song`), "
-            "run versioned transactions (`tx_*`), diff/roll back versions (`versions`, `version_*`), "
-            "sync Live/Disk (`sync_*`), and manage project memory and Style DNA (`memory_*`, `style_dna`)."
+            "Inspect, audit, diff, preview audio headlessly (`flp_preview`), sketch full beats "
+            "(`flp_sketch_beat`), arrange, and compile `.flp` files offline (`flp_arrange`, `flp_build`, "
+            "`flp_add_automation`, `midi_to_flp`, `arrange_song`), run versioned transactions (`tx_*`), "
+            "diff/roll back versions (`versions`, `version_*`), sync Live/Disk (`sync_*`), and manage "
+            "project memory and Style DNA (`memory_*`, `style_dna`)."
         ),
         when_to_use=(
             "Use for offline `.flp` compile/inspect/diff, versioned arrangement transactions, memory, "
@@ -901,6 +904,24 @@ def _strip_pydantic_noise(message: str) -> str:
     return "\n".join(lines).strip() or message
 
 
+_ACTION_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "bpm": ("tempo",),
+    "speed": ("tempo", "playback_speed"),
+    "vol": ("volume",),
+    "gain": ("volume", "gain_stage"),
+    "change": ("set", "edit"),
+    "update": ("set", "edit"),
+    "modify": ("set", "edit"),
+    "remove": ("delete", "clear"),
+    "del": ("delete",),
+    "make": ("create", "build", "emit", "generate"),
+    "new": ("create", "new"),
+    "find": ("search", "find_by_name", "find_param"),
+    "check": ("status", "diagnose", "audit", "delivery_check"),
+    "export": ("render", "export_midi", "export_fsc", "bounce_stems"),
+}
+
+
 def _suggest_actions(
     raw_action: str,
     valid_actions: list[str],
@@ -917,6 +938,20 @@ def _suggest_actions(
                 candidates = difflib.get_close_matches(stripped, valid_actions, n=3, cutoff=0.55)
                 if candidates:
                     break
+    if not candidates:
+        raw_toks = [t for t in needle.replace("-", "_").split("_") if t]
+        expanded: set[str] = set(raw_toks)
+        for tok in raw_toks:
+            expanded.update(_ACTION_SYNONYMS.get(tok, ()))
+        scored: list[tuple[int, int, str]] = []
+        for act in valid_actions:
+            act_toks = set(act.casefold().split("_"))
+            overlap = len(expanded & act_toks)
+            if overlap > 0:
+                scored.append((overlap, -len(act_toks), act))
+        if scored:
+            scored.sort(key=lambda item: (-item[0], -item[1], item[2]))
+            candidates = [act for _, _, act in scored[:3]]
     return candidates
 
 

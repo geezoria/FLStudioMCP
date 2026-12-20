@@ -16,6 +16,7 @@ import sys
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from ._controls import ELECTRONIC_FUZZY_SPECS
 from ._live_cache import (
     _compact_plugin_key,
     _normalize_param_label,
@@ -322,6 +323,7 @@ _FUZZY_SPECS: tuple[tuple[str, tuple[tuple[str, float], ...], tuple[str, ...], t
         (r"\b(?:master|main|output|out|post)\s*(?:vol(?:ume)?|gain|level)\b", 0.88),
         (r"^(?:output|volume|level)$", 0.72),
     ), (r"\bosc\b", r"\bsub\b", r"\bnoise\b", r"\breverb\b", r"\bdelay\b", r"\bfx\b", r"\bwet\b", r"\bdry\b"), ("output", "master", "volume")),
+    *ELECTRONIC_FUZZY_SPECS,
 )
 
 

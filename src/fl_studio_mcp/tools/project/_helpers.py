@@ -400,7 +400,10 @@ def _add_automation_clip(
     output_path: str,
     *,
     name: str,
-    points: list[dict[str, Any]],
+    points: list[dict[str, Any]] | None = None,
+    curve_preset: str | None = None,
+    curve_params: dict[str, Any] | None = None,
+    bars: float | None = None,
     start_bar: float,
     track: int,
     beats_per_bar: float,
@@ -411,8 +414,11 @@ def _add_automation_clip(
 ) -> dict[str, Any]:
     """Copy-on-write: append an Automation Clip channel plus its Playlist clip to a saved `.flp`.
 
-    With `target`, the clip is also linked to that parameter (`ev 227` record, plus an
-    `ev 230` formula when `formula` is given) through `flp_automation.inject_automation_links`.
+    Accepts either explicit `points` or a rhythmic `curve_preset` (`sidechain_duck`,
+    `trance_gate`, `lfo_pump`, `buildup_sweep`, `vocal_throw`) resolved via
+    `flp_automation.resolve_automation_points`. With `target`, the clip is also linked
+    to that parameter (`ev 227` record, plus an `ev 230` formula when `formula` is given)
+    through `flp_automation.inject_automation_links`.
     """
     flp_automation = _mod("flp_automation")
     flp_parser = _mod("flp_parser")
@@ -430,8 +436,17 @@ def _add_automation_clip(
         raise FileExistsError(f"Output file already exists: {dst}. Pass overwrite=True or pick a new output_path.")
     if isinstance(track, bool) or int(track) < 1:
         raise ValueError("track must be a 1-based Playlist track number (>= 1)")
-    if not points:
-        raise ValueError("points must contain at least one {bar|position_beats, value} entry")
+    if curve_preset is not None:
+        if points is not None:
+            raise ValueError("Give either 'points' or 'curve_preset', not both")
+        spec: dict[str, Any] = {"curve_preset": curve_preset}
+        if curve_params is not None:
+            spec["curve_params"] = dict(curve_params)
+        if bars is not None:
+            spec["bars"] = bars
+        points = flp_automation.resolve_automation_points(spec, beats_per_bar=beats_per_bar)
+    elif not points:
+        raise ValueError("Provide either 'points' (at least one {bar|time_bars|position_beats, value} entry) or 'curve_preset'")
     if target is not None and not isinstance(target, dict):
         raise ValueError('target must be an object such as {"kind": "mixer_volume", "track": 1}')
     if formula is not None and not target:

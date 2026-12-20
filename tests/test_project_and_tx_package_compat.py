@@ -17,7 +17,7 @@ from fl_studio_mcp import flp_builder, flp_transaction
 from fl_studio_mcp.tools import project as project_tools
 
 EXPECTED_TX_SUBMODULES = ("_persistence", "_ops", "_compiler", "_manager")
-EXPECTED_PROJECT_SUBMODULES = ("_helpers", "_live", "_flp_ops", "_tx_versions", "_memory_dna")
+EXPECTED_PROJECT_SUBMODULES = ("_helpers", "_live", "_flp_ops", "_sync", "_tx_versions", "_memory_dna")
 
 EXPECTED_PROJECT_TOOLS = (
     "project_inspect_flp",
@@ -56,6 +56,7 @@ EXPECTED_PROJECT_TOOLS = (
     "project_sync_status",
     "project_sync_handoff",
     "project_flp_preview",
+    "project_flp_sketch_beat",
 )
 
 
@@ -137,9 +138,9 @@ def test_tools_project_is_package_with_submodules_under_600_loc():
         assert loc < 600, f"{py_file.name} has {loc} LOC (must be < 600)"
 
 
-def test_project_registers_exact_36_tools_in_canonical_order():
+def test_project_registers_exact_37_tools_in_canonical_order():
     reg = _register_project()
-    assert len(reg.order) == 36
+    assert len(reg.order) == 37
     assert tuple(reg.order) == EXPECTED_PROJECT_TOOLS
     assert tuple(project_tools._TOOL_ORDER) == EXPECTED_PROJECT_TOOLS
 

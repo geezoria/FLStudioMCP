@@ -1016,13 +1016,13 @@ def t_v20_audio_ai_groove_extraction_and_compact_dispatch(tmp: Path) -> dict[str
 
 
 def t_v20_platform_script_studio_templates_and_simulation(tmp: Path) -> dict[str, Any]:
-    """All 12 curated VFX & Piano Roll script templates validate and simulate 100% in isolated subprocesses."""
+    """All curated VFX & Piano Roll script templates validate and simulate 100% in isolated subprocesses."""
     from concurrent.futures import ThreadPoolExecutor
 
     from .. import fl_script_studio as studio
 
     templates = studio.list_script_templates()
-    _check(len(templates) == 12, f"expected 12 script templates, got {len(templates)}")
+    _check(len(templates) >= 18, f"expected >= 18 script templates, got {len(templates)}")
 
     def _run_template(tpl: dict[str, Any]) -> tuple[str, bool, bool, int]:
         gen = studio.generate_fl_script(tpl["id"])
@@ -1030,7 +1030,7 @@ def t_v20_platform_script_studio_templates_and_simulation(tmp: Path) -> dict[str
         val_ok = bool(val.get("ok")) and val.get("errors") == []
         if gen["kind"] == "vfx":
             sim = studio.simulate_vfx_script(gen["code"], ticks=12)
-            count = int(sim.get("emitted_count", 0))
+            count = int(sim.get("emitted_count", 0)) + len(sim.get("controller_events") or [])
         else:
             sim = studio.simulate_piano_roll_script(gen["code"])
             count = int(sim.get("output_count", 0))

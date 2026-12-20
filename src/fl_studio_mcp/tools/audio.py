@@ -425,20 +425,36 @@ def _compact_kit_result(res: Any) -> Any:
 
     tx = out.pop("transaction", None)
     if isinstance(tx, dict):
-        tx_id = tx.get("tx_id")
+        tx_id = tx.get("tx_id") or out.get("tx_id")
         if tx_id is not None:
             out["tx_id"] = tx_id
         preview_info = tx.get("preview") if isinstance(tx.get("preview"), dict) else {}
         commit_info = tx.get("commit") if isinstance(tx.get("commit"), dict) else {}
         ops_raw = preview_info.get("ops")
-        op_count = len(ops_raw) if isinstance(ops_raw, list) else (int(ops_raw) if isinstance(ops_raw, int) and not isinstance(ops_raw, bool) else 0)
+        if isinstance(preview_info.get("op_count"), int) and not isinstance(preview_info.get("op_count"), bool):
+            op_count = int(preview_info["op_count"])
+        elif isinstance(ops_raw, list):
+            op_count = len(ops_raw)
+        elif isinstance(ops_raw, int) and not isinstance(ops_raw, bool):
+            op_count = int(ops_raw)
+        else:
+            op_count = 0
         channels_raw = tx.get("channels")
+        diff_summary = preview_info.get("diff_summary") if isinstance(preview_info.get("diff_summary"), dict) else {}
+        if isinstance(tx.get("channels_added"), int) and not isinstance(tx.get("channels_added"), bool):
+            channels_added = int(tx["channels_added"])
+        elif isinstance(channels_raw, list):
+            channels_added = len(channels_raw)
+        elif isinstance(diff_summary.get("channels_added"), int) and not isinstance(diff_summary.get("channels_added"), bool):
+            channels_added = int(diff_summary["channels_added"])
+        else:
+            channels_added = 0
         summary: dict[str, Any] = {
             "ok": bool(tx.get("ok", False)),
             "tx_id": tx_id,
             "path": tx.get("path"),
             "committed": bool(tx.get("committed", False)),
-            "channels_added": len(channels_raw) if isinstance(channels_raw, list) else 0,
+            "channels_added": channels_added,
             "op_count": op_count,
         }
         pattern_raw = tx.get("pattern")
@@ -496,6 +512,32 @@ def register(tools: ToolRegistrar) -> None:
         result = report(path, target_lufs)
         session_console.record_meters(result)  # feeds the Session Console gauges
         return result
+
+    @tools.read("Check Streaming & Club Delivery Compliance")
+    def audio_delivery_check(
+        path: Annotated[
+            str,
+            Field(description="Path to a rendered master/mix audio file (WAV, FLAC, OGG, MP3) to check against release delivery specs."),
+        ],
+    ) -> dict[str, Any]:
+        """Audit an audio master against 6 delivery specs (Spotify, Apple Music, YouTube, Tidal/Amazon, Club DJ, Broadcast Sync).
+
+        Measures BS.1770 LUFS, True Peak (dBTP), loudness range (LRA), stereo/low-end
+        correlation, mono loss, and DC offset, returning pass/warn/fail verdicts, exact
+        streaming normalization gain penalties, and true-peak safety margins for every
+        platform. Runs offline without FL Studio; requires the `[audio]` extra.
+        """
+        path_guard.guard_path(path, mode="read", purpose="audio file", allow_missing=True)
+        err = _check_loudness_deps()
+        if err:
+            return {"ok": False, "error": err}
+        if not os.path.isfile(path):
+            return {"ok": False, "error": f"file not found: {path}"}
+        from ..loudness import delivery_compliance_check, report
+
+        rep = report(path, -14.0)
+        session_console.record_meters(rep)
+        return delivery_compliance_check(rep)
 
     @tools.read("Compare Mix to Reference")
     def audio_compare_reference(

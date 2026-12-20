@@ -76,6 +76,7 @@ _MANUAL_TOOLS = frozenset({
     "project_flp_arrange",
     "project_flp_build",
     "project_flp_add_automation",
+    "project_flp_sketch_beat",
     "project_tx_begin",
     "project_tx_queue",
     "project_tx_abort",

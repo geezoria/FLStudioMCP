@@ -54,7 +54,7 @@ GROUPS = (
 
 PRESETS = {
     "compact": "11 domain router tools + 4 discovery tools = 15 tools (~7k tokens, >90% smaller; default)",
-    "all": "Every supported flat tool group (287 individual typed tools)",
+    "all": "Every supported flat tool group (289 individual typed tools)",
     "unsupported": "Opt in to legacy placeholders for actions the public API cannot perform",
     "mix": "Playback, mixer and plugin controls, live listening, checkpoints and reference mastering",
     "core": "Bridge tools, transport and essential project operations",
@@ -95,7 +95,7 @@ MIX_TOOLS = {
     "transport_set_position", "arrangement_set_selection", "arrangement_clear_selection",
     "project_snapshot", "project_inspect_flp", "project_undo", "project_render",
     "project_memory_get", "project_memory_update",
-    "audio_loudness_report", "audio_compare_reference", "audio_list_loopback_devices", "audio_capture_live",
+    "audio_loudness_report", "audio_delivery_check", "audio_compare_reference", "audio_list_loopback_devices", "audio_capture_live",
     "plugin_search", "plugin_search_presets", "plugin_find_param", "plugin_params",
     "plugin_get_param", "plugin_set_param", "plugin_set_param_value",
 }
@@ -598,6 +598,14 @@ _INTENT_BOOSTS: tuple[tuple[tuple[str, ...], dict[str, float]], ...] = (
     (
         ("style dna", "producer profile"),
         {"project_style_dna": 17.0},
+    ),
+    (
+        ("sketch", "full beat", "beat sketch"),
+        {"project_flp_sketch_beat": 17.0, "project_flp_build": 11.0, "audio_build_kit": 10.0},
+    ),
+    (
+        ("delivery", "compliance", "release ready", "tidal", "broadcast"),
+        {"audio_delivery_check": 17.0, "audio_loudness_report": 12.0, "mixer_fit_eq2_master": 10.0},
     ),
 )
 

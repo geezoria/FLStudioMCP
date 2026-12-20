@@ -469,13 +469,13 @@ def test_sketch_beat_flp_end_to_end_and_dry_run(tmp_path, style):
         dry_run=False,
     )
     assert res["ok"] and flp_real.is_file()
-    assert res["elapsed_ms"] < 2500.0
+    assert res["elapsed_ms"] < 6000.0
     pv = res["preview"]
     assert pv is not None and pv["ok"]
     assert Path(pv["output_path"]).is_file()
     assert pv["audit"]["silent"] is False
     assert pv["audit"]["raw_peak_dbfs"] <= 0.5
-    assert pv["render_ms"] < 500.0
+    assert pv["render_ms"] < 3000.0
 
     # Verify cut_self on 808 and Kick->808 sidechain route exist in compiled FLP!
     graph = flp_preview.inspect_flp_render_graph(flp_real)

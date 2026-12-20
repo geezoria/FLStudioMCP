@@ -156,8 +156,10 @@ def test_compact_15_tools_under_30k_and_search_discovers_all_new_v20_tools(monke
 
     expected_new = {
         "project_flp_preview": ("fl_flp", "flp_preview"),
+        "project_flp_sketch_beat": ("fl_flp", "flp_sketch_beat"),
         "plugin_design_to_target": ("fl_plugins", "design_to_target"),
         "mixer_converge_mix": ("fl_mixer", "converge_mix"),
+        "audio_delivery_check": ("fl_audio", "delivery_check"),
         "audio_transcribe_bass": ("fl_audio", "transcribe_bass"),
         "audio_transcribe_chords": ("fl_audio", "transcribe_chords"),
         "audio_extract_groove": ("fl_audio", "extract_groove"),
@@ -169,7 +171,7 @@ def test_compact_15_tools_under_30k_and_search_discovers_all_new_v20_tools(monke
     async def exercise():
         monkeypatch.setenv("FLMCP_TOOLSETS", "all")
         all_tools = await build_app().list_tools()
-        assert len(all_tools) == 287
+        assert len(all_tools) == 289
         all_chars = len(json.dumps([t.model_dump(mode="json", exclude_none=True) for t in all_tools]))
 
         monkeypatch.setenv("FLMCP_TOOLSETS", "compact")
@@ -731,14 +733,14 @@ def test_pillar4_fl_script_studio_tools_via_fl_piano_roll(monkeypatch, tmp_path:
     async def exercise():
         monkeypatch.setenv("FLMCP_TOOLSETS", "compact")
         async with Client(build_app()) as client:
-            # 1) script_list returns 12 templates (6 VFX + 6 Piano Roll) + installed listing
+            # 1) script_list returns 18 curated templates + installed listing
             lst = await client.call_tool(
                 "fl_piano_roll",
                 {"action": "script_list", "args": {"target_dir": str(scripts_dir)}},
             )
             assert not lst.is_error, lst.content[0].text
             ld = lst.structured_content
-            assert ld["ok"] is True and ld["template_count"] == 12
+            assert ld["ok"] is True and ld["template_count"] == 18
             assert ld["installed"]["count"] == 0
 
             # 2) script_generate validates and simulates Piano Roll template
@@ -935,3 +937,109 @@ def test_pyproject_optional_extras_for_v20_without_bloating_base_deps():
     assert any("pedalboard>=0.9" in item for item in extras["vst"])
     assert any("onnxruntime>=1.16" in item for item in extras["neural"])
     assert any("audio-separator>=0.20" in item for item in extras["stems"])
+
+
+def test_mp1_wired_tools_sketch_beat_delivery_check_curve_preset_and_replace_sample(
+    monkeypatch, tmp_path: Path,
+):
+    monkeypatch.setenv("FLMCP_TOOLSETS", "compact")
+    monkeypatch.setenv("FLMCP_ALLOWED_DIRS", str(tmp_path))
+    monkeypatch.setenv("FLMCP_PERSIST_STATE", "0")
+    monkeypatch.delenv("FLMCP_DISABLE_TOOLS", raising=False)
+
+    beat_flp = tmp_path / "dark_trap_sketch.flp"
+    auto_flp = tmp_path / "dark_trap_auto.flp"
+    alt_kick = tmp_path / "alt_kick.wav"
+    _write_stereo_wav(
+        alt_kick,
+        [(0.5 * math.sin(2.0 * math.pi * 55.0 * i / 22050), 0.5 * math.sin(2.0 * math.pi * 55.0 * i / 22050)) for i in range(4410)],
+        sr=22050,
+    )
+
+    async def exercise():
+        async with Client(build_app()) as client:
+            # 1) 1-call beat sketch + kit + headless audio preview through fl_flp
+            sketch_res = await client.call_tool(
+                "fl_flp",
+                {
+                    "action": "flp_sketch_beat",
+                    "args": {
+                        "output_path": str(beat_flp),
+                        "style": "dark_trap",
+                        "key": "F",
+                        "scale": "minor",
+                        "bars": 4,
+                        "dry_run": False,
+                        "include_preview": True,
+                        "include_media": True,
+                    },
+                },
+            )
+            sketch = sketch_res.structured_content
+            assert sketch["ok"] is True
+            assert beat_flp.is_file()
+            prev_wav = sketch["preview"]["output_path"]
+            assert Path(prev_wav).is_file()
+
+            # 2) Delivery compliance check on the rendered preview WAV through fl_audio
+            deliv_res = await client.call_tool(
+                "fl_audio",
+                {"action": "delivery_check", "args": {"path": str(prev_wav)}},
+            )
+            deliv = deliv_res.structured_content
+            assert deliv["ok"] is True
+            assert set(deliv["platforms"]) == {
+                "spotify", "apple_music", "youtube", "tidal_amazon", "club_dj", "broadcast_sync",
+            }
+
+            # 3) Rhythmic curve_preset on project_flp_add_automation through fl_flp
+            auto_res = await client.call_tool(
+                "fl_flp",
+                {
+                    "action": "flp_add_automation",
+                    "args": {
+                        "source_path": str(beat_flp),
+                        "output_path": str(auto_flp),
+                        "name": "Build Sweep",
+                        "curve_preset": "buildup_sweep",
+                        "bars": 4.0,
+                        "track": 1,
+                        "start_bar": 1.0,
+                        "dry_run": False,
+                    },
+                },
+            )
+            auto_out = auto_res.structured_content
+            assert auto_out["ok"] is True
+            assert auto_out["point_count"] >= 2
+            assert auto_flp.is_file()
+
+            # 4) replace_sample op via project_tx_queue
+            tx_begin = (
+                await client.call_tool(
+                    "fl_flp",
+                    {"action": "tx_begin", "args": {"project_path": str(beat_flp), "label": "swap kick"}},
+                )
+            ).structured_content
+            assert tx_begin["ok"] is True
+            tx_id = tx_begin["tx_id"]
+            try:
+                queued = (
+                    await client.call_tool(
+                        "fl_flp",
+                        {
+                            "action": "tx_queue",
+                            "args": {
+                                "tx_id": tx_id,
+                                "op": "replace_sample",
+                                "payload": {"channel": 0, "sample_path": str(alt_kick)},
+                            },
+                        },
+                    )
+                ).structured_content
+                assert queued["ok"] is True
+                assert queued["op"] == "replace_sample"
+            finally:
+                await client.call_tool("fl_flp", {"action": "tx_abort", "args": {"tx_id": tx_id}})
+
+    run(exercise)

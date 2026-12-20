@@ -165,20 +165,21 @@ def register(tools: Any) -> None:
                 "replace_pattern_notes",
                 "transpose_pattern",
                 "set_mixer_routing",
+                "replace_sample",
             ],
             Field(description=(
                 "Edit to queue: set_tempo {tempo BPM 10..999}; set_metadata {title, author, genre}; "
                 "add_channels {channels}; add_patterns {patterns, 1-based index}; add_placements / "
                 "replace_clips {placements}; add_markers {markers}; set_track_names {track_names}; "
                 "graft_channel {patch_path|patch_graft, name?, mixer_track?, color?}; graft_mixer_chain "
-                "{mixer_track, patch_path|patch_graft, source_mixer_track?}; add_automation_clip {points, "
-                "name?, track?, start_bar?, target? (parameter link, e.g. {kind: 'mixer_volume', track: 1}), "
-                "formula?}; move_clips {delta_bars?, target_track?|delta_tracks?, filters}; delete_clips "
+                "{mixer_track, patch_path|patch_graft, source_mixer_track?}; add_automation_clip {points "
+                "or curve_preset/curve_params/bars, name?, track?, start_bar?, target?, formula?}; "
+                "move_clips {delta_bars?, target_track?|delta_tracks?, filters}; delete_clips "
                 "{filters}; duplicate_section {start_bar, end_bar, dest_bar, repeats?, include_markers?, "
                 "track?}; replace_pattern_notes {pattern, notes, name?}; transpose_pattern {pattern, "
                 "semitones, channel?}; set_mixer_routing {mixer_track, routes [{to|dst, enabled?, level?, "
-                "sidechain?}], replace?} or {routes [{src, dst, ...}]}. Clip filters: arrangement_index?, "
-                "pattern?, channel?, track?, start_bar_min?, start_bar_max?, clip_indices?."
+                "sidechain?}], replace?} or {routes [{src, dst, ...}]}; replace_sample {channel, sample_path}. "
+                "Clip filters: arrangement_index?, pattern?, channel?, track?, start_bar_min?, start_bar_max?, clip_indices?."
             )),
         ],
         payload: Annotated[
@@ -199,6 +200,10 @@ def register(tools: Any) -> None:
             raise ValueError("payload must be an object of op fields")
         if op == "add_channels":
             pkg._guard_channel_specs(payload.get("channels"))
+        elif op == "replace_sample":
+            sample_path = payload.get("sample_path")
+            if sample_path is not None and (not isinstance(sample_path, str) or sample_path != ""):
+                pkg._guard_fl_macro_or_path(sample_path, mode="read", purpose="replace_sample sample")
         elif op in ("graft_channel", "graft_mixer_chain"):
             pkg._guard_optional_path(payload.get("patch_path"), mode="read", purpose=f"{op} patch")
             graft = payload.get("patch_graft")

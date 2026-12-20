@@ -6,8 +6,6 @@ from __future__ import annotations
 
 import inspect
 import logging
-import re
-import struct
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
@@ -174,111 +172,6 @@ def _apply_routing_op(
     return bytes(out_data), (summary or default_summary)
 
 
-def _apply_replace_sample_op(
-    data: bytes,
-    payload: dict[str, Any],
-) -> tuple[bytes, dict[str, Any]]:
-    """Swap an existing Sampler/Audio Clip channel's `ev 196` sample path in-place."""
-    pkg = _pkg()
-    channel = int(payload["channel"])
-    new_path = str(payload["sample_path"]).strip()
-    if not new_path or "\x00" in new_path or any(ord(c) < 0x20 for c in new_path):
-        raise ValueError("replace_sample: 'sample_path' must be a valid path string")
-    lower = new_path.casefold()
-    if lower.startswith("%flstudio") or lower.startswith("%data%"):
-        if (
-            not pkg._FL_MACRO_PREFIX_RE.match(new_path)
-            or ":" in new_path
-            or "\\\\" in new_path
-            or "//" in new_path
-            or any(seg == ".." for seg in new_path.replace("\\", "/").split("/"))
-        ):
-            raise ValueError(f"replace_sample: unsafe FL macro sample_path {new_path!r}")
-    else:
-        guarded = pkg.path_guard.guard_path(new_path, mode="read", purpose="replace_sample", allow_missing=False)
-        new_path = str(guarded)
-
-    raw = bytes(data)
-    if len(raw) < 22 or raw[:4] != b"FLhd" or raw[14:18] != b"FLdt":
-        raise ValueError("replace_sample: expected a valid FLhd/FLdt project")
-    dt_len = struct.unpack_from("<I", raw, 18)[0]
-    if 22 + dt_len != len(raw):
-        raise ValueError("replace_sample: incomplete or inconsistent FLdt chunk")
-
-    events = list(pkg.flp_parser._iter_raw_events(memoryview(raw)[22:]))
-    version: tuple[int, ...] = ()
-    for k, pl, _ in events:
-        if k == 199:
-            ver_text = bytes(pl).decode("cp1252", "replace").rstrip("\0")
-            version = tuple(int(v) for v in re.findall(r"\d+", ver_text)[:3])
-            break
-    unicode_str = True if not version else version >= (11, 5)
-
-    # Locate the target channel block [start_idx .. end_idx).
-    start_idx: int | None = None
-    end_idx: int = len(events)
-    for i, (k, pl, _) in enumerate(events):
-        if k == 64:
-            ch_id = int.from_bytes(pl, "little")
-            if start_idx is not None:
-                end_idx = i
-                break
-            if ch_id == channel:
-                start_idx = i
-        elif start_idx is not None and k in (65, 99, 204, 236, 225, 133):
-            end_idx = i
-            break
-    if start_idx is None:
-        raise ValueError(f"replace_sample: channel {channel} not found in project")
-
-    ch_type: int | None = None
-    ev196_idx: int | None = None
-    ev135_idx: int | None = None
-    old_path: str | None = None
-    for i in range(start_idx + 1, end_idx):
-        k, pl, _ = events[i]
-        if k == 21:
-            ch_type = int.from_bytes(pl, "little")
-        elif k == 196:
-            ev196_idx = i
-            old_path = pkg.flp_parser._string(pl, unicode_str)
-        elif k == 135 and ev135_idx is None:
-            ev135_idx = i
-
-    if ch_type == 5:
-        raise ValueError(f"replace_sample: channel {channel} is an automation_clip, not a Sampler/Audio Clip")
-    if ch_type == 2 and ev196_idx is None:
-        raise ValueError(f"replace_sample: channel {channel} is a generator without a sample path")
-
-    enc = pkg.flp_writer._encode_event
-    s_enc = pkg.flp_writer._encode_string
-    new_ev196 = enc(196, s_enc(new_path, unicode_str))
-
-    out_body = bytearray()
-    if ev196_idx is not None:
-        for i, (_, _, raw_ev) in enumerate(events):
-            out_body.extend(new_ev196 if i == ev196_idx else raw_ev)
-    else:
-        insert_at = ev135_idx if ev135_idx is not None else end_idx
-        for i, (_, _, raw_ev) in enumerate(events):
-            if i == insert_at:
-                out_body.extend(new_ev196)
-            out_body.extend(raw_ev)
-        if insert_at == len(events):
-            out_body.extend(new_ev196)
-
-    rebuilt = raw[:18] + struct.pack("<I", len(out_body)) + bytes(out_body)
-    checked = pkg.flp_parser._inspect(rebuilt)
-    if not checked.get("ok"):
-        raise ValueError(f"replace_sample: rebuilt project failed verification: {checked.get('error')}")
-    return rebuilt, {
-        "op": "replace_sample",
-        "channel": channel,
-        "old_sample_path": old_path,
-        "sample_path": new_path,
-    }
-
-
 def _apply_post_build_ops(
     data: bytes,
     ops: list[dict[str, Any]],
@@ -287,6 +180,8 @@ def _apply_post_build_ops(
     start_position: int = 0,
 ) -> tuple[bytes, list[dict[str, Any]]]:
     """Apply the surgical and routing ops to built FLP bytes, in queue order."""
+    from ._ops import _apply_replace_sample_op
+
     pkg = _pkg()
     post_build_ops = pkg._POST_BUILD_OPS
     summaries: list[dict[str, Any]] = []

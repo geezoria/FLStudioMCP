@@ -11,11 +11,11 @@ from fl_studio_mcp.tools.audio import DNB_STYLES, _dnb_drum_notes, _reese_bass
 
 
 def test_dnb_grids_are_32_steps_of_bits():
-    assert set(DNB_STYLES) == {"amen", "think", "modern", "halftime"}
+    assert set(DNB_STYLES) == {"amen", "think", "modern", "halftime", "neuro", "liquid", "jump_up"}
     for style, grid in DNB_STYLES.items():
         for midi_num, hits in grid.items():
             assert len(hits) == 32, f"{style}/{midi_num} has {len(hits)} steps"
-            assert all(h in (0, 1) for h in hits), f"{style}/{midi_num} has non-bit values"
+            assert all(0 <= h <= 3 for h in hits), f"{style}/{midi_num} has out-of-range velocity tier"
 
 
 def test_dnb_drum_notes_repeats_scale_linearly():

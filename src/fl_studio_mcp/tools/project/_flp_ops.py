@@ -11,11 +11,9 @@ from pydantic import Field
 
 from ._helpers import _mod, _pkg
 
-_SYNC_HANDOFF_MODES = frozenset({"status", "save_and_prepare", "reload_after_edit", "mark_reloaded"})
-
 
 def register(tools: Any) -> None:
-    """Register the 11 offline FLP inspection, preview, build, MIDI, automation, arrangement, and sync tools."""
+    """Register the 10 offline FLP inspection, preview, beat-sketch, build, MIDI, automation, and arrangement tools."""
 
     @tools.read("Inspect Saved FL Studio Project")
     def project_inspect_flp(
@@ -177,7 +175,13 @@ def register(tools: Any) -> None:
         source_path: Annotated[str, Field(description="Existing saved `.flp` to copy from (never modified).")],
         output_path: Annotated[str, Field(description="Destination `.flp` path; must differ from `source_path`.")],
         name: Annotated[str, Field(description="Automation Clip channel name shown in the Channel Rack and Playlist (e.g. 'Filter Sweep').")],
-        points: Annotated[list[dict[str, Any]], Field(description="Envelope points in time order: {value 0..1, bar (0-based bars from clip start) or position_beats, tension -1..1 optional, mode optional e.g. 'single_curve', 'hold', 'smooth'}. The last point sets the clip length.")],
+        points: Annotated[list[dict[str, Any]] | None, Field(description="Explicit envelope points in time order: `{value 0..1, bar|time_bars (0-based bars from clip start) or position_beats, tension -1..1 optional, mode optional}`. Omit when using `curve_preset`.")] = None,
+        curve_preset: Annotated[
+            Literal["sidechain_duck", "trance_gate", "lfo_pump", "buildup_sweep", "vocal_throw"] | None,
+            Field(description="Optional rhythmic automation preset generating `points` automatically: `'sidechain_duck'`, `'trance_gate'`, `'lfo_pump'`, `'buildup_sweep'`, or `'vocal_throw'`."),
+        ] = None,
+        curve_params: Annotated[dict[str, Any] | None, Field(description="Optional preset parameters (e.g. `{'bars': 4, 'rate_bars': 0.25, 'depth': 0.85, 'rate_end_bars': 0.0625}`).")] = None,
+        bars: Annotated[float | None, Field(description="Optional clip length in bars when using `curve_preset` (default preset length if omitted).")] = None,
         start_bar: Annotated[float, Field(description="1-based Playlist bar where the clip starts (default 1.0).")] = 1.0,
         track: Annotated[int, Field(description="1-based Playlist track for the clip (default 1).")] = 1,
         beats_per_bar: Annotated[float, Field(description="Beats per bar for bar-to-tick conversion (default 4.0).")] = 4.0,
@@ -187,10 +191,10 @@ def register(tools: Any) -> None:
             dict[str, Any] | None,
             Field(description=(
                 "Optional parameter to link the clip to (written as FL's `ev 227` controller link). "
-                "`kind` is one of: mixer_volume, mixer_pan, mixer_stereo_sep {track 0..}; mixer_send "
+                "`kind` is one of: mixer_volume, mixer_pan, mixer_stereo_sep, mixer_hpf {track 0..}; mixer_send "
                 "{track, dst}; slot_mix, slot_mute {track, slot 0-based}; plugin_param {track, slot, param} "
                 "or {channel, param}; channel_plugin_param {channel, param}; channel_volume, channel_pan, "
-                "channel_pitch, channel_cutoff, channel_ofs_vol, channel_ofs_pan {channel 0-based}; "
+                "channel_pitch, channel_cutoff, channel_hpf, channel_ofs_vol, channel_ofs_pan {channel 0-based}; "
                 "tempo; master_volume. Mixer tracks are 0-based (0 = Master). Omit to leave the clip unlinked."
             )),
         ] = None,
@@ -198,18 +202,20 @@ def register(tools: Any) -> None:
     ) -> dict[str, Any]:
         """Add a native FL Automation Clip (channel with an `ev 234` envelope) plus its Playlist clip to a copy of a saved `.flp`, verified by re-parsing.
 
-        Offline copy-on-write; FL Studio need not run. With `target` the clip is linked to
-        that parameter (`linked: True`, verified as `link_round_trip`); without it, link it in
-        FL (right-click the knob > 'Link to controller'). Returns `channel_index` (0-based),
-        `length_ticks`, `linked`, `target` and `verification`.
+        Accepts either hand-crafted `points` (`bar` or `time_bars`) or a 1-call rhythmic
+        `curve_preset` (`sidechain_duck`, `trance_gate`, `lfo_pump`, `buildup_sweep`,
+        `vocal_throw`). Offline copy-on-write; FL Studio need not run. With `target` the clip
+        is linked to that parameter (`linked: True`, verified as `link_round_trip`). Returns
+        `channel_index` (0-based), `length_ticks`, `linked`, `target` and `verification`.
         """
         pkg = _pkg()
         pkg.path_guard.guard_path(source_path, mode="read", purpose="source project", allow_missing=True)
         pkg.path_guard.guard_path(output_path, mode="write", purpose="output project", allow_missing=True)
         res = pkg._add_automation_clip(
-            source_path, output_path, name=name, points=points, start_bar=start_bar,
-            track=track, beats_per_bar=beats_per_bar, overwrite=overwrite,
-            dry_run=dry_run, target=target, formula=formula,
+            source_path, output_path, name=name, points=points,
+            curve_preset=curve_preset, curve_params=curve_params, bars=bars,
+            start_bar=start_bar, track=track, beats_per_bar=beats_per_bar,
+            overwrite=overwrite, dry_run=dry_run, target=target, formula=formula,
         )
         if not dry_run and isinstance(res, dict) and res.get("ok"):
             out = res.get("output_path") or res.get("path") or output_path
@@ -343,87 +349,6 @@ def register(tools: Any) -> None:
             )
         return result
 
-    @tools.read("Project Live vs Disk Sync Status")
-    def project_sync_status(
-        project_path: Annotated[str | None, Field(description="Path to the saved `.flp` project file to check. Omit/None to resolve FL Studio's currently open saved project when running.")] = None,
-    ) -> dict[str, Any]:
-        """Compare the `.flp` revision loaded in live FL Studio against the file on disk and report the sync state (`in_sync`, `disk_ahead`, `fl_dirty`, `fl_closed`, `different_project`, or `missing`).
-
-        Read-only; never modifies files or FL Studio state and updates the Session Console's
-        Live Sync banner. Reports SHA-256 hashes, archived version ids, `needs_reload`,
-        `safe_to_edit_offline`, `safe_to_render_cli`, and platform-specific reload guidance.
-        Pair with `project_sync_handoff` to save before offline edits or reload afterwards.
-        """
-        pkg = _pkg()
-        resolved, err = pkg._resolve_sync_path(project_path, mode="read")
-        if err is not None:
-            return err
-        status = _mod("project_sync").get_sync_status(resolved)
-        pkg._safe_record_console_sync(status)
-        return status
-
-    @tools.write("Coordinate Live FL & Offline .flp Sync")
-    def project_sync_handoff(
-        mode: Annotated[
-            Literal["status", "save_and_prepare", "reload_after_edit", "mark_reloaded"],
-            Field(description="Sync handoff mode: `'status'` (read current live vs disk sync state), `'save_and_prepare'` (trigger FL Studio save, wait for disk flush, and record baseline), `'reload_after_edit'` (reopen on macOS/closed FL, or return Windows File > Recent files instructions without spawning a duplicate FL instance), or `'mark_reloaded'` (confirm manual reload and clear `disk_ahead`)."),
-        ] = "status",
-        project_path: Annotated[str | None, Field(description="Path to the saved `.flp` project file. Omit/None to resolve FL Studio's currently open saved project.")] = None,
-        wait_sec: Annotated[float, Field(ge=0.0, le=60.0, description="Maximum seconds to wait for FL Studio to flush the `.flp` file to disk during `mode='save_and_prepare'` (0.0–60.0, default 5.0).")] = 5.0,
-        allow_restart: Annotated[bool, Field(description="Windows opt-in for `mode='reload_after_edit'`: when True and a single FL Studio instance is open on the target project with bridge-verified zero unsaved edits and no open dialogs (`TMsgForm` or `#32770`), gracefully closes FL Studio (`WM_CLOSE`) and relaunches its exact executable on the updated `.flp` (waiting for confirmation before clearing `disk_ahead`). False (default) never closes FL Studio and returns manual `File > Recent files` instructions.")] = False,
-    ) -> dict[str, Any]:
-        """Coordinate clean Live FL Studio <-> Offline `.flp` handoffs without losing unsaved edits or spawning duplicate FL Studio instances.
-
-        Use `mode='save_and_prepare'` before offline `fl_flp` edits so FL flushes its current
-        state and records a baseline hash; use `mode='reload_after_edit'` after offline commits
-        or builds (auto-reopens on macOS or when FL is closed, and gives Windows `File > Recent
-        files` steps when FL is running); use `mode='mark_reloaded'` once the user has reopened
-        the file in FL Studio to clear `disk_ahead` and refresh the Session Console banner.
-        """
-        norm_mode = str(mode or "").strip().lower()
-        if norm_mode not in _SYNC_HANDOFF_MODES:
-            raise ValueError(
-                f"Unknown sync handoff mode {mode!r}. "
-                "Choose one of: 'status', 'save_and_prepare', 'reload_after_edit', 'mark_reloaded'."
-            )
-        pkg = _pkg()
-        guard_mode = "write" if norm_mode == "save_and_prepare" else "read"
-        resolved, err = pkg._resolve_sync_path(project_path, mode=guard_mode)
-        if err is not None:
-            return err
-
-        ps = _mod("project_sync")
-        if norm_mode == "status":
-            status = ps.get_sync_status(resolved)
-            pkg._safe_record_console_sync(status)
-            return status
-
-        if norm_mode == "save_and_prepare":
-            def _save() -> Any:
-                try:
-                    return _pkg().get_client().call("project.save")
-                except Exception as exc:  # noqa: BLE001 - report structured bridge error
-                    return {
-                        "ok": False,
-                        "error": f"{type(exc).__name__}: {exc}",
-                        "hint": "Ensure FL Studio is running with the fLMCP Bridge enabled, or save manually (Ctrl+S / Cmd+S).",
-                    }
-
-            res = ps.prepare_save_handoff(resolved, save_fn=_save, wait_sec=wait_sec)
-            pkg._safe_record_console_sync(res.get("sync"))
-            return res
-
-        if norm_mode == "reload_after_edit":
-            res = ps.execute_reload_handoff(resolved, allow_restart=allow_restart)
-            pkg._safe_record_console_sync(res.get("sync"))
-            return res
-
-        # norm_mode == "mark_reloaded"
-        ps.mark_reloaded(resolved)
-        status = ps.get_sync_status(resolved)
-        pkg._safe_record_console_sync(status)
-        return {"ok": True, "reloaded": True, "sync": status}
-
     @tools.write("Preview FLP Audio Headless", destructive=True)
     def project_flp_preview(
         path: Annotated[
@@ -511,4 +436,95 @@ def register(tools: Any) -> None:
                     ]
                 except (OSError, ValueError):
                     pass
+        return res
+
+    @tools.write("Sketch Full Beat FLP & Preview", destructive=True)
+    def project_flp_sketch_beat(
+        output_path: Annotated[
+            str,
+            Field(description="Destination `.flp` path for the compiled beat sketch (must end with `.flp`)."),
+        ],
+        style: Annotated[
+            Literal["dark_trap", "uk_drill", "trap", "boom_bap", "house", "dnb"],
+            Field(description="Beat style blueprint: `'dark_trap'` (default), `'uk_drill'`, `'trap'`, `'boom_bap'`, `'house'`, or `'dnb'`."),
+        ] = "dark_trap",
+        key: Annotated[
+            str,
+            Field(description="Root pitch class (e.g. `'F'`, `'C#'`, `'A'`, `'D'`; default `'F'`)."),
+        ] = "F",
+        scale: Annotated[
+            str,
+            Field(description="Scale name (e.g. `'minor'`, `'phrygian_dominant'`, `'dorian'`, `'major'`; default `'minor'`)."),
+        ] = "minor",
+        bpm: Annotated[
+            float | None,
+            Field(description="Optional tempo override in BPM (40..240); omit to use the style's authentic default BPM."),
+        ] = None,
+        bars: Annotated[
+            int,
+            Field(description="Arrangement length in bars (1..64, default 8)."),
+        ] = 8,
+        kit_dir: Annotated[
+            str | None,
+            Field(description="Optional folder for the pitch-tuned drum + 808 WAV kit; defaults to `<stem>_kit/` beside `output_path`."),
+        ] = None,
+        include_preview: Annotated[
+            bool,
+            Field(description="If True (default), also render an instant headless stereo `.wav` preview when `dry_run=False`."),
+        ] = True,
+        overwrite: Annotated[
+            bool,
+            Field(description="If True, allow replacing an existing `output_path`; False (default) refuses."),
+        ] = False,
+        dry_run: Annotated[
+            bool,
+            Field(description="If True (default), compile and round-trip verify the full beat in memory without writing; set False to write the kit, `.flp`, and optional preview WAV."),
+        ] = True,
+        include_media: Annotated[
+            bool,
+            Field(description="If True (default) and a preview WAV is rendered, attach an inline playable `_media` audio preview."),
+        ] = True,
+    ) -> dict[str, Any]:
+        """Compile a complete, mix-balanced beat sketch `.flp` + tuned drum/808 WAV kit + instant headless audio preview in 1 offline call.
+
+        Builds a key-tuned drum & 808 kit (`cut_self=True`, zero pitch droop), voice-led chord
+        progression, motif melody, kick-locked sliding 808, style-authentic drums with bar-4/8
+        fills, Kick->808 sidechain routing, verified `.flp` binary, and optional sub-second
+        preview WAV. Runs completely offline without closing FL Studio. Pass `dry_run=False` to
+        write to disk and follow up with `project_sync_handoff` to load in FL Studio.
+        """
+        pkg = _pkg()
+        pkg.path_guard.guard_path(output_path, mode="write", purpose="output project", allow_missing=True)
+        kit_dir = pkg._guard_optional_path(kit_dir, mode="write", purpose="kit directory")
+        res = _mod("flp_builder").sketch_beat_flp(
+            output_path,
+            style=style,
+            key=key,
+            scale=scale,
+            bpm=bpm,
+            bars=bars,
+            kit_dir=kit_dir,
+            include_preview=include_preview,
+            overwrite=overwrite,
+            dry_run=dry_run,
+        )
+        if not dry_run and isinstance(res, dict) and res.get("ok"):
+            out = res.get("output_path") or output_path
+            pkg._safe_record_disk_commit(out, summary=f"Sketched {style} beat ({key} {scale})", source="flp_sketch_beat")
+            prev = res.get("preview")
+            prev_wav = prev.get("output_path") if isinstance(prev, dict) else None
+            if include_media and prev_wav:
+                wav_path = Path(str(prev_wav))
+                if wav_path.is_file() and wav_path.stat().st_size > 0:
+                    try:
+                        res["_media"] = [
+                            pkg.mcp_ux.make_media_entry(
+                                "audio",
+                                wav_path,
+                                label=f"Beat Sketch: {style} ({key} {scale})",
+                                max_audio_sec=15.0,
+                            )
+                        ]
+                    except (OSError, ValueError):
+                        pass
         return res

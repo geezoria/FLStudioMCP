@@ -23,12 +23,12 @@ real units, live peak metering, and CLI render + BS.1770 loudness analysis; noth
 was clicked by hand.</sub>
 
 - **15 focused tools by default (`compact` mode, ~7k tokens — 94%+ smaller schema footprint)**
-  covering all **287 capabilities** across 11 domain routers (including dedicated `fl_flp`
+  covering all **289 capabilities** across 11 domain routers (including dedicated `fl_flp`
   for offline `.flp` compiling/preview/transactions/sync) + 4 discovery tools, with zero-round-trip
   `args` schemas in `fl_search_tools`, canonical parameter aliasing + self-healing
   validation errors, MCP tool annotations, native `ImageContent`/`AudioContent`/`ResourceLink`
   media attachments, `ctx.report_progress`, `ctx.elicit`, non-blocking background jobs,
-  and dynamic `fl_enable_toolsets` (or `FLMCP_TOOLSETS=all` for all 287 individual typed
+  and dynamic `fl_enable_toolsets` (or `FLMCP_TOOLSETS=all` for all 289 individual typed
   tools). Also ships **10 resources** (7 live `fl://*` views + `fl://profile` +
   `fl://telemetry` + **Session Console 2.0** `ui://flmcp/session-console`) and **12 guided
   prompts** with argument completions.
@@ -49,7 +49,7 @@ was clicked by hand.</sub>
   under `.flmcp/versions/` (`project_versions`, `project_version_diff`, `project_version_rollback`),
   and track project roles/decisions in persistent `<Song>.flmcp.json` memory.
 - **Toolsets, FLBench & Agent Evals:** `compact` stays at 15 tools (flat presets `core`, `lean`,
-  `mix`, `all` 287), **FLBench** (`fl_run_benchmark` / `scripts/run_flbench.py`) passes
+  `mix`, `all` 289), **FLBench** (`fl_run_benchmark` / `scripts/run_flbench.py`) passes
   **100/100** tasks across 20 categories without FL Studio running, and
   `scripts/eval_agent_trajectories.py` verifies **20/20** end-to-end producer trajectories.
 
@@ -238,12 +238,12 @@ are global and 0-based, pattern numbers are 1-based, mixer track 0 is Master.
 ### Toolsets
 
 By default fLMCP starts in **`compact`** mode (11 domain router tools including `fl_flp` + 4 discovery tools =
-**15 tools, ~7k tokens — 94.1% smaller** covering all 287 actions) so every MCP client stays fast and well
+**15 tools, ~7k tokens — 94.0% smaller** covering all 289 actions) so every MCP client stays fast and well
 within tool/context limits. Choose flat groups or presets at startup with environment variables:
 
 | Variable | Example | Effect |
 | --- | --- | --- |
-| `FLMCP_TOOLSETS` | `compact` · `all` · `lean` · `core` · `mix` · `transport,mixer,piano_roll` | Presets: `compact` (**default**, 15 tools, ~7k tokens), `core`, `lean`, `mix`, `all` (287 flat typed tools). Add `unsupported` explicitly for legacy placeholders. |
+| `FLMCP_TOOLSETS` | `compact` · `all` · `lean` · `core` · `mix` · `transport,mixer,piano_roll` | Presets: `compact` (**default**, 15 tools, ~7k tokens), `core`, `lean`, `mix`, `all` (289 flat typed tools). Add `unsupported` explicitly for legacy placeholders. |
 | `FLMCP_DISABLE_TOOLS` | `fl_call_raw,project_render` | Remove individual tools or routers. |
 | `FLMCP_ALLOWED_DIRS` | `D:\Projects;D:\Samples` | Optional filesystem workspace allowlist enforced by `path_guard` across file tools (`FLMCP_ALLOW_SETUP_WRITE=0` blocks setup disk/registry writes). |
 | `FLMCP_STATE_DIR` | `~/.flmcp/state` | Durable state directory for pending transactions, takes, job history and action journal (`FLMCP_PERSIST_STATE=0` disables disk persistence). |
@@ -267,7 +267,7 @@ are welcome.
 
 | | **fLMCP** | [karl-andres](https://github.com/karl-andres/fl-studio-mcp) | [rosasynthesiz](https://github.com/rosasynthesiz/flstudio-mcp) | [Rtur2003](https://github.com/Rtur2003/FL-MCP) |
 | --- | --- | --- | --- | --- |
-| Tools | 15 compact tools by default (~7k tokens) covering 287 actions in 15 groups (`all` 287) + zero-round-trip search schemas + dynamic loading + Session Console 2.0 | 61 | 90 | 14 multi-action tools (about 4k tokens) |
+| Tools | 15 compact tools by default (~7k tokens) covering 289 actions in 15 groups (`all` 289) + zero-round-trip search schemas + dynamic loading + Session Console 3.0 | 61 | 90 | 14 multi-action tools (about 4k tokens) |
 | Install | `uvx flmcp-studio install` from PyPI, the MCP Registry, a one-click `.mcpb` for Claude Desktop | from source | from git (the PyPI package is the older v1) | from source, `fl-mcp onboard` |
 | Windows MIDI ports | one loopMIDI port, used only to wake the bridge; commands travel as files | loopMIDI | two loopMIDI ports | one loopMIDI port |
 | Piano-roll notes | filtered edits, slide and portamento in project bars. Windows Tools menu and macOS repeat-script shortcut | hotkey, after one manual run | run `MCP_Apply` by hand once per session | opt-in desktop macro, or by hand |
