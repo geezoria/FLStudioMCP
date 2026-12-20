@@ -1366,15 +1366,50 @@ def _build_drum_fill_notes(
 ) -> tuple[list[dict[str, Any]], list[int]]:
     """Build a 1-bar (or pre-drop cutout) Snare-targeted drum transition fill (NEVER Closed Hat!).
 
+    Computes fill starts and step spacings strictly in **beats** (16th = 0.25 beat,
+    32nd = 0.125 beat, NOT 4/4 bar fractions!) so `4/4`, `5/4`, `7/8`, and `6/8`
+    drum fills land strictly on the exact 16th/32nd tick grid.
+
     Returns `(flp_notes_for_1_bar, participating_drum_channels)`.
     """
     drum_sources = [src for src in sources.values() if src["role"] in _DRUM_ROLES]
     if not drum_sources:
         return [], []
 
-    ticks_per_bar = ppq * beats_per_bar
-    cutout_norm = max(0.0, min(0.5, float(pre_drop_cutout_bars)))
-    active_end_norm = 1.0 - cutout_norm
+    bar_beats = float(beats_per_bar)
+    beat_ticks = float(ppq)
+    ticks_per_bar = beat_ticks * bar_beats
+    ticks_per_bar_int = max(1, int(round(ticks_per_bar)))
+    cutout_beats = max(0.0, min(bar_beats * 0.5, float(pre_drop_cutout_bars) * bar_beats))
+    # Snap cutout boundary cleanly to the 16th-note beat grid (0.25 beats) when very close.
+    if abs(cutout_beats * 4.0 - round(cutout_beats * 4.0)) < 1e-4:
+        cutout_beats = round(cutout_beats * 4.0) / 4.0
+    active_end_beats = max(0.5, bar_beats - cutout_beats)
+    # 1-beat accelerating fill window (or half the active bar on very short meters like 2/8).
+    fill_window_beats = min(1.0, max(0.5, active_end_beats * 0.5))
+    fill_start_beats = max(0.25, active_end_beats - fill_window_beats)
+    # Align fill_start_beats onto the 16th-note beat grid (0.25 beats) whenever possible.
+    grid_start = round(fill_start_beats * 4.0) / 4.0
+    if 0.25 <= grid_start < active_end_beats:
+        fill_start_beats = grid_start
+
+    # Beat-based accelerating snare crescendo (16ths = 0.25 beat -> 32nds = 0.125 beat).
+    fill_steps_beats_kit = (
+        (0.0,   0.25,  0.54),
+        (0.25,  0.25,  0.68),
+        (0.50,  0.125, 0.78),
+        (0.625, 0.125, 0.86),
+        (0.75,  0.125, 0.94),
+        (0.875, 0.125, 1.00),
+    )
+    fill_steps_beats_snare = (
+        (0.0,   0.25,  0.52),
+        (0.25,  0.25,  0.66),
+        (0.50,  0.125, 0.76),
+        (0.625, 0.125, 0.85),
+        (0.75,  0.125, 0.93),
+        (0.875, 0.125, 1.00),
+    )
 
     # Build musical context from melodic notes (or any project notes, else default C minor).
     melodic_notes = [n for src in sources.values() if src["role"] in _MELODIC_ROLES for n in src["notes"]]
@@ -1397,42 +1432,35 @@ def _build_drum_fill_notes(
     # Case 1: Multi-pitch drum kit channel (e.g. FPC). Target GM Snare (38), never Closed Hat (42).
     kit_src = next((s for s in drum_sources if len({int(n["midi"]) for n in s["notes"]}) >= 2), None)
     if kit_src is not None:
-        norm_kit = compose_context.normalize_notes(kit_src["notes"], ppq=ppq, beats_per_bar=beats_per_bar)
-        comp = compose_context.compose_companion(
-            ctx, role="drum_variation", drum_notes=norm_kit, bars=4, seed=42,
-        )
         pitches = sorted({int(n["midi"]) for n in kit_src["notes"]})
         snare_midi = 38 if 38 in pitches else (40 if 40 in pitches else pitches[0])
+        is_odd_meter = abs(bar_beats - 4.0) > 1e-6
         fill_notes: list[dict[str, Any]] = []
-        if cutout_norm > 1e-6:
-            # Keep beats 1..2 groove (excluding hats in fill zone), snare build in beat 3, silence on final beat!
-            fill_start = max(0.25, active_end_norm - 0.25)
-            for n in comp["notes"]:
-                t_bar = float(n["time_bars"])
-                if 3.0 <= t_bar < 3.0 + fill_start and int(n["midi"]) not in (42, 44):
-                    local_bar = t_bar - 3.0
-                    pos_ticks = max(0, int(round(local_bar * ticks_per_bar)))
-                    len_ticks = max(1, int(round(float(n["duration_bars"]) * ticks_per_bar)))
+
+        if cutout_beats > 1e-6 or is_odd_meter:
+            # Keep front-of-bar groove strictly before `fill_start_beats` (excluding hats in fill zone),
+            # then emit beat-exact 16th->32nd snare fill steps on `snare_midi`!
+            for n in kit_src["notes"]:
+                pos_t = int(n["position_ticks"])
+                if pos_t >= ticks_per_bar_int:
+                    continue
+                local_beats = pos_t / beat_ticks
+                if local_beats < fill_start_beats - 1e-4:
+                    if cutout_beats > 1e-6 and int(n["midi"]) in (42, 44):
+                        continue
                     fill_notes.append({
                         "channel": kit_src["channel"],
                         "midi": int(n["midi"]),
-                        "position_ticks": pos_ticks,
-                        "length_ticks": len_ticks,
-                        "velocity": round(float(n["velocity"]), 3),
+                        "position_ticks": max(0, pos_t),
+                        "length_ticks": max(1, int(n.get("length_ticks", max(1, ppq // 4)))),
+                        "velocity": round(float(n.get("velocity", 0.85)), 3),
                     })
-            for off_frac, dur_frac, vel in (
-                (0.0,    0.0625,  0.54),
-                (0.0625, 0.0625,  0.68),
-                (0.125,  0.03125, 0.78),
-                (0.15625, 0.03125, 0.86),
-                (0.1875, 0.03125, 0.94),
-                (0.21875, 0.03125, 1.00),
-            ):
-                local_t = fill_start + off_frac
-                if local_t >= active_end_norm - 1e-5:
+            for off_b, dur_b, vel in fill_steps_beats_kit:
+                hit_b = fill_start_beats + off_b
+                if hit_b >= active_end_beats - 1e-5:
                     break
-                pos_ticks = max(0, int(round(local_t * ticks_per_bar)))
-                len_ticks = max(1, int(round(min(dur_frac, active_end_norm - local_t) * ticks_per_bar)))
+                pos_ticks = max(0, int(round(hit_b * beat_ticks)))
+                len_ticks = max(1, int(round(min(dur_b, active_end_beats - hit_b) * beat_ticks)))
                 fill_notes.append({
                     "channel": kit_src["channel"],
                     "midi": snare_midi,
@@ -1441,14 +1469,19 @@ def _build_drum_fill_notes(
                     "velocity": vel,
                 })
         else:
+            norm_kit = compose_context.normalize_notes(kit_src["notes"], ppq=ppq, beats_per_bar=beats_per_bar)
+            comp = compose_context.compose_companion(
+                ctx, role="drum_variation", drum_notes=norm_kit, bars=4, seed=42,
+            )
+            hat_cutoff_beats = max(0.5, fill_start_beats - 0.5)
             for n in comp["notes"]:
                 t_bar = float(n["time_bars"])
                 if 3.0 <= t_bar < 4.0:
-                    local_bar = t_bar - 3.0
-                    # Never let Closed Hat (42/44) dominate the snare fill window (>= 0.625)
-                    if local_bar >= 0.62 and int(n["midi"]) in (40, 41, 42, 44):
+                    local_beats = (t_bar - 3.0) * bar_beats
+                    # Never let Closed Hat (42/44) dominate the snare fill window
+                    if local_beats >= hat_cutoff_beats - 1e-4 and int(n["midi"]) in (40, 41, 42, 44):
                         continue
-                    pos_ticks = max(0, int(round(local_bar * ticks_per_bar)))
+                    pos_ticks = max(0, int(round(local_beats * beat_ticks)))
                     len_ticks = max(1, int(round(float(n["duration_bars"]) * ticks_per_bar)))
                     fill_notes.append({
                         "channel": kit_src["channel"],
@@ -1471,39 +1504,34 @@ def _build_drum_fill_notes(
     snare_orig_midi = int(snare_src["notes"][0]["midi"]) if snare_src["notes"] else 60
     participating = [src["channel"] for src in drum_sources]
 
-    fill_start = max(0.25, active_end_norm - 0.25)
     fill_notes = []
 
-    # Preserve kick/snare pocket in the front portion of the fill bar (strictly before fill_start).
+    # Preserve kick/snare pocket in the front portion of the fill bar (strictly before fill_start_beats).
     for src in (kick_src, snare_src):
         if src is None:
             continue
         for n in src["notes"]:
-            local_bar = (int(n["position_ticks"]) % ticks_per_bar) / ticks_per_bar
-            if int(n["position_ticks"]) < ticks_per_bar and local_bar < fill_start - 1e-4:
+            pos_t = int(n["position_ticks"])
+            if pos_t >= ticks_per_bar_int:
+                continue
+            local_ticks = pos_t % ticks_per_bar_int
+            local_beats = local_ticks / beat_ticks
+            if local_beats < fill_start_beats - 1e-4:
                 fill_notes.append({
                     "channel": src["channel"],
                     "midi": int(n["midi"]),
-                    "position_ticks": max(0, int(round(local_bar * ticks_per_bar))),
-                    "length_ticks": max(1, int(n.get("length_ticks", 24))),
+                    "position_ticks": max(0, local_ticks),
+                    "length_ticks": max(1, int(n.get("length_ticks", max(1, ppq // 4)))),
                     "velocity": round(float(n.get("velocity", 0.85)), 3),
                 })
 
-    # Dynamic accelerating Snare crescendo build fill (16ths -> 32nds) strictly on `snare_ch`!
-    fill_steps = (
-        (0.0,     0.0625,  0.52),
-        (0.0625,  0.0625,  0.66),
-        (0.125,   0.03125, 0.76),
-        (0.15625, 0.03125, 0.85),
-        (0.1875,  0.03125, 0.93),
-        (0.21875, 0.03125, 1.00),
-    )
-    for off_frac, dur_frac, vel in fill_steps:
-        local_t = fill_start + off_frac
-        if local_t >= active_end_norm - 1e-5:
+    # Dynamic accelerating Snare crescendo build fill (16ths -> 32nds in beats) strictly on `snare_ch`!
+    for off_b, dur_b, vel in fill_steps_beats_snare:
+        hit_b = fill_start_beats + off_b
+        if hit_b >= active_end_beats - 1e-5:
             break
-        pos_ticks = max(0, int(round(local_t * ticks_per_bar)))
-        len_ticks = max(1, int(round(min(dur_frac, active_end_norm - local_t) * ticks_per_bar)))
+        pos_ticks = max(0, int(round(hit_b * beat_ticks)))
+        len_ticks = max(1, int(round(min(dur_b, active_end_beats - hit_b) * beat_ticks)))
         fill_notes.append({
             "channel": snare_ch,
             "midi": snare_orig_midi,
@@ -1690,22 +1718,12 @@ def arrange_song_from_blueprint(
         raise ValueError(f"Could not inspect FLP project {proj_path}: {inspected.get('error')}")
 
     if beats_per_bar is None:
-        ts = inspected.get("time_signature")
-        if (
-            isinstance(ts, dict)
-            and isinstance(ts.get("numerator"), int)
-            and isinstance(ts.get("denominator"), int)
-            and ts["numerator"] > 0
-            and ts["denominator"] > 0
-        ):
-            derived_bpb = float(ts["numerator"]) * 4.0 / float(ts["denominator"])
-            eff_bpb = derived_bpb if (math.isfinite(derived_bpb) and 0.25 <= derived_bpb <= 32.0) else 4.0
-        else:
-            eff_bpb = 4.0
+        eff_bpb = flp_builder.derive_beats_per_bar(inspected, default=4.0)
     else:
         eff_bpb = float(beats_per_bar)
 
-    ppq = int(inspected.get("ppq") or 96)
+    raw_bytes = proj_path.read_bytes()
+    ppq = max(1, int(round(flp_builder.effective_quarter_ppq(raw_bytes))))
     project_bpm = float(inspected.get("tempo") or 128.0)
     ticks_per_bar = ppq * eff_bpb
     cutout_unit_bars = 1.0 / eff_bpb  # 1 beat (0.25 bar in 4/4)

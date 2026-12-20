@@ -89,7 +89,7 @@ _ROLE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
         ("synth", r"\b(?:synth\w*|osc|saw|supersaw|square|sytrus|3x osc|flex|harmor|harmless|"
                   r"serum|vital|massive|poizone|toxic biohazard|morphine|sakura|transistor bass|"
                   r"gms|autogun|ogun|sawer|vengeance|spire|sylenth1?|nexus|omnisphere)\b"),
-        ("master", r"\b(?:master\w*|mastering|limiter|maximus|glue)\b"),
+        ("master", r"\bmaster(?:ing|ed|s)?\b"),
         ("send", r"\b(?:send|sends|bus|re+verb\w*|delay|chorus|flanger|echo)\b"),
     )
 )
@@ -434,6 +434,9 @@ def _chain_sha(slots: list[dict[str, Any]], ev225: bytes) -> str:
     return _sha256(*parts)
 
 
+_MASTER_NAME_RE = re.compile(r"\bmaster(?:ing|ed|s)?\b", re.IGNORECASE)
+
+
 def _mixer_item(path: Path, header: dict[str, Any], track: dict[str, Any], ev225: bytes,
                 source_kind: str) -> dict[str, Any]:
     name = track["name"] or (path.stem if source_kind == "fst_mixer" else
@@ -460,8 +463,22 @@ def _mixer_item(path: Path, header: dict[str, Any], track: dict[str, Any], ev225
         "ev225_raw": ev225, "source_version": header["version_text"], "source_path": str(path),
         "source_kind": source_kind, "mixer_track": track["index"], "warnings": warnings,
     }
-    item["role_tags"] = infer_role_tags(name, *plugin_names, *(s.get("display_name") for s in slots),
-                                        path.parent.name if source_kind == "fst_mixer" else None)
+    tags = infer_role_tags(
+        name,
+        *plugin_names,
+        *(s.get("display_name") for s in slots),
+        path.parent.name if source_kind == "fst_mixer" else None,
+    )
+    # Restrict role="master" strictly to mixer_track == 0 (on .flp tracks) or track/preset names matching master.
+    is_master_track = source_kind == "flp_mixer" and int(track["index"]) == 0
+    name_is_master = bool(_MASTER_NAME_RE.search((name or "").replace("_", " ")))
+    folder_is_master = source_kind == "fst_mixer" and bool(_MASTER_NAME_RE.search(path.parent.name.replace("_", " ")))
+    if is_master_track or name_is_master or folder_is_master:
+        if "master" not in tags:
+            tags.append("master")
+    else:
+        tags = [t for t in tags if t != "master"]
+    item["role_tags"] = tags
     item["sha256"] = _chain_sha(slots, ev225)
     return item
 

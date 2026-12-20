@@ -15,6 +15,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
+from .. import flp_builder as _fb
 from . import _compiler, _persistence
 from ._persistence import _Transaction, _pkg
 
@@ -157,17 +158,10 @@ class FlpTransactionManager:
             else st.st_mtime_ns
         )
         return "ok", _Transaction(
-            tx_id=tx_id,
-            path=p,
-            label=str(row.get("label") or ""),
-            base_sha256=base_sha256,
-            base_mtime_ns=base_mtime_ns,
-            base_bytes=data,
-            beats_per_bar=beats_per_bar,
-            created=created,
-            created_at=created_at,
-            base_version=base_version,
-            ops=clean_ops,
+            tx_id=tx_id, path=p, label=str(row.get("label") or ""),
+            base_sha256=base_sha256, base_mtime_ns=base_mtime_ns, base_bytes=data,
+            beats_per_bar=beats_per_bar, created=created, created_at=created_at,
+            base_version=base_version, ops=clean_ops,
         )
 
     def _load_pending(self) -> None:
@@ -289,7 +283,13 @@ class FlpTransactionManager:
         return tx
 
     def _compile(self, tx: _Transaction, workdir: Path) -> tuple[bytes, dict[str, Any], Path, Path]:
-        data, built, base, staged = _pkg().compile_transaction(tx, workdir)
+        pkg = _pkg()
+        clock_scale = _fb.fl_clock_scale(tx.base_bytes)
+        has_mixer_tracks = any(entry.get("op") == "set_mixer_tracks" for entry in tx.ops)
+        if not has_mixer_tracks and abs(clock_scale - 1.0) < 1e-9:
+            data, built, base, staged = pkg.compile_transaction(tx, workdir)
+        else:
+            data, built, base, staged = _fb.compile_tx_with_extensions(tx, workdir, tx_pkg=pkg)
         if any(entry.get("op") == "add_markers" for entry in tx.ops):
             from ..song_arranger import _maybe_strip_stale_loop_marker
 
@@ -297,19 +297,25 @@ class FlpTransactionManager:
             if stripped != data:
                 data = stripped
                 staged.write_bytes(data)
-                info = _pkg().flp_parser._inspect(data)
-                built = {**built, "bytes": len(data), "verified": _pkg().flp_builder.verified_summary(info)}
+                info = pkg.flp_parser._inspect(data)
+                built = {**built, "bytes": len(data), "verified": pkg.flp_builder.verified_summary(info)}
         return data, built, base, staged
 
     # -- public API --------------------------------------------------------
 
-    def begin(self, project_path: str | Path, *, label: str = "", beats_per_bar: float = 4.0) -> dict[str, Any]:
+    def begin(
+        self,
+        project_path: str | Path,
+        *,
+        label: str = "",
+        beats_per_bar: float | None = None,
+    ) -> dict[str, Any]:
         """Start a transaction on a saved project and snapshot its current bytes."""
         pkg = _pkg()
         p = pkg._project_file(project_path)
         if not p.is_file():
             raise ValueError(f"Project file not found: {p}")
-        if (
+        if beats_per_bar is not None and (
             isinstance(beats_per_bar, bool)
             or not isinstance(beats_per_bar, (int, float))
             or not math.isfinite(beats_per_bar)
@@ -323,6 +329,7 @@ class FlpTransactionManager:
         info = pkg.flp_parser._inspect(data)
         if not info.get("ok"):
             raise ValueError(f"Project can't be parsed as an FLP: {info.get('error')}")
+        eff_bpb = _fb.derive_beats_per_bar(info, default=4.0) if beats_per_bar is None else float(beats_per_bar)
         ver_nums = tuple(int(v) for v in re.findall(r"\d+", info.get("fl_version") or "")[:3])
         base_version = ver_nums or None
         with self._lock:
@@ -331,28 +338,22 @@ class FlpTransactionManager:
                     f"Too many open transactions ({pkg.MAX_PENDING_TRANSACTIONS}); commit or abort some first"
                 )
             tx = _Transaction(
-                tx_id=uuid.uuid4().hex[:12],
-                path=p,
-                label=str(label or ""),
-                base_sha256=pkg._sha256_bytes(data),
-                base_mtime_ns=st.st_mtime_ns,
-                base_bytes=data,
-                beats_per_bar=float(beats_per_bar),
-                created=pkg._now_iso(),
+                tx_id=uuid.uuid4().hex[:12], path=p, label=str(label or ""),
+                base_sha256=pkg._sha256_bytes(data), base_mtime_ns=st.st_mtime_ns,
+                base_bytes=data, beats_per_bar=eff_bpb, created=pkg._now_iso(),
                 base_version=base_version,
             )
             self._txs[tx.tx_id] = tx
             self._persist_pending_locked()
-        return {
-            "ok": True,
-            "tx_id": tx.tx_id,
-            "path": str(p),
-            "label": tx.label,
-            "base_sha256": tx.base_sha256,
-            "base_mtime_ns": tx.base_mtime_ns,
-            "store": str(pkg.store_dir(p)),
+        out: dict[str, Any] = {
+            "ok": True, "tx_id": tx.tx_id, "path": str(p), "label": tx.label,
+            "beats_per_bar": tx.beats_per_bar, "base_sha256": tx.base_sha256,
+            "base_mtime_ns": tx.base_mtime_ns, "store": str(pkg.store_dir(p)),
             "supported_ops": list(pkg.SUPPORTED_OPS),
         }
+        if _persistence._is_file_read_only(p):
+            out["read_only_warning"] = _persistence._read_only_hint(p)
+        return out
 
     def queue(self, tx_id: str, op: str, **payload: Any) -> dict[str, Any]:
         """Record one structural op. Validates its shape; touches no file."""
@@ -361,12 +362,7 @@ class FlpTransactionManager:
             tx = self._get_tx(tx_id)
             if len(tx.ops) >= pkg.MAX_OPS_PER_TRANSACTION:
                 raise ValueError(f"A transaction holds at most {pkg.MAX_OPS_PER_TRANSACTION} ops")
-            clean = pkg._validate_op(
-                op,
-                payload,
-                beats_per_bar=tx.beats_per_bar,
-                target_version=tx.base_version,
-            )
+            clean = pkg._validate_op(op, payload, beats_per_bar=tx.beats_per_bar, target_version=tx.base_version)
             tx.ops.append({"op": op, "payload": clean})
             self._persist_pending_locked()
             return {"ok": True, "tx_id": tx_id, "op": op, "queued": len(tx.ops)}
@@ -378,17 +374,10 @@ class FlpTransactionManager:
             counts, op_names = _pkg()._summarize_ops(tx.ops)
             path = tx.path
             out: dict[str, Any] = {
-                "ok": True,
-                "tx_id": tx.tx_id,
-                "path": str(path),
-                "project_path": str(path),
-                "label": tx.label,
-                "created": tx.created,
-                "beats_per_bar": tx.beats_per_bar,
-                "base_sha256": tx.base_sha256,
-                "op_count": len(op_names),
-                "ops": counts,
-                "op_sequence": op_names,
+                "ok": True, "tx_id": tx.tx_id, "path": str(path), "project_path": str(path),
+                "label": tx.label, "created": tx.created, "beats_per_bar": tx.beats_per_bar,
+                "base_sha256": tx.base_sha256, "op_count": len(op_names),
+                "ops": counts, "op_sequence": op_names,
             }
         try:
             out["current_head"] = self.list_versions(path).get("head")
@@ -409,13 +398,7 @@ class FlpTransactionManager:
     def pending(self) -> list[dict[str, Any]]:
         with self._lock:
             return [
-                {
-                    "tx_id": t.tx_id,
-                    "path": str(t.path),
-                    "label": t.label,
-                    "ops": [o["op"] for o in t.ops],
-                    "created": t.created,
-                }
+                {"tx_id": t.tx_id, "path": str(t.path), "label": t.label, "ops": [o["op"] for o in t.ops], "created": t.created}
                 for t in self._txs.values()
             ]
 
@@ -448,6 +431,11 @@ class FlpTransactionManager:
         pkg = _pkg()
         with self._lock:
             tx = self._get_tx(tx_id)
+            if allow_inplace_update and _persistence._is_file_read_only(tx.path):
+                return {
+                    "ok": False, "error": "read_only_file", "tx_id": tx_id,
+                    "tx_open": True, "path": str(tx.path), "hint": _persistence._read_only_hint(tx.path),
+                }
             abort, reason = self._check_concurrent_edit(tx.path, tx.base_sha256, check_changed_fn)
             if abort:
                 stale_disk = reason in ("project_changed_on_disk", "project_missing")
@@ -499,18 +487,11 @@ class FlpTransactionManager:
         recovered = state["recovered"]
         reloaded, reload_note, reload_requested = self._run_reopen(reopen_fn, out_path)
         out: dict[str, Any] = {
-            "ok": True,
-            "tx_id": tx_id,
-            "version_id": new_entry["id"],
-            "parent_version_id": base_entry["id"],
-            "path": str(out_path),
-            "inplace": bool(allow_inplace_update),
-            "archive_path": str(archive_path),
-            "verified": built["verified"],
-            "diff": diff,
-            "reloaded": reloaded,
-            "reload_requested": reload_requested,
-            "reload_note": reload_note,
+            "ok": True, "tx_id": tx_id, "version_id": new_entry["id"],
+            "parent_version_id": base_entry["id"], "path": str(out_path),
+            "inplace": bool(allow_inplace_update), "archive_path": str(archive_path),
+            "verified": built["verified"], "diff": diff, "reloaded": reloaded,
+            "reload_requested": reload_requested, "reload_note": reload_note,
         }
         if warnings:
             out["warnings"] = warnings

@@ -32,67 +32,17 @@ def _summarize_inspect_patterns(
     *,
     include_notes: bool,
     pattern_index: int | None,
+    include_clips: bool = False,
+    path: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Strip raw `notes` arrays from inspected patterns unless requested, replacing with compact summaries."""
-    if not res.get("ok") or not isinstance(res.get("patterns"), list):
-        return res
-    if include_notes and pattern_index is None:
-        return res
-    ppq = int(res.get("ppq") or 96)
-    ts = res.get("time_signature")
-    bpb = (
-        int(ts["numerator"]) * 4.0 / int(ts["denominator"])
-        if isinstance(ts, dict) and ts.get("numerator") and ts.get("denominator")
-        else 4.0
+    """Strip raw `notes` arrays and summarize large (>60) clip arrays unless requested."""
+    return _mod("flp_builder").summarize_inspect_flp(
+        res,
+        path=path,
+        include_notes=include_notes,
+        pattern_index=pattern_index,
+        include_clips=include_clips,
     )
-    ticks_per_bar = float(ppq) * bpb
-    new_patterns: list[dict[str, Any]] = []
-    for pat in res["patterns"]:
-        if not isinstance(pat, dict):
-            new_patterns.append(pat)
-            continue
-        keep = pattern_index is not None and pat.get("index") == pattern_index
-        out = dict(pat)
-        notes = pat.get("notes")
-        if isinstance(notes, list):
-            ch_used = sorted({int(n["channel"]) for n in notes if "channel" in n})
-            midis = [int(n["midi"]) for n in notes if "midi" in n]
-            max_end = max(
-                (int(n.get("position_ticks", 0)) + max(int(n.get("length_ticks", 0)), 1) for n in notes),
-                default=0,
-            )
-            out["note_count"] = len(notes)
-            out["channels_used"] = ch_used
-            out["pitch_range"] = [min(midis), max(midis)] if midis else None
-            out["length_bars"] = round(max_end / ticks_per_bar, 3) if ticks_per_bar > 0 else 0.0
-            if not keep:
-                out.pop("notes", None)
-        elif not keep:
-            out.pop("notes", None)
-            out.setdefault("note_count", 0)
-            out.setdefault("channels_used", [])
-            out.setdefault("pitch_range", None)
-            out.setdefault("length_bars", 0.0)
-        new_patterns.append(out)
-    copied = dict(res)
-    copied["patterns"] = new_patterns
-    if not include_notes and pattern_index is None:
-        raw_mt = copied.get("mixer_tracks")
-        if isinstance(raw_mt, list):
-            copied["mixer_track_count"] = len(raw_mt)
-            copied["mixer_tracks"] = [
-                mt for mt in raw_mt
-                if not isinstance(mt, dict) or mt.get("index") == 0 or mt.get("name") or mt.get("slots")
-            ]
-        raw_arrs = copied.get("arrangements")
-        if isinstance(raw_arrs, list):
-            copied["arrangements"] = [
-                {**a, "tracks": [t for t in a["tracks"] if not isinstance(t, dict) or t.get("name")]}
-                if isinstance(a, dict) and isinstance(a.get("tracks"), list)
-                else a
-                for a in raw_arrs
-            ]
-    return copied
 
 
 def register(tools: Any) -> None:
@@ -103,22 +53,27 @@ def register(tools: Any) -> None:
         path: Annotated[str, Field(description="Absolute or relative filesystem path to an existing saved `.flp` project file.")],
         include_notes: Annotated[bool, Field(description="If False (default), strip raw `notes` arrays from `patterns[*]` and return concise summaries (`note_count`, `channels_used`, `pitch_range`, `length_bars`); set True for all notes.")] = False,
         pattern_index: Annotated[int | None, Field(description="Optional 1-based pattern index to return full `notes` for while keeping all other patterns summarized.")] = None,
+        include_clips: Annotated[bool, Field(description="If False (default), summarize `arrangements[*].clips` when total clips exceed 60 (`clip_count`, `clips_omitted`, `clips_by_track`, `clips_by_pattern`, `sample_clips` [first 12]); set True for every clip.")] = False,
     ) -> dict[str, Any]:
         """Parse a saved `.flp` project file offline without requiring FL Studio to be open.
 
         Returns PPQ, tempo, channels and sample paths, pattern summaries (or full notes
         when `include_notes=True` or `pattern_index` is specified), mixer track names,
-        arrangements, numbered Playlist tracks, clip placements, and marker tick positions—
-        filling gaps that FL's live scripting API cannot expose. Use `project_snapshot`
-        instead for live unsaved FL Studio state.
+        arrangements, numbered Playlist tracks, clip summaries (or full placements with
+        `include_clips=True`), and marker tick positions. Use `project_snapshot` instead
+        for live unsaved FL Studio state.
         """
         if not isinstance(include_notes, bool):
             raise ValueError(f"include_notes must be true or false, got {include_notes!r}")
+        if not isinstance(include_clips, bool):
+            raise ValueError(f"include_clips must be true or false, got {include_clips!r}")
         if pattern_index is not None and (isinstance(pattern_index, bool) or not isinstance(pattern_index, int) or pattern_index < 1):
             raise ValueError(f"pattern_index must be a 1-based integer >= 1, got {pattern_index!r}")
         _pkg().path_guard.guard_path(path, mode="read", purpose="project", allow_missing=True)
         res = _mod("flp_parser").inspect_flp(path)
-        return _summarize_inspect_patterns(res, include_notes=include_notes, pattern_index=pattern_index)
+        return _summarize_inspect_patterns(
+            res, include_notes=include_notes, pattern_index=pattern_index, include_clips=include_clips, path=path,
+        )
 
     @tools.read("Audit Saved FLP Project Assets")
     def project_audit_flp(
@@ -159,7 +114,7 @@ def register(tools: Any) -> None:
         markers: Annotated[list[dict[str, Any]] | None, Field(description="Optional list of timeline markers: `name` (str), `bar` (1-based float) or `position_ticks`, plus optional time-signature `numerator` (1–32) and `denominator` (power of 2).")] = None,
         track_names: Annotated[dict[str, str] | None, Field(description="Optional mapping of 1-based Playlist track index string (e.g. `'1'`) to replacement track label.")] = None,
         arrangement_index: Annotated[int, Field(description="0-based arrangement index to patch inside the `.flp` (default 0, the primary arrangement).")] = 0,
-        beats_per_bar: Annotated[float, Field(description="Quarter-note beats per bar used when converting `start_bar`/`length_bars`/`bar` into project ticks (default 4.0 for 4/4).")] = 4.0,
+        beats_per_bar: Annotated[float | None, Field(description="Quarter-note beats per bar used when converting `start_bar`/`length_bars`/`bar` into project ticks. Omit (`None`, default) to auto-derive from `source_path`'s `time_signature` (e.g. 3.5 for 7/8, 4.0 for 4/4).")] = None,
         replace_clips: Annotated[bool, Field(description="If True, replace existing clips in the target arrangement with `placements`; False (default) appends to existing clips.")] = False,
         overwrite: Annotated[bool, Field(description="If True, allow replacing an existing `output_path` file (still refuses overwriting `source_path`). Default False.")] = False,
         dry_run: Annotated[bool, Field(description="If True (default), validate and round-trip verify the patched `.flp` in memory without writing to disk; set False to publish atomically.")] = True,
@@ -175,10 +130,11 @@ def register(tools: Any) -> None:
         pkg = _pkg()
         pkg.path_guard.guard_path(source_path, mode="read", purpose="source project", allow_missing=True)
         output_path = pkg._guard_optional_path(output_path, mode="write", purpose="output project")
+        eff_bpb = _mod("flp_builder").resolve_arrange_beats_per_bar(source_path, beats_per_bar)
         res = _mod("flp_writer").arrange_flp(
             source_path, output_path, placements=placements, markers=markers,
             track_names=track_names, arrangement_index=arrangement_index,
-            beats_per_bar=beats_per_bar, replace_clips=replace_clips,
+            beats_per_bar=eff_bpb, replace_clips=replace_clips,
             overwrite=overwrite, dry_run=dry_run,
         )
         if not dry_run and isinstance(res, dict) and res.get("ok"):
@@ -194,13 +150,13 @@ def register(tools: Any) -> None:
         title: Annotated[str | None, Field(description="Optional project title metadata written into the `.flp`.")] = None,
         author: Annotated[str | None, Field(description="Optional project author metadata written into the `.flp`.")] = None,
         genre: Annotated[str | None, Field(description="Optional project genre metadata written into the `.flp`.")] = None,
-        channels: Annotated[list[dict[str, Any]] | None, Field(description="List of Channel Rack channel specs to add: `name`, `kind` ('sampler'|'generator'|'audio_clip'|'automation_clip'), optional `sample_path` (local WAV path), `plugin` (e.g. '3x Osc', 'FLEX', 'Sytrus', 'FPC'), Patch Mine `patch_path` / `patch_graft` (real `.fst`/`.flp` binary state), `points` (for `automation_clip`), `mixer_track` (0..500), and `color` ('#RRGGBB' or named color).")] = None,
+        channels: Annotated[list[dict[str, Any]] | None, Field(description="List of Channel Rack channel specs to add: `name`, `kind` ('sampler'|'generator'|'audio_clip'|'automation_clip'), optional `sample_path` (local WAV path), `plugin` (e.g. '3x Osc', 'FLEX', 'Sytrus', 'FPC'), Patch Mine `patch_path` / `patch_graft` / `patch_id` (real `.fst`/`.flp` binary state; pass `patch_channel_index` or alias `channel_index` for multi-channel `.flp` sources; fresh builds auto-bump FL version for FL 25/26 grafts), `points` (for `automation_clip`), `mixer_track` (0..500), and `color` ('#RRGGBB' or named color).")] = None,
         patterns: Annotated[list[dict[str, Any]] | None, Field(description="List of pattern specs with real binary notes: `index` (1-based), optional `name`, and `notes` list (`channel` 0-based, `midi` 0..127, `start_bar`/`position_ticks`, `length_bars`/`length_ticks`, optional `velocity`, `pan`, `color`, `slide`, `porta`, `muted`).")] = None,
         sections: Annotated[list[dict[str, Any]] | None, Field(description="Optional high-level song arrangement sections (e.g. `[{'name': 'Intro', 'bars': 8, 'patterns': [1, 2]}, {'name': 'Drop', 'bars': 16, 'patterns': [1, 2, 3]}]`) automatically expanded into stacked Playlist clips and timeline markers.")] = None,
         placements: Annotated[list[dict[str, Any]] | None, Field(description="Optional explicit Playlist pattern clip placements (`pattern`, `track`, `start_bar`/`position_ticks`, `length_bars`/`length_ticks`, optional `repeat`, `step_bars`).")] = None,
         markers: Annotated[list[dict[str, Any]] | None, Field(description="Optional explicit Playlist timeline markers (`name`, `bar`/`position_ticks`, optional `numerator`/`denominator`).")] = None,
         track_names: Annotated[dict[str, str] | None, Field(description="Optional mapping of 1-based Playlist lane index strings (e.g. `'1'`) to labels.")] = None,
-        mixer_tracks: Annotated[dict[str, str] | None, Field(description="Optional mapping of 0-based Mixer track index strings (e.g. `'1': 'Kick'`, `'2': '808'`) to track names (used when compiling a new `.flp`).")] = None,
+        mixer_tracks: Annotated[dict[str, str | dict[str, Any]] | None, Field(description="Optional mapping of 0-based Mixer track index strings to track names (`'1': 'Kick'`) and/or `{name?, volume?, volume_db?, pan?, stereo_sep?}` dicts (applies `ev 204` names and `ev 225` params on both fresh builds and existing `.flp` enrichment).")] = None,
         mixer_chains: Annotated[dict[str, Any] | None, Field(description="Optional mapping of 0-based Mixer track index strings (e.g. `'0'` for Master, `'1'` for Insert 1) to a mixer preset `.fst`/`.flp` path, a Patch Mine `extract_mixer_chain_graft` dict, or `{patch_path, source_mixer_track?, allow_newer?}` to graft full FX chains and `ev 225` plugin states.")] = None,
         beats_per_bar: Annotated[float | None, Field(description="Quarter-note beats per bar used to convert bar coordinates into ticks. Omit for 4.0 (4/4), or for the bar length of `time_sig_num`/`time_sig_den` when given (7/8 → 3.5).")] = None,
         replace_clips: Annotated[bool, Field(description="When enriching `source_path`, set True to replace existing Playlist clips instead of appending (default False).")] = False,
@@ -255,11 +211,11 @@ def register(tools: Any) -> None:
             Literal["sidechain_duck", "trance_gate", "lfo_pump", "buildup_sweep", "vocal_throw"] | None,
             Field(description="Optional rhythmic automation preset generating `points` automatically: `'sidechain_duck'`, `'trance_gate'`, `'lfo_pump'`, `'buildup_sweep'`, or `'vocal_throw'`."),
         ] = None,
-        curve_params: Annotated[dict[str, Any] | None, Field(description="Optional preset parameters (e.g. `{'bars': 4, 'rate_bars': 0.25, 'depth': 0.85, 'rate_end_bars': 0.0625}`).")] = None,
+        curve_params: Annotated[dict[str, Any] | None, Field(description="Optional preset parameters: sidechain_duck {pattern='4x4'|'dnb_2step'|'half_time'|'custom_beats', depth=0.85, attack_bars=0.015, release_bars=0.18, tension=-0.35, beats?, ceiling=1.0}; trance_gate {step_pattern='1011011010110101', step_bars=0.0625, depth=0.9, smooth=0.08, ceiling=1.0}; lfo_pump {shape='sine'|'saw_up'|'saw_down'|'triangle'|'square', rate_bars=0.25, rate_end_bars?, depth=0.8, center=0.5, phase=0.0}; buildup_sweep {cutout_beats=1.0, start_val=0.1, peak_val=0.95, drop_val=0.1, tension=0.35}; vocal_throw {phrases?, send_level=0.75, tail_bars=0.35, attack_bars=0.04, pre_cut_bars=0.03, floor=0.0}.")] = None,
         bars: Annotated[float | None, Field(description="Optional clip length in bars when using `curve_preset` (default preset length if omitted).")] = None,
         start_bar: Annotated[float, Field(description="1-based Playlist bar where the clip starts (default 1.0).")] = 1.0,
         track: Annotated[int, Field(description="1-based Playlist track for the clip (default 1).")] = 1,
-        beats_per_bar: Annotated[float, Field(description="Beats per bar for bar-to-tick conversion (default 4.0).")] = 4.0,
+        beats_per_bar: Annotated[float | None, Field(description="Quarter-note beats per bar for bar-to-tick conversion. Omit (`None`, default) to auto-derive from `source_path`'s `time_signature` (e.g. 3.5 for 7/8, 4.0 for 4/4).")] = None,
         overwrite: Annotated[bool, Field(description="If True, replace an existing `output_path`; False (default) refuses.")] = False,
         dry_run: Annotated[bool, Field(description="If True (default), build and round-trip verify in memory without writing; set False to write `output_path`.")] = True,
         target: Annotated[
@@ -283,19 +239,29 @@ def register(tools: Any) -> None:
         `curve_preset` (`sidechain_duck`, `trance_gate`, `lfo_pump`, `buildup_sweep`,
         `vocal_throw`). Offline copy-on-write; FL Studio need not run. With `target` the clip
         is linked to that parameter (`linked: True`, verified as `link_round_trip`). Returns
-        `channel_index` (0-based), `length_ticks`, `linked`, `target` and `verification`.
+        `channel_index` (0-based), `length_ticks`, `points_preview` (first 4 + last 2 points),
+        `linked`, `target` and `verification`.
         """
         pkg = _pkg()
         pkg.path_guard.guard_path(source_path, mode="read", purpose="source project", allow_missing=True)
         pkg.path_guard.guard_path(output_path, mode="write", purpose="output project", allow_missing=True)
+        flp_b = _mod("flp_builder")
+        eff_points, eff_preset, eff_bpb, fl_bpb, preview_pts = flp_b.prepare_add_automation_args(
+            source_path, points=points, curve_preset=curve_preset, curve_params=curve_params,
+            bars=bars, beats_per_bar=beats_per_bar,
+        )
         res = pkg._add_automation_clip(
-            source_path, output_path, name=name, points=points,
-            curve_preset=curve_preset, curve_params=curve_params, bars=bars,
-            start_bar=start_bar, track=track, beats_per_bar=beats_per_bar,
+            source_path, output_path, name=name, points=eff_points,
+            curve_preset=eff_preset, curve_params=None if eff_preset is None else curve_params,
+            bars=None if eff_preset is None else bars,
+            start_bar=start_bar, track=track, beats_per_bar=fl_bpb,
             overwrite=overwrite, dry_run=dry_run, target=target, formula=formula,
         )
         if isinstance(res, dict):
-            hpf_warn = _mod("flp_builder").hpf_target_warning(target)
+            if res.get("ok"):
+                res["beats_per_bar"] = eff_bpb
+                res["points_preview"] = preview_pts
+            hpf_warn = flp_b.hpf_target_warning(target)
             if hpf_warn:
                 existing = res.get("new_warnings")
                 if not isinstance(existing, list):
@@ -315,18 +281,22 @@ def register(tools: Any) -> None:
         source_path: Annotated[str | None, Field(description="Optional saved `.flp` to add the MIDI tracks to, copy-on-write (never modified). New channels, patterns, Playlist lanes and Mixer inserts go after the existing ones. Omit to compile a new project.")] = None,
         patch_mine_match: Annotated[bool, Field(description="If True, give each part a generator patch from the user's Patch Mine that matches its inferred role (bass, lead, pad…), when one is found; otherwise a default generator. Default False.")] = False,
         split_by_channel: Annotated[bool, Field(description="If True (default), a MIDI track that uses several MIDI channels becomes one instrument per channel.")] = True,
-        assign_mixer_tracks: Annotated[bool, Field(description="If True (default), route each instrument to its own named Mixer insert.")] = True,
+        assign_mixer_tracks: Annotated[bool, Field(description="If True (default), route each instrument to its own named Mixer insert with headroom staging.")] = True,
         overwrite: Annotated[bool, Field(description="If True, replace an existing `output_path`; False (default) refuses.")] = False,
         dry_run: Annotated[bool, Field(description="If True, compile and verify in memory without writing. Default False (write `output_path`).")] = False,
-        auto_graft_factory: Annotated[bool, Field(description="If True (default) and Patch Mine does not supply a patch, automatically graft an installed FL Studio factory `.fst` preset state for stock generators so the compiled `.flp` plays audibly out of the box.")] = True,
+        auto_graft_factory: Annotated[bool, Field(description="If True (default) and Patch Mine does not supply a patch, automatically graft installed FL Studio factory `.fst` presets for stock/orchestral generators so the compiled `.flp` plays audibly out of the box.")] = True,
+        automate_tempo: Annotated[bool, Field(description="If True (default), compile mid-song MIDI tempo changes into a linked `ev 227`/`ev 234` Tempo Automation clip alongside descriptive markers.")] = True,
+        automate_cc: Annotated[bool, Field(description="If True (default), compile MIDI CC7 (Volume) events into linked `channel_volume` automation clips and report extracted CC1/CC11 counts.")] = True,
+        emit_expression_clips: Annotated[bool, Field(description="If True, also emit unlinked automation clips for MIDI CC1 (Mod Wheel) and CC11 (Expression) events (default False, warning instead).")] = False,
+        orchestral_buses: Annotated[bool, Field(description="If True, create and route orchestral section buses (`Strings`, `Brass`, `Woodwinds`, `Percussion`, `Choir` -> Master) automatically (default False).")] = False,
     ) -> dict[str, Any]:
         """Compile a multitrack MIDI file into a round-trip verified FL Studio `.flp` (offline; FL need not run).
 
         Each populated MIDI track (or track/channel pair with `split_by_channel`) becomes a
         Channel Rack instrument with its own pattern (1-based), Playlist lane, role color and
-        optionally Mixer insert; tempo changes, time signature and markers carry over. Open the
-        result in FL or render it with `project_render`. Use `project_flp_build` for
-        hand-written notes instead of a MIDI file.
+        headroom-staged Mixer insert; tempo changes (`automate_tempo`), CC7 volume curves
+        (`automate_cc`), optional orchestral section buses (`orchestral_buses`), odd meters,
+        and markers carry over. Open the result in FL or render it with `project_render`.
         """
         pkg = _pkg()
         compile_midi_to_flp = _mod("midi_to_flp").compile_midi_to_flp
@@ -341,8 +311,16 @@ def register(tools: Any) -> None:
             "overwrite": overwrite,
             "dry_run": dry_run,
         }
-        if not auto_graft_factory or "auto_graft_factory" in inspect.signature(compile_midi_to_flp).parameters:
-            compile_kwargs["auto_graft_factory"] = auto_graft_factory
+        sig_params = inspect.signature(compile_midi_to_flp).parameters
+        for opt_name, opt_val, default_val in (
+            ("auto_graft_factory", auto_graft_factory, True),
+            ("automate_tempo", automate_tempo, True),
+            ("automate_cc", automate_cc, True),
+            ("emit_expression_clips", emit_expression_clips, False),
+            ("orchestral_buses", orchestral_buses, False),
+        ):
+            if opt_val != default_val or opt_name in sig_params:
+                compile_kwargs[opt_name] = opt_val
         res = compile_midi_to_flp(midi_path, output_path, **compile_kwargs)
         if not dry_run and isinstance(res, dict) and res.get("ok"):
             out = res.get("output_path") or res.get("path") or output_path
@@ -359,7 +337,7 @@ def register(tools: Any) -> None:
         include_transitions: Annotated[bool, Field(description="Add tempo-synced riser/impact Audio Clips at transitions (default True).")] = True,
         include_automation: Annotated[bool, Field(description="Add filter-sweep / energy Automation Clips into builds (default True).")] = True,
         assets_dir: Annotated[str | None, Field(description="Folder for generated transition WAVs; default next to the project.")] = None,
-        beats_per_bar: Annotated[float, Field(description="Quarter-note beats per bar (0.25..32, default 4.0).")] = 4.0,
+        beats_per_bar: Annotated[float | None, Field(description="Quarter-note beats per bar (0.25..32). Omit (`None`, default) to auto-derive from the project's `time_signature` (e.g. 3.5 for 7/8, 4.0 for 4/4).")] = None,
         commit: Annotated[bool, Field(description="False (default) previews: the transaction stays open, so `project_tx_preview`/`project_tx_commit`/`project_tx_abort` take its `tx_id`. True writes the arranged `.flp` as a new archived version (restorable with `project_version_rollback`).")] = False,
         reopen: Annotated[bool, Field(description="With `commit=True`, ask FL Studio to reload the arranged file and wait up to 15 s for it to confirm.")] = False,
     ) -> dict[str, Any]:

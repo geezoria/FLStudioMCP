@@ -121,9 +121,9 @@ def register(tools: Any) -> None:
             Field(description="Short human label stored with the resulting version (e.g. 'add drop markers')."),
         ] = "",
         beats_per_bar: Annotated[
-            float,
-            Field(description="Beats per bar used to convert bar positions in queued ops to ticks (default 4.0)."),
-        ] = 4.0,
+            float | None,
+            Field(description="Quarter-note beats per bar used to convert bar positions in queued ops to ticks. Omit (`None`, default) to auto-derive from the target `.flp`'s `time_signature` (e.g. 3.5 for 7/8, 4.0 for 4/4)."),
+        ] = None,
     ) -> dict[str, Any]:
         """Start an offline, versioned edit transaction on a saved `.flp` and return its `tx_id`.
 
@@ -156,6 +156,7 @@ def register(tools: Any) -> None:
                 "replace_clips",
                 "add_markers",
                 "set_track_names",
+                "set_mixer_tracks",
                 "graft_channel",
                 "graft_mixer_chain",
                 "add_automation_clip",
@@ -168,23 +169,33 @@ def register(tools: Any) -> None:
                 "replace_sample",
             ],
             Field(description=(
-                "Edit to queue: set_tempo {tempo BPM 10..999}; set_metadata {title, author, genre}; "
-                "add_channels {channels}; add_patterns {patterns, 1-based index}; add_placements / "
-                "replace_clips {placements}; add_markers {markers}; set_track_names {track_names}; "
-                "graft_channel {patch_path|patch_graft, name?, mixer_track?, color?}; graft_mixer_chain "
-                "{mixer_track, patch_path|patch_graft, source_mixer_track?}; add_automation_clip {points "
-                "or curve_preset/curve_params/bars, name?, track?, start_bar?, target?, formula?}; "
-                "move_clips {delta_bars?, target_track?|delta_tracks?, filters}; delete_clips "
-                "{filters}; duplicate_section {start_bar, end_bar, dest_bar, repeats?, include_markers?, "
-                "track?}; replace_pattern_notes {pattern, notes, name?}; transpose_pattern {pattern, "
-                "semitones, channel?}; set_mixer_routing {mixer_track, routes [{to|dst, enabled?, level?, "
-                "sidechain?}], replace?} or {routes [{src, dst, ...}]}; replace_sample {channel, sample_path}. "
+                "Edit to queue: set_tempo {tempo: 140}; set_metadata {title, author?, genre?}; "
+                "add_channels {channels: [{name, kind, plugin?, sample_path?, mixer_track?}]}; "
+                "add_patterns {patterns: [{index: 2, name?, notes: [...]}]}; add_placements / replace_clips "
+                "{placements: [{pattern: 1, track: 1, start_bar: 1, length_bars: 4}]}; add_markers "
+                "{markers: [{name: 'Drop', bar: 9}]}; set_track_names {track_names: {'1': 'Drums'}}; "
+                "set_mixer_tracks {mixer_tracks: {'1': 'Kick', '2': {name: 'Bass', volume_db: -6, pan: 0, stereo_sep: 0}}}; "
+                "graft_channel {patch_path|patch_graft|patch_id, patch_channel_index|channel_index?, name?, mixer_track?, color?, allow_newer?}; "
+                "graft_mixer_chain {mixer_track: 1, patch_path|patch_graft, source_mixer_track?, allow_newer?}; "
+                "add_automation_clip {name, points|curve_preset, curve_params?, bars?, track?, start_bar?, target?, formula?}; "
+                "move_clips {delta_bars: 4, pattern?: 1, track?: 1}; delete_clips {pattern?: 1, start_bar_min?: 5}; "
+                "duplicate_section {start_bar: 1, end_bar: 5, dest_bar: 5, repeats?: 1, include_markers?: True}; "
+                "replace_pattern_notes {pattern: 1, notes: [...], name?}; transpose_pattern {pattern: 1, semitones: 2, channel?}; "
+                "set_mixer_routing {mixer_track: 1, routes: [{to: 2, level?: 0.8, sidechain?: False}], replace?} or {routes: [{src, dst, ...}]}; "
+                "replace_sample {channel: 0, sample_path: 'C:/kick.wav'}. "
                 "Clip filters: arrangement_index?, pattern?, channel?, track?, start_bar_min?, start_bar_max?, clip_indices?."
             )),
         ],
         payload: Annotated[
             dict[str, Any],
-            Field(description="Fields for `op`, using the same shapes as `project_flp_build` / `project_flp_arrange` (e.g. {'tempo': 140} or {'placements': [{'pattern': 1, 'track': 1, 'start_bar': 1, 'length_bars': 4}]})."),
+            Field(description=(
+                "Fields for `op`. Examples: set_tempo {'tempo': 132}; set_mixer_tracks "
+                "{'mixer_tracks': {'1': {'name': 'Strings', 'volume_db': -6.0, 'pan': -0.2}}}; "
+                "graft_channel {'patch_id': 7, 'name': 'Lead', 'mixer_track': 3} or "
+                "{'patch_path': 'proj.flp', 'channel_index': 2}; set_mixer_routing "
+                "{'mixer_track': 1, 'routes': [{'to': 2, 'sidechain': True}]}; "
+                "add_automation_clip {'name': 'Duck', 'curve_preset': 'sidechain_duck', 'bars': 4, 'track': 3, 'start_bar': 1, 'target': {'kind': 'mixer_volume', 'track': 2}}."
+            )),
         ],
     ) -> dict[str, Any]:
         """Validate and queue one edit in an open FLP transaction (nothing is written until `project_tx_commit`).

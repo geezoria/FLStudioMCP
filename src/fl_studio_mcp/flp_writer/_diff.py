@@ -24,7 +24,10 @@ def _scan_project(data: bytes) -> dict[str, Any]:
     """One pass over the raw events for what `flp_parser._inspect` doesn't decode."""
     parser = _pkg().flp_parser
     version: tuple[int, ...] = ()
-    time_sig: dict[str, int | None] = {"numerator": None, "denominator": None}
+    in_project_header = True
+    ts_num: int | None = None
+    ts_den: int | None = None
+    ts_mode: int | None = None
     patterns: dict[int, bytearray] = {}
     cur_pattern: int | None = None
     mixer: list[list[dict[str, Any]]] = []
@@ -58,10 +61,16 @@ def _scan_project(data: bytes) -> dict[str, Any]:
 
     for key, payload, raw in parser._iter_raw_events(memoryview(data)[22:]):
         events[(key, hashlib.blake2b(raw, digest_size=12).digest())] += 1
+        if key in (64, 65, 99, 236):
+            in_project_header = False
         if key == 199 and not version:
             version = tuple(int(v) for v in re.findall(r"\d+", parser._string(payload, False))[:3])
-        elif key in (17, 18) and time_sig["numerator" if key == 17 else "denominator"] is None:
-            time_sig["numerator" if key == 17 else "denominator"] = int.from_bytes(payload, "little")
+        elif in_project_header and key == 17 and ts_num is None:
+            ts_num = int.from_bytes(payload, "little")
+        elif in_project_header and key == 18 and ts_den is None:
+            ts_den = int.from_bytes(payload, "little")
+        elif in_project_header and key == 35 and ts_mode is None:
+            ts_mode = int.from_bytes(payload, "little")
         if key == 65:
             cur_pattern = int.from_bytes(payload, "little")
             patterns.setdefault(cur_pattern, bytearray())
@@ -90,6 +99,10 @@ def _scan_project(data: bytes) -> dict[str, Any]:
             elif key == 98:
                 _flush_slot(int.from_bytes(payload, "little"))
     _flush_slot()
+    resolved_ts = parser._resolve_header_time_signature(ts_num, ts_den, ts_mode)
+    time_sig: dict[str, int | None] = (
+        resolved_ts if resolved_ts is not None else {"numerator": None, "denominator": None}
+    )
     return {
         "version": version,
         "time_signature": time_sig,

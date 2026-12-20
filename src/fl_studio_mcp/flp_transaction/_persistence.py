@@ -224,6 +224,18 @@ def _hide_on_windows(path: Path) -> None:
         pass
 
 
+def _is_file_read_only(path: Path) -> bool:
+    from .. import flp_builder as _fb
+
+    return bool(_fb.is_file_read_only(path))
+
+
+def _read_only_hint(path: Path) -> str:
+    from .. import flp_builder as _fb
+
+    return str(_fb.read_only_hint(path))
+
+
 def _project_file(project_path: str | Path) -> Path:
     p = Path(project_path).expanduser().resolve()
     if p.suffix.lower() != ".flp":

@@ -36,7 +36,148 @@ _DYNAMIC_FL_VERSION = "26.2.0.5858"
 _DYNAMIC_FL_BUILD = 5858
 _DEFAULT_CLIP_STRIDE = 80
 _DEFAULT_PPQ = 96
+_VALID_FL_PPQS: tuple[int, ...] = (24, 48, 72, 96, 120, 144, 168, 192, 384, 768, 960)
 _DEFAULT_CHANNEL_COLOR_BGR = 0x006A645C  # neutral FL gray-blue
+
+
+def fl_clock_scale(data: bytes) -> float:
+    """Return FL Studio's ticks-per-quarter / `FLhd.ppq` multiplier (`ev_18 / 4.0`).
+
+    Verified empirically on real `FL64.exe -R` (FL Studio 2026): FL stores `FLhd.ppq`
+    as pulses per denominator beat (`ev 18`), so `1 quarter note = ppq * (ev_18 / 4.0)`
+    ticks. Returns `1.0` when `ev 18` is absent or equals `4`.
+    """
+    if len(data) < 22 or data[:4] != b"FLhd" or data[14:18] != b"FLdt":
+        return 1.0
+    dt_len = struct.unpack_from("<I", data, 18)[0]
+    body = memoryview(data)[22 : 22 + min(dt_len, len(data) - 22)]
+    for key, payload, _ in flp_parser._iter_raw_events(body):
+        if key in (64, 65, 99, 236):
+            break
+        if key == 18:
+            val = int.from_bytes(payload, "little")
+            return float(val) / 4.0 if val > 0 else 1.0
+    return 1.0
+
+
+def effective_quarter_ppq(data: bytes) -> float:
+    """Return effective ticks per quarter note (`FLhd.ppq * fl_clock_scale(data)`)."""
+    if len(data) < 22 or data[:4] != b"FLhd":
+        return float(_DEFAULT_PPQ)
+    ppq = struct.unpack_from("<H", data, 12)[0]
+    if not ppq:
+        return float(_DEFAULT_PPQ)
+    return float(ppq) * fl_clock_scale(data)
+
+
+def effective_time_signature(info: dict[str, Any]) -> tuple[int, int] | None:
+    """Resolve the effective `(numerator, denominator)` from header `time_signature` or a bar-0 marker."""
+    ts = info.get("time_signature")
+    hdr_pair: tuple[int, int] | None = None
+    if (
+        isinstance(ts, dict)
+        and isinstance(ts.get("numerator"), int)
+        and isinstance(ts.get("denominator"), int)
+        and ts["numerator"] > 0
+        and ts["denominator"] > 0
+    ):
+        hdr_pair = (int(ts["numerator"]), int(ts["denominator"]))
+
+    marker_pair: tuple[int, int] | None = None
+    arrs = info.get("arrangements") or ()
+    if isinstance(arrs, list) and arrs and isinstance(arrs[0], dict):
+        for m in arrs[0].get("markers") or ():
+            if (
+                isinstance(m, dict)
+                and int(m.get("position_ticks", -1)) == 0
+                and isinstance(m.get("numerator"), int)
+                and isinstance(m.get("denominator"), int)
+                and m["numerator"] > 0
+                and m["denominator"] > 0
+            ):
+                marker_pair = (int(m["numerator"]), int(m["denominator"]))
+                break
+
+    if marker_pair is not None and (hdr_pair is None or hdr_pair == (4, 4)):
+        return marker_pair
+    return hdr_pair
+
+
+def derive_beats_per_bar(info: dict[str, Any], *, default: float = 4.0) -> float:
+    """Derive quarter-note `beats_per_bar = num * (4.0 / den)` from an inspected FLP dict."""
+    pair = effective_time_signature(info)
+    if pair is None:
+        return float(default)
+    num, den = pair
+    derived = float(num) * 4.0 / float(den)
+    if math.isfinite(derived) and 0.25 <= derived <= 32.0:
+        return derived
+    return float(default)
+
+
+def _scale_ev234_spec_for_clock(
+    spec: dict[str, Any],
+    *,
+    beats_per_bar: float,
+    clock_scale: float,
+) -> tuple[dict[str, Any], float]:
+    """Scale `automation_clip` beat coordinates from quarter notes into FL's `ev 18` beat unit."""
+    eff_bpb = float(spec.get("beats_per_bar", beats_per_bar))
+    if abs(clock_scale - 1.0) < 1e-9:
+        return spec, eff_bpb
+    scaled_bpb = eff_bpb * clock_scale
+    scaled_spec = dict(spec)
+    raw_points = spec.get("points")
+    if isinstance(raw_points, list):
+        new_points: list[Any] = []
+        for pt in raw_points:
+            if not isinstance(pt, dict):
+                new_points.append(pt)
+                continue
+            p = dict(pt)
+            if p.get("delta_beats") is not None:
+                p["delta_beats"] = float(p["delta_beats"]) * clock_scale
+            elif p.get("position_beats") is not None:
+                p["position_beats"] = float(p["position_beats"]) * clock_scale
+            new_points.append(p)
+        scaled_spec["points"] = new_points
+    return scaled_spec, scaled_bpb
+
+
+def _rescale_ev234_envelopes_in_body(body: bytes, factor: float) -> bytes:
+    """Rescale every `ev 234` automation envelope's `delta_beats` in `body` by `factor`."""
+    if abs(factor - 1.0) < 1e-9:
+        return body
+    from . import flp_automation
+
+    enc = flp_writer._encode_event
+    out = bytearray()
+    for key, payload, raw in flp_parser._iter_raw_events(memoryview(body)):
+        if key == 234:
+            try:
+                dec = flp_automation.decode_automation_envelope(bytes(payload))
+                pts = [
+                    {
+                        "delta_beats": float(p["delta_beats"]) * factor,
+                        "value": p["value"],
+                        "tension": p["tension"],
+                        "mode_code": p["mode_code"],
+                        "tension_sign": p["tension_sign"],
+                        **({"reserved": p["reserved"]} if "reserved" in p else {}),
+                    }
+                    for p in dec["points"]
+                ]
+                re_encoded = flp_automation.encode_automation_envelope(
+                    pts,
+                    raw_header=dec["raw_header"],
+                    raw_tail=dec["raw_tail"],
+                )
+                out.extend(enc(234, re_encoded))
+                continue
+            except ValueError:
+                pass
+        out.extend(bytes(raw))
+    return bytes(out)
 
 
 def default_target_version(*, dynamic: bool = False) -> tuple[int, int, int]:
@@ -189,30 +330,103 @@ def _encode_grafted_channel(
     *,
     unicode: bool,
     target_version: tuple[int, ...] | None = None,
+    allow_version_bump: bool = False,
+    version_bumped: list[bool] | None = None,
     warnings_out: list[str] | None = None,
 ) -> bytes:
-    """A channel carrying a Patch Mine plugin state (`patch_path` or `patch_graft`)."""
+    """A channel carrying a Patch Mine plugin state (`patch_path`, `patch_id`, or `patch_graft`)."""
     from . import patch_mine  # lazy: patch_mine imports this module back
 
     graft = spec.get("patch_graft")
-    if graft is None:
-        patch_path = spec.get("patch_path")
+    patch_id = spec.get("patch_id")
+    patch_path = spec.get("patch_path")
+    allow_newer = bool(spec.get("allow_newer", False))
+    explicit_tv = spec.get("target_version")
+    eff_target = (
+        explicit_tv
+        if explicit_tv is not None
+        else (target_version if target_version is not None else patch_mine.DEFAULT_TARGET_VERSION)
+    )
+    dynamic_cap = (26, 99, 99)
+
+    if graft is not None and (patch_path is not None or patch_id is not None):
+        raise ValueError("Channel spec accepts only one of 'patch_graft', 'patch_path', or 'patch_id'")
+    if patch_path is not None and patch_id is not None:
+        raise ValueError("Channel spec accepts only one of 'patch_path' or 'patch_id'")
+
+    if graft is None and patch_id is not None:
+        if isinstance(patch_id, bool) or not isinstance(patch_id, int) or patch_id < 1:
+            raise ValueError(f"patch_id must be a positive integer, got {patch_id!r}")
+        try:
+            graft = patch_mine.get_patch_graft(
+                patch_id,
+                target_version=eff_target,
+                allow_newer=allow_newer,
+            )
+        except ValueError as exc:
+            if (
+                allow_version_bump
+                and explicit_tv is None
+                and not allow_newer
+                and "newer than the target fl" in str(exc).lower()
+            ):
+                graft = patch_mine.get_patch_graft(
+                    patch_id,
+                    target_version=dynamic_cap,
+                    allow_newer=False,
+                )
+                if version_bumped is not None:
+                    version_bumped.append(True)
+            else:
+                raise
+        if graft.get("kind") == "mixer":
+            raise ValueError(
+                f"patch_id {patch_id} is a mixer chain, not a generator channel; pass it in mixer_chains"
+            )
+    elif graft is None:
         if not isinstance(patch_path, (str, os.PathLike)) or not str(patch_path).strip():
             raise ValueError("patch_path must be a path to a generator .fst or an .flp")
-        channel_index = spec.get("patch_channel_index", 0)
+        raw_pci = spec.get("patch_channel_index")
+        raw_ci = spec.get("channel_index")
+        if raw_pci is not None and raw_ci is not None and raw_pci != raw_ci:
+            raise ValueError(
+                f"Conflicting patch_channel_index ({raw_pci!r}) and channel_index ({raw_ci!r})"
+            )
+        channel_index = raw_pci if raw_pci is not None else (0 if raw_ci is None else raw_ci)
         if isinstance(channel_index, bool) or not isinstance(channel_index, int) or channel_index < 0:
             raise ValueError(f"patch_channel_index must be an integer >= 0, got {channel_index!r}")
-        eff_target = spec.get("target_version")
-        if eff_target is None:
-            eff_target = target_version if target_version is not None else patch_mine.DEFAULT_TARGET_VERSION
-        graft = patch_mine.extract_channel_graft(
-            patch_path,
-            channel_index=channel_index,
-            target_version=eff_target,
-            allow_newer=bool(spec.get("allow_newer", False)),
-        )
+        try:
+            graft = patch_mine.extract_channel_graft(
+                patch_path,
+                channel_index=channel_index,
+                target_version=eff_target,
+                allow_newer=allow_newer,
+            )
+        except ValueError as exc:
+            if (
+                allow_version_bump
+                and explicit_tv is None
+                and not allow_newer
+                and "newer than the target fl" in str(exc).lower()
+            ):
+                graft = patch_mine.extract_channel_graft(
+                    patch_path,
+                    channel_index=channel_index,
+                    target_version=dynamic_cap,
+                    allow_newer=False,
+                )
+                if version_bumped is not None:
+                    version_bumped.append(True)
+            else:
+                raise
     elif not isinstance(graft, dict):
         raise ValueError("patch_graft must be an extract_channel_graft result object")
+    else:
+        src_ver_str = graft.get("source_version")
+        if allow_version_bump and version_bumped is not None and src_ver_str:
+            src_v = patch_mine._version_tuple(src_ver_str)
+            if src_v > default_target_version(dynamic=False) and src_v <= dynamic_cap:
+                version_bumped.append(True)
     if warnings_out is not None:
         for w in graft.get("warnings") or ():
             if isinstance(w, str) and w and w not in warnings_out:
@@ -301,7 +515,11 @@ def _collect_automation_links(
     for offset, spec in enumerate(ch_specs):
         if not isinstance(spec, dict):
             continue
-        if spec.get("patch_path") is not None or spec.get("patch_graft") is not None:
+        if (
+            spec.get("patch_path") is not None
+            or spec.get("patch_graft") is not None
+            or spec.get("patch_id") is not None
+        ):
             continue
         kind = str(spec.get("kind", "sampler")).strip().lower()
         if kind not in ("automation_clip", "automation"):
@@ -333,27 +551,39 @@ def _encode_channel_events(
     *,
     unicode: bool = True,
     beats_per_bar: float = 4.0,
+    clock_scale: float = 1.0,
     target_version: tuple[int, ...] | None = None,
     auto_graft_factory: bool = False,
     allow_version_bump: bool = False,
     version_bumped: list[bool] | None = None,
     warnings_out: list[str] | None = None,
 ) -> bytes:
-    if spec.get("patch_path") is not None or spec.get("patch_graft") is not None:
+    if (
+        spec.get("patch_path") is not None
+        or spec.get("patch_graft") is not None
+        or spec.get("patch_id") is not None
+    ):
         return _encode_grafted_channel(
             index,
             spec,
             unicode=unicode,
             target_version=target_version,
+            allow_version_bump=allow_version_bump,
+            version_bumped=version_bumped,
             warnings_out=warnings_out,
         )
     kind = str(spec.get("kind", "sampler")).strip().lower()
     if kind in ("automation_clip", "automation"):
         from . import flp_automation  # lazy: flp_automation imports this module back
 
-        points = flp_automation.resolve_automation_points(
+        scaled_spec, eff_bpb = _scale_ev234_spec_for_clock(
             spec,
-            beats_per_bar=float(spec.get("beats_per_bar", beats_per_bar)),
+            beats_per_bar=beats_per_bar,
+            clock_scale=clock_scale,
+        )
+        points = flp_automation.resolve_automation_points(
+            scaled_spec,
+            beats_per_bar=eff_bpb,
         )
         target = spec.get("target")
         if target is not None:
@@ -376,7 +606,7 @@ def _encode_channel_events(
             str(spec.get("name") or ""),
             points,
             color=spec.get("color"),
-            beats_per_bar=float(spec.get("beats_per_bar", beats_per_bar)),
+            beats_per_bar=eff_bpb,
             unicode=unicode,
         )
     if kind not in _CHANNEL_KIND_TO_TYPE:
@@ -1327,6 +1557,87 @@ def _apply_mixer_chains(
     return bytes(out)
 
 
+def _apply_mixer_track_names(
+    body: bytes,
+    mt_names: dict[int, str],
+    *,
+    unicode: bool,
+) -> bytes:
+    """Update or insert `ev 204` mixer track labels immediately before each targeted `ev 236`."""
+    if not mt_names:
+        return body
+    enc = flp_writer._encode_event
+    s_enc = flp_writer._encode_string
+    events = list(flp_parser._iter_raw_events(memoryview(body)))
+    track_pos = [i for i, (k, _, _) in enumerate(events) if k == 236]
+    if not track_pos:
+        raise ValueError("Project has no mixer tracks (ev 236) to rename")
+    total_tracks = len(track_pos)
+    _PRE_HEADER_KEYS = frozenset({42, 95, 149, 204})
+
+    replace_at: dict[int, bytes] = {}
+    insert_before: dict[int, bytes] = {}
+    for track_idx, label in mt_names.items():
+        if track_idx < 0 or track_idx >= total_tracks:
+            raise ValueError(
+                f"mixer_tracks index {track_idx} out of range (project has {total_tracks} mixer tracks)"
+            )
+        if total_tracks >= 3 and track_idx == total_tracks - 1:
+            raise ValueError(
+                f"mixer_tracks index {track_idx} targets FL Studio's hidden Current track; "
+                f"choose 0..{total_tracks - 2}"
+            )
+        pos = track_pos[track_idx]
+        lo = (track_pos[track_idx - 1] + 1) if track_idx > 0 else 0
+        ev204_idx: int | None = None
+        for j in range(pos - 1, lo - 1, -1):
+            k = events[j][0]
+            if k == 204:
+                ev204_idx = j
+                break
+            if k not in _PRE_HEADER_KEYS:
+                break
+        encoded = enc(204, s_enc(str(label), unicode))
+        if ev204_idx is not None:
+            replace_at[ev204_idx] = encoded
+        else:
+            insert_before[pos] = encoded
+
+    out = bytearray()
+    for i, (_, _, raw_ev) in enumerate(events):
+        if i in insert_before:
+            out.extend(insert_before[i])
+        out.extend(replace_at[i] if i in replace_at else bytes(raw_ev))
+    return bytes(out)
+
+
+def _resolve_header_clock(
+    quarter_ppq: int,
+    ts_num: int,
+    ts_den: int,
+) -> tuple[int, int, int, float, bool]:
+    """Resolve `(hdr_ppq, hdr_ts_num, hdr_ts_den, clock_scale, emit_bar0_ts_marker)`.
+
+    FL Studio's binary engine rescales its internal PPQ clock by `ev_18 / 4` (`1 quarter note =
+    FLhd.ppq * (ev_18 / 4)` ticks). To keep 1 quarter note == `quarter_ppq` ticks and render at
+    exact `1.000x` speed in FL64/OsxFL while keeping header `ev 17/18` equal to `(ts_num, ts_den)`:
+    - When `ts_den == 4`, `hdr_ppq = quarter_ppq`, `clock_scale = 1.0`.
+    - When `ts_den != 4` and `quarter_ppq * 4 // ts_den` is a valid FL PPQ (e.g., `96 -> 48` for `/8`,
+      `96 -> 24` for `/16`, `96 -> 192` for `/2`), set `hdr_ppq = quarter_ppq * 4 // ts_den` and
+      `clock_scale = ts_den / 4.0`.
+    - Otherwise fall back to header `4/4` (`ev 17 = 4, ev 18 = 4, clock_scale = 1.0`) and emit a
+      bar-0 time-signature marker (`ev 148 = 0x08000000, ev 33 = ts_num, ev 34 = ts_den`).
+    """
+    if ts_den == 4:
+        return quarter_ppq, ts_num, 4, 1.0, False
+    scaled_num = quarter_ppq * 4
+    if scaled_num % ts_den == 0:
+        cand_ppq = scaled_num // ts_den
+        if cand_ppq in _VALID_FL_PPQS:
+            return cand_ppq, ts_num, ts_den, float(ts_den) / 4.0, False
+    return quarter_ppq, 4, 4, 1.0, True
+
+
 def _build_fresh_flp_bytes(
     *,
     tempo: float = 128.0,
@@ -1355,25 +1666,61 @@ def _build_fresh_flp_bytes(
     """
     if not math.isfinite(tempo) or not 10.0 <= tempo <= 999.0:
         raise ValueError("tempo must be finite and between 10 and 999 BPM")
-    if ppq not in (24, 48, 72, 96, 120, 144, 168, 192, 384, 768, 960):
+    if ppq not in _VALID_FL_PPQS:
         raise ValueError(f"Unsupported PPQ {ppq}; standard FL values are 96, 192, 384, etc.")
 
     enc = flp_writer._encode_event
     s_enc = flp_writer._encode_string
     body = bytearray()
 
-    # 1. Resolve format version and encode channels (allowing FL 25+/26+ factory graft bump on fresh builds).
+    # 1. Resolve format version, clock law, and mixer ceiling upfront before emitting header/channels.
     from . import patch_mine
 
     chains = _resolve_mixer_chains(mixer_chains)
     slot_counts = {track: patch_mine._required_slots(graft["slots"]) for track, graft in chains.items()}
     dynamic = any(count > patch_mine._LEGACY_MAX_SLOTS for count in slot_counts.values())
+    if not dynamic:
+        for graft in chains.values():
+            sv = patch_mine._version_tuple(graft.get("source_version"))
+            if sv > default_target_version(dynamic=False) and sv <= (26, 99, 99):
+                dynamic = True
+                break
+
+    ch_specs = list(channels) if channels else [{"name": "Sampler", "kind": "sampler", "mixer_track": 1}]
+    mixer_map, mixer_params = _parse_mixer_tracks_spec(mixer_tracks)
+    used_insert = 0
+    for ch in ch_specs:
+        mt = ch.get("mixer_track")
+        if mt is not None and not isinstance(mt, bool):
+            mt_i = int(mt)
+            if mt_i > used_insert:
+                used_insert = mt_i
+    if chains:
+        used_insert = max(used_insert, max(chains))
+    if mixer_routes is not None:
+        if not isinstance(mixer_routes, list):
+            raise ValueError("mixer_routes must be a list of route dicts")
+        for route in mixer_routes:
+            if isinstance(route, dict):
+                for key in ("src", "dst"):
+                    val = route.get(key)
+                    if isinstance(val, int) and not isinstance(val, bool) and 1 <= val <= 500:
+                        if val > used_insert:
+                            used_insert = val
+    for idx in (*mixer_map, *mixer_params):
+        if idx > used_insert:
+            used_insert = idx
+    if used_insert > 125:
+        dynamic = True
+
     target_version = default_target_version(dynamic=dynamic)
     song_mode = 1 if placements else 0
     beats_per_bar, ts_num, ts_den = resolve_time_signature(beats_per_bar, time_sig_num, time_sig_den)
+    hdr_ppq, hdr_ts_num, hdr_ts_den, clock_scale, emit_bar0_ts_marker = _resolve_header_clock(
+        ppq, ts_num, ts_den,
+    )
 
-    # 2. Channels (ensure at least one Sampler channel if none specified).
-    ch_specs = list(channels) if channels else [{"name": "Sampler", "kind": "sampler", "mixer_track": 1}]
+    # 2. Channels (allowing FL 25+/26+ auto-bump for both factory and user patch_path/patch_id grafts).
     channel_buf = bytearray()
     version_bumped: list[bool] = []
     for idx, ch in enumerate(ch_specs):
@@ -1382,6 +1729,7 @@ def _build_fresh_flp_bytes(
             ch,
             unicode=True,
             beats_per_bar=beats_per_bar,
+            clock_scale=clock_scale,
             target_version=target_version,
             auto_graft_factory=auto_graft_factory,
             allow_version_bump=True,
@@ -1390,6 +1738,7 @@ def _build_fresh_flp_bytes(
         ))
     if version_bumped:
         dynamic = True
+        target_version = default_target_version(dynamic=True)
 
     # Emit header metadata events (FL 24.2–26 UTF-16LE unicode mode, matching Empty.flp).
     version = _DYNAMIC_FL_VERSION if dynamic else _DEFAULT_FL_VERSION
@@ -1404,8 +1753,8 @@ def _build_fresh_flp_bytes(
     body.extend(enc(9, song_mode))                                       # FL_LoopActive (1 = Song mode)
     body.extend(enc(11, 0))                                              # FL_Shuffle
     body.extend(enc(80, 0))                                              # FL_MainPitch
-    body.extend(enc(17, ts_num))                                         # FL_TimeSigNum
-    body.extend(enc(18, ts_den))                                         # FL_TimeSigDen
+    body.extend(enc(17, hdr_ts_num))                                     # FL_TimeSigNum
+    body.extend(enc(18, hdr_ts_den))                                     # FL_TimeSigDen
     body.extend(enc(35, 1))
     body.extend(enc(23, 0))
     body.extend(enc(44, 1))
@@ -1423,7 +1772,7 @@ def _build_fresh_flp_bytes(
     body.extend(enc(216, b""))
     body.extend(channel_buf)
 
-    # 3. Patterns + binary 24-byte notes.
+    # 3. Patterns + binary 24-byte notes (in quarter-note `ppq` ticks; matches `hdr_ppq * clock_scale`).
     norm_patterns = _normalize_pattern_specs(patterns)
     for pat in norm_patterns:
         body.extend(_encode_pattern_events(pat, ppq=ppq, beats_per_bar=beats_per_bar, unicode=True))
@@ -1460,7 +1809,7 @@ def _build_fresh_flp_bytes(
                         track=lane,
                         position_ticks=c["position_ticks"],
                         length_ticks=c["length_ticks"],
-                        ppq=ppq,
+                        ppq=hdr_ppq,
                     )
                 )
             else:
@@ -1486,6 +1835,16 @@ def _build_fresh_flp_bytes(
         body.extend(enc(43, 0))
 
     expanded_markers = flp_writer._expand_markers(markers, ppq, beats_per_bar)
+    if emit_bar0_ts_marker:
+        has_bar0_ts = any(
+            m["position_ticks"] == 0 and ("numerator" in m or "denominator" in m)
+            for m in expanded_markers
+        )
+        if not has_bar0_ts:
+            expanded_markers = [
+                {"name": f"{ts_num}/{ts_den}", "position_ticks": 0, "numerator": ts_num, "denominator": ts_den},
+                *expanded_markers,
+            ]
     if expanded_markers:
         body.extend(flp_writer._build_marker_events(expanded_markers, unicode=True))
 
@@ -1497,30 +1856,9 @@ def _build_fresh_flp_bytes(
     body.extend(enc(31, 0))
     body.extend(enc(38, 1))
 
-    # 5. Mixer track definitions (Master + inserts + Current, matching FL 24.2–26 Empty.flp).
-    max_insert = 16
-    for ch in ch_specs:
-        mt = ch.get("mixer_track")
-        if mt is not None and not isinstance(mt, bool):
-            mt_i = int(mt)
-            if mt_i > max_insert:
-                max_insert = mt_i
-    if chains:
-        max_insert = max(max_insert, max(chains))
-    if mixer_routes is not None:
-        if not isinstance(mixer_routes, list):
-            raise ValueError("mixer_routes must be a list of route dicts")
-        for route in mixer_routes:
-            if isinstance(route, dict):
-                for key in ("src", "dst"):
-                    val = route.get(key)
-                    if isinstance(val, int) and not isinstance(val, bool) and 1 <= val <= 500:
-                        if val > max_insert:
-                            max_insert = val
-    mixer_map, mixer_params = _parse_mixer_tracks_spec(mixer_tracks)
-    for idx in (*mixer_map, *mixer_params):
-        if idx > max_insert:
-            max_insert = idx
+    # 5. Mixer track definitions (Master + inserts + Current, with >= 8 spare bus inserts).
+    insert_ceiling = 500 if dynamic else 125
+    max_insert = max(16, min(insert_ceiling, used_insert + 8))
     total_mixer = max_insert + 2  # Master (0) + inserts (1..max_insert) + Current (max_insert + 1)
     body.extend(enc(103, total_mixer))
     for idx in range(total_mixer):
@@ -1570,7 +1908,7 @@ def _build_fresh_flp_bytes(
 
         body_bytes = flp_routing.apply_mixer_routing(body_bytes, mixer_routes)
 
-    header = b"FLhd" + struct.pack("<IHHH", 6, 0, len(ch_specs), ppq)
+    header = b"FLhd" + struct.pack("<IHHH", 6, 0, len(ch_specs), hdr_ppq)
     return header + b"FLdt" + struct.pack("<I", len(body_bytes)) + body_bytes
 
 
@@ -1606,9 +1944,31 @@ def _patch_existing_flp_bytes(
     if tempo is not None and (not math.isfinite(tempo) or not 10.0 <= tempo <= 999.0):
         raise ValueError("tempo must be finite and between 10 and 999 BPM")
     inspected = flp_parser._inspect(source_bytes)
-    ppq = int(inspected["ppq"])
+    src_hdr_ppq = int(inspected["ppq"])
+    src_clock_scale = fl_clock_scale(source_bytes)
+    quarter_ppq = max(1, int(round(src_hdr_ppq * src_clock_scale)))
+    dst_hdr_ppq = src_hdr_ppq
+    dst_clock_scale = src_clock_scale
+    hdr_ts_override: tuple[int, int] | None = None
+    bar0_ts_marker: dict[str, Any] | None = None
+    if time_signature is not None:
+        new_num, new_den = time_signature
+        cand_ppq, hdr_n, hdr_d, new_scale, need_marker = _resolve_header_clock(
+            quarter_ppq, new_num, new_den,
+        )
+        dst_hdr_ppq = cand_ppq
+        dst_clock_scale = new_scale
+        hdr_ts_override = (hdr_n, hdr_d)
+        if need_marker:
+            bar0_ts_marker = {
+                "name": f"{new_num}/{new_den}",
+                "position_ticks": 0,
+                "numerator": new_num,
+                "denominator": new_den,
+            }
+
     version_str = inspected.get("fl_version") or ""
-    version = tuple(int(v) for v in __import__("re").findall(r"\d+", version_str)[:3])
+    version = tuple(int(v) for v in re.findall(r"\d+", version_str)[:3])
     unicode = version >= (11, 5)
     enc = flp_writer._encode_event
     s_enc = flp_writer._encode_string
@@ -1620,7 +1980,7 @@ def _patch_existing_flp_bytes(
     norm_patterns = _normalize_pattern_specs(patterns, existing_indices=existing_pat_ids)
     extra_patterns = [p for p in norm_patterns if int(p["index"]) not in existing_pat_ids]
     replacements = _normalize_pattern_replacements(
-        replace_patterns, existing_pat_ids, ppq=ppq, beats_per_bar=beats_per_bar,
+        replace_patterns, existing_pat_ids, ppq=quarter_ppq, beats_per_bar=beats_per_bar,
     )
 
     # Rebuild body: replace tempo/metadata if provided, insert new channels after last channel,
@@ -1647,12 +2007,13 @@ def _patch_existing_flp_bytes(
             for offset, ch in enumerate(extra_channels):
                 new_body.extend(_encode_channel_events(
                     existing_ch_count + offset, ch, unicode=unicode,
-                    beats_per_bar=beats_per_bar, target_version=version or None,
+                    beats_per_bar=beats_per_bar, clock_scale=dst_clock_scale,
+                    target_version=version or None,
                     auto_graft_factory=auto_graft_factory,
                     warnings_out=warnings_out,
                 ))
             for pat in extra_patterns:
-                new_body.extend(_encode_pattern_events(pat, ppq=ppq, beats_per_bar=beats_per_bar, unicode=unicode))
+                new_body.extend(_encode_pattern_events(pat, ppq=quarter_ppq, beats_per_bar=beats_per_bar, unicode=unicode))
 
         if key == 156 and tempo is not None:
             new_body.extend(enc(156, int(round(tempo * 1000.0))))
@@ -1671,12 +2032,13 @@ def _patch_existing_flp_bytes(
         for offset, ch in enumerate(extra_channels):
             new_body.extend(_encode_channel_events(
                 existing_ch_count + offset, ch, unicode=unicode,
-                beats_per_bar=beats_per_bar, target_version=version or None,
+                beats_per_bar=beats_per_bar, clock_scale=dst_clock_scale,
+                target_version=version or None,
                 auto_graft_factory=auto_graft_factory,
                 warnings_out=warnings_out,
             ))
         for pat in extra_patterns:
-            new_body.extend(_encode_pattern_events(pat, ppq=ppq, beats_per_bar=beats_per_bar, unicode=unicode))
+            new_body.extend(_encode_pattern_events(pat, ppq=quarter_ppq, beats_per_bar=beats_per_bar, unicode=unicode))
 
     # Prepend tempo/meta right after version event if they weren't already present.
     prefix_extra = bytearray()
@@ -1703,19 +2065,38 @@ def _patch_existing_flp_bytes(
         new_body = bytearray(flp_writer._replace_pattern_body(
             bytes(new_body), pattern=index, note_payload=notes_payload, name=name, unicode=unicode,
         ))
-    if time_signature is not None:
-        new_body = bytearray(_set_time_signature_events(bytes(new_body), *time_signature))
+    if hdr_ts_override is not None:
+        if abs(dst_clock_scale - src_clock_scale) > 1e-9:
+            # Rescale any pre-existing ev 234 envelopes so they retain exact timing under the new ev 18 clock.
+            new_body = bytearray(_rescale_ev234_envelopes_in_body(
+                bytes(new_body), dst_clock_scale / src_clock_scale,
+            ))
+        new_body = bytearray(_set_time_signature_events(bytes(new_body), *hdr_ts_override))
 
     chains = _resolve_mixer_chains(mixer_chains, target_version=version or None)
     if chains:
         new_body = bytearray(_apply_mixer_chains(
             bytes(new_body), chains, unicode=unicode, target_version=version or None,
         ))
-    _mt_names, mt_params = _parse_mixer_tracks_spec(mixer_tracks)
+    mt_names, mt_params = _parse_mixer_tracks_spec(mixer_tracks)
+    if mt_names:
+        new_body = bytearray(_apply_mixer_track_names(bytes(new_body), mt_names, unicode=unicode))
     if mt_params:
+        ev_list = list(flp_parser._iter_raw_events(memoryview(bytes(new_body))))
+        track_count = sum(1 for k, _, _ in ev_list if k == 236)
+        if track_count:
+            for mt_idx in mt_params:
+                if mt_idx < 0 or mt_idx >= track_count:
+                    raise ValueError(
+                        f"mixer_tracks index {mt_idx} out of range (project has {track_count} mixer tracks)"
+                    )
+                if track_count >= 3 and mt_idx == track_count - 1:
+                    raise ValueError(
+                        f"mixer_tracks index {mt_idx} targets FL Studio's hidden Current track; "
+                        f"choose 0..{track_count - 2}"
+                    )
         extra_225 = _encode_mixer_track_ev225(mt_params, target_version=version or None)
         if extra_225:
-            ev_list = list(flp_parser._iter_raw_events(memoryview(bytes(new_body))))
             ev225_idx = next((i for i, (k, _, _) in enumerate(ev_list) if k == 225), None)
             if ev225_idx is not None:
                 merged_225 = _merge_ev225_records_raw(bytes(ev_list[ev225_idx][1]), extra_225)
@@ -1750,14 +2131,18 @@ def _patch_existing_flp_bytes(
         )
 
     total_ch = existing_ch_count + len(extra_channels)
-    size, fmt, _old_cnt, hdr_ppq = struct.unpack_from("<IHHH", source_bytes, 4)
+    size, fmt, _old_cnt, _old_ppq = struct.unpack_from("<IHHH", source_bytes, 4)
     rebuilt = (
-        b"FLhd" + struct.pack("<IHHH", size, fmt, total_ch, hdr_ppq)
+        b"FLhd" + struct.pack("<IHHH", size, fmt, total_ch, dst_hdr_ppq)
         + b"FLdt" + struct.pack("<I", len(body_bytes)) + body_bytes
     )
 
+    eff_markers = list(markers or [])
+    if bar0_ts_marker is not None:
+        eff_markers = [bar0_ts_marker, *eff_markers]
+
     # Apply arrangement placements / markers / track names via proven `flp_writer` engine if requested.
-    if placements or markers or track_names or replace_clips:
+    if placements or eff_markers or track_names or replace_clips:
         with tempfile.TemporaryDirectory(prefix="flmcp-flp-build-") as td:
             tmp_in = Path(td) / "stage.flp"
             tmp_out = Path(td) / "arranged.flp"
@@ -1766,9 +2151,9 @@ def _patch_existing_flp_bytes(
                 tmp_in,
                 tmp_out,
                 placements=placements,
-                markers=markers,
+                markers=eff_markers or None,
                 track_names=track_names,
-                beats_per_bar=beats_per_bar,
+                beats_per_bar=beats_per_bar * dst_clock_scale,
                 replace_clips=replace_clips,
                 overwrite=True,
                 dry_run=False,
@@ -1851,7 +2236,7 @@ def build_flp(
     markers: list[dict[str, Any]] | None = None,
     track_names: dict[str, str] | None = None,
     mixer_tracks: dict[str, Any] | None = None,
-    beats_per_bar: float | None = 4.0,
+    beats_per_bar: float | None = None,
     replace_clips: bool = False,
     overwrite: bool = False,
     dry_run: bool = True,
@@ -1889,6 +2274,7 @@ def build_flp(
     `[{"index": 1-based, "notes": [...], "name": "..."}]`.
     """
     explicit_sig = time_sig_num is not None or time_sig_den is not None
+    raw_beats_per_bar = beats_per_bar
     beats_per_bar, ts_num, ts_den = resolve_time_signature(beats_per_bar, time_sig_num, time_sig_den)
     out_file = Path(output_path).expanduser().resolve()
     if out_file.suffix.lower() != ".flp":
@@ -1906,15 +2292,21 @@ def build_flp(
         raise ValueError(f"output_path already exists: {out_file} (pass overwrite=True to replace)")
 
     src_info: dict[str, Any] | None = None
+    src_bytes: bytes | None = None
     existing_pat_ids: set[int] = set()
     if src_file is not None:
-        src_info = flp_parser.inspect_flp(src_file)
+        if src_file.stat().st_size > flp_parser._MAX_BYTES:
+            raise ValueError("source_path exceeds the 256 MiB FLP limit")
+        src_bytes = src_file.read_bytes()
+        src_info = flp_parser._inspect(src_bytes)
         if src_info.get("ok"):
             existing_pat_ids = {
                 int(p["index"])
                 for p in (src_info.get("patterns") or ())
                 if isinstance(p, dict) and isinstance(p.get("index"), int)
             }
+            if raw_beats_per_bar is None and not explicit_sig:
+                beats_per_bar = derive_beats_per_bar(src_info, default=4.0)
     norm_patterns = _normalize_pattern_specs(patterns, existing_indices=existing_pat_ids) if patterns else []
 
     all_placements = list(placements or [])
@@ -1922,8 +2314,8 @@ def build_flp(
     if sections:
         sec_patterns: list[dict[str, Any]] = list(norm_patterns)
         sec_ppq = ppq
-        if src_info is not None and src_info.get("ok"):
-            sec_ppq = int(src_info.get("ppq") or ppq)
+        if src_info is not None and src_info.get("ok") and src_bytes is not None:
+            sec_ppq = max(1, int(round(effective_quarter_ppq(src_bytes))))
             seen_p = {int(p["index"]) for p in sec_patterns if isinstance(p, dict) and isinstance(p.get("index"), int)}
             for existing_p in src_info.get("patterns") or ():
                 if int(existing_p["index"]) not in seen_p:
@@ -1938,11 +2330,9 @@ def build_flp(
         all_markers.extend(sec_markers)
 
     build_warnings: list[str] = []
-    if src_file is not None:
-        if src_file.stat().st_size > flp_parser._MAX_BYTES:
-            raise ValueError("source_path exceeds the 256 MiB FLP limit")
+    if src_file is not None and src_bytes is not None:
         built = _patch_existing_flp_bytes(
-            src_file.read_bytes(),
+            src_bytes,
             tempo=tempo,
             title=title,
             author=author,
@@ -3053,6 +3443,14 @@ def sketch_beat_flp(
         )
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    dry_summary = (
+        f"dry_run=True (no files written; pass dry_run=False to compile) — "
+        f"verified {bars}-bar {bp['label']} sketch ({root} {scale_name}, {eff_bpm:g} BPM) in {elapsed_ms:.0f} ms."
+    )
+    compiled_summary = (
+        f"Compiled {bars}-bar {bp['label']} sketch ({root} {scale_name}, {eff_bpm:g} BPM) "
+        f"in {elapsed_ms:.0f} ms. Open the `.flp` in FL Studio or audition the rendered preview WAV."
+    )
     return {
         "ok": True,
         "dry_run": dry_run,
@@ -3073,9 +3471,408 @@ def sketch_beat_flp(
         "warnings": built["warnings"],
         "preview": preview_res,
         "elapsed_ms": elapsed_ms,
-        "hint": (
-            f"Verified {bars}-bar {bp['label']} sketch ({root} {scale_name}, {eff_bpm:g} BPM) in {elapsed_ms:.0f} ms. "
-            + ("Re-run with dry_run=False to write the `.flp`, kit WAVs, and preview WAV."
-               if dry_run else "Open the `.flp` in FL Studio or audition the rendered preview WAV.")
-        ),
+        "summary": dry_summary if dry_run else compiled_summary,
+        "hint": dry_summary if dry_run else compiled_summary,
     }
+
+
+# ---------------------------------------------------------------------------
+# Shared FLP inspection, odd-meter automation, read-only & extended-tx helpers
+# ---------------------------------------------------------------------------
+
+
+def _numeric_sort_key(key: str) -> tuple[int, int, str]:
+    try:
+        return (0, int(key), key)
+    except ValueError:
+        return (1, 0, key)
+
+
+def summarize_inspect_flp(
+    res: dict[str, Any],
+    *,
+    path: str | Path | None = None,
+    include_notes: bool = False,
+    pattern_index: int | None = None,
+    include_clips: bool = False,
+    clip_summary_threshold: int = 60,
+    sample_clip_limit: int = 12,
+) -> dict[str, Any]:
+    """Compact an `inspect_flp()` payload: summarize pattern notes and large (>60) clip lists."""
+    if not res.get("ok"):
+        return res
+
+    copied = dict(res)
+    quarter_ppq = float(int(res.get("ppq") or _DEFAULT_PPQ))
+    if path is not None:
+        try:
+            p = Path(path).expanduser()
+            if p.is_file():
+                quarter_ppq = effective_quarter_ppq(p.read_bytes())
+        except OSError:
+            pass
+    bpb = derive_beats_per_bar(res)
+    ticks_per_bar = quarter_ppq * bpb
+
+    if isinstance(res.get("patterns"), list) and not (include_notes and pattern_index is None):
+        new_patterns: list[dict[str, Any]] = []
+        for pat in res["patterns"]:
+            if not isinstance(pat, dict):
+                new_patterns.append(pat)
+                continue
+            keep = pattern_index is not None and pat.get("index") == pattern_index
+            out = dict(pat)
+            notes = pat.get("notes")
+            if isinstance(notes, list):
+                ch_used = sorted({int(n["channel"]) for n in notes if "channel" in n})
+                midis = [int(n["midi"]) for n in notes if "midi" in n]
+                max_end = max(
+                    (int(n.get("position_ticks", 0)) + max(int(n.get("length_ticks", 0)), 1) for n in notes),
+                    default=0,
+                )
+                out["note_count"] = len(notes)
+                out["channels_used"] = ch_used
+                out["pitch_range"] = [min(midis), max(midis)] if midis else None
+                out["length_bars"] = round(max_end / ticks_per_bar, 3) if ticks_per_bar > 0 else 0.0
+                if not keep:
+                    out.pop("notes", None)
+            elif not keep:
+                out.pop("notes", None)
+                out.setdefault("note_count", 0)
+                out.setdefault("channels_used", [])
+                out.setdefault("pitch_range", None)
+                out.setdefault("length_bars", 0.0)
+            new_patterns.append(out)
+        copied["patterns"] = new_patterns
+
+    lean_metadata = not include_notes and pattern_index is None
+    if lean_metadata:
+        raw_mt = copied.get("mixer_tracks")
+        if isinstance(raw_mt, list):
+            copied["mixer_track_count"] = len(raw_mt)
+            copied["mixer_tracks"] = [
+                mt for mt in raw_mt
+                if not isinstance(mt, dict) or mt.get("index") == 0 or mt.get("name") or mt.get("slots")
+            ]
+
+    raw_arrs = copied.get("arrangements")
+    if isinstance(raw_arrs, list):
+        total_clips = sum(
+            len(a["clips"])
+            for a in raw_arrs
+            if isinstance(a, dict) and isinstance(a.get("clips"), list)
+        )
+        summarize_clips = (not include_clips) and (total_clips > clip_summary_threshold)
+        new_arrs: list[Any] = []
+        for a in raw_arrs:
+            if not isinstance(a, dict):
+                new_arrs.append(a)
+                continue
+            out_a = dict(a)
+            if lean_metadata and isinstance(out_a.get("tracks"), list):
+                out_a["tracks"] = [
+                    t for t in out_a["tracks"]
+                    if not isinstance(t, dict) or t.get("name")
+                ]
+            if summarize_clips and isinstance(out_a.get("clips"), list):
+                clips = out_a.pop("clips")
+                by_track: dict[str, int] = {}
+                by_pattern: dict[str, int] = {}
+                for c in clips:
+                    if not isinstance(c, dict):
+                        continue
+                    tr = c.get("track")
+                    if tr is not None:
+                        tk = str(tr)
+                        by_track[tk] = by_track.get(tk, 0) + 1
+                    pat = c.get("pattern")
+                    if pat is not None:
+                        pk = str(pat)
+                        by_pattern[pk] = by_pattern.get(pk, 0) + 1
+                out_a["clip_count"] = len(clips)
+                out_a["clips_omitted"] = True
+                out_a["clips_by_track"] = dict(sorted(by_track.items(), key=lambda kv: _numeric_sort_key(kv[0])))
+                out_a["clips_by_pattern"] = dict(sorted(by_pattern.items(), key=lambda kv: _numeric_sort_key(kv[0])))
+                out_a["sample_clips"] = clips[:sample_clip_limit]
+            new_arrs.append(out_a)
+        copied["arrangements"] = new_arrs
+
+    return copied
+
+
+def resolve_arrange_beats_per_bar(source_path: str | Path, beats_per_bar: float | None) -> float:
+    """Resolve `beats_per_bar` (auto-derived from `source_path` when None) scaled to FL's `ev 18` clock."""
+    raw: bytes | None = None
+    try:
+        src = Path(source_path).expanduser()
+        if src.is_file():
+            raw = src.read_bytes()
+    except OSError:
+        raw = None
+
+    if beats_per_bar is None:
+        if raw is not None:
+            info = flp_parser._inspect(raw)
+            eff_bpb = derive_beats_per_bar(info)
+        else:
+            eff_bpb = 4.0
+    else:
+        if isinstance(beats_per_bar, bool) or not isinstance(beats_per_bar, (int, float)):
+            raise ValueError(f"beats_per_bar must be a number, got {beats_per_bar!r}")
+        eff_bpb = float(beats_per_bar)
+        if not math.isfinite(eff_bpb) or not 0.25 <= eff_bpb <= 32.0:
+            raise ValueError(f"beats_per_bar must be between 0.25 and 32, got {beats_per_bar!r}")
+
+    scale = fl_clock_scale(raw) if raw is not None else 1.0
+    return eff_bpb * scale
+
+
+def _compact_points_preview(
+    points: list[dict[str, Any]],
+    beats_per_bar: float,
+) -> list[dict[str, float]]:
+    """Build a compact `(bar, value)` preview: first 4 + last 2 points (or all if <= 6)."""
+    if not points:
+        return []
+    bpb = beats_per_bar if beats_per_bar > 0 else 4.0
+    normalized: list[dict[str, float]] = []
+    pos_beats = 0.0
+    for pt in points:
+        if not isinstance(pt, dict):
+            continue
+        if "bar" in pt and pt["bar"] is not None:
+            bar_v = float(pt["bar"])
+            pos_beats = bar_v * bpb
+        elif "time_bars" in pt and pt["time_bars"] is not None:
+            bar_v = float(pt["time_bars"])
+            pos_beats = bar_v * bpb
+        elif "position_beats" in pt and pt["position_beats"] is not None:
+            pos_beats = float(pt["position_beats"])
+            bar_v = pos_beats / bpb
+        elif "delta_beats" in pt and pt["delta_beats"] is not None:
+            pos_beats += float(pt["delta_beats"])
+            bar_v = pos_beats / bpb
+        else:
+            bar_v = pos_beats / bpb
+        val_v = float(pt.get("value", 0.0))
+        normalized.append({"bar": round(bar_v, 4), "value": round(val_v, 4)})
+    if len(normalized) <= 6:
+        return normalized
+    return [*normalized[:4], *normalized[-2:]]
+
+
+def prepare_add_automation_args(
+    source_path: str | Path,
+    *,
+    points: list[dict[str, Any]] | None,
+    curve_preset: str | None,
+    curve_params: dict[str, Any] | None,
+    bars: float | None,
+    beats_per_bar: float | None,
+) -> tuple[list[dict[str, Any]] | None, str | None, float, float, list[dict[str, float]]]:
+    """Auto-derive `beats_per_bar` + FL clock scaling and compact `points_preview` for `project_flp_add_automation`."""
+    from . import flp_automation
+
+    raw: bytes | None = None
+    try:
+        src = Path(source_path).expanduser()
+        if src.is_file():
+            raw = src.read_bytes()
+    except OSError:
+        raw = None
+
+    if beats_per_bar is None:
+        eff_bpb = derive_beats_per_bar(flp_parser._inspect(raw)) if raw is not None else 4.0
+    else:
+        if isinstance(beats_per_bar, bool) or not isinstance(beats_per_bar, (int, float)):
+            raise ValueError(f"beats_per_bar must be a number, got {beats_per_bar!r}")
+        eff_bpb = float(beats_per_bar)
+        if not math.isfinite(eff_bpb) or not 0.25 <= eff_bpb <= 32.0:
+            raise ValueError(f"beats_per_bar must be between 0.25 and 32, got {beats_per_bar!r}")
+
+    scale = fl_clock_scale(raw) if raw is not None else 1.0
+    fl_bpb = eff_bpb * scale
+
+    if curve_preset is not None and points is None:
+        spec: dict[str, Any] = {"curve_preset": curve_preset}
+        if curve_params is not None:
+            spec["curve_params"] = dict(curve_params)
+        if bars is not None:
+            spec["bars"] = bars
+        resolved = flp_automation.resolve_automation_points(spec, beats_per_bar=eff_bpb)
+        return resolved, None, eff_bpb, fl_bpb, _compact_points_preview(resolved, eff_bpb)
+
+    if points is not None and curve_preset is None and isinstance(points, list) and points:
+        preview = _compact_points_preview(points, eff_bpb)
+        if abs(scale - 1.0) > 1e-6:
+            scaled_pts: list[dict[str, Any]] = []
+            for pt in points:
+                if not isinstance(pt, dict):
+                    scaled_pts.append(pt)
+                    continue
+                p_copy = dict(pt)
+                if "position_beats" in p_copy and p_copy["position_beats"] is not None:
+                    p_copy["position_beats"] = float(p_copy["position_beats"]) * scale
+                if "delta_beats" in p_copy and p_copy["delta_beats"] is not None:
+                    p_copy["delta_beats"] = float(p_copy["delta_beats"]) * scale
+                scaled_pts.append(p_copy)
+            return scaled_pts, None, eff_bpb, fl_bpb, preview
+        return points, None, eff_bpb, fl_bpb, preview
+
+    return points, curve_preset, eff_bpb, fl_bpb, []
+
+
+def is_file_read_only(path: str | Path) -> bool:
+    """Return True when `path` exists and is marked read-only on disk (Windows attrib or POSIX mode)."""
+    import stat
+    import sys
+
+    p = Path(path)
+    try:
+        if not p.exists():
+            return False
+        if sys.platform == "win32":
+            import ctypes
+
+            attrs = ctypes.windll.kernel32.GetFileAttributesW(str(p))
+            if attrs != 0xFFFFFFFF and (attrs & 0x1):  # FILE_ATTRIBUTE_READONLY
+                return True
+            return not bool(p.stat().st_mode & stat.S_IWRITE)
+        mode = p.stat().st_mode
+        if not (mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH)):
+            return True
+        return not os.access(p, os.W_OK)
+    except OSError:
+        return False
+
+
+def read_only_hint(path: str | Path) -> str:
+    """Clear platform-appropriate guidance to clear read-only attributes or save a sibling copy."""
+    import sys
+
+    p = str(path)
+    if sys.platform == "win32":
+        return (
+            f"Target file '{p}' is read-only. Clear the read-only attribute with "
+            f'`attrib -R "{p}"` (or pass allow_inplace_update=False to write a sibling copy).'
+        )
+    return (
+        f"Target file '{p}' is read-only. Make it writable with "
+        f'`chmod u+w "{p}"` (or pass allow_inplace_update=False to write a sibling copy).'
+    )
+
+
+def compile_tx_with_extensions(
+    tx: Any,
+    workdir: Path,
+    *,
+    tx_pkg: Any,
+) -> tuple[bytes, dict[str, Any], Path, Path]:
+    """Ordered transaction compiler supporting `set_mixer_tracks` and non-`/4` FL clock scaling."""
+    if not tx.ops:
+        raise ValueError("Nothing queued in this transaction")
+    stem = tx_pkg._safe_stem(tx.path.stem)
+    base = workdir / f"base_{stem}.flp"
+    staged = workdir / f"staged_{stem}.flp"
+    base.write_bytes(tx.base_bytes)
+    base_info = tx_pkg.flp_parser.inspect_flp(base)
+    if not base_info.get("ok"):
+        raise ValueError(f"Base project can't be parsed: {base_info.get('error')}")
+
+    post_build_ops = tx_pkg._POST_BUILD_OPS
+    runs: list[tuple[str, int, list[dict[str, Any]]]] = []
+    for idx, entry in enumerate(tx.ops):
+        op = entry["op"]
+        kind = "mixer" if op == "set_mixer_tracks" else ("post" if op in post_build_ops else "build")
+        if runs and runs[-1][0] == kind and kind != "mixer":
+            runs[-1][2].append(entry)
+        else:
+            runs.append((kind, idx, [entry]))
+
+    current_data = tx.base_bytes
+    built: dict[str, Any] = {}
+    all_edits: list[dict[str, Any]] = []
+    all_warnings: list[str] = []
+    seen_warnings: set[str] = set()
+    last_was_build = False
+
+    for run_idx, (kind, start_idx, run_ops) in enumerate(runs):
+        if kind == "mixer":
+            payload = run_ops[0]["payload"]
+            run_in = base if run_idx == 0 else (workdir / f"run_{run_idx}_in_{stem}.flp")
+            if run_idx > 0:
+                run_in.write_bytes(current_data)
+            run_out = workdir / f"run_{run_idx}_out_{stem}.flp"
+            built = tx_pkg.flp_builder.build_flp(
+                run_out,
+                source_path=run_in,
+                mixer_tracks=payload["mixer_tracks"],
+                beats_per_bar=tx.beats_per_bar,
+                overwrite=True,
+                dry_run=False,
+            )
+            for w in built.get("warnings") or ():
+                if isinstance(w, str) and w and w not in seen_warnings:
+                    seen_warnings.add(w)
+                    all_warnings.append(w)
+            current_data = run_out.read_bytes()
+            all_edits.append({
+                "position": start_idx + 1,
+                "op": "set_mixer_tracks",
+                "tracks": sorted(payload["mixer_tracks"].keys(), key=_numeric_sort_key),
+            })
+            last_was_build = True
+        elif kind == "build":
+            cur_info = base_info if run_idx == 0 else tx_pkg.flp_parser._inspect(current_data)
+            cur_channels = max((int(c["index"]) for c in cur_info.get("channels", [])), default=-1) + 1
+            q_ppq = max(1, int(round(effective_quarter_ppq(current_data))))
+            kw = tx_pkg._compile_kwargs(
+                run_ops,
+                base_channel_count=cur_channels,
+                ppq=q_ppq,
+                beats_per_bar=tx.beats_per_bar,
+            )
+            tx_pkg._check_pattern_conflicts(cur_info, kw["patterns"])
+            if tx_pkg._has_build_ops(kw):
+                run_in = base if run_idx == 0 else (workdir / f"run_{run_idx}_in_{stem}.flp")
+                if run_idx > 0:
+                    run_in.write_bytes(current_data)
+                run_out = workdir / f"run_{run_idx}_out_{stem}.flp"
+                built = tx_pkg.flp_builder.build_flp(
+                    run_out,
+                    source_path=run_in,
+                    beats_per_bar=tx.beats_per_bar,
+                    overwrite=True,
+                    dry_run=False,
+                    **kw,
+                )
+                for w in built.get("warnings") or ():
+                    if isinstance(w, str) and w and w not in seen_warnings:
+                        seen_warnings.add(w)
+                        all_warnings.append(w)
+                current_data = run_out.read_bytes()
+                last_was_build = True
+        else:
+            scale = fl_clock_scale(current_data)
+            current_data, edits = tx_pkg._apply_post_build_ops(
+                current_data,
+                run_ops,
+                beats_per_bar=tx.beats_per_bar * scale,
+                start_position=start_idx,
+            )
+            all_edits.extend(edits)
+            last_was_build = False
+
+    staged.write_bytes(current_data)
+    if not last_was_build or not built:
+        info = tx_pkg.flp_parser._inspect(current_data)
+        built = {**built, "bytes": len(current_data), "verified": verified_summary(info)}
+    if all_edits:
+        built = {**built, "edits": all_edits}
+    built = {**built, "warnings": all_warnings}
+    check = tx_pkg.flp_parser.inspect_flp(staged)
+    if not check.get("ok"):
+        raise ValueError(f"Staged project failed verification: {check.get('error')}")
+    if check.get("warnings"):
+        raise ValueError(f"Staged project verification warnings: {check['warnings']}")
+    return current_data, built, base, staged

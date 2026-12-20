@@ -22,31 +22,18 @@ SUPPORTED_OPS: dict[str, tuple[str, ...]] = {
     "replace_clips": ("placements",),
     "add_markers": ("markers",),
     "set_track_names": ("track_names",),
-    # Patch Mine: a generator channel carrying a plugin state from a .fst/.flp.
+    "set_mixer_tracks": ("mixer_tracks",),
+    # Patch Mine: a generator channel carrying a plugin state from a .fst/.flp (or indexed patch_id).
     "graft_channel": (
-        "patch_path",
-        "patch_graft",
-        "patch_channel_index",
-        "allow_newer",
-        "name",
-        "mixer_track",
-        "color",
+        "patch_path", "patch_graft", "patch_id", "patch_channel_index", "channel_index",
+        "allow_newer", "name", "mixer_track", "color",
     ),
     # Patch Mine: replace one mixer track's FX slots (0 = Master) with a preset's chain.
     "graft_mixer_chain": ("mixer_track", "patch_path", "patch_graft", "source_mixer_track", "allow_newer"),
     # An Automation Clip channel (ev 234 envelope), optionally placed and linked (ev 227/230).
     "add_automation_clip": (
-        "name",
-        "points",
-        "curve_preset",
-        "curve_params",
-        "bars",
-        "length_bars",
-        "color",
-        "track",
-        "start_bar",
-        "target",
-        "formula",
+        "name", "points", "curve_preset", "curve_params", "bars", "length_bars",
+        "color", "track", "start_bar", "target", "formula",
     ),
     # Surgical edits of what the project already holds (flp_writer.apply_edit).
     **{op: flp_writer.edit_param_names(op) for op in flp_writer.SURGICAL_OPS},
@@ -82,24 +69,39 @@ def _validate_graft_op(op: str, payload: dict[str, Any]) -> dict[str, Any]:
     pkg = _pkg()
     path = payload.get("patch_path")
     graft = payload.get("patch_graft")
-    if (path is None) == (graft is None):
+    patch_id = payload.get("patch_id") if op == "graft_channel" else None
+    provided = sum(1 for v in (path, graft, patch_id) if v is not None)
+    if provided != 1:
+        if op == "graft_channel":
+            raise ValueError(f"{op}: give exactly one of 'patch_path', 'patch_graft', or 'patch_id'")
         raise ValueError(f"{op}: give exactly one of 'patch_path' or 'patch_graft'")
     if path is not None and (not isinstance(path, (str, os.PathLike)) or not str(path).strip()):
         raise ValueError(f"{op}: 'patch_path' must be a path to a .fst or .flp file")
     if graft is not None and (not isinstance(graft, dict) or graft.get("ok") is False):
         raise ValueError(f"{op}: 'patch_graft' must be a successful Patch Mine graft object")
+    if patch_id is not None and (isinstance(patch_id, bool) or not isinstance(patch_id, int) or patch_id < 1):
+        raise ValueError(f"{op}: 'patch_id' must be a positive integer")
     allow_newer = payload.get("allow_newer", False)
     if not isinstance(allow_newer, bool):
         raise ValueError(f"{op}: 'allow_newer' must be true or false")
     out: dict[str, Any] = {"allow_newer": allow_newer}
     if path is not None:
         out["patch_path"] = str(path)
+    elif patch_id is not None:
+        out["patch_id"] = int(patch_id)
     else:
         out["patch_graft"] = dict(graft)
     if op == "graft_channel":
         if graft is not None and not graft.get("ev213"):
             raise ValueError("graft_channel: 'patch_graft' must come from extract_channel_graft")
-        index = pkg._optional_int(op, "patch_channel_index", payload.get("patch_channel_index"), 0, 0xFFFF)
+        raw_pci = payload.get("patch_channel_index")
+        raw_ci = payload.get("channel_index")
+        if raw_pci is not None and raw_ci is not None and raw_pci != raw_ci:
+            raise ValueError(
+                f"graft_channel: conflicting 'patch_channel_index' ({raw_pci!r}) and 'channel_index' ({raw_ci!r})"
+            )
+        idx_raw = raw_pci if raw_pci is not None else raw_ci
+        index = pkg._optional_int(op, "patch_channel_index", idx_raw, 0, 0xFFFF)
         if index is not None:
             out["patch_channel_index"] = index
         mixer_track = pkg._optional_int(op, "mixer_track", payload.get("mixer_track"), 0, 500)
@@ -365,6 +367,46 @@ def _validate_routing_op(payload: dict[str, Any]) -> dict[str, Any]:
     return {"routes": clean_flat}
 
 
+_MIXER_TRACK_FIELDS = frozenset({"name", "volume", "volume_db", "pan", "stereo_sep"})
+
+
+def _validate_mixer_tracks_op(payload: dict[str, Any]) -> dict[str, Any]:
+    raw = payload.get("mixer_tracks")
+    if not isinstance(raw, dict) or not raw:
+        raise ValueError("set_mixer_tracks: 'mixer_tracks' must be a non-empty {track: name | {name?, volume?, volume_db?, pan?, stereo_sep?}} object")
+    clean: dict[str, str | dict[str, Any]] = {}
+    for k, v in raw.items():
+        if isinstance(k, bool):
+            raise ValueError(f"set_mixer_tracks: track {k!r} must be a 0-based integer")
+        try:
+            idx = int(k)
+        except (TypeError, ValueError):
+            raise ValueError(f"set_mixer_tracks: track {k!r} must be a 0-based integer") from None
+        if not 0 <= idx <= 500:
+            raise ValueError(f"set_mixer_tracks: track {idx} must be 0..500")
+        key_str = str(idx)
+        if key_str in clean:
+            raise ValueError(f"set_mixer_tracks: track {idx} is specified twice")
+        if isinstance(v, str):
+            clean[key_str] = v
+            continue
+        if not isinstance(v, dict):
+            raise ValueError(f"set_mixer_tracks: mixer_tracks[{k!r}] must be a string name or dict")
+        unknown = sorted(set(v) - _MIXER_TRACK_FIELDS)
+        if unknown:
+            raise ValueError(f"set_mixer_tracks: mixer_tracks[{k!r}] unexpected field(s) {unknown}; allowed: {sorted(_MIXER_TRACK_FIELDS)}")
+        entry = {fk: fv for fk, fv in v.items() if fv is not None}
+        if not entry:
+            raise ValueError(f"set_mixer_tracks: mixer_tracks[{k!r}] must set at least one of name, volume, volume_db, pan, stereo_sep")
+        if "name" in entry and not isinstance(entry["name"], str):
+            raise ValueError(f"set_mixer_tracks: mixer_tracks[{k!r}].name must be a string")
+        clean[key_str] = entry
+    from .. import flp_builder as _fb
+
+    _fb._parse_mixer_tracks_spec(clean)
+    return {"mixer_tracks": clean}
+
+
 def _validate_op(
     op: str,
     payload: dict[str, Any],
@@ -407,6 +449,8 @@ def _validate_op(
                 raise ValueError(f"set_track_names: track {k!r} must be >= 1 with a string name")
             out[str(track)] = v
         return {"track_names": out}
+    if op == "set_mixer_tracks":
+        return _validate_mixer_tracks_op(payload)
     if op in ("graft_channel", "graft_mixer_chain"):
         return pkg._validate_graft_op(op, payload)
     if op == "add_automation_clip":
