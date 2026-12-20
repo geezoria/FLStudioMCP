@@ -5,6 +5,10 @@ All notable changes to fLMCP are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [2.0.0] — 2026-12-20
+
+Major Production Intelligence release delivering **291 flat capabilities** behind **15 compact tools** (`95.07%` schema reduction), **10 live resources**, **15 guided prompts**, **FLBench 100/100 (20 categories)**, and **AgentEval 30/30** — verified across **Windows 11 (`FL Studio 26.2 [build 5858]`, `183/183` live checks)** and **Apple Silicon macOS (`OsxFL 26.2.1`, `3,395/3,395` pytest with `0` warnings)**, plus a 3-provider multi-lens production hardening pass.
+
 ### Added
 
 - **Instant Headless `.flp` Audio Preview Engine (`flp_preview.py`, `project_flp_preview`).** Streaming, chunked, topologically ordered offline `.flp` audio renderer with sample/WavPack (`.wv`) playback, `ev 234` automation & `ev 227` tempo-map evaluation (including `/8` and `/16` FL clock scaling), sidechain ducking, 4× oversampled true-peak limiter, per-track stems, optional Pedalboard VST3/AU hosting, and automated audio auditing — rendering 120-bar 19-track projects in `< 115 MB` heap with `0` folded tracks.
