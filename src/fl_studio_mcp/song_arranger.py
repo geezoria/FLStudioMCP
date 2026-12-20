@@ -1722,7 +1722,7 @@ def arrange_song_from_blueprint(
     else:
         eff_bpb = float(beats_per_bar)
 
-    raw_bytes = proj_path.read_bytes()
+    raw_bytes = flp_builder._read_flp_bytes(proj_path)
     ppq = max(1, int(round(flp_builder.effective_quarter_ppq(raw_bytes))))
     project_bpm = float(inspected.get("tempo") or 128.0)
     ticks_per_bar = ppq * eff_bpb

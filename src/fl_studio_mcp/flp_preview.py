@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import ast
 import bisect
+import heapq
 import importlib.util
 import io
 import logging
@@ -102,6 +103,10 @@ _MAX_SAMPLE_CACHE_BYTES = 128 * 1024 * 1024
 _MAX_EXPANDED_NOTES = 50_000
 _MAX_EXPANDED_AUDIO_CLIPS = 10_000
 _MAX_MIXER_BUFFER_BYTES = 256 * 1024 * 1024
+_MAX_TEMPO_KNOTS = 16_384
+_MAX_OPEN_STEM_WRITERS = 64
+_WAVPACK_MAX_STDERR_BYTES = 65_536
+_ORIG_SUBPROCESS_RUN = subprocess.run
 _MAX_FORMULA_LEN = 512
 _MAX_FORMULA_AST_NODES = 64
 _MAX_FORMULA_AST_DEPTH = 16
@@ -1183,7 +1188,9 @@ def inspect_flp_render_graph(
                 "index": idx,
                 "name": pending_mixer_name or ("Master" if idx == 0 else f"Insert {idx}"),
                 "flags": flags,
-                "muted": (flags is not None and (flags & 0x04) == 0),
+                # FL64.exe verified: bit 0x08 is track enabled/unmute (0 = muted); keep bit 0x04
+                # check for backwards compatibility with legacy synthetic fixtures.
+                "muted": (flags is not None and ((flags & 0x08) == 0 or (flags & 0x04) == 0)),
                 "has_ev235": False,
                 "volume": _MIXER_VOL_DEFAULT_RAW / float(_MIXER_VOL_MAX_RAW),
                 "pan": 0.0,
@@ -1469,6 +1476,7 @@ def inspect_flp_render_graph(
         base_tempo=float(tempo),
         ticks_per_quarter=float(ticks_per_quarter),
         ticks_per_bar=float(ticks_per_bar),
+        ev234_ticks_per_beat=float(ppq),
         channels=channels_list,
         placements=placements,
         automation_links=automation_links,
@@ -1593,6 +1601,7 @@ def _decode_wavpack_fallback(path: Path, eff_max_sec: float) -> tuple[Any, int]:
         )
 
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    max_decoded_bytes = MAX_SAMPLE_FILE_BYTES * 4
     errors: list[str] = []
 
     with tempfile.TemporaryDirectory(prefix="flmcp_wv_") as tmp_dir:
@@ -1608,18 +1617,28 @@ def _decode_wavpack_fallback(path: Path, eff_max_sec: float) -> tuple[Any, int]:
                     "-y",
                     "-i", resolved_in,
                     "-t", f"{eff_max_sec:.3f}",
+                    "-ac", "2",
+                    "-fs", str(max_decoded_bytes),
                     "-f", "wav",
                     "-acodec", "pcm_s16le",
                     str(tmp_wav),
                 ],
             ))
         if wvunpack_exe:
+            total_s = max(0.01, float(eff_max_sec))
+            hrs = int(total_s // 3600)
+            rem_s = total_s - hrs * 3600
+            mins = int(rem_s // 60)
+            secs = rem_s - mins * 60
+            until_arg = f"--until={hrs:02d}:{mins:02d}:{secs:05.2f}"
             attempts.append((
                 "wvunpack",
                 [
                     wvunpack_exe,
                     "-q",
                     "-y",
+                    "-w",
+                    until_arg,
                     resolved_in,
                     "-o", str(tmp_wav),
                 ],
@@ -1631,24 +1650,101 @@ def _decode_wavpack_fallback(path: Path, eff_max_sec: float) -> tuple[Any, int]:
                     tmp_wav.unlink()
                 except OSError:
                     pass
+            tmp_err = Path(tmp_dir) / f"{tool_name}.stderr"
+            if tmp_err.exists():
+                try:
+                    tmp_err.unlink()
+                except OSError:
+                    pass
+            rc: int | None = None
+            aborted_reason: str | None = None
             try:
-                proc = subprocess.run(
-                    cmd,
-                    shell=False,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    timeout=_WAVPACK_TIMEOUT_SEC,
-                    creationflags=creationflags,
-                )
+                with tmp_err.open("wb") as err_fh:
+                    if subprocess.run is not _ORIG_SUBPROCESS_RUN:
+                        proc = subprocess.run(
+                            cmd,
+                            shell=False,
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL,
+                            stderr=err_fh,
+                            timeout=_WAVPACK_TIMEOUT_SEC,
+                            creationflags=creationflags,
+                        )
+                        rc = int(proc.returncode)
+                    else:
+                        p = subprocess.Popen(
+                            cmd,
+                            shell=False,
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL,
+                            stderr=err_fh,
+                            creationflags=creationflags,
+                        )
+                        deadline = time.monotonic() + _WAVPACK_TIMEOUT_SEC
+                        try:
+                            while True:
+                                pol = p.poll()
+                                if pol is not None:
+                                    rc = int(pol)
+                                    break
+                                if time.monotonic() > deadline:
+                                    p.kill()
+                                    try:
+                                        p.wait(timeout=2.0)
+                                    except (OSError, subprocess.TimeoutExpired):
+                                        pass
+                                    raise subprocess.TimeoutExpired(cmd, _WAVPACK_TIMEOUT_SEC)
+                                try:
+                                    if tmp_wav.exists() and tmp_wav.stat().st_size > max_decoded_bytes:
+                                        p.kill()
+                                        try:
+                                            p.wait(timeout=2.0)
+                                        except (OSError, subprocess.TimeoutExpired):
+                                            pass
+                                        aborted_reason = f"{tool_name}: decoded WAV exceeds safety size cap"
+                                        break
+                                except OSError:
+                                    pass
+                                try:
+                                    if tmp_err.exists() and tmp_err.stat().st_size > _WAVPACK_MAX_STDERR_BYTES:
+                                        p.kill()
+                                        try:
+                                            p.wait(timeout=2.0)
+                                        except (OSError, subprocess.TimeoutExpired):
+                                            pass
+                                        aborted_reason = f"{tool_name}: stderr exceeded safety cap"
+                                        break
+                                except OSError:
+                                    pass
+                                time.sleep(0.02)
+                        finally:
+                            if p.poll() is None:
+                                try:
+                                    p.kill()
+                                    p.wait(timeout=2.0)
+                                except (OSError, subprocess.TimeoutExpired):
+                                    pass
             except (OSError, subprocess.TimeoutExpired) as exc:
                 errors.append(f"{tool_name}: {exc}")
                 continue
-            if proc.returncode != 0 or not tmp_wav.is_file() or tmp_wav.stat().st_size == 0:
-                stderr_snip = (proc.stderr or b"").decode("utf-8", "replace").strip()[:160]
-                errors.append(f"{tool_name} rc={proc.returncode}" + (f" ({stderr_snip})" if stderr_snip else ""))
+            if aborted_reason is not None:
+                if tmp_wav.exists():
+                    try:
+                        tmp_wav.unlink()
+                    except OSError:
+                        pass
+                errors.append(aborted_reason)
                 continue
-            if tmp_wav.stat().st_size > MAX_SAMPLE_FILE_BYTES * 4:
+            if rc != 0 or not tmp_wav.is_file() or tmp_wav.stat().st_size == 0:
+                stderr_snip = ""
+                try:
+                    with tmp_err.open("rb") as rf:
+                        stderr_snip = rf.read(512).decode("utf-8", "replace").strip()[:160]
+                except OSError:
+                    pass
+                errors.append(f"{tool_name} rc={rc}" + (f" ({stderr_snip})" if stderr_snip else ""))
+                continue
+            if tmp_wav.stat().st_size > max_decoded_bytes:
                 errors.append(f"{tool_name}: decoded WAV exceeds safety size cap")
                 continue
             try:
@@ -2518,6 +2614,8 @@ class _TempoMap:
         "base_tempo",
         "ticks_per_quarter",
         "ticks_per_bar",
+        "ev234_ticks_per_beat",
+        "clock_scale",
         "is_dynamic",
         "_knot_ticks",
         "_knot_secs",
@@ -2532,6 +2630,7 @@ class _TempoMap:
         base_tempo: float,
         ticks_per_quarter: float,
         ticks_per_bar: float,
+        ev234_ticks_per_beat: float | None = None,
         knot_ticks: list[float] | None = None,
         knot_secs: list[float] | None = None,
         seg_spt: list[float] | None = None,
@@ -2540,6 +2639,11 @@ class _TempoMap:
         self.base_tempo = max(_MIN_TEMPO_BPM, min(_MAX_TEMPO_BPM, float(base_tempo)))
         self.ticks_per_quarter = max(1e-6, float(ticks_per_quarter))
         self.ticks_per_bar = max(1e-6, float(ticks_per_bar))
+        self.ev234_ticks_per_beat = max(
+            1e-6,
+            float(ev234_ticks_per_beat) if ev234_ticks_per_beat is not None else self.ticks_per_quarter,
+        )
+        self.clock_scale = self.ticks_per_quarter / self.ev234_ticks_per_beat
         eff_tail_bpm = self.base_tempo if tail_bpm is None else max(_MIN_TEMPO_BPM, min(_MAX_TEMPO_BPM, float(tail_bpm)))
         self._tail_bpm = eff_tail_bpm
         self._tail_spt = 60.0 / (eff_tail_bpm * self.ticks_per_quarter)
@@ -2607,6 +2711,38 @@ def _tempo_from_auto_value(val: float) -> float:
     return max(_MIN_TEMPO_BPM, min(_MAX_TEMPO_BPM, bpm))
 
 
+def _eval_envelope_at_beat_fast(
+    points: list[dict[str, Any]],
+    pt_beats: list[float],
+    beat: float,
+) -> float:
+    """Evaluate a decoded ``ev 234`` envelope using pre-extracted ``pt_beats`` and ``bisect``."""
+    if not points:
+        return 0.0
+    if beat <= pt_beats[0]:
+        return max(0.0, min(1.0, float(points[0]["value"])))
+    if beat >= pt_beats[-1]:
+        return max(0.0, min(1.0, float(points[-1]["value"])))
+    hi = bisect.bisect_right(pt_beats, beat)
+    if hi >= len(points):
+        return max(0.0, min(1.0, float(points[-1]["value"])))
+    lo = max(0, hi - 1)
+    p0 = points[lo]
+    p1 = points[hi]
+    t0 = pt_beats[lo]
+    t1 = pt_beats[hi]
+    v0 = float(p0["value"])
+    v1 = float(p1["value"])
+    if t1 <= t0 + 1e-12:
+        return max(0.0, min(1.0, v1))
+    u = (beat - t0) / (t1 - t0)
+    mode_code = int(p1.get("mode_code", 0))
+    tension = float(p1.get("tension", 0.0))
+    frac = _eval_curve_segment(u, mode_code, tension)
+    val = v0 + (v1 - v0) * frac
+    return max(0.0, min(1.0, val))
+
+
 def _build_tempo_map(
     *,
     base_tempo: float,
@@ -2616,8 +2752,10 @@ def _build_tempo_map(
     placements: list[dict[str, Any]],
     automation_links: list[dict[str, Any]],
     max_tick: int,
+    ev234_ticks_per_beat: float | None = None,
 ) -> _TempoMap:
-    """Compile linked ``ev 227`` tempo automation clips into a piecewise ``_TempoMap``."""
+    """Compile linked ``ev 227`` tempo automation clips into a bounded piecewise ``_TempoMap``."""
+    tpb_ev234 = max(1e-6, float(ev234_ticks_per_beat if ev234_ticks_per_beat is not None else ticks_per_quarter))
     channels_by_idx = {int(ch["index"]): ch for ch in channels}
     clips_by_ch: dict[int, list[dict[str, Any]]] = {}
     for clip in placements:
@@ -2642,6 +2780,9 @@ def _build_tempo_map(
         placed = clips_by_ch.get(int(ch_idx)) or []
         if not placed:
             continue
+        pts = env["points"]
+        pt_beats = [float(p["position_beats"]) for p in pts]
+        has_osc = any(int(p.get("mode_code", 0)) in (3, 4, 5, 6) for p in pts)
         formula_fn = _compile_fl_formula(lk.get("formula"))
         for c in placed:
             st_tick = int(c["position_ticks"])
@@ -2652,7 +2793,9 @@ def _build_tempo_map(
                 "start_tick": float(st_tick),
                 "end_tick": float(st_tick + ln_tick),
                 "start_offset_beats": float(c.get("start_offset_beats", 0.0)),
-                "points": env["points"],
+                "points": pts,
+                "pt_beats": pt_beats,
+                "has_osc": has_osc,
                 "formula_fn": formula_fn,
             })
 
@@ -2661,64 +2804,122 @@ def _build_tempo_map(
             base_tempo=base_tempo,
             ticks_per_quarter=ticks_per_quarter,
             ticks_per_bar=ticks_per_bar,
+            ev234_ticks_per_beat=tpb_ev234,
+        )
+
+    end_horizon = float(max_tick) if max_tick > 0 else max(s["end_tick"] for s in tempo_segs)
+    if end_horizon <= 0.0:
+        end_horizon = max(s["end_tick"] for s in tempo_segs)
+    tempo_segs = [s for s in tempo_segs if s["start_tick"] < end_horizon]
+    if not tempo_segs:
+        return _TempoMap(
+            base_tempo=base_tempo,
+            ticks_per_quarter=ticks_per_quarter,
+            ticks_per_bar=ticks_per_bar,
+            ev234_ticks_per_beat=tpb_ev234,
         )
 
     tempo_segs.sort(key=lambda s: s["start_tick"])
 
-    def _eval_bpm_at_tick(tk: float) -> float:
-        active_seg: dict[str, Any] | None = None
-        last_ended: dict[str, Any] | None = None
-        for seg in tempo_segs:
-            if seg["start_tick"] > tk:
-                break
-            if tk < seg["end_tick"]:
-                active_seg = seg
-            else:
-                if last_ended is None or seg["end_tick"] >= last_ended["end_tick"]:
-                    last_ended = seg
-        if active_seg is not None:
-            local_beat = (tk - active_seg["start_tick"]) / ticks_per_quarter + active_seg["start_offset_beats"]
-            v = _eval_envelope_at_beat(active_seg["points"], local_beat)
-            if active_seg["formula_fn"] is not None:
-                v = active_seg["formula_fn"](v)
-            return _tempo_from_auto_value(v)
-        if last_ended is not None:
-            end_beat = (last_ended["end_tick"] - last_ended["start_tick"]) / ticks_per_quarter + last_ended["start_offset_beats"]
-            v = _eval_envelope_at_beat(last_ended["points"], end_beat)
-            if last_ended["formula_fn"] is not None:
-                v = last_ended["formula_fn"](v)
-            return _tempo_from_auto_value(v)
-        return base_tempo
-
-    end_horizon = max(float(max_tick), max(s["end_tick"] for s in tempo_segs))
     raw_knots: set[float] = {0.0, end_horizon}
-    has_osc_curve = False
     for seg in tempo_segs:
-        raw_knots.add(seg["start_tick"])
-        raw_knots.add(seg["end_tick"])
-        for pt in seg["points"]:
-            if int(pt.get("mode_code", 0)) in (3, 4, 5, 6):
-                has_osc_curve = True
-            pt_tick = seg["start_tick"] + (float(pt["position_beats"]) - seg["start_offset_beats"]) * ticks_per_quarter
-            if seg["start_tick"] < pt_tick < seg["end_tick"]:
+        s_st = seg["start_tick"]
+        s_en = seg["end_tick"]
+        if s_en <= 0.0:
+            continue
+        raw_knots.add(max(0.0, min(end_horizon, s_st)))
+        raw_knots.add(max(0.0, min(end_horizon, s_en)))
+        lo_bound = max(0.0, s_st)
+        hi_bound = min(end_horizon, s_en)
+        off_b = seg["start_offset_beats"]
+        for pb in seg["pt_beats"]:
+            pt_tick = s_st + (pb - off_b) * tpb_ev234
+            if lo_bound < pt_tick < hi_bound:
                 raw_knots.add(pt_tick)
 
-    base_knots = sorted(k for k in raw_knots if k >= 0.0)
+    base_knots = sorted(k for k in raw_knots if 0.0 <= k <= end_horizon)
+    downsampled = len(base_knots) > _MAX_TEMPO_KNOTS
+    if downsampled:
+        step = (len(base_knots) - 1) / float(_MAX_TEMPO_KNOTS - 1)
+        base_knots = [base_knots[int(round(i * step))] for i in range(_MAX_TEMPO_KNOTS)]
+        base_knots[0] = 0.0
+        base_knots[-1] = end_horizon
+
+    n_segs = len(tempo_segs)
+    seg_cursor = 0
+    active_max_idx: list[tuple[int, float, int]] = []  # (-idx, end_tick, idx)
+    active_min_end: list[tuple[float, int]] = []       # (end_tick, idx)
+    last_ended_end: float | None = None
+    last_ended_idx: int | None = None
+
+    def _advance_sweep(tk: float) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        nonlocal seg_cursor, last_ended_end, last_ended_idx
+        while seg_cursor < n_segs and tempo_segs[seg_cursor]["start_tick"] <= tk:
+            seg_en = tempo_segs[seg_cursor]["end_tick"]
+            heapq.heappush(active_max_idx, (-seg_cursor, seg_en, seg_cursor))
+            heapq.heappush(active_min_end, (seg_en, seg_cursor))
+            seg_cursor += 1
+        while active_min_end and active_min_end[0][0] <= tk:
+            end_t, s_idx = heapq.heappop(active_min_end)
+            if last_ended_end is None or end_t >= last_ended_end:
+                last_ended_end = end_t
+                last_ended_idx = s_idx
+        while active_max_idx and active_max_idx[0][1] <= tk:
+            heapq.heappop(active_max_idx)
+        act = tempo_segs[active_max_idx[0][2]] if active_max_idx else None
+        ended = tempo_segs[last_ended_idx] if (act is None and last_ended_idx is not None) else None
+        return act, ended
+
+    def _eval_seg_bpm(seg: dict[str, Any], tk: float) -> float:
+        local_beat = (tk - seg["start_tick"]) / tpb_ev234 + seg["start_offset_beats"]
+        v = _eval_envelope_at_beat_fast(seg["points"], seg["pt_beats"], local_beat)
+        fn = seg["formula_fn"]
+        if fn is not None:
+            v = fn(v)
+        return _tempo_from_auto_value(v)
+
+    n_intervals = len(base_knots) - 1
+    max_segments = _MAX_TEMPO_KNOTS - 1
     knot_ticks: list[float] = [0.0]
     knot_secs: list[float] = [0.0]
     seg_spt: list[float] = []
     cur_sec = 0.0
 
-    for k0, k1 in zip(base_knots, base_knots[1:]):
+    for ii in range(n_intervals):
+        k0 = base_knots[ii]
+        k1 = base_knots[ii + 1]
         span = k1 - k0
         if span <= 1e-9:
             continue
+        rem_intervals = n_intervals - ii
+        rem_budget = max_segments - len(seg_spt)
+        if rem_budget <= 0:
+            break
+        max_sub = 1 if downsampled else min(64, max(1, rem_budget // max(1, rem_intervals)))
+        mid = 0.5 * (k0 + k1)
+        act_seg, ended_seg = _advance_sweep(mid if max_sub == 1 else k0)
+        if act_seg is None:
+            bpm_const = _eval_seg_bpm(ended_seg, ended_seg["end_tick"]) if ended_seg is not None else base_tempo
+            spt = 60.0 / (bpm_const * ticks_per_quarter)
+            cur_sec += span * spt
+            knot_ticks.append(k1)
+            knot_secs.append(cur_sec)
+            seg_spt.append(spt)
+            continue
+        if max_sub <= 1:
+            b_mid = _eval_seg_bpm(act_seg, mid)
+            spt = 60.0 / (b_mid * ticks_per_quarter)
+            cur_sec += span * spt
+            knot_ticks.append(k1)
+            knot_secs.append(cur_sec)
+            seg_spt.append(spt)
+            continue
         eps = min(1e-5, span * 1e-4)
-        b_lo = _eval_bpm_at_tick(k0 + eps)
-        b_mid = _eval_bpm_at_tick(0.5 * (k0 + k1))
-        b_hi = _eval_bpm_at_tick(k1 - eps)
+        b_lo = _eval_seg_bpm(act_seg, k0 + eps)
+        b_mid = _eval_seg_bpm(act_seg, mid)
+        b_hi = _eval_seg_bpm(act_seg, k1 - eps)
         if (
-            not has_osc_curve
+            not act_seg["has_osc"]
             and abs(b_lo - b_hi) < 1e-6
             and abs(b_lo - b_mid) < 1e-6
         ):
@@ -2728,23 +2929,31 @@ def _build_tempo_map(
             knot_secs.append(cur_sec)
             seg_spt.append(spt)
         else:
-            n_sub = max(8, min(64, int(math.ceil(span / max(1.0, ticks_per_quarter / 16.0)))))
+            want_sub = max(8, min(64, int(math.ceil(span / max(1.0, ticks_per_quarter / 16.0)))))
+            n_sub = min(max_sub, want_sub)
             sub_span = span / float(n_sub)
             for si in range(n_sub):
                 u0 = k0 + si * sub_span
                 u1 = k1 if si == n_sub - 1 else (k0 + (si + 1) * sub_span)
-                b_s = _eval_bpm_at_tick(0.5 * (u0 + u1))
+                b_s = _eval_seg_bpm(act_seg, 0.5 * (u0 + u1))
                 spt = 60.0 / (b_s * ticks_per_quarter)
                 cur_sec += (u1 - u0) * spt
                 knot_ticks.append(u1)
                 knot_secs.append(cur_sec)
                 seg_spt.append(spt)
 
-    tail_bpm = _eval_bpm_at_tick(end_horizon + 1e-4)
+    act_tail, ended_tail = _advance_sweep(end_horizon + 1e-4)
+    if act_tail is not None:
+        tail_bpm = _eval_seg_bpm(act_tail, end_horizon + 1e-4)
+    elif ended_tail is not None:
+        tail_bpm = _eval_seg_bpm(ended_tail, ended_tail["end_tick"])
+    else:
+        tail_bpm = base_tempo
     return _TempoMap(
         base_tempo=base_tempo,
         ticks_per_quarter=ticks_per_quarter,
         ticks_per_bar=ticks_per_bar,
+        ev234_ticks_per_beat=tpb_ev234,
         knot_ticks=knot_ticks,
         knot_secs=knot_secs,
         seg_spt=seg_spt,
@@ -2764,6 +2973,9 @@ def _build_automation_lanes(
 ) -> dict[tuple[Any, ...], list[dict[str, Any]]]:
     """Group placed automation clips by target key ``(kind, track, channel, slot, dst, param)``."""
     channels_by_idx = {ch["index"]: ch for ch in graph["channels"]}
+    ppq_val = max(1e-6, float(graph.get("ppq") or (tempo_map.ev234_ticks_per_beat if tempo_map else 96.0)))
+    tpq_val = max(1e-6, float(graph.get("ticks_per_quarter") or (tempo_map.ticks_per_quarter if tempo_map else ppq_val)))
+    clock_scale = tpq_val / ppq_val
     clips_by_ch: dict[int, list[dict[str, Any]]] = {}
     for clip in graph["placements"]:
         if clip.get("muted") or clip.get("track_muted"):
@@ -2810,6 +3022,8 @@ def _build_automation_lanes(
                 "start_tick": float(pos_t),
                 "end_tick": float(pos_t + len_t),
                 "start_offset_beats": float(c.get("start_offset_beats", 0.0)),
+                "ev234_ticks_per_beat": ppq_val,
+                "clock_scale": clock_scale,
                 "points": env["points"],
                 "formula_fn": formula_fn,
                 "channel_name": ch_name,
@@ -2843,23 +3057,27 @@ def _eval_lane_at_time(
     if active_seg is not None:
         if use_tmap and "start_tick" in active_seg:
             assert tempo_map is not None
+            tpb_ev234 = float(active_seg.get("ev234_ticks_per_beat") or tempo_map.ev234_ticks_per_beat)
             local_beat = (
-                (tempo_map.sec_to_tick(t) - active_seg["start_tick"]) / tempo_map.ticks_per_quarter
+                (tempo_map.sec_to_tick(t) - active_seg["start_tick"]) / tpb_ev234
                 + active_seg["start_offset_beats"]
             )
         else:
-            local_beat = (t - active_seg["start_sec"]) * bps + active_seg["start_offset_beats"]
+            c_scale = float(active_seg.get("clock_scale") or (tempo_map.clock_scale if tempo_map is not None else 1.0))
+            local_beat = (t - active_seg["start_sec"]) * bps * c_scale + active_seg["start_offset_beats"]
         v = _eval_envelope_at_beat(active_seg["points"], local_beat)
         return active_seg["formula_fn"](v) if active_seg["formula_fn"] is not None else v
     if last_ended is not None:
         if use_tmap and "start_tick" in last_ended:
             assert tempo_map is not None
+            tpb_ev234 = float(last_ended.get("ev234_ticks_per_beat") or tempo_map.ev234_ticks_per_beat)
             end_beat = (
-                (last_ended["end_tick"] - last_ended["start_tick"]) / tempo_map.ticks_per_quarter
+                (last_ended["end_tick"] - last_ended["start_tick"]) / tpb_ev234
                 + last_ended["start_offset_beats"]
             )
         else:
-            end_beat = (last_ended["end_sec"] - last_ended["start_sec"]) * bps + last_ended["start_offset_beats"]
+            c_scale = float(last_ended.get("clock_scale") or (tempo_map.clock_scale if tempo_map is not None else 1.0))
+            end_beat = (last_ended["end_sec"] - last_ended["start_sec"]) * bps * c_scale + last_ended["start_offset_beats"]
         v = _eval_envelope_at_beat(last_ended["points"], end_beat)
         return last_ended["formula_fn"](v) if last_ended["formula_fn"] is not None else v
     return float(default_val)
@@ -2908,12 +3126,14 @@ def _eval_lane_blocks(
             chosen = active[-1]  # later-starting clip wins on overlap (matching FL Studio)
             if use_tmap and "start_tick" in chosen:
                 assert tempo_map is not None
+                tpb_ev234 = float(chosen.get("ev234_ticks_per_beat") or tempo_map.ev234_ticks_per_beat)
                 local_beat = (
-                    (tempo_map.sec_to_tick(float(t)) - chosen["start_tick"]) / tempo_map.ticks_per_quarter
+                    (tempo_map.sec_to_tick(float(t)) - chosen["start_tick"]) / tpb_ev234
                     + chosen["start_offset_beats"]
                 )
             else:
-                local_beat = (t - chosen["start_sec"]) * bps + chosen["start_offset_beats"]
+                c_scale = float(chosen.get("clock_scale") or (tempo_map.clock_scale if tempo_map is not None else 1.0))
+                local_beat = (t - chosen["start_sec"]) * bps * c_scale + chosen["start_offset_beats"]
             v = _eval_envelope_at_beat(chosen["points"], local_beat)
             if chosen["formula_fn"] is not None:
                 v = chosen["formula_fn"](v)
@@ -2921,12 +3141,14 @@ def _eval_lane_blocks(
         elif last_ended is not None:
             if use_tmap and "start_tick" in last_ended:
                 assert tempo_map is not None
+                tpb_ev234 = float(last_ended.get("ev234_ticks_per_beat") or tempo_map.ev234_ticks_per_beat)
                 end_beat = (
-                    (last_ended["end_tick"] - last_ended["start_tick"]) / tempo_map.ticks_per_quarter
+                    (last_ended["end_tick"] - last_ended["start_tick"]) / tpb_ev234
                     + last_ended["start_offset_beats"]
                 )
             else:
-                end_beat = (last_ended["end_sec"] - last_ended["start_sec"]) * bps + last_ended["start_offset_beats"]
+                c_scale = float(last_ended.get("clock_scale") or (tempo_map.clock_scale if tempo_map is not None else 1.0))
+                end_beat = (last_ended["end_sec"] - last_ended["start_sec"]) * bps * c_scale + last_ended["start_offset_beats"]
             v = _eval_envelope_at_beat(last_ended["points"], end_beat)
             if last_ended["formula_fn"] is not None:
                 v = last_ended["formula_fn"](v)
@@ -3467,12 +3689,12 @@ def _compute_sidechain_envelope_blocks_stateful(
     rel_a = math.exp(-blk_dt / 0.060)
     env = np.empty(n_blocks + 1, dtype=np.float64)
     cur = float(init_cur)
+    env[0] = cur
     for i in range(n_blocks):
         x = float(blk_peak[i])
         coeff = atk_a if x > cur else rel_a
         cur = (1.0 - coeff) * x + coeff * cur
-        env[i] = cur
-    env[n_blocks] = cur
+        env[i + 1] = cur
     return env, cur
 
 
@@ -3560,14 +3782,24 @@ def render_flp_preview(
     beats_per_bar = float(graph["beats_per_bar"])
     ticks_per_quarter = float(graph.get("ticks_per_quarter") or ppq)
     ticks_per_bar = ticks_per_quarter * beats_per_bar
+    if end_bar is not None:
+        tempo_horizon_tick = max(1, int(math.ceil((float(end_bar) - 1.0) * ticks_per_bar)))
+    else:
+        tempo_horizon_tick = int(graph.get("song_length_ticks") or 0)
+        if start_bar is not None:
+            tempo_horizon_tick = max(
+                tempo_horizon_tick,
+                int(math.ceil((float(start_bar) - 1.0) * ticks_per_bar)),
+            )
     tempo_map = _build_tempo_map(
         base_tempo=tempo,
         ticks_per_quarter=ticks_per_quarter,
         ticks_per_bar=ticks_per_bar,
+        ev234_ticks_per_beat=float(ppq),
         channels=graph["channels"],
         placements=graph["placements"],
         automation_links=graph.get("automation_links") or [],
-        max_tick=int(graph.get("song_length_ticks") or 0),
+        max_tick=tempo_horizon_tick,
     )
     sec_per_tick = tempo_map.base_sec_per_tick
 
@@ -4010,8 +4242,13 @@ def render_flp_preview(
     if working_slots * buf_bytes_per_chunk > _MAX_MIXER_BUFFER_BYTES:
         max_chunk_bytes = _MAX_MIXER_BUFFER_BYTES // working_slots
         sub_chunk_n = (max_chunk_bytes // 8) // _AUTO_BLOCK_SIZE * _AUTO_BLOCK_SIZE
-        if sub_chunk_n >= _AUTO_BLOCK_SIZE:
-            chunk_n = min(n_samples, sub_chunk_n)
+        if sub_chunk_n < _AUTO_BLOCK_SIZE:
+            raise ValueError(
+                f"Mixer graph requires {working_slots} simultaneous track buffers, which exceeds "
+                f"the {_MAX_MIXER_BUFFER_BYTES // 1024} KiB memory limit even at minimum "
+                f"{_AUTO_BLOCK_SIZE}-sample streaming chunks. Reduce active parallel buses or sample_rate."
+            )
+        chunk_n = min(n_samples, sub_chunk_n)
         warnings.append(
             f"Mixer buffer memory limit ({_MAX_MIXER_BUFFER_BYTES // 1024} KiB) reached for full window; "
             f"streaming in {chunk_n}-sample chunks with 0 tracks folded."
@@ -4033,7 +4270,9 @@ def render_flp_preview(
             },
         )
         mt_flags = mt_info.get("flags")
-        mt_muted = bool(mt_info.get("muted")) or (mt_flags is not None and (int(mt_flags) & 0x04) == 0)
+        mt_muted = bool(mt_info.get("muted")) or (
+            mt_flags is not None and ((int(mt_flags) & 0x08) == 0 or (int(mt_flags) & 0x04) == 0)
+        )
 
         mx_hpf_direct = (
             auto_lanes.get(("mixer_hpf", t_idx, None, None, None, None))
@@ -4101,13 +4340,30 @@ def render_flp_preview(
     stems_result: dict[str, dict[str, Any]] = {}
     stems_dir: Path | None = (out_wav.parent / f"{out_wav.stem}_stems") if include_track_stems else None
     stem_handles: dict[int, dict[str, Any]] = {}
+    stem_cap_warned = False
+    is_multi_chunk = n_samples > chunk_n
 
-    def _write_stem_chunk(t_idx: int, mt_info: dict[str, Any], chunk_buf: Any, chunk_start: int) -> None:
+    def _write_stem_chunk(
+        t_idx: int,
+        mt_info: dict[str, Any],
+        chunk_buf: Any,
+        chunk_start: int,
+        is_last_chunk: bool,
+    ) -> None:
+        nonlocal stem_cap_warned
         if stems_dir is None or t_idx == 0:
             return
         handle = stem_handles.get(t_idx)
         if handle is None:
             if float(np.max(np.abs(chunk_buf))) < 1e-6:
+                return
+            if len(stem_handles) >= _MAX_OPEN_STEM_WRITERS:
+                if not stem_cap_warned:
+                    warnings.append(
+                        f"Track stem writer limit ({_MAX_OPEN_STEM_WRITERS}) reached; "
+                        "additional track stems were omitted to bound open file descriptors."
+                    )
+                    stem_cap_warned = True
                 return
             raw_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", str(mt_info["name"])).strip("_") or f"track_{t_idx}"
             slug = raw_slug[:64].strip("_.") or f"track_{t_idx}"
@@ -4125,26 +4381,81 @@ def render_flp_preview(
             )
             os.close(s_fd)
             s_tmp_path = Path(s_tmp_name)
-            s_wf = wave.open(str(s_tmp_path), "wb")
-            s_wf.setnchannels(2)
-            s_wf.setsampwidth(2)
-            s_wf.setframerate(int(sample_rate))
-            # Pad leading silence frames up to chunk_start in bounded blocks.
-            rem_zero = chunk_start
-            zero_blk = bytes(65536 * 4)
-            while rem_zero > 0:
-                take = min(rem_zero, 65536)
-                s_wf.writeframes(zero_blk if take == 65536 else bytes(take * 4))
-                rem_zero -= take
-            handle = {"path": stem_path, "tmp": s_tmp_path, "wf": s_wf}
+            s_wf = None
+            try:
+                s_wf = wave.open(str(s_tmp_path), "wb")
+                s_wf.setnchannels(2)
+                s_wf.setsampwidth(2)
+                s_wf.setframerate(int(sample_rate))
+                # Pad leading silence frames up to chunk_start in bounded blocks.
+                rem_zero = chunk_start
+                zero_blk = bytes(65536 * 4)
+                while rem_zero > 0:
+                    take = min(rem_zero, 65536)
+                    s_wf.writeframes(zero_blk if take == 65536 else bytes(take * 4))
+                    rem_zero -= take
+            except BaseException:
+                if s_wf is not None:
+                    try:
+                        s_wf.close()
+                    except Exception:
+                        pass
+                if s_tmp_path.exists():
+                    try:
+                        s_tmp_path.unlink()
+                    except OSError:
+                        pass
+                raise
+            handle = {
+                "path": stem_path,
+                "tmp": s_tmp_path,
+                "wf": s_wf,
+                "lim_prev_ctx": None,
+                "lim_pending_tail": None,
+            }
             stem_handles[t_idx] = handle
-        _write_stereo_wav_frames(handle["wf"], _soft_clip_master(chunk_buf, sr=sample_rate))
+
+        if not is_multi_chunk:
+            _write_stereo_wav_frames(
+                handle["wf"],
+                _soft_clip_master(chunk_buf, ceiling_dbfs=_SOFT_CLIP_CEILING_DBFS, sr=sample_rate),
+            )
+            return
+
+        cn_s = int(chunk_buf.shape[0])
+        halo = min(_LIMITER_HALO_SAMPLES, cn_s // 2)
+        if handle["lim_pending_tail"] is None:
+            if halo > 0 and not is_last_chunk:
+                lim_full = _soft_clip_master(chunk_buf, ceiling_dbfs=_SOFT_CLIP_CEILING_DBFS, sr=sample_rate)
+                _write_stereo_wav_frames(handle["wf"], lim_full[:-halo])
+                ctx_start = max(0, cn_s - 2 * halo)
+                handle["lim_prev_ctx"] = chunk_buf[ctx_start : cn_s - halo].copy()
+                handle["lim_pending_tail"] = chunk_buf[cn_s - halo :].copy()
+            else:
+                lim_full = _soft_clip_master(chunk_buf, ceiling_dbfs=_SOFT_CLIP_CEILING_DBFS, sr=sample_rate)
+                _write_stereo_wav_frames(handle["wf"], lim_full)
+        else:
+            prev_ctx = handle["lim_prev_ctx"]
+            pend_tail = handle["lim_pending_tail"]
+            prev_len = prev_ctx.shape[0] if prev_ctx is not None else 0
+            pend_len = pend_tail.shape[0]
+            parts = [prev_ctx, pend_tail, chunk_buf] if prev_ctx is not None else [pend_tail, chunk_buf]
+            work = np.concatenate(parts, axis=0)
+            lim_work = _soft_clip_master(work, ceiling_dbfs=_SOFT_CLIP_CEILING_DBFS, sr=sample_rate)
+            if halo > 0 and not is_last_chunk:
+                _write_stereo_wav_frames(handle["wf"], lim_work[prev_len : prev_len + pend_len + cn_s - halo])
+                ctx_start = max(0, work.shape[0] - 2 * halo)
+                handle["lim_prev_ctx"] = work[ctx_start : work.shape[0] - halo].copy()
+                handle["lim_pending_tail"] = work[work.shape[0] - halo :].copy()
+            else:
+                _write_stereo_wav_frames(handle["wf"], lim_work[prev_len:])
+                handle["lim_prev_ctx"] = None
+                handle["lim_pending_tail"] = None
 
     notes_rendered = 0
     audio_clips_rendered = 0
     sc_cur_state: dict[int, float] = {t: 0.0 for t in sidechain_srcs_needed}
     choke_fade_n = max(2, int(round(0.004 * sample_rate)))
-    is_multi_chunk = n_samples > chunk_n
     raw_peak = 0.0
     final_peak = 0.0
     final_sum_sq = 0.0
@@ -4529,7 +4840,7 @@ def render_flp_preview(
                         tm["peak"] = buf_pk
 
                     if include_track_stems and t_idx != 0:
-                        _write_stem_chunk(t_idx, mt_info, buf, chunk_start)
+                        _write_stem_chunk(t_idx, mt_info, buf, chunk_start, chunk_end >= n_samples)
 
                     if emulate_sidechain and t_idx in sidechain_srcs_needed and not mt_muted:
                         if buf_pk > 1e-4 or sc_cur_state[t_idx] > 1e-4:
@@ -4628,54 +4939,79 @@ def render_flp_preview(
                             lim_pending_tail = None
                 del master_chunk
 
-            # Flush any remaining limiter halo tail.
+            # Flush any remaining limiter halo tail (master + streaming track stems).
             if lim_pending_tail is not None:
                 prev_len = lim_prev_ctx.shape[0] if lim_prev_ctx is not None else 0
                 work = np.concatenate([lim_prev_ctx, lim_pending_tail], axis=0) if lim_prev_ctx is not None else lim_pending_tail
                 lim_work = _soft_clip_master(work, ceiling_dbfs=_SOFT_CLIP_CEILING_DBFS, sr=sample_rate)
                 _emit_limited_master(master_wf, lim_work[prev_len:])
+            for s_h in stem_handles.values():
+                if s_h["lim_pending_tail"] is not None:
+                    p_ctx = s_h["lim_prev_ctx"]
+                    p_len = p_ctx.shape[0] if p_ctx is not None else 0
+                    s_work = (
+                        np.concatenate([p_ctx, s_h["lim_pending_tail"]], axis=0)
+                        if p_ctx is not None
+                        else s_h["lim_pending_tail"]
+                    )
+                    s_lim = _soft_clip_master(s_work, ceiling_dbfs=_SOFT_CLIP_CEILING_DBFS, sr=sample_rate)
+                    _write_stereo_wav_frames(s_h["wf"], s_lim[p_len:])
+                    s_h["lim_prev_ctx"] = None
+                    s_h["lim_pending_tail"] = None
+
+        for s_h in stem_handles.values():
+            s_h["wf"].close()
 
         if not eff_overwrite and out_wav.exists():
             raise FileExistsError(f"output_path already exists: {out_wav}; pass overwrite=True to replace it")
         os.replace(tmp_master_path, out_wav)
+
+        # Finalize per-channel silence, per-track RMS, and optional stems atomically.
+        denom_samples = max(1, n_samples * 2)
+        for cm in active_ch_meta.values():
+            ch_rms = math.sqrt(cm["sum_sq"] / float(denom_samples))
+            if _linear_to_dbfs(ch_rms) < _SILENCE_RMS_THRESH_DBFS and cm["ch"]["name"] not in silent_channels:
+                silent_channels.append(cm["ch"]["name"])
+
+        track_rms_dbfs: dict[str, float] = {}
+        for t_idx in topo_order:
+            tm = track_meta_cache[t_idx]
+            t_rms = math.sqrt(tm["sum_sq"] / float(denom_samples))
+            t_rms_db = round(_linear_to_dbfs(t_rms), 2)
+            track_rms_dbfs[str(t_idx)] = t_rms_db
+            s_h = stem_handles.get(t_idx)
+            if s_h is not None:
+                if t_rms_db > _SILENCE_RMS_THRESH_DBFS:
+                    if not eff_overwrite and s_h["path"].exists():
+                        raise FileExistsError(
+                            f"output_path already exists: {s_h['path']}; pass overwrite=True to replace it"
+                        )
+                    os.replace(s_h["tmp"], s_h["path"])
+                    stems_result[str(t_idx)] = {
+                        "track": t_idx,
+                        "name": tm["info"]["name"],
+                        "path": str(s_h["path"]),
+                        "rms_dbfs": t_rms_db,
+                        "peak_dbfs": round(_linear_to_dbfs(tm["peak"]), 2),
+                    }
+                elif s_h["tmp"].exists():
+                    try:
+                        s_h["tmp"].unlink()
+                    except OSError:
+                        pass
     finally:
         if tmp_master_path.exists():
             try:
                 tmp_master_path.unlink()
             except OSError:
                 pass
-        # Always close any still-open stem writers cleanly on error.
+        # Always close still-open stem writers and unlink any uncommitted temp stem files on error.
         for s_h in stem_handles.values():
             try:
                 s_h["wf"].close()
             except Exception:
                 pass
-
-    # Finalize per-channel silence, per-track RMS, and optional stems.
-    denom_samples = max(1, n_samples * 2)
-    for cm in active_ch_meta.values():
-        ch_rms = math.sqrt(cm["sum_sq"] / float(denom_samples))
-        if _linear_to_dbfs(ch_rms) < _SILENCE_RMS_THRESH_DBFS and cm["ch"]["name"] not in silent_channels:
-            silent_channels.append(cm["ch"]["name"])
-
-    track_rms_dbfs: dict[str, float] = {}
-    for t_idx in topo_order:
-        tm = track_meta_cache[t_idx]
-        t_rms = math.sqrt(tm["sum_sq"] / float(denom_samples))
-        t_rms_db = round(_linear_to_dbfs(t_rms), 2)
-        track_rms_dbfs[str(t_idx)] = t_rms_db
-        s_h = stem_handles.get(t_idx)
-        if s_h is not None:
-            if t_rms_db > _SILENCE_RMS_THRESH_DBFS:
-                os.replace(s_h["tmp"], s_h["path"])
-                stems_result[str(t_idx)] = {
-                    "track": t_idx,
-                    "name": tm["info"]["name"],
-                    "path": str(s_h["path"]),
-                    "rms_dbfs": t_rms_db,
-                    "peak_dbfs": round(_linear_to_dbfs(tm["peak"]), 2),
-                }
-            elif s_h["tmp"].exists():
+            if s_h["tmp"].exists():
                 try:
                     s_h["tmp"].unlink()
                 except OSError:

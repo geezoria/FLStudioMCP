@@ -71,13 +71,21 @@ def arrange_flp(
         raise ValueError("output_path must differ from source_path (copy-on-write safety)")
     if not dry_run and dst.exists() and not overwrite:
         raise FileExistsError(f"Output file already exists: {dst}. Pass overwrite=True or pick a new output_path.")
+    if not dry_run and overwrite and dst.exists():
+        from .. import flp_builder as _fb
+
+        if _fb.is_file_read_only(dst):
+            raise PermissionError(_fb.read_only_hint(dst))
 
     pkg = _pkg()
     parser = pkg.flp_parser
     size = src.stat().st_size
     if size > parser._MAX_BYTES:
         return {"ok": False, "error": "FLP exceeds the 256 MiB limit"}
-    data = src.read_bytes()
+    with src.open("rb") as fh:
+        data = fh.read(parser._MAX_BYTES + 1)
+    if len(data) > parser._MAX_BYTES:
+        return {"ok": False, "error": "FLP exceeds the 256 MiB limit"}
     before = parser._inspect(data)
     ppq = before["ppq"]
     ver_str = before.get("fl_version") or ""

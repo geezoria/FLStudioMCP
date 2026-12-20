@@ -153,17 +153,18 @@ _PATCH_MINE_QUERIES: dict[str, tuple[tuple[str, str | None], ...]] = {
 _NAME_ROLE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
     (role, re.compile(pattern, re.IGNORECASE))
     for role, pattern in (
-        # Check orchestral strings (including Double Bass / Contrabass) & woodwinds (including Bassoon)
-        # BEFORE generic `bass` so orchestral instruments never misclassify as 3x Osc synth bass!
-        ("strings", r"double[\s_-]+bass|contra[\s_-]?bass|string[\s_-]+bass|upright[\s_-]+bass|string|violin|viola|cello|orchestr"),
-        ("woodwinds", r"\b(?:bassoons?|contrabassoons?|flutes?|piccolos?|oboes?|english\s+horn|clarinets?|woodwinds?|recorders?|pan\s+flute|shakuhachi|ocarina|fife|cor\s+anglais)\b"),
-        ("percussion", r"\b(?:timpani|kettledrum|taiko|tubular\s+bells?|orchestral\s+perc\w*|concert\s+perc\w*|glockenspiel|xylophone|celesta|gong|tam[\s_-]?tam|chimes?)\b"),
+        # Check specific orchestral woodwinds, percussion, brass, and strings BEFORE generic
+        # `bass` / `orchestr` so Contrabassoon, Orchestral Bass Drum, Bass Trombone, and
+        # Double Bass / Contrabass never misclassify!
+        ("woodwinds", r"\b(?:contrabassoons?|bassoons?|flutes?|piccolos?|oboes?|english\s+horn|clarinets?|woodwinds?|recorders?|pan\s+flute|shakuhachi|ocarina|fife|cor\s+anglais)\b"),
+        ("percussion", r"\b(?:timpani|kettledrum|taiko|tubular\s+bells?|(?:orchestral|concert|symphonic)\s+bass[\s_-]?drums?|gran\s+cassa|orchestral\s+perc\w*|concert\s+perc\w*|glockenspiel|xylophone|celesta|gong|tam[\s_-]?tam|chimes?)\b"),
+        ("brass", r"\b(?:brass|trumpets?|trombones?|tuba|french\s+horns?|horns?|sax\w*)\b"),
+        ("strings", r"\b(?:double[\s_-]+bass|contra[\s_-]?bass|string[\s_-]+bass|upright[\s_-]+bass)\b|string|violin|viola|cello|orchestr"),
         ("pluck", r"pluck|marimba|vibra|\bharps?\b|kalimba|\bbells?\b|mallet|\barp\b|pizz"),
         ("bass", r"808|\bbass\b(?![\s_-]?drum)|\bsub\b|reese|boobass"),
         ("piano", r"piano|rhodes|wurli|\be-?piano\b|\bepiano\b|clav|harpsichord|fl keys"),
         ("keys", r"\bkeys?\b|\borgan\b|\be\.?p\b|accordion"),
         ("guitar", r"guitar|\bgtr\b|acoustic\s+gtr|electric\s+gtr"),
-        ("brass", r"brass|trumpet|trombone|tuba|\bhorns?\b|\bsax"),
         ("pad", r"\bpads?\b|atmos|ambien|drone|swell|texture"),
         ("vocal", r"vocal|\bvox\b|voice|choir|acap|soprano|alto|tenor|baritone"),
         ("lead", r"\blead\b|melody|hook|\bsolo\b|whistle"),
@@ -187,7 +188,7 @@ _VOICE_INSTRUMENT_TOKENS: tuple[tuple[re.Pattern[str], tuple[str, ...]], ...] = 
         (r"violin", ("violin", "string")),
         (r"viola", ("violin", "cello", "string")),
         (r"cello", ("cello", "string")),
-        (r"double[\s_-]+bass|contra[\s_-]?bass|upright[\s_-]+bass", ("cello", "string", "bass")),
+        (r"\b(?:double[\s_-]+bass|contra[\s_-]?bass|upright[\s_-]+bass)\b", ("cello", "string", "bass")),
         (r"bassoon|contrabassoon", ("bassoon", "wind", "flute")),
         (r"piccolo|flute|recorder", ("flute", "pan flute", "wind")),
         (r"oboe|english\s+horn|clarinet", ("flute", "wind", "pan flute")),
@@ -691,10 +692,10 @@ def compile_midi_to_flp(
             raise ValueError(f"source_path not found: {src_file}")
         if src_file == out_file:
             raise ValueError("Refusing to overwrite source_path in place; choose a distinct output_path")
-        src_raw = src_file.read_bytes()
         base_info = flp_parser.inspect_flp(src_file)
         if not base_info.get("ok"):
             raise ValueError(f"source_path could not be parsed as an FLP: {base_info.get('error')}")
+        src_raw = flp_builder._read_flp_bytes(src_file)
         fl_ppq = max(1, int(round(flp_builder.effective_quarter_ppq(src_raw))))
         base_ch_offset = max((int(c["index"]) for c in base_info.get("channels") or []), default=-1) + 1
         base_pat_offset = max((int(p["index"]) for p in base_info.get("patterns") or []), default=0)
