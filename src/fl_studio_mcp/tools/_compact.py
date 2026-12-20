@@ -1466,7 +1466,7 @@ def _make_router(
                         f"Resolved alias: action {target_key!r} -> {resolved_name!r}."
                     )
                 return help_out
-            structured_help = {
+            structured_help: dict[str, Any] = {
                 "router": rdef.name,
                 "action_count": len(specs),
                 "actions": [
@@ -1496,12 +1496,48 @@ def _make_router(
                     item["params"] = ", ".join(p_list)
                 item["summary"] = _trim_summary(s.summary, 90)
                 lean_actions.append(item)
-            lean_help = {
+            lean_help: dict[str, Any] = {
                 "router": rdef.name,
                 "action_count": len(specs),
                 "hint": f"Call {rdef.name}(action='help', args={{'action': '<name>'}}) for full schema & param_descriptions.",
                 "actions": lean_actions,
             }
+            if (
+                rdef.passthrough_selector is not None
+                and passthrough_specs
+                and (passthrough_enabled is None or passthrough_enabled())
+            ):
+                active_pt_actions = [passthrough_display[s.name] for s in passthrough_specs]
+                enabled_pt_tools = {s.name for s in passthrough_specs}
+                target_name = rdef.passthrough_router or ""
+                if target_name == "fl_piano_roll":
+                    extra_hints: list[str] = []
+                    if enabled_pt_tools & _SCRIPT_STUDIO_TOOL_NAMES:
+                        extra_hints.append("vfx_script_*")
+                    if "fl_script_generate" in enabled_pt_tools:
+                        extra_hints.extend(("script_validate", "script_simulate"))
+                    alias_part = f" (also accepts {', '.join(extra_hints)})" if extra_hints else ""
+                    pt_note = (
+                        f"Passthrough aliases to {target_name}{alias_part}; call "
+                        f"{rdef.name}(action='help', args={{'action': '<name>'}}) for full schema."
+                    )
+                elif target_name == "fl_flp":
+                    pt_note = (
+                        f"Backwards-compatible passthrough aliases to {target_name}; prefer "
+                        f"{target_name} directly or call {rdef.name}(action='help', args={{'action': '<name>'}}) for full schema."
+                    )
+                else:
+                    pt_note = (
+                        f"Passthrough aliases to {target_name}; call "
+                        f"{rdef.name}(action='help', args={{'action': '<name>'}}) for full schema."
+                    )
+                pt_summary: dict[str, Any] = {
+                    "target_router": target_name,
+                    "actions": active_pt_actions,
+                    "note": pt_note,
+                }
+                structured_help["passthrough_aliases"] = pt_summary
+                lean_help["passthrough_aliases"] = pt_summary
             return CallToolResult(
                 content=[TextContent(type="text", text=json.dumps(lean_help, ensure_ascii=False, separators=(",", ":")))],
                 structured_content=structured_help,

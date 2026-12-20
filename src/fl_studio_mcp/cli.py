@@ -1096,6 +1096,7 @@ def cmd_doctor(a: argparse.Namespace) -> int:
         if math.isfinite(cand):
             ts_val = cand
     age = time.time() - ts_val if ts_val is not None else None
+    bridge_online = False
     if hb is None:
         problems += 1
         _warn("no heartbeat - the controller script has never run. Enable it in MIDI Settings.")
@@ -1112,14 +1113,6 @@ def cmd_doctor(a: argparse.Namespace) -> int:
                     )
         except OSError:
             pass
-        if sys.platform in ("win32", "darwin") and running:
-            from . import fl_windows
-
-            if fl_windows.fl_welcome_wizard_open(bridge_offline=True):
-                _info(
-                    "FL Studio's startup modal / 'Welcome to FL Studio' window is open - "
-                    "dismiss it (Esc) or open a project so MIDI controller scripts initialize."
-                )
     elif not ts_val:
         problems += 1
         _warn("bridge stopped cleanly (FL closed or script disabled)")
@@ -1128,6 +1121,7 @@ def cmd_doctor(a: argparse.Namespace) -> int:
         wakes = hb.get("midi_wakes")
         if (running and hb.get("protocol") == PROTOCOL and type(wakes) is int and wakes > 0
                 and -HEARTBEAT_MAX_AGE <= age <= HEARTBEAT_MAX_AGE):
+            bridge_online = True
             _ok("The running bridge reported MIDI wakes in a fresh heartbeat.")
         else:
             problems += 1
@@ -1155,6 +1149,7 @@ def cmd_doctor(a: argparse.Namespace) -> int:
                 _info(f"heartbeat is {age:.0f}s old - FL closed, frozen, showing a dialog, "
                       "or script disabled")
         else:
+            bridge_online = True
             info = info if isinstance(info, dict) else {}
             version = info.get("bridge_version") or hb.get("bridge_version")
             _ok(f"bridge {version} answered in {rtt:.0f} ms: FL {hb.get('fl_version')}, "
@@ -1167,6 +1162,15 @@ def cmd_doctor(a: argparse.Namespace) -> int:
                 problems += 1
                 _warn(f"FL is running bridge {version} but the server is {__version__} - "
                       "run `flmcp install`, then restart FL or reload the script")
+
+    if not bridge_online and sys.platform in ("win32", "darwin") and running:
+        from . import fl_windows
+
+        if fl_windows.fl_welcome_wizard_open(bridge_offline=True):
+            _warn(
+                "FL Studio's 'Welcome to FL Studio' startup modal is open — "
+                "press Esc or open a project so MIDI controller scripts initialize."
+            )
 
     _doctor_v1_features()
 
