@@ -1148,7 +1148,7 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
         ] = False,
         fx_return_mode: Annotated[
             Literal["printed_with_source", "isolated_wet", "all"],
-            Field(description="How parallel FX return buses (e.g. reverb/delay sends whose feeders also route to Master) are handled when `group_by_bus=True`: `'printed_with_source'` (default: skip duplicate parallel return stems since feeders already print through them), `'isolated_wet'` (temporarily mute feeder->Master direct sends to print pure wet returns and dry sources separately), or `'all'` (legacy print-every-bus)."),
+            Field(description="How parallel FX return buses (e.g. reverb/delay sends whose feeders also route to Master) are handled (applies for both `group_by_bus=False` and `group_by_bus=True`): `'printed_with_source'` (default: skip duplicate parallel return stems since feeders already print through them), `'isolated_wet'` (temporarily mute feeder->Master direct sends to print pure wet returns and dry sources separately), or `'all'` (legacy print-every-bus)."),
         ] = "printed_with_source",
         ctx: Context | None = None,
     ) -> dict[str, Any]:

@@ -14,6 +14,7 @@ import time
 log = logging.getLogger("fl_studio_mcp.keystroke")
 
 HOTKEY_NAME = "Ctrl+Alt+Y (Win) / Cmd+Opt+Y (Mac)"
+MAIN_FORM_CLASS = "TFruityLoopsMainForm"
 
 
 # The canonical request/state file locations and the state-polling helpers live
@@ -42,7 +43,11 @@ def wait_for_state(deadline_sec: float = 3.0) -> dict | None:
 
 
 def send_hotkey_windows() -> bool:
-    """Find FL Studio window and send Ctrl+Alt+Y. Returns True on success."""
+    """Find FL Studio's main window (TFruityLoopsMainForm) and send Ctrl+Alt+Y.
+
+    Returns True only when FL Studio's main window is verified as the foreground
+    window and all SendInput keyboard events are delivered.
+    """
     if sys.platform != "win32":
         return False
     try:
@@ -51,35 +56,52 @@ def send_hotkey_windows() -> bool:
 
         user32 = ctypes.WinDLL("user32", use_last_error=True)
 
-        # 1) Find FL Studio window
+        WNDENUMPROC = ctypes.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
+        user32.EnumWindows.argtypes = [WNDENUMPROC, w.LPARAM]
+        user32.EnumWindows.restype = w.BOOL
+        user32.IsWindowVisible.argtypes = [w.HWND]
+        user32.IsWindowVisible.restype = w.BOOL
+        user32.GetClassNameW.argtypes = [w.HWND, w.LPWSTR, ctypes.c_int]
+        user32.GetClassNameW.restype = ctypes.c_int
+        user32.IsIconic.argtypes = [w.HWND]
+        user32.IsIconic.restype = w.BOOL
+        user32.ShowWindow.argtypes = [w.HWND, ctypes.c_int]
+        user32.ShowWindow.restype = w.BOOL
+        user32.SetForegroundWindow.argtypes = [w.HWND]
+        user32.SetForegroundWindow.restype = w.BOOL
+        user32.GetForegroundWindow.argtypes = []
+        user32.GetForegroundWindow.restype = w.HWND
+
+        # 1) Match ONLY FL Studio's main window class (never by window title substring).
         target_hwnd = [0]
 
-        WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_int, w.HWND, w.LPARAM)
-
         def _enum(hwnd, _):
-            length = user32.GetWindowTextLengthW(hwnd)
-            if length == 0:
+            if not user32.IsWindowVisible(hwnd):
                 return 1
-            buf = ctypes.create_unicode_buffer(length + 1)
-            user32.GetWindowTextW(hwnd, buf, length + 1)
-            title = buf.value
-            if "FL Studio" in title and user32.IsWindowVisible(hwnd):
+            cls_buf = ctypes.create_unicode_buffer(256)
+            if not user32.GetClassNameW(hwnd, cls_buf, len(cls_buf)):
+                return 1
+            if cls_buf.value == MAIN_FORM_CLASS:
                 target_hwnd[0] = hwnd
                 return 0
             return 1
 
         user32.EnumWindows(WNDENUMPROC(_enum), 0)
-        if not target_hwnd[0]:
-            log.warning("FL Studio window not found for keystroke")
+        hwnd = target_hwnd[0]
+        if not hwnd:
+            log.warning("FL Studio main window (%s) not found for keystroke", MAIN_FORM_CLASS)
             return False
 
-        # 2) Bring to foreground (best effort)
-        user32.ShowWindow(target_hwnd[0], 9)  # SW_RESTORE
-        user32.SetForegroundWindow(target_hwnd[0])
+        # 2) Restore only if minimized, bring to foreground, and verify focus before SendInput.
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        user32.SetForegroundWindow(hwnd)
         time.sleep(0.08)
+        if user32.GetForegroundWindow() != hwnd:
+            log.warning("FL Studio window did not become foreground; refusing to send Ctrl+Alt+Y")
+            return False
 
-        # 3) SendInput key combo Ctrl+Alt+Y
-        # Virtual key codes
+        # 3) SendInput key combo Ctrl+Alt+Y (explicit 64-bit-safe ULONG_PTR via c_size_t).
         VK_CONTROL = 0x11
         VK_MENU = 0x12  # alt
         VK_Y = 0x59
@@ -87,13 +109,23 @@ def send_hotkey_windows() -> bool:
         INPUT_KEYBOARD = 1
 
         class KEYBDINPUT(ctypes.Structure):
-            _fields_ = [("wVk", w.WORD), ("wScan", w.WORD), ("dwFlags", w.DWORD),
-                        ("time", w.DWORD), ("dwExtraInfo", ctypes.POINTER(w.ULONG))]
+            _fields_ = [
+                ("wVk", w.WORD),
+                ("wScan", w.WORD),
+                ("dwFlags", w.DWORD),
+                ("time", w.DWORD),
+                ("dwExtraInfo", ctypes.c_size_t),
+            ]
 
         class MOUSEINPUT(ctypes.Structure):
-            _fields_ = [("dx", w.LONG), ("dy", w.LONG), ("mouseData", w.DWORD),
-                        ("dwFlags", w.DWORD), ("time", w.DWORD),
-                        ("dwExtraInfo", ctypes.POINTER(w.ULONG))]
+            _fields_ = [
+                ("dx", w.LONG),
+                ("dy", w.LONG),
+                ("mouseData", w.DWORD),
+                ("dwFlags", w.DWORD),
+                ("time", w.DWORD),
+                ("dwExtraInfo", ctypes.c_size_t),
+            ]
 
         class HARDWAREINPUT(ctypes.Structure):
             _fields_ = [("uMsg", w.DWORD), ("wParamL", w.WORD), ("wParamH", w.WORD)]
@@ -107,7 +139,7 @@ def send_hotkey_windows() -> bool:
         def make_input(vk, up=False):
             i = INPUT()
             i.type = INPUT_KEYBOARD
-            i.u.ki = KEYBDINPUT(vk, 0, KEYEVENTF_KEYUP if up else 0, 0, None)
+            i.u.ki = KEYBDINPUT(vk, 0, KEYEVENTF_KEYUP if up else 0, 0, 0)
             return i
 
         seq = [
@@ -119,7 +151,8 @@ def send_hotkey_windows() -> bool:
             make_input(VK_CONTROL, up=True),
         ]
         arr = (INPUT * len(seq))(*seq)
-        user32.SendInput.argtypes = (w.UINT, ctypes.POINTER(INPUT), ctypes.c_int)
+        user32.SendInput.argtypes = [w.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
+        user32.SendInput.restype = w.UINT
         sent = user32.SendInput(len(seq), arr, ctypes.sizeof(INPUT))
         return sent == len(seq)
     except Exception as e:

@@ -1166,8 +1166,13 @@ def run_piano_roll_script(
         x, y = _tools_icon_coords(user32, caption)
         lparam = ((y & 0xFFFF) << 16) | (x & 0xFFFF)
 
-        for menu in _popup_menus(user32, pids):  # a menu left open would take the keys
-            _post_keys(user32, menu, [VK_ESCAPE])
+        stale_menus = _popup_menus(user32, pids)
+        if stale_menus:
+            for menu in stale_menus:  # a menu left open would take the keys
+                _post_keys(user32, menu, [VK_ESCAPE])
+            dismiss_deadline = time.monotonic() + 0.15
+            while _popup_menus(user32, pids) & stale_menus and time.monotonic() < dismiss_deadline:
+                time.sleep(0.01)
         before = _popup_menus(user32, pids)
         user32.PostMessageW(caption, WM_MOUSEMOVE, 0, lparam)
         user32.PostMessageW(caption, WM_LBUTTONDOWN, MK_LBUTTON, lparam)
@@ -1896,9 +1901,9 @@ def _fl_blocking_dialogs(
 
 
 def _default_changed_flag() -> Any:
-    from .bridge_client import BridgeClient
+    from .bridge_client import get_client
 
-    return BridgeClient().call("project.changedFlag")
+    return get_client().call("project.changedFlag")
 
 
 def _query_fl_clean_state(changed_flag_fn: Callable[[], Any] | None = None) -> tuple[str, Any]:

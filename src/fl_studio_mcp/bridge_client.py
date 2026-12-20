@@ -11,14 +11,13 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from functools import cached_property
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
 
 from . import paths
 from .file_bridge import guard_piano_roll_actions
-from .midi_wake import CoreMidiVirtualSource, find_wake_sender
+from .midi_wake import CoreMidiVirtualSource, _WinMMWakeSender, find_wake_sender
 from .protocol import (
     COMMAND_NAME,
     HEARTBEAT_NAME,
@@ -48,7 +47,96 @@ UNAVAILABLE = (
     " — see fl_ping / docs"
 )
 
+DEFAULT_TIMEOUT = 10.0
+
 _request_lock = threading.Lock()
+_wake_send_lock = threading.Lock()
+_UNSET = object()
+
+
+def _parse_env_timeout(raw: str | None) -> float:
+    """Parse FLMCP_TIMEOUT safely, falling back to DEFAULT_TIMEOUT on empty/placeholder/bad values."""
+    if raw is None:
+        return DEFAULT_TIMEOUT
+    text = raw.strip()
+    if not text or (text.startswith("${") and text.endswith("}")) or "${" in text:
+        log.warning(
+            "FLMCP_TIMEOUT=%r is empty or an uninterpolated bundle placeholder; falling back to %.1fs",
+            raw,
+            DEFAULT_TIMEOUT,
+        )
+        return DEFAULT_TIMEOUT
+    try:
+        parsed = float(text)
+    except ValueError:
+        log.warning("Invalid FLMCP_TIMEOUT=%r; falling back to %.1fs", raw, DEFAULT_TIMEOUT)
+        return DEFAULT_TIMEOUT
+    if not math.isfinite(parsed) or parsed <= 0:
+        log.warning(
+            "FLMCP_TIMEOUT=%r must be positive and finite; falling back to %.1fs",
+            raw,
+            DEFAULT_TIMEOUT,
+        )
+        return DEFAULT_TIMEOUT
+    return parsed
+
+
+def _pid_is_alive(pid: int) -> bool | None:
+    """Return True if process `pid` exists, False if it definitely exited, or None if unknown."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return None
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            ERROR_ACCESS_DENIED = 5
+            ERROR_INVALID_PARAMETER = 87
+
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            if not handle:
+                err = ctypes.get_last_error()
+                if err == ERROR_INVALID_PARAMETER:
+                    return False
+                if err == ERROR_ACCESS_DENIED:
+                    return True
+                return None
+            try:
+                exit_code = wintypes.DWORD(0)
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return exit_code.value == STILL_ACTIVE
+                return None
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return None
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return None
+
+
+def _same_wake_target(a: Callable[[], bool] | None, b: Callable[[], bool] | None) -> bool:
+    if a is b:
+        return True
+    if isinstance(a, _WinMMWakeSender) and isinstance(b, _WinMMWakeSender):
+        return a.port_name.casefold() == b.port_name.casefold() and a.output_id == b.output_id
+    return False
 
 
 def _read_object(path: Path) -> dict[str, Any]:
@@ -115,9 +203,11 @@ def _process_lock(path: Path, deadline: float) -> Iterator[None]:
             import msvcrt
 
             def acquire() -> None:
+                lock_file.seek(0)
                 msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
 
             def release() -> None:
+                lock_file.seek(0)
                 msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
         else:
             import fcntl
@@ -144,50 +234,112 @@ def _process_lock(path: Path, deadline: float) -> Iterator[None]:
             release()
 
 
-def _try_wake(sender: Callable[[], bool] | None) -> None:
-    if sender is not None:
+def _try_wake(sender: Callable[[], bool] | None) -> bool:
+    if sender is None:
+        return False
+    with _wake_send_lock:
         try:
-            sender()
+            return bool(sender())
         except OSError:
             log.debug("MIDI wake failed", exc_info=True)
+            return False
 
 
 class BridgeClient:
     def __init__(self, timeout: float | None = None, *, bridge_dir: str | Path | None = None):
-        self.timeout = float(os.environ.get("FLMCP_TIMEOUT", "10") if timeout is None else timeout)
-        if not math.isfinite(self.timeout) or self.timeout <= 0:
-            raise ValueError("FLMCP_TIMEOUT must be a positive, finite number of seconds")
+        if timeout is None:
+            self.timeout = _parse_env_timeout(os.environ.get("FLMCP_TIMEOUT"))
+        else:
+            self.timeout = float(timeout)
+            if not math.isfinite(self.timeout) or self.timeout <= 0:
+                raise ValueError("FLMCP_TIMEOUT must be a positive, finite number of seconds")
         self.bridge_dir = Path(bridge_dir) if bridge_dir is not None else paths.bridge_dir()
         self.command_file = self.bridge_dir / COMMAND_NAME
         self.response_file = self.bridge_dir / RESPONSE_NAME
         self.heartbeat_file = self.bridge_dir / HEARTBEAT_NAME
         self._last_id = 0
         self._last_heartbeat: dict[str, Any] = {}
+        self._wake_lock = threading.Lock()
+        self._wake_sender_cache: Any = _UNSET
+        self._wake_sender_overridden = False
         self._pump_lock = threading.Lock()
         self._pump_until = 0.0
         self._pump_limit = 0.0
         self._pumping = False
 
-    @cached_property
+    @property
     def _wake_sender(self) -> Callable[[], bool] | None:
-        return find_wake_sender()
+        with self._wake_lock:
+            if self._wake_sender_overridden:
+                return self._wake_sender_cache
+            # Never permanently cache None: retry discovery so late-started loopMIDI
+            # or newly attached MIDI ports recover automatically.
+            if self._wake_sender_cache is _UNSET or self._wake_sender_cache is None:
+                self._wake_sender_cache = find_wake_sender()
+            return self._wake_sender_cache
+
+    @_wake_sender.setter
+    def _wake_sender(self, sender: Callable[[], bool] | None) -> None:
+        with self._wake_lock:
+            self._wake_sender_cache = sender
+            self._wake_sender_overridden = True
+
+    @_wake_sender.deleter
+    def _wake_sender(self) -> None:
+        with self._wake_lock:
+            self._wake_sender_cache = _UNSET
+            self._wake_sender_overridden = False
+
+    def _rediscover_wake_sender(self) -> Callable[[], bool] | None:
+        with self._wake_lock:
+            if self._wake_sender_overridden:
+                return self._wake_sender_cache
+            current = self._wake_sender_cache
+            if isinstance(current, CoreMidiVirtualSource):
+                return current
+            found = find_wake_sender()
+            self._wake_sender_cache = found
+            return found
+
+    def _send_wake(
+        self,
+        sender: Callable[[], bool] | None,
+    ) -> tuple[bool, Callable[[], bool] | None]:
+        if sender is None:
+            sender = self._wake_sender
+        if sender is None:
+            return False, None
+        if _try_wake(sender):
+            return True, sender
+        refreshed = self._rediscover_wake_sender()
+        if refreshed is not None and not _same_wake_target(refreshed, sender):
+            return _try_wake(refreshed), refreshed
+        return False, refreshed
 
     def prepare_wake(self) -> None:
         """Publish the virtual MIDI source before FL receives any tool calls."""
-        self._wake_sender
+        _ = self._wake_sender
 
     def close(self) -> None:
-        """Release any virtual source and reset MIDI discovery."""
+        """Release any virtual source, stop automation wake pump, and reset MIDI discovery."""
+        with self._pump_lock:
+            self._pump_until = 0.0
+            self._pump_limit = 0.0
         with _request_lock:
-            sender = self.__dict__.pop("_wake_sender", None)
+            with self._wake_lock:
+                sender = self._wake_sender_cache
+                self._wake_sender_cache = _UNSET
+                self._wake_sender_overridden = False
             if isinstance(sender, CoreMidiVirtualSource):
                 sender.close()
 
     def reconnect(self) -> None:
         """Rediscover external ports without dropping FL's virtual MIDI input."""
         with _request_lock:
-            if not isinstance(self.__dict__.get("_wake_sender"), CoreMidiVirtualSource):
-                self.__dict__.pop("_wake_sender", None)
+            with self._wake_lock:
+                self._wake_sender_overridden = False
+                if not isinstance(self._wake_sender_cache, CoreMidiVirtualSource):
+                    self._wake_sender_cache = _UNSET
             # Keep the request high-water mark. Health is read fresh on the next ping.
 
     def _fresh_heartbeat(self) -> dict[str, Any]:
@@ -226,6 +378,28 @@ class BridgeClient:
     def is_connected(self) -> bool:
         return bool(self._fresh_heartbeat())
 
+    def _probe_heartbeat(
+        self,
+        sender: Callable[[], bool],
+        deadline: float,
+    ) -> tuple[dict[str, Any], Callable[[], bool] | None]:
+        probe_start = time.monotonic()
+        probe_deadline = min(deadline, probe_start + WAKE_PROBE_TIMEOUT)
+        next_wake = 0.0
+        current_sender: Callable[[], bool] | None = sender
+        while time.monotonic() < probe_deadline:
+            now = time.monotonic()
+            if now >= next_wake:
+                _, current_sender = self._send_wake(current_sender)
+                if current_sender is None:
+                    break
+                next_wake = now + WAKE_RETRY_INTERVAL
+            heartbeat = self._fresh_heartbeat()
+            if heartbeat:
+                return heartbeat, current_sender
+            _sleep_until(probe_deadline, _adaptive_poll_interval(now - probe_start))
+        return self._fresh_heartbeat(), current_sender
+
     def _require_heartbeat(self, action: str, deadline: float) -> dict[str, Any]:
         heartbeat = self._fresh_heartbeat()
         if heartbeat:
@@ -235,18 +409,17 @@ class BridgeClient:
         # Probe before writing anything so a dead controller leaves no queued edit.
         sender = self._wake_sender
         if sender is not None:
-            probe_start = time.monotonic()
-            probe_deadline = min(deadline, probe_start + WAKE_PROBE_TIMEOUT)
-            next_wake = 0.0
-            while time.monotonic() < probe_deadline:
-                now = time.monotonic()
-                if now >= next_wake:
-                    _try_wake(sender)
-                    next_wake = now + WAKE_RETRY_INTERVAL
-                heartbeat = self._fresh_heartbeat()
-                if heartbeat:
-                    return heartbeat
-                _sleep_until(probe_deadline, _adaptive_poll_interval(now - probe_start))
+            heartbeat, used_sender = self._probe_heartbeat(sender, deadline)
+            if heartbeat:
+                return heartbeat
+            # Probe timed out: WinMM/CoreMIDI output IDs may have shifted after
+            # USB MIDI hot-plug or loopMIDI restart. Re-resolve once and retry.
+            if time.monotonic() < deadline:
+                refreshed = self._rediscover_wake_sender()
+                if refreshed is not None and not _same_wake_target(refreshed, used_sender):
+                    heartbeat, _ = self._probe_heartbeat(refreshed, deadline)
+                    if heartbeat:
+                        return heartbeat
         raise RPCError(action, UNAVAILABLE)
 
     def _next_id(self, heartbeat: dict[str, Any]) -> int:
@@ -285,25 +458,61 @@ class BridgeClient:
                 except OSError:
                     log.debug("could not remove bridge temporary file", exc_info=True)
 
-    def _wait_for_response(self, action: str, request_id: int, deadline: float) -> dict[str, Any]:
+    def _wait_for_response(
+        self,
+        action: str,
+        request_id: int,
+        deadline: float,
+        *,
+        fl_pid: int | None = None,
+    ) -> dict[str, Any]:
         sender = self._wake_sender
+        if fl_pid is None:
+            cached_pid = self._last_heartbeat.get("pid")
+            if type(cached_pid) is int and cached_pid > 0:
+                fl_pid = cached_pid
         start = time.monotonic()
         next_wake = 0.0
         next_health_check = start + 0.25
         while time.monotonic() < deadline:
             now = time.monotonic()
             if now >= next_wake:
-                _try_wake(sender)
+                if sender is not None:
+                    _, sender = self._send_wake(sender)
                 next_wake = now + WAKE_RETRY_INTERVAL
             response = _read_object(self.response_file)
             response_id = response.get("id")
             if type(response_id) is int and response_id == request_id and type(response.get("ok")) is bool:
                 return response
             if now >= next_health_check:
-                try:
-                    self._require_heartbeat(action, deadline)
-                except RPCError as error:
-                    raise RPCError(action, f"{error.message}; execution status unknown") from error
+                # Never enforce HEARTBEAT_MAX_AGE while an already-dispatched synchronous
+                # command is executing on FL's UI thread (it blocks heartbeats while running).
+                # Only abort early on an explicit clean shutdown (ts == 0) or FL process exit.
+                hb = _read_object(self.heartbeat_file)
+                hb_ts = hb.get("ts")
+                stopped = (
+                    hb.get("protocol") == PROTOCOL
+                    and type(hb_ts) in (int, float)
+                    and hb_ts == 0
+                )
+                pid_to_check = fl_pid
+                if pid_to_check is None and hb.get("protocol") == PROTOCOL:
+                    hb_pid = hb.get("pid")
+                    if type(hb_pid) is int and hb_pid > 0:
+                        pid_to_check = hb_pid
+                pid_exited = pid_to_check is not None and _pid_is_alive(pid_to_check) is False
+                if stopped or pid_exited:
+                    # Final check in case the response landed right before OnDeInit / exit.
+                    response = _read_object(self.response_file)
+                    response_id = response.get("id")
+                    if type(response_id) is int and response_id == request_id and type(response.get("ok")) is bool:
+                        return response
+                    reason = (
+                        "FL Studio bridge stopped (OnDeInit)"
+                        if stopped
+                        else f"FL Studio process (PID {pid_to_check}) exited"
+                    )
+                    raise RPCError(action, f"{UNAVAILABLE}: {reason}; execution status unknown")
                 next_health_check = now + 0.25
             _sleep_until(deadline, _adaptive_poll_interval(now - start))
         raise RPCError(action, f"no response within {self.timeout:g}s; execution status unknown")
@@ -374,8 +583,10 @@ class BridgeClient:
                     raise TimeoutError("timed out before dispatch")
                 request_id = self._next_id(heartbeat)
                 self._write_command(encode_command(request_id, payload), deadline)
+                raw_pid = heartbeat.get("pid")
+                fl_pid = raw_pid if type(raw_pid) is int and raw_pid > 0 else None
                 try:
-                    response = self._wait_for_response(action, request_id, deadline)
+                    response = self._wait_for_response(action, request_id, deadline, fl_pid=fl_pid)
                 except RPCError:
                     # Replace any unread command with a no-op while preserving the ID.
                     # A handler that already started may still finish.

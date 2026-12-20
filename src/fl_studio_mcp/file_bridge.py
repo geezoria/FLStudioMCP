@@ -108,8 +108,41 @@ def _queue_lock(request_path, timeout=15):
             _LOCKED_QUEUE.reset(token)
 
 
-def _has_pending_request(path):
-    return path.exists() and _read_json(path) != []
+def _clear_corrupt_request(path: Path, reason: str) -> None:
+    log.warning("Clearing corrupt Piano Roll request file %s (%s) back to []", path, reason)
+    try:
+        _write_json(path, [])
+    except OSError:
+        log.warning("Could not clear corrupt Piano Roll request file %s", path, exc_info=True)
+
+
+def _has_pending_request(path: Path) -> bool:
+    if not path.exists():
+        return False
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        _clear_corrupt_request(path, f"invalid UTF-8: {exc}")
+        return False
+    except OSError as exc:
+        log.warning("Could not read Piano Roll request file %s (%s); treating as pending", path, exc)
+        return True
+    if not raw.strip():
+        _clear_corrupt_request(path, "0-byte or whitespace-only")
+        return False
+    try:
+        data = json.loads(raw)
+    except (ValueError, RecursionError) as exc:
+        _clear_corrupt_request(path, f"invalid JSON: {exc}")
+        return False
+    if data == []:
+        return False
+    if isinstance(data, dict) and data.get("actions") == [] and data.get("request_id") is None:
+        return False
+    if not isinstance(data, (list, dict)):
+        _clear_corrupt_request(path, f"unexpected JSON root type {type(data).__name__}")
+        return False
+    return True
 
 
 @contextmanager
