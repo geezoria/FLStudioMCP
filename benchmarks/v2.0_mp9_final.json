@@ -3,19 +3,19 @@
   "flmcp_version": "1.2.1",
   "platform": "win32",
   "python": "3.12.10",
-  "timestamp_utc": "2026-12-20T16:09:23.272721+00:00",
-  "total_duration_sec": 28.67,
+  "timestamp_utc": "2026-12-20T16:42:02.886906+00:00",
+  "total_duration_sec": 29.914,
   "pillars": {
     "preview": {
       "pillar": "preview",
       "available": true,
-      "render_8bar_ms": 205.5,
+      "render_8bar_ms": 204.0,
       "onset_f1": 0.9677,
       "chroma_cosine": 0.9814,
       "automation_delta_db": 107.08,
       "broken_flp_catch_rate": 1.0,
       "pedalboard_available": false,
-      "duration_sec": 1.222
+      "duration_sec": 1.314
     },
     "convergence": {
       "pillar": "convergence",
@@ -28,14 +28,14 @@
       "masking_reduction_db": 10.07,
       "mix_true_peak_violations": 0,
       "mix_non_regression_rate": 1.0,
-      "duration_sec": 0.01
+      "duration_sec": 0.013
     },
     "audio_ai": {
       "pillar": "audio_ai",
       "opaque_recall_at_5": 1.0,
       "opaque_mrr": 1.0,
       "opaque_ndcg_at_5": 1.0,
-      "sample_query_latency_ms": 1.38,
+      "sample_query_latency_ms": 1.47,
       "audio_similarity_p_at_3": 1.0,
       "clap_supported": true,
       "bs_roformer_supported": true,
@@ -44,7 +44,7 @@
       "bass_note_f1": 1.0,
       "chord_frame_accuracy": 1.0,
       "groove_extraction_available": true,
-      "duration_sec": 1.071
+      "duration_sec": 1.193
     },
     "platform_v2": {
       "pillar": "platform_v2",
@@ -55,8 +55,8 @@
       "http_auth_available": true,
       "http_auth_pass_rate": 1.0,
       "console_sse_supported": true,
-      "console_update_latency_ms": 57.36,
-      "duration_sec": 2.94
+      "console_update_latency_ms": 5.27,
+      "duration_sec": 2.735
     },
     "ux_eval": {
       "pillar": "ux_eval",
@@ -69,8 +69,8 @@
       "flat_tool_count": 291,
       "compact_schema_chars": 26704,
       "schema_reduction_pct": 95.07,
-      "js_console_tests_passed": 71,
-      "duration_sec": 23.427
+      "js_console_tests_passed": 72,
+      "duration_sec": 24.659
     }
   }
 }

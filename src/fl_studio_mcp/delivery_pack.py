@@ -1373,6 +1373,7 @@ def _render_delivery_certificate_md(report: dict[str, Any]) -> str:
         f"| **Channels / Mixer Tracks / Patterns** | {proj.get('channel_count', 0)} / {proj.get('mixer_track_count', 0)} / {proj.get('pattern_count', 0)} |",
         f"| **Renderer Used** | `{report.get('renderer_used', 'preview')}` |",
         f"| **Stems Renderer Used** | `{report.get('stems_renderer_used') or 'none'}` |",
+        f"| **Stems Match Master Engine** | {'Yes' if report.get('stems_match_master', True) else 'No (fast offline preview stems — pass stems_renderer=fl for 1:1 FL stems)'} |",
         f"| **Target Platform** | `{report.get('platform', 'spotify')}` ({str(comp.get('target_status', 'unknown')).upper()}) |",
         "",
         "## Master Audio Measurements (BS.1770-4)",
@@ -1756,8 +1757,9 @@ def export_delivery_pack(
                         warnings.append("FL Studio CLI did not produce an MP3 file; Master WAV was exported.")
                 if need_preview_stems:
                     warnings.append(
-                        "FL Studio CLI does not support split mixer tracks; per-track stems were rendered "
-                        "offline via the streaming preview engine (pass stems_renderer='fl' for 1:1 FL Studio trackout stems)."
+                        "Master WAV was rendered via FL Studio CLI while per-track stems used the fast offline "
+                        "preview engine by default (`stems_renderer='auto'`). Pass `stems_renderer='fl'` for "
+                        "1:1 FL Studio trackout stems matching the Master synth/FX engine."
                     )
                     stem_res = _run_preview_render(stems=True, keep_master=False)
                     raw_stems_map = dict(stem_res.get("stems") or {})
@@ -1942,6 +1944,11 @@ def export_delivery_pack(
             "stems_renderer_selected": stems_renderer_selected,
             "stems_renderer_used": stems_renderer_used,
             "stems_renderer_reason": stems_renderer_reason,
+            "stems_match_master": (
+                (not include_stems)
+                or (stems_renderer_used is None)
+                or (renderer_used == stems_renderer_used)
+            ),
             "platform": eff_platform,
             "project": project_meta,
             "master_wav": str(master_wav_path),

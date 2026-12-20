@@ -728,7 +728,9 @@ def register(tools: ToolRegistrar) -> None:
 
         has_tpl = bool(template_id and str(template_id).strip())
         has_code = code is not None
-        if has_tpl == has_code:
+        if not has_tpl and not has_code:
+            raise ValueError("Provide either `template_id` or custom `code`.")
+        if has_tpl and has_code:
             raise ValueError("Provide either `template_id` or custom `code`, not both.")
 
         gen_meta: dict[str, Any] = {}
@@ -888,7 +890,9 @@ def register(tools: ToolRegistrar) -> None:
 
         has_tpl = bool(template_id and str(template_id).strip())
         has_code = code is not None
-        if has_tpl == has_code:
+        if not has_tpl and not has_code:
+            raise ValueError("Provide either `code` or `template_id`.")
+        if has_tpl and has_code:
             raise ValueError("Provide either `code` or `template_id`, not both.")
 
         if has_tpl:

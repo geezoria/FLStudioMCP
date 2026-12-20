@@ -418,7 +418,7 @@ def test_fuzzy_action_suggestions_single_action_help_and_clean_pydantic_errors(m
 # ---------------------------------------------------------------------------
 
 
-def test_all_12_prompts_teach_compact_syntax_and_fix_build_kit_tx_id():
+def test_all_15_prompts_teach_compact_syntax_and_fix_build_kit_tx_id():
     sample_args = {
         "make_beat": {"genre": "trap", "bpm": "140", "bars": "4"},
         "write_chord_progression": {"key": "A minor", "mood": "dark"},
@@ -432,12 +432,15 @@ def test_all_12_prompts_teach_compact_syntax_and_fix_build_kit_tx_id():
         "build_kit_workflow": {"style": "trap", "project_path": "Beat.flp"},
         "arrange_from_reference": {"project_path": "Beat.flp"},
         "first_run_setup": {},
+        "match_reference_mix": {"reference_path": "ref.wav"},
+        "export_release_pack": {"flp_path": "Beat.flp", "output_dir": "out"},
+        "create_fl_script": {"goal": "euclidean chord arp", "kind": "vfx"},
     }
 
     async def exercise():
         async with Client(build_app()) as client:
             listed = (await client.list_prompts()).prompts
-            assert len(listed) == 12
+            assert len(listed) == 15
             for p in listed:
                 res = await client.get_prompt(p.name, sample_args[p.name])
                 text = res.messages[0].content.text

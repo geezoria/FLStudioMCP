@@ -520,7 +520,7 @@ def test_prompts_make_beat_maps_every_genre_to_valid_flp_sketch_beat_style(
         "boombap": "boom_bap",
         "deep_house": "house",
         "tech_house": "house",
-        "rnb": "boom_bap",
+        "rnb": "rnb_neosoul",
         "pop": "house",
         "trap": "trap",
         "house": "house",

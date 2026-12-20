@@ -339,6 +339,18 @@ def _extract_strategy(
             and isinstance(args.get("track"), int)
         ):
             return "inverse", None, ("mixer.setVolumeDb", {"track": args["track"], "db": result["previous_db"]}), None
+        if (
+            tool == "mixer_mute"
+            and isinstance(result.get("previous_muted"), bool)
+            and isinstance(args.get("track"), int)
+        ):
+            return "inverse", None, ("mixer.mute", {"track": args["track"], "muted": result["previous_muted"]}), None
+        if (
+            tool == "mixer_solo"
+            and isinstance(result.get("previous_solo"), bool)
+            and isinstance(args.get("track"), int)
+        ):
+            return "inverse", None, ("mixer.solo", {"track": args["track"], "solo": result["previous_solo"]}), None
         if tool == "pattern_move" and isinstance(args.get("direction"), int) and args["direction"] in (-1, 1):
             return "inverse", None, ("patterns.move", {"direction": -args["direction"]}), None
     if tool in _MANUAL_TOOLS:

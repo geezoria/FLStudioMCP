@@ -174,9 +174,11 @@
       <div id="delivery-platforms" class="delivery-grid" aria-label="Platform compliance cards" hidden></div>
     </section>
     <section id="energy-panel" class="wide" aria-label="Section energy vs reference">
-      <h2>Section energy vs reference</h2>
-      <svg id="energy" viewBox="0 0 640 200" role="img" aria-label="Section loudness, current mix and reference"></svg>
-      <div class="legend"><span>Current mix</span><span class="ref">Reference</span></div>
+      <div id="energy-chart-wrap">
+        <h2>Section energy vs reference</h2>
+        <svg id="energy" viewBox="0 0 640 200" role="img" aria-label="Section loudness, current mix and reference"></svg>
+        <div class="legend"><span>Current mix</span><span class="ref">Reference</span></div>
+      </div>
       <div class="gauges">
         <div class="gauge"><div class="name">Integrated LUFS</div><div class="val" id="g-lufs">–</div><div class="track"><div class="fill" id="f-lufs"></div></div></div>
         <div class="gauge"><div class="name">True peak dBTP</div><div class="val" id="g-tp">–</div><div class="track"><div class="fill" id="f-tp"></div></div></div>

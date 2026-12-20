@@ -19,6 +19,7 @@ import inspect
 import logging
 import math
 import os
+import re
 import shutil
 import signal
 from collections import deque
@@ -787,7 +788,8 @@ def render(flp_path, output_path=None, format="wav", mode="song", split_mixer_tr
     stem_low = project.stem.casefold()
     parent_low = project.parent.name.casefold()
     is_project_folder = bool(stem_low) and (
-        stem_low == parent_low or stem_low in parent_low
+        stem_low == parent_low
+        or bool(re.search(rf"(?:^|[^a-z0-9]){re.escape(stem_low)}(?:$|[^a-z0-9])", parent_low))
     )
     render_switch = flag + "R" if is_project_folder else flag + "Rmix"
     staged_stem = project.stem if is_project_folder else "mix"

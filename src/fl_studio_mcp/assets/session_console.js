@@ -757,9 +757,14 @@
     var openDialogs = [];
     steps.forEach(function (st) {
       if (!st || typeof st !== "object") return;
-      var sid = String(st.step || st.id || "check");
+      var sid = String(st.name || st.step || st.id || "check");
       var details = st.details && typeof st.details === "object" ? st.details : {};
-      if (sid === "bridge_ping" && typeof details.online === "boolean") bridgeOnline = details.online;
+      if (sid === "bridge_ping") {
+        if (typeof details.online === "boolean") bridgeOnline = details.online;
+        if (details.welcome_modal_open === true && !openDialogs.some(function (d) { return /welcome/i.test(d); })) {
+          openDialogs.push("Welcome to FL Studio");
+        }
+      }
       if (sid === "piano_roll_diagnostics" && details.diagnostics && Array.isArray(details.diagnostics.open_dialogs)) {
         openDialogs = details.diagnostics.open_dialogs.map(String);
       }
@@ -1173,7 +1178,7 @@
     sectionSigs.versions = sig;
     var focusedKey = document.activeElement && document.activeElement.dataset && document.activeElement.dataset.rollbackKey;
     list.replaceChildren();
-    if (!versions.length) { list.appendChild(make("li", "empty", "No snapshots in .flmcp/versions yet.")); return; }
+    if (!versions.length) { list.appendChild(make("li", "empty", "No saved versions yet — offline commits appear here automatically.")); return; }
     versions.forEach(function (v) {
       if (!v || typeof v !== "object") return;
       var li = make("li", v.current ? "current" : "");
@@ -1552,6 +1557,8 @@
     var cur = (Array.isArray(e.current) ? e.current : []).filter(function (p) { return p && num(p.bar) != null && num(p.lufs) != null; });
     var ref = (Array.isArray(e.reference) ? e.reference : []).filter(function (p) { return p && num(p.bar) != null && num(p.lufs) != null; });
     var sections = Array.isArray(e.sections) ? e.sections : [];
+    var chartWrap = $("energy-chart-wrap");
+    if (chartWrap) chartWrap.hidden = !(cur.length || ref.length || sections.length);
     var W = 640, H = 200, L = 40, R = 8, T = 10, B = 24;
     var maxBar = 1;
     cur.concat(ref).forEach(function (p) { maxBar = Math.max(maxBar, p.bar); });

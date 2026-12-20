@@ -14,47 +14,32 @@ from ._helpers import _mod, _pkg
 
 def _safe_record_preview_meters(pkg: Any, audit: Any) -> None:
     """Push preview audit loudness/peak/correlation into Session Console meters (best-effort)."""
-    if not isinstance(audit, dict) or audit.get("silent"):
-        return
     try:
-        tp = audit.get("true_peak_dbtp")
-        pkg.session_console.record_meters({
-            "integrated_lufs": audit.get("integrated_lufs"),
-            "true_peak_dbtp": tp if tp is not None else audit.get("peak_dbfs"),
-            "correlation": audit.get("stereo_correlation"),
-        })
+        pkg.session_console.record_preview_audit(audit)
     except Exception:  # noqa: BLE001 - telemetry must never break preview tools
         pass
 
 
 def _safe_record_delivery_compliance(pkg: Any, res: Any) -> None:
     """Push Delivery Pack compliance & loudness telemetry into Session Console (best-effort)."""
-    if not isinstance(res, dict) or not res.get("ok"):
-        return
-    comp = res.get("delivery_compliance")
-    if not isinstance(comp, dict):
-        return
     try:
-        payload = dict(comp)
-        audio = res.get("audio_metrics")
-        if isinstance(audio, dict):
-            for key in (
-                "integrated_lufs",
-                "true_peak_dbtp",
-                "lra_lu",
-                "correlation",
-                "low_end_correlation",
-                "mono_loss_db",
-                "low_end_mono_loss_db",
-                "dc_offset",
-            ):
-                if key not in payload and audio.get(key) is not None:
-                    payload[key] = audio[key]
-        fn = getattr(pkg.session_console, "record_delivery_compliance", None)
+        fn = getattr(pkg.session_console, "record_delivery_pack_result", None)
         if callable(fn):
-            fn(payload)
+            fn(res)
     except Exception:  # noqa: BLE001 - telemetry must never break delivery pack export
         pass
+
+
+def _attach_audio_media(pkg: Any, res: dict[str, Any], wav_path: Any, label: str, max_sec: float = 15.0) -> None:
+    """Attach an inline `_media` audio preview entry when `wav_path` is a non-empty file."""
+    if not wav_path:
+        return
+    p = Path(str(wav_path))
+    if p.is_file() and p.stat().st_size > 0:
+        try:
+            res["_media"] = [pkg.mcp_ux.make_media_entry("audio", p, label=label, max_audio_sec=max_sec)]
+        except (OSError, ValueError):
+            pass
 
 
 def _summarize_inspect_patterns(
@@ -476,33 +461,16 @@ def register(tools: Any) -> None:
         output_path = pkg._guard_optional_path(output_path, mode="write", purpose="preview audio")
         pkg._guard_path_list(vst_plugins, mode="read", purpose="VST plugin")
         res = _mod("flp_preview").render_flp_preview(
-            path,
-            output_path=output_path,
-            overwrite=overwrite,
-            sample_rate=sample_rate,
-            max_seconds=max_seconds,
-            start_bar=start_bar,
-            end_bar=end_bar,
-            use_pedalboard=use_pedalboard,
-            vst_plugins=vst_plugins,
-            run_critique=run_critique,
+            path, output_path=output_path, overwrite=overwrite, sample_rate=sample_rate,
+            max_seconds=max_seconds, start_bar=start_bar, end_bar=end_bar,
+            use_pedalboard=use_pedalboard, vst_plugins=vst_plugins, run_critique=run_critique,
         )
         if isinstance(res, dict) and res.get("ok"):
             _safe_record_preview_meters(pkg, res.get("audit"))
-        if include_media and isinstance(res, dict) and res.get("ok") and res.get("output_path"):
-            wav_path = Path(str(res["output_path"]))
-            if wav_path.is_file() and wav_path.stat().st_size > 0:
-                try:
-                    res["_media"] = [
-                        pkg.mcp_ux.make_media_entry(
-                            "audio",
-                            wav_path,
-                            label=f"FLP Preview: {Path(path).stem}",
-                            max_audio_sec=min(float(max_seconds), 15.0),
-                        )
-                    ]
-                except (OSError, ValueError):
-                    pass
+            if include_media:
+                _attach_audio_media(
+                    pkg, res, res.get("output_path"), f"FLP Preview: {Path(path).stem}", min(float(max_seconds), 15.0),
+                )
         return res
 
     @tools.write("Sketch Full Beat FLP & Preview", destructive=True)
@@ -543,17 +511,9 @@ def register(tools: Any) -> None:
         pkg.path_guard.guard_path(output_path, mode="write", purpose="output project", allow_missing=True)
         kit_dir = pkg._guard_optional_path(kit_dir, mode="write", purpose="kit directory")
         res = _mod("flp_builder").sketch_beat_flp(
-            output_path,
-            style=style,
-            key=key,
-            scale=scale,
-            bpm=bpm,
-            bars=bars,
-            kit_dir=kit_dir,
-            include_preview=include_preview,
-            preview_sample_rate=preview_sample_rate,
-            overwrite=overwrite,
-            dry_run=dry_run,
+            output_path, style=style, key=key, scale=scale, bpm=bpm, bars=bars, kit_dir=kit_dir,
+            include_preview=include_preview, preview_sample_rate=preview_sample_rate,
+            overwrite=overwrite, dry_run=dry_run,
         )
         if isinstance(res, dict) and res.get("ok"):
             eff_style = res.get("style")
@@ -569,21 +529,8 @@ def register(tools: Any) -> None:
             prev = res.get("preview")
             if isinstance(prev, dict) and prev.get("ok"):
                 _safe_record_preview_meters(pkg, prev.get("audit"))
-            prev_wav = prev.get("output_path") if isinstance(prev, dict) else None
-            if include_media and prev_wav:
-                wav_path = Path(str(prev_wav))
-                if wav_path.is_file() and wav_path.stat().st_size > 0:
-                    try:
-                        res["_media"] = [
-                            pkg.mcp_ux.make_media_entry(
-                                "audio",
-                                wav_path,
-                                label=f"Beat Sketch: {eff_style} ({key} {scale})",
-                                max_audio_sec=15.0,
-                            )
-                        ]
-                    except (OSError, ValueError):
-                        pass
+            if include_media and isinstance(prev, dict):
+                _attach_audio_media(pkg, res, prev.get("output_path"), f"Beat Sketch: {eff_style} ({key} {scale})")
         return res
 
     @tools.write("Export Release / Beat-Lease Delivery Pack", destructive=True)
@@ -616,18 +563,9 @@ def register(tools: Any) -> None:
         pkg.path_guard.guard_path(flp_path, mode="read", purpose="source project", allow_missing=False)
         pkg.path_guard.guard_path(output_dir, mode="write", purpose="delivery pack directory", allow_missing=True)
         res = delivery_pack.export_delivery_pack(
-            flp_path,
-            output_dir,
-            renderer=renderer,
-            stems_renderer=stems_renderer,
-            platform=platform,
-            include_stems=include_stems,
-            include_midi=include_midi,
-            include_mp3=include_mp3,
-            zip_stems=zip_stems,
-            max_seconds=max_seconds,
-            overwrite=overwrite,
-            dry_run=dry_run,
+            flp_path, output_dir, renderer=renderer, stems_renderer=stems_renderer, platform=platform,
+            include_stems=include_stems, include_midi=include_midi, include_mp3=include_mp3,
+            zip_stems=zip_stems, max_seconds=max_seconds, overwrite=overwrite, dry_run=dry_run,
         )
         if not dry_run and isinstance(res, dict) and res.get("ok"):
             _safe_record_delivery_compliance(pkg, res)

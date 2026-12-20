@@ -599,3 +599,158 @@ def test_delta_sse_event_meters_stays_under_150_bytes_with_v4_telemetry_populate
         session_console.clear_telemetry()
         console_server._invalidate_mixer_cache()
         console_server._invalidate_health_cache()
+
+
+def test_mp91_selftest_name_key_welcome_offline_overflow_and_mixer_journal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Wave MP9.1 whole-product regressions: real setup_service._step() `name` key, offline
+    Welcome wizard detection, 400-digit int OverflowError -> 403, <150B full meters delta,
+    and console mixer edit journaling with exact-inverse rollback."""
+    from fl_studio_mcp import action_journal, cli, fl_windows, setup_service
+    from fl_studio_mcp.server import build_app
+    from anyio import run
+    from mcp.client import Client
+
+    state_dir = tmp_path / "mp91_state"
+    monkeypatch.setenv(state_store.STATE_DIR_ENV, str(state_dir))
+    monkeypatch.setenv(state_store.PERSIST_STATE_ENV, "0")
+    console_server._invalidate_health_cache()
+    console_server._invalidate_mixer_cache()
+
+    # 1. Real setup_service._step() emits "name" (not "step"): _health_from_self_test must preserve labels & metadata!
+    real_steps = [
+        setup_service._step("bridge_files", "pass", "Bridge up to date"),
+        setup_service._step("midi_wake", "pass", "Wake port ready", details={"wake_port": "fLMCP"}),
+        setup_service._step(
+            "bridge_ping",
+            "pass",
+            "Online",
+            details={"online": True, "fl_version": "26.2.0 [5858]", "api_version": 45},
+        ),
+        setup_service._step(
+            "capture_backend",
+            "pass",
+            "WASAPI available",
+            details={"wasapi_process": {"available": True}},
+        ),
+        setup_service._step("patch_mine", "pass", "1234 presets", details={"patches": 1234}),
+        setup_service._step(
+            "piano_roll_diagnostics",
+            "warn",
+            "Dialog open",
+            details={"diagnostics": {"open_dialogs": ["Welcome to FL Studio"]}},
+        ),
+    ]
+    health = console_server._health_from_self_test({"ok": True, "steps": real_steps})
+    assert health["bridge_online"] is True
+    assert health["fl_version"] == "26.2.0 [5858]"
+    assert health["api_version"] == 45
+    assert health["midi_port"] == "fLMCP"
+    assert health["capture_backend"] == "WASAPI Process Loopback"
+    assert health["patch_mine_count"] == 1234
+    assert health["welcome_modal_open"] is True
+    labels = [c["label"] for c in health["checks"]]
+    assert "Check" not in labels
+    assert "FL Studio Bridge" in labels
+    assert "MIDI Wake Port" in labels
+    assert "Patch Mine Index" in labels
+
+    # 2. Offline Welcome wizard detection when connected=False and FL Studio is running.
+    console_server._invalidate_health_cache()
+    monkeypatch.setattr(console_server.sys, "platform", "win32")
+    monkeypatch.setattr(cli, "fl_instance_count", lambda: 1)
+    monkeypatch.setattr(fl_windows, "fl_welcome_wizard_open", lambda *, bridge_offline=False: bool(bridge_offline))
+    offline_health = console_server._collect_studio_health(False, None)
+    assert offline_health["welcome_modal_open"] is True
+    assert "Welcome to FL Studio" in offline_health["open_dialogs"]
+    assert any(c["id"] == "welcome_modal" and c["status"] == "warn" for c in offline_health["checks"])
+
+    # 3. 400-digit int OverflowError is cleanly rejected (None -> HTTP 403), never crashes!
+    huge = 10**400
+    assert console_server._validate_and_sanitize_action("mixer_set_volume_db", {"track": 1, "db": huge}) is None
+    assert console_server._validate_and_sanitize_action(
+        "plugin_patch_morph", {"action": "morph", "t": huge},
+    ) is None
+    assert session_console._fnum(huge) is None
+
+    # 4. Full-fields live metadata STILL produces < 150 B `event: meters` frame!
+    full_meta = {
+        "tempo": 140.555555,
+        "is_playing": True,
+        "is_recording": True,
+        "bar": 128.75,
+        "song_pos_bars": 128.75,
+        "song_pos": 0.456789123,
+        "position": "03:45:12",
+        "time_str": "03:45",
+        "peak_l": 0.876543,
+        "peak_r": 0.765432,
+    }
+    delta = console_server._build_live_meters_delta((True, full_meta))
+    delta_bytes = len(json.dumps(delta, separators=(",", ":")).encode("utf-8"))
+    assert delta_bytes < 150, f"Full-fields event: meters must stay < 150 B, got {delta_bytes} B: {delta}"
+
+    # 5. Live mixer strip console actions are journaled with exact inverses!
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    class _MixerBridge:
+        def is_connected(self) -> bool:
+            return True
+
+        def call(self, cmd: str, **kw: Any) -> dict[str, Any]:
+            calls.append((cmd, kw))
+            if cmd == "mixer.allTracks":
+                return {
+                    "tracks": [
+                        {"index": 1, "name": "Kick", "volume_db": -2.0, "is_muted": False, "is_solo": False},
+                    ]
+                }
+            if cmd == "mixer.mute":
+                return {"ok": True, "track": kw["track"], "is_muted": kw["muted"]}
+            if cmd == "mixer.solo":
+                return {"ok": True, "track": kw["track"], "is_solo": kw["solo"]}
+            if cmd == "mixer.setVolumeDb":
+                return {"ok": True, "track": kw["track"], "expected_db": kw["db"], "clamped": False}
+            if cmd == "mixer.trackInfo":
+                return {"index": kw["track"], "name": "Kick", "volume_db": -6.0}
+            return {"ok": True}
+
+    monkeypatch.setattr(bridge_client, "get_client", lambda: _MixerBridge())
+    j = action_journal.get_journal()
+    j.clear()
+    # Prime mixer cache so previous_muted / previous_db are captured for exact inverse!
+    console_server._collect_mixer_tracks(True)
+    srv = console_server.ConsoleServer(port=0)
+    res_mute = srv._dispatch_direct("mixer_mute", {"track": 1, "muted": True})
+    assert res_mute["previous_muted"] is False
+    res_vol = srv._dispatch_direct("mixer_set_volume_db", {"track": 1, "db": -6.0})
+    assert res_vol["volume_db"] == -6.0
+    hist = j.history(limit=5)["entries"]
+    assert any(e["tool"] == "mixer_mute" and e["strategy"] == "inverse" for e in hist)
+    assert any(e["tool"] == "mixer_set_volume_db" for e in hist)
+    j.clear()
+
+    # 6. fl_compose(action='variations') alias + distinct fl_script_generate/install errors.
+    monkeypatch.setenv("FLMCP_TOOLSETS", "compact")
+
+    async def _check_mcp() -> None:
+        async with Client(build_app()) as client:
+            h = await client.call_tool("fl_compose", {"action": "help", "args": {"action": "variations"}})
+            assert not h.is_error
+            assert h.structured_content["tool"] == "gen_compose_variations"
+
+            err_none = await client.call_tool("fl_piano_roll", {"action": "script_generate", "args": {}})
+            assert err_none.is_error
+            assert "not both" not in err_none.content[0].text.lower()
+
+            err_both = await client.call_tool(
+                "fl_piano_roll",
+                {"action": "script_generate", "args": {"template_id": "vfx_chord_trigger", "code": "x = 1"}},
+            )
+            assert err_both.is_error
+            assert "not both" in err_both.content[0].text.lower()
+
+    run(_check_mcp)
+    console_server._invalidate_health_cache()
+    console_server._invalidate_mixer_cache()

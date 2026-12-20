@@ -526,6 +526,11 @@ def resolve_router_action_candidates(router_name: str, action: str) -> list[str]
         mapped = _SCRIPT_STUDIO_ACTION_ALIASES.get(act)
         if mapped is not None:
             _add(mapped)
+    elif rname == "fl_compose":
+        if act == "variations":
+            _add("gen_compose_variations")
+        elif act == "companion":
+            _add("gen_compose_companion")
     return candidates
 
 
@@ -1354,6 +1359,10 @@ def _make_router(
         _add_flp_stripped_aliases(alias_map, display_alias)
     elif rdef.name == "fl_piano_roll":
         _add_script_studio_aliases(alias_map)
+    elif rdef.name == "fl_compose":
+        for _alias, _target in (("variations", "compose_variations"), ("companion", "compose_companion")):
+            if _alias not in alias_map and _target in alias_map:
+                alias_map[_alias] = alias_map[_target]
     passthrough_prefixes = (
         _ROUTER_DEFS_BY_NAME[rdef.passthrough_router].prefixes
         if rdef.passthrough_router and rdef.passthrough_router in _ROUTER_DEFS_BY_NAME

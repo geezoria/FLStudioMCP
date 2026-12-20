@@ -5127,3 +5127,60 @@ test("64. Console 4.0 contextual badges, shortcuts legend, zero XSS sinks, and n
   assert.match(CSS_SOURCE, /@media\s*\(max-width:\s*640px\)\{[^\n]*\.delivery-grid\{grid-template-columns:repeat\(2,minmax\(0,1fr\)\)\}/);
   assert.match(CSS_SOURCE, /@media\s*\(max-width:\s*460px\)\{[^\n]*\.delivery-grid\{grid-template-columns:1fr\}/);
 });
+
+test("65. Wave MP9.1: healthFromSelfTest reads setup_service._step() `name` key, hides empty energy chart, and uses producer copy", async (t) => {
+  const env = createConsoleSandbox({
+    initialState: {
+      project: { name: "MP91Polish" },
+      bridge: { connected: false, status: "offline" },
+    },
+    onToolCall: (params) => {
+      if (
+        params &&
+        (params.name === "fl_setup" ||
+          (params.name === "fl_project" && params.arguments && params.arguments.action === "setup"))
+      ) {
+        return {
+          structuredContent: {
+            ok: false,
+            steps: [
+              { name: "bridge_files", status: "pass", summary: "Up to date" },
+              { name: "midi_wake", status: "pass", summary: "Active port fLMCP" },
+              { name: "bridge_ping", status: "fail", summary: "Offline", details: { online: false, welcome_modal_open: true } },
+            ],
+          },
+        };
+      }
+      return { structuredContent: { ok: true } };
+    },
+  });
+  t.after(() => env.cleanup());
+  await tick();
+
+  // Empty energy chart wrapper hides cleanly while gauges remain intact; versions copy has no `.flmcp/versions` jargon.
+  assert.equal(env.el("energy-chart-wrap").hidden, true, "Empty energy chart wrapper should be hidden");
+  assert.ok(
+    !serializeHtml(env.el("versions")).includes(".flmcp/versions"),
+    "Empty versions copy must not expose internal .flmcp/versions path",
+  );
+
+  // Pushing real energy data reveals #energy-chart-wrap immediately.
+  env.pushToolResult({
+    resource_uri: CONSOLE_URI,
+    energy: {
+      sections: [{ name: "Drop", start_bar: 0, end_bar: 8 }],
+      current: [{ bar: 0, lufs: -10 }, { bar: 8, lufs: -8 }],
+    },
+  });
+  assert.equal(env.el("energy-chart-wrap").hidden, false, "Energy chart wrapper should show once data arrives");
+
+  // Clicking Run Self-Test in iframe mode receives raw setup_service._step() `name`-keyed payload.
+  env.el("btn-run-selftest").click();
+  await tick();
+  const checkHtml = serializeHtml(env.el("health-checks"));
+  assert.ok(checkHtml.includes("Bridge &amp; Piano Roll Scripts"), "Must render human label for name='bridge_files'");
+  assert.ok(checkHtml.includes("MIDI Wake Port"), "Must render human label for name='midi_wake'");
+  assert.ok(checkHtml.includes("FL Studio Bridge"), "Must render human label for name='bridge_ping'");
+  assert.ok(checkHtml.includes("FL Studio Modal Dialogs"), "Must surface welcome_modal_open from bridge_ping details");
+  assert.ok(!checkHtml.includes(">check<"), "Must not fall back to generic 'check' label");
+});

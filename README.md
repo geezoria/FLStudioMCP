@@ -30,7 +30,7 @@ was clicked by hand.</sub>
   media attachments, `ctx.report_progress`, `ctx.elicit`, non-blocking background jobs,
   and dynamic `fl_enable_toolsets` (or `FLMCP_TOOLSETS=all` for all 291 individual typed
   tools). Also ships **10 resources** (7 live `fl://*` views + `fl://profile` +
-  `fl://telemetry` + **Session Console 3.0** `ui://flmcp/session-console`) and **15 guided
+  `fl://telemetry` + **Session Console 4.0** `ui://flmcp/session-console`) and **15 guided
   prompts** with argument completions.
 - **Works in FL Studio 2025 and 2026's sandboxed Python.** No sockets or threads
   inside FL — a file transport with an optional MIDI wake-up (see
@@ -220,7 +220,7 @@ appear in clients that support MCP prompts (e.g. the `/` menu in Claude).
 
 | Group | Tools | Highlights |
 | --- | :-: | --- |
-| `meta` | 21 | ping/health with live capability discovery, `fl_setup` (`check`/`fix`/`install_bridge`/`update_bridge`/`self_test` w/ active ASIO audio loopback), reconnect, bridge info, API introspection, raw action, **batch**, toolsets, **zero-round-trip `fl_search_tools` with arg schemas**, **persistent session history & scoped rollback**, **background jobs & takes management**, **Session Console 3.0 w/ live Sync Banner**, **FLBench offline engine self-test & benchmark (100 tasks, 20 categories)** |
+| `meta` | 21 | ping/health with live capability discovery, `fl_setup` (`check`/`fix`/`install_bridge`/`update_bridge`/`self_test` w/ active ASIO audio loopback), reconnect, bridge info, API introspection, raw action, **batch**, toolsets, **zero-round-trip `fl_search_tools` with arg schemas**, **persistent session history & scoped rollback**, **background jobs & takes management**, **Session Console 4.0 w/ Live Mixer, Reference Match & Setup Health**, **FLBench offline engine self-test & benchmark (100 tasks, 20 categories)** |
 | `transport` | 17 | play / stop / record, position, tempo, time signature, metronome, count-in, loop record, overdub, **Step Edit mode + MIDI note passthrough** |
 | `patterns` | 16 | create, rename, clone, clear, color, set length, move selected patterns, double pattern data, find by name |
 | `channels` | 26 | channel rack, step fills and per-step velocity, pitch, pan, shift and repeats, routing, timed note audition, Loop Starter reroll |
@@ -278,7 +278,7 @@ are welcome.
 
 | | **fLMCP** | [karl-andres](https://github.com/karl-andres/fl-studio-mcp) | [rosasynthesiz](https://github.com/rosasynthesiz/flstudio-mcp) | [Rtur2003](https://github.com/Rtur2003/FL-MCP) |
 | --- | --- | --- | --- | --- |
-| Tools | 15 compact tools by default (~7k tokens) covering 291 actions in 15 groups (`all` 291) + zero-round-trip search schemas + dynamic loading + Session Console 3.0 | 61 | 90 | 14 multi-action tools (about 4k tokens) |
+| Tools | 15 compact tools by default (~7k tokens) covering 291 actions in 15 groups (`all` 291) + zero-round-trip search schemas + dynamic loading + Session Console 4.0 | 61 | 90 | 14 multi-action tools (about 4k tokens) |
 | Install | `uvx flmcp-studio install` from PyPI, the MCP Registry, a one-click `.mcpb` for Claude Desktop | from source | from git (the PyPI package is the older v1) | from source, `fl-mcp onboard` |
 | Windows MIDI ports | one loopMIDI port, used only to wake the bridge; commands travel as files | loopMIDI | two loopMIDI ports | one loopMIDI port |
 | Piano-roll notes | filtered edits, slide and portamento in project bars. Windows Tools menu and macOS repeat-script shortcut | hotkey, after one manual run | run `MCP_Apply` by hand once per session | opt-in desktop macro, or by hand |

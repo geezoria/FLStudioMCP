@@ -10,20 +10,13 @@ from mcp.types import Completion, CompletionArgument, CompletionContext, PromptR
 from pydantic import Field
 
 _START = (
-    "Start with fl_ping. All workflows below use native compact domain router calls "
-    "(the default `compact` mode: e.g. `fl_mixer(action='diagnose')`, `fl_flp(action='tx_begin')`, "
-    "`fl_flp(action='inspect_flp')`, `fl_flp(action='memory_get')`, `fl_piano_roll(action='read')`, "
-    "`fl_compose(action='emit_chord_progression')`, `fl_audio(action='build_kit')`, "
-    "`fl_project(action='snapshot')`). Flat tool names shown in parentheses remain supported "
-    "whenever `FLMCP_TOOLSETS=all` (or the relevant group is enabled via `fl_enable_toolsets`). "
-    "Non-discovery `fl_*` meta tools (`fl_setup`, `fl_job_*`, `fl_take_*`, `fl_history`, "
-    "`fl_rollback`, `fl_session_console`) route through `fl_project` in default compact mode "
-    "(e.g. `fl_project(action='setup', args={'action': 'check'})`). "
-    "Audio-side `gen_*` and `song_*` tools (DnB flips, melody transcription) route through "
-    "`fl_audio`, not `fl_compose`. Use `fl_search_tools` to find any action's `router`, "
-    "`router_action`, and typed `args` schema, or call `<router>(action='help', args={'action': ...})` "
-    "for full single-action help. If a required tool is unavailable, use `fl_list_toolsets` to inspect "
-    "active groups. Follow the workflow using the available tools and report any step you could not verify.\n\n"
+    "Start with fl_ping. Use native compact domain routers (default `compact` mode, e.g. "
+    "`fl_mixer(action='diagnose')`, `fl_flp(action='inspect_flp')`, `fl_compose(action='compose_variations')`, "
+    "`fl_audio(action='build_kit')`, `fl_project(action='setup', args={'action': 'check'})`); flat names "
+    "in parentheses work when `FLMCP_TOOLSETS=all` or enabled via `fl_enable_toolsets`. Meta tools "
+    "(`fl_setup`, `fl_job_*`, `fl_take_*`, `fl_history`, `fl_rollback`, `fl_session_console`) route "
+    "through `fl_project`; audio/stem/DnB/voice tools route through `fl_audio`. Use `fl_search_tools` "
+    "or `<router>(action='help', args={'action': ...})` for exact schemas, and report any unverified step.\n\n"
 )
 
 # --- Argument completions -------------------------------------------------------------------

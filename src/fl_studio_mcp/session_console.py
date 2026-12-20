@@ -873,10 +873,13 @@ def _sanitize_persisted_energy(raw: Any) -> dict[str, Any] | None:
 
 
 def _fnum(value: Any) -> float | None:
-    """A finite float, or None for anything else (bools, NaN, inf, strings)."""
+    """A finite float, or None for anything else (bools, NaN, inf, huge ints, strings)."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    out = float(value)
+    try:
+        out = float(value)
+    except (OverflowError, TypeError, ValueError):
+        return None
     return out if math.isfinite(out) else None
 
 
@@ -1248,6 +1251,43 @@ def record_delivery_compliance(report: dict[str, Any]) -> dict[str, Any] | None:
         _TELEMETRY_TS["delivery_compliance"] = ts
     _persist_telemetry_fields({"delivery_compliance": cleaned}, ts)
     return copy.deepcopy(cleaned)
+
+
+def record_preview_audit(audit: Any) -> dict[str, Any] | None:
+    """Push offline preview audit loudness/peak/correlation into console meters (best-effort)."""
+    if not isinstance(audit, dict) or audit.get("silent"):
+        return None
+    tp = audit.get("true_peak_dbtp")
+    return record_meters({
+        "integrated_lufs": audit.get("integrated_lufs"),
+        "true_peak_dbtp": tp if tp is not None else audit.get("peak_dbfs"),
+        "correlation": audit.get("stereo_correlation"),
+    })
+
+
+def record_delivery_pack_result(res: Any) -> dict[str, Any] | None:
+    """Extract and record Delivery Pack compliance + audio metrics (best-effort)."""
+    if not isinstance(res, dict) or not res.get("ok"):
+        return None
+    comp = res.get("delivery_compliance")
+    if not isinstance(comp, dict):
+        return None
+    payload = dict(comp)
+    audio = res.get("audio_metrics")
+    if isinstance(audio, dict):
+        for key in (
+            "integrated_lufs",
+            "true_peak_dbtp",
+            "lra_lu",
+            "correlation",
+            "low_end_correlation",
+            "mono_loss_db",
+            "low_end_mono_loss_db",
+            "dc_offset",
+        ):
+            if key not in payload and audio.get(key) is not None:
+                payload[key] = audio[key]
+    return record_delivery_compliance(payload)
 
 
 def record_sync_state(sync_info: dict[str, Any] | None) -> dict[str, Any] | None:

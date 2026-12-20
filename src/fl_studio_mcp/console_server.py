@@ -84,6 +84,9 @@ _JOURNALED_DIRECT_TOOLS: frozenset[str] = frozenset({
     "project_version_rollback",
     "fl_take_keep",
     "fl_take_discard",
+    "mixer_mute",
+    "mixer_solo",
+    "mixer_set_volume_db",
 })
 _LIVE_PROBE_LOCK = threading.Lock()
 _LIVE_PROBE_IN_FLIGHT = False
@@ -631,6 +634,16 @@ def _is_strict_int(val: Any) -> bool:
     return isinstance(val, int) and not isinstance(val, bool)
 
 
+def _safe_finite_float(val: Any) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    try:
+        out = float(val)
+    except (OverflowError, TypeError, ValueError):
+        return None
+    return out if math.isfinite(out) else None
+
+
 def _normalize_path_key(path: str | Path) -> str:
     return os.path.normcase(os.path.normpath(str(path)))
 
@@ -696,13 +709,8 @@ def _validate_and_sanitize_action(
     if flat_name == "mixer_set_volume_db":
         if not _is_strict_int(flat_args.get("track")) or not (0 <= flat_args["track"] <= 500):
             return None
-        raw_db = flat_args.get("db")
-        if (
-            isinstance(raw_db, bool)
-            or not isinstance(raw_db, (int, float))
-            or not math.isfinite(float(raw_db))
-            or not (-60.0 <= float(raw_db) <= 5.6)
-        ):
+        db_f = _safe_finite_float(flat_args.get("db"))
+        if db_f is None or not (-60.0 <= db_f <= 5.6):
             return None
 
     if flat_name == "fl_setup":
@@ -800,13 +808,8 @@ def _validate_and_sanitize_action(
             return None
         for blend_key in ("t", "alpha"):
             if blend_key in flat_args:
-                val = flat_args[blend_key]
-                if (
-                    isinstance(val, bool)
-                    or not isinstance(val, (int, float))
-                    or not math.isfinite(val)
-                    or not (0.0 <= float(val) <= 1.0)
-                ):
+                val_f = _safe_finite_float(flat_args[blend_key])
+                if val_f is None or not (0.0 <= val_f <= 1.0):
                     return None
         if "location" in flat_args and flat_args["location"] not in ("channel", "mixer"):
             return None
@@ -1416,7 +1419,7 @@ def _health_from_self_test(
     for step in steps:
         if not isinstance(step, dict):
             continue
-        sid = str(step.get("step") or step.get("id") or "").strip()
+        sid = str(step.get("name") or step.get("step") or step.get("id") or "").strip()
         details = step.get("details") if isinstance(step.get("details"), dict) else {}
         if sid == "bridge_ping":
             if isinstance(details.get("online"), bool):
@@ -1425,6 +1428,10 @@ def _health_from_self_test(
                 fl_version = str(details["fl_version"])
             if details.get("api_version") is not None:
                 api_version = details["api_version"]
+            if details.get("welcome_modal_open") is True and not any(
+                "welcome" in d.lower() for d in open_dialogs
+            ):
+                open_dialogs.append("Welcome to FL Studio")
         elif sid == "midi_wake":
             midi_port = details.get("wake_port") or details.get("virtual_source")
         elif sid == "capture_backend":
@@ -1674,8 +1681,9 @@ def _collect_studio_health(
     except Exception:  # noqa: BLE001
         pass
 
-    # 6. Welcome Modal / Open Dialogs check
+    # 6. Welcome Modal / Open Dialogs check (both connected and offline when FL is open)
     open_dialogs: list[str] = []
+    welcome_open = False
     try:
         from . import fl_windows
 
@@ -1683,11 +1691,23 @@ def _collect_studio_health(
             raw_dlgs = fl_windows.open_dialogs()
             if isinstance(raw_dlgs, list):
                 open_dialogs = [str(d) for d in raw_dlgs if d]
+            welcome_open = any("welcome" in d.lower() for d in open_dialogs)
+        elif sys.platform in ("win32", "darwin") and cli.fl_instance_count() > 0:
+            welcome_open = bool(fl_windows.fl_welcome_wizard_open(bridge_offline=True))
+            if welcome_open:
+                open_dialogs = ["Welcome to FL Studio"]
     except Exception:  # noqa: BLE001
         pass
 
-    welcome_open = any("welcome" in d.lower() for d in open_dialogs)
-    if open_dialogs:
+    if welcome_open and not connected:
+        checks.append({
+            "id": "welcome_modal",
+            "label": "FL Studio Welcome Dialog",
+            "status": "warn",
+            "summary": "Startup Welcome dialog is open and blocking the MIDI bridge",
+            "hint": "Press Esc or open/create a project in FL Studio, then click Run Self-Test.",
+        })
+    elif open_dialogs:
         checks.append({
             "id": "welcome_modal",
             "label": "FL Studio Modal Dialogs",
@@ -1793,20 +1813,21 @@ def _build_live_meters_delta(
     }
     bpm = live.get("tempo") if live.get("tempo") is not None else live.get("bpm")
     if bpm is not None:
-        transport["bpm"] = bpm
+        transport["bpm"] = round(float(bpm), 2) if isinstance(bpm, float) else bpm
     bar_val = live.get("bar")
     if bar_val is None:
         bar_val = live.get("song_pos_bars")
     if bar_val is not None:
-        transport["bar"] = bar_val
-    if live.get("song_pos_bars") is not None:
-        transport["song_pos_bars"] = live["song_pos_bars"]
-    for k in ("song_pos", "position"):
-        if live.get(k) is not None:
-            transport[k] = live[k]
+        transport["bar"] = round(float(bar_val), 2) if isinstance(bar_val, float) else bar_val
     raw_time = live.get("time_str")
     if isinstance(raw_time, str) and raw_time.strip():
-        transport["time_str"] = raw_time.strip()
+        transport["time_str"] = raw_time.strip()[:16]
+    elif bar_val is None:
+        for k in ("song_pos", "position"):
+            val = live.get(k)
+            if val is not None:
+                transport[k] = round(float(val), 3) if isinstance(val, float) else val
+                break
 
     live_pl = _linear_peak_to_dbfs(live.get("peak_l"), allow_silent_floor=is_playing) if connected else None
     live_pr = _linear_peak_to_dbfs(live.get("peak_r"), allow_silent_floor=is_playing) if connected else None
@@ -3302,16 +3323,40 @@ class ConsoleServer:
             if flat_name == "mixer_mute":
                 from .bridge_client import get_client
 
-                res = get_client().call("mixer.mute", track=int(flat_args["track"]), muted=bool(flat_args["muted"]))
+                tr = int(flat_args["track"])
+                prev_muted: bool | None = None
+                with _MIXER_CACHE_LOCK:
+                    if _MIXER_CACHE is not None:
+                        for row in _MIXER_CACHE[2]:
+                            if isinstance(row, dict) and row.get("index") == tr and isinstance(row.get("is_muted"), bool):
+                                prev_muted = row["is_muted"]
+                                break
+                res = get_client().call("mixer.mute", track=tr, muted=bool(flat_args["muted"]))
                 _invalidate_mixer_cache()
-                return res if isinstance(res, dict) else {"ok": True, "result": res}
+                out = dict(res) if isinstance(res, dict) else {"ok": True, "result": res}
+                if prev_muted is not None and "previous_muted" not in out:
+                    out["previous_muted"] = prev_muted
+                self._record_console_action(flat_name, flat_args, result=out, ok=out.get("ok") is not False)
+                return out
 
             if flat_name == "mixer_solo":
                 from .bridge_client import get_client
 
-                res = get_client().call("mixer.solo", track=int(flat_args["track"]), solo=bool(flat_args["solo"]))
+                tr = int(flat_args["track"])
+                prev_solo: bool | None = None
+                with _MIXER_CACHE_LOCK:
+                    if _MIXER_CACHE is not None:
+                        for row in _MIXER_CACHE[2]:
+                            if isinstance(row, dict) and row.get("index") == tr and isinstance(row.get("is_solo"), bool):
+                                prev_solo = row["is_solo"]
+                                break
+                res = get_client().call("mixer.solo", track=tr, solo=bool(flat_args["solo"]))
                 _invalidate_mixer_cache()
-                return res if isinstance(res, dict) else {"ok": True, "result": res}
+                out = dict(res) if isinstance(res, dict) else {"ok": True, "result": res}
+                if prev_solo is not None and "previous_solo" not in out:
+                    out["previous_solo"] = prev_solo
+                self._record_console_action(flat_name, flat_args, result=out, ok=out.get("ok") is not False)
+                return out
 
             if flat_name == "mixer_set_volume_db":
                 from .bridge_client import get_client
@@ -3319,18 +3364,28 @@ class ConsoleServer:
                 client = get_client()
                 tr = int(flat_args["track"])
                 db_val = float(flat_args["db"])
+                prev_db: float | None = None
+                with _MIXER_CACHE_LOCK:
+                    if _MIXER_CACHE is not None:
+                        for row in _MIXER_CACHE[2]:
+                            if isinstance(row, dict) and row.get("index") == tr:
+                                prev_db = _safe_finite_float(row.get("volume_db"))
+                                break
                 res = client.call("mixer.setVolumeDb", track=tr, db=db_val)
                 _invalidate_mixer_cache()
+                out: dict[str, Any] = dict(res) if isinstance(res, dict) else {"ok": True, "track": tr, "db": db_val}
                 if isinstance(res, dict):
                     try:
                         info = client.call("mixer.trackInfo", track=int(res.get("track", tr)))
                         if isinstance(info, dict) and info:
-                            info["clamped"] = bool(res.get("clamped", False))
-                            return info
+                            out = dict(info)
+                            out["clamped"] = bool(res.get("clamped", False))
                     except Exception:  # noqa: BLE001
                         log.debug("console mixer_set_volume_db: trackInfo readback skipped", exc_info=True)
-                    return res
-                return {"ok": True, "track": tr, "db": db_val}
+                if prev_db is not None and "previous_db" not in out:
+                    out["previous_db"] = prev_db
+                self._record_console_action(flat_name, flat_args, result=out, ok=out.get("ok") is not False)
+                return out
 
             if flat_name == "fl_setup":
                 from . import setup_service

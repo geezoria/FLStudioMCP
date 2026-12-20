@@ -587,10 +587,11 @@ def test_readme_architecture_ci_ps1_and_docs_sync_hygiene():
     ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     ps1 = (ROOT / "scripts" / "install_windows.ps1").read_text(encoding="utf-8")
 
-    # README mentions companion audio bundle and unifies Session Console 3.0.
+    # README mentions companion audio bundle and unifies Session Console 4.0.
     assert "flmcp-audio-<version>.mcpb" in readme
     assert "Session Console 2.0" not in readme
-    assert "Session Console 3.0" in readme
+    assert "Session Console 3.0" not in readme
+    assert "Session Console 4.0" in readme
 
     # README Tools table counts: project=36, mixer=53, audio=24, total sum = 291.
     rows = re.findall(r"^\|\s*`([a-z_]+)`\s*\|\s*(\d+)\s*\|", readme, re.M)
@@ -600,9 +601,10 @@ def test_readme_architecture_ci_ps1_and_docs_sync_hygiene():
     assert by_group["audio"] == 24
     assert sum(by_group.values()) == 291
 
-    # ARCHITECTURE.md unifies Session Console 3.0 and drops stale (v1.0 & v1.1) heading.
+    # ARCHITECTURE.md unifies Session Console 4.0 and drops stale (v1.0 & v1.1) heading.
     assert "Session Console 2.0" not in arch
-    assert "Session Console 3.0" in arch
+    assert "Session Console 3.0" not in arch
+    assert "Session Console 4.0" in arch
     assert "(v1.0 & v1.1)" not in arch
 
     # CI workflow reflects FLBench (100/100).
