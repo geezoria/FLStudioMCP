@@ -300,12 +300,69 @@ KIT_STYLES: dict[str, dict[str, Any]] = {
             "808": [(1, 1, 0), (2, 1, 0), (5, 1, 0), (6, 1, 0), (9, 1, 0), (10, 1, 0), (13, 1, 0), (14, 1, 0)],
         },
     },
+    "uk_drill": {
+        "label": "UK Drill", "bpm": 142.0, "default_key": "A", "scale": "minor", "insert_offset": 1,
+        "color": "#2E3B59", "tags": ("drill", "uk_drill", "uk"),
+        "characters": {"kick": "punchy", "snare": "bright", "clap": "bright", "hihat_closed": "short",
+                       "hihat_open": "bright", "perc": "short", "808": "subby", "riser": "long", "impact": "dark"},
+        "synth": {
+            "kick": {"style": "trap", "pitch_hz": 50.0, "punch": 0.9, "duration_sec": 0.36},
+            "snare": {"style": "trap", "tone_hz": 205.0, "snap": 0.85, "duration_sec": 0.22},
+            "clap": {"style": "trap", "tone_hz": 490.0, "snap": 0.94, "duration_sec": 0.2},
+            "hihat_closed": {"brightness": 0.78, "duration_sec": 0.05},
+            "hihat_open": {"brightness": 0.72, "duration_sec": 0.35},
+            "perc": {"style": "trap", "tone_hz": 460.0, "snap": 0.45, "duration_sec": 0.11},
+            "808": {"duration_sec": 1.8, "punch": 0.72, "grit": 0.5, "decay_ms": 1300.0, "glide_semitones": 0.0},
+            "riser": {"duration_bars": 2.0, "style": "sub_swell"},
+            "impact": {"duration_sec": 3.0},
+        },
+        "fx_chains": {"kick": "kick_punch", "snare": "snare_crack", "clap": "snare_crack", "808": "sub_mono_tight"},
+        "bus_chain": "drum_bus",
+        "pattern": {
+            "kick": [(0, 1.0), (10, 0.9)],
+            "snare": [(8, 0.98), (14, 0.55)], "clap": [(8, 0.72)],
+            "hihat_closed": [(0, 0.84), (3, 0.68), (6, 0.74), (8, 0.82), (11, 0.68), (12, 0.72),
+                             (14, 0.76), (14.5, 0.58), (15, 0.66)],
+            "hihat_open": [(10, 0.58)], "perc": [(6, 0.48), (13, 0.46)],
+            # 4th tuple element emits an octave (+12st) FL native slide note on the UK Drill turnaround 808.
+            "808": [(0, 6, 0), (10, 6, 0, 12)],
+        },
+    },
+    "lofi": {
+        "label": "Lo-Fi", "bpm": 82.0, "default_key": "D", "scale": "dorian", "insert_offset": 1,
+        "color": "#8C6D53", "tags": ("lofi", "lo_fi", "dusty", "boom"),
+        "characters": {"kick": "dark", "snare": "dark", "clap": "dark", "hihat_closed": "short",
+                       "hihat_open": "dark", "perc": "tonal", "808": "subby", "riser": "long", "impact": "dark"},
+        "synth": {
+            "kick": {"style": "boom_bap", "pitch_hz": 55.0, "punch": 0.62, "duration_sec": 0.34},
+            "snare": {"style": "boom_bap", "tone_hz": 175.0, "snap": 0.55, "duration_sec": 0.24},
+            "clap": {"style": "boom_bap", "tone_hz": 390.0, "snap": 0.72, "duration_sec": 0.2},
+            "hihat_closed": {"brightness": 0.42, "duration_sec": 0.07},
+            "hihat_open": {"brightness": 0.4, "duration_sec": 0.36},
+            "perc": {"style": "boom_bap", "tone_hz": 340.0, "snap": 0.28, "duration_sec": 0.13},
+            "808": {"duration_sec": 1.1, "punch": 0.42, "grit": 0.14, "decay_ms": 750.0, "glide_semitones": 0.0},
+            "riser": {"duration_bars": 2.0, "style": "noise_sweep"},
+            "impact": {"duration_sec": 2.0},
+        },
+        "fx_chains": {"kick": "kick_punch", "snare": "snare_crack", "808": "bass_control"},
+        "bus_chain": "drum_bus",
+        "pattern": {
+            "kick": [(0, 0.95), (7.2, 0.68), (10, 0.84)],
+            "snare": [(4.05, 0.9), (12.05, 0.92)], "clap": [(12.05, 0.42)],
+            "hihat_closed": [(0, 0.68), (2.15, 0.48), (4, 0.64), (6.15, 0.48),
+                             (8, 0.68), (10.15, 0.48), (12, 0.64), (14.15, 0.48)],
+            "hihat_open": [(14.15, 0.45)], "perc": [(3.15, 0.38), (15.1, 0.35)],
+            "808": [(0, 6, 0), (10, 5, 0)],
+        },
+    },
 }
 
 _STYLE_ALIASES = {
-    "darktrap": "dark_trap", "dark": "dark_trap", "drill": "dark_trap",
+    "darktrap": "dark_trap", "dark": "dark_trap",
+    "drill": "uk_drill", "ukdrill": "uk_drill",
     "drum_and_bass": "dnb", "drum_n_bass": "dnb", "drumandbass": "dnb", "jungle": "dnb",
     "boombap": "boom_bap", "hiphop": "boom_bap", "hip_hop": "boom_bap",
+    "lo_fi": "lofi", "lofi_hip_hop": "lofi", "lo_fi_hip_hop": "lofi", "chillhop": "lofi", "chill_hop": "lofi",
     "r&b": "rnb", "r_n_b": "rnb", "randb": "rnb", "soul": "rnb",
     "deep_house": "house", "tech_house": "house", "edm": "pop",
 }
@@ -900,13 +957,24 @@ def _pattern_notes(slot: str, channel: int, pattern: dict[str, list[Any]], scale
     for b in range(bars):
         if slot in PITCHED_SLOTS:
             ordered = sorted(hits, key=lambda h: h[0])
-            for i, (step, length, degree) in enumerate(ordered):
+            for i, hit in enumerate(ordered):
+                step, length, degree = hit[0], hit[1], hit[2]
+                slide_st = hit[3] if len(hit) >= 4 else None
                 nxt = ordered[i + 1][0] if i + 1 < len(ordered) else 16
                 length = min(float(length), float(nxt) - float(step)) or float(length)
                 midi = max(0, min(127, int(base_midi) + _degree_semitones(int(degree), scale)))
+                start_bar = b + float(step) / 16.0
+                length_bars = length / 16.0
                 notes.append({"channel": channel, "midi": midi,
-                              "start_bar": b + float(step) / 16.0, "length_bars": length / 16.0,
+                              "start_bar": start_bar, "length_bars": length_bars,
                               "velocity": 0.85})
+                if slide_st:
+                    slide_midi = max(0, min(127, midi + int(slide_st)))
+                    slide_start = start_bar + length_bars * 0.55
+                    slide_len = max(1.0 / 32.0, length_bars * 0.35)
+                    notes.append({"channel": channel, "midi": slide_midi,
+                                  "start_bar": slide_start, "length_bars": slide_len,
+                                  "velocity": 0.82, "slide": True})
         else:
             for step, vel in hits:
                 notes.append({"channel": channel, "midi": 60, "start_bar": b + float(step) / 16.0,

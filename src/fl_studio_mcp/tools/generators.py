@@ -7,6 +7,7 @@ drop in a full beat or progression without reasoning about MIDI numbers.
 
 from __future__ import annotations
 
+import bisect
 import logging
 import math
 import os
@@ -322,8 +323,20 @@ def _parse_root(root: str) -> int:
     return NOTE_NAMES.index(name) + 12 * (int(octave) + 1)
 
 
+def _lookup_scale(scale: str) -> list[int]:
+    if not isinstance(scale, str) or scale not in SCALES:
+        raise ValueError(f"unknown scale: {scale!r}; valid scales: {', '.join(SCALES)}")
+    return SCALES[scale]
+
+
+def _lookup_chord(quality: str) -> list[int]:
+    if not isinstance(quality, str) or quality not in CHORDS:
+        raise ValueError(f"unknown chord quality: {quality!r}; valid qualities: {', '.join(CHORDS)}")
+    return CHORDS[quality][:]
+
+
 def _chord_midi(root_midi: int, quality: str, inversion: int = 0) -> list[int]:
-    iv = CHORDS[quality][:]
+    iv = _lookup_chord(quality)
     for _ in range(inversion):
         iv.append(iv.pop(0) + 12)
     return [root_midi + x for x in iv]
@@ -342,7 +355,7 @@ def _normalize_quality(raw_qual: str, *, default_minor: bool = False) -> str:
         return lower
     if lower in _CHORD_QUALITY_ALIASES:
         return _CHORD_QUALITY_ALIASES[lower]
-    raise ValueError(f"unknown chord quality: {raw_qual!r}")
+    raise ValueError(f"unknown chord quality: {raw_qual!r}; valid qualities: {', '.join(CHORDS)}")
 
 
 def _roman_semitone_offset(acc: str, numeral_lower: str, scale_deg: list[int]) -> int:
@@ -467,9 +480,7 @@ def _resolve_progression(
     scale: str,
 ) -> list[dict[str, Any]]:
     """Resolve a template name, Roman-numeral string, or custom chord symbol list/string."""
-    if scale not in SCALES:
-        raise ValueError(f"unknown scale: {scale}")
-    scale_deg = SCALES[scale]
+    scale_deg = _lookup_scale(scale)
 
     if isinstance(progression, str):
         key = progression.strip()
@@ -938,6 +949,43 @@ def _build_rich_drum_notes(
     return _format_canonical_notes(notes), round(total_bars_count * bar_span, 5)
 
 
+_MAX_OFFLINE_TAKE_CARRIERS = 256
+_MAX_OFFLINE_TAKE_SLIDES = 128
+
+
+def _finite_note_float(val: Any, field: str, default: float) -> float:
+    if val is None:
+        return default
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"take note {field} must be a finite number, got {val!r}")
+    out = float(val)
+    if not math.isfinite(out):
+        raise ValueError(f"take note {field} must be finite, got {val!r}")
+    return out
+
+
+def _confine_wav_in_dir(dest_dir: Path | str, filename: str) -> tuple[Path, Path]:
+    """Guard ``dest_dir`` via ``path_guard`` and enforce CodeQL-verifiable confinement for ``filename``."""
+    guarded_dir = path_guard.guard_path(
+        dest_dir,
+        mode="write",
+        purpose="variations output directory",
+        allow_missing=True,
+    )
+    base_norm = os.path.normpath(str(guarded_dir))
+    candidate = os.path.normpath(os.path.join(base_norm, filename))
+    prefix = base_norm if base_norm.endswith(os.sep) else base_norm + os.sep
+    if not candidate.startswith(prefix):
+        raise ValueError(f"Audition WAV path escapes directory {base_norm!r}")
+    guarded_wav = path_guard.guard_path(
+        candidate,
+        mode="write",
+        purpose="variations audition WAV",
+        allow_missing=True,
+    )
+    return guarded_dir, guarded_wav
+
+
 def _synth_offline_take_wav(
     take: dict[str, Any],
     *,
@@ -945,7 +993,7 @@ def _synth_offline_take_wav(
     bars: int,
     dest_dir: Path,
     bpm: float = 124.0,
-    sample_rate: int = 22050,
+    sample_rate: int = 44100,
 ) -> Path | None:
     """Synthesize a lightweight offline stereo 16-bit PCM WAV preview for a compose variation take."""
     notes = take.get("notes") or []
@@ -965,50 +1013,92 @@ def _synth_offline_take_wav(
     sec_per_bar = 4.0 * 60.0 / eff_bpm
     total_sec = min(12.0, max(1.0, float(bars) * sec_per_bar + 0.25))
     n_samples = max(sample_rate // 2, int(round(total_sec * sample_rate)))
-    buf = np.zeros((n_samples, 2), dtype=np.float32)
 
-    carriers = [n for n in notes if not n.get("slide")]
-    slide_notes = [n for n in notes if n.get("slide")]
-    for idx, n in enumerate(carriers):
-        t0 = float(n.get("time_bars", 0.0)) * sec_per_bar
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", str(take.get("label") or "take")).strip("._") or "take"
+    tid = re.sub(r"[^A-Za-z0-9._-]+", "_", str(take.get("take_id") or "")).strip("._")
+    seed_slug = re.sub(r"[^0-9A-Za-z_-]+", "_", str(take.get("seed", 0)))
+    suffix = f"_{tid}" if tid else ""
+    guarded_dir, wav_path = _confine_wav_in_dir(dest_dir, f"{safe}_s{seed_slug}{suffix}.wav")
+
+    parsed_carriers: list[tuple[float, float, float, float, int]] = []
+    parsed_slides: list[tuple[float, float, float]] = []
+    for idx, n in enumerate(notes):
+        if not isinstance(n, dict):
+            continue
+        t_bars = _finite_note_float(n.get("time_bars"), "time_bars", 0.0)
+        d_bars = _finite_note_float(n.get("duration_bars"), "duration_bars", 0.25)
+        midi_val = _finite_note_float(n.get("midi"), "midi", 60.0)
+        vel_val = _finite_note_float(n.get("velocity"), "velocity", 0.8)
+        t0 = max(0.0, t_bars) * sec_per_bar
         if t0 >= total_sec:
             continue
-        dur_sec = max(0.03, float(n.get("duration_bars", 0.25)) * sec_per_bar)
+        if n.get("slide"):
+            s_dur = max(0.015, min(total_sec, max(0.0, d_bars) * sec_per_bar))
+            parsed_slides.append((t0, s_dur, midi_val))
+        else:
+            c_dur = max(0.03, min(total_sec, max(0.0, d_bars) * sec_per_bar))
+            parsed_carriers.append((t0, c_dur, midi_val, vel_val, idx))
+
+    if not parsed_carriers:
+        return None
+
+    parsed_carriers.sort(key=lambda item: item[0])
+    carriers = parsed_carriers[:_MAX_OFFLINE_TAKE_CARRIERS]
+    parsed_slides.sort(key=lambda item: item[0])
+    slides_sorted = parsed_slides[:_MAX_OFFLINE_TAKE_SLIDES]
+    slide_starts = [s[0] for s in slides_sorted]
+
+    buf = np.zeros((n_samples, 2), dtype=np.float32)
+    take_seed = int(take.get("seed") or 0)
+    take_label = str(take.get("label") or role)
+    for t0, dur_sec, midi_val, vel_val, idx in carriers:
         t1 = t0 + dur_sec
         attached_slides: list[dict[str, Any]] = []
-        for sl in slide_notes:
-            s0 = float(sl.get("time_bars", 0.0)) * sec_per_bar
-            if t0 - 1e-4 <= s0 < t1:
+        if slide_starts:
+            lo = bisect.bisect_left(slide_starts, t0 - 1e-4)
+            hi = bisect.bisect_left(slide_starts, t1)
+            for s0, s_dur, s_midi in slides_sorted[lo:hi]:
                 attached_slides.append({
                     "start_sec": s0,
-                    "duration_sec": max(0.015, float(sl.get("duration_bars", 0.0625)) * sec_per_bar),
-                    "target_midi": float(sl.get("midi", n.get("midi", 60))),
+                    "duration_sec": s_dur,
+                    "target_midi": s_midi,
                 })
+        start_idx = max(0, int(round(t0 * sample_rate)))
+        rem_samples = n_samples - start_idx
+        if rem_samples <= 0:
+            continue
         voice = flp_preview._synth_generator_voice(
             role=synth_role,
-            midi=float(n.get("midi", 60)),
+            midi=midi_val,
             duration_sec=dur_sec,
-            velocity=float(n.get("velocity", 0.8)),
+            velocity=vel_val,
             mod_x=128,
             release_byte=64,
             sr=sample_rate,
             note_start_sec=t0,
             slides=attached_slides,
-            voice_seed=(int(take.get("seed") or 0) * 1009 + idx) & 0x7FFFFFFF,
-            channel_name=str(take.get("label") or role),
-            max_voice_samples=n_samples,
+            voice_seed=(take_seed * 1009 + idx) & 0x7FFFFFFF,
+            channel_name=take_label,
+            max_voice_samples=rem_samples,
         )
-        start_idx = max(0, int(round(t0 * sample_rate)))
-        copy_n = min(voice.shape[0], n_samples - start_idx)
+        copy_n = min(voice.shape[0], rem_samples)
         if copy_n > 0:
             buf[start_idx : start_idx + copy_n] += voice[:copy_n]
 
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", str(take.get("label") or "take")).strip("_") or "take"
-    tid = re.sub(r"[^A-Za-z0-9._-]+", "_", str(take.get("take_id") or "")).strip("_")
-    suffix = f"_{tid}" if tid else ""
-    wav_path = dest_dir / f"{safe}_s{take.get('seed', 0)}{suffix}.wav"
-    stereo = flp_preview._soft_clip_master(buf)
+    # Consistent loudness normalization across roles (~-14 dBFS RMS, peak <= -3 dBFS, 0 clips).
+    peak = float(np.max(np.abs(buf)))
+    rms = float(np.sqrt(np.mean(buf.astype(np.float64) ** 2)))
+    if peak > 1e-6 and rms > 1e-6:
+        target_rms = 10.0 ** (-14.0 / 20.0)
+        target_peak = 10.0 ** (-3.0 / 20.0)
+        max_boost = 10.0 ** (32.0 / 20.0)
+        peak_headroom = target_peak if synth_role == "drums" else (target_peak * 1.8)
+        gain = min(target_rms / rms, peak_headroom / peak, max_boost)
+        buf = (buf * np.float32(gain)).astype(np.float32)
+
+    guarded_dir.mkdir(parents=True, exist_ok=True)
+    ceiling_db = -1.5 if synth_role == "drums" else -3.0
+    stereo = flp_preview._soft_clip_master(buf, ceiling_dbfs=ceiling_db, sr=sample_rate)
     flp_preview._write_stereo_wav_atomic(wav_path, stereo, sample_rate, overwrite=True)
     return wav_path.resolve()
 
@@ -1100,7 +1190,8 @@ def register(tools: ToolRegistrar) -> None:
         directly. Pure Python; raises on invalid `root` or unknown `scale`.
         """
         root_midi = _parse_root(root)
-        iv = SCALES[scale]
+        iv = _lookup_scale(scale)
+        octaves = _int_range("octaves", octaves, 1, 10)
         notes: list[int] = []
         for o in range(octaves):
             for s in iv:
@@ -1321,15 +1412,13 @@ def register(tools: ToolRegistrar) -> None:
         Use to sketch an instant singable melody idea (supply `seed` to reproduce or `dry_run=True`
         for offline `.flp` workflows). Defaults to `clear_first=True`; verify with `piano_roll_read`.
         """
-        if scale not in SCALES:
-            raise ValueError(f"unknown scale: {scale}")
+        scale_deg = _lookup_scale(scale)
         length_bars = _finite_range("length_bars", length_bars, 0.25, 256.0)
         note_duration_bars = _finite_range("note_duration_bars", note_duration_bars, 1.0 / 64.0, 4.0)
         eff_oct = _int_range("octave_range", octave_range, 1, 6)
 
         rnd = random.Random(seed)
         root_midi = _parse_root(root)
-        scale_deg = SCALES[scale]
         pool = sorted({root_midi + s + 12 * o for o in range(eff_oct) for s in scale_deg})
         root_pc = root_midi % 12
         scale_pcs = {(root_pc + s) % 12 for s in scale_deg}
@@ -1566,11 +1655,9 @@ def register(tools: ToolRegistrar) -> None:
         trap/UK Drill 808s with FL native `slide=True` glides, house/techno/DnB, and acid 303.
         Defaults to `clear_first=True`; verify with `piano_roll_read`.
         """
-        if scale not in SCALES:
-            raise ValueError(f"unknown scale: {scale}")
+        scale_deg = _lookup_scale(scale)
         bar_length = _finite_range("bar_length", bar_length, 0.25, 32.0)
 
-        scale_deg = SCALES[scale]
         root_midi = _parse_root(root)
         root_pc = root_midi % 12
         scale_pcs = {(root_pc + iv) % 12 for iv in scale_deg}
@@ -2498,6 +2585,15 @@ def register(tools: ToolRegistrar) -> None:
         from .. import session_console, variations
 
         output_dir = _guard_optional_path(output_dir, mode="write", purpose="variations output directory")
+        if audition and not dry_run:
+            # Enforce FLMCP_ALLOWED_DIRS even when output_dir=None so %TEMP%\fLMCP_takes cannot bypass it.
+            raw_audition_dir = Path(output_dir) if output_dir is not None else Path(tempfile.gettempdir()) / "fLMCP_takes"
+            path_guard.guard_path(
+                raw_audition_dir,
+                mode="write",
+                purpose="variations output directory",
+                allow_missing=True,
+            )
         src = source_notes
         if src is None and source_channel is not None:
             res = stage_and_run(
@@ -2537,10 +2633,11 @@ def register(tools: ToolRegistrar) -> None:
                 from ..live_audio import capture_live
 
                 assert bridge is not None
-                dest_dir = Path(output_dir) if output_dir is not None else Path(tempfile.gettempdir()) / "fLMCP_takes"
+                raw_dest = Path(output_dir) if output_dir is not None else Path(tempfile.gettempdir()) / "fLMCP_takes"
+                safe = re.sub(r"[^A-Za-z0-9._-]+", "_", str(take.get("label") or "take")).strip("._") or "take"
+                seed_slug = re.sub(r"[^0-9A-Za-z_-]+", "_", str(take.get("seed", 0)))
+                dest_dir, wav_path = _confine_wav_in_dir(raw_dest, f"{safe}_s{seed_slug}.wav")
                 dest_dir.mkdir(parents=True, exist_ok=True)
-                safe = re.sub(r"[^A-Za-z0-9._-]+", "_", str(take.get("label") or "take")).strip("_") or "take"
-                wav_path = dest_dir / f"{safe}_s{take.get('seed', 0)}.wav"
 
                 status: dict[str, Any] = {}
                 try:
@@ -2680,8 +2777,14 @@ def register(tools: ToolRegistrar) -> None:
                 f"FL bridge offline ({exc}); synthesized offline WAV previews for audition."
             )
 
-        if audition and (not stage_live or offline_fallback):
-            dest_dir = Path(output_dir) if output_dir is not None else Path(tempfile.gettempdir()) / "fLMCP_takes"
+        if audition and not dry_run and (not stage_live or offline_fallback):
+            raw_dest = Path(output_dir) if output_dir is not None else Path(tempfile.gettempdir()) / "fLMCP_takes"
+            dest_dir = path_guard.guard_path(
+                raw_dest,
+                mode="write",
+                purpose="variations output directory",
+                allow_missing=True,
+            )
             synth_paths: dict[str, str] = {}
             synth_error: str | None = None
             for take in result.get("takes") or []:
@@ -2694,6 +2797,8 @@ def register(tools: ToolRegistrar) -> None:
                         bars=bars,
                         dest_dir=dest_dir,
                     )
+                except ValueError:
+                    raise
                 except Exception as exc:  # noqa: BLE001 - degrade gracefully if numpy unavailable
                     synth_error = str(exc)
                     break

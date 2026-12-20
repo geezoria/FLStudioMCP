@@ -128,6 +128,7 @@ _FL_MACRO_TOKENS: tuple[str, ...] = (
 )
 
 _ROLE_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("bass", re.compile(r"\breese\b", re.IGNORECASE)),
     ("808", re.compile(r"(?:^|[^a-z0-9])808(?:$|[^a-z0-9])|\bsub(?:[\s_-]?bass)?\b", re.IGNORECASE)),
     ("drums", re.compile(
         r"\b(?:fpc|drumaxx|drumpad|drumsynth|bassdrum|drums?|kit|kick|snare|clap|hi[\s_-]?hat|hat|perc|cymbal|tom|shaker|rim)\b",

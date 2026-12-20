@@ -270,7 +270,9 @@ def register(tools: Any) -> None:
                 "{track, dst}; slot_mix, slot_mute {track, slot 0-based}; plugin_param {track, slot, param} "
                 "or {channel, param}; channel_plugin_param {channel, param}; channel_volume, channel_pan, "
                 "channel_pitch, channel_cutoff, channel_hpf, channel_ofs_vol, channel_ofs_pan {channel 0-based}; "
-                "tempo; master_volume. Mixer tracks are 0-based (0 = Master). Omit to leave the clip unlinked."
+                "tempo; master_volume. Caveat: `mixer_hpf` modulates Track EQ Band 0 shelf frequency (inaudible "
+                "unless Band 0 gain < 0 dB) and `channel_hpf` modulates channel filter cutoff (switch channel "
+                "filter type to HPF in FL). Mixer tracks are 0-based (0 = Master). Omit to leave unlinked."
             )),
         ] = None,
         formula: Annotated[str | None, Field(description="Optional FL link formula applied to the clip value (e.g. 'Input*0.5'); needs `target`.")] = None,
@@ -292,6 +294,15 @@ def register(tools: Any) -> None:
             start_bar=start_bar, track=track, beats_per_bar=beats_per_bar,
             overwrite=overwrite, dry_run=dry_run, target=target, formula=formula,
         )
+        if isinstance(res, dict):
+            hpf_warn = _mod("flp_builder").hpf_target_warning(target)
+            if hpf_warn:
+                existing = res.get("new_warnings")
+                if not isinstance(existing, list):
+                    existing = []
+                    res["new_warnings"] = existing
+                if hpf_warn not in existing:
+                    existing.append(hpf_warn)
         if not dry_run and isinstance(res, dict) and res.get("ok"):
             out = res.get("output_path") or res.get("path") or output_path
             pkg._safe_record_disk_commit(out, summary=f"Added automation clip '{name}'", source="flp_add_automation")
@@ -343,7 +354,7 @@ def register(tools: Any) -> None:
         project_path: Annotated[str, Field(description="Saved `.flp` sketch (loop or a few patterns) to arrange into a full song.")],
         blueprint: Annotated[dict[str, Any] | None, Field(description="Optional explicit structure: {sections: [{name, bars (or start_bar/end_bar), density 0..1?, energy_target 0..1?, energy_lufs?, active_roles? (e.g. ['kick','bass']), transition_in? ('riser'|'fill'|'impact'), filter_sweep?}]}. Takes precedence over `reference_path` and `template`.")] = None,
         reference_path: Annotated[str | None, Field(description="Optional reference track (audio file) whose section structure and energy curve to follow (needs the `[audio]` extra). Used when `blueprint` is omitted.")] = None,
-        template: Annotated[str, Field(description="Built-in structure used when neither `blueprint` nor `reference_path` is given: pop_standard (default), edm_festival, house_club, trap_banger or dnb_roller.")] = "pop_standard",
+        template: Annotated[str, Field(description="Built-in structure used when neither `blueprint` nor `reference_path` is given: pop_standard (default), edm_festival, house_club, trap_banger, uk_drill_banger, or dnb_roller.")] = "pop_standard",
         include_fills: Annotated[bool, Field(description="Add 1-bar drum fills before section changes (default True).")] = True,
         include_transitions: Annotated[bool, Field(description="Add tempo-synced riser/impact Audio Clips at transitions (default True).")] = True,
         include_automation: Annotated[bool, Field(description="Add filter-sweep / energy Automation Clips into builds (default True).")] = True,
@@ -485,7 +496,17 @@ def register(tools: Any) -> None:
     @tools.write("Sketch Full Beat FLP & Preview", destructive=True)
     def project_flp_sketch_beat(
         output_path: Annotated[str, Field(description="Destination `.flp` path for the compiled beat sketch (must end with `.flp`).")],
-        style: Annotated[Literal["dark_trap", "uk_drill", "trap", "boom_bap", "house", "dnb"], Field(description="Beat style blueprint: `'dark_trap'` (default), `'uk_drill'`, `'trap'`, `'boom_bap'`, `'house'`, or `'dnb'`.")] = "dark_trap",
+        style: Annotated[
+            str,
+            Field(
+                description=(
+                    "Beat style blueprint or alias. Canonical styles: `'dark_trap'` (default), `'uk_drill'`, "
+                    "`'trap'`, `'boom_bap'`, `'house'`, `'dnb'`, `'lofi'`. Aliases such as `'drill'`, "
+                    "`'ukdrill'`, `'darktrap'`, `'boombap'`, `'hip_hop'`, `'lo_fi'`, `'chillhop'`, "
+                    "`'deep_house'`, `'tech_house'`, `'drum_and_bass'`, `'jungle'` are normalized automatically."
+                )
+            ),
+        ] = "dark_trap",
         key: Annotated[str, Field(description="Root pitch class (e.g. `'F'`, `'C#'`, `'A'`, `'D'`; default `'F'`).")] = "F",
         scale: Annotated[str, Field(description="Scale name (e.g. `'minor'`, `'phrygian_dominant'`, `'dorian'`, `'major'`; default `'minor'`).")] = "minor",
         bpm: Annotated[float | None, Field(description="Optional tempo override in BPM (40..240); omit to use the style's authentic default BPM.")] = None,
@@ -523,7 +544,8 @@ def register(tools: Any) -> None:
         )
         if not dry_run and isinstance(res, dict) and res.get("ok"):
             out = res.get("output_path") or output_path
-            pkg._safe_record_disk_commit(out, summary=f"Sketched {style} beat ({key} {scale})", source="flp_sketch_beat")
+            eff_style = res.get("style") or style
+            pkg._safe_record_disk_commit(out, summary=f"Sketched {eff_style} beat ({key} {scale})", source="flp_sketch_beat")
             prev = res.get("preview")
             if isinstance(prev, dict) and prev.get("ok"):
                 _safe_record_preview_meters(pkg, prev.get("audit"))
@@ -536,7 +558,7 @@ def register(tools: Any) -> None:
                             pkg.mcp_ux.make_media_entry(
                                 "audio",
                                 wav_path,
-                                label=f"Beat Sketch: {style} ({key} {scale})",
+                                label=f"Beat Sketch: {eff_style} ({key} {scale})",
                                 max_audio_sec=15.0,
                             )
                         ]

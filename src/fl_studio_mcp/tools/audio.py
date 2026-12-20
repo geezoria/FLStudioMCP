@@ -144,6 +144,17 @@ DNB_STYLES: dict[str, dict[int, list[int]]] = {
     "jump_up":  _JUMP_UP_2BAR,
 }
 
+_DNB_STYLE_ALIASES: dict[str, str] = {
+    "two_step": "modern",
+    "2step": "modern",
+    "2_step": "modern",
+}
+
+
+def _resolve_dnb_style(style: str) -> str:
+    norm = str(style or "").strip().lower().replace("-", "_").replace(" ", "_")
+    return _DNB_STYLE_ALIASES.get(norm, norm)
+
 _DNB_MAIN_SNARE_VEL: dict[int, float] = {
     4: 0.97,
     8: 0.97,
@@ -207,9 +218,12 @@ def _dnb_drum_notes(style: str,
                     repeats: int,
                     step_bars: float = 0.0625) -> list[dict]:
     """Convert a 32-step DnB grid into piano-roll notes (2 bars per loop) with dynamic velocities & ghost micro-swing."""
-    grid = DNB_STYLES.get(style)
+    canonical = _resolve_dnb_style(style)
+    grid = DNB_STYLES.get(canonical)
     if grid is None:
-        raise ValueError(f"unknown DnB style: {style}; pick from {list(DNB_STYLES)}")
+        raise ValueError(
+            f"unknown DnB style: {style}; pick from {list(DNB_STYLES)} (aliases: {list(_DNB_STYLE_ALIASES)})"
+        )
     notes: list[dict] = []
     rep = max(1, int(repeats))
     dur_q = round(step_bars * 4 * 0.95, 6)
@@ -219,7 +233,7 @@ def _dnb_drum_notes(style: str,
             for step_idx, bit in enumerate(hits):
                 if not bit:
                     continue
-                vel, swing_bars = _dnb_hit_velocity_and_swing(style, midi_num, step_idx)
+                vel, swing_bars = _dnb_hit_velocity_and_swing(canonical, midi_num, step_idx)
                 t_bars = base_bar + step_idx * step_bars + swing_bars
                 notes.append({
                     "midi": midi_num,
@@ -862,8 +876,8 @@ def register(tools: ToolRegistrar) -> None:
     @tools.write("Write Drum & Bass Groove", destructive=True)
     def gen_emit_dnb_groove(
         style: Annotated[
-            Literal["amen", "think", "modern", "halftime", "neuro", "liquid", "jump_up"],
-            Field(description="2-bar 32-step DnB breakbeat template: 'amen', 'think', 'modern' (default), 'halftime', 'neuro', 'liquid', or 'jump_up'."),
+            Literal["amen", "think", "modern", "two_step", "halftime", "neuro", "liquid", "jump_up"],
+            Field(description="2-bar 32-step DnB breakbeat template: 'amen', 'think', 'modern' (default; alias 'two_step'), 'halftime', 'neuro', 'liquid', or 'jump_up'."),
         ] = "modern",
         repeats: Annotated[
             int,
@@ -896,7 +910,8 @@ def register(tools: ToolRegistrar) -> None:
         Piano Roll drum grooves, or `song_to_dnb_flip` to combine DnB drums with sub-bass
         and melody extracted from a song.
         """
-        notes = _dnb_drum_notes(style, repeats=repeats)
+        canonical = _resolve_dnb_style(style)
+        notes = _dnb_drum_notes(canonical, repeats=repeats)
         bars = 2 * max(1, int(repeats))
         if dry_run:
             bar_notes = [
@@ -913,7 +928,7 @@ def register(tools: ToolRegistrar) -> None:
                 "dry_run": True,
                 "notes": bar_notes,
                 "note_count": len(bar_notes),
-                "style": style,
+                "style": canonical,
                 "bars": bars,
             }
         actions = ([{"action": "clear"}] if clear_first else []) + \
@@ -921,7 +936,7 @@ def register(tools: ToolRegistrar) -> None:
         res = stage_and_run(actions, wait_sec=8.0, channel=channel, pattern=pattern, require_target=True)
         return {"ok": res.get("ok"), "error": res.get("error") or res.get("note"),
                 "notes_written": len(notes) if res.get("ok") else 0,
-                "style": style, "bars": bars,
+                "style": canonical, "bars": bars,
                 "piano_roll_state": res.get("state")}
 
     @tools.write("Create Drum & Bass Flip", destructive=True)
@@ -935,8 +950,8 @@ def register(tools: ToolRegistrar) -> None:
             Field(description="Target DnB tempo in BPM used to map transcribed seconds into bars (default 174.0; set FL's project tempo separately via `transport_set_tempo`)."),
         ] = 174.0,
         dnb_style: Annotated[
-            Literal["amen", "think", "modern", "halftime", "neuro", "liquid", "jump_up"],
-            Field(description="2-bar DnB breakbeat style for the drum layer: 'amen' (default), 'think', 'modern', 'halftime', 'neuro', 'liquid', or 'jump_up'."),
+            Literal["amen", "think", "modern", "two_step", "halftime", "neuro", "liquid", "jump_up"],
+            Field(description="2-bar DnB breakbeat style for the drum layer: 'amen' (default), 'think', 'modern' (alias 'two_step'), 'halftime', 'neuro', 'liquid', or 'jump_up'."),
         ] = "amen",
         dnb_bars: Annotated[
             int,
@@ -1594,7 +1609,7 @@ def register(tools: ToolRegistrar) -> None:
     def audio_build_kit(
         style: Annotated[
             str,
-            Field(description="Kit style blueprint name or alias: 'trap' (default), 'dark_trap', 'house', 'dnb', 'boom_bap', 'rnb', 'pop', or 'techno'."),
+            Field(description="Kit style blueprint name or alias: 'trap' (default), 'dark_trap', 'uk_drill', 'lofi', 'house', 'dnb', 'boom_bap', 'rnb', 'pop', or 'techno' (aliases such as 'drill', 'lo_fi', 'chillhop', 'boombap', 'jungle' are normalized)."),
         ] = "trap",
         key: Annotated[
             str | None,
