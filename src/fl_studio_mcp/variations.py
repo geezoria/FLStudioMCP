@@ -246,15 +246,15 @@ def _parse_ownership(raw: Any) -> dict[str, Any] | None:
 
 
 def _capture_client_ownership(client: Any) -> dict[str, Any]:
-    """Best-effort project identity probe on full bridge clients (skips strict unit fakes)."""
+    """Best-effort project identity probe on any bridge client supporting `project.metadata`."""
     out: dict[str, Any] = {}
-    if client is None or not callable(getattr(client, "is_connected", None)):
+    if client is None:
         return out
     try:
         meta = client.call("project.metadata")
     except Exception:  # noqa: BLE001
         return out
-    if isinstance(meta, dict):
+    if isinstance(meta, dict) and meta.get("ok") is not False:
         title = _clean_project_title(meta.get("title") or meta.get("project_title"))
         if title:
             out["project_title"] = title
@@ -266,34 +266,59 @@ def _capture_client_ownership(client: Any) -> dict[str, Any]:
 
 def _probe_live_project_for_verification(client: Any, *, need_patterns: bool) -> dict[str, Any]:
     """Query live FL Studio for project identity and optional pattern list to verify take ownership."""
-    live: dict[str, Any] = {"title": None, "path": None, "patterns": None}
+    live: dict[str, Any] = {
+        "title": None,
+        "path": None,
+        "patterns": None,
+        "meta_status": "skipped",
+        "patterns_status": "skipped",
+    }
     if client is None:
         return live
     try:
         meta = client.call("project.metadata")
+    except (AssertionError, NotImplementedError):
+        live["meta_status"] = "unsupported"
+    except Exception:  # noqa: BLE001
+        live["meta_status"] = "error"
+    else:
         if isinstance(meta, dict) and meta.get("ok") is not False:
+            live["meta_status"] = "ok"
             live["title"] = _clean_project_title(meta.get("title") or meta.get("project_title"))
             ppath = meta.get("project_path") or meta.get("path")
             if isinstance(ppath, str) and ppath.strip():
                 live["path"] = ppath.strip()
-    except Exception:  # noqa: BLE001
-        pass
+        else:
+            live["meta_status"] = "error"
     if need_patterns:
         try:
             plist = client.call("patterns.list")
-            rows = plist.get("patterns") if isinstance(plist, dict) else (plist if isinstance(plist, list) else None)
-            if isinstance(rows, list):
-                by_idx: dict[int, str] = {}
-                for row in rows:
-                    if not isinstance(row, dict):
-                        continue
-                    idx = row.get("index")
-                    name = row.get("name")
-                    if isinstance(idx, int) and not isinstance(idx, bool) and isinstance(name, str):
-                        by_idx[idx] = name.strip()
-                live["patterns"] = by_idx
+        except (AssertionError, NotImplementedError):
+            live["patterns_status"] = "unsupported"
         except Exception:  # noqa: BLE001
-            pass
+            live["patterns_status"] = "error"
+        else:
+            if isinstance(plist, dict) and plist.get("ok") is False:
+                live["patterns_status"] = "error"
+            else:
+                rows = (
+                    plist.get("patterns")
+                    if isinstance(plist, dict)
+                    else (plist if isinstance(plist, list) else None)
+                )
+                if isinstance(rows, list):
+                    by_idx: dict[int, str] = {}
+                    for row in rows:
+                        if not isinstance(row, dict):
+                            continue
+                        idx = row.get("index")
+                        name = row.get("name")
+                        if isinstance(idx, int) and not isinstance(idx, bool) and isinstance(name, str):
+                            by_idx[idx] = name.strip()
+                    live["patterns"] = by_idx
+                    live["patterns_status"] = "ok"
+                else:
+                    live["patterns_status"] = "error"
     return live
 
 
@@ -305,14 +330,17 @@ def _verify_take_ownership(
     current_session_id: str,
     flp_path: str | Path | None = None,
     allow_unverified: bool = False,
+    clear_patterns: list[int] | None = None,
 ) -> tuple[bool, str | None]:
-    """Verify live FL project ownership before executing destructive FL mutations on persisted takes.
+    """Verify live FL project & pattern ownership before executing destructive FL mutations.
 
-    Same-session batches proceed seamlessly unless an explicit contradicting ``flp_path`` is
-    supplied. Persisted batches loaded from a prior session (or legacy v1.2.1 batches without
-    ownership metadata) must positively match the currently open FL project (and pattern
-    fingerprints when available) before any ``patterns.clear`` / ``patterns.select`` / patch
-    restore executes.
+    Even within the same session, if the batch carries recorded project metadata or pattern
+    fingerprints, live FL Studio is probed so switching projects mid-session or encountering
+    failed/mismatched pattern verification fails closed before any ``patterns.clear()``.
+    Persisted batches loaded from a prior session (or legacy v1.2.1 batches without ownership
+    metadata) strictly require both matching project identity and successful pattern
+    verification (never falling through on failed ``patterns.list``) unless
+    ``allow_unverified=True``.
     """
     if client is None or allow_unverified:
         return True, None
@@ -323,14 +351,71 @@ def _verify_take_ownership(
         and ownership is not None
         and ownership.get("session_id") == current_session_id
     )
+    eff_clear = list(pattern_indices) if clear_patterns is None else list(clear_patterns)
+
     if same_session:
-        if flp_path is not None and ownership.get("project_path"):
-            if _norm_project_path(flp_path) != _norm_project_path(ownership["project_path"]):
+        bound_title = _clean_project_title(ownership.get("project_title"))
+        bound_path = ownership.get("project_path")
+        bound_fps: dict[str, str] = ownership.get("pattern_fingerprints") or {}
+        if flp_path is not None and bound_path:
+            if _norm_project_path(flp_path) != _norm_project_path(bound_path):
                 return (
                     False,
-                    f"project_ownership_mismatch: take batch belongs to {ownership['project_path']!r}, "
+                    f"project_ownership_mismatch: take batch belongs to {bound_path!r}, "
                     f"not {str(flp_path)!r}",
                 )
+        need_meta = bool(bound_title or bound_path)
+        need_patterns = bool(bound_fps and pattern_indices)
+        if not need_meta and not need_patterns:
+            return True, None
+        live = _probe_live_project_for_verification(client, need_patterns=need_patterns)
+        live_title = live["title"]
+        live_path = live["path"] or (str(flp_path) if flp_path is not None else None)
+        if bound_path:
+            if not live_path:
+                return (
+                    False,
+                    f"ownership_unverifiable: batch is bound to project {bound_path!r}, "
+                    "but live FL Studio did not report a matching project path",
+                )
+            if _norm_project_path(bound_path) != _norm_project_path(live_path):
+                return (
+                    False,
+                    f"project_ownership_mismatch: batch belongs to project {bound_path!r}, "
+                    f"not currently open project {live_path!r}",
+                )
+        if bound_title:
+            if not live_title:
+                return (
+                    False,
+                    f"ownership_unverifiable: batch is bound to project {bound_title!r}, "
+                    "but live FL Studio did not report a project title",
+                )
+            if bound_title.casefold() != live_title.casefold():
+                return (
+                    False,
+                    f"project_ownership_mismatch: batch belongs to project {bound_title!r}, "
+                    f"but FL Studio currently has {live_title!r} open",
+                )
+        if need_patterns:
+            if live["patterns_status"] == "error":
+                return (
+                    False,
+                    "ownership_unverifiable: could not inspect live FL patterns to verify "
+                    "pattern ownership fingerprints before patterns.clear()",
+                )
+            if live["patterns"] is not None:
+                for idx in pattern_indices:
+                    expected_name = bound_fps.get(str(idx))
+                    if not expected_name:
+                        continue
+                    actual_name = live["patterns"].get(idx)
+                    if actual_name is None or actual_name.casefold() != expected_name.casefold():
+                        return (
+                            False,
+                            f"pattern_fingerprint_mismatch: pattern {idx} in live FL Studio is "
+                            f"{actual_name!r}, expected take pattern {expected_name!r}",
+                        )
         return True, None
 
     # Prior-session or foreign persisted batch: require verifiable ownership before live FL edits.
@@ -342,7 +427,7 @@ def _verify_take_ownership(
         )
     bound_title = _clean_project_title(ownership.get("project_title"))
     bound_path = ownership.get("project_path")
-    bound_fps: dict[str, str] = ownership.get("pattern_fingerprints") or {}
+    bound_fps = ownership.get("pattern_fingerprints") or {}
     if not bound_title and not bound_path and not bound_fps:
         return (
             False,
@@ -350,7 +435,8 @@ def _verify_take_ownership(
             "or pattern fingerprint; refusing destructive FL Studio edits",
         )
 
-    live = _probe_live_project_for_verification(client, need_patterns=bool(bound_fps and pattern_indices))
+    need_patterns = bool(pattern_indices and (bound_fps or eff_clear))
+    live = _probe_live_project_for_verification(client, need_patterns=need_patterns)
     live_title = live["title"]
     live_path = live["path"] or (str(flp_path) if flp_path is not None else None)
     live_patterns = live["patterns"]
@@ -387,27 +473,32 @@ def _verify_take_ownership(
         verified_project = True
 
     verified_patterns = False
-    if bound_fps and pattern_indices:
+    if need_patterns:
         if live_patterns is None:
-            if not verified_project:
+            return (
+                False,
+                "ownership_unverifiable: could not inspect live FL patterns to verify "
+                "pattern ownership fingerprints before patterns.clear()",
+            )
+        clear_set = set(eff_clear)
+        for idx in pattern_indices:
+            expected_name = bound_fps.get(str(idx))
+            if idx in clear_set and not expected_name:
                 return (
                     False,
-                    "ownership_unverifiable: could not inspect live FL patterns to verify "
-                    "pattern ownership fingerprints before patterns.clear()",
+                    f"ownership_unverifiable: persisted take pattern {idx} has no recorded "
+                    "pattern fingerprint; refusing patterns.clear()",
                 )
-        else:
-            for idx in pattern_indices:
-                expected_name = bound_fps.get(str(idx))
-                if not expected_name:
-                    continue
-                actual_name = live_patterns.get(idx)
-                if actual_name is None or actual_name.casefold() != expected_name.casefold():
-                    return (
-                        False,
-                        f"pattern_fingerprint_mismatch: pattern {idx} in live FL Studio is "
-                        f"{actual_name!r}, expected take pattern {expected_name!r}",
-                    )
-            verified_patterns = True
+            if not expected_name:
+                continue
+            actual_name = live_patterns.get(idx)
+            if actual_name is None or actual_name.casefold() != expected_name.casefold():
+                return (
+                    False,
+                    f"pattern_fingerprint_mismatch: pattern {idx} in live FL Studio is "
+                    f"{actual_name!r}, expected take pattern {expected_name!r}",
+                )
+        verified_patterns = bool(bound_fps)
 
     if not verified_project and not verified_patterns:
         return (
@@ -1016,7 +1107,8 @@ class TakesStore:
                 or (batch_view["kind"] == "plugin" and take_view.get("snapshot_name"))
             )
             if client is not None and has_live_fl_target:
-                check_patterns = [int(o["pattern_index"]) for o in to_clear]
+                clear_patterns = [int(o["pattern_index"]) for o in to_clear]
+                check_patterns = list(clear_patterns)
                 if batch_view["kind"] == "compose" and take_view.get("pattern_index"):
                     check_patterns.append(int(take_view["pattern_index"]))
                 ownership_verified, mismatch_reason = _verify_take_ownership(
@@ -1026,6 +1118,7 @@ class TakesStore:
                     current_session_id=self._session_id,
                     flp_path=flp_path,
                     allow_unverified=allow_unverified,
+                    clear_patterns=clear_patterns,
                 )
                 if not ownership_verified:
                     ownership_mismatch = True
@@ -1143,6 +1236,7 @@ class TakesStore:
                     client,
                     current_session_id=self._session_id,
                     allow_unverified=allow_unverified,
+                    clear_patterns=[pattern_idx],
                 )
                 if not ownership_verified:
                     ownership_mismatch = True

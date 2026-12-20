@@ -3,6 +3,9 @@
 
 from __future__ import annotations
 
+import copy
+import hashlib
+import json
 import math
 import os
 import re
@@ -497,6 +500,36 @@ def _find_missing_op_assets(ops: list[dict[str, Any]]) -> list[str]:
     return list(dict.fromkeys(missing))
 
 
+def _op_identity(item: dict[str, Any], index: int) -> str:
+    oid = item.get("op_id")
+    if isinstance(oid, str) and oid.strip():
+        return oid.strip()
+    raw = json.dumps({"i": index, "op": item.get("op"), "p": _pkg()._encode_json_safe(item.get("payload"))}, sort_keys=True, default=str)
+    return f"leg_{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:12]}"
+
+
+def _merge_tx_ops(disk_row: dict[str, Any], local_row: dict[str, Any]) -> dict[str, Any]:
+    """Union concurrent peer op queues onto one transaction without dropping either side's edits."""
+    pkg = _pkg()
+    d_ops = [copy.deepcopy(o) for o in (disk_row.get("ops") or ()) if isinstance(o, dict)]
+    l_ops = [copy.deepcopy(o) for o in (local_row.get("ops") or ()) if isinstance(o, dict)]
+    d_ids = [_op_identity(o, i) for i, o in enumerate(d_ops)]
+    l_ids = [_op_identity(o, i) for i, o in enumerate(l_ops)]
+    d_set, l_set = set(d_ids), set(l_ids)
+    if d_set.issubset(l_set):
+        return local_row
+    if l_set.issubset(d_set):
+        return disk_row
+    merged_ops = (list(d_ops) + [o for o, oid in zip(l_ops, l_ids) if oid not in d_set])[:pkg.MAX_OPS_PER_TRANSACTION]
+    d_rev = disk_row.get("revision") if isinstance(disk_row.get("revision"), int) and not isinstance(disk_row.get("revision"), bool) else len(d_ops)
+    l_rev = local_row.get("revision") if isinstance(local_row.get("revision"), int) and not isinstance(local_row.get("revision"), bool) else len(l_ops)
+    out = copy.deepcopy(local_row)
+    out["ops"] = merged_ops
+    out["revision"] = max(int(d_rev), int(l_rev)) + 1
+    out["clock_schema_version"] = max(int(disk_row.get("clock_schema_version") or 1), int(local_row.get("clock_schema_version") or 1))
+    return out
+
+
 def _rehydrate_ops(
     raw_ops: Any, *, beats_per_bar: float, base_version: tuple[int, ...] | None,
 ) -> tuple[str, list[dict[str, Any]]]:
@@ -506,7 +539,7 @@ def _rehydrate_ops(
         return "drop", []
     clean_ops: list[dict[str, Any]] = []
     deferred = False
-    for item in raw_ops:
+    for idx, item in enumerate(raw_ops):
         if not isinstance(item, dict):
             return "drop", []
         op, raw_payload = item.get("op"), item.get("payload")
@@ -530,7 +563,9 @@ def _rehydrate_ops(
             return "drop", []
         if asset_status == "defer":
             deferred = True
-        clean_ops.append({"op": op, "payload": validated})
+        raw_oid = item.get("op_id")
+        oid = raw_oid.strip() if isinstance(raw_oid, str) and raw_oid.strip() else _op_identity({"op": op, "payload": validated}, idx)
+        clean_ops.append({"op": op, "payload": validated, "op_id": oid})
     return ("defer", []) if deferred else ("ok", clean_ops)
 
 

@@ -334,7 +334,9 @@ def _save_pending_state(
     touched_tx_id: str | None = None,
     is_new_tx: bool = False,
     mgr: Any | None = None,
-) -> None:
+) -> dict[str, Any]:
+    from . import _ops
+
     pkg = _pkg()
     local_by_id = {r["tx_id"]: r for r in _serialize_pending_records(txs, deferred_rows) if isinstance(r.get("tx_id"), str) and r["tx_id"].strip()}
     current_ids = set(local_by_id)
@@ -355,8 +357,8 @@ def _save_pending_state(
             for tx_id in deleted:
                 local_tombstones[tx_id] = None
 
-    now = pkg.time.time()
-    synced_deleted: list[str] = []
+    now, synced_deleted = pkg.time.time(), []
+    outcome: dict[str, Any] = {"deleted_touched": False, "merged_touched": None}
 
     def _merge(disk: dict[str, Any] | None) -> dict[str, Any]:
         eff_deleted: OrderedDict[str, None] = OrderedDict()
@@ -387,13 +389,15 @@ def _save_pending_state(
             if row_id in eff_deleted:
                 continue
             if row_id in disk_by_id:
-                if (row_id == touched_tx_id and _row_revision(local_rec) >= _row_revision(disk_by_id[row_id])) or (
-                    touched_tx_id is None and _row_revision(local_rec) > _row_revision(disk_by_id[row_id])
-                ):
-                    merged[row_id] = local_rec
+                if row_id == touched_tx_id:
+                    merged[row_id] = _ops._merge_tx_ops(disk_by_id[row_id], local_rec)
+                elif touched_tx_id is None and _row_revision(local_rec) > _row_revision(disk_by_id[row_id]):
+                    merged[row_id] = _ops._merge_tx_ops(disk_by_id[row_id], local_rec)
             elif row_id == touched_tx_id or row_id not in prev_known or touched_tx_id is None:
                 merged[row_id] = local_rec
 
+        outcome["deleted_touched"] = bool(touched_tx_id and not is_new_tx and touched_tx_id in eff_deleted)
+        outcome["merged_touched"] = copy.deepcopy(merged[touched_tx_id]) if (touched_tx_id and touched_tx_id in merged) else None
         synced_deleted[:] = list(eff_deleted.keys())
         out: dict[str, Any] = {"transactions": list(merged.values())}
         if eff_deleted:
@@ -415,6 +419,7 @@ def _save_pending_state(
                 _trim_tombstones(deleted)
     except OSError as exc:
         log.warning("Could not persist pending transactions: %s", exc)
+    return outcome
 
 
 def _lock_owner_alive(lock: Path) -> bool:

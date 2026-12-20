@@ -186,7 +186,7 @@ class UnknownJobError(ValueError):
 
 
 def _norm_path(p: str | os.PathLike[str]) -> str:
-    return os.path.normcase(os.path.abspath(os.fspath(p)))
+    return state_store.canonical_path_key(p)
 
 
 def _iso(ts: float) -> str:

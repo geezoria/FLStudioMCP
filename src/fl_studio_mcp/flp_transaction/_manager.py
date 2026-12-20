@@ -90,42 +90,66 @@ class FlpTransactionManager:
             log.warning("Isolating corrupt persisted transaction row %r: %s", row.get("tx_id"), exc)
             return "drop", None
 
-    def _recover_failed_load_locked(self) -> bool:
+    def _sync_pending_from_disk_locked(self, *, initial: bool = False) -> bool:
+        if not self._persist_pending or not _pkg().state_store.is_persistence_enabled():
+            return not self._load_failed
         pkg = _pkg()
         status, data = _persistence._load_pending_state_status(self._state_dir)
         if status == "io_error":
+            self._load_failed = True
             return False
         self._load_failed = False
-        if status == "ok" and isinstance(data, dict) and isinstance(data.get("transactions"), list):
-            now, known_ids = pkg.time.time(), []
-            deleted_set = {tid for tid in (data.get("deleted_ids") or ()) if isinstance(tid, str) and tid.strip()}
-            for row in data["transactions"]:
-                row_id = row.get("tx_id") if isinstance(row, dict) else None
-                if not isinstance(row_id, str) or not row_id.strip() or row_id in self._txs or row_id in deleted_set:
+        if status != "ok" or not isinstance(data, dict) or not isinstance(data.get("transactions"), list):
+            return True
+        deleted_set = {tid for tid in (data.get("deleted_ids") or ()) if isinstance(tid, str) and tid.strip()}
+        for tid in deleted_set:
+            self._txs.pop(tid, None)
+            self._deferred_rows.pop(tid, None)
+        now, known_ids, dropped = pkg.time.time(), [], False
+        for row in data["transactions"]:
+            if not isinstance(row, dict):
+                dropped = True
+                continue
+            row_id = row.get("tx_id")
+            if not isinstance(row_id, str) or not row_id.strip() or row_id in deleted_set:
+                dropped = True
+                continue
+            cur = self._txs.get(row_id)
+            if cur is not None and _persistence._row_revision(row) <= (cur.revision, len(cur.ops)):
+                d_ids = {_ops._op_identity(o, i) for i, o in enumerate(row.get("ops") or ()) if isinstance(o, dict)}
+                if d_ids.issubset({_ops._op_identity(o, i) for i, o in enumerate(cur.ops)}):
+                    known_ids.append(row_id)
                     continue
-                outcome, tx = self._safe_rehydrate_row(row, now=now)
-                if outcome == "ok" and tx is not None:
-                    if len(self._txs) < pkg.MAX_PENDING_TRANSACTIONS:
-                        self._txs[tx.tx_id] = tx
-                        known_ids.append(tx.tx_id)
-                elif outcome == "defer":
-                    self._deferred_rows.setdefault(row_id, copy.deepcopy(row))
-                    known_ids.append(row_id)
-                else:
-                    known_ids.append(row_id)
-            _persistence._record_known_tx_ids(self, known_ids, deleted_ids=deleted_set)
+            outcome, tx = self._safe_rehydrate_row(row, now=now)
+            if outcome == "ok" and tx is not None:
+                if tx.tx_id in self._txs or len(self._txs) < pkg.MAX_PENDING_TRANSACTIONS:
+                    self._txs[tx.tx_id] = tx
+                    self._deferred_rows.pop(tx.tx_id, None)
+                    known_ids.append(tx.tx_id)
+            elif outcome == "defer":
+                self._deferred_rows[row_id] = copy.deepcopy(row)
+                known_ids.append(row_id)
+            else:
+                dropped = True
+                known_ids.append(row_id)
+        _persistence._record_known_tx_ids(self, known_ids, deleted_ids=deleted_set)
+        if initial and dropped:
+            self._persist_pending_locked()
         return True
+
+    def _recover_failed_load_locked(self) -> bool:
+        return True if not self._load_failed else self._sync_pending_from_disk_locked()
 
     def _persist_pending_locked(
         self, *, touched_tx_id: str | None = None, is_new_tx: bool = False,
         deleted_tx_ids: set[str] | frozenset[str] | None = None,
-    ) -> None:
+    ) -> dict[str, Any]:
         if not self._persist_pending or not _pkg().state_store.is_persistence_enabled():
-            return
+            return {"deleted_touched": False, "merged_touched": None}
         if self._load_failed and not self._recover_failed_load_locked():
             log.warning("Not saving transactions state: existing file still cannot be read; refusing to overwrite")
-            return
-        _persistence._save_pending_state(
+            return {"deleted_touched": False, "merged_touched": None}
+        return _persistence._save_pending_state(
             self._txs, self._deferred_rows, state_dir=self._state_dir,
             deleted_tx_ids=deleted_tx_ids, touched_tx_id=touched_tx_id, is_new_tx=is_new_tx, mgr=self,
         )
@@ -204,43 +228,8 @@ class FlpTransactionManager:
         )
 
     def _load_pending(self) -> None:
-        pkg = _pkg()
-        status, data = _persistence._load_pending_state_status(self._state_dir)
-        if status == "io_error":
-            self._load_failed = True
-            return
-        self._load_failed = False
-        if status != "ok" or not isinstance(data, dict) or not isinstance(data.get("transactions"), list):
-            return
-        deleted_set = {tid for tid in (data.get("deleted_ids") or ()) if isinstance(tid, str) and tid.strip()}
-        now, loaded, deferred, known_ids, dropped = pkg.time.time(), {}, {}, [], False
-        for row in data["transactions"]:
-            if not isinstance(row, dict):
-                dropped = True
-                continue
-            row_id = row.get("tx_id")
-            if isinstance(row_id, str) and row_id in deleted_set:
-                dropped = True
-                continue
-            outcome, tx = self._safe_rehydrate_row(row, now=now)
-            if outcome == "ok" and tx is not None:
-                if tx.tx_id in loaded or len(loaded) < pkg.MAX_PENDING_TRANSACTIONS:
-                    loaded[tx.tx_id] = tx
-                    known_ids.append(tx.tx_id)
-            elif outcome == "defer":
-                if isinstance(row_id, str) and row_id.strip():
-                    deferred[row_id] = copy.deepcopy(row)
-                    known_ids.append(row_id)
-            else:
-                dropped = True
-                if isinstance(row_id, str) and row_id.strip():
-                    known_ids.append(row_id)
         with self._lock:
-            self._txs.update(loaded)
-            self._deferred_rows.update(deferred)
-            _persistence._record_known_tx_ids(self, known_ids, deleted_ids=deleted_set)
-            if dropped:
-                self._persist_pending_locked()
+            self._sync_pending_from_disk_locked(initial=True)
 
     def _store_lock(self, root: Path) -> Iterator[None]:
         return _persistence._store_lock(root, self._lock_timeout)
@@ -369,19 +358,29 @@ class FlpTransactionManager:
         """Record one structural op. Validates its shape; touches no file."""
         pkg = _pkg()
         with self._lock:
+            self._sync_pending_from_disk_locked()
             tx = self._get_tx(tx_id)
             if len(tx.ops) >= pkg.MAX_OPS_PER_TRANSACTION:
                 raise ValueError(f"A transaction holds at most {pkg.MAX_OPS_PER_TRANSACTION} ops")
             clean = pkg._validate_op(op, payload, beats_per_bar=tx.beats_per_bar, target_version=tx.base_version)
-            tx.ops.append({"op": op, "payload": clean})
+            tx.ops.append({"op": op, "payload": clean, "op_id": uuid.uuid4().hex[:12]})
             tx.revision += 1
             if op in _ops._BAR_BASED_OPS and tx.clock_schema_version < _persistence.CLOCK_SCHEMA_VERSION:
                 tx.clock_schema_version = _persistence.CLOCK_SCHEMA_VERSION
-            self._persist_pending_locked(touched_tx_id=tx_id)
+            res = self._persist_pending_locked(touched_tx_id=tx_id)
+            if res.get("deleted_touched"):
+                self._txs.pop(tx_id, None)
+                raise ValueError(f"Unknown or finished transaction {tx_id!r}")
+            merged_row = res.get("merged_touched")
+            if isinstance(merged_row, dict) and merged_row.get("revision") != tx.revision:
+                status_m, tx_m = self._safe_rehydrate_row(merged_row, now=pkg.time.time())
+                if status_m == "ok" and tx_m is not None:
+                    self._txs[tx_id] = tx = tx_m
             return {"ok": True, "tx_id": tx_id, "op": op, "queued": len(tx.ops)}
 
     def summary(self, tx_id: str) -> dict[str, Any]:
         with self._lock:
+            self._sync_pending_from_disk_locked()
             tx = self._get_tx(tx_id)
             counts, op_names = _pkg()._summarize_ops(tx.ops)
             path = tx.path
@@ -401,6 +400,7 @@ class FlpTransactionManager:
 
     def abort(self, tx_id: str) -> dict[str, Any]:
         with self._lock:
+            self._sync_pending_from_disk_locked()
             tx = self._txs.pop(tx_id, None)
             if tx is not None:
                 self._persist_pending_locked(deleted_tx_ids={tx_id})
@@ -410,6 +410,7 @@ class FlpTransactionManager:
 
     def pending(self) -> list[dict[str, Any]]:
         with self._lock:
+            self._sync_pending_from_disk_locked()
             rows: list[dict[str, Any]] = []
             for t in self._txs.values():
                 row: dict[str, Any] = {"tx_id": t.tx_id, "path": str(t.path), "label": t.label, "ops": [o["op"] for o in t.ops], "created": t.created}
@@ -422,6 +423,7 @@ class FlpTransactionManager:
 
     def preview(self, tx_id: str, *, verbose_diff: bool = False) -> dict[str, Any]:
         with self._lock:
+            self._sync_pending_from_disk_locked()
             tx = self._get_tx(tx_id)
             was_legacy = tx.needs_repreview
             res = _pkg().preview_transaction(tx, compile_fn=self._compile)
@@ -453,6 +455,7 @@ class FlpTransactionManager:
     ) -> dict[str, Any]:
         pkg = _pkg()
         with self._lock:
+            self._sync_pending_from_disk_locked()
             tx = self._get_tx(tx_id)
             if tx.needs_repreview:
                 return {
@@ -482,6 +485,8 @@ class FlpTransactionManager:
                 new_bytes, built, _base, _staged = self._compile(tx, Path(td))
             if pkg.flp_parser._inspect(new_bytes).get("ok") is not True:
                 raise ValueError("Staged project failed round-trip verification")
+            self._sync_pending_from_disk_locked()
+            self._get_tx(tx_id)
             failure, state = _compiler._commit_to_store(
                 self, tx, new_bytes, built, check_changed_fn=check_changed_fn, allow_inplace_update=allow_inplace_update,
             )

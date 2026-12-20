@@ -113,7 +113,7 @@ def _guard_network_preset_path(text: str, *, purpose: str) -> Path | None:
 
     Returns None for every other path. Raises `ValueError` unless the share is allow-listed.
     """
-    if sys.platform == "win32" and text.replace("/", "\\").startswith("\\??\\"):
+    if sys.platform == "win32" and path_guard._is_win_device_namespace(text):
         raise ValueError(f"Refusing read access to sensitive {purpose} path (Windows device namespace): {text!r}.")
     if path_guard._parse_win_unc(text) is None:
         return None

@@ -1291,3 +1291,330 @@ def test_l1_36_patch_mine_transient_oserror_retains_stale_and_retries(
     assert r3["indexed"] == 1 and r3["unchanged"] == 0 and r3["errors"] == 0
     hits = patch_mine.search_patches("PadV2", db_path=db)["results"]
     assert len(hits) == 1 and hits[0]["name"] == "PadV2"
+
+
+# ---------------------------------------------------------------------------
+# [L1-12 / L1-13 / L1-16] APFS/NTFS Case-Insensitive Path Alias Identity
+# ---------------------------------------------------------------------------
+
+
+def test_l1_12_l1_13_l1_16_case_aliased_paths_share_locks_and_reservations(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    if sys.platform not in ("win32", "darwin"):
+        pytest.skip("Case-insensitive APFS/NTFS alias test applies to macOS and Windows")
+
+    # 1) [L1-12] ActionJournal: JOURNAL.json and journal.json hash to the exact same lock & never double-undo.
+    j_upper = tmp_path / "JOURNAL.json"
+    j_lower = tmp_path / "journal.json"
+    assert state_store.canonical_path_key(j_upper) == state_store.canonical_path_key(j_lower)
+    assert action_journal._journal_lock_target(j_upper)[0] == action_journal._journal_lock_target(j_lower)[0]
+
+    j1 = action_journal.ActionJournal(persist_path=j_upper)
+    j1.record("channel_set_name", {"index": 0, "name": "Kick"}, result={"ok": True})
+    j2 = action_journal.ActionJournal(persist_path=j_lower)
+    undo_calls = {"n": 0}
+    entered = threading.Event()
+    release = threading.Event()
+
+    class _SlowUndo:
+        def call(self, action: str, **params: Any) -> dict[str, Any]:
+            if action == "project.undo":
+                undo_calls["n"] += 1
+                entered.set()
+                release.wait(5.0)
+            return {"ok": True}
+
+    monkeypatch.setattr(action_journal, "get_client", lambda: _SlowUndo())
+    results: list[dict[str, Any]] = []
+    t1 = threading.Thread(
+        target=lambda: results.append(j1.rollback(steps=1, dry_run=False, allow_global_undo=True)),
+    )
+    t1.start()
+    assert entered.wait(5.0)
+    t2 = threading.Thread(
+        target=lambda: results.append(
+            j2.rollback(steps=1, dry_run=False, allow_global_undo=True, allow_prior_session=True)
+        ),
+    )
+    t2.start()
+    t2.join(timeout=5.0)
+    release.set()
+    t1.join(timeout=5.0)
+    assert undo_calls["n"] == 1
+    assert sum(1 for r in results if r["ok"]) == 1
+
+    # 2) [L1-13] project_memory: BEAT.flp and beat.flp share one lock & retain 24/24 concurrent decisions.
+    flp_upper = tmp_path / "ALIASBEAT.flp"
+    flp_lower = tmp_path / "aliasbeat.flp"
+    flp_upper.write_bytes(b"FLhd")
+    m_upper = project_memory.memory_path(flp_path=flp_upper)
+    m_lower = project_memory.memory_path(flp_path=flp_lower)
+    assert project_memory._memory_lock_target(m_upper)[0] == project_memory._memory_lock_target(m_lower)[0]
+
+    mem_script = (
+        "import sys; from fl_studio_mcp import project_memory; "
+        "flp, tag = sys.argv[1], sys.argv[2]; "
+        "[project_memory.update_project_memory(flp_path=flp, "
+        "updater=lambda m, i=i: project_memory.record_decision(m, 'mix', f'{tag}-{i}')) "
+        "for i in range(12)]"
+    )
+    p_up = subprocess.Popen([sys.executable, "-c", mem_script, str(flp_upper), "UP"], env=_child_env())
+    p_lo = subprocess.Popen([sys.executable, "-c", mem_script, str(flp_lower), "LO"], env=_child_env())
+    assert p_up.wait(timeout=30) == 0 and p_lo.wait(timeout=30) == 0
+    mem = project_memory.load_memory(flp_path=flp_lower)
+    summaries = {d["summary"] for d in mem["decisions"]}
+    assert len(summaries) == 24
+
+    # 3) [L1-16] job_manager: cross-process reservation blocks MASTER.wav vs master.wav.
+    state_root = tmp_path / "jobs_alias"
+    wav_upper = tmp_path / "MASTER.wav"
+    wav_lower = tmp_path / "master.wav"
+    assert job_manager._norm_path(wav_upper) == job_manager._norm_path(wav_lower)
+    ready_f = tmp_path / "alias_ready.txt"
+    rel_f = tmp_path / "alias_rel.txt"
+    peer_code = (
+        "import sys, time\n"
+        "from pathlib import Path\n"
+        "from fl_studio_mcp.job_manager import BackgroundJobManager\n"
+        "sdir, outp, rf, relf = [Path(x) for x in sys.argv[1:5]]\n"
+        "m = BackgroundJobManager(max_workers=1, persist=True, state_dir=sdir)\n"
+        "def work(ctx):\n"
+        "    rf.write_text(ctx.job_id, encoding='utf-8')\n"
+        "    while not relf.exists():\n"
+        "        time.sleep(0.02)\n"
+        "    return {'ok': True}\n"
+        "jid = m.submit('render', work, conflict_paths=[str(outp)])['job_id']\n"
+        "m.result(jid, wait_sec=15)\n"
+        "m.shutdown(wait=True)\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", peer_code, str(state_root), str(wav_upper), str(ready_f), str(rel_f)],
+        env=_child_env(),
+    )
+    mgr = job_manager.BackgroundJobManager(max_workers=1, persist=True, state_dir=state_root)
+    try:
+        deadline = time.monotonic() + 15.0
+        while not ready_f.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert ready_f.exists()
+        with pytest.raises(job_manager.JobConflictError):
+            mgr.submit("render", lambda _ctx: "nope", conflict_paths=[str(wav_lower)])
+    finally:
+        rel_f.write_text("go", encoding="utf-8")
+        mgr.shutdown(wait=True)
+        proc.wait(timeout=15)
+
+
+# ---------------------------------------------------------------------------
+# [L1-03] Stale ProjectSyncTracker Refresh on disk_ahead & diverged
+# ---------------------------------------------------------------------------
+
+
+def test_l1_03_stale_sync_tracker_blocks_save_on_peer_disk_ahead_and_diverged(tmp_path: Path) -> None:
+    state_root = tmp_path / "sync_stale"
+    flp = _make_project(tmp_path / "StaleSync.flp", tempo=120.0)
+    flp_alias = tmp_path / "STALESYNC.flp" if sys.platform in ("win32", "darwin") else flp
+
+    t_stale = project_sync.ProjectSyncTracker(persist=True, state_dir=state_root)
+    t_empty = project_sync.ProjectSyncTracker(persist=True, state_dir=state_root)
+    t_stale.record_live_baseline(flp, version_id="v0001", fl_title="StaleSync.flp - FL Studio 2026")
+
+    # Peer writes a newer FLP revision and records disk commit (even via case-aliased path).
+    t_peer = project_sync.ProjectSyncTracker(persist=True, state_dir=state_root)
+    v2_bytes = _make_project(tmp_path / "StaleSyncV2.flp", tempo=138.0).read_bytes()
+    flp.write_bytes(v2_bytes)
+    t_peer.record_disk_commit(flp_alias, version_id="v0002", summary="Peer bass edit")
+
+    save_calls = {"n": 0}
+
+    def _overwrite_save() -> dict[str, Any]:
+        save_calls["n"] += 1
+        flp.write_bytes(b"OVERWRITTEN")
+        return {"ok": True}
+
+    # 1) Stale tracker sees peer's disk_ahead and refuses to overwrite!
+    res_ahead = t_stale.prepare_save_handoff(
+        flp,
+        save_fn=_overwrite_save,
+        fl_running=True,
+        fl_title="StaleSync.flp - FL Studio 2026",
+    )
+    assert res_ahead["ok"] is False and res_ahead["error"] == "sync_conflict"
+    assert res_ahead["state"] == "disk_ahead"
+    assert save_calls["n"] == 0 and flp.read_bytes() == v2_bytes
+
+    # 2) Stale tracker sees diverged when FL is dirty and refuses to overwrite!
+    res_div = t_stale.prepare_save_handoff(
+        flp,
+        save_fn=_overwrite_save,
+        fl_running=True,
+        fl_title="StaleSync.flp* - FL Studio 2026",
+    )
+    assert res_div["ok"] is False and res_div["error"] == "sync_conflict"
+    assert res_div["state"] == "diverged"
+    assert save_calls["n"] == 0 and flp.read_bytes() == v2_bytes
+
+    # 3) Empty stale tracker (even with fl_running=False) also refreshes and refuses!
+    res_empty = t_empty.prepare_save_handoff(flp, save_fn=_overwrite_save, fl_running=False)
+    assert res_empty["ok"] is False and res_empty["error"] == "sync_conflict"
+    assert save_calls["n"] == 0 and flp.read_bytes() == v2_bytes
+
+
+# ---------------------------------------------------------------------------
+# [L1-04] Same-Session Project Switch & Failed Persisted-Pattern Verification
+# ---------------------------------------------------------------------------
+
+
+def test_l1_04_same_session_project_switch_and_failed_pattern_probe_fail_closed(tmp_path: Path) -> None:
+    state_root = tmp_path / "takes_l104_extra"
+
+    class _PlainBridge:
+        """Test bridge WITHOUT is_connected(), mimicking plain callables / test doubles."""
+
+        def __init__(self, title: str, patterns: list[dict[str, Any]] | None) -> None:
+            self.title = title
+            self.patterns = patterns
+            self.fail_patterns_list: Exception | dict[str, Any] | None = None
+            self.used = 2
+            self.calls: list[tuple[str, dict[str, Any]]] = []
+
+        def call(self, method: str, **params: Any) -> Any:
+            self.calls.append((method, params))
+            if method == "project.metadata":
+                return {"ok": True, "title": self.title}
+            if method == "patterns.create":
+                self.used += 1
+                if self.patterns is not None:
+                    self.patterns.append({"index": self.used, "name": params["name"]})
+                return {"index": self.used, "name": params["name"]}
+            if method == "patterns.list":
+                if isinstance(self.fail_patterns_list, Exception):
+                    raise self.fail_patterns_list
+                if isinstance(self.fail_patterns_list, dict):
+                    return self.fail_patterns_list
+                return {"ok": True, "patterns": list(self.patterns or [])}
+            if method in ("patterns.clear", "patterns.select"):
+                return {"ok": True, "index": params["index"]}
+            return {"ok": True}
+
+    # A) Same-session project switch: staged on SongA, FL switches to SongB before keep_take/discard_take!
+    bridge = _PlainBridge("SongA", [])
+    store = variations.TakesStore(persist=True, state_dir=state_root)
+    gen = variations.generate_compose_variations(
+        role="bass_locked",
+        count=2,
+        key="A",
+        scale="minor",
+        call_bridge=bridge,
+        stage_notes_fn=lambda _notes, **_kw: {"ok": True},
+        target_channel=0,
+        store=store,
+    )
+    t1, t2 = (t["take_id"] for t in gen["takes"])
+    assert store.get_batch(gen["batch_id"])["ownership"]["project_title"] == "SongA"
+
+    # Switch FL to SongB in the SAME session!
+    bridge.title = "SongB"
+    bridge.patterns = [{"index": 3, "name": "SongB Lead"}, {"index": 4, "name": "SongB Pad"}]
+    res_same_keep = store.keep_take(t1, call_bridge=bridge, log_memory=False)
+    assert res_same_keep["ok"] is False
+    assert res_same_keep["fl_applied"] is False
+    assert res_same_keep["ownership_mismatch"] is True
+    assert not any(m == "patterns.clear" for m, _ in bridge.calls)
+
+    # B) Persisted prior-session batch where project.metadata MATCHES SongA,
+    #    but patterns.list FAILS (raises RuntimeError OR returns ok=False) -> MUST FAIL CLOSED!
+    state_store.clear_state("takes", base_dir=state_root)
+    s1 = variations.TakesStore(persist=True, state_dir=state_root)
+    b = s1.register_batch(
+        kind="compose",
+        label="SongA persisted",
+        takes=[
+            {"label": "bass_v1", "pattern_index": 5, "owned_pattern": True},
+            {"label": "bass_v2", "pattern_index": 6, "owned_pattern": True},
+        ],
+        ownership={"project_title": "SongA"},
+    )
+    p1, p2 = (t["take_id"] for t in b["takes"])
+
+    s2 = variations.TakesStore(persist=True, state_dir=state_root)
+    bridge_err = _PlainBridge("SongA", [{"index": 5, "name": "bass_v1"}, {"index": 6, "name": "bass_v2"}])
+    bridge_err.fail_patterns_list = RuntimeError("bridge busy")
+    res_err = s2.discard_take(p2, call_bridge=bridge_err)
+    assert res_err["ok"] is False
+    assert res_err["fl_applied"] is False
+    assert res_err["ownership_mismatch"] is True
+    assert not any(m == "patterns.clear" for m, _ in bridge_err.calls)
+
+    s3 = variations.TakesStore(persist=True, state_dir=state_root)
+    bridge_ok_false = _PlainBridge("SongA", [])
+    bridge_ok_false.fail_patterns_list = {"ok": False, "error": "unsafe"}
+    res_false = s3.keep_take(p1, call_bridge=bridge_ok_false, log_memory=False)
+    assert res_false["ok"] is False
+    assert res_false["fl_applied"] is False
+    assert res_false["ownership_mismatch"] is True
+    assert not any(m == "patterns.clear" for m, _ in bridge_ok_false.calls)
+
+
+# ---------------------------------------------------------------------------
+# [L1-05] Stale Tx Abort Enforcement & Equal-Revision Concurrent Queue Union
+# ---------------------------------------------------------------------------
+
+
+def test_l1_05_stale_tx_cannot_commit_aborted_and_equal_rev_queues_union(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    state_root = tmp_path / "tx_l105_extra"
+    p_abort = _make_project(tmp_path / "AbortTarget.flp", tempo=120.0)
+    orig_bytes = p_abort.read_bytes()
+
+    # 1) Stale manager MUST refuse commit/queue/preview after a peer aborted the tx!
+    mgr_a = FlpTransactionManager(state_dir=state_root, persist_pending=True)
+    tx_ab = mgr_a.begin(p_abort, label="abort-me")["tx_id"]
+    mgr_a.queue(tx_ab, "set_tempo", tempo=144.0)
+
+    mgr_b = FlpTransactionManager(state_dir=state_root, persist_pending=True)
+    mgr_a.abort(tx_ab)
+
+    with pytest.raises(ValueError, match="Unknown or finished transaction"):
+        mgr_b.commit(tx_ab, check_changed_fn=lambda: False)
+    with pytest.raises(ValueError, match="Unknown or finished transaction"):
+        mgr_b.queue(tx_ab, "set_tempo", tempo=150.0)
+    assert p_abort.read_bytes() == orig_bytes
+
+    # 2) Equal-revision concurrent queues (even without pre-sync, simulating simultaneous race!)
+    #    MUST union BOTH peers' ops without dropping either edit!
+    p_union = _make_project(tmp_path / "UnionTarget.flp", tempo=120.0)
+    tx_u = mgr_a.begin(p_union, label="union-ops")["tx_id"]
+    mgr_peer = FlpTransactionManager(state_dir=state_root, persist_pending=True)
+
+    # Peer A queues set_tempo (rev 1 -> 2).
+    mgr_a.queue(tx_u, "set_tempo", tempo=138.0)
+
+    # Simulate true simultaneous race: Peer B enters queue() with stale rev=1 -> local rev=2!
+    monkeypatch.setattr(mgr_peer, "_sync_pending_from_disk_locked", lambda **_kw: True)
+    q_res = mgr_peer.queue(tx_u, "add_markers", markers=[{"bar": 1, "name": "Intro"}])
+    assert q_res["queued"] == 2
+
+    mgr_verify = FlpTransactionManager(state_dir=state_root, persist_pending=True)
+    summary = mgr_verify.summary(tx_u)
+    assert set(summary["op_sequence"]) == {"set_tempo", "add_markers"}
+    committed = mgr_verify.commit(tx_u, check_changed_fn=lambda: False)
+    assert committed["ok"] is True
+    inspected = flp_builder.flp_parser.inspect_flp(p_union)
+    assert inspected["tempo"] == pytest.approx(138.0, abs=0.1)
+    markers = [m for arr in (inspected.get("arrangements") or []) for m in (arr.get("markers") or [])]
+    assert any(m.get("name") == "Intro" for m in markers)
+
+
+def test_opus_p3_mixer_preset_guard_blocks_win32_device_namespace(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fl_studio_mcp import path_guard
+    from fl_studio_mcp.tools.mixer import _helpers
+
+    monkeypatch.setattr(_helpers.sys, "platform", "win32")
+    monkeypatch.setattr(path_guard.sys, "platform", "win32")
+    with pytest.raises(ValueError, match="device namespace"):
+        _helpers._guard_network_preset_path(r"\\.\UNC\evil\share\eq.fst", purpose="effect preset")
+    with pytest.raises(ValueError, match="device namespace"):
+        _helpers._guard_network_preset_path(r"\??\UNC\evil\share\eq.fst", purpose="effect preset")

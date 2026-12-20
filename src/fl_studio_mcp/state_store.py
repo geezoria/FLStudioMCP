@@ -16,6 +16,7 @@ import logging
 import math
 import os
 import re
+import sys
 import tempfile
 import threading
 import time
@@ -116,6 +117,10 @@ def _validate_max_age(max_age_sec: float | None) -> float | None:
     return float(max_age_sec)
 
 
+_CASE_INSENSITIVE_DEV_CACHE: dict[int, bool] = {}
+_CASE_INSENSITIVE_DEV_LOCK = threading.Lock()
+
+
 def _strip_win_verbatim_prefix(path_str: str) -> str:
     """Strip Windows ``\\\\?\\`` / ``\\\\?\\UNC\\`` verbatim prefixes from resolved paths."""
     if path_str.startswith("\\\\?\\UNC\\"):
@@ -125,24 +130,94 @@ def _strip_win_verbatim_prefix(path_str: str) -> str:
     return path_str
 
 
-def _canonical_lock_path_str(path: Path) -> str:
-    """Return a stable canonical path string for cross-process lock keys and hashes.
-
-    On Windows, calling ``Path.resolve()`` on a file while another process is
-    running ``os.replace`` can transiently return a ``\\\\?\\`` verbatim prefix,
-    causing two processes to hash different lock names for the same file.
-    Resolve the parent directory (or full path on POSIX / symlinks) and always
-    strip any Win32 verbatim prefix.
-    """
+def _probe_case_insensitive_dir(anc: Path, target_dev: int) -> bool:
+    """Detect whether the volume ``target_dev`` hosting ``anc`` folds filename case (APFS/HFS+/NTFS)."""
+    if os.name == "nt" or sys.platform == "win32":
+        return True
+    cur: Path | None = anc
+    while cur is not None and cur.name:
+        try:
+            if os.stat(cur).st_dev != target_dev:
+                break
+        except OSError:
+            break
+        swapped = cur.name.swapcase()
+        if swapped != cur.name:
+            alt = cur.with_name(swapped)
+            try:
+                return alt.exists() and os.path.samefile(cur, alt)
+            except OSError:
+                return False
+        parent = cur.parent
+        cur = None if parent == cur else parent
     try:
-        if os.name == "nt" and not path.is_symlink():
-            parent_str = _strip_win_verbatim_prefix(str(path.parent.resolve()))
-            raw = os.path.normpath(os.path.join(parent_str, path.name))
-        else:
-            raw = _strip_win_verbatim_prefix(str(path.resolve()))
+        if anc.is_dir():
+            with os.scandir(anc) as it:
+                for entry in it:
+                    swapped = entry.name.swapcase()
+                    if swapped != entry.name:
+                        alt = anc / swapped
+                        try:
+                            return alt.exists() and os.path.samefile(entry.path, alt)
+                        except OSError:
+                            return False
     except OSError:
-        raw = _strip_win_verbatim_prefix(os.path.abspath(str(path)))
-    return os.path.normcase(raw)
+        pass
+    return sys.platform == "darwin"
+
+
+def _is_case_insensitive_path(path: Path) -> bool:
+    """Return True if ``path`` resides on a case-insensitive filesystem (Windows or macOS APFS/HFS+)."""
+    if os.name == "nt" or sys.platform == "win32":
+        return True
+    if sys.platform != "darwin":
+        return False
+    cur = path
+    while True:
+        try:
+            st = os.stat(cur)
+            dev = st.st_dev
+            with _CASE_INSENSITIVE_DEV_LOCK:
+                cached = _CASE_INSENSITIVE_DEV_CACHE.get(dev)
+            if cached is not None:
+                return cached
+            result = _probe_case_insensitive_dir(cur, dev)
+            with _CASE_INSENSITIVE_DEV_LOCK:
+                _CASE_INSENSITIVE_DEV_CACHE[dev] = result
+            return result
+        except OSError:
+            parent = cur.parent
+            if parent == cur:
+                return True
+            cur = parent
+
+
+def _canonical_lock_path_str(path: Path) -> str:
+    """Return a stable canonical path string for cross-process lock keys and reservations.
+
+    Resolves symlinks (e.g. ``/var`` -> ``/private/var`` on macOS), strips Windows
+    ``\\\\?\\`` verbatim prefixes (which can appear transiently during ``os.replace``),
+    and folds case on case-insensitive filesystems (NTFS and case-insensitive APFS/HFS+)
+    so case-aliased paths like ``JOURNAL.json`` and ``journal.json`` hash identically.
+    """
+    expanded = path.expanduser()
+    try:
+        if os.name == "nt" and not expanded.is_symlink():
+            parent_str = _strip_win_verbatim_prefix(str(expanded.parent.resolve()))
+            raw = os.path.normpath(os.path.join(parent_str, expanded.name))
+        else:
+            raw = _strip_win_verbatim_prefix(str(expanded.resolve()))
+    except OSError:
+        raw = _strip_win_verbatim_prefix(os.path.abspath(str(expanded)))
+    norm = os.path.normcase(raw)
+    if _is_case_insensitive_path(Path(raw)):
+        return norm.casefold()
+    return norm
+
+
+def canonical_path_key(path: str | os.PathLike[str]) -> str:
+    """Public canonical path identity key shared across lock targets and reservations."""
+    return _canonical_lock_path_str(Path(os.fspath(path)))
 
 
 def _lock_key(lock_path: Path) -> str:

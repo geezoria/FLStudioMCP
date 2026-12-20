@@ -75,11 +75,10 @@ def _pure_path(path: str | Path) -> PurePath:
 
 
 def _project_key(path: str | Path) -> str:
-    if sys.platform == "win32":
+    if sys.platform == "win32" and os.name != "nt":
         norm = ntpath.normpath(str(path).replace("/", "\\")).replace("\\", "/")
         return norm.casefold()
-    norm = os.path.normpath(str(path)).replace("\\", "/")
-    return norm.casefold() if sys.platform == "darwin" else norm
+    return state_store.canonical_path_key(path).replace("\\", "/")
 
 
 def _is_fl_running() -> bool:
@@ -541,31 +540,83 @@ class ProjectSyncTracker:
                     self._deferred_rows[key] = raw_row
             self._evict_locked()
 
+    def _refresh_from_disk_locked(self) -> bool:
+        """Reload fresher peer updates and tombstones from persisted ``project_sync`` state.
+
+        Caller holds ``self._lock``. Ensures a stale tracker always observes newer
+        peer ``record_disk_commit`` / ``record_live_baseline`` / ``clear`` transitions
+        before computing sync status or authorizing ``prepare_save_handoff``.
+        """
+        if not self._persist or not state_store.is_persistence_enabled():
+            return not self._load_failed
+        status, data = state_store.load_state_status(SYNC_STATE_NAMESPACE, base_dir=self._state_dir)
+        if status == "io_error":
+            self._load_failed = True
+            return False
+        self._load_failed = False
+        if status != "ok":
+            return True
+        disk_records, disk_deferred = self._parse_persisted(data)
+        disk_deleted = self._parse_deleted_tombstones(data)
+        disk_cleared_raw = data.get("cleared_at") if isinstance(data, dict) else None
+        disk_cleared_at = (
+            float(disk_cleared_raw)
+            if isinstance(disk_cleared_raw, (int, float))
+            and not isinstance(disk_cleared_raw, bool)
+            and math.isfinite(disk_cleared_raw)
+            else None
+        )
+        case_insensitive = sys.platform in ("win32", "darwin")
+        local_deleted_folded = {k.casefold() for k in self._deleted_keys} if case_insensitive else set()
+        local_dirty_folded = {k.casefold() for k in self._dirty_keys} if case_insensitive else set()
+        disk_deleted_folded = {k.casefold(): ts for k, ts in disk_deleted.items()} if case_insensitive else {}
+
+        def _is_local_deleted(k: str) -> bool:
+            return (k.casefold() in local_deleted_folded) if case_insensitive else (k in self._deleted_keys)
+
+        def _is_local_dirty(k: str) -> bool:
+            return (k.casefold() in local_dirty_folded) if case_insensitive else (k in self._dirty_keys)
+
+        def _disk_tombstone_ts(k: str) -> float | None:
+            return disk_deleted_folded.get(k.casefold()) if case_insensitive else disk_deleted.get(k)
+
+        disk_active_keys: set[str] = set()
+        for rec in disk_records:
+            key = _project_key(rec["project_path"])
+            if _is_local_deleted(key):
+                continue
+            existing_key = self._resolve_key_locked(key)
+            disk_active_keys.add(existing_key)
+            local = self._projects.get(existing_key)
+            if local is None:
+                self._projects[existing_key] = rec
+            elif (
+                not _is_local_dirty(existing_key)
+                or float(rec.get("updated_at") or 0.0) >= float(local.get("updated_at") or 0.0)
+            ):
+                self._projects[existing_key] = rec
+                self._projects.move_to_end(existing_key)
+
+        for existing_key in list(self._projects):
+            if existing_key in disk_active_keys or _is_local_dirty(existing_key):
+                continue
+            local_ts = float(self._projects[existing_key].get("updated_at") or 0.0)
+            tomb_ts = _disk_tombstone_ts(existing_key)
+            if (tomb_ts is not None and tomb_ts >= local_ts) or (
+                disk_cleared_at is not None and disk_cleared_at >= local_ts
+            ):
+                del self._projects[existing_key]
+
+        for dkey, raw_row in disk_deferred.items():
+            if dkey not in self._projects and not _is_local_deleted(dkey):
+                self._deferred_rows.setdefault(dkey, raw_row)
+        self._evict_locked()
+        return True
+
     def _recover_failed_load_locked(self) -> bool:
         if not self._load_failed:
             return True
-        if not self._persist or not state_store.is_persistence_enabled():
-            return False
-        status, data = state_store.load_state_status(SYNC_STATE_NAMESPACE, base_dir=self._state_dir)
-        if status == "io_error":
-            return False
-        self._load_failed = False
-        if status == "ok":
-            prior, deferred = self._parse_persisted(data)
-            if prior:
-                merged: OrderedDict[str, dict[str, Any]] = OrderedDict()
-                for rec in prior:
-                    key = _project_key(rec["project_path"])
-                    if key not in self._projects and key not in self._deleted_keys:
-                        merged[key] = rec
-                for key, rec in self._projects.items():
-                    merged[key] = rec
-                self._projects = merged
-                self._evict_locked()
-            for key, raw_row in deferred.items():
-                if key not in self._projects and key not in self._deleted_keys:
-                    self._deferred_rows.setdefault(key, raw_row)
-        return True
+        return self._refresh_from_disk_locked()
 
     def _evict_locked(self) -> None:
         while len(self._projects) > self._max_projects:
@@ -807,7 +858,7 @@ class ProjectSyncTracker:
 
     def list_tracked(self) -> list[dict[str, Any]]:
         with self._lock:
-            self._recover_failed_load_locked()
+            self._refresh_from_disk_locked()
             return [copy.deepcopy(r) for r in reversed(self._projects.values())]
 
     def clear(self, flp_path: str | Path | None = None) -> int:
@@ -868,9 +919,11 @@ class ProjectSyncTracker:
         eff_version = _clean_opt_str(version_id) or _read_manifest_version_id(path, fp["sha256"])
 
         with self._lock:
-            self._recover_failed_load_locked()
+            self._refresh_from_disk_locked()
             key = self._resolve_key_locked(key)
             prev = self._projects.get(key) or {}
+            prev_ts = float(prev.get("updated_at") or 0.0)
+            now_ts = max(time.time(), prev_ts + 1e-6) if prev_ts > 0.0 else time.time()
             rec: dict[str, Any] = {
                 "project_path": str(path),
                 "project_name": pname,
@@ -890,7 +943,7 @@ class ProjectSyncTracker:
                 "commit_op_count": 0,
                 "commit_source": None,
                 "commit_at": None,
-                "updated_at": time.time(),
+                "updated_at": now_ts,
             }
             self._put_record_locked(key, rec)
 
@@ -928,9 +981,11 @@ class ProjectSyncTracker:
         clean_summary = str(summary or "").strip()
 
         with self._lock:
-            self._recover_failed_load_locked()
+            self._refresh_from_disk_locked()
             key = self._resolve_key_locked(key)
             prev = self._projects.get(key) or {}
+            prev_ts = float(prev.get("updated_at") or 0.0)
+            now_ts = max(time.time(), prev_ts + 1e-6) if prev_ts > 0.0 else time.time()
             rec: dict[str, Any] = {
                 "project_path": str(path),
                 "project_name": pname,
@@ -950,7 +1005,7 @@ class ProjectSyncTracker:
                 "commit_op_count": clean_ops,
                 "commit_source": str(source or "offline_commit"),
                 "commit_at": now_iso,
-                "updated_at": time.time(),
+                "updated_at": now_ts,
             }
             self._put_record_locked(key, rec)
 
@@ -984,9 +1039,11 @@ class ProjectSyncTracker:
         now_iso = _now_iso()
 
         with self._lock:
-            self._recover_failed_load_locked()
+            self._refresh_from_disk_locked()
             key = self._resolve_key_locked(key)
             prev = self._projects.get(key) or {}
+            prev_ts = float(prev.get("updated_at") or 0.0)
+            now_ts = max(time.time(), prev_ts + 1e-6) if prev_ts > 0.0 else time.time()
             manifest_ver = _read_manifest_version_id(path, fp["sha256"])
             synced_version = manifest_ver or prev.get("disk_version_id") or prev.get("live_version_id")
             rec: dict[str, Any] = {
@@ -1008,7 +1065,7 @@ class ProjectSyncTracker:
                 "commit_op_count": 0,
                 "commit_source": None,
                 "commit_at": None,
-                "updated_at": time.time(),
+                "updated_at": now_ts,
             }
             self._put_record_locked(key, rec)
 
@@ -1046,7 +1103,7 @@ class ProjectSyncTracker:
         key = _project_key(path)
 
         with self._lock:
-            self._recover_failed_load_locked()
+            self._refresh_from_disk_locked()
             rec = copy.deepcopy(self._projects.get(self._resolve_key_locked(key))) or {}
 
         running = _is_fl_running() if fl_running is None else bool(fl_running)
@@ -1243,6 +1300,23 @@ class ProjectSyncTracker:
             has_unsaved_edits=has_unsaved_edits,
             _fingerprint=before,
         )
+        if self._persist and state_store.is_persistence_enabled() and self._load_failed and not force:
+            return {
+                "ok": False,
+                "error": "sync_state_unreadable",
+                "state": pre_sync["state"],
+                "saved_to_disk": False,
+                "changed": False,
+                "project_path": str(path),
+                "project_name": pname,
+                "baseline_sha256": pre_sync.get("live_sha256"),
+                "save_result": None,
+                "sync": pre_sync,
+                "hint": (
+                    f"Could not read persisted project_sync state for '{pname}'; refusing to overwrite "
+                    "disk without force=True."
+                ),
+            }
         pre_title_stem, _ = (
             _parse_title_info(pre_sync.get("fl_title")) if pre_sync.get("fl_running") else (None, False)
         )
@@ -1268,12 +1342,17 @@ class ProjectSyncTracker:
             }
 
         preimage_info: dict[str, Any] | None = None
-        if pre_sync["state"] in ("disk_ahead", "diverged"):
+        if pre_sync["state"] in ("disk_ahead", "diverged") or pre_sync.get("disk_ahead"):
+            conflict_state = (
+                pre_sync["state"]
+                if pre_sync["state"] in ("disk_ahead", "diverged")
+                else ("diverged" if pre_sync.get("fl_dirty") else "disk_ahead")
+            )
             if not force:
                 return {
                     "ok": False,
                     "error": "sync_conflict",
-                    "state": pre_sync["state"],
+                    "state": conflict_state,
                     "saved_to_disk": False,
                     "changed": False,
                     "project_path": str(path),
@@ -1282,7 +1361,7 @@ class ProjectSyncTracker:
                     "save_result": None,
                     "sync": pre_sync,
                     "hint": (
-                        f"Refused to save '{pname}' while sync state is '{pre_sync['state']}' because saving "
+                        f"Refused to save '{pname}' while sync state is '{conflict_state}' because saving "
                         "in FL Studio would overwrite the newer offline disk revision. Reload the disk "
                         "revision in FL Studio (or File -> Save As a backup copy in FL), or explicitly pass "
                         "force=True to archive the current disk revision as a preimage first."
@@ -1291,7 +1370,7 @@ class ProjectSyncTracker:
             try:
                 preimage_info = _archive_disk_preimage(
                     path,
-                    label=f"Preimage archived before forced save ({pre_sync['state']})",
+                    label=f"Preimage archived before forced save ({conflict_state})",
                 )
             except (OSError, ValueError, TimeoutError) as exc:
                 return {

@@ -559,8 +559,8 @@ def _ensure_private_lock_dir(
 def _path_is_within(path: Path, root: Path) -> bool:
     """Return True when ``path`` resolves inside ``root`` (or equals ``root``)."""
     try:
-        resolved_path = path.expanduser().resolve(strict=False)
-        resolved_root = root.expanduser().resolve(strict=False)
+        resolved_path = Path(state_store.canonical_path_key(path))
+        resolved_root = Path(state_store.canonical_path_key(root))
         resolved_path.relative_to(resolved_root)
         return True
     except (OSError, ValueError):
