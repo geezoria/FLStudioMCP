@@ -1,8 +1,9 @@
 """FL Studio 2026 VFX & Piano-Roll Script Studio.
 
 Generates, AST-audits, deterministically simulates offline, and safely installs
-custom FL Studio 2025/2026 Patcher VFX Scripts (``vfx`` / ``flfx`` Python API)
-and Piano Roll ``.pyscript`` generators/processors (``flpianoroll`` API).
+custom FL Studio 2025/2026 Patcher VFX Scripts (``flvfx`` Python API, with
+backwards-compatible ``vfx`` / ``flfx`` support) and Piano Roll ``.pyscript``
+generators/processors (``flpianoroll`` API).
 
 Every script is validated through a strict Python AST sandbox auditor before it
 can ever be simulated or written to FL Studio's script folders.
@@ -212,7 +213,7 @@ _MAX_WORKER_STDOUT_BYTES = 16 * 1024 * 1024
 
 
 # ---------------------------------------------------------------------------
-# Template Builders (6 VFX + 6 Piano Roll = 12 production FL 2026 templates)
+# Template Builders (10 VFX + 8 Piano Roll = 18 production FL 2026 templates)
 # ---------------------------------------------------------------------------
 
 def _render_vfx_euclidean_arp(p: dict[str, Any], title: str) -> str:
@@ -222,7 +223,7 @@ Real-time Euclidean rhythmic arpeggiator across held MIDI chord voices.
 """
 
 import math
-import vfx
+import flvfx as vfx
 
 _held_voices = []
 _active_outputs = []
@@ -322,7 +323,7 @@ Schedules micro-timed chord strums across simultaneous incoming voices.
 """
 
 import random
-import vfx
+import flvfx as vfx
 
 _pending_batch = []
 _scheduled = []
@@ -388,7 +389,7 @@ def _render_vfx_scale_harmonizer(p: dict[str, Any], title: str) -> str:
 Generates diatonic scale-locked harmony voices for every triggered MIDI note.
 """
 
-import vfx
+import flvfx as vfx
 
 _SCALES = [
     [0, 2, 3, 5, 7, 8, 10],  # Minor
@@ -462,7 +463,7 @@ Adds organic velocity and fine-pitch micro-variations to incoming voices.
 """
 
 import random
-import vfx
+import flvfx as vfx
 
 _active = {{}}
 _rng = random.Random({int(p["seed"])})
@@ -508,7 +509,7 @@ Probabilistic note gate with optional soft ghost-note fallback for groove variat
 """
 
 import random
-import vfx
+import flvfx as vfx
 
 _active = {{}}
 _rng = random.Random({int(p["seed"])})
@@ -554,7 +555,7 @@ def _render_vfx_octave_doubler(p: dict[str, Any], title: str) -> str:
 Layers an octave-shifted and optional sub-octave doubled voice with stereo spread.
 """
 
-import vfx
+import flvfx as vfx
 
 _children = {{}}
 
@@ -940,8 +941,490 @@ def apply(form):
 '''
 
 
+def _render_vfx_sidechain_lfo(p: dict[str, Any], title: str) -> str:
+    return f'''"""{title} — FL Studio 2026 Patcher VFX Script.
+
+Tempo-synced Patcher sidechain ducking LFO output controller ("Duck Out").
+Wire the red "Duck Out" controller cable to Fruity Balance Volume or a filter.
+"""
+
+import math
+import flvfx as vfx
+
+_RATES_BEATS = [1.0, 2.0, 0.5, 4.0]  # 1/4, 1/2, 1/8, 1 Bar
+_active = {{}}
+
+
+def _curve_shape(u, mode):
+    u = max(0.0, min(1.0, float(u)))
+    if mode == 1:
+        # Punchy exponential EDM recovery curve
+        return 1.0 - ((1.0 - u) ** 2.2)
+    if mode == 2:
+        # Smooth S-curve recovery
+        return 0.5 - 0.5 * math.cos(math.pi * u)
+    return u
+
+
+def createDialog():
+    form = vfx.ScriptDialog("{title}", "Beat-locked Patcher sidechain ducking controller.")
+    form.addGroup("Sidechain")
+    form.addInputKnob("Depth", {float(p["depth"]):.2f}, 0.0, 1.0, hint="Ducking attenuation depth")
+    form.addInputKnob("Release", {float(p["release"]):.2f}, 0.1, 0.95, hint="Recovery length as beat fraction")
+    form.addInputCombo("Curve", ["Linear", "Exponential", "S-Curve"], {int(p["curve"])}, hint="Recovery curve shape")
+    form.addInputCombo("Rate", ["1/4", "1/2", "1/8", "1 Bar"], {int(p["rate"])}, hint="Pump cycle division")
+    form.addInputKnob("Floor", {float(p["floor"]):.2f}, 0.0, 0.5, hint="Minimum ducked controller floor")
+    form.endGroup()
+    vfx.addOutputController("Duck Out", 1.0)
+    return form
+
+
+def onTriggerVoice(incomingVoice):
+    out = vfx.Voice(incomingVoice)
+    out.trigger()
+    _active[id(incomingVoice)] = out
+
+
+def onReleaseVoice(incomingVoice):
+    out = _active.pop(id(incomingVoice), None)
+    if out is not None:
+        out.release()
+
+
+def onTick():
+    form = vfx.context.form
+    depth = max(0.0, min(1.0, float(form.getInputValue("Sidechain: Depth"))))
+    release = max(0.05, min(0.99, float(form.getInputValue("Sidechain: Release"))))
+    curve = int(form.getInputValue("Sidechain: Curve"))
+    rate_idx = int(form.getInputValue("Sidechain: Rate")) % len(_RATES_BEATS)
+    floor_val = max(0.0, min(0.5, float(form.getInputValue("Sidechain: Floor"))))
+
+    ppq = max(1, int(vfx.context.PPQ))
+    period = max(1, int(round(ppq * _RATES_BEATS[rate_idx])))
+    tick = int(vfx.context.ticks)
+    phase = (tick % period) / float(period)
+
+    progress = min(1.0, phase / release)
+    shaped = _curve_shape(progress, curve)
+    duck_val = max(floor_val, min(1.0, 1.0 - depth * (1.0 - shaped)))
+    vfx.setOutputController("Duck Out", duck_val)
+'''
+
+
+def _render_vfx_trance_gate_ctrl(p: dict[str, Any], title: str) -> str:
+    pattern_str = re.sub(r"[^01]", "", str(p["steps_pattern"]))[:32] or "1011011010111010"
+    return f'''"""{title} — FL Studio 2026 Patcher VFX Script.
+
+16-step programmable Patcher trance-gate output controller ("Gate Out").
+"""
+
+import flvfx as vfx
+
+_RATE_DIVS = [0.25, 0.5, 1.0 / 3.0, 0.125]  # 1/16, 1/8, 1/8T, 1/32
+_active = {{}}
+_smoothed = None
+
+
+def _parse_steps(raw):
+    bits = [1 if ch == "1" else 0 for ch in str(raw) if ch in ("0", "1")]
+    return bits if bits else [1, 0, 1, 1, 0, 1, 1, 0, 1, 0, 1, 1, 1, 0, 1, 0]
+
+
+def createDialog():
+    form = vfx.ScriptDialog("{title}", "16-step programmable Patcher trance gate controller.")
+    form.addGroup("Trance Gate")
+    form.addInputText("Step Pattern", "{pattern_str}", hint="16-step binary gate mask (1=open, 0=closed)")
+    form.addInputCombo("Rate", ["1/16", "1/8", "1/8T", "1/32"], {int(p["rate"])}, hint="Step clock rate")
+    form.addInputKnob("Depth", {float(p["depth"]):.2f}, 0.0, 1.0, hint="Gate attenuation depth")
+    form.addInputKnob("Smoothing", {float(p["smoothing"]):.2f}, 0.0, 0.9, hint="Anti-click envelope smoothing")
+    form.addInputKnob("Gate Length", {float(p["gate_len"]):.2f}, 0.15, 1.0, hint="Active step open duty ratio")
+    form.endGroup()
+    vfx.addOutputController("Gate Out", 1.0)
+    return form
+
+
+def onTriggerVoice(incomingVoice):
+    out = vfx.Voice(incomingVoice)
+    out.trigger()
+    _active[id(incomingVoice)] = out
+
+
+def onReleaseVoice(incomingVoice):
+    out = _active.pop(id(incomingVoice), None)
+    if out is not None:
+        out.release()
+
+
+def onTick():
+    global _smoothed
+    form = vfx.context.form
+    steps = _parse_steps(form.getInputValue("Trance Gate: Step Pattern"))
+    rate_idx = int(form.getInputValue("Trance Gate: Rate")) % len(_RATE_DIVS)
+    depth = max(0.0, min(1.0, float(form.getInputValue("Trance Gate: Depth"))))
+    smoothing = max(0.0, min(0.95, float(form.getInputValue("Trance Gate: Smoothing"))))
+    gate_len = max(0.1, min(1.0, float(form.getInputValue("Trance Gate: Gate Length"))))
+
+    ppq = max(1, int(vfx.context.PPQ))
+    step_ticks = max(1, int(round(ppq * _RATE_DIVS[rate_idx])))
+    tick = int(vfx.context.ticks)
+    step_idx = (tick // step_ticks) % len(steps)
+    step_phase = (tick % step_ticks) / float(step_ticks)
+
+    is_open = bool(steps[step_idx]) and (step_phase < gate_len)
+    target = 1.0 if is_open else max(0.0, 1.0 - depth)
+    if _smoothed is None:
+        _smoothed = target
+    else:
+        alpha = max(0.05, 1.0 - smoothing * 0.85)
+        _smoothed = _smoothed + (target - _smoothed) * alpha
+    vfx.setOutputController("Gate Out", max(0.0, min(1.0, _smoothed)))
+'''
+
+
+def _render_vfx_macro_morph(p: dict[str, Any], title: str) -> str:
+    return f'''"""{title} — FL Studio 2026 Patcher VFX Script.
+
+One-knob Patcher performance macro fanning out to 4 scaled/inverted controllers:
+Cutoff, FM, Detune, and Reverb.
+"""
+
+import math
+import flvfx as vfx
+
+_active = {{}}
+
+
+def _shape_macro(x, mode):
+    x = max(0.0, min(1.0, float(x)))
+    if mode == 1:
+        return x * x
+    if mode == 2:
+        return 0.5 - 0.5 * math.cos(math.pi * x)
+    return x
+
+
+def _fan_value(m, scale, base_pos, base_inv):
+    scale = max(-1.0, min(1.0, float(scale)))
+    if scale >= 0.0:
+        return max(0.0, min(1.0, base_pos + (1.0 - base_pos) * m * scale))
+    return max(0.0, min(1.0, base_inv + base_inv * m * scale))
+
+
+def createDialog():
+    form = vfx.ScriptDialog("{title}", "1-knob Patcher performance macro morpher (4 outputs).")
+    form.addGroup("Performance Macro")
+    form.addInputKnob("Macro", {float(p["macro"]):.2f}, 0.0, 1.0, hint="Master performance morph knob")
+    form.addInputCombo("Curve", ["Linear", "Exponential", "S-Curve"], {int(p["curve"])}, hint="Macro transfer curve")
+    form.endGroup()
+    form.addGroup("Output Scaling")
+    form.addInputKnob("Cutoff Scale", {float(p["cutoff_scale"]):.2f}, -1.0, 1.0, hint="Cutoff modulation depth (negative=invert)")
+    form.addInputKnob("FM Scale", {float(p["fm_scale"]):.2f}, -1.0, 1.0, hint="FM index depth (negative=invert)")
+    form.addInputKnob("Detune Scale", {float(p["detune_scale"]):.2f}, -1.0, 1.0, hint="Detune spread depth (negative=invert)")
+    form.addInputKnob("Reverb Scale", {float(p["reverb_scale"]):.2f}, -1.0, 1.0, hint="Reverb depth (negative dries on drop)")
+    form.endGroup()
+    vfx.addOutputController("Cutoff", 0.5)
+    vfx.addOutputController("FM", 0.0)
+    vfx.addOutputController("Detune", 0.2)
+    vfx.addOutputController("Reverb", 0.35)
+    return form
+
+
+def onTriggerVoice(incomingVoice):
+    out = vfx.Voice(incomingVoice)
+    out.trigger()
+    _active[id(incomingVoice)] = out
+
+
+def onReleaseVoice(incomingVoice):
+    out = _active.pop(id(incomingVoice), None)
+    if out is not None:
+        out.release()
+
+
+def onTick():
+    form = vfx.context.form
+    raw_macro = float(form.getInputValue("Performance Macro: Macro"))
+    curve = int(form.getInputValue("Performance Macro: Curve"))
+    m = _shape_macro(raw_macro, curve)
+
+    cutoff_s = float(form.getInputValue("Output Scaling: Cutoff Scale"))
+    fm_s = float(form.getInputValue("Output Scaling: FM Scale"))
+    detune_s = float(form.getInputValue("Output Scaling: Detune Scale"))
+    reverb_s = float(form.getInputValue("Output Scaling: Reverb Scale"))
+
+    vfx.setOutputController("Cutoff", _fan_value(m, cutoff_s, 0.15, 0.85))
+    vfx.setOutputController("FM", _fan_value(m, fm_s, 0.0, 0.80))
+    vfx.setOutputController("Detune", _fan_value(m, detune_s, 0.10, 0.75))
+    vfx.setOutputController("Reverb", _fan_value(m, reverb_s, 0.10, 0.75))
+'''
+
+
+def _render_vfx_wobble_lfo(p: dict[str, Any], title: str) -> str:
+    return f'''"""{title} — FL Studio 2026 Patcher VFX Script.
+
+Tempo-synced multi-shape wobble LFO output controller ("LFO Out") from 1/1 to 1/32T.
+"""
+
+import math
+import flvfx as vfx
+
+_RATE_BEATS = [
+    4.0,          # 1/1
+    2.0,          # 1/2
+    4.0 / 3.0,    # 1/2T
+    1.0,          # 1/4
+    2.0 / 3.0,    # 1/4T
+    0.5,          # 1/8
+    1.0 / 3.0,    # 1/8T
+    0.25,         # 1/16
+    1.0 / 6.0,    # 1/16T
+    0.125,        # 1/32
+    1.0 / 12.0,   # 1/32T
+]
+_active = {{}}
+_phase_origin = 0
+
+
+def _eval_wave(phase, shape_idx):
+    phase = float(phase) % 1.0
+    if shape_idx == 1:
+        # Triangle
+        return (2.0 * phase) if phase < 0.5 else (2.0 * (1.0 - phase))
+    if shape_idx == 2:
+        # Downward EDM wobble saw
+        return 1.0 - phase
+    if shape_idx == 3:
+        # Square
+        return 1.0 if phase < 0.5 else 0.0
+    # Sine (starts at trough, peaks cleanly at half-cycle)
+    return 0.5 - 0.5 * math.cos(2.0 * math.pi * phase)
+
+
+def createDialog():
+    form = vfx.ScriptDialog("{title}", "Tempo-synced multi-shape wobble LFO controller.")
+    form.addGroup("Wobble LFO")
+    form.addInputCombo("Shape", ["Sine", "Tri", "Saw", "Square"], {int(p["shape"])}, hint="LFO waveform shape")
+    form.addInputCombo(
+        "Rate",
+        ["1/1", "1/2", "1/2T", "1/4", "1/4T", "1/8", "1/8T", "1/16", "1/16T", "1/32", "1/32T"],
+        {int(p["rate"])},
+        hint="Tempo-synced LFO division",
+    )
+    form.addInputKnob("Depth", {float(p["depth"]):.2f}, 0.0, 1.0, hint="Modulation depth around center")
+    form.addInputKnob("Center", {float(p["center"]):.2f}, 0.0, 1.0, hint="Baseline controller offset")
+    form.addInputKnob("Phase", {float(p["phase"]):.2f}, 0.0, 1.0, hint="Phase offset (0..1 cycle)")
+    form.addInputCheckbox("Retrigger", {1 if p["retrigger"] else 0}, hint="Reset LFO phase on note trigger")
+    form.endGroup()
+    vfx.addOutputController("LFO Out", {float(p["center"]):.2f})
+    return form
+
+
+def onTriggerVoice(incomingVoice):
+    global _phase_origin
+    form = vfx.context.form
+    if bool(form.getInputValue("Wobble LFO: Retrigger")):
+        _phase_origin = int(vfx.context.ticks)
+    out = vfx.Voice(incomingVoice)
+    out.trigger()
+    _active[id(incomingVoice)] = out
+
+
+def onReleaseVoice(incomingVoice):
+    out = _active.pop(id(incomingVoice), None)
+    if out is not None:
+        out.release()
+
+
+def onTick():
+    form = vfx.context.form
+    shape = int(form.getInputValue("Wobble LFO: Shape")) % 4
+    rate_idx = int(form.getInputValue("Wobble LFO: Rate")) % len(_RATE_BEATS)
+    depth = max(0.0, min(1.0, float(form.getInputValue("Wobble LFO: Depth"))))
+    center = max(0.0, min(1.0, float(form.getInputValue("Wobble LFO: Center"))))
+    phase_ofs = float(form.getInputValue("Wobble LFO: Phase"))
+
+    ppq = max(1, int(vfx.context.PPQ))
+    period = max(1.0, ppq * _RATE_BEATS[rate_idx])
+    elapsed = max(0, int(vfx.context.ticks) - _phase_origin)
+    phase = ((elapsed / period) + phase_ofs) % 1.0
+
+    raw_wave = _eval_wave(phase, shape)
+    val = max(0.0, min(1.0, center + (raw_wave - 0.5) * depth))
+    vfx.setOutputController("LFO Out", val)
+'''
+
+
+def _render_pr_buildup_snare_roll(p: dict[str, Any], title: str) -> str:
+    return f'''"""{title} — FL Studio 2026 Piano Roll Script.
+
+Generates an accelerating EDM buildup snare roll (1/4 -> 1/8 -> 1/16 -> 1/32)
+with exponential velocity ramp and configurable pre-drop beat cutout.
+"""
+
+import math
+import flpianoroll as flp
+
+
+def _vel_curve(t, mode):
+    t = max(0.0, min(1.0, float(t)))
+    if mode == 1:
+        return t
+    if mode == 2:
+        return 0.5 - 0.5 * math.cos(math.pi * t)
+    # Exponential EDM riser tension
+    return t ** 1.8
+
+
+def createDialog():
+    form = flp.ScriptDialog("{title}", "Accelerating EDM snare roll with pre-drop cutout.")
+    form.AddInputKnobInt("Bars", {int(p["bars"])}, 2, 16, hint="Total buildup length in bars")
+    form.AddInputKnobInt("MIDI Note", {int(p["midi_note"])}, 24, 96, hint="Target snare MIDI note")
+    form.AddInputKnob("Start Vel", {float(p["start_vel"]):.2f}, 0.1, 0.85, hint="Opening hit velocity")
+    form.AddInputKnob("End Vel", {float(p["end_vel"]):.2f}, 0.4, 1.0, hint="Peak buildup velocity")
+    form.AddInputKnob("Pre-Drop Cutout Beats", {float(p["pre_drop_cutout_beats"]):.2f}, 0.0, 2.0, hint="Silent gap before drop")
+    form.AddInputCombo("Curve", ["Exponential", "Linear", "S-Curve"], {int(p["curve"])}, hint="Velocity ramp shape")
+    return form
+
+
+def apply(form):
+    bars = max(2, min(16, int(form.GetInputValue("Bars"))))
+    midi_note = max(0, min(127, int(form.GetInputValue("MIDI Note"))))
+    start_vel = max(0.05, min(1.0, float(form.GetInputValue("Start Vel"))))
+    end_vel = max(start_vel, min(1.0, float(form.GetInputValue("End Vel"))))
+    cutout_beats = max(0.0, min(2.0, float(form.GetInputValue("Pre-Drop Cutout Beats"))))
+    curve_mode = int(form.GetInputValue("Curve"))
+
+    ppq = max(1, int(flp.score.PPQ))
+    bar_ticks = ppq * 4
+    total_ticks = bars * bar_ticks
+    cutout_ticks = int(round(cutout_beats * ppq))
+    active_end = max(ppq, total_ticks - cutout_ticks)
+
+    stage_len = max(ppq, total_ticks // 4)
+    stage_steps = [ppq, max(1, ppq // 2), max(1, ppq // 4), max(1, ppq // 8)]
+
+    flp.score.clearNotes()
+    for stage_idx, step_ticks in enumerate(stage_steps):
+        st_start = stage_idx * stage_len
+        st_end = total_ticks if stage_idx == 3 else (stage_idx + 1) * stage_len
+        limit = min(st_end, active_end)
+        t = st_start
+        while t < limit:
+            frac = t / float(max(1, active_end - 1))
+            vel = start_vel + (end_vel - start_vel) * _vel_curve(frac, curve_mode)
+            note = flp.Note()
+            note.number = midi_note
+            note.time = int(t)
+            note.length = max(1, min(limit - int(t), int(step_ticks * 0.75)))
+            note.velocity = max(0.05, min(1.0, vel))
+            flp.score.addNote(note)
+            t += step_ticks
+'''
+
+
+def _render_pr_chord_arp_progression(p: dict[str, Any], title: str) -> str:
+    return f'''"""{title} — FL Studio 2026 Piano Roll Script.
+
+Arpeggiates multi-bar held chords with configurable rate, gate, accent pulse,
+and octave bounce pattern.
+"""
+
+import flpianoroll as flp
+
+_RATE_BEATS = [0.25, 0.5, 1.0 / 3.0, 1.0]  # 1/16, 1/8, 1/8T, 1/4
+
+
+def _expand_sequence(pitches, octave_span, pattern_mode):
+    base = sorted(set(pitches))
+    if not base:
+        return [60]
+    if pattern_mode == 3:
+        # Octave Bounce: interleave each chord tone with +12 (and +24 for span=3)
+        seq = []
+        for pitch in base:
+            for oct_i in range(octave_span):
+                seq.append(max(0, min(127, pitch + 12 * oct_i)))
+        return seq
+    expanded = []
+    for oct_i in range(octave_span):
+        for pitch in base:
+            expanded.append(max(0, min(127, pitch + 12 * oct_i)))
+    if pattern_mode == 1:
+        return list(reversed(expanded))
+    if pattern_mode == 2 and len(expanded) > 2:
+        return expanded + list(reversed(expanded[1:-1]))
+    return expanded
+
+
+def createDialog():
+    form = flp.ScriptDialog("{title}", "Multi-bar held-chord arpeggiator with octave bounce.")
+    form.AddInputCombo("Rate", ["1/16", "1/8", "1/8T", "1/4"], {int(p["rate"])}, hint="Arp note clock division")
+    form.AddInputCombo("Pattern", ["Up", "Down", "Up-Down", "Octave Bounce"], {int(p["pattern"])}, hint="Pitch traversal order")
+    form.AddInputKnob("Gate", {float(p["gate"]):.2f}, 0.15, 1.0, hint="Note gate ratio")
+    form.AddInputKnobInt("Octave Span", {int(p["octave_span"])}, 1, 3, hint="Number of octaves to traverse")
+    form.AddInputKnob("Accent Boost", {float(p["accent_boost"]):.2f}, 0.0, 0.3, hint="Velocity boost on accent steps")
+    form.AddInputKnobInt("Accent Every", {int(p["accent_every"])}, 2, 8, hint="Accent step interval (e.g. 3 for 3+3+2)")
+    return form
+
+
+def apply(form):
+    rate_idx = int(form.GetInputValue("Rate")) % len(_RATE_BEATS)
+    pattern_mode = int(form.GetInputValue("Pattern")) % 4
+    gate = max(0.15, min(1.0, float(form.GetInputValue("Gate"))))
+    octave_span = max(1, min(3, int(form.GetInputValue("Octave Span"))))
+    accent_boost = max(0.0, min(0.3, float(form.GetInputValue("Accent Boost"))))
+    accent_every = max(2, min(8, int(form.GetInputValue("Accent Every"))))
+
+    ppq = max(1, int(flp.score.PPQ))
+    bar_ticks = ppq * 4
+    step_ticks = max(1, int(round(ppq * _RATE_BEATS[rate_idx])))
+
+    chords = []
+    if flp.score.noteCount == 0:
+        # Fallback 4-bar minor progression (Cm - Ab - Eb - Bb)
+        prog = [[60, 63, 67], [56, 60, 63], [63, 67, 70], [58, 62, 65]]
+        for idx, tones in enumerate(prog):
+            chords.append((idx * bar_ticks, (idx + 1) * bar_ticks, tones, 0.78))
+    else:
+        raw = [flp.score.getNote(i) for i in range(flp.score.noteCount)]
+        raw.sort(key=lambda n: (int(n.time), int(n.number)))
+        tol = max(1, ppq // 8)
+        groups = []
+        for n in raw:
+            if not groups or abs(int(n.time) - groups[-1][0]) > tol:
+                groups.append([int(n.time), [n]])
+            else:
+                groups[-1][1].append(n)
+        for _start, members in groups:
+            span_start = min(int(m.time) for m in members)
+            span_end = max(int(m.time) + max(1, int(m.length)) for m in members)
+            tones = [int(m.number) for m in members]
+            avg_vel = sum(float(m.velocity) for m in members) / float(len(members))
+            chords.append((span_start, span_end, tones, avg_vel))
+
+    flp.score.clearNotes()
+    for span_start, span_end, tones, base_vel in chords:
+        seq = _expand_sequence(tones, octave_span, pattern_mode)
+        t = span_start
+        step_i = 0
+        while t < span_end:
+            midi = seq[step_i % len(seq)]
+            rem = span_end - t
+            n_len = max(1, min(rem, int(round(step_ticks * gate))))
+            vel = base_vel + (accent_boost if (step_i % accent_every == 0) else 0.0)
+            note = flp.Note()
+            note.number = max(0, min(127, int(midi)))
+            note.time = int(t)
+            note.length = n_len
+            note.velocity = max(0.05, min(1.0, vel))
+            flp.score.addNote(note)
+            t += step_ticks
+            step_i += 1
+'''
+
+
 # ---------------------------------------------------------------------------
-# Curated Template Catalog (12 templates: 6 VFX + 6 Piano Roll)
+# Curated Template Catalog (18 templates: 10 VFX + 8 Piano Roll)
 # ---------------------------------------------------------------------------
 
 _TEMPLATE_SPECS: tuple[dict[str, Any], ...] = (
@@ -1041,6 +1524,72 @@ _TEMPLATE_SPECS: tuple[dict[str, Any], ...] = (
         ],
     },
     {
+        "id": "vfx_sidechain_lfo",
+        "name": "Sidechain Ducking LFO",
+        "kind": "vfx",
+        "category": "modulation",
+        "description": "Tempo-synced Patcher 'Duck Out' output controller with beat-locked sidechain curve and depth/release knobs.",
+        "entrypoints": ["createDialog", "onTriggerVoice", "onReleaseVoice", "onTick"],
+        "builder": _render_vfx_sidechain_lfo,
+        "parameters": [
+            {"name": "depth", "type": "float", "default": 1.0, "min": 0.0, "max": 1.0, "description": "Ducking depth (1.0 = full beat downbeat duck)"},
+            {"name": "release", "type": "float", "default": 0.55, "min": 0.1, "max": 0.95, "description": "Recovery length as fraction of cycle"},
+            {"name": "curve", "type": "int", "default": 1, "min": 0, "max": 2, "choices": ["Linear", "Exponential", "S-Curve"], "description": "Ducking recovery curve shape"},
+            {"name": "rate", "type": "int", "default": 0, "min": 0, "max": 3, "choices": ["1/4", "1/2", "1/8", "1 Bar"], "description": "Sidechain pump cycle division"},
+            {"name": "floor", "type": "float", "default": 0.0, "min": 0.0, "max": 0.5, "description": "Minimum ducked output floor"},
+        ],
+    },
+    {
+        "id": "vfx_trance_gate_ctrl",
+        "name": "16-Step Trance Gate Controller",
+        "kind": "vfx",
+        "category": "modulation",
+        "description": "16-step programmable Patcher 'Gate Out' output controller with depth, smoothing, and gate-length controls.",
+        "entrypoints": ["createDialog", "onTriggerVoice", "onReleaseVoice", "onTick"],
+        "builder": _render_vfx_trance_gate_ctrl,
+        "parameters": [
+            {"name": "steps_pattern", "type": "str", "default": "1011011010111010", "description": "16-step binary gate mask (1=open, 0=closed)"},
+            {"name": "rate", "type": "int", "default": 0, "min": 0, "max": 3, "choices": ["1/16", "1/8", "1/8T", "1/32"], "description": "Step clock division"},
+            {"name": "depth", "type": "float", "default": 0.95, "min": 0.0, "max": 1.0, "description": "Gate attenuation depth"},
+            {"name": "smoothing", "type": "float", "default": 0.20, "min": 0.0, "max": 0.9, "description": "Anti-click one-pole smoothing"},
+            {"name": "gate_len", "type": "float", "default": 0.75, "min": 0.15, "max": 1.0, "description": "Duty ratio of active steps"},
+        ],
+    },
+    {
+        "id": "vfx_macro_morph",
+        "name": "Performance Macro Morpher",
+        "kind": "vfx",
+        "category": "modulation",
+        "description": "One-knob Patcher performance macro fanning out to 4 scaled/inverted controllers (Cutoff, FM, Detune, Reverb).",
+        "entrypoints": ["createDialog", "onTriggerVoice", "onReleaseVoice", "onTick"],
+        "builder": _render_vfx_macro_morph,
+        "parameters": [
+            {"name": "macro", "type": "float", "default": 0.5, "min": 0.0, "max": 1.0, "description": "Master performance macro position"},
+            {"name": "curve", "type": "int", "default": 2, "min": 0, "max": 2, "choices": ["Linear", "Exponential", "S-Curve"], "description": "Macro response curve"},
+            {"name": "cutoff_scale", "type": "float", "default": 0.85, "min": -1.0, "max": 1.0, "description": "Cutoff scaling (-1..1, negative=invert)"},
+            {"name": "fm_scale", "type": "float", "default": 0.70, "min": -1.0, "max": 1.0, "description": "FM amount scaling (-1..1)"},
+            {"name": "detune_scale", "type": "float", "default": 0.55, "min": -1.0, "max": 1.0, "description": "Detune scaling (-1..1)"},
+            {"name": "reverb_scale", "type": "float", "default": -0.60, "min": -1.0, "max": 1.0, "description": "Reverb scaling (-1..1, negative dries on drop)"},
+        ],
+    },
+    {
+        "id": "vfx_wobble_lfo",
+        "name": "Tempo-Synced Wobble LFO",
+        "kind": "vfx",
+        "category": "modulation",
+        "description": "Tempo-synced multi-shape Patcher 'LFO Out' controller (Sine/Tri/Saw/Square) with rate selector from 1/1 to 1/32T.",
+        "entrypoints": ["createDialog", "onTriggerVoice", "onReleaseVoice", "onTick"],
+        "builder": _render_vfx_wobble_lfo,
+        "parameters": [
+            {"name": "shape", "type": "int", "default": 0, "min": 0, "max": 3, "choices": ["Sine", "Tri", "Saw", "Square"], "description": "LFO waveform shape"},
+            {"name": "rate", "type": "int", "default": 5, "min": 0, "max": 10, "choices": ["1/1", "1/2", "1/2T", "1/4", "1/4T", "1/8", "1/8T", "1/16", "1/16T", "1/32", "1/32T"], "description": "Tempo-synced LFO division"},
+            {"name": "depth", "type": "float", "default": 0.85, "min": 0.0, "max": 1.0, "description": "Modulation depth around center"},
+            {"name": "center", "type": "float", "default": 0.50, "min": 0.0, "max": 1.0, "description": "Baseline controller center"},
+            {"name": "phase", "type": "float", "default": 0.0, "min": 0.0, "max": 1.0, "description": "Phase offset (0..1 cycle)"},
+            {"name": "retrigger", "type": "bool", "default": False, "description": "Reset LFO phase on note-on"},
+        ],
+    },
+    {
         "id": "pr_euclidean_rhythm",
         "name": "Euclidean Rhythm Generator",
         "kind": "piano_roll",
@@ -1135,6 +1684,40 @@ _TEMPLATE_SPECS: tuple[dict[str, Any], ...] = (
             {"name": "pan_pingpong", "type": "float", "default": 0.2, "min": 0.0, "max": 0.5, "description": "Stereo pan alternation amount"},
         ],
     },
+    {
+        "id": "pr_buildup_snare_roll",
+        "name": "EDM Buildup Snare Roll",
+        "kind": "piano_roll",
+        "category": "rhythm",
+        "description": "Accelerating EDM snare build (1/4 -> 1/8 -> 1/16 -> 1/32) with exponential velocity ramp and configurable pre-drop beat cutout.",
+        "entrypoints": ["createDialog", "apply"],
+        "builder": _render_pr_buildup_snare_roll,
+        "parameters": [
+            {"name": "bars", "type": "int", "default": 4, "min": 2, "max": 16, "description": "Total buildup length in bars"},
+            {"name": "midi_note", "type": "int", "default": 38, "min": 24, "max": 96, "description": "Target snare MIDI note number"},
+            {"name": "start_vel", "type": "float", "default": 0.35, "min": 0.1, "max": 0.85, "description": "Opening snare hit velocity"},
+            {"name": "end_vel", "type": "float", "default": 0.98, "min": 0.4, "max": 1.0, "description": "Peak buildup hit velocity"},
+            {"name": "pre_drop_cutout_beats", "type": "float", "default": 1.0, "min": 0.0, "max": 2.0, "description": "Silent pre-drop gap in beats"},
+            {"name": "curve", "type": "int", "default": 0, "min": 0, "max": 2, "choices": ["Exponential", "Linear", "S-Curve"], "description": "Velocity ramp curve"},
+        ],
+    },
+    {
+        "id": "pr_chord_arp_progression",
+        "name": "Chord Progression Arpeggiator",
+        "kind": "piano_roll",
+        "category": "arpeggiator",
+        "description": "Multi-bar held-chord arpeggiator with configurable gate, accent pulse, and octave bounce.",
+        "entrypoints": ["createDialog", "apply"],
+        "builder": _render_pr_chord_arp_progression,
+        "parameters": [
+            {"name": "rate", "type": "int", "default": 0, "min": 0, "max": 3, "choices": ["1/16", "1/8", "1/8T", "1/4"], "description": "Arpeggio step clock division"},
+            {"name": "pattern", "type": "int", "default": 3, "min": 0, "max": 3, "choices": ["Up", "Down", "Up-Down", "Octave Bounce"], "description": "Arpeggio traversal pattern"},
+            {"name": "gate", "type": "float", "default": 0.70, "min": 0.15, "max": 1.0, "description": "Arpeggio note gate ratio"},
+            {"name": "octave_span", "type": "int", "default": 2, "min": 1, "max": 3, "description": "Octave cycling span"},
+            {"name": "accent_boost", "type": "float", "default": 0.14, "min": 0.0, "max": 0.3, "description": "Accent velocity boost"},
+            {"name": "accent_every", "type": "int", "default": 3, "min": 2, "max": 8, "description": "Accent interval in steps"},
+        ],
+    },
 )
 
 _TEMPLATES_BY_ID: dict[str, dict[str, Any]] = {spec["id"]: spec for spec in _TEMPLATE_SPECS}
@@ -1165,9 +1748,62 @@ def list_script_templates(kind: str | None = None) -> list[dict[str, Any]]:
     return out
 
 
+def _resolve_combo_choice(raw: Any, choices: list[str], param_name: str) -> int:
+    """Resolve an integer index or string label (exact, normalized, prefix, or unique substring) into a combo index."""
+    if not choices:
+        if isinstance(raw, bool) or not isinstance(raw, int):
+            raise ValueError(f"Parameter {param_name!r} must be an integer, got {raw!r}")
+        return int(raw)
+    if isinstance(raw, bool):
+        raise ValueError(f"Parameter {param_name!r} must be an integer or choice label, got {raw!r}")
+    if isinstance(raw, int):
+        return max(0, min(len(choices) - 1, raw))
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            raise ValueError(f"Parameter {param_name!r} choice label cannot be empty")
+        low = text.lower()
+        norm = re.sub(r"[^a-z0-9/]+", "", low)
+        # 1. Exact case-insensitive match
+        for idx, ch in enumerate(choices):
+            if str(ch).strip().lower() == low:
+                return idx
+        # 2. Exact normalized match (e.g. "s_curve" -> "S-Curve", "harmonic_minor" -> "Harmonic Minor")
+        if norm:
+            for idx, ch in enumerate(choices):
+                if re.sub(r"[^a-z0-9/]+", "", str(ch).strip().lower()) == norm:
+                    return idx
+        # 3. Unambiguous prefix match (e.g. "exp" -> "Exponential", "tri" -> "Tri")
+        pref_hits = [
+            idx for idx, ch in enumerate(choices)
+            if str(ch).strip().lower().startswith(low)
+            or (norm and re.sub(r"[^a-z0-9/]+", "", str(ch).strip().lower()).startswith(norm))
+        ]
+        if len(pref_hits) == 1:
+            return pref_hits[0]
+        # 4. Unambiguous substring match (e.g. "bounce" -> "Octave Bounce")
+        sub_hits = [
+            idx for idx, ch in enumerate(choices)
+            if low in str(ch).strip().lower()
+            or (norm and norm in re.sub(r"[^a-z0-9/]+", "", str(ch).strip().lower()))
+        ]
+        if len(sub_hits) == 1:
+            return sub_hits[0]
+        # 5. Plain non-negative integer string fallback
+        if text.isdigit():
+            idx = int(text)
+            if 0 <= idx < len(choices):
+                return idx
+        raise ValueError(
+            f"Parameter {param_name!r} value {raw!r} did not match any choice in {choices}"
+        )
+    raise ValueError(f"Parameter {param_name!r} must be an integer or choice label, got {raw!r}")
+
+
 def _coerce_param(spec: dict[str, Any], raw: Any) -> Any:
     ptype = spec["type"]
     name = spec["name"]
+    choices = spec.get("choices")
     if ptype == "bool":
         if isinstance(raw, bool):
             return raw
@@ -1175,11 +1811,14 @@ def _coerce_param(spec: dict[str, Any], raw: Any) -> Any:
             return bool(raw)
         raise ValueError(f"Parameter {name!r} must be a boolean, got {raw!r}")
     if ptype == "int":
-        if isinstance(raw, bool) or not isinstance(raw, int):
+        if choices and isinstance(raw, str):
+            val = _resolve_combo_choice(raw, [str(c) for c in choices], name)
+        elif isinstance(raw, bool) or not isinstance(raw, int):
             raise ValueError(f"Parameter {name!r} must be an integer, got {raw!r}")
+        else:
+            val = raw
         lo = spec.get("min")
         hi = spec.get("max")
-        val = raw
         if lo is not None:
             val = max(int(lo), val)
         if hi is not None:
@@ -1196,6 +1835,11 @@ def _coerce_param(spec: dict[str, Any], raw: Any) -> Any:
         if hi is not None:
             val = min(float(hi), val)
         return val
+    if ptype == "str":
+        if not isinstance(raw, str):
+            raise ValueError(f"Parameter {name!r} must be a string, got {raw!r}")
+        cleaned = re.sub(r'["\\\r\n\t\x00-\x1f]+', "", raw).strip()
+        return cleaned or str(spec.get("default", ""))
     return str(raw)
 
 
@@ -1458,6 +2102,10 @@ def validate_fl_script(
 # Restricted Sandbox Execution & Faithful FL Mock Runtimes
 # ---------------------------------------------------------------------------
 
+def _norm_control_key(name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", str(name).strip().lower()).strip("_")
+
+
 class _MockScriptDialog:
     """Faithful mock of FL Studio's ``ScriptDialog`` supporting Piano Roll & VFX APIs."""
 
@@ -1465,40 +2113,116 @@ class _MockScriptDialog:
         self.title = str(title)
         self.description = str(description)
         self._overrides = dict(form_values) if isinstance(form_values, dict) else {}
+        self._norm_overrides = {_norm_control_key(k): v for k, v in self._overrides.items()}
+        self._group_stack: list[str] = []
         self._controls: list[dict[str, Any]] = []
         self._values: dict[str, Any] = {}
 
-    def _register(self, ctrl_type: str, name: str, default: Any, **extra: Any) -> None:
+    def _lookup_override(self, key: str, full_key: str | None) -> tuple[bool, Any]:
+        if full_key and full_key in self._overrides:
+            return True, self._overrides[full_key]
+        if key in self._overrides:
+            return True, self._overrides[key]
+        if full_key:
+            nk_full = _norm_control_key(full_key)
+            if nk_full in self._norm_overrides:
+                return True, self._norm_overrides[nk_full]
+        nk = _norm_control_key(key)
+        if nk in self._norm_overrides:
+            return True, self._norm_overrides[nk]
+        return False, None
+
+    def _register(
+        self,
+        ctrl_type: str,
+        name: str,
+        default: Any,
+        *,
+        hint: str = "",
+        **extra: Any,
+    ) -> None:
         key = str(name)
-        val = self._overrides[key] if key in self._overrides else default
+        group_prefix = ": ".join(g for g in self._group_stack if g)
+        full_key = f"{group_prefix}: {key}" if group_prefix else None
+        has_override, override_val = self._lookup_override(key, full_key)
+        if has_override:
+            if ctrl_type == "combo" and "choices" in extra:
+                val: Any = _resolve_combo_choice(override_val, extra["choices"], key)
+            elif ctrl_type == "checkbox":
+                val = bool(override_val)
+            else:
+                val = override_val
+        else:
+            val = default
         entry: dict[str, Any] = {"name": key, "type": ctrl_type, "default": default, "value": val}
+        if group_prefix:
+            entry["group"] = group_prefix
+            entry["full_name"] = full_key
+        if hint:
+            entry["hint"] = str(hint)
         entry.update(extra)
         self._controls.append(entry)
-        self._values[key] = val
+        if full_key:
+            self._values[full_key] = val
+            if key not in self._values:
+                self._values[key] = val
+        else:
+            self._values[key] = val
+
+    def AddGroup(self, name: str = "") -> None:
+        self._group_stack.append(str(name))
+
+    def EndGroup(self) -> None:
+        if self._group_stack:
+            self._group_stack.pop()
 
     # Piano Roll (PascalCase) & VFX (camelCase) methods
-    def AddInput(self, name: str, value: float = 0.0) -> None:
-        self._register("float", name, float(value))
+    def AddInput(self, name: str, value: float = 0.0, hint: str = "") -> None:
+        self._register("float", name, float(value), hint=hint)
 
-    def AddInputKnob(self, name: str, value: float, min_val: float, max_val: float) -> None:
-        self._register("knob", name, float(value), min=float(min_val), max=float(max_val))
+    def AddInputKnob(
+        self,
+        name: str,
+        value: float,
+        min_val: float,
+        max_val: float,
+        hint: str = "",
+    ) -> None:
+        self._register("knob", name, float(value), hint=hint, min=float(min_val), max=float(max_val))
 
-    def AddInputKnobInt(self, name: str, value: int, min_val: int, max_val: int) -> None:
-        self._register("knob_int", name, int(value), min=int(min_val), max=int(max_val))
+    def AddInputKnobInt(
+        self,
+        name: str,
+        value: int,
+        min_val: int,
+        max_val: int,
+        hint: str = "",
+    ) -> None:
+        self._register("knob_int", name, int(value), hint=hint, min=int(min_val), max=int(max_val))
 
-    def AddInputCombo(self, name: str, value_list: Any, value: int = 0) -> None:
+    def AddInputCombo(
+        self,
+        name: str,
+        value_list: Any,
+        value: int | str = 0,
+        hint: str = "",
+    ) -> None:
         choices = (
             [s.strip() for s in value_list.split(",")]
             if isinstance(value_list, str)
-            else list(value_list)
+            else [str(x) for x in value_list]
         )
-        self._register("combo", name, int(value), choices=choices)
+        default_idx = _resolve_combo_choice(value, choices, str(name))
+        self._register("combo", name, default_idx, hint=hint, choices=choices)
 
-    def AddInputCheckbox(self, name: str, value: Any = 0) -> None:
-        self._register("checkbox", name, bool(value))
+    def AddInputCheckbox(self, name: str, value: Any = 0, hint: str = "") -> None:
+        self._register("checkbox", name, bool(value), hint=hint)
 
-    def AddInputText(self, name: str, value: str = "") -> None:
-        self._register("text", name, str(value))
+    def AddInputText(self, name: str, value: str = "", hint: str = "") -> None:
+        self._register("text", name, str(value), hint=hint)
+
+    def AddInputSurface(self, name: str, value: float = 0.0, hint: str = "") -> None:
+        self._register("surface", name, float(value), hint=hint)
 
     def GetInputValue(self, name: str) -> Any:
         key = str(name)
@@ -1506,15 +2230,22 @@ class _MockScriptDialog:
             return self._values[key]
         if key in self._overrides:
             return self._overrides[key]
+        if ": " in key:
+            leaf = key.rsplit(": ", 1)[-1]
+            if leaf in self._values:
+                return self._values[leaf]
         raise KeyError(f"Unknown ScriptDialog control {key!r}")
 
     # camelCase aliases used by Patcher VFX Script
+    addGroup = AddGroup
+    endGroup = EndGroup
     addInput = AddInput
     addInputKnob = AddInputKnob
     addInputKnobInt = AddInputKnobInt
     addInputCombo = AddInputCombo
     addInputCheckbox = AddInputCheckbox
     addInputText = AddInputText
+    addInputSurface = AddInputSurface
     getInputValue = GetInputValue
 
     def snapshot_controls(self) -> list[dict[str, Any]]:
@@ -1771,6 +2502,7 @@ import io
 import json
 import math
 import random as _stdlib_random
+import re
 import sys
 import time as _stdlib_time
 import types
@@ -1782,45 +2514,141 @@ _MAX_SIM_NOTES = 4096
 _MAX_SIM_VOICES = 4096
 
 
+def _norm_key(name):
+    return re.sub(r"[^a-z0-9]+", "_", str(name).strip().lower()).strip("_")
+
+
+def _resolve_combo_choice(raw, choices, param_name):
+    if not choices:
+        if isinstance(raw, bool) or not isinstance(raw, int):
+            raise ValueError(f"Parameter {param_name!r} must be an integer, got {raw!r}")
+        return int(raw)
+    if isinstance(raw, bool):
+        raise ValueError(f"Parameter {param_name!r} must be an integer or choice label, got {raw!r}")
+    if isinstance(raw, int):
+        return max(0, min(len(choices) - 1, raw))
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            raise ValueError(f"Parameter {param_name!r} choice label cannot be empty")
+        low = text.lower()
+        norm = re.sub(r"[^a-z0-9/]+", "", low)
+        for idx, ch in enumerate(choices):
+            if str(ch).strip().lower() == low:
+                return idx
+        if norm:
+            for idx, ch in enumerate(choices):
+                if re.sub(r"[^a-z0-9/]+", "", str(ch).strip().lower()) == norm:
+                    return idx
+        pref_hits = [
+            idx for idx, ch in enumerate(choices)
+            if str(ch).strip().lower().startswith(low)
+            or (norm and re.sub(r"[^a-z0-9/]+", "", str(ch).strip().lower()).startswith(norm))
+        ]
+        if len(pref_hits) == 1:
+            return pref_hits[0]
+        sub_hits = [
+            idx for idx, ch in enumerate(choices)
+            if low in str(ch).strip().lower()
+            or (norm and norm in re.sub(r"[^a-z0-9/]+", "", str(ch).strip().lower()))
+        ]
+        if len(sub_hits) == 1:
+            return sub_hits[0]
+        if text.isdigit():
+            idx = int(text)
+            if 0 <= idx < len(choices):
+                return idx
+        raise ValueError(f"Parameter {param_name!r} value {raw!r} did not match choices {choices}")
+    raise ValueError(f"Parameter {param_name!r} must be an integer or choice label, got {raw!r}")
+
+
 class _MockScriptDialog:
     def __init__(self, title="", description="", form_values=None):
         self.title = str(title)[:200]
         self.description = str(description)[:400]
         self._overrides = dict(form_values) if isinstance(form_values, dict) else {}
+        self._norm_overrides = {_norm_key(k): v for k, v in self._overrides.items()}
+        self._group_stack = []
         self._controls = []
         self._values = {}
 
-    def _register(self, ctrl_type, name, default, **extra):
+    def _lookup_override(self, key, full_key):
+        if full_key and full_key in self._overrides:
+            return True, self._overrides[full_key]
+        if key in self._overrides:
+            return True, self._overrides[key]
+        if full_key:
+            nk_full = _norm_key(full_key)
+            if nk_full in self._norm_overrides:
+                return True, self._norm_overrides[nk_full]
+        nk = _norm_key(key)
+        if nk in self._norm_overrides:
+            return True, self._norm_overrides[nk]
+        return False, None
+
+    def _register(self, ctrl_type, name, default, hint="", **extra):
         key = str(name)[:120]
-        val = self._overrides[key] if key in self._overrides else default
+        group_prefix = ": ".join(g for g in self._group_stack if g)
+        full_key = f"{group_prefix}: {key}" if group_prefix else None
+        has_override, override_val = self._lookup_override(key, full_key)
+        if has_override:
+            if ctrl_type == "combo" and "choices" in extra:
+                val = _resolve_combo_choice(override_val, extra["choices"], key)
+            elif ctrl_type == "checkbox":
+                val = bool(override_val)
+            else:
+                val = override_val
+        else:
+            val = default
         entry = {"name": key, "type": ctrl_type, "default": default, "value": val}
+        if group_prefix:
+            entry["group"] = group_prefix
+            entry["full_name"] = full_key
+        if hint:
+            entry["hint"] = str(hint)[:240]
         entry.update(extra)
         if len(self._controls) < 256:
             self._controls.append(entry)
-        self._values[key] = val
+        if full_key:
+            self._values[full_key] = val
+            if key not in self._values:
+                self._values[key] = val
+        else:
+            self._values[key] = val
 
-    def AddInput(self, name, value=0.0):
-        self._register("float", name, float(value))
+    def AddGroup(self, name=""):
+        self._group_stack.append(str(name)[:120])
 
-    def AddInputKnob(self, name, value, min_val, max_val):
-        self._register("knob", name, float(value), min=float(min_val), max=float(max_val))
+    def EndGroup(self):
+        if self._group_stack:
+            self._group_stack.pop()
 
-    def AddInputKnobInt(self, name, value, min_val, max_val):
-        self._register("knob_int", name, int(value), min=int(min_val), max=int(max_val))
+    def AddInput(self, name, value=0.0, hint=""):
+        self._register("float", name, float(value), hint=hint)
 
-    def AddInputCombo(self, name, value_list, value=0):
+    def AddInputKnob(self, name, value, min_val, max_val, hint=""):
+        self._register("knob", name, float(value), hint=hint, min=float(min_val), max=float(max_val))
+
+    def AddInputKnobInt(self, name, value, min_val, max_val, hint=""):
+        self._register("knob_int", name, int(value), hint=hint, min=int(min_val), max=int(max_val))
+
+    def AddInputCombo(self, name, value_list, value=0, hint=""):
         choices = (
             [s.strip() for s in value_list.split(",")]
             if isinstance(value_list, str)
-            else list(value_list)
+            else [str(x) for x in value_list]
         )
-        self._register("combo", name, int(value), choices=choices)
+        default_idx = _resolve_combo_choice(value, choices, str(name))
+        self._register("combo", name, default_idx, hint=hint, choices=choices)
 
-    def AddInputCheckbox(self, name, value=0):
-        self._register("checkbox", name, bool(value))
+    def AddInputCheckbox(self, name, value=0, hint=""):
+        self._register("checkbox", name, bool(value), hint=hint)
 
-    def AddInputText(self, name, value=""):
-        self._register("text", name, str(value))
+    def AddInputText(self, name, value="", hint=""):
+        self._register("text", name, str(value), hint=hint)
+
+    def AddInputSurface(self, name, value=0.0, hint=""):
+        self._register("surface", name, float(value), hint=hint)
 
     def GetInputValue(self, name):
         key = str(name)
@@ -1828,14 +2656,21 @@ class _MockScriptDialog:
             return self._values[key]
         if key in self._overrides:
             return self._overrides[key]
+        if ": " in key:
+            leaf = key.rsplit(": ", 1)[-1]
+            if leaf in self._values:
+                return self._values[leaf]
         raise KeyError(f"Unknown ScriptDialog control {key!r}")
 
+    addGroup = AddGroup
+    endGroup = EndGroup
     addInput = AddInput
     addInputKnob = AddInputKnob
     addInputKnobInt = AddInputKnobInt
     addInputCombo = AddInputCombo
     addInputCheckbox = AddInputCheckbox
     addInputText = AddInputText
+    addInputSurface = AddInputSurface
     getInputValue = GetInputValue
 
     def snapshot_controls(self):
@@ -2206,12 +3041,77 @@ def _run_vfx(req):
         dialogs.append(dlg)
         return dlg
 
+    controllers_reg = {}
+
+    def _add_output_controller(name, default_value=0.0):
+        cname = str(name)[:120]
+        if isinstance(default_value, bool) or not isinstance(default_value, (int, float)):
+            raise ValueError(f"Output controller {cname!r} default must be numeric, got {default_value!r}")
+        dval = float(default_value)
+        if not math.isfinite(dval):
+            raise ValueError(f"Output controller {cname!r} default must be finite, got {default_value!r}")
+        if cname not in controllers_reg:
+            if len(controllers_reg) >= 128:
+                raise RuntimeError("Output controller cap exceeded (128)")
+            controllers_reg[cname] = {"default": dval, "by_tick": {}, "set_calls": 0}
+
+    def _set_output_controller(name, value):
+        cname = str(name)[:120]
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"Output controller {cname!r} value must be numeric, got {value!r}")
+        val = float(value)
+        if not math.isfinite(val):
+            raise ValueError(f"Output controller {cname!r} value must be finite, got {value!r}")
+        if cname not in controllers_reg:
+            if len(controllers_reg) >= 128:
+                raise RuntimeError("Output controller cap exceeded (128)")
+            controllers_reg[cname] = {"default": 0.0, "by_tick": {}, "set_calls": 0}
+        rec = controllers_reg[cname]
+        rec["by_tick"][int(ctx.ticks)] = val
+        rec["set_calls"] += 1
+
+    def _summarize_controllers():
+        out = {}
+        for cname, rec in controllers_reg.items():
+            by_tick = rec["by_tick"]
+            last_v = rec["default"]
+            series = []
+            for t_i in range(ticks):
+                if t_i in by_tick:
+                    last_v = by_tick[t_i]
+                series.append(last_v)
+            if len(series) <= 512:
+                preview = [round(v, 4) for v in series]
+            else:
+                step = (len(series) - 1) / 255.0
+                preview = [round(series[int(round(i * step))], 4) for i in range(256)]
+            if series:
+                duty = sum(1 for v in series if v >= 0.5) / float(len(series))
+                lo_v = min(series)
+                hi_v = max(series)
+            else:
+                duty = 1.0 if rec["default"] >= 0.5 else 0.0
+                lo_v = rec["default"]
+                hi_v = rec["default"]
+            out[cname] = {
+                "default": round(rec["default"], 6),
+                "min": round(lo_v, 6),
+                "max": round(hi_v, 6),
+                "samples_count": int(rec["set_calls"]),
+                "duty_cycle": round(duty, 4),
+                "waveform_preview": preview,
+            }
+        return out
+
+    ctx.addOutputController = _add_output_controller
+    ctx.setOutputController = _set_output_controller
+
     vfx_mod = types.ModuleType("vfx")
     vfx_mod.Voice = _MockVoice
     vfx_mod.ScriptDialog = _dialog_factory
     vfx_mod.context = ctx
-    vfx_mod.addOutputController = lambda *_a, **_kw: None
-    vfx_mod.setOutputController = lambda *_a, **_kw: None
+    vfx_mod.addOutputController = _add_output_controller
+    vfx_mod.setOutputController = _set_output_controller
 
     allowed_mods = {
         "math": _make_safe_math(),
@@ -2285,6 +3185,7 @@ def _run_vfx(req):
             "emitted_voices": emitted_log,
             "emitted_count": len(emitted_log),
             "dialog_controls": ctx.form.snapshot_controls(),
+            "controllers": _summarize_controllers(),
         }
 
     return {
@@ -2294,6 +3195,7 @@ def _run_vfx(req):
         "emitted_voices": emitted_log,
         "emitted_count": len(emitted_log),
         "dialog_controls": ctx.form.snapshot_controls(),
+        "controllers": _summarize_controllers(),
     }
 
 
@@ -2429,11 +3331,12 @@ def simulate_piano_roll_script(
         }
 
 
-def _default_vfx_voices() -> list[dict[str, Any]]:
+def _default_vfx_voices(ticks: int = 16) -> list[dict[str, Any]]:
+    hold = max(24, int(ticks) - 4)
     return [
-        {"note": 60, "velocity": 0.85, "pan": 0.0, "finePitch": 0.0, "length": 12},
-        {"note": 63, "velocity": 0.80, "pan": 0.0, "finePitch": 0.0, "length": 12},
-        {"note": 67, "velocity": 0.78, "pan": 0.0, "finePitch": 0.0, "length": 12},
+        {"note": 60, "velocity": 0.85, "pan": 0.0, "finePitch": 0.0, "length": hold},
+        {"note": 63, "velocity": 0.80, "pan": 0.0, "finePitch": 0.0, "length": hold},
+        {"note": 67, "velocity": 0.78, "pan": 0.0, "finePitch": 0.0, "length": hold},
     ]
 
 
@@ -2456,6 +3359,7 @@ def simulate_vfx_script(
             "emitted_voices": [],
             "emitted_count": 0,
             "dialog_controls": [],
+            "controllers": {},
         }
 
     if isinstance(ticks, bool) or not isinstance(ticks, int) or not (1 <= ticks <= 2048):
@@ -2464,10 +3368,11 @@ def simulate_vfx_script(
         raise ValueError("form_values must be a dict or None")
     timeout = _validate_sim_timeout(timeout_sec)
 
-    raw_voices = _default_vfx_voices() if trigger_voices is None else list(trigger_voices)
+    raw_voices = _default_vfx_voices(ticks) if trigger_voices is None else list(trigger_voices)
     if len(raw_voices) > _MAX_SIM_VOICES:
         raise ValueError(f"trigger_voices exceeds maximum allowed count ({_MAX_SIM_VOICES})")
 
+    default_hold = max(24, ticks - 4)
     normalized_voices: list[dict[str, Any]] = []
     normalized_inputs: list[dict[str, Any]] = []
     for raw in raw_voices:
@@ -2478,7 +3383,7 @@ def simulate_vfx_script(
         pan = max(-1.0, min(1.0, float(raw.get("pan", 0.0))))
         fine_pitch = float(raw.get("finePitch", 0.0))
         color = int(raw.get("color", 0))
-        length = max(1, int(raw.get("length", 8)))
+        length = max(1, int(raw.get("length", default_hold)))
         start_tick = max(0, int(raw.get("tick", 0)))
         normalized_voices.append({
             "tick": start_tick,
@@ -2517,6 +3422,7 @@ def simulate_vfx_script(
             "emitted_voices": [],
             "emitted_count": 0,
             "dialog_controls": [],
+            "controllers": {},
         }
     except Exception as exc:  # noqa: BLE001
         return {
@@ -2526,6 +3432,7 @@ def simulate_vfx_script(
             "emitted_voices": [],
             "emitted_count": 0,
             "dialog_controls": [],
+            "controllers": {},
         }
 
 
