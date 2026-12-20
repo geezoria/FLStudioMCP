@@ -396,7 +396,10 @@ def register(tools: Any) -> None:
                     result["reason"] = commit_res["reason"]
                 result["tx_open"] = still_open
                 if still_open:
-                    tail = "The transaction is still open: retry project_tx_commit or call project_tx_abort."
+                    tail = (
+                        "The transaction is still open: retry fl_flp(action='tx_commit') "
+                        "(or project_tx_commit) or call fl_flp(action='tx_abort') (or project_tx_abort)."
+                    )
                 else:
                     tail = (
                         "The transaction was discarded and nothing was written: save your work in FL, "
@@ -408,8 +411,9 @@ def register(tools: Any) -> None:
                 )
         elif tx_id and not result.get("committed"):
             result["hint"] = (
-                "Preview only: review `preview`, then project_tx_commit(tx_id) to write the "
-                "arrangement or project_tx_abort(tx_id) to discard it."
+                "Preview only: review `preview`, then call fl_flp(action='tx_commit', args={'tx_id': ...}) "
+                "(or project_tx_commit(tx_id)) to write the arrangement or "
+                "fl_flp(action='tx_abort', args={'tx_id': ...}) (or project_tx_abort(tx_id)) to discard it."
             )
         return result
 
@@ -520,6 +524,13 @@ def register(tools: Any) -> None:
             overwrite=overwrite,
             dry_run=dry_run,
         )
+        if isinstance(res, dict) and res.get("ok"):
+            eff_style = res.get("style")
+            if isinstance(eff_style, str) and isinstance(style, str):
+                raw_style_norm = style.strip().lower()
+                if raw_style_norm and raw_style_norm != eff_style.lower():
+                    res["style_alias_note"] = f"Normalized style alias {style!r} -> {eff_style!r}."
+                    res.setdefault("alias_note", res["style_alias_note"])
         if not dry_run and isinstance(res, dict) and res.get("ok"):
             out = res.get("output_path") or output_path
             eff_style = res.get("style") or style

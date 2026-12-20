@@ -2098,6 +2098,30 @@ def _default_vfx_sim_ticks(code: str, *, template_id: str | None = None) -> int:
     return 16
 
 
+def _suggest_script_filename(title: str, *, kind: ScriptKind, fallback_stem: str) -> str:
+    """Build a safe filename suggestion preserving Unicode letters via `_sanitize_script_filename`."""
+    collapsed = re.sub(r"\s+", " ", title).strip(" .")
+    if collapsed:
+        try:
+            return _sanitize_script_filename(collapsed, kind=kind)
+        except ValueError:
+            pass
+    cleaned_chars = [ch if _is_safe_filename_char(ch) else " " for ch in title]
+    candidate = re.sub(r"\s+", " ", "".join(cleaned_chars)).strip(" .")
+    candidate = re.sub(r"\.{2,}", ".", candidate).strip(" .")
+    while candidate and not (
+        unicodedata.category(candidate[0])[0] == "L" or unicodedata.category(candidate[0]) == "Nd"
+    ):
+        candidate = candidate[1:].lstrip(" .")
+    if candidate:
+        candidate = candidate[:88].rstrip(" .")
+        try:
+            return _sanitize_script_filename(candidate, kind=kind)
+        except ValueError:
+            pass
+    return _sanitize_script_filename(fallback_stem, kind=kind)
+
+
 def generate_fl_script(
     template_id: str,
     *,
@@ -2128,8 +2152,7 @@ def generate_fl_script(
 
     title = _sanitize_title(custom_name if (isinstance(custom_name, str) and custom_name.strip()) else spec["name"])
     code = spec["builder"](merged, title)
-    slug = re.sub(r"[^A-Za-z0-9]+", "_", title).strip("_") or template_id
-    filename = f"{slug}.fst" if spec["kind"] == "vfx" else f"{slug}.pyscript"
+    filename = _suggest_script_filename(title, kind=spec["kind"], fallback_stem=template_id)
 
     out: dict[str, Any] = {
         "ok": True,
@@ -4156,7 +4179,7 @@ def _sanitize_script_filename(name: str, kind: ScriptKind = "piano_roll") -> str
 
     stem = raw
     for ext in (".pyscript", ".fst", ".py"):
-        if stem.lower().endswith(ext):
+        if stem.lower().endswith(ext) or unicodedata.normalize("NFKC", stem).casefold().endswith(ext):
             stem = stem[: -len(ext)]
             break
     stem = stem.strip(" .")
@@ -4168,7 +4191,8 @@ def _sanitize_script_filename(name: str, kind: ScriptKind = "piano_roll") -> str
         raise ValueError(f"Script name {name!r} conflicts with a reserved OS device name.")
 
     filename = f"{stem}.fst" if norm_kind == "vfx" else f"{stem}.pyscript"
-    if filename.casefold() in _PROTECTED_FILENAMES:
+    filename_nfkc = unicodedata.normalize("NFKC", filename).casefold()
+    if filename.casefold() in _PROTECTED_FILENAMES or filename_nfkc in _PROTECTED_FILENAMES:
         raise ValueError(
             f"Refusing to overwrite protected built-in fLMCP script {filename!r}."
         )
@@ -4343,7 +4367,7 @@ def list_installed_fl_scripts(
                 "kind": entry_kind,
                 "path": str(entry),
                 "size_bytes": size,
-                "built_in_bridge": entry.name.casefold() in _PROTECTED_FILENAMES,
+                "built_in_bridge": unicodedata.normalize("NFKC", entry.name).casefold() in _PROTECTED_FILENAMES,
             })
 
     return {

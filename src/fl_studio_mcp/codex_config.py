@@ -213,7 +213,7 @@ def update(path: Path, command: str | None, args: list[str]) -> str | None:
                 if path.read_bytes() != original:
                     return "Codex: config changed during update; retry"
                 backup = path.with_name(path.name + ".flmcp.bak")
-                if not backup.exists():
+                if not backup.is_symlink() and not backup.exists():
                     shutil.copy2(path, backup)
                 shutil.copymode(path, staged)
             os.replace(staged, path)

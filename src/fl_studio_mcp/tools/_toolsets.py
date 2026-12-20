@@ -423,6 +423,14 @@ _EXTRA_LITERAL_TOKENS: dict[str, tuple[str, ...]] = {
         "graft_mixer_chain",
         "add_automation_clip",
     ),
+    "project_flp_sketch_beat": (
+        "dark_trap",
+        "uk_drill",
+        "boom_bap",
+        "lofi",
+        "house",
+        "dnb",
+    ),
 }
 
 _STREAMING_DELIVERY_TERMS = frozenset({
@@ -1372,6 +1380,12 @@ class _SearchIndex:
         ):
             intent_boosts["project_flp_sketch_beat"] = intent_boosts.get("project_flp_sketch_beat", 0.0) + 26.0
 
+        if (
+            (q_norm == "dark_trap" or "dark trap" in corrected_phrase or {"dark", "trap"} <= q_match_set)
+            and not (q_match_set & {"kit", "drum", "sample", "oneshot"})
+        ):
+            intent_boosts["project_flp_sketch_beat"] = intent_boosts.get("project_flp_sketch_beat", 0.0) + 28.0
+
         if (q_match_set & {"swap", "replace"}) and (
             q_match_set & {"sample", "kick", "snare", "hat", "hihat", "clap", "808", "drum", "oneshot", "perc"}
         ):
@@ -1476,8 +1490,17 @@ class _SearchIndex:
         return scored
 
 
+_MCPB_PLACEHOLDER_RE = re.compile(r"^\$\{[^{}]+\}$")
+
+
 def _env_names(key: str) -> set[str]:
-    return {name.strip().lower() for name in os.environ.get(key, "").split(",") if name.strip()}
+    out: set[str] = set()
+    for raw_part in os.environ.get(key, "").split(","):
+        token = raw_part.strip()
+        if not token or _MCPB_PLACEHOLDER_RE.fullmatch(token):
+            continue
+        out.add(token.lower())
+    return out
 
 
 def register(mcp: MCPServer, *, journal: ActionJournal | None = None) -> None:
