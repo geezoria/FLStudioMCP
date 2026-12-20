@@ -27,25 +27,58 @@ from ._meta import ToolRegistrar
 log = logging.getLogger(__name__)
 
 
-def _midi_status() -> dict:
+def _bridge_content_match() -> bool | None:
+    """Compare installed bridge script SHA against bundled copy (True/False, or None if unavailable)."""
+    try:
+        from .. import cli, paths
+
+        src = cli.bundled_bridge_dir() / cli.BRIDGE_SCRIPT
+        if not src.is_file():
+            return None
+        dest = paths.bridge_dir() / cli.BRIDGE_SCRIPT
+        if not dest.is_file():
+            return False
+        src_sha = cli._sha(src)
+        dest_sha = cli._sha(dest)
+        if src_sha is None or dest_sha is None:
+            return None
+        return dest_sha == src_sha
+    except Exception:  # noqa: BLE001 - health check must never raise
+        return None
+
+
+def _setup_cmd_hint(action: str, *, compact: bool) -> str:
+    if compact:
+        return f"fl_project(action='setup', args={{'action': {action!r}}})"
+    return f"fl_setup(action={action!r})"
+
+
+def _midi_status(*, compact: bool = False, content_match: bool | None = None) -> dict:
     try:
         info = get_client().ping()
     except Exception as e:
+        setup_check_call = _setup_cmd_hint("check", compact=compact)
         return {
             "online": False,
             "error": str(e),
             "hint": (
                 "Enable the fLMCP Bridge controller script in FL Studio "
                 "(Options > MIDI Settings, controller type 'fLMCP Bridge'). "
-                "Run `flmcp doctor` in a terminal for a full diagnosis."
+                f"Run {setup_check_call} or `flmcp doctor` for a full diagnosis."
             ),
         }
     status = {"online": True, **info}
     bridge_version = info.get("bridge_version")
+    update_call = _setup_cmd_hint("update_bridge", compact=compact)
     if bridge_version and bridge_version != __version__:
         status["update_hint"] = (
             f"FL is running bridge script {bridge_version} but the server is {__version__}. "
-            "Run `flmcp install`, then restart FL Studio (or MIDI Settings > Update scripts)."
+            f"Run {update_call} (or `flmcp install`), then restart FL Studio (or MIDI Settings > Update scripts)."
+        )
+    elif content_match is False:
+        status["update_hint"] = (
+            f"Installed bridge script content differs from bundled {__version__} (SHA mismatch). "
+            f"Run {update_call} (or `flmcp install`), then restart FL Studio (or MIDI Settings > Update scripts)."
         )
     return status
 
@@ -336,16 +369,33 @@ def _fetch_live_console_metadata(
     return holder["reply"]
 
 
-def _capabilities(midi: dict[str, Any]) -> dict[str, Any]:
+def _capabilities(
+    midi: dict[str, Any],
+    *,
+    compact: bool = False,
+    content_match: bool | None = None,
+) -> dict[str, Any]:
     """`setup_service.capability_report`, never raising: `fl_ping` must always answer."""
     try:
         from .. import setup_service
 
         bridge_info = midi if midi.get("online") else None
-        return setup_service.capability_report(bridge_info=bridge_info)
+        report = setup_service.capability_report(bridge_info=bridge_info)
     except Exception as exc:  # noqa: BLE001 - a failed probe must not fail the health check
         log.debug("capability report failed", exc_info=True)
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+    if isinstance(report, dict) and report.get("ok") is not False:
+        out = dict(report)
+        if "bridge_content_match" not in out:
+            out["bridge_content_match"] = content_match
+        if (out.get("bridge_version_mismatch") or out.get("bridge_content_match") is False) and not out.get("bridge_hint"):
+            update_call = _setup_cmd_hint("update_bridge", compact=compact)
+            out["bridge_hint"] = (
+                f"Run {update_call}, then restart FL Studio (or reload the MIDI script) "
+                "so FL runs the matching bridge."
+            )
+        return out
+    return report
 
 
 def _global_undo_gated(plan: list[dict[str, Any]], *, skip_blocked: bool) -> list[dict[str, Any]]:
@@ -585,23 +635,36 @@ def register(
     journal: ActionJournal | None = None,
 ) -> None:
     active_journal = journal or get_journal()
+
+    def _is_compact_mode() -> bool:
+        try:
+            groups_map = describe_toolsets().get("groups") or {}
+            compact_group = groups_map.get("compact")
+            if isinstance(compact_group, dict):
+                return bool(compact_group.get("enabled_tools"))
+            return "compact" in groups_map
+        except Exception:  # noqa: BLE001
+            return True
+
     @tools.read("Check FL Studio Bridge Health")
     def fl_ping() -> dict[str, Any]:
         """Check FL Studio MIDI bridge connectivity and piano-roll script availability.
 
         Call this first at the start of a session to verify that FL Studio is running,
-        detect bridge version mismatches, and list available capability groups. Use
+        detect bridge version/SHA mismatches, and list available capability groups. Use
         `fl_project` (`action='bridge_info'` or `action='reconnect'`, or the flat
         `fl_bridge_info` / `fl_reconnect` tools when enabled) for low-level runtime
         details or resetting a stale MIDI wake handle.
 
         Read-only; never modifies FL Studio state and never raises when FL Studio is
         offline. Returns `{midi_bridge, piano_roll, available_capabilities, capabilities}`;
-        `capabilities` reports server/bridge versions, optional extras (audio, polyphonic),
-        live-capture backends, the installed FL version and the Patch Mine index. Use
-        `fl_setup` to check or repair the install.
+        `capabilities` reports server/bridge versions, `bridge_content_match`, optional
+        extras, capture backends, FL version and Patch Mine status. Use
+        `fl_project(action='setup', ...)` (flat: `fl_setup`) to check or repair setup.
         """
-        midi = _midi_status()
+        compact = _is_compact_mode()
+        content_match = _bridge_content_match()
+        midi = _midi_status(compact=compact, content_match=content_match)
         pr = _piano_roll_status()
         caps = []
         if midi.get("online"):
@@ -614,7 +677,7 @@ def register(
             "midi_bridge": midi,
             "piano_roll": pr,
             "available_capabilities": sorted(set(caps)),
-            "capabilities": _capabilities(midi),
+            "capabilities": _capabilities(midi, compact=compact, content_match=content_match),
         }
 
     @tools.write("Setup and Repair FL Studio Bridge")
@@ -723,7 +786,7 @@ def register(
         returns `online=False` with a setup hint if FL Studio is still unreachable.
         """
         get_client().reconnect()
-        return _midi_status()
+        return _midi_status(compact=_is_compact_mode(), content_match=_bridge_content_match())
 
     @tools.read("Get FL Studio Bridge Details")
     def fl_bridge_info() -> dict[str, Any]:
@@ -1468,7 +1531,7 @@ def register(
     def fl_run_benchmark(
         categories: Annotated[
             list[str] | None,
-            Field(description="Optional FLBench categories to run: 'discovery', 'composition', 'flp_compiler', 'stems_remix', 'mixing_audio', 'sound_design', 'sample_library', 'reliability', 'v1_compiler', 'v1_production', 'v11_binary', 'v11_studio', 'v11_ux_platform', 'v12_hardening', 'v13_masterpiece'. None runs all."),
+            Field(description="Optional FLBench categories to run: 'discovery', 'composition', 'flp_compiler', 'stems_remix', 'mixing_audio', 'sound_design', 'sample_library', 'reliability', 'v1_compiler', 'v1_production', 'v11_binary', 'v11_studio', 'v11_ux_platform', 'v12_hardening', 'v13_masterpiece', 'v20_preview', 'v20_convergence', 'v20_audio_ai', 'v20_platform', 'v20_ux_bench'. None runs all."),
         ] = None,
         task_ids: Annotated[
             list[str] | None,
@@ -1479,7 +1542,7 @@ def register(
             Field(description="If True, also return a README-ready Markdown scorecard under `markdown`. Default False."),
         ] = False,
     ) -> dict[str, Any]:
-        """Run the offline FLBench producer benchmark (75 tasks across 15 categories: discovery, composition, FLP compiling, stems, mixing, sound design, samples, reliability, v1_compiler, v1_production, v11_binary, v11_studio, v11_ux_platform, v12_hardening, v13_masterpiece) and return a pass/fail scorecard.
+        """Run the offline FLBench producer benchmark (100 tasks across 20 categories: discovery, composition, FLP compiling, stems, mixing, sound design, samples, reliability, v1_compiler, v1_production, v11_binary, v11_studio, v11_ux_platform, v12_hardening, v13_masterpiece, v20_preview, v20_convergence, v20_audio_ai, v20_platform, v20_ux_bench) and return a pass/fail scorecard.
 
         Needs no FL Studio and writes only to temporary folders. Takes a few seconds to a
         minute depending on the selection. Returns `{ok, passed, total, pass_rate, by_category, results}`.

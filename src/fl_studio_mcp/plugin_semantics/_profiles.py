@@ -260,7 +260,6 @@ PLUGIN_PROFILES: dict[str, dict[str, Any]] = {
         "resonance": _ctrl(r"^band\s*1\s*q$", r"\bband\s*1\s*q\b"),
         "saturation": _ctrl(r"^character\s*(?:amount|drive|mode)$", r"\bwarm(?:th)?\b"),
         "mix": _ctrl(r"^gain\s*scale$", r"^scale$", r"\bdry/?wet\b"),
-        "stereo_width": _ctrl(r"\bstereo\s*(?:width|placement)\b"),
         "output_gain": _ctrl(r"^output\s*level$", r"^output\s*gain$", safe_range=(0.05, 0.95)),
     }),
     "FabFilter Pro-C 2": _profile("FabFilter Pro-C 2", "fx", "FabFilter", ("Pro-C 2", "FabFilter Pro-C2"), {
@@ -352,7 +351,13 @@ PLUGIN_PROFILES: dict[str, dict[str, Any]] = {
         "pitch_tune": _ctrl(r"^osc\s*1\s*-?\s*coarse$", r"\bosc\s*1\s*coarse\b"),
         "cutoff": _ctrl(r"^filter\s*cutoff$", r"^mod\s*x$", r"\bcutoff\b"),
         "resonance": _ctrl(r"^filter\s*resonance$", r"^mod\s*y$", r"\bresonance\b"),
-        "stereo_width": _ctrl(r"^osc\s*1\s*-?\s*stereo\s*phase", r"\bphase\s*rand"),
+        # Bipolar knob (0.5 = 0% centered); safe_range floor 0.5 prevents unipolar
+        # sub_pure / sub_drop macros from slamming Osc 1 stereo phase to 0.0 (max negative).
+        "stereo_width": _ctrl(
+            r"^osc\s*1\s*-?\s*stereo\s*phase",
+            r"\bphase\s*rand",
+            safe_range=(0.5, 0.95),
+        ),
     }),
     "FLEX": _profile("FLEX", "synth", "Image-Line", ("FL FLEX",), {
         "cutoff": _ctrl(r"^master\s*filter\s*cutoff$", r"^filter\s*cutoff$", r"\bcutoff\b"),

@@ -551,7 +551,7 @@ def register(mcp: MCPServer) -> None:
                to verify the live end-to-end chain and audio loopback) and report the capabilities
                it lists. If audio tools (loudness, live listening, reference matching, stems) are
                unavailable, explain that they need the optional [audio] extra:
-               `pip install "flmcp-studio[audio]"` (or `uvx --with "flmcp-studio[audio]" flmcp`,
+               `pip install "flmcp-studio[audio]"` (or `uvx --from "flmcp-studio[audio]" flmcp`,
                or the full-audio Claude Desktop bundle), then restart the MCP client.
             5. End with the next step I can try, such as the Make a Beat prompt or launching the
                standalone live Session Console with `flmcp console`.

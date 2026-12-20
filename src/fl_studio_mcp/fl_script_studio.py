@@ -28,6 +28,7 @@ import sys
 import tempfile
 import time as _stdlib_time
 import types
+import unicodedata
 from pathlib import Path
 from typing import Any, Literal
 
@@ -188,7 +189,9 @@ _WIN_RESERVED_STEMS: frozenset[str] = frozenset({
     *(f"lpt{i}" for i in range(1, 10)),
 })
 
-_SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _.-]{0,95}$")
+_FORBIDDEN_FILENAME_CHARS: frozenset[str] = frozenset('/\\:*?"<>|\x00')
+_SAFE_FILENAME_PUNCT: frozenset[str] = frozenset(" _.-–—")
+_SAFE_NAME_RE = re.compile(r"^(?:[^\W_])(?:[\w .\-–—]){0,95}$", re.UNICODE)
 
 _SCALE_INTERVALS: dict[str, tuple[int, ...]] = {
     "minor": (0, 2, 3, 5, 7, 8, 10),
@@ -4119,20 +4122,36 @@ def default_scripts_dir(kind: ScriptKind) -> Path:
     return paths.user_data_dir() / "FL Studio" / "Presets" / "Plugin presets" / "Effects" / "VFX Script"
 
 
+def _is_safe_filename_char(ch: str) -> bool:
+    if ch in _FORBIDDEN_FILENAME_CHARS or ord(ch) < 0x20 or ord(ch) == 0x7F:
+        return False
+    cat = unicodedata.category(ch)
+    if cat in ("Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"):
+        return False
+    if ch in _SAFE_FILENAME_PUNCT:
+        return True
+    return cat[0] == "L" or cat == "Nd" or cat in ("Mn", "Mc")
+
+
 def _sanitize_script_filename(name: str, kind: ScriptKind = "piano_roll") -> str:
-    """Validate and normalize a script filename, preventing traversal and protected overwrites."""
+    """Validate and normalize a script filename, allowing safe Unicode while blocking traversal/reserved names."""
     norm_kind = _validate_kind(kind)
     if not isinstance(name, str) or not name.strip():
         raise ValueError("Script name must be a non-empty string")
-    raw = name.strip()
-    if any(ch in raw for ch in ("/", "\\", "\x00", ":")) or ".." in raw:
-        raise ValueError(f"Script name must not contain path separators or traversal sequences: {name!r}")
-    if any(ord(c) < 0x20 for c in raw):
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in name):
         raise ValueError(f"Script name contains invalid control characters: {name!r}")
-    if not _SAFE_NAME_RE.fullmatch(raw):
+    raw = name.strip(" ")
+    if not raw or len(raw) > 96:
+        raise ValueError(f"Script name must be between 1 and 96 characters: {name!r}")
+    if any(ch in _FORBIDDEN_FILENAME_CHARS for ch in raw) or ".." in raw:
+        raise ValueError(f"Script name must not contain path separators, wildcards, or traversal sequences: {name!r}")
+    if raw.startswith("."):
+        raise ValueError(f"Script name must not start with a dot: {name!r}")
+    first_cat = unicodedata.category(raw[0])
+    if not (first_cat[0] == "L" or first_cat == "Nd") or not all(_is_safe_filename_char(c) for c in raw):
         raise ValueError(
             f"Script name {name!r} contains unsupported characters; "
-            "use letters, digits, spaces, underscores, hyphens, or dots."
+            "use letters, digits, spaces, underscores, hyphens, dashes, or dots."
         )
 
     stem = raw
@@ -4143,7 +4162,9 @@ def _sanitize_script_filename(name: str, kind: ScriptKind = "piano_roll") -> str
     stem = stem.strip(" .")
     if not stem or ".." in stem:
         raise ValueError(f"Script name has an empty or invalid stem: {name!r}")
-    if stem.split(".", 1)[0].casefold() in _WIN_RESERVED_STEMS:
+    first_label = stem.split(".", 1)[0].strip().casefold()
+    first_label_nfkc = unicodedata.normalize("NFKC", stem).split(".", 1)[0].strip().casefold()
+    if first_label in _WIN_RESERVED_STEMS or first_label_nfkc in _WIN_RESERVED_STEMS:
         raise ValueError(f"Script name {name!r} conflicts with a reserved OS device name.")
 
     filename = f"{stem}.fst" if norm_kind == "vfx" else f"{stem}.pyscript"
