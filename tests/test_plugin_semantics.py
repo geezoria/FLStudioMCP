@@ -221,11 +221,14 @@ _PROFILE_SAMPLE_PARAMS: dict[str, list[tuple[str, str]]] = {
     "Gross Beat": [
         ("Volume mix level", "mix"), ("Time mix level", "wet"),
         ("Volume attack", "attack_ms"), ("Volume release", "release_ms"),
-        ("Time slot", "lfo_rate"), ("Volume depth", "lfo_depth"),
         ("Main level", "output_gain"),
     ],
     "Fruity Balance": [
-        ("Volume", "output_gain"), ("Panning", "stereo_width"),
+        ("Volume", "output_gain"),
+    ],
+    "Fruity Stereo Shaper": [
+        ("Stereo separation", "stereo_width"), ("Stereo delay", "delay_time"),
+        ("Phase offset", "pre_delay"), ("Mix", "mix"), ("Post gain", "output_gain"),
     ],
     "Fruity WaveShaper": [
         ("Pre-amp", "drive"), ("Tension", "saturation"),
@@ -238,9 +241,9 @@ _PROFILE_SAMPLE_PARAMS: dict[str, list[tuple[str, str]]] = {
         ("Chorus - Width", "stereo_width"), ("Dist - Post gain", "output_gain"),
     ],
     "Fruity Peak Controller": [
-        ("Peak: Base", "threshold"), ("Peak: Vol", "makeup_gain"),
+        ("Peak: Base", "threshold"),
         ("Peak: Decay", "release_ms"), ("LFO: Speed", "lfo_rate"),
-        ("LFO: Vol", "lfo_depth"), ("Peak: Tension", "saturation"),
+        ("LFO: Vol", "lfo_depth"),
     ],
 }
 
@@ -1815,3 +1818,165 @@ def test_wr2_h4_l3_verify_vst_profiles_errors_layout_slots_punctuation_and_persi
     assert rc_io == 1
     io_cap = capsys.readouterr()
     assert "Could not write JSON report" in io_cap.err
+
+
+# ---------------------------------------------------------------------------
+# 8. Wave MP2-4 EDM Profile Cleanup, Fruity Stereo Shaper & Unified Macros
+# ---------------------------------------------------------------------------
+
+
+def test_mp2_4_fruity_balance_never_pans_hard_left_under_sub_pure():
+    """EDM P0-3: Fruity Balance Panning must NEVER map to stereo_width or slam hard-left."""
+    bal_params = [
+        {"idx": 0, "name": "Panning", "value": 0.5, "value_string": "Centered"},
+        {"idx": 1, "name": "Volume", "value": 0.8, "value_string": "0.0 dB"},
+    ]
+    mapped = plugin_semantics.map_plugin_parameters("Fruity Balance", bal_params, use_learned_cache=False)
+    assert mapped["profile"] == "Fruity Balance"
+    assert "output_gain" in mapped["controls"] and mapped["controls"]["output_gain"]["index"] == 1
+    assert "stereo_width" not in mapped["controls"]
+
+    for macro_name in ("sub_pure", "narrower", "tighter_bass", "wobble_sub", "sub_drop"):
+        plan = plugin_semantics.plan_sound_shape(mapped, macro=macro_name, intensity=1.0)
+        assert plan["ok"] is True
+        assert all(c["index"] != 0 for c in plan["changes"]), (macro_name, plan["changes"])
+        assert all(c["control"] != "stereo_width" for c in plan["changes"])
+        assert "stereo_width" in plan["skipped_controls"]
+
+
+def test_mp2_4_fruity_stereo_shaper_and_removed_false_mappings():
+    """EDM P0-3 + P1-2 + P2-4: Fruity Stereo Shaper, cleaned Gross Beat/Peak Controller/Harmor, Phase Plant warp."""
+    assert len(plugin_semantics.PLUGIN_PROFILES) == 40
+    assert plugin_semantics.get_plugin_profile("Stereo Shaper", include_learned=False)["canonical_name"] == "Fruity Stereo Shaper"
+
+    shaper = plugin_semantics.map_plugin_parameters(
+        "Fruity Stereo Shaper",
+        [
+            {"idx": 0, "name": "Stereo separation", "value": 0.5, "value_string": "0%"},
+            {"idx": 1, "name": "Delay", "value": 0.5, "value_string": "0 ms"},
+            {"idx": 2, "name": "Phase", "value": 0.5, "value_string": "0 deg"},
+            {"idx": 3, "name": "Mix", "value": 1.0, "value_string": "100%"},
+            {"idx": 4, "name": "Post gain", "value": 0.8, "value_string": "0.0 dB"},
+        ],
+        use_learned_cache=False,
+    )
+    assert shaper["profile"] == "Fruity Stereo Shaper"
+    assert shaper["controls"]["stereo_width"]["index"] == 0
+    assert shaper["controls"]["stereo_width"]["polarity"] == -1
+    assert shaper["controls"]["delay_time"]["index"] == 1
+    assert shaper["controls"]["pre_delay"]["index"] == 2
+
+    # EDM P1-2: 4 false mappings removed
+    gb = plugin_semantics.map_plugin_parameters(
+        "Gross Beat",
+        [
+            {"idx": 0, "name": "Volume mix level", "value": 1.0},
+            {"idx": 1, "name": "Time mix level", "value": 1.0},
+            {"idx": 2, "name": "Time slot", "value": 0.0},
+            {"idx": 3, "name": "Volume slot", "value": 0.0},
+            {"idx": 4, "name": "Tension", "value": 0.5},
+            {"idx": 5, "name": "Declick", "value": 0.2},
+        ],
+        use_learned_cache=False,
+    )
+    assert "lfo_rate" not in gb["controls"]
+    assert "lfo_depth" not in gb["controls"]
+    assert gb["controls"]["mix"]["index"] == 0
+    assert gb["controls"]["wet"]["index"] == 1
+
+    pk = plugin_semantics.map_plugin_parameters(
+        "Fruity Peak Controller",
+        [
+            {"idx": 0, "name": "Peak: Base", "value": 0.5},
+            {"idx": 1, "name": "Peak: Volume", "value": 0.5},
+            {"idx": 2, "name": "Peak: Tension", "value": 0.5},
+            {"idx": 3, "name": "Peak: Decay", "value": 0.3},
+            {"idx": 4, "name": "LFO: Speed", "value": 0.4},
+            {"idx": 5, "name": "LFO: Volume", "value": 0.5},
+        ],
+        use_learned_cache=False,
+    )
+    assert "saturation" not in pk["controls"]
+    assert "makeup_gain" not in pk["controls"]
+    assert "output_gain" not in pk["controls"]
+    assert pk["controls"]["threshold"]["index"] == 0
+    assert pk["controls"]["release_ms"]["index"] == 3
+    assert pk["controls"]["lfo_rate"]["index"] == 4
+    assert pk["controls"]["lfo_depth"]["index"] == 5
+
+    hm = plugin_semantics.map_plugin_parameters(
+        "Harmor",
+        [
+            {"idx": 0, "name": "Filter 1 frequency", "value": 0.5},
+            {"idx": 1, "name": "Harmonic blur amount", "value": 0.2},
+            {"idx": 2, "name": "Prism amount", "value": 0.3},
+        ],
+        use_learned_cache=False,
+    )
+    assert "fm_amount" not in hm["controls"]
+    assert hm["controls"]["cutoff"]["index"] == 0
+    assert hm["controls"]["wt_warp"]["index"] == 2
+
+    # EDM P2-4: Phase Plant "Phase Distortion" maps cleanly to wt_warp (not drive!)
+    pp = plugin_semantics.map_plugin_parameters(
+        "Phase Plant",
+        [
+            {"idx": 0, "name": "Phase Distortion", "value": 0.35},
+            {"idx": 1, "name": "Osc 1 Phase Distortion Amount", "value": 0.40},
+        ],
+        use_learned_cache=False,
+    )
+    assert "wt_warp" in pp["controls"]
+    assert pp["controls"]["wt_warp"]["index"] in (0, 1)
+    assert 0.60 <= pp["controls"]["wt_warp"]["confidence"] <= 0.90
+
+
+def test_mp2_4_plugin_shape_sound_schema_and_unified_edm_aliases(monkeypatch):
+    """Verify plugin_shape_sound advertises all 21 macros and accepts unified EDM aliases."""
+    assert len(plugin_semantics.SOUND_MACROS) == 21
+    bridge = _MockPluginBridge({
+        ("channel", 0, -1): ("Serum", [
+            {"idx": 0, "name": "Fil Cutoff", "value": 0.5, "value_string": "1 kHz"},
+            {"idx": 1, "name": "Fil Reso", "value": 0.2, "value_string": "20%"},
+            {"idx": 2, "name": "A UnisonDetune", "value": 0.3, "value_string": "30%"},
+            {"idx": 3, "name": "Sub Vol", "value": 0.3, "value_string": "30%"},
+            {"idx": 4, "name": "LFO 1 Rate", "value": 0.3, "value_string": "1/4"},
+            {"idx": 5, "name": "LFO 1 Amp", "value": 0.2, "value_string": "20%"},
+            {"idx": 6, "name": "Dist Drive", "value": 0.2, "value_string": "20%"},
+            {"idx": 7, "name": "Rev Width", "value": 0.5, "value_string": "100%"},
+        ]),
+    })
+    monkeypatch.setattr(plugin_tools, "get_client", lambda: bridge)
+    monkeypatch.setenv("FLMCP_TOOLSETS", "all")
+
+    async def exercise() -> None:
+        async with Client(build_app(), mode="legacy") as client:
+            tools = {t.name: t for t in (await client.list_tools()).tools}
+            macro_desc = tools["plugin_shape_sound"].input_schema["properties"]["macro"]["description"]
+            for m_name in (
+                "supersaw", "reese_mid", "sub_pure", "neuro_growl", "acid_303",
+                "fm_pluck", "chord_stab", "wobble_sub", "sub_drop",
+            ):
+                assert m_name in macro_desc, f"macro Field description missing {m_name!r}"
+
+            for alias, expected_canon in [
+                ("reese_bass", "reese_mid"),
+                ("supersaw_lead", "supersaw"),
+                ("pluck_arp", "fm_pluck"),
+                ("acid", "acid_303"),
+                ("neuro", "neuro_growl"),
+                ("growl", "neuro_growl"),
+                ("wobble", "wobble_sub"),
+                ("sub_drop", "sub_drop"),
+            ]:
+                res = (await client.call_tool("plugin_shape_sound", {
+                    "channel": 0,
+                    "macro": alias,
+                    "intensity": 0.8,
+                    "dry_run": True,
+                })).structured_content
+                assert res["ok"] is True, (alias, res)
+                assert res["macro"] == expected_canon, (alias, res["macro"])
+                assert len(res["changes"]) >= 1
+
+    run(exercise)

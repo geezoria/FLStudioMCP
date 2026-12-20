@@ -40,6 +40,7 @@ TIMBRAL_METRICS: tuple[str, ...] = (
     "high_ratio",
     "crest_db",
     "stereo_width",
+    "spectral_peakiness",
 )
 
 TIMBRAL_SCALES: dict[str, float] = {
@@ -49,6 +50,7 @@ TIMBRAL_SCALES: dict[str, float] = {
     "high_ratio": 0.30,
     "crest_db": 6.0,
     "stereo_width": 0.40,
+    "spectral_peakiness": 0.25,
 }
 
 _METRIC_BOUNDS: dict[str, tuple[float, float]] = {
@@ -58,6 +60,7 @@ _METRIC_BOUNDS: dict[str, tuple[float, float]] = {
     "high_ratio": (0.0, 1.0),
     "crest_db": (0.5, 30.0),
     "stereo_width": (0.0, 1.0),
+    "spectral_peakiness": (0.0, 1.0),
 }
 
 # ---------------------------------------------------------------------------
@@ -74,6 +77,7 @@ SOUND_TARGET_PROFILES: dict[str, dict[str, Any]] = {
         "high_ratio": 0.30,
         "crest_db": 13.0,
         "stereo_width": 0.55,
+        "spectral_peakiness": 0.28,
     },
     "warm_pad": {
         "mode": "absolute",
@@ -84,6 +88,7 @@ SOUND_TARGET_PROFILES: dict[str, dict[str, Any]] = {
         "high_ratio": 0.14,
         "crest_db": 5.5,
         "stereo_width": 0.82,
+        "spectral_peakiness": 0.22,
     },
     "reese_bass": {
         "mode": "absolute",
@@ -98,6 +103,7 @@ SOUND_TARGET_PROFILES: dict[str, dict[str, Any]] = {
         "high_ratio": 0.22,
         "crest_db": 6.0,
         "stereo_width": 0.38,
+        "spectral_peakiness": 0.26,
     },
     "reese_mid": {
         "mode": "absolute",
@@ -111,6 +117,7 @@ SOUND_TARGET_PROFILES: dict[str, dict[str, Any]] = {
         "high_ratio": 0.24,
         "crest_db": 6.8,
         "stereo_width": 0.72,
+        "spectral_peakiness": 0.30,
     },
     "sub_pure": {
         "mode": "absolute",
@@ -124,6 +131,7 @@ SOUND_TARGET_PROFILES: dict[str, dict[str, Any]] = {
         "high_ratio": 0.07,
         "crest_db": 7.5,
         "stereo_width": 0.08,
+        "spectral_peakiness": 0.14,
     },
     "sub_bass": {
         "mode": "absolute",
@@ -134,6 +142,7 @@ SOUND_TARGET_PROFILES: dict[str, dict[str, Any]] = {
         "high_ratio": 0.07,
         "crest_db": 7.5,
         "stereo_width": 0.15,
+        "spectral_peakiness": 0.16,
     },
     "bright_lead": {
         "mode": "absolute",
@@ -144,6 +153,7 @@ SOUND_TARGET_PROFILES: dict[str, dict[str, Any]] = {
         "high_ratio": 0.52,
         "crest_db": 10.5,
         "stereo_width": 0.65,
+        "spectral_peakiness": 0.28,
     },
     "dark_pad": {
         "mode": "absolute",
@@ -154,6 +164,7 @@ SOUND_TARGET_PROFILES: dict[str, dict[str, Any]] = {
         "high_ratio": 0.08,
         "crest_db": 5.0,
         "stereo_width": 0.85,
+        "spectral_peakiness": 0.20,
     },
     "punchy_bass": {
         "mode": "absolute",
@@ -164,6 +175,62 @@ SOUND_TARGET_PROFILES: dict[str, dict[str, Any]] = {
         "high_ratio": 0.14,
         "crest_db": 12.5,
         "stereo_width": 0.20,
+        "spectral_peakiness": 0.24,
+    },
+    "supersaw": {
+        "mode": "absolute",
+        "description": "Wide detuned festival supersaw lead with bright upper shimmer, dense sustained body, and expansive stereo width.",
+        "centroid_hz": 3200.0,
+        "attack_ms": 8.0,
+        "sub_ratio": 0.14,
+        "high_ratio": 0.46,
+        "crest_db": 7.5,
+        "stereo_width": 0.84,
+        "spectral_peakiness": 0.22,
+    },
+    "acid_303": {
+        "mode": "absolute",
+        "description": "Squelchy high-resonance TB-303 acid line with pronounced resonant spectral peakiness, snappy attack, and tight mono focus.",
+        "centroid_hz": 1650.0,
+        "attack_ms": 4.0,
+        "sub_ratio": 0.26,
+        "high_ratio": 0.34,
+        "crest_db": 11.5,
+        "stereo_width": 0.18,
+        "spectral_peakiness": 0.78,
+    },
+    "neuro_growl": {
+        "mode": "absolute",
+        "description": "Aggressive DnB/dubstep neuro growl with strong mid-band resonant peakiness, saturated harmonics, and controlled low-end width.",
+        "centroid_hz": 1550.0,
+        "attack_ms": 6.0,
+        "sub_ratio": 0.36,
+        "high_ratio": 0.34,
+        "crest_db": 6.8,
+        "stereo_width": 0.42,
+        "spectral_peakiness": 0.58,
+    },
+    "wobble_sub": {
+        "mode": "absolute",
+        "description": "Mono-locked dubstep/DnB wobble sub-bass with deep low-end anchor and moderate resonant filter peakiness.",
+        "centroid_hz": 520.0,
+        "attack_ms": 8.0,
+        "sub_ratio": 0.66,
+        "high_ratio": 0.14,
+        "crest_db": 7.2,
+        "stereo_width": 0.12,
+        "spectral_peakiness": 0.44,
+    },
+    "sub_drop": {
+        "mode": "absolute",
+        "description": "Deep mono cinematic/EDM sub-bass impact drop with instant transient onset, heavy sub weight, and clean low Q.",
+        "centroid_hz": 220.0,
+        "attack_ms": 3.0,
+        "sub_ratio": 0.80,
+        "high_ratio": 0.06,
+        "crest_db": 6.5,
+        "stereo_width": 0.08,
+        "spectral_peakiness": 0.14,
     },
     "brighter": {
         "mode": "relative",
@@ -174,6 +241,7 @@ SOUND_TARGET_PROFILES: dict[str, dict[str, Any]] = {
         "high_ratio": 0.48,
         "crest_db": 9.5,
         "stereo_width": 0.65,
+        "spectral_peakiness": 0.28,
         "relative_ops": {
             "centroid_hz": ("mul_add", 1.55, 500.0, 400.0, 7200.0),
             "high_ratio": ("add", 0.20, 0.05, 0.82),
@@ -186,6 +254,7 @@ SOUND_TARGET_PROFILES: dict[str, dict[str, Any]] = {
             "attack_ms": 0.4,
             "crest_db": 0.5,
             "stereo_width": 0.4,
+            "spectral_peakiness": 0.4,
         },
     },
     "darker": {
@@ -197,6 +266,7 @@ SOUND_TARGET_PROFILES: dict[str, dict[str, Any]] = {
         "high_ratio": 0.09,
         "crest_db": 8.0,
         "stereo_width": 0.45,
+        "spectral_peakiness": 0.20,
         "relative_ops": {
             "centroid_hz": ("mul_add", 0.52, -120.0, 140.0, 4500.0),
             "high_ratio": ("add", -0.18, 0.02, 0.70),
@@ -209,6 +279,7 @@ SOUND_TARGET_PROFILES: dict[str, dict[str, Any]] = {
             "attack_ms": 0.4,
             "crest_db": 0.5,
             "stereo_width": 0.4,
+            "spectral_peakiness": 0.4,
         },
     },
     "snappier": {
@@ -220,6 +291,7 @@ SOUND_TARGET_PROFILES: dict[str, dict[str, Any]] = {
         "high_ratio": 0.28,
         "crest_db": 14.0,
         "stereo_width": 0.45,
+        "spectral_peakiness": 0.28,
         "relative_ops": {
             "attack_ms": ("mul_add", 0.28, 0.0, 2.0, 18.0),
             "crest_db": ("add", 3.8, 5.0, 18.0),
@@ -232,6 +304,7 @@ SOUND_TARGET_PROFILES: dict[str, dict[str, Any]] = {
             "centroid_hz": 0.6,
             "sub_ratio": 0.4,
             "stereo_width": 0.3,
+            "spectral_peakiness": 0.4,
         },
     },
     "wider": {
@@ -243,6 +316,7 @@ SOUND_TARGET_PROFILES: dict[str, dict[str, Any]] = {
         "high_ratio": 0.25,
         "crest_db": 8.5,
         "stereo_width": 0.86,
+        "spectral_peakiness": 0.25,
         "relative_ops": {
             "stereo_width": ("add", 0.32, 0.15, 0.92),
         },
@@ -253,6 +327,7 @@ SOUND_TARGET_PROFILES: dict[str, dict[str, Any]] = {
             "sub_ratio": 0.4,
             "high_ratio": 0.5,
             "crest_db": 0.4,
+            "spectral_peakiness": 0.4,
         },
     },
     "tighter_bass": {
@@ -264,6 +339,7 @@ SOUND_TARGET_PROFILES: dict[str, dict[str, Any]] = {
         "high_ratio": 0.09,
         "crest_db": 11.5,
         "stereo_width": 0.15,
+        "spectral_peakiness": 0.20,
         "relative_ops": {
             "stereo_width": ("mul_add", 0.35, -0.05, 0.08, 0.22),
             "attack_ms": ("mul_add", 0.35, 0.0, 2.0, 16.0),
@@ -278,12 +354,15 @@ SOUND_TARGET_PROFILES: dict[str, dict[str, Any]] = {
             "crest_db": 1.4,
             "centroid_hz": 1.2,
             "high_ratio": 0.8,
+            "spectral_peakiness": 0.4,
         },
     },
 }
 
 _INTENT_ALIASES: dict[str, str] = {
     "pluck": "plucky_lead",
+    "pluck_arp": "plucky_lead",
+    "fm_pluck": "plucky_lead",
     "pad_swell": "warm_pad",
     "tight_808": "sub_bass",
     "808": "sub_bass",
@@ -297,6 +376,16 @@ _INTENT_ALIASES: dict[str, str] = {
     "pure_sub": "sub_pure",
     "clean_sub": "sub_pure",
     "mono_sub": "sub_pure",
+    "supersaw_lead": "supersaw",
+    "super_saw": "supersaw",
+    "acid": "acid_303",
+    "303": "acid_303",
+    "neuro": "neuro_growl",
+    "growl": "neuro_growl",
+    "wobble": "wobble_sub",
+    "wobble_bass": "wobble_sub",
+    "sub_boom": "sub_drop",
+    "808_drop": "sub_drop",
 }
 
 # ---------------------------------------------------------------------------
@@ -365,6 +454,7 @@ _PHYSICS_JACOBIAN_PRIORS: dict[str, dict[str, float]] = {
     "filter_resonance": {
         "centroid_hz": +0.25,
         "high_ratio": +0.35,
+        "spectral_peakiness": +3.20,
     },
     "amp_attack": {
         "attack_ms": +2.60,
@@ -388,6 +478,7 @@ _PHYSICS_JACOBIAN_PRIORS: dict[str, dict[str, float]] = {
         "centroid_hz": +0.48,
         "high_ratio": +0.72,
         "crest_db": -0.65,
+        "spectral_peakiness": -0.24,
     },
     "stereo_width": {
         "stereo_width": +2.10,
@@ -633,8 +724,142 @@ def _measure_wav_stereo_width(path: Path, max_seconds: float = 12.0) -> float:
     return round(_clamp(math.sqrt(side_acc / mid_acc), 0.0, 1.0), 4)
 
 
+def _measure_wav_spectral_peakiness(path: Path, max_seconds: float = 8.0) -> float:
+    """Measure normalized resonant spectral peakiness (1 - spectral flatness) in ``[0.0, 1.0]``.
+
+    High values indicate strong narrowband resonant filter Q / tonal formant peaks (e.g. TB-303 acid);
+    low values indicate broadband flat or heavily smoothed spectra. Uses lazy numpy/soundfile when
+    installed, with a pure-stdlib Goertzel band-bank fallback.
+    """
+    def _peakiness_from_mono(mono: Any, sr: int, np_mod: Any) -> float:
+        n = int(mono.shape[0])
+        if n < 256 or sr <= 0:
+            return 0.2
+        win_n = min(4096, 1 << (n.bit_length() - 1))
+        if win_n < 256:
+            return 0.2
+        start = max(0, (n - win_n) // 4)
+        seg = mono[start : start + win_n]
+        window = np_mod.hanning(win_n)
+        spec = np_mod.abs(np_mod.fft.rfft(seg * window)) ** 2
+        freqs = np_mod.fft.rfftfreq(win_n, d=1.0 / float(sr))
+        mask = (freqs >= 80.0) & (freqs <= min(9000.0, sr * 0.45))
+        band = spec[mask]
+        if band.size < 8:
+            return 0.2
+        mean_pwr = float(np_mod.mean(band))
+        if mean_pwr <= 1e-18:
+            return 0.0
+        eps = mean_pwr * 1e-6 + 1e-18
+        geom = float(math.exp(float(np_mod.mean(np_mod.log(band + eps)))))
+        flatness = _clamp(geom / (mean_pwr + eps), 0.0, 1.0)
+        return round(_clamp(1.0 - flatness, 0.0, 1.0), 4)
+
+    have_sf = False
+    np_mod: Any = None
+    sf_mod: Any = None
+    try:
+        import numpy as np
+        import soundfile as sf
+
+        np_mod = np
+        sf_mod = sf
+        have_sf = True
+    except Exception:
+        have_sf = False
+
+    if have_sf:
+        try:
+            with sf_mod.SoundFile(str(path)) as fh:
+                n_read = min(fh.frames, int(fh.samplerate * max_seconds))
+                data = fh.read(n_read, dtype="float64", always_2d=True)
+                sr = int(fh.samplerate)
+            if data.size > 0:
+                mono = np_mod.mean(data, axis=1)
+                return _peakiness_from_mono(mono, sr, np_mod)
+        except Exception:
+            pass
+        try:
+            from .sample_library import _extract_embedded_ogg
+
+            ogg_bytes = _extract_embedded_ogg(path)
+            if ogg_bytes is not None:
+                with sf_mod.SoundFile(io.BytesIO(ogg_bytes)) as fh:
+                    n_read = min(fh.frames, int(fh.samplerate * max_seconds))
+                    data = fh.read(n_read, dtype="float64", always_2d=True)
+                    sr = int(fh.samplerate)
+                if data.size > 0:
+                    mono = np_mod.mean(data, axis=1)
+                    return _peakiness_from_mono(mono, sr, np_mod)
+        except Exception:
+            pass
+
+    # Pure-stdlib PCM WAV Goertzel band-bank fallback (zero numpy dependency).
+    try:
+        with wave.open(str(path), "rb") as wf:
+            ch = wf.getnchannels()
+            sw = wf.getsampwidth()
+            sr = wf.getframerate()
+            if ch < 1 or sr < 4000 or sw not in (1, 2, 3, 4):
+                return 0.2
+            read_frames = min(wf.getnframes(), int(sr * min(max_seconds, 2.0)))
+            raw = wf.readframes(read_frames)
+    except (wave.Error, OSError):
+        return 0.2
+
+    frame_bytes = ch * sw
+    frame_count = len(raw) // frame_bytes if frame_bytes > 0 else 0
+    if frame_count < 128:
+        return 0.2
+    win_frames = min(1024, frame_count)
+    offset_f = max(0, (frame_count - win_frames) // 4)
+    samples: list[float] = []
+    for i in range(offset_f, offset_f + win_frames):
+        off = i * frame_bytes
+        if sw == 2:
+            v = struct.unpack_from("<h", raw, off)[0] / 32768.0
+        elif sw == 1:
+            v = (raw[off] - 128) / 128.0
+        elif sw == 3:
+            b0, b1, b2 = raw[off : off + 3]
+            val = b0 | (b1 << 8) | (b2 << 16)
+            if val & 0x800000:
+                val -= 0x1000000
+            v = val / 8388608.0
+        else:
+            v = struct.unpack_from("<i", raw, off)[0] / 2147483648.0
+        samples.append(v)
+
+    hi_hz = min(8000.0, sr * 0.44)
+    lo_hz = 100.0
+    n_bands = 20
+    powers: list[float] = []
+    n_s = len(samples)
+    for b_idx in range(n_bands):
+        frac = b_idx / float(n_bands - 1)
+        freq = lo_hz * ((hi_hz / lo_hz) ** frac)
+        omega = 2.0 * math.pi * freq / float(sr)
+        coeff = 2.0 * math.cos(omega)
+        s0 = 0.0
+        s1 = 0.0
+        s2 = 0.0
+        for x in samples:
+            s0 = x + coeff * s1 - s2
+            s2 = s1
+            s1 = s0
+        pwr = max(0.0, s1 * s1 + s2 * s2 - coeff * s1 * s2) / float(n_s * n_s)
+        powers.append(pwr)
+    mean_p = sum(powers) / float(len(powers))
+    if mean_p <= 1e-18:
+        return 0.0
+    eps = mean_p * 1e-6 + 1e-18
+    geom = math.exp(sum(math.log(p + eps) for p in powers) / float(len(powers)))
+    flatness = _clamp(geom / (mean_p + eps), 0.0, 1.0)
+    return round(_clamp(1.0 - flatness, 0.0, 1.0), 4)
+
+
 def extract_audio_timbre_features(path: str | Path) -> dict[str, Any]:
-    """Extract canonical 6-D timbre features from an audio file (path-guarded, lazy DSP)."""
+    """Extract canonical 7-D timbre features from an audio file (path-guarded, lazy DSP)."""
     safe_path = path_guard.guard_path(path, mode="read", purpose="reference audio", allow_missing=False)
     if not safe_path.is_file():
         raise ValueError(f"reference audio path is not a file: {safe_path}")
@@ -647,6 +872,7 @@ def extract_audio_timbre_features(path: str | Path) -> dict[str, Any]:
         raise ValueError(f"Reference audio file appears silent ({rms_dbfs:.1f} dBFS): {safe_path}")
 
     stereo_width = _measure_wav_stereo_width(safe_path)
+    spectral_peakiness = _measure_wav_spectral_peakiness(safe_path)
     return {
         "centroid_hz": round(float(feat["centroid_hz"]), 2),
         "attack_ms": round(float(feat["attack_ms"]), 2),
@@ -654,6 +880,7 @@ def extract_audio_timbre_features(path: str | Path) -> dict[str, Any]:
         "high_ratio": round(float(feat["high_ratio"]), 4),
         "crest_db": round(float(feat["crest_db"]), 2),
         "stereo_width": stereo_width,
+        "spectral_peakiness": spectral_peakiness,
         "rms_dbfs": round(rms_dbfs, 2),
         "duration_sec": float(feat.get("duration_sec", 0.0)),
         "channels": int(feat.get("channels", 1)),
@@ -686,12 +913,14 @@ def mono_sub_safety_hint(features: Mapping[str, Any] | None) -> str | None:
 
 
 def _collect_safety_hints(*feature_sets: Mapping[str, Any] | None) -> list[str]:
-    hints: list[str] = []
+    """Collect deduplicated safety hints keyed by warning category (never duplicates per category)."""
+    by_category: dict[str, str] = {}
     for fs in feature_sets:
-        msg = mono_sub_safety_hint(fs)
-        if msg and msg not in hints:
-            hints.append(msg)
-    return hints
+        if "mono_sub" not in by_category:
+            msg = mono_sub_safety_hint(fs)
+            if msg:
+                by_category["mono_sub"] = msg
+    return list(by_category.values())
 
 
 def resolve_sound_target(
@@ -1662,6 +1891,7 @@ class SimulatedSynthEngine:
         high_ratio = _clamp(0.04 + 0.55 * (cutoff ** 1.5) + 0.22 * drive + 0.10 * reso, 0.01, 0.85)
         crest_db = _clamp(15.5 - 7.5 * sustain - 4.0 * drive - 3.5 * attack + 3.0 * (1.0 - decay), 2.0, 20.0)
         stereo_w = _clamp(0.08 + 0.85 * width, 0.0, 1.0)
+        peakiness = _clamp(0.08 + 0.84 * (reso ** 1.15) - 0.06 * drive + 0.04 * cutoff, 0.02, 0.98)
         return {
             "centroid_hz": round(max(60.0, centroid_hz), 2),
             "attack_ms": round(attack_ms, 2),
@@ -1669,6 +1899,7 @@ class SimulatedSynthEngine:
             "high_ratio": round(high_ratio, 4),
             "crest_db": round(crest_db, 2),
             "stereo_width": round(stereo_w, 4),
+            "spectral_peakiness": round(peakiness, 4),
         }
 
     def audition(self) -> dict[str, Any]:
