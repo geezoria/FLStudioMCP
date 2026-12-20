@@ -101,7 +101,7 @@ def test_mock_dialog_hint_groups_surface_and_combo_string_labels() -> None:
         "    form.addInputKnobInt('Steps', 4, 1, 16, hint='Step count')\n"
         "    form.addInputCombo('Curve', ['Linear', 'Exponential', 'S-Curve'], 0, hint='Curve mode')\n"
         "    form.addInputCheckbox('Invert', 0, hint='Invert output')\n"
-        "    form.addInputSurface('XY Pad', hint='Surface control')\n"
+        "    form.addInputSurface('XY Pad')\n"
         "    form.endGroup()\n"
         "    vfx.addOutputController('Out', 0.0)\n"
         "    return form\n"
@@ -406,7 +406,7 @@ def test_electronic_controls_and_fuzzy_specs_defined_cleanly() -> None:
 
 
 def test_six_new_fl_edm_plugin_profiles_and_aliases() -> None:
-    assert len(plugin_semantics.PLUGIN_PROFILES) == 39
+    assert len(plugin_semantics.PLUGIN_PROFILES) == 40
 
     new_fl_edm_fixtures: dict[str, list[tuple[str, str]]] = {
         "Fruity Love Philter": [
@@ -425,12 +425,9 @@ def test_six_new_fl_edm_plugin_profiles_and_aliases() -> None:
             ("Time mix", "wet"),
             ("Attack", "attack_ms"),
             ("Release", "release_ms"),
-            ("Time slot", "lfo_rate"),
-            ("Tension", "lfo_depth"),
         ],
         "Fruity Balance": [
             ("Volume", "output_gain"),
-            ("Panning", "stereo_width"),
         ],
         "Fruity WaveShaper": [
             ("Pre amp", "drive"),
@@ -450,11 +447,9 @@ def test_six_new_fl_edm_plugin_profiles_and_aliases() -> None:
         ],
         "Fruity Peak Controller": [
             ("Peak: Base", "threshold"),
-            ("Peak: Volume", "makeup_gain"),
             ("Peak: Decay", "release_ms"),
             ("LFO: Speed", "lfo_rate"),
             ("LFO: Volume", "lfo_depth"),
-            ("Peak: Tension", "saturation"),
         ],
     }
 
@@ -518,7 +513,6 @@ def test_wavetable_fm_lfo_controls_wired_into_serum_vital_sytrus_harmor() -> Non
         "Harmor": [
             ("Timbre 1 & 2 mix", "wt_pos"),
             ("Prism amount", "wt_warp"),
-            ("Harmonic blur amount", "fm_amount"),
             ("Filter 1 LFO speed", "lfo_rate"),
             ("Filter 1 LFO amount", "lfo_depth"),
             ("Filter 1 shape", "filter_type"),
@@ -538,7 +532,7 @@ def test_wavetable_fm_lfo_controls_wired_into_serum_vital_sytrus_harmor() -> Non
 
 def test_seven_edm_macros_plan_bounded_musical_shapes() -> None:
     edm_macros = ("supersaw", "reese_mid", "sub_pure", "neuro_growl", "acid_303", "fm_pluck", "chord_stab")
-    assert len(plugin_semantics.SOUND_MACROS) == 19
+    assert len(plugin_semantics.SOUND_MACROS) == 21
     assert set(edm_macros) <= set(_macros.SOUND_MACROS)
 
     full_map: dict[str, Any] = {

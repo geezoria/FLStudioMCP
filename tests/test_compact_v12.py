@@ -554,7 +554,10 @@ def test_self_healing_validation_errors_sync_async_nested_and_unknown(monkeypatc
             missing = await client.call_tool("fl_flp", {"action": "inspect_flp", "args": {}})
             assert missing.is_error
             msg1 = missing.content[0].text
-            assert "Expected args for fl_flp(action='inspect_flp'): required=[path: str], optional=[]" in msg1
+            assert (
+                "Expected args for fl_flp(action='inspect_flp'): required=[path: str], "
+                "optional=[include_notes: bool=False, pattern_index: int=None]"
+            ) in msg1
 
             # 2) Sync tool wrong argument type
             wrong_type = await client.call_tool(

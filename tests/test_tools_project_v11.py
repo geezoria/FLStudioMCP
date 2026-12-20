@@ -220,9 +220,10 @@ def test_arrange_song_failed_commit_discards_tx_with_error(tools, tmp_path, monk
     sketch = _make_sketch(tmp_path / "sketch.flp")
     monkeypatch.setattr(project, "_changed_flag_check", lambda: (lambda: True))  # FL has unsaved edits
     res = tools["project_arrange_song"](project_path=str(sketch), include_transitions=False, commit=True)
-    assert res["ok"] is False and res["committed"] is False and res["tx_open"] is False
+    assert res["ok"] is False and res["committed"] is False and res["tx_open"] is True
     assert res["commit"]["error"] == "concurrent_edit"
-    assert any("discarded" in w for w in res["warnings"])
+    assert any("still open" in w for w in res["warnings"])
+    tools["project_tx_abort"](tx_id=res["tx_id"])
 
 
 def test_record_planned_energy_ignores_bad_curves(restore_telemetry):

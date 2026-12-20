@@ -807,7 +807,7 @@ def test_pillar4_fl_script_studio_tools_via_fl_piano_roll(monkeypatch, tmp_path:
             assert inst_dry.structured_content["ok"] is True
             assert inst_dry.structured_content["dry_run"] is True
             assert inst_dry.structured_content["installed"] is False
-            assert not (scripts_dir / "Studio_Arp.pyscript").exists()
+            assert not (scripts_dir / "Studio_Arp.fst").exists()
 
             inst_live = await client.call_tool(
                 "fl_piano_roll",
@@ -824,7 +824,7 @@ def test_pillar4_fl_script_studio_tools_via_fl_piano_roll(monkeypatch, tmp_path:
             assert not inst_live.is_error, inst_live.content[0].text
             assert inst_live.structured_content["ok"] is True
             assert inst_live.structured_content["installed"] is True
-            assert (scripts_dir / "Studio_Arp.pyscript").is_file()
+            assert (scripts_dir / "Studio_Arp.fst").is_file()
 
             # Protected ComposeWithLLM.pyscript overwrite is refused!
             prot = await client.call_tool(

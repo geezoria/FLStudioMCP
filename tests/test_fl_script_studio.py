@@ -58,7 +58,8 @@ def test_generate_fl_script_all_templates_and_param_overrides():
         assert gen["ok"] is True
         assert gen["template_id"] == tpl["id"]
         assert gen["kind"] == tpl["kind"]
-        assert gen["filename_suggestion"].endswith(".pyscript")
+        expected_ext = ".fst" if tpl["kind"] == "vfx" else ".pyscript"
+        assert gen["filename_suggestion"].endswith(expected_ext)
         val = studio.validate_fl_script(gen["code"], kind=gen["kind"])
         assert val["ok"] is True, (tpl["id"], val)
         assert val["errors"] == []
@@ -357,7 +358,7 @@ def test_install_and_list_fl_scripts_with_security_guards(tmp_path, monkeypatch)
 
     inst_vfx = studio.install_fl_script(gen_vfx["code"], name="ScaleHarmony.py", kind="vfx", dry_run=False)
     assert inst_vfx["ok"] is True and inst_vfx["installed"] is True
-    assert inst_vfx["filename"] == "ScaleHarmony.pyscript"
+    assert inst_vfx["filename"] == "ScaleHarmony.fst"
     assert "VFX Script" in inst_vfx["path"]
 
     # 3. Overwrite protection
@@ -374,7 +375,7 @@ def test_install_and_list_fl_scripts_with_security_guards(tmp_path, monkeypatch)
     assert listed["count"] == 2
     assert {(s["name"], s["kind"]) for s in listed["scripts"]} == {
         ("My Euclid.pyscript", "piano_roll"),
-        ("ScaleHarmony.pyscript", "vfx"),
+        ("ScaleHarmony.fst", "vfx"),
     }
 
     # 5. Refuses unsafe script even with dry_run=False
