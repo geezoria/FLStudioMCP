@@ -520,12 +520,13 @@ def _merge_tx_ops(disk_row: dict[str, Any], local_row: dict[str, Any]) -> dict[s
         return local_row
     if l_set.issubset(d_set):
         return disk_row
-    merged_ops = (list(d_ops) + [o for o, oid in zip(l_ops, l_ids) if oid not in d_set])[:pkg.MAX_OPS_PER_TRANSACTION]
+    merged_ops = list(d_ops) + [o for o, oid in zip(l_ops, l_ids) if oid not in d_set]
+    if len(merged_ops) > pkg.MAX_OPS_PER_TRANSACTION:
+        raise ValueError(f"A transaction holds at most {pkg.MAX_OPS_PER_TRANSACTION} ops")
     d_rev = disk_row.get("revision") if isinstance(disk_row.get("revision"), int) and not isinstance(disk_row.get("revision"), bool) else len(d_ops)
     l_rev = local_row.get("revision") if isinstance(local_row.get("revision"), int) and not isinstance(local_row.get("revision"), bool) else len(l_ops)
     out = copy.deepcopy(local_row)
-    out["ops"] = merged_ops
-    out["revision"] = max(int(d_rev), int(l_rev)) + 1
+    out["ops"], out["revision"] = merged_ops, max(int(d_rev), int(l_rev)) + 1
     out["clock_schema_version"] = max(int(disk_row.get("clock_schema_version") or 1), int(local_row.get("clock_schema_version") or 1))
     return out
 
@@ -564,7 +565,7 @@ def _rehydrate_ops(
         if asset_status == "defer":
             deferred = True
         raw_oid = item.get("op_id")
-        oid = raw_oid.strip() if isinstance(raw_oid, str) and raw_oid.strip() else _op_identity({"op": op, "payload": validated}, idx)
+        oid = raw_oid.strip() if isinstance(raw_oid, str) and raw_oid.strip() else _op_identity(item, idx)
         clean_ops.append({"op": op, "payload": validated, "op_id": oid})
     return ("defer", []) if deferred else ("ok", clean_ops)
 

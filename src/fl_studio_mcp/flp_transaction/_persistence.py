@@ -358,13 +358,15 @@ def _save_pending_state(
                 local_tombstones[tx_id] = None
 
     now, synced_deleted = pkg.time.time(), []
-    outcome: dict[str, Any] = {"deleted_touched": False, "merged_touched": None}
+    outcome: dict[str, Any] = {"deleted_touched": False, "merged_touched": None, "already_deleted": False}
 
     def _merge(disk: dict[str, Any] | None) -> dict[str, Any]:
         eff_deleted: OrderedDict[str, None] = OrderedDict()
+        disk_deleted: set[str] = set()
         for tid in (disk.get("deleted_ids") if isinstance(disk, dict) and isinstance(disk.get("deleted_ids"), list) else ()):
             if isinstance(tid, str) and tid.strip():
                 eff_deleted[tid] = None
+                disk_deleted.add(tid)
         for tid in local_tombstones:
             eff_deleted[tid] = None
             eff_deleted.move_to_end(tid)
@@ -396,6 +398,7 @@ def _save_pending_state(
             elif row_id == touched_tx_id or row_id not in prev_known or touched_tx_id is None:
                 merged[row_id] = local_rec
 
+        outcome["already_deleted"] = bool(deleted_tx_ids and any(tid in disk_deleted for tid in deleted_tx_ids))
         outcome["deleted_touched"] = bool(touched_tx_id and not is_new_tx and touched_tx_id in eff_deleted)
         outcome["merged_touched"] = copy.deepcopy(merged[touched_tx_id]) if (touched_tx_id and touched_tx_id in merged) else None
         synced_deleted[:] = list(eff_deleted.keys())

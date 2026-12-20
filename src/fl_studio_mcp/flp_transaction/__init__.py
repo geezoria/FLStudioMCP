@@ -26,11 +26,13 @@ Pure stdlib plus the offline FLP modules. Never prints to stdout.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import re
 import sys
 import time
+from collections.abc import Callable, Iterator
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
@@ -398,6 +400,98 @@ def resolve_live_project_path(
         "mru_rank": rank,
         "mtime": mtime,
     }
+
+
+def _tx_op_ids(ops: Any) -> tuple[str, ...]:
+    return tuple(_ops._op_identity(o, i) for i, o in enumerate(ops or ()) if isinstance(o, dict))
+
+
+def _check_persisted_tx_unchanged(
+    tx_id: str, expected_op_ids: tuple[str, ...], *, state_dir: Path | None,
+) -> str | None:
+    """Return None if ``tx_id`` is active on disk with exact ``expected_op_ids``, else
+    ``'aborted'``, ``'modified'``, or ``'io_error'``."""
+    status, data = _persistence._load_pending_state_status(state_dir)
+    if status == "io_error":
+        return "io_error"
+    if status != "ok" or not isinstance(data, dict):
+        return "aborted"
+    deleted = {tid for tid in (data.get("deleted_ids") or ()) if isinstance(tid, str)}
+    if tx_id in deleted:
+        return "aborted"
+    for row in (data.get("transactions") if isinstance(data.get("transactions"), list) else ()):
+        if isinstance(row, dict) and row.get("tx_id") == tx_id:
+            return None if _tx_op_ids(row.get("ops")) == expected_op_ids else "modified"
+    return "aborted"
+
+
+def _tx_modified_response(tx_id: str, path: Path, reason: str) -> dict[str, Any]:
+    return {
+        "ok": False, "error": "concurrent_edit", "reason": reason,
+        "tx_id": tx_id, "tx_open": True, "path": str(path),
+        "hint": (
+            "Another client queued edits onto this transaction while committing (or transaction state "
+            "could not be verified). Nothing was written and the transaction remains open with all "
+            "queued ops; preview or retry commit()."
+        ),
+    }
+
+
+@contextlib.contextmanager
+def _atomic_tx_claim(
+    mgr: Any, tx_id: str, compiled_op_ids: tuple[str, ...], *, enabled: bool,
+) -> Iterator[tuple[bool, str | None]]:
+    """Hold the cross-process transactions lock across final tx check, replace, and tombstone."""
+    if not enabled:
+        yield True, None
+        return
+    with state_store.state_lock(_TX_STATE_NAMESPACE, base_dir=mgr._state_dir, always_lock=True):
+        tx_state = _check_persisted_tx_unchanged(tx_id, compiled_op_ids, state_dir=mgr._state_dir)
+        if tx_state is not None:
+            yield False, f"transaction_{tx_state}"
+            return
+        yield True, None
+
+
+def _replace_with_precheck(
+    path: Path, data: bytes, *,
+    check_concurrent: Callable[[], tuple[bool, str | None]] | None = None,
+    before_replace: Callable[[], None] | None = None,
+    claim_tx: Callable[[], Any] | None = None,
+    on_replaced: Callable[[], None] | None = None,
+) -> tuple[bool, str | None]:
+    """Stage & flush ``data``, run ``check_concurrent``, persist pending intent, re-check, claim tx, then replace."""
+    use_staged = _atomic_write_bytes is _persistence._atomic_write_bytes
+    tmp: str | None = None
+    try:
+        if use_staged:
+            tmp = _persistence._stage_temp_bytes(path, data)
+        if check_concurrent is not None:
+            abort, reason = check_concurrent()
+            if abort:
+                return False, reason
+        if before_replace is not None:
+            before_replace()
+        if use_staged and tmp is not None and check_concurrent is not None:
+            abort, reason = check_concurrent()
+            if abort:
+                return False, reason
+        cm = claim_tx() if claim_tx is not None else contextlib.nullcontext((True, None))
+        with cm as (ok_claim, claim_reason):
+            if not ok_claim:
+                return False, claim_reason
+            if use_staged and tmp is not None:
+                os.replace(tmp, path)
+                tmp = None
+            else:
+                _atomic_write_bytes(path, data)
+            if on_replaced is not None:
+                on_replaced()
+        return True, None
+    finally:
+        if tmp is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
 
 
 __all__ = [

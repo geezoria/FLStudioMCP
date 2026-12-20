@@ -1618,3 +1618,111 @@ def test_opus_p3_mixer_preset_guard_blocks_win32_device_namespace(monkeypatch: p
         _helpers._guard_network_preset_path(r"\\.\UNC\evil\share\eq.fst", purpose="effect preset")
     with pytest.raises(ValueError, match="device namespace"):
         _helpers._guard_network_preset_path(r"\??\UNC\evil\share\eq.fst", purpose="effect preset")
+
+
+@pytest.mark.parametrize("trigger_check", [1, 2, 3, 4])
+def test_l1_05_peer_abort_during_any_commit_check_prevents_replace(
+    tmp_path: Path, trigger_check: int,
+) -> None:
+    """Part A: Peer abort acknowledged during commit checks 1-4 MUST abort commit with zero FLP write."""
+    state_root = tmp_path / f"abort_chk_{trigger_check}"
+    proj = _make_project(tmp_path / f"AbortChk{trigger_check}.flp", tempo=117.0)
+    orig_bytes = proj.read_bytes()
+
+    mgr_a = FlpTransactionManager(state_dir=state_root, persist_pending=True)
+    tx_id = mgr_a.begin(proj, label="abort-race")["tx_id"]
+    mgr_a.queue(tx_id, "set_tempo", tempo=152.0)
+    mgr_b = FlpTransactionManager(state_dir=state_root, persist_pending=True)
+
+    calls = {"n": 0}
+    aborted: dict[str, Any] = {}
+
+    def _check_changed() -> bool:
+        calls["n"] += 1
+        if calls["n"] == trigger_check:
+            aborted["res"] = mgr_b.abort(tx_id)
+        return False
+
+    with pytest.raises(ValueError, match="Unknown or finished transaction"):
+        mgr_a.commit(tx_id, check_changed_fn=_check_changed)
+    assert aborted["res"]["ok"] is True and aborted["res"]["discarded_ops"] == 1
+    assert proj.read_bytes() == orig_bytes
+    assert flp_builder.flp_parser.inspect_flp(proj)["tempo"] == pytest.approx(117.0, abs=0.1)
+
+
+@pytest.mark.parametrize("trigger_check", [1, 2, 3, 4])
+def test_l1_05_peer_queue_during_any_commit_check_never_loses_edit(
+    tmp_path: Path, trigger_check: int,
+) -> None:
+    """Part B: Peer queue acknowledged during commit checks 1-4 MUST either compile into commit
+    or reject commit while keeping tx open with ALL peer ops intact."""
+    state_root = tmp_path / f"queue_chk_{trigger_check}"
+    proj = _make_project(tmp_path / f"QueueChk{trigger_check}.flp", tempo=117.0)
+    orig_bytes = proj.read_bytes()
+
+    mgr_a = FlpTransactionManager(state_dir=state_root, persist_pending=True)
+    tx_id = mgr_a.begin(proj, label="queue-race")["tx_id"]
+    mgr_a.queue(tx_id, "set_tempo", tempo=152.0)
+    mgr_b = FlpTransactionManager(state_dir=state_root, persist_pending=True)
+
+    calls = {"n": 0}
+    queued: dict[str, Any] = {}
+
+    def _check_changed() -> bool:
+        calls["n"] += 1
+        if calls["n"] == trigger_check:
+            queued["res"] = mgr_b.queue(tx_id, "add_markers", markers=[{"bar": 2, "name": "Interlude"}])
+        return False
+
+    res = mgr_a.commit(tx_id, check_changed_fn=_check_changed)
+    assert queued["res"]["ok"] is True and queued["res"]["queued"] == 2
+    if res["ok"]:
+        # Check 1 re-synced before compile -> BOTH ops MUST be present in the committed FLP!
+        inspected = flp_builder.flp_parser.inspect_flp(proj)
+        assert inspected["tempo"] == pytest.approx(152.0, abs=0.1)
+        markers = [m for arr in (inspected.get("arrangements") or []) for m in (arr.get("markers") or [])]
+        assert any(m.get("name") == "Interlude" for m in markers)
+    else:
+        # Checks 2-4 rejected stale commit -> disk untouched, tx STILL OPEN with both ops!
+        assert res["error"] == "concurrent_edit" and res["reason"] == "transaction_modified"
+        assert res["tx_open"] is True
+        assert proj.read_bytes() == orig_bytes
+        mgr_c = FlpTransactionManager(state_dir=state_root, persist_pending=True)
+        assert set(mgr_c.summary(tx_id)["op_sequence"]) == {"set_tempo", "add_markers"}
+        retry = mgr_c.commit(tx_id, check_changed_fn=lambda: False)
+        assert retry["ok"] is True
+        inspected = flp_builder.flp_parser.inspect_flp(proj)
+        assert inspected["tempo"] == pytest.approx(152.0, abs=0.1)
+        markers = [m for arr in (inspected.get("arrangements") or []) for m in (arr.get("markers") or [])]
+        assert any(m.get("name") == "Interlude" for m in markers)
+
+
+def test_l1_05_over_capacity_concurrent_merge_rejects_explicitly_without_truncating(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Part C: Concurrent merge exceeding MAX_OPS_PER_TRANSACTION MUST raise ValueError,
+    never silently truncate an acknowledged operation."""
+    state_root = tmp_path / "cap_state"
+    proj = _make_project(tmp_path / "CapTarget.flp", tempo=120.0)
+    monkeypatch.setattr(flp_transaction, "MAX_OPS_PER_TRANSACTION", 3)
+
+    mgr_a = FlpTransactionManager(state_dir=state_root, persist_pending=True)
+    tx_id = mgr_a.begin(proj, label="cap-test")["tx_id"]
+    mgr_a.queue(tx_id, "set_metadata", title="Seed1")
+    mgr_a.queue(tx_id, "set_metadata", author="Seed2")
+
+    # Peer B loads at capacity - 1 (2 ops).
+    mgr_b = FlpTransactionManager(state_dir=state_root, persist_pending=True)
+    assert mgr_a.queue(tx_id, "set_tempo", tempo=148.0)["queued"] == 3
+
+    # Peer B races without pre-sync (simulating simultaneous persistence at cap - 1) -> MUST RAISE!
+    monkeypatch.setattr(mgr_b, "_sync_pending_from_disk_locked", lambda **_kw: True)
+    with pytest.raises(ValueError, match="at most 3 ops"):
+        mgr_b.queue(tx_id, "add_markers", markers=[{"bar": 1, "name": "Overflow"}])
+
+    # Disk retains exact 3 acknowledged ops (including set_tempo 148.0), zero silent loss!
+    mgr_c = FlpTransactionManager(state_dir=state_root, persist_pending=True)
+    assert mgr_c.summary(tx_id)["op_count"] == 3
+    committed = mgr_c.commit(tx_id, check_changed_fn=lambda: False)
+    assert committed["ok"] is True
+    assert flp_builder.flp_parser.inspect_flp(proj)["tempo"] == pytest.approx(148.0, abs=0.1)

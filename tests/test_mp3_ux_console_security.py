@@ -450,6 +450,8 @@ def test_console_server_honest_fl_applied_for_take_keep_and_discard(
 
         def call(self, action: str, **params: Any) -> dict[str, Any]:
             bridge_calls.append((action, dict(params)))
+            if action == "patterns.list":
+                return {"ok": True, "patterns": [{"index": 5, "name": "p1"}, {"index": 6, "name": "p2"}]}
             return {"ok": True}
 
     monkeypatch.setattr(bridge_client, "get_client", lambda: _OnlineBridge())

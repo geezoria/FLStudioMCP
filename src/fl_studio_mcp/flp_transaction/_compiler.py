@@ -7,13 +7,11 @@ from __future__ import annotations
 import contextlib
 import inspect
 import logging
-import os
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from . import _persistence
 from ._persistence import _Transaction, _pkg
 
 log = logging.getLogger(__name__)
@@ -458,59 +456,16 @@ def _diff_versions_in_store(
     return {"version_a": id_a, "version_b": id_b, **diff}
 
 
-def _replace_with_precheck(
-    path: Path,
-    data: bytes,
-    *,
-    check_concurrent: Callable[[], tuple[bool, str | None]] | None = None,
-    before_replace: Callable[[], None] | None = None,
-) -> tuple[bool, str | None]:
-    """Stage & flush ``data``, run ``check_concurrent``, persist pending intent, re-check, then replace."""
-    pkg = _pkg()
-    use_staged = pkg._atomic_write_bytes is _persistence._atomic_write_bytes
-    tmp: str | None = None
-    try:
-        if use_staged:
-            tmp = _persistence._stage_temp_bytes(path, data)
-        if check_concurrent is not None:
-            abort, reason = check_concurrent()
-            if abort:
-                return False, reason
-        if before_replace is not None:
-            before_replace()
-        if use_staged and tmp is not None:
-            if check_concurrent is not None:
-                abort, reason = check_concurrent()
-                if abort:
-                    return False, reason
-            os.replace(tmp, path)
-            tmp = None
-        else:
-            pkg._atomic_write_bytes(path, data)
-        return True, None
-    finally:
-        if tmp is not None:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp)
-
-
 def _commit_to_store(
-    mgr: Any,
-    tx: _Transaction,
-    new_bytes: bytes,
-    built: dict[str, Any],
-    *,
-    check_changed_fn: Callable[[], Any] | None,
-    allow_inplace_update: bool,
+    mgr: Any, tx: _Transaction, new_bytes: bytes, built: dict[str, Any], *,
+    check_changed_fn: Callable[[], Any] | None, allow_inplace_update: bool,
+    compiled_op_ids: tuple[str, ...] | None = None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
-    """Archive base & new bytes, replace target atomically under the store lock, and diff.
-
-    Stages & flushes candidate bytes BEFORE the final concurrent-edit guard, checks disk
-    SHA-256 BEFORE changing ``manifest["head"]``, and retains pending intent on transient
-    final-manifest I/O errors. Caller holds ``mgr._lock``.
-    """
+    """Archive base & new bytes, replace target atomically under the store & tx locks, and diff."""
     pkg = _pkg()
     tx_id = tx.tx_id
+    eff_op_ids = pkg._tx_op_ids(tx.ops) if compiled_op_ids is None else compiled_op_ids
+    persist_guard = bool(mgr._persist_pending and pkg.state_store.is_persistence_enabled())
     root = pkg.store_dir(tx.path)
     created_store = not root.exists()
     with mgr._store_lock(root):
@@ -522,6 +477,26 @@ def _commit_to_store(
             with contextlib.suppress(OSError):
                 mgr._save_manifest(root, manifest)
         prev_head = manifest.get("head")
+
+        def _cleanup_entry(entry: dict[str, Any] | None) -> None:
+            if entry is not None:
+                entry.pop("pending", None)
+                entry.pop("pending_output", None)
+                entry["applied"] = False
+                manifest["head"] = prev_head
+                with contextlib.suppress(OSError):
+                    mgr._save_manifest(root, manifest)
+
+        def _handle_tx_abort(reason_now: str | None, entry: dict[str, Any] | None = None) -> dict[str, Any] | None:
+            if reason_now == "transaction_aborted":
+                _cleanup_entry(entry)
+                mgr._txs.pop(tx_id, None)
+                raise ValueError(f"Unknown or finished transaction {tx_id!r}")
+            if reason_now in ("transaction_modified", "transaction_io_error"):
+                _cleanup_entry(entry)
+                mgr._sync_pending_from_disk_locked()
+                return pkg._tx_modified_response(tx_id, tx.path, reason_now)
+            return None
 
         def _abort_concurrent(reason_now: str | None, new_entry: dict[str, Any] | None = None) -> dict[str, Any]:
             manifest["head"] = prev_head
@@ -547,11 +522,22 @@ def _commit_to_store(
                 "hint": f"The project changed while committing. Your edits are archived as {new_entry['id']} but were not applied.",
             }
 
-        # Check current base hash under the store lock BEFORE changing manifest head!
-        if allow_inplace_update:
-            abort_now, reason_now = mgr._check_concurrent_edit(tx.path, tx.base_sha256, check_changed_fn)
-            if abort_now:
-                return _abort_concurrent(reason_now), {}
+        def _check_all() -> tuple[bool, str | None]:
+            if allow_inplace_update:
+                abort_now, reason_now = mgr._check_concurrent_edit(tx.path, tx.base_sha256, check_changed_fn)
+                if abort_now:
+                    return True, reason_now
+            if persist_guard:
+                tx_state = pkg._check_persisted_tx_unchanged(tx_id, eff_op_ids, state_dir=mgr._state_dir)
+                if tx_state is not None:
+                    return True, f"transaction_{tx_state}"
+            return False, None
+
+        # Check current base hash & persisted tx state under the store lock BEFORE changing manifest head!
+        abort_now, reason_now = _check_all()
+        if abort_now:
+            tx_resp = _handle_tx_abort(reason_now)
+            return (tx_resp if tx_resp is not None else _abort_concurrent(reason_now)), {}
 
         base_entry = mgr._ensure_archived(root, manifest, tx.base_bytes, kind="external")
         new_entry = mgr._archive(
@@ -578,41 +564,40 @@ def _commit_to_store(
             mgr._txs.pop(tx_id, None)
             mgr._persist_pending_locked(deleted_tx_ids={tx_id})
             hint = (
-                "The project file couldn't be replaced (is it locked?). The new version is "
-                "archived; roll back to it once the file is writable."
+                "The project file couldn't be replaced (is it locked?). The new version is archived; roll back to it once the file is writable."
                 if allow_inplace_update
                 else "Could not write the versioned copy; the compiled version is still archived."
             )
-            return {
-                "ok": False, "error": "target_write_failed", "path": str(out_path),
-                "archive_path": str(archive_path), "detail": str(exc),
-                "version_id": new_entry["id"], "hint": hint,
-            }
+            return {"ok": False, "error": "target_write_failed", "path": str(out_path),
+                    "archive_path": str(archive_path), "detail": str(exc), "version_id": new_entry["id"], "hint": hint}
 
-        # Stage & flush candidate .flp BEFORE final hash/changed guard & manifest head update.
         def _mark_pending() -> None:
             manifest["head"] = base_entry["id"]
             new_entry["pending"] = True
             mgr._save_manifest(root, manifest)
 
-        check_fn = (lambda: mgr._check_concurrent_edit(tx.path, tx.base_sha256, check_changed_fn)) if allow_inplace_update else None
+        def _on_replaced() -> None:
+            mgr._txs.pop(tx_id, None)
+            mgr._persist_pending_locked(deleted_tx_ids={tx_id})
+
         try:
-            replaced, abort_reason = _replace_with_precheck(
-                out_path, new_bytes, check_concurrent=check_fn, before_replace=_mark_pending,
+            replaced, abort_reason = pkg._replace_with_precheck(
+                out_path, new_bytes, check_concurrent=_check_all, before_replace=_mark_pending,
+                claim_tx=lambda: pkg._atomic_tx_claim(mgr, tx_id, eff_op_ids, enabled=persist_guard),
+                on_replaced=_on_replaced,
             )
         except OSError as exc:
             return _fail_write(exc), {}
         if not replaced:
-            return _abort_concurrent(abort_reason, new_entry=new_entry), {}
+            tx_resp = _handle_tx_abort(abort_reason, new_entry)
+            return (tx_resp if tx_resp is not None else _abort_concurrent(abort_reason, new_entry=new_entry)), {}
 
         new_entry.pop("pending", None)
         new_entry.pop("pending_output", None)
         if allow_inplace_update:
-            manifest["head"] = new_entry["id"]
-            new_entry["applied"] = True
+            manifest["head"], new_entry["applied"] = new_entry["id"], True
         else:
-            new_entry["applied"] = False
-            new_entry["output_path"] = str(out_path)
+            new_entry["applied"], new_entry["output_path"] = False, str(out_path)
         manifest["events"].append({
             "type": "commit", "version_id": new_entry["id"], "parent": base_entry["id"],
             "tx_id": tx_id, "label": tx.label, "ts": pkg._now_iso(), "inplace": bool(allow_inplace_update),
@@ -621,11 +606,8 @@ def _commit_to_store(
         try:
             mgr._save_manifest(root, manifest)
         except OSError as exc:
-            # On-disk manifest.json still holds pending=True from before replacement; next recovery finalizes it.
             log.warning("Could not finalize manifest for %s (%s); retaining pending recovery intent", new_entry["id"], exc)
             warnings.append(f"manifest_finalize_deferred: {type(exc).__name__}: {exc}")
-        mgr._txs.pop(tx_id, None)
-        mgr._persist_pending_locked(deleted_tx_ids={tx_id})
         try:
             diff = pkg.flp_writer.diff_flp(mgr._safe_archived_path(root, base_entry.get("file")), archive_path)
         except Exception as exc:  # noqa: BLE001 - the replace already happened
@@ -634,8 +616,6 @@ def _commit_to_store(
             diff_warn = f"diff_failed: {type(exc).__name__}: {exc}"
             if diff_warn not in warnings:
                 warnings.append(diff_warn)
-    return None, {
-        "out_path": out_path, "base_entry": base_entry, "new_entry": new_entry,
-        "archive_path": archive_path, "diff": diff, "warnings": warnings, "recovered": recovered,
-    }
+    return None, {"out_path": out_path, "base_entry": base_entry, "new_entry": new_entry,
+                  "archive_path": archive_path, "diff": diff, "warnings": warnings, "recovered": recovered}
 

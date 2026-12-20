@@ -363,11 +363,19 @@ class FlpTransactionManager:
             if len(tx.ops) >= pkg.MAX_OPS_PER_TRANSACTION:
                 raise ValueError(f"A transaction holds at most {pkg.MAX_OPS_PER_TRANSACTION} ops")
             clean = pkg._validate_op(op, payload, beats_per_bar=tx.beats_per_bar, target_version=tx.base_version)
+            prev_csv = tx.clock_schema_version
             tx.ops.append({"op": op, "payload": clean, "op_id": uuid.uuid4().hex[:12]})
             tx.revision += 1
             if op in _ops._BAR_BASED_OPS and tx.clock_schema_version < _persistence.CLOCK_SCHEMA_VERSION:
                 tx.clock_schema_version = _persistence.CLOCK_SCHEMA_VERSION
-            res = self._persist_pending_locked(touched_tx_id=tx_id)
+            try:
+                res = self._persist_pending_locked(touched_tx_id=tx_id)
+            except ValueError:
+                tx.ops.pop()
+                tx.revision -= 1
+                tx.clock_schema_version = prev_csv
+                self._sync_pending_from_disk_locked()
+                raise
             if res.get("deleted_touched"):
                 self._txs.pop(tx_id, None)
                 raise ValueError(f"Unknown or finished transaction {tx_id!r}")
@@ -403,7 +411,9 @@ class FlpTransactionManager:
             self._sync_pending_from_disk_locked()
             tx = self._txs.pop(tx_id, None)
             if tx is not None:
-                self._persist_pending_locked(deleted_tx_ids={tx_id})
+                res = self._persist_pending_locked(deleted_tx_ids={tx_id})
+                if res.get("already_deleted"):
+                    tx = None
         if tx is None:
             raise ValueError(f"Unknown or finished transaction {tx_id!r}")
         return {"ok": True, "tx_id": tx_id, "discarded_ops": len(tx.ops)}
@@ -458,11 +468,9 @@ class FlpTransactionManager:
             self._sync_pending_from_disk_locked()
             tx = self._get_tx(tx_id)
             if tx.needs_repreview:
-                return {
-                    "ok": False, "error": "repreview_required", "tx_id": tx_id, "tx_open": True,
-                    "path": str(tx.path), "clock_schema_version": tx.clock_schema_version,
-                    "hint": "Legacy clock schema v1 transaction with bar-based ops on an odd-meter project. Call preview() first to verify under clock schema v2, then retry commit().",
-                }
+                return {"ok": False, "error": "repreview_required", "tx_id": tx_id, "tx_open": True, "path": str(tx.path),
+                        "clock_schema_version": tx.clock_schema_version,
+                        "hint": "Legacy clock schema v1 transaction with bar-based ops on an odd-meter project. Call preview() first to verify under clock schema v2, then retry commit()."}
             if allow_inplace_update and _persistence._is_file_read_only(tx.path):
                 return {"ok": False, "error": "read_only_file", "tx_id": tx_id, "tx_open": True,
                         "path": str(tx.path), "hint": _persistence._read_only_hint(tx.path)}
@@ -472,23 +480,23 @@ class FlpTransactionManager:
                 if stale_disk:
                     self._txs.pop(tx_id, None)
                     self._persist_pending_locked(deleted_tx_ids={tx_id})
-                return {
-                    "ok": False, "error": "concurrent_edit", "reason": reason, "tx_id": tx_id,
-                    "tx_open": not stale_disk, "path": str(tx.path),
-                    "hint": (
-                        "The project changed on disk after the transaction began, so nothing was written. Save your work in FL Studio, then begin a new transaction and queue the edits again."
-                        if stale_disk
-                        else "FL Studio has unsaved changes (or could not confirm saved state), so nothing was written. The transaction is still open: resolve in FL Studio and retry commit(), or abort()."
-                    ),
-                }
+                hint = (
+                    "The project changed on disk after the transaction began, so nothing was written. Save your work in FL Studio, then begin a new transaction and queue the edits again."
+                    if stale_disk
+                    else "FL Studio has unsaved changes (or could not confirm saved state), so nothing was written. The transaction is still open: resolve in FL Studio and retry commit(), or abort()."
+                )
+                return {"ok": False, "error": "concurrent_edit", "reason": reason, "tx_id": tx_id,
+                        "tx_open": not stale_disk, "path": str(tx.path), "hint": hint}
+            self._sync_pending_from_disk_locked()
+            tx = self._get_tx(tx_id)
+            compiled_op_ids = pkg._tx_op_ids(tx.ops)
             with tempfile.TemporaryDirectory(prefix="flmcp-tx-commit-") as td:
                 new_bytes, built, _base, _staged = self._compile(tx, Path(td))
             if pkg.flp_parser._inspect(new_bytes).get("ok") is not True:
                 raise ValueError("Staged project failed round-trip verification")
-            self._sync_pending_from_disk_locked()
-            self._get_tx(tx_id)
             failure, state = _compiler._commit_to_store(
-                self, tx, new_bytes, built, check_changed_fn=check_changed_fn, allow_inplace_update=allow_inplace_update,
+                self, tx, new_bytes, built, check_changed_fn=check_changed_fn,
+                allow_inplace_update=allow_inplace_update, compiled_op_ids=compiled_op_ids,
             )
             if failure is not None:
                 return failure
@@ -588,7 +596,7 @@ class FlpTransactionManager:
                     self._save_manifest(root, manifest)
 
                 try:
-                    replaced, abort_reason = _compiler._replace_with_precheck(
+                    replaced, abort_reason = pkg._replace_with_precheck(
                         p, restored,
                         check_concurrent=lambda: self._check_concurrent_edit(p, current_sha, check_changed_fn),
                         before_replace=_persist_pending_rb,
@@ -597,11 +605,9 @@ class FlpTransactionManager:
                     manifest.pop("pending_rollback", None)
                     with contextlib.suppress(OSError):
                         self._save_manifest(root, manifest)
-                    return {
-                        "ok": False, "error": "target_write_failed", "detail": str(exc),
-                        "path": str(p), "version_id": target["id"], "archived_current_as": archived_current,
-                        "hint": "The project file couldn't be replaced (is it locked?). Retry once writable.",
-                    }
+                    return {"ok": False, "error": "target_write_failed", "detail": str(exc), "path": str(p),
+                            "version_id": target["id"], "archived_current_as": archived_current,
+                            "hint": "The project file couldn't be replaced (is it locked?). Retry once writable."}
                 if not replaced:
                     manifest.pop("pending_rollback", None)
                     with contextlib.suppress(OSError):
@@ -635,5 +641,7 @@ def default_manager(
     *, state_dir: Path | None = None, persist_pending: bool | None = None, lock_timeout_sec: float = 10.0,
 ) -> FlpTransactionManager:
     pkg = _pkg()
-    persist = pkg.state_store.is_persistence_enabled() if persist_pending is None else bool(persist_pending)
-    return pkg.FlpTransactionManager(lock_timeout_sec=lock_timeout_sec, state_dir=state_dir, persist_pending=persist)
+    return pkg.FlpTransactionManager(
+        lock_timeout_sec=lock_timeout_sec, state_dir=state_dir,
+        persist_pending=pkg.state_store.is_persistence_enabled() if persist_pending is None else bool(persist_pending),
+    )
