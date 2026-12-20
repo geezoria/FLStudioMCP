@@ -2606,8 +2606,23 @@
   }
 
   // ---- takes & variations ---------------------------------------------------------
+  function sanitizeTakeAudioSrc(uri) {
+    if (typeof uri !== "string") return null;
+    var m = /^data:audio\/([a-z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$/i.exec(uri);
+    if (m) {
+      var subtype = encodeURIComponent(m[1].toLowerCase());
+      var b64 = m[2].replace(/\s+/g, "");
+      if (!b64) return null;
+      return "data:audio/" + subtype + ";base64," + encodeURIComponent(b64)
+        .replace(/%2F/g, "/").replace(/%2B/g, "+").replace(/%3D/g, "=");
+    }
+    if (BLOB_URI_RE.test(uri)) {
+      return "blob:" + encodeURIComponent(uri.slice(5)).replace(/%2F/g, "/").replace(/%3A/g, ":");
+    }
+    return null;
+  }
   function takePreview(take, uri) {
-    var safeUri = audioUri(uri);
+    var safeUri = sanitizeTakeAudioSrc(uri);
     if (!safeUri) return document.createElement("span");
     var key = String(take.take_id);
     var cached = takeAudio.get(key);
