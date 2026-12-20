@@ -1095,6 +1095,18 @@ def register(tools: ToolRegistrar) -> None:
 
         a = analyze_audio(audio_path, extract_melody=include_melody, polyphonic=polyphonic)
         detected_bpm_raw = float(a.tempo_bpm) if (a.tempo_bpm and math.isfinite(float(a.tempo_bpm))) else 0.0
+        # Prefer drum_transcribe.estimate_tempo (matching remix_audio_to_flp) so exact-tempo
+        # loops nail e.g. 124.00 BPM instead of librosa's ~123.05 BPM STFT-frame grid drift.
+        try:
+            from .. import drum_transcribe
+
+            est_bpm = drum_transcribe.estimate_tempo(audio_path).get("bpm")
+            if est_bpm is not None:
+                est_f = float(est_bpm)
+                if math.isfinite(est_f) and 55.0 <= est_f <= 210.0:
+                    detected_bpm_raw = round(est_f, 2)
+        except Exception as exc:  # noqa: BLE001 - fall back cleanly to analyze_audio tempo
+            log.debug("song_to_dnb_flip drum_transcribe.estimate_tempo fallback: %s", exc)
         source_bpm = detected_bpm_raw if detected_bpm_raw >= 20.0 else float(target_bpm)
 
         # 1) DnB drums (quarter-note times clamped to dnb_bars).
@@ -1981,8 +1993,11 @@ def register(tools: ToolRegistrar) -> None:
         """
         from .. import kit_builder
 
-        is_new_project = bool(project_path) and isinstance(project_path, str) and not os.path.exists(os.path.expanduser(project_path))
-        project_path = _guard_optional_path(project_path, mode="write" if (commit or is_new_project) else "read", purpose="project")
+        project_path = _guard_optional_path(
+            project_path, mode="write" if commit else "read", purpose="project"
+        )
+        if project_path is not None and not commit and not Path(project_path).exists():
+            project_path = _guard_optional_path(project_path, mode="write", purpose="project")
         output_dir = _guard_optional_path(output_dir, mode="write", purpose="kit output directory")
         res = kit_builder.build_kit(
             style=style,

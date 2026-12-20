@@ -1275,11 +1275,11 @@ def _decode_vec_blob(raw: Any) -> list[float]:
         buf = bytes(raw)
         if len(buf) % 4 == 0 and len(buf) > 0:
             n = len(buf) // 4
-            return list(struct.unpack(f"<{n}f", buf))
-        return json.loads(buf.decode("utf-8"))
+            return [v if math.isfinite(v) else 0.0 for v in struct.unpack(f"<{n}f", buf)]
+        return [float(x) if math.isfinite(float(x)) else 0.0 for x in json.loads(buf.decode("utf-8"))]
     if isinstance(raw, str):
-        return [float(x) for x in json.loads(raw)]
-    return [float(x) for x in raw]
+        return [float(x) if math.isfinite(float(x)) else 0.0 for x in json.loads(raw)]
+    return [float(x) if math.isfinite(float(x)) else 0.0 for x in raw]
 
 
 class _TransformersClapProvider:
@@ -1381,34 +1381,68 @@ def _batch_dot_float32_blobs(
 ) -> list[float]:
     """Compute batch dot products ``M @ q`` over packed little-endian float32 BLOBs.
 
-    Uses NumPy ``np.frombuffer(..., dtype=np.float32)`` with subnormal flushing and
+    Validates exact byte length ``n * dim * 4`` and sanitizes non-finite (NaN/Inf)
+    and subnormal float32 values so corrupted DB BLOBs never propagate NaN/Inf into
+    scores or JSON output. Uses NumPy ``np.frombuffer(..., dtype="<f4")`` with
     ``np.errstate(all="ignore")`` (zero Apple Accelerate/BLAS warnings), falling back
     cleanly to pure-stdlib ``struct.unpack`` when NumPy is unavailable.
     """
     n = len(blobs)
     if n == 0:
         return []
+    if dim <= 0:
+        raise ValueError(f"dim must be positive, got {dim}")
+    expected_blob_bytes = dim * 4
+    expected_total_bytes = n * expected_blob_bytes
+    if len(query_vec) != dim:
+        raise ValueError(f"query_vec length {len(query_vec)} does not match dim {dim}")
     try:
         import numpy as np
 
         raw = b"".join(blobs)
+        if len(raw) != expected_total_bytes:
+            raise ValueError(
+                f"Invalid float32 BLOB batch length: expected {expected_total_bytes} bytes "
+                f"({n}x{dim}x4), got {len(raw)}"
+            )
         mat = np.frombuffer(memoryview(raw), dtype="<f4").reshape(n, dim)
         if mat.dtype != np.float32:
             mat = mat.astype(np.float32)
         q = np.asarray(query_vec, dtype=np.float32)
-        mat_safe = np.where(np.abs(mat) < np.float32(1e-30), np.float32(0.0), mat)
-        q_safe = np.where(np.abs(q) < np.float32(1e-30), np.float32(0.0), q)
         with np.errstate(all="ignore"):
+            mat_clean = np.nan_to_num(mat, nan=0.0, posinf=0.0, neginf=0.0)
+            mat_safe = np.where(np.abs(mat_clean) < np.float32(1e-30), np.float32(0.0), mat_clean)
+            q_clean = np.nan_to_num(q, nan=0.0, posinf=0.0, neginf=0.0)
+            q_safe = np.where(np.abs(q_clean) < np.float32(1e-30), np.float32(0.0), q_clean)
             dots = mat_safe @ q_safe
+            dots = np.nan_to_num(dots, nan=0.0, posinf=0.0, neginf=0.0)
         return dots.tolist()
     except ImportError:
         fmt = f"<{dim}f"
         unpack = struct.unpack
-        q_tup = tuple(float(x) for x in query_vec)
+        isfinite = math.isfinite
+        q_tup = tuple(float(x) if isfinite(float(x)) else 0.0 for x in query_vec)
         out: list[float] = []
+        total_len = 0
         for b in blobs:
+            blen = len(b)
+            total_len += blen
+            if blen != expected_blob_bytes:
+                raise ValueError(
+                    f"Invalid float32 BLOB length: expected {expected_blob_bytes} bytes, got {blen}"
+                )
             vec = unpack(fmt, b)
-            out.append(sum(x * y for x, y in zip(q_tup, vec)))
+            acc = 0.0
+            for x, y in zip(q_tup, vec):
+                if isfinite(y):
+                    prod = x * y
+                    if isfinite(prod):
+                        acc += prod
+            out.append(acc if isfinite(acc) else 0.0)
+        if total_len != expected_total_bytes:
+            raise ValueError(
+                f"Invalid float32 BLOB batch length: expected {expected_total_bytes} bytes, got {total_len}"
+            )
         return out
 
 
@@ -1769,7 +1803,16 @@ def index_samples(
 
 
 def _cosine(a: list[float], b: list[float]) -> float:
-    return sum(x * y for x, y in zip(a, b))
+    acc = 0.0
+    isfinite = math.isfinite
+    for x, y in zip(a, b):
+        fx = float(x)
+        fy = float(y)
+        if isfinite(fx) and isfinite(fy):
+            prod = fx * fy
+            if isfinite(prod):
+                acc += prod
+    return acc if isfinite(acc) else 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -2139,6 +2182,115 @@ def _compile_semantic_weights_indexed(sem_tokens: list[str]) -> tuple[tuple[int,
     return tuple((_PROFILE_INDEX[fn], w) for fn, w in compiled if fn in _PROFILE_INDEX)
 
 
+def _batch_sem_scores_hydrated_np(
+    hydrated_rows: list[tuple[Any, ...]],
+    sem_idx_weights: tuple[tuple[int, float], ...],
+    has_v2_cols: bool,
+) -> Any:
+    """Vectorized NumPy semantic score array over hydrated full metadata tuples.
+
+    Expected row layout matches ``base_cols [+ rolloff_hz, flatness, decay_ms]``:
+    ``(path, filename, folder, category, duration_sec, root_note, key_scale, bpm,
+       centroid_hz, crest_db, sub_ratio, low_mid_ratio, mid_ratio, high_ratio,
+       attack_ms, tonality, rms_dbfs, [rolloff_hz, flatness, decay_ms])``.
+    """
+    import numpy as np
+
+    n = len(hydrated_rows)
+    if n == 0 or not sem_idx_weights:
+        return np.zeros(n, dtype=np.float64)
+
+    if has_v2_cols:
+        mat = np.asarray(
+            [
+                (
+                    r[4], r[8], r[9], r[10], r[11], r[12], r[13], r[14], r[15],
+                    -1.0 if r[17] is None else r[17],
+                    -1.0 if r[18] is None else r[18],
+                    -1.0 if r[19] is None else r[19],
+                )
+                for r in hydrated_rows
+            ],
+            dtype=np.float64,
+        )
+        dur, centroid, crest, sub_r, lm_r, mid_r, hi_r, attack, tonal_raw, r_col, f_col, d_col = mat.T
+        rolloff = np.where(r_col >= 0.0, r_col, np.minimum(11000.0, centroid * 1.8))
+        flatness = np.where(
+            f_col >= 0.0,
+            np.clip(f_col, 0.0, 1.0),
+            np.clip((1.0 - tonal_raw) * (0.45 + 0.55 * (mid_r + hi_r)), 0.0, 1.0),
+        )
+        decay_ms = np.where(d_col >= 0.0, d_col, np.maximum(40.0, dur * 650.0))
+    else:
+        mat = np.asarray(
+            [(r[4], r[8], r[9], r[10], r[11], r[12], r[13], r[14], r[15]) for r in hydrated_rows],
+            dtype=np.float64,
+        )
+        dur, centroid, crest, sub_r, lm_r, mid_r, hi_r, attack, tonal_raw = mat.T
+        rolloff = np.minimum(11000.0, centroid * 1.8)
+        flatness = np.clip((1.0 - tonal_raw) * (0.45 + 0.55 * (mid_r + hi_r)), 0.0, 1.0)
+        decay_ms = np.maximum(40.0, dur * 650.0)
+
+    sub = np.minimum(1.0, sub_r / 0.65)
+    low_mid = np.minimum(1.0, lm_r / 0.55)
+    mid = np.minimum(1.0, mid_r / 0.55)
+    high = np.minimum(1.0, hi_r / 0.55)
+
+    bright = np.clip((np.log1p(np.maximum(0.0, centroid)) - _LOG1P_320) / _LOG1P_BRIGHT_SPAN, 0.0, 1.0)
+    dark = 1.0 - bright
+    u_ro = np.clip((rolloff - 3800.0) / 5000.0, 0.0, 1.0)
+    ultra_high = 0.5 * u_ro + 0.5 * np.minimum(1.0, hi_r / 0.60)
+    warm = np.clip((sub_r + lm_r + 0.55 * mid_r) * (1.0 - np.minimum(1.0, hi_r * 2.4)), 0.0, 1.0)
+    tonal = np.clip(tonal_raw * (1.0 - 0.55 * flatness), 0.0, 1.0)
+    noisy = np.clip(0.65 * flatness + 0.35 * (1.0 - tonal_raw), 0.0, 1.0)
+    clean = np.clip(tonal * (1.0 - flatness) * (1.0 - 0.35 * sub_r), 0.0, 1.0)
+    dusty = np.clip((0.65 * mid + 0.35 * (1.0 - high)) * (0.35 + 0.65 * noisy) * np.maximum(0.0, 1.0 - sub), 0.0, 1.0)
+
+    fast_attack = np.clip(1.0 - attack / 85.0, 0.0, 1.0)
+    slow_attack = np.clip((attack - 55.0) / 240.0, 0.0, 1.0)
+    punchy = np.minimum(1.0, crest / 15.0) * np.where(attack < 35.0, 1.0, np.maximum(0.15, 1.0 - attack / 220.0))
+    short = np.clip(1.0 - (dur - 0.12) / 0.85, 0.0, 1.0)
+    long_f = np.clip((dur - 0.60) / 1.60, 0.0, 1.0)
+    tight = np.clip(1.0 - (decay_ms - 60.0) / 360.0, 0.0, 1.0) * fast_attack
+    sustain = np.clip((decay_ms - 220.0) / 950.0, 0.0, 1.0)
+    dry = tight * (0.45 + 0.55 * np.minimum(1.0, crest / 14.0))
+    wet = sustain * (0.35 + 0.65 * slow_attack)
+    saturated = np.clip((1.0 - np.minimum(1.0, crest / 18.0)) * (1.0 - 0.35 * hi_r), 0.0, 1.0)
+
+    needed_idx = {idx for idx, _w in sem_idx_weights}
+    cols_map: dict[int, Any] = {
+        0: sub, 1: low_mid, 2: mid, 3: high, 4: bright, 5: dark, 6: ultra_high, 7: warm,
+        8: tonal, 9: noisy, 10: clean, 11: dusty, 12: fast_attack, 13: slow_attack,
+        14: punchy, 15: short, 16: long_f, 17: tight, 18: sustain, 19: dry, 20: wet, 21: saturated,
+    }
+    if needed_idx & {22, 23, 24, 25, 26, 27}:
+        cats = [str(r[3]).lower() for r in hydrated_rows]
+        if 22 in needed_idx:
+            b808 = np.fromiter((0.20 if c == "808" else 0.0 for c in cats), dtype=np.float64, count=n)
+            cols_map[22] = np.clip(0.38 * sub + 0.26 * sustain + 0.20 * tonal + 0.16 * (1.0 - short) - 0.25 * high + b808, 0.0, 1.2)
+        if 23 in needed_idx:
+            bkick = np.fromiter((0.20 if c == "kick" else 0.0 for c in cats), dtype=np.float64, count=n)
+            slm = np.minimum(1.0, (sub_r + lm_r) / 0.70)
+            cols_map[23] = np.clip(0.32 * slm + 0.26 * tight + 0.22 * short + 0.20 * fast_attack - 0.30 * sustain - 0.25 * high + bkick, 0.0, 1.2)
+        if 24 in needed_idx:
+            bhat = np.fromiter((0.20 if c == "hat" else 0.0 for c in cats), dtype=np.float64, count=n)
+            cols_map[24] = np.clip(0.48 * ultra_high + 0.27 * high + 0.15 * short + 0.10 * noisy - 0.30 * sub + bhat, 0.0, 1.2)
+        if 25 in needed_idx:
+            bsnr = np.fromiter((0.20 if c in ("snare", "clap") else 0.0 for c in cats), dtype=np.float64, count=n)
+            cols_map[25] = np.clip(0.32 * mid + 0.26 * noisy + 0.22 * short + 0.12 * fast_attack + 0.08 * (1.0 - ultra_high) - 0.30 * sub - 0.25 * ultra_high + bsnr, 0.0, 1.2)
+        if 26 in needed_idx:
+            bpad = np.fromiter((0.20 if c == "pad" else 0.0 for c in cats), dtype=np.float64, count=n)
+            cols_map[26] = np.clip(0.38 * slow_attack + 0.28 * long_f + 0.20 * sustain + 0.14 * tonal - 0.25 * short + bpad, 0.0, 1.2)
+        if 27 in needed_idx:
+            blead = np.fromiter((0.20 if c == "synth" else 0.0 for c in cats), dtype=np.float64, count=n)
+            cols_map[27] = np.clip(0.34 * clean + 0.26 * tonal + 0.20 * bright + 0.12 * fast_attack + 0.08 * (1.0 - slow_attack) - 0.30 * noisy - 0.25 * sub - 0.20 * slow_attack + blead, 0.0, 1.2)
+
+    acc = np.zeros(n, dtype=np.float64)
+    for idx, w in sem_idx_weights:
+        acc += w * cols_map[idx]
+    return acc
+
+
 def _batch_perceptual_scores_np(
     active_rows: list[tuple[tuple[Any, ...], float, str, str]],
     sem_idx_weights: tuple[tuple[int, float], ...],
@@ -2152,19 +2304,11 @@ def _batch_perceptual_scores_np(
     if n == 0:
         return ([] if sem_idx_weights else None), ([] if char_idx_weights else None)
 
-    mat = np.asarray(
-        [
-            (r[0][4], r[0][8], r[0][9], r[0][10], r[0][11], r[0][12], r[0][13], r[0][14], r[0][15])
-            for r in active_rows
-        ],
-        dtype=np.float64,
-    )
-    dur, centroid, crest, sub_r, lm_r, mid_r, hi_r, attack, tonal_raw = mat.T
-
     if has_v2_cols:
-        v2_mat = np.asarray(
+        mat = np.asarray(
             [
                 (
+                    r[0][4], r[0][8], r[0][9], r[0][10], r[0][11], r[0][12], r[0][13], r[0][14], r[0][15],
                     -1.0 if r[0][17] is None else r[0][17],
                     -1.0 if r[0][18] is None else r[0][18],
                     -1.0 if r[0][19] is None else r[0][19],
@@ -2173,7 +2317,7 @@ def _batch_perceptual_scores_np(
             ],
             dtype=np.float64,
         )
-        r_col, f_col, d_col = v2_mat.T
+        dur, centroid, crest, sub_r, lm_r, mid_r, hi_r, attack, tonal_raw, r_col, f_col, d_col = mat.T
         rolloff = np.where(r_col >= 0.0, r_col, np.minimum(11000.0, centroid * 1.8))
         flatness = np.where(
             f_col >= 0.0,
@@ -2182,6 +2326,14 @@ def _batch_perceptual_scores_np(
         )
         decay_ms = np.where(d_col >= 0.0, d_col, np.maximum(40.0, dur * 650.0))
     else:
+        mat = np.asarray(
+            [
+                (r[0][4], r[0][8], r[0][9], r[0][10], r[0][11], r[0][12], r[0][13], r[0][14], r[0][15])
+                for r in active_rows
+            ],
+            dtype=np.float64,
+        )
+        dur, centroid, crest, sub_r, lm_r, mid_r, hi_r, attack, tonal_raw = mat.T
         rolloff = np.minimum(11000.0, centroid * 1.8)
         flatness = np.clip((1.0 - tonal_raw) * (0.45 + 0.55 * (mid_r + hi_r)), 0.0, 1.0)
         decay_ms = np.maximum(40.0, dur * 650.0)
@@ -2570,14 +2722,35 @@ def search_samples(
             conn = _open_db(target_db, read_only=True)
             _inspect_and_fetch(conn)
 
-        # Narrow fast-path for pure `similar_to` vector queries (fetches ONLY tiny BLOB columns + rowid,
-        # computes batch M @ q, then hydrates full metadata solely for the top-K winners!).
+        # Check quickly whether CLAP embeddings actually exist before deciding fast-path eligibility.
+        has_clap_rows = False
+        if want_clap:
+            try:
+                has_clap_tbl = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='clap_embeddings'"
+                ).fetchone()
+                if has_clap_tbl:
+                    has_clap_rows = conn.execute("SELECT 1 FROM clap_embeddings LIMIT 1").fetchone() is not None
+            except sqlite3.Error:
+                has_clap_rows = False
+
+        # Narrow fast-path for `similar_to` (pure or combined with acoustic semantic `query`):
+        # fetches ONLY 3 tiny columns (rowid + float32 BLOBs), computes batch M @ q, then uses
+        # mathematically exact upper-bound pruning to hydrate full metadata solely for top-K
+        # candidates (avoiding scanning 20k TEXT/metadata columns on combined queries!).
+        narrow_sem_query = (
+            bool(q_words)
+            and semantic_mode in {"auto", "acoustic"}
+            and not lit_tokens
+            and bool(sem_tokens)
+            and not has_clap_rows
+        )
         if (
             anchor_vec_v1 is not None
             and anchor_vec_v2 is not None
             and has_vec_v2_blob
             and has_vec_blob
-            and not q_words
+            and (not q_words or narrow_sem_query)
             and not character
         ):
             expected_v2_bytes = FEATURE_VEC_V2_DIM * 4
@@ -2596,7 +2769,14 @@ def search_samples(
 
             def _extract_narrow_blobs(
                 n_rows: list[tuple[Any, ...]],
-            ) -> tuple[bool, bool, list[int], list[bytes | bytearray | memoryview], list[bytes | bytearray | memoryview], list[float]]:
+            ) -> tuple[
+                bool,
+                bool,
+                list[int],
+                list[bytes | bytearray | memoryview],
+                list[bytes | bytearray | memoryview],
+                list[float],
+            ]:
                 rowids_out: list[int] = []
                 v2_out: list[bytes | bytearray | memoryview] = []
                 v1_out: list[bytes | bytearray | memoryview] = []
@@ -2636,8 +2816,8 @@ def search_samples(
                     v1_out.append(b1)
                 return False, True, rowids_out, v2_out, v1_out, bpm_b_out
 
-            has_null_blob, all_valid_blobs, filt_rowids, v2_blobs_n, v1_blobs_n, bpm_bonuses = _extract_narrow_blobs(
-                narrow_rows
+            has_null_blob, all_valid_blobs, filt_rowids, v2_blobs_n, v1_blobs_n, bpm_bonuses = (
+                _extract_narrow_blobs(narrow_rows)
             )
             if has_null_blob and not backfill_attempted:
                 backfill_attempted = True
@@ -2657,11 +2837,12 @@ def search_samples(
 
             if all_valid_blobs:
                 total_m = len(filt_rowids)
+                fast_mode = "acoustic" if narrow_sem_query else semantic_mode
                 if total_m == 0:
                     return {
                         "ok": True,
                         "db_path": str(target_db),
-                        "search_mode": semantic_mode,
+                        "search_mode": fast_mode,
                         "total_matches": 0,
                         "returned": 0,
                         "results": [],
@@ -2669,54 +2850,162 @@ def search_samples(
 
                 dots2_n = _batch_dot_float32_blobs(v2_blobs_n, anchor_vec_v2, FEATURE_VEC_V2_DIM)
                 dots1_n = _batch_dot_float32_blobs(v1_blobs_n, anchor_vec_v1, len(anchor_vec_v1))
-
-                # Use NumPy argpartition for O(N) top-K candidate selection when N is large.
-                cand_scored: list[tuple[float, int, float]]
-                try:
-                    import numpy as np
-
-                    d2_arr = np.asarray(dots2_n, dtype=np.float64)
-                    d1_arr = np.asarray(dots1_n, dtype=np.float64)
-                    sim_arr = np.round(0.85 * d2_arr + 0.15 * d1_arr, 4)
-                    sc_arr = sim_arr * 2.0
-                    if bpm_bonuses:
-                        sc_arr = sc_arr + np.asarray(bpm_bonuses, dtype=np.float64) * 0.3
-                    k_cand = min(total_m, max(limit * 4, 64))
-                    if total_m > k_cand:
-                        part = np.argpartition(-sc_arr, k_cand - 1)[:k_cand]
-                        # Also include any exact score ties at the K-th boundary for deterministic tie-breaking.
-                        kth_score = float(np.partition(-sc_arr, min(limit, total_m) - 1)[min(limit, total_m) - 1])
-                        tie_idx = np.flatnonzero(sc_arr >= -kth_score - 1e-9)
-                        if len(tie_idx) <= max(limit * 8, 256):
-                            cand_indices = tie_idx.tolist()
-                        else:
-                            cand_indices = part.tolist()
-                    else:
-                        cand_indices = list(range(total_m))
-                    cand_scored = [
-                        (float(sc_arr[i]), filt_rowids[i], float(sim_arr[i]))
-                        for i in cand_indices
-                    ]
-                except ImportError:
-                    cand_scored = []
-                    for i, rid in enumerate(filt_rowids):
-                        sv = round(0.85 * dots2_n[i] + 0.15 * dots1_n[i], 4)
-                        bb = bpm_bonuses[i] if bpm_bonuses else 0.0
-                        cand_scored.append((sv * 2.0 + bb * 0.3, rid, sv))
-                    k_cand = min(total_m, max(limit * 4, 64))
-                    if total_m > k_cand:
-                        cand_scored = heapq.nsmallest(k_cand, cand_scored, key=lambda e: -e[0])
-
-                cand_rowids = [c[1] for c in cand_scored]
+                narrow_compiled_sem = _compile_semantic_weights_indexed(sem_tokens) if narrow_sem_query else ()
                 hydrate_cols = base_cols + (", rolloff_hz, flatness, decay_ms" if has_v2_cols else "")
-                ph = ",".join("?" * len(cand_rowids))
-                hydrated = {
-                    hr[0]: hr[1:]
-                    for hr in raw_cur.execute(
-                        f"SELECT rowid, {hydrate_cols} FROM samples WHERE rowid IN ({ph})",
-                        cand_rowids,
-                    ).fetchall()
-                }
+
+                def _hydrate_by_rowids(rids: list[int]) -> dict[int, tuple[Any, ...]]:
+                    out_h: dict[int, tuple[Any, ...]] = {}
+                    # Stay well under SQLite's 999 host-parameter limit per IN clause.
+                    for off in range(0, len(rids), 800):
+                        chunk = rids[off : off + 800]
+                        ph_c = ",".join("?" * len(chunk))
+                        for hr in raw_cur.execute(
+                            f"SELECT rowid, {hydrate_cols} FROM samples WHERE rowid IN ({ph_c})",
+                            chunk,
+                        ).fetchall():
+                            out_h[hr[0]] = hr[1:]
+                    return out_h
+
+                cand_scored: list[tuple[float, int, float]]
+                hydrated: dict[int, tuple[Any, ...]]
+                if narrow_compiled_sem:
+                    # Exact upper-bound pruning: every perceptual feature is in [0, 1] (category
+                    # cues 22..27 in [0, 1.2]), so `base + max_sem_bonus` strictly upper-bounds
+                    # every row's exact score. Hydrate top seed, compute exact K-th threshold,
+                    # then hydrate ONLY survivors whose upper bound can reach or tie K-th!
+                    max_sem_bonus = sum(
+                        w * (1.2 if idx >= 22 else 1.0) for idx, w in narrow_compiled_sem if w > 0.0
+                    ) * 0.6
+                    try:
+                        import numpy as np
+
+                        d2_arr = np.asarray(dots2_n, dtype=np.float64)
+                        d1_arr = np.asarray(dots1_n, dtype=np.float64)
+                        sim_arr = np.round(0.85 * d2_arr + 0.15 * d1_arr, 4)
+                        base_arr = sim_arr * 2.0
+                        if bpm_bonuses:
+                            base_arr = base_arr + np.asarray(bpm_bonuses, dtype=np.float64) * 0.3
+
+                        k_seed = min(total_m, max(limit * 8, 256))
+                        if total_m > k_seed:
+                            seed_idx = np.argpartition(-base_arr, k_seed - 1)[:k_seed].tolist()
+                        else:
+                            seed_idx = list(range(total_m))
+
+                        seed_rids = [filt_rowids[i] for i in seed_idx]
+                        hydrated = _hydrate_by_rowids(seed_rids)
+                        seed_valid_idx = [i for i in seed_idx if filt_rowids[i] in hydrated]
+                        seed_hrows = [hydrated[filt_rowids[i]] for i in seed_valid_idx]
+                        seed_sem = _batch_sem_scores_hydrated_np(seed_hrows, narrow_compiled_sem, has_v2_cols)
+                        seed_scores = np.asarray([base_arr[i] for i in seed_valid_idx], dtype=np.float64) + seed_sem * 0.6
+
+                        cand_scored = [
+                            (float(seed_scores[pos]), filt_rowids[i], float(sim_arr[i]))
+                            for pos, i in enumerate(seed_valid_idx)
+                        ]
+                        if total_m > k_seed and len(seed_scores) >= limit:
+                            kth_exact = -float(np.partition(-seed_scores, limit - 1)[limit - 1])
+                            seed_set = set(seed_idx)
+                            surv_all = np.flatnonzero(base_arr + max_sem_bonus >= kth_exact - 1e-9).tolist()
+                            extra_idx = [i for i in surv_all if i not in seed_set]
+                            if extra_idx:
+                                extra_rids = [filt_rowids[i] for i in extra_idx]
+                                extra_hyd = _hydrate_by_rowids(extra_rids)
+                                hydrated.update(extra_hyd)
+                                extra_valid_idx = [i for i in extra_idx if filt_rowids[i] in hydrated]
+                                if extra_valid_idx:
+                                    extra_hrows = [hydrated[filt_rowids[i]] for i in extra_valid_idx]
+                                    extra_sem = _batch_sem_scores_hydrated_np(
+                                        extra_hrows, narrow_compiled_sem, has_v2_cols
+                                    )
+                                    for pos, i in enumerate(extra_valid_idx):
+                                        cand_scored.append(
+                                            (
+                                                float(base_arr[i] + float(extra_sem[pos]) * 0.6),
+                                                filt_rowids[i],
+                                                float(sim_arr[i]),
+                                            )
+                                        )
+                    except ImportError:
+                        # Pure-stdlib exact branch-and-bound fallback.
+                        base_list = [
+                            (
+                                round(0.85 * dots2_n[i] + 0.15 * dots1_n[i], 4),
+                                bpm_bonuses[i] if bpm_bonuses else 0.0,
+                                i,
+                            )
+                            for i in range(total_m)
+                        ]
+                        base_list.sort(key=lambda t: -(t[0] * 2.0 + t[1] * 0.3))
+                        hydrated = {}
+                        cand_scored = []
+                        k_seed = min(total_m, max(limit * 8, 256))
+                        seed_slice = base_list[:k_seed]
+                        hydrated.update(_hydrate_by_rowids([filt_rowids[t[2]] for t in seed_slice]))
+
+                        def _score_py(sv: float, bb: float, rid_x: int) -> float:
+                            hr = hydrated[rid_x]
+                            prof_n = _perceptual_profile_tuple(
+                                hr[4], hr[8], hr[10], hr[11], hr[12], hr[13], hr[9], hr[14], hr[15], str(hr[3]).lower(),
+                                hr[17] if has_v2_cols else None,
+                                hr[18] if has_v2_cols else None,
+                                hr[19] if has_v2_cols else None,
+                            )
+                            sem_b = sum(w * prof_n[fi] for fi, w in narrow_compiled_sem) * 0.6
+                            return sv * 2.0 + bb * 0.3 + sem_b
+
+                        for sv, bb, idx_i in seed_slice:
+                            rid_i = filt_rowids[idx_i]
+                            if rid_i in hydrated:
+                                cand_scored.append((_score_py(sv, bb, rid_i), rid_i, sv))
+                        if total_m > k_seed and len(cand_scored) >= limit:
+                            kth_exact = heapq.nsmallest(limit, cand_scored, key=lambda e: -e[0])[-1][0]
+                            extra_slice = [
+                                t for t in base_list[k_seed:] if (t[0] * 2.0 + t[1] * 0.3 + max_sem_bonus) >= kth_exact - 1e-9
+                            ]
+                            if extra_slice:
+                                hydrated.update(_hydrate_by_rowids([filt_rowids[t[2]] for t in extra_slice]))
+                                for sv, bb, idx_i in extra_slice:
+                                    rid_i = filt_rowids[idx_i]
+                                    if rid_i in hydrated:
+                                        cand_scored.append((_score_py(sv, bb, rid_i), rid_i, sv))
+                else:
+                    # Pure `similar_to` (no semantic query): O(N) argpartition directly on similarity!
+                    try:
+                        import numpy as np
+
+                        d2_arr = np.asarray(dots2_n, dtype=np.float64)
+                        d1_arr = np.asarray(dots1_n, dtype=np.float64)
+                        sim_arr = np.round(0.85 * d2_arr + 0.15 * d1_arr, 4)
+                        sc_arr = sim_arr * 2.0
+                        if bpm_bonuses:
+                            sc_arr = sc_arr + np.asarray(bpm_bonuses, dtype=np.float64) * 0.3
+                        k_cand = min(total_m, max(limit * 4, 64))
+                        if total_m > k_cand:
+                            part = np.argpartition(-sc_arr, k_cand - 1)[:k_cand]
+                            kth_score = float(np.partition(-sc_arr, min(limit, total_m) - 1)[min(limit, total_m) - 1])
+                            tie_idx = np.flatnonzero(sc_arr >= -kth_score - 1e-9)
+                            if len(tie_idx) <= max(limit * 8, 256):
+                                cand_indices = tie_idx.tolist()
+                            else:
+                                cand_indices = part.tolist()
+                        else:
+                            cand_indices = list(range(total_m))
+                        cand_scored = [
+                            (float(sc_arr[i]), filt_rowids[i], float(sim_arr[i]))
+                            for i in cand_indices
+                        ]
+                    except ImportError:
+                        cand_scored = []
+                        for i, rid in enumerate(filt_rowids):
+                            sv = round(0.85 * dots2_n[i] + 0.15 * dots1_n[i], 4)
+                            bb = bpm_bonuses[i] if bpm_bonuses else 0.0
+                            cand_scored.append((sv * 2.0 + bb * 0.3, rid, sv))
+                        k_cand = min(total_m, max(limit * 4, 64))
+                        if total_m > k_cand:
+                            cand_scored = heapq.nsmallest(k_cand, cand_scored, key=lambda e: -e[0])
+                    hydrated = _hydrate_by_rowids([c[1] for c in cand_scored])
+
                 ranked_cands = [
                     (sc_val, hydrated[rid][1], rid, sim_val)
                     for sc_val, rid, sim_val in cand_scored
@@ -2753,22 +3042,34 @@ def search_samples(
                 return {
                     "ok": True,
                     "db_path": str(target_db),
-                    "search_mode": semantic_mode,
+                    "search_mode": fast_mode,
                     "total_matches": total_m,
                     "returned": len(fast_results),
                     "results": fast_results,
                 }
 
+        omit_json_vecs = False
         if anchor_vec_v1 is not None and not backfill_attempted and has_vec_v2_blob and has_vec_blob:
-            probe_null = conn.execute(
-                "SELECT 1 FROM samples WHERE (feature_vec_v2 IS NOT NULL AND feature_vec_v2_blob IS NULL) "
-                "OR (feature_vec IS NOT NULL AND feature_vec_blob IS NULL) LIMIT 1"
-            ).fetchone()
+            exp_v2_len = FEATURE_VEC_V2_DIM * 4
+            exp_v1_len = len(anchor_vec_v1) * 4
+            probe_sql = (
+                "SELECT 1 FROM samples WHERE "
+                "(feature_vec_v2 IS NOT NULL AND (feature_vec_v2_blob IS NULL OR length(feature_vec_v2_blob) != ?)) "
+                "OR (feature_vec IS NOT NULL AND (feature_vec_blob IS NULL OR length(feature_vec_blob) != ?)) "
+                "LIMIT 1"
+            )
+            probe_null = conn.execute(probe_sql, (exp_v2_len, exp_v1_len)).fetchone()
             if probe_null is not None:
                 conn.close()
-                _backfill_vec_blobs_best_effort(target_db)
+                backfilled = _backfill_vec_blobs_best_effort(target_db)
                 conn = _open_db(target_db, read_only=True)
                 _inspect_and_fetch(conn)
+                if backfilled:
+                    probe_null = conn.execute(probe_sql, (exp_v2_len, exp_v1_len)).fetchone()
+            # When zero NULL/mismatched BLOBs exist, omit redundant TEXT JSON columns
+            # (feature_vec, feature_vec_v2) so combined similar_to + query avoids allocating
+            # tens of thousands of unused JSON strings.
+            omit_json_vecs = probe_null is None
 
         select_cols = base_cols
         if has_v2_cols:
@@ -2779,13 +3080,14 @@ def search_samples(
         vec_v1_blob_idx: int | None = None
         vec_v2_blob_idx: int | None = None
         if anchor_vec_v1 is not None:
-            vec_v1_idx = col_cursor
-            select_cols += ", feature_vec"
-            col_cursor += 1
-            if has_vec_v2:
-                vec_v2_idx = col_cursor
-                select_cols += ", feature_vec_v2"
+            if not omit_json_vecs:
+                vec_v1_idx = col_cursor
+                select_cols += ", feature_vec"
                 col_cursor += 1
+                if has_vec_v2:
+                    vec_v2_idx = col_cursor
+                    select_cols += ", feature_vec_v2"
+                    col_cursor += 1
             if has_vec_v2_blob:
                 vec_v2_blob_idx = col_cursor
                 select_cols += ", feature_vec_v2_blob"
@@ -2822,34 +3124,37 @@ def search_samples(
         conn.close()
 
     need_haystack = bool(q_words) and (semantic_mode == "literal" or bool(lit_tokens) or not sem_tokens)
-    need_fn_hay = bool(q_words)
+    need_fn_hay = bool(q_words) and (need_haystack or anchor_vec_v1 is None)
 
     eligible: list[tuple[tuple[Any, ...], float, str, str]] = []
-    for row in rows:
-        if anchor_resolved and row[0] == anchor_resolved:
-            continue
-        bpm_bonus = 0.0
-        if bpm is not None:
-            rbpm = row[7]
-            if rbpm is None:
-                if require_bpm_match or str(row[3]).lower() == "loop":
-                    continue
-                bpm_bonus = 0.0
-            else:
-                best_diff = abs(rbpm - bpm)
-                if allow_half_double_bpm:
-                    d2 = abs(rbpm * 2.0 - bpm)
-                    d05 = abs(rbpm * 0.5 - bpm)
-                    if d2 < best_diff:
-                        best_diff = d2
-                    if d05 < best_diff:
-                        best_diff = d05
-                if best_diff > bpm_tolerance:
-                    continue
-                bpm_bonus = 0.5 + max(0.0, 1.0 - best_diff / max(1.0, bpm_tolerance))
-        fn_hay = f"{row[1]} {row[2]}".casefold() if need_fn_hay else ""
-        haystack = f"{fn_hay} {row[3]} {row[5] or ''}".casefold() if need_haystack else ""
-        eligible.append((row, bpm_bonus, haystack, fn_hay))
+    if bpm is None and not need_haystack and not need_fn_hay:
+        eligible = [(row, 0.0, "", "") for row in rows]
+    else:
+        for row in rows:
+            if anchor_resolved and row[0] == anchor_resolved:
+                continue
+            bpm_bonus = 0.0
+            if bpm is not None:
+                rbpm = row[7]
+                if rbpm is None:
+                    if require_bpm_match or str(row[3]).lower() == "loop":
+                        continue
+                    bpm_bonus = 0.0
+                else:
+                    best_diff = abs(rbpm - bpm)
+                    if allow_half_double_bpm:
+                        d2 = abs(rbpm * 2.0 - bpm)
+                        d05 = abs(rbpm * 0.5 - bpm)
+                        if d2 < best_diff:
+                            best_diff = d2
+                        if d05 < best_diff:
+                            best_diff = d05
+                    if best_diff > bpm_tolerance:
+                        continue
+                    bpm_bonus = 0.5 + max(0.0, 1.0 - best_diff / max(1.0, bpm_tolerance))
+            fn_hay = f"{row[1]} {row[2]}".casefold() if need_fn_hay else ""
+            haystack = f"{fn_hay} {row[3]} {row[5] or ''}".casefold() if need_haystack else ""
+            eligible.append((row, bpm_bonus, haystack, fn_hay))
 
     # Decide effective search strategy while preserving 100% literal precision on named packs.
     effective_mode = semantic_mode
@@ -2938,6 +3243,8 @@ def search_samples(
     # Batch float32 matrix dot-product M @ q for vector similarity (`similar_to`)!
     batch_v2_sim: list[float | None] | None = None
     batch_v1_sim: list[float | None] | None = None
+    all_v2_blob_hit = False
+    all_v1_blob_hit = False
     if anchor_vec_v1 is not None and n_active > 0:
         expected_v2_bytes = FEATURE_VEC_V2_DIM * 4
         expected_v1_bytes = len(anchor_vec_v1) * 4
@@ -2952,9 +3259,13 @@ def search_samples(
                     v2_pos.append(idx_a)
             if v2_blobs:
                 dots2 = _batch_dot_float32_blobs(v2_blobs, anchor_vec_v2, FEATURE_VEC_V2_DIM)
-                batch_v2_sim = [None] * n_active
-                for pos_i, dot_val in zip(v2_pos, dots2):
-                    batch_v2_sim[pos_i] = dot_val
+                if len(v2_blobs) == n_active:
+                    batch_v2_sim = dots2  # type: ignore[assignment]
+                    all_v2_blob_hit = True
+                else:
+                    batch_v2_sim = [None] * n_active
+                    for pos_i, dot_val in zip(v2_pos, dots2):
+                        batch_v2_sim[pos_i] = dot_val
 
         if vec_v1_blob_idx is not None:
             v1_blobs: list[bytes | bytearray | memoryview] = []
@@ -2966,9 +3277,13 @@ def search_samples(
                     v1_pos.append(idx_a)
             if v1_blobs:
                 dots1 = _batch_dot_float32_blobs(v1_blobs, anchor_vec_v1, len(anchor_vec_v1))
-                batch_v1_sim = [None] * n_active
-                for pos_i, dot_val in zip(v1_pos, dots1):
-                    batch_v1_sim[pos_i] = dot_val
+                if len(v1_blobs) == n_active:
+                    batch_v1_sim = dots1  # type: ignore[assignment]
+                    all_v1_blob_hit = True
+                else:
+                    batch_v1_sim = [None] * n_active
+                    for pos_i, dot_val in zip(v1_pos, dots1):
+                        batch_v1_sim[pos_i] = dot_val
 
     # Batch CLAP float32 BLOB dot-product when CLAP query vector is active.
     batch_clap_sim: dict[str, float] = {}
@@ -2993,6 +3308,7 @@ def search_samples(
     # upper-bound pruning avoids decoding 20k legacy JSON `feature_vec` strings while staying 100% mathematically exact!
     defer_v1_json = (
         anchor_vec_v1 is not None
+        and vec_v1_idx is not None
         and batch_v2_sim is not None
         and batch_v1_sim is None
         and n_active > max(limit * 4, 256)
@@ -3000,124 +3316,170 @@ def search_samples(
 
     ranked: list[tuple[float, str, tuple[Any, ...], float | None, float | None]] = []
     deferred_candidates: list[tuple[float, str, tuple[Any, ...], float, float, float | None]] = []
+    vectorized_sim_done = False
 
-    for idx_a, (row, bpm_bonus, _haystack, fn_hay) in enumerate(active_rows):
-        score = 1.0 + bpm_bonus
-        cat_lo = str(row[3]).lower()
-        prof_t: tuple[float, ...] | None = None
+    # Vectorized NumPy top-K fast path for combined `similar_to + query` when all BLOBs are valid.
+    if (
+        anchor_vec_v1 is not None
+        and all_v2_blob_hit
+        and all_v1_blob_hit
+        and batch_v2_sim is not None
+        and batch_v1_sim is not None
+        and clap_query_vec is None
+        and (not char_key or batch_char_scores is not None)
+        and (not (q_words and effective_mode != "literal" and compiled_sem_idx) or batch_sem_scores is not None)
+        and n_active >= 64
+    ):
+        try:
+            import numpy as np
 
-        # Hybrid acoustic-semantic + literal filename bonus + optional CLAP cosine similarity.
-        sem_score: float | None = None
-        clap_sim: float | None = None
-        if q_words and effective_mode != "literal":
-            literal_hits = sum(1 for w in raw_words if w in fn_hay)
-            cat_hit = 1 if cat_lo in raw_cat_syns else 0
-            cat_bonus = 0.60 if (query_implied_cat and cat_lo == query_implied_cat) else (0.18 * cat_hit)
-            filename_bonus = (0.55 * literal_hits * inv_raw_len) + cat_bonus
-            if compiled_sem_idx:
-                if batch_sem_scores is not None:
-                    sem_score = batch_sem_scores[idx_a]
-                else:
-                    prof_t = _perceptual_profile_tuple(
-                        row[4], row[8], row[10], row[11], row[12], row[13], row[9], row[14], row[15], cat_lo,
-                        row[17] if has_v2_cols else None,
-                        row[18] if has_v2_cols else None,
-                        row[19] if has_v2_cols else None,
-                    )
-                    sem_score = sum(w * prof_t[fi] for fi, w in compiled_sem_idx)
-                # Relevance floor: exclude clearly unrelated samples from polluting query tails.
-                if similar_to is None and clap_query_vec is None:
-                    if query_implied_cat is not None:
-                        if cat_lo != query_implied_cat and literal_hits == 0:
-                            floor = 0.50 if has_implied_cat_matches else 0.32
-                            if sem_score < floor:
-                                continue
-                    elif effective_mode in ("acoustic", "hybrid") and literal_hits == 0 and cat_hit == 0:
-                        if sem_score < 0.18:
-                            continue
-                score += sem_score * 2.4 + filename_bonus
+            d2_arr = np.asarray(batch_v2_sim, dtype=np.float64)
+            d1_arr = np.asarray(batch_v1_sim, dtype=np.float64)
+            sim_arr = np.round(0.85 * d2_arr + 0.15 * d1_arr, 4)
+            sc_arr = sim_arr * 2.0
+            if bpm is not None:
+                sc_arr = sc_arr + np.fromiter((it[1] for it in active_rows), dtype=np.float64, count=n_active) * 0.3
+            if batch_sem_scores is not None:
+                sc_arr = sc_arr + np.asarray(batch_sem_scores, dtype=np.float64) * 0.6
+            if batch_char_scores is not None:
+                sc_arr = sc_arr + np.asarray(batch_char_scores, dtype=np.float64) * 1.5
+            k_cand = min(n_active, max(limit * 4, 64))
+            if n_active > k_cand:
+                part = np.argpartition(-sc_arr, k_cand - 1)[:k_cand]
+                kth_neg = float(np.partition(-sc_arr, min(limit, n_active) - 1)[min(limit, n_active) - 1])
+                tie_idx = np.flatnonzero(sc_arr >= -kth_neg - 1e-9)
+                cand_indices = tie_idx.tolist() if len(tie_idx) <= max(limit * 8, 256) else part.tolist()
             else:
-                if (
-                    query_implied_cat is not None
-                    and similar_to is None
-                    and clap_query_vec is None
-                    and cat_lo != query_implied_cat
-                    and literal_hits == 0
-                ):
-                    continue
-                score += filename_bonus
-            if clap_query_vec is not None:
-                cs = batch_clap_sim.get(row[0])
-                if cs is not None:
-                    clap_sim = cs
-                    score += clap_sim * clap_weight
-        elif q_words:
-            exact_hits = sum(1 for w in q_words if w in fn_hay)
-            score += 0.35 * (exact_hits * inv_q_len)
+                cand_indices = list(range(n_active))
+            ranked = [
+                (float(sc_arr[ci]), active_rows[ci][0][1], active_rows[ci][0], float(sim_arr[ci]), None)
+                for ci in cand_indices
+            ]
+            total_matches = n_active
+            vectorized_sim_done = True
+        except ImportError:
+            vectorized_sim_done = False
 
-        char_bonus = 0.0
-        if char_key:
-            if char_key == "dark":
-                c_sc = max(0.0, 1.0 - row[8] / 3500.0)
-            elif char_key == "bright":
-                c_sc = min(1.0, row[8] / 5000.0)
-            elif char_key == "punchy":
-                c_sc = min(1.0, row[9] / 16.0) * (1.0 if row[14] < 35.0 else 0.5)
-            elif char_key == "subby":
-                c_sc = min(1.0, row[10] * 2.2)
-            elif char_key == "short":
-                c_sc = max(0.0, 1.0 - row[4] / 1.0)
-            elif char_key == "long":
-                c_sc = min(1.0, row[4] / 4.0)
-            elif char_key == "tonal":
-                c_sc = float(row[15])
-            elif char_compiled_idx:
-                if batch_char_scores is not None:
-                    c_sc = batch_char_scores[idx_a]
-                else:
-                    if prof_t is None:
+    if not vectorized_sim_done:
+        for idx_a, (row, bpm_bonus, _haystack, fn_hay) in enumerate(active_rows):
+            score = 1.0 + bpm_bonus
+            cat_lo = str(row[3]).lower()
+            prof_t: tuple[float, ...] | None = None
+
+            # Hybrid acoustic-semantic + literal filename bonus + optional CLAP cosine similarity.
+            sem_score: float | None = None
+            clap_sim: float | None = None
+            if q_words and effective_mode != "literal":
+                literal_hits = sum(1 for w in raw_words if w in fn_hay)
+                cat_hit = 1 if cat_lo in raw_cat_syns else 0
+                cat_bonus = 0.60 if (query_implied_cat and cat_lo == query_implied_cat) else (0.18 * cat_hit)
+                filename_bonus = (0.55 * literal_hits * inv_raw_len) + cat_bonus
+                if compiled_sem_idx:
+                    if batch_sem_scores is not None:
+                        sem_score = batch_sem_scores[idx_a]
+                    else:
                         prof_t = _perceptual_profile_tuple(
                             row[4], row[8], row[10], row[11], row[12], row[13], row[9], row[14], row[15], cat_lo,
                             row[17] if has_v2_cols else None,
                             row[18] if has_v2_cols else None,
                             row[19] if has_v2_cols else None,
                         )
-                    c_sc = max(0.0, sum(w * prof_t[fi] for fi, w in char_compiled_idx))
+                        sem_score = sum(w * prof_t[fi] for fi, w in compiled_sem_idx)
+                    # Relevance floor: exclude clearly unrelated samples from polluting query tails.
+                    if similar_to is None and clap_query_vec is None:
+                        if query_implied_cat is not None:
+                            if cat_lo != query_implied_cat and literal_hits == 0:
+                                floor = 0.50 if has_implied_cat_matches else 0.32
+                                if sem_score < floor:
+                                    continue
+                        elif effective_mode in ("acoustic", "hybrid") and literal_hits == 0 and cat_hit == 0:
+                            if sem_score < 0.18:
+                                continue
+                    score += sem_score * 2.4 + filename_bonus
+                else:
+                    if (
+                        query_implied_cat is not None
+                        and similar_to is None
+                        and clap_query_vec is None
+                        and cat_lo != query_implied_cat
+                        and literal_hits == 0
+                    ):
+                        continue
+                    score += filename_bonus
+                if clap_query_vec is not None:
+                    cs = batch_clap_sim.get(row[0])
+                    if cs is not None:
+                        clap_sim = cs
+                        score += clap_sim * clap_weight
+            elif q_words:
+                exact_hits = sum(1 for w in q_words if w in fn_hay)
+                score += 0.35 * (exact_hits * inv_q_len)
+
+            char_bonus = 0.0
+            if char_key:
+                if char_key == "dark":
+                    c_sc = max(0.0, 1.0 - row[8] / 3500.0)
+                elif char_key == "bright":
+                    c_sc = min(1.0, row[8] / 5000.0)
+                elif char_key == "punchy":
+                    c_sc = min(1.0, row[9] / 16.0) * (1.0 if row[14] < 35.0 else 0.5)
+                elif char_key == "subby":
+                    c_sc = min(1.0, row[10] * 2.2)
+                elif char_key == "short":
+                    c_sc = max(0.0, 1.0 - row[4] / 1.0)
+                elif char_key == "long":
+                    c_sc = min(1.0, row[4] / 4.0)
+                elif char_key == "tonal":
+                    c_sc = float(row[15])
+                elif char_compiled_idx:
+                    if batch_char_scores is not None:
+                        c_sc = batch_char_scores[idx_a]
+                    else:
+                        if prof_t is None:
+                            prof_t = _perceptual_profile_tuple(
+                                row[4], row[8], row[10], row[11], row[12], row[13], row[9], row[14], row[15], cat_lo,
+                                row[17] if has_v2_cols else None,
+                                row[18] if has_v2_cols else None,
+                                row[19] if has_v2_cols else None,
+                            )
+                        c_sc = max(0.0, sum(w * prof_t[fi] for fi, w in char_compiled_idx))
+                else:
+                    c_sc = 0.0
+                char_bonus = c_sc * 1.5
+
+            sim: float | None = None
+            if anchor_vec_v1 is not None:
+                v2_sim = batch_v2_sim[idx_a] if batch_v2_sim is not None else None
+                v1_sim = batch_v1_sim[idx_a] if batch_v1_sim is not None else None
+                base_extra = bpm_bonus * 0.3 + (sem_score * 0.6 if sem_score is not None else 0.0) + char_bonus
+
+                if defer_v1_json and v2_sim is not None and v1_sim is None:
+                    upper_score = (0.85 * v2_sim + 0.15) * 2.0 + base_extra
+                    deferred_candidates.append((upper_score, row[1], row, v2_sim, base_extra, clap_sim))
+                    continue
+
+                if v1_sim is None:
+                    if vec_v1_idx is not None and row[vec_v1_idx]:
+                        v1_sim = _cosine(anchor_vec_v1, json.loads(row[vec_v1_idx]))
+                    else:
+                        v1_sim = 0.0
+                if v2_sim is None and vec_v2_idx is not None and anchor_vec_v2 is not None:
+                    raw_v2 = row[vec_v2_idx]
+                    if raw_v2:
+                        v2_vec = json.loads(raw_v2) if isinstance(raw_v2, str) else list(raw_v2)
+                        if len(v2_vec) == len(anchor_vec_v2):
+                            v2_sim = _cosine(anchor_vec_v2, v2_vec)
+                if v2_sim is not None:
+                    sim = round(0.85 * v2_sim + 0.15 * v1_sim, 4)
+                else:
+                    sim = round(v1_sim, 4)
+                score = sim * 2.0 + base_extra
             else:
-                c_sc = 0.0
-            char_bonus = c_sc * 1.5
+                score += char_bonus
 
-        sim: float | None = None
-        if anchor_vec_v1 is not None:
-            v2_sim = batch_v2_sim[idx_a] if batch_v2_sim is not None else None
-            v1_sim = batch_v1_sim[idx_a] if batch_v1_sim is not None else None
-            base_extra = bpm_bonus * 0.3 + (sem_score * 0.6 if sem_score is not None else 0.0) + char_bonus
+            ranked.append((score, row[1], row, sim, clap_sim))
 
-            if defer_v1_json and v2_sim is not None and v1_sim is None:
-                upper_score = (0.85 * v2_sim + 0.15) * 2.0 + base_extra
-                deferred_candidates.append((upper_score, row[1], row, v2_sim, base_extra, clap_sim))
-                continue
-
-            if v1_sim is None:
-                assert vec_v1_idx is not None
-                v1_sim = _cosine(anchor_vec_v1, json.loads(row[vec_v1_idx]))
-            if v2_sim is None and vec_v2_idx is not None and anchor_vec_v2 is not None:
-                raw_v2 = row[vec_v2_idx]
-                if raw_v2:
-                    v2_vec = json.loads(raw_v2) if isinstance(raw_v2, str) else list(raw_v2)
-                    if len(v2_vec) == len(anchor_vec_v2):
-                        v2_sim = _cosine(anchor_vec_v2, v2_vec)
-            if v2_sim is not None:
-                sim = round(0.85 * v2_sim + 0.15 * v1_sim, 4)
-            else:
-                sim = round(v1_sim, 4)
-            score = sim * 2.0 + base_extra
-        else:
-            score += char_bonus
-
-        ranked.append((score, row[1], row, sim, clap_sim))
-
-    total_matches = len(ranked) + len(deferred_candidates)
+        total_matches = len(ranked) + len(deferred_candidates)
     if deferred_candidates:
         assert anchor_vec_v1 is not None and vec_v1_idx is not None
         deferred_candidates.sort(key=lambda e: (-e[0], e[1]))

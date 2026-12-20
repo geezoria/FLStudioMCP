@@ -225,13 +225,17 @@ def _detect_reattack_splits(
     *,
     sr: int,
     hop_length: int,
-    min_note_sec: float,
+    min_note_sec: float = 0.08,
+    max_breath_sec: float = 0.14,
+    midi_seq=None,
+    semitone_tolerance: float = 0.65,
 ) -> dict[int, int]:
     """Find internal RMS-dip / spectral-flux re-attack split points on the frame grid.
 
     Returns `{new_note_start_frame: prev_note_end_frame}` so repeated-pitch hooks
-    (e.g. A4×4 with 40–60 ms breath dips or soft legato re-attacks) split accurately
-    without false-triggering on steady-amplitude ±25c vibrato.
+    (e.g. A4×4 with 40–60 ms breath dips or shallow `-4` to `-5.7 dB` legato re-attacks)
+    split accurately without swallowing sustained `-12 dB` soft passages (`<= max_breath_sec`)
+    or false-triggering on `±40c` vibrato.
     """
     import numpy as np
 
@@ -247,6 +251,7 @@ def _detect_reattack_splits(
 
     frame_sec = hop_length / float(sr)
     min_gap_frames = max(2, int(round(min_note_sec / frame_sec)))
+    max_breath_frames = max(3, int(round(max_breath_sec / frame_sec)))
     lookback = max(4, int(round(0.22 / frame_sec)))
     lookahead = max(3, int(round(0.14 / frame_sec)))
 
@@ -265,22 +270,45 @@ def _detect_reattack_splits(
 
     candidates: list[tuple[int, int]] = []  # (prev_end, next_start)
 
-    # Case A: clear RMS valley (>= ~5 dB dip) followed by a sharp re-attack rebound.
+    # Case A: clear RMS valley (deep breath dip <= 0.58 or pitch-stable shallow legato dip <= 0.66)
+    # followed by a clean re-attack rebound, capped to `max_breath_frames` (<= 140 ms).
     i = 2
     while i < n - 2:
         # Local valley check (allows flat valley bottoms).
         if rms[i] <= rms[i - 1] and rms[i] <= rms[i + 1]:
             pre_lo = max(0, i - lookback)
             recent_peak = float(np.max(rms[pre_lo:i])) if i > pre_lo else 0.0
-            if recent_peak >= 0.25 * global_ref and rms[i] <= 0.58 * recent_peak:
-                # Find the extent of the valley bottom and the subsequent re-attack peak.
+            if recent_peak >= 0.20 * global_ref and rms[i] <= 0.66 * recent_peak:
+                v_val = float(rms[i])
+                is_shallow = v_val > 0.58 * recent_peak
+                if is_shallow:
+                    # Shallow legato dip (-3.6 to -4.7 dB): require a strict ±2-frame local minimum.
+                    loc_lo = max(0, i - 2)
+                    loc_hi = min(n, i + 3)
+                    loc_seg = rms[loc_lo:loc_hi]
+                    if v_val > float(np.min(loc_seg)) + 1e-9 or v_val >= float(np.max(loc_seg)):
+                        i += 1
+                        continue
+
+                # Find the extent of the valley bottom, capped at `max_breath_frames` (<= 140 ms)
+                # so sustained soft passages (-12 dB) are never walked across as a breath gap.
                 v_end = i
-                floor_thresh = max(rms[i] * 1.35, 0.16 * recent_peak)
+                floor_thresh = max(
+                    min(v_val * 1.35, v_val + 0.30 * max(0.0, recent_peak - v_val)),
+                    0.16 * recent_peak,
+                )
                 while v_end + 1 < n and rms[v_end + 1] <= floor_thresh:
                     v_end += 1
+                    if v_end - i > max_breath_frames:
+                        break
                 v_start = i
                 while v_start > pre_lo and rms[v_start - 1] <= floor_thresh:
                     v_start -= 1
+                    if v_end - v_start > max_breath_frames:
+                        break
+                if (v_end - v_start) > max_breath_frames:
+                    i += 1
+                    continue
 
                 post_hi = min(n, v_end + 1 + lookahead)
                 if post_hi > v_end + 1:
@@ -288,11 +316,33 @@ def _detect_reattack_splits(
                     rel_pk = int(np.argmax(post_seg))
                     pk_frame = v_end + 1 + rel_pk
                     pk_val = float(rms[pk_frame])
-                    v_val = float(rms[i])
-                    if (
-                        pk_val >= max(1.55 * max(v_val, 1e-6), 0.25 * global_ref)
+                    rebound_ok = (
+                        pk_val >= max(1.36 * max(v_val, 1e-6), 0.85 * recent_peak, 0.25 * global_ref)
+                        and (pk_val - v_val) >= 0.18 * recent_peak
+                        if is_shallow
+                        else pk_val >= max(1.45 * max(v_val, 1e-6), 0.20 * global_ref)
                         and (pk_val - v_val) >= 0.16 * recent_peak
-                    ):
+                    )
+                    if rebound_ok and is_shallow and midi_seq is not None:
+                        # Pitch-stability guard: reject shallow AM ripples during ±40c vibrato
+                        # while passing steady repeated-pitch legato notes.
+                        w_lo = max(0, v_start - lookback)
+                        w_hi = min(n, pk_frame + 3)
+                        pre_p = midi_seq[w_lo:v_start]
+                        pre_p = pre_p[~np.isnan(pre_p)]
+                        post_p = midi_seq[v_end + 1 : w_hi]
+                        post_p = post_p[~np.isnan(post_p)]
+                        win_p = midi_seq[w_lo:w_hi]
+                        win_p = win_p[~np.isnan(win_p)]
+                        if pre_p.size >= 2 and post_p.size >= 2:
+                            if abs(float(np.median(pre_p)) - float(np.median(post_p))) > semitone_tolerance:
+                                rebound_ok = False
+                        if rebound_ok and win_p.size >= 5:
+                            p_std = float(np.std(win_p))
+                            p_span = float(np.percentile(win_p, 90) - np.percentile(win_p, 10))
+                            if p_std > 0.11 or p_span > 0.30:
+                                rebound_ok = False
+                    if rebound_ok:
                         # New note onset is the first frame rising cleanly out of the valley.
                         rise_thresh = v_val + 0.25 * (pk_val - v_val)
                         next_start = v_end + 1
@@ -321,6 +371,14 @@ def _detect_reattack_splits(
         p_hi = min(n, k + 5)
         pk_val = float(np.max(rms[k:p_hi])) if p_hi > k else 0.0
         if v_val <= 0.72 * recent_peak and pk_val >= 1.25 * max(v_val, 1e-6) and pk_val >= 0.25 * global_ref:
+            if v_val > 0.58 * recent_peak and midi_seq is not None:
+                w_lo = max(0, v_idx - lookback)
+                w_hi = min(n, p_hi)
+                win_p = midi_seq[w_lo:w_hi]
+                win_p = win_p[~np.isnan(win_p)]
+                if win_p.size >= 5:
+                    if float(np.std(win_p)) > 0.11 or float(np.percentile(win_p, 90) - np.percentile(win_p, 10)) > 0.30:
+                        continue
             candidates.append((v_idx, k))
 
     # Sort and enforce minimum refractory spacing between re-attack splits.
@@ -367,7 +425,9 @@ def transcribe_monophonic(
     y = np.where(np.abs(y) < 1e-30, 0.0, y)
 
     # Normalise (soft) — loud hums vs. quiet hums should transcribe the same.
-    peak = float(np.max(np.abs(y))) or 1e-9
+    peak = float(np.max(np.abs(y))) if y.size else 0.0
+    if peak < 1e-5:
+        return []
     y = (y / peak * 0.95).astype(np.float32)
     y = np.where(np.abs(y) < 1e-30, 0.0, y)
 
@@ -411,10 +471,6 @@ def transcribe_monophonic(
     rms_ref = float(np.percentile(nonzero_rms, 85)) if nonzero_rms.size else 0.0
     silence_rms_gate = 0.08 * rms_ref
 
-    reattack_splits = _detect_reattack_splits(
-        rms, onset_env, sr=sr, hop_length=hop_length, min_note_sec=min_note_sec
-    )
-
     # Median-smooth the pitch sequence in MIDI space to suppress vibrato spikes.
     # Also mark silent breath-dip frames as unvoiced so pyin's 93 ms window doesn't
     # smear across 40–60 ms breath gaps.
@@ -423,6 +479,16 @@ def transcribe_monophonic(
         if voiced_flag[i] and not math.isnan(p) and p > 0 and rms[i] >= silence_rms_gate:
             midi_seq[i] = _f0_to_midi(float(p))
     midi_smooth = _nan_median_filter(midi_seq, window=max(1, median_window))
+
+    reattack_splits = _detect_reattack_splits(
+        rms,
+        onset_env,
+        sr=sr,
+        hop_length=hop_length,
+        min_note_sec=min_note_sec,
+        midi_seq=midi_seq,
+        semitone_tolerance=semitone_tolerance,
+    )
 
     # Segment into notes with hysteresis: a pitch change only splits the current
     # note if it persists for >= hysteresis_sec. Candidate frames are buffered
@@ -474,12 +540,39 @@ def transcribe_monophonic(
                 and i in reattack_splits
                 and (i - cur_start) >= min_note_frames
             ):
-                prev_end = max(cur_start + 1, min(i, reattack_splits[i]))
-                # Keep only pitches before prev_end so the valley doesn't skew outgoing pitch.
-                keep_n = max(1, prev_end - cur_start)
-                if len(cur_pitches) > keep_n:
-                    cur_pitches = cur_pitches[:keep_n]
-                    cur_confs = cur_confs[:keep_n]
+                v_start = max(0, min(i, reattack_splits[i]))
+                allow_valley_truncation = True
+                if v_start < i:
+                    valley_voiced_pitches = [
+                        float(midi_smooth[f])
+                        for f in range(v_start, i)
+                        if not math.isnan(midi_smooth[f]) and rms[f] >= silence_rms_gate
+                    ]
+                    # Refuse valley truncation when [v_start, next_start] is a real soft voiced
+                    # passage (>= min_note_sec above silence_rms_gate) OR shifts pitch by
+                    # > semitone_tolerance, so soft passages are preserved instead of swallowed.
+                    if len(valley_voiced_pitches) >= min_note_frames:
+                        allow_valley_truncation = False
+                    elif valley_voiced_pitches:
+                        pre_count = max(0, v_start - cur_start)
+                        ref_pool = cur_pitches[:pre_count] if pre_count > 0 else cur_pitches
+                        if ref_pool:
+                            ref_med = float(np.median(ref_pool))
+                            valley_med = float(np.median(valley_voiced_pitches))
+                            if abs(valley_med - ref_med) > semitone_tolerance:
+                                allow_valley_truncation = False
+                        if allow_valley_truncation and v_start <= cur_start:
+                            allow_valley_truncation = False
+
+                if allow_valley_truncation:
+                    prev_end = max(cur_start + 1, min(i, v_start))
+                    # Keep only pitches before prev_end so the valley doesn't skew outgoing pitch.
+                    keep_n = max(1, prev_end - cur_start)
+                    if len(cur_pitches) > keep_n:
+                        cur_pitches = cur_pitches[:keep_n]
+                        cur_confs = cur_confs[:keep_n]
+                else:
+                    prev_end = i
                 _flush(prev_end)
                 cur_start = i
                 cur_pitches = [m]

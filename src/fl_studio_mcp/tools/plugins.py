@@ -607,6 +607,8 @@ def _compact_patch_mine_row(row: dict[str, Any]) -> dict[str, Any]:
         "name": row.get("name"),
         "source_path": row.get("source_path"),
     }
+    if row.get("source_version") is not None:
+        out["source_version"] = row["source_version"]
     if row.get("role_tags"):
         out["role_tags"] = row["role_tags"]
     if row.get("kind") == "mixer" or row.get("slot_count") or slot_names:
@@ -1812,10 +1814,14 @@ def register(tools: ToolRegistrar) -> None:
         from .. import patch_mine
 
         res = patch_mine.search_patches(query, kind=kind, plugin=plugin, role=role, limit=max(1, int(limit)))
-        if include_slots_detail or not isinstance(res, dict) or not isinstance(res.get("results"), list):
+        if not isinstance(res, dict) or not isinstance(res.get("results"), list):
             return res
+        handoff_hint = 'Pass {"patch_id": row["id"]} in flp_build channels[] or mixer_chains to graft directly.'
+        if include_slots_detail:
+            return {**res, "handoff_hint": handoff_hint}
         return {
             **res,
+            "handoff_hint": handoff_hint,
             "results": [_compact_patch_mine_row(r) if isinstance(r, dict) else r for r in res["results"]],
         }
 
