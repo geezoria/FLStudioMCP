@@ -657,73 +657,182 @@ def _build_chord_template_matrix() -> tuple[Any, list[tuple[int, str, str, tuple
     return np.stack(rows, axis=0), meta
 
 
-def _window_chroma_stereo(seg_stereo: Any, sr: int) -> tuple[Any, Any]:
-    """Compute register-weighted stereo 12-bin chroma `(chord_chroma, bass_chroma)` over 55-2200 Hz.
+def _window_chroma_stereo(seg_stereo: Any, sr: int | float) -> tuple[Any, Any]:
+    """Compute high-resolution stereo 12-bin chroma `(chord_chroma, bass_chroma)` over 40-2200 Hz.
 
-    Weights mid-register harmonic chroma (`130-900 Hz`) heavily over melody/overtone
-    frequencies (`> 900 Hz`) and uses low-frequency-emphasized `55-240 Hz` bass chroma
-    so extended 9th chords and melody-topped progressions transcribe accurately.
+    Decimates audio to `<= 11025 Hz` (anti-aliased `resample_poly`) and runs a Blackman-windowed
+    `n_fft=8192` STFT (`df <= 1.35 Hz/bin`) with COLA edge padding, quadratic log-power peak
+    interpolation, and fundamental-aware 3rd/5th-harmonic overtone subtraction so low-octave
+    bass roots (`E1-B2`) never alias into adjacent semitones at 44.1/48 kHz and rich
+    piano/pad harmonics never turn dominant 7th chords (e.g. `C#7`) into `maj7` or `9`.
     """
-    np, _ = _require_dsp()
-    n = seg_stereo.shape[0]
-    n_fft = min(4096, 1 << max(8, (min(n, 4096) - 1).bit_length()))
-    hop = max(256, n_fft // 4)
-    win = np.hanning(n_fft)
-    freqs = np.fft.rfftfreq(n_fft, d=1.0 / sr)
-    mask_full = (freqs >= 55.0) & (freqs <= min(2200.0, 0.48 * sr))
-    mask_bass = (freqs >= 55.0) & (freqs <= 240.0)
+    np, signal = _require_dsp()
+    n_orig = seg_stereo.shape[0]
+    if sr > 11025:
+        decim = int(math.ceil(sr / 11025.0))
+        if n_orig >= decim * 16:
+            seg = signal.resample_poly(seg_stereo, 1, decim, axis=0)
+            eff_sr = float(sr) / float(decim)
+        else:
+            seg = np.asarray(seg_stereo, dtype=np.float64)
+            eff_sr = float(sr)
+    else:
+        seg = np.asarray(seg_stereo, dtype=np.float64)
+        eff_sr = float(sr)
+    seg = np.where(np.abs(seg) < 1e-30, 0.0, seg)
 
-    if not np.any(mask_full):
+    n = seg.shape[0]
+    if n < 32 or eff_sr < 1000.0:
         return np.zeros(12, dtype=np.float64), np.zeros(12, dtype=np.float64)
 
-    # Sum power spectra incoherently across L and R so wide/phase-inverted pads never cancel!
-    pwr_acc = np.zeros(len(freqs), dtype=np.float64)
-    n_frames = max(1, 1 + max(0, (n - n_fft) // hop))
-    for fi in range(n_frames):
-        s0 = fi * hop
-        chunk = seg_stereo[s0 : s0 + n_fft]
-        if chunk.shape[0] < n_fft:
-            chunk = np.pad(chunk, ((0, n_fft - chunk.shape[0]), (0, 0)))
-        spec_l = np.fft.rfft(chunk[:, 0] * win)
-        spec_r = np.fft.rfft(chunk[:, 1] * win)
-        pwr_acc += (spec_l.real ** 2 + spec_l.imag ** 2) + (spec_r.real ** 2 + spec_r.imag ** 2)
-    pwr_acc /= float(n_frames)
+    win_len = min(n, 4096) if n < 8192 else min(n, 6144)
+    n_fft = 8192
+    while n_fft < win_len:
+        n_fft *= 2
+    hop = max(256, win_len // 4)
+    win = np.blackman(win_len)
+    win_norm = float(np.sum(win)) or 1.0
+    freqs = np.fft.rfftfreq(n_fft, d=1.0 / eff_sr)
+    df = eff_sr / float(n_fft)
 
-    def _fold(mask: Any, *, register_weights: Any | None = None, compress_exp: float = 1.0) -> Any:
-        f_sub = freqs[mask]
-        p_sub = pwr_acc[mask]
-        if f_sub.size == 0 or float(np.sum(p_sub)) <= 1e-18:
-            return np.zeros(12, dtype=np.float64)
-        midi_f = 69.0 + 12.0 * np.log2(f_sub / 440.0)
-        nearest = np.round(midi_f)
-        dev = midi_f - nearest
-        # Soft Gaussian around exact semitones suppresses broadband/inharmonic noise.
-        tune_w = np.exp(-0.5 * (dev / 0.24) ** 2)
-        weighted = p_sub * tune_w
-        if register_weights is not None:
-            weighted = weighted * register_weights
-        pcs = (nearest.astype(int) % 12)
-        chroma = np.zeros(12, dtype=np.float64)
-        for pc in range(12):
-            chroma[pc] = float(np.sum(weighted[pcs == pc]))
-        if compress_exp != 1.0:
-            chroma = np.power(np.maximum(chroma, 0.0), compress_exp)
-        return chroma
+    f_min = 40.0
+    f_max = min(2200.0, 0.48 * eff_sr)
+    k_lo = max(1, int(math.floor(f_min / df)))
+    k_hi = min(len(freqs) - 2, int(math.ceil(f_max / df)))
+    if k_hi <= k_lo:
+        return np.zeros(12, dtype=np.float64), np.zeros(12, dtype=np.float64)
 
-    f_full = freqs[mask_full]
-    # Mid-register harmonic bed (130-900 Hz, peaking 130-660 Hz) dominates chord identity,
-    # while melody register (> 900 Hz) is strongly downweighted so top vocals/leads don't skew chords.
-    chord_reg_w = np.where(
-        f_full < 130.0,
-        0.90,
-        np.where(f_full <= 660.0, 1.0, np.where(f_full <= 900.0, 0.65, 0.12)),
-    )
-    full_c = _fold(mask_full, register_weights=chord_reg_w, compress_exp=0.65)
+    # Center-pad by win_len // 2 (COLA) so bar-start bass roots and bar-end notes receive
+    # uniform integrated window weight, and sum L/R power incoherently so wide phase-inverted
+    # stereo pads never cancel.
+    pad = win_len // 2
+    seg_p = np.pad(seg, ((pad, pad), (0, 0)), mode="constant")
+    starts = list(range(0, max(1, seg_p.shape[0] - win_len + 1), hop))
+    n_frames = len(starts)
+    frame_pwrs = np.empty((n_frames, len(freqs)), dtype=np.float64)
+    with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+        for fi, s0 in enumerate(starts):
+            chunk = seg_p[s0 : s0 + win_len]
+            if chunk.shape[0] < win_len:
+                chunk = np.pad(chunk, ((0, win_len - chunk.shape[0]), (0, 0)))
+            spec_l = np.fft.rfft(chunk[:, 0] * win, n=n_fft)
+            spec_r = np.fft.rfft(chunk[:, 1] * win, n=n_fft)
+            pwr = (spec_l.real ** 2 + spec_l.imag ** 2) + (spec_r.real ** 2 + spec_r.imag ** 2)
+            pwr /= win_norm * win_norm
+            frame_pwrs[fi] = np.where(pwr < 1e-30, 0.0, pwr)
 
-    # Emphasize the lowest sounding bass root inside 55-240 Hz over inner chord voices near 200-240 Hz.
-    f_bass = freqs[mask_bass]
-    bass_reg_w = np.power(120.0 / np.maximum(f_bass, 55.0), 1.5) if f_bass.size else None
-    bass_c = _fold(mask_bass, register_weights=bass_reg_w, compress_exp=1.0)
+        pwr_mean = np.mean(frame_pwrs, axis=0)
+        if n_frames >= 4:
+            interior = frame_pwrs[1:-1] if n_frames >= 5 else frame_pwrs
+            pwr_med = np.median(interior, axis=0)
+            # Sustained chord tones retain full median power while brief moving melody passing
+            # tones above 480 Hz are strongly attenuated.
+            blend_med = np.where(freqs > 480.0, 0.70, 0.25)
+            pwr_acc = (1.0 - blend_med) * pwr_mean + blend_med * pwr_med
+        else:
+            pwr_acc = pwr_mean
+    pwr_acc = np.where(pwr_acc < 1e-30, 0.0, pwr_acc)
+
+    band_max = float(np.max(pwr_acc[k_lo : k_hi + 1]))
+    if band_max <= 1e-24:
+        return np.zeros(12, dtype=np.float64), np.zeros(12, dtype=np.float64)
+    thresh = 1e-4 * band_max
+
+    # Local peak-picking with quadratic (parabolic) interpolation in log-power collapses each
+    # partial to its true frequency without main-lobe bin smearing into neighboring semitones.
+    peaks: list[tuple[float, float]] = []
+    for k in range(k_lo, k_hi + 1):
+        pk = float(pwr_acc[k])
+        if pk < thresh or pk <= float(pwr_acc[k - 1]) or pk < float(pwr_acc[k + 1]):
+            continue
+        lm0 = math.log(max(float(pwr_acc[k - 1]), 1e-30))
+        lm1 = math.log(max(pk, 1e-30))
+        lm2 = math.log(max(float(pwr_acc[k + 1]), 1e-30))
+        denom = lm0 - 2.0 * lm1 + lm2
+        delta = (0.5 * (lm0 - lm2) / denom) if abs(denom) > 1e-12 else 0.0
+        delta = max(-0.5, min(0.5, delta))
+        f_peak = (k + delta) * df
+        if f_min <= f_peak <= f_max:
+            p_interp = math.exp(lm1 - 0.25 * (lm0 - lm2) * delta)
+            peaks.append((f_peak, p_interp))
+
+    if not peaks:
+        return np.zeros(12, dtype=np.float64), np.zeros(12, dtype=np.float64)
+
+    # Fundamental-aware overtone suppression (3rd, 5th, 6th harmonics): removes harmonic-series
+    # leakage (e.g., major-3rd's 3rd harmonic creating a phantom major 7th on dominant 7th chords
+    # like C#7 -> C#maj7, or 5th's 3rd harmonic creating a phantom 9th) while preserving pure
+    # sine chord tones and real played upper voices.
+    orig_p = [p[1] for p in peaks]
+    adj_p = list(orig_p)
+    n_pk = len(peaks)
+
+    def _find_peak_near(target_f: float) -> int:
+        tol = max(1.8, 0.022 * target_f)
+        best_j = -1
+        best_d = tol
+        for j in range(n_pk):
+            d = abs(peaks[j][0] - target_f)
+            if d <= best_d:
+                best_d = d
+                best_j = j
+        return best_j
+
+    for i in range(n_pk):
+        f0 = peaks[i][0]
+        p0 = adj_p[i]
+        if p0 <= 1e-24 or f0 * 3.0 > f_max:
+            continue
+        j2 = _find_peak_near(2.0 * f0)
+        j3 = _find_peak_near(3.0 * f0)
+        j5 = _find_peak_near(5.0 * f0) if f0 * 5.0 <= f_max else -1
+        j6 = _find_peak_near(6.0 * f0) if f0 * 6.0 <= f_max else -1
+        p2 = orig_p[j2] if j2 >= 0 else 0.0
+        p5 = orig_p[j5] if j5 >= 0 else 0.0
+
+        if p2 > 0.015 * p0:
+            if j3 >= 0:
+                adj_p[j3] = max(0.0, adj_p[j3] - min(0.24 * p0, 0.72 * p2))
+            if j5 >= 0:
+                adj_p[j5] = max(0.0, adj_p[j5] - min(0.08 * p0, 0.35 * p2))
+            if j6 >= 0:
+                adj_p[j6] = max(0.0, adj_p[j6] - min(0.04 * p0, 0.20 * p2))
+        elif p5 > 0.005 * p0:
+            if j3 >= 0:
+                adj_p[j3] = max(0.0, adj_p[j3] - min(0.18 * p0, adj_p[j3]))
+            if j5 >= 0:
+                adj_p[j5] = max(0.0, adj_p[j5] - min(0.07 * p0, adj_p[j5]))
+
+    full_c = np.zeros(12, dtype=np.float64)
+    bass_c = np.zeros(12, dtype=np.float64)
+    for (f_pk, p_orig), p_clean in zip(peaks, adj_p):
+        midi_f = 69.0 + 12.0 * math.log2(f_pk / 440.0)
+        nearest = int(round(midi_f))
+        dev = abs(midi_f - nearest)
+        if dev > 0.38:
+            continue
+        tune_w = math.exp(-0.5 * (dev / 0.20) ** 2)
+        pc = nearest % 12
+        if p_clean > 0.0:
+            # Mid-register harmonic bed (130-520 Hz) dominates chord identity; melody register
+            # (> 880 Hz) is strongly downweighted so top vocals/leads don't skew chord detection.
+            if f_pk < 130.0:
+                reg_w = 0.90
+            elif f_pk <= 520.0:
+                reg_w = 1.0
+            elif f_pk <= 880.0:
+                reg_w = 0.50
+            else:
+                reg_w = 0.10
+            full_c[pc] += p_clean * tune_w * reg_w
+        if 40.0 <= f_pk <= 240.0 and p_orig > 0.0:
+            bass_w = (120.0 / max(f_pk, 45.0)) ** 1.6
+            bass_c[pc] += p_orig * tune_w * bass_w
+
+    with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+        full_c = np.power(np.maximum(full_c, 0.0), 0.65)
+    full_c[np.abs(full_c) < 1e-30] = 0.0
+    bass_c[np.abs(bass_c) < 1e-30] = 0.0
     return full_c, bass_c
 
 
@@ -941,6 +1050,23 @@ def transcribe_harmonic_stem(
         }
 
     templates, meta = _build_chord_template_matrix()
+    templates[np.abs(templates) < 1e-30] = 0.0
+
+    # Pre-decimate once for chord chroma (<= 11025 Hz) so window boundaries avoid per-window
+    # resampling transients while keeping original full-band `stereo` for melody tracking.
+    _, signal = _require_dsp()
+    if sr > 11025:
+        decim = int(math.ceil(sr / 11025.0))
+        if n_samples >= decim * 16:
+            chroma_stereo = signal.resample_poly(stereo, 1, decim, axis=0)
+            chroma_stereo[np.abs(chroma_stereo) < 1e-30] = 0.0
+            chroma_sr = float(sr) / float(decim)
+        else:
+            chroma_stereo, chroma_sr = stereo, float(sr)
+    else:
+        chroma_stereo, chroma_sr = stereo, float(sr)
+    n_chroma = chroma_stereo.shape[0]
+
     win_sec = bpc * 60.0 / eff_bpm
     win_bars = bpc / bpb
     n_windows = max(1, int(math.ceil(duration_sec / max(0.05, win_sec) - 1e-6)))
@@ -962,7 +1088,14 @@ def transcribe_harmonic_stem(
             raw_windows.append(None)
             continue
 
-        chroma, bass_c = _window_chroma_stereo(seg, sr)
+        c0 = int(round(t0 * chroma_sr))
+        c1 = min(n_chroma, int(round(t1 * chroma_sr)))
+        c_seg = chroma_stereo[c0:c1]
+        if c_seg.shape[0] < 32:
+            c_seg, c_rate = seg, sr
+        else:
+            c_rate = chroma_sr
+        chroma, bass_c = _window_chroma_stereo(c_seg, c_rate)
         c_norm = float(np.linalg.norm(chroma))
         if c_norm <= 1e-12:
             raw_windows.append(None)

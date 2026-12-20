@@ -48,6 +48,7 @@ _CHORD_TEMPLATES: tuple[tuple[str, str, tuple[int, ...]], ...] = (
     ("7alt", "7alt", (0, 4, 8, 10, 1)),
     ("7alt", "7alt", (0, 4, 8, 10, 3)),
     ("7alt", "7alt", (0, 4, 6, 10, 1)),
+    ("7alt", "7alt", (0, 4, 6, 10, 3)),
 )
 
 

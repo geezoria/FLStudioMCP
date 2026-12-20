@@ -2378,15 +2378,17 @@ def bounce_live_stems(
       * `normalize_mode="independent"`: peak-normalizes each stem independently to `normalize_db`.
       * `normalize_mode="none"`: skips normalization and preserves raw levels.
     When `group_by_bus=True`, collapses bus-fed inserts into their top-level bus stems (e.g.
-    Drum Bus, Synth Bus) instead of double-printing both feeders and buses, and handles
-    parallel FX return buses according to `fx_return_mode`:
-      * `"printed_with_source"` (default): skips printing duplicate parallel FX return stems
+    Drum Bus, Synth Bus) instead of double-printing both feeders and buses. Independently of
+    `group_by_bus`, parallel FX return buses are detected and handled according to
+    `fx_return_mode`:
+      * `"printed_with_source"` (default): keeps parallel FX returns unmuted when soloing a
+        dry source that sends to them and skips printing duplicate parallel FX return stems
         separately when their feeders already print through them (recording
         `skipped_parallel_returns` in the manifest) so summing stems never double-prints dry+wet.
       * `"isolated_wet"`: keeps parallel FX return stems as pure wet stems by temporarily
         zeroing feeder->Master direct sends (restored in `finally`) while muting parallel
         returns during dry source passes.
-      * `"all"`: preserves legacy print-every-bus behavior.
+      * `"all"`: preserves legacy print-every-track behavior.
     """
     if (
         isinstance(seconds, bool)
@@ -2485,6 +2487,7 @@ def bounce_live_stems(
         insert_tracks = explicit_inserts if explicit_inserts is not None else _active_insert_tracks(all_tracks, channels)
         if group_by_bus and insert_tracks:
             insert_tracks, bus_groups = _group_tracks_by_bus(all_tracks, insert_tracks)
+        if insert_tracks:
             parallel_fx_returns = _detect_parallel_fx_returns(all_tracks, channels, insert_tracks)
             if parallel_fx_returns and fx_return_mode == "printed_with_source":
                 skip_set = {
@@ -2527,7 +2530,16 @@ def bounce_live_stems(
         topo_by_track, routing_topology, routing_warnings = _collect_routing_report(
             all_tracks, insert_tracks, preserve_routing=bool(preserve_routing),
         )
-        parallel_ret_set = set(parallel_fx_returns) if (group_by_bus and fx_return_mode == "isolated_wet") else set()
+        parallel_ret_set = set(parallel_fx_returns) if fx_return_mode == "isolated_wet" else set()
+        printed_with_source_returns = (
+            {
+                ret_idx
+                for ret_idx, info in parallel_fx_returns.items()
+                if info.get("covered_by_source_print")
+            }
+            if fx_return_mode == "printed_with_source"
+            else set()
+        )
 
         _snapshot_transport_and_section(call_bridge, norm_start, norm_end, transport_state)
         for pos, (tr_idx, is_master) in enumerate(capture_queue, start=1):
@@ -2550,6 +2562,7 @@ def bounce_live_stems(
                 mixer_dirty = True
                 pass_topo = topo_by_track[tr_idx]
                 force_explicit = False
+                pass_preserve_routing = bool(preserve_routing)
                 if parallel_ret_set and tr_idx not in parallel_ret_set:
                     # Isolate dry source/bus by muting parallel FX returns that will be bounced separately.
                     stripped = [b for b in pass_topo.get("downstream_buses") or () if b in parallel_ret_set]
@@ -2560,12 +2573,24 @@ def bounce_live_stems(
                             "keep_unmuted_tracks": [t for t in pass_topo["keep_unmuted_tracks"] if t not in parallel_ret_set],
                         }
                         force_explicit = True
+                elif parallel_ret_set and tr_idx in parallel_ret_set:
+                    # Keep upstream feeders unmuted so the wet FX return receives signal while direct->Master is zeroed.
+                    pass_preserve_routing = True
+                    force_explicit = True
+                elif printed_with_source_returns:
+                    # Ensure skipped parallel FX returns stay unmuted when printing their dry source stem.
+                    feeds_printed_ret = any(
+                        b in printed_with_source_returns for b in (pass_topo.get("downstream_buses") or ())
+                    )
+                    if feeds_printed_ret:
+                        pass_preserve_routing = True
+                        force_explicit = True
                 _isolate_track_for_capture(
                     call_bridge,
                     tr_idx,
                     effective_states,
                     pass_topo,
-                    preserve_routing=bool(preserve_routing),
+                    preserve_routing=pass_preserve_routing,
                     solo_ctx=solo_ctx,
                     force_explicit_mute=force_explicit,
                 )

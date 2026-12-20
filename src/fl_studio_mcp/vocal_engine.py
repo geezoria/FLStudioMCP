@@ -252,6 +252,112 @@ VOCAL_STYLES: dict[str, dict[str, Any]] = {
             },
         ],
     },
+    "intimate_acoustic": {
+        "description": "Warm, organic acoustic/indie/folk vocal with gentle 80 Hz HPF, subtle low-mid control, light 2:1 opto-style compression and silky 10 kHz air.",
+        "hpf_hz": 80.0,
+        "hpf_order": 2,
+        "demud_hz": 250.0,
+        "demud_db": -1.5,
+        "default_deess_hz": 7000.0,
+        "default_deess_db": -2.5,
+        "comp_threshold_db": -16.0,
+        "comp_ratio": 2.0,
+        "comp_attack_ms": 18.0,
+        "comp_release_ms": 130.0,
+        "ceiling_db": -1.0,
+        "presence_hz": 3200.0,
+        "presence_db": 0.8,
+        "air_hz": 10000.0,
+        "air_db": 2.0,
+        "target_vocal_to_beat_db": 2.0,
+        "target_presence_margin_db": 2.0,
+        "sends": [
+            {
+                "role": "reverb_send",
+                "name": "Vox Intimate Room",
+                "color": "cyan",
+                "plugin": REVERB,
+                "send_level_db": -16.5,
+                "return_hpf_hz": 240.0,
+                "return_lpf_hz": 6500.0,
+                "params": {
+                    "Decay time": "1.2 sec",
+                    "Predelay": "18 ms",
+                    "Room size": "52",
+                    "Dry level": "0%",
+                    "Wet level": "100%",
+                },
+            },
+        ],
+    },
+    "rock": {
+        "description": "Punchy, cutting rock vocal with 100 Hz HPF, 300 Hz mud carve, firm 4:1 compression, 3 kHz bite and controlled sibilance.",
+        "hpf_hz": 100.0,
+        "hpf_order": 2,
+        "demud_hz": 300.0,
+        "demud_db": -3.0,
+        "default_deess_hz": 6500.0,
+        "default_deess_db": -3.5,
+        "comp_threshold_db": -20.0,
+        "comp_ratio": 4.0,
+        "comp_attack_ms": 8.0,
+        "comp_release_ms": 75.0,
+        "ceiling_db": -1.0,
+        "presence_hz": 3000.0,
+        "presence_db": 2.5,
+        "air_hz": 10000.0,
+        "air_db": 1.2,
+        "target_vocal_to_beat_db": 1.5,
+        "target_presence_margin_db": 2.5,
+        "sends": [
+            {
+                "role": "reverb_send",
+                "name": "Vox Plate Reverb",
+                "color": "cyan",
+                "plugin": REVERB,
+                "send_level_db": -15.5,
+                "return_hpf_hz": 300.0,
+                "return_lpf_hz": 6000.0,
+                "params": {
+                    "Decay time": "1.3 sec",
+                    "Predelay": "22 ms",
+                    "Room size": "60",
+                    "Dry level": "0%",
+                    "Wet level": "100%",
+                },
+            },
+            {
+                "role": "delay_send",
+                "name": "Vox 1/4-Note Delay",
+                "color": "teal",
+                "plugin": DELAY,
+                "send_level_db": -17.5,
+                "return_hpf_hz": 320.0,
+                "return_lpf_hz": 4500.0,
+                "params": {
+                    "Tempo sync": {"value": 1.0, "display": "On"},
+                    "Time": {"value": 191 / 767, "display": "4:0"},
+                    "Feedback level": {"value": 20 / 125, "display": "20%"},
+                    "Input wet": {"value": 1.0, "display": "100%"},
+                    "Output wet": {"value": 1.0, "display": "100%"},
+                    "Output dry": {"value": 0.0, "display": "0%"},
+                },
+            },
+        ],
+    },
+}
+
+VOCAL_STYLE_ALIASES: dict[str, str] = {
+    "pop": "modern_pop",
+    "rap": "rap_dry",
+    "rnb": "airy_rnb",
+    "r&b": "airy_rnb",
+    "acoustic": "intimate_acoustic",
+    "indie": "intimate_acoustic",
+    "folk": "intimate_acoustic",
+    "podcast": "radio_podcast",
+    "trap": "aggressive_trap",
+    "rock_vocal": "rock",
 }
 
 # Pitcher Speed knob normalized positions (0.0 = fastest/hardest, 1.0 = slowest/subtlest).
@@ -335,7 +441,11 @@ def _send_level_from_db(db: float) -> float:
 
 
 def _validate_style(style: str) -> str:
-    key = str(style or "").strip().lower()
+    raw = str(style or "").strip().lower()
+    key = VOCAL_STYLE_ALIASES.get(raw, raw)
+    if key not in VOCAL_STYLES:
+        norm = re.sub(r"[\s\-]+", "_", raw)
+        key = VOCAL_STYLE_ALIASES.get(norm, norm)
     if key not in VOCAL_STYLES:
         raise ValueError(f"Unknown vocal style {style!r}. Choose from {', '.join(VOCAL_STYLES)}")
     return key

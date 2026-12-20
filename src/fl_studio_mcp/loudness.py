@@ -53,6 +53,14 @@ DELIVERY_TARGETS: dict[str, dict[str, Any]] = {
         "max_true_peak_dbtp": -2.0,
         "lra_range": (4.0, 18.0),
     },
+    "vinyl": {
+        "label": "Vinyl Master (Lathe Cutting)",
+        "kind": "vinyl",
+        "target_lufs": -14.0,
+        "lufs_range": (-16.0, -12.0),
+        "max_true_peak_dbtp": -1.5,
+        "lra_range": (5.0, 18.0),
+    },
 }
 
 
@@ -261,11 +269,12 @@ def delivery_compliance_check(
     mono_loss_db: float | None = None,
     dc_offset: float | None = None,
 ) -> dict[str, Any]:
-    """Evaluate a BS.1770 loudness report (or audio path) against 6 streaming/club/broadcast delivery specs.
+    """Evaluate a BS.1770 loudness report (or audio path) against streaming, club, broadcast, and vinyl delivery specs.
 
     Checks `spotify` (-14 LUFS / -1.0 dBTP), `apple_music` (-16 LUFS / -1.0 dBTP),
     `youtube` (-14 LUFS / -1.0 dBTP), `tidal_amazon` (-14 LUFS / -1.0 dBTP),
-    `club_dj` (-8 LUFS / -0.5 dBTP), and `broadcast_sync` (-24 LUFS / -2.0 dBTP).
+    `club_dj` (-8 LUFS / -0.5 dBTP), `broadcast_sync` (-24 LUFS / -2.0 dBTP),
+    and `vinyl` (-16..-12 LUFS / -1.5 dBTP, strict <150 Hz mono & sibilance check).
     Pure stdlib math when passed a report dict; loads audio lazily only when passed a file path.
     """
     if isinstance(report_or_path, (str, os.PathLike)):
@@ -344,7 +353,7 @@ def delivery_compliance_check(
             plat_notes.append(f"True peak {tp:+.2f} dBTP exceeds {max_tp:+.1f} dBTP ceiling.")
         if not lra_ok and lra is not None:
             plat_notes.append(f"LRA {lra:.1f} LU outside recommended {lra_lo:g}–{lra_hi:g} LU range.")
-        if penalty_db < -0.5:
+        if kind != "vinyl" and penalty_db < -0.5:
             plat_notes.append(f"Platform loudness turn-down penalty: {penalty_db:+.2f} dB.")
 
         if not tp_ok:
@@ -367,6 +376,20 @@ def delivery_compliance_check(
             else:
                 status = "fail"
                 plat_notes.append(f"Loudness {lufs:+.1f} LUFS is too quiet for club PA playback (target {tgt_lufs:+.1f} LUFS).")
+        elif kind == "vinyl":
+            v_lo, v_hi = spec.get("lufs_range", (-16.0, -12.0))
+            if v_lo <= lufs <= v_hi:
+                status = "pass" if lra_ok else "warn"
+            elif (v_lo - 2.0) <= lufs < v_lo or v_hi < lufs <= (v_hi + 2.0):
+                status = "warn"
+                plat_notes.append(
+                    f"Loudness {lufs:+.1f} LUFS sits outside ideal vinyl cutting window ({v_lo:+.1f} to {v_hi:+.1f} LUFS)."
+                )
+            else:
+                status = "fail"
+                plat_notes.append(
+                    f"Loudness {lufs:+.1f} LUFS is unsuitable for vinyl lacquer cutting (target {v_lo:+.1f} to {v_hi:+.1f} LUFS)."
+                )
         else:
             # Streaming delivery (Spotify / Apple Music / YouTube / Tidal-Amazon)
             if tgt_lufs - 3.0 <= lufs <= tgt_lufs + 2.5:
@@ -382,15 +405,49 @@ def delivery_compliance_check(
                     plat_notes.append(f"Quieter than {tgt_lufs:+.1f} LUFS target ({lufs_delta:+.1f} LU).")
 
         # Phase / mono / DC sanity checks
+        severe_low_phase = (
+            (eff_low_mono_loss is not None and eff_low_mono_loss <= -12.0)
+            or (low_corr is not None and low_corr <= -0.5)
+        )
         mono_bad = (
             (eff_mono_loss is not None and eff_mono_loss < -3.0)
             or (eff_low_mono_loss is not None and eff_low_mono_loss < -3.0)
             or (low_corr is not None and low_corr < 0.0)
         )
-        if mono_bad:
+        if kind == "vinyl":
+            if severe_low_phase or mono_bad:
+                status = "fail"
+                plat_notes.append(
+                    "Vinyl lathe low-end (<150 Hz) mono failure: phase-canceling bass risks stylus jump/groove overcut."
+                )
+            elif (eff_low_mono_loss is not None and eff_low_mono_loss < -1.0) or (
+                low_corr is not None and low_corr < 0.5
+            ):
+                if status == "pass":
+                    status = "warn"
+                plat_notes.append("Wide stereo low end (<150 Hz): mono-sum bass below 150 Hz before vinyl cutting.")
+            bands_info = rep.get("bands") if isinstance(rep.get("bands"), dict) else {}
+            air_rel = _finite_opt((bands_info.get("Air") or {}).get("relative_db")) if isinstance(bands_info.get("Air"), dict) else None
+            hm_rel = _finite_opt((bands_info.get("High-Mid") or {}).get("relative_db")) if isinstance(bands_info.get("High-Mid"), dict) else None
+            if (air_rel is not None and air_rel > -8.0) or (hm_rel is not None and hm_rel > -5.0):
+                plat_notes.append(
+                    "Vinyl sibilance warning: elevated High-Mid/Air energy — de-ess 5–10 kHz and tame bright transients to avoid inner-groove distortion."
+                )
+                if status == "pass" and (air_rel is not None and air_rel > -4.0):
+                    status = "warn"
+            else:
+                plat_notes.append(
+                    "Vinyl sibilance check: keep 5–10 kHz sibilance and bright transients controlled for clean inner-groove tracking."
+                )
+        elif mono_bad:
             if kind == "club":
                 status = "fail"
                 plat_notes.append("Mono club PA translation failure (sub phase cancellation / mono loss).")
+            elif kind == "streaming" and severe_low_phase:
+                status = "fail"
+                plat_notes.append(
+                    "Severe low-end (<150 Hz) phase cancellation: mono playback/smart speakers will lose bass."
+                )
             elif status == "pass":
                 status = "warn"
                 plat_notes.append("Mono compatibility warning (check low-end phase).")

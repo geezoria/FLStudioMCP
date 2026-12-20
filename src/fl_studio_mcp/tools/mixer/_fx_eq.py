@@ -9,7 +9,7 @@ import re
 from typing import Annotated, Any, Callable, Literal, Optional
 
 from mcp.server.mcpserver import Context
-from pydantic import Field
+from pydantic import BeforeValidator, Field
 
 from ... import path_guard
 from ._helpers import (
@@ -26,6 +26,12 @@ EQ2_WIDTH_NOTE = (
     "planned `bw_q` to its width knob. The next bounce measures the real curve either way."
 )
 _READBACK_NUMBER = re.compile(r"([-+]?\d+(?:[.,]\d+)?)\s*(k)?\s*(hz|db)\b", re.IGNORECASE)
+
+
+def _reject_bool_band(value: Any) -> Any:
+    if isinstance(value, bool):
+        raise ValueError("band must be an integer 0, 1, or 2, not bool")
+    return value
 
 
 def _known_eq2_genre_profiles(ears_pro: Any) -> set[str]:
@@ -405,6 +411,7 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
         ],
         band: Annotated[
             int,
+            BeforeValidator(_reject_bool_band),
             Field(ge=0, le=2, description="Built-in Mixer EQ band index: 0 = Low shelf, 1 = Mid peaking, 2 = High shelf."),
         ],
         gain: Annotated[
@@ -435,7 +442,9 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
         and real-unit readback; for surgical multi-band filtering, load `Fruity Parametric EQ 2`
         via `mixer_load_effect`.
         """
-        if isinstance(band, bool) or not isinstance(band, int) or not 0 <= band <= 2:
+        if isinstance(band, bool):
+            raise ValueError("band must be an integer 0, 1, or 2, not bool")
+        if not isinstance(band, int) or not 0 <= band <= 2:
             raise ValueError(f"band must be an integer between 0 and 2 (0=low, 1=mid, 2=high), got {band!r}")
         client = _pkg().get_client()
         result = client.call(

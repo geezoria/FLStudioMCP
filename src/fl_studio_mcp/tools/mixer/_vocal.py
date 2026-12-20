@@ -71,6 +71,15 @@ def _allocate_return_tracks(
     return allocated
 
 
+def _track_volume_db(track_info: dict[str, Any] | None) -> float | None:
+    if not isinstance(track_info, dict):
+        return None
+    val = track_info.get("volume_db")
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+        return float(val)
+    return None
+
+
 def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -> None:
     tool_refs = refs if refs is not None else {}
 
@@ -81,8 +90,14 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
             Field(description="Target 0-based Mixer track index for the vocal chain (1..N = vocal insert track; 0 = Master)."),
         ],
         style: Annotated[
-            Literal["modern_pop", "rap_dry", "airy_rnb", "radio_podcast", "aggressive_trap"],
-            Field(description="Vocal production style preset: 'modern_pop' (default), 'rap_dry', 'airy_rnb', 'radio_podcast', or 'aggressive_trap'."),
+            str,
+            Field(
+                description=(
+                    "Vocal style: 'modern_pop' (default), 'rap_dry', 'airy_rnb', 'radio_podcast', "
+                    "'aggressive_trap', 'intimate_acoustic', 'rock', or aliases ('pop', 'rap', "
+                    "'rnb', 'r&b', 'acoustic', 'indie', 'folk', 'podcast', 'trap', 'rock_vocal')."
+                ),
+            ),
         ] = "modern_pop",
         key: Annotated[
             str | None,
@@ -144,6 +159,9 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
             raise ValueError("measure_seconds must be finite and between 0.0 and 30.0")
         if 0.0 < measure_seconds < 0.5:
             raise ValueError("measure_seconds must be 0.0 or between 0.5 and 30.0")
+        validate_style = getattr(pkg.vocal_engine, "_validate_style", None)
+        if callable(validate_style):
+            style = validate_style(style)
 
         sibilance: dict[str, Any] | None = None
         measure_restore_warnings: list[str] = []
@@ -648,8 +666,14 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
             Field(description="Optional list of 1-based Mixer insert track indices forming the beat/instrumental; omit with `vocal_track` to capture all active non-vocal tracks by muting `vocal_track`."),
         ] = None,
         style: Annotated[
-            Literal["modern_pop", "rap_dry", "airy_rnb", "radio_podcast", "aggressive_trap"],
-            Field(description="Vocal-to-beat balance style target: 'modern_pop' (default), 'rap_dry', 'airy_rnb', 'radio_podcast', or 'aggressive_trap'."),
+            str,
+            Field(
+                description=(
+                    "Vocal balance style: 'modern_pop' (default), 'rap_dry', 'airy_rnb', "
+                    "'radio_podcast', 'aggressive_trap', 'intimate_acoustic', 'rock', or aliases "
+                    "('pop', 'rap', 'rnb', 'r&b', 'acoustic', 'indie', 'folk', 'podcast', 'trap', 'rock_vocal')."
+                ),
+            ),
         ] = "modern_pop",
         seconds: Annotated[
             float,
@@ -682,6 +706,9 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
         missing = pkg._audio_deps_error()
         if missing:
             return missing
+        validate_style = getattr(pkg.vocal_engine, "_validate_style", None)
+        if callable(validate_style):
+            style = validate_style(style)
 
         if vocal_audio_path is not None or beat_audio_path is not None:
             if not vocal_audio_path or not beat_audio_path:
@@ -786,7 +813,19 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
                     out["setup_warnings"] = pass_warnings
                 return out  # the finally block still attaches restore_warnings
 
-            report = pkg.vocal_engine.measure_vocal_balance(cap_vox["path"], cap_beat["path"], style=style)
+            current_vocal_db = _track_volume_db(by_idx.get(vocal_track))
+            current_beat_db = (
+                _track_volume_db(by_idx.get(resolved_beat[0]))
+                if resolved_beat and len(resolved_beat) == 1
+                else None
+            )
+            report = pkg.vocal_engine.measure_vocal_balance(
+                cap_vox["path"],
+                cap_beat["path"],
+                style=style,
+                current_vocal_db=current_vocal_db,
+                current_beat_db=current_beat_db,
+            )
             for act in report.get("recommended_actions") or []:
                 if act.get("target") == "vocal_track":
                     act["track"] = vocal_track
