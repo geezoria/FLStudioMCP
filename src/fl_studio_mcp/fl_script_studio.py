@@ -2074,13 +2074,36 @@ def _coerce_param(spec: dict[str, Any], raw: Any) -> Any:
     if ptype == "str":
         if not isinstance(raw, str):
             raise ValueError(f"Parameter {name!r} must be a string, got {raw!r}")
-        cleaned = re.sub(r'["\\\r\n\t\x00-\x1f]+', "", raw).strip()
+        cleaned = _strip_unsafe_text_chars(raw, replacement="").strip()
         return cleaned or str(spec.get("default", ""))
     return str(raw)
 
 
+def _has_surrogates(text: str) -> bool:
+    return any(0xD800 <= ord(ch) <= 0xDFFF for ch in text)
+
+
+def _strip_unsafe_text_chars(raw: str, *, replacement: str = " ") -> str:
+    """Replace quotes, backslashes, control/bidi chars, and UTF-16 surrogates."""
+    out: list[str] = []
+    for ch in raw:
+        cp = ord(ch)
+        if (
+            ch in ('"', "\\")
+            or cp < 0x20
+            or cp == 0x7F
+            or (0xD800 <= cp <= 0xDFFF)
+            or unicodedata.category(ch) in ("Cc", "Cf", "Cs", "Zl", "Zp")
+        ):
+            if replacement:
+                out.append(replacement)
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 def _sanitize_title(raw: str) -> str:
-    cleaned = re.sub(r'["\\\r\n\t\x00-\x1f]+', " ", raw).strip()
+    cleaned = re.sub(r"\s+", " ", _strip_unsafe_text_chars(raw, replacement=" ")).strip()
     return cleaned[:80] or "FL Script"
 
 
@@ -2241,6 +2264,15 @@ def validate_fl_script(
             "entrypoints": [],
             "controls_detected": [],
         }
+    if _has_surrogates(code):
+        return {
+            "ok": False,
+            "kind": norm_kind,
+            "errors": ["Script source contains invalid Unicode surrogate code points."],
+            "warnings": [],
+            "entrypoints": [],
+            "controls_detected": [],
+        }
 
     try:
         tree = ast.parse(code)
@@ -2250,6 +2282,15 @@ def validate_fl_script(
             "ok": False,
             "kind": norm_kind,
             "errors": [f"SyntaxError at {line}: {exc.msg}"],
+            "warnings": [],
+            "entrypoints": [],
+            "controls_detected": [],
+        }
+    except UnicodeEncodeError as exc:
+        return {
+            "ok": False,
+            "kind": norm_kind,
+            "errors": [f"Invalid Unicode encoding in script source: {exc}"],
             "warnings": [],
             "entrypoints": [],
             "controls_detected": [],
@@ -2911,8 +2952,20 @@ import sys
 import time as _stdlib_time
 import types
 
+# Note: python -I ignores PYTHONUTF8 / PYTHONIOENCODING on Windows, so explicitly
+# reconfigure stdio to UTF-8 and transfer JSON as raw UTF-8 bytes via .buffer.
+for _stream in (sys.stdin, sys.stdout, sys.stderr):
+    _reconf = getattr(_stream, "reconfigure", None)
+    if callable(_reconf):
+        try:
+            _reconf(encoding="utf-8", errors="replace" if _stream is sys.stderr else "strict")
+        except Exception:
+            pass
+
 _REAL_STDOUT = sys.stdout
 _REAL_STDIN = sys.stdin
+_REAL_STDOUT_BUF = getattr(sys.stdout, "buffer", None)
+_REAL_STDIN_BUF = getattr(sys.stdin, "buffer", None)
 
 _MAX_SIM_NOTES = 4096
 _MAX_SIM_VOICES = 4096
@@ -3497,6 +3550,7 @@ def _run_piano_roll(req):
         "input_count": len(raw_notes),
         "output_count": len(output_notes),
         "output_notes": output_notes,
+        "dialog_title": form.title,
         "dialog_controls": form.snapshot_controls(),
     }
 
@@ -3745,6 +3799,7 @@ def _run_vfx(req):
         "emitted_voices": emitted_log,
         "emitted_count": len(emitted_log),
         "active_voices_remaining": len(ctx._voices),
+        "dialog_title": ctx.form.title,
         "dialog_controls": ctx.form.snapshot_controls(),
         "controllers": _summarize_controllers(),
     }
@@ -3752,7 +3807,11 @@ def _run_vfx(req):
 
 def _main():
     _apply_posix_memory_limit()
-    req = json.loads(_REAL_STDIN.read())
+    if _REAL_STDIN_BUF is not None:
+        raw_in = _REAL_STDIN_BUF.read().decode("utf-8")
+    else:
+        raw_in = _REAL_STDIN.read()
+    req = json.loads(raw_in)
     sys.stdout = io.StringIO()
     if req.get("mode") == "piano_roll":
         res = _run_piano_roll(req)
@@ -3761,15 +3820,19 @@ def _main():
     else:
         res = {"ok": False, "error": f"Unknown simulation mode: {req.get('mode')!r}"}
     try:
-        encoded = json.dumps(res, ensure_ascii=False, allow_nan=False)
-    except ValueError as exc:
-        encoded = json.dumps(
-            {"ok": False, "error": f"Non-finite simulation value: {exc}"},
-            ensure_ascii=False,
+        encoded_bytes = json.dumps(res, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (ValueError, UnicodeEncodeError) as exc:
+        encoded_bytes = json.dumps(
+            {"ok": False, "error": f"Non-finite or invalid UTF-8 simulation value: {exc}"},
+            ensure_ascii=True,
             allow_nan=False,
-        )
-    _REAL_STDOUT.write(encoded)
-    _REAL_STDOUT.flush()
+        ).encode("utf-8")
+    if _REAL_STDOUT_BUF is not None:
+        _REAL_STDOUT_BUF.write(encoded_bytes)
+        _REAL_STDOUT_BUF.flush()
+    else:
+        _REAL_STDOUT.write(encoded_bytes.decode("utf-8"))
+        _REAL_STDOUT.flush()
 
 
 _main()
@@ -3783,6 +3846,7 @@ def _run_isolated_simulation(payload: dict[str, Any], *, timeout_sec: float) -> 
         [sys.executable, "-I", "-c", _SIM_WORKER_CODE],
         input=encoded,
         capture_output=True,
+        text=False,
         env=_clean_worker_env(),
         timeout=timeout_sec,
         check=False,
@@ -4043,6 +4107,8 @@ def build_vfx_fst_bytes(code: str) -> bytes:
         raise ValueError(f"VFX script source exceeds maximum allowed size ({_MAX_SCRIPT_CHARS} chars)")
     if "\x00" in code:
         raise ValueError("VFX script source must not contain NUL bytes")
+    if _has_surrogates(code):
+        raise ValueError("VFX script source must not contain Unicode surrogates")
     normalized = code.replace("\r\n", "\n").replace("\r", "\n")
     encoded_src = normalized.replace("\n", "<linebreak>")
     ini_bytes = b"\xef\xbb\xbf" + f"[Script]\r\nSource={encoded_src}\r\n\r\n".encode("utf-8")
