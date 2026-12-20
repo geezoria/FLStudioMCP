@@ -243,6 +243,16 @@ def _safe(fn, *a, **kw):
         return None
 
 
+def _pattern_length(index):
+    fn = getattr(patterns, "getPatternLength", None)
+    return _safe(fn, index) if callable(fn) else None
+
+
+def _plugin_is_valid(idx, slot, ug):
+    fn = getattr(plugins, "isValid", None)
+    return bool(_safe(fn, idx, slot, ug)) if callable(fn) else False
+
+
 def _api_version():
     version = _safe(general.getVersion)
     return version if isinstance(version, int) else 0
@@ -796,7 +806,7 @@ def h_patterns_list(_):
             "index": i,
             "name": patterns.getPatternName(i),
             "color": _int_to_color_hex(patterns.getPatternColor(i)),
-            "length_steps": _safe(patterns.getPatternLength, i),
+            "length_steps": _pattern_length(i),
         })
     return {"patterns": out}
 
@@ -905,7 +915,7 @@ def h_patterns_set_length(p):
     if steps < 1:
         raise ValueError("length must be at least one step")
     patterns.setPatternLength(index, steps)
-    length = _safe(patterns.getPatternLength, index)
+    length = _pattern_length(index)
     return {"ok": True, "index": index, "requested_steps": steps, "length_steps": length,
             "length_beats": round(length / STEPS_PER_BEAT, 3) if length else None,
             "length_bars": round(length / per_bar, 3) if length else None,
@@ -927,7 +937,7 @@ def h_patterns_duplicate_data(p):
         return _unsupported("Duplicating pattern data", "FL API 45")
     index = _check_pattern_index(int(p["index"]))
     patterns.duplicatePatternData(index)
-    return {"index": index, "length_steps": patterns.getPatternLength(index)}
+    return {"index": index, "length_steps": _pattern_length(index)}
 
 
 def h_patterns_clear(p):
@@ -1174,7 +1184,10 @@ def _step_address(p):
     step = int(p["step"])
     if not 0 <= index < channels.channelCount(True):
         raise ValueError("Channel index out of range")
-    if not 0 <= step < patterns.getPatternLength(patterns.patternNumber()):
+    length = _pattern_length(patterns.patternNumber())
+    if length is None:
+        length = 16
+    if not 0 <= step < length:
         raise ValueError("Step outside the current pattern")
     return index, step
 
@@ -1249,7 +1262,7 @@ def h_channels_get_step_sequence(p):
     prev = _enter_pattern(p.get("pattern"))
     try:
         cur = patterns.patternNumber()
-        steps = _safe(patterns.getPatternLength, cur) or 16
+        steps = _pattern_length(cur) or 16
         seq = [1 if channels.getGridBit(idx, s, True) else 0 for s in range(steps)]
         return {"steps": seq, "length": steps, "pattern": cur}
     finally:
@@ -1271,7 +1284,7 @@ def h_channels_clear_step_sequence(p):
     idx = int(p["index"])
     prev = _enter_pattern(p.get("pattern"))
     try:
-        steps = _safe(patterns.getPatternLength, patterns.patternNumber()) or 16
+        steps = _pattern_length(patterns.patternNumber()) or 16
         for s in range(steps):
             channels.setGridBit(idx, s, 0, True)
         return {"cleared": steps, "pattern": patterns.patternNumber()}
@@ -1350,8 +1363,8 @@ def h_mixer_track_info(p):
     for s in range(_slot_count(tr)):
         try:
             pid = mixer.getTrackPluginId(tr, s)
-            valid = plugins.isValid(tr, s, False)
-            slots.append({"slot": s, "plugin_id": pid, "valid": bool(valid),
+            valid = _plugin_is_valid(tr, s, False)
+            slots.append({"slot": s, "plugin_id": pid, "valid": valid,
                           "name": plugins.getPluginName(tr, s, 0, False) if valid else None})
         except Exception:
             slots.append({"slot": s, "plugin_id": -1, "valid": False, "name": None})
@@ -1380,11 +1393,17 @@ def h_mixer_all_tracks(p):
                                              if 0 in (info["sends"] or []) and hasattr(mixer, "getRouteToLevel")
                                              else None)
             eq = _safe(h_mixer_get_eq, {"track": i}) or {}
-            # A flat but retuned band is still a customized insert.
-            eq_default = len(eq.get("bands", [])) == 3 and all(
-                b["gain"] == 0.5 and abs((b["freq_hz"] or 0) - hz) < 1
-                and abs((b["bandwidth"] or 0) - 0.267) < 0.002
-                for b, hz in zip(eq["bands"], (90, 1500, 8000)))
+            if eq.get("ok") is False or "bands" not in eq:
+                # FL 2024.0 (API 33-34) lacks mixer EQ getters; treat unreadable EQ
+                # as default so pristine empty inserts report customized=False.
+                eq_default = True
+            else:
+                # A flat but retuned band is still a customized insert.
+                bands = eq.get("bands") or []
+                eq_default = len(bands) == 3 and all(
+                    b["gain"] == 0.5 and abs((b["freq_hz"] or 0) - hz) < 1
+                    and abs((b["bandwidth"] or 0) - 0.267) < 0.002
+                    for b, hz in zip(bands, (90, 1500, 8000)))
             info["customized"] = (
                 bool(info["slots"]) or info["slots_enabled"] is False or not eq_default
                 or info["color"] != "#636C71" or abs(info["volume"] - 0.8) > 0.0001
@@ -1529,9 +1548,10 @@ def _slot_mix(tr, slot):
 
 def _slot_names(tr, count=None):
     names = {}
+    get_name = getattr(plugins, "getPluginName", None)
     for s in range(_slot_count(tr) if count is None else count):
-        if _safe(plugins.isValid, tr, s, False):
-            names[s] = _safe(plugins.getPluginName, tr, s, 0, False)
+        if _plugin_is_valid(tr, s, False):
+            names[s] = _safe(get_name, tr, s, 0, False) if callable(get_name) else None
     return names
 
 
@@ -1549,7 +1569,7 @@ def _slot_index(tr, slot):
 
 def _check_slot(tr, slot):
     slot = _slot_index(tr, slot)
-    if not plugins.isValid(tr, slot, False):
+    if not _plugin_is_valid(tr, slot, False):
         raise ValueError("FX slot %d of mixer track %d is empty" % (slot, tr))
     return slot
 
@@ -1565,8 +1585,8 @@ def h_mixer_fx_slots(p):
     for s in range(count):
         try:
             pid = mixer.getTrackPluginId(tr, s)
-            valid = plugins.isValid(tr, s, False)
-            slot = {"slot": s, "plugin_id": pid, "valid": bool(valid),
+            valid = _plugin_is_valid(tr, s, False)
+            slot = {"slot": s, "plugin_id": pid, "valid": valid,
                     "name": plugins.getPluginName(tr, s, 0, False) if valid else None}
             if valid:
                 slot["enabled"] = _slot_enabled(tr, s)
@@ -1961,7 +1981,7 @@ def _resolve_plugin_loc(p):
 def _plugin_target(p):
     """(index, slot, useGlobal) of a loaded plugin, or (None, structured error)."""
     idx, slot, ug = _resolve_plugin_loc(p)
-    if plugins.isValid(idx, slot, ug):
+    if _plugin_is_valid(idx, slot, ug):
         return (idx, slot, ug), None
     where = ("channel %d" % idx) if ug else ("mixer track %d slot %d" % (idx, slot))
     return None, {"ok": False, "error": "no plugin at " + where,
@@ -2090,7 +2110,7 @@ def h_plugins_fpc_pads(p):
     if not hasattr(plugins, "getPadInfo") or not all(hasattr(midi, k) for k in fields):
         return _unsupported("Reading drum pads", "plugins.getPadInfo and PAD_* constants")
     try:
-        count = plugins.getPadInfo(index, -1, midi.PAD_Count, 0, True) if plugins.isValid(index, -1, True) else 0
+        count = plugins.getPadInfo(index, -1, midi.PAD_Count, 0, True) if _plugin_is_valid(index, -1, True) else 0
     except RuntimeError:
         count = 0  # Some FL generators reject pad queries.
     if count <= 0:
@@ -2108,7 +2128,7 @@ def h_plugins_fpc_pads(p):
 
 def h_plugins_is_valid(p):
     idx, slot, ug = _resolve_plugin_loc(p)
-    return {"valid": plugins.isValid(idx, slot, ug) == 1}
+    return {"valid": _plugin_is_valid(idx, slot, ug)}
 
 
 def h_plugins_name(p):
@@ -2294,7 +2314,7 @@ def h_plugins_show_editor(p):
     idx, slot, ug = _resolve_plugin_loc(p)
     show = p.get("show")
     if location == "mixer":
-        if not plugins.isValid(idx, slot, False):
+        if not _plugin_is_valid(idx, slot, False):
             return {"ok": False, "error": "no plugin at mixer track %d slot %d" % (idx, slot),
                     "hint": "Use plugin_list_mixer_track to list loaded FX slots on this mixer track."}
         if show is False:
@@ -2319,7 +2339,10 @@ def h_plugins_show_editor(p):
         # showEditor(index, value=-1, useGlobalIndex): value -1 toggles.
         channels.showEditor(idx, val, ug)
     except TypeError:
-        channels.showEditor(idx, val)
+        relative = _global_to_group_index(idx)
+        if relative is None:
+            raise ValueError("Open the Channel Rack group containing the target channel, then retry.")
+        channels.showEditor(relative, val)
     return {"ok": True, "location": "channel", "index": idx}
 
 
@@ -2328,7 +2351,7 @@ def h_plugins_list_mixer_track(p):
     out = []
     for s in range(_slot_count(tr)):
         try:
-            valid = plugins.isValid(tr, s, False) == 1
+            valid = _plugin_is_valid(tr, s, False)
             out.append({
                 "slot": s,
                 "valid": valid,
@@ -2393,7 +2416,7 @@ def _check_playlist_track(value):
     if count > 0:
         if not 1 <= tr <= count:
             raise ValueError("playlist track %d out of range (1-%d, 1-based)" % (tr, count))
-    elif tr < 0:
+    elif tr < 1:
         raise ValueError("playlist track %d out of range (must be >= 1, 1-based)" % tr)
     return tr
 

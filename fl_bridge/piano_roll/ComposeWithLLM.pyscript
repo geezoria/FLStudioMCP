@@ -362,16 +362,20 @@ def _dispatch(req):
 
 def _reset_queue_file(handle):
     handle.seek(0)
-    handle.write("[]")
+    try:
+        handle.write(b"[]")
+    except TypeError:
+        handle.write("[]")
     handle.truncate()
+    handle.flush()
 
 
 def _process_queue():
     request_id = None
     try:
-        with open(REQUEST, "r+", encoding="utf-8") as f:
-            raw = f.read()
-            if not raw.strip():
+        with open(REQUEST, "r+b") as f:
+            raw_bytes = f.read()
+            if not raw_bytes.strip():
                 _reset_queue_file(f)
                 return {
                     "applied_count": 0,
@@ -379,6 +383,18 @@ def _process_queue():
                         "index": 0,
                         "action": None,
                         "error": "Empty or 0-byte fLMCP_request.json; queue reset to [].",
+                    }],
+                }
+            try:
+                raw = raw_bytes.decode("utf-8")
+            except UnicodeDecodeError as decode_exc:
+                _reset_queue_file(f)
+                return {
+                    "applied_count": 0,
+                    "errors": [{
+                        "index": 0,
+                        "action": None,
+                        "error": f"Non-UTF-8 bytes in fLMCP_request.json ({decode_exc}); queue reset to [].",
                     }],
                 }
             try:

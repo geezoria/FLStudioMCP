@@ -518,10 +518,11 @@ def _path_is_within(path: Path, root: Path) -> bool:
 def _journal_lock_target(path: Path) -> tuple[str, Path]:
     """Return ``(namespace, lock_base_dir)`` for cross-process locking of ``path``.
 
-    When ``path`` resides outside ``state_store.state_dir()`` (and ``FLMCP_STATE_DIR``
-    was not explicitly configured), places the `.lock` file under ``path.parent / ".locks"``
-    so isolated/custom journal paths never leak lock files into ``~/.flmcp/state/.locks/``.
-    Otherwise prefers ``state_store.state_dir() / ".locks"`` with safe private fallbacks.
+    Routes lock sentinels to ``state_store.state_dir() / ".locks"`` only when
+    ``path`` resides within ``state_store.state_dir()``. External/scratch journal
+    paths outside ``state_store.state_dir()`` keep their `.lock` sentinel inside
+    ``path.parent / ".locks"`` (even when ``FLMCP_STATE_DIR`` is explicitly set)
+    so external journals never leak lock files into the shared state directory.
     Raises ``OSError`` if no safe writable lock directory is available.
     """
     norm = state_store._canonical_lock_path_str(path)
@@ -529,10 +530,9 @@ def _journal_lock_target(path: Path) -> tuple[str, Path]:
     ns = f"journal_{digest}"
 
     state_root = state_store.state_dir()
-    state_dir_explicit = bool(os.environ.get(state_store.STATE_DIR_ENV, "").strip())
     in_state_dir = _path_is_within(path, state_root)
 
-    if state_dir_explicit or in_state_dir:
+    if in_state_dir:
         candidates = (
             (state_root / ".locks", True, True),
             (path.parent / ".locks", True, True),
