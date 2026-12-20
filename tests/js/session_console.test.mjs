@@ -222,6 +222,8 @@ class MockAudioElement extends MockElement {
     this.src = "";
     this.paused = true;
     this.ended = false;
+    this.loop = false;
+    this.volume = 1.0;
     this.currentTime = 0;
     this.duration = 12;
     this.readyState = 4;
@@ -286,6 +288,9 @@ class MockCanvas2DContext {
   }
   stroke() {
     this.ops.push({ op: "stroke", strokeStyle: this.strokeStyle, lineWidth: this.lineWidth });
+  }
+  setTransform(a, b, c, d, e, f) {
+    this.ops.push({ op: "setTransform", a, b, c, d, e, f });
   }
 }
 
@@ -437,6 +442,7 @@ function createConsoleSandbox(options = {}) {
     visibilityState = "visible",
     randomFn = null,
     uint8ArrayClass = Uint8Array,
+    devicePixelRatio = 1,
   } = options;
 
   const elements = new Map();
@@ -584,6 +590,7 @@ function createConsoleSandbox(options = {}) {
 
   const windowObj = {
     parent: parentObj,
+    devicePixelRatio,
     addEventListener(ev, fn) {
       if (ev === "message") msgListeners.push(fn);
       if (ev === "keydown") keyListeners.push(fn);
@@ -1888,9 +1895,19 @@ test("8. Live Sync Banner renders disk_ahead/in_sync, escapes XSS, dispatches fl
   assert.equal(flat.el("btn-sync-reload").textContent, "Reopen in FL");
   assert.equal(flat.el("btn-sync-reload").hidden, false);
 
-  // Other status labels render accurately and hide reload buttons.
+  // Other status labels render accurately: fl_dirty shows Save in FL Now; fl_closed/different_project hide actions.
+  flat.pushToolResult({
+    resource_uri: CONSOLE_URI,
+    sync: { ok: true, state: "fl_dirty", project_name: "SyncBeat.flp", hint: "status fl_dirty" },
+  });
+  assert.equal(flat.el("sync-banner").hidden, false);
+  assert.equal(flat.el("sync-pill").textContent, "FL DIRTY");
+  assert.equal(flat.el("sync-actions").hidden, false);
+  assert.equal(flat.el("btn-sync-save").hidden, false);
+  assert.equal(flat.el("btn-sync-reload").hidden, true);
+  assert.equal(flat.el("btn-sync-ack").hidden, true);
+
   for (const [st, expectedPill] of [
-    ["fl_dirty", "FL DIRTY"],
     ["fl_closed", "FL CLOSED"],
     ["different_project", "OTHER PROJECT"],
   ]) {
@@ -2013,7 +2030,10 @@ test("8b. Top-level project_sync_status push updates banner (MR2-M1) and compact
     hint: "Save in FL Studio first",
   });
   assert.equal(env.el("sync-pill").textContent, "FL DIRTY");
-  assert.equal(env.el("sync-actions").hidden, true);
+  assert.equal(env.el("sync-actions").hidden, false);
+  assert.equal(env.el("btn-sync-save").hidden, false);
+  assert.equal(env.el("btn-sync-reload").hidden, true);
+  assert.equal(env.el("btn-sync-ack").hidden, true);
 
   // MR2-M5: refreshing from compact mode (`fl_flp`) to flat mode with partial `data.tools`
   // must reset `state.tools` so stale `fl_flp` entries never leak into subsequent button calls.
@@ -3219,7 +3239,7 @@ test("34. Two-click armed FL Undo labels 'Confirm FL Undo' and sends allow_globa
   await tick();
 
   const undoBtn = env.el("checkpoint");
-  assert.equal(undoBtn.textContent, "Undo Last Action");
+  assert.equal(undoBtn.textContent, "Undo: piano_roll_add_notes");
 
   // First click arms with explicit "Confirm FL Undo" label and sends zero calls.
   undoBtn.click();
@@ -3235,7 +3255,7 @@ test("34. Two-click armed FL Undo labels 'Confirm FL Undo' and sends allow_globa
     name: "fl_rollback",
     arguments: { steps: 1, dry_run: false, allow_global_undo: true },
   });
-  assert.equal(undoBtn.textContent, "Undo Last Action");
+  assert.equal(undoBtn.textContent, "Undo: piano_roll_add_notes");
   assert.equal(undoBtn.classList.contains("armed"), false);
 });
 
@@ -3322,11 +3342,12 @@ test("36. Armed FL Undo over standalone HTTP posts allow_global_undo: true and E
   t.after(() => env.cleanup());
 
   const undoBtn = env.el("checkpoint");
+  assert.equal(undoBtn.textContent, "Undo: pattern_clear");
   // Arm then cancel with Escape -> zero HTTP requests
   undoBtn.click();
   assert.equal(undoBtn.textContent, "Confirm FL Undo");
   env.key("Escape");
-  assert.equal(undoBtn.textContent, "Undo Last Action");
+  assert.equal(undoBtn.textContent, "Undo: pattern_clear");
   assert.equal(postedBodies.length, 0);
 
   // Re-arm and confirm -> POST /api/action with allow_global_undo: true
@@ -3337,6 +3358,7 @@ test("36. Armed FL Undo over standalone HTTP posts allow_global_undo: true and E
     { name: "fl_rollback", arguments: { steps: 1, dry_run: false, allow_global_undo: true } },
   ]);
   assert.equal(env.el("toast").textContent, "FL Undo done");
+  assert.equal(undoBtn.textContent, "Undo Last Action");
 });
 
 test("37. Transport controls lock while busy and report offline bridge errors cleanly", async (t) => {
@@ -3418,4 +3440,382 @@ test("39. Live SSE state frames update Play/Pause toggle, bar/time readout, and 
   assert.equal(env.el("meter-peak-l").style.background, "var(--warn)");
   assert.equal(env.el("meter-peak-r-val").textContent, "-0.6 dB");
   assert.equal(env.el("meter-peak-r").style.background, "var(--bad)");
+});
+
+// ---------------------------------------------------------------------------
+// 40-44. Wave MP2-6 Studio DAW Console 3.0 Polish Tests
+// ---------------------------------------------------------------------------
+
+test("40. Offline bridge disables Play/Stop/Save/Sync-Save with clear tooltip and blocks DAW hotkeys", async (t) => {
+  const env = createConsoleSandbox({
+    initialState: {
+      project: { name: "OfflineSet", path: "/studio/Offline.flp" },
+      bridge: { connected: false, status: "offline" },
+      sync: { state: "fl_dirty", project_name: "Offline.flp", project_path: "/studio/Offline.flp", hint: "Unsaved" },
+    },
+  });
+  t.after(() => env.cleanup());
+  await tick();
+
+  for (const id of ["btn-transport-play", "btn-transport-stop", "btn-project-save", "btn-sync-save"]) {
+    assert.equal(env.el(id).disabled, true, `${id} should be disabled when bridge is offline`);
+    assert.equal(env.el(id).title, "FL Studio bridge offline");
+  }
+
+  // Space & Ctrl+S do nothing while offline.
+  env.key(" ");
+  env.key("s", { ctrlKey: true });
+  await tick();
+  assert.equal(env.toolCalls().length, 0);
+
+  // Bridge reconnects -> controls re-enable and clear offline tooltip.
+  env.pushToolResult({
+    resource_uri: CONSOLE_URI,
+    bridge: { connected: true, status: "online" },
+    sync: { state: "fl_dirty", project_name: "Offline.flp", project_path: "/studio/Offline.flp", hint: "Unsaved" },
+  });
+  for (const id of ["btn-transport-play", "btn-transport-stop", "btn-project-save", "btn-sync-save"]) {
+    assert.equal(env.el(id).disabled, false, `${id} should enable when bridge is online`);
+    assert.notEqual(env.el(id).title, "FL Studio bridge offline");
+  }
+});
+
+test("41. fl_dirty 'Save in FL Now' dispatches save_and_prepare (iframe) / project_save (HTTP) and Windows disk_ahead steps persist", async (t) => {
+  // 41a. Iframe flat mode: Save in FL Now -> project_sync_handoff(mode="save_and_prepare")
+  const iframeFlat = createConsoleSandbox({
+    initialState: {
+      project: { name: "DirtyMix", path: "/studio/DirtyMix.flp" },
+      bridge: { connected: true, status: "online" },
+      sync: { state: "fl_dirty", project_name: "DirtyMix.flp", project_path: "/studio/DirtyMix.flp", hint: "Unsaved" },
+    },
+    onToolCall(params) {
+      if (params.arguments && params.arguments.mode === "save_and_prepare") {
+        return {
+          structuredContent: {
+            ok: true,
+            saved_to_disk: true,
+            hint: "Saved DirtyMix.flp and synced baseline",
+            sync: { state: "in_sync", project_name: "DirtyMix.flp", project_path: "/studio/DirtyMix.flp" },
+          },
+        };
+      }
+      return { structuredContent: { ok: true } };
+    },
+  });
+  t.after(() => iframeFlat.cleanup());
+  await tick();
+
+  assert.equal(iframeFlat.el("btn-sync-save").textContent, "Save in FL Now");
+  iframeFlat.el("btn-sync-save").click();
+  await tick();
+  assert.deepEqual(iframeFlat.toolCalls()[0], {
+    name: "project_sync_handoff",
+    arguments: { mode: "save_and_prepare", project_path: "/studio/DirtyMix.flp" },
+  });
+  assert.equal(iframeFlat.el("sync-pill").textContent, "IN SYNC");
+  assert.equal(iframeFlat.el("sync-actions").hidden, true);
+
+  // 41b. Iframe compact mode: Save in FL Now -> fl_flp sync_handoff save_and_prepare
+  const iframeCompact = createConsoleSandbox({
+    initialState: {
+      project: { name: "CompactDirty", path: "/studio/CompactDirty.flp" },
+      bridge: { connected: true },
+      tools: { refresh: "fl_project", diff: "fl_flp", rollback: "fl_flp", morph: "fl_plugins" },
+      tool_actions: { refresh: "session_console", diff: "version_diff", rollback: "version_rollback" },
+      sync: { state: "fl_dirty", project_name: "CompactDirty.flp", project_path: "/studio/CompactDirty.flp" },
+    },
+    onToolCall: () => ({ structuredContent: { ok: true } }),
+  });
+  t.after(() => iframeCompact.cleanup());
+  await tick();
+
+  iframeCompact.el("btn-sync-save").click();
+  await tick();
+  assert.deepEqual(iframeCompact.toolCalls()[0], {
+    name: "fl_flp",
+    arguments: { action: "sync_handoff", args: { mode: "save_and_prepare", project_path: "/studio/CompactDirty.flp" } },
+  });
+
+  // 41c. Standalone HTTP mode: Save in FL Now -> POST /api/action project_save
+  const httpBodies = [];
+  const httpEnv = createConsoleSandbox({
+    initialState: {
+      project: { name: "HttpDirty", path: "/studio/HttpDirty.flp" },
+      bridge: { connected: true },
+      sync: { state: "fl_dirty", project_name: "HttpDirty.flp", project_path: "/studio/HttpDirty.flp" },
+    },
+    standaloneApi: { baseUrl: "", token: "tok-dirty", pollMs: 0, sse: false },
+    fetchImpl: async (_url, opts) => {
+      httpBodies.push(JSON.parse(opts.body));
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            ok: true,
+            result: { ok: true },
+            state: {
+              resource_uri: CONSOLE_URI,
+              bridge: { connected: true },
+              sync: { state: "in_sync", project_name: "HttpDirty.flp" },
+            },
+          };
+        },
+      };
+    },
+  });
+  t.after(() => httpEnv.cleanup());
+  httpEnv.el("btn-sync-save").click();
+  await tick();
+  assert.deepEqual(httpBodies, [{ name: "project_save", arguments: {} }]);
+  assert.equal(httpEnv.el("sync-pill").textContent, "IN SYNC");
+
+  // 41d. Persistent Windows disk_ahead reload steps render inside #sync-steps (never auto-fade after 3.5s) & escape XSS
+  const xssStep = "Open <img src=x onerror=alert(1)> via File -> Recent files";
+  const winEnv = createConsoleSandbox({
+    initialState: {
+      project: { name: "WinProj", path: "C:\\Studio\\WinProj.flp" },
+      sync: {
+        state: "disk_ahead",
+        project_name: "WinProj.flp",
+        project_path: "C:\\Studio\\WinProj.flp",
+        can_auto_reopen: false,
+        needs_reload: true,
+      },
+    },
+    onToolCall(params) {
+      if (params.arguments && params.arguments.mode === "reload_after_edit") {
+        return {
+          structuredContent: {
+            ok: true,
+            reloaded: false,
+            manual_reload_required: true,
+            steps: [xssStep, "Click Mark Reloaded below once loaded."],
+            hint: "Reopen via File -> Recent files",
+          },
+        };
+      }
+      return {
+        structuredContent: {
+          ok: true,
+          reloaded: true,
+          sync: { state: "in_sync", project_name: "WinProj.flp", project_path: "C:\\Studio\\WinProj.flp" },
+        },
+      };
+    },
+  });
+  t.after(() => winEnv.cleanup());
+  await tick();
+
+  winEnv.el("btn-sync-reload").click();
+  await tick();
+  // Advance past 3.5s toast fade -> #sync-steps remains visible persistently!
+  winEnv.advanceTimers(10000);
+  const stepsEl = winEnv.el("sync-steps");
+  assert.equal(stepsEl.hidden, false);
+  assert.deepEqual(collectTexts(stepsEl), [xssStep, "Click Mark Reloaded below once loaded."]);
+  assert.ok(!serializeHtml(stepsEl).includes("<img"), "sync-steps must escape HTML");
+
+  // Mark Reloaded transitions to in_sync and clears #sync-steps.
+  winEnv.el("btn-sync-ack").click();
+  await tick();
+  assert.equal(stepsEl.hidden, true);
+  assert.equal(stepsEl.children.length, 0);
+});
+
+test("42. Persistent dismissible error toasts stay visible until dismissed via × button or Escape", async (t) => {
+  assert.ok(CSS_SOURCE.includes("#toast.show.err{pointer-events:auto}"), "error toast must accept pointer events");
+  assert.ok(CSS_SOURCE.includes(".toast-dismiss::before"), "dismiss button must render × via CSS");
+
+  const env = createConsoleSandbox({
+    initialState: { project: { name: "ErrToast" }, tools: DEFAULT_TOOLS },
+    onToolCall: () => ({ isError: true, content: [{ type: "text", text: "FL bridge timed out" }] }),
+  });
+  t.after(() => env.cleanup());
+  await tick();
+
+  env.el("refresh").click();
+  await tick();
+
+  const toastEl = env.el("toast");
+  assert.equal(toastEl.textContent, "FL bridge timed out");
+  assert.ok(toastEl.classList.contains("show") && toastEl.classList.contains("err"));
+  const dismissBtn = toastEl.children.find((c) => c.classList.contains("toast-dismiss"));
+  assert.ok(dismissBtn, "error toast must include a dismiss button");
+  assert.equal(dismissBtn.getAttribute("aria-label"), "Dismiss error");
+
+  // Must NOT auto-fade after 60 seconds!
+  env.advanceTimers(60000);
+  assert.ok(toastEl.classList.contains("show") && toastEl.classList.contains("err"));
+
+  // Clicking × dismisses the error immediately.
+  dismissBtn.click();
+  assert.equal(toastEl.className, "");
+  assert.equal(toastEl.children.length, 0);
+
+  // Trigger again and dismiss with Escape.
+  env.el("refresh").click();
+  await tick();
+  assert.ok(toastEl.classList.contains("show"));
+  env.key("Escape");
+  assert.equal(toastEl.className, "");
+});
+
+test("43. A/B player upgrades: Loop toggle, Loudness-Match auto-gain, time readout, Stop/Reset, legend, HiDPI canvas", async (t) => {
+  const env = createConsoleSandbox({
+    initialState: {
+      ab_audio: {
+        label: "Limiter Pass",
+        before_uri: "data:audio/wav;base64,UklGRg==",
+        after_uri: "data:audio/wav;base64,UklGRh==",
+        before_seconds: 15,
+        after_seconds: 15,
+        before_lufs: -15.0,
+        after_lufs: -9.0, // B is +6.0 dB louder than A -> volB should attenuate ~0.501
+      },
+    },
+    devicePixelRatio: 2,
+  });
+  t.after(() => env.cleanup());
+  await tick();
+
+  const deckA = env.el("ab-a");
+  const deckB = env.el("ab-b");
+  const loopBtn = env.el("ab-loop");
+  const matchBtn = env.el("ab-level-match");
+  const stopBtn = env.el("ab-stop");
+  const timeEl = env.el("ab-time");
+
+  // Legend exists in HTML
+  assert.ok(HTML_SOURCE.includes("A Before") && HTML_SOURCE.includes("B After"));
+
+  // HiDPI canvas scaling applied (dpr=2 -> 1200x168 backing store + setTransform(2,0,0,2,0,0))
+  const canvas = env.el("ab-waveform");
+  assert.equal(canvas.width, 1200);
+  assert.equal(canvas.height, 168);
+  const tfOp = canvas.getContext("2d").ops.find((o) => o.op === "setTransform" && o.a === 2 && o.d === 2);
+  assert.ok(tfOp, "HiDPI canvas should apply setTransform(2, 0, 0, 2, 0, 0)");
+
+  // Initial time readout (MockAudioElement duration = 12)
+  deckA.duration = 15;
+  deckB.duration = 15;
+  deckA.currentTime = 4.2;
+  deckA.fire("timeupdate");
+  assert.equal(timeEl.textContent, "0:04 / 0:15");
+
+  // Loop toggle sets .loop on both decks and toggles aria-pressed
+  assert.equal(deckA.loop, false);
+  assert.equal(deckB.loop, false);
+  loopBtn.click();
+  assert.equal(deckA.loop, true);
+  assert.equal(deckB.loop, true);
+  assert.equal(loopBtn.getAttribute("aria-pressed"), "true");
+  assert.ok(loopBtn.classList.contains("on"));
+
+  // Loudness-Match scales louder deck B by 10^((-15 - -9)/20) = 10^(-0.3) ≈ 0.5012, keeping A at 1.0
+  assert.equal(deckA.volume, 1.0);
+  assert.equal(deckB.volume, 1.0);
+  matchBtn.click();
+  assert.equal(matchBtn.getAttribute("aria-pressed"), "true");
+  assert.equal(deckA.volume, 1.0);
+  assert.ok(Math.abs(deckB.volume - Math.pow(10, -6 / 20)) < 1e-4, `unexpected volB: ${deckB.volume}`);
+
+  // When A is louder than B, scales A down and keeps B at 1.0
+  env.pushToolResult({
+    resource_uri: CONSOLE_URI,
+    ab_audio: {
+      before_uri: "data:audio/wav;base64,UklGRg==",
+      after_uri: "data:audio/wav;base64,UklGRh==",
+      before_lufs: -8.0,
+      after_lufs: -14.0,
+    },
+  });
+  assert.equal(deckB.volume, 1.0);
+  assert.ok(Math.abs(deckA.volume - Math.pow(10, -6 / 20)) < 1e-4, `unexpected volA: ${deckA.volume}`);
+
+  // Toggling Loudness-Match off restores both volumes to 1.0
+  matchBtn.click();
+  assert.equal(deckA.volume, 1.0);
+  assert.equal(deckB.volume, 1.0);
+
+  // Stop/Reset pauses playing deck and resets both positions to 0:00
+  env.el("ab-play-a").click();
+  deckA.currentTime = 7.5;
+  stopBtn.click();
+  assert.equal(deckA.paused, true);
+  assert.equal(deckB.paused, true);
+  assert.equal(deckA.currentTime, 0);
+  assert.equal(deckB.currentTime, 0);
+  assert.equal(timeEl.textContent, "0:00 / 0:15");
+});
+
+test("44. DAW shortcuts (Space, Ctrl/Cmd+S), exact Undo target label, #diff-view × close button, and 58px .mbar CSS", async (t) => {
+  // CSS .mbar widened to 58px so "-14.2 dB" never clips
+  assert.ok(CSS_SOURCE.includes("grid-template-columns:30px minmax(0,1fr) 58px"), ".mbar readout column must be 58px");
+
+  const env = createConsoleSandbox({
+    initialState: {
+      project: { name: "DawShortcuts", path: "/studio/Daw.flp" },
+      bridge: { connected: true, status: "online" },
+      tools: DEFAULT_TOOLS,
+      versions: [{ id: "v0002", parent: "v0001", label: "Drop", current: false }],
+      journal: [
+        { id: 12, time: "12:12", tool: "transport_set_tempo", summary: "128 -> 174", ok: true, strategy: "inverse", rolled_back: false },
+      ],
+    },
+    onToolCall(params) {
+      if (params.name === "project_version_diff") {
+        return {
+          structuredContent: {
+            ok: true,
+            identical: false,
+            version_a: "v0001",
+            version_b: "v0002",
+            metadata: { tempo: { before: 128, after: 174 } },
+          },
+        };
+      }
+      return { structuredContent: { ok: true } };
+    },
+  });
+  t.after(() => env.cleanup());
+  await tick();
+
+  // Undo button shows exact target action
+  assert.equal(env.el("checkpoint").textContent, "Undo: transport_set_tempo");
+
+  // Space ignored when typing in INPUT / TEXTAREA / SELECT / BUTTON
+  env.key(" ", { target: { tagName: "INPUT" } });
+  env.key(" ", { target: { tagName: "TEXTAREA" } });
+  env.key(" ", { target: { tagName: "SELECT" } });
+  env.key(" ", { target: { tagName: "BUTTON" } });
+  await tick();
+  assert.equal(env.toolCalls().length, 0);
+
+  // Space on BODY dispatches transport_play
+  const spEv = env.key(" ");
+  assert.equal(spEv.defaultPrevented, true);
+  await tick();
+  assert.equal(env.toolCalls()[0].name, "transport_play");
+
+  // Ctrl+S and Cmd+S dispatch project_save
+  const ctrlS = env.key("s", { ctrlKey: true });
+  assert.equal(ctrlS.defaultPrevented, true);
+  await tick();
+  assert.equal(env.toolCalls().at(-1).name, "project_save");
+
+  const metaS = env.key("s", { metaKey: true });
+  assert.equal(metaS.defaultPrevented, true);
+  await tick();
+  assert.equal(env.toolCalls().at(-1).name, "project_save");
+
+  // Diff view renders clickable × Close button (.diff-close) that hides #diff-view
+  buttonsOf(env.el("versions").children[0])[0].click();
+  await tick();
+  assert.equal(env.el("diff-view").hidden, false);
+  const closeBtn = findElements(env.el("diff-view"), (el) => el.classList.contains("diff-close"))[0];
+  assert.ok(closeBtn, "#diff-view must have a .diff-close button");
+  assert.equal(closeBtn.getAttribute("aria-label"), "Close diff");
+  closeBtn.click();
+  assert.equal(env.el("diff-view").hidden, true);
 });

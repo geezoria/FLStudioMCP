@@ -38,7 +38,9 @@ ol.timeline li.current{background:rgba(242,155,56,.08)}
 #diff-view{margin-top:8px;padding:8px;border:1px solid var(--line);border-radius:6px;background:var(--panel2);
 font-size:12px;max-height:220px;overflow:auto}
 #diff-view[hidden]{display:none}
-#diff-view .dhead{font:600 12px var(--mono);margin-bottom:4px}
+#diff-view .dhead{display:flex;align-items:center;justify-content:space-between;gap:8px;font:600 12px var(--mono);margin-bottom:4px}
+.diff-close{flex:none;padding:1px 6px;line-height:1.1;font-size:14px}
+.diff-close::before{content:"\00d7"}
 #diff-view .drow{display:flex;gap:8px;padding:2px 0;border-top:1px solid var(--line)}
 #diff-view .dkey{flex:none;width:92px;color:var(--muted)}
 #diff-view .dval{flex:1;min-width:0;overflow-wrap:anywhere}
@@ -63,8 +65,12 @@ ul.journal time{color:var(--muted);font-family:var(--mono);flex:none}
 ul.journal .tool{font-family:var(--mono);color:var(--accent2);flex:none}
 ul.journal .fail{color:var(--bad)}
 #toast{position:fixed;left:12px;right:12px;bottom:12px;padding:8px 12px;border-radius:6px;background:var(--panel2);
-border:1px solid var(--line);font-size:12px;opacity:0;transition:opacity .2s;pointer-events:none}
-#toast.show{opacity:1}#toast.err{border-color:var(--bad)}
+border:1px solid var(--line);font-size:12px;opacity:0;transition:opacity .2s;pointer-events:none;
+display:flex;align-items:center;justify-content:space-between;gap:10px;z-index:20}
+#toast.show{opacity:1}#toast.err{border-color:var(--bad);background:#2a1719}
+#toast.show.err{pointer-events:auto}
+.toast-dismiss{flex:none;margin-left:auto;padding:2px 7px;line-height:1;font-size:14px;border-color:rgba(239,95,95,.5)}
+.toast-dismiss::before{content:"\00d7"}
 [hidden]{display:none!important}
 .badge.ok{color:var(--ok)}.badge.bad{color:var(--bad)}
 button.on{border-color:var(--ok);color:var(--ok)}
@@ -101,6 +107,8 @@ ul.takes audio{flex:1 1 220px;max-width:100%;height:32px}
 .sync-project{font-weight:600;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .sync-meta{font:11px var(--mono);color:var(--muted);overflow-wrap:anywhere}
 .sync-hint{flex:1 1 100%;color:var(--muted);font-size:12px;overflow-wrap:anywhere}
+.sync-steps{flex:1 1 100%;margin:2px 0 4px;padding-left:18px;color:var(--text);font-size:12px;line-height:1.5}
+.sync-steps li{margin:2px 0}
 .sync-actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
 .conn-pill{font:600 10px var(--mono);letter-spacing:.05em}
 .meter-strip{margin-top:10px;display:flex;flex-wrap:wrap;align-items:center;gap:10px 16px;padding:8px 12px}
@@ -111,10 +119,15 @@ ul.takes audio{flex:1 1 220px;max-width:100%;height:32px}
 .meter-readout{font:600 12px var(--mono);color:var(--muted);min-width:48px}
 .meter-bars{display:grid;grid-template-columns:repeat(4,minmax(100px,1fr));gap:8px 12px;flex:1 1 320px;align-items:center}
 @media (max-width:640px){.meter-strip{gap:8px 10px}.meter-transport{flex:1 1 100%}.transport-controls{flex:1 1 auto}.transport-btn{min-height:36px;flex:1 1 0}.meter-bars{grid-template-columns:repeat(2,minmax(0,1fr))}}
-.mbar{display:grid;grid-template-columns:30px minmax(0,1fr) 48px;gap:6px;align-items:center}
+.mbar{display:grid;grid-template-columns:30px minmax(0,1fr) 58px;gap:6px;align-items:center}
 .mlabel{font:600 10px var(--mono);color:var(--muted);text-transform:uppercase}
 .mtrack{height:8px;border-radius:4px;background:#0c0e10;border:1px solid var(--line);overflow:hidden}
 .mfill{height:100%;width:0;background:var(--ok);transition:width 80ms linear}
 .mval{font:600 11px var(--mono);color:var(--text);text-align:right;white-space:nowrap}
+.ab-time{font:600 12px var(--mono);color:var(--muted);margin-left:auto;white-space:nowrap}
 .ab-wave-wrap{margin-top:8px;border:1px solid var(--line);border-radius:6px;background:#0c0e10;overflow:hidden}
 #ab-waveform{display:block;width:100%;height:84px;cursor:pointer}
+.ab-legend{display:flex;gap:14px;font-size:11px;color:var(--muted);margin-top:5px}
+.ab-legend span::before{content:"";display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px;vertical-align:-1px}
+.ab-legend .ab-leg-a::before{background:var(--accent)}
+.ab-legend .ab-leg-b::before{background:var(--accent2)}

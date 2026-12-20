@@ -58,7 +58,9 @@
     <span id="sync-meta" class="sync-meta"></span>
   </div>
   <div id="sync-hint" class="sync-hint"></div>
+  <ol id="sync-steps" class="sync-steps" aria-label="Manual reload steps" hidden></ol>
   <div id="sync-actions" class="sync-actions" hidden>
+    <button id="btn-sync-save" type="button" class="primary" aria-label="Save project in FL Studio now" hidden>Save in FL Now</button>
     <button id="btn-sync-reload" type="button" class="primary" aria-label="Reopen or reload project in FL Studio">Reopen in FL</button>
     <button id="btn-sync-ack" type="button" aria-label="Mark project as reloaded in FL Studio">Mark Reloaded</button>
   </div>
@@ -75,10 +77,15 @@
       <button id="ab-play-a" type="button" aria-label="Play A (Before)" aria-pressed="false">Play A (Before)</button>
       <button id="ab-play-b" type="button" aria-label="Play B (After)" aria-pressed="false">Play B (After)</button>
       <button id="ab-toggle" type="button" class="primary" aria-label="Toggle between A and B at the same position">Toggle A↔B</button>
+      <button id="ab-stop" type="button" aria-label="Stop and reset A/B playback" title="Stop A/B playback and reset position to 0:00">Stop</button>
+      <button id="ab-loop" type="button" aria-label="Toggle A/B loop playback" aria-pressed="false" title="Loop A/B audition clips">Loop</button>
+      <button id="ab-level-match" type="button" aria-label="Loudness-match A and B playback" aria-pressed="false" title="Attenuate the louder deck to match LUFS">Match LUFS</button>
+      <span id="ab-time" class="ab-time" aria-label="A/B playback time">0:00 / 0:00</span>
     </div>
     <div class="ab-wave-wrap">
       <canvas id="ab-waveform" width="600" height="84" role="img" aria-label="Interactive A and B audio waveform preview"></canvas>
     </div>
+    <div class="ab-legend" aria-label="Waveform color legend"><span class="ab-leg-a">A Before</span><span class="ab-leg-b">B After</span></div>
     <div id="ab-badges" class="badges" aria-label="Loudness and true peak, before and after"></div>
     <div class="hint">Keys: <kbd>a</kbd> plays Before, <kbd>b</kbd> plays After; switching keeps the playback position.</div>
     <audio id="ab-a" preload="auto"></audio>

@@ -42,7 +42,7 @@ import webbrowser
 from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from . import path_guard, session_console
 
@@ -55,7 +55,10 @@ SSE_TOKEN_COOKIE = "flmcp_console_token"
 MAX_SSE_SUBSCRIBERS = 16
 SSE_HEARTBEAT_SEC = 15.0
 SSE_EOF_POLL_SEC = 0.5
-SSE_WATCH_POLL_SEC = 0.5
+_DEFAULT_SSE_WATCH_POLL_SEC = 0.5
+SSE_WATCH_POLL_SEC = _DEFAULT_SSE_WATCH_POLL_SEC
+SSE_WATCH_PLAYING_POLL_SEC = 0.2
+SSE_WATCH_IDLE_POLL_SEC = 1.0
 MAX_BODY_BYTES = 1_048_576  # 1 MiB
 MAX_FLP_FILE_BYTES = 256 * 1024 * 1024  # 256 MiB
 _DRAIN_CAP_BYTES = 4 * MAX_BODY_BYTES
@@ -63,6 +66,7 @@ _DRAIN_DEADLINE_SEC = 1.0
 _HANDLER_TIMEOUT_SEC = 10.0
 _LIVE_BRIDGE_PROBE_TIMEOUT_SEC = 0.4
 _MAX_ROLLBACK_STEPS = 10
+_MAX_LOCK_GROUPS = 32
 TOKEN_HEADER = "X-FLMCP-Token"
 
 _FL_ROLLBACK_ALLOWED_KEYS: frozenset[str] = frozenset({
@@ -73,6 +77,12 @@ _FL_ROLLBACK_ALLOWED_KEYS: frozenset[str] = frozenset({
     "allow_prior_session",
     "skip_blocked",
     "entry_id",
+})
+_JOURNALED_DIRECT_TOOLS: frozenset[str] = frozenset({
+    "plugin_patch_morph",
+    "project_version_rollback",
+    "fl_take_keep",
+    "fl_take_discard",
 })
 _LIVE_PROBE_LOCK = threading.Lock()
 _LIVE_PROBE_IN_FLIGHT = False
@@ -93,7 +103,39 @@ _PROJECT_REQUIRED_TOOLS: frozenset[str] = frozenset({
     "project_version_diff",
     "project_version_rollback",
 })
+_PROJECT_WRITE_TOOLS: frozenset[str] = frozenset({
+    "project_version_rollback",
+})
 _PATH_ALIAS_KEYS: tuple[str, ...] = ("project_path", "flp_path", "path", "source_path")
+
+_ALLOWED_KEYS_BY_TOOL: dict[str, frozenset[str]] = {
+    "transport_play": frozenset(),
+    "transport_stop": frozenset(),
+    "project_save": frozenset(),
+    "project_sync_status": frozenset(_PATH_ALIAS_KEYS),
+    "project_sync_handoff": frozenset({"mode", "allow_restart", *_PATH_ALIAS_KEYS}),
+    "project_version_diff": frozenset({"version_a", "version_b", *_PATH_ALIAS_KEYS}),
+    "project_version_rollback": frozenset({"version_id", "reopen", *_PATH_ALIAS_KEYS}),
+    "plugin_patch_morph": frozenset({
+        "action",
+        "snapshot_a",
+        "snapshot_b",
+        "t",
+        "alpha",
+        "index",
+        "slot",
+        "location",
+        "lock_groups",
+        "dry_run",
+    }),
+    "fl_take_keep": frozenset({"take_id", "discard_others", "flp_path"}),
+    "fl_take_discard": frozenset({"take_id"}),
+    "fl_take_list": frozenset({"batch_id", "include_resolved"}),
+    "fl_job_cancel": frozenset({"job_id"}),
+    "fl_job_list": frozenset({"include_finished", "limit"}),
+    "fl_history": frozenset({"limit", "include_failed", "include_rolled_back", "tool_prefix"}),
+    "fl_rollback": _FL_ROLLBACK_ALLOWED_KEYS,
+}
 
 # Strict allowlist of Session Console actions dispatchable through POST /api/action.
 ALLOWED_FLAT_TOOLS: frozenset[str] = frozenset({
@@ -309,6 +351,7 @@ def _guard_http_project_path(
     *,
     pinned_project_path: str | Path | None = None,
     require_flp: bool = True,
+    mode: Literal["read", "write"] = "read",
     max_bytes: int | None = MAX_FLP_FILE_BYTES,
 ) -> str | None:
     """Confine and validate an HTTP-supplied project path (lexical + symlink + size)."""
@@ -321,7 +364,7 @@ def _guard_http_project_path(
         require_flp=require_flp,
         roots=roots,
     )
-    guarded = path_guard.guard_path(confined, mode="read", purpose="project", allow_missing=True)
+    guarded = path_guard.guard_path(confined, mode=mode, purpose="project", allow_missing=True)
     if require_flp and guarded.suffix.lower() != ".flp":
         raise ValueError("project_path must end with .flp")
     resolved_str = os.path.normpath(str(guarded))
@@ -351,13 +394,14 @@ def _guard_optional_project_path(
     raw: str | Path | None,
     *,
     require_flp: bool = False,
+    mode: Literal["read", "write"] = "read",
     max_bytes: int | None = None,
 ) -> str | None:
     if raw is None:
         return None
     if isinstance(raw, str) and raw == "":
         return None
-    guarded = path_guard.guard_path(raw, mode="read", purpose="project", allow_missing=True)
+    guarded = path_guard.guard_path(raw, mode=mode, purpose="project", allow_missing=True)
     if require_flp and guarded.suffix.lower() != ".flp":
         raise ValueError("project_path must end with .flp")
     if max_bytes is not None:
@@ -369,6 +413,51 @@ def _guard_optional_project_path(
         except OSError:
             pass
     return str(guarded)
+
+
+def _guard_take_memory_sidecar(
+    guarded_flp: str,
+    *,
+    pinned_project_path: str | Path | None = None,
+) -> None:
+    """Validate that the derived project-memory sidecar for ``guarded_flp`` is writable and confined."""
+    from . import project_memory
+
+    mem_path = project_memory.memory_path(guarded_flp)
+    guarded_mem = path_guard.guard_path(
+        mem_path,
+        mode="write",
+        purpose="project memory",
+        allow_missing=True,
+    )
+    resolved_mem = os.path.normpath(str(guarded_mem))
+    roots = _console_allowed_roots(pinned_project_path)
+    same_parent = os.path.normcase(os.path.dirname(resolved_mem)) == os.path.normcase(
+        os.path.dirname(os.path.normpath(guarded_flp))
+    )
+    if not same_parent and _match_confined_root(resolved_mem, roots) is None:
+        raise ValueError("project memory sidecar resolves outside allowed console project directories")
+
+
+def _is_nonempty_clean_str(val: Any) -> bool:
+    return (
+        isinstance(val, str)
+        and bool(val.strip())
+        and "\x00" not in val
+        and not any(ord(c) < 0x20 for c in val)
+    )
+
+
+def _is_opt_clean_str(val: Any) -> bool:
+    return val is None or (
+        isinstance(val, str)
+        and "\x00" not in val
+        and not any(ord(c) < 0x20 for c in val)
+    )
+
+
+def _is_strict_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
 
 
 def _normalize_path_key(path: str | Path) -> str:
@@ -413,6 +502,10 @@ def _validate_and_sanitize_action(
         return None
     flat_name, flat_args = canonical
 
+    allowed_keys = _ALLOWED_KEYS_BY_TOOL.get(flat_name)
+    if allowed_keys is None or not set(flat_args).issubset(allowed_keys):
+        return None
+
     if flat_name in ("transport_play", "transport_stop", "project_save"):
         if flat_args:
             return None
@@ -424,13 +517,24 @@ def _validate_and_sanitize_action(
         if "allow_restart" in flat_args and flat_args["allow_restart"] is not False:
             return None
 
-    if flat_name == "fl_rollback":
-        if not set(flat_args).issubset(_FL_ROLLBACK_ALLOWED_KEYS):
+    if flat_name == "project_version_diff":
+        if not _is_nonempty_clean_str(flat_args.get("version_a")):
             return None
+        if not _is_nonempty_clean_str(flat_args.get("version_b")):
+            return None
+
+    if flat_name == "project_version_rollback":
+        if not _is_nonempty_clean_str(flat_args.get("version_id")):
+            return None
+        # Never allow HTTP console requests to spawn/reopen FL Studio processes.
+        if "reopen" in flat_args and flat_args["reopen"] is not False:
+            return None
+
+    if flat_name == "fl_rollback":
         if "entry_id" in flat_args and flat_args["entry_id"] is not None:
             return None
         raw_steps = flat_args.get("steps", 1)
-        if isinstance(raw_steps, bool) or not isinstance(raw_steps, int):
+        if not _is_strict_int(raw_steps):
             return None
         if not (1 <= raw_steps <= _MAX_ROLLBACK_STEPS):
             return None
@@ -442,6 +546,48 @@ def _validate_and_sanitize_action(
         # armed FL Undo button; unconfirmed/dry-run or multi-step global undo is rejected.
         if flat_args.get("allow_global_undo") is True:
             if flat_args.get("dry_run") is not False or raw_steps != 1:
+                return None
+
+    if flat_name == "fl_history":
+        if "limit" in flat_args:
+            raw_lim = flat_args["limit"]
+            if not _is_strict_int(raw_lim) or not (1 <= raw_lim <= 200):
+                return None
+        for bool_key in ("include_failed", "include_rolled_back"):
+            if bool_key in flat_args and not isinstance(flat_args[bool_key], bool):
+                return None
+        if "tool_prefix" in flat_args and not _is_opt_clean_str(flat_args["tool_prefix"]):
+            return None
+
+    if flat_name == "fl_job_list":
+        if "include_finished" in flat_args and not isinstance(flat_args["include_finished"], bool):
+            return None
+        if "limit" in flat_args:
+            raw_lim = flat_args["limit"]
+            if not _is_strict_int(raw_lim) or not (1 <= raw_lim <= 200):
+                return None
+
+    if flat_name == "fl_job_cancel":
+        if not _is_nonempty_clean_str(flat_args.get("job_id")):
+            return None
+
+    if flat_name == "fl_take_list":
+        if "batch_id" in flat_args and not _is_opt_clean_str(flat_args["batch_id"]):
+            return None
+        if "include_resolved" in flat_args and not isinstance(flat_args["include_resolved"], bool):
+            return None
+
+    if flat_name == "fl_take_discard":
+        if not _is_nonempty_clean_str(flat_args.get("take_id")):
+            return None
+
+    if flat_name == "fl_take_keep":
+        if not _is_nonempty_clean_str(flat_args.get("take_id")):
+            return None
+        if "discard_others" in flat_args and not isinstance(flat_args["discard_others"], bool):
+            return None
+        if "flp_path" in flat_args and flat_args["flp_path"] is not None:
+            if not isinstance(flat_args["flp_path"], str):
                 return None
 
     if flat_name == "plugin_patch_morph":
@@ -463,26 +609,60 @@ def _validate_and_sanitize_action(
         if "location" in flat_args and flat_args["location"] not in ("channel", "mixer"):
             return None
         for int_key in ("index", "slot"):
-            if int_key in flat_args:
-                val = flat_args[int_key]
-                if isinstance(val, bool) or not isinstance(val, int):
-                    return None
-        for snap_key in ("snapshot_a", "snapshot_b"):
-            if snap_key in flat_args and flat_args[snap_key] is not None and not isinstance(flat_args[snap_key], str):
+            if int_key in flat_args and not _is_strict_int(flat_args[int_key]):
                 return None
+        for snap_key in ("snapshot_a", "snapshot_b"):
+            if snap_key in flat_args and not _is_opt_clean_str(flat_args[snap_key]):
+                return None
+        if "lock_groups" in flat_args and flat_args["lock_groups"] is not None:
+            lg = flat_args["lock_groups"]
+            if (
+                not isinstance(lg, list)
+                or len(lg) > _MAX_LOCK_GROUPS
+                or not all(_is_nonempty_clean_str(item) for item in lg)
+            ):
+                return None
+
+    pinned_key: str | None = None
+    if pinned_project_path is not None and str(pinned_project_path) != "":
+        try:
+            pinned_guarded = _guard_optional_project_path(pinned_project_path, mode="read")
+        except ValueError:
+            return None
+        if pinned_guarded is not None:
+            pinned_key = _normalize_path_key(pinned_guarded)
 
     action_project_path: str | None = None
     sanitized_flat = dict(flat_args)
-    if flat_name in _PROJECT_SCOPED_TOOLS:
-        pinned_key: str | None = None
-        if pinned_project_path is not None and str(pinned_project_path) != "":
+
+    if flat_name == "fl_take_keep" and "flp_path" in flat_args:
+        raw_flp = flat_args["flp_path"]
+        if raw_flp is not None and raw_flp != "":
+            if not isinstance(raw_flp, str) or not raw_flp.strip():
+                return None
             try:
-                pinned_guarded = _guard_optional_project_path(pinned_project_path)
+                guarded_flp = _guard_http_project_path(
+                    raw_flp,
+                    pinned_project_path=pinned_project_path,
+                    require_flp=True,
+                    mode="write",
+                    max_bytes=MAX_FLP_FILE_BYTES,
+                )
             except ValueError:
                 return None
-            if pinned_guarded is not None:
-                pinned_key = _normalize_path_key(pinned_guarded)
+            if guarded_flp is None:
+                return None
+            if pinned_key is not None and _normalize_path_key(guarded_flp) != pinned_key:
+                return None
+            try:
+                _guard_take_memory_sidecar(guarded_flp, pinned_project_path=pinned_project_path)
+            except ValueError:
+                return None
+            sanitized_flat["flp_path"] = guarded_flp
+            action_project_path = guarded_flp
 
+    if flat_name in _PROJECT_SCOPED_TOOLS:
+        path_mode: Literal["read", "write"] = "write" if flat_name in _PROJECT_WRITE_TOOLS else "read"
         found_path = False
         for path_key in _PATH_ALIAS_KEYS:
             if path_key not in flat_args:
@@ -497,6 +677,7 @@ def _validate_and_sanitize_action(
                     raw_p,
                     pinned_project_path=pinned_project_path,
                     require_flp=True,
+                    mode=path_mode,
                     max_bytes=MAX_FLP_FILE_BYTES,
                 )
             except ValueError:
@@ -1689,6 +1870,8 @@ class ConsoleServer:
         self._sse_subscribers: dict[queue.Queue[dict[str, Any] | None], str | None] = {}
         self._stop_event = threading.Event()
         self._last_fingerprint: str | None = None
+        self._watch_playing = False
+        self._session_journal_ids: set[int] = set()
 
     @property
     def host(self) -> str:
@@ -1725,12 +1908,16 @@ class ConsoleServer:
                 return None
             need_fp = not self._sse_subscribers or self._last_fingerprint is None
         if need_fp:
-            fp, _ = self._compute_state_fingerprint(probe_bridge=(self._state_provider is None))
+            fp, live_probe = self._compute_state_fingerprint(probe_bridge=(self._state_provider is None))
             with self._sse_lock:
                 if self._stop_event.is_set() or len(self._sse_subscribers) >= self._max_sse_subscribers:
                     return None
                 if not self._sse_subscribers or self._last_fingerprint is None:
                     self._last_fingerprint = fp
+                if live_probe is not None:
+                    self._watch_playing = bool(
+                        live_probe[0] and isinstance(live_probe[1], dict) and live_probe[1].get("is_playing")
+                    )
                 q: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=32)
                 self._sse_subscribers[q] = proj_path
                 return q
@@ -1771,6 +1958,8 @@ class ConsoleServer:
     ) -> int:
         """Push a real-time SSE ``state`` update to all connected subscribers (<10 ms)."""
         with self._sse_lock:
+            if isinstance(payload, dict) and isinstance(payload.get("transport"), dict) and "playing" in payload["transport"]:
+                self._watch_playing = bool(payload["transport"]["playing"])
             subscribers = list(self._sse_subscribers.items())
         if not subscribers:
             return 0
@@ -1853,15 +2042,44 @@ class ConsoleServer:
                 parts.append(f"c:{connected}")
         return "#".join(parts), live_probe
 
+    def _next_watch_interval(self, *, playing: bool, probe_bridge: bool) -> float:
+        """Adaptive poll interval: ~200 ms while FL transport plays, 1000 ms while idle/disconnected."""
+        if not probe_bridge:
+            return SSE_WATCH_POLL_SEC
+        target = SSE_WATCH_PLAYING_POLL_SEC if playing else SSE_WATCH_IDLE_POLL_SEC
+        if SSE_WATCH_POLL_SEC != _DEFAULT_SSE_WATCH_POLL_SEC:
+            return min(SSE_WATCH_POLL_SEC, target)
+        return target
+
     def _watch_state_loop(self) -> None:
-        while not self._stop_event.wait(SSE_WATCH_POLL_SEC):
+        while True:
+            with self._sse_lock:
+                has_subs = bool(self._sse_subscribers)
+                playing = self._watch_playing and has_subs
+            interval = self._next_watch_interval(
+                playing=playing,
+                probe_bridge=(self._state_provider is None),
+            )
+            if self._stop_event.wait(interval):
+                break
             with self._sse_lock:
                 has_subs = bool(self._sse_subscribers)
             if not has_subs:
+                with self._sse_lock:
+                    self._watch_playing = False
                 continue
-            fp, live_probe = self._compute_state_fingerprint(probe_bridge=(self._state_provider is None))
+            probe_bridge = self._state_provider is None
+            fp, live_probe = self._compute_state_fingerprint(probe_bridge=probe_bridge)
+            next_playing = bool(
+                probe_bridge
+                and live_probe is not None
+                and live_probe[0]
+                and isinstance(live_probe[1], dict)
+                and live_probe[1].get("is_playing")
+            )
             changed = False
             with self._sse_lock:
+                self._watch_playing = next_playing
                 if self._last_fingerprint is None:
                     self._last_fingerprint = fp
                 elif fp != self._last_fingerprint:
@@ -1942,16 +2160,42 @@ class ConsoleServer:
         self._mcp_app = server_mod.build_app(toolsets="all")
         return self._mcp_app
 
-    def _dispatch_journal_direct(self, flat_name: str, flat_args: dict[str, Any]) -> dict[str, Any]:
-        """Dispatch `fl_history` / `fl_rollback` directly (persisted cross-process journal or in-memory)."""
+    def _resolve_console_journal(self) -> Any:
         from . import action_journal
 
         path, max_age_sec = _resolve_console_journal_path()
-        journal = (
-            action_journal.ActionJournal(persist_path=path, max_age_sec=max_age_sec)
-            if path is not None
-            else action_journal.get_journal()
-        )
+        if path is not None:
+            journal = action_journal.ActionJournal(persist_path=path, max_age_sec=max_age_sec)
+            if self._session_journal_ids:
+                with journal._lock:
+                    for entry in journal._entries:
+                        if entry.id in self._session_journal_ids:
+                            entry.from_prior_session = False
+            return journal
+        return action_journal.get_journal()
+
+    def _record_console_action(
+        self,
+        tool: str,
+        args: dict[str, Any],
+        *,
+        result: Any = None,
+        ok: bool = True,
+        error: str | None = None,
+    ) -> None:
+        if tool not in _JOURNALED_DIRECT_TOOLS:
+            return
+        try:
+            journal = self._resolve_console_journal()
+            entry = journal.record(tool, args, result=result, ok=ok, error=error)
+            if entry is not None:
+                self._session_journal_ids.add(entry.id)
+        except Exception:  # noqa: BLE001
+            log.debug("console journal record failed for %s", tool, exc_info=True)
+
+    def _dispatch_journal_direct(self, flat_name: str, flat_args: dict[str, Any]) -> dict[str, Any]:
+        """Dispatch `fl_history` / `fl_rollback` directly (persisted cross-process journal or in-memory)."""
+        journal = self._resolve_console_journal()
         if flat_name == "fl_history":
             limit = flat_args.get("limit", 25)
             if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
@@ -1968,8 +2212,12 @@ class ConsoleServer:
         if "allow_prior_session" in flat_args:
             allow_prior = bool(flat_args["allow_prior_session"])
         else:
+            # NEVER silently auto-elevate allow_prior_session=True when allow_global_undo=True;
+            # prior-session global FL Undo requires explicit caller opt-in.
+            # Only auto-elevate non-global-undo (scoped checkpoint / exact inverse) entries
+            # for single-step Undo.
             allow_prior = False
-            if steps == 1:
+            if steps == 1 and not allow_global:
                 with journal._lock:
                     journal._prune_expired_locked()
                     top = next(
@@ -1982,8 +2230,7 @@ class ConsoleServer:
                         ),
                         None,
                     )
-                allowed_prior = {"checkpoint", "inverse", "fl_undo"} if allow_global else {"checkpoint", "inverse"}
-                if top is not None and top.from_prior_session and top.strategy in allowed_prior:
+                if top is not None and top.from_prior_session and top.strategy in {"checkpoint", "inverse"}:
                     allow_prior = True
 
         return journal.rollback(
@@ -1999,7 +2246,7 @@ class ConsoleServer:
         self,
         flat_args: dict[str, Any],
         *,
-        mode: str = "read",
+        mode: Literal["read", "write"] = "read",
     ) -> tuple[str | None, dict[str, Any] | None]:
         raw_path = next(
             (flat_args[k] for k in _PATH_ALIAS_KEYS if isinstance(flat_args.get(k), str) and flat_args[k].strip()),
@@ -2008,7 +2255,9 @@ class ConsoleServer:
         if raw_path is None:
             raw_path = self._project_path
         if raw_path is not None:
-            guarded = _guard_optional_project_path(raw_path, require_flp=True, max_bytes=MAX_FLP_FILE_BYTES)
+            guarded = _guard_optional_project_path(
+                raw_path, require_flp=True, mode=mode, max_bytes=MAX_FLP_FILE_BYTES,
+            )
             return guarded, None
         from . import fl_windows, flp_transaction, project_sync
 
@@ -2019,7 +2268,9 @@ class ConsoleServer:
             title = None
         resolved = flp_transaction.resolve_live_project_path(window_title=str(title or ""))
         if resolved.get("ok") and resolved.get("path"):
-            guarded = _guard_optional_project_path(resolved["path"], require_flp=True, max_bytes=MAX_FLP_FILE_BYTES)
+            guarded = _guard_optional_project_path(
+                resolved["path"], require_flp=True, mode=mode, max_bytes=MAX_FLP_FILE_BYTES,
+            )
             return guarded, None
         running = bool(project_sync._is_fl_running()) if hasattr(project_sync, "_is_fl_running") else False
         return None, {
@@ -2033,6 +2284,109 @@ class ConsoleServer:
             "error": resolved.get("error") or ("fl_closed" if not running else "unsaved_project"),
             "hint": resolved.get("hint")
             or "Pass `project_path` explicitly (path to the saved `.flp`) or save the project in FL Studio first.",
+        }
+
+    def _cancel_job_safe(self, job_id: str) -> dict[str, Any]:
+        """Cancel an active job without ever instantiating `job_manager.get_job_manager()`.
+
+        For an active in-process job owned by an existing manager, runs its cancel hooks;
+        otherwise writes a targeted ``cancel_requested: True`` flag on ``job_id`` inside
+        ``jobs.json`` via ``state_store.update_state`` without touching any peer job status.
+        """
+        from . import job_manager, state_store
+
+        existing_mgr = job_manager._default
+        if existing_mgr is not None and not bool(getattr(existing_mgr, "_closed", False)):
+            owned_local = False
+            with existing_mgr._lock:
+                local_job = existing_mgr._jobs.get(job_id)
+                if local_job is not None and not local_job.read_only:
+                    owned_local = True
+            if owned_local:
+                job = existing_mgr.cancel(job_id)
+                out: dict[str, Any] = {
+                    "ok": bool(job.get("ok")),
+                    "job_id": job_id,
+                    "status": "cancelling" if (job.get("ok") and not job.get("done")) else str(job.get("status") or ""),
+                    "cancel_requested": bool(job.get("cancel_requested", False)),
+                    "job": job,
+                    "jobs": _collect_jobs(limit=15),
+                }
+                if not job.get("ok") and job.get("reason"):
+                    out["reason"] = job["reason"]
+                return out
+
+        if state_store.env_requests_persistence():
+            outcome: dict[str, Any] = {"state": "not_found", "row": None}
+
+            def _mark_cancel(disk: dict[str, Any] | None) -> dict[str, Any] | None:
+                if not isinstance(disk, dict) or not isinstance(disk.get("jobs"), list):
+                    outcome["state"] = "not_found"
+                    return None
+                rows = [copy.deepcopy(r) if isinstance(r, dict) else r for r in disk["jobs"]]
+                for row in rows:
+                    if not isinstance(row, dict) or row.get("job_id") != job_id:
+                        continue
+                    status = str(row.get("status") or "")
+                    if status in job_manager.FINISHED_STATES:
+                        outcome["state"] = "finished"
+                        outcome["row"] = dict(row)
+                        return None
+                    row["cancel_requested"] = True
+                    row["message"] = "cancelling"
+                    row["updated_at"] = time.time()
+                    outcome["state"] = "cancelling"
+                    outcome["row"] = dict(row)
+                    updated_doc = dict(disk)
+                    updated_doc["jobs"] = rows
+                    return updated_doc
+                outcome["state"] = "not_found"
+                return None
+
+            state_store.update_state(job_manager._JOBS_STATE_NAMESPACE, _mark_cancel)
+            jobs_list = _collect_jobs(limit=15)
+            matched = next((j for j in jobs_list if j.get("job_id") == job_id), None)
+
+            if outcome["state"] == "cancelling":
+                job_snap = dict(matched) if isinstance(matched, dict) else {
+                    "job_id": job_id,
+                    "status": str((outcome["row"] or {}).get("status") or job_manager.RUNNING),
+                    "cancel_requested": True,
+                    "message": "cancelling",
+                }
+                job_snap["ok"] = True
+                job_snap["cancel_requested"] = True
+                return {
+                    "ok": True,
+                    "job_id": job_id,
+                    "status": "cancelling",
+                    "cancel_requested": True,
+                    "job": job_snap,
+                    "jobs": jobs_list,
+                }
+            if outcome["state"] == "finished":
+                fin_status = str((outcome["row"] or {}).get("status") or "")
+                job_snap = dict(matched) if isinstance(matched, dict) else {
+                    "job_id": job_id,
+                    "status": fin_status,
+                    "done": True,
+                }
+                job_snap["ok"] = False
+                return {
+                    "ok": False,
+                    "job_id": job_id,
+                    "status": fin_status,
+                    "reason": f"job already {fin_status}",
+                    "job": job_snap,
+                    "jobs": jobs_list,
+                }
+
+        return {
+            "ok": False,
+            "job_id": job_id,
+            "error": "job_not_found",
+            "reason": f"unknown job id {job_id!r}",
+            "jobs": _collect_jobs(limit=15),
         }
 
     def _dispatch_direct(self, flat_name: str, flat_args: dict[str, Any]) -> dict[str, Any]:
@@ -2084,21 +2438,10 @@ class ConsoleServer:
                 return {"ok": True, "count": len(jobs), "active_count": active_count, "jobs": jobs}
 
             if flat_name == "fl_job_cancel":
-                from . import job_manager
-
                 job_id = flat_args.get("job_id")
                 if not isinstance(job_id, str) or not job_id.strip():
                     raise ValueError("job_id must be a non-empty string")
-                mgr = job_manager.get_job_manager()
-                job = mgr.cancel(job_id)
-                out = {
-                    "ok": bool(job.get("ok")),
-                    "job": job,
-                    "jobs": mgr.list_jobs(include_finished=True, limit=15),
-                }
-                if not job.get("ok") and job.get("reason"):
-                    out["reason"] = job["reason"]
-                return out
+                return self._cancel_job_safe(job_id.strip())
 
             if flat_name in ("fl_take_list", "fl_take_keep", "fl_take_discard"):
                 from . import state_store, variations
@@ -2134,7 +2477,12 @@ class ConsoleServer:
 
                 if flat_name == "fl_take_keep":
                     discard_others = bool(flat_args.get("discard_others", True))
-                    flp_path = _guard_optional_project_path(flat_args.get("flp_path"))
+                    raw_flp = flat_args.get("flp_path")
+                    flp_path = _guard_optional_project_path(
+                        raw_flp, require_flp=True, mode="write", max_bytes=MAX_FLP_FILE_BYTES,
+                    )
+                    if flp_path is not None:
+                        _guard_take_memory_sidecar(flp_path, pinned_project_path=self._project_path)
                     res = store.keep_take(
                         take_id,
                         call_bridge=bridge,
@@ -2154,6 +2502,7 @@ class ConsoleServer:
                             "select the pattern or restore the snapshot by hand."
                         )
                     out["takes"] = _normalize_console_takes_readonly(store.console_takes_payload())
+                    self._record_console_action(flat_name, flat_args, result=out, ok=True)
                     return out
 
                 res = store.discard_take(take_id, call_bridge=bridge)
@@ -2170,6 +2519,7 @@ class ConsoleServer:
                         "fl_ping, then clear the pattern by hand."
                     )
                 out["takes"] = _normalize_console_takes_readonly(store.console_takes_payload())
+                self._record_console_action(flat_name, flat_args, result=out, ok=True)
                 return out
 
             if flat_name == "project_sync_status":
@@ -2226,6 +2576,8 @@ class ConsoleServer:
                 from . import flp_transaction, project_sync
                 from .tools import project as project_tools
 
+                if flat_args.get("reopen"):
+                    raise ValueError("reopen=True is not permitted from Session Console HTTP actions")
                 resolved, err = self._resolve_direct_project_path(flat_args, mode="write")
                 if err is not None:
                     return err
@@ -2233,27 +2585,29 @@ class ConsoleServer:
                 version_id = flat_args.get("version_id")
                 if not isinstance(version_id, str) or not version_id.strip():
                     raise ValueError("version_id must be a non-empty string")
-                reopen = bool(flat_args.get("reopen", False))
                 mgr = flp_transaction.FlpTransactionManager(persist_pending=False)
                 res = mgr.rollback(
                     resolved,
                     version_id,
                     check_changed_fn=project_tools._changed_flag_check(),
-                    reopen_fn=project_tools._reopen_fn(reopen),
+                    reopen_fn=None,
                 )
                 if isinstance(res, dict) and res.get("ok"):
                     rb_path = res.get("path") or resolved
-                    if res.get("reloaded") is True:
-                        project_sync.mark_reloaded(rb_path)
-                    else:
-                        ver_label = res.get("version_id") or version_id
-                        project_sync.record_disk_commit(
-                            rb_path,
-                            version_id=res.get("version_id"),
-                            summary=f"Rolled back to {ver_label}",
-                            source="version_rollback",
-                        )
+                    ver_label = res.get("version_id") or version_id
+                    project_sync.record_disk_commit(
+                        rb_path,
+                        version_id=res.get("version_id"),
+                        summary=f"Rolled back to {ver_label}",
+                        source="version_rollback",
+                    )
                     session_console.record_sync_state(project_sync.get_sync_status(rb_path))
+                self._record_console_action(
+                    flat_name,
+                    flat_args,
+                    result=res,
+                    ok=bool(isinstance(res, dict) and res.get("ok")),
+                )
                 return res
 
             if flat_name == "plugin_patch_morph":
@@ -2267,7 +2621,7 @@ class ConsoleServer:
                 index = int(flat_args.get("index", 0))
                 slot = int(flat_args.get("slot", -1))
                 location = str(flat_args.get("location", "channel"))
-                t_val = float(flat_args.get("t", 0.5))
+                t_val = float(flat_args.get("t", flat_args.get("alpha", 0.5)))
                 dry_run = bool(flat_args.get("dry_run", True))
                 lock_groups = flat_args.get("lock_groups")
 
@@ -2291,7 +2645,7 @@ class ConsoleServer:
                 applied = sound_design.apply_param_changes(
                     client, index=index, slot=slot, location=location, changes=plan["changes"],
                 )
-                return {
+                out = {
                     **plan,
                     "ok": all(r["ok"] for r in applied),
                     "dry_run": False,
@@ -2299,8 +2653,18 @@ class ConsoleServer:
                     "applied_count": len(applied),
                     "applied": applied,
                 }
+                self._record_console_action(flat_name, flat_args, result=out, ok=bool(out["ok"]))
+                return out
         except RPCError as exc:
+            if not (flat_name == "plugin_patch_morph" and flat_args.get("dry_run", True) is True):
+                self._record_console_action(flat_name, flat_args, ok=False, error=str(exc))
             raise ValueError(str(exc)) from exc
+        except Exception as exc:
+            if flat_name in _JOURNALED_DIRECT_TOOLS and not (
+                flat_name == "plugin_patch_morph" and flat_args.get("dry_run", True) is True
+            ):
+                self._record_console_action(flat_name, flat_args, ok=False, error=str(exc))
+            raise
 
         raise ValueError(f"Unsupported direct console action {flat_name!r}")
 
@@ -2319,11 +2683,13 @@ class ConsoleServer:
 
     def dispatch(self, name: str, arguments: dict[str, Any]) -> Any:
         """Dispatch an allowlisted Session Console action."""
-        if not is_action_allowed(name, arguments, pinned_project_path=self._project_path):
+        validated = _validate_and_sanitize_action(name, arguments, pinned_project_path=self._project_path)
+        if validated is None:
             raise ValueError(f"Action {name!r} is not allowed in Session Console")
+        sanitized_arguments, _action_project_path = validated
         if self._dispatcher is not None:
-            return self._dispatcher(name, arguments)
-        return self._default_dispatch(name, arguments)
+            return self._dispatcher(name, sanitized_arguments)
+        return self._default_dispatch(name, sanitized_arguments)
 
 
 def serve_console(

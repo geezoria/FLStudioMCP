@@ -99,11 +99,12 @@ _MODERN_2BAR: dict[int, list[int]] = {
 }
 
 _HALFTIME_2BAR: dict[int, list[int]] = {
-    # "liquid / half-time" DnB feel, snare only on beat 3
-    KICK:  [1,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0,  1,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0],
-    SNARE: [0,0,0,0, 0,0,0,0, 1,0,0,0, 0,0,0,0,  0,0,0,0, 0,0,0,0, 1,0,0,0, 0,0,0,0],
-    CLHAT: [1,0,1,0, 1,0,1,0, 1,0,1,0, 1,0,1,0,  1,0,1,0, 1,0,1,0, 1,0,1,0, 1,0,1,0],
-    OPHAT: [0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,1,  0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,1],
+    # Modern halftime DnB: heavy beat-3 backbeat, syncopated kick pickups, ghost-snare shuffles & dynamic 16th hat pockets
+    KICK:  [1,0,0,0, 0,0,1,0, 0,0,0,0, 0,0,1,0,  1,0,0,0, 0,0,0,0, 0,0,0,1, 0,0,1,0],
+    SNARE: [0,0,0,0, 0,0,0,1, 1,0,0,1, 0,0,0,1,  0,0,0,0, 0,1,0,1, 1,0,0,0, 0,1,0,1],
+    CLHAT: [1,1,1,0, 1,0,1,1, 1,1,1,0, 1,1,1,1,  1,1,1,1, 1,0,1,1, 1,1,1,0, 1,1,1,1],
+    OPHAT: [0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,1,0,  0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,1],
+    RIDE:  [0,0,1,0, 0,0,0,0, 0,0,1,0, 0,0,0,0,  0,0,1,0, 0,0,0,0, 0,0,1,0, 0,0,1,0],
 }
 
 _NEURO_2BAR: dict[int, list[int]] = {
@@ -154,11 +155,14 @@ _DNB_MAIN_SNARE_VEL: dict[int, float] = {
 _DNB_GHOST_SNARE_VEL: dict[int, float] = {
     7: 0.34,
     9: 0.40,
+    11: 0.36,
     14: 0.38,
     15: 0.32,
     18: 0.36,
+    21: 0.35,
     23: 0.34,
     25: 0.42,
+    29: 0.38,
     30: 0.38,
     31: 0.33,
 }
@@ -527,15 +531,15 @@ def register(tools: ToolRegistrar) -> None:
         streaming normalization gain penalties, and true-peak safety margins for every
         platform. Runs offline without FL Studio; requires the `[audio]` extra.
         """
-        path_guard.guard_path(path, mode="read", purpose="audio file", allow_missing=True)
+        guarded = path_guard.guard_path(path, mode="read", purpose="audio file", allow_missing=True)
         err = _check_loudness_deps()
         if err:
             return {"ok": False, "error": err}
-        if not os.path.isfile(path):
-            return {"ok": False, "error": f"file not found: {path}"}
+        if not guarded.is_file():
+            return {"ok": False, "error": f"file not found: {guarded}"}
         from ..loudness import delivery_compliance_check, report
 
-        rep = report(path, -14.0)
+        rep = report(str(guarded), -14.0)
         session_console.record_meters(rep)
         return delivery_compliance_check(rep)
 
@@ -879,7 +883,7 @@ def register(tools: ToolRegistrar) -> None:
         ] = None,
         dry_run: Annotated[
             bool,
-            Field(description="If True, return the generated DnB notes offline without writing to FL Studio; False (default) writes to the target Piano Roll."),
+            Field(description="If True, return the generated DnB notes offline with canonical `time_bars` and `duration_bars` (ready for `piano_roll_add_notes`) without writing to FL Studio; False (default) writes to the target Piano Roll."),
         ] = False,
     ) -> dict[str, Any]:
         """Write a 2-bar 32-step Drum & Bass breakbeat as GM MIDI drum notes into a channel's Piano Roll (or preview offline with `dry_run=True`).
@@ -895,11 +899,20 @@ def register(tools: ToolRegistrar) -> None:
         notes = _dnb_drum_notes(style, repeats=repeats)
         bars = 2 * max(1, int(repeats))
         if dry_run:
+            bar_notes = [
+                {
+                    "midi": n["midi"],
+                    "time_bars": round(n["time"] / 4.0, 6),
+                    "duration_bars": round(n["duration"] / 4.0, 6),
+                    "velocity": n["velocity"],
+                }
+                for n in notes
+            ]
             return {
                 "ok": True,
                 "dry_run": True,
-                "notes": notes,
-                "note_count": len(notes),
+                "notes": bar_notes,
+                "note_count": len(bar_notes),
                 "style": style,
                 "bars": bars,
             }
@@ -1123,8 +1136,15 @@ def register(tools: ToolRegistrar) -> None:
             Field(description="Optional case-insensitive filename/folder/category keywords (e.g. 'trap dark', 'amen', 'rhodes')."),
         ] = "",
         category: Annotated[
-            Literal["kick", "808", "snare", "clap", "hat", "perc", "loop", "vox", "pad", "bass", "synth", "fx"] | None,
-            Field(description="Optional sound category filter."),
+            str | None,
+            Field(
+                description=(
+                    "Optional sound category filter. Canonical categories: 'kick', '808', 'snare', 'clap', "
+                    "'hat', 'perc', 'loop', 'vox', 'pad', 'bass', 'synth', 'fx'. Common aliases such as "
+                    "'hihat', 'hi-hat', 'hats', 'hh', 'cymbal', 'kicks', 'snares', '808s', 'vocal', 'sfx', "
+                    "'breaks', 'keys', 'lead' are normalized automatically."
+                ),
+            ),
         ] = None,
         key: Annotated[
             str | None,
@@ -1171,14 +1191,15 @@ def register(tools: ToolRegistrar) -> None:
         file paths can be passed directly into `project_flp_build` (`channels[].sample_path`)
         or `audio_slice`. Runs completely offline without FL Studio open.
         """
-        from ..sample_library import MAX_SEARCH_LIMIT, search_samples
+        from ..sample_library import MAX_SEARCH_LIMIT, _normalize_category, search_samples
 
         if isinstance(limit, bool) or not isinstance(limit, int) or not (1 <= limit <= MAX_SEARCH_LIMIT):
             raise ValueError(f"limit must be an integer between 1 and {MAX_SEARCH_LIMIT}, got {limit!r}")
         similar_to = _guard_optional_path(similar_to, mode="read", purpose="reference sample")
+        norm_category = _normalize_category(category)
         return search_samples(
             query=query,
-            category=category,
+            category=norm_category,
             key=key,
             bpm=bpm,
             bpm_tolerance=bpm_tolerance,
@@ -1401,8 +1422,8 @@ def register(tools: ToolRegistrar) -> None:
     @tools.write("Synthesize Audio One-Shot", destructive=False)
     def audio_synthesize_oneshot(
         kind: Annotated[
-            Literal["808", "kick", "snare", "hihat", "open_hat", "riser", "impact"],
-            Field(description="One-shot type to render: '808' (tuned sub bass with glide), 'kick', 'snare', 'hihat' (closed), 'open_hat', 'riser' (tempo-synced build) or 'impact' (boom/downlifter hit)."),
+            Literal["808", "kick", "snare", "clap", "hihat", "open_hat", "crash", "riser", "downlifter", "impact"],
+            Field(description="One-shot type to render: '808' (tuned sub bass with glide), 'kick', 'snare', 'clap' (layered handclap), 'hihat' (closed), 'open_hat', 'crash' (stereo crash cymbal), 'riser' (tempo-synced build), 'downlifter' (tempo-synced drop sweep), or 'impact' (sub boom hit)."),
         ],
         output_path: Annotated[
             str,
@@ -1410,15 +1431,15 @@ def register(tools: ToolRegistrar) -> None:
         ],
         root_note: Annotated[
             str | None,
-            Field(description="Pitch as a note name ('C2', 'F#1') or MIDI number string. Used by '808' (default C2), 'impact' (default C1) and 'kick' (converted to the body pitch in Hz; default 52 Hz). Ignored by other kinds."),
+            Field(description="Pitch as a note name ('C2', 'F2', 'F#1') or MIDI number string. Used by '808' (default C2), 'impact' (default C1), 'kick' (converted to the body pitch in Hz; default 52 Hz), 'riser' (key-locks 'pitch_up'/'sub_swell'/'noise_sweep'), and 'downlifter' (key-locks 'pitch_down'/'sub_drop'). Ignored by other kinds."),
         ] = None,
         duration_sec: Annotated[
             float | None,
-            Field(description="Length in seconds. None keeps the kind's default (808 1.2 s, kick 0.35 s, snare 0.25 s, hats auto, impact 2.5 s). Ignored by 'riser' (use `duration_bars`)."),
+            Field(description="Length in seconds. None keeps the kind's default (808 1.2 s, kick 0.35 s, snare 0.25 s, clap 0.28 s, hats auto, crash 2.2 s, impact 2.5 s). Ignored by 'riser' and 'downlifter' (use `duration_bars`)."),
         ] = None,
         punch: Annotated[
             float | None,
-            Field(description="Transient punch 0..1 for '808' (default 0.7) and 'kick' (default 0.8); for 'snare' it sets the snap amount (default 0.75). Ignored by other kinds."),
+            Field(description="Transient punch 0..1 for '808' (default 0.7) and 'kick' (default 0.8); for 'snare' sets the snap amount (default 0.75); for 'clap' tightens the multi-tap hand spread when `spread_ms` is omitted. Ignored by other kinds."),
         ] = None,
         grit: Annotated[
             float,
@@ -1434,20 +1455,24 @@ def register(tools: ToolRegistrar) -> None:
         ] = 800.0,
         bpm: Annotated[
             float,
-            Field(description="Tempo in BPM used by 'riser' to size `duration_bars` (default 128)."),
+            Field(description="Tempo in BPM used by 'riser' and 'downlifter' to size `duration_bars` (default 128)."),
         ] = 128.0,
         duration_bars: Annotated[
-            float,
-            Field(description="Riser length in 4/4 bars at `bpm` (default 4.0). 'riser' only."),
-        ] = 4.0,
+            float | None,
+            Field(description="Length in 4/4 bars at `bpm` for 'riser' (default 4.0) and 'downlifter' (default 2.0). Ignored by other kinds."),
+        ] = None,
         style: Annotated[
             str | None,
-            Field(description="Flavor preset: 'kick'/'snare' accept trap, house, dnb, boom_bap (default trap); 'riser' accepts noise_sweep, pitch_up, sub_swell (default noise_sweep). Ignored by other kinds."),
+            Field(description="Flavor preset: 'kick'/'snare' accept trap, house, dnb, boom_bap (default trap); 'riser' accepts noise_sweep, pitch_up, sub_swell (default noise_sweep); 'downlifter' accepts noise_sweep, pitch_down, sub_drop (default noise_sweep). Ignored by other kinds."),
         ] = None,
         brightness: Annotated[
             float,
-            Field(description="High-frequency brightness 0..1 for 'hihat' and 'open_hat' (default 0.7)."),
+            Field(description="High-frequency brightness 0..1 for 'hihat', 'open_hat', 'clap', and 'crash' (default 0.7)."),
         ] = 0.7,
+        spread_ms: Annotated[
+            float | None,
+            Field(description="Multi-tap handclap flam spread in milliseconds (2..35 ms, default 11 ms) for 'clap' only."),
+        ] = None,
         sample_rate: Annotated[
             int,
             Field(description="Output sample rate in Hz (e.g. 44100 default, 48000)."),
@@ -1457,7 +1482,7 @@ def register(tools: ToolRegistrar) -> None:
             Field(description="If True, replace an existing file at `output_path`; False (default) refuses to overwrite."),
         ] = False,
     ) -> dict[str, Any]:
-        """Render a royalty-free drum or bass one-shot (808, kick, snare, hats, riser, impact) to a stereo WAV with offline DSP synthesis.
+        """Render a royalty-free drum, bass, or transition FX one-shot (`808`, `kick`, `snare`, `clap`, `hihat`, `open_hat`, `crash`, `riser`, `downlifter`, `impact`) to a stereo WAV with offline DSP synthesis.
 
         Runs without FL Studio; writes only `output_path` (peak-normalized to -1 dBFS). Only the
         parameters that apply to the chosen `kind` are used; the rest are ignored. Drag the result
@@ -1466,10 +1491,10 @@ def register(tools: ToolRegistrar) -> None:
         """
         from .. import audio_synth
 
-        path_guard.guard_path(output_path, mode="write", purpose="output audio", allow_missing=True)
+        guarded_out = path_guard.guard_path(output_path, mode="write", purpose="output audio", allow_missing=True)
         key = kind.strip().lower()
         params: dict[str, Any] = {"sample_rate": sample_rate, "overwrite": overwrite}
-        if key != "riser" and duration_sec is not None:
+        if key not in ("riser", "downlifter") and duration_sec is not None:
             params["duration_sec"] = duration_sec
         if key == "808":
             params.update(grit=grit, glide_semitones=glide_semitones, decay_ms=decay_ms)
@@ -1489,16 +1514,34 @@ def register(tools: ToolRegistrar) -> None:
                 params["snap"] = punch
             if style is not None:
                 params["style"] = style
-        elif key in ("hihat", "open_hat"):
+        elif key == "clap":
+            params["brightness"] = brightness
+            if spread_ms is not None:
+                params["spread_ms"] = spread_ms
+            elif punch is not None:
+                snap_unit = audio_synth._unit("punch", punch)
+                params["spread_ms"] = round(22.0 - 16.0 * snap_unit, 2)
+        elif key in ("hihat", "open_hat", "crash"):
             params["brightness"] = brightness
         elif key == "riser":
-            params.update(duration_bars=duration_bars, bpm=bpm)
+            params["bpm"] = bpm
+            params["duration_bars"] = 4.0 if duration_bars is None else duration_bars
             if style is not None:
                 params["style"] = style
+            if root_note is not None:
+                params["root_note"] = root_note
+        elif key == "downlifter":
+            params["bpm"] = bpm
+            if duration_bars is not None:
+                params["duration_bars"] = duration_bars
+            if style is not None:
+                params["style"] = style
+            if root_note is not None:
+                params["root_note"] = root_note
         elif key == "impact":
             if root_note is not None:
                 params["root_note"] = root_note
-        return audio_synth.synthesize_one_shot(key, output_path, **params)
+        return audio_synth.synthesize_one_shot(key, guarded_out, **params)
 
     @tools.read("Transcribe Drum Stem")
     def audio_transcribe_drums(
