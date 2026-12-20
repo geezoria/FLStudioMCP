@@ -59,10 +59,22 @@ CHORD_TEMPLATES: tuple[tuple[str, str, tuple[int, ...]], ...] = (
     ("maj9", "maj9", (0, 4, 7, 11, 2)),
     ("min9", "m9", (0, 3, 7, 10, 2)),
     ("dom9", "9", (0, 4, 7, 10, 2)),
+    ("add9", "add9", (0, 4, 7, 2)),
     ("m7b5", "m7b5", (0, 3, 6, 10)),
     ("sus2", "sus2", (0, 2, 7)),
     ("sus4", "sus4", (0, 5, 7)),
+    ("7sus4", "7sus4", (0, 5, 7, 10)),
     ("dim", "dim", (0, 3, 6)),
+    ("11", "11", (0, 7, 10, 2, 5)),
+    ("11", "11", (0, 4, 7, 10, 2, 5)),
+    ("11", "11", (0, 4, 7, 10, 5)),
+    ("min11", "m11", (0, 3, 7, 10, 2, 5)),
+    ("min11", "m11", (0, 3, 7, 10, 5)),
+    ("13", "13", (0, 4, 7, 10, 2, 9)),
+    ("13", "13", (0, 4, 7, 10, 9)),
+    ("13", "13", (0, 4, 10, 2, 9)),
+    ("maj13", "maj13", (0, 4, 7, 11, 2, 9)),
+    ("min13", "m13", (0, 3, 7, 10, 2, 9)),
 )
 
 MAX_ANALYSIS_SEC = 240.0
@@ -792,18 +804,20 @@ def _window_chroma_stereo(seg_stereo: Any, sr: int | float) -> tuple[Any, Any]:
 
         if p2 > 0.015 * p0:
             if j3 >= 0:
-                adj_p[j3] = max(0.0, adj_p[j3] - min(0.24 * p0, 0.72 * p2))
+                adj_p[j3] = max(0.0, adj_p[j3] - min(0.16 * p0, 0.55 * p2))
             if j5 >= 0:
-                adj_p[j5] = max(0.0, adj_p[j5] - min(0.08 * p0, 0.35 * p2))
+                adj_p[j5] = max(0.0, adj_p[j5] - min(0.06 * p0, 0.28 * p2))
             if j6 >= 0:
-                adj_p[j6] = max(0.0, adj_p[j6] - min(0.04 * p0, 0.20 * p2))
+                adj_p[j6] = max(0.0, adj_p[j6] - min(0.03 * p0, 0.16 * p2))
         elif p5 > 0.005 * p0:
             if j3 >= 0:
-                adj_p[j3] = max(0.0, adj_p[j3] - min(0.18 * p0, adj_p[j3]))
+                adj_p[j3] = max(0.0, adj_p[j3] - min(0.14 * p0, adj_p[j3]))
             if j5 >= 0:
-                adj_p[j5] = max(0.0, adj_p[j5] - min(0.07 * p0, adj_p[j5]))
+                adj_p[j5] = max(0.0, adj_p[j5] - min(0.06 * p0, adj_p[j5]))
 
-    full_c = np.zeros(12, dtype=np.float64)
+    # Aggregate pitch-class energy with octave-doubling normalization (`max_oct + 0.15 * rest`)
+    # so octave-doubled roots never drown upper chord extensions (e.g. m9/11/13 above 520 Hz).
+    pc_octave_bins: list[dict[int, float]] = [{} for _ in range(12)]
     bass_c = np.zeros(12, dtype=np.float64)
     for (f_pk, p_orig), p_clean in zip(peaks, adj_p):
         midi_f = 69.0 + 12.0 * math.log2(f_pk / 440.0)
@@ -813,32 +827,47 @@ def _window_chroma_stereo(seg_stereo: Any, sr: int | float) -> tuple[Any, Any]:
             continue
         tune_w = math.exp(-0.5 * (dev / 0.20) ** 2)
         pc = nearest % 12
+        oct_idx = nearest // 12
         if p_clean > 0.0:
-            # Mid-register harmonic bed (130-520 Hz) dominates chord identity; melody register
-            # (> 880 Hz) is strongly downweighted so top vocals/leads don't skew chord detection.
+            # Preserve the full chord + upper-extension zone (130-780 Hz covers roots through 9th/11th/13th);
+            # taper gracefully above 780 Hz so sustained upper extensions survive while high melody notes fade.
             if f_pk < 130.0:
-                reg_w = 0.90
-            elif f_pk <= 520.0:
+                reg_w = 0.92
+            elif f_pk <= 780.0:
                 reg_w = 1.0
-            elif f_pk <= 880.0:
-                reg_w = 0.50
+            elif f_pk <= 1050.0:
+                reg_w = 0.72
             else:
-                reg_w = 0.10
-            full_c[pc] += p_clean * tune_w * reg_w
+                reg_w = 0.15
+            contrib = p_clean * tune_w * reg_w
+            pc_octave_bins[pc][oct_idx] = pc_octave_bins[pc].get(oct_idx, 0.0) + contrib
         if 40.0 <= f_pk <= 240.0 and p_orig > 0.0:
             bass_w = (120.0 / max(f_pk, 45.0)) ** 1.6
             bass_c[pc] += p_orig * tune_w * bass_w
 
+    full_c = np.zeros(12, dtype=np.float64)
+    for pc, oct_map in enumerate(pc_octave_bins):
+        if not oct_map:
+            continue
+        vals = sorted(oct_map.values(), reverse=True)
+        full_c[pc] = vals[0] + 0.15 * sum(vals[1:])
+
     with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
-        full_c = np.power(np.maximum(full_c, 0.0), 0.65)
+        full_c = np.power(np.maximum(full_c, 0.0), 0.50)
     full_c[np.abs(full_c) < 1e-30] = 0.0
     bass_c[np.abs(bass_c) < 1e-30] = 0.0
     return full_c, bass_c
 
 
-def _voice_lead_chord(root_pc: int, intervals: tuple[int, ...], prev_voicing: list[int] | None) -> list[int]:
+def _voice_lead_chord(
+    root_pc: int,
+    intervals: tuple[int, ...],
+    prev_voicing: list[int] | None,
+    *,
+    bass_pc: int | None = None,
+) -> list[int]:
     """Choose a clean closed-position MIDI voicing near C4-C5 with minimal movement from `prev_voicing`."""
-    pcs = [(root_pc + iv) % 12 for iv in intervals]
+    pcs = list(dict.fromkeys((root_pc + iv) % 12 for iv in intervals))
     best_voicing: list[int] | None = None
     best_cost = 1e9
     for base_oct in (48, 60):
@@ -857,8 +886,9 @@ def _voice_lead_chord(root_pc: int, intervals: tuple[int, ...], prev_voicing: li
                 # Prefer root position around C4 (MIDI 60..68) for the first chord.
                 cost = abs(avg - 63.5) + (0.0 if inv == 0 else 1.5)
             else:
-                k = min(len(voicing), len(prev_voicing))
-                cost = sum(abs(voicing[i] - prev_voicing[i]) for i in range(k)) + 0.2 * abs(avg - 64.0)
+                prev_upper = prev_voicing[1:] if len(prev_voicing) > len(voicing) else prev_voicing
+                k = min(len(voicing), len(prev_upper))
+                cost = sum(abs(voicing[i] - prev_upper[i]) for i in range(k)) + 0.2 * abs(avg - 64.0)
             if cost < best_cost:
                 best_cost = cost
                 best_voicing = voicing
@@ -870,6 +900,15 @@ def _voice_lead_chord(root_pc: int, intervals: tuple[int, ...], prev_voicing: li
                 nxt += 12
             voicing.append(nxt)
         best_voicing = voicing
+    if bass_pc is not None and bass_pc != root_pc:
+        upper_lo = best_voicing[0]
+        target_hi = upper_lo - 3
+        b_midi = (target_hi // 12) * 12 + (bass_pc % 12)
+        while b_midi > target_hi:
+            b_midi -= 12
+        b_midi = max(28, min(55, b_midi))
+        if b_midi < best_voicing[0]:
+            return [b_midi, *best_voicing]
     return best_voicing
 
 
@@ -1115,8 +1154,11 @@ def transcribe_harmonic_stem(
             scores = templates @ c_unit
         bass_sum = float(np.sum(bass_c))
         bass_max = float(np.max(bass_c))
-        # Apply +0.12 bass-root bonus whenever 55-240 Hz exhibits a clear dominant bass peak.
-        clear_bass = bass_max > 1e-12 and bass_sum > 1e-12 and (bass_max / bass_sum) >= 0.30
+        bass_ratio = (bass_max / bass_sum) if (bass_max > 1e-12 and bass_sum > 1e-12) else 0.0
+        # Apply +0.075 bass-root bonus whenever 40-240 Hz exhibits a clear dominant bass peak
+        # (strong enough to break equal-cardinality root ties without letting a 3-note subset
+        # beat a 4-note slash chord like Dm7/F or Fmaj7/A).
+        clear_bass = bass_ratio >= 0.30
         bass_root = int(np.argmax(bass_c)) if clear_bass else -1
 
         best_idx = -1
@@ -1124,7 +1166,7 @@ def transcribe_harmonic_stem(
         best_cos = 0.0
         for idx_t, (root_pc, qual, _label, intervals) in enumerate(meta):
             cos = float(scores[idx_t])
-            bonus = 0.12 if (bass_root == root_pc) else 0.0
+            bonus = 0.075 if (bass_root == root_pc) else 0.0
             if len(intervals) == 3:
                 bonus += 0.015
             # Penalize chords missing a defining chord tone (< 22% of peak compressed chroma).
@@ -1140,9 +1182,18 @@ def transcribe_harmonic_stem(
             continue
 
         root_pc, qual, label, intervals = meta[best_idx]
+        # Emit slash-bass notation (`root/bass`) when low-register bass pitch class != chord root
+        # with strong confidence (`bass_ratio >= 0.45`).
+        slash_bass_pc: int | None = None
+        if bass_root >= 0 and bass_root != root_pc and bass_ratio >= 0.45:
+            slash_bass_pc = bass_root
+            label = f"{label}/{_NOTE_NAMES[slash_bass_pc]}"
         raw_windows.append({
             "root_pc": root_pc,
             "root": _NOTE_NAMES[root_pc],
+            "bass_pc": slash_bass_pc if slash_bass_pc is not None else root_pc,
+            "bass": _NOTE_NAMES[slash_bass_pc] if slash_bass_pc is not None else _NOTE_NAMES[root_pc],
+            "is_slash": slash_bass_pc is not None,
             "quality": qual,
             "label": label,
             "intervals": intervals,
@@ -1160,6 +1211,7 @@ def transcribe_harmonic_stem(
             merged
             and merged[-1]["root"] == entry["root"]
             and merged[-1]["quality"] == entry["quality"]
+            and merged[-1].get("bass") == entry.get("bass")
             and abs(merged[-1]["end_bar"] - entry["start_bar"]) <= 1e-3
         ):
             prev = merged[-1]
@@ -1173,10 +1225,17 @@ def transcribe_harmonic_stem(
     chord_notes: list[dict[str, Any]] = []
     prev_voicing: list[int] | None = None
     for item in merged:
-        voicing = _voice_lead_chord(item["root_pc"], item["intervals"], prev_voicing)
+        voicing = _voice_lead_chord(
+            item["root_pc"],
+            item["intervals"],
+            prev_voicing,
+            bass_pc=item["bass_pc"] if item.get("is_slash") else None,
+        )
         prev_voicing = voicing
-        chord_obj = {
+        chord_obj: dict[str, Any] = {
             "root": item["root"],
+            "bass": item["bass"],
+            "is_slash": bool(item.get("is_slash")),
             "quality": item["quality"],
             "label": item["label"],
             "start_bar": item["start_bar"],

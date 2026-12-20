@@ -355,6 +355,178 @@ KIT_STYLES: dict[str, dict[str, Any]] = {
             "808": [(0, 6, 0), (10, 5, 0)],
         },
     },
+    "amapiano": {
+        "label": "Amapiano", "bpm": 113.0, "default_key": "F#", "scale": "minor", "insert_offset": 1,
+        "color": "#D4882A", "tags": ("amapiano", "log", "shaker", "afro"),
+        "characters": {"kick": "subby", "snare": "short", "clap": "short", "hihat_closed": "bright",
+                       "hihat_open": "bright", "perc": "short", "808": "punchy", "riser": "long", "impact": "long"},
+        "synth_kinds": {"808": "log_drum", "hihat_closed": "shaker", "perc": "shaker"},
+        "synth": {
+            "kick": {"style": "amapiano", "pitch_hz": 48.0, "punch": 0.65, "duration_sec": 0.38},
+            "snare": {"style": "rim", "tone_hz": 420.0, "snap": 0.65, "duration_sec": 0.14},
+            "clap": {"style": "house", "tone_hz": 520.0, "snap": 0.82, "duration_sec": 0.18},
+            "hihat_closed": {"brightness": 0.78, "tightness": 0.70, "duration_sec": 0.12},
+            "hihat_open": {"brightness": 0.72, "duration_sec": 0.34},
+            "perc": {"brightness": 0.62, "tightness": 0.55, "duration_sec": 0.15},
+            "808": {"duration_sec": 0.55, "knock": 0.82, "warmth": 0.60, "decay_ms": 340.0},
+            "riser": {"duration_bars": 4.0, "style": "noise_sweep"},
+            "impact": {"duration_sec": 2.2},
+        },
+        "fx_chains": {"kick": "kick_punch", "snare": "snare_crack", "808": "bass_control"},
+        "bus_chain": "drum_bus",
+        "pattern": {
+            "kick": [(0, 0.95), (4, 0.90), (8, 0.95), (12, 0.90)],
+            "snare": [(6, 0.62), (14, 0.68)], "clap": [(4, 0.55), (12, 0.60)],
+            "hihat_closed": _sixteenths(0.74, 0.42),
+            "hihat_open": [(14, 0.45)],
+            "perc": [(2, 0.58), (6, 0.52), (10, 0.60), (14, 0.54)],
+            "808": [(0, 3, 0), (3, 3, 0), (7, 2, 4), (10, 3, 0), (13, 3, 7)],
+        },
+    },
+    "afrobeats": {
+        "label": "Afrobeats", "bpm": 105.0, "default_key": "A", "scale": "minor", "insert_offset": 1,
+        "color": "#E06D2F", "tags": ("afrobeats", "afro", "shaker", "rim"),
+        "characters": {"kick": "punchy", "snare": "short", "clap": "short", "hihat_closed": "bright",
+                       "hihat_open": "bright", "perc": "short", "808": "tonal", "riser": "long", "impact": "long"},
+        "synth_kinds": {"perc": "shaker"},
+        "synth": {
+            "kick": {"style": "house", "pitch_hz": 54.0, "punch": 0.78, "duration_sec": 0.34},
+            "snare": {"style": "rim", "tone_hz": 460.0, "snap": 0.75, "duration_sec": 0.13},
+            "clap": {"style": "house", "tone_hz": 540.0, "snap": 0.85, "duration_sec": 0.18},
+            "hihat_closed": {"brightness": 0.72, "duration_sec": 0.05},
+            "hihat_open": {"brightness": 0.70, "duration_sec": 0.30},
+            "perc": {"brightness": 0.74, "tightness": 0.68, "duration_sec": 0.13},
+            "808": {"duration_sec": 0.9, "punch": 0.60, "grit": 0.22, "decay_ms": 550.0},
+            "riser": {"duration_bars": 2.0, "style": "noise_sweep"},
+            "impact": {"duration_sec": 2.0},
+        },
+        "fx_chains": {"kick": "kick_punch", "snare": "snare_crack", "808": "bass_control"},
+        "bus_chain": "drum_bus",
+        "pattern": {
+            "kick": [(0, 1.0), (6, 0.84), (10, 0.92)],
+            "snare": [(3, 0.88), (6, 0.70), (11, 0.90), (14, 0.74)], "clap": [(11, 0.55)],
+            "hihat_closed": _eighths(0.68, 0.48),
+            "hihat_open": [(14, 0.48)],
+            "perc": _sixteenths(0.72, 0.44),
+            "808": [(0, 6, 0), (6, 4, 0), (10, 6, -2)],
+        },
+    },
+    "uk_garage": {
+        "label": "UK Garage", "bpm": 132.0, "default_key": "G", "scale": "minor", "insert_offset": 1,
+        "color": "#3A78C9", "tags": ("uk_garage", "ukg", "2step", "garage"),
+        "characters": {"kick": "punchy", "snare": "bright", "clap": "bright", "hihat_closed": "short",
+                       "hihat_open": "bright", "perc": "short", "808": "subby", "riser": "long", "impact": "long"},
+        "synth": {
+            "kick": {"style": "uk_garage", "pitch_hz": 56.0, "punch": 0.86, "duration_sec": 0.28},
+            "snare": {"style": "rim", "tone_hz": 310.0, "snap": 0.86, "duration_sec": 0.16},
+            "clap": {"style": "house", "tone_hz": 580.0, "snap": 0.94, "duration_sec": 0.18},
+            "hihat_closed": {"brightness": 0.84, "duration_sec": 0.045},
+            "hihat_open": {"brightness": 0.82, "duration_sec": 0.26},
+            "perc": {"style": "rim", "tone_hz": 520.0, "snap": 0.55, "duration_sec": 0.10},
+            "808": {"duration_sec": 0.75, "punch": 0.68, "grit": 0.28, "decay_ms": 480.0},
+            "riser": {"duration_bars": 4.0, "style": "pitch_up"},
+            "impact": {"duration_sec": 2.0},
+        },
+        "fx_chains": {"kick": "kick_punch", "snare": "snare_crack", "clap": "snare_crack", "808": "sub_mono_tight"},
+        "bus_chain": "drum_bus",
+        "pattern": {
+            "kick": [(0, 1.0), (7.28, 0.74), (10, 0.92)],
+            "snare": [(4, 0.96), (9.28, 0.42), (12, 0.96), (15.28, 0.40)],
+            "clap": [(4, 0.75), (12, 0.75)],
+            "hihat_closed": [(0, 0.80), (3.28, 0.58), (4, 0.72), (6, 0.64),
+                             (8, 0.80), (11.28, 0.58), (12, 0.72), (14, 0.64)],
+            "hihat_open": [(2, 0.62), (10, 0.62)],
+            "perc": [(7.28, 0.48), (15.28, 0.46)],
+            "808": [(0, 3, 0), (3, 3, 2), (7, 3, 0), (10, 4, 4), (14, 2, 2)],
+        },
+    },
+    "melodic_techno": {
+        "label": "Melodic Techno", "bpm": 126.0, "default_key": "F", "scale": "minor", "insert_offset": 1,
+        "color": "#384E77", "tags": ("melodic_techno", "techno", "afterlife", "acid"),
+        "characters": {"kick": "punchy", "snare": "short", "clap": "dark", "hihat_closed": "short",
+                       "hihat_open": "bright", "perc": "tonal", "808": "subby", "riser": "long", "impact": "dark"},
+        "synth": {
+            "kick": {"style": "melodic_techno", "pitch_hz": 50.0, "punch": 0.90, "duration_sec": 0.40},
+            "snare": {"style": "dnb", "tone_hz": 230.0, "snap": 0.68, "duration_sec": 0.16},
+            "clap": {"style": "house", "tone_hz": 490.0, "snap": 0.92, "duration_sec": 0.24},
+            "hihat_closed": {"brightness": 0.82, "duration_sec": 0.04},
+            "hihat_open": {"brightness": 0.86, "duration_sec": 0.30},
+            "perc": {"style": "house", "tone_hz": 440.0, "snap": 0.35, "duration_sec": 0.11},
+            "808": {"duration_sec": 0.55, "punch": 0.52, "grit": 0.42, "decay_ms": 320.0},
+            "riser": {"duration_bars": 4.0, "style": "noise_sweep"},
+            "impact": {"duration_sec": 3.0},
+        },
+        "fx_chains": {"kick": "kick_punch", "clap": "snare_crack", "808": "sub_mono_tight"},
+        "bus_chain": "drum_bus",
+        "pattern": {
+            "kick": [(0, 1.0), (4, 1.0), (8, 1.0), (12, 1.0)],
+            "snare": [], "clap": [(4, 0.78), (12, 0.78)],
+            "hihat_closed": [(s, 0.52 if s % 2 else 0.36) for s in (0.0, 1.0, 3.0, 4.0, 5.0, 7.0,
+                                                                     8.0, 9.0, 11.0, 12.0, 13.0, 15.0)],
+            "hihat_open": [(2, 0.76), (6, 0.76), (10, 0.76), (14, 0.76)],
+            "perc": [(3, 0.44), (11, 0.44)],
+            "808": [(1, 1, 0), (2, 1, 0), (3, 1, 0), (5, 1, 0), (6, 1, 0), (7, 1, 0),
+                    (9, 1, 0), (10, 1, 0), (11, 1, 0), (13, 1, 0), (14, 1, 0), (15, 1, 4)],
+        },
+    },
+    "rnb_neosoul": {
+        "label": "R&B / Neo-Soul", "bpm": 84.0, "default_key": "D", "scale": "dorian", "insert_offset": 1,
+        "color": "#9B4D7A", "tags": ("neosoul", "neo_soul", "rnb", "soul", "dilla"),
+        "characters": {"kick": "subby", "snare": "dark", "clap": "dark", "hihat_closed": "short",
+                       "hihat_open": "dark", "perc": "tonal", "808": "tonal", "riser": "long", "impact": "dark"},
+        "synth": {
+            "kick": {"style": "boom_bap", "pitch_hz": 52.0, "punch": 0.62, "duration_sec": 0.42},
+            "snare": {"style": "boom_bap", "tone_hz": 182.0, "snap": 0.58, "duration_sec": 0.24},
+            "clap": {"style": "boom_bap", "tone_hz": 430.0, "snap": 0.80, "duration_sec": 0.22},
+            "hihat_closed": {"brightness": 0.50, "duration_sec": 0.06},
+            "hihat_open": {"brightness": 0.48, "duration_sec": 0.36},
+            "perc": {"style": "rim", "tone_hz": 380.0, "snap": 0.42, "duration_sec": 0.12},
+            "808": {"duration_sec": 1.6, "punch": 0.42, "grit": 0.14, "decay_ms": 1150.0},
+            "riser": {"duration_bars": 2.0, "style": "sub_swell"},
+            "impact": {"duration_sec": 2.4},
+        },
+        "fx_chains": {"kick": "kick_punch", "snare": "snare_crack", "clap": "snare_crack", "808": "bass_control"},
+        "bus_chain": "drum_bus",
+        "pattern": {
+            "kick": [(0, 0.96), (6.22, 0.68), (9.18, 0.82)],
+            "snare": [(4.12, 0.90), (12.14, 0.92)],
+            "clap": [(12.14, 0.48)],
+            "hihat_closed": [(0, 0.68), (2.22, 0.46), (4.06, 0.64), (6.22, 0.46),
+                             (8, 0.68), (10.22, 0.46), (12.06, 0.64), (14.22, 0.48)],
+            "hihat_open": [(14.22, 0.44)],
+            "perc": [(3.22, 0.38), (11.22, 0.40)],
+            "808": [(0, 6, 0), (6, 3, 2), (9, 5, 4), (14, 2, 2)],
+        },
+    },
+    "phonk": {
+        "label": "Phonk", "bpm": 142.0, "default_key": "C#", "scale": "phrygian", "insert_offset": 1,
+        "color": "#7B1E3C", "tags": ("phonk", "memphis", "cowbell", "drift"),
+        "characters": {"kick": "punchy", "snare": "bright", "clap": "bright", "hihat_closed": "short",
+                       "hihat_open": "bright", "perc": "tonal", "808": "subby", "riser": "long", "impact": "dark"},
+        "synth_kinds": {"perc": "cowbell"},
+        "synth": {
+            "kick": {"style": "phonk", "pitch_hz": 50.0, "punch": 0.92, "duration_sec": 0.34},
+            "snare": {"style": "phonk", "tone_hz": 195.0, "snap": 0.88, "duration_sec": 0.22},
+            "clap": {"style": "trap", "tone_hz": 470.0, "snap": 0.92, "duration_sec": 0.20},
+            "hihat_closed": {"brightness": 0.80, "duration_sec": 0.045},
+            "hihat_open": {"brightness": 0.74, "duration_sec": 0.32},
+            "perc": {"duration_sec": 0.32, "decay_ms": 210.0, "grit": 0.55},
+            "808": {"duration_sec": 1.6, "punch": 0.82, "grit": 0.82, "decay_ms": 1150.0},
+            "riser": {"duration_bars": 2.0, "style": "sub_swell"},
+            "impact": {"duration_sec": 2.8},
+        },
+        "fx_chains": {"kick": "kick_punch", "snare": "snare_crack", "clap": "snare_crack", "808": "sub_mono_tight"},
+        "bus_chain": "drum_bus",
+        "pattern": {
+            "kick": [(0, 1.0), (6, 0.84), (10, 0.94)],
+            "snare": [(8, 1.0)], "clap": [(8, 0.82)],
+            "hihat_closed": [*_eighths(0.76, 0.56)[:6], (12, 0.74), (13, 0.58), (13.5, 0.62),
+                             (14, 0.72), (14.5, 0.64), (15, 0.74), (15.5, 0.78)],
+            "hihat_open": [(6, 0.56)],
+            "perc": [(0, 0.86), (3, 0.78), (6, 0.82), (8, 0.74), (11, 0.84), (14, 0.80)],
+            "808": [(0, 6, 0), (6, 4, 1), (10, 6, 0)],
+        },
+    },
 }
 
 _STYLE_ALIASES = {
@@ -365,7 +537,13 @@ _STYLE_ALIASES = {
     "lo_fi": "lofi", "lofi_hip_hop": "lofi", "lo_fi_hip_hop": "lofi", "chillhop": "lofi", "chill_hop": "lofi",
     "r&b": "rnb", "r_n_b": "rnb", "randb": "rnb", "soul": "rnb",
     "deep_house": "house", "tech_house": "house", "edm": "pop",
+    "afrobeat": "afrobeats", "afro": "afrobeats",
+    "ukg": "uk_garage", "2step": "uk_garage", "2_step": "uk_garage", "garage": "uk_garage", "ukg_2step": "uk_garage",
+    "afterlife": "melodic_techno", "acid_techno": "melodic_techno", "melodic_tech": "melodic_techno",
+    "neosoul": "rnb_neosoul", "neo_soul": "rnb_neosoul", "neo_rnb": "rnb_neosoul", "rnb_neo_soul": "rnb_neosoul",
+    "drift_phonk": "phonk", "memphis": "phonk", "memphis_phonk": "phonk",
 }
+STYLE_ALIASES = _STYLE_ALIASES
 
 _NOTE_PCS = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
 _SHARP_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
@@ -654,6 +832,11 @@ class _Synth:
         except (ValueError, OSError) as exc:
             self.warnings.append(f"Synthesizing {kind} failed: {exc}")
             return None
+
+
+def _synth_kind(slot: str, blueprint: dict[str, Any]) -> str:
+    override = (blueprint.get("synth_kinds") or {}).get(slot)
+    return str(override) if override else str(SLOT_INFO[slot]["synth_kind"])
 
 
 def _synth_params(slot: str, blueprint: dict[str, Any], *, root: str, bpm: float) -> dict[str, Any]:
@@ -1154,11 +1337,12 @@ def build_kit(
             out_dir.mkdir(parents=True, exist_ok=True)
             target = _unique_path(out_dir, f"{style_key}_{slot}" + (f"_{root.replace('#', 's')}" if pitched else ""))
             params = _synth_params(slot, bp, root=root, bpm=bpm)
-            rendered = synth(info["synth_kind"], target, params)
+            slot_synth_kind = _synth_kind(slot, bp)
+            rendered = synth(slot_synth_kind, target, params)
             if rendered is not None:
                 synth_meta: dict[str, Any] = {"subtype": rendered.get("subtype")}
-                if pitched:
-                    synth_meta["kind"] = info["synth_kind"]
+                if pitched or slot_synth_kind != info["synth_kind"]:
+                    synth_meta["kind"] = slot_synth_kind
                     synth_meta["params"] = params
                 if rendered.get("fundamental_hz") is not None:
                     synth_meta["fundamental_hz"] = rendered.get("fundamental_hz")
@@ -1459,6 +1643,7 @@ __all__ = [
     "OPTIONAL_SLOTS",
     "SLOT_INFO",
     "SLOT_ORDER",
+    "STYLE_ALIASES",
     "build_kit",
     "list_styles",
     "parse_key",

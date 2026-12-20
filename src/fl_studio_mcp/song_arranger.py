@@ -290,6 +290,276 @@ EXTRA_ARRANGEMENT_TEMPLATES: dict[str, list[dict[str, Any]]] = {
             "active_roles": ["pad", "chords"], "transition_in": None, "filter_sweep": False,
         },
     ],
+    "amapiano": [
+        {
+            "name": "Intro", "bars": 8, "density": 0.38, "energy_target": 0.35,
+            "active_roles": ["hats", "pad", "chords"], "transition_in": None, "filter_sweep": False,
+        },
+        {
+            "name": "Groove", "bars": 8, "density": 0.62, "energy_target": 0.58,
+            "active_roles": ["kick", "hats", "snare", "chords", "pad"],
+            "transition_in": "fill", "filter_sweep": False,
+        },
+        {
+            "name": "Build 1", "bars": 4, "density": 0.74, "energy_target": 0.72,
+            "active_roles": ["kick", "hats", "chords", "pad", "vocal"],
+            "transition_in": "riser", "filter_sweep": True,
+        },
+        {
+            "name": "Drop 1", "bars": 16, "density": 0.95, "energy_target": 0.95,
+            "active_roles": ["kick", "snare", "hats", "drums", "bass", "808", "chords", "pad", "lead", "vocal"],
+            "transition_in": "impact", "filter_sweep": False,
+        },
+        {
+            "name": "Breakdown", "bars": 8, "density": 0.42, "energy_target": 0.38,
+            "active_roles": ["hats", "pad", "chords", "vocal"],
+            "transition_in": None, "filter_sweep": True,
+        },
+        {
+            "name": "Build 2", "bars": 4, "density": 0.78, "energy_target": 0.75,
+            "active_roles": ["hats", "snare", "chords", "lead", "vocal"],
+            "transition_in": "riser", "filter_sweep": True,
+        },
+        {
+            "name": "Drop 2", "bars": 16, "density": 1.0, "energy_target": 1.0,
+            "active_roles": ["kick", "snare", "hats", "drums", "bass", "808", "chords", "pad", "lead", "arp", "vocal"],
+            "transition_in": "impact", "filter_sweep": False,
+        },
+        {
+            "name": "Outro", "bars": 8, "density": 0.35, "energy_target": 0.30,
+            "active_roles": ["hats", "pad", "chords"], "transition_in": None, "filter_sweep": False,
+        },
+    ],
+    "afrobeats": [
+        {
+            "name": "Intro", "bars": 4, "density": 0.40, "energy_target": 0.36,
+            "active_roles": ["hats", "chords", "arp"], "transition_in": None, "filter_sweep": False,
+        },
+        {
+            "name": "Verse 1", "bars": 8, "density": 0.62, "energy_target": 0.58,
+            "active_roles": ["kick", "snare", "hats", "bass", "chords", "vocal"],
+            "transition_in": "fill", "filter_sweep": False,
+        },
+        {
+            "name": "Pre-Chorus 1", "bars": 4, "density": 0.74, "energy_target": 0.70,
+            "active_roles": ["kick", "snare", "hats", "bass", "chords", "pad", "vocal"],
+            "transition_in": "riser", "filter_sweep": True,
+        },
+        {
+            "name": "Chorus 1", "bars": 8, "density": 0.96, "energy_target": 0.95,
+            "active_roles": ["kick", "snare", "hats", "drums", "bass", "808", "chords", "lead", "arp", "vocal"],
+            "transition_in": "impact", "filter_sweep": False,
+        },
+        {
+            "name": "Verse 2", "bars": 8, "density": 0.66, "energy_target": 0.62,
+            "active_roles": ["kick", "snare", "hats", "bass", "chords", "arp", "vocal"],
+            "transition_in": None, "filter_sweep": False,
+        },
+        {
+            "name": "Chorus 2", "bars": 8, "density": 1.0, "energy_target": 1.0,
+            "active_roles": ["kick", "snare", "hats", "drums", "bass", "808", "chords", "lead", "pad", "arp", "vocal"],
+            "transition_in": "impact", "filter_sweep": False,
+        },
+        {
+            "name": "Bridge", "bars": 8, "density": 0.48, "energy_target": 0.45,
+            "active_roles": ["hats", "chords", "pad", "vocal"],
+            "transition_in": None, "filter_sweep": True,
+        },
+        {
+            "name": "Final Chorus", "bars": 8, "density": 1.0, "energy_target": 1.0,
+            "active_roles": ["kick", "snare", "hats", "drums", "bass", "808", "chords", "lead", "pad", "arp", "vocal"],
+            "transition_in": "impact", "filter_sweep": False,
+        },
+        {
+            "name": "Outro", "bars": 4, "density": 0.34, "energy_target": 0.28,
+            "active_roles": ["hats", "chords"], "transition_in": None, "filter_sweep": False,
+        },
+    ],
+    "uk_garage": [
+        {
+            "name": "Intro", "bars": 8, "density": 0.42, "energy_target": 0.38,
+            "active_roles": ["hats", "chords", "pad"], "transition_in": None, "filter_sweep": False,
+        },
+        {
+            "name": "Groove", "bars": 8, "density": 0.68, "energy_target": 0.64,
+            "active_roles": ["kick", "snare", "hats", "drums", "chords"],
+            "transition_in": "fill", "filter_sweep": False,
+        },
+        {
+            "name": "Build 1", "bars": 4, "density": 0.78, "energy_target": 0.75,
+            "active_roles": ["snare", "hats", "chords", "vocal"],
+            "transition_in": "riser", "filter_sweep": True,
+        },
+        {
+            "name": "Drop 1", "bars": 16, "density": 0.96, "energy_target": 0.95,
+            "active_roles": ["kick", "snare", "hats", "drums", "bass", "808", "chords", "lead", "vocal"],
+            "transition_in": "impact", "filter_sweep": False,
+        },
+        {
+            "name": "Breakdown", "bars": 8, "density": 0.40, "energy_target": 0.36,
+            "active_roles": ["pad", "chords", "vocal"],
+            "transition_in": None, "filter_sweep": True,
+        },
+        {
+            "name": "Build 2", "bars": 4, "density": 0.82, "energy_target": 0.80,
+            "active_roles": ["snare", "hats", "chords", "lead", "vocal"],
+            "transition_in": "riser", "filter_sweep": True,
+        },
+        {
+            "name": "Drop 2", "bars": 12, "density": 1.0, "energy_target": 1.0,
+            "active_roles": ["kick", "snare", "hats", "drums", "bass", "808", "chords", "lead", "arp", "vocal"],
+            "transition_in": "impact", "filter_sweep": False,
+        },
+        {
+            "name": "Outro", "bars": 8, "density": 0.36, "energy_target": 0.30,
+            "active_roles": ["kick", "hats", "chords"], "transition_in": None, "filter_sweep": False,
+        },
+    ],
+    "melodic_techno": [
+        {
+            "name": "Intro", "bars": 8, "density": 0.38, "energy_target": 0.35,
+            "active_roles": ["kick", "hats", "pad"], "transition_in": None, "filter_sweep": False,
+        },
+        {
+            "name": "Groove", "bars": 8, "density": 0.64, "energy_target": 0.60,
+            "active_roles": ["kick", "hats", "bass", "arp"],
+            "transition_in": "fill", "filter_sweep": False,
+        },
+        {
+            "name": "Build 1", "bars": 8, "density": 0.78, "energy_target": 0.76,
+            "active_roles": ["kick", "hats", "bass", "arp", "pad", "chords"],
+            "transition_in": "riser", "filter_sweep": True,
+        },
+        {
+            "name": "Drop 1", "bars": 16, "density": 0.98, "energy_target": 0.96,
+            "active_roles": ["kick", "snare", "hats", "drums", "bass", "808", "arp", "lead", "pad", "chords"],
+            "transition_in": "impact", "filter_sweep": False,
+        },
+        {
+            "name": "Breakdown", "bars": 12, "density": 0.42, "energy_target": 0.36,
+            "active_roles": ["pad", "chords", "arp", "vocal"],
+            "transition_in": None, "filter_sweep": True,
+        },
+        {
+            "name": "Build 2", "bars": 8, "density": 0.84, "energy_target": 0.82,
+            "active_roles": ["snare", "hats", "arp", "lead", "pad", "chords"],
+            "transition_in": "riser", "filter_sweep": True,
+        },
+        {
+            "name": "Drop 2", "bars": 16, "density": 1.0, "energy_target": 1.0,
+            "active_roles": ["kick", "snare", "hats", "drums", "bass", "808", "arp", "lead", "pad", "chords", "vocal"],
+            "transition_in": "impact", "filter_sweep": False,
+        },
+        {
+            "name": "Outro", "bars": 8, "density": 0.34, "energy_target": 0.28,
+            "active_roles": ["kick", "hats", "pad"], "transition_in": None, "filter_sweep": False,
+        },
+    ],
+    "rnb_neosoul": [
+        {
+            "name": "Intro", "bars": 4, "density": 0.36, "energy_target": 0.32,
+            "active_roles": ["chords", "pad"], "transition_in": None, "filter_sweep": False,
+        },
+        {
+            "name": "Verse 1", "bars": 8, "density": 0.58, "energy_target": 0.52,
+            "active_roles": ["kick", "snare", "hats", "bass", "chords", "vocal"],
+            "transition_in": "fill", "filter_sweep": False,
+        },
+        {
+            "name": "Pre-Chorus 1", "bars": 4, "density": 0.72, "energy_target": 0.66,
+            "active_roles": ["kick", "snare", "hats", "bass", "chords", "pad", "vocal"],
+            "transition_in": "riser", "filter_sweep": True,
+        },
+        {
+            "name": "Chorus 1", "bars": 8, "density": 0.92, "energy_target": 0.92,
+            "active_roles": ["kick", "snare", "hats", "drums", "bass", "808", "chords", "pad", "lead", "vocal"],
+            "transition_in": "impact", "filter_sweep": False,
+        },
+        {
+            "name": "Verse 2", "bars": 8, "density": 0.62, "energy_target": 0.58,
+            "active_roles": ["kick", "snare", "hats", "bass", "chords", "arp", "vocal"],
+            "transition_in": None, "filter_sweep": False,
+        },
+        {
+            "name": "Bridge", "bars": 8, "density": 0.46, "energy_target": 0.44,
+            "active_roles": ["chords", "pad", "bass", "vocal"],
+            "transition_in": None, "filter_sweep": True,
+        },
+        {
+            "name": "Final Chorus", "bars": 8, "density": 1.0, "energy_target": 0.98,
+            "active_roles": ["kick", "snare", "hats", "drums", "bass", "808", "chords", "pad", "lead", "arp", "vocal"],
+            "transition_in": "impact", "filter_sweep": False,
+        },
+        {
+            "name": "Outro", "bars": 4, "density": 0.30, "energy_target": 0.26,
+            "active_roles": ["chords", "pad"], "transition_in": None, "filter_sweep": False,
+        },
+    ],
+    "phonk": [
+        {
+            "name": "Intro", "bars": 4, "density": 0.38, "energy_target": 0.35,
+            "active_roles": ["lead", "chords", "pad", "vocal"],
+            "transition_in": None, "filter_sweep": True,
+        },
+        {
+            "name": "Drop 1", "bars": 8, "density": 0.98, "energy_target": 0.96,
+            "active_roles": ["kick", "808", "bass", "snare", "hats", "drums", "lead", "chords", "vocal"],
+            "transition_in": "impact", "filter_sweep": False,
+        },
+        {
+            "name": "Verse 1", "bars": 8, "density": 0.72, "energy_target": 0.68,
+            "active_roles": ["kick", "808", "bass", "snare", "hats", "pad", "vocal"],
+            "transition_in": "fill", "filter_sweep": False,
+        },
+        {
+            "name": "Bridge", "bars": 4, "density": 0.48, "energy_target": 0.50,
+            "active_roles": ["hats", "lead", "pad", "vocal"],
+            "transition_in": "riser", "filter_sweep": True,
+        },
+        {
+            "name": "Drop 2", "bars": 8, "density": 1.0, "energy_target": 1.0,
+            "active_roles": ["kick", "808", "bass", "snare", "hats", "drums", "lead", "chords", "arp", "vocal"],
+            "transition_in": "impact", "filter_sweep": False,
+        },
+        {
+            "name": "Verse 2", "bars": 8, "density": 0.75, "energy_target": 0.72,
+            "active_roles": ["kick", "808", "bass", "snare", "hats", "chords", "vocal"],
+            "transition_in": "fill", "filter_sweep": False,
+        },
+        {
+            "name": "Final Drop", "bars": 8, "density": 1.0, "energy_target": 1.0,
+            "active_roles": ["kick", "808", "bass", "snare", "hats", "drums", "lead", "chords", "arp", "vocal"],
+            "transition_in": "impact", "filter_sweep": False,
+        },
+        {
+            "name": "Outro", "bars": 4, "density": 0.30, "energy_target": 0.25,
+            "active_roles": ["lead", "pad"], "transition_in": None, "filter_sweep": False,
+        },
+    ],
+}
+
+TEMPLATE_ALIASES: dict[str, str] = {
+    "amapiano_groove": "amapiano",
+    "afrobeat": "afrobeats",
+    "afro": "afrobeats",
+    "ukg": "uk_garage",
+    "2step": "uk_garage",
+    "2_step": "uk_garage",
+    "garage": "uk_garage",
+    "ukg_2step": "uk_garage",
+    "afterlife": "melodic_techno",
+    "acid_techno": "melodic_techno",
+    "melodic_tech": "melodic_techno",
+    "neosoul": "rnb_neosoul",
+    "neo_soul": "rnb_neosoul",
+    "rnb": "rnb_neosoul",
+    "r&b": "rnb_neosoul",
+    "soul": "rnb_neosoul",
+    "drift_phonk": "phonk",
+    "memphis": "phonk",
+    "memphis_phonk": "phonk",
+    "uk_drill": "uk_drill_banger",
+    "drill": "uk_drill_banger",
 }
 
 ALL_ARRANGEMENT_TEMPLATES: dict[str, list[dict[str, Any]]] = {
@@ -864,7 +1134,8 @@ def extract_audio_structure(
 # ---------------------------------------------------------------------------
 
 def _template_to_blueprint(template_name: str, *, bpm: float, beats_per_bar: float) -> dict[str, Any]:
-    key = str(template_name or "").strip().lower()
+    raw_key = str(template_name or "").strip().lower().replace("-", "_").replace(" ", "_")
+    key = TEMPLATE_ALIASES.get(raw_key, raw_key)
     if key not in ALL_ARRANGEMENT_TEMPLATES:
         available = ", ".join(sorted(ALL_ARRANGEMENT_TEMPLATES))
         raise ValueError(f"Unknown arrangement template {template_name!r}; choose from: {available}")
@@ -2352,6 +2623,7 @@ __all__ = [
     "ALL_ARRANGEMENT_TEMPLATES",
     "ARRANGEMENT_TEMPLATES",
     "EXTRA_ARRANGEMENT_TEMPLATES",
+    "TEMPLATE_ALIASES",
     "arrange_song_from_blueprint",
     "extract_audio_structure",
 ]
