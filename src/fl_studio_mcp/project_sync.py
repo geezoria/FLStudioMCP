@@ -45,6 +45,7 @@ SYNC_STATES: tuple[str, ...] = (
     "different_project",
     "fl_dirty",
     "disk_ahead",
+    "diverged",
     "in_sync",
 )
 DEFAULT_MAX_PROJECTS = 128
@@ -838,13 +839,14 @@ class ProjectSyncTracker:
         fl_title: str | None = None,
         latest_version_id: str | None = None,
         has_unsaved_edits: bool | None = None,
+        _fingerprint: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Compute the Live <-> Offline sync state for ``flp_path``."""
         path = _guard_project_path(flp_path)
         pure = _pure_path(path)
         pname = pure.name
         pstem = pure.stem
-        fp = file_fingerprint(path)
+        fp = dict(_fingerprint) if isinstance(_fingerprint, dict) else file_fingerprint(path)
         key = _project_key(path)
 
         with self._lock:
@@ -912,6 +914,21 @@ class ProjectSyncTracker:
                 f"FL Studio is running with a different project ({eff_title!r}), not '{pname}'. "
                 f"Safe to edit '{pname}' offline; close FL before CLI rendering or open '{pname}' in FL."
             )
+        elif is_disk_ahead and is_dirty:
+            state = "diverged"
+            needs_reload = True
+            safe_to_edit_offline = False
+            safe_to_render_cli = False
+            reload_guidance = _build_reload_guidance(path, fl_running=True)
+            recommended_action = "resolve_conflict"
+            hint = (
+                f"DIVERGED: '{pname}' has BOTH a newer disk revision"
+                + (f" ({commit_summary})" if commit_summary else "")
+                + " AND unsaved edits in FL Studio. Reloading will discard unsaved FL edits, "
+                "while saving in FL will overwrite the newer disk revision. Save a backup copy "
+                "in FL Studio (File -> Save As) first if you want to keep your live edits, or "
+                f"reopen '{pname}' from disk and click 'Mark Reloaded' in Session Console."
+            )
         elif is_disk_ahead:
             state = "disk_ahead"
             needs_reload = True
@@ -933,8 +950,6 @@ class ProjectSyncTracker:
                     + f". On Windows while FL is running, reopen via File -> Recent files -> {pname}, "
                     "then call sync_handoff(mode='mark_reloaded') or click 'Mark Reloaded' in Session Console."
                 )
-            if is_dirty:
-                hint += " Note: FL Studio also appears to have unsaved in-memory edits."
         elif is_dirty:
             state = "fl_dirty"
             needs_reload = False
@@ -956,9 +971,15 @@ class ProjectSyncTracker:
                 "Safe to edit live or start an offline fl_flp transaction."
             )
 
+        effective_fl_dirty = bool(fp["exists"] and running and not different_project and is_dirty)
+        effective_disk_ahead = bool(fp["exists"] and is_disk_ahead)
+
         return {
             "ok": True,
             "state": state,
+            "status": state,
+            "fl_dirty": effective_fl_dirty,
+            "disk_ahead": effective_disk_ahead,
             "project_path": str(path),
             "project_name": pname,
             "fl_running": running,
@@ -967,7 +988,7 @@ class ProjectSyncTracker:
             "live_sha256": live_sha,
             "disk_version_id": disk_ver,
             "live_version_id": live_ver,
-            "commit_summary": commit_summary if state == "disk_ahead" else "",
+            "commit_summary": commit_summary if state in ("disk_ahead", "diverged") else "",
             "can_auto_reopen": can_auto_reopen,
             "needs_reload": needs_reload,
             "safe_to_edit_offline": safe_to_edit_offline,
@@ -1118,10 +1139,17 @@ class ProjectSyncTracker:
         if not changed:
             post_sync = self.get_sync_status(path, fl_running=eff_running, fl_title=fl_title)
             if (
-                post_sync["state"] in ("disk_ahead", "fl_dirty", "different_project")
+                post_sync["state"] in ("disk_ahead", "diverged", "fl_dirty", "different_project")
                 or post_sync.get("fl_running") is False
             ):
-                if post_sync["state"] == "disk_ahead":
+                if post_sync["state"] == "diverged":
+                    err_code = "diverged_unchanged"
+                    hint = (
+                        f"No disk change detected for '{pname}' within {eff_wait:g}s while disk is ahead "
+                        "AND FL Studio has unsaved edits (diverged); preserved conflict state without "
+                        "overwriting the live baseline. Save As a copy in FL or reload from disk."
+                    )
+                elif post_sync["state"] == "disk_ahead":
                     err_code = "disk_ahead_unchanged"
                     hint = (
                         f"No disk change detected for '{pname}' within {eff_wait:g}s while disk is already "
@@ -1395,7 +1423,7 @@ class ProjectSyncTracker:
         guidance = _build_reload_guidance(path, fl_running=running)
         sync = self.get_sync_status(path, fl_running=running, fl_title=fl_title)
         _, title_dirty = _parse_title_info(sync.get("fl_title")) if running else (None, False)
-        fl_dirty = sync.get("state") == "fl_dirty" or title_dirty
+        fl_dirty = sync.get("state") in ("fl_dirty", "diverged") or bool(sync.get("fl_dirty")) or title_dirty
         steps = [
             f"In FL Studio, choose File -> Recent files -> {pname} (or File -> Open '{path}').",
             "Reload the updated disk revision (confirming/discarding any prompt as appropriate).",

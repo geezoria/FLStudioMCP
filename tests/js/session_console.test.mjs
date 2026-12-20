@@ -452,6 +452,7 @@ function createConsoleSandbox(options = {}) {
   const beforeUnloadListeners = [];
   const visibilityListeners = [];
   const resizeCallbacks = [];
+  const resizeObservers = [];
 
   // Deterministic virtual timer queue (no real dangling timers in Node).
   let nowMs = 0;
@@ -613,10 +614,19 @@ function createConsoleSandbox(options = {}) {
   class MockResizeObserver {
     constructor(cb) {
       this._cb = cb;
+      this.observed = [];
+      this.disconnected = false;
+      this.disconnectCalls = 0;
       resizeCallbacks.push(cb);
+      resizeObservers.push(this);
     }
-    observe() {}
-    disconnect() {}
+    observe(target) {
+      this.observed.push(target);
+    }
+    disconnect() {
+      this.disconnected = true;
+      this.disconnectCalls += 1;
+    }
   }
 
   const sandboxMath = randomFn ? Object.assign(Object.create(Math), { random: randomFn }) : Math;
@@ -699,6 +709,7 @@ function createConsoleSandbox(options = {}) {
       documentObj.documentElement.scrollHeight = height;
       for (const cb of resizeCallbacks) cb();
     },
+    resizeObservers,
     advanceTimers,
     fireBeforeUnload() {
       for (const fn of beforeUnloadListeners.slice()) fn({ type: "beforeunload" });
@@ -3863,4 +3874,375 @@ test("45. Offline bridge disables #apply-morph with clear tooltip, blocks morph 
   });
   assert.equal(applyBtn.disabled, true);
   assert.match(applyBtn.title, /Save two patch snapshots/);
+});
+
+// ---------------------------------------------------------------------------
+// 46-52. Wave MP4-4: Delta SSE `event: meters`, Zero Focus Loss, Diverged
+//        Conflict Banner, Audio Space Exclusion, Waveform A11y, Teardown & CSS
+// ---------------------------------------------------------------------------
+
+test("46. SSE event: meters updates only transport + meter bars with zero list/card DOM rebuilds and zero focus loss", async (t) => {
+  const { MockEventSource, instances } = createMockEventSourceFactory();
+  const env = createConsoleSandbox({
+    initialState: {
+      project: { name: "LiveDelta", bpm: 128 },
+      bridge: { connected: true, status: "online" },
+      transport: { playing: false, recording: false, bar: 1 },
+      meters: { lufs_integrated: -11.4, true_peak_db: -1.2, correlation: 0.78, peak_l: -12.0, peak_r: -12.0 },
+      versions: [
+        { id: "v0001", parent: null, label: "Init", current: false },
+        { id: "v0002", parent: "v0001", label: "Drop", current: true },
+      ],
+      takes: [{ take_id: "t1", label: "Vocal A", status: "pending", audio_uri: "data:audio/wav;base64,UklGRg==" }],
+      jobs: [{ job_id: "j1", label: "Bounce", status: "running", progress: 0.4 }],
+      journal: [{ id: 1, time: "12:00", tool: "mixer_set_volume", summary: "Kick -3dB", ok: true }],
+      energy: { sections: [{ name: "Drop", start_bar: 0, end_bar: 8 }], current: [{ bar: 0, lufs: -11 }, { bar: 8, lufs: -9 }] },
+    },
+    standaloneApi: { baseUrl: "", token: "tok-meters", eventsPath: "/api/events" },
+    eventSourceClass: MockEventSource,
+  });
+  t.after(() => env.cleanup());
+
+  instances[0].emit("open");
+  const guardedIds = ["versions", "diff-view", "jobs", "takes", "journal", "energy"];
+  const replaceCounts = Object.fromEntries(guardedIds.map((id) => [id, 0]));
+  for (const id of guardedIds) {
+    const el = env.el(id);
+    const orig = el.replaceChildren.bind(el);
+    el.replaceChildren = (...nodes) => {
+      replaceCounts[id] += 1;
+      return orig(...nodes);
+    };
+  }
+
+  // Focus a button inside #versions before 5 Hz meter frames stream in.
+  const focusedBtn = buttonsOf(env.el("versions").children[1])[0];
+  focusedBtn.focus();
+  assert.equal(env.document.activeElement, focusedBtn);
+
+  // Stream three 5 Hz `event: meters` frames carrying ONLY transport + peak_l/peak_r.
+  for (const frame of [
+    { transport: { playing: true, recording: false, bar: 4 }, meters: { peak_l: -3.2, peak_r: -4.1 } },
+    { transport: { playing: true, recording: false, bar: 5, time_str: "0:09" }, meters: { peak_l: -1.8, peak_r: -2.5 } },
+    { transport: { playing: true, recording: true, bar: 6, time_str: "0:11" }, meters: { peak_l: -0.4, peak_r: -0.9 } },
+  ]) {
+    instances[0].emit("meters", { data: JSON.stringify(frame) });
+  }
+
+  // Transport and meter bars updated immediately, preserving integrated LUFS/TP/correlation.
+  assert.equal(env.el("transport-badge").textContent, "RECORDING");
+  assert.equal(env.el("transport-pos").textContent, "0:11");
+  assert.equal(env.el("meter-peak-l-val").textContent, "-0.4 dB");
+  assert.equal(env.el("meter-peak-r-val").textContent, "-0.9 dB");
+  assert.equal(env.el("g-lufs").textContent, "-11.4");
+  assert.equal(env.el("g-tp").textContent, "-1.2");
+  assert.equal(env.el("g-corr").textContent, "0.78");
+
+  // ZERO list/card DOM replacements and ZERO focus loss!
+  assert.deepEqual(replaceCounts, {
+    versions: 0,
+    "diff-view": 0,
+    jobs: 0,
+    takes: 0,
+    journal: 0,
+    energy: 0,
+  });
+  assert.equal(env.document.activeElement, focusedBtn);
+  assert.equal(buttonsOf(env.el("versions").children[1])[0], focusedBtn, "DOM node identity must be preserved");
+});
+
+test("47. Full event: state updates skip replaceChildren on unchanged sections via signature cache (0 focus drops)", async (t) => {
+  const { MockEventSource, instances } = createMockEventSourceFactory();
+  const basePayload = {
+    resource_uri: CONSOLE_URI,
+    project: { name: "SigCache", bpm: 130 },
+    bridge: { connected: true, status: "online" },
+    transport: { playing: true, bar: 2 },
+    meters: { lufs_integrated: -10.0, true_peak_db: -1.0, correlation: 0.9, peak_l: -4.0, peak_r: -4.5 },
+    versions: [
+      { id: "v0001", parent: null, label: "Base", current: false },
+      { id: "v0002", parent: "v0001", label: "Mix", current: true },
+    ],
+    takes: [{ take_id: "tk1", label: "Lead A", status: "pending" }],
+    jobs: [{ job_id: "jb1", label: "Render", status: "running", progress: 0.5 }],
+    journal: [{ id: 1, time: "12:00", tool: "pattern_rename", summary: "Renamed", ok: true }],
+    energy: { sections: [{ name: "Verse", start_bar: 0, end_bar: 8 }], current: [{ bar: 0, lufs: -12 }, { bar: 8, lufs: -10 }] },
+  };
+  const env = createConsoleSandbox({
+    initialState: JSON.parse(JSON.stringify(basePayload)),
+    standaloneApi: { baseUrl: "", token: "tok-sig", eventsPath: "/api/events" },
+    eventSourceClass: MockEventSource,
+  });
+  t.after(() => env.cleanup());
+  instances[0].emit("open");
+
+  const ids = ["versions", "diff-view", "jobs", "takes", "journal", "energy"];
+  const counts = Object.fromEntries(ids.map((id) => [id, 0]));
+  for (const id of ids) {
+    const el = env.el(id);
+    const orig = el.replaceChildren.bind(el);
+    el.replaceChildren = (...nodes) => {
+      counts[id] += 1;
+      return orig(...nodes);
+    };
+  }
+
+  const keepBtn = buttonsOf(env.el("takes").children[0])[0];
+  keepBtn.focus();
+
+  // Push full `event: state` where ONLY transport/meters changed -> ALL 6 sections skip replaceChildren!
+  const unchangedSections = JSON.parse(JSON.stringify(basePayload));
+  unchangedSections.transport.bar = 9;
+  unchangedSections.meters.peak_l = -1.5;
+  instances[0].emit("state", { data: JSON.stringify(unchangedSections) });
+
+  assert.equal(env.el("transport-pos").textContent, "Bar 9");
+  assert.deepEqual(counts, { versions: 0, "diff-view": 0, jobs: 0, takes: 0, journal: 0, energy: 0 });
+  assert.equal(env.document.activeElement, keepBtn);
+  assert.equal(buttonsOf(env.el("takes").children[0])[0], keepBtn);
+
+  // Push full `event: state` where ONLY `journal` changed -> ONLY `#journal` rebuilds!
+  const journalChanged = JSON.parse(JSON.stringify(unchangedSections));
+  journalChanged.journal.unshift({ id: 2, time: "12:01", tool: "mixer_set_pan", summary: "Panned", ok: true });
+  instances[0].emit("state", { data: JSON.stringify(journalChanged) });
+
+  assert.deepEqual(counts, { versions: 0, "diff-view": 0, jobs: 0, takes: 0, journal: 1, energy: 0 });
+  assert.equal(env.el("journal").children.length, 2);
+  assert.equal(env.document.activeElement, keepBtn);
+});
+
+test("48. Diverged sync banner renders red DIVERGED conflict alert, Save warning, guidance steps, and escapes XSS", async (t) => {
+  const xssHint = "Conflict <script>alert(1)</script> on Beat.flp";
+  const env = createConsoleSandbox({
+    initialState: {
+      project: { name: "Beat", path: "/studio/Beat.flp" },
+      bridge: { connected: true, status: "online" },
+      sync: {
+        status: "diverged",
+        state: "diverged",
+        fl_dirty: true,
+        disk_ahead: true,
+        project_name: "Beat.flp",
+        project_path: "/studio/Beat.flp",
+        live_version_id: "v0001",
+        disk_version_id: "v0002",
+        commit_summary: "added 808 slide",
+        hint: xssHint,
+        can_auto_reopen: false,
+      },
+    },
+  });
+  t.after(() => env.cleanup());
+  await tick();
+
+  const banner = env.el("sync-banner");
+  const pill = env.el("sync-pill");
+  const stepsEl = env.el("sync-steps");
+  const btnSave = env.el("btn-sync-save");
+  const btnReload = env.el("btn-sync-reload");
+  const btnAck = env.el("btn-sync-ack");
+
+  assert.equal(banner.hidden, false);
+  assert.ok(banner.classList.contains("sync-diverged"), "banner must carry sync-diverged class");
+  assert.equal(pill.textContent, "DIVERGED");
+  assert.ok(pill.classList.contains("bad"), "DIVERGED pill must use bad/red status styling");
+  assert.equal(env.el("sync-hint").textContent, xssHint);
+  assert.ok(!serializeHtml(banner).includes("<script>"), "hint XSS must be escaped");
+
+  // Both Save-in-FL warning button and Reload/Mark Reloaded actions are visible.
+  assert.equal(env.el("sync-actions").hidden, false);
+  assert.equal(btnSave.hidden, false);
+  assert.equal(btnSave.disabled, false);
+  assert.match(btnSave.textContent, /Overwrites Disk/i);
+  assert.equal(btnReload.hidden, false);
+  assert.equal(btnAck.hidden, false);
+
+  // Conflict guidance steps render visibly inside #sync-steps.
+  assert.equal(stepsEl.hidden, false);
+  const stepTexts = collectTexts(stepsEl).join(" ");
+  assert.match(stepTexts, /overwrite the newer disk revision/i);
+  assert.match(stepTexts, /discard your unsaved/i);
+
+  // Also detects two-way conflict when state="disk_ahead" with BOTH disk_ahead:true && fl_dirty:true!
+  env.pushToolResult({
+    resource_uri: CONSOLE_URI,
+    bridge: { connected: true, status: "online" },
+    sync: {
+      state: "disk_ahead",
+      disk_ahead: true,
+      fl_dirty: true,
+      project_name: "Beat.flp",
+      project_path: "/studio/Beat.flp",
+    },
+  });
+  assert.equal(pill.textContent, "DIVERGED");
+  assert.ok(banner.classList.contains("sync-diverged"));
+  assert.equal(btnSave.hidden, false);
+});
+
+test("49. Global Space transport hotkey excludes AUDIO and VIDEO elements so Take audio toggles natively", async (t) => {
+  const env = createConsoleSandbox({
+    initialState: {
+      project: { name: "AudioSpace" },
+      bridge: { connected: true, status: "online" },
+      takes: [{ take_id: "t1", label: "Take 1", status: "pending", audio_uri: "data:audio/wav;base64,UklGRg==" }],
+    },
+    onToolCall: () => ({ structuredContent: { ok: true } }),
+  });
+  t.after(() => env.cleanup());
+  await tick();
+
+  const takeAudioEl = audiosOf(env.el("takes").children[0])[0];
+  assert.ok(takeAudioEl, "Take audio element must exist");
+
+  const evAudio = env.key(" ", { code: "Space", target: takeAudioEl });
+  assert.equal(evAudio.defaultPrevented, false, "Space on <audio> must not be intercepted");
+
+  const evVideo = env.key(" ", { code: "Space", target: { tagName: "VIDEO" } });
+  assert.equal(evVideo.defaultPrevented, false, "Space on <video> must not be intercepted");
+  await tick();
+  assert.equal(env.toolCalls().length, 0, "transport_play must not fire for AUDIO/VIDEO Space press");
+
+  // Space on BODY still fires transport_play.
+  const evBody = env.key(" ", { code: "Space", target: { tagName: "BODY" } });
+  assert.equal(evBody.defaultPrevented, true);
+  await tick();
+  assert.equal(env.toolCalls().length, 1);
+  assert.equal(env.toolCalls()[0].name, "transport_play");
+});
+
+test("50. #ab-waveform is keyboard focusable (tabIndex=0) and ArrowLeft/ArrowRight seek +-2s with bounds clamping", async (t) => {
+  const env = createConsoleSandbox({
+    initialState: {
+      ab_audio: {
+        label: "Master Compare",
+        before_uri: "data:audio/wav;base64,UklGRg==",
+        after_uri: "data:audio/wav;base64,UklGRh==",
+        before_seconds: 12,
+        after_seconds: 12,
+      },
+    },
+  });
+  t.after(() => env.cleanup());
+  await tick();
+
+  const canvas = env.el("ab-waveform");
+  const deckA = env.el("ab-a");
+  deckA.duration = 12;
+  deckA.currentTime = 5;
+
+  assert.equal(canvas.tabIndex, 0, "#ab-waveform must be keyboard focusable");
+  assert.equal(canvas.getAttribute("tabindex"), "0");
+
+  // ArrowRight seeks +2s (5 -> 7)
+  const evRight = canvas.fire("keydown", { key: "ArrowRight" });
+  assert.equal(evRight.defaultPrevented, true);
+  assert.equal(deckA.currentTime, 7);
+
+  // ArrowLeft seeks -2s (7 -> 5)
+  const evLeft = canvas.fire("keydown", { key: "ArrowLeft" });
+  assert.equal(evLeft.defaultPrevented, true);
+  assert.equal(deckA.currentTime, 5);
+
+  // Clamping at 0s on ArrowLeft near start
+  deckA.currentTime = 1;
+  canvas.fire("keydown", { key: "ArrowLeft" });
+  assert.equal(deckA.currentTime, 0);
+
+  // Clamping near duration on ArrowRight near end
+  deckA.currentTime = 11;
+  canvas.fire("keydown", { key: "ArrowRight" });
+  assert.ok(deckA.currentTime > 11 && deckA.currentTime <= 12);
+});
+
+test("51. ui/resource-teardown disconnects ResizeObserver, clears timers, unloads A/B & Take audio, and replies", async (t) => {
+  const env = createConsoleSandbox({
+    initialState: {
+      project: { name: "TeardownTest" },
+      bridge: { connected: true, status: "online" },
+      ab_audio: {
+        before_uri: "data:audio/wav;base64,UklGRg==",
+        after_uri: "data:audio/wav;base64,UklGRh==",
+      },
+      takes: [{ take_id: "tk9", label: "Take 9", status: "pending", audio_uri: "data:audio/wav;base64,UklGRg==" }],
+      versions: [{ id: "v0001", parent: null, label: "Base", current: false }],
+    },
+    autoReplyInitialize: false, // leaves an in-flight RPC timer pending
+  });
+  t.after(() => env.cleanup());
+
+  assert.equal(env.resizeObservers.length, 1);
+  assert.equal(env.resizeObservers[0].disconnected, false);
+
+  // Arm rollback (creates 4s armedTimer) and start playing A/B + take audio
+  buttonsOf(env.el("versions").children[0])[1].click();
+  const deckA = env.el("ab-a");
+  const deckB = env.el("ab-b");
+  const takeAudioEl = audiosOf(env.el("takes").children[0])[0];
+  env.el("ab-play-a").click();
+  assert.equal(deckA.paused, false);
+  assert.ok(env.pendingTimerCount() >= 2, "expected pending RPC + armed timers before teardown");
+
+  // Send JSON-RPC ui/resource-teardown from host
+  env.sendFromParent({ jsonrpc: "2.0", id: 99, method: "ui/resource-teardown", params: {} });
+
+  assert.equal(env.resizeObservers[0].disconnected, true, "ResizeObserver must be disconnected on teardown");
+  assert.equal(env.pendingTimerCount(), 0, "all timers must be cleared on teardown");
+  assert.equal(deckA.paused, true);
+  assert.ok(deckA.removedAttrs.includes("src"), "deck A src must be removed on teardown");
+  assert.ok(deckB.removedAttrs.includes("src"), "deck B src must be removed on teardown");
+  assert.ok(takeAudioEl.removedAttrs.includes("src"), "take audio src must be removed on teardown");
+
+  const reply = env.posted.find((p) => p.msg.id === 99);
+  assert.ok(reply, "ui/resource-teardown must send JSON-RPC reply");
+  assert.deepEqual(reply.msg.result, {});
+});
+
+test("52. Narrow-dock CSS prevents horizontal overflow and button.armed meets WCAG 2.1 AA (>= 4.5:1 contrast)", () => {
+  // Parse button.armed background & ink colors and compute exact WCAG 2.1 contrast ratio.
+  const armedMatch = /button\.armed\{([^}]+)\}/.exec(CSS_SOURCE);
+  assert.ok(armedMatch, "button.armed rule must exist in CSS");
+  const bgMatch = /(?:^|;)\s*background:\s*(#[0-9a-fA-F]{3,6})/.exec(armedMatch[1]);
+  const fgMatch = /(?:^|;)\s*color:\s*(#[0-9a-fA-F]{3,6})/.exec(armedMatch[1]);
+  assert.ok(bgMatch && fgMatch, "button.armed must specify explicit hex background and color");
+
+  function parseHexRgb(hex) {
+    let h = hex.slice(1);
+    if (h.length === 3) h = h[0] + h[0] + h[1] + h[1] + h[2] + h[2];
+    return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)];
+  }
+  function relLum([r, g, b]) {
+    const lin = [r, g, b].map((c) => {
+      const s = c / 255;
+      return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+    });
+    return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2];
+  }
+  const l1 = relLum(parseHexRgb(bgMatch[1]));
+  const l2 = relLum(parseHexRgb(fgMatch[1]));
+  const contrast = (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+  assert.ok(contrast >= 4.5, `button.armed contrast ${contrast.toFixed(2)}:1 must be >= 4.5:1 (WCAG 2.1 AA)`);
+
+  // Narrow-dock wrapping & overflow protection on flex rows & lists
+  for (const selector of [".ends", "ul.journal li", "ol.timeline li", ".sync-steps li"]) {
+    const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const m = new RegExp(`${escaped}\\{([^}]+)\\}`).exec(CSS_SOURCE);
+    assert.ok(m, `CSS rule for ${selector} must exist`);
+    assert.ok(m[1].includes("flex-wrap:wrap"), `${selector} must have flex-wrap:wrap`);
+    assert.ok(m[1].includes("min-width:0"), `${selector} must have min-width:0`);
+    assert.ok(m[1].includes("overflow-wrap:anywhere"), `${selector} must have overflow-wrap:anywhere`);
+  }
+
+  // .gauges stacks cleanly below 460px
+  assert.match(CSS_SOURCE, /@media\s*\(max-width:\s*460px\)\{[^}]*\.gauges\{grid-template-columns:1fr\}/);
+
+  // #toast constrains width to viewport so dismiss × stays inside narrow dock
+  const toastRule = /#toast\{([^}]+)\}/.exec(CSS_SOURCE);
+  assert.ok(toastRule, "#toast rule must exist");
+  assert.ok(toastRule[1].includes("max-width:calc(100vw - 24px)"), "#toast must cap width to viewport");
+  assert.ok(toastRule[1].includes("overflow-wrap:anywhere"), "#toast must wrap long error strings");
+
+  // Diverged conflict banner & waveform focus-visible rules exist
+  assert.ok(CSS_SOURCE.includes(".sync-banner.sync-diverged{"), "diverged sync banner styling must exist");
+  assert.ok(CSS_SOURCE.includes("#ab-waveform:focus-visible{"), "#ab-waveform must have visible keyboard focus outline");
 });
