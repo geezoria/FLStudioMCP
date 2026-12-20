@@ -923,8 +923,8 @@ def register(
         ] = True,
         limit: Annotated[
             int,
-            Field(description="Maximum number of matching tools to return (default 12, must be >= 1)."),
-        ] = 12,
+            Field(description="Maximum number of matching tools to return (default 6, must be >= 1; e.g. 1..50)."),
+        ] = 6,
         full_schema: Annotated[
             bool,
             Field(description="If True (or when `limit <= 2`), return full untruncated `args` schemas and Literal enums; `full_schema=True` also includes Pydantic `param_descriptions`."),
@@ -940,9 +940,10 @@ def register(
         Read-only; runs locally in memory with FL Studio closed and never modifies state. Raises
         a tool error if `limit < 1` or `group` is unrecognized. Returns `{total_matches,
         returned, compact_active, tools}` where each item includes `name`, `group`, `title`,
-        `enabled`, `read_only`, `destructive`, `summary`, optional compact `args`
-        (`{required, optional}` plus `param_descriptions` when `full_schema=True`), and (when
-        compact is active) `router` + `router_action`.
+        `enabled`, `availability` (`'via_router'`/`'direct'`/`'unloaded'`), `call_now`, `read_only`,
+        `destructive`, `summary`, optional compact `args` (`{required, optional}` plus
+        `param_descriptions` when `full_schema=True`), and (when compact is active) `router` +
+        `router_action`.
         """
         if search_tools is None:
             return {"ok": False, "error": "Tool catalog search is unavailable in this registration context"}

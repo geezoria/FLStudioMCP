@@ -25,6 +25,7 @@ from . import (
 from ._compact import (
     COMPACT_ROUTER_NAMES,
     ROUTER_DEFS,
+    _SCRIPT_STUDIO_TOOL_NAMES,
     build_router_lookup,
     compact_args_schema,
     register_compact_routers,
@@ -203,6 +204,7 @@ _CANONICAL_STEMS: dict[str, str] = {
     "panning": "pan", "panned": "pan",
     "breakbeats": "breakbeat", "stealing": "steal", "stolen": "steal",
     "harvesting": "harvest", "harvested": "harvest",
+    "voicings": "voicing", "leases": "lease",
 }
 
 _PROTECTED_TOKENS = frozenset({
@@ -346,6 +348,36 @@ _PRODUCER_SYNONYMS: dict[str, tuple[str, ...]] = {
     "steal": ("patch", "mine", "graft", "preset", "flp"),
     "harvest": ("patch", "mine", "index", "search", "flp"),
     "pan": ("pan", "mixer", "stereo", "left", "right"),
+    "amapiano": ("amapiano", "log", "drum", "beat", "sketch", "bass", "groove", "pattern"),
+    "log drum": ("amapiano", "log", "drum", "bass", "pattern", "sketch", "oneshot", "synth"),
+    "afrobeat": ("afrobeats", "drum", "beat", "sketch", "groove", "pattern"),
+    "afrobeats": ("afrobeats", "drum", "beat", "sketch", "groove", "pattern"),
+    "uk_garage": ("uk_garage", "ukg", "garage", "drum", "beat", "sketch", "groove", "pattern"),
+    "uk garage": ("uk_garage", "ukg", "garage", "drum", "beat", "sketch", "groove", "pattern"),
+    "ukg": ("uk_garage", "garage", "drum", "beat", "sketch", "groove", "pattern"),
+    "2 step": ("uk_garage", "ukg", "drum", "beat", "sketch", "groove", "pattern"),
+    "2step": ("uk_garage", "ukg", "drum", "beat", "sketch", "groove", "pattern"),
+    "melodic techno": ("melodic_techno", "techno", "arp", "beat", "sketch", "drum", "bass"),
+    "melodic_techno": ("melodic_techno", "techno", "arp", "beat", "sketch", "drum", "bass"),
+    "neosoul": ("neosoul", "rnb", "chord", "voicing", "beat", "sketch", "progression"),
+    "neo soul": ("neosoul", "rnb", "chord", "voicing", "beat", "sketch", "progression"),
+    "rnb": ("rnb", "neosoul", "chord", "voicing", "beat", "sketch", "progression"),
+    "r b": ("rnb", "neosoul", "chord", "voicing", "beat", "sketch", "progression"),
+    "phonk": ("phonk", "808", "beat", "sketch", "drum", "kit", "trap"),
+    "slash chord": ("chord", "progression", "voicing", "inversion", "harmony"),
+    "slash chords": ("chord", "progression", "voicing", "inversion", "harmony"),
+    "extended voicing": ("chord", "progression", "voicing", "harmony"),
+    "extended voicings": ("chord", "progression", "voicing", "harmony"),
+    "voicing": ("chord", "progression", "voicing", "inversion", "harmony"),
+    "patcher script": ("vfx", "script", "generate", "list", "install", "patcher"),
+    "vfx script": ("vfx", "script", "generate", "list", "install", "patcher"),
+    "match reference": ("reference", "match", "mix", "master", "eq2", "loudness", "compare"),
+    "reference mix": ("reference", "match", "mix", "master", "eq2", "loudness", "compare"),
+    "reference track": ("reference", "match", "mix", "master", "eq2", "loudness", "compare"),
+    "delivery pack": ("delivery", "pack", "export", "stem", "midi", "render", "bounce"),
+    "beat lease": ("delivery", "pack", "export", "stem", "midi", "render", "bounce"),
+    "lease pack": ("delivery", "pack", "export", "stem", "midi", "render", "bounce"),
+    "stems midi": ("delivery", "pack", "export", "stem", "midi", "render", "bounce"),
 }
 
 # Exact query alias boosts (router-action / shorthand aliases -> canonical tool name).
@@ -430,6 +462,58 @@ _EXTRA_LITERAL_TOKENS: dict[str, tuple[str, ...]] = {
         "lofi",
         "house",
         "dnb",
+        "amapiano",
+        "log_drum",
+        "afrobeats",
+        "uk_garage",
+        "ukg",
+        "2_step",
+        "melodic_techno",
+        "neosoul",
+        "rnb",
+        "phonk",
+    ),
+    "gen_emit_drum_pattern_notes": (
+        "amapiano",
+        "log_drum",
+        "afrobeats",
+        "uk_garage",
+        "ukg",
+        "2_step",
+        "melodic_techno",
+        "neosoul",
+        "rnb",
+        "phonk",
+    ),
+    "gen_emit_chord_progression": (
+        "slash_chords",
+        "extended_voicings",
+        "neosoul",
+        "rnb",
+        "amapiano",
+        "afrobeats",
+        "melodic_techno",
+    ),
+    "mixer_auto_match_reference": (
+        "match_reference",
+        "reference_mix",
+        "reference_track",
+    ),
+    "audio_compare_reference": (
+        "analyze_reference",
+        "match_reference",
+        "reference_mix",
+        "reference_track",
+    ),
+    "project_render": (
+        "delivery_pack",
+        "beat_lease",
+        "export_stems_midi",
+    ),
+    "mixer_bounce_stems": (
+        "delivery_pack",
+        "beat_lease",
+        "export_stems_midi",
     ),
 }
 
@@ -812,6 +896,97 @@ _INTENT_BOOSTS: tuple[tuple[tuple[str, ...], dict[str, float]], ...] = (
     (
         ("pan",),
         {"mixer_set_pan": 22.0, "channel_set_pan": 18.0},
+    ),
+    # Search 4.0 producer intents (Wave MP6+MP7 genres, voicings, VFX, reference matching & delivery packs)
+    (
+        ("amapiano", "log drum", "log_drum"),
+        {
+            "project_flp_sketch_beat": 20.0,
+            "gen_emit_drum_pattern_notes": 17.5,
+            "gen_emit_bassline": 14.0,
+            "audio_build_kit": 11.0,
+            "audio_synthesize_oneshot": 10.0,
+        },
+    ),
+    (
+        ("afrobeats", "afrobeat"),
+        {
+            "project_flp_sketch_beat": 20.0,
+            "gen_emit_drum_pattern_notes": 17.5,
+            "gen_emit_chord_progression": 13.0,
+            "audio_build_kit": 11.0,
+        },
+    ),
+    (
+        ("uk_garage", "uk garage", "ukg", "2 step", "2step", "2_step"),
+        {
+            "project_flp_sketch_beat": 20.0,
+            "gen_emit_drum_pattern_notes": 17.5,
+            "gen_emit_bassline": 13.5,
+            "audio_build_kit": 11.0,
+        },
+    ),
+    (
+        ("melodic_techno", "melodic techno"),
+        {
+            "project_flp_sketch_beat": 20.0,
+            "gen_emit_drum_pattern_notes": 16.5,
+            "gen_emit_arpeggio": 15.0,
+            "gen_emit_bassline": 13.0,
+        },
+    ),
+    (
+        ("neosoul", "neo soul", "rnb", "r b"),
+        {
+            "gen_emit_chord_progression": 19.0,
+            "project_flp_sketch_beat": 18.0,
+            "gen_emit_drum_pattern_notes": 14.0,
+            "gen_emit_bassline": 12.0,
+        },
+    ),
+    (
+        ("phonk",),
+        {
+            "project_flp_sketch_beat": 20.0,
+            "gen_emit_drum_pattern_notes": 17.0,
+            "audio_build_kit": 13.0,
+            "gen_emit_bassline": 12.0,
+        },
+    ),
+    (
+        ("slash chord", "slash chords", "extended voicing", "extended voicings", "voicing"),
+        {
+            "gen_emit_chord_progression": 26.0,
+            "gen_chord_notes": 16.0,
+            "piano_roll_add_chord": 12.0,
+        },
+    ),
+    (
+        ("patcher script", "vfx script"),
+        {
+            "fl_script_generate": 24.0,
+            "fl_script_list": 18.0,
+            "fl_script_install": 14.0,
+        },
+    ),
+    (
+        ("match reference", "reference mix", "reference track"),
+        {
+            "mixer_match_reference": 28.0,
+            "audio_analyze_reference": 24.0,
+            "mixer_auto_match_reference": 22.0,
+            "audio_compare_reference": 18.0,
+            "mixer_fit_eq2_master": 12.0,
+        },
+    ),
+    (
+        ("delivery pack", "beat lease", "lease pack", "stems midi"),
+        {
+            "project_export_delivery_pack": 44.0,
+            "project_render": 18.0,
+            "mixer_bounce_stems": 16.0,
+            "piano_roll_export_midi": 14.0,
+        },
     ),
 )
 
@@ -1252,10 +1427,19 @@ class _SearchIndex:
         intent_boosts: dict[str, float] = {}
         has_analyze_gate = bool(q_match_set & _ANALYZE_GATE_TERMS)
         has_chord_audio_copy = ("chord" in q_match_set) and bool(q_match_set & _CHORD_AUDIO_CONTEXT_TERMS)
+        has_delivery_pack = (
+            "delivery pack" in corrected_phrase
+            or "beat lease" in corrected_phrase
+            or "lease pack" in corrected_phrase
+            or {"delivery", "pack"} <= q_match_set
+            or {"export", "stem", "midi"} <= q_match_set
+        )
         for triggers, boosts in _INTENT_BOOSTS:
             if triggers == ("bpm", "tempo") and has_analyze_gate:
                 continue
             if triggers == ("copy", "duplicate") and has_chord_audio_copy:
+                continue
+            if triggers == ("delivery", "compliance", "release ready", "tidal", "broadcast") and has_delivery_pack:
                 continue
             if any(self._phrase_matches(trig, corrected_phrase, q_match_set) for trig in triggers):
                 for tname, weight in boosts.items():
@@ -1360,7 +1544,19 @@ class _SearchIndex:
             )
 
         # Contextual Round-2 intent boosts (co-occurrence precision without breaking single-word queries)
-        if q_match_set & _STREAMING_DELIVERY_TERMS:
+        if has_delivery_pack:
+            intent_boosts["project_export_delivery_pack"] = intent_boosts.get("project_export_delivery_pack", 0.0) + 36.0
+            intent_boosts["project_render"] = intent_boosts.get("project_render", 0.0) + 14.0
+            intent_boosts["mixer_bounce_stems"] = intent_boosts.get("mixer_bounce_stems", 0.0) + 12.0
+            intent_boosts["piano_roll_export_midi"] = intent_boosts.get("piano_roll_export_midi", 0.0) + 10.0
+
+        if "reference" in q_match_set and (q_match_set & {"match", "mix", "analyze", "compare", "master", "track"}):
+            intent_boosts["mixer_match_reference"] = intent_boosts.get("mixer_match_reference", 0.0) + 24.0
+            intent_boosts["audio_analyze_reference"] = intent_boosts.get("audio_analyze_reference", 0.0) + 20.0
+            intent_boosts["mixer_auto_match_reference"] = intent_boosts.get("mixer_auto_match_reference", 0.0) + 18.0
+            intent_boosts["audio_compare_reference"] = intent_boosts.get("audio_compare_reference", 0.0) + 15.0
+
+        if not has_delivery_pack and (q_match_set & _STREAMING_DELIVERY_TERMS):
             if (
                 (q_match_set & _DELIVERY_CHECK_TERMS)
                 or "true peak" in corrected_phrase
@@ -1370,9 +1566,15 @@ class _SearchIndex:
 
         if (
             "beat" in q_match_set
-            and not (q_match_set & {"kit", "swing", "groove", "humanize", "quantize"})
+            and not (q_match_set & {"kit", "swing", "groove", "humanize", "quantize", "lease", "pack"})
             and (
-                bool(q_match_set & {"sketch", "make", "create", "trap", "drill", "house", "dark", "lofi", "dnb"})
+                bool(
+                    q_match_set
+                    & {
+                        "sketch", "make", "create", "trap", "drill", "house", "dark", "lofi", "dnb",
+                        "amapiano", "afrobeat", "afrobeats", "ukg", "garage", "techno", "neosoul", "rnb", "phonk",
+                    }
+                )
                 or "make beat" in corrected_phrase
                 or "make a beat" in corrected_phrase
                 or "beat sketch" in corrected_phrase
@@ -1612,7 +1814,7 @@ def register(mcp: MCPServer, *, journal: ActionJournal | None = None) -> None:
         group: str | None = None,
         include_params: bool = True,
         include_unsupported: bool = False,
-        limit: int = 12,
+        limit: int = 6,
         full_schema: bool = False,
     ) -> dict[str, Any]:
         if limit < 1:
@@ -1640,14 +1842,31 @@ def register(mcp: MCPServer, *, journal: ActionJournal | None = None) -> None:
         scored = _get_search_index().search(query, candidates)
         untruncated = bool(full_schema) or limit <= 2
         total = len(scored)
+        plugins_vfx_alias_active = "fl_plugins" in compact_routers and "fl_plugins" not in disabled
         matches: list[dict[str, Any]] = []
         for _score, spec in scored[:limit]:
             r_name: str | None = None
             r_action: str | None = None
             if spec.name in router_map:
                 r_name, r_action = router_map[spec.name]
+            blocked = spec.name in disabled
             flat_enabled = spec.name in enabled_set
-            callable_via_router = bool(r_name and r_action)
+            callable_via_router = bool(r_name and r_action) and not blocked
+            if blocked:
+                availability = "disabled"
+                call_now: str | None = None
+            elif flat_enabled and callable_via_router:
+                availability = "direct_and_router"
+                call_now = f"{spec.name}(...)"
+            elif callable_via_router:
+                availability = "via_router"
+                call_now = f"{r_name}(action={r_action!r}, args={{...}})"
+            elif flat_enabled:
+                availability = "direct"
+                call_now = f"{spec.name}(...)"
+            else:
+                availability = "unloaded"
+                call_now = None
             row: dict[str, Any] = {
                 "name": spec.name,
                 "group": spec.group,
@@ -1655,6 +1874,7 @@ def register(mcp: MCPServer, *, journal: ActionJournal | None = None) -> None:
                 "enabled": flat_enabled,
                 "flat_enabled": flat_enabled,
                 "callable_via_router": callable_via_router,
+                "availability": availability,
                 "read_only": bool(spec.annotations.read_only_hint),
                 "destructive": bool(spec.annotations.destructive_hint),
                 "summary": spec.summary,
@@ -1662,7 +1882,15 @@ def register(mcp: MCPServer, *, journal: ActionJournal | None = None) -> None:
             if r_name and r_action:
                 row["router"] = r_name
                 row["router_action"] = r_action
-            if spec.name in disabled:
+                if (
+                    r_name == "fl_piano_roll"
+                    and spec.name in _SCRIPT_STUDIO_TOOL_NAMES
+                    and plugins_vfx_alias_active
+                ):
+                    row["alias_routers"] = ["fl_plugins"]
+            if call_now is not None:
+                row["call_now"] = call_now
+            if blocked:
                 row["blocked_by_env"] = True
             if include_params:
                 row["args"] = compact_args_schema(

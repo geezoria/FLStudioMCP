@@ -127,9 +127,11 @@ def register(tools: Any) -> None:
     ) -> dict[str, Any]:
         """Start an offline, versioned edit transaction on a saved `.flp` and return its `tx_id`.
 
-        Queue edits with `project_tx_queue`, check them with `project_tx_preview`, then write them
-        with `project_tx_commit`, which archives every version under a hidden `.flmcp` folder so
-        `project_version_rollback` can restore it. Does not modify the file yet.
+        Queue edits with `fl_flp(action='tx_queue')` (flat: `project_tx_queue`), check them with
+        `fl_flp(action='tx_preview')` (flat: `project_tx_preview`), then write them with
+        `fl_flp(action='tx_commit')` (flat: `project_tx_commit`), which archives every version under a
+        hidden `.flmcp` folder so `fl_flp(action='version_rollback')` (flat: `project_version_rollback`)
+        can restore it (or cancel with `tx_abort`). Does not modify the file yet.
         """
         pkg = _pkg()
         project_path = pkg._guard_optional_path(project_path, mode="write", purpose="project")
@@ -144,7 +146,7 @@ def register(tools: Any) -> None:
     def project_tx_queue(
         tx_id: Annotated[
             str,
-            Field(description="Transaction id returned by `project_tx_begin`."),
+            Field(description="Transaction id returned by `fl_flp(action='tx_begin')` (flat: `project_tx_begin`)."),
         ],
         op: Annotated[
             Literal[
@@ -169,7 +171,8 @@ def register(tools: Any) -> None:
                 "replace_sample",
             ],
             Field(description=(
-                "Edit to queue: set_tempo {tempo: 140}; set_metadata {title, author?, genre?}; "
+                "Edit to queue (inspect with `tx_preview`, write with `tx_commit`, or cancel with `tx_abort`): "
+                "set_tempo {tempo: 140}; set_metadata {title, author?, genre?}; "
                 "add_channels {channels: [{name, kind, plugin?, sample_path?, mixer_track?}]}; "
                 "add_patterns {patterns: [{index: 2, name?, notes: [...]}]}; add_placements / replace_clips "
                 "{placements: [{pattern: 1, track: 1, start_bar: 1, length_bars: 4}]}; add_markers "
@@ -189,7 +192,8 @@ def register(tools: Any) -> None:
         payload: Annotated[
             dict[str, Any],
             Field(description=(
-                "Fields for `op`. Examples: set_tempo {'tempo': 132}; set_mixer_tracks "
+                "Fields for `op` (staged until `tx_commit`; inspect via `tx_preview` or cancel via `tx_abort`). "
+                "Examples: set_tempo {'tempo': 132}; set_mixer_tracks "
                 "{'mixer_tracks': {'1': {'name': 'Strings', 'volume_db': -6.0, 'pan': -0.2}}}; "
                 "graft_channel {'patch_id': 7, 'name': 'Lead', 'mixer_track': 3} or "
                 "{'patch_path': 'proj.flp', 'channel_index': 2}; set_mixer_routing "
@@ -198,7 +202,7 @@ def register(tools: Any) -> None:
             )),
         ],
     ) -> dict[str, Any]:
-        """Validate and queue one edit in an open FLP transaction (nothing is written until `project_tx_commit`).
+        """Validate and queue one edit in an open FLP transaction (nothing is written until `fl_flp(action='tx_commit')`, flat: `project_tx_commit`; preview with `tx_preview` or cancel with `tx_abort`).
 
         Unknown fields are rejected with the allowed list. Bars are 1-based for placements and
         Playlist tracks are 1-based; patterns are 1-based; Mixer tracks are 0-based (0 = Master).
@@ -228,13 +232,14 @@ def register(tools: Any) -> None:
     def project_tx_preview(
         tx_id: Annotated[
             str,
-            Field(description="Transaction id returned by `project_tx_begin`."),
+            Field(description="Transaction id returned by `fl_flp(action='tx_begin')` (flat: `project_tx_begin`)."),
         ],
     ) -> dict[str, Any]:
         """Compile the queued ops of an FLP transaction in a temporary folder and return a structural diff against the current file.
 
         Read-only: the project file and its version history are untouched. Use it before
-        `project_tx_commit` to confirm added channels, patterns, clips, markers and tempo.
+        `fl_flp(action='tx_commit')` (flat: `project_tx_commit`) to confirm added channels,
+        patterns, clips, markers and tempo, or cancel with `tx_abort`.
         """
         pkg = _pkg()
         pkg._guard_tx_paths(tx_id, mode="read")
@@ -244,7 +249,7 @@ def register(tools: Any) -> None:
     def project_tx_commit(
         tx_id: Annotated[
             str,
-            Field(description="Transaction id returned by `project_tx_begin`."),
+            Field(description="Transaction id returned by `fl_flp(action='tx_begin')` (flat: `project_tx_begin`)."),
         ],
         allow_inplace_update: Annotated[
             bool,
@@ -297,7 +302,7 @@ def register(tools: Any) -> None:
                 return pkg._not_confirmed(
                     answer,
                     tx_id=tx_id,
-                    hint="The transaction is still open: call project_tx_commit again or project_tx_abort.",
+                    hint="The transaction is still open: call `fl_flp(action='tx_commit')` (`project_tx_commit`) again or `fl_flp(action='tx_abort')` (`project_tx_abort`).",
                 )
         res = mgr.commit(
             tx_id,
@@ -324,13 +329,14 @@ def register(tools: Any) -> None:
     def project_tx_abort(
         tx_id: Annotated[
             str,
-            Field(description="Open transaction id returned by `project_tx_begin` to discard."),
+            Field(description="Open transaction id returned by `fl_flp(action='tx_begin')` (flat: `project_tx_begin`) to discard."),
         ],
     ) -> dict[str, Any]:
         """Discard an uncommitted FLP transaction and release its queued ops without modifying any project or version files.
 
-        Use when `project_tx_preview` looks wrong or when you want to cancel a pending batch cleanly
-        instead of committing. Raises a tool error if `tx_id` is unknown or already closed.
+        Use when `fl_flp(action='tx_preview')` (flat: `project_tx_preview`) looks wrong or when
+        you want to cancel a pending batch cleanly instead of committing with `tx_commit`.
+        Raises a tool error if `tx_id` is unknown or already closed.
         """
         return _pkg().get_tx_manager().abort(tx_id)
 
@@ -343,7 +349,8 @@ def register(tools: Any) -> None:
     ) -> dict[str, Any]:
         """List archived versions of a `.flp` created by FLP transactions and rollbacks (ids like 'v0002', labels, kinds, timestamps, archive paths) plus the current head.
 
-        Read-only. Use the ids with `project_version_diff` and `project_version_rollback`.
+        Read-only. Use the ids with `fl_flp(action='version_diff')` (flat: `project_version_diff`)
+        and `fl_flp(action='version_rollback')` (flat: `project_version_rollback`).
         """
         pkg = _pkg()
         project_path = pkg._guard_optional_path(project_path, mode="read", purpose="project")
@@ -392,7 +399,7 @@ def register(tools: Any) -> None:
         *,
         version_id: Annotated[
             str,
-            Field(description="Version to restore: an id like 'v0002' or '2' from `project_versions`."),
+            Field(description="Version to restore: an id like 'v0002' or '2' from `fl_flp(action='versions')` (flat: `project_versions`)."),
         ],
         reopen: Annotated[
             bool,
