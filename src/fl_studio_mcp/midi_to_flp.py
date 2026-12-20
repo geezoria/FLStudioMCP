@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from . import flp_builder, flp_parser, midi_io
+from .flp_writer._events import _paths_refer_to_same_file
 
 log = logging.getLogger(__name__)
 
@@ -688,12 +689,13 @@ def compile_midi_to_flp(
     )
     max_mixer_insert = _MAX_MIXER_INSERT_DYNAMIC
     src_existing_inserts: int | None = None
+    insert_limit = max_mixer_insert
 
     if source_path is not None:
         src_file = Path(source_path).expanduser().resolve()
         if not src_file.is_file():
             raise ValueError(f"source_path not found: {src_file}")
-        if src_file == out_file:
+        if _paths_refer_to_same_file(src_file, out_file):
             raise ValueError("Refusing to overwrite source_path in place; choose a distinct output_path")
         base_info = flp_parser.inspect_flp(src_file)
         if not base_info.get("ok"):
@@ -721,19 +723,25 @@ def compile_midi_to_flp(
         is_dynamic_src = (target_version is not None and target_version >= (25, 0)) or len(base_mixer_list) > 127
         max_mixer_insert = _MAX_MIXER_INSERT_DYNAMIC if is_dynamic_src else _MAX_MIXER_INSERT
         if len(base_mixer_list) >= 3:
+            # Master (0) + inserts (1..N) + trailing hidden Current (N+1) -> valid inserts are 1..N.
             src_existing_inserts = len(base_mixer_list) - 2
+        elif len(base_mixer_list) == 2:
+            src_existing_inserts = 1
+        else:
+            src_existing_inserts = 0
+        insert_limit = min(max_mixer_insert, src_existing_inserts)
 
         occupied_inserts: set[int] = {
             int(c["mixer_track"])
             for c in base_info.get("channels") or []
-            if isinstance(c.get("mixer_track"), int) and 1 <= int(c["mixer_track"]) <= max_mixer_insert
+            if isinstance(c.get("mixer_track"), int) and 1 <= int(c["mixer_track"]) <= insert_limit
         }
         hidden_current = len(base_mixer_list) - 1 if len(base_mixer_list) >= 3 else -1
         for mt in base_mixer_list:
             mt_idx = mt.get("index")
             if not isinstance(mt_idx, int) or isinstance(mt_idx, bool):
                 continue
-            if mt_idx <= 0 or mt_idx == hidden_current or mt_idx > max_mixer_insert:
+            if mt_idx <= 0 or mt_idx == hidden_current or mt_idx > insert_limit:
                 continue
             mt_name = (mt.get("name") or "").strip()
             has_custom_name = bool(mt_name) and not _DEFAULT_INSERT_NAME_RE.match(mt_name)
@@ -753,9 +761,9 @@ def compile_midi_to_flp(
                     r_dst == 0 and route.get("level") is None and not route.get("sidechain")
                 )
                 if not is_default_master:
-                    if 1 <= r_src <= max_mixer_insert and r_src != r_hidden:
+                    if 1 <= r_src <= insert_limit and r_src != r_hidden:
                         occupied_inserts.add(r_src)
-                    if 1 <= r_dst <= max_mixer_insert and r_dst != r_hidden:
+                    if 1 <= r_dst <= insert_limit and r_dst != r_hidden:
                         occupied_inserts.add(r_dst)
         except (ValueError, OSError):
             pass
@@ -767,6 +775,45 @@ def compile_midi_to_flp(
         raise ValueError(f"MIDI file contains no notes to compile: {midi_file}")
 
     warnings: list[str] = []
+
+    # Preflight available pattern IDs (1..999) and playlist lanes (1..max_playlist_lanes) BEFORE mutating anything.
+    max_playlist_lanes = (
+        199
+        if (src_file is not None and target_version is not None and target_version < (12, 9, 1))
+        else 500
+    )
+    avail_patterns = max(0, 999 - base_pat_offset)
+    avail_lanes = max(0, max_playlist_lanes - base_lane_offset)
+    voice_capacity = min(avail_patterns, avail_lanes)
+    if voice_capacity <= 0:
+        reasons: list[str] = []
+        if avail_patterns <= 0:
+            reasons.append(f"no free patterns remain (base_pat_offset={base_pat_offset}, max 999)")
+        if avail_lanes <= 0:
+            reasons.append(
+                f"no free Playlist lanes remain (base_lane_offset={base_lane_offset}, max {max_playlist_lanes})"
+            )
+        raise ValueError(
+            f"Cannot compile {len(voices)} MIDI voice(s) into project: {'; '.join(reasons)}"
+        )
+
+    omitted_voices: list[dict[str, Any]] = []
+    if len(voices) > voice_capacity:
+        reason_msg = (
+            f"FL Studio supports at most 999 patterns (base_pat_offset={base_pat_offset})"
+            if avail_patterns <= avail_lanes
+            else f"FL Studio supports at most {max_playlist_lanes} Playlist lanes (base_lane_offset={base_lane_offset})"
+        )
+        for dropped in voices[voice_capacity:]:
+            omitted_voices.append({
+                "name": dropped["name"],
+                "source_track_index": dropped["source_track_index"],
+                "midi_channels": dropped["midi_channels"],
+                "note_count": len(dropped["notes"]),
+                "reason": reason_msg,
+            })
+            warnings.append(f"Skipping voice {dropped['name']!r}: {reason_msg}")
+        voices = voices[:voice_capacity]
     midi_ppq = int(parsed["ppq"])
     tick_scale = fl_ppq / float(midi_ppq)
 
@@ -818,12 +865,6 @@ def compile_midi_to_flp(
         ch_idx = base_ch_offset + i
         pat_idx = base_pat_offset + 1 + i
         lane_idx = base_lane_offset + 1 + i
-        if pat_idx > 999:
-            warnings.append(f"Skipping voice {voice['name']!r}: FL Studio supports at most 999 patterns")
-            break
-        if lane_idx > 500:
-            warnings.append(f"Skipping voice {voice['name']!r}: FL Studio supports at most 500 Playlist lanes")
-            break
         highest_lane_used = max(highest_lane_used, lane_idx)
 
         role = infer_midi_track_role(
@@ -838,7 +879,7 @@ def compile_midi_to_flp(
         mixer_overflow = False
         if assign_mixer_tracks:
             cand_mixer = base_mixer_offset + 1 + i
-            if cand_mixer <= max_mixer_insert:
+            if 1 <= cand_mixer <= insert_limit:
                 mixer_track: int | None = cand_mixer
                 mixer_tracks[str(mixer_track)] = voice["name"]
                 mixer_tracks_spec[str(mixer_track)] = {
@@ -851,7 +892,7 @@ def compile_midi_to_flp(
                 mixer_overflow = True
                 if not warned_mixer_limit:
                     warnings.append(
-                        f"No free Mixer inserts remain past insert {max_mixer_insert}; "
+                        f"No free Mixer inserts remain past insert {insert_limit}; "
                         "leaving remaining voices unrouted (mixer_track=None)."
                     )
                     warned_mixer_limit = True
@@ -1046,11 +1087,7 @@ def compile_midi_to_flp(
                 grouped_members[bus_name].append(vm)
         if grouped_members:
             routes_out: list[dict[str, Any]] = []
-            bus_limit = (
-                min(max_mixer_insert, src_existing_inserts)
-                if src_existing_inserts is not None
-                else max_mixer_insert
-            )
+            bus_limit = insert_limit
             next_bus = highest_mixer_used + 1
             for bus_name in _ORCHESTRAL_BUS_ORDER:
                 members = grouped_members.get(bus_name)
@@ -1105,7 +1142,7 @@ def compile_midi_to_flp(
         cc_summary["cc11_count"] += len(cc11_evs)
         clip_end_q = max(1.0, vm["clip_len_ticks"] / float(fl_ppq))
 
-        if automate_cc and cc7_evs and next_extra_lane <= 500:
+        if automate_cc and cc7_evs and next_extra_lane <= max_playlist_lanes:
             pts = _build_cc_automation_points(
                 cc7_evs,
                 midi_ppq=midi_ppq,
@@ -1144,7 +1181,7 @@ def compile_midi_to_flp(
         if cc1_evs or cc11_evs:
             if emit_expression_clips:
                 for cc_num, label, evs in ((1, "Mod Wheel (CC1)", cc1_evs), (11, "Expression (CC11)", cc11_evs)):
-                    if not evs or next_extra_lane > 500:
+                    if not evs or next_extra_lane > max_playlist_lanes:
                         continue
                     pts = _build_cc_automation_points(
                         evs,
@@ -1198,7 +1235,7 @@ def compile_midi_to_flp(
         b_val = max(10.0, min(999.0, float(entry["bpm"])))
         if not distinct_tempos or not math.isclose(distinct_tempos[-1], b_val, abs_tol=1e-3):
             distinct_tempos.append(b_val)
-    if automate_tempo and len(distinct_tempos) > 1 and next_extra_lane <= 500:
+    if automate_tempo and len(distinct_tempos) > 1 and next_extra_lane <= max_playlist_lanes:
         song_end_q = max(1.0, max_song_end_tick / float(fl_ppq))
         tempo_pts = _build_tempo_automation_points(
             parsed["tempo_map"],
@@ -1251,13 +1288,8 @@ def compile_midi_to_flp(
     ]
 
     effective_mixer_tracks: dict[str, Any] | None = None
-    if src_file is None and assign_mixer_tracks:
+    if assign_mixer_tracks and mixer_tracks_spec:
         effective_mixer_tracks = mixer_tracks_spec
-    elif src_file is not None and bus_summary:
-        effective_mixer_tracks = {
-            str(info["mixer_track"]): {"name": info["name"]}
-            for info in bus_summary.values()
-        }
 
     build_res = flp_builder.build_flp(
         out_file,
@@ -1306,6 +1338,7 @@ def compile_midi_to_flp(
         "patch_mine_matches": patch_mine_matches,
         "verified": build_res["verified"],
         "bytes": build_res["bytes"],
+        "omitted_voices": omitted_voices,
         "warnings": warnings,
     }
 

@@ -632,7 +632,10 @@ def _strip_stale_loop_marker(data: bytes) -> bytes:
         return data
     arr_markers = arr0.get("markers") or ()
     has_loop_at_0 = any(
-        int(m.get("position_ticks", -1)) == 0 and str(m.get("name") or "").strip().casefold() == "loop"
+        int(m.get("position_ticks", -1)) == 0
+        and str(m.get("name") or "").strip().casefold() == "loop"
+        and m.get("numerator") is None
+        and m.get("denominator") is None
         for m in arr_markers
     )
     has_other_marker = any(
@@ -674,8 +677,13 @@ def _strip_stale_loop_marker(data: bytes) -> bytes:
     drop_indices: set[int] = set()
     for start, end in groups:
         raw_pos = int.from_bytes(events[start][1], "little")
+        action_flags = (raw_pos >> 24) & 0xFF
         ticks = raw_pos & 0x00FFFFFF
-        if ticks != 0:
+        if ticks != 0 or action_flags != 0:
+            # Never strip typed markers (e.g., 0x08 time signature, Start/Loop/Skip/Punch markers).
+            continue
+        # Never strip a marker carrying time-signature events (33/34) or any non-label metadata events.
+        if any(events[j][0] != 205 for j in range(start + 1, end)):
             continue
         name = ""
         for j in range(start + 1, end):
@@ -731,40 +739,56 @@ def _load_mono_audio(path: Path, target_sr: int = 22050) -> tuple[Any, int]:
             'Audio structure extraction requires numpy. Install with: pip install "flmcp-studio[audio]"'
         ) from exc
 
+    arr: Any = None
+    sr = 0
+
     try:
         from . import audio_analysis
-        y, sr = audio_analysis.load_audio(path, target_sr=target_sr)
-        return np.asarray(y, dtype=np.float32), int(sr)
+        y, sr_a = audio_analysis.load_audio(path, target_sr=target_sr)
+        arr, sr = np.asarray(y, dtype=np.float32), int(sr_a)
     except Exception:
-        pass
+        arr = None
 
-    try:
-        import soundfile as sf
-        data, sr = sf.read(str(path), dtype="float32", always_2d=True)
-        mono = data.mean(axis=1)
-        return np.asarray(mono, dtype=np.float32), int(sr)
-    except Exception:
-        pass
+    if arr is None:
+        try:
+            import soundfile as sf
+            data, sr_sf = sf.read(str(path), dtype="float32", always_2d=True)
+            arr, sr = np.asarray(data.mean(axis=1), dtype=np.float32), int(sr_sf)
+        except Exception:
+            arr = None
 
-    if path.suffix.lower() == ".wav":
-        with wave.open(str(path), "rb") as wf:
-            sr = wf.getframerate()
-            ch = wf.getnchannels()
-            sw = wf.getsampwidth()
-            raw = wf.readframes(wf.getnframes())
+    if arr is None and path.suffix.lower() == ".wav":
+        try:
+            with wave.open(str(path), "rb") as wf:
+                sr = int(wf.getframerate())
+                ch = int(wf.getnchannels())
+                sw = int(wf.getsampwidth())
+                raw = wf.readframes(wf.getnframes())
+        except (wave.Error, EOFError, OSError) as exc:
+            raise ValueError(f"Corrupt or unreadable WAV file {path.name}: {exc}") from exc
+        if sr <= 0 or ch <= 0:
+            raise ValueError(f"Corrupt WAV header in {path.name}: sample_rate={sr}, channels={ch}")
         if sw == 2:
+            frame_bytes = ch * 2
+            raw = raw[: len(raw) - (len(raw) % frame_bytes)]
             arr = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
         elif sw == 1:
+            frame_bytes = ch
+            raw = raw[: len(raw) - (len(raw) % frame_bytes)]
             arr = (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
         else:
             raise RuntimeError(f"Unsupported WAV sample width {sw} without soundfile/librosa")
         if ch > 1:
             arr = arr.reshape(-1, ch).mean(axis=1)
-        return arr, int(sr)
 
-    raise RuntimeError(
-        f"Could not decode {path.name}; install audio extras with: pip install \"flmcp-studio[audio]\""
-    )
+    if arr is None:
+        raise RuntimeError(
+            f"Could not decode {path.name}; install audio extras with: pip install \"flmcp-studio[audio]\""
+        )
+
+    if not np.all(np.isfinite(arr)):
+        raise ValueError("Audio contains non-finite (NaN/Inf) samples")
+    return arr, int(sr)
 
 
 def _detect_spectral_flux_onsets(y: Any, sr: int) -> list[float]:
