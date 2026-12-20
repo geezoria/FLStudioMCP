@@ -283,7 +283,7 @@ def audit_flp(path: str | Path, search_dirs: list[str] | None = None) -> dict[st
                 found_plugins.append({**row, "resolved_path": str(resolved)})
             else:
                 missing_plugins.append(row)
-        if ch.get("mixer_track") in (None, 0):
+        if ch.get("kind") != "automation_clip" and ch.get("mixer_track") in (None, 0):
             unrouted_channels.append({"channel": ch["index"], "name": ch.get("name"), "mixer_track": ch.get("mixer_track")})
 
     placed_patterns = {

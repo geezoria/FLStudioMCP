@@ -226,6 +226,15 @@ def _inspect(data):
             result["channels"].append(channel)
             records += 1
             pattern = marker = None
+        elif key == 21 and channel is not None and value == 5:
+            channel["kind"] = "automation_clip"
+        elif key == 234 and channel is not None:
+            channel["kind"] = "automation_clip"
+        elif key == 132 and channel is not None and value:
+            channel["cut_group"] = (value >> 16) & 0xFFFF
+            channel["cut_by"] = value & 0xFFFF
+        elif key == 135 and channel is not None and 0 <= value <= 127:
+            channel["root_note"] = value
         elif key in (192, 203, 201, 196) and channel is not None:
             channel[{192: "name", 203: "name", 201: "plugin", 196: "sample_path"}[key]] = _string(raw, unicode)
         elif key in (22, 104) and channel is not None:

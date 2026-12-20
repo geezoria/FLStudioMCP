@@ -132,7 +132,7 @@ KIT_STYLES: dict[str, dict[str, Any]] = {
             "hihat_closed": {"brightness": 0.55, "duration_sec": 0.05},
             "hihat_open": {"brightness": 0.5, "duration_sec": 0.5},
             "perc": {"style": "boom_bap", "tone_hz": 300.0, "snap": 0.3, "duration_sec": 0.18},
-            "808": {"duration_sec": 2.2, "punch": 0.6, "grit": 0.55, "decay_ms": 1600.0, "glide_semitones": -2.0},
+            "808": {"duration_sec": 2.2, "punch": 0.6, "grit": 0.55, "decay_ms": 1600.0, "glide_semitones": 0.0},
             "riser": {"duration_bars": 2.0, "style": "sub_swell"},
             "impact": {"duration_sec": 3.5},
         },
@@ -589,6 +589,10 @@ def _synth_params(slot: str, blueprint: dict[str, Any], *, root: str, bpm: float
         params["root_note"] = root_note_for_808(root)
     elif slot == "riser":
         params["bpm"] = max(40.0, min(300.0, float(bpm)))
+        if params.get("style") == "sub_swell":
+            params.setdefault("root_note", root_note_for_808(root))
+        elif params.get("style") == "pitch_up":
+            params.setdefault("root_note", f"{root}2")
     elif slot == "impact":
         params.setdefault("root_note", f"{root}1")
     return params
@@ -1026,10 +1030,12 @@ def build_kit(
     for slot in slot_names:
         info = SLOT_INFO[slot]
         entry: dict[str, Any] = {
-            "slot": slot, "label": info["label"], "source": None, "path": None,
-            "color": info["color"], "fx_chain": bp["fx_chains"].get(slot),
-            "character": bp["characters"].get(slot),
+            "slot": slot, "source": None, "path": None,
+            "color": info["color"],
         }
+        fx_chain = bp["fx_chains"].get(slot)
+        if fx_chain:
+            entry["fx_chain"] = fx_chain
         pitched = slot in PITCHED_SLOTS
         if pitched:
             entry["root_note"] = root_note_for_808(root)
@@ -1066,10 +1072,13 @@ def build_kit(
             params = _synth_params(slot, bp, root=root, bpm=bpm)
             rendered = synth(info["synth_kind"], target, params)
             if rendered is not None:
-                entry.update(source="synth", path=rendered.get("path", str(target)),
-                             synth={"kind": info["synth_kind"], "params": params,
-                                    "subtype": rendered.get("subtype"),
-                                    "fundamental_hz": rendered.get("fundamental_hz")})
+                synth_meta: dict[str, Any] = {"subtype": rendered.get("subtype")}
+                if pitched:
+                    synth_meta["kind"] = info["synth_kind"]
+                    synth_meta["params"] = params
+                if rendered.get("fundamental_hz") is not None:
+                    synth_meta["fundamental_hz"] = rendered.get("fundamental_hz")
+                entry.update(source="synth", path=rendered.get("path", str(target)), synth=synth_meta)
         if entry["source"] is None and off_key is not None:
             entry.update(source="library", path=off_key["path"], sample=off_key)
             sample_root = _normalize_root(off_key.get("root_note"))
@@ -1148,12 +1157,15 @@ def build_kit(
     ]
 
     if project is not None and project_info is not None:
-        result["transaction"] = _stage_project(
+        tx_res = _stage_project(
             project, project_info, filled, bp, style_key, scale_name, root=root, commit=commit, reopen=reopen,
             tx_manager=tx_manager, check_changed_fn=check_changed_fn, reopen_fn=reopen_fn,
             warnings=warnings,
         )
-        if result["transaction"].get("ok") is False:
+        result["transaction"] = tx_res
+        if tx_res.get("tx_id"):
+            result["tx_id"] = tx_res["tx_id"]
+        if tx_res.get("ok") is False:
             result["ok"] = False
     elif commit:
         warnings.append("commit=True needs project_path; nothing was written to a project.")
@@ -1193,7 +1205,8 @@ def _stage_project(
     try:
         for i, entry in enumerate(filled):
             channel_index = base_channels + i
-            name = f"{bp['label']} {entry['label']}"
+            slot_label = entry.get("label") or SLOT_INFO[entry["slot"]]["label"]
+            name = f"{bp['label']} {slot_label}"
             mixer_track = entry.get("mixer_track")
             if entry["source"] == "patch_mine":
                 cand = entry["patch_candidate"]
@@ -1207,6 +1220,8 @@ def _stage_project(
             else:
                 spec: dict[str, Any] = {"name": name, "kind": "sampler", "sample_path": str(entry["path"]),
                                         "color": entry["color"]}
+                if entry["slot"] in PITCHED_SLOTS:
+                    spec["cut_self"] = True
                 if mixer_track is not None:
                     spec["mixer_track"] = mixer_track
                 mgr.queue(tx_id, "add_channels", channels=[spec])
@@ -1233,21 +1248,36 @@ def _stage_project(
         log.warning("Kit transaction failed: %s", exc)
         return {"ok": False, "error": f"Staging the kit failed: {exc}", "tx_id": tx_id}
 
+    raw_diff = preview.get("diff") or {}
+    diff_summary: dict[str, Any] = {
+        "channels_added": len((raw_diff.get("channels") or {}).get("added") or ()),
+        "patterns_added": len((raw_diff.get("patterns") or {}).get("added") or ()),
+        "identical": bool(raw_diff.get("identical", False)),
+    }
+    raw_ver = preview.get("verified") or {}
+    compact_verified = (
+        {k: raw_ver[k] for k in ("ok", "channel_count", "pattern_count", "note_count", "tempo") if k in raw_ver}
+        if isinstance(raw_ver, dict)
+        else raw_ver
+    )
     out: dict[str, Any] = {
         "ok": True,
         "tx_id": tx_id,
-        "path": str(project),
-        "channels": channels_out,
+        "channels_added": len(channels_out),
         "pattern": {"index": pattern_index, "name": f"{bp['label']} Kit Check", "note_count": len(notes)}
         if notes else None,
-        "preview": {"verified": preview.get("verified"), "bytes": preview.get("bytes"),
-                    "ops": preview.get("ops"), "diff": preview.get("diff"),
-                    "base_changed_on_disk": preview.get("base_changed_on_disk")},
+        "preview": {
+            "verified": compact_verified or bool(raw_ver),
+            "bytes": preview.get("bytes"),
+            "op_count": len(preview.get("ops") or ()),
+            "diff_summary": diff_summary,
+        },
         "committed": False,
     }
+    if preview.get("base_changed_on_disk"):
+        out["preview"]["base_changed_on_disk"] = True
     if not commit:
-        out["hint"] = (f"Staged as transaction {tx_id}. Commit it with project_tx_commit (or build_kit "
-                       "commit=True) after saving your work in FL Studio.")
+        out["hint"] = f"Staged as {tx_id}; commit with project_tx_commit."
         return out
 
     if check_changed_fn is None:
@@ -1291,7 +1321,12 @@ def _stage_project(
         except Exception as exc:  # noqa: BLE001
             warnings.append(f"Live FL reopen unavailable ({exc}); project will not be reopened automatically.")
     committed = mgr.commit(tx_id, check_changed_fn=check_changed_fn, reopen_fn=reopen_fn if reopen else None)
-    out["commit"] = committed
+    compact_commit: dict[str, Any] = {
+        k: committed[k]
+        for k in ("ok", "version_id", "parent_version_id", "path", "reloaded", "reload_note", "error", "reason", "hint")
+        if k in committed
+    }
+    out["commit"] = compact_commit
     out["committed"] = bool(committed.get("ok"))
     if not committed.get("ok"):
         out["ok"] = False

@@ -21,8 +21,10 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import struct
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -215,7 +217,7 @@ def _encode_grafted_channel(
         for w in graft.get("warnings") or ():
             if isinstance(w, str) and w and w not in warnings_out:
                 warnings_out.append(w)
-    return patch_mine.build_grafted_channel_events(
+    raw = patch_mine.build_grafted_channel_events(
         index,
         graft,
         name=spec.get("name"),
@@ -223,6 +225,40 @@ def _encode_grafted_channel(
         color=spec.get("color"),
         unicode=unicode,
     )
+    has_vol_pan = any(spec.get(k) is not None for k in ("volume", "volume_db", "pan"))
+    has_cut = bool(spec.get("cut_self")) or spec.get("cut_group") is not None or spec.get("cut_by") is not None
+    has_root = spec.get("root_note") is not None
+    if not (has_vol_pan or has_cut or has_root):
+        return raw
+
+    enc = flp_writer._encode_event
+    ev219_new = _encode_channel_219(spec) if has_vol_pan else None
+    ev132_new = _encode_channel_cut(index, spec) if has_cut else None
+    ev135_new = _parse_root_note(spec.get("root_note")) if has_root else None
+
+    out = bytearray()
+    seen_219 = seen_132 = seen_135 = False
+    for k, pl, raw_ev in flp_parser._iter_raw_events(memoryview(raw)):
+        if k == 219 and ev219_new is not None:
+            # Preserve tail bytes beyond pan/vol (first 8 bytes) from the grafted preset.
+            tail = bytes(pl)[8:] if len(pl) >= 8 else _FL_CHAN_219_DEFAULT[8:]
+            out.extend(enc(219, ev219_new[:8] + tail))
+            seen_219 = True
+        elif k == 132 and ev132_new is not None:
+            out.extend(enc(132, ev132_new))
+            seen_132 = True
+        elif k == 135 and ev135_new is not None:
+            out.extend(enc(135, ev135_new))
+            seen_135 = True
+        else:
+            out.extend(raw_ev)
+    if ev219_new is not None and not seen_219:
+        out.extend(enc(219, ev219_new))
+    if ev132_new is not None and not seen_132:
+        out.extend(enc(132, ev132_new))
+    if ev135_new is not None and not seen_135:
+        out.extend(enc(135, ev135_new))
+    return bytes(out)
 
 
 def automation_target_supported() -> bool:
@@ -290,9 +326,10 @@ def _encode_channel_events(
     if kind in ("automation_clip", "automation"):
         from . import flp_automation  # lazy: flp_automation imports this module back
 
-        points = spec.get("points")
-        if not isinstance(points, list) or not points:
-            raise ValueError("An automation_clip channel needs a non-empty 'points' list")
+        points = flp_automation.resolve_automation_points(
+            spec,
+            beats_per_bar=float(spec.get("beats_per_bar", beats_per_bar)),
+        )
         target = spec.get("target")
         if target is not None:
             if not automation_target_supported():
@@ -380,6 +417,9 @@ def _encode_channel_events(
         if not 0 <= mixer_track <= 500:
             raise ValueError(f"mixer_track must be 0..500, got {mixer_track}")
     color_bgr = _color_to_fl_bgr(spec.get("color"))
+    ev219_bytes = _encode_channel_219(spec)
+    cut_cut_by = _encode_channel_cut(index, spec)
+    root_midi = _parse_root_note(spec.get("root_note")) if spec.get("root_note") is not None else None
 
     enc = flp_writer._encode_event
     s_enc = flp_writer._encode_string
@@ -413,11 +453,11 @@ def _encode_channel_events(
         enc(70, 0),
         enc(104, fx_track),                           # FL_FXTrack (int16)
         enc(50, 1),
-        enc(219, _FL_CHAN_219_DEFAULT),               # FL_ChanTracking (pan=6400, vol=10000)
+        enc(219, ev219_bytes),                        # FL_ChanTracking (pan, vol)
         enc(229, _FL_CHAN_229_DEFAULT),
         enc(221, _FL_CHAN_221_DEFAULT),
         enc(215, _FL_CHAN_215_DEFAULT),               # FL_ChanParams (168 B)
-        enc(132, 0),
+        enc(132, cut_cut_by),                         # FL_CutCutBy ((cut_group << 16) | cut_by)
         enc(144, 0),
         enc(145, 0),
         enc(32, 0),
@@ -433,7 +473,201 @@ def _encode_channel_events(
     ]
     if sample_path:
         chunks.append(enc(196, s_enc(sample_path, unicode)))  # FL_SamplePath
+    if root_midi is not None:
+        chunks.append(enc(135, root_midi))                    # FL_BaseNote (MIDI 0..127)
     return b"".join(chunks)
+
+
+_ROOT_NOTE_RE = re.compile(r"^\s*([A-Ga-g])\s*([#♯b♭]?)\s*(-?\d+)\s*$")
+_ROOT_PCS = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
+_FADER_CURVE = 2.9974
+_FADER_UNITY = 0.8
+_FADER_UNITY_DENOM = math.exp(_FADER_CURVE * _FADER_UNITY) - 1.0
+
+
+def _parse_root_note(value: Any) -> int:
+    """Parse a channel root_note (MIDI int 0..127 or scientific pitch name like 'F1', 'C5')."""
+    if isinstance(value, bool):
+        raise ValueError(f"root_note must be a MIDI int 0..127 or note name, got {value!r}")
+    if isinstance(value, int):
+        if not 0 <= value <= 127:
+            raise ValueError(f"root_note MIDI must be 0..127, got {value}")
+        return int(value)
+    if isinstance(value, str):
+        m = _ROOT_NOTE_RE.match(value)
+        if m:
+            letter, acc, oct_s = m.groups()
+            pc = _ROOT_PCS[letter.upper()]
+            if acc in ("#", "♯"):
+                pc += 1
+            elif acc in ("b", "♭"):
+                pc -= 1
+            midi = (int(oct_s) + 1) * 12 + pc
+            if 0 <= midi <= 127:
+                return midi
+            raise ValueError(f"root_note {value!r} resolves outside MIDI 0..127 ({midi})")
+    raise ValueError(f"Invalid root_note {value!r}; use MIDI 0..127 or a note name like 'F1' or 'C5'")
+
+
+def _encode_channel_219(spec: dict[str, Any]) -> bytes:
+    """Build FL's 24-byte `ev 219` channel pan/volume payload from optional volume/volume_db/pan."""
+    vol = spec.get("volume")
+    vol_db = spec.get("volume_db")
+    pan = spec.get("pan")
+    if vol is None and vol_db is None and pan is None:
+        return _FL_CHAN_219_DEFAULT
+    if vol is not None and vol_db is not None:
+        raise ValueError("Channel spec cannot set both 'volume' and 'volume_db'")
+
+    pan_raw = 6400
+    if pan is not None:
+        if isinstance(pan, bool) or not isinstance(pan, (int, float)) or not math.isfinite(float(pan)):
+            raise ValueError(f"Channel 'pan' must be a finite number -1..1, got {pan!r}")
+        p_val = float(pan)
+        if not -1.0 <= p_val <= 1.0:
+            raise ValueError(f"Channel 'pan' must be within -1..1, got {p_val}")
+        pan_raw = max(0, min(12800, int(round((p_val + 1.0) * 6400.0))))
+
+    vol_raw = 10000
+    if vol is not None:
+        if isinstance(vol, bool) or not isinstance(vol, (int, float)) or not math.isfinite(float(vol)):
+            raise ValueError(f"Channel 'volume' must be a finite number 0..1.28, got {vol!r}")
+        v_val = float(vol)
+        if not 0.0 <= v_val <= 1.28:
+            raise ValueError(f"Channel 'volume' must be within 0..1.28, got {v_val}")
+        vol_raw = max(0, min(12800, int(round(v_val * 10000.0))))
+    elif vol_db is not None:
+        if isinstance(vol_db, bool) or not isinstance(vol_db, (int, float)) or not math.isfinite(float(vol_db)):
+            raise ValueError(f"Channel 'volume_db' must be a finite number, got {vol_db!r}")
+        db_val = float(vol_db)
+        if db_val <= -120.0:
+            vol_raw = 0
+        else:
+            vol_raw = max(0, min(12800, int(round((10.0 ** (db_val / 20.0)) * 10000.0))))
+
+    return struct.pack("<II", pan_raw, vol_raw) + _FL_CHAN_219_DEFAULT[8:]
+
+
+def _encode_channel_cut(index: int, spec: dict[str, Any]) -> int:
+    """Build FL's `ev 132` (`FL_CutCutBy`) DWORD `((cut_group << 16) | cut_by)`."""
+    cut_self = spec.get("cut_self", False)
+    if not isinstance(cut_self, bool):
+        raise ValueError(f"Channel 'cut_self' must be a bool, got {cut_self!r}")
+    cut_group = spec.get("cut_group")
+    cut_by = spec.get("cut_by")
+    cg = (index + 1) if cut_self else 0
+    cb = (index + 1) if cut_self else 0
+    if cut_group is not None:
+        if isinstance(cut_group, bool) or not isinstance(cut_group, int) or not 0 <= cut_group <= 0xFFFF:
+            raise ValueError(f"Channel 'cut_group' must be an int 0..65535, got {cut_group!r}")
+        cg = cut_group
+    if cut_by is not None:
+        if isinstance(cut_by, bool) or not isinstance(cut_by, int) or not 0 <= cut_by <= 0xFFFF:
+            raise ValueError(f"Channel 'cut_by' must be an int 0..65535, got {cut_by!r}")
+        cb = cut_by
+    cg = max(0, min(0xFFFF, cg))
+    cb = max(0, min(0xFFFF, cb))
+    return (cg << 16) | cb
+
+
+def _db_to_fader_pos(db: float) -> float:
+    if db <= -120.0:
+        return 0.0
+    pos = math.log(1.0 + (10.0 ** (db / 20.0)) * _FADER_UNITY_DENOM) / _FADER_CURVE
+    return max(0.0, min(1.0, pos))
+
+
+def _parse_mixer_tracks_spec(
+    mixer_tracks: dict[Any, Any] | None,
+) -> tuple[dict[int, str], dict[int, dict[str, float]]]:
+    """Parse `mixer_tracks` accepting string labels or rich `{name, volume, volume_db, pan, stereo_sep}` dicts."""
+    names: dict[int, str] = {}
+    params: dict[int, dict[str, float]] = {}
+    if not mixer_tracks:
+        return names, params
+    for k_str, val in mixer_tracks.items():
+        if isinstance(k_str, bool):
+            raise ValueError(f"Mixer track index must be an integer, got {k_str!r}")
+        idx = int(k_str)
+        if idx < 0 or idx > 500:
+            raise ValueError(f"Mixer track index out of range: {idx}")
+        if isinstance(val, str):
+            names[idx] = val
+            continue
+        if not isinstance(val, dict):
+            raise ValueError(f"mixer_tracks[{k_str!r}] must be a string name or a dict")
+        if val.get("name") is not None:
+            names[idx] = str(val["name"])
+        vol = val.get("volume")
+        vol_db = val.get("volume_db")
+        if vol is not None and vol_db is not None:
+            raise ValueError(f"mixer_tracks[{k_str!r}] cannot set both 'volume' and 'volume_db'")
+        tp: dict[str, float] = {}
+        if vol is not None:
+            if isinstance(vol, bool) or not isinstance(vol, (int, float)) or not math.isfinite(float(vol)):
+                raise ValueError(f"mixer_tracks[{k_str!r}].volume must be a finite number 0..1")
+            if not 0.0 <= float(vol) <= 1.0:
+                raise ValueError(f"mixer_tracks[{k_str!r}].volume must be within 0..1")
+            tp["volume"] = float(vol)
+        elif vol_db is not None:
+            if isinstance(vol_db, bool) or not isinstance(vol_db, (int, float)) or not math.isfinite(float(vol_db)):
+                raise ValueError(f"mixer_tracks[{k_str!r}].volume_db must be a finite number")
+            tp["volume"] = _db_to_fader_pos(float(vol_db))
+        for field_name in ("pan", "stereo_sep"):
+            fval = val.get(field_name)
+            if fval is not None:
+                if isinstance(fval, bool) or not isinstance(fval, (int, float)) or not math.isfinite(float(fval)):
+                    raise ValueError(f"mixer_tracks[{k_str!r}].{field_name} must be a finite number -1..1")
+                if not -1.0 <= float(fval) <= 1.0:
+                    raise ValueError(f"mixer_tracks[{k_str!r}].{field_name} must be within -1..1")
+                tp[field_name] = float(fval)
+        if tp:
+            params[idx] = tp
+    return names, params
+
+
+def _encode_mixer_track_ev225(
+    mixer_params: dict[int, dict[str, float]],
+    *,
+    target_version: tuple[int, ...] | None = None,
+) -> bytes:
+    """Encode mixer track volume/pan/stereo_sep records into FL `ev 225` 12-byte entries."""
+    if not mixer_params:
+        return b""
+    base = _ev225_base_for_version(target_version)
+    out = bytearray()
+    for track in sorted(mixer_params):
+        tp = mixer_params[track]
+        item = base + (track << 6)
+        if "volume" in tp:
+            raw_v = max(0, min(16000, int(round(tp["volume"] * 16000.0))))
+            out.extend(struct.pack("<III", 0, (item << 16) | 0x1FC0, raw_v))
+        if "pan" in tp:
+            raw_p = max(-6400, min(6400, int(round(tp["pan"] * 6400.0))))
+            out.extend(struct.pack("<III", 0, (item << 16) | 0x1FC1, raw_p & 0xFFFFFFFF))
+        if "stereo_sep" in tp:
+            raw_s = max(-6400, min(6400, int(round(tp["stereo_sep"] * 6400.0))))
+            out.extend(struct.pack("<III", 0, (item << 16) | 0x1FC2, raw_s & 0xFFFFFFFF))
+    return bytes(out)
+
+
+def _merge_ev225_records_raw(existing: bytes, extra: bytes) -> bytes:
+    """Append/override 12-byte `ev 225` records by `param_id`, preserving existing order."""
+    if not extra:
+        return existing
+    if not existing:
+        return extra
+    override_pids = {
+        struct.unpack_from("<I", extra, pos + 4)[0]
+        for pos in range(0, len(extra), 12)
+    }
+    kept = bytearray()
+    for pos in range(0, len(existing), 12):
+        pid = struct.unpack_from("<I", existing, pos + 4)[0]
+        if pid not in override_pids:
+            kept.extend(existing[pos:pos + 12])
+    kept.extend(extra)
+    return bytes(kept)
 
 
 _NOTE_BYTE_FIELDS = {"fine_pitch": (120, 0, 240), "release": (64, 0, 128), "mod_x": (128, 0, 255),
@@ -653,18 +887,93 @@ def _set_time_signature_events(body: bytes, num: int, den: int) -> bytes:
     return bytes(patched) if injected else missing + bytes(out)
 
 
+def _musical_pow2_bars(span_bars: float) -> float:
+    """Round a positive bar span up to a musical power-of-2 bar count (1, 2, 4, 8, 16, ...)."""
+    target = max(1e-6, float(span_bars) - 1e-6)
+    bars = 1.0
+    while bars < target:
+        bars *= 2.0
+    return bars
+
+
+def _infer_pattern_bars(
+    pat: dict[str, Any],
+    *,
+    ppq: int = _DEFAULT_PPQ,
+    beats_per_bar: float = 4.0,
+) -> tuple[float | None, bool]:
+    """Return ``(bar_span, is_explicit)`` for one pattern spec.
+
+    If the pattern declares ``length_bars``, returns ``(length_bars, True)``.
+    Otherwise computes the max note end in bars and rounds up to a musical
+    power-of-2 bar length (1, 2, 4, 8, 16, ...).
+    """
+    explicit = pat.get("length_bars")
+    if explicit is not None:
+        if isinstance(explicit, bool) or not isinstance(explicit, (int, float)) or not math.isfinite(float(explicit)):
+            raise ValueError(f"Pattern {pat.get('index')} length_bars must be a finite number > 0")
+        val = float(explicit)
+        if val <= 0.0:
+            raise ValueError(f"Pattern {pat.get('index')} length_bars must be > 0")
+        return val, True
+    notes = pat.get("notes") or []
+    if not notes:
+        return None, False
+    ticks_per_bar = float(ppq) * float(beats_per_bar)
+    max_end = 0.0
+    for n in notes:
+        if not isinstance(n, dict):
+            continue
+        if n.get("position_ticks") is not None:
+            start_b = float(n["position_ticks"]) / ticks_per_bar
+        else:
+            raw_s = n.get("start_bar")
+            if raw_s is None:
+                raw_s = n.get("time_bars")
+            start_b = 0.0 if raw_s is None else float(raw_s)
+        if n.get("length_ticks") is not None:
+            dur_b = float(n["length_ticks"]) / ticks_per_bar
+        else:
+            raw_d = n.get("length_bars")
+            if raw_d is None:
+                raw_d = n.get("duration_bars")
+            dur_b = 0.25 if raw_d is None else float(raw_d)
+        end_b = start_b + max(dur_b, 1.0 / 16.0)
+        if math.isfinite(end_b) and end_b > max_end:
+            max_end = end_b
+    if max_end <= 0.0:
+        return None, False
+    return _musical_pow2_bars(max_end), False
+
+
 def _expand_sections(
     sections: list[dict[str, Any]],
     *,
-    default_pattern_bars: float = 4.0,
+    default_pattern_bars: float | None = 4.0,
+    patterns: list[dict[str, Any]] | None = None,
+    ppq: int = _DEFAULT_PPQ,
+    beats_per_bar: float = 4.0,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Expand high-level song `sections` into Playlist `placements` and timeline `markers`."""
+    """Expand high-level song `sections` into Playlist `placements` and timeline `markers`.
+
+    When `patterns` is supplied, each pattern's clip length is derived from its actual
+    note span rounded up to musical power-of-2 bars (`1, 2, 4, 8, 16, ...`) so 8-bar and
+    16-bar patterns are never silently chopped to 4 bars.
+    """
+    pat_spans: dict[int, tuple[float, bool]] = {}
+    for pat in patterns or ():
+        if isinstance(pat, dict) and isinstance(pat.get("index"), int) and not isinstance(pat.get("index"), bool):
+            span, is_exp = _infer_pattern_bars(pat, ppq=ppq, beats_per_bar=beats_per_bar)
+            if span is not None:
+                pat_spans[int(pat["index"])] = (span, is_exp)
+
+    fallback_bars = 4.0 if default_pattern_bars is None else float(default_pattern_bars)
     placements: list[dict[str, Any]] = []
     markers: list[dict[str, Any]] = []
     cursor_bar = 1.0
     for sec in sections:
         name = str(sec.get("name") or "").strip()
-        bars = float(sec.get("bars", default_pattern_bars))
+        bars = float(sec.get("bars", fallback_bars))
         if not math.isfinite(bars) or bars <= 0:
             raise ValueError(f"Section {name!r} bars must be > 0")
         if name:
@@ -675,16 +984,34 @@ def _expand_sections(
             markers.append(marker)
         pat_items = sec.get("patterns") or []
         for lane_offset, item in enumerate(pat_items, start=1):
+            explicit_len: float | None = None
             if isinstance(item, int) and not isinstance(item, bool):
                 pat_idx = item
                 track = lane_offset
-                pat_len = float(sec.get("pattern_bars", min(bars, default_pattern_bars)))
+                if "pattern_bars" in sec and sec["pattern_bars"] is not None:
+                    explicit_len = float(sec["pattern_bars"])
             elif isinstance(item, dict):
                 pat_idx = int(item["pattern"])
                 track = int(item.get("track", lane_offset))
-                pat_len = float(item.get("length_bars", min(bars, default_pattern_bars)))
+                if "length_bars" in item and item["length_bars"] is not None:
+                    explicit_len = float(item["length_bars"])
+                elif "pattern_bars" in sec and sec["pattern_bars"] is not None:
+                    explicit_len = float(sec["pattern_bars"])
             else:
                 raise ValueError("Section pattern entry must be an int pattern index or dict")
+
+            if explicit_len is not None:
+                pat_len = explicit_len
+            elif pat_idx in pat_spans:
+                span, is_exp = pat_spans[pat_idx]
+                if is_exp or default_pattern_bars is None or span >= 2.0:
+                    pat_len = min(bars, span)
+                else:
+                    # 1-bar sketches without explicit length_bars preserve legacy 4-bar clip default.
+                    pat_len = min(bars, fallback_bars)
+            else:
+                pat_len = min(bars, fallback_bars)
+
             if not math.isfinite(pat_len) or pat_len < 0.0625:
                 raise ValueError("Section pattern length_bars must be finite and >= 0.0625")
             # Tile the pattern cleanly across the section's bars.
@@ -947,7 +1274,7 @@ def _build_fresh_flp_bytes(
     placements: list[dict[str, Any]],
     markers: list[dict[str, Any]],
     track_names: dict[str, str] | None = None,
-    mixer_tracks: dict[str, str] | None = None,
+    mixer_tracks: dict[str, Any] | None = None,
     beats_per_bar: float = 4.0,
     mixer_chains: dict[str, Any] | None = None,
     mixer_routes: list[dict[str, Any]] | None = None,
@@ -1124,15 +1451,10 @@ def _build_fresh_flp_bytes(
                     if isinstance(val, int) and not isinstance(val, bool) and 1 <= val <= 500:
                         if val > max_insert:
                             max_insert = val
-    mixer_map: dict[int, str] = {}
-    if mixer_tracks:
-        for k_str, label in mixer_tracks.items():
-            idx = int(k_str)
-            if idx < 0 or idx > 500:
-                raise ValueError(f"Mixer track index out of range: {idx}")
-            mixer_map[idx] = str(label)
-            if idx > max_insert:
-                max_insert = idx
+    mixer_map, mixer_params = _parse_mixer_tracks_spec(mixer_tracks)
+    for idx in (*mixer_map, *mixer_params):
+        if idx > max_insert:
+            max_insert = idx
     total_mixer = max_insert + 2  # Master (0) + inserts (1..max_insert) + Current (max_insert + 1)
     body.extend(enc(103, total_mixer))
     for idx in range(total_mixer):
@@ -1162,10 +1484,11 @@ def _build_fresh_flp_bytes(
         body.extend(enc(154, -1))
         body.extend(enc(147, 0 if is_master else -1))
 
-    if chains:
-        merged225 = _merge_chain_ev225(b"", chains, slot_counts=slot_counts)
-        if merged225:
-            body.extend(enc(225, merged225))  # FL_InitFxParams: one event after the last mixer track
+    merged225 = _merge_chain_ev225(b"", chains, slot_counts=slot_counts) if chains else b""
+    track225 = _encode_mixer_track_ev225(mixer_params, target_version=target_version)
+    merged225 = _merge_ev225_records_raw(merged225, track225)
+    if merged225:
+        body.extend(enc(225, merged225))  # FL_InitFxParams: one event after the last mixer track
     body.extend(enc(133, 158))
     body.extend(enc(243, _FL_TAIL_243_DEFAULT))
     body.extend(enc(47, 0))
@@ -1197,6 +1520,7 @@ def _patch_existing_flp_bytes(
     placements: list[dict[str, Any]] | None = None,
     markers: list[dict[str, Any]] | None = None,
     track_names: dict[str, str] | None = None,
+    mixer_tracks: dict[str, Any] | None = None,
     replace_clips: bool = False,
     beats_per_bar: float = 4.0,
     mixer_chains: dict[str, Any] | None = None,
@@ -1320,6 +1644,28 @@ def _patch_existing_flp_bytes(
         new_body = bytearray(_apply_mixer_chains(
             bytes(new_body), chains, unicode=unicode, target_version=version or None,
         ))
+    _mt_names, mt_params = _parse_mixer_tracks_spec(mixer_tracks)
+    if mt_params:
+        extra_225 = _encode_mixer_track_ev225(mt_params, target_version=version or None)
+        if extra_225:
+            ev_list = list(flp_parser._iter_raw_events(memoryview(bytes(new_body))))
+            ev225_idx = next((i for i, (k, _, _) in enumerate(ev_list) if k == 225), None)
+            if ev225_idx is not None:
+                merged_225 = _merge_ev225_records_raw(bytes(ev_list[ev225_idx][1]), extra_225)
+                patched_body = bytearray()
+                for i, (_, _, raw_ev) in enumerate(ev_list):
+                    patched_body.extend(enc(225, merged_225) if i == ev225_idx else bytes(raw_ev))
+                new_body = patched_body
+            else:
+                tail_pos = next((i for i, (k, _, _) in enumerate(ev_list) if k in (133, 243, 47)), len(ev_list))
+                patched_body = bytearray()
+                for i, (_, _, raw_ev) in enumerate(ev_list):
+                    if i == tail_pos:
+                        patched_body.extend(enc(225, extra_225))
+                    patched_body.extend(bytes(raw_ev))
+                if tail_pos == len(ev_list):
+                    patched_body.extend(enc(225, extra_225))
+                new_body = patched_body
 
     body_bytes = bytes(new_body)
     auto_links = _collect_automation_links(extra_channels, start_index=existing_ch_count)
@@ -1437,7 +1783,7 @@ def build_flp(
     placements: list[dict[str, Any]] | None = None,
     markers: list[dict[str, Any]] | None = None,
     track_names: dict[str, str] | None = None,
-    mixer_tracks: dict[str, str] | None = None,
+    mixer_tracks: dict[str, Any] | None = None,
     beats_per_bar: float | None = 4.0,
     replace_clips: bool = False,
     overwrite: bool = False,
@@ -1495,7 +1841,22 @@ def build_flp(
     all_placements = list(placements or [])
     all_markers = list(markers or [])
     if sections:
-        sec_clips, sec_markers = _expand_sections(sections)
+        sec_patterns: list[dict[str, Any]] = list(patterns or [])
+        sec_ppq = ppq
+        if src_file is not None:
+            src_info = flp_parser.inspect_flp(src_file)
+            if src_info.get("ok"):
+                sec_ppq = int(src_info.get("ppq") or ppq)
+                seen_p = {int(p["index"]) for p in sec_patterns if isinstance(p, dict) and isinstance(p.get("index"), int)}
+                for existing_p in src_info.get("patterns") or ():
+                    if int(existing_p["index"]) not in seen_p:
+                        sec_patterns.append(existing_p)
+        sec_clips, sec_markers = _expand_sections(
+            sections,
+            patterns=sec_patterns,
+            ppq=sec_ppq,
+            beats_per_bar=beats_per_bar,
+        )
         all_placements.extend(sec_clips)
         all_markers.extend(sec_markers)
 
@@ -1514,6 +1875,7 @@ def build_flp(
             placements=all_placements,
             markers=all_markers,
             track_names=track_names,
+            mixer_tracks=mixer_tracks,
             replace_clips=replace_clips,
             beats_per_bar=beats_per_bar,
             mixer_chains=mixer_chains,
@@ -1589,5 +1951,558 @@ def build_flp(
             "then open it in FL Studio or render offline with `project_render`."
             if dry_run
             else "Saved and verified `.flp`. Open it in FL Studio or bounce audio offline via `project_render`."
+        ),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 1-Call Beat Sketch Compiler (`sketch_beat_flp`)
+# ---------------------------------------------------------------------------
+
+SKETCH_STYLES: tuple[str, ...] = ("dark_trap", "uk_drill", "trap", "boom_bap", "house", "dnb")
+
+_SKETCH_STYLE_ALIASES: dict[str, str] = {
+    "darktrap": "dark_trap",
+    "dark": "dark_trap",
+    "drill": "uk_drill",
+    "ukdrill": "uk_drill",
+    "boombap": "boom_bap",
+    "hip_hop": "boom_bap",
+    "hiphop": "boom_bap",
+    "drum_and_bass": "dnb",
+    "drum_n_bass": "dnb",
+    "jungle": "dnb",
+    "deep_house": "house",
+    "tech_house": "house",
+}
+
+_SKETCH_BLUEPRINTS: dict[str, dict[str, Any]] = {
+    "dark_trap": {
+        "label": "Dark Trap",
+        "bpm": 144.0,
+        "chords": (0, 5, 3, 4),
+        "seventh": False,
+        "pad_name": "Dark Pad",
+        "lead_name": "Bell Motif",
+        "kit": {
+            "kick": ("kick", {"style": "trap", "pitch_hz": 48.0, "punch": 0.85, "duration_sec": 0.42}),
+            "snare": ("snare", {"style": "trap", "tone_hz": 175.0, "snap": 0.78, "duration_sec": 0.25}),
+            "clap": ("clap", {"duration_sec": 0.24, "spread_ms": 11.0, "brightness": 0.65}),
+            "hihat_closed": ("hihat", {"brightness": 0.65, "duration_sec": 0.055}),
+            "hihat_open": ("open_hat", {"brightness": 0.6, "duration_sec": 0.42}),
+            "808": ("808", {"duration_sec": 1.6, "punch": 0.72, "grit": 0.45, "decay_ms": 1150.0, "glide_semitones": 0.0}),
+        },
+        "kick_steps": [(0, 1.0), (3, 0.78), (10, 0.92)],
+        "kick_steps_b": [(0, 1.0), (6, 0.72), (10, 0.92), (14, 0.75)],
+        "snare_steps": [(8, 0.96)],
+        "snare_steps_b": [(8, 0.96)],
+        "clap_steps": [(8, 0.76)],
+        "hat_steps": [(0, 0.82), (2, 0.56), (4, 0.76), (6, 0.54), (8, 0.84), (10, 0.56), (12, 0.78),
+                      (13, 0.52), (13.5, 0.54), (14, 0.66), (14.5, 0.56), (15, 0.62)],
+        "ohat_steps": [(6, 0.62)],
+        "slide_808": True,
+        "sidechain_auto": False,
+    },
+    "uk_drill": {
+        "label": "UK Drill",
+        "bpm": 142.0,
+        "chords": (0, 5, 4, 0),
+        "seventh": False,
+        "pad_name": "Dark Piano Pad",
+        "lead_name": "Drill Pluck",
+        "kit": {
+            "kick": ("kick", {"style": "trap", "pitch_hz": 50.0, "punch": 0.9, "duration_sec": 0.36}),
+            "snare": ("snare", {"style": "trap", "tone_hz": 205.0, "snap": 0.85, "duration_sec": 0.22}),
+            "clap": ("clap", {"duration_sec": 0.22, "spread_ms": 9.0, "brightness": 0.72}),
+            "hihat_closed": ("hihat", {"brightness": 0.75, "duration_sec": 0.05}),
+            "hihat_open": ("open_hat", {"brightness": 0.7, "duration_sec": 0.35}),
+            "808": ("808", {"duration_sec": 1.8, "punch": 0.7, "grit": 0.52, "decay_ms": 1300.0, "glide_semitones": 0.0}),
+        },
+        "kick_steps": [(0, 1.0), (10, 0.88)],
+        "kick_steps_b": [(0, 1.0), (6, 0.78), (11, 0.86)],
+        "snare_steps": [(8, 0.98)],
+        "snare_steps_b": [(12, 0.98)],
+        "clap_steps": [(8, 0.65)],
+        "hat_steps": [(0, 0.85), (3, 0.68), (6, 0.72), (8, 0.82), (11, 0.68), (14, 0.72), (15, 0.55)],
+        "ohat_steps": [(10, 0.58)],
+        "slide_808": True,
+        "sidechain_auto": False,
+    },
+    "trap": {
+        "label": "Trap",
+        "bpm": 140.0,
+        "chords": (0, 5, 2, 6),
+        "seventh": False,
+        "pad_name": "Warm Pad",
+        "lead_name": "Trap Pluck",
+        "kit": {
+            "kick": ("kick", {"style": "trap", "pitch_hz": 52.0, "punch": 0.85, "duration_sec": 0.38}),
+            "snare": ("snare", {"style": "trap", "tone_hz": 195.0, "snap": 0.8, "duration_sec": 0.24}),
+            "clap": ("clap", {"duration_sec": 0.22, "spread_ms": 11.0, "brightness": 0.75}),
+            "hihat_closed": ("hihat", {"brightness": 0.8, "duration_sec": 0.055}),
+            "hihat_open": ("open_hat", {"brightness": 0.75, "duration_sec": 0.4}),
+            "808": ("808", {"duration_sec": 1.5, "punch": 0.75, "grit": 0.35, "decay_ms": 1050.0, "glide_semitones": 0.0}),
+        },
+        "kick_steps": [(0, 1.0), (7, 0.82), (10, 0.92)],
+        "kick_steps_b": [(0, 1.0), (7, 0.80), (10, 0.90), (13, 0.72)],
+        "snare_steps": [(8, 0.95)],
+        "snare_steps_b": [(8, 0.95)],
+        "clap_steps": [(8, 0.82)],
+        "hat_steps": [(0, 0.85), (2, 0.6), (4, 0.78), (6, 0.58), (8, 0.85), (10, 0.6), (12, 0.78),
+                      (14, 0.62), (14.5, 0.52), (15, 0.62), (15.5, 0.68)],
+        "ohat_steps": [(6, 0.62)],
+        "slide_808": True,
+        "sidechain_auto": False,
+    },
+    "boom_bap": {
+        "label": "Boom Bap",
+        "bpm": 92.0,
+        "chords": (0, 3, 5, 4),
+        "seventh": True,
+        "pad_name": "Rhodes Keys",
+        "lead_name": "Soul Lead",
+        "kit": {
+            "kick": ("kick", {"style": "boom_bap", "pitch_hz": 58.0, "punch": 0.75, "duration_sec": 0.3}),
+            "snare": ("snare", {"style": "boom_bap", "tone_hz": 185.0, "snap": 0.68, "duration_sec": 0.25}),
+            "clap": ("clap", {"duration_sec": 0.2, "spread_ms": 13.0, "brightness": 0.55}),
+            "hihat_closed": ("hihat", {"brightness": 0.55, "duration_sec": 0.065}),
+            "hihat_open": ("open_hat", {"brightness": 0.52, "duration_sec": 0.34}),
+            "808": ("808", {"duration_sec": 0.9, "punch": 0.55, "grit": 0.22, "decay_ms": 580.0, "glide_semitones": 0.0}),
+        },
+        "kick_steps": [(0, 1.0), (7.15, 0.74), (10, 0.88)],
+        "kick_steps_b": [(0, 1.0), (3.15, 0.62), (7.15, 0.76), (10, 0.88)],
+        "snare_steps": [(4, 0.96), (12, 0.96)],
+        "snare_steps_b": [(4, 0.96), (12, 0.96), (15.15, 0.52)],
+        "clap_steps": [(12, 0.52)],
+        "hat_steps": [(0, 0.78), (2.1, 0.58), (4, 0.74), (6.1, 0.58), (8, 0.78), (10.1, 0.58), (12, 0.74), (14.1, 0.58)],
+        "ohat_steps": [(14.1, 0.55)],
+        "slide_808": False,
+        "sidechain_auto": False,
+    },
+    "house": {
+        "label": "House",
+        "bpm": 124.0,
+        "chords": (0, 5, 2, 6),
+        "seventh": True,
+        "pad_name": "Supersaw Pad",
+        "lead_name": "House Pluck",
+        "kit": {
+            "kick": ("kick", {"style": "house", "pitch_hz": 54.0, "punch": 0.85, "duration_sec": 0.34}),
+            "snare": ("snare", {"style": "house", "tone_hz": 210.0, "snap": 0.72, "duration_sec": 0.2}),
+            "clap": ("clap", {"duration_sec": 0.24, "spread_ms": 11.0, "brightness": 0.82}),
+            "hihat_closed": ("hihat", {"brightness": 0.85, "duration_sec": 0.05}),
+            "hihat_open": ("open_hat", {"brightness": 0.82, "duration_sec": 0.28}),
+            "808": ("808", {"duration_sec": 0.6, "punch": 0.55, "grit": 0.2, "decay_ms": 360.0, "glide_semitones": 0.0}),
+        },
+        "kick_steps": [(0, 1.0), (4, 1.0), (8, 1.0), (12, 1.0)],
+        "kick_steps_b": [(0, 1.0), (4, 1.0), (8, 1.0), (12, 1.0)],
+        "snare_steps": [(4, 0.58), (12, 0.58)],
+        "snare_steps_b": [(4, 0.58), (12, 0.58)],
+        "clap_steps": [(4, 0.92), (12, 0.92)],
+        "hat_steps": [(0, 0.45), (3, 0.52), (4, 0.45), (7, 0.52), (8, 0.45), (11, 0.52), (12, 0.45), (15, 0.55)],
+        "ohat_steps": [(2, 0.75), (6, 0.75), (10, 0.75), (14, 0.75)],
+        "slide_808": False,
+        "sidechain_auto": True,
+    },
+    "dnb": {
+        "label": "Drum & Bass",
+        "bpm": 174.0,
+        "chords": (0, 5, 6, 4),
+        "seventh": True,
+        "pad_name": "Liquid Pad",
+        "lead_name": "DnB Pluck",
+        "kit": {
+            "kick": ("kick", {"style": "dnb", "pitch_hz": 58.0, "punch": 0.9, "duration_sec": 0.26}),
+            "snare": ("snare", {"style": "dnb", "tone_hz": 230.0, "snap": 0.88, "duration_sec": 0.22}),
+            "clap": ("clap", {"duration_sec": 0.18, "spread_ms": 8.0, "brightness": 0.8}),
+            "hihat_closed": ("hihat", {"brightness": 0.9, "duration_sec": 0.04}),
+            "hihat_open": ("open_hat", {"brightness": 0.85, "duration_sec": 0.28}),
+            "808": ("808", {"duration_sec": 1.0, "punch": 0.62, "grit": 0.42, "decay_ms": 720.0, "glide_semitones": 0.0}),
+        },
+        "kick_steps": [(0, 1.0), (10, 0.92)],
+        "kick_steps_b": [(0, 1.0), (10, 0.92), (11, 0.55)],
+        "snare_steps": [(4, 1.0), (12, 1.0), (7, 0.45), (9, 0.42)],
+        "snare_steps_b": [(4, 1.0), (12, 1.0), (7, 0.45), (15, 0.5)],
+        "clap_steps": [(12, 0.55)],
+        "hat_steps": [(s, 0.72 if s % 4 == 0 else 0.5) for s in range(0, 16, 2)],
+        "ohat_steps": [(14, 0.6)],
+        "slide_808": True,
+        "sidechain_auto": False,
+    },
+}
+
+
+def _voice_lead_progression(
+    root_pc: int,
+    scale_steps: tuple[int, ...],
+    degrees: tuple[int, ...],
+    *,
+    seventh: bool = False,
+    center_midi: int = 62,
+) -> list[list[int]]:
+    """Build smooth voice-led chords around `center_midi` for a progression of scale degrees."""
+    n_deg = len(scale_steps)
+    chords: list[list[int]] = []
+    prev_voicing: list[int] | None = None
+    chord_offsets = (0, 2, 4, 6) if seventh else (0, 2, 4)
+
+    for deg in degrees:
+        raw_pcs: list[int] = []
+        for off in chord_offsets:
+            idx = (deg + off) % n_deg
+            raw_pcs.append((root_pc + scale_steps[idx]) % 12)
+        if prev_voicing is None:
+            voicing: list[int] = []
+            for i, pc in enumerate(raw_pcs):
+                base_oct = 4 if i == 0 else (4 if pc >= raw_pcs[0] else 5)
+                note = (base_oct + 1) * 12 + pc
+                while note < center_midi - 10:
+                    note += 12
+                while note > center_midi + 10:
+                    note -= 12
+                voicing.append(note)
+            voicing.sort()
+        else:
+            prev_mean = sum(prev_voicing) / len(prev_voicing)
+            voicing = []
+            for pc in raw_pcs:
+                # Choose octave placing this pitch class closest to the previous chord's center.
+                best_note = min(
+                    ((oct_i + 1) * 12 + pc for oct_i in range(3, 7)),
+                    key=lambda m: abs(m - prev_mean),
+                )
+                voicing.append(best_note)
+            voicing = sorted(set(voicing))
+            # Avoid muddy < 2-semitone clusters in upper/lower voicing.
+            while len(voicing) < len(raw_pcs):
+                voicing.append(voicing[-1] + 12)
+        chords.append(voicing)
+        prev_voicing = voicing
+    return chords
+
+
+def sketch_beat_flp(
+    output_path: str | Path,
+    *,
+    style: str = "dark_trap",
+    key: str = "F",
+    scale: str = "minor",
+    bpm: float | None = None,
+    bars: int = 8,
+    kit_dir: str | Path | None = None,
+    include_preview: bool = True,
+    overwrite: bool = False,
+    dry_run: bool = True,
+) -> dict[str, Any]:
+    """Compile a full, mix-balanced beat sketch `.flp` (+ tuned kit + optional preview WAV) in 1 call.
+
+    Builds a pitch-accurate tuned drum + 808 kit (`glide_semitones=0.0`, `cut_self=True`),
+    voice-led chord progression, motif counter-melody, kick-locked sliding 808,
+    style-authentic drums with bar-4/bar-8 fills, Kick->808 `0.0` sidechain routing,
+    verifies the compiled `.flp`, and optionally renders an instant `flp_preview` WAV.
+    """
+    t0 = time.perf_counter()
+    from . import audio_synth, kit_builder
+
+    style_norm = str(style or "dark_trap").strip().lower().replace("-", "_").replace(" ", "_")
+    style_key = _SKETCH_STYLE_ALIASES.get(style_norm, style_norm)
+    if style_key not in _SKETCH_BLUEPRINTS:
+        raise ValueError(f"Unknown sketch style {style!r}; choose from {', '.join(SKETCH_STYLES)}")
+    bp = _SKETCH_BLUEPRINTS[style_key]
+
+    if isinstance(bars, bool) or not isinstance(bars, int) or not 1 <= bars <= 64:
+        raise ValueError(f"bars must be an integer between 1 and 64, got {bars!r}")
+    if not isinstance(include_preview, bool):
+        raise ValueError(f"include_preview must be a bool, got {include_preview!r}")
+    if not isinstance(overwrite, bool):
+        raise ValueError(f"overwrite must be a bool, got {overwrite!r}")
+    if not isinstance(dry_run, bool):
+        raise ValueError(f"dry_run must be a bool, got {dry_run!r}")
+
+    out_file = Path(output_path).expanduser().resolve()
+    if out_file.suffix.lower() != ".flp":
+        raise ValueError("output_path must end with .flp")
+    if out_file.exists() and not overwrite and not dry_run:
+        raise ValueError(f"output_path already exists: {out_file} (pass overwrite=True to replace)")
+
+    root, scale_name = kit_builder.parse_key(key, scale)
+    if root is None:
+        root = "F"
+    scale_name = scale_name or "minor"
+    scale_steps = kit_builder.SCALES.get(scale_name, kit_builder.SCALES["minor"])
+    root_pc = kit_builder._SHARP_NAMES.index(root)
+    root_808_note = kit_builder.root_note_for_808(root)
+    root_808_midi = _parse_root_note(root_808_note)
+
+    eff_bpm = float(bp["bpm"]) if bpm is None else float(bpm)
+    if isinstance(bpm, bool) or not math.isfinite(eff_bpm) or not 40.0 <= eff_bpm <= 260.0:
+        raise ValueError(f"bpm must be between 40 and 260, got {bpm!r}")
+
+    # 1. Resolve & synthesize pitch-accurate tuned kit (no -2 st droop on 808).
+    eff_kit_dir = (
+        Path(kit_dir).expanduser().resolve()
+        if kit_dir is not None
+        else (out_file.parent / f"{out_file.stem}_kit")
+    )
+    kit_files: dict[str, str] = {}
+    slot_file_map = {
+        "kick": f"{style_key}_kick.wav",
+        "snare": f"{style_key}_snare.wav",
+        "clap": f"{style_key}_clap.wav",
+        "hihat_closed": f"{style_key}_hat_closed.wav",
+        "hihat_open": f"{style_key}_hat_open.wav",
+        "808": f"{style_key}_808_{root.replace('#', 's')}.wav",
+    }
+    if not dry_run:
+        eff_kit_dir.mkdir(parents=True, exist_ok=True)
+        for slot, fname in slot_file_map.items():
+            synth_kind, raw_params = bp["kit"][slot]
+            params = dict(raw_params)
+            if slot == "808":
+                params["root_note"] = root_808_note
+            target_wav = eff_kit_dir / fname
+            audio_synth.synthesize_one_shot(synth_kind, target_wav, overwrite=True, **params)
+            kit_files[slot] = str(target_wav)
+    else:
+        for slot, fname in slot_file_map.items():
+            kit_files[slot] = str(eff_kit_dir / fname)
+
+    # 2. Compose musical patterns across `bars`: drums (with bar-4/bar-8 fills),
+    #    kick-locked sliding 808, voice-led chords, and counter-melody motif.
+    chord_degrees: tuple[int, ...] = bp["chords"]
+    voicings = _voice_lead_progression(root_pc, scale_steps, chord_degrees, seventh=bool(bp["seventh"]))
+    chord_span = 2 if bars >= 4 else 1
+
+    drum_notes: list[dict[str, Any]] = []
+    bass_notes: list[dict[str, Any]] = []
+    chord_notes: list[dict[str, Any]] = []
+    motif_notes: list[dict[str, Any]] = []
+
+    def _bar_chord_idx(b: int) -> int:
+        return (b // chord_span) % len(voicings)
+
+    def _degree_root_808(deg: int) -> int:
+        semi = scale_steps[deg % len(scale_steps)]
+        midi = root_808_midi + semi
+        while midi > 46:
+            midi -= 12
+        while midi < 28:
+            midi += 12
+        return midi
+
+    for b in range(bars):
+        is_b_bar = (b % 2) == 1
+        is_fill_bar = (b % 4) == 3 or (b == bars - 1 and bars >= 4)
+        k_steps = bp["kick_steps_b"] if is_b_bar else bp["kick_steps"]
+        s_steps = bp["snare_steps_b"] if is_b_bar else bp["snare_steps"]
+
+        for step, vel in k_steps:
+            drum_notes.append({
+                "channel": 0, "midi": 60, "start_bar": b + step / 16.0, "length_bars": 1.0 / 16.0, "velocity": vel,
+            })
+        for step, vel in s_steps:
+            drum_notes.append({
+                "channel": 1, "midi": 60, "start_bar": b + step / 16.0, "length_bars": 1.0 / 16.0, "velocity": vel,
+            })
+        for step, vel in bp["clap_steps"]:
+            drum_notes.append({
+                "channel": 2, "midi": 60, "start_bar": b + step / 16.0, "length_bars": 1.0 / 16.0, "velocity": vel,
+            })
+        for step, vel in bp["hat_steps"]:
+            drum_notes.append({
+                "channel": 3, "midi": 60, "start_bar": b + step / 16.0, "length_bars": 1.0 / 16.0, "velocity": vel,
+            })
+        for step, vel in bp["ohat_steps"]:
+            drum_notes.append({
+                "channel": 4, "midi": 60, "start_bar": b + step / 16.0, "length_bars": 2.0 / 16.0, "velocity": vel,
+            })
+        if is_fill_bar:
+            # Turnaround snare/hat fill in the last beat of bar 4 / bar 8.
+            for f_step, f_vel in ((13.0, 0.65), (14.0, 0.78), (15.0, 0.88), (15.5, 0.92)):
+                drum_notes.append({
+                    "channel": 1, "midi": 60, "start_bar": b + f_step / 16.0, "length_bars": 0.5 / 16.0, "velocity": f_vel,
+                })
+
+        # Kick-locked 808 bassline (+ FL slide notes on gliding styles).
+        c_idx = _bar_chord_idx(b)
+        deg = chord_degrees[c_idx]
+        bass_midi = _degree_root_808(deg)
+        if style_key == "house":
+            b_hits = [(2.0, 2.0, bass_midi), (6.0, 2.0, bass_midi), (10.0, 2.0, bass_midi), (14.0, 2.0, bass_midi + 7)]
+        else:
+            sorted_k = sorted(k_steps, key=lambda item: item[0])
+            b_hits = []
+            for idx_k, (st, _v) in enumerate(sorted_k):
+                nxt = sorted_k[idx_k + 1][0] if idx_k + 1 < len(sorted_k) else 16.0
+                dur_st = max(2.0, min(8.0, nxt - st))
+                note_m = bass_midi if idx_k < len(sorted_k) - 1 else (
+                    _degree_root_808(chord_degrees[(c_idx + 1) % len(chord_degrees)])
+                    if is_b_bar else bass_midi
+                )
+                b_hits.append((st, dur_st, note_m))
+        for st, dur_st, note_m in b_hits:
+            bass_notes.append({
+                "channel": 5,
+                "midi": note_m,
+                "start_bar": b + st / 16.0,
+                "length_bars": max(0.125, dur_st / 16.0),
+                "velocity": 0.94,
+                "color": 0,
+            })
+        if bp["slide_808"] and is_b_bar:
+            # Signature FL Piano Roll 808 octave/fifth glide at end of every 2nd bar!
+            slide_target = min(64, bass_midi + (12 if style_key == "uk_drill" else 7))
+            bass_notes.append({
+                "channel": 5,
+                "midi": slide_target,
+                "start_bar": b + 13.0 / 16.0,
+                "length_bars": 2.0 / 16.0,
+                "velocity": 0.88,
+                "slide": True,
+                "color": 0,
+            })
+
+        # Voice-led chords placed at chord boundaries (or rhythmic stabs for house/boom_bap).
+        if b % chord_span == 0:
+            dur_bars = float(min(chord_span, bars - b))
+            for cm in voicings[c_idx]:
+                if style_key == "house":
+                    for stab_s, stab_d in ((0.0, 0.35), (0.375, 0.35), (0.75, 0.2)):
+                        for sub_b in range(int(dur_bars)):
+                            chord_notes.append({
+                                "channel": 6, "midi": cm, "start_bar": b + sub_b + stab_s,
+                                "length_bars": stab_d, "velocity": 0.72,
+                            })
+                else:
+                    chord_notes.append({
+                        "channel": 6, "midi": cm, "start_bar": float(b),
+                        "length_bars": max(0.25, dur_bars - 0.0625), "velocity": 0.70,
+                    })
+
+        # Memorable call-and-response counter-melody motif (octave lift in second half).
+        oct_lift = 12 if (bars >= 8 and b >= bars // 2 and b % 2 == 1) else 0
+        motif_grid = (
+            [(0.0, 2, 0.18), (3.0, 4, 0.18), (6.0, 3, 0.18), (10.0, 2, 0.22), (14.0, 0, 0.12)]
+            if not is_b_bar
+            else [(0.0, 4, 0.18), (4.0, 5, 0.18), (8.0, 4, 0.18), (11.0, 2, 0.18), (14.0, 1, 0.12)]
+        )
+        for m_step, s_idx, m_dur in motif_grid:
+            semi = scale_steps[(deg + s_idx) % len(scale_steps)]
+            m_midi = max(60, min(88, 72 + root_pc + semi + (oct_lift if oct_lift and s_idx >= 3 else 0)))
+            motif_notes.append({
+                "channel": 7,
+                "midi": m_midi,
+                "start_bar": b + m_step / 16.0,
+                "length_bars": m_dur,
+                "velocity": 0.74 if not is_b_bar else 0.78,
+            })
+
+    channels: list[dict[str, Any]] = [
+        {"name": "Kick", "kind": "sampler", "sample_path": kit_files["kick"], "mixer_track": 1, "color": "#E0533D", "cut_self": True},
+        {"name": "Snare", "kind": "sampler", "sample_path": kit_files["snare"], "mixer_track": 2, "color": "#E8A33D"},
+        {"name": "Clap", "kind": "sampler", "sample_path": kit_files["clap"], "mixer_track": 3, "color": "#E8C93D"},
+        {"name": "Closed Hat", "kind": "sampler", "sample_path": kit_files["hihat_closed"], "mixer_track": 4, "color": "#7FCF5A", "cut_group": 4, "cut_by": 4},
+        {"name": "Open Hat", "kind": "sampler", "sample_path": kit_files["hihat_open"], "mixer_track": 5, "color": "#4FC79A", "cut_group": 5, "cut_by": 4},
+        {"name": "808 Sub", "kind": "sampler", "sample_path": kit_files["808"], "mixer_track": 6, "color": "#8F5AE8", "cut_self": True, "root_note": root_808_note},
+        {"name": bp["pad_name"], "kind": "generator", "plugin": "FLEX", "mixer_track": 7, "color": "#3DB7E8"},
+        {"name": bp["lead_name"], "kind": "generator", "plugin": "Sytrus", "mixer_track": 8, "color": "#C95AE8"},
+    ]
+
+    patterns: list[dict[str, Any]] = [
+        {"index": 1, "name": f"{bp['label']} Drums", "length_bars": float(bars), "notes": drum_notes},
+        {"index": 2, "name": f"{bp['label']} 808", "length_bars": float(bars), "notes": bass_notes},
+        {"index": 3, "name": f"{bp['label']} Chords", "length_bars": float(bars), "notes": chord_notes},
+        {"index": 4, "name": f"{bp['label']} Motif", "length_bars": float(bars), "notes": motif_notes},
+    ]
+
+    placements: list[dict[str, Any]] = [
+        {"pattern": 1, "track": 1, "start_bar": 1.0, "length_bars": float(bars)},
+        {"pattern": 2, "track": 2, "start_bar": 1.0, "length_bars": float(bars)},
+        {"pattern": 3, "track": 3, "start_bar": 1.0, "length_bars": float(bars)},
+        {"pattern": 4, "track": 4, "start_bar": 1.0, "length_bars": float(bars)},
+    ]
+
+    if bp["sidechain_auto"]:
+        channels.append({
+            "name": "Chords Sidechain",
+            "kind": "automation_clip",
+            "curve_preset": "sidechain_duck",
+            "curve_params": {"pattern": "4x4", "bars": float(bars), "depth": 0.78, "ceiling": 0.8},
+            "target": {"kind": "mixer_volume", "track": 7},
+            "color": "#9858E0",
+        })
+        placements.append({"channel": 8, "track": 5, "start_bar": 1.0, "length_bars": float(bars)})
+
+    lead_trim_db = -5.5 if "lead" in bp["lead_name"].lower() else -2.5
+    pad_trim_db = -2.5 if "supersaw" in bp["pad_name"].lower() else -1.0
+    mixer_tracks: dict[str, Any] = {
+        "1": {"name": "Kick", "volume_db": -3.6},
+        "2": {"name": "Snare", "volume_db": -0.8},
+        "3": {"name": "Clap", "volume_db": -2.0},
+        "4": {"name": "Closed Hat", "volume_db": -2.0, "pan": -0.12},
+        "5": {"name": "Open Hat", "volume_db": -3.5, "pan": 0.14},
+        "6": {"name": "808 Sub", "volume_db": -1.8},
+        "7": {"name": bp["pad_name"], "volume_db": pad_trim_db},
+        "8": {"name": bp["lead_name"], "volume_db": lead_trim_db, "pan": 0.08},
+    }
+
+    # Kick (1) -> 808 (6) 0.0 sidechain route!
+    mixer_routes = [{"src": 1, "dst": 6, "sidechain": True}]
+
+    built = build_flp(
+        out_file,
+        tempo=eff_bpm,
+        title=f"{bp['label']} Sketch ({root} {scale_name})",
+        author="fLMCP",
+        genre=bp["label"],
+        channels=channels,
+        patterns=patterns,
+        placements=placements,
+        markers=[{"name": "Loop", "bar": 1.0}],
+        track_names={"1": "Drums", "2": "808", "3": "Chords", "4": "Motif"},
+        mixer_tracks=mixer_tracks,
+        mixer_routes=mixer_routes,
+        overwrite=overwrite,
+        dry_run=dry_run,
+        auto_graft_factory=False,
+    )
+
+    preview_res: dict[str, Any] | None = None
+    if include_preview and not dry_run:
+        from . import flp_preview
+
+        preview_wav = out_file.with_name(f"{out_file.stem}_preview.wav")
+        preview_res = flp_preview.render_flp_preview(
+            out_file,
+            output_path=preview_wav,
+            overwrite=True,
+            sample_rate=22050,
+            max_seconds=30.0,
+            emulate_sidechain=True,
+        )
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    return {
+        "ok": True,
+        "dry_run": dry_run,
+        "style": style_key,
+        "label": bp["label"],
+        "key": root,
+        "scale": scale_name,
+        "root_808_note": root_808_note,
+        "bpm": eff_bpm,
+        "bars": bars,
+        "output_path": str(out_file),
+        "kit_dir": str(eff_kit_dir),
+        "kit_files": kit_files,
+        "bytes": built["bytes"],
+        "verified": built["verified"],
+        "warnings": built["warnings"],
+        "preview": preview_res,
+        "elapsed_ms": elapsed_ms,
+        "hint": (
+            f"Verified {bars}-bar {bp['label']} sketch ({root} {scale_name}, {eff_bpm:g} BPM) in {elapsed_ms:.0f} ms. "
+            + ("Re-run with dry_run=False to write the `.flp`, kit WAVs, and preview WAV."
+               if dry_run else "Open the `.flp` in FL Studio or audition the rendered preview WAV.")
         ),
     }

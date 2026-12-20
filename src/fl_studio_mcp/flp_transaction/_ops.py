@@ -33,16 +33,30 @@ SUPPORTED_OPS: dict[str, tuple[str, ...]] = {
     # Patch Mine: replace one mixer track's FX slots (0 = Master) with a preset's chain.
     "graft_mixer_chain": ("mixer_track", "patch_path", "patch_graft", "source_mixer_track", "allow_newer"),
     # An Automation Clip channel (ev 234 envelope), optionally placed and linked (ev 227/230).
-    "add_automation_clip": ("name", "points", "color", "track", "start_bar", "target", "formula"),
+    "add_automation_clip": (
+        "name",
+        "points",
+        "curve_preset",
+        "curve_params",
+        "bars",
+        "length_bars",
+        "color",
+        "track",
+        "start_bar",
+        "target",
+        "formula",
+    ),
     # Surgical edits of what the project already holds (flp_writer.apply_edit).
     **{op: flp_writer.edit_param_names(op) for op in flp_writer.SURGICAL_OPS},
     # Rewire mixer sends/buses/sidechains via flp_routing (supports flat routes or per-track shape).
     "set_mixer_routing": ("mixer_track", "routes", "replace"),
+    # Swap an existing Sampler/Audio Clip channel's ev 196 sample path cleanly in-place.
+    "replace_sample": ("channel", "sample_path"),
 }
 VALID_OPS: frozenset[str] = frozenset(SUPPORTED_OPS)
 SURGICAL_OPS: tuple[str, ...] = flp_writer.SURGICAL_OPS
 # Ops applied to the built project bytes after the additive build, in queue order.
-_POST_BUILD_OPS = frozenset((*SURGICAL_OPS, "set_mixer_routing"))
+_POST_BUILD_OPS = frozenset((*SURGICAL_OPS, "set_mixer_routing", "replace_sample"))
 
 
 def _require_list_of_dicts(op: str, key: str, value: Any) -> list[dict[str, Any]]:
@@ -119,7 +133,17 @@ def _validate_automation_op(
 ) -> dict[str, Any]:
     pkg = _pkg()
     op = "add_automation_clip"
-    points = pkg._require_list_of_dicts(op, "points", payload.get("points"))
+    from .. import flp_automation
+
+    if payload.get("curve_preset") is not None:
+        if payload.get("points") is not None:
+            raise ValueError(f"{op}: give either 'points' or 'curve_preset', not both")
+        spec = dict(payload)
+        if spec.get("bars") is None and spec.get("length_bars") is not None:
+            spec["bars"] = spec["length_bars"]
+        points = flp_automation.resolve_automation_points(spec, beats_per_bar=beats_per_bar)
+    else:
+        points = pkg._require_list_of_dicts(op, "points", payload.get("points"))
     out: dict[str, Any] = {"points": points}
     name = payload.get("name")
     if name is not None:
@@ -161,8 +185,6 @@ def _validate_automation_op(
             raise ValueError(f"{op}: 'formula' must be a string")
         out["formula"] = formula
     # Encode once now so bad points or bad link targets fail at queue time, not at commit.
-    from .. import flp_automation
-
     flp_automation.encode_automation_envelope(points, beats_per_bar=beats_per_bar)
     if target is not None:
         link_target = dict(target)
@@ -170,6 +192,34 @@ def _validate_automation_op(
             link_target["formula"] = formula
         flp_automation.encode_automation_link(0, link_target, target_version=target_version)
     return out
+
+
+def _validate_replace_sample_op(payload: dict[str, Any]) -> dict[str, Any]:
+    pkg = _pkg()
+    op = "replace_sample"
+    channel = pkg._optional_int(op, "channel", payload.get("channel"), 0, 0xFFFF)
+    if channel is None:
+        raise ValueError(f"{op}: 'channel' (0-based global channel index) is required")
+    raw_path = payload.get("sample_path")
+    if not isinstance(raw_path, (str, os.PathLike)) or not str(raw_path).strip():
+        raise ValueError(f"{op}: 'sample_path' must be a non-empty path string")
+    text = str(raw_path).strip()
+    if "\x00" in text or any(ord(ch) < 0x20 for ch in text):
+        raise ValueError(f"{op}: 'sample_path' contains invalid control characters")
+    lower = text.casefold()
+    if lower.startswith("%flstudio") or lower.startswith("%data%"):
+        if (
+            not pkg._FL_MACRO_PREFIX_RE.match(text)
+            or ":" in text
+            or "\\\\" in text
+            or "//" in text
+            or any(seg == ".." for seg in text.replace("\\", "/").split("/"))
+        ):
+            raise ValueError(f"{op}: unsafe FL macro sample_path {text!r}")
+    else:
+        guarded = pkg.path_guard.guard_path(text, mode="read", purpose="replace_sample", allow_missing=False)
+        text = str(guarded)
+    return {"channel": channel, "sample_path": text}
 
 
 def _routing_backend() -> Callable[..., Any] | None:
@@ -356,6 +406,8 @@ def _validate_op(
         return pkg.flp_writer.validate_edit_params(op, payload)
     if op == "set_mixer_routing":
         return pkg._validate_routing_op(payload)
+    if op == "replace_sample":
+        return _validate_replace_sample_op(payload)
     key = allowed[0]
     items = pkg._require_list_of_dicts(op, key, payload.get(key))
     if op == "add_patterns":
@@ -424,6 +476,11 @@ def _rehydrate_ops(
         except ValueError:
             return "drop", []
         asset_status = pkg._check_op_asset_paths(op, validated)
+        if asset_status == "ok" and op == "replace_sample":
+            asset_status = pkg._check_rehydrated_asset_path(
+                validated.get("sample_path"),
+                purpose="replace_sample sample_path",
+            )
         if asset_status == "drop":
             return "drop", []
         if asset_status == "defer":
