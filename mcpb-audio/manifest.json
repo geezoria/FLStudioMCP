@@ -32,7 +32,9 @@
       "env": {
         "FLMCP_TOOLSETS": "${user_config.toolsets}",
         "FLMCP_TIMEOUT": "${user_config.timeout}",
-        "FLMCP_JOURNAL_PERSIST": "${user_config.journal_persist}"
+        "FLMCP_JOURNAL_PERSIST": "${user_config.journal_persist}",
+        "FLMCP_USER_DATA_DIR": "${user_config.user_data_dir}",
+        "FLMCP_ALLOWED_DIRS": "${user_config.allowed_dirs}"
       }
     }
   },
@@ -79,8 +81,22 @@
     "journal_persist": {
       "type": "boolean",
       "title": "Keep session history",
-      "description": "Keep the Action Journal (session history and rollback) on disk across restarts instead of in memory.",
-      "default": false,
+      "description": "Keep the Action Journal (session history and rollback) on disk across restarts under ~/.flmcp/state/action_journal.json (enabled by default; disable to keep in memory).",
+      "default": true,
+      "required": false
+    },
+    "user_data_dir": {
+      "type": "string",
+      "title": "FL Studio user data folder",
+      "description": "Optional override for FL Studio's user data folder (Image-Line) when relocated outside Documents or auto-detection fails (sets FLMCP_USER_DATA_DIR).",
+      "default": "",
+      "required": false
+    },
+    "allowed_dirs": {
+      "type": "string",
+      "title": "Allowed workspace directories",
+      "description": "Optional directory allowlist enforced by path_guard across file tools (semicolon-separated on Windows, colon-separated on macOS; sets FLMCP_ALLOWED_DIRS).",
+      "default": "",
       "required": false
     }
   }

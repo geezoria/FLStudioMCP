@@ -6,7 +6,7 @@
     Creates .venv, installs the package (editable) with the chosen extras and
     then runs `flmcp install`, which copies the FL Studio scripts, sets up the
     loopMIDI port + FL MIDI settings and registers the MCP server with Claude
-    Desktop / Claude Code / Cursor / VS Code.
+    Desktop / Claude Code / Cursor / VS Code / Codex CLI.
 
 .EXAMPLE
     PS> .\scripts\install_windows.ps1              # core + audio + gui extras

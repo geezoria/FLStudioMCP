@@ -243,7 +243,7 @@ and 80-byte playlist rows.
   `sounddevice` lazily, so the core server runs without them (enforced by
   `tests/test_lazy_imports.py`).
 
-## Server-side engines (v1.0 & v1.1)
+## Server-side engines
 
 These engines run entirely in the server process (pure stdlib unless noted) and
 never require new bridge handlers, so they work on FL Studio 2024 through 2026
@@ -307,7 +307,7 @@ and mostly with FL closed.
   input loopback. Every capture attaches structured `capture_provenance`
   (`backend`, `isolated_to_fl`, `fl_pid`, `fallback_used`, `signal_quality`),
   and `strict_fl_only=True` refuses non-isolated desktop fallback.
-- **Session Console 2.0** (`session_console.py` + `assets/session_console.{html,css,js}`) — an MCP App served as
+- **Session Console 3.0** (`session_console.py` + `assets/session_console.{html,css,js}`) — an MCP App served as
   `ui://flmcp/session-console` (`text/html;profile=mcp-app`, strict CSP with
   `media-src data: blob:` and zero network domains). Renders the version
   timeline, musical `diff_flp` viewer, energy curve, loudness gauges, project
@@ -319,7 +319,7 @@ and mostly with FL closed.
   exposed as JSON via `fl://telemetry`).
 - **Durable Server State & Filesystem Sandbox** (`state_store.py`, `path_guard.py`, `action_journal.py`) — persists pending FLP transactions, variation takes, background job history (marking interrupted jobs after a restart), and the Action Journal under `~/.flmcp/state/` (`FLMCP_STATE_DIR` / `FLMCP_PERSIST_STATE`); `path_guard` blocks sensitive OS/credential directories by default and enforces opt-in `FLMCP_ALLOWED_DIRS` workspace boundaries across all file-touching tools.
 - **Semantic Plugin Ontology & Character-Aware Factory Presets** (`plugin_semantics.py`, `factory_patches.py`) — maps 35 canonical sound-design controls and 12 musical macros across 33+ FL stock and top 3rd-party VST profiles (filtering wrapper `MIDI CC #` noise, exposed via `plugin_semantic_map` and `plugin_shape_sound`), and ranks FL Studio's installed factory `.fst` generator presets by musical character/role (`Sytrus`, `FLEX`, `3x Osc`, `FPC`, etc.) so `flp_build` and `midi_to_flp` graft real playable `ev 213` states out of the box (with explicit silence warnings when no `.fst` is available on disk).
-- **Live ↔ Offline Project Sync & Musical Ears 2.0** (`project_sync.py`, `musical_critique.py`) — tracks live FL vs disk `.flp` fingerprints (`in_sync` / `disk_ahead` / `fl_dirty` / `fl_closed` / `different_project`) with `project_sync_status`, `project_sync_handoff`, and a live Sync Banner in Session Console 2.0; analyzes sub-band `20–120 Hz` mono phase cancellation, onset groove pocket & swing, chroma tonal clashes, and bar-level arrangement dynamics via `mixer_critique_mix` and `audio_musical_critique`.
+- **Live ↔ Offline Project Sync & Musical Ears 2.0** (`project_sync.py`, `musical_critique.py`) — tracks live FL vs disk `.flp` fingerprints (`in_sync` / `disk_ahead` / `fl_dirty` / `fl_closed` / `different_project`) with `project_sync_status`, `project_sync_handoff`, and a live Sync Banner in Session Console 3.0; analyzes sub-band `20–120 Hz` mono phase cancellation, onset groove pocket & swing, chroma tonal clashes, and bar-level arrangement dynamics via `mixer_critique_mix` and `audio_musical_critique`.
 - **FLBench, Agent Trajectory Evals & Bridge AST Audit** (`flbench/` package, `agent_eval.py`) — offline deterministic self-test & benchmark
   suite (**100/100** tasks across 20 categories, runnable via `fl_run_benchmark`
   or `scripts/run_flbench.py`), **20/20** end-to-end producer agent trajectories (`scripts/eval_agent_trajectories.py` offline contract + live Anthropic/OpenAI/Gemini runner), strict bridge AST sandbox audit (`tests/test_bridge_audit.py`), real `FL64.exe`/`OsxFL`
