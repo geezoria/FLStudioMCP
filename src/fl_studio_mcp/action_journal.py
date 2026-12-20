@@ -39,6 +39,7 @@ log = logging.getLogger(__name__)
 
 DEFAULT_MAX_ENTRIES = 200
 DEFAULT_JOURNAL_TTL_SEC = 7 * 24 * 60 * 60
+MAX_ERROR_CHARS = 180
 JOURNAL_PATH_ENV = "FLMCP_JOURNAL_PATH"
 JOURNAL_FILE_VERSION = 1
 _STRATEGIES = frozenset({"checkpoint", "inverse", "fl_undo", "manual", "noop"})
@@ -231,10 +232,22 @@ class JournalEntry:
             strategy=strategy,
             checkpoint=checkpoint,
             inverse=parsed_inverse,
-            error=_opt_str("error"),
+            error=_truncate_error(_opt_str("error")),
             rolled_back=bool(data.get("rolled_back", False)),
             note=_opt_str("note"),
         )
+
+
+def _truncate_error(error: str | None, *, limit: int = MAX_ERROR_CHARS) -> str | None:
+    """Keep stored journal error messages concise (<= `limit` chars) for compact `fl_history` output."""
+    if error is None:
+        return None
+    text = " ".join(str(error).split())
+    if not text:
+        return None
+    if len(text) <= limit:
+        return text
+    return text[: max(1, limit - 1)].rstrip() + "…"
 
 
 def _summarize_args(args: dict[str, Any]) -> dict[str, Any]:
@@ -939,6 +952,7 @@ class ActionJournal:
         if not effective_err and isinstance(result, dict) and result.get("ok") is False:
             err_val = result.get("error")
             effective_err = str(err_val) if err_val is not None else "Tool returned ok=False"
+        effective_err = _truncate_error(effective_err)
         strategy, checkpoint, inverse, note = _extract_strategy(tool, safe_args, result, effective_ok)
         with self._lock:
             entry = JournalEntry(

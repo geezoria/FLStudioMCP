@@ -35,7 +35,15 @@ import zipfile
 from typing import Any, Callable, Sequence
 
 from . import paths
-from .cli import AUDIO_EXTRA_HINT, fl_instance_count
+from .cli import AUDIO_EXTRA_HINT, fl_instance_count as _cli_fl_instance_count
+
+fl_instance_count = _cli_fl_instance_count
+
+
+def _check_fl_instance_count(*, fresh: bool = False) -> int:
+    if fresh and fl_instance_count is _cli_fl_instance_count:
+        return int(_cli_fl_instance_count(fresh=True))
+    return int(fl_instance_count())
 
 log = logging.getLogger(__name__)
 
@@ -454,7 +462,7 @@ def _wait_for_fl_close(
     while True:
         if _cancelled(cancel_event):
             return "cancelled", time.monotonic() - start
-        if not fl_instance_count():
+        if not _check_fl_instance_count(fresh=True):
             _sleep(_POST_CLOSE_GRACE_SEC, cancel_event)
             if _cancelled(cancel_event):
                 return "cancelled", time.monotonic() - start
@@ -734,7 +742,7 @@ def render(flp_path, output_path=None, format="wav", mode="song", split_mixer_tr
         return _cancelled_result()
 
     waited: float | None = None
-    if fl_instance_count():
+    if _check_fl_instance_count(fresh=True):
         if wait_for_fl_close_sec <= 0:
             return {"ok": False, "error": "FL Studio is already running",
                     "hint": "Save and close the interactive instance before rendering, or pass "

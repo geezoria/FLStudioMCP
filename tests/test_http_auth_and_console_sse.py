@@ -14,7 +14,6 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-import httpx
 import pytest
 import uvicorn
 
@@ -155,7 +154,7 @@ def test_resolve_http_auth_precedence_and_fail_closed_remote(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# 2. Real Live Streamable HTTP MCP 2.x Bearer Auth E2E (httpx + real uvicorn)
+# 2. Real Live Streamable HTTP MCP 2.x Bearer Auth E2E (stdlib HTTP + real uvicorn)
 # ---------------------------------------------------------------------------
 
 
@@ -198,7 +197,7 @@ def test_server_main_wires_remote_auth_into_build_app(monkeypatch):
 
 
 def test_live_streamable_http_bearer_auth_e2e_real_tcp_server():
-    """Spin up a real uvicorn Streamable HTTP server and verify 401/401/421/200 via httpx."""
+    """Spin up a real uvicorn Streamable HTTP server and verify 401/401/421/200 via stdlib HTTP."""
     port = _free_port()
     secret = "live-tcp-studio-bearer-token-2026"
     cfg = http_auth.resolve_http_auth(host="127.0.0.1", port=port, token=secret, allow_remote=False)
@@ -222,7 +221,7 @@ def test_live_streamable_http_bearer_auth_e2e_real_tcp_server():
     assert uv_server.started, "uvicorn failed to start in time"
 
     base_url = f"http://127.0.0.1:{port}"
-    init_payload = {
+    init_body = json.dumps({
         "jsonrpc": "2.0",
         "id": 1,
         "method": "initialize",
@@ -231,64 +230,78 @@ def test_live_streamable_http_bearer_auth_e2e_real_tcp_server():
             "capabilities": {},
             "clientInfo": {"name": "flmcp-auth-test", "version": "2.0"},
         },
-    }
+    }).encode("utf-8")
+    tools_body = json.dumps({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/list",
+        "params": {},
+    }).encode("utf-8")
     common_headers = {
         "Content-Type": "application/json",
         "Accept": "application/json, text/event-stream",
     }
 
     try:
-        with httpx.Client(base_url=base_url, timeout=5.0) as client:
-            # 1. Missing Authorization header -> 401 Unauthorized
-            r_missing = client.post("/mcp", json=init_payload, headers=common_headers)
-            assert r_missing.status_code == 401
-            assert "Bearer" in (r_missing.headers.get("www-authenticate") or "")
+        # 1. Missing Authorization header -> 401 Unauthorized
+        st_missing, hdrs_missing, _ = _http_req(
+            f"{base_url}/mcp", method="POST", headers=common_headers, body=init_body,
+        )
+        assert st_missing == 401
+        assert "Bearer" in (hdrs_missing.get("www-authenticate") or "")
 
-            # 2. Wrong Bearer token -> 401 Unauthorized
-            r_wrong = client.post(
-                "/mcp",
-                json=init_payload,
-                headers={**common_headers, "Authorization": "Bearer totally-wrong-secret-token"},
-            )
-            assert r_wrong.status_code == 401
+        # 2. Wrong Bearer token -> 401 Unauthorized
+        st_wrong, _, _ = _http_req(
+            f"{base_url}/mcp",
+            method="POST",
+            headers={**common_headers, "Authorization": "Bearer totally-wrong-secret-token"},
+            body=init_body,
+        )
+        assert st_wrong == 401
 
-            # 3. Evil Host header (DNS rebinding) even with valid token -> 421 Misdirected Request
-            r_host = client.post(
-                "/mcp",
-                json=init_payload,
-                headers={
-                    **common_headers,
-                    "Host": f"attacker.invalid:{port}",
-                    "Authorization": f"Bearer {secret}",
-                },
-            )
-            assert r_host.status_code == 421
+        # 3. Evil Host header (DNS rebinding) even with valid token -> 421 Misdirected Request
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+        try:
+            conn.putrequest("POST", "/mcp", skip_host=True)
+            conn.putheader("Host", f"attacker.invalid:{port}")
+            conn.putheader("Authorization", f"Bearer {secret}")
+            conn.putheader("Content-Type", "application/json")
+            conn.putheader("Accept", "application/json, text/event-stream")
+            conn.putheader("Content-Length", str(len(init_body)))
+            conn.endheaders(init_body)
+            resp = conn.getresponse()
+            resp.read()
+            assert resp.status == 421
+        finally:
+            conn.close()
 
-            # 4. Valid Bearer token -> 200 MCP initialize + tools/list!
-            r_init = client.post(
-                "/mcp",
-                json=init_payload,
-                headers={**common_headers, "Authorization": f"Bearer {secret}"},
-            )
-            assert r_init.status_code == 200, r_init.text
-            init_data = r_init.json()
-            assert init_data["result"]["serverInfo"]["name"] == "flmcp"
-            session_id = r_init.headers.get("mcp-session-id")
-            assert session_id
+        # 4. Valid Bearer token -> 200 MCP initialize + tools/list!
+        st_init, hdrs_init, body_init = _http_req(
+            f"{base_url}/mcp",
+            method="POST",
+            headers={**common_headers, "Authorization": f"Bearer {secret}"},
+            body=init_body,
+        )
+        assert st_init == 200, body_init.decode("utf-8", errors="replace")
+        init_data = json.loads(body_init)
+        assert init_data["result"]["serverInfo"]["name"] == "flmcp"
+        session_id = hdrs_init.get("mcp-session-id")
+        assert session_id
 
-            r_tools = client.post(
-                "/mcp",
-                json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
-                headers={
-                    **common_headers,
-                    "Authorization": f"Bearer {secret}",
-                    "mcp-session-id": session_id,
-                },
-            )
-            assert r_tools.status_code == 200, r_tools.text
-            tools = r_tools.json()["result"]["tools"]
-            assert len(tools) == 15
-            assert any(t["name"] == "fl_ping" for t in tools)
+        st_tools, _, body_tools = _http_req(
+            f"{base_url}/mcp",
+            method="POST",
+            headers={
+                **common_headers,
+                "Authorization": f"Bearer {secret}",
+                "mcp-session-id": session_id,
+            },
+            body=tools_body,
+        )
+        assert st_tools == 200, body_tools.decode("utf-8", errors="replace")
+        tools = json.loads(body_tools)["result"]["tools"]
+        assert len(tools) == 15
+        assert any(t["name"] == "fl_ping" for t in tools)
     finally:
         uv_server.should_exit = True
         thread.join(timeout=5.0)

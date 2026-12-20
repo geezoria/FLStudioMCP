@@ -159,6 +159,25 @@ def _console_project(project_path: str | None, project_name: str | None, memory:
     }
 
 
+def _console_memory_summary(
+    memory: dict[str, Any] | None,
+    *,
+    file_exists: bool,
+) -> dict[str, Any]:
+    mixer_roles = (memory or {}).get("mixer_roles")
+    channel_roles = (memory or {}).get("channel_roles")
+    track_roles_count = (
+        (len(mixer_roles) if isinstance(mixer_roles, dict) else 0)
+        + (len(channel_roles) if isinstance(channel_roles, dict) else 0)
+    )
+    decisions = (memory or {}).get("decisions")
+    has_decisions = isinstance(decisions, list) and len(decisions) > 0
+    return {
+        "exists": bool(file_exists or track_roles_count > 0 or has_decisions),
+        "track_roles_count": track_roles_count,
+    }
+
+
 def _ops_summary(ops: Any) -> tuple[int, str]:
     """Count a version's transaction ops and name them, e.g. `(3, "set tempo, add channels ×2")`."""
     names = [str(op) for op in ops if op] if isinstance(ops, (list, tuple)) else []
@@ -655,7 +674,7 @@ def register(
     def fl_search_tools(
         query: Annotated[
             str,
-            Field(description="Case-insensitive keywords matched against tool names, groups, titles, and descriptions across the full catalog (even currently unloaded groups). Empty string lists all tools matching `group`."),
+            Field(description="Producer-friendly keywords matched against tool names, groups, titles, params, enum values, and descriptions across the full catalog. Empty string lists all tools matching `group`."),
         ] = "",
         group: Annotated[
             str | None,
@@ -669,6 +688,10 @@ def register(
             int,
             Field(description="Maximum number of matching tools to return (default 25, must be >= 1)."),
         ] = 25,
+        full_schema: Annotated[
+            bool,
+            Field(description="If True (or when `limit <= 2`), return full untruncated `args` schemas and Literal enums."),
+        ] = False,
     ) -> dict[str, Any]:
         """Search all fLMCP tools (including unloaded groups) by keyword or group without expanding full schemas into context.
 
@@ -685,7 +708,13 @@ def register(
         """
         if search_tools is None:
             return {"ok": False, "error": "Tool catalog search is unavailable in this registration context"}
-        return search_tools(query=query, group=group, include_params=include_params, limit=limit)
+        return search_tools(
+            query=query,
+            group=group,
+            include_params=include_params,
+            limit=limit,
+            full_schema=full_schema,
+        )
 
     @tools.write("Enable or Disable Toolsets Dynamically", idempotent=True)
     async def fl_enable_toolsets(
@@ -895,7 +924,10 @@ def register(
                 notes.append(f"live project path lookup failed: {exc}")
 
         memory: dict[str, Any] | None = None
+        memory_file_exists = False
         try:
+            mem_path = project_memory.memory_path(project_path, project_name=project_name)
+            memory_file_exists = bool(mem_path.is_file())
             memory = project_memory.load_memory(project_path, project_name=project_name)
         except Exception as exc:  # noqa: BLE001
             notes.append(f"project memory unavailable: {exc}")
@@ -949,7 +981,7 @@ def register(
             "resource_uri": session_console.CONSOLE_RESOURCE_URI,
             "project": _console_project(project_path, project_name, memory, live),
             "bridge": {"connected": connected, "status": "online" if connected else "offline"},
-            "memory": memory,
+            "memory_summary": _console_memory_summary(memory, file_exists=memory_file_exists),
             "versions": _console_versions(listing),
             "head": (listing or {}).get("head"),
             "journal": _console_journal(history),

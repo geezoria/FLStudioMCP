@@ -9,6 +9,7 @@ attachments, and session action journaling.
 
 from __future__ import annotations
 
+import difflib
 import inspect
 import logging
 from collections.abc import Callable, Collection
@@ -23,7 +24,7 @@ from mcp.server.mcpserver.tools.base import Tool
 from mcp.types import CallToolResult, ToolAnnotations
 from pydantic import Field, ValidationError
 
-from .. import mcp_ux
+from .. import bridge_client, mcp_ux
 from ..action_journal import ActionJournal
 from ._meta import ToolSpec
 
@@ -83,6 +84,8 @@ _FLP_TOOL_NAMES = frozenset({
 # tool, the alias is semantically valid for the target tool, it maps unambiguously to a single
 # valid target parameter, and that canonical parameter was not already supplied.
 _PATH_ALIAS_TARGETS = frozenset({"flp_path", "project_path", "source_path", "path"})
+_AUDIO_INPUT_PATH_ALIASES = frozenset({"audio_path", "acapella_path"})
+_ALL_PATH_ALIAS_KEYS = _PATH_ALIAS_TARGETS | _AUDIO_INPUT_PATH_ALIASES
 _DESTINATION_ONLY_PATH_TOOLS = frozenset({"project_save_as"})
 _TRACK_ALIAS_TARGETS = frozenset({"mixer_track", "track"})
 
@@ -92,10 +95,47 @@ _DIRECT_ALIAS_GROUPS: tuple[tuple[frozenset[str], frozenset[str]], ...] = (
         frozenset({"channel", "channel_index"}),
     ),
     (
+        frozenset({"pattern"}),
+        frozenset({"pattern", "pattern_index"}),
+    ),
+    (
         frozenset({"tempo", "bpm"}),
         frozenset({"tempo", "bpm"}),
     ),
 )
+
+_MIXER_TRACK_PARAM_NAMES = frozenset({
+    "track",
+    "mixer_track",
+    "source_track",
+    "target_track",
+    "primary_track",
+    "secondary_track",
+    "src_track",
+    "dst_track",
+    "return_track",
+    "vocal_track",
+    "kick_track",
+    "bass_track",
+    "master_track",
+})
+
+_CHANNEL_PARAM_NAMES = frozenset({
+    "channel",
+    "target_channel",
+    "source_channel",
+    "kick_channel",
+    "drum_channel",
+    "bass_channel",
+    "melody_channel",
+})
+
+_NOTE_LIST_PARAM_NAMES = frozenset({
+    "notes",
+    "source_notes",
+    "kick_notes",
+    "target_notes",
+})
 
 _BOOL_CONTROL_PARAMS = frozenset({"apply", "dry_run", "commit"})
 _INVERTED_BOOL_ALIASES: tuple[tuple[str, str], ...] = (
@@ -139,6 +179,14 @@ def _is_destination_only_path_tool(tool_name: str | None) -> bool:
         return False
     name = tool_name.casefold()
     return name in _DESTINATION_ONLY_PATH_TOOLS or name.endswith("_save_as")
+
+
+def _is_audio_or_flp_tool(tool_name: str | None) -> bool:
+    """True when `audio_path` / `acapella_path` -> `path` aliasing is semantically valid."""
+    if not tool_name:
+        return False
+    name = tool_name.casefold()
+    return name.startswith(("audio_", "voice_", "song_", "mixer_")) or _is_flp_project_tool(name)
 
 
 ROUTER_DEFS: tuple[RouterDef, ...] = (
@@ -401,7 +449,7 @@ def compact_params(spec: ToolSpec) -> list[str]:
     return out
 
 
-def _format_type(ann: Any, *, drop_none: bool = False) -> str:
+def _format_type(ann: Any, *, drop_none: bool = False, max_literals: int | None = 5) -> str:
     """Format a Python type annotation into a concise, LLM-readable type string."""
     if ann is inspect.Parameter.empty or ann is Any:
         return "any"
@@ -410,22 +458,23 @@ def _format_type(ann: Any, *, drop_none: bool = False) -> str:
     origin = get_origin(ann)
     if origin is Annotated:
         args = get_args(ann)
-        return _format_type(args[0], drop_none=drop_none) if args else "any"
+        return _format_type(args[0], drop_none=drop_none, max_literals=max_literals) if args else "any"
     if origin is Literal:
         vals = get_args(ann)
-        if len(vals) <= 5:
+        if max_literals is None or len(vals) <= max_literals:
             return "|".join(repr(v) for v in vals)
-        head = "|".join(repr(v) for v in vals[:4])
-        return f"{head}|...(+{len(vals) - 4})"
+        keep = max(1, max_literals - 1)
+        head = "|".join(repr(v) for v in vals[:keep])
+        return f"{head}|...(+{len(vals) - keep})"
     if origin in (Union, UnionType):
         args = get_args(ann)
         if drop_none:
             non_none = [a for a in args if a is not type(None)]
             if len(non_none) == 1:
-                return _format_type(non_none[0], drop_none=False)
+                return _format_type(non_none[0], drop_none=False, max_literals=max_literals)
             if non_none:
                 args = tuple(non_none)
-        return "|".join(_format_type(a, drop_none=False) for a in args)
+        return "|".join(_format_type(a, drop_none=False, max_literals=max_literals) for a in args)
     if origin in (list, tuple, set, frozenset):
         args = get_args(ann)
         base = origin.__name__
@@ -434,15 +483,18 @@ def _format_type(ann: Any, *, drop_none: bool = False) -> str:
         if origin is tuple and len(args) == 2 and args[1] is Ellipsis:
             if args[0] is Any:
                 return base
-            return f"tuple[{_format_type(args[0])}, ...]"
-        inner = ", ".join(_format_type(a) for a in args)
+            return f"tuple[{_format_type(args[0], max_literals=max_literals)}, ...]"
+        inner = ", ".join(_format_type(a, max_literals=max_literals) for a in args)
         return f"{base}[{inner}]"
     if origin is dict:
         args = get_args(ann)
         if len(args) == 2 and args[0] is str and args[1] is Any:
             return "dict"
         if len(args) == 2 and args != (Any, Any):
-            return f"dict[{_format_type(args[0])}, {_format_type(args[1])}]"
+            return (
+                f"dict[{_format_type(args[0], max_literals=max_literals)}, "
+                f"{_format_type(args[1], max_literals=max_literals)}]"
+            )
         return "dict"
     if ann is type(None):
         return "null"
@@ -451,10 +503,10 @@ def _format_type(ann: Any, *, drop_none: bool = False) -> str:
     return str(ann).replace("typing.", "")
 
 
-def _format_default(value: Any) -> str:
+def _format_default(value: Any, *, max_len: int | None = 28) -> str:
     rendered = repr(value)
-    if len(rendered) > 28:
-        return rendered[:25] + "..."
+    if max_len is not None and len(rendered) > max_len:
+        return rendered[: max(1, max_len - 3)] + "..."
     return rendered
 
 
@@ -462,6 +514,7 @@ def compact_args_schema(
     spec: ToolSpec,
     *,
     max_optional: int | None = None,
+    full_literals: bool = False,
 ) -> dict[str, Any]:
     """Return a concise zero-round-trip argument schema (`{required, optional}`) for search/errors."""
     sig = inspect.signature(spec.fn)
@@ -469,6 +522,8 @@ def compact_args_schema(
         hints = get_type_hints(spec.fn, include_extras=False)
     except Exception:
         hints = {}
+    max_lit = None if full_literals else 5
+    max_def = None if full_literals else 28
     required: list[str] = []
     optional_items: list[tuple[str, str]] = []
     for pname, param in sig.parameters.items():
@@ -476,10 +531,10 @@ def compact_args_schema(
             continue
         ann = hints.get(pname, param.annotation)
         if param.default is inspect.Parameter.empty:
-            required.append(f"{pname}: {_format_type(ann, drop_none=False)}")
+            required.append(f"{pname}: {_format_type(ann, drop_none=False, max_literals=max_lit)}")
         else:
-            tname = _format_type(ann, drop_none=True)
-            optional_items.append((pname, f"{tname}={_format_default(param.default)}"))
+            tname = _format_type(ann, drop_none=True, max_literals=max_lit)
+            optional_items.append((pname, f"{tname}={_format_default(param.default, max_len=max_def)}"))
     omitted = 0
     if max_optional is not None and len(optional_items) > max_optional:
         omitted = len(optional_items) - max_optional
@@ -514,6 +569,32 @@ def format_expected_args(
     )
 
 
+def _normalize_note_dict(
+    note: Any,
+    *,
+    bar_key: str,
+    len_key: str | None = None,
+) -> Any:
+    if not isinstance(note, dict):
+        return note
+    d = dict(note)
+    if "pitch" in d and "midi" not in d:
+        d["midi"] = d.pop("pitch")
+    if bar_key == "time_bars":
+        if "start_bar" in d and "time_bars" not in d:
+            d["time_bars"] = d.pop("start_bar")
+    elif bar_key == "start_bar":
+        if "time_bars" in d and "start_bar" not in d:
+            d["start_bar"] = d.pop("time_bars")
+    if len_key == "duration_bars":
+        if "length_bars" in d and "duration_bars" not in d:
+            d["duration_bars"] = d.pop("length_bars")
+    elif len_key == "length_bars":
+        if "duration_bars" in d and "length_bars" not in d:
+            d["length_bars"] = d.pop("duration_bars")
+    return d
+
+
 def apply_canonical_aliases(
     call_args: dict[str, Any],
     valid_params: set[str],
@@ -532,6 +613,11 @@ def apply_canonical_aliases(
     - Scopes `flp_path`/`project_path` -> `path` strictly to FLP/project tools, blocks
       `path` -> `source_path` whenever `output_path` or `midi_path` is also valid, and
       blocks `source_path` -> `path` on destination-only write tools such as `project_save_as`.
+    - Scopes `audio_path`/`acapella_path` -> `path` to audio/FLP tools that accept `path`
+      (never destination-only write tools); scopes `channel`/`channel_index` -> `index` to
+      `channel_*` tools, `pattern`/`pattern_index` -> `index` to `pattern_*` tools,
+      `volume_db` -> `db` on `mixer_set_volume_db`, and `freq` -> `freq_hz` on mixer EQ/intent tools.
+    - Normalizes `pitch` -> `midi` and `start_bar` <-> `time_bars` inside note-dict lists.
     - Boolean-inverted aliases (`apply`/`execute` -> `dry_run`, `dry_run` -> `apply`) fire
       only for real `bool` values and only when the target tool has a single bool-control
       parameter; `dry_run` is never silently mapped to `commit`.
@@ -539,6 +625,7 @@ def apply_canonical_aliases(
     if not call_args:
         return {}
     out = dict(call_args)
+    tool_low = tool_name.casefold() if tool_name else ""
 
     # Scoped path aliases
     path_targets = [k for k in _PATH_ALIAS_TARGETS if k in valid_params]
@@ -551,6 +638,12 @@ def apply_canonical_aliases(
                     allowed_path_aliases.update({"flp_path", "project_path"})
                 if not _is_destination_only_path_tool(tool_name):
                     allowed_path_aliases.add("source_path")
+                    if (
+                        _is_audio_or_flp_tool(tool_name)
+                        and "audio_path" not in valid_params
+                        and "acapella_path" not in valid_params
+                    ):
+                        allowed_path_aliases.update(_AUDIO_INPUT_PATH_ALIASES)
             elif target == "source_path":
                 allowed_path_aliases = {"flp_path", "project_path"}
                 if "output_path" not in valid_params and "midi_path" not in valid_params:
@@ -559,9 +652,19 @@ def apply_canonical_aliases(
                 allowed_path_aliases = {"project_path", "path"}
             else:  # target == "project_path"
                 allowed_path_aliases = {"flp_path", "path"}
-            supplied_paths = [k for k in _PATH_ALIAS_TARGETS if k in out and k not in valid_params]
+            supplied_paths = [k for k in _ALL_PATH_ALIAS_KEYS if k in out and k not in valid_params]
             if len(supplied_paths) == 1 and supplied_paths[0] in allowed_path_aliases:
                 out[target] = out.pop(supplied_paths[0])
+    elif not path_targets and _is_audio_or_flp_tool(tool_name):
+        # Tools accepting `audio_path` or `acapella_path` (without `path`/`output_path`) accept `path`.
+        audio_targets = [k for k in _AUDIO_INPUT_PATH_ALIASES if k in valid_params]
+        if len(audio_targets) == 1:
+            target = audio_targets[0]
+            if target not in out and "output_path" not in valid_params:
+                allowed = {"path"} | (_AUDIO_INPUT_PATH_ALIASES - {target})
+                supplied = [k for k in _ALL_PATH_ALIAS_KEYS if k in out and k not in valid_params]
+                if len(supplied) == 1 and supplied[0] in allowed:
+                    out[target] = out.pop(supplied[0])
 
     # Scoped track aliases
     track_targets = [k for k in _TRACK_ALIAS_TARGETS if k in valid_params]
@@ -581,6 +684,36 @@ def apply_canonical_aliases(
                 ]
                 if len(supplied_tracks) == 1 and supplied_tracks[0] in allowed_track_aliases:
                     out[target] = out.pop(supplied_tracks[0])
+
+    # Scoped channel/pattern -> `index` aliases (fl_channels & fl_patterns)
+    if "index" in valid_params and "index" not in out:
+        if tool_low.startswith("channel_") and "channel" not in valid_params:
+            supplied_ch = [k for k in ("channel", "channel_index") if k in out and k not in valid_params]
+            if len(supplied_ch) == 1:
+                out["index"] = out.pop(supplied_ch[0])
+        elif tool_low.startswith("pattern_") and "pattern" not in valid_params:
+            supplied_pat = [k for k in ("pattern", "pattern_index") if k in out and k not in valid_params]
+            if len(supplied_pat) == 1:
+                out["index"] = out.pop(supplied_pat[0])
+
+    # Scoped mixer unit aliases: volume_db -> db, freq -> freq_hz
+    if (
+        tool_low == "mixer_set_volume_db"
+        and "db" in valid_params
+        and "db" not in out
+        and "volume_db" in out
+        and "volume_db" not in valid_params
+    ):
+        out["db"] = out.pop("volume_db")
+
+    if (
+        tool_low in {"mixer_set_eq_band", "mixer_apply_intent"}
+        and "freq_hz" in valid_params
+        and "freq_hz" not in out
+        and "freq" in out
+        and "freq" not in valid_params
+    ):
+        out["freq_hz"] = out.pop("freq")
 
     for target_candidates, group_keys in _DIRECT_ALIAS_GROUPS:
         matching_targets = [k for k in target_candidates if k in valid_params]
@@ -605,7 +738,186 @@ def apply_canonical_aliases(
                 src = matching_rules[0]
                 out[target] = not out.pop(src)
 
+    # Normalize note dicts inside note lists (`pitch` -> `midi`, `start_bar` <-> `time_bars`)
+    for nkey in _NOTE_LIST_PARAM_NAMES:
+        if nkey in valid_params and isinstance(out.get(nkey), list):
+            if tool_low == "piano_roll_delete_notes":
+                bar_key, len_key = "time_bars", None
+            elif tool_low.startswith("project_flp_"):
+                bar_key, len_key = "start_bar", "length_bars"
+            else:
+                bar_key, len_key = "time_bars", "duration_bars"
+            out[nkey] = [
+                _normalize_note_dict(item, bar_key=bar_key, len_key=len_key)
+                for item in out[nkey]
+            ]
+
+    if tool_low == "project_flp_build" and "patterns" in valid_params and isinstance(out.get("patterns"), list):
+        norm_patterns = []
+        for pat in out["patterns"]:
+            if isinstance(pat, dict) and isinstance(pat.get("notes"), list):
+                pat_copy = dict(pat)
+                pat_copy["notes"] = [
+                    _normalize_note_dict(item, bar_key="start_bar", len_key="length_bars")
+                    for item in pat["notes"]
+                ]
+                norm_patterns.append(pat_copy)
+            else:
+                norm_patterns.append(pat)
+        out["patterns"] = norm_patterns
+
     return out
+
+
+def _annotation_accepts_int_only(ann: Any) -> bool:
+    """True when `ann` expects an `int` (or `int | None`), never `str`."""
+    if ann is inspect.Parameter.empty or ann is Any or isinstance(ann, str):
+        return False
+    origin = get_origin(ann)
+    if origin is Annotated:
+        args = get_args(ann)
+        return _annotation_accepts_int_only(args[0]) if args else False
+    if origin in (Union, UnionType):
+        non_none = [a for a in get_args(ann) if a is not type(None)]
+        return bool(non_none) and all(_annotation_accepts_int_only(a) for a in non_none)
+    return ann is int
+
+
+def _int_only_params(spec: ToolSpec) -> set[str]:
+    sig = inspect.signature(spec.fn)
+    try:
+        hints = get_type_hints(spec.fn, include_extras=False)
+    except Exception:
+        hints = {}
+    out: set[str] = set()
+    for pname, param in sig.parameters.items():
+        if pname == "ctx":
+            continue
+        ann = hints.get(pname, param.annotation)
+        if _annotation_accepts_int_only(ann):
+            out.add(pname)
+    return out
+
+
+def _is_int_string(value: str) -> bool:
+    if not value:
+        return False
+    if value[0] in ("+", "-"):
+        return len(value) > 1 and value[1:].isdigit()
+    return value.isdigit()
+
+
+def _resolve_live_name_index(kind: str, needle: str) -> int | None:
+    """Resolve an exact case-insensitive mixer track or channel name via live FL bridge if connected."""
+    try:
+        client = bridge_client.get_client()
+        is_conn = getattr(client, "is_connected", None)
+        if not callable(is_conn) or not is_conn():
+            return None
+        target = needle.strip().casefold()
+        if kind == "mixer":
+            resp = client.call("mixer.allTracks", include_empty=False)
+            rows = resp.get("tracks") if isinstance(resp, dict) else None
+        else:
+            resp = client.call("channels.all")
+            rows = resp.get("channels") if isinstance(resp, dict) else None
+        if not isinstance(rows, list):
+            return None
+        matches = [
+            int(row["index"])
+            for row in rows
+            if isinstance(row, dict)
+            and isinstance(row.get("name"), str)
+            and row["name"].strip().casefold() == target
+            and isinstance(row.get("index"), int)
+            and not isinstance(row.get("index"), bool)
+        ]
+        return matches[0] if len(matches) == 1 else None
+    except Exception:  # noqa: BLE001 - best-effort live resolution
+        return None
+
+
+def _resolve_friendly_names(
+    spec: ToolSpec,
+    call_args: dict[str, Any],
+    int_params: set[str],
+) -> dict[str, Any]:
+    """Resolve friendly track/channel names ('Master' -> 0, or live exact match) or raise crisp ValueError."""
+    if not call_args or not int_params:
+        return call_args
+    tool_low = spec.name.casefold()
+    is_mixer_tool = _is_mixer_track_tool(spec.name)
+    is_channel_tool = tool_low.startswith("channel_")
+    out = dict(call_args)
+    for pname, raw_val in list(out.items()):
+        if pname not in int_params or not isinstance(raw_val, str):
+            continue
+        is_mixer_param = pname == "mixer_track" or (is_mixer_tool and pname in _MIXER_TRACK_PARAM_NAMES)
+        is_channel_param = pname in _CHANNEL_PARAM_NAMES or (is_channel_tool and pname == "index")
+        if not is_mixer_param and not is_channel_param:
+            continue
+        stripped = raw_val.strip()
+        if _is_int_string(stripped):
+            continue
+        if is_mixer_param and stripped.casefold() == "master":
+            out[pname] = 0
+            continue
+        kind = "mixer" if is_mixer_param else "channel"
+        resolved = _resolve_live_name_index(kind, stripped)
+        if resolved is not None:
+            out[pname] = resolved
+            continue
+        if is_mixer_param:
+            raise ValueError(
+                f"{pname} {raw_val!r} must be an integer mixer track index (0=Master, 1..N=Inserts); "
+                "call fl_project(action='snapshot') to see track indices."
+            )
+        raise ValueError(
+            f"{pname} {raw_val!r} must be an integer channel index (0-based); "
+            "call fl_channels(action='all') or fl_project(action='snapshot') to see channel indices."
+        )
+    return out
+
+
+def _format_validation_error(exc: ValidationError) -> str:
+    """Format a Pydantic ValidationError into a crisp 1-2 line error without errors.pydantic.dev noise."""
+    parts: list[str] = []
+    for err in exc.errors(include_url=False):
+        loc = ".".join(str(p) for p in err.get("loc") or ())
+        msg = str(err.get("msg") or "invalid value").strip()
+        parts.append(f"{loc}: {msg}" if loc else msg)
+    summary = "; ".join(parts[:4])
+    if len(parts) > 4:
+        summary += f" (+{len(parts) - 4} more)"
+    return f"ValidationError: {summary}" if summary else "ValidationError: invalid arguments"
+
+
+def _strip_pydantic_noise(message: str) -> str:
+    """Remove trailing `For further information visit https://errors.pydantic.dev/...` lines."""
+    lines = [
+        ln for ln in message.splitlines()
+        if "errors.pydantic.dev" not in ln
+    ]
+    return "\n".join(lines).strip() or message
+
+
+def _suggest_actions(
+    raw_action: str,
+    valid_actions: list[str],
+    prefixes: tuple[str, ...],
+) -> list[str]:
+    needle = raw_action.strip().casefold()
+    if not needle:
+        return []
+    candidates = difflib.get_close_matches(needle, valid_actions, n=3, cutoff=0.55)
+    if not candidates:
+        for pref in prefixes:
+            if needle.startswith(pref):
+                stripped = needle[len(pref):]
+                candidates = difflib.get_close_matches(stripped, valid_actions, n=3, cutoff=0.55)
+                if candidates:
+                    break
+    return candidates
 
 
 def _build_alias_map(specs: list[ToolSpec], prefixes: tuple[str, ...]) -> tuple[dict[str, ToolSpec], dict[str, str]]:
@@ -669,9 +981,9 @@ def _make_router(
         _build_alias_map(passthrough_specs, rdef.prefixes) if passthrough_specs else ({}, {})
     )
     tool_cache: dict[str, Tool] = {}
+    int_params_cache: dict[str, set[str]] = {}
     short_aliases = [display_alias[s.name] for s in specs]
     enum_values = ["help", *short_aliases]
-    short_list = ", ".join(short_aliases)
     group_list = ", ".join(f"'{g}'" for g in rdef.groups)
 
     description = (
@@ -681,9 +993,62 @@ def _make_router(
         f"{rdef.behavior}"
     )
 
+    def _unknown_action_error(bad_action: str) -> ToolError:
+        key_low = bad_action.strip().lower()
+        known = owners or {}
+        live_routers = set(active_routers()) if callable(active_routers) else None
+        elsewhere = [
+            (r, a)
+            for r, a in known.get(bad_action.strip()) or known.get(key_low) or []
+            if r != rdef.name and (live_routers is None or r in live_routers)
+        ]
+        if elsewhere:
+            calls = " or ".join(f"{r}(action={a!r})" for r, a in elsewhere)
+            return ToolError(
+                f"Unknown {rdef.name} action {bad_action!r}. {bad_action!r} belongs to another router: "
+                f"call {calls}. Call {rdef.name}(action='help') for all actions."
+            )
+        valid_choices = list(short_aliases)
+        if passthrough_map and (passthrough_enabled is None or passthrough_enabled()):
+            valid_choices.extend(passthrough_display.values())
+        suggestions = _suggest_actions(bad_action, valid_choices, rdef.prefixes)
+        if suggestions:
+            return ToolError(
+                f"Unknown {rdef.name} action {bad_action!r}. Did you mean: {', '.join(suggestions)}? "
+                f"Call {rdef.name}(action='help') for all actions."
+            )
+        return ToolError(
+            f"Unknown {rdef.name} action {bad_action!r}. "
+            f"Call {rdef.name}(action='help') for all {len(specs)} actions (or use fl_search_tools)."
+        )
+
     async def router(action, ctx, args=None):  # type: ignore[no-untyped-def]
         key = action.strip()
         if not key or key.lower() == "help":
+            if isinstance(args, dict) and isinstance(args.get("action"), str) and args["action"].strip():
+                target_key = args["action"].strip()
+                target_spec = alias_map.get(target_key) or alias_map.get(target_key.lower())
+                if target_spec is None and passthrough_map and (passthrough_enabled is None or passthrough_enabled()):
+                    target_spec = passthrough_map.get(target_key) or passthrough_map.get(target_key.lower())
+                if target_spec is None:
+                    raise _unknown_action_error(target_key)
+                resolved_name = (
+                    display_alias.get(target_spec.name)
+                    or passthrough_display.get(target_spec.name)
+                    or target_key
+                )
+                return {
+                    "router": rdef.name,
+                    "action": resolved_name,
+                    "tool": target_spec.name,
+                    "title": target_spec.title,
+                    "read_only": bool(target_spec.annotations.read_only_hint),
+                    "destructive": bool(target_spec.annotations.destructive_hint),
+                    "summary": target_spec.summary,
+                    "description": target_spec.description,
+                    "params": compact_params(target_spec),
+                    "args": compact_args_schema(target_spec, max_optional=None, full_literals=True),
+                }
             return {
                 "router": rdef.name,
                 "action_count": len(specs),
@@ -703,20 +1068,7 @@ def _make_router(
         if spec is None and passthrough_map and (passthrough_enabled is None or passthrough_enabled()):
             spec = passthrough_map.get(key) or passthrough_map.get(key.lower())
         if spec is None:
-            hint = ""
-            known = owners or {}
-            live_routers = set(active_routers()) if callable(active_routers) else None
-            elsewhere = [
-                (r, a)
-                for r, a in known.get(key) or known.get(key.lower()) or []
-                if r != rdef.name and (live_routers is None or r in live_routers)
-            ]
-            if elsewhere:
-                calls = " or ".join(f"{r}(action={a!r})" for r, a in elsewhere)
-                hint = f" {action!r} belongs to another router: call {calls}."
-            raise ToolError(
-                f"Unknown {rdef.name} action {action!r}.{hint} Valid actions: {short_list} (or 'help')."
-            )
+            raise _unknown_action_error(action)
         resolved_action = display_alias.get(spec.name) or passthrough_display.get(spec.name) or key
         if spec.name not in tool_cache:
             tool_cache[spec.name] = Tool.from_function(
@@ -726,6 +1078,7 @@ def _make_router(
                 description=spec.description,
                 annotations=spec.annotations,
             )
+            int_params_cache[spec.name] = _int_only_params(spec)
         tool_obj = tool_cache[spec.name]
         valid_params = set(tool_obj.fn_metadata.arg_model.model_fields)
         call_args = apply_canonical_aliases(
@@ -744,6 +1097,18 @@ def _make_router(
             if journal is not None:
                 journal.record(spec.name, call_args, ok=False, error=err_msg)
             raise ToolError(err_msg)
+        int_params = int_params_cache[spec.name]
+        if int_params and any(isinstance(call_args.get(p), str) for p in int_params):
+            try:
+                call_args = await to_thread.run_sync(
+                    lambda: _resolve_friendly_names(spec, call_args, int_params)
+                )
+            except ValueError as exc:
+                expected_line = format_expected_args(rdef.name, resolved_action, spec)
+                err_msg = f"{exc}\n{expected_line}"
+                if journal is not None:
+                    journal.record(spec.name, call_args, ok=False, error=err_msg)
+                raise ToolError(err_msg) from exc
         is_async = (
             tool_obj.is_async
             or inspect.iscoroutinefunction(spec.wrapped)
@@ -768,19 +1133,19 @@ def _make_router(
                 result = await result
         except ValidationError as exc:
             expected_line = format_expected_args(rdef.name, resolved_action, spec)
-            err_msg = f"ValidationError: {exc}\n{expected_line}"
+            err_msg = f"{_format_validation_error(exc)}\n{expected_line}"
             if journal is not None:
                 journal.record(spec.name, call_args, ok=False, error=err_msg)
             raise ToolError(err_msg) from exc
         except ToolError as exc:
             if isinstance(exc.__cause__, ValidationError):
                 expected_line = format_expected_args(rdef.name, resolved_action, spec)
-                err_msg = f"ValidationError: {exc.__cause__}\n{expected_line}"
+                err_msg = f"{_format_validation_error(exc.__cause__)}\n{expected_line}"
                 if journal is not None:
                     journal.record(spec.name, call_args, ok=False, error=err_msg)
                 raise ToolError(err_msg) from exc.__cause__
             inner_prefix = f"Error executing tool {spec.name}: "
-            clean_msg = str(exc).removeprefix(inner_prefix)
+            clean_msg = _strip_pydantic_noise(str(exc).removeprefix(inner_prefix))
             if journal is not None:
                 journal.record(spec.name, call_args, ok=False, error=clean_msg)
             if clean_msg != str(exc):

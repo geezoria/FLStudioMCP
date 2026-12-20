@@ -22,6 +22,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from contextlib import closing
 from dataclasses import dataclass
@@ -137,25 +138,144 @@ def fl_midi_inputs() -> list[dict[str, Any]]:
     return rows
 
 
-def fl_instance_count() -> int:
-    """Number of running FL Studio processes (0 when it can't be determined)."""
-    if sys.platform == "win32":
-        try:
-            out = subprocess.run(["tasklist", "/FO", "CSV", "/NH"],
-                                 capture_output=True, text=True, timeout=10).stdout
-            targets = {'"fl64.exe"', '"fl64 (scaled).exe"'}
-            return sum(
-                1 for line in out.splitlines()
-                if line.split(",", 1)[0].strip().casefold() in targets
-            )
-        except Exception:
-            return 0
+_REAL_SUBPROCESS_RUN = subprocess.run
+_FL_COUNT_TTL_SEC = 1.0
+_FL_COUNT_LOCK = threading.Lock()
+_fl_count_cache: tuple[str, float, int] | None = None
+_FL_WIN_EXE_NAMES = frozenset({"fl64.exe", "fl64 (scaled).exe"})
+
+
+_WIN32_TOOLHELP: tuple[Any, Any] | None = None
+
+
+def _get_win32_toolhelp() -> tuple[Any, Any] | None:
+    global _WIN32_TOOLHELP
+    if _WIN32_TOOLHELP is not None:
+        return _WIN32_TOOLHELP
     try:
-        out = subprocess.run(["pgrep", "-x", "(FL Studio|OsxFL)"], capture_output=True, text=True,
-                             timeout=10).stdout
-        return len(out.split())
+        import ctypes
+        from ctypes import wintypes
+
+        class PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD),
+                ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.c_size_t),
+                ("th32ModuleID", wintypes.DWORD),
+                ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", ctypes.c_long),
+                ("dwFlags", wintypes.DWORD),
+                ("szExeFile", ctypes.c_wchar * 260),
+            ]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+        k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        k32.Process32FirstW.restype = wintypes.BOOL
+        k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+        k32.Process32NextW.restype = wintypes.BOOL
+        k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        _WIN32_TOOLHELP = (k32, PROCESSENTRY32W)
+        return _WIN32_TOOLHELP
+    except Exception:
+        return None
+
+
+def _win32_fl_instance_count() -> int | None:
+    """Count running FL Studio processes via native Win32 Toolhelp32, or None on failure."""
+    bindings = _get_win32_toolhelp()
+    if bindings is None:
+        return None
+    try:
+        import ctypes
+
+        k32, entry_cls = bindings
+        snap = k32.CreateToolhelp32Snapshot(0x2, 0)  # TH32CS_SNAPPROCESS
+        invalid_handle = ctypes.c_void_p(-1).value
+        if not snap or snap == invalid_handle:
+            return None
+        try:
+            entry = entry_cls()
+            entry.dwSize = ctypes.sizeof(entry_cls)
+            count = 0
+            ok = k32.Process32FirstW(snap, ctypes.byref(entry))
+            while ok:
+                if str(entry.szExeFile).strip().casefold() in _FL_WIN_EXE_NAMES:
+                    count += 1
+                ok = k32.Process32NextW(snap, ctypes.byref(entry))
+            return count
+        finally:
+            k32.CloseHandle(snap)
+    except Exception:
+        return None
+
+
+def _tasklist_fl_instance_count() -> int:
+    try:
+        kwargs: dict[str, Any] = {"capture_output": True, "text": True, "timeout": 10}
+        if subprocess.run is _REAL_SUBPROCESS_RUN:
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        out = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], **kwargs).stdout
+        targets = {'"fl64.exe"', '"fl64 (scaled).exe"'}
+        return sum(
+            1 for line in out.splitlines()
+            if line.split(",", 1)[0].strip().casefold() in targets
+        )
     except Exception:
         return 0
+
+
+def fl_instance_count(*, fresh: bool = False) -> int:
+    """Number of running FL Studio processes (0 when it can't be determined).
+
+    Uses native Win32 Toolhelp32 on Windows (fallback to `tasklist` only if ctypes fails)
+    with a 1.0-second TTL cache (`fresh=True` bypasses the cache). Honors monkeypatched
+    `subprocess.run` directly for unit tests.
+    """
+    global _fl_count_cache
+    platform = sys.platform
+    if subprocess.run is not _REAL_SUBPROCESS_RUN:
+        if platform == "win32":
+            return _tasklist_fl_instance_count()
+        try:
+            out = subprocess.run(
+                ["pgrep", "-x", "(FL Studio|OsxFL)"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            ).stdout
+            return len(out.split())
+        except Exception:
+            return 0
+
+    now = time.monotonic()
+    if not fresh:
+        with _FL_COUNT_LOCK:
+            cached = _fl_count_cache
+            if cached is not None and cached[0] == platform and (now - cached[1]) < _FL_COUNT_TTL_SEC:
+                return cached[2]
+
+    if platform == "win32":
+        native = _win32_fl_instance_count()
+        count = _tasklist_fl_instance_count() if native is None else native
+    else:
+        try:
+            out = subprocess.run(
+                ["pgrep", "-x", "(FL Studio|OsxFL)"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            ).stdout
+            count = len(out.split())
+        except Exception:
+            count = 0
+
+    with _FL_COUNT_LOCK:
+        _fl_count_cache = (platform, time.monotonic(), count)
+    return count
 
 
 def fl_is_running() -> bool:

@@ -2,12 +2,20 @@
 
 from __future__ import annotations
 
+import difflib
+import inspect
 import logging
+import math
 import os
+import re
+from collections import Counter
+from dataclasses import dataclass
 from functools import partial
-from typing import Any
+from types import UnionType
+from typing import Annotated, Any, Literal, Union, get_args, get_origin, get_type_hints
 
 from mcp.server.mcpserver import MCPServer
+from pydantic.fields import FieldInfo
 
 from ..action_journal import ActionJournal
 from . import (
@@ -95,6 +103,914 @@ MIX_TOOLS = {
 
 _ROUTER_ORDER = [r.name for r in ROUTER_DEFS]
 
+_CAMEL_RE = re.compile(r"([a-z0-9])([A-Z])")
+_TOKEN_RE = re.compile(r"[a-z0-9]+")
+_ALPHA_NUM_RE = re.compile(r"^([a-z]{2,})(\d+)$")
+
+_STOPWORDS = frozenset({
+    "a", "an", "the", "my", "your", "our", "their", "this", "that", "these", "those",
+    "to", "for", "in", "on", "of", "with", "and", "or", "by", "from", "into", "onto",
+    "at", "as", "is", "are", "was", "were", "be", "been", "being",
+    "it", "its", "me", "i", "we", "you", "they", "them",
+    "how", "can", "could", "should", "would", "will", "do", "does", "did", "want", "need",
+    "make", "change", "add", "get", "put", "give", "use", "using", "run", "set", "check",
+    "under", "over", "last", "first", "two", "three", "four", "one", "some", "any", "all",
+    "without", "before", "after", "new", "more", "less", "very", "too", "just", "please",
+    "up", "down", "out", "off", "back", "like", "about", "so", "than", "then", "now", "here",
+    "fl", "studio", "song", "project", "track",
+})
+
+# Keep domain words like "song"/"project"/"track" when paired with few other words?
+# Only strip structural filler words unconditionally; keep musical nouns ("track", "project", "song")
+# out of hard stopwords so "rename track" or "save project" still scores them cleanly!
+_STOPWORDS = _STOPWORDS - {"fl", "studio", "song", "project", "track"}
+
+_VERB_HINT_MAP: dict[str, tuple[str, ...]] = {
+    "set": ("_set_",),
+    "add": ("_add_", "_emit_", "_create_"),
+    "get": ("_get_", "_read_", "_info", "_status", "_list_"),
+    "change": ("_set_", "_edit_"),
+    "delete": ("_delete_", "_clear_", "_remove_"),
+    "remove": ("_delete_", "_clear_"),
+    "list": ("_list_", "_all"),
+}
+
+_CANONICAL_STEMS: dict[str, str] = {
+    "melodies": "melody", "melodic": "melody",
+    "harmonies": "harmony", "harmonize": "harmony", "harmonise": "harmony", "harmonizer": "harmony",
+    "arpeggiator": "arp", "arpeggiators": "arp", "arpeggio": "arp", "arpeggios": "arp", "arps": "arp",
+    "equalizer": "eq", "equaliser": "eq", "equalization": "eq", "eqing": "eq",
+    "compressor": "compress", "compression": "compress", "compressing": "compress", "compressed": "compress",
+    "deesser": "deess", "deessing": "deess", "sibilance": "deess",
+    "humanize": "humanize", "humanise": "humanize", "humanizer": "humanize", "humanizing": "humanize",
+    "quantize": "quantize", "quantise": "quantize", "quantizer": "quantize", "quantizing": "quantize",
+    "transcribe": "transcribe", "transcribing": "transcribe", "transcription": "transcribe",
+    "separate": "separate", "separating": "separate", "separation": "separate", "splitter": "separate",
+    "automate": "automate", "automating": "automate", "automation": "automate", "automations": "automate",
+    "arrange": "arrange", "arranging": "arrange", "arrangement": "arrange", "arrangements": "arrange", "arranger": "arrange",
+    "synthesize": "synth", "synthesise": "synth", "synthesizer": "synth", "synthesis": "synth", "synths": "synth",
+    "mastering": "master", "masters": "master",
+    "mixing": "mix", "mixes": "mix",
+    "ducking": "duck", "ducks": "duck",
+    "pumping": "pump", "pumps": "pump",
+    "clipping": "clip", "clipped": "clip", "clips": "clip",
+    "vocals": "vocal", "vocalist": "vocal", "vox": "vocal",
+    "hihats": "hihat", "hats": "hat",
+    "glides": "glide", "gliding": "glide", "slides": "slide", "sliding": "slide",
+    "rolls": "roll", "rolling": "roll",
+    "warmer": "warm", "warmth": "warm",
+    "brighter": "bright", "brightness": "bright",
+    "punchier": "punch", "punchy": "punch",
+    "darker": "dark", "wider": "wide", "width": "wide", "tighter": "tight", "fatter": "fat",
+    "louder": "loud", "loudness": "loud", "quieter": "quiet",
+    "muddy": "mud", "muddiness": "mud", "boxy": "boxy", "harshness": "harsh",
+    "unmasking": "unmask", "masking": "mask", "clashing": "clash", "clashes": "clash",
+    "recording": "record", "recorded": "record", "records": "record",
+    "rendering": "render", "rendered": "render", "renders": "render",
+    "bouncing": "bounce", "bounced": "bounce", "bounces": "bounce",
+    "exporting": "export", "exported": "export", "exports": "export",
+    "importing": "import", "imported": "import", "imports": "import",
+    "previewing": "preview", "previews": "preview",
+    "auditioning": "audition", "auditions": "audition",
+    "listening": "listen", "listens": "listen",
+    "humming": "hum", "hummed": "hum", "singing": "sing", "sung": "sing",
+    "strumming": "strum", "strummer": "strum", "strums": "strum",
+    "grooves": "groove", "groovy": "groove",
+    "swinging": "swing", "swung": "swing",
+    "samples": "sample", "sampler": "sample", "sampling": "sample",
+    "presets": "preset", "patches": "patch", "plugins": "plugin",
+    "versions": "version", "checkpoints": "checkpoint",
+    "effects": "effect", "risers": "riser", "uplifters": "uplifter",
+    "sweeps": "sweep", "fills": "fill", "transitions": "transition",
+    "dropouts": "dropout", "buildups": "buildup", "variations": "variation",
+    "patterns": "pattern", "channels": "channel", "tracks": "track",
+    "stems": "stem", "chords": "chord", "scales": "scale", "notes": "note",
+    "drums": "drum", "beats": "beat", "kits": "kit", "kicks": "kick", "snares": "snare",
+    "sections": "section", "markers": "marker", "scripts": "script", "takes": "take",
+    "jobs": "job", "oneshots": "oneshot", "progressions": "progression",
+    "basslines": "bassline", "sends": "send", "bands": "band", "slots": "slot",
+    "meters": "meter", "peaks": "peak", "levels": "level", "faders": "fader",
+    "tools": "tool", "colors": "color", "colours": "color", "colour": "color",
+}
+
+_PROTECTED_TOKENS = frozenset({
+    "bass", "bus", "pass", "brass", "class", "glass", "less", "mass", "cross", "loss",
+    "boss", "lufs", "focus", "status", "chorus", "alias", "series", "reese", "blues",
+    "press", "compress", "deess", "yes", "this", "plus", "minus", "radius",
+})
+
+# Producer phrase & single-token synonym expansions (expanded tokens get moderate BM25 weight).
+_PRODUCER_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "duck": ("sidechain", "unmask", "compress"),
+    "pump": ("sidechain", "compress"),
+    "sidechain": ("duck", "unmask", "compress"),
+    "bpm": ("tempo", "bpm"),
+    "tempo": ("bpm", "tempo"),
+    "eq": ("eq", "eq2", "band", "frequency", "tone"),
+    "low cut": ("eq", "band", "frequency", "hpf"),
+    "lowcut": ("eq", "band", "frequency", "hpf"),
+    "high pass": ("eq", "band", "frequency", "hpf"),
+    "highpass": ("eq", "band", "frequency", "hpf"),
+    "hpf": ("eq", "band", "frequency"),
+    "lpf": ("eq", "band", "frequency", "cutoff"),
+    "low pass": ("eq", "band", "frequency", "cutoff"),
+    "trap": ("trap", "drum", "808", "kit", "hihat", "pattern"),
+    "drill": ("drill", "trap", "808", "glide", "slide", "drum", "kit"),
+    "uk drill": ("drill", "trap", "808", "glide", "slide", "drum", "kit"),
+    "hihat": ("hat", "drum", "pattern", "oneshot", "kit"),
+    "hi hat": ("hat", "drum", "pattern", "oneshot", "kit"),
+    "hat": ("hihat", "drum", "pattern", "oneshot", "sample"),
+    "roll": ("drum", "pattern", "hihat", "note", "variation"),
+    "808": ("808", "bass", "sub", "glide", "slide", "kit", "oneshot"),
+    "glide": ("slide", "808", "bass", "porta"),
+    "slide": ("glide", "808", "bass", "porta", "note"),
+    "arp": ("arpeggio", "arp", "chord", "vfx"),
+    "buildup": ("riser", "transition", "automate", "arrange", "oneshot"),
+    "build up": ("riser", "transition", "automate", "arrange", "oneshot"),
+    "riser": ("riser", "oneshot", "synth", "transition"),
+    "uplifter": ("riser", "oneshot", "transition", "automate"),
+    "sweep": ("automate", "riser", "filter", "transition"),
+    "fill": ("drum", "transition", "arrange", "companion"),
+    "dropout": ("arrange", "transition", "section"),
+    "transition": ("arrange", "riser", "automate", "fill"),
+    "reese": ("reese", "bass", "synth", "shape", "sound", "design"),
+    "supersaw": ("synth", "lead", "shape", "sound", "design"),
+    "wobble": ("bass", "synth", "shape", "sound", "automate"),
+    "warm": ("shape", "sound", "intent", "eq", "tone"),
+    "bright": ("shape", "sound", "intent", "eq", "tone"),
+    "punch": ("shape", "sound", "intent", "mix", "diagnose"),
+    "sound design": ("shape", "design", "semantic", "plugin", "patch", "morph"),
+    "mud": ("diagnose", "critique", "eq", "intent", "unmask"),
+    "boxy": ("diagnose", "critique", "eq", "intent"),
+    "harsh": ("diagnose", "critique", "eq", "intent", "deess"),
+    "clip": ("diagnose", "peak", "headroom", "gain", "limiter"),
+    "hit harder": ("diagnose", "critique", "section", "master", "loud", "converge"),
+    "chorus": ("section", "arrange", "energy", "critique", "master"),
+    "loud": ("lufs", "loudness", "master", "limiter", "reference"),
+    "lufs": ("loudness", "master", "limiter", "reference", "ceiling"),
+    "spotify": ("lufs", "loudness", "master", "reference", "streaming"),
+    "apple": ("lufs", "loudness", "master", "reference", "streaming"),
+    "youtube": ("lufs", "loudness", "master", "reference", "streaming"),
+    "master": ("master", "eq2", "limiter", "loudness", "reference", "converge"),
+    "sub": ("sub", "bass", "mono", "phase", "critique", "low"),
+    "mono": ("mono", "phase", "correlation", "stereo", "critique", "loudness"),
+    "phase": ("phase", "mono", "correlation", "critique", "stereo"),
+    "vocal": ("vocal", "chain", "balance", "pocket", "deess"),
+    "deess": ("vocal", "chain", "sibilance"),
+    "harmony": ("companion", "chord", "harmonizer", "script"),
+    "pocket": ("vocal", "balance", "converge", "groove"),
+    "verse": ("arrange", "section", "structure", "tx"),
+    "bridge": ("arrange", "section", "structure", "tx"),
+    "structure": ("structure", "section", "arrange", "blueprint"),
+    "arrange": ("arrange", "section", "structure", "placement", "flp"),
+    "copy": ("duplicate", "clone", "section", "note"),
+    "stem": ("stem", "bounce", "separate", "export", "render"),
+    "client": ("stem", "bounce", "render", "export", "zip"),
+    "export": ("render", "bounce", "export", "wav", "mp3"),
+    "mp3": ("render", "export", "format"),
+    "wav": ("render", "export", "bounce", "preview"),
+    "preview": ("preview", "flp", "listen", "audition"),
+    "hear": ("preview", "listen", "capture", "audition"),
+    "closing": ("preview", "flp", "listen", "capture"),
+    "without closing": ("preview", "flp", "listen", "capture"),
+    "audition": ("preview", "listen", "trigger", "note"),
+    "undo": ("undo", "rollback", "revert", "checkpoint"),
+    "revert": ("undo", "rollback", "version", "restore"),
+    "compare": ("diff", "version", "reference", "checkpoint"),
+    "version": ("version", "diff", "rollback", "tx"),
+    "find": ("search", "index", "sample", "preset", "patch"),
+    "crate": ("sample", "search", "index", "library"),
+    "digger": ("sample", "search", "index", "library"),
+    "sample": ("sample", "search", "index", "oneshot"),
+    "preset": ("preset", "patch", "plugin", "search", "mine"),
+    "serum": ("plugin", "preset", "patch", "search", "synth"),
+    "reverb": ("effect", "send", "intent", "chain", "mixer"),
+    "delay": ("effect", "send", "intent", "chain", "mixer"),
+    "fx": ("effect", "slot", "chain", "intent", "send", "mixer"),
+    "effect": ("fx", "slot", "load", "chain", "intent", "send"),
+    "hum": ("voice", "record", "transcribe", "melody", "microphone"),
+    "mic": ("voice", "microphone", "record", "transcribe"),
+    "sing": ("voice", "record", "transcribe", "melody"),
+    "voice": ("voice", "microphone", "record", "transcribe", "melody"),
+    "swing": ("swing", "groove", "humanize", "timing"),
+    "groove": ("groove", "swing", "humanize", "timing", "transfer"),
+    "humanize": ("humanize", "groove", "swing", "jitter", "script"),
+    "strum": ("strum", "chord", "script", "vfx", "humanize"),
+    "dnb": ("dnb", "drum", "bass", "flip", "groove", "remix"),
+    "drum and bass": ("dnb", "drum", "bass", "flip", "groove", "remix"),
+    "lfo": ("automate", "formula", "vfx", "script", "envelope"),
+    "vfx": ("vfx", "script", "generate", "install"),
+    "acapella": ("acapella", "vocal", "bpm", "key", "match"),
+}
+
+# Curated intent boosts: word-boundary triggers -> boosted canonical tools.
+_INTENT_BOOSTS: tuple[tuple[tuple[str, ...], dict[str, float]], ...] = (
+    (
+        ("duck", "pump", "sidechain"),
+        {"mixer_setup_sidechain": 17.0, "mixer_auto_unmask": 12.0, "mixer_converge_mix": 9.0},
+    ),
+    (
+        ("bpm", "tempo"),
+        {"transport_set_tempo": 17.0, "transport_status": 6.0, "transport_tap_tempo": 5.5},
+    ),
+    (
+        ("eq", "eq2", "low cut", "lowcut", "high pass", "highpass", "hpf", "lpf", "low pass"),
+        {
+            "mixer_set_eq_band": 17.0,
+            "mixer_get_eq": 12.5,
+            "mixer_fit_eq2_master": 11.0,
+            "mixer_apply_intent": 9.0,
+        },
+    ),
+    (
+        ("trap", "drill", "uk drill"),
+        {
+            "audio_build_kit": 12.0,
+            "gen_emit_drum_pattern_notes": 11.5,
+            "gen_emit_bassline": 10.5,
+            "gen_compose_companion": 9.5,
+            "project_flp_build": 8.5,
+            "audio_search_samples": 8.0,
+            "audio_synthesize_oneshot": 8.5,
+        },
+    ),
+    (
+        ("hihat", "hi hat", "hat", "roll"),
+        {
+            "gen_emit_drum_pattern_notes": 13.5,
+            "gen_compose_companion": 10.5,
+            "audio_synthesize_oneshot": 10.5,
+            "audio_search_samples": 10.0,
+            "gen_emit_drum_pattern_step_seq": 9.5,
+        },
+    ),
+    (
+        ("808", "glide", "slide"),
+        {
+            "gen_emit_bassline": 11.5,
+            "gen_compose_companion": 12.0,
+            "audio_synthesize_oneshot": 11.5,
+            "audio_build_kit": 11.0,
+            "piano_roll_edit_notes": 10.0,
+            "fl_script_generate": 9.0,
+            "audio_transcribe_bass": 8.5,
+        },
+    ),
+    (
+        ("arp",),
+        {"gen_emit_arpeggio": 17.0, "piano_roll_add_arpeggio": 14.5, "fl_script_generate": 8.0},
+    ),
+    (
+        ("buildup", "build up", "riser", "uplifter", "sweep", "fill", "dropout", "transition"),
+        {
+            "audio_synthesize_oneshot": 12.5,
+            "project_arrange_song": 12.5,
+            "project_flp_add_automation": 12.0,
+            "gen_compose_companion": 9.5,
+        },
+    ),
+    (
+        ("reese", "supersaw", "wobble", "warm", "bright", "punch", "sound design", "snappier", "lush", "gritty", "dark"),
+        {
+            "plugin_shape_sound": 15.5,
+            "plugin_design_to_target": 14.0,
+            "plugin_semantic_map": 10.5,
+            "mixer_apply_intent": 10.0,
+        },
+    ),
+    (
+        ("mud", "boxy", "harsh", "clip", "headroom"),
+        {
+            "mixer_diagnose": 16.5,
+            "mixer_critique_mix": 12.5,
+            "audio_musical_critique": 11.0,
+            "mixer_auto_fix": 10.0,
+            "mixer_apply_intent": 9.0,
+            "mixer_gain_stage": 8.5,
+        },
+    ),
+    (
+        ("hit harder", "chorus"),
+        {
+            "mixer_analyze_sections": 13.0,
+            "mixer_diagnose": 12.5,
+            "mixer_critique_mix": 12.0,
+            "mixer_converge_mix": 12.0,
+            "mixer_fit_eq2_master": 11.0,
+            "mixer_auto_match_reference": 10.0,
+        },
+    ),
+    (
+        ("loud", "lufs", "spotify", "apple", "youtube", "streaming", "master", "limiter"),
+        {
+            "mixer_fit_eq2_master": 14.5,
+            "audio_loudness_report": 14.0,
+            "mixer_auto_match_reference": 13.5,
+            "mixer_converge_mix": 11.0,
+            "mixer_listen": 9.5,
+        },
+    ),
+    (
+        ("sub", "mono", "phase", "correlation"),
+        {
+            "mixer_critique_mix": 14.5,
+            "audio_musical_critique": 14.0,
+            "audio_loudness_report": 12.0,
+            "mixer_apply_chain": 10.5,
+            "mixer_set_stereo_separation": 9.5,
+        },
+    ),
+    (
+        ("vocal", "deess", "pocket"),
+        {
+            "mixer_vocal_chain": 15.5,
+            "mixer_vocal_balance": 14.0,
+            "mixer_converge_mix": 11.5,
+            "audio_acapella_match": 8.5,
+        },
+    ),
+    (
+        ("harmony", "countermelody", "counter melody"),
+        {"gen_compose_companion": 15.5, "fl_script_generate": 10.5, "gen_compose_variations": 9.5},
+    ),
+    (
+        ("verse", "bridge", "intro", "outro", "structure", "arrange"),
+        {
+            "project_arrange_song": 15.0,
+            "audio_extract_structure": 12.5,
+            "project_flp_arrange": 12.0,
+            "project_tx_queue": 11.0,
+        },
+    ),
+    (
+        ("copy", "duplicate"),
+        {
+            "piano_roll_duplicate": 12.5,
+            "project_tx_queue": 11.5,
+            "pattern_clone": 11.0,
+            "pattern_duplicate_data": 10.5,
+        },
+    ),
+    (
+        ("stem", "client"),
+        {"mixer_bounce_stems": 15.0, "audio_separate_stems": 14.0, "project_render": 10.5},
+    ),
+    (
+        ("separate", "demucs", "roformer", "bs roformer", "isolate"),
+        {"audio_separate_stems": 17.0, "audio_remix_to_flp": 9.0},
+    ),
+    (
+        ("export", "mp3", "wav", "flac", "ogg", "render"),
+        {"project_render": 16.5, "mixer_bounce_stems": 11.5, "piano_roll_export_midi": 8.0},
+    ),
+    (
+        ("preview", "hear", "closing", "without closing", "audition", "listen", "loopback"),
+        {"project_flp_preview": 15.5, "mixer_listen": 13.5, "audio_capture_live": 11.5},
+    ),
+    (
+        ("undo", "revert", "rollback"),
+        {
+            "project_undo": 17.5,
+            "fl_rollback": 14.0,
+            "project_version_rollback": 12.0,
+            "mix_checkpoint_restore": 10.0,
+        },
+    ),
+    (
+        ("compare", "version", "diff"),
+        {
+            "project_version_diff": 13.5,
+            "project_diff_flp": 13.0,
+            "project_versions": 11.5,
+            "audio_compare_reference": 11.5,
+            "mix_checkpoint_diff": 9.5,
+        },
+    ),
+    (
+        ("find", "crate", "digger", "sample"),
+        {"audio_search_samples": 14.5, "audio_index_samples": 11.0},
+    ),
+    (
+        ("preset", "serum", "vital", "sytrus", "patch"),
+        {
+            "plugin_patch_mine_search": 14.5,
+            "plugin_search_presets": 14.0,
+            "plugin_search": 10.5,
+            "plugin_patch_morph": 9.0,
+        },
+    ),
+    (
+        ("reverb", "delay", "fx", "effect", "send", "parallel"),
+        {
+            "mixer_load_effect": 14.5,
+            "mixer_setup_send": 13.5,
+            "mixer_apply_intent": 11.5,
+            "mixer_apply_chain": 10.5,
+            "mixer_fx_slots": 8.5,
+        },
+    ),
+    (
+        ("hum", "mic", "microphone", "sing", "voice", "whistle"),
+        {
+            "voice_record_and_transcribe": 16.0,
+            "voice_to_piano_roll": 14.0,
+            "audio_melody_to_piano_roll": 11.5,
+        },
+    ),
+    (
+        ("swing", "groove", "humanize", "quantize"),
+        {
+            "channel_set_swing": 13.0,
+            "gen_transfer_groove": 13.0,
+            "audio_extract_groove": 12.5,
+            "piano_roll_humanize": 12.5,
+            "piano_roll_quantize": 10.5,
+        },
+    ),
+    (
+        ("strum",),
+        {"fl_script_generate": 16.0, "piano_roll_humanize": 13.5, "gen_emit_chord_progression": 11.0},
+    ),
+    (
+        ("dnb", "drum and bass", "jungle", "liquid", "neurofunk", "roller", "flip"),
+        {
+            "song_to_dnb_flip": 15.0,
+            "gen_emit_dnb_groove": 13.5,
+            "audio_remix_to_flp": 12.5,
+            "gen_list_dnb_styles": 10.0,
+        },
+    ),
+    (
+        ("lfo", "vfx", "pyscript", "euclidean"),
+        {
+            "fl_script_generate": 15.0,
+            "project_flp_add_automation": 13.5,
+            "automation_record_plugin_param": 11.0,
+            "fl_script_list": 9.5,
+        },
+    ),
+    (
+        ("acapella",),
+        {"audio_acapella_match": 17.5, "audio_analyze": 9.0},
+    ),
+    (
+        ("mask", "unmask", "clash"),
+        {"mixer_auto_unmask": 16.0, "mixer_compare_masking": 14.0, "mixer_converge_mix": 11.5},
+    ),
+    (
+        ("gain stage", "gain staging", "balance"),
+        {"mixer_gain_stage": 14.0, "mixer_balance": 13.5, "mixer_diagnose": 10.0},
+    ),
+    (
+        ("morph", "variation", "mutate"),
+        {"plugin_patch_morph": 14.0, "plugin_variations": 12.5, "gen_compose_variations": 12.5},
+    ),
+    (
+        ("kit", "drum kit"),
+        {"audio_build_kit": 16.0, "audio_synthesize_oneshot": 10.5, "gen_emit_drum_pattern_notes": 9.5},
+    ),
+    (
+        ("chord", "progression"),
+        {
+            "gen_emit_chord_progression": 14.5,
+            "piano_roll_add_chord": 12.5,
+            "gen_chord_notes": 11.5,
+            "audio_transcribe_chords": 11.0,
+        },
+    ),
+    (
+        ("bassline",),
+        {"gen_emit_bassline": 16.0, "gen_compose_companion": 11.5, "audio_transcribe_bass": 10.5},
+    ),
+    (
+        ("melody",),
+        {
+            "gen_emit_melody": 13.5,
+            "audio_melody_to_piano_roll": 12.5,
+            "gen_compose_companion": 11.0,
+            "voice_to_piano_roll": 10.5,
+        },
+    ),
+    (
+        ("volume", "fader", "db"),
+        {"mixer_set_volume_db": 14.0, "mixer_set_volume": 11.5, "channel_set_volume": 9.0},
+    ),
+    (
+        ("style dna", "producer profile"),
+        {"project_style_dna": 17.0},
+    ),
+)
+
+_AUTOMATION_EXEMPT_TERMS = frozenset({
+    "automate", "automation", "envelope", "sweep", "ramp", "curve", "lfo", "modulate",
+    "modulation", "buildup", "riser", "transition",
+})
+
+_META_PENALIZED_TOOLS = frozenset({
+    "fl_setup", "fl_call_raw", "fl_batch", "fl_introspect", "fl_run_benchmark",
+    "fl_enable_toolsets", "fl_list_toolsets", "fl_search_tools",
+})
+
+_META_EXEMPT_TERMS = frozenset({
+    "setup", "install", "repair", "doctor", "bridge", "ping", "raw", "batch",
+    "introspect", "benchmark", "flbench", "toolset", "toolsets", "catalog",
+    "troubleshoot", "reconnect",
+})
+
+
+def _tokenize_raw(text: str) -> list[str]:
+    if not text:
+        return []
+    expanded = _CAMEL_RE.sub(r"\1 \2", text)
+    raw = _TOKEN_RE.findall(expanded.casefold())
+    out: list[str] = []
+    for tok in raw:
+        out.append(tok)
+        m = _ALPHA_NUM_RE.match(tok)
+        if m:
+            alpha = m.group(1)
+            if alpha not in out:
+                out.append(alpha)
+    return out
+
+
+def _stem(token: str) -> str:
+    if not token:
+        return token
+    mapped = _CANONICAL_STEMS.get(token)
+    if mapped is not None:
+        return mapped
+    if len(token) <= 3 or token.isdigit() or token in _PROTECTED_TOKENS:
+        return token
+    if len(token) >= 5 and token.endswith("ies"):
+        return token[:-3] + "y"
+    if len(token) >= 6 and token.endswith("ing"):
+        base = token[:-3]
+        if len(base) >= 3 and base[-1] == base[-2] and base[-1] in "bdgmnprt":
+            base = base[:-1]
+        return _CANONICAL_STEMS.get(base, base)
+    if len(token) >= 5 and token.endswith("ed"):
+        base = token[:-2]
+        if len(base) >= 3 and base[-1] == base[-2] and base[-1] in "bdgmnprt":
+            base = base[:-1]
+        return _CANONICAL_STEMS.get(base, base)
+    if len(token) >= 5 and token.endswith(("ches", "shes", "xes", "zes", "sses")):
+        return token[:-2]
+    if len(token) >= 4 and token.endswith("s") and not token.endswith(("ss", "us", "is", "os", "as")):
+        return _CANONICAL_STEMS.get(token[:-1], token[:-1])
+    return token
+
+
+def _tokenize_stemmed(text: str) -> list[str]:
+    return [_stem(t) for t in _tokenize_raw(text)]
+
+
+def _extract_param_metadata(fn: Any) -> tuple[list[str], list[str], list[str]]:
+    """Extract (param_names, literal_values, field_descriptions) from a tool function."""
+    param_names: list[str] = []
+    literal_values: list[str] = []
+    field_descs: list[str] = []
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return param_names, literal_values, field_descs
+    try:
+        hints = get_type_hints(fn, include_extras=True)
+    except Exception:
+        hints = {}
+
+    def _walk_ann(ann: Any) -> None:
+        origin = get_origin(ann)
+        if origin is Literal:
+            for val in get_args(ann):
+                if isinstance(val, str):
+                    literal_values.append(val)
+        elif origin is Annotated:
+            args = get_args(ann)
+            if args:
+                _walk_ann(args[0])
+                for meta in args[1:]:
+                    if isinstance(meta, FieldInfo) and isinstance(meta.description, str) and meta.description:
+                        field_descs.append(meta.description)
+        elif origin in (Union, UnionType, list, tuple, set, frozenset, dict):
+            for sub in get_args(ann):
+                _walk_ann(sub)
+
+    for pname, param in sig.parameters.items():
+        if pname == "ctx" or str(param.annotation).endswith("Context"):
+            continue
+        param_names.append(pname)
+        ann = hints.get(pname, param.annotation)
+        _walk_ann(ann)
+    return param_names, literal_values, field_descs
+
+
+@dataclass(frozen=True)
+class _ToolDoc:
+    name: str
+    name_low: str
+    short_action_low: str
+    raw_name_tokens: frozenset[str]
+    name_tf: Counter[str]
+    title_tf: Counter[str]
+    group_tf: Counter[str]
+    param_tf: Counter[str]
+    literal_tf: Counter[str]
+    field_desc_tf: Counter[str]
+    summary_tf: Counter[str]
+    doc_tf: Counter[str]
+    all_tokens: frozenset[str]
+    dl: float
+
+
+class _SearchIndex:
+    """In-memory BM25 + field-weighted producer search index built lazily from the tool catalog."""
+
+    def __init__(self, catalog: dict[str, ToolSpec]) -> None:
+        router_lookup = build_router_lookup(
+            catalog, disabled=set(), unsupported=set(), include_unsupported=True,
+        )
+        self.docs: dict[str, _ToolDoc] = {}
+        df: Counter[str] = Counter()
+        total_dl = 0.0
+        for name, spec in catalog.items():
+            r_info = router_lookup.get(name)
+            r_name = r_info[0] if r_info else ""
+            short_action = r_info[1] if r_info else name
+            raw_name = _tokenize_raw(f"{name} {short_action}")
+            name_tf = Counter(_stem(t) for t in raw_name)
+            title_tf = Counter(_tokenize_stemmed(spec.title))
+            group_text = f"{spec.group} {r_name.removeprefix('fl_')}"
+            group_tf = Counter(_tokenize_stemmed(group_text))
+            p_names, lits, f_descs = _extract_param_metadata(spec.fn)
+            param_tf = Counter(_tokenize_stemmed(" ".join(p_names)))
+            lit_tokens: list[str] = []
+            for lv in lits:
+                lit_low = lv.strip().casefold()
+                if lit_low:
+                    lit_tokens.append(lit_low)
+                lit_tokens.extend(_tokenize_stemmed(lv))
+            literal_tf = Counter(lit_tokens)
+            field_desc_tf = Counter(_tokenize_stemmed(" ".join(f_descs)))
+            summary_tf = Counter(_tokenize_stemmed(spec.summary))
+            doc_tf = Counter(_tokenize_stemmed(spec.description))
+            all_toks = frozenset(
+                name_tf.keys()
+                | title_tf.keys()
+                | group_tf.keys()
+                | param_tf.keys()
+                | literal_tf.keys()
+                | field_desc_tf.keys()
+                | summary_tf.keys()
+                | doc_tf.keys()
+            )
+            dl = float(
+                sum(name_tf.values())
+                + sum(title_tf.values())
+                + sum(literal_tf.values())
+                + sum(param_tf.values())
+                + sum(summary_tf.values())
+                + 0.4 * sum(field_desc_tf.values())
+                + 0.3 * sum(doc_tf.values())
+            )
+            total_dl += dl
+            for tok in all_toks:
+                df[tok] += 1
+            self.docs[name] = _ToolDoc(
+                name=name,
+                name_low=name.casefold(),
+                short_action_low=short_action.casefold(),
+                raw_name_tokens=frozenset(raw_name),
+                name_tf=name_tf,
+                title_tf=title_tf,
+                group_tf=group_tf,
+                param_tf=param_tf,
+                literal_tf=literal_tf,
+                field_desc_tf=field_desc_tf,
+                summary_tf=summary_tf,
+                doc_tf=doc_tf,
+                all_tokens=all_toks,
+                dl=max(1.0, dl),
+            )
+        n_docs = max(1, len(self.docs))
+        self.avg_dl = max(1.0, total_dl / n_docs)
+        self.idf: dict[str, float] = {
+            tok: math.log(1.0 + (n_docs - freq + 0.5) / (freq + 0.5))
+            for tok, freq in df.items()
+        }
+        self.vocab: list[str] = sorted(tok for tok in df if len(tok) >= 4)
+        self.identifier_map: dict[str, list[str]] = {}
+        for doc in self.docs.values():
+            self.identifier_map.setdefault(doc.name_low, []).append(doc.name)
+            self.identifier_map.setdefault(doc.short_action_low, []).append(doc.name)
+        self.identifiers: list[str] = sorted(self.identifier_map)
+
+    def _phrase_matches(self, phrase: str, norm_query: str, q_token_set: set[str]) -> bool:
+        if " " in phrase:
+            return f" {phrase} " in f" {norm_query} "
+        return phrase in q_token_set
+
+    def _score_doc(
+        self,
+        doc: _ToolDoc,
+        spec: ToolSpec,
+        *,
+        q_norm: str,
+        raw_tokens: list[str],
+        primary_tokens: list[str],
+        expanded_tokens: set[str],
+        verb_hints: set[str],
+        intent_boosts: dict[str, float],
+        has_auto_intent: bool,
+        has_meta_intent: bool,
+    ) -> float:
+        score = 0.0
+        # 1. Exact identifier or underscore-substring hits
+        if q_norm == doc.name_low or q_norm == doc.short_action_low:
+            score += 200.0
+        elif "_" in q_norm and (q_norm in doc.name_low or q_norm in doc.short_action_low):
+            score += 90.0
+        elif len(raw_tokens) == 1 and raw_tokens[0] in doc.raw_name_tokens:
+            score += 18.0
+
+        # Also check exact literal token match (e.g. "vocal_pocket", "bs_roformer", "dnb_roller")
+        if "_" in q_norm and q_norm in doc.literal_tf:
+            score += 75.0
+
+        # 2. BM25 field-weighted scoring
+        k1 = 1.4
+        b = 0.35
+        dl_norm = 1.0 - b + b * (doc.dl / self.avg_dl)
+        matched_primary = 0
+        for tok in primary_tokens:
+            tf = (
+                5.5 * doc.name_tf.get(tok, 0)
+                + 3.6 * doc.title_tf.get(tok, 0)
+                + 3.0 * doc.literal_tf.get(tok, 0)
+                + 2.2 * doc.param_tf.get(tok, 0)
+                + 1.9 * doc.summary_tf.get(tok, 0)
+                + 1.6 * doc.group_tf.get(tok, 0)
+                + 1.3 * doc.field_desc_tf.get(tok, 0)
+                + 0.7 * doc.doc_tf.get(tok, 0)
+            )
+            if tf > 0.0:
+                matched_primary += 1
+                idf = self.idf.get(tok, 1.0)
+                score += idf * ((tf * (k1 + 1.0)) / (tf + k1 * dl_norm))
+
+        for tok in expanded_tokens:
+            tf = (
+                4.5 * doc.name_tf.get(tok, 0)
+                + 3.0 * doc.title_tf.get(tok, 0)
+                + 2.5 * doc.literal_tf.get(tok, 0)
+                + 1.6 * doc.param_tf.get(tok, 0)
+                + 1.4 * doc.summary_tf.get(tok, 0)
+                + 1.2 * doc.group_tf.get(tok, 0)
+                + 0.8 * doc.field_desc_tf.get(tok, 0)
+                + 0.4 * doc.doc_tf.get(tok, 0)
+            )
+            if tf > 0.0:
+                idf = self.idf.get(tok, 1.0)
+                score += 0.42 * idf * ((tf * (k1 + 1.0)) / (tf + k1 * dl_norm))
+
+        # 3. Query coverage bonus when multiple substantive tokens match the same tool
+        if len(primary_tokens) >= 2 and matched_primary > 0:
+            coverage = matched_primary / len(primary_tokens)
+            score *= 0.68 + 0.32 * coverage
+            if matched_primary == len(primary_tokens):
+                score += 4.5
+
+        # 4. Curated producer intent boosts
+        boost = intent_boosts.get(doc.name, 0.0)
+        if boost > 0.0:
+            score += boost
+
+        if score <= 0.0:
+            return 0.0
+
+        # 5. Mild verb hint tie-breaker ("set bpm" -> *_set_*, "add chord" -> *_add_*)
+        if verb_hints:
+            for pattern in verb_hints:
+                if pattern in doc.name_low:
+                    score += 1.2
+                    break
+
+        # 6. Prefer primary action tools over secondary automation-recording and meta/setup tools
+        if spec.group == "automation" and not has_auto_intent and q_norm != doc.name_low:
+            score *= 0.55
+        if doc.name in _META_PENALIZED_TOOLS and not has_meta_intent and q_norm != doc.name_low:
+            score *= 0.32
+
+        return score
+
+    def search(
+        self,
+        query: str,
+        candidates: list[ToolSpec],
+    ) -> list[tuple[float, ToolSpec]]:
+        q_norm = query.strip().casefold()
+        if not q_norm:
+            return [(0.0, spec) for spec in sorted(candidates, key=lambda s: s.name)]
+
+        raw_tokens = _tokenize_raw(q_norm)
+        norm_phrase = " ".join(_TOKEN_RE.findall(q_norm))
+        verb_hints: set[str] = set()
+        for t in raw_tokens:
+            if t in _VERB_HINT_MAP:
+                verb_hints.update(_VERB_HINT_MAP[t])
+
+        substantive_raw = [t for t in raw_tokens if t not in _STOPWORDS]
+        if not substantive_raw:
+            substantive_raw = list(raw_tokens)
+
+        primary_tokens: list[str] = []
+        seen_primary: set[str] = set()
+        for tok in substantive_raw:
+            st = _stem(tok)
+            if st not in seen_primary:
+                primary_tokens.append(st)
+                seen_primary.add(st)
+
+        # Keep full underscore-separated literals like "vocal_pocket" as a primary query token too
+        if "_" in q_norm and q_norm not in seen_primary:
+            primary_tokens.append(q_norm)
+            seen_primary.add(q_norm)
+
+        q_match_set = set(raw_tokens) | set(primary_tokens)
+
+        # Synonym expansion & curated intent boosts (word-boundary matched on raw + stemmed + phrases)
+        expanded_tokens: set[str] = set()
+        for phrase, syns in _PRODUCER_SYNONYMS.items():
+            if self._phrase_matches(phrase, norm_phrase, q_match_set):
+                for s in syns:
+                    st = _stem(s)
+                    if st not in seen_primary:
+                        expanded_tokens.add(st)
+
+        intent_boosts: dict[str, float] = {}
+        for triggers, boosts in _INTENT_BOOSTS:
+            if any(self._phrase_matches(trig, norm_phrase, q_match_set) for trig in triggers):
+                for tname, weight in boosts.items():
+                    intent_boosts[tname] = intent_boosts.get(tname, 0.0) + weight
+
+        has_auto_intent = bool(q_match_set & _AUTOMATION_EXEMPT_TERMS)
+        has_meta_intent = bool(q_match_set & _META_EXEMPT_TERMS)
+
+        scored: list[tuple[float, ToolSpec]] = []
+        for spec in candidates:
+            doc = self.docs.get(spec.name)
+            if doc is None:
+                continue
+            sc = self._score_doc(
+                doc,
+                spec,
+                q_norm=q_norm,
+                raw_tokens=raw_tokens,
+                primary_tokens=primary_tokens,
+                expanded_tokens=expanded_tokens,
+                verb_hints=verb_hints,
+                intent_boosts=intent_boosts,
+                has_auto_intent=has_auto_intent,
+                has_meta_intent=has_meta_intent,
+            )
+            if sc > 0.0:
+                scored.append((sc, spec))
+
+        # Edit-distance fuzzy fallback when primary search yields zero matches
+        if not scored:
+            fuzzy_boosts: dict[str, float] = {}
+            for hit_id in difflib.get_close_matches(q_norm, self.identifiers, n=5, cutoff=0.62):
+                ratio = difflib.SequenceMatcher(None, q_norm, hit_id).ratio()
+                for tname in self.identifier_map.get(hit_id, ()):
+                    fuzzy_boosts[tname] = max(fuzzy_boosts.get(tname, 0.0), 30.0 * ratio)
+            fuzzy_tokens: set[str] = set()
+            for tok in primary_tokens:
+                if len(tok) >= 4:
+                    for close in difflib.get_close_matches(tok, self.vocab, n=3, cutoff=0.78):
+                        fuzzy_tokens.add(close)
+            if fuzzy_boosts or fuzzy_tokens:
+                for spec in candidates:
+                    doc = self.docs.get(spec.name)
+                    if doc is None:
+                        continue
+                    sc = self._score_doc(
+                        doc,
+                        spec,
+                        q_norm=q_norm,
+                        raw_tokens=raw_tokens,
+                        primary_tokens=sorted(fuzzy_tokens),
+                        expanded_tokens=set(),
+                        verb_hints=verb_hints,
+                        intent_boosts=fuzzy_boosts,
+                        has_auto_intent=has_auto_intent,
+                        has_meta_intent=has_meta_intent,
+                    )
+                    if sc > 0.0:
+                        scored.append((sc, spec))
+
+        scored.sort(key=lambda item: (-round(item[0], 6), item[1].name))
+        return scored
+
 
 def _env_names(key: str) -> set[str]:
     return {name.strip().lower() for name in os.environ.get(key, "").split(",") if name.strip()}
@@ -178,19 +1094,25 @@ def register(mcp: MCPServer, *, journal: ActionJournal | None = None) -> None:
             ),
         }
 
+    search_index_cache: list[_SearchIndex] = []
+
+    def _get_search_index() -> _SearchIndex:
+        if not search_index_cache or len(search_index_cache[0].docs) != len(catalog):
+            search_index_cache[:] = [_SearchIndex(catalog)]
+        return search_index_cache[0]
+
     def search_tools(
         query: str = "",
         group: str | None = None,
         include_params: bool = True,
         include_unsupported: bool = False,
         limit: int = 25,
+        full_schema: bool = False,
     ) -> dict[str, Any]:
         if limit < 1:
             raise ValueError("limit must be at least 1")
         if group is not None and group not in groups:
             raise ValueError(f"Unknown tool group {group!r}. Choose from {', '.join(sorted(groups))}")
-        q_norm = query.strip().casefold()
-        words = q_norm.split()
         # Unsupported placeholders become searchable once the session enabled them.
         include_unsupported = include_unsupported or "unsupported" in requested
         router_map = (
@@ -204,52 +1126,44 @@ def register(mcp: MCPServer, *, journal: ActionJournal | None = None) -> None:
             if compact_routers
             else {}
         )
-        ranked: list[tuple[int, str, dict[str, Any]]] = []
-        for spec in catalog.values():
-            if not include_unsupported and spec.name in UNSUPPORTED and spec.name not in enabled_set:
-                continue
-            if group is not None and spec.group != group:
-                continue
-            name_low = spec.name.casefold()
-            haystack = f"{spec.name} {spec.group} {spec.title} {spec.description}".casefold()
-            if all(w in haystack for w in words):
-                row: dict[str, Any] = {
-                    "name": spec.name,
-                    "group": spec.group,
-                    "title": spec.title,
-                    "enabled": spec.name in enabled_set,
-                    "read_only": bool(spec.annotations.read_only_hint),
-                    "destructive": bool(spec.annotations.destructive_hint),
-                    "summary": spec.summary,
-                }
-                if spec.name in router_map:
-                    r_name, r_action = router_map[spec.name]
-                    row["router"] = r_name
-                    row["router_action"] = r_action
-                if spec.name in disabled:
-                    row["blocked_by_env"] = True
-                if include_params:
-                    row["params"] = compact_params(spec)
-                    row["args"] = compact_args_schema(spec, max_optional=12)
-                if not q_norm:
-                    rank = 2
-                elif name_low == q_norm:
-                    rank = 0
-                elif all(w in name_low for w in words):
-                    rank = 1
-                elif all(w in spec.title.casefold() for w in words):
-                    rank = 2
-                else:
-                    rank = 3
-                ranked.append((rank, spec.name, row))
-        ranked.sort(key=lambda item: (item[0], item[1]))
-        matches = [row for _, _, row in ranked]
-        total = len(matches)
+        candidates = [
+            spec for spec in catalog.values()
+            if (include_unsupported or spec.name not in UNSUPPORTED or spec.name in enabled_set)
+            and (group is None or spec.group == group)
+        ]
+        scored = _get_search_index().search(query, candidates)
+        untruncated = bool(full_schema) or limit <= 2
+        total = len(scored)
+        matches: list[dict[str, Any]] = []
+        for _score, spec in scored[:limit]:
+            row: dict[str, Any] = {
+                "name": spec.name,
+                "group": spec.group,
+                "title": spec.title,
+                "enabled": spec.name in enabled_set,
+                "read_only": bool(spec.annotations.read_only_hint),
+                "destructive": bool(spec.annotations.destructive_hint),
+                "summary": spec.summary,
+            }
+            if spec.name in router_map:
+                r_name, r_action = router_map[spec.name]
+                row["router"] = r_name
+                row["router_action"] = r_action
+            if spec.name in disabled:
+                row["blocked_by_env"] = True
+            if include_params:
+                row["params"] = compact_params(spec)
+                row["args"] = compact_args_schema(
+                    spec,
+                    max_optional=None if untruncated else 12,
+                    full_literals=untruncated,
+                )
+            matches.append(row)
         return {
             "total_matches": total,
-            "returned": min(total, limit),
+            "returned": len(matches),
             "compact_active": bool(compact_routers),
-            "tools": matches[:limit],
+            "tools": matches,
         }
 
     def _expand_targets(names: list[str]) -> tuple[set[str], bool, set[str]]:
