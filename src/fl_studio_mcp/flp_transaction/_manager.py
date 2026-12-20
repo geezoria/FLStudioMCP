@@ -289,7 +289,17 @@ class FlpTransactionManager:
         return tx
 
     def _compile(self, tx: _Transaction, workdir: Path) -> tuple[bytes, dict[str, Any], Path, Path]:
-        return _pkg().compile_transaction(tx, workdir)
+        data, built, base, staged = _pkg().compile_transaction(tx, workdir)
+        if any(entry.get("op") == "add_markers" for entry in tx.ops):
+            from ..song_arranger import _maybe_strip_stale_loop_marker
+
+            stripped = _maybe_strip_stale_loop_marker(tx.ops, data)
+            if stripped != data:
+                data = stripped
+                staged.write_bytes(data)
+                info = _pkg().flp_parser._inspect(data)
+                built = {**built, "bytes": len(data), "verified": _pkg().flp_builder.verified_summary(info)}
+        return data, built, base, staged
 
     # -- public API --------------------------------------------------------
 
@@ -409,11 +419,16 @@ class FlpTransactionManager:
                 for t in self._txs.values()
             ]
 
-    def preview(self, tx_id: str) -> dict[str, Any]:
+    def preview(self, tx_id: str, *, verbose_diff: bool = False) -> dict[str, Any]:
         """Compile the queue in a temp folder, verify it and diff it. Never writes the project."""
         with self._lock:
             tx = self._get_tx(tx_id)
-            return _pkg().preview_transaction(tx, compile_fn=self._compile)
+            res = _pkg().preview_transaction(tx, compile_fn=self._compile)
+        if not verbose_diff and isinstance(res, dict) and isinstance(res.get("diff"), dict):
+            from ..flp_writer._diff import _compact_tx_diff
+
+            res = {**res, "diff": _compact_tx_diff(res["diff"])}
+        return res
 
     def commit(
         self,
@@ -422,29 +437,36 @@ class FlpTransactionManager:
         check_changed_fn: Callable[[], Any] | None = None,
         reopen_fn: Callable[[str], Any] | None = None,
         allow_inplace_update: bool = True,
+        verbose_diff: bool = False,
     ) -> dict[str, Any]:
         """Apply the transaction, archiving the old and new versions.
 
-        Aborts with `error="concurrent_edit"` (and discards the transaction) when
-        `check_changed_fn()` reports unsaved changes in FL, or when the project file
-        no longer matches the snapshot taken by `begin()`.
+        Refuses with `error="concurrent_edit"` when `check_changed_fn()` reports unsaved
+        changes in FL (keeping the transaction open so the user can save/resolve and retry
+        or abort) or when the file on disk no longer matches `begin()`'s snapshot.
         """
         pkg = _pkg()
         with self._lock:
             tx = self._get_tx(tx_id)
             abort, reason = self._check_concurrent_edit(tx.path, tx.base_sha256, check_changed_fn)
             if abort:
-                self._txs.pop(tx_id, None)
-                self._persist_pending_locked()
+                stale_disk = reason in ("project_changed_on_disk", "project_missing")
+                if stale_disk:
+                    self._txs.pop(tx_id, None)
+                    self._persist_pending_locked()
                 return {
                     "ok": False,
                     "error": "concurrent_edit",
                     "reason": reason,
                     "tx_id": tx_id,
+                    "tx_open": not stale_disk,
                     "path": str(tx.path),
                     "hint": (
-                        "The project changed after the transaction began, so nothing was written. Save your "
-                        "work in FL Studio, then begin a new transaction and queue the edits again."
+                        "The project changed on disk after the transaction began, so nothing was written. "
+                        "Save your work in FL Studio, then begin a new transaction and queue the edits again."
+                        if stale_disk
+                        else "FL Studio has unsaved changes (or could not confirm saved state), so nothing was written. "
+                        "The transaction is still open: resolve in FL Studio and retry commit(), or abort()."
                     ),
                 }
 
@@ -469,6 +491,10 @@ class FlpTransactionManager:
         new_entry = state["new_entry"]
         archive_path = state["archive_path"]
         diff = state["diff"]
+        if not verbose_diff and isinstance(diff, dict) and diff.get("ok") is not False:
+            from ..flp_writer._diff import _compact_tx_diff
+
+            diff = _compact_tx_diff(diff)
         warnings = state["warnings"]
         recovered = state["recovered"]
         reloaded, reload_note, reload_requested = self._run_reopen(reopen_fn, out_path)

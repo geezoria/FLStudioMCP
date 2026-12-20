@@ -4,16 +4,22 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
+import json
 
 import pytest
 
 from fl_studio_mcp import (
     audio_synth,
     compose_context,
+    flp_automation,
     flp_builder,
     flp_parser,
+    flp_preview,
+    flp_transaction,
+    session_console,
     song_arranger,
 )
+from fl_studio_mcp.flp_writer._diff import summarize_diff
 from fl_studio_mcp.tools import generators
 from fl_studio_mcp.tools.project import get_tx_manager
 
@@ -224,13 +230,15 @@ def test_genre_authentic_drums_trap_halftime_uk_drill_and_rolls(gen_tools):
         thirty_second_notes = [n for n in notes if abs(n["duration_bars"] - (0.92 / 32.0)) < 0.002]
         assert len(triplet_notes) >= 3, f"{st} missing 1/24 triplet hi-hat rolls"
         assert len(thirty_second_notes) >= 4, f"{st} missing 1/32 hi-hat rolls"
-        # Check pitch drops inside rolls (multiple descending hat pitches < 42)
-        roll_pitches = {n["midi"] for n in (triplet_notes + thirty_second_notes)}
-        assert len(roll_pitches) >= 2 and min(roll_pitches) < 42, f"{st} missing hat pitch drops: {roll_pitches}"
+        # Check GM/FPC safety: rolls stay strictly on clhat (42) without hitting Floor Tom (41) /
+        # Electric Snare (40) / Rimshot (37), expressing drop feel via per-note fine pitch + velocity ramp!
+        roll_notes = triplet_notes + thirty_second_notes
+        assert {n["midi"] for n in roll_notes} == {42}, f"{st} GM/FPC roll drifted off MIDI 42: {roll_notes}"
+        assert any(n.get("pitch", 0) <= -120 for n in roll_notes), f"{st} missing per-note fine pitch drop"
         # Check ascending velocity ramp in first triplet roll
         first_trip = sorted(triplet_notes[:3], key=lambda x: x["time_bars"])
         assert first_trip[0]["velocity"] < first_trip[-1]["velocity"], f"{st} triplet roll missing velocity ramp"
-        # Open hat & clap layers + ghost snares
+        # Open hat & clap layers + ghost snares; ophat suppressed on clhat roll starts
         assert any(n["midi"] == 46 for n in notes), f"{st} missing open hat"
         assert any(n["midi"] == 39 for n in notes), f"{st} missing clap layer"
         ghosts = [n for n in notes if n["midi"] == 38 and n["velocity"] < 0.6]
@@ -641,20 +649,30 @@ def test_song_arranger_bar_preserving_thinning_vocals_fills_cutout_lift_and_key_
         assert 2 in fill_chs, f"{fill_name} did not target Snare channel 2: {fill_chs}"
         assert 1 not in fill_chs, f"{fill_name} mistakenly targeted Closed Hat channel 1: {fill_chs}"
 
-    # 7) 1-beat pre-drop silence cutout before Chorus 1 (starts at bar 17 -> tick 16 * 384 = 6144;
-    #    1 beat prior = tick 6048..6144): ZERO pattern clips overlap [6048, 6144)!
+    # 7) 1-beat pre-drop silence cutout before Chorus 1/2/Final Chorus:
+    #    ZERO non-vocal instrumental pattern clips AND ZERO FX Riser audio clips overlap [cut_start, drop_tick),
+    #    while Lead Vocal is EXEMPT so bar-4 vocal pickup phrases are NEVER chopped!
+    ch_names_by_idx = {c["index"]: c["name"] for c in after["channels"]}
     for sec in res["blueprint"]["sections"]:
         if sec["name"] in ("Chorus 1", "Chorus 2", "Final Chorus"):
             drop_tick = (sec["start_bar"] - 1) * 384
             cut_start = drop_tick - 96  # 1 beat = 96 ticks at PPQ 96
             for c in clips:
-                if c.get("kind") != "pattern":
-                    continue
                 c0 = c["position_ticks"]
                 c1 = c0 + c["length_ticks"]
-                assert min(c1, drop_tick) <= max(c0, cut_start), (
-                    f"Pattern clip {pats_by_idx[c['pattern']]['name']} overlapped pre-drop silence before {sec['name']}"
-                )
+                if c.get("kind") == "pattern":
+                    pat_name = pats_by_idx[c["pattern"]]["name"]
+                    if "Lead Vocal" in pat_name:
+                        continue
+                    assert min(c1, drop_tick) <= max(c0, cut_start), (
+                        f"Instrumental clip {pat_name} overlapped pre-drop silence before {sec['name']}"
+                    )
+                elif c.get("kind") == "channel":
+                    cname = ch_names_by_idx.get(c["channel"], "")
+                    if "FX Riser" in cname:
+                        assert min(c1, drop_tick) <= max(c0, cut_start), (
+                            f"FX Riser {cname} overlapped pre-drop silence before {sec['name']}"
+                        )
 
     # 8) Detected project key (F# minor -> F#1) passed into synthesized FX!
     impact_calls = [kw for kind, kw in synth_calls if kind == "impact"]
@@ -692,3 +710,398 @@ def test_song_arranger_dnb_roller_build1_excludes_kick(tmp_path):
     assert "Build 2 - Kick" not in pat_names, "dnb_roller Build 2 must NOT include Kick!"
     assert "Drop 1 - Kick" in pat_names, "dnb_roller Drop 1 must include Kick!"
     assert "Drop 2 - Kick" in pat_names, "dnb_roller Drop 2 must include Kick!"
+
+
+# ---------------------------------------------------------------------------
+# 8. Wave MP2-2: Composition Engine 2.0, Studio Arranger 2.0 & Compact Diffs
+# ---------------------------------------------------------------------------
+
+
+def test_mp2_gm_fpc_hat_rolls_stay_on_42_and_house_offbeat_open_hats(gen_tools):
+    # 1) GM/FPC default (hat_midi=42): ZERO Floor Tom (41), Electric Snare (40), or Rimshot (37)!
+    forbidden_gm = {41, 40, 37}
+    for style in ("trap", "trap_halftime", "dark_trap", "atl_trap", "uk_drill"):
+        res = gen_tools["gen_emit_drum_pattern_notes"](style=style, dry_run=True)
+        notes = res["notes"]
+        midis = {n["midi"] for n in notes}
+        assert not (midis & forbidden_gm), f"{style} hit forbidden GM pads: {midis & forbidden_gm}"
+        rolls = [n for n in notes if n["duration_bars"] < 0.045]
+        assert rolls and {n["midi"] for n in rolls} == {42}
+        assert any(-400 <= n.get("pitch", 0) <= -120 for n in rolls)
+        # Suppress ophat (46) on any step where a clhat roll begins!
+        roll_starts = {round(n["time_bars"], 4) for n in rolls}
+        ophat_times = {round(n["time_bars"], 4) for n in notes if n["midi"] == 46}
+        assert not (roll_starts & ophat_times), f"{style} ophat collided with clhat roll: {roll_starts & ophat_times}"
+
+    # 2) Single-channel Sampler C5 mode (hat_midi=60 >= 54) and explicit pitch_drop_rolls=True descend MIDI!
+    c5_trap = gen_tools["gen_emit_drum_pattern_notes"](
+        style="trap", midi_map={"clhat": 60}, dry_run=True,
+    )
+    c5_rolls = [n for n in c5_trap["notes"] if n["duration_bars"] < 0.045]
+    assert min(n["midi"] for n in c5_rolls) < 60
+
+    explicit_drop = gen_tools["gen_emit_drum_pattern_notes"](
+        style="trap", pitch_drop_rolls=True, dry_run=True,
+    )
+    exp_rolls = [n for n in explicit_drop["notes"] if n["duration_bars"] < 0.045]
+    assert min(n["midi"] for n in exp_rolls) < 42
+
+    # 3) EDM P2 #4: House open hats strictly on classic 8th offbeats (steps 2, 6, 10, 14)!
+    house = gen_tools["gen_emit_drum_pattern_notes"](style="house", dry_run=True)
+    ophat_steps = sorted(round(n["time_bars"] * 16) for n in house["notes"] if n["midi"] == 46)
+    assert ophat_steps == [2, 6, 10, 14], f"House ophat steps should be [2, 6, 10, 14], got {ophat_steps}"
+
+
+def test_mp2_uk_drill_808_sub_register_slide_clamping_and_consonant_intervals(gen_tools):
+    for style in ("808_uk_drill", "808_trap"):
+        for root, prog in (
+            ("A2", "i-VII-VI-V"),
+            ("G#2", "i-bII"),
+            ("C2", ["Am", "F", "G", "Em"]),
+        ):
+            res = gen_tools["gen_emit_bassline"](
+                progression=prog, root=root, scale="minor", pattern_style=style, dry_run=True,
+            )
+            notes = res["notes"]
+            carriers = sorted((n for n in notes if not n.get("slide")), key=lambda x: x["time_bars"])
+            slides = [n for n in notes if n.get("slide")]
+            # Downbeat sub roots strictly inside sub sweet spot MIDI 28..40 (E1..E2, ~41–82 Hz)!
+            downbeat_carriers = [c for c in carriers if abs(c["time_bars"] - round(c["time_bars"])) < 1e-4]
+            assert downbeat_carriers
+            for c in downbeat_carriers:
+                assert 28 <= c["midi"] <= 40, f"{style} {root} {prog}: thin sub root MIDI {c['midi']}"
+            # Every slide strictly inside parent carrier, before next carrier, and musical interval (never +13st / +11st!)
+            for s in slides:
+                s0 = s["time_bars"]
+                s1 = s0 + s["duration_bars"]
+                parent_idx = next(
+                    i for i, c in enumerate(carriers)
+                    if c["time_bars"] - 1e-5 <= s0 < c["time_bars"] + c["duration_bars"] + 1e-5
+                )
+                parent = carriers[parent_idx]
+                p_end = parent["time_bars"] + parent["duration_bars"]
+                assert s1 <= p_end + 1e-5, f"Slide {s} extends past carrier {parent}"
+                if parent_idx + 1 < len(carriers):
+                    assert s1 < carriers[parent_idx + 1]["time_bars"] - 1e-4, (
+                        f"Slide {s} overlaps next carrier {carriers[parent_idx + 1]}"
+                    )
+                interval = s["midi"] - parent["midi"]
+                assert abs(interval) not in (1, 2, 6, 11, 13, 14), (
+                    f"{style} {root} {prog}: dissonant slide interval {interval:+d} st"
+                )
+
+
+def test_mp2_pop_rnb_jazz_chord_vocabulary_voice_leading_and_chromatic_melody(gen_tools):
+    # All extended Pop/R&B/Jazz chord symbols parse cleanly!
+    for sym in ("G13", "G11", "G9sus4", "C69", "C6/9", "G13b9", "G7b13", "Cm13", "Fmaj7#11", "CmMaj7"):
+        r = gen_tools["gen_emit_chord_progression"](progression=[sym], root="C4", dry_run=True)
+        assert r["ok"] is True and r["note_count"] >= 4, sym
+
+    # "Cmaj7 | Am9 | Dm9 | G13" parses & voice-leads cleanly (< 2.0 st avg movement)!
+    r_rnb = gen_tools["gen_emit_chord_progression"](
+        progression="Cmaj7 | Am9 | Dm9 | G13", root="C4", voice_lead=True, dry_run=True,
+    )
+    assert r_rnb["ok"] is True
+    assert r_rnb["avg_voice_movement_semitones"] < 2.0, (
+        f"Expected < 2.0 st movement, got {r_rnb['avg_voice_movement_semitones']}"
+    )
+
+    # Chromatic chord tones merged into bar pitch pool: C#7 in F#m9 | Dmaj7 | Bm9 | C#7 sings leading tone E# (pc 5)!
+    mel = gen_tools["gen_emit_melody"](
+        root="F#4",
+        scale="minor",
+        progression=["F#m9", "Dmaj7", "Bm9", "C#7"],
+        length_bars=4.0,
+        seed=7,
+        dry_run=True,
+    )
+    bar4_pcs = {n["midi"] % 12 for n in mel["notes"] if 3.0 <= n["time_bars"] < 4.0}
+    assert 5 in bar4_pcs, f"Expected E# (pc 5) leading tone over C#7 in Bar 4, got {bar4_pcs}"
+
+
+def test_mp2_sec10_dos_bounds_nan_validation_and_g9_arpeggio(gen_tools):
+    # NaN / Inf / bool / out-of-range bounds rejected cleanly across gen_emit_*
+    with pytest.raises(ValueError):
+        gen_tools["gen_emit_chord_progression"](chord_length_bars=float("nan"), dry_run=True)
+    with pytest.raises(ValueError):
+        gen_tools["gen_emit_chord_progression"](chord_length_bars=0.01, dry_run=True)
+    with pytest.raises(ValueError):
+        gen_tools["gen_emit_melody"](length_bars=float("inf"), dry_run=True)
+    with pytest.raises(ValueError):
+        gen_tools["gen_emit_melody"](length_bars=500.0, dry_run=True)
+    with pytest.raises(ValueError):
+        gen_tools["gen_emit_bassline"](bar_length=float("nan"), dry_run=True)
+    with pytest.raises(ValueError):
+        gen_tools["gen_emit_drum_pattern_notes"](step_bars=float("nan"), dry_run=True)
+    with pytest.raises(ValueError):
+        gen_tools["gen_emit_drum_pattern_notes"](repeats=500, dry_run=True)
+    with pytest.raises(ValueError):
+        gen_tools["gen_emit_drum_pattern_notes"](repeats=True, dry_run=True)
+    with pytest.raises(ValueError):
+        gen_tools["gen_emit_arpeggio"](step_bars=1.0 / 64.0, length_bars=256.0, dry_run=True)  # 16384 > 8192 cap!
+    with pytest.raises(ValueError):
+        gen_tools["gen_emit_arpeggio"](step_bars=float("nan"), dry_run=True)
+
+    # G9 / A9 / C10 arpeggios octave-fold cleanly into [0, 127] — NEVER ZeroDivisionError or IndexError!
+    for root in ("G9", "A9", "C10"):
+        arp = gen_tools["gen_emit_arpeggio"](root=root, quality="min7", length_bars=1.0, dry_run=True)
+        assert arp["ok"] is True and arp["note_count"] == 16
+        assert all(0 <= n["midi"] <= 127 for n in arp["notes"])
+
+
+def test_mp2_compose_context_note_keys_c7alt_and_polyphonic_countermelody_register(gen_tools):
+    # 1) Accepts midi / note / key / number + bar / start_beats; raises crisp ValueError (never KeyError!)
+    heterogeneous = [
+        {"note": 60, "bar": 0.0, "duration_bars": 0.5},
+        {"key": 64, "start_beats": 2.0, "duration_beats": 2.0},
+        {"number": 67, "time_bars": 1.0, "length_bars": 0.5},
+    ]
+    norm = compose_context.normalize_notes(heterogeneous)
+    assert [(n["midi"], n["time_bars"], n["duration_bars"]) for n in norm] == [
+        (60, 0.0, 0.5),
+        (64, 0.5, 0.5),
+        (67, 1.0, 0.5),
+    ]
+    with pytest.raises(ValueError, match="missing pitch key"):
+        compose_context.normalize_notes([{"time_bars": 0.0, "duration_bars": 0.5}])
+
+    # 2) Fm9 | DbMaj7 | Bbm7 | C7alt detects Bar 4 as C7alt (NOT A#m9!)
+    jazz_prog = gen_tools["gen_emit_chord_progression"](
+        progression=["Fm9", "Dbmaj7", "Bbm7", "C7alt"], root="F3", voice_lead=True, dry_run=True,
+    )["notes"]
+    ctx = compose_context.analyze_musical_context(jazz_prog, bars=4)
+    assert ctx["chords"][3]["chord"] == "C7alt", f"Expected Bar 4 = C7alt, got {ctx['chords'][3]}"
+    assert ctx["avg_polyphony"] > 2.2
+
+    # 3) Polyphonic chords with NO lead_notes -> countermelody sits cleanly ABOVE chords' max_midi!
+    high_chords = gen_tools["gen_emit_chord_progression"](
+        progression=["Fm9", "Dbmaj7", "Bbm7", "C7alt"], root="F4", voice_lead=True, dry_run=True,
+    )["notes"]
+    high_ctx = compose_context.analyze_musical_context(high_chords, bars=4)
+    chord_max = high_ctx["pitch_range"]["max_midi"]
+    assert high_ctx["avg_polyphony"] > 2.2 and chord_max >= 72
+    counter = compose_context.compose_companion(high_ctx, role="countermelody", bars=4)
+    assert counter["ok"] is True and counter["note_count"] >= 4
+    assert min(n["midi"] for n in counter["notes"]) > chord_max, (
+        f"Countermelody dipped into chord voicing (min={min(n['midi'] for n in counter['notes'])}, chord_max={chord_max})"
+    )
+
+
+def test_mp2_compact_diffs_open_tx_on_unsaved_fl_and_arrange_song_size(tmp_path):
+    proj = _make_full_pop_sketch(tmp_path / "compact_pop.flp")
+    res = song_arranger.arrange_song_from_blueprint(
+        proj,
+        template="pop_standard",
+        include_fills=True,
+        include_transitions=True,
+        include_automation=True,
+        assets_dir=tmp_path / "compact_assets",
+        commit=False,
+    )
+    assert res["ok"] is True
+
+    # Full arrange_song JSON < 8 KB and preview < 6 KB (down from 329 KB)!
+    full_json = json.dumps(res)
+    preview_json = json.dumps(res["preview"])
+    assert len(preview_json) < 6000, f"preview JSON too large: {len(preview_json)} bytes"
+    assert len(full_json) < 8192, f"arrange_song JSON too large: {len(full_json)} bytes"
+
+    # Transaction preview JSON < 6 KB, summarize_diff < 2 KB, verbose_diff=True keeps full notes!
+    mgr = get_tx_manager()
+    pv_compact = mgr.preview(res["tx_id"])
+    assert len(json.dumps(pv_compact)) < 6000
+    pv_verbose = mgr.preview(res["tx_id"], verbose_diff=True)
+    summary = summarize_diff(pv_verbose["diff"])
+    assert len(json.dumps(summary)) < 2048
+    assert summary["patterns"]["total_notes_added"] > 0
+    assert summary["arrangements"]["clips_added_count"] > 0
+    assert "notes" not in json.dumps(summary["patterns"]).replace("total_notes_", "")
+
+    # Unsaved FL edit keeps tx OPEN (tx_open=True) so user can save/resolve and retry commit()!
+    tx_mgr = flp_transaction.FlpTransactionManager()
+    tx_id = tx_mgr.begin(proj, label="Retryable")["tx_id"]
+    tx_mgr.queue(tx_id, "set_tempo", tempo=134.0)
+    blocked = tx_mgr.commit(tx_id, check_changed_fn=lambda: True)
+    assert blocked["ok"] is False and blocked["error"] == "concurrent_edit"
+    assert blocked["tx_open"] is True
+    assert any(t["tx_id"] == tx_id for t in tx_mgr.pending())
+    retried = tx_mgr.commit(tx_id, check_changed_fn=lambda: False)
+    assert retried["ok"] is True and retried["version_id"] == "v0002"
+    assert len(json.dumps(retried)) < 6000
+
+
+def test_mp2_arranger_trap_dark_pad_pre_chorus_vocal_risers_fx_trim_loop_marker_and_uk_drill(tmp_path):
+    # 1) trap_banger with polyphonic Dark Pad (no chords channel) + stale bar-1 "Loop" marker!
+    trap_proj = tmp_path / "dark_trap_sketch.flp"
+    pad_notes = [
+        {"channel": 3, "midi": m, "start_bar": float(b), "length_bars": 0.95, "velocity": 0.72}
+        for b, triad in enumerate(((53, 56, 60), (49, 53, 56), (46, 49, 53), (48, 52, 55)))
+        for m in triad
+    ]
+    kick_notes = [
+        {"channel": 0, "midi": 60, "start_bar": b + off, "length_bars": 0.125, "velocity": 0.95}
+        for b in range(4) for off in (0.0, 0.375, 0.625)
+    ]
+    snare_notes = [
+        {"channel": 1, "midi": 60, "start_bar": b + 0.5, "length_bars": 0.125, "velocity": 0.92}
+        for b in range(4)
+    ]
+    hat_notes = [
+        {"channel": 2, "midi": 60, "start_bar": b + s * 0.125, "length_bars": 0.0625, "velocity": 0.70}
+        for b in range(4) for s in range(8)
+    ]
+    flp_builder.build_flp(
+        trap_proj,
+        tempo=144.0,
+        channels=[
+            {"name": "Kick", "kind": "sampler", "mixer_track": 1},
+            {"name": "Snare", "kind": "sampler", "mixer_track": 2},
+            {"name": "HiHat", "kind": "sampler", "mixer_track": 3},
+            {"name": "Dark Pad", "kind": "generator", "plugin": "FLEX", "mixer_track": 4},
+        ],
+        patterns=[{"index": 1, "name": "Loop", "notes": kick_notes + snare_notes + hat_notes + pad_notes}],
+        placements=[{"pattern": 1, "track": 1, "start_bar": 1.0, "length_bars": 4.0}],
+        markers=[{"name": "Loop", "bar": 1.0}],
+        dry_run=False,
+    )
+
+    trap_res = song_arranger.arrange_song_from_blueprint(
+        trap_proj,
+        template="trap_banger",
+        include_fills=True,
+        include_transitions=True,
+        include_automation=True,
+        assets_dir=tmp_path / "trap_assets",
+        commit=True,
+    )
+    assert trap_res["ok"] is True and trap_res["committed"] is True
+    after_trap = flp_parser.inspect_flp(trap_proj)
+    pat_names = {p["name"] for p in after_trap["patterns"]}
+    for sec_name in ("Hook 1", "Hook 2", "Hook 3", "Verse 1", "Verse 2"):
+        assert f"{sec_name} - Dark Pad" in pat_names, f"Dark Pad muted in {sec_name}!"
+
+    # Stale bar-1 "Loop" marker MUST be replaced by section markers!
+    markers = [m["name"] for m in after_trap["arrangements"][0]["markers"]]
+    assert "Loop" not in markers and markers[0] == "Intro"
+
+    # Transitions FX Audio Clips trimmed to -8 dB (~0.40 volume) so they don't drown the Kick!
+    graph = flp_preview.inspect_flp_render_graph(trap_proj)
+    fx_chs = [ch for ch in graph["channels"] if ch["name"].startswith("FX ")]
+    assert fx_chs
+    assert all(ch["volume"] <= 0.46 for ch in fx_chs), f"Hot FX channels: {fx_chs}"
+
+    # 2) pop_standard: Vocal-first channel order never targeted by cutoff sweep, never chopped,
+    #    Pre-Chorus not treated as Drop, and ZERO back-to-back stacked risers!
+    pop_proj = tmp_path / "vocal_first_pop.flp"
+    vocal_notes = [
+        {"channel": 0, "midi": 72, "start_bar": b + i * 0.25, "length_bars": 0.22, "velocity": 0.88}
+        for b in range(4) for i in range(4)
+    ]
+    chords_notes = [
+        {"channel": 1, "midi": m, "start_bar": float(b), "length_bars": 0.95, "velocity": 0.74}
+        for b in range(4) for m in (60, 64, 67)
+    ]
+    kick_only = [
+        {"channel": 2, "midi": 60, "start_bar": b + off, "length_bars": 0.125, "velocity": 0.95}
+        for b in range(4) for off in (0.0, 0.5)
+    ]
+    flp_builder.build_flp(
+        pop_proj,
+        tempo=124.0,
+        channels=[
+            {"name": "Lead Vocal", "kind": "generator", "plugin": "FLEX", "mixer_track": 1},
+            {"name": "Piano Chords", "kind": "generator", "plugin": "FLEX", "mixer_track": 2},
+            {"name": "Kick", "kind": "sampler", "mixer_track": 3},
+        ],
+        patterns=[{"index": 1, "name": "Sketch", "notes": vocal_notes + chords_notes + kick_only}],
+        placements=[{"pattern": 1, "track": 1, "start_bar": 1.0, "length_bars": 4.0}],
+        dry_run=False,
+    )
+    pop_res = song_arranger.arrange_song_from_blueprint(
+        pop_proj,
+        template="pop_standard",
+        include_fills=True,
+        include_transitions=True,
+        include_automation=True,
+        assets_dir=tmp_path / "pop_assets2",
+        commit=True,
+    )
+    assert pop_res["ok"] is True and pop_res["committed"] is True
+    after_pop = flp_parser.inspect_flp(pop_proj)
+    pop_pats = {p["index"]: p for p in after_pop["patterns"]}
+    pop_clips = after_pop["arrangements"][0]["clips"]
+
+    # Automation link MUST target Piano Chords (ch 1), NEVER Lead Vocal (ch 0)!
+    links = flp_automation.decode_automation_links(pop_proj.read_bytes())
+    assert links and all(lk.get("channel") == 1 for lk in links), f"Vocal got filter-swept! {links}"
+
+    # Pre-Chorus 1 Lead Vocal keeps full 4-bar length (not chopped to 3.75 bars)!
+    pc1_vox_pat = next(p for p in after_pop["patterns"] if p["name"] == "Pre-Chorus 1 - Lead Vocal")
+    pc1_vox_clips = [c for c in pop_clips if c.get("pattern") == pc1_vox_pat["index"]]
+    assert sum(c["length_ticks"] for c in pc1_vox_clips) == 4 * 384
+
+    # Verse 1 (before Pre-Chorus 1) is NOT cut short because Pre-Chorus 1 is NOT a Drop!
+    v1_chords_pat = next(p for p in after_pop["patterns"] if p["name"] == "Verse 1 - Piano Chords")
+    v1_chords_clips = [c for c in pop_clips if c.get("pattern") == v1_chords_pat["index"]]
+    assert sum(c["length_ticks"] for c in v1_chords_clips) == 8 * 384
+
+    # ZERO back-to-back stacked risers, and every pre-drop riser is shortened to 3.75 bars!
+    riser_ch_ids = {c["index"] for c in after_pop["channels"] if "FX Riser" in c["name"]}
+    riser_clips = sorted(
+        (c for c in pop_clips if c.get("kind") == "channel" and c.get("channel") in riser_ch_ids),
+        key=lambda c: c["position_ticks"],
+    )
+    assert len(riser_clips) == 3  # Pre-Chorus 1 -> Chorus 1, Pre-Chorus 2 -> Chorus 2, Bridge -> Final Chorus
+    assert all(c["length_ticks"] == int(round(3.75 * 384)) for c in riser_clips)
+    for a, b in zip(riser_clips, riser_clips[1:]):
+        assert b["position_ticks"] - (a["position_ticks"] + a["length_ticks"]) >= 4 * 384
+
+    # 3) uk_drill_banger template works cleanly end-to-end!
+    drill_proj = tmp_path / "uk_drill_arr.flp"
+    flp_builder.build_flp(
+        drill_proj,
+        tempo=142.0,
+        channels=[
+            {"name": "Kick", "kind": "sampler", "mixer_track": 1},
+            {"name": "Dark Pad", "kind": "generator", "plugin": "FLEX", "mixer_track": 2},
+        ],
+        patterns=[{"index": 1, "name": "Loop", "notes": kick_notes + [{**n, "channel": 1} for n in pad_notes]}],
+        dry_run=False,
+    )
+    drill_res = song_arranger.arrange_song_from_blueprint(
+        drill_proj,
+        template="uk_drill_banger",
+        include_transitions=False,
+        commit=True,
+    )
+    assert drill_res["ok"] is True and drill_res["committed"] is True
+    assert drill_res["summary"]["total_bars"] == 64
+    assert pop_pats  # sanity
+
+
+def test_mp2_compose_variations_offline_audition_synthesizes_wavs(gen_tools, tmp_path):
+    chords = _fsharp_rnb_chords(gen_tools)
+    out_dir = tmp_path / "offline_takes"
+    session_console.clear_telemetry()
+
+    res = gen_tools["gen_compose_variations"](
+        role="bass_locked",
+        count=3,
+        target_channel=None,
+        source_notes=chords,
+        bars=2,
+        audition=True,
+        output_dir=str(out_dir),
+        dry_run=False,
+    )
+    assert res["ok"] is True
+    assert res["audition_mode"] == "offline_synth"
+    assert len(res["takes"]) == 3
+    for take in res["takes"]:
+        ap = take.get("audio_path")
+        assert ap and Path(ap).is_file() and Path(ap).stat().st_size > 1000
+        assert take.get("audio_uri", "").startswith("file://")
+    assert len(res.get("_media") or []) == 3
+    tel_takes = session_console.latest_telemetry().get("takes") or []
+    assert len(tel_takes) >= 3
+    assert all(t.get("audio_uri", "").startswith("data:audio/wav;base64,") for t in tel_takes[:3])

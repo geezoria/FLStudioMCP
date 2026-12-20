@@ -26,12 +26,14 @@ import copy
 import logging
 import math
 import re
+import struct
 import wave
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
 from . import compose_context, flp_builder, flp_parser, flp_transaction, project_memory
+from .flp_writer._diff import summarize_diff
 
 log = logging.getLogger(__name__)
 
@@ -96,12 +98,12 @@ ARRANGEMENT_TEMPLATES: dict[str, list[dict[str, Any]]] = {
         },
         {
             "name": "Hook 1", "bars": 8, "density": 0.95, "energy_target": 0.95,
-            "active_roles": ["kick", "808", "bass", "snare", "hats", "drums", "lead", "chords", "vocal"],
+            "active_roles": ["kick", "808", "bass", "snare", "hats", "drums", "lead", "pad", "chords", "vocal"],
             "transition_in": "impact", "filter_sweep": False,
         },
         {
             "name": "Verse 1", "bars": 12, "density": 0.65, "energy_target": 0.62,
-            "active_roles": ["kick", "808", "bass", "snare", "hats", "chords", "vocal"],
+            "active_roles": ["kick", "808", "bass", "snare", "hats", "pad", "chords", "vocal"],
             "transition_in": "fill", "filter_sweep": False,
         },
         {
@@ -111,17 +113,17 @@ ARRANGEMENT_TEMPLATES: dict[str, list[dict[str, Any]]] = {
         },
         {
             "name": "Hook 2", "bars": 8, "density": 1.0, "energy_target": 1.0,
-            "active_roles": ["kick", "808", "bass", "snare", "hats", "drums", "lead", "chords", "arp", "vocal"],
+            "active_roles": ["kick", "808", "bass", "snare", "hats", "drums", "lead", "pad", "chords", "arp", "vocal"],
             "transition_in": "impact", "filter_sweep": False,
         },
         {
             "name": "Verse 2", "bars": 8, "density": 0.70, "energy_target": 0.68,
-            "active_roles": ["kick", "808", "bass", "snare", "hats", "chords", "vocal"],
+            "active_roles": ["kick", "808", "bass", "snare", "hats", "pad", "chords", "vocal"],
             "transition_in": "fill", "filter_sweep": False,
         },
         {
             "name": "Hook 3", "bars": 8, "density": 1.0, "energy_target": 1.0,
-            "active_roles": ["kick", "808", "bass", "snare", "hats", "drums", "lead", "chords", "arp", "vocal"],
+            "active_roles": ["kick", "808", "bass", "snare", "hats", "drums", "lead", "pad", "chords", "arp", "vocal"],
             "transition_in": "impact", "filter_sweep": False,
         },
         {
@@ -247,6 +249,54 @@ ARRANGEMENT_TEMPLATES: dict[str, list[dict[str, Any]]] = {
     ],
 }
 
+EXTRA_ARRANGEMENT_TEMPLATES: dict[str, list[dict[str, Any]]] = {
+    "uk_drill_banger": [
+        {
+            "name": "Intro", "bars": 4, "density": 0.35, "energy_target": 0.30,
+            "active_roles": ["pad", "chords", "lead"], "transition_in": None, "filter_sweep": True,
+        },
+        {
+            "name": "Hook 1", "bars": 8, "density": 0.95, "energy_target": 0.95,
+            "active_roles": ["kick", "808", "bass", "snare", "hats", "drums", "pad", "chords", "lead", "vocal"],
+            "transition_in": "impact", "filter_sweep": False,
+        },
+        {
+            "name": "Verse 1", "bars": 16, "density": 0.68, "energy_target": 0.65,
+            "active_roles": ["kick", "808", "bass", "snare", "hats", "pad", "chords", "vocal"],
+            "transition_in": "fill", "filter_sweep": False,
+        },
+        {
+            "name": "Pre-Hook", "bars": 4, "density": 0.48, "energy_target": 0.52,
+            "active_roles": ["hats", "pad", "chords", "lead"],
+            "transition_in": "riser", "filter_sweep": True,
+        },
+        {
+            "name": "Hook 2", "bars": 8, "density": 1.0, "energy_target": 1.0,
+            "active_roles": ["kick", "808", "bass", "snare", "hats", "drums", "pad", "chords", "lead", "arp", "vocal"],
+            "transition_in": "impact", "filter_sweep": False,
+        },
+        {
+            "name": "Verse 2", "bars": 12, "density": 0.72, "energy_target": 0.70,
+            "active_roles": ["kick", "808", "bass", "snare", "hats", "pad", "chords", "vocal"],
+            "transition_in": "fill", "filter_sweep": False,
+        },
+        {
+            "name": "Hook 3", "bars": 8, "density": 1.0, "energy_target": 1.0,
+            "active_roles": ["kick", "808", "bass", "snare", "hats", "drums", "pad", "chords", "lead", "arp", "vocal"],
+            "transition_in": "impact", "filter_sweep": False,
+        },
+        {
+            "name": "Outro", "bars": 4, "density": 0.30, "energy_target": 0.25,
+            "active_roles": ["pad", "chords"], "transition_in": None, "filter_sweep": False,
+        },
+    ],
+}
+
+ALL_ARRANGEMENT_TEMPLATES: dict[str, list[dict[str, Any]]] = {
+    **ARRANGEMENT_TEMPLATES,
+    **EXTRA_ARRANGEMENT_TEMPLATES,
+}
+
 _ROLE_EXPANSIONS: dict[str, tuple[str, ...]] = {
     **project_memory.ROLE_FAMILIES,
     "808": ("808", "bass"),
@@ -257,14 +307,145 @@ _ROLE_EXPANSIONS: dict[str, tuple[str, ...]] = {
     "synth": ("lead", "pad", "chords", "arp"),
 }
 
-_HIGH_ENERGY_SECTION_RE = re.compile(r"drop|chorus|hook", re.IGNORECASE)
-_PEAK_SECTION_RE = re.compile(r"final|chorus\s*[2-9]|hook\s*[2-9]|drop\s*[2-9]", re.IGNORECASE)
-_BUILD_SECTION_RE = re.compile(r"build|pre[\s_-]?chorus|pre[\s_-]?hook", re.IGNORECASE)
+_BUILD_SECTION_RE = re.compile(r"build|pre[\s_-]?(?:chorus|hook|drop)", re.IGNORECASE)
+_HIGH_ENERGY_SECTION_RE = re.compile(
+    r"(?<!pre)(?<!pre-)(?<!pre_)(?<!pre )(?:drop|chorus|hook)",
+    re.IGNORECASE,
+)
+_PEAK_SECTION_RE = re.compile(
+    r"final|(?<!pre)(?<!pre-)(?<!pre_)(?<!pre )(?:chorus|hook|drop)\s*[2-9]",
+    re.IGNORECASE,
+)
 _DRUM_ROLES = frozenset({"kick", "snare", "hats", "drums"})
 _DRUM_SUB_ROLES = frozenset({"kick", "snare", "hats"})
 _HAT_NAME_RE = re.compile(r"hi[\s_-]?hat|hihat|\bhats?\b|\bhh\b|\boh\b|\bch\b|shaker|\bride\b|cymbal|tambourine", re.IGNORECASE)
 _SNARE_NAME_RE = re.compile(r"snare|\bsnr\b", re.IGNORECASE)
 _MELODIC_ROLES = frozenset({"lead", "pad", "chords", "arp", "vocal"})
+_FX_CLIP_VOLUME = 0.40  # -8.0 dB trim so risers & impacts blend cleanly without clipping or drowning Kick
+
+
+def _is_high_energy_section(name: str) -> bool:
+    """True for genuine Drop/Chorus/Hook sections; NEVER for Pre-Chorus/Pre-Hook/Pre-Drop/Build."""
+    return bool(_HIGH_ENERGY_SECTION_RE.search(name)) and not bool(_BUILD_SECTION_RE.search(name))
+
+
+def _is_polyphonic_notes(notes: list[dict[str, Any]]) -> bool:
+    """True when notes contain at least 2 simultaneously sounding voices (chords/poly pad)."""
+    if len(notes) < 2:
+        return False
+    events: list[tuple[int, int]] = []
+    for n in notes:
+        t0 = int(n.get("position_ticks", 0))
+        t1 = t0 + max(1, int(n.get("length_ticks", 1)))
+        events.append((t0, 1))
+        events.append((t1, -1))
+    events.sort(key=lambda item: (item[0], item[1]))
+    active = 0
+    for _t, delta in events:
+        active += delta
+        if active >= 2:
+            return True
+    return False
+
+
+def _strip_stale_loop_marker(data: bytes) -> bytes:
+    """Remove a stale bar-1 'Loop' marker from arrangement 0 when other section markers exist."""
+    from .flp_writer._events import _MARKER_GROUP_BOUNDARY, _PATTERN_CONTEXT_END
+
+    if len(data) < 22 or data[:4] != b"FLhd" or data[14:18] != b"FLdt":
+        return data
+    info = flp_parser._inspect(data)
+    if not info.get("ok"):
+        return data
+    arr0 = next((a for a in (info.get("arrangements") or ()) if a.get("index") == 0), None)
+    if not arr0:
+        return data
+    arr_markers = arr0.get("markers") or ()
+    has_loop_at_0 = any(
+        int(m.get("position_ticks", -1)) == 0 and str(m.get("name") or "").strip().casefold() == "loop"
+        for m in arr_markers
+    )
+    has_other_marker = any(
+        str(m.get("name") or "").strip().casefold() != "loop"
+        for m in arr_markers
+    )
+    if not (has_loop_at_0 and has_other_marker):
+        return data
+
+    ver_str = info.get("fl_version") or ""
+    ver = tuple(int(v) for v in re.findall(r"\d+", ver_str)[:3])
+    unicode_str = ver >= (11, 5)
+    events = list(flp_parser._iter_raw_events(memoryview(data)[22:]))
+    has_arr = any(k == 99 for k, _, _ in events)
+    cur_arr: int | None = None if has_arr else 0
+    in_pattern = False
+    groups: list[tuple[int, int]] = []
+    group_open = False
+    for i, (key, payload, _raw) in enumerate(events):
+        if group_open:
+            if key not in _MARKER_GROUP_BOUNDARY:
+                groups[-1] = (groups[-1][0], i + 1)
+                continue
+            group_open = False
+        if key == 99:
+            cur_arr = int.from_bytes(payload, "little")
+            in_pattern = False
+            continue
+        if key == 65:
+            in_pattern = True
+        elif key in _PATTERN_CONTEXT_END:
+            in_pattern = False
+        if cur_arr == 0 and key in (103, 204, 236):
+            cur_arr = None
+        if cur_arr == 0 and key == 148 and not in_pattern:
+            groups.append((i, i + 1))
+            group_open = True
+
+    drop_indices: set[int] = set()
+    for start, end in groups:
+        raw_pos = int.from_bytes(events[start][1], "little")
+        ticks = raw_pos & 0x00FFFFFF
+        if ticks != 0:
+            continue
+        name = ""
+        for j in range(start + 1, end):
+            if events[j][0] == 205:
+                name = flp_parser._string(events[j][1], unicode_str)
+                break
+        if name.strip().casefold() == "loop":
+            drop_indices.update(range(start, end))
+
+    if not drop_indices:
+        return data
+    body = b"".join(bytes(ev[2]) for i, ev in enumerate(events) if i not in drop_indices)
+    rebuilt = data[:18] + struct.pack("<I", len(body)) + body
+    checked = flp_parser._inspect(rebuilt)
+    if not checked.get("ok") or checked.get("warnings"):
+        return data
+    return rebuilt
+
+
+def _maybe_strip_stale_loop_marker(ops: list[dict[str, Any]], data: bytes) -> bytes:
+    """Strip a stale bar-1 'Loop' marker when queued `add_markers` places a non-Loop bar-1 marker."""
+    new_bar1_non_loop = False
+    explicit_loop = False
+    for entry in ops:
+        if entry.get("op") != "add_markers":
+            continue
+        for m in (entry.get("payload") or {}).get("markers") or ():
+            if not isinstance(m, dict):
+                continue
+            name_low = str(m.get("name") or "").strip().casefold()
+            is_bar1 = m.get("position_ticks") == 0 or (
+                isinstance(m.get("bar"), (int, float)) and abs(float(m["bar"]) - 1.0) < 1e-6
+            )
+            if name_low == "loop":
+                explicit_loop = True
+            elif is_bar1 and name_low:
+                new_bar1_non_loop = True
+    if new_bar1_non_loop and not explicit_loop:
+        return _strip_stale_loop_marker(data)
+    return data
 
 
 # ---------------------------------------------------------------------------
@@ -684,10 +865,10 @@ def extract_audio_structure(
 
 def _template_to_blueprint(template_name: str, *, bpm: float, beats_per_bar: float) -> dict[str, Any]:
     key = str(template_name or "").strip().lower()
-    if key not in ARRANGEMENT_TEMPLATES:
-        available = ", ".join(sorted(ARRANGEMENT_TEMPLATES))
+    if key not in ALL_ARRANGEMENT_TEMPLATES:
+        available = ", ".join(sorted(ALL_ARRANGEMENT_TEMPLATES))
         raise ValueError(f"Unknown arrangement template {template_name!r}; choose from: {available}")
-    raw = copy.deepcopy(ARRANGEMENT_TEMPLATES[key])
+    raw = copy.deepcopy(ALL_ARRANGEMENT_TEMPLATES[key])
     cursor = 1
     sections: list[dict[str, Any]] = []
     ref_points: list[dict[str, Any]] = []
@@ -704,7 +885,6 @@ def _template_to_blueprint(template_name: str, *, bpm: float, beats_per_bar: flo
             "energy_target": e_target,
             "energy_lufs": lufs,
             "active_roles": list(item["active_roles"]),
-            "active_roles_hint": list(item["active_roles"]),
             "transition_in": item.get("transition_in"),
             "filter_sweep": bool(item.get("filter_sweep", False)),
         }
@@ -780,7 +960,6 @@ def _normalize_blueprint(blueprint: dict[str, Any], *, bpm: float, beats_per_bar
             "energy_target": energy_target,
             "energy_lufs": energy_lufs,
             "active_roles": active_roles,
-            "active_roles_hint": list(active_roles),
             "transition_in": transition_in,
             "filter_sweep": filter_sweep,
         })
@@ -1062,7 +1241,7 @@ def _apply_section_lift(
     ticks_per_bar: float,
 ) -> list[dict[str, Any]]:
     """Apply genuine Chorus / Final Chorus / Drop register & energy lift (>= +2 st top-voice lift)."""
-    if not notes or energy_target < 0.85 or not _HIGH_ENERGY_SECTION_RE.search(section_name):
+    if not notes or energy_target < 0.85 or not _is_high_energy_section(section_name):
         return notes
 
     is_peak = bool(_PEAK_SECTION_RE.search(section_name)) or energy_target >= 0.99
@@ -1619,7 +1798,7 @@ def arrange_song_from_blueprint(
                 for i, sec in enumerate(bp_sections):
                     if i == 0 or sec["start_bar"] < 2:
                         continue
-                    is_drop = bool(_HIGH_ENERGY_SECTION_RE.search(sec["name"]))
+                    is_drop = _is_high_energy_section(sec["name"])
                     wants_fill = sec.get("transition_in") in ("fill", "impact") or is_drop
                     if wants_fill:
                         fb = float(sec["start_bar"] - 1)
@@ -1630,6 +1809,15 @@ def arrange_song_from_blueprint(
         else:
             warnings.append("No drum channels detected in project; skipped 1-bar drum transition fills.")
     fill_bar_set = set(normal_fill_bars) | set(pre_drop_fill_bars)
+
+    # Alias polyphonic "pad" channels to fulfill ("pad", "chords") when no dedicated "chords" channel exists.
+    has_chords_channel = any(src["role"] == "chords" for src in sources.values())
+    channel_role_sets: dict[int, set[str]] = {}
+    for ch_idx, src in sources.items():
+        r_set = {src["role"]}
+        if not has_chords_channel and src["role"] == "pad" and _is_polyphonic_notes(src["notes"]):
+            r_set.add("chords")
+        channel_role_sets[ch_idx] = r_set
 
     # Plan section patterns & Playlist placements (preserving all original patterns!).
     new_patterns: list[dict[str, Any]] = []
@@ -1648,7 +1836,7 @@ def arrange_song_from_blueprint(
         next_sec = bp_sections[sec_idx + 1] if sec_idx + 1 < len(bp_sections) else None
         has_pre_drop_cutout = bool(
             next_sec is not None
-            and _HIGH_ENERGY_SECTION_RE.search(next_sec["name"])
+            and _is_high_energy_section(next_sec["name"])
             and sec_bars > cutout_unit_bars + 1e-6
         )
         if has_pre_drop_cutout:
@@ -1657,7 +1845,7 @@ def arrange_song_from_blueprint(
         active_chs = [
             ch_idx for ch_idx in ordered_channels
             if ch_idx in ch_to_lane and (
-                sources[ch_idx]["role"] in expanded
+                bool(channel_role_sets[ch_idx] & expanded)
                 or (sources[ch_idx]["role"] == "other" and (sec_density >= 0.55 or sec_energy >= 0.55))
             )
         ]
@@ -1684,8 +1872,8 @@ def arrange_song_from_blueprint(
             )
             if replaced_by_fill:
                 effective_bars = sec_bars - 1.0
-            elif has_pre_drop_cutout:
-                # 1-beat pre-drop silence cutout before Drop / Chorus / Hook!
+            elif has_pre_drop_cutout and src["role"] != "vocal":
+                # 1-beat pre-drop silence cutout before Drop / Chorus / Hook (exempt vocal pickup phrases!)
                 effective_bars = sec_bars - cutout_unit_bars
             if effective_bars <= 1e-6:
                 continue
@@ -1823,20 +2011,38 @@ def arrange_song_from_blueprint(
     if include_transitions:
         for i, sec in enumerate(bp_sections):
             t_in = sec.get("transition_in")
+            next_sec = bp_sections[i + 1] if i + 1 < len(bp_sections) else None
             if i > 0:
                 prev = bp_sections[i - 1]
+                # Never stack two back-to-back risers across Verse -> Pre-Chorus/Pre-Hook -> Chorus/Hook:
+                # a Build/Pre-Chorus/Pre-Hook preceding a Drop/Chorus/Hook builds *out of* itself into the Drop,
+                # NOT *into* itself from the preceding Verse!
+                is_build_before_drop = bool(
+                    _BUILD_SECTION_RE.search(sec["name"])
+                    and next_sec is not None
+                    and (_is_high_energy_section(next_sec["name"]) or next_sec.get("transition_in") == "impact")
+                )
                 wants_riser = (
-                    t_in == "riser"
+                    (t_in == "riser" and not is_build_before_drop)
                     or (
                         t_in == "impact"
                         and (prev.get("filter_sweep") or bool(_BUILD_SECTION_RE.search(prev["name"])))
                     )
                 )
                 if wants_riser and prev["bars"] >= 1:
-                    r_len = min(4.0, float(prev["bars"]))
-                    r_start = float(sec["start_bar"]) - r_len
-                    if r_start >= 1.0:
-                        riser_spots.append((r_start, r_len))
+                    r_span = min(4.0, float(prev["bars"]))
+                    r_start = float(sec["start_bar"]) - r_span
+                    # Shorten pre-drop FX risers by cutout_unit_bars (e.g. 4.0 -> 3.75 bars) so beat 4 is genuinely silent!
+                    if _is_high_energy_section(sec["name"]) and r_span > cutout_unit_bars + 0.25:
+                        r_len = round(r_span - cutout_unit_bars, 4)
+                    else:
+                        r_len = round(r_span, 4)
+                    if r_start >= 1.0 and r_len >= 0.25:
+                        # Avoid back-to-back stacked risers in custom blueprints: prefer the drop riser.
+                        if riser_spots and abs((riser_spots[-1][0] + riser_spots[-1][1]) - r_start) < 0.35:
+                            riser_spots[-1] = (r_start, r_len)
+                        else:
+                            riser_spots.append((r_start, r_len))
             if t_in == "impact":
                 impact_spots.append((float(sec["start_bar"]), min(2.0, float(sec["bars"]))))
 
@@ -1881,6 +2087,7 @@ def arrange_song_from_blueprint(
                         "kind": "audio_clip",
                         "sample_path": riser_wavs[r_bars],
                         "mixer_track": fx_mixer,
+                        "volume": _FX_CLIP_VOLUME,
                         "color": "cyan",
                     })
                     riser_ch_by_len[r_bars] = riser_ch_idx
@@ -1902,6 +2109,7 @@ def arrange_song_from_blueprint(
                     "kind": "audio_clip",
                     "sample_path": synth_wavs["impact"],
                     "mixer_track": fx_mixer,
+                    "volume": _FX_CLIP_VOLUME,
                     "color": "red",
                 })
                 for imp_start, imp_len in impact_spots:
@@ -1922,12 +2130,22 @@ def arrange_song_from_blueprint(
         next_lane += 1
 
         # Choose a sensible typed target if this build supports ev 227 parameter linking.
+        # Target pad/chords/arp/lead first; NEVER auto-target role=="vocal" for lowpass filter sweeps!
         auto_target: dict[str, Any] | None = None
         if target_supported:
-            target_ch = next(
-                (ch for ch in ordered_channels if sources[ch]["role"] in _MELODIC_ROLES),
-                ordered_channels[0] if ordered_channels else None,
-            )
+            target_ch: int | None = None
+            for pref_role in ("pad", "chords", "arp", "lead"):
+                target_ch = next(
+                    (ch for ch in ordered_channels if sources[ch]["role"] == pref_role),
+                    None,
+                )
+                if target_ch is not None:
+                    break
+            if target_ch is None:
+                target_ch = next(
+                    (ch for ch in ordered_channels if sources[ch]["role"] != "vocal"),
+                    None,
+                )
             if target_ch is not None:
                 auto_target = {"kind": "channel_cutoff", "channel": target_ch}
             else:
@@ -2014,7 +2232,7 @@ def arrange_song_from_blueprint(
             mgr.queue(tx_id, "add_markers", markers=markers)
         if track_names:
             mgr.queue(tx_id, "set_track_names", track_names=track_names)
-        preview = mgr.preview(tx_id)
+        raw_preview = mgr.preview(tx_id)
     except Exception:
         try:
             mgr.abort(tx_id)
@@ -2022,12 +2240,25 @@ def arrange_song_from_blueprint(
             pass
         raise
 
+    raw_diff = raw_preview.get("diff") if isinstance(raw_preview, dict) else None
+    preview: dict[str, Any] = {
+        "ok": bool(raw_preview.get("ok")) if isinstance(raw_preview, dict) else False,
+        "tx_id": tx_id,
+        "bytes": raw_preview.get("bytes") if isinstance(raw_preview, dict) else None,
+        "op_count": len(raw_preview.get("ops") or ()) if isinstance(raw_preview, dict) else 0,
+        "verified": raw_preview.get("verified") if isinstance(raw_preview, dict) else None,
+        "diff": summarize_diff(raw_diff) if isinstance(raw_diff, dict) else raw_diff,
+        "base_changed_on_disk": bool(raw_preview.get("base_changed_on_disk", False)) if isinstance(raw_preview, dict) else False,
+    }
+
     committed = False
     commit_res: dict[str, Any] | None = None
     if commit:
         check_fn, reopen_fn = _commit_helpers(reopen)
         commit_res = mgr.commit(tx_id, check_changed_fn=check_fn, reopen_fn=reopen_fn)
         committed = bool(commit_res.get("ok"))
+        if committed and isinstance(commit_res.get("diff"), dict):
+            commit_res = {**commit_res, "diff": summarize_diff(commit_res["diff"])}
         if not committed:
             warnings.append(f"Transaction commit did not complete: {commit_res.get('error')}")
 
@@ -2065,14 +2296,20 @@ def arrange_song_from_blueprint(
         "axis_unit": "bar",
     }
 
+    compact_bp = {k: v for k, v in bp.items() if k != "energy_curve"}
+    compact_roles = {
+        k: {rk: rv for rk, rv in v.items() if rk in ("name", "role", "confidence", "mixer_track")}
+        for k, v in inferred_roles.items()
+    }
+
     return {
         "ok": True,
         "tx_id": tx_id,
         "committed": committed,
         "project_path": str(proj_path),
-        "blueprint": bp,
+        "blueprint": compact_bp,
         "planned_energy_curve": planned_energy_curve,
-        "channel_roles": inferred_roles,
+        "channel_roles": compact_roles,
         "summary": {
             "sections": len(bp_sections),
             "total_bars": bp["total_bars"],
@@ -2094,7 +2331,9 @@ def arrange_song_from_blueprint(
 
 
 __all__ = [
+    "ALL_ARRANGEMENT_TEMPLATES",
     "ARRANGEMENT_TEMPLATES",
+    "EXTRA_ARRANGEMENT_TEMPLATES",
     "arrange_song_from_blueprint",
     "extract_audio_structure",
 ]
