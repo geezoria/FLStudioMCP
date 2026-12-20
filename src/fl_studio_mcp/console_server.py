@@ -456,6 +456,19 @@ def _is_opt_clean_str(val: Any) -> bool:
     )
 
 
+_SAFE_SNAPSHOT_ID_RE = re.compile(r"\A[A-Za-z0-9._-]{1,128}\Z")
+
+
+def _is_opt_safe_snapshot_id(val: Any) -> bool:
+    if val is None:
+        return True
+    if not isinstance(val, str):
+        return False
+    if val in (".", "..") or ".." in val or "/" in val or "\\" in val:
+        return False
+    return bool(_SAFE_SNAPSHOT_ID_RE.fullmatch(val))
+
+
 def _is_strict_int(val: Any) -> bool:
     return isinstance(val, int) and not isinstance(val, bool)
 
@@ -612,7 +625,7 @@ def _validate_and_sanitize_action(
             if int_key in flat_args and not _is_strict_int(flat_args[int_key]):
                 return None
         for snap_key in ("snapshot_a", "snapshot_b"):
-            if snap_key in flat_args and not _is_opt_clean_str(flat_args[snap_key]):
+            if snap_key in flat_args and not _is_opt_safe_snapshot_id(flat_args[snap_key]):
                 return None
         if "lock_groups" in flat_args and flat_args["lock_groups"] is not None:
             lg = flat_args["lock_groups"]
@@ -1717,10 +1730,15 @@ class _ConsoleRequestHandler(http.server.BaseHTTPRequestHandler):
         if not self._validate_token():
             return
 
-        transfer_encoding = (self.headers.get("Transfer-Encoding") or "").strip().casefold()
-        if transfer_encoding and transfer_encoding != "identity":
+        te_headers = self.headers.get_all("Transfer-Encoding") or []
+        if len(te_headers) > 1:
             self._send_json(400, {"ok": False, "error": "chunked_encoding_not_supported"}, close_after=True)
             return
+        if te_headers:
+            te_tokens = [tok.strip().casefold() for tok in te_headers[0].split(",")]
+            if any(tok and tok != "identity" for tok in te_tokens):
+                self._send_json(400, {"ok": False, "error": "chunked_encoding_not_supported"}, close_after=True)
+                return
 
         raw_lengths = self.headers.get_all("Content-Length") or []
         if not raw_lengths:
@@ -2489,9 +2507,13 @@ class ConsoleServer:
                         discard_others=discard_others,
                         flp_path=flp_path,
                     )
-                    bridge_errors = res.get("bridge_errors") or []
-                    out = {**res, "ok": True, "fl_applied": bridge is not None and not bridge_errors}
+                    bridge_errors = list(res.get("bridge_errors") or [])
+                    fl_applied = bool(res.get("applied")) and not bridge_errors
+                    out = {**res, "ok": True, "fl_applied": fl_applied, "bridge_errors": bridge_errors}
                     if bridge is None:
+                        if not bridge_errors:
+                            bridge_errors.append("FL Studio bridge offline")
+                            out["bridge_errors"] = bridge_errors
                         out["hint"] = (
                             "The take is resolved in the takes store, but FL Studio's bridge isn't available, so "
                             "nothing changed in FL."
@@ -2501,14 +2523,22 @@ class ConsoleServer:
                             "The take is kept, but FL Studio did not apply it. Check fl_ping, then "
                             "select the pattern or restore the snapshot by hand."
                         )
+                    elif not fl_applied:
+                        out["hint"] = (
+                            "The take is kept in the takes store, but had no live FL pattern/snapshot target to apply."
+                        )
                     out["takes"] = _normalize_console_takes_readonly(store.console_takes_payload())
                     self._record_console_action(flat_name, flat_args, result=out, ok=True)
                     return out
 
                 res = store.discard_take(take_id, call_bridge=bridge)
-                bridge_errors = res.get("bridge_errors") or []
-                out = {**res, "ok": True, "fl_applied": bridge is not None and not bridge_errors}
+                bridge_errors = list(res.get("bridge_errors") or [])
+                fl_applied = (res.get("cleared_pattern") is not None) and not bridge_errors
+                out = {**res, "ok": True, "fl_applied": fl_applied, "bridge_errors": bridge_errors}
                 if bridge is None:
+                    if not bridge_errors:
+                        bridge_errors.append("FL Studio bridge offline")
+                        out["bridge_errors"] = bridge_errors
                     out["hint"] = (
                         "The take is resolved in the takes store, but FL Studio's bridge isn't available, so "
                         "nothing changed in FL."
@@ -2517,6 +2547,10 @@ class ConsoleServer:
                     out["hint"] = (
                         "The take is discarded, but FL Studio did not clear its pattern. Check "
                         "fl_ping, then clear the pattern by hand."
+                    )
+                elif not fl_applied:
+                    out["hint"] = (
+                        "The take is discarded in the takes store, but had no live FL pattern to clear."
                     )
                 out["takes"] = _normalize_console_takes_readonly(store.console_takes_payload())
                 self._record_console_action(flat_name, flat_args, result=out, ok=True)

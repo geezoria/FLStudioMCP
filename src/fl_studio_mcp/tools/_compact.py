@@ -864,9 +864,10 @@ def _resolve_friendly_names(
     spec: ToolSpec,
     call_args: dict[str, Any],
     int_params: set[str],
+    valid_params: set[str] | None = None,
 ) -> dict[str, Any]:
     """Resolve friendly track/channel names ('Master' -> 0, or live exact match) or raise crisp ValueError."""
-    if not call_args or not int_params:
+    if not call_args:
         return call_args
     tool_low = spec.name.casefold()
     is_mixer_tool = _is_mixer_track_tool(spec.name)
@@ -874,16 +875,31 @@ def _resolve_friendly_names(
     is_plugin_tool = tool_low.startswith("plugin_")
     plugin_loc = str(call_args.get("location") or "").strip().casefold() if is_plugin_tool else ""
     plugin_slot = call_args.get("slot") if is_plugin_tool else None
+    has_mixer_slot = (
+        (isinstance(plugin_slot, int) and not isinstance(plugin_slot, bool) and plugin_slot >= 0)
+        or (
+            isinstance(plugin_slot, str)
+            and _is_int_string(plugin_slot.strip())
+            and int(plugin_slot.strip()) >= 0
+        )
+    )
+    if valid_params is None:
+        try:
+            eff_valid_params: set[str] = set(inspect.signature(spec.fn).parameters)
+        except (TypeError, ValueError):
+            eff_valid_params = set()
+    else:
+        eff_valid_params = valid_params
+    can_auto_set_mixer_loc = is_plugin_tool and not plugin_loc and "location" in eff_valid_params
     out = dict(call_args)
+    auto_set_mixer_loc = False
     for pname, raw_val in list(out.items()):
         if pname not in int_params or not isinstance(raw_val, str):
             continue
         plugin_idx_mixer = False
         plugin_idx_channel = False
         if is_plugin_tool and pname == "index":
-            if plugin_loc == "mixer" or (
-                not plugin_loc and isinstance(plugin_slot, int) and not isinstance(plugin_slot, bool) and plugin_slot >= 0
-            ):
+            if plugin_loc == "mixer" or (not plugin_loc and has_mixer_slot):
                 plugin_idx_mixer = True
             elif plugin_loc == "channel" or tool_low == "plugin_fpc_pads" or not plugin_loc:
                 plugin_idx_channel = True
@@ -901,14 +917,20 @@ def _resolve_friendly_names(
             continue
         stripped = raw_val.strip()
         if _is_int_string(stripped):
+            if plugin_idx_mixer and can_auto_set_mixer_loc:
+                auto_set_mixer_loc = True
             continue
         if is_mixer_param and stripped.casefold() == "master":
             out[pname] = 0
+            if plugin_idx_mixer and can_auto_set_mixer_loc:
+                auto_set_mixer_loc = True
             continue
         kind = "mixer" if is_mixer_param else "channel"
         resolved = _resolve_live_name_index(kind, stripped)
         if resolved is not None:
             out[pname] = resolved
+            if plugin_idx_mixer and can_auto_set_mixer_loc:
+                auto_set_mixer_loc = True
             continue
         if is_mixer_param:
             raise ValueError(
@@ -919,6 +941,11 @@ def _resolve_friendly_names(
             f"{pname} {raw_val!r} must be an integer channel index (0-based); "
             "call fl_channels(action='all') or fl_project(action='snapshot') to see channel indices."
         )
+    if (
+        can_auto_set_mixer_loc
+        and (auto_set_mixer_loc or (has_mixer_slot and "index" in out and out["index"] is not None))
+    ):
+        out["location"] = "mixer"
     return out
 
 
@@ -1274,10 +1301,21 @@ def _make_router(
                 journal.record(spec.name, call_args, ok=False, error=err_msg)
             raise ToolError(err_msg)
         int_params = int_params_cache[spec.name]
-        if int_params and any(isinstance(call_args.get(p), str) for p in int_params):
+        needs_friendly_names = bool(int_params) and any(isinstance(call_args.get(p), str) for p in int_params)
+        needs_plugin_mixer_loc = (
+            spec.name.casefold().startswith("plugin_")
+            and "index" in call_args
+            and call_args.get("index") is not None
+            and "location" in valid_params
+            and not str(call_args.get("location") or "").strip()
+            and isinstance(call_args.get("slot"), int)
+            and not isinstance(call_args.get("slot"), bool)
+            and call_args["slot"] >= 0
+        )
+        if needs_friendly_names:
             try:
                 call_args = await to_thread.run_sync(
-                    lambda: _resolve_friendly_names(spec, call_args, int_params)
+                    lambda: _resolve_friendly_names(spec, call_args, int_params, valid_params=valid_params)
                 )
             except ValueError as exc:
                 expected_line = format_expected_args(rdef.name, resolved_action, spec)
@@ -1285,6 +1323,8 @@ def _make_router(
                 if journal is not None:
                     journal.record(spec.name, call_args, ok=False, error=err_msg)
                 raise ToolError(err_msg) from exc
+        elif needs_plugin_mixer_loc:
+            call_args = {**call_args, "location": "mixer"}
         is_async = (
             tool_obj.is_async
             or inspect.iscoroutinefunction(spec.wrapped)

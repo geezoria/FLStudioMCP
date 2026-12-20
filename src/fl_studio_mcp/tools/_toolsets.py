@@ -109,7 +109,7 @@ _ALPHA_NUM_RE = re.compile(r"^([a-z]{2,})(\d+)$")
 _STOPWORDS = frozenset({
     "a", "an", "the", "my", "your", "our", "their", "this", "that", "these", "those",
     "to", "for", "in", "on", "of", "with", "and", "or", "by", "from", "into", "onto",
-    "at", "as", "is", "are", "was", "were", "be", "been", "being",
+    "at", "as", "is", "are", "was", "were", "be", "been", "being", "if",
     "it", "its", "me", "i", "we", "you", "they", "them",
     "how", "can", "could", "should", "would", "will", "do", "does", "did", "want", "need",
     "make", "change", "add", "get", "put", "give", "use", "using", "run", "set", "check",
@@ -267,7 +267,6 @@ _PRODUCER_SYNONYMS: dict[str, tuple[str, ...]] = {
     "harmony": ("companion", "chord", "harmonizer", "script"),
     "pocket": ("vocal", "balance", "converge", "groove"),
     "verse": ("arrange", "section", "structure", "tx"),
-    "bridge": ("arrange", "section", "structure", "tx"),
     "structure": ("structure", "section", "arrange", "blueprint"),
     "arrange": ("arrange", "section", "structure", "placement", "flp"),
     "copy": ("duplicate", "clone", "section", "note"),
@@ -325,6 +324,18 @@ _PRODUCER_SYNONYMS: dict[str, tuple[str, ...]] = {
     "compliance": ("delivery", "loudness", "lufs", "streaming", "clip"),
     "broadcast": ("delivery", "loudness", "lufs", "streaming"),
     "tidal": ("delivery", "loudness", "lufs", "streaming"),
+    "connected": ("ping", "bridge", "status", "health", "online"),
+    "connection": ("ping", "bridge", "status", "health", "online"),
+    "online": ("ping", "bridge", "status", "health", "connected"),
+    "alive": ("ping", "bridge", "status", "health", "connected"),
+    "reachable": ("ping", "bridge", "status", "health", "connected"),
+    "health": ("ping", "bridge", "status", "connected"),
+    "split": ("separate", "stem", "isolate"),
+    "stereo": ("stereo", "separation", "width", "wide", "mono", "pan"),
+    "wide": ("stereo", "separation", "width", "wider"),
+    "shaper": ("stereo", "separation", "shape", "sound"),
+    "choke": ("cut", "kit", "hihat", "drum", "channel"),
+    "cut group": ("choke", "kit", "hihat", "drum", "channel"),
 }
 
 # Extra flagship literal slugs indexed directly into key tools' searchable corpus.
@@ -375,6 +386,23 @@ _DELIVERY_CHECK_TERMS = frozenset({
     "clip", "check", "ready", "release", "delivery", "compliance",
 })
 _ANALYZE_GATE_TERMS = frozenset({"detect", "analyze", "analyse", "find", "key"})
+_FL_BRIDGE_CONTEXT_TERMS = frozenset({
+    "fl", "studio", "midi", "fix", "broken", "install", "setup", "doctor",
+    "script", "reconnect", "offline", "connect", "connected", "connection",
+    "ping", "port", "loopmidi", "repair", "troubleshoot",
+})
+_SONG_BRIDGE_CONTEXT_TERMS = frozenset({
+    "verse", "chorus", "intro", "outro", "section", "arrange", "structure",
+    "drop", "hook", "prechorus", "bar", "bars",
+})
+_STEM_SPLIT_TARGET_TERMS = frozenset({
+    "song", "track", "audio", "vocal", "drum", "bass", "stem",
+    "instrumental", "music", "acapella", "guitar", "piano",
+})
+_CHORD_AUDIO_CONTEXT_TERMS = frozenset({
+    "audio", "song", "wav", "mp3", "flac", "ogg", "stem", "sample",
+    "recording", "extract", "transcribe", "detect",
+})
 
 # Curated intent boosts: word-boundary triggers -> boosted canonical tools.
 _INTENT_BOOSTS: tuple[tuple[tuple[str, ...], dict[str, float]], ...] = (
@@ -457,6 +485,7 @@ _INTENT_BOOSTS: tuple[tuple[tuple[str, ...], dict[str, float]], ...] = (
             "mixer_diagnose": 16.5,
             "mixer_critique_mix": 12.5,
             "audio_musical_critique": 11.0,
+            "mixer_auto_unmask": 11.0,
             "mixer_auto_fix": 10.0,
             "mixer_apply_intent": 9.0,
             "mixer_gain_stage": 8.5,
@@ -507,7 +536,7 @@ _INTENT_BOOSTS: tuple[tuple[tuple[str, ...], dict[str, float]], ...] = (
         {"gen_compose_companion": 15.5, "fl_script_generate": 10.5, "gen_compose_variations": 9.5},
     ),
     (
-        ("verse", "bridge", "intro", "outro", "structure", "arrange"),
+        ("verse", "intro", "outro", "structure", "arrange"),
         {
             "project_arrange_song": 15.0,
             "audio_extract_structure": 12.5,
@@ -696,6 +725,23 @@ _INTENT_BOOSTS: tuple[tuple[tuple[str, ...], dict[str, float]], ...] = (
         ("transpose",),
         {"piano_roll_transpose": 20.0, "project_tx_queue": 14.0, "channel_set_pitch": 10.0},
     ),
+    (
+        ("connected", "connection", "online", "alive", "reachable", "health"),
+        {"fl_ping": 26.0, "fl_bridge_info": 14.0, "fl_reconnect": 12.0},
+    ),
+    (
+        ("stereo", "stereo width", "wider", "width"),
+        {"mixer_set_stereo_separation": 18.0, "mixer_apply_intent": 9.0, "plugin_shape_sound": 8.0},
+    ),
+    (
+        ("choke", "cut group", "cut self", "cut_self"),
+        {
+            "audio_build_kit": 28.0,
+            "channel_cut_group": 28.0,
+            "gen_emit_drum_pattern_notes": 12.0,
+            "project_flp_sketch_beat": 9.0,
+        },
+    ),
 )
 
 _AUTOMATION_EXEMPT_TERMS = frozenset({
@@ -711,7 +757,8 @@ _META_PENALIZED_TOOLS = frozenset({
 _META_EXEMPT_TERMS = frozenset({
     "setup", "install", "repair", "doctor", "bridge", "ping", "raw", "batch",
     "introspect", "benchmark", "flbench", "toolset", "toolsets", "catalog",
-    "troubleshoot", "reconnect",
+    "troubleshoot", "reconnect", "connected", "connection", "online", "alive",
+    "reachable", "health",
 })
 
 
@@ -1133,12 +1180,69 @@ class _SearchIndex:
 
         intent_boosts: dict[str, float] = {}
         has_analyze_gate = bool(q_match_set & _ANALYZE_GATE_TERMS)
+        has_chord_audio_copy = ("chord" in q_match_set) and bool(q_match_set & _CHORD_AUDIO_CONTEXT_TERMS)
         for triggers, boosts in _INTENT_BOOSTS:
             if triggers == ("bpm", "tempo") and has_analyze_gate:
+                continue
+            if triggers == ("copy", "duplicate") and has_chord_audio_copy:
                 continue
             if any(self._phrase_matches(trig, corrected_phrase, q_match_set) for trig in triggers):
                 for tname, weight in boosts.items():
                     intent_boosts[tname] = intent_boosts.get(tname, 0.0) + weight
+
+        # Contextual Round-3 intent boosts (disambiguation & co-occurrence precision)
+        if "running" in q_match_set and (q_match_set & {"fl", "studio", "bridge"}) and "job" not in q_match_set:
+            intent_boosts["fl_ping"] = intent_boosts.get("fl_ping", 0.0) + 26.0
+            intent_boosts["fl_bridge_info"] = intent_boosts.get("fl_bridge_info", 0.0) + 12.0
+
+        if (
+            (q_match_set & {"split", "splitting", "separate", "isolate"})
+            and (q_match_set & _STEM_SPLIT_TARGET_TERMS)
+            and not (q_match_set & {"chord", "structure", "groove"})
+        ):
+            intent_boosts["audio_separate_stems"] = intent_boosts.get("audio_separate_stems", 0.0) + 30.0
+            intent_boosts["audio_remix_to_flp"] = intent_boosts.get("audio_remix_to_flp", 0.0) + 10.0
+
+        if "bridge" in q_match_set:
+            is_fl_bridge = bool(q_match_set & _FL_BRIDGE_CONTEXT_TERMS) and not bool(
+                q_match_set & _SONG_BRIDGE_CONTEXT_TERMS
+            )
+            if is_fl_bridge:
+                intent_boosts["fl_setup"] = intent_boosts.get("fl_setup", 0.0) + 32.0
+                intent_boosts["fl_reconnect"] = intent_boosts.get("fl_reconnect", 0.0) + 22.0
+                intent_boosts["fl_ping"] = intent_boosts.get("fl_ping", 0.0) + 16.0
+                intent_boosts["fl_bridge_info"] = intent_boosts.get("fl_bridge_info", 0.0) + 14.0
+                for s in ("setup", "repair", "doctor", "reconnect", "midi"):
+                    if s not in seen_primary:
+                        expanded_tokens.add(s)
+            else:
+                intent_boosts["project_arrange_song"] = intent_boosts.get("project_arrange_song", 0.0) + 16.0
+                intent_boosts["audio_extract_structure"] = intent_boosts.get("audio_extract_structure", 0.0) + 12.5
+                intent_boosts["project_flp_arrange"] = intent_boosts.get("project_flp_arrange", 0.0) + 12.0
+                intent_boosts["project_tx_queue"] = intent_boosts.get("project_tx_queue", 0.0) + 11.0
+                for s in ("arrange", "section", "structure", "tx"):
+                    if s not in seen_primary:
+                        expanded_tokens.add(s)
+
+        if (q_match_set & {"stereo", "wide", "width", "wider"}) and (
+            q_match_set & {"width", "wide", "wider", "shaper", "mono", "separation"}
+        ):
+            intent_boosts["mixer_set_stereo_separation"] = (
+                intent_boosts.get("mixer_set_stereo_separation", 0.0) + 14.0
+            )
+
+        if (q_match_set & {"mud", "muddy", "clash", "mask", "unmask"}) and (
+            "between" in q_match_set
+            or bool(q_match_set & {"clash", "mask", "unmask"})
+            or len(q_match_set & {"bass", "kick", "vocal", "lead", "synth", "guitar", "piano", "pad", "808"}) >= 2
+        ):
+            intent_boosts["mixer_auto_unmask"] = intent_boosts.get("mixer_auto_unmask", 0.0) + 22.0
+            intent_boosts["mixer_compare_masking"] = intent_boosts.get("mixer_compare_masking", 0.0) + 12.0
+
+        if has_chord_audio_copy:
+            intent_boosts["audio_transcribe_chords"] = (
+                intent_boosts.get("audio_transcribe_chords", 0.0) + 28.0
+            )
 
         # Contextual Round-2 intent boosts (co-occurrence precision without breaking single-word queries)
         if q_match_set & _STREAMING_DELIVERY_TERMS:

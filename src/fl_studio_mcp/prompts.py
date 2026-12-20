@@ -42,6 +42,57 @@ DRUM_GENRES = ("trap", "house", "boom_bap", "drum_and_bass", "techno", "drill", 
 KIT_STYLES = ("trap", "dark_trap", "house", "dnb", "boom_bap", "rnb", "pop", "techno")
 VOCAL_STYLES = ("modern_pop", "rap_dry", "airy_rnb", "radio_podcast", "aggressive_trap")
 
+_SKETCH_STYLES: frozenset[str] = frozenset({
+    "dark_trap", "uk_drill", "trap", "boom_bap", "house", "dnb",
+})
+_GENRE_TO_SKETCH_STYLE: dict[str, str] = {
+    "dark_trap": "dark_trap",
+    "darktrap": "dark_trap",
+    "dark": "dark_trap",
+    "dubstep": "dark_trap",
+    "trap": "trap",
+    "drill": "uk_drill",
+    "uk_drill": "uk_drill",
+    "ukdrill": "uk_drill",
+    "boom_bap": "boom_bap",
+    "boombap": "boom_bap",
+    "hip_hop": "boom_bap",
+    "hiphop": "boom_bap",
+    "lofi": "boom_bap",
+    "lo_fi": "boom_bap",
+    "rnb": "boom_bap",
+    "r_and_b": "boom_bap",
+    "house": "house",
+    "deep_house": "house",
+    "tech_house": "house",
+    "techno": "house",
+    "pop": "house",
+    "reggaeton": "house",
+    "afrobeats": "house",
+    "uk_garage": "house",
+    "garage": "house",
+    "edm": "house",
+    "dnb": "dnb",
+    "drum_and_bass": "dnb",
+    "drum_n_bass": "dnb",
+    "jungle": "dnb",
+    "breakbeat": "dnb",
+    "liquid": "dnb",
+    "neurofunk": "dnb",
+}
+
+
+def _sketch_style_for_genre(genre: str) -> str:
+    """Map any `make_beat` genre or alias to a valid `flp_sketch_beat` style."""
+    norm = "_".join(
+        part for part in (genre or "").strip().lower().replace("-", "_").replace(" ", "_").split("_") if part
+    )
+    if norm in _GENRE_TO_SKETCH_STYLE:
+        return _GENRE_TO_SKETCH_STYLE[norm]
+    if norm in _SKETCH_STYLES:
+        return norm
+    return "dark_trap"
+
 # Per-prompt choices for arguments whose meaning depends on the prompt ("style" is a vocal style
 # in vocal_production but a kit style in build_kit_workflow). Everything else falls back to _COMMON.
 _PER_PROMPT: dict[str, dict[str, tuple[str, ...]]] = {
@@ -100,6 +151,7 @@ def register(mcp: MCPServer) -> None:
         bars: Annotated[str, Field(description="Desired loop length in bars (e.g. '4', '8').")],
     ) -> str:
         """Build and verify a drum groove for a genre, tempo and loop length."""
+        sketch_style = _sketch_style_for_genre(genre)
         return _START + dedent(f"""\
             Make a {genre} beat at {bpm} BPM for {bars} bars.
 
@@ -129,7 +181,7 @@ def register(mcp: MCPServer) -> None:
                `fl_transport(action="set_loop_mode", args={{"mode": "pattern"}})`.
 
             Fast 1-call offline alternative (works even while FL Studio is closed): call
-            `fl_flp(action="flp_sketch_beat", args={{"output_path": "<path.flp>", "style": {genre!r}, "bpm": {bpm}, "bars": {bars}, "dry_run": false}})`
+            `fl_flp(action="flp_sketch_beat", args={{"output_path": "<path.flp>", "style": {sketch_style!r}, "bpm": {bpm}, "bars": {bars}, "dry_run": false}})`
             to compile a complete beat project with synthesized one-shots, then audition it
             without closing FL via `fl_flp(action="flp_preview", args={{"path": "<path.flp>"}})`.
             """)

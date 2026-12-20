@@ -76,6 +76,14 @@ OFFLINE_NON_BLOCKING_TOOLS: frozenset[str] = frozenset({
     "project_flp_preview",
     "project_flp_sketch_beat",
     "project_midi_to_flp",
+    "project_arrange_song",
+    "project_tx_begin",
+    "project_tx_queue",
+    "project_tx_preview",
+    # `project_tx_commit` probes FL Studio's live `project.changedFlag` (and may reopen FL),
+    # so it stays serialized behind `fl_state_lock` like `project_version_rollback`.
+    "project_tx_abort",
+    "project_tx_status",
     "project_versions",
     "project_version_diff",
     "project_sync_status",
@@ -157,6 +165,8 @@ def _is_non_blocking_tool_call(tool_name: str | None, tool_args: Any) -> bool:
             return True
         prefixes = _ROUTER_PREFIXES[name]
         candidates = [f"{pref}{act}" for pref in prefixes]
+        if name in ("fl_flp", "fl_project") and not act.startswith(("flp_", "project_")):
+            candidates.append(f"project_flp_{act}")
         if any(act.startswith(pref) for pref in prefixes):
             candidates.append(act)
         if any(cand in OFFLINE_NON_BLOCKING_TOOLS for cand in candidates):
@@ -558,8 +568,9 @@ def build_app(
             "`mixer_balance`, `fit_eq2_master`, `converge_mix`), kits/stems (`audio_build_kit`, "
             "`separate_stems`, `remix_to_flp`), and semantic synth sculpting (`plugin_semantic_map` / "
             "`plugin_shape_sound`, `patch_mine_search`).\n\n"
-            "Session & diagnostics: repair or live self-test via `fl_project(action='setup')` / "
-            "`fl_setup(action='self_test', test_audio_loopback=True)`; manage background jobs "
+            "Session & diagnostics: repair or live self-test via "
+            "`fl_project(action='setup', args={'action': 'self_test', 'test_audio_loopback': True})` "
+            "(flat: `fl_setup(action='self_test', test_audio_loopback=True)`); manage background jobs "
             "(`fl_job_result`), variation takes (`fl_take_keep` supports `commit_to_flp=True`), "
             "Session Console (`fl_project(action='session_console')` / `flmcp console`), and "
             "resources `fl://profile` (Style DNA) & `fl://telemetry`."

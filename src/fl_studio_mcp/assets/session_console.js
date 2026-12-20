@@ -1853,10 +1853,12 @@
     var m = state.morph || {};
     var morphReady = !!(m.from && m.to);
     var apply = $("apply-morph");
-    apply.disabled = busy || !morphReady;
-    apply.title = morphReady
-      ? "Morph " + (m.plugin || "the plugin") + " between " + m.from + " and " + m.to
-      : "Save two patch snapshots of the same plugin first, then Refresh";
+    apply.disabled = busy || offline || !morphReady;
+    apply.title = offline
+      ? "FL Studio bridge offline"
+      : morphReady
+        ? "Morph " + (m.plugin || "the plugin") + " between " + m.from + " and " + m.to
+        : "Save two patch snapshots of the same plugin first, then Refresh";
     var topEntry = topUndoableJournalEntry();
     var topTool = topEntry && typeof topEntry.tool === "string" && topEntry.tool.trim()
       ? topEntry.tool.trim()
@@ -1992,6 +1994,7 @@
     text($("morph-out"), $("morph").value + "%");
   });
   $("apply-morph").addEventListener("click", function () {
+    if (isBridgeOffline()) return;
     var m = state.morph || {};
     if (!(m.from && m.to)) return;
     callTool("morph", { from: m.from || null, to: m.to || null, amount: Number($("morph").value) / 100 }, "Morph")

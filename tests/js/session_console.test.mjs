@@ -3819,3 +3819,48 @@ test("44. DAW shortcuts (Space, Ctrl/Cmd+S), exact Undo target label, #diff-view
   closeBtn.click();
   assert.equal(env.el("diff-view").hidden, true);
 });
+
+test("45. Offline bridge disables #apply-morph with clear tooltip, blocks morph click, and re-enables online", async (t) => {
+  const env = createConsoleSandbox({
+    initialState: {
+      project: { name: "MorphOffline" },
+      bridge: { connected: false, status: "offline" },
+      tools: DEFAULT_TOOLS,
+      morph: { from: "warm", to: "bright", amount: 0.4, plugin: "Sytrus", index: 0, slot: -1, location: "channel" },
+    },
+  });
+  t.after(() => env.cleanup());
+  await tick();
+
+  const applyBtn = env.el("apply-morph");
+  assert.equal(applyBtn.disabled, true, "#apply-morph must be disabled when FL Studio bridge is offline");
+  assert.equal(applyBtn.title, "FL Studio bridge offline");
+
+  // Even a forced click event must not dispatch plugin_patch_morph while offline
+  applyBtn.fire("click");
+  await tick();
+  assert.equal(env.toolCalls().length, 0);
+
+  // When bridge comes back online with morph pair ready, #apply-morph re-enables with normal tooltip
+  env.pushToolResult({
+    resource_uri: CONSOLE_URI,
+    bridge: { connected: true, status: "online" },
+    morph: { from: "warm", to: "bright", amount: 0.4, plugin: "Sytrus", index: 0, slot: -1, location: "channel" },
+  });
+  assert.equal(applyBtn.disabled, false);
+  assert.equal(applyBtn.title, "Morph Sytrus between warm and bright");
+
+  applyBtn.click();
+  await tick();
+  assert.equal(env.toolCalls().length, 1);
+  assert.equal(env.toolCalls()[0].name, "plugin_patch_morph");
+
+  // Without snapshots while online, #apply-morph stays disabled with the snapshot hint (not offline tooltip)
+  env.pushToolResult({
+    resource_uri: CONSOLE_URI,
+    bridge: { connected: true, status: "online" },
+    morph: {},
+  });
+  assert.equal(applyBtn.disabled, true);
+  assert.match(applyBtn.title, /Save two patch snapshots/);
+});
