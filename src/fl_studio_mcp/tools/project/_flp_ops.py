@@ -12,37 +12,118 @@ from pydantic import Field
 from ._helpers import _mod, _pkg
 
 
+def _safe_record_preview_meters(pkg: Any, audit: Any) -> None:
+    """Push preview audit loudness/peak/correlation into Session Console meters (best-effort)."""
+    if not isinstance(audit, dict) or audit.get("silent"):
+        return
+    try:
+        tp = audit.get("true_peak_dbtp")
+        pkg.session_console.record_meters({
+            "integrated_lufs": audit.get("integrated_lufs"),
+            "true_peak_dbtp": tp if tp is not None else audit.get("peak_dbfs"),
+            "correlation": audit.get("stereo_correlation"),
+        })
+    except Exception:  # noqa: BLE001 - telemetry must never break preview tools
+        pass
+
+
+def _summarize_inspect_patterns(
+    res: dict[str, Any],
+    *,
+    include_notes: bool,
+    pattern_index: int | None,
+) -> dict[str, Any]:
+    """Strip raw `notes` arrays from inspected patterns unless requested, replacing with compact summaries."""
+    if not res.get("ok") or not isinstance(res.get("patterns"), list):
+        return res
+    if include_notes and pattern_index is None:
+        return res
+    ppq = int(res.get("ppq") or 96)
+    ts = res.get("time_signature")
+    bpb = (
+        int(ts["numerator"]) * 4.0 / int(ts["denominator"])
+        if isinstance(ts, dict) and ts.get("numerator") and ts.get("denominator")
+        else 4.0
+    )
+    ticks_per_bar = float(ppq) * bpb
+    new_patterns: list[dict[str, Any]] = []
+    for pat in res["patterns"]:
+        if not isinstance(pat, dict):
+            new_patterns.append(pat)
+            continue
+        keep = pattern_index is not None and pat.get("index") == pattern_index
+        out = dict(pat)
+        notes = pat.get("notes")
+        if isinstance(notes, list):
+            ch_used = sorted({int(n["channel"]) for n in notes if "channel" in n})
+            midis = [int(n["midi"]) for n in notes if "midi" in n]
+            max_end = max(
+                (int(n.get("position_ticks", 0)) + max(int(n.get("length_ticks", 0)), 1) for n in notes),
+                default=0,
+            )
+            out["note_count"] = len(notes)
+            out["channels_used"] = ch_used
+            out["pitch_range"] = [min(midis), max(midis)] if midis else None
+            out["length_bars"] = round(max_end / ticks_per_bar, 3) if ticks_per_bar > 0 else 0.0
+            if not keep:
+                out.pop("notes", None)
+        elif not keep:
+            out.pop("notes", None)
+            out.setdefault("note_count", 0)
+            out.setdefault("channels_used", [])
+            out.setdefault("pitch_range", None)
+            out.setdefault("length_bars", 0.0)
+        new_patterns.append(out)
+    copied = dict(res)
+    copied["patterns"] = new_patterns
+    if not include_notes and pattern_index is None:
+        raw_mt = copied.get("mixer_tracks")
+        if isinstance(raw_mt, list):
+            copied["mixer_track_count"] = len(raw_mt)
+            copied["mixer_tracks"] = [
+                mt for mt in raw_mt
+                if not isinstance(mt, dict) or mt.get("index") == 0 or mt.get("name") or mt.get("slots")
+            ]
+        raw_arrs = copied.get("arrangements")
+        if isinstance(raw_arrs, list):
+            copied["arrangements"] = [
+                {**a, "tracks": [t for t in a["tracks"] if not isinstance(t, dict) or t.get("name")]}
+                if isinstance(a, dict) and isinstance(a.get("tracks"), list)
+                else a
+                for a in raw_arrs
+            ]
+    return copied
+
+
 def register(tools: Any) -> None:
     """Register the 10 offline FLP inspection, preview, beat-sketch, build, MIDI, automation, and arrangement tools."""
 
     @tools.read("Inspect Saved FL Studio Project")
     def project_inspect_flp(
-        path: Annotated[
-            str,
-            Field(description="Absolute or relative filesystem path to an existing saved `.flp` project file."),
-        ],
+        path: Annotated[str, Field(description="Absolute or relative filesystem path to an existing saved `.flp` project file.")],
+        include_notes: Annotated[bool, Field(description="If False (default), strip raw `notes` arrays from `patterns[*]` and return concise summaries (`note_count`, `channels_used`, `pitch_range`, `length_bars`); set True for all notes.")] = False,
+        pattern_index: Annotated[int | None, Field(description="Optional 1-based pattern index to return full `notes` for while keeping all other patterns summarized.")] = None,
     ) -> dict[str, Any]:
         """Parse a saved `.flp` project file offline without requiring FL Studio to be open.
 
-        Returns PPQ, tempo, channels and sample paths, patterns, mixer track names,
+        Returns PPQ, tempo, channels and sample paths, pattern summaries (or full notes
+        when `include_notes=True` or `pattern_index` is specified), mixer track names,
         arrangements, numbered Playlist tracks, clip placements, and marker tick positions—
-        filling gaps that FL's live scripting API cannot expose (such as Playlist clips and
-        marker coordinates). Use `project_snapshot` instead for live unsaved FL Studio state.
-        Raises a tool error if `path` does not exist or is not a valid FLP file.
+        filling gaps that FL's live scripting API cannot expose. Use `project_snapshot`
+        instead for live unsaved FL Studio state.
         """
+        if not isinstance(include_notes, bool):
+            raise ValueError(f"include_notes must be true or false, got {include_notes!r}")
+        if pattern_index is not None and (isinstance(pattern_index, bool) or not isinstance(pattern_index, int) or pattern_index < 1):
+            raise ValueError(f"pattern_index must be a 1-based integer >= 1, got {pattern_index!r}")
         _pkg().path_guard.guard_path(path, mode="read", purpose="project", allow_missing=True)
-        return _mod("flp_parser").inspect_flp(path)
+        res = _mod("flp_parser").inspect_flp(path)
+        return _summarize_inspect_patterns(res, include_notes=include_notes, pattern_index=pattern_index)
 
     @tools.read("Audit Saved FLP Project Assets")
     def project_audit_flp(
-        path: Annotated[
-            str,
-            Field(description="Absolute or relative path to a saved `.flp` project file to audit offline."),
-        ],
-        search_dirs: Annotated[
-            list[str] | None,
-            Field(description="Optional list of extra sample/plugin library directories to check when resolving stored paths by filename."),
-        ] = None,
+        path: Annotated[str, Field(description="Absolute or relative path to a saved `.flp` project file to audit offline.")],
+        search_dirs: Annotated[list[str] | None, Field(description="Optional list of extra sample/plugin library directories to check when resolving stored paths by filename.")] = None,
     ) -> dict[str, Any]:
         """Audit a saved `.flp` project offline for missing sample WAVs, missing wrapped VST paths, unrouted channels, and unused patterns.
 
@@ -57,14 +138,8 @@ def register(tools: Any) -> None:
 
     @tools.read("Diff Two Saved FLP Projects")
     def project_diff_flp(
-        path_a: Annotated[
-            str,
-            Field(description="Baseline saved `.flp` project file path (`before`)."),
-        ],
-        path_b: Annotated[
-            str,
-            Field(description="Comparison saved `.flp` project file path (`after`)."),
-        ],
+        path_a: Annotated[str, Field(description="Baseline saved `.flp` project file path (`before`).")],
+        path_b: Annotated[str, Field(description="Comparison saved `.flp` project file path (`after`).")],
     ) -> dict[str, Any]:
         """Compare metadata, tempo, channels, sample/plugin paths, mixer track names, patterns, and Playlist arrangements between two saved `.flp` files.
 
@@ -351,50 +426,17 @@ def register(tools: Any) -> None:
 
     @tools.write("Preview FLP Audio Headless", destructive=True)
     def project_flp_preview(
-        path: Annotated[
-            str,
-            Field(description="Path to an existing saved `.flp` project file to render headlessly without closing FL Studio."),
-        ],
-        output_path: Annotated[
-            str | None,
-            Field(description="Optional destination `.wav` path for the 16-bit stereo preview; omit to write to a fresh unique temporary file."),
-        ] = None,
-        overwrite: Annotated[
-            bool,
-            Field(description="If True, allow replacing an existing `.wav` file at `output_path`; False (default) refuses to overwrite existing files (ignored when `output_path` is omitted)."),
-        ] = False,
-        sample_rate: Annotated[
-            int,
-            Field(description="Output sample rate in Hz (8000..96000, default 22050 for sub-second previews)."),
-        ] = 22050,
-        max_seconds: Annotated[
-            float,
-            Field(description="Maximum preview render duration in seconds (0 < max_seconds <= 300.0, default 20.0)."),
-        ] = 20.0,
-        start_bar: Annotated[
-            float | None,
-            Field(description="Optional 1-based inclusive starting Playlist bar to render (defaults to bar 1)."),
-        ] = None,
-        end_bar: Annotated[
-            float | None,
-            Field(description="Optional 1-based exclusive ending Playlist bar to render (must exceed `start_bar`)."),
-        ] = None,
-        use_pedalboard: Annotated[
-            bool,
-            Field(description="If True, enable optional Spotify `pedalboard` Tier 2 Master hosting/limiting when installed (falls back cleanly to built-in DSP)."),
-        ] = False,
-        vst_plugins: Annotated[
-            list[str] | None,
-            Field(description="Optional list of local VST3/AU plugin paths to chain on Master via `pedalboard` when installed."),
-        ] = None,
-        run_critique: Annotated[
-            bool,
-            Field(description="If True, also run `musical_critique.critique_audio` on the rendered preview WAV (default False)."),
-        ] = False,
-        include_media: Annotated[
-            bool,
-            Field(description="If True (default), attach an inline playable audio preview in `_media` for Claude and Session Console."),
-        ] = True,
+        path: Annotated[str, Field(description="Path to an existing saved `.flp` project file to render headlessly without closing FL Studio.")],
+        output_path: Annotated[str | None, Field(description="Optional destination `.wav` path for the 16-bit stereo preview; omit to write to a fresh unique temporary file.")] = None,
+        overwrite: Annotated[bool, Field(description="If True, allow replacing an existing `.wav` file at `output_path`; False (default) refuses to overwrite existing files (ignored when `output_path` is omitted).")] = False,
+        sample_rate: Annotated[int, Field(description="Output sample rate in Hz (8000..96000, default 22050 for sub-second previews).")] = 22050,
+        max_seconds: Annotated[float, Field(description="Maximum preview render duration in seconds (0 < max_seconds <= 300.0, default 20.0).")] = 20.0,
+        start_bar: Annotated[float | None, Field(description="Optional 1-based inclusive starting Playlist bar to render (defaults to bar 1).")] = None,
+        end_bar: Annotated[float | None, Field(description="Optional 1-based exclusive ending Playlist bar to render (must exceed `start_bar`).")] = None,
+        use_pedalboard: Annotated[bool, Field(description="If True, enable optional Spotify `pedalboard` Tier 2 Master hosting/limiting when installed (falls back cleanly to built-in DSP).")] = False,
+        vst_plugins: Annotated[list[str] | None, Field(description="Optional list of local VST3/AU plugin paths to chain on Master via `pedalboard` when installed.")] = None,
+        run_critique: Annotated[bool, Field(description="If True, also run `musical_critique.critique_audio` on the rendered preview WAV (default False).")] = False,
+        include_media: Annotated[bool, Field(description="If True (default), attach an inline playable audio preview in `_media` for Claude and Session Console.")] = True,
     ) -> dict[str, Any]:
         """Render any saved `.flp` project headlessly to stereo 16-bit WAV in under a second while FL Studio stays open, with automated audio sanity auditing.
 
@@ -422,6 +464,8 @@ def register(tools: Any) -> None:
             vst_plugins=vst_plugins,
             run_critique=run_critique,
         )
+        if isinstance(res, dict) and res.get("ok"):
+            _safe_record_preview_meters(pkg, res.get("audit"))
         if include_media and isinstance(res, dict) and res.get("ok") and res.get("output_path"):
             wav_path = Path(str(res["output_path"]))
             if wav_path.is_file() and wav_path.stat().st_size > 0:
@@ -440,56 +484,24 @@ def register(tools: Any) -> None:
 
     @tools.write("Sketch Full Beat FLP & Preview", destructive=True)
     def project_flp_sketch_beat(
-        output_path: Annotated[
-            str,
-            Field(description="Destination `.flp` path for the compiled beat sketch (must end with `.flp`)."),
-        ],
-        style: Annotated[
-            Literal["dark_trap", "uk_drill", "trap", "boom_bap", "house", "dnb"],
-            Field(description="Beat style blueprint: `'dark_trap'` (default), `'uk_drill'`, `'trap'`, `'boom_bap'`, `'house'`, or `'dnb'`."),
-        ] = "dark_trap",
-        key: Annotated[
-            str,
-            Field(description="Root pitch class (e.g. `'F'`, `'C#'`, `'A'`, `'D'`; default `'F'`)."),
-        ] = "F",
-        scale: Annotated[
-            str,
-            Field(description="Scale name (e.g. `'minor'`, `'phrygian_dominant'`, `'dorian'`, `'major'`; default `'minor'`)."),
-        ] = "minor",
-        bpm: Annotated[
-            float | None,
-            Field(description="Optional tempo override in BPM (40..240); omit to use the style's authentic default BPM."),
-        ] = None,
-        bars: Annotated[
-            int,
-            Field(description="Arrangement length in bars (1..64, default 8)."),
-        ] = 8,
-        kit_dir: Annotated[
-            str | None,
-            Field(description="Optional folder for the pitch-tuned drum + 808 WAV kit; defaults to `<stem>_kit/` beside `output_path`."),
-        ] = None,
-        include_preview: Annotated[
-            bool,
-            Field(description="If True (default), also render an instant headless stereo `.wav` preview when `dry_run=False`."),
-        ] = True,
-        overwrite: Annotated[
-            bool,
-            Field(description="If True, allow replacing an existing `output_path`; False (default) refuses."),
-        ] = False,
-        dry_run: Annotated[
-            bool,
-            Field(description="If True (default), compile and round-trip verify the full beat in memory without writing; set False to write the kit, `.flp`, and optional preview WAV."),
-        ] = True,
-        include_media: Annotated[
-            bool,
-            Field(description="If True (default) and a preview WAV is rendered, attach an inline playable `_media` audio preview."),
-        ] = True,
+        output_path: Annotated[str, Field(description="Destination `.flp` path for the compiled beat sketch (must end with `.flp`).")],
+        style: Annotated[Literal["dark_trap", "uk_drill", "trap", "boom_bap", "house", "dnb"], Field(description="Beat style blueprint: `'dark_trap'` (default), `'uk_drill'`, `'trap'`, `'boom_bap'`, `'house'`, or `'dnb'`.")] = "dark_trap",
+        key: Annotated[str, Field(description="Root pitch class (e.g. `'F'`, `'C#'`, `'A'`, `'D'`; default `'F'`).")] = "F",
+        scale: Annotated[str, Field(description="Scale name (e.g. `'minor'`, `'phrygian_dominant'`, `'dorian'`, `'major'`; default `'minor'`).")] = "minor",
+        bpm: Annotated[float | None, Field(description="Optional tempo override in BPM (40..240); omit to use the style's authentic default BPM.")] = None,
+        bars: Annotated[int, Field(description="Arrangement length in bars (1..64, default 8).")] = 8,
+        kit_dir: Annotated[str | None, Field(description="Optional folder for the pitch-tuned drum + 808 WAV kit; defaults to `<stem>_kit/` beside `output_path`.")] = None,
+        include_preview: Annotated[bool, Field(description="If True (default), also render an instant headless stereo `.wav` preview when `dry_run=False`.")] = True,
+        preview_sample_rate: Annotated[int, Field(description="Sample rate in Hz for the headless preview WAV (8000..96000, default 44100 for crisp hi-hats).")] = 44100,
+        overwrite: Annotated[bool, Field(description="If True, allow replacing an existing `output_path`; False (default) refuses.")] = False,
+        dry_run: Annotated[bool, Field(description="If True (default), compile and round-trip verify the full beat in memory without writing; set False to write the kit, `.flp`, and optional preview WAV.")] = True,
+        include_media: Annotated[bool, Field(description="If True (default) and a preview WAV is rendered, attach an inline playable `_media` audio preview.")] = True,
     ) -> dict[str, Any]:
         """Compile a complete, mix-balanced beat sketch `.flp` + tuned drum/808 WAV kit + instant headless audio preview in 1 offline call.
 
         Builds a key-tuned drum & 808 kit (`cut_self=True`, zero pitch droop), voice-led chord
         progression, motif melody, kick-locked sliding 808, style-authentic drums with bar-4/8
-        fills, Kick->808 sidechain routing, verified `.flp` binary, and optional sub-second
+        fills, Kick->808 sidechain routing, verified `.flp` binary, and optional crisp 44.1 kHz
         preview WAV. Runs completely offline without closing FL Studio. Pass `dry_run=False` to
         write to disk and follow up with `project_sync_handoff` to load in FL Studio.
         """
@@ -505,6 +517,7 @@ def register(tools: Any) -> None:
             bars=bars,
             kit_dir=kit_dir,
             include_preview=include_preview,
+            preview_sample_rate=preview_sample_rate,
             overwrite=overwrite,
             dry_run=dry_run,
         )
@@ -512,6 +525,8 @@ def register(tools: Any) -> None:
             out = res.get("output_path") or output_path
             pkg._safe_record_disk_commit(out, summary=f"Sketched {style} beat ({key} {scale})", source="flp_sketch_beat")
             prev = res.get("preview")
+            if isinstance(prev, dict) and prev.get("ok"):
+                _safe_record_preview_meters(pkg, prev.get("audit"))
             prev_wav = prev.get("output_path") if isinstance(prev, dict) else None
             if include_media and prev_wav:
                 wav_path = Path(str(prev_wav))

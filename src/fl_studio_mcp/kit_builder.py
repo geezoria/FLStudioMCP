@@ -1220,8 +1220,18 @@ def _stage_project(
             else:
                 spec: dict[str, Any] = {"name": name, "kind": "sampler", "sample_path": str(entry["path"]),
                                         "color": entry["color"]}
-                if entry["slot"] in PITCHED_SLOTS:
+                if entry["slot"] == "kick":
                     spec["cut_self"] = True
+                elif entry["slot"] == "hihat_closed":
+                    spec["cut_group"] = 4
+                    spec["cut_by"] = 4
+                elif entry["slot"] == "hihat_open":
+                    spec["cut_group"] = 5
+                    spec["cut_by"] = 4
+                elif entry["slot"] in PITCHED_SLOTS:
+                    spec["cut_self"] = True
+                    if entry.get("root_note"):
+                        spec["root_note"] = entry["root_note"]
                 if mixer_track is not None:
                     spec["mixer_track"] = mixer_track
                 mgr.queue(tx_id, "add_channels", channels=[spec])
@@ -1230,11 +1240,21 @@ def _stage_project(
             channels_out.append({"slot": entry["slot"], "channel": channel_index, "kind": kind, "name": name,
                                  "mixer_track": mixer_track})
             base_midi = 60
-            if entry["slot"] in PITCHED_SLOTS and entry["source"] == "patch_mine":
+            if entry["slot"] in PITCHED_SLOTS:
                 note_name = entry.get("root_note") or root_note_for_808(root)
                 base_midi = _note_name_to_midi(str(note_name))
             notes.extend(_pattern_notes(entry["slot"], channel_index, bp["pattern"], scale_name
                                         if scale_name in SCALES else "minor", base_midi=base_midi))
+        kick_track = next(
+            (e.get("mixer_track") for e in filled if e["slot"] == "kick" and isinstance(e.get("mixer_track"), int)),
+            None,
+        )
+        sub_track = next(
+            (e.get("mixer_track") for e in filled if e["slot"] == "808" and isinstance(e.get("mixer_track"), int)),
+            None,
+        )
+        if kick_track and sub_track and kick_track > 0 and sub_track > 0 and kick_track != sub_track:
+            mgr.queue(tx_id, "set_mixer_routing", routes=[{"src": kick_track, "dst": sub_track, "sidechain": True}])
         pattern_name = f"{bp['label']} Kit Check"
         if notes:
             mgr.queue(tx_id, "add_patterns", patterns=[{"index": pattern_index, "name": pattern_name,

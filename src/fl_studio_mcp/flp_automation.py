@@ -64,6 +64,9 @@ and `207` `ev 230` mapping-formula strings):
           * `0x0000` `channel_volume`   (45 verified)   `0x0001` `channel_pan`     (2 verified)
           * `0x0002` `channel_cutoff`   (7 verified)    `0x0004` `channel_pitch`   (31 verified)
           * `0x0010` `channel_ofs_pan`  (6 verified)    `0x0011` `channel_ofs_vol` (56 verified)
+          * `0x0013` `channel_hpf`      (`REC_Chan_OfsFCut`: Channel Filter Cutoff Offset — modulates
+                                         LPF in live FL Studio unless channel filter mode is switched
+                                         to HPF; `flp_preview` emulates it as an HPF sweep)
           * `0x8000 + param` `plugin_param` (channel generator, FL 12+, 323 verified / 72 FL 24.2+)
         Global targets (`item = 0x4000`):
           * `0x0000` `master_volume`    (1 verified)    `0x0005` `tempo`           (7 verified)
@@ -71,6 +74,11 @@ and `207` `ev 230` mapping-formula strings):
           * `0x1F00` `slot_mute`        (10 verified)   `0x1F01` `slot_mix`        (161 verified)
           * `0x1FC0` `mixer_volume`     (slot 0, 36)    `0x1FC1` `mixer_pan`       (slot 0, 17)
           * `0x1FC2` `mixer_stereo_sep` (slot 0, 24)    `send_base + dst` `mixer_send` (slot 0, 68)
+          * `0x1FD0` `mixer_eq_low_gain` (`REC_Mixer_EQ_Gain` Band 0, slot 0)
+          * `0x1FD8` `mixer_eq_low_freq` / `mixer_hpf` (`REC_Mixer_EQ_Freq` Band 0, slot 0 — modulates
+                                         Track 3-Band EQ Band 0 Frequency in live FL Studio; requires
+                                         Band 0 gain cut or a dedicated HPF insert like Love Philter /
+                                         Parametric EQ 2 for a true high-pass sweep)
           * `0x8000 + param` `plugin_param` (mixer FX slot, FL 12+, 780 verified / 102 FL 24.2+)
 """
 
@@ -89,6 +97,7 @@ log = logging.getLogger(__name__)
 HEADER_SIZE = 21
 POINT_SIZE = 24
 _MAX_POINTS = 65_536
+_MAX_PRESET_POINTS = 8192
 _VALUE_SLACK = 1e-4  # FL's own clips hold float32 noise such as 1.0000403
 
 # Verified ev 227 (FL_RemoteCtrl_Int) & ev 230 (FL_RemoteCtrl_Formula) constants.
@@ -118,6 +127,8 @@ _CHANNEL_PARAM_OFFSETS: dict[str, int] = {
     "channel_pitch": 0x0004,
     "channel_ofs_pan": 0x0010,
     "channel_ofs_vol": 0x0011,
+    # REC_Chan_OfsFCut (0x0013): Channel Filter Cutoff Offset in live FL Studio
+    # (LPF unless channel filter mode is switched to HPF; emulated as HPF in flp_preview).
     "channel_hpf": 0x0013,
 }
 _CHANNEL_OFFSET_KINDS: dict[int, str] = {off: kind for kind, off in _CHANNEL_PARAM_OFFSETS.items()}
@@ -132,7 +143,12 @@ _MIXER_TRACK_PARAM_OFFSETS: dict[str, int] = {
     "mixer_volume": 0x1FC0,
     "mixer_pan": 0x1FC1,
     "mixer_stereo_sep": 0x1FC2,
+    # REC_Mixer_EQ_Gain Band 0 (0x1FD0) and REC_Mixer_EQ_Freq Band 0 (0x1FD8).
+    # `mixer_hpf` aliases 0x1FD8: in live FL Studio 2026 it modulates Track EQ Band 0 Freq
+    # (needs Band 0 gain cut or a dedicated HPF insert like Love Philter / PEQ2 for true HPF).
+    "mixer_eq_low_gain": 0x1FD0,
     "mixer_hpf": 0x1FD8,
+    "mixer_eq_low_freq": 0x1FD8,
 }
 _MIXER_TRACK_OFFSET_KINDS: dict[int, str] = {off: kind for kind, off in _MIXER_TRACK_PARAM_OFFSETS.items()}
 
@@ -816,10 +832,17 @@ def encode_automation_link(
 
     `channel_index` is the 0-based global channel index of the Automation Clip (`ch_type = 5`).
     `target` specifies a verified target parameter dict:
-      - `{"kind": "mixer_volume" | "mixer_pan" | "mixer_stereo_sep", "track": int}`
+      - `{"kind": "mixer_volume" | "mixer_pan" | "mixer_stereo_sep" | "mixer_eq_low_gain"
+         | "mixer_eq_low_freq" | "mixer_hpf", "track": int}`
+        (Note: `mixer_hpf` / `mixer_eq_low_freq` target `0x1FD8` = `REC_Mixer_EQ_Freq` Band 0;
+        `mixer_eq_low_gain` targets `0x1FD0` = `REC_Mixer_EQ_Gain` Band 0.)
       - `{"kind": "mixer_send", "track": int, "dst": int}`
       - `{"kind": "channel_volume" | "channel_pan" | "channel_pitch" | "channel_cutoff"
-         | "channel_ofs_vol" | "channel_ofs_pan", "channel": int}`
+         | "channel_hpf" | "channel_ofs_vol" | "channel_ofs_pan", "channel": int}`
+        (Note: `channel_hpf` targets `0x0013` = `REC_Chan_OfsFCut`, Channel Filter Cutoff Offset,
+        which is LPF in live FL Studio unless the channel filter mode is switched to HPF.)
+      - `{"kind": "filter_hpf", "channel": int}` or `{"kind": "filter_hpf", "track": int}`
+        (Aliases `channel_hpf` / `mixer_hpf` above.)
       - `{"kind": "tempo"}` or `{"kind": "master_volume"}`
       - `{"kind": "slot_mix" | "slot_mute", "track": int, "slot": int}`
       - `{"kind": "plugin_param", "track": int, "slot": int, "param": int}`
@@ -1042,6 +1065,11 @@ def _finalize_curve_points(pts: list[dict[str, float]], bars: float) -> list[dic
         out.append({"bar": end_bar, "value": out[-1]["value"], "tension": 0.0})
     else:
         out[-1]["bar"] = end_bar
+    if len(out) > _MAX_PRESET_POINTS:
+        raise ValueError(
+            f"Automation curve preset generated {len(out)} points, exceeding limit ({_MAX_PRESET_POINTS}); "
+            "reduce bars or use a coarser rate/step"
+        )
     return out
 
 
@@ -1074,11 +1102,18 @@ def _curve_sidechain_duck(
     if pat_key == "custom_beats":
         if not isinstance(beats, (list, tuple)) or not beats:
             raise ValueError("sidechain_duck with pattern='custom_beats' requires a non-empty `beats` list")
+        if len(beats) > 2048:
+            raise ValueError(f"sidechain_duck `beats` list has {len(beats)} entries (limit 2048)")
         beat_vals = sorted(_curve_num(b, "beats[]", lo=0.0) for b in beats)
         if max(beat_vals) >= beats_per_bar - 1e-9:
             triggers_bars = [b / beats_per_bar for b in beat_vals if b < total_beats - 1e-9]
         else:
             n_bars = int(math.ceil(bars))
+            if n_bars * len(beat_vals) > _MAX_PRESET_POINTS // 2:
+                raise ValueError(
+                    f"sidechain_duck would exceed maximum preset points ({_MAX_PRESET_POINTS}); "
+                    "reduce bars or number of beats"
+                )
             for bar_i in range(n_bars):
                 for b in beat_vals:
                     pos = bar_i + b / beats_per_bar
@@ -1092,11 +1127,20 @@ def _curve_sidechain_duck(
         else:  # half_time
             bar_beats = [b for b in (0.0, 2.0) if b < beats_per_bar - 1e-9]
         n_bars = int(math.ceil(bars))
+        if n_bars * len(bar_beats) > _MAX_PRESET_POINTS // 2:
+            raise ValueError(
+                f"sidechain_duck would exceed maximum preset points ({_MAX_PRESET_POINTS}); reduce bars"
+            )
         for bar_i in range(n_bars):
             for b in bar_beats:
                 pos = bar_i + b / beats_per_bar
                 if pos < bars - 1e-9:
                     triggers_bars.append(pos)
+
+    if len(triggers_bars) * 3 + 2 > _MAX_PRESET_POINTS:
+        raise ValueError(
+            f"sidechain_duck would exceed maximum preset points ({_MAX_PRESET_POINTS}); reduce bars or triggers"
+        )
 
     if not triggers_bars:
         return [{"bar": 0.0, "value": ceil_v, "tension": 0.0}, {"bar": round(bars, 6), "value": ceil_v, "tension": 0.0}]
@@ -1162,8 +1206,11 @@ def _curve_trance_gate(
         return floor_v + (ceil_v - floor_v) * (int(ch) / 9.0)
 
     n_steps = max(1, int(math.ceil(bars / step - 1e-9)))
-    if n_steps * 4 > _MAX_POINTS:
-        raise ValueError("trance_gate would exceed maximum automation points; increase step_bars or reduce bars")
+    if n_steps * 2 + 2 > _MAX_PRESET_POINTS:
+        raise ValueError(
+            f"trance_gate would exceed maximum preset points ({_MAX_PRESET_POINTS}); "
+            "increase step_bars or reduce bars"
+        )
     edge = max(1e-5, step * sm) if sm > 0.0 else 1e-5
     pts: list[dict[str, float]] = []
     for s_idx in range(n_steps):
@@ -1243,12 +1290,25 @@ def _curve_lfo_pump(
 
     c_start = ph0
     c_end = _cycles_at(bars)
+    if not math.isfinite(c_end) or c_end < c_start:
+        raise ValueError("lfo_pump produced a non-finite cycle count; check bars/rate_bars")
     total_cycles = max(1e-6, c_end - c_start)
+    pts_per_cycle = {"sine": 12, "triangle": 2, "saw_up": 2, "saw_down": 2, "square": 4}[shp]
+    est_points = (
+        max(8, int(math.ceil(total_cycles * pts_per_cycle))) + 1
+        if shp == "sine"
+        else int(math.ceil(total_cycles)) * pts_per_cycle + 2
+    )
+    if est_points > _MAX_PRESET_POINTS:
+        raise ValueError(
+            f"lfo_pump ({shp}) would generate ~{est_points} points (limit {_MAX_PRESET_POINTS}); "
+            "increase rate_bars/rate_end_bars or reduce bars"
+        )
     pts: list[dict[str, float]] = []
 
     if shp == "sine":
         ppc = 12
-        n_pts = max(8, min(4096, int(math.ceil(total_cycles * ppc))))
+        n_pts = max(8, int(math.ceil(total_cycles * ppc)))
         for i in range(n_pts + 1):
             c = c_start + total_cycles * (i / n_pts)
             b = bars if i == n_pts else _bar_at(c)
@@ -1354,6 +1414,8 @@ def _curve_vocal_throw(
     else:
         if not isinstance(phrases, (list, tuple)) or not phrases:
             raise ValueError("vocal_throw `phrases` must be a non-empty list of (start_bar, end_bar) pairs")
+        if len(phrases) > 2048:
+            raise ValueError(f"vocal_throw `phrases` list has {len(phrases)} entries (limit 2048)")
         phrase_list = []
         for idx, pair in enumerate(phrases):
             if not isinstance(pair, (list, tuple)) or len(pair) != 2:

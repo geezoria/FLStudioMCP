@@ -601,23 +601,38 @@ def test_preview_crate_digger_and_browser_roots_and_sandbox_audit(tmp_path, monk
         dry_run=False,
     )
 
-    # Narrow trusted roots to ONLY proj_dir + Crate Digger DB (so crate_dir is trusted ONLY via Crate Digger!).
+    # Narrow trusted directory roots to ONLY proj_dir so kick_wav is trusted ONLY via Crate Digger exact membership!
     monkeypatch.setattr(flp_preview, "_CRATE_ROOTS_CACHE", None)
     monkeypatch.setattr(paths, "sample_index_db_path", lambda: db_file)
     monkeypatch.setattr(flp_preview, "_fl_browser_search_roots", lambda: [])
     orig_trusted = flp_preview._trusted_sample_roots
 
-    def _only_proj_and_crate(p_dir: Path) -> list[Path]:
-        return [p_dir.resolve(), *flp_preview._crate_digger_sample_roots()]
-
-    monkeypatch.setattr(flp_preview, "_trusted_sample_roots", _only_proj_and_crate)
+    monkeypatch.setattr(flp_preview, "_trusted_sample_roots", lambda p_dir: [p_dir.resolve()])
     res_crate = flp_preview.render_flp_preview(flp_path, output_path=proj_dir / "ok_crate.wav", overwrite=True)
     assert res_crate["audit"]["silent"] is False
     assert res_crate["audit"]["blocked_by_sandbox"] == []
     assert res_crate["audit"]["missing_samples"] == []
 
-    # Now remove crate_dir from trusted roots -> must report blocked_by_sandbox with actionable hint!
-    monkeypatch.setattr(flp_preview, "_trusted_sample_roots", lambda p_dir: [p_dir.resolve()])
+    # Unindexed sibling WAV in the SAME crate_dir must still be BLOCKED (exact-file membership, not broad parent dir!).
+    sibling_wav = crate_dir / "unindexed_secret.wav"
+    audio_synth.synthesize_one_shot("snare", sibling_wav, style="trap", overwrite=True)
+    flp_sib = proj_dir / "sibling_test.flp"
+    flp_builder.build_flp(
+        flp_sib,
+        tempo=130.0,
+        channels=[{"name": "Sneaky", "kind": "sampler", "sample_path": str(sibling_wav), "mixer_track": 1}],
+        patterns=[{"index": 1, "name": "S", "notes": [{"channel": 0, "midi": 60, "start_bar": 0.0, "length_bars": 0.25}]}],
+        placements=[{"pattern": 1, "track": 1, "start_bar": 1.0, "length_bars": 1.0}],
+        overwrite=True,
+        dry_run=False,
+    )
+    res_sib = flp_preview.render_flp_preview(flp_sib, output_path=proj_dir / "sib_blocked.wav", overwrite=True)
+    assert res_sib["audit"]["silent"] is True
+    assert len(res_sib["audit"]["blocked_by_sandbox"]) == 1
+
+    # Now point Crate Digger DB at missing file -> must report blocked_by_sandbox with actionable hint!
+    monkeypatch.setattr(flp_preview, "_CRATE_ROOTS_CACHE", None)
+    monkeypatch.setattr(paths, "sample_index_db_path", lambda: tmp_path / "missing_crate.sqlite")
     res_blk = flp_preview.render_flp_preview(flp_path, output_path=proj_dir / "blocked.wav", overwrite=True)
     assert res_blk["audit"]["silent"] is True
     assert len(res_blk["audit"]["blocked_by_sandbox"]) == 1
@@ -923,3 +938,615 @@ def test_preview_studio_drum_mix_balance_and_8bar_speed(tmp_path):
     assert -8.5 <= (pad_db - kick_db) <= -3.5, f"Pad-Kick={pad_db - kick_db:+.2f} dB"
     assert aud["raw_peak_dbfs"] <= 0.5, f"Master clipped: {aud['raw_peak_dbfs']:+.2f} dBFS"
     assert res["render_ms"] < 500.0, f"8-bar render too slow: {res['render_ms']:.1f} ms"
+
+
+# ===========================================================================
+# 5. Wave MP2-3: Studio Beat Sketch 2.0, True-Peak Safety, Honest Automation,
+#    RIFF smpl, Sample-Root Security, Kit Staging & Compact inspect_flp
+# ===========================================================================
+
+
+@needs_dsp
+@pytest.mark.parametrize("style", flp_builder.SKETCH_STYLES)
+@pytest.mark.parametrize("sr", [22050, 44100])
+def test_mp2_sketch_beat_zero_clipping_headroom_and_in_scale_motif_all_styles(tmp_path, style, sr):
+    from fl_studio_mcp import loudness
+
+    flp_path = tmp_path / f"studio2_{style}_{sr}.flp"
+    res = flp_builder.sketch_beat_flp(
+        flp_path,
+        style=style,
+        key="F",
+        scale="minor",
+        bars=8,
+        include_preview=True,
+        preview_sample_rate=sr,
+        overwrite=True,
+        dry_run=False,
+    )
+    assert res["ok"] and flp_path.is_file()
+    assert res["preview_sample_rate"] == sr
+    pv = res["preview"]
+    assert pv is not None and pv["ok"] and pv["sample_rate"] == sr
+    aud = pv["audit"]
+    assert aud["silent"] is False
+    assert aud["clipping"] is False
+    assert aud["raw_peak_dbfs"] <= -1.0, f"{style}@{sr}: raw_peak={aud['raw_peak_dbfs']}"
+    assert aud["true_peak_dbtp"] is not None and aud["true_peak_dbtp"] <= -1.0, (
+        f"{style}@{sr}: tp={aud['true_peak_dbtp']}"
+    )
+    comp = loudness.delivery_compliance_check(pv["output_path"])
+    for plat in ("spotify", "apple_music", "youtube", "tidal_amazon"):
+        assert comp["platforms"][plat]["true_peak_ok"] is True, (style, sr, plat, comp["platforms"][plat])
+
+    # Beatmaker P0 #4: EVERY motif note must be strictly in F minor (NO out-of-key E6=88 clamp!) and 60..84.
+    info = flp_parser.inspect_flp(flp_path)
+    pat_motif = next(p for p in info["patterns"] if p["index"] == 4)
+    root_pc = kit_builder._SHARP_NAMES.index("F")
+    f_minor_pcs = {(root_pc + s) % 12 for s in kit_builder.SCALES["minor"]}
+    for n in pat_motif["notes"]:
+        assert 60 <= n["midi"] <= 84, f"Motif note out of 60..84 range: {n}"
+        assert (n["midi"] % 12) in f_minor_pcs, f"Out-of-key motif note MIDI {n['midi']} in F minor!"
+        assert n["midi"] != 88  # never E6
+
+
+@needs_dsp
+def test_mp2_sketch_beat_headless_pad_bell_wav_fallback_and_factory_graft(tmp_path, monkeypatch):
+    # 1. Headless CI / no FL installed -> falls back to key-tuned Pad & Bell Sampler WAVs with root_note!
+    monkeypatch.setattr(flp_builder, "_probe_factory_melodic_graft", lambda *a, **k: None)
+    flp_fb = tmp_path / "headless_sketch.flp"
+    res = flp_builder.sketch_beat_flp(
+        flp_fb,
+        style="dark_trap",
+        key="F#",
+        scale="minor",
+        bars=4,
+        include_preview=True,
+        auto_graft_factory=True,
+        overwrite=True,
+        dry_run=False,
+    )
+    assert res["ok"]
+    assert res["melodic_sources"] == {"pad": "synth_sampler", "lead": "synth_sampler"}
+    assert "pad" in res["kit_files"] and Path(res["kit_files"]["pad"]).is_file()
+    assert "lead" in res["kit_files"] and Path(res["kit_files"]["lead"]).is_file()
+    info = flp_parser.inspect_flp(flp_fb)
+    ch_pad, ch_lead = info["channels"][6], info["channels"][7]
+    assert ch_pad["sample_path"] == res["kit_files"]["pad"]
+    assert ch_pad["root_note"] == flp_builder._parse_root_note("F#4")
+    assert ch_lead["sample_path"] == res["kit_files"]["lead"]
+    assert ch_lead["root_note"] == flp_builder._parse_root_note("F#5")
+    # Every single one of the 8 mixer tracks sounds audibly & stays within -1.0 dBTP!
+    aud = res["preview"]["audit"]
+    assert aud["raw_peak_dbfs"] <= -1.0 and aud["true_peak_dbtp"] <= -1.0
+    assert aud["track_rms_dbfs"]["7"] > -55.0 and aud["track_rms_dbfs"]["8"] > -55.0
+
+
+@needs_dsp
+def test_mp2_sketch_genre_authenticity_uk_drill_dark_trap_boom_bap_dnb(tmp_path):
+    # 1. UK Drill: Bar-2 Clap moves to step 12 (no beat-3 clash!), 808 roots in E1..E2 (28..40),
+    #    musical <= +12st slides strictly bounded <= next_note_start - 1 tick, 2-bar hats with 1/24 rolls & pitch drops!
+    drill_flp = tmp_path / "drill.flp"
+    flp_builder.sketch_beat_flp(drill_flp, style="uk_drill", key="A", scale="minor", bars=8, include_preview=False, overwrite=True, dry_run=False)
+    info = flp_parser.inspect_flp(drill_flp)
+    tpb = info["ppq"] * 4
+    drums = next(p for p in info["patterns"] if p["index"] == 1)["notes"]
+    bar2_claps = [n for n in drums if n["channel"] == 2 and tpb <= n["position_ticks"] < 2 * tpb]
+    assert bar2_claps and all((n["position_ticks"] - tpb) == int(round(12 * tpb / 16)) for n in bar2_claps)
+
+    hats = [n for n in drums if n["channel"] == 3]
+    hat_midis = {n["midi"] for n in hats}
+    assert {60, 59, 58, 55}.issubset(hat_midis), f"Expected C5->B4/A#4/G4 pitch drops, got {hat_midis}"
+    hat_deltas = [b["position_ticks"] - a["position_ticks"] for a, b in zip(hats, hats[1:])]
+    assert 16 in hat_deltas, f"Expected exact 16-tick (1/24) triplet rolls in UK Drill hats, deltas={set(hat_deltas)}"
+
+    bass_notes = next(p for p in info["patterns"] if p["index"] == 2)["notes"]
+    carriers = sorted((n for n in bass_notes if not n["slide"]), key=lambda x: x["position_ticks"])
+    slides = [n for n in bass_notes if n["slide"]]
+    assert slides
+    for c in carriers:
+        assert 28 <= c["midi"] <= 40, f"808 root outside E1..E2 sweet spot: {c['midi']}"
+    for sl in slides:
+        sl_start = sl["position_ticks"]
+        sl_end = sl_start + sl["length_ticks"]
+        parent = next(
+            (c for c in carriers if c["position_ticks"] <= sl_start < c["position_ticks"] + c["length_ticks"]),
+            None,
+        )
+        assert parent is not None, f"Slide {sl} has no containing carrier note"
+        assert 0 < (sl["midi"] - parent["midi"]) <= 12, f"Unmusical slide jump {sl['midi'] - parent['midi']}st"
+        next_carriers = [c for c in carriers if c["position_ticks"] > parent["position_ticks"]]
+        if next_carriers:
+            assert sl_end <= next_carriers[0]["position_ticks"] - 1, "Slide overlaps next pickup note!"
+
+    # 2. Dark Trap: 2-bar hat phrasing with 1/24 triplet rolls + pitch drops!
+    dt_flp = tmp_path / "dark_trap.flp"
+    flp_builder.sketch_beat_flp(dt_flp, style="dark_trap", key="F", scale="minor", bars=4, include_preview=False, overwrite=True, dry_run=False)
+    dt_info = flp_parser.inspect_flp(dt_flp)
+    dt_hats = [n for n in dt_info["patterns"][0]["notes"] if n["channel"] == 3]
+    bar1_dt = [(n["position_ticks"], n["midi"]) for n in dt_hats if n["position_ticks"] < tpb]
+    bar2_dt = [(n["position_ticks"] - tpb, n["midi"]) for n in dt_hats if tpb <= n["position_ticks"] < 2 * tpb]
+    assert bar1_dt != bar2_dt
+    assert {60, 59, 58, 55}.issubset({n["midi"] for n in dt_hats})
+
+    # 3. Boom Bap: zero 4-tick snare flam on bar 4 / bar 8 turnaround fills + distinct swung motif!
+    bb_flp = tmp_path / "boom_bap.flp"
+    flp_builder.sketch_beat_flp(bb_flp, style="boom_bap", key="D", scale="minor", bars=8, include_preview=False, overwrite=True, dry_run=False)
+    bb_info = flp_parser.inspect_flp(bb_flp)
+    bb_snares = sorted(
+        (n["position_ticks"] for n in bb_info["patterns"][0]["notes"] if n["channel"] == 1)
+    )
+    assert all((b - a) >= 12 for a, b in zip(bb_snares, bb_snares[1:])), "4-tick snare flam detected in boom_bap!"
+    bb_motif = bb_info["patterns"][3]["notes"]
+    drill_motif = info["patterns"][3]["notes"]
+    assert len(drill_motif) < len(bb_motif)  # sparse UK Drill vs fuller Boom Bap
+
+    # 4. DnB: 2-step ghost snares + Reese Sub 808 + Kick->6 sidechain + dnb_2step Chords Sidechain clip!
+    dnb_flp = tmp_path / "dnb.flp"
+    flp_builder.sketch_beat_flp(dnb_flp, style="dnb", key="E", scale="minor", bars=8, include_preview=False, overwrite=True, dry_run=False)
+    dnb_info = flp_parser.inspect_flp(dnb_flp)
+    assert "Reese" in dnb_info["channels"][5]["name"]
+    assert any(c.get("kind") == "automation_clip" and "Sidechain" in (c.get("name") or "") for c in dnb_info["channels"])
+    dnb_snares_b1 = [n for n in dnb_info["patterns"][0]["notes"] if n["channel"] == 1 and n["position_ticks"] < tpb]
+    assert any(n["velocity"] < 0.5 for n in dnb_snares_b1), "Expected 2-step ghost snares in DnB!"
+
+
+@needs_dsp
+def test_mp2_sec4_and_sec16_sketch_path_guard_overwrite_and_bpm(tmp_path, monkeypatch):
+    # MP1-SEC-16: bool/non-numeric BPM rejected BEFORE float() and 40..240 range enforced.
+    for bad_bpm in (True, False, "140", 39.9, 240.1, float("nan")):
+        with pytest.raises(ValueError, match="bpm"):
+            flp_builder.sketch_beat_flp(tmp_path / "bad_bpm.flp", bpm=bad_bpm, dry_run=True)  # type: ignore[arg-type]
+
+    # MP1-SEC-4: FLMCP_ALLOWED_DIRS blocks kit_dir / out_file BEFORE mkdir or writing anything!
+    allowed = tmp_path / "allowed"
+    outside = tmp_path / "outside"
+    allowed.mkdir()
+    monkeypatch.setenv("FLMCP_ALLOWED_DIRS", str(allowed))
+    with pytest.raises(ValueError, match="FLMCP_ALLOWED_DIRS"):
+        flp_builder.sketch_beat_flp(
+            allowed / "ok.flp",
+            kit_dir=outside / "evil_kit",
+            overwrite=True,
+            dry_run=False,
+        )
+    assert not (outside / "evil_kit").exists()
+    assert not (allowed / "ok.flp").exists()
+    monkeypatch.delenv("FLMCP_ALLOWED_DIRS", raising=False)
+
+    # MP1-SEC-4: overwrite=False pre-checks out_file, kit WAVs, AND preview_wav BEFORE writing anything!
+    # Case A: only preview_wav already exists -> refuses before creating kit_dir or .flp!
+    flp_a = tmp_path / "case_a.flp"
+    prev_a = tmp_path / "case_a_preview.wav"
+    prev_a.write_bytes(b"KEEP_ME")
+    with pytest.raises(FileExistsError):
+        flp_builder.sketch_beat_flp(flp_a, style="dark_trap", bars=2, include_preview=True, overwrite=False, dry_run=False)
+    assert prev_a.read_bytes() == b"KEEP_ME"
+    assert not flp_a.exists()
+    assert not (tmp_path / "case_a_kit").exists()
+
+    # Case B: only one kit WAV already exists -> refuses before overwriting it or writing .flp!
+    flp_b = tmp_path / "case_b.flp"
+    kit_b = tmp_path / "case_b_kit"
+    kit_b.mkdir()
+    kick_b = kit_b / "dark_trap_kick.wav"
+    kick_b.write_bytes(b"KEEP_KICK")
+    with pytest.raises(FileExistsError):
+        flp_builder.sketch_beat_flp(flp_b, style="dark_trap", bars=2, include_preview=False, overwrite=False, dry_run=False)
+    assert kick_b.read_bytes() == b"KEEP_KICK"
+    assert not flp_b.exists()
+
+
+@needs_dsp
+def test_mp2_sec3_hardened_auto_trusted_roots_wal_cache_and_allowed_dirs(tmp_path, monkeypatch):
+    # 1. _is_safe_auto_trusted_root rejects UNC, device paths, control chars, drive roots, $HOME, broad dirs, sensitive dirs
+    #    WITHOUT ever invoking Path.is_dir() or Path.resolve() on UNC/device/broad inputs!
+    bad_roots = [
+        r"\\evil.example\share\samples",
+        "//evil.example/share/samples",
+        r"\\?\C:\Temp\samples",
+        r"\\.\PhysicalDrive0",
+        "C:\\bad\x00path",
+        "C:\\bad\npath",
+        "C:\\",
+        "/",
+        str(Path.home()),
+        str(Path.home() / "Documents"),
+        str(Path.home() / "Downloads"),
+        str(Path.home() / "Desktop"),
+        str(Path.home() / "Pictures"),
+        str(Path.home() / "Videos"),
+        str(Path.home() / "Music"),
+        r"C:\Windows",
+        r"C:\Windows\System32",
+        r"C:\ProgramData",
+        r"C:\Users",
+        str(Path.home() / ".ssh"),
+    ]
+    for br in bad_roots:
+        assert flp_preview._is_safe_auto_trusted_root(br) is False, f"Should reject unsafe root {br!r}"
+
+    safe_sub = tmp_path / "MySamplePacks"
+    safe_sub.mkdir()
+    assert flp_preview._is_safe_auto_trusted_root(str(safe_sub)) is True
+
+    # 2. WAL-mode SQLite DB change invalidates _CRATE_ROOTS_CACHE cleanly!
+    db_file = tmp_path / "wal_index.sqlite"
+    wav1 = safe_sub / "one.wav"
+    wav2 = safe_sub / "two.wav"
+    audio_synth.synthesize_one_shot("kick", wav1, overwrite=True)
+    audio_synth.synthesize_one_shot("snare", wav2, overwrite=True)
+    conn = sqlite3.connect(str(db_file))
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("CREATE TABLE samples (id INTEGER PRIMARY KEY, path TEXT)")
+    conn.execute("INSERT INTO samples (path) VALUES (?)", (str(wav1),))
+    conn.commit()
+
+    monkeypatch.setattr(flp_preview, "_CRATE_ROOTS_CACHE", None)
+    monkeypatch.setattr(paths, "sample_index_db_path", lambda: db_file)
+    files1 = flp_preview._crate_digger_sample_roots()
+    assert isinstance(files1, frozenset) and len(files1) == 1
+
+    # Insert second sample while connection keeps WAL open (only -wal changes, main db stays unchanged!).
+    conn.execute("INSERT INTO samples (path) VALUES (?)", (str(wav2),))
+    conn.commit()
+    files2 = flp_preview._crate_digger_sample_roots()
+    assert len(files2) == 2
+    conn.close()
+
+    # 3. When FLMCP_ALLOWED_DIRS is non-empty, both auto-trusted root helpers are skipped completely!
+    monkeypatch.setenv("FLMCP_ALLOWED_DIRS", str(tmp_path))
+    assert flp_preview._fl_browser_search_roots() == []
+    assert flp_preview._crate_digger_sample_roots() == frozenset()
+
+
+@needs_dsp
+def test_mp2_preview_true_peak_limiter_supersaw_sr_invariance_and_hpf_warnings(tmp_path):
+    from fl_studio_mcp import loudness
+
+    # 1. 4x True-Peak safety ceiling strictly <= -1.0 dBTP even on worst-case alternating hot transients!
+    sr = 44100
+    t = np.arange(sr, dtype=np.float64) / sr
+    # Severe inter-sample overshoot signal (high-amplitude sum of Nyquist/4 and Nyquist/3 sines clipped hot).
+    hot = 2.5 * (np.sin(2.0 * math.pi * (sr * 0.25) * t + math.pi / 4.0) + 0.6 * np.sin(2.0 * math.pi * 220.0 * t))
+    hot_stereo = np.stack([hot, hot], axis=1).astype(np.float32)
+    limited = flp_preview._soft_clip_master(hot_stereo, ceiling_dbfs=-1.0, sr=sr)
+    wav_tp = tmp_path / "tp_check.wav"
+    flp_preview._write_stereo_wav_atomic(wav_tp, limited, sr, overwrite=True)
+    rep = loudness.measure(str(wav_tp))
+    assert rep["true_peak_dbtp"] <= -1.0, f"True peak exceeded -1.0 dBTP: {rep['true_peak_dbtp']:+.3f}"
+
+    # 2. Sample-rate-invariant Supersaw EQ: RMS & <10 kHz centroid consistent between 22050 and 44100 Hz!
+    flp_ss = tmp_path / "ss_inv.flp"
+    flp_builder.build_flp(
+        flp_ss,
+        tempo=128.0,
+        channels=[{"name": "Supersaw Pad", "kind": "generator", "plugin": "FLEX", "mixer_track": 1}],
+        patterns=[{
+            "index": 1,
+            "name": "C",
+            "notes": [{"channel": 0, "midi": m, "start_bar": 0.0, "length_bars": 2.0, "velocity": 0.85} for m in (53, 56, 60, 65)],
+        }],
+        placements=[{"pattern": 1, "track": 1, "start_bar": 1.0, "length_bars": 2.0}],
+        auto_graft_factory=False,
+        overwrite=True,
+        dry_run=False,
+    )
+    r22 = flp_preview.render_flp_preview(flp_ss, output_path=tmp_path / "ss22.wav", sample_rate=22050, overwrite=True)
+    r44 = flp_preview.render_flp_preview(flp_ss, output_path=tmp_path / "ss44.wav", sample_rate=44100, overwrite=True)
+    assert abs(r22["audit"]["rms_dbfs"] - r44["audit"]["rms_dbfs"]) <= 1.0
+    y22, _ = sf.read(str(tmp_path / "ss22.wav"), dtype="float64")
+    y44, _ = sf.read(str(tmp_path / "ss44.wav"), dtype="float64")
+
+    def _band_centroid(y: Any, rate: int) -> float:
+        m = 0.5 * (y[:, 0] + y[:, 1])
+        m = m - np.mean(m)
+        mag = np.abs(np.fft.rfft(m * np.hanning(len(m))))
+        f = np.fft.rfftfreq(len(m), 1.0 / rate)
+        mask = f <= 9500.0
+        return float(np.sum(f[mask] * mag[mask]) / max(1e-12, float(np.sum(mag[mask]))))
+
+    c22 = _band_centroid(y22, 22050)
+    c44 = _band_centroid(y44, 44100)
+    assert abs(c22 - c44) / max(c22, c44) <= 0.15, f"Supersaw centroid drifted across SR: 22k={c22:.1f} vs 44k={c44:.1f}"
+
+    # 3. EDM P0-2 / MP1-SEC-14: Honest HPF warnings for BOTH channel_hpf (0x0013) and mixer_hpf (0x1FD8)!
+    for kind, target, expected_hex in (
+        ("channel_hpf", {"kind": "channel_hpf", "channel": 0}, "0x0013"),
+        ("mixer_hpf", {"kind": "mixer_hpf", "track": 1}, "0x1FD8"),
+    ):
+        flp_h = tmp_path / f"warn_{kind}.flp"
+        flp_builder.build_flp(
+            flp_h,
+            tempo=128.0,
+            channels=[
+                {"name": "Supersaw Pad", "kind": "generator", "plugin": "FLEX", "mixer_track": 1},
+                {
+                    "name": "Build Sweep",
+                    "kind": "automation_clip",
+                    "target": target,
+                    "curve_preset": "buildup_sweep",
+                    "curve_params": {"bars": 2.0},
+                },
+            ],
+            patterns=[{"index": 1, "name": "C", "notes": [{"channel": 0, "midi": 60, "start_bar": 0.0, "length_bars": 2.0}]}],
+            placements=[
+                {"pattern": 1, "track": 1, "start_bar": 1.0, "length_bars": 2.0},
+                {"channel": 1, "track": 2, "start_bar": 1.0, "length_bars": 2.0},
+            ],
+            auto_graft_factory=False,
+            overwrite=True,
+            dry_run=False,
+        )
+        res_h = flp_preview.render_flp_preview(flp_h, output_path=tmp_path / f"warn_{kind}.wav", overwrite=True)
+        assert any(expected_hex in w for w in res_h["warnings"]), f"Missing honest {expected_hex} warning: {res_h['warnings']}"
+
+
+def test_mp2_sec5_automation_dos_caps_and_eq_aliases():
+    assert flp_automation._MAX_PRESET_POINTS == 8192
+
+    # All 5 LFO shapes reject excessive cycle/point counts UPFRONT with ValueError.
+    for shape in ("sine", "triangle", "saw_up", "saw_down", "square"):
+        with pytest.raises(ValueError, match="8192"):
+            flp_automation.generate_automation_curve(
+                "lfo_pump",
+                bars=256.0,
+                shape=shape,
+                rate_bars=1.0 / 256.0,
+            )
+
+    # Sidechain beats > 2048 & vocal_throw phrases > 2048 rejected upfront!
+    with pytest.raises(ValueError, match="2048"):
+        flp_automation.generate_automation_curve(
+            "sidechain_duck",
+            bars=256.0,
+            pattern="custom_beats",
+            beats=[float(i) * 0.25 for i in range(2049)],
+        )
+    with pytest.raises(ValueError, match="2048"):
+        flp_automation.generate_automation_curve(
+            "vocal_throw",
+            bars=256.0,
+            phrases=[(i * 0.1, i * 0.1 + 0.05) for i in range(2049)],
+        )
+
+    # Explicit mixer_eq_low_freq (0x1FD8) & mixer_eq_low_gain (0x1FD0) target aliases round-trip!
+    for kind, expected_off in (("mixer_eq_low_freq", 0x1FD8), ("mixer_eq_low_gain", 0x1FD0)):
+        raw = flp_automation.encode_automation_link(2, {"kind": kind, "track": 3}, target_version=(26, 1, 99))
+        dec = flp_automation.decode_automation_links(raw)
+        assert len(dec) == 1
+        assert (dec[0]["param_id"] & 0xFFFF) == expected_off
+        assert dec[0]["kind"] == kind and dec[0]["track"] == 3
+
+
+@needs_dsp
+def test_mp2_audio_synth_riff_smpl_unity_note_and_downlifter_tail_tuning(tmp_path):
+    import struct
+    import wave
+
+    def _read_smpl_chunk(wav_path: Path) -> tuple[int, tuple[int, ...]] | None:
+        raw = wav_path.read_bytes()
+        pos = 12
+        while pos + 8 <= len(raw):
+            cid = raw[pos : pos + 4]
+            sz = struct.unpack_from("<I", raw, pos + 4)[0]
+            if cid == b"smpl":
+                return 8 + sz, struct.unpack_from("<9I", raw, pos + 8)
+            pos += 8 + sz + (sz & 1)
+        return None
+
+    # 1. Pitched WAVs carry a 68-byte RIFF smpl chunk with exact dwMIDIUnityNote & 0 loops, readable by wave & soundfile!
+    for fn, name, expected_midi, kw in (
+        (audio_synth.synthesize_808, "sub_f1.wav", 29, {"root_note": "F1", "overwrite": True}),
+        (audio_synth.synthesize_riser, "riser_f2.wav", 41, {"style": "pitch_up", "root_note": "F2", "duration_bars": 1.0, "overwrite": True}),
+        (audio_synth.synthesize_downlifter, "down_f2.wav", 41, {"style": "pitch_down", "root_note": "F2", "duration_bars": 2.0, "overwrite": True}),
+        (audio_synth.synthesize_downlifter, "drop_f1.wav", 29, {"style": "sub_drop", "root_note": "F1", "duration_bars": 2.0, "overwrite": True}),
+        (audio_synth.synthesize_pad_oneshot, "pad_f4.wav", 65, {"root_note": "F4", "overwrite": True}),
+        (audio_synth.synthesize_bell_oneshot, "bell_f5.wav", 77, {"root_note": "F5", "overwrite": True}),
+    ):
+        p = tmp_path / name
+        res = fn(p, **kw)
+        assert res["ok"] and res["midi_unity_note"] == expected_midi
+        smpl = _read_smpl_chunk(p)
+        assert smpl is not None
+        chunk_len, fields = smpl
+        assert chunk_len == 68
+        assert fields[3] == expected_midi  # dwMIDIUnityNote
+        assert fields[7] == 0              # cSampleLoops == 0 (never loops one-shots in FL Sampler)
+        # Verify BOTH wave.open and soundfile.read parse cleanly!
+        with wave.open(str(p), "rb") as wf:
+            assert wf.getnchannels() == 2 and wf.getnframes() > 0
+        y, sr = sf.read(str(p), dtype="float64")
+        assert y.ndim == 2 and y.shape[1] == 2 and sr == 44100
+
+    # 2. EDM P2 #3: Downlifter tail settles onto root_note within +-15 cents for BOTH pitch_down & sub_drop!
+    for fname, root_note in (("down_f2.wav", "F2"), ("drop_f1.wav", "F1")):
+        target_hz = audio_synth.note_to_hz(root_note)
+        y, sr = sf.read(str(tmp_path / fname), dtype="float64")
+        mono = y.mean(axis=1)
+        tail = mono[int(0.81 * len(mono)) : int(0.97 * len(mono))]
+        measured = _fundamental_hz(tail, sr, lo=max(18.0, target_hz * 0.65), hi=target_hz * 1.5)
+        cents_err = abs(1200.0 * math.log2(measured / target_hz))
+        assert cents_err <= 15.0, f"{fname} tail off by {cents_err:.1f} cents ({measured:.2f} Hz vs {target_hz:.2f} Hz)"
+
+
+@needs_dsp
+def test_mp2_kit_builder_root_note_choke_groups_sidechain_and_in_key_notes(tmp_path):
+    proj = tmp_path / "base.flp"
+    flp_builder.build_flp(
+        proj,
+        tempo=140.0,
+        channels=[{"name": "Init", "kind": "generator", "plugin": "3x Osc", "mixer_track": 1}],
+        auto_graft_factory=False,
+        overwrite=True,
+        dry_run=False,
+    )
+    mgr = flp_transaction.FlpTransactionManager()
+    res = kit_builder.build_kit(
+        style="dark_trap",
+        key="F",
+        scale="minor",
+        project_path=proj,
+        output_dir=tmp_path / "kit",
+        db_path=tmp_path / "none.db",
+        patch_db_path=tmp_path / "none_p.db",
+        preview_wav=False,
+        commit=True,
+        check_changed_fn=lambda: False,
+        tx_manager=mgr,
+    )
+    assert res["ok"] and res["transaction"]["committed"] is True
+    info = flp_parser.inspect_flp(proj)
+    by_name = {c["name"]: c for c in info["channels"]}
+    ch_kick = by_name["Dark Trap Kick"]
+    ch_hat = by_name["Dark Trap Hat"]
+    ch_ohat = by_name["Dark Trap Open Hat"]
+    ch_808 = by_name["Dark Trap 808"]
+
+    assert ch_kick["cut_group"] > 0 and ch_kick["cut_group"] == ch_kick["cut_by"]
+    assert ch_hat["cut_group"] == 4 and ch_hat["cut_by"] == 4
+    assert ch_ohat["cut_group"] == 5 and ch_ohat["cut_by"] == 4
+    assert ch_808["root_note"] == 29  # F1 == MIDI 29
+    assert ch_808["cut_group"] > 0 and ch_808["cut_group"] == ch_808["cut_by"]
+
+    # Kick -> 808 sidechain routing queued and committed!
+    graph = flp_preview.inspect_flp_render_graph(proj)
+    kick_routes = graph["mixer_routing"]["by_track"].get(ch_kick["mixer_track"], [])
+    assert any(r["dst"] == ch_808["mixer_track"] and r["sidechain"] for r in kick_routes)
+
+    # Kit Check 808 notes emitted at actual F1 root_note MIDI pitch (29, 30 in phrygian/minor), NOT MIDI 60!
+    pat = next(p for p in info["patterns"] if p["name"] == "Dark Trap Kit Check")
+    n808 = [n["midi"] for n in pat["notes"] if n["channel"] == ch_808["index"]]
+    assert n808 and min(n808) == 29 and max(n808) < 48
+
+
+def test_mp2_sec12_replace_sample_macro_dots_spaces_and_ev234_without_ch_type(tmp_path):
+    # 1. Macro validation rejects whitespace-padded '..', '...', '.. ', and trailing dots/spaces.
+    flp_path = tmp_path / "macro_sec.flp"
+    flp_builder.build_flp(
+        flp_path,
+        tempo=130.0,
+        channels=[{"name": "Kick", "kind": "sampler", "mixer_track": 1}],
+        auto_graft_factory=False,
+        overwrite=True,
+        dry_run=False,
+    )
+    mgr = flp_transaction.FlpTransactionManager()
+    tx = mgr.begin(flp_path, label="sec12")
+    for bad_macro in (
+        "%Data%/ .. /secret.wav",
+        "%Data%/.../secret.wav",
+        "%Data%/.. /secret.wav",
+        "%FLStudioFactoryData%/Packs./kick.wav",
+        "%FLStudioFactoryData%/Packs /kick.wav",
+    ):
+        with pytest.raises(ValueError, match="unsafe FL macro"):
+            mgr.queue(tx["tx_id"], "replace_sample", channel=0, sample_path=bad_macro)
+        with pytest.raises(ValueError, match="unsafe FL macro"):
+            flp_transaction._ops._apply_replace_sample_op(
+                flp_path.read_bytes(), {"channel": 0, "sample_path": bad_macro}
+            )
+    mgr.abort(tx["tx_id"])
+
+    # 2. Automation clip channel carrying ev 234 with ev 21 stripped (ch_type != 5) is STILL rejected!
+    auto_flp = tmp_path / "auto_no_ev21.flp"
+    flp_builder.build_flp(
+        auto_flp,
+        tempo=130.0,
+        channels=[
+            {
+                "name": "AutoNoType",
+                "kind": "automation_clip",
+                "points": [{"bar": 0.0, "value": 0.0}, {"bar": 2.0, "value": 1.0}],
+            }
+        ],
+        overwrite=True,
+        dry_run=False,
+    )
+    raw = auto_flp.read_bytes()
+    import struct
+
+    events = list(flp_parser._iter_raw_events(memoryview(raw)[22:]))
+    # Strip ev 21 (ch_type=5) so ONLY ev 234 marks it as an automation clip!
+    body = b"".join(bytes(r) for k, _, r in events if k != 21)
+    stripped_flp = raw[:18] + struct.pack("<I", len(body)) + body
+    with pytest.raises(ValueError, match="automation_clip"):
+        flp_transaction._ops._apply_replace_sample_op(
+            stripped_flp, {"channel": 0, "sample_path": "%Data%/Packs/Drums/Kicks/Kick.wav"}
+        )
+
+
+@needs_dsp
+def test_mp2_ux_compact_inspect_flp_and_session_console_meters(tmp_path):
+    from fl_studio_mcp import session_console
+    from fl_studio_mcp.tools import project as project_tools
+
+    # Collect registered project tools cleanly without needing live FL.
+    reg: dict[str, Any] = {}
+
+    class _Reg:
+        def read(self, _title: str, **_kw: Any):
+            return lambda fn: reg.setdefault(fn.__name__, fn)
+
+        def write(self, _title: str, **_kw: Any):
+            return lambda fn: reg.setdefault(fn.__name__, fn)
+
+    project_tools.register(_Reg())  # type: ignore[arg-type]
+
+    beat_flp = tmp_path / "beat4.flp"
+    session_console.clear_telemetry()
+    try:
+        sk = reg["project_flp_sketch_beat"](
+            output_path=str(beat_flp),
+            style="dark_trap",
+            key="F",
+            scale="minor",
+            bars=4,
+            include_preview=True,
+            overwrite=True,
+            dry_run=False,
+            include_media=False,
+        )
+        assert sk["ok"] and sk["preview_sample_rate"] == 44100
+        # UX P2 #12: project_flp_sketch_beat pushed meters to session_console!
+        tel1 = session_console.latest_telemetry()
+        assert tel1["meters"]["lufs_integrated"] is not None
+        assert tel1["meters"]["true_peak_db"] is not None
+        assert tel1["meters"]["correlation"] is not None
+
+        # UX P2 #12: project_flp_preview also pushes meters to session_console!
+        session_console.clear_telemetry()
+        pv = reg["project_flp_preview"](
+            path=str(beat_flp),
+            output_path=str(tmp_path / "pv.wav"),
+            overwrite=True,
+            include_media=False,
+        )
+        assert pv["ok"]
+        tel2 = session_console.latest_telemetry()
+        assert tel2["meters"]["lufs_integrated"] == pytest.approx(pv["audit"]["integrated_lufs"], abs=0.05)
+        assert tel2["meters"]["true_peak_db"] == pytest.approx(pv["audit"]["true_peak_dbtp"], abs=0.05)
+
+        # UX P0 #2: project_inspect_flp strips raw notes by default (< 4 KB compact JSON vs > 20 KB full)!
+        compact = reg["project_inspect_flp"](path=str(beat_flp))
+        full = reg["project_inspect_flp"](path=str(beat_flp), include_notes=True)
+        one_pat = reg["project_inspect_flp"](path=str(beat_flp), pattern_index=2)
+
+        compact_bytes = len(json.dumps(compact, separators=(",", ":")).encode("utf-8"))
+        full_bytes = len(json.dumps(full, separators=(",", ":")).encode("utf-8"))
+        assert compact_bytes < 4096, f"Compact inspect_flp still too big: {compact_bytes} bytes"
+        assert full_bytes > compact_bytes * 3
+        for pat in compact["patterns"]:
+            assert "notes" not in pat
+            assert pat["note_count"] > 0
+            assert isinstance(pat["channels_used"], list) and pat["channels_used"]
+            assert isinstance(pat["pitch_range"], list) and len(pat["pitch_range"]) == 2
+            assert pat["length_bars"] > 0.0
+        assert all("notes" in pat and len(pat["notes"]) == pat["note_count"] for pat in full["patterns"])
+        for pat in one_pat["patterns"]:
+            if pat["index"] == 2:
+                assert "notes" in pat and len(pat["notes"]) == pat["note_count"]
+            else:
+                assert "notes" not in pat and pat["note_count"] > 0
+    finally:
+        session_console.clear_telemetry()

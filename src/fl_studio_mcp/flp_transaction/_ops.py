@@ -196,6 +196,19 @@ def _validate_automation_op(
     return out
 
 
+def _is_unsafe_fl_macro(text: str) -> bool:
+    """True if an FL symbolic macro sample path (`%FLStudio*`/`%Data%`) is malformed or traverses."""
+    pkg = _pkg()
+    if not pkg._FL_MACRO_PREFIX_RE.match(text) or ":" in text or "\\\\" in text or "//" in text:
+        return True
+    for seg in text.replace("\\", "/").split("/"):
+        if not seg or seg == ".":
+            continue
+        if seg.strip() == ".." or seg.endswith((".", " ")):
+            return True
+    return False
+
+
 def _validate_replace_sample_op(payload: dict[str, Any]) -> dict[str, Any]:
     pkg = _pkg()
     op = "replace_sample"
@@ -210,13 +223,7 @@ def _validate_replace_sample_op(payload: dict[str, Any]) -> dict[str, Any]:
         raise ValueError(f"{op}: 'sample_path' contains invalid control characters")
     lower = text.casefold()
     if lower.startswith("%flstudio") or lower.startswith("%data%"):
-        if (
-            not pkg._FL_MACRO_PREFIX_RE.match(text)
-            or ":" in text
-            or "\\\\" in text
-            or "//" in text
-            or any(seg == ".." for seg in text.replace("\\", "/").split("/"))
-        ):
+        if _is_unsafe_fl_macro(text):
             raise ValueError(f"{op}: unsafe FL macro sample_path {text!r}")
     else:
         guarded = pkg.path_guard.guard_path(text, mode="read", purpose="replace_sample", allow_missing=False)
@@ -505,13 +512,7 @@ def _apply_replace_sample_op(
         raise ValueError("replace_sample: 'sample_path' must be a valid path string")
     lower = new_path.casefold()
     if lower.startswith("%flstudio") or lower.startswith("%data%"):
-        if (
-            not pkg._FL_MACRO_PREFIX_RE.match(new_path)
-            or ":" in new_path
-            or "\\\\" in new_path
-            or "//" in new_path
-            or any(seg == ".." for seg in new_path.replace("\\", "/").split("/"))
-        ):
+        if _is_unsafe_fl_macro(new_path):
             raise ValueError(f"replace_sample: unsafe FL macro sample_path {new_path!r}")
     else:
         guarded = pkg.path_guard.guard_path(new_path, mode="read", purpose="replace_sample", allow_missing=False)
@@ -550,6 +551,7 @@ def _apply_replace_sample_op(
         raise ValueError(f"replace_sample: channel {channel} not found in project")
 
     ch_type: int | None = None
+    has_ev234 = False
     ev196_idx: int | None = None
     ev135_idx: int | None = None
     old_path: str | None = None
@@ -557,13 +559,15 @@ def _apply_replace_sample_op(
         k, pl, _ = events[i]
         if k == 21:
             ch_type = int.from_bytes(pl, "little")
+        elif k == 234:
+            has_ev234 = True
         elif k == 196:
             ev196_idx = i
             old_path = pkg.flp_parser._string(pl, unicode_str)
         elif k == 135 and ev135_idx is None:
             ev135_idx = i
 
-    if ch_type == 5:
+    if ch_type == 5 or has_ev234:
         raise ValueError(f"replace_sample: channel {channel} is an automation_clip, not a Sampler/Audio Clip")
     if ch_type == 2 and ev196_idx is None:
         raise ValueError(f"replace_sample: channel {channel} is a generator without a sample path")
