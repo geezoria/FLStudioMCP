@@ -317,8 +317,11 @@ def capability_report(*, bridge_info: dict[str, Any] | None = None) -> dict[str,
         "capture_backends": capture_backends(),
     }
     if report["bridge_version_mismatch"]:
-        report["bridge_hint"] = ("Run fl_setup(action='update_bridge') (setup_update_bridge), then restart "
-                                 "FL Studio (or reload the MIDI script) so FL runs the matching bridge.")
+        report["bridge_hint"] = (
+            "Run fl_project(action='setup', args={'action': 'update_bridge'}) "
+            "(flat: fl_setup(action='update_bridge') / setup_update_bridge), then restart "
+            "FL Studio (or reload the MIDI script) so FL runs the matching bridge."
+        )
 
     version = cli.installed_fl_version()
     report["fl_installed_version"] = _version_str(version)
@@ -368,11 +371,20 @@ def setup_check() -> dict[str, Any]:
         issues.append(_issue("bridge_script_missing", "error", f"Bridge script missing: {bridge['path']}",
                              fixable=can_copy, fix="fl_setup(action='install_bridge')"))
     elif bridge["state"] == "outdated":
+        inst_ver = bridge["installed_version"]
+        bund_ver = bridge["bundled_version"]
+        if inst_ver and bund_ver and inst_ver == bund_ver:
+            outdated_msg = f"Bridge script content differs from bundled {bund_ver} (SHA mismatch)"
+        else:
+            outdated_msg = (
+                f"Bridge script is outdated ({inst_ver} installed, "
+                f"{bund_ver} bundled)."
+            )
         issues.append(_issue(
             "bridge_script_outdated", "error",
-            f"Bridge script is outdated ({bridge['installed_version']} installed, "
-            f"{bridge['bundled_version']} bundled).",
-            fixable=can_copy, fix="fl_setup(action='update_bridge'), then restart FL Studio"))
+            outdated_msg,
+            fixable=can_copy,
+            fix="fl_project(action='setup', args={'action': 'update_bridge'}), then restart FL Studio"))
     if piano["state"] in ("missing", "outdated"):
         issues.append(_issue(f"piano_roll_script_{piano['state']}", "warning",
                              f"Piano-roll script {piano['state']}: {piano['path']}",
@@ -504,8 +516,11 @@ def _next_steps(issues: list[dict[str, Any]], instances: int) -> list[str]:
         return ["Everything is set up. Ask the assistant to ping FL Studio."]
     steps = []
     if any(i["fixable"] for i in issues):
-        steps.append("Run fl_setup(action='fix') (setup_fix) to repair: "
-                     + ", ".join(i["id"] for i in issues if i["fixable"]) + ".")
+        steps.append(
+            "Run fl_project(action='setup', args={'action': 'fix'}) "
+            "(flat: fl_setup / setup_fix) to repair: "
+            + ", ".join(i["id"] for i in issues if i["fixable"]) + "."
+        )
     for i in issues:
         if not i["fixable"] and i["severity"] in ("error", "warning"):
             steps.append(i["fix"])

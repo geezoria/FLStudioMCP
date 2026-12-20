@@ -649,3 +649,31 @@ def test_monkeypatch_flp_transaction_dynamic_dispatch_targets(monkeypatch, tmp_p
         "_rehydrate_ops",
     ):
         assert expected in hits, f"Expected dynamic dispatch through flp_transaction for {expected}; got {hits!r}"
+
+
+def test_resolve_project_path_sync_fallback_keeps_helpers_under_600_loc(monkeypatch, tmp_path):
+    """MP2-1: `_resolve_project_path(None)` falls back to `project_sync.list_tracked()` while `_helpers.py` stays < 600 LOC."""
+    from fl_studio_mcp import project_sync
+
+    helpers_file = Path(project_tools.__file__).parent / "_helpers.py"
+    assert len(helpers_file.read_text(encoding="utf-8").splitlines()) < 600
+
+    flp = _make_tiny_flp(tmp_path / "TrackedFallback.flp")
+    project_sync.reset_sync_tracker()
+    try:
+        project_sync.record_disk_commit(flp, summary="fallback")
+        monkeypatch.setattr(
+            project_tools.flp_transaction,
+            "resolve_live_project_path",
+            lambda *, window_title: {"ok": False, "error": "unsaved_project"},
+        )
+        monkeypatch.setattr(
+            project_tools.fl_windows,
+            "fl_main_window_title",
+            lambda: "TrackedFallback.flp - FL Studio 2026",
+            raising=False,
+        )
+        resolved_path, err = project_tools._resolve_project_path(None)
+        assert err is None and resolved_path is not None and Path(resolved_path).resolve() == flp.resolve()
+    finally:
+        project_sync.reset_sync_tracker()

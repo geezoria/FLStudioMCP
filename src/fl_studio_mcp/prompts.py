@@ -127,6 +127,11 @@ def register(mcp: MCPServer) -> None:
                with `fl_plugins(action="shape_sound")` (flat: `plugin_shape_sound`). If the
                groove is ready to audition, offer to switch to Pattern mode via
                `fl_transport(action="set_loop_mode", args={{"mode": "pattern"}})`.
+
+            Fast 1-call offline alternative (works even while FL Studio is closed): call
+            `fl_flp(action="flp_sketch_beat", args={{"output_path": "<path.flp>", "style": {genre!r}, "bpm": {bpm}, "bars": {bars}, "dry_run": false}})`
+            to compile a complete beat project with synthesized one-shots, then audition it
+            without closing FL via `fl_flp(action="flp_preview", args={{"path": "<path.flp>"}})`.
             """)
 
     @mcp.prompt(title="Write a Chord Progression")
@@ -230,7 +235,9 @@ def register(mcp: MCPServer) -> None:
                Preview fader changes with `fl_mixer(action="gain_stage", args={"dry_run": true})`.
                When a bounce of the mix exists, call `fl_mixer(action="analyze_sections")`
                (flat: `mixer_analyze_sections`) on it to compare per-section loudness, dynamics
-               and width and flag sections that sag or jump.
+               and width and flag sections that sag or jump, and run
+               `fl_audio(action="delivery_check")` (flat: `audio_delivery_check`) to check
+               streaming/club LUFS and true-peak delivery compliance.
             3. Present prioritized suggestions with exact tracks and values and get my
                agreement before changing anything. Apply approved fixes one at a time after
                `fl_mixer(action="checkpoint_save")` (`fl_mixer(action="set_volume_db")` for levels
@@ -280,14 +287,18 @@ def register(mcp: MCPServer) -> None:
                once first if the index is missing) and graft the chosen presets in the queued
                operations.
             3. Queue each structural edit (clips, markers, grafted synths or FX chains,
-               automation clips) with `fl_flp(action="tx_queue")` (flat: `project_tx_queue`).
+               automation clips — including rhythmic `curve_preset` presets such as
+               `sidechain_duck`, `buildup_sweep`, or `trance_gate`) with
+               `fl_flp(action="tx_queue")` (flat: `project_tx_queue`).
                Keep the plan small and named.
             4. Call `fl_flp(action="tx_preview", args={{"tx_id": <tx_id>}})`
                (flat: `project_tx_preview`) and show me the planned diff: added/moved clips,
                markers, channels and any warnings. Wait for my explicit confirmation. If I
                decline, call `fl_flp(action="tx_abort", args={{"tx_id": <tx_id>}})` and stop.
             5. After I confirm, call `fl_flp(action="tx_commit", args={{"tx_id": <tx_id>}})`
-               (flat: `project_tx_commit`). Report the new version id and output path, coordinate
+               (flat: `project_tx_commit`). Optionally audition the updated file offline without
+               closing FL via `fl_flp(action="flp_preview", args={{"path": {project_path!r}}})`.
+               Report the new version id and output path, coordinate
                reloading the updated `.flp` back into FL with `fl_flp(action="sync_handoff")`
                (`mode="reload_after_edit"`, then `mode="mark_reloaded"` after manual File > Recent
                files reload on Windows), and mention `fl_flp(action="versions")`,
@@ -324,9 +335,10 @@ def register(mcp: MCPServer) -> None:
                bands and limiter ceiling and get my agreement before applying them. Repeat
                bounce -> fit -> apply in small steps until it converges.
             5. Verify with `fl_audio(action="loudness_report")` (flat: `audio_loudness_report`)
-               on a render (or `fl_mixer(action="listen")` live): integrated LUFS near
-               {target_lufs}, true peak at or below -1 dBTP, and no new clipping. Roll back with
-               `fl_mixer(action="checkpoint_restore")` if it got worse.
+               and `fl_audio(action="delivery_check")` (flat: `audio_delivery_check`) on a render
+               (or `fl_mixer(action="listen")` live): integrated LUFS near {target_lufs}, true peak
+               at or below -1 dBTP, platform delivery checks passing, and no new clipping. Roll back
+               with `fl_mixer(action="checkpoint_restore")` if it got worse.
             6. Save the target, reference and final settings with
                `fl_flp(action="memory_update")` (flat: `project_memory_update`).
             """)
@@ -420,11 +432,13 @@ def register(mcp: MCPServer) -> None:
                project (or use `fl_flp(action="sync_handoff")` to coordinate reload and
                `mark_reloaded` if FL is running on Windows). Report the version id and output path.
             5. Once FL has reopened the project, apply each entry of the `live_fx_plan` from
-               Step 2's `audio_build_kit` result via `fl_mixer(action="apply_chain")` (not from
-               `project_tx_commit`) and verify the slots with `fl_plugins(action="list_mixer_track")`.
-               Optionally refine the 808 or drum bus tone semantically via
-               `fl_plugins(action="semantic_map")` and `fl_plugins(action="shape_sound")`.
-               Then save the kit style and key with `fl_flp(action="memory_update")`.
+               `fl_audio(action="build_kit")` (flat: Step 2's `audio_build_kit` result, not from
+               `fl_flp(action="tx_commit")` / `project_tx_commit`) via
+               `fl_mixer(action="apply_chain")` and verify the slots with
+               `fl_plugins(action="list_mixer_track")`. Optionally refine the 808 or drum bus
+               tone semantically via `fl_plugins(action="semantic_map")` and
+               `fl_plugins(action="shape_sound")`. Then save the kit style and key with
+               `fl_flp(action="memory_update")`.
             """)
 
     @mcp.prompt(title="Arrange Song from Reference")
@@ -444,10 +458,11 @@ def register(mcp: MCPServer) -> None:
             step1 = dedent(f"""                1. No reference was given: use the {template} blueprint. Summarize its
                    sections and bar lengths for me before arranging.""")
             source = f"the {template} template"
+        ref_json = f', "reference_path": {reference_path!r}' if reference_path else ""
         return _START + step1 + "\n" + dedent(f"""            2. Call `fl_flp(action="memory_get", args={{"flp_path": {project_path!r}}})` and
                `fl_flp(action="inspect_flp", args={{"path": {project_path!r}}})` to map the
                existing patterns and playlist tracks. Then call
-               `fl_flp(action="arrange_song", args={{"project_path": {project_path!r}, "template": {template!r}}})`
+               `fl_flp(action="arrange_song", args={{"project_path": {project_path!r}{ref_json}, "template": {template!r}}})`
                (flat: `project_arrange_song`) on `{project_path}` following {source}. It stages
                the arrangement as an offline transaction and returns its `tx_id`.
             3. Review the energy curve in the Session Console (`fl_project(action="session_console")`)
@@ -479,11 +494,12 @@ def register(mcp: MCPServer) -> None:
                Some fixes need FL Studio closed or restarted; tell me exactly when to close and
                start it again.
             4. Call fl_ping again (and optionally run
-               `fl_project(action='setup', args={'action': 'self_test', 'test_audio_loopback': True})`
+               `fl_project(action="setup", args={"action": "self_test", "test_audio_loopback": true})`
                to verify the live end-to-end chain and audio loopback) and report the capabilities
                it lists. If audio tools (loudness, live listening, reference matching, stems) are
                unavailable, explain that they need the optional [audio] extra:
                `pip install "flmcp-studio[audio]"` (or `uvx --with "flmcp-studio[audio]" flmcp`,
                or the full-audio Claude Desktop bundle), then restart the MCP client.
-            5. End with the next step I can try, such as the Make a Beat prompt.
+            5. End with the next step I can try, such as the Make a Beat prompt or launching the
+               standalone live Session Console with `flmcp console`.
             """)

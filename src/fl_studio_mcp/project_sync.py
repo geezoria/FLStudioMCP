@@ -1394,6 +1394,8 @@ class ProjectSyncTracker:
         # Windows while FL Studio is running, or platforms without auto-reopen: never spawn a duplicate instance.
         guidance = _build_reload_guidance(path, fl_running=running)
         sync = self.get_sync_status(path, fl_running=running, fl_title=fl_title)
+        _, title_dirty = _parse_title_info(sync.get("fl_title")) if running else (None, False)
+        fl_dirty = sync.get("state") == "fl_dirty" or title_dirty
         steps = [
             f"In FL Studio, choose File -> Recent files -> {pname} (or File -> Open '{path}').",
             "Reload the updated disk revision (confirming/discarding any prompt as appropriate).",
@@ -1405,6 +1407,11 @@ class ProjectSyncTracker:
                 f"Reopen '{pname}' via File -> Recent files -> {pname}, then call "
                 "sync_handoff(mode='mark_reloaded') or click 'Mark Reloaded' in Session Console."
             )
+            if not fl_dirty:
+                hint += (
+                    " Alternatively, pass allow_restart=True for a clean automatic relaunch "
+                    "while FL Studio has no unsaved edits."
+                )
         else:
             hint = (
                 f"Automatic project reload is not supported on {sys.platform}. "
@@ -1484,6 +1491,10 @@ def reset_sync_tracker(*, clear_persisted: bool = False) -> None:
             state_store.clear_state(SYNC_STATE_NAMESPACE, base_dir=prev_state_dir)
         elif prev is None and state_store.env_requests_persistence():
             state_store.clear_state(SYNC_STATE_NAMESPACE)
+
+
+def list_tracked() -> list[dict[str, Any]]:
+    return get_sync_tracker().list_tracked()
 
 
 def record_live_baseline(
@@ -1580,6 +1591,7 @@ __all__ = [
     "file_fingerprint",
     "get_sync_status",
     "get_sync_tracker",
+    "list_tracked",
     "mark_reloaded",
     "prepare_save_handoff",
     "record_disk_commit",

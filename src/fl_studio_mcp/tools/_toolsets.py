@@ -27,7 +27,6 @@ from ._compact import (
     ROUTER_DEFS,
     build_router_lookup,
     compact_args_schema,
-    compact_params,
     register_compact_routers,
 )
 from ._meta import ToolRegistrar, ToolSpec
@@ -191,6 +190,14 @@ _CANONICAL_STEMS: dict[str, str] = {
     "basslines": "bassline", "sends": "send", "bands": "band", "slots": "slot",
     "meters": "meter", "peaks": "peak", "levels": "level", "faders": "fader",
     "tools": "tool", "colors": "color", "colours": "color", "colour": "color",
+    "transposing": "transpose", "transposed": "transpose", "transposition": "transpose",
+    "pitching": "pitch", "shifted": "shift", "shifting": "shift",
+    "muting": "mute", "muted": "mute", "soloing": "solo", "soloed": "solo",
+    "freezing": "freeze", "frozen": "freeze", "swapping": "swap", "swapped": "swap",
+    "replacing": "replace", "replaced": "replace",
+    "detecting": "detect", "detected": "detect",
+    "analyzing": "analyze", "analysing": "analyze", "analyse": "analyze", "analyzed": "analyze",
+    "triplets": "triplet", "reverbs": "reverb", "delays": "delay",
 }
 
 _PROTECTED_TOKENS = frozenset({
@@ -300,8 +307,74 @@ _PRODUCER_SYNONYMS: dict[str, tuple[str, ...]] = {
     "drum and bass": ("dnb", "drum", "bass", "flip", "groove", "remix"),
     "lfo": ("automate", "formula", "vfx", "script", "envelope"),
     "vfx": ("vfx", "script", "generate", "install"),
+    "patcher": ("vfx", "script", "generate", "list"),
+    "trance gate": ("vfx", "script", "generate", "automate"),
+    "lfo controller": ("vfx", "script", "generate", "lfo"),
+    "snare roll": ("buildup", "script", "generate", "drum", "roll"),
     "acapella": ("acapella", "vocal", "bpm", "key", "match"),
+    "freeze": ("bounce", "stem", "render", "export"),
+    "swap": ("replace", "sample", "tx", "queue"),
+    "replace": ("swap", "sample", "tx", "queue"),
+    "transpose": ("transpose", "pitch", "note", "pattern"),
+    "pitch shift": ("pitch", "transpose", "channel", "sample"),
+    "mute": ("mute", "mixer", "channel", "track"),
+    "solo": ("solo", "mixer", "channel", "track"),
+    "console": ("session", "console", "ui"),
+    "session console": ("session", "console", "ui"),
+    "delivery": ("delivery", "loudness", "lufs", "streaming", "clip"),
+    "compliance": ("delivery", "loudness", "lufs", "streaming", "clip"),
+    "broadcast": ("delivery", "loudness", "lufs", "streaming"),
+    "tidal": ("delivery", "loudness", "lufs", "streaming"),
 }
+
+# Extra flagship literal slugs indexed directly into key tools' searchable corpus.
+_EXTRA_LITERAL_TOKENS: dict[str, tuple[str, ...]] = {
+    "fl_script_generate": (
+        "pr_buildup_snare_roll",
+        "vfx_sidechain_lfo",
+        "vfx_trance_gate_ctrl",
+        "vfx_wobble_lfo",
+        "vfx_macro_morph",
+        "pr_chord_arp_progression",
+        "vfx_euclidean_arp",
+        "vfx_chord_strummer",
+        "vfx_scale_harmonizer",
+        "vfx_velocity_humanizer",
+        "vfx_probability_gate",
+        "vfx_octave_doubler",
+        "pr_euclidean_rhythm",
+        "pr_chord_strum",
+        "pr_scale_quantize_humanize",
+        "pr_bass_slide_generator",
+        "pr_velocity_crescendo",
+        "pr_call_response_echo",
+        "patcher",
+    ),
+    "fl_script_list": (
+        "pr_buildup_snare_roll",
+        "vfx_sidechain_lfo",
+        "vfx_trance_gate_ctrl",
+        "vfx_wobble_lfo",
+        "vfx_macro_morph",
+        "pr_chord_arp_progression",
+        "patcher",
+    ),
+    "project_tx_queue": (
+        "replace_sample",
+        "set_mixer_routing",
+        "graft_channel",
+        "graft_mixer_chain",
+        "add_automation_clip",
+    ),
+}
+
+_STREAMING_DELIVERY_TERMS = frozenset({
+    "spotify", "apple", "youtube", "streaming", "delivery", "compliance", "tidal", "broadcast",
+})
+_DELIVERY_CHECK_TERMS = frozenset({
+    "clip", "check", "ready", "release", "delivery", "compliance",
+})
+_ANALYZE_GATE_TERMS = frozenset({"detect", "analyze", "analyse", "find", "key"})
 
 # Curated intent boosts: word-boundary triggers -> boosted canonical tools.
 _INTENT_BOOSTS: tuple[tuple[tuple[str, ...], dict[str, float]], ...] = (
@@ -541,12 +614,12 @@ _INTENT_BOOSTS: tuple[tuple[tuple[str, ...], dict[str, float]], ...] = (
         },
     ),
     (
-        ("lfo", "vfx", "pyscript", "euclidean"),
+        ("lfo", "vfx", "pyscript", "euclidean", "patcher", "lfo controller", "trance gate", "snare roll"),
         {
-            "fl_script_generate": 15.0,
-            "project_flp_add_automation": 13.5,
-            "automation_record_plugin_param": 11.0,
-            "fl_script_list": 9.5,
+            "fl_script_generate": 17.5,
+            "project_flp_add_automation": 12.0,
+            "automation_record_plugin_param": 10.0,
+            "fl_script_list": 11.0,
         },
     ),
     (
@@ -605,7 +678,23 @@ _INTENT_BOOSTS: tuple[tuple[tuple[str, ...], dict[str, float]], ...] = (
     ),
     (
         ("delivery", "compliance", "release ready", "tidal", "broadcast"),
-        {"audio_delivery_check": 17.0, "audio_loudness_report": 12.0, "mixer_fit_eq2_master": 10.0},
+        {"audio_delivery_check": 19.0, "audio_loudness_report": 12.0, "mixer_fit_eq2_master": 10.0},
+    ),
+    (
+        ("session console", "console"),
+        {"fl_session_console": 24.0},
+    ),
+    (
+        ("freeze", "freeze track"),
+        {"mixer_bounce_stems": 20.0, "project_render": 15.0},
+    ),
+    (
+        ("pitch shift",),
+        {"channel_set_pitch": 20.0, "piano_roll_transpose": 16.0},
+    ),
+    (
+        ("transpose",),
+        {"piano_roll_transpose": 20.0, "project_tx_queue": 14.0, "channel_set_pitch": 10.0},
     ),
 )
 
@@ -624,6 +713,32 @@ _META_EXEMPT_TERMS = frozenset({
     "introspect", "benchmark", "flbench", "toolset", "toolsets", "catalog",
     "troubleshoot", "reconnect",
 })
+
+
+def _damerau_distance(a: str, b: str) -> int:
+    """Optimal string alignment (Damerau-Levenshtein) distance treating adjacent swaps as cost 1."""
+    la, lb = len(a), len(b)
+    if a == b:
+        return 0
+    if la == 0:
+        return lb
+    if lb == 0:
+        return la
+    prev2 = list(range(lb + 1))
+    prev1 = [1] + [0] * lb
+    for j in range(1, lb + 1):
+        prev1[j] = min(prev2[j] + 1, prev1[j - 1] + 1, prev2[j - 1] + (0 if a[0] == b[j - 1] else 1))
+    for i in range(2, la + 1):
+        cur = [i] + [0] * lb
+        ai = a[i - 1]
+        for j in range(1, lb + 1):
+            cost = 0 if ai == b[j - 1] else 1
+            best = min(prev1[j] + 1, cur[j - 1] + 1, prev1[j - 1] + cost)
+            if ai == b[j - 2] and j > 1 and a[i - 2] == b[j - 1]:
+                best = min(best, prev2[j - 2] + 1)
+            cur[j] = best
+        prev2, prev1 = prev1, cur
+    return prev1[lb]
 
 
 def _tokenize_raw(text: str) -> list[str]:
@@ -697,9 +812,9 @@ def _extract_param_metadata(fn: Any) -> tuple[list[str], list[str], list[str]]:
             args = get_args(ann)
             if args:
                 _walk_ann(args[0])
-                for meta in args[1:]:
-                    if isinstance(meta, FieldInfo) and isinstance(meta.description, str) and meta.description:
-                        field_descs.append(meta.description)
+                for item in args[1:]:
+                    if isinstance(item, FieldInfo) and isinstance(item.description, str) and item.description:
+                        field_descs.append(item.description)
         elif origin in (Union, UnionType, list, tuple, set, frozenset, dict):
             for sub in get_args(ann):
                 _walk_ann(sub)
@@ -753,7 +868,7 @@ class _SearchIndex:
             p_names, lits, f_descs = _extract_param_metadata(spec.fn)
             param_tf = Counter(_tokenize_stemmed(" ".join(p_names)))
             lit_tokens: list[str] = []
-            for lv in lits:
+            for lv in (*lits, *_EXTRA_LITERAL_TOKENS.get(name, ())):
                 lit_low = lv.strip().casefold()
                 if lit_low:
                     lit_tokens.append(lit_low)
@@ -807,6 +922,23 @@ class _SearchIndex:
             for tok, freq in df.items()
         }
         self.vocab: list[str] = sorted(tok for tok in df if len(tok) >= 4)
+        syn_words = {k for k in _PRODUCER_SYNONYMS if " " not in k}
+        trigger_words = {trig for triggers, _ in _INTENT_BOOSTS for trig in triggers if " " not in trig}
+        self.known_tokens: frozenset[str] = (
+            frozenset(self.idf)
+            | syn_words
+            | set(_CANONICAL_STEMS)
+            | trigger_words
+            | _STOPWORDS
+        )
+        self.priority_vocab: frozenset[str] = frozenset(syn_words | trigger_words | set(_CANONICAL_STEMS))
+        fuzzy_pool = (
+            set(self.vocab)
+            | {w for w in syn_words if len(w) >= 4}
+            | {w for w in _CANONICAL_STEMS if len(w) >= 4}
+            | {w for w in trigger_words if len(w) >= 4}
+        ) - _STOPWORDS
+        self.fuzzy_vocab: list[str] = sorted(fuzzy_pool)
         self.identifier_map: dict[str, list[str]] = {}
         for doc in self.docs.values():
             self.identifier_map.setdefault(doc.name_low, []).append(doc.name)
@@ -931,10 +1063,47 @@ class _SearchIndex:
         if not substantive_raw:
             substantive_raw = list(raw_tokens)
 
+        # Per-token fuzzy typo correction BEFORE scoring so multi-word typos hit
+        # BM25, synonym expansion, and curated intent boosts on the first pass.
         primary_tokens: list[str] = []
         seen_primary: set[str] = set()
+        expanded_tokens: set[str] = set()
+        corrected_map: dict[str, str] = {}
+        corrected_extras: set[str] = set()
         for tok in substantive_raw:
             st = _stem(tok)
+            if (
+                len(tok) >= 4
+                and not tok.isdigit()
+                and tok not in self.known_tokens
+                and st not in self.known_tokens
+            ):
+                matches = difflib.get_close_matches(tok, self.fuzzy_vocab, n=6, cutoff=0.72)
+                if not matches and st != tok and len(st) >= 4:
+                    matches = difflib.get_close_matches(st, self.fuzzy_vocab, n=6, cutoff=0.72)
+                if matches:
+                    matches.sort(
+                        key=lambda cand: (
+                            _damerau_distance(tok, cand),
+                            0 if cand in self.priority_vocab else 1,
+                            -difflib.SequenceMatcher(None, tok, cand).ratio(),
+                            abs(len(tok) - len(cand)),
+                            cand,
+                        )
+                    )
+                    best = matches[0]
+                    corrected_map[tok] = best
+                    corrected_extras.add(best)
+                    best_stem = _stem(best)
+                    corrected_extras.add(best_stem)
+                    if best_stem not in seen_primary:
+                        primary_tokens.append(best_stem)
+                        seen_primary.add(best_stem)
+                    if len(matches) > 1 and _damerau_distance(tok, matches[1]) <= _damerau_distance(tok, best):
+                        alt_stem = _stem(matches[1])
+                        if alt_stem not in seen_primary:
+                            expanded_tokens.add(alt_stem)
+                    continue
             if st not in seen_primary:
                 primary_tokens.append(st)
                 seen_primary.add(st)
@@ -944,22 +1113,98 @@ class _SearchIndex:
             primary_tokens.append(q_norm)
             seen_primary.add(q_norm)
 
-        q_match_set = set(raw_tokens) | set(primary_tokens)
+        if corrected_map:
+            rebuilt_words = [corrected_map.get(w, w) for w in _TOKEN_RE.findall(q_norm)]
+            corrected_phrase = " ".join(rebuilt_words)
+            effective_raw = [corrected_map.get(t, t) for t in raw_tokens]
+        else:
+            corrected_phrase = norm_phrase
+            effective_raw = raw_tokens
 
-        # Synonym expansion & curated intent boosts (word-boundary matched on raw + stemmed + phrases)
-        expanded_tokens: set[str] = set()
+        q_match_set = set(effective_raw) | set(primary_tokens) | corrected_extras
+
+        # Synonym expansion & curated intent boosts (word-boundary matched on corrected raw + stemmed + phrases)
         for phrase, syns in _PRODUCER_SYNONYMS.items():
-            if self._phrase_matches(phrase, norm_phrase, q_match_set):
+            if self._phrase_matches(phrase, corrected_phrase, q_match_set):
                 for s in syns:
                     st = _stem(s)
                     if st not in seen_primary:
                         expanded_tokens.add(st)
 
         intent_boosts: dict[str, float] = {}
+        has_analyze_gate = bool(q_match_set & _ANALYZE_GATE_TERMS)
         for triggers, boosts in _INTENT_BOOSTS:
-            if any(self._phrase_matches(trig, norm_phrase, q_match_set) for trig in triggers):
+            if triggers == ("bpm", "tempo") and has_analyze_gate:
+                continue
+            if any(self._phrase_matches(trig, corrected_phrase, q_match_set) for trig in triggers):
                 for tname, weight in boosts.items():
                     intent_boosts[tname] = intent_boosts.get(tname, 0.0) + weight
+
+        # Contextual Round-2 intent boosts (co-occurrence precision without breaking single-word queries)
+        if q_match_set & _STREAMING_DELIVERY_TERMS:
+            if (
+                (q_match_set & _DELIVERY_CHECK_TERMS)
+                or "true peak" in corrected_phrase
+                or ((q_match_set & {"loud", "lufs"}) and "master" not in q_match_set)
+            ):
+                intent_boosts["audio_delivery_check"] = intent_boosts.get("audio_delivery_check", 0.0) + 28.0
+
+        if (
+            "beat" in q_match_set
+            and not (q_match_set & {"kit", "swing", "groove", "humanize", "quantize"})
+            and (
+                bool(q_match_set & {"sketch", "make", "create", "trap", "drill", "house", "dark", "lofi", "dnb"})
+                or "make beat" in corrected_phrase
+                or "make a beat" in corrected_phrase
+                or "beat sketch" in corrected_phrase
+            )
+        ):
+            intent_boosts["project_flp_sketch_beat"] = intent_boosts.get("project_flp_sketch_beat", 0.0) + 26.0
+
+        if (q_match_set & {"swap", "replace"}) and (
+            q_match_set & {"sample", "kick", "snare", "hat", "hihat", "clap", "808", "drum", "oneshot", "perc"}
+        ):
+            intent_boosts["project_tx_queue"] = intent_boosts.get("project_tx_queue", 0.0) + 26.0
+
+        if (
+            ("buildup" in q_match_set or "build up" in corrected_phrase)
+            and (q_match_set & {"snare", "roll", "generate", "script", "pyscript", "vfx", "patcher"})
+        ) or ("lfo controller" in corrected_phrase):
+            intent_boosts["fl_script_generate"] = intent_boosts.get("fl_script_generate", 0.0) + 24.0
+            intent_boosts["fl_script_list"] = intent_boosts.get("fl_script_list", 0.0) + 8.0
+
+        if (
+            (q_match_set & {"detect", "analyze", "analyse", "find"})
+            and (q_match_set & {"bpm", "tempo", "key"})
+            and "acapella" not in q_match_set
+        ):
+            intent_boosts["audio_analyze"] = intent_boosts.get("audio_analyze", 0.0) + 24.0
+
+        if "mute" in q_match_set:
+            if "channel" in q_match_set and "track" not in q_match_set:
+                intent_boosts["channel_mute"] = intent_boosts.get("channel_mute", 0.0) + 20.0
+                intent_boosts["mixer_mute"] = intent_boosts.get("mixer_mute", 0.0) + 12.0
+            else:
+                intent_boosts["mixer_mute"] = intent_boosts.get("mixer_mute", 0.0) + 18.0
+                intent_boosts["channel_mute"] = intent_boosts.get("channel_mute", 0.0) + 14.0
+
+        if "solo" in q_match_set:
+            if "channel" in q_match_set and "track" not in q_match_set:
+                intent_boosts["channel_solo"] = intent_boosts.get("channel_solo", 0.0) + 20.0
+                intent_boosts["mixer_solo"] = intent_boosts.get("mixer_solo", 0.0) + 12.0
+            else:
+                intent_boosts["mixer_solo"] = intent_boosts.get("mixer_solo", 0.0) + 18.0
+                intent_boosts["channel_solo"] = intent_boosts.get("channel_solo", 0.0) + 14.0
+
+        if (
+            (q_match_set & {"roll", "triplet", "pattern"})
+            and (q_match_set & {"hihat", "hat", "drum", "triplet"})
+            and not ("buildup" in q_match_set or "build up" in corrected_phrase or "snare roll" in corrected_phrase)
+        ):
+            intent_boosts["gen_emit_drum_pattern_notes"] = intent_boosts.get("gen_emit_drum_pattern_notes", 0.0) + 10.0
+
+        if "sidechain" in q_match_set:
+            intent_boosts["mixer_setup_sidechain"] = intent_boosts.get("mixer_setup_sidechain", 0.0) + 10.0
 
         has_auto_intent = bool(q_match_set & _AUTOMATION_EXEMPT_TERMS)
         has_meta_intent = bool(q_match_set & _META_EXEMPT_TERMS)
@@ -973,7 +1218,7 @@ class _SearchIndex:
                 doc,
                 spec,
                 q_norm=q_norm,
-                raw_tokens=raw_tokens,
+                raw_tokens=effective_raw,
                 primary_tokens=primary_tokens,
                 expanded_tokens=expanded_tokens,
                 verb_hints=verb_hints,
@@ -1114,7 +1359,7 @@ def register(mcp: MCPServer, *, journal: ActionJournal | None = None) -> None:
         group: str | None = None,
         include_params: bool = True,
         include_unsupported: bool = False,
-        limit: int = 25,
+        limit: int = 12,
         full_schema: bool = False,
     ) -> dict[str, Any]:
         if limit < 1:
@@ -1160,11 +1405,11 @@ def register(mcp: MCPServer, *, journal: ActionJournal | None = None) -> None:
             if spec.name in disabled:
                 row["blocked_by_env"] = True
             if include_params:
-                row["params"] = compact_params(spec)
                 row["args"] = compact_args_schema(
                     spec,
                     max_optional=None if untruncated else 12,
                     full_literals=untruncated,
+                    include_descriptions=bool(full_schema),
                 )
             matches.append(row)
         return {

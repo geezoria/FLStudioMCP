@@ -274,6 +274,10 @@ def load_memory(flp_path: str | os.PathLike | None = None, *, project_name: str 
     the real file is never replaced by defaults.
     """
     target = _resolve_path(None, flp_path, project_name, bridge_dir, path)
+    if path is not None or flp_path is not None:
+        from . import path_guard
+
+        target = path_guard.guard_path(target, mode="read", purpose="project memory", allow_missing=True)
     if not target.is_file():
         return default_memory(project_name, flp_path)
     try:
@@ -355,6 +359,9 @@ def save_memory(memory: dict[str, Any], *, flp_path: str | os.PathLike | None = 
     clean = normalize_memory(memory, flp_path=flp_path, project_name=project_name)
     clean["updated_at"] = _now()
     target = _resolve_path(clean, flp_path, project_name, bridge_dir, path)
+    from . import path_guard
+
+    target = path_guard.guard_path(target, mode="write", purpose="project memory", allow_missing=True)
     _atomic_write_text(target, json.dumps(clean, indent=2, ensure_ascii=False, sort_keys=False) + "\n")
     memory.clear()
     memory.update(clean)

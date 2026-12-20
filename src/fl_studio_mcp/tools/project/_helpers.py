@@ -274,6 +274,34 @@ def _changed_flag_check() -> Any:
     return check
 
 
+def _resolve_tracked_sync_path(window_title: str | None) -> str | None:
+    """Fallback project lookup via `project_sync.list_tracked()`: match live title stem first,
+    or return the most recently touched existing `.flp` when no specific project title is open."""
+    try:
+        ps = _mod("project_sync")
+        tracked = ps.list_tracked() if hasattr(ps, "list_tracked") else ps.get_sync_tracker().list_tracked()
+    except Exception:  # noqa: BLE001 - best-effort fallback
+        return None
+    existing: list[Path] = []
+    for row in tracked or ():
+        raw = row.get("project_path") if isinstance(row, dict) else None
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        cand = Path(raw)
+        if cand.suffix.lower() == ".flp" and cand.is_file():
+            existing.append(cand)
+    if not existing:
+        return None
+    title_stem, _ = ps._parse_title_info(window_title) if window_title else (None, False)
+    if title_stem:
+        want = title_stem.casefold()
+        for cand in existing:
+            if cand.stem.casefold() == want:
+                return str(cand)
+        return None
+    return str(existing[0])
+
+
 def _resolve_project_path(project_path: str | None) -> tuple[str | None, dict[str, Any] | None]:
     """`(path, None)` for an explicit path or the project open in FL, else `(None, error)`.
 
@@ -291,6 +319,9 @@ def _resolve_project_path(project_path: str | None) -> tuple[str | None, dict[st
         title = None
     resolved = pkg.flp_transaction.resolve_live_project_path(window_title=str(title or ""))
     if not resolved.get("ok"):
+        tracked_path = _resolve_tracked_sync_path(str(title) if title else None)
+        if tracked_path is not None:
+            return tracked_path, None
         if title_fn is None:
             resolved["hint"] = "Pass `project_path` explicitly (path to the saved .flp)."
         return None, resolved

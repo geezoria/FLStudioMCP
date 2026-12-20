@@ -150,38 +150,40 @@ _WIN32_TOOLHELP: tuple[Any, Any] | None = None
 
 def _get_win32_toolhelp() -> tuple[Any, Any] | None:
     global _WIN32_TOOLHELP
-    if _WIN32_TOOLHELP is not None:
-        return _WIN32_TOOLHELP
-    try:
-        import ctypes
-        from ctypes import wintypes
+    with _FL_COUNT_LOCK:
+        if _WIN32_TOOLHELP is not None:
+            return _WIN32_TOOLHELP
+        try:
+            import ctypes
+            from ctypes import wintypes
 
-        class PROCESSENTRY32W(ctypes.Structure):
-            _fields_ = [
-                ("dwSize", wintypes.DWORD),
-                ("cntUsage", wintypes.DWORD),
-                ("th32ProcessID", wintypes.DWORD),
-                ("th32DefaultHeapID", ctypes.c_size_t),
-                ("th32ModuleID", wintypes.DWORD),
-                ("cntThreads", wintypes.DWORD),
-                ("th32ParentProcessID", wintypes.DWORD),
-                ("pcPriClassBase", ctypes.c_long),
-                ("dwFlags", wintypes.DWORD),
-                ("szExeFile", ctypes.c_wchar * 260),
-            ]
+            class PROCESSENTRY32W(ctypes.Structure):
+                _fields_ = [
+                    ("dwSize", wintypes.DWORD),
+                    ("cntUsage", wintypes.DWORD),
+                    ("th32ProcessID", wintypes.DWORD),
+                    ("th32DefaultHeapID", ctypes.c_size_t),
+                    ("th32ModuleID", wintypes.DWORD),
+                    ("cntThreads", wintypes.DWORD),
+                    ("th32ParentProcessID", wintypes.DWORD),
+                    ("pcPriClassBase", ctypes.c_long),
+                    ("dwFlags", wintypes.DWORD),
+                    ("szExeFile", ctypes.c_wchar * 260),
+                ]
 
-        k32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
-        k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
-        k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
-        k32.Process32FirstW.restype = wintypes.BOOL
-        k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
-        k32.Process32NextW.restype = wintypes.BOOL
-        k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
-        k32.CloseHandle.argtypes = [wintypes.HANDLE]
-        _WIN32_TOOLHELP = (k32, PROCESSENTRY32W)
-        return _WIN32_TOOLHELP
-    except Exception:
-        return None
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+            k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+            k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+            k32.Process32FirstW.restype = wintypes.BOOL
+            k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+            k32.Process32NextW.restype = wintypes.BOOL
+            k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+            k32.CloseHandle.restype = wintypes.BOOL
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            _WIN32_TOOLHELP = (k32, PROCESSENTRY32W)
+            return _WIN32_TOOLHELP
+        except Exception:
+            return None
 
 
 def _win32_fl_instance_count() -> int | None:
@@ -202,10 +204,15 @@ def _win32_fl_instance_count() -> int | None:
             entry.dwSize = ctypes.sizeof(entry_cls)
             count = 0
             ok = k32.Process32FirstW(snap, ctypes.byref(entry))
+            if not ok:
+                return None
             while ok:
                 if str(entry.szExeFile).strip().casefold() in _FL_WIN_EXE_NAMES:
                     count += 1
                 ok = k32.Process32NextW(snap, ctypes.byref(entry))
+            err = ctypes.get_last_error()
+            if err not in (0, 18):  # ERROR_NO_MORE_FILES = 18
+                return None
             return count
         finally:
             k32.CloseHandle(snap)
