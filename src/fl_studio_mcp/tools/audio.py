@@ -244,17 +244,71 @@ def _dnb_drum_notes(style: str,
     return notes
 
 
-def _reese_bass(key_root_midi: int, length_bars: float,
-                step_bars: float = 0.25) -> list[dict]:
-    """Simple DnB sub-bass pattern on the root."""
+def _guard_patch_mine_spec(raw: str | int | None) -> str | int | None:
+    """Validate optional `patch_mine_808` accepting a path, `'path:channel_index'`, or integer `patch_id`."""
+    import re
+
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise ValueError(f"patch_mine_808 must be a file path, 'path:channel_index', or patch_id, got {raw!r}")
+    if isinstance(raw, int):
+        if raw < 1:
+            raise ValueError(f"patch_mine_808 patch_id must be >= 1, got {raw}")
+        return raw
+    if not isinstance(raw, str):
+        raise ValueError(f"patch_mine_808 must be a string or int, got {type(raw).__name__}")
+    if raw == "":
+        return None
+    # Preserve path_guard's strict whitespace/control-char rejection before parsing.
+    if not raw.strip() or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        path_guard.guard_path(raw, mode="read", purpose="808 patch", allow_missing=True)
+    stripped = raw.strip()
+    m_id = re.fullmatch(r"(?:patch:|id:|#)?(\d+)", stripped, flags=re.IGNORECASE)
+    if m_id:
+        pid = int(m_id.group(1))
+        if pid < 1:
+            raise ValueError(f"patch_mine_808 patch_id must be >= 1, got {pid}")
+        return stripped
+    m_col = re.fullmatch(r"(.+):(\d+)", stripped)
+    if m_col and len(m_col.group(1)) >= 2:
+        guarded = path_guard.guard_path(m_col.group(1), mode="read", purpose="808 patch", allow_missing=True)
+        return f"{guarded}:{m_col.group(2)}"
+    guarded = path_guard.guard_path(raw, mode="read", purpose="808 patch", allow_missing=True)
+    return str(guarded)
+
+
+def _reese_bass(
+    key_root_midi: int,
+    length_bars: float,
+    step_bars: float = 0.25,
+    *,
+    chord_roots: list[int] | None = None,
+) -> list[dict]:
+    """DnB Reese/sub-bass pattern following per-bar `chord_roots` when supplied, else `key_root_midi`."""
     notes: list[dict] = []
     total = max(1, int(length_bars / step_bars))
+    roots = [int(r) for r in chord_roots] if chord_roots else []
     for i in range(total):
+        t_bars = i * step_bars
+        bar_idx = int(t_bars)
+        if roots:
+            raw_r = roots[bar_idx % len(roots)]
+            if 0 <= raw_r < 12:
+                midi_note = 24 + raw_r
+                if midi_note < 28:
+                    midi_note += 12
+            else:
+                midi_note = max(24, min(48, raw_r))
+            vel = 0.88 if (i % 4 == 0) else 0.80
+        else:
+            midi_note = key_root_midi
+            vel = 0.88
         notes.append({
-            "midi": key_root_midi,
-            "time": i * step_bars * 4,
-            "duration": step_bars * 4 * 0.9,
-            "velocity": 0.88,
+            "midi": midi_note,
+            "time": round(t_bars * 4, 6),
+            "duration": round(step_bars * 4 * 0.9, 6),
+            "velocity": vel,
         })
     return notes
 
@@ -493,11 +547,21 @@ def _compact_kit_result(res: Any) -> Any:
             summary["version_id"] = commit_info["version_id"]
         if commit_info.get("reloaded") is not None:
             summary["reloaded"] = commit_info["reloaded"]
-        if tx.get("error"):
-            summary["error"] = str(tx["error"])[:240]
-        if tx.get("hint"):
-            summary["hint"] = str(tx["hint"])[:240]
+        tx_err = tx.get("error") or commit_info.get("error")
+        tx_hint = tx.get("hint") or commit_info.get("hint")
+        if commit_info.get("ok") is False:
+            summary["ok"] = False
+        if tx_err:
+            summary["error"] = str(tx_err)[:240]
+        if tx_hint:
+            summary["hint"] = str(tx_hint)[:240]
         out["transaction_summary"] = summary
+        if not summary["ok"] or out.get("ok") is False:
+            out["ok"] = False
+            if tx_err and not out.get("error"):
+                out["error"] = str(tx_err)[:400]
+            if tx_hint and not out.get("hint"):
+                out["hint"] = str(tx_hint)[:400]
     return out
 
 
@@ -538,7 +602,7 @@ def register(tools: ToolRegistrar) -> None:
             Field(description="Path to a rendered master/mix audio file (WAV, FLAC, OGG, MP3) to check against release delivery specs."),
         ],
     ) -> dict[str, Any]:
-        """Audit an audio master against 6 delivery specs (Spotify, Apple Music, YouTube, Tidal/Amazon, Club DJ, Broadcast Sync).
+        """Audit an audio master against 7 delivery specs (Spotify, Apple Music, YouTube, Tidal/Amazon, Club DJ, Broadcast Sync, Vinyl).
 
         Measures BS.1770 LUFS, True Peak (dBTP), loudness range (LRA), stereo/low-end
         correlation, mono loss, and DC offset, returning pass/warn/fail verdicts, exact
@@ -947,7 +1011,7 @@ def register(tools: ToolRegistrar) -> None:
         ],
         target_bpm: Annotated[
             float,
-            Field(description="Target DnB tempo in BPM used to map transcribed seconds into bars (default 174.0; set FL's project tempo separately via `transport_set_tempo`)."),
+            Field(description="Target DnB project tempo in BPM (default 174.0; source melody timings are mapped using the track's detected BPM so notes stay locked 100% on-grid when played at `target_bpm`)."),
         ] = 174.0,
         dnb_style: Annotated[
             Literal["amen", "think", "modern", "two_step", "halftime", "neuro", "liquid", "jump_up"],
@@ -963,7 +1027,7 @@ def register(tools: ToolRegistrar) -> None:
         ] = True,
         include_bass: Annotated[
             bool,
-            Field(description="If True (default), generate an octave-1 sub-bass pattern locked to the detected key root."),
+            Field(description="If True (default), generate a chord-aware Reese sub-bass pattern following the detected chord progression roots."),
         ] = True,
         polyphonic: Annotated[
             bool,
@@ -971,7 +1035,7 @@ def register(tools: ToolRegistrar) -> None:
         ] = False,
         clear_first: Annotated[
             bool,
-            Field(description="If True (default), clear each targeted destination Piano Roll once before writing its layer."),
+            Field(description="If True (default), clear each targeted destination Piano Roll once before writing its layer (live FL mode)."),
         ] = True,
         channel: Annotated[
             int | None,
@@ -987,33 +1051,273 @@ def register(tools: ToolRegistrar) -> None:
         ] = None,
         bass_channel: Annotated[
             int | None,
-            Field(description="Optional 0-based Channel Rack index specifically for the detected-root sub-bass layer (overrides `channel`)."),
+            Field(description="Optional 0-based Channel Rack index specifically for the chord-aware Reese sub-bass layer (overrides `channel`)."),
         ] = None,
         melody_channel: Annotated[
             int | None,
             Field(description="Optional 0-based Channel Rack index specifically for the transcribed melody/chord layer (overrides `channel`)."),
         ] = None,
+        dry_run: Annotated[
+            bool,
+            Field(description="If True, generate the DnB drums, chord-aware Reese bass, and on-grid melody layers completely offline without modifying FL Studio or writing files (default False)."),
+        ] = False,
+        output_flp: Annotated[
+            str | None,
+            Field(description="Optional destination `.flp` path for offline FLP compilation: builds distinct `DnB Drums`, `Reese Bass`, and `Lead Melody` channels on separate mixer inserts and Playlist lanes at `target_bpm` without needing FL Studio open. Combined with `dry_run=True`, validates the `.flp` in memory without writing to disk."),
+        ] = None,
+        overwrite: Annotated[
+            bool,
+            Field(description="When `output_flp` is supplied with `dry_run=False`, allow overwriting an existing `.flp` file (default False)."),
+        ] = False,
     ) -> dict[str, Any]:
-        """Analyze a source audio track and build a multi-layer Drum & Bass remix sketch (drums, root sub-bass, and key-snapped melody) in FL Studio.
+        """Analyze a source audio track and build a multi-layer Drum & Bass remix sketch (drums, chord-aware Reese bass, and on-grid key-snapped melody) in FL Studio or offline as an `.flp`.
 
-        All-in-one remix workflow combining `audio_analyze`, `gen_emit_dnb_groove`, root
-        sub-bass, and `audio_melody_to_piano_roll`, routing each layer to its own channel
-        when `drum_channel`/`bass_channel`/`melody_channel` are supplied. Does not change FL
-        Studio's live project tempo automatically—follow up with `transport_set_tempo` to
-        audition at `target_bpm`. Requires the `[audio]` extra (`[polyphonic]` if `polyphonic=True`).
+        Converts source-time melody notes using the track's detected BPM (not `target_bpm`) so
+        melody phrasing stays locked on-grid against the DnB breakbeat at `target_bpm`. Pass
+        `output_flp` to compile a standalone multi-channel `.flp` (`DnB Drums`, `Reese Bass`,
+        `Lead Melody`) offline without FL Studio open, or `dry_run=True` to preview all layers
+        offline. In live FL mode, pass `drum_channel`/`bass_channel`/`melody_channel` to route
+        each role to its own channel. Requires the `[audio]` extra (`[polyphonic]` if `polyphonic=True`).
         """
         path_guard.guard_path(audio_path, mode="read", purpose="audio file", allow_missing=True)
+        guarded_flp = _guard_optional_path(output_flp, mode="write", purpose="output project")
         err = _check_audio_deps(polyphonic and include_melody)
         if err:
             return {"ok": False, "error": err}
         if not math.isfinite(target_bpm) or target_bpm <= 0:
             raise ValueError("target_bpm must be a positive finite number")
-        if dnb_bars < 1:
-            raise ValueError("dnb_bars must be >= 1")
+        if isinstance(dnb_bars, bool) or not isinstance(dnb_bars, int) or dnb_bars < 1:
+            raise ValueError("dnb_bars must be an integer >= 1")
+        if guarded_flp is not None and not guarded_flp.lower().endswith(".flp"):
+            raise ValueError("output_flp must end with .flp")
         if not os.path.isfile(audio_path):
             return {"ok": False, "error": f"file not found: {audio_path}"}
-        a = analyze_audio(audio_path, extract_melody=include_melody, polyphonic=polyphonic)
 
+        a = analyze_audio(audio_path, extract_melody=include_melody, polyphonic=polyphonic)
+        detected_bpm_raw = float(a.tempo_bpm) if (a.tempo_bpm and math.isfinite(float(a.tempo_bpm))) else 0.0
+        source_bpm = detected_bpm_raw if detected_bpm_raw >= 20.0 else float(target_bpm)
+
+        # 1) DnB drums (quarter-note times clamped to dnb_bars).
+        raw_drums = _dnb_drum_notes(dnb_style, repeats=max(1, (dnb_bars + 1) // 2))
+        drum_notes_q = [n for n in raw_drums if n["time"] < dnb_bars * 4.0]
+
+        # 2) Melody converted with source `detected_bpm` (NOT target_bpm) so notes stay 100% on-grid!
+        melody_notes_q: list[dict[str, Any]] = []
+        pr_melody: list[dict[str, Any]] = []
+        if include_melody and a.notes:
+            ns = drop_low_confidence(a.notes, min_conf=0.3)
+            ns = snap_to_scale(ns, root=a.key_root, scale=a.key_scale) \
+                if a.key_scale in SCALE_INTERVALS else ns
+            pr_all = notes_as_piano_roll(ns, bpm=source_bpm)
+            for n in pr_all:
+                if n["time_bars"] < dnb_bars:
+                    dur_b = min(float(n["duration_bars"]), max(0.03125, float(dnb_bars) - float(n["time_bars"])))
+                    pr_melody.append({**n, "duration_bars": round(dur_b, 4)})
+                    melody_notes_q.append({
+                        "midi": n["midi"],
+                        "time": round(n["time_bars"] * 4, 6),
+                        "duration": round(dur_b * 4, 6),
+                        "velocity": n["velocity"],
+                    })
+
+        # 3) Chord-aware Reese bass following detected chord progression roots.
+        from .generators import NOTE_NAMES
+
+        chord_roots: list[int] | None = None
+        detected_progression = ""
+        if include_bass:
+            try:
+                if os.path.getsize(audio_path) >= 1024:
+                    from .. import stem_transcription
+
+                    htx = stem_transcription.transcribe_harmonic_stem(
+                        audio_path, bpm=source_bpm, extract_melody=False,
+                    )
+                    chords_found = htx.get("chords") or []
+                    if chords_found:
+                        detected_progression = str(htx.get("progression_summary") or "")
+                        bar_pcs: list[int] = []
+                        for b_idx in range(dnb_bars):
+                            match = next(
+                                (c for c in chords_found if float(c["start_bar"]) <= b_idx + 0.25 < float(c["end_bar"])),
+                                chords_found[b_idx % len(chords_found)],
+                            )
+                            r_name = str(match.get("root") or "")
+                            if r_name in NOTE_NAMES:
+                                bar_pcs.append(NOTE_NAMES.index(r_name))
+                        if bar_pcs:
+                            chord_roots = bar_pcs
+            except Exception as exc:  # noqa: BLE001 - safe fallback to melody/key root
+                log.debug("song_to_dnb_flip chord detection fallback: %s", exc)
+
+            if not chord_roots and len(pr_melody) >= 2:
+                try:
+                    from .. import compose_context
+
+                    mctx = compose_context.analyze_musical_context(pr_melody, bars=dnb_bars)
+                    ctx_chords = mctx.get("chords") or []
+                    if ctx_chords:
+                        detected_progression = str(mctx.get("progression_summary") or "")
+                        chord_roots = [int(c["root_pc"]) for c in ctx_chords[:dnb_bars]]
+                except Exception:  # noqa: BLE001
+                    pass
+
+        bass_notes_q: list[dict[str, Any]] = []
+        if include_bass and a.key_root in NOTE_NAMES:
+            root_pc = NOTE_NAMES.index(a.key_root)
+            root_midi = root_pc + 24
+            bass_notes_q = _reese_bass(root_midi, length_bars=float(dnb_bars), chord_roots=chord_roots)
+
+        def _q_to_bar_notes(q_notes: list[dict[str, Any]], *, channel_idx: int | None = None) -> list[dict[str, Any]]:
+            out_list: list[dict[str, Any]] = []
+            for n in q_notes:
+                row: dict[str, Any] = {
+                    "midi": int(n["midi"]),
+                    "time_bars": round(float(n["time"]) / 4.0, 6),
+                    "duration_bars": round(max(0.015625, float(n["duration"]) / 4.0), 6),
+                    "velocity": float(n["velocity"]),
+                }
+                if channel_idx is not None:
+                    row["channel"] = channel_idx
+                out_list.append(row)
+            return out_list
+
+        # Offline FLP compilation mode: distinct DnB Drums, Reese Bass, and Lead Melody channels!
+        if guarded_flp is not None:
+            from .. import flp_builder
+
+            ch_specs: list[dict[str, Any]] = []
+            pat_specs: list[dict[str, Any]] = []
+            placements: list[dict[str, Any]] = []
+            track_names: dict[str, str] = {}
+            mixer_tracks: dict[str, Any] = {"0": "Master"}
+            channel_summary: list[dict[str, Any]] = []
+
+            def _add_role(
+                role_name: str,
+                plugin: str,
+                role_tag: str,
+                color: str,
+                trim_db: float,
+                q_notes: list[dict[str, Any]],
+            ) -> None:
+                ch_i = len(ch_specs)
+                lane = ch_i + 1
+                pat_i = len(pat_specs) + 1
+                ch_specs.append({
+                    "name": role_name,
+                    "kind": "generator",
+                    "plugin": plugin,
+                    "role": role_tag,
+                    "mixer_track": lane,
+                    "color": color,
+                })
+                mixer_tracks[str(lane)] = {"name": role_name, "volume_db": trim_db}
+                track_names[str(lane)] = role_name
+                bar_notes = _q_to_bar_notes(q_notes, channel_idx=ch_i)
+                pat_specs.append({
+                    "index": pat_i,
+                    "name": role_name,
+                    "length_bars": dnb_bars,
+                    "notes": bar_notes,
+                })
+                placements.append({
+                    "pattern": pat_i,
+                    "track": lane,
+                    "start_bar": 1.0,
+                    "length_bars": float(dnb_bars),
+                })
+                channel_summary.append({
+                    "index": ch_i,
+                    "name": role_name,
+                    "role": role_tag,
+                    "mixer_track": lane,
+                    "note_count": len(bar_notes),
+                })
+
+            _add_role("DnB Drums", "FPC", "drums", "orange", -5.5, drum_notes_q)
+            if include_bass and bass_notes_q:
+                _add_role("Reese Bass", "Sytrus", "bass", "purple", -6.0, bass_notes_q)
+            if include_melody and melody_notes_q:
+                _add_role("Lead Melody", "Sytrus", "lead", "cyan", -6.5, melody_notes_q)
+
+            built = flp_builder.build_flp(
+                guarded_flp,
+                tempo=float(target_bpm),
+                title=f"{Path(audio_path).stem} (DnB Flip)",
+                genre="Drum & Bass",
+                channels=ch_specs,
+                patterns=pat_specs,
+                placements=placements,
+                track_names=track_names,
+                mixer_tracks=mixer_tracks,
+                overwrite=overwrite,
+                dry_run=dry_run,
+            )
+            return {
+                "ok": True,
+                "dry_run": dry_run,
+                "mode": "offline_flp",
+                "output_flp": str(guarded_flp),
+                "channels": channel_summary,
+                "notes_written": sum(c["note_count"] for c in channel_summary),
+                "detected_bpm": round(detected_bpm_raw, 1),
+                "source_bpm_used": round(source_bpm, 2),
+                "detected_key": f"{a.key_root} {a.key_scale}",
+                "progression": detected_progression or None,
+                "target_bpm": target_bpm,
+                "dnb_style": _resolve_dnb_style(dnb_style),
+                "dnb_bars": dnb_bars,
+                "components": {
+                    "drums": True,
+                    "bass": bool(include_bass and bass_notes_q),
+                    "melody": bool(melody_notes_q),
+                },
+                "flp": built["verified"],
+            }
+
+        # Pure offline dry-run preview (never touches FL Studio or bridge_client).
+        if dry_run:
+            drums_bars = _q_to_bar_notes(drum_notes_q)
+            bass_bars = _q_to_bar_notes(bass_notes_q)
+            melody_bars = _q_to_bar_notes(melody_notes_q)
+            channel_plan = [{"index": 0, "name": "DnB Drums", "role": "drums", "note_count": len(drums_bars)}]
+            if include_bass and bass_bars:
+                channel_plan.append({"index": len(channel_plan), "name": "Reese Bass", "role": "bass", "note_count": len(bass_bars)})
+            if include_melody and melody_bars:
+                channel_plan.append({"index": len(channel_plan), "name": "Lead Melody", "role": "lead", "note_count": len(melody_bars)})
+            return {
+                "ok": True,
+                "dry_run": True,
+                "mode": "dry_run",
+                "notes_written": 0,
+                "channel_plan": channel_plan,
+                "layers": {
+                    "drums": drums_bars,
+                    "bass": bass_bars,
+                    "melody": melody_bars,
+                },
+                "note_counts": {
+                    "drums": len(drums_bars),
+                    "bass": len(bass_bars),
+                    "melody": len(melody_bars),
+                },
+                "detected_bpm": round(detected_bpm_raw, 1),
+                "source_bpm_used": round(source_bpm, 2),
+                "detected_key": f"{a.key_root} {a.key_scale}",
+                "progression": detected_progression or None,
+                "target_bpm": target_bpm,
+                "dnb_style": _resolve_dnb_style(dnb_style),
+                "dnb_bars": dnb_bars,
+                "components": {
+                    "drums": True,
+                    "bass": bool(include_bass and bass_bars),
+                    "melody": bool(melody_bars),
+                },
+                "hint": "Pass `output_flp` to build a multi-channel .flp offline, or `dry_run=False` with `drum_channel`/`bass_channel`/`melody_channel` to write into live FL Studio.",
+            }
+
+        # Live FL Studio Piano Roll mode.
         targets: dict[int | None, list[dict]] = {}
         enabled_layers = [drum_channel] + ([bass_channel] if include_bass else []) + (
             [melody_channel] if include_melody else [])
@@ -1023,41 +1327,17 @@ def register(tools: ToolRegistrar) -> None:
             if channel is None or channel < 0:
                 raise ValueError("Specify a default channel when no channel is selected")
 
-        # 1) DnB drums at target_bpm (piano-roll time = bars anyway)
         drums = drum_channel if drum_channel is not None else channel
-        targets[drums] = _dnb_drum_notes(dnb_style, repeats=max(1, (dnb_bars + 1) // 2))
-
-        # 2) Sub bass following the detected root
-        if include_bass:
-            from .generators import NOTE_NAMES
-            if a.key_root in NOTE_NAMES:
-                root_pc = NOTE_NAMES.index(a.key_root)
-                # Octave 1 sub-bass: MIDI 24..35 (C1..B1). root_pc is 0..11, so
-                # root_pc + 24 lands the root in the C1..B1 range.
-                root_midi = root_pc + 24
-                bass = bass_channel if bass_channel is not None else channel
-                targets.setdefault(bass, []).extend(_reese_bass(root_midi, length_bars=float(dnb_bars)))
-
-        # 3) Melody on top, at target_bpm-converted timing
-        melody_added = 0
-        if include_melody and a.notes:
-            ns = drop_low_confidence(a.notes, min_conf=0.3)
-            ns = snap_to_scale(ns, root=a.key_root, scale=a.key_scale) \
-                if a.key_scale in SCALE_INTERVALS else ns
-            pr = notes_as_piano_roll(ns, bpm=target_bpm)
+        targets[drums] = drum_notes_q
+        if include_bass and bass_notes_q:
+            bass = bass_channel if bass_channel is not None else channel
+            targets.setdefault(bass, []).extend(bass_notes_q)
+        if include_melody and melody_notes_q:
             melody = melody_channel if melody_channel is not None else channel
-            for n in pr:
-                # Only keep first `dnb_bars` bars so the melody fits the drum loop
-                if n["time_bars"] < dnb_bars:
-                    targets.setdefault(melody, []).append({
-                        "midi": n["midi"],
-                        "time": n["time_bars"] * 4,
-                        "duration": n["duration_bars"] * 4,
-                        "velocity": n["velocity"],
-                    })
-                    melody_added += 1
+            targets.setdefault(melody, []).extend(melody_notes_q)
 
         destinations = []
+        res: dict[str, Any] = {}
         for dest, notes in targets.items():
             actions = ([{"action": "clear"}] if clear_first else []) + [{"action": "add_notes", "notes": notes}]
             res = stage_and_run(actions, wait_sec=10.0, channel=dest, pattern=pattern, require_target=True)
@@ -1065,21 +1345,26 @@ def register(tools: ToolRegistrar) -> None:
                                  "error": res.get("error") or res.get("note")})
             if not res.get("ok"):
                 break
+        hint = f"Set FL project tempo to {target_bpm:g} BPM to audition at the requested speed."
+        if len(targets) == 1 and (include_bass or melody_notes_q):
+            hint += " Tip: pass distinct `drum_channel`/`bass_channel`/`melody_channel` or `output_flp` to separate Drums, Reese Bass, and Lead Melody onto their own channels."
         return {
             "ok": all(d["ok"] for d in destinations),
             "destinations": destinations,
             "notes_written": sum(d["notes_written"] for d in destinations),
-            "detected_bpm": round(a.tempo_bpm, 1),
+            "detected_bpm": round(detected_bpm_raw, 1),
+            "source_bpm_used": round(source_bpm, 2),
             "detected_key": f"{a.key_root} {a.key_scale}",
+            "progression": detected_progression or None,
             "target_bpm": target_bpm,
             "dnb_style": dnb_style,
             "dnb_bars": dnb_bars,
             "components": {
                 "drums": True,
-                "bass": include_bass,
-                "melody": melody_added > 0,
+                "bass": bool(include_bass and bass_notes_q),
+                "melody": len(melody_notes_q) > 0,
             },
-            "hint": f"Set FL project tempo to {target_bpm:g} BPM to audition at the requested speed.",
+            "hint": hint,
             "piano_roll_state": res.get("state"),
         }
 
@@ -1352,8 +1637,8 @@ def register(tools: ToolRegistrar) -> None:
             Field(description="If True (default), synthesize 24-bit royalty-free WAV one-shots (key-tuned 808 plus style-matched Kick, Snare, and Hi-Hat) into `<stems_dir>/oneshots/` and bind them to playable Sampler channels so the FLP renders real audio immediately."),
         ] = True,
         patch_mine_808: Annotated[
-            str | None,
-            Field(description="Optional path to a generator `.fst` preset or `.flp` project to graft via Patch Mine as the Remix 808 instrument instead of the synthesized 808 Sampler."),
+            str | int | None,
+            Field(description="Optional 808 generator patch to graft via Patch Mine instead of the synthesized 808 Sampler: accepts a generator `.fst` path, `'path.flp:channel_index'`, an indexed integer `patch_id` (from `plugin_patch_mine_search`), or an `.flp` path (auto-selecting the best 808/bass channel)."),
         ] = None,
         bars: Annotated[
             int,
@@ -1394,7 +1679,7 @@ def register(tools: ToolRegistrar) -> None:
                 allow_missing=True,
             )
         )
-        patch_mine_808 = _guard_optional_path(patch_mine_808, mode="read", purpose="808 patch")
+        patch_mine_808 = _guard_patch_mine_spec(patch_mine_808)
         conflict: list[str] | None = None
         if not dry_run:
             conflict = [str(guarded_flp), str(guarded_stems_dir)]
@@ -1584,10 +1869,15 @@ def register(tools: ToolRegistrar) -> None:
             float,
             Field(description="Beats (quarter notes) per bar for the time signature (default 4.0)."),
         ] = 4.0,
+        max_notes: Annotated[
+            int,
+            Field(strict=True, description="Maximum transcribed drum notes returned in `notes` (clamped 1..2048, default 256; exact count remains in `total_notes` with `notes_truncated`)."),
+        ] = 256,
     ) -> dict[str, Any]:
         """Transcribe a drum stem into kick (MIDI 36), snare (38), closed hat (42) and open hat (46) hits with grid-quantized step patterns.
 
-        Offline and read-only (needs numpy; no FL Studio). Returns `notes` with 0-based
+        Offline and read-only (needs numpy; no FL Studio). Returns `notes` (capped to
+        `max_notes`, with `total_notes` and `notes_truncated`) with 0-based
         `time_bars`/`duration_bars`, `micro_offset_ms` and velocity 0.25..1.0, plus
         meter-aware sixteenth-note `step_grids` per class (16 steps/bar in 4/4),
         `hit_counts`, `density_per_bar`, `bpm_candidates` and `estimated_groove_swing`
@@ -1595,8 +1885,9 @@ def register(tools: ToolRegistrar) -> None:
         """
         from .. import drum_transcribe
 
+        cap = _validate_max_notes(max_notes)
         path_guard.guard_path(audio_path, mode="read", purpose="drum stem audio", allow_missing=True)
-        return drum_transcribe.transcribe_drum_stem(
+        res = drum_transcribe.transcribe_drum_stem(
             audio_path,
             bpm=bpm,
             bars=bars,
@@ -1604,6 +1895,17 @@ def register(tools: ToolRegistrar) -> None:
             sensitivity=sensitivity,
             beats_per_bar=beats_per_bar,
         )
+        if isinstance(res, dict) and isinstance(res.get("notes"), list):
+            out = dict(res)
+            orig_notes = out["notes"]
+            total_notes = len(orig_notes)
+            truncated = total_notes > cap
+            if truncated:
+                out["notes"] = orig_notes[:cap]
+            out["total_notes"] = total_notes
+            out["notes_truncated"] = truncated
+            return out
+        return res
 
     @tools.write("Build Key-Matched Drum and 808 Kit", destructive=True)
     def audio_build_kit(
@@ -1625,7 +1927,7 @@ def register(tools: ToolRegistrar) -> None:
         ] = None,
         project_path: Annotated[
             str | None,
-            Field(description="Optional path to a saved `.flp` project to stage the kit channels, mixer routing, and kit-check pattern into via an FLP transaction."),
+            Field(description="Optional path to an existing saved `.flp` project — OR a NEW (non-existent) `.flp` path, which automatically creates a brand-new starter `.flp` in 1 call — to stage the kit channels, mixer routing, and kit-check pattern into via an FLP transaction."),
         ] = None,
         output_dir: Annotated[
             str | None,
@@ -1674,11 +1976,13 @@ def register(tools: ToolRegistrar) -> None:
         key-tuned `808` and optional `riser`/`impact` FX slots), mixes a short 1-bar kit preview WAV
         attached via `_media`, and returns a `live_fx_plan` of `mixer_apply_chain` calls. When
         `project_path` is provided, stages channels, mixer routing, and a kit-check pattern in a safe
-        `flp_transaction` (previewed by default; pass `commit=True` to write).
+        `flp_transaction` (previewed by default; pass `commit=True` to write). Passing a NEW
+        (non-existent) `project_path` creates a brand-new starter `.flp` automatically in 1 call.
         """
         from .. import kit_builder
 
-        project_path = _guard_optional_path(project_path, mode="write" if commit else "read", purpose="project")
+        is_new_project = bool(project_path) and isinstance(project_path, str) and not os.path.exists(os.path.expanduser(project_path))
+        project_path = _guard_optional_path(project_path, mode="write" if (commit or is_new_project) else "read", purpose="project")
         output_dir = _guard_optional_path(output_dir, mode="write", purpose="kit output directory")
         res = kit_builder.build_kit(
             style=style,

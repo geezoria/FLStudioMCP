@@ -614,35 +614,62 @@ def transcribe_drum_stem(
                          "strength": f["snare"] + f["crack"]})
 
     # Hat gate: the onset must carry 9–16 kHz air beyond what a snare's sizzle explains.
+    # When a simultaneous snare inflates the 1–5.5 kHz mid-noise denominator, relax the
+    # air/noise ratio (provided non-snare hats exist in the clip) so snare-coincident
+    # closed hats are kept while bare snares in hatless clips remain rejected.
+    snare_frames = [h["frame"] for h in hits if h["cls"] == "snare"]
+    base_air_ratio = 0.45 - 0.25 * sens
+    snare_air_ratio = 0.20 - 0.10 * sens
+    solo_hat_c = [
+        (i, f)
+        for i, f in candidates["hihat"]
+        if not any(abs(i - k) <= refractory // 2 for k in snare_frames)
+        and f["air"] >= base_air_ratio * f["noise"]
+    ]
+    solo_hat_ref = _robust_ref([f["air"] for _, f in solo_hat_c])
     hat_c = []
     for i, f in candidates["hihat"]:
-        if f["air"] < (0.45 - 0.25 * sens) * f["noise"]:
+        with_snare = any(abs(i - k) <= refractory // 2 for k in snare_frames)
+        min_ratio = snare_air_ratio if (with_snare and solo_hat_ref > 0) else base_air_ratio
+        if f["air"] < min_ratio * f["noise"]:
             continue
         hat_c.append((i, f))
     hat_ref = _robust_ref([f["air"] for _, f in hat_c])
-    onset_frames = sorted({h["frame"] for h in hits} | {i for i, _ in hat_c})
-    snare_frames = [h["frame"] for h in hits if h["cls"] == "snare"]
+    # Only high-band (hat/snare) onsets can interfere with the 12.5–16 kHz decay tail;
+    # kicks carry negligible energy above 12.5 kHz and must not truncate open-hat ring.
+    hi_onset_frames = sorted(set(snare_frames) | {i for i, _ in hat_c})
     for i, f in hat_c:
         if f["air"] < gate_frac * hat_ref:
             continue
-        # Open/closed: how long the top band's new energy takes to fall 15 dB
-        # (measured above the level before the hit, so an earlier open hat's tail
-        # doesn't make the next closed hat look open).
+        # Open/closed classification via 12.5–16 kHz tail energy ratio at 70–110 ms
+        # relative to hit peak (measured above pre-onset baseline so an earlier open
+        # hat's decaying tail doesn't make a subsequent closed hat look open).
         arr = band_power["decay"]
         base = float(arr[max(0, i - pre)])
         lo = i
         hi = min(len(arr), i + max(3, int(round(0.03 * frame_rate))))
         pk_i = lo + int(np.argmax(arr[lo:hi])) if hi > lo else i
         pk = float(arr[pk_i])
-        nxt = next((j for j in onset_frames if j > i + refractory // 2), len(arr))
-        target = base + max(0.0, pk - base) * 10 ** (-15.0 / 10.0)
+        pk_excess = max(0.0, pk - base)
+        nxt_hi = next((j for j in hi_onset_frames if j > pk_i + refractory // 2), len(arr))
+
+        target = base + pk_excess * 10 ** (-15.0 / 10.0)
         j = pk_i
-        while j < nxt and j < len(arr) and arr[j] > target:
+        while j < nxt_hi and j < len(arr) and arr[j] > target:
             j += 1
         decay_ms = (j - i) * 1000.0 / frame_rate
-        # A snare struck with the hat adds its own sizzle tail: ask for more ring.
+
+        # A snare struck with the hat adds its own sizzle tail: ask for a stronger tail ratio.
         with_snare = any(abs(i - k) <= refractory // 2 for k in snare_frames)
-        is_open = decay_ms > OPEN_HAT_DECAY_MS * (1.5 if with_snare else 1.0)
+        t_lo = pk_i + max(2, int(round(0.070 * frame_rate)))
+        t_hi = pk_i + max(4, int(round(0.110 * frame_rate)))
+        safe_hi = min(len(arr), t_hi, max(t_lo + 1, nxt_hi - pre))
+        if pk_excess > 1e-12 and t_lo < safe_hi:
+            tail_level = float(np.percentile(arr[t_lo:safe_hi], 35))
+            tail_ratio = max(0.0, tail_level - base) / pk_excess
+            is_open = tail_ratio >= (0.18 if with_snare else 0.10)
+        else:
+            is_open = decay_ms > OPEN_HAT_DECAY_MS * (1.5 if with_snare else 1.0)
         hits.append({
             "cls": "open_hat" if is_open else "hihat",
             "frame": i,

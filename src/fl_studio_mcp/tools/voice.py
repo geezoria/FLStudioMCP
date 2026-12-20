@@ -11,6 +11,7 @@ Workflow:
 
 from __future__ import annotations
 
+import math
 from typing import Annotated, Any, Optional
 
 from pydantic import Field
@@ -59,14 +60,22 @@ def _transcribe(path, polyphonic: bool, min_note_sec: float,
     )
 
 
-def _notes_to_dicts(notes: list[Note]) -> list[dict]:
-    return [{
-        "midi": n.midi,
-        "start_sec": n.start_sec,
-        "duration_sec": n.duration_sec,
-        "velocity": n.velocity,
-        "confidence": n.confidence,
-    } for n in notes]
+def _notes_to_dicts(notes: list[Note], *, bpm: float | None = None) -> list[dict]:
+    out: list[dict] = []
+    for n in notes:
+        entry: dict[str, Any] = {
+            "midi": n.midi,
+            "start_sec": n.start_sec,
+            "duration_sec": n.duration_sec,
+            "velocity": n.velocity,
+            "confidence": n.confidence,
+        }
+        if bpm is not None:
+            pr = n.as_piano_roll_note(bpm=bpm)
+            entry["time_bars"] = pr["time_bars"]
+            entry["duration_bars"] = pr["duration_bars"]
+        out.append(entry)
+    return out
 
 
 def register(tools: ToolRegistrar) -> None:
@@ -168,7 +177,7 @@ def register(tools: ToolRegistrar) -> None:
     def voice_transcribe_file(
         audio_path: Annotated[
             str,
-            Field(description="Path to an existing WAV, FLAC, MP3, or OGG audio file to transcribe."),
+            Field(description="Path to an existing WAV, FLAC, MP3, or OGG audio file (e.g. a recorded hum, hummed melody, or vocal take) to transcribe."),
         ],
         min_note_sec: Annotated[
             float,
@@ -186,25 +195,70 @@ def register(tools: ToolRegistrar) -> None:
             bool,
             Field(description="If False (default), extract a single monophonic line with pyin; if True, transcribe chords/full mixes with Spotify Basic Pitch (requires `[polyphonic]` extra)."),
         ] = False,
+        bpm: Annotated[
+            float | None,
+            Field(description="Optional tempo in BPM (> 0) used to include bar-timed `time_bars` and `duration_bars` on every note alongside `start_sec`/`duration_sec`."),
+        ] = None,
+        scale_root: Annotated[
+            str | None,
+            Field(description="Optional key root pitch class without octave (e.g. 'C', 'A', 'F#'); paired with `scale` to snap transcribed notes into key using fractional pitch."),
+        ] = None,
+        scale: Annotated[
+            str | None,
+            Field(description="Optional scale name from `gen_list_scales` (e.g. 'minor', 'major', 'dorian'); applied when `scale_root` is also given."),
+        ] = None,
+        quantize_grid_sec: Annotated[
+            float | None,
+            Field(description="Optional quantization grid spacing in seconds (e.g. 0.125 = 16th note at 120 BPM); omit/None to keep original timing."),
+        ] = None,
     ) -> dict[str, Any]:
-        """Transcribe an existing audio file into timestamped MIDI notes for inspection without modifying FL Studio.
+        """Transcribe a hum, hummed melody, vocal take, or existing audio file into MIDI notes without modifying FL Studio.
 
-        Use when you want to inspect or filter extracted notes before writing them with
-        `voice_notes_to_piano_roll`; use `audio_melody_to_piano_roll` to transcribe and
-        write directly into a Piano Roll in one call, or `audio_analyze` to also detect BPM,
-        musical key, and onsets. Requires the `[audio]` extra (and `[polyphonic]` if `polyphonic=True`).
+        Ideal for turning a recorded hum or hummed melody file into inspectable MIDI notes.
+        Pass `bpm` (plus optional `scale_root`, `scale`, and `quantize_grid_sec`) to receive
+        ready-to-use `time_bars` and `duration_bars` alongside `start_sec` and `duration_sec`
+        for direct use with `piano_roll_add_notes`, `piano_roll_export_fsc`, or
+        `voice_notes_to_piano_roll`. Use `audio_melody_to_piano_roll` to transcribe and write
+        directly into a Piano Roll in one call, or `audio_analyze` to also detect BPM, musical
+        key, and onsets. Requires the `[audio]` extra (and `[polyphonic]` if `polyphonic=True`).
         """
         path_guard.guard_path(audio_path, mode="read", purpose="audio file", allow_missing=True)
+        if bpm is not None:
+            if isinstance(bpm, bool) or not math.isfinite(float(bpm)) or float(bpm) <= 0:
+                raise ValueError(f"bpm must be a positive finite number, got {bpm!r}")
+            bpm = float(bpm)
+        if quantize_grid_sec is not None:
+            if (
+                isinstance(quantize_grid_sec, bool)
+                or not math.isfinite(float(quantize_grid_sec))
+                or float(quantize_grid_sec) <= 0
+            ):
+                raise ValueError(f"quantize_grid_sec must be a positive finite number, got {quantize_grid_sec!r}")
+            quantize_grid_sec = float(quantize_grid_sec)
+        if scale_root and scale and scale not in SCALE_INTERVALS:
+            return {
+                "ok": False,
+                "error": f"unknown scale '{scale}'; choose from {list(SCALE_INTERVALS.keys())}",
+            }
         err = _check_deps(polyphonic, need_mic=False)
         if err:
             return {"ok": False, "error": err}
         notes = _transcribe(audio_path, polyphonic, min_note_sec, fmin_hz, fmax_hz)
-        return {
+        if scale_root and scale:
+            notes = snap_to_scale(notes, root=scale_root, scale=scale)
+        if quantize_grid_sec is not None:
+            notes = quantize(notes, grid_sec=quantize_grid_sec, strength=1.0)
+        res: dict[str, Any] = {
             "audio_path": audio_path,
-            "notes": _notes_to_dicts(notes),
+            "notes": _notes_to_dicts(notes, bpm=bpm),
             "count": len(notes),
             "engine": "basic_pitch (polyphonic)" if polyphonic else "pyin (monophonic)",
         }
+        if bpm is not None:
+            res["bpm"] = bpm
+        if scale_root and scale:
+            res["scale"] = f"{scale_root} {scale}"
+        return res
 
     @tools.write("Record Melody to Piano Roll", destructive=True)
     def voice_to_piano_roll(

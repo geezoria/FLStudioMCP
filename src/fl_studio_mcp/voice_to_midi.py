@@ -92,6 +92,7 @@ class Note:
     duration_sec: float
     velocity: float = 0.8       # 0..1
     confidence: float = 1.0     # 0..1 — how sure pyin was about the pitch
+    raw_midi: float | None = None  # fractional MIDI preserved before scale-snapping
 
     def as_piano_roll_note(
         self,
@@ -218,23 +219,140 @@ def _nan_median_filter(seq, window: int):
     return out
 
 
+def _detect_reattack_splits(
+    rms,
+    onset_env,
+    *,
+    sr: int,
+    hop_length: int,
+    min_note_sec: float,
+) -> dict[int, int]:
+    """Find internal RMS-dip / spectral-flux re-attack split points on the frame grid.
+
+    Returns `{new_note_start_frame: prev_note_end_frame}` so repeated-pitch hooks
+    (e.g. A4×4 with 40–60 ms breath dips or soft legato re-attacks) split accurately
+    without false-triggering on steady-amplitude ±25c vibrato.
+    """
+    import numpy as np
+
+    n = len(rms)
+    if n < 6:
+        return {}
+    nonzero = rms[rms > 1e-5]
+    if nonzero.size == 0:
+        return {}
+    global_ref = float(np.percentile(nonzero, 85))
+    if global_ref <= 1e-6:
+        return {}
+
+    frame_sec = hop_length / float(sr)
+    min_gap_frames = max(2, int(round(min_note_sec / frame_sec)))
+    lookback = max(4, int(round(0.22 / frame_sec)))
+    lookahead = max(3, int(round(0.14 / frame_sec)))
+
+    # Normalized spectral-flux onset strength and local mean for Case B (soft legato re-attacks).
+    odf_max = float(np.max(onset_env)) if len(onset_env) else 0.0
+    if odf_max > 1e-9:
+        odf = onset_env / odf_max
+    else:
+        odf = np.zeros(n, dtype=np.float64)
+    rad = max(2, int(round(0.10 / frame_sec)))
+    cs = np.concatenate([[0.0], np.cumsum(odf)])
+    idx_arr = np.arange(n)
+    lo_arr = np.clip(idx_arr - rad, 0, n)
+    hi_arr = np.clip(idx_arr + rad + 1, 0, n)
+    odf_mean = (cs[hi_arr] - cs[lo_arr]) / np.maximum(hi_arr - lo_arr, 1)
+
+    candidates: list[tuple[int, int]] = []  # (prev_end, next_start)
+
+    # Case A: clear RMS valley (>= ~5 dB dip) followed by a sharp re-attack rebound.
+    i = 2
+    while i < n - 2:
+        # Local valley check (allows flat valley bottoms).
+        if rms[i] <= rms[i - 1] and rms[i] <= rms[i + 1]:
+            pre_lo = max(0, i - lookback)
+            recent_peak = float(np.max(rms[pre_lo:i])) if i > pre_lo else 0.0
+            if recent_peak >= 0.25 * global_ref and rms[i] <= 0.58 * recent_peak:
+                # Find the extent of the valley bottom and the subsequent re-attack peak.
+                v_end = i
+                floor_thresh = max(rms[i] * 1.35, 0.16 * recent_peak)
+                while v_end + 1 < n and rms[v_end + 1] <= floor_thresh:
+                    v_end += 1
+                v_start = i
+                while v_start > pre_lo and rms[v_start - 1] <= floor_thresh:
+                    v_start -= 1
+
+                post_hi = min(n, v_end + 1 + lookahead)
+                if post_hi > v_end + 1:
+                    post_seg = rms[v_end + 1 : post_hi]
+                    rel_pk = int(np.argmax(post_seg))
+                    pk_frame = v_end + 1 + rel_pk
+                    pk_val = float(rms[pk_frame])
+                    v_val = float(rms[i])
+                    if (
+                        pk_val >= max(1.55 * max(v_val, 1e-6), 0.25 * global_ref)
+                        and (pk_val - v_val) >= 0.16 * recent_peak
+                    ):
+                        # New note onset is the first frame rising cleanly out of the valley.
+                        rise_thresh = v_val + 0.25 * (pk_val - v_val)
+                        next_start = v_end + 1
+                        while next_start < pk_frame and rms[next_start] < rise_thresh:
+                            next_start += 1
+                        prev_end = max(0, min(v_start, next_start))
+                        candidates.append((prev_end, next_start))
+                        i = max(i + 1, pk_frame)
+                        continue
+        i += 1
+
+    # Case B: strong spectral-flux onset peak paired with a genuine moderate RMS dip+rebound.
+    for k in range(2, n - 2):
+        if odf[k] < odf_mean[k] + 0.22 or odf[k] < 0.28:
+            continue
+        if odf[k] < odf[k - 1] or odf[k] <= odf[k + 1]:
+            continue
+        pre_lo = max(0, k - lookback)
+        recent_peak = float(np.max(rms[pre_lo:k])) if k > pre_lo else 0.0
+        if recent_peak < 0.25 * global_ref:
+            continue
+        v_lo = max(0, k - 4)
+        v_hi = min(n, k + 1)
+        v_idx = v_lo + int(np.argmin(rms[v_lo:v_hi]))
+        v_val = float(rms[v_idx])
+        p_hi = min(n, k + 5)
+        pk_val = float(np.max(rms[k:p_hi])) if p_hi > k else 0.0
+        if v_val <= 0.72 * recent_peak and pk_val >= 1.25 * max(v_val, 1e-6) and pk_val >= 0.25 * global_ref:
+            candidates.append((v_idx, k))
+
+    # Sort and enforce minimum refractory spacing between re-attack splits.
+    candidates.sort(key=lambda pair: pair[1])
+    splits: dict[int, int] = {}
+    last_start = -min_gap_frames
+    for prev_end, next_start in candidates:
+        if next_start - last_start < min_gap_frames:
+            continue
+        splits[next_start] = min(prev_end, next_start)
+        last_start = next_start
+    return splits
+
+
 def transcribe_monophonic(
     wav_path: str | Path,
     fmin_hz: float = 65.0,        # C2 (low male voice floor)
     fmax_hz: float = 1200.0,      # D6 (whistle ceiling)
     min_note_sec: float = 0.08,   # drop transients < 80 ms
-    merge_gap_sec: float = 0.12,  # stitch same-pitch notes if gap < 120 ms
-    semitone_tolerance: float = 1.2,   # tolerance for vibrato within a note
+    merge_gap_sec: float = 0.03,  # stitch tiny same-pitch glitches < 30 ms without merging breath dips
+    semitone_tolerance: float = 0.65,  # keeps ±25c vibrato steady while splitting minor-2nd steps
     hysteresis_sec: float = 0.06,      # pitch change must persist this long to split
     median_window: int = 5,            # smoothing window (frames) for pitch stability
 ) -> list[Note]:
     """Transcribe a monophonic audio file (voice/humming) to Note list.
 
     Tuned for sung/hummed input:
-      - wide semitone_tolerance (±1.2) so natural vibrato doesn't split notes
-      - pitch hysteresis (0.06 s) so transient pitch excursions don't split
-      - median smoothing over `median_window` frames for stability
-      - generous merge_gap so breath pauses don't fragment held notes
+      - semitone_tolerance (±0.65) keeps ±25c vibrato steady while splitting minor-2nd steps
+      - pitch hysteresis (0.06 s) + median smoothing suppress transient excursions
+      - RMS/spectral-flux onset splitting separates repeated-pitch notes across breath/re-attack dips
+      - tight merge_gap (0.03 s) stitches micro-glitches without collapsing 40–60 ms breath dips
+      - fractional MIDI (`Note.raw_midi`) is preserved for accurate downstream scale snapping
     """
     import librosa
     import numpy as np
@@ -244,55 +362,87 @@ def transcribe_monophonic(
         log.warning("audio too short (%d samples) — returning empty notes", y.size)
         return []
 
+    # Flush subnormals and guard numpy matmul/log ops so ARM64 Apple Accelerate emits 0 warnings.
+    y = np.asarray(y, dtype=np.float32)
+    y = np.where(np.abs(y) < 1e-30, 0.0, y)
+
     # Normalise (soft) — loud hums vs. quiet hums should transcribe the same.
     peak = float(np.max(np.abs(y))) or 1e-9
-    y = y / peak * 0.95
+    y = (y / peak * 0.95).astype(np.float32)
+    y = np.where(np.abs(y) < 1e-30, 0.0, y)
 
-    # Remove pre-roll silence (keeps note timing honest w.r.t. the start).
-    nonsilent = librosa.effects.split(y, top_db=30)
-    if len(nonsilent) > 0:
-        start_sample = int(nonsilent[0][0])
-        y = y[start_sample:]
-        time_shift = start_sample / sr
-    else:
-        time_shift = 0.0
-
-    # pyin F0 tracking
     frame_length = 2048
     hop_length = 256
-    try:
-        f0, voiced_flag, voiced_probs = librosa.pyin(
-            y, fmin=fmin_hz, fmax=fmax_hz, sr=sr,
-            frame_length=frame_length, hop_length=hop_length,
-        )
-    except Exception as e:
-        raise RuntimeError(f"pyin pitch tracking failed: {e}") from e
+
+    with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+        # Remove pre-roll silence (keeps note timing honest w.r.t. the start).
+        nonsilent = librosa.effects.split(y, top_db=30)
+        if len(nonsilent) > 0:
+            start_sample = int(nonsilent[0][0])
+            y = y[start_sample:]
+            time_shift = start_sample / sr
+        else:
+            time_shift = 0.0
+
+        # pyin F0 tracking
+        try:
+            f0, voiced_flag, voiced_probs = librosa.pyin(
+                y, fmin=fmin_hz, fmax=fmax_hz, sr=sr,
+                frame_length=frame_length, hop_length=hop_length,
+            )
+        except Exception as e:
+            raise RuntimeError(f"pyin pitch tracking failed: {e}") from e
+
+        # Frame-aligned short-window RMS (23 ms) + spectral-flux onset strength for re-attack splitting.
+        rms_raw = librosa.feature.rms(y=y, frame_length=512, hop_length=hop_length, center=True)[0]
+        onset_raw = librosa.onset.onset_strength(y=y, sr=sr, hop_length=hop_length)
+
+    n_frames = len(f0)
+    rms = np.zeros(n_frames, dtype=np.float64)
+    if rms_raw.size:
+        m_rms = min(n_frames, len(rms_raw))
+        rms[:m_rms] = np.where(np.abs(rms_raw[:m_rms]) < 1e-30, 0.0, rms_raw[:m_rms])
+    onset_env = np.zeros(n_frames, dtype=np.float64)
+    if onset_raw.size:
+        m_ons = min(n_frames, len(onset_raw))
+        onset_env[:m_ons] = np.where(np.abs(onset_raw[:m_ons]) < 1e-30, 0.0, onset_raw[:m_ons])
+
+    nonzero_rms = rms[rms > 1e-5]
+    rms_ref = float(np.percentile(nonzero_rms, 85)) if nonzero_rms.size else 0.0
+    silence_rms_gate = 0.08 * rms_ref
+
+    reattack_splits = _detect_reattack_splits(
+        rms, onset_env, sr=sr, hop_length=hop_length, min_note_sec=min_note_sec
+    )
 
     # Median-smooth the pitch sequence in MIDI space to suppress vibrato spikes.
-    midi_seq = np.full(len(f0), np.nan, dtype=np.float64)
+    # Also mark silent breath-dip frames as unvoiced so pyin's 93 ms window doesn't
+    # smear across 40–60 ms breath gaps.
+    midi_seq = np.full(n_frames, np.nan, dtype=np.float64)
     for i, p in enumerate(f0):
-        if voiced_flag[i] and not math.isnan(p) and p > 0:
+        if voiced_flag[i] and not math.isnan(p) and p > 0 and rms[i] >= silence_rms_gate:
             midi_seq[i] = _f0_to_midi(float(p))
     midi_smooth = _nan_median_filter(midi_seq, window=max(1, median_window))
 
     # Segment into notes with hysteresis: a pitch change only splits the current
-    # note if it persists for >= hysteresis_sec. This keeps held tones together
-    # even when pyin momentarily mis-labels a frame.
+    # note if it persists for >= hysteresis_sec. Candidate frames are buffered
+    # separately so they never pollute the outgoing note's fractional median pitch.
     hysteresis_frames = max(1, int(round(hysteresis_sec * sr / hop_length)))
+    min_note_frames = max(1, int(round(min_note_sec * sr / hop_length)))
 
-    notes: list[Note] = []
+    notes: list[tuple[Note, bool]] = []  # (note, started_by_reattack)
     cur_start: int | None = None
     cur_pitches: list[float] = []   # in MIDI (fractional)
     cur_confs: list[float] = []
-    candidate_midi: int | None = None   # pending pitch change
-    candidate_hold: int = 0
+    cur_from_reattack: bool = False
+    candidate_pitches: list[float] = []
+    candidate_confs: list[float] = []
 
     def _flush(end_frame: int) -> None:
-        nonlocal cur_start, cur_pitches, cur_confs
         if cur_start is None or not cur_pitches:
             return
         median_midi = float(np.median(cur_pitches))
-        rounded = int(round(median_midi))
+        rounded = max(0, min(127, int(round(median_midi))))
         start_sec = cur_start * hop_length / sr
         end_sec = end_frame * hop_length / sr
         dur = end_sec - start_sec
@@ -301,70 +451,102 @@ def transcribe_monophonic(
         # velocity ~ voiced confidence (average)
         confidence = float(np.mean(cur_confs)) if cur_confs else 1.0
         velocity = 0.5 + 0.45 * confidence
-        notes.append(Note(
-            midi=rounded,
-            start_sec=round(start_sec, 4),
-            duration_sec=round(dur, 4),
-            velocity=round(velocity, 3),
-            confidence=round(confidence, 3),
+        notes.append((
+            Note(
+                midi=rounded,
+                start_sec=round(start_sec, 4),
+                duration_sec=round(dur, 4),
+                velocity=round(velocity, 3),
+                confidence=round(confidence, 3),
+                raw_midi=round(median_midi, 4),
+            ),
+            cur_from_reattack,
         ))
 
-    n_frames = len(midi_smooth)
     for i in range(n_frames):
         m = midi_smooth[i]
         if not math.isnan(m):
-            m_rounded = int(round(m))
             conf = float(voiced_probs[i]) if i < len(voiced_probs) and not math.isnan(voiced_probs[i]) else 0.0
+
+            # Internal RMS/spectral-flux re-attack split inside a sustained/repeated-pitch run.
+            if (
+                cur_start is not None
+                and i in reattack_splits
+                and (i - cur_start) >= min_note_frames
+            ):
+                prev_end = max(cur_start + 1, min(i, reattack_splits[i]))
+                # Keep only pitches before prev_end so the valley doesn't skew outgoing pitch.
+                keep_n = max(1, prev_end - cur_start)
+                if len(cur_pitches) > keep_n:
+                    cur_pitches = cur_pitches[:keep_n]
+                    cur_confs = cur_confs[:keep_n]
+                _flush(prev_end)
+                cur_start = i
+                cur_pitches = [m]
+                cur_confs = [conf]
+                cur_from_reattack = True
+                candidate_pitches = []
+                candidate_confs = []
+                continue
+
             if cur_start is None:
                 cur_start = i
                 cur_pitches = [m]
                 cur_confs = [conf]
-                candidate_midi = None
-                candidate_hold = 0
+                cur_from_reattack = i in reattack_splits
+                candidate_pitches = []
+                candidate_confs = []
             else:
                 ref_midi = float(np.median(cur_pitches))
                 if abs(m - ref_midi) <= semitone_tolerance:
-                    # still within the same note — reset any pending change
+                    # Back within current note — fold any brief excursion back in.
+                    if candidate_pitches:
+                        cur_pitches.extend(candidate_pitches)
+                        cur_confs.extend(candidate_confs)
+                        candidate_pitches = []
+                        candidate_confs = []
                     cur_pitches.append(m)
                     cur_confs.append(conf)
-                    candidate_midi = None
-                    candidate_hold = 0
                 else:
-                    # potential new note — require N consecutive frames at new pitch
-                    if candidate_midi is not None and abs(m - candidate_midi) <= semitone_tolerance:
-                        candidate_hold += 1
+                    # Potential new note — require hysteresis_frames consecutive frames at new pitch.
+                    if candidate_pitches and abs(m - float(np.median(candidate_pitches))) <= semitone_tolerance:
+                        candidate_pitches.append(m)
+                        candidate_confs.append(conf)
                     else:
-                        candidate_midi = m_rounded
-                        candidate_hold = 1
-                    if candidate_hold >= hysteresis_frames:
-                        _flush(i - candidate_hold + 1)
-                        cur_start = i - candidate_hold + 1
-                        cur_pitches = [float(candidate_midi)]
-                        cur_confs = [conf]
-                        candidate_midi = None
-                        candidate_hold = 0
-                    else:
-                        # tentative — still accumulate into current note
-                        cur_pitches.append(m)
-                        cur_confs.append(conf)
+                        candidate_pitches = [m]
+                        candidate_confs = [conf]
+                    if len(candidate_pitches) >= hysteresis_frames:
+                        split_frame = i - len(candidate_pitches) + 1
+                        _flush(split_frame)
+                        cur_start = split_frame
+                        cur_pitches = list(candidate_pitches)
+                        cur_confs = list(candidate_confs)
+                        cur_from_reattack = False
+                        candidate_pitches = []
+                        candidate_confs = []
         else:
             if cur_start is not None:
                 _flush(i)
                 cur_start = None
                 cur_pitches = []
                 cur_confs = []
-                candidate_midi = None
-                candidate_hold = 0
+                cur_from_reattack = False
+                candidate_pitches = []
+                candidate_confs = []
     _flush(n_frames)
 
-    # Merge same-pitch notes with tiny gaps (breath artefacts)
+    # Merge same-pitch notes with tiny unvoiced glitches (never undo explicit re-attack splits).
     merged: list[Note] = []
-    for n in notes:
-        if merged:
+    for n, from_reattack in notes:
+        if merged and not from_reattack:
             prev = merged[-1]
             gap = n.start_sec - (prev.start_sec + prev.duration_sec)
             if n.midi == prev.midi and 0 <= gap <= merge_gap_sec:
                 new_dur = (n.start_sec + n.duration_sec) - prev.start_sec
+                if prev.raw_midi is not None and n.raw_midi is not None:
+                    w1 = max(1e-4, prev.duration_sec)
+                    w2 = max(1e-4, n.duration_sec)
+                    prev.raw_midi = round((prev.raw_midi * w1 + n.raw_midi * w2) / (w1 + w2), 4)
                 prev.duration_sec = round(new_dur, 4)
                 prev.velocity = round(max(prev.velocity, n.velocity), 3)
                 continue
@@ -506,15 +688,28 @@ def _scale_pcs(root_midi: int, scale: str) -> set[int]:
 
 
 def snap_to_scale(notes: Iterable[Note], root: str = "C", scale: str = "minor") -> list[Note]:
-    """Snap each note's pitch to the nearest scale tone."""
+    """Snap each note's pitch to the nearest scale tone.
+
+    Uses `Note.raw_midi` (fractional pitch) when available so slightly flat/sharp
+    sung pitches (e.g. -65c flat A4 at 68.35) snap cleanly to the closer scale tone
+    (A4=69) rather than double-rounding via an out-of-scale semitone.
+    """
     root_pc = _note_name_to_pc(root)
     pcs = _scale_pcs(root_pc, scale)
     out: list[Note] = []
     for n in notes:
-        # find closest allowed pitch-class to n.midi
-        best = min(range(-6, 7), key=lambda d: (_dist_to_pcs((n.midi + d) % 12, pcs), abs(d)))
-        new_midi = int(n.midi + best)
-        out.append(Note(midi=new_midi, start_sec=n.start_sec,
+        base = float(n.raw_midi) if n.raw_midi is not None else float(n.midi)
+        anchor = int(round(base))
+        candidates = [max(0, min(127, anchor + d)) for d in range(-6, 7)]
+        new_midi = min(
+            candidates,
+            key=lambda cand: (
+                _dist_to_pcs(cand % 12, pcs),
+                round(abs(cand - base), 9),
+                cand,
+            ),
+        )
+        out.append(Note(midi=int(new_midi), start_sec=n.start_sec,
                         duration_sec=n.duration_sec,
                         velocity=n.velocity, confidence=n.confidence))
     return out
@@ -535,7 +730,7 @@ def _note_name_to_pc(name: str) -> int:
 
 
 def _dist_to_pcs(pc: int, pcs: set[int]) -> int:
-    return min(abs((pc - p) % 12) for p in pcs)
+    return min(min((pc - p) % 12, (p - pc) % 12) for p in pcs)
 
 
 def quantize(notes: Iterable[Note], grid_sec: float = 0.125,
@@ -547,14 +742,17 @@ def quantize(notes: Iterable[Note], grid_sec: float = 0.125,
         delta = (snapped - n.start_sec) * strength
         out.append(Note(midi=n.midi, start_sec=round(n.start_sec + delta, 4),
                         duration_sec=n.duration_sec,
-                        velocity=n.velocity, confidence=n.confidence))
+                        velocity=n.velocity, confidence=n.confidence,
+                        raw_midi=n.raw_midi))
     return out
 
 
 def transpose(notes: Iterable[Note], semitones: int) -> list[Note]:
     return [Note(midi=max(0, min(127, n.midi + semitones)),
                  start_sec=n.start_sec, duration_sec=n.duration_sec,
-                 velocity=n.velocity, confidence=n.confidence) for n in notes]
+                 velocity=n.velocity, confidence=n.confidence,
+                 raw_midi=(max(0.0, min(127.0, n.raw_midi + semitones)) if n.raw_midi is not None else None))
+            for n in notes]
 
 
 def drop_low_confidence(notes: Iterable[Note], min_conf: float = 0.4) -> list[Note]:
