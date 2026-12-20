@@ -574,7 +574,6 @@ def test_server_non_blocking_tx_arrange_flp_aliases_instructions_and_meta_docstr
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     expected_new_offline = (
-        "project_arrange_song",
         "project_tx_begin",
         "project_tx_queue",
         "project_tx_preview",
@@ -587,6 +586,14 @@ def test_server_non_blocking_tx_arrange_flp_aliases_instructions_and_meta_docstr
         short = name.removeprefix("project_")
         assert _is_non_blocking_tool_call("fl_flp", {"action": short}) is True
         assert _is_non_blocking_tool_call("fl_project", {"action": short}) is True
+
+    # `project_arrange_song` is argument-aware: offline/preview stays non-blocking, while commit=True acquires lock
+    assert "project_arrange_song" not in OFFLINE_NON_BLOCKING_TOOLS
+    assert _is_non_blocking_tool_call("project_arrange_song", {}) is True
+    assert _is_non_blocking_tool_call("project_arrange_song", {"commit": True}) is False
+    assert _is_non_blocking_tool_call("fl_flp", {"action": "arrange_song"}) is True
+    assert _is_non_blocking_tool_call("fl_flp", {"action": "arrange_song", "args": {"commit": True}}) is False
+    assert _is_non_blocking_tool_call("fl_project", {"action": "arrange_song"}) is True
 
     # `project_tx_commit` probes live FL `project.changedFlag` and may reopen FL, so it stays serialized
     assert "project_tx_commit" not in OFFLINE_NON_BLOCKING_TOOLS

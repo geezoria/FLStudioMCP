@@ -21,6 +21,7 @@ import importlib.util
 import json
 import math
 import os
+import re
 import stat
 import struct
 import sys
@@ -527,7 +528,7 @@ def test_r7_1_p2_add_automation_clip_refuses_read_only_target_before_compile(
         # overwrite=True, dry_run=False MUST fail early with PermissionError + attrib -R / chmod u+w hint
         # BEFORE ever parsing/compiling the FLP!
         expected_hint = "attrib -R" if sys.platform == "win32" else "chmod u+w"
-        with pytest.raises(PermissionError, match=expected_hint):
+        with pytest.raises(PermissionError, match=re.escape(expected_hint)):
             project_tools._add_automation_clip(
                 str(src),
                 str(dst),
