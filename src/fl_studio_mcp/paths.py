@@ -10,7 +10,7 @@ from pathlib import Path
 
 _SHARED_PATHS_KEY = r"Software\Image-Line\Shared\Paths"
 _FL_VER_RE = re.compile(r"FL Studio\s*(\d+)", re.IGNORECASE)
-_MCPB_PLACEHOLDER_RE = re.compile(r"^\$\{[^{}]+\}$")
+_MCPB_PLACEHOLDER_RE = re.compile(r"^\$\{(?:user_config\.[A-Za-z0-9_.-]+|__dirname)\}$")
 
 
 def _clean_env_path(key: str) -> str | None:

@@ -2331,14 +2331,23 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
         """
         from ... import path_guard, reference_mix_match
 
-        path_guard.guard_path(reference_path, mode="read", purpose="reference audio", allow_missing=False)
+        guarded_ref = path_guard.guard_path(
+            reference_path, mode="read", purpose="reference audio", allow_missing=False
+        )
+        if not guarded_ref.is_file():
+            raise ValueError(f"reference_path must be a regular file: {guarded_ref}")
+        dur = _finite_float(listen_seconds)
+        if dur is None or not (1.0 <= dur <= 15.0):
+            raise ValueError(
+                f"listen_seconds must be a finite number in [1.0, 15.0], got {listen_seconds!r}"
+            )
         if flp_path is not None and mix_path is not None:
             raise ValueError("Pass either `mix_path` or `flp_path`, not both.")
         if flp_path is not None:
             path_guard.guard_path(flp_path, mode="read", purpose="project FLP", allow_missing=False)
             return reference_mix_match.match_flp_to_reference(
                 flp_path,
-                reference_path,
+                guarded_ref,
                 platform=platform,
                 max_seconds=max_seconds,
                 max_eq_move_db=max_eq_move_db,
@@ -2347,36 +2356,64 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
             path_guard.guard_path(mix_path, mode="read", purpose="mix audio", allow_missing=False)
             return reference_mix_match.compare_mix_to_reference(
                 mix_path,
-                reference_path,
+                guarded_ref,
                 platform=platform,
                 max_eq_move_db=max_eq_move_db,
             )
         # Live FL capture path when neither mix_path nor flp_path is provided.
         import tempfile
 
-        pkg = _pkg()
-        dur = max(1.0, min(15.0, float(listen_seconds)))
-        try:
-            with tempfile.TemporaryDirectory(prefix="flmcp-refmatch-live-") as td:
-                cap_wav = Path(td) / "live_mix.wav"
-                cap = pkg.live_audio.capture_live(duration_sec=dur, output_path=str(cap_wav))
-                if not isinstance(cap, dict) or not cap.get("ok") or not cap_wav.is_file():
-                    return {
-                        "ok": False,
-                        "error": str((cap or {}).get("error") if isinstance(cap, dict) else "Live FL audio capture unavailable"),
-                        "hint": "Pass `mix_path` (rendered WAV) or `flp_path` (saved .flp) to run Reference Mix Match 100% offline.",
-                    }
-                res = reference_mix_match.compare_mix_to_reference(
-                    cap_wav,
-                    reference_path,
-                    platform=platform,
-                    max_eq_move_db=max_eq_move_db,
-                )
-                res["source_mode"] = "live_capture"
-                return res
-        except Exception as exc:
-            return {
-                "ok": False,
-                "error": f"{type(exc).__name__}: {exc}",
-                "hint": "Pass `mix_path` (rendered WAV) or `flp_path` (saved .flp) to run Reference Mix Match 100% offline.",
-            }
+        tmp_parent = reference_mix_match._select_temp_parent(guarded_ref.parent)
+        with tempfile.TemporaryDirectory(
+            prefix="flmcp-refmatch-live-",
+            dir=str(tmp_parent) if tmp_parent is not None else None,
+        ) as td:
+            cap_wav = path_guard.guard_path(
+                Path(td) / "live_mix.wav",
+                mode="write",
+                purpose="live mix capture",
+                allow_missing=True,
+            )
+            try:
+                cap = _get_live_audio().capture_live(dur, output_path=str(cap_wav))
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "error": f"{type(exc).__name__}: {exc}",
+                    "hint": "Pass `mix_path` (rendered WAV) or `flp_path` (saved .flp) to run Reference Mix Match 100% offline.",
+                }
+            if not isinstance(cap, dict) or not cap.get("ok") or not cap_wav.is_file():
+                return {
+                    "ok": False,
+                    "error": str((cap or {}).get("error") if isinstance(cap, dict) else "Live FL audio capture unavailable"),
+                    "hint": "Pass `mix_path` (rendered WAV) or `flp_path` (saved .flp) to run Reference Mix Match 100% offline.",
+                }
+            res = reference_mix_match.compare_mix_to_reference(
+                cap_wav,
+                guarded_ref,
+                platform=platform,
+                max_eq_move_db=max_eq_move_db,
+            )
+            res["source_mode"] = "live_capture"
+            if isinstance(res.get("master_eq_curve"), dict):
+                res["master_eq_curve"]["fit_eq2_master_call"] = {
+                    "ready": False,
+                    "requires_rendered_wav": True,
+                    "render_first": {
+                        "tool": "fl_audio",
+                        "action": "capture_live",
+                        "args": {"seconds": dur, "output_path": "<rendered_wav_path>"},
+                    },
+                    "then_call": {
+                        "tool": "fl_mixer",
+                        "action": "fit_eq2_master",
+                        "args": {
+                            "audio_path": "<rendered_wav_path>",
+                            "target": str(guarded_ref),
+                            "master_track": 0,
+                            "max_step_db": res.get("max_eq_move_db", max_eq_move_db),
+                            "apply": False,
+                        },
+                    },
+                }
+            return res

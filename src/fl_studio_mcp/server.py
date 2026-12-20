@@ -76,9 +76,11 @@ OFFLINE_NON_BLOCKING_TOOLS: frozenset[str] = frozenset({
     "project_flp_add_automation",
     "project_flp_preview",
     "project_flp_sketch_beat",
-    "project_export_delivery_pack",
+    # `project_export_delivery_pack` is non-blocking only for dry runs or `renderer='preview'`
+    # (see `_is_non_blocking_delivery_pack`); live `auto`/`fl` renders may invoke FL Studio CLI.
     "project_midi_to_flp",
-    "project_arrange_song",
+    # `project_arrange_song` is non-blocking only when `commit` is falsy
+    # (see `_is_non_blocking_arrange_song`); `commit=True` probes live FL `project.changedFlag`.
     "project_tx_begin",
     "project_tx_queue",
     "project_tx_preview",
@@ -152,6 +154,25 @@ def _is_non_blocking_match_reference(args: Any) -> bool:
     return isinstance(args, dict) and bool(args.get("mix_path") or args.get("flp_path"))
 
 
+def _is_non_blocking_delivery_pack(args: Any) -> bool:
+    """`project_export_delivery_pack` skips the FL lock only for dry runs or `renderer='preview'`."""
+    if not isinstance(args, dict):
+        return True
+    raw_dry = args.get("dry_run", True)
+    if raw_dry is True:
+        return True
+    if isinstance(raw_dry, str) and raw_dry.strip().lower() in _TRUTHY:
+        return True
+    if isinstance(raw_dry, int) and not isinstance(raw_dry, bool) and raw_dry != 0:
+        return True
+    return str(args.get("renderer") or "auto").strip().lower() == "preview"
+
+
+def _is_non_blocking_arrange_song(args: Any) -> bool:
+    """`project_arrange_song` skips the FL lock only when `commit` is falsy (preview only)."""
+    return not (isinstance(args, dict) and bool(args.get("commit")))
+
+
 def _is_non_blocking_tool_call(tool_name: str | None, tool_args: Any) -> bool:
     """True when a flat tool or compact router call is purely offline and needs no FL lock."""
     if not isinstance(tool_name, str):
@@ -165,6 +186,10 @@ def _is_non_blocking_tool_call(tool_name: str | None, tool_args: Any) -> bool:
         return _is_non_blocking_memory_get(tool_args)
     if name == "mixer_match_reference":
         return _is_non_blocking_match_reference(tool_args)
+    if name == "project_export_delivery_pack":
+        return _is_non_blocking_delivery_pack(tool_args)
+    if name == "project_arrange_song":
+        return _is_non_blocking_arrange_song(tool_args)
     if name in _ROUTER_PREFIXES and isinstance(tool_args, dict):
         raw_action = tool_args.get("action")
         if not isinstance(raw_action, str):
@@ -181,6 +206,12 @@ def _is_non_blocking_tool_call(tool_name: str | None, tool_args: Any) -> bool:
             return _is_non_blocking_memory_get(tool_args.get("args"))
         if "mixer_match_reference" in candidates:
             return _is_non_blocking_match_reference(tool_args.get("args"))
+        if "project_export_delivery_pack" in candidates or (
+            name in ("fl_flp", "fl_project") and act == "delivery_pack"
+        ):
+            return _is_non_blocking_delivery_pack(tool_args.get("args"))
+        if "project_arrange_song" in candidates:
+            return _is_non_blocking_arrange_song(tool_args.get("args"))
     return False
 
 

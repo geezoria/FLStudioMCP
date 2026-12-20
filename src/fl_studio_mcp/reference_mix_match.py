@@ -81,6 +81,8 @@ _FLOOR_DB = -120.0
 _QUIET_BAND_REL_DB = -48.0
 _SUBNORMAL_FLOOR = 1e-30
 _MAX_RENDER_SECONDS = 300.0
+_MAX_AUDIO_FILE_BYTES = 256 * 1024 * 1024
+_MAX_AUDIO_FRAMES = 48_000 * 60 * 15  # 15 minutes @ 48 kHz
 
 # Role patterns used to map mixer tracks to spectral regions for FLP-aware recommendations.
 _BAND_TRACK_ROLE_PATTERNS: dict[str, tuple[tuple[str, ...], re.Pattern[str]]] = {
@@ -266,12 +268,32 @@ def analyze_audio_mix_profile(audio_path: str | Path) -> dict[str, Any]:
     if not guarded.is_file():
         raise ValueError(f"audio_path must be a regular file: {guarded}")
 
+    file_size = guarded.stat().st_size
+    if file_size > _MAX_AUDIO_FILE_BYTES:
+        raise ValueError(
+            f"Audio file ({file_size:,} bytes) exceeds the {_MAX_AUDIO_FILE_BYTES:,} byte analysis limit"
+        )
+
     import numpy as np
+    import soundfile as sf
     from scipy import signal
 
     from .stem_separation import _read_stereo_audio
 
+    try:
+        audio_info = sf.info(str(guarded))
+    except Exception:
+        audio_info = None
+    if audio_info is not None and int(getattr(audio_info, "frames", 0) or 0) > _MAX_AUDIO_FRAMES:
+        raise ValueError(
+            f"Audio file has {int(audio_info.frames):,} frames, exceeding the {_MAX_AUDIO_FRAMES:,} frame limit"
+        )
+
     stereo_f32, sr = _read_stereo_audio(guarded)
+    if len(stereo_f32) > _MAX_AUDIO_FRAMES:
+        raise ValueError(
+            f"Decoded audio has {len(stereo_f32):,} frames, exceeding the {_MAX_AUDIO_FRAMES:,} frame limit"
+        )
     loud = _measure_loudness_with_ogg_fallback(guarded, stereo_f32, sr)
 
     n_frames = int(stereo_f32.shape[0])
@@ -482,6 +504,8 @@ def _build_master_eq_curve(
             return {
                 "band": track_band,
                 "label": label,
+                "dominant_band": None,
+                "sub_bands": [],
                 "freq_hz": default_freq,
                 "gain_db": 0.0,
                 "delta_db": 0.0,
@@ -508,6 +532,8 @@ def _build_master_eq_curve(
         return {
             "band": track_band,
             "label": label,
+            "dominant_band": dominant[0],
+            "sub_bands": [name for name, _, _ in active_members],
             "freq_hz": freq_hz,
             "gain_db": gain_r,
             "delta_db": _safe_round(eff_delta, 2),
@@ -821,27 +847,23 @@ def compare_mix_to_reference(
                 },
             ))
 
-        # 5c. 7-band tonal EQ actions (mapped to 3-band FL Track EQ for direct live execution).
-        band_to_track_eq = {
-            "sub": 0,
-            "low_bass": 0,
-            "upper_bass": 1,
-            "low_mid": 1,
-            "mid": 1,
-            "presence": 2,
-            "air": 2,
-        }
+        # 5c. Aggregated 3-band FL Track EQ actions (at most one set_eq_band per (track=0, band) slot).
+        # Full 7-band detail remains in master_eq_curve["parametric_eq2_7band"].
+        band_ranges = {name: (lo_hz, hi_hz) for name, lo_hz, hi_hz, _, _, _ in STUDIO_BANDS}
         eq_candidates: list[tuple[float, dict[str, Any]]] = []
-        for b_info in master_eq_curve["parametric_eq2_7band"]:
-            delta = _finite_float(b_info.get("delta_db"))
-            rec_gain = _finite_float(b_info.get("recommended_gain_db"))
-            if not b_info.get("active") or delta is None or rec_gain is None:
+        for tb in master_eq_curve["fl_track_eq_3band"]:
+            delta = _finite_float(tb.get("delta_db"))
+            rec_gain = _finite_float(tb.get("gain_db"))
+            if delta is None or rec_gain is None:
                 continue
             if abs(delta) < 1.5 or abs(rec_gain) < 0.5:
                 continue
-            b_name = str(b_info["name"])
-            freq_hz = float(b_info["freq_hz"])
-            lo_hz, hi_hz = b_info["hz_range"]
+            track_band = int(tb["band"])
+            label = str(tb["label"])
+            dom_name = str(tb.get("dominant_band") or label.lower())
+            sub_names = list(tb.get("sub_bands") or [])
+            freq_hz = float(tb["freq_hz"])
+            lo_hz, hi_hz = band_ranges.get(dom_name, (20.0, 16000.0))
             verb = "Cut" if rec_gain < 0 else "Boost"
             prio = 1 if abs(delta) >= 4.5 else (2 if abs(delta) >= 2.5 else 3)
             eq_candidates.append((
@@ -849,60 +871,97 @@ def compare_mix_to_reference(
                 {
                     "category": "eq",
                     "priority": prio,
-                    "band": b_name,
+                    "band": dom_name,
+                    "track_eq_band": track_band,
+                    "track_eq_label": label,
+                    "sub_bands": sub_names,
                     "freq_hz": freq_hz,
                     "summary": (
-                        f"{b_name} ({int(lo_hz)}–{int(hi_hz)} Hz) is {delta:+.1f} dB vs reference "
-                        f"after RMS level matching."
+                        f"{label} band (led by {dom_name}, {int(lo_hz)}–{int(hi_hz)} Hz) is "
+                        f"{delta:+.1f} dB vs reference after RMS level matching."
                     ),
                     "delta": _safe_round(delta, 2),
-                    "recommended_move": f"{verb} {abs(rec_gain):.1f} dB around {int(round(freq_hz))} Hz (bounded to ±{max_move:g} dB).",
+                    "recommended_move": (
+                        f"{verb} {abs(rec_gain):.1f} dB around {int(round(freq_hz))} Hz on Master "
+                        f"{label} EQ band {track_band} (bounded to ±{max_move:g} dB; "
+                        f"see master_eq_curve.parametric_eq2_7band for 7-band detail)."
+                    ),
                     "fl_mixer_call": {
                         "tool": "fl_mixer",
                         "action": "set_eq_band",
                         "args": {
                             "track": 0,
-                            "band": band_to_track_eq[b_name],
+                            "band": track_band,
                             "freq_hz": freq_hz,
                             "gain_db": _safe_round(rec_gain, 2),
                         },
                     },
                 },
             ))
-        # Keep top 4 most impactful tonal EQ moves so the list stays focused.
         eq_candidates.sort(key=lambda item: item[0], reverse=True)
-        for impact, act in eq_candidates[:4]:
+        for impact, act in eq_candidates:
             actions_raw.append((act["priority"], impact, act))
 
         # 5d. Stereo width actions (remember FL separation: +1.0 = merged mono, -1.0 = widest).
+        mix_stereo_width = _finite_float(mix_prof.get("overall_stereo_width"))
         if overall_w_delta is not None and abs(overall_w_delta) >= 0.08:
             too_wide = overall_w_delta > 0.0
-            # Positive FL separation merges/narrows; negative separates/widens.
-            sep_move = _clamp(overall_w_delta * 0.85, -0.45, 0.45)
             prio = 2 if abs(overall_w_delta) >= 0.16 else 3
-            direction = "narrow" if too_wide else "widen"
-            actions_raw.append((
-                prio,
-                abs(overall_w_delta) * 15.0,
-                {
-                    "category": "stereo",
-                    "priority": prio,
-                    "summary": (
-                        f"Overall stereo width is {overall_w_delta:+.2f} vs reference "
-                        f"({'wider' if too_wide else 'narrower'} than target)."
-                    ),
-                    "delta": _safe_round(overall_w_delta, 3),
-                    "recommended_move": (
-                        f"Adjust Master stereo separation toward {sep_move:+.2f} to {direction} the stereo image "
-                        f"(recheck mono translation)."
-                    ),
-                    "fl_mixer_call": {
-                        "tool": "fl_mixer",
-                        "action": "set_stereo_separation",
-                        "args": {"track": 0, "separation": _safe_round(sep_move, 2)},
+            if mix_stereo_width is not None and mix_stereo_width < 0.01:
+                actions_raw.append((
+                    prio,
+                    abs(overall_w_delta) * 15.0,
+                    {
+                        "category": "stereo",
+                        "priority": prio,
+                        "summary": (
+                            f"Mix is pure mono (stereo width {mix_stereo_width:.3f}, "
+                            f"{overall_w_delta:+.2f} vs reference); stereo separation is a no-op when L - R == 0."
+                        ),
+                        "delta": _safe_round(overall_w_delta, 3),
+                        "note": (
+                            "Master set_stereo_separation only scales existing side (L - R) signal and has no "
+                            "acoustic effect on pure mono audio. Pan complementary non-bass inserts L/R or add "
+                            "stereo widening/chorus/room-reverb FX on melodic and percussion tracks instead."
+                        ),
+                        "recommended_move": (
+                            "Pan non-bass melodic/percussion inserts L/R and preview stereo widening or room FX "
+                            "(e.g. fl_mixer apply_intent 'stereo_widen'/'reverb_room' or apply_chain 'synth_wide' "
+                            "on melodic inserts, keeping sub < 120 Hz mono)."
+                        ),
+                        "fl_mixer_call": {
+                            "tool": "fl_mixer",
+                            "action": "apply_intent",
+                            "args": {"track": 0, "intent": "stereo_widen", "dry_run": True},
+                        },
                     },
-                },
-            ))
+                ))
+            else:
+                # Positive FL separation merges/narrows; negative separates/widens.
+                sep_move = _clamp(overall_w_delta * 0.85, -0.45, 0.45)
+                direction = "narrow" if too_wide else "widen"
+                actions_raw.append((
+                    prio,
+                    abs(overall_w_delta) * 15.0,
+                    {
+                        "category": "stereo",
+                        "priority": prio,
+                        "summary": (
+                            f"Overall stereo width is {overall_w_delta:+.2f} vs reference "
+                            f"({'wider' if too_wide else 'narrower'} than target)."
+                        ),
+                        "delta": _safe_round(overall_w_delta, 3),
+                        "recommended_move": (
+                            f"Adjust Master stereo separation toward {sep_move:+.2f} to {direction} the stereo image "
+                            f"(recheck mono translation)."
+                        ),
+                        "fl_mixer_call": {
+                            "tool": "fl_mixer",
+                            "action": "set_stereo_separation",
+                            "args": {"track": 0, "separation": _safe_round(sep_move, 2)},
+                        },
+                    },
+                ))
 
         # 5e. Dynamics / crest factor actions.
         if crest_delta is not None and abs(crest_delta) >= 2.2:
@@ -939,8 +998,14 @@ def compare_mix_to_reference(
 
         # 5f. Loudness vs reference / platform actions.
         mix_lufs = _finite_float(mix_prof.get("integrated_lufs"))
+        ref_lufs = _finite_float(ref_prof.get("integrated_lufs"))
         if lufs_delta is not None and abs(lufs_delta) >= 1.5:
             gain_step = _clamp(-lufs_delta, -6.0, 6.0)
+            target_lufs_val = _clamp(
+                ref_lufs if ref_lufs is not None else plat_target_lufs,
+                -30.0,
+                -3.0,
+            )
             prio = 2 if abs(lufs_delta) >= 3.0 else 3
             actions_raw.append((
                 prio,
@@ -956,13 +1021,19 @@ def compare_mix_to_reference(
                     ),
                     "delta": _safe_round(lufs_delta, 2),
                     "recommended_move": (
-                        f"Adjust master/limiter drive by approximately {gain_step:+.1f} dB while keeping "
-                        f"true peak <= {plat_max_tp:+.1f} dBTP."
+                        f"Adjust master limiter drive/gain staging by approximately {gain_step:+.1f} dB "
+                        f"(never push Master fader above 0 dB) via closed-loop convergence toward "
+                        f"{target_lufs_val:+.1f} LUFS while keeping true peak <= {plat_max_tp:+.1f} dBTP."
                     ),
                     "fl_mixer_call": {
                         "tool": "fl_mixer",
-                        "action": "set_volume_db",
-                        "args": {"track": 0, "db": _safe_round(_clamp(gain_step, -6.0, 3.0), 2)},
+                        "action": "converge_mix",
+                        "args": {
+                            "mode": "full",
+                            "target_lufs": _safe_round(target_lufs_val, 1),
+                            "ceiling_dbtp": _safe_round(_clamp(plat_max_tp, -6.0, 0.0), 1),
+                            "dry_run": True,
+                        },
                     },
                 },
             ))
@@ -1136,7 +1207,9 @@ def match_flp_to_reference(
         "presence": 2,
         "air": 2,
     }
-    track_recommendations: list[dict[str, Any]] = []
+    track_eq_labels = {0: "Low", 1: "Mid", 2: "High"}
+    damping = 0.75
+    grouped_track_eq: dict[tuple[int, int], list[dict[str, Any]]] = {}
     band_deltas = (comparison.get("deltas") or {}).get("bands") or {}
 
     for b_info in (comparison.get("master_eq_curve") or {}).get("parametric_eq2_7band") or []:
@@ -1151,36 +1224,70 @@ def match_flp_to_reference(
         if suspect is None:
             continue
         t_idx = int(suspect["track"])
+        t_band = band_to_track_eq[b_name]
+        grouped_track_eq.setdefault((t_idx, t_band), []).append({
+            "name": b_name,
+            "delta": delta,
+            "freq_hz": float(b_info["freq_hz"]),
+            "suspect": suspect,
+        })
+
+    track_recommendations: list[dict[str, Any]] = []
+    for (t_idx, t_band), members in grouped_track_eq.items():
+        suspect = members[0]["suspect"]
         t_name = str(suspect["name"])
-        freq_hz = float(b_info["freq_hz"])
-        verb = "Cut" if rec_gain < 0 else "Boost"
-        rec_entry = {
-            "band": b_name,
-            "delta_db": _safe_round(delta, 2),
+        dominant = max(members, key=lambda item: abs(item["delta"]))
+        if len(members) == 1:
+            eff_delta = float(dominant["delta"])
+        else:
+            avg_delta = sum(float(m["delta"]) for m in members) / len(members)
+            eff_delta = 0.55 * avg_delta + 0.45 * float(dominant["delta"])
+        if abs(eff_delta) < 1.5:
+            continue
+        rec_gain = _clamp(-eff_delta * damping, -max_move, max_move)
+        if abs(rec_gain) < 0.5:
+            continue
+        rec_gain_r = _safe_round(rec_gain, 2) or 0.0
+        freq_hz = float(dominant["freq_hz"])
+        dom_name = str(dominant["name"])
+        sub_names = [str(m["name"]) for m in members]
+        band_desc = (
+            dom_name
+            if len(sub_names) == 1
+            else f"{track_eq_labels[t_band]} ({', '.join(sub_names)})"
+        )
+        verb = "Cut" if rec_gain_r < 0 else "Boost"
+        track_recommendations.append({
+            "band": dom_name,
+            "track_eq_band": t_band,
+            "sub_bands": sub_names,
+            "delta_db": _safe_round(eff_delta, 2),
             "track": t_idx,
             "track_name": t_name,
             "track_rms_dbfs": suspect["rms_dbfs"],
             "track_roles": suspect["roles"],
             "summary": (
                 f"Track {t_idx} ('{t_name}', {suspect['rms_dbfs']:+.1f} dBFS) is the loudest contributor "
-                f"for {b_name} ({delta:+.1f} dB vs reference)."
+                f"for {band_desc} ({eff_delta:+.1f} dB vs reference)."
             ),
             "recommended_move": (
-                f"{verb} {abs(rec_gain):.1f} dB around {int(round(freq_hz))} Hz on Track {t_idx} ('{t_name}') "
-                f"before adjusting Master EQ."
+                f"{verb} {abs(rec_gain_r):.1f} dB around {int(round(freq_hz))} Hz on Track {t_idx} ('{t_name}') "
+                f"{track_eq_labels[t_band]} EQ band {t_band} before adjusting Master EQ."
             ),
             "fl_mixer_call": {
                 "tool": "fl_mixer",
                 "action": "set_eq_band",
                 "args": {
                     "track": t_idx,
-                    "band": band_to_track_eq[b_name],
+                    "band": t_band,
                     "freq_hz": freq_hz,
-                    "gain_db": _safe_round(rec_gain, 2),
+                    "gain_db": rec_gain_r,
                 },
             },
-        }
-        track_recommendations.append(rec_entry)
+        })
+    track_recommendations.sort(
+        key=lambda item: (-abs(float(item.get("delta_db") or 0.0)), int(item["track"]), int(item["track_eq_band"]))
+    )
 
     # Also add a targeted mono-safety track call if low-end mono safety failed and we found a bass/kick insert.
     if not (comparison.get("deltas") or {}).get("low_end_mono_safe", True):
@@ -1230,9 +1337,26 @@ def match_flp_to_reference(
     if isinstance(comparison.get("mix_profile"), dict):
         comparison["mix_profile"]["audio_path"] = str(guarded_flp)
     if isinstance(comparison.get("master_eq_curve"), dict):
-        fit_call = comparison["master_eq_curve"].get("fit_eq2_master_call")
-        if isinstance(fit_call, dict) and isinstance(fit_call.get("args"), dict):
-            fit_call["args"].pop("audio_path", None)
+        comparison["master_eq_curve"]["fit_eq2_master_call"] = {
+            "ready": False,
+            "requires_rendered_wav": True,
+            "render_first": {
+                "tool": "fl_flp",
+                "action": "flp_preview",
+                "args": {"flp_path": str(guarded_flp)},
+            },
+            "then_call": {
+                "tool": "fl_mixer",
+                "action": "fit_eq2_master",
+                "args": {
+                    "audio_path": "<rendered_wav_path>",
+                    "target": str(guarded_ref),
+                    "master_track": 0,
+                    "max_step_db": max_move,
+                    "apply": False,
+                },
+            },
+        }
     comparison["flp_preview_audit"] = audit
     comparison["track_rms_dbfs"] = track_rms_dbfs
     comparison["track_profiles"] = track_profiles

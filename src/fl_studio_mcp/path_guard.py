@@ -30,7 +30,8 @@ _WIN_ADMIN_DRIVE_SHARE_RE = re.compile(r"^([A-Za-z])\$$")
 _WIN_LOOPBACK_IPV4_RE = re.compile(r"^127(?:\.\d{1,3}){3}$")
 _WIN_IPV6_HOST_RE = re.compile(r"^\[?[0-9a-fA-F:]+\]?$")
 _WIN_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:(?:[/\\]|$)")
-_MCPB_PLACEHOLDER_RE = re.compile(r"^\$\{[^{}]+\}$")
+_MCPB_PLACEHOLDER_RE = re.compile(r"^\$\{(?:user_config\.[A-Za-z0-9_.-]+|__dirname)\}$")
+_UNEXPANDED_ENV_VAR_RE = re.compile(r"\$\{[^{}]+\}")
 
 
 def _strip_win_prefix(raw: str) -> str:
@@ -255,6 +256,8 @@ def allowed_roots() -> list[Path]:
         if _is_win_device_namespace(entry):
             raise ValueError(f"{ALLOWED_DIRS_ENV} entry must not target a Windows device namespace: {entry!r}")
         expanded = os.path.expandvars(entry)
+        if _UNEXPANDED_ENV_VAR_RE.search(expanded):
+            raise ValueError(f"{ALLOWED_DIRS_ENV} contains unexpanded environment variable: {entry!r}")
         _validate_raw_text(expanded, purpose=ALLOWED_DIRS_ENV)
         if _is_win_device_namespace(expanded):
             raise ValueError(f"{ALLOWED_DIRS_ENV} entry must not target a Windows device namespace: {entry!r}")

@@ -41,6 +41,11 @@ from . import flp_parser, path_guard
 log = logging.getLogger(__name__)
 
 VALID_RENDERERS: tuple[str, ...] = ("auto", "preview", "fl")
+_RENDERER_ALIASES: dict[str, str] = {
+    "fl_studio": "fl",
+    "fl64": "fl",
+    "osxfl": "fl",
+}
 VALID_PLATFORMS: tuple[str, ...] = (
     "spotify",
     "apple_music",
@@ -76,11 +81,14 @@ _PLATFORM_SPECS: dict[str, dict[str, Any]] = {
 }
 
 _MIDI_PPQ = 480
+_MAX_EXPORT_MIDI_NOTES = 200_000
+_MAX_EXPORT_MIDI_CHANNELS = 128
 _MAX_RENDER_SECONDS = 300.0
 _PREVIEW_SAMPLE_RATE = 44100
 _VALID_MIDI_DENOMINATORS: frozenset[int] = frozenset({1, 2, 4, 8, 16, 32, 64, 128})
+_LOG_DRUM_RE = re.compile(r"(?<![a-z0-9])log[\s_-]*drum\w*", re.IGNORECASE)
 _DRUM_CHANNEL_RE = re.compile(
-    r"\b(?:drum\w*|fpc|kick|kik|snare|snr|clap|clp|hi[\s_-]?hat|hat|hh|perc\w*|cymbal|crash|ride|tom|shaker|rim)\b",
+    r"\b(?:(?<!\blog)(?<!\blog[\s_-])drum\w*|fpc|kick|kik|snare|snr|clap|clp|hi[\s_-]?hat|hat|hh|perc\w*|cymbal|crash|ride|tom|shaker|rim(?:shot)?)\b",
     re.IGNORECASE,
 )
 _WIN_RESERVED_DEVICE_RE = re.compile(
@@ -390,7 +398,8 @@ def _extract_flp_midi_tracks(
         ):
             extra_meters.append((int(round(m_pos * tick_scale)), m_num, m_den))
 
-    notes_by_channel: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    notes_by_channel: dict[int, list[dict[str, Any]]] = {}
+    expanded_notes = 0
 
     if pattern_clips:
         source_mode = "playlist"
@@ -407,6 +416,17 @@ def _extract_flp_midi_tracks(
                 rel_pos = int(note.get("position_ticks") or 0)
                 if c_len > 0 and (rel_pos < 0 or rel_pos >= c_len):
                     continue
+                ch_idx = int(note.get("channel") or 0)
+                if ch_idx not in notes_by_channel and len(notes_by_channel) >= _MAX_EXPORT_MIDI_CHANNELS:
+                    raise ValueError(
+                        f"MIDI export exceeds maximum channel count ({_MAX_EXPORT_MIDI_CHANNELS})"
+                    )
+                expanded_notes += 1
+                if expanded_notes > _MAX_EXPORT_MIDI_NOTES:
+                    raise ValueError(
+                        f"MIDI export exceeds maximum expanded note limit ({_MAX_EXPORT_MIDI_NOTES:,}); "
+                        "reduce playlist clip repetitions or pattern note density"
+                    )
                 abs_fl_tick = max(0, c_pos + rel_pos)
                 raw_len = int(note.get("length_ticks") or 0)
                 if raw_len <= 0:
@@ -415,10 +435,9 @@ def _extract_flp_midi_tracks(
                     eff_len = max(1, min(raw_len, (c_pos + c_len) - abs_fl_tick))
                 else:
                     eff_len = raw_len
-                ch_idx = int(note.get("channel") or 0)
                 vel_f = _finite_float(note.get("velocity"))
                 vel_midi = max(1, min(127, int(round((vel_f if vel_f is not None else 0.78) * 127.0))))
-                notes_by_channel[ch_idx].append({
+                notes_by_channel.setdefault(ch_idx, []).append({
                     "start_tick": max(0, int(round(abs_fl_tick * tick_scale))),
                     "duration_ticks": max(1, int(round(eff_len * tick_scale))),
                     "midi": max(0, min(127, int(note.get("midi") or 60))),
@@ -434,16 +453,26 @@ def _extract_flp_midi_tracks(
                 continue
             max_end = 0
             for note in pat_notes:
+                ch_idx = int(note.get("channel") or 0)
+                if ch_idx not in notes_by_channel and len(notes_by_channel) >= _MAX_EXPORT_MIDI_CHANNELS:
+                    raise ValueError(
+                        f"MIDI export exceeds maximum channel count ({_MAX_EXPORT_MIDI_CHANNELS})"
+                    )
+                expanded_notes += 1
+                if expanded_notes > _MAX_EXPORT_MIDI_NOTES:
+                    raise ValueError(
+                        f"MIDI export exceeds maximum expanded note limit ({_MAX_EXPORT_MIDI_NOTES:,}); "
+                        "reduce pattern note density"
+                    )
                 rel_pos = max(0, int(note.get("position_ticks") or 0))
                 raw_len = int(note.get("length_ticks") or 0)
                 eff_len = raw_len if raw_len > 0 else max(1, int(round(fl_tpq / 4.0)))
                 abs_fl_tick = offset_fl_ticks + rel_pos
                 if rel_pos + eff_len > max_end:
                     max_end = rel_pos + eff_len
-                ch_idx = int(note.get("channel") or 0)
                 vel_f = _finite_float(note.get("velocity"))
                 vel_midi = max(1, min(127, int(round((vel_f if vel_f is not None else 0.78) * 127.0))))
-                notes_by_channel[ch_idx].append({
+                notes_by_channel.setdefault(ch_idx, []).append({
                     "start_tick": max(0, int(round(abs_fl_tick * tick_scale))),
                     "duration_ticks": max(1, int(round(eff_len * tick_scale))),
                     "midi": max(0, min(127, int(note.get("midi") or 60))),
@@ -466,7 +495,7 @@ def _extract_flp_midi_tracks(
             continue
         ch_info = channels_meta.get(ch_idx) or {}
         ch_name = str(ch_info.get("name") or ch_info.get("plugin") or f"Channel {ch_idx + 1}").strip()
-        haystack = f"{ch_name} {ch_info.get('plugin') or ''}"
+        haystack = _LOG_DRUM_RE.sub(" ", f"{ch_name} {ch_info.get('plugin') or ''}")
         is_drum = bool(_DRUM_CHANNEL_RE.search(haystack))
         if is_drum:
             midi_ch = 9
@@ -718,17 +747,28 @@ def _package_stems_zip(stem_files: list[Path], zip_target: Path) -> list[str]:
     tmp_zip = Path(tmp_name)
     arcnames: list[str] = []
     used_arcs: dict[str, int] = defaultdict(int)
+    emitted_arcs: set[str] = set()
     try:
         with zipfile.ZipFile(tmp_zip, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
             for src in stem_files:
                 base_arc = _safe_zip_arcname("stems", src.name)
                 key = base_arc.casefold()
                 used_arcs[key] += 1
-                if used_arcs[key] == 1:
+                if used_arcs[key] == 1 and key not in emitted_arcs:
                     arc = base_arc
                 else:
                     p = PurePosixPath(base_arc)
-                    arc = _safe_zip_arcname("stems", f"{p.stem}_{used_arcs[key]}{p.suffix}")
+                    while True:
+                        if used_arcs[key] < 2:
+                            used_arcs[key] = 2
+                        tag = f"_{used_arcs[key]}"
+                        max_prefix = max(1, 64 - len(tag))
+                        prefix = p.stem[:max_prefix].rstrip("._- ") or "stem"
+                        arc = _safe_zip_arcname("stems", f"{prefix}{tag}{p.suffix}")
+                        if arc.casefold() not in emitted_arcs:
+                            break
+                        used_arcs[key] += 1
+                emitted_arcs.add(arc.casefold())
                 zf.write(str(src), arcname=arc)
                 arcnames.append(arc)
         os.replace(tmp_zip, zip_target)
@@ -757,6 +797,8 @@ def _encode_mp3_ffmpeg(master_wav: Path, mp3_target: Path, warnings: list[str]) 
                 "-y",
                 "-v",
                 "error",
+                "-protocol_whitelist",
+                "file",
                 "-i",
                 str(master_wav),
                 "-codec:a",
@@ -923,11 +965,16 @@ def export_delivery_pack(
     t0 = time.perf_counter()
 
     # 1. Strict parameter validation BEFORE touching disk.
-    if not isinstance(renderer, str) or renderer.strip().lower() not in VALID_RENDERERS:
+    if not isinstance(renderer, str):
         raise ValueError(
             f"Unsupported renderer {renderer!r}; choose from {', '.join(VALID_RENDERERS)}"
         )
-    eff_renderer_req = renderer.strip().lower()
+    raw_renderer = renderer.strip().lower()
+    eff_renderer_req = _RENDERER_ALIASES.get(raw_renderer, raw_renderer)
+    if eff_renderer_req not in VALID_RENDERERS:
+        raise ValueError(
+            f"Unsupported renderer {renderer!r}; choose from {', '.join(VALID_RENDERERS)}"
+        )
 
     if not isinstance(platform, str) or platform.strip().lower() not in VALID_PLATFORMS:
         raise ValueError(
@@ -1028,6 +1075,10 @@ def export_delivery_pack(
         purpose="MIDI export directory",
         allow_missing=True,
     )
+    if include_stems and stems_dir.exists() and not stems_dir.is_dir():
+        raise ValueError(f"stems output path exists and is not a directory: {stems_dir}")
+    if include_midi and midi_dir.exists() and not midi_dir.is_dir():
+        raise ValueError(f"MIDI output path exists and is not a directory: {midi_dir}")
     full_midi_path = midi_dir / f"{safe_stem}_full_arrangement.mid"
     report_json_path = path_guard.guard_path(
         guarded_out / "DELIVERY_REPORT.json",
