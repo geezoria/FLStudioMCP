@@ -2178,6 +2178,9 @@ _FORBIDDEN_ASYNC_GEN_NODES: tuple[type[ast.AST], ...] = tuple(
         ast.AsyncFor,
         ast.AsyncWith,
         getattr(ast, "TypeAlias", None),
+        getattr(ast, "TypeVar", None),
+        getattr(ast, "ParamSpec", None),
+        getattr(ast, "TypeVarTuple", None),
     )
     if cls is not None
 )

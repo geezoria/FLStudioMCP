@@ -626,7 +626,13 @@ def test_server_non_blocking_tx_arrange_flp_aliases_instructions_and_meta_docstr
 def test_posix_simulation_win32_toolhelp_and_setup_sha_tests(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
-    from tests import test_search_and_ux_v21 as v21
+    import importlib.util
+
+    v21_path = Path(__file__).with_name("test_search_and_ux_v21.py")
+    spec = importlib.util.spec_from_file_location("_mp3_test_search_and_ux_v21", v21_path)
+    assert spec is not None and spec.loader is not None
+    v21 = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(v21)
 
     # Simulate macOS/Linux where ctypes.get_last_error does not exist
     monkeypatch.delattr(ctypes, "get_last_error", raising=False)

@@ -983,7 +983,10 @@ def _confine_wav_in_dir(dest_dir: Path | str, filename: str) -> tuple[Path, Path
         purpose="variations audition WAV",
         allow_missing=True,
     )
-    return guarded_dir, guarded_wav
+    resolved_norm = os.path.normpath(str(guarded_wav))
+    if not resolved_norm.startswith(prefix):
+        raise ValueError(f"Resolved audition WAV path escapes directory {base_norm!r}")
+    return guarded_dir, Path(resolved_norm)
 
 
 def _synth_offline_take_wav(
