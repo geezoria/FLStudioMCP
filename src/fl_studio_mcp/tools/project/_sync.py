@@ -82,6 +82,16 @@ def register(tools: Any) -> None:
             return status
 
         if norm_mode == "save_and_prepare":
+            has_unsaved: bool | None = None
+            try:
+                client = _pkg().get_client()
+                if callable(getattr(client, "is_connected", None)) and client.is_connected():
+                    changed_resp = client.call("project.changed")
+                    if isinstance(changed_resp, dict) and isinstance(changed_resp.get("changed"), bool):
+                        has_unsaved = changed_resp["changed"]
+            except Exception:  # noqa: BLE001 - best-effort live dirty probe
+                has_unsaved = None
+
             def _save() -> Any:
                 try:
                     return _pkg().get_client().call("project.save")
@@ -92,7 +102,12 @@ def register(tools: Any) -> None:
                         "hint": "Ensure FL Studio is running with the fLMCP Bridge enabled, or save manually (Ctrl+S / Cmd+S).",
                     }
 
-            res = ps.prepare_save_handoff(resolved, save_fn=_save, wait_sec=wait_sec)
+            res = ps.prepare_save_handoff(
+                resolved,
+                save_fn=_save,
+                wait_sec=wait_sec,
+                has_unsaved_edits=has_unsaved,
+            )
             pkg._safe_record_console_sync(res.get("sync"))
             return res
 

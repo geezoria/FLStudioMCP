@@ -8,6 +8,7 @@ import os
 import re
 import struct
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from .. import flp_writer
@@ -23,29 +24,27 @@ SUPPORTED_OPS: dict[str, tuple[str, ...]] = {
     "add_markers": ("markers",),
     "set_track_names": ("track_names",),
     "set_mixer_tracks": ("mixer_tracks",),
-    # Patch Mine: a generator channel carrying a plugin state from a .fst/.flp (or indexed patch_id).
-    "graft_channel": (
-        "patch_path", "patch_graft", "patch_id", "patch_channel_index", "channel_index",
-        "allow_newer", "name", "mixer_track", "color",
-    ),
-    # Patch Mine: replace one mixer track's FX slots (0 = Master) with a preset's chain.
+    "graft_channel": ("patch_path", "patch_graft", "patch_id", "patch_channel_index", "channel_index", "allow_newer", "name", "mixer_track", "color"),
     "graft_mixer_chain": ("mixer_track", "patch_path", "patch_graft", "source_mixer_track", "allow_newer"),
-    # An Automation Clip channel (ev 234 envelope), optionally placed and linked (ev 227/230).
-    "add_automation_clip": (
-        "name", "points", "curve_preset", "curve_params", "bars", "length_bars",
-        "color", "track", "start_bar", "target", "formula",
-    ),
-    # Surgical edits of what the project already holds (flp_writer.apply_edit).
+    "add_automation_clip": ("name", "points", "curve_preset", "curve_params", "bars", "length_bars", "color", "track", "start_bar", "target", "formula"),
     **{op: flp_writer.edit_param_names(op) for op in flp_writer.SURGICAL_OPS},
-    # Rewire mixer sends/buses/sidechains via flp_routing (supports flat routes or per-track shape).
     "set_mixer_routing": ("mixer_track", "routes", "replace"),
-    # Swap an existing Sampler/Audio Clip channel's ev 196 sample path cleanly in-place.
     "replace_sample": ("channel", "sample_path"),
 }
 VALID_OPS: frozenset[str] = frozenset(SUPPORTED_OPS)
 SURGICAL_OPS: tuple[str, ...] = flp_writer.SURGICAL_OPS
-# Ops applied to the built project bytes after the additive build, in queue order.
 _POST_BUILD_OPS = frozenset((*SURGICAL_OPS, "set_mixer_routing", "replace_sample"))
+_BAR_BASED_OPS = frozenset({
+    "move_clips", "delete_clips", "duplicate_section", "add_placements",
+    "replace_clips", "add_markers", "add_automation_clip", "add_patterns", "replace_pattern_notes",
+})
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_GRAFT_INTERNAL_KEYS = frozenset({"patch_sha256", "patch_source_sha256"})
+_MIXER_TRACK_FIELDS = frozenset({"name", "volume", "volume_db", "pan", "stereo_sep", "mute"})
+
+
+class _DeferRehydrateError(Exception):
+    """Raised during startup rehydration when an asset path is blocked by path_guard policy."""
 
 
 def _require_list_of_dicts(op: str, key: str, value: Any) -> list[dict[str, Any]]:
@@ -65,16 +64,35 @@ def _optional_int(op: str, name: str, value: Any, lo: int, hi: int) -> int | Non
     return int(value)
 
 
-def _validate_graft_op(op: str, payload: dict[str, Any]) -> dict[str, Any]:
+def _pin_patch_id_digest(patch_id: int) -> tuple[str, str | None]:
+    """Capture ``(patch_sha256, source_file_sha256)`` for an indexed generator patch at queue time."""
+    from .. import patch_mine
+
+    graft = patch_mine.get_patch_graft(int(patch_id), allow_newer=True)
+    if graft.get("kind") == "mixer":
+        raise ValueError(f"graft_channel: patch_id {patch_id} is a mixer chain, not a generator channel")
+    sha = str(graft.get("sha256") or "").strip().lower()
+    if not _SHA256_HEX_RE.fullmatch(sha):
+        raise ValueError(f"graft_channel: patch_id {patch_id} has no valid SHA-256 digest")
+    src_sha: str | None = None
+    src_path = graft.get("source_path")
+    if isinstance(src_path, str) and src_path.strip():
+        try:
+            p = Path(src_path)
+            if p.is_file():
+                src_sha = _pkg()._sha256_file(p)
+        except OSError:
+            src_sha = None
+    return sha, src_sha
+
+
+def _validate_graft_op(op: str, payload: dict[str, Any], *, rehydrating: bool = False) -> dict[str, Any]:
     pkg = _pkg()
-    path = payload.get("patch_path")
-    graft = payload.get("patch_graft")
+    path, graft = payload.get("patch_path"), payload.get("patch_graft")
     patch_id = payload.get("patch_id") if op == "graft_channel" else None
-    provided = sum(1 for v in (path, graft, patch_id) if v is not None)
-    if provided != 1:
-        if op == "graft_channel":
-            raise ValueError(f"{op}: give exactly one of 'patch_path', 'patch_graft', or 'patch_id'")
-        raise ValueError(f"{op}: give exactly one of 'patch_path' or 'patch_graft'")
+    if sum(1 for v in (path, graft, patch_id) if v is not None) != 1:
+        msg = "'patch_path', 'patch_graft', or 'patch_id'" if op == "graft_channel" else "'patch_path' or 'patch_graft'"
+        raise ValueError(f"{op}: give exactly one of {msg}")
     if path is not None and (not isinstance(path, (str, os.PathLike)) or not str(path).strip()):
         raise ValueError(f"{op}: 'patch_path' must be a path to a .fst or .flp file")
     if graft is not None and (not isinstance(graft, dict) or graft.get("ok") is False):
@@ -89,19 +107,29 @@ def _validate_graft_op(op: str, payload: dict[str, Any]) -> dict[str, Any]:
         out["patch_path"] = str(path)
     elif patch_id is not None:
         out["patch_id"] = int(patch_id)
+        pinned_sha, pinned_src = payload.get("patch_sha256"), payload.get("patch_source_sha256")
+        if pinned_sha is not None:
+            if not isinstance(pinned_sha, str) or not _SHA256_HEX_RE.fullmatch(pinned_sha.strip().lower()):
+                raise ValueError("graft_channel: 'patch_sha256' must be a 64-char hex digest")
+            out["patch_sha256"] = pinned_sha.strip().lower()
+            if pinned_src is not None:
+                if not isinstance(pinned_src, str) or not _SHA256_HEX_RE.fullmatch(pinned_src.strip().lower()):
+                    raise ValueError("graft_channel: 'patch_source_sha256' must be a 64-char hex digest")
+                out["patch_source_sha256"] = pinned_src.strip().lower()
+        elif not rehydrating:
+            sha, src_sha = _pin_patch_id_digest(int(patch_id))
+            out["patch_sha256"] = sha
+            if src_sha is not None:
+                out["patch_source_sha256"] = src_sha
     else:
         out["patch_graft"] = dict(graft)
     if op == "graft_channel":
         if graft is not None and not graft.get("ev213"):
             raise ValueError("graft_channel: 'patch_graft' must come from extract_channel_graft")
-        raw_pci = payload.get("patch_channel_index")
-        raw_ci = payload.get("channel_index")
+        raw_pci, raw_ci = payload.get("patch_channel_index"), payload.get("channel_index")
         if raw_pci is not None and raw_ci is not None and raw_pci != raw_ci:
-            raise ValueError(
-                f"graft_channel: conflicting 'patch_channel_index' ({raw_pci!r}) and 'channel_index' ({raw_ci!r})"
-            )
-        idx_raw = raw_pci if raw_pci is not None else raw_ci
-        index = pkg._optional_int(op, "patch_channel_index", idx_raw, 0, 0xFFFF)
+            raise ValueError(f"graft_channel: conflicting 'patch_channel_index' ({raw_pci!r}) and 'channel_index' ({raw_ci!r})")
+        index = pkg._optional_int(op, "patch_channel_index", raw_pci if raw_pci is not None else raw_ci, 0, 0xFFFF)
         if index is not None:
             out["patch_channel_index"] = index
         mixer_track = pkg._optional_int(op, "mixer_track", payload.get("mixer_track"), 0, 500)
@@ -130,10 +158,7 @@ def _validate_graft_op(op: str, payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def _validate_automation_op(
-    payload: dict[str, Any],
-    *,
-    beats_per_bar: float = 4.0,
-    target_version: tuple[int, ...] | None = None,
+    payload: dict[str, Any], *, beats_per_bar: float = 4.0, target_version: tuple[int, ...] | None = None,
 ) -> dict[str, Any]:
     pkg = _pkg()
     op = "add_automation_clip"
@@ -149,33 +174,23 @@ def _validate_automation_op(
     else:
         points = pkg._require_list_of_dicts(op, "points", payload.get("points"))
     out: dict[str, Any] = {"points": points}
-    name = payload.get("name")
-    if name is not None:
+    if (name := payload.get("name")) is not None:
         if not isinstance(name, str):
             raise ValueError(f"{op}: 'name' must be a string")
         out["name"] = name
-    color = payload.get("color")
-    if color is not None:
+    if (color := payload.get("color")) is not None:
         if isinstance(color, bool) or not isinstance(color, (str, int)):
             raise ValueError(f"{op}: 'color' must be '#RRGGBB', a color name or an RGB int")
         out["color"] = color
     track = pkg._optional_int(op, "track", payload.get("track"), 1, 500)
-    start_bar = payload.get("start_bar")
-    if start_bar is not None:
-        if (
-            isinstance(start_bar, bool)
-            or not isinstance(start_bar, (int, float))
-            or not math.isfinite(start_bar)
-            or start_bar < 1.0
-        ):
+    if (start_bar := payload.get("start_bar")) is not None:
+        if isinstance(start_bar, bool) or not isinstance(start_bar, (int, float)) or not math.isfinite(start_bar) or start_bar < 1.0:
             raise ValueError(f"{op}: 'start_bar' must be a number >= 1 (1-based)")
         if track is None:
             raise ValueError(f"{op}: 'start_bar' needs a Playlist 'track'")
     if track is not None:
-        out["track"] = track
-        out["start_bar"] = float(start_bar) if start_bar is not None else 1.0
-    target = payload.get("target")
-    formula = payload.get("formula")
+        out["track"], out["start_bar"] = track, float(start_bar) if start_bar is not None else 1.0
+    target, formula = payload.get("target"), payload.get("formula")
     if target is not None:
         if not isinstance(target, dict) or not target:
             raise ValueError(f"{op}: 'target' must be a non-empty object naming the automated parameter")
@@ -188,30 +203,19 @@ def _validate_automation_op(
         if not isinstance(formula, str):
             raise ValueError(f"{op}: 'formula' must be a string")
         out["formula"] = formula
-    # Encode once now so bad points or bad link targets fail at queue time, not at commit.
     flp_automation.encode_automation_envelope(points, beats_per_bar=beats_per_bar)
     if target is not None:
-        link_target = dict(target)
-        if formula is not None:
-            link_target["formula"] = formula
-        flp_automation.encode_automation_link(0, link_target, target_version=target_version)
+        flp_automation.encode_automation_link(0, {**target, **({"formula": formula} if formula is not None else {})}, target_version=target_version)
     return out
 
 
 def _is_unsafe_fl_macro(text: str) -> bool:
-    """True if an FL symbolic macro sample path (`%FLStudio*`/`%Data%`) is malformed or traverses."""
-    pkg = _pkg()
-    if not pkg._FL_MACRO_PREFIX_RE.match(text) or ":" in text or "\\\\" in text or "//" in text:
+    if not _pkg()._FL_MACRO_PREFIX_RE.match(text) or ":" in text or "\\\\" in text or "//" in text:
         return True
-    for seg in text.replace("\\", "/").split("/"):
-        if not seg or seg == ".":
-            continue
-        if seg.strip() == ".." or seg.endswith((".", " ")):
-            return True
-    return False
+    return any(seg and seg != "." and (seg.strip() == ".." or seg.endswith((".", " "))) for seg in text.replace("\\", "/").split("/"))
 
 
-def _validate_replace_sample_op(payload: dict[str, Any]) -> dict[str, Any]:
+def _validate_replace_sample_op(payload: dict[str, Any], *, allow_missing: bool = False) -> dict[str, Any]:
     pkg = _pkg()
     op = "replace_sample"
     channel = pkg._optional_int(op, "channel", payload.get("channel"), 0, 0xFFFF)
@@ -223,18 +227,20 @@ def _validate_replace_sample_op(payload: dict[str, Any]) -> dict[str, Any]:
     text = str(raw_path).strip()
     if "\x00" in text or any(ord(ch) < 0x20 for ch in text):
         raise ValueError(f"{op}: 'sample_path' contains invalid control characters")
-    lower = text.casefold()
-    if lower.startswith("%flstudio") or lower.startswith("%data%"):
+    if text.casefold().startswith(("%flstudio", "%data%")):
         if _is_unsafe_fl_macro(text):
             raise ValueError(f"{op}: unsafe FL macro sample_path {text!r}")
     else:
-        guarded = pkg.path_guard.guard_path(text, mode="read", purpose="replace_sample", allow_missing=False)
-        text = str(guarded)
+        try:
+            text = str(pkg.path_guard.guard_path(text, mode="read", purpose="replace_sample", allow_missing=allow_missing))
+        except ValueError as exc:
+            if allow_missing:
+                raise _DeferRehydrateError(str(exc)) from exc
+            raise
     return {"channel": channel, "sample_path": text}
 
 
 def _routing_backend() -> Callable[..., Any] | None:
-    """`flp_routing.apply_mixer_routing` when this build ships it, else None."""
     try:
         from .. import flp_routing
     except ImportError:
@@ -243,26 +249,15 @@ def _routing_backend() -> Callable[..., Any] | None:
     return fn if callable(fn) else None
 
 
-def _validate_route_flags(
-    op: str,
-    idx: int,
-    route: dict[str, Any],
-) -> tuple[bool | None, float | None, bool | None]:
-    enabled_raw = route.get("enabled")
+def _validate_route_flags(op: str, idx: int, route: dict[str, Any]) -> tuple[bool | None, float | None, bool | None]:
+    enabled_raw, sidechain_raw, level_raw = route.get("enabled"), route.get("sidechain"), route.get("level")
     if enabled_raw is not None and not isinstance(enabled_raw, bool):
         raise ValueError(f"{op}: routes[{idx}].enabled must be true or false")
-    sidechain_raw = route.get("sidechain")
     if sidechain_raw is not None and not isinstance(sidechain_raw, bool):
         raise ValueError(f"{op}: routes[{idx}].sidechain must be true or false")
-    level_raw = route.get("level")
     level: float | None = None
     if level_raw is not None:
-        if (
-            isinstance(level_raw, bool)
-            or not isinstance(level_raw, (int, float))
-            or not math.isfinite(level_raw)
-            or not 0.0 <= float(level_raw) <= 1.0
-        ):
+        if isinstance(level_raw, bool) or not isinstance(level_raw, (int, float)) or not math.isfinite(level_raw) or not 0.0 <= float(level_raw) <= 1.0:
             raise ValueError(f"{op}: routes[{idx}].level must be a number 0..1")
         level = float(level_raw)
     if sidechain_raw is True:
@@ -273,11 +268,17 @@ def _validate_route_flags(
     return enabled_raw, level, sidechain_raw
 
 
+def _attach_route_flags(op: str, idx: int, route: dict[str, Any], entry: dict[str, Any]) -> dict[str, Any]:
+    enabled_raw, level, sidechain_raw = _pkg()._validate_route_flags(op, idx, route)
+    for fk, fv in (("enabled", enabled_raw), ("level", level), ("sidechain", sidechain_raw)):
+        if fv is not None:
+            entry[fk] = fv
+    return entry
+
+
 def _validate_routing_op(payload: dict[str, Any]) -> dict[str, Any]:
-    pkg = _pkg()
-    op = "set_mixer_routing"
-    has_track = payload.get("mixer_track") is not None
-    if has_track:
+    pkg, op = _pkg(), "set_mixer_routing"
+    if payload.get("mixer_track") is not None:
         mixer_track = pkg._optional_int(op, "mixer_track", payload.get("mixer_track"), 0, 510)
         if mixer_track == 0:
             raise ValueError(f"{op}: cannot route Master track (0) to another mixer track")
@@ -286,21 +287,13 @@ def _validate_routing_op(payload: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(replace, bool):
             raise ValueError(f"{op}: 'replace' must be true or false")
         raw_routes = payload.get("routes")
-        if replace and isinstance(raw_routes, list) and len(raw_routes) == 0:
-            routes: list[dict[str, Any]] = []
-        else:
-            routes = pkg._require_list_of_dicts(op, "routes", raw_routes)
+        routes = [] if (replace and isinstance(raw_routes, list) and len(raw_routes) == 0) else pkg._require_list_of_dicts(op, "routes", raw_routes)
         clean_routes: list[dict[str, Any]] = []
         seen: set[int] = set()
         for i, route in enumerate(routes):
-            unknown = sorted(set(route) - {"to", "dst", "enabled", "level", "sidechain"})
-            if unknown:
-                raise ValueError(
-                    f"{op}: routes[{i}] has unexpected field(s) {unknown}; "
-                    "allowed: ['to', 'dst', 'enabled', 'level', 'sidechain']"
-                )
-            has_to = route.get("to") is not None
-            has_dst = route.get("dst") is not None
+            if (unknown := sorted(set(route) - {"to", "dst", "enabled", "level", "sidechain"})):
+                raise ValueError(f"{op}: routes[{i}] has unexpected field(s) {unknown}; allowed: ['to', 'dst', 'enabled', 'level', 'sidechain']")
+            has_to, has_dst = route.get("to") is not None, route.get("dst") is not None
             if not has_to and not has_dst:
                 raise ValueError(f"{op}: routes[{i}].to (or dst) destination mixer track (0 = Master) is required")
             to_val = pkg._optional_int(op, f"routes[{i}].to", route.get("to"), 0, 510) if has_to else None
@@ -314,35 +307,20 @@ def _validate_routing_op(payload: dict[str, Any]) -> dict[str, Any]:
             if dest in seen:
                 raise ValueError(f"{op}: routes[{i}] repeats destination {dest}")
             seen.add(dest)
-            enabled_raw, level, sidechain_raw = pkg._validate_route_flags(op, i, route)
-            entry: dict[str, Any] = {"to": dest} if has_to else {"dst": dest}
-            if enabled_raw is not None:
-                entry["enabled"] = enabled_raw
-            if level is not None:
-                entry["level"] = level
-            if sidechain_raw is not None:
-                entry["sidechain"] = sidechain_raw
-            clean_routes.append(entry)
+            clean_routes.append(_attach_route_flags(op, i, route, {"to": dest} if has_to else {"dst": dest}))
         if pkg._routing_backend() is None:
             raise ValueError(f"{op}: mixer routing edits are not available in this build")
         return {"mixer_track": mixer_track, "routes": clean_routes, "replace": replace}
 
-    # Flat flp_routing shape: {"routes": [{"src", "dst", "enabled"?, "level"?, "sidechain"?}]}
-    replace_raw = payload.get("replace")
-    if replace_raw is not None:
+    if (replace_raw := payload.get("replace")) is not None:
         if not isinstance(replace_raw, bool):
             raise ValueError(f"{op}: 'replace' must be true or false")
         if replace_raw:
             raise ValueError(f"{op}: 'replace=True' requires 'mixer_track'")
-    routes = pkg._require_list_of_dicts(op, "routes", payload.get("routes"))
     clean_flat: list[dict[str, Any]] = []
-    for i, route in enumerate(routes):
-        unknown = sorted(set(route) - {"src", "dst", "enabled", "level", "sidechain"})
-        if unknown:
-            raise ValueError(
-                f"{op}: routes[{i}] has unexpected field(s) {unknown}; "
-                "allowed: ['src', 'dst', 'enabled', 'level', 'sidechain']"
-            )
+    for i, route in enumerate(pkg._require_list_of_dicts(op, "routes", payload.get("routes"))):
+        if (unknown := sorted(set(route) - {"src", "dst", "enabled", "level", "sidechain"})):
+            raise ValueError(f"{op}: routes[{i}] has unexpected field(s) {unknown}; allowed: ['src', 'dst', 'enabled', 'level', 'sidechain']")
         src = pkg._optional_int(op, f"routes[{i}].src", route.get("src"), 0, 510)
         if src is None:
             raise ValueError(f"{op}: routes[{i}].src is required (or pass top-level 'mixer_track')")
@@ -353,21 +331,10 @@ def _validate_routing_op(payload: dict[str, Any]) -> dict[str, Any]:
             raise ValueError(f"{op}: routes[{i}].dst (destination mixer track, 0 = Master) is required")
         if src == dst:
             raise ValueError(f"{op}: routes[{i}] sends mixer track {src} to itself")
-        enabled_raw, level, sidechain_raw = pkg._validate_route_flags(op, i, route)
-        entry = {"src": src, "dst": dst}
-        if enabled_raw is not None:
-            entry["enabled"] = enabled_raw
-        if level is not None:
-            entry["level"] = level
-        if sidechain_raw is not None:
-            entry["sidechain"] = sidechain_raw
-        clean_flat.append(entry)
+        clean_flat.append(_attach_route_flags(op, i, route, {"src": src, "dst": dst}))
     if pkg._routing_backend() is None:
         raise ValueError(f"{op}: mixer routing edits are not available in this build")
     return {"routes": clean_flat}
-
-
-_MIXER_TRACK_FIELDS = frozenset({"name", "volume", "volume_db", "pan", "stereo_sep", "mute"})
 
 
 def _validate_mixer_tracks_op(payload: dict[str, Any]) -> dict[str, Any]:
@@ -392,8 +359,7 @@ def _validate_mixer_tracks_op(payload: dict[str, Any]) -> dict[str, Any]:
             continue
         if not isinstance(v, dict):
             raise ValueError(f"set_mixer_tracks: mixer_tracks[{k!r}] must be a string name or dict")
-        unknown = sorted(set(v) - _MIXER_TRACK_FIELDS)
-        if unknown:
+        if (unknown := sorted(set(v) - _MIXER_TRACK_FIELDS)):
             raise ValueError(f"set_mixer_tracks: mixer_tracks[{k!r}] unexpected field(s) {unknown}; allowed: {sorted(_MIXER_TRACK_FIELDS)}")
         entry = {fk: fv for fk, fv in v.items() if fv is not None}
         if not entry:
@@ -410,20 +376,16 @@ def _validate_mixer_tracks_op(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def _validate_op(
-    op: str,
-    payload: dict[str, Any],
-    *,
-    beats_per_bar: float = 4.0,
-    target_version: tuple[int, ...] | None = None,
+    op: str, payload: dict[str, Any], *, beats_per_bar: float = 4.0,
+    target_version: tuple[int, ...] | None = None, rehydrating: bool = False,
 ) -> dict[str, Any]:
     pkg = _pkg()
     supported = pkg.SUPPORTED_OPS
     if op not in supported:
         raise ValueError(f"Unknown op {op!r}. Supported: {', '.join(supported)}")
-    allowed = supported[op]
-    unknown = sorted(set(payload) - set(allowed))
-    if unknown:
-        raise ValueError(f"{op}: unexpected field(s) {unknown}; allowed: {list(allowed)}")
+    allowed = set(supported[op]) | (_GRAFT_INTERNAL_KEYS if op == "graft_channel" and payload.get("patch_id") is not None else set())
+    if (unknown := sorted(set(payload) - allowed)):
+        raise ValueError(f"{op}: unexpected field(s) {unknown}; allowed: {list(supported[op])}")
     if op == "set_tempo":
         tempo = payload.get("tempo")
         if isinstance(tempo, bool) or not isinstance(tempo, (int, float)) or not 10.0 <= float(tempo) <= 999.0:
@@ -454,6 +416,8 @@ def _validate_op(
     if op == "set_mixer_tracks":
         return _validate_mixer_tracks_op(payload)
     if op in ("graft_channel", "graft_mixer_chain"):
+        if rehydrating and pkg._validate_graft_op is _validate_graft_op:
+            return _validate_graft_op(op, payload, rehydrating=True)
         return pkg._validate_graft_op(op, payload)
     if op == "add_automation_clip":
         return pkg._validate_automation_op(payload, beats_per_bar=beats_per_bar, target_version=target_version)
@@ -462,8 +426,8 @@ def _validate_op(
     if op == "set_mixer_routing":
         return pkg._validate_routing_op(payload)
     if op == "replace_sample":
-        return _validate_replace_sample_op(payload)
-    key = allowed[0]
+        return _validate_replace_sample_op(payload, allow_missing=rehydrating)
+    key = supported[op][0]
     items = pkg._require_list_of_dicts(op, key, payload.get(key))
     if op == "add_patterns":
         for i, pat in enumerate(items):
@@ -488,7 +452,6 @@ def _check_pattern_conflicts(base_info: dict[str, Any], patterns: list[dict[str,
 
 
 def _summarize_ops(ops: list[dict[str, Any]]) -> tuple[dict[str, int], list[str]]:
-    """Return `(counts_by_op, ordered_op_names)` for a transaction's queued ops."""
     counts: dict[str, int] = {}
     op_names: list[str] = []
     for item in ops:
@@ -498,97 +461,109 @@ def _summarize_ops(ops: list[dict[str, Any]]) -> tuple[dict[str, int], list[str]
     return counts, op_names
 
 
-def _rehydrate_ops(
-    raw_ops: Any,
-    *,
-    beats_per_bar: float,
-    base_version: tuple[int, ...] | None,
-) -> tuple[str, list[dict[str, Any]]]:
-    """Decode, validate, and asset-guard persisted transaction ops.
+def _find_missing_op_assets(ops: list[dict[str, Any]]) -> list[str]:
+    """Return concrete filesystem sample/patch paths referenced by ``ops`` that are currently absent."""
+    missing: list[str] = []
 
-    Returns ``('ok', clean_ops)``, ``('defer', [])``, or ``('drop', [])``.
-    """
+    def _check(raw: Any) -> None:
+        if not isinstance(raw, str):
+            return
+        text = raw.strip()
+        if not text or text.casefold().startswith(("%flstudio", "%data%")):
+            return
+        try:
+            if not Path(text).is_file():
+                missing.append(text)
+        except OSError:
+            missing.append(text)
+
+    for item in ops:
+        if not isinstance(item, dict):
+            continue
+        op, payload = item.get("op"), item.get("payload") or {}
+        if op == "replace_sample":
+            _check(payload.get("sample_path"))
+        elif op in ("graft_channel", "graft_mixer_chain"):
+            _check(payload.get("patch_path"))
+            if isinstance(payload.get("patch_graft"), dict):
+                _check(payload["patch_graft"].get("sample_path"))
+        elif op == "add_channels":
+            for ch in payload.get("channels") or ():
+                if isinstance(ch, dict):
+                    _check(ch.get("patch_path"))
+                    _check(ch.get("sample_path"))
+                    if isinstance(ch.get("patch_graft"), dict):
+                        _check(ch["patch_graft"].get("sample_path"))
+    return list(dict.fromkeys(missing))
+
+
+def _rehydrate_ops(
+    raw_ops: Any, *, beats_per_bar: float, base_version: tuple[int, ...] | None,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Decode, validate, and asset-guard persisted transaction ops (`ok` | `defer` | `drop`)."""
     pkg = _pkg()
     if not isinstance(raw_ops, list) or len(raw_ops) > pkg.MAX_OPS_PER_TRANSACTION:
         return "drop", []
     clean_ops: list[dict[str, Any]] = []
-    deferred_by_op = False
+    deferred = False
     for item in raw_ops:
         if not isinstance(item, dict):
             return "drop", []
-        op = item.get("op")
-        raw_payload = item.get("payload")
+        op, raw_payload = item.get("op"), item.get("payload")
         if not isinstance(op, str) or not isinstance(raw_payload, dict):
             return "drop", []
         try:
             payload = pkg._decode_json_safe(raw_payload)
-            validated = pkg._validate_op(
-                op,
-                payload,
-                beats_per_bar=beats_per_bar,
-                target_version=base_version,
-            )
+            if pkg._validate_op is _validate_op:
+                validated = _validate_op(op, payload, beats_per_bar=beats_per_bar, target_version=base_version, rehydrating=True)
+            else:
+                validated = pkg._validate_op(op, payload, beats_per_bar=beats_per_bar, target_version=base_version)
+        except _DeferRehydrateError:
+            deferred = True
+            continue
         except ValueError:
             return "drop", []
         asset_status = pkg._check_op_asset_paths(op, validated)
         if asset_status == "ok" and op == "replace_sample":
-            asset_status = pkg._check_rehydrated_asset_path(
-                validated.get("sample_path"),
-                purpose="replace_sample sample_path",
-            )
+            asset_status = pkg._check_rehydrated_asset_path(validated.get("sample_path"), purpose="replace_sample sample_path")
         if asset_status == "drop":
             return "drop", []
         if asset_status == "defer":
-            deferred_by_op = True
+            deferred = True
         clean_ops.append({"op": op, "payload": validated})
-    if deferred_by_op:
-        return "defer", []
-    return "ok", clean_ops
+    return ("defer", []) if deferred else ("ok", clean_ops)
 
 
-def _apply_replace_sample_op(
-    data: bytes,
-    payload: dict[str, Any],
-) -> tuple[bytes, dict[str, Any]]:
+def _apply_replace_sample_op(data: bytes, payload: dict[str, Any]) -> tuple[bytes, dict[str, Any]]:
     """Swap an existing Sampler/Audio Clip channel's `ev 196` sample path in-place."""
     pkg = _pkg()
-    channel = int(payload["channel"])
-    new_path = str(payload["sample_path"]).strip()
+    channel, new_path = int(payload["channel"]), str(payload["sample_path"]).strip()
     if not new_path or "\x00" in new_path or any(ord(c) < 0x20 for c in new_path):
         raise ValueError("replace_sample: 'sample_path' must be a valid path string")
-    lower = new_path.casefold()
-    if lower.startswith("%flstudio") or lower.startswith("%data%"):
+    if new_path.casefold().startswith(("%flstudio", "%data%")):
         if _is_unsafe_fl_macro(new_path):
             raise ValueError(f"replace_sample: unsafe FL macro sample_path {new_path!r}")
     else:
-        guarded = pkg.path_guard.guard_path(new_path, mode="read", purpose="replace_sample", allow_missing=False)
-        new_path = str(guarded)
+        new_path = str(pkg.path_guard.guard_path(new_path, mode="read", purpose="replace_sample", allow_missing=False))
 
     raw = bytes(data)
     if len(raw) < 22 or raw[:4] != b"FLhd" or raw[14:18] != b"FLdt":
         raise ValueError("replace_sample: expected a valid FLhd/FLdt project")
-    dt_len = struct.unpack_from("<I", raw, 18)[0]
-    if 22 + dt_len != len(raw):
+    if 22 + struct.unpack_from("<I", raw, 18)[0] != len(raw):
         raise ValueError("replace_sample: incomplete or inconsistent FLdt chunk")
 
     events = list(pkg.flp_parser._iter_raw_events(memoryview(raw)[22:]))
-    version: tuple[int, ...] = ()
-    for k, pl, _ in events:
-        if k == 199:
-            ver_text = bytes(pl).decode("cp1252", "replace").rstrip("\0")
-            version = tuple(int(v) for v in re.findall(r"\d+", ver_text)[:3])
-            break
+    version = next((tuple(int(v) for v in re.findall(r"\d+", bytes(pl).decode("cp1252", "replace").rstrip("\0"))[:3]) for k, pl, _ in events if k == 199), ())
     unicode_str = True if not version else version >= (11, 5)
 
     start_idx: int | None = None
     end_idx: int = len(events)
     for i, (k, pl, _) in enumerate(events):
         if k == 64:
-            ch_id = int.from_bytes(pl, "little")
             if start_idx is not None:
                 end_idx = i
                 break
-            if ch_id == channel:
+            if int.from_bytes(pl, "little") == channel:
                 start_idx = i
         elif start_idx is not None and k in (65, 99, 204, 236, 225, 133):
             end_idx = i
@@ -608,8 +583,7 @@ def _apply_replace_sample_op(
         elif k == 234:
             has_ev234 = True
         elif k == 196:
-            ev196_idx = i
-            old_path = pkg.flp_parser._string(pl, unicode_str)
+            ev196_idx, old_path = i, pkg.flp_parser._string(pl, unicode_str)
         elif k == 135 and ev135_idx is None:
             ev135_idx = i
 
@@ -618,10 +592,7 @@ def _apply_replace_sample_op(
     if ch_type == 2 and ev196_idx is None:
         raise ValueError(f"replace_sample: channel {channel} is a generator without a sample path")
 
-    enc = pkg.flp_writer._encode_event
-    s_enc = pkg.flp_writer._encode_string
-    new_ev196 = enc(196, s_enc(new_path, unicode_str))
-
+    new_ev196 = pkg.flp_writer._encode_event(196, pkg.flp_writer._encode_string(new_path, unicode_str))
     out_body = bytearray()
     if ev196_idx is not None:
         for i, (_, _, raw_ev) in enumerate(events):
@@ -639,9 +610,4 @@ def _apply_replace_sample_op(
     checked = pkg.flp_parser._inspect(rebuilt)
     if not checked.get("ok"):
         raise ValueError(f"replace_sample: rebuilt project failed verification: {checked.get('error')}")
-    return rebuilt, {
-        "op": "replace_sample",
-        "channel": channel,
-        "old_sample_path": old_path,
-        "sample_path": new_path,
-    }
+    return rebuilt, {"op": "replace_sample", "channel": channel, "old_sample_path": old_path, "sample_path": new_path}

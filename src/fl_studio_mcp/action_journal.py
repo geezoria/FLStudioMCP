@@ -25,8 +25,9 @@ import os
 import stat
 import tempfile
 import time
+import uuid
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Lock
@@ -149,6 +150,25 @@ _MANUAL_TOOLS = frozenset({
 })
 
 
+def _legacy_entry_uid(
+    entry_id: int,
+    timestamp: str,
+    tool: str,
+    strategy: str,
+    args: dict[str, Any],
+    checkpoint: str | None,
+    inverse: tuple[str, dict[str, Any]] | None,
+) -> str:
+    """Deterministic fallback UID for legacy journal entries written without a `uid`."""
+    blob = json.dumps(
+        [entry_id, timestamp, tool, strategy, args, checkpoint, list(inverse) if inverse else None],
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    ).encode("utf-8")
+    return f"legacy-{hashlib.sha256(blob).hexdigest()[:24]}"
+
+
 @dataclass
 class JournalEntry:
     id: int
@@ -163,10 +183,14 @@ class JournalEntry:
     rolled_back: bool = False
     note: str | None = None
     from_prior_session: bool = False
+    uid: str = field(default_factory=lambda: uuid.uuid4().hex)
+    rollback_in_progress: bool = False
+    rollback_claim: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
             "id": self.id,
+            "uid": self.uid,
             "timestamp": self.timestamp,
             "tool": self.tool,
             "args": self.args,
@@ -184,6 +208,8 @@ class JournalEntry:
             out["note"] = self.note
         if self.from_prior_session:
             out["from_prior_session"] = True
+        if self.rollback_in_progress:
+            out["rollback_in_progress"] = True
         return out
 
     def to_json(self) -> dict[str, Any]:
@@ -192,6 +218,10 @@ class JournalEntry:
         out["error"] = self.error
         out["note"] = self.note
         out["inverse"] = [self.inverse[0], self.inverse[1]] if self.inverse else None
+        if self.rollback_in_progress:
+            out["rollback_in_progress"] = True
+            if self.rollback_claim:
+                out["rollback_claim"] = self.rollback_claim
         return out
 
     @classmethod
@@ -224,11 +254,18 @@ class JournalEntry:
         checkpoint = _opt_str("checkpoint")
         if strategy == "checkpoint" and checkpoint is None:
             return None
+        clean_args = args if isinstance(args, dict) else {}
+        ts_str = str(data.get("timestamp") or "")
+        uid = _opt_str("uid") or _legacy_entry_uid(
+            entry_id, ts_str, tool, strategy, clean_args, checkpoint, parsed_inverse,
+        )
+        rb_in_progress = bool(data.get("rollback_in_progress", False))
+        rb_claim = _opt_str("rollback_claim") if rb_in_progress else None
         return cls(
             id=entry_id,
-            timestamp=str(data.get("timestamp") or ""),
+            timestamp=ts_str,
             tool=tool,
-            args=args if isinstance(args, dict) else {},
+            args=clean_args,
             ok=bool(data.get("ok", True)),
             strategy=strategy,
             checkpoint=checkpoint,
@@ -236,6 +273,9 @@ class JournalEntry:
             error=_truncate_error(_opt_str("error")),
             rolled_back=bool(data.get("rolled_back", False)),
             note=_opt_str("note"),
+            uid=uid,
+            rollback_in_progress=rb_in_progress,
+            rollback_claim=rb_claim,
         )
 
 
@@ -444,8 +484,8 @@ def _resolve_persist_path(persist_path: str | Path | None) -> Path | None:
     return None
 
 
-def _quarantine(path: Path, reason: str) -> Path | None:
-    return state_store.quarantine_file(path, reason)
+def _quarantine(path: Path, reason: str, *, expected_bytes: bytes | None = None) -> Path | None:
+    return state_store.quarantine_file(path, reason, expected_bytes=expected_bytes)
 
 
 def _ensure_private_lock_dir(
@@ -654,6 +694,7 @@ class ActionJournal:
         self._entries: deque[JournalEntry] = deque(maxlen=self._max_entries)
         self._next_id = 1
         self._persisted_ids: set[int] = set()
+        self._persisted_uids: set[str] = set()
         self._cleared_at: float | None = None
         self._read_only_tools: set[str] = set()
         self._persist_path = _resolve_persist_path(persist_path) if persist else None
@@ -672,30 +713,20 @@ class ActionJournal:
 
     # -- persistence -------------------------------------------------------
 
-    def _read_persisted(self) -> tuple[list[JournalEntry], int, float | None] | None:
-        """Entries, next id, and cleared_at from the persisted file; None when absent or quarantined.
-
-        Raises `OSError` when the file exists but can't be read right now.
-        """
-        path = self._persist_path
-        if path is None:
-            return None
-        try:
-            raw = path.read_text(encoding="utf-8")
-        except FileNotFoundError:
-            return None
-        except UnicodeDecodeError:
-            self.quarantined_path = _quarantine(path, "not UTF-8")
-            return None
+    @staticmethod
+    def _parse_raw_journal(raw: str) -> tuple[bool, Any, list[Any] | None, str | None]:
         try:
             data = json.loads(raw)
         except ValueError as exc:
-            self.quarantined_path = _quarantine(path, f"invalid JSON: {exc}")
-            return None
+            return False, None, None, f"invalid JSON: {exc}"
         rows = data.get("entries") if isinstance(data, dict) else data
         if not isinstance(rows, list):
-            self.quarantined_path = _quarantine(path, "no entries list")
-            return None
+            return False, None, None, "no entries list"
+        return True, data, rows, None
+
+    def _hydrate_parsed(
+        self, path: Path, data: Any, rows: list[Any],
+    ) -> tuple[list[JournalEntry], int, float | None]:
         cleared_at = _parse_cleared_at(data)
         entries = [e for e in (JournalEntry.from_json(row) for row in rows) if e is not None]
         for entry in entries:
@@ -713,6 +744,54 @@ class ActionJournal:
             now_ts = time.time()
             entries = [e for e in entries if not _entry_is_expired(e, now_ts=now_ts, max_age_sec=self._max_age_sec)]
         return entries, next_id, cleared_at
+
+    def _read_persisted(self, *, _locked: bool = False) -> tuple[list[JournalEntry], int, float | None] | None:
+        """Entries, next id, and cleared_at from the persisted file; None when absent or quarantined.
+
+        Verifies supposed corruption under the journal writer lock before quarantining
+        so a healthy file newly written by a peer is never quarantined. Raises `OSError`
+        when the file exists but can't be read right now.
+        """
+        path = self._persist_path
+        if path is None:
+            return None
+        corrupt_reason: str | None = None
+        try:
+            raw = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None
+        except UnicodeDecodeError:
+            corrupt_reason = "not UTF-8"
+            raw = ""
+        if corrupt_reason is None:
+            ok, data, rows, reason = self._parse_raw_journal(raw)
+            if ok and rows is not None:
+                return self._hydrate_parsed(path, data, rows)
+            corrupt_reason = reason or "invalid JSON"
+
+        if _locked:
+            self.quarantined_path = _quarantine(path, corrupt_reason)
+            return None
+        try:
+            lock_ns, lock_dir = _journal_lock_target(path)
+            with state_store.state_lock(lock_ns, base_dir=lock_dir, always_lock=True):
+                re_reason: str | None = None
+                try:
+                    raw2 = path.read_text(encoding="utf-8")
+                except FileNotFoundError:
+                    return None
+                except UnicodeDecodeError:
+                    re_reason = "not UTF-8"
+                    raw2 = ""
+                if re_reason is None:
+                    ok2, data2, rows2, reason2 = self._parse_raw_journal(raw2)
+                    if ok2 and rows2 is not None:
+                        return self._hydrate_parsed(path, data2, rows2)
+                    re_reason = reason2 or corrupt_reason
+                self.quarantined_path = _quarantine(path, re_reason)
+                return None
+        except (OSError, TimeoutError) as exc:
+            raise OSError(f"Could not lock action journal {path} to verify corruption: {exc}") from exc
 
     def _prune_expired_locked(self) -> int:
         """Drop TTL-expired entries while keeping insertion order and `maxlen`. Caller holds `self._lock`."""
@@ -744,15 +823,16 @@ class ActionJournal:
             self._next_id = next_id
             self._cleared_at = cleared_at
             self._persisted_ids = {e.id for e in self._entries}
+            self._persisted_uids = {e.uid for e in self._entries}
 
-    def _recover_failed_load_locked(self) -> bool:
+    def _recover_failed_load_locked(self, *, _locked: bool = False) -> bool:
         """After a failed initial read, merge the persisted history back in. True when saving is safe.
 
         Call with `self._lock` held. This session's entries keep their order and are
         renumbered after the persisted ones, so ids stay unique across sessions.
         """
         try:
-            loaded = self._read_persisted()
+            loaded = self._read_persisted(_locked=_locked)
         except OSError as exc:
             self._load_error = str(exc) or type(exc).__name__
             return False
@@ -767,7 +847,11 @@ class ActionJournal:
                 if self._cleared_at is None
                 else max(self._cleared_at, prior_cleared_at)
             )
-        current = [e for e in self._entries if not _entry_before_clear(e, self._cleared_at)]
+        prior_uids = {e.uid for e in prior}
+        current = [
+            e for e in self._entries
+            if e.uid not in prior_uids and not _entry_before_clear(e, self._cleared_at)
+        ]
         offset = max(0, prior_next - min((e.id for e in current), default=prior_next))
         for entry in current:
             entry.id += offset
@@ -775,6 +859,7 @@ class ActionJournal:
         self._entries.clear()
         self._entries.extend(prior + current)
         self._persisted_ids.update(e.id for e in prior)
+        self._persisted_uids.update(prior_uids)
         log.info("Merged %d persisted action journal entries after an earlier read failure", len(prior))
         return True
 
@@ -783,12 +868,17 @@ class ActionJournal:
         *,
         new_entry: JournalEntry | None = None,
         rolled_back_id: int | None = None,
+        rolled_back_uid: str | None = None,
+        claim_uid: str | None = None,
+        claim_token: str | None = None,
+        release_uid: str | None = None,
         full_clear: bool = False,
+        _claim_result: list[str] | None = None,
     ) -> bool:
         """Atomically read-modify-write the journal under a cross-process lock.
 
-        Caller holds ``self._lock``. Never raises. Returns True when persistence
-        succeeded (or no persistence path is configured).
+        Matches entries by stable ``uid`` so concurrent ID=1 collisions never merge
+        or roll back an unrelated peer entry. Caller holds ``self._lock``. Never raises.
         """
         path = self._persist_path
         if path is None:
@@ -796,6 +886,35 @@ class ActionJournal:
                 new_entry.id = self._next_id
                 self._next_id += 1
                 self._entries.append(new_entry)
+            if claim_uid is not None and claim_token is not None and _claim_result is not None:
+                target = next((e for e in self._entries if e.uid == claim_uid), None)
+                if target is None:
+                    _claim_result.append("missing")
+                elif target.rolled_back:
+                    _claim_result.append("already_rolled_back")
+                elif target.rollback_in_progress and target.rollback_claim != claim_token:
+                    _claim_result.append("already_claimed")
+                else:
+                    target.rollback_in_progress = True
+                    target.rollback_claim = claim_token
+                    _claim_result.append("claimed")
+            if release_uid is not None:
+                for e in self._entries:
+                    if e.uid == release_uid and (claim_token is None or e.rollback_claim == claim_token):
+                        e.rollback_in_progress = False
+                        e.rollback_claim = None
+            if rolled_back_uid is not None:
+                for e in self._entries:
+                    if e.uid == rolled_back_uid:
+                        e.rolled_back = True
+                        e.rollback_in_progress = False
+                        e.rollback_claim = None
+            elif rolled_back_id is not None:
+                for e in self._entries:
+                    if e.id == rolled_back_id:
+                        e.rolled_back = True
+                        e.rollback_in_progress = False
+                        e.rollback_claim = None
             return True
 
         try:
@@ -803,7 +922,7 @@ class ActionJournal:
             with state_store.state_lock(lock_ns, base_dir=lock_dir, always_lock=True):
                 if full_clear:
                     try:
-                        loaded = self._read_persisted()
+                        loaded = self._read_persisted(_locked=True)
                     except OSError:
                         loaded = None
                     next_id = self._next_id
@@ -842,17 +961,20 @@ class ActionJournal:
                     self._cleared_at = cleared_at
                     self._entries.clear()
                     self._persisted_ids.clear()
+                    self._persisted_uids.clear()
                     self._load_failed = False
                     self._load_error = None
                     return True
 
                 just_recovered = False
                 if self._load_failed:
-                    if not self._recover_failed_load_locked():
+                    if not self._recover_failed_load_locked(_locked=True):
                         if new_entry is not None:
                             new_entry.id = self._next_id
                             self._next_id += 1
                             self._entries.append(new_entry)
+                        if _claim_result is not None:
+                            _claim_result.append("io_error")
                         log.warning(
                             "Not saving action journal %s: the existing file still can't be read (%s), "
                             "and writing now would replace its history",
@@ -862,17 +984,19 @@ class ActionJournal:
                         return False
                     just_recovered = True
 
-                disk_entries = []
+                disk_entries: list[JournalEntry] = []
                 disk_next_id = 1
                 disk_cleared_at: float | None = None
                 if not just_recovered:
                     try:
-                        loaded = self._read_persisted()
+                        loaded = self._read_persisted(_locked=True)
                     except OSError as exc:
                         if new_entry is not None:
                             new_entry.id = self._next_id
                             self._next_id += 1
                             self._entries.append(new_entry)
+                        if _claim_result is not None:
+                            _claim_result.append("io_error")
                         log.warning(
                             "Not saving action journal %s: existing file could not be read (%s)",
                             path,
@@ -890,18 +1014,33 @@ class ActionJournal:
                         else max(eff_cleared_at, disk_cleared_at)
                     )
 
-                disk_by_id = {e.id: e for e in disk_entries}
+                disk_by_uid = {e.uid: e for e in disk_entries}
+                used_ids = {e.id for e in disk_entries}
                 local_entries = [
                     e for e in self._entries
-                    if e.id in disk_by_id or not _entry_before_clear(e, eff_cleared_at)
+                    if e.uid in disk_by_uid or not _entry_before_clear(e, eff_cleared_at)
                 ]
-                next_free_id = max(self._next_id, disk_next_id, max(disk_by_id, default=0) + 1)
+                next_free_id = max(self._next_id, disk_next_id, max(used_ids, default=0) + 1)
 
-                # Renumber any unsynced local entries if a peer process already claimed their id.
+                # Merge by stable UID; renumber any unsynced local entry whose display id collides.
+                merged_by_uid: dict[str, JournalEntry] = dict(disk_by_uid)
                 for local_entry in local_entries:
-                    if local_entry.id not in self._persisted_ids and local_entry.id in disk_by_id:
-                        local_entry.id = next_free_id
-                        next_free_id += 1
+                    existing = disk_by_uid.get(local_entry.uid)
+                    if existing is not None:
+                        local_entry.id = existing.id
+                        if existing.rolled_back:
+                            local_entry.rolled_back = True
+                        if existing.rollback_in_progress and not local_entry.rolled_back:
+                            local_entry.rollback_in_progress = True
+                            if existing.rollback_claim:
+                                local_entry.rollback_claim = existing.rollback_claim
+                        merged_by_uid[local_entry.uid] = local_entry
+                    else:
+                        if local_entry.id in used_ids or local_entry.id <= 0:
+                            local_entry.id = next_free_id
+                            next_free_id += 1
+                        used_ids.add(local_entry.id)
+                        merged_by_uid[local_entry.uid] = local_entry
 
                 if new_entry is not None:
                     if eff_cleared_at is not None:
@@ -911,19 +1050,43 @@ class ActionJournal:
                             new_entry.timestamp = datetime.fromtimestamp(bumped, tz=timezone.utc).isoformat()
                     new_entry.id = next_free_id
                     next_free_id += 1
-                    local_entries.append(new_entry)
+                    used_ids.add(new_entry.id)
+                    merged_by_uid[new_entry.uid] = new_entry
 
-                merged_by_id: dict[int, JournalEntry] = dict(disk_by_id)
-                for local_entry in local_entries:
-                    existing = merged_by_id.get(local_entry.id)
-                    if existing is not None and existing.rolled_back:
-                        local_entry.rolled_back = True
-                    merged_by_id[local_entry.id] = local_entry
+                # Atomic rollback claim / release / finalization matched by UID under lock.
+                if claim_uid is not None and claim_token is not None and _claim_result is not None:
+                    target = merged_by_uid.get(claim_uid)
+                    if target is None:
+                        _claim_result.append("missing")
+                    elif target.rolled_back:
+                        _claim_result.append("already_rolled_back")
+                    elif target.rollback_in_progress and target.rollback_claim != claim_token:
+                        _claim_result.append("already_claimed")
+                    else:
+                        target.rollback_in_progress = True
+                        target.rollback_claim = claim_token
+                        _claim_result.append("claimed")
 
-                if rolled_back_id is not None and rolled_back_id in merged_by_id:
-                    merged_by_id[rolled_back_id].rolled_back = True
+                if release_uid is not None and release_uid in merged_by_uid:
+                    rel = merged_by_uid[release_uid]
+                    if claim_token is None or rel.rollback_claim == claim_token:
+                        rel.rollback_in_progress = False
+                        rel.rollback_claim = None
 
-                merged = sorted(merged_by_id.values(), key=lambda e: e.id)
+                if rolled_back_uid is not None and rolled_back_uid in merged_by_uid:
+                    rb = merged_by_uid[rolled_back_uid]
+                    rb.rolled_back = True
+                    rb.rollback_in_progress = False
+                    rb.rollback_claim = None
+                elif rolled_back_id is not None:
+                    for e in merged_by_uid.values():
+                        if e.id == rolled_back_id:
+                            e.rolled_back = True
+                            e.rollback_in_progress = False
+                            e.rollback_claim = None
+                            break
+
+                merged = sorted(merged_by_uid.values(), key=lambda e: (e.id, e.uid))
                 if self._max_age_sec is not None:
                     now_ts = time.time()
                     merged = [
@@ -946,13 +1109,21 @@ class ActionJournal:
                     payload["cleared_at"] = eff_cleared_at
                 if _write_journal_atomic(path, payload):
                     self._persisted_ids = {e.id for e in self._entries}
+                    self._persisted_uids = {e.uid for e in self._entries}
                     return True
+                if claim_uid is not None and _claim_result and _claim_result[-1] == "claimed":
+                    if claim_uid in merged_by_uid:
+                        merged_by_uid[claim_uid].rollback_in_progress = False
+                        merged_by_uid[claim_uid].rollback_claim = None
+                    _claim_result[-1] = "io_error"
                 return False
-        except OSError as exc:
+        except (OSError, TimeoutError) as exc:
             if new_entry is not None and new_entry.id <= 0:
                 new_entry.id = self._next_id
                 self._next_id += 1
                 self._entries.append(new_entry)
+            if _claim_result is not None:
+                _claim_result.append("io_error")
             log.warning("Could not lock or save action journal %s: %s", path, exc)
             return False
 
@@ -1056,6 +1227,7 @@ class ActionJournal:
             if self._persist_path is None:
                 self._entries.clear()
                 self._persisted_ids.clear()
+                self._persisted_uids.clear()
                 self._cleared_at = time.time()
                 self._load_failed = False
                 self._load_error = None
@@ -1064,15 +1236,36 @@ class ActionJournal:
                 return count
             return 0
 
-    def mark_rolled_back(self, entry_id: int) -> bool:
-        """Flag one entry as rolled back (persisted). False when the id isn't journaled."""
+    def mark_rolled_back(self, entry_id: int, *, entry_uid: str | None = None) -> bool:
+        """Flag one entry as rolled back (persisted). False when the id/uid isn't journaled."""
         with self._lock:
-            for entry in self._entries:
-                if entry.id == entry_id:
-                    entry.rolled_back = True
-                    self._merge_and_save_locked(rolled_back_id=entry_id)
-                    return True
+            target = None
+            if entry_uid is not None:
+                target = next((e for e in self._entries if e.uid == entry_uid), None)
+            if target is None:
+                target = next((e for e in self._entries if e.id == entry_id), None)
+            if target is not None:
+                target.rolled_back = True
+                target.rollback_in_progress = False
+                target.rollback_claim = None
+                self._merge_and_save_locked(rolled_back_uid=target.uid)
+                return True
         return False
+
+    def _claim_rollback_entry(self, entry_uid: str, claim_token: str) -> str:
+        """Atomically claim ``entry_uid`` as rollback_in_progress under lock before bridge execution."""
+        outcome: list[str] = []
+        with self._lock:
+            self._merge_and_save_locked(
+                claim_uid=entry_uid,
+                claim_token=claim_token,
+                _claim_result=outcome,
+            )
+        return outcome[-1] if outcome else "io_error"
+
+    def _release_rollback_claim(self, entry_uid: str, claim_token: str) -> None:
+        with self._lock:
+            self._merge_and_save_locked(release_uid=entry_uid, claim_token=claim_token)
 
     def rollback(
         self,
@@ -1112,7 +1305,8 @@ class ActionJournal:
             self._prune_expired_locked()
             candidates = [
                 e for e in reversed(self._entries)
-                if not e.rolled_back and e.strategy != "noop" and (e.ok or e.strategy == "checkpoint")
+                if not e.rolled_back and not e.rollback_in_progress and e.strategy != "noop"
+                and (e.ok or e.strategy == "checkpoint")
             ]
         if entry_id is not None:
             targets: list[JournalEntry] = []
@@ -1180,6 +1374,7 @@ class ActionJournal:
         skipped_ids: list[int] = []
         all_ok = True
         stopped_at: int | None = None
+        claim_token = f"{os.getpid()}:{uuid.uuid4().hex[:12]}"
         for entry, step_info in zip(targets, plan):
             if not step_info["actionable"]:
                 skipped = {**step_info, "ok": False, "skipped": True}
@@ -1189,6 +1384,28 @@ class ActionJournal:
                     skipped["hint"] = GLOBAL_UNDO_HINT
                 else:
                     skipped["reason"] = "Requires manual revert or allow_fl_undo=True."
+                results.append(skipped)
+                skipped_ids.append(entry.id)
+                all_ok = False
+                if not skip_blocked:
+                    stopped_at = entry.id
+                    break
+                continue
+            claim_status = self._claim_rollback_entry(entry.uid, claim_token)
+            if claim_status != "claimed":
+                reason_map = {
+                    "already_rolled_back": "Entry was already rolled back by a concurrent call.",
+                    "already_claimed": "Entry rollback is already in progress in another call.",
+                    "missing": "Entry is no longer present in the journal.",
+                    "io_error": "Could not lock or persist rollback claim before executing.",
+                }
+                skipped = {
+                    **step_info,
+                    "ok": False,
+                    "skipped": True,
+                    "reason": claim_status,
+                    "hint": reason_map.get(claim_status, "Rollback claim could not be acquired."),
+                }
                 results.append(skipped)
                 skipped_ids.append(entry.id)
                 all_ok = False
@@ -1212,14 +1429,21 @@ class ActionJournal:
                 else:
                     raise RuntimeError(f"Entry {entry.id} has no usable {entry.strategy} data")
                 if step_ok:
-                    self.mark_rolled_back(entry.id)
+                    self.mark_rolled_back(entry.id, entry_uid=entry.uid)
                 else:
+                    self._release_rollback_claim(entry.uid, claim_token)
                     all_ok = False
                 results.append({**step_info, "ok": step_ok, "result": outcome})
+                if not step_ok and not skip_blocked:
+                    stopped_at = entry.id
+                    break
             except Exception as exc:
+                self._release_rollback_claim(entry.uid, claim_token)
                 all_ok = False
                 results.append({**step_info, "ok": False, "error": str(exc)})
-                break
+                if not skip_blocked:
+                    stopped_at = entry.id
+                    break
         out: dict[str, Any] = {
             "ok": all_ok,
             "dry_run": False,
@@ -1232,9 +1456,9 @@ class ActionJournal:
             out["stopped_at"] = stopped_at
             out["not_attempted"] = remaining
             stop_hint = (
-                f"Rollback stopped at entry {stopped_at}, which can't be reverted with these options, so older "
-                "entries were left alone rather than reverted underneath it. Revert it by hand, pass the opt-in "
-                "it needs, or pass skip_blocked=True to skip blocked entries and keep going."
+                f"Rollback stopped at entry {stopped_at}, which failed or can't be reverted with these options, "
+                "so older entries were left alone rather than reverted underneath it. Revert it by hand, pass "
+                "the opt-in it needs, or pass skip_blocked=True to skip blocked/failed entries and keep going."
             )
             combined_hint = f"{combined_hint} {stop_hint}" if combined_hint else stop_hint
         if combined_hint:
