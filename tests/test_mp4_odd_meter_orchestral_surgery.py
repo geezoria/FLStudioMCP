@@ -933,15 +933,17 @@ def test_ergonomic_points_preview_docs_and_sketch_beat_dry_run_summary(
     assert len(auto["points_preview"]) == 6
     assert [p["bar"] for p in auto["points_preview"]] == [0.0, 0.5, 1.0, 1.5, 4.0, 4.5]
 
-    # Docs checks on resolved Annotated Field metadata.
+    # Docs checks on resolved Annotated Field metadata (including Python 3.10 Optional[Annotated[...]]).
+    from fl_studio_mcp.tools._compact import _extract_annotated_field_desc
+
     add_auto_hints = typing.get_type_hints(proj_tools["project_flp_add_automation"], include_extras=True)
-    curve_desc = add_auto_hints["curve_params"].__metadata__[0].description
+    curve_desc = _extract_annotated_field_desc(add_auto_hints["curve_params"]) or ""
     for preset_name in ("sidechain_duck", "trance_gate", "lfo_pump", "buildup_sweep", "vocal_throw"):
         assert preset_name in curve_desc
 
     tx_q_hints = typing.get_type_hints(proj_tools["project_tx_queue"], include_extras=True)
-    op_desc = tx_q_hints["op"].__metadata__[0].description
-    payload_desc = tx_q_hints["payload"].__metadata__[0].description
+    op_desc = _extract_annotated_field_desc(tx_q_hints["op"]) or ""
+    payload_desc = _extract_annotated_field_desc(tx_q_hints["payload"]) or ""
     assert "set_mixer_tracks" in op_desc
     assert "patch_channel_index" in op_desc and "channel_index" in op_desc and "patch_id" in op_desc
     assert "set_mixer_tracks" in payload_desc and "graft_channel" in payload_desc

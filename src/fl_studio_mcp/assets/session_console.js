@@ -166,7 +166,7 @@
   var pendingSeek = new WeakMap();
   var TAKE_STATUSES = { pending: true, kept: true, discarded: true };
   var DATA_AUDIO_URI_RE = /^data:audio\/[a-z0-9.+-]+;base64,(?=\s*[A-Za-z0-9+/=])[A-Za-z0-9+/=\s]+$/i;
-  var BLOB_URI_RE = /^blob:\S+$/;
+  var BLOB_URI_RE = /^blob:[A-Za-z0-9:/._-]+$/;
 
   function $(id) { return document.getElementById(id); }
   function num(v) { return typeof v === "number" && isFinite(v) ? v : null; }
@@ -2607,23 +2607,25 @@
 
   // ---- takes & variations ---------------------------------------------------------
   function takePreview(take, uri) {
+    var safeUri = audioUri(uri);
+    if (!safeUri) return document.createElement("span");
     var key = String(take.take_id);
     var cached = takeAudio.get(key);
-    if (cached && cached.uri === uri) {
+    if (cached && cached.uri === safeUri) {
       cached.el.setAttribute("aria-label", "Preview " + (take.label || key));
       return cached.el;
     }
     if (cached) unloadAudio(cached.el);
-    var el = make("audio");
+    var el = document.createElement("audio");
     el.controls = true;
     el.preload = "none";
-    el.src = uri;
+    el.src = safeUri;
     el.setAttribute("aria-label", "Preview " + (take.label || key));
     el.addEventListener("play", function () {
       pauseABAudios();
       pauseTakeAudios(el);
     });
-    takeAudio.set(key, { uri: uri, el: el });
+    takeAudio.set(key, { uri: safeUri, el: el });
     return el;
   }
   function renderTakes() {

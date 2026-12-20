@@ -560,6 +560,25 @@ def _trim_summary(text: str, max_len: int = 100) -> str:
     return clean[: max(1, max_len - 1)].rstrip(" ,;:-") + "…"
 
 
+def _extract_annotated_field_desc(ann: Any) -> str | None:
+    """Extract Pydantic `Field(description=...)` from `Annotated` (including Python 3.10 `Optional[Annotated[...]]`)."""
+    origin = get_origin(ann)
+    if origin is Annotated:
+        args = get_args(ann)
+        for item in args[1:]:
+            if isinstance(item, FieldInfo) and isinstance(item.description, str) and item.description.strip():
+                return item.description.strip()
+        return _extract_annotated_field_desc(args[0]) if args else None
+    if origin in (Union, UnionType):
+        for sub in get_args(ann):
+            if sub is type(None):
+                continue
+            found = _extract_annotated_field_desc(sub)
+            if found:
+                return found
+    return None
+
+
 def extract_param_descriptions(spec: ToolSpec) -> dict[str, str]:
     """Extract `{param_name: description}` from Pydantic `Field(description=...)` metadata."""
     try:
@@ -575,11 +594,9 @@ def extract_param_descriptions(spec: ToolSpec) -> dict[str, str]:
         if pname == "ctx" or param.annotation is Context or str(param.annotation).endswith("Context"):
             continue
         ann = hints.get(pname, param.annotation)
-        if get_origin(ann) is Annotated:
-            for item in get_args(ann)[1:]:
-                if isinstance(item, FieldInfo) and isinstance(item.description, str) and item.description.strip():
-                    out[pname] = item.description.strip()
-                    break
+        desc = _extract_annotated_field_desc(ann)
+        if desc:
+            out[pname] = desc
     if spec.name == "project_memory_update":
         for role_param in ("channel_roles", "mixer_roles"):
             desc = out.get(role_param)

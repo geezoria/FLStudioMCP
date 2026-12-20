@@ -97,14 +97,13 @@ def _require_finite_float(name: str, value: Any) -> float:
 
 def _load_mono_audio(path: str | Path, target_sr: int | None = 22050) -> tuple[Any, int]:
     """Decode audio file to mono float32 without leaking Windows handles on corrupt WAV/FLAC/OGG."""
-    import librosa
-    import numpy as np
-
     p = Path(path)
     if not p.is_file():
         raise FileNotFoundError(f"Audio file not found: {p}")
     if p.stat().st_size == 0:
         raise ValueError(f"Audio file is empty: {p}")
+
+    import numpy as np
 
     ext = p.suffix.lower()
     if ext in (".wav", ".flac", ".ogg"):
@@ -141,9 +140,19 @@ def _load_mono_audio(path: str | Path, target_sr: int | None = 22050) -> tuple[A
             y = downmix_to_stereo(data, keep_mono=True).mean(axis=1)
         y = np.ascontiguousarray(y, dtype=np.float32)
         if target_sr is not None and sr != target_sr:
-            y = librosa.resample(y, orig_sr=sr, target_sr=target_sr).astype(np.float32, copy=False)
+            try:
+                import librosa
+
+                y = librosa.resample(y, orig_sr=sr, target_sr=target_sr).astype(np.float32, copy=False)
+            except ModuleNotFoundError:
+                from scipy.signal import resample_poly
+
+                g = math.gcd(int(sr), int(target_sr))
+                y = resample_poly(y, int(target_sr) // g, int(sr) // g).astype(np.float32, copy=False)
             sr = int(target_sr)
         return y, int(sr)
+
+    import librosa
 
     try:
         y, sr = librosa.load(str(p), sr=target_sr, mono=True)
@@ -639,10 +648,10 @@ def transcribe_monophonic(
       - tight merge_gap (0.03 s) stitches micro-glitches without collapsing 40–60 ms breath dips
       - fractional MIDI (`Note.raw_midi`) is preserved for accurate downstream scale snapping
     """
+    y, sr = _load_mono_audio(wav_path, target_sr=22050)
+
     import librosa
     import numpy as np
-
-    y, sr = _load_mono_audio(wav_path, target_sr=22050)
     if y.size < sr // 4:
         log.warning("audio too short (%d samples) — returning empty notes", y.size)
         return []
