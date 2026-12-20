@@ -1018,7 +1018,27 @@ def _treat(notes: list[dict[str, Any]], treatment: str, rng: random.Random, bars
                   for n in notes if n["duration_bars"] >= 0.2]
         return notes + ghosts
     if treatment == "staccato":
-        return [{**n, "duration_bars": min(n["duration_bars"], 1 / 16)} for n in notes]
+        slides = [n for n in notes if n.get("slide")]
+        out: list[dict[str, Any]] = []
+        for n in notes:
+            if n.get("slide"):
+                out.append(n)
+                continue
+            orig_dur = float(n["duration_bars"])
+            new_dur = min(orig_dur, 1 / 16)
+            if slides:
+                c0 = float(n["time_bars"])
+                c1 = c0 + orig_dur
+                c_col = int(n.get("color", 0))
+                for s in slides:
+                    if int(s.get("color", 0)) != c_col:
+                        continue
+                    s0 = float(s["time_bars"])
+                    s1 = s0 + float(s["duration_bars"])
+                    if c0 - 1e-6 <= s0 < c1 - 1e-6:
+                        new_dur = max(new_dur, min(orig_dur, s1 - c0))
+            out.append({**n, "duration_bars": new_dur})
+        return out
     if treatment == "legato":
         starts = sorted({n["time_bars"] for n in notes})
         out = []
@@ -1141,6 +1161,7 @@ def generate_compose_variations(
     count: int = 3,
     source_notes: list[dict[str, Any]] | None = None,
     kick_notes: list[dict[str, Any]] | None = None,
+    bass_notes: list[dict[str, Any]] | None = None,
     bars: int = 4,
     density: float = 0.6,
     seed_base: int = 100,
@@ -1199,7 +1220,7 @@ def generate_compose_variations(
 
     warnings: list[str] = []
     if source_notes:
-        context = compose_context.analyze_musical_context(source_notes, bars=bars)
+        context = compose_context.analyze_musical_context(source_notes, bars=bars, bass_notes=bass_notes)
     else:
         context = default_context(key=key or "A", scale=scale, bars=bars)
 

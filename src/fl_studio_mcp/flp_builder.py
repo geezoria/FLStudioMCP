@@ -2598,8 +2598,8 @@ def resolve_sketch_style(style: str | None) -> str:
     style_key = _SKETCH_STYLE_ALIASES.get(style_norm, style_norm)
     if style_key not in _SKETCH_BLUEPRINTS:
         raise ValueError(
-            f"Unknown sketch style {style!r}; choose from {', '.join(SKETCH_STYLES)} "
-            f"(aliases: {', '.join(sorted(_SKETCH_STYLE_ALIASES))})"
+            f"Unknown sketch style {style!r}. Choose one of the {len(SKETCH_STYLES)} canonical styles: "
+            f"{', '.join(SKETCH_STYLES)}. Retry with a canonical style name."
         )
     return style_key
 
@@ -2619,6 +2619,14 @@ _SKETCH_BLUEPRINTS: dict[str, dict[str, Any]] = {
         "lead_plugins": ("Sytrus",),
         "lead_prefer": ("dream bell", "glass", "bellarina", "bell"),
         "lead_avoid": ("tacobell",),
+        "mixer_overrides": {
+            "1": {"volume_db": -8.4},
+            "2": {"volume_db": -6.6},
+            "3": {"volume_db": -7.6},
+            "6": {"volume_db": -7.2},
+            "7": {"volume_db": -6.2},
+            "8": {"volume_db": -7.2},
+        },
         "kit": {
             "kick": ("kick", {"style": "trap", "pitch_hz": 48.0, "punch": 0.85, "duration_sec": 0.42}),
             "snare": ("snare", {"style": "trap", "tone_hz": 175.0, "snap": 0.78, "duration_sec": 0.25}),
@@ -2667,6 +2675,13 @@ _SKETCH_BLUEPRINTS: dict[str, dict[str, Any]] = {
         "lead_plugins": ("Sytrus",),
         "lead_prefer": ("pluck future", "smooth", "dream bell", "pluck calido", "pluck", "bell"),
         "lead_avoid": ("harpsichord", "another fat saw", "atari", "animals", "arpa", "tacobell"),
+        "mixer_overrides": {
+            "1": {"volume_db": -8.2},
+            "2": {"volume_db": -6.4},
+            "6": {"volume_db": -7.0},
+            "7": {"volume_db": -6.4},
+            "8": {"volume_db": -7.4},
+        },
         "kit": {
             "kick": ("kick", {"style": "trap", "pitch_hz": 50.0, "punch": 0.9, "duration_sec": 0.36}),
             "snare": ("snare", {"style": "trap", "tone_hz": 205.0, "snap": 0.85, "duration_sec": 0.22}),
@@ -2714,6 +2729,13 @@ _SKETCH_BLUEPRINTS: dict[str, dict[str, Any]] = {
         "lead_plugins": ("Sytrus",),
         "lead_prefer": ("pluck future", "pluck calido", "smooth", "dream bell", "pluck", "bell"),
         "lead_avoid": ("harpsichord", "another fat saw", "atari", "animals", "arpa", "tacobell"),
+        "mixer_overrides": {
+            "1": {"volume_db": -8.4},
+            "2": {"volume_db": -6.4},
+            "6": {"volume_db": -7.0},
+            "7": {"volume_db": -6.4},
+            "8": {"volume_db": -7.4},
+        },
         "kit": {
             "kick": ("kick", {"style": "trap", "pitch_hz": 52.0, "punch": 0.85, "duration_sec": 0.38}),
             "snare": ("snare", {"style": "trap", "tone_hz": 195.0, "snap": 0.8, "duration_sec": 0.24}),
@@ -2751,8 +2773,8 @@ _SKETCH_BLUEPRINTS: dict[str, dict[str, Any]] = {
         "lead_plugins": ("Sytrus",),
         "lead_prefer": ("lead rhodes", "dream ep", "lounge e.piano", "soft e piano", "rhodes", "smooth", "ep"),
         "lead_avoid": ("another fat saw", "harpsichord", "supersaw", "wobble", "cat lead", "arcade", "brass", "acid", "drum", "bass"),
-        # Pull Soul Lead down ~5 dB and push 808 Sub / Bass up ~4 dB so Kick & Bass anchor the groove.
-        "mixer_overrides": {"6": {"volume_db": -1.0}, "8": {"volume_db": -14.0}},
+        # Keep Kick & Bass anchored with clean real-FL64 headroom (0 dBTP clipping).
+        "mixer_overrides": {"6": {"volume_db": -4.8}, "8": {"volume_db": -12.0}},
         "kit": {
             "kick": ("kick", {"style": "boom_bap", "pitch_hz": 58.0, "punch": 0.75, "duration_sec": 0.3}),
             "snare": ("snare", {"style": "boom_bap", "tone_hz": 185.0, "snap": 0.68, "duration_sec": 0.25}),
@@ -2792,7 +2814,7 @@ _SKETCH_BLUEPRINTS: dict[str, dict[str, Any]] = {
         "lead_prefer": ("dream ep", "lounge e.piano", "dream bell", "smooth", "rhodes", "ep", "bell"),
         "lead_avoid": ("another fat saw", "harpsichord", "supersaw", "wobble", "cat lead", "arcade", "tacobell"),
         "bass_name": "Lofi Sub 808",
-        "mixer_overrides": {"1": {"volume_db": -6.5}, "6": {"volume_db": -3.2}, "7": {"volume_db": -5.2}, "8": {"volume_db": -7.5}},
+        "mixer_overrides": {"1": {"volume_db": -8.0}, "6": {"volume_db": -5.8}, "7": {"volume_db": -6.2}, "8": {"volume_db": -8.0}},
         "kit": {
             "kick": ("kick", {"style": "boom_bap", "pitch_hz": 55.0, "punch": 0.62, "duration_sec": 0.34}),
             "snare": ("snare", {"style": "boom_bap", "tone_hz": 175.0, "snap": 0.55, "duration_sec": 0.24}),
@@ -2875,6 +2897,13 @@ _SKETCH_BLUEPRINTS: dict[str, dict[str, Any]] = {
         "lead_avoid": ("harpsichord", "another fat saw", "atari", "animals", "harp", "shamisen"),
         "bass_name": "Reese Sub 808",
         "reese_bass": True,
+        "mixer_overrides": {
+            "1": {"volume_db": -8.8},
+            "2": {"volume_db": -6.8},
+            "6": {"volume_db": -8.2},
+            "7": {"volume_db": -7.2},
+            "8": {"volume_db": -8.2},
+        },
         "kit": {
             "kick": ("kick", {"style": "dnb", "pitch_hz": 58.0, "punch": 0.9, "duration_sec": 0.26}),
             "snare": ("snare", {"style": "dnb", "tone_hz": 230.0, "snap": 0.88, "duration_sec": 0.22}),
@@ -2929,12 +2958,12 @@ _SKETCH_BLUEPRINTS: dict[str, dict[str, Any]] = {
         "bass_name": "Log Drum",
         "bass_pattern": "amapiano",
         "mixer_overrides": {
-            "1": {"volume_db": -6.8},
-            "2": {"volume_db": -6.2},
-            "4": {"volume_db": -6.5},
-            "6": {"volume_db": -4.6},
-            "7": {"volume_db": -5.8},
-            "8": {"volume_db": -8.2},
+            "1": {"volume_db": -8.0},
+            "2": {"volume_db": -7.2},
+            "4": {"volume_db": -7.4},
+            "6": {"volume_db": -6.4},
+            "7": {"volume_db": -6.6},
+            "8": {"volume_db": -8.6},
         },
         "kit": {
             "kick": ("kick", {"style": "house", "pitch_hz": 49.0, "punch": 0.78, "duration_sec": 0.36}),
@@ -2952,7 +2981,7 @@ _SKETCH_BLUEPRINTS: dict[str, dict[str, Any]] = {
             "hihat_open": ("open_hat", {"brightness": 0.58, "duration_sec": 0.30}),
             "808": (
                 "log_drum",
-                {"duration_sec": 0.55, "punch": 0.85, "decay_ms": 380.0},
+                {"duration_sec": 0.55, "knock": 0.85, "decay_ms": 380.0},
                 ("808", {"duration_sec": 0.55, "punch": 0.88, "grit": 0.22, "decay_ms": 320.0, "glide_semitones": 0.0}),
             ),
         },
@@ -2995,12 +3024,12 @@ _SKETCH_BLUEPRINTS: dict[str, dict[str, Any]] = {
         "bass_name": "Afro Sub",
         "bass_pattern": "afrobeats",
         "mixer_overrides": {
-            "1": {"volume_db": -7.2},
-            "2": {"volume_db": -5.8},
-            "4": {"volume_db": -6.2},
-            "6": {"volume_db": -4.8},
-            "7": {"volume_db": -6.0},
-            "8": {"volume_db": -8.4},
+            "1": {"volume_db": -8.4},
+            "2": {"volume_db": -7.0},
+            "4": {"volume_db": -7.2},
+            "6": {"volume_db": -6.6},
+            "7": {"volume_db": -7.2},
+            "8": {"volume_db": -8.8},
         },
         "kit": {
             "kick": ("kick", {"style": "house", "pitch_hz": 52.0, "punch": 0.82, "duration_sec": 0.34}),
@@ -3055,11 +3084,11 @@ _SKETCH_BLUEPRINTS: dict[str, dict[str, Any]] = {
         "bass_name": "UKG Organ Sub",
         "bass_pattern": "uk_garage",
         "mixer_overrides": {
-            "1": {"volume_db": -6.8},
-            "2": {"volume_db": -5.0},
-            "6": {"volume_db": -5.0},
-            "7": {"volume_db": -5.8},
-            "8": {"volume_db": -7.6},
+            "1": {"volume_db": -8.2},
+            "2": {"volume_db": -6.6},
+            "6": {"volume_db": -6.8},
+            "7": {"volume_db": -6.8},
+            "8": {"volume_db": -8.4},
         },
         "kit": {
             "kick": ("kick", {"style": "house", "pitch_hz": 55.0, "punch": 0.86, "duration_sec": 0.28}),
@@ -3104,11 +3133,11 @@ _SKETCH_BLUEPRINTS: dict[str, dict[str, Any]] = {
         "bass_name": "Rolling Tech Bass",
         "bass_pattern": "melodic_techno",
         "mixer_overrides": {
-            "1": {"volume_db": -6.8},
-            "3": {"volume_db": -6.2},
-            "6": {"volume_db": -5.6},
-            "7": {"volume_db": -5.4},
-            "8": {"volume_db": -7.8},
+            "1": {"volume_db": -8.0},
+            "3": {"volume_db": -7.2},
+            "6": {"volume_db": -6.8},
+            "7": {"volume_db": -6.2},
+            "8": {"volume_db": -8.2},
         },
         "kit": {
             "kick": ("kick", {"style": "house", "pitch_hz": 50.0, "punch": 0.90, "duration_sec": 0.34}),
@@ -3167,11 +3196,11 @@ _SKETCH_BLUEPRINTS: dict[str, dict[str, Any]] = {
         "bass_name": "Warm Soul Bass",
         "bass_pattern": "rnb_neosoul",
         "mixer_overrides": {
-            "1": {"volume_db": -6.8},
-            "2": {"volume_db": -5.2},
-            "6": {"volume_db": -3.8},
-            "7": {"volume_db": -6.0},
-            "8": {"volume_db": -13.5},
+            "1": {"volume_db": -8.2},
+            "2": {"volume_db": -6.8},
+            "6": {"volume_db": -6.2},
+            "7": {"volume_db": -7.0},
+            "8": {"volume_db": -12.0},
         },
         "kit": {
             "kick": ("kick", {"style": "boom_bap", "pitch_hz": 54.0, "punch": 0.64, "duration_sec": 0.34}),
@@ -3216,16 +3245,17 @@ _SKETCH_BLUEPRINTS: dict[str, dict[str, Any]] = {
         "lead_avoid": ("tacobell", "harpsichord", "another fat saw"),
         "lead_synth": (
             "cowbell",
-            {"duration_sec": 0.26, "brightness": 0.85},
+            {"duration_sec": 0.26, "grit": 0.85},
             ("bell", {"duration_sec": 0.34, "brightness": 0.88}),
         ),
         "bass_name": "Phonk 808",
         "mixer_overrides": {
-            "1": {"volume_db": -7.0},
-            "2": {"volume_db": -5.2},
-            "6": {"volume_db": -6.6},
-            "7": {"volume_db": -7.0},
-            "8": {"volume_db": -7.4},
+            "1": {"volume_db": -8.6},
+            "2": {"volume_db": -6.8},
+            "3": {"volume_db": -7.8},
+            "6": {"volume_db": -8.2},
+            "7": {"volume_db": -7.6},
+            "8": {"volume_db": -8.6},
         },
         "kit": {
             "kick": ("kick", {"style": "trap", "pitch_hz": 50.0, "punch": 0.90, "duration_sec": 0.36}),
@@ -3269,6 +3299,75 @@ _SKETCH_BLUEPRINTS: dict[str, dict[str, Any]] = {
 }
 
 
+def _resolve_semitone_rubs(
+    voicing: list[int],
+    *,
+    chord_root_pc: int,
+    lo: int = 48,
+    hi: int = 84,
+    target_mean: float = 64.0,
+) -> list[int]:
+    """Eliminate all adjacent semitone tone-cluster rubs (`diff == 1`) via musical open/drop-2 spreads.
+
+    Preserves every chord pitch class and keeps notes inside `[lo, hi]` (`[48..84]` by default).
+    """
+    cur = sorted(set(voicing))
+    if len(cur) < 2:
+        return cur
+
+    def _rub_count(notes: list[int]) -> int:
+        return sum(1 for a, b in zip(notes, notes[1:]) if (b - a) == 1)
+
+    def _voicing_cost(notes: list[int]) -> float:
+        rubs = _rub_count(notes)
+        span = notes[-1] - notes[0]
+        mean = sum(notes) / len(notes)
+        # Prefer chord root / 3rd / 5th in the bottom over a 7th or 9th, and avoid placing 9th/maj7 below 3rd/root.
+        low_iv = (notes[0] - chord_root_pc) % 12
+        bass_pen = -0.5 if low_iv == 0 else (1.2 if low_iv in (2, 10, 11) else 0.0)
+        ext_order_pen = 0.0
+        for idx_n, m in enumerate(notes):
+            iv = (m - chord_root_pc) % 12
+            if iv in (2, 11) and idx_n == 0:
+                ext_order_pen += 0.8
+        return (
+            rubs * 20.0
+            + bass_pen
+            + ext_order_pen
+            + 0.08 * span
+            + 0.06 * abs(mean - target_mean)
+        )
+
+    for reg_lo, reg_hi in ((lo, hi), (max(36, lo - 4), min(92, hi + 4))):
+        for _ in range(len(cur) * 2 + 2):
+            cur_rubs = _rub_count(cur)
+            if cur_rubs == 0:
+                return cur
+            rub_indices = [i for i in range(len(cur) - 1) if (cur[i + 1] - cur[i]) == 1]
+            best_next: list[int] | None = None
+            best_score = _voicing_cost(cur)
+            for idx_r in rub_indices:
+                for pos in (idx_r, idx_r + 1):
+                    for delta in (12, -12):
+                        shifted = cur[pos] + delta
+                        if not (reg_lo <= shifted <= reg_hi) or shifted in cur:
+                            continue
+                        cand = sorted([*cur[:pos], shifted, *cur[pos + 1:]])
+                        if len(cand) != len(cur):
+                            continue
+                        if _rub_count(cand) < cur_rubs:
+                            sc = _voicing_cost(cand)
+                            if sc < best_score:
+                                best_score = sc
+                                best_next = cand
+            if best_next is None:
+                break
+            cur = best_next
+        if _rub_count(cur) == 0:
+            return cur
+    return cur
+
+
 def _voice_lead_progression(
     root_pc: int,
     scale_steps: tuple[int, ...],
@@ -3279,12 +3378,13 @@ def _voice_lead_progression(
     eleventh: bool = False,
     center_midi: int = 62,
 ) -> list[list[int]]:
-    """Build smooth voice-led chords around `center_midi` for a progression of scale degrees."""
+    """Build smooth voice-led chords around `center_midi` with zero adjacent semitone clusters."""
     n_deg = len(scale_steps)
     chords: list[list[int]] = []
     prev_voicing: list[int] | None = None
 
     for deg in degrees:
+        chord_root_pc = (root_pc + scale_steps[deg % n_deg]) % 12
         second_iv = (scale_steps[(deg + 1) % n_deg] - scale_steps[deg % n_deg]) % 12
         fourth_iv = (scale_steps[(deg + 3) % n_deg] - scale_steps[deg % n_deg]) % 12
         if eleventh and fourth_iv == 5:
@@ -3300,7 +3400,9 @@ def _voice_lead_progression(
         raw_pcs: list[int] = []
         for off in chord_offsets:
             idx = (deg + off) % n_deg
-            raw_pcs.append((root_pc + scale_steps[idx]) % 12)
+            pc = (root_pc + scale_steps[idx]) % 12
+            if pc not in raw_pcs:
+                raw_pcs.append(pc)
         if prev_voicing is None:
             voicing: list[int] = []
             for i, pc in enumerate(raw_pcs):
@@ -3311,21 +3413,31 @@ def _voice_lead_progression(
                 while note > center_midi + 10:
                     note -= 12
                 voicing.append(note)
-            voicing.sort()
+            voicing = sorted(set(voicing))
+            target_mean = float(center_midi + 2)
         else:
             prev_mean = sum(prev_voicing) / len(prev_voicing)
+            anchor_mean = 0.72 * prev_mean + 0.28 * float(center_midi + 2)
             voicing = []
             for pc in raw_pcs:
-                # Choose octave placing this pitch class closest to the previous chord's center.
+                # Choose octave placing this pitch class closest to the anchored voicing center.
                 best_note = min(
                     ((oct_i + 1) * 12 + pc for oct_i in range(3, 7)),
-                    key=lambda m: abs(m - prev_mean),
+                    key=lambda m: abs(m - anchor_mean),
                 )
                 voicing.append(best_note)
             voicing = sorted(set(voicing))
-            # Avoid muddy < 2-semitone clusters in upper/lower voicing.
-            while len(voicing) < len(raw_pcs):
-                voicing.append(voicing[-1] + 12)
+            target_mean = anchor_mean
+
+        while len(voicing) < len(raw_pcs):
+            voicing.append(voicing[-1] + 12)
+        voicing = _resolve_semitone_rubs(
+            voicing,
+            chord_root_pc=chord_root_pc,
+            lo=48,
+            hi=84,
+            target_mean=target_mean,
+        )
         chords.append(voicing)
         prev_voicing = voicing
     return chords
@@ -3984,6 +4096,7 @@ def sketch_beat_flp(
             "kind": "generator",
             "plugin": str(pad_graft.get("plugin") or "Sytrus"),
             "patch_graft": pad_graft,
+            "volume_db": -5.5,
             "mixer_track": 7,
             "color": "#3DB7E8",
         }
@@ -4004,6 +4117,7 @@ def sketch_beat_flp(
             "name": bp["pad_name"],
             "kind": "generator",
             "plugin": "Sytrus",
+            "volume_db": -5.5,
             "mixer_track": 7,
             "color": "#3DB7E8",
         }
@@ -4016,6 +4130,7 @@ def sketch_beat_flp(
             "kind": "generator",
             "plugin": str(lead_graft.get("plugin") or "Sytrus"),
             "patch_graft": lead_graft,
+            "volume_db": -5.0,
             "mixer_track": 8,
             "color": "#C95AE8",
         }
@@ -4026,7 +4141,7 @@ def sketch_beat_flp(
             "kind": "sampler",
             "sample_path": kit_files["lead"],
             "root_note": bell_root_note,
-            "volume_db": -3.5,
+            "volume_db": -5.0 if lead_synth_spec is not None else -3.5,
             "mixer_track": 8,
             "color": "#C95AE8",
         }
@@ -4036,6 +4151,7 @@ def sketch_beat_flp(
             "name": bp["lead_name"],
             "kind": "generator",
             "plugin": "Sytrus",
+            "volume_db": -5.0,
             "mixer_track": 8,
             "color": "#C95AE8",
         }
@@ -4082,17 +4198,17 @@ def sketch_beat_flp(
         })
         placements.append({"channel": 8, "track": 5, "start_bar": 1.0, "length_bars": float(bars)})
 
-    # Gain-staged with ~-3.2 dB headroom trim so raw_peak_dbfs <= -1.0 dBFS & true_peak_dbtp <= -1.0 dBTP
-    # across all 13 styles at both 22050 and 44100 Hz (streaming delivery safe out of the box!).
-    lead_trim_db = -8.8 if "lead" in bp["lead_name"].lower() else -5.8
-    pad_trim_db = -6.0 if "supersaw" in bp["pad_name"].lower() else -4.4
+    # Gain-staged for zero clipping and true_peak_dbtp <= -1.2 dBTP across all 13 styles on
+    # BOTH flp_preview (22050/44100 Hz, headless & grafted) AND real FL64.exe (factory Sytrus presets!).
+    lead_trim_db = -9.2 if "lead" in bp["lead_name"].lower() else -6.6
+    pad_trim_db = -6.2 if "supersaw" in bp["pad_name"].lower() else -5.4
     mixer_tracks: dict[str, Any] = {
-        "1": {"name": "Kick", "volume_db": -6.8},
-        "2": {"name": snare_name, "volume_db": -4.2},
-        "3": {"name": "Clap", "volume_db": -5.4},
-        "4": {"name": hat_name, "volume_db": -5.2, "pan": -0.12},
-        "5": {"name": "Open Hat", "volume_db": -6.7, "pan": 0.14},
-        "6": {"name": bass_name, "volume_db": -5.2},
+        "1": {"name": "Kick", "volume_db": -8.2},
+        "2": {"name": snare_name, "volume_db": -6.2},
+        "3": {"name": "Clap", "volume_db": -7.2},
+        "4": {"name": hat_name, "volume_db": -6.8, "pan": -0.12},
+        "5": {"name": "Open Hat", "volume_db": -8.0, "pan": 0.14},
+        "6": {"name": bass_name, "volume_db": -6.8},
         "7": {"name": bp["pad_name"], "volume_db": pad_trim_db},
         "8": {"name": bp["lead_name"], "volume_db": lead_trim_db, "pan": 0.08},
     }

@@ -9,6 +9,7 @@ Pure Python standard library only. Never imports heavy audio/DSP libraries and n
 
 from __future__ import annotations
 
+import itertools
 import re
 from typing import Any
 
@@ -87,21 +88,21 @@ CHORDS: dict[str, list[int]] = {
 }
 
 CHORD_QUALITY_ALIASES: dict[str, str] = {
-    "": "maj", "maj": "maj", "M": "maj", "Δ": "maj",
-    "m": "min", "min": "min", "-": "min",
-    "dim": "dim", "°": "dim", "o": "dim",
+    "": "maj", "maj": "maj", "major": "maj", "M": "maj", "Δ": "maj",
+    "m": "min", "min": "min", "minor": "min", "-": "min",
+    "dim": "dim", "diminished": "dim", "°": "dim", "o": "dim",
     "dim7": "dim7", "°7": "dim7", "o7": "dim7",
     "m7b5": "m7b5", "min7b5": "m7b5", "ø": "m7b5", "ø7": "m7b5", "-7b5": "m7b5",
-    "aug": "aug", "+": "aug",
+    "aug": "aug", "augmented": "aug", "+": "aug",
     "sus2": "sus2", "2": "sus2",
     "sus4": "sus4", "sus": "sus4",
     "7sus4": "7sus4", "7sus": "7sus4",
     "9sus4": "9sus4", "9sus": "9sus4",
-    "maj7": "maj7", "M7": "maj7", "Δ7": "maj7",
-    "m7": "min7", "min7": "min7", "-7": "min7",
+    "maj7": "maj7", "major7": "maj7", "M7": "maj7", "Δ7": "maj7",
+    "m7": "min7", "min7": "min7", "minor7": "min7", "-7": "min7",
     "mMaj7": "mMaj7", "mmaj7": "mMaj7", "minmaj7": "mMaj7", "minMaj7": "mMaj7",
     "mM7": "mMaj7", "-maj7": "mMaj7", "mΔ7": "mMaj7",
-    "7": "7", "dom7": "7",
+    "7": "7", "dom7": "7", "dominant7": "7",
     "7alt": "7alt", "alt": "7alt", "7#9b13": "7alt", "7b9#5": "7alt",
     "7b9": "7b9", "7#9": "7#9",
     "7#11": "7#11", "dom7#11": "7#11", "lyd7": "7#11", "7+11": "7#11",
@@ -111,8 +112,8 @@ CHORD_QUALITY_ALIASES: dict[str, str] = {
     "7b5": "7b5",
     "7b13": "7b13",
     "9": "9", "dom9": "9",
-    "m9": "min9", "min9": "min9", "-9": "min9",
-    "maj9": "maj9", "M9": "maj9", "Δ9": "maj9",
+    "m9": "min9", "min9": "min9", "minor9": "min9", "-9": "min9",
+    "maj9": "maj9", "major9": "maj9", "M9": "maj9", "Δ9": "maj9",
     "add9": "add9", "add2": "add9",
     "madd9": "madd9", "minadd9": "madd9", "m(add9)": "madd9",
     "6": "6", "maj6": "6",
@@ -324,7 +325,107 @@ def _place_bass_below(bass_pc: int, upper_lowest: int, *, bass_octave: int | Non
     return max(0, min(127, cand))
 
 
-def _apply_voicing_transform(notes: list[int], voicing: str, *, root_pc: int, bass_pc: int) -> list[int]:
+def _voicing_clash_penalty(
+    notes: list[int],
+    *,
+    root_pc: int,
+    intervals: list[int] | tuple[int, ...] = (),
+) -> float:
+    """Penalize semitone rubs across the full voicing register and inverted #9/M3 or 13/b7 clashes."""
+    if len(notes) < 2:
+        return 0.0
+    pen = 0.0
+    for a, b in zip(notes, notes[1:]):
+        if (b - a) == 1:
+            pen += 6.5 if a < 55 else 5.0
+
+    iv_set = set(intervals)
+    # 7#9 / 7#9#11: #9 (+15 -> pc +3) must sit strictly above M3 (+4), never below as A#3-B3.
+    if 4 in iv_set and 15 in iv_set:
+        m3_pc = (root_pc + 4) % 12
+        s9_pc = (root_pc + 3) % 12
+        m3_notes = [m for m in notes if (m % 12) == m3_pc]
+        s9_notes = [m for m in notes if (m % 12) == s9_pc]
+        if m3_notes and s9_notes and min(s9_notes) < max(m3_notes):
+            pen += 14.0
+
+    # 13 / min13 / 13b9: 13th (+21 -> pc +9) must sit strictly above b7 (+10), never rubbing D4-Eb4.
+    if 10 in iv_set and 21 in iv_set:
+        b7_pc = (root_pc + 10) % 12
+        t13_pc = (root_pc + 9) % 12
+        b7_notes = [m for m in notes if (m % 12) == b7_pc]
+        t13_notes = [m for m in notes if (m % 12) == t13_pc]
+        if b7_notes and t13_notes and min(t13_notes) < max(b7_notes):
+            rub_below = any((b7 - t13) == 1 for b7 in b7_notes for t13 in t13_notes)
+            pen += 14.0 if rub_below else 6.0
+    return pen
+
+
+def _build_quartal_voicing(upper: list[int]) -> list[int]:
+    """Arrange `upper` chord tones into a chord-faithful quartal/fourth-heavy voicing."""
+    if len(upper) <= 1:
+        return list(upper)
+    anchor = upper[0]
+    unique_pcs = list(dict.fromkeys(m % 12 for m in upper))
+    # Pure quartal pitch-class sets (already stacked P4s) stay exact 0, +5, +10, (+15).
+    if len(unique_pcs) >= 3 and all(
+        ((unique_pcs[i + 1] - unique_pcs[i]) % 12) == 5 for i in range(len(unique_pcs) - 1)
+    ):
+        return [min(108, anchor + 5 * i) for i in range(len(unique_pcs))]
+
+    anchor_pc = anchor % 12
+    rest_pcs = [pc for pc in unique_pcs if pc != anchor_pc]
+    if not rest_pcs:
+        return [anchor]
+
+    iv_scores = {5: 0.0, 6: 0.6, 7: 0.8, 4: 1.4, 8: 2.0, 3: 2.2, 9: 2.8, 2: 4.5, 10: 4.5, 11: 5.5, 1: 12.0}
+    best_voicing: list[int] | None = None
+    best_cost = 1e9
+    if len(rest_pcs) <= 6:
+        for perm in itertools.permutations(rest_pcs):
+            cur = [anchor]
+            valid = True
+            for pc in perm:
+                delta = (pc - cur[-1]) % 12
+                if delta == 0:
+                    delta = 12
+                elif delta <= 2:
+                    delta += 12
+                nxt = cur[-1] + delta
+                if nxt > 108:
+                    valid = False
+                    break
+                cur.append(nxt)
+            if not valid:
+                continue
+            diffs = [b - a for a, b in zip(cur, cur[1:])]
+            cost = (
+                sum(iv_scores.get(d, 5.0 + 0.4 * max(0, d - 12)) for d in diffs)
+                + 0.08 * (cur[-1] - cur[0])
+            )
+            if cost < best_cost:
+                best_cost = cost
+                best_voicing = cur
+    if best_voicing is not None:
+        return best_voicing
+
+    cur = [anchor]
+    for pc in rest_pcs:
+        delta = (pc - cur[-1]) % 12
+        if delta <= 2:
+            delta += 12
+        cur.append(min(108, cur[-1] + delta))
+    return sorted(set(cur))
+
+
+def _apply_voicing_transform(
+    notes: list[int],
+    voicing: str,
+    *,
+    root_pc: int,
+    bass_pc: int,
+    intervals: list[int] | tuple[int, ...] = (),
+) -> list[int]:
     """Shape an ascending MIDI note list according to a voicing style while preserving bass pitch class."""
     v = str(voicing or "close").strip().lower().replace("-", "_").replace(" ", "_")
     if v in ("close", "standard") or len(notes) < 2:
@@ -349,20 +450,48 @@ def _apply_voicing_transform(notes: list[int], voicing: str, *, root_pc: int, ba
             upper.append(max(0, drop_val))
             upper.sort()
     elif v in ("open", "film", "cinematic"):
-        # Wide cinematic spread: anchor bass 1 octave lower, lift inner voices for rich open resonance.
+        # Wide cinematic spread: anchor bass 1 octave lower and lift an inner voice without creating
+        # top/middle semitone rubs (e.g. Am9/E B5-C6 or G7#9 A#5-B5).
         if has_slash:
             bass_note = max(28, bass_note - 12) if bass_note >= 44 else bass_note
             if len(upper) >= 3:
-                upper[1] = min(108, upper[1] + 12)
-                upper.sort()
+                best_u: list[int] | None = None
+                best_score = 1e9
+                for idx_l in range(1, max(2, len(upper) - 1)):
+                    cand_u = list(upper)
+                    cand_u[idx_l] = min(108, cand_u[idx_l] + 12)
+                    cand_u = sorted(set(cand_u))
+                    if len(cand_u) != len(upper):
+                        continue
+                    pen = _voicing_clash_penalty([bass_note, *cand_u], root_pc=root_pc, intervals=intervals)
+                    sc = pen + 0.05 * idx_l + 0.01 * (cand_u[-1] - cand_u[0])
+                    if sc < best_score:
+                        best_score = sc
+                        best_u = cand_u
+                if best_u is not None:
+                    upper = best_u
         else:
             anchor = max(28, upper[0] - 12) if upper[0] >= 44 else upper[0]
             rest = list(upper[1:])
             if len(rest) >= 2:
-                rest[0] = min(108, rest[0] + 12)
-            upper = sorted({anchor, *rest})
+                best_u = None
+                best_score = 1e9
+                for idx_l in range(0, max(1, len(rest) - 1)):
+                    cand_r = list(rest)
+                    cand_r[idx_l] = min(108, cand_r[idx_l] + 12)
+                    cand_u = sorted({anchor, *cand_r})
+                    if len(cand_u) != len(upper):
+                        continue
+                    pen = _voicing_clash_penalty(cand_u, root_pc=root_pc, intervals=intervals)
+                    sc = pen + 0.05 * idx_l + 0.01 * (cand_u[-1] - cand_u[0])
+                    if sc < best_score:
+                        best_score = sc
+                        best_u = cand_u
+                upper = best_u if best_u is not None else sorted({anchor, *rest})
+            else:
+                upper = sorted({anchor, *rest})
     elif v in ("neo_soul", "jazz"):
-        # Lush extended shell + close upper cluster (drop redundant 5th on 6-note chords, avoid low m2 mud).
+        # Lush extended shell + clean upper voicing (drop redundant 5th on 6-note chords, avoid semitone rubs).
         if not has_slash and len(upper) >= 4:
             bass_anchor = max(36, upper[0] - 12) if upper[0] >= 52 else upper[0]
             fifth_pc = (root_pc + 7) % 12
@@ -373,14 +502,15 @@ def _apply_voicing_transform(notes: list[int], voicing: str, *, root_pc: int, ba
         elif has_slash and len(upper) >= 5:
             fifth_pc = (root_pc + 7) % 12
             upper = [m for m in upper if (m % 12) != fifth_pc] or upper
-        # Lift any muddy low minor-2nd rub below MIDI 55
-        if len(upper) >= 2 and upper[1] - upper[0] == 1 and upper[0] < 55:
-            upper[1] = min(108, upper[1] + 12)
-            upper.sort()
+        # Lift any colliding minor-2nd rub across the voicing register.
+        for _ in range(4):
+            rub_i = next((i for i in range(len(upper) - 1) if upper[i + 1] - upper[i] == 1), None)
+            if rub_i is None:
+                break
+            upper[rub_i + 1] = min(108, upper[rub_i + 1] + 12)
+            upper = sorted(set(upper))
     elif v == "quartal":
-        # Stack perfect 4ths (0, +5, +10, +15) above upper structure anchor.
-        anchor = upper[0]
-        upper = [min(108, anchor + iv) for iv in (0, 5, 10, 15)]
+        upper = _build_quartal_voicing(upper)
     else:
         raise ValueError(f"unknown voicing style: {voicing!r}; valid: {', '.join(VOICING_STYLES)}")
 
@@ -446,7 +576,7 @@ def chord_notes(
     else:
         raw_notes = upper
 
-    return _apply_voicing_transform(raw_notes, voicing, root_pc=root_pc, bass_pc=bass_pc)
+    return _apply_voicing_transform(raw_notes, voicing, root_pc=root_pc, bass_pc=bass_pc, intervals=iv)
 
 
 def build_chord(
@@ -710,7 +840,7 @@ def _enrich_chord_for_style(ch: dict[str, Any], style: str) -> dict[str, Any]:
             "min": "madd9",
         }.get(q, q)
     else:  # quartal
-        upgrade = "quartal" if q in ("maj", "min", "min7", "sus4", "7sus4") else q
+        upgrade = "quartal" if q in ("sus4", "7sus4") else q
     if upgrade == q:
         return ch
     return {**ch, "quality": upgrade, "intervals": CHORDS[upgrade][:]}
@@ -758,7 +888,11 @@ def voice_lead_progression(
                 notes = [b_midi, *notes]
             if eff_style in ("open", "film", "cinematic", "drop2", "quartal"):
                 notes = _apply_voicing_transform(
-                    notes, eff_style, root_pc=int(ch["root_pc"]), bass_pc=int(ch["bass_pc"]),
+                    notes,
+                    eff_style,
+                    root_pc=int(ch["root_pc"]),
+                    bass_pc=int(ch["bass_pc"]),
+                    intervals=ch["intervals"],
                 )
             voicings.append(notes)
         return voicings
@@ -802,45 +936,72 @@ def voice_lead_progression(
         for start_oct in (36, 48, 60):
             for inv in range(len(upper_pcs)):
                 rotated = upper_pcs[inv:] + upper_pcs[:inv]
-                cand: list[int] = [start_oct + rotated[0]]
+                base_cand: list[int] = [start_oct + rotated[0]]
                 for pc in rotated[1:]:
                     nxt = start_oct + pc
-                    while nxt <= cand[-1]:
+                    while nxt <= base_cand[-1]:
                         nxt += 12
-                    cand.append(nxt)
-                if eff_style == "drop2" and len(cand) >= 4:
-                    cand_drop = list(cand)
+                    base_cand.append(nxt)
+
+                variant_cands: list[list[int]] = []
+                if eff_style == "drop2" and len(base_cand) >= 4:
+                    cand_drop = list(base_cand)
                     dropped = cand_drop.pop(-2) - 12
                     cand_drop.append(dropped)
-                    cand = sorted(cand_drop)
-                elif is_wide and len(cand) >= 3:
-                    # Open cinematic spread: lift middle voice up an octave for lush resonance
-                    cand_open = list(cand)
-                    cand_open[1] += 12
-                    cand = sorted(cand_open)
-
-                if cand[0] < bass_midi + min_clearance or cand[-1] > max_top:
-                    continue
-                centroid = sum(cand) / len(cand)
-                # Penalize muddy low-register minor-2nd rubs below MIDI 55
-                mud_pen = sum(
-                    2.5 for a, b in zip(cand, cand[1:])
-                    if (b - a) == 1 and a < 55
-                )
-                if prev_upper is None:
-                    cost = abs(centroid - upper_center) + mud_pen
+                    variant_cands.append(sorted(cand_drop))
+                elif is_wide and len(base_cand) >= 3:
+                    # Open cinematic spread: test lifting each inner voice so wide voicings stay rub-free.
+                    for lift_i in range(1, max(2, len(base_cand) - 1)):
+                        cand_open = list(base_cand)
+                        cand_open[lift_i] += 12
+                        variant_cands.append(sorted(cand_open))
+                elif eff_style == "quartal":
+                    variant_cands.append(_build_quartal_voicing(base_cand))
+                    variant_cands.append(base_cand)
                 else:
-                    # Reward exact stationary common tones while minimizing voice movement!
-                    ct_bonus = 0.45 * common_tone_count(prev_upper, cand)
-                    cost = (
-                        voice_distance(prev_upper, cand)
-                        - ct_bonus
-                        + 0.14 * abs(centroid - upper_center)
-                        + mud_pen
+                    variant_cands.append(base_cand)
+                    # If the closed inversion still has a clash (e.g. dense 5-note altered voicing),
+                    # also consider lifting a colliding tone +12 for a clean spread upper structure.
+                    if _voicing_clash_penalty([bass_midi, *base_cand], root_pc=root_pc, intervals=ch["intervals"]) > 0.0:
+                        for i_r in range(len(base_cand) - 1):
+                            if base_cand[i_r + 1] - base_cand[i_r] == 1:
+                                for idx_shift in (i_r, i_r + 1):
+                                    c_alt = list(base_cand)
+                                    c_alt[idx_shift] += 12
+                                    variant_cands.append(sorted(c_alt))
+
+                for cand in variant_cands:
+                    if len(set(cand)) != len(upper_pcs):
+                        continue
+                    if cand[0] < bass_midi + min_clearance or cand[-1] > max_top:
+                        continue
+                    centroid = sum(cand) / len(cand)
+                    # Penalize semitone rubs across the full register + inverted #9/M3 or 13/b7 clashes.
+                    mud_pen = _voicing_clash_penalty(
+                        [bass_midi, *cand],
+                        root_pc=root_pc,
+                        intervals=ch["intervals"],
                     )
-                if cost < best_cost:
-                    best_cost = cost
-                    best_upper = cand
+                    if eff_style == "quartal":
+                        # Reward P4 / aug4 / P5 intervals in quartal voice leading.
+                        q_bonus = 0.35 * sum(1 for a, b in zip(cand, cand[1:]) if (b - a) in (5, 6, 7))
+                    else:
+                        q_bonus = 0.0
+                    if prev_upper is None:
+                        cost = abs(centroid - upper_center) + mud_pen - q_bonus
+                    else:
+                        # Reward exact stationary common tones while minimizing voice movement!
+                        ct_bonus = 0.45 * common_tone_count(prev_upper, cand)
+                        cost = (
+                            voice_distance(prev_upper, cand)
+                            - ct_bonus
+                            - q_bonus
+                            + 0.14 * abs(centroid - upper_center)
+                            + mud_pen
+                        )
+                    if cost < best_cost:
+                        best_cost = cost
+                        best_upper = cand
 
         if best_upper is None:
             best_upper = []

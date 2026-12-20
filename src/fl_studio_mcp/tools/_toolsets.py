@@ -205,6 +205,11 @@ _CANONICAL_STEMS: dict[str, str] = {
     "breakbeats": "breakbeat", "stealing": "steal", "stolen": "steal",
     "harvesting": "harvest", "harvested": "harvest",
     "voicings": "voicing", "leases": "lease",
+    "motifs": "motif", "countermelodies": "countermelody",
+    "snapshots": "snapshot", "histories": "history",
+    "diffs": "diff", "diffing": "diff", "diffed": "diff",
+    "comparing": "compare", "compared": "compare",
+    "flps": "flp",
 }
 
 _PROTECTED_TOKENS = frozenset({
@@ -378,6 +383,18 @@ _PRODUCER_SYNONYMS: dict[str, tuple[str, ...]] = {
     "beat lease": ("delivery", "pack", "export", "stem", "midi", "render", "bounce"),
     "lease pack": ("delivery", "pack", "export", "stem", "midi", "render", "bounce"),
     "stems midi": ("delivery", "pack", "export", "stem", "midi", "render", "bounce"),
+    "motif": ("melody", "variation", "compose", "companion", "note", "pattern"),
+    "countermelody": ("melody", "companion", "variation", "compose"),
+    "musical variation": ("compose", "variation", "take", "audition", "motif", "melody"),
+    "motif variation": ("compose", "variation", "take", "audition", "motif", "melody"),
+    "variations audition": ("compose", "variation", "take", "audition", "motif", "melody"),
+    "variation audition": ("compose", "variation", "take", "audition", "motif", "melody"),
+    "plugin variation": ("plugin", "patch", "synth", "preset", "mutate", "variation"),
+    "patch variation": ("plugin", "patch", "synth", "preset", "mutate", "variation"),
+    "flp diff": ("diff", "flp", "compare", "file", "project"),
+    "diff flp": ("diff", "flp", "compare", "file", "project"),
+    "snapshot diff": ("version", "diff", "history", "snapshot"),
+    "history diff": ("version", "diff", "history", "snapshot"),
 }
 
 # Exact query alias boosts (router-action / shorthand aliases -> canonical tool name).
@@ -515,7 +532,107 @@ _EXTRA_LITERAL_TOKENS: dict[str, tuple[str, ...]] = {
         "beat_lease",
         "export_stems_midi",
     ),
+    "gen_compose_variations": (
+        "motif",
+        "musical_variations",
+        "variations_audition",
+        "variation_audition",
+        "offline_audition",
+        "bass_locked",
+        "countermelody",
+        "harmony_pad",
+        "drum_variation",
+    ),
+    "plugin_variations": (
+        "plugin_patch_variations",
+        "patch_variations",
+        "synth_variations",
+        "preset_variations",
+    ),
+    "project_diff_flp": (
+        "flp_diff",
+        "diff_flp",
+        "compare_flp",
+    ),
+    "project_version_diff": (
+        "version_diff",
+        "snapshot_diff",
+        "history_diff",
+    ),
 }
+
+_PLUGIN_VARIATION_CONTEXT_TERMS = frozenset({
+    "plugin", "synth", "preset", "patch", "vst", "fx", "sound",
+    "knob", "param", "parameter", "serum", "vital", "sytrus", "harmor",
+})
+_MUSICAL_VARIATION_CONTEXT_TERMS = frozenset({
+    "motif", "melody", "chord", "bass", "bassline", "drum", "beat",
+    "groove", "pattern", "note", "companion", "countermelody", "harmony",
+    "compose", "musical", "part", "offline",
+})
+_VERSION_DIFF_CONTEXT_TERMS = frozenset({
+    "version", "snapshot", "history", "archived", "revision",
+})
+
+# FL Studio runtime availability metadata surfaced in `fl_search_tools` alongside
+# MCP registration `availability` and `call_now` so models never mistake a
+# `live_fl_required` tool (e.g. `plugin_variations`) for an offline-capable one
+# (e.g. `gen_compose_variations`, `project_diff_flp`).
+_OFFLINE_ONLY_FL_TOOLS = frozenset({
+    "project_render",
+})
+_OFFLINE_AND_LIVE_FL_TOOLS = frozenset({
+    # Offline FLP inspection, diff, compilation, transactions, versions, memory, sync & Style DNA
+    "project_inspect_flp", "project_audit_flp", "project_diff_flp",
+    "project_flp_arrange", "project_flp_build", "project_flp_add_automation",
+    "project_flp_preview", "project_flp_sketch_beat", "project_export_delivery_pack",
+    "project_midi_to_flp", "project_arrange_song",
+    "project_tx_begin", "project_tx_queue", "project_tx_preview", "project_tx_commit",
+    "project_tx_abort", "project_tx_status",
+    "project_versions", "project_version_diff", "project_version_rollback",
+    "project_memory_get", "project_memory_update", "project_style_dna",
+    "project_sync_status", "project_sync_handoff",
+    # Offline & dual-mode musical generators / theory / variations
+    "gen_scale_notes", "gen_chord_notes", "gen_list_scales", "gen_list_chord_qualities",
+    "gen_list_progressions", "gen_list_drum_patterns", "gen_analyze_musical_context",
+    "gen_compose_companion", "gen_compose_variations", "gen_transfer_groove",
+    "gen_emit_arpeggio", "gen_emit_bassline", "gen_emit_chord_progression",
+    "gen_emit_drum_pattern_notes", "gen_emit_melody",
+    # Offline & dual-mode audio DSP, stems, sample library, kits, DnB & voice
+    "audio_analyze", "audio_analyze_reference", "audio_compare_reference", "audio_delivery_check",
+    "audio_extract_groove", "audio_extract_structure", "audio_index_samples",
+    "audio_loudness_report", "audio_musical_critique", "audio_remix_to_flp",
+    "audio_search_samples", "audio_separate_stems", "audio_slice",
+    "audio_synthesize_oneshot", "audio_transcribe_bass", "audio_transcribe_chords",
+    "audio_transcribe_drums", "audio_acapella_match", "audio_build_kit",
+    "audio_list_loopback_devices", "audio_capture_live",
+    "gen_list_dnb_styles", "gen_emit_dnb_groove", "song_to_dnb_flip",
+    "voice_list_devices", "voice_open_gui", "voice_record_and_transcribe", "voice_transcribe_file",
+    # Offline & dual-mode plugin tools (live parameter/patch tools stay `live_fl_required`)
+    "plugin_patch_mine_index", "plugin_patch_mine_search", "plugin_search",
+    "plugin_search_presets", "plugin_design_to_target", "plugin_semantic_map",
+    "plugin_map_controls",
+    # Offline Piano Roll `.fsc` & FL 2026 Script Studio
+    "fl_script_list", "fl_script_generate", "fl_script_install",
+    "piano_roll_export_fsc", "piano_roll_import_fsc", "piano_roll_status",
+    # Offline / dual-mode mixer references & metadata
+    "mixer_match_reference", "mixer_list_chains", "mixer_list_intents",
+    "mix_checkpoint_list", "mix_checkpoint_delete",
+    # Local server meta, discovery, diagnostics, benchmark, console, jobs & takes
+    "fl_ping", "fl_list_toolsets", "fl_search_tools", "fl_enable_toolsets",
+    "fl_setup", "fl_history", "fl_run_benchmark", "fl_session_console",
+    "fl_job_status", "fl_job_list", "fl_job_cancel", "fl_job_result",
+    "fl_take_list", "fl_take_keep",
+})
+
+
+def _fl_availability_for_tool(tool_name: str) -> str:
+    """Return FL runtime requirement: `offline_and_live`, `offline_only`, or `live_fl_required`."""
+    if tool_name in _OFFLINE_ONLY_FL_TOOLS:
+        return "offline_only"
+    if tool_name in _OFFLINE_AND_LIVE_FL_TOOLS:
+        return "offline_and_live"
+    return "live_fl_required"
 
 _STREAMING_DELIVERY_TERMS = frozenset({
     "spotify", "apple", "youtube", "streaming", "delivery", "compliance", "tidal", "broadcast",
@@ -719,12 +836,20 @@ _INTENT_BOOSTS: tuple[tuple[tuple[str, ...], dict[str, float]], ...] = (
     (
         ("compare", "diff"),
         {
-            "project_version_diff": 13.5,
-            "project_diff_flp": 13.0,
+            "project_diff_flp": 13.5,
+            "project_version_diff": 13.0,
             "project_versions": 10.0,
             "audio_compare_reference": 11.5,
             "mix_checkpoint_diff": 9.5,
         },
+    ),
+    (
+        ("flp diff", "diff flp"),
+        {"project_diff_flp": 24.0, "project_version_diff": 8.0},
+    ),
+    (
+        ("version diff", "snapshot diff", "history diff"),
+        {"project_version_diff": 24.0, "project_diff_flp": 8.0},
     ),
     (
         ("version",),
@@ -811,8 +936,12 @@ _INTENT_BOOSTS: tuple[tuple[tuple[str, ...], dict[str, float]], ...] = (
         {"mixer_gain_stage": 14.0, "mixer_balance": 13.5, "mixer_diagnose": 10.0},
     ),
     (
-        ("morph", "variation", "mutate"),
-        {"plugin_patch_morph": 14.0, "plugin_variations": 12.5, "gen_compose_variations": 12.5},
+        ("morph", "mutate"),
+        {"plugin_patch_morph": 15.0, "plugin_variations": 12.5},
+    ),
+    (
+        ("variation",),
+        {"gen_compose_variations": 15.0, "plugin_variations": 13.0, "plugin_patch_morph": 8.0},
     ),
     (
         ("kit", "drum kit"),
@@ -1633,6 +1762,36 @@ class _SearchIndex:
         if "sidechain" in q_match_set:
             intent_boosts["mixer_setup_sidechain"] = intent_boosts.get("mixer_setup_sidechain", 0.0) + 10.0
 
+        # Search 4.0 Round-8 disambiguation:
+        # 1) Musical/motif/melody/audition variations -> gen_compose_variations #1;
+        #    plugin/synth/preset patch variations -> plugin_variations #1.
+        if "variation" in q_match_set:
+            has_plugin_var_ctx = bool(q_match_set & _PLUGIN_VARIATION_CONTEXT_TERMS)
+            has_musical_var_ctx = bool(q_match_set & _MUSICAL_VARIATION_CONTEXT_TERMS)
+            if has_plugin_var_ctx and not has_musical_var_ctx:
+                if "morph" not in q_match_set:
+                    intent_boosts["plugin_variations"] = intent_boosts.get("plugin_variations", 0.0) + 28.0
+                    intent_boosts["plugin_patch_morph"] = intent_boosts.get("plugin_patch_morph", 0.0) + 6.0
+            else:
+                intent_boosts["gen_compose_variations"] = intent_boosts.get("gen_compose_variations", 0.0) + 30.0
+                if "audition" in q_match_set:
+                    intent_boosts["plugin_variations"] = intent_boosts.get("plugin_variations", 0.0) + 8.0
+
+        # 2) Direct FLP file diff/compare -> project_diff_flp #1;
+        #    version/snapshot/history diff -> project_version_diff #1.
+        if q_match_set & {"diff", "compare"}:
+            has_version_diff_ctx = bool(q_match_set & _VERSION_DIFF_CONTEXT_TERMS)
+            has_checkpoint_ctx = bool(q_match_set & {"checkpoint", "mix", "mixer"})
+            has_reference_ctx = "reference" in q_match_set
+            if has_version_diff_ctx and not has_checkpoint_ctx:
+                intent_boosts["project_version_diff"] = intent_boosts.get("project_version_diff", 0.0) + 28.0
+            elif (
+                ("flp" in q_match_set or "file" in q_match_set)
+                and not has_checkpoint_ctx
+                and not has_reference_ctx
+            ):
+                intent_boosts["project_diff_flp"] = intent_boosts.get("project_diff_flp", 0.0) + 32.0
+
         has_auto_intent = bool(q_match_set & _AUTOMATION_EXEMPT_TERMS)
         has_meta_intent = bool(q_match_set & _META_EXEMPT_TERMS)
 
@@ -1867,6 +2026,7 @@ def register(mcp: MCPServer, *, journal: ActionJournal | None = None) -> None:
             else:
                 availability = "unloaded"
                 call_now = None
+            fl_availability = _fl_availability_for_tool(spec.name)
             row: dict[str, Any] = {
                 "name": spec.name,
                 "group": spec.group,
@@ -1875,6 +2035,7 @@ def register(mcp: MCPServer, *, journal: ActionJournal | None = None) -> None:
                 "flat_enabled": flat_enabled,
                 "callable_via_router": callable_via_router,
                 "availability": availability,
+                "fl_availability": fl_availability,
                 "read_only": bool(spec.annotations.read_only_hint),
                 "destructive": bool(spec.annotations.destructive_hint),
                 "summary": spec.summary,

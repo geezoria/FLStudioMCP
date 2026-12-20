@@ -44,8 +44,9 @@ MAX_FRAMES = int(MAX_DURATION_SEC * MAX_SAMPLE_RATE)
 
 KINDS: tuple[str, ...] = (
     "808", "kick", "snare", "clap", "hihat", "open_hat", "crash", "riser", "downlifter", "impact",
-    "log_drum", "shaker", "cowbell",
+    "log_drum", "shaker", "cowbell", "rimshot",
 )
+ONE_SHOT_KINDS: tuple[str, ...] = KINDS
 KICK_STYLES: tuple[str, ...] = (
     "trap", "house", "dnb", "boom_bap", "amapiano", "uk_garage", "melodic_techno", "phonk",
 )
@@ -82,6 +83,12 @@ _KIND_ALIASES = {
     "808_cowbell": "cowbell",
     "phonk_cowbell": "cowbell",
     "memphis_cowbell": "cowbell",
+    "rim": "rimshot",
+    "rim_shot": "rimshot",
+    "cross_stick": "rimshot",
+    "sidestick": "rimshot",
+    "side_stick": "rimshot",
+    "wood_rim": "rimshot",
 }
 
 # Kick styles: pitch sweep start multiple, sweep time constant (s), body decay as a
@@ -1468,6 +1475,71 @@ def synthesize_cowbell(
     )
 
 
+def synthesize_rimshot(
+    output_path: str | os.PathLike[str],
+    *,
+    duration_sec: float = 0.14,
+    brightness: float = 0.70,
+    tone_hz: float = 1250.0,
+    sample_rate: int = 44100,
+    overwrite: bool = False,
+) -> dict[str, Any]:
+    """Render an authentic woody rimshot one-shot: crisp rim-click transient + resonant 900–1800 Hz shell body.
+
+    Mono-tight and phase-clean for Amapiano, Afrobeats, UKG, and acoustic pocket percussion.
+    """
+    np = _np()
+    sr = _sample_rate(sample_rate)
+    duration = _num("duration_sec", duration_sec, 0.03, 2.0)
+    brightness = _unit("brightness", brightness)
+    tone = _num("tone_hz", tone_hz, 400.0, 3000.0)
+    path = _prepare_output(output_path, overwrite)
+
+    t = _time_axis(duration, sr)
+    n = len(t)
+    tau_scale = min(1.8, max(0.5, duration / 0.14))
+
+    # Resonant wooden rim & shell modes centered cleanly in the 900-1800 Hz pocket
+    f_rim = max(600.0, min(2600.0, tone * (0.86 + 0.28 * brightness)))
+    f_rim2 = min(0.42 * sr, f_rim * 1.36)
+    f_shell = max(180.0, f_rim * 0.34)
+    rim_drop = 2.0 ** (2.5 * np.exp(-t / 0.004) / 12.0)
+
+    rim_body = (
+        1.00 * np.sin(_phase_from_freq(f_rim * rim_drop, sr)) * np.exp(-t / (0.015 * tau_scale))
+        + 0.55 * np.sin(_phase_from_freq(f_rim2 * rim_drop, sr)) * np.exp(-t / (0.011 * tau_scale))
+        + 0.35 * np.sin(_phase_from_freq(f_shell * rim_drop, sr)) * np.exp(-t / (0.019 * tau_scale))
+    )
+
+    # Crisp woody stick-on-rim click transient (1-4 ms)
+    rng = np.random.default_rng(0x8135)
+    click_lo = 1800.0 + 900.0 * brightness
+    click_hi = min(0.44 * sr, 5200.0 + 3800.0 * brightness)
+    click = _fft_filter(rng.standard_normal(n), sr, hp=click_lo, lp=click_hi, order=2)
+    click /= max(1e-9, float(np.max(np.abs(click[: int(0.01 * sr) + 1]))))
+    click_sig = (0.70 + 0.35 * brightness) * click * np.exp(-t / 0.0022)
+
+    # Tight dry woody shell resonance air (no splashy wide snare tail)
+    air = _fft_filter(
+        rng.standard_normal(n),
+        sr,
+        hp=950.0,
+        lp=min(0.43 * sr, 2400.0 + 2600.0 * brightness),
+        order=2,
+    )
+    air /= max(1e-9, float(np.max(np.abs(air))))
+    air_sig = 0.22 * air * np.exp(-t / (0.018 * tau_scale))
+
+    atk = 1.0 - np.exp(-t / 0.00025)
+    x = _soft_clip((0.62 * (rim_body / 1.9) + click_sig + air_sig) * atk, 2.2)
+
+    return _render(
+        "rimshot", path, x, sr, overwrite, dc_hz=45.0, fade_in_ms=0.2,
+        fade_out_ms=min(10.0, 100.0 * duration),
+        extra={"fundamental_hz": round(f_rim, 3), "brightness": brightness, "tone_hz": tone},
+    )
+
+
 _GENERATORS: dict[str, Any] = {
     "808": synthesize_808,
     "kick": synthesize_kick,
@@ -1482,12 +1554,13 @@ _GENERATORS: dict[str, Any] = {
     "log_drum": synthesize_log_drum,
     "shaker": synthesize_shaker,
     "cowbell": synthesize_cowbell,
+    "rimshot": synthesize_rimshot,
 }
 
 
 def synthesize_one_shot(kind: str, output_path: str | os.PathLike[str], **kwargs: Any
                         ) -> dict[str, Any]:
-    """Render one one-shot (`808`, `kick`, `snare`, `clap`, `hihat`, `open_hat`, `crash`, `riser`, `downlifter`, `impact`, `log_drum`, `shaker`, `cowbell`).
+    """Render one one-shot (`808`, `kick`, `snare`, `clap`, `hihat`, `open_hat`, `crash`, `riser`, `downlifter`, `impact`, `log_drum`, `shaker`, `cowbell`, `rimshot`).
 
     Keyword arguments go to the matching `synthesize_*` function.
     """

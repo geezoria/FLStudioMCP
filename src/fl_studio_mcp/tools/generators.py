@@ -998,6 +998,7 @@ def _generate_compose_variations_explicit_key(
     key: str | None,
     scale: str | None,
     beats_per_bar: float = 4.0,
+    bass_notes: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Generate compose variations honoring an explicit `key`/`scale` even when `source_notes` are given."""
     from .. import compose_context, variations
@@ -1023,7 +1024,7 @@ def _generate_compose_variations_explicit_key(
             raise ValueError(f"kick_notes exceeds maximum of {max_input_notes} notes (got {len(kick_notes)})")
 
     inferred_ctx = compose_context.analyze_musical_context(
-        source_notes, bars=bars, beats_per_bar=beats_per_bar,
+        source_notes, bars=bars, beats_per_bar=beats_per_bar, bass_notes=bass_notes,
     )
     inferred_key = inferred_ctx.get("key") or {"root": "C", "root_pc": 0, "scale": "minor", "confidence": 0.0}
     inferred_label = f"{inferred_key.get('root', 'C')} {inferred_key.get('scale', 'minor')}"
@@ -1361,12 +1362,28 @@ def register(tools: ToolRegistrar) -> None:
         Supports `(root, quality)` pairs as well as full slash/extended chord symbols (`C/G`,
         `Dm7/F`, `Fmaj7/A`, `Am9/E`, `G13/B`, `7#11`, `6/9`, `quartal`). Pure Python.
         """
-        if quality is None or ("/" in root and quality == "maj"):
-            return {"notes": music_theory.chord_notes(root, None, inversion=inversion, voicing=voicing)}
-        root_midi = _parse_root(root)
+        raw_root = str(root).strip()
+        pitch_m = re.fullmatch(r"([A-Ga-g])([#b♯♭]?)(-?\d+)?", raw_root)
+        is_plain_pitch_with_oct = bool(
+            pitch_m is not None and pitch_m.group(3) is not None and -1 <= int(pitch_m.group(3)) <= 9
+        )
+        is_bare_pitch = bool(pitch_m is not None and pitch_m.group(3) is None)
+        if quality is None:
+            try:
+                return {"notes": music_theory.chord_notes(raw_root, None, inversion=inversion, voicing=voicing)}
+            except ValueError:
+                if is_plain_pitch_with_oct:
+                    root_midi = _parse_root(raw_root)
+                    if voicing == "close":
+                        return {"notes": _chord_midi(root_midi, "maj", inversion)}
+                    return {"notes": music_theory.chord_notes(raw_root, "maj", inversion=inversion, voicing=voicing)}
+                raise
+        if quality == "maj" and not is_plain_pitch_with_oct and not is_bare_pitch:
+            return {"notes": music_theory.chord_notes(raw_root, None, inversion=inversion, voicing=voicing)}
+        root_midi = _parse_root(raw_root)
         if voicing == "close":
             return {"notes": _chord_midi(root_midi, quality, inversion)}
-        return {"notes": music_theory.chord_notes(root, quality, inversion=inversion, voicing=voicing)}
+        return {"notes": music_theory.chord_notes(raw_root, quality, inversion=inversion, voicing=voicing)}
 
     @tools.read("Preview Scale Notes")
     def gen_scale_notes(
@@ -2962,7 +2979,7 @@ def register(tools: ToolRegistrar) -> None:
         pattern_val: int | None,
         source_channel_val: int | None,
         prefer_drums: bool = False,
-    ) -> tuple[list[dict[str, Any]], float, float, dict[str, Any]]:
+    ) -> tuple[list[dict[str, Any]], float, float, dict[str, Any], list[dict[str, Any]]]:
         from ..compose_context import extract_flp_source_notes
 
         eff_pat = pattern_index_val if pattern_index_val is not None else pattern_val
@@ -2986,7 +3003,10 @@ def register(tools: ToolRegistrar) -> None:
             "tempo": ext["tempo"],
             "ppq": ext["ppq"],
         }
-        return ext["notes"], float(ext["beats_per_bar"]), float(ext["tempo"]), meta
+        if ext.get("bass_channel") is not None:
+            meta["bass_channel"] = ext["bass_channel"]
+            meta["bass_channel_name"] = ext.get("bass_channel_name")
+        return ext["notes"], float(ext["beats_per_bar"]), float(ext["tempo"]), meta, list(ext.get("bass_notes") or ())
 
     @tools.write("Compose Project-Aware Companion Part", destructive=True)
     def gen_compose_companion(
@@ -3072,15 +3092,17 @@ def register(tools: ToolRegistrar) -> None:
 
         extracted_from_flp: dict[str, Any] | None = None
         extracted_bpb: float | None = None
+        extracted_bass_notes: list[dict[str, Any]] | None = None
         src = source_notes
         if src is None and flp_path is not None:
-            src, extracted_bpb, _extracted_bpm, extracted_from_flp = _extract_flp_notes_for_tool(
+            src, extracted_bpb, _extracted_bpm, extracted_from_flp, raw_bass = _extract_flp_notes_for_tool(
                 flp_path,
                 pattern_index_val=pattern_index,
                 pattern_val=pattern,
                 source_channel_val=source_channel,
                 prefer_drums=(role == "drum_variation" and source_channel is None),
             )
+            extracted_bass_notes = raw_bass or None
         elif src is None:
             res = stage_and_run(
                 [{"action": "export_only"}],
@@ -3114,7 +3136,13 @@ def register(tools: ToolRegistrar) -> None:
                 return lres
             leads = (lres.get("state") or {}).get("notes") or []
 
-        ctx = analyze_musical_context(src, bars=bars, beats_per_bar=eff_bpb, lead_notes=leads)
+        ctx = analyze_musical_context(
+            src,
+            bars=bars,
+            beats_per_bar=eff_bpb,
+            lead_notes=leads,
+            bass_notes=extracted_bass_notes,
+        )
         eff_kicks = (
             normalize_notes(kicks, beats_per_bar=eff_bpb, include_slides=True)
             if (is_odd_meter and kicks is not None)
@@ -3248,7 +3276,7 @@ def register(tools: ToolRegistrar) -> None:
         extracted_bpb: float | None = None
         src = source_notes
         if src is None and flp_path is not None:
-            src, extracted_bpb, _extracted_bpm, extracted_from_flp = _extract_flp_notes_for_tool(
+            src, extracted_bpb, _extracted_bpm, extracted_from_flp, _raw_bass = _extract_flp_notes_for_tool(
                 flp_path,
                 pattern_index_val=pattern_index,
                 pattern_val=pattern,
@@ -3417,15 +3445,17 @@ def register(tools: ToolRegistrar) -> None:
         extracted_from_flp: dict[str, Any] | None = None
         extracted_bpb: float | None = None
         extracted_bpm: float | None = None
+        extracted_bass_notes: list[dict[str, Any]] | None = None
         src = source_notes
         if src is None and flp_path is not None:
-            src, extracted_bpb, extracted_bpm, extracted_from_flp = _extract_flp_notes_for_tool(
+            src, extracted_bpb, extracted_bpm, extracted_from_flp, raw_bass = _extract_flp_notes_for_tool(
                 flp_path,
                 pattern_index_val=pattern_index,
                 pattern_val=pattern,
                 source_channel_val=source_channel,
                 prefer_drums=(role == "drum_variation" and source_channel is None),
             )
+            extracted_bass_notes = raw_bass or None
         elif src is None and source_channel is not None:
             res = stage_and_run(
                 [{"action": "export_only"}],
@@ -3614,7 +3644,14 @@ def register(tools: ToolRegistrar) -> None:
                     key=key,
                     scale=scale,
                     beats_per_bar=eff_bpb,
+                    bass_notes=extracted_bass_notes,
                 )
+            extra_kw: dict[str, Any] = {}
+            if (
+                extracted_bass_notes
+                and getattr(variations.generate_compose_variations, "__module__", None) == variations.__name__
+            ):
+                extra_kw["bass_notes"] = extracted_bass_notes
             return variations.generate_compose_variations(
                 role=role,
                 count=count,
@@ -3632,6 +3669,7 @@ def register(tools: ToolRegistrar) -> None:
                 dry_run=dry_run,
                 key=key,
                 scale=eff_scale,
+                **extra_kw,
             )
 
         offline_fallback = False
