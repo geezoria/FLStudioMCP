@@ -251,18 +251,67 @@ def fit_eq2_bands(current: Any, target: Any = None, *,
     }
 
 
+def _limiter_gain_drive_plan(
+    integrated_lufs: float | None,
+    target_lufs: float,
+    sample_peak_dbfs: float | None,
+    ceiling_db: float,
+    *,
+    current_gain_db: float | None = None,
+    max_step_db: float = 2.5,
+) -> dict[str, Any]:
+    """Compute bounded Fruity Limiter `Gain` (input drive) to converge integrated LUFS safely."""
+    cur_gain = 0.0 if current_gain_db is None else _finite(current_gain_db, "current_limiter_gain_db")
+    if integrated_lufs is None or not math.isfinite(float(integrated_lufs)):
+        return {
+            "gain_db": round(cur_gain, 2), "current_gain_db": round(cur_gain, 2),
+            "gain_change_db": 0.0, "gain_param": "Gain",
+            "predicted_gain_reduction_db": 0.0, "predicted_lufs": None,
+            "loudness_ok": True, "gain_reason": "Audio is silent; leave Fruity Limiter Gain unchanged.",
+        }
+    lufs, gap_lu = float(integrated_lufs), float(target_lufs) - float(integrated_lufs)
+    sp = (float(sample_peak_dbfs) if sample_peak_dbfs is not None and math.isfinite(float(sample_peak_dbfs))
+          else float(ceiling_db))
+    linear_headroom_db = max(0.0, float(ceiling_db) - sp)
+    if abs(gap_lu) < 0.5:
+        step_db = 0.0
+        reason = f"Integrated loudness ({lufs:+.1f} LUFS) is already within 0.5 LU of target ({target_lufs:+.1f} LUFS)."
+    elif gap_lu > 0.0:
+        # Use available clean headroom freely plus up to max_step_db of limiting gain reduction per step.
+        step_db = min(gap_lu, min(12.0, linear_headroom_db + max(float(max_step_db), 2.5)))
+        reason = (f"Mix is {gap_lu:.1f} LU quieter than target ({lufs:+.1f} vs {target_lufs:+.1f} LUFS): "
+                  f"drive Fruity Limiter Gain by {step_db:+.2f} dB into the {ceiling_db:+.2f} dB ceiling.")
+    else:
+        step_db = max(gap_lu, -max(float(max_step_db), 4.0))
+        reason = (f"Mix is {abs(gap_lu):.1f} LU louder than target ({lufs:+.1f} vs {target_lufs:+.1f} LUFS): "
+                  f"reduce Fruity Limiter Gain by {step_db:+.2f} dB.")
+    new_gain = round(max(-12.0, min(12.0, cur_gain + step_db)), 2)
+    gain_change = round(new_gain - cur_gain, 2)
+    predicted_gr = round(max(0.0, (sp + gain_change) - float(ceiling_db)), 2)
+    predicted_lufs = round(lufs + gain_change - 0.35 * predicted_gr, 2)
+    return {
+        "gain_db": new_gain, "current_gain_db": round(cur_gain, 2),
+        "gain_change_db": gain_change, "gain_param": "Gain",
+        "predicted_gain_reduction_db": predicted_gr, "predicted_lufs": predicted_lufs,
+        "loudness_ok": abs(gap_lu) <= 1.0, "gain_reason": reason,
+    }
+
+
 def plan_eq2_limiter_iteration(current_wav: str | os.PathLike, target_wav_or_genre: Any, *,
                                max_step_db: float = 2.5, ceiling_dbtp: float = -1.0,
                                owned_eq_tag: str = "fLMCP EQ2", owned_limiter_tag: str = "fLMCP Limiter",
                                current_bands: Sequence[dict[str, Any]] | None = None,
                                current_limiter_ceiling_db: float | None = None,
+                               current_limiter_gain_db: float | None = None,
                                target_lufs: float | None = None, tolerance_db: float = 0.7,
                                margin_db: float = 0.1, report_fn=None) -> dict[str, Any]:
-    """One closed-loop step: 7-band EQ 2 edits plus a Fruity Limiter ceiling.
+    """One closed-loop step: 7-band EQ 2 edits plus Fruity Limiter ceiling and input Gain drive.
 
     Apply ``eq.edits`` to the EQ 2 instance named ``owned_eq_tag`` and
-    ``limiter.ceiling_db`` to the limiter named ``owned_limiter_tag`` (EQ before
-    the limiter), re-render, and call again until ``converged``.
+    ``limiter.ceiling_db`` / ``limiter.gain_db`` to the limiter named ``owned_limiter_tag``
+    (EQ before the limiter), re-render, and call again until ``converged``. When
+    ``target_wav_or_genre`` is a reference WAV file and ``target_lufs`` is omitted,
+    automatically inherits the reference file's measured BS.1770 ``integrated_lufs``.
     """
     fit_fn = _attr("fit_eq2_bands", fit_eq2_bands)
     genre_fn = _attr("_genre_bands", _genre_bands)
@@ -275,25 +324,72 @@ def plan_eq2_limiter_iteration(current_wav: str | os.PathLike, target_wav_or_gen
     ceiling_dbtp = _finite(ceiling_dbtp, "ceiling_dbtp")
     if not -6.0 <= ceiling_dbtp <= 0.0:
         raise ValueError("ceiling_dbtp must be between -6.0 and 0.0")
+    if target_lufs is not None:
+        target_lufs = _finite(target_lufs, "target_lufs")
+        if not -30.0 <= target_lufs <= -3.0:
+            raise ValueError("target_lufs must be between -30.0 and -3.0")
     if not Path(current_wav).is_file():
         raise ValueError(f"current_wav not found: {current_wav}")
     fit = fit_fn(current_wav, target_wav_or_genre, current_bands=current_bands,
                  max_step_db=max_step_db, tolerance_db=tolerance_db)
     genre = genre_fn(target_wav_or_genre) if isinstance(target_wav_or_genre, str) else None
+    target_lufs_source = "explicit"
     if target_lufs is None:
-        target_lufs = (profiles[target_wav_or_genre.strip().lower()]["integrated_lufs"]
-                       if genre else -14.0)
+        if genre:
+            target_lufs = float(profiles[target_wav_or_genre.strip().lower()]["integrated_lufs"])
+            target_lufs_source = "genre_profile"
+        elif isinstance(target_wav_or_genre, (str, os.PathLike)) and Path(target_wav_or_genre).is_file():
+            try:
+                ref_meas = loud_mod.measure(str(target_wav_or_genre))
+                ref_lufs = ref_meas.get("integrated_lufs") if isinstance(ref_meas, dict) else None
+                if isinstance(ref_lufs, (int, float)) and not isinstance(ref_lufs, bool) and math.isfinite(float(ref_lufs)):
+                    target_lufs = round(float(ref_lufs), 2)
+                    target_lufs_source = "reference_wav"
+                else:
+                    target_lufs = -14.0
+                    target_lufs_source = "default_fallback"
+            except Exception:
+                target_lufs = -14.0
+                target_lufs_source = "default_fallback"
+        elif (
+            isinstance(target_wav_or_genre, dict)
+            and isinstance(target_wav_or_genre.get("integrated_lufs"), (int, float))
+            and not isinstance(target_wav_or_genre.get("integrated_lufs"), bool)
+            and math.isfinite(float(target_wav_or_genre["integrated_lufs"]))
+        ):
+            target_lufs = round(float(target_wav_or_genre["integrated_lufs"]), 2)
+            target_lufs_source = "target_dict"
+        else:
+            target_lufs = -14.0
+            target_lufs_source = "default_fallback"
+
     rep = (report_fn or loud_mod.report)(str(current_wav), target_lufs)
     lim = lim_plan_fn(rep.get("true_peak_dbtp"), rep.get("sample_peak_dbfs"),
                       ceiling_dbtp=ceiling_dbtp, current_ceiling_db=current_limiter_ceiling_db,
                       max_step_db=max_step_db, margin_db=margin_db)
     lufs = rep.get("integrated_lufs")
-    converged = fit["converged"] and lim["true_peak_ok"] and abs(lim["change_db"]) < 0.05
+    gain_plan = _limiter_gain_drive_plan(
+        lufs,
+        target_lufs,
+        rep.get("sample_peak_dbfs"),
+        lim["ceiling_db"],
+        current_gain_db=current_limiter_gain_db,
+        max_step_db=max_step_db,
+    )
+    lim_combined = {**lim, **gain_plan}
+    converged = (
+        fit["converged"]
+        and lim["true_peak_ok"]
+        and abs(lim["change_db"]) < 0.05
+        and abs(gain_plan["gain_change_db"]) < 0.25
+    )
     steps = []
     if fit["edits"]:
         steps.append(f"Apply {len(fit['edits'])} band edit(s) to '{owned_eq_tag}'.")
     if abs(lim["change_db"]) >= 0.05:
         steps.append(f"Set '{owned_limiter_tag}' ceiling to {lim['ceiling_db']:+.2f} dB.")
+    if abs(gain_plan["gain_change_db"]) >= 0.05:
+        steps.append(f"Set '{owned_limiter_tag}' Gain (input drive) to {gain_plan['gain_db']:+.2f} dB.")
     steps.append("Converged: stop iterating." if converged else "Re-render and plan again.")
     return {
         "eq": {"plugin": eq2_plugin, "owned_tag": owned_eq_tag, "edits": fit["edits"],
@@ -302,8 +398,9 @@ def plan_eq2_limiter_iteration(current_wav: str | os.PathLike, target_wav_or_gen
                "rms_error_after_db": fit["rms_error_after_db"], "history_db": fit["history_db"],
                "converged": fit["converged"], "step_limited": fit["step_limited"],
                "delta_db": fit["delta_db"], "centers_hz": fit["centers_hz"], "target": fit["target"]},
-        "limiter": {"plugin": lim_plugin, "owned_tag": owned_limiter_tag, **lim},
+        "limiter": {"plugin": lim_plugin, "owned_tag": owned_limiter_tag, **lim_combined},
         "loudness": {"integrated_lufs": _r(lufs), "target_lufs": target_lufs,
+                     "target_lufs_source": target_lufs_source,
                      "gap_lu": _r(target_lufs - lufs) if lufs is not None else None,
                      "true_peak_dbtp": _r(rep.get("true_peak_dbtp")),
                      "sample_peak_dbfs": _r(rep.get("sample_peak_dbfs")), "flags": rep.get("flags", [])},
@@ -327,12 +424,7 @@ def apply_eq2_plan_live(
     width_readback_tol: float = 0.03,
     save_undo: bool = True,
 ) -> dict[str, Any]:
-    """Apply a Parametric EQ 2 + Limiter plan live, setting shape, freq, level, AND calibrated width.
-
-    Accepts either a full :func:`plan_eq2_limiter_iteration` dict (`{"eq": ..., "limiter": ...}`)
-    or a bare :func:`fit_eq2_bands` dict (`{"edits": ..., "bands": ...}`). Clamps every band's
-    normalized width into ``width_range`` and verifies every parameter write via bridge readback.
-    """
+    """Apply a Parametric EQ 2 + Limiter plan live, setting shape, freq, level, calibrated width, and Limiter Gain."""
     eq2_plugin = _attr("EQ2_PLUGIN", EQ2_PLUGIN)
     lim_plugin = _attr("LIMITER_PLUGIN", LIMITER_PLUGIN)
     pick_slots = _attr("_pick_eq2_limiter_slots", _pick_eq2_limiter_slots)
@@ -353,8 +445,7 @@ def apply_eq2_plan_live(
     limiter_section = plan.get("limiter") if isinstance(plan.get("limiter"), dict) else None
     eq_edits = list(eq_section.get("edits") or [])
     want_limiter = bool(
-        apply_limiter
-        and limiter_section is not None
+        apply_limiter and limiter_section is not None
         and limiter_section.get("ceiling_db") is not None
         and limiter_section.get("intersample_overshoot_db") is not None
     )
@@ -363,45 +454,26 @@ def apply_eq2_plan_live(
     limiter_slots: list[int] = []
     if eq_slot is None or (want_limiter and limiter_slot is None):
         picked = pick_slots(bridge, track)
-        if eq_slot is None:
-            eq_slot = picked["eq_slot"]
-        if limiter_slot is None:
-            limiter_slot = picked["limiter_slot"]
-        eq_slots = picked["eq_slots"]
-        limiter_slots = picked["limiter_slots"]
+        eq_slot = picked["eq_slot"] if eq_slot is None else eq_slot
+        limiter_slot = picked["limiter_slot"] if limiter_slot is None else limiter_slot
+        eq_slots, limiter_slots = picked["eq_slots"], picked["limiter_slots"]
 
-    missing: list[str] = []
-    if eq_edits and eq_slot is None:
-        missing.append(eq2_plugin)
-    if want_limiter and limiter_slot is None:
-        missing.append(lim_plugin)
-
+    missing = ([eq2_plugin] if (eq_edits and eq_slot is None) else []) + (
+        [lim_plugin] if (want_limiter and limiter_slot is None) else []
+    )
     if missing and (not auto_load_plugins or load_effect is None):
         return {
-            "ok": False,
-            "applied": False,
-            "master_track": track,
-            "applied_edits": [],
-            "width_applied": False,
+            "ok": False, "applied": False, "master_track": track, "applied_edits": [], "width_applied": False,
             "error": f"{' and '.join(missing)} not found on mixer track {track}",
             "hint": "Load the plugin(s) (EQ before Limiter) or pass auto_load_plugins=True with load_effect.",
         }
 
     def _order_error(eq_at: int, lim_at: int) -> dict[str, Any]:
         return {
-            "ok": False,
-            "applied": False,
-            "master_track": track,
-            "applied_edits": [],
-            "width_applied": False,
-            "targets": {
-                "eq": {"plugin": eq2_plugin, "slot": eq_at},
-                "limiter": {"plugin": lim_plugin, "slot": lim_at},
-            },
-            "error": (
-                f"{eq2_plugin} (slot {eq_at}) sits after {lim_plugin} (slot {lim_at}) on mixer track {track}; "
-                "EQ edits there would bypass the ceiling, so nothing was written"
-            ),
+            "ok": False, "applied": False, "master_track": track, "applied_edits": [], "width_applied": False,
+            "targets": {"eq": {"plugin": eq2_plugin, "slot": eq_at}, "limiter": {"plugin": lim_plugin, "slot": lim_at}},
+            "error": (f"{eq2_plugin} (slot {eq_at}) sits after {lim_plugin} (slot {lim_at}) on mixer track {track}; "
+                      "EQ edits there would bypass the ceiling, so nothing was written"),
             "hint": f"Move {eq2_plugin} before {lim_plugin} in FL's mixer, then call again.",
         }
 
@@ -418,14 +490,9 @@ def apply_eq2_plan_live(
         new = got.get("loaded") or []
         if not got.get("ok") or len(new) != 1:
             return {
-                "ok": False,
-                "applied": bool(loaded),
-                "master_track": track,
-                "applied_edits": [],
-                "width_applied": False,
-                "loaded": loaded,
+                "ok": False, "applied": bool(loaded), "master_track": track, "applied_edits": [],
+                "width_applied": False, "loaded": loaded, "load": got,
                 "error": f"Could not load {plugin} on mixer track {track}",
-                "load": got,
             }
         loaded.append(plugin)
         if plugin == eq2_plugin:
@@ -435,8 +502,7 @@ def apply_eq2_plan_live(
 
     if eq_edits and eq_slot is not None and limiter_slot is not None and eq_slot > limiter_slot:
         fail = _order_error(eq_slot, limiter_slot)
-        fail["applied"] = bool(loaded)
-        fail["loaded"] = loaded
+        fail.update(applied=bool(loaded), loaded=loaded)
         return fail
 
     warnings: list[str] = []
@@ -467,10 +533,8 @@ def apply_eq2_plan_live(
                 row.update(verified=False, error=str(written.get("error") or "setParamValue failed"))
                 return row
             actual = bridge_call(bridge, "plugins.getParam", **loc, param=pid, target=target_text)
-            row.update(
-                verified=actual.get("verified") is True,
-                value_string=actual.get("value_string", written.get("value_string")),
-            )
+            row.update(verified=actual.get("verified") is True,
+                       value_string=actual.get("value_string", written.get("value_string")))
             if written.get("clamped"):
                 row["clamped"] = True
         except Exception as exc:  # noqa: BLE001
@@ -478,25 +542,12 @@ def apply_eq2_plan_live(
         return row
 
     def _write_norm_param(
-        plugin: str,
-        slot: int,
-        param_name: str,
-        value: float,
-        display: str,
-        band: int | None,
-        *,
-        numeric_verify: bool = False,
-        clamped: bool = False,
-        extra: dict[str, Any] | None = None,
+        plugin: str, slot: int, param_name: str, value: float, display: str, band: int | None,
+        *, numeric_verify: bool = False, clamped: bool = False, extra: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         loc = {"index": track, "slot": slot, "location": "mixer"}
-        row: dict[str, Any] = {
-            "plugin": plugin,
-            "slot": slot,
-            "param": param_name,
-            "target": display,
-            "value": round(float(value), 4),
-        }
+        row: dict[str, Any] = {"plugin": plugin, "slot": slot, "param": param_name,
+                               "target": display, "value": round(float(value), 4)}
         if band is not None:
             row["band"] = band
         if clamped:
@@ -513,8 +564,7 @@ def apply_eq2_plan_live(
                 row.update(verified=False, error=str(written.get("error") or "setParam failed"))
                 return row
             actual = bridge_call(bridge, "plugins.getParam", **loc, param=pid)
-            rb_str = actual.get("value_string", written.get("value_string"))
-            rb_val = actual.get("value")
+            rb_str, rb_val = actual.get("value_string", written.get("value_string")), actual.get("value")
             if numeric_verify:
                 verified = False
                 if isinstance(rb_val, (int, float)) and not isinstance(rb_val, bool) and math.isfinite(rb_val):
@@ -542,47 +592,36 @@ def apply_eq2_plan_live(
         band = int(edit["band"])
         shape = EQ2_SHAPES.get(str(edit.get("shape")))
         if shape:
-            applied_edits.append(
-                _write_norm_param(eq2_plugin, eq_slot, f"Band {band} type", shape[0], shape[1], band)
-            )
-        applied_edits.append(
-            _write_display_param(eq2_plugin, eq_slot, f"Band {band} freq", f"{float(edit['freq_hz']):g} Hz", band)
-        )
-        applied_edits.append(
-            _write_display_param(eq2_plugin, eq_slot, f"Band {band} level", f"{float(edit['gain_db']):g} dB", band)
-        )
+            applied_edits.append(_write_norm_param(eq2_plugin, eq_slot, f"Band {band} type", shape[0], shape[1], band))
+        applied_edits.append(_write_display_param(eq2_plugin, eq_slot, f"Band {band} freq", f"{float(edit['freq_hz']):g} Hz", band))
+        applied_edits.append(_write_display_param(eq2_plugin, eq_slot, f"Band {band} level", f"{float(edit['gain_db']):g} dB", band))
         if apply_width:
-            if "target_width_norm" in edit and edit["target_width_norm"] is not None:
-                raw_w = _finite(edit["target_width_norm"], "target_width_norm")
-            else:
-                raw_w = q_to_w(float(edit.get("bw_q", 1.0)))
+            raw_w = (_finite(edit["target_width_norm"], "target_width_norm")
+                     if edit.get("target_width_norm") is not None else q_to_w(float(edit.get("bw_q", 1.0))))
             clamped_w = min(w_hi, max(w_lo, raw_w))
-            was_clamped = abs(clamped_w - raw_w) > 1e-9
-            applied_edits.append(
-                _write_norm_param(
-                    eq2_plugin,
-                    eq_slot,
-                    f"Band {band} width",
-                    clamped_w,
-                    f"{round(clamped_w * 100)}%",
-                    band,
-                    numeric_verify=True,
-                    clamped=was_clamped,
-                    extra={"bw_q": round(w_to_q(clamped_w), 3)},
-                )
-            )
+            applied_edits.append(_write_norm_param(
+                eq2_plugin, eq_slot, f"Band {band} width", clamped_w, f"{round(clamped_w * 100)}%", band,
+                numeric_verify=True, clamped=abs(clamped_w - raw_w) > 1e-9, extra={"bw_q": round(w_to_q(clamped_w), 3)},
+            ))
             width_writes += 1
 
     if want_limiter and limiter_slot is not None and limiter_section is not None:
-        applied_edits.append(
-            _write_display_param(
-                lim_plugin,
-                limiter_slot,
-                "Limiter ceiling",
-                f"{float(limiter_section['ceiling_db']):g} dB",
-                None,
-            )
-        )
+        applied_edits.append(_write_display_param(
+            lim_plugin, limiter_slot, "Limiter ceiling", f"{float(limiter_section['ceiling_db']):g} dB", None,
+        ))
+        raw_gain = limiter_section.get("gain_db")
+        raw_gain_change = limiter_section.get("gain_change_db", raw_gain)
+        if (isinstance(raw_gain, (int, float)) and not isinstance(raw_gain, bool) and math.isfinite(float(raw_gain))
+                and isinstance(raw_gain_change, (int, float)) and not isinstance(raw_gain_change, bool)
+                and abs(float(raw_gain_change)) >= 0.05):
+            lim_loc = {"index": track, "slot": limiter_slot, "location": "mixer"}
+            gain_param = str(limiter_section.get("gain_param") or "Gain")
+            if _find_unique(lim_loc, gain_param) is None:
+                for fb in ("Gain", "Limiter gain"):
+                    if fb != gain_param and _find_unique(lim_loc, fb) is not None:
+                        gain_param = fb
+                        break
+            applied_edits.append(_write_display_param(lim_plugin, limiter_slot, gain_param, f"{float(raw_gain):g} dB", None))
 
     failed = [row for row in applied_edits if not row.get("verified")]
     out: dict[str, Any] = {

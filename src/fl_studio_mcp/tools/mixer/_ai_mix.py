@@ -170,6 +170,46 @@ def _measure_wav_lr_balance(path: Path, max_seconds: float = 30.0) -> tuple[floa
     return round(abs(lr_bias), 3), round(lr_bias, 3)
 
 
+def _sibilance_ratio_from_vocal_wav(
+    wav_path: str | Path,
+    vocal_engine_mod: Any,
+) -> dict[str, Any] | None:
+    """Compute STFT peak sibilance ratio from a raw vocal WAV matching `vocal_chain`."""
+    p = Path(str(wav_path)).expanduser()
+    if not p.is_file():
+        return None
+    measure_fn = getattr(vocal_engine_mod, "measure_vocal_sibilance", None)
+    if not callable(measure_fn):
+        return None
+    try:
+        sib = measure_fn(str(p))
+    except Exception:
+        log.debug("measure_vocal_sibilance failed on %s", p, exc_info=True)
+        return None
+    if not isinstance(sib, dict) or not sib.get("ok"):
+        return None
+    sib_band_db = _finite_float(sib.get("sibilance_band_db"))
+    sib_to_body = _finite_float(sib.get("sibilance_to_body_db"))
+    peak_sib_to_body = _finite_float(sib.get("peak_sibilance_to_body_db"))
+    peak_hz = _finite_float(sib.get("sibilance_peak_hz")) or 6800.0
+    if sib_to_body is None and peak_sib_to_body is None:
+        return None
+    base_db = sib_to_body if sib_to_body is not None else (peak_sib_to_body or -40.0)
+    peak_db = peak_sib_to_body if peak_sib_to_body is not None else base_db
+    effective_sib_db = max(base_db, peak_db - 4.0)
+    if sib_band_db is not None and sib_band_db <= -65.0:
+        ratio = 0.05
+    else:
+        amp = 10.0 ** (effective_sib_db / 20.0)
+        ratio = max(0.05, min(0.90, amp / (1.0 + amp)))
+    return {
+        "sibilance_ratio": round(ratio, 4),
+        "sibilance_freq_hz": round(max(4000.0, min(10000.0, peak_hz)), 1),
+        "sibilance_severity": str(sib.get("sibilance_severity") or "low"),
+        "effective_sibilance_db": round(effective_sib_db, 2),
+    }
+
+
 def _find_master_limiter_ceiling(
     client: Any,
     parse_display: Callable[[Any, str], float | None],
@@ -1072,8 +1112,12 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
         ] = True,
         seconds: Annotated[
             float,
-            Field(description="Live capture duration in seconds per bounced stem (0.5..60.0, default 8.0)."),
+            Field(description="Live capture duration in seconds per bounced stem (0.5..480.0, default 8.0; supports full 8-minute tracks)."),
         ] = 8.0,
+        tail_seconds: Annotated[
+            float,
+            Field(description="Optional extra reverb/delay tail capture in seconds appended to each stem (0.0..10.0, default 0.0)."),
+        ] = 0.0,
         start_bar: Annotated[
             float | None,
             Field(description="Optional 1-based inclusive Playlist start bar to audition for every stem pass."),
@@ -1092,18 +1136,27 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
         ] = True,
         normalize_db: Annotated[
             float | None,
-            Field(description="Optional per-stem peak normalization ceiling in dBFS (-24.0..0.0, e.g. -1.0); omit/None to preserve raw levels."),
+            Field(description="Optional stem peak normalization ceiling in dBFS (-24.0..0.0, e.g. -1.0); omit/None to preserve raw levels."),
         ] = None,
+        normalize_mode: Annotated[
+            Literal["linked", "independent", "none"],
+            Field(description="Normalization mode when `normalize_db` is set: `'linked'` (default: one shared headroom gain across all non-master stems to preserve exact mix balance), `'independent'` (per-stem peak normalization), or `'none'`."),
+        ] = "linked",
+        group_by_bus: Annotated[
+            bool,
+            Field(description="If True, collapse bus-fed inserts into their top-level bus stems (e.g. Drum Bus, Synth Bus) instead of double-printing both feeders and buses (default False)."),
+        ] = False,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
         """Solo active Mixer tracks one by one to record live FL-only multi-track WAV stems plus a BS.1770 `stems_manifest.json`.
 
-        Bypasses FL Studio's interactive stem-export boundary while keeping FL open: captures
-        the optional Master bus and each requested/active unmuted insert into sanitized
-        `<index>_<name>.wav` files inside `output_dir`, optionally peak-normalizes each stem to
-        `normalize_db`, unconditionally restores original solo/mute and transport state, forwards
-        MCP progress, and attaches a playable preview of the Master (or first) stem via `_media`.
-        Requires the `[audio]` extra.
+        Bypasses FL Studio's interactive stem-export boundary while keeping FL open: supports
+        full-length songs up to 480 s (8 minutes) plus 0–10 s reverb tails, captures the
+        optional Master bus and each requested/active insert (or bus-grouped stems when
+        `group_by_bus=True`) into sanitized `<index>_<name>.wav` files inside `output_dir`,
+        optionally applies balance-preserving linked normalization (`normalize_mode='linked'`),
+        unconditionally restores original solo/mute and transport state, forwards MCP progress,
+        and attaches a playable preview via `_media`. Requires the `[audio]` extra.
         """
         pkg = _pkg()
         output_dir = str(
@@ -1131,11 +1184,14 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
                 tracks=tracks,
                 include_master=include_master,
                 seconds=seconds,
+                tail_seconds=tail_seconds,
                 start_bar=start_bar,
                 end_bar=end_bar,
                 strict_fl_only=strict_fl_only,
                 preserve_routing=preserve_routing,
                 normalize_db=normalize_db,
+                normalize_mode=normalize_mode,
+                group_by_bus=group_by_bus,
                 progress_cb=progress_cb,
             )
             stems = result.get("stems") or []
@@ -1356,7 +1412,13 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
 
         clm = pkg.closed_loop_mix
 
-        def _measure_vocal_bundle(eff_vocal: int, eff_inst: list[int], cap_seconds: float) -> dict[str, Any]:
+        def _measure_vocal_bundle(
+            eff_vocal: int,
+            eff_inst: list[int],
+            cap_seconds: float,
+            *,
+            capture_vocal_stft: bool = False,
+        ) -> dict[str, Any]:
             """Measure vocal intelligibility, sibilance, and composite interference across ALL `eff_inst` tracks."""
             pocket_specs = (
                 ("Presence", ("Presence", "presence", "high_mid"), 3800.0),
@@ -1377,6 +1439,7 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
             vox_body_pwrs: list[float] = []
             vox_pres_pwrs_track: list[float] = []
             vox_lm_pwrs_track: list[float] = []
+            raw_vocal_wav: Path | None = None
 
             for t_inst in eff_inst:
                 mask, _ = pkg._compare_masking_impl(
@@ -1390,6 +1453,14 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
                 )
                 if not isinstance(mask, dict) or not mask.get("ok") or mask.get("silent_a"):
                     return {"ok": False, "silent": True}
+                if raw_vocal_wav is None:
+                    for path_key in ("vocal_audio_path", "vocal_path", "path_a", "wav_a", "track_a_path"):
+                        cand = mask.get(path_key)
+                        if isinstance(cand, (str, Path)) and str(cand).strip():
+                            cp = Path(str(cand)).expanduser()
+                            if cp.is_file():
+                                raw_vocal_wav = cp
+                                break
                 if mask.get("silent_b"):
                     inst_pocket_pwr[t_inst] = 0.0
                     continue
@@ -1530,6 +1601,52 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
             else:
                 sib_ratio = 0.20
 
+            stft_sib: dict[str, Any] | None = None
+            if raw_vocal_wav is not None:
+                stft_sib = _sibilance_ratio_from_vocal_wav(raw_vocal_wav, pkg.vocal_engine)
+            elif capture_vocal_stft and eff_vocal >= 1:
+                orig_vox_states = {
+                    int(t["index"]): (bool(t.get("is_muted")), bool(t.get("is_solo")))
+                    for t in all_tracks
+                    if isinstance(t, dict) and isinstance(t.get("index"), int)
+                }
+                vox_cap: dict[str, Any] | None = None
+                last_vox_solo: int | None = None
+                try:
+                    last_vox_solo = eff_vocal
+                    client.call("mixer.solo", track=eff_vocal, solo=True)
+                    vox_cap, _, _ = pkg._capture_live_section(
+                        client,
+                        min(cap_seconds, 4.0),
+                        start_bar=start_bar,
+                        end_bar=end_bar,
+                        backend=backend,
+                        device=device,
+                        strict_fl_only=False,
+                    )
+                    if (
+                        isinstance(vox_cap, dict)
+                        and not vox_cap.get("silent_capture")
+                        and vox_cap.get("path")
+                    ):
+                        stft_sib = _sibilance_ratio_from_vocal_wav(vox_cap["path"], pkg.vocal_engine)
+                except Exception:
+                    log.debug("Optional raw vocal STFT sibilance capture skipped", exc_info=True)
+                finally:
+                    try:
+                        pkg._restore_solo_mute(client, orig_vox_states, last_vox_solo)
+                    except Exception:
+                        log.debug("Failed restoring solo/mute after vocal STFT check", exc_info=True)
+                    if vox_cap and vox_cap.get("temporary") and vox_cap.get("path"):
+                        Path(str(vox_cap["path"])).unlink(missing_ok=True)
+
+            sibilance_freq_hz: float | None = None
+            sibilance_source = "band_ratio"
+            if stft_sib is not None:
+                sib_ratio = stft_sib["sibilance_ratio"]
+                sibilance_freq_hz = stft_sib["sibilance_freq_hz"]
+                sibilance_source = "vocal_engine_stft"
+
             max_p = max(inst_pocket_pwr.values(), default=0.0)
             clash_weights: dict[int, float] = {}
             for t_inst in eff_inst:
@@ -1549,17 +1666,21 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
                 **({"bands": vox_bands} if vox_bands else {}),
             }
 
-            return {
+            bundle_out: dict[str, Any] = {
                 "ok": True,
                 "silent": False,
                 "intelligibility_db": round(intel_db, 3),
                 "sibilance_ratio": round(sib_ratio, 4),
+                "sibilance_source": sibilance_source,
                 "vocal_to_inst_db": round(vox_rms - total_inst_rms, 3),
                 "pocket_freq_hz": round(pocket_hz, 1),
                 "instrumental_clash_weights": clash_weights,
                 "vocal_masking_db": round(vox_mask_db, 3),
                 "per_track_metrics": per_track_metrics,
             }
+            if sibilance_freq_hz is not None:
+                bundle_out["sibilance_freq_hz"] = sibilance_freq_hz
+            return bundle_out
 
         # ------------------------------------------------------------------
         # Mode 1: Kick / Bass low-end unmasking
@@ -1709,11 +1830,16 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
 
             meas_tps_v: list[float | None] = []
             base_tp_v: list[float | None] = [None]
+            sib_meta_v: dict[str, Any] = {}
 
             def _measure_vocal() -> dict[str, Any]:
-                vb = _measure_vocal_bundle(eff_vocal, eff_inst, seconds)
+                vb = _measure_vocal_bundle(eff_vocal, eff_inst, seconds, capture_vocal_stft=True)
                 if not vb.get("ok"):
                     return {"ok": False, "silent": True}
+                if vb.get("sibilance_source"):
+                    sib_meta_v["sibilance_source"] = vb["sibilance_source"]
+                if vb.get("sibilance_freq_hz") is not None:
+                    sib_meta_v["sibilance_freq_hz"] = vb["sibilance_freq_hz"]
 
                 step_tp_v: float | None = None
                 try:
@@ -1730,7 +1856,7 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
                 inst_eq_db = {t: float((_read_track_eq_map(t).get(1) or {}).get("gain_db", 0.0)) for t in eff_inst}
                 vox_eq = _read_track_eq_map(eff_vocal)
                 vox_info = _read_track_info(eff_vocal)
-                return {
+                vox_meas: dict[str, Any] = {
                     "ok": True,
                     "silent": False,
                     "intelligibility_db": vb["intelligibility_db"],
@@ -1742,6 +1868,9 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
                     "vocal_deess_db": float((vox_eq.get(2) or {}).get("gain_db", 0.0)),
                     "vocal_gain_db": float(vox_info.get("volume_db") if vox_info.get("volume_db") is not None else 0.0),
                 }
+                if vb.get("sibilance_freq_hz") is not None:
+                    vox_meas["sibilance_freq_hz"] = vb["sibilance_freq_hz"]
+                return vox_meas
 
             try:
                 res = clm.converge_vocal_pocket(
@@ -1791,7 +1920,7 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
                         res["final_sibilance_ratio"] = res["baseline_sibilance_ratio"]
                     res["applied_eq"] = []
                     res["applied_gain"] = []
-            return {**res, "mode": mode, "checkpoint": init_cp}
+            return {**res, "mode": mode, "checkpoint": init_cp, **sib_meta_v}
 
         # ------------------------------------------------------------------
         # Mode 3: Full multi-track mix convergence

@@ -14,6 +14,63 @@ from ._helpers import _guard_optional_path, _pkg
 log = logging.getLogger(__name__)
 
 
+def _send_level_norm(send_spec: dict[str, Any], vocal_engine_mod: Any) -> float:
+    """Resolve normalized 0..1 FL send level from a send spec (`send_level` or `send_level_db`)."""
+    raw_norm = send_spec.get("send_level")
+    if isinstance(raw_norm, (int, float)) and not isinstance(raw_norm, bool) and math.isfinite(float(raw_norm)):
+        return round(max(0.0, min(1.0, float(raw_norm))), 4)
+    db_val = float(send_spec.get("send_level_db", -14.0))
+    conv = getattr(vocal_engine_mod, "_send_level_from_db", None)
+    if callable(conv):
+        return float(conv(db_val))
+    if not math.isfinite(db_val) or db_val <= -60.0:
+        return 0.0
+    curve = 2.9974
+    pos = math.log1p((10.0 ** (db_val / 20.0)) * math.expm1(curve * 0.8)) / curve
+    return round(max(0.0, min(1.0, pos)), 4)
+
+
+def _allocate_return_tracks(
+    client: Any,
+    source_track: int,
+    count: int,
+) -> list[int | None]:
+    """Allocate up to `count` unused, uncustomized insert track indices for vocal sends."""
+    if count <= 0:
+        return []
+    layout = client.call("mixer.allTracks", include_empty=True, layout=True) or {}
+    tracks = layout.get("tracks") or []
+    channels = (client.call("channels.all") or {}).get("channels") or []
+    occupied: set[int] = {0, source_track}
+    for ch in channels:
+        if isinstance(ch, dict) and isinstance(ch.get("fx_track"), int):
+            occupied.add(int(ch["fx_track"]))
+    for tr in tracks:
+        if not isinstance(tr, dict):
+            continue
+        for dst in tr.get("sends") or ():
+            if isinstance(dst, int) and dst != 0:
+                occupied.add(dst)
+
+    allocated: list[int | None] = []
+    for _ in range(count):
+        chosen: int | None = None
+        for tr in tracks:
+            if not isinstance(tr, dict):
+                continue
+            idx = tr.get("index")
+            if isinstance(idx, bool) or not isinstance(idx, int) or idx <= 0 or idx in occupied:
+                continue
+            name = str(tr.get("name") or "")
+            default_name = name in ("", f"Insert {idx}")
+            if default_name and not tr.get("customized") and not tr.get("slots"):
+                chosen = idx
+                occupied.add(idx)
+                break
+        allocated.append(chosen)
+    return allocated
+
+
 def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -> None:
     tool_refs = refs if refs is not None else {}
 
@@ -63,16 +120,21 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
             bool,
             Field(description="If True (default), return the calibrated vocal chain plan and optional sibilance report without modifying FL Studio; set False to save a scoped checkpoint and apply."),
         ] = True,
+        wire_sends: Annotated[
+            bool,
+            Field(description="When `dry_run=False`, also allocate and configure HPF/LPF Vox Plate Reverb and 1/4-Note Delay parallel return tracks via `mixer.route` and `mixer.setSendLevel`, reporting them in `wired_sends` (default False)."),
+        ] = False,
     ) -> dict[str, Any]:
-        """Plan or apply a calibrated FL Studio stock vocal production chain (Pitcher, cleanup EQ2, targeted de-esser, Fruity Limiter compressor, presence/air EQ2, and send specs).
+        """Plan or apply a calibrated FL Studio stock vocal production chain (Pitcher, consolidated cleanup/tone EQ2, targeted de-esser with calibrated Q width, Fruity Limiter compressor, and optional wired HPF/LPF reverb & delay sends).
 
         When `audio_path` is supplied (or `measure_seconds > 0` solos `track` for live FL-only
         capture), measures 4–10 kHz sibilance peak frequency, severity, and crest factor via
-        `vocal_engine.measure_vocal_sibilance` to tune the de-esser center/cut and compressor
-        threshold/ratio/attack/release automatically. With `dry_run=False`, saves a scoped
-        checkpoint on `track`, loads requested stock effects (`auto_load=True`), writes verified
-        real-unit parameters (and best-effort fuzzy targets for Pitcher/Maximus), and returns
-        per-stage verification results. Always preview with `dry_run=True` first.
+        `vocal_engine.measure_vocal_sibilance` to tune the de-esser center/cut/Q-width and
+        compressor threshold/ratio/attack/release automatically while keeping the vocal insert
+        at <= 4 FX slots. With `dry_run=False`, saves a scoped checkpoint on `track` (and any
+        allocated return tracks when `wire_sends=True`), loads requested stock effects
+        (`auto_load=True`), writes verified real-unit parameters, and optionally wires parallel
+        HPF/LPF reverb and 1/4-note delay return tracks. Always preview with `dry_run=True` first.
         """
         pkg = _pkg()
         audio_path = _guard_optional_path(audio_path, mode="read", purpose="vocal audio")
@@ -140,6 +202,7 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
                 "dry_run": True,
                 "applied": False,
                 "auto_load": auto_load,
+                "wire_sends": bool(wire_sends),
             }
             if sibilance is not None:
                 preview["sibilance"] = sibilance
@@ -149,8 +212,13 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
 
         client = pkg.get_client()
         existing_slots = (client.call("mixer.fxSlots", track=track) or {}).get("slots") or []
+        planned_sends = list(plan.get("sends") or [])
+        allocated_returns: list[int | None] = []
+        if wire_sends and track >= 1 and planned_sends:
+            allocated_returns = _allocate_return_tracks(client, track, len(planned_sends))
+        cp_tracks = [track, *(r for r in allocated_returns if r is not None)]
         checkpoint = pkg.mix_session.automatic_name("pre-vocal-chain")
-        pkg.mix_session.save(checkpoint, include_plugin_params=True, track_indices=[track])
+        pkg.mix_session.save(checkpoint, include_plugin_params=True, track_indices=cp_tracks)
         restore_hint = f"mix_checkpoint_restore('{checkpoint}')"
 
         applied_stages: list[dict[str, Any]] = []
@@ -260,6 +328,8 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
 
         load_effect = tool_refs["mixer_load_effect"]
         set_slot = tool_refs["mixer_set_slot"]
+        wired_sends: list[dict[str, Any]] = []
+        send_warnings: list[str] = []
         try:
             client.call("project.saveUndo", name=f"fLMCP vocal chain ({style})")
             for stage in plan["chain"]:
@@ -371,6 +441,153 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
                     "ok": stage_ok,
                     "parameters": param_rows,
                 })
+
+            if wire_sends:
+                if track == 0:
+                    send_warnings.append("Cannot wire parallel vocal sends from Master (track 0); pass a 1-based insert track.")
+                else:
+                    eq2_name = getattr(pkg.vocal_engine, "EQ2", "Fruity Parametric EQ 2")
+                    for send_spec, ret_track in zip(planned_sends, allocated_returns):
+                        s_role = str(send_spec.get("role") or "fx_send")
+                        default_name = "Vox Plate Reverb" if s_role == "reverb_send" else (
+                            "Vox 1/4-Note Delay" if s_role == "delay_send" else f"{send_spec.get('plugin', 'FX')} Send"
+                        )
+                        ret_name = str(send_spec.get("name") or default_name)
+                        ret_color = str(send_spec.get("color") or ("cyan" if s_role == "reverb_send" else "teal"))
+                        s_plugin = str(send_spec.get("plugin") or "")
+                        s_level_db = float(send_spec.get("send_level_db", -14.0))
+                        s_level_norm = _send_level_norm(send_spec, pkg.vocal_engine)
+                        hpf_hz = send_spec.get("return_hpf_hz")
+                        lpf_hz = send_spec.get("return_lpf_hz")
+
+                        if ret_track is None:
+                            wired_sends.append({
+                                "role": s_role,
+                                "name": ret_name,
+                                "plugin": s_plugin,
+                                "ok": False,
+                                "error": "No unused free Mixer insert available for vocal send return track",
+                            })
+                            continue
+
+                        name_res = client.call("mixer.setName", track=ret_track, name=ret_name)
+                        color_res = client.call("mixer.setColor", track=ret_track, color=ret_color)
+                        route_res = client.call("mixer.route", src_track=track, dst_track=ret_track, enabled=True)
+                        lvl_res = client.call("mixer.setSendLevel", src_track=track, dst_track=ret_track, level=s_level_norm)
+                        route_ok = all(
+                            not (isinstance(r, dict) and r.get("ok") is False)
+                            for r in (name_res, color_res, route_res, lvl_res)
+                        )
+
+                        fx_slot: int | None = None
+                        fx_params_rows: list[dict[str, Any]] = []
+                        fx_ok = False
+                        fx_error: str | None = None
+                        if auto_load and s_plugin:
+                            try:
+                                loaded_fx = load_effect(ret_track, s_plugin)
+                            except Exception as exc:  # noqa: BLE001
+                                loaded_fx = {"ok": False, "error": str(exc)}
+                            new_fx = loaded_fx.get("loaded") or []
+                            if loaded_fx.get("ok") and len(new_fx) == 1:
+                                fx_slot = int(new_fx[0]["slot"])
+                                try:
+                                    set_slot(ret_track, fx_slot, enabled=True, mix=1.0)
+                                except Exception:
+                                    log.debug("set_slot failed on return track %s slot %s", ret_track, fx_slot, exc_info=True)
+                                fx_loc = {"index": ret_track, "slot": fx_slot, "location": "mixer"}
+                                fx_params_rows = _apply_exact_params(fx_loc, send_spec.get("params") or {})
+                                fx_ok = all(r.get("verified") for r in fx_params_rows)
+                            else:
+                                fx_error = str(loaded_fx.get("error") or f"Could not load {s_plugin} on return track {ret_track}")
+                        else:
+                            fx_ok = True
+
+                        # Configure Abbey Road HPF / LPF on return track via PEQ2 (or track EQ fallback).
+                        filter_eq: dict[str, Any] | None = None
+                        filter_ok = True
+                        if hpf_hz is not None or lpf_hz is not None:
+                            eq_targets: dict[str, Any] = {}
+                            if isinstance(hpf_hz, (int, float)) and math.isfinite(float(hpf_hz)):
+                                eq_targets.update({
+                                    "Band 1 type": {"value": 3 / 7, "display": "High pass"},
+                                    "Band 1 order": {"value": 0.5, "display": "2"},
+                                    "Band 1 freq": f"{float(hpf_hz):g} Hz",
+                                })
+                            if isinstance(lpf_hz, (int, float)) and math.isfinite(float(lpf_hz)):
+                                eq_targets.update({
+                                    "Band 7 type": {"value": 1 / 7, "display": "Low pass"},
+                                    "Band 7 order": {"value": 0.5, "display": "2"},
+                                    "Band 7 freq": f"{float(lpf_hz):g} Hz",
+                                })
+                            eq_loaded_ok = False
+                            if auto_load and eq_targets:
+                                try:
+                                    eq_got = load_effect(ret_track, eq2_name)
+                                except Exception:
+                                    eq_got = {"ok": False}
+                                eq_new = eq_got.get("loaded") or []
+                                if eq_got.get("ok") and len(eq_new) == 1:
+                                    eq_slot = int(eq_new[0]["slot"])
+                                    try:
+                                        set_slot(ret_track, eq_slot, enabled=True, mix=1.0)
+                                    except Exception:
+                                        pass
+                                    eq_rows = _apply_exact_params(
+                                        {"index": ret_track, "slot": eq_slot, "location": "mixer"},
+                                        eq_targets,
+                                    )
+                                    filter_ok = all(r.get("verified") for r in eq_rows)
+                                    filter_eq = {
+                                        "target": "plugin",
+                                        "plugin": eq2_name,
+                                        "slot": eq_slot,
+                                        "ok": filter_ok,
+                                        "parameters": eq_rows,
+                                    }
+                                    eq_loaded_ok = True
+                            if not eq_loaded_ok:
+                                teq_rows: list[dict[str, Any]] = []
+                                if isinstance(hpf_hz, (int, float)) and math.isfinite(float(hpf_hz)):
+                                    r_lo = client.call(
+                                        "mixer.setEQBand",
+                                        track=ret_track,
+                                        band=0,
+                                        freq_hz=float(hpf_hz),
+                                        gain_db=-12.0,
+                                    )
+                                    teq_rows.append({"band": 0, "freq_hz": float(hpf_hz), "gain_db": -12.0, "ok": r_lo.get("ok") is not False})
+                                if isinstance(lpf_hz, (int, float)) and math.isfinite(float(lpf_hz)):
+                                    r_hi = client.call(
+                                        "mixer.setEQBand",
+                                        track=ret_track,
+                                        band=2,
+                                        freq_hz=float(lpf_hz),
+                                        gain_db=-12.0,
+                                    )
+                                    teq_rows.append({"band": 2, "freq_hz": float(lpf_hz), "gain_db": -12.0, "ok": r_hi.get("ok") is not False})
+                                filter_ok = all(r.get("ok") for r in teq_rows)
+                                filter_eq = {"target": "track_eq", "ok": filter_ok, "bands": teq_rows}
+
+                        send_entry: dict[str, Any] = {
+                            "role": s_role,
+                            "name": ret_name,
+                            "color": ret_color,
+                            "source_track": track,
+                            "return_track": ret_track,
+                            "plugin": s_plugin,
+                            "slot": fx_slot,
+                            "send_level_db": round(s_level_db, 2),
+                            "send_level": s_level_norm,
+                            "return_hpf_hz": hpf_hz,
+                            "return_lpf_hz": lpf_hz,
+                            "parameters": fx_params_rows,
+                            "filter_eq": filter_eq,
+                            "ok": route_ok and fx_ok and filter_ok,
+                        }
+                        if fx_error:
+                            send_entry["error"] = fx_error
+                        wired_sends.append(send_entry)
         except Exception as exc:  # noqa: BLE001
             err_out: dict[str, Any] = {
                 **plan,
@@ -378,25 +595,34 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
                 "track": track,
                 "dry_run": False,
                 "applied": any(not s.get("skipped") for s in applied_stages),
+                "wire_sends": bool(wire_sends),
                 "checkpoint": checkpoint,
                 "undo_hint": restore_hint,
                 "applied_stages": applied_stages,
                 "error": f"{type(exc).__name__}: {exc}",
             }
+            if wire_sends:
+                err_out["wired_sends"] = wired_sends
             if sibilance is not None:
                 err_out["sibilance"] = sibilance
             return err_out
 
+        sends_ok = all(w.get("ok") for w in wired_sends) if wire_sends else True
         out: dict[str, Any] = {
             **plan,
-            "ok": all(s.get("ok") for s in applied_stages),
+            "ok": all(s.get("ok") for s in applied_stages) and sends_ok,
             "track": track,
             "dry_run": False,
-            "applied": any(not s.get("skipped") for s in applied_stages),
+            "applied": any(not s.get("skipped") for s in applied_stages) or bool(wired_sends),
+            "wire_sends": bool(wire_sends),
             "checkpoint": checkpoint,
             "undo_hint": restore_hint,
             "applied_stages": applied_stages,
         }
+        if wire_sends:
+            out["wired_sends"] = wired_sends
+        if send_warnings:
+            out["send_warnings"] = send_warnings
         if sibilance is not None:
             out["sibilance"] = sibilance
         if measure_restore_warnings:
@@ -564,8 +790,12 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
             for act in report.get("recommended_actions") or []:
                 if act.get("target") == "vocal_track":
                     act["track"] = vocal_track
+                    if isinstance(act.get("args"), dict):
+                        act["args"]["track"] = vocal_track
                 elif act.get("target") == "beat_bus" and resolved_beat and len(resolved_beat) == 1:
                     act["track"] = resolved_beat[0]
+                    if isinstance(act.get("args"), dict):
+                        act["args"]["track"] = resolved_beat[0]
             out = {
                 **report,
                 "mode": "live_capture",
