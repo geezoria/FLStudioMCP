@@ -20,6 +20,41 @@ log = logging.getLogger(__name__)
 _FLOOR_DB = -96.0
 
 
+def _safe_record_reference_match(pkg: Any, result: Any) -> None:
+    """Push Reference Mix Match & delivery compliance telemetry to Session Console (best-effort)."""
+    if not isinstance(result, dict) or not result.get("ok"):
+        return
+    try:
+        fn = getattr(pkg.session_console, "record_reference_match", None)
+        if callable(fn):
+            fn(result)
+    except Exception:  # noqa: BLE001 - telemetry must never break reference match
+        pass
+    comp = result.get("delivery_compliance")
+    if isinstance(comp, dict):
+        try:
+            payload = dict(comp)
+            mix_prof = result.get("mix_profile")
+            if isinstance(mix_prof, dict):
+                for key in (
+                    "integrated_lufs",
+                    "true_peak_dbtp",
+                    "lra_lu",
+                    "correlation",
+                    "low_end_correlation",
+                    "mono_loss_db",
+                    "low_end_mono_loss_db",
+                    "dc_offset",
+                ):
+                    if key not in payload and mix_prof.get(key) is not None:
+                        payload[key] = mix_prof[key]
+            fn_comp = getattr(pkg.session_console, "record_delivery_compliance", None)
+            if callable(fn_comp):
+                fn_comp(payload)
+        except Exception:  # noqa: BLE001 - telemetry must never break reference match
+            pass
+
+
 def _finite_float(val: Any) -> float | None:
     if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
         return float(val)
@@ -2343,23 +2378,28 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
             )
         if flp_path is not None and mix_path is not None:
             raise ValueError("Pass either `mix_path` or `flp_path`, not both.")
+        pkg = _pkg()
         if flp_path is not None:
             path_guard.guard_path(flp_path, mode="read", purpose="project FLP", allow_missing=False)
-            return reference_mix_match.match_flp_to_reference(
+            res = reference_mix_match.match_flp_to_reference(
                 flp_path,
                 guarded_ref,
                 platform=platform,
                 max_seconds=max_seconds,
                 max_eq_move_db=max_eq_move_db,
             )
+            _safe_record_reference_match(pkg, res)
+            return res
         if mix_path is not None:
             path_guard.guard_path(mix_path, mode="read", purpose="mix audio", allow_missing=False)
-            return reference_mix_match.compare_mix_to_reference(
+            res = reference_mix_match.compare_mix_to_reference(
                 mix_path,
                 guarded_ref,
                 platform=platform,
                 max_eq_move_db=max_eq_move_db,
             )
+            _safe_record_reference_match(pkg, res)
+            return res
         # Live FL capture path when neither mix_path nor flp_path is provided.
         import tempfile
 
@@ -2416,4 +2456,5 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
                         },
                     },
                 }
+            _safe_record_reference_match(pkg, res)
             return res

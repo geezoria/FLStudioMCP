@@ -361,8 +361,13 @@ def _voicing_clash_penalty(
     return pen
 
 
-def _build_quartal_voicing(upper: list[int]) -> list[int]:
-    """Arrange `upper` chord tones into a chord-faithful quartal/fourth-heavy voicing."""
+def _build_quartal_voicing(
+    upper: list[int],
+    *,
+    root_pc: int | None = None,
+    intervals: list[int] | tuple[int, ...] = (),
+) -> list[int]:
+    """Arrange `upper` chord tones into a chord-faithful, clash-free quartal/fourth-heavy voicing."""
     if len(upper) <= 1:
         return list(upper)
     anchor = upper[0]
@@ -374,6 +379,7 @@ def _build_quartal_voicing(upper: list[int]) -> list[int]:
         return [min(108, anchor + 5 * i) for i in range(len(unique_pcs))]
 
     anchor_pc = anchor % 12
+    eff_root_pc = anchor_pc if root_pc is None else int(root_pc) % 12
     rest_pcs = [pc for pc in unique_pcs if pc != anchor_pc]
     if not rest_pcs:
         return [anchor]
@@ -402,6 +408,7 @@ def _build_quartal_voicing(upper: list[int]) -> list[int]:
             cost = (
                 sum(iv_scores.get(d, 5.0 + 0.4 * max(0, d - 12)) for d in diffs)
                 + 0.08 * (cur[-1] - cur[0])
+                + _voicing_clash_penalty(cur, root_pc=eff_root_pc, intervals=intervals)
             )
             if cost < best_cost:
                 best_cost = cost
@@ -510,7 +517,7 @@ def _apply_voicing_transform(
             upper[rub_i + 1] = min(108, upper[rub_i + 1] + 12)
             upper = sorted(set(upper))
     elif v == "quartal":
-        upper = _build_quartal_voicing(upper)
+        upper = _build_quartal_voicing(upper, root_pc=root_pc, intervals=intervals)
     else:
         raise ValueError(f"unknown voicing style: {voicing!r}; valid: {', '.join(VOICING_STYLES)}")
 
@@ -956,7 +963,9 @@ def voice_lead_progression(
                         cand_open[lift_i] += 12
                         variant_cands.append(sorted(cand_open))
                 elif eff_style == "quartal":
-                    variant_cands.append(_build_quartal_voicing(base_cand))
+                    variant_cands.append(
+                        _build_quartal_voicing(base_cand, root_pc=root_pc, intervals=ch["intervals"])
+                    )
                     variant_cands.append(base_cand)
                 else:
                     variant_cands.append(base_cand)

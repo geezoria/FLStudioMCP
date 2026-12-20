@@ -27,6 +27,36 @@ def _safe_record_preview_meters(pkg: Any, audit: Any) -> None:
         pass
 
 
+def _safe_record_delivery_compliance(pkg: Any, res: Any) -> None:
+    """Push Delivery Pack compliance & loudness telemetry into Session Console (best-effort)."""
+    if not isinstance(res, dict) or not res.get("ok"):
+        return
+    comp = res.get("delivery_compliance")
+    if not isinstance(comp, dict):
+        return
+    try:
+        payload = dict(comp)
+        audio = res.get("audio_metrics")
+        if isinstance(audio, dict):
+            for key in (
+                "integrated_lufs",
+                "true_peak_dbtp",
+                "lra_lu",
+                "correlation",
+                "low_end_correlation",
+                "mono_loss_db",
+                "low_end_mono_loss_db",
+                "dc_offset",
+            ):
+                if key not in payload and audio.get(key) is not None:
+                    payload[key] = audio[key]
+        fn = getattr(pkg.session_console, "record_delivery_compliance", None)
+        if callable(fn):
+            fn(payload)
+    except Exception:  # noqa: BLE001 - telemetry must never break delivery pack export
+        pass
+
+
 def _summarize_inspect_patterns(
     res: dict[str, Any],
     *,
@@ -560,7 +590,8 @@ def register(tools: Any) -> None:
     def project_export_delivery_pack(
         flp_path: Annotated[str, Field(description="Path to the saved `.flp` project to package for client/label/BeatStars delivery.")],
         output_dir: Annotated[str, Field(description="Destination folder where Master WAV, stems ZIP, MIDI pack, JSON report, and Markdown certificate will be written.")],
-        renderer: Annotated[Literal["auto", "preview", "fl", "fl_studio"], Field(description="Audio renderer: `'auto'` (default; uses headless streaming preview or FL CLI), `'preview'` (fast offline streaming renderer), or `'fl'` / `'fl_studio'` (real FL64/OsxFL CLI render).")] = "auto",
+        renderer: Annotated[Literal["auto", "preview", "fl", "fl_studio"], Field(description="Audio renderer for Master WAV: `'auto'` (default; uses headless streaming preview or FL CLI), `'preview'` (fast offline streaming renderer), or `'fl'` / `'fl_studio'` (real FL64/OsxFL CLI render).")] = "auto",
+        stems_renderer: Annotated[Literal["auto", "preview", "fl", "fl_studio"], Field(description="Audio renderer for per-track stems: `'auto'` (default; fast `<500 ms` offline preview stems), `'preview'` (force offline preview stems), or `'fl'` / `'fl_studio'` (real 1:1 FL64/OsxFL per-track trackout stems via mixer mute-soloing, capped at 24 active tracks).")] = "auto",
         platform: Annotated[Literal["spotify", "apple_music", "youtube", "club", "broadcast", "soundcloud"], Field(description="Primary target delivery platform for compliance certificate (default `'spotify'`).")] = "spotify",
         include_stems: Annotated[bool, Field(description="Export per-track mixer stems (default True).")] = True,
         include_midi: Annotated[bool, Field(description="Export Type-1 full-arrangement and per-channel `.mid` files (default True).")] = True,
@@ -572,20 +603,23 @@ def register(tools: Any) -> None:
     ) -> dict[str, Any]:
         """Export a complete client/label/BeatStars delivery bundle from a saved `.flp` in 1 offline call.
 
-        Produces Master WAV (+ optional MP3), per-track Stems + `<stem>_stems.zip`, Type-1
-        arrangement + per-channel MIDI pack (`midi/*.mid`), BS.1770 multi-platform compliance
-        audit (`DELIVERY_REPORT.json`), and a human-readable `DELIVERY_CERTIFICATE.md`.
-        Always preview with `dry_run=True` first; set `dry_run=False` to write atomically.
+        Produces Master WAV (+ optional MP3), per-track Stems (`stems_renderer='auto'` for fast
+        preview stems, or `'fl'` / `'fl_studio'` for real 1:1 FL Studio trackout stems) +
+        `<stem>_stems.zip`, Type-1 arrangement + per-channel MIDI pack (`midi/*.mid`), BS.1770
+        multi-platform compliance audit (`DELIVERY_REPORT.json`), and a human-readable
+        `DELIVERY_CERTIFICATE.md`. Always preview with `dry_run=True` first; set `dry_run=False`
+        to write atomically.
         """
         from ... import delivery_pack
 
         pkg = _pkg()
         pkg.path_guard.guard_path(flp_path, mode="read", purpose="source project", allow_missing=False)
         pkg.path_guard.guard_path(output_dir, mode="write", purpose="delivery pack directory", allow_missing=True)
-        return delivery_pack.export_delivery_pack(
+        res = delivery_pack.export_delivery_pack(
             flp_path,
             output_dir,
             renderer=renderer,
+            stems_renderer=stems_renderer,
             platform=platform,
             include_stems=include_stems,
             include_midi=include_midi,
@@ -595,3 +629,6 @@ def register(tools: Any) -> None:
             overwrite=overwrite,
             dry_run=dry_run,
         )
+        if not dry_run and isinstance(res, dict) and res.get("ok"):
+            _safe_record_delivery_compliance(pkg, res)
+        return res

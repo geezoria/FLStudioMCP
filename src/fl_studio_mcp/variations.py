@@ -993,13 +993,44 @@ def default_context(*, key: str = "A", scale: str = "minor", bars: int = 4) -> d
     }
 
 
+def _slide_overlaps_carrier(slide: dict[str, Any], carrier: dict[str, Any], eps: float = 1e-6) -> bool:
+    """True when an FL native slide note (`slide=True`) overlaps a same-color carrier note."""
+    if int(slide.get("color", 0)) != int(carrier.get("color", 0)):
+        return False
+    c0 = float(carrier["time_bars"])
+    c1 = c0 + float(carrier["duration_bars"])
+    s0 = float(slide["time_bars"])
+    return c0 - eps <= s0 < c1 - eps
+
+
+def _clamp_slide_to_span(
+    slide: dict[str, Any],
+    span_start: float,
+    span_end: float,
+    *,
+    shift: float = 0.0,
+) -> dict[str, Any] | None:
+    """Return a copy of `slide` shifted by `shift` and clamped strictly inside `[span_start, span_end]`."""
+    min_dur = 1.0 / 64.0
+    if span_end - span_start < min_dur - 1e-9:
+        return None
+    s0 = max(span_start, float(slide["time_bars"]) + shift)
+    if s0 > span_end - min_dur:
+        s0 = max(span_start, span_end - min_dur)
+    s_dur = max(min_dur, min(float(slide["duration_bars"]), span_end - s0))
+    return {**slide, "time_bars": s0, "duration_bars": s_dur}
+
+
 def _clean(notes: list[dict[str, Any]], bars: int) -> list[dict[str, Any]]:
     out = []
+    min_dur = 1.0 / 64.0
     for n in notes:
         t = round(float(n["time_bars"]), 5)
         if t < 0.0 or t >= bars:
             continue
-        d = max(1.0 / 64.0, min(float(n["duration_bars"]), bars - t))
+        if n.get("slide") and bars - t < min_dur:
+            t = round(max(0.0, float(bars) - min_dur), 5)
+        d = max(min_dur, min(float(n["duration_bars"]), bars - t))
         out.append({**n, "midi": max(0, min(127, int(n["midi"]))), "time_bars": t,
                     "duration_bars": round(d, 5), "velocity": round(max(0.05, min(1.0, float(n["velocity"]))), 3)})
     out.sort(key=lambda x: (x["time_bars"], x["midi"]))
@@ -1015,48 +1046,160 @@ def _treat(notes: list[dict[str, Any]], treatment: str, rng: random.Random, bars
     if treatment == "octave_ghosts":
         ghosts = [{**n, "midi": n["midi"] + 12, "time_bars": n["time_bars"] + 0.125,
                    "duration_bars": 1 / 16, "velocity": n["velocity"] * 0.55, "slide": False}
-                  for n in notes if n["duration_bars"] >= 0.2]
+                  for n in notes if not n.get("slide") and n["duration_bars"] >= 0.2]
         return notes + ghosts
     if treatment == "staccato":
         slides = [n for n in notes if n.get("slide")]
-        out: list[dict[str, Any]] = []
-        for n in notes:
+        updated_carriers: list[dict[str, Any]] = []
+        carrier_map: dict[int, dict[str, Any]] = {}
+        for idx, n in enumerate(notes):
             if n.get("slide"):
-                out.append(n)
                 continue
             orig_dur = float(n["duration_bars"])
+            c0 = float(n["time_bars"])
             new_dur = min(orig_dur, 1 / 16)
-            if slides:
-                c0 = float(n["time_bars"])
-                c1 = c0 + orig_dur
-                c_col = int(n.get("color", 0))
-                for s in slides:
-                    if int(s.get("color", 0)) != c_col:
-                        continue
-                    s0 = float(s["time_bars"])
-                    s1 = s0 + float(s["duration_bars"])
-                    if c0 - 1e-6 <= s0 < c1 - 1e-6:
-                        new_dur = max(new_dur, min(orig_dur, s1 - c0))
-            out.append({**n, "duration_bars": new_dur})
+            for s in slides:
+                if _slide_overlaps_carrier(s, n):
+                    s1 = float(s["time_bars"]) + float(s["duration_bars"])
+                    new_dur = max(new_dur, min(float(bars) - c0, s1 - c0))
+            upd = {**n, "duration_bars": new_dur}
+            updated_carriers.append(upd)
+            carrier_map[idx] = upd
+        out: list[dict[str, Any]] = []
+        for idx, n in enumerate(notes):
+            if not n.get("slide"):
+                out.append(carrier_map[idx])
+            else:
+                covering = [c for c in updated_carriers if _slide_overlaps_carrier(n, c)]
+                if covering:
+                    best_c = max(covering, key=lambda c: float(c["time_bars"]) + float(c["duration_bars"]))
+                    c0 = float(best_c["time_bars"])
+                    c1 = c0 + float(best_c["duration_bars"])
+                    clamped = _clamp_slide_to_span(n, c0, c1)
+                    if clamped is not None:
+                        out.append(clamped)
         return out
     if treatment == "legato":
-        starts = sorted({n["time_bars"] for n in notes})
+        carriers = [n for n in notes if not n.get("slide")]
+        slides = [n for n in notes if n.get("slide")]
+        carrier_starts = sorted({float(n["time_bars"]) for n in (carriers or notes)})
+        updated_carriers = []
+        carrier_map = {}
+        for idx, n in enumerate(notes):
+            if n.get("slide"):
+                continue
+            c0 = float(n["time_bars"])
+            nxt = next((s for s in carrier_starts if s > c0 + 1e-6), float(bars))
+            new_dur = max(float(n["duration_bars"]), nxt - c0)
+            for s in slides:
+                if _slide_overlaps_carrier(s, n):
+                    s1 = float(s["time_bars"]) + float(s["duration_bars"])
+                    new_dur = max(new_dur, s1 - c0)
+            new_dur = min(new_dur, max(1.0 / 64.0, float(bars) - c0))
+            upd = {**n, "duration_bars": new_dur}
+            updated_carriers.append(upd)
+            carrier_map[idx] = upd
         out = []
-        for n in notes:
-            nxt = next((s for s in starts if s > n["time_bars"] + 1e-6), float(bars))
-            out.append({**n, "duration_bars": max(n["duration_bars"], nxt - n["time_bars"])})
+        for idx, n in enumerate(notes):
+            if not n.get("slide"):
+                out.append(carrier_map[idx])
+            else:
+                covering = [c for c in updated_carriers if _slide_overlaps_carrier(n, c)]
+                if covering:
+                    best_c = max(covering, key=lambda c: float(c["time_bars"]) + float(c["duration_bars"]))
+                    c0 = float(best_c["time_bars"])
+                    c1 = c0 + float(best_c["duration_bars"])
+                    clamped = _clamp_slide_to_span(n, c0, c1)
+                    if clamped is not None:
+                        out.append(clamped)
         return out
     if treatment == "sparse":
-        kept = [n for i, n in enumerate(notes) if abs(n["time_bars"] - round(n["time_bars"])) < 1e-6 or i % 2 == 0]
+        slides = [n for n in notes if n.get("slide")]
+        kept_carriers: list[dict[str, Any]] = []
+        kept_carrier_indices: set[int] = set()
+        first_carrier_idx: int | None = None
+        carrier_ordinal = 0
+        for idx, n in enumerate(notes):
+            if n.get("slide"):
+                continue
+            if first_carrier_idx is None:
+                first_carrier_idx = idx
+            has_slide = any(_slide_overlaps_carrier(s, n) for s in slides)
+            if abs(n["time_bars"] - round(n["time_bars"])) < 1e-6 or carrier_ordinal % 2 == 0 or has_slide:
+                kept_carriers.append(n)
+                kept_carrier_indices.add(idx)
+            carrier_ordinal += 1
+        if not kept_carriers and first_carrier_idx is not None:
+            kept_carriers.append(notes[first_carrier_idx])
+            kept_carrier_indices.add(first_carrier_idx)
+        kept: list[dict[str, Any]] = []
+        for idx, n in enumerate(notes):
+            if not n.get("slide"):
+                if idx in kept_carrier_indices:
+                    kept.append(n)
+            else:
+                covering = [c for c in kept_carriers if _slide_overlaps_carrier(n, c)]
+                if covering:
+                    best_c = max(covering, key=lambda c: float(c["time_bars"]) + float(c["duration_bars"]))
+                    c0 = float(best_c["time_bars"])
+                    c1 = min(float(bars), c0 + float(best_c["duration_bars"]))
+                    clamped = _clamp_slide_to_span(n, c0, c1)
+                    if clamped is not None:
+                        kept.append(clamped)
         return kept or notes[:1]
-    if treatment == "push":
-        return [{**n, "time_bars": max(0.0, n["time_bars"] - 1 / 16)}
-                if abs(n["time_bars"] * 4 - round(n["time_bars"] * 4)) < 1e-6
-                and abs(n["time_bars"] - round(n["time_bars"])) >= 1e-6 else n for n in notes]
+    if treatment in ("push", "laid_back"):
+        is_push = treatment == "push"
+        # Tuple: (orig_carrier, orig_c0, orig_c1, new_c0, new_c1, delta)
+        carrier_records: list[tuple[dict[str, Any], float, float, float, float, float]] = []
+        shifted_carriers: dict[int, dict[str, Any]] = {}
+        min_dur = 1.0 / 64.0
+        for idx, n in enumerate(notes):
+            if n.get("slide"):
+                continue
+            c0 = float(n["time_bars"])
+            c_dur = float(n["duration_bars"])
+            c1 = c0 + c_dur
+            off_downbeat = (
+                abs(c0 * 4 - round(c0 * 4)) < 1e-6
+                and abs(c0 - round(c0)) >= 1e-6
+            )
+            if off_downbeat:
+                if is_push:
+                    new_c0 = max(0.0, c0 - 1 / 16)
+                else:
+                    max_c0 = max(c0, float(bars) - max(min(c_dur, 1 / 16), min_dur))
+                    new_c0 = min(c0 + 1 / 16, max_c0)
+            else:
+                new_c0 = c0
+            delta = new_c0 - c0
+            new_dur = max(min_dur, min(c_dur, float(bars) - new_c0)) if new_c0 < float(bars) else c_dur
+            new_c1 = min(float(bars), new_c0 + new_dur)
+            upd = {**n, "time_bars": new_c0, "duration_bars": new_dur}
+            shifted_carriers[idx] = upd
+            carrier_records.append((n, c0, c1, new_c0, new_c1, delta))
+        out = []
+        for idx, n in enumerate(notes):
+            if not n.get("slide"):
+                out.append(shifted_carriers[idx])
+                continue
+            s0 = float(n["time_bars"])
+            s1 = s0 + float(n["duration_bars"])
+            matches = [rec for rec in carrier_records if _slide_overlaps_carrier(n, rec[0])]
+            if not matches:
+                continue
+            # Prefer a carrier that fully contained the original slide, breaking ties by latest start <= s0.
+            best = max(matches, key=lambda r: (s1 <= r[2] + 1e-6, r[1]))
+            _, _, _, new_c0, new_c1, delta = best
+            clamped = _clamp_slide_to_span(n, new_c0, new_c1, shift=delta)
+            if clamped is not None:
+                out.append(clamped)
+        return out
     if treatment in ("stabs", "restrike"):
         grid = (0.0, 0.1875, 0.375, 0.625, 0.8125) if treatment == "stabs" else (0.0, 0.25, 0.5, 0.75)
         out = []
         for n in notes:
+            if n.get("slide"):
+                continue
             bar = int(n["time_bars"])
             for g in grid:
                 t = bar + g
@@ -1067,6 +1210,8 @@ def _treat(notes: list[dict[str, Any]], treatment: str, rng: random.Random, bars
     if treatment == "arp":
         by_time: dict[float, list[dict[str, Any]]] = {}
         for n in notes:
+            if n.get("slide"):
+                continue
             by_time.setdefault(n["time_bars"], []).append(n)
         out = []
         for t, chord in by_time.items():
@@ -1080,14 +1225,18 @@ def _treat(notes: list[dict[str, Any]], treatment: str, rng: random.Random, bars
         return out
     if treatment == "open_voicing":
         by_time = {}
+        slides = []
         for n in notes:
-            by_time.setdefault(n["time_bars"], []).append(n)
+            if n.get("slide"):
+                slides.append(n)
+            else:
+                by_time.setdefault(n["time_bars"], []).append(n)
         out = []
         for chord in by_time.values():
             chord.sort(key=lambda x: x["midi"])
             for i, n in enumerate(chord):
                 out.append({**n, "midi": n["midi"] + (12 if i == 1 and len(chord) >= 3 else 0)})
-        return out
+        return out + slides
     raise ValueError(f"Unknown treatment {treatment!r}")
 
 
@@ -1098,8 +1247,24 @@ def _mutate(notes: list[dict[str, Any]], rng: random.Random) -> list[dict[str, A
         return out
     for _ in range(max(1, len(out) // 4)):
         i = rng.randrange(len(out))
+        if out[i].get("slide"):
+            out[i]["midi"] = out[i]["midi"] + rng.choice((-12, 12))
+            continue
         if rng.random() < 0.5:
-            out[i]["time_bars"] = max(0.0, out[i]["time_bars"] + rng.choice((-1, 1)) / 16)
+            orig_t = float(out[i]["time_bars"])
+            orig_end = orig_t + float(out[i]["duration_bars"])
+            orig_col = int(out[i].get("color", 0))
+            new_t = max(0.0, orig_t + rng.choice((-1, 1)) / 16)
+            dt = new_t - orig_t
+            out[i]["time_bars"] = new_t
+            if dt != 0.0:
+                for other in out:
+                    if (
+                        other.get("slide")
+                        and int(other.get("color", 0)) == orig_col
+                        and orig_t - 1e-6 <= float(other["time_bars"]) < orig_end - 1e-6
+                    ):
+                        other["time_bars"] = max(new_t, float(other["time_bars"]) + dt)
         else:
             out[i]["midi"] = out[i]["midi"] + rng.choice((-12, 12))
     return out

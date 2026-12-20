@@ -32,7 +32,7 @@ import subprocess
 import tempfile
 import time
 import zipfile
-from collections import defaultdict
+from collections import defaultdict, deque
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -84,6 +84,9 @@ _MIDI_PPQ = 480
 _MAX_EXPORT_MIDI_NOTES = 200_000
 _MAX_EXPORT_MIDI_CHANNELS = 128
 _MAX_RENDER_SECONDS = 300.0
+_MAX_FL_STEM_TRACKS = 24
+_DEFAULT_FL_STEM_TIMEOUT_SEC = 90.0
+_MAX_FL_STEMS_TOTAL_TIMEOUT_SEC = 600.0
 _PREVIEW_SAMPLE_RATE = 44100
 _VALID_MIDI_DENOMINATORS: frozenset[int] = frozenset({1, 2, 4, 8, 16, 32, 64, 128})
 _LOG_DRUM_RE = re.compile(r"(?<![a-z0-9])log[\s_-]*drum\w*", re.IGNORECASE)
@@ -656,6 +659,20 @@ def export_flp_midi_pack(
 # 2. Delivery Pack Compliance, ZIP Packaging & Certificate Formatting
 # ---------------------------------------------------------------------------
 
+def _normalize_renderer_arg(value: Any, *, param_name: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(
+            f"Unsupported {param_name} {value!r}; choose from {', '.join(VALID_RENDERERS)}"
+        )
+    raw = value.strip().lower()
+    norm = _RENDERER_ALIASES.get(raw, raw)
+    if norm not in VALID_RENDERERS:
+        raise ValueError(
+            f"Unsupported {param_name} {value!r}; choose from {', '.join(VALID_RENDERERS)}"
+        )
+    return norm
+
+
 def _select_renderer(renderer: str) -> tuple[str, str]:
     """Resolve effective renderer ('preview' | 'fl') and selection reason."""
     if renderer == "preview":
@@ -678,6 +695,491 @@ def _select_renderer(renderer: str) -> tuple[str, str]:
     if fl_running:
         return "preview", "Interactive FL Studio is running; using offline streaming preview renderer"
     return "fl", f"FL Studio CLI available and idle ({fl_bin.name})"
+
+
+def _select_stems_renderer(stems_renderer: str, *, include_stems: bool) -> tuple[str | None, str]:
+    """Resolve effective stems renderer ('preview' | 'fl' | None) and selection reason."""
+    if not include_stems:
+        return None, "stems export disabled (include_stems=False)"
+    if stems_renderer == "auto":
+        return (
+            "preview",
+            "auto uses fast offline preview stems (pass stems_renderer='fl' for 1:1 FL Studio trackout stems)",
+        )
+    if stems_renderer == "preview":
+        return "preview", "explicitly requested preview stems renderer"
+    from . import fl_render
+
+    fl_bin = fl_render.executable()
+    fl_running = int(fl_render._check_fl_instance_count(fresh=True)) > 0
+    if fl_bin is None:
+        return "fl", "explicitly requested fl stems renderer (executable not found)"
+    if fl_running:
+        return "fl", "explicitly requested fl stems renderer (interactive FL is currently running)"
+    return "fl", f"FL Studio CLI available for 1:1 trackout stems ({fl_bin.name})"
+
+
+def _plan_active_stem_tracks(
+    guarded_flp: Path,
+    *,
+    max_tracks: int | None = None,
+) -> dict[str, Any]:
+    """Inspect active non-Master insert tracks, bus chains, and mute sets without touching disk.
+
+    Pure stdlib (delegates to ``flp_preview.inspect_flp_render_graph``). Keeps
+    downstream non-sidechain bus chains unmuted for each track so routed buses
+    and FX sends print authentically during FL Studio trackout stem renders.
+    """
+    from . import flp_preview
+
+    graph = flp_preview.inspect_flp_render_graph(guarded_flp)
+    mixer_tracks = graph.get("mixer_tracks") or []
+    routing = graph.get("mixer_routing") or {}
+    track_count = int(routing.get("track_count") or len(mixer_tracks))
+    has_current = track_count >= 3
+    max_insert = (track_count - 2) if has_current else max(0, track_count - 1)
+    mt_by_idx: dict[int, dict[str, Any]] = {
+        int(mt["index"]): mt
+        for mt in mixer_tracks
+        if isinstance(mt, dict) and mt.get("index") is not None
+    }
+
+    channels_by_track: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    master_routed_channels: list[str] = []
+    for ch in graph.get("channels") or []:
+        if not isinstance(ch, dict):
+            continue
+        if ch.get("kind") == "automation_clip":
+            continue
+        if ch.get("enabled") is False:
+            continue
+        t_idx = int(ch.get("mixer_track") or 0)
+        ch_label = str(ch.get("name") or ch.get("plugin") or f"Channel {int(ch.get('index', 0)) + 1}")
+        if t_idx == 0:
+            master_routed_channels.append(ch_label)
+        elif 1 <= t_idx <= max_insert:
+            channels_by_track[t_idx].append(ch)
+
+    all_active_tracks: list[int] = [
+        t_idx
+        for t_idx in sorted(channels_by_track)
+        if not bool((mt_by_idx.get(t_idx) or {}).get("muted", False))
+    ]
+
+    # Collect non-sidechain audible mixer routing edges so bus chains stay unmuted.
+    by_track = routing.get("by_track") or {}
+    audible_out: dict[int, list[int]] = defaultdict(list)
+    all_bus_targets: set[int] = set()
+    for src_raw, routes in by_track.items():
+        try:
+            src_i = int(src_raw)
+        except (TypeError, ValueError):
+            continue
+        if not (1 <= src_i <= max_insert):
+            continue
+        for route in routes or ():
+            if not isinstance(route, dict) or not route.get("enabled", True):
+                continue
+            if route.get("sidechain"):
+                continue
+            lvl = _finite_float(route.get("level"))
+            if lvl is not None and lvl <= 0.0:
+                continue
+            dst_i = int(route["dst"])
+            if 0 <= dst_i <= max_insert and dst_i != src_i:
+                audible_out[src_i].append(dst_i)
+                if dst_i >= 1:
+                    all_bus_targets.add(dst_i)
+
+    def _downstream_buses(start_track: int) -> list[int]:
+        seen: set[int] = {0, start_track}
+        queue: deque[int] = deque([start_track])
+        buses: list[int] = []
+        while queue:
+            cur = queue.popleft()
+            for dst in audible_out.get(cur, ()):
+                if dst in seen:
+                    continue
+                seen.add(dst)
+                if dst >= 1 and not bool((mt_by_idx.get(dst) or {}).get("muted", False)):
+                    buses.append(dst)
+                    queue.append(dst)
+        return sorted(buses)
+
+    unmuted_buses = {
+        b for b in all_bus_targets
+        if not bool((mt_by_idx.get(b) or {}).get("muted", False))
+    }
+    mute_universe = set(all_active_tracks) | unmuted_buses
+
+    if max_tracks is not None and len(all_active_tracks) > max_tracks:
+        selected_tracks = all_active_tracks[:max_tracks]
+        skipped_indices = all_active_tracks[max_tracks:]
+    else:
+        selected_tracks = all_active_tracks
+        skipped_indices = []
+
+    used_stem_names: dict[str, int] = defaultdict(int)
+    planned_tracks: list[dict[str, Any]] = []
+    for t_idx in selected_tracks:
+        mt = mt_by_idx.get(t_idx) or {}
+        t_name = str(mt.get("name") or f"Insert {t_idx}")
+        safe_track_name = _safe_filename(t_name, fallback=f"track_{t_idx:02d}")
+        base_fname = f"track_{t_idx:02d}_{safe_track_name}"
+        fkey = base_fname.casefold()
+        used_stem_names[fkey] += 1
+        final_fname = (
+            f"{base_fname}.wav"
+            if used_stem_names[fkey] == 1
+            else f"{base_fname}_{used_stem_names[fkey]}.wav"
+        )
+        bus_chain = _downstream_buses(t_idx)
+        keep_unmuted = {0, t_idx, *bus_chain}
+        mute_tracks = sorted(idx for idx in mute_universe if idx not in keep_unmuted)
+        ch_names = [
+            str(c.get("name") or c.get("plugin") or f"Channel {int(c.get('index', 0)) + 1}")
+            for c in channels_by_track[t_idx]
+        ]
+        planned_tracks.append({
+            "track": t_idx,
+            "name": t_name,
+            "filename": final_fname,
+            "relative_path": f"stems/{final_fname}",
+            "channels": ch_names,
+            "bus_chain": bus_chain,
+            "mute_tracks": mute_tracks,
+        })
+
+    return {
+        "track_count": track_count,
+        "max_insert": max_insert,
+        "has_ev236": any(mt.get("flags") is not None for mt in mixer_tracks),
+        "all_active_track_indices": all_active_tracks,
+        "planned_tracks": planned_tracks,
+        "skipped_tracks": [
+            {
+                "track": t_idx,
+                "name": str((mt_by_idx.get(t_idx) or {}).get("name") or f"Insert {t_idx}"),
+            }
+            for t_idx in skipped_indices
+        ],
+        "capped": bool(skipped_indices),
+        "master_routed_channels": master_routed_channels,
+    }
+
+
+def _measure_stem_audio(wav_path: Path) -> dict[str, Any]:
+    """Measure exact stem duration (seconds), RMS dBFS, sample peak dBFS, and true peak dBTP."""
+    try:
+        from . import loudness
+
+        m = loudness.measure(str(wav_path))
+        return {
+            "duration_sec": _safe_round(m.get("seconds"), 3),
+            "rms_dbfs": _safe_round(m.get("rms_dbfs"), 2),
+            "peak_dbfs": _safe_round(m.get("sample_peak_dbfs"), 2),
+            "true_peak_dbtp": _safe_round(m.get("true_peak_dbtp"), 2),
+        }
+    except Exception:  # noqa: BLE001 - fall back to stdlib wave header metrics
+        pass
+
+    import wave
+
+    duration_sec: float | None = None
+    try:
+        with wave.open(str(wav_path), "rb") as wf:
+            sr = wf.getframerate()
+            if sr > 0:
+                duration_sec = _safe_round(wf.getnframes() / float(sr), 3)
+    except (wave.Error, EOFError, OSError):
+        duration_sec = None
+    return {
+        "duration_sec": duration_sec,
+        "rms_dbfs": None,
+        "peak_dbfs": None,
+        "true_peak_dbtp": None,
+    }
+
+
+def _wav_frame_spec(wav_path: Path) -> tuple[int, int] | None:
+    """Return ``(frames, sample_rate)`` for a WAV file, or None if unreadable."""
+    try:
+        import soundfile as sf
+
+        info = sf.info(str(wav_path))
+        if info.frames > 0 and info.samplerate > 0:
+            return int(info.frames), int(info.samplerate)
+    except Exception:  # noqa: BLE001 - fall back to stdlib wave header
+        pass
+    import wave
+
+    try:
+        with wave.open(str(wav_path), "rb") as wf:
+            frames = int(wf.getnframes())
+            sr = int(wf.getframerate())
+            if frames > 0 and sr > 0:
+                return frames, sr
+    except (wave.Error, EOFError, OSError):
+        pass
+    return None
+
+
+def _pad_stem_to_frames(wav_path: Path, target_frames: int, expected_sr: int) -> bool:
+    """Losslessly zero-pad a shorter FL stem WAV to ``target_frames`` for 1:1 Master trackout alignment.
+
+    FL Studio renders individual dry tracks shorter than tracks with long reverb/delay
+    tails in 'Leave remainder' mode. Trailing zero-padding gives every trackout stem
+    exact sample-accurate duration parity with the Master WAV without altering any audio.
+    """
+    if target_frames <= 0 or expected_sr <= 0:
+        return False
+    try:
+        import numpy as np
+        import soundfile as sf
+
+        info = sf.info(str(wav_path))
+        if info.samplerate != expected_sr or info.frames <= 0 or info.frames >= target_frames:
+            return False
+        pad_frames = target_frames - int(info.frames)
+        # Guard against unreasonable allocation/writes (> 10 minutes at 96 kHz).
+        if pad_frames <= 0 or pad_frames > 96_000 * 600:
+            return False
+        fd, tmp_name = tempfile.mkstemp(prefix=".flmcp-pad-", suffix=".wav", dir=str(wav_path.parent))
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            with sf.SoundFile(str(wav_path), "r") as rfh, sf.SoundFile(
+                str(tmp_path),
+                "w",
+                samplerate=info.samplerate,
+                channels=info.channels,
+                subtype=info.subtype,
+                format=info.format,
+            ) as wfh:
+                block = 65536
+                while True:
+                    chunk = rfh.read(block, dtype="float64", always_2d=True)
+                    if len(chunk) == 0:
+                        break
+                    wfh.write(chunk)
+                zeros = np.zeros((min(block, pad_frames), info.channels), dtype=np.float64)
+                rem = pad_frames
+                while rem > 0:
+                    n = min(len(zeros), rem)
+                    wfh.write(zeros[:n])
+                    rem -= n
+            os.replace(tmp_path, wav_path)
+            return True
+        finally:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+    except Exception:  # noqa: BLE001 - never fail export if tail padding cannot run
+        log.debug("Could not zero-pad stem %s to %d frames", wav_path, target_frames, exc_info=True)
+        return False
+
+
+def _render_fl_trackout_stems(
+    guarded_flp: Path,
+    stem_plan: dict[str, Any],
+    *,
+    stage_root: Path,
+    stems_dir: Path,
+    overwrite: bool,
+    timeout_sec: float,
+    warnings: list[str],
+    align_frames: tuple[int, int] | None = None,
+) -> tuple[list[dict[str, Any]], list[Path]]:
+    """Render true 1:1 per-track stems sequentially through real FL Studio CLI (`fl_render.render`).
+
+    For each active non-Master insert track, writes a temporary muted sibling `.flp`
+    in ``stage_root`` toggling FL64/OsxFL-verified ``ev 236`` bit ``0x08`` via
+    ``flp_builder.build_flp(..., mixer_tracks=...)`` while preserving Master ``0``,
+    the target track, and its downstream bus chain unmuted.
+    """
+    from . import fl_render, flp_builder
+
+    if stem_plan.get("capped"):
+        skipped = stem_plan.get("skipped_tracks") or []
+        skipped_desc = ", ".join(f"{s['track']} ({s['name']})" for s in skipped[:6])
+        if len(skipped) > 6:
+            skipped_desc += f", ... (+{len(skipped) - 6} more)"
+        warnings.append(
+            f"FL trackout stems capped at {_MAX_FL_STEM_TRACKS} active insert tracks "
+            f"(project has {len(stem_plan.get('all_active_track_indices') or [])}; "
+            f"skipped: {skipped_desc})."
+        )
+
+    master_chs = stem_plan.get("master_routed_channels") or []
+    if master_chs:
+        ch_desc = ", ".join(master_chs[:8])
+        if len(master_chs) > 8:
+            ch_desc += f", ... (+{len(master_chs) - 8} more)"
+        warnings.append(
+            "Channel(s) routed directly to Master (track 0) cannot be isolated via mixer track muting "
+            f"and may bleed into FL trackout stems: {ch_desc}."
+        )
+
+    planned_tracks = list(stem_plan.get("planned_tracks") or [])
+    if not planned_tracks:
+        return [], []
+    if not stem_plan.get("has_ev236"):
+        raise RuntimeError(
+            "Source .flp has no mixer track definitions (ev 236) required for FL Studio trackout stem soloing."
+        )
+
+    # Pre-validate final destination stem paths & overwrite policy BEFORE launching any FL processes.
+    guarded_targets: list[tuple[dict[str, Any], Path]] = []
+    for item in planned_tracks:
+        dst_stem = path_guard.guard_path(
+            stems_dir / item["filename"],
+            mode="write",
+            purpose="track stem WAV",
+            allow_missing=True,
+        )
+        if not overwrite and dst_stem.exists():
+            raise FileExistsError(
+                f"Track stem file already exists: {dst_stem}; pass overwrite=True to replace it"
+            )
+        guarded_targets.append((item, dst_stem))
+
+    per_track_timeout = min(90.0, max(20.0, float(timeout_sec)))
+    total_budget = min(
+        _MAX_FL_STEMS_TOTAL_TIMEOUT_SEC,
+        per_track_timeout * len(guarded_targets),
+    )
+    deadline = time.monotonic() + total_budget
+
+    solo_flp_dir = stage_root / "fl_stems_flps"
+    solo_wav_dir = stage_root / "fl_stems_wavs"
+    solo_flp_dir.mkdir(parents=True, exist_ok=True)
+    solo_wav_dir.mkdir(parents=True, exist_ok=True)
+
+    staged_results: list[tuple[dict[str, Any], Path, Path]] = []
+    for item, dst_stem in guarded_targets:
+        t_num = int(item["track"])
+        t_name = str(item["name"])
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            raise RuntimeError(
+                f"FL Studio CLI trackout stem render exceeded total timeout budget "
+                f"({total_budget:.0f}s) before track {t_num} ({t_name})."
+            )
+        step_timeout = min(per_track_timeout, remaining)
+
+        mixer_tracks_spec: dict[str, dict[str, bool]] = {
+            "0": {"mute": False},
+            str(t_num): {"mute": False},
+        }
+        for bus_idx in item.get("bus_chain") or ():
+            mixer_tracks_spec[str(int(bus_idx))] = {"mute": False}
+        for mute_idx in item.get("mute_tracks") or ():
+            mixer_tracks_spec[str(int(mute_idx))] = {"mute": True}
+
+        solo_flp_path = solo_flp_dir / f"stem_{t_num:02d}_solo.flp"
+        built = flp_builder.build_flp(
+            solo_flp_path,
+            source_path=guarded_flp,
+            mixer_tracks=mixer_tracks_spec,
+            overwrite=True,
+            dry_run=False,
+        )
+        if not isinstance(built, dict) or not built.get("ok"):
+            raise RuntimeError(
+                f"Failed to prepare solo FLP for mixer track {t_num} ({t_name}): "
+                f"{(built or {}).get('error', 'unknown error') if isinstance(built, dict) else built!r}"
+            )
+
+        solo_out_base = solo_wav_dir / f"stem_{t_num:02d}_out"
+        try:
+            fl_res = fl_render.render(
+                str(solo_flp_path),
+                output_path=str(solo_out_base),
+                formats=("wav",),
+                timeout_sec=step_timeout,
+            )
+        finally:
+            try:
+                solo_flp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+        if not isinstance(fl_res, dict) or not fl_res.get("ok"):
+            err_msg = str((fl_res or {}).get("error") or "FL Studio CLI render failed")
+            hint = str((fl_res or {}).get("hint") or "")
+            raise RuntimeError(
+                f"FL Studio CLI stem render failed for track {t_num} ({t_name}): {err_msg}"
+                + (f" ({hint})" if hint else "")
+            )
+
+        outputs_map = fl_res.get("outputs") or {}
+        wav_src = Path(
+            (outputs_map.get("wav") or {}).get("path")
+            or fl_res.get("output_path")
+            or solo_out_base.with_suffix(".wav")
+        )
+        if not wav_src.is_file() or wav_src.stat().st_size <= 0:
+            raise RuntimeError(
+                f"FL Studio CLI reported success for track {t_num} ({t_name}) but did not produce {wav_src}"
+            )
+        staged_results.append((item, wav_src, dst_stem))
+
+    # Determine common alignment target (Master frame count when Master is FL-rendered,
+    # otherwise the longest FL-rendered stem) so dry tracks match reverbed tracks 1:1.
+    target_frames: int | None = None
+    target_sr: int | None = None
+    if align_frames is not None:
+        target_frames, target_sr = align_frames
+    else:
+        for _, wav_src, _ in staged_results:
+            spec = _wav_frame_spec(wav_src)
+            if spec is not None:
+                if target_sr is None:
+                    target_sr = spec[1]
+                if spec[1] == target_sr and (target_frames is None or spec[0] > target_frames):
+                    target_frames = spec[0]
+
+    stems_dir.mkdir(parents=True, exist_ok=True)
+    exported_stems: list[dict[str, Any]] = []
+    stem_paths_final: list[Path] = []
+    for item, wav_src, dst_stem in staged_results:
+        if not overwrite and dst_stem.exists():
+            raise FileExistsError(
+                f"Track stem file already exists: {dst_stem}; pass overwrite=True to replace it"
+            )
+        os.replace(wav_src, dst_stem)
+        raw_spec = _wav_frame_spec(dst_stem)
+        raw_dur = (
+            _safe_round(raw_spec[0] / float(raw_spec[1]), 3)
+            if raw_spec is not None and raw_spec[1] > 0
+            else None
+        )
+        tail_padded = False
+        if target_frames is not None and target_sr is not None:
+            tail_padded = _pad_stem_to_frames(dst_stem, target_frames, target_sr)
+        stem_paths_final.append(dst_stem)
+        metrics = _measure_stem_audio(dst_stem)
+        stem_entry: dict[str, Any] = {
+            "track": int(item["track"]),
+            "name": str(item["name"]),
+            "path": str(dst_stem),
+            "relative_path": f"stems/{dst_stem.name}",
+            "rms_dbfs": metrics["rms_dbfs"],
+            "peak_dbfs": metrics["peak_dbfs"],
+            "true_peak_dbtp": metrics["true_peak_dbtp"],
+            "duration_sec": metrics["duration_sec"],
+            "bytes": dst_stem.stat().st_size,
+            "renderer": "fl",
+            "bus_chain": list(item.get("bus_chain") or []),
+            "channels": list(item.get("channels") or []),
+        }
+        if tail_padded and raw_dur is not None:
+            stem_entry["raw_duration_sec"] = raw_dur
+            stem_entry["tail_padded_to_master"] = True
+        exported_stems.append(stem_entry)
+    return exported_stems, stem_paths_final
 
 
 def _evaluate_delivery_compliance(master_wav: Path, platform: str) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -870,6 +1372,7 @@ def _render_delivery_certificate_md(report: dict[str, Any]) -> str:
         f"| **FL Version** | {proj.get('fl_version') or 'Unknown'} |",
         f"| **Channels / Mixer Tracks / Patterns** | {proj.get('channel_count', 0)} / {proj.get('mixer_track_count', 0)} / {proj.get('pattern_count', 0)} |",
         f"| **Renderer Used** | `{report.get('renderer_used', 'preview')}` |",
+        f"| **Stems Renderer Used** | `{report.get('stems_renderer_used') or 'none'}` |",
         f"| **Target Platform** | `{report.get('platform', 'spotify')}` ({str(comp.get('target_status', 'unknown')).upper()}) |",
         "",
         "## Master Audio Measurements (BS.1770-4)",
@@ -942,39 +1445,41 @@ def export_delivery_pack(
     output_dir: str | Path,
     *,
     renderer: str = "auto",
+    stems_renderer: str = "auto",
     platform: str = "spotify",
     include_stems: bool = True,
     include_midi: bool = True,
     include_mp3: bool = False,
     zip_stems: bool = True,
     max_seconds: float | None = None,
+    timeout_sec: float = _DEFAULT_FL_STEM_TIMEOUT_SEC,
     overwrite: bool = False,
     dry_run: bool = True,
 ) -> dict[str, Any]:
     """Build a complete release / beat-lease delivery pack from a saved ``.flp`` project.
 
     When ``dry_run=True`` (default), inspects project metadata and returns the full
-    planned manifest (``planned_files``, ``renderer_selected``, ``platform``,
-    ``would_overwrite``) WITHOUT creating directories or writing any files.
+    planned manifest (``planned_files``, ``renderer_selected``, ``stems_renderer_selected``,
+    ``planned_stem_tracks``, ``platform``, ``would_overwrite``) WITHOUT creating
+    directories or writing any files.
 
     When ``dry_run=False``, renders Master WAV (+ optional MP3 & per-track stems +
     zip-slip-safe ``<stem>_stems.zip``), exports SMF Type 1 MIDI files into ``midi/``,
     measures BS.1770 loudness and multi-platform delivery compliance, and atomically
     writes ``DELIVERY_REPORT.json`` (``allow_nan=False``) and ``DELIVERY_CERTIFICATE.md``.
+
+    ``stems_renderer`` controls how per-track stems are rendered:
+    * ``"auto"`` (default): uses the fast ``< 500 ms`` offline streaming preview stems.
+    * ``"preview"``: forces headless ``flp_preview`` stems.
+    * ``"fl"`` (aliases ``"fl_studio"``, ``"fl64"``, ``"osxfl"``): renders true 1:1
+      per-track stems via real FL Studio CLI (``fl_render.render``) using temporary
+      muted sibling ``.flp`` files (up to ``_MAX_FL_STEM_TRACKS = 24`` active tracks).
     """
     t0 = time.perf_counter()
 
     # 1. Strict parameter validation BEFORE touching disk.
-    if not isinstance(renderer, str):
-        raise ValueError(
-            f"Unsupported renderer {renderer!r}; choose from {', '.join(VALID_RENDERERS)}"
-        )
-    raw_renderer = renderer.strip().lower()
-    eff_renderer_req = _RENDERER_ALIASES.get(raw_renderer, raw_renderer)
-    if eff_renderer_req not in VALID_RENDERERS:
-        raise ValueError(
-            f"Unsupported renderer {renderer!r}; choose from {', '.join(VALID_RENDERERS)}"
-        )
+    eff_renderer_req = _normalize_renderer_arg(renderer, param_name="renderer")
+    eff_stems_renderer_req = _normalize_renderer_arg(stems_renderer, param_name="stems_renderer")
 
     if not isinstance(platform, str) or platform.strip().lower() not in VALID_PLATFORMS:
         raise ValueError(
@@ -1001,6 +1506,10 @@ def export_delivery_pack(
                 f"max_seconds must be a finite number in (0, {_MAX_RENDER_SECONDS}], got {max_seconds!r}"
             )
         eff_max_sec = ms
+
+    eff_timeout_sec = _finite_float(timeout_sec)
+    if eff_timeout_sec is None or eff_timeout_sec <= 0.0:
+        raise ValueError(f"timeout_sec must be a positive finite number, got {timeout_sec!r}")
 
     # 2. Path security guards + .flp size ceiling.
     guarded_flp = _check_flp_file(flp_path)
@@ -1042,6 +1551,18 @@ def export_delivery_pack(
     }
 
     renderer_selected, renderer_reason = _select_renderer(eff_renderer_req)
+    stems_renderer_selected, stems_renderer_reason = _select_stems_renderer(
+        eff_stems_renderer_req,
+        include_stems=include_stems,
+    )
+    stem_plan: dict[str, Any] | None = (
+        _plan_active_stem_tracks(
+            guarded_flp,
+            max_tracks=_MAX_FL_STEM_TRACKS if stems_renderer_selected == "fl" else None,
+        )
+        if include_stems
+        else None
+    )
     safe_stem = _safe_filename(guarded_flp.stem, fallback="project")
 
     # 4. Build planned manifest (used for dry_run and pre-flight overwrite checks).
@@ -1129,7 +1650,17 @@ def export_delivery_pack(
                 would_overwrite.append(s_mid)
 
     if dry_run:
-        return _sanitize_json({
+        planned_stem_tracks = [
+            {
+                "track": item["track"],
+                "name": item["name"],
+                "channels": item["channels"],
+                "bus_chain": item["bus_chain"],
+                "relative_path": item["relative_path"],
+            }
+            for item in ((stem_plan or {}).get("planned_tracks") or [])
+        ]
+        dry_payload: dict[str, Any] = {
             "ok": True,
             "dry_run": True,
             "flp_path": str(guarded_flp),
@@ -1137,6 +1668,9 @@ def export_delivery_pack(
             "renderer_requested": eff_renderer_req,
             "renderer_selected": renderer_selected,
             "renderer_reason": renderer_reason,
+            "stems_renderer_requested": eff_stems_renderer_req,
+            "stems_renderer_selected": stems_renderer_selected,
+            "stems_renderer_reason": stems_renderer_reason,
             "platform": eff_platform,
             "include_stems": include_stems,
             "include_midi": include_midi,
@@ -1145,8 +1679,14 @@ def export_delivery_pack(
             "max_seconds": eff_max_sec,
             "project": project_meta,
             "planned_files": planned_entries,
+            "planned_stem_tracks": planned_stem_tracks,
+            "stems_capped": bool(stem_plan and stem_plan.get("capped")),
+            "max_fl_stem_tracks": _MAX_FL_STEM_TRACKS,
             "would_overwrite": would_overwrite,
-        })
+        }
+        if stem_plan and stem_plan.get("skipped_tracks"):
+            dry_payload["skipped_stem_tracks"] = stem_plan["skipped_tracks"]
+        return _sanitize_json(dry_payload)
 
     # 5. Enforce overwrite=False BEFORE creating any directory or temp staging folder.
     if not overwrite and would_overwrite:
@@ -1159,6 +1699,7 @@ def export_delivery_pack(
     guarded_out.mkdir(parents=True, exist_ok=True)
     staging_dir = tempfile.TemporaryDirectory(prefix=".flmcp-pack-", dir=str(guarded_out))
     renderer_used = renderer_selected
+    stems_renderer_used: str | None = stems_renderer_selected if include_stems else None
     preview_audit: dict[str, Any] | None = None
     mp3_exported = False
     exported_stems: list[dict[str, Any]] = []
@@ -1184,6 +1725,10 @@ def export_delivery_pack(
             )
 
         raw_stems_map: dict[str, dict[str, Any]] = {}
+        need_preview_stems = include_stems and stems_renderer_selected == "preview"
+        need_fl_stems = include_stems and stems_renderer_selected == "fl"
+        staged_master_src: Path | None = None
+        staged_mp3_src: Path | None = None
 
         if renderer_selected == "fl":
             from . import fl_render
@@ -1201,23 +1746,23 @@ def export_delivery_pack(
                 wav_src = Path((outputs_map.get("wav") or {}).get("path") or fl_res.get("output_path") or stage_master_wav)
                 if not wav_src.is_file():
                     raise RuntimeError(f"FL Studio CLI reported success but did not produce {wav_src}")
-                os.replace(wav_src, master_wav_path)
+                staged_master_src = wav_src
                 if include_mp3:
                     mp3_info = outputs_map.get("mp3") or {}
                     mp3_src = Path(mp3_info["path"]) if mp3_info.get("path") else (stage_root / f"{safe_stem}_master.mp3")
                     if mp3_src.is_file() and mp3_src.stat().st_size > 0:
-                        os.replace(mp3_src, master_mp3_path)
-                        mp3_exported = True
+                        staged_mp3_src = mp3_src
                     else:
                         warnings.append("FL Studio CLI did not produce an MP3 file; Master WAV was exported.")
-                if include_stems:
+                if need_preview_stems:
                     warnings.append(
                         "FL Studio CLI does not support split mixer tracks; per-track stems were rendered "
-                        "offline via the streaming preview engine."
+                        "offline via the streaming preview engine (pass stems_renderer='fl' for 1:1 FL Studio trackout stems)."
                     )
                     stem_res = _run_preview_render(stems=True, keep_master=False)
                     raw_stems_map = dict(stem_res.get("stems") or {})
                     preview_audit = dict(stem_res.get("audit") or {})
+                    stems_renderer_used = "preview"
             else:
                 err_msg = str(fl_res.get("error") or "FL Studio CLI render failed")
                 hint = str(fl_res.get("hint") or "")
@@ -1227,19 +1772,57 @@ def export_delivery_pack(
                     f"FL Studio CLI render unavailable ({err_msg}); fell back to offline streaming preview renderer."
                 )
                 renderer_used = "preview"
-                prev_res = _run_preview_render(stems=include_stems, keep_master=True)
-                os.replace(Path(prev_res["output_path"]), master_wav_path)
+                prev_res = _run_preview_render(stems=need_preview_stems, keep_master=True)
+                staged_master_src = Path(prev_res["output_path"])
                 raw_stems_map = dict(prev_res.get("stems") or {})
                 preview_audit = dict(prev_res.get("audit") or {})
+                if need_preview_stems:
+                    stems_renderer_used = "preview"
         else:
             renderer_used = "preview"
-            prev_res = _run_preview_render(stems=include_stems, keep_master=True)
-            os.replace(Path(prev_res["output_path"]), master_wav_path)
+            prev_res = _run_preview_render(stems=need_preview_stems, keep_master=True)
+            staged_master_src = Path(prev_res["output_path"])
             raw_stems_map = dict(prev_res.get("stems") or {})
             preview_audit = dict(prev_res.get("audit") or {})
+            if need_preview_stems:
+                stems_renderer_used = "preview"
 
-        # Move rendered track stems into guarded_out/stems/ with strictly sanitized filenames.
-        if include_stems and raw_stems_map:
+        # Render 1:1 real FL Studio trackout stems when explicitly requested.
+        if need_fl_stems:
+            if renderer_used == "preview":
+                warnings.append(
+                    "Master WAV was rendered via offline preview while stems were rendered via FL Studio CLI "
+                    "(pass renderer='fl' so Master and stems both come from FL Studio)."
+                )
+            assert stem_plan is not None
+            align_spec = (
+                _wav_frame_spec(staged_master_src)
+                if (renderer_used == "fl" and staged_master_src is not None)
+                else None
+            )
+            exported_stems, stem_paths_final = _render_fl_trackout_stems(
+                guarded_flp,
+                stem_plan,
+                stage_root=stage_root,
+                stems_dir=stems_dir,
+                overwrite=overwrite,
+                timeout_sec=eff_timeout_sec,
+                warnings=warnings,
+                align_frames=align_spec,
+            )
+            stems_renderer_used = "fl"
+            if not exported_stems:
+                warnings.append("No audible non-Master insert track stems were produced for this project.")
+
+        # Commit staged Master WAV (and FL-rendered MP3 if present) atomically into output_dir.
+        assert staged_master_src is not None
+        os.replace(staged_master_src, master_wav_path)
+        if staged_mp3_src is not None:
+            os.replace(staged_mp3_src, master_mp3_path)
+            mp3_exported = True
+
+        # Move preview-rendered track stems into guarded_out/stems/ with strictly sanitized filenames.
+        if need_preview_stems and raw_stems_map:
             stems_dir.mkdir(parents=True, exist_ok=True)
             used_stem_names: dict[str, int] = defaultdict(int)
             for track_key in sorted(raw_stems_map, key=lambda k: int(k)):
@@ -1273,8 +1856,9 @@ def export_delivery_pack(
                     "rms_dbfs": _safe_round(s_info.get("rms_dbfs"), 2),
                     "peak_dbfs": _safe_round(s_info.get("peak_dbfs"), 2),
                     "bytes": dst_stem.stat().st_size,
+                    "renderer": "preview",
                 })
-        elif include_stems:
+        elif need_preview_stems:
             warnings.append("No audible non-Master insert track stems were produced for this project.")
 
         # Zip stems with zip-slip-proof relative arcnames.
@@ -1354,6 +1938,10 @@ def export_delivery_pack(
             "renderer_selected": renderer_selected,
             "renderer_used": renderer_used,
             "renderer_reason": renderer_reason,
+            "stems_renderer_requested": eff_stems_renderer_req,
+            "stems_renderer_selected": stems_renderer_selected,
+            "stems_renderer_used": stems_renderer_used,
+            "stems_renderer_reason": stems_renderer_reason,
             "platform": eff_platform,
             "project": project_meta,
             "master_wav": str(master_wav_path),

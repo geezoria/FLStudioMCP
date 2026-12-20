@@ -33,17 +33,81 @@ MAX_COMPLETIONS = 20
 _NOTES = ("C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B")
 KEYS: tuple[str, ...] = tuple(f"{note} {mode}" for mode in ("minor", "major") for note in _NOTES)
 MOODS = ("dark", "dreamy", "uplifting", "melancholic", "aggressive", "chill", "euphoric", "cinematic")
-TEMPLATES = ("pop_standard", "trap_banger", "uk_drill_banger", "house_club", "dnb_roller", "edm_festival")
+TEMPLATES = (
+    "pop_standard",
+    "trap_banger",
+    "uk_drill_banger",
+    "house_club",
+    "dnb_roller",
+    "edm_festival",
+    "amapiano",
+    "afrobeats",
+    "uk_garage",
+    "melodic_techno",
+    "rnb_neosoul",
+    "phonk",
+)
 TARGET_LUFS = ("-14", "-11", "-9", "-8", "-6")
 BPMS = ("90", "120", "124", "128", "140", "150", "174")
 BARS = ("4", "8", "16", "32")
-DRUM_GENRES = ("trap", "house", "boom_bap", "drum_and_bass", "techno", "drill", "lofi", "reggaeton",
-               "afrobeats", "uk_garage", "dubstep", "breakbeat")
-KIT_STYLES = ("trap", "dark_trap", "uk_drill", "house", "dnb", "boom_bap", "lofi", "rnb", "pop", "techno")
+DRUM_GENRES = (
+    "trap",
+    "dark_trap",
+    "uk_drill",
+    "boom_bap",
+    "house",
+    "dnb",
+    "lofi",
+    "amapiano",
+    "afrobeats",
+    "uk_garage",
+    "melodic_techno",
+    "rnb_neosoul",
+    "phonk",
+    "drum_and_bass",
+    "techno",
+    "drill",
+    "reggaeton",
+    "dubstep",
+    "breakbeat",
+)
+KIT_STYLES = (
+    "trap",
+    "dark_trap",
+    "uk_drill",
+    "boom_bap",
+    "house",
+    "dnb",
+    "lofi",
+    "amapiano",
+    "afrobeats",
+    "uk_garage",
+    "melodic_techno",
+    "rnb_neosoul",
+    "phonk",
+    "rnb",
+    "pop",
+    "techno",
+)
 VOCAL_STYLES = ("modern_pop", "rap_dry", "airy_rnb", "intimate_acoustic", "rock", "radio_podcast", "aggressive_trap")
+PLATFORMS = ("spotify", "apple_music", "youtube", "club", "broadcast", "soundcloud")
+STEMS_MODES = ("fast", "fl", "none")
+SCRIPT_KINDS = ("vfx", "piano_roll")
 
 _SKETCH_STYLES: frozenset[str] = frozenset({
-    "dark_trap", "uk_drill", "trap", "boom_bap", "house", "dnb", "lofi",
+    "dark_trap",
+    "uk_drill",
+    "trap",
+    "boom_bap",
+    "house",
+    "dnb",
+    "lofi",
+    "amapiano",
+    "afrobeats",
+    "uk_garage",
+    "melodic_techno",
+    "rnb_neosoul",
+    "phonk",
 })
 _GENRE_TO_SKETCH_STYLE: dict[str, str] = {
     "dark_trap": "dark_trap",
@@ -60,22 +124,60 @@ _GENRE_TO_SKETCH_STYLE: dict[str, str] = {
     "hiphop": "boom_bap",
     "lofi": "lofi",
     "lo_fi": "lofi",
+    "lofi_hip_hop": "lofi",
+    "lo_fi_hip_hop": "lofi",
     "chillhop": "lofi",
-    "rnb": "boom_bap",
-    "r_and_b": "boom_bap",
+    "chill_hop": "lofi",
+    "study_beats": "lofi",
+    "amapiano": "amapiano",
+    "ama_piano": "amapiano",
+    "piano_house": "amapiano",
+    "sa_house": "amapiano",
+    "afrobeats": "afrobeats",
+    "afrobeat": "afrobeats",
+    "afro_beats": "afrobeats",
+    "afro": "afrobeats",
+    "afropop": "afrobeats",
+    "afro_pop": "afrobeats",
+    "uk_garage": "uk_garage",
+    "ukgarage": "uk_garage",
+    "ukg": "uk_garage",
+    "garage": "uk_garage",
+    "2step": "uk_garage",
+    "2_step": "uk_garage",
+    "two_step": "uk_garage",
+    "speed_garage": "uk_garage",
+    "melodic_techno": "melodic_techno",
+    "melodictechno": "melodic_techno",
+    "techno": "melodic_techno",
+    "afterlife": "melodic_techno",
+    "acid_techno": "melodic_techno",
+    "melodic_house": "melodic_techno",
+    "rnb_neosoul": "rnb_neosoul",
+    "rnb": "rnb_neosoul",
+    "r_n_b": "rnb_neosoul",
+    "r_and_b": "rnb_neosoul",
+    "r&b": "rnb_neosoul",
+    "r_&_b": "rnb_neosoul",
+    "neosoul": "rnb_neosoul",
+    "neo_soul": "rnb_neosoul",
+    "soul": "rnb_neosoul",
+    "phonk": "phonk",
+    "drift_phonk": "phonk",
+    "driftphonk": "phonk",
+    "memphis": "phonk",
+    "memphis_phonk": "phonk",
+    "cowbell_phonk": "phonk",
     "house": "house",
     "deep_house": "house",
     "tech_house": "house",
-    "techno": "house",
     "pop": "house",
     "reggaeton": "house",
-    "afrobeats": "house",
-    "uk_garage": "house",
-    "garage": "house",
     "edm": "house",
     "dnb": "dnb",
     "drum_and_bass": "dnb",
     "drum_n_bass": "dnb",
+    "drum_&_bass": "dnb",
     "jungle": "dnb",
     "breakbeat": "dnb",
     "liquid": "dnb",
@@ -100,6 +202,9 @@ _PER_PROMPT: dict[str, dict[str, tuple[str, ...]]] = {
     "make_beat": {"genre": DRUM_GENRES},
     "build_kit_workflow": {"style": KIT_STYLES},
     "vocal_production": {"style": VOCAL_STYLES},
+    "match_reference_mix": {"platform": PLATFORMS},
+    "export_release_pack": {"platform": PLATFORMS, "stems_mode": STEMS_MODES},
+    "create_fl_script": {"kind": SCRIPT_KINDS},
 }
 _COMMON: dict[str, tuple[str, ...]] = {
     "genre": DRUM_GENRES,
@@ -110,6 +215,7 @@ _COMMON: dict[str, tuple[str, ...]] = {
     "target_lufs": TARGET_LUFS,
     "bpm": BPMS,
     "bars": BARS,
+    "platform": PLATFORMS,
 }
 
 
@@ -147,8 +253,8 @@ def register(mcp: MCPServer) -> None:
 
     @mcp.prompt(title="Make a Beat")
     def make_beat(
-        genre: Annotated[str, Field(description="Target drum groove style or genre (e.g. 'trap', 'house', 'boom_bap', 'drum_and_bass').")],
-        bpm: Annotated[str, Field(description="Target project tempo in beats per minute (e.g. '124', '140', '174').")],
+        genre: Annotated[str, Field(description="Target drum groove style or genre (e.g. 'dark_trap', 'uk_drill', 'trap', 'boom_bap', 'house', 'dnb', 'lofi', 'amapiano', 'afrobeats', 'uk_garage', 'melodic_techno', 'rnb_neosoul', 'phonk').")],
+        bpm: Annotated[str, Field(description="Target project tempo in beats per minute (e.g. '112', '124', '140', '174').")],
         bars: Annotated[str, Field(description="Desired loop length in bars (e.g. '4', '8').")],
     ) -> str:
         """Build and verify a drum groove for a genre, tempo and loop length."""
@@ -445,7 +551,7 @@ def register(mcp: MCPServer) -> None:
 
     @mcp.prompt(title="Build a Custom Drum & 808 Kit")
     def build_kit_workflow(
-        style: Annotated[str, Field(description="Kit style that picks the drum and 808 sounds (e.g. 'trap', 'dark_trap', 'boom_bap', 'house', 'dnb').")] = "trap",
+        style: Annotated[str, Field(description="Kit style that picks the drum and 808 sounds (e.g. 'trap', 'dark_trap', 'uk_drill', 'boom_bap', 'house', 'dnb', 'lofi', 'amapiano', 'afrobeats', 'uk_garage', 'melodic_techno', 'rnb_neosoul', 'phonk').")] = "trap",
         key: Annotated[str, Field(description="Song key to tune the 808 and tonal hits to (e.g. 'F minor', 'C# minor'); empty to keep the default tuning.")] = "",
         project_path: Annotated[str, Field(description="Optional filesystem path to the saved FL Studio project (`.flp`) to stage the kit into; empty to resolve or ask for the open project's saved `.flp` path.")] = "",
     ) -> str:
@@ -498,7 +604,7 @@ def register(mcp: MCPServer) -> None:
     def arrange_from_reference(
         project_path: Annotated[str, Field(description="Filesystem path to the saved FL Studio project (`.flp`) to arrange offline in a transaction.")],
         reference_path: Annotated[str, Field(description="Optional filesystem path to a reference song (WAV, MP3, FLAC, OGG) whose section structure to follow; empty to use the template alone.")] = "",
-        template: Annotated[str, Field(description="Arrangement blueprint to use when no reference is given, or to fill gaps (e.g. 'pop_standard', 'trap_banger', 'house_club', 'dnb_roller', 'edm_festival').")] = "pop_standard",
+        template: Annotated[str, Field(description="Arrangement blueprint to use when no reference is given, or to fill gaps (e.g. 'pop_standard', 'trap_banger', 'uk_drill_banger', 'house_club', 'dnb_roller', 'edm_festival', 'amapiano', 'afrobeats', 'uk_garage', 'melodic_techno', 'rnb_neosoul', 'phonk').")] = "pop_standard",
     ) -> str:
         """Lay out a full song arrangement from a reference or blueprint as one previewed FLP transaction."""
         if reference_path:
@@ -555,4 +661,161 @@ def register(mcp: MCPServer) -> None:
                or the full-audio Claude Desktop bundle), then restart the MCP client.
             5. End with the next step I can try, such as the Make a Beat prompt or launching the
                standalone live Session Console with `flmcp console`.
+            """)
+
+    @mcp.prompt(title="Match Mix to a Reference")
+    def match_reference_mix(
+        reference_path: Annotated[str, Field(description="Filesystem path to the reference audio file (WAV, MP3, FLAC, OGG) whose tonal balance, stereo width and loudness to match.")],
+        platform: Annotated[str, Field(description="Target streaming or delivery platform for compliance checks (e.g. 'spotify', 'apple_music', 'youtube', 'club', 'broadcast', 'soundcloud').")] = "spotify",
+        project_path: Annotated[str, Field(description="Optional filesystem path to a saved `.flp` project to analyze offline; leave empty to capture the live FL Studio mix via loopback.")] = "",
+    ) -> str:
+        """Compare a live or offline mix against a reference, apply safe bounded EQ moves, and A/B in Session Console."""
+        proj = project_path.strip()
+        if proj:
+            source_desc = f"saved project `{proj}` offline"
+            match_args = f'{{"reference_path": {reference_path!r}, "flp_path": {proj!r}, "platform": {platform!r}}}'
+            mem_call = f'`fl_flp(action="memory_get", args={{"flp_path": {proj!r}}})`'
+            source_note = (
+                "This runs 100% offline with track-aware recommendations (or omit `flp_path` "
+                "to capture live FL Studio loopback audio when FL is open)."
+            )
+        else:
+            source_desc = "the live FL Studio mix (via loopback capture)"
+            match_args = f'{{"reference_path": {reference_path!r}, "platform": {platform!r}}}'
+            mem_call = '`fl_flp(action="memory_get")`'
+            source_note = (
+                "Leave `flp_path`/`mix_path` omitted for live FL loopback capture, or pass "
+                "`flp_path` for an offline `.flp` / `mix_path` for a rendered WAV."
+            )
+        return _START + dedent(f"""\
+            Match {source_desc} against reference `{reference_path}` for `{platform}` delivery.
+
+            1. Call {mem_call} (flat: `project_memory_get`) first and respect any saved track
+               roles, loudness targets or reference decisions.
+            2. Run 1-call `fl_mixer(action="match_reference", args={match_args})` (flat:
+               `mixer_match_reference`). {source_note}
+               Report the calibrated `match_score` (0..100), 7-band spectral and stereo-width
+               deltas, mono sub safety, `{platform}` LUFS/true-peak compliance, and the
+               prioritized EQ recommendations.
+            3. Before editing FL's mixer, save a rollback checkpoint with
+               `fl_mixer(action="checkpoint_save")`. Preview safe bounded Master Parametric EQ 2
+               or 3-band Track EQ convergence with `dry_run=True` first:
+               - Master EQ2 / limiter plan: `fl_mixer(action="fit_eq2_master", args={{"reference_path": {reference_path!r}, "dry_run": true}})`
+                 or `fl_mixer(action="converge_mix", args={{"reference_path": {reference_path!r}, "dry_run": true}})`
+               - Targeted per-track 3-band Track EQ: inspect with `fl_mixer(action="get_eq")`
+                 and propose bounded `fl_mixer(action="set_eq_band")` moves (<= 4 dB per step).
+               Present the exact proposed bands and dB deltas and wait for my explicit
+               confirmation before applying (`dry_run=False`).
+            4. After applying the approved moves, re-run `fl_mixer(action="match_reference")` to
+               verify score convergence and zero clipping. Open the Session Console via
+               `fl_project(action="session_console")` so I can A/B audition the processed mix
+               against the saved checkpoint (`fl_mixer(action="checkpoint_restore")` rolls back
+               instantly if the prior mix sounded better).
+            5. Save the reference path, `{platform}` target, and final match score with
+               `fl_flp(action="memory_update")`.
+            """)
+
+    @mcp.prompt(title="Export Release Delivery Pack")
+    def export_release_pack(
+        flp_path: Annotated[str, Field(description="Filesystem path to the saved FL Studio project (`.flp`) to package for release, label or beat-lease delivery.")],
+        output_dir: Annotated[str, Field(description="Destination folder where Master WAV, Stems ZIP, Type-1 MIDI pack, JSON report and Markdown certificate will be written.")],
+        platform: Annotated[str, Field(description="Primary target delivery platform for the 6-platform BS.1770 compliance certificate (e.g. 'spotify', 'apple_music', 'youtube', 'club', 'broadcast', 'soundcloud').")] = "spotify",
+        stems_mode: Annotated[str, Field(description="Stem export mode: 'fast' (offline headless preview stems), 'fl' (1:1 FL Studio CLI trackout stems via stems_renderer='fl' while FL is closed), or 'none' (skip stems).")] = "fast",
+    ) -> str:
+        """Preview and export Master WAV, Stems ZIP, Type-1 MIDI pack and 6-platform BS.1770 delivery certificate."""
+        mode = (stems_mode or "fast").strip().lower()
+        if mode == "fl":
+            stems_args = ', "include_stems": true, "stems_renderer": "fl", "renderer": "fl"'
+            stems_note = (
+                "Requested `stems_mode='fl'`: passes `stems_renderer=\"fl\"` (and `renderer=\"fl\"`) "
+                "for 1:1 FL Studio CLI trackout stems with full plugin/FX fidelity. Ensure "
+                "interactive FL Studio is closed before committing `dry_run=False`."
+            )
+        elif mode == "none":
+            stems_args = ', "include_stems": false'
+            stems_note = (
+                "Requested `stems_mode='none'`: skips stem export (`include_stems=false`). "
+                "If 1:1 FL Studio trackout stems are needed later, re-run with "
+                "`include_stems=true` and `stems_renderer=\"fl\"` (with FL Studio closed)."
+            )
+        else:
+            stems_args = ', "include_stems": true'
+            stems_note = (
+                "Using fast offline preview stems (`stems_mode='fast'`, works even while FL Studio "
+                "is open). Whenever 1:1 FL Studio trackout stems (including third-party VSTs and "
+                "full mixer FX chains) are required, pass `stems_renderer=\"fl\"` (with FL closed)."
+            )
+        preview_args = (
+            f'{{"flp_path": {flp_path!r}, "output_dir": {output_dir!r}, '
+            f'"platform": {platform!r}{stems_args}, "dry_run": true}}'
+        )
+        write_args = (
+            f'{{"flp_path": {flp_path!r}, "output_dir": {output_dir!r}, '
+            f'"platform": {platform!r}{stems_args}, "dry_run": false}}'
+        )
+        return _START + dedent(f"""\
+            Export a release delivery pack for `{flp_path}` into `{output_dir}` targeting
+            `{platform}` (`stems_mode={mode!r}`).
+
+            1. Call `fl_flp(action="sync_status", args={{"flp_path": {flp_path!r}}})` and
+               `fl_flp(action="inspect_flp", args={{"path": {flp_path!r}}})` to confirm the saved
+               project is up to date on disk and verify its tempo, channels, and mixer tracks.
+            2. Preview the complete bundle first with `dry_run=True` (never writes files):
+               `fl_flp(action="delivery_pack", args={preview_args})`
+               (canonical: `export_delivery_pack`, flat: `project_export_delivery_pack`).
+               {stems_note}
+               Show me the planned manifest (Master WAV, Stems ZIP, Type-1 MIDI pack,
+               `DELIVERY_REPORT.json`, and 6-platform BS.1770 `DELIVERY_CERTIFICATE.md`) plus
+               any warnings, and wait for my explicit confirmation before writing.
+            3. After I confirm, execute the atomic export with `dry_run=False`:
+               `fl_flp(action="delivery_pack", args={write_args})`.
+               This writes the Master WAV (+ optional MP3), per-track Stems ZIP, Type-1 full
+               arrangement + per-channel MIDI pack (`midi/*.mid`), `DELIVERY_REPORT.json`, and
+               the 6-platform BS.1770 Certificate (Spotify, Apple Music, YouTube, Club, Broadcast,
+               SoundCloud).
+            4. Report the exported file paths, integrated LUFS, true peak (dBTP), and per-platform
+               compliance status from the certificate, then log the release export in
+               `fl_flp(action="memory_update")`.
+            """)
+
+    @mcp.prompt(title="Create FL Studio 2026 Script")
+    def create_fl_script(
+        goal: Annotated[str, Field(description="Musical or control behavior the FL Studio 2026 script should perform (e.g. 'Euclidean polyrhythm arp', '808 bass slide generator', 'sidechain LFO controller').")],
+        kind: Annotated[str, Field(description="FL Studio script runtime: 'vfx' for Patcher VFX Script (`.fst` preset) or 'piano_roll' for Piano Roll script (`.pyscript`).")] = "vfx",
+    ) -> str:
+        """Design, AST-validate, offline-simulate and install an FL Studio 2026 VFX or Piano Roll script."""
+        norm_kind = "piano_roll" if (kind or "").strip().lower() in ("piano_roll", "pr", "pyscript") else "vfx"
+        if norm_kind == "vfx":
+            artifact_desc = "binary Patcher VFX Script `.fst` preset (`Plugin presets/Effects/VFX Script`)"
+            load_hint = "Load it in FL Studio 2026 via Patcher -> VFX Script -> preset browser."
+            router_hint = "`fl_piano_roll` (or its convenient `fl_plugins` VFX passthrough alias)"
+        else:
+            artifact_desc = "Piano Roll `.pyscript` file (`Piano roll scripts`)"
+            load_hint = "Run it in FL Studio 2026 via Piano Roll -> Tools -> Scripting."
+            router_hint = "`fl_piano_roll` (or `fl_plugins` passthrough alias)"
+        return _START + dedent(f"""\
+            Build and verify an FL Studio 2026 `{norm_kind}` script for: {goal}.
+
+            Use FL Studio 2026 Script Studio through {router_hint} (flat tools: `fl_script_list`,
+            `fl_script_generate`, `fl_script_install`).
+
+            1. Inspect available curated templates and already-installed scripts:
+               `fl_piano_roll(action="script_list", args={{"kind": {norm_kind!r}}})`
+               (or `fl_plugins(action="script_list", args={{"kind": {norm_kind!r}}})`).
+               Pick a matching `template_id` to customize or plan clean custom Python code if no
+               template fits.
+            2. Generate, AST-sandbox-validate, and deterministically simulate offline:
+               `fl_piano_roll(action="script_generate", args={{"kind": {norm_kind!r}, "simulate": true, ...}})`
+               (or `fl_plugins(action="script_generate", args={{"kind": {norm_kind!r}, "simulate": true, ...}})`),
+               passing either `template_id` + `params`/`custom_name` or custom `code`.
+               Verify `validation.ok == true` (zero forbidden imports/calls) and
+               `simulation.ok == true`, and summarize the simulated `ScriptDialog` controls and
+               emitted voices/notes.
+            3. Preview installation safely with `dry_run=True` first (no files written):
+               `fl_piano_roll(action="script_install", args={{"name": "<ScriptName>", "kind": {norm_kind!r}, "dry_run": true, ...}})`
+               (or `fl_plugins(action="script_install", ...)`).
+               Show the planned {artifact_desc} destination path and byte size, and wait for my
+               explicit confirmation before writing.
+            4. After I confirm, re-run `script_install` with `dry_run=False` to write the
+               {artifact_desc} atomically. {load_hint}
             """)
