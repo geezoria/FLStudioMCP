@@ -42,6 +42,8 @@ _CHORD_TEMPLATES: tuple[tuple[str, str, tuple[int, ...]], ...] = (
     ("sus2", "sus2", (0, 2, 7)),
     ("sus4", "sus4", (0, 5, 7)),
     ("min9", "m9", (0, 3, 7, 10, 2)),
+    ("min11", "m11", (0, 3, 10, 2, 5)),
+    ("min11", "m11", (0, 3, 7, 10, 2, 5)),
     ("maj9", "maj9", (0, 4, 7, 11, 2)),
     ("dom9", "9", (0, 4, 7, 10, 2)),
     ("7#5", "7#5", (0, 4, 8, 10)),
@@ -187,23 +189,97 @@ def _pearson(x: tuple[float, ...] | list[float], y: tuple[float, ...] | list[flo
     return num / (dx * dy) if dx > 1e-12 and dy > 1e-12 else 0.0
 
 
-def infer_key(notes: list[dict[str, Any]]) -> dict[str, Any]:
-    """Infer musical key and scale from normalized notes using Krumhansl-Schmuckler profiles."""
-    if not notes:
+def infer_key(
+    notes: list[dict[str, Any]],
+    *,
+    bass_notes: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Infer musical key and scale from normalized notes using Krumhansl-Schmuckler profiles.
+
+    When `bass_notes` is supplied (e.g., extracted from a multi-pattern `.flp`), bass pitch-class
+    distribution and bar-0 bass root anchor tonic selection so short extended-chord progressions
+    (like 4-bar D minor / A minor 9th/11th loops) lock onto their true minor tonic instead of
+    drifting to the relative major.
+    """
+    if not notes and not bass_notes:
         return {"root": "C", "root_pc": 0, "scale": "minor", "confidence": 0.0, "candidates": []}
 
-    hist = [0.0] * 12
+    chord_hist = [0.0] * 12
     for n in notes:
-        weight = max(0.05, n["duration_bars"]) * (0.5 + 0.5 * n["velocity"])
-        hist[n["midi"] % 12] += weight
+        weight = max(0.05, float(n["duration_bars"])) * (0.5 + 0.5 * float(n["velocity"]))
+        chord_hist[int(n["midi"]) % 12] += weight
+    chord_total = sum(chord_hist)
 
-    scored: list[tuple[float, int, str]] = []
+    bass_hist = [0.0] * 12
+    first_bass_pc: int | None = None
+    if bass_notes:
+        norm_bass = [
+            b for b in bass_notes
+            if isinstance(b, dict) and not b.get("muted") and not b.get("slide")
+        ]
+        if norm_bass:
+            earliest_t = min(float(b.get("time_bars", 0.0)) for b in norm_bass)
+            first_group = [
+                b for b in norm_bass
+                if float(b.get("time_bars", 0.0)) <= earliest_t + 0.05
+            ]
+            if first_group:
+                first_bass_pc = int(min(first_group, key=lambda b: int(b["midi"]))["midi"]) % 12
+            for b in norm_bass:
+                bw = max(0.05, float(b.get("duration_bars", b.get("length_bars", 0.25)))) * (
+                    0.5 + 0.5 * float(b.get("velocity", 0.8))
+                )
+                bass_hist[int(b["midi"]) % 12] += bw
+    bass_total = sum(bass_hist)
+
+    # Fallback low-register anchor when a single polyphonic track includes left-hand bass (< E3 / MIDI 52)
+    # alongside treble harmony (>= C4 / MIDI 60), without overriding monophonic bass or treble-only inputs.
+    low_hist = [0.0] * 12
+    low_first_pc: int | None = None
+    if bass_total <= 1e-9 and notes:
+        pitches = [int(n["midi"]) for n in notes]
+        if pitches and min(pitches) < 52 and max(pitches) >= 60:
+            low_notes = [n for n in notes if int(n["midi"]) < 52]
+            if low_notes:
+                earliest_l = min(float(n["time_bars"]) for n in low_notes)
+                first_l = [n for n in low_notes if float(n["time_bars"]) <= earliest_l + 0.05]
+                if first_l:
+                    low_first_pc = int(min(first_l, key=lambda n: int(n["midi"]))["midi"]) % 12
+                for n in low_notes:
+                    lw = max(0.05, float(n["duration_bars"])) * (0.5 + 0.5 * float(n["velocity"]))
+                    low_hist[int(n["midi"]) % 12] += lw
+    low_total = sum(low_hist)
+
+    hist = [0.0] * 12
+    if chord_total > 1e-9:
+        for pc in range(12):
+            hist[pc] += chord_hist[pc] / chord_total
+    if bass_total > 1e-9:
+        bass_norm = [v / bass_total for v in bass_hist]
+        for pc in range(12):
+            hist[pc] += 0.85 * bass_norm[pc]
+    else:
+        bass_norm = [0.0] * 12
+    low_norm = [v / low_total for v in low_hist] if low_total > 1e-9 else [0.0] * 12
+
+    scored: list[tuple[float, float, int, str]] = []
     for root in range(12):
         rotated = [hist[(root + i) % 12] for i in range(12)]
-        scored.append((_pearson(rotated, _KS_MAJOR), root, "major"))
-        scored.append((_pearson(rotated, _KS_MINOR), root, "minor"))
+        for sc_name, profile in (("major", _KS_MAJOR), ("minor", _KS_MINOR)):
+            r = _pearson(rotated, profile)
+            scale_pcs = {(root + iv) % 12 for iv in _SCALE_INTERVALS[sc_name]}
+            anchor = 0.0
+            if bass_total > 1e-9:
+                bass_in_scale = sum(bass_norm[pc] for pc in scale_pcs)
+                first_hit = 0.16 if first_bass_pc == root else 0.0
+                anchor = (0.20 * bass_norm[root] + first_hit) * bass_in_scale
+            elif low_total > 1e-9:
+                low_in_scale = sum(low_norm[pc] for pc in scale_pcs)
+                first_hit = 0.08 if low_first_pc == root else 0.0
+                anchor = (0.10 * low_norm[root] + first_hit) * low_in_scale
+            scored.append((r + anchor, r, root, sc_name))
     scored.sort(key=lambda item: -item[0])
-    best_r, best_pc, best_scale = scored[0]
+    best_total, best_r, best_pc, best_scale = scored[0]
     return {
         "root": NOTE_NAMES[best_pc],
         "root_pc": best_pc,
@@ -211,16 +287,27 @@ def infer_key(notes: list[dict[str, Any]]) -> dict[str, Any]:
         "confidence": round(max(0.0, min(1.0, (best_r + 1.0) / 2.0)), 3),
         "candidates": [
             {"key": f"{NOTE_NAMES[pc]} {sc}", "correlation": round(r, 3)}
-            for r, pc, sc in scored[:3]
+            for _tot, r, pc, sc in scored[:3]
         ],
     }
 
 
-def detect_bar_chords(notes: list[dict[str, Any]], num_bars: int, key_info: dict[str, Any]) -> list[dict[str, Any]]:
+def detect_bar_chords(
+    notes: list[dict[str, Any]],
+    num_bars: int,
+    key_info: dict[str, Any],
+    *,
+    bass_notes: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
     """Recognize the most likely chord in each bar (0..num_bars-1)."""
     key_root = int(key_info.get("root_pc", 0))
     key_scale = str(key_info.get("scale", "minor"))
     key_pcs = {(key_root + iv) % 12 for iv in _SCALE_INTERVALS.get(key_scale, _SCALE_INTERVALS["minor"])}
+    norm_bass = (
+        [b for b in bass_notes if isinstance(b, dict) and not b.get("muted") and not b.get("slide")]
+        if bass_notes
+        else []
+    )
 
     bar_chords: list[dict[str, Any]] = []
     last_chord: dict[str, Any] | None = None
@@ -236,6 +323,30 @@ def detect_bar_chords(notes: list[dict[str, Any]], num_bars: int, key_info: dict
             pc_weight[n["midi"] % 12] += overlap * (0.6 + 0.4 * n["velocity"])
             if lowest_midi is None or n["midi"] < lowest_midi:
                 lowest_midi = n["midi"]
+
+        # Derive external bass root for this bar when multi-pattern bass notes are supplied.
+        ext_bass_pc: int | None = None
+        if norm_bass:
+            b_pc_w: dict[int, float] = {}
+            earliest_b_t: float | None = None
+            earliest_b_pc: int | None = None
+            for bn in norm_bass:
+                bn0 = float(bn.get("time_bars", 0.0))
+                bn1 = bn0 + float(bn.get("duration_bars", bn.get("length_bars", 0.25)))
+                ov = min(b1, bn1) - max(b0, bn0)
+                if ov <= 1e-6:
+                    continue
+                bpc = int(bn["midi"]) % 12
+                b_pc_w[bpc] = b_pc_w.get(bpc, 0.0) + ov
+                if earliest_b_t is None or bn0 < earliest_b_t - 1e-5:
+                    earliest_b_t = bn0
+                    earliest_b_pc = bpc
+            if b_pc_w:
+                # Prefer downbeat bass note when it anchors the start of the bar, else longest bass pc.
+                if earliest_b_pc is not None and earliest_b_t is not None and (earliest_b_t - b0) < 0.125:
+                    ext_bass_pc = earliest_b_pc
+                else:
+                    ext_bass_pc = max(b_pc_w.items(), key=lambda kv: kv[1])[0]
 
         total_w = sum(pc_weight)
         if total_w <= 1e-6:
@@ -257,7 +368,8 @@ def detect_bar_chords(notes: list[dict[str, Any]], num_bars: int, key_info: dict
                 })
             continue
 
-        bass_pc = (lowest_midi % 12) if lowest_midi is not None else None
+        bass_pc = ext_bass_pc if ext_bass_pc is not None else ((lowest_midi % 12) if lowest_midi is not None else None)
+        active_pcs = {pc for pc in range(12) if pc_weight[pc] > total_w * 0.05}
         best_score = -1e9
         best_row: dict[str, Any] | None = None
         for root in range(12):
@@ -265,13 +377,45 @@ def detect_bar_chords(notes: list[dict[str, Any]], num_bars: int, key_info: dict
                 chord_pcs = {(root + iv) % 12 for iv in intervals}
                 in_w = sum(pc_weight[pc] for pc in chord_pcs)
                 out_w = total_w - in_w
-                # Reward chord coverage, penalize unplayed extensions and clashing out-of-chord notes.
-                active_members = sum(1 for pc in chord_pcs if pc_weight[pc] > total_w * 0.05)
-                coverage = active_members / len(chord_pcs)
-                bass_bonus = 0.45 if bass_pc == root else 0.0
-                diatonic_bonus = 0.12 if chord_pcs <= key_pcs else 0.0
-                simplicity = 0.04 if len(intervals) == 3 else 0.0
-                score = (in_w - 0.8 * out_w) / total_w + 0.45 * coverage + bass_bonus + diatonic_bonus + simplicity
+                # Reward chord coverage and penalize missing required tones (root, 3rd, 7th, extensions)
+                # so an incomplete 5-note altered template never beats a 100%-complete inverted triad.
+                active_members = sum(1 for pc in chord_pcs if pc in active_pcs)
+                n_tones = len(chord_pcs)
+                coverage = active_members / n_tones
+                missing_members = n_tones - active_members
+
+                missing_pen = 0.20 * missing_members
+                if root not in active_pcs:
+                    missing_pen += 0.25
+                has_3rd_tpl = (3 in intervals) or (4 in intervals)
+                if has_3rd_tpl:
+                    third_iv = 3 if 3 in intervals else 4
+                    if ((root + third_iv) % 12) not in active_pcs:
+                        missing_pen += 0.35
+                has_7th_tpl = (10 in intervals) or (11 in intervals)
+                if has_7th_tpl:
+                    seventh_iv = 10 if 10 in intervals else 11
+                    if ((root + seventh_iv) % 12) not in active_pcs:
+                        missing_pen += 0.30
+
+                # Scale bass bonus by completeness (coverage^2) and give modest credit for valid chord inversions.
+                if bass_pc == root:
+                    bass_bonus = 0.28 * (coverage * coverage)
+                elif bass_pc is not None and bass_pc in chord_pcs:
+                    bass_bonus = 0.08 * (coverage * coverage)
+                else:
+                    bass_bonus = 0.0
+
+                diatonic_bonus = 0.14 if chord_pcs <= key_pcs else 0.0
+                simplicity = 0.05 if n_tones == 3 else (0.02 if n_tones == 4 else 0.0)
+                score = (
+                    (in_w - 0.8 * out_w) / total_w
+                    + 0.45 * coverage
+                    - missing_pen
+                    + bass_bonus
+                    + diatonic_bonus
+                    + simplicity
+                )
                 if score > best_score:
                     best_score = score
                     best_row = {
@@ -489,17 +633,25 @@ def analyze_musical_context(
     ppq: int = 96,
     beats_per_bar: float = 4.0,
     lead_notes: list[dict[str, Any]] | None = None,
+    bass_notes: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Analyze existing Piano Roll notes into key, bar chords, melodic gaps, pitch range, and groove.
 
     When `lead_notes` is supplied alongside chord `notes`, key and bar-by-bar harmony are
     analyzed from `notes` while `melodic_gaps` and `pitch_range` are derived from `lead_notes`
     so countermelodies harmonize with chords without colliding with the vocal/lead.
+    When `bass_notes` is supplied (e.g. from multi-pattern `.flp` extraction), key and bar-chord
+    root detection incorporate the bass pattern's tonic anchor.
     """
     norm = normalize_notes(notes, ppq=ppq, beats_per_bar=beats_per_bar, include_slides=False)
     norm_lead = (
         normalize_notes(lead_notes, ppq=ppq, beats_per_bar=beats_per_bar, include_slides=False)
         if lead_notes is not None
+        else None
+    )
+    norm_bass = (
+        normalize_notes(bass_notes, ppq=ppq, beats_per_bar=beats_per_bar, include_slides=False)
+        if bass_notes is not None
         else None
     )
     max_end = max((n["time_bars"] + n["duration_bars"] for n in norm), default=4.0)
@@ -511,8 +663,8 @@ def analyze_musical_context(
         num_bars = int(bars)
     else:
         num_bars = max(1, min(512, int(math.ceil(max_end))))
-    key_info = infer_key(norm)
-    chords = detect_bar_chords(norm, num_bars, key_info)
+    key_info = infer_key(norm, bass_notes=norm_bass)
+    chords = detect_bar_chords(norm, num_bars, key_info, bass_notes=norm_bass)
     groove = extract_groove(norm, beats_per_bar=beats_per_bar)
 
     gap_source = norm_lead if norm_lead is not None else norm
@@ -1263,39 +1415,91 @@ def extract_flp_source_notes(
 
     chosen = max(pool, key=lambda c: (c["score"], len(c["raw_notes"]), -c["pattern_index"], -c["channel"]))
 
-    raw_sorted = sorted(
-        chosen["raw_notes"],
-        key=lambda n: (int(n.get("position_ticks", 0)), int(n.get("midi", 60)), 1 if n.get("slide") else 0),
-    )
-    total_source_notes = len(raw_sorted)
-    truncated = total_source_notes > max_notes
-    trimmed = raw_sorted[:max_notes]
+    # Also inspect all patterns for bass/808 anchor notes so multi-pattern `.flp` handoffs
+    # preserve true minor/major tonic inference on short extended-chord sketches.
+    all_patterns = [p for p in (inspected.get("patterns") or []) if isinstance(p, dict)]
+    bass_buckets: list[dict[str, Any]] = []
+    for pat in all_patterns:
+        b_pat_idx = int(pat.get("index", 1))
+        b_pat_name = pat.get("name")
+        b_raw_notes = [n for n in (pat.get("notes") or []) if isinstance(n, dict) and not n.get("muted")]
+        if not b_raw_notes:
+            continue
+        b_by_ch: dict[int, list[dict[str, Any]]] = {}
+        for n in b_raw_notes:
+            b_by_ch.setdefault(int(n.get("channel", 0)), []).append(n)
+        for ch_i, ch_notes in b_by_ch.items():
+            r_info = inferred_roles.get(str(ch_i)) or {}
+            b_role = str(r_info.get("role") or "other")
+            if b_role == "other" and b_pat_name:
+                pr, _ = project_memory.infer_role(str(b_pat_name))
+                if pr != "other":
+                    b_role = pr
+            if b_role in ("bass", "808"):
+                ch_name = str((ch_meta.get(ch_i) or {}).get("name") or r_info.get("name") or f"Channel {ch_i}")
+                non_slide = [n for n in ch_notes if not n.get("slide")]
+                if non_slide:
+                    bass_buckets.append({
+                        "pattern_index": b_pat_idx,
+                        "channel": ch_i,
+                        "channel_name": ch_name,
+                        "raw_notes": non_slide,
+                    })
 
-    notes_out: list[dict[str, Any]] = []
-    for n in trimmed:
-        pos_t = max(0, int(n.get("position_ticks", 0)))
-        len_t = max(1, int(n.get("length_ticks", 1)))
-        t_bars = round(pos_t / ticks_per_bar, 5)
-        l_bars = round(max(0.015625, len_t / ticks_per_bar), 5)
-        vel = round(max(0.05, min(1.0, float(n.get("velocity", 0.8)))), 3)
-        row: dict[str, Any] = {
-            "midi": max(0, min(127, int(n.get("midi", 60)))),
-            "time_bars": t_bars,
-            "length_bars": l_bars,
-            "duration_bars": l_bars,
-            "velocity": vel,
-            "channel": int(n.get("channel", chosen["channel"])),
-        }
-        if n.get("slide"):
-            row["slide"] = True
-        if n.get("porta"):
-            row["porta"] = True
-        notes_out.append(row)
+    bass_chosen = (
+        max(bass_buckets, key=lambda b: (len(b["raw_notes"]), -b["pattern_index"], -b["channel"]))
+        if bass_buckets
+        else None
+    )
+
+    def _convert_raw_notes(raw_list: list[dict[str, Any]], default_ch: int, limit: int) -> tuple[list[dict[str, Any]], int, bool]:
+        raw_sorted = sorted(
+            raw_list,
+            key=lambda n: (int(n.get("position_ticks", 0)), int(n.get("midi", 60)), 1 if n.get("slide") else 0),
+        )
+        total_cnt = len(raw_sorted)
+        trunc = total_cnt > limit
+        out_list: list[dict[str, Any]] = []
+        for n in raw_sorted[:limit]:
+            pos_t = max(0, int(n.get("position_ticks", 0)))
+            len_t = max(1, int(n.get("length_ticks", 1)))
+            t_bars = round(pos_t / ticks_per_bar, 5)
+            l_bars = round(max(0.015625, len_t / ticks_per_bar), 5)
+            vel = round(max(0.05, min(1.0, float(n.get("velocity", 0.8)))), 3)
+            row: dict[str, Any] = {
+                "midi": max(0, min(127, int(n.get("midi", 60)))),
+                "time_bars": t_bars,
+                "length_bars": l_bars,
+                "duration_bars": l_bars,
+                "velocity": vel,
+                "channel": int(n.get("channel", default_ch)),
+            }
+            if n.get("slide"):
+                row["slide"] = True
+            if n.get("porta"):
+                row["porta"] = True
+            out_list.append(row)
+        return out_list, total_cnt, trunc
+
+    notes_out, total_source_notes, truncated = _convert_raw_notes(
+        chosen["raw_notes"], chosen["channel"], max_notes,
+    )
+    bass_notes_out: list[dict[str, Any]] = []
+    bass_root_pcs: list[int] = []
+    if bass_chosen is not None:
+        bass_notes_out, _btot, _btrunc = _convert_raw_notes(
+            bass_chosen["raw_notes"], bass_chosen["channel"], min(max_notes, 512),
+        )
+        bass_root_pcs = list(dict.fromkeys(int(n["midi"]) % 12 for n in bass_notes_out))
 
     return {
         "ok": True,
         "path": str(guarded),
         "notes": notes_out,
+        "bass_notes": bass_notes_out,
+        "bass_channel": bass_chosen["channel"] if bass_chosen is not None else None,
+        "bass_channel_name": bass_chosen["channel_name"] if bass_chosen is not None else None,
+        "bass_root_pcs": bass_root_pcs,
         "note_count": len(notes_out),
         "total_source_notes": total_source_notes,
         "truncated": truncated,

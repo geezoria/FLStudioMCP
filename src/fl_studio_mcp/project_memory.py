@@ -52,6 +52,7 @@ _ROLE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
         ("808", r"808"),
         ("snare", r"snare|\bsnr\b|\bclap|\brim\b|rimshot"),
         ("hats", r"hi[\s_-]?hat|hihat|\bhats?\b|\bhh\b|\boh\b|\bch\b|shaker|\bride\b|cymbal|tambourine"),
+        ("bass", r"\blog[\s_-]?drums?\b"),
         ("drums", r"drum|\bperc|\btom|\bfpc\b|break|\bloop\b|slicex|fruity slicer|\bkit\b"),
         ("bass", r"bass|\bsub\b|reese|boobass"),
         ("vocal", r"vox|vocal|voice|acapella|acap|adlib|\bchop|vocodex|\bvoc\b|choir"),
