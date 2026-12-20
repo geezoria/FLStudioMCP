@@ -323,7 +323,7 @@ and mostly with FL closed.
 - **Live ↔ Offline Project Sync & Musical Ears 2.0** (`project_sync.py`, `musical_critique.py`) — tracks live FL vs disk `.flp` fingerprints (`in_sync` / `disk_ahead` / `fl_dirty` / `fl_closed` / `different_project`) with `project_sync_status`, `project_sync_handoff`, and a live Sync Banner in Session Console 4.0; analyzes sub-band `20–120 Hz` mono phase cancellation, onset groove pocket & swing, chroma tonal clashes, and bar-level arrangement dynamics via `mixer_critique_mix` and `audio_musical_critique`.
 - **FLBench, Agent Trajectory Evals & Bridge AST Audit** (`flbench/` package, `agent_eval.py`) — offline deterministic self-test & benchmark
   suite (**100/100** tasks across 20 categories, runnable via `fl_run_benchmark`
-  or `scripts/run_flbench.py`), **20/20** end-to-end producer agent trajectories (`scripts/eval_agent_trajectories.py` offline contract + live Anthropic/OpenAI/Gemini runner), strict bridge AST sandbox audit (`tests/test_bridge_audit.py`), real `FL64.exe`/`OsxFL`
+  or `scripts/run_flbench.py`), **30/30** end-to-end producer agent trajectories (`scripts/eval_agent_trajectories.py` offline contract + live Anthropic/OpenAI/Gemini runner), strict bridge AST sandbox audit (`tests/test_bridge_audit.py`), real `FL64.exe`/`OsxFL`
   behavioral E2E suite (`scripts/fl_smoke_e2e.py`), and Node.js Session Console
   DOM tests (`tests/js/session_console.test.mjs`).
 

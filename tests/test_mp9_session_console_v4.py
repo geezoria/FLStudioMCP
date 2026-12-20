@@ -691,44 +691,68 @@ def test_mp91_selftest_name_key_welcome_offline_overflow_and_mixer_journal(
     delta_bytes = len(json.dumps(delta, separators=(",", ":")).encode("utf-8"))
     assert delta_bytes < 150, f"Full-fields event: meters must stay < 150 B, got {delta_bytes} B: {delta}"
 
-    # 5. Live mixer strip console actions are journaled with exact inverses!
-    calls: list[tuple[str, dict[str, Any]]] = []
+    # 5. Live mixer strip console actions read LIVE trackInfo pre-edit (never stale cache) and
+    #    rollback invalidates _MIXER_CACHE so quick-undo & FL-side fader moves always restore exact dB!
+    live_track: dict[str, Any] = {"index": 1, "name": "Kick", "volume_db": -2.0, "is_muted": False, "is_solo": False}
 
     class _MixerBridge:
         def is_connected(self) -> bool:
             return True
 
         def call(self, cmd: str, **kw: Any) -> dict[str, Any]:
-            calls.append((cmd, kw))
             if cmd == "mixer.allTracks":
-                return {
-                    "tracks": [
-                        {"index": 1, "name": "Kick", "volume_db": -2.0, "is_muted": False, "is_solo": False},
-                    ]
-                }
-            if cmd == "mixer.mute":
-                return {"ok": True, "track": kw["track"], "is_muted": kw["muted"]}
-            if cmd == "mixer.solo":
-                return {"ok": True, "track": kw["track"], "is_solo": kw["solo"]}
-            if cmd == "mixer.setVolumeDb":
-                return {"ok": True, "track": kw["track"], "expected_db": kw["db"], "clamped": False}
+                return {"tracks": [dict(live_track)]}
             if cmd == "mixer.trackInfo":
-                return {"index": kw["track"], "name": "Kick", "volume_db": -6.0}
+                return dict(live_track)
+            if cmd == "mixer.mute":
+                live_track["is_muted"] = bool(kw["muted"])
+                return {"ok": True, "track": kw["track"], "is_muted": live_track["is_muted"]}
+            if cmd == "mixer.solo":
+                live_track["is_solo"] = bool(kw["solo"])
+                return {"ok": True, "track": kw["track"], "is_solo": live_track["is_solo"]}
+            if cmd == "mixer.setVolumeDb":
+                live_track["volume_db"] = float(kw["db"])
+                return {"ok": True, "track": kw["track"], "expected_db": live_track["volume_db"], "clamped": False}
             return {"ok": True}
 
-    monkeypatch.setattr(bridge_client, "get_client", lambda: _MixerBridge())
+    fake_bridge = _MixerBridge()
+    monkeypatch.setattr(bridge_client, "get_client", lambda: fake_bridge)
+    monkeypatch.setattr(action_journal, "get_client", lambda: fake_bridge)
     j = action_journal.get_journal()
     j.clear()
-    # Prime mixer cache so previous_muted / previous_db are captured for exact inverse!
-    console_server._collect_mixer_tracks(True)
     srv = console_server.ConsoleServer(port=0)
+
+    # 5a. Quick edit (-2 -> -6 dB), undo (-6 -> -2 dB) invalidates cache, next edit (-2 -> -9 dB) & undo -> -2 dB!
+    console_server._collect_mixer_tracks(True)
+    res_vol1 = srv._dispatch_direct("mixer_set_volume_db", {"track": 1, "db": -6.0})
+    assert res_vol1["previous_db"] == -2.0 and live_track["volume_db"] == -6.0
+    # Populate cache at -6 dB, then rollback via fl_rollback -> cache MUST invalidate and FL returns to -2 dB!
+    assert console_server._collect_mixer_tracks(True)[0]["volume_db"] == -6.0
+    rb1 = srv._dispatch_direct("fl_rollback", {"steps": 1, "dry_run": False})
+    assert rb1["ok"] is True and live_track["volume_db"] == -2.0
+    assert console_server._collect_mixer_tracks(True)[0]["volume_db"] == -2.0
+    res_vol2 = srv._dispatch_direct("mixer_set_volume_db", {"track": 1, "db": -9.0})
+    assert res_vol2["previous_db"] == -2.0 and live_track["volume_db"] == -9.0
+    rb2 = srv._dispatch_direct("fl_rollback", {"steps": 1, "dry_run": False})
+    assert rb2["ok"] is True and live_track["volume_db"] == -2.0
+
+    # 5b. Fader moved inside FL while cache is stale (-2 dB cached, FL moved to -20 dB):
+    #     console edit to -12 dB -> undo MUST restore -20 dB (NOT stale -2 dB)!
+    console_server._collect_mixer_tracks(True)  # cache holds -2.0 dB
+    live_track["volume_db"] = -20.0             # user drags fader inside FL Studio
+    res_vol3 = srv._dispatch_direct("mixer_set_volume_db", {"track": 1, "db": -12.0})
+    assert res_vol3["previous_db"] == -20.0 and live_track["volume_db"] == -12.0
+    rb3 = srv._dispatch_direct("fl_rollback", {"steps": 1, "dry_run": False})
+    assert rb3["ok"] is True and live_track["volume_db"] == -20.0
+
+    # 5c. Mute & solo capture live pre-edit state and undo via exact inverse!
     res_mute = srv._dispatch_direct("mixer_mute", {"track": 1, "muted": True})
-    assert res_mute["previous_muted"] is False
-    res_vol = srv._dispatch_direct("mixer_set_volume_db", {"track": 1, "db": -6.0})
-    assert res_vol["volume_db"] == -6.0
-    hist = j.history(limit=5)["entries"]
+    assert res_mute["previous_muted"] is False and live_track["is_muted"] is True
+    rb4 = srv._dispatch_direct("fl_rollback", {"steps": 1, "dry_run": False})
+    assert rb4["ok"] is True and live_track["is_muted"] is False
+    hist = j.history(limit=10)["entries"]
     assert any(e["tool"] == "mixer_mute" and e["strategy"] == "inverse" for e in hist)
-    assert any(e["tool"] == "mixer_set_volume_db" for e in hist)
+    assert any(e["tool"] == "mixer_set_volume_db" and e["strategy"] == "inverse" for e in hist)
     j.clear()
 
     # 6. fl_compose(action='variations') alias + distinct fl_script_generate/install errors.

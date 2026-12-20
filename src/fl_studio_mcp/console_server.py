@@ -1,4 +1,4 @@
-"""Standalone loopback HTTP server for the fLMCP Session Console 2.0.
+"""Standalone loopback HTTP server for the fLMCP Session Console 4.0.
 
 Serves the interactive Session Console (A/B audio audition, Takes Keep/Discard,
 Musical Diff, Background Jobs strip, Live <-> Offline Sync Banner, Action Journal)
@@ -2604,7 +2604,7 @@ class _ConsoleRequestHandler(http.server.BaseHTTPRequestHandler):
 
 
 class ConsoleServer:
-    """Loopback-only HTTP server exposing Session Console 2.0 to a local browser."""
+    """Loopback-only HTTP server exposing Session Console 4.0 to a local browser."""
 
     def __init__(
         self,
@@ -3130,14 +3130,18 @@ class ConsoleServer:
                 if top is not None and top.from_prior_session and top.strategy in {"checkpoint", "inverse"}:
                     allow_prior = True
 
-        return journal.rollback(
+        is_dry_run = bool(flat_args.get("dry_run", True))
+        res = journal.rollback(
             steps=steps,
-            dry_run=bool(flat_args.get("dry_run", True)),
+            dry_run=is_dry_run,
             allow_fl_undo=bool(flat_args.get("allow_fl_undo", True)),
             allow_global_undo=allow_global,
             allow_prior_session=allow_prior,
             skip_blocked=bool(flat_args.get("skip_blocked", False)),
         )
+        if not is_dry_run:
+            _invalidate_mixer_cache()
+        return res
 
     def _resolve_direct_project_path(
         self,
@@ -3323,15 +3327,16 @@ class ConsoleServer:
             if flat_name == "mixer_mute":
                 from .bridge_client import get_client
 
+                client = get_client()
                 tr = int(flat_args["track"])
                 prev_muted: bool | None = None
-                with _MIXER_CACHE_LOCK:
-                    if _MIXER_CACHE is not None:
-                        for row in _MIXER_CACHE[2]:
-                            if isinstance(row, dict) and row.get("index") == tr and isinstance(row.get("is_muted"), bool):
-                                prev_muted = row["is_muted"]
-                                break
-                res = get_client().call("mixer.mute", track=tr, muted=bool(flat_args["muted"]))
+                try:
+                    pre = client.call("mixer.trackInfo", track=tr)
+                    if isinstance(pre, dict) and isinstance(pre.get("is_muted"), bool):
+                        prev_muted = pre["is_muted"]
+                except Exception:  # noqa: BLE001
+                    log.debug("console mixer_mute: pre-edit trackInfo skipped", exc_info=True)
+                res = client.call("mixer.mute", track=tr, muted=bool(flat_args["muted"]))
                 _invalidate_mixer_cache()
                 out = dict(res) if isinstance(res, dict) else {"ok": True, "result": res}
                 if prev_muted is not None and "previous_muted" not in out:
@@ -3342,15 +3347,16 @@ class ConsoleServer:
             if flat_name == "mixer_solo":
                 from .bridge_client import get_client
 
+                client = get_client()
                 tr = int(flat_args["track"])
                 prev_solo: bool | None = None
-                with _MIXER_CACHE_LOCK:
-                    if _MIXER_CACHE is not None:
-                        for row in _MIXER_CACHE[2]:
-                            if isinstance(row, dict) and row.get("index") == tr and isinstance(row.get("is_solo"), bool):
-                                prev_solo = row["is_solo"]
-                                break
-                res = get_client().call("mixer.solo", track=tr, solo=bool(flat_args["solo"]))
+                try:
+                    pre = client.call("mixer.trackInfo", track=tr)
+                    if isinstance(pre, dict) and isinstance(pre.get("is_solo"), bool):
+                        prev_solo = pre["is_solo"]
+                except Exception:  # noqa: BLE001
+                    log.debug("console mixer_solo: pre-edit trackInfo skipped", exc_info=True)
+                res = client.call("mixer.solo", track=tr, solo=bool(flat_args["solo"]))
                 _invalidate_mixer_cache()
                 out = dict(res) if isinstance(res, dict) else {"ok": True, "result": res}
                 if prev_solo is not None and "previous_solo" not in out:
@@ -3365,12 +3371,12 @@ class ConsoleServer:
                 tr = int(flat_args["track"])
                 db_val = float(flat_args["db"])
                 prev_db: float | None = None
-                with _MIXER_CACHE_LOCK:
-                    if _MIXER_CACHE is not None:
-                        for row in _MIXER_CACHE[2]:
-                            if isinstance(row, dict) and row.get("index") == tr:
-                                prev_db = _safe_finite_float(row.get("volume_db"))
-                                break
+                try:
+                    pre = client.call("mixer.trackInfo", track=tr)
+                    if isinstance(pre, dict):
+                        prev_db = _safe_finite_float(pre.get("volume_db"))
+                except Exception:  # noqa: BLE001
+                    log.debug("console mixer_set_volume_db: pre-edit trackInfo skipped", exc_info=True)
                 res = client.call("mixer.setVolumeDb", track=tr, db=db_val)
                 _invalidate_mixer_cache()
                 out: dict[str, Any] = dict(res) if isinstance(res, dict) else {"ok": True, "track": tr, "db": db_val}

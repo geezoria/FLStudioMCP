@@ -1373,7 +1373,7 @@ def _render_delivery_certificate_md(report: dict[str, Any]) -> str:
         f"| **Channels / Mixer Tracks / Patterns** | {proj.get('channel_count', 0)} / {proj.get('mixer_track_count', 0)} / {proj.get('pattern_count', 0)} |",
         f"| **Renderer Used** | `{report.get('renderer_used', 'preview')}` |",
         f"| **Stems Renderer Used** | `{report.get('stems_renderer_used') or 'none'}` |",
-        f"| **Stems Match Master Engine** | {'Yes' if report.get('stems_match_master', True) else 'No (fast offline preview stems — pass stems_renderer=fl for 1:1 FL stems)'} |",
+        f"| **Stems Match Master Engine** | {'N/A (stems disabled)' if report.get('stems_match_master') is None else ('Yes' if report.get('stems_match_master') else 'No (fast offline preview stems — pass stems_renderer=fl for 1:1 FL stems)')} |",
         f"| **Target Platform** | `{report.get('platform', 'spotify')}` ({str(comp.get('target_status', 'unknown')).upper()}) |",
         "",
         "## Master Audio Measurements (BS.1770-4)",
@@ -1945,9 +1945,9 @@ def export_delivery_pack(
             "stems_renderer_used": stems_renderer_used,
             "stems_renderer_reason": stems_renderer_reason,
             "stems_match_master": (
-                (not include_stems)
-                or (stems_renderer_used is None)
-                or (renderer_used == stems_renderer_used)
+                None
+                if (not include_stems or stems_renderer_used is None)
+                else (renderer_used == stems_renderer_used)
             ),
             "platform": eff_platform,
             "project": project_meta,
