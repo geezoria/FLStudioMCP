@@ -152,16 +152,16 @@ def test_config_snippets_quotes_special_chars_on_windows_and_posix(monkeypatch):
         plain = cli.config_snippets("uvx", ["flmcp-studio"])
         assert "claude mcp add --scope user flmcp -- uvx flmcp-studio" in plain
 
-    # Windows copy-paste quoting: spaces, &, (, ), ', ", trailing backslash, Unicode.
+    # Windows copy-paste quoting (PowerShell single-quote escaping): spaces, &, (, ), ', ", backslash, Unicode.
     monkeypatch.setattr(cli.sys, "platform", "win32")
     win_cmd = r"C:\Program Files (x86)\R&D\O'Neil\Jiří\python.exe"
     win_args = ["-m", "fl_studio_mcp", "--tag", "a & b (1)'s", 'say "hi"', r"C:\My Dir\\"]
     win_text = cli.config_snippets(win_cmd, win_args)
     claude_line = next(line for line in win_text.splitlines() if line.startswith("claude mcp add"))
-    assert f'"{win_cmd}"' in claude_line
-    assert '"a & b (1)\'s"' in claude_line
-    assert '"say \\"hi\\""' in claude_line
-    assert '"C:\\My Dir\\\\\\\\"' in claude_line
+    assert "'C:\\Program Files (x86)\\R&D\\O''Neil\\Jiří\\python.exe'" in claude_line
+    assert "'a & b (1)''s'" in claude_line
+    assert "'say \"hi\"'" in claude_line
+    assert "'C:\\My Dir\\\\'" in claude_line
     assert " -m fl_studio_mcp " in claude_line
 
     # Verify JSON and Codex TOML sections parse back to exact values.

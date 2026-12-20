@@ -353,7 +353,7 @@ def test_install_fl_script_vfx_writes_real_fst_and_keeps_piano_roll_pyscript(
     monkeypatch.delenv(path_guard.ALLOWED_DIRS_ENV, raising=False)
 
     gen_vfx = studio.generate_fl_script("vfx_sidechain_lfo", custom_name="EDM Sidechain")
-    assert gen_vfx["filename_suggestion"] == "EDM_Sidechain.fst"
+    assert gen_vfx["filename_suggestion"] == "EDM Sidechain.fst"
 
     # Dry-run previews real .fst path (NEVER .pyscript for VFX!)
     prev_vfx = studio.install_fl_script(gen_vfx["code"], name="EDM Sidechain.pyscript", kind="vfx", dry_run=True)

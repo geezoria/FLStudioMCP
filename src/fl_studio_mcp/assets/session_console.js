@@ -2113,8 +2113,9 @@
       waveCanvas.setAttribute("tabindex", "0");
       waveCanvas.setAttribute("role", "slider");
       waveCanvas.setAttribute("aria-valuemin", "0");
-      if (!waveCanvas.getAttribute("aria-valuemax")) waveCanvas.setAttribute("aria-valuemax", "100");
-      if (!waveCanvas.getAttribute("aria-valuenow")) waveCanvas.setAttribute("aria-valuenow", "0");
+      var hasGetAttr = typeof waveCanvas.getAttribute === "function";
+      if (!hasGetAttr || !waveCanvas.getAttribute("aria-valuemax")) waveCanvas.setAttribute("aria-valuemax", "100");
+      if (!hasGetAttr || !waveCanvas.getAttribute("aria-valuenow")) waveCanvas.setAttribute("aria-valuenow", "0");
     }
   }
   if (waveCanvas && typeof waveCanvas.addEventListener === "function") {

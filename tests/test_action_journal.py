@@ -295,7 +295,7 @@ def test_journal_persists_across_restarts(monkeypatch, tmp_path):
     j.record("project_save", {}, result={"ok": True})
     data = json.loads(path.read_text(encoding="utf-8"))
     assert data["version"] == 1 and data["next_id"] == 4 and len(data["entries"]) == 3
-    assert not [p for p in path.parent.iterdir() if p.name != "journal.json"]  # temp file replaced
+    assert not [p for p in path.parent.iterdir() if p.name not in {"journal.json", ".locks"}]  # temp file replaced
 
     j2 = ActionJournal(persist_path=path)
     hist = j2.history()
@@ -426,21 +426,28 @@ def test_journal_lock_target_uses_private_state_locks_dir_and_falls_back_safely(
 ) -> None:
     state_root = tmp_path / "private_state"
     monkeypatch.setenv(state_store.STATE_DIR_ENV, str(state_root))
-    jpath = tmp_path / "custom" / "journal.json"
+    jpath_in = state_root / "sub" / "journal.json"
 
-    ns, lock_dir = action_journal._journal_lock_target(jpath)
+    ns, lock_dir = action_journal._journal_lock_target(jpath_in)
     assert ns.startswith("journal_")
     assert lock_dir == state_root / ".locks"
     assert lock_dir.is_dir()
     assert str(Path(tempfile.gettempdir()) / "flmcp-locks") not in str(lock_dir)
 
+    # Journals outside state_root keep locks in persist_path.parent / ".locks" (never polluting state_root).
+    jpath_ext = tmp_path / "custom" / "journal.json"
+    ns_ext, lock_dir_ext = action_journal._journal_lock_target(jpath_ext)
+    assert ns_ext.startswith("journal_")
+    assert lock_dir_ext == jpath_ext.parent / ".locks"
+    assert lock_dir_ext.is_dir()
+
     # When state_dir is blocked by a regular file, fall back safely to persist_path.parent / ".locks".
     blocked_state = tmp_path / "not_a_dir"
     blocked_state.write_text("file", encoding="utf-8")
     monkeypatch.setenv(state_store.STATE_DIR_ENV, str(blocked_state))
-    ns2, lock_dir2 = action_journal._journal_lock_target(jpath)
-    assert ns2 == ns
-    assert lock_dir2 == jpath.parent / ".locks"
+    ns2, lock_dir2 = action_journal._journal_lock_target(jpath_ext)
+    assert ns2 == ns_ext
+    assert lock_dir2 == jpath_ext.parent / ".locks"
     assert lock_dir2.is_dir()
 
     # Symlink rejection via lstat check in _ensure_private_lock_dir.
@@ -478,7 +485,7 @@ def test_journal_explicit_path_locks_even_when_persist_state_disabled(
     e = j.record("pattern_rename", {"index": 1}, result={"ok": True})
     assert e is not None and e.id == 1
     assert seen_calls and seen_calls[-1]["always_lock"] is True
-    lock_files = list((state_root / ".locks").glob(".journal_*.lock"))
+    lock_files = list((jpath.parent / ".locks").glob(".journal_*.lock"))
     assert len(lock_files) == 1
 
 

@@ -396,7 +396,7 @@ def test_build_flp_mixer_chains_fresh_and_existing(tmp_path):
     assert rows == [(0, 0, 777), (0, 2, 555), (1, 1, 42), (3, 0, 777), (3, 2, 555)]
 
     with pytest.raises(ValueError, match="mixer"):
-        flp_builder.build_flp(tmp_path / "bad.flp", mixer_chains={"126": _synthetic_chain()})
+        flp_builder.build_flp(tmp_path / "bad.flp", mixer_chains={"501": _synthetic_chain()})
     with pytest.raises(ValueError):
         flp_builder.build_flp(tmp_path / "bad.flp", mixer_chains={"1": {"slots": []}})
 

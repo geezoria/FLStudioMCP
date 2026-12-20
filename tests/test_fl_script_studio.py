@@ -72,7 +72,7 @@ def test_generate_fl_script_all_templates_and_param_overrides():
     )
     assert custom["params"]["pulses"] == 7
     assert custom["params"]["bars"] == 3
-    assert custom["filename_suggestion"] == "Trap_Hat_Euclid.pyscript"
+    assert custom["filename_suggestion"] == "Trap Hat Euclid.pyscript"
 
     # Clamping & error cases
     clamped = studio.generate_fl_script("pr_euclidean_rhythm", params={"steps": 999, "velocity": 5.0})
