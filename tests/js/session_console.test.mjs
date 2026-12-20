@@ -4493,3 +4493,637 @@ test("56. Narrow-dock ul.journal .tool wraps cleanly (flex:0 1 auto;max-width:10
   // Enforce zero innerHTML/outerHTML/insertAdjacentHTML/document.write sinks in production JS.
   assert.doesNotMatch(JS_SOURCE, /\b(?:innerHTML|outerHTML|insertAdjacentHTML|document\.write)\b/);
 });
+
+// ---------------------------------------------------------------------------
+// 57-66. Wave MP9-1: Session Console 4.0 Studio Companion UI/UX Tests
+// ---------------------------------------------------------------------------
+
+test("57. Studio Meter Bridge separates transport & meters, decays peak-hold ticks, latches/resets CLIP LED, and jumps on health pill", async (t) => {
+  // 2-row studio meter bridge gives generous >= 120px meter columns on desktop.
+  assert.ok(CSS_SOURCE.includes(".meter-bridge-row{"), "CSS must define dedicated .meter-bridge-row");
+  assert.match(CSS_SOURCE, /\.meter-bars\{[^}]*repeat\(4,minmax\(120px,1fr\)\)/);
+
+  const env = createConsoleSandbox({
+    initialState: {
+      project: { name: "MeterBridge" },
+      bridge: { connected: true, status: "online" },
+      meters: { peak_l: -2.0, peak_r: -6.0, lufs_integrated: -10.5, true_peak_db: -0.5 },
+      health: { ok: true, issue_count: 0, warn_count: 1, checks: [{ id: "pm", label: "Patch Mine", status: "warn", summary: "Not indexed" }] },
+    },
+  });
+  t.after(() => env.cleanup());
+  await tick();
+
+  const holdL = env.el("meter-hold-l");
+  const holdR = env.el("meter-hold-r");
+  const clipLed = env.el("meter-clip-led");
+  const healthPill = env.el("health-pill");
+  assert.equal(healthPill.textContent, "1 warning");
+  assert.ok(healthPill.classList.contains("busy"));
+  assert.ok(holdL.classList.contains("active"), "L peak-hold tick should activate");
+  assert.ok(holdR.classList.contains("active"), "R peak-hold tick should activate");
+  const initHoldLeft = parseFloat(holdL.style.left);
+  assert.ok(initHoldLeft >= 95, `expected high peak hold near -2 dB, got ${holdL.style.left}`);
+  assert.equal(clipLed.classList.contains("hot"), false, "CLIP LED must stay off below -0.1 dBFS / 0.0 dBTP");
+
+  // Drop signal to -30 dB -> peak-hold decays smoothly over virtual timer ticks!
+  env.pushToolResult({
+    resource_uri: CONSOLE_URI,
+    meters: { peak_l: -30.0, peak_r: -30.0, lufs_integrated: -14.0, true_peak_db: -6.0 },
+  });
+  assert.equal(parseFloat(holdL.style.left), initHoldLeft, "Peak-hold holds momentarily before decay");
+  env.advanceTimers(1800);
+  assert.ok(parseFloat(holdL.style.left) < initHoldLeft, "Peak-hold should decay smoothly toward lower peak");
+
+  // Spike to -0.05 dBFS -> red CLIP LED lights up and latches even after level drops.
+  env.pushToolResult({
+    resource_uri: CONSOLE_URI,
+    meters: { peak_l: -0.05, peak_r: -8.0, lufs_integrated: -8.0, true_peak_db: -0.05 },
+  });
+  assert.ok(clipLed.classList.contains("hot"), "CLIP LED must light red at >= -0.1 dBFS");
+  assert.equal(clipLed.getAttribute("aria-pressed"), "true");
+
+  env.pushToolResult({
+    resource_uri: CONSOLE_URI,
+    meters: { peak_l: -12.0, peak_r: -12.0, lufs_integrated: -12.0, true_peak_db: -3.0 },
+  });
+  assert.ok(clipLed.classList.contains("hot"), "CLIP LED should latch until user resets it");
+  clipLed.click();
+  assert.equal(clipLed.classList.contains("hot"), false, "Clicking CLIP LED resets latch when clean");
+
+  // True Peak >= 0.0 dBTP also triggers CLIP LED.
+  env.pushToolResult({
+    resource_uri: CONSOLE_URI,
+    meters: { peak_l: -3.0, peak_r: -3.0, true_peak_db: 0.2 },
+  });
+  assert.ok(clipLed.classList.contains("hot"), "CLIP LED must light at TP >= 0.0 dBTP");
+
+  // Clicking Studio Health pill jumps directly to Setup & Health tab and focuses #tab-setup.
+  healthPill.click();
+  assert.equal(env.el("tab-setup").getAttribute("aria-selected"), "true");
+  assert.equal(env.el("panel-setup").hidden, false);
+  assert.equal(env.el("panel-studio").hidden, true);
+  assert.equal(env.document.activeElement, env.el("tab-setup"));
+
+  // Teardown clears peak-hold timer with zero leaks.
+  env.sendFromParent({ jsonrpc: "2.0", id: 777, method: "ui/resource-teardown", params: {} });
+  assert.equal(env.pendingTimerCount(), 0);
+});
+
+test("58. 3-Tab progressive disclosure (Studio | Mix & Master | Setup & Health) enforces WAI-ARIA & keyboard navigation", async (t) => {
+  assert.ok(HTML_SOURCE.includes('role="tablist"'));
+  assert.ok(HTML_SOURCE.includes('role="tab"'));
+  assert.ok(HTML_SOURCE.includes('role="tabpanel"'));
+
+  const env = createConsoleSandbox({
+    initialState: {
+      project: { name: "TabsTest" },
+      meters: { lufs_integrated: -11.2, true_peak_db: -1.1, correlation: 0.82 },
+    },
+  });
+  t.after(() => env.cleanup());
+  await tick();
+
+  const tabStudio = env.el("tab-studio");
+  const tabMix = env.el("tab-mix");
+  const tabSetup = env.el("tab-setup");
+  const panelStudio = env.el("panel-studio");
+  const panelMix = env.el("panel-mix");
+  const panelSetup = env.el("panel-setup");
+
+  // Default state: Studio active, Mix & Master + Setup & Health hidden, gauges still populated.
+  assert.equal(tabStudio.getAttribute("aria-selected"), "true");
+  assert.equal(tabStudio.getAttribute("aria-controls"), "panel-studio");
+  assert.equal(tabStudio.getAttribute("tabindex"), "0");
+  assert.equal(tabMix.getAttribute("aria-selected"), "false");
+  assert.equal(tabMix.getAttribute("tabindex"), "-1");
+  assert.equal(tabSetup.getAttribute("aria-selected"), "false");
+  assert.equal(panelStudio.hidden, false);
+  assert.equal(panelMix.hidden, true);
+  assert.equal(panelSetup.hidden, true);
+  assert.equal(env.el("g-lufs").textContent, "-11.2");
+
+  // Keyboard ArrowRight cycles Studio -> Mix & Master -> Setup & Health -> Studio.
+  tabStudio.focus();
+  const ev1 = tabStudio.fire("keydown", { key: "ArrowRight" });
+  assert.equal(ev1.defaultPrevented, true);
+  assert.equal(tabMix.getAttribute("aria-selected"), "true");
+  assert.equal(tabMix.getAttribute("tabindex"), "0");
+  assert.equal(panelMix.hidden, false);
+  assert.equal(panelStudio.hidden, true);
+  assert.equal(env.document.activeElement, tabMix);
+
+  tabMix.fire("keydown", { key: "ArrowRight" });
+  assert.equal(tabSetup.getAttribute("aria-selected"), "true");
+  assert.equal(panelSetup.hidden, false);
+  assert.equal(env.document.activeElement, tabSetup);
+
+  tabSetup.fire("keydown", { key: "ArrowRight" });
+  assert.equal(tabStudio.getAttribute("aria-selected"), "true");
+  assert.equal(panelStudio.hidden, false);
+
+  // ArrowLeft wraps backwards Studio -> Setup & Health; Home jumps to Studio; End jumps to Setup.
+  tabStudio.fire("keydown", { key: "ArrowLeft" });
+  assert.equal(tabSetup.getAttribute("aria-selected"), "true");
+  tabSetup.fire("keydown", { key: "Home" });
+  assert.equal(tabStudio.getAttribute("aria-selected"), "true");
+  tabStudio.fire("keydown", { key: "End" });
+  assert.equal(tabSetup.getAttribute("aria-selected"), "true");
+
+  // Click switches cleanly back to Mix & Master.
+  tabMix.click();
+  assert.equal(tabMix.getAttribute("aria-selected"), "true");
+  assert.equal(panelMix.hidden, false);
+  assert.equal(panelSetup.hidden, true);
+});
+
+test("59a. Live Mixer Strip renders active tracks safely, escapes XSS, disables offline, and survives 5 Hz meters without focus loss", async (t) => {
+  const { MockEventSource, instances } = createMockEventSourceFactory();
+  const xssName = '<img src=x onerror=alert(1)>808 Bus';
+
+  // Offline & empty shows calm 1-line hint (never 125 empty rows).
+  const offlineEnv = createConsoleSandbox({
+    initialState: {
+      project: { name: "OfflineMixer" },
+      bridge: { connected: false, status: "offline" },
+      mixer_tracks: [],
+    },
+  });
+  t.after(() => offlineEnv.cleanup());
+  assert.equal(offlineEnv.el("mixer-tracks").hidden, true);
+  assert.equal(offlineEnv.el("mixer-hint").hidden, false);
+  assert.match(offlineEnv.el("mixer-hint").textContent, /Connect FL Studio/i);
+
+  // Populated mixer with XSS name, unsafe CSS color, and >17 tracks (capped at 17!).
+  const manyTracks = Array.from({ length: 24 }, (_, i) => ({
+    index: i,
+    name: i === 0 ? "Master" : i === 1 ? xssName : `Insert ${i}`,
+    volume_db: i === 0 ? 0.0 : -4.5,
+    is_muted: i === 2,
+    is_solo: i === 1,
+    color: i === 1 ? "red;background:url(evil)" : "#4CC38A",
+  }));
+  const env = createConsoleSandbox({
+    initialState: {
+      project: { name: "LiveMixer" },
+      bridge: { connected: true, status: "online" },
+      mixer_tracks: manyTracks,
+    },
+    standaloneApi: { baseUrl: "", token: "tok-mx", eventsPath: "/api/events" },
+    eventSourceClass: MockEventSource,
+  });
+  t.after(() => env.cleanup());
+  instances[0].emit("open");
+
+  const grid = env.el("mixer-tracks");
+  assert.equal(grid.hidden, false);
+  assert.equal(grid.children.length, 17, "Mixer strip must cap at Master + 16 active inserts");
+  assert.equal(env.el("mixer-count").textContent, "17 tracks");
+
+  // XSS escaped and malicious CSS color fell back safely to #636C71.
+  const card1 = grid.children[1];
+  const html1 = serializeHtml(card1);
+  assert.ok(!html1.includes("<img"), "Track name XSS must be escaped");
+  assert.ok(html1.includes("&lt;img src=x onerror=alert(1)&gt;808 Bus"));
+  const accent1 = card1.children[0];
+  assert.equal(accent1.style.background, "#636C71", "Non-hex CSS color must be rejected");
+  assert.equal(grid.children[0].children[0].style.background, "#4CC38A");
+
+  // 5 Hz `event: meters` does NOT rebuild #mixer-tracks or drop focus on Mute button!
+  let replaceCount = 0;
+  const origReplace = grid.replaceChildren.bind(grid);
+  grid.replaceChildren = (...nodes) => {
+    replaceCount += 1;
+    return origReplace(...nodes);
+  };
+  const muteBtn0 = findElements(grid.children[0], (n) => n.classList.contains("mx-mute"))[0];
+  muteBtn0.focus();
+  instances[0].emit("meters", {
+    data: JSON.stringify({ transport: { playing: true, bar: 4 }, meters: { peak_l: -3.0, peak_r: -3.5 } }),
+  });
+  assert.equal(replaceCount, 0, "event: meters must never rebuild #mixer-tracks");
+  assert.equal(env.document.activeElement, muteBtn0);
+
+  // Going offline disables every mixer button & fader cleanly.
+  instances[0].emit("state", {
+    data: JSON.stringify({
+      resource_uri: CONSOLE_URI,
+      bridge: { connected: false, status: "offline" },
+      mixer_tracks: manyTracks.slice(0, 3),
+    }),
+  });
+  const allBtns = findElements(grid, (n) => n.tag === "button" || n.tag === "input");
+  assert.ok(allBtns.length > 0 && allBtns.every((b) => b.disabled === true));
+});
+
+test("59b. Live Mixer Strip dispatches Mute/Solo/Volume dB over standalone HTTP and compact fl_mixer iframe", async (t) => {
+  // 1) Standalone HTTP mode -> POST /api/action flat mixer tools
+  const httpPosts = [];
+  const httpEnv = createConsoleSandbox({
+    initialState: {
+      project: { name: "HttpMixer" },
+      bridge: { connected: true, status: "online" },
+      mixer_tracks: [
+        { index: 0, name: "Master", volume_db: 0.0, is_muted: false, is_solo: false, color: "#F29B38" },
+        { index: 3, name: "Kick", volume_db: -3.0, is_muted: false, is_solo: false, color: "#5AB0F0" },
+      ],
+    },
+    standaloneApi: { baseUrl: "", token: "tok-mx-http", pollMs: 0, sse: false },
+    fetchImpl: async (_url, opts) => {
+      const body = JSON.parse(opts.body);
+      httpPosts.push(body);
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            ok: true,
+            result: { ok: true, index: body.arguments.track, is_muted: body.arguments.muted ?? false, is_solo: body.arguments.solo ?? false },
+            state: {
+              resource_uri: CONSOLE_URI,
+              bridge: { connected: true, status: "online" },
+              mixer_tracks: [
+                { index: 0, name: "Master", volume_db: 0.0, is_muted: false, is_solo: false, color: "#F29B38" },
+                {
+                  index: 3,
+                  name: "Kick",
+                  volume_db: body.name === "mixer_set_volume_db" ? body.arguments.db : -3.0,
+                  is_muted: body.name === "mixer_mute" ? body.arguments.muted : false,
+                  is_solo: body.name === "mixer_solo" ? body.arguments.solo : false,
+                  color: "#5AB0F0",
+                },
+              ],
+            },
+          };
+        },
+      };
+    },
+  });
+  t.after(() => httpEnv.cleanup());
+
+  const kickCard = () => httpEnv.el("mixer-tracks").children[1];
+  findElements(kickCard(), (n) => n.classList.contains("mx-mute"))[0].click();
+  await tick();
+  findElements(kickCard(), (n) => n.classList.contains("mx-solo"))[0].click();
+  await tick();
+  const slider = findElements(kickCard(), (n) => n.tag === "input")[0];
+  slider.value = "-6.5";
+  slider.fire("input"); // preview only: zero POSTs!
+  assert.equal(httpPosts.length, 2, "slider input must only preview dB without flooding POSTs");
+  slider.fire("change");
+  await tick();
+
+  assert.deepEqual(httpPosts, [
+    { name: "mixer_mute", arguments: { track: 3, muted: true } },
+    { name: "mixer_solo", arguments: { track: 3, solo: true } },
+    { name: "mixer_set_volume_db", arguments: { track: 3, db: -6.5 } },
+  ]);
+
+  // 2) Compact MCP Apps iframe mode -> fl_mixer compact router
+  const compactEnv = createConsoleSandbox({
+    initialState: {
+      project: { name: "CompactMixer" },
+      bridge: { connected: true, status: "online" },
+      tools: { refresh: "fl_project", diff: "fl_flp", morph: "fl_plugins" },
+      tool_actions: { refresh: "session_console", diff: "version_diff", morph: "patch_morph" },
+      mixer_tracks: [
+        { index: 2, name: "Lead", volume_db: -2.0, is_muted: true, is_solo: false, color: "#4CC38A" },
+      ],
+    },
+    onToolCall(params) {
+      const act = params.arguments && params.arguments.action;
+      const a = (params.arguments && params.arguments.args) || {};
+      if (act === "mute") return { structuredContent: { ok: true, index: a.track, is_muted: a.muted } };
+      if (act === "solo") return { structuredContent: { ok: true, index: a.track, is_solo: a.solo } };
+      if (act === "set_volume_db") return { structuredContent: { ok: true, index: a.track, volume_db: a.db } };
+      return { structuredContent: { ok: true } };
+    },
+  });
+  t.after(() => compactEnv.cleanup());
+  await tick();
+
+  const leadCard = () => compactEnv.el("mixer-tracks").children[0];
+  findElements(leadCard(), (n) => n.classList.contains("mx-mute"))[0].click();
+  await tick();
+  findElements(leadCard(), (n) => n.classList.contains("mx-solo"))[0].click();
+  await tick();
+  const leadSlider = findElements(leadCard(), (n) => n.tag === "input")[0];
+  leadSlider.value = "-1.0";
+  leadSlider.fire("change");
+  await tick();
+
+  assert.deepEqual(compactEnv.toolCalls(), [
+    { name: "fl_mixer", arguments: { action: "mute", args: { track: 2, muted: false } } },
+    { name: "fl_mixer", arguments: { action: "solo", args: { track: 2, solo: true } } },
+    { name: "fl_mixer", arguments: { action: "set_volume_db", args: { track: 2, db: -1 } } },
+  ]);
+});
+
+test("60. 7-Band Reference Mix Match renders SVG spectrum, deltas, stereo widths, match score, suggestions, and escapes XSS", async (t) => {
+  const xssRef = '<svg onload=alert(1)>Ref.wav';
+  const xssAct = 'Cut <script>evil()</script> 2.4 dB at 400 Hz';
+
+  const env = createConsoleSandbox({
+    initialState: {
+      project: { name: "RefMatch" },
+      reference_match: {
+        match_score: 86.4,
+        platform: "spotify",
+        reference_name: xssRef,
+        bands: [
+          { key: "sub", label: "Sub", mix_relative_db: -8.0, reference_relative_db: -8.5, tonal_delta_db: 0.5, mix_stereo_width: 0.08 },
+          { key: "low_bass", label: "Low Bass", mix_relative_db: -6.2, reference_relative_db: -7.0, tonal_delta_db: 0.8, mix_stereo_width: 0.14 },
+          { key: "upper_bass", label: "Upper Bass", mix_relative_db: -9.0, reference_relative_db: -10.2, tonal_delta_db: 1.2, mix_stereo_width: 0.25 },
+          { key: "low_mid", label: "Low Mid", mix_relative_db: -10.4, reference_relative_db: -12.8, tonal_delta_db: 2.4, mix_stereo_width: 0.42 },
+          { key: "mid", label: "Mid", mix_relative_db: -11.5, reference_relative_db: -11.0, tonal_delta_db: -0.5, mix_stereo_width: 0.55 },
+          { key: "presence", label: "Presence", mix_relative_db: -14.8, reference_relative_db: -13.0, tonal_delta_db: -1.8, mix_stereo_width: 0.62 },
+          { key: "air", label: "Air", mix_relative_db: -20.0, reference_relative_db: -18.5, tonal_delta_db: -1.5, mix_stereo_width: 0.71 },
+        ],
+        actions: [
+          { category: "eq", priority: 2, summary: xssAct, recommended_move: "Cut 1.8 dB at 400 Hz on Master Mid EQ" },
+        ],
+      },
+    },
+  });
+  t.after(() => env.cleanup());
+
+  assert.equal(env.el("ref-match-score").hidden, false);
+  assert.equal(env.el("ref-match-score").textContent, "Match 86/100");
+  assert.ok(env.el("ref-match-score").classList.contains("ok"));
+  assert.equal(env.el("tab-mix-badge").textContent, "86");
+  assert.ok(env.el("ref-match-meta").textContent.includes(xssRef));
+  assert.ok(!serializeHtml(env.el("ref-match-meta")).includes("<svg"));
+
+  const svgTexts = collectTexts(env.el("ref-match-svg"));
+  for (const band of ["Sub", "Low Bass", "Upper Bass", "Low Mid", "Mid", "Presence", "Air"]) {
+    assert.ok(svgTexts.includes(band), `SVG must include band label ${band}`);
+  }
+  assert.ok(svgTexts.includes("+2.4 dB"));
+  assert.ok(svgTexts.includes("-1.8 dB"));
+  assert.ok(svgTexts.includes("W 42%"), "SVG must render per-band stereo width indicator");
+
+  const acts = env.el("ref-match-actions");
+  assert.equal(acts.hidden, false);
+  assert.equal(acts.children.length, 1);
+  assert.ok(collectTexts(acts).includes(xssAct));
+  assert.ok(!serializeHtml(acts).includes("<script>"));
+});
+
+test("61. 6-Platform BS.1770 Delivery Compliance renders all 6 platform cards, PASS/WARN/FAIL pills, metrics, and escapes XSS", async (t) => {
+  const xssNote = 'Check <img src=x onerror=alert(1)> ceiling';
+  const env = createConsoleSandbox({
+    initialState: {
+      project: { name: "Delivery" },
+      delivery_compliance: {
+        source: "<script>bad</script>Master.wav",
+        integrated_lufs: -13.6,
+        true_peak_dbtp: -0.9,
+        mono_loss_db: -0.8,
+        dc_offset: 0.0002,
+        platforms: {
+          spotify: { status: "pass", target_lufs: -14.0, max_true_peak_dbtp: -1.0, notes: ["Ready"] },
+          apple_music: { status: "warn", target_lufs: -16.0, max_true_peak_dbtp: -1.0, notes: [xssNote] },
+          youtube: { status: "pass", target_lufs: -14.0, max_true_peak_dbtp: -1.0 },
+          tidal: { status: "pass", target_lufs: -14.0, max_true_peak_dbtp: -1.0 },
+          soundcloud: { status: "pass", target_lufs: -14.0, max_true_peak_dbtp: -1.0 },
+          club: { status: "fail", target_lufs: -8.0, max_true_peak_dbtp: -0.5, notes: ["Too quiet for club"] },
+        },
+      },
+    },
+  });
+  t.after(() => env.cleanup());
+
+  assert.equal(env.el("delivery-empty").hidden, true);
+  assert.equal(env.el("delivery-platforms").hidden, false);
+  assert.equal(env.el("delivery-platforms").children.length, 6);
+
+  const metricTexts = collectTexts(env.el("delivery-metrics")).join(" | ");
+  assert.match(metricTexts, /LUFS -13\.6/);
+  assert.match(metricTexts, /True Peak -0\.9 dBTP/);
+  assert.match(metricTexts, /Mono Loss -0\.8 dB/);
+  assert.match(metricTexts, /DC Offset 0\.0002/);
+
+  const cardTexts = env.el("delivery-platforms").children.map((c) => collectTexts(c));
+  assert.equal(cardTexts[0][0], "Spotify");
+  assert.equal(cardTexts[0][1], "PASS");
+  assert.equal(cardTexts[1][0], "Apple Music");
+  assert.equal(cardTexts[1][1], "WARN");
+  assert.equal(cardTexts[2][0], "YouTube");
+  assert.equal(cardTexts[3][0], "Tidal");
+  assert.equal(cardTexts[4][0], "SoundCloud");
+  assert.equal(cardTexts[5][0], "Club");
+  assert.equal(cardTexts[5][1], "FAIL");
+
+  assert.ok(!serializeHtml(env.el("delivery-meta")).includes("<script>"));
+  assert.ok(!serializeHtml(env.el("delivery-platforms")).includes("<img"));
+});
+
+test("62. Setup & Health checklist surfaces Welcome Modal warnings and 1-click Run Self-Test dispatches HTTP & compact iframe", async (t) => {
+  // 1) Standalone HTTP mode -> POST /api/action fl_setup({action: "self_test"})
+  const httpBodies = [];
+  const httpEnv = createConsoleSandbox({
+    initialState: {
+      project: { name: "HealthHttp" },
+      bridge: { connected: false, status: "offline" },
+      health: {
+        ok: false,
+        issue_count: 1,
+        warn_count: 1,
+        welcome_modal_open: true,
+        open_dialogs: ["Welcome to FL Studio"],
+        checks: [
+          { id: "bridge", label: "FL Studio Bridge", status: "fail", summary: "Offline" },
+          { id: "welcome_modal", label: "FL Studio Modal Dialogs", status: "warn", summary: "Welcome dialog open <img src=x>" },
+        ],
+      },
+    },
+    standaloneApi: { baseUrl: "", token: "tok-health", pollMs: 0, sse: false },
+    fetchImpl: async (_url, opts) => {
+      httpBodies.push(JSON.parse(opts.body));
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            ok: true,
+            result: { ok: true, summary: "Self-test passed (5 pass, 0 warn)" },
+            state: {
+              resource_uri: CONSOLE_URI,
+              bridge: { connected: true, status: "online" },
+              health: {
+                ok: true,
+                issue_count: 0,
+                warn_count: 0,
+                checks: [
+                  { id: "bridge_ping", label: "FL Studio Bridge", status: "pass", summary: "Online 4.2 ms" },
+                ],
+              },
+            },
+          };
+        },
+      };
+    },
+  });
+  t.after(() => httpEnv.cleanup());
+
+  assert.equal(httpEnv.el("health-pill").textContent, "1 issue");
+  assert.ok(httpEnv.el("health-pill").classList.contains("bad"));
+  assert.equal(httpEnv.el("tab-setup-badge").textContent, "2");
+  assert.equal(httpEnv.el("health-checks").children.length, 2);
+  assert.ok(!serializeHtml(httpEnv.el("health-checks")).includes("<img"));
+
+  httpEnv.el("btn-run-selftest").click();
+  await tick();
+  assert.deepEqual(httpBodies, [{ name: "fl_setup", arguments: { action: "self_test" } }]);
+  assert.equal(httpEnv.el("health-pill").textContent, "Studio Ready");
+  assert.ok(httpEnv.el("health-pill").classList.contains("ok"));
+  assert.equal(httpEnv.el("tab-setup-badge").hidden, true);
+  assert.equal(httpEnv.el("toast").textContent, "Self-test passed (5 pass, 0 warn)");
+
+  // 2) Compact iframe mode -> fl_project({action: "setup", args: {action: "self_test"}}) and updates checklist from steps!
+  const compactEnv = createConsoleSandbox({
+    initialState: {
+      project: { name: "HealthCompact" },
+      tools: { refresh: "fl_project", diff: "fl_flp", morph: "fl_plugins" },
+      tool_actions: { refresh: "session_console", diff: "version_diff", morph: "patch_morph" },
+    },
+    onToolCall: () => ({
+      structuredContent: {
+        ok: true,
+        summary: "Self-test passed (3 pass)",
+        steps: [
+          { step: "bridge_ping", status: "pass", summary: "Bridge answered in 3.1 ms", details: { online: true } },
+          { step: "midi_wake", status: "pass", summary: "Port fLMCP online" },
+          { step: "patch_mine", status: "pass", summary: "420 presets indexed" },
+        ],
+      },
+    }),
+  });
+  t.after(() => compactEnv.cleanup());
+  await tick();
+
+  compactEnv.el("btn-run-selftest").click();
+  await tick();
+  assert.deepEqual(compactEnv.toolCalls()[0], {
+    name: "fl_project",
+    arguments: { action: "setup", args: { action: "self_test" } },
+  });
+  assert.equal(compactEnv.el("health-checks").children.length, 3);
+  assert.equal(compactEnv.el("health-pill").textContent, "Studio Ready");
+});
+
+test("63a. Human-readable producer labels render in #journal and compact #checkpoint while preserving tooltips & FL Undo", async (t) => {
+  const env = createConsoleSandbox({
+    initialState: {
+      project: { name: "ProducerLabels" },
+      tools: DEFAULT_TOOLS,
+      journal: [
+        { id: 10, time: "12:10", tool: "fl_flp.flp_add_automation", summary: "Filter cutoff rise", ok: true, strategy: "fl_undo", rolled_back: false },
+        { id: 9, time: "12:09", tool: "fl_mixer.match_reference", summary: "Match score 88", ok: true, strategy: "noop" },
+        { id: 8, time: "12:08", tool: "fl_compose.compose_variations", summary: "4 takes", ok: true, strategy: "noop" },
+        { id: 7, time: "12:07", tool: "fl_flp.export_delivery_pack", summary: "Spotify pack", ok: true, strategy: "noop" },
+        { id: 6, time: "12:06", tool: "mixer_set_volume_db", summary: "Kick -1.5 dB", ok: true, strategy: "inverse" },
+      ],
+    },
+    onToolCall: () => ({ structuredContent: { ok: true, count: 1 } }),
+  });
+  t.after(() => env.cleanup());
+  await tick();
+
+  const toolSpans = findElements(env.el("journal"), (n) => n.classList.contains("tool"));
+  assert.deepEqual(
+    toolSpans.map((s) => s.textContent),
+    ["Add Automation", "Reference Mix Match", "Compose Variations", "Export Delivery Pack", "Set Mixer Volume"],
+  );
+  assert.deepEqual(
+    toolSpans.map((s) => s.title),
+    [
+      "fl_flp.flp_add_automation",
+      "fl_mixer.match_reference",
+      "fl_compose.compose_variations",
+      "fl_flp.export_delivery_pack",
+      "mixer_set_volume_db",
+    ],
+  );
+
+  // Compact top undoable entry renders humanized Undo button label AND keeps 2-click armed FL Undo!
+  const undoBtn = env.el("checkpoint");
+  assert.equal(undoBtn.textContent, "Undo: Add Automation");
+  assert.ok(undoBtn.title.includes("fl_flp.flp_add_automation"));
+  undoBtn.click();
+  assert.equal(undoBtn.textContent, "Confirm FL Undo");
+  undoBtn.click();
+  await tick();
+  assert.deepEqual(env.toolCalls()[0], {
+    name: "fl_rollback",
+    arguments: { steps: 1, dry_run: false, allow_global_undo: true },
+  });
+});
+
+test("63b. Auto-collapsed Patch Morph stays collapsed when empty and opens automatically when active snapshots exist", async (t) => {
+  const env = createConsoleSandbox({
+    initialState: {
+      project: { name: "MorphCollapse" },
+      bridge: { connected: true, status: "online" },
+    },
+  });
+  t.after(() => env.cleanup());
+  await tick();
+
+  const details = env.el("morph-details");
+  assert.equal(details.open, false, "Patch Morph must be auto-collapsed when no snapshots exist");
+  assert.equal(env.el("morph-status").textContent, "No snapshots");
+
+  // Push active snapshots -> auto-expands!
+  env.pushToolResult({
+    resource_uri: CONSOLE_URI,
+    bridge: { connected: true, status: "online" },
+    morph: { from: "warm", to: "bright", amount: 0.5, plugin: "Sytrus", index: 0, slot: -1, location: "channel" },
+  });
+  assert.equal(details.open, true, "Patch Morph must auto-expand when active snapshots arrive");
+  assert.equal(env.el("morph-status").textContent, "Sytrus · Ready");
+
+  // Push empty morph -> auto-collapses again cleanly!
+  env.pushToolResult({
+    resource_uri: CONSOLE_URI,
+    bridge: { connected: true, status: "online" },
+    morph: {},
+  });
+  assert.equal(details.open, false, "Patch Morph must collapse when snapshots clear");
+});
+
+test("64. Console 4.0 contextual badges, shortcuts legend, zero XSS sinks, and narrow-dock CSS integrity", async (t) => {
+  const env = createConsoleSandbox({
+    initialState: {
+      project: { name: "Contextual" },
+      ab_audio: { before_uri: "data:audio/wav;base64,UklGRg==", after_uri: "data:audio/wav;base64,UklGRh==" },
+      takes: [
+        { take_id: "tk1", label: "Hook 1", status: "pending" },
+        { take_id: "tk2", label: "Hook 2", status: "pending" },
+      ],
+    },
+  });
+  t.after(() => env.cleanup());
+
+  assert.equal(env.el("ab-count").hidden, false);
+  assert.equal(env.el("ab-count").textContent, "A ↔ B");
+  assert.equal(env.el("takes-count").hidden, false);
+  assert.equal(env.el("takes-count").textContent, "2 pending");
+
+  // Shortcuts legend mentions Space, Ctrl/Cmd+S, A/B, arrows, Esc.
+  assert.ok(HTML_SOURCE.includes('id="shortcuts-panel"'));
+  assert.ok(HTML_SOURCE.includes("<kbd>Space</kbd>"));
+  assert.ok(HTML_SOURCE.includes("<kbd>Esc</kbd>"));
+
+  // Strict security & offline invariants across HTML, CSS, JS.
+  assert.doesNotMatch(JS_SOURCE, /\b(?:innerHTML|outerHTML|insertAdjacentHTML|document\.write)\b/);
+  assert.doesNotMatch(HTML_SOURCE, /\s(?:src|href)=/i);
+  assert.deepEqual(
+    (HTML_SOURCE + CSS_SOURCE + JS_SOURCE).match(/https?:\/\/[^\s"']+/g) || [],
+    ["http://www.w3.org/2000/svg"],
+  );
+  // Responsive narrow-dock stacking rules exist for all Console 4.0 grids.
+  assert.match(CSS_SOURCE, /@media\s*\(max-width:\s*640px\)\{[^\n]*\.tab-panel\{grid-template-columns:1fr\}/);
+  assert.match(CSS_SOURCE, /@media\s*\(max-width:\s*640px\)\{[^\n]*\.delivery-grid\{grid-template-columns:repeat\(2,minmax\(0,1fr\)\)\}/);
+  assert.match(CSS_SOURCE, /@media\s*\(max-width:\s*460px\)\{[^\n]*\.delivery-grid\{grid-template-columns:1fr\}/);
+});

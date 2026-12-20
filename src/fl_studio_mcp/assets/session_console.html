@@ -19,36 +19,42 @@
   <button id="refresh" type="button" aria-label="Refresh session state" title="Reload the session state">Refresh</button>
 </header>
 <section id="live-meter-strip" class="meter-strip" aria-label="Live transport and peak meters">
-  <div class="meter-transport">
-    <div class="transport-controls" role="group" aria-label="Transport and project controls">
-      <button id="btn-transport-play" type="button" class="transport-btn primary" aria-label="Play FL Studio transport" aria-pressed="false" title="Start or pause FL Studio playback">Play</button>
-      <button id="btn-transport-stop" type="button" class="transport-btn" aria-label="Stop FL Studio transport" title="Stop FL Studio playback and reset playhead">Stop</button>
-      <button id="btn-project-save" type="button" class="transport-btn" aria-label="Save current FL Studio project" title="Save the currently open FL Studio project">Save</button>
+  <div class="meter-top-row">
+    <div class="meter-transport">
+      <div class="transport-controls" role="group" aria-label="Transport and project controls">
+        <button id="btn-transport-play" type="button" class="transport-btn primary" aria-label="Play FL Studio transport" aria-pressed="false" title="Start or pause FL Studio playback">Play</button>
+        <button id="btn-transport-stop" type="button" class="transport-btn" aria-label="Stop FL Studio transport" title="Stop FL Studio playback and reset playhead">Stop</button>
+        <button id="btn-project-save" type="button" class="transport-btn" aria-label="Save current FL Studio project" title="Save the currently open FL Studio project">Save</button>
+      </div>
+      <span id="transport-badge" class="pill" role="status">STOPPED</span>
+      <span id="transport-pos" class="meter-readout">–</span>
     </div>
-    <span id="transport-badge" class="pill" role="status">STOPPED</span>
-    <span id="transport-pos" class="meter-readout">–</span>
+    <button id="health-pill" type="button" class="pill health-pill" aria-label="Studio health status — open Setup and Health tab" title="Open Setup &amp; Health">Studio Check</button>
   </div>
-  <div class="meter-bars" aria-label="Stereo peak and LUFS meters">
-    <div class="mbar">
-      <span class="mlabel">L</span>
-      <div class="mtrack"><div class="mfill" id="meter-peak-l"></div></div>
-      <span class="mval" id="meter-peak-l-val">–</span>
+  <div class="meter-bridge-row">
+    <div class="meter-bars" aria-label="Stereo peak and LUFS meters">
+      <div class="mbar">
+        <span class="mlabel">L</span>
+        <div class="mtrack"><div class="mfill" id="meter-peak-l"></div><div class="mhold" id="meter-hold-l"></div></div>
+        <span class="mval" id="meter-peak-l-val">–</span>
+      </div>
+      <div class="mbar">
+        <span class="mlabel">R</span>
+        <div class="mtrack"><div class="mfill" id="meter-peak-r"></div><div class="mhold" id="meter-hold-r"></div></div>
+        <span class="mval" id="meter-peak-r-val">–</span>
+      </div>
+      <div class="mbar">
+        <span class="mlabel">LUFS</span>
+        <div class="mtrack"><div class="mfill" id="meter-lufs"></div></div>
+        <span class="mval" id="meter-lufs-val">–</span>
+      </div>
+      <div class="mbar">
+        <span class="mlabel">TP</span>
+        <div class="mtrack"><div class="mfill" id="meter-tp"></div></div>
+        <span class="mval" id="meter-tp-val">–</span>
+      </div>
     </div>
-    <div class="mbar">
-      <span class="mlabel">R</span>
-      <div class="mtrack"><div class="mfill" id="meter-peak-r"></div></div>
-      <span class="mval" id="meter-peak-r-val">–</span>
-    </div>
-    <div class="mbar">
-      <span class="mlabel">LUFS</span>
-      <div class="mtrack"><div class="mfill" id="meter-lufs"></div></div>
-      <span class="mval" id="meter-lufs-val">–</span>
-    </div>
-    <div class="mbar">
-      <span class="mlabel">TP</span>
-      <div class="mtrack"><div class="mfill" id="meter-tp"></div></div>
-      <span class="mval" id="meter-tp-val">–</span>
-    </div>
+    <button id="meter-clip-led" type="button" class="clip-led" aria-label="Clip indicator" aria-pressed="false" title="Peak or True Peak clip LED (click to reset)">CLIP</button>
   </div>
 </section>
 <section id="sync-banner" class="sync-banner hidden" role="status" aria-live="polite" aria-label="Project sync status" hidden>
@@ -69,60 +75,138 @@
   <h2>Background jobs</h2>
   <ul id="jobs" class="jobs" aria-live="polite"></ul>
 </section>
+<nav class="workspace-tabs" aria-label="Session Console workspaces">
+  <div id="workspace-tablist" class="tablist" role="tablist" aria-label="Studio console sections">
+    <button id="tab-studio" type="button" role="tab" class="tab-btn active" aria-selected="true" aria-controls="panel-studio" tabindex="0">Studio</button>
+    <button id="tab-mix" type="button" role="tab" class="tab-btn" aria-selected="false" aria-controls="panel-mix" tabindex="-1">Mix &amp; Master<span id="tab-mix-badge" class="tab-badge" hidden></span></button>
+    <button id="tab-setup" type="button" role="tab" class="tab-btn" aria-selected="false" aria-controls="panel-setup" tabindex="-1">Setup &amp; Health<span id="tab-setup-badge" class="tab-badge" hidden></span></button>
+  </div>
+</nav>
 <main>
-  <section id="ab-panel" class="wide" aria-label="A / B audition" hidden>
-    <h2>A / B Audition</h2>
-    <div id="ab-label" class="ab-label"></div>
-    <div class="ab-row">
-      <button id="ab-play-a" type="button" aria-label="Play A (Before)" aria-pressed="false">Play A (Before)</button>
-      <button id="ab-play-b" type="button" aria-label="Play B (After)" aria-pressed="false">Play B (After)</button>
-      <button id="ab-toggle" type="button" class="primary" aria-label="Toggle between A and B at the same position">Toggle A↔B</button>
-      <button id="ab-stop" type="button" aria-label="Stop and reset A/B playback" title="Stop A/B playback and reset position to 0:00">Stop</button>
-      <button id="ab-loop" type="button" aria-label="Toggle A/B loop playback" aria-pressed="false" title="Loop A/B audition clips">Loop</button>
-      <button id="ab-level-match" type="button" aria-label="Loudness-match A and B playback" aria-pressed="false" title="Attenuate the louder deck to match LUFS">Match LUFS</button>
-      <span id="ab-time" class="ab-time" aria-label="A/B playback time">0:00 / 0:00</span>
-    </div>
-    <div class="ab-wave-wrap">
-      <canvas id="ab-waveform" width="600" height="84" role="slider" tabindex="0" aria-label="Interactive A and B audio waveform preview" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"></canvas>
-    </div>
-    <div class="ab-legend" aria-label="Waveform color legend"><span class="ab-leg-a">A Before</span><span class="ab-leg-b">B After</span></div>
-    <div id="ab-badges" class="badges" aria-label="Loudness and true peak, before and after"></div>
-    <div class="hint">Keys: <kbd>a</kbd> plays Before, <kbd>b</kbd> plays After; switching keeps the playback position.</div>
-    <audio id="ab-a" preload="auto"></audio>
-    <audio id="ab-b" preload="auto"></audio>
-  </section>
-  <section id="takes-panel" class="wide" aria-label="Takes and variations" hidden>
-    <h2>Takes &amp; variations</h2>
-    <ul id="takes" class="takes" aria-label="Takes"></ul>
-  </section>
-  <section>
-    <h2>Version timeline</h2>
-    <ol id="versions" class="timeline" aria-label="Project versions"></ol>
-    <div id="diff-view" role="region" aria-label="Version diff" aria-live="polite" hidden></div>
-  </section>
-  <section>
-    <h2>Patch morph &amp; checkpoints</h2>
-    <div class="morph-row">
-      <input id="morph" type="range" min="0" max="100" step="5" value="0" aria-label="Morph amount">
-      <output id="morph-out" for="morph">0%</output>
-      <button id="apply-morph" type="button" class="primary" aria-label="Apply Morph to the selected plugin">Apply Morph</button>
-    </div>
-    <div class="ends"><span id="morph-from">Snapshot A</span><span id="morph-to">Snapshot B</span></div>
-    <div class="actions">
-      <button id="checkpoint" type="button" class="danger" aria-label="Undo Last Action" title="Undo the most recent journaled fLMCP action">Undo Last Action</button>
-    </div>
-    <ul id="journal" class="journal" aria-label="Action journal"></ul>
-  </section>
-  <section class="wide">
-    <h2>Section energy vs reference</h2>
-    <svg id="energy" viewBox="0 0 640 200" role="img" aria-label="Section loudness, current mix and reference"></svg>
-    <div class="legend"><span>Current mix</span><span class="ref">Reference</span></div>
-    <div class="gauges">
-      <div class="gauge"><div class="name">Integrated LUFS</div><div class="val" id="g-lufs">–</div><div class="track"><div class="fill" id="f-lufs"></div></div></div>
-      <div class="gauge"><div class="name">True peak dBTP</div><div class="val" id="g-tp">–</div><div class="track"><div class="fill" id="f-tp"></div></div></div>
-      <div class="gauge"><div class="name">Stereo correlation</div><div class="val" id="g-corr">–</div><div class="track"><div class="fill" id="f-corr"></div></div></div>
-    </div>
-  </section>
+  <div id="panel-studio" class="tab-panel" role="tabpanel" aria-labelledby="tab-studio">
+    <section id="mixer-panel" class="wide" aria-label="Live mixer strip">
+      <div class="section-head">
+        <h2>Live mixer</h2>
+        <span id="mixer-count" class="badge" hidden></span>
+      </div>
+      <div id="mixer-hint" class="empty">Connect FL Studio to control live mixer tracks.</div>
+      <div id="mixer-tracks" class="mixer-grid" role="group" aria-label="Active mixer channels" hidden></div>
+    </section>
+    <section id="ab-panel" class="wide" aria-label="A / B audition" hidden>
+      <div class="section-head">
+        <h2>A / B Audition</h2>
+        <span id="ab-count" class="badge cur" hidden></span>
+      </div>
+      <div id="ab-label" class="ab-label"></div>
+      <div class="ab-row">
+        <button id="ab-play-a" type="button" aria-label="Play A (Before)" aria-pressed="false">Play A (Before)</button>
+        <button id="ab-play-b" type="button" aria-label="Play B (After)" aria-pressed="false">Play B (After)</button>
+        <button id="ab-toggle" type="button" class="primary" aria-label="Toggle between A and B at the same position">Toggle A↔B</button>
+        <button id="ab-stop" type="button" aria-label="Stop and reset A/B playback" title="Stop A/B playback and reset position to 0:00">Stop</button>
+        <button id="ab-loop" type="button" aria-label="Toggle A/B loop playback" aria-pressed="false" title="Loop A/B audition clips">Loop</button>
+        <button id="ab-level-match" type="button" aria-label="Loudness-match A and B playback" aria-pressed="false" title="Attenuate the louder deck to match LUFS">Match LUFS</button>
+        <span id="ab-time" class="ab-time" aria-label="A/B playback time">0:00 / 0:00</span>
+      </div>
+      <div class="ab-wave-wrap">
+        <canvas id="ab-waveform" width="600" height="84" role="slider" tabindex="0" aria-label="Interactive A and B audio waveform preview" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"></canvas>
+      </div>
+      <div class="ab-legend" aria-label="Waveform color legend"><span class="ab-leg-a">A Before</span><span class="ab-leg-b">B After</span></div>
+      <div id="ab-badges" class="badges" aria-label="Loudness and true peak, before and after"></div>
+      <div class="hint">Keys: <kbd>a</kbd> plays Before, <kbd>b</kbd> plays After; switching keeps the playback position.</div>
+      <audio id="ab-a" preload="auto"></audio>
+      <audio id="ab-b" preload="auto"></audio>
+    </section>
+    <section id="takes-panel" class="wide" aria-label="Takes and variations" hidden>
+      <div class="section-head">
+        <h2>Takes &amp; variations</h2>
+        <span id="takes-count" class="badge cur" hidden></span>
+      </div>
+      <ul id="takes" class="takes" aria-label="Takes"></ul>
+    </section>
+    <section>
+      <h2>Version timeline</h2>
+      <ol id="versions" class="timeline" aria-label="Project versions"></ol>
+      <div id="diff-view" role="region" aria-label="Version diff" aria-live="polite" hidden></div>
+    </section>
+    <section>
+      <h2>Studio activity &amp; undo</h2>
+      <div class="actions">
+        <button id="checkpoint" type="button" class="danger" aria-label="Undo Last Action" title="Undo the most recent journaled fLMCP action">Undo Last Action</button>
+      </div>
+      <details id="morph-details" class="morph-details">
+        <summary id="morph-summary" class="morph-summary">
+          <span>Patch Morph</span>
+          <span id="morph-status" class="badge">No snapshots</span>
+        </summary>
+        <div class="morph-body">
+          <div class="morph-row">
+            <input id="morph" type="range" min="0" max="100" step="5" value="0" aria-label="Morph amount">
+            <output id="morph-out" for="morph">0%</output>
+            <button id="apply-morph" type="button" class="primary" aria-label="Apply Morph to the selected plugin">Apply Morph</button>
+          </div>
+          <div class="ends"><span id="morph-from">Snapshot A</span><span id="morph-to">Snapshot B</span></div>
+        </div>
+      </details>
+      <ul id="journal" class="journal" aria-label="Action journal"></ul>
+    </section>
+  </div>
+
+  <div id="panel-mix" class="tab-panel" role="tabpanel" aria-labelledby="tab-mix" hidden>
+    <section id="ref-match-panel" class="wide" aria-label="7-band reference mix match">
+      <div class="section-head">
+        <h2>Reference mix match (7-band)</h2>
+        <div class="section-meta">
+          <span id="ref-match-meta" class="meta-text"></span>
+          <span id="ref-match-score" class="badge" hidden></span>
+        </div>
+      </div>
+      <svg id="ref-match-svg" viewBox="0 0 640 220" role="img" aria-label="7-band reference mix match tonal and stereo width comparison"></svg>
+      <div class="legend"><span>Current mix</span><span class="ref">Reference</span><span class="width-leg">Stereo width</span></div>
+      <ul id="ref-match-actions" class="ref-actions" aria-label="Reference mix match suggestions" hidden></ul>
+    </section>
+    <section id="delivery-panel" class="wide" aria-label="6-platform BS.1770 delivery compliance">
+      <div class="section-head">
+        <h2>BS.1770 delivery compliance</h2>
+        <span id="delivery-meta" class="meta-text"></span>
+      </div>
+      <div id="delivery-metrics" class="delivery-metrics" aria-label="Master loudness and safety metrics" hidden></div>
+      <div id="delivery-empty" class="empty">Run a delivery check or export a delivery pack to inspect 6-platform readiness.</div>
+      <div id="delivery-platforms" class="delivery-grid" aria-label="Platform compliance cards" hidden></div>
+    </section>
+    <section id="energy-panel" class="wide" aria-label="Section energy vs reference">
+      <h2>Section energy vs reference</h2>
+      <svg id="energy" viewBox="0 0 640 200" role="img" aria-label="Section loudness, current mix and reference"></svg>
+      <div class="legend"><span>Current mix</span><span class="ref">Reference</span></div>
+      <div class="gauges">
+        <div class="gauge"><div class="name">Integrated LUFS</div><div class="val" id="g-lufs">–</div><div class="track"><div class="fill" id="f-lufs"></div></div></div>
+        <div class="gauge"><div class="name">True peak dBTP</div><div class="val" id="g-tp">–</div><div class="track"><div class="fill" id="f-tp"></div></div></div>
+        <div class="gauge"><div class="name">Stereo correlation</div><div class="val" id="g-corr">–</div><div class="track"><div class="fill" id="f-corr"></div></div></div>
+      </div>
+    </section>
+  </div>
+
+  <div id="panel-setup" class="tab-panel" role="tabpanel" aria-labelledby="tab-setup" hidden>
+    <section id="setup-health-panel" class="wide" aria-label="Studio setup and health checklist">
+      <div class="section-head">
+        <h2>Studio setup &amp; health</h2>
+        <div class="section-meta">
+          <span id="health-summary-pill" class="pill" role="status">Not checked</span>
+          <button id="btn-run-selftest" type="button" class="primary" aria-label="Run non-destructive studio self-test" title="Verify FL Studio bridge, MIDI wake, loopback capture, Piano Roll and Patch Mine">Run Self-Test</button>
+        </div>
+      </div>
+      <ul id="health-checks" class="health-list" aria-label="Studio health checklist"></ul>
+    </section>
+    <section id="shortcuts-panel" class="wide" aria-label="Studio keyboard shortcuts">
+      <h2>Studio keyboard shortcuts</h2>
+      <dl class="shortcuts-grid">
+        <div class="sc-item"><dt><kbd>Space</kbd></dt><dd>Play / Pause FL Studio transport</dd></div>
+        <div class="sc-item"><dt><kbd>Ctrl</kbd> / <kbd>Cmd</kbd> + <kbd>S</kbd></dt><dd>Save current FL Studio project</dd></div>
+        <div class="sc-item"><dt><kbd>A</kbd> / <kbd>B</kbd></dt><dd>Switch A / B audition decks at current playhead</dd></div>
+        <div class="sc-item"><dt><kbd>←</kbd> / <kbd>→</kbd></dt><dd>Seek focused A / B waveform (±2 s)</dd></div>
+        <div class="sc-item"><dt><kbd>Esc</kbd></dt><dd>Disarm confirmation, close diff, or dismiss error</dd></div>
+      </dl>
+    </section>
+  </div>
 </main>
 <div id="toast" role="status" aria-label="Session updates" aria-live="polite" aria-atomic="true"></div>
 

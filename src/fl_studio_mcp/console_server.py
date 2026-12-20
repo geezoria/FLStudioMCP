@@ -252,6 +252,10 @@ _ALLOWED_KEYS_BY_TOOL: dict[str, frozenset[str]] = {
     "transport_play": frozenset(),
     "transport_stop": frozenset(),
     "project_save": frozenset(),
+    "mixer_mute": frozenset({"track", "muted"}),
+    "mixer_solo": frozenset({"track", "solo"}),
+    "mixer_set_volume_db": frozenset({"track", "db"}),
+    "fl_setup": frozenset({"action", "test_audio_loopback"}),
     "project_sync_status": frozenset(_PATH_ALIAS_KEYS),
     "project_sync_handoff": frozenset({"mode", "allow_restart", *_PATH_ALIAS_KEYS}),
     "project_version_diff": frozenset({"version_a", "version_b", *_PATH_ALIAS_KEYS}),
@@ -282,6 +286,10 @@ ALLOWED_FLAT_TOOLS: frozenset[str] = frozenset({
     "transport_play",
     "transport_stop",
     "project_save",
+    "mixer_mute",
+    "mixer_solo",
+    "mixer_set_volume_db",
+    "fl_setup",
     "project_sync_status",
     "project_sync_handoff",
     "project_version_diff",
@@ -301,6 +309,11 @@ ALLOWED_COMPACT_ACTIONS: dict[str, frozenset[str]] = {
         "play",
         "stop",
     }),
+    "fl_mixer": frozenset({
+        "mute",
+        "solo",
+        "set_volume_db",
+    }),
     "fl_flp": frozenset({
         "sync_status",
         "sync_handoff",
@@ -312,6 +325,7 @@ ALLOWED_COMPACT_ACTIONS: dict[str, frozenset[str]] = {
     }),
     "fl_project": frozenset({
         "save",
+        "setup",
         "history",
         "rollback",
         "take_keep",
@@ -325,12 +339,16 @@ ALLOWED_COMPACT_ACTIONS: dict[str, frozenset[str]] = {
 _COMPACT_TO_FLAT: dict[tuple[str, str], str] = {
     ("fl_transport", "play"): "transport_play",
     ("fl_transport", "stop"): "transport_stop",
+    ("fl_mixer", "mute"): "mixer_mute",
+    ("fl_mixer", "solo"): "mixer_solo",
+    ("fl_mixer", "set_volume_db"): "mixer_set_volume_db",
     ("fl_flp", "sync_status"): "project_sync_status",
     ("fl_flp", "sync_handoff"): "project_sync_handoff",
     ("fl_flp", "version_diff"): "project_version_diff",
     ("fl_flp", "version_rollback"): "project_version_rollback",
     ("fl_plugins", "patch_morph"): "plugin_patch_morph",
     ("fl_project", "save"): "project_save",
+    ("fl_project", "setup"): "fl_setup",
     ("fl_project", "history"): "fl_history",
     ("fl_project", "rollback"): "fl_rollback",
     ("fl_project", "take_keep"): "fl_take_keep",
@@ -661,6 +679,37 @@ def _validate_and_sanitize_action(
 
     if flat_name in ("transport_play", "transport_stop", "project_save"):
         if flat_args:
+            return None
+
+    if flat_name == "mixer_mute":
+        if not _is_strict_int(flat_args.get("track")) or not (0 <= flat_args["track"] <= 500):
+            return None
+        if not isinstance(flat_args.get("muted"), bool):
+            return None
+
+    if flat_name == "mixer_solo":
+        if not _is_strict_int(flat_args.get("track")) or not (0 <= flat_args["track"] <= 500):
+            return None
+        if not isinstance(flat_args.get("solo"), bool):
+            return None
+
+    if flat_name == "mixer_set_volume_db":
+        if not _is_strict_int(flat_args.get("track")) or not (0 <= flat_args["track"] <= 500):
+            return None
+        raw_db = flat_args.get("db")
+        if (
+            isinstance(raw_db, bool)
+            or not isinstance(raw_db, (int, float))
+            or not math.isfinite(float(raw_db))
+            or not (-60.0 <= float(raw_db) <= 5.6)
+        ):
+            return None
+
+    if flat_name == "fl_setup":
+        raw_setup_action = flat_args.get("action")
+        if not isinstance(raw_setup_action, str) or raw_setup_action != "self_test":
+            return None
+        if "test_audio_loopback" in flat_args and not isinstance(flat_args["test_audio_loopback"], bool):
             return None
 
     if flat_name == "project_sync_handoff":
@@ -1218,6 +1267,468 @@ def _probe_live_bridge_metadata(
         return False, None
 
 
+_MIXER_CACHE_LOCK = threading.Lock()
+_MIXER_CACHE: tuple[float, int, list[dict[str, Any]]] | None = None
+_MIXER_CACHE_TTL_SEC = 2.0
+
+_HEALTH_CACHE_LOCK = threading.Lock()
+_HEALTH_CACHE: tuple[float, bool, float, dict[str, Any]] | None = None
+_HEALTH_CACHE_TTL_SEC = 5.0
+_HEALTH_SELFTEST_TTL_SEC = 30.0
+
+
+class _ReusableMixerProber:
+    """Single reusable daemon thread for bounded-timeout `mixer.allTracks` reads."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._wake = threading.Event()
+        self._done = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._client: Any = None
+        self._result: dict[str, Any] | None = None
+        self._busy = False
+
+    def _ensure_worker_locked(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._thread = threading.Thread(
+            target=self._worker_loop,
+            name="flmcp-console-mixer-probe",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def _worker_loop(self) -> None:
+        while True:
+            self._wake.wait()
+            self._wake.clear()
+            with self._lock:
+                client = self._client
+            reply: dict[str, Any] | None = None
+            if client is not None:
+                try:
+                    raw = client.call("mixer.allTracks", include_empty=False, layout=False)
+                    if isinstance(raw, dict):
+                        reply = raw
+                except Exception:  # noqa: BLE001
+                    log.debug("console state: bounded mixer.allTracks failed", exc_info=True)
+            with self._lock:
+                self._result = reply
+                self._client = None
+                self._busy = False
+            self._done.set()
+
+    def probe(self, client: Any, timeout: float) -> dict[str, Any] | None:
+        with self._lock:
+            if self._busy:
+                return None
+            self._busy = True
+            self._client = client
+            self._result = None
+            self._done.clear()
+            self._ensure_worker_locked()
+        self._wake.set()
+        if not self._done.wait(max(0.05, float(timeout))):
+            return None
+        with self._lock:
+            return self._result
+
+
+_MIXER_PROBER = _ReusableMixerProber()
+
+
+def _invalidate_mixer_cache() -> None:
+    global _MIXER_CACHE
+    with _MIXER_CACHE_LOCK:
+        _MIXER_CACHE = None
+
+
+def _invalidate_health_cache() -> None:
+    global _HEALTH_CACHE
+    with _HEALTH_CACHE_LOCK:
+        _HEALTH_CACHE = None
+
+
+def _collect_mixer_tracks(
+    connected: bool,
+    *,
+    timeout: float = 0.5,
+) -> list[dict[str, Any]]:
+    """Collect up to 16 active/named inserts + Master from live FL bridge with short TTL caching.
+
+    NEVER called on the 5 Hz `event: meters` fast path.
+    """
+    global _MIXER_CACHE
+    if not connected:
+        _invalidate_mixer_cache()
+        return []
+    try:
+        from . import bridge_client
+
+        client = bridge_client.get_client()
+        now = time.monotonic()
+        cid = id(client)
+        with _MIXER_CACHE_LOCK:
+            if _MIXER_CACHE is not None and _MIXER_CACHE[1] == cid and (now - _MIXER_CACHE[0]) < _MIXER_CACHE_TTL_SEC:
+                return copy.deepcopy(_MIXER_CACHE[2])
+        if isinstance(client, bridge_client.BridgeClient):
+            raw = _MIXER_PROBER.probe(client, timeout)
+        else:
+            raw = client.call("mixer.allTracks", include_empty=False, layout=False)
+        tracks_raw = raw.get("tracks") if isinstance(raw, dict) else []
+        cleaned = session_console._sanitize_mixer_tracks(tracks_raw)
+        with _MIXER_CACHE_LOCK:
+            _MIXER_CACHE = (now, cid, copy.deepcopy(cleaned))
+        return cleaned
+    except Exception:  # noqa: BLE001
+        log.debug("console state: live mixer tracks unavailable", exc_info=True)
+        return []
+
+
+_SELFTEST_STEP_LABELS: dict[str, str] = {
+    "bridge_files": "Bridge & Piano Roll Scripts",
+    "midi_wake": "MIDI Wake Port",
+    "bridge_ping": "FL Studio Bridge",
+    "capture_backend": "FL-Only Audio Loopback",
+    "patch_mine": "Patch Mine Index",
+    "piano_roll_diagnostics": "Piano Roll Automation",
+    "audio_loopback": "Live Audio Loopback",
+}
+
+
+def _health_from_self_test(
+    report: dict[str, Any],
+    *,
+    connected: bool | None = None,
+) -> dict[str, Any]:
+    """Convert `setup_service.setup_self_test()` output into compact Session Console `health`."""
+    steps = report.get("steps") if isinstance(report.get("steps"), list) else []
+    checks: list[dict[str, Any]] = []
+    fl_version: str | None = None
+    api_version: Any = None
+    midi_port: str | None = None
+    capture_backend: str | None = None
+    patch_mine_count: int | None = None
+    open_dialogs: list[str] = []
+    bridge_online = bool(connected) if connected is not None else False
+
+    for step in steps:
+        if not isinstance(step, dict):
+            continue
+        sid = str(step.get("step") or step.get("id") or "").strip()
+        details = step.get("details") if isinstance(step.get("details"), dict) else {}
+        if sid == "bridge_ping":
+            if isinstance(details.get("online"), bool):
+                bridge_online = details["online"]
+            if details.get("fl_version"):
+                fl_version = str(details["fl_version"])
+            if details.get("api_version") is not None:
+                api_version = details["api_version"]
+        elif sid == "midi_wake":
+            midi_port = details.get("wake_port") or details.get("virtual_source")
+        elif sid == "capture_backend":
+            if isinstance(details.get("wasapi_process"), dict) and details["wasapi_process"].get("available"):
+                capture_backend = "WASAPI Process Loopback"
+            elif isinstance(details.get("coreaudio_tap"), dict) and details["coreaudio_tap"].get("available"):
+                capture_backend = "CoreAudio Process Tap"
+            else:
+                capture_backend = str(details.get("platform") or sys.platform)
+        elif sid == "patch_mine":
+            pm_cnt = details.get("patches")
+            if isinstance(pm_cnt, int) and not isinstance(pm_cnt, bool):
+                patch_mine_count = pm_cnt
+        elif sid == "piano_roll_diagnostics":
+            diag = details.get("diagnostics") if isinstance(details.get("diagnostics"), dict) else {}
+            raw_dlgs = diag.get("open_dialogs")
+            if isinstance(raw_dlgs, list):
+                open_dialogs = [str(d) for d in raw_dlgs if d]
+
+        checks.append({
+            "id": sid or "check",
+            "label": _SELFTEST_STEP_LABELS.get(sid, sid.replace("_", " ").title() or "Check"),
+            "status": str(step.get("status") or "warn"),
+            "summary": str(step.get("summary") or ""),
+            "hint": step.get("hint"),
+        })
+
+    welcome_open = any("welcome" in d.lower() for d in open_dialogs)
+    if open_dialogs:
+        checks.append({
+            "id": "welcome_modal",
+            "label": "FL Studio Modal Dialogs",
+            "status": "warn",
+            "summary": f"Open dialog(s) detected: {', '.join(open_dialogs[:4])}",
+            "hint": "Dismiss Welcome or modal dialogs in FL Studio so live controls and Piano Roll triggers work cleanly.",
+        })
+
+    raw_health = {
+        "ok": bool(report.get("ok", False)),
+        "bridge_online": bridge_online,
+        "fl_version": fl_version,
+        "api_version": api_version,
+        "midi_port": midi_port,
+        "capture_backend": capture_backend,
+        "patch_mine_count": patch_mine_count,
+        "welcome_modal_open": welcome_open,
+        "open_dialogs": open_dialogs,
+        "checks": checks,
+        "checked_at": round(time.time(), 3),
+        "source": "self_test",
+    }
+    return session_console._sanitize_health(raw_health) or raw_health
+
+
+def _collect_studio_health(
+    connected: bool,
+    live: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Collect compact Studio Health status with a 5 s cache so `/api/state` stays blazing fast."""
+    global _HEALTH_CACHE
+    now = time.monotonic()
+    with _HEALTH_CACHE_LOCK:
+        if (
+            _HEALTH_CACHE is not None
+            and _HEALTH_CACHE[1] == connected
+            and (now - _HEALTH_CACHE[0]) < _HEALTH_CACHE[2]
+        ):
+            return copy.deepcopy(_HEALTH_CACHE[3])
+
+    from . import __version__, cli, paths, setup_service
+
+    checks: list[dict[str, Any]] = []
+    hb: dict[str, Any] = {}
+    try:
+        raw_hb = cli._read_heartbeat(paths.bridge_dir() / "mcp_heartbeat.json")
+        if isinstance(raw_hb, dict):
+            hb = raw_hb
+    except Exception:  # noqa: BLE001
+        pass
+
+    fl_version = (
+        (live.get("fl_version") if isinstance(live, dict) else None)
+        or hb.get("fl_version")
+    )
+    api_version = (
+        (live.get("api_version") if isinstance(live, dict) else None)
+        if isinstance(live, dict) and live.get("api_version") is not None
+        else hb.get("api_version")
+    )
+    bridge_ver = hb.get("bridge_version")
+
+    # 1. FL Studio Bridge
+    if connected:
+        ver_note = f"FL {fl_version}" if fl_version else "FL Studio connected"
+        if bridge_ver and bridge_ver != __version__:
+            checks.append({
+                "id": "bridge",
+                "label": "FL Studio Bridge",
+                "status": "warn",
+                "summary": f"{ver_note} · bridge {bridge_ver} (server {__version__})",
+                "hint": "Run `flmcp install` and restart FL Studio to update the bridge script.",
+            })
+        else:
+            checks.append({
+                "id": "bridge",
+                "label": "FL Studio Bridge",
+                "status": "pass",
+                "summary": f"Online ({ver_note})",
+            })
+    else:
+        checks.append({
+            "id": "bridge",
+            "label": "FL Studio Bridge",
+            "status": "fail",
+            "summary": "Offline — FL Studio bridge not responding",
+            "hint": "Open FL Studio with the fLMCP Bridge MIDI controller enabled, then click Run Self-Test.",
+        })
+
+    # 2. MIDI Wake Port
+    midi_port: str | None = None
+    try:
+        wake, _outs = setup_service._wake_port()
+        if wake:
+            midi_port = str(wake)
+            checks.append({
+                "id": "midi_wake",
+                "label": "MIDI Wake Port",
+                "status": "pass",
+                "summary": f"Active port '{midi_port}'",
+            })
+        elif sys.platform == "darwin" and cli.virtual_wake_available():
+            midi_port = str(cli.virtual_wake_port_name())
+            checks.append({
+                "id": "midi_wake",
+                "label": "MIDI Wake Port",
+                "status": "pass",
+                "summary": f"CoreMIDI virtual source '{midi_port}'",
+            })
+        elif sys.platform in ("win32", "darwin"):
+            checks.append({
+                "id": "midi_wake",
+                "label": "MIDI Wake Port",
+                "status": "fail",
+                "summary": "No fLMCP MIDI wake port detected",
+                "hint": "Start loopMIDI with an 'fLMCP' port (Windows) or enable IAC/CoreMIDI (macOS).",
+            })
+        else:
+            checks.append({
+                "id": "midi_wake",
+                "label": "MIDI Wake Port",
+                "status": "skipped",
+                "summary": f"Not applicable on {sys.platform}",
+            })
+    except Exception:  # noqa: BLE001
+        checks.append({
+            "id": "midi_wake",
+            "label": "MIDI Wake Port",
+            "status": "warn",
+            "summary": "MIDI port probe unavailable",
+        })
+
+    # 3. FL-Only Audio Loopback
+    capture_backend: str | None = None
+    try:
+        backends = setup_service.capture_backends()
+        wp = backends.get("wasapi_process") if isinstance(backends, dict) else None
+        tap = backends.get("coreaudio_tap") if isinstance(backends, dict) else None
+        if isinstance(wp, dict) and wp.get("available"):
+            capture_backend = "WASAPI Process Loopback"
+            checks.append({
+                "id": "capture_backend",
+                "label": "FL-Only Audio Loopback",
+                "status": "pass",
+                "summary": "WASAPI Process Loopback available",
+            })
+        elif isinstance(tap, dict) and tap.get("available"):
+            capture_backend = "CoreAudio Process Tap"
+            checks.append({
+                "id": "capture_backend",
+                "label": "FL-Only Audio Loopback",
+                "status": "pass",
+                "summary": "CoreAudio Process Tap available",
+            })
+        elif sys.platform in ("win32", "darwin"):
+            capture_backend = "Fallback only"
+            checks.append({
+                "id": "capture_backend",
+                "label": "FL-Only Audio Loopback",
+                "status": "warn",
+                "summary": "FL-only process loopback unavailable (endpoint fallback only)",
+            })
+        else:
+            capture_backend = sys.platform
+            checks.append({
+                "id": "capture_backend",
+                "label": "FL-Only Audio Loopback",
+                "status": "skipped",
+                "summary": f"Not supported on {sys.platform}",
+            })
+    except Exception:  # noqa: BLE001
+        pass
+
+    # 4. Piano Roll Script
+    try:
+        _bridge_s, piano_s = setup_service._script_pairs()
+        p_state = piano_s.get("state")
+        if p_state == "up_to_date":
+            checks.append({
+                "id": "piano_roll",
+                "label": "Piano Roll Script",
+                "status": "pass",
+                "summary": "ComposeWithLLM.pyscript installed and up to date",
+            })
+        else:
+            checks.append({
+                "id": "piano_roll",
+                "label": "Piano Roll Script",
+                "status": "warn",
+                "summary": f"ComposeWithLLM.pyscript is {p_state or 'missing'}",
+                "hint": "Run `flmcp doctor --fix` to install or refresh the Piano Roll script.",
+            })
+    except Exception:  # noqa: BLE001
+        pass
+
+    # 5. Patch Mine Index
+    patch_mine_count: int | None = None
+    try:
+        pm = cli.patch_mine_status()
+        cnt = pm.get("patches") if isinstance(pm, dict) else None
+        if isinstance(cnt, int) and not isinstance(cnt, bool) and cnt > 0:
+            patch_mine_count = cnt
+            checks.append({
+                "id": "patch_mine",
+                "label": "Patch Mine Index",
+                "status": "pass",
+                "summary": f"{cnt:,} preset(s) indexed",
+            })
+        else:
+            patch_mine_count = 0 if (isinstance(pm, dict) and pm.get("exists")) else None
+            checks.append({
+                "id": "patch_mine",
+                "label": "Patch Mine Index",
+                "status": "warn",
+                "summary": "Patch Mine index not built yet",
+                "hint": "Run `flmcp install --index-patches` to index factory presets.",
+            })
+    except Exception:  # noqa: BLE001
+        pass
+
+    # 6. Welcome Modal / Open Dialogs check
+    open_dialogs: list[str] = []
+    try:
+        from . import fl_windows
+
+        if connected:
+            raw_dlgs = fl_windows.open_dialogs()
+            if isinstance(raw_dlgs, list):
+                open_dialogs = [str(d) for d in raw_dlgs if d]
+    except Exception:  # noqa: BLE001
+        pass
+
+    welcome_open = any("welcome" in d.lower() for d in open_dialogs)
+    if open_dialogs:
+        checks.append({
+            "id": "welcome_modal",
+            "label": "FL Studio Modal Dialogs",
+            "status": "warn",
+            "summary": f"Modal dialog open: {', '.join(open_dialogs[:4])}",
+            "hint": "Close the Welcome or modal dialog inside FL Studio so live editing works smoothly.",
+        })
+
+    sanitized = session_console._sanitize_health({
+        "bridge_online": connected,
+        "fl_version": fl_version,
+        "api_version": api_version,
+        "midi_port": midi_port,
+        "capture_backend": capture_backend,
+        "patch_mine_count": patch_mine_count,
+        "welcome_modal_open": welcome_open,
+        "open_dialogs": open_dialogs,
+        "checks": checks,
+        "checked_at": round(time.time(), 3),
+        "source": "cached",
+    }) or {
+        "ok": connected,
+        "issue_count": 0 if connected else 1,
+        "warn_count": 0,
+        "bridge_online": connected,
+        "fl_version": None,
+        "api_version": None,
+        "midi_port": None,
+        "capture_backend": None,
+        "patch_mine_count": None,
+        "welcome_modal_open": False,
+        "open_dialogs": [],
+        "checks": [],
+        "checked_at": round(time.time(), 3),
+        "source": "cached",
+    }
+    with _HEALTH_CACHE_LOCK:
+        _HEALTH_CACHE = (now, connected, _HEALTH_CACHE_TTL_SEC, copy.deepcopy(sanitized))
+    return sanitized
+
+
 def _in_memory_telemetry_sig() -> str:
     """Compute a zero-copy signature of in-memory console telemetry (never reads disk or copies base64 audio)."""
     lock = getattr(session_console, "_TELEMETRY_LOCK", None)
@@ -1251,6 +1762,14 @@ def _in_memory_telemetry_sig() -> str:
                 )
             elif k == "takes" and isinstance(v, list):
                 items.append(f"t:{ts}:{id(v)}:{len(v)}")
+            elif k == "reference_match" and isinstance(v, dict):
+                items.append(
+                    f"rm:{ts}:{id(v)}:{v.get('match_score')}:{len(v.get('bands') or [])}"
+                )
+            elif k == "delivery_compliance" and isinstance(v, dict):
+                items.append(
+                    f"dc:{ts}:{id(v)}:{v.get('integrated_lufs')}:{len(v.get('platforms') or {})}"
+                )
             elif k == "sync" and isinstance(v, dict):
                 items.append(
                     f"s:{ts}:{v.get('state')}:{v.get('disk_sha256')}:{v.get('fl_dirty')}:{v.get('disk_ahead')}"
@@ -1431,9 +1950,11 @@ def collect_console_state(
     }
     if morph is not None:
         state["morph"] = morph
-    for key in ("energy", "ab_audio"):
+    for key in ("energy", "ab_audio", "reference_match", "delivery_compliance"):
         if telemetry.get(key):
             state[key] = telemetry[key]
+    state["mixer_tracks"] = _collect_mixer_tracks(connected)
+    state["health"] = _collect_studio_health(connected, live)
     raw_meters = telemetry.get("meters")
     if isinstance(raw_meters, dict):
         meters_copy = dict(raw_meters)
@@ -2777,6 +3298,60 @@ class ConsoleServer:
                         except Exception:  # noqa: BLE001
                             log.debug("console direct save: sync baseline update skipped", exc_info=True)
                 return out
+
+            if flat_name == "mixer_mute":
+                from .bridge_client import get_client
+
+                res = get_client().call("mixer.mute", track=int(flat_args["track"]), muted=bool(flat_args["muted"]))
+                _invalidate_mixer_cache()
+                return res if isinstance(res, dict) else {"ok": True, "result": res}
+
+            if flat_name == "mixer_solo":
+                from .bridge_client import get_client
+
+                res = get_client().call("mixer.solo", track=int(flat_args["track"]), solo=bool(flat_args["solo"]))
+                _invalidate_mixer_cache()
+                return res if isinstance(res, dict) else {"ok": True, "result": res}
+
+            if flat_name == "mixer_set_volume_db":
+                from .bridge_client import get_client
+
+                client = get_client()
+                tr = int(flat_args["track"])
+                db_val = float(flat_args["db"])
+                res = client.call("mixer.setVolumeDb", track=tr, db=db_val)
+                _invalidate_mixer_cache()
+                if isinstance(res, dict):
+                    try:
+                        info = client.call("mixer.trackInfo", track=int(res.get("track", tr)))
+                        if isinstance(info, dict) and info:
+                            info["clamped"] = bool(res.get("clamped", False))
+                            return info
+                    except Exception:  # noqa: BLE001
+                        log.debug("console mixer_set_volume_db: trackInfo readback skipped", exc_info=True)
+                    return res
+                return {"ok": True, "track": tr, "db": db_val}
+
+            if flat_name == "fl_setup":
+                from . import setup_service
+
+                if flat_args.get("action") != "self_test":
+                    raise ValueError("Only action='self_test' is allowed from Session Console")
+                st_res = setup_service.setup_self_test(
+                    test_audio_loopback=bool(flat_args.get("test_audio_loopback", False)),
+                )
+                if isinstance(st_res, dict):
+                    health_snap = _health_from_self_test(st_res)
+                    with _HEALTH_CACHE_LOCK:
+                        global _HEALTH_CACHE
+                        _HEALTH_CACHE = (
+                            time.monotonic(),
+                            bool(health_snap.get("bridge_online")),
+                            _HEALTH_SELFTEST_TTL_SEC,
+                            copy.deepcopy(health_snap),
+                        )
+                    return {**st_res, "health": health_snap}
+                return {"ok": True, "result": st_res}
 
             if flat_name in ("fl_history", "fl_rollback"):
                 return self._dispatch_journal_direct(flat_name, flat_args)

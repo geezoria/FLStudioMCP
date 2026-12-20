@@ -153,8 +153,450 @@ _DATA_AUDIO_URI_RE = re.compile(
     re.IGNORECASE,
 )
 _BLOB_URI_RE = re.compile(r"^blob:\S+$")
+_HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 MAX_TAKES = 48
 TAKE_STATUSES = ("pending", "kept", "discarded")
+
+STUDIO_BAND_KEYS: tuple[str, ...] = (
+    "sub",
+    "low_bass",
+    "upper_bass",
+    "low_mid",
+    "mid",
+    "presence",
+    "air",
+)
+STUDIO_BAND_LABELS: dict[str, str] = {
+    "sub": "Sub",
+    "low_bass": "Low Bass",
+    "upper_bass": "Upper Bass",
+    "low_mid": "Low Mid",
+    "mid": "Mid",
+    "presence": "Presence",
+    "air": "Air",
+}
+DELIVERY_PLATFORM_KEYS: tuple[str, ...] = (
+    "spotify",
+    "apple_music",
+    "youtube",
+    "tidal",
+    "soundcloud",
+    "club",
+)
+DELIVERY_PLATFORM_DEFAULTS: dict[str, dict[str, Any]] = {
+    "spotify": {"label": "Spotify", "target_lufs": -14.0, "max_true_peak_dbtp": -1.0},
+    "apple_music": {"label": "Apple Music", "target_lufs": -16.0, "max_true_peak_dbtp": -1.0},
+    "youtube": {"label": "YouTube", "target_lufs": -14.0, "max_true_peak_dbtp": -1.0},
+    "tidal": {"label": "Tidal", "target_lufs": -14.0, "max_true_peak_dbtp": -1.0},
+    "soundcloud": {"label": "SoundCloud", "target_lufs": -14.0, "max_true_peak_dbtp": -1.0},
+    "club": {"label": "Club", "target_lufs": -8.0, "max_true_peak_dbtp": -0.5},
+}
+_DELIVERY_PLATFORM_ALIASES: dict[str, str] = {
+    "spotify": "spotify",
+    "apple_music": "apple_music",
+    "apple": "apple_music",
+    "youtube": "youtube",
+    "tidal": "tidal",
+    "tidal_amazon": "tidal",
+    "soundcloud": "soundcloud",
+    "club": "club",
+    "club_dj": "club",
+}
+_HEALTH_STATUSES = frozenset({"pass", "warn", "fail", "skipped"})
+_DELIVERY_STATUSES = frozenset({"pass", "warn", "fail"})
+MAX_MIXER_TRACKS = 17  # Master + up to 16 active/named inserts
+MAX_REF_MATCH_ACTIONS = 5
+MAX_HEALTH_CHECKS = 12
+
+
+def _bounded_str(value: Any, *, max_len: int = 160) -> str | None:
+    """Return a clean, control-char-free string capped at `max_len` chars, or None."""
+    if value is None or isinstance(value, bool):
+        return None
+    text = str(value).replace("\x00", "")
+    text = "".join(ch if ord(ch) >= 0x20 else " " for ch in text).strip()
+    if not text:
+        return None
+    if len(text) > max_len:
+        text = text[: max_len - 1].rstrip() + "…"
+    return text
+
+
+def _clamped_fnum(
+    value: Any,
+    lo: float,
+    hi: float,
+    ndigits: int = 2,
+) -> float | None:
+    """Return a finite float clamped to `[lo, hi]` and rounded, or None."""
+    val = _fnum(value)
+    if val is None:
+        return None
+    clamped = round(max(lo, min(hi, val)), ndigits)
+    return 0.0 if clamped == 0.0 else clamped
+
+
+def _basename_bounded(value: Any, *, max_len: int = 120) -> str | None:
+    raw = _bounded_str(value, max_len=512)
+    if not raw:
+        return None
+    # Handle both Windows and POSIX separators safely without filesystem I/O.
+    part = raw.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+    return _bounded_str(part or raw, max_len=max_len)
+
+
+def _sanitize_reference_match(raw: Any) -> dict[str, Any] | None:
+    """Sanitize and bound a 7-band reference mix match report for console state/persistence."""
+    if not isinstance(raw, dict):
+        return None
+    deltas = raw.get("deltas") if isinstance(raw.get("deltas"), dict) else {}
+    raw_bands = deltas.get("bands") if isinstance(deltas.get("bands"), (dict, list)) else raw.get("bands")
+
+    band_map: dict[str, dict[str, Any]] = {}
+    if isinstance(raw_bands, dict):
+        for k, v in raw_bands.items():
+            key = str(k).strip().lower()
+            if key in STUDIO_BAND_LABELS and isinstance(v, dict):
+                band_map[key] = v
+    elif isinstance(raw_bands, list):
+        for item in raw_bands:
+            if not isinstance(item, dict):
+                continue
+            key = str(item.get("key") or item.get("name") or "").strip().lower()
+            if key in STUDIO_BAND_LABELS:
+                band_map[key] = item
+
+    bands_out: list[dict[str, Any]] = []
+    has_band_data = False
+    for key in STUDIO_BAND_KEYS:
+        src = band_map.get(key)
+        if not isinstance(src, dict):
+            continue
+        m_rel = _clamped_fnum(src.get("mix_relative_db"), -120.0, 24.0, 2)
+        r_rel = _clamped_fnum(src.get("reference_relative_db"), -120.0, 24.0, 2)
+        delta_val = _clamped_fnum(src.get("tonal_delta_db", src.get("delta_db")), -96.0, 96.0, 2)
+        if delta_val is None and m_rel is not None and r_rel is not None:
+            delta_val = _clamped_fnum(m_rel - r_rel, -96.0, 96.0, 2)
+        m_w = _clamped_fnum(src.get("mix_stereo_width", src.get("stereo_width")), 0.0, 1.0, 3)
+        r_w = _clamped_fnum(src.get("reference_stereo_width"), 0.0, 1.0, 3)
+        w_delta = _clamped_fnum(src.get("stereo_width_delta"), -1.0, 1.0, 3)
+        if w_delta is None and m_w is not None and r_w is not None:
+            w_delta = _clamped_fnum(m_w - r_w, -1.0, 1.0, 3)
+        if any(v is not None for v in (m_rel, r_rel, delta_val, m_w)):
+            has_band_data = True
+        bands_out.append({
+            "key": key,
+            "label": STUDIO_BAND_LABELS[key],
+            "mix_relative_db": m_rel,
+            "reference_relative_db": r_rel,
+            "tonal_delta_db": delta_val,
+            "mix_stereo_width": m_w,
+            "reference_stereo_width": r_w,
+            "stereo_width_delta": w_delta,
+            "active": bool(src.get("active", True)),
+        })
+
+    match_score = _clamped_fnum(raw.get("match_score"), 0.0, 100.0, 1)
+    if not has_band_data and match_score is None:
+        return None
+
+    sub_scores_out: dict[str, float] = {}
+    raw_sub = raw.get("sub_scores")
+    if isinstance(raw_sub, dict):
+        for sk in ("tonal", "stereo", "dynamics", "loudness", "mono_safety"):
+            sv = _clamped_fnum(raw_sub.get(sk), 0.0, 100.0, 1)
+            if sv is not None:
+                sub_scores_out[sk] = sv
+
+    actions_out: list[dict[str, Any]] = []
+    raw_actions = raw.get("actions")
+    if isinstance(raw_actions, list):
+        for act in raw_actions:
+            if len(actions_out) >= MAX_REF_MATCH_ACTIONS:
+                break
+            if isinstance(act, str):
+                s = _bounded_str(act, max_len=220)
+                if s:
+                    actions_out.append({"summary": s})
+                continue
+            if not isinstance(act, dict):
+                continue
+            summary = _bounded_str(act.get("summary"), max_len=220)
+            move = _bounded_str(act.get("recommended_move"), max_len=240)
+            if not summary and not move:
+                continue
+            item: dict[str, Any] = {}
+            cat = _bounded_str(act.get("category"), max_len=32)
+            if cat:
+                item["category"] = cat
+            prio = act.get("priority")
+            if isinstance(prio, int) and not isinstance(prio, bool):
+                item["priority"] = max(1, min(5, prio))
+            band = _bounded_str(act.get("band"), max_len=32)
+            if band:
+                item["band"] = band
+            delta_v = _clamped_fnum(act.get("delta"), -96.0, 96.0, 2)
+            if delta_v is not None:
+                item["delta"] = delta_v
+            if summary:
+                item["summary"] = summary
+            if move:
+                item["recommended_move"] = move
+            actions_out.append(item)
+
+    ref_name = (
+        _bounded_str(raw.get("reference_name"), max_len=120)
+        or _basename_bounded(raw.get("reference_path"), max_len=120)
+    )
+    mix_name = (
+        _bounded_str(raw.get("mix_name"), max_len=120)
+        or _basename_bounded(raw.get("flp_path") or raw.get("mix_path"), max_len=120)
+    )
+    mono_safe = deltas.get("low_end_mono_safe")
+    if not isinstance(mono_safe, bool):
+        mono_safe = raw.get("low_end_mono_safe") if isinstance(raw.get("low_end_mono_safe"), bool) else None
+
+    out: dict[str, Any] = {
+        "match_score": match_score,
+        "platform": _bounded_str(raw.get("platform"), max_len=32) or "spotify",
+        "reference_name": ref_name,
+        "bands": bands_out,
+        "actions": actions_out,
+        "updated_at": _fnum(raw.get("updated_at")),
+    }
+    if mix_name:
+        out["mix_name"] = mix_name
+    if sub_scores_out:
+        out["sub_scores"] = sub_scores_out
+    if mono_safe is not None:
+        out["low_end_mono_safe"] = mono_safe
+    return out
+
+
+def _sanitize_delivery_compliance(raw: Any) -> dict[str, Any] | None:
+    """Sanitize and bound a 6-platform BS.1770 delivery compliance report for console state/persistence."""
+    if not isinstance(raw, dict):
+        return None
+    nested_comp = raw.get("delivery_compliance") if isinstance(raw.get("delivery_compliance"), dict) else None
+    metrics_src = raw.get("audio_metrics") if isinstance(raw.get("audio_metrics"), dict) else {}
+    comp_src = nested_comp if nested_comp is not None else raw
+
+    raw_platforms = comp_src.get("platforms")
+    if not isinstance(raw_platforms, dict):
+        raw_platforms = raw.get("platforms") if isinstance(raw.get("platforms"), dict) else {}
+
+    platforms_out: dict[str, dict[str, Any]] = {}
+
+    def _norm_plat_entry(canon_key: str, entry: dict[str, Any]) -> dict[str, Any]:
+        defaults = DELIVERY_PLATFORM_DEFAULTS[canon_key]
+        raw_status = str(entry.get("status") or "").strip().lower()
+        status = raw_status if raw_status in _DELIVERY_STATUSES else "warn"
+        notes: list[str] = []
+        raw_notes = entry.get("notes")
+        if isinstance(raw_notes, list):
+            for note in raw_notes:
+                cleaned = _bounded_str(note, max_len=180)
+                if cleaned:
+                    notes.append(cleaned)
+                if len(notes) >= 3:
+                    break
+        tgt_lufs = _clamped_fnum(entry.get("target_lufs"), -60.0, 0.0, 1)
+        max_tp = _clamped_fnum(entry.get("max_true_peak_dbtp"), -12.0, 0.0, 1)
+        out_entry: dict[str, Any] = {
+            "label": defaults["label"],
+            "status": status,
+            "target_lufs": tgt_lufs if tgt_lufs is not None else defaults["target_lufs"],
+            "max_true_peak_dbtp": max_tp if max_tp is not None else defaults["max_true_peak_dbtp"],
+            "loudness_penalty_db": _clamped_fnum(entry.get("loudness_penalty_db"), -48.0, 48.0, 2),
+            "lufs_delta_db": _clamped_fnum(entry.get("lufs_delta_db"), -48.0, 48.0, 2),
+            "true_peak_ok": bool(entry.get("true_peak_ok", status == "pass")),
+            "notes": notes,
+        }
+        return out_entry
+
+    for raw_k, raw_v in raw_platforms.items():
+        if not isinstance(raw_v, dict):
+            continue
+        canon = _DELIVERY_PLATFORM_ALIASES.get(str(raw_k).strip().lower())
+        if canon is None:
+            continue
+        # Prefer exact canonical key over alias if both appear.
+        if canon not in platforms_out or str(raw_k).strip().lower() == canon:
+            platforms_out[canon] = _norm_plat_entry(canon, raw_v)
+
+    # Full loudness/delivery reports share Spotify's -14 LUFS / -1.0 dBTP spec for Tidal & SoundCloud.
+    if {"spotify", "apple_music", "youtube"}.issubset(platforms_out.keys()):
+        for missing_stream in ("tidal", "soundcloud"):
+            if missing_stream not in platforms_out:
+                derived = copy.deepcopy(platforms_out["spotify"])
+                derived["label"] = DELIVERY_PLATFORM_DEFAULTS[missing_stream]["label"]
+                platforms_out[missing_stream] = derived
+
+    ordered_platforms = {k: platforms_out[k] for k in DELIVERY_PLATFORM_KEYS if k in platforms_out}
+
+    def _pick_metric(*keys: str, lo: float, hi: float, ndigits: int = 2) -> float | None:
+        for src in (raw, comp_src, metrics_src):
+            if not isinstance(src, dict):
+                continue
+            for k in keys:
+                val = _clamped_fnum(src.get(k), lo, hi, ndigits)
+                if val is not None:
+                    return val
+        return None
+
+    integrated_lufs = _pick_metric("integrated_lufs", "lufs_integrated", lo=-120.0, hi=24.0, ndigits=2)
+    true_peak_dbtp = _pick_metric("true_peak_dbtp", "true_peak_db", lo=-120.0, hi=24.0, ndigits=2)
+    mono_loss_db = _pick_metric("mono_loss_db", "low_end_mono_loss_db", lo=-60.0, hi=0.0, ndigits=2)
+    low_end_mono_loss_db = _pick_metric("low_end_mono_loss_db", lo=-60.0, hi=0.0, ndigits=2)
+    dc_offset = _pick_metric("dc_offset", lo=-1.0, hi=1.0, ndigits=5)
+
+    if not ordered_platforms and all(
+        v is None for v in (integrated_lufs, true_peak_dbtp, mono_loss_db, dc_offset)
+    ):
+        return None
+
+    issues_out: list[str] = []
+    raw_issues = comp_src.get("issues") if isinstance(comp_src.get("issues"), list) else raw.get("issues")
+    if isinstance(raw_issues, list):
+        for issue in raw_issues:
+            cleaned = _bounded_str(issue, max_len=200)
+            if cleaned:
+                issues_out.append(cleaned)
+            if len(issues_out) >= 6:
+                break
+
+    source = (
+        _bounded_str(raw.get("source"), max_len=120)
+        or _basename_bounded(raw.get("master_wav") or raw.get("flp_path") or raw.get("audio_path"), max_len=120)
+        or "Master"
+    )
+    out: dict[str, Any] = {
+        "source": source,
+        "integrated_lufs": integrated_lufs,
+        "true_peak_dbtp": true_peak_dbtp,
+        "mono_loss_db": mono_loss_db,
+        "dc_offset": dc_offset,
+        "platforms": ordered_platforms,
+        "issues": issues_out,
+        "updated_at": _fnum(raw.get("updated_at")),
+    }
+    if low_end_mono_loss_db is not None:
+        out["low_end_mono_loss_db"] = low_end_mono_loss_db
+    target_plat = _bounded_str(comp_src.get("target_platform") or raw.get("platform"), max_len=32)
+    if target_plat:
+        out["target_platform"] = target_plat
+    return out
+
+
+def _sanitize_mixer_tracks(raw: Any) -> list[dict[str, Any]]:
+    """Sanitize live FL Studio mixer tracks (Master + up to 16 active/named inserts)."""
+    if not isinstance(raw, (list, tuple)):
+        return []
+    seen: set[int] = set()
+    tracks: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        idx = item.get("index")
+        if isinstance(idx, bool) or not isinstance(idx, int) or not (0 <= idx <= 500):
+            continue
+        if idx in seen:
+            continue
+        seen.add(idx)
+        default_name = "Master" if idx == 0 else f"Insert {idx}"
+        name = _bounded_str(item.get("name"), max_len=64) or default_name
+        raw_color = item.get("color")
+        color = raw_color if isinstance(raw_color, str) and _HEX_COLOR_RE.fullmatch(raw_color) else "#636C71"
+        vol_db = _clamped_fnum(item.get("volume_db"), -60.0, 5.6, 2)
+        vol_norm = _clamped_fnum(item.get("volume"), 0.0, 1.0, 4)
+        pan = _clamped_fnum(item.get("pan"), -1.0, 1.0, 3)
+        tracks.append({
+            "index": idx,
+            "name": name,
+            "volume": vol_norm,
+            "volume_db": vol_db,
+            "pan": pan,
+            "is_muted": bool(item.get("is_muted", False)),
+            "is_solo": bool(item.get("is_solo", False)),
+            "color": color,
+        })
+    tracks.sort(key=lambda t: (t["index"] != 0, t["index"]))
+    return tracks[:MAX_MIXER_TRACKS]
+
+
+def _sanitize_health(raw: Any) -> dict[str, Any] | None:
+    """Sanitize studio setup & health checklist payload for console state/HTML."""
+    if not isinstance(raw, dict):
+        return None
+    checks_out: list[dict[str, Any]] = []
+    raw_checks = raw.get("checks")
+    if isinstance(raw_checks, list):
+        for chk in raw_checks:
+            if len(checks_out) >= MAX_HEALTH_CHECKS:
+                break
+            if not isinstance(chk, dict):
+                continue
+            cid = _bounded_str(chk.get("id") or chk.get("step"), max_len=48)
+            label = _bounded_str(chk.get("label") or chk.get("step") or cid, max_len=80)
+            if not label:
+                continue
+            raw_st = str(chk.get("status") or "warn").strip().lower()
+            status = raw_st if raw_st in _HEALTH_STATUSES else "warn"
+            entry: dict[str, Any] = {
+                "id": cid or label.lower().replace(" ", "_"),
+                "label": label,
+                "status": status,
+                "summary": _bounded_str(chk.get("summary"), max_len=200) or "",
+            }
+            hint = _bounded_str(chk.get("hint"), max_len=240)
+            if hint:
+                entry["hint"] = hint
+            checks_out.append(entry)
+
+    dialogs_out: list[str] = []
+    raw_dialogs = raw.get("open_dialogs")
+    if isinstance(raw_dialogs, list):
+        for dlg in raw_dialogs:
+            cleaned = _bounded_str(dlg, max_len=80)
+            if cleaned:
+                dialogs_out.append(cleaned)
+            if len(dialogs_out) >= 8:
+                break
+
+    if checks_out:
+        issue_count = sum(1 for c in checks_out if c["status"] == "fail")
+        warn_count = sum(1 for c in checks_out if c["status"] == "warn")
+        ok = issue_count == 0
+    else:
+        raw_issues = raw.get("issue_count")
+        raw_warns = raw.get("warn_count")
+        issue_count = raw_issues if (isinstance(raw_issues, int) and not isinstance(raw_issues, bool) and raw_issues >= 0) else 0
+        warn_count = raw_warns if (isinstance(raw_warns, int) and not isinstance(raw_warns, bool) and raw_warns >= 0) else 0
+        ok = bool(raw.get("ok", issue_count == 0))
+
+    raw_pm = raw.get("patch_mine_count")
+    pm_count = raw_pm if (isinstance(raw_pm, int) and not isinstance(raw_pm, bool) and raw_pm >= 0) else None
+    raw_api = raw.get("api_version")
+    api_ver: int | str | None = (
+        raw_api if (isinstance(raw_api, int) and not isinstance(raw_api, bool))
+        else _bounded_str(raw_api, max_len=24)
+    )
+    return {
+        "ok": ok,
+        "issue_count": issue_count,
+        "warn_count": warn_count,
+        "bridge_online": bool(raw.get("bridge_online", False)),
+        "fl_version": _bounded_str(raw.get("fl_version"), max_len=48),
+        "api_version": api_ver,
+        "midi_port": _bounded_str(raw.get("midi_port"), max_len=64),
+        "capture_backend": _bounded_str(raw.get("capture_backend"), max_len=64),
+        "patch_mine_count": pm_count,
+        "welcome_modal_open": bool(raw.get("welcome_modal_open", False)),
+        "open_dialogs": dialogs_out,
+        "checks": checks_out,
+        "checked_at": _fnum(raw.get("checked_at")),
+        "source": _bounded_str(raw.get("source"), max_len=32) or "cached",
+    }
 
 
 def _ab_audio_uri(uri: Any) -> str | None:
@@ -203,8 +645,24 @@ def _sanitize_state(initial_state: dict[str, Any] | None) -> dict[str, Any]:
     if initial_state is None:
         state: dict[str, Any] = {}
     elif isinstance(initial_state, dict):
+        # Pre-sanitize Session Console 4.0 rich payloads (finite floats, bounded strings/lists)
+        # before strict allow_nan=False round-trip so NaN/Inf in these fields never crashes HTML build.
+        prepped = dict(initial_state)
+        for key, sanitizer in (
+            ("reference_match", _sanitize_reference_match),
+            ("delivery_compliance", _sanitize_delivery_compliance),
+            ("health", _sanitize_health),
+        ):
+            if key in prepped:
+                cleaned_val = sanitizer(prepped[key])
+                if cleaned_val is None:
+                    prepped.pop(key, None)
+                else:
+                    prepped[key] = cleaned_val
+        if "mixer_tracks" in prepped:
+            prepped["mixer_tracks"] = _sanitize_mixer_tracks(prepped["mixer_tracks"])
         # Round-trip through JSON so NaN/inf and odd types fail here, not in the browser.
-        state = json.loads(json.dumps(initial_state, default=str, allow_nan=False))
+        state = json.loads(json.dumps(prepped, default=str, allow_nan=False))
     else:
         raise ValueError("initial_state must be a dict or None")
     tools = dict(DEFAULT_TOOLS)
@@ -254,7 +712,7 @@ def build_console_state(
     if not include_telemetry:
         return state
     telemetry = get_telemetry()
-    for key in ("energy", "meters", "ab_audio", "takes"):
+    for key in ("energy", "meters", "ab_audio", "takes", "reference_match", "delivery_compliance"):
         if key not in state and telemetry.get(key) is not None:
             state[key] = telemetry[key]
     if "sync" not in state and telemetry.get("sync") is not None:
@@ -315,6 +773,14 @@ def _persist_telemetry_fields(updates: dict[str, Any], ts: float) -> None:
             sanitized[key] = _cap_persisted_ab_audio(val)
         elif key == "energy" and isinstance(val, dict):
             sanitized[key] = _cap_persisted_energy(val)
+        elif key == "reference_match":
+            cleaned_rm = _sanitize_reference_match(val)
+            if cleaned_rm is not None:
+                sanitized[key] = cleaned_rm
+        elif key == "delivery_compliance":
+            cleaned_dc = _sanitize_delivery_compliance(val)
+            if cleaned_dc is not None:
+                sanitized[key] = cleaned_dc
         else:
             sanitized[key] = copy.deepcopy(val)
 
@@ -731,6 +1197,48 @@ def record_takes(takes: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return copy.deepcopy(out)
 
 
+def record_reference_match(report: dict[str, Any]) -> dict[str, Any] | None:
+    """Remember a 7-band reference mix match report for the Mix & Master tab.
+
+    Stores compact 7-band tonal & stereo width deltas, `match_score` (0..100),
+    `platform`, `reference_name`, top 5 prioritized actions, and `updated_at`,
+    and persists atomically across processes under `console_telemetry`.
+    Returns the stored copy, or None when `report` contains no usable data.
+    """
+    cleaned = _sanitize_reference_match(report)
+    if cleaned is None:
+        return None
+    ts = time.time()
+    if cleaned.get("updated_at") is None:
+        cleaned["updated_at"] = round(ts, 3)
+    with _TELEMETRY_LOCK:
+        _TELEMETRY["reference_match"] = copy.deepcopy(cleaned)
+        _TELEMETRY_TS["reference_match"] = ts
+    _persist_telemetry_fields({"reference_match": cleaned}, ts)
+    return copy.deepcopy(cleaned)
+
+
+def record_delivery_compliance(report: dict[str, Any]) -> dict[str, Any] | None:
+    """Remember a 6-platform BS.1770 delivery compliance report for the Mix & Master tab.
+
+    Stores compact 6-platform pass/warn/fail matrix (Spotify, Apple Music, YouTube,
+    Tidal, SoundCloud, Club), `integrated_lufs`, `true_peak_dbtp`, `mono_loss_db`,
+    `dc_offset`, `source`, and `updated_at`, persisted atomically under
+    `console_telemetry`. Returns the stored copy, or None when unusable.
+    """
+    cleaned = _sanitize_delivery_compliance(report)
+    if cleaned is None:
+        return None
+    ts = time.time()
+    if cleaned.get("updated_at") is None:
+        cleaned["updated_at"] = round(ts, 3)
+    with _TELEMETRY_LOCK:
+        _TELEMETRY["delivery_compliance"] = copy.deepcopy(cleaned)
+        _TELEMETRY_TS["delivery_compliance"] = ts
+    _persist_telemetry_fields({"delivery_compliance": cleaned}, ts)
+    return copy.deepcopy(cleaned)
+
+
 def record_sync_state(sync_info: dict[str, Any] | None) -> dict[str, Any] | None:
     """Remember the latest Live <-> Offline sync status for the console's sync banner.
 
@@ -768,13 +1276,23 @@ def _field_ts(doc: dict[str, Any], key: str) -> float:
 
 
 def latest_telemetry() -> dict[str, Any]:
-    """A copy of the cached `energy`, `meters`, `ab_audio`, `takes` and `sync` (merged with persisted telemetry)."""
+    """A copy of cached telemetry (`energy`, `meters`, `ab_audio`, `takes`, `reference_match`, `delivery_compliance`, `sync`)."""
     with _TELEMETRY_LOCK:
         mem_energy = copy.deepcopy(_TELEMETRY.get("energy")) if _TELEMETRY.get("energy") is not None else None
         mem_target = _TELEMETRY.get("target_lufs")
         mem_meters = dict(_TELEMETRY["meters"]) if _TELEMETRY.get("meters") is not None else None
         mem_ab = dict(_TELEMETRY["ab_audio"]) if _TELEMETRY.get("ab_audio") is not None else None
         mem_takes = copy.deepcopy(_TELEMETRY["takes"]) if _TELEMETRY.get("takes") is not None else None
+        mem_ref_match = (
+            copy.deepcopy(_TELEMETRY["reference_match"])
+            if _TELEMETRY.get("reference_match") is not None
+            else None
+        )
+        mem_delivery = (
+            copy.deepcopy(_TELEMETRY["delivery_compliance"])
+            if _TELEMETRY.get("delivery_compliance") is not None
+            else None
+        )
         mem_sync = copy.deepcopy(_SYNC_STATE) if _SYNC_STATE is not None else None
         mem_ts = dict(_TELEMETRY_TS)
 
@@ -804,6 +1322,20 @@ def latest_telemetry() -> dict[str, Any]:
         ):
             mem_ab = disk_ab
 
+        disk_ref_match = _sanitize_reference_match(disk.get("reference_match"))
+        if disk_ref_match is not None and (
+            mem_ref_match is None
+            or _field_ts(disk, "reference_match") > mem_ts.get("reference_match", -1.0)
+        ):
+            mem_ref_match = disk_ref_match
+
+        disk_delivery = _sanitize_delivery_compliance(disk.get("delivery_compliance"))
+        if disk_delivery is not None and (
+            mem_delivery is None
+            or _field_ts(disk, "delivery_compliance") > mem_ts.get("delivery_compliance", -1.0)
+        ):
+            mem_delivery = disk_delivery
+
     out: dict[str, Any] = {}
     if mem_energy is not None:
         out["energy"] = {**json.loads(json.dumps(mem_energy)), "target_lufs": mem_target}
@@ -813,6 +1345,10 @@ def latest_telemetry() -> dict[str, Any]:
         out["ab_audio"] = mem_ab
     if mem_takes is not None:
         out["takes"] = mem_takes
+    if mem_ref_match is not None:
+        out["reference_match"] = mem_ref_match
+    if mem_delivery is not None:
+        out["delivery_compliance"] = mem_delivery
     if mem_sync is not None:
         out["sync"] = mem_sync
     return out
@@ -873,6 +1409,127 @@ def _sanitize_standalone_api(standalone_api: dict[str, Any] | None) -> dict[str,
     return json.loads(json.dumps(standalone_api, default=str, allow_nan=False))
 
 
+_JS_REGEX_PREV_CHARS = frozenset("=(:,;!&|?{}[+-*%^~")
+_JS_REGEX_PREV_WORDS = frozenset({"return", "case", "in", "typeof", "void", "delete", "new", "else", "do"})
+
+
+def _is_js_ident_char(ch: str) -> bool:
+    return ch.isalnum() or ch in "_$"
+
+
+def _compact_js_for_html(src: str) -> str:
+    """Safely strip comments and redundant whitespace from bundled JS while preserving strings & regexes."""
+    out: list[str] = []
+    i = 0
+    n = len(src)
+    prev_tok = ""
+    prev_word = ""
+    while i < n:
+        ch = src[i]
+        if ch in ('"', "'"):
+            q = ch
+            j = i + 1
+            while j < n:
+                if src[j] == "\\":
+                    j += 2
+                    continue
+                if src[j] == q:
+                    j += 1
+                    break
+                j += 1
+            tok = src[i:j]
+            out.append(tok)
+            prev_tok, prev_word = tok, ""
+            i = j
+            continue
+        if ch == "/" and i + 1 < n and src[i + 1] == "/":
+            j = src.find("\n", i + 2)
+            i = n if j < 0 else j
+            continue
+        if ch == "/" and i + 1 < n and src[i + 1] == "*":
+            j = src.find("*/", i + 2)
+            i = n if j < 0 else j + 2
+            continue
+        if ch == "/" and (not prev_tok or prev_tok in _JS_REGEX_PREV_CHARS or prev_word in _JS_REGEX_PREV_WORDS):
+            j = i + 1
+            in_cls = False
+            while j < n:
+                c = src[j]
+                if c == "\\":
+                    j += 2
+                    continue
+                if c == "[":
+                    in_cls = True
+                elif c == "]":
+                    in_cls = False
+                elif c == "/" and not in_cls:
+                    j += 1
+                    while j < n and src[j].isalpha():
+                        j += 1
+                    break
+                j += 1
+            tok = src[i:j]
+            out.append(tok)
+            prev_tok, prev_word = tok, ""
+            i = j
+            continue
+        if ch.isspace():
+            has_nl = False
+            j = i
+            while j < n and src[j].isspace():
+                if src[j] == "\n":
+                    has_nl = True
+                j += 1
+            nxt = src[j] if j < n else ""
+            if out and nxt:
+                last = out[-1][-1]
+                if (
+                    (_is_js_ident_char(last) and _is_js_ident_char(nxt))
+                    or (last == "+" and nxt == "+")
+                    or (last == "-" and nxt == "-")
+                    or (last == "/" and nxt in ("/", "*"))
+                ):
+                    out.append(" ")
+                elif (
+                    has_nl
+                    and last not in "{[(,;:=?&|+-*/%<>!~"
+                    and nxt not in "}]).,;:=?&|+-*/%<>!~"
+                ):
+                    out.append("\n")
+            i = j
+            continue
+        if _is_js_ident_char(ch):
+            j = i + 1
+            while j < n and _is_js_ident_char(src[j]):
+                j += 1
+            tok = src[i:j]
+            out.append(tok)
+            prev_tok = prev_word = tok
+            i = j
+            continue
+        out.append(ch)
+        prev_tok, prev_word = ch, ""
+        i += 1
+    res = "".join(out)
+    # Preserve readability/contract tokens expected by downstream JSON-RPC contract checks.
+    res = res.replace('jsonrpc:"2.0"', 'jsonrpc: "2.0"').replace(
+        "event.source!==window.parent", "event.source !== window.parent"
+    )
+    return res
+
+
+@functools.lru_cache(maxsize=None)
+def _load_compacted_asset(filename: str) -> str:
+    raw = _load_asset(filename)
+    if filename.endswith(".js"):
+        return _compact_js_for_html(raw)
+    if filename.endswith(".html"):
+        return "\n".join(line.strip() for line in raw.splitlines() if line.strip())
+    if filename.endswith(".css"):
+        return "\n".join(line.strip() for line in raw.splitlines() if line.strip())
+    return raw
+
+
 def build_console_html(
     initial_state: dict[str, Any] | None = None,
     standalone_api: dict[str, Any] | None = None,
@@ -893,16 +1550,19 @@ def build_console_html(
         "V2_TOOLS": script_safe_json(V2_DEFAULT_TOOLS),
         "SYNC_TOOLS": script_safe_json(SYNC_DEFAULT_TOOLS),
     }
-    js = _JS_TOKEN_RE.sub(lambda match: js_tokens[match.group(1)], _load_asset("session_console.js"))
+    js = _JS_TOKEN_RE.sub(
+        lambda match: js_tokens[match.group(1)],
+        _load_compacted_asset("session_console.js"),
+    )
     if api_cfg is not None:
         js = f"window.__FLMCP_HTTP_API__ = {script_safe_json(api_cfg)};\n{js}"
     html_tokens = {
         "CSP_META": CONSOLE_STANDALONE_CSP_META if api_cfg is not None else CONSOLE_CSP_META,
-        "CSS": _load_asset("session_console.css"),
+        "CSS": _load_compacted_asset("session_console.css"),
         "INITIAL_STATE": script_safe_json(state),
         "JS": js,
     }
     return _TEMPLATE_TOKEN_RE.sub(
         lambda match: html_tokens[match.group(1)],
-        _load_asset("session_console.html"),
+        _load_compacted_asset("session_console.html"),
     )

@@ -16,6 +16,90 @@
     transport_stop: "fl_transport",
     project_save: "fl_project"
   };
+  var STUDIO_TOOLS = {
+    mixer_mute: "mixer_mute",
+    mixer_solo: "mixer_solo",
+    mixer_set_volume_db: "mixer_set_volume_db",
+    setup_self_test: "fl_setup"
+  };
+  var STUDIO_COMPACT_ROUTERS = {
+    mixer_mute: "fl_mixer",
+    mixer_solo: "fl_mixer",
+    mixer_set_volume_db: "fl_mixer",
+    setup_self_test: "fl_project"
+  };
+  var TAB_ORDER = ["studio", "mix", "setup"];
+  var HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+  var STUDIO_BAND_ORDER = [
+    { key: "sub", label: "Sub" },
+    { key: "low_bass", label: "Low Bass" },
+    { key: "upper_bass", label: "Upper Bass" },
+    { key: "low_mid", label: "Low Mid" },
+    { key: "mid", label: "Mid" },
+    { key: "presence", label: "Presence" },
+    { key: "air", label: "Air" }
+  ];
+  var DELIVERY_PLATFORMS = [
+    { key: "spotify", label: "Spotify", targetLufs: -14.0, maxTp: -1.0 },
+    { key: "apple_music", label: "Apple Music", targetLufs: -16.0, maxTp: -1.0 },
+    { key: "youtube", label: "YouTube", targetLufs: -14.0, maxTp: -1.0 },
+    { key: "tidal", label: "Tidal", targetLufs: -14.0, maxTp: -1.0 },
+    { key: "soundcloud", label: "SoundCloud", targetLufs: -14.0, maxTp: -1.0 },
+    { key: "club", label: "Club", targetLufs: -8.0, maxTp: -0.5 }
+  ];
+  var HUMAN_ACTION_MAP = {
+    add_automation: "Add Automation",
+    match_reference: "Reference Mix Match",
+    auto_match_reference: "Reference Mix Match",
+    compose_variations: "Compose Variations",
+    export_delivery_pack: "Export Delivery Pack",
+    delivery_pack: "Export Delivery Pack",
+    sketch_beat: "Sketch Beat",
+    preview: "Render Preview",
+    build: "Build Project",
+    arrange: "Arrange Project",
+    arrange_song: "Arrange Song",
+    add_notes: "Add Piano Roll Notes",
+    piano_roll_clear: "Clear Piano Roll",
+    quantize: "Quantize Notes",
+    transpose: "Transpose Notes",
+    humanize: "Humanize Notes",
+    pattern_clear: "Clear Pattern",
+    pattern_rename: "Rename Pattern",
+    set_tempo: "Set Tempo",
+    set_volume: "Set Mixer Volume",
+    set_volume_db: "Set Mixer Volume",
+    set_pan: "Set Mixer Pan",
+    mute: "Mute Track",
+    solo: "Solo Track",
+    set_eq_band: "Adjust Track EQ",
+    apply_chain: "Apply FX Chain",
+    apply_intent: "Apply Mix Intent",
+    converge_mix: "Converge Mix Loudness",
+    auto_unmask: "Unmask Frequencies",
+    gain_stage: "Gain Stage Mix",
+    patch_morph: "Morph Patch",
+    take_keep: "Keep Take",
+    take_discard: "Discard Take",
+    version_rollback: "Rollback Version",
+    set_step_sequence: "Update Step Pattern",
+    separate_stems: "Separate Stems",
+    delivery_check: "Delivery Compliance Check",
+    setup: "Studio Self-Test"
+  };
+  var ACRONYM_WORDS = {
+    eq: "EQ", eq2: "EQ2", fx: "FX", bpm: "BPM", midi: "MIDI", flp: "FLP",
+    lufs: "LUFS", wav: "WAV", mp3: "MP3", fl: "FL", db: "dB", vfx: "VFX", ab: "A/B"
+  };
+  var SELFTEST_LABELS = {
+    bridge_files: "Bridge & Piano Roll Scripts",
+    midi_wake: "MIDI Wake Port",
+    bridge_ping: "FL Studio Bridge",
+    capture_backend: "FL-Only Audio Loopback",
+    patch_mine: "Patch Mine Index",
+    piano_roll_diagnostics: "Piano Roll Automation",
+    audio_loopback: "Live Audio Loopback"
+  };
   var SYNC_STATES = {
     in_sync: { label: "IN SYNC", pill: "ok" },
     disk_ahead: { label: "DISK AHEAD", pill: "busy" },
@@ -58,13 +142,22 @@
   var sseAuthRejected = false;
   var ssePendingReconnect = false;
   var resizeObserver = null;
+  var activeTab = "studio";
+  var peakHold = { l: null, r: null };
+  var peakHoldTimer = null;
+  var clipLatched = false;
+  var lastMorphActive = null;
   var sectionSigs = {
     versions: null,
     diff: null,
     jobs: null,
     takes: null,
     journal: null,
-    energy: null
+    energy: null,
+    mixer: null,
+    refMatch: null,
+    delivery: null,
+    health: null
   };
   var MAX_WAV_DECODE_BYTES = 4 * 1024 * 1024;
   var MAX_FALLBACK_SEED_CHARS = 1024;
@@ -130,6 +223,23 @@
     var tag = target && typeof target.tagName === "string" ? target.tagName.toUpperCase() : "";
     return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || !!(target && target.isContentEditable);
   }
+  function humanizeToolAction(toolName, summary) {
+    var raw = typeof toolName === "string" ? toolName.trim() : "";
+    if (!raw) return typeof summary === "string" && summary.trim() ? summary.trim() : "Studio Action";
+    var lower = raw.toLowerCase();
+    var actionPart = lower.indexOf(".") >= 0 ? lower.slice(lower.lastIndexOf(".") + 1) : lower;
+    if (Object.prototype.hasOwnProperty.call(HUMAN_ACTION_MAP, lower)) return HUMAN_ACTION_MAP[lower];
+    if (Object.prototype.hasOwnProperty.call(HUMAN_ACTION_MAP, actionPart)) return HUMAN_ACTION_MAP[actionPart];
+    var stripped = actionPart
+      .replace(/^(?:project_flp|flp|project|fl|mixer|channel|piano_roll|playlist|transport|plugin|audio|gen)_/, "");
+    if (stripped && Object.prototype.hasOwnProperty.call(HUMAN_ACTION_MAP, stripped)) return HUMAN_ACTION_MAP[stripped];
+    var cleaned = stripped || actionPart;
+    var words = cleaned.split(/[_\s.-]+/).filter(Boolean).map(function (w) {
+      if (Object.prototype.hasOwnProperty.call(ACRONYM_WORDS, w)) return ACRONYM_WORDS[w];
+      return w.charAt(0).toUpperCase() + w.slice(1);
+    });
+    return words.length ? words.join(" ") : raw;
+  }
 
   // ---- JSON-RPC over postMessage (MCP Apps) ---------------------------------
   function post(msg) { window.parent.postMessage(msg, "*"); }
@@ -153,6 +263,8 @@
     disarm();
     clearTimeout(toast.timer);
     toast.timer = null;
+    clearTimeout(peakHoldTimer);
+    peakHoldTimer = null;
     pending.forEach(function (entry) {
       if (entry && entry.timer != null) clearTimeout(entry.timer);
     });
@@ -235,8 +347,10 @@
   function applyConsoleState(data, fullReplace) {
     if (!data || typeof data !== "object" || Array.isArray(data)) return;
     var keys = ["project", "bridge", "transport", "versions", "energy", "meters", "morph", "journal",
-                "ab_audio", "takes", "jobs", "sync"];
-    var optionalKeys = ["ab_audio", "takes", "energy", "meters", "morph", "jobs", "sync", "transport"];
+                "ab_audio", "takes", "jobs", "sync", "mixer_tracks", "reference_match",
+                "delivery_compliance", "health"];
+    var optionalKeys = ["ab_audio", "takes", "energy", "meters", "morph", "jobs", "sync", "transport",
+                        "mixer_tracks", "reference_match", "delivery_compliance", "health"];
     keys.forEach(function (k) { if (k in data) state[k] = data[k]; });
     if (fullReplace) {
       optionalKeys.forEach(function (k) { if (!(k in data)) delete state[k]; });
@@ -378,6 +492,18 @@
         if (!result.isError && data.ok !== false && Array.isArray(data.takes)) {
           state.takes = data.takes;
         }
+      } else if (kind === "setup_self_test" && !isConsole) {
+        if (!result.isError) {
+          if (data.health && typeof data.health === "object" && !Array.isArray(data.health)) {
+            state.health = data.health;
+          } else if (Array.isArray(data.steps)) {
+            state.health = healthFromSelfTest(data);
+          }
+        }
+      } else if ((kind === "mixer_mute" || kind === "mixer_solo" || kind === "mixer_set_volume_db") && !isConsole) {
+        if (!result.isError && data.ok !== false) {
+          mergeMixerTrackUpdate(data);
+        }
       } else if (kind === "refresh" || isConsole) {
         applyConsoleState(data, isConsole);
       }
@@ -434,7 +560,11 @@
     sync_save: "sync_handoff",
     transport_play: "play",
     transport_stop: "stop",
-    project_save: "save"
+    project_save: "save",
+    mixer_mute: "mute",
+    mixer_solo: "solo",
+    mixer_set_volume_db: "set_volume_db",
+    setup_self_test: "setup"
   };
 
   function isCompactToolMode() {
@@ -452,10 +582,14 @@
     if (!name && TRANSPORT_TOOLS[kind]) {
       name = isCompactToolMode() ? TRANSPORT_COMPACT_ROUTERS[kind] : TRANSPORT_TOOLS[kind];
     }
+    if (!name && STUDIO_TOOLS[kind]) {
+      name = (!httpApi() && isCompactToolMode()) ? STUDIO_COMPACT_ROUTERS[kind] : STUDIO_TOOLS[kind];
+    }
     if (!name) return null;
     var actions = state.tool_actions || {};
     var routerAction = typeof actions[kind] === "string" && actions[kind] ? actions[kind] : null;
-    if (!routerAction && (name === "fl_project" || name === "fl_plugins" || name === "fl_flp" || name === "fl_transport")) {
+    if (!routerAction && (name === "fl_project" || name === "fl_plugins" || name === "fl_flp" ||
+                          name === "fl_transport" || name === "fl_mixer")) {
       routerAction = COMPACT_ACTIONS[kind] || null;
     }
     var p = state.project || {};
@@ -517,12 +651,16 @@
         if (!(res && res.isError)) {
           var sc = res && res.structuredContent;
           if (sc && typeof sc === "object" && sc.ok === false) {
-            toast(sc.hint || sc.reason || sc.error || (label + " skipped"), true);
+            toast(sc.summary || sc.hint || sc.reason || sc.error || (label + " skipped"), true);
             return;
           }
           done = true;
           if (quiet) return;
-          if (kind === "diff" && sc && typeof sc === "object" && sc.version_a && sc.version_b) {
+          if (kind === "setup_self_test") {
+            toast((sc && sc.summary) || "Studio self-test passed");
+          } else if (kind === "mixer_mute" || kind === "mixer_solo" || kind === "mixer_set_volume_db") {
+            toast(label);
+          } else if (kind === "diff" && sc && typeof sc === "object" && sc.version_a && sc.version_b) {
             toast(sc.identical === true ? "Versions " + sc.version_a + " and " + sc.version_b + " are identical"
               : "Diff " + sc.version_a + " → " + sc.version_b + " shown below the timeline");
           } else if (kind === "rollback") {
@@ -598,6 +736,63 @@
     (Array.isArray(state.takes) ? state.takes : []).forEach(function (t) {
       if (t && typeof t === "object" && String(t.take_id) === String(id)) t.status = status;
     });
+  }
+  function mergeMixerTrackUpdate(data) {
+    if (!data || typeof data !== "object" || !Array.isArray(state.mixer_tracks)) return;
+    var idx = num(data.index) != null ? data.index : num(data.track);
+    if (idx == null) return;
+    state.mixer_tracks.forEach(function (tr) {
+      if (!tr || typeof tr !== "object" || tr.index !== idx) return;
+      if (typeof data.is_muted === "boolean") tr.is_muted = data.is_muted;
+      if (typeof data.is_solo === "boolean") tr.is_solo = data.is_solo;
+      if (num(data.volume_db) != null) tr.volume_db = data.volume_db;
+      else if (num(data.expected_db) != null) tr.volume_db = data.expected_db;
+      if (num(data.volume) != null) tr.volume = data.volume;
+    });
+  }
+  function healthFromSelfTest(report) {
+    var steps = Array.isArray(report && report.steps) ? report.steps : [];
+    var checks = [];
+    var bridgeOnline = !(state.bridge && state.bridge.connected === false);
+    var openDialogs = [];
+    steps.forEach(function (st) {
+      if (!st || typeof st !== "object") return;
+      var sid = String(st.step || st.id || "check");
+      var details = st.details && typeof st.details === "object" ? st.details : {};
+      if (sid === "bridge_ping" && typeof details.online === "boolean") bridgeOnline = details.online;
+      if (sid === "piano_roll_diagnostics" && details.diagnostics && Array.isArray(details.diagnostics.open_dialogs)) {
+        openDialogs = details.diagnostics.open_dialogs.map(String);
+      }
+      checks.push({
+        id: sid,
+        label: SELFTEST_LABELS[sid] || sid.replace(/_/g, " "),
+        status: String(st.status || "warn").toLowerCase(),
+        summary: String(st.summary || ""),
+        hint: st.hint ? String(st.hint) : ""
+      });
+    });
+    var welcomeOpen = openDialogs.some(function (d) { return /welcome/i.test(d); });
+    if (openDialogs.length) {
+      checks.push({
+        id: "welcome_modal",
+        label: "FL Studio Modal Dialogs",
+        status: "warn",
+        summary: "Open dialog(s): " + openDialogs.slice(0, 4).join(", "),
+        hint: "Dismiss Welcome or modal dialogs in FL Studio."
+      });
+    }
+    var issueCount = checks.filter(function (c) { return c.status === "fail"; }).length;
+    var warnCount = checks.filter(function (c) { return c.status === "warn"; }).length;
+    return {
+      ok: issueCount === 0,
+      issue_count: issueCount,
+      warn_count: warnCount,
+      bridge_online: bridgeOnline,
+      welcome_modal_open: welcomeOpen,
+      open_dialogs: openDialogs,
+      checks: checks,
+      source: "self_test"
+    };
   }
 
   function setBusy(on) {
@@ -721,6 +916,53 @@
     text(readout, fmt(value));
   }
 
+  function renderPeakHoldTick(side, holdDb) {
+    var holdEl = $(side === "l" ? "meter-hold-l" : "meter-hold-r");
+    if (!holdEl) return;
+    if (holdDb == null) {
+      holdEl.classList.remove("active");
+      holdEl.style.left = "0%";
+      return;
+    }
+    var pct = Math.round(Math.max(0, Math.min(1, (holdDb + 60) / 60)) * 100);
+    holdEl.style.left = Math.min(98, pct) + "%";
+    holdEl.classList.add("active");
+  }
+
+  function schedulePeakHoldDecay() {
+    clearTimeout(peakHoldTimer);
+    peakHoldTimer = null;
+    var m = state.meters && typeof state.meters === "object" ? state.meters : {};
+    var tp = num(m.true_peak_db);
+    var curL = num(m.peak_l);
+    var curR = num(m.peak_r);
+    if (curL == null && tp != null) curL = tp;
+    if (curR == null && tp != null) curR = tp;
+    var needsDecay = (peakHold.l != null && (curL == null || peakHold.l > curL + 0.1)) ||
+                     (peakHold.r != null && (curR == null || peakHold.r > curR + 0.1));
+    if (!needsDecay) return;
+    peakHoldTimer = setTimeout(function () {
+      peakHoldTimer = null;
+      var mNow = state.meters && typeof state.meters === "object" ? state.meters : {};
+      var tpNow = num(mNow.true_peak_db);
+      var cL = num(mNow.peak_l);
+      var cR = num(mNow.peak_r);
+      if (cL == null && tpNow != null) cL = tpNow;
+      if (cR == null && tpNow != null) cR = tpNow;
+      [["l", cL], ["r", cR]].forEach(function (pair) {
+        var side = pair[0], cur = pair[1];
+        if (peakHold[side] == null) return;
+        var floor = cur != null ? cur : -60;
+        if (peakHold[side] > floor + 0.1) {
+          peakHold[side] = Math.max(floor, peakHold[side] - 2.0);
+          renderPeakHoldTick(side, peakHold[side] <= -59.9 && cur == null ? null : peakHold[side]);
+          if (cur == null && peakHold[side] <= -59.9) peakHold[side] = null;
+        }
+      });
+      schedulePeakHoldDecay();
+    }, 180);
+  }
+
   function renderLiveMeterStrip() {
     var tr = state.transport && typeof state.transport === "object" ? state.transport : {};
     var playing = tr.playing === true;
@@ -772,6 +1014,36 @@
       function (v) { return v.toFixed(1); }, lufs != null && lufs > -7 ? "var(--warn)" : "var(--ok)");
     setMeterBar("meter-tp", "meter-tp-val", tp, tp == null ? 0 : (tp + 12) / 15,
       function (v) { return (v > 0 ? "+" : "") + v.toFixed(1); }, dbColor(tp));
+
+    if (peakL == null && peakR == null && tp == null) {
+      peakHold.l = null;
+      peakHold.r = null;
+      clipLatched = false;
+      clearTimeout(peakHoldTimer);
+      peakHoldTimer = null;
+      renderPeakHoldTick("l", null);
+      renderPeakHoldTick("r", null);
+    } else {
+      [["l", peakL], ["r", peakR]].forEach(function (pair) {
+        var side = pair[0], val = pair[1];
+        if (val == null) {
+          if (peakHold[side] == null) renderPeakHoldTick(side, null);
+        } else if (peakHold[side] == null || val >= peakHold[side]) {
+          peakHold[side] = val;
+          renderPeakHoldTick(side, peakHold[side]);
+        }
+      });
+      schedulePeakHoldDecay();
+    }
+
+    var clipping = (peakL != null && peakL >= -0.1) || (peakR != null && peakR >= -0.1) || (tp != null && tp >= 0.0);
+    if (clipping) clipLatched = true;
+    var clipEl = $("meter-clip-led");
+    if (clipEl) {
+      var hot = clipping || clipLatched;
+      if (hot) clipEl.classList.add("hot"); else clipEl.classList.remove("hot");
+      clipEl.setAttribute("aria-pressed", hot ? "true" : "false");
+    }
   }
 
   function renderSyncBanner() {
@@ -1338,7 +1610,8 @@
   }
 
   function renderMorph() {
-    var m = state.morph || {};
+    var m = state.morph && typeof state.morph === "object" ? state.morph : {};
+    var morphActive = !!(m.from || m.to || m.plugin);
     text($("morph-from"), m.from || "Snapshot A");
     text($("morph-to"), m.to || "Snapshot B");
     var amount = num(m.amount);
@@ -1346,6 +1619,26 @@
       $("morph").value = String(Math.round(Math.max(0, Math.min(1, amount)) * 20) * 5);
     }
     text($("morph-out"), $("morph").value + "%");
+    var statusBadge = $("morph-status");
+    if (statusBadge) {
+      if (m.from && m.to) {
+        statusBadge.className = "badge ok";
+        text(statusBadge, m.plugin ? (m.plugin + " · Ready") : "Ready");
+      } else if (morphActive) {
+        statusBadge.className = "badge chg";
+        text(statusBadge, m.plugin || "1 snapshot");
+      } else {
+        statusBadge.className = "badge";
+        text(statusBadge, "No snapshots");
+      }
+    }
+    var details = $("morph-details");
+    if (details && lastMorphActive !== morphActive) {
+      lastMorphActive = morphActive;
+      details.open = morphActive;
+      if (morphActive) details.setAttribute("open", "");
+      else if (typeof details.removeAttribute === "function") details.removeAttribute("open");
+    }
   }
 
   function renderJournal() {
@@ -1360,8 +1653,469 @@
       if (!j || typeof j !== "object") return;
       var li = make("li", j.ok === false ? "fail" : "");
       li.appendChild(make("time", null, j.time || ""));
-      li.appendChild(make("span", "tool", j.tool || ""));
+      var rawTool = j.tool != null ? String(j.tool) : "";
+      var toolEl = make("span", "tool", rawTool ? humanizeToolAction(rawTool, j.summary) : "");
+      if (rawTool) {
+        toolEl.title = rawTool;
+        toolEl.dataset.rawTool = rawTool;
+      }
+      li.appendChild(toolEl);
       li.appendChild(make("span", null, j.summary || ""));
+      list.appendChild(li);
+    });
+  }
+
+  // ---- Console 4.0: 3-Tab Navigation, Live Mixer, Reference Match, Delivery, Health ----
+  function setActiveTab(tabKey, moveFocus) {
+    if (TAB_ORDER.indexOf(tabKey) < 0) return;
+    activeTab = tabKey;
+    TAB_ORDER.forEach(function (k) {
+      var btn = $("tab-" + k);
+      var panel = $("panel-" + k);
+      var isOn = k === activeTab;
+      if (btn) {
+        btn.setAttribute("aria-selected", isOn ? "true" : "false");
+        btn.tabIndex = isOn ? 0 : -1;
+        btn.setAttribute("tabindex", isOn ? "0" : "-1");
+        if (isOn) btn.classList.add("active"); else btn.classList.remove("active");
+        if (isOn && moveFocus && typeof btn.focus === "function") btn.focus();
+      }
+      if (panel) panel.hidden = !isOn;
+    });
+  }
+
+  function renderMixer() {
+    var grid = $("mixer-tracks");
+    var hint = $("mixer-hint");
+    var countBadge = $("mixer-count");
+    if (!grid || !hint) return;
+    var offline = isBridgeOffline();
+    var rawTracks = Array.isArray(state.mixer_tracks) ? state.mixer_tracks : [];
+    var tracks = rawTracks.filter(function (t) {
+      return t && typeof t === "object" && num(t.index) != null && t.index >= 0 && t.index <= 500;
+    }).slice(0, 17);
+    var sig = safeSig({ t: tracks, o: offline, b: !!busy });
+    if (sig !== null && sig === sectionSigs.mixer) return;
+    sectionSigs.mixer = sig;
+    var focusedKey = document.activeElement && document.activeElement.dataset && document.activeElement.dataset.mixerKey;
+    grid.replaceChildren();
+    if (!tracks.length) {
+      grid.hidden = true;
+      hint.hidden = false;
+      if (countBadge) countBadge.hidden = true;
+      text(hint, offline
+        ? "Connect FL Studio to control live mixer tracks."
+        : "No active named mixer tracks yet — Master and named inserts appear here.");
+      return;
+    }
+    grid.hidden = false;
+    hint.hidden = true;
+    if (countBadge) {
+      countBadge.hidden = false;
+      text(countBadge, tracks.length + (tracks.length === 1 ? " track" : " tracks"));
+    }
+    tracks.forEach(function (tr) {
+      var idx = Math.floor(tr.index);
+      var isMaster = idx === 0;
+      var tName = typeof tr.name === "string" && tr.name.trim()
+        ? tr.name.trim()
+        : (isMaster ? "Master" : "Insert " + idx);
+      var card = make("div", "mx-card" + (isMaster ? " is-master" : ""));
+      var accent = make("div", "mx-accent");
+      var safeCol = typeof tr.color === "string" && HEX_COLOR_RE.test(tr.color) ? tr.color : "#636C71";
+      accent.style.background = safeCol;
+      card.appendChild(accent);
+
+      var head = make("div", "mx-head");
+      head.appendChild(make("span", "mx-idx", isMaster ? "M" : "#" + idx));
+      var nameEl = make("span", "mx-name", tName);
+      nameEl.title = tName;
+      head.appendChild(nameEl);
+      card.appendChild(head);
+
+      var curDb = num(tr.volume_db);
+      var dbVal = curDb != null ? Math.max(-60, Math.min(5.6, curDb)) : -60;
+      var dbEl = make("div", "mx-db", curDb == null ? "-∞ dB" : (curDb > 0 ? "+" : "") + curDb.toFixed(1) + " dB");
+      card.appendChild(dbEl);
+
+      var slider = make("input", "mx-fader");
+      slider.type = "range";
+      slider.setAttribute("min", "-60");
+      slider.setAttribute("max", "5.6");
+      slider.setAttribute("step", "0.5");
+      slider.value = String(Math.round(dbVal * 2) / 2);
+      slider.disabled = busy || offline;
+      slider.title = offline ? "FL Studio bridge offline" : ("Adjust " + tName + " volume (dB)");
+      slider.setAttribute("aria-label", tName + " volume in dB");
+      slider.dataset.mixerKey = "vol:" + idx;
+      slider.addEventListener("input", function () {
+        var preview = Number(slider.value);
+        if (isFinite(preview)) {
+          text(dbEl, preview <= -60 ? "-∞ dB" : (preview > 0 ? "+" : "") + preview.toFixed(1) + " dB");
+        }
+      });
+      slider.addEventListener("change", function () {
+        if (isBridgeOffline()) return;
+        var targetDb = Number(slider.value);
+        if (!isFinite(targetDb)) return;
+        targetDb = Math.max(-60, Math.min(5.6, Math.round(targetDb * 10) / 10));
+        callTool("mixer_set_volume_db", { track: idx, db: targetDb }, tName + " " + targetDb.toFixed(1) + " dB");
+      });
+      card.appendChild(slider);
+
+      var btns = make("div", "mx-btns");
+      var muted = tr.is_muted === true;
+      var solo = tr.is_solo === true;
+      var muteBtn = make("button", "mx-btn mx-mute" + (muted ? " on" : ""), "M");
+      muteBtn.type = "button";
+      muteBtn.disabled = busy || offline;
+      muteBtn.setAttribute("aria-pressed", muted ? "true" : "false");
+      muteBtn.setAttribute("aria-label", (muted ? "Unmute " : "Mute ") + tName);
+      muteBtn.title = offline ? "FL Studio bridge offline" : (muted ? "Unmute " + tName : "Mute " + tName);
+      muteBtn.dataset.mixerKey = "mute:" + idx;
+      muteBtn.addEventListener("click", function () {
+        if (isBridgeOffline()) return;
+        var nextMuted = !muted;
+        callTool("mixer_mute", { track: idx, muted: nextMuted }, tName + (nextMuted ? " muted" : " unmuted"));
+      });
+
+      var soloBtn = make("button", "mx-btn mx-solo" + (solo ? " on" : ""), "S");
+      soloBtn.type = "button";
+      soloBtn.disabled = busy || offline;
+      soloBtn.setAttribute("aria-pressed", solo ? "true" : "false");
+      soloBtn.setAttribute("aria-label", (solo ? "Unsolo " : "Solo ") + tName);
+      soloBtn.title = offline ? "FL Studio bridge offline" : (solo ? "Unsolo " + tName : "Solo " + tName);
+      soloBtn.dataset.mixerKey = "solo:" + idx;
+      soloBtn.addEventListener("click", function () {
+        if (isBridgeOffline()) return;
+        var nextSolo = !solo;
+        callTool("mixer_solo", { track: idx, solo: nextSolo }, tName + (nextSolo ? " soloed" : " unsoloed"));
+      });
+
+      btns.appendChild(muteBtn);
+      btns.appendChild(soloBtn);
+      card.appendChild(btns);
+      grid.appendChild(card);
+
+      if (focusedKey === "mute:" + idx && !muteBtn.disabled) muteBtn.focus();
+      else if (focusedKey === "solo:" + idx && !soloBtn.disabled) soloBtn.focus();
+      else if (focusedKey === "vol:" + idx && !slider.disabled) slider.focus();
+    });
+  }
+
+  function renderRefMatch() {
+    var root = $("ref-match-svg");
+    var scoreBadge = $("ref-match-score");
+    var metaEl = $("ref-match-meta");
+    var actionsList = $("ref-match-actions");
+    var mixTabBadge = $("tab-mix-badge");
+    if (!root) return;
+    var rm = state.reference_match && typeof state.reference_match === "object" ? state.reference_match : null;
+    var sig = safeSig(rm);
+    if (sig !== null && sig === sectionSigs.refMatch) return;
+    sectionSigs.refMatch = sig;
+    root.replaceChildren();
+    if (actionsList) actionsList.replaceChildren();
+
+    var W = 640, H = 220, L = 38, R = 12, T = 26, B = 54;
+    if (!rm) {
+      if (scoreBadge) scoreBadge.hidden = true;
+      if (metaEl) text(metaEl, "");
+      if (actionsList) actionsList.hidden = true;
+      if (mixTabBadge && !(state.delivery_compliance && typeof state.delivery_compliance === "object")) {
+        mixTabBadge.hidden = true;
+      }
+      root.appendChild(svg("text", { x: W / 2, y: H / 2, fill: "#8b939e", "font-size": 12, "text-anchor": "middle" },
+        "No reference mix match yet — run Match My Mix to Reference"));
+      return;
+    }
+
+    var score = num(rm.match_score);
+    if (scoreBadge) {
+      if (score != null) {
+        var rounded = Math.round(score);
+        var sCls = rounded >= 80 ? "ok" : (rounded >= 60 ? "chg" : "bad");
+        scoreBadge.hidden = false;
+        scoreBadge.className = "badge " + sCls;
+        text(scoreBadge, "Match " + rounded + "/100");
+        if (mixTabBadge) {
+          mixTabBadge.hidden = false;
+          mixTabBadge.className = "tab-badge " + (rounded >= 80 ? "ok" : (rounded >= 60 ? "warn" : "bad"));
+          text(mixTabBadge, String(rounded));
+        }
+      } else {
+        scoreBadge.hidden = true;
+      }
+    }
+    if (metaEl) {
+      var parts = [];
+      if (rm.reference_name) parts.push("vs " + rm.reference_name);
+      if (rm.platform) parts.push(String(rm.platform).replace(/_/g, " "));
+      text(metaEl, parts.join(" · "));
+    }
+
+    // Normalize bands into 7-band lookup
+    var byKey = {};
+    if (Array.isArray(rm.bands)) {
+      rm.bands.forEach(function (b) {
+        if (b && typeof b === "object" && b.key) byKey[String(b.key).toLowerCase()] = b;
+      });
+    } else if (rm.bands && typeof rm.bands === "object") {
+      Object.keys(rm.bands).forEach(function (k) {
+        byKey[k.toLowerCase()] = rm.bands[k];
+      });
+    } else if (rm.deltas && rm.deltas.bands && typeof rm.deltas.bands === "object") {
+      Object.keys(rm.deltas.bands).forEach(function (k) {
+        byKey[k.toLowerCase()] = rm.deltas.bands[k];
+      });
+    }
+
+    var lo = -36, hi = 0;
+    STUDIO_BAND_ORDER.forEach(function (spec) {
+      var b = byKey[spec.key];
+      if (!b) return;
+      [num(b.mix_relative_db), num(b.reference_relative_db)].forEach(function (v) {
+        if (v != null && v < lo) lo = Math.max(-48, Math.floor(v / 6) * 6);
+      });
+    });
+    var plotH = H - T - B;
+    function yPos(db) {
+      return T + (1 - (Math.max(lo, Math.min(hi, db)) - lo) / (hi - lo)) * plotH;
+    }
+    for (var g = lo; g <= hi; g += 12) {
+      root.appendChild(svg("line", { x1: L, x2: W - R, y1: yPos(g), y2: yPos(g), stroke: "#2c3138", "stroke-width": 1 }));
+      root.appendChild(svg("text", { x: L - 6, y: yPos(g) + 3, fill: "#8b939e", "font-size": 10, "text-anchor": "end" }, g));
+    }
+
+    var colW = (W - L - R) / STUDIO_BAND_ORDER.length;
+    STUDIO_BAND_ORDER.forEach(function (spec, i) {
+      var cx = L + colW * (i + 0.5);
+      var b = byKey[spec.key] || {};
+      var mDb = num(b.mix_relative_db);
+      var rDb = num(b.reference_relative_db);
+      var delta = num(b.tonal_delta_db);
+      if (delta == null && mDb != null && rDb != null) delta = mDb - rDb;
+      var mixW = num(b.mix_stereo_width);
+
+      var barW = Math.max(10, Math.min(22, colW * 0.24));
+      if (rDb != null) {
+        var ry = yPos(rDb);
+        root.appendChild(svg("rect", {
+          x: (cx - barW - 2).toFixed(1),
+          y: ry.toFixed(1),
+          width: barW.toFixed(1),
+          height: Math.max(1, (T + plotH) - ry).toFixed(1),
+          rx: 2,
+          fill: "rgba(90,176,240,0.72)"
+        }));
+      }
+      if (mDb != null) {
+        var my = yPos(mDb);
+        root.appendChild(svg("rect", {
+          x: (cx + 2).toFixed(1),
+          y: my.toFixed(1),
+          width: barW.toFixed(1),
+          height: Math.max(1, (T + plotH) - my).toFixed(1),
+          rx: 2,
+          fill: "rgba(242,155,56,0.9)"
+        }));
+      }
+      if (delta != null) {
+        var absD = Math.abs(delta);
+        var dCol = absD <= 1.5 ? "#4cc38a" : (absD <= 3.5 ? "#e8b84a" : "#ef5f5f");
+        root.appendChild(svg("text", {
+          x: cx.toFixed(1),
+          y: 16,
+          fill: dCol,
+          "font-size": 10,
+          "font-weight": 600,
+          "text-anchor": "middle"
+        }, (delta > 0 ? "+" : "") + delta.toFixed(1) + " dB"));
+      }
+      root.appendChild(svg("text", {
+        x: cx.toFixed(1),
+        y: T + plotH + 15,
+        fill: "#e4e7eb",
+        "font-size": 10,
+        "text-anchor": "middle"
+      }, spec.label));
+
+      // Per-band stereo width indicator bar + label
+      var wtW = Math.max(28, colW * 0.62);
+      var wtX = cx - wtW / 2;
+      var wtY = T + plotH + 22;
+      root.appendChild(svg("rect", { x: wtX.toFixed(1), y: wtY, width: wtW.toFixed(1), height: 4, rx: 2, fill: "#0c0e10" }));
+      if (mixW != null) {
+        var fillW = Math.max(1, Math.min(1, mixW) * wtW);
+        root.appendChild(svg("rect", { x: wtX.toFixed(1), y: wtY, width: fillW.toFixed(1), height: 4, rx: 2, fill: "#4cc38a" }));
+        root.appendChild(svg("text", {
+          x: cx.toFixed(1),
+          y: wtY + 15,
+          fill: "#8b939e",
+          "font-size": 9,
+          "text-anchor": "middle"
+        }, "W " + Math.round(Math.max(0, Math.min(1, mixW)) * 100) + "%"));
+      }
+    });
+
+    var acts = Array.isArray(rm.actions) ? rm.actions.slice(0, 5) : [];
+    if (actionsList) {
+      actionsList.hidden = !acts.length;
+      acts.forEach(function (act) {
+        if (!act || typeof act !== "object") return;
+        var li = make("li");
+        if (act.category) {
+          var prioCls = act.priority === 1 ? "bad" : (act.priority === 2 ? "chg" : "");
+          li.appendChild(make("span", "badge" + (prioCls ? " " + prioCls : ""), String(act.category).replace(/_/g, " ")));
+        }
+        if (act.summary) li.appendChild(make("span", null, String(act.summary)));
+        if (act.recommended_move) li.appendChild(make("span", "ref-act-move", String(act.recommended_move)));
+        actionsList.appendChild(li);
+      });
+    }
+  }
+
+  function renderDelivery() {
+    var metricsEl = $("delivery-metrics");
+    var grid = $("delivery-platforms");
+    var emptyEl = $("delivery-empty");
+    var metaEl = $("delivery-meta");
+    if (!grid || !metricsEl || !emptyEl) return;
+    var dc = state.delivery_compliance && typeof state.delivery_compliance === "object" ? state.delivery_compliance : null;
+    var sig = safeSig(dc);
+    if (sig !== null && sig === sectionSigs.delivery) return;
+    sectionSigs.delivery = sig;
+    metricsEl.replaceChildren();
+    grid.replaceChildren();
+
+    if (!dc) {
+      metricsEl.hidden = true;
+      grid.hidden = true;
+      emptyEl.hidden = false;
+      if (metaEl) text(metaEl, "");
+      return;
+    }
+
+    emptyEl.hidden = true;
+    metricsEl.hidden = false;
+    grid.hidden = false;
+    if (metaEl) text(metaEl, dc.source ? String(dc.source) : "");
+
+    function metricPill(label, val, cls) {
+      metricsEl.appendChild(make("span", "badge" + (cls ? " " + cls : ""), label + " " + val));
+    }
+    var lufs = num(dc.integrated_lufs);
+    var tp = num(dc.true_peak_dbtp);
+    var mono = num(dc.mono_loss_db);
+    var dco = num(dc.dc_offset);
+    metricPill("LUFS", lufs == null ? "–" : lufs.toFixed(1), lufs != null && lufs > -7 ? "chg" : "ok");
+    metricPill("True Peak", tp == null ? "–" : (tp > 0 ? "+" : "") + tp.toFixed(1) + " dBTP", tp != null && tp > -1 ? "bad" : "ok");
+    metricPill("Mono Loss", mono == null ? "–" : mono.toFixed(1) + " dB", mono != null && mono < -3 ? "bad" : (mono != null && mono < -1.5 ? "chg" : "ok"));
+    metricPill("DC Offset", dco == null ? "–" : dco.toFixed(4), dco != null && Math.abs(dco) > 0.01 ? "bad" : "ok");
+
+    var plats = dc.platforms && typeof dc.platforms === "object" ? dc.platforms : {};
+    DELIVERY_PLATFORMS.forEach(function (spec) {
+      var entry = plats[spec.key];
+      if (!entry && spec.key === "tidal") entry = plats.tidal_amazon;
+      if (!entry && spec.key === "club") entry = plats.club_dj;
+      var st = entry && typeof entry.status === "string" ? entry.status.toLowerCase() : "";
+      var pillSt = st === "pass" || st === "warn" || st === "fail" ? st : "";
+      var card = make("div", "dlv-card" + (pillSt ? " " + pillSt : ""));
+      var top = make("div", "dlv-top");
+      top.appendChild(make("span", "dlv-name", spec.label));
+      top.appendChild(make("span", "dlv-pill" + (pillSt ? " " + pillSt : ""), pillSt ? pillSt.toUpperCase() : "N/A"));
+      card.appendChild(top);
+      var tgtLufs = entry && num(entry.target_lufs) != null ? entry.target_lufs : spec.targetLufs;
+      var maxTp = entry && num(entry.max_true_peak_dbtp) != null ? entry.max_true_peak_dbtp : spec.maxTp;
+      card.appendChild(make("div", "dlv-spec", tgtLufs.toFixed(1) + " LUFS · " + maxTp.toFixed(1) + " dBTP"));
+      var noteText = "";
+      if (entry && Array.isArray(entry.notes) && entry.notes.length) {
+        noteText = String(entry.notes[0]);
+      } else if (entry && num(entry.loudness_penalty_db) != null && entry.loudness_penalty_db < -0.2) {
+        noteText = "Turned down " + entry.loudness_penalty_db.toFixed(1) + " dB by normalization";
+      } else if (pillSt === "pass") {
+        noteText = "Ready for release";
+      }
+      if (noteText) card.appendChild(make("div", "dlv-note", noteText));
+      grid.appendChild(card);
+    });
+  }
+
+  function renderHealth() {
+    var pill = $("health-pill");
+    var summaryPill = $("health-summary-pill");
+    var tabBadge = $("tab-setup-badge");
+    var list = $("health-checks");
+    if (!list) return;
+    var h = state.health && typeof state.health === "object" ? state.health : null;
+    var checks = h && Array.isArray(h.checks) ? h.checks : [];
+    var issueCount = h && num(h.issue_count) != null ? h.issue_count : checks.filter(function (c) { return c && c.status === "fail"; }).length;
+    var warnCount = h && num(h.warn_count) != null ? h.warn_count : checks.filter(function (c) { return c && c.status === "warn"; }).length;
+
+    // Fallback check derived from bridge status when state.health hasn't arrived yet.
+    var fallbackChecks = checks;
+    if (!h) {
+      var b = state.bridge || {};
+      var bStatus = b.connected === true ? "pass" : (b.connected === false ? "fail" : "warn");
+      if (b.connected === false) issueCount = 1;
+      fallbackChecks = [{
+        id: "bridge",
+        label: "FL Studio Bridge",
+        status: bStatus,
+        summary: b.connected === true ? "Connected to FL Studio" : (b.connected === false ? "FL Studio bridge offline" : "Bridge status unknown — click Run Self-Test"),
+        hint: b.connected === true ? "" : "Open FL Studio with fLMCP Bridge enabled, then click Run Self-Test."
+      }];
+    }
+
+    var pillCls = "";
+    var pillText = "Studio Check";
+    if (h || (state.bridge && typeof state.bridge.connected === "boolean")) {
+      if (issueCount > 0) {
+        pillCls = "bad";
+        pillText = issueCount + (issueCount === 1 ? " issue" : " issues");
+      } else if (warnCount > 0) {
+        pillCls = "busy";
+        pillText = warnCount + (warnCount === 1 ? " warning" : " warnings");
+      } else {
+        pillCls = "ok";
+        pillText = "Studio Ready";
+      }
+    }
+    if (pill) {
+      pill.className = "pill health-pill" + (pillCls ? " " + pillCls : "");
+      text(pill, pillText);
+    }
+    if (summaryPill) {
+      summaryPill.className = "pill" + (pillCls ? " " + pillCls : "");
+      text(summaryPill, pillText);
+    }
+    if (tabBadge) {
+      var totalAlerts = issueCount + warnCount;
+      if (totalAlerts > 0) {
+        tabBadge.hidden = false;
+        tabBadge.className = "tab-badge " + (issueCount > 0 ? "bad" : "warn");
+        text(tabBadge, String(totalAlerts));
+      } else {
+        tabBadge.hidden = true;
+      }
+    }
+
+    var sig = safeSig({ c: fallbackChecks, d: h && h.open_dialogs });
+    if (sig !== null && sig === sectionSigs.health) return;
+    sectionSigs.health = sig;
+    list.replaceChildren();
+    fallbackChecks.forEach(function (chk) {
+      if (!chk || typeof chk !== "object") return;
+      var rawSt = String(chk.status || "warn").toLowerCase();
+      var st = (rawSt === "pass" || rawSt === "warn" || rawSt === "fail" || rawSt === "skipped") ? rawSt : "warn";
+      var li = make("li", st);
+      var head = make("div", "hl-head");
+      var bCls = st === "pass" ? "ok" : (st === "fail" ? "bad" : (st === "warn" ? "chg" : ""));
+      head.appendChild(make("span", "badge" + (bCls ? " " + bCls : ""), st.toUpperCase()));
+      head.appendChild(make("span", "hl-label", String(chk.label || chk.id || "Check")));
+      li.appendChild(head);
+      if (chk.summary) li.appendChild(make("span", "hl-summary", String(chk.summary)));
+      if (chk.hint) li.appendChild(make("div", "hl-hint", String(chk.hint)));
       list.appendChild(li);
     });
   }
@@ -1752,6 +2506,12 @@
     var ab = abState();
     var uris = { a: abUri("a"), b: abUri("b") };
     $("ab-panel").hidden = !(uris.a || uris.b);
+    var abCount = $("ab-count");
+    if (abCount) {
+      var deckCnt = (uris.a ? 1 : 0) + (uris.b ? 1 : 0);
+      abCount.hidden = deckCnt === 0;
+      text(abCount, deckCnt === 2 ? "A ↔ B" : (deckCnt === 1 ? "1 deck" : ""));
+    }
     ["a", "b"].forEach(function (side) {
       if (abSrc[side] === uris[side]) return;
       var el = abEl(side);
@@ -1867,6 +2627,15 @@
     var focusedKey = document.activeElement && document.activeElement.dataset && document.activeElement.dataset.takeKey;
     list.replaceChildren();
     $("takes-panel").hidden = !takes.length;
+    var takesCount = $("takes-count");
+    if (takesCount) {
+      var pendingCnt = takes.filter(function (t) {
+        var st = String(t.status || "pending").trim().toLowerCase();
+        return !TAKE_STATUSES[st] || st === "pending";
+      }).length;
+      takesCount.hidden = !takes.length;
+      text(takesCount, pendingCnt > 0 ? (pendingCnt + " pending") : (takes.length + " takes"));
+    }
     var live = {};
     takes.slice(0, 48).forEach(function (t) {
       var id = String(t.take_id);
@@ -1998,7 +2767,7 @@
 
   function render() {
     var offline = isBridgeOffline();
-    ["refresh", "checkpoint"].forEach(function (id) {
+    ["refresh", "checkpoint", "btn-run-selftest"].forEach(function (id) {
       var el = $(id);
       if (el) el.disabled = busy;
     });
@@ -2025,12 +2794,21 @@
     var topTool = topEntry && typeof topEntry.tool === "string" && topEntry.tool.trim()
       ? topEntry.tool.trim()
       : "";
-    var undoLabel = topTool ? ("Undo: " + topTool) : "Undo Last Action";
+    var humanTop = topTool ? humanizeToolAction(topTool, topEntry && topEntry.summary) : "";
+    var undoDisplay = topTool ? (topTool.indexOf(".") >= 0 ? humanTop : topTool) : "";
+    var undoLabel = undoDisplay ? ("Undo: " + undoDisplay) : "Undo Last Action";
     var flUndoConfirm = topJournalNeedsFlUndo() ? "Confirm FL Undo" : null;
-    showArmed($("checkpoint"), "checkpoint_rollback", undoLabel, undoLabel, flUndoConfirm);
+    var ckBtn = $("checkpoint");
+    showArmed(ckBtn, "checkpoint_rollback", undoLabel, undoLabel, flUndoConfirm);
+    if (ckBtn) {
+      ckBtn.title = topTool
+        ? ("Undo " + humanTop + " (" + topTool + ")")
+        : "Undo the most recent journaled fLMCP action";
+    }
     renderHeader(); renderBridge(); renderConnMode(); renderLiveMeterStrip();
-    renderSyncBanner(); renderJobs(); renderAB(); renderTakes();
-    renderVersions(); renderDiff(); renderEnergy(); renderMeters(); renderMorph(); renderJournal();
+    renderSyncBanner(); renderJobs(); renderMixer(); renderAB(); renderTakes();
+    renderVersions(); renderDiff(); renderRefMatch(); renderDelivery();
+    renderEnergy(); renderMeters(); renderMorph(); renderJournal(); renderHealth();
   }
 
   // ---- controls ---------------------------------------------------------------
@@ -2164,6 +2942,43 @@
   $("btn-transport-play").addEventListener("click", function () { callTool("transport_play", {}, "Play"); });
   $("btn-transport-stop").addEventListener("click", function () { callTool("transport_stop", {}, "Stop"); });
   $("btn-project-save").addEventListener("click", function () { callTool("project_save", {}, "Save"); });
+  var clipLedBtn = $("meter-clip-led");
+  if (clipLedBtn) {
+    clipLedBtn.addEventListener("click", function () {
+      clipLatched = false;
+      renderLiveMeterStrip();
+    });
+  }
+  var healthPillBtn = $("health-pill");
+  if (healthPillBtn) {
+    healthPillBtn.addEventListener("click", function () {
+      setActiveTab("setup", true);
+    });
+  }
+  TAB_ORDER.forEach(function (tabKey, idx) {
+    var tabBtn = $("tab-" + tabKey);
+    if (!tabBtn) return;
+    tabBtn.addEventListener("click", function () {
+      setActiveTab(tabKey, false);
+    });
+    tabBtn.addEventListener("keydown", function (event) {
+      if (!event) return;
+      var nextIdx = null;
+      if (event.key === "ArrowRight") nextIdx = (idx + 1) % TAB_ORDER.length;
+      else if (event.key === "ArrowLeft") nextIdx = (idx - 1 + TAB_ORDER.length) % TAB_ORDER.length;
+      else if (event.key === "Home") nextIdx = 0;
+      else if (event.key === "End") nextIdx = TAB_ORDER.length - 1;
+      if (nextIdx == null) return;
+      if (typeof event.preventDefault === "function") event.preventDefault();
+      setActiveTab(TAB_ORDER[nextIdx], true);
+    });
+  });
+  var selfTestBtn = $("btn-run-selftest");
+  if (selfTestBtn) {
+    selfTestBtn.addEventListener("click", function () {
+      callTool("setup_self_test", { action: "self_test" }, "Self-Test");
+    });
+  }
   var btnSyncSave = $("btn-sync-save");
   if (btnSyncSave) {
     btnSyncSave.addEventListener("click", function () {
