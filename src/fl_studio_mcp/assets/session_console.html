@@ -20,6 +20,11 @@
 </header>
 <section id="live-meter-strip" class="meter-strip" aria-label="Live transport and peak meters">
   <div class="meter-transport">
+    <div class="transport-controls" role="group" aria-label="Transport and project controls">
+      <button id="btn-transport-play" type="button" class="transport-btn primary" aria-label="Play FL Studio transport" aria-pressed="false" title="Start or pause FL Studio playback">Play</button>
+      <button id="btn-transport-stop" type="button" class="transport-btn" aria-label="Stop FL Studio transport" title="Stop FL Studio playback and reset playhead">Stop</button>
+      <button id="btn-project-save" type="button" class="transport-btn" aria-label="Save current FL Studio project" title="Save the currently open FL Studio project">Save</button>
+    </div>
     <span id="transport-badge" class="pill" role="status">STOPPED</span>
     <span id="transport-pos" class="meter-readout">–</span>
   </div>

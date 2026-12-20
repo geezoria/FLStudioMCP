@@ -7,6 +7,9 @@ from __future__ import annotations
 
 from typing import Any, Sequence
 
+from ._controls import ELECTRONIC_FUZZY_SPECS, SEMANTIC_CONTROLS, _sc
+from ._macros import MACRO_ALIASES, SOUND_MACROS, _macro
+
 # The 7 FL Studio stock plugins whose parameter labels have been verified live
 # against FL Studio 26.2. All other curated entries are static unverified profiles
 # until verified live on the user's machine (via `learn_profile=True` or
@@ -20,69 +23,6 @@ VERIFIED_LIVE_PLUGINS: frozenset[str] = frozenset({
     "Fruity Reeverb 2",
     "Fruity Delay 3",
 })
-
-
-def _sc(
-    group: str,
-    description: str,
-    default_unit: str,
-    safe_range: tuple[float, float] = (0.0, 1.0),
-    polarity: int = 1,
-) -> dict[str, Any]:
-    return {
-        "group": group,
-        "description": description,
-        "default_unit": default_unit,
-        "polarity": polarity,
-        "safe_range": safe_range,
-    }
-
-
-# Canonical Semantic Controls (35 keys)
-SEMANTIC_CONTROLS: dict[str, dict[str, Any]] = {
-    # Filter
-    "cutoff": _sc("filter", "Primary filter cutoff frequency", "Hz"),
-    "resonance": _sc("filter", "Primary filter resonance / Q", "%", (0.0, 0.92)),
-    "filter_drive": _sc("filter", "Pre/post filter saturation or drive", "dB", (0.0, 0.95)),
-    "filter_env_amount": _sc("filter", "Filter envelope modulation depth / amount", "%"),
-    # Amplitude Envelope
-    "env_attack": _sc("amp_env", "Amplitude envelope attack time", "ms"),
-    "env_decay": _sc("amp_env", "Amplitude envelope decay time", "ms"),
-    "env_sustain": _sc("amp_env", "Amplitude envelope sustain level", "%"),
-    "env_release": _sc("amp_env", "Amplitude envelope release time", "ms"),
-    # Oscillators & Pitch
-    "osc1_level": _sc("osc", "Oscillator 1 / A output level", "%"),
-    "osc2_level": _sc("osc", "Oscillator 2 / B output level", "%"),
-    "sub_level": _sc("osc", "Sub-oscillator level", "%"),
-    "noise_level": _sc("osc", "Noise generator level", "%"),
-    "detune": _sc("osc", "Unison or oscillator detune spread", "%", (0.0, 0.9)),
-    "unison_voices": _sc("osc", "Unison voice count / order", "voices"),
-    "pitch_tune": _sc("pitch", "Master or primary oscillator pitch / coarse tune", "st"),
-    "glide": _sc("pitch", "Portamento / glide time", "ms", (0.0, 0.85)),
-    # Drive / Saturation
-    "drive": _sc("drive", "Distortion / overdrive / input drive amount", "dB", (0.0, 0.95)),
-    "saturation": _sc("drive", "Analog / harmonic saturation intensity", "%", (0.0, 0.95)),
-    # Wet / Dry / Time FX
-    "mix": _sc("mix", "Global dry/wet blend", "%"),
-    "wet": _sc("mix", "Wet effect signal level", "%"),
-    "dry": _sc("mix", "Dry unprocessed signal level", "%"),
-    "decay_time": _sc("time_fx", "Reverb decay / tail time", "s", (0.0, 0.95)),
-    "pre_delay": _sc("time_fx", "Reverb or echo pre-delay time", "ms", (0.0, 0.9)),
-    "feedback": _sc("time_fx", "Delay / echo feedback regeneration", "%", (0.0, 0.9)),
-    "delay_time": _sc("time_fx", "Delay / echo time", "ms"),
-    # Dynamics
-    "threshold": _sc("dynamics", "Compressor / limiter / gate threshold", "dB"),
-    "ratio": _sc("dynamics", "Compression ratio", ":1"),
-    "attack_ms": _sc("dynamics", "Compressor / limiter attack time", "ms"),
-    "release_ms": _sc("dynamics", "Compressor / limiter release time", "ms"),
-    "makeup_gain": _sc("dynamics", "Compressor / processor makeup gain", "dB", (0.0, 0.95)),
-    "ceiling": _sc("dynamics", "Limiter output ceiling", "dB"),
-    # Tone / Spatial / Output
-    "highpass_hz": _sc("eq", "High-pass / low-cut filter frequency", "Hz"),
-    "lowpass_hz": _sc("eq", "Low-pass / high-cut filter frequency", "Hz"),
-    "stereo_width": _sc("spatial", "Stereo width / separation / spread", "%"),
-    "output_gain": _sc("output", "Master / output volume or gain", "dB", (0.05, 0.95)),
-}
 
 
 def _ctrl(
@@ -111,13 +51,14 @@ def _profile(
     return {"canonical_name": canonical, "category": category, "vendor": vendor, "aliases": tuple(aliases), "controls": controls}
 
 
-# Curated Plugin Profiles (33 real FL Stock + Top 3rd-Party VSTs)
+# Curated Plugin Profiles (39 real FL Stock + Top 3rd-Party VSTs)
 PLUGIN_PROFILES: dict[str, dict[str, Any]] = {
     # ---------------- 3rd-Party Synths (8) ----------------
     "Serum": _profile("Serum", "synth", "Xfer Records", ("Xfer Serum", "Serum 2", "SerumFX"), {
         "cutoff": _ctrl(r"^fil(?:ter)?\s*1?\s*cutoff$", r"\bfil(?:ter)?\s*1?\s*cutoff\b", exclude=(r"\blfo\b", r"\bmod\b", r"\benv\b")),
         "resonance": _ctrl(r"^fil(?:ter)?\s*1?\s*res(?:o|onance)?$", r"\bfil(?:ter)?\s*1?\s*res(?:o|onance)?\b"),
         "filter_drive": _ctrl(r"^fil(?:ter)?\s*1?\s*drive$", r"\bfil(?:ter)?\s*1?\s*drive\b"),
+        "filter_type": _ctrl(r"^fil(?:ter)?\s*1?\s*(?:type|mode)$", r"\bfil(?:ter)?\s*1?\s*(?:type|mode)\b"),
         "filter_env_amount": _ctrl(r"\bfil(?:ter)?\s*env\s*(?:amt|amount|depth)?\b", r"\benv\s*2\s*cutoff\b"),
         "env_attack": _ctrl(r"^env\s*1\s*(?:atk|attack)$", r"\benv\s*1\s*(?:atk|attack)\b"),
         "env_decay": _ctrl(r"^env\s*1\s*(?:dec|decay)$", r"\benv\s*1\s*(?:dec|decay)\b"),
@@ -129,8 +70,14 @@ PLUGIN_PROFILES: dict[str, dict[str, Any]] = {
         "noise_level": _ctrl(r"^noise\s*(?:vol|level)$", r"\bnoise\s*(?:vol|level)\b"),
         "detune": _ctrl(r"^(?:osc\s*)?a\s*(?:unison\s*)?detune$", r"\ba\s*unisondetune\b", r"\bosc\s*a\s*detune\b"),
         "unison_voices": _ctrl(r"^(?:osc\s*)?a\s*unison(?:\s*voices)?$", r"\bosc\s*a\s*unison\b", exclude=(r"detune|blend|pan|phase",)),
+        "wt_pos": _ctrl(r"^(?:osc\s*)?a\s*wt\s*pos(?:ition)?$", r"\ba\s*wtpos\b", r"\bosc\s*a\s*wt\s*pos\b"),
+        "wt_warp": _ctrl(r"^(?:osc\s*)?a\s*warp(?:\s*(?:val(?:ue)?|amt|amount))?$", r"\bosc\s*a\s*warp\b", exclude=(r"\bmode\b|\btype\b|\bmenu\b",)),
+        "fm_amount": _ctrl(r"^(?:osc\s*)?a\s*fm(?:\s*(?:from\s*b|amt|amount))?$", r"\bfm\s*(?:from\s*b|amt|amount)\b"),
+        "lfo_rate": _ctrl(r"^lfo\s*1\s*rate$", r"\blfo\s*1\s*(?:rate|freq)\b"),
+        "lfo_depth": _ctrl(r"^lfo\s*1\s*(?:amp|depth|amt|amount|rise)$", r"\blfo\s*1\s*(?:depth|amp|amt)\b"),
         "pitch_tune": _ctrl(r"^(?:osc\s*)?a\s*coarse(?:\s*pit(?:ch)?)?$", r"\bmaster\s*tun(?:e|ing)\b"),
         "glide": _ctrl(r"^porta(?:mento)?(?:\s*time)?$", r"\bglide(?:\s*time)?\b"),
+        "mono_legato": _ctrl(r"^mono$", r"^legato$", r"\bmono\s*/?\s*legato\b"),
         "drive": _ctrl(r"^dist(?:ortion)?\s*drive$", r"\bdist(?:ortion)?\s*drive\b"),
         "mix": _ctrl(r"^rev(?:erb)?\s*mix$", r"^dist(?:ortion)?\s*(?:wet|mix)$"),
         "wet": _ctrl(r"^rev(?:erb)?\s*wet$", r"^del(?:ay)?\s*wet$"),
@@ -147,6 +94,7 @@ PLUGIN_PROFILES: dict[str, dict[str, Any]] = {
         "cutoff": _ctrl(r"^filter\s*1\s*cutoff$", r"\bfilter\s*1\s*cutoff\b"),
         "resonance": _ctrl(r"^filter\s*1\s*resonance$", r"\bfilter\s*1\s*res(?:onance)?\b"),
         "filter_drive": _ctrl(r"^filter\s*1\s*drive$", r"\bfilter\s*1\s*drive\b"),
+        "filter_type": _ctrl(r"^filter\s*1\s*(?:style|model|type|blend)$", r"\bfilter\s*1\s*(?:style|model|type)\b"),
         "filter_env_amount": _ctrl(r"\bfilter\s*1\s*env\b", r"\bfilter\s*env\s*(?:amt|amount|depth)\b"),
         **_adsr(r"^env\s*1\s*{k}$", r"\benv\s*1\s*{k}\b"),
         "osc1_level": _ctrl(r"^osc\s*1\s*level$", r"\bosc\s*1\s*(?:level|vol)\b"),
@@ -155,8 +103,14 @@ PLUGIN_PROFILES: dict[str, dict[str, Any]] = {
         "noise_level": _ctrl(r"^sample\s*level$", r"\bnoise\s*level\b"),
         "detune": _ctrl(r"^osc\s*1\s*unison\s*detune$", r"\bunison\s*detune\b"),
         "unison_voices": _ctrl(r"^osc\s*1\s*unison\s*voices$", r"\bunison\s*voices\b"),
+        "wt_pos": _ctrl(r"^osc\s*1\s*wave\s*frame$", r"^osc\s*1\s*(?:wt|wavetable)\s*pos(?:ition)?$", r"\bwave\s*frame\b"),
+        "wt_warp": _ctrl(r"^osc\s*1\s*spectral\s*morph\s*amount$", r"^osc\s*1\s*distortion\s*amount$", r"\bosc\s*1\s*warp\b"),
+        "fm_amount": _ctrl(r"^osc\s*1\s*fm\s*(?:amount|amt)$", r"\bfm\s*amount\b"),
+        "lfo_rate": _ctrl(r"^lfo\s*1\s*(?:frequency|tempo|rate)$", r"\blfo\s*1\s*(?:frequency|rate)\b"),
+        "lfo_depth": _ctrl(r"^lfo\s*1\s*(?:depth|amount|level|smooth)$", r"\blfo\s*1\s*(?:depth|amount)\b"),
         "pitch_tune": _ctrl(r"^osc\s*1\s*transpose$", r"^voice\s*tune$"),
         "glide": _ctrl(r"^portamento\s*time$", r"\bglide\b"),
+        "mono_legato": _ctrl(r"^legato$", r"^polyphony$", r"\bmono\s*legato\b"),
         "drive": _ctrl(r"^distortion\s*drive$", r"\bdist(?:ortion)?\s*drive\b"),
         "mix": _ctrl(r"^reverb\s*dry\s*wet$", r"^distortion\s*mix$"),
         "wet": _ctrl(r"^delay\s*dry\s*wet$", r"\breverb\s*wet\b"),
@@ -414,15 +368,22 @@ PLUGIN_PROFILES: dict[str, dict[str, Any]] = {
         "cutoff": _ctrl(r"^filter\s*1\s*-?\s*cutoff$", r"^modulation\s*x$", r"\bfilter\s*1.*cutoff\b"),
         "resonance": _ctrl(r"^filter\s*1\s*-?\s*resonance$", r"^modulation\s*y$", r"\bfilter\s*1.*res\b"),
         "filter_drive": _ctrl(r"^filter\s*1\s*-?\s*drive$", r"\bfilter\s*1.*drive\b"),
+        "filter_type": _ctrl(r"^filter\s*1\s*-?\s*(?:mode|type)$", r"\bfilter\s*1.*(?:mode|type)\b"),
         "filter_env_amount": _ctrl(r"^filter\s*1\s*-?\s*env", r"\bcutoff\s*env\b"),
         **_adsr(r"^volume\s*env\s*-?\s*{k}$", r"^main\s*env\s*{k}$"),
         "osc1_level": _ctrl(r"^op(?:erator)?\s*1\s*-?\s*(?:vol|level)$"),
         "osc2_level": _ctrl(r"^op(?:erator)?\s*2\s*-?\s*(?:vol|level)$"),
+        "wt_pos": _ctrl(r"^op(?:erator)?\s*1\s*-?\s*shape$", r"\bop(?:erator)?\s*1.*shape\b"),
+        "wt_warp": _ctrl(r"^op(?:erator)?\s*1\s*-?\s*(?:tension|skew|sine\s*shaper)$", r"\bop(?:erator)?\s*1.*(?:tension|skew)\b"),
+        "fm_amount": _ctrl(r"^op(?:erator)?\s*1\s*-?\s*op(?:erator)?\s*2\s*mod$", r"^op(?:erator)?\s*2\s*(?:to|->)\s*op(?:erator)?\s*1$", r"\bmodulation\s*matrix\s*1.*2\b", r"\bfm\s*(?:amount|mod|index)\b"),
+        "lfo_rate": _ctrl(r"^main\s*lfo\s*(?:speed|rate)$", r"^filter\s*1\s*-?\s*lfo\s*(?:speed|rate)$", r"\blfo\s*(?:speed|rate)\b"),
+        "lfo_depth": _ctrl(r"^main\s*lfo\s*(?:amount|level|depth)$", r"^filter\s*1\s*-?\s*lfo\s*(?:amount|level|depth)$"),
         "unison_voices": _ctrl(r"^unison\s*-?\s*order$", r"\bunison\s*order\b"),
         "detune": _ctrl(r"^unison\s*-?\s*pitch$", r"\bunison\s*pitch\b"),
         "stereo_width": _ctrl(r"^unison\s*-?\s*panning$", r"\bunison\s*pan\b"),
         "pitch_tune": _ctrl(r"^main\s*pitch$", r"\bmain\s*pitch\b"),
         "glide": _ctrl(r"^porta(?:mento)?(?:\s*time)?$"),
+        "mono_legato": _ctrl(r"^mono\s*key$", r"^porta(?:mento)?\s*mode$", r"\bmono\s*legato\b"),
         "mix": _ctrl(r"^fx\s*-?\s*reverb$", r"^reverb\s*(?:wet|mix)$"),
         "wet": _ctrl(r"^reverb\s*wet$", r"^delay\s*1\s*wet$"),
         "decay_time": _ctrl(r"^reverb\s*decay$"),
@@ -433,13 +394,20 @@ PLUGIN_PROFILES: dict[str, dict[str, Any]] = {
     "Harmor": _profile("Harmor", "synth", "Image-Line", (), {
         "cutoff": _ctrl(r"^filter\s*1\s*frequency$", r"\bfilter\s*1\s*(?:freq|cutoff)\b"),
         "resonance": _ctrl(r"^filter\s*1\s*resonance$", r"\bfilter\s*1\s*res\b"),
+        "filter_type": _ctrl(r"^filter\s*1\s*(?:shape|mode|type)$", r"\bfilter\s*1\s*(?:shape|mode|type)\b"),
         **_adsr(r"^volume\s*-?\s*{k}$", r"^env\s*{k}$"),
         "sub_level": _ctrl(r"^sub-?harmonic\s*(?:1\s*)?(?:level|vol)?$", r"\bsub-?harmonic\b"),
+        "wt_pos": _ctrl(r"^timbre\s*1\s*&\s*2\s*mix$", r"^image\s*time\s*offset$", r"\btimbre\s*mix\b"),
+        "wt_warp": _ctrl(r"^prism\s*amount$", r"^harmonizer\s*mix$", r"^phaser\s*mix$", r"\bprism\b"),
+        "fm_amount": _ctrl(r"^harmonic\s*blur\s*amount$", r"^fm\s*(?:amount|depth)$", r"\bblur\s*amount\b"),
+        "lfo_rate": _ctrl(r"^filter\s*1\s*lfo\s*speed$", r"^lfo\s*speed$", r"\blfo\s*(?:speed|rate)\b"),
+        "lfo_depth": _ctrl(r"^filter\s*1\s*lfo\s*(?:amount|level)$", r"^lfo\s*(?:amount|level|depth)$"),
         "unison_voices": _ctrl(r"^unison\s*order$"),
         "detune": _ctrl(r"^unison\s*pitch$"),
         "stereo_width": _ctrl(r"^unison\s*pan$", r"\bstereo\b"),
         "pitch_tune": _ctrl(r"^pitch$", r"^part\s*a\s*pitch$"),
         "glide": _ctrl(r"^portamento\s*time$", r"^porta$"),
+        "mono_legato": _ctrl(r"^legato$", r"^mono$", r"\bporta\s*legato\b"),
         "drive": _ctrl(r"^distortion\s*amount$", r"\bdistortion\s*amount\b"),
         "mix": _ctrl(r"^distortion\s*mix$", r"^reverb\s*wet$"),
         "wet": _ctrl(r"^reverb\s*wet$"),
@@ -508,7 +476,7 @@ PLUGIN_PROFILES: dict[str, dict[str, Any]] = {
         "mix": _ctrl(r"^reverb\s*mix$", r"^delay\s*mix$"),
         "output_gain": _ctrl(r"^volume$", r"^master\s*volume$", safe_range=(0.05, 0.95)),
     }),
-    # ---------------- FL Studio Stock FX (7) ----------------
+    # ---------------- FL Studio Stock FX (13) ----------------
     "Fruity Parametric EQ 2": _profile("Fruity Parametric EQ 2", "fx", "Image-Line", ("Parametric EQ 2", "PEQ2", "Fruity Parametric EQ2"), {
         "highpass_hz": _ctrl(r"^band\s*1\s*freq(?:uency)?$", r"\bhigh\s*pass\b"),
         "lowpass_hz": _ctrl(r"^band\s*7\s*freq(?:uency)?$", r"\blow\s*pass\b"),
@@ -571,48 +539,63 @@ PLUGIN_PROFILES: dict[str, dict[str, Any]] = {
         "mix": _ctrl(r"^mix$"),
         "output_gain": _ctrl(r"^post$", r"^output$", safe_range=(0.05, 0.95)),
     }),
+    "Fruity Love Philter": _profile("Fruity Love Philter", "fx", "Image-Line", ("Love Philter", "LovePhilter", "FruityLovePhilter"), {
+        "cutoff": _ctrl(r"^(?:bank\s*1\s*-?\s*)?filter\s*1?\s*-?\s*cut(?:off)?$", r"^mod\s*x$", r"\bfilter\s*cut(?:off)?\b"),
+        "resonance": _ctrl(r"^(?:bank\s*1\s*-?\s*)?filter\s*1?\s*-?\s*res(?:onance)?$", r"^mod\s*y$", r"\bfilter\s*res(?:onance)?\b"),
+        "filter_type": _ctrl(r"^(?:bank\s*1\s*-?\s*)?filter\s*1?\s*-?\s*(?:mode|type)$", r"\bfilter\s*(?:mode|type)\b"),
+        "filter_drive": _ctrl(r"^(?:bank\s*1\s*-?\s*)?(?:filter\s*)?drive$", r"^(?:bank\s*1\s*-?\s*)?waveshaper\s*(?:pre|amp|drive)$", r"\bwaveshaper\s*pre"),
+        "filter_env_amount": _ctrl(r"^(?:bank\s*1\s*-?\s*)?(?:filter\s*)?env(?:elope)?\s*(?:amount|level|depth)$", r"\bcut\s*env\b"),
+        "lfo_rate": _ctrl(r"^(?:bank\s*1\s*-?\s*)?(?:cut\s*)?lfo\s*(?:speed|rate)$", r"\blfo\s*(?:speed|rate)\b"),
+        "lfo_depth": _ctrl(r"^(?:bank\s*1\s*-?\s*)?(?:cut\s*)?lfo\s*(?:amount|level|depth)$", r"\blfo\s*(?:amount|level|depth)\b"),
+        "mix": _ctrl(r"^(?:bank\s*1\s*-?\s*)?out(?:put)?\s*mix$", r"^mix$", r"^wet$"),
+        "output_gain": _ctrl(r"^(?:bank\s*1\s*-?\s*)?(?:main|master|out(?:put)?)\s*(?:vol(?:ume)?|level)$", r"^volume$", safe_range=(0.05, 0.95)),
+    }),
+    "Gross Beat": _profile("Gross Beat", "fx", "Image-Line", ("GrossBeat", "FL Gross Beat"), {
+        "mix": _ctrl(r"^volume\s*mix(?:\s*level)?$", r"^mix$"),
+        "wet": _ctrl(r"^time\s*mix(?:\s*level)?$", r"^wet$"),
+        "attack_ms": _ctrl(r"^attack(?:\s*time)?$", r"^vol(?:ume)?\s*attack$"),
+        "release_ms": _ctrl(r"^release(?:\s*time)?$", r"^vol(?:ume)?\s*release$"),
+        "lfo_rate": _ctrl(r"^time\s*slot$", r"^volume\s*slot$"),
+        "lfo_depth": _ctrl(r"^volume\s*(?:depth|amount|scale)$", r"^tension$", r"^declick$"),
+        "output_gain": _ctrl(r"^(?:main|master|output)\s*(?:level|vol(?:ume)?|gain)$", safe_range=(0.05, 0.95)),
+    }),
+    "Fruity Balance": _profile("Fruity Balance", "fx", "Image-Line", ("FL Balance", "FruityBalance"), {
+        "output_gain": _ctrl(r"^volume$", r"^gain$", r"^level$", safe_range=(0.0, 0.95)),
+        "stereo_width": _ctrl(r"^pan(?:ning)?$", r"^balance$"),
+    }),
+    "Fruity WaveShaper": _profile("Fruity WaveShaper", "fx", "Image-Line", ("WaveShaper", "Fruity Waveshaper", "FruityWaveShaper"), {
+        "drive": _ctrl(r"^pre(?:\s*-?\s*amp)?$", r"^input(?:\s*gain)?$", r"^drive$"),
+        "saturation": _ctrl(r"^tension$", r"^bias$", r"^saturation$", r"^curve$"),
+        "mix": _ctrl(r"^mix$", r"^wet(?:\s*level)?$"),
+        "output_gain": _ctrl(r"^post(?:\s*gain)?$", r"^output(?:\s*gain)?$", safe_range=(0.05, 0.95)),
+    }),
+    "Distructor": _profile("Distructor", "fx", "Image-Line", ("FL Distructor",), {
+        "drive": _ctrl(r"^(?:dist(?:ortion)?\s*-?\s*)?pre\s*-?\s*amp$", r"^(?:dist(?:ortion)?\s*-?\s*)?drive$", r"\bdist.*(?:pre|drive)\b"),
+        "saturation": _ctrl(r"^(?:dist(?:ortion)?\s*-?\s*)?(?:asymmetry|bias|crusher|saturation)$", r"\bsaturation\b"),
+        "cutoff": _ctrl(r"^(?:filter\s*-?\s*)?cut(?:off)?$", r"\bfilter.*cut(?:off)?\b"),
+        "resonance": _ctrl(r"^(?:filter\s*-?\s*)?res(?:onance)?$", r"\bfilter.*res(?:onance)?\b"),
+        "filter_type": _ctrl(r"^(?:filter\s*-?\s*)?(?:mode|type)$", r"\bfilter.*(?:mode|type)\b"),
+        "mix": _ctrl(r"^(?:dist(?:ortion)?\s*-?\s*)?mix$", r"^dry/?wet$", r"^wet$"),
+        "stereo_width": _ctrl(r"^(?:chorus\s*-?\s*)?(?:stereo\s*)?(?:width|spread|depth)$", r"\bchorus.*(?:width|spread|depth)\b"),
+        "output_gain": _ctrl(r"^(?:dist(?:ortion)?\s*-?\s*)?post(?:\s*gain)?$", r"^(?:master|output|main)\s*(?:vol(?:ume)?|gain|level)$", safe_range=(0.05, 0.95)),
+    }),
+    "Fruity Peak Controller": _profile("Fruity Peak Controller", "fx", "Image-Line", ("Peak Controller", "PeakController", "FruityPeakController"), {
+        "threshold": _ctrl(r"^(?:peak:?\s*)?base$", r"\bpeak.*base\b"),
+        "makeup_gain": _ctrl(r"^(?:peak:?\s*)?vol(?:ume)?$", r"\bpeak.*vol(?:ume)?\b"),
+        "release_ms": _ctrl(r"^(?:peak:?\s*)?decay$", r"\bpeak.*decay\b"),
+        "lfo_rate": _ctrl(r"^(?:lfo:?\s*)?(?:speed|rate)$", r"\blfo.*(?:speed|rate)\b"),
+        "lfo_depth": _ctrl(r"^(?:lfo:?\s*)?(?:vol(?:ume)?|depth|amount)$", r"\blfo.*(?:vol(?:ume)?|depth|amount)\b"),
+        "saturation": _ctrl(r"^(?:peak:?\s*)?tension$", r"\btension\b"),
+    }),
 }
 
-
-def _macro(mode: str, description: str, values: dict[str, float]) -> dict[str, Any]:
-    key = "deltas" if mode == "relative" else "targets"
-    return {"mode": mode, "description": description, key: values}
-
-
-# Musical Sound-Design Macros (12 canonical intents + aliases)
-# mode="relative": target = clamp(current + delta * intensity, safe_lo, safe_hi)
-# mode="toward":   target = clamp(current + (goal - current) * intensity, safe_lo, safe_hi)
-SOUND_MACROS: dict[str, dict[str, Any]] = {
-    "brighter": _macro("relative", "Open cutoff and low-pass frequencies with subtle resonance and harmonic lift.",
-                       {"cutoff": +0.28, "lowpass_hz": +0.25, "resonance": +0.06, "drive": +0.08, "saturation": +0.06}),
-    "darker": _macro("relative", "Roll off high frequencies, soften resonance, and tame top-end noise and drive.",
-                     {"cutoff": -0.30, "lowpass_hz": -0.28, "resonance": -0.08, "noise_level": -0.20, "drive": -0.08}),
-    "pluck": _macro("toward", "Shape fast attack, snappy short decay, low sustain, short release, and filter transient bite.",
-                    {"env_attack": 0.02, "env_decay": 0.25, "env_sustain": 0.10, "env_release": 0.16, "filter_env_amount": 0.75, "cutoff": 0.48, "resonance": 0.26}),
-    "pad_swell": _macro("toward", "Create a slow blooming attack, full sustain, long release, wide detuned space, and warm tone.",
-                        {"env_attack": 0.62, "env_decay": 0.68, "env_sustain": 0.88, "env_release": 0.76, "cutoff": 0.42, "detune": 0.55, "stereo_width": 0.82, "mix": 0.48, "wet": 0.50, "decay_time": 0.68}),
-    "punchier": _macro("relative", "Tighten envelope/compressor attack, boost transient filter snap and saturation, and trim mud.",
-                       {"env_attack": -0.22, "attack_ms": -0.18, "filter_env_amount": +0.22, "drive": +0.16, "saturation": +0.14, "ratio": +0.16, "threshold": -0.14, "makeup_gain": +0.10, "wet": -0.12}),
-    "warmer": _macro("relative", "Add gentle harmonic saturation/drive, mellow harsh highs, and slight analog detune.",
-                     {"cutoff": -0.14, "lowpass_hz": -0.12, "resonance": -0.08, "saturation": +0.22, "drive": +0.16, "filter_drive": +0.18, "detune": +0.08, "highpass_hz": -0.10}),
-    "wider": _macro("relative", "Expand stereo field via width, subtle unison detune, and spacious wet ambience.",
-                    {"stereo_width": +0.32, "detune": +0.16, "unison_voices": +0.18, "mix": +0.10, "wet": +0.10}),
-    "narrower": _macro("relative", "Focus stereo image toward center, reduce detune spread, and pull back ambience.",
-                       {"stereo_width": -0.35, "detune": -0.20, "mix": -0.12, "wet": -0.12}),
-    "wetter": _macro("relative", "Increase effect mix/wet level, lengthen decay/feedback, and add spacious pre-delay.",
-                     {"mix": +0.30, "wet": +0.30, "dry": -0.10, "decay_time": +0.22, "feedback": +0.20, "pre_delay": +0.10}),
-    "drier": _macro("relative", "Pull back effect mix/wet level, shorten decay and feedback, and bring dry signal forward.",
-                    {"mix": -0.32, "wet": -0.32, "dry": +0.15, "decay_time": -0.22, "feedback": -0.22}),
-    "tighter_bass": _macro("relative", "Center low-end mono focus, tighten tail/release, reduce reverb wash, and reinforce sub weight.",
-                           {"sub_level": +0.24, "stereo_width": -0.35, "env_release": -0.24, "env_decay": -0.14, "mix": -0.25, "wet": -0.28, "detune": -0.18, "cutoff": -0.10, "drive": +0.12}),
-    "snappier": _macro("relative", "Shorten attack/decay/release envelopes and boost filter envelope bite for crisp transients.",
-                       {"env_attack": -0.26, "env_decay": -0.20, "env_release": -0.22, "attack_ms": -0.22, "release_ms": -0.18, "filter_env_amount": +0.26, "wet": -0.14, "mix": -0.12}),
-}
-
-MACRO_ALIASES: dict[str, str] = {
-    "sub_heavy": "tighter_bass", "tight_bass": "tighter_bass", "sub": "tighter_bass",
-    "bright": "brighter", "dark": "darker", "plucky": "pluck",
-    "pad": "pad_swell", "swell": "pad_swell", "punchy": "punchier",
-    "warm": "warmer", "wide": "wider", "narrow": "narrower",
-    "mono": "narrower", "wet": "wetter", "dry": "drier", "snappy": "snappier",
-}
+__all__ = [
+    "ELECTRONIC_FUZZY_SPECS",
+    "MACRO_ALIASES",
+    "PLUGIN_PROFILES",
+    "SEMANTIC_CONTROLS",
+    "SOUND_MACROS",
+    "VERIFIED_LIVE_PLUGINS",
+    "_macro",
+    "_sc",
+]

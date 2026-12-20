@@ -3,9 +3,57 @@
 from __future__ import annotations
 
 import math
+import os
+from typing import Any
 
 BANDS = (("Sub", 20, 60, 40), ("Bass", 60, 250, 120), ("Low-Mid", 250, 500, 350),
          ("Mid", 500, 2000, 1000), ("High-Mid", 2000, 6000, 3500), ("Air", 6000, 20000, 10000))
+
+# Industry streaming, club, and broadcast delivery specifications.
+DELIVERY_TARGETS: dict[str, dict[str, Any]] = {
+    "spotify": {
+        "label": "Spotify",
+        "kind": "streaming",
+        "target_lufs": -14.0,
+        "max_true_peak_dbtp": -1.0,
+        "lra_range": (3.0, 14.0),
+    },
+    "apple_music": {
+        "label": "Apple Music (Sound Check)",
+        "kind": "streaming",
+        "target_lufs": -16.0,
+        "max_true_peak_dbtp": -1.0,
+        "lra_range": (4.0, 15.0),
+    },
+    "youtube": {
+        "label": "YouTube",
+        "kind": "streaming",
+        "target_lufs": -14.0,
+        "max_true_peak_dbtp": -1.0,
+        "lra_range": (3.0, 15.0),
+    },
+    "tidal_amazon": {
+        "label": "Tidal / Amazon Music",
+        "kind": "streaming",
+        "target_lufs": -14.0,
+        "max_true_peak_dbtp": -1.0,
+        "lra_range": (3.0, 15.0),
+    },
+    "club_dj": {
+        "label": "Club / DJ Master",
+        "kind": "club",
+        "target_lufs": -8.0,
+        "max_true_peak_dbtp": -0.5,
+        "lra_range": (2.0, 9.0),
+    },
+    "broadcast_sync": {
+        "label": "Broadcast / TV Sync (EBU R128 / ATSC A/85)",
+        "kind": "broadcast",
+        "target_lufs": -24.0,
+        "max_true_peak_dbtp": -2.0,
+        "lra_range": (4.0, 18.0),
+    },
+}
 
 
 def _db(power):
@@ -131,14 +179,216 @@ def measure(path: str) -> dict:
         value = _db(power/frames) if rate/2 > lo else None
         band_report[name] = {"hz": [lo, hi], "rms_dbfs": value,
                              "relative_db": value-rms if value is not None and rms is not None else None}
-    return {"integrated_lufs": lufs(gated.mean()) if len(gated) else None,
-            "momentary_max_lufs": lufs(momentary.max()) if len(momentary) else None,
-            "short_term_max_lufs": lufs(short.max()) if len(short) else None, "lra_lu": lra,
-            "sample_peak_dbfs": peak, "true_peak_dbtp": _db(max(true_peak, sample_peak)**2),
-            "rms_dbfs": rms, "crest_db": peak-rms if peak is not None and rms is not None else None,
-            "correlation": correlation(0), "low_end_correlation": correlation(1),
-            "width_side_mid": math.sqrt(side/mid) if mid > 0 else None,
-            "bands": band_report, "seconds": frames/rate, "sample_rate": rate, "channels": channels}
+    result = {
+        "integrated_lufs": lufs(gated.mean()) if len(gated) else None,
+        "momentary_max_lufs": lufs(momentary.max()) if len(momentary) else None,
+        "short_term_max_lufs": lufs(short.max()) if len(short) else None,
+        "lra_lu": lra,
+        "sample_peak_dbfs": peak,
+        "true_peak_dbtp": _db(max(true_peak, sample_peak)**2),
+        "rms_dbfs": rms,
+        "crest_db": peak-rms if peak is not None and rms is not None else None,
+        "correlation": correlation(0),
+        "low_end_correlation": correlation(1),
+        "width_side_mid": math.sqrt(side/mid) if mid > 0 else None,
+        "bands": band_report,
+        "seconds": frames/rate,
+        "sample_rate": rate,
+        "channels": channels,
+    }
+    compliance = delivery_compliance_check(result)
+    result["delivery_compliance"] = {
+        "overall_ready_for": compliance["overall_ready_for"],
+        "platforms": {
+            plat: {
+                "status": info["status"],
+                "loudness_penalty_db": info["loudness_penalty_db"],
+                "true_peak_ok": info["true_peak_ok"],
+                "lra_ok": info["lra_ok"],
+            }
+            for plat, info in compliance["platforms"].items()
+        },
+        "issues": compliance["issues"],
+    }
+    return result
+
+
+def _finite_opt(value: Any) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value)):
+        return float(value)
+    return None
+
+
+def delivery_compliance_check(
+    report_or_path: dict[str, Any] | str | os.PathLike[str],
+    *,
+    mono_loss_db: float | None = None,
+    dc_offset: float | None = None,
+) -> dict[str, Any]:
+    """Evaluate a BS.1770 loudness report (or audio path) against 6 streaming/club/broadcast delivery specs.
+
+    Checks `spotify` (-14 LUFS / -1.0 dBTP), `apple_music` (-16 LUFS / -1.0 dBTP),
+    `youtube` (-14 LUFS / -1.0 dBTP), `tidal_amazon` (-14 LUFS / -1.0 dBTP),
+    `club_dj` (-8 LUFS / -0.5 dBTP), and `broadcast_sync` (-24 LUFS / -2.0 dBTP).
+    Pure stdlib math when passed a report dict; loads audio lazily only when passed a file path.
+    """
+    if isinstance(report_or_path, (str, os.PathLike)):
+        rep = measure(os.fspath(report_or_path))
+    elif isinstance(report_or_path, dict):
+        rep = report_or_path
+    else:
+        raise TypeError(f"Expected a loudness report dict or audio path, got {type(report_or_path).__name__}")
+
+    lufs = _finite_opt(rep.get("integrated_lufs"))
+    tp = _finite_opt(rep.get("true_peak_dbtp"))
+    lra = _finite_opt(rep.get("lra_lu"))
+    low_corr = _finite_opt(rep.get("low_end_correlation"))
+    corr = _finite_opt(rep.get("correlation"))
+    eff_mono_loss = _finite_opt(mono_loss_db if mono_loss_db is not None else rep.get("mono_loss_db"))
+    eff_dc = _finite_opt(dc_offset if dc_offset is not None else rep.get("dc_offset"))
+
+    issues: list[str] = []
+    if lufs is None or tp is None:
+        issues.append("Audio is silent or too short to compute gated BS.1770 loudness and true peak.")
+    else:
+        if tp > 0.0:
+            issues.append(f"Digital/inter-sample clipping detected ({tp:+.2f} dBTP > 0.0 dBTP): fails all delivery ceilings.")
+        elif tp > -1.0:
+            issues.append(f"True peak {tp:+.2f} dBTP exceeds the -1.0 dBTP streaming ceiling.")
+        if lufs > -10.0:
+            issues.append(
+                f"Hot master ({lufs:+.1f} LUFS) will receive {-14.0 - lufs:+.1f} dB turn-down on Spotify/YouTube/Tidal "
+                f"and {-16.0 - lufs:+.1f} dB on Apple Music."
+            )
+        elif lufs < -20.0:
+            issues.append(f"Quiet master ({lufs:+.1f} LUFS) is well below commercial streaming (-14 LUFS) and club (-8 LUFS) targets.")
+    if eff_mono_loss is not None and eff_mono_loss < -3.0:
+        issues.append(f"Severe mono-sum loss ({eff_mono_loss:.1f} dB): check low-end/stereo phase translation.")
+    if low_corr is not None and low_corr < 0.0:
+        issues.append(f"Negative low-end correlation ({low_corr:+.2f}): sub/bass cancels in mono club PAs.")
+    elif corr is not None and corr < 0.0:
+        issues.append(f"Negative overall stereo correlation ({corr:+.2f}): check polarity.")
+    if eff_dc is not None and abs(eff_dc) > 0.01:
+        issues.append(f"Measurable DC offset ({eff_dc:.4f}): apply a 20–30 Hz high-pass filter before delivery.")
+
+    platforms: dict[str, dict[str, Any]] = {}
+    overall_ready_for: list[str] = []
+
+    for plat_key, spec in DELIVERY_TARGETS.items():
+        tgt_lufs = float(spec["target_lufs"])
+        max_tp = float(spec["max_true_peak_dbtp"])
+        lra_lo, lra_hi = spec["lra_range"]
+        kind = spec["kind"]
+        plat_notes: list[str] = []
+
+        if lufs is None or tp is None:
+            platforms[plat_key] = {
+                "label": spec["label"],
+                "target_lufs": tgt_lufs,
+                "max_true_peak_dbtp": max_tp,
+                "status": "fail",
+                "loudness_penalty_db": None,
+                "lufs_delta_db": None,
+                "true_peak_ok": False,
+                "lra_ok": False,
+                "notes": ["Silent or unmeasurable programme loudness."],
+            }
+            continue
+
+        lufs_delta = round(lufs - tgt_lufs, 2)
+        # Exact turn-down penalty applied by loudness normalization (<= 0.0 dB; 0.0 when not turned down).
+        penalty_db = round(min(0.0, tgt_lufs - lufs), 2)
+        tp_ok = tp <= max_tp + 1e-6
+        lra_ok = True if lra is None else (lra_lo <= lra <= lra_hi)
+
+        if not tp_ok:
+            plat_notes.append(f"True peak {tp:+.2f} dBTP exceeds {max_tp:+.1f} dBTP ceiling.")
+        if not lra_ok and lra is not None:
+            plat_notes.append(f"LRA {lra:.1f} LU outside recommended {lra_lo:g}–{lra_hi:g} LU range.")
+        if penalty_db < -0.5:
+            plat_notes.append(f"Platform loudness turn-down penalty: {penalty_db:+.2f} dB.")
+
+        if not tp_ok:
+            status = "fail"
+        elif kind == "broadcast":
+            if abs(lufs_delta) <= 1.0:
+                status = "pass" if lra_ok else "warn"
+            elif abs(lufs_delta) <= 2.0:
+                status = "warn"
+                plat_notes.append(f"Loudness {lufs:+.1f} LUFS drifts {lufs_delta:+.1f} LU from broadcast {tgt_lufs:+.1f} LUFS.")
+            else:
+                status = "fail"
+                plat_notes.append(f"Loudness {lufs:+.1f} LUFS violates broadcast {tgt_lufs:+.1f} LUFS (±1 LU spec).")
+        elif kind == "club":
+            if -11.0 <= lufs <= -5.5:
+                status = "pass" if lra_ok else "warn"
+            elif -14.0 <= lufs < -11.0 or lufs > -5.5:
+                status = "warn"
+                plat_notes.append(f"Loudness {lufs:+.1f} LUFS sits outside ideal club window (-11 to -5.5 LUFS).")
+            else:
+                status = "fail"
+                plat_notes.append(f"Loudness {lufs:+.1f} LUFS is too quiet for club PA playback (target {tgt_lufs:+.1f} LUFS).")
+        else:
+            # Streaming delivery (Spotify / Apple Music / YouTube / Tidal-Amazon)
+            if tgt_lufs - 3.0 <= lufs <= tgt_lufs + 2.5:
+                status = "pass" if lra_ok else "warn"
+            elif lufs < tgt_lufs - 7.0:
+                status = "fail"
+                plat_notes.append(f"Loudness {lufs:+.1f} LUFS is far below streaming target ({tgt_lufs:+.1f} LUFS).")
+            else:
+                status = "warn"
+                if lufs > tgt_lufs + 2.5:
+                    plat_notes.append(f"Louder than {tgt_lufs:+.1f} LUFS target; will be attenuated by {penalty_db:+.2f} dB.")
+                else:
+                    plat_notes.append(f"Quieter than {tgt_lufs:+.1f} LUFS target ({lufs_delta:+.1f} LU).")
+
+        # Phase / mono / DC sanity checks
+        mono_bad = (eff_mono_loss is not None and eff_mono_loss < -3.0) or (low_corr is not None and low_corr < 0.0)
+        if mono_bad:
+            if kind == "club":
+                status = "fail"
+                plat_notes.append("Mono club PA translation failure (sub phase cancellation / mono loss).")
+            elif status == "pass":
+                status = "warn"
+                plat_notes.append("Mono compatibility warning (check low-end phase).")
+        if eff_dc is not None and abs(eff_dc) > 0.05:
+            status = "fail"
+            plat_notes.append(f"Severe DC offset ({eff_dc:.4f}).")
+        elif eff_dc is not None and abs(eff_dc) > 0.01 and status == "pass":
+            status = "warn"
+            plat_notes.append(f"DC offset ({eff_dc:.4f}) should be high-passed before release.")
+
+        if status == "pass":
+            overall_ready_for.append(plat_key)
+
+        platforms[plat_key] = {
+            "label": spec["label"],
+            "target_lufs": tgt_lufs,
+            "max_true_peak_dbtp": max_tp,
+            "status": status,
+            "loudness_penalty_db": penalty_db,
+            "lufs_delta_db": lufs_delta,
+            "true_peak_ok": tp_ok,
+            "lra_ok": lra_ok,
+            "notes": plat_notes,
+        }
+
+    return {
+        "ok": True,
+        "integrated_lufs": round(lufs, 2) if lufs is not None else None,
+        "true_peak_dbtp": round(tp, 2) if tp is not None else None,
+        "lra_lu": round(lra, 2) if lra is not None else None,
+        "mono_loss_db": round(eff_mono_loss, 2) if eff_mono_loss is not None else None,
+        "dc_offset": round(eff_dc, 5) if eff_dc is not None else None,
+        "platforms": platforms,
+        "overall_ready_for": overall_ready_for,
+        "issues": issues,
+    }
+
+
+def analyze_audio(path: str, target_lufs: float = -14.0) -> dict[str, Any]:
+    """Alias for `report(path, target_lufs)` including BS.1770 metrics and `delivery_compliance`."""
+    return report(path, target_lufs=target_lufs)
 
 
 def report(path, target_lufs=-14.0):

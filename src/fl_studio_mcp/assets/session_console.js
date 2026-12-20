@@ -3,9 +3,19 @@
   var SVGNS = "http://www.w3.org/2000/svg";
   var PROTOCOL = __PROTOCOL__;
   var CONSOLE_URI = __CONSOLE_URI__;
-  // Session Console 2.0 & Live-Sync tools, used when `state.tools` doesn't name them.
+  // Session Console 2.0, Live-Sync & Live Transport tools, used when `state.tools` doesn't name them.
   var V2_TOOLS = __V2_TOOLS__;
   var SYNC_TOOLS = __SYNC_TOOLS__;
+  var TRANSPORT_TOOLS = {
+    transport_play: "transport_play",
+    transport_stop: "transport_stop",
+    project_save: "project_save"
+  };
+  var TRANSPORT_COMPACT_ROUTERS = {
+    transport_play: "fl_transport",
+    transport_stop: "fl_transport",
+    project_save: "fl_project"
+  };
   var SYNC_STATES = {
     in_sync: { label: "IN SYNC", pill: "ok" },
     disk_ahead: { label: "DISK AHEAD", pill: "busy" },
@@ -299,15 +309,28 @@
     take_discard: "take_discard",
     job_cancel: "job_cancel",
     sync_reload: "sync_handoff",
-    sync_mark_reloaded: "sync_handoff"
+    sync_mark_reloaded: "sync_handoff",
+    transport_play: "play",
+    transport_stop: "stop",
+    project_save: "save"
   };
+
+  function isCompactToolMode() {
+    var actions = state.tool_actions || {};
+    if (Object.keys(actions).length > 0) return true;
+    var tools = state.tools || {};
+    return tools.refresh === "fl_project" || tools.diff === "fl_flp" || tools.morph === "fl_plugins";
+  }
 
   function resolveToolCall(kind, rawArgs) {
     var name = (state.tools && state.tools[kind]) || V2_TOOLS[kind] || SYNC_TOOLS[kind];
+    if (!name && TRANSPORT_TOOLS[kind]) {
+      name = isCompactToolMode() ? TRANSPORT_COMPACT_ROUTERS[kind] : TRANSPORT_TOOLS[kind];
+    }
     if (!name) return null;
     var actions = state.tool_actions || {};
     var routerAction = typeof actions[kind] === "string" && actions[kind] ? actions[kind] : null;
-    if (!routerAction && (name === "fl_project" || name === "fl_plugins" || name === "fl_flp")) {
+    if (!routerAction && (name === "fl_project" || name === "fl_plugins" || name === "fl_flp" || name === "fl_transport")) {
       routerAction = COMPACT_ACTIONS[kind] || null;
     }
     var p = state.project || {};
@@ -409,6 +432,12 @@
             }
           } else if (kind === "sync_mark_reloaded") {
             toast((sc && sc.hint) || "Marked project as reloaded in FL Studio");
+          } else if (kind === "transport_play") {
+            toast(sc && sc.is_playing === false ? "Playback paused" : "Playback started");
+          } else if (kind === "transport_stop") {
+            toast("Playback stopped");
+          } else if (kind === "project_save") {
+            toast("Project saved");
           } else {
             toast(label + " done");
           }
@@ -417,8 +446,11 @@
       .catch(function (err) { toast(label + " failed: " + err.message, true); })
       .then(function () {
         setBusy(false);
-        // A rollback or undo moves HEAD and the journal: reload them without replacing the toast.
-        if (done && !stateRefreshed && (kind === "rollback" || kind === "checkpoint_rollback")) {
+        // A rollback, undo, or transport toggle changes live state: reload quietly if the call didn't return state.
+        if (done && !stateRefreshed && (
+          kind === "rollback" || kind === "checkpoint_rollback" ||
+          kind === "transport_play" || kind === "transport_stop"
+        )) {
           return callTool("refresh", {}, "Refresh", true).then(function () { return done; });
         }
         return done;
@@ -464,11 +496,31 @@
     armedTimer = setTimeout(function () { disarm(); render(); }, 4000);
     render();
   }
-  function showArmed(button, key, label, description) {
+  function showArmed(button, key, label, description, confirmLabel) {
     var on = armedKey === key && !button.disabled;
     if (on) button.classList.add("armed"); else button.classList.remove("armed");
-    text(button, on ? "Confirm?" : label);
-    button.setAttribute("aria-label", (on ? "Confirm " : "") + (description || label));
+    text(button, on ? (confirmLabel || "Confirm?") : label);
+    button.setAttribute(
+      "aria-label",
+      on ? (confirmLabel || ("Confirm " + (description || label))) : (description || label)
+    );
+  }
+
+  function topJournalNeedsFlUndo() {
+    var items = Array.isArray(state.journal) ? state.journal : [];
+    for (var i = 0; i < items.length; i++) {
+      var j = items[i];
+      if (!j || typeof j !== "object") continue;
+      var summary = String(j.summary || "");
+      if (j.rolled_back === true || /\(rolled back\)/i.test(summary)) continue;
+      var strat = typeof j.strategy === "string" ? j.strategy.trim().toLowerCase() : "";
+      if (strat === "noop") continue;
+      if (j.ok === false && strat !== "checkpoint") continue;
+      if (strat === "fl_undo") return true;
+      if (!strat && /\b(?:fl_undo|project\.undo|native undo stack)\b/i.test(summary)) return true;
+      return false;
+    }
+    return false;
   }
 
   // ---- rendering -------------------------------------------------------------
@@ -535,12 +587,20 @@
 
   function renderLiveMeterStrip() {
     var tr = state.transport && typeof state.transport === "object" ? state.transport : {};
+    var playing = tr.playing === true;
+    var playBtn = $("btn-transport-play");
+    if (playBtn) {
+      text(playBtn, playing ? "Pause" : "Play");
+      playBtn.setAttribute("aria-label", playing ? "Pause FL Studio transport" : "Play FL Studio transport");
+      playBtn.setAttribute("aria-pressed", playing ? "true" : "false");
+      if (playing) playBtn.classList.add("on"); else playBtn.classList.remove("on");
+    }
     var badge = $("transport-badge");
     if (badge) {
       if (tr.recording === true) {
         badge.className = "pill bad";
         text(badge, "RECORDING");
-      } else if (tr.playing === true) {
+      } else if (playing) {
         badge.className = "pill ok";
         text(badge, "PLAYING");
       } else {
@@ -1570,7 +1630,10 @@
   }
 
   function render() {
-    ["refresh", "checkpoint"].forEach(function (id) { $(id).disabled = busy; });
+    ["refresh", "checkpoint", "btn-transport-play", "btn-transport-stop", "btn-project-save"].forEach(function (id) {
+      var el = $(id);
+      if (el) el.disabled = busy;
+    });
     var m = state.morph || {};
     var morphReady = !!(m.from && m.to);
     var apply = $("apply-morph");
@@ -1578,7 +1641,8 @@
     apply.title = morphReady
       ? "Morph " + (m.plugin || "the plugin") + " between " + m.from + " and " + m.to
       : "Save two patch snapshots of the same plugin first, then Refresh";
-    showArmed($("checkpoint"), "checkpoint_rollback", "Undo Last Action");
+    var flUndoConfirm = topJournalNeedsFlUndo() ? "Confirm FL Undo" : null;
+    showArmed($("checkpoint"), "checkpoint_rollback", "Undo Last Action", "Undo Last Action", flUndoConfirm);
     renderHeader(); renderBridge(); renderConnMode(); renderLiveMeterStrip();
     renderSyncBanner(); renderJobs(); renderAB(); renderTakes();
     renderVersions(); renderDiff(); renderEnergy(); renderMeters(); renderMorph(); renderJournal();
@@ -1644,6 +1708,9 @@
     });
   }
   $("refresh").addEventListener("click", function () { callTool("refresh", {}, "Refresh"); });
+  $("btn-transport-play").addEventListener("click", function () { callTool("transport_play", {}, "Play"); });
+  $("btn-transport-stop").addEventListener("click", function () { callTool("transport_stop", {}, "Stop"); });
+  $("btn-project-save").addEventListener("click", function () { callTool("project_save", {}, "Save"); });
   $("btn-sync-reload").addEventListener("click", function () {
     var s = state.sync && typeof state.sync === "object" ? state.sync : {};
     callTool("sync_reload", s.project_path ? { project_path: s.project_path } : {}, "Reload");
@@ -1664,7 +1731,9 @@
   });
   $("checkpoint").addEventListener("click", function () {
     armed("checkpoint_rollback", function () {
-      callTool("checkpoint_rollback", { steps: 1, dry_run: false }, "Undo");
+      var undoArgs = { steps: 1, dry_run: false };
+      if (topJournalNeedsFlUndo()) undoArgs.allow_global_undo = true;
+      callTool("checkpoint_rollback", undoArgs, undoArgs.allow_global_undo ? "FL Undo" : "Undo");
     });
   });
 

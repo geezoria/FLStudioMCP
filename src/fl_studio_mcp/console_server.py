@@ -61,8 +61,21 @@ MAX_FLP_FILE_BYTES = 256 * 1024 * 1024  # 256 MiB
 _DRAIN_CAP_BYTES = 4 * MAX_BODY_BYTES
 _DRAIN_DEADLINE_SEC = 1.0
 _HANDLER_TIMEOUT_SEC = 10.0
+_LIVE_BRIDGE_PROBE_TIMEOUT_SEC = 0.4
 _MAX_ROLLBACK_STEPS = 10
 TOKEN_HEADER = "X-FLMCP-Token"
+
+_FL_ROLLBACK_ALLOWED_KEYS: frozenset[str] = frozenset({
+    "steps",
+    "dry_run",
+    "allow_fl_undo",
+    "allow_global_undo",
+    "allow_prior_session",
+    "skip_blocked",
+    "entry_id",
+})
+_LIVE_PROBE_LOCK = threading.Lock()
+_LIVE_PROBE_IN_FLIGHT = False
 
 _TOKEN_LOG_RE = re.compile(r"(?i)token=[^&\s\"']+")
 _CTRL_LOG_RE = re.compile(r"[\x00-\x1f\x7f]+")
@@ -84,6 +97,9 @@ _PATH_ALIAS_KEYS: tuple[str, ...] = ("project_path", "flp_path", "path", "source
 
 # Strict allowlist of Session Console actions dispatchable through POST /api/action.
 ALLOWED_FLAT_TOOLS: frozenset[str] = frozenset({
+    "transport_play",
+    "transport_stop",
+    "project_save",
     "project_sync_status",
     "project_sync_handoff",
     "project_version_diff",
@@ -99,6 +115,10 @@ ALLOWED_FLAT_TOOLS: frozenset[str] = frozenset({
 })
 
 ALLOWED_COMPACT_ACTIONS: dict[str, frozenset[str]] = {
+    "fl_transport": frozenset({
+        "play",
+        "stop",
+    }),
     "fl_flp": frozenset({
         "sync_status",
         "sync_handoff",
@@ -109,6 +129,7 @@ ALLOWED_COMPACT_ACTIONS: dict[str, frozenset[str]] = {
         "patch_morph",
     }),
     "fl_project": frozenset({
+        "save",
         "history",
         "rollback",
         "take_keep",
@@ -120,11 +141,14 @@ ALLOWED_COMPACT_ACTIONS: dict[str, frozenset[str]] = {
 }
 
 _COMPACT_TO_FLAT: dict[tuple[str, str], str] = {
+    ("fl_transport", "play"): "transport_play",
+    ("fl_transport", "stop"): "transport_stop",
     ("fl_flp", "sync_status"): "project_sync_status",
     ("fl_flp", "sync_handoff"): "project_sync_handoff",
     ("fl_flp", "version_diff"): "project_version_diff",
     ("fl_flp", "version_rollback"): "project_version_rollback",
     ("fl_plugins", "patch_morph"): "plugin_patch_morph",
+    ("fl_project", "save"): "project_save",
     ("fl_project", "history"): "fl_history",
     ("fl_project", "rollback"): "fl_rollback",
     ("fl_project", "take_keep"): "fl_take_keep",
@@ -389,6 +413,10 @@ def _validate_and_sanitize_action(
         return None
     flat_name, flat_args = canonical
 
+    if flat_name in ("transport_play", "transport_stop", "project_save"):
+        if flat_args:
+            return None
+
     if flat_name == "project_sync_handoff":
         raw_mode = flat_args.get("mode", "status")
         if not isinstance(raw_mode, str) or raw_mode.strip().lower() not in _ALLOWED_SYNC_HANDOFF_MODES:
@@ -397,7 +425,7 @@ def _validate_and_sanitize_action(
             return None
 
     if flat_name == "fl_rollback":
-        if "allow_global_undo" in flat_args and flat_args["allow_global_undo"] is not False:
+        if not set(flat_args).issubset(_FL_ROLLBACK_ALLOWED_KEYS):
             return None
         if "entry_id" in flat_args and flat_args["entry_id"] is not None:
             return None
@@ -406,6 +434,15 @@ def _validate_and_sanitize_action(
             return None
         if not (1 <= raw_steps <= _MAX_ROLLBACK_STEPS):
             return None
+        for bool_key in ("dry_run", "allow_fl_undo", "allow_global_undo", "allow_prior_session", "skip_blocked"):
+            if bool_key in flat_args and not isinstance(flat_args[bool_key], bool):
+                return None
+        # Global FL Undo is only permitted as a single-step confirmed execution
+        # (`steps == 1, dry_run is False, allow_global_undo is True`) from the two-click
+        # armed FL Undo button; unconfirmed/dry-run or multi-step global undo is rejected.
+        if flat_args.get("allow_global_undo") is True:
+            if flat_args.get("dry_run") is not False or raw_steps != 1:
+                return None
 
     if flat_name == "plugin_patch_morph":
         raw_pm_action = flat_args.get("action")
@@ -589,6 +626,8 @@ def _format_journal(history: dict[str, Any] | None) -> list[dict[str, Any]]:
             "tool": entry.get("tool"),
             "summary": summary,
             "ok": bool(entry.get("ok")),
+            "strategy": entry.get("strategy"),
+            "rolled_back": bool(entry.get("rolled_back", False)),
         })
     return rows
 
@@ -806,7 +845,73 @@ def _collect_morph() -> dict[str, Any] | None:
     return None
 
 
-def collect_console_state(project_path: str | None = None) -> dict[str, Any]:
+def _linear_peak_to_dbfs(value: Any, *, allow_silent_floor: bool = False) -> float | None:
+    """Convert FL Studio's linear Master peak (`0.0..1.0+`) into dBFS (`-60.0..+dB`)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    v = float(value)
+    if not math.isfinite(v):
+        return None
+    if v < 0.0:
+        return round(max(-60.0, v), 2)
+    if v == 0.0:
+        return -60.0 if allow_silent_floor else None
+    return round(max(-60.0, 20.0 * math.log10(v)), 2)
+
+
+def _probe_live_bridge_metadata(
+    timeout: float = _LIVE_BRIDGE_PROBE_TIMEOUT_SEC,
+) -> tuple[bool, dict[str, Any] | None]:
+    """Non-blocking, bounded-timeout probe of live FL Studio bridge connectivity & metadata."""
+    global _LIVE_PROBE_IN_FLIGHT
+    try:
+        from . import bridge_client
+
+        client = bridge_client.get_client()
+        connected = bool(client.is_connected())
+        if not connected:
+            return False, None
+        if not isinstance(client, bridge_client.BridgeClient):
+            try:
+                reply = client.call("project.metadata")
+                return True, reply if isinstance(reply, dict) else None
+            except Exception:  # noqa: BLE001
+                log.debug("console state: project.metadata failed", exc_info=True)
+                return True, None
+        with _LIVE_PROBE_LOCK:
+            if _LIVE_PROBE_IN_FLIGHT:
+                return True, None
+            _LIVE_PROBE_IN_FLIGHT = True
+        holder: dict[str, Any] = {"reply": None}
+        done = threading.Event()
+
+        def _run() -> None:
+            global _LIVE_PROBE_IN_FLIGHT
+            try:
+                reply = client.call("project.metadata")
+                if isinstance(reply, dict):
+                    holder["reply"] = reply
+            except Exception:  # noqa: BLE001
+                log.debug("console state: bounded project.metadata failed", exc_info=True)
+            finally:
+                with _LIVE_PROBE_LOCK:
+                    _LIVE_PROBE_IN_FLIGHT = False
+                done.set()
+
+        t = threading.Thread(target=_run, name="flmcp-console-bridge-probe", daemon=True)
+        t.start()
+        done.wait(max(0.05, float(timeout)))
+        return True, holder["reply"]
+    except Exception:  # noqa: BLE001
+        log.debug("console state: bridge client unavailable", exc_info=True)
+        return False, None
+
+
+def collect_console_state(
+    project_path: str | None = None,
+    *,
+    _live_probe: tuple[bool, dict[str, Any] | None] | None = None,
+) -> dict[str, Any]:
     """Collect a fresh JSON-safe Session Console snapshot for standalone browser mode.
 
     Validates ``project_path`` via ``path_guard.guard_path`` when supplied. Never
@@ -814,22 +919,10 @@ def collect_console_state(project_path: str | None = None) -> dict[str, Any]:
     """
     guarded_path = _guard_optional_project_path(project_path, max_bytes=MAX_FLP_FILE_BYTES)
 
-    connected = False
-    live: dict[str, Any] | None = None
-    try:
-        from .bridge_client import get_client
-
-        client = get_client()
-        connected = bool(client.is_connected())
-        if connected:
-            try:
-                reply = client.call("project.metadata")
-                if isinstance(reply, dict):
-                    live = reply
-            except Exception:  # noqa: BLE001
-                log.debug("console state: project.metadata failed", exc_info=True)
-    except Exception:  # noqa: BLE001
-        log.debug("console state: bridge client unavailable", exc_info=True)
+    if _live_probe is not None:
+        connected, live = _live_probe
+    else:
+        connected, live = _probe_live_bridge_metadata()
 
     if guarded_path is None and connected:
         try:
@@ -897,6 +990,28 @@ def collect_console_state(project_path: str | None = None) -> dict[str, Any]:
     if bpm is None and live:
         bpm = live.get("tempo") or live.get("bpm")
 
+    is_playing = bool(live.get("is_playing", False)) if isinstance(live, dict) else False
+    is_recording = bool(live.get("is_recording", False)) if isinstance(live, dict) else False
+    transport_state: dict[str, Any] = {
+        "playing": is_playing,
+        "recording": is_recording,
+        "bpm": bpm,
+    }
+    if isinstance(live, dict):
+        bar_val = live.get("bar")
+        if bar_val is None:
+            bar_val = live.get("song_pos_bars")
+        if bar_val is not None:
+            transport_state["bar"] = bar_val
+        if live.get("song_pos_bars") is not None:
+            transport_state["song_pos_bars"] = live["song_pos_bars"]
+        for k in ("song_pos", "position"):
+            if live.get(k) is not None:
+                transport_state[k] = live[k]
+        raw_time = live.get("time_str")
+        if isinstance(raw_time, str) and raw_time.strip():
+            transport_state["time_str"] = raw_time.strip()
+
     state: dict[str, Any] = {
         "ok": True,
         "resource_uri": session_console.CONSOLE_RESOURCE_URI,
@@ -912,16 +1027,7 @@ def collect_console_state(project_path: str | None = None) -> dict[str, Any]:
             "connected": connected,
             "status": "online" if connected else "offline",
         },
-        "transport": {
-            "playing": bool(live.get("is_playing", False)) if isinstance(live, dict) else False,
-            "recording": bool(live.get("is_recording", False)) if isinstance(live, dict) else False,
-            "bpm": bpm,
-            **({
-                k: live[k]
-                for k in ("song_pos", "position", "bar", "time_str")
-                if isinstance(live, dict) and live.get(k) is not None
-            }),
-        },
+        "transport": transport_state,
         "versions": _format_versions(listing),
         "head": (listing or {}).get("head"),
         "journal": _format_journal(history),
@@ -930,8 +1036,6 @@ def collect_console_state(project_path: str | None = None) -> dict[str, Any]:
         "tools": dict(session_console.ALL_DEFAULT_TOOLS),
         "tool_actions": {},
     }
-    if memory is not None:
-        state["memory"] = memory
     if morph is not None:
         state["morph"] = morph
     for key in ("energy", "ab_audio"):
@@ -940,20 +1044,24 @@ def collect_console_state(project_path: str | None = None) -> dict[str, Any]:
     raw_meters = telemetry.get("meters")
     if isinstance(raw_meters, dict):
         meters_copy = dict(raw_meters)
-        tp = meters_copy.get("true_peak_db")
-        if "peak_l" not in meters_copy and tp is not None:
-            meters_copy["peak_l"] = tp
-        if "peak_r" not in meters_copy and tp is not None:
-            meters_copy["peak_r"] = tp
-        state["meters"] = meters_copy
     else:
-        state["meters"] = {
+        meters_copy = {
             "lufs_integrated": None,
             "true_peak_db": None,
             "correlation": None,
-            "peak_l": None,
-            "peak_r": None,
         }
+    live_pl = _linear_peak_to_dbfs(live.get("peak_l"), allow_silent_floor=is_playing) if isinstance(live, dict) else None
+    live_pr = _linear_peak_to_dbfs(live.get("peak_r"), allow_silent_floor=is_playing) if isinstance(live, dict) else None
+    if live_pl is not None:
+        meters_copy["peak_l"] = live_pl
+    if live_pr is not None:
+        meters_copy["peak_r"] = live_pr
+    tp = meters_copy.get("true_peak_db")
+    if meters_copy.get("peak_l") is None:
+        meters_copy["peak_l"] = tp
+    if meters_copy.get("peak_r") is None:
+        meters_copy["peak_r"] = tp
+    state["meters"] = meters_copy
     if sync_info is not None:
         state["sync"] = sync_info
     elif telemetry.get("sync"):
@@ -1617,7 +1725,7 @@ class ConsoleServer:
                 return None
             need_fp = not self._sse_subscribers or self._last_fingerprint is None
         if need_fp:
-            fp = self._compute_state_fingerprint()
+            fp, _ = self._compute_state_fingerprint(probe_bridge=(self._state_provider is None))
             with self._sse_lock:
                 if self._stop_event.is_set() or len(self._sse_subscribers) >= self._max_sse_subscribers:
                     return None
@@ -1658,6 +1766,8 @@ class ConsoleServer:
         self,
         reason: str = "update",
         payload: dict[str, Any] | None = None,
+        *,
+        _live_probe: tuple[bool, dict[str, Any] | None] | None = None,
     ) -> int:
         """Push a real-time SSE ``state`` update to all connected subscribers (<10 ms)."""
         with self._sse_lock:
@@ -1674,7 +1784,11 @@ class ConsoleServer:
                 cached_by_key[sub_key] = sub_state
             else:
                 try:
-                    sub_state = self.get_state(sub_proj_path)
+                    sub_state = (
+                        collect_console_state(sub_proj_path, _live_probe=_live_probe)
+                        if (self._state_provider is None and _live_probe is not None)
+                        else self.get_state(sub_proj_path)
+                    )
                 except Exception:  # noqa: BLE001
                     log.debug("console_sse: get_state failed during notify", exc_info=True)
                     sub_state = {
@@ -1690,8 +1804,12 @@ class ConsoleServer:
             self._enqueue_subscriber(q, event_item)
         return len(subscribers)
 
-    def _compute_state_fingerprint(self) -> str:
-        """Lightweight read-only fingerprint of in-process telemetry & durable state files."""
+    def _compute_state_fingerprint(
+        self,
+        *,
+        probe_bridge: bool = False,
+    ) -> tuple[str, tuple[bool, dict[str, Any] | None] | None]:
+        """Lightweight read-only fingerprint of telemetry, durable state files, and optional live FL bridge."""
         parts: list[str] = []
         try:
             tel = session_console.latest_telemetry()
@@ -1712,7 +1830,28 @@ class ConsoleServer:
                     parts.append("|".join(stats))
         except Exception:  # noqa: BLE001
             pass
-        return "#".join(parts)
+        live_probe: tuple[bool, dict[str, Any] | None] | None = None
+        if probe_bridge:
+            connected, live = _probe_live_bridge_metadata(timeout=min(0.35, _LIVE_BRIDGE_PROBE_TIMEOUT_SEC))
+            live_probe = (connected, live)
+            if connected and isinstance(live, dict):
+                pl = _linear_peak_to_dbfs(live.get("peak_l"), allow_silent_floor=bool(live.get("is_playing")))
+                pr = _linear_peak_to_dbfs(live.get("peak_r"), allow_silent_floor=bool(live.get("is_playing")))
+                bar_val = live.get("bar") if live.get("bar") is not None else live.get("song_pos_bars")
+                bridge_sig = {
+                    "c": True,
+                    "p": bool(live.get("is_playing", False)),
+                    "r": bool(live.get("is_recording", False)),
+                    "b": bar_val,
+                    "t": live.get("time_str") or "",
+                    "bpm": live.get("tempo"),
+                    "pl": round(pl, 1) if pl is not None else None,
+                    "pr": round(pr, 1) if pr is not None else None,
+                }
+                parts.append(json.dumps(bridge_sig, sort_keys=True, default=str, separators=(",", ":")))
+            else:
+                parts.append(f"c:{connected}")
+        return "#".join(parts), live_probe
 
     def _watch_state_loop(self) -> None:
         while not self._stop_event.wait(SSE_WATCH_POLL_SEC):
@@ -1720,7 +1859,7 @@ class ConsoleServer:
                 has_subs = bool(self._sse_subscribers)
             if not has_subs:
                 continue
-            fp = self._compute_state_fingerprint()
+            fp, live_probe = self._compute_state_fingerprint(probe_bridge=(self._state_provider is None))
             changed = False
             with self._sse_lock:
                 if self._last_fingerprint is None:
@@ -1729,14 +1868,14 @@ class ConsoleServer:
                     self._last_fingerprint = fp
                     changed = True
             if changed:
-                self.notify_state_changed("state_changed")
+                self.notify_state_changed("state_changed", _live_probe=live_probe)
 
     def start(self) -> None:
         with self._lifecycle_lock:
             if self._httpd is not None:
                 return
             self._stop_event.clear()
-            initial_fp = self._compute_state_fingerprint()
+            initial_fp, _ = self._compute_state_fingerprint(probe_bridge=False)
             with self._sse_lock:
                 self._last_fingerprint = initial_fp
             httpd = _LoopbackHTTPServer((self._host, self._requested_port), _ConsoleRequestHandler, self)
@@ -1803,17 +1942,19 @@ class ConsoleServer:
         self._mcp_app = server_mod.build_app(toolsets="all")
         return self._mcp_app
 
-    def _dispatch_persisted_journal(self, flat_name: str, flat_args: dict[str, Any]) -> dict[str, Any] | None:
-        """Reload persisted journal directly so standalone console undo/history sees peer MCP entries."""
+    def _dispatch_journal_direct(self, flat_name: str, flat_args: dict[str, Any]) -> dict[str, Any]:
+        """Dispatch `fl_history` / `fl_rollback` directly (persisted cross-process journal or in-memory)."""
         from . import action_journal
 
         path, max_age_sec = _resolve_console_journal_path()
-        if path is None:
-            return None
-        journal = action_journal.ActionJournal(persist_path=path, max_age_sec=max_age_sec)
+        journal = (
+            action_journal.ActionJournal(persist_path=path, max_age_sec=max_age_sec)
+            if path is not None
+            else action_journal.get_journal()
+        )
         if flat_name == "fl_history":
             limit = flat_args.get("limit", 25)
-            if isinstance(limit, bool) or not isinstance(limit, int):
+            if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
                 raise ValueError("limit must be an integer >= 1")
             return journal.history(
                 limit=limit,
@@ -1823,6 +1964,7 @@ class ConsoleServer:
             )
 
         steps = flat_args.get("steps", 1)
+        allow_global = flat_args.get("allow_global_undo") is True
         if "allow_prior_session" in flat_args:
             allow_prior = bool(flat_args["allow_prior_session"])
         else:
@@ -1840,22 +1982,329 @@ class ConsoleServer:
                         ),
                         None,
                     )
-                if top is not None and top.from_prior_session and top.strategy in {"checkpoint", "inverse"}:
+                allowed_prior = {"checkpoint", "inverse", "fl_undo"} if allow_global else {"checkpoint", "inverse"}
+                if top is not None and top.from_prior_session and top.strategy in allowed_prior:
                     allow_prior = True
 
         return journal.rollback(
             steps=steps,
             dry_run=bool(flat_args.get("dry_run", True)),
             allow_fl_undo=bool(flat_args.get("allow_fl_undo", True)),
-            allow_global_undo=False,
+            allow_global_undo=allow_global,
             allow_prior_session=allow_prior,
             skip_blocked=bool(flat_args.get("skip_blocked", False)),
         )
 
-    def _default_dispatch(self, name: str, arguments: dict[str, Any]) -> Any:
-        import anyio
-        from mcp.client import Client
+    def _resolve_direct_project_path(
+        self,
+        flat_args: dict[str, Any],
+        *,
+        mode: str = "read",
+    ) -> tuple[str | None, dict[str, Any] | None]:
+        raw_path = next(
+            (flat_args[k] for k in _PATH_ALIAS_KEYS if isinstance(flat_args.get(k), str) and flat_args[k].strip()),
+            None,
+        )
+        if raw_path is None:
+            raw_path = self._project_path
+        if raw_path is not None:
+            guarded = _guard_optional_project_path(raw_path, require_flp=True, max_bytes=MAX_FLP_FILE_BYTES)
+            return guarded, None
+        from . import fl_windows, flp_transaction, project_sync
 
+        title_fn = getattr(fl_windows, "fl_main_window_title", None)
+        try:
+            title = title_fn() if callable(title_fn) else None
+        except Exception:  # noqa: BLE001
+            title = None
+        resolved = flp_transaction.resolve_live_project_path(window_title=str(title or ""))
+        if resolved.get("ok") and resolved.get("path"):
+            guarded = _guard_optional_project_path(resolved["path"], require_flp=True, max_bytes=MAX_FLP_FILE_BYTES)
+            return guarded, None
+        running = bool(project_sync._is_fl_running()) if hasattr(project_sync, "_is_fl_running") else False
+        return None, {
+            "ok": False,
+            "state": "fl_closed" if not running else "missing",
+            "project_path": None,
+            "fl_running": running,
+            "needs_reload": False,
+            "safe_to_edit_offline": False,
+            "safe_to_render_cli": False,
+            "error": resolved.get("error") or ("fl_closed" if not running else "unsaved_project"),
+            "hint": resolved.get("hint")
+            or "Pass `project_path` explicitly (path to the saved `.flp`) or save the project in FL Studio first.",
+        }
+
+    def _dispatch_direct(self, flat_name: str, flat_args: dict[str, Any]) -> dict[str, Any]:
+        """Fast direct dispatch for allowlisted Session Console actions without `build_app(toolsets='all')`."""
+        from .protocol import RPCError
+
+        try:
+            if flat_name == "transport_play":
+                from .bridge_client import get_client
+
+                res = get_client().call("transport.start")
+                return res if isinstance(res, dict) else {"ok": True, "result": res}
+
+            if flat_name == "transport_stop":
+                from .bridge_client import get_client
+
+                res = get_client().call("transport.stop")
+                return res if isinstance(res, dict) else {"ok": True, "result": res}
+
+            if flat_name == "project_save":
+                from .bridge_client import get_client
+
+                res = get_client().call("project.save")
+                out = res if isinstance(res, dict) else {"ok": True, "result": res}
+                if out.get("ok") is not False:
+                    saved_path = out.get("path") or out.get("project_path") or self._project_path
+                    if isinstance(saved_path, str) and saved_path.lower().endswith(".flp"):
+                        try:
+                            from . import project_sync
+
+                            project_sync.record_live_baseline(saved_path, source="project_save")
+                            session_console.record_sync_state(project_sync.get_sync_status(saved_path))
+                        except Exception:  # noqa: BLE001
+                            log.debug("console direct save: sync baseline update skipped", exc_info=True)
+                return out
+
+            if flat_name in ("fl_history", "fl_rollback"):
+                return self._dispatch_journal_direct(flat_name, flat_args)
+
+            if flat_name == "fl_job_list":
+                include_finished = bool(flat_args.get("include_finished", True))
+                raw_limit = flat_args.get("limit", 20)
+                if isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or not (1 <= raw_limit <= 200):
+                    raise ValueError("limit must be an integer between 1 and 200")
+                all_jobs = _collect_jobs(limit=200)
+                active_count = sum(1 for j in all_jobs if not j.get("done"))
+                filtered = all_jobs if include_finished else [j for j in all_jobs if not j.get("done")]
+                jobs = filtered[:raw_limit]
+                return {"ok": True, "count": len(jobs), "active_count": active_count, "jobs": jobs}
+
+            if flat_name == "fl_job_cancel":
+                from . import job_manager
+
+                job_id = flat_args.get("job_id")
+                if not isinstance(job_id, str) or not job_id.strip():
+                    raise ValueError("job_id must be a non-empty string")
+                mgr = job_manager.get_job_manager()
+                job = mgr.cancel(job_id)
+                out = {
+                    "ok": bool(job.get("ok")),
+                    "job": job,
+                    "jobs": mgr.list_jobs(include_finished=True, limit=15),
+                }
+                if not job.get("ok") and job.get("reason"):
+                    out["reason"] = job["reason"]
+                return out
+
+            if flat_name in ("fl_take_list", "fl_take_keep", "fl_take_discard"):
+                from . import state_store, variations
+
+                store = (
+                    variations.TakesStore(persist=True)
+                    if state_store.env_requests_persistence()
+                    else variations.get_takes_store()
+                )
+                if flat_name == "fl_take_list":
+                    batch_id = flat_args.get("batch_id")
+                    if batch_id is not None and not isinstance(batch_id, str):
+                        raise ValueError("batch_id must be a string or None")
+                    include_resolved = bool(flat_args.get("include_resolved", False))
+                    takes = store.list_takes(batch_id=batch_id, include_resolved=include_resolved)
+                    return {"ok": True, "count": len(takes), "takes": takes}
+
+                take_id = flat_args.get("take_id")
+                if not isinstance(take_id, str) or not take_id.strip():
+                    raise ValueError("take_id must be a non-empty string")
+                try:
+                    from .bridge_client import get_client
+
+                    cand = get_client()
+                    is_conn = getattr(cand, "is_connected", None)
+                    bridge: Any = (
+                        cand
+                        if callable(getattr(cand, "call", None)) and (not callable(is_conn) or bool(is_conn()))
+                        else None
+                    )
+                except Exception:  # noqa: BLE001
+                    bridge = None
+
+                if flat_name == "fl_take_keep":
+                    discard_others = bool(flat_args.get("discard_others", True))
+                    flp_path = _guard_optional_project_path(flat_args.get("flp_path"))
+                    res = store.keep_take(
+                        take_id,
+                        call_bridge=bridge,
+                        discard_others=discard_others,
+                        flp_path=flp_path,
+                    )
+                    bridge_errors = res.get("bridge_errors") or []
+                    out = {**res, "ok": True, "fl_applied": bridge is not None and not bridge_errors}
+                    if bridge is None:
+                        out["hint"] = (
+                            "The take is resolved in the takes store, but FL Studio's bridge isn't available, so "
+                            "nothing changed in FL."
+                        )
+                    elif bridge_errors:
+                        out["hint"] = (
+                            "The take is kept, but FL Studio did not apply it. Check fl_ping, then "
+                            "select the pattern or restore the snapshot by hand."
+                        )
+                    out["takes"] = _normalize_console_takes_readonly(store.console_takes_payload())
+                    return out
+
+                res = store.discard_take(take_id, call_bridge=bridge)
+                bridge_errors = res.get("bridge_errors") or []
+                out = {**res, "ok": True, "fl_applied": bridge is not None and not bridge_errors}
+                if bridge is None:
+                    out["hint"] = (
+                        "The take is resolved in the takes store, but FL Studio's bridge isn't available, so "
+                        "nothing changed in FL."
+                    )
+                elif bridge_errors:
+                    out["hint"] = (
+                        "The take is discarded, but FL Studio did not clear its pattern. Check "
+                        "fl_ping, then clear the pattern by hand."
+                    )
+                out["takes"] = _normalize_console_takes_readonly(store.console_takes_payload())
+                return out
+
+            if flat_name == "project_sync_status":
+                from . import project_sync
+
+                resolved, err = self._resolve_direct_project_path(flat_args, mode="read")
+                if err is not None:
+                    return err
+                assert resolved is not None
+                status = project_sync.get_sync_status(resolved)
+                session_console.record_sync_state(status)
+                return status
+
+            if flat_name == "project_sync_handoff":
+                from . import project_sync
+
+                norm_mode = str(flat_args.get("mode") or "status").strip().lower()
+                resolved, err = self._resolve_direct_project_path(flat_args, mode="read")
+                if err is not None:
+                    return err
+                assert resolved is not None
+                if norm_mode == "status":
+                    status = project_sync.get_sync_status(resolved)
+                    session_console.record_sync_state(status)
+                    return status
+                if norm_mode == "reload_after_edit":
+                    res = project_sync.execute_reload_handoff(resolved, allow_restart=False)
+                    if isinstance(res.get("sync"), dict):
+                        session_console.record_sync_state(res["sync"])
+                    return res
+                project_sync.mark_reloaded(resolved)
+                status = project_sync.get_sync_status(resolved)
+                session_console.record_sync_state(status)
+                return {"ok": True, "reloaded": True, "sync": status}
+
+            if flat_name == "project_version_diff":
+                from . import flp_transaction
+
+                resolved, err = self._resolve_direct_project_path(flat_args, mode="read")
+                if err is not None:
+                    return err
+                assert resolved is not None
+                version_a = flat_args.get("version_a")
+                version_b = flat_args.get("version_b")
+                if not isinstance(version_a, str) or not version_a.strip():
+                    raise ValueError("version_a must be a non-empty string")
+                if not isinstance(version_b, str) or not version_b.strip():
+                    raise ValueError("version_b must be a non-empty string")
+                return flp_transaction.FlpTransactionManager(persist_pending=False).diff_versions(
+                    resolved, version_a, version_b,
+                )
+
+            if flat_name == "project_version_rollback":
+                from . import flp_transaction, project_sync
+                from .tools import project as project_tools
+
+                resolved, err = self._resolve_direct_project_path(flat_args, mode="write")
+                if err is not None:
+                    return err
+                assert resolved is not None
+                version_id = flat_args.get("version_id")
+                if not isinstance(version_id, str) or not version_id.strip():
+                    raise ValueError("version_id must be a non-empty string")
+                reopen = bool(flat_args.get("reopen", False))
+                mgr = flp_transaction.FlpTransactionManager(persist_pending=False)
+                res = mgr.rollback(
+                    resolved,
+                    version_id,
+                    check_changed_fn=project_tools._changed_flag_check(),
+                    reopen_fn=project_tools._reopen_fn(reopen),
+                )
+                if isinstance(res, dict) and res.get("ok"):
+                    rb_path = res.get("path") or resolved
+                    if res.get("reloaded") is True:
+                        project_sync.mark_reloaded(rb_path)
+                    else:
+                        ver_label = res.get("version_id") or version_id
+                        project_sync.record_disk_commit(
+                            rb_path,
+                            version_id=res.get("version_id"),
+                            summary=f"Rolled back to {ver_label}",
+                            source="version_rollback",
+                        )
+                    session_console.record_sync_state(project_sync.get_sync_status(rb_path))
+                return res
+
+            if flat_name == "plugin_patch_morph":
+                from . import sound_design
+                from .bridge_client import get_client
+
+                snapshot_a = flat_args.get("snapshot_a")
+                snapshot_b = flat_args.get("snapshot_b")
+                if not snapshot_a or not snapshot_b:
+                    raise ValueError("Provide both `snapshot_a` and `snapshot_b` when action='morph'")
+                index = int(flat_args.get("index", 0))
+                slot = int(flat_args.get("slot", -1))
+                location = str(flat_args.get("location", "channel"))
+                t_val = float(flat_args.get("t", 0.5))
+                dry_run = bool(flat_args.get("dry_run", True))
+                lock_groups = flat_args.get("lock_groups")
+
+                sa = sound_design.load_patch_snapshot(str(snapshot_a))
+                sb = sound_design.load_patch_snapshot(str(snapshot_b))
+                client = get_client()
+                live_resp = client.call("plugins.name", index=index, slot=slot, location=location)
+                live_name = str(live_resp.get("name") or "").strip() if isinstance(live_resp, dict) else ""
+                if (isinstance(live_resp, dict) and live_resp.get("ok") is False) or not live_name:
+                    err_msg = live_resp.get("error") if isinstance(live_resp, dict) else None
+                    raise ValueError(err_msg or f"No plugin loaded at {location} index={index} slot={slot}")
+                if sa.get("plugin") and live_name.casefold() != str(sa["plugin"]).casefold():
+                    raise ValueError(
+                        f"Target plugin mismatch: snapshots are for {sa['plugin']!r}, "
+                        f"but {location} index={index} slot={slot} hosts {live_name!r}."
+                    )
+                plan = sound_design.plan_morph_patches(sa, sb, t=t_val, lock_groups=lock_groups)
+                if dry_run or not plan["changes"]:
+                    return {**plan, "dry_run": dry_run, "action": "morph"}
+                client.call("project.saveUndo", name=f"fLMCP morph {snapshot_a}->{snapshot_b} ({t_val:.2f})")
+                applied = sound_design.apply_param_changes(
+                    client, index=index, slot=slot, location=location, changes=plan["changes"],
+                )
+                return {
+                    **plan,
+                    "ok": all(r["ok"] for r in applied),
+                    "dry_run": False,
+                    "action": "morph",
+                    "applied_count": len(applied),
+                    "applied": applied,
+                }
+        except RPCError as exc:
+            raise ValueError(str(exc)) from exc
+
+        raise ValueError(f"Unsupported direct console action {flat_name!r}")
+
+    def _default_dispatch(self, name: str, arguments: dict[str, Any]) -> Any:
         flat_name, flat_args = _resolve_flat_call(name, arguments)
         if self._project_path is not None and flat_name in _PROJECT_SCOPED_TOOLS:
             has_any_path = any(
@@ -1865,21 +2314,8 @@ class ConsoleServer:
             if not has_any_path:
                 flat_args["project_path"] = self._project_path
 
-        if flat_name in ("fl_rollback", "fl_history"):
-            with self._mcp_lock:
-                persisted_result = self._dispatch_persisted_journal(flat_name, flat_args)
-            if persisted_result is not None:
-                return persisted_result
-
         with self._mcp_lock:
-            app = self._get_mcp_app()
-
-            async def _invoke() -> Any:
-                async with Client(app) as client:
-                    return await client.call_tool(flat_name, flat_args)
-
-            raw_result = anyio.run(_invoke)
-        return _extract_mcp_result(raw_result)
+            return self._dispatch_direct(flat_name, flat_args)
 
     def dispatch(self, name: str, arguments: dict[str, Any]) -> Any:
         """Dispatch an allowlisted Session Console action."""

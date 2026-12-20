@@ -118,6 +118,7 @@ _CHANNEL_PARAM_OFFSETS: dict[str, int] = {
     "channel_pitch": 0x0004,
     "channel_ofs_pan": 0x0010,
     "channel_ofs_vol": 0x0011,
+    "channel_hpf": 0x0013,
 }
 _CHANNEL_OFFSET_KINDS: dict[int, str] = {off: kind for kind, off in _CHANNEL_PARAM_OFFSETS.items()}
 
@@ -131,6 +132,7 @@ _MIXER_TRACK_PARAM_OFFSETS: dict[str, int] = {
     "mixer_volume": 0x1FC0,
     "mixer_pan": 0x1FC1,
     "mixer_stereo_sep": 0x1FC2,
+    "mixer_hpf": 0x1FD8,
 }
 _MIXER_TRACK_OFFSET_KINDS: dict[int, str] = {off: kind for kind, off in _MIXER_TRACK_PARAM_OFFSETS.items()}
 
@@ -145,6 +147,7 @@ VERIFIED_LINK_TARGET_KINDS: frozenset[str] = frozenset({
     *_GLOBAL_PARAM_OFFSETS,
     *_MIXER_TRACK_PARAM_OFFSETS,
     *_SLOT_PARAM_OFFSETS,
+    "filter_hpf",
     "mixer_send",
     "plugin_param",
     "channel_plugin_param",
@@ -356,8 +359,10 @@ def encode_automation_envelope(
                 position = _finite(point["position_beats"], f"point {i} position_beats")
             elif point.get("bar") is not None:
                 position = _finite(point["bar"], f"point {i} bar") * bpb
+            elif point.get("time_bars") is not None:
+                position = _finite(point["time_bars"], f"point {i} time_bars") * bpb
             else:
-                raise ValueError(f"point {i} needs `position_beats` or `bar`")
+                raise ValueError(f"point {i} needs `position_beats`, `bar`, or `time_bars`")
             if position < 0:
                 raise ValueError(f"point {i} position must be >= 0")
             if i == 0 and position != 0:
@@ -687,6 +692,19 @@ def _encode_param_id(
         track = _require_int(target.get("track"), "target.track", lo=0, hi=max_tracks - 1)
         return ((plug_base + (track << 6)) << 16) | _MIXER_TRACK_PARAM_OFFSETS[kind]
 
+    if kind == "filter_hpf":
+        has_channel = target.get("channel") is not None
+        has_track = target.get("track") is not None
+        if has_channel and has_track:
+            raise ValueError("filter_hpf target cannot specify both 'channel' and 'track'")
+        if has_channel:
+            ch = _require_int(target.get("channel"), "target.channel", lo=0, hi=_REC_MAX_CHAN - 1)
+            return (ch << 16) | _CHANNEL_PARAM_OFFSETS["channel_hpf"]
+        if has_track:
+            track = _require_int(target.get("track"), "target.track", lo=0, hi=max_tracks - 1)
+            return ((plug_base + (track << 6)) << 16) | _MIXER_TRACK_PARAM_OFFSETS["mixer_hpf"]
+        raise ValueError("filter_hpf target requires either 'channel' or 'track'")
+
     if kind == "mixer_send":
         track = _require_int(target.get("track"), "target.track", lo=0, hi=max_tracks - 1)
         dst = _require_int(target.get("dst"), "target.dst", lo=0, hi=max_tracks - 1)
@@ -953,3 +971,514 @@ def inject_automation_links(
     if header is not None:
         return header + struct.pack("<I", len(new_body)) + new_body
     return new_body
+
+
+# ---------------------------------------------------------------------------
+# Rhythmic Studio Automation Curve Presets
+# ---------------------------------------------------------------------------
+
+AUTOMATION_CURVE_PRESETS: tuple[str, ...] = (
+    "sidechain_duck",
+    "trance_gate",
+    "lfo_pump",
+    "buildup_sweep",
+    "vocal_throw",
+)
+
+_SIDECHAIN_PATTERNS: tuple[str, ...] = ("4x4", "dnb_2step", "half_time", "custom_beats")
+_LFO_SHAPES: tuple[str, ...] = ("sine", "saw_up", "saw_down", "triangle", "square")
+
+
+def _curve_num(value: Any, name: str, *, lo: float | None = None, hi: float | None = None) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a number, got {value!r}")
+    num = float(value)
+    if not math.isfinite(num):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    if lo is not None and num < lo:
+        raise ValueError(f"{name} must be >= {lo}, got {num}")
+    if hi is not None and num > hi:
+        raise ValueError(f"{name} must be <= {hi}, got {num}")
+    return num
+
+
+def _append_curve_point(
+    pts: list[dict[str, float]],
+    bar: float,
+    value: float,
+    tension: float = 0.0,
+) -> None:
+    b = max(0.0, float(bar))
+    v = max(0.0, min(1.0, float(value)))
+    t = max(-1.0, min(1.0, float(tension)))
+    if pts:
+        prev = pts[-1]
+        if b < prev["bar"]:
+            b = prev["bar"]
+        if abs(b - prev["bar"]) < 1e-9 and abs(v - prev["value"]) < 1e-9 and abs(t - prev["tension"]) < 1e-9:
+            return
+    pts.append({"bar": round(b, 6), "value": round(v, 6), "tension": round(t, 6)})
+
+
+def _finalize_curve_points(pts: list[dict[str, float]], bars: float) -> list[dict[str, float]]:
+    if not pts:
+        return [{"bar": 0.0, "value": 0.0, "tension": 0.0}, {"bar": round(bars, 6), "value": 0.0, "tension": 0.0}]
+    if pts[0]["bar"] > 0.0:
+        pts.insert(0, {"bar": 0.0, "value": pts[0]["value"], "tension": 0.0})
+    else:
+        pts[0]["bar"] = 0.0
+    # Guarantee strictly non-decreasing rounded bar timestamps and exact end at `bars`.
+    end_bar = round(bars, 6)
+    out: list[dict[str, float]] = []
+    for p in pts:
+        b = min(end_bar, p["bar"])
+        if out and b < out[-1]["bar"]:
+            b = out[-1]["bar"]
+        row = {"bar": b, "value": max(0.0, min(1.0, p["value"])), "tension": max(-1.0, min(1.0, p["tension"]))}
+        if out and abs(row["bar"] - out[-1]["bar"]) < 1e-9 and abs(row["value"] - out[-1]["value"]) < 1e-9:
+            continue
+        out.append(row)
+    if out[-1]["bar"] < end_bar - 1e-9:
+        out.append({"bar": end_bar, "value": out[-1]["value"], "tension": 0.0})
+    else:
+        out[-1]["bar"] = end_bar
+    return out
+
+
+def _curve_sidechain_duck(
+    bars: float,
+    beats_per_bar: float,
+    *,
+    pattern: str = "4x4",
+    depth: float = 0.85,
+    attack_bars: float = 0.015,
+    release_bars: float = 0.18,
+    tension: float = -0.35,
+    beats: list[float] | None = None,
+    ceiling: float = 1.0,
+) -> list[dict[str, float]]:
+    pat_key = str(pattern or "4x4").strip().lower().replace("-", "_").replace(" ", "_")
+    if beats is not None and pat_key == "4x4":
+        pat_key = "custom_beats"
+    if pat_key not in _SIDECHAIN_PATTERNS:
+        raise ValueError(f"sidechain_duck pattern must be one of {', '.join(_SIDECHAIN_PATTERNS)}; got {pattern!r}")
+    depth_f = _curve_num(depth, "depth", lo=0.0, hi=1.0)
+    atk = _curve_num(attack_bars, "attack_bars", lo=0.0005, hi=1.0)
+    rel = _curve_num(release_bars, "release_bars", lo=0.005, hi=4.0)
+    tens = _curve_num(tension, "tension", lo=-1.0, hi=1.0)
+    ceil_v = _curve_num(ceiling, "ceiling", lo=0.0, hi=1.0)
+    floor_v = ceil_v * (1.0 - depth_f)
+
+    total_beats = bars * beats_per_bar
+    triggers_bars: list[float] = []
+    if pat_key == "custom_beats":
+        if not isinstance(beats, (list, tuple)) or not beats:
+            raise ValueError("sidechain_duck with pattern='custom_beats' requires a non-empty `beats` list")
+        beat_vals = sorted(_curve_num(b, "beats[]", lo=0.0) for b in beats)
+        if max(beat_vals) >= beats_per_bar - 1e-9:
+            triggers_bars = [b / beats_per_bar for b in beat_vals if b < total_beats - 1e-9]
+        else:
+            n_bars = int(math.ceil(bars))
+            for bar_i in range(n_bars):
+                for b in beat_vals:
+                    pos = bar_i + b / beats_per_bar
+                    if pos < bars - 1e-9:
+                        triggers_bars.append(pos)
+    else:
+        if pat_key == "4x4":
+            bar_beats = [float(i) for i in range(max(1, int(round(beats_per_bar)))) if i < beats_per_bar - 1e-9]
+        elif pat_key == "dnb_2step":
+            bar_beats = [b for b in (0.0, 2.5) if b < beats_per_bar - 1e-9]
+        else:  # half_time
+            bar_beats = [b for b in (0.0, 2.0) if b < beats_per_bar - 1e-9]
+        n_bars = int(math.ceil(bars))
+        for bar_i in range(n_bars):
+            for b in bar_beats:
+                pos = bar_i + b / beats_per_bar
+                if pos < bars - 1e-9:
+                    triggers_bars.append(pos)
+
+    if not triggers_bars:
+        return [{"bar": 0.0, "value": ceil_v, "tension": 0.0}, {"bar": round(bars, 6), "value": ceil_v, "tension": 0.0}]
+
+    # Deduplicate close trigger timestamps.
+    deduped: list[float] = []
+    for t in sorted(triggers_bars):
+        if not deduped or t - deduped[-1] > 1e-5:
+            deduped.append(t)
+
+    pts: list[dict[str, float]] = []
+    if deduped[0] > 1e-6:
+        _append_curve_point(pts, 0.0, ceil_v, 0.0)
+
+    for idx, trig in enumerate(deduped):
+        next_trig = deduped[idx + 1] if idx + 1 < len(deduped) else bars
+        if trig <= 1e-6:
+            _append_curve_point(pts, 0.0, floor_v, 0.0)
+        else:
+            prev_b = pts[-1]["bar"] if pts else 0.0
+            pre_dip = max(prev_b, trig - atk)
+            if pre_dip > prev_b + 1e-6:
+                _append_curve_point(pts, pre_dip, ceil_v, 0.0)
+            _append_curve_point(pts, trig, floor_v, 0.0)
+
+        next_dip = (next_trig - atk) if (idx + 1 < len(deduped)) else bars
+        rec_end = min(trig + rel, max(trig + 1e-4, next_dip), bars)
+        if rec_end > trig + 1e-6:
+            frac = min(1.0, (rec_end - trig) / rel)
+            rec_val = floor_v + (ceil_v - floor_v) * (frac ** (10.0 ** tens))
+            _append_curve_point(pts, rec_end, rec_val, tens)
+        else:
+            _append_curve_point(pts, min(bars, trig + 1e-4), ceil_v, tens)
+
+    return _finalize_curve_points(pts, bars)
+
+
+def _curve_trance_gate(
+    bars: float,
+    *,
+    step_pattern: str = "1011011010110101",
+    step_bars: float = 0.0625,
+    depth: float = 0.9,
+    smooth: float = 0.08,
+    ceiling: float = 1.0,
+) -> list[dict[str, float]]:
+    if not isinstance(step_pattern, str):
+        raise ValueError("trance_gate step_pattern must be a string of '0'/'1' (or '0'..'9') steps")
+    cleaned = re.sub(r"[\s_\-|]+", "", step_pattern)
+    if not cleaned or any(ch not in "0123456789" for ch in cleaned):
+        raise ValueError(f"trance_gate step_pattern must contain only digits 0-9, got {step_pattern!r}")
+    step = _curve_num(step_bars, "step_bars", lo=1.0 / 256.0, hi=4.0)
+    depth_f = _curve_num(depth, "depth", lo=0.0, hi=1.0)
+    sm = _curve_num(smooth, "smooth", lo=0.0, hi=0.45)
+    ceil_v = _curve_num(ceiling, "ceiling", lo=0.0, hi=1.0)
+    floor_v = ceil_v * (1.0 - depth_f)
+
+    def _step_val(ch: str) -> float:
+        if ch == "0":
+            return floor_v
+        if ch == "1":
+            return ceil_v
+        return floor_v + (ceil_v - floor_v) * (int(ch) / 9.0)
+
+    n_steps = max(1, int(math.ceil(bars / step - 1e-9)))
+    if n_steps * 4 > _MAX_POINTS:
+        raise ValueError("trance_gate would exceed maximum automation points; increase step_bars or reduce bars")
+    edge = max(1e-5, step * sm) if sm > 0.0 else 1e-5
+    pts: list[dict[str, float]] = []
+    for s_idx in range(n_steps):
+        t0 = s_idx * step
+        t1 = min(bars, (s_idx + 1) * step)
+        if t0 >= bars - 1e-9:
+            break
+        val = _step_val(cleaned[s_idx % len(cleaned)])
+        if s_idx == 0:
+            _append_curve_point(pts, 0.0, val, 0.0)
+        else:
+            prev_val = pts[-1]["value"]
+            if abs(val - prev_val) > 1e-6:
+                _append_curve_point(pts, t0, prev_val, 0.0)
+                _append_curve_point(pts, min(t1, t0 + edge), val, 0.0)
+        if t1 >= bars - 1e-9:
+            _append_curve_point(pts, bars, val, 0.0)
+    return _finalize_curve_points(pts, bars)
+
+
+def _curve_lfo_pump(
+    bars: float,
+    *,
+    shape: str = "sine",
+    rate_bars: float = 0.25,
+    rate_end_bars: float | None = None,
+    depth: float = 0.8,
+    center: float = 0.5,
+    phase: float = 0.0,
+) -> list[dict[str, float]]:
+    shp = str(shape or "sine").strip().lower().replace("-", "_").replace(" ", "_")
+    if shp not in _LFO_SHAPES:
+        raise ValueError(f"lfo_pump shape must be one of {', '.join(_LFO_SHAPES)}; got {shape!r}")
+    r0 = _curve_num(rate_bars, "rate_bars", lo=1.0 / 256.0, hi=64.0)
+    r1 = r0 if rate_end_bars is None else _curve_num(rate_end_bars, "rate_end_bars", lo=1.0 / 256.0, hi=64.0)
+    depth_f = _curve_num(depth, "depth", lo=0.0, hi=1.0)
+    ctr = _curve_num(center, "center", lo=0.0, hi=1.0)
+    ph0 = _curve_num(phase, "phase", lo=-16.0, hi=16.0)
+
+    f0 = 1.0 / r0
+    f1 = 1.0 / r1
+    chirp = abs(f1 - f0) > 1e-9
+    k = math.log(f1 / f0) if chirp else 0.0
+
+    def _cycles_at(b: float) -> float:
+        if not chirp:
+            return ph0 + b * f0
+        return ph0 + bars * f0 * (math.exp(k * (b / bars)) - 1.0) / k
+
+    def _bar_at(c: float) -> float:
+        dc = c - ph0
+        if not chirp:
+            return dc / f0
+        arg = 1.0 + k * dc / (bars * f0)
+        if arg <= 1e-12:
+            return 0.0
+        return (bars / k) * math.log(arg)
+
+    def _wave(cyc: float) -> float:
+        u = cyc % 1.0
+        if shp == "sine":
+            return math.sin(2.0 * math.pi * u)
+        if shp == "triangle":
+            if u < 0.25:
+                return 4.0 * u
+            if u < 0.75:
+                return 2.0 - 4.0 * u
+            return 4.0 * u - 4.0
+        if shp == "saw_up":
+            return 2.0 * u - 1.0
+        if shp == "saw_down":
+            return 1.0 - 2.0 * u
+        return 1.0 if u < 0.5 else -1.0
+
+    def _val(w: float) -> float:
+        return max(0.0, min(1.0, ctr + 0.5 * depth_f * w))
+
+    c_start = ph0
+    c_end = _cycles_at(bars)
+    total_cycles = max(1e-6, c_end - c_start)
+    pts: list[dict[str, float]] = []
+
+    if shp == "sine":
+        ppc = 12
+        n_pts = max(8, min(4096, int(math.ceil(total_cycles * ppc))))
+        for i in range(n_pts + 1):
+            c = c_start + total_cycles * (i / n_pts)
+            b = bars if i == n_pts else _bar_at(c)
+            _append_curve_point(pts, b, _val(_wave(c)), 0.0)
+    elif shp == "triangle":
+        # Exact vertices at fractional phase 0.25 and 0.75 of every cycle.
+        _append_curve_point(pts, 0.0, _val(_wave(c_start)), 0.0)
+        c_floor = math.floor(c_start)
+        k_max = int(math.ceil(c_end)) + 1
+        for cyc_i in range(c_floor, k_max):
+            for frac in (0.25, 0.75):
+                c = cyc_i + frac
+                if c_start + 1e-9 < c < c_end - 1e-9:
+                    _append_curve_point(pts, _bar_at(c), _val(_wave(c)), 0.0)
+        _append_curve_point(pts, bars, _val(_wave(c_end)), 0.0)
+    elif shp in ("saw_up", "saw_down"):
+        eps = 1e-4
+        _append_curve_point(pts, 0.0, _val(_wave(c_start)), 0.0)
+        c_floor = math.floor(c_start)
+        k_max = int(math.ceil(c_end)) + 1
+        hi_v = _val(1.0 if shp == "saw_up" else -1.0)
+        lo_v = _val(-1.0 if shp == "saw_up" else 1.0)
+        for cyc_i in range(c_floor + 1, k_max + 1):
+            c = float(cyc_i)
+            if c_start + 1e-9 < c < c_end - 1e-9:
+                b_edge = _bar_at(c)
+                _append_curve_point(pts, max(0.0, b_edge - eps), hi_v, 0.0)
+                _append_curve_point(pts, min(bars, b_edge + eps), lo_v, 0.0)
+        _append_curve_point(pts, bars, _val(_wave(c_end)), 0.0)
+    else:  # square
+        eps = 1e-4
+        _append_curve_point(pts, 0.0, _val(_wave(c_start)), 0.0)
+        c_floor = math.floor(c_start)
+        k_max = int(math.ceil(c_end)) + 1
+        hi_v = _val(1.0)
+        lo_v = _val(-1.0)
+        for cyc_i in range(c_floor, k_max + 1):
+            for frac, before_v, after_v in ((0.5, hi_v, lo_v), (1.0, lo_v, hi_v)):
+                c = cyc_i + frac
+                if c_start + 1e-9 < c < c_end - 1e-9:
+                    b_edge = _bar_at(c)
+                    _append_curve_point(pts, max(0.0, b_edge - eps), before_v, 0.0)
+                    _append_curve_point(pts, min(bars, b_edge + eps), after_v, 0.0)
+        _append_curve_point(pts, bars, _val(_wave(c_end)), 0.0)
+
+    return _finalize_curve_points(pts, bars)
+
+
+def _curve_buildup_sweep(
+    bars: float,
+    beats_per_bar: float,
+    *,
+    cutout_beats: float = 1.0,
+    start_val: float = 0.1,
+    peak_val: float = 0.95,
+    drop_val: float = 0.1,
+    tension: float = 0.35,
+) -> list[dict[str, float]]:
+    cut_b = _curve_num(cutout_beats, "cutout_beats", lo=0.0, hi=bars * beats_per_bar)
+    v_start = _curve_num(start_val, "start_val", lo=0.0, hi=1.0)
+    v_peak = _curve_num(peak_val, "peak_val", lo=0.0, hi=1.0)
+    v_drop = _curve_num(drop_val, "drop_val", lo=0.0, hi=1.0)
+    tens = _curve_num(tension, "tension", lo=-1.0, hi=1.0)
+
+    cutout_bars = cut_b / beats_per_bar
+    pts: list[dict[str, float]] = []
+    _append_curve_point(pts, 0.0, v_start, 0.0)
+    if cutout_bars <= 1e-6:
+        _append_curve_point(pts, bars, v_peak, tens)
+    else:
+        peak_bar = max(1e-4, bars - cutout_bars)
+        _append_curve_point(pts, peak_bar, v_peak, tens)
+        snap_bar = min(bars, peak_bar + min(0.005, cutout_bars * 0.25))
+        _append_curve_point(pts, snap_bar, v_drop, 0.0)
+        _append_curve_point(pts, bars, v_drop, 0.0)
+    return _finalize_curve_points(pts, bars)
+
+
+def _curve_vocal_throw(
+    bars: float,
+    *,
+    phrases: list[tuple[float, float]] | None = None,
+    send_level: float = 0.75,
+    tail_bars: float = 0.35,
+    attack_bars: float = 0.04,
+    pre_cut_bars: float = 0.03,
+    floor: float = 0.0,
+) -> list[dict[str, float]]:
+    lvl = _curve_num(send_level, "send_level", lo=0.0, hi=1.0)
+    flr = _curve_num(floor, "floor", lo=0.0, hi=1.0)
+    tail = _curve_num(tail_bars, "tail_bars", lo=0.01, hi=4.0)
+    atk = _curve_num(attack_bars, "attack_bars", lo=0.001, hi=1.0)
+    pre_cut = _curve_num(pre_cut_bars, "pre_cut_bars", lo=0.001, hi=0.5)
+
+    if phrases is None:
+        phrase_list: list[tuple[float, float]] = []
+        cur = 0.0
+        step = 2.0 if bars >= 2.0 else bars
+        while cur < bars - 1e-6:
+            p_end = min(bars, cur + step * 0.75)
+            phrase_list.append((cur, p_end))
+            cur += step
+    else:
+        if not isinstance(phrases, (list, tuple)) or not phrases:
+            raise ValueError("vocal_throw `phrases` must be a non-empty list of (start_bar, end_bar) pairs")
+        phrase_list = []
+        for idx, pair in enumerate(phrases):
+            if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                raise ValueError(f"vocal_throw phrases[{idx}] must be a (start_bar, end_bar) pair")
+            s = _curve_num(pair[0], f"phrases[{idx}][0]", lo=0.0, hi=bars)
+            e = _curve_num(pair[1], f"phrases[{idx}][1]", lo=0.0, hi=bars)
+            if e <= s:
+                raise ValueError(f"vocal_throw phrases[{idx}] end_bar ({e}) must be > start_bar ({s})")
+            phrase_list.append((s, e))
+        phrase_list.sort(key=lambda x: x[0])
+
+    pts: list[dict[str, float]] = []
+    _append_curve_point(pts, 0.0, flr, 0.0)
+    for idx, (p_start, p_end) in enumerate(phrase_list):
+        next_start = phrase_list[idx + 1][0] if idx + 1 < len(phrase_list) else bars
+        phrase_len = p_end - p_start
+        eff_tail = min(tail, phrase_len * 0.45)
+        open_at = max(p_start, p_end - eff_tail)
+        ramp_top = min(p_end, open_at + min(atk, eff_tail * 0.5))
+        # Hold send open into the tail gap after p_end, then snap closed strictly before next_start enters.
+        has_next = idx + 1 < len(phrase_list)
+        snap_before = max(p_end, next_start - pre_cut) if has_next else bars
+        desired_hold = min(bars, p_end + tail)
+        hold_end = min(desired_hold, max(ramp_top, snap_before - pre_cut))
+        close_at = min(bars, snap_before if has_next else min(bars, hold_end + pre_cut))
+
+        _append_curve_point(pts, open_at, flr, 0.0)
+        _append_curve_point(pts, ramp_top, lvl, 0.0)
+        if hold_end > ramp_top + 1e-6:
+            _append_curve_point(pts, hold_end, lvl, 0.0)
+        _append_curve_point(pts, close_at, flr, 0.0)
+        if has_next and next_start > close_at + 1e-6:
+            _append_curve_point(pts, next_start, flr, 0.0)
+
+    return _finalize_curve_points(pts, bars)
+
+
+def generate_automation_curve(
+    preset: str,
+    *,
+    bars: float = 4.0,
+    beats_per_bar: float = 4.0,
+    **kwargs: Any,
+) -> list[dict[str, float]]:
+    """Generate rhythmic FL Studio automation envelope breakpoints from a studio preset.
+
+    Supported presets (`AUTOMATION_CURVE_PRESETS`):
+      - ``sidechain_duck``: Rhythmic kick-ducking pump (`pattern="4x4"|"dnb_2step"|"half_time"|"custom_beats"`,
+        `depth=0.85`, `attack_bars=0.015`, `release_bars=0.18`, `tension=-0.35`, `beats=None`).
+      - ``trance_gate``: Stepped rhythmic gate (`step_pattern="1011011010110101"`,
+        `step_bars=0.0625`, `depth=0.9`, `smooth=0.08`).
+      - ``lfo_pump``: Periodic or accelerating LFO (`shape="sine"|"saw_up"|"saw_down"|"triangle"|"square"`,
+        `rate_bars=0.25`, `rate_end_bars=None`, `depth=0.8`, `center=0.5`, `phase=0.0`).
+      - ``buildup_sweep``: Tension sweep with pre-drop cutout (`cutout_beats=1.0`,
+        `start_val=0.1`, `peak_val=0.95`, `drop_val=0.1`, `tension=0.35`).
+      - ``vocal_throw``: Auto-opens send level at phrase tails and snaps closed before the next phrase
+        (`phrases=None`, `send_level=0.75`, `tail_bars=0.35`).
+
+    Returns a list of ``{"bar": float, "value": float, "tension": float}`` dicts ready for
+    ``encode_automation_envelope()`` or ``flp_builder.build_flp()``.
+    """
+    key = str(preset or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if key not in AUTOMATION_CURVE_PRESETS:
+        raise ValueError(
+            f"Unknown automation curve preset {preset!r}; choose from {', '.join(AUTOMATION_CURVE_PRESETS)}"
+        )
+    bars_f = _curve_num(bars, "bars", lo=0.125, hi=256.0)
+    bpb = _curve_num(beats_per_bar, "beats_per_bar", lo=0.25, hi=32.0)
+
+    if key == "sidechain_duck":
+        allowed = {"pattern", "depth", "attack_bars", "release_bars", "tension", "beats", "ceiling"}
+        extra = sorted(set(kwargs) - allowed)
+        if extra:
+            raise ValueError(f"sidechain_duck: unexpected parameter(s) {extra}; allowed: {sorted(allowed)}")
+        return _curve_sidechain_duck(bars_f, bpb, **kwargs)
+    if key == "trance_gate":
+        allowed = {"step_pattern", "step_bars", "depth", "smooth", "ceiling"}
+        extra = sorted(set(kwargs) - allowed)
+        if extra:
+            raise ValueError(f"trance_gate: unexpected parameter(s) {extra}; allowed: {sorted(allowed)}")
+        return _curve_trance_gate(bars_f, **kwargs)
+    if key == "lfo_pump":
+        allowed = {"shape", "rate_bars", "rate_end_bars", "depth", "center", "phase"}
+        extra = sorted(set(kwargs) - allowed)
+        if extra:
+            raise ValueError(f"lfo_pump: unexpected parameter(s) {extra}; allowed: {sorted(allowed)}")
+        return _curve_lfo_pump(bars_f, **kwargs)
+    if key == "buildup_sweep":
+        allowed = {"cutout_beats", "start_val", "peak_val", "drop_val", "tension"}
+        extra = sorted(set(kwargs) - allowed)
+        if extra:
+            raise ValueError(f"buildup_sweep: unexpected parameter(s) {extra}; allowed: {sorted(allowed)}")
+        return _curve_buildup_sweep(bars_f, bpb, **kwargs)
+    # vocal_throw
+    allowed = {"phrases", "send_level", "tail_bars", "attack_bars", "pre_cut_bars", "floor"}
+    extra = sorted(set(kwargs) - allowed)
+    if extra:
+        raise ValueError(f"vocal_throw: unexpected parameter(s) {extra}; allowed: {sorted(allowed)}")
+    return _curve_vocal_throw(bars_f, **kwargs)
+
+
+def resolve_automation_points(
+    spec: dict[str, Any],
+    *,
+    beats_per_bar: float = 4.0,
+) -> list[dict[str, Any]]:
+    """Resolve explicit `points` OR `curve_preset` + `curve_params` from an automation spec."""
+    points = spec.get("points")
+    preset = spec.get("curve_preset")
+    if points is not None and preset is not None:
+        raise ValueError("Provide either 'points' or 'curve_preset', not both")
+    if points is not None:
+        if not isinstance(points, list) or not points:
+            raise ValueError("An automation_clip channel needs a non-empty 'points' list")
+        return points
+    if preset is not None:
+        raw_params = spec.get("curve_params")
+        if raw_params is None:
+            params: dict[str, Any] = {}
+        elif isinstance(raw_params, dict):
+            params = dict(raw_params)
+        else:
+            raise ValueError("'curve_params' must be a dict")
+        if "bars" not in params and spec.get("bars") is not None:
+            params["bars"] = spec["bars"]
+        params.setdefault("beats_per_bar", float(spec.get("beats_per_bar", beats_per_bar)))
+        return generate_automation_curve(str(preset), **params)
+    raise ValueError("An automation_clip channel needs a non-empty 'points' list or a 'curve_preset'")

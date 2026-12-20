@@ -33,9 +33,12 @@ import time
 from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 log = logging.getLogger(__name__)
+
+MAX_STEM_BOUNCE_SECONDS = 480.0
+MAX_STEM_TAIL_SECONDS = 10.0
 
 # FL Studio fader maximum gain (+5.60 dB at position 1.0, unity 0.0 dB at 0.8).
 _FL_FADER_CURVE = 2.9974
@@ -454,8 +457,21 @@ def _validate_bar_range(start_bar: float | None, end_bar: float | None) -> tuple
     return start, None
 
 
-def _normalize_wav_peak(wav_path: Path, target_db: float) -> float:
-    """Peak-normalize a WAV file in place to `target_db` dBFS (never amplifies digital silence)."""
+def _measure_wav_peak_linear(wav_path: Path) -> float:
+    """Measure linear absolute sample peak of a WAV file (0.0 for empty/silent files)."""
+    import numpy as np
+    import soundfile as sf
+
+    data, _sr = sf.read(str(wav_path), dtype="float32", always_2d=True)
+    if data.size == 0:
+        return 0.0
+    if not np.isfinite(data).all():
+        data = np.nan_to_num(data, nan=0.0, posinf=0.0, neginf=0.0)
+    return float(np.max(np.abs(data)))
+
+
+def _apply_wav_gain_db(wav_path: Path, gain_db: float) -> float:
+    """Apply a fixed gain (dB) to a WAV file atomically in place (never amplifies digital silence)."""
     import numpy as np
     import soundfile as sf
 
@@ -467,21 +483,32 @@ def _normalize_wav_peak(wav_path: Path, target_db: float) -> float:
     peak = float(np.max(np.abs(data)))
     if peak <= 1e-6:
         return 0.0
-    target_lin = 10.0 ** (float(target_db) / 20.0)
-    gain = target_lin / peak
-    gain_db = round(20.0 * math.log10(gain), 2)
-    normalized = np.clip(data * gain, -1.0, 1.0).astype(np.float32)
+    gain = 10.0 ** (float(gain_db) / 20.0)
+    applied_db = round(float(gain_db), 2)
+    if abs(applied_db) < 1e-4:
+        return 0.0
+    scaled = np.clip(data * gain, -1.0, 1.0).astype(np.float32)
 
-    fd, tmp = tempfile.mkstemp(prefix=f".{wav_path.stem}-norm-", suffix=".wav", dir=str(wav_path.parent))
+    fd, tmp = tempfile.mkstemp(prefix=f".{wav_path.stem}-gain-", suffix=".wav", dir=str(wav_path.parent))
     os.close(fd)
     tmp_path = Path(tmp)
     try:
-        sf.write(str(tmp_path), normalized, sr, subtype="PCM_24")
+        sf.write(str(tmp_path), scaled, sr, subtype="PCM_24")
         os.replace(tmp_path, wav_path)
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
-    return gain_db
+    return applied_db
+
+
+def _normalize_wav_peak(wav_path: Path, target_db: float) -> float:
+    """Peak-normalize a WAV file in place to `target_db` dBFS (never amplifies digital silence)."""
+    peak = _measure_wav_peak_linear(wav_path)
+    if peak <= 1e-6:
+        return 0.0
+    target_lin = 10.0 ** (float(target_db) / 20.0)
+    gain_db = round(20.0 * math.log10(target_lin / peak), 2)
+    return _apply_wav_gain_db(wav_path, gain_db)
 
 
 # ---------------------------------------------------------------------------
@@ -1755,18 +1782,120 @@ def _capture_with_transport(
         if _PLAY_SETTLE_SEC > 0:
             time.sleep(_PLAY_SETTLE_SEC)
     try:
-        return _invoke_capture(
-            capture_fn,
-            seconds,
-            output_path=output_path,
-            strict_fl_only=strict_fl_only,
-        )
+        try:
+            return _invoke_capture(
+                capture_fn,
+                seconds,
+                output_path=output_path,
+                strict_fl_only=strict_fl_only,
+            )
+        except ValueError:
+            if seconds <= 60.0 or output_path is None:
+                raise
+            # Underlying live capture enforces a 60 s per-call cap: stitch contiguous <= 60 s chunks.
+            import numpy as np
+            import soundfile as sf
+
+            dest = Path(output_path)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            chunk_paths: list[Path] = []
+            remaining = float(seconds)
+            last_cap: dict[str, Any] = {}
+            any_signal = False
+            try:
+                chunk_idx = 0
+                while remaining > 1e-3:
+                    seg_sec = min(60.0, remaining)
+                    if remaining - seg_sec < 0.5 and remaining - seg_sec > 1e-3:
+                        seg_sec = remaining / 2.0
+                    chunk_path = dest.parent / f".{dest.stem}_chunk{chunk_idx}.wav"
+                    chunk_idx += 1
+                    cap = _invoke_capture(
+                        capture_fn,
+                        seg_sec,
+                        output_path=chunk_path,
+                        strict_fl_only=strict_fl_only,
+                    )
+                    last_cap = cap
+                    recorded = Path(str(cap.get("path") or chunk_path))
+                    chunk_paths.append(recorded)
+                    if not cap.get("silent_capture"):
+                        any_signal = True
+                    remaining -= seg_sec
+
+                arrays = []
+                sr_out = 48000
+                ch_out = 2
+                for cp in chunk_paths:
+                    arr, sr_c = sf.read(str(cp), dtype="float32", always_2d=True)
+                    sr_out = int(sr_c)
+                    ch_out = int(arr.shape[1])
+                    arrays.append(arr)
+                joined = np.concatenate(arrays, axis=0) if arrays else np.zeros((0, ch_out), dtype=np.float32)
+                sf.write(str(dest), joined, sr_out, subtype="PCM_24")
+                return {
+                    **last_cap,
+                    "ok": True,
+                    "path": str(dest),
+                    "sample_rate": sr_out,
+                    "channels": ch_out,
+                    "seconds": round(len(joined) / float(sr_out), 3) if sr_out > 0 else round(float(seconds), 3),
+                    "silent_capture": not any_signal,
+                    "temporary": False,
+                }
+            finally:
+                for cp in chunk_paths:
+                    if cp != dest:
+                        cp.unlink(missing_ok=True)
     finally:
         if started:
             try:
                 _bridge_call(call_bridge, "transport.stop")
             except Exception:
                 log.warning("Failed stopping FL transport after capture", exc_info=True)
+
+
+def _group_tracks_by_bus(
+    all_tracks: list[dict[str, Any]],
+    candidate_tracks: list[int],
+) -> tuple[list[int], dict[str, list[int]]]:
+    """Collapse insert tracks that feed a non-Master bus into their top-level bus stem tracks."""
+    topo_cache = {tr: analyze_solo_topology(all_tracks, tr) for tr in candidate_tracks}
+    bus_tracks: list[int] = []
+    seen_bus: set[int] = set()
+    bus_groups: dict[str, list[int]] = {}
+
+    for tr in candidate_tracks:
+        topo = topo_cache[tr]
+        downstream = topo.get("downstream_buses") or []
+        if not topo.get("routes_directly_to_master") and downstream:
+            # Prefer downstream buses that feed Master directly; else use the terminal bus(es).
+            direct_buses = [
+                b for b in downstream
+                if analyze_solo_topology(all_tracks, b).get("routes_directly_to_master")
+            ]
+            targets = direct_buses or [downstream[-1]]
+            for b in targets:
+                if b not in seen_bus:
+                    seen_bus.add(b)
+                    bus_tracks.append(b)
+                bus_groups.setdefault(str(b), [])
+                if tr not in bus_groups[str(b)]:
+                    bus_groups[str(b)].append(tr)
+        else:
+            if tr not in seen_bus:
+                seen_bus.add(tr)
+                bus_tracks.append(tr)
+            feeders = topo.get("upstream_feeders") or []
+            if feeders:
+                grp = bus_groups.setdefault(str(tr), [])
+                for f_tr in feeders:
+                    if f_tr not in grp:
+                        grp.append(f_tr)
+
+    for k in bus_groups:
+        bus_groups[k] = sorted(bus_groups[k])
+    return sorted(bus_tracks), bus_groups
 
 
 def _active_insert_tracks(all_tracks: list[dict[str, Any]], channels: list[dict[str, Any]]) -> list[int]:
@@ -2112,31 +2241,53 @@ def bounce_live_stems(
     tracks: list[int] | None = None,
     include_master: bool = True,
     seconds: float = 8.0,
+    tail_seconds: float = 0.0,
     start_bar: float | None = None,
     end_bar: float | None = None,
     strict_fl_only: bool = True,
     preserve_routing: bool = True,
     normalize_db: float | None = None,
+    normalize_mode: Literal["linked", "independent", "none"] = "linked",
+    group_by_bus: bool = False,
     progress_cb: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Solo active mixer tracks one-by-one and record live FL-only stems + BS.1770 manifest.
 
-    When ``preserve_routing=True`` (default) and a track routes through non-Master
-    downstream buses or receives upstream bus feeders/sidechains, keeps required buses
-    unmuted via explicit mute isolation instead of native solo. If any track starts
-    soloed, clears existing solo(s) inside ``try:`` and re-reads ``mixer.allTracks``
-    to discover true non-solo mute states while unconditionally restoring ``orig_states``
-    and transport state in ``finally``. Writes sanitized ``<index>_<name>.wav`` files
-    and ``stems_manifest.json`` (with string-keyed ``routing_topology``) into ``output_dir``.
+    Supports full-length songs up to 480.0 s (8 minutes) plus 0.0..10.0 s reverb/delay
+    `tail_seconds`. When `normalize_db` is set:
+      * `normalize_mode="linked"` (default): applies ONE shared headroom gain across all
+        audible non-master stems so summing stems in any DAW preserves exact relative mix
+        balance (while normalizing the optional `0_Master.wav` reference print separately).
+      * `normalize_mode="independent"`: peak-normalizes each stem independently to `normalize_db`.
+      * `normalize_mode="none"`: skips normalization and preserves raw levels.
+    When `group_by_bus=True`, collapses bus-fed inserts into their top-level bus stems (e.g.
+    Drum Bus, Synth Bus) instead of double-printing both feeders and buses.
     """
-    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not math.isfinite(seconds) or not 0.5 <= seconds <= 60.0:
-        raise ValueError("seconds must be finite and between 0.5 and 60.0")
+    if (
+        isinstance(seconds, bool)
+        or not isinstance(seconds, (int, float))
+        or not math.isfinite(seconds)
+        or not 0.5 <= seconds <= MAX_STEM_BOUNCE_SECONDS
+    ):
+        raise ValueError(f"seconds must be finite and between 0.5 and {MAX_STEM_BOUNCE_SECONDS}")
+    if (
+        isinstance(tail_seconds, bool)
+        or not isinstance(tail_seconds, (int, float))
+        or not math.isfinite(tail_seconds)
+        or not 0.0 <= tail_seconds <= MAX_STEM_TAIL_SECONDS
+    ):
+        raise ValueError(f"tail_seconds must be finite and between 0.0 and {MAX_STEM_TAIL_SECONDS}")
+    if normalize_mode not in ("linked", "independent", "none"):
+        raise ValueError(
+            f"normalize_mode must be 'linked', 'independent', or 'none', got {normalize_mode!r}"
+        )
     if normalize_db is not None:
         if isinstance(normalize_db, bool) or not isinstance(normalize_db, (int, float)) or not math.isfinite(normalize_db):
             raise ValueError("normalize_db must be a finite number or None")
         if not -24.0 <= float(normalize_db) <= 0.0:
             raise ValueError("normalize_db must be between -24.0 and 0.0 dBFS")
     norm_start, norm_end = _validate_bar_range(start_bar, end_bar)
+    capture_seconds = round(float(seconds) + float(tail_seconds), 3)
 
     out_dir = Path(output_dir).expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -2170,6 +2321,7 @@ def bounce_live_stems(
     stems: list[dict[str, Any]] = []
     routing_topology: dict[str, dict[str, Any]] = {}
     routing_warnings: list[str] = []
+    bus_groups: dict[str, list[int]] = {}
     transport_state: dict[str, Any] = {}
     solo_ctx: dict[str, Any] = {"soloed_tracks": set(), "last_soloed": None, "cleared_orig_solos": set()}
     restore_warnings: list[str] = []
@@ -2185,6 +2337,8 @@ def bounce_live_stems(
 
         roles = infer_mixer_roles(all_tracks, channels)
         insert_tracks = explicit_inserts if explicit_inserts is not None else _active_insert_tracks(all_tracks, channels)
+        if group_by_bus and insert_tracks:
+            insert_tracks, bus_groups = _group_tracks_by_bus(all_tracks, insert_tracks)
 
         capture_queue: list[tuple[int, bool]] = []
         if include_master and 0 in by_idx:
@@ -2233,15 +2387,17 @@ def bounce_live_stems(
             cap = _capture_with_transport(
                 call_bridge,
                 capture_fn,
-                float(seconds),
+                capture_seconds,
                 transport_state,
                 output_path=dest,
                 strict_fl_only=strict_fl_only,
             )
             recorded_path = Path(str(cap.get("path") or dest))
             norm_gain_db: float | None = None
-            if normalize_db is not None:
+            if normalize_db is not None and normalize_mode == "independent":
                 norm_gain_db = _normalize_wav_peak(recorded_path, float(normalize_db))
+            elif normalize_db is not None and normalize_mode == "none":
+                norm_gain_db = 0.0
             rep = loudness.report(str(recorded_path))
             stems.append({
                 "track": tr_idx,
@@ -2252,7 +2408,7 @@ def bounce_live_stems(
                 "path": str(recorded_path),
                 "sample_rate": rep.get("sample_rate") or cap.get("sample_rate"),
                 "channels": rep.get("channels") or cap.get("channels"),
-                "seconds": round(float(rep.get("seconds") or cap.get("seconds") or seconds), 3),
+                "seconds": round(float(rep.get("seconds") or cap.get("seconds") or capture_seconds), 3),
                 "silent": bool(cap.get("silent_capture") or rep.get("rms_dbfs") is None),
                 "normalized_gain_db": norm_gain_db,
                 "loudness": rep,
@@ -2263,22 +2419,56 @@ def bounce_live_stems(
             restore_warnings.extend(_restore_mixer_solo_mute(call_bridge, orig_states, solo_ctx["soloed_tracks"]))
         restore_warnings.extend(_restore_transport_and_section(call_bridge, transport_state))
 
+    # Linked normalization: compute ONE shared headroom gain across all non-master stems
+    # so summing stems in any DAW preserves exact relative mix balance!
+    linked_stem_gain_db: float | None = None
+    if normalize_db is not None and normalize_mode == "linked":
+        non_master_stems = [s for s in stems if not s["is_master"]]
+        peaks_lin = [
+            _measure_wav_peak_linear(Path(s["path"])) if not s["silent"] else 0.0
+            for s in non_master_stems
+        ]
+        max_stem_peak = max((p for p in peaks_lin if p > 1e-6), default=0.0)
+        if max_stem_peak > 1e-6:
+            target_lin = 10.0 ** (float(normalize_db) / 20.0)
+            linked_stem_gain_db = round(20.0 * math.log10(target_lin / max_stem_peak), 2)
+        else:
+            linked_stem_gain_db = 0.0
+
+        for stem_entry in stems:
+            wav_p = Path(stem_entry["path"])
+            if stem_entry["is_master"]:
+                applied = _normalize_wav_peak(wav_p, float(normalize_db)) if not stem_entry["silent"] else 0.0
+            elif stem_entry["silent"]:
+                applied = 0.0
+            else:
+                applied = _apply_wav_gain_db(wav_p, linked_stem_gain_db)
+            stem_entry["normalized_gain_db"] = applied
+            stem_entry["loudness"] = loudness.report(str(wav_p))
+
     routing_extra: dict[str, Any] = {}
     if routing_topology:
         routing_extra["routing_topology"] = routing_topology
     if routing_warnings:
         routing_extra["routing_warnings"] = routing_warnings
+    if group_by_bus:
+        routing_extra["bus_groups"] = bus_groups
 
     manifest: dict[str, Any] = {
         "schema_version": 1,
         "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "output_dir": str(out_dir),
         "seconds": float(seconds),
+        "tail_seconds": float(tail_seconds),
+        "capture_seconds": capture_seconds,
         "start_bar": norm_start,
         "end_bar": norm_end,
         "strict_fl_only": bool(strict_fl_only),
         "preserve_routing": bool(preserve_routing),
+        "group_by_bus": bool(group_by_bus),
         "normalize_db": float(normalize_db) if normalize_db is not None else None,
+        "normalize_mode": normalize_mode,
+        "linked_stem_gain_db": linked_stem_gain_db,
         "stem_count": len(stems),
         "stems": stems,
         **routing_extra,
@@ -2292,7 +2482,12 @@ def bounce_live_stems(
         "stem_count": len(stems),
         "stems": stems,
         "strict_fl_only": bool(strict_fl_only),
+        "tail_seconds": float(tail_seconds),
+        "capture_seconds": capture_seconds,
+        "group_by_bus": bool(group_by_bus),
         "normalize_db": manifest["normalize_db"],
+        "normalize_mode": normalize_mode,
+        "linked_stem_gain_db": linked_stem_gain_db,
         "restore_warnings": restore_warnings,
         **routing_extra,
     }

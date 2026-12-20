@@ -65,11 +65,20 @@ import logging
 import math
 import re
 import threading
+import time
 import wave
 from pathlib import Path
 from typing import Any
 
+from . import state_store
+
 log = logging.getLogger(__name__)
+
+TELEMETRY_STATE_NAMESPACE = "console_telemetry"
+# Cap per-side persisted inline audio URIs (~450 KB WAV base64-encoded is ~600 KB chars)
+# so cross-process `console_telemetry.json` stays compact and quick to load.
+MAX_PERSISTED_AB_URI_CHARS = 640_000
+MAX_PERSISTED_ENERGY_POINTS = 512
 
 CONSOLE_RESOURCE_URI = "ui://flmcp/session-console"
 CONSOLE_MIME_TYPE = "text/html;profile=mcp-app"
@@ -127,6 +136,14 @@ ALL_DEFAULT_TOOLS: dict[str, str] = {**DEFAULT_TOOLS, **V2_DEFAULT_TOOLS}
 SYNC_DEFAULT_TOOLS: dict[str, str] = {
     "sync_reload": "project_sync_handoff",
     "sync_mark_reloaded": "project_sync_handoff",
+}
+# Live transport & save buttons in the Live Transport Strip. Kept separate from
+# `DEFAULT_TOOLS` / `V2_DEFAULT_TOOLS` / `ALL_DEFAULT_TOOLS` to preserve exact
+# v1/v2 tool-dict contracts.
+TRANSPORT_DEFAULT_TOOLS: dict[str, str] = {
+    "transport_play": "transport_play",
+    "transport_stop": "transport_stop",
+    "project_save": "project_save",
 }
 
 # Media the page will load: inline data only (the CSP blocks anything else anyway).
@@ -227,13 +244,146 @@ def console_state(initial_state: dict[str, Any] | None = None) -> dict[str, Any]
     return _sanitize_state(initial_state)
 
 
+def build_console_state(
+    initial_state: dict[str, Any] | None = None,
+    *,
+    include_telemetry: bool = True,
+) -> dict[str, Any]:
+    """Build sanitized Session Console state merged with live/persisted cross-process telemetry."""
+    state = _sanitize_state(initial_state)
+    if not include_telemetry:
+        return state
+    telemetry = get_telemetry()
+    for key in ("energy", "meters", "ab_audio", "takes"):
+        if key not in state and telemetry.get(key) is not None:
+            state[key] = telemetry[key]
+    if "sync" not in state and telemetry.get("sync") is not None:
+        state["sync"] = telemetry["sync"]
+    return state
+
+
 # ---------------------------------------------------------------------------
-# Live telemetry cache (in-process, thread-safe)
+# Live telemetry cache (in-process + optional cross-process state_store sync)
 # ---------------------------------------------------------------------------
 
 _TELEMETRY_LOCK = threading.Lock()
 _TELEMETRY: dict[str, Any] = {}
+_TELEMETRY_TS: dict[str, float] = {}
 _SYNC_STATE: dict[str, Any] | None = None
+
+
+def _telemetry_persistence_enabled() -> bool:
+    """True when durable cross-process state persistence is active (never writes when FLMCP_PERSIST_STATE=0)."""
+    return bool(state_store.env_requests_persistence())
+
+
+def _cap_persisted_ab_audio(ab: dict[str, Any]) -> dict[str, Any]:
+    """Copy `ab_audio` for disk persistence, validating and capping inline data URIs."""
+    out: dict[str, Any] = {}
+    for key, val in ab.items():
+        if key in ("before_uri", "after_uri"):
+            valid = _ab_audio_uri(val)
+            if valid is not None and len(valid) <= MAX_PERSISTED_AB_URI_CHARS:
+                out[key] = valid
+            else:
+                out[key] = None
+                if valid is not None:
+                    side = "before" if key == "before_uri" else "after"
+                    out[f"{side}_preview_omitted"] = True
+        else:
+            out[key] = copy.deepcopy(val)
+    return out
+
+
+def _cap_persisted_energy(energy: dict[str, Any]) -> dict[str, Any]:
+    """Copy an energy curve dict for disk persistence with bounded point lists."""
+    out = copy.deepcopy(energy)
+    for list_key in ("sections", "current", "reference"):
+        items = out.get(list_key)
+        if isinstance(items, list) and len(items) > MAX_PERSISTED_ENERGY_POINTS:
+            out[list_key] = items[:MAX_PERSISTED_ENERGY_POINTS]
+    return out
+
+
+def _persist_telemetry_fields(updates: dict[str, Any], ts: float) -> None:
+    """Atomically merge lightweight console telemetry fields into `console_telemetry` state."""
+    if not updates or not _telemetry_persistence_enabled():
+        return
+    sanitized: dict[str, Any] = {}
+    for key, val in updates.items():
+        if key == "ab_audio" and isinstance(val, dict):
+            sanitized[key] = _cap_persisted_ab_audio(val)
+        elif key == "energy" and isinstance(val, dict):
+            sanitized[key] = _cap_persisted_energy(val)
+        else:
+            sanitized[key] = copy.deepcopy(val)
+
+    def _apply(existing: dict[str, Any] | None) -> dict[str, Any]:
+        doc = copy.deepcopy(existing) if isinstance(existing, dict) else {}
+        field_ts = dict(doc.get("field_updated_at")) if isinstance(doc.get("field_updated_at"), dict) else {}
+        for k, v in sanitized.items():
+            doc[k] = v
+            field_ts[k] = ts
+        doc["field_updated_at"] = field_ts
+        prev_ts = _fnum(doc.get("updated_at")) or 0.0
+        doc["updated_at"] = max(prev_ts, ts)
+        return doc
+
+    state_store.update_state(TELEMETRY_STATE_NAMESPACE, _apply)
+
+
+def _load_persisted_telemetry() -> dict[str, Any] | None:
+    """Read-only load of cross-process `console_telemetry` from state_store, or None."""
+    if not _telemetry_persistence_enabled():
+        return None
+    raw = state_store.load_state(TELEMETRY_STATE_NAMESPACE)
+    return raw if isinstance(raw, dict) else None
+
+
+def _sanitize_persisted_meters(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    meters: dict[str, Any] = {
+        "lufs_integrated": _fnum(raw.get("lufs_integrated")),
+        "true_peak_db": _fnum(raw.get("true_peak_db")),
+        "correlation": _fnum(raw.get("correlation")),
+    }
+    for extra in ("peak_l", "peak_r", "short_term_lufs"):
+        val = _fnum(raw.get(extra))
+        if val is not None:
+            meters[extra] = val
+    if all(v is None for v in meters.values()):
+        return None
+    return meters
+
+
+def _sanitize_persisted_ab(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    out = copy.deepcopy(raw)
+    for side_key in ("before_uri", "after_uri"):
+        if side_key in out:
+            out[side_key] = _ab_audio_uri(out[side_key])
+    return out
+
+
+def _sanitize_persisted_energy(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    sections = raw.get("sections")
+    current = raw.get("current")
+    reference = raw.get("reference")
+    if not any(isinstance(x, list) and x for x in (sections, current, reference)):
+        return None
+    out: dict[str, Any] = {
+        "sections": copy.deepcopy(sections) if isinstance(sections, list) else [],
+        "current": copy.deepcopy(current) if isinstance(current, list) else [],
+        "reference": copy.deepcopy(reference) if isinstance(reference, list) else [],
+        "axis_unit": "sec" if raw.get("axis_unit") == "sec" else "bar",
+    }
+    if raw.get("planned") is True:
+        out["planned"] = True
+    return out
 
 
 def _fnum(value: Any) -> float | None:
@@ -261,19 +411,61 @@ def record_meters(loudness_report: Any) -> dict[str, Any] | None:
     """
     if not isinstance(loudness_report, dict):
         return None
-    meters = {
+    meters: dict[str, Any] = {
         "lufs_integrated": _first_num(loudness_report, "integrated_lufs", "lufs_integrated"),
         "true_peak_db": _first_num(loudness_report, "true_peak_dbtp", "true_peak_db"),
         "correlation": _first_num(loudness_report, "correlation"),
     }
+    for extra in ("peak_l", "peak_r", "short_term_lufs"):
+        val = _fnum(loudness_report.get(extra))
+        if val is not None:
+            meters[extra] = val
     if all(v is None for v in meters.values()):
         return None
     target = _first_num(loudness_report, "target_lufs")
+    ts = time.time()
+    persist_updates: dict[str, Any] = {"meters": dict(meters)}
     with _TELEMETRY_LOCK:
         _TELEMETRY["meters"] = dict(meters)
+        _TELEMETRY_TS["meters"] = ts
         if target is not None:
             _TELEMETRY["target_lufs"] = target
+            _TELEMETRY_TS["target_lufs"] = ts
+            persist_updates["target_lufs"] = target
+    _persist_telemetry_fields(persist_updates, ts)
     return meters
+
+
+def record_energy(energy_curve: Any) -> dict[str, Any] | None:
+    """Remember a console-shaped energy curve (`sections`, `current`, `reference`, `axis_unit`).
+
+    Persists across processes when state persistence is active so `flmcp console`
+    renders energy curves recorded in the MCP stdio server. Returns a copy of the
+    stored energy dict, or None when `energy_curve` has no usable sections/points.
+    """
+    if not isinstance(energy_curve, dict):
+        return None
+    cleaned = _sanitize_persisted_energy(energy_curve)
+    if cleaned is None:
+        return None
+    target = _fnum(energy_curve.get("target_lufs"))
+    ts = time.time()
+    persist_updates: dict[str, Any] = {"energy": copy.deepcopy(cleaned)}
+    with _TELEMETRY_LOCK:
+        _TELEMETRY["energy"] = copy.deepcopy(cleaned)
+        _TELEMETRY_TS["energy"] = ts
+        if target is not None:
+            _TELEMETRY["target_lufs"] = target
+            _TELEMETRY_TS["target_lufs"] = ts
+            persist_updates["target_lufs"] = target
+    _persist_telemetry_fields(persist_updates, ts)
+    out = copy.deepcopy(cleaned)
+    if target is not None:
+        out["target_lufs"] = target
+    return out
+
+
+record_energy_curve = record_energy
 
 
 def _section_curve(sections: Any, per_unit: float) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -348,10 +540,16 @@ def record_sections(result: Any, *, bpm: float | None = None, beats_per_bar: flo
     energy = {"sections": spans, "current": current, "reference": ref_points,
               "axis_unit": "bar" if in_bars else "sec"}
     meters = _meters_from_sections(result.get("sections"))
+    ts = time.time()
+    persist_updates: dict[str, Any] = {"energy": copy.deepcopy(energy)}
     with _TELEMETRY_LOCK:
         _TELEMETRY["energy"] = energy
+        _TELEMETRY_TS["energy"] = ts
         if meters is not None:
             _TELEMETRY["meters"] = meters
+            _TELEMETRY_TS["meters"] = ts
+            persist_updates["meters"] = dict(meters)
+    _persist_telemetry_fields(persist_updates, ts)
     return energy
 
 
@@ -450,8 +648,11 @@ def record_ab_audio(
         for key in ("name", "seconds", "bytes", "truncated", "error"):
             if key in info:
                 ab[f"{side}_{key}"] = info[key]
+    ts = time.time()
     with _TELEMETRY_LOCK:
         _TELEMETRY["ab_audio"] = ab
+        _TELEMETRY_TS["ab_audio"] = ts
+    _persist_telemetry_fields({"ab_audio": ab}, ts)
     return dict(ab)
 
 
@@ -548,33 +749,80 @@ def reset_sync_state() -> None:
         _SYNC_STATE = None
 
 
+def _field_ts(doc: dict[str, Any], key: str) -> float:
+    fts = doc.get("field_updated_at")
+    if isinstance(fts, dict):
+        val = _fnum(fts.get(key))
+        if val is not None:
+            return val
+    return _fnum(doc.get("updated_at")) or 0.0
+
+
 def latest_telemetry() -> dict[str, Any]:
-    """A copy of the cached `energy`, `meters`, `ab_audio`, `takes` and `sync` (only keys recorded)."""
+    """A copy of the cached `energy`, `meters`, `ab_audio`, `takes` and `sync` (merged with persisted telemetry)."""
     with _TELEMETRY_LOCK:
-        out: dict[str, Any] = {}
-        energy = _TELEMETRY.get("energy")
-        if energy is not None:
-            out["energy"] = {**json.loads(json.dumps(energy)), "target_lufs": _TELEMETRY.get("target_lufs")}
-        meters = _TELEMETRY.get("meters")
-        if meters is not None:
-            out["meters"] = dict(meters)
-        ab = _TELEMETRY.get("ab_audio")
-        if ab is not None:
-            out["ab_audio"] = dict(ab)
-        takes = _TELEMETRY.get("takes")
-        if takes is not None:
-            out["takes"] = copy.deepcopy(takes)
-        if _SYNC_STATE is not None:
-            out["sync"] = copy.deepcopy(_SYNC_STATE)
+        mem_energy = copy.deepcopy(_TELEMETRY.get("energy")) if _TELEMETRY.get("energy") is not None else None
+        mem_target = _TELEMETRY.get("target_lufs")
+        mem_meters = dict(_TELEMETRY["meters"]) if _TELEMETRY.get("meters") is not None else None
+        mem_ab = dict(_TELEMETRY["ab_audio"]) if _TELEMETRY.get("ab_audio") is not None else None
+        mem_takes = copy.deepcopy(_TELEMETRY["takes"]) if _TELEMETRY.get("takes") is not None else None
+        mem_sync = copy.deepcopy(_SYNC_STATE) if _SYNC_STATE is not None else None
+        mem_ts = dict(_TELEMETRY_TS)
+
+    disk = _load_persisted_telemetry()
+    if isinstance(disk, dict):
+        disk_energy = _sanitize_persisted_energy(disk.get("energy"))
+        if disk_energy is not None and (
+            mem_energy is None or _field_ts(disk, "energy") > mem_ts.get("energy", -1.0)
+        ):
+            mem_energy = disk_energy
+
+        disk_target = _fnum(disk.get("target_lufs"))
+        if disk_target is not None and (
+            mem_target is None or _field_ts(disk, "target_lufs") > mem_ts.get("target_lufs", -1.0)
+        ):
+            mem_target = disk_target
+
+        disk_meters = _sanitize_persisted_meters(disk.get("meters"))
+        if disk_meters is not None and (
+            mem_meters is None or _field_ts(disk, "meters") > mem_ts.get("meters", -1.0)
+        ):
+            mem_meters = disk_meters
+
+        disk_ab = _sanitize_persisted_ab(disk.get("ab_audio"))
+        if disk_ab is not None and (
+            mem_ab is None or _field_ts(disk, "ab_audio") > mem_ts.get("ab_audio", -1.0)
+        ):
+            mem_ab = disk_ab
+
+    out: dict[str, Any] = {}
+    if mem_energy is not None:
+        out["energy"] = {**json.loads(json.dumps(mem_energy)), "target_lufs": mem_target}
+    if mem_meters is not None:
+        out["meters"] = mem_meters
+    if mem_ab is not None:
+        out["ab_audio"] = mem_ab
+    if mem_takes is not None:
+        out["takes"] = mem_takes
+    if mem_sync is not None:
+        out["sync"] = mem_sync
     return out
 
 
+def get_telemetry() -> dict[str, Any]:
+    """Alias for `latest_telemetry()` merging in-process and cross-process persisted telemetry."""
+    return latest_telemetry()
+
+
 def clear_telemetry() -> None:
-    """Forget every cached measurement, A/B pair, take and sync state."""
+    """Forget every cached measurement, A/B pair, take and sync state (and persisted telemetry when enabled)."""
     global _SYNC_STATE
     with _TELEMETRY_LOCK:
         _TELEMETRY.clear()
+        _TELEMETRY_TS.clear()
         _SYNC_STATE = None
+    if _telemetry_persistence_enabled():
+        state_store.clear_state(TELEMETRY_STATE_NAMESPACE)
 
 
 def console_tool_meta() -> dict[str, Any]:

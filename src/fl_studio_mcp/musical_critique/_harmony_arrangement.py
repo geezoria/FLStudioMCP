@@ -130,6 +130,105 @@ def _infer_key_ks(chroma_12: Any) -> tuple[int, str, float]:
     return best_root, best_scale, _clamp((best_corr + 1.0) * 0.5, 0.0, 1.0)
 
 
+def _compute_hires_bass_chroma(
+    mono_chroma: Any,
+    eff_rate: float,
+    *,
+    f_min: float = 55.0,
+    f_max: float = 180.0,
+) -> tuple[Any, Any]:
+    """High-resolution Blackman-windowed peak-picked chroma for 55–180 Hz bass notes.
+
+    Decimates to ~1.5–2.2 kHz and zero-pads to 4096 bins (~0.35–0.55 Hz/bin, >10 bins per
+    semitone at C2 = 65.41 Hz) with parabolic peak interpolation so an in-key C2 bass never
+    smears sidelobe energy into adjacent C#, while sustained out-of-key 808s stay razor-sharp.
+    """
+    import numpy as np
+    from scipy import signal
+
+    d_bass = max(1, int(eff_rate // 1500.0))
+    if d_bass > 1 and len(mono_chroma) >= d_bass * 16:
+        bass_sig = signal.resample_poly(mono_chroma, 1, d_bass)
+        bass_rate = float(eff_rate) / float(d_bass)
+    else:
+        bass_sig = mono_chroma
+        bass_rate = float(eff_rate)
+
+    n_sig = len(bass_sig)
+    if n_sig < 32 or bass_rate <= 2.2 * f_max:
+        return np.zeros((0, 12), dtype=np.float64), np.zeros(0, dtype=np.float64)
+
+    win_len = min(n_sig, max(128, int(round(bass_rate * 0.45))))
+    n_fft_bass = 4096
+    while n_fft_bass < win_len:
+        n_fft_bass *= 2
+    hop_bass = max(32, int(round(bass_rate * 0.06)))
+    window = np.blackman(win_len)
+
+    starts = list(range(0, max(1, n_sig - win_len + 1), hop_bass))
+    if not starts:
+        starts = [0]
+    n_frames = len(starts)
+    bass_chroma = np.zeros((n_frames, 12), dtype=np.float64)
+    times = np.empty(n_frames, dtype=np.float64)
+    df = bass_rate / float(n_fft_bass)
+    k_lo = max(1, int(math.floor(f_min / df)))
+    k_hi = min(n_fft_bass // 2 - 1, int(math.ceil(f_max / df)))
+
+    for fi, s0 in enumerate(starts):
+        seg = bass_sig[s0 : s0 + win_len]
+        if len(seg) < win_len:
+            seg = np.pad(seg, (0, win_len - len(seg)))
+        times[fi] = (s0 + 0.5 * win_len) / bass_rate
+        spec = np.fft.rfft(seg * window, n=n_fft_bass)
+        pwr = spec.real * spec.real + spec.imag * spec.imag
+        if k_hi <= k_lo:
+            continue
+        band_p = pwr[k_lo : k_hi + 1]
+        max_p = float(np.max(band_p)) if band_p.size else 0.0
+        if max_p <= 1e-24:
+            continue
+        thresh = 0.04 * max_p
+        # Parabolic refinement in log-magnitude around local spectral peaks in [f_min, f_max].
+        for k in range(k_lo, k_hi + 1):
+            pk = float(pwr[k])
+            if pk < thresh or pk <= float(pwr[k - 1]) or pk < float(pwr[k + 1]):
+                continue
+            lm0 = 0.5 * math.log(max(float(pwr[k - 1]), 1e-30))
+            lm1 = 0.5 * math.log(max(pk, 1e-30))
+            lm2 = 0.5 * math.log(max(float(pwr[k + 1]), 1e-30))
+            denom = lm0 - 2.0 * lm1 + lm2
+            delta = (0.5 * (lm0 - lm2) / denom) if abs(denom) > 1e-12 else 0.0
+            delta = _clamp(delta, -0.5, 0.5)
+            f_peak = (k + delta) * df
+            if not (f_min <= f_peak <= f_max):
+                continue
+            midi = 69.0 + 12.0 * math.log2(f_peak / 440.0)
+            nearest = int(round(midi))
+            dist = abs(midi - nearest)
+            if dist <= 0.35:
+                w = math.exp(-0.5 * (dist / 0.16) ** 2)
+                bass_chroma[fi, nearest % 12] += pk * w
+
+    return bass_chroma, times
+
+
+def _tolerated_modal_pcs(root: int, scale: str) -> set[int]:
+    """Return standard modal-interchange pitch classes allowed without false-positive clashes.
+
+    In minor keys, the harmonic minor raised leading tone (interval 11, e.g. E in F minor for
+    the V / V7 chord) is universally consonant. Phrygian and harmonic_minor similarly tolerate
+    their standard natural/leading-tone interchange.
+    """
+    if scale == "minor":
+        return {(root + 11) % 12}
+    if scale == "harmonic_minor":
+        return {(root + 10) % 12}
+    if scale == "phrygian":
+        return {(root + 11) % 12, (root + 2) % 12}
+    return set()
+
+
 def _empty_tonal_result(
     *,
     is_silent: bool,
@@ -203,6 +302,11 @@ def analyze_tonal_and_harmonic_clash(
         bass_frames = np.nan_to_num(power @ fb_bass.T, nan=0.0, posinf=0.0, neginf=0.0)
         lowmid_frames = np.nan_to_num(power @ fb_lowmid.T, nan=0.0, posinf=0.0, neginf=0.0)
 
+    # High-resolution 55-180 Hz Blackman peak-picked chroma prevents C2 -> C# spectral leakage.
+    bass_hires_frames, bass_hires_times = _compute_hires_bass_chroma(
+        mono_chroma, eff_rate, f_min=55.0, f_max=min(180.0, nyq * 0.90),
+    )
+
     band_mask = (freqs >= f_min) & (freqs <= f_max)
     lm_mask = (freqs >= 180.0) & (freqs <= min(450.0, nyq * 0.90))
     band_power = power[:, band_mask] if band_mask.any() else power
@@ -261,9 +365,19 @@ def analyze_tonal_and_harmonic_clash(
     use_root, use_scale, key_used = parsed_expected if parsed_expected is not None else (det_root, det_scale, detected_key)
 
     scale_pcs = {(use_root + iv) % 12 for iv in _SCALE_INTERVALS[use_scale]}
-    total_chroma_vec = np.sum(chroma_frames[active_mask], axis=0)
+    tolerated_pcs = _tolerated_modal_pcs(use_root, use_scale)
+    clash_scale_pcs = scale_pcs | tolerated_pcs
+
+    total_harm_sum = float(np.sum(harmonic_frames[active_mask]))
+    total_chroma_raw = np.sum(chroma_frames[active_mask], axis=0)
+    total_chroma_raw_sum = float(np.sum(total_chroma_raw))
+    hires_total_vec = np.sum(bass_hires_frames, axis=0) if len(bass_hires_frames) else np.zeros(12, dtype=np.float64)
+    if total_harm_sum < 0.03 * max(total_chroma_raw_sum, 1e-18) and float(np.sum(hires_total_vec)) > 1e-24:
+        total_chroma_vec = hires_total_vec
+    else:
+        total_chroma_vec = total_chroma_raw
     total_chroma_sum = float(np.sum(total_chroma_vec))
-    overall_in = float(sum(total_chroma_vec[pc] for pc in scale_pcs)) / max(total_chroma_sum, 1e-18)
+    overall_in = float(sum(total_chroma_vec[pc] for pc in clash_scale_pcs)) / max(total_chroma_sum, 1e-18)
     overall_out = _clamp(1.0 - overall_in, 0.0, 1.0)
     overall_tonality = float(np.mean(tonality[active_mask]))
 
@@ -291,6 +405,11 @@ def analyze_tonal_and_harmonic_clash(
         c_vec = np.sum(chroma_frames[w_mask], axis=0)
         h_vec = np.sum(harmonic_frames[w_mask], axis=0)
         b_vec = np.sum(bass_frames[w_mask], axis=0)
+        if len(bass_hires_times):
+            bh_mask = (bass_hires_times >= t_start) & (bass_hires_times < t_end + 1e-9)
+            b_hires_vec = np.sum(bass_hires_frames[bh_mask], axis=0) if np.any(bh_mask) else np.zeros(12, dtype=np.float64)
+        else:
+            b_hires_vec = np.zeros(12, dtype=np.float64)
         lm_w_vec = np.sum(lowmid_frames[w_mask], axis=0)
         c_sum = float(np.sum(c_vec))
         w_ton = float(np.mean(tonality[w_mask]))
@@ -323,7 +442,7 @@ def analyze_tonal_and_harmonic_clash(
         win_records.append((
             w_idx, t_start, t_end, c_vec, h_vec, lm_w_vec, w_ton,
             sustained_duty, sustained_run_sec, ew_steadiness,
-            b_vec, bass_duty, bass_run_sec, bass_ew_steadiness,
+            b_vec, b_hires_vec, bass_duty, bass_run_sec, bass_ew_steadiness,
         ))
 
     active_win_energies = [e for e in win_energies if e > 1e-16]
@@ -333,11 +452,14 @@ def analyze_tonal_and_harmonic_clash(
     issues: list[dict[str, Any]] = []
     clash_windows: list[dict[str, Any]] = []
     score = 100.0
+    b2_pc = (use_root + 1) % 12
+    iv_pc = (use_root + 5) % 12
+    b6_pc = (use_root + 8) % 12
 
     for (
         w_idx, t_start, t_end, c_vec, h_vec, _lm_w_vec, w_ton,
         sustained_duty, sustained_run_sec, ew_steadiness,
-        b_vec, bass_duty, bass_run_sec, bass_ew_steadiness,
+        b_vec, b_hires_vec, bass_duty, bass_run_sec, bass_ew_steadiness,
     ) in win_records:
         if not allow_clash_scan:
             continue
@@ -345,9 +467,15 @@ def analyze_tonal_and_harmonic_clash(
         if c_sum <= max(1e-16, 0.05 * med_win_e):
             continue
 
-        # 1. Melodic/harmonic clash check (>= 175 Hz when present; full band otherwise).
+        # 1. Melodic/harmonic clash check (>= 175 Hz when present; high-res bass chroma when bass-only).
         h_sum = float(np.sum(h_vec))
-        eval_vec, eval_sum = (h_vec, h_sum) if h_sum >= 0.03 * c_sum else (c_vec, c_sum)
+        b_hires_sum = float(np.sum(b_hires_vec))
+        if h_sum >= 0.03 * c_sum:
+            eval_vec, eval_sum = h_vec, h_sum
+        elif b_hires_sum > 1e-24:
+            eval_vec, eval_sum = b_hires_vec, b_hires_sum
+        else:
+            eval_vec, eval_sum = c_vec, c_sum
         peakiness = float(np.max(eval_vec)) / max(eval_sum / 12.0, 1e-18)
         clash_vec: Any = None
         clash_sum = 0.0
@@ -357,45 +485,69 @@ def analyze_tonal_and_harmonic_clash(
             w_ton < 0.35 or peakiness < 1.8 or sustained_run_sec < 0.15
             or ew_steadiness < 0.72 or (sustained_duty < 0.25 and sustained_run_sec < 0.25)
         ):
-            out_ratio = _clamp(1.0 - (float(sum(eval_vec[pc] for pc in scale_pcs)) / eval_sum), 0.0, 1.0)
+            out_ratio = _clamp(1.0 - (float(sum(eval_vec[pc] for pc in clash_scale_pcs)) / eval_sum), 0.0, 1.0)
             if out_ratio > 0.28:
                 clash_vec, clash_sum, clash_out_ratio = eval_vec, eval_sum, out_ratio
 
-        # 2. Dedicated sustained-bass tonal clash check (60-175 Hz): catches sustained out-of-key
-        # 808s/sub-bass even when quiet diatonic pads exist above 175 Hz, while ignoring brief
-        # pitch-sweeping kicks via pitch-class concentration & short-window persistence gates.
+        # 2. Dedicated sustained-bass tonal clash check (55-180 Hz): uses high-res Blackman
+        # peak-picked bass chroma so in-key C2 (65.4 Hz) never bleeds into C#, while sustained
+        # out-of-key 808s/sub-bass still flag cleanly.
         if clash_vec is None:
-            b_sum = float(np.sum(b_vec))
-            if b_sum >= 0.12 * c_sum and b_sum > max(1e-16, 0.05 * med_win_e):
-                b_conc = float(np.max(b_vec)) / b_sum
-                b_out_ratio = _clamp(1.0 - (float(sum(b_vec[pc] for pc in scale_pcs)) / b_sum), 0.0, 1.0)
-                b_top_out_share = max((float(b_vec[pc]) / b_sum for pc in range(12) if pc not in scale_pcs), default=0.0)
+            b_raw_sum = float(np.sum(b_vec))
+            if b_raw_sum >= 0.12 * c_sum and b_raw_sum > max(1e-16, 0.05 * med_win_e):
+                b_eval, b_eval_sum = (b_hires_vec, b_hires_sum) if b_hires_sum > 1e-24 else (b_vec, b_raw_sum)
+                b_conc = float(np.max(b_eval)) / max(b_eval_sum, 1e-24)
+                b_out_ratio = _clamp(1.0 - (float(sum(b_eval[pc] for pc in clash_scale_pcs)) / max(b_eval_sum, 1e-24)), 0.0, 1.0)
+                b_top_out_share = max((float(b_eval[pc]) / max(b_eval_sum, 1e-24) for pc in range(12) if pc not in clash_scale_pcs), default=0.0)
                 if (
                     b_conc >= 0.45 and b_out_ratio > 0.35 and b_top_out_share >= 0.30
                     and bass_ew_steadiness >= 0.80 and bass_run_sec >= 0.18
                     and (bass_duty >= 0.25 or bass_run_sec >= 0.25)
                 ):
-                    clash_vec, clash_sum, clash_out_ratio, clash_band = b_vec, b_sum, b_out_ratio, "bass"
+                    clash_vec, clash_sum, clash_out_ratio, clash_band = b_eval, b_eval_sum, b_out_ratio, "bass"
 
         if clash_vec is not None:
-            out_pcs = sorted(((float(clash_vec[pc]) / clash_sum, pc) for pc in range(12) if pc not in scale_pcs), reverse=True)
+            out_pcs = sorted(
+                ((float(clash_vec[pc]) / clash_sum, pc) for pc in range(12) if pc not in clash_scale_pcs),
+                reverse=True,
+            )
+            b2_only_phrygian = False
+            if use_scale == "minor" and out_pcs:
+                b2_share = float(clash_vec[b2_pc]) / clash_sum
+                if b2_share >= 0.75 * max(clash_out_ratio, 1e-12):
+                    tonic_share = float(clash_vec[use_root]) / clash_sum
+                    iv_share = float(clash_vec[iv_pc]) / clash_sum
+                    b6_share = float(clash_vec[b6_pc]) / clash_sum
+                    # Genuine Phrygian bII chord (e.g. Gb-Bb-Db in F minor) or clean non-clashing
+                    # Phrygian bII bass note -> fully tolerated without false clash.
+                    if tonic_share < 0.12 and (
+                        (iv_share >= 0.08 and b6_share >= 0.08)
+                        or (clash_band == "bass" and clash_out_ratio <= 0.55)
+                    ):
+                        continue
+                    # Even when bII rubs against tonic in minor, treat as Phrygian modal borrowing
+                    # rather than a false-positive "high" severity clash.
+                    b2_only_phrygian = True
+
             clashing = [_NOTE_NAMES[pc] for share, pc in out_pcs if share >= 0.08][:3]
             if not clashing and out_pcs:
                 clashing = [_NOTE_NAMES[out_pcs[0][1]]]
             bar_num = (w_idx + 1) if bpm_val is not None else None
+            sev = "medium" if b2_only_phrygian else ("high" if clash_out_ratio > 0.45 else "medium")
             clash_windows.append({
                 "bar": bar_num, "window": w_idx + 1, "start_sec": _rf(t_start, 2), "end_sec": _rf(t_end, 2),
                 "in_scale_ratio": _rf(1.0 - clash_out_ratio, 3), "out_of_scale_ratio": _rf(clash_out_ratio, 3),
-                "clashing_notes": clashing, "band": clash_band,
+                "clashing_notes": clashing, "band": clash_band, "severity": sev,
             })
-            sev = "high" if clash_out_ratio > 0.45 else "medium"
             loc_str = f"{t_start:.1f}s (bar {bar_num})" if bar_num is not None else f"{t_start:.1f}s–{t_end:.1f}s"
-            band_label = "bass (60–175 Hz) tonal clash" if clash_band == "bass" else "tonal clash"
+            band_label = "bass (55–180 Hz) tonal clash" if clash_band == "bass" else "tonal clash"
+            phrygian_note = " (possible Phrygian bII borrowing)" if b2_only_phrygian else ""
             issues.append({
                 "severity": sev, "category": "tonal_clash",
                 "message": (
                     f"Out-of-key {band_label} at {loc_str} vs {key_used}: "
-                    f"{clash_out_ratio * 100:.0f}% out-of-scale energy (prominent non-scale note(s): {', '.join(clashing)})."
+                    f"{clash_out_ratio * 100:.0f}% out-of-scale energy "
+                    f"(prominent non-scale note(s): {', '.join(clashing)}){phrygian_note}."
                 ),
                 "bar": bar_num, "time_sec": _rf(t_start, 2),
                 "metric": {
@@ -405,8 +557,9 @@ def analyze_tonal_and_harmonic_clash(
             })
 
     if clash_windows:
-        high_clashes = sum(1 for c in clash_windows if c["out_of_scale_ratio"] > 0.45)
-        score -= min(55.0, high_clashes * 22.0 + (len(clash_windows) - high_clashes) * 12.0)
+        high_clashes = sum(1 for c in clash_windows if c.get("severity") == "high")
+        med_clashes = len(clash_windows) - high_clashes
+        score -= min(55.0, high_clashes * 22.0 + med_clashes * 10.0)
 
     # Low-mid harmonic mud: measure simultaneous per-window chroma entropy in 180-450 Hz
     # so normal multi-bar diatonic chord progressions don't accumulate false whole-song entropy.
@@ -450,6 +603,7 @@ def analyze_tonal_and_harmonic_clash(
         "silent": False, "too_short": False, "duration_sec": _rf(duration_sec, 3),
         "detected_key": detected_key, "expected_key": parsed_expected[2] if parsed_expected else None,
         "key_used": key_used, "key_confidence": _rf(det_conf, 3),
+        "tolerated_borrowed_notes": sorted(_NOTE_NAMES[pc] for pc in tolerated_pcs),
         "overall_in_scale_ratio": _rf(overall_in, 3), "overall_out_of_scale_ratio": _rf(overall_out, 3),
         "overall_tonality": _rf(overall_tonality, 3), "low_mid_chroma_entropy": _rf(lm_entropy, 3),
         "clash_windows": clash_windows, "chroma_profile": chroma_profile,
@@ -468,7 +622,7 @@ def analyze_arrangement_and_impact(
     *,
     bpm: float | None = None,
 ) -> dict[str, Any]:
-    """Compute bar-level energy, sub-energy, and centroid trajectories for drop impact & static-loop fatigue."""
+    """Compute bar-level energy, sub-energy, pre-drop cutout, and centroid trajectories for honest drop & dynamics scoring."""
     import numpy as np
 
     pkg = _pkg()
@@ -481,7 +635,9 @@ def analyze_arrangement_and_impact(
             "duration_sec": _rf(duration_sec, 3), "bar_sec": _rf(4.0 * 60.0 / bpm_val, 3) if bpm_val else 2.0,
             "bar_count": 0, "bars": [], "dynamic_range_db": 0.0,
             "drop_impact_db": 0.0, "drop_bar": None, "drop_time_sec": None,
-            "drop_sub_entry_db": 0.0, "drop_brightness_change_hz": 0.0,
+            "drop_sub_entry_db": 0.0, "drop_cutout_db": 0.0,
+            "drop_fused_impact_db": 0.0, "drop_brightness_change_hz": 0.0,
+            "drop_quieter_than_build": False,
             "has_strong_drop": False, "static_run_bars": 0,
             "score": 0.0 if is_silent else 50.0, "issues": [],
         }
@@ -493,6 +649,10 @@ def analyze_arrangement_and_impact(
         n_bars += 1
 
     bars: list[dict[str, Any]] = []
+    bar_meta: list[dict[str, float]] = []
+    cut_win = max(16, int(round(0.12 * rate)))
+    cut_hop = max(8, int(round(0.04 * rate)))
+
     for idx in range(n_bars):
         t0, t1 = idx * bar_sec, min(duration_sec, (idx + 1) * bar_sec)
         s0, s1 = max(0, int(round(t0 * rate))), min(len(mono), int(round(t1 * rate)))
@@ -502,6 +662,25 @@ def analyze_arrangement_and_impact(
         p, sub_p = float(np.mean(seg * seg)), float(np.mean(sub_seg * sub_seg))
         rms_db = _clamp(10.0 * math.log10(max(p, 1e-18)), -90.0, 6.0)
         sub_db = _clamp(10.0 * math.log10(max(sub_p, 1e-18)), -90.0, 6.0)
+
+        # Sub-bar envelope metrics for pre-drop silence cutout detection (e.g. 1-beat or 1/2-beat drop-out).
+        n_seg = len(seg)
+        body_end = max(1, int(round(0.65 * n_seg)))
+        body_p = float(np.mean(seg[:body_end] ** 2))
+        body_rms_db = _clamp(10.0 * math.log10(max(body_p, 1e-18)), -90.0, 6.0)
+        tail_start = max(0, int(round(0.60 * n_seg)))
+        tail_seg = seg[tail_start:]
+        if len(tail_seg) >= cut_win:
+            min_tail_p = min(
+                float(np.mean(tail_seg[k : k + cut_win] ** 2))
+                for k in range(0, len(tail_seg) - cut_win + 1, cut_hop)
+            )
+            tail_min_rms_db = _clamp(10.0 * math.log10(max(min_tail_p, 1e-18)), -90.0, 6.0)
+        elif len(tail_seg) > 0:
+            tail_min_rms_db = _clamp(10.0 * math.log10(max(float(np.mean(tail_seg ** 2)), 1e-18)), -90.0, 6.0)
+        else:
+            tail_min_rms_db = rms_db
+        cutout_dip_db = max(0.0, max(body_rms_db, -60.0) - max(tail_min_rms_db, -90.0)) if body_rms_db > -50.0 else 0.0
 
         centroid_hz = 0.0
         if p > 1e-16 and len(seg) >= 32:
@@ -519,26 +698,76 @@ def analyze_arrangement_and_impact(
 
         bars.append({
             "bar": idx + 1, "start_sec": _rf(t0, 2), "end_sec": _rf(t1, 2),
-            "rms_db": _rf(rms_db, 2), "sub_db": _rf(sub_db, 2), "centroid_hz": _rf(centroid_hz, 1),
+            "rms_db": _rf(rms_db, 2), "sub_db": _rf(sub_db, 2),
+            "centroid_hz": _rf(centroid_hz, 1), "cutout_dip_db": _rf(cutout_dip_db, 2),
         })
+        bar_meta.append({"body_rms_db": body_rms_db, "cutout_dip_db": cutout_dip_db})
 
     active_bars = [b for b in bars if b["rms_db"] > -65.0]
     dynamic_range_db = (max(b["rms_db"] for b in active_bars) - min(b["rms_db"] for b in active_bars)) if active_bars else 0.0
 
+    # Fused drop detection: combines broadband RMS jump + audible sub-band entry + pre-drop silence cutout.
     drop_impact_db, drop_bar, drop_time_sec = 0.0, None, None
-    drop_sub_entry_db = drop_brightness_change_hz = 0.0
-    for prev_b, next_b in zip(bars, bars[1:]):
+    drop_sub_entry_db = drop_cutout_db = drop_fused_impact_db = drop_brightness_change_hz = 0.0
+    best_fused = -1e9
+    for idx_t, (prev_b, next_b) in enumerate(zip(bars, bars[1:])):
         if next_b["rms_db"] <= -55.0:
             continue
-        jump = max(next_b["rms_db"], -60.0) - max(prev_b["rms_db"], -60.0)
-        if jump > drop_impact_db:
-            drop_impact_db = jump
+        prev_meta = bar_meta[idx_t]
+        rms_jump = max(next_b["rms_db"], -60.0) - max(prev_b["rms_db"], -60.0)
+        sub_jump = max(next_b["sub_db"], -60.0) - max(prev_b["sub_db"], -60.0)
+        cutout_db = prev_meta["cutout_dip_db"]
+
+        audible_sub = next_b["sub_db"] > -42.0 and next_b["sub_db"] >= next_b["rms_db"] - 20.0
+        sub_contrib = (0.60 * max(0.0, sub_jump)) if audible_sub else 0.0
+        cutout_contrib = (
+            0.35 * max(0.0, cutout_db - 6.0)
+            if (cutout_db >= 10.0 and next_b["rms_db"] >= prev_meta["body_rms_db"] - 4.0)
+            else 0.0
+        )
+        if rms_jump >= -2.5:
+            fused = rms_jump + sub_contrib + cutout_contrib
+        else:
+            fused = rms_jump + 0.20 * sub_contrib + 0.15 * cutout_contrib
+
+        if fused > best_fused and fused > 0.0:
+            best_fused = fused
+            drop_fused_impact_db = fused
+            drop_impact_db = rms_jump
             drop_bar = int(next_b["bar"])
             drop_time_sec = float(next_b["start_sec"])
-            drop_sub_entry_db = max(next_b["sub_db"], -60.0) - max(prev_b["sub_db"], -60.0)
+            drop_sub_entry_db = sub_jump
+            drop_cutout_db = cutout_db
             drop_brightness_change_hz = next_b["centroid_hz"] - prev_b["centroid_hz"]
 
-    has_strong_drop = drop_impact_db >= 4.0 or (drop_impact_db >= 3.0 and drop_sub_entry_db >= 4.0)
+    # Detect anti-climactic drops where the post-build section is noticeably quieter than the build-up.
+    drop_quieter_than_build = False
+    build_to_drop_delta_db = 0.0
+    if len(active_bars) >= 4:
+        peak_idx = max(range(len(bars)), key=lambda i: bars[i]["rms_db"])
+        after_peak = [b for b in bars[peak_idx + 1 :] if b["rms_db"] > -45.0]
+        if len(after_peak) >= 2:
+            post_median = float(np.median([b["rms_db"] for b in after_peak]))
+            post_max = max(b["rms_db"] for b in after_peak)
+            deficit = bars[peak_idx]["rms_db"] - post_median
+            if deficit >= 2.0 and post_max <= bars[peak_idx]["rms_db"] - 1.5:
+                drop_quieter_than_build = True
+                build_to_drop_delta_db = -deficit
+
+    if not drop_quieter_than_build and drop_bar is not None and drop_bar >= 2:
+        d_idx = drop_bar - 1
+        prev_body = bar_meta[d_idx - 1]["body_rms_db"]
+        if bars[d_idx]["rms_db"] < prev_body - 2.0:
+            drop_quieter_than_build = True
+            build_to_drop_delta_db = bars[d_idx]["rms_db"] - prev_body
+
+    has_strong_drop = (not drop_quieter_than_build) and (
+        drop_impact_db >= 4.0
+        or (drop_impact_db >= 2.0 and drop_sub_entry_db >= 4.0)
+        or (drop_sub_entry_db >= 8.0 and drop_impact_db >= -1.5)
+        or (drop_cutout_db >= 12.0 and drop_sub_entry_db >= 4.0 and drop_impact_db >= -1.5)
+        or (drop_cutout_db >= 18.0 and drop_impact_db >= 0.5)
+    )
 
     best_run_len = best_run_start = 0
     best_run_dr = best_run_cv = 0.0
@@ -585,8 +814,25 @@ def analyze_arrangement_and_impact(
                 "centroid_variation_ratio": _rf(best_run_cv, 3),
             },
         })
-    elif len(bars) >= 6 and dynamic_range_db < 1.5 and not has_strong_drop:
-        score -= 12.0
+
+    if drop_quieter_than_build:
+        sev = "high" if abs(build_to_drop_delta_db) >= 4.0 else "medium"
+        score -= min(32.0, 16.0 + abs(build_to_drop_delta_db) * 3.0)
+        issues.append({
+            "severity": sev, "category": "weak_drop_impact",
+            "message": (
+                f"Drop lands quieter than the build-up ({build_to_drop_delta_db:+.1f} dB energy shift): "
+                f"automate build-up volume/high-pass down by 2–4 dB so the drop hits harder."
+            ),
+            "bar": drop_bar, "time_sec": _rf(drop_time_sec or 0.0, 2),
+            "metric": {
+                "build_to_drop_delta_db": _rf(build_to_drop_delta_db, 2),
+                "drop_impact_db": _rf(drop_impact_db, 2),
+                "drop_sub_entry_db": _rf(drop_sub_entry_db, 2),
+            },
+        })
+    elif len(bars) >= 4 and not has_strong_drop:
+        score -= 14.0 if dynamic_range_db < 2.5 else 10.0
 
     return {
         "silent": False, "too_short": False, "duration_sec": _rf(duration_sec, 3),
@@ -594,7 +840,10 @@ def analyze_arrangement_and_impact(
         "dynamic_range_db": _rf(dynamic_range_db, 2), "drop_impact_db": _rf(drop_impact_db, 2),
         "drop_bar": drop_bar, "drop_time_sec": _r(drop_time_sec, 2),
         "drop_sub_entry_db": _rf(drop_sub_entry_db, 2),
+        "drop_cutout_db": _rf(drop_cutout_db, 2),
+        "drop_fused_impact_db": _rf(drop_fused_impact_db, 2),
         "drop_brightness_change_hz": _rf(drop_brightness_change_hz, 1),
+        "drop_quieter_than_build": bool(drop_quieter_than_build),
         "has_strong_drop": bool(has_strong_drop), "static_run_bars": int(best_run_len),
         "score": _rf(_clamp(score, 0.0, 100.0), 1), "issues": issues,
     }

@@ -3035,3 +3035,387 @@ test("31. [M5] fallbackPeaks bounds hashing to first 1024 chars so huge non-WAV 
   assert.equal(bars1.length, 96);
   assert.deepEqual(bars1, bars2, "bytes beyond 1024 chars must not affect fallbackPeaks hash");
 });
+
+// ---------------------------------------------------------------------------
+// 32-39. Console 3.0 Live Transport Play/Stop/Save & Armed FL Undo Tests
+// ---------------------------------------------------------------------------
+
+test("32. Standalone HTTP Play, Stop, and Save buttons dispatch POST /api/action and update transport UI", async (t) => {
+  const requests = [];
+  let playing = false;
+  const env = createConsoleSandbox({
+    initialState: {
+      project: { name: "Live Set", bpm: 174 },
+      transport: { playing: false, recording: false },
+    },
+    standaloneApi: { baseUrl: "", token: "tok-transport", pollMs: 0, sse: false },
+    fetchImpl: async (url, opts) => {
+      const body = opts && opts.body ? JSON.parse(opts.body) : null;
+      requests.push({ url, method: opts && opts.method, token: opts && opts.headers && opts.headers["X-FLMCP-Token"], body });
+      if (body && body.name === "transport_play") {
+        playing = !playing;
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              ok: true,
+              result: { is_playing: playing },
+              state: {
+                resource_uri: CONSOLE_URI,
+                transport: { playing, recording: false, bar: 2, time_str: "00:02.7" },
+              },
+            };
+          },
+        };
+      }
+      if (body && body.name === "transport_stop") {
+        playing = false;
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              ok: true,
+              result: { stopped: true },
+              state: {
+                resource_uri: CONSOLE_URI,
+                transport: { playing: false, recording: false, bar: 1 },
+              },
+            };
+          },
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            ok: true,
+            result: { ok: true },
+            state: { resource_uri: CONSOLE_URI, transport: { playing, recording: false } },
+          };
+        },
+      };
+    },
+  });
+  t.after(() => env.cleanup());
+
+  const playBtn = env.el("btn-transport-play");
+  const stopBtn = env.el("btn-transport-stop");
+  const saveBtn = env.el("btn-project-save");
+
+  assert.equal(playBtn.textContent, "Play");
+  assert.equal(playBtn.getAttribute("aria-pressed"), "false");
+
+  // 1. Click Play -> POST /api/action transport_play -> button switches to Pause + pressed
+  playBtn.click();
+  await tick();
+  assert.equal(requests[0].url, "/api/action");
+  assert.equal(requests[0].token, "tok-transport");
+  assert.deepEqual(requests[0].body, { name: "transport_play", arguments: {} });
+  assert.equal(playBtn.textContent, "Pause");
+  assert.equal(playBtn.getAttribute("aria-pressed"), "true");
+  assert.ok(playBtn.classList.contains("on"));
+  assert.equal(env.el("transport-badge").textContent, "PLAYING");
+  assert.equal(env.el("transport-pos").textContent, "00:02.7");
+  assert.equal(env.el("toast").textContent, "Playback started");
+
+  // 2. Click Stop -> POST /api/action transport_stop -> resets to Play + STOPPED
+  stopBtn.click();
+  await tick();
+  assert.deepEqual(requests[1].body, { name: "transport_stop", arguments: {} });
+  assert.equal(playBtn.textContent, "Play");
+  assert.equal(playBtn.getAttribute("aria-pressed"), "false");
+  assert.equal(playBtn.classList.contains("on"), false);
+  assert.equal(env.el("transport-badge").textContent, "STOPPED");
+  assert.equal(env.el("toast").textContent, "Playback stopped");
+
+  // 3. Click Save -> POST /api/action project_save
+  saveBtn.click();
+  await tick();
+  assert.deepEqual(requests[2].body, { name: "project_save", arguments: {} });
+  assert.equal(env.el("toast").textContent, "Project saved");
+});
+
+test("33. MCP Apps iframe Play, Stop, and Save dispatch both flat tools and compact routers", async (t) => {
+  // 33a. Flat iframe mode
+  const flatEnv = createConsoleSandbox({
+    initialState: {
+      project: { name: "IframeFlat", path: "/studio/Flat.flp" },
+      tools: DEFAULT_TOOLS,
+      tool_actions: {},
+    },
+    onToolCall(params) {
+      if (params.name === "transport_play") return { structuredContent: { is_playing: true } };
+      if (params.name === "transport_stop") return { structuredContent: { stopped: true } };
+      if (params.name === "project_save") return { structuredContent: { ok: true } };
+      return { structuredContent: { resource_uri: CONSOLE_URI, transport: { playing: true } } };
+    },
+  });
+  t.after(() => flatEnv.cleanup());
+  await tick();
+
+  flatEnv.el("btn-transport-play").click();
+  await tick();
+  flatEnv.el("btn-transport-stop").click();
+  await tick();
+  flatEnv.el("btn-project-save").click();
+  await tick();
+
+  const flatCalls = flatEnv.toolCalls();
+  assert.deepEqual(flatCalls[0], { name: "transport_play", arguments: {} });
+  assert.equal(flatCalls[1].name, "fl_session_console", "Play should quietly refresh iframe state");
+  assert.deepEqual(flatCalls[2], { name: "transport_stop", arguments: {} });
+  assert.equal(flatCalls[3].name, "fl_session_console", "Stop should quietly refresh iframe state");
+  assert.deepEqual(flatCalls[4], { name: "project_save", arguments: {} });
+
+  // 33b. Compact iframe mode (fl_transport play/stop + fl_project save)
+  const compactEnv = createConsoleSandbox({
+    initialState: {
+      project: { name: "IframeCompact", path: "/studio/Compact.flp" },
+      tools: { refresh: "fl_project", diff: "fl_flp", rollback: "fl_flp", morph: "fl_plugins", checkpoint_rollback: "fl_project" },
+      tool_actions: { refresh: "session_console", diff: "version_diff", rollback: "version_rollback", morph: "patch_morph", checkpoint_rollback: "rollback" },
+    },
+    onToolCall(params) {
+      if (params.name === "fl_transport" && params.arguments.action === "play") return { structuredContent: { is_playing: true } };
+      if (params.name === "fl_transport" && params.arguments.action === "stop") return { structuredContent: { stopped: true } };
+      if (params.name === "fl_project" && params.arguments.action === "save") return { structuredContent: { ok: true } };
+      return { structuredContent: { resource_uri: CONSOLE_URI, transport: { playing: true } } };
+    },
+  });
+  t.after(() => compactEnv.cleanup());
+  await tick();
+
+  compactEnv.el("btn-transport-play").click();
+  await tick();
+  compactEnv.el("btn-transport-stop").click();
+  await tick();
+  compactEnv.el("btn-project-save").click();
+  await tick();
+
+  const compactCalls = compactEnv.toolCalls();
+  assert.deepEqual(compactCalls[0], { name: "fl_transport", arguments: { action: "play", args: {} } });
+  assert.deepEqual(compactCalls[1], { name: "fl_project", arguments: { action: "session_console", args: { project_path: "/studio/Compact.flp" } } });
+  assert.deepEqual(compactCalls[2], { name: "fl_transport", arguments: { action: "stop", args: {} } });
+  assert.deepEqual(compactCalls[4], { name: "fl_project", arguments: { action: "save", args: {} } });
+});
+
+test("34. Two-click armed FL Undo labels 'Confirm FL Undo' and sends allow_global_undo: true for fl_undo entries", async (t) => {
+  const env = createConsoleSandbox({
+    initialState: {
+      project: { name: "Undo Test" },
+      tools: DEFAULT_TOOLS,
+      journal: [
+        { id: 5, time: "12:05", tool: "piano_roll_add_notes", summary: "Added 16 notes", ok: true, strategy: "fl_undo", rolled_back: false },
+        { id: 4, time: "12:04", tool: "mixer_set_volume_db", summary: "Kick -1 dB", ok: true, strategy: "inverse", rolled_back: false },
+      ],
+    },
+    onToolCall() {
+      return { structuredContent: { ok: true, count: 1 } };
+    },
+  });
+  t.after(() => env.cleanup());
+  await tick();
+
+  const undoBtn = env.el("checkpoint");
+  assert.equal(undoBtn.textContent, "Undo Last Action");
+
+  // First click arms with explicit "Confirm FL Undo" label and sends zero calls.
+  undoBtn.click();
+  assert.equal(undoBtn.textContent, "Confirm FL Undo");
+  assert.equal(undoBtn.getAttribute("aria-label"), "Confirm FL Undo");
+  assert.ok(undoBtn.classList.contains("armed"));
+  assert.equal(env.toolCalls().length, 0);
+
+  // Second click confirms and passes allow_global_undo: true!
+  undoBtn.click();
+  await tick();
+  assert.deepEqual(env.toolCalls()[0], {
+    name: "fl_rollback",
+    arguments: { steps: 1, dry_run: false, allow_global_undo: true },
+  });
+  assert.equal(undoBtn.textContent, "Undo Last Action");
+  assert.equal(undoBtn.classList.contains("armed"), false);
+});
+
+test("35. Armed FL Undo detects summary fallback, skips rolled-back/noop entries, and keeps inverse/checkpoint scoped", async (t) => {
+  // 35a. Top rolled-back entry & noop skipped; next active entry has summary mentioning project.undo (MCP Apps iframe).
+  const envFallback = createConsoleSandbox({
+    initialState: {
+      project: { name: "FallbackUndo" },
+      tools: DEFAULT_TOOLS,
+      journal: [
+        { id: 9, time: "12:09", tool: "mixer_set_volume_db", summary: "Kick -1 dB (rolled back)", ok: true },
+        { id: 8, time: "12:08", tool: "audio_build_kit", summary: "Kit preview", ok: true, strategy: "noop" },
+        { id: 7, time: "12:07", tool: "channel_set_step_sequence", summary: "Reverts via FL Studio's native undo stack (`project.undo`).", ok: true },
+      ],
+    },
+  });
+  t.after(() => envFallback.cleanup());
+  await tick();
+
+  envFallback.el("checkpoint").click();
+  assert.equal(envFallback.el("checkpoint").textContent, "Confirm FL Undo");
+  envFallback.el("checkpoint").click();
+  await tick();
+  assert.deepEqual(envFallback.toolCalls()[0], {
+    name: "fl_rollback",
+    arguments: { steps: 1, dry_run: false, allow_global_undo: true },
+  });
+
+  // 35b. Top active entry is scoped `inverse` -> regular "Confirm?" without allow_global_undo!
+  const envScoped = createConsoleSandbox({
+    initialState: {
+      project: { name: "ScopedUndo" },
+      tools: DEFAULT_TOOLS,
+      journal: [
+        { id: 10, time: "12:10", tool: "transport_set_tempo", summary: "128 -> 140", ok: true, strategy: "inverse", rolled_back: false },
+        { id: 9, time: "12:09", tool: "piano_roll_add_notes", summary: "Added notes", ok: true, strategy: "fl_undo", rolled_back: false },
+      ],
+    },
+  });
+  t.after(() => envScoped.cleanup());
+  await tick();
+
+  envScoped.el("checkpoint").click();
+  assert.equal(envScoped.el("checkpoint").textContent, "Confirm?");
+  envScoped.el("checkpoint").click();
+  await tick();
+  assert.deepEqual(envScoped.toolCalls()[0], {
+    name: "fl_rollback",
+    arguments: { steps: 1, dry_run: false },
+  });
+});
+
+test("36. Armed FL Undo over standalone HTTP posts allow_global_undo: true and Escape disarms cleanly", async (t) => {
+  const postedBodies = [];
+  const env = createConsoleSandbox({
+    initialState: {
+      project: { name: "HttpUndo" },
+      tools: DEFAULT_TOOLS,
+      journal: [
+        { id: 3, time: "12:03", tool: "pattern_clear", summary: "Cleared pattern", ok: true, strategy: "fl_undo", rolled_back: false },
+      ],
+    },
+    standaloneApi: { baseUrl: "", token: "tok-undo", pollMs: 0, sse: false },
+    fetchImpl: async (_url, opts) => {
+      postedBodies.push(JSON.parse(opts.body));
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            ok: true,
+            result: { ok: true, count: 1 },
+            state: {
+              resource_uri: CONSOLE_URI,
+              journal: [
+                { id: 3, time: "12:03", tool: "pattern_clear", summary: "Cleared pattern (rolled back)", ok: true, strategy: "fl_undo", rolled_back: true },
+              ],
+            },
+          };
+        },
+      };
+    },
+  });
+  t.after(() => env.cleanup());
+
+  const undoBtn = env.el("checkpoint");
+  // Arm then cancel with Escape -> zero HTTP requests
+  undoBtn.click();
+  assert.equal(undoBtn.textContent, "Confirm FL Undo");
+  env.key("Escape");
+  assert.equal(undoBtn.textContent, "Undo Last Action");
+  assert.equal(postedBodies.length, 0);
+
+  // Re-arm and confirm -> POST /api/action with allow_global_undo: true
+  undoBtn.click();
+  undoBtn.click();
+  await tick();
+  assert.deepEqual(postedBodies, [
+    { name: "fl_rollback", arguments: { steps: 1, dry_run: false, allow_global_undo: true } },
+  ]);
+  assert.equal(env.el("toast").textContent, "FL Undo done");
+});
+
+test("37. Transport controls lock while busy and report offline bridge errors cleanly", async (t) => {
+  let resolveFetch;
+  const env = createConsoleSandbox({
+    initialState: { project: { name: "BusyLock" } },
+    standaloneApi: { baseUrl: "", token: "tok-busy", pollMs: 0, sse: false },
+    fetchImpl: () => new Promise((resolve) => { resolveFetch = resolve; }),
+  });
+  t.after(() => env.cleanup());
+
+  env.el("btn-transport-play").click();
+  // While in-flight, all transport & session controls are disabled.
+  assert.equal(env.el("btn-transport-play").disabled, true);
+  assert.equal(env.el("btn-transport-stop").disabled, true);
+  assert.equal(env.el("btn-project-save").disabled, true);
+  assert.equal(env.el("refresh").disabled, true);
+
+  resolveFetch({
+    ok: false,
+    status: 400,
+    async json() {
+      return { ok: false, error: "bridge unavailable: FL Studio not running" };
+    },
+  });
+  await tick();
+
+  assert.equal(env.el("btn-transport-play").disabled, false);
+  assert.equal(env.el("btn-transport-stop").disabled, false);
+  assert.equal(env.el("btn-project-save").disabled, false);
+  assert.ok(env.el("toast").classList.contains("err"));
+  assert.ok(env.el("toast").textContent.includes("bridge unavailable"));
+});
+
+test("38. Responsive transport strip meets touch-friendly >= 32px tap target & accessibility invariants", async (t) => {
+  // CSS asserts >= 32px desktop and >= 36px mobile touch targets on .transport-btn
+  const minHeightMatches = Array.from(CSS_SOURCE.matchAll(/\.transport-btn\b[^}]*min-height\s*:\s*(\d+)px/g)).map((m) => Number(m[1]));
+  assert.ok(minHeightMatches.length >= 2, `expected desktop and mobile .transport-btn min-height rules, got ${JSON.stringify(minHeightMatches)}`);
+  assert.ok(minHeightMatches.every((px) => px >= 32), `all transport button tap heights must be >= 32px: ${JSON.stringify(minHeightMatches)}`);
+  assert.ok(/@media\s*\(max-width:\s*640px\)[^\n]*\.transport-btn\b[^\n]*min-height\s*:\s*36px/.test(CSS_SOURCE));
+
+  // HTML structure has role="group" and accessible labels for Play, Stop, Save
+  assert.ok(HTML_SOURCE.includes('class="transport-controls" role="group"'));
+  const env = createConsoleSandbox({ initialState: { project: { name: "TouchCheck" } } });
+  t.after(() => env.cleanup());
+  for (const id of ["btn-transport-play", "btn-transport-stop", "btn-project-save"]) {
+    const btn = env.el(id);
+    assert.equal(btn.tag, "button");
+    assert.equal(btn.getAttribute("type"), "button");
+    assert.ok(btn.getAttribute("aria-label"), `${id} must have aria-label`);
+  }
+});
+
+test("39. Live SSE state frames update Play/Pause toggle, bar/time readout, and L/R Master peaks together", async (t) => {
+  const { MockEventSource, instances } = createMockEventSourceFactory();
+  const env = createConsoleSandbox({
+    initialState: { project: { name: "LiveSSE" } },
+    standaloneApi: { baseUrl: "", token: "tok-live-sse", sseCookieAuth: true },
+    eventSourceClass: MockEventSource,
+  });
+  t.after(() => env.cleanup());
+
+  instances[0].emit("open");
+  instances[0].emit("state", {
+    data: JSON.stringify({
+      resource_uri: CONSOLE_URI,
+      bridge: { connected: true, status: "online" },
+      transport: { playing: true, recording: false, bar: 17, time_str: "00:32.0" },
+      meters: { peak_l: -4.2, peak_r: -0.6, lufs_integrated: -9.1, true_peak_db: -0.6 },
+    }),
+  });
+
+  assert.equal(env.el("conn-mode").textContent, "LIVE SSE");
+  assert.equal(env.el("btn-transport-play").textContent, "Pause");
+  assert.equal(env.el("btn-transport-play").getAttribute("aria-pressed"), "true");
+  assert.equal(env.el("transport-badge").textContent, "PLAYING");
+  assert.equal(env.el("transport-pos").textContent, "00:32.0");
+  assert.equal(env.el("meter-peak-l-val").textContent, "-4.2 dB");
+  assert.equal(env.el("meter-peak-l").style.background, "var(--warn)");
+  assert.equal(env.el("meter-peak-r-val").textContent, "-0.6 dB");
+  assert.equal(env.el("meter-peak-r").style.background, "var(--bad)");
+});

@@ -82,19 +82,100 @@ _ENHARMONIC: dict[str, str] = {
 }
 
 _CATEGORY_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("808", ("808", "sub_bass", "subbass", "reese")),
-    ("kick", ("kick", "bd", "bassdrum", "kik")),
-    ("snare", ("snare", "snr", "sd", "rimshot", "rim")),
-    ("clap", ("clap", "clp", "snap")),
-    ("hat", ("hihat", "hi-hat", "hi_hat", "hat", "hh", "chh", "ohh", "cymbal", "ride", "crash", "shaker")),
-    ("perc", ("perc", "tom", "conga", "bongo", "cowbell", "clave", "woodblock", "tamb")),
-    ("loop", ("loop", "break", "brk", "top_loop", "drumloop", "groove", "amen")),
-    ("vox", ("vox", "vocal", "acapella", "chant", "choir", "voice")),
-    ("pad", ("pad", "atmo", "ambient", "texture", "drone", "strings")),
+    ("loop", ("loop", "loops", "break", "breaks", "brk", "top_loop", "drumloop", "groove", "amen")),
+    ("hat", ("hihat", "hi-hat", "hi_hat", "hats", "hat", "hh", "chh", "ohh", "ch", "oh", "cymbal", "cymbals", "ride", "crash", "shaker")),
+    ("snare", ("snare", "snares", "snr", "sd", "rimshot", "rim")),
+    ("clap", ("clap", "claps", "clp", "snap")),
+    ("kick", ("kick", "kicks", "bd", "bassdrum", "kik")),
+    ("perc", ("perc", "percs", "tom", "toms", "conga", "bongo", "cowbell", "clave", "woodblock", "tamb", "maraca")),
+    ("808", ("808", "808s", "sub_bass", "subbass", "reese")),
+    ("vox", ("vox", "vocal", "vocals", "acapella", "chant", "choir", "voice")),
+    ("pad", ("pad", "pads", "atmo", "ambient", "texture", "drone", "strings")),
     ("bass", ("bass", "sub")),
-    ("synth", ("synth", "lead", "pluck", "arp", "keys", "piano", "chord", "stab", "bell", "mallet", "guitar", "brass", "rhodes")),
-    ("fx", ("fx", "riser", "sweep", "impact", "downlifter", "uplifter", "foley", "noise", "transition", "whoosh")),
+    ("synth", ("synth", "synths", "lead", "leads", "pluck", "arp", "keys", "piano", "chord", "stab", "bell", "mallet", "guitar", "brass", "rhodes")),
+    ("fx", ("fx", "sfx", "riser", "sweep", "impact", "downlifter", "uplifter", "foley", "noise", "transition", "whoosh")),
 )
+
+_CATEGORY_ALIASES: dict[str, str] = {
+    "hihat": "hat",
+    "hi-hat": "hat",
+    "hi_hat": "hat",
+    "hats": "hat",
+    "hh": "hat",
+    "chh": "hat",
+    "ohh": "hat",
+    "ch": "hat",
+    "oh": "hat",
+    "cymbal": "hat",
+    "cymbals": "hat",
+    "crash": "hat",
+    "ride": "hat",
+    "shaker": "hat",
+    "kicks": "kick",
+    "bd": "kick",
+    "bassdrum": "kick",
+    "snares": "snare",
+    "snr": "snare",
+    "sd": "snare",
+    "rim": "snare",
+    "rimshot": "snare",
+    "claps": "clap",
+    "clp": "clap",
+    "808s": "808",
+    "sub_bass": "808",
+    "subbass": "808",
+    "percs": "perc",
+    "percussion": "perc",
+    "loops": "loop",
+    "breaks": "loop",
+    "vocal": "vox",
+    "vocals": "vox",
+    "voice": "vox",
+    "pads": "pad",
+    "synths": "synth",
+    "lead": "synth",
+    "leads": "synth",
+    "keys": "synth",
+    "piano": "synth",
+    "sfx": "fx",
+}
+
+
+def _normalize_category(category: str | None) -> str | None:
+    if category is None:
+        return None
+    norm = category.strip().lower()
+    if not norm:
+        return None
+    return _CATEGORY_ALIASES.get(norm, norm)
+
+
+def _split_filename_tokens(text: str) -> set[str]:
+    """Extract lowercase alphanumeric tokens plus camelCase & letter/digit sub-tokens."""
+    # Insert boundary before camelCase capitals (e.g. 'OpenHat01' -> 'Open Hat01')
+    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", text)
+    lowered = spaced.lower()
+    tokens = set(re.findall(r"[a-z0-9#]+", lowered))
+    # Also split alpha/digit junctions so 'Hat01' -> {'hat01', 'hat', '01'} and '808CH' -> {'808ch', '808', 'ch'}.
+    for tok in list(tokens):
+        for part in re.findall(r"[a-z]+|[0-9]+", tok):
+            if part:
+                tokens.add(part)
+    # Preserve hyphenated / underscored multi-word descriptors like 'hi-hat', 'hi_hat', 'sub_bass'.
+    for compound in re.findall(r"[a-z0-9]+[-_][a-z0-9]+", lowered):
+        tokens.add(compound)
+    return tokens
+
+
+def _match_category_rules(text: str, token_set: set[str]) -> str | None:
+    lowered = text.lower()
+    for cat, words in _CATEGORY_RULES:
+        for w in words:
+            if w in token_set:
+                return cat
+            if len(w) >= 4 and w in lowered:
+                return cat
+    return None
 
 _BPM_RE = re.compile(r"(?:^|[_\-\s(\[])(?P<bpm>\d{2,3})(?:\s*bpm|bpm)(?:$|[_\-\s)\].])", re.IGNORECASE)
 _BPM_LOOSE_RE = re.compile(r"(?:^|[_\-\s])(?P<bpm>(?:7\d|8\d|9\d|1\d\d|200))(?:$|[_\-\s.])")
@@ -123,15 +204,16 @@ _ACRONYM_SKIP = frozenset({"FM", "AM", "GM", "DB", "FX", "EQ", "BPM", "DM", "EM"
 def _parse_filename_hints(path: Path) -> dict[str, Any]:
     stem = path.stem
     parent = path.parent.name
-    tokens = re.findall(r"[a-z0-9#]+", f"{parent} {stem}".lower())
-    token_set = set(tokens)
-    joined = f"{parent} {stem}".lower()
+    stem_tokens = _split_filename_tokens(stem)
+    parent_tokens = _split_filename_tokens(parent)
 
-    category: str | None = None
-    for cat, words in _CATEGORY_RULES:
-        if any(w in token_set or (len(w) >= 4 and w in joined) for w in words):
-            category = cat
-            break
+    # Filename stem takes strict precedence over parent folder, and explicit percussion
+    # types (hat/ch/oh/crash/ride/cymbal, snare, clap, kick, perc) take precedence over '808'.
+    category = _match_category_rules(stem, stem_tokens)
+    if category is None:
+        category = _match_category_rules(parent, parent_tokens)
+
+    has_808_token = bool(stem_tokens & {"808", "808s"})
 
     bpm: float | None = None
     m_bpm = _BPM_RE.search(stem)
@@ -169,7 +251,13 @@ def _parse_filename_hints(path: Path) -> dict[str, Any]:
                 key_scale = "major"
             break
 
-    return {"category": category, "bpm": bpm, "root_note": root_note, "key_scale": key_scale}
+    return {
+        "category": category,
+        "has_808_token": has_808_token,
+        "bpm": bpm,
+        "root_note": root_note,
+        "key_scale": key_scale,
+    }
 
 
 _MAX_WAV_BYTES = 128 * 1024 * 1024
@@ -900,7 +988,12 @@ def _extract_features(path: Path) -> dict[str, Any]:
         root_note, root_midi = _freq_to_note(f0_hz)
 
     # Infer category acoustically if filename/folder didn't give one.
+    # For ambiguous "808 Kick" names, keep "kick" for punchy short hits and promote to "808"
+    # only when sustained tonal sub-bass energy confirms a pitched 808 bass.
     category = hints["category"]
+    if category == "kick" and hints.get("has_808_token"):
+        if sub_ratio >= 0.45 and duration >= 0.45 and tonality >= 0.6:
+            category = "808"
     if category is None:
         if duration >= 1.5 and attack_ms >= 100.0:
             category = "pad"
@@ -1457,6 +1550,14 @@ _TOKEN_SYNONYMS: dict[str, str] = {
     "quick": "short",
     "fast": "short",
     "snare-like": "snare",
+    "hip-hop": "hiphop",
+    "hip_hop": "hiphop",
+    "boom-bap": "boombap",
+    "boom_bap": "boombap",
+    "r&b": "rnb",
+    "r-n-b": "rnb",
+    "d&b": "dnb",
+    "drum-and-bass": "dnb",
 }
 
 # Maps normalized semantic producer descriptors & instrument archetypes to signed
@@ -1541,7 +1642,26 @@ SEMANTIC_DESCRIPTOR_WEIGHTS: dict[str, dict[str, float]] = {
     "fx": {"long": 0.8, "noisy": 0.6},
     "riser": {"long": 1.2, "slow_attack": 1.2, "bright": 0.5},
     "impact": {"sub": 1.0, "long": 1.0, "punchy": 0.8, "fast_attack": 0.7},
+    # --- Genre & style descriptors (never confuse with unknown literal pack names) ---
+    "trap": {"sub": 0.7, "punchy": 0.6, "fast_attack": 0.5, "tight": 0.4, "slow_attack": -0.5},
+    "drill": {"sub": 0.8, "dark": 0.6, "punchy": 0.6, "fast_attack": 0.5, "bright": -0.3},
+    "house": {"punchy": 0.8, "tight": 0.7, "fast_attack": 0.6, "clean": 0.5, "slow_attack": -0.6},
+    "dnb": {"punchy": 0.8, "fast_attack": 0.8, "tight": 0.7, "sub": 0.5, "slow_attack": -0.7},
+    "boom": {"dusty": 0.8, "warm": 0.7, "punchy": 0.7, "low_mid": 0.5, "ultra_high": -0.5},
+    "bap": {"dusty": 0.9, "warm": 0.7, "punchy": 0.7, "mid": 0.5, "ultra_high": -0.5},
+    "boombap": {"dusty": 0.9, "warm": 0.7, "punchy": 0.7, "mid": 0.5, "ultra_high": -0.5},
+    "rnb": {"warm": 0.9, "tonal": 0.7, "clean": 0.6, "sustain": 0.4, "noisy": -0.4},
+    "pop": {"clean": 0.8, "bright": 0.6, "punchy": 0.6, "tight": 0.5, "dusty": -0.4},
+    "edm": {"punchy": 0.8, "bright": 0.6, "fast_attack": 0.6, "clean": 0.5, "dusty": -0.5},
+    "techno": {"punchy": 0.8, "tight": 0.7, "dark": 0.5, "fast_attack": 0.6, "slow_attack": -0.5},
+    "club": {"punchy": 0.8, "sub": 0.6, "tight": 0.6, "fast_attack": 0.5, "slow_attack": -0.5},
+    "hiphop": {"punchy": 0.7, "warm": 0.6, "sub": 0.6, "dusty": 0.4, "slow_attack": -0.4},
 }
+
+
+_LOG1P_320 = math.log1p(320.0)
+_LOG1P_BRIGHT_SPAN = math.log1p(6500.0) - _LOG1P_320
+_LOG1P = math.log1p
 
 
 def _row_get(row: sqlite3.Row, key: str, default: Any = None) -> Any:
@@ -1552,126 +1672,79 @@ def _row_get(row: sqlite3.Row, key: str, default: Any = None) -> Any:
         return default
 
 
-def _perceptual_profile(row: sqlite3.Row, *, has_v2: bool | None = None) -> dict[str, float]:
-    """Compute normalized `[0, 1]` perceptual acoustic & archetype features for a sample row."""
-    dur = float(row["duration_sec"])
-    centroid = float(row["centroid_hz"])
-    sub_r = float(row["sub_ratio"])
-    lm_r = float(row["low_mid_ratio"])
-    mid_r = float(row["mid_ratio"])
-    hi_r = float(row["high_ratio"])
-    crest = float(row["crest_db"])
-    attack = float(row["attack_ms"])
-    tonal_raw = float(row["tonality"])
-    cat = str(row["category"]).lower()
-
-    # Safely degrade when reading legacy unmigrated v1 rows.
-    if has_v2 is True:
-        r_raw = row["rolloff_hz"]
-        rolloff = float(r_raw) if r_raw is not None else min(11000.0, centroid * 1.8)
-        flat_raw = row["flatness"]
-        decay_raw = row["decay_ms"]
-    elif has_v2 is False:
-        rolloff = min(11000.0, centroid * 1.8)
-        flat_raw = None
-        decay_raw = None
-    else:
-        rolloff = float(_row_get(row, "rolloff_hz", min(11000.0, centroid * 1.8)))
-        flat_raw = _row_get(row, "flatness", None)
-        decay_raw = _row_get(row, "decay_ms", None)
+def _perceptual_profile_vals(
+    dur: float,
+    centroid: float,
+    sub_r: float,
+    lm_r: float,
+    mid_r: float,
+    hi_r: float,
+    crest: float,
+    attack: float,
+    tonal_raw: float,
+    cat: str,
+    r_raw: Any = None,
+    flat_raw: Any = None,
+    decay_raw: Any = None,
+) -> dict[str, float]:
+    """Compute normalized `[0, 1]` perceptual acoustic & archetype features from scalar values."""
+    rolloff = float(r_raw) if r_raw is not None else min(11000.0, centroid * 1.8)
     if flat_raw is None:
-        # Estimate flatness cleanly for legacy v1 rows from tonality & band spread.
         flatness = max(0.0, min(1.0, (1.0 - tonal_raw) * (0.45 + 0.55 * (mid_r + hi_r))))
     else:
         flatness = max(0.0, min(1.0, float(flat_raw)))
     decay_ms = float(decay_raw) if decay_raw is not None else max(40.0, dur * 650.0)
 
-    sub = min(1.0, sub_r / 0.65)
-    low_mid = min(1.0, lm_r / 0.55)
-    mid = min(1.0, mid_r / 0.55)
-    high = min(1.0, hi_r / 0.55)
+    sub = 1.0 if sub_r >= 0.65 else sub_r / 0.65
+    low_mid = 1.0 if lm_r >= 0.55 else lm_r / 0.55
+    mid = 1.0 if mid_r >= 0.55 else mid_r / 0.55
+    high = 1.0 if hi_r >= 0.55 else hi_r / 0.55
 
-    bright = min(
-        1.0,
-        max(0.0, (math.log1p(max(0.0, centroid)) - math.log1p(320.0)) / (math.log1p(6500.0) - math.log1p(320.0))),
-    )
+    bright = (_LOG1P(centroid if centroid > 0.0 else 0.0) - _LOG1P_320) / _LOG1P_BRIGHT_SPAN
+    bright = 0.0 if bright < 0.0 else (1.0 if bright > 1.0 else bright)
     dark = 1.0 - bright
-    ultra_high = 0.5 * min(1.0, max(0.0, (rolloff - 3800.0) / 5000.0)) + 0.5 * min(1.0, hi_r / 0.60)
-    warm = max(0.0, min(1.0, (sub_r + lm_r + 0.55 * mid_r) * (1.0 - min(1.0, hi_r * 2.4))))
-    tonal = max(0.0, min(1.0, tonal_raw * (1.0 - 0.55 * flatness)))
-    noisy = max(0.0, min(1.0, 0.65 * flatness + 0.35 * (1.0 - tonal_raw)))
-    clean = max(0.0, min(1.0, tonal * (1.0 - flatness) * (1.0 - 0.35 * sub_r)))
-    dusty = max(
-        0.0,
-        min(1.0, (0.65 * mid + 0.35 * (1.0 - high)) * (0.35 + 0.65 * noisy) * max(0.0, 1.0 - sub)),
-    )
+    u_ro = (rolloff - 3800.0) / 5000.0
+    u_ro = 0.0 if u_ro < 0.0 else (1.0 if u_ro > 1.0 else u_ro)
+    ultra_high = 0.5 * u_ro + 0.5 * (1.0 if hi_r >= 0.60 else hi_r / 0.60)
+    hi_damp = 1.0 if hi_r * 2.4 >= 1.0 else hi_r * 2.4
+    warm = (sub_r + lm_r + 0.55 * mid_r) * (1.0 - hi_damp)
+    warm = 0.0 if warm < 0.0 else (1.0 if warm > 1.0 else warm)
+    tonal = tonal_raw * (1.0 - 0.55 * flatness)
+    tonal = 0.0 if tonal < 0.0 else (1.0 if tonal > 1.0 else tonal)
+    noisy = 0.65 * flatness + 0.35 * (1.0 - tonal_raw)
+    noisy = 0.0 if noisy < 0.0 else (1.0 if noisy > 1.0 else noisy)
+    clean = tonal * (1.0 - flatness) * (1.0 - 0.35 * sub_r)
+    clean = 0.0 if clean < 0.0 else (1.0 if clean > 1.0 else clean)
+    dusty = (0.65 * mid + 0.35 * (1.0 - high)) * (0.35 + 0.65 * noisy) * (0.0 if sub >= 1.0 else 1.0 - sub)
+    dusty = 0.0 if dusty < 0.0 else (1.0 if dusty > 1.0 else dusty)
 
-    fast_attack = max(0.0, min(1.0, 1.0 - attack / 85.0))
-    slow_attack = max(0.0, min(1.0, (attack - 55.0) / 240.0))
-    punchy = min(1.0, crest / 15.0) * (1.0 if attack < 35.0 else max(0.15, 1.0 - attack / 220.0))
-    short = max(0.0, min(1.0, 1.0 - (dur - 0.12) / 0.85))
-    long_f = max(0.0, min(1.0, (dur - 0.60) / 1.60))
-    tight = max(0.0, min(1.0, 1.0 - (decay_ms - 60.0) / 360.0)) * fast_attack
-    sustain = max(0.0, min(1.0, (decay_ms - 220.0) / 950.0))
-    dry = tight * (0.45 + 0.55 * min(1.0, crest / 14.0))
+    fast_attack = 1.0 - attack / 85.0
+    fast_attack = 0.0 if fast_attack < 0.0 else (1.0 if fast_attack > 1.0 else fast_attack)
+    slow_attack = (attack - 55.0) / 240.0
+    slow_attack = 0.0 if slow_attack < 0.0 else (1.0 if slow_attack > 1.0 else slow_attack)
+    c15 = 1.0 if crest >= 15.0 else crest / 15.0
+    punchy = c15 * (1.0 if attack < 35.0 else (0.15 if 1.0 - attack / 220.0 < 0.15 else 1.0 - attack / 220.0))
+    short = 1.0 - (dur - 0.12) / 0.85
+    short = 0.0 if short < 0.0 else (1.0 if short > 1.0 else short)
+    long_f = (dur - 0.60) / 1.60
+    long_f = 0.0 if long_f < 0.0 else (1.0 if long_f > 1.0 else long_f)
+    t_dec = 1.0 - (decay_ms - 60.0) / 360.0
+    t_dec = 0.0 if t_dec < 0.0 else (1.0 if t_dec > 1.0 else t_dec)
+    tight = t_dec * fast_attack
+    sustain = (decay_ms - 220.0) / 950.0
+    sustain = 0.0 if sustain < 0.0 else (1.0 if sustain > 1.0 else sustain)
+    dry = tight * (0.45 + 0.55 * (1.0 if crest >= 14.0 else crest / 14.0))
     wet = sustain * (0.35 + 0.65 * slow_attack)
-    saturated = max(0.0, min(1.0, (1.0 - min(1.0, crest / 18.0)) * (1.0 - 0.35 * hi_r)))
+    saturated = (1.0 - (1.0 if crest >= 18.0 else crest / 18.0)) * (1.0 - 0.35 * hi_r)
+    saturated = 0.0 if saturated < 0.0 else (1.0 if saturated > 1.0 else saturated)
 
-    # Soft continuous acoustic instrument archetypes (work identically on opaque S001.wav filenames!).
-    arch_808 = (
-        0.38 * sub
-        + 0.26 * sustain
-        + 0.20 * tonal
-        + 0.16 * (1.0 - short)
-        - 0.25 * high
-        + (0.20 if cat == "808" else 0.0)
-    )
-    arch_kick = (
-        0.32 * min(1.0, (sub_r + lm_r) / 0.70)
-        + 0.26 * tight
-        + 0.22 * short
-        + 0.20 * fast_attack
-        - 0.30 * sustain
-        - 0.25 * high
-        + (0.20 if cat == "kick" else 0.0)
-    )
-    arch_hat = (
-        0.48 * ultra_high
-        + 0.27 * high
-        + 0.15 * short
-        + 0.10 * noisy
-        - 0.30 * sub
-        + (0.20 if cat == "hat" else 0.0)
-    )
-    arch_snare = (
-        0.32 * mid
-        + 0.26 * noisy
-        + 0.22 * short
-        + 0.12 * fast_attack
-        + 0.08 * (1.0 - ultra_high)
-        - 0.30 * sub
-        - 0.25 * ultra_high
-        + (0.20 if cat in ("snare", "clap") else 0.0)
-    )
-    arch_pad = (
-        0.38 * slow_attack
-        + 0.28 * long_f
-        + 0.20 * sustain
-        + 0.14 * tonal
-        - 0.25 * short
-        + (0.20 if cat == "pad" else 0.0)
-    )
-    arch_lead = (
-        0.34 * clean
-        + 0.26 * tonal
-        + 0.20 * bright
-        + 0.12 * fast_attack
-        + 0.08 * (1.0 - slow_attack)
-        - 0.30 * noisy
-        - 0.25 * sub
-        - 0.20 * slow_attack
-        + (0.20 if cat == "synth" else 0.0)
-    )
+    arch_808 = 0.38 * sub + 0.26 * sustain + 0.20 * tonal + 0.16 * (1.0 - short) - 0.25 * high + (0.20 if cat == "808" else 0.0)
+    slm = (sub_r + lm_r) / 0.70
+    arch_kick = 0.32 * (1.0 if slm > 1.0 else slm) + 0.26 * tight + 0.22 * short + 0.20 * fast_attack - 0.30 * sustain - 0.25 * high + (0.20 if cat == "kick" else 0.0)
+    arch_hat = 0.48 * ultra_high + 0.27 * high + 0.15 * short + 0.10 * noisy - 0.30 * sub + (0.20 if cat == "hat" else 0.0)
+    arch_snare = 0.32 * mid + 0.26 * noisy + 0.22 * short + 0.12 * fast_attack + 0.08 * (1.0 - ultra_high) - 0.30 * sub - 0.25 * ultra_high + (0.20 if cat in ("snare", "clap") else 0.0)
+    arch_pad = 0.38 * slow_attack + 0.28 * long_f + 0.20 * sustain + 0.14 * tonal - 0.25 * short + (0.20 if cat == "pad" else 0.0)
+    arch_lead = 0.34 * clean + 0.26 * tonal + 0.20 * bright + 0.12 * fast_attack + 0.08 * (1.0 - slow_attack) - 0.30 * noisy - 0.25 * sub - 0.20 * slow_attack + (0.20 if cat == "synth" else 0.0)
 
     return {
         "sub": sub,
@@ -1696,13 +1769,40 @@ def _perceptual_profile(row: sqlite3.Row, *, has_v2: bool | None = None) -> dict
         "dry": dry,
         "wet": wet,
         "saturated": saturated,
-        "arch_808": max(0.0, min(1.2, arch_808)),
-        "arch_kick": max(0.0, min(1.2, arch_kick)),
-        "arch_hat": max(0.0, min(1.2, arch_hat)),
-        "arch_snare": max(0.0, min(1.2, arch_snare)),
-        "arch_pad": max(0.0, min(1.2, arch_pad)),
-        "arch_lead": max(0.0, min(1.2, arch_lead)),
+        "arch_808": 0.0 if arch_808 < 0.0 else (1.2 if arch_808 > 1.2 else arch_808),
+        "arch_kick": 0.0 if arch_kick < 0.0 else (1.2 if arch_kick > 1.2 else arch_kick),
+        "arch_hat": 0.0 if arch_hat < 0.0 else (1.2 if arch_hat > 1.2 else arch_hat),
+        "arch_snare": 0.0 if arch_snare < 0.0 else (1.2 if arch_snare > 1.2 else arch_snare),
+        "arch_pad": 0.0 if arch_pad < 0.0 else (1.2 if arch_pad > 1.2 else arch_pad),
+        "arch_lead": 0.0 if arch_lead < 0.0 else (1.2 if arch_lead > 1.2 else arch_lead),
     }
+
+
+def _perceptual_profile(row: sqlite3.Row, *, has_v2: bool | None = None) -> dict[str, float]:
+    """Compute normalized `[0, 1]` perceptual acoustic & archetype features for a sample row."""
+    if has_v2 is True:
+        r_raw, flat_raw, decay_raw = row["rolloff_hz"], row["flatness"], row["decay_ms"]
+    elif has_v2 is False:
+        r_raw = flat_raw = decay_raw = None
+    else:
+        r_raw = _row_get(row, "rolloff_hz", None)
+        flat_raw = _row_get(row, "flatness", None)
+        decay_raw = _row_get(row, "decay_ms", None)
+    return _perceptual_profile_vals(
+        float(row["duration_sec"]),
+        float(row["centroid_hz"]),
+        float(row["sub_ratio"]),
+        float(row["low_mid_ratio"]),
+        float(row["mid_ratio"]),
+        float(row["high_ratio"]),
+        float(row["crest_db"]),
+        float(row["attack_ms"]),
+        float(row["tonality"]),
+        str(row["category"]).lower(),
+        r_raw,
+        flat_raw,
+        decay_raw,
+    )
 
 
 def _tokenize_query(query: str) -> tuple[list[str], list[str], list[str]]:
@@ -1790,6 +1890,7 @@ def search_samples(
     bpm: float | None = None,
     bpm_tolerance: float = 6.0,
     allow_half_double_bpm: bool = True,
+    strict_bpm: bool = False,
     character: str | None = None,
     duration_min: float | None = None,
     duration_max: float | None = None,
@@ -1822,6 +1923,7 @@ def search_samples(
             "db_path": str(target_db),
         }
 
+    norm_category = _normalize_category(category)
     norm_key = normalize_note(key) if key else None
     if key and norm_key is None:
         raise ValueError(f"Could not parse musical key/note {key!r} (e.g. 'F#', 'C minor', 'Gb')")
@@ -1840,9 +1942,9 @@ def search_samples(
 
     where: list[str] = []
     params: list[Any] = []
-    if category:
+    if norm_category:
         where.append("category = ?")
-        params.append(category.strip().lower())
+        params.append(norm_category)
     if norm_key:
         where.append("root_note = ?")
         params.append(norm_key)
@@ -1893,7 +1995,9 @@ def search_samples(
         sql = f"SELECT {select_cols} FROM samples"
         if where:
             sql += " WHERE " + " AND ".join(where)
-        rows = conn.execute(sql, params).fetchall()
+        raw_cur = conn.cursor()
+        raw_cur.row_factory = None
+        rows = raw_cur.execute(sql, params).fetchall()
         if want_clap and rows:
             try:
                 has_clap_tbl = conn.execute(
@@ -1915,24 +2019,53 @@ def search_samples(
         conn.close()
 
     # Pre-filter by anchor exclusion and BPM before query matching.
-    eligible: list[tuple[sqlite3.Row, float, str, str]] = []
+    # Only hard-exclude untagged one-shots (bpm IS NULL) when searching for loops,
+    # when strict_bpm=True, or when BPM is the sole search filter (e.g. search_samples(bpm=70)).
+    pure_bpm_search = (
+        bpm is not None
+        and norm_category is None
+        and not query.strip()
+        and norm_key is None
+        and not character
+        and similar_to is None
+    )
+    require_bpm_match = bool(strict_bpm) or norm_category == "loop" or pure_bpm_search
+
+    need_haystack = bool(q_words) and (semantic_mode == "literal" or bool(lit_tokens) or not sem_tokens)
+    need_fn_hay = bool(q_words)
+
+    # Tuple column indices matching `select_cols`:
+    # 0:path 1:filename 2:folder 3:category 4:duration_sec 5:root_note 6:key_scale 7:bpm
+    # 8:centroid_hz 9:crest_db 10:sub_ratio 11:low_mid_ratio 12:mid_ratio 13:high_ratio
+    # 14:attack_ms 15:tonality 16:rms_dbfs [17:rolloff_hz 18:flatness 19:decay_ms] [vec_v1 [vec_v2]]
+    vec_v1_idx = 20 if has_v2_cols else 17
+    vec_v2_idx = vec_v1_idx + 1
+
+    eligible: list[tuple[tuple[Any, ...], float, str, str]] = []
     for row in rows:
-        if anchor_resolved and row["path"] == anchor_resolved:
+        if anchor_resolved and row[0] == anchor_resolved:
             continue
         bpm_bonus = 0.0
         if bpm is not None:
-            rbpm = row["bpm"]
+            rbpm = row[7]
             if rbpm is None:
-                continue
-            candidates = [rbpm]
-            if allow_half_double_bpm:
-                candidates.extend([rbpm * 2.0, rbpm * 0.5])
-            best_diff = min(abs(c - bpm) for c in candidates)
-            if best_diff > bpm_tolerance:
-                continue
-            bpm_bonus = max(0.0, 1.0 - best_diff / max(1.0, bpm_tolerance))
-        fn_hay = f"{row['filename']} {row['folder']}".casefold()
-        haystack = f"{fn_hay} {row['category']} {row['root_note'] or ''}".casefold()
+                if require_bpm_match or str(row[3]).lower() == "loop":
+                    continue
+                bpm_bonus = 0.0
+            else:
+                best_diff = abs(rbpm - bpm)
+                if allow_half_double_bpm:
+                    d2 = abs(rbpm * 2.0 - bpm)
+                    d05 = abs(rbpm * 0.5 - bpm)
+                    if d2 < best_diff:
+                        best_diff = d2
+                    if d05 < best_diff:
+                        best_diff = d05
+                if best_diff > bpm_tolerance:
+                    continue
+                bpm_bonus = 0.5 + max(0.0, 1.0 - best_diff / max(1.0, bpm_tolerance))
+        fn_hay = f"{row[1]} {row[2]}".casefold() if need_fn_hay else ""
+        haystack = f"{fn_hay} {row[3]} {row[5] or ''}".casefold() if need_haystack else ""
         eligible.append((row, bpm_bonus, haystack, fn_hay))
 
     # Decide effective search strategy while preserving 100% literal precision on named packs.
@@ -1973,26 +2106,40 @@ def search_samples(
     inv_q_len = 1.0 / max(1, len(q_words))
     clap_weight = 2.6 if semantic_mode == "clap" else 1.8
     clap_dim = len(clap_query_vec) if clap_query_vec is not None else 0
+    char_key = character.strip().lower() if character else ""
+    char_compiled = ()
+    if char_key and char_key not in ("dark", "bright", "punchy", "subby", "short", "long", "tonal"):
+        c_canon = _TOKEN_SYNONYMS.get(char_key, char_key)
+        if c_canon in SEMANTIC_DESCRIPTOR_WEIGHTS:
+            char_compiled = _compile_semantic_weights([c_canon])
 
     # Score lightweight tuples first and materialize full result dicts ONLY for top-K winners.
-    ranked: list[tuple[float, str, sqlite3.Row, float | None, float | None]] = []
+    ranked: list[tuple[float, str, tuple[Any, ...], float | None, float | None]] = []
     for row, bpm_bonus, _haystack, fn_hay in active_rows:
         score = 1.0 + bpm_bonus
+        cat_lo = str(row[3]).lower()
+        prof: dict[str, float] | None = None
 
         # Hybrid acoustic-semantic + literal filename bonus + optional CLAP cosine similarity.
         sem_score: float | None = None
         clap_sim: float | None = None
         if q_words and effective_mode != "literal":
             literal_hits = sum(1 for w in raw_words if w in fn_hay)
-            cat_hit = 1 if str(row["category"]).lower() in raw_cat_syns else 0
+            cat_hit = 1 if cat_lo in raw_cat_syns else 0
             filename_bonus = (0.55 * literal_hits * inv_raw_len) + (0.12 * cat_hit)
             if compiled_sem:
-                sem_score = _semantic_query_score(row, sem_tokens, compiled=compiled_sem, has_v2=has_v2_cols)
+                prof = _perceptual_profile_vals(
+                    row[4], row[8], row[10], row[11], row[12], row[13], row[9], row[14], row[15], cat_lo,
+                    row[17] if has_v2_cols else None,
+                    row[18] if has_v2_cols else None,
+                    row[19] if has_v2_cols else None,
+                )
+                sem_score = sum(w * prof[fn] for fn, w in compiled_sem)
                 score += sem_score * 2.4 + filename_bonus
             else:
                 score += filename_bonus
             if clap_query_vec is not None:
-                cvec = clap_rows.get(row["path"])
+                cvec = clap_rows.get(row[0])
                 if cvec is not None and len(cvec) == clap_dim:
                     clap_sim = round(_cosine(clap_query_vec, cvec), 4)
                     score += clap_sim * clap_weight
@@ -2002,8 +2149,8 @@ def search_samples(
 
         sim: float | None = None
         if anchor_vec_v1 is not None:
-            v1_sim = _cosine(anchor_vec_v1, json.loads(row["feature_vec"]))
-            raw_v2 = row["feature_vec_v2"] if has_vec_v2 else None
+            v1_sim = _cosine(anchor_vec_v1, json.loads(row[vec_v1_idx]))
+            raw_v2 = row[vec_v2_idx] if has_vec_v2 else None
             if raw_v2 and anchor_vec_v2 is not None:
                 v2_vec = json.loads(raw_v2) if isinstance(raw_v2, str) else list(raw_v2)
                 if len(v2_vec) == len(anchor_vec_v2):
@@ -2015,36 +2162,61 @@ def search_samples(
                 sim = round(v1_sim, 4)
             score = sim * 2.0 + bpm_bonus * 0.3 + (sem_score * 0.6 if sem_score is not None else 0.0)
 
-        if character:
-            score += _character_score(row, character) * 1.5
+        if char_key:
+            if char_key == "dark":
+                c_sc = max(0.0, 1.0 - row[8] / 3500.0)
+            elif char_key == "bright":
+                c_sc = min(1.0, row[8] / 5000.0)
+            elif char_key == "punchy":
+                c_sc = min(1.0, row[9] / 16.0) * (1.0 if row[14] < 35.0 else 0.5)
+            elif char_key == "subby":
+                c_sc = min(1.0, row[10] * 2.2)
+            elif char_key == "short":
+                c_sc = max(0.0, 1.0 - row[4] / 1.0)
+            elif char_key == "long":
+                c_sc = min(1.0, row[4] / 4.0)
+            elif char_key == "tonal":
+                c_sc = float(row[15])
+            elif char_compiled:
+                if prof is None:
+                    prof = _perceptual_profile_vals(
+                        row[4], row[8], row[10], row[11], row[12], row[13], row[9], row[14], row[15], cat_lo,
+                        row[17] if has_v2_cols else None,
+                        row[18] if has_v2_cols else None,
+                        row[19] if has_v2_cols else None,
+                    )
+                c_sc = max(0.0, sum(w * prof[fn] for fn, w in char_compiled))
+            else:
+                c_sc = 0.0
+            score += c_sc * 1.5
 
-        ranked.append((score, row["filename"], row, sim, clap_sim))
+        ranked.append((score, row[1], row, sim, clap_sim))
 
     top_rows = heapq.nsmallest(limit, ranked, key=lambda entry: (-entry[0], entry[1]))
     results: list[dict[str, Any]] = []
     for score, _fname, row, sim, clap_sim in top_rows:
         item: dict[str, Any] = {
-            "path": row["path"],
-            "filename": row["filename"],
-            "folder": row["folder"],
-            "category": row["category"],
-            "duration_sec": row["duration_sec"],
-            "root_note": row["root_note"],
-            "key_scale": row["key_scale"],
-            "bpm": row["bpm"],
-            "centroid_hz": row["centroid_hz"],
-            "crest_db": row["crest_db"],
-            "sub_ratio": row["sub_ratio"],
-            "rms_dbfs": row["rms_dbfs"],
+            "path": row[0],
+            "filename": row[1],
+            "folder": row[2],
+            "category": row[3],
+            "duration_sec": row[4],
+            "root_note": row[5],
+            "key_scale": row[6],
+            "bpm": row[7],
+            "centroid_hz": row[8],
+            "crest_db": row[9],
+            "sub_ratio": row[10],
+            "rms_dbfs": row[16],
             "score": round(score, 4),
         }
         if has_v2_cols:
-            if row["rolloff_hz"] is not None:
-                item["rolloff_hz"] = row["rolloff_hz"]
-            if row["flatness"] is not None:
-                item["flatness"] = row["flatness"]
-            if row["decay_ms"] is not None:
-                item["decay_ms"] = row["decay_ms"]
+            if row[17] is not None:
+                item["rolloff_hz"] = row[17]
+            if row[18] is not None:
+                item["flatness"] = row[18]
+            if row[19] is not None:
+                item["decay_ms"] = row[19]
         if sim is not None:
             item["similarity"] = sim
         if clap_sim is not None:

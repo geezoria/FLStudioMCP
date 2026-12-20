@@ -114,14 +114,27 @@ def _read_eq2_limiter_state(client, track: int) -> dict[str, Any]:
             if len(row) > 1:
                 bands.append(row)
     ceiling = None
+    limiter_gain = None
     if limiter_slot is not None:
         shown = displays(limiter_slot, "Limiter ceiling", {"limiter ceiling"})
         ceiling = pkg._parse_display(shown.get("limiter ceiling"), "db")
+        gain_shown = displays(limiter_slot, "Gain", {"gain", "limiter gain"})
+        limiter_gain = pkg._parse_display(
+            gain_shown.get("gain") or gain_shown.get("limiter gain"), "db",
+        )
+    readback_info: dict[str, Any] = {
+        "eq_slot": eq_slot,
+        "limiter_slot": limiter_slot,
+        "bands_read": len(bands),
+        "limiter_ceiling_db": ceiling,
+    }
+    if limiter_gain is not None:
+        readback_info["limiter_gain_db"] = limiter_gain
     return {
         "current_bands": bands or None,
         "current_limiter_ceiling_db": ceiling,
-        "readback": {"eq_slot": eq_slot, "limiter_slot": limiter_slot, "bands_read": len(bands),
-                     "limiter_ceiling_db": ceiling},
+        "current_limiter_gain_db": limiter_gain,
+        "readback": readback_info,
     }
 
 
@@ -739,6 +752,14 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
             float | None,
             Field(description="Optional current Fruity Limiter ceiling in dB (e.g. from the previous iteration's `limiter.ceiling_db`; defaults to 0.0 dB) so convergence detects when the ceiling is already settled."),
         ] = None,
+        current_limiter_gain_db: Annotated[
+            float | None,
+            Field(description="Optional current Fruity Limiter input `Gain` drive in dB (defaults to live readback when `apply=True`, else 0.0 dB) so closed-loop loudness convergence knows existing drive."),
+        ] = None,
+        target_lufs: Annotated[
+            float | None,
+            Field(description="Optional integrated loudness override in LUFS (-30.0..-3.0); omit/None to inherit the reference WAV's actual `integrated_lufs` or the genre profile's target LUFS."),
+        ] = None,
         apply: Annotated[
             bool,
             Field(description="If False (default), only plan: offline, no FL edits. If True, save a mix checkpoint and write the plan to the Fruity Parametric EQ 2 and Fruity Limiter on `master_track`."),
@@ -753,8 +774,8 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
         ] = False,
         apply_width: Annotated[
             bool,
-            Field(description="With `apply=True`: if True, also write calibrated `Band N width` (Q) targets safely clamped to PEQ2's safe range; False (default) preserves legacy 3-param-per-band behavior."),
-        ] = False,
+            Field(description="With `apply=True`: if True (default), also write calibrated `Band N width` (Q) targets safely clamped to PEQ2's safe range; pass False to preserve legacy 3-param-per-band behavior."),
+        ] = True,
         max_iterations: Annotated[
             int,
             Field(description="With `apply=True`: 1 (default) applies one single-step plan from `audio_path`; 2..8 runs closed-loop multi-iteration live convergence (`ears_pro.converge_eq2_master`) with automatic best-checkpoint rollback and before/after A/B audio."),
@@ -907,16 +928,39 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
                         current_bands = state["current_bands"]
                     if current_limiter_ceiling_db is None:
                         current_limiter_ceiling_db = state["current_limiter_ceiling_db"]
+                    if current_limiter_gain_db is None:
+                        if "current_limiter_gain_db" in state:
+                            current_limiter_gain_db = state["current_limiter_gain_db"]
+                        elif isinstance(live, dict) and live.get("limiter_slot") is not None:
+                            try:
+                                lim_loc = {"index": master_track, "slot": int(live["limiter_slot"]), "location": "mixer"}
+                                found_g = client.call("plugins.findParam", **lim_loc, name_contains="Gain")
+                                for gm in found_g.get("matches") or []:
+                                    if str(gm.get("name", "")).casefold() in ("gain", "limiter gain"):
+                                        got_g = client.call("plugins.getParam", **lim_loc, param=gm["idx"])
+                                        parsed_g = pkg._parse_display(got_g.get("value_string"), "db")
+                                        if parsed_g is not None:
+                                            current_limiter_gain_db = parsed_g
+                                            break
+                            except Exception:
+                                pass
 
+        plan_kwargs: dict[str, Any] = {
+            "max_step_db": max_step_db,
+            "ceiling_dbtp": ceiling_dbtp,
+            "owned_eq_tag": owned_eq_tag,
+            "owned_limiter_tag": owned_limiter_tag,
+            "current_bands": current_bands,
+            "current_limiter_ceiling_db": current_limiter_ceiling_db,
+        }
+        if current_limiter_gain_db is not None:
+            plan_kwargs["current_limiter_gain_db"] = current_limiter_gain_db
+        if target_lufs is not None:
+            plan_kwargs["target_lufs"] = target_lufs
         plan = ears_pro.plan_eq2_limiter_iteration(
             audio_path,
             target,
-            max_step_db=max_step_db,
-            ceiling_dbtp=ceiling_dbtp,
-            owned_eq_tag=owned_eq_tag,
-            owned_limiter_tag=owned_limiter_tag,
-            current_bands=current_bands,
-            current_limiter_ceiling_db=current_limiter_ceiling_db,
+            **plan_kwargs,
         )
         if not apply:
             return plan

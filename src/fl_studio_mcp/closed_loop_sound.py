@@ -87,13 +87,43 @@ SOUND_TARGET_PROFILES: dict[str, dict[str, Any]] = {
     },
     "reese_bass": {
         "mode": "absolute",
-        "description": "Wide moving detuned low-mid Reese bass with heavy sub foundation and warm drive.",
+        "description": (
+            "Moving detuned Reese bass with mono-safe low-end balance; for wide club basses, "
+            "pair `reese_mid` (wide >120 Hz) over `sub_pure` (mono <120 Hz) or mono-sum below 120 Hz."
+        ),
+        "recommended_layers": ["reese_mid", "sub_pure"],
         "centroid_hz": 850.0,
         "attack_ms": 15.0,
-        "sub_ratio": 0.62,
+        "sub_ratio": 0.56,
         "high_ratio": 0.22,
-        "crest_db": 5.8,
-        "stereo_width": 0.62,
+        "crest_db": 6.0,
+        "stereo_width": 0.38,
+    },
+    "reese_mid": {
+        "mode": "absolute",
+        "description": (
+            "Wide detuned mid-bass Reese layer high-passed above ~120 Hz to layer cleanly "
+            "over a dedicated mono `sub_pure` foundation."
+        ),
+        "centroid_hz": 1150.0,
+        "attack_ms": 15.0,
+        "sub_ratio": 0.20,
+        "high_ratio": 0.24,
+        "crest_db": 6.8,
+        "stereo_width": 0.72,
+    },
+    "sub_pure": {
+        "mode": "absolute",
+        "description": (
+            "Pure phase-locked mono sub-bass foundation anchored below 100 Hz with minimal "
+            "upper harmonics and near-zero stereo width for club mono translation."
+        ),
+        "centroid_hz": 260.0,
+        "attack_ms": 8.0,
+        "sub_ratio": 0.76,
+        "high_ratio": 0.07,
+        "crest_db": 7.5,
+        "stereo_width": 0.08,
     },
     "sub_bass": {
         "mode": "absolute",
@@ -262,6 +292,11 @@ _INTENT_ALIASES: dict[str, str] = {
     "punchier": "snappier",
     "warmer": "darker",
     "lush": "warm_pad",
+    "reese": "reese_bass",
+    "wide_reese": "reese_mid",
+    "pure_sub": "sub_pure",
+    "clean_sub": "sub_pure",
+    "mono_sub": "sub_pure",
 }
 
 # ---------------------------------------------------------------------------
@@ -300,6 +335,10 @@ _CONTROL_ROLE_ALIASES: dict[str, str] = {
     "filter_env_amt": "filter_env_amt",
     "filter_env_amount": "filter_env_amt",
     "highpass_hz": "highpass_hz",
+    "wt_pos": "osc_wavetable",
+    "osc_wavetable": "osc_wavetable",
+    "wt_warp": "wt_warp",
+    "fm_amount": "fm_amount",
 }
 
 # Prior normalized partial derivatives: d(metric / TIMBRAL_SCALES[metric]) / d(control_0_to_1)
@@ -309,6 +348,19 @@ _PHYSICS_JACOBIAN_PRIORS: dict[str, dict[str, float]] = {
         "centroid_hz": +2.20,
         "high_ratio": +1.70,
         "sub_ratio": -0.65,
+    },
+    "osc_wavetable": {
+        "centroid_hz": +0.75,
+        "high_ratio": +0.65,
+    },
+    "wt_warp": {
+        "centroid_hz": +0.60,
+        "high_ratio": +0.70,
+    },
+    "fm_amount": {
+        "centroid_hz": +0.95,
+        "high_ratio": +1.10,
+        "sub_ratio": -0.25,
     },
     "filter_resonance": {
         "centroid_hz": +0.25,
@@ -613,6 +665,35 @@ def extract_audio_timbre_features(path: str | Path) -> dict[str, Any]:
 # Target resolution & timbral distance scoring
 # ---------------------------------------------------------------------------
 
+def mono_sub_safety_hint(features: Mapping[str, Any] | None) -> str | None:
+    """Return a mono-sub phase-safety hint when both ``sub_ratio > 0.45`` and ``stereo_width > 0.5``."""
+    if not isinstance(features, Mapping):
+        return None
+    raw_sub = features.get("sub_ratio")
+    raw_width = features.get("stereo_width")
+    if not (_is_finite_number(raw_sub) and _is_finite_number(raw_width)):
+        return None
+    sub_val = float(raw_sub)
+    width_val = float(raw_width)
+    if sub_val > 0.45 and width_val > 0.5:
+        return (
+            f"Mono-sub safety warning: heavy sub energy (sub_ratio={sub_val:.2f} > 0.45) "
+            f"combined with wide stereo image (stereo_width={width_val:.2f} > 0.50) risks "
+            "low-end phase cancellation on mono club systems; split into `sub_pure` "
+            "(mono <120 Hz) + `reese_mid` (wide >120 Hz) or apply a mid/side mono-maker below 120 Hz."
+        )
+    return None
+
+
+def _collect_safety_hints(*feature_sets: Mapping[str, Any] | None) -> list[str]:
+    hints: list[str] = []
+    for fs in feature_sets:
+        msg = mono_sub_safety_hint(fs)
+        if msg and msg not in hints:
+            hints.append(msg)
+    return hints
+
+
 def resolve_sound_target(
     *,
     intent: str | None = None,
@@ -701,7 +782,8 @@ def resolve_sound_target(
     if not features:
         raise ValueError("Resolved sound target contains no numeric timbral features")
 
-    return {
+    safety_hints = _collect_safety_hints(features)
+    resolved: dict[str, Any] = {
         "ok": True,
         "source": source,
         "intent": canon_intent,
@@ -709,7 +791,12 @@ def resolve_sound_target(
         "mode": mode,
         "features": features,
         "weights": weights,
+        "safety_hints": safety_hints,
+        "mono_sub_warning": safety_hints[0] if safety_hints else None,
     }
+    if canon_intent and "recommended_layers" in SOUND_TARGET_PROFILES[canon_intent]:
+        resolved["recommended_layers"] = list(SOUND_TARGET_PROFILES[canon_intent]["recommended_layers"])
+    return resolved
 
 
 def _unwrap_target(
@@ -1114,6 +1201,7 @@ def converge_sound_design(
 
     # Early exit if already converged or no unlocked controls exist.
     if baseline_score["converged"] or p == 0:
+        early_hints = _collect_safety_hints(tgt_features, baseline_features)
         return {
             "ok": True,
             "dry_run": dry_run,
@@ -1128,6 +1216,8 @@ def converge_sound_design(
             "history": [],
             "baseline_features": baseline_features,
             "final_features": baseline_features,
+            "safety_hints": early_hints,
+            "mono_sub_warning": early_hints[0] if early_hints else None,
         }
 
     # Dry-run: compute Phase A planned jump without calling apply_fn.
@@ -1140,6 +1230,7 @@ def converge_sound_design(
             for j in range(p)
         ]
         proposed = _build_change_list(ctrl_specs, theta_baseline, cand0)
+        dry_hints = _collect_safety_hints(tgt_features, baseline_features)
         return {
             "ok": True,
             "dry_run": True,
@@ -1155,6 +1246,8 @@ def converge_sound_design(
             "history": [],
             "baseline_features": baseline_features,
             "final_features": baseline_features,
+            "safety_hints": dry_hints,
+            "mono_sub_warning": dry_hints[0] if dry_hints else None,
         }
 
     # Active optimization state.
@@ -1417,6 +1510,7 @@ def converge_sound_design(
 
     step_error = apply_error or audition_error
     ok = (rollback_error is None) and (step_error is None or best_iteration > 0)
+    final_hints = _collect_safety_hints(tgt_features, best_features)
 
     result: dict[str, Any] = {
         "ok": ok,
@@ -1432,6 +1526,8 @@ def converge_sound_design(
         "history": history,
         "baseline_features": baseline_features,
         "final_features": best_features,
+        "safety_hints": final_hints,
+        "mono_sub_warning": final_hints[0] if final_hints else None,
     }
     if step_error is not None and rollback_error is not None:
         result["error"] = f"{step_error}; rollback failed: {rollback_error}"
@@ -1646,6 +1742,7 @@ __all__ = [
     "SimulatedSynthEngine",
     "converge_sound_design",
     "extract_audio_timbre_features",
+    "mono_sub_safety_hint",
     "resolve_sound_target",
     "score_timbral_distance",
 ]

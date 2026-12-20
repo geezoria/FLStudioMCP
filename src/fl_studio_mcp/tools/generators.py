@@ -8,6 +8,7 @@ drop in a full beat or progression without reasoning about MIDI numbers.
 from __future__ import annotations
 
 import logging
+import math
 import os
 import random
 import re
@@ -85,6 +86,29 @@ def _ensure_pcm_wav(path: Path) -> Path:
     return path
 
 
+def _format_canonical_notes(notes_bars: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Normalize generator note dicts into canonical offline/FL-ready bar coordinates."""
+    out: list[dict[str, Any]] = []
+    for n in notes_bars:
+        t = round(max(0.0, float(n.get("time_bars", n.get("time", n.get("start_bar", 0.0))))), 5)
+        d = round(max(0.015625, float(n.get("duration_bars", n.get("duration", n.get("length_bars", 0.25))))), 5)
+        vel = round(max(0.05, min(1.0, float(n.get("velocity", 0.8)))), 3)
+        midi = max(0, min(127, int(round(n["midi"]))))
+        row: dict[str, Any] = {
+            "midi": midi,
+            "time_bars": t,
+            "start_bar": t,
+            "duration_bars": d,
+            "velocity": vel,
+        }
+        for opt in ("slide", "porta", "color", "pan", "muted", "release", "fcut", "fres", "pitchofs"):
+            if opt in n and n[opt] is not None:
+                row[opt] = n[opt]
+        out.append(row)
+    out.sort(key=lambda item: (item["time_bars"], item["midi"], 1 if item.get("slide") else 0))
+    return out
+
+
 def _emit_notes_to_piano_roll(notes_bars: list[dict], clear_first: bool = True,
                               channel: int | None = None,
                               pattern: int | None = None) -> dict:
@@ -100,8 +124,8 @@ def _emit_notes_to_piano_roll(notes_bars: list[dict], clear_first: bool = True,
     for n in notes_bars:
         row: dict[str, Any] = {
             "midi": int(n["midi"]),
-            "time_bars": float(n.get("time", n.get("time_bars", 0))),
-            "duration_bars": float(n.get("duration", n.get("duration_bars", 1.0))),
+            "time_bars": float(n.get("time", n.get("time_bars", n.get("start_bar", 0)))),
+            "duration_bars": float(n.get("duration", n.get("duration_bars", n.get("length_bars", 1.0)))),
             "velocity": float(n.get("velocity", 0.8)),
         }
         for opt in ("slide", "porta", "color", "pan", "muted", "release", "fcut", "fres", "pitchofs"):
@@ -116,20 +140,28 @@ def _emit_notes_to_piano_roll(notes_bars: list[dict], clear_first: bool = True,
 
 NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
 
+_PITCH_CLASS_MAP: dict[str, int] = {
+    "C": 0, "C#": 1, "Db": 1, "D": 2, "D#": 3, "Eb": 3,
+    "E": 4, "Fb": 4, "E#": 5, "F": 5, "F#": 6, "Gb": 6,
+    "G": 7, "G#": 8, "Ab": 8, "A": 9, "A#": 10, "Bb": 10,
+    "B": 11, "Cb": 11, "B#": 0,
+}
+
 SCALES: dict[str, list[int]] = {
-    "major":          [0, 2, 4, 5, 7, 9, 11],
-    "minor":          [0, 2, 3, 5, 7, 8, 10],
-    "harmonic_minor": [0, 2, 3, 5, 7, 8, 11],
-    "melodic_minor":  [0, 2, 3, 5, 7, 9, 11],
-    "dorian":         [0, 2, 3, 5, 7, 9, 10],
-    "phrygian":       [0, 1, 3, 5, 7, 8, 10],
-    "lydian":         [0, 2, 4, 6, 7, 9, 11],
-    "mixolydian":     [0, 2, 4, 5, 7, 9, 10],
-    "locrian":        [0, 1, 3, 5, 6, 8, 10],
-    "pentatonic":     [0, 2, 4, 7, 9],
-    "minor_pent":     [0, 3, 5, 7, 10],
-    "blues":          [0, 3, 5, 6, 7, 10],
-    "chromatic":      list(range(12)),
+    "major":             [0, 2, 4, 5, 7, 9, 11],
+    "minor":             [0, 2, 3, 5, 7, 8, 10],
+    "harmonic_minor":    [0, 2, 3, 5, 7, 8, 11],
+    "melodic_minor":     [0, 2, 3, 5, 7, 9, 11],
+    "dorian":            [0, 2, 3, 5, 7, 9, 10],
+    "phrygian":          [0, 1, 3, 5, 7, 8, 10],
+    "phrygian_dominant": [0, 1, 4, 5, 7, 8, 10],
+    "lydian":            [0, 2, 4, 6, 7, 9, 11],
+    "mixolydian":        [0, 2, 4, 5, 7, 9, 10],
+    "locrian":           [0, 1, 3, 5, 6, 8, 10],
+    "pentatonic":        [0, 2, 4, 7, 9],
+    "minor_pent":        [0, 3, 5, 7, 10],
+    "blues":             [0, 3, 5, 6, 7, 10],
+    "chromatic":         list(range(12)),
 }
 
 # chord quality -> semitone intervals from root
@@ -137,17 +169,59 @@ CHORDS: dict[str, list[int]] = {
     "maj":   [0, 4, 7],
     "min":   [0, 3, 7],
     "dim":   [0, 3, 6],
+    "dim7":  [0, 3, 6, 9],
+    "m7b5":  [0, 3, 6, 10],
     "aug":   [0, 4, 8],
     "sus2":  [0, 2, 7],
     "sus4":  [0, 5, 7],
+    "7sus4": [0, 5, 7, 10],
     "maj7":  [0, 4, 7, 11],
     "min7":  [0, 3, 7, 10],
     "7":     [0, 4, 7, 10],
+    "7alt":  [0, 4, 8, 10, 13],
+    "7b9":   [0, 4, 7, 10, 13],
+    "7#9":   [0, 4, 7, 10, 15],
+    "7#5":   [0, 4, 8, 10],
+    "7b5":   [0, 4, 6, 10],
+    "9":     [0, 4, 7, 10, 14],
     "min9":  [0, 3, 7, 10, 14],
     "maj9":  [0, 4, 7, 11, 14],
     "add9":  [0, 4, 7, 14],
+    "madd9": [0, 3, 7, 14],
     "6":     [0, 4, 7, 9],
     "min6":  [0, 3, 7, 9],
+    "min11": [0, 3, 7, 10, 14, 17],
+    "maj13": [0, 4, 7, 11, 14, 21],
+    "5":     [0, 7],
+}
+
+_CHORD_QUALITY_ALIASES: dict[str, str] = {
+    "": "maj", "maj": "maj", "M": "maj", "Δ": "maj",
+    "m": "min", "min": "min", "-": "min",
+    "dim": "dim", "°": "dim", "o": "dim",
+    "dim7": "dim7", "°7": "dim7", "o7": "dim7",
+    "m7b5": "m7b5", "min7b5": "m7b5", "ø": "m7b5", "ø7": "m7b5", "-7b5": "m7b5",
+    "aug": "aug", "+": "aug",
+    "sus2": "sus2", "2": "sus2",
+    "sus4": "sus4", "sus": "sus4",
+    "7sus4": "7sus4", "7sus": "7sus4",
+    "maj7": "maj7", "M7": "maj7", "Δ7": "maj7",
+    "m7": "min7", "min7": "min7", "-7": "min7",
+    "7": "7", "dom7": "7",
+    "7alt": "7alt", "alt": "7alt", "7#9b13": "7alt", "7b9#5": "7alt",
+    "7b9": "7b9", "7#9": "7#9",
+    "7#5": "7#5", "aug7": "7#5", "+7": "7#5",
+    "7b5": "7b5",
+    "9": "9", "dom9": "9",
+    "m9": "min9", "min9": "min9", "-9": "min9",
+    "maj9": "maj9", "M9": "maj9", "Δ9": "maj9",
+    "add9": "add9", "add2": "add9",
+    "madd9": "madd9", "minadd9": "madd9",
+    "6": "6", "maj6": "6",
+    "m6": "min6", "min6": "min6", "-6": "min6",
+    "m11": "min11", "min11": "min11",
+    "maj13": "maj13", "M13": "maj13",
+    "5": "5",
 }
 
 # Roman-numeral progressions in a diatonic scale (0-indexed scale-degree + chord quality)
@@ -161,7 +235,28 @@ COMMON_PROGRESSIONS: dict[str, list[tuple[int, str]]] = {
     "i-iv-v":          [(0, "min"), (3, "min"), (4, "min")],
     "i-VII-VI-V":      [(0, "min"), (6, "maj"), (5, "maj"), (4, "maj")],
     "12-bar-blues":    [(0, "7")] * 4 + [(3, "7")] * 2 + [(0, "7")] * 2 + [(4, "7"), (3, "7"), (0, "7"), (4, "7")],
+    # Dark trap, UK drill, and modern R&B / Pop progressions
+    "i-VI":            [(0, "min"), (5, "maj")],
+    "i-bII":           [(0, "min"), (1, "maj")],
+    "i-VI-i-V":        [(0, "min"), (5, "maj"), (0, "min"), (4, "maj")],
+    "i-iv-bVI-V":      [(0, "min"), (3, "min"), (5, "maj"), (4, "maj")],
+    "i-bVII-bVI-V":    [(0, "min"), (6, "maj"), (5, "maj"), (4, "maj")],
+    "i9-VI7-iv9-V7":   [(0, "min9"), (5, "maj7"), (3, "min9"), (4, "7")],
+    "i-bVI-bIII-bVII": [(0, "min"), (5, "maj"), (2, "maj"), (6, "maj")],
+    "i7-iv7-bVI7-V7":  [(0, "min7"), (3, "min7"), (5, "maj7"), (4, "7")],
 }
+PROGRESSIONS = COMMON_PROGRESSIONS
+
+_MAJOR_DEGREES = (0, 2, 4, 5, 7, 9, 11)
+_ROMAN_NUMERALS: dict[str, int] = {
+    "i": 0, "ii": 1, "iii": 2, "iv": 3, "v": 4, "vi": 5, "vii": 6,
+}
+_ROMAN_TOKEN_RE = re.compile(
+    r"^([b#♭♯]?)([IiVv]+)([^/\s]*)(?:/([b#♭♯]?)([IiVv]+))?$"
+)
+_CHORD_SYMBOL_RE = re.compile(
+    r"^([A-Ga-g])([#b♯♭]?)([^/\s]*)(?:/([A-Ga-g])([#b♯♭]?))?$"
+)
 
 
 def _parse_root(root: str) -> int:
@@ -185,13 +280,306 @@ def _chord_midi(root_midi: int, quality: str, inversion: int = 0) -> list[int]:
     return [root_midi + x for x in iv]
 
 
+def _normalize_quality(raw_qual: str, *, default_minor: bool = False) -> str:
+    cleaned = raw_qual.strip().replace("(", "").replace(")", "")
+    if cleaned == "":
+        return "min" if default_minor else "maj"
+    if cleaned in CHORDS:
+        return cleaned
+    if cleaned in _CHORD_QUALITY_ALIASES:
+        return _CHORD_QUALITY_ALIASES[cleaned]
+    lower = cleaned.lower()
+    if lower in CHORDS:
+        return lower
+    if lower in _CHORD_QUALITY_ALIASES:
+        return _CHORD_QUALITY_ALIASES[lower]
+    raise ValueError(f"unknown chord quality: {raw_qual!r}")
+
+
+def _roman_semitone_offset(acc: str, numeral_lower: str, scale_deg: list[int]) -> int:
+    deg = _ROMAN_NUMERALS[numeral_lower]
+    if acc:
+        shift = -1 if acc in ("b", "♭") else 1
+        return (_MAJOR_DEGREES[deg] + shift) % 12
+    if len(scale_deg) == 7:
+        return scale_deg[deg]
+    return _MAJOR_DEGREES[deg]
+
+
+def _parse_roman_token(
+    token: str,
+    root_midi: int,
+    scale_deg: list[int],
+) -> dict[str, Any] | None:
+    m = _ROMAN_TOKEN_RE.match(token.strip())
+    if not m:
+        return None
+    acc, numeral, qual_raw, sec_acc, sec_numeral = m.groups()
+    num_low = numeral.lower()
+    if num_low not in _ROMAN_NUMERALS:
+        return None
+    if sec_numeral is not None and sec_numeral.lower() not in _ROMAN_NUMERALS:
+        return None
+
+    is_minor_case = numeral == num_low
+    if sec_numeral is not None:
+        # Secondary dominant / tonicization (e.g. V/vi, V7/V, ii/V)
+        target_semi = _roman_semitone_offset(sec_acc or "", sec_numeral.lower(), scale_deg)
+        rel_deg = _ROMAN_NUMERALS[num_low]
+        rel_shift = -1 if acc in ("b", "♭") else (1 if acc in ("#", "♯") else 0)
+        rel_semi = (_MAJOR_DEGREES[rel_deg] + rel_shift) % 12
+        semitone = (target_semi + rel_semi) % 12
+    else:
+        semitone = _roman_semitone_offset(acc or "", num_low, scale_deg)
+
+    q_clean = qual_raw.strip().replace("(", "").replace(")", "")
+    if q_clean == "":
+        quality = "min" if is_minor_case else "maj"
+    elif q_clean == "7":
+        if is_minor_case:
+            quality = "min7"
+        elif sec_numeral is not None or num_low == "v":
+            quality = "7"
+        elif num_low in ("i", "iv", "vi"):
+            quality = "maj7"
+        else:
+            quality = "7"
+    elif q_clean == "9":
+        quality = "min9" if is_minor_case else ("9" if num_low == "v" else "maj9")
+    else:
+        quality = _normalize_quality(q_clean, default_minor=is_minor_case)
+
+    chord_root = root_midi + semitone
+    root_pc = chord_root % 12
+    return {
+        "symbol": token.strip(),
+        "root_pc": root_pc,
+        "root_midi": chord_root,
+        "bass_pc": root_pc,
+        "quality": quality,
+        "intervals": CHORDS[quality][:],
+    }
+
+
+def _parse_chord_symbol(token: str, root_midi: int) -> dict[str, Any]:
+    tok = token.strip()
+    m = _CHORD_SYMBOL_RE.match(tok)
+    if not m:
+        raise ValueError(f"could not parse chord token: {token!r}")
+    letter, acc, qual_raw, bass_letter, bass_acc = m.groups()
+    acc_norm = acc.replace("♯", "#").replace("♭", "b")
+    note_key = letter.upper() + acc_norm
+    if note_key not in _PITCH_CLASS_MAP:
+        raise ValueError(f"bad chord root in {token!r}")
+    root_pc = _PITCH_CLASS_MAP[note_key]
+
+    if bass_letter:
+        b_acc = (bass_acc or "").replace("♯", "#").replace("♭", "b")
+        bass_key = bass_letter.upper() + b_acc
+        if bass_key not in _PITCH_CLASS_MAP:
+            raise ValueError(f"bad slash bass in {token!r}")
+        bass_pc = _PITCH_CLASS_MAP[bass_key]
+    else:
+        bass_pc = root_pc
+
+    quality = _normalize_quality(qual_raw, default_minor=False)
+    base_oct = (root_midi // 12) * 12
+    chord_root = base_oct + root_pc
+    if chord_root - root_midi > 6:
+        chord_root -= 12
+    elif root_midi - chord_root > 6:
+        chord_root += 12
+    return {
+        "symbol": tok,
+        "root_pc": root_pc,
+        "root_midi": chord_root,
+        "bass_pc": bass_pc,
+        "quality": quality,
+        "intervals": CHORDS[quality][:],
+    }
+
+
+def _split_progression_tokens(text: str) -> list[str]:
+    s = text.strip()
+    if not s:
+        raise ValueError("progression cannot be empty")
+    if any(sep in s for sep in ("|", ",", ";")):
+        return [tok.strip() for tok in re.split(r"[|,;]+", s) if tok.strip()]
+    if " - " in s or " – " in s or " — " in s:
+        return [tok.strip() for tok in re.split(r"\s+[-–—]\s+", s) if tok.strip()]
+    if re.search(r"\s+", s):
+        return [tok.strip() for tok in re.split(r"\s+", s) if tok.strip()]
+    return [tok.strip() for tok in s.split("-") if tok.strip()]
+
+
+def _resolve_progression(
+    progression: str | list[str] | tuple[str, ...],
+    root_midi: int,
+    scale: str,
+) -> list[dict[str, Any]]:
+    """Resolve a template name, Roman-numeral string, or custom chord symbol list/string."""
+    if scale not in SCALES:
+        raise ValueError(f"unknown scale: {scale}")
+    scale_deg = SCALES[scale]
+
+    if isinstance(progression, str):
+        key = progression.strip()
+        if key in COMMON_PROGRESSIONS:
+            # Respect explicit chromatic accidentals encoded in template names (e.g. bII, bVI, bVII)
+            raw_tokens = key.split("-")
+            resolved: list[dict[str, Any]] = []
+            for idx, (degree, quality) in enumerate(COMMON_PROGRESSIONS[key]):
+                tok = raw_tokens[idx] if idx < len(raw_tokens) else ""
+                if tok.startswith(("b", "♭")):
+                    degree_offset = (_MAJOR_DEGREES[degree % 7] - 1) % 12
+                elif tok.startswith(("#", "♯")):
+                    degree_offset = (_MAJOR_DEGREES[degree % 7] + 1) % 12
+                else:
+                    degree_offset = scale_deg[degree % len(scale_deg)] + 12 * (degree // len(scale_deg))
+                chord_root = root_midi + degree_offset
+                root_pc = chord_root % 12
+                resolved.append({
+                    "symbol": tok or f"{NOTE_NAMES[root_pc]}{quality}",
+                    "root_pc": root_pc,
+                    "root_midi": chord_root,
+                    "bass_pc": root_pc,
+                    "quality": quality,
+                    "intervals": CHORDS[quality][:],
+                })
+            return resolved
+        tokens = _split_progression_tokens(key)
+    elif isinstance(progression, (list, tuple)):
+        tokens = [str(tok).strip() for tok in progression if str(tok).strip()]
+        if not tokens:
+            raise ValueError("progression list cannot be empty")
+    else:
+        raise ValueError(f"progression must be a string or list of chord symbols, got {type(progression).__name__}")
+
+    resolved = []
+    for tok in tokens:
+        roman = _parse_roman_token(tok, root_midi, scale_deg)
+        if roman is not None:
+            resolved.append(roman)
+        else:
+            resolved.append(_parse_chord_symbol(tok, root_midi))
+    return resolved
+
+
+def _voice_distance(prev: list[int], curr: list[int]) -> float:
+    """Symmetric voice-leading distance (average semitone movement per voice)."""
+    if not prev or not curr:
+        return 0.0
+    if len(prev) == len(curr):
+        return sum(abs(a - b) for a, b in zip(prev, curr)) / len(curr)
+    d1 = sum(min(abs(a - b) for b in prev) for a in curr) / len(curr)
+    d2 = sum(min(abs(a - b) for a in curr) for b in prev) / len(prev)
+    return 0.5 * (d1 + d2)
+
+
+def _choose_bass_midi(bass_pc: int, prev_bass: int | None, bass_center: int) -> int:
+    lo = max(33, bass_center - 7)
+    hi = min(60, bass_center + 7)
+    cands = [m for m in range(lo, hi + 1) if m % 12 == bass_pc]
+    if not cands:
+        base = (bass_center // 12) * 12 + bass_pc
+        cands = [base - 12, base, base + 12]
+        cands = [m for m in cands if 28 <= m <= 64] or [max(33, min(60, base))]
+    if prev_bass is None:
+        return min(cands, key=lambda m: abs(m - bass_center))
+    return min(cands, key=lambda m: (abs(m - prev_bass) + 0.15 * abs(m - bass_center), m))
+
+
+def _voice_lead_progression(
+    chords: list[dict[str, Any]],
+    *,
+    center_midi: int = 60,
+    voice_lead: bool = True,
+) -> list[list[int]]:
+    """Build smooth voice-led chord voicings (or root-position voicings when voice_lead=False)."""
+    if not voice_lead:
+        voicings: list[list[int]] = []
+        for ch in chords:
+            notes = sorted({ch["root_midi"] + iv for iv in ch["intervals"]})
+            if ch["bass_pc"] != ch["root_pc"]:
+                b_midi = ch["root_midi"] - ((ch["root_midi"] - ch["bass_pc"]) % 12)
+                if b_midi >= notes[0]:
+                    b_midi -= 12
+                notes = [b_midi, *notes]
+            voicings.append(notes)
+        return voicings
+
+    bass_center = max(38, min(54, center_midi - 10))
+    upper_center = max(58, min(74, center_midi + 3))
+    prev_bass: int | None = None
+    prev_upper: list[int] | None = None
+    voicings = []
+
+    for ch in chords:
+        bass_pc = int(ch["bass_pc"])
+        root_pc = int(ch["root_pc"])
+        all_pcs = list(dict.fromkeys((root_pc + iv) % 12 for iv in ch["intervals"]))
+        bass_midi = _choose_bass_midi(bass_pc, prev_bass, bass_center)
+
+        # For 4+ note chords (7ths, 9ths, 11ths), place bass anchor in LH and remaining chord tones in RH
+        # so every pitch class rings cleanly without mud; for triads/power chords, voice-lead full triad in RH
+        # over the clean bass anchor for rich pop/R&B piano voicings.
+        if len(all_pcs) >= 4 and bass_pc in all_pcs:
+            upper_pcs = sorted(pc for pc in all_pcs if pc != bass_pc)
+        else:
+            upper_pcs = sorted(all_pcs)
+
+        best_upper: list[int] | None = None
+        best_cost = 1e9
+        for start_oct in (36, 48, 60):
+            for inv in range(len(upper_pcs)):
+                rotated = upper_pcs[inv:] + upper_pcs[:inv]
+                cand: list[int] = [start_oct + rotated[0]]
+                for pc in rotated[1:]:
+                    nxt = start_oct + pc
+                    while nxt <= cand[-1]:
+                        nxt += 12
+                    cand.append(nxt)
+                if cand[0] < bass_midi + 3 or cand[-1] > upper_center + 16:
+                    continue
+                centroid = sum(cand) / len(cand)
+                # Penalize muddy low-register minor-2nd rubs below MIDI 55
+                mud_pen = sum(
+                    2.5 for a, b in zip(cand, cand[1:])
+                    if (b - a) == 1 and a < 55
+                )
+                if prev_upper is None:
+                    cost = abs(centroid - upper_center) + mud_pen
+                else:
+                    cost = _voice_distance(prev_upper, cand) + 0.14 * abs(centroid - upper_center) + mud_pen
+                if cost < best_cost:
+                    best_cost = cost
+                    best_upper = cand
+
+        if best_upper is None:
+            # Fallback close voicing strictly above bass_midi
+            best_upper = []
+            cur_min = bass_midi + 3
+            for pc in upper_pcs:
+                m = ((cur_min // 12) * 12) + pc
+                while m < cur_min:
+                    m += 12
+                best_upper.append(m)
+                cur_min = m + 1
+            best_upper.sort()
+
+        prev_bass = bass_midi
+        prev_upper = best_upper
+        voicings.append([bass_midi, *best_upper])
+    return voicings
+
+
 # ---------- drum grooves (GM MIDI drum map, 9-channel-agnostic values) -------
 
 # Standard FL Studio drum kit channel positions (0-based). Users can remap.
 KICK, SNARE, CLHAT, OPHAT, CLAP, TOM, RIDE = 0, 1, 2, 3, 4, 5, 6
 
 DRUM_PATTERNS: dict[str, dict[int, list[int]]] = {
-    # 16-step grids
+    # 16-step binary grids (for step sequencer & compatibility)
     "four_on_floor": {
         KICK:  [1,0,0,0, 1,0,0,0, 1,0,0,0, 1,0,0,0],
         SNARE: [0,0,0,0, 1,0,0,0, 0,0,0,0, 1,0,0,0],
@@ -202,10 +590,68 @@ DRUM_PATTERNS: dict[str, dict[int, list[int]]] = {
         SNARE: [0,0,0,0, 1,0,0,0, 0,0,0,0, 1,0,0,0],
         CLHAT: [1,0,1,0, 1,0,1,0, 1,0,1,0, 1,0,1,0],
     },
+    "boom_bap_swing": {
+        KICK:  [1,0,0,0, 0,0,0,1, 0,0,1,0, 0,0,0,0],
+        SNARE: [0,0,0,0, 1,0,0,0, 0,0,0,0, 1,0,0,0],
+        CLHAT: [1,0,1,0, 1,0,1,0, 1,0,1,0, 1,0,1,1],
+        OPHAT: [0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,1,0],
+    },
     "trap": {
         KICK:  [1,0,0,0, 0,0,1,0, 0,0,0,0, 0,1,0,0],
+        SNARE: [0,0,0,0, 0,0,0,0, 1,0,0,0, 0,0,0,0],
+        CLAP:  [0,0,0,0, 0,0,0,0, 1,0,0,0, 0,0,0,0],
+        CLHAT: [1,0,1,0, 1,0,1,0, 1,0,1,0, 1,0,1,0],
+        OPHAT: [0,0,0,0, 0,0,1,0, 0,0,0,0, 0,0,1,0],
+    },
+    "trap_halftime": {
+        KICK:  [1,0,0,0, 0,0,0,0, 0,0,1,0, 0,0,1,0],
+        SNARE: [0,0,0,0, 0,0,0,0, 1,0,0,0, 0,0,0,0],
+        CLAP:  [0,0,0,0, 0,0,0,0, 1,0,0,0, 0,0,0,0],
+        CLHAT: [1,0,1,0, 1,0,1,1, 1,0,1,0, 1,0,1,1],
+        OPHAT: [0,0,0,0, 0,0,1,0, 0,0,0,0, 0,0,1,0],
+    },
+    "dark_trap": {
+        KICK:  [1,0,0,0, 0,0,0,1, 0,0,1,0, 0,0,0,0],
+        SNARE: [0,0,0,0, 0,0,0,0, 1,0,0,0, 0,0,0,0],
+        CLAP:  [0,0,0,0, 0,0,0,0, 1,0,0,0, 0,0,0,0],
+        CLHAT: [1,0,1,0, 1,0,1,0, 1,0,1,0, 1,1,1,0],
+        OPHAT: [0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,1,0],
+    },
+    "uk_drill": {
+        KICK:  [1,0,0,0, 0,0,0,0, 0,0,1,0, 0,0,1,0],
+        SNARE: [0,0,0,0, 0,0,0,0, 1,0,0,0, 0,0,0,0],
+        CLAP:  [0,0,0,0, 0,0,0,0, 1,0,0,0, 0,0,0,0],
+        CLHAT: [1,0,0,1, 0,0,1,0, 1,0,0,1, 0,0,1,0],
+        OPHAT: [0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,1,0],
+    },
+    "atl_trap": {
+        KICK:  [1,0,0,1, 0,0,0,0, 0,0,1,0, 0,0,1,0],
+        SNARE: [0,0,0,0, 0,0,0,0, 1,0,0,0, 0,0,0,0],
+        CLAP:  [0,0,0,0, 0,0,0,0, 1,0,0,0, 0,0,0,0],
+        CLHAT: [1,0,1,0, 1,1,1,0, 1,0,1,0, 1,0,1,1],
+        OPHAT: [0,0,0,0, 0,0,1,0, 0,0,0,0, 0,0,1,0],
+    },
+    "melodic_house": {
+        KICK:  [1,0,0,0, 1,0,0,0, 1,0,0,0, 1,0,0,0],
+        CLAP:  [0,0,0,0, 1,0,0,0, 0,0,0,0, 1,0,0,0],
         SNARE: [0,0,0,0, 1,0,0,0, 0,0,0,0, 1,0,0,0],
-        CLHAT: [1,1,0,1, 1,0,1,1, 1,1,0,1, 1,1,1,1],
+        CLHAT: [1,1,0,1, 1,1,0,1, 1,1,0,1, 1,1,0,1],
+        OPHAT: [0,0,1,0, 0,0,1,0, 0,0,1,0, 0,0,1,0],
+    },
+    "techno": {
+        KICK:  [1,0,0,0, 1,0,0,0, 1,0,0,0, 1,0,0,0],
+        CLAP:  [0,0,0,0, 1,0,0,0, 0,0,0,0, 1,0,0,0],
+        CLHAT: [1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1],
+        OPHAT: [0,0,1,0, 0,0,1,0, 0,0,1,0, 0,0,1,0],
+        RIDE:  [0,0,1,0, 0,0,1,0, 0,0,1,0, 0,0,1,0],
+        TOM:   [0,0,0,1, 0,0,0,0, 0,0,0,0, 0,0,1,0],
+    },
+    "ukg": {
+        KICK:  [1,0,0,0, 0,0,0,0, 0,0,1,0, 0,0,0,0],
+        SNARE: [0,0,0,0, 1,0,0,0, 0,0,0,0, 1,0,0,0],
+        CLAP:  [0,0,0,0, 1,0,0,0, 0,0,0,0, 1,0,0,0],
+        CLHAT: [1,0,0,1, 1,0,1,0, 1,0,0,1, 1,0,1,0],
+        OPHAT: [0,0,1,0, 0,0,0,0, 0,0,1,0, 0,0,0,0],
     },
     "drum_and_bass": {
         KICK:  [1,0,0,0, 0,0,0,0, 0,0,1,0, 0,0,0,0],
@@ -235,6 +681,175 @@ DRUM_PATTERNS: dict[str, dict[int, list[int]]] = {
         CLHAT: [1,0,1,0, 1,0,1,0, 1,0,1,0, 1,0,1,0],
     },
 }
+
+
+def _hat_pitch_drop(hat_midi: int, step_index: int, used_pitches: set[int]) -> int:
+    """Compute a descending hi-hat roll pitch without colliding with kick/snare/clap MIDI notes."""
+    if step_index <= 0:
+        return hat_midi
+    # On single-channel sampler mappings (e.g. C5=60) drop by whole-steps; on GM 42 avoid 38/39/36
+    offsets = (0, -2, -4, -5) if hat_midi >= 48 else (0, -1, -2, -5)
+    raw = max(24, hat_midi + offsets[min(step_index, len(offsets) - 1)])
+    while raw in used_pitches and raw > 24:
+        raw -= 1
+    return raw
+
+
+def _build_rich_drum_notes(
+    style: str,
+    mm: dict[str, int],
+    step_bars: float,
+    repeats: int,
+) -> tuple[list[dict[str, Any]], float]:
+    """Generate expressive multi-velocity drum notes with rolls, pitch drops, swing & ghost snares."""
+    bar_span = 16.0 * step_bars
+    rep = max(1, int(repeats))
+    sym = {"kick": KICK, "snare": SNARE, "clhat": CLHAT,
+           "ophat": OPHAT, "clap": CLAP, "tom": TOM, "ride": RIDE}
+    used_non_hat = {mm[k] for k in ("kick", "snare", "clap", "ophat", "tom", "ride") if mm.get(k) is not None}
+
+    # Swing amount on odd 16ths (in 1-bar normalized units before scale)
+    swing_map = {
+        "boom_bap_swing": 0.014,
+        "ukg": 0.016,
+        "boom_bap": 0.008,
+    }
+    swing_16 = swing_map.get(style, 0.0)
+
+    # Rich trap/drill roll specifications: list of (start_bar_norm, subdiv, count, pitch_drop)
+    # subdiv: 24 -> 1/24 triplet roll, 32 -> 1/32 roll
+    roll_specs: dict[str, list[tuple[float, int, int, bool]]] = {
+        "trap":          [(0.375, 24, 3, True), (0.875, 32, 4, True)],
+        "trap_halftime": [(0.375, 24, 3, True), (0.875, 32, 4, True)],
+        "dark_trap":     [(0.625, 24, 3, True), (0.875, 32, 4, True)],
+        "atl_trap":      [(0.25, 32, 4, True),  (0.625, 24, 3, True), (0.875, 32, 4, True)],
+        "uk_drill":      [(0.625, 24, 3, True), (0.875, 32, 4, True)],
+    }
+    # Ghost snares: (bar_offset_norm, velocity)
+    ghost_snares: dict[str, list[tuple[float, float]]] = {
+        "trap":           [(0.4375, 0.36), (0.9375, 0.40)],
+        "trap_halftime":  [(0.375, 0.35),  (0.9375, 0.42)],
+        "dark_trap":      [(0.4375, 0.32), (0.75, 0.38)],
+        "atl_trap":       [(0.4375, 0.38), (0.9375, 0.44)],
+        "melodic_house":  [(0.9375, 0.36)],
+        "ukg":            [(0.4375, 0.40), (0.5625, 0.36), (0.9375, 0.42)],
+        "boom_bap_swing": [(0.5625, 0.36), (0.9375, 0.40)],
+    }
+
+    # UK Drill is natively a 2-bar bounce (Bar 1 snare on beat 3, Bar 2 delayed snare on beat 4)
+    if style == "uk_drill":
+        total_bars_count = rep * 2
+    else:
+        total_bars_count = rep
+
+    notes: list[dict[str, Any]] = []
+    style_rolls = roll_specs.get(style, [])
+    roll_windows = [(r_start, r_start + r_cnt / float(r_sub)) for r_start, r_sub, r_cnt, _ in style_rolls]
+
+    def _in_roll_window(pos_norm: float) -> bool:
+        return any(w0 - 1e-5 <= pos_norm < w1 - 1e-5 for w0, w1 in roll_windows)
+
+    for b in range(total_bars_count):
+        bar_base = b * bar_span
+        is_drill_bar2 = (style == "uk_drill" and (b % 2 == 1))
+
+        for drum, pos_code in sym.items():
+            hits = DRUM_PATTERNS[style].get(pos_code)
+            if not hits:
+                continue
+            midi_num = mm.get(drum)
+            if midi_num is None:
+                continue
+
+            # UK Drill Bar 2: delay primary snare/clap from beat 3 (step 8) to beat 4 (step 12)
+            # and adjust kick for authentic 2-bar drill bounce!
+            if is_drill_bar2 and drum in ("snare", "clap"):
+                eff_hits = [0,0,0,0, 0,0,0,0, 0,0,0,0, 1,0,0,0]
+            elif is_drill_bar2 and drum == "kick":
+                eff_hits = [1,0,0,0, 0,0,1,0, 0,0,0,0, 0,0,0,1]
+            else:
+                eff_hits = hits
+
+            for step_idx, bit in enumerate(eff_hits):
+                if not bit:
+                    continue
+                pos_norm = step_idx / 16.0
+                # Don't double regular closed hats on top of 1/24 or 1/32 rolls
+                if drum == "clhat" and _in_roll_window(pos_norm):
+                    continue
+                swing_off = swing_16 if (step_idx % 2 == 1) else 0.0
+                t_bars = bar_base + (pos_norm + swing_off) * bar_span
+
+                # Expressive per-voice & per-beat velocity dynamics (>= 3 distinct velocities)
+                if drum == "kick":
+                    vel = 0.96 if step_idx == 0 else (0.90 if step_idx in (4, 8, 12) else 0.84)
+                elif drum == "snare":
+                    vel = 0.92 if step_idx in (4, 8, 12) else 0.78
+                elif drum == "clap":
+                    vel = 0.86
+                elif drum == "ophat":
+                    vel = 0.74
+                elif drum == "ride":
+                    vel = 0.72 if step_idx in (2, 10) else 0.62
+                elif drum == "tom":
+                    vel = 0.76
+                else:  # clhat
+                    if step_idx % 4 == 0:
+                        vel = 0.78
+                    elif step_idx % 2 == 0:
+                        vel = 0.64
+                    else:
+                        vel = 0.48
+
+                dur = step_bars * (1.8 if drum == "ophat" else 0.9)
+                notes.append({
+                    "midi": midi_num,
+                    "time_bars": round(t_bars, 5),
+                    "duration_bars": round(dur, 5),
+                    "velocity": round(vel, 3),
+                })
+
+        # Add 1/24 triplet & 1/32 hi-hat rolls with pitch drops & velocity ramps
+        hat_midi = mm.get("clhat")
+        if hat_midi is not None and style_rolls:
+            for r_start, r_sub, r_cnt, do_drop in style_rolls:
+                sub_dur = (1.0 / float(r_sub)) * bar_span
+                for k in range(r_cnt):
+                    t_bars = bar_base + (r_start + k / float(r_sub)) * bar_span
+                    # Smooth rising velocity ramp across roll hits
+                    vel = 0.44 + (0.40 * k / max(1, r_cnt - 1))
+                    pitch = _hat_pitch_drop(hat_midi, k, used_non_hat) if do_drop else hat_midi
+                    notes.append({
+                        "midi": pitch,
+                        "time_bars": round(t_bars, 5),
+                        "duration_bars": round(sub_dur * 0.92, 5),
+                        "velocity": round(vel, 3),
+                    })
+
+        # Add ghost snares (and UK Drill counter-snare bounce!)
+        snare_midi = mm.get("snare")
+        if snare_midi is not None:
+            if style == "uk_drill":
+                # Signature UK Drill counter-snare ghosts on Bar 1 (0.375, 0.875) & Bar 2 (0.375, 0.625)
+                drill_ghosts = [(0.375, 0.46), (0.625, 0.56)] if is_drill_bar2 else [(0.375, 0.42), (0.875, 0.48)]
+                for g_pos, g_vel in drill_ghosts:
+                    notes.append({
+                        "midi": snare_midi,
+                        "time_bars": round(bar_base + g_pos * bar_span, 5),
+                        "duration_bars": round(0.0625 * bar_span * 0.85, 5),
+                        "velocity": g_vel,
+                    })
+            else:
+                for g_pos, g_vel in ghost_snares.get(style, []):
+                    swing_off = swing_16 if int(round(g_pos * 16)) % 2 == 1 else 0.0
+                    notes.append({
+                        "midi": snare_midi,
+                        "time_bars": round(bar_base + (g_pos + swing_off) * bar_span, 5),
+                        "duration_bars": round(0.0625 * bar_span * 0.85, 5),
+                        "velocity": g_vel,
+                    })
+
+    return _format_canonical_notes(notes), round(total_bars_count * bar_span, 5)
 
 
 # ---------- registration -----------------------------------------------------
@@ -334,18 +949,18 @@ def register(tools: ToolRegistrar) -> None:
 
     @tools.write("Write Chord Progression", destructive=True)
     def gen_emit_chord_progression(
-        channel: Annotated[int, Field(description=_GenChannelDesc)],
+        channel: Annotated[int | None, Field(description=_GenChannelDesc)] = 0,
         progression: Annotated[
-            str,
-            Field(description="Roman-numeral progression template from `gen_list_progressions` (e.g. 'I-V-vi-IV', 'i-VII-VI-V', 'ii-V-I')."),
+            str | list[str],
+            Field(description="Roman-numeral template from `gen_list_progressions` (e.g. 'I-V-vi-IV', 'i-bII', 'i9-VI7-iv9-V7'), a Roman numeral string with borrowed/secondary chords ('I-V/vi-vi-iv'), OR custom chord symbols as a list or delimited string (e.g. ['F#m9', 'Dmaj7', 'Bm9', 'C#7'], 'F#m9 - Dmaj7 - Bm9 - C#7', 'D/F#')."),
         ] = "I-V-vi-IV",
         root: Annotated[
             str,
-            Field(description="Key root pitch with octave (e.g. 'C4', 'A3', 'F#4')."),
+            Field(description="Key root pitch with octave (e.g. 'C4', 'A3', 'F#3'). Also sets the register center for custom chord symbols."),
         ] = "C4",
         scale: Annotated[
             str,
-            Field(description="Scale name from `gen_list_scales` matching the progression (e.g. 'major' or 'minor')."),
+            Field(description="Scale name from `gen_list_scales` matching the progression (e.g. 'major', 'minor', 'phrygian_dominant')."),
         ] = "major",
         chord_length_bars: Annotated[
             float,
@@ -355,45 +970,161 @@ def register(tools: ToolRegistrar) -> None:
             int,
             Field(description="Optional whole-octave transpose applied to all chords (e.g. -1 or +1; default 0)."),
         ] = 0,
+        voice_lead: Annotated[
+            bool,
+            Field(description="If True (default), select smooth inversions minimizing average voice movement while keeping a clean bass anchor; set False for root-position voicings."),
+        ] = True,
+        comping: Annotated[
+            Literal["block", "pop_pad", "rnb_syncopated", "arp_broken"],
+            Field(description="Rhythmic comping style: 'block' (sustained chords), 'pop_pad' (lush breathing pad), 'rnb_syncopated' (syncopated Rhodes stabs), or 'arp_broken' (broken rolling chords)."),
+        ] = "block",
+        strum_ms: Annotated[
+            float,
+            Field(description="Optional upward strum spread between chord voices in milliseconds (0.0..120.0, default 0.0)."),
+        ] = 0.0,
+        humanize: Annotated[
+            float,
+            Field(description="Optional humanization amount (0.0..1.0, default 0.0) adding subtle timing and velocity variation."),
+        ] = 0.0,
+        bpm: Annotated[
+            float,
+            Field(description="Project tempo in BPM used to convert `strum_ms` into bar offsets (default 120.0)."),
+        ] = 120.0,
+        seed: Annotated[
+            int | None,
+            Field(description="Optional integer seed for reproducible `humanize` micro-timing/velocity variation."),
+        ] = None,
         pattern: Annotated[int | None, Field(description=_GenPatternDesc)] = None,
         clear_first: Annotated[bool, Field(description=_GenClearDesc)] = True,
+        dry_run: Annotated[
+            bool,
+            Field(description="If True, return the generated voice-led notes offline without connecting to FL Studio; False (default) writes to the Piano Roll."),
+        ] = False,
     ) -> dict[str, Any]:
-        """Generate a preset Roman-numeral chord progression and write it into a channel's Piano Roll.
+        """Generate a voice-led Roman-numeral or custom chord progression and write it into a Piano Roll (or preview offline with `dry_run=True`).
 
-        Use for quick diatonic progressions; use `piano_roll_add_notes` (with
-        `gen_chord_notes`) for custom voicings, inversions, or non-diatonic harmony, and
-        pair with `gen_emit_bassline` using the same `progression`/`root`/`scale`. Defaults
-        to `clear_first=True` (replaces existing notes on `channel`); verify via `piano_roll_read`.
+        Supports built-in templates, borrowed/secondary Roman numerals (`bII`, `bVI`, `iv`, `V/vi`),
+        and custom chord symbol lists/strings (`F#m9`, `Dmaj7`, `Bm9`, `C#7`, `7alt`, `sus2`, `sus4`,
+        `add9`, `dim`, slash chords `D/F#`), with minimal voice leading, comping styles, strumming,
+        and humanization. Defaults to `clear_first=True`; verify via `piano_roll_read`.
         """
-        if progression not in COMMON_PROGRESSIONS:
-            raise ValueError(f"unknown progression: {progression}; see gen_list_progressions")
-        if scale not in SCALES:
-            raise ValueError(f"unknown scale: {scale}")
-        scale_deg = SCALES[scale]
-        root_midi = _parse_root(root) + 12 * octave_shift
+        if chord_length_bars <= 0:
+            raise ValueError("chord_length_bars must be > 0")
+        if strum_ms < 0 or strum_ms > 250:
+            raise ValueError("strum_ms must be between 0 and 250")
+        if humanize < 0 or humanize > 1.0:
+            raise ValueError("humanize must be between 0.0 and 1.0")
 
-        notes: list[dict] = []
+        root_midi = _parse_root(root) + 12 * octave_shift
+        resolved = _resolve_progression(progression, root_midi, scale)
+        voicings = _voice_lead_progression(resolved, center_midi=root_midi, voice_lead=voice_lead)
+
+        eff_bpm = max(40.0, min(300.0, float(bpm)))
+        sec_per_bar = 4.0 * 60.0 / eff_bpm
+        strum_bars = (float(strum_ms) / 1000.0) / sec_per_bar if strum_ms > 0 else 0.0
+        rnd = random.Random(seed)
+
+        notes: list[dict[str, Any]] = []
         t = 0.0
-        for degree, quality in COMMON_PROGRESSIONS[progression]:
-            degree_offset = scale_deg[degree % len(scale_deg)] + 12 * (degree // len(scale_deg))
-            chord_root = root_midi + degree_offset
-            for n in _chord_midi(chord_root, quality):
-                notes.append({"midi": n, "time": t, "duration": chord_length_bars, "velocity": 0.78})
+
+        def _emit_strike(voicing_notes: list[int], start_t: float, dur: float, base_vel: float) -> None:
+            ordered = sorted(voicing_notes)
+            n_voices = len(ordered)
+            for v_idx, pitch in enumerate(ordered):
+                # Subtle piano voicing contour: firm bass, balanced inner voices, singing top voice
+                if v_idx == 0:
+                    v_bias = 0.04
+                elif v_idx == n_voices - 1:
+                    v_bias = 0.03
+                else:
+                    v_bias = -0.03
+                jitter_t = rnd.uniform(-0.006, 0.006) * humanize if humanize > 0 else 0.0
+                jitter_v = rnd.uniform(-0.10, 0.10) * humanize if humanize > 0 else 0.0
+                note_t = max(0.0, start_t + v_idx * strum_bars + jitter_t)
+                note_d = max(0.03125, dur - v_idx * strum_bars * 0.5)
+                notes.append({
+                    "midi": pitch,
+                    "time_bars": note_t,
+                    "duration_bars": note_d,
+                    "velocity": max(0.15, min(1.0, base_vel + v_bias + jitter_v)),
+                })
+
+        for voicing in voicings:
+            bass = voicing[0]
+            upper = voicing[1:] if len(voicing) > 1 else voicing
+            if comping == "block":
+                _emit_strike(voicing, t, chord_length_bars * 0.98, 0.78)
+            elif comping == "pop_pad":
+                # Warm sustained bass + gently breathing pad re-articulation on half-bar
+                _emit_strike([bass], t, chord_length_bars * 0.98, 0.76)
+                _emit_strike(upper, t, chord_length_bars * 0.48, 0.70)
+                if chord_length_bars >= 0.5:
+                    _emit_strike(upper, t + chord_length_bars * 0.5, chord_length_bars * 0.47, 0.64)
+            elif comping == "rnb_syncopated":
+                # Neo-soul / R&B syncopated Rhodes: downbeat + dotted-8th push + 4th-beat pickup
+                _emit_strike([bass], t, chord_length_bars * 0.96, 0.82)
+                hits = (
+                    (0.0, 0.34, 0.80),
+                    (0.375, 0.22, 0.68),
+                    (0.75, 0.22, 0.74),
+                )
+                for h_off, h_dur, h_vel in hits:
+                    _emit_strike(upper, t + h_off * chord_length_bars, h_dur * chord_length_bars, h_vel)
+            elif comping == "arp_broken":
+                # Sustained bass anchor with broken rolling upper voices
+                _emit_strike([bass], t, chord_length_bars * 0.96, 0.80)
+                arp_pool = list(upper) + (list(reversed(upper[1:-1])) if len(upper) > 2 else [])
+                steps = max(4, int(round(chord_length_bars * 8)))
+                step_d = chord_length_bars / steps
+                for s_idx in range(steps):
+                    pitch = arp_pool[s_idx % len(arp_pool)]
+                    accent = 0.80 if s_idx % 2 == 0 else 0.66
+                    jitter_t = rnd.uniform(-0.005, 0.005) * humanize if humanize > 0 else 0.0
+                    jitter_v = rnd.uniform(-0.08, 0.08) * humanize if humanize > 0 else 0.0
+                    notes.append({
+                        "midi": pitch,
+                        "time_bars": max(0.0, t + s_idx * step_d + jitter_t),
+                        "duration_bars": step_d * 0.92,
+                        "velocity": max(0.15, min(1.0, accent + jitter_v)),
+                    })
+            else:
+                raise ValueError(f"unknown comping style: {comping!r}")
             t += chord_length_bars
 
-        return _emit_notes_to_piano_roll(notes, clear_first=clear_first,
+        formatted = _format_canonical_notes(notes)
+        moves = [
+            _voice_distance(a, b)
+            for a, b in zip(voicings, voicings[1:])
+        ]
+        avg_move = round(sum(moves) / len(moves), 3) if moves else 0.0
+
+        if dry_run:
+            return {
+                "ok": True,
+                "dry_run": True,
+                "chords": [c["symbol"] for c in resolved],
+                "voicings": voicings,
+                "voice_lead": voice_lead,
+                "comping": comping,
+                "avg_voice_movement_semitones": avg_move,
+                "bars": round(t, 5),
+                "note_count": len(formatted),
+                "notes": formatted,
+            }
+
+        return _emit_notes_to_piano_roll(formatted, clear_first=clear_first,
                                          channel=channel, pattern=pattern)
 
     @tools.write("Write Scale Melody", destructive=True)
     def gen_emit_melody(
-        channel: Annotated[int, Field(description=_GenChannelDesc)],
+        channel: Annotated[int | None, Field(description=_GenChannelDesc)] = 0,
         root: Annotated[
             str,
             Field(description="Scale root pitch with octave (e.g. 'A4', 'C4')."),
         ] = "C4",
         scale: Annotated[
             str,
-            Field(description="Scale name from `gen_list_scales` (e.g. 'minor', 'minor_pent', 'dorian')."),
+            Field(description="Scale name from `gen_list_scales` (e.g. 'minor', 'minor_pent', 'dorian', 'phrygian_dominant')."),
         ] = "minor",
         length_bars: Annotated[
             float,
@@ -411,44 +1142,179 @@ def register(tools: ToolRegistrar) -> None:
             int | None,
             Field(description="Optional integer random seed for reproducible melodic phrases; omit for a fresh variation each call."),
         ] = None,
+        form: Annotated[
+            Literal["ABAC", "AAB", "ABAB"],
+            Field(description="Phrase motif structure across 4-bar cycles: 'ABAC' (call/answer/return/cadence, default), 'AAB', or 'ABAB'."),
+        ] = "ABAC",
+        progression: Annotated[
+            str | list[str] | None,
+            Field(description="Optional chord progression (template or custom chord list) so strong beats target each bar's chord tones."),
+        ] = None,
         pattern: Annotated[int | None, Field(description=_GenPatternDesc)] = None,
         clear_first: Annotated[bool, Field(description=_GenClearDesc)] = True,
+        dry_run: Annotated[
+            bool,
+            Field(description="If True, return the generated motif melody offline without connecting to FL Studio; False (default) writes to the Piano Roll."),
+        ] = False,
     ) -> dict[str, Any]:
-        """Generate a stepwise in-key melody and write it into a channel's Piano Roll.
+        """Generate an ABAC/AAB motif-structured in-key melody with chord-tone anchors, rhythmic rests, and non-overlapping monophonic durations.
 
-        Use to sketch an instant scale-locked melody idea (supply `seed` to reproduce);
-        use `piano_roll_add_notes` for exact hand-crafted melodies, `voice_to_piano_roll`
-        for hummed melodies, or `audio_melody_to_piano_roll` for melodies extracted from
-        audio files. Defaults to `clear_first=True`; verify with `piano_roll_read`.
+        Use to sketch an instant singable melody idea (supply `seed` to reproduce or `dry_run=True`
+        for offline `.flp` workflows). Defaults to `clear_first=True`; verify with `piano_roll_read`.
         """
         if scale not in SCALES:
             raise ValueError(f"unknown scale: {scale}")
+        if length_bars <= 0:
+            raise ValueError("length_bars must be > 0")
+        if note_duration_bars <= 0:
+            raise ValueError("note_duration_bars must be > 0")
+
         rnd = random.Random(seed)
         root_midi = _parse_root(root)
         scale_deg = SCALES[scale]
-        pool = [root_midi + s + 12 * o for o in range(octave_range) for s in scale_deg]
-        total_notes = max(1, int(length_bars / note_duration_bars))
-        notes: list[dict] = []
-        prev = rnd.choice(pool)
-        for i in range(total_notes):
-            # bias toward small steps
-            candidates = sorted(pool, key=lambda p: abs(p - prev))[: max(5, len(pool) // 3)]
-            prev = rnd.choice(candidates)
-            notes.append({
-                "midi": prev,
-                "time": i * note_duration_bars,
-                "duration": note_duration_bars * rnd.choice([0.8, 1.0, 1.0, 1.2]),
-                "velocity": round(rnd.uniform(0.55, 0.95), 2),
-            })
-        return _emit_notes_to_piano_roll(notes, clear_first=clear_first,
+        eff_oct = max(1, int(octave_range))
+        pool = sorted({root_midi + s + 12 * o for o in range(eff_oct) for s in scale_deg})
+        root_pc = root_midi % 12
+
+        # Chord-tone pitch classes per bar (from explicit progression or tonic/subdominant/dominant triad cycles)
+        bar_chord_pcs: list[set[int]] = []
+        if progression is not None:
+            resolved_chords = _resolve_progression(progression, root_midi, scale)
+            for ch in resolved_chords:
+                bar_chord_pcs.append({(ch["root_pc"] + iv) % 12 for iv in ch["intervals"][:4]})
+        else:
+            n_deg = len(scale_deg)
+            for deg_idx in (0, min(5, n_deg - 1), min(3, n_deg - 1), min(4, n_deg - 1)):
+                triad_pcs = {
+                    (root_pc + scale_deg[(deg_idx + step) % n_deg]) % 12
+                    for step in (0, 2, 4)
+                }
+                bar_chord_pcs.append(triad_pcs)
+
+        def _snap_idx(target_idx: int, chord_pcs: set[int], *, prefer_chord: bool) -> int:
+            idx = max(0, min(len(pool) - 1, target_idx))
+            if not prefer_chord or (pool[idx] % 12) in chord_pcs:
+                return idx
+            for delta in (1, -1, 2, -2, 3, -3):
+                cand = idx + delta
+                if 0 <= cand < len(pool) and (pool[cand] % 12) in chord_pcs:
+                    return cand
+            return idx
+
+        # Rhythmic motif cells (onset, dur) inside a 1-bar frame, each leaving >= 30% rhythmic breathing room
+        if note_duration_bars <= 0.15:
+            cells = [
+                [(0.0, 0.125), (0.125, 0.125), (0.25, 0.1875), (0.5, 0.125), (0.625, 0.125)],
+                [(0.0, 0.1875), (0.25, 0.125), (0.375, 0.125), (0.625, 0.1875)],
+                [(0.125, 0.125), (0.25, 0.125), (0.375, 0.1875), (0.625, 0.125)],
+            ]
+        elif note_duration_bars >= 0.4:
+            cells = [
+                [(0.0, 0.35), (0.5, 0.25)],
+                [(0.0, 0.25), (0.375, 0.30)],
+            ]
+        else:
+            cells = [
+                [(0.0, 0.1875), (0.25, 0.125), (0.375, 0.22), (0.625, 0.15)],
+                [(0.0, 0.22), (0.375, 0.125), (0.5, 0.20)],
+                [(0.0, 0.125), (0.25, 0.22), (0.5, 0.125), (0.625, 0.18)],
+                [(0.125, 0.125), (0.25, 0.22), (0.5, 0.22)],
+            ]
+
+        motif_rhythm_a = rnd.choice(cells)
+        motif_rhythm_b = rnd.choice([c for c in cells if c != motif_rhythm_a] or cells)
+
+        # Build an expressive Motif A contour in scale-index offsets
+        contour_shapes = [
+            [0, 1, 2, 1, 0],
+            [0, 2, 1, 3, 2],
+            [2, 1, 0, 2, 1],
+            [0, 1, 3, 2, 1],
+        ]
+        contour_a = rnd.choice(contour_shapes)
+        anchor_base = _snap_idx(min(len(pool) - 1, max(0, len(pool) // 3)), bar_chord_pcs[0], prefer_chord=True)
+
+        form_map = {
+            "ABAC": ("A", "B", "A", "C"),
+            "AAB":  ("A", "A", "B", "C"),
+            "ABAB": ("A", "B", "A", "B"),
+        }
+        phrase_slots = form_map[form]
+        num_bars = max(1, int(math.ceil(length_bars)))
+        raw_notes: list[dict[str, Any]] = []
+
+        for b in range(num_bars):
+            slot = phrase_slots[b % len(phrase_slots)]
+            chord_pcs = bar_chord_pcs[b % len(bar_chord_pcs)]
+            if slot == "A":
+                rhythm = motif_rhythm_a
+                offsets = contour_a
+                shift = 0
+            elif slot == "B":
+                rhythm = motif_rhythm_b
+                offsets = [o + (1 if k % 2 == 0 else -1) for k, o in enumerate(contour_a)]
+                shift = rnd.choice([-1, 1])
+            else:  # C: melodic peak in first half then cadential resolution back to tonic/chord tone
+                rhythm = motif_rhythm_a[:-1] + [(motif_rhythm_a[-1][0], min(0.22, motif_rhythm_a[-1][1]))]
+                offsets = [o + 2 for o in contour_a[: max(1, len(contour_a) - 2)]] + [1, 0]
+                shift = 0
+
+            for k, (rel_t, rel_d) in enumerate(rhythm):
+                abs_t = b + rel_t
+                if abs_t >= length_bars - 1e-5:
+                    break
+                is_strong = (abs(rel_t % 0.5) < 0.02) or (k == 0) or (slot == "C" and k == len(rhythm) - 1)
+                raw_idx = anchor_base + shift + offsets[k % len(offsets)]
+                if slot == "C" and k == len(rhythm) - 1:
+                    # Resolve cadence cleanly to tonic or bar chord root
+                    note_idx = _snap_idx(anchor_base, {root_pc} | chord_pcs, prefer_chord=True)
+                else:
+                    note_idx = _snap_idx(raw_idx, chord_pcs, prefer_chord=is_strong)
+
+                vel = 0.86 if is_strong else round(rnd.uniform(0.66, 0.78), 3)
+                if k == len(rhythm) - 1:
+                    vel = round(max(0.58, vel - 0.06), 3)
+                raw_notes.append({
+                    "midi": pool[note_idx],
+                    "time_bars": round(abs_t, 5),
+                    "duration_bars": round(min(rel_d, length_bars - abs_t), 5),
+                    "velocity": vel,
+                })
+
+        # Strictly enforce non-overlapping monophonic durations
+        raw_notes.sort(key=lambda item: item["time_bars"])
+        for i in range(len(raw_notes)):
+            t_cur = raw_notes[i]["time_bars"]
+            max_end = raw_notes[i + 1]["time_bars"] - 0.015625 if i + 1 < len(raw_notes) else length_bars
+            allowed_dur = max(0.03125, max_end - t_cur)
+            raw_notes[i]["duration_bars"] = round(min(raw_notes[i]["duration_bars"], allowed_dur), 5)
+
+        formatted = _format_canonical_notes(raw_notes)
+        active_span = sum(n["duration_bars"] for n in formatted)
+        rest_ratio = round(max(0.0, 1.0 - active_span / max(1e-6, float(length_bars))), 3)
+
+        if dry_run:
+            return {
+                "ok": True,
+                "dry_run": True,
+                "scale": scale,
+                "root": root,
+                "form": form,
+                "bars": float(length_bars),
+                "rest_ratio": rest_ratio,
+                "note_count": len(formatted),
+                "notes": formatted,
+            }
+
+        return _emit_notes_to_piano_roll(formatted, clear_first=clear_first,
                                          channel=channel, pattern=pattern)
 
     @tools.write("Write Bassline", destructive=True)
     def gen_emit_bassline(
-        channel: Annotated[int, Field(description=_GenChannelDesc)],
+        channel: Annotated[int | None, Field(description=_GenChannelDesc)] = 0,
         progression: Annotated[
-            str,
-            Field(description="Roman-numeral progression from `gen_list_progressions` whose roots the bass follows (e.g. 'i-VII-VI-V')."),
+            str | list[str],
+            Field(description="Roman-numeral progression from `gen_list_progressions` or custom chord list/string (e.g. 'i-VII-VI-V', ['F#m9', 'Dmaj7', 'Bm9', 'C#7']) whose roots/slash-basses the bass follows."),
         ] = "i-VII-VI-V",
         root: Annotated[
             str,
@@ -456,57 +1322,302 @@ def register(tools: ToolRegistrar) -> None:
         ] = "C2",
         scale: Annotated[
             str,
-            Field(description="Scale name from `gen_list_scales` matching the harmonic progression (e.g. 'minor', 'major')."),
+            Field(description="Scale name from `gen_list_scales` matching the harmonic progression (e.g. 'minor', 'major', 'phrygian_dominant')."),
         ] = "minor",
         bar_length: Annotated[
             float,
             Field(description="Duration spent on each chord degree in project bars (default 1.0; match `chord_length_bars` used in `gen_emit_chord_progression`)."),
         ] = 1.0,
         pattern_style: Annotated[
-            Literal["root", "octaves", "walking", "eighths"],
-            Field(description="Bass rhythm style: 'root' (sustained roots), 'octaves' (half-bar root/octave pump), 'walking' (quarter-note passing run), or 'eighths' (driving 8th notes)."),
+            Literal[
+                "root", "octaves", "walking", "eighths",
+                "808_trap", "808_uk_drill", "offbeat_house", "rolling_16th", "dnb_2step", "acid_303",
+            ],
+            Field(description="Bass style: 'root', 'octaves', 'walking' (100% in-key diatonic walk + approach), 'eighths', '808_trap', '808_uk_drill' (FL native slide=True octave/fifth glides), 'offbeat_house', 'rolling_16th', 'dnb_2step', or 'acid_303'."),
         ] = "octaves",
+        seed: Annotated[
+            int | None,
+            Field(description="Optional integer random seed for reproducible acid/groove nuances."),
+        ] = None,
         pattern: Annotated[int | None, Field(description=_GenPatternDesc)] = None,
         clear_first: Annotated[bool, Field(description=_GenClearDesc)] = True,
+        dry_run: Annotated[
+            bool,
+            Field(description="If True, return the generated bass notes offline without connecting to FL Studio; False (default) writes to the Piano Roll."),
+        ] = False,
     ) -> dict[str, Any]:
-        """Generate a bassline following a progression's roots and write it into a channel's Piano Roll.
+        """Generate an in-key genre-authentic bassline following a progression's roots/slash basses and write it into a Piano Roll (or preview offline with `dry_run=True`).
 
         Pair with `gen_emit_chord_progression` using matching `progression`, `scale`, and
-        `bar_length`; use `piano_roll_add_notes` for custom 808 glides (`slide=True`) or
-        syncopated bass rhythms. Defaults to `clear_first=True`; verify with `piano_roll_read`.
+        `bar_length`. Supports diatonic walking bass (0 out-of-key notes in every major/minor key),
+        trap/UK Drill 808s with FL native `slide=True` glides, house/techno/DnB, and acid 303.
+        Defaults to `clear_first=True`; verify with `piano_roll_read`.
         """
-        if progression not in COMMON_PROGRESSIONS:
-            raise ValueError(f"unknown progression: {progression}")
+        if scale not in SCALES:
+            raise ValueError(f"unknown scale: {scale}")
+        if bar_length <= 0:
+            raise ValueError("bar_length must be > 0")
+
         scale_deg = SCALES[scale]
         root_midi = _parse_root(root)
-        notes: list[dict] = []
+        root_pc = root_midi % 12
+        scale_pcs = {(root_pc + iv) % 12 for iv in scale_deg}
+        scale_pitches = sorted({
+            root_midi + s + 12 * o
+            for o in (-1, 0, 1, 2)
+            for s in scale_deg
+            if 24 <= root_midi + s + 12 * o <= 64
+        })
+        resolved = _resolve_progression(progression, root_midi, scale)
+
+        def _bass_note_for(ch: dict[str, Any]) -> int:
+            pc = int(ch["bass_pc"])
+            base = (root_midi // 12) * 12 + pc
+            # Fold comfortably around root_midi (sub/bass register)
+            while base < max(28, root_midi - 4):
+                base += 12
+            while base > root_midi + 11:
+                base -= 12
+            return base
+
+        def _in_scale_step(start_midi: int, step_delta: int) -> int:
+            if not scale_pitches:
+                return start_midi
+            closest_i = min(range(len(scale_pitches)), key=lambda idx: abs(scale_pitches[idx] - start_midi))
+            target_i = max(0, min(len(scale_pitches) - 1, closest_i + step_delta))
+            return scale_pitches[target_i]
+
+        def _approach_note(cur_midi: int, next_midi: int) -> int:
+            # Prefer a half-step (chromatic) approach when it lies inside the scale (0 out-of-key notes!),
+            # otherwise use the nearest diatonic scale neighbor to next_midi.
+            direction = 1 if next_midi >= cur_midi else -1
+            preferred = [next_midi - direction, next_midi + direction]
+            for cand in preferred:
+                if (cand % 12) in scale_pcs and cand != cur_midi and 24 <= cand <= 64:
+                    return cand
+            cands = [p for p in scale_pitches if p != next_midi and p != cur_midi]
+            if not cands:
+                return cur_midi
+            return min(cands, key=lambda p: (abs(p - next_midi), 0 if (next_midi - p) * direction > 0 else 1))
+
+        bass_roots = [_bass_note_for(ch) for ch in resolved]
+        notes: list[dict[str, Any]] = []
         t = 0.0
-        for degree, _ in COMMON_PROGRESSIONS[progression]:
-            degree_offset = scale_deg[degree % len(scale_deg)] + 12 * (degree // len(scale_deg))
-            r = root_midi + degree_offset
+
+        for idx, r in enumerate(bass_roots):
+            next_r = bass_roots[(idx + 1) % len(bass_roots)]
             if pattern_style == "root":
-                notes.append({"midi": r, "time": t, "duration": bar_length, "velocity": 0.85})
+                notes.append({"midi": r, "time_bars": t, "duration_bars": bar_length * 0.96, "velocity": 0.88})
+
             elif pattern_style == "octaves":
                 for i in range(2):
-                    notes.append({"midi": r + (12 if i else 0), "time": t + i * bar_length / 2,
-                                  "duration": bar_length / 2, "velocity": 0.8})
+                    notes.append({
+                        "midi": r + (12 if i else 0),
+                        "time_bars": t + i * bar_length / 2.0,
+                        "duration_bars": (bar_length / 2.0) * 0.94,
+                        "velocity": 0.86 if i == 0 else 0.78,
+                    })
+
             elif pattern_style == "walking":
-                for i, s in enumerate([0, 2, 4, 5]):
-                    notes.append({"midi": r + s, "time": t + i * bar_length / 4,
-                                  "duration": bar_length / 4, "velocity": 0.78})
+                # Strict diatonic walking bass (root -> diatonic 3rd -> diatonic 5th -> approach to next root)
+                b1 = r if (r % 12) in scale_pcs else _in_scale_step(r, 0)
+                go_up = next_r >= b1
+                b2 = _in_scale_step(b1, 2 if go_up else -1)
+                b3 = _in_scale_step(b1, 4 if go_up else -2)
+                b4 = _approach_note(b3, next_r)
+                for step_i, pitch in enumerate((b1, b2, b3, b4)):
+                    notes.append({
+                        "midi": pitch,
+                        "time_bars": t + step_i * (bar_length / 4.0),
+                        "duration_bars": (bar_length / 4.0) * 0.92,
+                        "velocity": 0.86 if step_i == 0 else (0.78 if step_i == 2 else 0.74),
+                    })
+
             elif pattern_style == "eighths":
                 for i in range(8):
-                    notes.append({"midi": r, "time": t + i * bar_length / 8,
-                                  "duration": bar_length / 8, "velocity": 0.72 + 0.2 * (i % 2)})
+                    notes.append({
+                        "midi": r,
+                        "time_bars": t + i * bar_length / 8.0,
+                        "duration_bars": (bar_length / 8.0) * 0.9,
+                        "velocity": 0.86 if i % 2 == 0 else 0.70,
+                    })
+
+            elif pattern_style == "808_trap":
+                # Half-time trap 808 locked to kick bounce with octave accent & occasional bar-end slide
+                hits = (
+                    (0.0, 0.35, r, 0.95),
+                    (0.375, 0.23, r, 0.85),
+                    (0.8125, 0.18, r + (12 if idx % 2 == 1 else 0), 0.88),
+                )
+                for h_off, h_dur, pitch, vel in hits:
+                    c_start = t + h_off * bar_length
+                    c_dur = h_dur * bar_length
+                    notes.append({
+                        "midi": pitch,
+                        "time_bars": c_start,
+                        "duration_bars": c_dur,
+                        "velocity": vel,
+                    })
+                if idx % 2 == 1:
+                    # Slide the final 808 tail cleanly toward next bar's root
+                    s_start = t + 0.875 * bar_length
+                    s_dur = 0.105 * bar_length
+                    notes.append({
+                        "midi": min(60, next_r + 12 if next_r == r else next_r),
+                        "time_bars": s_start,
+                        "duration_bars": s_dur,
+                        "velocity": 0.84,
+                        "slide": True,
+                    })
+
+            elif pattern_style == "808_uk_drill":
+                # Authentic UK Drill 808 with signature octave (+12), fifth (+7), and downward drop FL slides!
+                if idx % 2 == 0:
+                    # Bar 1: solid downbeat -> mid-bar octave glide -> late turnaround glide into next root
+                    notes.append({"midi": r, "time_bars": t, "duration_bars": 0.35 * bar_length, "velocity": 0.96})
+                    notes.append({"midi": r, "time_bars": t + 0.375 * bar_length, "duration_bars": 0.24 * bar_length, "velocity": 0.88})
+                    notes.append({
+                        "midi": min(60, r + 12),
+                        "time_bars": t + 0.50 * bar_length,
+                        "duration_bars": 0.11 * bar_length,
+                        "velocity": 0.86,
+                        "slide": True,
+                    })
+                    notes.append({"midi": r, "time_bars": t + 0.625 * bar_length, "duration_bars": 0.35 * bar_length, "velocity": 0.90})
+                    notes.append({
+                        "midi": min(60, r + 7),
+                        "time_bars": t + 0.85 * bar_length,
+                        "duration_bars": 0.12 * bar_length,
+                        "velocity": 0.84,
+                        "slide": True,
+                    })
+                else:
+                    # Bar 2: delayed bounce + dramatic high-to-low drill drop slide
+                    notes.append({"midi": r, "time_bars": t, "duration_bars": 0.34 * bar_length, "velocity": 0.95})
+                    notes.append({"midi": r + 12, "time_bars": t + 0.375 * bar_length, "duration_bars": 0.24 * bar_length, "velocity": 0.86})
+                    notes.append({
+                        "midi": r,
+                        "time_bars": t + 0.49 * bar_length,
+                        "duration_bars": 0.12 * bar_length,
+                        "velocity": 0.84,
+                        "slide": True,
+                    })
+                    notes.append({"midi": r, "time_bars": t + 0.75 * bar_length, "duration_bars": 0.23 * bar_length, "velocity": 0.90})
+                    notes.append({
+                        "midi": min(60, next_r + 12),
+                        "time_bars": t + 0.875 * bar_length,
+                        "duration_bars": 0.10 * bar_length,
+                        "velocity": 0.84,
+                        "slide": True,
+                    })
+
+            elif pattern_style == "offbeat_house":
+                # Classic club house offbeat pumping bass leaving kick downbeats open
+                fifth = _in_scale_step(r, 4)
+                for beat_i in range(4):
+                    pitch = fifth if (beat_i == 3 and idx % 2 == 1) else r
+                    notes.append({
+                        "midi": pitch,
+                        "time_bars": t + (beat_i * 0.25 + 0.125) * bar_length,
+                        "duration_bars": 0.105 * bar_length,
+                        "velocity": 0.88 if beat_i % 2 == 0 else 0.82,
+                    })
+
+            elif pattern_style == "rolling_16th":
+                # Driving melodic techno / trance rolling 16th bass pumping around 4/4 kicks
+                for step_i in range(16):
+                    if step_i % 4 == 0:
+                        continue  # duck kick transient
+                    sub = step_i % 4
+                    vel = 0.72 if sub == 1 else (0.90 if sub == 2 else 0.80)
+                    pitch = r + (12 if step_i == 15 else 0)
+                    notes.append({
+                        "midi": pitch,
+                        "time_bars": t + (step_i / 16.0) * bar_length,
+                        "duration_bars": (0.055) * bar_length,
+                        "velocity": vel,
+                    })
+
+            elif pattern_style == "dnb_2step":
+                # Heavy 2-step Drum & Bass sub/Reese pocket locked to DnB kick & snare
+                fifth = _in_scale_step(r, 4)
+                notes.append({"midi": r, "time_bars": t, "duration_bars": 0.34 * bar_length, "velocity": 0.95})
+                notes.append({"midi": r, "time_bars": t + 0.375 * bar_length, "duration_bars": 0.21 * bar_length, "velocity": 0.82})
+                notes.append({"midi": r, "time_bars": t + 0.625 * bar_length, "duration_bars": 0.22 * bar_length, "velocity": 0.92})
+                notes.append({"midi": fifth, "time_bars": t + 0.875 * bar_length, "duration_bars": 0.115 * bar_length, "velocity": 0.84})
+                notes.append({
+                    "midi": next_r,
+                    "time_bars": t + 0.93 * bar_length,
+                    "duration_bars": 0.06 * bar_length,
+                    "velocity": 0.82,
+                    "slide": True,
+                })
+
+            elif pattern_style == "acid_303":
+                # TB-303 squelchy 16-step sequence with rests, accents, octave jumps, and slide ties
+                rnd = random.Random((seed if seed is not None else 303) + idx * 17)
+                b7 = _in_scale_step(r, -1)
+                fifth = _in_scale_step(r, 4)
+                third = _in_scale_step(r, 2)
+                # (step_idx, pitch, accent, tie_slide)
+                acid_seq = [
+                    (0,  r,       True,  False),
+                    (2,  r,       False, False),
+                    (3,  r + 12,  True,  True),
+                    (4,  fifth,   False, False),
+                    (6,  r,       False, False),
+                    (7,  third,   True,  False),
+                    (9,  r + 12,  False, True),
+                    (10, b7,      True,  False),
+                    (12, r,       False, False),
+                    (14, fifth,   True,  True),
+                    (15, r + 12 if rnd.random() < 0.5 else next_r, False, False),
+                ]
+                step_d = bar_length / 16.0
+                for step_i, pitch, accented, has_slide in acid_seq:
+                    s_t = t + step_i * step_d
+                    dur = step_d * (1.25 if has_slide else 0.65)
+                    notes.append({
+                        "midi": max(24, min(64, pitch)),
+                        "time_bars": s_t,
+                        "duration_bars": dur,
+                        "velocity": 0.95 if accented else 0.66,
+                    })
+                    if has_slide:
+                        notes.append({
+                            "midi": max(24, min(64, r + 12 if pitch <= r else r)),
+                            "time_bars": s_t + step_d * 0.55,
+                            "duration_bars": step_d * 0.65,
+                            "velocity": 0.85,
+                            "slide": True,
+                        })
+            else:
+                raise ValueError(f"unknown bass pattern_style: {pattern_style!r}")
             t += bar_length
-        return _emit_notes_to_piano_roll(notes, clear_first=clear_first,
+
+        formatted = _format_canonical_notes(notes)
+        if dry_run:
+            return {
+                "ok": True,
+                "dry_run": True,
+                "style": pattern_style,
+                "scale": scale,
+                "root": root,
+                "chords": [c["symbol"] for c in resolved],
+                "bars": round(t, 5),
+                "slide_count": sum(1 for n in formatted if n.get("slide")),
+                "note_count": len(formatted),
+                "notes": formatted,
+            }
+
+        return _emit_notes_to_piano_roll(formatted, clear_first=clear_first,
                                          channel=channel, pattern=pattern)
 
     @tools.write("Write Drum Notes to Piano Roll", destructive=True)
     def gen_emit_drum_pattern_notes(
         style: Annotated[
             str,
-            Field(description="16-step genre drum pattern from `gen_list_drum_patterns` (e.g. 'boom_bap', 'trap', 'house', 'four_on_floor', 'reggaeton', 'rock')."),
+            Field(description="Genre drum pattern from `gen_list_drum_patterns` (e.g. 'trap', 'trap_halftime', 'dark_trap', 'uk_drill', 'atl_trap', 'melodic_house', 'techno', 'ukg', 'boom_bap_swing', 'boom_bap', 'house', 'four_on_floor', 'reggaeton', 'rock')."),
         ] = "boom_bap",
         midi_map: Annotated[
             dict[str, int] | None,
@@ -514,53 +1625,47 @@ def register(tools: ToolRegistrar) -> None:
         ] = None,
         step_bars: Annotated[
             float,
-            Field(description="Duration of each step in project bars (use 0.0625 for standard 16th-note 1-bar grooves in 4/4; default 0.25 spaces steps by quarter notes)."),
-        ] = 0.25,
+            Field(description="Duration of each 16th step in project bars (default 0.0625 = standard 16th-note 1-bar groove in 4/4; pass an explicit value to scale tempo/grid)."),
+        ] = 0.0625,
         repeats: Annotated[
             int,
-            Field(description="Number of times to repeat the 16-step groove (>= 1, default 1)."),
+            Field(description="Number of pattern cycles to write (>= 1, default 1; 'uk_drill' uses a 2-bar cycle per repeat for Bar-2 delayed snare)."),
         ] = 1,
         clear_first: Annotated[bool, Field(description=_GenClearDesc)] = True,
         channel: Annotated[int | None, Field(description=_PRChannelDesc)] = None,
         pattern: Annotated[int | None, Field(description=_GenPatternDesc)] = None,
+        dry_run: Annotated[
+            bool,
+            Field(description="If True, return the generated drum notes offline without connecting to FL Studio; False (default) writes to the Piano Roll."),
+        ] = False,
     ) -> dict[str, Any]:
-        """Write a 16-step drum groove as individual MIDI notes into a single-channel Piano Roll.
+        """Write an expressive genre-authentic drum groove (with velocity dynamics, 1/24 & 1/32 pitch-dropping hi-hat rolls, ghost snares, and swing) as MIDI notes into a Piano Roll or offline via `dry_run=True`.
 
-        Use this for single-channel multi-pad drum instruments (such as FPC—inspect pads
-        with `plugin_fpc_pads` first—or when the MIDI bridge is offline). Prefer
-        `gen_emit_drum_pattern_step_seq` when driving separate Kick/Snare/Hat Channel Rack
-        samplers via the step sequencer, or `gen_emit_dnb_groove` for 2-bar 32-step Drum &
-        Bass breakbeats. Pass the channel and pattern to select the destination, or use the
-        currently open Piano Roll.
+        Use for single-channel multi-pad drum instruments (FPC) or offline `.flp` workflows.
+        Prefer `gen_emit_drum_pattern_step_seq` for live Channel Rack step-sequencer kits,
+        or `gen_emit_dnb_groove` for 2-bar 32-step Drum & Bass breakbeats.
         """
         if style not in DRUM_PATTERNS:
             raise ValueError(f"unknown drum style: {style}; see gen_list_drum_patterns")
+        if step_bars <= 0:
+            raise ValueError("step_bars must be > 0")
         default_map = {"kick": 36, "snare": 38, "clhat": 42, "ophat": 46,
                        "clap": 39, "tom": 45, "ride": 51}
         mm = {**default_map, **(midi_map or {})}
-        sym = {"kick": KICK, "snare": SNARE, "clhat": CLHAT,
-               "ophat": OPHAT, "clap": CLAP, "tom": TOM, "ride": RIDE}
-        notes: list[dict] = []
-        rep = max(1, int(repeats))
-        for drum, pos_code in sym.items():
-            hits = DRUM_PATTERNS[style].get(pos_code)
-            if not hits:
-                continue
-            midi_num = mm.get(drum)
-            if midi_num is None:
-                continue
-            for r in range(rep):
-                for step_idx, bit in enumerate(hits):
-                    if not bit:
-                        continue
-                    t_bars = (r * len(hits) + step_idx) * step_bars
-                    notes.append({
-                        "midi": midi_num,
-                        "time": t_bars,
-                        "duration": step_bars * 0.95,
-                        "velocity": 0.9 if drum == "kick" else 0.78,
-                    })
-        return _emit_notes_to_piano_roll(notes, clear_first=clear_first, channel=channel, pattern=pattern)
+        formatted, total_bars = _build_rich_drum_notes(style, mm, float(step_bars), max(1, int(repeats)))
+
+        if dry_run:
+            return {
+                "ok": True,
+                "dry_run": True,
+                "style": style,
+                "step_bars": float(step_bars),
+                "bars": total_bars,
+                "note_count": len(formatted),
+                "notes": formatted,
+            }
+
+        return _emit_notes_to_piano_roll(formatted, clear_first=clear_first, channel=channel, pattern=pattern)
 
     @tools.write("Write Drum Steps to Sequencer", destructive=True, idempotent=True)
     def gen_emit_drum_pattern_step_seq(
@@ -570,7 +1675,7 @@ def register(tools: ToolRegistrar) -> None:
         ],
         style: Annotated[
             str,
-            Field(description="16-step genre drum pattern from `gen_list_drum_patterns` (e.g. 'trap', 'boom_bap', 'house', 'four_on_floor', 'reggaeton', 'rock')."),
+            Field(description="16-step genre drum pattern from `gen_list_drum_patterns` (e.g. 'trap', 'trap_halftime', 'uk_drill', 'boom_bap', 'house', 'melodic_house', 'techno', 'ukg')."),
         ] = "boom_bap",
         repeats: Annotated[
             int,
@@ -614,69 +1719,164 @@ def register(tools: ToolRegistrar) -> None:
 
     @tools.write("Write Chord Arpeggio", destructive=True)
     def gen_emit_arpeggio(
-        channel: Annotated[int, Field(description=_GenChannelDesc)],
+        channel: Annotated[int | None, Field(description=_GenChannelDesc)] = 0,
         root: Annotated[
             str,
-            Field(description="Chord root pitch with octave (e.g. 'C4', 'A3', 'F#4')."),
+            Field(description="Chord/key root pitch with octave (e.g. 'C4', 'A3', 'F#4')."),
         ] = "C4",
         quality: Annotated[
             str,
-            Field(description="Chord quality from `gen_list_chord_qualities` (e.g. 'min', 'maj7', 'min9', 'sus2')."),
+            Field(description="Chord quality from `gen_list_chord_qualities` (used when `progression`/`chords` is omitted; e.g. 'min', 'maj7', 'min9', 'sus2')."),
         ] = "min",
         direction: Annotated[
             Literal["up", "down", "updown", "random"],
-            Field(description="Arpeggio note order: 'up', 'down', 'updown' (bounce), or 'random'."),
+            Field(description="Arpeggio note order: 'up', 'down', 'updown' (bounce), or 'random' (true per-step seeded variation)."),
         ] = "up",
         step_bars: Annotated[
             float,
-            Field(description="Spacing and duration of each arpeggio note in project bars (e.g. 0.0625 = 16th notes, 0.125 = 8th notes, 0.25 = quarter notes)."),
-        ] = 0.25,
+            Field(description="Spacing of each arpeggio step in project bars (default 0.0625 = 16th notes; 0.125 = 8ths, 0.25 = quarters)."),
+        ] = 0.0625,
         length_bars: Annotated[
             float,
             Field(description="Total duration of the generated arpeggio phrase in project bars (default 4.0)."),
         ] = 4.0,
         velocity: Annotated[
             float,
-            Field(description="Normalized velocity from 0.0 to 1.0 applied to every generated note (default 0.8)."),
+            Field(description="Base normalized velocity from 0.0 to 1.0 scaled by `accent_pattern` (default 0.8)."),
         ] = 0.8,
         octaves: Annotated[
             int,
             Field(description="Number of ascending octaves to span across the chord tones (>= 1, default 1)."),
         ] = 1,
+        progression: Annotated[
+            str | list[str] | None,
+            Field(description="Optional multi-bar chord progression template or custom chord list (e.g. 'i-VI-III-VII' or ['F#m9', 'Dmaj7', 'Bm9', 'C#7']) to arpeggiate across bars."),
+        ] = None,
+        chords: Annotated[
+            str | list[str] | None,
+            Field(description="Optional alias for `progression`: custom chord symbol list or string to arpeggiate across bars."),
+        ] = None,
+        scale: Annotated[
+            str,
+            Field(description="Scale name from `gen_list_scales` used when `progression` is Roman numerals (default 'minor')."),
+        ] = "minor",
+        gate: Annotated[
+            float,
+            Field(description="Note gate fraction of `step_bars` between 0.1 and 1.0 (default 0.75 for crisp staccato/plucked articulation)."),
+        ] = 0.75,
+        accent_pattern: Annotated[
+            list[float] | None,
+            Field(description="Optional per-step velocity multiplier contour (e.g. [1.0, 0.65, 0.85, 0.60]); defaults to a dynamic 16th-note pulse."),
+        ] = None,
+        swing: Annotated[
+            float,
+            Field(description="Optional swing amount (0.0..1.0, default 0.0) pushing odd steps forward in the pocket."),
+        ] = 0.0,
+        seed: Annotated[
+            int | None,
+            Field(description="Optional integer random seed for reproducible `direction='random'` arpeggios."),
+        ] = None,
         pattern: Annotated[int | None, Field(description=_GenPatternDesc)] = None,
         clear_first: Annotated[bool, Field(description=_GenClearDesc)] = True,
+        dry_run: Annotated[
+            bool,
+            Field(description="If True, return the generated arpeggio notes offline without connecting to FL Studio; False (default) writes to the Piano Roll."),
+        ] = False,
     ) -> dict[str, Any]:
-        """Generate a multi-octave arpeggio from a named root and chord quality and write it into a Piano Roll.
+        """Generate a dynamic multi-bar or single-chord arpeggio with gate, velocity accents, swing, and per-step random variation, writing into a Piano Roll or previewing offline with `dry_run=True`.
 
-        Use when specifying a chord by music-theory name (`root`, `quality`, `octaves`);
-        use `piano_roll_add_arpeggio` instead when you want to arpeggiate an arbitrary list
-        of explicit MIDI note numbers without clearing existing notes. Defaults to
-        `clear_first=True`; verify with `piano_roll_read`.
+        Defaults to 16th notes (`step_bars=0.0625`), `gate=0.75`, and `clear_first=True`; verify with `piano_roll_read`.
         """
-        root_midi = _parse_root(root)
-        chord = _chord_midi(root_midi, quality)
-        notes_pool = []
-        for o in range(octaves):
-            for n in chord:
-                notes_pool.append(n + 12 * o)
-        if direction == "down":
-            notes_pool.reverse()
-        elif direction == "updown":
-            notes_pool = notes_pool + notes_pool[-2:0:-1]
-        elif direction == "random":
-            random.shuffle(notes_pool)
+        if step_bars <= 0:
+            raise ValueError("step_bars must be > 0")
+        if length_bars <= 0:
+            raise ValueError("length_bars must be > 0")
+        if not 0.1 <= float(gate) <= 1.0:
+            raise ValueError("gate must be between 0.1 and 1.0")
+        if not 0.0 <= float(swing) <= 1.0:
+            raise ValueError("swing must be between 0.0 and 1.0")
 
-        total_notes = max(1, int(length_bars / step_bars))
-        notes: list[dict] = []
-        for i in range(total_notes):
+        root_midi = _parse_root(root)
+        eff_oct = max(1, int(octaves))
+        prog_spec = progression if progression is not None else chords
+
+        chord_pools: list[list[int]] = []
+        chord_labels: list[str] = []
+        if prog_spec is not None:
+            resolved = _resolve_progression(prog_spec, root_midi, scale)
+            for ch in resolved:
+                base_notes = [ch["root_midi"] + iv for iv in ch["intervals"]]
+                pool = sorted({n + 12 * o for o in range(eff_oct) for n in base_notes if 0 <= n + 12 * o <= 127})
+                chord_pools.append(pool)
+                chord_labels.append(ch["symbol"])
+        else:
+            base_notes = _chord_midi(root_midi, quality)
+            pool = sorted({n + 12 * o for o in range(eff_oct) for n in base_notes if 0 <= n + 12 * o <= 127})
+            chord_pools.append(pool)
+            chord_labels.append(f"{root}{quality}")
+
+        def _ordered_pool(raw_pool: list[int]) -> list[int]:
+            if direction == "down":
+                return list(reversed(raw_pool))
+            if direction == "updown":
+                return raw_pool + raw_pool[-2:0:-1] if len(raw_pool) > 2 else list(raw_pool)
+            return list(raw_pool)
+
+        accents = (
+            [max(0.15, min(1.5, float(a))) for a in accent_pattern]
+            if accent_pattern
+            else [1.0, 0.72, 0.86, 0.68]
+        )
+        rnd = random.Random(seed)
+        n_chords = len(chord_pools)
+        bars_per_chord = (
+            1.0 if n_chords == 1
+            else (1.0 if n_chords <= length_bars and abs(length_bars % 1.0) < 1e-6 else length_bars / n_chords)
+        )
+        total_steps = max(1, int(round(length_bars / step_bars)))
+        notes: list[dict[str, Any]] = []
+        prev_random_pitch: int | None = None
+
+        for i in range(total_steps):
+            base_t = i * step_bars
+            if base_t >= length_bars - 1e-6:
+                break
+            swing_off = (float(swing) * step_bars * 0.33) if (i % 2 == 1) else 0.0
+            t_bars = base_t + swing_off
+            chord_idx = int(base_t / bars_per_chord) % n_chords
+            pool = _ordered_pool(chord_pools[chord_idx])
+            if direction == "random":
+                choices = [p for p in pool if p != prev_random_pitch] if len(pool) > 1 else pool
+                pitch = rnd.choice(choices)
+                prev_random_pitch = pitch
+            else:
+                pitch = pool[i % len(pool)]
+
+            step_vel = max(0.1, min(1.0, float(velocity) * accents[i % len(accents)]))
+            dur = min(step_bars * float(gate), max(0.015625, length_bars - t_bars))
             notes.append({
-                "midi": notes_pool[i % len(notes_pool)],
-                "time": i * step_bars,
-                "duration": step_bars,
-                "velocity": velocity,
+                "midi": pitch,
+                "time_bars": t_bars,
+                "duration_bars": dur,
+                "velocity": step_vel,
             })
 
-        return _emit_notes_to_piano_roll(notes, clear_first=clear_first,
+        formatted = _format_canonical_notes(notes)
+        if dry_run:
+            return {
+                "ok": True,
+                "dry_run": True,
+                "chords": chord_labels,
+                "direction": direction,
+                "step_bars": float(step_bars),
+                "gate": float(gate),
+                "swing": float(swing),
+                "bars": float(length_bars),
+                "note_count": len(formatted),
+                "notes": formatted,
+            }
+
+        return _emit_notes_to_piano_roll(formatted, clear_first=clear_first,
                                          channel=channel, pattern=pattern)
 
     @tools.read("Analyze Musical Context of Notes")
@@ -737,6 +1937,10 @@ def register(tools: ToolRegistrar) -> None:
             int | None,
             Field(description="Optional 0-based Channel Rack index of a Kick/Drum track to lock `'bass_locked'` onsets against (or provide `kick_notes` offline)."),
         ] = None,
+        lead_channel: Annotated[
+            int | None,
+            Field(description="Optional 0-based Channel Rack index of a Vocal/Lead track whose melodic gaps `'countermelody'` should weave around (when `lead_notes` is omitted)."),
+        ] = None,
         source_notes: Annotated[
             list[dict[str, Any]] | None,
             Field(description="Optional explicit source chord/melody/drum note list to compose against offline without reading FL Studio."),
@@ -745,6 +1949,14 @@ def register(tools: ToolRegistrar) -> None:
             list[dict[str, Any]] | None,
             Field(description="Optional explicit kick/drum note list for `'bass_locked'` rhythm locking."),
         ] = None,
+        lead_notes: Annotated[
+            list[dict[str, Any]] | None,
+            Field(description="Optional explicit vocal/lead note list for `'countermelody'` so harmony comes from `source_notes` (chords) while gaps avoid colliding with the vocal/lead."),
+        ] = None,
+        style: Annotated[
+            str,
+            Field(description="Optional genre style hint for `'bass_locked'` / `'drum_variation'` (e.g. 'trap', 'uk_drill'; default 'trap')."),
+        ] = "trap",
         bars: Annotated[
             int | None,
             Field(description="Target length in project bars (defaults to source phrase length, or 4/8 for drum variations)."),
@@ -770,8 +1982,8 @@ def register(tools: ToolRegistrar) -> None:
     ) -> dict[str, Any]:
         """Generate a harmony- and groove-aware companion part (`bass_locked`, `countermelody`, `harmony_pad`, `drum_variation`) matched to existing project notes.
 
-        Reads existing notes from `source_channel` (and optional `kick_channel`) or offline
-        `source_notes`, infers key, bar-by-bar chords, melodic gaps, and groove, then composes a
+        Reads existing notes from `source_channel` (and optional `kick_channel` / `lead_channel`) or offline
+        `source_notes` / `lead_notes`, infers key, bar-by-bar chords, melodic gaps, and groove, then composes a
         tailored companion part. Preview with `dry_run=True` first; set `dry_run=False` with
         `target_channel` to write directly into FL Studio's Piano Roll (including native FL slides).
         """
@@ -796,12 +2008,21 @@ def register(tools: ToolRegistrar) -> None:
                 return kres
             kicks = (kres.get("state") or {}).get("notes") or []
 
-        ctx = analyze_musical_context(src, bars=bars)
+        leads = lead_notes
+        if leads is None and lead_channel is not None:
+            lres = stage_and_run([{"action": "export_only"}], channel=lead_channel, pattern=pattern, require_target=True)
+            if not lres.get("ok"):
+                return lres
+            leads = (lres.get("state") or {}).get("notes") or []
+
+        ctx = analyze_musical_context(src, bars=bars, lead_notes=leads)
         built = compose_companion(
             ctx,
             role=role,
             kick_notes=kicks,
             drum_notes=src if role == "drum_variation" else None,
+            lead_notes=leads,
+            style=style,
             bars=bars,
             include_slides=include_slides,
             density=density,

@@ -104,10 +104,13 @@ ul.takes audio{flex:1 1 220px;max-width:100%;height:32px}
 .sync-actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
 .conn-pill{font:600 10px var(--mono);letter-spacing:.05em}
 .meter-strip{margin-top:10px;display:flex;flex-wrap:wrap;align-items:center;gap:10px 16px;padding:8px 12px}
-.meter-transport{display:flex;align-items:center;gap:8px;flex:0 0 auto}
+.meter-transport{display:flex;flex-wrap:wrap;align-items:center;gap:8px;flex:0 1 auto}
+.transport-controls{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap}
+.transport-btn{min-height:32px;min-width:48px;padding:6px 12px;font-weight:600;line-height:1.2}
+.transport-btn.primary.on{background:var(--ok);border-color:var(--ok);color:#0b1811}
 .meter-readout{font:600 12px var(--mono);color:var(--muted);min-width:48px}
 .meter-bars{display:grid;grid-template-columns:repeat(4,minmax(100px,1fr));gap:8px 12px;flex:1 1 320px;align-items:center}
-@media (max-width:640px){.meter-bars{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media (max-width:640px){.meter-strip{gap:8px 10px}.meter-transport{flex:1 1 100%}.transport-controls{flex:1 1 auto}.transport-btn{min-height:36px;flex:1 1 0}.meter-bars{grid-template-columns:repeat(2,minmax(0,1fr))}}
 .mbar{display:grid;grid-template-columns:30px minmax(0,1fr) 48px;gap:6px;align-items:center}
 .mlabel{font:600 10px var(--mono);color:var(--muted);text-transform:uppercase}
 .mtrack{height:8px;border-radius:4px;background:#0c0e10;border:1px solid var(--line);overflow:hidden}
