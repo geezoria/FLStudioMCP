@@ -135,7 +135,9 @@ def converge_eq2_master(
     master_track: int = 0,
     max_step_db: float = 2.5,
     ceiling_dbtp: float = -1.0,
+    target_lufs: float | None = None,
     tolerance_db: float = 0.7,
+    lufs_tolerance_db: float = 0.75,
     min_improvement_db: float = 0.05,
     true_peak_tolerance_db: float = 0.15,
     apply_width: bool = True,
@@ -148,9 +150,11 @@ def converge_eq2_master(
 ) -> dict[str, Any]:
     """Run a multi-step Measure -> Fit -> Apply -> Re-Measure Parametric EQ 2 convergence loop.
 
-    Tracks the best-scoring checkpoint (`rms_error_db + 4.0 * true_peak_excess_db`) and
-    automatically rolls back to that checkpoint if any subsequent step degrades spectral
-    error, overshoots ``ceiling_dbtp``, fails to improve, or encounters a live apply error.
+    Tracks the best-scoring checkpoint
+    (`rms_error_db + 4.0 * true_peak_excess_db + 0.8 * lufs_error_db` when LUFS targeting /
+    Limiter gain control is active) and automatically rolls back to that checkpoint if any
+    subsequent step degrades spectral error, overshoots ``ceiling_dbtp``, fails to improve,
+    or encounters a live apply error.
     """
     read_state_fn = _attr("read_eq2_limiter_state_live", read_eq2_limiter_state_live)
     plan_iter_fn = _attr("plan_eq2_limiter_iteration", plan_eq2_limiter_iteration)
@@ -163,6 +167,13 @@ def converge_eq2_master(
     ceiling_dbtp = _finite(ceiling_dbtp, "ceiling_dbtp")
     if not -6.0 <= ceiling_dbtp <= 0.0:
         raise ValueError("ceiling_dbtp must be between -6.0 and 0.0")
+    lufs_tolerance_db = _finite(lufs_tolerance_db, "lufs_tolerance_db")
+    if lufs_tolerance_db <= 0.0:
+        raise ValueError("lufs_tolerance_db must be > 0")
+    if target_lufs is not None:
+        target_lufs = _finite(target_lufs, "target_lufs")
+        if not -30.0 <= target_lufs <= -3.0:
+            raise ValueError("target_lufs must be between -30.0 and -3.0")
 
     if save_checkpoint_fn is None or restore_checkpoint_fn is None:
         from .. import mix_session
@@ -177,7 +188,31 @@ def converge_eq2_master(
     def _cp_name(tag: str) -> str:
         return f"eq2-conv-{tag}-{uuid4().hex[:8]}"
 
-    def _measure_step() -> tuple[dict[str, Any], dict[str, Any] | None]:
+    def _read_limiter_gain_live(state: dict[str, Any] | None) -> float | None:
+        if isinstance(state, dict) and state.get("current_limiter_gain_db") is not None:
+            raw = state["current_limiter_gain_db"]
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(float(raw)):
+                return float(raw)
+        readback = state.get("readback") if isinstance(state, dict) else None
+        limiter_slot = readback.get("limiter_slot") if isinstance(readback, dict) else None
+        if limiter_slot is None:
+            return None
+        try:
+            bridge_call = _attr("_bridge_call", _bridge_call)
+            loc = {"index": master_track, "slot": limiter_slot, "location": "mixer"}
+            found = bridge_call(bridge, "plugins.findParam", **loc, name_contains="Gain")
+            for match in (found or {}).get("matches") or ():
+                mname = str(match.get("name", "")).casefold()
+                if mname in ("gain", "limiter gain"):
+                    got = bridge_call(bridge, "plugins.getParam", **loc, param=match["idx"])
+                    parsed = _parse_plugin_display((got or {}).get("value_string"), "db")
+                    if parsed is not None:
+                        return parsed
+        except Exception:  # noqa: BLE001 - best-effort live gain readback
+            return None
+        return None
+
+    def _measure_step() -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any]]:
         cap = capture_fn()
         temp_wav: Path | None = None
         provenance: dict[str, Any] | None = None
@@ -196,56 +231,139 @@ def converge_eq2_master(
 
         try:
             state = read_state_fn(bridge, master_track)
+            plan_kwargs: dict[str, Any] = {
+                "max_step_db": max_step_db,
+                "ceiling_dbtp": ceiling_dbtp,
+                "current_bands": state["current_bands"],
+                "current_limiter_ceiling_db": state["current_limiter_ceiling_db"],
+                "tolerance_db": tolerance_db,
+                "report_fn": report_fn,
+            }
+            cur_lim_gain = _read_limiter_gain_live(state)
+            if cur_lim_gain is not None:
+                plan_kwargs["current_limiter_gain_db"] = cur_lim_gain
+            if target_lufs is not None:
+                plan_kwargs["target_lufs"] = target_lufs
             plan = plan_iter_fn(
                 wav_path,
                 target,
-                max_step_db=max_step_db,
-                ceiling_dbtp=ceiling_dbtp,
-                current_bands=state["current_bands"],
-                current_limiter_ceiling_db=state["current_limiter_ceiling_db"],
-                tolerance_db=tolerance_db,
-                report_fn=report_fn,
+                **plan_kwargs,
             )
-            return plan, provenance
+            return plan, provenance, state
         finally:
             if temp_wav is not None:
                 temp_wav.unlink(missing_ok=True)
 
-    def _score_plan(plan: dict[str, Any]) -> tuple[float, float | None, float, float]:
+    lufs_weight = 0.8
+
+    def _planned_gain_change(plan: dict[str, Any]) -> float:
+        lim = plan.get("limiter") if isinstance(plan.get("limiter"), dict) else {}
+        val = lim.get("gain_change_db")
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+            return float(val)
+        return 0.0
+
+    def _has_limiter_control(state: dict[str, Any] | None, plan: dict[str, Any]) -> bool:
+        readback = state.get("readback") if isinstance(state, dict) else None
+        if isinstance(readback, dict) and "limiter_slot" in readback:
+            return (readback["limiter_slot"] is not None) or (auto_load_plugins and load_effect is not None)
+        if isinstance(state, dict) and (
+            state.get("current_limiter_ceiling_db") is not None
+            or state.get("current_limiter_gain_db") is not None
+        ):
+            return True
+        if auto_load_plugins and load_effect is not None:
+            return True
+        lim = plan.get("limiter") if isinstance(plan.get("limiter"), dict) else {}
+        return abs(_planned_gain_change(plan)) >= 0.05 or bool(lim.get("gain_param"))
+
+    def _lufs_error(plan: dict[str, Any], has_limiter: bool) -> tuple[float | None, float | None]:
+        loud = plan.get("loudness") if isinstance(plan.get("loudness"), dict) else {}
+        meas = loud.get("integrated_lufs")
+        tgt = loud.get("target_lufs")
+        meas_f = (
+            float(meas)
+            if isinstance(meas, (int, float)) and not isinstance(meas, bool) and math.isfinite(float(meas))
+            else None
+        )
+        tgt_f = (
+            float(tgt)
+            if isinstance(tgt, (int, float)) and not isinstance(tgt, bool) and math.isfinite(float(tgt))
+            else None
+        )
+        if meas_f is None or tgt_f is None:
+            return meas_f, None
+        lufs_active = target_lufs is not None or has_limiter or abs(_planned_gain_change(plan)) >= 0.05
+        if not lufs_active:
+            return meas_f, None
+        return meas_f, abs(meas_f - tgt_f)
+
+    def _score_plan(
+        plan: dict[str, Any],
+        has_limiter: bool,
+    ) -> tuple[float, float | None, float, float | None, float | None, float]:
         rms_err = float(plan["eq"]["rms_error_before_db"])
         tp = plan["loudness"].get("true_peak_dbtp")
         tp_f = float(tp) if tp is not None and math.isfinite(tp) else None
         tp_excess = max(0.0, tp_f - ceiling_dbtp) if tp_f is not None else 0.0
-        score = round(rms_err + tp_excess * 4.0, 4)
-        return rms_err, tp_f, tp_excess, score
+        lufs_meas, lufs_err = _lufs_error(plan, has_limiter)
+        lufs_term = (lufs_err * lufs_weight) if lufs_err is not None else 0.0
+        score = round(rms_err + tp_excess * 4.0 + lufs_term, 4)
+        return rms_err, tp_f, tp_excess, lufs_meas, lufs_err, score
 
-    def _is_measured_converged(plan: dict[str, Any], rms_err: float) -> bool:
+    def _has_pending_edits(plan: dict[str, Any], has_limiter: bool) -> bool:
+        if plan["eq"]["edits"]:
+            return True
+        if abs(float(plan["limiter"].get("change_db") or 0.0)) >= 0.05:
+            return True
+        if has_limiter and abs(_planned_gain_change(plan)) >= 0.05:
+            return True
+        return False
+
+    def _is_measured_converged(plan: dict[str, Any], rms_err: float, has_limiter: bool) -> bool:
         lim = plan["limiter"]
         lim_settled = bool(lim.get("true_peak_ok", True)) and abs(float(lim.get("change_db") or 0.0)) < 0.05
-        return rms_err <= tolerance_db and lim_settled
+        gain_change = abs(_planned_gain_change(plan))
+        _lufs_meas, lufs_err = _lufs_error(plan, has_limiter)
+        lufs_settled = True
+        if has_limiter and (target_lufs is not None or gain_change >= 0.05 or lufs_err is not None):
+            lufs_settled = (gain_change <= lufs_tolerance_db) and (
+                lufs_err is None or lufs_err <= lufs_tolerance_db
+            )
+        return rms_err <= tolerance_db and lim_settled and lufs_settled
 
-    baseline_plan, last_provenance = _measure_step()
-    baseline_rms, baseline_tp, baseline_tp_excess, baseline_score = _score_plan(baseline_plan)
+    baseline_plan, last_provenance, baseline_state = _measure_step()
+    baseline_has_limiter = _has_limiter_control(baseline_state, baseline_plan)
+    (
+        baseline_rms,
+        baseline_tp,
+        baseline_tp_excess,
+        baseline_lufs,
+        _baseline_lufs_err,
+        baseline_score,
+    ) = _score_plan(baseline_plan, baseline_has_limiter)
+    resolved_target_lufs = baseline_plan.get("loudness", {}).get("target_lufs")
 
-    if _is_measured_converged(baseline_plan, baseline_rms) or (
-        not baseline_plan["eq"]["edits"]
-        and abs(float(baseline_plan["limiter"].get("change_db") or 0.0)) < 0.05
-    ):
+    baseline_converged = _is_measured_converged(baseline_plan, baseline_rms, baseline_has_limiter)
+    if baseline_converged or not _has_pending_edits(baseline_plan, baseline_has_limiter):
         return {
             "ok": True,
             "master_track": master_track,
             "target": baseline_plan["eq"]["target"],
+            "target_lufs": _r(resolved_target_lufs),
             "initial_checkpoint": None,
             "best_checkpoint": None,
             "best_iteration": 0,
             "rolled_back": False,
             "rollback_reason": None,
-            "converged": True,
+            "converged": baseline_converged,
             "baseline_rms_error_db": round(baseline_rms, 3),
             "final_rms_error_db": round(baseline_rms, 3),
             "rms_error_reduction_db": 0.0,
             "baseline_true_peak_dbtp": _r(baseline_tp),
             "final_true_peak_dbtp": _r(baseline_tp),
+            "baseline_integrated_lufs": _r(baseline_lufs),
+            "final_integrated_lufs": _r(baseline_lufs),
             "baseline_score": baseline_score,
             "final_score": baseline_score,
             "iterations": [],
@@ -258,6 +376,7 @@ def converge_eq2_master(
     best_rms = baseline_rms
     best_tp = baseline_tp
     best_tp_excess = baseline_tp_excess
+    best_lufs = baseline_lufs
     best_score = baseline_score
     best_iteration = 0
     cur_plan = baseline_plan
@@ -303,10 +422,18 @@ def converge_eq2_master(
                 iterations.append(failed_entry)
                 break
 
-            next_plan, step_prov = _measure_step()
+            next_plan, step_prov, next_state = _measure_step()
             if step_prov is not None:
                 last_provenance = step_prov
-            after_rms, after_tp, after_tp_excess, after_score = _score_plan(next_plan)
+            next_has_limiter = _has_limiter_control(next_state, next_plan)
+            (
+                after_rms,
+                after_tp,
+                after_tp_excess,
+                after_lufs,
+                after_lufs_err,
+                after_score,
+            ) = _score_plan(next_plan, next_has_limiter)
 
             tp_overshot = after_tp_excess > true_peak_tolerance_db and after_tp_excess > best_tp_excess + 0.05
             spectral_degraded = after_rms > best_rms + 0.05
@@ -318,6 +445,8 @@ def converge_eq2_master(
                 "rms_error_before_db": round(best_rms, 3),
                 "rms_error_after_db": round(after_rms, 3),
                 "true_peak_after_dbtp": _r(after_tp),
+                "integrated_lufs_after": _r(after_lufs),
+                "lufs_error_after_db": _r(after_lufs_err),
                 "score_before": best_score,
                 "score_after": after_score,
                 "applied_edits_count": len(apply_res.get("applied_edits") or []),
@@ -332,18 +461,16 @@ def converge_eq2_master(
                 best_rms = after_rms
                 best_tp = after_tp
                 best_tp_excess = after_tp_excess
+                best_lufs = after_lufs
                 best_score = after_score
                 best_iteration = step
                 entry["checkpoint"] = step_cp
                 iterations.append(entry)
                 cur_plan = next_plan
-                if _is_measured_converged(next_plan, after_rms):
+                if _is_measured_converged(next_plan, after_rms, next_has_limiter):
                     converged = True
                     break
-                if (
-                    not next_plan["eq"]["edits"]
-                    and abs(float(next_plan["limiter"].get("change_db") or 0.0)) < 0.05
-                ):
+                if not _has_pending_edits(next_plan, next_has_limiter):
                     break
             else:
                 if tp_overshot:
@@ -365,6 +492,7 @@ def converge_eq2_master(
             "ok": False,
             "master_track": master_track,
             "target": baseline_plan["eq"]["target"],
+            "target_lufs": _r(resolved_target_lufs),
             "initial_checkpoint": initial_cp,
             "best_checkpoint": best_cp,
             "best_iteration": best_iteration,
@@ -382,6 +510,7 @@ def converge_eq2_master(
         "ok": loop_rollback_error is None,
         "master_track": master_track,
         "target": baseline_plan["eq"]["target"],
+        "target_lufs": _r(resolved_target_lufs),
         "initial_checkpoint": initial_cp,
         "best_checkpoint": best_cp,
         "best_iteration": best_iteration,
@@ -393,6 +522,8 @@ def converge_eq2_master(
         "rms_error_reduction_db": round(baseline_rms - best_rms, 3),
         "baseline_true_peak_dbtp": _r(baseline_tp),
         "final_true_peak_dbtp": _r(best_tp),
+        "baseline_integrated_lufs": _r(baseline_lufs),
+        "final_integrated_lufs": _r(best_lufs),
         "baseline_score": baseline_score,
         "final_score": best_score,
         "iterations": iterations,

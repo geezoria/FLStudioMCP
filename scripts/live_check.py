@@ -40,6 +40,9 @@ SKIP_READS = {
     "piano_roll_read",  # needs a channel; checked in piano_roll()
     "mixer_peak_watch",  # plays for 8 s by default; checked with 1 s in reads()
     "mixer_vocal_balance",  # needs a vocal track + live loopback capture
+    "mixer_critique_mix",  # live audio capture + critique; checked in audio_checks()
+    "mixer_diagnose",  # listens for 8 s by default; checked with listen_seconds=1 in v11_checks()
+    "fl_script_generate",  # generates script code/files; not a bare read-only probe
     "plugin_semantic_map",  # needs a channel, track+slot, or plugin_name; checked in plugins()
     "project_sync_status",  # needs a saved .flp on disk; checked in v11_checks()
     "project_versions",  # needs a saved .flp on disk; scratch projects are unsaved
@@ -202,9 +205,12 @@ async def restored(c: Check, tool: str, change: dict, restore: dict, verify=None
     """Apply `change`, check it with `verify` (an async read returning bool), then restore."""
     data = await c.call(tool, **change)
     ok = "_error" not in data and data.get("ok") is not False
-    if ok and verify is not None:
-        ok = await verify()
-    back = await c.call(tool, **restore)
+    back: dict[str, Any] = {}
+    try:
+        if ok and verify is not None:
+            ok = bool(await verify())
+    finally:
+        back = await c.call(tool, **restore)
     ok = ok and "_error" not in back and back.get("ok") is not False
     c.record(tool, ok, "" if ok else json.dumps(data)[:120])
 

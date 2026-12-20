@@ -117,16 +117,20 @@ def test_idle_ping_echo_and_heartbeat(idle):
     assert client.call("test.echo", value="áudio") == {"value": "áudio"}
     req = _read(idle.COMMAND_FILE)
     resp = _read(idle.RESPONSE_FILE)
-    assert req == {"protocol": 2, "id": req["id"], "action": "test.echo", "params": {"value": "áudio"}}
-    assert resp == {"id": req["id"], "ok": True, "result": {"value": "áudio"},
-                    "elapsed_ms": resp["elapsed_ms"]}
+    req_core = {k: v for k, v in req.items() if k != "target_nonce"}
+    resp_core = {k: v for k, v in resp.items() if k != "session_nonce"}
+    assert req_core == {"protocol": 2, "id": req["id"], "action": "test.echo", "params": {"value": "áudio"}}
+    assert resp_core == {"id": req["id"], "ok": True, "result": {"value": "áudio"},
+                         "elapsed_ms": resp["elapsed_ms"]}
     assert resp["elapsed_ms"] >= 0
     assert not list(idle.SCRIPT_DIR.glob("*.tmp"))
     heartbeat = _read(idle.HEARTBEAT_FILE)
     base_keys = {"bridge_version", "protocol", "api_version", "fl_version", "pid",
                  "last_id", "idle_calls", "midi_wakes", "automation", "ts", "changed_flag"}
     assert base_keys <= set(heartbeat.keys())
-    assert set(heartbeat.keys()) <= (base_keys | {"project_title"})
+    assert set(heartbeat.keys()) <= (base_keys | {"project_title", "session_nonce"})
+    if "target_nonce" in req and "session_nonce" in heartbeat:
+        assert req["target_nonce"] == heartbeat["session_nonce"]
     assert heartbeat["pid"] == os.getpid()
     assert abs(heartbeat["ts"] - time.time()) < 2
 

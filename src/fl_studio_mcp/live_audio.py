@@ -15,10 +15,11 @@ import os
 import struct
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 log = logging.getLogger(__name__)
 
@@ -42,8 +43,13 @@ _LOOPBACK_HINTS = ("loopback", "blackhole", "soundflower", "vb-audio", "cable ou
 # ---------------------------------------------------------------------------
 
 
+def _is_digital_silence(raw: bytes) -> bool:
+    """True when every byte in a PCM/IEEE-float capture buffer is zero."""
+    return raw.count(0) == len(raw)
+
+
 def write_float32_wav(path: str | Path, raw_f32: bytes, sample_rate: int, channels: int) -> Path:
-    """Write a standard IEEE 754 float32 RIFF WAVE file using only stdlib."""
+    """Atomically write a standard IEEE 754 float32 RIFF WAVE file using only stdlib."""
     if channels not in (1, 2):
         raise ValueError("WAV export expects 1 or 2 channels")
     if sample_rate < 4000:
@@ -61,12 +67,22 @@ def write_float32_wav(path: str | Path, raw_f32: bytes, sample_rate: int, channe
     riff_size = 4 + len(fmt_chunk) + len(fact_chunk) + len(data_header) + data_size
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    with out.open("wb") as fh:
-        fh.write(struct.pack("<4sI4s", b"RIFF", riff_size, b"WAVE"))
-        fh.write(fmt_chunk)
-        fh.write(fact_chunk)
-        fh.write(data_header)
-        fh.write(raw_f32)
+    staged = out.with_name(f".{out.stem}.flmcp-{uuid4().hex[:8]}.wav.part")
+    try:
+        with staged.open("wb") as fh:
+            fh.write(struct.pack("<4sI4s", b"RIFF", riff_size, b"WAVE"))
+            fh.write(fmt_chunk)
+            fh.write(fact_chunk)
+            fh.write(data_header)
+            fh.write(raw_f32)
+        os.replace(staged, out)
+        staged = None
+    finally:
+        if staged is not None:
+            try:
+                staged.unlink(missing_ok=True)
+            except OSError:
+                log.debug("could not remove partial WAV %s", staged, exc_info=True)
     return out
 
 
@@ -114,11 +130,9 @@ def _convert_pcm_to_f32_stereo(
         raise ValueError(f"Unsupported WASAPI sample format: float={is_float}, bits={bits_per_sample}")
 
     if channels > 2:
-        # Preserve front L/R (and fold center if >= 3ch) cleanly without exceeding stereo bounds.
-        lr = arr[:, :2].copy()
-        if channels >= 3:
-            lr += arr[:, 2:3] * 0.70710678
-        arr = np.ascontiguousarray(lr, dtype="<f4")
+        from .loudness import downmix_to_stereo
+
+        arr = np.ascontiguousarray(downmix_to_stereo(arr, keep_mono=False, normalize="peak"), dtype="<f4")
     else:
         arr = np.ascontiguousarray(arr, dtype="<f4")
     return arr.tobytes(), out_ch
@@ -226,39 +240,25 @@ def _read_wav_samples_for_quality(path: Path) -> tuple[Any, int] | None:
         return None
 
 
-def measure_signal_quality(
-    wav_path: str | Path | None,
+def _compute_signal_quality(
+    samples: Any,
+    channels: int,
     *,
-    silent_hint: bool | None = None,
     silence_threshold: float = 1e-5,
     clip_threshold: float = 0.9999,
 ) -> dict[str, Any]:
-    """Compute lightweight capture signal-quality metrics (`rms_db`, `peak_db`, `silence_ratio`, `clipping_samples`, `usable`).
-
-    Gracefully falls back to `silent_hint` when `wav_path` is missing or not a valid RIFF WAV
-    (e.g. mocked capture files in unit tests).
-    """
-    decoded = _read_wav_samples_for_quality(Path(wav_path)) if wav_path is not None else None
-    if decoded is None:
-        is_silent = bool(silent_hint)
-        return {
-            "rms_db": None,
-            "peak_db": None,
-            "silence_ratio": 1.0 if is_silent else 0.0,
-            "clipping_samples": 0,
-            "usable": not is_silent,
-        }
-
-    samples, channels = decoded
+    """Compute lightweight capture signal-quality metrics from already-decoded samples."""
     if hasattr(samples, "ndim"):  # numpy array (n_frames, channels)
         import numpy as np
 
-        n_frames = int(samples.shape[0])
+        arr = samples.reshape(-1, max(1, channels)) if samples.ndim == 1 else samples
+        n_frames = int(arr.shape[0])
         if n_frames == 0:
             return {"rms_db": None, "peak_db": None, "silence_ratio": 1.0, "clipping_samples": 0, "usable": False}
-        non_finite_mask = ~np.isfinite(samples)
+        arr_f64 = arr.astype(np.float64, copy=False)
+        non_finite_mask = ~np.isfinite(arr_f64)
         non_finite = int(np.sum(non_finite_mask))
-        clean = np.where(non_finite_mask, 0.0, samples)
+        clean = np.where(non_finite_mask, 0.0, arr_f64)
         abs_clean = np.abs(clean)
         rms = float(np.sqrt(np.mean(clean * clean)))
         peak = float(np.max(abs_clean))
@@ -310,6 +310,75 @@ def measure_signal_quality(
     }
 
 
+def _signal_quality_from_f32_bytes(
+    raw_f32: bytes,
+    channels: int,
+    *,
+    silent_hint: bool | None = None,
+) -> dict[str, Any]:
+    """Compute signal quality directly from in-memory float32 interleaved bytes (no disk re-read)."""
+    block_align = max(1, channels) * 4
+    n_frames = len(raw_f32) // block_align
+    if n_frames <= 0:
+        return {"rms_db": None, "peak_db": None, "silence_ratio": 1.0, "clipping_samples": 0, "usable": False}
+    if silent_hint is True and _is_digital_silence(raw_f32):
+        return {"rms_db": None, "peak_db": None, "silence_ratio": 1.0, "clipping_samples": 0, "usable": False}
+    trimmed = raw_f32[: n_frames * block_align]
+    try:
+        import numpy as np
+
+        arr = np.frombuffer(trimmed, dtype="<f4").reshape(n_frames, channels)
+        return _compute_signal_quality(arr, channels)
+    except ImportError:
+        import array
+
+        vals = array.array("f")
+        vals.frombytes(trimmed)
+        if sys.byteorder != "little":
+            vals.byteswap()
+        return _compute_signal_quality(vals, channels)
+
+
+def measure_signal_quality(
+    wav_path: str | Path | None,
+    *,
+    silent_hint: bool | None = None,
+    silence_threshold: float = 1e-5,
+    clip_threshold: float = 0.9999,
+) -> dict[str, Any]:
+    """Compute lightweight capture signal-quality metrics (`rms_db`, `peak_db`, `silence_ratio`, `clipping_samples`, `usable`).
+
+    Gracefully falls back to `silent_hint` when `wav_path` is missing or not a valid RIFF WAV
+    (e.g. mocked capture files in unit tests).
+    """
+    decoded = _read_wav_samples_for_quality(Path(wav_path)) if wav_path is not None else None
+    if decoded is None:
+        if silent_hint is None:
+            return {
+                "rms_db": None,
+                "peak_db": None,
+                "silence_ratio": 1.0,
+                "clipping_samples": 0,
+                "usable": False,
+            }
+        is_silent = bool(silent_hint)
+        return {
+            "rms_db": None,
+            "peak_db": None,
+            "silence_ratio": 1.0 if is_silent else 0.0,
+            "clipping_samples": 0,
+            "usable": not is_silent,
+        }
+
+    samples, channels = decoded
+    return _compute_signal_quality(
+        samples,
+        channels,
+        silence_threshold=silence_threshold,
+        clip_threshold=clip_threshold,
+    )
+
+
 def _make_capture_provenance(
     *,
     backend: str,
@@ -319,6 +388,7 @@ def _make_capture_provenance(
     fallback_reason: str | None,
     wav_path: str | Path | None,
     silent_hint: bool | None = None,
+    signal_quality: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     return {
         "backend": backend,
@@ -326,7 +396,11 @@ def _make_capture_provenance(
         "fl_pid": int(fl_pid) if fl_pid is not None and int(fl_pid) > 0 else None,
         "fallback_used": bool(fallback_used),
         "fallback_reason": fallback_reason,
-        "signal_quality": measure_signal_quality(wav_path, silent_hint=silent_hint),
+        "signal_quality": (
+            dict(signal_quality)
+            if isinstance(signal_quality, dict)
+            else measure_signal_quality(wav_path, silent_hint=silent_hint)
+        ),
     }
 
 
@@ -742,7 +816,8 @@ def capture_wasapi_loopback(
         )
         f32_bytes, out_ch = _convert_pcm_to_f32_stereo(raw, channels, bps, is_float)
         saved = write_float32_wav(output_path, f32_bytes, sample_rate, out_ch)
-        silent = non_silent_packets == 0
+        silent = non_silent_packets == 0 or _is_digital_silence(raw) or _is_digital_silence(f32_bytes)
+        sig_quality = _signal_quality_from_f32_bytes(f32_bytes, out_ch, silent_hint=silent)
         return {
             "ok": True,
             "backend": "wasapi_loopback",
@@ -762,6 +837,7 @@ def capture_wasapi_loopback(
                 fallback_reason=None,
                 wav_path=saved,
                 silent_hint=silent,
+                signal_quality=sig_quality,
             ),
         }
     finally:
@@ -881,6 +957,8 @@ def capture_input_device(
     device: str | int | None = None,
     sample_rate: int | None = None,
     channels: int = 2,
+    *,
+    timeout: float | None = None,
 ) -> dict[str, Any]:
     """Record live audio from a PortAudio input / virtual loopback device via `sounddevice`."""
     try:
@@ -927,11 +1005,43 @@ def capture_input_device(
     sr = int(sample_rate or resolved_info.get("default_samplerate") or 48000)
     ch = min(max(1, int(channels)), int(resolved_info["max_input_channels"]), 2)
     frames = max(1, int(round(seconds * sr)))
+    wait_timeout = (
+        float(timeout)
+        if timeout is not None
+        else max(float(seconds) + 5.0, float(seconds) * 1.5 + 2.0)
+    )
+    if not math.isfinite(wait_timeout) or wait_timeout <= 0:
+        raise ValueError("timeout must be a positive finite number of seconds")
+
     rec = sd.rec(frames, samplerate=sr, channels=ch, dtype="float32", device=resolved_idx)
-    sd.wait()
+    wait_err: list[BaseException] = []
+
+    def _wait_stream() -> None:
+        try:
+            sd.wait()
+        except BaseException as exc:
+            wait_err.append(exc)
+
+    waiter = threading.Thread(target=_wait_stream, name="flmcp-sd-wait", daemon=True)
+    waiter.start()
+    waiter.join(timeout=wait_timeout)
+    if waiter.is_alive():
+        try:
+            sd.stop()
+        except Exception:
+            log.debug("sounddevice.stop() failed after input capture timeout", exc_info=True)
+        waiter.join(timeout=1.0)
+        raise TimeoutError(
+            f"Input audio capture on {resolved_info['name']!r} timed out after {wait_timeout:.2f}s "
+            "(device stream stalled or disconnected)"
+        )
+    if wait_err:
+        raise wait_err[0]
+
     arr = np.ascontiguousarray(rec, dtype="<f4")
     saved = write_float32_wav(output_path, arr.tobytes(), sr, ch)
     silent = bool(float(np.abs(arr).max()) == 0.0) if arr.size else True
+    sig_quality = _compute_signal_quality(arr, ch)
     return {
         "ok": True,
         "backend": "input",
@@ -951,6 +1061,7 @@ def capture_input_device(
             fallback_reason=None,
             wav_path=saved,
             silent_hint=silent,
+            signal_quality=sig_quality,
         ),
     }
 
@@ -1249,6 +1360,12 @@ def capture_live(
             fl_pid_resolved = None
 
         info["temporary"] = temp_created
+        existing_prov = info.get("capture_provenance")
+        existing_sq = (
+            existing_prov.get("signal_quality")
+            if isinstance(existing_prov, dict) and isinstance(existing_prov.get("signal_quality"), dict)
+            else None
+        )
         info["capture_provenance"] = _make_capture_provenance(
             backend=str(info.get("backend") or backend),
             isolated_to_fl=isolated_to_fl,
@@ -1257,6 +1374,7 @@ def capture_live(
             fallback_reason=fallback_reason,
             wav_path=info.get("path") or target,
             silent_hint=info.get("silent_capture"),
+            signal_quality=existing_sq,
         )
         if info.get("silent_capture"):
             info["hint"] = silent_hint or (
@@ -1283,13 +1401,23 @@ def _band_energies_db(path: str | Path) -> tuple[dict[str, float | None], float 
     import soundfile as sf
     from scipy import signal
 
-    with sf.SoundFile(str(path)) as fh:
-        sr = fh.samplerate
-        if fh.channels not in (1, 2) or fh.frames <= 0 or sr < 4000:
-            raise ValueError("Expected non-empty mono or stereo audio at >= 4 kHz")
-        data = fh.read(dtype="float64", always_2d=True)
+    from .loudness import downmix_to_stereo
+
+    p = Path(path)
+    if p.is_file() and p.stat().st_size == 0:
+        raise ValueError(f"Audio file is empty: {path}")
+    try:
+        with sf.SoundFile(str(path)) as fh:
+            sr = fh.samplerate
+            if fh.channels < 1 or fh.frames <= 0 or sr < 4000:
+                raise ValueError("Expected non-empty audio at >= 4 kHz")
+            data = fh.read(dtype="float64", always_2d=True)
+    except sf.LibsndfileError as exc:
+        raise ValueError(f"Could not decode audio file '{path}': {exc}") from exc
     if not np.isfinite(data).all():
         raise ValueError("Audio contains non-finite samples")
+    if data.shape[1] > 2:
+        data = downmix_to_stereo(data, keep_mono=True)
     mono = data.mean(axis=1)
     rms_power = float(np.mean(mono * mono))
     rms_db = 10.0 * math.log10(rms_power) if rms_power > 0 else None

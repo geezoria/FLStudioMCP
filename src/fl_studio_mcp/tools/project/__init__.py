@@ -13,6 +13,7 @@ from ... import (
     flp_automation,
     flp_builder,
     flp_parser,
+    flp_preview,
     flp_transaction,
     flp_writer,
     job_manager,
@@ -28,7 +29,7 @@ from ... import (
 from ...bridge_client import get_client
 from ...protocol import RPCError
 from .._meta import ToolRegistrar
-from . import _flp_ops, _helpers, _live, _memory_dna, _tx_versions
+from . import _flp_ops, _helpers, _live, _memory_dna, _sync, _tx_versions
 from ._helpers import (
     _FL_MACRO_PATH_RE,
     REOPEN_CONFIRM_SEC,
@@ -62,7 +63,7 @@ _TX_MANAGER = flp_transaction.default_manager(
     persist_pending=state_store.env_requests_persistence(),
 )
 
-# Canonical 35-tool registration order matching the modularized tools/project package.
+# Canonical 37-tool registration order matching the modularized tools/project package.
 _TOOL_ORDER: tuple[str, ...] = (
     "project_inspect_flp",
     "project_audit_flp",
@@ -99,6 +100,9 @@ _TOOL_ORDER: tuple[str, ...] = (
     "project_style_dna",
     "project_sync_status",
     "project_sync_handoff",
+    "project_flp_preview",
+    "project_flp_sketch_beat",
+    "project_export_delivery_pack",
 )
 
 
@@ -212,6 +216,7 @@ def register(tools: ToolRegistrar, journal: Any = None) -> None:
     collector = _DeferredRegistrar(refs=refs)
     _live.register(collector)
     _flp_ops.register(collector)
+    _sync.register(collector)
     _tx_versions.register(collector)
     _memory_dna.register(collector, journal=journal)
 
@@ -266,6 +271,7 @@ __all__ = [
     "_safe_record_live_baseline",
     "_safe_record_reloaded",
     "_same_file",
+    "_sync",
     "_tx_is_open",
     "_tx_summary",
     "_tx_versions",
@@ -275,6 +281,7 @@ __all__ = [
     "flp_automation",
     "flp_builder",
     "flp_parser",
+    "flp_preview",
     "flp_transaction",
     "flp_writer",
     "get_client",

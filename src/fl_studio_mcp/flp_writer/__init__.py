@@ -13,7 +13,7 @@ import struct
 from pathlib import Path
 from typing import Any
 
-from .. import flp_parser, paths
+from .. import flp_parser, path_guard, paths
 from . import _clips, _diff, _events, _notes
 from ._clips import (
     _delete_clips_bytes,
@@ -194,7 +194,32 @@ def _edit_file(
 # ---------------------------------------------------------------------------
 
 
+def _guarded_asset_file(candidate: str | Path) -> Path | None:
+    """Resolve `candidate` to an existing file, or None when missing or refused by `path_guard`.
+
+    `.flp`/`.fst` files are untrusted input, so the guard runs before any `stat()`: a
+    refused path (UNC share, sensitive directory, outside ``FLMCP_ALLOWED_DIRS``) is
+    reported as missing without touching the disk or the network.
+    """
+    text = os.fspath(candidate)
+    if text.replace("/", "\\").startswith("\\??\\"):
+        return None  # NT object-manager prefix: Windows opens `\??\UNC\host\share` over SMB
+    if text.startswith("~"):
+        return None  # `guard_path` would expand it to a home folder; FL Studio doesn't
+    try:
+        guarded = path_guard.guard_path(
+            candidate, mode="read", purpose="embedded project asset", allow_missing=True
+        )
+        return guarded if guarded.is_file() else None
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
 def _resolve_asset_path(raw: str, project_dir: Path, extra_dirs: list[Path]) -> Path | None:
+    """Resolve an asset path stored in a project, expanding only FL Studio's own path macros.
+
+    OS environment variables (``%API_KEY%``, ``$HOME``) stay literal.
+    """
     text = raw.strip()
     if not text:
         return None
@@ -209,16 +234,15 @@ def _resolve_asset_path(raw: str, project_dir: Path, extra_dirs: list[Path]) -> 
     }
 
     def _to_path(raw_path: str) -> Path:
-        norm = raw_path.replace("\\", "/") if os.sep != "\\" else raw_path
-        return Path(os.path.expandvars(norm)).expanduser()
+        return Path(raw_path.replace("\\", "/") if os.sep != "\\" else raw_path)
 
     expanded = text
     for token, target in replacements.items():
         if token.casefold() in expanded.casefold() and target:
             expanded = re.sub(re.escape(token), lambda _: target, expanded, flags=re.IGNORECASE)
     cand = _to_path(expanded)
-    if cand.is_file():
-        return cand.resolve()
+    if (hit := _guarded_asset_file(cand)) is not None:
+        return hit
     if "%flstudiofactorydata%" in text.casefold() and install:
         alt_f = re.sub(
             re.escape("%FLStudioFactoryData%"),
@@ -226,18 +250,15 @@ def _resolve_asset_path(raw: str, project_dir: Path, extra_dirs: list[Path]) -> 
             text,
             flags=re.IGNORECASE,
         )
-        alt_fp = _to_path(alt_f)
-        if alt_fp.is_file():
-            return alt_fp.resolve()
+        if (hit := _guarded_asset_file(_to_path(alt_f))) is not None:
+            return hit
     if "%flstudiouserdata%" in text.casefold():
         alt = re.sub(re.escape("%FLStudioUserData%"), lambda _: str(udd / "FL Studio"), text, flags=re.IGNORECASE)
-        alt_p = _to_path(alt)
-        if alt_p.is_file():
-            return alt_p.resolve()
+        if (hit := _guarded_asset_file(_to_path(alt))) is not None:
+            return hit
     if not cand.is_absolute():
-        rel = project_dir / cand
-        if rel.is_file():
-            return rel.resolve()
+        if (hit := _guarded_asset_file(project_dir / cand)) is not None:
+            return hit
     # Search optional user folders and sibling folder by filename.
     filename = Path(expanded.replace("\\", "/")).name
     if filename:
@@ -245,9 +266,8 @@ def _resolve_asset_path(raw: str, project_dir: Path, extra_dirs: list[Path]) -> 
         if install:
             search_roots.append(install / "Data" / "Patches")
         for root in search_roots:
-            direct = root / filename
-            if direct.is_file():
-                return direct.resolve()
+            if (hit := _guarded_asset_file(root / filename)) is not None:
+                return hit
     return None
 
 
@@ -283,7 +303,7 @@ def audit_flp(path: str | Path, search_dirs: list[str] | None = None) -> dict[st
                 found_plugins.append({**row, "resolved_path": str(resolved)})
             else:
                 missing_plugins.append(row)
-        if ch.get("mixer_track") in (None, 0):
+        if ch.get("kind") != "automation_clip" and ch.get("mixer_track") in (None, 0):
             unrouted_channels.append({"channel": ch["index"], "name": ch.get("name"), "mixer_track": ch.get("mixer_track")})
 
     placed_patterns = {

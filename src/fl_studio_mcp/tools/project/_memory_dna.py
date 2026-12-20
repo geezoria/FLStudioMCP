@@ -148,33 +148,41 @@ def register(tools: Any, *, journal: Any = None) -> None:
         project_memory = _mod("project_memory")
 
         flp_path = pkg._guard_optional_path(flp_path, mode="write", purpose="project memory")
-        memory = project_memory.load_memory(flp_path, project_name=project_name)
-        if memory.get("_read_error"):
+        if decision is not None and not isinstance(decision, dict):
+            raise ValueError("decision must be an object with kind and summary")
+
+        def _apply(memory: dict[str, Any]) -> None:
+            if channel_roles:
+                project_memory.update_roles(memory, channel_roles, kind="channel")
+            if mixer_roles:
+                project_memory.update_roles(memory, mixer_roles, kind="mixer")
+            if preferences:
+                project_memory.set_preferences(memory, **preferences)
+            if musical_context:
+                project_memory.set_musical_context(memory, **musical_context)
+            if decision:
+                project_memory.record_decision(
+                    memory, str(decision.get("kind") or ""), str(decision.get("summary") or ""),
+                    details=decision.get("details"),
+                )
+
+        path = project_memory.memory_path(flp_path, project_name=project_name)
+        memory = project_memory.update_project_memory(
+            flp_path,
+            _apply,
+            project_name=project_name,
+            raise_on_read_error=False,
+        )
+        if memory.get(project_memory.READ_ERROR_KEY):
             # Saving now would replace the unreadable (but maybe intact) file with a fresh memory.
             return {
                 "ok": False,
                 "error": "memory_read_failed",
-                "path": str(project_memory.memory_path(flp_path, project_name=project_name)),
-                "detail": memory["_read_error"],
+                "path": str(path),
+                "detail": memory[project_memory.READ_ERROR_KEY],
                 "hint": "Project memory could not be read due to a transient I/O error; existing file was "
                         "left untouched. Retry when accessible.",
             }
-        if channel_roles:
-            project_memory.update_roles(memory, channel_roles, kind="channel")
-        if mixer_roles:
-            project_memory.update_roles(memory, mixer_roles, kind="mixer")
-        if preferences:
-            project_memory.set_preferences(memory, **preferences)
-        if musical_context:
-            project_memory.set_musical_context(memory, **musical_context)
-        if decision:
-            if not isinstance(decision, dict):
-                raise ValueError("decision must be an object with kind and summary")
-            project_memory.record_decision(
-                memory, str(decision.get("kind") or ""), str(decision.get("summary") or ""),
-                details=decision.get("details"),
-            )
-        path = project_memory.save_memory(memory, flp_path=flp_path, project_name=project_name)
         return {"ok": True, "path": str(path), "memory": memory}
 
     @tools.write("Producer Style DNA and Profile", idempotent=False)

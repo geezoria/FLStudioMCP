@@ -122,6 +122,17 @@ and run `live_check.py --write` too: the stubs can't tell you what FL really doe
   `OnUpdateMeters` for the bridge, so commands only run when the MIDI wake (CC 119,
   ch 16 on the `fLMCP` port) fires `OnMidiMsg`. Anything "async" (automation
   recording) advances on wakes, not on a timer.
+- **Session nonce and bounded jog.** `OnInit` makes a new `session_nonce`; the
+  heartbeat and every response carry it. `BridgeClient` copies it into each command
+  as `target_nonce`, and the bridge ignores a command aimed at another session
+  (a restarted FL can't run a stale queued call). `transport.jog` takes
+  `abs(steps) <= 1000` and raises `ValueError` otherwise. Bridge JSON is strict
+  (`allow_nan=False`; NaN/Inf become `null`).
+- **macOS piano-roll repeat.** The Cmd+Opt+Y "repeat last script" fallback runs only
+  with `FLMCP_MAC_REPEAT_FALLBACK=1` or right after a verified named run. When it
+  can't answer, the staged request stays queued for a manual
+  Tools > Scripts > ComposeWithLLM run. The piano-roll queue folder comes from
+  `FLMCP_PIANO_ROLL_DIR`, then `FLMCP_USER_DATA_DIR`, then the script's own folder.
 - **Focused plugins steal the transport.** `transport.start/stop/record` act on a
   focused plugin window that has its own transport (Edison). Call the bridge's
   `_song_transport()` before driving the song transport.
@@ -181,11 +192,28 @@ and run `live_check.py --write` too: the stubs can't tell you what FL really doe
 1. Bump the version everywhere `tests/test_release_metadata.py` checks:
    `version` in `pyproject.toml`, `__version__` in
    `src/fl_studio_mcp/__init__.py`, `BRIDGE_VERSION` in the bridge, both
-   version fields in `server.json`, `version` in `mcpb/manifest.json`, and
-   `version` plus the `flmcp-studio==` pin in `mcpb/pyproject.toml`.
+   version fields in `server.json`, `version` in `mcpb/manifest.json`,
+   `version` plus the `flmcp-studio==` pin in `mcpb/pyproject.toml`, and the
+   same two files for the audio bundle: `mcpb-audio/manifest.json` and
+   `mcpb-audio/pyproject.toml`.
 2. Move *Unreleased* to a dated section in `CHANGELOG.md`.
 3. Push the tag `vX.Y.Z`. `.github/workflows/release.yml` checks that it matches
    `pyproject.toml`, publishes to PyPI (trusted publishing, environment `pypi`),
    then to the MCP Registry (GitHub OIDC), and creates the GitHub release with
    the wheel, the sdist and `flmcp-X.Y.Z.mcpb`. Agents push a release tag only
    when the maintainer asks.
+
+## Workspace & Worktree Hygiene
+
+- **Clean up worktrees after merging or finishing a task.** Once a worktree's
+  changes are merged into `main` (or pushed to remote and no longer needed) and
+  `git status --porcelain` is clean, remove it with `git worktree remove <path>`
+  and run `git worktree prune`. Avoid leaving idle worktrees or duplicate
+  `.venv` folders in `.t3/worktrees/fLMCP`.
+- **Never follow junctions or symlinks on Windows** when deleting directories.
+  Prefer `git worktree remove`; if only gitignored files block removal on a
+  verified-clean worktree, clear it with
+  `robocopy <empty_dir> <target> /MIR /XJ /R:2 /W:1` before pruning.
+- **Clean up temporary and runtime files** created during work or testing
+  (`mcp_*.json`, `fLMCP_*.json`, `fLMCP_log.txt`, scratch WAVs/renders, stale
+  `dist/` artifacts) and never commit them.

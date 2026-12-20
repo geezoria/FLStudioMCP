@@ -103,7 +103,7 @@ def _plausible(notes: list[dict[str, Any]], legacy: bool) -> bool:
 
 
 def decode_score_notes(raw: bytes, *, fl_version: str | None = None, ppq: int = 96,
-                       beats_per_bar: float = 4.0) -> tuple[str, list[dict[str, Any]]]:
+                       beats_per_bar: float = 4.0, require_modern: bool = False) -> tuple[str, list[dict[str, Any]]]:
     """Decode an event-224 payload. Returns `(record_layout, notes)`, layout `"24"` or `"20"`."""
     if isinstance(ppq, bool) or not isinstance(ppq, int) or ppq <= 0:
         raise ValueError(f"ppq must be a positive integer, got {ppq!r}")
@@ -114,9 +114,28 @@ def decode_score_notes(raw: bytes, *, fl_version: str | None = None, ppq: int = 
     if not raw:
         return "24", []
     fits24, fits20 = len(raw) % 24 == 0, len(raw) % 20 == 0
+    version = _version_tuple(fl_version)
+    is_modern_evidence = require_modern or (bool(version) and version >= _LEGACY_VERSION_LIMIT)
+    if is_modern_evidence:
+        if not fits24:
+            ver_label = f"FL {fl_version}" if fl_version else "modern FL header"
+            raise ValueError(
+                f"Corrupt modern score ({ver_label}): note payload of {len(raw)} bytes is not a multiple of 24 "
+                "(refusing legacy 20-byte fallback)"
+            )
+        if len(raw) // 24 > _MAX_NOTES:
+            raise ValueError("Score exceeds the 100000-note limit")
+        notes = _decode_modern(raw, ppq, bpb)
+        if not _plausible(notes, False):
+            ver_label = f"FL {fl_version}" if fl_version else "modern FL header"
+            raise ValueError(
+                f"Corrupt modern score ({ver_label}): 24-byte note records failed validation "
+                "(refusing legacy 20-byte fallback)"
+            )
+        return "24", notes
+
     if not (fits24 or fits20):
         raise ValueError(f"Score note payload of {len(raw)} bytes matches neither the 24- nor the 20-byte layout")
-    version = _version_tuple(fl_version)
     prefer_legacy = fits20 and (not fits24 or (bool(version) and version < _LEGACY_VERSION_LIMIT))
     order = (True, False) if prefer_legacy else (False, True)
     exceeded_limit = False
@@ -161,7 +180,14 @@ def _parse_fsc_bytes(data: bytes, *, beats_per_bar: float = 4.0) -> dict[str, An
             raw_notes += bytes(payload)
         elif key < 192:
             extra[str(key)] = int.from_bytes(payload, "little")
-    layout, notes = decode_score_notes(raw_notes, fl_version=fl_version, ppq=ppq, beats_per_bar=beats_per_bar)
+    has_modern_header_events = any(k in extra for k in ("159", "28", "37"))
+    layout, notes = decode_score_notes(
+        raw_notes,
+        fl_version=fl_version,
+        ppq=ppq,
+        beats_per_bar=beats_per_bar,
+        require_modern=(fl_version is None and has_modern_header_events),
+    )
     return {
         "ok": True,
         "format": fmt,
@@ -209,14 +235,45 @@ def _finite(value: Any, what: str) -> float:
     return number
 
 
-def _note_ticks(note: dict[str, Any], *, ppq: int, beats_per_bar: float, index: int) -> tuple[int, int]:
+_POSITION_KEYS = frozenset({
+    "position_ticks", "time_bars", "start_bar", "time", "start_sec", "time_sec",
+})
+_KNOWN_NON_TIMING_KEYS = frozenset({
+    "midi", "velocity", "pan", "channel", "color", "slide", "porta", "muted",
+    "fine_pitch", "release", "mod_x", "mod_y", "group", "confidence", "raw_midi",
+})
+
+
+def _note_ticks(
+    note: dict[str, Any],
+    *,
+    ppq: int,
+    beats_per_bar: float,
+    index: int,
+    bpm: float = 120.0,
+    require_position: bool = True,
+) -> tuple[int, int]:
+    if isinstance(bpm, bool):
+        raise ValueError(f"bpm must be a positive finite number, got {bpm!r}")
+    bpm_val = _finite(bpm, "bpm")
+    if bpm_val <= 0:
+        raise ValueError(f"bpm must be > 0, got {bpm!r}")
     ticks_per_bar = ppq * beats_per_bar
+    ticks_per_sec = (bpm_val / 60.0) * ppq
     if "position_ticks" in note:
         pos = _finite(note["position_ticks"], f"note {index} position_ticks")
     elif "time_bars" in note or "start_bar" in note:
         pos = _finite(note.get("time_bars", note.get("start_bar")), f"note {index} time_bars") * ticks_per_bar
     elif "time" in note:
         pos = _finite(note["time"], f"note {index} time") * ppq  # quarter notes
+    elif "start_sec" in note or "time_sec" in note:
+        raw_sec = note["start_sec"] if "start_sec" in note else note["time_sec"]
+        pos = _finite(raw_sec, f"note {index} start_sec") * ticks_per_sec
+    elif require_position:
+        raise ValueError(
+            f"note {index} has no recognized timing key; provide one of "
+            "position_ticks, time_bars, start_bar, time, or start_sec"
+        )
     else:
         pos = 0.0
     if "length_ticks" in note:
@@ -225,6 +282,9 @@ def _note_ticks(note: dict[str, Any], *, ppq: int, beats_per_bar: float, index: 
         length = _finite(note.get("duration_bars", note.get("length_bars")), f"note {index} duration_bars") * ticks_per_bar
     elif "duration" in note:
         length = _finite(note["duration"], f"note {index} duration") * ppq
+    elif "duration_sec" in note or "length_sec" in note:
+        raw_dur = note["duration_sec"] if "duration_sec" in note else note["length_sec"]
+        length = _finite(raw_dur, f"note {index} duration_sec") * ticks_per_sec
     else:
         length = ppq  # one quarter note
     pos_i, len_i = int(round(pos)), int(round(length))
@@ -236,11 +296,14 @@ def _note_ticks(note: dict[str, Any], *, ppq: int, beats_per_bar: float, index: 
 
 
 def encode_score_notes(notes: list[dict[str, Any]], *, ppq: int = 96, beats_per_bar: float = 4.0,
-                       channel: int = 0) -> bytes:
+                       channel: int = 0, bpm: float = 120.0) -> bytes:
     """Encode canonical notes into a sorted 24-byte-per-note event-224 payload."""
     if len(notes) > _MAX_NOTES:
         raise ValueError("Score exceeds the 100000-note limit")
+    if isinstance(bpm, bool) or _finite(bpm, "bpm") <= 0:
+        raise ValueError(f"bpm must be > 0, got {bpm!r}")
     pairs: list[tuple[int, int, int, bytes]] = []
+    multi_note = len(notes) > 1
     for i, note in enumerate(notes):
         if not isinstance(note, dict):
             raise ValueError(f"note {i} must be an object")
@@ -250,7 +313,6 @@ def encode_score_notes(notes: list[dict[str, Any]], *, ppq: int = 96, beats_per_
             midi = int(note["midi"])
         except (TypeError, ValueError):
             raise ValueError(f"note {i} `midi` must be an integer 0..127, got {note['midi']!r}") from None
-        pos, length = _note_ticks(note, ppq=ppq, beats_per_bar=beats_per_bar, index=i)
         velocity = _finite(note.get("velocity", 0.78), f"note {i} velocity")
         pan = _finite(note.get("pan", 0.0), f"note {i} pan")
         if not 0.0 <= velocity <= 1.0:
@@ -266,6 +328,15 @@ def encode_score_notes(notes: list[dict[str, Any]], *, ppq: int = 96, beats_per_
         group = int(group)
         if not 0 <= group <= 0xFFFF:
             raise ValueError(f"note {i} group must be an integer 0..65535, got {group!r}")
+        extra_keys = set(note.keys()) - _KNOWN_NON_TIMING_KEYS - _POSITION_KEYS
+        pos, length = _note_ticks(
+            note,
+            ppq=ppq,
+            beats_per_bar=beats_per_bar,
+            index=i,
+            bpm=bpm,
+            require_position=(multi_note or bool(extra_keys)),
+        )
         record = flp_builder.encode_pattern_note(
             position_ticks=pos,
             length_ticks=length,
@@ -289,7 +360,8 @@ def encode_score_notes(notes: list[dict[str, Any]], *, ppq: int = 96, beats_per_
 
 
 def build_fsc_bytes(notes: list[dict[str, Any]], *, ppq: int = 96, beats_per_bar: float = 4.0,
-                    channel: int = 0, fl_version: str = DEFAULT_FL_VERSION, pattern: int = 0) -> bytes:
+                    channel: int = 0, fl_version: str = DEFAULT_FL_VERSION, pattern: int = 0,
+                    bpm: float = 120.0) -> bytes:
     """Return a complete `.fsc` file: FLhd (format 16) + FLdt [199 version, 65 pattern, 224 notes].
 
     Notes are always written as 24-byte records, so `fl_version` must be FL 8.0 or later:
@@ -312,7 +384,7 @@ def build_fsc_bytes(notes: list[dict[str, Any]], *, ppq: int = 96, beats_per_bar
     body = b"".join((
         enc(199, (fl_version + "\0").encode("ascii")),
         enc(65, int(pattern)),
-        enc(224, encode_score_notes(notes, ppq=ppq, beats_per_bar=beats_per_bar, channel=channel)),
+        enc(224, encode_score_notes(notes, ppq=ppq, beats_per_bar=beats_per_bar, channel=channel, bpm=bpm)),
     ))
     header = b"FLhd" + struct.pack("<IHHH", 6, FSC_FORMAT, 1, ppq)
     return header + b"FLdt" + struct.pack("<I", len(body)) + body
@@ -325,13 +397,15 @@ def write_fsc(
     ppq: int = 96,
     beats_per_bar: float = 4.0,
     channel: int = 0,
+    bpm: float = 120.0,
     overwrite: bool = True,
 ) -> dict[str, Any]:
     """Write `notes` to an `.fsc` Score atomically, after a round-trip parse of the bytes.
 
-    Positions come from `position_ticks`, `time_bars`/`start_bar` (bars) or `time`
-    (quarter notes); lengths from `length_ticks`, `duration_bars`/`length_bars` or
-    `duration` (quarter notes, default 1). FL loads it from the Piano roll's
+    Positions come from `position_ticks`, `time_bars`/`start_bar` (bars), `time`
+    (quarter notes), or `start_sec` (seconds converted via `bpm`); lengths from
+    `length_ticks`, `duration_bars`/`length_bars`, `duration` (quarter notes, default 1),
+    or `duration_sec` (seconds converted via `bpm`). FL loads it from the Piano roll's
     *File > Load score* menu or the Browser.
     """
     out = Path(output_path).expanduser()
@@ -341,7 +415,7 @@ def write_fsc(
         raise ValueError(f"output_path already exists: {out} (pass overwrite=True to replace)")
     if out.exists() and not out.is_file():
         raise ValueError(f"output_path is not a regular file: {out}")
-    data = build_fsc_bytes(notes, ppq=ppq, beats_per_bar=beats_per_bar, channel=channel)
+    data = build_fsc_bytes(notes, ppq=ppq, beats_per_bar=beats_per_bar, channel=channel, bpm=bpm)
     verified = _parse_fsc_bytes(data, beats_per_bar=beats_per_bar)
     if verified["note_count"] != len(notes) or verified["record_bytes"] != 24:
         raise ValueError("Round-trip Score verification failed")

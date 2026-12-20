@@ -8,10 +8,17 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from ._metrics import (
+    evaluate_reference_deficits,
+    measure_clipping_and_headroom,
+    measure_tonal_and_width_profile,
+)
 from ._phase_groove import (
     _clamp,
     _rf,
 )
+
+_RESOLVE_TRACK_HINT = "resolve track index via fl_project(action='snapshot')"
 
 
 def _pkg() -> Any:
@@ -30,6 +37,18 @@ def _sanitize_json(obj: Any) -> Any:
     return obj
 
 
+def _lookup_role_track(track_roles: dict[str, int] | None, *names: str) -> int | None:
+    if not track_roles:
+        return None
+    lowered = {str(k).strip().lower(): v for k, v in track_roles.items()}
+    for name in names:
+        if name in lowered:
+            val = lowered[name]
+            if not isinstance(val, bool) and isinstance(val, int) and val >= 0:
+                return val
+    return None
+
+
 def _build_recommendations(
     issues: list[dict[str, Any]],
     *,
@@ -37,6 +56,7 @@ def _build_recommendations(
     bpm_used: float | None = None,
     key_used: str | None = None,
     audio_path: str | None = None,
+    track_roles: dict[str, int] | None = None,
 ) -> list[dict[str, Any]]:
     recs: list[dict[str, Any]] = []
     seen_cats: set[str] = set()
@@ -47,7 +67,43 @@ def _build_recommendations(
             continue
         seen_cats.add(cat)
 
-        if cat == "sub_phase_cancellation":
+        if cat == "digital_clipping":
+            metric = issue.get("metric") or {}
+            pk_vals = [
+                float(metric[k])
+                for k in ("peak_dbfs", "true_peak_dbtp")
+                if isinstance(metric.get(k), (int, float))
+                and not isinstance(metric.get(k), bool)
+                and math.isfinite(float(metric[k]))
+            ]
+            over_peak = max(pk_vals) if pk_vals else 0.0
+            trim_db = round(-max(1.0, over_peak - (-1.0)), 2)
+            recs.append({
+                "tool": "mixer_gain_stage",
+                "router": "fl_mixer",
+                "action": "gain_stage",
+                "args": {"target_master_db": -1.0, "dry_run": True},
+                "trim_db": trim_db,
+                "why": (
+                    f"Pull Master/bus gain down relatively by ~{trim_db:+.2f} dB (avoid hardcoding an "
+                    "absolute Master fader dB) and enforce a true-peak limiter ceiling <= -1.0 dBTP "
+                    "to eliminate digital clipping and inter-sample overs."
+                ),
+            })
+            if audio_path:
+                recs.append({
+                    "tool": "mixer_fit_eq2_master",
+                    "router": "fl_mixer",
+                    "action": "fit_eq2_master",
+                    "args": {
+                        "audio_path": audio_path,
+                        "target": genre or "streaming_pop",
+                        "ceiling_dbtp": -1.0,
+                        "apply": False,
+                    },
+                    "why": "Plan a master limiter ceiling & gain-drive pass to restore clean true-peak headroom.",
+                })
+        elif cat == "sub_phase_cancellation":
             recs.append({
                 "tool": "mixer_apply_intent",
                 "router": "fl_mixer",
@@ -55,21 +111,39 @@ def _build_recommendations(
                 "args": {"track": 0, "intent": "mono_bass", "dry_run": True},
                 "why": "Mono-sum sub frequencies (< 120 Hz) to eliminate stereo phase cancellation on club and mono playback.",
             })
-            recs.append({
+            bass_track = _lookup_role_track(track_roles, "bass", "sub", "808")
+            sep_rec: dict[str, Any] = {
                 "tool": "mixer_set_stereo_separation",
                 "router": "fl_mixer",
                 "action": "set_stereo_separation",
-                "args": {"track": 1, "separation": 1.0},
+                "args": {"separation": 1.0},
+                "role": "bass",
                 "why": "Merge the sub/bass insert to mono (+1.0) so left and right channels reinforce instead of cancelling.",
-            })
+            }
+            if bass_track is not None:
+                sep_rec["args"]["track"] = bass_track
+            else:
+                sep_rec["hint"] = _RESOLVE_TRACK_HINT
+            recs.append(sep_rec)
         elif cat == "low_end_crowding":
-            recs.append({
+            kick_track = _lookup_role_track(track_roles, "kick", "drums")
+            bass_track = _lookup_role_track(track_roles, "bass", "sub", "808")
+            sc_rec: dict[str, Any] = {
                 "tool": "mixer_setup_sidechain",
                 "router": "fl_mixer",
                 "action": "setup_sidechain",
-                "args": {"source_track": 1, "target_track": 2, "style": "duck", "dry_run": True},
+                "args": {"style": "duck", "dry_run": True},
+                "role": "bass",
+                "source_role": "kick",
+                "target_role": "bass",
                 "why": "Duck the 808/bass insert under the kick transient to clear sustained 20–120 Hz overlap.",
-            })
+            }
+            if kick_track is not None and bass_track is not None:
+                sc_rec["args"]["source_track"] = kick_track
+                sc_rec["args"]["target_track"] = bass_track
+            else:
+                sc_rec["hint"] = _RESOLVE_TRACK_HINT
+            recs.append(sc_rec)
         elif cat in ("low_mid_mud", "low_mid_harmonic_mud"):
             recs.append({
                 "tool": "mixer_apply_intent",
@@ -78,6 +152,44 @@ def _build_recommendations(
                 "args": {"track": 0, "intent": "de_mud", "freq_hz": 280.0, "dry_run": True},
                 "why": "Carve 200–450 Hz low-mid buildup to restore separation and midrange clarity.",
             })
+        elif cat == "dull_top_end":
+            recs.append({
+                "tool": "mixer_set_eq_band",
+                "router": "fl_mixer",
+                "action": "set_eq_band",
+                "args": {"track": 0, "band": 2, "freq_hz": 10000.0, "gain_db": 2.5},
+                "why": "Add a gentle high-shelf air lift around 10 kHz (or match EQ2 to the reference) to recover top-end sheen.",
+            })
+        elif cat == "mono_collapse":
+            melodic_track = _lookup_role_track(track_roles, "melodic", "melodic_bus", "synth", "pad", "chords")
+            wide_rec: dict[str, Any] = {
+                "tool": "mixer_set_stereo_separation",
+                "router": "fl_mixer",
+                "action": "set_stereo_separation",
+                "args": {"separation": -0.35},
+                "role": "melodic_bus",
+                "why": "Widen non-bass melodic/pad/FX buses (-0.35 stereo separation) to restore stereo width while keeping sub mono.",
+            }
+            if melodic_track is not None:
+                wide_rec["args"]["track"] = melodic_track
+            else:
+                wide_rec["hint"] = _RESOLVE_TRACK_HINT
+            recs.append(wide_rec)
+        elif cat == "thin_low_end":
+            bass_track = _lookup_role_track(track_roles, "bass", "sub", "808")
+            sub_rec: dict[str, Any] = {
+                "tool": "mixer_set_eq_band",
+                "router": "fl_mixer",
+                "action": "set_eq_band",
+                "args": {"band": 0, "freq_hz": 60.0, "gain_db": 2.0},
+                "role": "bass",
+                "why": "Reinforce sub-bass weight around 50–80 Hz so the low end matches the reference.",
+            }
+            if bass_track is not None:
+                sub_rec["args"]["track"] = bass_track
+            else:
+                sub_rec["hint"] = _RESOLVE_TRACK_HINT
+            recs.append(sub_rec)
         elif cat == "sloppy_timing":
             recs.append({
                 "tool": "piano_roll_quantize",
@@ -87,13 +199,20 @@ def _build_recommendations(
                 "why": "Pull off-pocket transients closer to the 16th-note grid while preserving natural human feel.",
             })
         elif cat == "weak_rhythmic_pulse":
-            recs.append({
+            drums_track = _lookup_role_track(track_roles, "drums", "drum_bus", "perc")
+            pulse_rec: dict[str, Any] = {
                 "tool": "mixer_apply_intent",
                 "router": "fl_mixer",
                 "action": "apply_intent",
-                "args": {"track": 1, "intent": "compress_punchy", "dry_run": True},
+                "args": {"intent": "compress_punchy", "dry_run": True},
+                "role": "drums",
                 "why": "Add slow-attack punchy compression on the drum bus to sharpen transient attack.",
-            })
+            }
+            if drums_track is not None:
+                pulse_rec["args"]["track"] = drums_track
+            else:
+                pulse_rec["hint"] = _RESOLVE_TRACK_HINT
+            recs.append(pulse_rec)
         elif cat == "tonal_clash":
             metric = issue.get("metric") or {}
             notes = ", ".join(metric.get("clashing_notes") or []) or "out-of-scale tones"
@@ -106,7 +225,7 @@ def _build_recommendations(
                 "args": {},
                 "why": f"Inspect notes around {loc} to fix {notes} clashing against {key_used or 'the song key'}.",
             })
-        elif cat == "arrangement_fatigue":
+        elif cat in ("arrangement_fatigue", "weak_drop_impact"):
             sec_args: dict[str, Any] = {"bars_per_section": 8}
             if audio_path:
                 sec_args["audio_path"] = audio_path
@@ -117,15 +236,20 @@ def _build_recommendations(
                 "router": "fl_mixer",
                 "action": "analyze_sections",
                 "args": sec_args,
-                "why": "Inspect section-by-section loudness and energy curves to carve contrast and build a stronger drop.",
+                "why": (
+                    "Audit build-up vs drop loudness so the drop hits louder with fresh sub-bass entry rather than dipping below the build."
+                    if cat == "weak_drop_impact"
+                    else "Inspect section-by-section loudness and energy curves to carve contrast and build a stronger drop."
+                ),
             })
-            recs.append({
-                "tool": "audio_synthesize_oneshot",
-                "router": "fl_audio",
-                "action": "synthesize_oneshot",
-                "args": {"kind": "riser", "duration_bars": 4.0, "bpm": round(float(bpm_used or 128.0), 1)},
-                "why": "Synthesize a tempo-synced transition riser to break up the static loop before the next section.",
-            })
+            if cat == "arrangement_fatigue":
+                recs.append({
+                    "tool": "audio_synthesize_oneshot",
+                    "router": "fl_audio",
+                    "action": "synthesize_oneshot",
+                    "args": {"kind": "riser", "duration_bars": 4.0, "bpm": round(float(bpm_used or 128.0), 1)},
+                    "why": "Synthesize a tempo-synced transition riser to break up the static loop before the next section.",
+                })
         elif cat in ("silent_audio", "short_clip"):
             recs.append({
                 "tool": "mixer_listen",
@@ -139,7 +263,7 @@ def _build_recommendations(
         from ..mix_converge import GENRE_PROFILES
 
         g_key = genre.strip().lower()
-        if g_key in GENRE_PROFILES:
+        if g_key in GENRE_PROFILES and not any(r.get("tool") == "mixer_fit_eq2_master" for r in recs):
             recs.append({
                 "tool": "mixer_fit_eq2_master",
                 "router": "fl_mixer",
@@ -162,8 +286,9 @@ def critique_samples(
     expected_key: str | None = None,
     genre: str | None = None,
     audio_path: str | None = None,
+    track_roles: dict[str, int] | None = None,
 ) -> dict[str, Any]:
-    """Run all 4 musical/rhythmic analyzers on in-memory samples and synthesize a scored critique."""
+    """Run all 4 musical/rhythmic analyzers + headroom & reference honesty checks and synthesize a scored critique."""
     pkg = _pkg()
     bpm_val = pkg._validate_bpm(bpm)
     if expected_key is not None:
@@ -204,11 +329,21 @@ def critique_samples(
             "channels": int(arr.shape[1]), "dc_offset": _rf(dc_offset, 5),
             "genre": genre, "overall_score": 0.0 if is_silent else 50.0,
             "sub_scores": sub_scores, "low_end": low_end, "groove": groove,
-            "tonal": tonal, "arrangement": arrangement, "issues": issues,
-            "recommendations": pkg._build_recommendations(issues, genre=genre, bpm_used=bpm_val, audio_path=audio_path),
+            "tonal": tonal, "arrangement": arrangement,
+            "headroom": {
+                "peak_dbfs": -120.0, "true_peak_dbtp": -120.0, "rms_dbfs": -120.0, "crest_db": 0.0,
+                "overs_samples": 0, "clipped_runs": 0, "is_clipping": False,
+                "score_penalty": 0.0, "score_cap": 100.0,
+            },
+            "issues": issues,
+            "recommendations": pkg._build_recommendations(
+                issues, genre=genre, bpm_used=bpm_val, audio_path=audio_path, track_roles=track_roles,
+            ),
             "reference_comparison": None,
         })
 
+    headroom = measure_clipping_and_headroom(audio, rate)
+    spectral_profile = measure_tonal_and_width_profile(arr, rate)
     low_end = pkg.analyze_sub_phase_and_low_end(arr, rate)
     groove = pkg.analyze_groove_and_pocket(arr, rate, bpm=bpm_val)
     effective_bpm = bpm_val if bpm_val is not None else groove.get("bpm_used")
@@ -246,9 +381,14 @@ def critique_samples(
                     },
                 })
 
-    all_issues = [*low_end["issues"], *genre_issues, *groove["issues"], *tonal["issues"], *arrangement["issues"]]
-    sev_order = {"high": 0, "medium": 1, "low": 2}
-    all_issues.sort(key=lambda x: (sev_order.get(x.get("severity", "low"), 3), x.get("time_sec") or 0.0))
+    all_issues = [
+        *headroom["issues"],
+        *low_end["issues"],
+        *genre_issues,
+        *groove["issues"],
+        *tonal["issues"],
+        *arrangement["issues"],
+    ]
 
     sub_scores = {
         "low_end_phase": _rf(low_end["score"], 1),
@@ -256,17 +396,27 @@ def critique_samples(
         "tonal_clarity": _rf(tonal["score"], 1),
         "arrangement_dynamics": _rf(arrangement["score"], 1),
     }
-    overall_score = _rf(
-        _clamp(
-            0.30 * sub_scores["low_end_phase"]
-            + 0.25 * sub_scores["groove_pocket"]
-            + 0.25 * sub_scores["tonal_clarity"]
-            + 0.20 * sub_scores["arrangement_dynamics"],
-            0.0,
-            100.0,
-        ),
-        1,
+    raw_overall = (
+        0.30 * sub_scores["low_end_phase"]
+        + 0.25 * sub_scores["groove_pocket"]
+        + 0.25 * sub_scores["tonal_clarity"]
+        + 0.20 * sub_scores["arrangement_dynamics"]
     )
+    penalized_overall = raw_overall - float(headroom["score_penalty"])
+    score_cap = float(headroom["score_cap"])
+
+    # Hard cap <= 70.0 whenever audible stereo sub-bass suffers phase inversion or severe mono cancellation
+    # so total mono sub cancellation can never receive a B+ / 80+ overall score!
+    has_sub_energy = (
+        is_stereo
+        and float(low_end.get("sub_rms_dbfs", -90.0)) > -55.0
+        and float(low_end.get("sub_energy_ratio", 0.0)) > 1e-4
+    )
+    if has_sub_energy and (
+        float(low_end.get("sub_correlation", 1.0)) < 0.0
+        or float(low_end.get("mono_loss_db", 0.0)) < -6.0
+    ):
+        score_cap = min(score_cap, 70.0)
 
     ref_cmp: dict[str, Any] | None = None
     if reference_audio is not None and reference_sr is not None:
@@ -279,6 +429,20 @@ def critique_samples(
         )
     else:
         ref_res = None
+
+    ref_deficits: dict[str, Any] | None = None
+    if ref_res is not None:
+        ref_profile = ref_res.get("spectral_profile")
+        if isinstance(ref_profile, dict):
+            ref_deficits = evaluate_reference_deficits(spectral_profile, ref_profile)
+            all_issues.extend(ref_deficits["issues"])
+            penalized_overall -= float(ref_deficits["score_penalty"])
+            score_cap = min(score_cap, float(ref_deficits["score_cap"]))
+
+    overall_score = _rf(_clamp(min(penalized_overall, score_cap), 0.0, 100.0), 1)
+
+    sev_order = {"high": 0, "medium": 1, "low": 2}
+    all_issues.sort(key=lambda x: (sev_order.get(x.get("severity", "low"), 3), x.get("time_sec") or 0.0))
 
     if ref_res is not None:
         ref_cmp = {
@@ -293,15 +457,33 @@ def critique_samples(
             "reference_key": ref_res["tonal"].get("detected_key"),
             "reference_bpm": ref_res["groove"].get("bpm_used"),
         }
+        if ref_deficits is not None:
+            ref_cmp.update({
+                "air_delta_db": ref_deficits["air_delta_db"],
+                "high_mid_delta_db": ref_deficits["high_mid_delta_db"],
+                "sub_delta_db": ref_deficits["sub_delta_db"],
+                "band_deltas_db": ref_deficits["band_deltas_db"],
+                "width_ratio": ref_deficits["width_ratio"],
+                "reference_width_ratio": ref_deficits["reference_width_ratio"],
+                "width_delta": ref_deficits["width_delta"],
+                "deficits_penalty": ref_deficits["score_penalty"],
+            })
 
     recs = pkg._build_recommendations(
-        all_issues, genre=genre_key, bpm_used=effective_bpm, key_used=tonal.get("key_used"), audio_path=audio_path,
+        all_issues,
+        genre=genre_key,
+        bpm_used=effective_bpm,
+        key_used=tonal.get("key_used"),
+        audio_path=audio_path,
+        track_roles=track_roles,
     )
+    headroom_summary = {k: v for k, v in headroom.items() if k != "issues"}
     return pkg._sanitize_json({
         "ok": True, "silent": False, "too_short": False,
         "duration_sec": _rf(duration_sec, 3), "sample_rate": rate,
         "channels": int(arr.shape[1]), "dc_offset": _rf(dc_offset, 5),
         "genre": genre_key, "overall_score": overall_score, "sub_scores": sub_scores,
+        "headroom": headroom_summary, "spectral_profile": spectral_profile,
         "low_end": low_end, "groove": groove, "tonal": tonal, "arrangement": arrangement,
         "issues": all_issues, "recommendations": recs, "reference_comparison": ref_cmp,
     })
@@ -314,6 +496,7 @@ def critique_audio(
     bpm: float | None = None,
     expected_key: str | None = None,
     genre: str | None = None,
+    track_roles: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """Load an audio file and run full musical & rhythmic critique."""
     pkg = _pkg()
@@ -333,6 +516,7 @@ def critique_audio(
         expected_key=expected_key,
         genre=genre,
         audio_path=str(audio_path),
+        track_roles=track_roles,
     )
     result["path"] = str(audio_path)
     return result
@@ -348,6 +532,7 @@ def critique_mix(
     bpm: float | None = None,
     expected_key: str | None = None,
     genre: str | None = None,
+    track_roles: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """Top-level convenience entrypoint accepting either an audio file path or `(samples, sr)`."""
     pkg = _pkg()
@@ -358,6 +543,7 @@ def critique_mix(
             bpm=bpm,
             expected_key=expected_key,
             genre=genre,
+            track_roles=track_roles,
         )
     if sr is None:
         raise ValueError("sr is required when passing in-memory audio samples to critique_mix")
@@ -370,4 +556,5 @@ def critique_mix(
         bpm=bpm,
         expected_key=expected_key,
         genre=genre,
+        track_roles=track_roles,
     )

@@ -1,22 +1,28 @@
-"""Audio stem separation (Apple Silicon MPS / CUDA / CPU Demucs + built-in DSP fallback)
-and one-shot audio-to-FLP remix pipeline.
+"""Audio stem separation (BS-Roformer / Demucs / built-in DSP fallback)
+and one-shot multi-stem audio-to-MIDI-to-FLP remix pipeline.
 
 The remix engine transcribes the drum stem (`drum_transcribe`) into kick / snare /
-hi-hat hits, synthesizes key-tuned 808 and style-matched drum one-shots
-(`audio_synth`) and wires them as playable Sampler channels. A Patch Mine `.fst`/`.flp`
-can replace the 808 with a grafted generator.
+hi-hat hits, extracts the drum micro-timing groove (`stem_transcription`),
+transcribes the isolated bass stem (with pitch-glide slide notes) and harmonic
+chord stem (`stem_transcription`), synthesizes key-tuned 808 and style-matched
+drum one-shots (`audio_synth`), and wires playable Sampler & factory-grafted
+generator channels into a verified `.flp`.
 
-Heavy dependencies (`numpy`, `scipy`, `soundfile`, `torch`, `demucs`, `librosa`) are
-imported strictly lazily so core server startup stays light.
+Heavy dependencies (`numpy`, `scipy`, `soundfile`, `torch`, `demucs`,
+`audio_separator`, `onnxruntime`, `librosa`) are imported strictly lazily so
+core server startup stays light.
 """
 
 from __future__ import annotations
 
 import gc
 import importlib.util
+import inspect
 import io
 import logging
 import math
+import os
+import re
 import shutil
 import subprocess
 import sys
@@ -25,11 +31,72 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import compose_context, flp_builder
+from . import compose_context, flp_builder, path_guard
 
 log = logging.getLogger(__name__)
 
 STEM_NAMES: tuple[str, ...] = ("vocals", "drums", "bass", "other")
+DEFAULT_BS_ROFORMER_MODEL = "model_bs_roformer_ep_317_sdr_12.9755.ckpt"
+_BARE_MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_MODEL_CHECKPOINT_EXTENSIONS: frozenset[str] = frozenset({".onnx", ".ckpt", ".pth", ".th"})
+
+
+def validate_stem_model(model: str, *, backend: str = "auto") -> str:
+    """Strictly validate a stem separation model name or local checkpoint path.
+
+    * Bare model names/filenames (e.g. ``'htdemucs'``, ``'model_bs_roformer_ep_317_sdr_12.9755.ckpt'``)
+      must match ``^[A-Za-z0-9._-]+$`` and must not start with ``'-'`` or contain ``'..'``
+      or control characters.
+    * Path-like checkpoints (containing ``'/'``, ``'\\'``, or a Windows drive prefix) are
+      rejected for ``demucs`` and ``dsp`` (preventing CLI flag / path injection), and for
+      ``bs_roformer`` / ``auto`` must pass ``path_guard.guard_path(..., mode='read',
+      purpose='model checkpoint', allow_missing=False)`` and end with ``.onnx``, ``.ckpt``,
+      ``.pth``, or ``.th``.
+    """
+    if not isinstance(model, str):
+        raise ValueError(f"model must be a string, got {type(model).__name__}")
+    if not model or not model.strip():
+        raise ValueError("model must not be empty")
+    if "\x00" in model or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in model):
+        raise ValueError(f"model must not contain control characters: {model!r}")
+
+    has_sep = ("/" in model) or ("\\" in model)
+    has_win_drive = len(model) >= 2 and model[0].isascii() and model[0].isalpha() and model[1] == ":"
+    is_path_like = has_sep or has_win_drive
+
+    if is_path_like:
+        if backend == "demucs":
+            raise ValueError(
+                f"Path-like model checkpoint {model!r} is not allowed for backend='demucs'; "
+                "pass a bare model name such as 'htdemucs'."
+            )
+        if backend == "dsp":
+            raise ValueError(
+                f"Path-like model checkpoint {model!r} is not supported for backend='dsp'; "
+                "pass a bare model name."
+            )
+        guarded = path_guard.guard_path(
+            model, mode="read", purpose="model checkpoint", allow_missing=False
+        )
+        if not guarded.is_file():
+            raise ValueError(f"model checkpoint must be an existing file: {guarded}")
+        if guarded.suffix.lower() not in _MODEL_CHECKPOINT_EXTENSIONS:
+            allowed = ", ".join(sorted(_MODEL_CHECKPOINT_EXTENSIONS))
+            raise ValueError(
+                f"Unsupported model checkpoint extension {guarded.suffix!r} for {model!r}; "
+                f"expected one of: {allowed}"
+            )
+        return str(guarded)
+
+    if model.startswith("-"):
+        raise ValueError(f"Invalid stem model name {model!r}: must not start with '-'")
+    if model in (".", "..") or ".." in model:
+        raise ValueError(f"Invalid stem model name {model!r}: must not contain '..'")
+    if not _BARE_MODEL_NAME_RE.fullmatch(model):
+        raise ValueError(
+            f"Invalid stem model name {model!r}: only letters, digits, '.', '_', and '-' are allowed"
+        )
+    return model
 PREVIEW_PREFIX = "flmcp-remix-preview-"
 _SAMPLER_ROOT_MIDI = 60  # FL's Sampler plays a sample at its own pitch on C5 (MIDI 60)
 _DRUM_PARTS: tuple[str, ...] = ("kick", "snare", "hihat")
@@ -64,10 +131,13 @@ _REMIX_DRUM_GRIDS: dict[str, dict[int, list[int]]] = {
 
 
 def detect_stem_capabilities() -> dict[str, Any]:
-    """Detect available neural (`demucs` + MPS/CUDA/CPU) and built-in DSP stem separation backends."""
+    """Detect available neural (`bs_roformer`, `demucs` + MPS/CUDA/CPU) and built-in DSP stem backends."""
     has_dsp = all(importlib.util.find_spec(pkg) is not None for pkg in ("numpy", "scipy", "soundfile"))
+    has_audio_sep = importlib.util.find_spec("audio_separator") is not None
+    has_onnx = importlib.util.find_spec("onnxruntime") is not None
     has_demucs = importlib.util.find_spec("demucs") is not None
     has_torch = importlib.util.find_spec("torch") is not None
+    has_bs_roformer = has_audio_sep and (has_onnx or has_torch)
     device = "none"
     if has_torch:
         try:
@@ -80,40 +150,57 @@ def detect_stem_capabilities() -> dict[str, Any]:
                 device = "cpu"
         except Exception:
             device = "cpu"
-    recommended = "demucs" if (has_demucs and has_torch) else ("dsp" if has_dsp else "unavailable")
+    elif has_onnx:
+        device = "cpu"
+    if has_bs_roformer:
+        recommended = "bs_roformer"
+    elif has_demucs and has_torch:
+        recommended = "demucs"
+    elif has_dsp:
+        recommended = "dsp"
+    else:
+        recommended = "unavailable"
     return {
         "recommended_backend": recommended,
         "dsp_available": has_dsp,
+        "bs_roformer_available": has_bs_roformer,
         "demucs_available": has_demucs and has_torch,
+        "onnxruntime_available": has_onnx,
         "torch_device": device,
         "platform": sys.platform,
     }
 
 
 def _read_stereo_audio(path: Path) -> tuple[Any, int]:
-    """Read mono/stereo audio (including FL Studio Ogg-in-WAV) as float32 `(frames, 2)`."""
+    """Read mono/stereo/multichannel audio (including FL Studio Ogg-in-WAV) as float32 `(frames, 2)`."""
     import numpy as np
     import soundfile as sf
 
+    from .loudness import downmix_to_stereo
+
+    if path.is_file() and path.stat().st_size == 0:
+        raise ValueError(f"Audio file is empty: {path}")
+
     try:
         data, sr = sf.read(str(path), dtype="float32", always_2d=True)
-    except Exception:
+    except sf.LibsndfileError as exc:
         # Handle FL Studio Ogg-in-WAV (0x674F / 0x6750) containers transparently.
         from .sample_library import _extract_embedded_ogg
 
         ogg = _extract_embedded_ogg(path)
         if ogg is None:
-            raise
-        data, sr = sf.read(io.BytesIO(ogg), dtype="float32", always_2d=True)
+            raise ValueError(f"Could not decode audio file '{path}': {exc}") from exc
+        try:
+            data, sr = sf.read(io.BytesIO(ogg), dtype="float32", always_2d=True)
+        except sf.LibsndfileError as ogg_exc:
+            raise ValueError(f"Could not decode audio file '{path}': {ogg_exc}") from ogg_exc
 
     if data.size == 0 or sr < 4000:
         raise ValueError("Expected non-empty audio at >= 4 kHz")
     if not np.isfinite(data).all():
         raise ValueError("Audio contains non-finite (NaN/Inf) samples")
-    if data.shape[1] == 1:
-        data = np.repeat(data, 2, axis=1)
-    elif data.shape[1] > 2:
-        data = data[:, :2]
+    if data.shape[1] != 2:
+        data = downmix_to_stereo(data, keep_mono=False)
     return np.ascontiguousarray(data, dtype=np.float32), int(sr)
 
 
@@ -129,7 +216,7 @@ def _stem_stats(arr: Any) -> dict[str, float]:
 
 
 def _separate_dsp(audio_path: Path, out_dir: Path) -> dict[str, Any]:
-    """Zero-model 4-stem DSP separator using STFT median HPSS + Mid/Side vocal isolation + LR4 bass split."""
+    """Zero-model 4-stem DSP separator using STFT median HPSS + sub-160 Hz transient pass + Mid/Side vocal isolation + LR4 bass split."""
     import numpy as np
     import soundfile as sf
     from scipy import ndimage, signal
@@ -150,42 +237,51 @@ def _separate_dsp(audio_path: Path, out_dir: Path) -> dict[str, Any]:
     harm = np.zeros_like(work)
     perc = np.zeros_like(work)
     kernel = 17
-    for ch in range(2):
-        _f, _t, Z = signal.stft(work[:, ch], fs=sr, nperseg=nperseg, noverlap=noverlap)
-        mag = np.abs(Z)
-        # Median across time enhances harmonic lines; median across frequency enhances percussive transients.
-        h_mag = ndimage.median_filter(mag, size=(1, min(kernel, max(1, mag.shape[1]))))
-        p_mag = ndimage.median_filter(mag, size=(min(kernel, max(1, mag.shape[0])), 1))
-        denom = (h_mag * h_mag) + (p_mag * p_mag) + 1e-12
-        h_mask = (h_mag * h_mag) / denom
-        p_mask = (p_mag * p_mag) / denom
-        _, h_rec = signal.istft(Z * h_mask, fs=sr, nperseg=nperseg, noverlap=noverlap)
-        _, p_rec = signal.istft(Z * p_mask, fs=sr, nperseg=nperseg, noverlap=noverlap)
-        harm[:, ch] = h_rec[:n_work]
-        perc[:, ch] = p_rec[:n_work]
+    with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+        for ch in range(2):
+            freqs, _t, Z = signal.stft(work[:, ch], fs=sr, nperseg=nperseg, noverlap=noverlap)
+            mag = np.abs(Z)
+            # Median across time enhances harmonic lines; median across frequency enhances percussive transients.
+            h_mag = ndimage.median_filter(mag, size=(1, min(kernel, max(1, mag.shape[1]))))
+            p_mag = ndimage.median_filter(mag, size=(min(kernel, max(1, mag.shape[0])), 1))
+            # Sub-160 Hz kick body recovery: a 17-bin vertical median spans ~185-365 Hz and suppresses
+            # narrow-band 45-120 Hz kick fundamentals. Below 160 Hz, temporal excess `max(0, mag - h_mag)`
+            # isolates impulsive kick attacks cleanly from sustained basslines without phase/notch artifacts.
+            low_bins = freqs <= 160.0
+            if np.any(low_bins):
+                p_sub = np.maximum(0.0, mag[low_bins] - h_mag[low_bins]) * 1.75
+                p_mag = p_mag.copy()
+                p_mag[low_bins] = np.maximum(p_mag[low_bins], p_sub)
+            denom = (h_mag * h_mag) + (p_mag * p_mag) + 1e-12
+            h_mask = (h_mag * h_mag) / denom
+            p_mask = (p_mag * p_mag) / denom
+            _, h_rec = signal.istft(Z * h_mask, fs=sr, nperseg=nperseg, noverlap=noverlap)
+            _, p_rec = signal.istft(Z * p_mask, fs=sr, nperseg=nperseg, noverlap=noverlap)
+            harm[:, ch] = h_rec[:n_work]
+            perc[:, ch] = p_rec[:n_work]
 
-    # 2. Sub/Bass split on harmonic layer (< 220 Hz) via zero-phase Butterworth crossover.
-    nyq = sr * 0.5
-    bass_cut = min(220.0, nyq * 0.45)
-    sos_lp = signal.butter(4, bass_cut, btype="lowpass", fs=sr, output="sos")
-    sos_hp = signal.butter(4, bass_cut, btype="highpass", fs=sr, output="sos")
-    bass = signal.sosfiltfilt(sos_lp, harm, axis=0)[:n_samples].astype(np.float32)
-    upper_harm = signal.sosfiltfilt(sos_hp, harm, axis=0)[:n_samples].astype(np.float32)
+        # 2. Sub/Bass split on harmonic layer (< 220 Hz) via zero-phase Butterworth crossover.
+        nyq = sr * 0.5
+        bass_cut = min(220.0, nyq * 0.45)
+        sos_lp = signal.butter(4, bass_cut, btype="lowpass", fs=sr, output="sos")
+        sos_hp = signal.butter(4, bass_cut, btype="highpass", fs=sr, output="sos")
+        bass = signal.sosfiltfilt(sos_lp, harm, axis=0)[:n_samples].astype(np.float32)
+        upper_harm = signal.sosfiltfilt(sos_hp, harm, axis=0)[:n_samples].astype(np.float32)
 
-    # 3. Center-panned vocal band isolation (240 Hz - 6000 Hz Mid component).
-    mid = 0.5 * (upper_harm[:, 0] + upper_harm[:, 1])
-    side = 0.5 * (upper_harm[:, 0] - upper_harm[:, 1])
-    vox_hi = min(6000.0, nyq * 0.85)
-    vox_lo = min(240.0, vox_hi * 0.5)
-    sos_vox = signal.butter(4, [vox_lo, vox_hi], btype="bandpass", fs=sr, output="sos")
-    vox_pad = min(27, max(0, len(mid) - 1))
-    vox_mid = signal.sosfiltfilt(sos_vox, mid, padlen=vox_pad).astype(np.float32) if len(mid) > 3 else mid.astype(np.float32)
-    vocals = np.stack([vox_mid, vox_mid], axis=1)
+        # 3. Center-panned vocal band isolation (240 Hz - 6000 Hz Mid component).
+        mid = 0.5 * (upper_harm[:, 0] + upper_harm[:, 1])
+        side = 0.5 * (upper_harm[:, 0] - upper_harm[:, 1])
+        vox_hi = min(6000.0, nyq * 0.85)
+        vox_lo = min(240.0, vox_hi * 0.5)
+        sos_vox = signal.butter(4, [vox_lo, vox_hi], btype="bandpass", fs=sr, output="sos")
+        vox_pad = min(27, max(0, len(mid) - 1))
+        vox_mid = signal.sosfiltfilt(sos_vox, mid, padlen=vox_pad).astype(np.float32) if len(mid) > 3 else mid.astype(np.float32)
+        vocals = np.stack([vox_mid, vox_mid], axis=1)
 
-    # Residual harmonic + stereo side energy becomes `other`.
-    other_mid = mid - vox_mid
-    other = np.stack([other_mid + side, other_mid - side], axis=1).astype(np.float32)
-    drums = perc[:n_samples].astype(np.float32)
+        # Residual harmonic + stereo side energy becomes `other`.
+        other_mid = mid - vox_mid
+        other = np.stack([other_mid + side, other_mid - side], axis=1).astype(np.float32)
+        drums = perc[:n_samples].astype(np.float32)
 
     out_dir.mkdir(parents=True, exist_ok=True)
     stems_info: dict[str, dict[str, Any]] = {}
@@ -195,6 +291,12 @@ def _separate_dsp(audio_path: Path, out_dir: Path) -> dict[str, Any]:
         sf.write(str(dest), clipped, sr, subtype="PCM_24")
         stems_info[name] = {"path": str(dest.resolve()), **_stem_stats(clipped)}
 
+    dsp_backend_note = (
+        "Separated using the built-in zero-download DSP separator (STFT HPSS + Mid/Side + LR4 "
+        "crossover), NOT neural separation (`demucs` / `bs_roformer`). Expect approximate stem "
+        "isolation; install `demucs` (`pip install demucs`) or `audio-separator` "
+        "(`pip install audio-separator onnxruntime`) for neural stems."
+    )
     return {
         "ok": True,
         "backend": "dsp",
@@ -203,6 +305,11 @@ def _separate_dsp(audio_path: Path, out_dir: Path) -> dict[str, Any]:
         "duration_sec": round(n_samples / sr, 3),
         "output_dir": str(out_dir.resolve()),
         "stems": stems_info,
+        "warning": (
+            "Using built-in zero-download DSP stem separator (not neural demucs/bs_roformer); "
+            "stem isolation is approximate."
+        ),
+        "backend_note": dsp_backend_note,
         "note": (
             "Separated using built-in zero-download DSP HPSS + Mid/Side + LR4 crossover. "
             "Install `demucs` (`pip install demucs`) for neural Apple Silicon MPS / GPU separation."
@@ -214,6 +321,7 @@ def _separate_demucs(audio_path: Path, out_dir: Path, *, model: str = "htdemucs"
     """Run neural 4-stem separation via Demucs CLI, auto-selecting Apple Silicon MPS or CUDA."""
     import soundfile as sf
 
+    model = validate_stem_model(model, backend="demucs")
     caps = detect_stem_capabilities()
     if not caps["demucs_available"]:
         raise RuntimeError("`demucs` (with `torch`) is not installed. Install with `pip install demucs` or use backend='dsp'.")
@@ -292,6 +400,219 @@ def _separate_demucs(audio_path: Path, out_dir: Path, *, model: str = "htdemucs"
     }
 
 
+_ROFORMER_PAREN_RE = re.compile(
+    r"\((vocals|drums|bass|other|instrumental|no[\s_-]?vocals)\)",
+    re.IGNORECASE,
+)
+_ROFORMER_WORD_RE = re.compile(
+    r"(?<![a-z0-9])(no[\s_-]?vocals|instrumental|vocals|drums|bass|other)(?![a-z0-9])",
+    re.IGNORECASE,
+)
+
+
+def _normalize_roformer_label(label: str) -> str:
+    norm = re.sub(r"[\s_-]+", "_", label.strip().lower())
+    return "instrumental" if norm in ("no_vocals", "novocals") else norm
+
+
+def _classify_roformer_stem(path: Path, *, source_stem: str | None = None) -> str | None:
+    """Map an `audio-separator` output filename to a canonical stem name or `'instrumental'`."""
+    lower = path.stem.lower()
+    target = lower
+    if source_stem:
+        src_l = source_stem.lower()
+        if target.startswith(src_l) and len(target) > len(src_l) and target[len(src_l)] in " _-(":
+            target = target[len(src_l) :]
+
+    # 1. Check parenthesized stem labels FIRST (last match wins if source filename had parens).
+    paren_matches = _ROFORMER_PAREN_RE.findall(target)
+    if paren_matches:
+        return _normalize_roformer_label(paren_matches[-1])
+
+    # 2. Strict word-boundary fallback only when no parenthesized label exists.
+    word_matches = _ROFORMER_WORD_RE.findall(target)
+    if word_matches:
+        return _normalize_roformer_label(word_matches[-1])
+    return None
+
+
+def _detect_separator_device(separator: Any, fallback: str) -> str:
+    """Read the actual runtime execution device from an `audio_separator.Separator` instance."""
+    for attr in ("torch_device", "device"):
+        val = getattr(separator, attr, None)
+        if val is None:
+            continue
+        if isinstance(val, str) and val.strip():
+            return val.strip().lower()
+        dev_type = getattr(val, "type", None)
+        if isinstance(dev_type, str) and dev_type.strip():
+            return dev_type.strip().lower()
+    ep = getattr(separator, "onnx_execution_provider", None)
+    if ep:
+        joined = " ".join(str(x) for x in ep).lower() if isinstance(ep, (list, tuple)) else str(ep).lower()
+        if "cuda" in joined:
+            return "cuda"
+        if "coreml" in joined:
+            return "mps"
+        if "dml" in joined or "directml" in joined:
+            return "directml"
+        if "cpu" in joined:
+            return "cpu"
+    return fallback
+
+
+def _separate_bs_roformer(
+    audio_path: Path,
+    out_dir: Path,
+    *,
+    model: str = DEFAULT_BS_ROFORMER_MODEL,
+    device: str = "auto",
+) -> dict[str, Any]:
+    """Run neural stem separation via `audio-separator` BS-Roformer, producing canonical 4 stems."""
+    caps = detect_stem_capabilities()
+    if not caps["bs_roformer_available"]:
+        raise RuntimeError(
+            "`audio-separator` (with `onnxruntime` or `torch`) is not installed. "
+            "Install with `pip install audio-separator` or use backend='demucs'/'dsp'."
+        )
+    import soundfile as sf
+    from audio_separator.separator import Separator
+
+    roformer_model = (
+        DEFAULT_BS_ROFORMER_MODEL
+        if model in ("", "htdemucs")
+        else validate_stem_model(model, backend="bs_roformer")
+    )
+    req_device = (device or "auto").strip().lower()
+    detected_device = caps["torch_device"] if caps["torch_device"] != "none" else "cpu"
+    chosen_device = detected_device if req_device == "auto" else req_device
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory(dir=str(out_dir), prefix=".flmcp-roformer-") as tmp:
+        tmp_path = Path(tmp)
+        sep_out = tmp_path / "out"
+        sep_out.mkdir(parents=True, exist_ok=True)
+        sep_input = audio_path
+        try:
+            from .sample_library import _extract_embedded_ogg
+
+            if _extract_embedded_ogg(audio_path) is not None:
+                pcm_arr, pcm_sr = _read_stereo_audio(audio_path)
+                in_dir = tmp_path / "__input"
+                in_dir.mkdir(parents=True, exist_ok=True)
+                sep_input = in_dir / f"{audio_path.stem}.wav"
+                sf.write(str(sep_input), pcm_arr, pcm_sr, subtype="PCM_24")
+        except Exception:
+            pass
+
+        sep_kwargs: dict[str, Any] = {
+            "output_dir": str(sep_out),
+            "output_format": "WAV",
+        }
+        try:
+            sig_params = inspect.signature(Separator).parameters
+        except (TypeError, ValueError):
+            sig_params = {}
+
+        passed_device_kw = False
+        if req_device != "auto":
+            if "device" in sig_params:
+                sep_kwargs["device"] = chosen_device
+                passed_device_kw = True
+            elif "use_cpu" in sig_params and chosen_device == "cpu":
+                sep_kwargs["use_cpu"] = True
+                passed_device_kw = True
+            elif "cpu" in sig_params and chosen_device == "cpu":
+                sep_kwargs["cpu"] = True
+                passed_device_kw = True
+        if "use_autocast" in sig_params:
+            sep_kwargs["use_autocast"] = chosen_device.startswith(("cuda", "mps"))
+
+        use_cpu_env_guard = req_device == "cpu" and not passed_device_kw
+        had_cuda_visible = False
+        prev_cuda_visible: str | None = None
+        if use_cpu_env_guard:
+            had_cuda_visible = "CUDA_VISIBLE_DEVICES" in os.environ
+            prev_cuda_visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+            os.environ["CUDA_VISIBLE_DEVICES"] = ""
+        try:
+            separator = Separator(**sep_kwargs)
+            if req_device == "cpu" and not passed_device_kw:
+                cpu_dev = getattr(separator, "torch_device_cpu", None)
+                if cpu_dev is not None and hasattr(separator, "torch_device"):
+                    separator.torch_device = cpu_dev
+                if hasattr(separator, "onnx_execution_provider"):
+                    separator.onnx_execution_provider = ["CPUExecutionProvider"]
+            separator.load_model(model_filename=roformer_model)
+            raw_outputs = separator.separate(str(sep_input)) or []
+            fallback_dev = (
+                chosen_device
+                if passed_device_kw
+                else ("cpu" if (use_cpu_env_guard and detected_device != "mps") else detected_device)
+            )
+            actual_device = _detect_separator_device(separator, fallback_dev)
+        finally:
+            if use_cpu_env_guard:
+                if had_cuda_visible and prev_cuda_visible is not None:
+                    os.environ["CUDA_VISIBLE_DEVICES"] = prev_cuda_visible
+                else:
+                    os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+
+        found: dict[str, Path] = {}
+        for raw_item in raw_outputs:
+            cand = Path(raw_item)
+            if not cand.is_file():
+                cand = sep_out / cand.name
+            if not cand.is_file():
+                continue
+            kind = _classify_roformer_stem(cand, source_stem=sep_input.stem)
+            if kind and kind not in found:
+                found[kind] = cand
+
+        stems_info: dict[str, dict[str, Any]] = {}
+        sr = 44100
+        duration = 0.0
+
+        def _commit_stem(stem_name: str, src_wav: Path) -> None:
+            nonlocal sr, duration
+            dest = out_dir / f"{stem_name}.wav"
+            shutil.move(str(src_wav), str(dest))
+            arr, sr = sf.read(str(dest), dtype="float32", always_2d=True)
+            duration = arr.shape[0] / sr if sr > 0 else 0.0
+            stems_info[stem_name] = {"path": str(dest.resolve()), **_stem_stats(arr)}
+
+        for sname in STEM_NAMES:
+            if sname in found:
+                _commit_stem(sname, found[sname])
+
+        # 2-stem BS-Roformer models output `vocals` + `instrumental`; split `instrumental`
+        # cleanly into `drums`, `bass`, `other` so all 4 canonical stems are always present.
+        missing_inst = [s for s in ("drums", "bass", "other") if s not in stems_info]
+        if missing_inst and "instrumental" in found and caps["dsp_available"]:
+            inst_dir = tmp_path / "inst_split"
+            inst_sep = _separate_dsp(found["instrumental"], inst_dir)
+            if inst_sep.get("ok"):
+                for sname in missing_inst:
+                    if sname in inst_sep["stems"]:
+                        _commit_stem(sname, Path(inst_sep["stems"][sname]["path"]))
+
+        if not stems_info:
+            raise RuntimeError(
+                "BS-Roformer completed but no expected stem WAVs (vocals/drums/bass/other) were produced"
+            )
+
+    return {
+        "ok": True,
+        "backend": "bs_roformer",
+        "model": roformer_model,
+        "device": actual_device,
+        "sample_rate": sr,
+        "duration_sec": round(duration, 3),
+        "output_dir": str(out_dir.resolve()),
+        "stems": stems_info,
+    }
+
+
 def separate_stems(
     audio_path: str | Path,
     output_dir: str | Path | None = None,
@@ -301,11 +622,17 @@ def separate_stems(
     device: str = "auto",
 ) -> dict[str, Any]:
     """Split an audio file into 4 WAV stems (`vocals`, `drums`, `bass`, `other`)."""
-    src = Path(audio_path).expanduser().resolve()
+    if backend not in {"auto", "bs_roformer", "demucs", "dsp"}:
+        raise ValueError("backend must be 'auto', 'bs_roformer', 'demucs', or 'dsp'")
+    validated_model = validate_stem_model(model, backend=backend)
+
+    src = path_guard.guard_path(audio_path, mode="read", purpose="audio file", allow_missing=True)
+    raw_target_dir = output_dir if output_dir is not None else src.parent / f"{src.stem}_stems"
+    target_dir = path_guard.guard_path(
+        raw_target_dir, mode="write", purpose="stems output directory", allow_missing=True
+    )
     if not src.is_file():
         return {"ok": False, "error": f"Audio file not found: {src}"}
-    if backend not in {"auto", "demucs", "dsp"}:
-        raise ValueError("backend must be 'auto', 'demucs', or 'dsp'")
 
     caps = detect_stem_capabilities()
     chosen = caps["recommended_backend"] if backend == "auto" else backend
@@ -314,14 +641,12 @@ def separate_stems(
             "ok": False,
             "error": 'Stem separation requires optional `[audio]` dependencies (`numpy`, `scipy`, `soundfile`). Install with: pip install "flmcp-studio[audio]"',
         }
+    validated_model = validate_stem_model(validated_model, backend=chosen)
 
-    target_dir = (
-        Path(output_dir).expanduser().resolve()
-        if output_dir is not None
-        else src.parent / f"{src.stem}_stems"
-    )
+    if chosen == "bs_roformer":
+        return _separate_bs_roformer(src, target_dir, model=validated_model, device=device)
     if chosen == "demucs":
-        return _separate_demucs(src, target_dir, model=model, device=device)
+        return _separate_demucs(src, target_dir, model=validated_model, device=device)
     return _separate_dsp(src, target_dir)
 
 
@@ -499,6 +824,298 @@ def _synthesize_remix_oneshots(
     return made
 
 
+_PATCH_ID_RE = re.compile(r"^(?:patch:|id:|#)?(\d+)$", re.IGNORECASE)
+_PATH_CHAN_INDEX_RE = re.compile(r"^(.+):(\d+)$")
+_PATH_BAD_COLON_RE = re.compile(r"^(.+\.(?:flp|fst)):(.*)$", re.IGNORECASE)
+
+
+def _score_808_channel(ch: dict[str, Any]) -> tuple[int, int]:
+    """Score a harvested FLP channel for 808/bass suitability (higher wins, lower index breaks ties)."""
+    tags = set(ch.get("role_tags") or ())
+    name_low = str(ch.get("name") or "").lower()
+    plug_low = str(ch.get("plugin") or "").lower()
+    score = 0
+    if "808" in tags or "808" in name_low:
+        score += 100
+    if "bass" in tags or any(tok in name_low for tok in ("bass", "sub", "reese")):
+        score += 50
+    if any(tok in plug_low for tok in ("boobass", "transistor bass")):
+        score += 30
+    if ch.get("ch_type") == 2:
+        score += 10
+    if "drums" in tags and "808" not in tags and "bass" not in tags:
+        score -= 20
+    return (score, -int(ch.get("channel_index", 0)))
+
+
+def _resolve_patch_mine_808(spec: str | int) -> dict[str, Any]:
+    """Resolve `patch_mine_808` from a `patch_id`, `'path:channel_index'`, `.fst`, or `.flp` (auto-selecting 808/bass)."""
+    from . import patch_mine
+
+    if isinstance(spec, bool):
+        raise ValueError(f"patch_mine_808 must be a path, 'path:channel_index', or integer patch_id, got {spec!r}")
+    if isinstance(spec, int):
+        if spec < 1:
+            raise ValueError(f"patch_mine_808 patch_id must be >= 1, got {spec}")
+        graft = patch_mine.get_patch_graft(spec)
+        if graft.get("kind") != "channel":
+            raise ValueError(f"Indexed patch {spec} is a {graft.get('kind')!r} patch, not a generator channel")
+        if graft.get("source_path"):
+            path_guard.guard_path(graft["source_path"], mode="read", purpose="808 patch", allow_missing=True)
+        return graft
+
+    if not isinstance(spec, (str, os.PathLike)):
+        raise ValueError(f"patch_mine_808 must be a path or patch_id, got {type(spec).__name__}")
+    text = os.fspath(spec).strip()
+    m_id = _PATCH_ID_RE.fullmatch(text)
+    if m_id:
+        patch_id = int(m_id.group(1))
+        if patch_id < 1:
+            raise ValueError(f"patch_mine_808 patch_id must be >= 1, got {patch_id}")
+        graft = patch_mine.get_patch_graft(patch_id)
+        if graft.get("kind") != "channel":
+            raise ValueError(f"Indexed patch {patch_id} is a {graft.get('kind')!r} patch, not a generator channel")
+        if graft.get("source_path"):
+            path_guard.guard_path(graft["source_path"], mode="read", purpose="808 patch", allow_missing=True)
+        return graft
+
+    explicit_index: int | None = None
+    raw_path = text
+    m_col = _PATH_CHAN_INDEX_RE.fullmatch(text)
+    if m_col and len(m_col.group(1)) >= 2:
+        raw_path = m_col.group(1)
+        explicit_index = int(m_col.group(2))
+    else:
+        m_bad = _PATH_BAD_COLON_RE.fullmatch(text)
+        if m_bad:
+            raise ValueError(
+                f"Invalid channel_index suffix in patch_mine_808 {text!r}; expected non-negative integer 'path:index'"
+            )
+
+    guarded = path_guard.guard_path(raw_path, mode="read", purpose="808 patch", allow_missing=True)
+    if explicit_index is not None:
+        return patch_mine.extract_channel_graft(str(guarded), channel_index=explicit_index)
+
+    if guarded.suffix.lower() == ".flp" and guarded.is_file():
+        harvested = patch_mine.harvest_file(guarded).get("channels") or []
+        if harvested:
+            best = max(harvested, key=_score_808_channel)
+            return patch_mine.extract_channel_graft(str(guarded), channel_index=int(best["channel_index"]))
+
+    return patch_mine.extract_channel_graft(str(guarded))
+
+
+def _ks_key_scores(pc_hist: list[float]) -> dict[tuple[int, str], float]:
+    """Compute Krumhansl-Schmuckler correlation for all 24 `(root_pc, scale)` keys."""
+    total = sum(pc_hist)
+    if total <= 1e-12:
+        return {}
+    out: dict[tuple[int, str], float] = {}
+    for root in range(12):
+        rotated = [pc_hist[(root + i) % 12] for i in range(12)]
+        out[(root, "major")] = compose_context._pearson(rotated, compose_context._KS_MAJOR)
+        out[(root, "minor")] = compose_context._pearson(rotated, compose_context._KS_MINOR)
+    return out
+
+
+def _notes_pc_histogram(notes: list[dict[str, Any]]) -> list[float]:
+    hist = [0.0] * 12
+    for n in notes:
+        dur = max(0.05, float(n.get("duration_bars", 0.25)))
+        vel = float(n.get("velocity", 0.8))
+        hist[int(n["midi"]) % 12] += dur * (0.5 + 0.5 * vel)
+    return hist
+
+
+def _estimate_full_mix_key_scores(src: Path) -> tuple[dict[tuple[int, str], float], list[float]]:
+    """Estimate full-mix 12-bin chroma and 24-key KS scores purely via stereo-safe numpy/scipy."""
+    try:
+        from . import stem_transcription
+
+        stereo, sr = stem_transcription._load_stereo_audio(src)
+        n = stereo.shape[0]
+        if n < 256:
+            return {}, [0.0] * 12
+        # Sample up to 8 evenly spaced 2-second slices across the track for fast, accurate full-mix chroma.
+        slice_len = min(n, int(sr * 2.0))
+        if n <= slice_len * 2:
+            starts = [0]
+            slice_len = n
+        else:
+            n_slices = min(8, max(2, n // slice_len))
+            step = max(1, (n - slice_len) // max(1, n_slices - 1))
+            starts = [min(n - slice_len, i * step) for i in range(n_slices)]
+        acc = [0.0] * 12
+        for s0 in starts:
+            c, _ = stem_transcription._window_chroma_stereo(stereo[s0 : s0 + slice_len], sr)
+            for pc in range(12):
+                acc[pc] += float(c[pc])
+        if sum(acc) <= 1e-9:
+            return {}, acc
+        return _ks_key_scores(acc), acc
+    except Exception as exc:  # noqa: BLE001
+        log.debug("Full-mix key analysis skipped: %s", exc)
+        return {}, [0.0] * 12
+
+
+def _derive_consensus_key(
+    *,
+    chord_notes: list[dict[str, Any]],
+    detected_chords: list[dict[str, Any]],
+    bass_carriers: list[dict[str, Any]],
+    src: Path,
+) -> dict[str, Any]:
+    """Derive project key & 808 root via harmonic + bass stem consensus, falling back to full-mix chroma."""
+    harm_scores = _ks_key_scores(_notes_pc_histogram(chord_notes)) if (detected_chords and chord_notes) else {}
+    bass_scores = _ks_key_scores(_notes_pc_histogram(bass_carriers)) if len(bass_carriers) >= 2 else {}
+    mix_scores, _ = _estimate_full_mix_key_scores(src)
+
+    if harm_scores and bass_scores:
+        weights = (0.45, 0.35, 0.20 if mix_scores else 0.0)
+        key_source = "harmonic+bass_consensus"
+    elif harm_scores:
+        weights = (0.65, 0.0, 0.35 if mix_scores else 0.0)
+        key_source = "harmonic_stem"
+    elif bass_scores:
+        weights = (0.0, 0.60, 0.40 if mix_scores else 0.0)
+        key_source = "bass_stem"
+    elif mix_scores:
+        weights = (0.0, 0.0, 1.0)
+        key_source = "full_mix"
+    else:
+        return {
+            "root": "A",
+            "root_pc": 9,
+            "scale": "minor",
+            "confidence": 0.0,
+            "source": "fallback",
+        }
+
+    w_sum = sum(weights) or 1.0
+    wh, wb, wm = (w / w_sum for w in weights)
+
+    # Tonic anchors: first detected chord root/quality + dominant/bar-1 bass root.
+    first_chord_pc: int | None = None
+    first_chord_scale: str | None = None
+    if detected_chords:
+        r_name = str(detected_chords[0].get("root") or "")
+        if r_name in compose_context.NOTE_NAMES:
+            first_chord_pc = compose_context.NOTE_NAMES.index(r_name)
+        q_low = str(detected_chords[0].get("quality") or "").lower()
+        if q_low.startswith("min"):
+            first_chord_scale = "minor"
+        elif q_low in ("major", "maj7", "maj9"):
+            first_chord_scale = "major"
+
+    bass_anchor_pc: int | None = None
+    if bass_carriers:
+        bass_hist = _notes_pc_histogram(bass_carriers)
+        first_bass_pc = int(bass_carriers[0]["midi"]) % 12
+        top_bass_pc = max(range(12), key=lambda pc: bass_hist[pc])
+        bass_anchor_pc = first_bass_pc if bass_hist[first_bass_pc] >= 0.6 * bass_hist[top_bass_pc] else top_bass_pc
+
+    best_key = (9, "minor")
+    best_score = -1e9
+    best_corr = 0.0
+    for root in range(12):
+        for sc in ("major", "minor"):
+            k = (root, sc)
+            corr = (
+                wh * harm_scores.get(k, 0.0)
+                + wb * bass_scores.get(k, 0.0)
+                + wm * mix_scores.get(k, 0.0)
+            )
+            bonus = 0.0
+            if first_chord_pc == root:
+                bonus += 0.14 if (first_chord_scale == sc) else 0.06
+            if bass_anchor_pc == root:
+                bonus += 0.14
+            total_s = corr + bonus
+            if total_s > best_score:
+                best_score = total_s
+                best_corr = corr
+                best_key = k
+
+    if key_source == "full_mix" and best_corr < 0.25:
+        return {
+            "root": "A",
+            "root_pc": 9,
+            "scale": "minor",
+            "confidence": round(max(0.0, min(1.0, (best_corr + 1.0) / 2.0)), 3),
+            "source": "fallback",
+        }
+
+    return {
+        "root": compose_context.NOTE_NAMES[best_key[0]],
+        "root_pc": best_key[0],
+        "scale": best_key[1],
+        "confidence": round(max(0.0, min(1.0, (best_corr + 1.0) / 2.0)), 3),
+        "source": key_source,
+    }
+
+
+def _apply_groove_to_notes(
+    source_notes: list[dict[str, Any]],
+    notes: list[dict[str, Any]],
+    *,
+    pattern_bars: int,
+    timing_strength: float = 0.65,
+    velocity_strength: float = 0.35,
+) -> tuple[list[dict[str, Any]], int]:
+    """Apply extracted drum micro-timing groove to compiled MIDI notes while keeping bar bounds valid."""
+    if not source_notes or not notes:
+        return notes, 0
+    res = compose_context.transfer_groove(
+        source_notes,
+        notes,
+        timing_strength=timing_strength,
+        velocity_strength=velocity_strength,
+    )
+    max_t = max(0.0, float(pattern_bars) - 0.015625)
+    out: list[dict[str, Any]] = []
+    for n in res.get("notes") or []:
+        t_b = max(0.0, min(max_t, float(n.get("time_bars", 0.0))))
+        d_b = max(0.015625, min(float(n.get("duration_bars", 0.0625)), float(pattern_bars) - t_b))
+        out.append({**n, "time_bars": round(t_b, 5), "duration_bars": round(d_b, 5)})
+    return out, int(res.get("modified_count", 0))
+
+
+def _measure_other_chroma_sharpness(other_wav: Path, *, bpm: float) -> float:
+    """Measure bar-aligned mean top-4 pitch-class chroma concentration in `[0.0, 1.0]`.
+
+    Uniform noise / percussive bleed sits around `0.33..0.52`, whereas genuine triads and
+    7th-chord harmonic stems concentrate `>= 0.65..0.99` of their chroma energy in <= 4
+    pitch classes. Imports numpy lazily.
+    """
+    import numpy as np
+
+    from . import stem_transcription
+
+    audio, sr = _read_stereo_audio(other_wav)
+    if audio.shape[0] < 256:
+        return 0.0
+    bar_sec = 4.0 * 60.0 / max(20.0, float(bpm))
+    win_n = max(512, int(round(bar_sec * sr)))
+    n_bars = max(1, min(16, int(math.ceil(audio.shape[0] / float(win_n)))))
+    full_rms = math.sqrt(float(np.mean(audio * audio)) + 1e-18)
+    if full_rms < 1e-5:
+        return 0.0
+    sharpness_vals: list[float] = []
+    for bi in range(n_bars):
+        seg = audio[bi * win_n : min(audio.shape[0], (bi + 1) * win_n)]
+        if seg.shape[0] < 256:
+            continue
+        seg_rms = math.sqrt(float(np.mean(seg * seg)) + 1e-18)
+        if seg_rms < max(1e-5, 0.08 * full_rms):
+            continue
+        chroma, _ = stem_transcription._window_chroma_stereo(seg, float(sr))
+        total = float(np.sum(chroma))
+        if total > 1e-12:
+            norm = chroma / total
+            sharpness_vals.append(float(np.sum(np.sort(norm)[-4:])))
+    return round(sum(sharpness_vals) / len(sharpness_vals), 4) if sharpness_vals else 0.0
+
+
 def remix_audio_to_flp(
     audio_path: str | Path,
     output_flp: str | Path,
@@ -514,34 +1131,45 @@ def remix_audio_to_flp(
     dry_run: bool = True,
     use_transcribed_drums: bool = True,
     synthesize_oneshots: bool = True,
-    patch_mine_808: str | None = None,
+    patch_mine_808: str | int | None = None,
+    transcribe_bass: bool = True,
+    transcribe_chords: bool = True,
+    extract_groove: bool = True,
 ) -> dict[str, Any]:
-    """One-shot remix pipeline: Audio -> 4 WAV stems -> Harmony/Key analysis -> Companion 808/Drums -> Ready FLP.
+    """One-shot remix pipeline: Audio -> 4 WAV stems -> Multi-stem MIDI & Groove -> Ready FLP.
 
     `use_transcribed_drums` replays the drum stem's own kick / snare / hi-hat hits
-    (falling back to the style grid below 2 hits). `synthesize_oneshots` renders a
-    key-tuned 808 and style-matched kick / snare / hi-hat into `<stems_dir>/oneshots/`
-    and wires them as playable Sampler channels. `patch_mine_808` (a generator `.fst`
-    or `.flp`) grafts that plugin state as the Remix 808 instead of the sampled 808.
-    A dry run works in a temporary folder that is always removed.
-
-    The source tempo comes from the full mix first, then from the drum stem's own
-    onsets, and the style's default tempo only as a last resort;
-    `musical_analysis.bpm_source` says which ("source_mix", "drum_stem" or
-    "style_default"). With `overwrite=False` the run refuses to replace existing
-    stems in the explicit `stems_dir` or the default `<output_flp_stem>_stems`.
+    (falling back to the style grid below 2 hits). `transcribe_bass` transcribes the
+    isolated bass stem with YIN F0 + FL slide notes (falling back to `compose_companion`
+    when fewer than 2 bass notes are detected). `transcribe_chords` recognizes chords on
+    the isolated harmonic (`other`) stem and emits a playable `Remix Chords` pattern +
+    factory-grafted generator channel whenever polyphonic chords are detected.
+    Project key and 808 tuning are derived from `transcribe_harmonic_stem` +
+    `transcribe_bass_stem` consensus (falling back to full-mix chroma analysis).
+    `extract_groove` extracts per-step drum micro-timing offsets and swing into
+    `groove_template` and transfers that pocket onto compiled MIDI remix patterns.
+    `synthesize_oneshots` renders a key-tuned 808 and style-matched kick / snare / hi-hat
+    into `<stems_dir>/oneshots/` and wires them as playable Sampler channels.
+    `patch_mine_808` accepts a generator `.fst`, a `'path:channel_index'` spec, an
+    indexed integer `patch_id`, or an `.flp` (auto-selecting the best 808/bass channel).
+    Replaced or tempo-clashing instrumental stems are muted while keeping `vocals`
+    unmuted and gain-staging all remix channels for clean headroom (`<= -1 dBFS`).
     """
     if style not in _REMIX_DRUM_GRIDS:
         raise ValueError(f"Unknown remix style {style!r}. Choose from {', '.join(_REMIX_DRUM_GRIDS)}")
-    if isinstance(bars, bool) or not 2 <= bars <= 64:
-        raise ValueError("bars must be between 2 and 64")
+    if not isinstance(bars, int) or isinstance(bars, bool) or not 2 <= bars <= 64:
+        raise ValueError("bars must be an integer between 2 and 64")
     if target_bpm is not None and (not math.isfinite(target_bpm) or not 10.0 <= target_bpm <= 999.0):
         raise ValueError("target_bpm must be finite and between 10 and 999 BPM")
 
-    src = Path(audio_path).expanduser().resolve()
+    src = path_guard.guard_path(audio_path, mode="read", purpose="audio file", allow_missing=True)
+    out_flp = path_guard.guard_path(output_flp, mode="write", purpose="output project", allow_missing=True)
+    raw_stems_dir = stems_dir if stems_dir is not None else out_flp.parent / f"{out_flp.stem}_stems"
+    final_stems_dir = path_guard.guard_path(
+        raw_stems_dir, mode="write", purpose="stems output directory", allow_missing=True
+    )
     if not src.is_file():
         return {"ok": False, "error": f"Audio file not found: {src}"}
-    out_flp = Path(output_flp).expanduser().resolve()
     if out_flp.suffix.lower() != ".flp":
         raise ValueError("output_flp must end with .flp")
     # Fail fast BEFORE running expensive stem separation if output already exists!
@@ -551,15 +1179,7 @@ def remix_audio_to_flp(
         patch_mine_808 = None  # an empty form field means "no Patch Mine 808"
     graft_808: dict[str, Any] | None = None
     if patch_mine_808 is not None and include_bass:
-        from . import patch_mine
-
-        graft_808 = patch_mine.extract_channel_graft(patch_mine_808)  # raises ValueError early
-
-    final_stems_dir = (
-        Path(stems_dir).expanduser().resolve()
-        if stems_dir is not None
-        else out_flp.parent / f"{out_flp.stem}_stems"
-    )
+        graft_808 = _resolve_patch_mine_808(patch_mine_808)  # raises ValueError early
     if not overwrite and not dry_run:
         existing_stems = [f"{n}.wav" for n in STEM_NAMES if (final_stems_dir / f"{n}.wav").exists()]
         if existing_stems:
@@ -587,13 +1207,10 @@ def remix_audio_to_flp(
             return sep
 
         stems = sep["stems"]
-        # Extract harmony from the cleanest available melodic stem (lazy lookup!).
-        harmonic_entry = next((stems[k] for k in ("other", "vocals", "bass", "drums") if k in stems), None)
-        if harmonic_entry is None:
+        if not any(k in stems for k in STEM_NAMES):
             return {"ok": False, "error": "Stem separation produced no usable stem WAV files"}
-        harmonic_path = Path(harmonic_entry["path"])
         default_bpm = 174.0 if style == "dnb" else (140.0 if style == "trap" else (124.0 if style == "house" else 92.0))
-        pattern_bars = min(4, bars)
+        pattern_bars = bars
 
         # Tempo: the source mix first, then the drum stem's own estimate, and only then
         # the style's default (which would otherwise mis-time every transcribed hit).
@@ -617,20 +1234,184 @@ def remix_audio_to_flp(
         if detected_bpm is None:
             detected_bpm, bpm_source = default_bpm, "style_default"
         detected_bpm = round(float(detected_bpm), 2)
-        extracted_notes = _extract_stem_harmony(harmonic_path, bpm=detected_bpm)
         project_bpm = float(target_bpm) if target_bpm is not None else detected_bpm
 
-        if not extracted_notes:
-            # Safe A-minor seed when source audio is purely percussive/atonal.
-            extracted_notes = [
-                {"midi": 57, "time_bars": 0.0, "duration_bars": 1.0, "velocity": 0.8},
-                {"midi": 60, "time_bars": 0.0, "duration_bars": 1.0, "velocity": 0.8},
-                {"midi": 64, "time_bars": 0.0, "duration_bars": 1.0, "velocity": 0.8},
+        # 1. Transcribe harmonic (`other`) and `bass` stems FIRST (skipping near-silent residuals)
+        #    so project key and 808 root come from harmonic + bass consensus (or full-mix chroma),
+        #    NEVER from monophonic pyin on a quiet residual stem.
+        chord_notes: list[dict[str, Any]] = []
+        detected_chords: list[dict[str, Any]] = []
+        chord_tx_summary: dict[str, Any] = {
+            "source": "none",
+            "used": False,
+            "chord_count": 0,
+            "note_count": 0,
+            "melody_note_count": 0,
+            "progression": "",
+        }
+        other_stem = Path(stems["other"]["path"]) if "other" in stems else None
+        max_stem_rms = max((float(v.get("rms_dbfs", -96.0)) for v in stems.values()), default=-96.0)
+        other_rms = float((stems.get("other") or {}).get("rms_dbfs", -96.0))
+        sep_backend = str(sep.get("backend") or "")
+        # Tighter DSP residual gate: on drums+bass-only loops, DSP Mid/Side + crossover
+        # leakage into `other.wav` sits ~16-30 dB below the loudest stem and must not
+        # hallucinate ghost `Remix Chords`.
+        if sep_backend == "dsp":
+            other_is_residual = other_rms <= max(-45.0, max_stem_rms - 16.0)
+        else:
+            other_is_residual = other_rms <= max(-50.0, max_stem_rms - 22.0)
+        if other_is_residual and transcribe_chords and other_stem is not None:
+            chord_tx_summary["reason"] = (
+                f"other stem gated as residual ({other_rms:.1f} dBFS vs max {max_stem_rms:.1f} dBFS)"
+            )
+        if transcribe_chords and other_stem is not None and not other_is_residual:
+            try:
+                from . import stem_transcription
+
+                htx = stem_transcription.transcribe_harmonic_stem(
+                    other_stem, bpm=detected_bpm, extract_melody=True,
+                )
+                raw_chords = htx.get("chords") or []
+                raw_chord_notes: list[dict[str, Any]] = []
+                for n in htx.get("chord_notes") or []:
+                    t_b = float(n.get("time_bars", 0.0))
+                    if not (0.0 <= t_b < float(pattern_bars)):
+                        continue
+                    dur_b = min(float(n.get("duration_bars", 0.5)), float(pattern_bars) - t_b)
+                    raw_chord_notes.append({
+                        "midi": int(n["midi"]),
+                        "time_bars": round(t_b, 5),
+                        "duration_bars": round(max(0.0625, dur_b), 5),
+                        "velocity": float(n.get("velocity", 0.72)),
+                    })
+                if raw_chords and raw_chord_notes:
+                    mean_conf = sum(float(c.get("confidence", 0.0)) for c in raw_chords) / len(raw_chords)
+                    chroma_sharpness = _measure_other_chroma_sharpness(other_stem, bpm=detected_bpm)
+                    if sep_backend == "dsp":
+                        min_conf = 0.84 if other_rms <= max(-40.0, max_stem_rms - 13.0) else 0.78
+                        min_sharp = 0.62
+                    else:
+                        min_conf = 0.72
+                        min_sharp = 0.55
+                    if mean_conf >= min_conf and chroma_sharpness >= min_sharp:
+                        detected_chords = raw_chords
+                        chord_notes = raw_chord_notes
+                        chord_tx_summary = {
+                            "source": "transcribed",
+                            "used": True,
+                            "chord_count": len(detected_chords),
+                            "note_count": len(chord_notes),
+                            "melody_note_count": len(htx.get("melody_notes") or []),
+                            "progression": str(htx.get("progression_summary") or ""),
+                            "mean_confidence": round(mean_conf, 3),
+                            "chroma_sharpness": round(chroma_sharpness, 3),
+                            "chords": detected_chords,
+                        }
+                    else:
+                        chord_tx_summary["reason"] = (
+                            f"other stem rejected as low-confidence/noisy harmonic residual "
+                            f"(mean_conf={mean_conf:.2f} < {min_conf:.2f} or "
+                            f"chroma_sharpness={chroma_sharpness:.2f} < {min_sharp:.2f})"
+                        )
+            except Exception as exc:  # noqa: BLE001 - safe fallback
+                log.info("Harmonic stem chord transcription failed: %s", exc)
+                chord_tx_summary["error"] = str(exc)
+
+        transcribed_bass: list[dict[str, Any]] = []
+        bass_tx_summary: dict[str, Any] = {"source": "none", "used": False, "note_count": 0, "slide_count": 0}
+        bass_stem = Path(stems["bass"]["path"]) if "bass" in stems else None
+        bass_rms = float((stems.get("bass") or {}).get("rms_dbfs", -96.0))
+        if include_bass and transcribe_bass and bass_stem is not None and bass_rms > -42.0:
+            try:
+                from . import stem_transcription
+
+                btx = stem_transcription.transcribe_bass_stem(
+                    bass_stem,
+                    bpm=detected_bpm,
+                    include_slides=True,
+                )
+                for n in btx.get("notes") or []:
+                    t_b = float(n.get("time_bars", 0.0))
+                    if not (0.0 <= t_b < float(pattern_bars)):
+                        continue
+                    dur_b = min(float(n.get("duration_bars", 0.25)), float(pattern_bars) - t_b)
+                    clean_note: dict[str, Any] = {
+                        "midi": int(n["midi"]),
+                        "time_bars": round(t_b, 5),
+                        "duration_bars": round(max(0.03125, dur_b), 5),
+                        "velocity": float(n.get("velocity", 0.85)),
+                    }
+                    if n.get("slide"):
+                        clean_note["slide"] = True
+                    transcribed_bass.append(clean_note)
+                carrier_cnt = sum(1 for n in transcribed_bass if not n.get("slide"))
+                slide_cnt = sum(1 for n in transcribed_bass if n.get("slide"))
+                if carrier_cnt >= 2:
+                    bass_tx_summary = {
+                        "source": "transcribed",
+                        "used": True,
+                        "note_count": len(transcribed_bass),
+                        "carrier_count": carrier_cnt,
+                        "slide_count": slide_cnt,
+                        "key_hint": btx.get("key_hint"),
+                    }
+                else:
+                    bass_tx_summary = {
+                        "source": "compose_companion",
+                        "used": False,
+                        "note_count": len(transcribed_bass),
+                        "slide_count": slide_cnt,
+                        "reason": f"only {carrier_cnt} bass note(s) detected; fell back to compose_companion",
+                    }
+            except Exception as exc:  # noqa: BLE001 - safe fallback to compose_companion
+                log.info("Bass stem transcription failed: %s", exc)
+                bass_tx_summary = {
+                    "source": "compose_companion",
+                    "used": False,
+                    "note_count": 0,
+                    "slide_count": 0,
+                    "error": str(exc),
+                }
+        elif include_bass:
+            bass_tx_summary = {"source": "compose_companion", "used": False, "note_count": 0, "slide_count": 0}
+
+        bass_carriers = [n for n in transcribed_bass if not n.get("slide")]
+        consensus_key = _derive_consensus_key(
+            chord_notes=chord_notes,
+            detected_chords=detected_chords,
+            bass_carriers=bass_carriers,
+            src=src,
+        )
+
+        # Build musical context anchored to the consensus key (using transcribed chords/bass when present).
+        root_pc = int(consensus_key["root_pc"])
+        scale_name = str(consensus_key["scale"])
+        triad_ivs = (0, 3, 7) if scale_name == "minor" else (0, 4, 7)
+        context_seed_notes = (
+            chord_notes
+            if chord_notes
+            else bass_carriers
+            if len(bass_carriers) >= 2
+            else [
+                {"midi": 48 + ((root_pc + iv) % 12), "time_bars": 0.0, "duration_bars": 1.0, "velocity": 0.8}
+                for iv in triad_ivs
             ]
+        )
+        ctx = compose_context.analyze_musical_context(context_seed_notes, bars=pattern_bars)
+        ctx["key"] = {
+            **ctx["key"],
+            "root": consensus_key["root"],
+            "root_pc": root_pc,
+            "scale": scale_name,
+            "confidence": consensus_key["confidence"],
+            "source": consensus_key["source"],
+        }
+        if not chord_notes and len(bass_carriers) < 2:
+            # Ensure chords align cleanly with the consensus key when no harmonic/bass notes existed.
+            ctx["chords"] = compose_context.detect_bar_chords(context_seed_notes, pattern_bars, ctx["key"])
+            ctx["progression_summary"] = " | ".join(c["chord"] for c in ctx["chords"])
 
-        ctx = compose_context.analyze_musical_context(extracted_notes, bars=min(4, bars))
-
-        # Build drum notes: the drum stem's own hits, else the chosen style's grid.
+        # 2. Build drum notes: the drum stem's own hits, else the chosen style's grid.
         drum_notes: list[dict[str, Any]] = []
         kick_notes: list[dict[str, Any]] = []
         drum_summary: dict[str, Any] = {"source": "none", "used": False}
@@ -671,8 +1452,7 @@ def remix_audio_to_flp(
                             })
             kick_notes = [{k: v for k, v in n.items() if k != "part"} for n in drum_notes if n["part"] == "kick"]
 
-        # Key-tuned 808 and style-matched drum one-shots (rendered next to the stems).
-        root_pc = int(ctx["key"].get("root_pc", 0))
+        # 3. Synthesize key-tuned 808 (using consensus root_pc) and style-matched drum one-shots.
         root_808 = _sub_808_midi(root_pc)
         oneshots: dict[str, dict[str, Any]] = {}
         oneshot_error: str | None = None
@@ -696,36 +1476,107 @@ def remix_audio_to_flp(
 
         bass_notes: list[dict[str, Any]] = []
         if include_bass:
-            comp = compose_context.compose_companion(
-                ctx,
-                role="bass_locked",
-                kick_notes=kick_notes or None,
-                bars=min(4, bars),
-                include_slides=True,
-            )
-            bass_notes = comp["notes"]
+            if bass_tx_summary.get("used"):
+                bass_notes = transcribed_bass
+            else:
+                comp = compose_context.compose_companion(
+                    ctx,
+                    role="bass_locked",
+                    kick_notes=kick_notes or None,
+                    bars=pattern_bars,
+                    include_slides=True,
+                )
+                bass_notes = comp["notes"]
 
-        # Map channels: 0..k-1 = Audio Clip stems placed onto Playlist lanes 1..k, followed by Remix 808 / Remix Drums.
+        # 4. Extract drum micro-timing groove template and transfer it onto compiled MIDI remix patterns.
+        groove_template_result: dict[str, Any] | None = None
+        groove_tx_summary: dict[str, Any] = {"extracted": False, "applied": False}
+        if extract_groove and drum_stem is not None:
+            try:
+                from . import stem_transcription
+
+                gres = stem_transcription.extract_audio_groove(drum_stem, bpm=detected_bpm, grid_steps=16)
+                if gres.get("ok"):
+                    groove_template_result = gres.get("groove_template")
+                    groove_source_notes = (groove_template_result or {}).get("source_notes") or []
+                    total_nudged = 0
+                    if groove_source_notes:
+                        if drum_notes:
+                            drum_notes, mod_d = _apply_groove_to_notes(
+                                groove_source_notes, drum_notes, pattern_bars=pattern_bars,
+                                timing_strength=0.65, velocity_strength=0.30,
+                            )
+                            total_nudged += mod_d
+                        if bass_notes:
+                            bass_notes, mod_b = _apply_groove_to_notes(
+                                groove_source_notes, bass_notes, pattern_bars=pattern_bars,
+                                timing_strength=0.65, velocity_strength=0.25,
+                            )
+                            total_nudged += mod_b
+                        if chord_tx_summary.get("used") and chord_notes:
+                            chord_notes, mod_c = _apply_groove_to_notes(
+                                groove_source_notes, chord_notes, pattern_bars=pattern_bars,
+                                timing_strength=0.50, velocity_strength=0.20,
+                            )
+                            total_nudged += mod_c
+                    groove_tx_summary = {
+                        "extracted": True,
+                        "applied": bool(groove_source_notes),
+                        "modified_notes": total_nudged,
+                        "onset_count": gres.get("onset_count", 0),
+                        "swing_pct": gres.get("swing_pct", 50.0),
+                        "active_slots": len((gres.get("groove") or {}).get("active_slots") or []),
+                    }
+            except Exception as exc:  # noqa: BLE001
+                log.info("Drum groove extraction failed: %s", exc)
+                groove_tx_summary["error"] = str(exc)
+
+        # 5. Map channels & mixer gain staging:
+        #    - Mute original audio stems replaced by compiled MIDI (drums, bass, and other when chords
+        #      are compiled), AND mute tempo-clashing instrumental stems whenever target_bpm != detected_bpm.
+        #    - Keep `vocals` unmuted (with an explicit time-stretch warning if target_bpm != detected_bpm).
+        #    - Trim Remix Drums / 808 / Chords / active stems so flp_preview guarantees <= -1.0 dBFS.
         stem_colors = {"vocals": "cyan", "drums": "orange", "bass": "purple", "other": "blue"}
         channels: list[dict[str, Any]] = []
-        mixer_tracks: dict[str, str] = {"0": "Master"}
+        mixer_tracks: dict[str, Any] = {"0": "Master"}
         track_names: dict[str, str] = {}
         stem_placements: list[dict[str, Any]] = []
         stem_dur_sec = float(sep.get("duration_sec") or 0.0)
         stem_bars = max(0.25, min(float(bars), stem_dur_sec * (project_bpm / 60.0) / 4.0)) if stem_dur_sec > 0 else float(bars)
 
+        tempo_changed = target_bpm is not None and abs(float(project_bpm) - float(detected_bpm)) > 0.5
+        chords_compiled = bool(chord_tx_summary.get("used") and chord_notes)
+        muted_stems: list[str] = []
+        remix_warnings: list[str] = []
+
         available_stems = [s for s in STEM_NAMES if s in stems]
+        other_will_play = ("other" in available_stems) and not (chords_compiled or tempo_changed)
         for idx, sname in enumerate(available_stems):
             stem_file = str((final_stems_dir / f"{sname}.wav").resolve())
             lane = idx + 1
-            channels.append({
+            should_mute = (
+                (sname == "drums" and (include_drums or tempo_changed))
+                or (sname == "bass" and (include_bass or tempo_changed))
+                or (sname == "other" and (chords_compiled or tempo_changed))
+            )
+            ch_spec: dict[str, Any] = {
                 "name": f"Stem - {sname.title()}",
                 "kind": "audio_clip",
                 "sample_path": stem_file,
                 "mixer_track": lane,
                 "color": stem_colors[sname],
-            })
-            mixer_tracks[str(lane)] = f"Stem {sname.title()}"
+            }
+            if should_mute:
+                ch_spec["volume"] = 0.0
+                mixer_tracks[str(lane)] = {"name": f"Stem {sname.title()}", "volume": 0.0}
+                muted_stems.append(sname)
+            else:
+                if sname == "vocals":
+                    stem_trim_db = -10.0 if other_will_play else -8.5
+                else:
+                    stem_trim_db = -11.0
+                mixer_tracks[str(lane)] = {"name": f"Stem {sname.title()}", "volume_db": stem_trim_db}
+            channels.append(ch_spec)
             track_names[str(lane)] = f"Stem {sname.title()}"
             stem_placements.append({
                 "channel": idx,
@@ -734,73 +1585,138 @@ def remix_audio_to_flp(
                 "length_bars": round(stem_bars, 4),
             })
 
+        if tempo_changed and "vocals" in available_stems:
+            remix_warnings.append(
+                f"Target tempo ({project_bpm:g} BPM) differs from detected source tempo ({detected_bpm:g} BPM): "
+                f"time-stretch 'Stem - Vocals' in FL Studio (Channel Settings -> Time stretching -> Mode: Stretch) "
+                f"to lock vocals to {project_bpm:g} BPM; tempo-clashing instrumental stems "
+                f"({', '.join(muted_stems)}) were muted."
+            )
+
         next_lane = len(available_stems) + 1
+        next_mixer_insert = next_lane
         patterns: list[dict[str, Any]] = []
         active_pat_entries: list[dict[str, Any]] = []
         if include_bass:
             bass_ch = len(channels)
             pattern_bass = bass_notes
             if graft_808 is not None:
-                channels.append({"name": "Remix 808", "patch_graft": graft_808, "mixer_track": next_lane,
+                channels.append({"name": "Remix 808", "patch_graft": graft_808, "mixer_track": next_mixer_insert,
                                  "color": "red"})
             elif "808" in oneshots:
                 channels.append({"name": "Remix 808", "kind": "sampler", "sample_path": final_path("808"),
-                                 "mixer_track": next_lane, "color": "red"})
+                                 "mixer_track": next_mixer_insert, "color": "red"})
                 pattern_bass = _sampler_808_notes(bass_notes, root_808)
             else:
                 channels.append({"name": "Remix 808", "kind": "generator", "plugin": "3x Osc",
-                                 "mixer_track": next_lane, "color": "red"})
-            mixer_tracks[str(next_lane)] = "Remix 808"
+                                 "mixer_track": next_mixer_insert, "color": "red"})
+            mixer_tracks[str(next_mixer_insert)] = {"name": "Remix 808", "volume_db": -6.5}
             track_names[str(next_lane)] = "Remix 808"
             patterns.append({
                 "index": 1,
                 "name": "Remix 808",
+                "length_bars": pattern_bars,
                 "notes": [
-                    {**n, "channel": bass_ch, "velocity": round(max(0.15, float(n.get("velocity", 0.8)) * 0.58), 3)}
+                    {**n, "channel": bass_ch, "velocity": round(max(0.15, float(n.get("velocity", 0.8)) * 0.52), 3)}
                     for n in pattern_bass
                 ],
             })
             active_pat_entries.append({"pattern": 1, "track": next_lane})
             next_lane += 1
+            next_mixer_insert += 1
 
         drum_lane = next_lane
         if include_drums:
             pat_notes: list[dict[str, Any]] = []
             if all(part in oneshots for part in _DRUM_PARTS):
-                # One playable Sampler per drum part, each on its own mixer insert.
+                # One playable Sampler per drum part, each on its own gain-staged mixer insert.
+                part_trim_db = {"kick": -6.0, "snare": -6.5, "hihat": -8.5}
+                part_vel_scale = {"kick": 0.55, "snare": 0.52, "hihat": 0.48}
                 part_channel: dict[str, int] = {}
-                mixer_insert = next_lane
                 for part in _DRUM_PARTS:
                     part_channel[part] = len(channels)
                     channels.append({"name": _DRUM_PART_NAMES[part], "kind": "sampler",
-                                     "sample_path": final_path(part), "mixer_track": mixer_insert,
+                                     "sample_path": final_path(part), "mixer_track": next_mixer_insert,
                                      "color": _DRUM_PART_COLORS[part]})
-                    mixer_tracks[str(mixer_insert)] = _DRUM_PART_NAMES[part]
-                    mixer_insert += 1
+                    mixer_tracks[str(next_mixer_insert)] = {
+                        "name": _DRUM_PART_NAMES[part],
+                        "volume_db": part_trim_db[part],
+                    }
+                    next_mixer_insert += 1
                 for n in drum_notes:
                     note = {k: v for k, v in n.items() if k != "part"}
-                    vel = round(max(0.15, float(note.get("velocity", 0.8)) * 0.58), 3)
+                    vel = round(max(0.15, float(note.get("velocity", 0.8)) * part_vel_scale[n["part"]]), 3)
                     pat_notes.append({**note, "midi": _SAMPLER_ROOT_MIDI, "velocity": vel, "channel": part_channel[n["part"]]})
             else:
                 drum_ch = len(channels)
                 channels.append({"name": "Remix Drums", "kind": "generator", "plugin": "FPC",
-                                 "mixer_track": next_lane, "color": "yellow"})
-                mixer_tracks[str(next_lane)] = "Remix Drums"
-                pat_notes = [{**{k: v for k, v in n.items() if k != "part"}, "channel": drum_ch} for n in drum_notes]
+                                 "mixer_track": next_mixer_insert, "color": "yellow"})
+                mixer_tracks[str(next_mixer_insert)] = {"name": "Remix Drums", "volume_db": -6.5}
+                next_mixer_insert += 1
+                pat_notes = [
+                    {
+                        **{k: v for k, v in n.items() if k != "part"},
+                        "channel": drum_ch,
+                        "velocity": round(max(0.15, float(n.get("velocity", 0.8)) * 0.55), 3),
+                    }
+                    for n in drum_notes
+                ]
             track_names[str(drum_lane)] = "Remix Drums"
             pat_idx = len(patterns) + 1
             patterns.append({
                 "index": pat_idx,
                 "name": f"{style.upper()} Drums",
+                "length_bars": pattern_bars,
                 "notes": pat_notes,
             })
             active_pat_entries.append({"pattern": pat_idx, "track": drum_lane})
+            next_lane += 1
+
+        if chords_compiled:
+            chords_ch = len(channels)
+            chord_lane = next_lane
+            channels.append({
+                "name": "Remix Chords",
+                "kind": "generator",
+                "plugin": "Sytrus",
+                "role": "chords",
+                "mixer_track": next_mixer_insert,
+                "color": "blue",
+            })
+            mixer_tracks[str(next_mixer_insert)] = {"name": "Remix Chords", "volume_db": -9.5}
+            track_names[str(chord_lane)] = "Remix Chords"
+            pat_idx = len(patterns) + 1
+            patterns.append({
+                "index": pat_idx,
+                "name": "Remix Chords",
+                "length_bars": pattern_bars,
+                "notes": [
+                    {**n, "channel": chords_ch, "velocity": round(max(0.15, float(n.get("velocity", 0.72)) * 0.55), 3)}
+                    for n in chord_notes
+                ],
+            })
+            active_pat_entries.append({"pattern": pat_idx, "track": chord_lane})
+            next_lane += 1
+            next_mixer_insert += 1
 
         intro_bars = max(1, bars // 4) if bars < 4 else max(2, bars // 4)
         drop_bars = max(1, bars - intro_bars)
+        # Keep every full-span MIDI pattern phase-aligned with the continuous `Stem - Vocals`
+        # clip (which plays bars 1..bars): start each full-bar pattern at bar 1.0 so bars
+        # (intro_bars+1)..bars of drums/bass/chords line up 1:1 with the Drop vocals, while
+        # preserving the Intro and Drop section timeline markers.
+        pattern_placements = [
+            {
+                "pattern": entry["pattern"],
+                "track": entry["track"],
+                "start_bar": 1.0,
+                "length_bars": float(pattern_bars),
+            }
+            for entry in active_pat_entries
+        ]
         sections = [
-            {"name": "Intro", "bars": intro_bars, "patterns": active_pat_entries[:1]},
-            {"name": "Drop", "bars": drop_bars, "patterns": active_pat_entries},
+            {"name": "Intro", "bars": intro_bars, "patterns": []},
+            {"name": "Drop", "bars": drop_bars, "patterns": []},
         ]
 
         built = flp_builder.build_flp(
@@ -810,33 +1726,48 @@ def remix_audio_to_flp(
             genre=style.upper(),
             channels=channels,
             patterns=patterns,
-            placements=stem_placements,
+            placements=stem_placements + pattern_placements,
             sections=sections,
             track_names=track_names,
             mixer_tracks=mixer_tracks,
             overwrite=overwrite,
             dry_run=dry_run,
         )
+        effective_progression = chord_tx_summary.get("progression") or ctx["progression_summary"]
+        sep_summary: dict[str, Any] = {
+            "backend": sep["backend"],
+            "device": sep["device"],
+            "duration_sec": sep["duration_sec"],
+            "stems": {k: {"rms_dbfs": v["rms_dbfs"], "peak_dbfs": v["peak_dbfs"]} for k, v in stems.items()},
+        }
+        if sep.get("warning"):
+            sep_summary["warning"] = sep["warning"]
+        if sep.get("backend_note"):
+            sep_summary["backend_note"] = sep["backend_note"]
         return {
             "ok": True,
             "dry_run": dry_run,
             "source_audio": str(src),
             "output_flp": str(out_flp),
             "stems_dir": str(final_stems_dir),
-            "separation": {
-                "backend": sep["backend"],
-                "device": sep["device"],
-                "duration_sec": sep["duration_sec"],
-                "stems": {k: {"rms_dbfs": v["rms_dbfs"], "peak_dbfs": v["peak_dbfs"]} for k, v in stems.items()},
-            },
+            "muted_stems": muted_stems,
+            "warnings": remix_warnings,
+            "separation": sep_summary,
             "musical_analysis": {
                 "detected_bpm": detected_bpm,
                 "bpm_source": bpm_source,
                 "project_bpm": project_bpm,
                 "key": f"{ctx['key']['root']} {ctx['key']['scale']}",
-                "progression": ctx["progression_summary"],
+                "key_source": consensus_key["source"],
+                "progression": effective_progression,
             },
             "drum_transcription": drum_summary,
+            "groove_template": groove_template_result,
+            "stem_transcription": {
+                "bass": bass_tx_summary,
+                "chords": {k: v for k, v in chord_tx_summary.items() if k != "chords"},
+                "groove": groove_tx_summary,
+            },
             "synthesized_oneshots": {
                 kind: {
                     "path": final_path(kind),
@@ -860,7 +1791,19 @@ def remix_audio_to_flp(
 
     if dry_run:
         # Preview in a throwaway folder (stems and one-shots included) that never outlives the call.
-        tmp = tempfile.TemporaryDirectory(prefix=PREVIEW_PREFIX, ignore_cleanup_errors=True)
+        tmp_parent: str | None = None
+        roots = path_guard.allowed_roots()
+        if roots:
+            sys_tmp = Path(tempfile.gettempdir()).resolve(strict=False)
+            if not any(path_guard._is_within(sys_tmp, r) for r in roots):
+                if out_flp.parent.is_dir():
+                    tmp_parent = str(out_flp.parent)
+                else:
+                    for r in roots:
+                        if r.is_dir():
+                            tmp_parent = str(r)
+                            break
+        tmp = tempfile.TemporaryDirectory(prefix=PREVIEW_PREFIX, dir=tmp_parent, ignore_cleanup_errors=True)
         tmp_path = Path(tmp.name)
         try:
             return _run_pipeline(tmp_path)

@@ -39,7 +39,7 @@ if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
 _HISTORICAL_FLAT_COUNTS: tuple[int, ...] = (253, 188)
-_HISTORICAL_FLBENCH_COUNTS: tuple[int, ...] = (65, 70)
+_HISTORICAL_FLBENCH_COUNTS: tuple[int, ...] = (65, 70, 75)
 
 
 def _load_gen_tools_doc() -> Any:

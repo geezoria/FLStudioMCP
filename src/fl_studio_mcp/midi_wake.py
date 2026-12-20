@@ -5,11 +5,12 @@ from __future__ import annotations
 import os
 import sys
 from collections.abc import Callable
-from threading import Lock
+from threading import Lock, RLock
 from weakref import finalize
 
 WAKE_MESSAGE = 0x01_77_BF  # CC 119, value 1, channel 16
 _UTF8 = 0x08000100  # kCFStringEncodingUTF8
+_WINMM_LOCK = RLock()
 
 
 def _windows_outputs():
@@ -37,29 +38,79 @@ def _windows_outputs():
     winmm.midiOutGetNumDevs.argtypes = []
     winmm.midiOutGetNumDevs.restype = wintypes.UINT
     winmm.midiOutGetDevCapsW.argtypes = [ctypes.c_size_t, ctypes.POINTER(MidiOutCaps), wintypes.UINT]
+    winmm.midiOutGetDevCapsW.restype = wintypes.UINT
     winmm.midiOutOpen.argtypes = [
         ctypes.POINTER(wintypes.HANDLE), wintypes.UINT, ctypes.c_size_t, ctypes.c_size_t,
         wintypes.DWORD,
     ]
+    winmm.midiOutOpen.restype = wintypes.UINT
     winmm.midiOutShortMsg.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    winmm.midiOutShortMsg.restype = wintypes.UINT
     winmm.midiOutClose.argtypes = [wintypes.HANDLE]
+    winmm.midiOutClose.restype = wintypes.UINT
 
     outputs = []
-    for output_id in range(winmm.midiOutGetNumDevs()):
-        caps = MidiOutCaps()
-        if winmm.midiOutGetDevCapsW(output_id, ctypes.byref(caps), ctypes.sizeof(caps)) == 0:
-            outputs.append((output_id, caps.szPname))
+    with _WINMM_LOCK:
+        for output_id in range(winmm.midiOutGetNumDevs()):
+            caps = MidiOutCaps()
+            if winmm.midiOutGetDevCapsW(output_id, ctypes.byref(caps), ctypes.sizeof(caps)) == 0:
+                outputs.append((output_id, caps.szPname))
 
     def send(selected) -> bool:
-        handle = wintypes.HANDLE()
-        if winmm.midiOutOpen(ctypes.byref(handle), selected, 0, 0, 0) != 0:
-            return False
-        try:
-            return winmm.midiOutShortMsg(handle, WAKE_MESSAGE) == 0
-        finally:
-            winmm.midiOutClose(handle)
+        with _WINMM_LOCK:
+            handle = wintypes.HANDLE()
+            if winmm.midiOutOpen(ctypes.byref(handle), selected, 0, 0, 0) != 0:
+                return False
+            try:
+                return winmm.midiOutShortMsg(handle, WAKE_MESSAGE) == 0
+            finally:
+                winmm.midiOutClose(handle)
 
     return outputs, send
+
+
+class _WinMMWakeSender:
+    """Serialized WinMM wake sender that re-resolves output IDs by port name on hot-plug."""
+
+    def __init__(self, port_name: str, output_id: int) -> None:
+        self.port_name = port_name
+        self.output_id = output_id
+
+    def _resolve_id(self, outputs: list[tuple[int, str]]) -> int | None:
+        target = self.port_name.casefold()
+        for oid, name in outputs:
+            if name.casefold() == target:
+                return oid
+        fallback = wake_port_name([name for _, name in outputs])
+        if fallback is not None:
+            self.port_name = fallback
+            return next(oid for oid, name in outputs if name == fallback)
+        return None
+
+    def __call__(self) -> bool:
+        with _WINMM_LOCK:
+            outputs, send = _outputs()
+            if send is None:
+                return False
+            by_id = dict(outputs)
+            current_name = by_id.get(self.output_id)
+            if current_name is None or current_name.casefold() != self.port_name.casefold():
+                resolved = self._resolve_id(outputs)
+                if resolved is None:
+                    return False
+                self.output_id = resolved
+            if send(self.output_id):
+                return True
+            # Send failed (e.g. USB MIDI hot-plug shifted IDs or loopMIDI restarted):
+            # re-enumerate once and retry with the resolved output ID.
+            outputs_retry, send_retry = _outputs()
+            if send_retry is None:
+                return False
+            resolved_retry = self._resolve_id(outputs_retry)
+            if resolved_retry is None:
+                return False
+            self.output_id = resolved_retry
+            return send_retry(self.output_id)
 
 
 def _coremidi():
@@ -257,6 +308,8 @@ def find_wake_sender() -> Callable[[], bool] | None:
         selected = wake_port_name([name for _, name in outputs])
         if selected is not None:
             endpoint = next(endpoint for endpoint, name in outputs if name == selected)
+            if sys.platform == "win32":
+                return _WinMMWakeSender(selected, endpoint)
             return lambda: send(endpoint)
     if mac:
         try:

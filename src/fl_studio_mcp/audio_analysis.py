@@ -13,6 +13,7 @@ import logging
 import math
 import os
 import tempfile
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -21,7 +22,7 @@ from typing import Any
 # imported lazily inside the functions that need them, so importing this module
 # (e.g. when the MCP server registers the audio tools) does not require them.
 
-from .voice_to_midi import Note, transcribe_monophonic, transcribe_polyphonic
+from .voice_to_midi import Note, _load_mono_audio, transcribe_monophonic, transcribe_polyphonic
 
 log = logging.getLogger("fl_studio_mcp.audio_analysis")
 
@@ -73,9 +74,86 @@ class AudioAnalysis:
 
 def load_audio(path: str | Path, target_sr: int = 22050) -> tuple[Any, int]:
     """Load any audio file (WAV/MP3/FLAC/OGG) as mono float32 (numpy array)."""
+    return _load_mono_audio(path, target_sr=target_sr)
+
+
+def _fallback_onset_tempo(onset_env: Any, onsets_sec: list[float], *, sr: int, hop_length: int = 512) -> float:
+    """Estimate a musical BPM in [60, 190] from onset strength or pairwise inter-onset intervals."""
     import librosa
-    y, sr = librosa.load(str(path), sr=target_sr, mono=True)
-    return y, sr
+    import numpy as np
+
+    if onset_env is not None and getattr(onset_env, "size", 0) >= 8 and float(np.max(onset_env)) > 1e-6:
+        try:
+            tempo_fn = getattr(getattr(librosa, "feature", None), "tempo", None)
+            if tempo_fn is None:
+                tempo_fn = getattr(getattr(librosa, "beat", None), "tempo", None)
+            if tempo_fn is not None:
+                est_arr = tempo_fn(onset_envelope=onset_env, sr=sr)
+                est = float(est_arr.item() if hasattr(est_arr, "item") else est_arr[0])
+                if math.isfinite(est) and est > 0.0:
+                    while est < 60.0:
+                        est *= 2.0
+                    while est > 190.0:
+                        est /= 2.0
+                    return est
+        except Exception:  # noqa: BLE001
+            pass
+
+        # Autocorrelation comb over onset_env (immune to attack+release double-onsets).
+        x = np.asarray(onset_env, dtype=np.float64)
+        x = x - float(np.mean(x))
+        if float(np.max(np.abs(x))) > 1e-9:
+            n = len(x)
+            nfft = 1 << (2 * n - 1).bit_length()
+            spec = np.fft.rfft(x, nfft)
+            ac = np.fft.irfft(spec * np.conj(spec), nfft)[:n]
+            if ac[0] > 0:
+                ac = ac / np.maximum(1.0, n - np.arange(n))
+                ac = ac / ac[0]
+                fps = float(sr) / float(hop_length)
+                lag_lo = max(2, int(math.floor(60.0 * fps / 190.0)))
+                lag_hi = min(int(0.75 * n) - 1, int(math.ceil(60.0 * fps / 60.0)))
+                if lag_hi > lag_lo:
+                    best_lag, best_score = 0, -1e9
+                    for lag in range(lag_lo, lag_hi + 1):
+                        score = float(ac[lag])
+                        for mult, w in ((2.0, 0.5), (4.0, 0.3)):
+                            idx = int(round(lag * mult))
+                            if 1 <= idx < int(0.75 * n):
+                                score += w * float(ac[idx])
+                        bpm_c = 60.0 * fps / lag
+                        score *= math.exp(-0.5 * (math.log2(bpm_c / 120.0) / 0.75) ** 2)
+                        if score > best_score:
+                            best_score = score
+                            best_lag = lag
+                    if best_lag > 0 and best_score > 0.05:
+                        est_bpm = 60.0 * fps / float(best_lag)
+                        while est_bpm < 60.0:
+                            est_bpm *= 2.0
+                        return est_bpm
+
+    # Pairwise IOI histogram fallback (checks lag 1..4 so note-release onsets don't bias BPM).
+    if len(onsets_sec) >= 2:
+        votes = np.zeros(131, dtype=np.float64)  # integer BPM bins 60..190
+        n_on = len(onsets_sec)
+        for i in range(n_on):
+            for j in range(i + 1, min(n_on, i + 5)):
+                dt = onsets_sec[j] - onsets_sec[i]
+                if not (0.15 <= dt <= 2.5):
+                    continue
+                bpm_cand = 60.0 / dt
+                while bpm_cand < 60.0:
+                    bpm_cand *= 2.0
+                while bpm_cand > 190.0:
+                    bpm_cand /= 2.0
+                center = int(round(bpm_cand)) - 60
+                for d_bin in range(-2, 3):
+                    bi = center + d_bin
+                    if 0 <= bi < len(votes):
+                        votes[bi] += math.exp(-0.5 * (d_bin / 1.2) ** 2)
+        if float(np.max(votes)) > 0.0:
+            return float(60 + int(np.argmax(votes)))
+    return 0.0
 
 
 def analyze_audio(path: str | Path,
@@ -96,38 +174,77 @@ def analyze_audio(path: str | Path,
         raise FileNotFoundError(path)
 
     y, sr = load_audio(path, target_sr=target_sr)
+    y = np.asarray(y, dtype=np.float32)
+    y = np.where(np.abs(y) < 1e-30, 0.0, y)
     duration = len(y) / sr
 
-    # Tempo & beats
-    try:
-        tempo_arr, beats = librosa.beat.beat_track(y=y, sr=sr)
-        tempo = float(tempo_arr.item() if hasattr(tempo_arr, "item") else tempo_arr)
-        beats_sec = librosa.frames_to_time(beats, sr=sr).tolist()
-    except Exception as e:
-        log.warning("beat tracking failed: %s", e)
-        tempo = 0.0
-        beats_sec = []
-
-    # Onsets
-    try:
-        onsets = librosa.onset.onset_detect(y=y, sr=sr, units="time")
-        onsets_sec = [float(o) for o in onsets]
-    except Exception as e:
-        log.warning("onset detection failed: %s", e)
-        onsets_sec = []
-
-    # Key via chroma + Krumhansl-Schmuckler
-    try:
-        chroma = librosa.feature.chroma_cqt(y=y, sr=sr)
-        pc_mean = chroma.mean(axis=1)
-        key_root, key_scale, key_conf = _estimate_key(pc_mean)
-    except Exception as e:
-        log.warning("key estimation failed: %s", e)
-        key_root, key_scale, key_conf = "C", "major", 0.0
-
-    # Loudness + RMS
+    # Compute loudness + RMS up front and short-circuit silent / near-silent inputs before
+    # calling librosa onset/beat/CQT routines (avoids empty-spectrum librosa UserWarnings).
     rms = float(np.sqrt(np.mean(y * y))) if y.size else 0.0
     loudness_db = 20.0 * math.log10(max(rms, 1e-9))
+    if not y.size or rms <= 1e-5:
+        return AudioAnalysis(
+            path=path,
+            duration_sec=duration,
+            samplerate=sr,
+            tempo_bpm=0.0,
+            beats_sec=[],
+            onsets_sec=[],
+            key_root="C",
+            key_scale="major",
+            key_confidence=0.0,
+            loudness_db=loudness_db,
+            energy_rms=rms,
+            notes=[],
+        )
+
+    import warnings as _warnings
+
+    with np.errstate(divide="ignore", over="ignore", invalid="ignore"), _warnings.catch_warnings():
+        _warnings.filterwarnings("ignore", message=r"n_fft=\d+ is too large for input signal", category=UserWarning)
+        # Onsets (computed up front so onset-based BPM fallback can reuse them)
+        try:
+            onset_env = librosa.onset.onset_strength(y=y, sr=sr)
+            onset_env = np.where(np.abs(onset_env) < 1e-30, 0.0, onset_env)
+            onsets = librosa.onset.onset_detect(onset_envelope=onset_env, sr=sr, units="time")
+            onsets_sec = [float(o) for o in onsets]
+        except Exception as e:
+            log.warning("onset detection failed: %s", e)
+            onset_env = np.zeros(0, dtype=np.float32)
+            onsets_sec = []
+
+        # Tempo & beats
+        try:
+            tempo_arr, beats = librosa.beat.beat_track(y=y, sr=sr)
+            tempo = float(tempo_arr.item() if hasattr(tempo_arr, "item") else tempo_arr)
+            if not math.isfinite(tempo):
+                tempo = 0.0
+            beats_sec = librosa.frames_to_time(beats, sr=sr).tolist()
+        except Exception as e:
+            log.warning("beat tracking failed: %s", e)
+            tempo = 0.0
+            beats_sec = []
+
+        # Onset-based BPM fallback when beat_track returns 0.0 on clean/syncopated vocal melodies.
+        if tempo <= 0.0 and rms > 1e-5:
+            tempo = _fallback_onset_tempo(onset_env, onsets_sec, sr=sr)
+
+        # Octave-fold sub-60 BPM half-time estimates up to standard musical tempo range.
+        if 0.0 < tempo < 60.0:
+            while tempo < 60.0:
+                tempo *= 2.0
+
+        # Key via chroma + Krumhansl-Schmuckler
+        try:
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore", category=UserWarning, module=r"librosa\.")
+                chroma = librosa.feature.chroma_cqt(y=y, sr=sr)
+            chroma = np.where(np.abs(chroma) < 1e-30, 0.0, chroma)
+            pc_mean = chroma.mean(axis=1)
+            key_root, key_scale, key_conf = _estimate_key(pc_mean)
+        except Exception as e:
+            log.warning("key estimation failed: %s", e)
+            key_root, key_scale, key_conf = "C", "major", 0.0
 
     a = AudioAnalysis(
         path=path,
@@ -150,10 +267,7 @@ def analyze_audio(path: str | Path,
         else:
             # pyin on the full mix — best-effort monophonic extraction.
             # Works well on vocals / lead lines, less so on dense mixes.
-            a.notes = transcribe_monophonic(path, min_note_sec=0.1,
-                                            merge_gap_sec=0.15,
-                                            semitone_tolerance=1.2,
-                                            hysteresis_sec=0.08)
+            a.notes = transcribe_monophonic(path, min_note_sec=0.08)
 
     return a
 

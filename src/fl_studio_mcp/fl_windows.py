@@ -880,13 +880,41 @@ def _popup_menus(user32, pids) -> set[int]:
             if cls == POPUP_MENU_CLASS and pid in pids}
 
 
-def _find_piano_roll(user32, mains) -> int | None:
-    for main in mains:
+def _find_piano_roll(user32, mains, pids=None) -> int | None:
+    main_hwnds = [int(m[0]) if isinstance(m, tuple) else int(m) for m in mains]
+    for main in main_hwnds:
         for hwnd, cls, title, _ in _windows(user32, main):
             if (cls == PIANO_ROLL_FORM_CLASS and title.startswith(PIANO_ROLL_TITLE)
                     and user32.IsWindowVisible(hwnd)):
                 return hwnd
+    # Detached Piano Roll windows (e.g. on a second monitor) are top-level
+    # TEventEditForm windows owned by FL's PID rather than children of the main form.
+    top_windows = _windows(user32)
+    if pids is None:
+        main_set = set(main_hwnds)
+        fl_pids = {pid for hwnd, cls, _, pid in top_windows
+                   if hwnd in main_set or (not main_set and cls == MAIN_FORM_CLASS)}
+    else:
+        fl_pids = set(pids)
+    if not fl_pids:
+        return None
+    for hwnd, cls, title, pid in top_windows:
+        if (cls == PIANO_ROLL_FORM_CLASS and pid in fl_pids
+                and title.startswith(PIANO_ROLL_TITLE)
+                and user32.IsWindowVisible(hwnd)):
+            return hwnd
     return None
+
+
+def mac_repeat_fallback_allowed(last_script_verified: bool = False) -> bool:
+    """May macOS press Cmd+Opt+Y ("repeat last script") when the named menu item is unavailable?
+
+    That shortcut runs whatever Piano Roll script FL ran last, so it is off by default.
+    It is allowed when the user opts in with ``FLMCP_MAC_REPEAT_FALLBACK=1`` or when the
+    caller knows ComposeWithLLM itself was the last script run (``last_script_verified``).
+    """
+    raw = (os.environ.get("FLMCP_MAC_REPEAT_FALLBACK") or "").strip().lower()
+    return raw in {"1", "true", "yes", "on"} or bool(last_script_verified)
 
 
 def _mac_piano_roll_script(
@@ -1139,10 +1167,10 @@ def run_piano_roll_script(
             return {"ok": False, "reason": "FL Studio's window was not found"}
         pids = {pid for _, pid in mains}
         deadline = time.monotonic() + wait
-        form = _find_piano_roll(user32, [hwnd for hwnd, _ in mains])
+        form = _find_piano_roll(user32, [hwnd for hwnd, _ in mains], pids=pids)
         while form is None and time.monotonic() < deadline:
             time.sleep(0.05)
-            form = _find_piano_roll(user32, [hwnd for hwnd, _ in mains])
+            form = _find_piano_roll(user32, [hwnd for hwnd, _ in mains], pids=pids)
         if form is None:
             return {"ok": False, "reason": "no piano roll is open"}
 
@@ -1166,8 +1194,13 @@ def run_piano_roll_script(
         x, y = _tools_icon_coords(user32, caption)
         lparam = ((y & 0xFFFF) << 16) | (x & 0xFFFF)
 
-        for menu in _popup_menus(user32, pids):  # a menu left open would take the keys
-            _post_keys(user32, menu, [VK_ESCAPE])
+        stale_menus = _popup_menus(user32, pids)
+        if stale_menus:
+            for menu in stale_menus:  # a menu left open would take the keys
+                _post_keys(user32, menu, [VK_ESCAPE])
+            dismiss_deadline = time.monotonic() + 0.15
+            while _popup_menus(user32, pids) & stale_menus and time.monotonic() < dismiss_deadline:
+                time.sleep(0.01)
         before = _popup_menus(user32, pids)
         user32.PostMessageW(caption, WM_MOUSEMOVE, 0, lparam)
         user32.PostMessageW(caption, WM_LBUTTONDOWN, MK_LBUTTON, lparam)
@@ -1325,7 +1358,8 @@ def piano_roll_trigger_diagnostics() -> dict[str, Any]:
         mains = [(hwnd, pid) for hwnd, cls, _, pid in windows if cls == MAIN_FORM_CLASS]
         fl_window_found = bool(mains)
         dialogs = open_dialogs()
-        form = _find_piano_roll(user32, [hwnd for hwnd, _ in mains]) if mains else None
+        pids = {pid for _, pid in mains}
+        form = _find_piano_roll(user32, [hwnd for hwnd, _ in mains], pids=pids) if mains else None
         piano_roll_visible = form is not None
         caption_found = False
         caption_width: int | None = None
@@ -1896,9 +1930,9 @@ def _fl_blocking_dialogs(
 
 
 def _default_changed_flag() -> Any:
-    from .bridge_client import BridgeClient
+    from .bridge_client import get_client
 
-    return BridgeClient().call("project.changedFlag")
+    return get_client().call("project.changedFlag")
 
 
 def _query_fl_clean_state(changed_flag_fn: Callable[[], Any] | None = None) -> tuple[str, Any]:

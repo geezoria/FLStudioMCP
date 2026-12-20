@@ -203,7 +203,7 @@ def test_record_ab_audio_truncates_and_downmixes_to_the_cap(tmp_path):
     assert ab["lufs_delta"] is None and ab["tp_delta"] is None
     # Whole page stays light: one ~100 kB clip, base64-encoded once.
     html = sc.build_console_html(sc.latest_telemetry())
-    assert len(html) < 100_000 * 4 / 3 + 120_000
+    assert len(html) < 100_000 * 4 / 3 + 130_000
     _check_html(html)
     assert _state_json(html)["ab_audio"]["after_uri"] == ab["after_uri"]
 

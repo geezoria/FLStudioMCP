@@ -867,6 +867,8 @@ def test_takes_store_serialization_fl_cleared_retry_and_no_file_uri(tmp_path):
         calls.append((method, params))
         if method in fail_methods:
             return {"ok": False, "error": "bridge offline"}
+        if method == "patterns.list":
+            return {"ok": True, "patterns": [{"index": 5, "name": "v1"}, {"index": 6, "name": "v2"}, {"index": 7, "name": "v3"}]}
         return {"ok": True}
 
     d1 = store.discard_take(t3, call_bridge=bridge)
@@ -903,6 +905,8 @@ def test_takes_store_serialization_fl_cleared_retry_and_no_file_uri(tmp_path):
         time.sleep(0.03)
         with probe_lock:
             active["n"] -= 1
+        if method == "patterns.list":
+            return {"ok": True, "patterns": [{"index": 10, "name": "a"}, {"index": 11, "name": "b"}]}
         return {"ok": True}
 
     th1 = threading.Thread(target=store.discard_take, args=(batch2["takes"][0]["take_id"],),

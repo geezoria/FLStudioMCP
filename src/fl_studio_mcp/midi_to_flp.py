@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from . import flp_builder, flp_parser, midi_io
+from .flp_writer._events import _paths_refer_to_same_file
 
 log = logging.getLogger(__name__)
 
@@ -83,6 +84,7 @@ _GM_PROGRAM_NAMES: tuple[str, ...] = (
 
 ROLE_COLORS: dict[str, str] = {
     "drums": "#F08C28",
+    "percussion": "#D87828",
     "bass": "#9858E0",
     "piano": "#4480E8",
     "keys": "#4480E8",
@@ -90,6 +92,7 @@ ROLE_COLORS: dict[str, str] = {
     "lead": "#E04040",
     "pad": "#28A898",
     "strings": "#E6C838",
+    "woodwinds": "#58C878",
     "guitar": "#48B858",
     "brass": "#E07030",
     "pluck": "#60C8A8",
@@ -99,23 +102,40 @@ ROLE_COLORS: dict[str, str] = {
 
 ROLE_STOCK_PLUGINS: dict[str, str] = {
     "drums": "FPC",
+    "percussion": "Sytrus",
     "bass": "3x Osc",
     "piano": "FLEX",
     "keys": "FLEX",
     "synth": "3x Osc",
     "lead": "3x Osc",
     "pad": "FLEX",
-    "strings": "FLEX",
+    "strings": "Sytrus",
+    "woodwinds": "Sytrus",
     "guitar": "FLEX",
-    "brass": "FLEX",
-    "pluck": "FLEX",
-    "vocal": "FLEX",
+    "brass": "Sytrus",
+    "pluck": "Sytrus",
+    "vocal": "Sytrus",
     "fx": "3x Osc",
 }
+
+_ORCHESTRAL_SYTRUS_ROLES: frozenset[str] = frozenset({
+    "strings", "brass", "woodwinds", "percussion", "pluck", "vocal",
+})
+
+_ORCHESTRAL_BUS_BY_ROLE: dict[str, str] = {
+    "strings": "Strings",
+    "brass": "Brass",
+    "woodwinds": "Woodwinds",
+    "percussion": "Percussion",
+    "drums": "Percussion",
+    "vocal": "Choir",
+}
+_ORCHESTRAL_BUS_ORDER: tuple[str, ...] = ("Strings", "Brass", "Woodwinds", "Percussion", "Choir")
 
 # Ordered (query, patch_mine_role) lookup chain for each musical role.
 _PATCH_MINE_QUERIES: dict[str, tuple[tuple[str, str | None], ...]] = {
     "drums": (("", "drums"),),
+    "percussion": (("timpani", None), ("perc", None), ("", "drums")),
     "bass": (("", "bass"), ("", "808")),
     "piano": (("piano", None), ("", "keys")),
     "keys": (("", "keys"), ("piano", None)),
@@ -123,6 +143,7 @@ _PATCH_MINE_QUERIES: dict[str, tuple[tuple[str, str | None], ...]] = {
     "lead": (("", "lead"), ("", "synth")),
     "pad": (("", "pad"),),
     "strings": (("strings", None), ("", "pad")),
+    "woodwinds": (("flute", None), ("wind", None), ("", "lead")),
     "guitar": (("guitar", None), ("", "pluck")),
     "brass": (("brass", None), ("", "lead")),
     "pluck": (("", "pluck"), ("", "keys")),
@@ -133,16 +154,21 @@ _PATCH_MINE_QUERIES: dict[str, tuple[tuple[str, str | None], ...]] = {
 _NAME_ROLE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
     (role, re.compile(pattern, re.IGNORECASE))
     for role, pattern in (
-        ("bass", r"808|\bbass(?![\s_-]?drum)|\bsub\b|reese|boobass"),
+        # Check specific orchestral woodwinds, percussion, brass, and strings BEFORE generic
+        # `bass` / `orchestr` so Contrabassoon, Orchestral Bass Drum, Bass Trombone, and
+        # Double Bass / Contrabass never misclassify!
+        ("woodwinds", r"\b(?:contrabassoons?|bassoons?|flutes?|piccolos?|oboes?|english\s+horn|clarinets?|woodwinds?|recorders?|pan\s+flute|shakuhachi|ocarina|fife|cor\s+anglais)\b"),
+        ("percussion", r"\b(?:timpani|kettledrum|taiko|tubular\s+bells?|(?:orchestral|concert|symphonic)\s+bass[\s_-]?drums?|gran\s+cassa|orchestral\s+perc\w*|concert\s+perc\w*|glockenspiel|xylophone|celesta|gong|tam[\s_-]?tam|chimes?)\b"),
+        ("brass", r"\b(?:brass|trumpets?|trombones?|tuba|french\s+horns?|horns?|sax\w*)\b"),
+        ("strings", r"\b(?:double[\s_-]+bass|contra[\s_-]?bass|string[\s_-]+bass|upright[\s_-]+bass)\b|string|violin|viola|cello|orchestr"),
+        ("pluck", r"pluck|marimba|vibra|\bharps?\b|kalimba|\bbells?\b|mallet|\barp\b|pizz"),
+        ("bass", r"808|\bbass\b(?![\s_-]?drum)|\bsub\b|reese|boobass"),
         ("piano", r"piano|rhodes|wurli|\be-?piano\b|\bepiano\b|clav|harpsichord|fl keys"),
         ("keys", r"\bkeys?\b|\borgan\b|\be\.?p\b|accordion"),
         ("guitar", r"guitar|\bgtr\b|acoustic\s+gtr|electric\s+gtr"),
-        ("strings", r"string|violin|viola|cello|contrabass|orchestr"),
-        ("brass", r"brass|trumpet|trombone|tuba|\bhorns?\b|\bsax"),
         ("pad", r"\bpads?\b|atmos|ambien|drone|swell|texture"),
-        ("pluck", r"pluck|marimba|vibra|kalimba|\bharps?\b|\bbells?\b|mallet|\barp\b|pizz"),
-        ("vocal", r"vocal|\bvox\b|voice|choir|acap"),
-        ("lead", r"\blead\b|melody|hook|\bsolo\b|flute|whistle|oboe|clarinet"),
+        ("vocal", r"vocal|\bvox\b|voice|choir|acap|soprano|alto|tenor|baritone"),
+        ("lead", r"\blead\b|melody|hook|\bsolo\b|whistle"),
         ("drums", r"drum|kick|\bkik\b|snare|\bsnr\b|\bclaps?\b|hi[\s_-]?hat|hihat|\bhats?\b|\bperc|\bcymbals?\b|\btoms?\b|\bfpc\b|\bkit\b"),
         ("fx", r"\bfx\b|\bsfx\b|riser|sweep|impact|noise|whoosh|sound\s*effect"),
         ("synth", r"synth|\bsaw\b|square|\bosc\b|polysynth"),
@@ -154,6 +180,35 @@ _DEFAULT_INSERT_NAME_RE = re.compile(r"^(?:insert\s+\d+|current)$", re.IGNORECAS
 _FL_TS_DENOMINATORS = (2, 4, 8, 16)
 _FL_MARKER_DENOMINATORS = (1, 2, 4, 8, 16, 32)
 _MAX_MIXER_INSERT = 125
+_MAX_MIXER_INSERT_DYNAMIC = 500
+_FL_CHAN_VOL_UNITY = 10000.0 / 12800.0  # 0.78125 = 0 dB default FL channel rack volume
+
+_VOICE_INSTRUMENT_TOKENS: tuple[tuple[re.Pattern[str], tuple[str, ...]], ...] = tuple(
+    (re.compile(rx, re.IGNORECASE), hints)
+    for rx, hints in (
+        (r"violin", ("violin", "string")),
+        (r"viola", ("violin", "cello", "string")),
+        (r"cello", ("cello", "string")),
+        (r"\b(?:double[\s_-]+bass|contra[\s_-]?bass|upright[\s_-]+bass)\b", ("cello", "string", "bass")),
+        (r"bassoon|contrabassoon", ("bassoon", "wind", "flute")),
+        (r"piccolo|flute|recorder", ("flute", "pan flute", "wind")),
+        (r"oboe|english\s+horn|clarinet", ("flute", "wind", "pan flute")),
+        (r"trumpet", ("trumpet", "brass")),
+        (r"french\s+horn|\bhorn", ("brass", "synhornz", "horn")),
+        (r"trombone|tuba", ("brass", "trumpet", "horn")),
+        (r"timpani|kettledrum", ("timpani", "percussion")),
+        (r"harp", ("harp", "pluck", "mallet")),
+        (r"celesta|glockenspiel|bell", ("celesta", "glocken", "bell")),
+        (r"marimba|xylophone|vibra", ("marimba", "mallet", "pluck")),
+        (r"choir|vocal|vox|voice", ("choir", "pad", "string")),
+        (r"organ", ("organ", "hammond", "drawbar")),
+    )
+)
+
+
+def bpm_to_fl_tempo_auto(bpm: float) -> float:
+    """Convert BPM to FL Studio's verified `ev 227` (`target={'kind': 'tempo'}`) normalized 0..1 value."""
+    return max(0.0, min(1.0, (float(bpm) - 10.0) / 512.0))
 
 
 def gm_program_name(program: int | None) -> str | None:
@@ -178,7 +233,13 @@ def role_from_gm_program(program: int | None) -> str | None:
         return "guitar"
     if 32 <= p <= 39:
         return "bass"
-    if 40 <= p <= 51:
+    if 40 <= p <= 45:
+        return "strings"
+    if p == 46:
+        return "pluck"
+    if p == 47:
+        return "percussion"
+    if 48 <= p <= 51:
         return "strings"
     if 52 <= p <= 54:
         return "vocal"
@@ -187,7 +248,7 @@ def role_from_gm_program(program: int | None) -> str | None:
     if 56 <= p <= 63:
         return "brass"
     if 64 <= p <= 79:
-        return "lead"
+        return "woodwinds"
     if 80 <= p <= 87:
         return "lead"
     if 88 <= p <= 95:
@@ -197,7 +258,7 @@ def role_from_gm_program(program: int | None) -> str | None:
     if 104 <= p <= 111:
         return "pluck"
     if 112 <= p <= 119:
-        return "drums"
+        return "percussion"
     return "fx"
 
 
@@ -271,11 +332,15 @@ def _split_voices(parsed: dict[str, Any], *, split_by_channel: bool) -> list[dic
         t_name = (track.get("name") or "").strip()
         ch_progs: dict[int, int] = dict(track.get("channel_programs") or {})
         channels: list[int] = list(track.get("channels") or [])
+        track_ccs: list[dict[str, Any]] = list(track.get("control_changes") or [])
 
         if split_by_channel and len(channels) > 1:
             by_ch: dict[int, list[dict[str, Any]]] = defaultdict(list)
             for n in notes:
                 by_ch[int(n["channel"])].append(n)
+            cc_by_ch: dict[int, list[dict[str, Any]]] = defaultdict(list)
+            for cc in track_ccs:
+                cc_by_ch[int(cc["channel"])].append(cc)
             for midi_ch in sorted(by_ch):
                 ch_notes = by_ch[midi_ch]
                 is_drum = midi_ch == 9
@@ -296,6 +361,7 @@ def _split_voices(parsed: dict[str, Any], *, split_by_channel: bool) -> list[dic
                     "program": prog,
                     "is_drum": is_drum,
                     "notes": ch_notes,
+                    "control_changes": cc_by_ch.get(midi_ch, []),
                 })
         else:
             is_drum = bool(track.get("is_drum"))
@@ -316,6 +382,7 @@ def _split_voices(parsed: dict[str, Any], *, split_by_channel: bool) -> list[dic
                 "program": prog,
                 "is_drum": is_drum,
                 "notes": notes,
+                "control_changes": track_ccs,
             })
 
     return voices
@@ -396,13 +463,16 @@ def _build_timeline_markers(
         bar_0 = float(m_ev["bar"] if m_ev is not None else t_ev["bar"])  # type: ignore[index]
 
         if tick == 0:
+            # Header ev 17 / ev 18 already encodes (ts_num, ts_den) with clock-scaled FLhd.ppq;
+            # emitting a redundant bar-0 ev 34=16 marker slows FL Studio 2026 down 4x on /16 meters.
             marker: dict[str, Any] = {
                 "name": f"Start ({round(initial_bpm, 2):g} BPM, {ts_num}/{ts_den})",
                 "position_ticks": 0,
                 "bar": 1.0,
-                "numerator": ts_num,
-                "denominator": ts_den,
             }
+            if ts_den != 16:
+                marker["numerator"] = ts_num
+                marker["denominator"] = ts_den
             markers.append(marker)
             continue
 
@@ -426,6 +496,152 @@ def _build_timeline_markers(
     return markers
 
 
+def _select_factory_graft_for_voice(
+    voice: dict[str, Any],
+    *,
+    role: str,
+    stock_plugin: str,
+    target_version: tuple[int, ...] | None,
+    allow_version_bump: bool,
+    used_paths: set[str],
+) -> dict[str, Any] | None:
+    """Pick a distinct, instrument-matched FL factory generator graft without dumping everything on bare System/FLEX.fst."""
+    from . import factory_patches
+
+    label_hay = f"{voice.get('name') or ''} {gm_program_name(voice.get('program')) or ''}".strip()
+    extra_hints: list[str] = []
+    for rx, hints in _VOICE_INSTRUMENT_TOKENS:
+        if rx.search(label_hay):
+            for h in hints:
+                if h not in extra_hints:
+                    extra_hints.append(h)
+
+    if role in _ORCHESTRAL_SYTRUS_ROLES or stock_plugin == "Sytrus":
+        queries: list[str] = [*extra_hints, role]
+        if role == "woodwinds":
+            queries.extend(("flute", "wind"))
+        elif role == "percussion":
+            queries.extend(("timpani", "percussion", "mallet"))
+        elif role == "strings":
+            queries.extend(("cello", "violin", "string"))
+        elif role == "brass":
+            queries.extend(("brass", "trumpet"))
+        elif role == "pluck":
+            queries.extend(("harp", "pluck", "mallet"))
+        elif role == "vocal":
+            queries.extend(("choir", "pad"))
+
+        tv_candidates: list[tuple[int, ...] | None] = [target_version]
+        if allow_version_bump and target_version != (26, 99, 99):
+            tv_candidates.append((26, 99, 99))
+
+        seen_q: set[str] = set()
+        candidates: list[Path] = []
+        for q in queries:
+            q_low = q.casefold()
+            if q_low in seen_q:
+                continue
+            seen_q.add(q_low)
+            for row in factory_patches.list_factory_presets("Sytrus", character=q, limit=12):
+                raw_p = str(row.get("path") or "")
+                if not raw_p or flp_builder._is_generic_init_fst_path(raw_p, "Sytrus"):
+                    continue
+                pth = Path(raw_p)
+                if pth not in candidates:
+                    candidates.append(pth)
+
+        # Prefer distinct presets not yet used by sibling sections in this compilation.
+        ordered = [p for p in candidates if str(p).casefold() not in used_paths] + [
+            p for p in candidates if str(p).casefold() in used_paths
+        ]
+        for cand in ordered[:16]:
+            if not cand.is_file():
+                continue
+            for tv in tv_candidates:
+                graft = factory_patches._extract_valid_graft(
+                    cand,
+                    target_version=tv,
+                    compact_plugin="sytrus",
+                )
+                if graft is not None:
+                    used_paths.add(str(cand).casefold())
+                    return graft
+
+    # Standard factory lookup for stock plugin (preserves FPC / 3x Osc / FLEX behavior).
+    char_query = extra_hints[0] if extra_hints and role in _ORCHESTRAL_SYTRUS_ROLES else role
+    fg = factory_patches.load_factory_generator_graft(
+        stock_plugin,
+        role=role,
+        character=char_query,
+        target_version=target_version,
+    )
+    if fg is None and stock_plugin == "Sytrus":
+        fg = factory_patches.load_factory_generator_graft(
+            "FLEX",
+            role=role,
+            character=role,
+            target_version=target_version,
+        )
+    if fg is not None and fg.get("source_path"):
+        used_paths.add(str(fg["source_path"]).casefold())
+    return fg
+
+
+def _build_tempo_automation_points(
+    tempo_map: list[dict[str, Any]],
+    *,
+    midi_ppq: int,
+    song_end_quarters: float,
+) -> list[dict[str, Any]]:
+    """Build hold-segmented `ev 234` points for FL Studio's `target={'kind': 'tempo'}` link."""
+    ordered = sorted(tempo_map, key=lambda e: int(e["tick"]))
+    points: list[dict[str, Any]] = []
+    for entry in ordered:
+        pos_q = max(0.0, float(entry["tick"]) / float(midi_ppq))
+        val = round(bpm_to_fl_tempo_auto(float(entry["bpm"])), 6)
+        if not points:
+            if pos_q > 0.0:
+                points.append({"position_beats": 0.0, "value": val, "mode": "hold"})
+            points.append({"position_beats": pos_q, "value": val, "mode": "hold"})
+        else:
+            if pos_q <= points[-1]["position_beats"]:
+                points[-1]["value"] = val
+            else:
+                points.append({"position_beats": pos_q, "value": val, "mode": "hold"})
+    end_q = max(song_end_quarters, points[-1]["position_beats"] + 1.0)
+    if end_q > points[-1]["position_beats"]:
+        points.append({"position_beats": round(end_q, 6), "value": points[-1]["value"], "mode": "hold"})
+    return points
+
+
+def _build_cc_automation_points(
+    cc_events: list[dict[str, Any]],
+    *,
+    midi_ppq: int,
+    clip_end_quarters: float,
+    value_scale: float = 1.0,
+    default_start_val: float | None = None,
+) -> list[dict[str, Any]]:
+    """Build monotonic `ev 234` automation points from MIDI CC events (`0..127`)."""
+    collapsed: dict[int, int] = {}
+    for ev in cc_events:
+        collapsed[int(ev["tick"])] = max(0, min(127, int(ev["value"])))
+    if not collapsed:
+        return []
+    points: list[dict[str, Any]] = []
+    for tick in sorted(collapsed):
+        pos_q = max(0.0, float(tick) / float(midi_ppq))
+        val = round(max(0.0, min(1.0, (collapsed[tick] / 127.0) * value_scale)), 6)
+        if not points and pos_q > 0.0:
+            start_v = val if default_start_val is None else round(max(0.0, min(1.0, default_start_val)), 6)
+            points.append({"position_beats": 0.0, "value": start_v, "mode": "single_curve"})
+        points.append({"position_beats": round(pos_q, 6), "value": val, "mode": "single_curve"})
+    end_q = max(clip_end_quarters, points[-1]["position_beats"] + 0.25)
+    if end_q > points[-1]["position_beats"]:
+        points.append({"position_beats": round(end_q, 6), "value": points[-1]["value"], "mode": "single_curve"})
+    return points
+
+
 def compile_midi_to_flp(
     midi_path: str | Path,
     output_path: str | Path,
@@ -435,6 +651,10 @@ def compile_midi_to_flp(
     auto_graft_factory: bool = True,
     split_by_channel: bool = True,
     assign_mixer_tracks: bool = True,
+    automate_tempo: bool = False,
+    automate_cc: bool = True,
+    emit_expression_clips: bool = False,
+    orchestral_buses: bool = False,
     overwrite: bool = False,
     dry_run: bool = False,
 ) -> dict[str, Any]:
@@ -442,11 +662,16 @@ def compile_midi_to_flp(
 
     Splits populated tracks (and optionally multi-channel tracks) into separate
     Channel Rack instruments, dedicated Patterns (`1..N`), dedicated Playlist lanes,
-    role-coded colors, sequential Mixer inserts, tempo/time-signature markers, and
-    explicit project `time_sig_num`/`time_sig_den`. When `auto_graft_factory=True`
-    (default) and Patch Mine does not supply a patch, grafts installed FL Studio
-    factory `.fst` states for stock generators so the compiled project plays audibly
-    right out of the box. Never overwrites `source_path`.
+    role-coded colors, sequential Mixer inserts with headroom gain staging (`-6 dB`
+    for ensemble/orchestral scores), tempo/time-signature markers, and explicit project
+    `time_sig_num`/`time_sig_den` respecting FL Studio's `ev 18` binary clock law.
+    When `automate_tempo=True` and the MIDI has mid-song tempo changes, compiles a
+    real linked `ev 227` (`target={"kind": "tempo"}`) + `ev 234` automation clip.
+    When `automate_cc=True`, compiles MIDI CC7 (Volume) events into linked
+    `channel_volume` automation clips and reports extracted CC1/CC11 counts.
+    When `orchestral_buses=True`, routes orchestral families (`Strings`, `Brass`,
+    `Woodwinds`, `Percussion`, `Choir`) into dedicated section buses routed to Master.
+    Never overwrites `source_path`.
     """
     midi_file = Path(midi_path).expanduser().resolve()
     out_file = Path(output_path).expanduser().resolve()
@@ -462,17 +687,21 @@ def compile_midi_to_flp(
     target_version: tuple[int, ...] | None = (
         flp_builder.default_target_version() if source_path is None else None
     )
+    max_mixer_insert = _MAX_MIXER_INSERT_DYNAMIC
+    src_existing_inserts: int | None = None
+    insert_limit = max_mixer_insert
 
     if source_path is not None:
         src_file = Path(source_path).expanduser().resolve()
         if not src_file.is_file():
             raise ValueError(f"source_path not found: {src_file}")
-        if src_file == out_file:
+        if _paths_refer_to_same_file(src_file, out_file):
             raise ValueError("Refusing to overwrite source_path in place; choose a distinct output_path")
         base_info = flp_parser.inspect_flp(src_file)
         if not base_info.get("ok"):
             raise ValueError(f"source_path could not be parsed as an FLP: {base_info.get('error')}")
-        fl_ppq = int(base_info.get("ppq") or fl_ppq)
+        src_raw = flp_builder._read_flp_bytes(src_file)
+        fl_ppq = max(1, int(round(flp_builder.effective_quarter_ppq(src_raw))))
         base_ch_offset = max((int(c["index"]) for c in base_info.get("channels") or []), default=-1) + 1
         base_pat_offset = max((int(p["index"]) for p in base_info.get("patterns") or []), default=0)
         arr0 = (base_info.get("arrangements") or [{}])[0]
@@ -486,18 +715,33 @@ def compile_midi_to_flp(
         )
         base_lane_offset = max(max_clip_lane, max_named_lane)
 
+        ver_str = base_info.get("fl_version") or ""
+        nums = tuple(int(v) for v in re.findall(r"\d+", ver_str)[:3])
+        if nums:
+            target_version = nums
+        base_mixer_list = base_info.get("mixer_tracks") or []
+        is_dynamic_src = (target_version is not None and target_version >= (25, 0)) or len(base_mixer_list) > 127
+        max_mixer_insert = _MAX_MIXER_INSERT_DYNAMIC if is_dynamic_src else _MAX_MIXER_INSERT
+        if len(base_mixer_list) >= 3:
+            # Master (0) + inserts (1..N) + trailing hidden Current (N+1) -> valid inserts are 1..N.
+            src_existing_inserts = len(base_mixer_list) - 2
+        elif len(base_mixer_list) == 2:
+            src_existing_inserts = 1
+        else:
+            src_existing_inserts = 0
+        insert_limit = min(max_mixer_insert, src_existing_inserts)
+
         occupied_inserts: set[int] = {
             int(c["mixer_track"])
             for c in base_info.get("channels") or []
-            if isinstance(c.get("mixer_track"), int) and 1 <= int(c["mixer_track"]) <= _MAX_MIXER_INSERT
+            if isinstance(c.get("mixer_track"), int) and 1 <= int(c["mixer_track"]) <= insert_limit
         }
-        base_mixer_list = base_info.get("mixer_tracks") or []
         hidden_current = len(base_mixer_list) - 1 if len(base_mixer_list) >= 3 else -1
         for mt in base_mixer_list:
             mt_idx = mt.get("index")
             if not isinstance(mt_idx, int) or isinstance(mt_idx, bool):
                 continue
-            if mt_idx <= 0 or mt_idx == hidden_current or mt_idx > _MAX_MIXER_INSERT:
+            if mt_idx <= 0 or mt_idx == hidden_current or mt_idx > insert_limit:
                 continue
             mt_name = (mt.get("name") or "").strip()
             has_custom_name = bool(mt_name) and not _DEFAULT_INSERT_NAME_RE.match(mt_name)
@@ -507,7 +751,7 @@ def compile_midi_to_flp(
         try:
             from . import flp_routing
 
-            routing_info = flp_routing.decode_mixer_routing(src_file.read_bytes())
+            routing_info = flp_routing.decode_mixer_routing(src_raw)
             r_track_count = int(routing_info.get("track_count") or 0)
             r_hidden = r_track_count - 1 if r_track_count >= 3 else -1
             for route in routing_info.get("routes") or []:
@@ -517,17 +761,13 @@ def compile_midi_to_flp(
                     r_dst == 0 and route.get("level") is None and not route.get("sidechain")
                 )
                 if not is_default_master:
-                    if 1 <= r_src <= _MAX_MIXER_INSERT and r_src != r_hidden:
+                    if 1 <= r_src <= insert_limit and r_src != r_hidden:
                         occupied_inserts.add(r_src)
-                    if 1 <= r_dst <= _MAX_MIXER_INSERT and r_dst != r_hidden:
+                    if 1 <= r_dst <= insert_limit and r_dst != r_hidden:
                         occupied_inserts.add(r_dst)
         except (ValueError, OSError):
             pass
         base_mixer_offset = max(occupied_inserts, default=0)
-        ver_str = base_info.get("fl_version") or ""
-        nums = tuple(int(v) for v in re.findall(r"\d+", ver_str)[:3])
-        if nums:
-            target_version = nums
 
     parsed = midi_io.read_midi_multitrack(midi_file)
     voices = _split_voices(parsed, split_by_channel=split_by_channel)
@@ -535,6 +775,45 @@ def compile_midi_to_flp(
         raise ValueError(f"MIDI file contains no notes to compile: {midi_file}")
 
     warnings: list[str] = []
+
+    # Preflight available pattern IDs (1..999) and playlist lanes (1..max_playlist_lanes) BEFORE mutating anything.
+    max_playlist_lanes = (
+        199
+        if (src_file is not None and target_version is not None and target_version < (12, 9, 1))
+        else 500
+    )
+    avail_patterns = max(0, 999 - base_pat_offset)
+    avail_lanes = max(0, max_playlist_lanes - base_lane_offset)
+    voice_capacity = min(avail_patterns, avail_lanes)
+    if voice_capacity <= 0:
+        reasons: list[str] = []
+        if avail_patterns <= 0:
+            reasons.append(f"no free patterns remain (base_pat_offset={base_pat_offset}, max 999)")
+        if avail_lanes <= 0:
+            reasons.append(
+                f"no free Playlist lanes remain (base_lane_offset={base_lane_offset}, max {max_playlist_lanes})"
+            )
+        raise ValueError(
+            f"Cannot compile {len(voices)} MIDI voice(s) into project: {'; '.join(reasons)}"
+        )
+
+    omitted_voices: list[dict[str, Any]] = []
+    if len(voices) > voice_capacity:
+        reason_msg = (
+            f"FL Studio supports at most 999 patterns (base_pat_offset={base_pat_offset})"
+            if avail_patterns <= avail_lanes
+            else f"FL Studio supports at most {max_playlist_lanes} Playlist lanes (base_lane_offset={base_lane_offset})"
+        )
+        for dropped in voices[voice_capacity:]:
+            omitted_voices.append({
+                "name": dropped["name"],
+                "source_track_index": dropped["source_track_index"],
+                "midi_channels": dropped["midi_channels"],
+                "note_count": len(dropped["notes"]),
+                "reason": reason_msg,
+            })
+            warnings.append(f"Skipping voice {dropped['name']!r}: {reason_msg}")
+        voices = voices[:voice_capacity]
     midi_ppq = int(parsed["ppq"])
     tick_scale = fl_ppq / float(midi_ppq)
 
@@ -553,6 +832,15 @@ def compile_midi_to_flp(
 
     init_ticks_per_bar = fl_ppq * ts_num * 4.0 / ts_den
 
+    # Headroom staging: -6 dB per track for 3-8 voice scores, gently deeper (-6..-8 dB) for 9-14+ tracks
+    # so orchestral/multitrack MIDI builds preview cleanly below 0 dBFS without clipping.
+    n_voices = len(voices)
+    if n_voices >= 3:
+        extra_trim = min(2.0, max(0.0, (n_voices - 8) * 0.35))
+        headroom_db = round(-6.0 - extra_trim, 2)
+    else:
+        headroom_db = -3.0
+
     channel_specs: list[dict[str, Any]] = []
     channel_summaries: list[dict[str, Any]] = []
     pattern_specs: list[dict[str, Any]] = []
@@ -561,20 +849,23 @@ def compile_midi_to_flp(
     placement_summaries: list[dict[str, Any]] = []
     track_names: dict[str, str] = {}
     mixer_tracks: dict[str, str] = {"0": "Master"} if assign_mixer_tracks else {}
+    mixer_tracks_spec: dict[str, Any] = {"0": "Master"} if (src_file is None and assign_mixer_tracks) else {}
     patch_mine_matches: list[dict[str, Any]] = []
+    used_factory_paths: set[str] = set()
     logged_no_index = False
     warned_mixer_limit = False
+    max_song_end_tick = 0
+    highest_lane_used = base_lane_offset
+    highest_mixer_used = base_mixer_offset
+
+    # Track per-voice metadata for CC automation and optional orchestral section buses.
+    voice_compiled_meta: list[dict[str, Any]] = []
 
     for i, voice in enumerate(voices):
         ch_idx = base_ch_offset + i
         pat_idx = base_pat_offset + 1 + i
         lane_idx = base_lane_offset + 1 + i
-        if pat_idx > 999:
-            warnings.append(f"Skipping voice {voice['name']!r}: FL Studio supports at most 999 patterns")
-            break
-        if lane_idx > 500:
-            warnings.append(f"Skipping voice {voice['name']!r}: FL Studio supports at most 500 Playlist lanes")
-            break
+        highest_lane_used = max(highest_lane_used, lane_idx)
 
         role = infer_midi_track_role(
             name=voice["name"],
@@ -588,15 +879,20 @@ def compile_midi_to_flp(
         mixer_overflow = False
         if assign_mixer_tracks:
             cand_mixer = base_mixer_offset + 1 + i
-            if cand_mixer <= _MAX_MIXER_INSERT:
+            if 1 <= cand_mixer <= insert_limit:
                 mixer_track: int | None = cand_mixer
                 mixer_tracks[str(mixer_track)] = voice["name"]
+                mixer_tracks_spec[str(mixer_track)] = {
+                    "name": voice["name"],
+                    "volume_db": headroom_db,
+                }
+                highest_mixer_used = max(highest_mixer_used, mixer_track)
             else:
                 mixer_track = None
                 mixer_overflow = True
                 if not warned_mixer_limit:
                     warnings.append(
-                        f"No free Mixer inserts remain past insert {_MAX_MIXER_INSERT}; "
+                        f"No free Mixer inserts remain past insert {insert_limit}; "
                         "leaving remaining voices unrouted (mixer_track=None)."
                     )
                     warned_mixer_limit = True
@@ -645,7 +941,7 @@ def compile_midi_to_flp(
                     if auto_graft_factory:
                         warnings.append(
                             "Patch Mine index not found; trying installed FL Studio factory presets "
-                            "for stock generators (FPC / 3x Osc / FLEX)."
+                            "for stock generators (FPC / 3x Osc / Sytrus / FLEX)."
                         )
                     else:
                         warnings.append(
@@ -655,13 +951,13 @@ def compile_midi_to_flp(
                     logged_no_index = True
 
         if ch_spec is None and auto_graft_factory:
-            from . import factory_patches
-
-            fg = factory_patches.load_factory_generator_graft(
-                stock_plugin,
+            fg = _select_factory_graft_for_voice(
+                voice,
                 role=role,
-                character=role,
+                stock_plugin=stock_plugin,
                 target_version=target_version,
+                allow_version_bump=(src_file is None),
+                used_paths=used_factory_paths,
             )
             if fg is not None:
                 factory_grafted = True
@@ -728,6 +1024,8 @@ def compile_midi_to_flp(
             "notes": fl_notes,
         })
         clip_len_ticks = max(fl_ppq, max_end_tick)
+        if clip_len_ticks > max_song_end_tick:
+            max_song_end_tick = clip_len_ticks
         placements.append({
             "pattern": pat_idx,
             "track": lane_idx,
@@ -735,6 +1033,17 @@ def compile_midi_to_flp(
             "length_ticks": clip_len_ticks,
         })
         track_names[str(lane_idx)] = voice["name"]
+
+        voice_ccs = list(voice.get("control_changes") or [])
+        voice_compiled_meta.append({
+            "channel_index": ch_idx,
+            "name": voice["name"],
+            "role": role,
+            "color": color,
+            "mixer_track": mixer_track,
+            "clip_len_ticks": clip_len_ticks,
+            "control_changes": voice_ccs,
+        })
 
         channel_summaries.append({
             "index": ch_idx,
@@ -766,6 +1075,203 @@ def compile_midi_to_flp(
             "length_bars": round(max_end_bar if max_end_bar > 0 else clip_len_ticks / init_ticks_per_bar, 4),
         })
 
+    # Optional orchestral section buses (Strings, Brass, Woodwinds, Percussion, Choir -> Master).
+    mixer_routes: list[dict[str, Any]] | None = None
+    bus_summary: dict[str, dict[str, Any]] = {}
+    if orchestral_buses and assign_mixer_tracks:
+        grouped_members: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for vm in voice_compiled_meta:
+            mt = vm.get("mixer_track")
+            bus_name = _ORCHESTRAL_BUS_BY_ROLE.get(vm["role"])
+            if mt is not None and bus_name is not None:
+                grouped_members[bus_name].append(vm)
+        if grouped_members:
+            routes_out: list[dict[str, Any]] = []
+            bus_limit = insert_limit
+            next_bus = highest_mixer_used + 1
+            for bus_name in _ORCHESTRAL_BUS_ORDER:
+                members = grouped_members.get(bus_name)
+                if not members:
+                    continue
+                if next_bus > bus_limit:
+                    warnings.append(
+                        f"No free Mixer insert for orchestral bus '{bus_name}' past insert {bus_limit}."
+                    )
+                    break
+                bus_idx = next_bus
+                next_bus += 1
+                highest_mixer_used = max(highest_mixer_used, bus_idx)
+                bus_label = f"{bus_name} Bus"
+                mixer_tracks[str(bus_idx)] = bus_label
+                mixer_tracks_spec[str(bus_idx)] = {"name": bus_label, "volume_db": 0.0}
+                member_tracks: list[int] = []
+                for vm in members:
+                    m_mt = int(vm["mixer_track"])
+                    member_tracks.append(m_mt)
+                    routes_out.append({"src": m_mt, "dst": 0, "enabled": False})
+                    routes_out.append({"src": m_mt, "dst": bus_idx, "enabled": True, "level": 0.8})
+                routes_out.append({"src": bus_idx, "dst": 0, "enabled": True, "level": 0.8})
+                bus_summary[bus_name] = {
+                    "mixer_track": bus_idx,
+                    "name": bus_label,
+                    "member_tracks": member_tracks,
+                    "member_names": [vm["name"] for vm in members],
+                }
+            if routes_out:
+                mixer_routes = routes_out
+
+    # Compile MIDI CC7 (channel_volume) automation clips & report CC1/CC11 counts.
+    cc_summary: dict[str, Any] = {
+        "cc1_count": 0,
+        "cc7_count": 0,
+        "cc11_count": 0,
+        "cc7_clips": [],
+        "expression_clips": [],
+    }
+    next_extra_lane = highest_lane_used + 1
+
+    for vm in voice_compiled_meta:
+        ccs = vm["control_changes"]
+        if not ccs:
+            continue
+        cc1_evs = [c for c in ccs if c["controller"] == 1]
+        cc7_evs = [c for c in ccs if c["controller"] == 7]
+        cc11_evs = [c for c in ccs if c["controller"] == 11]
+        cc_summary["cc1_count"] += len(cc1_evs)
+        cc_summary["cc7_count"] += len(cc7_evs)
+        cc_summary["cc11_count"] += len(cc11_evs)
+        clip_end_q = max(1.0, vm["clip_len_ticks"] / float(fl_ppq))
+
+        if automate_cc and cc7_evs and next_extra_lane <= max_playlist_lanes:
+            pts = _build_cc_automation_points(
+                cc7_evs,
+                midi_ppq=midi_ppq,
+                clip_end_quarters=clip_end_q,
+                value_scale=_FL_CHAN_VOL_UNITY,
+                default_start_val=_FL_CHAN_VOL_UNITY,
+            )
+            if pts:
+                auto_ch = base_ch_offset + len(channel_specs)
+                auto_lane = next_extra_lane
+                next_extra_lane += 1
+                auto_len_ticks = max(fl_ppq, int(round(pts[-1]["position_beats"] * fl_ppq)))
+                clip_name = f"{vm['name']} Volume (CC7)"
+                channel_specs.append({
+                    "name": clip_name,
+                    "kind": "automation_clip",
+                    "points": pts,
+                    "target": {"kind": "channel_volume", "channel": vm["channel_index"]},
+                    "color": vm["color"],
+                })
+                placements.append({
+                    "channel": auto_ch,
+                    "track": auto_lane,
+                    "position_ticks": 0,
+                    "length_ticks": auto_len_ticks,
+                })
+                track_names[str(auto_lane)] = clip_name
+                cc_summary["cc7_clips"].append({
+                    "channel_index": auto_ch,
+                    "target_channel": vm["channel_index"],
+                    "track_name": vm["name"],
+                    "playlist_track": auto_lane,
+                    "point_count": len(pts),
+                })
+
+        if cc1_evs or cc11_evs:
+            if emit_expression_clips:
+                for cc_num, label, evs in ((1, "Mod Wheel (CC1)", cc1_evs), (11, "Expression (CC11)", cc11_evs)):
+                    if not evs or next_extra_lane > max_playlist_lanes:
+                        continue
+                    pts = _build_cc_automation_points(
+                        evs,
+                        midi_ppq=midi_ppq,
+                        clip_end_quarters=clip_end_q,
+                        value_scale=1.0,
+                    )
+                    if pts:
+                        auto_ch = base_ch_offset + len(channel_specs)
+                        auto_lane = next_extra_lane
+                        next_extra_lane += 1
+                        auto_len_ticks = max(fl_ppq, int(round(pts[-1]["position_beats"] * fl_ppq)))
+                        clip_name = f"{vm['name']} {label}"
+                        channel_specs.append({
+                            "name": clip_name,
+                            "kind": "automation_clip",
+                            "points": pts,
+                            "color": vm["color"],
+                        })
+                        placements.append({
+                            "channel": auto_ch,
+                            "track": auto_lane,
+                            "position_ticks": 0,
+                            "length_ticks": auto_len_ticks,
+                        })
+                        track_names[str(auto_lane)] = clip_name
+                        cc_summary["expression_clips"].append({
+                            "channel_index": auto_ch,
+                            "controller": cc_num,
+                            "track_name": vm["name"],
+                            "playlist_track": auto_lane,
+                            "point_count": len(pts),
+                            "linked": False,
+                        })
+            else:
+                parts: list[str] = []
+                if cc1_evs:
+                    parts.append(f"{len(cc1_evs)} CC1 (Mod Wheel)")
+                if cc11_evs:
+                    parts.append(f"{len(cc11_evs)} CC11 (Expression)")
+                warnings.append(
+                    f"Track '{vm['name']}' contains {' and '.join(parts)} MIDI events; CC1/CC11 are "
+                    "VST-specific and not automatically linked to a native FL parameter "
+                    "(pass emit_expression_clips=True to create unlinked automation clips)."
+                )
+
+    # Compile real linked `ev 227` (`target={'kind': 'tempo'}`) + `ev 234` automation clip for mid-song tempo changes.
+    tempo_automation: dict[str, Any] | None = None
+    distinct_tempos = []
+    for entry in parsed["tempo_map"]:
+        b_val = max(10.0, min(999.0, float(entry["bpm"])))
+        if not distinct_tempos or not math.isclose(distinct_tempos[-1], b_val, abs_tol=1e-3):
+            distinct_tempos.append(b_val)
+    if automate_tempo and len(distinct_tempos) > 1 and next_extra_lane <= max_playlist_lanes:
+        song_end_q = max(1.0, max_song_end_tick / float(fl_ppq))
+        tempo_pts = _build_tempo_automation_points(
+            parsed["tempo_map"],
+            midi_ppq=midi_ppq,
+            song_end_quarters=song_end_q,
+        )
+        tempo_ch = base_ch_offset + len(channel_specs)
+        tempo_lane = next_extra_lane
+        next_extra_lane += 1
+        tempo_len_ticks = max(fl_ppq, int(round(tempo_pts[-1]["position_beats"] * fl_ppq)))
+        channel_specs.append({
+            "name": "Tempo Automation",
+            "kind": "automation_clip",
+            "points": tempo_pts,
+            "target": {"kind": "tempo"},
+            "color": "#E04040",
+        })
+        placements.append({
+            "channel": tempo_ch,
+            "track": tempo_lane,
+            "position_ticks": 0,
+            "length_ticks": tempo_len_ticks,
+        })
+        track_names[str(tempo_lane)] = "Tempo Automation"
+        tempo_automation = {
+            "enabled": True,
+            "channel_index": tempo_ch,
+            "playlist_track": tempo_lane,
+            "point_count": len(tempo_pts),
+            "length_ticks": tempo_len_ticks,
+            "changes": [
+                {"tick": int(e["tick"]), "bar": round(float(e["bar"]) + 1.0, 4), "bpm": round(float(e["bpm"]), 3)}
+                for e in parsed["tempo_map"]
+            ],
+        }
+
     markers = _build_timeline_markers(
         parsed["tempo_map"],
         parsed["time_signature_map"],
@@ -781,6 +1287,10 @@ def compile_midi_to_flp(
         for m in markers
     ]
 
+    effective_mixer_tracks: dict[str, Any] | None = None
+    if assign_mixer_tracks and mixer_tracks_spec:
+        effective_mixer_tracks = mixer_tracks_spec
+
     build_res = flp_builder.build_flp(
         out_file,
         source_path=src_file,
@@ -792,13 +1302,15 @@ def compile_midi_to_flp(
         placements=placements,
         markers=builder_markers,
         track_names=track_names,
-        mixer_tracks=mixer_tracks if (src_file is None and assign_mixer_tracks) else None,
+        mixer_tracks=effective_mixer_tracks,
+        mixer_routes=mixer_routes,
         beats_per_bar=None,
         time_sig_num=ts_num,
         time_sig_den=ts_den,
         overwrite=overwrite,
         dry_run=dry_run,
         auto_graft_factory=False,
+        spare_mixer_inserts=8,
     )
 
     return {
@@ -809,6 +1321,7 @@ def compile_midi_to_flp(
         "output_path": build_res["output_path"],
         "tempo": initial_bpm,
         "tempo_map": parsed["tempo_map"],
+        "tempo_automation": tempo_automation,
         "time_signature": [ts_num, ts_den],
         "time_signature_map": parsed["time_signature_map"],
         "total_bars": parsed["total_bars"],
@@ -819,9 +1332,13 @@ def compile_midi_to_flp(
         "markers": markers,
         "track_names": track_names,
         "mixer_tracks": mixer_tracks,
+        "headroom_db": headroom_db if assign_mixer_tracks else None,
+        "orchestral_buses": bus_summary,
+        "cc_summary": cc_summary,
         "patch_mine_matches": patch_mine_matches,
         "verified": build_res["verified"],
         "bytes": build_res["bytes"],
+        "omitted_voices": omitted_voices,
         "warnings": warnings,
     }
 
@@ -829,6 +1346,7 @@ def compile_midi_to_flp(
 __all__ = [
     "ROLE_COLORS",
     "ROLE_STOCK_PLUGINS",
+    "bpm_to_fl_tempo_auto",
     "compile_midi_to_flp",
     "gm_program_name",
     "infer_midi_track_role",

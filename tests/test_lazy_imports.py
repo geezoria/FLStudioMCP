@@ -62,6 +62,13 @@ def test_build_app_does_not_import_audio_deps():
         import fl_studio_mcp.agent_eval
         import fl_studio_mcp.mix_balance
         import fl_studio_mcp.console_server
+        import fl_studio_mcp.flp_preview
+        import fl_studio_mcp.closed_loop_sound
+        import fl_studio_mcp.closed_loop_mix
+        import fl_studio_mcp.stem_transcription
+        import fl_studio_mcp.fl_script_studio
+        import fl_studio_mcp.http_auth
+        import fl_studio_mcp.bench_suite
         app_all = build_app()
         os.environ['FLMCP_TOOLSETS'] = 'compact'
         app_compact = build_app()
@@ -70,6 +77,7 @@ def test_build_app_does_not_import_audio_deps():
                 'numpy', 'librosa', 'sounddevice', 'soundfile', 'scipy',
                 'torch', 'demucs', 'dearpygui', 'basic_pitch', 'onnxruntime',
                 'sklearn', 'pretty_midi', 'mir_eval', 'mido',
+                'pedalboard', 'audio_separator', 'transformers',
             )
             if m in sys.modules
         ]

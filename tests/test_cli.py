@@ -201,6 +201,7 @@ def test_doctor_flags_bridge_input_without_script_type(tmp_path, monkeypatch, ca
     assert "controller type is not a script (Type=0)" in out
 
 def test_codex_install_remove_preserves_other_tables_and_first_backup(tmp_path, monkeypatch):
+    monkeypatch.delenv("CODEX_HOME", raising=False)
     monkeypatch.setattr(cli.Path, "home", lambda: tmp_path)
     monkeypatch.setenv("FLMCP_USER_DATA_DIR", str(tmp_path / "fl"))
     cli.paths.settings_dir().mkdir(parents=True)
@@ -387,7 +388,7 @@ def test_patch_mine_status_reads_row_count_read_only(tmp_path, monkeypatch):
 ])
 def test_journal_status_mirrors_server_env(tmp_path, monkeypatch, persist, path, expected):
     monkeypatch.setenv("FLMCP_BRIDGE_DIR", str(tmp_path))
-    monkeypatch.delenv("FLMCP_PERSIST_STATE", raising=False)
+    monkeypatch.setenv("FLMCP_PERSIST_STATE", "0")
     monkeypatch.delenv("FLMCP_STATE_DIR", raising=False)
     monkeypatch.setenv("FLMCP_JOURNAL_PERSIST", persist)
     monkeypatch.setenv("FLMCP_JOURNAL_PATH", str(tmp_path / path) if path else "")
@@ -404,7 +405,8 @@ def test_journal_status_mirrors_server_env(tmp_path, monkeypatch, persist, path,
 @pytest.mark.parametrize(
     ("env", "expected_persist", "expected_kind"),
     [
-        ({}, False, None),
+        ({}, True, "home_state"),
+        ({"FLMCP_PERSIST_STATE": "0"}, False, None),
         ({"FLMCP_STATE_DIR": "STATE"}, True, "state"),
         ({"FLMCP_PERSIST_STATE": "1"}, True, "home_state"),
         ({"FLMCP_STATE_DIR": "STATE", "FLMCP_JOURNAL_PERSIST": "0"}, False, None),
@@ -416,7 +418,7 @@ def test_journal_status_mirrors_server_env(tmp_path, monkeypatch, persist, path,
     ],
 )
 def test_journal_status_matches_server_make_journal_precedence(tmp_path, monkeypatch, env, expected_persist, expected_kind):
-    """[R2-L10] cli.journal_status() must mirror server._make_journal() env precedence identically."""
+    """[R2-L10] cli.journal_status() must mirror server.main() / _make_journal() env precedence."""
     from fl_studio_mcp import server as server_mod
 
     fake_home = tmp_path / "home"
@@ -440,9 +442,12 @@ def test_journal_status_matches_server_make_journal_precedence(tmp_path, monkeyp
             monkeypatch.setenv(k, v)
 
     status = cli.journal_status()
-    journal = server_mod._make_journal()
-
     assert status["persistent"] is expected_persist
+
+    # Simulate server.main() default (FLMCP_PERSIST_STATE=1 when unset) before _make_journal()
+    if not env:
+        monkeypatch.setenv("FLMCP_PERSIST_STATE", "1")
+    journal = server_mod._make_journal()
     assert (journal.persist_path is not None) is expected_persist
     if expected_kind is None:
         assert status["path"] is None and journal.persist_path is None
@@ -509,13 +514,14 @@ def test_doctor_reports_v1_features_without_counting_problems(tmp_path, monkeypa
     import sqlite3
 
     monkeypatch.setenv("FLMCP_BRIDGE_DIR", str(tmp_path))
+    monkeypatch.setenv("FLMCP_PERSIST_STATE", "0")
     monkeypatch.setenv("FLMCP_PATCH_MINE_DB", str(tmp_path / "missing.sqlite3"))
     monkeypatch.delenv("FLMCP_JOURNAL_PERSIST", raising=False)
     monkeypatch.delenv("FLMCP_JOURNAL_PATH", raising=False)
     monkeypatch.setattr(cli, "AUDIO_EXTRA_MODULES", ("json", "flmcp_definitely_missing_module"))
     cli._doctor_v1_features()
     out = capsys.readouterr().out
-    assert "v1.0 features" in out
+    assert "Features & optional extras" in out
     assert "[audio] extra missing: flmcp_definitely_missing_module" in out
     assert 'pip install "flmcp-studio[audio]"' in out
     assert "Patch Mine index not built yet" in out and "plugin_patch_mine_index" in out

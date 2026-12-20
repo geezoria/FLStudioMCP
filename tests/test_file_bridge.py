@@ -50,6 +50,10 @@ def _staged(monkeypatch, tmp_path, *, menu_ok, hotkey, state, reason="no piano r
     for name, value in (("PR_DIR", tmp_path), ("REQUEST_FILE", tmp_path / "fLMCP_request.json"),
                         ("STATE_FILE", tmp_path / "fLMCP_state.json")):
         monkeypatch.setitem(file_bridge.__dict__, name, value)
+    # `_staged` mocks `send_hotkey_windows` and exercises the Windows fallback contract;
+    # macOS Cmd+Opt+Y repeat-fallback preservation is tested in test_prod_hardening_5_bridge_cli_ux.py.
+    monkeypatch.setattr(file_bridge.sys, "platform", "win32")
+    monkeypatch.setattr(file_bridge, "_LAST_NAMED_RUN", None)
     from fl_studio_mcp import fl_windows, keystroke
     monkeypatch.setattr(fl_windows, "run_piano_roll_script",
                         lambda script, folder: {"ok": True, "steps": 5} if menu_ok

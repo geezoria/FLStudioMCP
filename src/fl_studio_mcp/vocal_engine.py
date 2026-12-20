@@ -50,6 +50,8 @@ VOCAL_STYLES: dict[str, dict[str, Any]] = {
         "sends": [
             {
                 "role": "reverb_send",
+                "name": "Vox Plate Reverb",
+                "color": "cyan",
                 "plugin": REVERB,
                 "send_level_db": -14.0,
                 "return_hpf_hz": 250.0,
@@ -64,13 +66,15 @@ VOCAL_STYLES: dict[str, dict[str, Any]] = {
             },
             {
                 "role": "delay_send",
+                "name": "Vox 1/4-Note Delay",
+                "color": "teal",
                 "plugin": DELAY,
                 "send_level_db": -18.0,
                 "return_hpf_hz": 300.0,
                 "return_lpf_hz": 5500.0,
                 "params": {
                     "Tempo sync": {"value": 1.0, "display": "On"},
-                    "Time": {"value": 95 / 767, "display": "2:0"},
+                    "Time": {"value": 191 / 767, "display": "4:0"},
                     "Feedback level": {"value": 22 / 125, "display": "22%"},
                     "Input wet": {"value": 1.0, "display": "100%"},
                     "Output wet": {"value": 1.0, "display": "100%"},
@@ -101,6 +105,8 @@ VOCAL_STYLES: dict[str, dict[str, Any]] = {
         "sends": [
             {
                 "role": "reverb_send",
+                "name": "Vox Plate Reverb",
+                "color": "cyan",
                 "plugin": REVERB,
                 "send_level_db": -22.0,
                 "return_hpf_hz": 300.0,
@@ -137,6 +143,8 @@ VOCAL_STYLES: dict[str, dict[str, Any]] = {
         "sends": [
             {
                 "role": "reverb_send",
+                "name": "Vox Plate Reverb",
+                "color": "cyan",
                 "plugin": REVERB,
                 "send_level_db": -11.5,
                 "return_hpf_hz": 220.0,
@@ -151,13 +159,15 @@ VOCAL_STYLES: dict[str, dict[str, Any]] = {
             },
             {
                 "role": "delay_send",
+                "name": "Vox 1/4-Note Delay",
+                "color": "teal",
                 "plugin": DELAY,
                 "send_level_db": -16.0,
                 "return_hpf_hz": 280.0,
                 "return_lpf_hz": 5000.0,
                 "params": {
                     "Tempo sync": {"value": 1.0, "display": "On"},
-                    "Time": {"value": 95 / 767, "display": "2:0"},
+                    "Time": {"value": 191 / 767, "display": "4:0"},
                     "Feedback level": {"value": 28 / 125, "display": "28%"},
                     "Input wet": {"value": 1.0, "display": "100%"},
                     "Output wet": {"value": 1.0, "display": "100%"},
@@ -209,6 +219,8 @@ VOCAL_STYLES: dict[str, dict[str, Any]] = {
         "sends": [
             {
                 "role": "reverb_send",
+                "name": "Vox Plate Reverb",
+                "color": "cyan",
                 "plugin": REVERB,
                 "send_level_db": -13.0,
                 "return_hpf_hz": 320.0,
@@ -223,13 +235,15 @@ VOCAL_STYLES: dict[str, dict[str, Any]] = {
             },
             {
                 "role": "delay_send",
+                "name": "Vox 1/4-Note Delay",
+                "color": "teal",
                 "plugin": DELAY,
                 "send_level_db": -15.5,
                 "return_hpf_hz": 350.0,
                 "return_lpf_hz": 4800.0,
                 "params": {
                     "Tempo sync": {"value": 1.0, "display": "On"},
-                    "Time": {"value": 95 / 767, "display": "2:0"},
+                    "Time": {"value": 191 / 767, "display": "4:0"},
                     "Feedback level": {"value": 30 / 125, "display": "30%"},
                     "Input wet": {"value": 1.0, "display": "100%"},
                     "Output wet": {"value": 1.0, "display": "100%"},
@@ -238,6 +252,112 @@ VOCAL_STYLES: dict[str, dict[str, Any]] = {
             },
         ],
     },
+    "intimate_acoustic": {
+        "description": "Warm, organic acoustic/indie/folk vocal with gentle 80 Hz HPF, subtle low-mid control, light 2:1 opto-style compression and silky 10 kHz air.",
+        "hpf_hz": 80.0,
+        "hpf_order": 2,
+        "demud_hz": 250.0,
+        "demud_db": -1.5,
+        "default_deess_hz": 7000.0,
+        "default_deess_db": -2.5,
+        "comp_threshold_db": -16.0,
+        "comp_ratio": 2.0,
+        "comp_attack_ms": 18.0,
+        "comp_release_ms": 130.0,
+        "ceiling_db": -1.0,
+        "presence_hz": 3200.0,
+        "presence_db": 0.8,
+        "air_hz": 10000.0,
+        "air_db": 2.0,
+        "target_vocal_to_beat_db": 2.0,
+        "target_presence_margin_db": 2.0,
+        "sends": [
+            {
+                "role": "reverb_send",
+                "name": "Vox Intimate Room",
+                "color": "cyan",
+                "plugin": REVERB,
+                "send_level_db": -16.5,
+                "return_hpf_hz": 240.0,
+                "return_lpf_hz": 6500.0,
+                "params": {
+                    "Decay time": "1.2 sec",
+                    "Predelay": "18 ms",
+                    "Room size": "52",
+                    "Dry level": "0%",
+                    "Wet level": "100%",
+                },
+            },
+        ],
+    },
+    "rock": {
+        "description": "Punchy, cutting rock vocal with 100 Hz HPF, 300 Hz mud carve, firm 4:1 compression, 3 kHz bite and controlled sibilance.",
+        "hpf_hz": 100.0,
+        "hpf_order": 2,
+        "demud_hz": 300.0,
+        "demud_db": -3.0,
+        "default_deess_hz": 6500.0,
+        "default_deess_db": -3.5,
+        "comp_threshold_db": -20.0,
+        "comp_ratio": 4.0,
+        "comp_attack_ms": 8.0,
+        "comp_release_ms": 75.0,
+        "ceiling_db": -1.0,
+        "presence_hz": 3000.0,
+        "presence_db": 2.5,
+        "air_hz": 10000.0,
+        "air_db": 1.2,
+        "target_vocal_to_beat_db": 1.5,
+        "target_presence_margin_db": 2.5,
+        "sends": [
+            {
+                "role": "reverb_send",
+                "name": "Vox Plate Reverb",
+                "color": "cyan",
+                "plugin": REVERB,
+                "send_level_db": -15.5,
+                "return_hpf_hz": 300.0,
+                "return_lpf_hz": 6000.0,
+                "params": {
+                    "Decay time": "1.3 sec",
+                    "Predelay": "22 ms",
+                    "Room size": "60",
+                    "Dry level": "0%",
+                    "Wet level": "100%",
+                },
+            },
+            {
+                "role": "delay_send",
+                "name": "Vox 1/4-Note Delay",
+                "color": "teal",
+                "plugin": DELAY,
+                "send_level_db": -17.5,
+                "return_hpf_hz": 320.0,
+                "return_lpf_hz": 4500.0,
+                "params": {
+                    "Tempo sync": {"value": 1.0, "display": "On"},
+                    "Time": {"value": 191 / 767, "display": "4:0"},
+                    "Feedback level": {"value": 20 / 125, "display": "20%"},
+                    "Input wet": {"value": 1.0, "display": "100%"},
+                    "Output wet": {"value": 1.0, "display": "100%"},
+                    "Output dry": {"value": 0.0, "display": "0%"},
+                },
+            },
+        ],
+    },
+}
+
+VOCAL_STYLE_ALIASES: dict[str, str] = {
+    "pop": "modern_pop",
+    "rap": "rap_dry",
+    "rnb": "airy_rnb",
+    "r&b": "airy_rnb",
+    "acoustic": "intimate_acoustic",
+    "indie": "intimate_acoustic",
+    "folk": "intimate_acoustic",
+    "podcast": "radio_podcast",
+    "trap": "aggressive_trap",
+    "rock_vocal": "rock",
 }
 
 # Pitcher Speed knob normalized positions (0.0 = fastest/hardest, 1.0 = slowest/subtlest).
@@ -302,8 +422,30 @@ def _db20(amp: float) -> float:
     return 20.0 * math.log10(amp) if amp > 0.0 else _FLOOR_DB
 
 
+def _q_to_eq2_width(q: float) -> float:
+    """Convert RBJ Q-factor to calibrated PEQ2 normalized `Band N width` clamped to [0.15, 0.85]."""
+    clamped_q = _clamp(float(q), 0.0625, 16.0)
+    raw = 0.5 - math.log2(clamped_q) / 8.0
+    return round(_clamp(raw, 0.15, 0.85), 4)
+
+
+def _send_level_from_db(db: float) -> float:
+    """Convert a dB send level (e.g. -14.0 dB) to FL Studio's 0..1 send knob position (0.8 = 0 dB)."""
+    if not math.isfinite(db) or db <= -60.0:
+        return 0.0
+    curve = 2.9974
+    unity = 0.8
+    gain_lin = 10.0 ** (float(db) / 20.0)
+    pos = math.log1p(gain_lin * math.expm1(curve * unity)) / curve
+    return round(_clamp(pos, 0.0, 1.0), 4)
+
+
 def _validate_style(style: str) -> str:
-    key = str(style or "").strip().lower()
+    raw = str(style or "").strip().lower()
+    key = VOCAL_STYLE_ALIASES.get(raw, raw)
+    if key not in VOCAL_STYLES:
+        norm = re.sub(r"[\s\-]+", "_", raw)
+        key = VOCAL_STYLE_ALIASES.get(norm, norm)
     if key not in VOCAL_STYLES:
         raise ValueError(f"Unknown vocal style {style!r}. Choose from {', '.join(VOCAL_STYLES)}")
     return key
@@ -350,11 +492,19 @@ def _shortest_semitones(source_pc: int, target_pc: int) -> int:
 
 def _load_audio_mono(audio_path: str | Path) -> tuple[Any, int]:
     """Load an audio file as mono float64 numpy array + native sample rate."""
-    import numpy as np
+    try:
+        import numpy as np
+    except ImportError as exc:
+        raise RuntimeError(
+            'Vocal audio analysis requires optional `[audio]` dependencies (`numpy`, `scipy`, `soundfile`). '
+            'Install with: pip install "flmcp-studio[audio]"'
+        ) from exc
 
     path = Path(audio_path).expanduser()
     if not path.is_file():
         raise FileNotFoundError(f"Audio file not found: {path}")
+    if path.stat().st_size == 0:
+        raise ValueError(f"Audio file is empty: {path}")
 
     samples = None
     rate = 0
@@ -468,8 +618,14 @@ def _parabolic_peak_hz(freqs: Any, mag_power: Any, peak_idx: int) -> float:
 def measure_vocal_sibilance(audio_path: str | Path) -> dict[str, Any]:
     """Measure vocal sibilance (4–10 kHz), dominant sibilance peak frequency, crest factor,
     and dynamic range, returning calibrated de-esser and compressor recommendations."""
-    import numpy as np
-    from scipy import signal
+    try:
+        import numpy as np
+        from scipy import signal
+    except ImportError as exc:
+        raise RuntimeError(
+            'Vocal sibilance measurement requires optional `[audio]` dependencies (`numpy`, `scipy`, `soundfile`). '
+            'Install with: pip install "flmcp-studio[audio]"'
+        ) from exc
 
     mono, sr = _load_audio_mono(audio_path)
     nyquist = sr / 2.0
@@ -623,17 +779,23 @@ def measure_vocal_sibilance(audio_path: str | Path) -> dict[str, Any]:
 
     # Narrow resonant whistle gets higher Q; wide hiss gets wider Q
     deess_q = round(_clamp(1.8 + 0.35 * math.log10(max(1.0, peak_sharpness)), 1.8, 3.6), 2)
-    deess_rec = {
+    deess_rec: dict[str, Any] = {
         "needed": deess_needed,
         "center_hz": round(sibilance_peak_hz, 1),
         "cut_db": cut_db,
         "q": deess_q,
-        "recommended_plugin": MAXIMUS if severity == "severe" else EQ2,
+        "recommended_plugin": EQ2,
         "maximus_band_hz": [
             round(max(3500.0, sibilance_peak_hz - 1200.0), 1),
             round(min(12000.0, sibilance_peak_hz + 1800.0), 1),
         ],
     }
+    if severity == "severe":
+        deess_rec["optional_manual_advisory"] = (
+            f"Extreme sibilance around {round(sibilance_peak_hz, 1):g} Hz: pre- and post-comp "
+            f"{EQ2} surgical notches apply full automated de-essing; {MAXIMUS} high-band compression "
+            "can optionally be dialed in manually in the FL Studio UI for extra dynamic control."
+        )
 
     # Calibrated compressor recommendation derived from crest factor & dynamic range
     target_gr_db = _clamp(2.0 + 0.35 * max(0.0, crest_db - 6.0) + 0.15 * dynamic_range_db, 2.0, 9.0)
@@ -779,26 +941,8 @@ def plan_vocal_chain(
         if style_key == "radio_podcast":
             notes.append("Note: spoken podcast/radio vocals usually omit Pitcher; pass pitch_correction=False to skip it.")
 
-    # 2. Cleanup HPF & De-mud EQ2
-    hpf_order_val = 0.75 if preset["hpf_order"] >= 4 else 0.5
-    hpf_order_disp = "4" if preset["hpf_order"] >= 4 else "2"
-    chain.append({
-        "role": "cleanup_eq",
-        "plugin": EQ2,
-        "mix": 1.0,
-        "param_matching": "exact_verified",
-        "best_effort": False,
-        "params": {
-            "Band 1 type": {"value": 3 / 7, "display": "High pass"},
-            "Band 1 order": {"value": hpf_order_val, "display": hpf_order_disp},
-            "Band 1 freq": f"{preset['hpf_hz']:g} Hz",
-            "Band 3 type": {"value": 6 / 7, "display": "Peaking"},
-            "Band 3 freq": f"{preset['demud_hz']:g} Hz",
-            "Band 3 level": f"{preset['demud_db']:g} dB",
-        },
-    })
-
-    # 3. Targeted De-esser (centered at measured sibilance_peak_hz when available)
+    # 2. Cleanup HPF & De-mud EQ2 + calibrated De-esser + Presence/Air tone consolidated
+    #    to <= 4 total FX slots (<= 2 EQ2 instances) on the vocal insert.
     deess_info = (sibilance_metrics or {}).get("de_esser") if isinstance(sibilance_metrics, dict) else None
     peak_hz = preset["default_deess_hz"]
     cut_db = preset["default_deess_db"]
@@ -819,78 +963,78 @@ def plan_vocal_chain(
 
     peak_hz = round(peak_hz, 1)
     cut_db = round(cut_db, 2)
-    eq2_deess_params = {
-        "Band 6 type": {"value": 6 / 7, "display": "Peaking"},
-        "Band 6 freq": f"{peak_hz:g} Hz",
-        "Band 6 level": f"{cut_db:g} dB",
+    deess_q = round(deess_q, 2)
+    deess_width_norm = _q_to_eq2_width(deess_q)
+    # Split surgical Band 6 de-essing cleanly across pre-comp cleanup (~60% so sibilants do not
+    # trigger compressor pumping) and post-comp tone polish (~40% to smooth presence/air lift),
+    # guaranteeing exact total attenuation == cut_db without relying on un-automatable Maximus.
+    if cut_db < 0.0:
+        pre_deess_db = round(cut_db * 0.6, 2)
+        post_deess_db = round(cut_db - pre_deess_db, 2)
+    else:
+        pre_deess_db = 0.0
+        post_deess_db = 0.0
+
+    def _band6_deess_params(level_db: float) -> dict[str, Any]:
+        return {
+            "Band 6 type": {"value": 6 / 7, "display": "Peaking"},
+            "Band 6 freq": f"{peak_hz:g} Hz",
+            "Band 6 level": f"{level_db:g} dB",
+            "Band 6 width": {"value": deess_width_norm, "display": f"{round(deess_width_norm * 100)}%"},
+        }
+
+    pre_deess_params = _band6_deess_params(pre_deess_db)
+    post_deess_params = _band6_deess_params(post_deess_db)
+
+    tone_params: dict[str, Any] = {}
+    if preset["presence_db"] != 0.0:
+        tone_params.update({
+            "Band 5 type": {"value": 6 / 7, "display": "Peaking"},
+            "Band 5 freq": f"{preset['presence_hz']:g} Hz",
+            "Band 5 level": f"{preset['presence_db']:g} dB",
+        })
+    if preset["air_db"] != 0.0:
+        tone_params.update({
+            "Band 7 type": {"value": 1.0, "display": "High shelf"},
+            "Band 7 freq": f"{preset['air_hz']:g} Hz",
+            "Band 7 level": f"{preset['air_db']:g} dB",
+        })
+
+    hpf_order_val = 0.75 if preset["hpf_order"] >= 4 else 0.5
+    hpf_order_disp = "4" if preset["hpf_order"] >= 4 else "2"
+    cleanup_params: dict[str, Any] = {
+        "Band 1 type": {"value": 3 / 7, "display": "High pass"},
+        "Band 1 order": {"value": hpf_order_val, "display": hpf_order_disp},
+        "Band 1 freq": f"{preset['hpf_hz']:g} Hz",
+        "Band 3 type": {"value": 6 / 7, "display": "Peaking"},
+        "Band 3 freq": f"{preset['demud_hz']:g} Hz",
+        "Band 3 level": f"{preset['demud_db']:g} dB",
     }
+    if cut_db < 0.0:
+        cleanup_params.update(pre_deess_params)
+
     maximus_low = round(max(3500.0, peak_hz - 1200.0), 1)
     maximus_high = round(min(12000.0, peak_hz + 1800.0), 1)
-    maximus_spec = {
+    maximus_advisory: dict[str, Any] = {
         "plugin": MAXIMUS,
-        "param_matching": "find_param_case_insensitive",
-        "best_effort": True,
+        "manual_only": True,
         "band_hz": [maximus_low, maximus_high],
-        "param_targets": [
-            {
-                "logical_name": "high_band_freq",
-                "search_substrings": ["high band freq", "mid/high", "high freq"],
-                "display_hint": f"{maximus_low:g} Hz",
-                "best_effort": True,
-            },
-            {
-                "logical_name": "high_band_compression",
-                "search_substrings": ["high", "comp", "threshold"],
-                "display_hint": f"{cut_db:g} dB target GR",
-                "best_effort": True,
-            },
-        ],
+        "center_hz": peak_hz,
+        "target_reduction_db": cut_db,
+        "note": (
+            f"Optional manual UI polish for extreme sibilance ({peak_hz:g} Hz): "
+            f"automated pre/post {EQ2} Band 6 notches already apply {cut_db:g} dB de-essing; "
+            f"add {MAXIMUS} high-band compression ({maximus_low:g}–{maximus_high:g} Hz) manually if desired."
+        ),
     }
 
-    if severity == "severe" or cut_db <= -5.0:
-        chain.append({
-            "role": "de_esser",
-            "plugin": MAXIMUS,
-            "mix": 1.0,
-            "center_hz": peak_hz,
-            "cut_db": cut_db,
-            "q": deess_q,
-            "param_matching": "find_param_case_insensitive",
-            "best_effort": True,
-            "band_hz": [maximus_low, maximus_high],
-            "params": {
-                "high_band_split_hz": f"{maximus_low:g} Hz",
-                "center_hz": f"{peak_hz:g} Hz",
-                "target_reduction_db": f"{cut_db:g} dB",
-            },
-            "param_targets": maximus_spec["param_targets"],
-            "fallback_plugin": EQ2,
-            "fallback_params": eq2_deess_params,
-            "note": (
-                "Severe sibilance detected: Maximus dynamic high-band de-essing is preferred; "
-                "use fallback_params on Fruity Parametric EQ 2 if a static surgical dip is desired."
-            ),
-        })
-    else:
-        chain.append({
-            "role": "de_esser",
-            "plugin": EQ2,
-            "mix": 1.0,
-            "center_hz": peak_hz,
-            "cut_db": cut_db,
-            "q": deess_q,
-            "param_matching": "exact_verified",
-            "best_effort": False,
-            "params": eq2_deess_params,
-            "alternative_dynamic_deesser": maximus_spec,
-        })
-
-    # 4. Dynamics / Compression (Fruity Limiter) calibrated from crest factor when measured
+    # Dynamics / Compression (Fruity Limiter) calibrated from crest factor when measured
     comp_threshold = preset["comp_threshold_db"]
     comp_ratio = preset["comp_ratio"]
     comp_attack = preset["comp_attack_ms"]
     comp_release = preset["comp_release_ms"]
     crest_used: float | None = None
+    predicted_gr_db: float | None = None
 
     if isinstance(sibilance_metrics, dict):
         crest_val = sibilance_metrics.get("crest_db")
@@ -902,6 +1046,8 @@ def plan_vocal_chain(
             comp_ratio = round(_clamp(float(measured_comp.get("ratio", comp_ratio)) + 0.5 * style_ratio_bias, 1.5, 7.0), 2)
             comp_attack = round(_clamp(0.5 * float(measured_comp.get("attack_ms", comp_attack)) + 0.5 * preset["comp_attack_ms"], 4.0, 20.0), 1)
             comp_release = round(_clamp(0.5 * float(measured_comp.get("release_ms", comp_release)) + 0.5 * preset["comp_release_ms"], 50.0, 150.0), 1)
+            if isinstance(measured_comp.get("target_gain_reduction_db"), (int, float)):
+                predicted_gr_db = _clamp(float(measured_comp["target_gain_reduction_db"]), 2.0, 9.0)
         elif isinstance(crest_val, (int, float)) and math.isfinite(float(crest_val)):
             c = float(crest_val)
             style_ratio_bias = preset["comp_ratio"] - 3.5
@@ -911,7 +1057,19 @@ def plan_vocal_chain(
         if isinstance(crest_val, (int, float)) and math.isfinite(float(crest_val)):
             crest_used = round(float(crest_val), 2)
 
-    chain.append({
+    if predicted_gr_db is None:
+        crest_contrib = 0.25 * max(0.0, crest_used - 8.0) if crest_used is not None else 0.0
+        predicted_gr_db = _clamp(
+            2.5 + 0.6 * max(0.0, comp_ratio - 2.0) + max(0.0, (-comp_threshold - 16.0) * 0.25) + crest_contrib,
+            2.0,
+            9.0,
+        )
+    predicted_gr_db = round(predicted_gr_db, 2)
+    # Calibrated post-compression makeup Gain (+2.0..+4.5 dB scaled by predicted GR) into ceiling
+    # so vocal loudness stays consistent instead of dropping 4-6 dB after compression.
+    makeup_gain_db = round(_clamp(1.6 + 0.36 * predicted_gr_db, 2.0, 4.5), 2)
+
+    compressor_stage: dict[str, Any] = {
         "role": "compressor",
         "plugin": LIMITER,
         "mix": 1.0,
@@ -923,6 +1081,8 @@ def plan_vocal_chain(
             "ratio": comp_ratio,
             "attack_ms": comp_attack,
             "release_ms": comp_release,
+            "predicted_gain_reduction_db": predicted_gr_db,
+            "makeup_gain_db": makeup_gain_db,
             "ceiling_db": preset["ceiling_db"],
         },
         "params": {
@@ -930,33 +1090,55 @@ def plan_vocal_chain(
             "Comp ratio": f"{comp_ratio:g} ratio",
             "Comp attack time": f"{comp_attack:g} ms",
             "Comp release time": f"{comp_release:g} ms",
+            "Gain": f"{makeup_gain_db:g} dB",
             "Limiter ceiling": f"{preset['ceiling_db']:g} dB",
         },
-    })
+    }
 
-    # 5. Presence & Air Tone EQ2
-    if preset["presence_db"] != 0.0 or preset["air_db"] != 0.0:
-        tone_params: dict[str, Any] = {}
-        if preset["presence_db"] != 0.0:
-            tone_params.update({
-                "Band 5 type": {"value": 6 / 7, "display": "Peaking"},
-                "Band 5 freq": f"{preset['presence_hz']:g} Hz",
-                "Band 5 level": f"{preset['presence_db']:g} dB",
-            })
-        if preset["air_db"] != 0.0:
-            tone_params.update({
-                "Band 7 type": {"value": 1.0, "display": "High shelf"},
-                "Band 7 freq": f"{preset['air_hz']:g} Hz",
-                "Band 7 level": f"{preset['air_db']:g} dB",
-            })
-        chain.append({
-            "role": "presence_air_eq",
-            "plugin": EQ2,
-            "mix": 1.0,
-            "param_matching": "exact_verified",
-            "best_effort": False,
-            "params": tone_params,
-        })
+    severe_deess = severity == "severe" or cut_db <= -5.0
+    manual_advisories: list[dict[str, Any]] = []
+
+    # Clean vocal signal flow for BOTH moderate and severe sibilance (<= 4 FX slots total):
+    #   Stage 1: Strictly subtractive pre-comp Cleanup EQ (HPF + De-mud + narrow Band 6 de-ess notch)
+    #   Stage 2: Compressor + calibrated Gain makeup into ceiling (Fruity Limiter)
+    #   Stage 3: Post-comp Presence/Air tone + surgical Band 6 de-ess polish (Fruity Parametric EQ 2)
+    cleanup_stage: dict[str, Any] = {
+        "role": "cleanup_eq",
+        "plugin": EQ2,
+        "mix": 1.0,
+        "param_matching": "exact_verified",
+        "best_effort": False,
+        "also_handles": ["pre_comp_de_esser"] if cut_db < 0.0 else [],
+        "center_hz": peak_hz,
+        "pre_comp_deess_db": pre_deess_db,
+        "q": deess_q,
+        "width_norm": deess_width_norm,
+        "params": cleanup_params,
+    }
+    chain.append(cleanup_stage)
+    chain.append(compressor_stage)
+
+    post_eq_params = {**tone_params, **post_deess_params}
+    post_stage: dict[str, Any] = {
+        "role": "de_esser",
+        "plugin": EQ2,
+        "mix": 1.0,
+        "center_hz": peak_hz,
+        "cut_db": cut_db,
+        "pre_comp_cut_db": pre_deess_db,
+        "post_comp_cut_db": post_deess_db,
+        "q": deess_q,
+        "width_norm": deess_width_norm,
+        "param_matching": "exact_verified",
+        "best_effort": False,
+        "also_handles": ["presence_air_eq"] if tone_params else [],
+        "params": post_eq_params,
+    }
+    if severe_deess:
+        post_stage["optional_manual_advisory"] = maximus_advisory
+        manual_advisories.append(maximus_advisory)
+        notes.append(maximus_advisory["note"])
+    chain.append(post_stage)
 
     # Number ordered slots 0..N-1 for convenience
     for idx, stage in enumerate(chain):
@@ -966,7 +1148,7 @@ def plan_vocal_chain(
     if not sends:
         notes.append(f"Style {style_key!r} is dry by design; no reverb or delay sends recommended.")
 
-    return {
+    out_plan: dict[str, Any] = {
         "ok": True,
         "style": style_key,
         "description": preset["description"],
@@ -975,10 +1157,14 @@ def plan_vocal_chain(
         "pitch_correction": bool(pitch_correction),
         "pitch_speed": speed_key if pitch_correction else None,
         "calibrated_from_measurement": calibrated,
+        "slot_count": len(chain),
         "chain": chain,
         "sends": sends,
         "notes": notes,
     }
+    if manual_advisories:
+        out_plan["manual_advisories"] = manual_advisories
+    return out_plan
 
 
 # ---------------------------------------------------------------------------
@@ -990,17 +1176,28 @@ def measure_vocal_balance(
     beat_audio_path: str | Path,
     *,
     style: str = "modern_pop",
+    current_vocal_db: float | None = None,
+    current_beat_db: float | None = None,
 ) -> dict[str, Any]:
     """Compare vocal short-term LUFS and 1–4 kHz presence against the beat/instrumental,
     returning exact vocal fader shift (dB) and instrumental pocket carve frequency."""
-    import numpy as np
-    from scipy import signal
+    try:
+        import numpy as np
+        from scipy import signal
+    except ImportError as exc:
+        raise RuntimeError(
+            'Vocal balance measurement requires optional `[audio]` dependencies (`numpy`, `scipy`, `soundfile`). '
+            'Install with: pip install "flmcp-studio[audio]"'
+        ) from exc
 
     style_key = _validate_style(style)
     preset = VOCAL_STYLES[style_key]
 
     vox, vox_sr = _load_audio_mono(vocal_audio_path)
     beat, beat_sr = _load_audio_mono(beat_audio_path)
+
+    vox_peak_dbfs = _db20(float(np.max(np.abs(vox))))
+    beat_peak_dbfs = _db20(float(np.max(np.abs(beat))))
 
     vox_lufs = _k_weighted_short_term_lufs(vox, vox_sr)
     beat_lufs = _k_weighted_short_term_lufs(beat, beat_sr)
@@ -1009,7 +1206,22 @@ def measure_vocal_balance(
     beat_st = beat_lufs["short_term_lufs"]
     vocal_to_beat_db = vocal_st - beat_st
     target_ratio_db = float(preset["target_vocal_to_beat_db"])
-    fader_shift_db = round(_clamp(target_ratio_db - vocal_to_beat_db, -12.0, 12.0), 2)
+    raw_fader_shift_db = round(_clamp(target_ratio_db - vocal_to_beat_db, -12.0, 12.0), 2)
+
+    # Always enforce fader_shift_db <= available_headroom_db (<= -1.0 dBFS safe ceiling),
+    # even when available_headroom_db < 0 (already clipping vocal) or raw_fader_shift_db <= 0!
+    # Shift any remaining ratio deficit onto beat_trim_db so vocal-to-beat LUFS ratio holds with zero clipping.
+    safe_ceiling_dbfs = -1.0
+    available_headroom_db = safe_ceiling_dbfs - vox_peak_dbfs
+    headroom_capped = False
+    beat_trim_db = 0.0
+    if raw_fader_shift_db > available_headroom_db:
+        fader_shift_db = round(_clamp(available_headroom_db, -24.0, 12.0), 2)
+        headroom_capped = True
+        beat_trim_db = round(_clamp(fader_shift_db - raw_fader_shift_db, -24.0, 0.0), 2)
+    else:
+        fader_shift_db = raw_fader_shift_db
+    projected_vocal_peak_dbfs = round(vox_peak_dbfs + fader_shift_db, 2)
 
     # Presence band (1–4 kHz) comparison & masking pocket frequency
     pres_lo = 1000.0
@@ -1043,8 +1255,8 @@ def measure_vocal_balance(
     pocket_carve_hz = round(float(grid_hz[best_idx]), 1)
 
     presence_delta_db = vox_pres_db - beat_pres_db
-    # Account for the recommended fader shift when judging remaining presence masking
-    projected_presence_delta_db = presence_delta_db + fader_shift_db
+    # Account for both the safe vocal fader shift and any headroom-compensating beat trim
+    projected_presence_delta_db = presence_delta_db + fader_shift_db - beat_trim_db
     target_presence_margin = float(preset["target_presence_margin_db"])
     presence_deficit = target_presence_margin - projected_presence_delta_db
 
@@ -1060,22 +1272,78 @@ def measure_vocal_balance(
 
     pocket_q = 1.6 if masking_risk == "high" else 2.0
 
+    def _volume_action_args(current_db: float | None, shift_db: float, track_label: str) -> tuple[dict[str, Any], str | None]:
+        if isinstance(current_db, (int, float)) and not isinstance(current_db, bool) and math.isfinite(float(current_db)):
+            abs_db = round(_clamp(float(current_db) + shift_db, -60.0, 5.6), 2)
+            return {"db": abs_db}, None
+        return {}, (
+            f"Relative shift ({shift_db:+.2f} dB): mixer_set_volume_db expects absolute `db`; "
+            f"read the {track_label}'s current volume_db via mixer_track_info and pass "
+            f"db = current_volume_db + ({shift_db:+.2f})."
+        )
+
     recommended_actions: list[dict[str, Any]] = []
     if abs(fader_shift_db) >= 0.3:
-        recommended_actions.append({
+        cap_note = (
+            f" (pulled down from clipping peak {vox_peak_dbfs:+.2f} dBFS to {safe_ceiling_dbfs:.1f} dBFS ceiling)"
+            if headroom_capped and available_headroom_db < 0.0
+            else (
+                f" (capped from {raw_fader_shift_db:+.2f} dB to preserve <= {safe_ceiling_dbfs:.1f} dBFS peak headroom)"
+                if headroom_capped
+                else ""
+            )
+        )
+        vox_args, vox_note = _volume_action_args(current_vocal_db, fader_shift_db, "vocal track")
+        vox_act: dict[str, Any] = {
             "target": "vocal_track",
             "tool": "mixer_set_volume_db",
+            "router": "fl_mixer",
+            "router_action": "set_volume_db",
+            "args": vox_args,
             "delta_db": fader_shift_db,
             "reason": (
                 f"Vocal sits at {vocal_to_beat_db:+.1f} dB vs beat (target {target_ratio_db:+.1f} dB for {style_key}); "
-                f"shift vocal fader by {fader_shift_db:+.1f} dB."
+                f"shift vocal fader by {fader_shift_db:+.2f} dB{cap_note}."
             ),
-        })
+        }
+        if vox_note:
+            vox_act["note"] = vox_note
+        recommended_actions.append(vox_act)
+    if headroom_capped and beat_trim_db <= -0.3:
+        beat_args, beat_note = _volume_action_args(current_beat_db, beat_trim_db, "beat bus")
+        beat_reason = (
+            f"Vocal peak is clipping at {vox_peak_dbfs:+.2f} dBFS ({abs(available_headroom_db):.2f} dB over "
+            f"{safe_ceiling_dbfs:.1f} dBFS); pull vocal down by {fader_shift_db:+.2f} dB and beat bus down "
+            f"by {beat_trim_db:+.2f} dB to preserve vocal-to-beat balance cleanly."
+            if available_headroom_db < 0.0
+            else (
+                f"Vocal peak is {vox_peak_dbfs:.2f} dBFS (only {max(0.0, available_headroom_db):.2f} dB headroom "
+                f"below {safe_ceiling_dbfs:.1f} dBFS); pull beat bus down by {beat_trim_db:+.2f} dB instead of clipping the vocal."
+            )
+        )
+        beat_act: dict[str, Any] = {
+            "target": "beat_bus",
+            "tool": "mixer_set_volume_db",
+            "router": "fl_mixer",
+            "router_action": "set_volume_db",
+            "args": beat_args,
+            "delta_db": beat_trim_db,
+            "reason": beat_reason,
+        }
+        if beat_note:
+            beat_act["note"] = beat_note
+        recommended_actions.append(beat_act)
     if pocket_cut_db < 0.0:
         recommended_actions.append({
             "target": "beat_bus",
-            "tool": "mixer_apply_intent",
-            "args": {"intent": "de_mud", "freq_hz": pocket_carve_hz},
+            "tool": "mixer_set_eq_band",
+            "router": "fl_mixer",
+            "router_action": "set_eq_band",
+            "args": {
+                "band": 1,
+                "freq_hz": pocket_carve_hz,
+                "gain_db": pocket_cut_db,
+            },
             "cut_db": pocket_cut_db,
             "q": pocket_q,
             "reason": (
@@ -1093,10 +1361,17 @@ def measure_vocal_balance(
         "beat_short_term_lufs": round(beat_st, 2),
         "vocal_integrated_lufs": round(vox_lufs["integrated_lufs"], 2),
         "beat_integrated_lufs": round(beat_lufs["integrated_lufs"], 2),
+        "vocal_peak_dbfs": round(vox_peak_dbfs, 2),
+        "beat_peak_dbfs": round(beat_peak_dbfs, 2),
+        "available_vocal_headroom_db": round(available_headroom_db, 2),
+        "projected_vocal_peak_dbfs": projected_vocal_peak_dbfs,
+        "headroom_capped": headroom_capped,
+        "uncapped_vocal_fader_shift_db": raw_fader_shift_db,
         "window_mode": {"vocal": vox_lufs["window_mode"], "beat": beat_lufs["window_mode"]},
         "vocal_to_beat_lufs_db": round(vocal_to_beat_db, 2),
         "target_vocal_to_beat_db": round(target_ratio_db, 2),
         "recommended_vocal_fader_shift_db": fader_shift_db,
+        "recommended_beat_fader_shift_db": beat_trim_db,
         "presence_band_hz": [round(pres_lo, 1), round(pres_hi, 1)],
         "vocal_presence_db": round(vox_pres_db, 2),
         "beat_presence_db": round(beat_pres_db, 2),
@@ -1136,7 +1411,13 @@ def plan_acapella_match(
 
     proj_key_norm, proj_pc, proj_scale_norm = _parse_key_and_scale(project_key, project_scale)
 
-    analysis = audio_analysis.analyze_audio(acapella_path, extract_melody=False)
+    try:
+        analysis = audio_analysis.analyze_audio(acapella_path, extract_melody=False)
+    except ImportError as exc:
+        raise RuntimeError(
+            'Acapella BPM/key analysis requires optional `[audio]` dependencies (`numpy`, `scipy`, `soundfile`, `librosa`). '
+            'Install with: pip install "flmcp-studio[audio]"'
+        ) from exc
     detected_bpm = float(analysis.tempo_bpm or 0.0)
     acap_key, acap_pc, acap_scale = _parse_key_and_scale(analysis.key_root, analysis.key_scale)
 
@@ -1194,6 +1475,8 @@ def plan_acapella_match(
     if recommended_bpm is not None and (proj_bpm is None or abs(recommended_bpm - proj_bpm) >= 0.1):
         recommended_tools.append({
             "tool": "transport_set_tempo",
+            "router": "fl_transport",
+            "router_action": "set_tempo",
             "args": {"bpm": recommended_bpm},
             "reason": (
                 f"Align project tempo to acapella {best_candidate['relation'].replace('_', '-')} tempo "
@@ -1204,6 +1487,8 @@ def plan_acapella_match(
     if transpose_beat_semitones is not None and transpose_beat_semitones != 0:
         recommended_tools.append({
             "tool": "piano_roll_transpose",
+            "router": "fl_piano_roll",
+            "router_action": "transpose",
             "args": {"semitones": int(transpose_beat_semitones)},
             "reason": (
                 f"Transpose melodic/chord Piano Roll patterns by {transpose_beat_semitones:+d} semitones "

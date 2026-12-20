@@ -238,7 +238,7 @@ def test_longest_riser_at_96k_stays_within_the_frame_cap(tmp_path, monkeypatch):
 @needs_dsp
 def test_invalid_kind_and_path_are_rejected(tmp_path):
     with pytest.raises(ValueError):
-        audio_synth.synthesize_one_shot("cowbell", tmp_path / "x.wav")
+        audio_synth.synthesize_one_shot("kazoo", tmp_path / "x.wav")
     with pytest.raises(ValueError):
         audio_synth.synthesize_one_shot("kick", tmp_path / "x.mp3")
     with pytest.raises(ValueError):

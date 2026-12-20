@@ -415,22 +415,22 @@ def test_r1_low_per_duration_risers_1bar_fill_master_cap_and_stepped_curve(tmp_p
     )
     assert res["ok"] is True and res["committed"] is True
 
-    # Two distinct per-duration riser WAVs & Audio Clip channels (2 bar and 4 bar)!
-    assert (assets / "riser_128bpm_2bars.wav").is_file()
-    assert (assets / "riser_128bpm_4bars.wav").is_file()
+    # Two distinct per-duration riser WAVs & Audio Clip channels (shortened by 0.25-bar drop cutout: 1.75 & 3.75 bar)!
+    assert (assets / "riser_128bpm_1.75bars.wav").is_file()
+    assert (assets / "riser_128bpm_3.75bars.wav").is_file()
     after = flp_parser.inspect_flp(proj)
     ch_names = {c["index"]: c["name"] for c in after["channels"]}
-    assert "FX Riser (2 bar)" in ch_names.values()
-    assert "FX Riser (4 bar)" in ch_names.values()
+    assert "FX Riser (1.75 bar)" in ch_names.values()
+    assert "FX Riser (3.75 bar)" in ch_names.values()
 
     # Verify each riser clip uses the matching duration channel!
-    riser_2_ch = next(i for i, n in ch_names.items() if n == "FX Riser (2 bar)")
-    riser_4_ch = next(i for i, n in ch_names.items() if n == "FX Riser (4 bar)")
+    riser_2_ch = next(i for i, n in ch_names.items() if n == "FX Riser (1.75 bar)")
+    riser_4_ch = next(i for i, n in ch_names.items() if n == "FX Riser (3.75 bar)")
     clips = after["arrangements"][0]["clips"]
     r2_clips = [c for c in clips if c.get("channel") == riser_2_ch]
     r4_clips = [c for c in clips if c.get("channel") == riser_4_ch]
-    assert len(r2_clips) == 1 and r2_clips[0]["length_ticks"] == 2 * 384
-    assert len(r4_clips) == 1 and r4_clips[0]["length_ticks"] == 4 * 384
+    assert len(r2_clips) == 1 and r2_clips[0]["length_ticks"] == int(1.75 * 384)
+    assert len(r4_clips) == 1 and r4_clips[0]["length_ticks"] == int(3.75 * 384)
 
     # Single-drum-channel 1-bar section before fill MUST NOT have two overlapping clips on lane 1 at tick 0!
     lane1_bar1 = [c for c in clips if c["track"] == 1 and c["position_ticks"] == 0]
@@ -534,13 +534,14 @@ def test_r1_m2_midi_to_flp_respects_occupied_mixer_inserts_named_lanes_and_overf
     assert [c["mixer_track"] for c in res["channels"]] == [12, 13]
     assert [p["track"] for p in res["placements"]] == [8, 9]
 
-    # Overflow past insert 125: insert 124 is named -> voice 0 gets 125, voices 1 & 2 get mixer_track=None + warning!
+    # Overflow past real insert 125 (track 126 is hidden Current): insert 124 is named, insert 125 is free ->
+    # voice 0 gets 125, voices 1 & 2 get mixer_track=None + warning, and hidden Current (126) is never allocated!
     base_full = tmp_path / "base_124.flp"
     flp_builder.build_flp(
         base_full,
         tempo=120.0,
         channels=[{"name": "Kick", "kind": "sampler", "mixer_track": 1}],
-        mixer_tracks={"124": "Bus 124"},
+        mixer_tracks={"124": "Bus 124", "125": "Insert 125"},
         dry_run=False,
     )
     mid3 = tmp_path / "three.mid"

@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import sys
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -45,6 +46,10 @@ def _path(name: str) -> Path:
     return globals()[name] if name in globals() else __getattr__(name)
 
 SCRIPT_NAME = "ComposeWithLLM"
+# Monotonic time of the last run that the named Tools-menu trigger confirmed with a state
+# file; while it is recent, FL's "repeat last script" shortcut is known to repeat our script.
+_LAST_NAMED_RUN: float | None = None
+_LAST_NAMED_RUN_TTL_SEC = 60.0
 _PENDING_HINT = f"Run {SCRIPT_NAME} on the original Piano Roll or clear the request queue first."
 _LOCKED_QUEUE = ContextVar("piano_roll_locked_queue", default=None)
 _TARGET_ACTIONS = {
@@ -73,6 +78,10 @@ def _read_json(path: Path) -> Any | None:
         return None
 
 
+_REPLACE_RETRY_DEADLINE_SEC = 0.25
+_REPLACE_RETRY_SLEEP_SEC = 0.01
+
+
 def _write_json(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = None
@@ -80,10 +89,24 @@ def _write_json(path: Path, data: Any) -> None:
         with NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False) as stream:
             temporary = Path(stream.name)
             json.dump(data, stream, ensure_ascii=False, indent=2)
-        os.replace(temporary, path)
+        deadline = time.monotonic() + _REPLACE_RETRY_DEADLINE_SEC
+        while True:
+            try:
+                os.replace(temporary, path)
+                temporary = None
+                return
+            except PermissionError:
+                # Windows can briefly deny replace while FL's pyscript or AV holds the file open.
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise
+                time.sleep(min(_REPLACE_RETRY_SLEEP_SEC, remaining))
     finally:
         if temporary is not None:
-            temporary.unlink(missing_ok=True)
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                log.debug("could not remove temporary file %s", temporary, exc_info=True)
 
 
 def clear_request_queue() -> None:
@@ -108,8 +131,77 @@ def _queue_lock(request_path, timeout=15):
             _LOCKED_QUEUE.reset(token)
 
 
-def _has_pending_request(path):
-    return path.exists() and _read_json(path) != []
+def _clear_corrupt_request(path: Path, reason: str) -> None:
+    log.warning("Clearing corrupt Piano Roll request file %s (%s) back to []", path, reason)
+    try:
+        _write_json(path, [])
+    except OSError:
+        log.warning("Could not clear corrupt Piano Roll request file %s", path, exc_info=True)
+
+
+def _is_valid_action_item(item: Any) -> bool:
+    if not isinstance(item, dict):
+        return False
+    action = item.get("action")
+    return isinstance(action, str) and bool(action.strip())
+
+
+def _has_pending_request(path: Path) -> bool:
+    if not path.exists():
+        return False
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        _clear_corrupt_request(path, f"invalid UTF-8: {exc}")
+        return False
+    except OSError as exc:
+        log.warning("Could not read Piano Roll request file %s (%s); treating as pending", path, exc)
+        return True
+    if not raw.strip():
+        _clear_corrupt_request(path, "0-byte or whitespace-only")
+        return False
+    try:
+        data = json.loads(raw)
+    except (ValueError, RecursionError) as exc:
+        _clear_corrupt_request(path, f"invalid JSON: {exc}")
+        return False
+    if isinstance(data, list):
+        if not data:
+            return False
+        if not all(_is_valid_action_item(item) for item in data):
+            _clear_corrupt_request(
+                path,
+                "corrupt request list (every item must be a dict with a non-empty string 'action')",
+            )
+            return False
+        return True
+    if isinstance(data, dict):
+        if "actions" in data:
+            actions = data["actions"]
+            if not isinstance(actions, list):
+                _clear_corrupt_request(
+                    path,
+                    f"corrupt request envelope ('actions' must be a list, got {type(actions).__name__})",
+                )
+                return False
+            if actions and not all(_is_valid_action_item(item) for item in actions):
+                _clear_corrupt_request(
+                    path,
+                    "corrupt request envelope ('actions' items must be dicts with a non-empty string 'action')",
+                )
+                return False
+            if not actions and data.get("request_id") is None:
+                return False
+            return True
+        if _is_valid_action_item(data):
+            return True
+        _clear_corrupt_request(
+            path,
+            "corrupt request dict (missing list 'actions' and non-empty string 'action')",
+        )
+        return False
+    _clear_corrupt_request(path, f"unexpected JSON root type {type(data).__name__}")
+    return False
 
 
 @contextmanager
@@ -224,6 +316,7 @@ def _stage_locked(
     clear_on_trigger_failure: bool = False,
     allow_hotkey_fallback: bool = True,
 ):
+    global _LAST_NAMED_RUN
     from . import fl_windows
     from .keystroke import send_hotkey_windows
 
@@ -240,6 +333,17 @@ def _stage_locked(
     request_id = uuid4().hex
     clear_state()
     _write_json(request_path, {"request_id": request_id, "actions": actions})
+
+    mac_repeat_blocked = False
+    if allow_hotkey_fallback and sys.platform == "darwin":
+        verified = (
+            _LAST_NAMED_RUN is not None
+            and time.monotonic() - _LAST_NAMED_RUN < _LAST_NAMED_RUN_TTL_SEC
+        )
+        if not fl_windows.mac_repeat_fallback_allowed(verified):
+            # Blind Cmd+Opt+Y could run an unrelated script; only the named menu is allowed.
+            allow_hotkey_fallback = False
+            mac_repeat_blocked = True
 
     try:
         if allow_hotkey_fallback:
@@ -265,13 +369,24 @@ def _stage_locked(
         else:
             trigger = None
         state = wait_for_state(wait_sec, expected_request_id=request_id) if trigger else None
+        if state is not None and trigger not in (None, "hotkey"):
+            _LAST_NAMED_RUN = time.monotonic()
     except Exception:
         if clear_on_trigger_failure:
             _write_json(request_path, [])
         raise
 
-    if (trigger and state is None) or (
-        clear_on_trigger_failure and (trigger is None or state is None or state.get("errors"))
+    # A blind macOS "repeat last script" can fire without ComposeWithLLM running. With no
+    # acknowledgement for this request_id the request stays staged for a manual run, unless
+    # the caller asked for a clean queue.
+    keep_for_manual = (
+        trigger == "hotkey" and state is None and sys.platform == "darwin"
+        and not clear_on_trigger_failure
+    )
+    if not keep_for_manual and (
+        (trigger and state is None) or (
+            clear_on_trigger_failure and (trigger is None or state is None or state.get("errors"))
+        )
     ):
         _write_json(request_path, [])
 
@@ -286,8 +401,17 @@ def _stage_locked(
     }
     if state and state.get("errors"):
         result["error"] = state["errors"][0]["error"]
-    if trigger is None:
+    if keep_for_manual:
+        result["note"] = (
+            f"Sent Cmd+Opt+Y, but {SCRIPT_NAME} did not acknowledge request {request_id} within "
+            f"{wait_sec:g} s. The request is still queued: run Tools > Scripts > {SCRIPT_NAME} in "
+            "the original Piano Roll to apply it."
+        )
+    elif trigger is None:
         reason = run.get("reason") or "hotkey fallback disabled"
+        if mac_repeat_blocked:
+            reason += (" Set FLMCP_MAC_REPEAT_FALLBACK=1 to allow the Cmd+Opt+Y repeat-last-script"
+                       " shortcut")
         if clear_on_trigger_failure:
             result["note"] = (
                 f"Could not run {SCRIPT_NAME} ({reason}). The request queue was cleared."
@@ -298,7 +422,7 @@ def _stage_locked(
                 f"run Tools > Scripts > {SCRIPT_NAME}, or press Ctrl+Alt+Y (Cmd+Opt+Y) "
                 "if it was the last script run. The edits are queued until then."
             )
-    elif state is None:
+    elif state is None and not keep_for_manual:
         result["note"] = (
             f"No state received from {SCRIPT_NAME} within {wait_sec:g} s. The queue was emptied. "
             f"Check the piano roll before retrying. Menu: {run.get('reason') or 'opened'}."

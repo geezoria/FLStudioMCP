@@ -79,7 +79,7 @@ def test_capability_report(fl, monkeypatch):
 
     report = setup_service.capability_report(bridge_info={"bridge_version": "0.9.0"})
     assert report["bridge_version"] == "0.9.0" and report["bridge_version_source"] == "running"
-    assert report["bridge_version_mismatch"] and "setup_update_bridge" in report["bridge_hint"]
+    assert report["bridge_version_mismatch"] and "update_bridge" in report["bridge_hint"]
 
     monkeypatch.setattr(cli, "installed_fl_version", lambda: (26, 1, 7))
     monkeypatch.setattr(cli, "audio_extra_status",
@@ -110,7 +110,7 @@ def test_check_reports_fresh_machine(fl):
     assert {"bridge_script_missing", "piano_roll_script_missing", "controller_not_assigned"} <= ids
     assert all(i["fixable"] for i in report["issues"] if i["id"] != "bridge_never_ran")
     assert report["checks"]["midi"]["wake_port"] == "fLMCP"
-    assert any("setup_fix" in step for step in report["next_steps"])
+    assert any("fix" in step and "setup" in step for step in report["next_steps"])
 
 
 def test_check_flags_missing_port_and_multiple_instances(fl):

@@ -199,14 +199,18 @@ def read_midi(path, track=None, channel_filter=None, offset_bars=0.0, max_bars=N
             "time_signature": meter, "ppq": ppq, "format": fmt}
 
 
+_CAPTURED_CCS = frozenset({1, 7, 11})
+
+
 def _read_track_multitrack(data, index: int, event_budget: int, note_budget: int):
-    """Parse one SMF MTrk chunk capturing notes, tempos, meters, track name, and program changes."""
+    """Parse one SMF MTrk chunk capturing notes, tempos, meters, CC1/CC7/CC11, track name, and program changes."""
     reader = _Reader(data)
     name = None
     active = defaultdict(deque)
     notes: list[tuple[int, int, int, int, int, int]] = []
     tempos: list[tuple[int, int, int, int]] = []
     meters: list[tuple[int, int, int, tuple[int, int]]] = []
+    control_changes: list[tuple[int, int, int, int, int]] = []
     channel_programs: dict[int, int] = {}
     first_program: int | None = None
     tick, running, order = 0, None, 0
@@ -229,7 +233,11 @@ def _read_track_multitrack(data, index: int, event_budget: int, note_budget: int
             args = reader.take(1 if kind in (0xc, 0xd) else 2)
             if any(value >= 0x80 for value in args):
                 raise ValueError("Invalid MIDI channel event data")
-            if kind == 0xc:
+            if kind == 0xb:
+                controller, value = int(args[0]), int(args[1])
+                if controller in _CAPTURED_CCS:
+                    control_changes.append((tick, order, channel, controller, value))
+            elif kind == 0xc:
                 prog = int(args[0])
                 if channel not in channel_programs:
                     channel_programs[channel] = prog
@@ -264,6 +272,7 @@ def _read_track_multitrack(data, index: int, event_budget: int, note_budget: int
                     "name": name or "",
                     "channel_programs": channel_programs,
                     "first_program": first_program,
+                    "control_changes": control_changes,
                 },
                 notes,
                 tempos,
@@ -429,6 +438,18 @@ def read_midi_multitrack(path: str | Path) -> dict[str, Any]:
         else:
             primary_program = meta["first_program"]
 
+        track_ccs: list[dict[str, Any]] = [
+            {
+                "tick": int(cc_tick),
+                "bar": float(tick_to_bar(cc_tick)),
+                "channel": int(cc_ch),
+                "controller": int(cc_num),
+                "value": int(cc_val),
+                "normalized": round(cc_val / 127.0, 4),
+            }
+            for cc_tick, _cc_order, cc_ch, cc_num, cc_val in sorted(meta.get("control_changes") or ())
+        ]
+
         tracks_out.append({
             "track_index": meta["track_index"],
             "name": meta["name"],
@@ -438,6 +459,7 @@ def read_midi_multitrack(path: str | Path) -> dict[str, Any]:
             "is_drum": is_drum,
             "note_count": len(track_notes),
             "notes": track_notes,
+            "control_changes": track_ccs,
         })
 
     if max_end_bar == 0.0:

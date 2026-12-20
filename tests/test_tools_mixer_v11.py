@@ -74,6 +74,7 @@ class _FakeMixerBridge:
         EQ2: [f"Band {b} {k}" for b in range(1, 8) for k in ("level", "freq", "width", "type", "order")],
         LIMITER: [
             "Limiter ceiling",
+            "Gain",
             "Limiter gain",
             "Comp threshold",
             "Comp ratio",

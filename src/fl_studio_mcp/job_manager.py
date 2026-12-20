@@ -61,12 +61,63 @@ _WIN_ERROR_ACCESS_DENIED = 5
 
 _WIN_KERNEL32: Any | None = None
 _WIN_KERNEL32_LOCK = threading.Lock()
+_LIVE_MANAGER_IDS: set[str] = set()
+_LIVE_MANAGERS_LOCK = threading.Lock()
+_ALL_STATES = ACTIVE_STATES | FINISHED_STATES
+_MIN_JOB_TS = 0.0
+_MAX_JOB_TS = 4_102_444_800.0
+
+
+def _is_valid_status(value: Any, allowed: frozenset[str] = _ALL_STATES) -> bool:
+    return isinstance(value, str) and value in allowed
+
+
+def _valid_timestamp(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not math.isfinite(value):
+        return None
+    val = float(value)
+    return val if _MIN_JOB_TS <= val <= _MAX_JOB_TS else None
 
 
 def _parse_pid(raw: Any) -> int | None:
     if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
         return int(raw)
     return None
+
+
+def _parse_manager_id(raw: Any) -> str | None:
+    return raw.strip() if isinstance(raw, str) and raw.strip() else None
+
+
+def _register_live_manager(manager_id: str) -> None:
+    with _LIVE_MANAGERS_LOCK:
+        _LIVE_MANAGER_IDS.add(manager_id)
+
+
+def _unregister_live_manager(manager_id: str) -> None:
+    with _LIVE_MANAGERS_LOCK:
+        _LIVE_MANAGER_IDS.discard(manager_id)
+
+
+def _is_live_owner(
+    owner_pid: int | None,
+    owner_manager_id: str | None = None,
+    *,
+    self_manager_id: str | None = None,
+    allow_same_pid_alive: bool = False,
+) -> bool:
+    if owner_pid is None:
+        return False
+    if owner_pid != os.getpid():
+        return _pid_is_alive(owner_pid)
+    if owner_manager_id is not None:
+        if self_manager_id is not None and owner_manager_id == self_manager_id:
+            return True
+        with _LIVE_MANAGERS_LOCK:
+            return owner_manager_id in _LIVE_MANAGER_IDS
+    return allow_same_pid_alive and _pid_is_alive(owner_pid)
 
 
 def _get_win_kernel32() -> Any:
@@ -135,7 +186,7 @@ class UnknownJobError(ValueError):
 
 
 def _norm_path(p: str | os.PathLike[str]) -> str:
-    return os.path.normcase(os.path.abspath(os.fspath(p)))
+    return state_store.canonical_path_key(p)
 
 
 def _iso(ts: float) -> str:
@@ -145,7 +196,7 @@ def _iso(ts: float) -> str:
 class _Job:
     __slots__ = (
         "job_id", "kind", "label", "fn", "status", "progress", "message",
-        "created_at", "updated_at", "owner_pid", "read_only",
+        "created_at", "updated_at", "owner_pid", "owner_manager_id", "read_only",
         "created_mono", "started_mono", "finished_mono", "result", "error",
         "cancel_event", "done_event", "hooks", "conflict_paths", "future",
         "progress_callback", "last_forward", "seq",
@@ -160,6 +211,8 @@ class _Job:
         conflict_paths: tuple[str, ...],
         progress_callback: Callable[[float, str], None] | None,
         seq: int,
+        *,
+        owner_manager_id: str | None = None,
     ) -> None:
         self.job_id = job_id
         self.kind = kind
@@ -171,6 +224,7 @@ class _Job:
         self.created_at = time.time()
         self.updated_at = self.created_at
         self.owner_pid: int | None = os.getpid()
+        self.owner_manager_id: str | None = owner_manager_id
         self.read_only = False
         self.created_mono = time.monotonic()
         self.started_mono: float | None = None
@@ -232,6 +286,8 @@ class _Job:
             "run_sec": round(max(0.0, end - self.started_mono), 3) if self.started_mono is not None else 0.0,
             "cancel_requested": self.cancel_event.is_set(),
         }
+        if self.owner_manager_id is not None:
+            out["owner_manager_id"] = self.owner_manager_id
         if self.conflict_paths:
             out["conflict_paths"] = list(self.conflict_paths)
         if self.error is not None:
@@ -245,12 +301,13 @@ class _Job:
         seq: int,
         *,
         allow_same_pid_alive: bool = False,
+        self_manager_id: str | None = None,
     ) -> tuple[_Job, bool] | None:
-        """Rebuild a job summary from persisted JSON.
+        """Rebuild a job summary from persisted JSON, isolating malformed rows safely.
 
-        Active jobs whose owning PID is missing or no longer alive transition to
-        ``interrupted``; active jobs owned by another live process are preserved
-        as read-only snapshots without mutating disk state.
+        Active jobs whose owning PID/manager is missing or no longer alive transition to
+        ``interrupted``; active jobs owned by another live process or peer manager are
+        preserved as read-only snapshots without mutating disk state.
         """
         if not isinstance(data, dict):
             return None
@@ -262,16 +319,17 @@ class _Job:
             or not job_id.strip()
             or not isinstance(kind, str)
             or not kind.strip()
-            or status not in (ACTIVE_STATES | FINISHED_STATES)
+            or not _is_valid_status(status)
         ):
             return None
 
         raw_paths = data.get("conflict_paths")
         conflict_paths = (
-            tuple(str(p) for p in raw_paths if isinstance(p, str) and p)
+            tuple(_norm_path(p) for p in raw_paths if isinstance(p, str) and p.strip())
             if isinstance(raw_paths, list)
             else ()
         )
+        owner_manager_id = _parse_manager_id(data.get("owner_manager_id"))
         job = cls(
             job_id=job_id,
             kind=kind,
@@ -280,16 +338,13 @@ class _Job:
             conflict_paths=conflict_paths,
             progress_callback=None,
             seq=seq,
+            owner_manager_id=owner_manager_id,
         )
-        created_raw = data.get("created_at")
-        if isinstance(created_raw, (int, float)) and not isinstance(created_raw, bool) and math.isfinite(created_raw):
-            job.created_at = float(created_raw)
-
-        updated_raw = data.get("updated_at")
-        if isinstance(updated_raw, (int, float)) and not isinstance(updated_raw, bool) and math.isfinite(updated_raw):
-            job.updated_at = float(updated_raw)
-        else:
-            job.updated_at = job.created_at
+        created_ts = _valid_timestamp(data.get("created_at"))
+        if created_ts is not None:
+            job.created_at = created_ts
+        updated_ts = _valid_timestamp(data.get("updated_at"))
+        job.updated_at = updated_ts if updated_ts is not None else job.created_at
 
         owner_pid = _parse_pid(data.get("owner_pid"))
         job.owner_pid = owner_pid
@@ -319,13 +374,14 @@ class _Job:
 
         was_interrupted = False
         if status in ACTIVE_STATES:
-            owner_alive = (
-                owner_pid is not None
-                and (allow_same_pid_alive or owner_pid != os.getpid())
-                and _pid_is_alive(owner_pid)
+            owner_alive = _is_live_owner(
+                owner_pid,
+                owner_manager_id,
+                self_manager_id=self_manager_id,
+                allow_same_pid_alive=allow_same_pid_alive,
             )
             if owner_alive:
-                job.status = str(status)
+                job.status = status
                 job.read_only = True
                 job.finished_mono = None
             else:
@@ -338,7 +394,7 @@ class _Job:
                     job.message = "interrupted"
                 job.done_event.set()
         else:
-            job.status = str(status)
+            job.status = status
             err = data.get("error")
             job.error = str(err) if isinstance(err, str) and err else None
             job.finished_mono = now_mono
@@ -423,6 +479,8 @@ class BackgroundJobManager:
         self._cleared_ids: set[str] = set()
         self._seq = itertools.count(1)
         self._closed = False
+        self._manager_id = uuid.uuid4().hex[:12]
+        _register_live_manager(self._manager_id)
         self._persist = bool(persist)
         self._state_dir = Path(state_dir).expanduser() if state_dir is not None else None
         self._load_failed = False
@@ -441,12 +499,75 @@ class BackgroundJobManager:
             if not isinstance(row, dict):
                 dropped = True
                 continue
-            item = _Job.from_record(row, next(self._seq))
+            item = _Job.from_record(row, next(self._seq), self_manager_id=self._manager_id)
             if item is None:
                 dropped = True
                 continue
             rebuilt.append(item)
         return rebuilt, dropped
+
+    def _refresh_peer_jobs_locked(self) -> None:
+        """Refresh read-only peer job snapshots from disk so finished/dead peer jobs never linger."""
+        if not self._persist or not state_store.is_persistence_enabled() or self._load_failed:
+            return
+        status, data = state_store.load_state_status(_JOBS_STATE_NAMESPACE, base_dir=self._state_dir)
+        if status != "ok" or not isinstance(data, dict):
+            return
+        raw_jobs = data.get("jobs")
+        if not isinstance(raw_jobs, list):
+            return
+        seen_disk_ids: set[str] = set()
+        for row in raw_jobs:
+            if not isinstance(row, dict):
+                continue
+            jid = row.get("job_id")
+            if not isinstance(jid, str) or not jid.strip():
+                continue
+            seen_disk_ids.add(jid)
+            existing = self._jobs.get(jid)
+            if existing is not None and not existing.read_only:
+                continue
+            if jid in self._evicted_ids or jid in self._cleared_ids:
+                continue
+            item = _Job.from_record(row, existing.seq if existing is not None else next(self._seq), self_manager_id=self._manager_id)
+            if item is None:
+                continue
+            rebuilt, _was_int = item
+            rebuilt.read_only = True
+            if existing is not None:
+                existing.status = rebuilt.status
+                existing.progress = rebuilt.progress
+                existing.message = rebuilt.message
+                existing.updated_at = rebuilt.updated_at
+                existing.error = rebuilt.error
+                existing.conflict_paths = rebuilt.conflict_paths
+                existing.owner_pid = rebuilt.owner_pid
+                existing.owner_manager_id = rebuilt.owner_manager_id
+                if rebuilt.cancel_event.is_set():
+                    existing.cancel_event.set()
+                if rebuilt.status in FINISHED_STATES:
+                    if existing.finished_mono is None:
+                        existing.finished_mono = time.monotonic()
+                    existing.done_event.set()
+            else:
+                self._jobs[jid] = rebuilt
+
+        for jid in list(self._jobs):
+            job = self._jobs[jid]
+            if not job.read_only:
+                continue
+            if jid not in seen_disk_ids:
+                self._jobs.pop(jid, None)
+            elif job.status in ACTIVE_STATES and not _is_live_owner(
+                job.owner_pid, job.owner_manager_id, self_manager_id=self._manager_id,
+            ):
+                job.status = INTERRUPTED
+                job.error = INTERRUPTED_ERROR
+                job.updated_at = time.time()
+                job.finished_mono = time.monotonic()
+                if not job.message:
+                    job.message = "interrupted"
+                job.done_event.set()
 
     def _retain_rebuilt(self, rebuilt: list[tuple[_Job, bool]]) -> list[tuple[_Job, bool]]:
         active = [(j, w) for j, w in rebuilt if j.status in ACTIVE_STATES]
@@ -501,11 +622,15 @@ class BackgroundJobManager:
                             or not jid.strip()
                             or not isinstance(kind, str)
                             or not kind.strip()
-                            or status not in ACTIVE_STATES
+                            or not _is_valid_status(status, ACTIVE_STATES)
                             or jid in local_active_ids
                         ):
                             continue
-                        if _is_live_peer_pid(_parse_pid(row.get("owner_pid"))):
+                        if _is_live_owner(
+                            _parse_pid(row.get("owner_pid")),
+                            _parse_manager_id(row.get("owner_manager_id")),
+                            self_manager_id=self._manager_id,
+                        ):
                             peer_active.append(dict(row))
                 return {"jobs": peer_active + local_active}
 
@@ -551,7 +676,7 @@ class BackgroundJobManager:
                         or not jid.strip()
                         or not isinstance(kind, str)
                         or not kind.strip()
-                        or status not in (ACTIVE_STATES | FINISHED_STATES)
+                        or not _is_valid_status(status)
                     ):
                         continue
                     if jid in local_ids or jid in ignored_ids:
@@ -599,6 +724,99 @@ class BackgroundJobManager:
             if changed:
                 self._persist_locked()
 
+    def _reserve_and_persist_locked(self, candidate: _Job) -> None:
+        """Atomically check live peer output-path conflicts and persist ``candidate`` under lock.
+
+        Raises :class:`JobConflictError` when another live process or peer manager already
+        holds an active job overlapping ``candidate.conflict_paths``. Caller holds ``self._lock``.
+        """
+        if not self._persist or not state_store.is_persistence_enabled():
+            return
+        if self._load_failed and not self._recover_failed_load_locked():
+            log.warning("Not saving jobs state: existing file still cannot be read; refusing to overwrite")
+            return
+
+        ordered = [j for j in sorted(self._jobs.values(), key=lambda j: j.seq) if not j.read_only]
+        local_active = [j.summary_record() for j in ordered if j.status in ACTIVE_STATES]
+        local_finished = [j.summary_record() for j in ordered if j.status in FINISHED_STATES]
+        local_ids = {j.job_id for j in ordered} | {candidate.job_id}
+        ignored_ids = set(self._evicted_ids) | self._cleared_ids
+        want_paths = set(candidate.conflict_paths)
+        conflict: list[tuple[str, str, int | None]] = []
+
+        def _created_ts(row: dict[str, Any]) -> float:
+            ts = _valid_timestamp(row.get("created_at"))
+            return ts if ts is not None else 0.0
+
+        def _reserve_merge(disk: dict[str, Any] | None) -> dict[str, Any] | None:
+            disk_active: list[dict[str, Any]] = []
+            disk_finished: list[dict[str, Any]] = []
+            now = time.time()
+            if isinstance(disk, dict) and isinstance(disk.get("jobs"), list):
+                for row in disk["jobs"]:
+                    if not isinstance(row, dict):
+                        continue
+                    jid = row.get("job_id")
+                    kind = row.get("kind")
+                    status = row.get("status")
+                    if (
+                        not isinstance(jid, str)
+                        or not jid.strip()
+                        or not isinstance(kind, str)
+                        or not kind.strip()
+                        or not _is_valid_status(status)
+                    ):
+                        continue
+                    if jid in local_ids or jid in ignored_ids:
+                        continue
+                    if status in ACTIVE_STATES:
+                        owner_pid = _parse_pid(row.get("owner_pid"))
+                        owner_mgr = _parse_manager_id(row.get("owner_manager_id"))
+                        if not _is_live_owner(owner_pid, owner_mgr, self_manager_id=self._manager_id):
+                            interrupted = dict(row)
+                            interrupted["status"] = INTERRUPTED
+                            interrupted["error"] = INTERRUPTED_ERROR
+                            interrupted["updated_at"] = now
+                            if not interrupted.get("message"):
+                                interrupted["message"] = "interrupted"
+                            disk_finished.append(interrupted)
+                            continue
+                        if want_paths:
+                            raw_cp = row.get("conflict_paths")
+                            if isinstance(raw_cp, list):
+                                for p in raw_cp:
+                                    if isinstance(p, str) and p.strip():
+                                        np = _norm_path(p)
+                                        if np in want_paths:
+                                            conflict.append((jid, np, owner_pid))
+                                            return None
+                        disk_active.append(dict(row))
+                    else:
+                        disk_finished.append(dict(row))
+
+            merged_finished = disk_finished + local_finished
+            merged_finished.sort(key=_created_ts)
+            kept_finished = merged_finished[-self.max_retained:]
+            return {"jobs": kept_finished + disk_active + local_active + [candidate.summary_record()]}
+
+        try:
+            state_store.update_state(
+                _JOBS_STATE_NAMESPACE,
+                _reserve_merge,
+                base_dir=self._state_dir,
+            )
+        except (OSError, TimeoutError) as exc:
+            log.warning("Could not persist job reservation for %s: %s", candidate.job_id, exc)
+            return
+
+        if conflict:
+            holder_id, path, holder_pid = conflict[0]
+            pid_note = f" (pid {holder_pid})" if holder_pid is not None else ""
+            raise JobConflictError(
+                f"job {holder_id}{pid_note} is already writing {path}; wait for it, cancel it, "
+                "or choose another output path"
+            )
+
     # ----------------------------------------------------------------- submit
     def submit(
         self,
@@ -611,8 +829,10 @@ class BackgroundJobManager:
     ) -> dict[str, Any]:
         """Queue ``fn(job_ctx)``. Returns the job snapshot (``job_id``, ``status``…).
 
-        Raises :class:`JobConflictError` when an active job already holds one of
-        ``conflict_paths``, and ``RuntimeError`` after :meth:`shutdown`.
+        Atomically checks and reserves ``conflict_paths`` in persisted state across
+        processes before accepting the job. Raises :class:`JobConflictError` when
+        an active job already holds one of ``conflict_paths``, and ``RuntimeError``
+        after :meth:`shutdown`.
         """
         if not callable(fn):
             raise ValueError("fn must be callable")
@@ -630,7 +850,9 @@ class BackgroundJobManager:
             job = _Job(
                 uuid.uuid4().hex[:12], str(kind), str(label), fn, paths, progress_callback,
                 next(self._seq),
+                owner_manager_id=self._manager_id,
             )
+            self._reserve_and_persist_locked(job)
             self._jobs[job.job_id] = job
             for p in paths:
                 self._active_paths[p] = job.job_id
@@ -639,8 +861,9 @@ class BackgroundJobManager:
             except RuntimeError:
                 self._jobs.pop(job.job_id, None)
                 self._release_paths(job)
+                self._cleared_ids.add(job.job_id)
+                self._persist_locked()
                 raise
-            self._persist_locked()
             return job.snapshot()
 
     # -------------------------------------------------------------- execution
@@ -786,11 +1009,13 @@ class BackgroundJobManager:
     def status(self, job_id: str) -> dict[str, Any]:
         """Snapshot: status, progress 0..1, message, elapsed_sec, result or error."""
         with self._lock:
+            self._refresh_peer_jobs_locked()
             return self._get(job_id).snapshot()
 
     def list_jobs(self, include_finished: bool = True, limit: int = 20) -> list[dict[str, Any]]:
         """Newest first, without results (use :meth:`status`/:meth:`result` for those)."""
         with self._lock:
+            self._refresh_peer_jobs_locked()
             jobs = sorted(self._jobs.values(), key=lambda j: j.seq, reverse=True)
             if not include_finished:
                 jobs = [j for j in jobs if j.status in ACTIVE_STATES]
@@ -799,6 +1024,7 @@ class BackgroundJobManager:
     def active_count(self) -> int:
         """How many jobs are queued or running (all of them, not a listing window)."""
         with self._lock:
+            self._refresh_peer_jobs_locked()
             return sum(1 for j in self._jobs.values() if j.status in ACTIVE_STATES)
 
     def result(self, job_id: str, wait_sec: float = 0.0) -> dict[str, Any]:
@@ -807,17 +1033,37 @@ class BackgroundJobManager:
         Blocks the calling thread: from async code run it via ``anyio.to_thread``.
         """
         with self._lock:
+            self._refresh_peer_jobs_locked()
             job = self._get(job_id)
+            is_peer = job.read_only
         wait = min(MAX_WAIT_SEC, max(0.0, float(wait_sec)))
         if wait > 0:
-            job.done_event.wait(wait)
+            if is_peer:
+                deadline = time.monotonic() + wait
+                while True:
+                    with self._lock:
+                        self._refresh_peer_jobs_locked()
+                        cur = self._jobs.get(str(job_id))
+                        if cur is None or cur.status in FINISHED_STATES:
+                            break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    time.sleep(min(0.05, remaining))
+            else:
+                job.done_event.wait(wait)
         with self._lock:
+            if is_peer:
+                self._refresh_peer_jobs_locked()
+                cur = self._jobs.get(str(job_id))
+                return (cur or job).snapshot()
             return job.snapshot()
 
     # ----------------------------------------------------------------- cancel
     def cancel(self, job_id: str) -> dict[str, Any]:
         """Request cancellation and run the job's cancel hooks (outside the lock)."""
         with self._lock:
+            self._refresh_peer_jobs_locked()
             job = self._get(job_id)
             if job.status in FINISHED_STATES:
                 snap = job.snapshot(with_result=False)
@@ -849,13 +1095,16 @@ class BackgroundJobManager:
         Preserves active ``queued``/``running`` jobs owned by other live PIDs on disk.
         """
         with self._lock:
+            self._refresh_peer_jobs_locked()
             finished_ids = [jid for jid, j in self._jobs.items() if j.status in FINISHED_STATES]
             for jid in finished_ids:
                 self._jobs.pop(jid, None)
                 self._cleared_ids.add(jid)
             stale_peer_ids = [
                 jid for jid, j in self._jobs.items()
-                if j.read_only and not _is_live_peer_pid(j.owner_pid)
+                if j.read_only and not _is_live_owner(
+                    j.owner_pid, j.owner_manager_id, self_manager_id=self._manager_id,
+                )
             ]
             for jid in stale_peer_ids:
                 self._jobs.pop(jid, None)
@@ -867,6 +1116,7 @@ class BackgroundJobManager:
         """Cancel every active job (running hooks) and stop the worker pool."""
         with self._lock:
             self._closed = True
+            _unregister_live_manager(self._manager_id)
             active = [
                 j.job_id for j in self._jobs.values()
                 if j.status in ACTIVE_STATES and not j.read_only
@@ -972,6 +1222,7 @@ def configure_job_manager(
         if prev is not None:
             with prev._lock:
                 prev._persist = False
+                _unregister_live_manager(prev._manager_id)
         _default = BackgroundJobManager(
             max_workers=max_workers,
             max_retained=max_retained,
@@ -998,6 +1249,7 @@ def reset_job_manager(*, wait: bool = False, clear_persisted: bool = False) -> N
                 prev_persisted = prev._persist
                 prev_state_dir = prev._state_dir
                 prev._persist = False
+                _unregister_live_manager(prev._manager_id)
     if prev is not None:
         prev.shutdown(wait=wait)
     if clear_persisted:

@@ -25,11 +25,13 @@ ALLOW_SETUP_WRITE_ENV = "FLMCP_ALLOW_SETUP_WRITE"
 
 _FALSY = frozenset({"0", "false", "no", "off"})
 _WIN_VERBATIM_DRIVE_RE = re.compile(r"^\\\\\?\\([A-Za-z]:\\)(.*)", re.DOTALL)
-_WIN_VERBATIM_UNC_RE = re.compile(r"^\\\\\?\\UNC\\(.*)", re.IGNORECASE | re.DOTALL)
+_WIN_VERBATIM_UNC_RE = re.compile(r"^(?:\\\\\?|\\\?\?)\\UNC\\(.*)", re.IGNORECASE | re.DOTALL)
 _WIN_ADMIN_DRIVE_SHARE_RE = re.compile(r"^([A-Za-z])\$$")
 _WIN_LOOPBACK_IPV4_RE = re.compile(r"^127(?:\.\d{1,3}){3}$")
 _WIN_IPV6_HOST_RE = re.compile(r"^\[?[0-9a-fA-F:]+\]?$")
 _WIN_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:(?:[/\\]|$)")
+_MCPB_PLACEHOLDER_RE = re.compile(r"^\$\{(?:user_config\.[A-Za-z0-9_.-]+|__dirname)\}$")
+_UNEXPANDED_ENV_VAR_RE = re.compile(r"\$\{[^{}]+\}")
 
 
 def _strip_win_prefix(raw: str) -> str:
@@ -47,11 +49,13 @@ def _strip_win_prefix(raw: str) -> str:
 
 
 def _is_win_device_namespace(raw: str) -> bool:
-    """True for Windows raw device namespaces (``\\\\.\\...``, ``\\\\?\\GLOBALROOT``, bare ``\\\\?\\C:``…)."""
+    """True for Windows raw/NT device namespaces (``\\\\.\\...``, ``\\??\\...``, ``\\\\?\\GLOBALROOT``, bare ``\\\\?\\C:``…)."""
     if sys.platform != "win32":
         return False
     norm = raw.replace("/", "\\")
     if norm.startswith("\\\\.\\") or norm == "\\\\.":
+        return True
+    if norm.startswith("\\??\\") or norm == "\\??":
         return True
     if norm.startswith("\\\\?\\") or norm == "\\\\?":
         return not (_WIN_VERBATIM_DRIVE_RE.match(norm) or _WIN_VERBATIM_UNC_RE.match(norm))
@@ -248,12 +252,14 @@ def allowed_roots() -> list[Path]:
     sep = ";" if sys.platform == "win32" else os.pathsep
     for part in raw.split(sep):
         entry = part.strip()
-        if not entry:
+        if not entry or _MCPB_PLACEHOLDER_RE.fullmatch(entry):
             continue
         _validate_raw_text(entry, purpose=ALLOWED_DIRS_ENV)
         if _is_win_device_namespace(entry):
             raise ValueError(f"{ALLOWED_DIRS_ENV} entry must not target a Windows device namespace: {entry!r}")
         expanded = os.path.expandvars(entry)
+        if _UNEXPANDED_ENV_VAR_RE.search(expanded):
+            raise ValueError(f"{ALLOWED_DIRS_ENV} contains unexpanded environment variable: {entry!r}")
         _validate_raw_text(expanded, purpose=ALLOWED_DIRS_ENV)
         if _is_win_device_namespace(expanded):
             raise ValueError(f"{ALLOWED_DIRS_ENV} entry must not target a Windows device namespace: {entry!r}")

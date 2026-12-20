@@ -16,6 +16,7 @@ import sys
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from ._controls import ELECTRONIC_FUZZY_SPECS
 from ._live_cache import (
     _compact_plugin_key,
     _normalize_param_label,
@@ -253,10 +254,11 @@ _FUZZY_SPECS: tuple[tuple[str, tuple[tuple[str, float], ...], tuple[str, ...], t
         (r"\bslide\s*time\b", 0.76),
     ), (r"\bmode\b", r"\bon\b", r"\bmono\b", r"\blegato\b"), ("glide", "portamento")),
     ("drive", (
-        (r"\b(?:dist(?:ortion)?|overdrive|tube|tape|preamp)\s*(?:drive|amt|amount|gain|level)\b", 0.88),
+        (r"\b(?:dist(?:ortion)?|overdrive|tube|tape|pre\s*-?\s*amp)\s*(?:drive|amt|amount|gain|level)\b", 0.88),
         (r"\bdrive\b", 0.82),
+        (r"\bpre\s*-?\s*amp\b", 0.80),
         (r"\boverdrive\b", 0.78),
-    ), (r"\bfilter\b", r"\bflt\b", r"\btype\b", r"\bmode\b"), ("drive", "overdrive", "distortion")),
+    ), (r"\bfilter\b", r"\bflt\b", r"\btype\b", r"\bmode\b"), ("drive", "overdrive", "distortion", "preamp")),
     ("saturation", (
         (r"\bsat(?:uration)?(?:\s*(?:amt|amount|level|threshold|drive))?\b", 0.88),
         (r"\b(?:warmth|grit|crunch|punish)\b", 0.72),
@@ -322,6 +324,7 @@ _FUZZY_SPECS: tuple[tuple[str, tuple[tuple[str, float], ...], tuple[str, ...], t
         (r"\b(?:master|main|output|out|post)\s*(?:vol(?:ume)?|gain|level)\b", 0.88),
         (r"^(?:output|volume|level)$", 0.72),
     ), (r"\bosc\b", r"\bsub\b", r"\bnoise\b", r"\breverb\b", r"\bdelay\b", r"\bfx\b", r"\bwet\b", r"\bdry\b"), ("output", "master", "volume")),
+    *ELECTRONIC_FUZZY_SPECS,
 )
 
 
@@ -329,12 +332,28 @@ def _tokenize_param(name: str) -> set[str]:
     return set(_TOKEN_RE.findall(_normalize_param_label(name)))
 
 
+def _parse_spec_safe_range(spec: Mapping[str, Any]) -> tuple[float, float] | None:
+    raw_sr = spec.get("safe_range")
+    if isinstance(raw_sr, (list, tuple)) and len(raw_sr) == 2:
+        try:
+            lo, hi = float(raw_sr[0]), float(raw_sr[1])
+            if math.isfinite(lo) and math.isfinite(hi):
+                lo, hi = (lo, hi) if lo <= hi else (hi, lo)
+                lo = max(0.0, min(1.0, lo))
+                hi = max(lo, min(1.0, hi))
+                if (lo, hi) != (0.0, 1.0):
+                    return (lo, hi)
+        except (TypeError, ValueError):
+            pass
+    return None
+
+
 def _collect_profile_candidates(
     profile: Mapping[str, Any],
     useful: list[dict[str, Any]],
     *,
     tier: int,
-    candidates: list[tuple[int, float, int, int, str, dict[str, Any], int | None]],
+    candidates: list[tuple[int, float, int, int, str, dict[str, Any], int | None, tuple[float, float] | None]],
 ) -> None:
     prof_controls = profile.get("controls") or {}
     if not isinstance(prof_controls, Mapping):
@@ -345,6 +364,7 @@ def _collect_profile_candidates(
             continue
         raw_pol = spec.get("polarity")
         spec_pol = int(raw_pol) if isinstance(raw_pol, int) and not isinstance(raw_pol, bool) and raw_pol in (-1, 1) else None
+        spec_sr = _parse_spec_safe_range(spec)
         if tier == 2:
             # Learned cache entries come from JSON on disk: match strictly via exact normalized
             # parameter-label equality (never evaluate untrusted regexes from plugin_profiles.json).
@@ -356,7 +376,7 @@ def _collect_profile_candidates(
                 continue
             for p in useful:
                 if p["norm"] == target_norm:
-                    candidates.append((tier, 1.0, -len(p["name"]), -p["index"], sem_key, p, spec_pol))
+                    candidates.append((tier, 1.0, -len(p["name"]), -p["index"], sem_key, p, spec_pol, spec_sr))
             continue
 
         raw_pats = spec.get("patterns")
@@ -377,7 +397,7 @@ def _collect_profile_candidates(
             for rank, pat in enumerate(patterns):
                 if _safe_regex_search(pat, norm):
                     conf = max(0.95, round(1.0 - 0.02 * rank, 4))
-                    candidates.append((tier, conf, -len(p["name"]), -p["index"], sem_key, p, spec_pol))
+                    candidates.append((tier, conf, -len(p["name"]), -p["index"], sem_key, p, spec_pol, spec_sr))
                     break
 
 
@@ -433,9 +453,9 @@ def map_plugin_parameters(
             "display": display,
         })
 
-    # Candidate tuple: (tier, confidence, -len(name), -index, semantic_key, param_dict, polarity_override)
+    # Candidate tuple: (tier, confidence, -len(name), -index, semantic_key, param_dict, polarity_override, safe_range)
     # tier: 2 = user live-learned, 1 = static curated, 0 = heuristic fuzzy
-    candidates: list[tuple[int, float, int, int, str, dict[str, Any], int | None]] = []
+    candidates: list[tuple[int, float, int, int, str, dict[str, Any], int | None, tuple[float, float] | None]] = []
 
     if learned is not None:
         _collect_profile_candidates(learned, useful, tier=2, candidates=candidates)
@@ -461,7 +481,7 @@ def map_plugin_parameters(
                     best_conf = round(0.60 + 0.20 * ratio, 4)
             if best_conf >= 0.60:
                 best_conf = min(0.90, best_conf)
-                candidates.append((0, best_conf, -len(p["name"]), -p["index"], sem_key, p, None))
+                candidates.append((0, best_conf, -len(p["name"]), -p["index"], sem_key, p, None, None))
 
     # Global highest-priority, highest-confidence greedy assignment preventing duplicate parameter indices.
     candidates.sort(key=lambda item: (item[0], item[1], item[2], item[3]), reverse=True)
@@ -471,7 +491,7 @@ def map_plugin_parameters(
     learned_matched = False
     sem_controls = pkg.SEMANTIC_CONTROLS
 
-    for tier, conf, _neg_len, _neg_idx, sem_key, p, pol_override in candidates:
+    for tier, conf, _neg_len, _neg_idx, sem_key, p, pol_override, sr_override in candidates:
         if sem_key in assigned_controls or p["index"] in used_indices:
             continue
         used_indices.add(p["index"])
@@ -484,7 +504,9 @@ def map_plugin_parameters(
         )
         if sem_key == "stereo_width" and "stereo separation" in p["norm"]:
             ctrl_polarity = -1
-        assigned_controls[sem_key] = {
+        elif sem_key == "saturation" and "saturation threshold" in p["norm"]:
+            ctrl_polarity = -1
+        ctrl_entry: dict[str, Any] = {
             "index": p["index"],
             "name": p["name"],
             "value": round(p["value"], 6),
@@ -492,6 +514,9 @@ def map_plugin_parameters(
             "confidence": round(conf, 4),
             "polarity": ctrl_polarity,
         }
+        if sr_override is not None:
+            ctrl_entry["safe_range"] = sr_override
+        assigned_controls[sem_key] = ctrl_entry
 
     if learned is not None and learned_matched:
         profile_matched = True

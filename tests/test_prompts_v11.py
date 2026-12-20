@@ -12,6 +12,7 @@ from fl_studio_mcp import prompts
 ORIGINAL = {"make_beat", "write_chord_progression", "hum_to_melody", "flip_song_to_dnb", "mix_check",
             "project_overview", "version_safe_arrange", "master_to_reference"}
 NEW = {"vocal_production", "build_kit_workflow", "arrange_from_reference", "first_run_setup"}
+MP9 = {"match_reference_mix", "export_release_pack", "create_fl_script"}
 
 
 def _server() -> MCPServer:
@@ -32,8 +33,8 @@ def test_prompt_inventory_and_titles():
     async def exercise():
         async with Client(_server()) as client:
             listed = {p.name: p for p in (await client.list_prompts()).prompts}
-            assert set(listed) == ORIGINAL | NEW
-            assert len(listed) == 12
+            assert set(listed) == ORIGINAL | NEW | MP9
+            assert len(listed) == 15
             titles = {name: listed[name].title for name in NEW}
             assert titles == {
                 "vocal_production": "Vocal Production Pass",
@@ -143,7 +144,7 @@ def test_key_list_has_all_24_keys():
     ("prompt", "argument", "value", "expected"),
     [
         ("make_beat", "genre", "", prompts.DRUM_GENRES),
-        ("make_beat", "genre", "TR", ("trap",)),
+        ("make_beat", "genre", "TR", ("trap", "dark_trap")),
         ("make_beat", "bpm", "1", ("120", "124", "128", "140", "150", "174")),
         ("make_beat", "bars", "", ("4", "8", "16", "32")),
         ("write_chord_progression", "mood", "", prompts.MOODS),
@@ -151,7 +152,7 @@ def test_key_list_has_all_24_keys():
         ("master_to_reference", "target_lufs", "-1", ("-14", "-11")),
         ("arrange_from_reference", "template", "", prompts.TEMPLATES),
         ("arrange_from_reference", "template", "club", ("house_club",)),
-        ("vocal_production", "style", "r", ("rap_dry", "radio_podcast", "modern_pop", "airy_rnb", "aggressive_trap")),
+        ("vocal_production", "style", "r", ("rap_dry", "rock", "radio_podcast", "modern_pop", "airy_rnb", "aggressive_trap")),
         ("build_kit_workflow", "style", "", prompts.KIT_STYLES),
         ("build_kit_workflow", "key", "f# m", ("F# minor", "F# major")),
         ("build_kit_workflow", "project_path", "", ()),
@@ -190,8 +191,8 @@ def test_completions_end_to_end():
             assert client.server_capabilities.completions is not None
             beat = PromptReference(type="ref/prompt", name="make_beat")
             result = await client.complete(beat, {"name": "genre", "value": "ho"})
-            assert result.completion.values == ["house"]
-            assert result.completion.total == 1 and result.completion.has_more is False
+            assert result.completion.values == ["house", "phonk"]
+            assert result.completion.total == 2 and result.completion.has_more is False
 
             keys = await client.complete(PromptReference(type="ref/prompt", name="write_chord_progression"),
                                          {"name": "key", "value": ""})

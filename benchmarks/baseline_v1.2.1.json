@@ -1,0 +1,77 @@
+{
+  "schema_version": 1,
+  "flmcp_version": "1.2.1",
+  "platform": "win32",
+  "python": "3.12.10",
+  "timestamp_utc": "2026-12-19T22:09:05.591398+00:00",
+  "total_duration_sec": 31.483,
+  "pillars": {
+    "preview": {
+      "pillar": "preview",
+      "available": false,
+      "render_8bar_ms": null,
+      "onset_f1": 0.0,
+      "chroma_cosine": 0.0,
+      "automation_delta_db": 0.0,
+      "broken_flp_catch_rate": 0.0,
+      "pedalboard_available": false,
+      "note": "flp_preview module not yet implemented (v1.2.1 requires closing FL + 12-40s FL64/OsxFL CLI render).",
+      "duration_sec": 0.0
+    },
+    "convergence": {
+      "pillar": "convergence",
+      "closed_sound_available": false,
+      "closed_mix_available": false,
+      "open_loop_timbral_reduction_pct": 32.22,
+      "closed_loop_timbral_reduction_pct": 32.22,
+      "sound_non_regression_rate": 1.0,
+      "multitrack_score_gain": 0.0,
+      "masking_reduction_db": 0.0,
+      "mix_true_peak_violations": 0,
+      "mix_non_regression_rate": 0.0,
+      "duration_sec": 0.005
+    },
+    "audio_ai": {
+      "pillar": "audio_ai",
+      "opaque_recall_at_5": 0.0,
+      "opaque_mrr": 0.0,
+      "opaque_ndcg_at_5": 0.0,
+      "sample_query_latency_ms": 0.84,
+      "audio_similarity_p_at_3": 0.8889,
+      "clap_supported": false,
+      "bs_roformer_supported": false,
+      "dsp_mean_si_sdr_db": 4.56,
+      "drum_onset_f1": 1.0,
+      "bass_note_f1": 0.0,
+      "chord_frame_accuracy": 0.0,
+      "groove_extraction_available": false,
+      "duration_sec": 2.244
+    },
+    "platform_v2": {
+      "pillar": "platform_v2",
+      "script_studio_available": false,
+      "script_templates_count": 0,
+      "script_sandbox_pass_rate": 0.0,
+      "script_simulation_pass_rate": 0.0,
+      "http_auth_available": false,
+      "http_auth_pass_rate": 0.0,
+      "console_sse_supported": false,
+      "console_update_latency_ms": 2500.0,
+      "duration_sec": 0.008
+    },
+    "ux_eval": {
+      "pillar": "ux_eval",
+      "flbench_passed": 75,
+      "flbench_total": 75,
+      "flbench_pass_rate": 1.0,
+      "agent_eval_passed": 20,
+      "agent_eval_total": 20,
+      "compact_tool_count": 15,
+      "flat_tool_count": 278,
+      "compact_schema_chars": 28874,
+      "schema_reduction_pct": 93.86,
+      "js_console_tests_passed": 14,
+      "duration_sec": 29.225
+    }
+  }
+}

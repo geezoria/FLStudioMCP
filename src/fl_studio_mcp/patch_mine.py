@@ -41,7 +41,7 @@ import time
 from pathlib import Path
 from typing import Any, Iterable
 
-from . import flp_parser, flp_writer, paths
+from . import flp_parser, flp_writer, path_guard, paths
 
 log = logging.getLogger(__name__)
 
@@ -61,9 +61,12 @@ _PLUG_BASE_MODERN = 0x7000
 _PLUG_BASE_LEGACY = 0x2000  # FL 12 .. 24.1 projects and mixer presets
 _PLUG_BASE_LEGACY_SINCE = (12,)  # older files may use 0x3000 (FL 3 presets)
 _PLUG_SPAN = 0x2000
+_PLUG_SPAN_MODERN = 0x8000  # FL 24.2+ dynamic mixer: 512 tracks * 64 slots (0x7000..0xEFFF)
 _TRACK_PARAM_FIRST = 0x1F40  # REC_Mixer_First: track-level params live on slot 0
 _TRACK_PARAM_LAST = 0x21FF   # sends end at REC_Plug_First + 0x2000 + 0x1FF
 _MAX_TRACKS = 127
+_MAX_TRACKS_MODERN = 512
+_FL_MACRO_PATH_RE = re.compile(r"^%(?:FLStudio[A-Za-z0-9_]*|Data)%(.*)$", re.IGNORECASE | re.DOTALL)
 
 _CHANNEL_END_KEYS = frozenset({64, 65, 99, 103, 42, 236, 233, 238, 225})
 _CHANNEL_TYPES = {0: "sampler", 2: "generator", 3: "layer", 4: "audio_clip", 5: "automation"}
@@ -89,7 +92,7 @@ _ROLE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
         ("synth", r"\b(?:synth\w*|osc|saw|supersaw|square|sytrus|3x osc|flex|harmor|harmless|"
                   r"serum|vital|massive|poizone|toxic biohazard|morphine|sakura|transistor bass|"
                   r"gms|autogun|ogun|sawer|vengeance|spire|sylenth1?|nexus|omnisphere)\b"),
-        ("master", r"\b(?:master\w*|mastering|limiter|maximus|glue)\b"),
+        ("master", r"\bmaster(?:ing|ed|s)?\b"),
         ("send", r"\b(?:send|sends|bus|re+verb\w*|delay|chorus|flanger|echo)\b"),
     )
 )
@@ -211,17 +214,32 @@ def _resolve_reference(raw: str, base_dir: Path) -> Path | None:
 def _validate_refs(item: dict[str, Any], base_dir: Path, warnings: list[str]) -> None:
     sample = item.get("sample_path")
     if sample:
-        found = _resolve_reference(sample, base_dir)
-        item["sample_path_resolved"] = str(found) if found else None
-        if found is None:
-            warnings.append(f"Sample not found: {sample}")
+        try:
+            _guard_graft_sample_path(sample, purpose="patch sample")
+        except ValueError as exc:
+            item["sample_path_resolved"] = None
+            warnings.append(f"Sample path blocked by path_guard: {sample} ({exc})")
+        else:
+            found = _resolve_reference(sample, base_dir)
+            item["sample_path_resolved"] = str(found) if found else None
+            if found is None:
+                warnings.append(f"Sample not found: {sample}")
     plugin = (item.get("plugin") or "").strip()
     state = item.get("ev213") or b""
     if plugin.lower() in _WRAPPER_NAMES and state:
         binary = flp_parser._plugin_path(memoryview(state))
         item["plugin_path"] = binary
-        if binary and _resolve_reference(binary, base_dir) is None:
-            warnings.append(f"Plugin binary for {item.get('name') or plugin!r} not found: {binary}")
+        if binary:
+            try:
+                _guard_graft_sample_path(binary, purpose="plugin binary")
+            except ValueError as exc:
+                warnings.append(
+                    f"Plugin binary path for {item.get('name') or plugin!r} blocked by path_guard: "
+                    f"{binary} ({exc})"
+                )
+            else:
+                if _resolve_reference(binary, base_dir) is None:
+                    warnings.append(f"Plugin binary for {item.get('name') or plugin!r} not found: {binary}")
 
 
 # ---------------------------------------------------------------------------
@@ -434,6 +452,9 @@ def _chain_sha(slots: list[dict[str, Any]], ev225: bytes) -> str:
     return _sha256(*parts)
 
 
+_MASTER_NAME_RE = re.compile(r"\bmaster(?:ing|ed|s)?\b", re.IGNORECASE)
+
+
 def _mixer_item(path: Path, header: dict[str, Any], track: dict[str, Any], ev225: bytes,
                 source_kind: str) -> dict[str, Any]:
     name = track["name"] or (path.stem if source_kind == "fst_mixer" else
@@ -460,8 +481,22 @@ def _mixer_item(path: Path, header: dict[str, Any], track: dict[str, Any], ev225
         "ev225_raw": ev225, "source_version": header["version_text"], "source_path": str(path),
         "source_kind": source_kind, "mixer_track": track["index"], "warnings": warnings,
     }
-    item["role_tags"] = infer_role_tags(name, *plugin_names, *(s.get("display_name") for s in slots),
-                                        path.parent.name if source_kind == "fst_mixer" else None)
+    tags = infer_role_tags(
+        name,
+        *plugin_names,
+        *(s.get("display_name") for s in slots),
+        path.parent.name if source_kind == "fst_mixer" else None,
+    )
+    # Restrict role="master" strictly to mixer_track == 0 (on .flp tracks) or track/preset names matching master.
+    is_master_track = source_kind == "flp_mixer" and int(track["index"]) == 0
+    name_is_master = bool(_MASTER_NAME_RE.search((name or "").replace("_", " ")))
+    folder_is_master = source_kind == "fst_mixer" and bool(_MASTER_NAME_RE.search(path.parent.name.replace("_", " ")))
+    if is_master_track or name_is_master or folder_is_master:
+        if "master" not in tags:
+            tags.append("master")
+    else:
+        tags = [t for t in tags if t != "master"]
+    item["role_tags"] = tags
     item["sha256"] = _chain_sha(slots, ev225)
     return item
 
@@ -516,7 +551,7 @@ def _ev225_base(records: list[tuple[int, int, int]], *, version: Any = None) -> 
     `0x2000` (only FL 3-era presets use `0x3000`); without one the lowest id decides.
     """
     items = [pid >> 16 for _, pid, _ in records]
-    if any(_PLUG_BASE_MODERN <= item < _PLUG_BASE_MODERN + _PLUG_SPAN for item in items):
+    if any(_PLUG_BASE_MODERN <= item < _PLUG_BASE_MODERN + _PLUG_SPAN_MODERN for item in items):
         return _PLUG_BASE_MODERN
     legacy = [item for item in items if _PLUG_BASE_LEGACY <= item < _PLUG_BASE_LEGACY + _PLUG_SPAN]
     if not legacy:
@@ -529,7 +564,8 @@ def _ev225_base(records: list[tuple[int, int, int]], *, version: Any = None) -> 
 def _decode_pid(pid: int, base: int) -> tuple[int, int, int] | None:
     """`(track, slot, offset)` for a plugin-range parameter id, else None (global params)."""
     item = pid >> 16
-    if not base <= item < base + _PLUG_SPAN:
+    span = _PLUG_SPAN_MODERN if base == _PLUG_BASE_MODERN else _PLUG_SPAN
+    if not base <= item < base + span:
         return None
     local = item - base
     return local >> 6, local & 0x3F, pid & 0xFFFF
@@ -576,8 +612,9 @@ def merge_ev225_records(existing_ev225: bytes, preset_ev225: bytes, *, target_in
     the result has no duplicate keys from the preset. Global records (outside the plugin
     range) of the preset are ignored.
     """
-    if not 0 <= int(target_insert) <= _MAX_TRACKS - 1:
-        raise ValueError(f"target_insert must be 0..{_MAX_TRACKS - 1}, got {target_insert}")
+    max_tracks = _MAX_TRACKS_MODERN if target_base == _PLUG_BASE_MODERN else _MAX_TRACKS
+    if not 0 <= int(target_insert) <= max_tracks - 1:
+        raise ValueError(f"target_insert must be 0..{max_tracks - 1}, got {target_insert}")
     if not 1 <= max_slots <= _MAX_SLOTS:
         raise ValueError(f"max_slots must be 1..{_MAX_SLOTS}, got {max_slots}")
     if not 0 <= int(slot_offset) < max_slots:
@@ -862,14 +899,9 @@ def build_mixer_slot_events(slots: list[dict[str, Any]], *, unicode: bool = True
 # SQLite index
 # ---------------------------------------------------------------------------
 
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
-CREATE TABLE IF NOT EXISTS files (
-    path TEXT PRIMARY KEY, mtime_ns INTEGER NOT NULL, size INTEGER NOT NULL,
-    origin TEXT, status TEXT NOT NULL, error TEXT, indexed_at REAL
-);
+_PATCHES_TABLE_DDL = """
 CREATE TABLE IF NOT EXISTS patches (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     path TEXT NOT NULL,
     kind TEXT NOT NULL,
     source_kind TEXT NOT NULL,
@@ -896,6 +928,51 @@ CREATE INDEX IF NOT EXISTS patches_path ON patches(path);
 CREATE INDEX IF NOT EXISTS patches_kind ON patches(kind);
 CREATE INDEX IF NOT EXISTS patches_plugin ON patches(plugin COLLATE NOCASE);
 """
+
+_PATCHES_COLUMNS = (
+    "id, path, kind, source_kind, origin, name, plugin, plugins, role_tags, "
+    "source_version, channel_index, mixer_track, ch_type, color_bgr, sample_path, "
+    "slot_count, slots_json, warnings, sha256, ev212, ev213, ev225"
+)
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS files (
+    path TEXT PRIMARY KEY, mtime_ns INTEGER NOT NULL, size INTEGER NOT NULL,
+    origin TEXT, status TEXT NOT NULL, error TEXT, indexed_at REAL
+);
+""" + _PATCHES_TABLE_DDL
+
+
+def _migrate_patches_autoincrement(conn: sqlite3.Connection) -> None:
+    """Ensure existing `patches` tables use `INTEGER PRIMARY KEY AUTOINCREMENT` without recycling IDs."""
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'patches'"
+    ).fetchone()
+    if row is None or not isinstance(row[0], str):
+        return
+    if "autoincrement" in row[0].lower():
+        return
+    max_id = int(conn.execute("SELECT COALESCE(MAX(id), 0) FROM patches").fetchone()[0] or 0)
+    with conn:
+        conn.execute("DROP TABLE IF EXISTS patches_legacy_noauto")
+        conn.execute("ALTER TABLE patches RENAME TO patches_legacy_noauto")
+        conn.executescript(_PATCHES_TABLE_DDL)
+        conn.execute(
+            f"INSERT INTO patches ({_PATCHES_COLUMNS}) "
+            f"SELECT {_PATCHES_COLUMNS} FROM patches_legacy_noauto ORDER BY id"
+        )
+        conn.execute("DROP TABLE patches_legacy_noauto")
+        if max_id > 0:
+            cur = conn.execute(
+                "UPDATE sqlite_sequence SET seq = MAX(seq, ?) WHERE name = 'patches'",
+                (max_id,),
+            )
+            if cur.rowcount == 0:
+                conn.execute(
+                    "INSERT INTO sqlite_sequence(name, seq) VALUES ('patches', ?)",
+                    (max_id,),
+                )
 
 
 def default_db_path() -> Path:
@@ -925,6 +1002,7 @@ def _connect_rw(db: Path) -> sqlite3.Connection:
         conn.execute("PRAGMA busy_timeout=10000")
         conn.execute("PRAGMA journal_mode=WAL")
         conn.executescript(_SCHEMA)
+        _migrate_patches_autoincrement(conn)
         conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('schema', ?)", (str(SCHEMA_VERSION),))
         # Older indexes dropped high slots, or skipped a preset containing only high slots.
         # Revisit those files on their next scan, including roots outside this run.
@@ -1100,22 +1178,37 @@ def index_patches(roots: Iterable[str | Path] | None = None, *, include_factory:
                     stats["unchanged"] += 1
                     continue
                 status, error, harvest = "ok", None, None
+                transient_io_error = False
                 try:
                     harvest = harvest_file(file)
                     if harvest["skipped"] and not harvest["channels"] and not harvest["mixers"]:
                         status = "skipped"
-                except (OSError, ValueError, struct.error) as exc:
+                except OSError as exc:
+                    # Transient OS/permission error: do NOT stamp new mtime/size as scanned so
+                    # the next healthy scan automatically retries and re-indexes this preset.
+                    status, error = "stale", str(exc)
+                    transient_io_error = True
+                except (ValueError, struct.error) as exc:
                     status, error = "error", str(exc)
                 with conn:
-                    conn.execute("DELETE FROM patches WHERE path = ?", (key,))
-                    if harvest is not None:
-                        _store(conn, key, origin, harvest)
-                    conn.execute(
-                        "INSERT OR REPLACE INTO files(path, mtime_ns, size, origin, status, error, indexed_at)"
-                        " VALUES (?, ?, ?, ?, ?, ?, ?)",
-                        (key, st.st_mtime_ns, st.st_size, origin, status, error, time.time()),
-                    )
-                if status == "error":
+                    if transient_io_error:
+                        stored_mtime = prior[0] if prior is not None else -1
+                        stored_size = prior[1] if prior is not None else -1
+                        conn.execute(
+                            "INSERT OR REPLACE INTO files(path, mtime_ns, size, origin, status, error, indexed_at)"
+                            " VALUES (?, ?, ?, ?, 'stale', ?, ?)",
+                            (key, stored_mtime, stored_size, origin, error, time.time()),
+                        )
+                    else:
+                        conn.execute("DELETE FROM patches WHERE path = ?", (key,))
+                        if harvest is not None:
+                            _store(conn, key, origin, harvest)
+                        conn.execute(
+                            "INSERT OR REPLACE INTO files(path, mtime_ns, size, origin, status, error, indexed_at)"
+                            " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                            (key, st.st_mtime_ns, st.st_size, origin, status, error, time.time()),
+                        )
+                if status == "error" or transient_io_error:
                     stats["errors"] += 1
                     if len(errors) < 20:
                         errors.append({"path": key, "error": error or ""})
@@ -1234,6 +1327,33 @@ def search_patches(query: str = "", *, kind: str | None = None, plugin: str | No
     return {"ok": True, "db_path": str(db), "count": len(results), "indexed_total": total, "results": results}
 
 
+def _guard_graft_sample_path(sample_path: Any, *, purpose: str = "patch sample") -> None:
+    """Guard any non-macro concrete `sample_path` on a graft via `path_guard` (and reject unsafe FL macros)."""
+    if sample_path is None:
+        return
+    if isinstance(sample_path, str):
+        if "\x00" in sample_path:
+            raise ValueError(f"{purpose} path must not contain NUL bytes")
+        if any(ord(ch) < 0x20 for ch in sample_path):
+            raise ValueError(f"{purpose} path must not contain ASCII control characters")
+        stripped = sample_path.strip()
+        if not stripped:
+            return
+        if stripped.casefold().startswith(("%flstudio", "%data%")):
+            m = _FL_MACRO_PATH_RE.match(stripped)
+            if not m:
+                raise ValueError(f"Malformed FL Studio macro in {purpose} path: {sample_path!r}")
+            rest = m.group(1)
+            if rest.startswith(("\\\\", "//")) or "\\\\" in stripped or "//" in stripped:
+                raise ValueError(f"{purpose} macro path must not contain UNC or double-slash prefixes: {sample_path!r}")
+            if ":" in stripped:
+                raise ValueError(f"{purpose} macro path must not contain ':' (drive or alternate data stream): {sample_path!r}")
+            if any(seg == ".." or seg.strip() == ".." for seg in re.split(r"[/\\]+", stripped)):
+                raise ValueError(f"{purpose} macro path must not contain parent-directory traversal ('..'): {sample_path!r}")
+            return
+    path_guard.guard_path(sample_path, mode="read", purpose=purpose, allow_missing=True)
+
+
 def get_patch_graft(patch_id: int, *, target_version: Any = DEFAULT_TARGET_VERSION,
                     allow_newer: bool = False, db_path: str | Path | None = None) -> dict[str, Any]:
     """The graft for an indexed patch. Channel states stored in the index are used directly;
@@ -1251,6 +1371,7 @@ def get_patch_graft(patch_id: int, *, target_version: Any = DEFAULT_TARGET_VERSI
         conn.close()
     if row is None:
         raise ValueError(f"No indexed patch with id {patch_id}")
+    path_guard.guard_path(row["path"], mode="read", purpose="patch source", allow_missing=True)
     meta = _row_dict(row)
     if row["kind"] == "channel" and row["ev212"] is not None and row["ev213"] is not None:
         ev212, ev213 = bytes(row["ev212"]), bytes(row["ev213"])
@@ -1260,6 +1381,7 @@ def get_patch_graft(patch_id: int, *, target_version: Any = DEFAULT_TARGET_VERSI
         graft = {k: meta[k] for k in ("plugin", "name", "ch_type", "color_bgr", "sample_path", "source_version",
                                        "source_path", "source_kind", "channel_index", "mixer_track",
                                        "role_tags", "sha256")}
+        _guard_graft_sample_path(graft.get("sample_path"), purpose="patch sample")
         return {"ok": True, "kind": "channel", **graft, "ev212": ev212, "ev213": ev213, "warnings": warnings}
     if row["kind"] == "channel":
         graft = extract_channel_graft(row["path"], channel_index=row["channel_index"] or 0,
@@ -1269,4 +1391,5 @@ def get_patch_graft(patch_id: int, *, target_version: Any = DEFAULT_TARGET_VERSI
                                           target_version=target_version, allow_newer=allow_newer)
     if graft["sha256"] != row["sha256"]:
         raise ValueError(f"{row['path']} changed since it was indexed; re-run index_patches")
+    _guard_graft_sample_path(graft.get("sample_path"), purpose="patch sample")
     return graft

@@ -20,6 +20,7 @@ Supported actions:
   - export_only               no-op, just refresh state file
 """
 
+from bisect import bisect_left
 import flpianoroll as flp
 import json
 import os
@@ -48,7 +49,10 @@ def _script_dir():
     for entry in reversed(getattr(sys, "path", ()) or ()):
         if not entry or not isinstance(entry, str) or entry.lower().endswith(".zip"):
             continue
-        candidate = os.path.abspath(entry)
+        try:
+            candidate = os.path.abspath(entry)
+        except OSError:
+            continue
         if _has_file(os.path.join(candidate, _SCRIPT_FILENAME)):
             return candidate
     try:
@@ -91,13 +95,13 @@ def _quarters(data, key, default=0):
 
 def _native_fields(note, values):
     for key in ("velocity", "pan", "release", "fcut", "fres"):
-        if key in values and hasattr(note, key):
+        if values.get(key) is not None and hasattr(note, key):
             setattr(note, key, max(0.0, min(1.0, float(values[key]))))
     for key, low, high in (("color", 0, 15), ("pitchofs", -120, 120)):
-        if key in values:
+        if values.get(key) is not None:
             setattr(note, key, max(low, min(high, int(values[key]))))
     for key in ("slide", "porta", "muted"):
-        if key in values:
+        if values.get(key) is not None:
             setattr(note, key, bool(values[key]))
 
 
@@ -192,7 +196,7 @@ def _add_chord(req):
         n = flp.Note()
         n.number = max(0, min(127, int(d["midi"])))
         n.velocity = 0.8
-        n.time = base_time + int(ppq * float(d.get("offset", 0)))
+        n.time = max(0, base_time + int(round(ppq * float(d.get("offset", 0)))))
         n.length = max(1, round(ppq * _quarters(d, "duration", base_dur)))
         _native_fields(n, req)
         _native_fields(n, d)
@@ -201,32 +205,54 @@ def _add_chord(req):
     return added
 
 
+def _index_by_pitch(criteria):
+    """Group (pitch, tick) criteria by pitch, with sorted ticks for bisecting."""
+    index = {}
+    for midi, tick in criteria:
+        index.setdefault(midi, []).append(tick)
+    for ticks in index.values():
+        ticks.sort()
+    return index
+
+
+def _near_criterion(index, midi, tick, tol):
+    """True when some criterion has this pitch and |criterion tick - tick| <= tol.
+
+    Same answer as scanning every criterion, in O(log M) instead of O(M).
+    """
+    ticks = index.get(midi)
+    if not ticks:
+        return False
+    pos = bisect_left(ticks, tick - tol)
+    return pos < len(ticks) and ticks[pos] <= tick + tol
+
+
 def _delete_notes(req):
     ppq = flp.score.PPQ
     criteria = []
     for d in req.get("notes", []):
         criteria.append((int(d["midi"]), round(ppq * _quarters(d, "time"))))
+    index = _index_by_pitch(criteria)
+    tol = ppq // 16
     deleted = 0
     for i in range(flp.score.noteCount - 1, -1, -1):
         n = flp.score.getNote(i)
-        for midi, t in criteria:
-            if n.number == midi and abs(n.time - t) <= ppq // 16:
-                flp.score.deleteNote(i)
-                deleted += 1
-                break
+        if _near_criterion(index, n.number, n.time, tol):
+            flp.score.deleteNote(i)
+            deleted += 1
     return deleted
 
 
 def _quantize(req):
     ppq = flp.score.PPQ
     grid_q = _quarters(req, "grid", 1)  # in quarter notes
-    grid_ticks = max(1, int(ppq * grid_q))
+    grid_ticks = max(1, int(round(ppq * grid_q)))
     strength = max(0.0, min(1.0, float(req.get("strength", 1.0))))
     moved = 0
     for i in range(flp.score.noteCount):
         n = flp.score.getNote(i)
         snapped = round(n.time / grid_ticks) * grid_ticks
-        target = int(n.time + (snapped - n.time) * strength)
+        target = max(0, int(round(n.time + (snapped - n.time) * strength)))
         if target != n.time:
             n.time = target
             moved += 1
@@ -261,7 +287,7 @@ def _duplicate(req):
         n = flp.score.getNote(i)
         if src <= n.time < src + length:
             clone = n.clone()
-            clone.time = n.time + delta
+            clone.time = max(0, n.time + delta)
             new_notes.append(clone)
     for n in new_notes:
         flp.score.addNote(n)
@@ -274,29 +300,41 @@ def _edit_notes(req):
     ppq = flp.score.PPQ
     bar = ppq * _quarters_per_bar()
     tol = max(1, ppq // 16)
+    midi_filter = filters.get("midi")
+    midi_min = filters.get("midi_min")
+    midi_max = filters.get("midi_max")
+    color_filter = filters.get("color")
+    start_bars = filters.get("start_bars")
+    end_bars = filters.get("end_bars")
+    raw_matches = filters.get("matches")
     matches = None
-    if "matches" in filters:
-        matches = [(int(m["midi"]), round(float(m["time_bars"]) * bar)) for m in filters["matches"]]
+    if raw_matches is not None:
+        matches = _index_by_pitch(
+            [(int(m["midi"]), round(float(m["time_bars"]) * bar)) for m in raw_matches]
+        )
     # Take references before altering times or pitches, which can affect note order.
     notes = [flp.score.getNote(i) for i in range(flp.score.noteCount)]
+    edited = 0
     for n in notes:
-        if ("midi" in filters and n.number != filters["midi"]
-                or n.number < filters.get("midi_min", 0) or n.number > filters.get("midi_max", 127)
-                or "color" in filters and n.color != filters["color"]
-                or "start_bars" in filters and n.time < round(filters["start_bars"] * bar)
-                or "end_bars" in filters and n.time >= round(filters["end_bars"] * bar)
-                or matches is not None and not any(
-                    n.number == midi and abs(n.time - t) <= tol for midi, t in matches)):
+        if ((midi_filter is not None and n.number != midi_filter)
+                or (midi_min is not None and n.number < midi_min)
+                or (midi_max is not None and n.number > midi_max)
+                or (color_filter is not None and n.color != color_filter)
+                or (start_bars is not None and n.time < round(float(start_bars) * bar))
+                or (end_bars is not None and n.time >= round(float(end_bars) * bar))
+                or (matches is not None and not _near_criterion(matches, n.number, n.time, tol))):
             continue
         _native_fields(n, changes)
-        if "velocity_delta" in changes:
+        if changes.get("velocity_delta") is not None:
             n.velocity = max(0., min(1., n.velocity + changes["velocity_delta"]))
-        if "duration_bars" in changes:
+        if changes.get("duration_bars") is not None:
             n.length = max(1, round(bar * changes["duration_bars"]))
-        if "time_delta_bars" in changes:
+        if changes.get("time_delta_bars") is not None:
             n.time = max(0, n.time + round(bar * changes["time_delta_bars"]))
-        if "transpose" in changes:
+        if changes.get("transpose") is not None:
             n.number = max(0, min(127, n.number + changes["transpose"]))
+        edited += 1
+    return edited
 
 
 def _set_timeline_selection(req):
@@ -321,23 +359,23 @@ def _dispatch(req):
     if action == "clear":
         _clear()
     elif action == "add_notes":
-        _add_notes(req)
+        return {"applied_count": _add_notes(req)}
     elif action == "import_notes":
         return _import_notes(req)
     elif action == "add_chord":
-        _add_chord(req)
+        return {"applied_count": _add_chord(req)}
     elif action == "edit_notes":
-        _edit_notes(req)
+        return {"applied_count": _edit_notes(req)}
     elif action == "delete_notes":
-        _delete_notes(req)
+        return {"applied_count": _delete_notes(req)}
     elif action == "quantize":
-        _quantize(req)
+        return {"applied_count": _quantize(req)}
     elif action == "transpose":
         _transpose(req)
     elif action == "humanize":
         _humanize(req)
     elif action == "duplicate":
-        _duplicate(req)
+        return {"applied_count": _duplicate(req)}
     elif action == "set_timeline_selection":
         return {"timeline_selection": _set_timeline_selection(req)}
     elif action == "export_only":
@@ -346,26 +384,90 @@ def _dispatch(req):
         raise ValueError(f"Unknown Piano Roll action: {action}")
 
 
+def _reset_queue_file(handle):
+    handle.seek(0)
+    try:
+        handle.write(b"[]")
+    except TypeError:
+        handle.write("[]")
+    handle.truncate()
+    handle.flush()
+
+
 def _process_queue():
     request_id = None
     try:
-        with open(REQUEST, "r+", encoding="utf-8") as f:
-            content = json.load(f)
+        with open(REQUEST, "r+b") as f:
+            raw_bytes = f.read()
+            if not raw_bytes.strip():
+                _reset_queue_file(f)
+                return {
+                    "applied_count": 0,
+                    "errors": [{
+                        "index": 0,
+                        "action": None,
+                        "error": "Empty or 0-byte fLMCP_request.json; queue reset to [].",
+                    }],
+                }
+            try:
+                raw = raw_bytes.decode("utf-8")
+            except UnicodeDecodeError as decode_exc:
+                _reset_queue_file(f)
+                return {
+                    "applied_count": 0,
+                    "errors": [{
+                        "index": 0,
+                        "action": None,
+                        "error": f"Non-UTF-8 bytes in fLMCP_request.json ({decode_exc}); queue reset to [].",
+                    }],
+                }
+            try:
+                content = json.loads(raw)
+            except Exception as parse_exc:
+                _reset_queue_file(f)
+                return {
+                    "applied_count": 0,
+                    "errors": [{
+                        "index": 0,
+                        "action": None,
+                        "error": f"Invalid JSON in fLMCP_request.json ({parse_exc}); queue reset to [].",
+                    }],
+                }
             if isinstance(content, dict):
                 if "actions" in content:
                     request_id = content.get("request_id")
                     content = content["actions"]
                 else:
                     content = [content]  # legacy single-action request
-            if not isinstance(content, list) or (not content and request_id is None):
+            if not isinstance(content, list):
+                _reset_queue_file(f)
+                err_state = {
+                    "applied_count": 0,
+                    "errors": [{
+                        "index": 0,
+                        "action": None,
+                        "error": f"Malformed fLMCP_request.json (expected list of actions, got {type(content).__name__}); queue reset to [].",
+                    }],
+                }
+                if request_id is not None:
+                    err_state["request_id"] = request_id
+                return err_state
+            if not content and request_id is None:
                 return
             # Consume this file before editing. A timed-out callback must never
             # reopen the path and erase a later request.
-            f.seek(0)
-            f.write("[]")
-            f.truncate()
-    except Exception:
+            _reset_queue_file(f)
+    except FileNotFoundError:
         return
+    except Exception as exc:
+        return {
+            "applied_count": 0,
+            "errors": [{
+                "index": 0,
+                "action": None,
+                "error": f"Could not read fLMCP_request.json: {exc}",
+            }],
+        }
     action_state = {"applied_count": 0, "errors": []}
     if request_id is not None:
         action_state["request_id"] = request_id
@@ -373,7 +475,13 @@ def _process_queue():
         try:
             result = _dispatch(req)
             if result:
-                action_state.update(result)
+                if "applied_count" in result:
+                    action_state["applied_count"] += int(result["applied_count"])
+                    rest = {k: v for k, v in result.items() if k != "applied_count"}
+                    if rest:
+                        action_state.update(rest)
+                else:
+                    action_state.update(result)
         except Exception as exc:
             action_state["errors"].append({"index": index,
                                            "action": req.get("action") if isinstance(req, dict) else None,

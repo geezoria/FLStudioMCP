@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import logging
+import math
 import re
 import sys
+import threading
 import time
 from collections.abc import Callable, Collection
 from functools import partial
+from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from anyio import to_thread
@@ -16,7 +19,7 @@ from pydantic import Field
 
 from .. import __version__, mcp_ux, path_guard, session_console
 from ..action_journal import ActionJournal, get_journal
-from ..bridge_client import get_client
+from ..bridge_client import BridgeClient, get_client
 from ..file_bridge import is_installed as pr_installed, read_state as pr_state
 from ..paths import piano_roll_dir
 from ._meta import ToolRegistrar
@@ -24,25 +27,58 @@ from ._meta import ToolRegistrar
 log = logging.getLogger(__name__)
 
 
-def _midi_status() -> dict:
+def _bridge_content_match() -> bool | None:
+    """Compare installed bridge script SHA against bundled copy (True/False, or None if unavailable)."""
+    try:
+        from .. import cli, paths
+
+        src = cli.bundled_bridge_dir() / cli.BRIDGE_SCRIPT
+        if not src.is_file():
+            return None
+        dest = paths.bridge_dir() / cli.BRIDGE_SCRIPT
+        if not dest.is_file():
+            return None
+        src_sha = cli._sha(src)
+        dest_sha = cli._sha(dest)
+        if src_sha is None or dest_sha is None:
+            return None
+        return dest_sha == src_sha
+    except Exception:  # noqa: BLE001 - health check must never raise
+        return None
+
+
+def _setup_cmd_hint(action: str, *, compact: bool) -> str:
+    if compact:
+        return f"fl_project(action='setup', args={{'action': {action!r}}})"
+    return f"fl_setup(action={action!r})"
+
+
+def _midi_status(*, compact: bool = False, content_match: bool | None = None) -> dict:
     try:
         info = get_client().ping()
     except Exception as e:
+        setup_check_call = _setup_cmd_hint("check", compact=compact)
         return {
             "online": False,
             "error": str(e),
             "hint": (
                 "Enable the fLMCP Bridge controller script in FL Studio "
                 "(Options > MIDI Settings, controller type 'fLMCP Bridge'). "
-                "Run `flmcp doctor` in a terminal for a full diagnosis."
+                f"Run {setup_check_call} or `flmcp doctor` for a full diagnosis."
             ),
         }
     status = {"online": True, **info}
     bridge_version = info.get("bridge_version")
+    update_call = _setup_cmd_hint("update_bridge", compact=compact)
     if bridge_version and bridge_version != __version__:
         status["update_hint"] = (
             f"FL is running bridge script {bridge_version} but the server is {__version__}. "
-            "Run `flmcp install`, then restart FL Studio (or MIDI Settings > Update scripts)."
+            f"Run {update_call} (or `flmcp install`), then restart FL Studio (or MIDI Settings > Update scripts)."
+        )
+    elif content_match is False:
+        status["update_hint"] = (
+            f"Installed bridge script content differs from bundled {__version__} (SHA mismatch). "
+            f"Run {update_call} (or `flmcp install`), then restart FL Studio (or MIDI Settings > Update scripts)."
         )
     return status
 
@@ -72,6 +108,9 @@ COMPACT_CONSOLE_TOOLS: dict[str, str] = {
     "job_cancel": "fl_project",
     "sync_reload": "fl_flp",
     "sync_mark_reloaded": "fl_flp",
+    "transport_play": "fl_transport",
+    "transport_stop": "fl_transport",
+    "project_save": "fl_project",
 }
 FLAT_CONSOLE_TOOLS: dict[str, str] = {
     "refresh": "fl_session_console",
@@ -84,6 +123,9 @@ FLAT_CONSOLE_TOOLS: dict[str, str] = {
     "job_cancel": "fl_job_cancel",
     "sync_reload": "project_sync_handoff",
     "sync_mark_reloaded": "project_sync_handoff",
+    "transport_play": "transport_play",
+    "transport_stop": "transport_stop",
+    "project_save": "project_save",
 }
 
 
@@ -98,6 +140,9 @@ COMPACT_CONSOLE_TOOL_ACTIONS: dict[str, str] = {
     "job_cancel": "job_cancel",
     "sync_reload": "sync_handoff",
     "sync_mark_reloaded": "sync_handoff",
+    "transport_play": "play",
+    "transport_stop": "stop",
+    "project_save": "save",
 }
 COMPACT_CONSOLE_ACTIONS = COMPACT_CONSOLE_TOOL_ACTIONS
 
@@ -156,6 +201,25 @@ def _console_project(project_path: str | None, project_name: str | None, memory:
         "bpm": bpm,
         "key": context.get("key"),
         "scale": context.get("scale"),
+    }
+
+
+def _console_memory_summary(
+    memory: dict[str, Any] | None,
+    *,
+    file_exists: bool,
+) -> dict[str, Any]:
+    mixer_roles = (memory or {}).get("mixer_roles")
+    channel_roles = (memory or {}).get("channel_roles")
+    track_roles_count = (
+        (len(mixer_roles) if isinstance(mixer_roles, dict) else 0)
+        + (len(channel_roles) if isinstance(channel_roles, dict) else 0)
+    )
+    decisions = (memory or {}).get("decisions")
+    has_decisions = isinstance(decisions, list) and len(decisions) > 0
+    return {
+        "exists": bool(file_exists or track_roles_count > 0 or has_decisions),
+        "track_roles_count": track_roles_count,
     }
 
 
@@ -235,7 +299,8 @@ def _console_journal(history: dict[str, Any]) -> list[dict[str, Any]]:
     rows = []
     for entry in history.get("entries") or []:
         summary = entry.get("note") or entry.get("error") or entry.get("strategy") or ""
-        if entry.get("rolled_back"):
+        rolled_back = bool(entry.get("rolled_back", False))
+        if rolled_back:
             summary = f"{summary} (rolled back)".strip()
         rows.append({
             "id": entry.get("id"),
@@ -243,20 +308,94 @@ def _console_journal(history: dict[str, Any]) -> list[dict[str, Any]]:
             "tool": entry.get("tool"),
             "summary": summary,
             "ok": bool(entry.get("ok")),
+            "strategy": entry.get("strategy"),
+            "rolled_back": rolled_back,
         })
     return rows
 
 
-def _capabilities(midi: dict[str, Any]) -> dict[str, Any]:
+def _linear_peak_to_dbfs(value: Any, *, allow_silent_floor: bool = False) -> float | None:
+    """Convert FL Studio's linear Master peak (`0.0..1.0+`) into dBFS (`-60.0..+dB`)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    v = float(value)
+    if not math.isfinite(v):
+        return None
+    if v < 0.0:
+        return round(max(-60.0, v), 2)
+    if v == 0.0:
+        return -60.0 if allow_silent_floor else None
+    return round(max(-60.0, 20.0 * math.log10(v)), 2)
+
+
+_CONSOLE_META_TIMEOUT_SEC = 1.5
+
+
+def _fetch_live_console_metadata(
+    client: Any,
+    notes: list[str],
+    *,
+    timeout: float = _CONSOLE_META_TIMEOUT_SEC,
+) -> dict[str, Any] | None:
+    """Read live `project.metadata` with a bounded timeout so the console never stalls."""
+    if not isinstance(client, BridgeClient):
+        try:
+            reply = client.call("project.metadata")
+            return reply if isinstance(reply, dict) else None
+        except Exception as exc:  # noqa: BLE001
+            notes.append(f"project.metadata failed: {exc}")
+            return None
+    holder: dict[str, Any] = {"reply": None, "error": None}
+    done = threading.Event()
+
+    def _run() -> None:
+        try:
+            reply = client.call("project.metadata")
+            if isinstance(reply, dict):
+                holder["reply"] = reply
+        except Exception as exc:  # noqa: BLE001
+            holder["error"] = exc
+        finally:
+            done.set()
+
+    t = threading.Thread(target=_run, name="flmcp-meta-console-probe", daemon=True)
+    t.start()
+    if not done.wait(max(0.05, float(timeout))):
+        notes.append(f"project.metadata timed out after {timeout:.1f}s")
+        return None
+    if holder["error"] is not None:
+        notes.append(f"project.metadata failed: {holder['error']}")
+        return None
+    return holder["reply"]
+
+
+def _capabilities(
+    midi: dict[str, Any],
+    *,
+    compact: bool = False,
+    content_match: bool | None = None,
+) -> dict[str, Any]:
     """`setup_service.capability_report`, never raising: `fl_ping` must always answer."""
     try:
         from .. import setup_service
 
         bridge_info = midi if midi.get("online") else None
-        return setup_service.capability_report(bridge_info=bridge_info)
+        report = setup_service.capability_report(bridge_info=bridge_info)
     except Exception as exc:  # noqa: BLE001 - a failed probe must not fail the health check
         log.debug("capability report failed", exc_info=True)
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+    if isinstance(report, dict) and report.get("ok") is not False:
+        out = dict(report)
+        if "bridge_content_match" not in out:
+            out["bridge_content_match"] = content_match
+        if (out.get("bridge_version_mismatch") or out.get("bridge_content_match") is False) and not out.get("bridge_hint"):
+            update_call = _setup_cmd_hint("update_bridge", compact=compact)
+            out["bridge_hint"] = (
+                f"Run {update_call}, then restart FL Studio (or reload the MIDI script) "
+                "so FL runs the matching bridge."
+            )
+        return out
+    return report
 
 
 def _global_undo_gated(plan: list[dict[str, Any]], *, skip_blocked: bool) -> list[dict[str, Any]]:
@@ -287,12 +426,116 @@ _JOB_WAIT_CHUNK_SEC = 0.5
 
 
 def _live_bridge() -> Any:
-    """The bridge client for best-effort FL edits, or None when it can't be created."""
+    """The connected bridge client for best-effort FL edits, or None when offline/unavailable."""
     try:
-        return get_client()
+        client = get_client()
     except Exception:  # noqa: BLE001 - takes still resolve in the store without FL
         log.debug("bridge client unavailable", exc_info=True)
         return None
+    is_conn = getattr(client, "is_connected", None)
+    if callable(is_conn):
+        try:
+            if not is_conn():
+                return None
+        except Exception:  # noqa: BLE001
+            log.debug("bridge is_connected() probe failed", exc_info=True)
+            return None
+    return client
+
+
+def _commit_compose_take_to_flp(
+    take: dict[str, Any],
+    flp_path: str,
+    *,
+    target_channel: int | None = None,
+) -> dict[str, Any]:
+    """Commit a kept compose take's notes into a new versioned pattern in `flp_path`."""
+    from .. import flp_parser, project_sync
+    from .project import _changed_flag_check, get_tx_manager
+
+    raw_notes = take.get("notes")
+    if not isinstance(raw_notes, list) or not raw_notes:
+        raise ValueError("Kept take contains no notes to commit to the .flp")
+    ch_idx: int
+    if target_channel is not None:
+        if isinstance(target_channel, bool) or not isinstance(target_channel, int) or target_channel < 0:
+            raise ValueError("target_channel must be a non-negative integer")
+        ch_idx = int(target_channel)
+    elif isinstance(take.get("channel"), int) and not isinstance(take.get("channel"), bool) and take["channel"] >= 0:
+        ch_idx = int(take["channel"])
+    else:
+        ch_idx = 0
+
+    flp_notes: list[dict[str, Any]] = []
+    for n in raw_notes:
+        if not isinstance(n, dict) or n.get("midi") is None:
+            continue
+        item: dict[str, Any] = {
+            "channel": ch_idx,
+            "midi": int(n["midi"]),
+            "start_bar": float(n.get("start_bar", n.get("time_bars", 0.0))),
+            "length_bars": float(n.get("length_bars", n.get("duration_bars", 0.25))),
+        }
+        if n.get("velocity") is not None:
+            item["velocity"] = float(n["velocity"])
+        if n.get("pan") is not None:
+            item["pan"] = float(n["pan"])
+        if n.get("slide"):
+            item["slide"] = True
+        flp_notes.append(item)
+    if not flp_notes:
+        raise ValueError("Kept take contained no valid MIDI notes to commit")
+
+    info = flp_parser.inspect_flp(flp_path)
+    if not info.get("ok"):
+        raise ValueError(f"Could not inspect {flp_path}: {info.get('error') or 'invalid .flp'}")
+    existing_pats = info.get("patterns") or []
+    next_pat_idx = max((int(p["index"]) for p in existing_pats if isinstance(p, dict) and p.get("index")), default=0) + 1
+    pat_name = str(take.get("label") or take.get("take_id") or f"Take {next_pat_idx}")
+
+    mgr = get_tx_manager()
+    tx = mgr.begin(flp_path, label=f"Keep take {pat_name}")
+    tx_id = tx["tx_id"]
+    try:
+        mgr.queue(
+            tx_id,
+            "add_patterns",
+            patterns=[{"index": next_pat_idx, "name": pat_name, "notes": flp_notes}],
+        )
+        committed = mgr.commit(tx_id, check_changed_fn=_changed_flag_check())
+    except Exception:
+        try:
+            mgr.abort(tx_id)
+        except Exception:  # noqa: BLE001
+            pass
+        raise
+    if not committed.get("ok"):
+        try:
+            mgr.abort(tx_id)
+        except Exception:  # noqa: BLE001
+            pass
+        return {"ok": False, "error": committed.get("error") or "commit failed", "commit": committed}
+
+    version_id = committed.get("version_id")
+    try:
+        project_sync.record_disk_commit(
+            flp_path,
+            version_id=version_id,
+            summary=f"Kept take '{pat_name}' into Pattern {next_pat_idx} ({len(flp_notes)} notes)",
+            op_count=1,
+            source="take_keep",
+        )
+    except Exception:  # noqa: BLE001 - sync tracking must never undo a real commit
+        log.debug("project_sync.record_disk_commit failed after take commit", exc_info=True)
+    return {
+        "ok": True,
+        "path": str(Path(flp_path).expanduser().resolve()),
+        "version_id": version_id,
+        "pattern_index": next_pat_idx,
+        "pattern_name": pat_name,
+        "channel": ch_idx,
+        "note_count": len(flp_notes),
+    }
 
 
 def _sync_console_takes() -> list[dict[str, Any]] | None:
@@ -392,23 +635,36 @@ def register(
     journal: ActionJournal | None = None,
 ) -> None:
     active_journal = journal or get_journal()
+
+    def _is_compact_mode() -> bool:
+        try:
+            groups_map = describe_toolsets().get("groups") or {}
+            compact_group = groups_map.get("compact")
+            if isinstance(compact_group, dict):
+                return bool(compact_group.get("enabled_tools"))
+            return "compact" in groups_map
+        except Exception:  # noqa: BLE001
+            return True
+
     @tools.read("Check FL Studio Bridge Health")
     def fl_ping() -> dict[str, Any]:
         """Check FL Studio MIDI bridge connectivity and piano-roll script availability.
 
         Call this first at the start of a session to verify that FL Studio is running,
-        detect bridge version mismatches, and list available capability groups. Use
+        detect bridge version/SHA mismatches, and list available capability groups. Use
         `fl_project` (`action='bridge_info'` or `action='reconnect'`, or the flat
         `fl_bridge_info` / `fl_reconnect` tools when enabled) for low-level runtime
         details or resetting a stale MIDI wake handle.
 
         Read-only; never modifies FL Studio state and never raises when FL Studio is
         offline. Returns `{midi_bridge, piano_roll, available_capabilities, capabilities}`;
-        `capabilities` reports server/bridge versions, optional extras (audio, polyphonic),
-        live-capture backends, the installed FL version and the Patch Mine index. Use
-        `fl_setup` to check or repair the install.
+        `capabilities` reports server/bridge versions, `bridge_content_match`, optional
+        extras, capture backends, FL version and Patch Mine status. Use
+        `fl_project(action='setup', ...)` (flat: `fl_setup`) to check or repair setup.
         """
-        midi = _midi_status()
+        compact = _is_compact_mode()
+        content_match = _bridge_content_match()
+        midi = _midi_status(compact=compact, content_match=content_match)
         pr = _piano_roll_status()
         caps = []
         if midi.get("online"):
@@ -421,7 +677,7 @@ def register(
             "midi_bridge": midi,
             "piano_roll": pr,
             "available_capabilities": sorted(set(caps)),
-            "capabilities": _capabilities(midi),
+            "capabilities": _capabilities(midi, compact=compact, content_match=content_match),
         }
 
     @tools.write("Setup and Repair FL Studio Bridge")
@@ -530,7 +786,7 @@ def register(
         returns `online=False` with a setup hint if FL Studio is still unreachable.
         """
         get_client().reconnect()
-        return _midi_status()
+        return _midi_status(compact=_is_compact_mode(), content_match=_bridge_content_match())
 
     @tools.read("Get FL Studio Bridge Details")
     def fl_bridge_info() -> dict[str, Any]:
@@ -655,7 +911,7 @@ def register(
     def fl_search_tools(
         query: Annotated[
             str,
-            Field(description="Case-insensitive keywords matched against tool names, groups, titles, and descriptions across the full catalog (even currently unloaded groups). Empty string lists all tools matching `group`."),
+            Field(description="Producer-friendly keywords matched against tool names, groups, titles, params, enum values, and descriptions across the full catalog. Empty string lists all tools matching `group`."),
         ] = "",
         group: Annotated[
             str | None,
@@ -663,12 +919,16 @@ def register(
         ] = None,
         include_params: Annotated[
             bool,
-            Field(description="If True (default), include each matching tool's `params` names (`name` / `name?`) and compact typed `args` schema (`{required, optional}`)."),
+            Field(description="If True (default), include each matching tool's compact typed `args` schema (`{required, optional}`)."),
         ] = True,
         limit: Annotated[
             int,
-            Field(description="Maximum number of matching tools to return (default 25, must be >= 1)."),
-        ] = 25,
+            Field(description="Maximum number of matching tools to return (default 6, must be >= 1; e.g. 1..50)."),
+        ] = 6,
+        full_schema: Annotated[
+            bool,
+            Field(description="If True (or when `limit <= 2`), return full untruncated `args` schemas and Literal enums; `full_schema=True` also includes Pydantic `param_descriptions`."),
+        ] = False,
     ) -> dict[str, Any]:
         """Search all fLMCP tools (including unloaded groups) by keyword or group without expanding full schemas into context.
 
@@ -680,12 +940,20 @@ def register(
         Read-only; runs locally in memory with FL Studio closed and never modifies state. Raises
         a tool error if `limit < 1` or `group` is unrecognized. Returns `{total_matches,
         returned, compact_active, tools}` where each item includes `name`, `group`, `title`,
-        `enabled`, `read_only`, `destructive`, `summary`, optional `params` + compact `args`
-        (`{required, optional}`), and (when compact is active) `router` + `router_action`.
+        `enabled`, `availability` (`'via_router'`/`'direct'`/`'unloaded'`), `call_now`, `read_only`,
+        `destructive`, `summary`, optional compact `args` (`{required, optional}` plus
+        `param_descriptions` when `full_schema=True`), and (when compact is active) `router` +
+        `router_action`.
         """
         if search_tools is None:
             return {"ok": False, "error": "Tool catalog search is unavailable in this registration context"}
-        return search_tools(query=query, group=group, include_params=include_params, limit=limit)
+        return search_tools(
+            query=query,
+            group=group,
+            include_params=include_params,
+            limit=limit,
+            full_schema=full_schema,
+        )
 
     @tools.write("Enable or Disable Toolsets Dynamically", idempotent=True)
     async def fl_enable_toolsets(
@@ -849,7 +1117,7 @@ def register(
         ] = None,
         include_html: Annotated[
             bool,
-            Field(description="If True, also return the self-contained Session Console HTML page (about 30 KB) prefilled with this state. Default False."),
+            Field(description="If True, also return the self-contained Session Console HTML page (about 115 KB) prefilled with this state. Default False."),
         ] = False,
     ) -> dict[str, Any]:
         """Collect the state the fLMCP Session Console (MCP App `ui://flmcp/session-console`) renders: project, version timeline, project memory, recent tool journal and console tool names.
@@ -876,11 +1144,7 @@ def register(
             connected = False
         live: dict[str, Any] | None = None
         if connected:
-            try:
-                reply = client.call("project.metadata")
-                live = reply if isinstance(reply, dict) else None
-            except Exception as exc:  # noqa: BLE001
-                notes.append(f"project.metadata failed: {exc}")
+            live = _fetch_live_console_metadata(client, notes)
         if project_path is None and connected:
             try:
                 from .. import fl_windows, flp_transaction
@@ -895,7 +1159,10 @@ def register(
                 notes.append(f"live project path lookup failed: {exc}")
 
         memory: dict[str, Any] | None = None
+        memory_file_exists = False
         try:
+            mem_path = project_memory.memory_path(project_path, project_name=project_name)
+            memory_file_exists = bool(mem_path.is_file())
             memory = project_memory.load_memory(project_path, project_name=project_name)
         except Exception as exc:  # noqa: BLE001
             notes.append(f"project memory unavailable: {exc}")
@@ -949,7 +1216,7 @@ def register(
             "resource_uri": session_console.CONSOLE_RESOURCE_URI,
             "project": _console_project(project_path, project_name, memory, live),
             "bridge": {"connected": connected, "status": "online" if connected else "offline"},
-            "memory": memory,
+            "memory_summary": _console_memory_summary(memory, file_exists=memory_file_exists),
             "versions": _console_versions(listing),
             "head": (listing or {}).get("head"),
             "journal": _console_journal(history),
@@ -963,6 +1230,39 @@ def register(
         for key in ("energy", "meters", "ab_audio"):
             if telemetry.get(key):
                 state[key] = telemetry[key]
+        if connected and isinstance(live, dict):
+            is_playing = bool(live.get("is_playing", False))
+            transport_state: dict[str, Any] = {
+                "playing": is_playing,
+                "recording": bool(live.get("is_recording", False)),
+                "bpm": state["project"].get("bpm"),
+            }
+            bar_val = live.get("bar") if live.get("bar") is not None else live.get("song_pos_bars")
+            if bar_val is not None:
+                transport_state["bar"] = bar_val
+            if live.get("song_pos_bars") is not None:
+                transport_state["song_pos_bars"] = live["song_pos_bars"]
+            for k in ("song_pos", "position"):
+                if live.get(k) is not None:
+                    transport_state[k] = live[k]
+            raw_time = live.get("time_str")
+            if isinstance(raw_time, str) and raw_time.strip():
+                transport_state["time_str"] = raw_time.strip()
+            state["transport"] = transport_state
+
+            live_pl = _linear_peak_to_dbfs(live.get("peak_l"), allow_silent_floor=is_playing)
+            live_pr = _linear_peak_to_dbfs(live.get("peak_r"), allow_silent_floor=is_playing)
+            if live_pl is not None or live_pr is not None:
+                meters_copy = dict(state.get("meters") or {
+                    "lufs_integrated": None,
+                    "true_peak_db": None,
+                    "correlation": None,
+                })
+                if live_pl is not None:
+                    meters_copy["peak_l"] = live_pl
+                if live_pr is not None:
+                    meters_copy["peak_r"] = live_pr
+                state["meters"] = meters_copy
         if sync_info is not None:
             state["sync"] = sync_info
         elif telemetry.get("sync"):
@@ -1110,34 +1410,95 @@ def register(
         ] = True,
         flp_path: Annotated[
             str | None,
-            Field(description="Optional saved `.flp` path whose project memory logs the decision; None uses the unsaved-project memory."),
+            Field(description="Optional saved `.flp` path whose project memory logs the decision (and target `.flp` when `commit_to_flp=True`); None uses the unsaved-project memory."),
+        ] = None,
+        commit_to_flp: Annotated[
+            bool,
+            Field(description="If True and `flp_path` is provided for a compose take containing `notes`, commit the kept take into `flp_path` as a new versioned pattern via `FlpTransactionManager` and record `project_sync` disk commit (works offline with FL closed). Default False."),
+        ] = False,
+        target_channel: Annotated[
+            int | None,
+            Field(description="Optional 0-based channel index in `flp_path` for committed compose take notes when `commit_to_flp=True`. Defaults to the take's channel or 0."),
         ] = None,
     ) -> dict[str, Any]:
-        """Keep one variation take and apply it in FL Studio when the bridge answers.
+        """Keep one variation take and apply it in FL Studio when the bridge answers, or commit a compose take offline to a saved `.flp`.
 
         A compose take's pattern is selected; a plugin take's patch snapshot is restored onto
         its plugin. With `discard_others`, sibling pending takes are discarded and their
-        generated patterns cleared. The decision is logged in project memory. FL problems
-        never undo the keep: they are listed in `bridge_errors` with `fl_applied=False`.
-        Returns the kept `take`, `discarded` ids and the refreshed `takes` for the Session
-        Console. Raises a tool error for an unknown or already discarded take.
+        generated patterns cleared. With `commit_to_flp=True` and a saved `flp_path`, a
+        compose take's notes are committed into a new versioned pattern via
+        `FlpTransactionManager` (even when FL Studio is closed). The decision is logged in
+        project memory. FL problems never undo the keep: they are listed in `bridge_errors`
+        with `fl_applied=False`. Returns the kept `take`, `discarded` ids, `fl_applied`,
+        optional `flp_committed`/`flp_commit`, and refreshed `takes` for the Session Console.
+        Raises a tool error for an unknown or already discarded take.
         """
-        flp_path = _guard_optional_path(flp_path, mode="write", purpose="project memory")
+        if commit_to_flp:
+            if flp_path is None or not str(flp_path).strip():
+                raise ValueError("commit_to_flp=True requires `flp_path` (path to an existing saved .flp file)")
+            guarded_flp = path_guard.guard_path(flp_path, mode="write", purpose="project", allow_missing=False)
+            flp_path = str(guarded_flp)
+            if target_channel is not None and (
+                isinstance(target_channel, bool) or not isinstance(target_channel, int) or target_channel < 0
+            ):
+                raise ValueError("target_channel must be a non-negative integer")
+        else:
+            flp_path = _guard_optional_path(flp_path, mode="write", purpose="project memory")
         from .. import variations
 
         bridge = _live_bridge()
         result = variations.get_takes_store().keep_take(
             take_id, call_bridge=bridge, discard_others=discard_others, flp_path=flp_path,
         )
-        bridge_errors = result.get("bridge_errors") or []
+        bridge_errors = list(result.get("bridge_errors") or [])
+        ownership_mismatch = bool(result.get("ownership_mismatch"))
+        fl_applied = bool(result.get("applied")) and not bridge_errors and not ownership_mismatch
         out: dict[str, Any] = {
-            **result, "ok": True, "fl_applied": bridge is not None and not bridge_errors,
+            **result,
+            "ok": True,
+            "fl_applied": fl_applied,
+            "bridge_errors": bridge_errors,
         }
-        if bridge is None:
+        flp_committed = False
+        if commit_to_flp and flp_path is not None:
+            take = result.get("take") or {}
+            if result.get("kind") == "compose" and isinstance(take.get("notes"), list) and take["notes"]:
+                commit_res = _commit_compose_take_to_flp(take, flp_path, target_channel=target_channel)
+                flp_committed = bool(commit_res.get("ok"))
+                out["flp_committed"] = flp_committed
+                out["flp_commit"] = commit_res
+            else:
+                out["flp_committed"] = False
+                out["flp_commit"] = {
+                    "ok": False,
+                    "error": "Only compose takes containing notes can be committed to an .flp",
+                }
+        if flp_committed:
+            fc = out["flp_commit"]
+            out["hint"] = (
+                f"Committed kept take to '{Path(flp_path).name}' as Pattern {fc['pattern_index']} "
+                f"(version {fc.get('version_id')}). Reopen or reload the project in FL Studio to audition."
+            )
+        elif ownership_mismatch:
+            out["hint"] = (
+                "The take is resolved in the takes store, but live FL Studio patterns/plugins were NOT "
+                "cleared or modified because this persisted take's project ownership could not be verified "
+                "against the currently open FL Studio project. Open the matching project (or inspect "
+                "patterns manually) before clearing patterns."
+            )
+        elif bridge is None:
+            if not bridge_errors:
+                bridge_errors.append("FL Studio bridge offline")
+                out["bridge_errors"] = bridge_errors
             out["hint"] = _BRIDGE_UNAVAILABLE_HINT
         elif bridge_errors:
             out["hint"] = ("The take is kept, but FL Studio did not apply it. Check fl_ping, then "
                            "select the pattern or restore the snapshot by hand.")
+        elif not fl_applied:
+            out["hint"] = (
+                "The take is kept in the takes store, but had no live FL pattern/snapshot target to apply. "
+                "Pass `flp_path` and `commit_to_flp=True` to commit a compose take into a saved .flp offline."
+            )
         out["takes"] = _sync_console_takes() or []
         return out
 
@@ -1156,11 +1517,25 @@ def register(
 
         bridge = _live_bridge()
         result = variations.get_takes_store().discard_take(take_id, call_bridge=bridge)
-        bridge_errors = result.get("bridge_errors") or []
+        bridge_errors = list(result.get("bridge_errors") or [])
+        ownership_mismatch = bool(result.get("ownership_mismatch"))
+        fl_applied = (result.get("cleared_pattern") is not None) and not bridge_errors and not ownership_mismatch
         out: dict[str, Any] = {
-            **result, "ok": True, "fl_applied": bridge is not None and not bridge_errors,
+            **result,
+            "ok": True,
+            "fl_applied": fl_applied,
+            "bridge_errors": bridge_errors,
         }
-        if bridge is None:
+        if ownership_mismatch:
+            out["hint"] = (
+                "The take is marked discarded in the takes store, but its live FL Studio pattern was NOT "
+                "cleared because this persisted take's project ownership could not be verified against "
+                "the currently open FL Studio project."
+            )
+        elif bridge is None:
+            if not bridge_errors:
+                bridge_errors.append("FL Studio bridge offline")
+                out["bridge_errors"] = bridge_errors
             out["hint"] = _BRIDGE_UNAVAILABLE_HINT
         elif bridge_errors:
             out["hint"] = ("The take is discarded, but FL Studio did not clear its pattern. Check "
@@ -1172,7 +1547,7 @@ def register(
     def fl_run_benchmark(
         categories: Annotated[
             list[str] | None,
-            Field(description="Optional FLBench categories to run: 'discovery', 'composition', 'flp_compiler', 'stems_remix', 'mixing_audio', 'sound_design', 'sample_library', 'reliability', 'v1_compiler', 'v1_production', 'v11_binary', 'v11_studio', 'v11_ux_platform', 'v12_hardening', 'v13_masterpiece'. None runs all."),
+            Field(description="Optional FLBench categories to run: 'discovery', 'composition', 'flp_compiler', 'stems_remix', 'mixing_audio', 'sound_design', 'sample_library', 'reliability', 'v1_compiler', 'v1_production', 'v11_binary', 'v11_studio', 'v11_ux_platform', 'v12_hardening', 'v13_masterpiece', 'v20_preview', 'v20_convergence', 'v20_audio_ai', 'v20_platform', 'v20_ux_bench'. None runs all."),
         ] = None,
         task_ids: Annotated[
             list[str] | None,
@@ -1183,7 +1558,7 @@ def register(
             Field(description="If True, also return a README-ready Markdown scorecard under `markdown`. Default False."),
         ] = False,
     ) -> dict[str, Any]:
-        """Run the offline FLBench producer benchmark (75 tasks across 15 categories: discovery, composition, FLP compiling, stems, mixing, sound design, samples, reliability, v1_compiler, v1_production, v11_binary, v11_studio, v11_ux_platform, v12_hardening, v13_masterpiece) and return a pass/fail scorecard.
+        """Run the offline FLBench producer benchmark (100 tasks across 20 categories: discovery, composition, FLP compiling, stems, mixing, sound design, samples, reliability, v1_compiler, v1_production, v11_binary, v11_studio, v11_ux_platform, v12_hardening, v13_masterpiece, v20_preview, v20_convergence, v20_audio_ai, v20_platform, v20_ux_bench) and return a pass/fail scorecard.
 
         Needs no FL Studio and writes only to temporary folders. Takes a few seconds to a
         minute depending on the selection. Returns `{ok, passed, total, pass_rate, by_category, results}`.

@@ -1,6 +1,6 @@
 [project]
 name = "flmcp-studio"
-version = "1.2.1"
+version = "2.0.0"
 description = "Control FL Studio from MCP clients: compose piano-roll parts, mix with checkpoints, render saved projects, and analyze loudness, stereo image and tonal balance."
 requires-python = ">=3.10"
 readme = "README.md"
@@ -41,6 +41,15 @@ audio = [
 ]
 gui = [
     "dearpygui>=1.9",
+]
+vst = [
+    "pedalboard>=0.9",
+]
+neural = [
+    "onnxruntime>=1.16",
+]
+stems = [
+    "audio-separator>=0.20",
 ]
 # Polyphonic transcription via Spotify Basic Pitch (chords / full-mix content).
 # These are the runtime deps Basic Pitch needs, all of which install cleanly on

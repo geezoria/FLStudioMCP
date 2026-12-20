@@ -63,6 +63,8 @@ EXPECTED_MIXER_TOOLS = (
     "mixer_vocal_chain",
     "mixer_vocal_balance",
     "mixer_critique_mix",
+    "mixer_converge_mix",
+    "mixer_match_reference",
 )
 
 
@@ -109,9 +111,9 @@ def test_mixer_is_package_with_expected_submodules():
         assert (pkg_dir / f"{sub}.py").is_file()
 
 
-def test_mixer_registers_exact_51_tools_in_canonical_order():
+def test_mixer_registers_exact_53_tools_in_canonical_order():
     reg = _register_all()
-    assert len(reg.order) == 51
+    assert len(reg.order) == 53
     assert tuple(reg.order) == EXPECTED_MIXER_TOOLS
     assert tuple(mixer_tools._TOOL_ORDER) == EXPECTED_MIXER_TOOLS
 
@@ -121,6 +123,7 @@ def test_mixer_package_exports_legacy_helpers_and_dependencies():
         "time",
         "get_client",
         "live_audio",
+        "closed_loop_mix",
         "ears_pro",
         "fx_chains",
         "fx_intents",

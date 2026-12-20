@@ -18,6 +18,8 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
+from . import paths
+
 SCRIPT_CONTROLLER_TYPE = "-3"
 _FL_KEY_RE = re.compile(r"^FL Studio (\d+)$")
 
@@ -94,7 +96,7 @@ def _fl_version_nodes(il_node: ET.Element) -> list[tuple[int, str, ET.Element]]:
         m = _FL_KEY_RE.fullmatch(name)
         if m:
             found.append((int(m.group(1)), name, child))
-    found.sort(key=lambda item: item[0], reverse=True)
+    found.sort(key=lambda item: paths.fl_version_sort_key(item[1]), reverse=True)
     return found
 
 

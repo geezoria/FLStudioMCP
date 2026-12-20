@@ -621,13 +621,13 @@ def test_ears_pro_eof_marker_inf_sample_and_malformed_memory(tmp_path):
     sec = ep.analyze_sections(wav, markers=[0.0, 0.999999])
     assert len(sec["sections"]) == 1
 
-    # Single +Inf float sample must not turn every spectral band into -150 dB floor.
+    # Single +Inf float sample must be rejected cleanly as non-finite instead of returning bogus spectral data.
     inf_sig = sig.copy()
     inf_sig[100] = np.float32(np.inf)
     inf_wav = tmp_path / "inf.wav"
     sf.write(str(inf_wav), np.stack([inf_sig, inf_sig], axis=1), sr, subtype="FLOAT")
-    spec = ep.band_spectrum(inf_wav)
-    assert max(spec["relative_db"]) > -60.0
+    with pytest.raises(ValueError, match="non-finite"):
+        ep.band_spectrum(inf_wav)
 
     # mixer_analyze_sections must refuse non-.png paths and input-audio collisions.
     reg = Registrar()
@@ -667,6 +667,7 @@ class FakeChain:
         self.unverified = set(unverified)
         self.calls = []
         self.shown = {}
+        self.values = {}
 
     def names(self, action):
         return [a for a, _ in self.calls if a == action]
@@ -696,12 +697,15 @@ class FakeChain:
             self.shown[key] = p["target"]
             return {"ok": True}
         if action == "plugins.setParam":
-            self.shown[key] = self.SHAPES[round(p["value"], 6)]
+            self.values[key] = p["value"]
+            shape_label = self.SHAPES.get(round(p["value"], 6))
+            self.shown[key] = shape_label if shape_label is not None else f"{round(p['value'] * 100.0, 1):g}%"
             return {"ok": True}
         if action == "plugins.getParam":
             shown = self.shown.get(key)
             good = names[p["param"]] not in self.unverified
-            return {"value": 0.5, "value_string": shown if good else "0 dB",
+            val = self.values.get(key, 0.5) if good else 0.0
+            return {"value": val, "value_string": shown if good else "0 dB",
                     "verified": good and p.get("target") == shown}
         raise AssertionError(action)
 
@@ -889,14 +893,24 @@ def test_fit_eq2_master_tool_plans_offline_and_applies_on_request(tmp_path, monk
     chain = FakeChain([_EQ, _LIM])
     monkeypatch.setattr(mixer_tools, "get_client", lambda: chain)
     applied = fit(audio_path=str(wav), target="modern_trap", apply=True)
-    assert applied["eq"] == plan["eq"] and applied["limiter"] == plan["limiter"]
     assert applied["ok"] is True and applied["applied"] is True
     assert applied["checkpoint"].startswith("pre-eq2-master")
-    edit = plan["eq"]["edits"][0]
+    edit = applied["eq"]["edits"][0]
     assert chain.param(0, f"Band {edit['band']} level") == f"{edit['gain_db']:g} dB"
     assert chain.param(0, f"Band {edit['band']} freq") == f"{edit['freq_hz']:g} Hz"
-    assert chain.param(1, "Limiter ceiling") == f"{plan['limiter']['ceiling_db']:g} dB"
-    assert len(applied["applied_edits"]) == 3 * len(plan["eq"]["edits"]) + 1
+    assert chain.param(1, "Limiter ceiling") == f"{applied['limiter']['ceiling_db']:g} dB"
+    # Default apply_width=True writes 4 params per edited band (type/freq/level/width) plus Limiter ceiling (+ optional gain).
+    assert any(r["param"].endswith(" width") for r in applied["applied_edits"])
+    assert len(applied["applied_edits"]) >= 4 * len(applied["eq"]["edits"]) + 1
+
+    # Explicit apply_width=False preserves legacy 3-param-per-band behavior matching the offline plan.
+    legacy_chain = FakeChain([_EQ, _LIM])
+    monkeypatch.setattr(mixer_tools, "get_client", lambda: legacy_chain)
+    legacy_applied = fit(audio_path=str(wav), target="modern_trap", apply=True, apply_width=False)
+    assert legacy_applied["eq"] == plan["eq"] and legacy_applied["limiter"] == plan["limiter"]
+    assert legacy_applied["ok"] is True and legacy_applied["applied"] is True
+    assert len(legacy_applied["applied_edits"]) >= 3 * len(plan["eq"]["edits"]) + 1
+    assert not any(r["param"].endswith(" width") for r in legacy_applied["applied_edits"])
     with pytest.raises(ValueError, match="master_track"):
         fit(audio_path=str(wav), target="modern_trap", apply=True, master_track=-1)
 
@@ -946,10 +960,17 @@ def test_fit_eq2_master_apply_plans_from_the_live_plugin_state(tmp_path, monkeyp
     monkeypatch.setattr(mixer_tools, "get_client", lambda: chain)
 
     out = fit(audio_path=str(wav), target="modern_trap", apply=True, max_step_db=1.0)
-    assert out["live_state"] == {"eq_slot": 0, "limiter_slot": 1, "bands_read": 3, "limiter_ceiling_db": -3.0}
+    assert out["live_state"] == {
+        "eq_slot": 0, "limiter_slot": 1, "bands_read": 7, "widths_read": 7, "limiter_ceiling_db": -3.0,
+    }
+    expected_bands = [
+        {"band": b, "width_norm": 0.5, "bw_q": round(ep.eq2_width_to_q(0.5), 3),
+         **({"freq_hz": live[b][0], "gain_db": live[b][1]} if b in live else {})}
+        for b in range(1, 8)
+    ]
     expected = ep.plan_eq2_limiter_iteration(
         wav, "modern_trap", max_step_db=1.0,
-        current_bands=[{"band": b, "freq_hz": f, "gain_db": g} for b, (f, g) in live.items()],
+        current_bands=expected_bands,
         current_limiter_ceiling_db=-3.0)
     assert out["eq"] == expected["eq"] and out["limiter"] == expected["limiter"]
     rows = {r["band"]: r for r in out["eq"]["bands"]}
@@ -963,7 +984,7 @@ def test_fit_eq2_master_apply_plans_from_the_live_plugin_state(tmp_path, monkeyp
     assert mixer_tools._parse_display("Peaking", "db") is None and mixer_tools._parse_display(None, "hz") is None
     blank = FakeChain([_EQ, _LIM])
     monkeypatch.setattr(mixer_tools, "get_client", lambda: blank)
-    out = fit(audio_path=str(wav), target="modern_trap", apply=True)
+    out = fit(audio_path=str(wav), target="modern_trap", apply=True, apply_width=False)
     assert out["live_state"]["bands_read"] == 0 and out["live_state"]["limiter_ceiling_db"] is None
     assert out["limiter"]["current_ceiling_db"] == 0.0
     given = FakeChain([_EQ, _LIM])

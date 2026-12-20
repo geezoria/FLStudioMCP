@@ -5,6 +5,7 @@ by length, including extended typed events used in FL 26. No plugin is loaded.
 """
 from __future__ import annotations
 
+import math
 import re
 import struct
 from pathlib import Path
@@ -100,10 +101,21 @@ def _clips(raw, version, remaining):
             if base != 20480 or reverse >= max_tracks:
                 break
             row = {"track": max_tracks - reverse, "position_ticks": start, "length_ticks": length}
+            clip_flags = struct.unpack_from("<H", raw, pos + 18)[0]
+            if clip_flags & 0x2000:
+                row["muted"] = True
             if item > base:
                 row.update(kind="pattern", pattern=item - base)
+                if stride >= 32:
+                    s_off, _e_off = struct.unpack_from("<II", raw, pos + 24)
+                    if 0 < s_off < 0x7FFFFFFF:
+                        row["start_offset"] = int(s_off)
             else:
                 row.update(kind="channel", channel=item)
+                if stride >= 32:
+                    s_off_f, _e_off_f = struct.unpack_from("<ff", raw, pos + 24)
+                    if math.isfinite(s_off_f) and s_off_f > 0.0:
+                        row["start_offset"] = float(s_off_f)
             rows.append(row)
         else:
             return rows
@@ -174,7 +186,8 @@ def _inspect(data):
     result = {"ok": True, "ppq": ppq, "channel_count": channel_count,
               "fl_version": None, "tempo": None, "time_signature": None,
               "title": None, "author": None, "genre": None,
-              "channels": [], "patterns": [], "mixer_tracks": [], "arrangements": [], "warnings": []}
+              "channels": [], "patterns": [], "mixer_tracks": [], "arrangements": [],
+              "warnings": [], "malformed_note_blocks": [], "malformed_playlist_blocks": []}
     version = ()
     channel = pattern = track = marker = None
     patterns = {}
@@ -215,17 +228,38 @@ def _inspect(data):
         elif key == 193 and pattern is not None:
             pattern["name"] = _string(raw, unicode)
         elif key == 224 and pattern is not None:
-            decoded = _decode_pattern_notes(raw, _MAX_RECORDS - records)
-            if decoded:
-                pattern.setdefault("notes", []).extend(decoded)
-                pattern["note_count"] = len(pattern["notes"])
-                records += len(decoded)
+            if raw and len(raw) % 24:
+                warning = (
+                    f"Pattern {pattern['index']} has malformed note block (ev 224) of "
+                    f"{len(raw)} bytes (not a multiple of 24)"
+                )
+                if warning not in result["warnings"]:
+                    result["warnings"].append(warning)
+                result["malformed_note_blocks"].append({
+                    "pattern": pattern["index"],
+                    "byte_length": len(raw),
+                })
+            else:
+                decoded = _decode_pattern_notes(raw, _MAX_RECORDS - records)
+                if decoded:
+                    pattern.setdefault("notes", []).extend(decoded)
+                    pattern["note_count"] = len(pattern["notes"])
+                    records += len(decoded)
         elif key == 64:
             channel = {"index": value, "name": None, "plugin": None, "sample_path": None,
                        "mixer_track": None}
             result["channels"].append(channel)
             records += 1
             pattern = marker = None
+        elif key == 21 and channel is not None and value == 5:
+            channel["kind"] = "automation_clip"
+        elif key == 234 and channel is not None:
+            channel["kind"] = "automation_clip"
+        elif key == 132 and channel is not None and value:
+            channel["cut_group"] = (value >> 16) & 0xFFFF
+            channel["cut_by"] = value & 0xFFFF
+        elif key == 135 and channel is not None and 0 <= value <= 127:
+            channel["root_note"] = value
         elif key in (192, 203, 201, 196) and channel is not None:
             channel[{192: "name", 203: "name", 201: "plugin", 196: "sample_path"}[key]] = _string(raw, unicode)
         elif key in (22, 104) and channel is not None:
@@ -243,6 +277,8 @@ def _inspect(data):
             arrangement["name"] = _string(raw, unicode)
         elif key == 238 and len(raw) >= 4:
             track = {"index": struct.unpack_from("<I", raw)[0], "name": None}
+            if len(raw) >= 13 and not bool(raw[12]):
+                track["muted"] = True
             arrangement["tracks"].append(track)
             records += 1
         elif key == 239 and track is not None:
@@ -252,9 +288,17 @@ def _inspect(data):
             try:
                 clips = _clips(raw, version, _MAX_RECORDS - records)
             except ValueError as exc:
-                warning = str(exc)
+                warning = (
+                    f"Arrangement {arrangement['index']} has malformed playlist block (ev 233) "
+                    f"of {len(raw)} bytes: {exc}"
+                )
                 if warning not in result["warnings"]:
                     result["warnings"].append(warning)
+                result["malformed_playlist_blocks"].append({
+                    "arrangement": arrangement["index"],
+                    "byte_length": len(raw),
+                    "error": str(exc),
+                })
             else:
                 arrangement["clips"].extend(clips)
                 records += len(clips)

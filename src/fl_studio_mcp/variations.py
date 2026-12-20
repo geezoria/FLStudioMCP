@@ -200,6 +200,315 @@ def _safe_call(client: Any, errors: list[str], method: str, **params: Any) -> An
 # ---------------------------------------------------------------------------
 
 
+def _clean_project_title(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    text = re.sub(r"\s*\*+$", "", text).strip()
+    if text.casefold().endswith(".flp") and len(text) > 4:
+        text = text[:-4].strip()
+    return text or None
+
+
+def _norm_project_path(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        resolved = str(Path(text).expanduser().resolve(strict=False))
+    except OSError:
+        resolved = text
+    return resolved.replace("\\", "/").casefold()
+
+
+def _parse_ownership(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    out: dict[str, Any] = {}
+    for key in ("session_id", "project_title", "project_path"):
+        val = raw.get(key)
+        if isinstance(val, str) and val.strip():
+            out[key] = val.strip()
+    fps = raw.get("pattern_fingerprints")
+    if isinstance(fps, dict):
+        clean_fps = {
+            str(k): str(v).strip()
+            for k, v in fps.items()
+            if str(k).strip().isdigit() and isinstance(v, str) and v.strip()
+        }
+        if clean_fps:
+            out["pattern_fingerprints"] = clean_fps
+    return out or None
+
+
+def _capture_client_ownership(client: Any) -> dict[str, Any]:
+    """Best-effort project identity probe on any bridge client supporting `project.metadata`."""
+    out: dict[str, Any] = {}
+    if client is None:
+        return out
+    try:
+        meta = client.call("project.metadata")
+    except Exception:  # noqa: BLE001
+        return out
+    if isinstance(meta, dict) and meta.get("ok") is not False:
+        title = _clean_project_title(meta.get("title") or meta.get("project_title"))
+        if title:
+            out["project_title"] = title
+        ppath = meta.get("project_path") or meta.get("path")
+        if isinstance(ppath, str) and ppath.strip():
+            out["project_path"] = ppath.strip()
+    return out
+
+
+def _probe_live_project_for_verification(client: Any, *, need_patterns: bool) -> dict[str, Any]:
+    """Query live FL Studio for project identity and optional pattern list to verify take ownership."""
+    live: dict[str, Any] = {
+        "title": None,
+        "path": None,
+        "patterns": None,
+        "meta_status": "skipped",
+        "patterns_status": "skipped",
+    }
+    if client is None:
+        return live
+    try:
+        meta = client.call("project.metadata")
+    except (AssertionError, NotImplementedError):
+        live["meta_status"] = "unsupported"
+    except Exception:  # noqa: BLE001
+        live["meta_status"] = "error"
+    else:
+        if isinstance(meta, dict) and meta.get("ok") is not False:
+            live["meta_status"] = "ok"
+            live["title"] = _clean_project_title(meta.get("title") or meta.get("project_title"))
+            ppath = meta.get("project_path") or meta.get("path")
+            if isinstance(ppath, str) and ppath.strip():
+                live["path"] = ppath.strip()
+        else:
+            live["meta_status"] = "error"
+    if need_patterns:
+        try:
+            plist = client.call("patterns.list")
+        except (AssertionError, NotImplementedError):
+            live["patterns_status"] = "unsupported"
+        except Exception:  # noqa: BLE001
+            live["patterns_status"] = "error"
+        else:
+            if isinstance(plist, dict) and plist.get("ok") is False:
+                live["patterns_status"] = "error"
+            else:
+                rows = (
+                    plist.get("patterns")
+                    if isinstance(plist, dict)
+                    else (plist if isinstance(plist, list) else None)
+                )
+                if isinstance(rows, list):
+                    by_idx: dict[int, str] = {}
+                    for row in rows:
+                        if not isinstance(row, dict):
+                            continue
+                        idx = row.get("index")
+                        name = row.get("name")
+                        if isinstance(idx, int) and not isinstance(idx, bool) and isinstance(name, str):
+                            by_idx[idx] = name.strip()
+                    live["patterns"] = by_idx
+                    live["patterns_status"] = "ok"
+                else:
+                    live["patterns_status"] = "error"
+    return live
+
+
+def _verify_take_ownership(
+    batch: dict[str, Any],
+    pattern_indices: list[int],
+    client: Any,
+    *,
+    current_session_id: str,
+    flp_path: str | Path | None = None,
+    allow_unverified: bool = False,
+    clear_patterns: list[int] | None = None,
+) -> tuple[bool, str | None]:
+    """Verify live FL project & pattern ownership before executing destructive FL mutations.
+
+    Even within the same session, if the batch carries recorded project metadata or pattern
+    fingerprints, live FL Studio is probed so switching projects mid-session or encountering
+    failed/mismatched pattern verification fails closed before any ``patterns.clear()``.
+    Persisted batches loaded from a prior session (or legacy v1.2.1 batches without ownership
+    metadata) strictly require both matching project identity and successful pattern
+    verification (never falling through on failed ``patterns.list``) unless
+    ``allow_unverified=True``.
+    """
+    if client is None or allow_unverified:
+        return True, None
+    ownership = _parse_ownership(batch.get("ownership"))
+    from_prior = bool(batch.get("from_prior_session"))
+    same_session = (
+        not from_prior
+        and ownership is not None
+        and ownership.get("session_id") == current_session_id
+    )
+    eff_clear = list(pattern_indices) if clear_patterns is None else list(clear_patterns)
+
+    if same_session:
+        bound_title = _clean_project_title(ownership.get("project_title"))
+        bound_path = ownership.get("project_path")
+        bound_fps: dict[str, str] = ownership.get("pattern_fingerprints") or {}
+        if flp_path is not None and bound_path:
+            if _norm_project_path(flp_path) != _norm_project_path(bound_path):
+                return (
+                    False,
+                    f"project_ownership_mismatch: take batch belongs to {bound_path!r}, "
+                    f"not {str(flp_path)!r}",
+                )
+        need_meta = bool(bound_title or bound_path)
+        need_patterns = bool(bound_fps and pattern_indices)
+        if not need_meta and not need_patterns:
+            return True, None
+        live = _probe_live_project_for_verification(client, need_patterns=need_patterns)
+        live_title = live["title"]
+        live_path = live["path"] or (str(flp_path) if flp_path is not None else None)
+        if bound_path:
+            if not live_path:
+                return (
+                    False,
+                    f"ownership_unverifiable: batch is bound to project {bound_path!r}, "
+                    "but live FL Studio did not report a matching project path",
+                )
+            if _norm_project_path(bound_path) != _norm_project_path(live_path):
+                return (
+                    False,
+                    f"project_ownership_mismatch: batch belongs to project {bound_path!r}, "
+                    f"not currently open project {live_path!r}",
+                )
+        if bound_title:
+            if not live_title:
+                return (
+                    False,
+                    f"ownership_unverifiable: batch is bound to project {bound_title!r}, "
+                    "but live FL Studio did not report a project title",
+                )
+            if bound_title.casefold() != live_title.casefold():
+                return (
+                    False,
+                    f"project_ownership_mismatch: batch belongs to project {bound_title!r}, "
+                    f"but FL Studio currently has {live_title!r} open",
+                )
+        if need_patterns:
+            if live["patterns_status"] == "error":
+                return (
+                    False,
+                    "ownership_unverifiable: could not inspect live FL patterns to verify "
+                    "pattern ownership fingerprints before patterns.clear()",
+                )
+            if live["patterns"] is not None:
+                for idx in pattern_indices:
+                    expected_name = bound_fps.get(str(idx))
+                    if not expected_name:
+                        continue
+                    actual_name = live["patterns"].get(idx)
+                    if actual_name is None or actual_name.casefold() != expected_name.casefold():
+                        return (
+                            False,
+                            f"pattern_fingerprint_mismatch: pattern {idx} in live FL Studio is "
+                            f"{actual_name!r}, expected take pattern {expected_name!r}",
+                        )
+        return True, None
+
+    # Prior-session or foreign persisted batch: require verifiable ownership before live FL edits.
+    if ownership is None:
+        return (
+            False,
+            "unverified_legacy_take: persisted take batch has no project ownership binding "
+            "(legacy v1.2.1 format); refusing to clear or modify live FL Studio patterns",
+        )
+    bound_title = _clean_project_title(ownership.get("project_title"))
+    bound_path = ownership.get("project_path")
+    bound_fps = ownership.get("pattern_fingerprints") or {}
+    if not bound_title and not bound_path and not bound_fps:
+        return (
+            False,
+            "unverified_persisted_take: persisted take batch carries no project title, path, "
+            "or pattern fingerprint; refusing destructive FL Studio edits",
+        )
+
+    need_patterns = bool(pattern_indices and (bound_fps or eff_clear))
+    live = _probe_live_project_for_verification(client, need_patterns=need_patterns)
+    live_title = live["title"]
+    live_path = live["path"] or (str(flp_path) if flp_path is not None else None)
+    live_patterns = live["patterns"]
+
+    verified_project = False
+    if bound_path:
+        if not live_path:
+            return (
+                False,
+                f"ownership_unverifiable: batch is bound to project {bound_path!r}, "
+                "but live FL Studio did not report a matching project path",
+            )
+        if _norm_project_path(bound_path) != _norm_project_path(live_path):
+            return (
+                False,
+                f"project_ownership_mismatch: batch belongs to project {bound_path!r}, "
+                f"not currently open project {live_path!r}",
+            )
+        verified_project = True
+
+    if bound_title:
+        if not live_title:
+            return (
+                False,
+                f"ownership_unverifiable: batch is bound to project {bound_title!r}, "
+                "but live FL Studio did not report a project title",
+            )
+        if bound_title.casefold() != live_title.casefold():
+            return (
+                False,
+                f"project_ownership_mismatch: batch belongs to project {bound_title!r}, "
+                f"but FL Studio currently has {live_title!r} open",
+            )
+        verified_project = True
+
+    verified_patterns = False
+    if need_patterns:
+        if live_patterns is None:
+            return (
+                False,
+                "ownership_unverifiable: could not inspect live FL patterns to verify "
+                "pattern ownership fingerprints before patterns.clear()",
+            )
+        clear_set = set(eff_clear)
+        for idx in pattern_indices:
+            expected_name = bound_fps.get(str(idx))
+            if idx in clear_set and not expected_name:
+                return (
+                    False,
+                    f"ownership_unverifiable: persisted take pattern {idx} has no recorded "
+                    "pattern fingerprint; refusing patterns.clear()",
+                )
+            if not expected_name:
+                continue
+            actual_name = live_patterns.get(idx)
+            if actual_name is None or actual_name.casefold() != expected_name.casefold():
+                return (
+                    False,
+                    f"pattern_fingerprint_mismatch: pattern {idx} in live FL Studio is "
+                    f"{actual_name!r}, expected take pattern {expected_name!r}",
+                )
+        verified_patterns = bool(bound_fps)
+
+    if not verified_project and not verified_patterns:
+        return (
+            False,
+            "ownership_unverifiable: could not positively verify persisted take batch ownership "
+            "against the currently open FL Studio project",
+        )
+    return True, None
+
+
 class TakesStore:
     """Thread-safe record of variation batches and the fate of each take (optionally persisted)."""
 
@@ -209,6 +518,7 @@ class TakesStore:
         *,
         persist: bool = False,
         state_dir: Path | None = None,
+        session_id: str | None = None,
     ) -> None:
         self._lock = threading.RLock()
         self._batches: OrderedDict[str, dict[str, Any]] = OrderedDict()
@@ -216,11 +526,20 @@ class TakesStore:
         self._cleared_batch_ids: OrderedDict[str, None] = OrderedDict()
         self._cleared_at: float | None = None
         self._max = max(1, int(max_batches))
+        self._session_id = (
+            session_id.strip()
+            if isinstance(session_id, str) and session_id.strip()
+            else uuid.uuid4().hex[:12]
+        )
         self._persist = bool(persist)
         self._state_dir = Path(state_dir).expanduser() if state_dir is not None else None
         self._load_failed = False
         if self._persist and state_store.is_persistence_enabled():
             self._load_persisted()
+
+    @property
+    def session_id(self) -> str:
+        return self._session_id
 
     @staticmethod
     def _parse_persisted_batches(data: Any) -> list[dict[str, Any]]:
@@ -272,6 +591,9 @@ class TakesStore:
                 "meta": copy.deepcopy(row["meta"]) if isinstance(row.get("meta"), dict) else {},
                 "takes": clean_takes,
             }
+            ownership = _parse_ownership(row.get("ownership"))
+            if ownership is not None:
+                entry["ownership"] = ownership
             created_ts_raw = row.get("created_ts")
             if (
                 isinstance(created_ts_raw, (int, float))
@@ -306,6 +628,7 @@ class TakesStore:
                 for batch in prior:
                     bid = batch["batch_id"]
                     if bid not in self._batches and not _batch_is_cleared(batch, self._cleared_at, self._cleared_batch_ids):
+                        batch["from_prior_session"] = True
                         merged[bid] = batch
                         self._batch_locks.setdefault(bid, threading.RLock())
                 for bid, batch in self._batches.items():
@@ -475,7 +798,11 @@ class TakesStore:
             log.warning("Not saving takes state: existing file still cannot be read; refusing to overwrite")
             return
 
-        local_batches = OrderedDict((bid, copy.deepcopy(b)) for bid, b in self._batches.items())
+        local_batches = OrderedDict()
+        for bid, b in self._batches.items():
+            bcopy = copy.deepcopy(b)
+            bcopy.pop("from_prior_session", None)
+            local_batches[bid] = bcopy
         local_tombstones = list(self._cleared_batch_ids.keys())
         local_cleared_at = self._cleared_at
         synced_meta: dict[str, Any] = {}
@@ -572,6 +899,7 @@ class TakesStore:
             ]
             for batch in filtered[-self._max:]:
                 bid = batch["batch_id"]
+                batch["from_prior_session"] = True
                 self._batches[bid] = batch
                 self._batch_locks[bid] = threading.RLock()
 
@@ -594,6 +922,7 @@ class TakesStore:
         takes: list[dict[str, Any]],
         label: str = "",
         meta: dict[str, Any] | None = None,
+        ownership: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Store a batch; every take gets a `take_id`, a 1-based `index` and status `pending`."""
         if kind not in BATCH_KINDS:
@@ -602,6 +931,7 @@ class TakesStore:
             raise ValueError("A batch needs at least one take")
         batch_id = uuid.uuid4().hex[:10]
         stored_takes: list[dict[str, Any]] = []
+        pattern_fps: dict[str, str] = {}
         for i, raw in enumerate(takes, start=1):
             take = {"take_id": f"{batch_id}-{i}", "batch_id": batch_id, "index": i, "status": "pending"}
             for key in _TAKE_KEYS:
@@ -610,14 +940,36 @@ class TakesStore:
             take.setdefault("label", f"Take {i}")
             if take.get("owned_pattern"):
                 take.setdefault("fl_cleared", False)
+                if take.get("pattern_index") and isinstance(take.get("label"), str) and take["label"].strip():
+                    pattern_fps[str(int(take["pattern_index"]))] = take["label"].strip()
             stored_takes.append(take)
+        clean_meta = copy.deepcopy(meta or {})
+        eff_ownership: dict[str, Any] = {"session_id": self._session_id}
+        if isinstance(ownership, dict):
+            parsed_own = _parse_ownership(ownership)
+            if parsed_own:
+                eff_ownership.update(parsed_own)
+        if "project_title" not in eff_ownership:
+            mt = _clean_project_title(clean_meta.get("project_title"))
+            if mt:
+                eff_ownership["project_title"] = mt
+        if "project_path" not in eff_ownership:
+            mp = clean_meta.get("project_path")
+            if isinstance(mp, str) and mp.strip():
+                eff_ownership["project_path"] = mp.strip()
+        if pattern_fps:
+            existing_fps = dict(eff_ownership.get("pattern_fingerprints") or {})
+            for k, v in pattern_fps.items():
+                existing_fps.setdefault(k, v)
+            eff_ownership["pattern_fingerprints"] = existing_fps
         batch = {
             "batch_id": batch_id,
             "kind": kind,
             "label": str(label or ""),
             "created_at": _now_iso(),
             "created_ts": time.time(),
-            "meta": copy.deepcopy(meta or {}),
+            "meta": clean_meta,
+            "ownership": eff_ownership,
             "takes": stored_takes,
         }
         with self._lock:
@@ -696,17 +1048,23 @@ class TakesStore:
         discard_others: bool = True,
         log_memory: bool = True,
         flp_path: str | Path | None = None,
+        allow_unverified: bool = False,
     ) -> dict[str, Any]:
         """Keep one take; optionally discard its pending siblings and apply it in FL.
 
         With `call_bridge`, a compose take's pattern is selected (and discarded siblings'
         generated patterns are cleared); a plugin take's snapshot is restored onto its
-        plugin. Bridge problems are reported in `bridge_errors`, not raised.
+        plugin. Persisted batches from a prior session (or legacy batches without
+        ownership metadata) must verify against the currently open FL project before
+        executing destructive FL calls, unless `allow_unverified=True`.
         """
         client = as_client(call_bridge)
         batch_lock = self._get_batch_lock(take_id)
         errors: list[str] = []
+        warnings: list[str] = []
         applied: dict[str, Any] = {}
+        ownership_verified = True
+        ownership_mismatch = False
         with batch_lock:
             with self._lock:
                 batch, take = self._find(take_id)
@@ -743,39 +1101,65 @@ class TakesStore:
 
             cleared_ids: set[str] = set()
             cleared_patterns: list[int] = []
-            if client is not None:
-                for other in to_clear:
-                    err_before = len(errors)
-                    idx = int(other["pattern_index"])
-                    _safe_call(client, errors, "patterns.clear", index=idx)
-                    if len(errors) == err_before:
-                        cleared_ids.add(other["take_id"])
-                        cleared_patterns.append(idx)
-                if cleared_patterns:
-                    applied["cleared_patterns"] = cleared_patterns
+            has_live_fl_target = bool(
+                to_clear
+                or (batch_view["kind"] == "compose" and take_view.get("pattern_index"))
+                or (batch_view["kind"] == "plugin" and take_view.get("snapshot_name"))
+            )
+            if client is not None and has_live_fl_target:
+                clear_patterns = [int(o["pattern_index"]) for o in to_clear]
+                check_patterns = list(clear_patterns)
                 if batch_view["kind"] == "compose" and take_view.get("pattern_index"):
-                    err_before = len(errors)
-                    idx = int(take_view["pattern_index"])
-                    _safe_call(client, errors, "patterns.select", index=idx)
-                    if len(errors) == err_before:
-                        applied["selected_pattern"] = idx
-                elif batch_view["kind"] == "plugin" and take_view.get("snapshot_name"):
-                    meta = batch_view["meta"]
-                    try:
-                        res = restore_snapshot(
-                            client, take_view["snapshot_name"], index=int(meta["index"]),
-                            slot=int(meta.get("slot", -1)), location=str(meta.get("location", "channel")),
-                            undo_name=f"fLMCP keep {take_view.get('label') or take_id}",
-                        )
-                        applied["restore"] = res
-                        if not isinstance(res, dict) or not res.get("ok") or res.get("failed"):
-                            failed_n = res.get("failed") if isinstance(res, dict) else None
-                            detail = (res.get("error") if isinstance(res, dict) else None) or (
-                                f"{failed_n} parameter write(s) failed" if failed_n else "restore failed"
+                    check_patterns.append(int(take_view["pattern_index"]))
+                ownership_verified, mismatch_reason = _verify_take_ownership(
+                    batch_view,
+                    check_patterns,
+                    client,
+                    current_session_id=self._session_id,
+                    flp_path=flp_path,
+                    allow_unverified=allow_unverified,
+                    clear_patterns=clear_patterns,
+                )
+                if not ownership_verified:
+                    ownership_mismatch = True
+                    msg = mismatch_reason or "ownership_mismatch: could not verify take ownership"
+                    errors.append(msg)
+                    warnings.append(
+                        f"Refused to execute live FL Studio pattern/plugin edits: {msg}"
+                    )
+                else:
+                    for other in to_clear:
+                        err_before = len(errors)
+                        idx = int(other["pattern_index"])
+                        _safe_call(client, errors, "patterns.clear", index=idx)
+                        if len(errors) == err_before:
+                            cleared_ids.add(other["take_id"])
+                            cleared_patterns.append(idx)
+                    if cleared_patterns:
+                        applied["cleared_patterns"] = cleared_patterns
+                    if batch_view["kind"] == "compose" and take_view.get("pattern_index"):
+                        err_before = len(errors)
+                        idx = int(take_view["pattern_index"])
+                        _safe_call(client, errors, "patterns.select", index=idx)
+                        if len(errors) == err_before:
+                            applied["selected_pattern"] = idx
+                    elif batch_view["kind"] == "plugin" and take_view.get("snapshot_name"):
+                        meta = batch_view["meta"]
+                        try:
+                            res = restore_snapshot(
+                                client, take_view["snapshot_name"], index=int(meta["index"]),
+                                slot=int(meta.get("slot", -1)), location=str(meta.get("location", "channel")),
+                                undo_name=f"fLMCP keep {take_view.get('label') or take_id}",
                             )
-                            errors.append(f"restore {take_view['snapshot_name']}: {detail}")
-                    except Exception as exc:  # noqa: BLE001
-                        errors.append(f"restore {take_view['snapshot_name']}: {exc}")
+                            applied["restore"] = res
+                            if not isinstance(res, dict) or not res.get("ok") or res.get("failed"):
+                                failed_n = res.get("failed") if isinstance(res, dict) else None
+                                detail = (res.get("error") if isinstance(res, dict) else None) or (
+                                    f"{failed_n} parameter write(s) failed" if failed_n else "restore failed"
+                                )
+                                errors.append(f"restore {take_view['snapshot_name']}: {detail}")
+                        except Exception as exc:  # noqa: BLE001
+                            errors.append(f"restore {take_view['snapshot_name']}: {exc}")
 
             if cleared_ids:
                 with self._lock:
@@ -786,11 +1170,10 @@ class TakesStore:
                                 other["fl_cleared"] = True
                         self._persist_locked(touched_batch_id=batch_view["batch_id"])
 
-        warnings: list[str] = []
         memory_path: str | None = None
-        if log_memory and not already:
+        if log_memory and not already and not ownership_mismatch:
             memory_path = _log_decision(batch_view, take_view, len(discarded), flp_path, warnings)
-        return {
+        out: dict[str, Any] = {
             "ok": not errors,
             "take": take_view,
             "batch_id": batch_view["batch_id"],
@@ -801,14 +1184,33 @@ class TakesStore:
             "bridge_errors": errors,
             "memory_path": memory_path,
             "warnings": warnings,
+            "ownership_verified": ownership_verified,
         }
+        if ownership_mismatch:
+            out["fl_applied"] = False
+            out["ownership_mismatch"] = True
+        return out
 
-    def discard_take(self, take_id: str, *, call_bridge: Any = None) -> dict[str, Any]:
-        """Discard one take; with `call_bridge`, clear the pattern this engine made for it."""
+    def discard_take(
+        self,
+        take_id: str,
+        *,
+        call_bridge: Any = None,
+        allow_unverified: bool = False,
+    ) -> dict[str, Any]:
+        """Discard one take; with `call_bridge`, clear the pattern this engine made for it.
+
+        Persisted batches from a prior session (or legacy batches without ownership
+        metadata) must verify against the currently open FL project before clearing
+        any live FL pattern, unless `allow_unverified=True`.
+        """
         client = as_client(call_bridge)
         batch_lock = self._get_batch_lock(take_id)
         errors: list[str] = []
+        warnings: list[str] = []
         cleared: int | None = None
+        ownership_verified = True
+        ownership_mismatch = False
         with batch_lock:
             with self._lock:
                 batch, take = self._find(take_id)
@@ -823,25 +1225,52 @@ class TakesStore:
                 )
                 pattern_idx = int(take["pattern_index"]) if need_clear else None
                 batch_id = batch["batch_id"]
+                batch_view = copy.deepcopy(batch)
                 take_view = copy.deepcopy(take)
                 kind = batch["kind"]
                 self._persist_locked(touched_batch_id=batch_id)
             if client is not None and need_clear and pattern_idx is not None:
-                err_before = len(errors)
-                _safe_call(client, errors, "patterns.clear", index=pattern_idx)
-                if len(errors) == err_before:
-                    cleared = pattern_idx
-                    take_view["fl_cleared"] = True
-                    with self._lock:
-                        cur_batch = self._batches.get(batch_id)
-                        if cur_batch is not None:
-                            for t in cur_batch["takes"]:
-                                if t["take_id"] == take_id:
-                                    t["fl_cleared"] = True
-                                    break
-                            self._persist_locked(touched_batch_id=batch_id)
-        return {"ok": not errors, "take": take_view, "kind": kind, "cleared_pattern": cleared,
-                "bridge_errors": errors}
+                ownership_verified, mismatch_reason = _verify_take_ownership(
+                    batch_view,
+                    [pattern_idx],
+                    client,
+                    current_session_id=self._session_id,
+                    allow_unverified=allow_unverified,
+                    clear_patterns=[pattern_idx],
+                )
+                if not ownership_verified:
+                    ownership_mismatch = True
+                    msg = mismatch_reason or "ownership_mismatch: could not verify take ownership"
+                    errors.append(msg)
+                    warnings.append(f"Refused to clear live FL Studio pattern {pattern_idx}: {msg}")
+                else:
+                    err_before = len(errors)
+                    _safe_call(client, errors, "patterns.clear", index=pattern_idx)
+                    if len(errors) == err_before:
+                        cleared = pattern_idx
+                        take_view["fl_cleared"] = True
+                        with self._lock:
+                            cur_batch = self._batches.get(batch_id)
+                            if cur_batch is not None:
+                                for t in cur_batch["takes"]:
+                                    if t["take_id"] == take_id:
+                                        t["fl_cleared"] = True
+                                        break
+                                self._persist_locked(touched_batch_id=batch_id)
+        out: dict[str, Any] = {
+            "ok": not errors,
+            "take": take_view,
+            "kind": kind,
+            "cleared_pattern": cleared,
+            "bridge_errors": errors,
+            "ownership_verified": ownership_verified,
+        }
+        if warnings:
+            out["warnings"] = warnings
+        if ownership_mismatch:
+            out["fl_applied"] = False
+            out["ownership_mismatch"] = True
+        return out
 
     # -- session console --------------------------------------------------------
 
@@ -890,7 +1319,6 @@ def _log_decision(batch: dict[str, Any], take: dict[str, Any], discarded: int,
     try:
         from . import project_memory
 
-        memory = project_memory.load_memory(flp_path=flp_path)
         meta = batch.get("meta") or {}
         what = meta.get("role") or meta.get("plugin") or batch["kind"]
         summary = f"Kept {take.get('label') or take['take_id']} of {len(batch['takes'])} {what} takes"
@@ -901,10 +1329,13 @@ def _log_decision(batch: dict[str, Any], take: dict[str, Any], discarded: int,
         for key in ("pattern_index", "snapshot_name", "treatment", "density"):
             if take.get(key) is not None:
                 details[key] = take[key]
-        project_memory.record_decision(memory, "composition" if batch["kind"] == "compose" else "sound_design",
-                                       summary, details=details)
-        return str(project_memory.save_memory(memory, flp_path=flp_path))
-    except (OSError, ValueError) as exc:
+        category = "composition" if batch["kind"] == "compose" else "sound_design"
+        _mem, saved_path = project_memory.update_project_memory(
+            flp_path=flp_path,
+            updater=lambda memory: project_memory.record_decision(memory, category, summary, details=details),
+        )
+        return str(saved_path)
+    except (OSError, ValueError, TimeoutError) as exc:
         warnings.append(f"Couldn't log the decision to project memory: {exc}")
         return None
 
@@ -993,13 +1424,44 @@ def default_context(*, key: str = "A", scale: str = "minor", bars: int = 4) -> d
     }
 
 
+def _slide_overlaps_carrier(slide: dict[str, Any], carrier: dict[str, Any], eps: float = 1e-6) -> bool:
+    """True when an FL native slide note (`slide=True`) overlaps a same-color carrier note."""
+    if int(slide.get("color", 0)) != int(carrier.get("color", 0)):
+        return False
+    c0 = float(carrier["time_bars"])
+    c1 = c0 + float(carrier["duration_bars"])
+    s0 = float(slide["time_bars"])
+    return c0 - eps <= s0 < c1 - eps
+
+
+def _clamp_slide_to_span(
+    slide: dict[str, Any],
+    span_start: float,
+    span_end: float,
+    *,
+    shift: float = 0.0,
+) -> dict[str, Any] | None:
+    """Return a copy of `slide` shifted by `shift` and clamped strictly inside `[span_start, span_end]`."""
+    min_dur = 1.0 / 64.0
+    if span_end - span_start < min_dur - 1e-9:
+        return None
+    s0 = max(span_start, float(slide["time_bars"]) + shift)
+    if s0 > span_end - min_dur:
+        s0 = max(span_start, span_end - min_dur)
+    s_dur = max(min_dur, min(float(slide["duration_bars"]), span_end - s0))
+    return {**slide, "time_bars": s0, "duration_bars": s_dur}
+
+
 def _clean(notes: list[dict[str, Any]], bars: int) -> list[dict[str, Any]]:
     out = []
+    min_dur = 1.0 / 64.0
     for n in notes:
         t = round(float(n["time_bars"]), 5)
         if t < 0.0 or t >= bars:
             continue
-        d = max(1.0 / 64.0, min(float(n["duration_bars"]), bars - t))
+        if n.get("slide") and bars - t < min_dur:
+            t = round(max(0.0, float(bars) - min_dur), 5)
+        d = max(min_dur, min(float(n["duration_bars"]), bars - t))
         out.append({**n, "midi": max(0, min(127, int(n["midi"]))), "time_bars": t,
                     "duration_bars": round(d, 5), "velocity": round(max(0.05, min(1.0, float(n["velocity"]))), 3)})
     out.sort(key=lambda x: (x["time_bars"], x["midi"]))
@@ -1015,28 +1477,160 @@ def _treat(notes: list[dict[str, Any]], treatment: str, rng: random.Random, bars
     if treatment == "octave_ghosts":
         ghosts = [{**n, "midi": n["midi"] + 12, "time_bars": n["time_bars"] + 0.125,
                    "duration_bars": 1 / 16, "velocity": n["velocity"] * 0.55, "slide": False}
-                  for n in notes if n["duration_bars"] >= 0.2]
+                  for n in notes if not n.get("slide") and n["duration_bars"] >= 0.2]
         return notes + ghosts
     if treatment == "staccato":
-        return [{**n, "duration_bars": min(n["duration_bars"], 1 / 16)} for n in notes]
+        slides = [n for n in notes if n.get("slide")]
+        updated_carriers: list[dict[str, Any]] = []
+        carrier_map: dict[int, dict[str, Any]] = {}
+        for idx, n in enumerate(notes):
+            if n.get("slide"):
+                continue
+            orig_dur = float(n["duration_bars"])
+            c0 = float(n["time_bars"])
+            new_dur = min(orig_dur, 1 / 16)
+            for s in slides:
+                if _slide_overlaps_carrier(s, n):
+                    s1 = float(s["time_bars"]) + float(s["duration_bars"])
+                    new_dur = max(new_dur, min(float(bars) - c0, s1 - c0))
+            upd = {**n, "duration_bars": new_dur}
+            updated_carriers.append(upd)
+            carrier_map[idx] = upd
+        out: list[dict[str, Any]] = []
+        for idx, n in enumerate(notes):
+            if not n.get("slide"):
+                out.append(carrier_map[idx])
+            else:
+                covering = [c for c in updated_carriers if _slide_overlaps_carrier(n, c)]
+                if covering:
+                    best_c = max(covering, key=lambda c: float(c["time_bars"]) + float(c["duration_bars"]))
+                    c0 = float(best_c["time_bars"])
+                    c1 = c0 + float(best_c["duration_bars"])
+                    clamped = _clamp_slide_to_span(n, c0, c1)
+                    if clamped is not None:
+                        out.append(clamped)
+        return out
     if treatment == "legato":
-        starts = sorted({n["time_bars"] for n in notes})
+        carriers = [n for n in notes if not n.get("slide")]
+        slides = [n for n in notes if n.get("slide")]
+        carrier_starts = sorted({float(n["time_bars"]) for n in (carriers or notes)})
+        updated_carriers = []
+        carrier_map = {}
+        for idx, n in enumerate(notes):
+            if n.get("slide"):
+                continue
+            c0 = float(n["time_bars"])
+            nxt = next((s for s in carrier_starts if s > c0 + 1e-6), float(bars))
+            new_dur = max(float(n["duration_bars"]), nxt - c0)
+            for s in slides:
+                if _slide_overlaps_carrier(s, n):
+                    s1 = float(s["time_bars"]) + float(s["duration_bars"])
+                    new_dur = max(new_dur, s1 - c0)
+            new_dur = min(new_dur, max(1.0 / 64.0, float(bars) - c0))
+            upd = {**n, "duration_bars": new_dur}
+            updated_carriers.append(upd)
+            carrier_map[idx] = upd
         out = []
-        for n in notes:
-            nxt = next((s for s in starts if s > n["time_bars"] + 1e-6), float(bars))
-            out.append({**n, "duration_bars": max(n["duration_bars"], nxt - n["time_bars"])})
+        for idx, n in enumerate(notes):
+            if not n.get("slide"):
+                out.append(carrier_map[idx])
+            else:
+                covering = [c for c in updated_carriers if _slide_overlaps_carrier(n, c)]
+                if covering:
+                    best_c = max(covering, key=lambda c: float(c["time_bars"]) + float(c["duration_bars"]))
+                    c0 = float(best_c["time_bars"])
+                    c1 = c0 + float(best_c["duration_bars"])
+                    clamped = _clamp_slide_to_span(n, c0, c1)
+                    if clamped is not None:
+                        out.append(clamped)
         return out
     if treatment == "sparse":
-        kept = [n for i, n in enumerate(notes) if abs(n["time_bars"] - round(n["time_bars"])) < 1e-6 or i % 2 == 0]
+        slides = [n for n in notes if n.get("slide")]
+        kept_carriers: list[dict[str, Any]] = []
+        kept_carrier_indices: set[int] = set()
+        first_carrier_idx: int | None = None
+        carrier_ordinal = 0
+        for idx, n in enumerate(notes):
+            if n.get("slide"):
+                continue
+            if first_carrier_idx is None:
+                first_carrier_idx = idx
+            has_slide = any(_slide_overlaps_carrier(s, n) for s in slides)
+            if abs(n["time_bars"] - round(n["time_bars"])) < 1e-6 or carrier_ordinal % 2 == 0 or has_slide:
+                kept_carriers.append(n)
+                kept_carrier_indices.add(idx)
+            carrier_ordinal += 1
+        if not kept_carriers and first_carrier_idx is not None:
+            kept_carriers.append(notes[first_carrier_idx])
+            kept_carrier_indices.add(first_carrier_idx)
+        kept: list[dict[str, Any]] = []
+        for idx, n in enumerate(notes):
+            if not n.get("slide"):
+                if idx in kept_carrier_indices:
+                    kept.append(n)
+            else:
+                covering = [c for c in kept_carriers if _slide_overlaps_carrier(n, c)]
+                if covering:
+                    best_c = max(covering, key=lambda c: float(c["time_bars"]) + float(c["duration_bars"]))
+                    c0 = float(best_c["time_bars"])
+                    c1 = min(float(bars), c0 + float(best_c["duration_bars"]))
+                    clamped = _clamp_slide_to_span(n, c0, c1)
+                    if clamped is not None:
+                        kept.append(clamped)
         return kept or notes[:1]
-    if treatment == "push":
-        return [{**n, "time_bars": max(0.0, n["time_bars"] - 1 / 16)}
-                if abs(n["time_bars"] * 4 - round(n["time_bars"] * 4)) < 1e-6
-                and abs(n["time_bars"] - round(n["time_bars"])) >= 1e-6 else n for n in notes]
+    if treatment in ("push", "laid_back"):
+        is_push = treatment == "push"
+        # Tuple: (orig_carrier, orig_c0, orig_c1, new_c0, new_c1, delta)
+        carrier_records: list[tuple[dict[str, Any], float, float, float, float, float]] = []
+        shifted_carriers: dict[int, dict[str, Any]] = {}
+        min_dur = 1.0 / 64.0
+        for idx, n in enumerate(notes):
+            if n.get("slide"):
+                continue
+            c0 = float(n["time_bars"])
+            c_dur = float(n["duration_bars"])
+            c1 = c0 + c_dur
+            off_downbeat = (
+                abs(c0 * 4 - round(c0 * 4)) < 1e-6
+                and abs(c0 - round(c0)) >= 1e-6
+            )
+            if off_downbeat:
+                if is_push:
+                    new_c0 = max(0.0, c0 - 1 / 16)
+                else:
+                    max_c0 = max(c0, float(bars) - max(min(c_dur, 1 / 16), min_dur))
+                    new_c0 = min(c0 + 1 / 16, max_c0)
+            else:
+                new_c0 = c0
+            delta = new_c0 - c0
+            new_dur = max(min_dur, min(c_dur, float(bars) - new_c0)) if new_c0 < float(bars) else c_dur
+            new_c1 = min(float(bars), new_c0 + new_dur)
+            upd = {**n, "time_bars": new_c0, "duration_bars": new_dur}
+            shifted_carriers[idx] = upd
+            carrier_records.append((n, c0, c1, new_c0, new_c1, delta))
+        out = []
+        for idx, n in enumerate(notes):
+            if not n.get("slide"):
+                out.append(shifted_carriers[idx])
+                continue
+            s0 = float(n["time_bars"])
+            s1 = s0 + float(n["duration_bars"])
+            matches = [rec for rec in carrier_records if _slide_overlaps_carrier(n, rec[0])]
+            if not matches:
+                continue
+            # Prefer a carrier that fully contained the original slide, breaking ties by latest start <= s0.
+            best = max(matches, key=lambda r: (s1 <= r[2] + 1e-6, r[1]))
+            _, _, _, new_c0, new_c1, delta = best
+            clamped = _clamp_slide_to_span(n, new_c0, new_c1, shift=delta)
+            if clamped is not None:
+                out.append(clamped)
+        return out
     if treatment in ("stabs", "restrike"):
         grid = (0.0, 0.1875, 0.375, 0.625, 0.8125) if treatment == "stabs" else (0.0, 0.25, 0.5, 0.75)
         out = []
         for n in notes:
+            if n.get("slide"):
+                continue
             bar = int(n["time_bars"])
             for g in grid:
                 t = bar + g
@@ -1047,6 +1641,8 @@ def _treat(notes: list[dict[str, Any]], treatment: str, rng: random.Random, bars
     if treatment == "arp":
         by_time: dict[float, list[dict[str, Any]]] = {}
         for n in notes:
+            if n.get("slide"):
+                continue
             by_time.setdefault(n["time_bars"], []).append(n)
         out = []
         for t, chord in by_time.items():
@@ -1060,14 +1656,18 @@ def _treat(notes: list[dict[str, Any]], treatment: str, rng: random.Random, bars
         return out
     if treatment == "open_voicing":
         by_time = {}
+        slides = []
         for n in notes:
-            by_time.setdefault(n["time_bars"], []).append(n)
+            if n.get("slide"):
+                slides.append(n)
+            else:
+                by_time.setdefault(n["time_bars"], []).append(n)
         out = []
         for chord in by_time.values():
             chord.sort(key=lambda x: x["midi"])
             for i, n in enumerate(chord):
                 out.append({**n, "midi": n["midi"] + (12 if i == 1 and len(chord) >= 3 else 0)})
-        return out
+        return out + slides
     raise ValueError(f"Unknown treatment {treatment!r}")
 
 
@@ -1078,8 +1678,24 @@ def _mutate(notes: list[dict[str, Any]], rng: random.Random) -> list[dict[str, A
         return out
     for _ in range(max(1, len(out) // 4)):
         i = rng.randrange(len(out))
+        if out[i].get("slide"):
+            out[i]["midi"] = out[i]["midi"] + rng.choice((-12, 12))
+            continue
         if rng.random() < 0.5:
-            out[i]["time_bars"] = max(0.0, out[i]["time_bars"] + rng.choice((-1, 1)) / 16)
+            orig_t = float(out[i]["time_bars"])
+            orig_end = orig_t + float(out[i]["duration_bars"])
+            orig_col = int(out[i].get("color", 0))
+            new_t = max(0.0, orig_t + rng.choice((-1, 1)) / 16)
+            dt = new_t - orig_t
+            out[i]["time_bars"] = new_t
+            if dt != 0.0:
+                for other in out:
+                    if (
+                        other.get("slide")
+                        and int(other.get("color", 0)) == orig_col
+                        and orig_t - 1e-6 <= float(other["time_bars"]) < orig_end - 1e-6
+                    ):
+                        other["time_bars"] = max(new_t, float(other["time_bars"]) + dt)
         else:
             out[i]["midi"] = out[i]["midi"] + rng.choice((-12, 12))
     return out
@@ -1141,6 +1757,7 @@ def generate_compose_variations(
     count: int = 3,
     source_notes: list[dict[str, Any]] | None = None,
     kick_notes: list[dict[str, Any]] | None = None,
+    bass_notes: list[dict[str, Any]] | None = None,
     bars: int = 4,
     density: float = 0.6,
     seed_base: int = 100,
@@ -1181,10 +1798,25 @@ def generate_compose_variations(
         raise ValueError("base_pattern is a 1-based pattern number")
     if role == "drum_variation" and not source_notes:
         raise ValueError("drum_variation needs the drum notes to vary in source_notes")
+    max_input_notes = 8192
+    if source_notes is not None:
+        if not isinstance(source_notes, (list, tuple)):
+            raise ValueError("source_notes must be a list of note objects")
+        if len(source_notes) > max_input_notes:
+            raise ValueError(
+                f"source_notes exceeds maximum of {max_input_notes} notes (got {len(source_notes)})"
+            )
+    if kick_notes is not None:
+        if not isinstance(kick_notes, (list, tuple)):
+            raise ValueError("kick_notes must be a list of note objects")
+        if len(kick_notes) > max_input_notes:
+            raise ValueError(
+                f"kick_notes exceeds maximum of {max_input_notes} notes (got {len(kick_notes)})"
+            )
 
     warnings: list[str] = []
     if source_notes:
-        context = compose_context.analyze_musical_context(source_notes, bars=bars)
+        context = compose_context.analyze_musical_context(source_notes, bars=bars, bass_notes=bass_notes)
     else:
         context = default_context(key=key or "A", scale=scale, bars=bars)
 
@@ -1268,12 +1900,14 @@ def generate_compose_variations(
         warnings.append("dry_run: takes were not staged, so nothing was captured.")
 
     st = store if store is not None else get_takes_store()
+    batch_ownership = _capture_client_ownership(client) if staged else None
     batch = st.register_batch(kind="compose", takes=takes, label=f"{role} x{count}",
                               meta={"role": role, "bars": bars, "base_pattern": base_pattern,
                                     "target_channel": target_channel,
                                     "key": (context.get("key") or {}).get("root"),
                                     "scale": (context.get("key") or {}).get("scale"),
-                                    "progression": context.get("progression_summary")})
+                                    "progression": context.get("progression_summary")},
+                              ownership=batch_ownership)
     result: dict[str, Any] = {
         "ok": True,
         "batch_id": batch["batch_id"],
@@ -1478,10 +2112,12 @@ def generate_plugin_variations(
         raise
 
     st = store if store is not None else get_takes_store()
+    batch_ownership = _capture_client_ownership(client)
     batch = st.register_batch(kind="plugin", takes=takes, label=f"{plugin} x{count}",
                               meta={"plugin": plugin, "index": index, "slot": slot, "location": location,
                                     "baseline_snapshot": base_name, "touched_params": sorted(touched),
-                                    "amount": float(amount)})
+                                    "amount": float(amount)},
+                              ownership=batch_ownership)
     result: dict[str, Any] = {
         "ok": True,
         "batch_id": batch["batch_id"],

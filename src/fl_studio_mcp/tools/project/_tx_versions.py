@@ -121,15 +121,17 @@ def register(tools: Any) -> None:
             Field(description="Short human label stored with the resulting version (e.g. 'add drop markers')."),
         ] = "",
         beats_per_bar: Annotated[
-            float,
-            Field(description="Beats per bar used to convert bar positions in queued ops to ticks (default 4.0)."),
-        ] = 4.0,
+            float | None,
+            Field(description="Quarter-note beats per bar used to convert bar positions in queued ops to ticks. Omit (`None`, default) to auto-derive from the target `.flp`'s `time_signature` (e.g. 3.5 for 7/8, 4.0 for 4/4)."),
+        ] = None,
     ) -> dict[str, Any]:
         """Start an offline, versioned edit transaction on a saved `.flp` and return its `tx_id`.
 
-        Queue edits with `project_tx_queue`, check them with `project_tx_preview`, then write them
-        with `project_tx_commit`, which archives every version under a hidden `.flmcp` folder so
-        `project_version_rollback` can restore it. Does not modify the file yet.
+        Queue edits with `fl_flp(action='tx_queue')` (flat: `project_tx_queue`), check them with
+        `fl_flp(action='tx_preview')` (flat: `project_tx_preview`), then write them with
+        `fl_flp(action='tx_commit')` (flat: `project_tx_commit`), which archives every version under a
+        hidden `.flmcp` folder so `fl_flp(action='version_rollback')` (flat: `project_version_rollback`)
+        can restore it (or cancel with `tx_abort`). Does not modify the file yet.
         """
         pkg = _pkg()
         project_path = pkg._guard_optional_path(project_path, mode="write", purpose="project")
@@ -144,7 +146,7 @@ def register(tools: Any) -> None:
     def project_tx_queue(
         tx_id: Annotated[
             str,
-            Field(description="Transaction id returned by `project_tx_begin`."),
+            Field(description="Transaction id returned by `fl_flp(action='tx_begin')` (flat: `project_tx_begin`)."),
         ],
         op: Annotated[
             Literal[
@@ -156,6 +158,7 @@ def register(tools: Any) -> None:
                 "replace_clips",
                 "add_markers",
                 "set_track_names",
+                "set_mixer_tracks",
                 "graft_channel",
                 "graft_mixer_chain",
                 "add_automation_clip",
@@ -165,28 +168,41 @@ def register(tools: Any) -> None:
                 "replace_pattern_notes",
                 "transpose_pattern",
                 "set_mixer_routing",
+                "replace_sample",
             ],
             Field(description=(
-                "Edit to queue: set_tempo {tempo BPM 10..999}; set_metadata {title, author, genre}; "
-                "add_channels {channels}; add_patterns {patterns, 1-based index}; add_placements / "
-                "replace_clips {placements}; add_markers {markers}; set_track_names {track_names}; "
-                "graft_channel {patch_path|patch_graft, name?, mixer_track?, color?}; graft_mixer_chain "
-                "{mixer_track, patch_path|patch_graft, source_mixer_track?}; add_automation_clip {points, "
-                "name?, track?, start_bar?, target? (parameter link, e.g. {kind: 'mixer_volume', track: 1}), "
-                "formula?}; move_clips {delta_bars?, target_track?|delta_tracks?, filters}; delete_clips "
-                "{filters}; duplicate_section {start_bar, end_bar, dest_bar, repeats?, include_markers?, "
-                "track?}; replace_pattern_notes {pattern, notes, name?}; transpose_pattern {pattern, "
-                "semitones, channel?}; set_mixer_routing {mixer_track, routes [{to|dst, enabled?, level?, "
-                "sidechain?}], replace?} or {routes [{src, dst, ...}]}. Clip filters: arrangement_index?, "
-                "pattern?, channel?, track?, start_bar_min?, start_bar_max?, clip_indices?."
+                "Edit to queue (inspect with `tx_preview`, write with `tx_commit`, or cancel with `tx_abort`): "
+                "set_tempo {tempo: 140}; set_metadata {title, author?, genre?}; "
+                "add_channels {channels: [{name, kind, plugin?, sample_path?, mixer_track?}]}; "
+                "add_patterns {patterns: [{index: 2, name?, notes: [...]}]}; add_placements / replace_clips "
+                "{placements: [{pattern: 1, track: 1, start_bar: 1, length_bars: 4}]}; add_markers "
+                "{markers: [{name: 'Drop', bar: 9}]}; set_track_names {track_names: {'1': 'Drums'}}; "
+                "set_mixer_tracks {mixer_tracks: {'1': 'Kick', '2': {name: 'Bass', volume_db: -6, pan: 0, stereo_sep: 0, mute: False}}}; "
+                "graft_channel {patch_path|patch_graft|patch_id, patch_channel_index|channel_index?, name?, mixer_track?, color?, allow_newer?}; "
+                "graft_mixer_chain {mixer_track: 1, patch_path|patch_graft, source_mixer_track?, allow_newer?}; "
+                "add_automation_clip {name, points|curve_preset, curve_params?, bars?, track?, start_bar?, target?, formula?}; "
+                "move_clips {delta_bars: 4, pattern?: 1, track?: 1}; delete_clips {pattern?: 1, start_bar_min?: 5}; "
+                "duplicate_section {start_bar: 1, end_bar: 5, dest_bar: 5, repeats?: 1, include_markers?: True}; "
+                "replace_pattern_notes {pattern: 1, notes: [...], name?}; transpose_pattern {pattern: 1, semitones: 2, channel?}; "
+                "set_mixer_routing {mixer_track: 1, routes: [{to: 2, level?: 0.8, sidechain?: False}], replace?} or {routes: [{src, dst, ...}]}; "
+                "replace_sample {channel: 0, sample_path: 'C:/kick.wav'}. "
+                "Clip filters: arrangement_index?, pattern?, channel?, track?, start_bar_min?, start_bar_max?, clip_indices?."
             )),
         ],
         payload: Annotated[
             dict[str, Any],
-            Field(description="Fields for `op`, using the same shapes as `project_flp_build` / `project_flp_arrange` (e.g. {'tempo': 140} or {'placements': [{'pattern': 1, 'track': 1, 'start_bar': 1, 'length_bars': 4}]})."),
+            Field(description=(
+                "Fields for `op` (staged until `tx_commit`; inspect via `tx_preview` or cancel via `tx_abort`). "
+                "Examples: set_tempo {'tempo': 132}; set_mixer_tracks "
+                "{'mixer_tracks': {'1': {'name': 'Strings', 'volume_db': -6.0, 'pan': -0.2}}}; "
+                "graft_channel {'patch_id': 7, 'name': 'Lead', 'mixer_track': 3} or "
+                "{'patch_path': 'proj.flp', 'channel_index': 2}; set_mixer_routing "
+                "{'mixer_track': 1, 'routes': [{'to': 2, 'sidechain': True}]}; "
+                "add_automation_clip {'name': 'Duck', 'curve_preset': 'sidechain_duck', 'bars': 4, 'track': 3, 'start_bar': 1, 'target': {'kind': 'mixer_volume', 'track': 2}}."
+            )),
         ],
     ) -> dict[str, Any]:
-        """Validate and queue one edit in an open FLP transaction (nothing is written until `project_tx_commit`).
+        """Validate and queue one edit in an open FLP transaction (nothing is written until `fl_flp(action='tx_commit')`, flat: `project_tx_commit`; preview with `tx_preview` or cancel with `tx_abort`).
 
         Unknown fields are rejected with the allowed list. Bars are 1-based for placements and
         Playlist tracks are 1-based; patterns are 1-based; Mixer tracks are 0-based (0 = Master).
@@ -199,6 +215,10 @@ def register(tools: Any) -> None:
             raise ValueError("payload must be an object of op fields")
         if op == "add_channels":
             pkg._guard_channel_specs(payload.get("channels"))
+        elif op == "replace_sample":
+            sample_path = payload.get("sample_path")
+            if sample_path is not None and (not isinstance(sample_path, str) or sample_path != ""):
+                pkg._guard_fl_macro_or_path(sample_path, mode="read", purpose="replace_sample sample")
         elif op in ("graft_channel", "graft_mixer_chain"):
             pkg._guard_optional_path(payload.get("patch_path"), mode="read", purpose=f"{op} patch")
             graft = payload.get("patch_graft")
@@ -212,13 +232,14 @@ def register(tools: Any) -> None:
     def project_tx_preview(
         tx_id: Annotated[
             str,
-            Field(description="Transaction id returned by `project_tx_begin`."),
+            Field(description="Transaction id returned by `fl_flp(action='tx_begin')` (flat: `project_tx_begin`)."),
         ],
     ) -> dict[str, Any]:
         """Compile the queued ops of an FLP transaction in a temporary folder and return a structural diff against the current file.
 
         Read-only: the project file and its version history are untouched. Use it before
-        `project_tx_commit` to confirm added channels, patterns, clips, markers and tempo.
+        `fl_flp(action='tx_commit')` (flat: `project_tx_commit`) to confirm added channels,
+        patterns, clips, markers and tempo, or cancel with `tx_abort`.
         """
         pkg = _pkg()
         pkg._guard_tx_paths(tx_id, mode="read")
@@ -228,7 +249,7 @@ def register(tools: Any) -> None:
     def project_tx_commit(
         tx_id: Annotated[
             str,
-            Field(description="Transaction id returned by `project_tx_begin`."),
+            Field(description="Transaction id returned by `fl_flp(action='tx_begin')` (flat: `project_tx_begin`)."),
         ],
         allow_inplace_update: Annotated[
             bool,
@@ -281,7 +302,7 @@ def register(tools: Any) -> None:
                 return pkg._not_confirmed(
                     answer,
                     tx_id=tx_id,
-                    hint="The transaction is still open: call project_tx_commit again or project_tx_abort.",
+                    hint="The transaction is still open: call `fl_flp(action='tx_commit')` (`project_tx_commit`) again or `fl_flp(action='tx_abort')` (`project_tx_abort`).",
                 )
         res = mgr.commit(
             tx_id,
@@ -308,13 +329,14 @@ def register(tools: Any) -> None:
     def project_tx_abort(
         tx_id: Annotated[
             str,
-            Field(description="Open transaction id returned by `project_tx_begin` to discard."),
+            Field(description="Open transaction id returned by `fl_flp(action='tx_begin')` (flat: `project_tx_begin`) to discard."),
         ],
     ) -> dict[str, Any]:
         """Discard an uncommitted FLP transaction and release its queued ops without modifying any project or version files.
 
-        Use when `project_tx_preview` looks wrong or when you want to cancel a pending batch cleanly
-        instead of committing. Raises a tool error if `tx_id` is unknown or already closed.
+        Use when `fl_flp(action='tx_preview')` (flat: `project_tx_preview`) looks wrong or when
+        you want to cancel a pending batch cleanly instead of committing with `tx_commit`.
+        Raises a tool error if `tx_id` is unknown or already closed.
         """
         return _pkg().get_tx_manager().abort(tx_id)
 
@@ -327,7 +349,8 @@ def register(tools: Any) -> None:
     ) -> dict[str, Any]:
         """List archived versions of a `.flp` created by FLP transactions and rollbacks (ids like 'v0002', labels, kinds, timestamps, archive paths) plus the current head.
 
-        Read-only. Use the ids with `project_version_diff` and `project_version_rollback`.
+        Read-only. Use the ids with `fl_flp(action='version_diff')` (flat: `project_version_diff`)
+        and `fl_flp(action='version_rollback')` (flat: `project_version_rollback`).
         """
         pkg = _pkg()
         project_path = pkg._guard_optional_path(project_path, mode="read", purpose="project")
@@ -376,7 +399,7 @@ def register(tools: Any) -> None:
         *,
         version_id: Annotated[
             str,
-            Field(description="Version to restore: an id like 'v0002' or '2' from `project_versions`."),
+            Field(description="Version to restore: an id like 'v0002' or '2' from `fl_flp(action='versions')` (flat: `project_versions`)."),
         ],
         reopen: Annotated[
             bool,

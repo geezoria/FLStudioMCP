@@ -2,18 +2,18 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.geezoria/flmcp",
   "title": "fLMCP — FL Studio",
-  "description": "FL Studio 2024–2026: 15 tools/278 capabilities, Patch Mine, FLP transactions, Session Console.",
+  "description": "FL Studio 2024–2026: 15 tools/291 capabilities, Patch Mine, FLP transactions, Session Console.",
   "repository": {
     "url": "https://github.com/geezoria/FLStudioMCP",
     "source": "github"
   },
   "websiteUrl": "https://github.com/geezoria/FLStudioMCP",
-  "version": "1.2.1",
+  "version": "2.0.0",
   "packages": [
     {
       "registryType": "pypi",
       "identifier": "flmcp-studio",
-      "version": "1.2.1",
+      "version": "2.0.0",
       "runtimeHint": "uvx",
       "transport": { "type": "stdio" },
       "environmentVariables": [
@@ -43,9 +43,16 @@
         },
         {
           "name": "FLMCP_JOURNAL_PERSIST",
-          "description": "Set to 1 to keep the Action Journal (session history and rollback) on disk across server restarts. Default: in memory.",
+          "description": "Keep the Action Journal (session history and rollback) on disk across server restarts under ~/.flmcp/state/action_journal.json. Default: true (set to 0 or false to keep in memory).",
           "isRequired": false,
-          "format": "boolean"
+          "format": "boolean",
+          "default": "true"
+        },
+        {
+          "name": "FLMCP_ALLOWED_DIRS",
+          "description": "Optional directory allowlist enforced by path_guard across file tools (semicolon-separated on Windows, colon-separated on macOS).",
+          "isRequired": false,
+          "format": "string"
         },
         {
           "name": "FLMCP_PATCH_MINE_DB",

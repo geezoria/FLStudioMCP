@@ -92,7 +92,7 @@ def test_compact_15_tools_fl_flp_split_and_schema_budget(monkeypatch):
 
             flp_enum = flp_tool.input_schema["properties"]["action"]["enum"]
             proj_enum = proj_tool.input_schema["properties"]["action"]["enum"]
-            assert flp_enum[0] == "help" and len(flp_enum) - 1 == 21
+            assert flp_enum[0] == "help" and len(flp_enum) - 1 == 24
             assert proj_enum[0] == "help" and len(proj_enum) - 1 == 45
 
             # Offline FLP actions are exclusively advertised in fl_flp's schema enum, never fl_project's.
@@ -554,7 +554,10 @@ def test_self_healing_validation_errors_sync_async_nested_and_unknown(monkeypatc
             missing = await client.call_tool("fl_flp", {"action": "inspect_flp", "args": {}})
             assert missing.is_error
             msg1 = missing.content[0].text
-            assert "Expected args for fl_flp(action='inspect_flp'): required=[path: str], optional=[]" in msg1
+            assert (
+                "Expected args for fl_flp(action='inspect_flp'): required=[path: str], "
+                "optional=[include_notes: bool=False, pattern_index: int=None, include_clips: bool=False]"
+            ) in msg1
 
             # 2) Sync tool wrong argument type
             wrong_type = await client.call_tool(

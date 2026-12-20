@@ -132,7 +132,7 @@ KIT_STYLES: dict[str, dict[str, Any]] = {
             "hihat_closed": {"brightness": 0.55, "duration_sec": 0.05},
             "hihat_open": {"brightness": 0.5, "duration_sec": 0.5},
             "perc": {"style": "boom_bap", "tone_hz": 300.0, "snap": 0.3, "duration_sec": 0.18},
-            "808": {"duration_sec": 2.2, "punch": 0.6, "grit": 0.55, "decay_ms": 1600.0, "glide_semitones": -2.0},
+            "808": {"duration_sec": 2.2, "punch": 0.6, "grit": 0.55, "decay_ms": 1600.0, "glide_semitones": 0.0},
             "riser": {"duration_bars": 2.0, "style": "sub_swell"},
             "impact": {"duration_sec": 3.5},
         },
@@ -300,15 +300,250 @@ KIT_STYLES: dict[str, dict[str, Any]] = {
             "808": [(1, 1, 0), (2, 1, 0), (5, 1, 0), (6, 1, 0), (9, 1, 0), (10, 1, 0), (13, 1, 0), (14, 1, 0)],
         },
     },
+    "uk_drill": {
+        "label": "UK Drill", "bpm": 142.0, "default_key": "A", "scale": "minor", "insert_offset": 1,
+        "color": "#2E3B59", "tags": ("drill", "uk_drill", "uk"),
+        "characters": {"kick": "punchy", "snare": "bright", "clap": "bright", "hihat_closed": "short",
+                       "hihat_open": "bright", "perc": "short", "808": "subby", "riser": "long", "impact": "dark"},
+        "synth": {
+            "kick": {"style": "trap", "pitch_hz": 50.0, "punch": 0.9, "duration_sec": 0.36},
+            "snare": {"style": "trap", "tone_hz": 205.0, "snap": 0.85, "duration_sec": 0.22},
+            "clap": {"style": "trap", "tone_hz": 490.0, "snap": 0.94, "duration_sec": 0.2},
+            "hihat_closed": {"brightness": 0.78, "duration_sec": 0.05},
+            "hihat_open": {"brightness": 0.72, "duration_sec": 0.35},
+            "perc": {"style": "trap", "tone_hz": 460.0, "snap": 0.45, "duration_sec": 0.11},
+            "808": {"duration_sec": 1.8, "punch": 0.72, "grit": 0.5, "decay_ms": 1300.0, "glide_semitones": 0.0},
+            "riser": {"duration_bars": 2.0, "style": "sub_swell"},
+            "impact": {"duration_sec": 3.0},
+        },
+        "fx_chains": {"kick": "kick_punch", "snare": "snare_crack", "clap": "snare_crack", "808": "sub_mono_tight"},
+        "bus_chain": "drum_bus",
+        "pattern": {
+            "kick": [(0, 1.0), (10, 0.9)],
+            "snare": [(8, 0.98), (14, 0.55)], "clap": [(8, 0.72)],
+            "hihat_closed": [(0, 0.84), (3, 0.68), (6, 0.74), (8, 0.82), (11, 0.68), (12, 0.72),
+                             (14, 0.76), (14.5, 0.58), (15, 0.66)],
+            "hihat_open": [(10, 0.58)], "perc": [(6, 0.48), (13, 0.46)],
+            # 4th tuple element emits an octave (+12st) FL native slide note on the UK Drill turnaround 808.
+            "808": [(0, 6, 0), (10, 6, 0, 12)],
+        },
+    },
+    "lofi": {
+        "label": "Lo-Fi", "bpm": 82.0, "default_key": "D", "scale": "dorian", "insert_offset": 1,
+        "color": "#8C6D53", "tags": ("lofi", "lo_fi", "dusty", "boom"),
+        "characters": {"kick": "dark", "snare": "dark", "clap": "dark", "hihat_closed": "short",
+                       "hihat_open": "dark", "perc": "tonal", "808": "subby", "riser": "long", "impact": "dark"},
+        "synth": {
+            "kick": {"style": "boom_bap", "pitch_hz": 55.0, "punch": 0.62, "duration_sec": 0.34},
+            "snare": {"style": "boom_bap", "tone_hz": 175.0, "snap": 0.55, "duration_sec": 0.24},
+            "clap": {"style": "boom_bap", "tone_hz": 390.0, "snap": 0.72, "duration_sec": 0.2},
+            "hihat_closed": {"brightness": 0.42, "duration_sec": 0.07},
+            "hihat_open": {"brightness": 0.4, "duration_sec": 0.36},
+            "perc": {"style": "boom_bap", "tone_hz": 340.0, "snap": 0.28, "duration_sec": 0.13},
+            "808": {"duration_sec": 1.1, "punch": 0.42, "grit": 0.14, "decay_ms": 750.0, "glide_semitones": 0.0},
+            "riser": {"duration_bars": 2.0, "style": "noise_sweep"},
+            "impact": {"duration_sec": 2.0},
+        },
+        "fx_chains": {"kick": "kick_punch", "snare": "snare_crack", "808": "bass_control"},
+        "bus_chain": "drum_bus",
+        "pattern": {
+            "kick": [(0, 0.95), (7.2, 0.68), (10, 0.84)],
+            "snare": [(4.05, 0.9), (12.05, 0.92)], "clap": [(12.05, 0.42)],
+            "hihat_closed": [(0, 0.68), (2.15, 0.48), (4, 0.64), (6.15, 0.48),
+                             (8, 0.68), (10.15, 0.48), (12, 0.64), (14.15, 0.48)],
+            "hihat_open": [(14.15, 0.45)], "perc": [(3.15, 0.38), (15.1, 0.35)],
+            "808": [(0, 6, 0), (10, 5, 0)],
+        },
+    },
+    "amapiano": {
+        "label": "Amapiano", "bpm": 113.0, "default_key": "F#", "scale": "minor", "insert_offset": 1,
+        "color": "#D4882A", "tags": ("amapiano", "log", "shaker", "afro"),
+        "characters": {"kick": "subby", "snare": "short", "clap": "short", "hihat_closed": "bright",
+                       "hihat_open": "bright", "perc": "short", "808": "punchy", "riser": "long", "impact": "long"},
+        "synth_kinds": {"808": "log_drum", "hihat_closed": "shaker", "perc": "shaker"},
+        "synth": {
+            "kick": {"style": "amapiano", "pitch_hz": 48.0, "punch": 0.65, "duration_sec": 0.38},
+            "snare": {"style": "rim", "tone_hz": 420.0, "snap": 0.65, "duration_sec": 0.14},
+            "clap": {"style": "house", "tone_hz": 520.0, "snap": 0.82, "duration_sec": 0.18},
+            "hihat_closed": {"brightness": 0.78, "tightness": 0.70, "duration_sec": 0.12},
+            "hihat_open": {"brightness": 0.72, "duration_sec": 0.34},
+            "perc": {"brightness": 0.62, "tightness": 0.55, "duration_sec": 0.15},
+            "808": {"duration_sec": 0.55, "knock": 0.82, "warmth": 0.60, "decay_ms": 340.0},
+            "riser": {"duration_bars": 4.0, "style": "noise_sweep"},
+            "impact": {"duration_sec": 2.2},
+        },
+        "fx_chains": {"kick": "kick_punch", "snare": "snare_crack", "808": "bass_control"},
+        "bus_chain": "drum_bus",
+        "pattern": {
+            "kick": [(0, 0.95), (4, 0.90), (8, 0.95), (12, 0.90)],
+            "snare": [(6, 0.62), (14, 0.68)], "clap": [(4, 0.55), (12, 0.60)],
+            "hihat_closed": _sixteenths(0.74, 0.42),
+            "hihat_open": [(14, 0.45)],
+            "perc": [(2, 0.58), (6, 0.52), (10, 0.60), (14, 0.54)],
+            "808": [(0, 3, 0), (3, 3, 0), (7, 2, 4), (10, 3, 0), (13, 3, 7)],
+        },
+    },
+    "afrobeats": {
+        "label": "Afrobeats", "bpm": 105.0, "default_key": "A", "scale": "minor", "insert_offset": 1,
+        "color": "#E06D2F", "tags": ("afrobeats", "afro", "shaker", "rim"),
+        "characters": {"kick": "punchy", "snare": "short", "clap": "short", "hihat_closed": "bright",
+                       "hihat_open": "bright", "perc": "short", "808": "tonal", "riser": "long", "impact": "long"},
+        "synth_kinds": {"perc": "shaker"},
+        "synth": {
+            "kick": {"style": "house", "pitch_hz": 54.0, "punch": 0.78, "duration_sec": 0.34},
+            "snare": {"style": "rim", "tone_hz": 460.0, "snap": 0.75, "duration_sec": 0.13},
+            "clap": {"style": "house", "tone_hz": 540.0, "snap": 0.85, "duration_sec": 0.18},
+            "hihat_closed": {"brightness": 0.72, "duration_sec": 0.05},
+            "hihat_open": {"brightness": 0.70, "duration_sec": 0.30},
+            "perc": {"brightness": 0.74, "tightness": 0.68, "duration_sec": 0.13},
+            "808": {"duration_sec": 0.9, "punch": 0.60, "grit": 0.22, "decay_ms": 550.0},
+            "riser": {"duration_bars": 2.0, "style": "noise_sweep"},
+            "impact": {"duration_sec": 2.0},
+        },
+        "fx_chains": {"kick": "kick_punch", "snare": "snare_crack", "808": "bass_control"},
+        "bus_chain": "drum_bus",
+        "pattern": {
+            "kick": [(0, 1.0), (6, 0.84), (10, 0.92)],
+            "snare": [(3, 0.88), (6, 0.70), (11, 0.90), (14, 0.74)], "clap": [(11, 0.55)],
+            "hihat_closed": _eighths(0.68, 0.48),
+            "hihat_open": [(14, 0.48)],
+            "perc": _sixteenths(0.72, 0.44),
+            "808": [(0, 6, 0), (6, 4, 0), (10, 6, -2)],
+        },
+    },
+    "uk_garage": {
+        "label": "UK Garage", "bpm": 132.0, "default_key": "G", "scale": "minor", "insert_offset": 1,
+        "color": "#3A78C9", "tags": ("uk_garage", "ukg", "2step", "garage"),
+        "characters": {"kick": "punchy", "snare": "bright", "clap": "bright", "hihat_closed": "short",
+                       "hihat_open": "bright", "perc": "short", "808": "subby", "riser": "long", "impact": "long"},
+        "synth": {
+            "kick": {"style": "uk_garage", "pitch_hz": 56.0, "punch": 0.86, "duration_sec": 0.28},
+            "snare": {"style": "rim", "tone_hz": 310.0, "snap": 0.86, "duration_sec": 0.16},
+            "clap": {"style": "house", "tone_hz": 580.0, "snap": 0.94, "duration_sec": 0.18},
+            "hihat_closed": {"brightness": 0.84, "duration_sec": 0.045},
+            "hihat_open": {"brightness": 0.82, "duration_sec": 0.26},
+            "perc": {"style": "rim", "tone_hz": 520.0, "snap": 0.55, "duration_sec": 0.10},
+            "808": {"duration_sec": 0.75, "punch": 0.68, "grit": 0.28, "decay_ms": 480.0},
+            "riser": {"duration_bars": 4.0, "style": "pitch_up"},
+            "impact": {"duration_sec": 2.0},
+        },
+        "fx_chains": {"kick": "kick_punch", "snare": "snare_crack", "clap": "snare_crack", "808": "sub_mono_tight"},
+        "bus_chain": "drum_bus",
+        "pattern": {
+            "kick": [(0, 1.0), (7.28, 0.74), (10, 0.92)],
+            "snare": [(4, 0.96), (9.28, 0.42), (12, 0.96), (15.28, 0.40)],
+            "clap": [(4, 0.75), (12, 0.75)],
+            "hihat_closed": [(0, 0.80), (3.28, 0.58), (4, 0.72), (6, 0.64),
+                             (8, 0.80), (11.28, 0.58), (12, 0.72), (14, 0.64)],
+            "hihat_open": [(2, 0.62), (10, 0.62)],
+            "perc": [(7.28, 0.48), (15.28, 0.46)],
+            "808": [(0, 3, 0), (3, 3, 2), (7, 3, 0), (10, 4, 4), (14, 2, 2)],
+        },
+    },
+    "melodic_techno": {
+        "label": "Melodic Techno", "bpm": 126.0, "default_key": "F", "scale": "minor", "insert_offset": 1,
+        "color": "#384E77", "tags": ("melodic_techno", "techno", "afterlife", "acid"),
+        "characters": {"kick": "punchy", "snare": "short", "clap": "dark", "hihat_closed": "short",
+                       "hihat_open": "bright", "perc": "tonal", "808": "subby", "riser": "long", "impact": "dark"},
+        "synth": {
+            "kick": {"style": "melodic_techno", "pitch_hz": 50.0, "punch": 0.90, "duration_sec": 0.40},
+            "snare": {"style": "dnb", "tone_hz": 230.0, "snap": 0.68, "duration_sec": 0.16},
+            "clap": {"style": "house", "tone_hz": 490.0, "snap": 0.92, "duration_sec": 0.24},
+            "hihat_closed": {"brightness": 0.82, "duration_sec": 0.04},
+            "hihat_open": {"brightness": 0.86, "duration_sec": 0.30},
+            "perc": {"style": "house", "tone_hz": 440.0, "snap": 0.35, "duration_sec": 0.11},
+            "808": {"duration_sec": 0.55, "punch": 0.52, "grit": 0.42, "decay_ms": 320.0},
+            "riser": {"duration_bars": 4.0, "style": "noise_sweep"},
+            "impact": {"duration_sec": 3.0},
+        },
+        "fx_chains": {"kick": "kick_punch", "clap": "snare_crack", "808": "sub_mono_tight"},
+        "bus_chain": "drum_bus",
+        "pattern": {
+            "kick": [(0, 1.0), (4, 1.0), (8, 1.0), (12, 1.0)],
+            "snare": [], "clap": [(4, 0.78), (12, 0.78)],
+            "hihat_closed": [(s, 0.52 if s % 2 else 0.36) for s in (0.0, 1.0, 3.0, 4.0, 5.0, 7.0,
+                                                                     8.0, 9.0, 11.0, 12.0, 13.0, 15.0)],
+            "hihat_open": [(2, 0.76), (6, 0.76), (10, 0.76), (14, 0.76)],
+            "perc": [(3, 0.44), (11, 0.44)],
+            "808": [(1, 1, 0), (2, 1, 0), (3, 1, 0), (5, 1, 0), (6, 1, 0), (7, 1, 0),
+                    (9, 1, 0), (10, 1, 0), (11, 1, 0), (13, 1, 0), (14, 1, 0), (15, 1, 4)],
+        },
+    },
+    "rnb_neosoul": {
+        "label": "R&B / Neo-Soul", "bpm": 84.0, "default_key": "D", "scale": "dorian", "insert_offset": 1,
+        "color": "#9B4D7A", "tags": ("neosoul", "neo_soul", "rnb", "soul", "dilla"),
+        "characters": {"kick": "subby", "snare": "dark", "clap": "dark", "hihat_closed": "short",
+                       "hihat_open": "dark", "perc": "tonal", "808": "tonal", "riser": "long", "impact": "dark"},
+        "synth": {
+            "kick": {"style": "boom_bap", "pitch_hz": 52.0, "punch": 0.62, "duration_sec": 0.42},
+            "snare": {"style": "boom_bap", "tone_hz": 182.0, "snap": 0.58, "duration_sec": 0.24},
+            "clap": {"style": "boom_bap", "tone_hz": 430.0, "snap": 0.80, "duration_sec": 0.22},
+            "hihat_closed": {"brightness": 0.50, "duration_sec": 0.06},
+            "hihat_open": {"brightness": 0.48, "duration_sec": 0.36},
+            "perc": {"style": "rim", "tone_hz": 380.0, "snap": 0.42, "duration_sec": 0.12},
+            "808": {"duration_sec": 1.6, "punch": 0.42, "grit": 0.14, "decay_ms": 1150.0},
+            "riser": {"duration_bars": 2.0, "style": "sub_swell"},
+            "impact": {"duration_sec": 2.4},
+        },
+        "fx_chains": {"kick": "kick_punch", "snare": "snare_crack", "clap": "snare_crack", "808": "bass_control"},
+        "bus_chain": "drum_bus",
+        "pattern": {
+            "kick": [(0, 0.96), (6.22, 0.68), (9.18, 0.82)],
+            "snare": [(4.12, 0.90), (12.14, 0.92)],
+            "clap": [(12.14, 0.48)],
+            "hihat_closed": [(0, 0.68), (2.22, 0.46), (4.06, 0.64), (6.22, 0.46),
+                             (8, 0.68), (10.22, 0.46), (12.06, 0.64), (14.22, 0.48)],
+            "hihat_open": [(14.22, 0.44)],
+            "perc": [(3.22, 0.38), (11.22, 0.40)],
+            "808": [(0, 6, 0), (6, 3, 2), (9, 5, 4), (14, 2, 2)],
+        },
+    },
+    "phonk": {
+        "label": "Phonk", "bpm": 142.0, "default_key": "C#", "scale": "phrygian", "insert_offset": 1,
+        "color": "#7B1E3C", "tags": ("phonk", "memphis", "cowbell", "drift"),
+        "characters": {"kick": "punchy", "snare": "bright", "clap": "bright", "hihat_closed": "short",
+                       "hihat_open": "bright", "perc": "tonal", "808": "subby", "riser": "long", "impact": "dark"},
+        "synth_kinds": {"perc": "cowbell"},
+        "synth": {
+            "kick": {"style": "phonk", "pitch_hz": 50.0, "punch": 0.92, "duration_sec": 0.34},
+            "snare": {"style": "phonk", "tone_hz": 195.0, "snap": 0.88, "duration_sec": 0.22},
+            "clap": {"style": "trap", "tone_hz": 470.0, "snap": 0.92, "duration_sec": 0.20},
+            "hihat_closed": {"brightness": 0.80, "duration_sec": 0.045},
+            "hihat_open": {"brightness": 0.74, "duration_sec": 0.32},
+            "perc": {"duration_sec": 0.32, "decay_ms": 210.0, "grit": 0.55},
+            "808": {"duration_sec": 1.6, "punch": 0.82, "grit": 0.82, "decay_ms": 1150.0},
+            "riser": {"duration_bars": 2.0, "style": "sub_swell"},
+            "impact": {"duration_sec": 2.8},
+        },
+        "fx_chains": {"kick": "kick_punch", "snare": "snare_crack", "clap": "snare_crack", "808": "sub_mono_tight"},
+        "bus_chain": "drum_bus",
+        "pattern": {
+            "kick": [(0, 1.0), (6, 0.84), (10, 0.94)],
+            "snare": [(8, 1.0)], "clap": [(8, 0.82)],
+            "hihat_closed": [*_eighths(0.76, 0.56)[:6], (12, 0.74), (13, 0.58), (13.5, 0.62),
+                             (14, 0.72), (14.5, 0.64), (15, 0.74), (15.5, 0.78)],
+            "hihat_open": [(6, 0.56)],
+            "perc": [(0, 0.86), (3, 0.78), (6, 0.82), (8, 0.74), (11, 0.84), (14, 0.80)],
+            "808": [(0, 6, 0), (6, 4, 1), (10, 6, 0)],
+        },
+    },
 }
 
 _STYLE_ALIASES = {
-    "darktrap": "dark_trap", "dark": "dark_trap", "drill": "dark_trap",
+    "darktrap": "dark_trap", "dark": "dark_trap",
+    "drill": "uk_drill", "ukdrill": "uk_drill",
     "drum_and_bass": "dnb", "drum_n_bass": "dnb", "drumandbass": "dnb", "jungle": "dnb",
     "boombap": "boom_bap", "hiphop": "boom_bap", "hip_hop": "boom_bap",
+    "lo_fi": "lofi", "lofi_hip_hop": "lofi", "lo_fi_hip_hop": "lofi", "chillhop": "lofi", "chill_hop": "lofi",
     "r&b": "rnb", "r_n_b": "rnb", "randb": "rnb", "soul": "rnb",
     "deep_house": "house", "tech_house": "house", "edm": "pop",
+    "afrobeat": "afrobeats", "afro": "afrobeats",
+    "ukg": "uk_garage", "2step": "uk_garage", "2_step": "uk_garage", "garage": "uk_garage", "ukg_2step": "uk_garage",
+    "afterlife": "melodic_techno", "acid_techno": "melodic_techno", "melodic_tech": "melodic_techno",
+    "neosoul": "rnb_neosoul", "neo_soul": "rnb_neosoul", "neo_rnb": "rnb_neosoul", "rnb_neo_soul": "rnb_neosoul",
+    "drift_phonk": "phonk", "memphis": "phonk", "memphis_phonk": "phonk",
 }
+STYLE_ALIASES = _STYLE_ALIASES
 
 _NOTE_PCS = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
 _SHARP_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
@@ -507,8 +742,18 @@ def _search_slot(search: _SampleSearch, slot: str, blueprint: dict[str, Any], *,
         if slot not in ("riser", "impact"):
             kwargs["duration_max"] = 4.0 if slot == "808" else 2.5
         for item in search(**kwargs):
-            if _name_ok(item, info):
-                return item
+            if not _name_ok(item, info):
+                continue
+            item_path = item.get("path")
+            if not item_path:
+                continue
+            try:
+                from . import path_guard
+
+                path_guard.guard_path(str(item_path), mode="read", purpose="kit sample", allow_missing=True)
+            except ValueError:
+                continue
+            return item
         if search.disabled:
             return None
     return None
@@ -533,7 +778,13 @@ def _search_patch_808(query_db: str | Path | None, warnings: list[str]) -> dict[
             src = str(row.get("source_path") or "")
             if not src.lower().endswith((".fst", ".flp")):
                 continue
-            if not Path(src).expanduser().is_file():
+            try:
+                from . import path_guard
+
+                guarded = path_guard.guard_path(src, mode="read", purpose="808 patch", allow_missing=True)
+            except ValueError:
+                continue
+            if not guarded.is_file():
                 missing_on_disk += 1
                 continue
             return {
@@ -583,12 +834,21 @@ class _Synth:
             return None
 
 
+def _synth_kind(slot: str, blueprint: dict[str, Any]) -> str:
+    override = (blueprint.get("synth_kinds") or {}).get(slot)
+    return str(override) if override else str(SLOT_INFO[slot]["synth_kind"])
+
+
 def _synth_params(slot: str, blueprint: dict[str, Any], *, root: str, bpm: float) -> dict[str, Any]:
     params = dict(blueprint["synth"].get(slot) or {})
     if slot == "808":
         params["root_note"] = root_note_for_808(root)
     elif slot == "riser":
         params["bpm"] = max(40.0, min(300.0, float(bpm)))
+        if params.get("style") == "sub_swell":
+            params.setdefault("root_note", root_note_for_808(root))
+        elif params.get("style") == "pitch_up":
+            params.setdefault("root_note", f"{root}2")
     elif slot == "impact":
         params.setdefault("root_note", f"{root}1")
     return params
@@ -896,13 +1156,24 @@ def _pattern_notes(slot: str, channel: int, pattern: dict[str, list[Any]], scale
     for b in range(bars):
         if slot in PITCHED_SLOTS:
             ordered = sorted(hits, key=lambda h: h[0])
-            for i, (step, length, degree) in enumerate(ordered):
+            for i, hit in enumerate(ordered):
+                step, length, degree = hit[0], hit[1], hit[2]
+                slide_st = hit[3] if len(hit) >= 4 else None
                 nxt = ordered[i + 1][0] if i + 1 < len(ordered) else 16
                 length = min(float(length), float(nxt) - float(step)) or float(length)
                 midi = max(0, min(127, int(base_midi) + _degree_semitones(int(degree), scale)))
+                start_bar = b + float(step) / 16.0
+                length_bars = length / 16.0
                 notes.append({"channel": channel, "midi": midi,
-                              "start_bar": b + float(step) / 16.0, "length_bars": length / 16.0,
+                              "start_bar": start_bar, "length_bars": length_bars,
                               "velocity": 0.85})
+                if slide_st:
+                    slide_midi = max(0, min(127, midi + int(slide_st)))
+                    slide_start = start_bar + length_bars * 0.55
+                    slide_len = max(1.0 / 32.0, length_bars * 0.35)
+                    notes.append({"channel": channel, "midi": slide_midi,
+                                  "start_bar": slide_start, "length_bars": slide_len,
+                                  "velocity": 0.82, "slide": True})
         else:
             for step, vel in hits:
                 notes.append({"channel": channel, "midi": 60, "start_bar": b + float(step) / 16.0,
@@ -1026,10 +1297,12 @@ def build_kit(
     for slot in slot_names:
         info = SLOT_INFO[slot]
         entry: dict[str, Any] = {
-            "slot": slot, "label": info["label"], "source": None, "path": None,
-            "color": info["color"], "fx_chain": bp["fx_chains"].get(slot),
-            "character": bp["characters"].get(slot),
+            "slot": slot, "source": None, "path": None,
+            "color": info["color"],
         }
+        fx_chain = bp["fx_chains"].get(slot)
+        if fx_chain:
+            entry["fx_chain"] = fx_chain
         pitched = slot in PITCHED_SLOTS
         if pitched:
             entry["root_note"] = root_note_for_808(root)
@@ -1064,12 +1337,16 @@ def build_kit(
             out_dir.mkdir(parents=True, exist_ok=True)
             target = _unique_path(out_dir, f"{style_key}_{slot}" + (f"_{root.replace('#', 's')}" if pitched else ""))
             params = _synth_params(slot, bp, root=root, bpm=bpm)
-            rendered = synth(info["synth_kind"], target, params)
+            slot_synth_kind = _synth_kind(slot, bp)
+            rendered = synth(slot_synth_kind, target, params)
             if rendered is not None:
-                entry.update(source="synth", path=rendered.get("path", str(target)),
-                             synth={"kind": info["synth_kind"], "params": params,
-                                    "subtype": rendered.get("subtype"),
-                                    "fundamental_hz": rendered.get("fundamental_hz")})
+                synth_meta: dict[str, Any] = {"subtype": rendered.get("subtype")}
+                if pitched or slot_synth_kind != info["synth_kind"]:
+                    synth_meta["kind"] = slot_synth_kind
+                    synth_meta["params"] = params
+                if rendered.get("fundamental_hz") is not None:
+                    synth_meta["fundamental_hz"] = rendered.get("fundamental_hz")
+                entry.update(source="synth", path=rendered.get("path", str(target)), synth=synth_meta)
         if entry["source"] is None and off_key is not None:
             entry.update(source="library", path=off_key["path"], sample=off_key)
             sample_root = _normalize_root(off_key.get("root_note"))
@@ -1148,12 +1425,15 @@ def build_kit(
     ]
 
     if project is not None and project_info is not None:
-        result["transaction"] = _stage_project(
+        tx_res = _stage_project(
             project, project_info, filled, bp, style_key, scale_name, root=root, commit=commit, reopen=reopen,
             tx_manager=tx_manager, check_changed_fn=check_changed_fn, reopen_fn=reopen_fn,
             warnings=warnings,
         )
-        if result["transaction"].get("ok") is False:
+        result["transaction"] = tx_res
+        if tx_res.get("tx_id"):
+            result["tx_id"] = tx_res["tx_id"]
+        if tx_res.get("ok") is False:
             result["ok"] = False
     elif commit:
         warnings.append("commit=True needs project_path; nothing was written to a project.")
@@ -1193,7 +1473,8 @@ def _stage_project(
     try:
         for i, entry in enumerate(filled):
             channel_index = base_channels + i
-            name = f"{bp['label']} {entry['label']}"
+            slot_label = entry.get("label") or SLOT_INFO[entry["slot"]]["label"]
+            name = f"{bp['label']} {slot_label}"
             mixer_track = entry.get("mixer_track")
             if entry["source"] == "patch_mine":
                 cand = entry["patch_candidate"]
@@ -1207,6 +1488,18 @@ def _stage_project(
             else:
                 spec: dict[str, Any] = {"name": name, "kind": "sampler", "sample_path": str(entry["path"]),
                                         "color": entry["color"]}
+                if entry["slot"] == "kick":
+                    spec["cut_self"] = True
+                elif entry["slot"] == "hihat_closed":
+                    spec["cut_group"] = 4
+                    spec["cut_by"] = 4
+                elif entry["slot"] == "hihat_open":
+                    spec["cut_group"] = 5
+                    spec["cut_by"] = 4
+                elif entry["slot"] in PITCHED_SLOTS:
+                    spec["cut_self"] = True
+                    if entry.get("root_note"):
+                        spec["root_note"] = entry["root_note"]
                 if mixer_track is not None:
                     spec["mixer_track"] = mixer_track
                 mgr.queue(tx_id, "add_channels", channels=[spec])
@@ -1215,11 +1508,21 @@ def _stage_project(
             channels_out.append({"slot": entry["slot"], "channel": channel_index, "kind": kind, "name": name,
                                  "mixer_track": mixer_track})
             base_midi = 60
-            if entry["slot"] in PITCHED_SLOTS and entry["source"] == "patch_mine":
+            if entry["slot"] in PITCHED_SLOTS:
                 note_name = entry.get("root_note") or root_note_for_808(root)
                 base_midi = _note_name_to_midi(str(note_name))
             notes.extend(_pattern_notes(entry["slot"], channel_index, bp["pattern"], scale_name
                                         if scale_name in SCALES else "minor", base_midi=base_midi))
+        kick_track = next(
+            (e.get("mixer_track") for e in filled if e["slot"] == "kick" and isinstance(e.get("mixer_track"), int)),
+            None,
+        )
+        sub_track = next(
+            (e.get("mixer_track") for e in filled if e["slot"] == "808" and isinstance(e.get("mixer_track"), int)),
+            None,
+        )
+        if kick_track and sub_track and kick_track > 0 and sub_track > 0 and kick_track != sub_track:
+            mgr.queue(tx_id, "set_mixer_routing", routes=[{"src": kick_track, "dst": sub_track, "sidechain": True}])
         pattern_name = f"{bp['label']} Kit Check"
         if notes:
             mgr.queue(tx_id, "add_patterns", patterns=[{"index": pattern_index, "name": pattern_name,
@@ -1233,21 +1536,36 @@ def _stage_project(
         log.warning("Kit transaction failed: %s", exc)
         return {"ok": False, "error": f"Staging the kit failed: {exc}", "tx_id": tx_id}
 
+    raw_diff = preview.get("diff") or {}
+    diff_summary: dict[str, Any] = {
+        "channels_added": len((raw_diff.get("channels") or {}).get("added") or ()),
+        "patterns_added": len((raw_diff.get("patterns") or {}).get("added") or ()),
+        "identical": bool(raw_diff.get("identical", False)),
+    }
+    raw_ver = preview.get("verified") or {}
+    compact_verified = (
+        {k: raw_ver[k] for k in ("ok", "channel_count", "pattern_count", "note_count", "tempo") if k in raw_ver}
+        if isinstance(raw_ver, dict)
+        else raw_ver
+    )
     out: dict[str, Any] = {
         "ok": True,
         "tx_id": tx_id,
-        "path": str(project),
-        "channels": channels_out,
+        "channels_added": len(channels_out),
         "pattern": {"index": pattern_index, "name": f"{bp['label']} Kit Check", "note_count": len(notes)}
         if notes else None,
-        "preview": {"verified": preview.get("verified"), "bytes": preview.get("bytes"),
-                    "ops": preview.get("ops"), "diff": preview.get("diff"),
-                    "base_changed_on_disk": preview.get("base_changed_on_disk")},
+        "preview": {
+            "verified": compact_verified or bool(raw_ver),
+            "bytes": preview.get("bytes"),
+            "op_count": len(preview.get("ops") or ()),
+            "diff_summary": diff_summary,
+        },
         "committed": False,
     }
+    if preview.get("base_changed_on_disk"):
+        out["preview"]["base_changed_on_disk"] = True
     if not commit:
-        out["hint"] = (f"Staged as transaction {tx_id}. Commit it with project_tx_commit (or build_kit "
-                       "commit=True) after saving your work in FL Studio.")
+        out["hint"] = f"Staged as {tx_id}; commit with project_tx_commit."
         return out
 
     if check_changed_fn is None:
@@ -1291,7 +1609,12 @@ def _stage_project(
         except Exception as exc:  # noqa: BLE001
             warnings.append(f"Live FL reopen unavailable ({exc}); project will not be reopened automatically.")
     committed = mgr.commit(tx_id, check_changed_fn=check_changed_fn, reopen_fn=reopen_fn if reopen else None)
-    out["commit"] = committed
+    compact_commit: dict[str, Any] = {
+        k: committed[k]
+        for k in ("ok", "version_id", "parent_version_id", "path", "reloaded", "reload_note", "error", "reason", "hint")
+        if k in committed
+    }
+    out["commit"] = compact_commit
     out["committed"] = bool(committed.get("ok"))
     if not committed.get("ok"):
         out["ok"] = False
@@ -1320,6 +1643,7 @@ __all__ = [
     "OPTIONAL_SLOTS",
     "SLOT_INFO",
     "SLOT_ORDER",
+    "STYLE_ALIASES",
     "build_kit",
     "list_styles",
     "parse_key",

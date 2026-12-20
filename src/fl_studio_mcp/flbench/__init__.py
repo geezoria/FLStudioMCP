@@ -1,15 +1,18 @@
 """FLBench: fLMCP's offline engine self-test & benchmark suite.
 
-75 deterministic tasks across 15 categories exercise the real engines (MCP
+100 deterministic tasks across 20 categories exercise the real engines (MCP
 routing, composition, FLP compiler, stem separation, mixing, sound design,
 sample library, reliability, v1.0 engines, v1.1 binary linking/routing,
 surgical FLP edits, MIDI-to-FLP, blueprint arranger, kit builder, takes,
 vocal engine, role balancing, MCP media/jobs, Session Console 2.0, setup,
 Style DNA, v1.2 factory grafting, path sandbox, durable state, DPI &
-console asset hardening, and v1.3 Masterpiece semantic plugin ontology,
+console asset hardening, v1.3 Masterpiece semantic plugin ontology,
 Live <-> Offline project sync, Ears 2.0 musical critique, 20-trajectory
-agent eval, and bridge AST/ASIO self-test) against synthetic data, each
-inside its own temporary directory. No FL Studio is needed.
+agent eval, bridge AST/ASIO self-test, and v2.0 headless FLP preview,
+closed-loop sound/mix convergence, Neural Audio Intelligence 2.0, Script
+Studio / HTTP auth / Console SSE, and compact UX/benchmark suite) against
+synthetic data, each inside its own temporary directory. No FL Studio is
+needed.
 
 Heavy dependencies (numpy, scipy, soundfile, librosa) are imported lazily inside
 the tasks that need them, and this package never writes to stdout.
@@ -26,7 +29,7 @@ from pathlib import Path
 from typing import Any
 
 from .. import __version__
-from . import v0_core, v1_studio, v11_modern, v12_hardening, v13_masterpiece
+from . import v0_core, v1_studio, v11_modern, v12_hardening, v13_masterpiece, v20_nextgen
 from ._common import (
     CATEGORIES as _BASE_CATEGORIES,
     CATEGORY_TITLES as _BASE_CATEGORY_TITLES,
@@ -147,13 +150,43 @@ from .v13_masterpiece import (
     t_v13_plugin_semantics_and_character,
     t_v13_project_sync_handoff_and_banner,
 )
+from .v20_nextgen import (
+    V20_CATEGORIES,
+    V20_CATEGORY_TITLES,
+    t_v20_audio_ai_bass_stem_transcription_with_808_glide,
+    t_v20_audio_ai_crate_digger_opaque_semantic_ir,
+    t_v20_audio_ai_groove_extraction_and_compact_dispatch,
+    t_v20_audio_ai_harmonic_chord_transcription,
+    t_v20_audio_ai_sqlite_v1_migration_and_40d_similarity,
+    t_v20_convergence_inverted_knob_adaptation_and_rollback,
+    t_v20_convergence_kick_bass_unmask_convergence,
+    t_v20_convergence_multitrack_6_scenario_benchmark,
+    t_v20_convergence_synth_archetype_convergence,
+    t_v20_convergence_vocal_pocket_and_deess_convergence,
+    t_v20_platform_compact_script_generate_and_install_dryrun,
+    t_v20_platform_console_sse_push_and_pin_isolation,
+    t_v20_platform_http_bearer_auth_and_transport_security,
+    t_v20_platform_script_sandbox_blocks_escapes,
+    t_v20_platform_script_studio_templates_and_simulation,
+    t_v20_preview_automation_volume_sweep,
+    t_v20_preview_beat_render_speed_and_fidelity,
+    t_v20_preview_broken_flp_audit_catches,
+    t_v20_preview_compact_fl_flp_preview_dispatch,
+    t_v20_preview_muted_clip_and_track_honored,
+    t_v20_ux_bench_bench_suite_compare_engine,
+    t_v20_ux_bench_compact_router_15_tools_under_30k,
+    t_v20_ux_bench_compile_preview_and_critique_e2e,
+    t_v20_ux_bench_search_tools_finds_all_9_v20_tools,
+    t_v20_ux_bench_v20_path_guard_security,
+)
 
 log = logging.getLogger(__name__)
 
-CATEGORIES: tuple[str, ...] = (*_BASE_CATEGORIES, "v13_masterpiece")
+CATEGORIES: tuple[str, ...] = (*_BASE_CATEGORIES, "v13_masterpiece", *V20_CATEGORIES)
 CATEGORY_TITLES: dict[str, str] = {
     **_BASE_CATEGORY_TITLES,
     "v13_masterpiece": "v1.3 Masterpiece Capabilities",
+    **V20_CATEGORY_TITLES,
 }
 
 BENCHMARK_TASKS: tuple[BenchmarkTask, ...] = (
@@ -162,6 +195,7 @@ BENCHMARK_TASKS: tuple[BenchmarkTask, ...] = (
     *v11_modern.TASKS,
     *v12_hardening.TASKS,
     *v13_masterpiece.TASKS,
+    *v20_nextgen.TASKS,
 )
 TASKS: tuple[BenchmarkTask, ...] = BENCHMARK_TASKS
 
@@ -260,7 +294,7 @@ def _run_one(task: BenchmarkTask) -> dict[str, Any]:
 
 
 def run_flbench(*, categories: list[str] | None = None, task_ids: list[str] | None = None) -> dict[str, Any]:
-    """Run the selected FLBench tasks (all 75 by default) and return a scorecard."""
+    """Run the selected FLBench tasks (all 100 by default) and return a scorecard."""
     if categories:
         unknown = sorted(set(categories) - set(CATEGORIES))
         if unknown:
@@ -502,4 +536,29 @@ _REEXPORTS = (
     t_v13_musical_critique_ears_v2,
     t_v13_plugin_semantics_and_character,
     t_v13_project_sync_handoff_and_banner,
+    t_v20_audio_ai_bass_stem_transcription_with_808_glide,
+    t_v20_audio_ai_crate_digger_opaque_semantic_ir,
+    t_v20_audio_ai_groove_extraction_and_compact_dispatch,
+    t_v20_audio_ai_harmonic_chord_transcription,
+    t_v20_audio_ai_sqlite_v1_migration_and_40d_similarity,
+    t_v20_convergence_inverted_knob_adaptation_and_rollback,
+    t_v20_convergence_kick_bass_unmask_convergence,
+    t_v20_convergence_multitrack_6_scenario_benchmark,
+    t_v20_convergence_synth_archetype_convergence,
+    t_v20_convergence_vocal_pocket_and_deess_convergence,
+    t_v20_platform_compact_script_generate_and_install_dryrun,
+    t_v20_platform_console_sse_push_and_pin_isolation,
+    t_v20_platform_http_bearer_auth_and_transport_security,
+    t_v20_platform_script_sandbox_blocks_escapes,
+    t_v20_platform_script_studio_templates_and_simulation,
+    t_v20_preview_automation_volume_sweep,
+    t_v20_preview_beat_render_speed_and_fidelity,
+    t_v20_preview_broken_flp_audit_catches,
+    t_v20_preview_compact_fl_flp_preview_dispatch,
+    t_v20_preview_muted_clip_and_track_honored,
+    t_v20_ux_bench_bench_suite_compare_engine,
+    t_v20_ux_bench_compact_router_15_tools_under_30k,
+    t_v20_ux_bench_compile_preview_and_critique_e2e,
+    t_v20_ux_bench_search_tools_finds_all_9_v20_tools,
+    t_v20_ux_bench_v20_path_guard_security,
 )

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 import math
 import os
@@ -15,7 +16,7 @@ from mcp.server.mcpserver import Context
 from pydantic import Field
 
 from .. import path_guard
-from ..bridge_client import get_client
+from ..bridge_client import RPCError, get_client
 from ._meta import ToolRegistrar
 
 log = logging.getLogger(__name__)
@@ -292,6 +293,488 @@ def _fetch_live_plugin_params(
             break
 
     return live_name, all_params
+
+
+_SEMANTIC_GROUP_CANONICAL: dict[str, str] = {
+    "filter": "filter",
+    "amp_env": "amp_env",
+    "osc": "osc",
+    "pitch": "pitch",
+    "mod": "mod",
+    "fx": "fx",
+    "level": "level",
+    "drive": "fx",
+    "mix": "fx",
+    "time_fx": "fx",
+    "spatial": "fx",
+    "output": "level",
+    "dynamics": "dynamics",
+    "eq": "filter",
+}
+
+
+def _resolve_control_group(
+    key: str,
+    explicit_group: Any,
+    sem_controls: dict[str, Any],
+    sd_groups: dict[str, str],
+) -> str | None:
+    """Resolve canonical control group from explicit metadata or ontologies; never stamp `'other'`."""
+    if isinstance(explicit_group, str):
+        g = explicit_group.strip().lower()
+        if g and g != "other":
+            return _SEMANTIC_GROUP_CANONICAL.get(g, g)
+    sem_meta = sem_controls.get(key)
+    if isinstance(sem_meta, dict):
+        g = str(sem_meta.get("group") or "").strip().lower()
+        if g and g != "other":
+            return _SEMANTIC_GROUP_CANONICAL.get(g, g)
+    sd_g = sd_groups.get(key)
+    if isinstance(sd_g, str):
+        g = sd_g.strip().lower()
+        if g and g != "other":
+            return _SEMANTIC_GROUP_CANONICAL.get(g, g)
+    return None
+
+
+def _build_closed_loop_controls(
+    client: Any,
+    *,
+    location: Literal["channel", "mixer"],
+    index: int,
+    slot: int,
+) -> tuple[str, dict[str, dict[str, Any]]]:
+    """Merge `sound_design.map_plugin_controls` with `plugin_semantics.map_plugin_parameters`."""
+    from .. import plugin_semantics, sound_design
+
+    sem_controls = getattr(plugin_semantics, "SEMANTIC_CONTROLS", {})
+    sd_groups = getattr(sound_design, "CONTROL_GROUPS", {})
+
+    mapped_sd: dict[str, Any] = {}
+    try:
+        mapped_sd = sound_design.map_plugin_controls(
+            client, index=index, slot=slot, location=location,
+        )
+    except Exception as exc:
+        log.debug("sound_design.map_plugin_controls failed; trying plugin_semantics: %s", exc)
+
+    plugin_name = str(mapped_sd.get("plugin") or "").strip()
+    controls: dict[str, dict[str, Any]] = {}
+    used_indices: dict[int, str] = {}
+    for key, info in (mapped_sd.get("controls") or {}).items():
+        if not isinstance(info, dict):
+            continue
+        raw_idx = info.get("idx", info.get("index"))
+        if raw_idx is None or isinstance(raw_idx, bool):
+            continue
+        idx = int(raw_idx)
+        entry: dict[str, Any] = {
+            "idx": idx,
+            "index": idx,
+            "name": str(info.get("name") or key),
+            "value": float(info.get("value", 0.5)),
+            "polarity": int(info.get("polarity", 1)),
+        }
+        resolved_grp = _resolve_control_group(key, info.get("group"), sem_controls, sd_groups)
+        if resolved_grp is not None:
+            entry["group"] = resolved_grp
+        if "safe_range" in info:
+            entry["safe_range"] = info["safe_range"]
+        controls[key] = entry
+        used_indices[idx] = key
+
+    try:
+        live_name, raw_params = _fetch_live_plugin_params(
+            client, location=location, index=index, slot=slot,
+        )
+        if live_name:
+            plugin_name = plugin_name or live_name
+        sem = plugin_semantics.map_plugin_parameters(live_name or plugin_name, raw_params)
+        for sem_key, s_info in (sem.get("controls") or {}).items():
+            if not isinstance(s_info, dict) or s_info.get("index") is None:
+                continue
+            s_idx = int(s_info["index"])
+            sem_meta = sem_controls.get(sem_key) if isinstance(sem_controls, dict) else None
+            resolved_grp = _resolve_control_group(sem_key, s_info.get("group"), sem_controls, sd_groups)
+            if s_idx in used_indices:
+                existing = controls[used_indices[s_idx]]
+                if "polarity" in s_info:
+                    existing["polarity"] = int(s_info["polarity"])
+                if "safe_range" in s_info:
+                    existing["safe_range"] = s_info["safe_range"]
+                elif isinstance(sem_meta, dict) and "safe_range" in sem_meta and "safe_range" not in existing:
+                    existing["safe_range"] = sem_meta["safe_range"]
+                if "group" not in existing and resolved_grp is not None:
+                    existing["group"] = resolved_grp
+            elif sem_key not in controls:
+                entry = {
+                    "idx": s_idx,
+                    "index": s_idx,
+                    "name": str(s_info.get("name") or sem_key),
+                    "value": float(s_info.get("value", 0.5)),
+                    "polarity": int(s_info.get("polarity", 1)),
+                }
+                if resolved_grp is not None:
+                    entry["group"] = resolved_grp
+                if "safe_range" in s_info:
+                    entry["safe_range"] = s_info["safe_range"]
+                elif isinstance(sem_meta, dict) and "safe_range" in sem_meta:
+                    entry["safe_range"] = sem_meta["safe_range"]
+                controls[sem_key] = entry
+                used_indices[s_idx] = sem_key
+    except Exception as exc:
+        log.debug("plugin_semantics enrichment skipped: %s", exc)
+        if not plugin_name:
+            raise
+
+    if not plugin_name:
+        raise ValueError(f"No plugin loaded at {location} index={index}, slot={slot}")
+    return plugin_name, controls
+
+
+def _read_playhead_state(client: Any) -> dict[str, Any]:
+    """Best-effort read of FL transport playback state and current playhead ticks/bars."""
+    state: dict[str, Any] = {
+        "was_playing": False,
+        "position_ticks": None,
+        "position_bars": None,
+    }
+    try:
+        st = client.call("transport.status")
+        if isinstance(st, dict) and st.get("ok") is not False:
+            state["was_playing"] = bool(st.get("is_playing"))
+            raw_ticks = st.get("position_ticks")
+            if isinstance(raw_ticks, (int, float)) and not isinstance(raw_ticks, bool) and math.isfinite(float(raw_ticks)):
+                state["position_ticks"] = int(round(float(raw_ticks)))
+            raw_bars = st.get("position_bars")
+            if isinstance(raw_bars, (int, float)) and not isinstance(raw_bars, bool) and math.isfinite(float(raw_bars)):
+                state["position_bars"] = float(raw_bars)
+    except Exception:
+        log.debug("Could not read transport status before FX audition", exc_info=True)
+    if state["position_ticks"] is None and state["position_bars"] is None:
+        try:
+            pos_resp = client.call("arrangement.playTime")
+            if isinstance(pos_resp, (int, float)) and not isinstance(pos_resp, bool) and math.isfinite(float(pos_resp)):
+                state["position_ticks"] = int(round(float(pos_resp)))
+            elif isinstance(pos_resp, dict) and pos_resp.get("ok") is not False:
+                raw_t = pos_resp.get("position_ticks", pos_resp.get("ticks", pos_resp.get("position")))
+                if isinstance(raw_t, (int, float)) and not isinstance(raw_t, bool) and math.isfinite(float(raw_t)):
+                    state["position_ticks"] = int(round(float(raw_t)))
+                raw_b = pos_resp.get("position_bars", pos_resp.get("bars"))
+                if isinstance(raw_b, (int, float)) and not isinstance(raw_b, bool) and math.isfinite(float(raw_b)):
+                    state["position_bars"] = float(raw_b)
+        except Exception:
+            log.debug("Optional arrangement.playTime fallback unavailable", exc_info=True)
+    return state
+
+
+def _is_bridge_offline_error(exc: BaseException) -> bool:
+    """True when an exception indicates FL Studio's live bridge is offline or unreachable."""
+    if isinstance(exc, (ConnectionError, TimeoutError, OSError)):
+        return True
+    if type(exc).__name__ == "BridgeUnavailableError":
+        return True
+    msg = str(exc).lower()
+    if isinstance(exc, RPCError):
+        return any(
+            tok in msg
+            for tok in (
+                "bridge unavailable",
+                "offline",
+                "not running",
+                "not connected",
+                "no response within",
+                "timed out",
+            )
+        )
+    return any(tok in msg for tok in ("bridge unavailable", "offline", "not running", "not connected"))
+
+
+def _build_offline_design_plan(
+    resolved_target: dict[str, Any],
+    *,
+    intent: str,
+    channel: int | None,
+    track: int | None,
+    slot: int | None,
+    lock_groups: list[str] | None,
+    offline_reason: str,
+) -> dict[str, Any]:
+    """Build a rich offline 7-D acoustic target & sound-design plan without requiring FL Studio."""
+    from .. import closed_loop_sound, plugin_semantics
+
+    canon_intent = str(resolved_target.get("intent") or intent)
+    prof = closed_loop_sound.SOUND_TARGET_PROFILES.get(canon_intent, {})
+    features = {
+        k: resolved_target["features"][k]
+        for k in closed_loop_sound.TIMBRAL_METRICS
+        if k in resolved_target.get("features", {})
+    }
+    target_profile: dict[str, Any] = {
+        "intent": canon_intent,
+        "mode": resolved_target["mode"],
+        "description": str(prof.get("description") or ""),
+        **features,
+    }
+    if resolved_target.get("recommended_layers"):
+        target_profile["recommended_layers"] = list(resolved_target["recommended_layers"])
+    if resolved_target.get("safety_hints"):
+        target_profile["safety_hints"] = list(resolved_target["safety_hints"])
+
+    norm_raw = re.sub(r"[\s\-]+", "_", intent.strip().lower()).strip("_")
+    macro_aliases = getattr(plugin_semantics, "MACRO_ALIASES", {})
+    sound_macros = getattr(plugin_semantics, "SOUND_MACROS", {})
+    sem_controls = getattr(plugin_semantics, "SEMANTIC_CONTROLS", {})
+    macro_key = (
+        macro_aliases.get(canon_intent)
+        or macro_aliases.get(norm_raw)
+        or (canon_intent if canon_intent in sound_macros else None)
+        or (norm_raw if norm_raw in sound_macros else None)
+    )
+
+    norm_locks: set[str] = set()
+    if lock_groups:
+        for g in lock_groups:
+            ng = re.sub(r"[\s\-]+", "_", str(g).strip().lower()).strip("_")
+            if ng:
+                norm_locks.add(ng)
+
+    planned_controls: list[dict[str, Any]] = []
+    if macro_key and macro_key in sound_macros:
+        macro_spec = sound_macros[macro_key]
+        macro_mode = str(macro_spec.get("mode") or "toward")
+        raw_vals = macro_spec.get("targets") if macro_mode == "toward" else macro_spec.get("deltas")
+        for ctrl_name, val in (raw_vals or {}).items():
+            meta = sem_controls.get(ctrl_name) if isinstance(sem_controls, dict) else None
+            raw_grp = str(meta.get("group") or "").strip().lower() if isinstance(meta, dict) else ""
+            canon_grp = _SEMANTIC_GROUP_CANONICAL.get(raw_grp, raw_grp)
+            if (
+                ctrl_name.lower() in norm_locks
+                or (raw_grp and raw_grp in norm_locks)
+                or (canon_grp and canon_grp in norm_locks)
+            ):
+                continue
+            item: dict[str, Any] = {
+                "control": ctrl_name,
+                "mode": "target" if macro_mode == "toward" else "delta",
+                "value": float(val),
+            }
+            if raw_grp:
+                item["group"] = raw_grp
+            if isinstance(meta, dict) and isinstance(meta.get("description"), str):
+                item["description"] = meta["description"]
+            planned_controls.append(item)
+
+    return {
+        "ok": True,
+        "dry_run": True,
+        "mode": "offline_plan",
+        "offline_reason": offline_reason,
+        "intent": canon_intent,
+        "macro": macro_key,
+        "target_profile": target_profile,
+        "target": {
+            "source": resolved_target["source"],
+            "mode": resolved_target["mode"],
+            "intent": canon_intent,
+            "reference_path": resolved_target.get("reference_path"),
+            "features": dict(resolved_target["features"]),
+        },
+        "planned_controls": planned_controls,
+        "channel": channel,
+        "track": track,
+        "slot": slot if track is not None else None,
+        "live_required_for_execution": True,
+        "hint": (
+            "Connect FL Studio (with loopback audio) and pass channel=... or track=... + slot=... "
+            "to run live closed-loop convergence."
+        ),
+    }
+
+
+def _compact_patch_mine_row(row: dict[str, Any]) -> dict[str, Any]:
+    """Return a compact Patch Mine row with slot plugin-name summary + `slot_count`."""
+    raw_slots = row.get("slots") or []
+    slot_names = [
+        str(s.get("plugin") or s.get("display_name") or "")
+        if isinstance(s, dict)
+        else str(s)
+        for s in raw_slots
+    ]
+    out: dict[str, Any] = {
+        "id": row.get("id"),
+        "kind": row.get("kind"),
+        "name": row.get("name"),
+        "source_path": row.get("source_path"),
+    }
+    if row.get("source_version") is not None:
+        out["source_version"] = row["source_version"]
+    if row.get("role_tags"):
+        out["role_tags"] = row["role_tags"]
+    if row.get("kind") == "mixer" or row.get("slot_count") or slot_names:
+        if row.get("mixer_track") is not None:
+            out["mixer_track"] = row["mixer_track"]
+        out["slot_count"] = int(row.get("slot_count") or len(slot_names))
+        out["slots"] = slot_names
+    else:
+        if row.get("plugin") is not None:
+            out["plugin"] = row["plugin"]
+        if row.get("channel_index") is not None:
+            out["channel_index"] = row["channel_index"]
+        if row.get("mixer_track") is not None:
+            out["mixer_track"] = row["mixer_track"]
+        if row.get("sample_path"):
+            out["sample_path"] = row["sample_path"]
+    if row.get("warnings"):
+        out["warnings"] = row["warnings"]
+    return out
+
+
+def _audition_mixer_fx_sound(
+    client: Any,
+    *,
+    seconds: float,
+    backend: str,
+    device: str | None,
+    track: int = 0,
+    anchor_ticks: int | None = None,
+    anchor_bars: float | None = None,
+) -> dict[str, Any]:
+    """Capture live audio through a mixer FX slot (soloing insert `track >= 1` and rewinding playhead) and extract 7-D timbre features."""
+    from .. import closed_loop_sound, mix_balance
+    from ..live_audio import capture_live
+    from ..sample_library import _extract_features
+
+    playhead = _read_playhead_state(client)
+    was_playing = bool(playhead["was_playing"])
+    saved_ticks = playhead["position_ticks"]
+    saved_bars = playhead["position_bars"]
+    rewind_ticks = anchor_ticks if anchor_ticks is not None else saved_ticks
+    rewind_bars = anchor_bars if anchor_bars is not None else saved_bars
+
+    orig_states: dict[int, tuple[bool, bool]] = {}
+    solo_ctx: dict[str, Any] = {"soloed_tracks": set(), "last_soloed": None, "cleared_orig_solos": set()}
+    mixer_dirty = False
+    stopped_for_seek = False
+    started = False
+    repositioned = False
+    cap: dict[str, Any] | None = None
+
+    try:
+        # Isolate insert tracks (`track >= 1`) so the optimizer measures this track, not the full Master mix.
+        if isinstance(track, int) and not isinstance(track, bool) and track >= 1:
+            all_tracks: list[dict[str, Any]] = []
+            try:
+                resp = client.call("mixer.allTracks", include_empty=True, layout=True)
+                if isinstance(resp, dict) and isinstance(resp.get("tracks"), list):
+                    all_tracks = [t for t in resp["tracks"] if isinstance(t, dict) and isinstance(t.get("index"), int)]
+            except Exception:
+                log.debug("Could not fetch mixer layout for topology-aware FX solo", exc_info=True)
+
+            if all_tracks:
+                by_idx = {int(t["index"]): t for t in all_tracks}
+                orig_states = {
+                    idx: (bool(t.get("is_muted")), bool(t.get("is_solo")))
+                    for idx, t in by_idx.items()
+                }
+            if orig_states and track in orig_states:
+                mixer_dirty = True
+                eff_tracks, _eff_by_idx, effective_states, _cleared = mix_balance._clear_preexisting_solos(
+                    client, all_tracks, by_idx, orig_states, solo_ctx,
+                )
+                topo = mix_balance.analyze_solo_topology(eff_tracks, track)
+                mix_balance._isolate_track_for_capture(
+                    client, track, effective_states, topo, preserve_routing=True, solo_ctx=solo_ctx,
+                )
+            else:
+                # Minimal stub / layout unavailable: use direct bridge solo and guarantee un-solo in finally.
+                solo_ctx["soloed_tracks"].add(track)
+                mixer_dirty = True
+                client.call("mixer.solo", track=track, solo=True)
+
+        # Rewind playhead before every capture so finite-difference iterations audition the exact same bar.
+        if rewind_ticks is not None or rewind_bars is not None:
+            if was_playing:
+                try:
+                    client.call("transport.stop")
+                    stopped_for_seek = True
+                except Exception:
+                    log.debug("Could not pause transport before playhead rewind", exc_info=True)
+            try:
+                if rewind_ticks is not None:
+                    client.call("transport.setPosition", unit="ticks", position=rewind_ticks)
+                else:
+                    client.call("transport.setPosition", unit="bars", position=rewind_bars)
+                repositioned = True
+            except Exception:
+                log.debug("Could not rewind playhead before FX audition", exc_info=True)
+
+        if not was_playing or stopped_for_seek:
+            client.call("transport.start")
+            started = True
+            time.sleep(0.08)
+
+        cap = capture_live(max(0.4, min(5.0, float(seconds))), backend=backend, device=device)
+    finally:
+        if started and not was_playing:
+            try:
+                client.call("transport.stop")
+            except Exception:
+                log.debug("Could not stop transport after FX audition", exc_info=True)
+        if repositioned or saved_ticks is not None or saved_bars is not None:
+            restore_ticks = saved_ticks if saved_ticks is not None else rewind_ticks
+            restore_bars = saved_bars if saved_bars is not None else rewind_bars
+            try:
+                if restore_ticks is not None:
+                    client.call("transport.setPosition", unit="ticks", position=restore_ticks)
+                elif restore_bars is not None:
+                    client.call("transport.setPosition", unit="bars", position=restore_bars)
+            except Exception:
+                log.debug("Could not restore playhead after FX audition", exc_info=True)
+        if was_playing and stopped_for_seek and not started:
+            try:
+                client.call("transport.start")
+            except Exception:
+                log.debug("Could not resume transport after FX audition", exc_info=True)
+        if mixer_dirty:
+            if orig_states:
+                try:
+                    mix_balance._restore_mixer_solo_mute(client, orig_states, solo_ctx["soloed_tracks"])
+                except Exception:
+                    log.debug("Topology solo/mute restore failed after FX audition", exc_info=True)
+            else:
+                for s_idx in sorted(solo_ctx["soloed_tracks"]):
+                    try:
+                        client.call("mixer.solo", track=s_idx, solo=False)
+                    except Exception:
+                        log.debug("Could not unsolo track %s after FX audition", s_idx, exc_info=True)
+
+    wav = Path(str(cap["path"]))
+    try:
+        feat = _extract_features(wav)
+        try:
+            stereo_w = closed_loop_sound._measure_wav_stereo_width(wav)
+        except Exception:
+            stereo_w = 0.0
+        try:
+            peakiness = closed_loop_sound._measure_wav_spectral_peakiness(wav)
+        except Exception:
+            peakiness = 0.25
+        return {
+            "ok": True,
+            "silent": bool(cap.get("silent_capture")),
+            "centroid_hz": feat["centroid_hz"],
+            "sub_ratio": feat["sub_ratio"],
+            "high_ratio": feat["high_ratio"],
+            "crest_db": feat["crest_db"],
+            "rms_dbfs": feat["rms_dbfs"],
+            "attack_ms": feat["attack_ms"],
+            "stereo_width": stereo_w,
+            "spectral_peakiness": peakiness,
+        }
+    finally:
+        if cap and cap.get("temporary"):
+            wav.unlink(missing_ok=True)
 
 
 def register(tools: ToolRegistrar) -> None:
@@ -668,7 +1151,7 @@ def register(tools: ToolRegistrar) -> None:
         Inspects a live Channel Rack generator (`channel`, 0-based) or Mixer FX slot (`track`,
         0 = Master / 1..N inserts, plus 0-based `slot`) via the bridge, strips VST wrapper noise
         (`MIDI CC #0..127`, aftertouch, pitch bend, blank/placeholder parameters), prioritizes
-        user live-learned profiles over curated profiles for 33 FL stock and top 3rd-party plugins,
+        user live-learned profiles over curated profiles for 40 FL stock and top 3rd-party plugins,
         and falls back to fuzzy token scoring for unknown VSTs. Reports honest
         `profile_verification` (`verified_live`, `curated_unverified_vst`, or `heuristic_fuzzy`);
         pass `learn_profile=True` on a live plugin to cache its verified live mapping locally.
@@ -800,7 +1283,18 @@ def register(tools: ToolRegistrar) -> None:
         ] = None,
         macro: Annotated[
             str | None,
-            Field(description="Semantic sound-design macro name or alias: `'brighter'`, `'darker'`, `'pluck'`, `'pad_swell'`, `'punchier'`, `'warmer'`, `'wider'`, `'narrower'`, `'wetter'`, `'drier'`, `'tighter_bass'`, `'snappier'`, or aliases such as `'sub_heavy'`."),
+            Field(
+                description=(
+                    "Semantic sound-design macro name or unified alias — core macros: "
+                    "`'brighter'`, `'darker'`, `'pluck'`, `'pad_swell'`, `'punchier'`, `'warmer'`, "
+                    "`'wider'`, `'narrower'`, `'wetter'`, `'drier'`, `'tighter_bass'`, `'snappier'`; "
+                    "EDM-native macros: `'supersaw'`, `'reese_mid'`, `'sub_pure'`, `'neuro_growl'`, "
+                    "`'acid_303'`, `'fm_pluck'`, `'chord_stab'`, `'wobble_sub'`, `'sub_drop'`; "
+                    "and unified aliases such as `'warm_pad'`, `'plucky_lead'`, `'pluck_lead'`, "
+                    "`'reese_bass'`, `'supersaw_lead'`, `'neuro_reese'`, `'dark_808'`, `'pluck_arp'`, "
+                    "`'acid'`, `'neuro'`, `'growl'`, `'wobble'`, `'sub_heavy'`."
+                ),
+            ),
         ] = None,
         intensity: Annotated[
             float,
@@ -1305,15 +1799,31 @@ def register(tools: ToolRegistrar) -> None:
             int,
             Field(description="Maximum number of matches to return (clamped to 1..200, default 20)."),
         ] = 20,
+        include_slots_detail: Annotated[
+            bool,
+            Field(description="If False (default), return compact mixer `slots` plugin-name summaries plus `slot_count`; set True to include full per-slot metadata dicts and extra fields."),
+        ] = False,
     ) -> dict[str, Any]:
         """Search the offline Patch Mine index built by `plugin_patch_mine_index` for harvested plugin states (presets and project-embedded patches).
 
-        Read-only and works without FL Studio. Returns `{ok, count, results}` with metadata (not raw states); an empty
-        index returns `count=0` with a hint to run `plugin_patch_mine_index` first.
+        Read-only and works without FL Studio. Returns `{ok, count, results}` with compact slot
+        summaries (`slots` plugin names list + `slot_count`) by default; pass
+        `include_slots_detail=True` for full per-slot metadata dicts. An empty index returns
+        `count=0` with a hint to run `plugin_patch_mine_index` first.
         """
         from .. import patch_mine
 
-        return patch_mine.search_patches(query, kind=kind, plugin=plugin, role=role, limit=max(1, int(limit)))
+        res = patch_mine.search_patches(query, kind=kind, plugin=plugin, role=role, limit=max(1, int(limit)))
+        if not isinstance(res, dict) or not isinstance(res.get("results"), list):
+            return res
+        handoff_hint = 'Pass {"patch_id": row["id"]} in flp_build channels[] or mixer_chains to graft directly.'
+        if include_slots_detail:
+            return {**res, "handoff_hint": handoff_hint}
+        return {
+            **res,
+            "handoff_hint": handoff_hint,
+            "results": [_compact_patch_mine_row(r) if isinstance(r, dict) else r for r in res["results"]],
+        }
 
     @tools.write("Generate Plugin Patch Takes and Variations", destructive=True)
     def plugin_variations(
@@ -1451,3 +1961,335 @@ def register(tools: ToolRegistrar) -> None:
         if isinstance(result.get("console_takes"), list):
             session_console.record_takes(result["console_takes"])
         return result
+
+    @tools.write("Design Synth Sound Closed-Loop", destructive=True)
+    def plugin_design_to_target(
+        channel: Annotated[
+            int | None,
+            Field(description="0-based global Channel Rack index hosting a generator synth (mutually exclusive with `track`)."),
+        ] = None,
+        track: Annotated[
+            int | None,
+            Field(description="0-based Mixer track index (0 = Master, 1..N = inserts) hosting an FX plugin; uses `slot` (mutually exclusive with `channel`)."),
+        ] = None,
+        slot: Annotated[
+            int,
+            Field(description="0-based Mixer FX slot index when targeting a Mixer `track` (default 0; ignored when targeting `channel`)."),
+        ] = 0,
+        intent: Annotated[
+            str | None,
+            Field(description="Named acoustic archetype, EDM preset, or relative intent (`'plucky_lead'`, `'warm_pad'`, `'reese_bass'`, `'reese_mid'`, `'sub_pure'`, `'sub_bass'`, `'bright_lead'`, `'dark_pad'`, `'punchy_bass'`, `'supersaw'`, `'acid_303'`, `'neuro_growl'`, `'wobble_sub'`, `'sub_drop'`, `'chord_stab'`, `'brighter'`, `'darker'`, `'snappier'`, `'wider'`, `'tighter_bass'`, or aliases `'pluck_lead'`, `'supersaw_lead'`, `'neuro_reese'`, `'dark_808'`, `'pluck_arp'`, `'acid'`, `'neuro'`, `'wobble'`)."),
+        ] = None,
+        reference_path: Annotated[
+            str | None,
+            Field(description="Optional path to a reference WAV/audio file whose 7-D timbral profile (`centroid_hz`, `attack_ms`, `sub_ratio`, `high_ratio`, `crest_db`, `stereo_width`, `spectral_peakiness`) becomes the optimization target."),
+        ] = None,
+        target_features: Annotated[
+            dict[str, float] | None,
+            Field(description="Optional explicit target feature overrides mapping timbral metrics (`centroid_hz`, `attack_ms`, `sub_ratio`, `high_ratio`, `crest_db`, `stereo_width`, `spectral_peakiness`) to numeric goals."),
+        ] = None,
+        max_iterations: Annotated[
+            int,
+            Field(description="Maximum closed-loop Apply -> Audition -> Refine iterations when `dry_run=False` (1..16, default 6)."),
+        ] = 6,
+        lock_groups: Annotated[
+            list[str] | None,
+            Field(description="Optional semantic control groups or control names to keep untouched (e.g. `['amp_env', 'pitch']`, `['stereo_width']`)."),
+        ] = None,
+        note: Annotated[
+            int,
+            Field(description="MIDI note number (0..127, default 48 = C3) triggered on a Channel Rack synth during each live audition pass."),
+        ] = 48,
+        audition_seconds: Annotated[
+            float,
+            Field(description="Live loopback audition capture duration in seconds per iteration (0.4..5.0, default 1.0)."),
+        ] = 1.0,
+        backend: Annotated[
+            Literal["auto", "wasapi_process", "wasapi", "coreaudio_tap", "input"],
+            Field(description="Live audio capture backend: `'auto'` (Windows WASAPI process/endpoint loopback / macOS CoreAudio Process Tap), `'wasapi_process'`, `'wasapi'`, `'coreaudio_tap'`, or `'input'`."),
+        ] = "auto",
+        device: Annotated[
+            str | None,
+            Field(description="Optional loopback/input device name substring (or PID for `'wasapi_process'`)."),
+        ] = None,
+        dry_run: Annotated[
+            bool,
+            Field(description="If True (default), preview the planned step without mutating FL Studio (works offline when a named `intent` is given and no live target/bridge is available); set False to optimize live with automatic snapshot rollback."),
+        ] = True,
+    ) -> dict[str, Any]:
+        """Iteratively drive a live synth or FX plugin toward an acoustic target (named intent, reference WAV, or explicit timbral features) using live audio feedback and guaranteed rollback.
+
+        Maps controls via `sound_design.map_plugin_controls` enriched with `plugin_semantics`
+        curated VST profiles, resolves the 7-D timbral goal (`centroid_hz`, `attack_ms`,
+        `sub_ratio`, `high_ratio`, `crest_db`, `stereo_width`, `spectral_peakiness`), runs physics-guided
+        Levenberg-Marquardt + sparse-Broyden convergence (`closed_loop_sound.converge_sound_design`),
+        and automatically saves a patch snapshot before mutating with guaranteed rollback to
+        the lowest-distance state if any iteration regresses or hits silence. Preview with
+        `dry_run=True` first; with a named `intent` and `dry_run=True`, returns an offline 7-D
+        acoustic target and sound-design plan even when no channel/track is given or FL Studio is offline.
+        """
+        from .. import closed_loop_sound, sound_design
+
+        reference_path = _guard_optional_path(reference_path, mode="read", purpose="reference audio")
+        if isinstance(max_iterations, bool) or not isinstance(max_iterations, int) or not 1 <= max_iterations <= 16:
+            raise ValueError("max_iterations must be an integer between 1 and 16")
+        if isinstance(note, bool) or not isinstance(note, int) or not 0 <= note <= 127:
+            raise ValueError("note must be a MIDI integer between 0 and 127")
+        if (
+            isinstance(audition_seconds, bool)
+            or not isinstance(audition_seconds, (int, float))
+            or not math.isfinite(float(audition_seconds))
+            or not 0.4 <= float(audition_seconds) <= 5.0
+        ):
+            raise ValueError("audition_seconds must be a finite number between 0.4 and 5.0")
+
+        has_target = (channel is not None) or (track is not None)
+        can_offline_plan = bool(dry_run) and isinstance(intent, str) and bool(intent.strip())
+        if has_target:
+            eff_location, eff_index, eff_slot = _resolve_semantic_target(
+                channel=channel, track=track, slot=slot,
+            )
+        elif not can_offline_plan:
+            eff_location, eff_index, eff_slot = _resolve_semantic_target(
+                channel=channel, track=track, slot=slot,
+            )
+
+        # Validate target specification (and extract reference WAV timbre) before touching live FL.
+        initial_target = closed_loop_sound.resolve_sound_target(
+            intent=intent,
+            reference_path=reference_path,
+            target_features=target_features,
+        )
+
+        if not has_target:
+            return _build_offline_design_plan(
+                initial_target,
+                intent=str(intent),
+                channel=channel,
+                track=track,
+                slot=slot,
+                lock_groups=lock_groups,
+                offline_reason="no_target_specified",
+            )
+
+        try:
+            client = get_client()
+            is_conn = getattr(client, "is_connected", None)
+            if can_offline_plan and callable(is_conn) and not is_conn():
+                return _build_offline_design_plan(
+                    initial_target,
+                    intent=str(intent),
+                    channel=channel,
+                    track=track,
+                    slot=slot,
+                    lock_groups=lock_groups,
+                    offline_reason="bridge_offline",
+                )
+            plugin_name, controls = _build_closed_loop_controls(
+                client, location=eff_location, index=eff_index, slot=eff_slot,
+            )
+        except Exception as exc:
+            if can_offline_plan and _is_bridge_offline_error(exc):
+                return _build_offline_design_plan(
+                    initial_target,
+                    intent=str(intent),
+                    channel=channel,
+                    track=track,
+                    slot=slot,
+                    lock_groups=lock_groups,
+                    offline_reason="bridge_offline",
+                )
+            raise
+
+        fx_playhead: dict[str, Any] | None = None
+        if eff_location == "mixer":
+            fx_playhead = _read_playhead_state(client)
+
+        def _live_audition() -> dict[str, Any]:
+            if eff_location == "channel":
+                aud = sound_design.audition_channel_sound(
+                    client,
+                    channel=eff_index,
+                    note=note,
+                    seconds=audition_seconds,
+                    backend=backend,
+                    device=device,
+                )
+            else:
+                aud = _audition_mixer_fx_sound(
+                    client,
+                    seconds=audition_seconds,
+                    backend=backend,
+                    device=device,
+                    track=eff_index,
+                    anchor_ticks=(fx_playhead or {}).get("position_ticks"),
+                    anchor_bars=(fx_playhead or {}).get("position_bars"),
+                )
+            if isinstance(aud, dict) and aud.get("path"):
+                p = Path(str(aud["path"]))
+                if p.is_file():
+                    extra: dict[str, Any] = {}
+                    if "stereo_width" not in aud:
+                        try:
+                            extra["stereo_width"] = closed_loop_sound._measure_wav_stereo_width(p)
+                        except Exception:
+                            extra["stereo_width"] = 0.0
+                    if "spectral_peakiness" not in aud:
+                        try:
+                            extra["spectral_peakiness"] = closed_loop_sound._measure_wav_spectral_peakiness(p)
+                        except Exception:
+                            extra["spectral_peakiness"] = 0.25
+                    if extra:
+                        aud = {**aud, **extra}
+            return aud
+
+        # Capture baseline once so relative intents anchor to the live patch without double-auditioning.
+        baseline_aud = _live_audition()
+        resolved_target = initial_target
+        if (
+            initial_target.get("mode") == "relative"
+            and isinstance(baseline_aud, dict)
+            and baseline_aud.get("ok") is not False
+            and not baseline_aud.get("silent")
+        ):
+            resolved_target = closed_loop_sound.resolve_sound_target(
+                intent=intent,
+                reference_path=None,
+                target_features=target_features,
+                baseline_features=baseline_aud,
+            )
+
+        cached_first = [baseline_aud]
+
+        def _audition_fn() -> dict[str, Any]:
+            if cached_first:
+                return cached_first.pop(0)
+            return _live_audition()
+
+        backup_name: str | None = None
+        baseline_restore = [
+            {"param": int(spec["idx"]), "after": float(spec["value"])}
+            for spec in controls.values()
+        ]
+        if not dry_run:
+            import secrets
+
+            run_tag = f"{int(time.time())}-{secrets.token_hex(2)}"
+            try:
+                snap_kwargs: dict[str, Any] = {
+                    "index": eff_index,
+                    "slot": eff_slot,
+                    "location": eff_location,
+                    "mapped_only": False,
+                }
+                extra_ctrl_params = {
+                    int(spec["idx"]): float(spec["value"])
+                    for spec in controls.values()
+                }
+                try:
+                    sig = inspect.signature(sound_design.save_patch_snapshot)
+                    has_extra = "extra_params" in sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                    )
+                except (TypeError, ValueError):
+                    has_extra = False
+                if has_extra:
+                    snap_kwargs["extra_params"] = extra_ctrl_params
+                snap = sound_design.save_patch_snapshot(
+                    client,
+                    f"pre-design-{run_tag}",
+                    **snap_kwargs,
+                )
+                backup_name = str(snap.get("name") or f"pre-design-{run_tag}")
+            except Exception as exc:
+                log.debug("Could not persist pre-design snapshot file: %s", exc)
+                backup_name = f"in-memory-{run_tag}"
+            try:
+                client.call("project.saveUndo", name=f"fLMCP design {plugin_name}")
+            except Exception:
+                log.debug("project.saveUndo skipped before closed-loop design", exc_info=True)
+
+        # Support both `sound_design` canonical group names and raw `plugin_semantics` group names in `lock_groups`.
+        eff_lock_groups = list(lock_groups) if lock_groups else None
+        if eff_lock_groups:
+            from .. import plugin_semantics
+
+            norm_locks = {
+                re.sub(r"[\s\-]+", "_", str(g).strip().lower()).strip("_")
+                for g in eff_lock_groups
+                if str(g).strip()
+            }
+            sem_controls = getattr(plugin_semantics, "SEMANTIC_CONTROLS", {})
+            for ctrl_key in controls:
+                sem_meta = sem_controls.get(ctrl_key) if isinstance(sem_controls, dict) else None
+                if isinstance(sem_meta, dict):
+                    raw_sem_g = re.sub(
+                        r"[\s\-]+", "_", str(sem_meta.get("group") or "").strip().lower(),
+                    ).strip("_")
+                    if raw_sem_g and raw_sem_g in norm_locks and ctrl_key not in norm_locks:
+                        eff_lock_groups.append(ctrl_key)
+
+        def _apply_fn(changes: list[dict[str, Any]]) -> dict[str, Any]:
+            applied = sound_design.apply_param_changes(
+                client, index=eff_index, slot=eff_slot, location=eff_location, changes=changes,
+            )
+            return {"ok": all(r.get("ok", True) for r in applied), "applied": applied}
+
+        try:
+            res = closed_loop_sound.converge_sound_design(
+                controls=controls,
+                target=resolved_target,
+                apply_fn=_apply_fn,
+                audition_fn=_audition_fn,
+                max_iterations=max_iterations,
+                lock_groups=eff_lock_groups,
+                dry_run=dry_run,
+            )
+        except Exception as exc:
+            rollback_ok = False
+            if not dry_run and baseline_restore:
+                try:
+                    rb = sound_design.apply_param_changes(
+                        client,
+                        index=eff_index,
+                        slot=eff_slot,
+                        location=eff_location,
+                        changes=baseline_restore,
+                    )
+                    rollback_ok = all(r.get("ok", True) for r in rb)
+                except Exception:
+                    log.debug("Baseline restore after closed-loop failure failed", exc_info=True)
+            return {
+                "ok": False,
+                "dry_run": dry_run,
+                "plugin": plugin_name,
+                "location": eff_location,
+                "index": eff_index,
+                "slot": eff_slot,
+                "channel": eff_index if eff_location == "channel" else None,
+                "track": eff_index if eff_location == "mixer" else None,
+                "backup_snapshot": backup_name,
+                "rolled_back_to_best": rollback_ok,
+                "error": str(exc),
+            }
+
+        out: dict[str, Any] = {
+            **res,
+            "plugin": plugin_name,
+            "location": eff_location,
+            "index": eff_index,
+            "slot": eff_slot,
+            "channel": eff_index if eff_location == "channel" else None,
+            "track": eff_index if eff_location == "mixer" else None,
+            "mapped_controls": len(controls),
+            "target": {
+                "source": resolved_target["source"],
+                "mode": resolved_target["mode"],
+                "intent": resolved_target.get("intent"),
+                "reference_path": resolved_target.get("reference_path"),
+                "features": resolved_target["features"],
+            },
+        }
+        if backup_name is not None:
+            out["backup_snapshot"] = backup_name
+        return out

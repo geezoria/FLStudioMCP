@@ -10,13 +10,25 @@ from pathlib import Path
 
 _SHARED_PATHS_KEY = r"Software\Image-Line\Shared\Paths"
 _FL_VER_RE = re.compile(r"FL Studio\s*(\d+)", re.IGNORECASE)
+_MCPB_PLACEHOLDER_RE = re.compile(r"^\$\{(?:user_config\.[A-Za-z0-9_.-]+|__dirname)\}$")
 
 
-def fl_version_sort_key(name: str) -> tuple[int, str]:
-    """Sort FL Studio folder/key names numerically so 2026 > 2025 > 2024 > 21 > 9."""
+def _clean_env_path(key: str) -> str | None:
+    """Return a trimmed env path override, ignoring empty/whitespace or literal `${...}` placeholders."""
+    raw = os.environ.get(key)
+    if raw is None:
+        return None
+    stripped = raw.strip()
+    if not stripped or _MCPB_PLACEHOLDER_RE.fullmatch(stripped):
+        return None
+    return stripped
+
+
+def fl_version_sort_key(name: str) -> tuple[int, int, str]:
+    """Sort FL Studio folder/key names numerically so 2026 > 26 > 2025 > 2024 > 21 > 9."""
     m = _FL_VER_RE.search(name)
     if not m:
-        return (0, name.casefold())
+        return (0, 0, name.casefold())
     num = int(m.group(1))
     # Map 2-digit FL 24..99 (registry keys like "FL Studio 26") alongside 4-digit years (2024..).
     if num >= 2000:
@@ -25,7 +37,7 @@ def fl_version_sort_key(name: str) -> tuple[int, str]:
         rank = 2000 + num
     else:
         rank = num
-    return (rank, name.casefold())
+    return (rank, num, name.casefold())
 
 
 def _registry_path(name: str) -> str | None:
@@ -139,7 +151,7 @@ def user_data_dir() -> Path:
     `FLMCP_USER_DATA_DIR` overrides it, for a folder set in FL's Options > File
     settings that the registry / macOS `reg.xml` doesn't show.
     """
-    override = os.environ.get("FLMCP_USER_DATA_DIR")
+    override = _clean_env_path("FLMCP_USER_DATA_DIR")
     if override:
         return Path(os.path.expandvars(override)).expanduser()
     shared_data = _registry_path("Shared data") or _mac_shared_path("Shared data")
@@ -153,7 +165,7 @@ def settings_dir() -> Path:
 
 
 def bridge_dir() -> Path:
-    override = os.environ.get("FLMCP_BRIDGE_DIR")
+    override = _clean_env_path("FLMCP_BRIDGE_DIR")
     if override:
         return Path(os.path.expandvars(override)).expanduser()
     return settings_dir() / "Hardware" / "fLMCP Bridge"
@@ -170,7 +182,7 @@ def plugin_database_dir() -> Path:
 
 def fl_install_dir() -> Path | None:
     """FL Studio's install folder (the one with Data/ and Shared/) on Windows or macOS."""
-    override = os.environ.get("FLMCP_FL_INSTALL_DIR")
+    override = _clean_env_path("FLMCP_FL_INSTALL_DIR")
     if override:
         p = Path(os.path.expandvars(override)).expanduser()
         return p if p.is_dir() else None
@@ -292,7 +304,7 @@ def sample_search_dirs() -> list[Path]:
 
 def sample_index_db_path() -> Path:
     """Path to the local SQLite semantic sample index."""
-    override = os.environ.get("FLMCP_SAMPLE_INDEX_DB")
+    override = _clean_env_path("FLMCP_SAMPLE_INDEX_DB")
     if override:
         return Path(os.path.expandvars(override)).expanduser()
     return user_data_dir() / "fLMCP" / "sample_index.sqlite3"

@@ -100,6 +100,7 @@ def test_bridge_holds_virtual_source_until_closed(tmp_path, mac, monkeypatch):
 
     midi, _ = mac
     monkeypatch.setenv("FLMCP_MIDI_PORT", "virtual")
+    monkeypatch.setenv("FLMCP_USER_DATA_DIR", str(tmp_path))
     client = bridge_client.BridgeClient(bridge_dir=tmp_path)
     client.prepare_wake()
     sender = client._wake_sender
@@ -130,6 +131,7 @@ def test_bridge_reconnect_rediscovers_external_destination(tmp_path, monkeypatch
 def test_stdio_server_publishes_virtual_source_before_run(tmp_path, mac, monkeypatch):
     midi, _ = mac
     monkeypatch.setenv("FLMCP_MIDI_PORT", "virtual")
+    monkeypatch.setenv("FLMCP_USER_DATA_DIR", str(tmp_path))
     client = bridge_client.BridgeClient(bridge_dir=tmp_path)
     monkeypatch.setattr(bridge_client, "get_client", lambda: client)
 

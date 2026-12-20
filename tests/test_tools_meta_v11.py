@@ -60,6 +60,15 @@ class Recorder:
 
     def call(self, action: str, **params: Any) -> Any:
         self.calls.append((action, params))
+        if action == "patterns.list":
+            return {
+                "ok": True,
+                "patterns": [
+                    {"index": 5, "name": "bass_v1"},
+                    {"index": 6, "name": "bass_v2"},
+                    {"index": 7, "name": "bass_v3"},
+                ],
+            }
         return {"ok": True}
 
     def ping(self) -> dict[str, Any]:

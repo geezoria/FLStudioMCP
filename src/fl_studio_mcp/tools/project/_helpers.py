@@ -274,6 +274,34 @@ def _changed_flag_check() -> Any:
     return check
 
 
+def _resolve_tracked_sync_path(window_title: str | None) -> str | None:
+    """Fallback project lookup via `project_sync.list_tracked()`: match live title stem first,
+    or return the most recently touched existing `.flp` when no specific project title is open."""
+    try:
+        ps = _mod("project_sync")
+        tracked = ps.list_tracked() if hasattr(ps, "list_tracked") else ps.get_sync_tracker().list_tracked()
+    except Exception:  # noqa: BLE001 - best-effort fallback
+        return None
+    existing: list[Path] = []
+    for row in tracked or ():
+        raw = row.get("project_path") if isinstance(row, dict) else None
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        cand = Path(raw)
+        if cand.suffix.lower() == ".flp" and cand.is_file():
+            existing.append(cand)
+    if not existing:
+        return None
+    title_stem, _ = ps._parse_title_info(window_title) if window_title else (None, False)
+    if title_stem:
+        want = title_stem.casefold()
+        for cand in existing:
+            if cand.stem.casefold() == want:
+                return str(cand)
+        return None
+    return str(existing[0])
+
+
 def _resolve_project_path(project_path: str | None) -> tuple[str | None, dict[str, Any] | None]:
     """`(path, None)` for an explicit path or the project open in FL, else `(None, error)`.
 
@@ -291,6 +319,9 @@ def _resolve_project_path(project_path: str | None) -> tuple[str | None, dict[st
         title = None
     resolved = pkg.flp_transaction.resolve_live_project_path(window_title=str(title or ""))
     if not resolved.get("ok"):
+        tracked_path = _resolve_tracked_sync_path(str(title) if title else None)
+        if tracked_path is not None:
+            return tracked_path, None
         if title_fn is None:
             resolved["hint"] = "Pass `project_path` explicitly (path to the saved .flp)."
         return None, resolved
@@ -400,7 +431,10 @@ def _add_automation_clip(
     output_path: str,
     *,
     name: str,
-    points: list[dict[str, Any]],
+    points: list[dict[str, Any]] | None = None,
+    curve_preset: str | None = None,
+    curve_params: dict[str, Any] | None = None,
+    bars: float | None = None,
     start_bar: float,
     track: int,
     beats_per_bar: float,
@@ -411,10 +445,14 @@ def _add_automation_clip(
 ) -> dict[str, Any]:
     """Copy-on-write: append an Automation Clip channel plus its Playlist clip to a saved `.flp`.
 
-    With `target`, the clip is also linked to that parameter (`ev 227` record, plus an
-    `ev 230` formula when `formula` is given) through `flp_automation.inject_automation_links`.
+    Accepts either explicit `points` or a rhythmic `curve_preset` (`sidechain_duck`,
+    `trance_gate`, `lfo_pump`, `buildup_sweep`, `vocal_throw`) resolved via
+    `flp_automation.resolve_automation_points`. With `target`, the clip is also linked
+    to that parameter (`ev 227` record, plus an `ev 230` formula when `formula` is given)
+    through `flp_automation.inject_automation_links`.
     """
     flp_automation = _mod("flp_automation")
+    flp_builder = _mod("flp_builder")
     flp_parser = _mod("flp_parser")
     flp_writer = _mod("flp_writer")
 
@@ -428,10 +466,21 @@ def _add_automation_clip(
         raise ValueError("output_path must differ from source_path (copy-on-write safety)")
     if not dry_run and dst.exists() and not overwrite:
         raise FileExistsError(f"Output file already exists: {dst}. Pass overwrite=True or pick a new output_path.")
+    if overwrite and not dry_run and dst.exists() and flp_builder.is_file_read_only(dst):
+        raise PermissionError(flp_builder.read_only_hint(dst))
     if isinstance(track, bool) or int(track) < 1:
         raise ValueError("track must be a 1-based Playlist track number (>= 1)")
-    if not points:
-        raise ValueError("points must contain at least one {bar|position_beats, value} entry")
+    if curve_preset is not None:
+        if points is not None:
+            raise ValueError("Give either 'points' or 'curve_preset', not both")
+        spec: dict[str, Any] = {"curve_preset": curve_preset}
+        if curve_params is not None:
+            spec["curve_params"] = dict(curve_params)
+        if bars is not None:
+            spec["bars"] = bars
+        points = flp_automation.resolve_automation_points(spec, beats_per_bar=beats_per_bar)
+    elif not points:
+        raise ValueError("Provide either 'points' (at least one {bar|time_bars|position_beats, value} entry) or 'curve_preset'")
     if target is not None and not isinstance(target, dict):
         raise ValueError('target must be an object such as {"kind": "mixer_volume", "track": 1}')
     if formula is not None and not target:

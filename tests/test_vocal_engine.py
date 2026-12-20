@@ -141,18 +141,23 @@ def test_plan_vocal_chain_calibration_and_pitch_toggle():
     }
     cal = ve.plan_vocal_chain(style="modern_pop", pitch_correction=False, sibilance_metrics=moderate_metrics)
     assert cal["calibrated_from_measurement"] is True
+    cleanup = next(s for s in cal["chain"] if s["role"] == "cleanup_eq")
     deess = next(s for s in cal["chain"] if s["role"] == "de_esser")
     assert deess["plugin"] == "Fruity Parametric EQ 2"
     assert deess["center_hz"] == 7450.0
+    assert cleanup["params"]["Band 6 freq"] == "7450 Hz"
     assert deess["params"]["Band 6 freq"] == "7450 Hz"
-    assert deess["params"]["Band 6 level"] == "-3.2 dB"
+    pre_cut = float(cleanup["params"]["Band 6 level"].replace(" dB", ""))
+    post_cut = float(deess["params"]["Band 6 level"].replace(" dB", ""))
+    assert pre_cut < 0.0 and post_cut < 0.0
+    assert abs((pre_cut + post_cut) - (-3.2)) <= 0.15
     comp = next(s for s in cal["chain"] if s["role"] == "compressor")
     assert comp["plugin"] == "Fruity Limiter"
     assert comp["calibrated_from_crest_db"] == 15.5
     assert comp["settings"]["threshold_db"] == -22.5
     assert comp["settings"]["ratio"] == 4.2
 
-    # Severe sibilance promotes Maximus dynamic de-esser while keeping EQ2 fallback
+    # Severe sibilance applies full verifiable split PEQ2 de-essing + surfaces Maximus as optional manual advisory
     severe_metrics = {
         "sibilance_peak_hz": 6850.0,
         "sibilance_severity": "severe",
@@ -161,9 +166,9 @@ def test_plan_vocal_chain_calibration_and_pitch_toggle():
     }
     sev = ve.plan_vocal_chain(style="modern_pop", pitch_correction=False, sibilance_metrics=severe_metrics)
     deess_sev = next(s for s in sev["chain"] if s["role"] == "de_esser")
-    assert deess_sev["plugin"] == "Maximus"
-    assert deess_sev["fallback_plugin"] == "Fruity Parametric EQ 2"
-    assert deess_sev["fallback_params"]["Band 6 freq"] == "6850 Hz"
+    assert deess_sev["plugin"] == "Fruity Parametric EQ 2"
+    assert deess_sev["params"]["Band 6 freq"] == "6850 Hz"
+    assert any(a.get("plugin") == "Maximus" for a in sev.get("manual_advisories") or ())
 
     with pytest.raises(ValueError, match="Unknown vocal style"):
         ve.plan_vocal_chain(style="opera")

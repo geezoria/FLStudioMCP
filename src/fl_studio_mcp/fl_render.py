@@ -19,6 +19,7 @@ import inspect
 import logging
 import math
 import os
+import re
 import shutil
 import signal
 from collections import deque
@@ -35,7 +36,15 @@ import zipfile
 from typing import Any, Callable, Sequence
 
 from . import paths
-from .cli import AUDIO_EXTRA_HINT, fl_instance_count
+from .cli import AUDIO_EXTRA_HINT, fl_instance_count as _cli_fl_instance_count
+
+fl_instance_count = _cli_fl_instance_count
+
+
+def _check_fl_instance_count(*, fresh: bool = False) -> int:
+    if fresh and fl_instance_count is _cli_fl_instance_count:
+        return int(_cli_fl_instance_count(fresh=True))
+    return int(fl_instance_count())
 
 log = logging.getLogger(__name__)
 
@@ -454,7 +463,7 @@ def _wait_for_fl_close(
     while True:
         if _cancelled(cancel_event):
             return "cancelled", time.monotonic() - start
-        if not fl_instance_count():
+        if not _check_fl_instance_count(fresh=True):
             _sleep(_POST_CLOSE_GRACE_SEC, cancel_event)
             if _cancelled(cancel_event):
                 return "cancelled", time.monotonic() - start
@@ -592,6 +601,50 @@ def _move_to_staging(src: Path, dst: Path) -> None:
             log.debug("could not remove staging temp file %s", tmp_path, exc_info=True)
         raise
     _unlink_with_retry(src)
+
+
+def _validate_destinations(targets: Sequence[Path]) -> None:
+    """Raise before any file moves if a destination can't be written to."""
+    for target in targets:
+        if target.is_dir():
+            raise IsADirectoryError(f"{target} is a directory, not a file")
+        parent = target.parent
+        if not parent.is_dir() or not os.access(parent, os.W_OK):
+            raise PermissionError(f"{parent} is not a writable folder")
+        if target.exists() and not os.access(target, os.W_OK):
+            raise PermissionError(f"{target} is read-only")
+
+
+def _publish_outputs(pairs: Sequence[tuple[Path, Path]], backup_dir: Path) -> None:
+    """Move every `(staged, target)` into place, or put all targets back as they were.
+
+    Replaced files are first moved into `backup_dir`; if any later move fails the earlier
+    ones are undone, so a multi-format render never ends up half published.
+    """
+    _validate_destinations([target for _, target in pairs])
+    backups: dict[Path, Path] = {}
+    done: list[Path] = []
+    try:
+        for index, (staged_file, target) in enumerate(pairs):
+            if target.exists():
+                backup = backup_dir / f"backup-{index}{target.suffix}"
+                _move_to_staging(target, backup)
+                backups[target] = backup
+            os.replace(staged_file, target)
+            done.append(target)
+    except BaseException:
+        for target in reversed(done):
+            if target not in backups:
+                try:
+                    target.unlink()
+                except OSError:
+                    log.warning("could not remove %s while rolling back a render", target)
+        for target, backup in backups.items():
+            try:
+                _move_to_staging(backup, target)
+            except OSError:
+                log.warning("could not restore %s from %s; the old file is kept there", target, backup)
+        raise
 
 
 def _export_project_zip(
@@ -734,7 +787,7 @@ def render(flp_path, output_path=None, format="wav", mode="song", split_mixer_tr
         return _cancelled_result()
 
     waited: float | None = None
-    if fl_instance_count():
+    if _check_fl_instance_count(fresh=True):
         if wait_for_fl_close_sec <= 0:
             return {"ok": False, "error": "FL Studio is already running",
                     "hint": "Save and close the interactive instance before rendering, or pass "
@@ -754,6 +807,11 @@ def render(flp_path, output_path=None, format="wav", mode="song", split_mixer_tr
     dest_dir.mkdir(parents=True, exist_ok=True)
     if zip_target is not None:
         zip_target.parent.mkdir(parents=True, exist_ok=True)
+    try:  # fail before a long render if the result could not be saved
+        _validate_destinations([*targets.values(), *([zip_target] if zip_target is not None else [])])
+    except OSError as exc:
+        return {"ok": False, "error": f"Cannot write the render output: {exc}",
+                "hint": "Pick a writable output file path (not an existing folder)."}
     flag = "-" if sys.platform == "darwin" else "/"
     notes: list[str] = []
     warnings: list[str] = []
@@ -770,12 +828,27 @@ def render(flp_path, output_path=None, format="wav", mode="song", split_mixer_tr
         return rem
 
     # A unique empty destination prevents confusing stale or partial audio with success.
+    # On Windows FL Studio default Project Folders (`<Song>/<Song>.flp`), `/Rmix` causes FL64
+    # to ignore `/O<staging>` and leak `<parent>/mix/<stem>.wav`. On macOS `OsxFL 26.2.1`,
+    # `-Rmix` performs a raw (non-boundary) substring replacement of the `.flp` stem across the
+    # parent path (e.g., `test_format_normalization_sing0/norm.flp` -> `test_format_mixalization_sing0/norm.wav`,
+    # or `sonic_afrobeats/afrobeats.flp` -> `sonic_mix/afrobeats.wav`) and ignores `-O<staging>`.
+    # Using bare `/R` / `-R` avoids path rewriting and writes `<stem>.<ext>` cleanly in staging.
+    stem_low = project.stem.casefold()
+    parent_low = project.parent.name.casefold()
+    is_project_folder = bool(stem_low) and (
+        stem_low == parent_low
+        or (sys.platform == "darwin" and stem_low in str(project.parent).casefold())
+        or bool(re.search(rf"(?:^|[^a-z0-9]){re.escape(stem_low)}(?:$|[^a-z0-9])", parent_low))
+    )
+    render_switch = flag + "R" if is_project_folder else flag + "Rmix"
+    staged_stem = project.stem if is_project_folder else "mix"
     with tempfile.TemporaryDirectory(dir=dest_dir, prefix=".flmcp-render-") as tmp:
         staging = Path(tmp)
-        staged = {f: staging / ("mix." + f) for f in fmts}
+        staged = {f: staging / f"{staged_stem}.{f}" for f in fmts}
 
         def run_formats(group: list[str]) -> int:
-            args = [str(binary), flag + "Rmix", flag + "E" + ",".join(group), flag + "O" + tmp, str(project)]
+            args = [str(binary), render_switch, flag + "E" + ",".join(group), flag + "O" + tmp, str(project)]
             rem = _remaining_timeout(args)
             rc, note = _invoke(args, cwd=project.parent, timeout_sec=rem,
                                expected=[(staged[f], f) for f in group], cancel_event=cancel_event)
@@ -849,10 +922,20 @@ def render(flp_path, output_path=None, format="wav", mode="song", split_mixer_tr
         if _cancelled(cancel_event):
             return _cancelled_result(**({"warnings": warnings} if warnings else {}))
         # Move everything into place only now, so a failed or cancelled render keeps older files.
-        for f in fmts:
-            os.replace(staged[f], targets[f])
+        publish = [(staged[f], targets[f]) for f in fmts]
         if staged_zip is not None and zip_target is not None:
-            os.replace(staged_zip, zip_target)
+            publish.append((staged_zip, zip_target))
+        try:
+            _publish_outputs(publish, staging)
+        except OSError as exc:
+            err: dict[str, Any] = {
+                "ok": False, "error": f"Could not publish the rendered files: {exc}",
+                "hint": "Nothing was replaced. Fix the output path (it must be a writable file, "
+                        "not a folder) and render again.",
+            }
+            if warnings:
+                err["warnings"] = warnings
+            return err
 
     out: dict[str, Any] = {"ok": True, "output_path": str(targets[primary]),
                            "bytes": targets[primary].stat().st_size, "format": primary,

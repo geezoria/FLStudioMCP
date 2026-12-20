@@ -16,6 +16,7 @@ import logging
 import math
 import os
 import re
+import sys
 import tempfile
 import threading
 import time
@@ -116,6 +117,10 @@ def _validate_max_age(max_age_sec: float | None) -> float | None:
     return float(max_age_sec)
 
 
+_CASE_INSENSITIVE_DEV_CACHE: dict[int, bool] = {}
+_CASE_INSENSITIVE_DEV_LOCK = threading.Lock()
+
+
 def _strip_win_verbatim_prefix(path_str: str) -> str:
     """Strip Windows ``\\\\?\\`` / ``\\\\?\\UNC\\`` verbatim prefixes from resolved paths."""
     if path_str.startswith("\\\\?\\UNC\\"):
@@ -125,24 +130,94 @@ def _strip_win_verbatim_prefix(path_str: str) -> str:
     return path_str
 
 
-def _canonical_lock_path_str(path: Path) -> str:
-    """Return a stable canonical path string for cross-process lock keys and hashes.
-
-    On Windows, calling ``Path.resolve()`` on a file while another process is
-    running ``os.replace`` can transiently return a ``\\\\?\\`` verbatim prefix,
-    causing two processes to hash different lock names for the same file.
-    Resolve the parent directory (or full path on POSIX / symlinks) and always
-    strip any Win32 verbatim prefix.
-    """
+def _probe_case_insensitive_dir(anc: Path, target_dev: int) -> bool:
+    """Detect whether the volume ``target_dev`` hosting ``anc`` folds filename case (APFS/HFS+/NTFS)."""
+    if os.name == "nt" or sys.platform == "win32":
+        return True
+    cur: Path | None = anc
+    while cur is not None and cur.name:
+        try:
+            if os.stat(cur).st_dev != target_dev:
+                break
+        except OSError:
+            break
+        swapped = cur.name.swapcase()
+        if swapped != cur.name:
+            alt = cur.with_name(swapped)
+            try:
+                return alt.exists() and os.path.samefile(cur, alt)
+            except OSError:
+                return False
+        parent = cur.parent
+        cur = None if parent == cur else parent
     try:
-        if os.name == "nt" and not path.is_symlink():
-            parent_str = _strip_win_verbatim_prefix(str(path.parent.resolve()))
-            raw = os.path.normpath(os.path.join(parent_str, path.name))
-        else:
-            raw = _strip_win_verbatim_prefix(str(path.resolve()))
+        if anc.is_dir():
+            with os.scandir(anc) as it:
+                for entry in it:
+                    swapped = entry.name.swapcase()
+                    if swapped != entry.name:
+                        alt = anc / swapped
+                        try:
+                            return alt.exists() and os.path.samefile(entry.path, alt)
+                        except OSError:
+                            return False
     except OSError:
-        raw = _strip_win_verbatim_prefix(os.path.abspath(str(path)))
-    return os.path.normcase(raw)
+        pass
+    return sys.platform == "darwin"
+
+
+def _is_case_insensitive_path(path: Path) -> bool:
+    """Return True if ``path`` resides on a case-insensitive filesystem (Windows or macOS APFS/HFS+)."""
+    if os.name == "nt" or sys.platform == "win32":
+        return True
+    if sys.platform != "darwin":
+        return False
+    cur = path
+    while True:
+        try:
+            st = os.stat(cur)
+            dev = st.st_dev
+            with _CASE_INSENSITIVE_DEV_LOCK:
+                cached = _CASE_INSENSITIVE_DEV_CACHE.get(dev)
+            if cached is not None:
+                return cached
+            result = _probe_case_insensitive_dir(cur, dev)
+            with _CASE_INSENSITIVE_DEV_LOCK:
+                _CASE_INSENSITIVE_DEV_CACHE[dev] = result
+            return result
+        except OSError:
+            parent = cur.parent
+            if parent == cur:
+                return True
+            cur = parent
+
+
+def _canonical_lock_path_str(path: Path) -> str:
+    """Return a stable canonical path string for cross-process lock keys and reservations.
+
+    Resolves symlinks (e.g. ``/var`` -> ``/private/var`` on macOS), strips Windows
+    ``\\\\?\\`` verbatim prefixes (which can appear transiently during ``os.replace``),
+    and folds case on case-insensitive filesystems (NTFS and case-insensitive APFS/HFS+)
+    so case-aliased paths like ``JOURNAL.json`` and ``journal.json`` hash identically.
+    """
+    expanded = path.expanduser()
+    try:
+        if os.name == "nt" and not expanded.is_symlink():
+            parent_str = _strip_win_verbatim_prefix(str(expanded.parent.resolve()))
+            raw = os.path.normpath(os.path.join(parent_str, expanded.name))
+        else:
+            raw = _strip_win_verbatim_prefix(str(expanded.resolve()))
+    except OSError:
+        raw = _strip_win_verbatim_prefix(os.path.abspath(str(expanded)))
+    norm = os.path.normcase(raw)
+    if _is_case_insensitive_path(Path(raw)):
+        return norm.casefold()
+    return norm
+
+
+def canonical_path_key(path: str | os.PathLike[str]) -> str:
+    """Public canonical path identity key shared across lock targets and reservations."""
+    return _canonical_lock_path_str(Path(os.fspath(path)))
 
 
 def _lock_key(lock_path: Path) -> str:
@@ -296,8 +371,27 @@ def atomic_write_text(target: Path, text: str) -> None:
         raise
 
 
-def quarantine_file(path: Path, reason: str = "corrupt") -> Path | None:
-    """Move an unreadable/corrupt file aside to ``<name>.corrupt-<ns>``; never raises."""
+def quarantine_file(
+    path: Path,
+    reason: str = "corrupt",
+    *,
+    expected_bytes: bytes | None = None,
+) -> Path | None:
+    """Move an unreadable/corrupt file aside to ``<name>.corrupt-<ns>``; never raises.
+
+    When ``expected_bytes`` is provided, re-reads ``path`` right before moving and
+    skips quarantine if another writer already replaced the file with different bytes.
+    """
+    if expected_bytes is not None:
+        try:
+            if path.read_bytes() != expected_bytes:
+                log.debug("Skipping quarantine of %s: file bytes changed before rename", path)
+                return None
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            log.warning("State file %s could not be re-read before quarantine (%s); leaving intact", path, exc)
+            return None
     aside = path.with_name(f"{path.name}.corrupt-{time.time_ns()}")
     try:
         _replace_with_retry(path, aside)
@@ -306,6 +400,45 @@ def quarantine_file(path: Path, reason: str = "corrupt") -> Path | None:
         return None
     log.warning("State file %s is unreadable (%s); quarantined to %s", path, reason, aside)
     return aside
+
+
+def _validate_record_bytes(
+    raw: bytes,
+    *,
+    eff_max_age: float | None,
+) -> tuple[str, dict[str, Any] | None, str | None]:
+    """Validate raw state-file bytes without mutating disk.
+
+    Returns ``('ok', record, None)``, ``('expired', None, None)``, or ``('corrupt', None, reason)``.
+    """
+    try:
+        text = raw.decode("utf-8")
+        record = json.loads(text)
+    except (UnicodeDecodeError, ValueError) as exc:
+        return "corrupt", None, f"invalid JSON: {exc}"
+
+    if not isinstance(record, dict) or not isinstance(record.get("data"), dict):
+        return "corrupt", None, "invalid state record envelope"
+
+    gen_raw = record.get("generation")
+    if gen_raw is None:
+        record = {**record, "generation": 0}
+    elif isinstance(gen_raw, bool) or not isinstance(gen_raw, int) or gen_raw < 0:
+        return "corrupt", None, "invalid generation counter"
+
+    saved_at = record.get("saved_at")
+    if saved_at is not None and (
+        isinstance(saved_at, bool) or not isinstance(saved_at, (int, float)) or not math.isfinite(saved_at)
+    ):
+        return "corrupt", None, "invalid saved_at timestamp"
+
+    if eff_max_age is not None:
+        if saved_at is None:
+            return "corrupt", None, "missing saved_at timestamp"
+        if time.time() - float(saved_at) > eff_max_age:
+            return "expired", None, None
+
+    return "ok", record, None
 
 
 def _load_state_record_status(
@@ -327,39 +460,33 @@ def _load_state_record_status(
         log.warning("State file %s could not be read (%s); ignoring without overwriting", path, exc)
         return "io_error", None
 
+    vstatus, record, reason = _validate_record_bytes(raw, eff_max_age=eff_max_age)
+    if vstatus == "ok":
+        return "ok", record
+    if vstatus == "expired":
+        return "missing", None
+
+    # Acquire the writer lock and re-read before quarantining so we never move aside
+    # a healthy state file freshly replaced by a concurrent peer writer.
     try:
-        text = raw.decode("utf-8")
-        record = json.loads(text)
-    except (UnicodeDecodeError, ValueError) as exc:
-        quarantine_file(path, f"invalid JSON: {exc}")
-        return "corrupt", None
-
-    if not isinstance(record, dict) or not isinstance(record.get("data"), dict):
-        quarantine_file(path, "invalid state record envelope")
-        return "corrupt", None
-
-    gen_raw = record.get("generation")
-    if gen_raw is None:
-        record = {**record, "generation": 0}
-    elif isinstance(gen_raw, bool) or not isinstance(gen_raw, int) or gen_raw < 0:
-        quarantine_file(path, "invalid generation counter")
-        return "corrupt", None
-
-    saved_at = record.get("saved_at")
-    if saved_at is not None and (
-        isinstance(saved_at, bool) or not isinstance(saved_at, (int, float)) or not math.isfinite(saved_at)
-    ):
-        quarantine_file(path, "invalid saved_at timestamp")
-        return "corrupt", None
-
-    if eff_max_age is not None:
-        if saved_at is None:
-            quarantine_file(path, "missing saved_at timestamp")
+        with state_lock(namespace, base_dir=base_dir):
+            try:
+                current_raw = path.read_bytes()
+            except FileNotFoundError:
+                return "missing", None
+            except OSError as exc:
+                log.warning("State file %s could not be re-read under lock (%s); leaving intact", path, exc)
+                return "io_error", None
+            cur_status, cur_record, cur_reason = _validate_record_bytes(current_raw, eff_max_age=eff_max_age)
+            if cur_status == "ok":
+                return "ok", cur_record
+            if cur_status == "expired":
+                return "missing", None
+            quarantine_file(path, cur_reason or reason or "corrupt", expected_bytes=current_raw)
             return "corrupt", None
-        if time.time() - float(saved_at) > eff_max_age:
-            return "missing", None
-
-    return "ok", record
+    except OSError as exc:
+        log.warning("Could not acquire state lock for %s to verify corruption (%s); leaving intact", path, exc)
+        return "io_error", None
 
 
 def load_state_status(

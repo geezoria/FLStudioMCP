@@ -10,10 +10,13 @@ from __future__ import annotations
 
 import contextvars
 import copy
+import functools
 import inspect
 import json
 import logging
+import math
 import os
+import socket
 import sys
 import threading
 from pathlib import Path
@@ -24,11 +27,11 @@ from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
 from mcp.server.mcpserver import MCPServer
 from mcp.types import CallToolResult, TextContent
 
-from . import __version__, action_journal, prompts, session_console, state_store
+from . import __version__, action_journal, http_auth, prompts, session_console, state_store
 from .action_journal import ActionJournal
 from .resources import project as r_project
 from .tools import _toolsets, meta
-from .tools._compact import COMPACT_ROUTER_NAMES, ROUTER_DEFS
+from .tools._compact import COMPACT_ROUTER_NAMES, ROUTER_DEFS, resolve_router_action_candidates
 from .tools.mixer import _PREFLIGHT_BULK_PATTERN, _compile_bulk_pattern
 
 LOG_LEVEL = os.environ.get("FL_MCP_LOG_LEVEL", "INFO").upper()
@@ -50,24 +53,42 @@ OFFLINE_NON_BLOCKING_TOOLS: frozenset[str] = frozenset({
     "audio_index_samples",
     "audio_search_samples",
     "audio_loudness_report",
+    "audio_delivery_check",
     "audio_compare_reference",
     "audio_analyze",
     "audio_slice",
     "audio_synthesize_oneshot",
     "audio_transcribe_drums",
+    "audio_transcribe_bass",
+    "audio_transcribe_chords",
+    "audio_extract_groove",
     "audio_extract_structure",
     "audio_musical_critique",
+    "voice_transcribe_file",
     # Local Patch Mine SQLite / preset disk indexing & search
     "plugin_patch_mine_index",
     "plugin_patch_mine_search",
-    # Offline FLP inspection, diffing, compilation, versions, sync status, memory & Style DNA
+    # Offline FLP inspection, preview, diffing, compilation, versions, sync status, memory & Style DNA
     "project_inspect_flp",
     "project_audit_flp",
     "project_diff_flp",
     "project_flp_arrange",
     "project_flp_build",
     "project_flp_add_automation",
+    "project_flp_preview",
+    "project_flp_sketch_beat",
+    # `project_export_delivery_pack` is non-blocking only for dry runs or `renderer='preview'`
+    # (see `_is_non_blocking_delivery_pack`); live `auto`/`fl` renders may invoke FL Studio CLI.
     "project_midi_to_flp",
+    # `project_arrange_song` is non-blocking only when `commit` is falsy
+    # (see `_is_non_blocking_arrange_song`); `commit=True` probes live FL `project.changedFlag`.
+    "project_tx_begin",
+    "project_tx_queue",
+    "project_tx_preview",
+    # `project_tx_commit` probes FL Studio's live `project.changedFlag` (and may reopen FL),
+    # so it stays serialized behind `fl_state_lock` like `project_version_rollback`.
+    "project_tx_abort",
+    "project_tx_status",
     "project_versions",
     "project_version_diff",
     "project_sync_status",
@@ -75,9 +96,12 @@ OFFLINE_NON_BLOCKING_TOOLS: frozenset[str] = frozenset({
     # auto-population reads the live FL project (see `_is_non_blocking_memory_get`).
     "project_memory_update",
     "project_style_dna",
-    # Offline .fsc score I/O
+    # Offline .fsc score I/O & FL 2026 script studio tools
     "piano_roll_export_fsc",
     "piano_roll_import_fsc",
+    "fl_script_list",
+    "fl_script_generate",
+    "fl_script_install",
     # Local server discovery, benchmark, journal, background jobs & the takes store.
     # `fl_setup` is non-blocking only for `action='check'` (see `_is_non_blocking_setup`);
     # `fl_take_keep`/`fl_take_discard` drive the live bridge and stay serialized.
@@ -113,8 +137,11 @@ def _is_non_blocking_setup(args: Any) -> bool:
     `self_test` pings the live bridge (and optionally tests the Piano Roll), and
     mutating setup actions write scripts/registry, so all of them stay serialized.
     """
-    if not isinstance(args, dict):
+    args = _readable_args(args)
+    if args is None:
         return True
+    if not isinstance(args, dict):
+        return False
     action = args.get("action")
     if action is None:
         return True
@@ -123,7 +150,97 @@ def _is_non_blocking_setup(args: Any) -> bool:
 
 def _is_non_blocking_memory_get(args: Any) -> bool:
     """`project_memory_get` skips the FL lock only when it can't touch FL (`auto_populate=False`)."""
+    args = _readable_args(args)
     return isinstance(args, dict) and args.get("auto_populate") is False
+
+
+def _is_non_blocking_match_reference(args: Any) -> bool:
+    """`mixer_match_reference` skips the FL lock when comparing offline `mix_path` or `flp_path`."""
+    args = _readable_args(args)
+    if not isinstance(args, dict):
+        return False
+    # MCP 2 turns the string "null" into None for optional parameters, which means a live capture.
+    return any(
+        isinstance(value, str) and value.strip() not in ("", "null")
+        for value in (args.get("mix_path"), args.get("flp_path"))
+    )
+
+
+# The strings Pydantic v2 accepts for a `bool` field: the lock must read a flag as the tool will.
+_PYDANTIC_TRUE: frozenset[str] = frozenset({"1", "true", "t", "yes", "y", "on"})
+_PYDANTIC_FALSE: frozenset[str] = frozenset({"0", "false", "f", "no", "n", "off"})
+
+# Stands in for arguments that can't be read. It isn't a dict, so each classifier fails closed.
+_UNREADABLE_ARGS = object()
+
+
+def _is_truthy_flag(raw: Any) -> bool:
+    """True when Pydantic v2 could validate `raw` as `True`."""
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        return raw.strip().lower() in _PYDANTIC_TRUE
+    if isinstance(raw, float):
+        return math.isfinite(raw) and raw != 0.0
+    return isinstance(raw, int) and raw != 0
+
+
+def _is_falsy_flag(raw: Any) -> bool:
+    """True when `raw` is certainly off. Values that are neither truthy nor falsy are ambiguous."""
+    if raw is None:
+        return True
+    if isinstance(raw, str):
+        return raw.strip().lower() in _PYDANTIC_FALSE
+    return isinstance(raw, (bool, int, float)) and raw == 0
+
+
+def _readable_args(raw: Any) -> Any:
+    """Arguments as the tool will see them: a dict, None when absent, or `_UNREADABLE_ARGS`.
+
+    MCP 2 decodes a JSON string passed for a dict parameter after this middleware runs, so
+    `args='{"commit": true}'` has to be decoded here too.
+    """
+    if raw is None or isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except (ValueError, RecursionError):
+            return _UNREADABLE_ARGS
+        if isinstance(parsed, dict):
+            return parsed
+    return _UNREADABLE_ARGS
+
+
+_FL_RENDERER_VALUES: frozenset[str] = frozenset({"fl", "fl_studio", "fl64", "osxfl"})
+
+
+def _is_non_blocking_delivery_pack(args: Any) -> bool:
+    """`project_export_delivery_pack` skips the FL lock only for dry runs or pure-preview renders."""
+    args = _readable_args(args)
+    if args is None:
+        return True
+    if not isinstance(args, dict):
+        return False
+    if "dry_run" in args:
+        if _is_truthy_flag(args.get("dry_run")):
+            return True
+    else:
+        # Compact router aliases (`apply=True` / `execute=True`) invert into `dry_run=False`.
+        if _is_falsy_flag(args.get("apply")) and _is_falsy_flag(args.get("execute")):
+            return True
+    stems_r = str(args.get("stems_renderer") or "auto").strip().lower()
+    if stems_r in _FL_RENDERER_VALUES:
+        return False
+    return str(args.get("renderer") or "auto").strip().lower() == "preview"
+
+
+def _is_non_blocking_arrange_song(args: Any) -> bool:
+    """`project_arrange_song` skips the FL lock only when `commit` is falsy (preview only)."""
+    args = _readable_args(args)
+    if args is None:
+        return True
+    return isinstance(args, dict) and _is_falsy_flag(args.get("commit"))
 
 
 def _is_non_blocking_tool_call(tool_name: str | None, tool_args: Any) -> bool:
@@ -137,23 +254,37 @@ def _is_non_blocking_tool_call(tool_name: str | None, tool_args: Any) -> bool:
         return _is_non_blocking_setup(tool_args)
     if name == "project_memory_get":
         return _is_non_blocking_memory_get(tool_args)
-    if name in _ROUTER_PREFIXES and isinstance(tool_args, dict):
+    if name == "mixer_match_reference":
+        return _is_non_blocking_match_reference(tool_args)
+    if name == "project_export_delivery_pack":
+        return _is_non_blocking_delivery_pack(tool_args)
+    if name == "project_arrange_song":
+        return _is_non_blocking_arrange_song(tool_args)
+    if name in _ROUTER_PREFIXES:
+        tool_args = _readable_args(tool_args)
+        if not isinstance(tool_args, dict):
+            return False
         raw_action = tool_args.get("action")
         if not isinstance(raw_action, str):
             return False
         act = raw_action.strip().lower()
         if not act or act == "help":
             return True
-        prefixes = _ROUTER_PREFIXES[name]
-        candidates = [f"{pref}{act}" for pref in prefixes]
-        if any(act.startswith(pref) for pref in prefixes):
-            candidates.append(act)
+        candidates = resolve_router_action_candidates(name, act)
         if any(cand in OFFLINE_NON_BLOCKING_TOOLS for cand in candidates):
             return True
         if "fl_setup" in candidates:
             return _is_non_blocking_setup(tool_args.get("args"))
         if "project_memory_get" in candidates:
             return _is_non_blocking_memory_get(tool_args.get("args"))
+        if "mixer_match_reference" in candidates:
+            return _is_non_blocking_match_reference(tool_args.get("args"))
+        if "project_export_delivery_pack" in candidates or (
+            name in ("fl_flp", "fl_project") and act == "delivery_pack"
+        ):
+            return _is_non_blocking_delivery_pack(tool_args.get("args"))
+        if "project_arrange_song" in candidates:
+            return _is_non_blocking_arrange_song(tool_args.get("args"))
     return False
 
 
@@ -246,7 +377,13 @@ def _install_toolsets_env_hook() -> None:
             if key == "FLMCP_TOOLSETS":
                 override = _TOOLSETS_OVERRIDE.get()
                 if override is not None:
-                    return {name.strip().lower() for name in override.split(",") if name.strip()}
+                    out: set[str] = set()
+                    for raw_part in override.split(","):
+                        token = raw_part.strip()
+                        if not token or _toolsets._MCPB_PLACEHOLDER_RE.fullmatch(token):
+                            continue
+                        out.add(token.lower())
+                    return out
             return current(key)
 
         _env_names_with_override._flmcp_toolsets_override_hook = True  # type: ignore[attr-defined]
@@ -381,7 +518,7 @@ def _register_session_console(mcp: MCPServer) -> None:
     async def session_console_resource() -> str:
         names = {t.name for t in await mcp.list_tools()}
         active_routers = names & COMPACT_ROUTER_NAMES
-        compact = bool(active_routers & {"fl_project", "fl_flp", "fl_plugins"})
+        compact = bool(active_routers & {"fl_project", "fl_flp", "fl_plugins", "fl_transport"})
         initial_state: dict[str, Any] = {
             "tools": meta.console_tool_names(compact, active_routers=active_routers),
             "tool_actions": meta.console_tool_actions(compact, active_routers=active_routers),
@@ -450,9 +587,17 @@ def _register_live_resources(mcp: MCPServer) -> None:
             return json.dumps({"ok": False, "error": str(exc)}, indent=2)
 
 
-def build_app(*, toolsets: str | None = None) -> MCPServer:
+def build_app(
+    *,
+    toolsets: str | None = None,
+    token_verifier: Any = None,
+    auth_settings: Any = None,
+    transport_security: Any = None,
+) -> MCPServer:
     if toolsets is not None and not isinstance(toolsets, str):
         raise ValueError(f"toolsets must be a string or None, got {type(toolsets).__name__}")
+    if (token_verifier is None) != (auth_settings is None):
+        raise ValueError("token_verifier and auth_settings must both be provided or both be None")
     _configure_durable_state()
     fl_state_lock = Lock()
     journal = _make_journal()
@@ -462,21 +607,22 @@ def build_app(*, toolsets: str | None = None) -> MCPServer:
         tool_name = params.get("name") if ctx.method == "tools/call" else None
         tool_args = params.get("arguments") if ctx.method == "tools/call" else None
         pattern = None
-        if tool_name == "mixer_bulk" and isinstance(tool_args, dict):
-            pattern = tool_args.get("name_pattern")
+        bulk_args: Any = None
+        if tool_name == "mixer_bulk":
+            bulk_args = _readable_args(tool_args)
         elif tool_name == "fl_mixer" and isinstance(tool_args, dict):
             act = str(tool_args.get("action") or "").strip().lower()
-            inner_args = tool_args.get("args")
-            if act in {"bulk", "mixer_bulk"} and isinstance(inner_args, dict):
-                pattern = inner_args.get("name_pattern")
+            if act in {"bulk", "mixer_bulk"}:
+                bulk_args = _readable_args(tool_args.get("args"))
+        if isinstance(bulk_args, dict):
+            pattern = bulk_args.get("name_pattern")
         if isinstance(pattern, str):
             try:
                 compiled = _compile_bulk_pattern(pattern)
             except ValueError as exc:
                 err = f"ValueError: {exc}"
                 rec_name = "mixer_bulk" if tool_name == "fl_mixer" else tool_name
-                rec_args = tool_args.get("args") if tool_name == "fl_mixer" and isinstance(tool_args, dict) else tool_args
-                journal.record(rec_name, rec_args if isinstance(rec_args, dict) else {}, ok=False, error=err)
+                journal.record(rec_name, bulk_args, ok=False, error=err)
                 return CallToolResult(is_error=True, content=[TextContent(type="text", text=err)])
             token = _PREFLIGHT_BULK_PATTERN.set((pattern, compiled))
             try:
@@ -513,68 +659,54 @@ def build_app(*, toolsets: str | None = None) -> MCPServer:
         website_url="https://github.com/geezoria/FLStudioMCP",
         version=__version__,
         instructions=(
-            "Call fl_ping first to verify bridge health and piano-roll script availability. "
-            "The fLMCP Bridge controller script must be enabled in FL Studio (Options > MIDI Settings, "
-            "controller type 'fLMCP Bridge'). By default (`FLMCP_TOOLSETS=compact`), fLMCP exposes "
-            "15 tools: 4 discovery tools (`fl_ping`, `fl_list_toolsets`, `fl_search_tools`, "
-            "`fl_enable_toolsets`) and 11 domain routers (`fl_transport`, `fl_patterns`, `fl_channels`, "
-            "`fl_mixer`, `fl_plugins`, `fl_piano_roll`, `fl_playlist`, `fl_compose`, `fl_audio`, "
-            "`fl_flp`, `fl_project`) covering the full catalog. Call any router with `action='help'` for "
-            "exact parameter signatures, use `fl_search_tools` to find actions, typed `args` schemas, "
-            "and router targets across every capability, or call `fl_enable_toolsets` to load individual "
-            "flat typed tools (or set `FLMCP_TOOLSETS=all`, `mix`, `lean`, or `core`).\n\n"
-            "Index conventions: Channel Rack indices are global and 0-based; Pattern numbers are 1-based; "
-            "Mixer track 0 is Master and inserts start at 1; FX slots are 0-based (0..N-1 per track: 10 on FL <2026.2, dynamic up to 25 on FL 2026.2+); Playlist track "
-            "lanes are 1-based. Start with `fl_project(action='snapshot')` (or `project_snapshot` in flat mode) "
-            "to map names to indices.\n\n"
-            "Tool selection guidance: prefer real-unit setters (`set_volume_db`, `set_eq_band` with "
-            "`gain_db`/`freq_hz`, `set_param_value`) over normalized 0..1 setters. For drums, use "
-            "`fl_compose` `emit_drum_pattern_step_seq` for multi-channel step-sequencer kits, "
-            "`emit_drum_pattern_notes` for single-channel piano-roll kits (FPC), and `fl_audio` "
-            "`emit_dnb_groove` for 2-bar 32-step DnB breakbeats. For piano-roll notes, use "
-            "`fl_piano_roll` (`add_notes`, `edit_notes`) for explicit notes, `fl_compose` for theory "
-            "generators, and `fl_audio` for mic/audio transcription. Save fast reversible mixer "
-            "snapshots with `fl_mixer` `checkpoint_save` (supports scoped `tracks=[...]`; prune with "
-            "`checkpoint_delete`) before multi-step mixing, inspect edits with `fl_project` `history`, "
-            "and revert via `fl_project` `rollback` or `undo`. Measure live BS.1770 loudness without "
-            "closing FL using `fl_mixer` `listen` (and two-track overlap via `compare_masking`). "
-            "Read back target state after writes.\n\n"
-            "Known FL Studio scripting API boundaries: live scripts cannot place/delete Playlist clips, "
-            "read live marker bar coordinates, load Channel Rack instruments, or force pattern-only/stem "
-            "CLI exports. Use `fl_flp` `inspect_flp`, `audit_flp`, `diff_flp`, `flp_arrange`, and "
-            "`flp_build` offline on `.flp` files for clips/markers/channels, `fl_audio` `separate_stems` / "
-            "`remix_to_flp` for 4-stem separation and offline remix compilation, `fl_project` "
-            "`show_picker(mode='plugin')` for live instrument loading, and FL's Export dialog for live stems.\n\n"
-            "v1.0 workflows: at session start read `fl_flp(action='memory_get')` and save track roles, "
-            "preferences and decisions with `fl_flp(action='memory_update')`. Batch structural offline `.flp` edits (clips, "
-            "grafted synths/FX chains, automation clips) via `fl_flp` as `tx_begin` -> `tx_queue` -> `tx_preview` -> "
-            "`tx_commit` (confirm with the user before committing), and use `versions` / `version_diff` / "
-            "`version_rollback` to compare or undo commits. For real instrument/FX sounds offline, index once "
-            "with `fl_plugins(action='patch_mine_index')`, find presets with `patch_mine_search`, and graft "
-            "them in `fl_flp` (`flp_build` or `tx_queue`). For closed-loop mastering and section checks use `fl_mixer` "
-            "`fit_eq2_master` and `analyze_sections`; for royalty-free drums/808s use `fl_audio` "
-            "`synthesize_oneshot` and `transcribe_drums`; for `.fsc` scores use `fl_piano_roll` `export_fsc` / "
-            "`import_fsc`. On Windows 10 2004+/11, live capture isolates FL Studio's audio via `wasapi_process` "
-            "loopback. Inspect the Session Console state with `fl_project(action='session_console')` (or open "
-            "`ui://flmcp/session-console`).\n\n"
-            "v1.1/v1.2: `fl_ping` also returns a `capabilities` report; diagnose, repair or live self-test "
-            "the install from chat with `fl_setup` (`check`, `fix`, `install_bridge`, `update_bridge`, "
-            "`self_test`; pass `fl_setup(action='self_test', test_audio_loopback=True)` to also verify "
-            "live FL audio loopback; `dry_run=true` previews). Audio tools attach rich media (images, short "
-            "audio clips) and the Session Console plays A/B audio. Long jobs run in the background: poll "
-            "`fl_job_list` / `fl_job_status`, wait with `fl_job_result`, stop with `fl_job_cancel`. Variation "
-            "batches produce takes: list them with `fl_take_list`, resolve with `fl_take_keep` / "
-            "`fl_take_discard` (in compact mode these are `fl_project` actions `setup`, `job_*`, `take_*`). "
-            "Read `fl://profile` (Producer Style DNA, build it with `fl_flp(action='style_dna')` / "
-            "`project_style_dna`) and `fl://telemetry` (loudness/energy plus jobs). Coordinate Live FL <-> "
-            "Offline `.flp` edits with `fl_flp(action='sync_status'/'sync_handoff')`, sculpt loaded synths/FX "
-            "semantically with `plugin_semantic_map` / `plugin_shape_sound`, and run musical/rhythmic critiques "
-            "with `mixer_critique_mix` / `audio_musical_critique`. Offline FLP edits via `fl_flp` support "
-            "linked automation clips and mixer routing; also see `mixer_balance`, `mixer_bounce_stems`, "
-            "`mixer_vocal_chain`, `project_midi_to_flp`, `project_arrange_song` and `audio_build_kit`."
+            "Start with `fl_ping` to verify bridge health, capabilities, and piano-roll availability. "
+            "Default `compact` mode exposes 15 tools: 4 discovery (`fl_ping`, `fl_list_toolsets`, "
+            "`fl_search_tools`, `fl_enable_toolsets`) and 11 domain routers (`fl_transport`, "
+            "`fl_patterns`, `fl_channels`, `fl_mixer`, `fl_plugins`, `fl_piano_roll`, `fl_playlist`, "
+            "`fl_compose`, `fl_audio`, `fl_flp`, `fl_project`). Use `fl_search_tools` (pass "
+            "`full_schema=True` for `param_descriptions`) or `<router>(action='help', args={'action': ...})` "
+            "for exact arg shapes, or `fl_enable_toolsets` for flat typed tools.\n\n"
+            "Indices: channels 0-based; patterns 1-based; mixer 0=Master, inserts 1..N; FX slots "
+            "0-based; Playlist lanes 1-based. Start with `fl_project(action='snapshot')` and "
+            "`fl_flp(action='memory_get')` (save decisions via `memory_update`). Prefer real-unit "
+            "setters (`set_volume_db`, Hz/dB `set_eq_band`, `set_param_value`). Save mixer snapshots "
+            "with `fl_mixer(action='checkpoint_save')`, audit history/undo via `fl_project(action='history'/'rollback')`, "
+            "and verify writes by reading back.\n\n"
+            "Offline `.flp` & API boundaries: live scripts cannot place/delete Playlist clips or load "
+            "Channel Rack instruments. Use `fl_flp` offline for 1-call beat sketching (`flp_sketch_beat`), "
+            "headless audio audition (`flp_preview`), compilation (`flp_build`, `flp_arrange`, "
+            "`flp_add_automation` with rhythmic `curve_preset`, `project_midi_to_flp`, `arrange_song`), "
+            "versioned transactions (`tx_begin` -> `tx_queue` -> `tx_preview` -> `tx_commit`; confirm "
+            "first; `versions`/`version_diff`/`version_rollback`), and Live <-> Disk coordination via "
+            "`fl_flp(action='sync_status'/'sync_handoff')`.\n\n"
+            "Mixing, audio & sound design: measure live BS.1770 loudness (`fl_mixer(action='listen')`), "
+            "streaming/club compliance (`fl_audio(action='delivery_check')`), musical critiques "
+            "(`mixer_critique_mix` / `audio_musical_critique`), section balance (`analyze_sections`, "
+            "`mixer_balance`, `fit_eq2_master`, `converge_mix`), kits/stems (`audio_build_kit`, "
+            "`separate_stems`, `remix_to_flp`), and semantic synth sculpting (`plugin_semantic_map` / "
+            "`plugin_shape_sound`, `patch_mine_search`).\n\n"
+            "Session & diagnostics: repair or live self-test via "
+            "`fl_project(action='setup', args={'action': 'self_test', 'test_audio_loopback': True})` "
+            "(flat: `fl_setup(action='self_test', test_audio_loopback=True)`); manage background jobs "
+            "(`fl_job_result`), variation takes (`fl_take_keep` supports `commit_to_flp=True`), "
+            "Session Console (`fl_project(action='session_console')` / `flmcp console`), and "
+            "resources `fl://profile` (Style DNA) & `fl://telemetry`."
         ),
         middleware=[serialize_fl_calls],
+        token_verifier=token_verifier,
+        auth=auth_settings,
     )
+
+    if transport_security is not None:
+        orig_streamable_http_app = mcp.streamable_http_app
+
+        @functools.wraps(orig_streamable_http_app)
+        def _streamable_http_app_with_security(*args: Any, **kwargs: Any) -> Any:
+            if kwargs.get("transport_security") is None:
+                kwargs["transport_security"] = transport_security
+            return orig_streamable_http_app(*args, **kwargs)
+
+        mcp.streamable_http_app = _streamable_http_app_with_security  # type: ignore[method-assign]
 
     if toolsets is not None:
         reg_params = inspect.signature(_toolsets.register).parameters
@@ -626,12 +758,23 @@ def _validate_http_binding(host: str, port: int, *, allow_remote: bool) -> tuple
     return clean_host, port
 
 
+def _resolve_ephemeral_http_port(host: str) -> int:
+    """Resolve an available local TCP port when ``port == 0`` is requested."""
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    bind_host = "127.0.0.1" if host == "localhost" else host
+    with socket.socket(family, socket.SOCK_STREAM) as sock:
+        sock.bind((bind_host, 0))
+        return int(sock.getsockname()[1])
+
+
 def main(
     *,
     transport: str = "stdio",
     host: str = DEFAULT_HTTP_HOST,
     port: int = DEFAULT_HTTP_PORT,
     allow_remote: bool = False,
+    token: str | None = None,
+    allow_insecure_no_auth: bool = False,
 ) -> None:
     if not isinstance(transport, str):
         raise ValueError(f"Unsupported transport {transport!r}; expected 'stdio' or 'streamable-http'")
@@ -643,12 +786,59 @@ def main(
 
     clean_host = DEFAULT_HTTP_HOST
     clean_port = DEFAULT_HTTP_PORT
+    fmt_host = DEFAULT_HTTP_HOST
+    auth_cfg: dict[str, Any] | None = None
+    ephemeral_token_path: Path | None = None
     if norm_transport == "streamable-http":
         clean_host, clean_port = _validate_http_binding(host, port, allow_remote=allow_remote)
+        if clean_port == 0:
+            clean_port = _resolve_ephemeral_http_port(clean_host)
+        auth_cfg = http_auth.resolve_http_auth(
+            host=clean_host,
+            port=clean_port,
+            token=token,
+            allow_remote=allow_remote,
+            allow_insecure_no_auth=allow_insecure_no_auth,
+        )
+        fmt_host = http_auth.format_host_for_url(clean_host)
         if allow_remote and clean_host.casefold() not in LOOPBACK_HOSTS:
             log.warning(
                 "Binding Streamable HTTP MCP server to non-loopback host %s:%d (--allow-remote)",
-                clean_host,
+                fmt_host,
+                clean_port,
+            )
+        if auth_cfg["auto_generated"]:
+            fp = auth_cfg["token_sha256_prefix"]
+            log.warning(
+                "Remote Streamable HTTP bearer auth auto-enabled "
+                "(token_sha256_prefix=%s; set %s for a persistent token)",
+                fp,
+                http_auth.HTTP_TOKEN_ENV,
+            )
+            if sys.stderr.isatty():
+                sys.stderr.write(
+                    f"fLMCP ephemeral Streamable HTTP bearer token (sha256:{fp}): "
+                    f"{auth_cfg['token']}\n"
+                )
+                sys.stderr.flush()
+            else:
+                ephemeral_token_path = http_auth.write_ephemeral_token_file(str(auth_cfg["token"]))
+                auth_cfg["token_file"] = str(ephemeral_token_path)
+                log.info(
+                    "Ephemeral Streamable HTTP bearer token written to %s (mode 0600, sha256=%s)",
+                    ephemeral_token_path,
+                    fp,
+                )
+        elif auth_cfg["auth_enabled"]:
+            log.info(
+                "Streamable HTTP bearer authentication enabled (source=%s, token_sha256_prefix=%s)",
+                auth_cfg["token_source"],
+                auth_cfg["token_sha256_prefix"],
+            )
+        elif allow_remote and allow_insecure_no_auth:
+            log.warning(
+                "Streamable HTTP authentication explicitly disabled via allow_insecure_no_auth=True on %s:%d",
+                fmt_host,
                 clean_port,
             )
 
@@ -656,11 +846,19 @@ def main(
     if set_default_persist:
         os.environ[state_store.PERSIST_STATE_ENV] = "1"
     try:
-        app = build_app()
+        build_kwargs: dict[str, Any] = {}
+        if auth_cfg is not None:
+            build_params = inspect.signature(build_app).parameters
+            if "token_verifier" in build_params and "auth_settings" in build_params:
+                build_kwargs["token_verifier"] = auth_cfg["token_verifier"]
+                build_kwargs["auth_settings"] = auth_cfg["auth_settings"]
+            if "transport_security" in build_params:
+                build_kwargs["transport_security"] = auth_cfg["transport_security"]
+        app = build_app(**build_kwargs) if build_kwargs else build_app()
 
         def _run_app() -> None:
             if norm_transport == "streamable-http":
-                log.info("Starting fLMCP Streamable HTTP server on http://%s:%d/mcp", clean_host, clean_port)
+                log.info("Starting fLMCP Streamable HTTP server on http://%s:%d/mcp", fmt_host, clean_port)
                 app.run(transport="streamable-http", host=clean_host, port=clean_port)
             else:
                 app.run()
@@ -677,6 +875,11 @@ def main(
         else:
             _run_app()
     finally:
+        if ephemeral_token_path is not None:
+            try:
+                ephemeral_token_path.unlink(missing_ok=True)
+            except OSError:
+                log.debug("Could not unlink ephemeral token file %s", ephemeral_token_path, exc_info=True)
         if set_default_persist:
             os.environ.pop(state_store.PERSIST_STATE_ENV, None)
 

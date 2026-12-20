@@ -17,7 +17,8 @@ LOCK_NAME = "mcp_command.lock"
 
 def encode_command(request_id: int, payload: dict[str, Any]) -> bytes:
     envelope = {"protocol": PROTOCOL, "id": request_id, **payload}
-    body = json.dumps(envelope, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    # Strict JSON: NaN/Infinity are not JSON and FL's parser may reject or misread them.
+    body = json.dumps(envelope, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
     if len(body) > MAX_COMMAND_BYTES:
         raise ValueError(f"command exceeds {MAX_COMMAND_BYTES} bytes")
     return body

@@ -19,9 +19,11 @@ import logging
 import math
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from contextlib import closing
 from dataclasses import dataclass
@@ -82,7 +84,7 @@ def _fl_registry_roots() -> list[str]:
         return []
     import winreg
 
-    roots = []
+    names: list[str] = []
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Image-Line") as key:
             i = 0
@@ -92,12 +94,12 @@ def _fl_registry_roots() -> list[str]:
                 except OSError:
                     break
                 i += 1
-                m = re.fullmatch(r"FL Studio (\d+)", name)
-                if m:
-                    roots.append((int(m.group(1)), "Software\\Image-Line\\" + name))
+                if re.fullmatch(r"FL Studio \d+", name):
+                    names.append(name)
     except OSError:
         return []
-    return [r for _, r in sorted(roots, reverse=True)]
+    names.sort(key=paths.fl_version_sort_key, reverse=True)
+    return ["Software\\Image-Line\\" + name for name in names]
 
 
 def fl_midi_inputs() -> list[dict[str, Any]]:
@@ -137,25 +139,151 @@ def fl_midi_inputs() -> list[dict[str, Any]]:
     return rows
 
 
-def fl_instance_count() -> int:
-    """Number of running FL Studio processes (0 when it can't be determined)."""
-    if sys.platform == "win32":
+_REAL_SUBPROCESS_RUN = subprocess.run
+_FL_COUNT_TTL_SEC = 1.0
+_FL_COUNT_LOCK = threading.Lock()
+_fl_count_cache: tuple[str, float, int] | None = None
+_FL_WIN_EXE_NAMES = frozenset({"fl64.exe", "fl64 (scaled).exe"})
+
+
+_WIN32_TOOLHELP: tuple[Any, Any] | None = None
+
+
+def _get_win32_toolhelp() -> tuple[Any, Any] | None:
+    global _WIN32_TOOLHELP
+    with _FL_COUNT_LOCK:
+        if _WIN32_TOOLHELP is not None:
+            return _WIN32_TOOLHELP
         try:
-            out = subprocess.run(["tasklist", "/FO", "CSV", "/NH"],
-                                 capture_output=True, text=True, timeout=10).stdout
-            targets = {'"fl64.exe"', '"fl64 (scaled).exe"'}
-            return sum(
-                1 for line in out.splitlines()
-                if line.split(",", 1)[0].strip().casefold() in targets
-            )
+            import ctypes
+            from ctypes import wintypes
+
+            class PROCESSENTRY32W(ctypes.Structure):
+                _fields_ = [
+                    ("dwSize", wintypes.DWORD),
+                    ("cntUsage", wintypes.DWORD),
+                    ("th32ProcessID", wintypes.DWORD),
+                    ("th32DefaultHeapID", ctypes.c_size_t),
+                    ("th32ModuleID", wintypes.DWORD),
+                    ("cntThreads", wintypes.DWORD),
+                    ("th32ParentProcessID", wintypes.DWORD),
+                    ("pcPriClassBase", ctypes.c_long),
+                    ("dwFlags", wintypes.DWORD),
+                    ("szExeFile", ctypes.c_wchar * 260),
+                ]
+
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+            k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+            k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+            k32.Process32FirstW.restype = wintypes.BOOL
+            k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+            k32.Process32NextW.restype = wintypes.BOOL
+            k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+            k32.CloseHandle.restype = wintypes.BOOL
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            _WIN32_TOOLHELP = (k32, PROCESSENTRY32W)
+            return _WIN32_TOOLHELP
         except Exception:
-            return 0
+            return None
+
+
+def _win32_fl_instance_count() -> int | None:
+    """Count running FL Studio processes via native Win32 Toolhelp32, or None on failure."""
+    bindings = _get_win32_toolhelp()
+    if bindings is None:
+        return None
     try:
-        out = subprocess.run(["pgrep", "-x", "(FL Studio|OsxFL)"], capture_output=True, text=True,
-                             timeout=10).stdout
-        return len(out.split())
+        import ctypes
+
+        k32, entry_cls = bindings
+        snap = k32.CreateToolhelp32Snapshot(0x2, 0)  # TH32CS_SNAPPROCESS
+        invalid_handle = ctypes.c_void_p(-1).value
+        if not snap or snap == invalid_handle:
+            return None
+        try:
+            entry = entry_cls()
+            entry.dwSize = ctypes.sizeof(entry_cls)
+            count = 0
+            ok = k32.Process32FirstW(snap, ctypes.byref(entry))
+            if not ok:
+                return None
+            while ok:
+                if str(entry.szExeFile).strip().casefold() in _FL_WIN_EXE_NAMES:
+                    count += 1
+                ok = k32.Process32NextW(snap, ctypes.byref(entry))
+            err = ctypes.get_last_error()
+            if err not in (0, 18):  # ERROR_NO_MORE_FILES = 18
+                return None
+            return count
+        finally:
+            k32.CloseHandle(snap)
+    except Exception:
+        return None
+
+
+def _tasklist_fl_instance_count() -> int:
+    try:
+        kwargs: dict[str, Any] = {"capture_output": True, "text": True, "timeout": 10}
+        if subprocess.run is _REAL_SUBPROCESS_RUN:
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        out = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], **kwargs).stdout
+        targets = {'"fl64.exe"', '"fl64 (scaled).exe"'}
+        return sum(
+            1 for line in out.splitlines()
+            if line.split(",", 1)[0].strip().casefold() in targets
+        )
     except Exception:
         return 0
+
+
+def fl_instance_count(*, fresh: bool = False) -> int:
+    """Number of running FL Studio processes (0 when it can't be determined).
+
+    Uses native Win32 Toolhelp32 on Windows (fallback to `tasklist` only if ctypes fails)
+    with a 1.0-second TTL cache (`fresh=True` bypasses the cache). Honors monkeypatched
+    `subprocess.run` directly for unit tests.
+    """
+    global _fl_count_cache
+    platform = sys.platform
+    if subprocess.run is not _REAL_SUBPROCESS_RUN:
+        if platform == "win32":
+            return _tasklist_fl_instance_count()
+        try:
+            out = subprocess.run(
+                ["pgrep", "-x", "(FL Studio|OsxFL)"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            ).stdout
+            return len(out.split())
+        except Exception:
+            return 0
+
+    now = time.monotonic()
+    if not fresh:
+        with _FL_COUNT_LOCK:
+            cached = _fl_count_cache
+            if cached is not None and cached[0] == platform and (now - cached[1]) < _FL_COUNT_TTL_SEC:
+                return cached[2]
+
+    if platform == "win32":
+        native = _win32_fl_instance_count()
+        count = _tasklist_fl_instance_count() if native is None else native
+    else:
+        try:
+            out = subprocess.run(
+                ["pgrep", "-x", "(FL Studio|OsxFL)"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            ).stdout
+            count = len(out.split())
+        except Exception:
+            count = 0
+
+    with _FL_COUNT_LOCK:
+        _fl_count_cache = (platform, time.monotonic(), count)
+    return count
 
 
 def fl_is_running() -> bool:
@@ -300,17 +428,47 @@ def known_clients() -> list[Client]:
         vscode = support / "Code" / "User" / "mcp.json"
     else:
         vscode = home / ".config" / "Code" / "User" / "mcp.json"
-    out.append(Client("codex", "Codex", home / ".codex" / "config.toml", "mcp_servers"))
+    codex_home = (os.environ.get("CODEX_HOME") or "").strip()
+    codex_dir = Path(codex_home).expanduser() if codex_home else home / ".codex"
+    out.append(Client("codex", "Codex", codex_dir / "config.toml", "mcp_servers"))
     out.append(Client("cursor", "Cursor", home / ".cursor" / "mcp.json", "mcpServers"))
     out.append(Client("vscode", "VS Code", vscode, "servers"))
     return out
 
 
-def _entry(command: str, args: list[str], client: str) -> dict[str, Any]:
-    entry: dict[str, Any] = {"command": command, "args": args}
+def _entry(command: str, args: list[str], client: str,
+           env: dict[str, str] | None = None,
+           existing: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Build the ``flmcp`` client entry, keeping what the user already configured.
+
+    Only the installer-owned fields (``command``, ``args``, ``type`` for VS Code and
+    the explicit ``env`` keys) are overwritten. User ``env`` values such as
+    ``FLMCP_USER_DATA_DIR`` or ``FLMCP_TOOLSETS``, and unrelated keys, survive.
+    """
+    entry: dict[str, Any] = dict(existing) if isinstance(existing, dict) else {}
+    entry["command"] = command
+    entry["args"] = args
     if client == "vscode":
-        entry = {"type": "stdio", **entry}
+        entry = {"type": "stdio", **{k: v for k, v in entry.items() if k != "type"}}
+    merged: dict[str, Any] = {}
+    old_env = entry.get("env")
+    if isinstance(old_env, dict):
+        merged.update(old_env)
+    if env:
+        merged.update(env)
+    if merged:
+        entry["env"] = merged
+    else:
+        entry.pop("env", None)
     return entry
+
+
+def _port_env(port: str | None) -> dict[str, str]:
+    """The ``env`` a client needs so the server wakes FL on a non-default MIDI port."""
+    name = (port or "").strip()
+    if not name or name == DEFAULT_MIDI_PORT:
+        return {}
+    return {"FLMCP_MIDI_PORT": name}
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
@@ -330,13 +488,14 @@ def _atomic_write_text(path: Path, text: str) -> None:
         raise
 
 
-def write_client_config(client: Client, command: str, args: list[str]) -> str:
+def write_client_config(client: Client, command: str, args: list[str],
+                        env: dict[str, str] | None = None) -> str:
     if client.key == "codex":
         from .codex_config import update
         return update(client.path, command, args)
     data: dict[str, Any] = {}
     if client.path.exists():
-        raw = client.path.read_text("utf-8").strip()
+        raw = client.path.read_text("utf-8-sig").strip()
         if raw:
             try:
                 parsed = json.loads(raw)
@@ -346,7 +505,7 @@ def write_client_config(client: Client, command: str, args: list[str]) -> str:
                 return f"{client.label}: {client.path} is not a JSON object - skipped"
             data = parsed
         backup = client.path.with_name(client.path.name + ".flmcp.bak")
-        if not backup.exists():
+        if not backup.is_symlink() and not backup.exists():
             shutil.copy2(client.path, backup)
     servers = data.get(client.root)
     if servers is None:
@@ -354,9 +513,14 @@ def write_client_config(client: Client, command: str, args: list[str]) -> str:
         data[client.root] = servers
     elif not isinstance(servers, dict):
         return f"{client.label}: {client.path} '{client.root}' is not a JSON object - skipped"
+    existing = servers.get(SERVER_NAME)
+    if not isinstance(existing, dict):
+        existing = None
     for legacy in LEGACY_SERVER_NAMES:
-        servers.pop(legacy, None)
-    servers[SERVER_NAME] = _entry(command, args, client.key)
+        old = servers.pop(legacy, None)
+        if existing is None and isinstance(old, dict) and isinstance(old.get("env"), dict):
+            existing = {"env": old["env"]}
+    servers[SERVER_NAME] = _entry(command, args, client.key, env, existing)
     _atomic_write_text(client.path, json.dumps(data, indent=2) + "\n")
     return f"{client.label}: registered in {client.path}"
 
@@ -366,7 +530,7 @@ def remove_client_config(client: Client) -> str | None:
         from .codex_config import update
         return update(client.path, None, [])
     try:
-        data = json.loads(client.path.read_text("utf-8"))
+        data = json.loads(client.path.read_text("utf-8-sig"))
     except (OSError, json.JSONDecodeError):
         return None
     if not isinstance(data, dict):
@@ -381,25 +545,86 @@ def remove_client_config(client: Client) -> str | None:
     return f"{client.label}: removed {', '.join(removed)}"
 
 
-def register_claude_code(command: str, args: list[str]) -> str:
+def _claude_code_existing_env() -> dict[str, str]:
+    """User-scope ``env`` of an already registered flmcp entry (``~/.claude.json``)."""
+    try:
+        data = json.loads((Path.home() / ".claude.json").read_text("utf-8-sig"))
+        env = data["mcpServers"][SERVER_NAME]["env"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+    if not isinstance(env, dict):
+        return {}
+    return {str(k): str(v) for k, v in env.items() if isinstance(v, (str, int, float))}
+
+
+def register_claude_code(command: str, args: list[str], env: dict[str, str] | None = None) -> str:
     claude = shutil.which("claude")
     if not claude:
         return "Claude Code: `claude` CLI not found - skipped"
+    merged_env = {**_claude_code_existing_env(), **(env or {})}
     subprocess.run([claude, "mcp", "remove", "--scope", "user", SERVER_NAME],
                    capture_output=True, text=True)
-    res = subprocess.run([claude, "mcp", "add", "--scope", "user", SERVER_NAME, "--", command, *args],
+    env_flags: list[str] = []
+    for key, value in merged_env.items():
+        env_flags += ["-e", f"{key}={value}"]
+    res = subprocess.run([claude, "mcp", "add", "--scope", "user", *env_flags, SERVER_NAME, "--", command, *args],
                          capture_output=True, text=True)
     if res.returncode == 0:
         return "Claude Code: registered (user scope)"
     return f"Claude Code: failed ({(res.stderr or res.stdout).strip()[:200]})"
 
 
+_WIN_SAFE_ARG_RE = re.compile(r"^[A-Za-z0-9_./\\:+-]+$")
+_PS_SINGLE_QUOTES = ("'", "\u2018", "\u2019", "\u201a", "\u201b")
+
+
+def _ensure_safe_console_streams() -> None:
+    """Configure stdout/stderr error handling so cp1252 consoles never raise UnicodeEncodeError."""
+    for stream_name in ("stdout", "stderr"):
+        stream = getattr(sys, stream_name, None)
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(errors="backslashreplace")
+            except (ValueError, OSError, AttributeError):
+                log.debug("Could not reconfigure %s encoding error handler", stream_name, exc_info=True)
+
+
+def _quote_shell_arg(arg: str, *, platform: str | None = None) -> str:
+    """Shell-quote one argument for copy-paste in `flmcp config` snippets.
+
+    Rejects CR/LF and other ASCII control characters. On Windows, uses PowerShell
+    single-quote escaping (doubling single quotes) so `%VAR%`, `$(...)`, backticks,
+    and double quotes stay 100% literal when pasted into PowerShell.
+    """
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in arg):
+        raise ValueError(
+            f"Shell argument must not contain ASCII control characters (CR/LF/NUL): {arg!r}"
+        )
+    plat = sys.platform if platform is None else platform
+    if plat == "win32":
+        if arg and _WIN_SAFE_ARG_RE.fullmatch(arg):
+            return arg
+        escaped = arg
+        for q in _PS_SINGLE_QUOTES:
+            if q in escaped:
+                escaped = escaped.replace(q, q + q)
+        return f"'{escaped}'"
+    return shlex.quote(arg)
+
+
 def config_snippets(command: str, args: list[str]) -> str:
-    generic = json.dumps({"mcpServers": {SERVER_NAME: {"command": command, "args": args}}}, indent=2)
-    codex = f'[mcp_servers.{SERVER_NAME}]\ncommand = {json.dumps(command)}\nargs = {json.dumps(args)}'
-    claude = " ".join(["claude mcp add --scope user", SERVER_NAME, "--", command, *args])
+    generic = json.dumps({"mcpServers": {SERVER_NAME: {"command": command, "args": args}}},
+                         indent=2, ensure_ascii=False)
+    codex = (
+        f"[mcp_servers.{SERVER_NAME}]\n"
+        f"command = {json.dumps(command, ensure_ascii=False)}\n"
+        f"args = {json.dumps(args, ensure_ascii=False)}"
+    )
+    quoted_parts = [_quote_shell_arg(part) for part in (command, *args)]
+    claude = " ".join(["claude mcp add --scope user", SERVER_NAME, "--", *quoted_parts])
+    claude_heading = "# Claude Code (PowerShell)" if sys.platform == "win32" else "# Claude Code"
     return (f"# Claude Desktop / Cursor / Windsurf / most clients\n{generic}\n\n"
-            f"# Claude Code\n{claude}\n\n# Codex (~/.codex/config.toml)\n{codex}\n")
+            f"{claude_heading}\n{claude}\n\n# Codex (~/.codex/config.toml)\n{codex}\n")
 
 
 # ---------------------------------------------------------------------------
@@ -432,9 +657,10 @@ def install_fl_files() -> list[str]:
 
 
 def cmd_install(a: argparse.Namespace) -> int:
+    _ensure_safe_console_streams()
     print(f"fLMCP {__version__} - installing\n")
     settings = paths.settings_dir()
-    if not os.environ.get("FLMCP_BRIDGE_DIR") and not settings.is_dir():
+    if not paths._clean_env_path("FLMCP_BRIDGE_DIR") and not settings.is_dir():
         _warn(f"FL Studio user data folder not found: {settings}")
         _info("Start FL Studio once (it creates the folder), or set FLMCP_BRIDGE_DIR.")
         return 1
@@ -478,16 +704,31 @@ def cmd_install(a: argparse.Namespace) -> int:
     if not a.no_clients:
         print("\nMCP clients")
         command, args = server_command(a.command)
+        client_env = _port_env(a.port)
         targets = set(a.client or ["claude-desktop", "claude-code", "cursor", "vscode", "codex"])
         for client in known_clients():
             if client.key in targets and (client.path.parent.exists() or a.client):
-                message = write_client_config(client, command, args)
+                try:
+                    message = write_client_config(client, command, args, client_env)
+                except (UnicodeDecodeError, json.JSONDecodeError, OSError) as exc:
+                    _warn(f"{client.label}: skipped {client.path} ({type(exc).__name__}: {exc}); "
+                          "left untouched")
+                    continue
                 if "registered" in message:
                     _ok(message)
                 else:
                     _warn(message)
         if "claude-code" in targets:
-            _info(register_claude_code(command, args))
+            _info(register_claude_code(command, args, client_env))
+        if client_env:
+            _info(f"Custom MIDI port: clients got FLMCP_MIDI_PORT={client_env['FLMCP_MIDI_PORT']!r}. "
+                  "Codex's config.toml is not given env; add it under [mcp_servers.flmcp.env] if you use it.")
+    else:
+        port_env = _port_env(a.port)
+        if port_env:
+            print("\nMCP clients skipped (--no-clients). Add this to your client's flmcp entry:")
+            for key, value in port_env.items():
+                print(f"  env: {key}={value}")
 
     if getattr(a, "index_patches", False):
         print("\nPatch Mine")
@@ -508,14 +749,17 @@ def cmd_install(a: argparse.Namespace) -> int:
             _warn(f"factory Patch Mine bootstrap failed: {err}")
 
     print("\nNext steps")
+    display_port = mac_target_port if sys.platform == "darwin" else a.port
     print("  1. Start (or restart) FL Studio. If `flmcp doctor` says the bridge is offline, close FL")
     print("     and re-run this install, or set it by hand: Options > MIDI Settings > Input: select")
-    print(f"     '{a.port}' (or any MIDI input), Controller type = 'fLMCP Bridge', Enable.")
-    mac_port = mac_target_port if sys.platform == "darwin" else DEFAULT_MIDI_PORT
-    print(f"  2. On macOS start your AI app/server and enable the '{mac_port}' MIDI input in FL.")
-    print("     For a persistent MIDI port, you can optionally use an IAC bus.")
-    print("     Run Tools > Scripts > ComposeWithLLM once in the piano roll for Cmd+Opt+Y.")
-    print("  3. Restart your AI app and ask it: \"ping FL Studio\".  Diagnose with `flmcp doctor`.")
+    print(f"     '{display_port}' (or any MIDI input), Controller type = 'fLMCP Bridge', Enable.")
+    if sys.platform == "darwin":
+        print(f"  2. Start your AI app/server and enable the '{mac_target_port}' MIDI input in FL.")
+        print("     For a persistent MIDI port, you can optionally use an IAC Driver bus.")
+        print("     Run Tools > Scripts > ComposeWithLLM once in the piano roll for Cmd+Opt+Y.")
+        print("  3. Restart your AI app and ask it: \"ping FL Studio\".  Diagnose with `flmcp doctor`.")
+    else:
+        print("  2. Restart your AI app and ask it: \"ping FL Studio\".  Diagnose with `flmcp doctor`.")
     return 0
 
 
@@ -594,14 +838,20 @@ def patch_mine_status() -> dict[str, Any]:
 
 
 def journal_status() -> dict[str, Any]:
-    """Whether the server will persist its Action Journal, mirroring `server._make_journal`."""
+    """Whether `flmcp` (`server.main`) will persist its Action Journal.
+
+    `server.main()` enables durable state (`FLMCP_PERSIST_STATE=1`) by default when
+    unset, so the Action Journal persists under `state_dir()/action_journal.json`
+    unless `FLMCP_PERSIST_STATE` or `FLMCP_JOURNAL_PERSIST` is explicitly disabled
+    (`0`/`false`/`no`/`off`).
+    """
     from . import action_journal, state_store
 
     raw_persist = (os.environ.get("FLMCP_JOURNAL_PERSIST") or "").strip().lower()
     explicit = (os.environ.get("FLMCP_JOURNAL_PATH") or "").strip()
     jp_disabled = raw_persist in _FALSY
     jp_enabled = raw_persist in _TRUTHY
-    state_persist = state_store.env_requests_persistence()
+    state_persist = state_store.is_persistence_enabled()
 
     if jp_disabled and not explicit:
         return {"persistent": False, "path": None}
@@ -675,8 +925,8 @@ def installed_fl_version() -> tuple[int, int, int] | None:
 
 
 def _doctor_v1_features() -> None:
-    """Informational v1.0 feature checks. Read-only; never counted as problems."""
-    print("\nv1.0 features")
+    """Informational feature and optional-extra checks. Read-only; never counted as problems."""
+    print("\nFeatures & optional extras")
     version = installed_fl_version()
     if version and version > (0, 0, 0):
         detected = ".".join(map(str, version))
@@ -730,8 +980,9 @@ def _doctor_v1_features() -> None:
         if js["persistent"]:
             _ok(f"Action Journal persists across restarts: {js['path']}")
         else:
-            _info("Action Journal is in memory (default). Set FLMCP_JOURNAL_PERSIST=1 or "
-                  "FLMCP_JOURNAL_PATH to keep rollback history across server restarts")
+            _info("Action Journal is in memory (persistence disabled via FLMCP_PERSIST_STATE / "
+                  "FLMCP_JOURNAL_PERSIST). Unset them or set FLMCP_JOURNAL_PATH to keep rollback "
+                  "history across server restarts")
 
 
 _SELF_TEST_TAGS = {
@@ -770,13 +1021,7 @@ def _run_doctor_self_test(*, test_audio_loopback: bool = False) -> int:
 
 
 def cmd_doctor(a: argparse.Namespace) -> int:
-    # A redirected stdout may be cp1252: never let a Unicode path raise UnicodeEncodeError.
-    stdout = getattr(sys, "stdout", None)
-    if hasattr(stdout, "reconfigure"):
-        try:
-            stdout.reconfigure(errors="backslashreplace")
-        except (ValueError, OSError):
-            log.debug("Could not reconfigure stdout encoding error handler", exc_info=True)
+    _ensure_safe_console_streams()
     problems = 0
     virtual_source = False
     running = None
@@ -918,6 +1163,7 @@ def cmd_doctor(a: argparse.Namespace) -> int:
         if math.isfinite(cand):
             ts_val = cand
     age = time.time() - ts_val if ts_val is not None else None
+    bridge_online = False
     if hb is None:
         problems += 1
         _warn("no heartbeat - the controller script has never run. Enable it in MIDI Settings.")
@@ -934,14 +1180,6 @@ def cmd_doctor(a: argparse.Namespace) -> int:
                     )
         except OSError:
             pass
-        if sys.platform in ("win32", "darwin") and running:
-            from . import fl_windows
-
-            if fl_windows.fl_welcome_wizard_open(bridge_offline=True):
-                _info(
-                    "FL Studio's startup modal / 'Welcome to FL Studio' window is open - "
-                    "dismiss it (Esc) or open a project so MIDI controller scripts initialize."
-                )
     elif not ts_val:
         problems += 1
         _warn("bridge stopped cleanly (FL closed or script disabled)")
@@ -950,6 +1188,7 @@ def cmd_doctor(a: argparse.Namespace) -> int:
         wakes = hb.get("midi_wakes")
         if (running and hb.get("protocol") == PROTOCOL and type(wakes) is int and wakes > 0
                 and -HEARTBEAT_MAX_AGE <= age <= HEARTBEAT_MAX_AGE):
+            bridge_online = True
             _ok("The running bridge reported MIDI wakes in a fresh heartbeat.")
         else:
             problems += 1
@@ -977,6 +1216,7 @@ def cmd_doctor(a: argparse.Namespace) -> int:
                 _info(f"heartbeat is {age:.0f}s old - FL closed, frozen, showing a dialog, "
                       "or script disabled")
         else:
+            bridge_online = True
             info = info if isinstance(info, dict) else {}
             version = info.get("bridge_version") or hb.get("bridge_version")
             _ok(f"bridge {version} answered in {rtt:.0f} ms: FL {hb.get('fl_version')}, "
@@ -989,6 +1229,15 @@ def cmd_doctor(a: argparse.Namespace) -> int:
                 problems += 1
                 _warn(f"FL is running bridge {version} but the server is {__version__} - "
                       "run `flmcp install`, then restart FL or reload the script")
+
+    if not bridge_online and sys.platform in ("win32", "darwin") and running:
+        from . import fl_windows
+
+        if fl_windows.fl_welcome_wizard_open(bridge_offline=True):
+            _warn(
+                "FL Studio's 'Welcome to FL Studio' startup modal is open — "
+                "press Esc or open a project so MIDI controller scripts initialize."
+            )
 
     _doctor_v1_features()
 
@@ -1009,19 +1258,26 @@ def _read_heartbeat(path: Path) -> dict[str, Any]:
 
 
 def cmd_config(a: argparse.Namespace) -> int:
+    _ensure_safe_console_streams()
     command, args = server_command(a.command)
     print(config_snippets(command, args))
     return 0
 
 
 def cmd_uninstall(a: argparse.Namespace) -> int:
+    _ensure_safe_console_streams()
     for p in (paths.bridge_dir() / BRIDGE_SCRIPT, paths.piano_roll_dir() / PIANO_ROLL_SCRIPT):
         if p.exists():
             p.unlink()
             _ok(f"removed {p}")
     if not a.keep_clients:
         for client in known_clients():
-            msg = remove_client_config(client)
+            try:
+                msg = remove_client_config(client)
+            except (UnicodeDecodeError, json.JSONDecodeError, OSError) as exc:
+                _warn(f"{client.label}: skipped {client.path} ({type(exc).__name__}: {exc}); "
+                      "left untouched")
+                continue
             if msg:
                 _ok(msg)
         claude = shutil.which("claude")
@@ -1032,20 +1288,94 @@ def cmd_uninstall(a: argparse.Namespace) -> int:
 
 
 def cmd_serve(a: argparse.Namespace) -> int:
-    from .server import DEFAULT_HTTP_HOST, DEFAULT_HTTP_PORT, main as serve
+    from . import http_auth
+    from .server import (
+        DEFAULT_HTTP_HOST,
+        DEFAULT_HTTP_PORT,
+        LOOPBACK_HOSTS,
+        _validate_http_binding,
+        main as serve,
+    )
 
     if not getattr(a, "http", False):
         serve()
         return 0
     host = a.http_host if a.http_host is not None else DEFAULT_HTTP_HOST
     port = a.http_port if a.http_port is not None else DEFAULT_HTTP_PORT
+    allow_remote = bool(getattr(a, "allow_remote", False))
+    token = getattr(a, "http_token", None)
+    allow_insecure_no_auth = bool(getattr(a, "allow_insecure_no_auth", False))
+
     try:
-        serve(
-            transport="streamable-http",
-            host=host,
-            port=port,
-            allow_remote=bool(getattr(a, "allow_remote", False)),
+        clean_host, clean_port = _validate_http_binding(host, port, allow_remote=allow_remote)
+        http_auth._normalize_host(clean_host)
+        is_loopback = clean_host.casefold() in LOOPBACK_HOSTS
+        env_raw = os.environ.get(http_auth.HTTP_TOKEN_ENV)
+        if token is not None:
+            if not isinstance(token, str) or not token.strip():
+                raise ValueError("Explicit HTTP bearer token must be a non-empty string")
+            http_auth._validate_token_string(token, min_length=http_auth.DEFAULT_MIN_TOKEN_LENGTH)
+            auth_notice_mode = "token_arg"
+        elif env_raw is not None:
+            if not env_raw.strip():
+                raise ValueError(
+                    f"{http_auth.HTTP_TOKEN_ENV} is set to an empty or whitespace value; "
+                    f"provide a valid token (minimum {http_auth.DEFAULT_MIN_TOKEN_LENGTH} chars) "
+                    f"or unset {http_auth.HTTP_TOKEN_ENV}"
+                )
+            http_auth._validate_token_string(env_raw.strip(), min_length=http_auth.DEFAULT_MIN_TOKEN_LENGTH)
+            auth_notice_mode = "token_env"
+        elif allow_remote or not is_loopback:
+            auth_notice_mode = "insecure_disabled" if allow_insecure_no_auth else "ephemeral"
+        else:
+            auth_notice_mode = "loopback_no_auth"
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    if auth_notice_mode == "token_arg":
+        print(
+            f"fLMCP Streamable HTTP ({host}:{clean_port}): bearer authentication enabled (--token).",
+            file=sys.stderr,
         )
+    elif auth_notice_mode == "token_env":
+        print(
+            f"fLMCP Streamable HTTP ({host}:{clean_port}): bearer authentication enabled "
+            f"({http_auth.HTTP_TOKEN_ENV}).",
+            file=sys.stderr,
+        )
+    elif auth_notice_mode == "insecure_disabled":
+        print(
+            f"fLMCP Streamable HTTP ({host}:{clean_port}): WARNING authentication disabled "
+            "(--allow-insecure-no-auth).",
+            file=sys.stderr,
+        )
+    elif auth_notice_mode == "ephemeral":
+        print(
+            f"fLMCP Streamable HTTP ({host}:{clean_port}): remote mode fail-closed — "
+            f"auto-generating ephemeral bearer token (pass --token or set "
+            f"{http_auth.HTTP_TOKEN_ENV} for a persistent token).",
+            file=sys.stderr,
+        )
+    else:
+        print(
+            f"fLMCP Streamable HTTP ({host}:{clean_port}): loopback-only with DNS-rebinding "
+            f"protection (pass --token or set {http_auth.HTTP_TOKEN_ENV} to require bearer auth).",
+            file=sys.stderr,
+        )
+
+    serve_kwargs: dict[str, Any] = {
+        "transport": "streamable-http",
+        "host": host,
+        "port": port,
+        "allow_remote": allow_remote,
+    }
+    if token is not None:
+        serve_kwargs["token"] = token
+    if allow_insecure_no_auth:
+        serve_kwargs["allow_insecure_no_auth"] = True
+    try:
+        serve(**serve_kwargs)
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -1097,9 +1427,23 @@ def _add_serve_flags(target: argparse.ArgumentParser, *, suppress_defaults: bool
         default=d_bool,
         help="allow binding --http to a non-loopback host",
     )
+    target.add_argument(
+        "--token",
+        dest="http_token",
+        metavar="TOKEN",
+        default=d_none,
+        help="bearer token for --http authentication (or set FLMCP_HTTP_TOKEN)",
+    )
+    target.add_argument(
+        "--allow-insecure-no-auth",
+        action="store_true",
+        default=d_bool,
+        help="explicitly disable bearer auth when binding --http with --allow-remote (unsafe)",
+    )
 
 
 def main(argv: list[str] | None = None) -> int | None:
+    _ensure_safe_console_streams()
     argv = sys.argv[1:] if argv is None else argv
     if not argv:
         from .server import main as serve
@@ -1158,11 +1502,22 @@ def main(argv: list[str] | None = None) -> int | None:
     p.set_defaults(func=cmd_uninstall)
 
     a = parser.parse_args(argv)
-    has_http_opts = a.http_host is not None or a.http_port is not None or bool(a.allow_remote)
+    has_http_opts = (
+        a.http_host is not None
+        or a.http_port is not None
+        or bool(a.allow_remote)
+        or a.http_token is not None
+        or bool(a.allow_insecure_no_auth)
+    )
     if a.cmd not in (None, "serve") and (a.http or has_http_opts):
-        parser.error("--http, --host, --port, and --allow-remote only apply when serving MCP")
+        parser.error(
+            "--http, --host, --port, --allow-remote, --token, and --allow-insecure-no-auth "
+            "only apply when serving MCP"
+        )
     if a.cmd in (None, "serve") and not a.http and has_http_opts:
-        parser.error("--host, --port, and --allow-remote require --http")
+        parser.error(
+            "--host, --port, --allow-remote, --token, and --allow-insecure-no-auth require --http"
+        )
     if a.cmd == "doctor" and a.install_loopmidi and not a.fix:
         parser.error("--install-loopmidi requires doctor --fix")
     if a.cmd is None:
