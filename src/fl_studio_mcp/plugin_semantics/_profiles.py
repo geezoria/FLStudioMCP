@@ -251,7 +251,6 @@ PLUGIN_PROFILES: dict[str, dict[str, Any]] = {
         "cutoff": _ctrl(r"^band\s*3\s*frequency$", r"^band\s*1\s*frequency$"),
         "resonance": _ctrl(r"^band\s*1\s*q$", r"\bband\s*1\s*q\b"),
         "mix": _ctrl(r"^gain\s*scale$", r"^scale$", r"\bdry/?wet\b"),
-        "stereo_width": _ctrl(r"^output\s*pan\s*mode$", r"\bstereo\s*(?:width|placement)\b"),
         "output_gain": _ctrl(r"^output\s*level$", r"^output\s*gain$", safe_range=(0.05, 0.95)),
     }),
     "FabFilter Pro-Q 4": _profile("FabFilter Pro-Q 4", "fx", "FabFilter", ("Pro-Q 4", "FabFilter Pro-Q4"), {
@@ -282,7 +281,6 @@ PLUGIN_PROFILES: dict[str, dict[str, Any]] = {
         "ceiling": _ctrl(r"^output\s*level$", r"^ceiling$", r"\btrue\s*peak\s*limit"),
         "attack_ms": _ctrl(r"^attack$", r"\battack\b"),
         "release_ms": _ctrl(r"^release$", r"\brelease\b"),
-        "stereo_width": _ctrl(r"^channel\s*link(?:ing)?$"),
         "output_gain": _ctrl(r"^output\s*gain$"),
     }),
     "Valhalla VintageVerb": _profile("Valhalla VintageVerb", "fx", "Valhalla DSP", ("ValhallaVintageVerb", "VintageVerb"), {
@@ -292,7 +290,6 @@ PLUGIN_PROFILES: dict[str, dict[str, Any]] = {
         "highpass_hz": _ctrl(r"^low\s*cut$", r"\blowcut\b"),
         "lowpass_hz": _ctrl(r"^high\s*cut$", r"\bhighcut\b", r"^damping$"),
         "cutoff": _ctrl(r"^high\s*freq$", r"^high\s*cut$"),
-        "stereo_width": _ctrl(r"^size$", r"\bwidth\b"),
     }),
     "Valhalla Room": _profile("Valhalla Room", "fx", "Valhalla DSP", ("ValhallaRoom",), {
         "mix": _ctrl(r"^mix$", r"\bmix\b"),
@@ -337,7 +334,6 @@ PLUGIN_PROFILES: dict[str, dict[str, Any]] = {
         "highpass_hz": _ctrl(r"^low\s*cut$", r"\blow\s*cut\b"),
         "lowpass_hz": _ctrl(r"^high\s*cut$", r"\bhigh\s*cut\b"),
         "stereo_width": _ctrl(r"^width$", r"\bstereo\s*width\b"),
-        "pre_delay": _ctrl(r"^groove$", r"^feel$"),
         "output_gain": _ctrl(r"^output$", r"^output\s*gain$", safe_range=(0.05, 0.95)),
     }),
     # ---------------- FL Studio Stock Synths (8) ----------------
@@ -345,7 +341,14 @@ PLUGIN_PROFILES: dict[str, dict[str, Any]] = {
         "osc1_level": _ctrl(r"^osc\s*1\s*-?\s*mix\s*level$", r"\bosc\s*1\s*(?:mix|level|vol)\b"),
         "osc2_level": _ctrl(r"^osc\s*2\s*-?\s*mix\s*level$", r"\bosc\s*2\s*(?:mix|level|vol)\b"),
         "sub_level": _ctrl(r"^osc\s*3\s*-?\s*mix\s*level$", r"\bosc\s*3\s*(?:mix|level|vol)\b"),
-        "detune": _ctrl(r"^osc\s*1\s*-?\s*stereo\s*detune$", r"\bstereo\s*detune\b", r"^osc\s*2\s*-?\s*fine$"),
+        # Bipolar knob (0.5 = 0 cents centered); safe_range floor 0.5 prevents unipolar
+        # sub_pure / sub_drop macros from slamming Osc 1 stereo detune to 0.0 (max negative).
+        "detune": _ctrl(
+            r"^osc\s*1\s*-?\s*stereo\s*detune$",
+            r"\bstereo\s*detune\b",
+            r"^osc\s*2\s*-?\s*fine$",
+            safe_range=(0.5, 0.9),
+        ),
         "pitch_tune": _ctrl(r"^osc\s*1\s*-?\s*coarse$", r"\bosc\s*1\s*coarse\b"),
         "cutoff": _ctrl(r"^filter\s*cutoff$", r"^mod\s*x$", r"\bcutoff\b"),
         "resonance": _ctrl(r"^filter\s*resonance$", r"^mod\s*y$", r"\bresonance\b"),
@@ -490,7 +493,8 @@ PLUGIN_PROFILES: dict[str, dict[str, Any]] = {
         "release_ms": _ctrl(r"^comp\s*release(?:\s*time)?$", r"^limit(?:er)?\s*release(?:\s*time)?$"),
         "ceiling": _ctrl(r"^limit(?:er)?\s*ceiling$", r"^ceiling$"),
         "makeup_gain": _ctrl(r"^gain$", r"^comp\s*gain$"),
-        "saturation": _ctrl(r"^saturation\s*threshold$", r"^sat$"),
+        # In FL Studio, Saturation threshold 1.0 = 0 dB (OFF); lowering increases saturation.
+        "saturation": _ctrl(r"^saturation\s*threshold$", r"^sat$", polarity=-1),
         "output_gain": _ctrl(r"^output\s*gain$", safe_range=(0.05, 0.95)),
     }),
     "Fruity Reeverb 2": _profile("Fruity Reeverb 2", "fx", "Image-Line", ("Fruity Reverb 2", "Reeverb 2", "Reverb 2"), {
@@ -528,7 +532,8 @@ PLUGIN_PROFILES: dict[str, dict[str, Any]] = {
         "attack_ms": _ctrl(r"^master\s*attack$"),
         "release_ms": _ctrl(r"^master\s*release$"),
         "mix": _ctrl(r"^master\s*lmh\s*mix$", r"\blmh\s*mix\b"),
-        "saturation": _ctrl(r"^master\s*saturation\s*threshold$", r"\bsaturation\b"),
+        # In FL Studio Maximus, Saturation threshold 1.0 = 0 dB (OFF); lowering increases saturation.
+        "saturation": _ctrl(r"^master\s*saturation\s*threshold$", r"\bsaturation\s*threshold\b", r"\bsaturation\b", polarity=-1),
         "stereo_width": _ctrl(r"^master\s*stereo\s*separation$", r"\bstereo\s*sep", polarity=-1),
         "highpass_hz": _ctrl(r"^low\s*cut$"),
     }),
@@ -569,12 +574,9 @@ PLUGIN_PROFILES: dict[str, dict[str, Any]] = {
                 r"^stereo\s*(?:width|spread)$",
                 r"^stereo\s*separation$",
                 r"^side\s*level$",
-                r"^in/?out\s*difference$",
-                r"^right\s*(?:into|to|->)\s*left$",
-                r"^left\s*(?:into|to|->)\s*right$",
+                r"^in\s*/?\s*out\s*difference$",
             ),
             "delay_time": _ctrl(r"^(?:stereo\s*)?delay(?:\s*time)?$"),
-            "pre_delay": _ctrl(r"^phase(?:\s*(?:offset|shift))?$", r"^pre/?post(?:\s*delay)?$"),
             "mix": _ctrl(r"^mix$", r"^dry/?wet$", r"^wet(?:\s*level)?$"),
             "output_gain": _ctrl(
                 r"^(?:post|output|main|master)\s*(?:gain|vol(?:ume)?|level)$",

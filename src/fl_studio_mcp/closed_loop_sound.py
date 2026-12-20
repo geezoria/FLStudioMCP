@@ -232,6 +232,17 @@ SOUND_TARGET_PROFILES: dict[str, dict[str, Any]] = {
         "stereo_width": 0.08,
         "spectral_peakiness": 0.14,
     },
+    "chord_stab": {
+        "mode": "absolute",
+        "description": "Punchy house/techno chord stab with instant attack, snappy transient crest, crisp upper mids, and moderate stereo width.",
+        "centroid_hz": 1750.0,
+        "attack_ms": 4.0,
+        "sub_ratio": 0.22,
+        "high_ratio": 0.32,
+        "crest_db": 12.0,
+        "stereo_width": 0.62,
+        "spectral_peakiness": 0.30,
+    },
     "brighter": {
         "mode": "relative",
         "description": "Increase spectral centroid and upper harmonic presence while trimming excess sub mud.",
@@ -361,11 +372,13 @@ SOUND_TARGET_PROFILES: dict[str, dict[str, Any]] = {
 
 _INTENT_ALIASES: dict[str, str] = {
     "pluck": "plucky_lead",
+    "pluck_lead": "plucky_lead",
     "pluck_arp": "plucky_lead",
     "fm_pluck": "plucky_lead",
     "pad_swell": "warm_pad",
     "tight_808": "sub_bass",
     "808": "sub_bass",
+    "dark_808": "sub_pure",
     "sub": "sub_bass",
     "sub_heavy": "tighter_bass",
     "punchier": "snappier",
@@ -381,7 +394,10 @@ _INTENT_ALIASES: dict[str, str] = {
     "acid": "acid_303",
     "303": "acid_303",
     "neuro": "neuro_growl",
+    "neuro_reese": "neuro_growl",
     "growl": "neuro_growl",
+    "stab": "chord_stab",
+    "house_stab": "chord_stab",
     "wobble": "wobble_sub",
     "wobble_bass": "wobble_sub",
     "sub_boom": "sub_drop",
@@ -629,14 +645,17 @@ def _measure_wav_stereo_width(path: Path, max_seconds: float = 12.0) -> float:
             data = fh.read(n_read, dtype="float64", always_2d=True)
         if data.size == 0 or data.shape[1] < 2:
             return 0.0
-        left = data[:, 0]
-        right = data[:, 1]
-        mid = 0.5 * (left + right)
-        side = 0.5 * (left - right)
-        mid_pwr = float(np_mod.mean(mid * mid))
-        side_pwr = float(np_mod.mean(side * side))
-        if mid_pwr <= 1e-12:
-            return 1.0 if side_pwr > 1e-12 else 0.0
+        with np_mod.errstate(all="ignore"):
+            left = np_mod.where(np_mod.isfinite(data[:, 0]) & (np_mod.abs(data[:, 0]) >= 1e-15), data[:, 0], 0.0)
+            right = np_mod.where(np_mod.isfinite(data[:, 1]) & (np_mod.abs(data[:, 1]) >= 1e-15), data[:, 1], 0.0)
+            mid = 0.5 * (left + right)
+            side = 0.5 * (left - right)
+            mid_pwr = float(np_mod.mean(mid * mid))
+            side_pwr = float(np_mod.mean(side * side))
+        if not math.isfinite(mid_pwr) or mid_pwr <= 1e-12:
+            return 1.0 if (math.isfinite(side_pwr) and side_pwr > 1e-12) else 0.0
+        if not math.isfinite(side_pwr) or side_pwr <= 0.0:
+            return 0.0
         return round(_clamp(math.sqrt(side_pwr / mid_pwr), 0.0, 1.0), 4)
 
     have_sf = False
@@ -724,36 +743,161 @@ def _measure_wav_stereo_width(path: Path, max_seconds: float = 12.0) -> float:
     return round(_clamp(math.sqrt(side_acc / mid_acc), 0.0, 1.0), 4)
 
 
-def _measure_wav_spectral_peakiness(path: Path, max_seconds: float = 8.0) -> float:
-    """Measure normalized resonant spectral peakiness (1 - spectral flatness) in ``[0.0, 1.0]``.
+def _median_float(vals: list[float]) -> float:
+    s = sorted(vals)
+    m = len(s)
+    if m == 0:
+        return 0.0
+    mid = m // 2
+    return s[mid] if (m & 1) else 0.5 * (s[mid - 1] + s[mid])
 
-    High values indicate strong narrowband resonant filter Q / tonal formant peaks (e.g. TB-303 acid);
-    low values indicate broadband flat or heavily smoothed spectra. Uses lazy numpy/soundfile when
-    installed, with a pure-stdlib Goertzel band-bank fallback.
+
+def _morph_close_valleys(db_vals: list[float], *, max_span: int = 6) -> list[float]:
+    """Bridge narrow inter-harmonic gaps (<= 1 octave wide) without altering resonant peaks."""
+    out = list(db_vals)
+    n = len(out)
+    for left in range(n):
+        dl = db_vals[left]
+        hi_r = min(n, left + max_span + 1)
+        for right in range(left + 2, hi_r):
+            cap = dl if dl < db_vals[right] else db_vals[right]
+            for k in range(left + 1, right):
+                if cap > out[k]:
+                    out[k] = cap
+    return out
+
+
+def _peakiness_from_octave_bands(centers: list[float], band_energies: list[float]) -> float:
+    """Compute calibrated ``[0.0, 1.0]`` resonant spectral peakiness from 1/3-octave band energies.
+
+    Evaluates local resonant prominence in dB over a symmetric moving-median envelope across
+    ``150..6000 Hz`` (ignoring pure sub fundamentals < 150 Hz and flat low-pass rolloff knees)
+    after bridging sparse inter-harmonic valleys so pitched saw/pad waveforms never saturate.
+    """
+    if not band_energies or len(centers) != len(band_energies):
+        return 0.2
+    global_max = max(band_energies)
+    if global_max <= 1e-24:
+        return 0.0
+    floor_e = global_max * 1e-5  # -50 dB noise floor relative to peak band
+    raw_db = [10.0 * math.log10(max(e, floor_e)) for e in band_energies]
+    env_db = _morph_close_valleys(raw_db, max_span=6)
+    n_b = len(centers)
+
+    # Anchor above the lowest active spectral ridge (within -24 dB of peak) so the silent cliff
+    # below a note/chord fundamental is never mistaken for filter resonance.
+    peak_thresh_db = 10.0 * math.log10(global_max) - 24.0
+    i_fund = 0
+    for idx in range(n_b):
+        if env_db[idx] >= peak_thresh_db:
+            i_fund = idx
+            while i_fund + 1 < n_b and env_db[i_fund + 1] > env_db[i_fund] + 0.5:
+                i_fund += 1
+            break
+
+    best_prom = 0.0
+    floor_db = 10.0 * math.log10(floor_e)
+    for i, c in enumerate(centers):
+        if not (150.0 <= c <= 6000.0):
+            continue
+        if band_energies[i] < global_max * 3e-4:
+            continue
+        if i <= i_fund + 1:
+            # At the lowest active fundamental: only score genuine narrowband resonance
+            # (steep drop on BOTH flanks within +/- 1/2 octave).
+            l_nb = env_db[i - 3] if i >= 3 else floor_db
+            r_nb = env_db[i + 3] if i + 3 < n_b else env_db[i]
+            both_drop = min(env_db[i] - l_nb, env_db[i] - r_nb)
+            prom = max(0.0, both_drop - 14.0) * 0.65
+        else:
+            # Strictly symmetric 1/3-octave moving median (stride 2 on 1/6-oct grid -> 5..7 bands):
+            # guaranteed 0.0 dB prominence on any monotonic low-pass rolloff!
+            half_k = min(3, (i - i_fund) // 2, (n_b - 1 - i) // 2)
+            if half_k >= 1:
+                med_idxs = [i + 2 * d for d in range(-half_k, half_k + 1)]
+                local_med = _median_float([env_db[j] for j in med_idxs])
+                med_prom = max(0.0, env_db[i] - local_med)
+            else:
+                med_prom = 0.0
+
+            # Symmetric flank chord excess gated on non-downhill left flank so flat Q=0.707
+            # Butterworth knees read low while resonant Q=2..12 peaks scale smoothly.
+            l_lo = max(i_fund, i - 6)
+            l_hi = max(l_lo + 1, i - 2)
+            r_lo = min(n_b - 1, i + 3)
+            r_hi = min(n_b, i + 7)
+            left_med = _median_float(env_db[l_lo:l_hi])
+            right_med = _median_float(env_db[r_lo:r_hi]) if r_lo < r_hi else env_db[i]
+            left_lift = max(0.0, env_db[i] - (left_med - 1.5))
+            raw_chord = max(0.0, (env_db[i] - 0.5 * (left_med + right_med)) - 2.0)
+            chord_prom = min(raw_chord, 2.0 * left_lift)
+            prom = 0.50 * med_prom + 0.50 * chord_prom
+        if prom > best_prom:
+            best_prom = prom
+
+    if best_prom <= 0.0:
+        return 0.0
+    return round(_clamp(best_prom / (best_prom + 2.4), 0.0, 1.0), 4)
+
+
+def _measure_wav_spectral_peakiness(path: Path, max_seconds: float = 8.0) -> float:
+    """Measure normalized resonant spectral peakiness in ``[0.0, 1.0]`` via 1/3-octave prominence.
+
+    Averages FFT bin power inside 1/3-octave smoothed bands across ``80..9000 Hz`` (anchored with
+    sub context below 80 Hz) and measures local resonant prominence in dB above the moving-median
+    spectral envelope across ``150..6000 Hz``. High values indicate strong narrowband resonant
+    filter Q / formant peaks (e.g. TB-303 acid); flat Butterworth pads, saws, noise, and pure sub
+    sines (< 150 Hz) score low without saturating. Uses lazy numpy/soundfile with subnormal
+    flushing and ``np.errstate`` guards, plus a pure-stdlib Goertzel fallback.
     """
     def _peakiness_from_mono(mono: Any, sr: int, np_mod: Any) -> float:
-        n = int(mono.shape[0])
-        if n < 256 or sr <= 0:
-            return 0.2
-        win_n = min(4096, 1 << (n.bit_length() - 1))
-        if win_n < 256:
-            return 0.2
-        start = max(0, (n - win_n) // 4)
-        seg = mono[start : start + win_n]
-        window = np_mod.hanning(win_n)
-        spec = np_mod.abs(np_mod.fft.rfft(seg * window)) ** 2
-        freqs = np_mod.fft.rfftfreq(win_n, d=1.0 / float(sr))
-        mask = (freqs >= 80.0) & (freqs <= min(9000.0, sr * 0.45))
-        band = spec[mask]
-        if band.size < 8:
-            return 0.2
-        mean_pwr = float(np_mod.mean(band))
-        if mean_pwr <= 1e-18:
-            return 0.0
-        eps = mean_pwr * 1e-6 + 1e-18
-        geom = float(math.exp(float(np_mod.mean(np_mod.log(band + eps)))))
-        flatness = _clamp(geom / (mean_pwr + eps), 0.0, 1.0)
-        return round(_clamp(1.0 - flatness, 0.0, 1.0), 4)
+        with np_mod.errstate(all="ignore"):
+            arr = np_mod.asarray(mono, dtype=np_mod.float64)
+            n = int(arr.shape[0])
+            if n < 256 or sr <= 0:
+                return 0.2
+            win_n = min(4096, 1 << (n.bit_length() - 1))
+            if win_n < 256:
+                return 0.2
+            arr = np_mod.where(np_mod.isfinite(arr), arr, 0.0)
+            arr = np_mod.where(np_mod.abs(arr) < 1e-15, 0.0, arr)
+
+            hop = max(1, win_n // 2)
+            window = np_mod.hanning(win_n)
+            acc = np_mod.zeros(win_n // 2 + 1, dtype=np_mod.float64)
+            cnt = 0
+            start0 = min(max(0, (n - win_n) // 8), max(0, n - win_n))
+            for s in range(start0, n - win_n + 1, hop):
+                seg = arr[s : s + win_n]
+                frame_spec = np_mod.abs(np_mod.fft.rfft(seg * window)) ** 2
+                frame_spec = np_mod.where(
+                    np_mod.isfinite(frame_spec) & (frame_spec >= 1e-30),
+                    frame_spec,
+                    0.0,
+                )
+                acc += frame_spec
+                cnt += 1
+                if cnt >= 16:
+                    break
+            if cnt == 0:
+                return 0.0
+            spec = acc / float(cnt)
+            freqs = np_mod.fft.rfftfreq(win_n, d=1.0 / float(sr))
+
+            hi_limit = min(9000.0, sr * 0.45)
+            step_ratio = 2.0 ** (1.0 / 6.0)
+            half_band = 2.0 ** (1.0 / 6.0)
+            centers: list[float] = []
+            band_e: list[float] = []
+            fc = 40.0
+            while fc <= hi_limit:
+                mask = (freqs >= fc / half_band) & (freqs <= fc * half_band)
+                if bool(np_mod.any(mask)):
+                    val = float(np_mod.mean(spec[mask]))
+                    centers.append(fc)
+                    band_e.append(val if math.isfinite(val) and val >= 1e-30 else 0.0)
+                fc *= step_ratio
+        return _peakiness_from_octave_bands(centers, band_e)
 
     have_sf = False
     np_mod: Any = None
@@ -775,7 +919,8 @@ def _measure_wav_spectral_peakiness(path: Path, max_seconds: float = 8.0) -> flo
                 data = fh.read(n_read, dtype="float64", always_2d=True)
                 sr = int(fh.samplerate)
             if data.size > 0:
-                mono = np_mod.mean(data, axis=1)
+                with np_mod.errstate(all="ignore"):
+                    mono = np_mod.mean(data, axis=1)
                 return _peakiness_from_mono(mono, sr, np_mod)
         except Exception:
             pass
@@ -789,12 +934,13 @@ def _measure_wav_spectral_peakiness(path: Path, max_seconds: float = 8.0) -> flo
                     data = fh.read(n_read, dtype="float64", always_2d=True)
                     sr = int(fh.samplerate)
                 if data.size > 0:
-                    mono = np_mod.mean(data, axis=1)
+                    with np_mod.errstate(all="ignore"):
+                        mono = np_mod.mean(data, axis=1)
                     return _peakiness_from_mono(mono, sr, np_mod)
         except Exception:
             pass
 
-    # Pure-stdlib PCM WAV Goertzel band-bank fallback (zero numpy dependency).
+    # Pure-stdlib PCM WAV 1/3-octave Goertzel band-bank fallback (zero numpy dependency).
     try:
         with wave.open(str(path), "rb") as wf:
             ch = wf.getnchannels()
@@ -811,10 +957,11 @@ def _measure_wav_spectral_peakiness(path: Path, max_seconds: float = 8.0) -> flo
     frame_count = len(raw) // frame_bytes if frame_bytes > 0 else 0
     if frame_count < 128:
         return 0.2
-    win_frames = min(1024, frame_count)
+    win_frames = min(2048, frame_count)
     offset_f = max(0, (frame_count - win_frames) // 4)
     samples: list[float] = []
-    for i in range(offset_f, offset_f + win_frames):
+    denom_w = float(max(1, win_frames - 1))
+    for k_idx, i in enumerate(range(offset_f, offset_f + win_frames)):
         off = i * frame_bytes
         if sw == 2:
             v = struct.unpack_from("<h", raw, off)[0] / 32768.0
@@ -828,34 +975,40 @@ def _measure_wav_spectral_peakiness(path: Path, max_seconds: float = 8.0) -> flo
             v = val / 8388608.0
         else:
             v = struct.unpack_from("<i", raw, off)[0] / 2147483648.0
-        samples.append(v)
+        hann = 0.5 * (1.0 - math.cos(2.0 * math.pi * k_idx / denom_w))
+        samples.append(v * hann)
 
-    hi_hz = min(8000.0, sr * 0.44)
-    lo_hz = 100.0
-    n_bands = 20
-    powers: list[float] = []
+    hi_hz = min(9000.0, sr * 0.44)
+    step_ratio = 2.0 ** (1.0 / 6.0)
+    sub_offsets = (2.0 ** (-1.0 / 9.0), 1.0, 2.0 ** (1.0 / 9.0))
     n_s = len(samples)
-    for b_idx in range(n_bands):
-        frac = b_idx / float(n_bands - 1)
-        freq = lo_hz * ((hi_hz / lo_hz) ** frac)
-        omega = 2.0 * math.pi * freq / float(sr)
-        coeff = 2.0 * math.cos(omega)
-        s0 = 0.0
-        s1 = 0.0
-        s2 = 0.0
-        for x in samples:
-            s0 = x + coeff * s1 - s2
-            s2 = s1
-            s1 = s0
-        pwr = max(0.0, s1 * s1 + s2 * s2 - coeff * s1 * s2) / float(n_s * n_s)
-        powers.append(pwr)
-    mean_p = sum(powers) / float(len(powers))
-    if mean_p <= 1e-18:
-        return 0.0
-    eps = mean_p * 1e-6 + 1e-18
-    geom = math.exp(sum(math.log(p + eps) for p in powers) / float(len(powers)))
-    flatness = _clamp(geom / (mean_p + eps), 0.0, 1.0)
-    return round(_clamp(1.0 - flatness, 0.0, 1.0), 4)
+    inv_n2 = 1.0 / float(n_s * n_s)
+    centers_std: list[float] = []
+    band_e_std: list[float] = []
+    fc = 40.0
+    while fc <= hi_hz:
+        pwr_acc = 0.0
+        probes = 0
+        for mult in sub_offsets:
+            freq = fc * mult
+            if freq >= sr * 0.45:
+                continue
+            omega = 2.0 * math.pi * freq / float(sr)
+            coeff = 2.0 * math.cos(omega)
+            s1 = 0.0
+            s2 = 0.0
+            for x in samples:
+                s0 = x + coeff * s1 - s2
+                s2 = s1
+                s1 = s0
+            pwr = max(0.0, s1 * s1 + s2 * s2 - coeff * s1 * s2) * inv_n2
+            pwr_acc += pwr
+            probes += 1
+        if probes > 0:
+            centers_std.append(fc)
+            band_e_std.append(pwr_acc / float(probes))
+        fc *= step_ratio
+    return _peakiness_from_octave_bands(centers_std, band_e_std)
 
 
 def extract_audio_timbre_features(path: str | Path) -> dict[str, Any]:
@@ -933,7 +1086,7 @@ def resolve_sound_target(
     """Resolve an acoustic target from a reference WAV, named intent, or explicit features.
 
     Supports:
-      - ``reference_path``: extracts 6-D timbre features from a reference audio file
+      - ``reference_path``: extracts 7-D timbre features from a reference audio file
         (validated via ``path_guard.guard_path(..., mode="read")``).
       - ``intent``: resolves one of ``SOUND_TARGET_PROFILES`` (or alias). For relative
         intents (``brighter``, ``darker``, ``snappier``, ``wider``, ``tighter_bass``),

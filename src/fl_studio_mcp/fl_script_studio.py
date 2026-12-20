@@ -1019,8 +1019,8 @@ def apply(form):
     if count == 0:
         return
     notes = [flp.score.getNote(i) for i in range(count)]
-    t_min = min(n.time for n in notes)
-    t_max = max(n.time for n in notes)
+    t_min = min([n.time for n in notes])
+    t_max = max([n.time for n in notes])
     span = max(1, t_max - t_min)
     _ppq, _beat_ticks, bar_ticks = _score_meter_ticks()
 
@@ -1626,10 +1626,10 @@ def apply(form):
             else:
                 groups[-1][1].append(n)
         for _start, members in groups:
-            span_start = min(int(m.time) for m in members)
-            span_end = max(int(m.time) + max(1, int(m.length)) for m in members)
+            span_start = min([int(m.time) for m in members])
+            span_end = max([int(m.time) + max(1, int(m.length)) for m in members])
             tones = [int(m.number) for m in members]
-            avg_vel = sum(float(m.velocity) for m in members) / float(len(members))
+            avg_vel = sum([float(m.velocity) for m in members]) / float(len(members))
             chords.append((span_start, span_end, tones, avg_vel))
 
     flp.score.clearNotes()
@@ -2086,6 +2086,15 @@ def _is_controller_vfx_script(code: str) -> bool:
     return "addOutputController" in code or "setOutputController" in code
 
 
+def _default_vfx_sim_ticks(code: str, *, template_id: str | None = None) -> int:
+    """Choose a realistic default offline simulation horizon for a Patcher VFX script."""
+    if _is_controller_vfx_script(code):
+        return 384
+    if template_id == "vfx_euclidean_arp" or (".PPQ" in code and ".ticks" in code):
+        return 192
+    return 16
+
+
 def generate_fl_script(
     template_id: str,
     *,
@@ -2130,7 +2139,7 @@ def generate_fl_script(
         "code": code,
     }
     if spec["kind"] == "vfx":
-        out["recommended_sim_ticks"] = 384 if _is_controller_vfx_script(code) else 16
+        out["recommended_sim_ticks"] = _default_vfx_sim_ticks(code, template_id=template_id)
     return out
 
 
@@ -2158,13 +2167,19 @@ def _is_forbidden_name(name: str) -> bool:
     return name.startswith("__")
 
 
-_FORBIDDEN_ASYNC_GEN_NODES: tuple[type[ast.AST], ...] = (
-    ast.Yield,
-    ast.YieldFrom,
-    ast.AsyncFunctionDef,
-    ast.Await,
-    ast.AsyncFor,
-    ast.AsyncWith,
+_FORBIDDEN_ASYNC_GEN_NODES: tuple[type[ast.AST], ...] = tuple(
+    cls
+    for cls in (
+        ast.Yield,
+        ast.YieldFrom,
+        ast.GeneratorExp,
+        ast.AsyncFunctionDef,
+        ast.Await,
+        ast.AsyncFor,
+        ast.AsyncWith,
+        getattr(ast, "TypeAlias", None),
+    )
+    if cls is not None
 )
 
 _MATCH_NODES: tuple[type[ast.AST], ...] = tuple(
@@ -2271,11 +2286,19 @@ def validate_fl_script(
             if _is_forbidden_name(node.name):
                 errors.append(f"Line {node.lineno}: Defining forbidden function name {node.name!r} is not allowed.")
         elif isinstance(node, ast.ClassDef):
-            if _is_forbidden_name(node.name):
-                errors.append(f"Line {node.lineno}: Defining forbidden class name {node.name!r} is not allowed.")
-            for kw in node.keywords:
-                if kw.arg == "metaclass":
-                    errors.append(f"Line {node.lineno}: Custom metaclasses are forbidden in FL script sandbox.")
+            if node.name.startswith("_") or _is_forbidden_name(node.name):
+                errors.append(
+                    f"Line {node.lineno}: Defining private or forbidden class name {node.name!r} is not allowed."
+                )
+            if node.keywords:
+                errors.append(
+                    f"Line {node.lineno}: Class keyword arguments and custom metaclasses are forbidden in FL script sandbox."
+                )
+        elif isinstance(node, ast.ExceptHandler):
+            if node.name and _is_forbidden_name(node.name):
+                errors.append(
+                    f"Line {node.lineno}: Forbidden exception target name {node.name!r} is not allowed."
+                )
         elif isinstance(node, ast.arg):
             if _is_forbidden_name(node.arg):
                 errors.append(f"Line {lineno}: Forbidden parameter name {node.arg!r}.")
@@ -3879,7 +3902,7 @@ def simulate_vfx_script(
             "controllers": {},
         }
 
-    eff_ticks = (384 if _is_controller_vfx_script(code) else 16) if ticks is None else ticks
+    eff_ticks = _default_vfx_sim_ticks(code) if ticks is None else ticks
     if isinstance(eff_ticks, bool) or not isinstance(eff_ticks, int) or not (1 <= eff_ticks <= 2048):
         raise ValueError(f"ticks must be an integer 1..2048, got {eff_ticks!r}")
     if form_values is not None and not isinstance(form_values, dict):
@@ -3974,6 +3997,9 @@ def _encode_fl_varint(n: int) -> bytes:
     return bytes(out)
 
 
+_MAX_VFX_FST_BYTES = 2 * 1024 * 1024  # 2 MiB hard bound for .fst binary parsing
+
+
 def build_vfx_fst_bytes(code: str) -> bytes:
     """Encode Python source into a real, loadable FL Studio 2026 VFX Script ``.fst`` preset.
 
@@ -3984,6 +4010,10 @@ def build_vfx_fst_bytes(code: str) -> bytes:
     """
     if not isinstance(code, str) or not code.strip():
         raise ValueError("VFX script source must be a non-empty string")
+    if len(code) > _MAX_SCRIPT_CHARS:
+        raise ValueError(f"VFX script source exceeds maximum allowed size ({_MAX_SCRIPT_CHARS} chars)")
+    if "\x00" in code:
+        raise ValueError("VFX script source must not contain NUL bytes")
     normalized = code.replace("\r\n", "\n").replace("\r", "\n")
     encoded_src = normalized.replace("\n", "<linebreak>")
     ini_bytes = b"\xef\xbb\xbf" + f"[Script]\r\nSource={encoded_src}\r\n\r\n".encode("utf-8")
@@ -3996,6 +4026,10 @@ def extract_vfx_fst_source(data: bytes) -> str:
     """Extract Python source code from an FL Studio 2026 VFX Script ``.fst`` binary preset."""
     if not isinstance(data, (bytes, bytearray)) or len(data) < 22 or not data.startswith(b"FLhd"):
         raise ValueError("Not a valid FL Studio .fst file (missing FLhd header)")
+    if len(data) > _MAX_VFX_FST_BYTES:
+        raise ValueError(
+            f"VFX Script .fst file exceeds maximum allowed size ({_MAX_VFX_FST_BYTES} bytes)"
+        )
     dt_pos = data.find(b"FLdt", 14)
     if dt_pos < 0 or dt_pos + 8 > len(data):
         raise ValueError("Not a valid FL Studio .fst file (missing FLdt chunk)")
@@ -4003,31 +4037,68 @@ def extract_vfx_fst_source(data: bytes) -> str:
     pos = dt_pos + 8
     end = min(len(data), pos + dt_len)
     ini_payload: bytes | None = None
+    plugin_name: str | None = None
     while pos < end:
         ev = data[pos]
         pos += 1
         if ev < 64:
+            if pos + 1 > end:
+                raise ValueError("VFX Script .fst truncated 1-byte event")
             pos += 1
         elif ev < 128:
+            if pos + 2 > end:
+                raise ValueError("VFX Script .fst truncated 2-byte event")
             pos += 2
         elif ev < 192:
+            if pos + 4 > end:
+                raise ValueError("VFX Script .fst truncated 4-byte event")
             pos += 4
         else:
             n = 0
             shift = 0
+            terminated = False
             while pos < end:
+                if shift > 28:
+                    raise ValueError("VFX Script .fst LEB128 varint exceeds 32-bit length bound")
                 b = data[pos]
                 pos += 1
                 n |= (b & 0x7F) << shift
-                shift += 7
                 if not (b & 0x80):
+                    terminated = True
                     break
+                shift += 7
+            if not terminated:
+                raise ValueError("VFX Script .fst contains an unterminated LEB128 varint")
+            if pos + n > end:
+                raise ValueError(
+                    f"VFX Script .fst event 0x{ev:02X} payload length ({n} bytes) exceeds FLdt chunk bounds"
+                )
             payload = data[pos : pos + n]
             pos += n
-            if ev == 0xD5 and len(payload) >= 4:
+            if ev == 0xC9:
+                if len(payload) % 2 == 0 and b"\x00" in payload:
+                    decoded_name = bytes(payload).decode("utf-16-le", errors="replace").rstrip("\x00")
+                else:
+                    decoded_name = bytes(payload).decode("utf-8", errors="replace").rstrip("\x00")
+                plugin_name = decoded_name
+                if plugin_name != "VFX Script":
+                    raise ValueError(
+                        f"Refusing non-VFX Script .fst preset (plugin name {plugin_name!r}, expected 'VFX Script')"
+                    )
+            elif ev == 0xD5:
+                if len(payload) < 4:
+                    raise ValueError("VFX Script .fst 0xD5 plugin state payload is truncated (< 4 bytes)")
                 inner_len = struct.unpack_from("<I", payload, 0)[0]
-                ini_payload = bytes(payload[4 : 4 + inner_len])
-                break
+                if 4 + inner_len > len(payload):
+                    raise ValueError(
+                        f"VFX Script .fst inner payload length ({inner_len} bytes) exceeds 0xD5 payload ({len(payload) - 4} bytes)"
+                    )
+                if ini_payload is None:
+                    ini_payload = bytes(payload[4 : 4 + inner_len])
+    if plugin_name is not None and plugin_name != "VFX Script":
+        raise ValueError(
+            f"Refusing non-VFX Script .fst preset (plugin name {plugin_name!r}, expected 'VFX Script')"
+        )
     if ini_payload is None:
         raise ValueError("VFX Script .fst preset contains no 0xD5 plugin state payload")
     text = ini_payload.decode("utf-8-sig", errors="replace")

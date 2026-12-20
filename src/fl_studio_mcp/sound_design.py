@@ -16,9 +16,9 @@ import random
 import re
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
-from . import paths
+from . import path_guard, paths
 
 # ---------------------------------------------------------------------------
 # Canonical 24-control synth/FX ontology + prioritized matching rules
@@ -266,11 +266,62 @@ def _patch_store_dir() -> Path:
     return paths.user_data_dir() / "fLMCP" / "patches"
 
 
+_WIN_RESERVED_PATCH_STEMS: frozenset[str] = frozenset({
+    "con", "prn", "aux", "nul",
+    *(f"com{i}" for i in range(1, 10)),
+    *(f"lpt{i}" for i in range(1, 10)),
+})
+
+
 def _sanitize_patch_name(name: str) -> str:
-    clean = re.sub(r"[^a-zA-Z0-9._-]+", "_", name.strip()).strip("._-")
-    if not clean:
+    if not isinstance(name, str):
+        raise ValueError("Patch snapshot name must be a string")
+    raw = name.strip()
+    if not raw:
         raise ValueError("Patch snapshot name must contain at least one letter or digit")
+    if "/" in raw or "\\" in raw or ".." in raw or "\x00" in raw:
+        raise ValueError(
+            f"Patch snapshot name must not contain path separators or traversal sequences: {name!r}"
+        )
+    if any(ord(ch) < 0x20 for ch in raw):
+        raise ValueError(f"Patch snapshot name contains invalid control characters: {name!r}")
+    clean = re.sub(r"[^a-zA-Z0-9._-]+", "_", raw).strip("._-")
+    if not clean or ".." in clean:
+        raise ValueError("Patch snapshot name must contain at least one letter or digit")
+    if clean.split(".", 1)[0].casefold() in _WIN_RESERVED_PATCH_STEMS:
+        raise ValueError(f"Patch snapshot name {name!r} conflicts with a reserved OS device name")
     return clean[:80]
+
+
+def _resolve_confined_patch_path(
+    name: str,
+    *,
+    mode: Literal["read", "write"],
+) -> tuple[str, Path]:
+    """Sanitize snapshot `name` and confine `<safe>.json` strictly inside `_patch_store_dir()`."""
+    safe = _sanitize_patch_name(name)
+    store_raw = _patch_store_dir()
+    guarded_store = path_guard.guard_path(
+        store_raw,
+        mode=mode,
+        purpose="patch snapshot directory",
+        allow_missing=True,
+    )
+    base_norm = os.path.normpath(str(guarded_store))
+    prefix = base_norm if base_norm.endswith(os.sep) else base_norm + os.sep
+    candidate = os.path.normpath(os.path.join(base_norm, f"{safe}.json"))
+    if not candidate.startswith(prefix):
+        raise ValueError(f"Patch snapshot path escapes store directory {base_norm!r}")
+    guarded = path_guard.guard_path(
+        candidate,
+        mode=mode,
+        purpose="patch snapshot",
+        allow_missing=True,
+    )
+    resolved_norm = os.path.normpath(str(guarded))
+    if not resolved_norm.startswith(prefix):
+        raise ValueError(f"Resolved patch snapshot path escapes store directory {base_norm!r}")
+    return safe, Path(resolved_norm)
 
 
 def classify_parameters(params: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -582,7 +633,7 @@ def save_patch_snapshot(
     extra_params: dict[int | str, float] | None = None,
 ) -> dict[str, Any]:
     """Save a plugin's current parameter vector to a named JSON patch snapshot."""
-    safe = _sanitize_patch_name(name)
+    safe, path = _resolve_confined_patch_path(name, mode="write")
     mapped = map_plugin_controls(client, index=index, slot=slot, location=location)
     if mapped_only:
         params = {str(info["idx"]): float(info["value"]) for info in mapped["controls"].values()}
@@ -614,8 +665,6 @@ def save_patch_snapshot(
         "controls": mapped["controls"],
         "params": params,
     }
-    store = _patch_store_dir()
-    path = store / f"{safe}.json"
     _atomic_write_json(path, payload)
     return {
         "ok": True,
@@ -628,22 +677,32 @@ def save_patch_snapshot(
 
 
 def load_patch_snapshot(name: str) -> dict[str, Any]:
-    safe = _sanitize_patch_name(name)
-    path = _patch_store_dir() / f"{safe}.json"
+    safe, path = _resolve_confined_patch_path(name, mode="read")
     if not path.is_file():
         raise ValueError(f"Patch snapshot {safe!r} not found")
     return json.loads(path.read_text(encoding="utf-8"))
 
 
 def list_patch_snapshots(plugin: str | None = None) -> dict[str, Any]:
-    store = _patch_store_dir()
-    if not store.is_dir():
+    store_raw = _patch_store_dir()
+    guarded_store = path_guard.guard_path(
+        store_raw,
+        mode="read",
+        purpose="patch snapshot directory",
+        allow_missing=True,
+    )
+    if not guarded_store.is_dir():
         return {"ok": True, "count": 0, "snapshots": []}
+    base_norm = os.path.normpath(str(guarded_store))
+    prefix = base_norm if base_norm.endswith(os.sep) else base_norm + os.sep
     needle = (plugin or "").strip().casefold()
     rows: list[dict[str, Any]] = []
-    for p in sorted(store.glob("*.json")):
+    for p in sorted(guarded_store.glob("*.json")):
         try:
-            d = json.loads(p.read_text(encoding="utf-8"))
+            resolved_norm = os.path.normpath(str(p.resolve(strict=False)))
+            if not resolved_norm.startswith(prefix):
+                continue
+            d = json.loads(Path(resolved_norm).read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
         pname = str(d.get("plugin") or "")
@@ -788,6 +847,10 @@ def audition_channel_sound(
             stereo_width = closed_loop_sound._measure_wav_stereo_width(wav)
         except Exception:
             stereo_width = 0.0
+        try:
+            spectral_peakiness = closed_loop_sound._measure_wav_spectral_peakiness(wav)
+        except Exception:
+            spectral_peakiness = 0.25
         return {
             "ok": True,
             "silent": bool(cap.get("silent_capture")),
@@ -798,6 +861,7 @@ def audition_channel_sound(
             "rms_dbfs": feat["rms_dbfs"],
             "attack_ms": feat["attack_ms"],
             "stereo_width": stereo_width,
+            "spectral_peakiness": spectral_peakiness,
         }
     finally:
         if cap.get("temporary"):
