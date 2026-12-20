@@ -1228,7 +1228,7 @@ def score_timbral_distance(
 
     if not isinstance(measured, Mapping) or measured.get("silent") is True or measured.get("ok") is False:
         return {
-            "distance": float("inf"),
+            "distance": None,
             "valid": False,
             "per_metric_error": {},
             "worst_metric": None,
@@ -1249,7 +1249,7 @@ def score_timbral_distance(
         raw_m = measured[k]
         if not _is_finite_number(raw_m):
             return {
-                "distance": float("inf"),
+                "distance": None,
                 "valid": False,
                 "per_metric_error": {},
                 "worst_metric": k,
@@ -1279,7 +1279,7 @@ def score_timbral_distance(
 
     if total_w <= 0.0 or not per_metric:
         return {
-            "distance": float("inf"),
+            "distance": None,
             "valid": False,
             "per_metric_error": {},
             "worst_metric": None,

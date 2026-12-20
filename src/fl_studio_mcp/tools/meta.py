@@ -1451,7 +1451,8 @@ def register(
             take_id, call_bridge=bridge, discard_others=discard_others, flp_path=flp_path,
         )
         bridge_errors = list(result.get("bridge_errors") or [])
-        fl_applied = bool(result.get("applied")) and not bridge_errors
+        ownership_mismatch = bool(result.get("ownership_mismatch"))
+        fl_applied = bool(result.get("applied")) and not bridge_errors and not ownership_mismatch
         out: dict[str, Any] = {
             **result,
             "ok": True,
@@ -1477,6 +1478,13 @@ def register(
             out["hint"] = (
                 f"Committed kept take to '{Path(flp_path).name}' as Pattern {fc['pattern_index']} "
                 f"(version {fc.get('version_id')}). Reopen or reload the project in FL Studio to audition."
+            )
+        elif ownership_mismatch:
+            out["hint"] = (
+                "The take is resolved in the takes store, but live FL Studio patterns/plugins were NOT "
+                "cleared or modified because this persisted take's project ownership could not be verified "
+                "against the currently open FL Studio project. Open the matching project (or inspect "
+                "patterns manually) before clearing patterns."
             )
         elif bridge is None:
             if not bridge_errors:
@@ -1510,14 +1518,21 @@ def register(
         bridge = _live_bridge()
         result = variations.get_takes_store().discard_take(take_id, call_bridge=bridge)
         bridge_errors = list(result.get("bridge_errors") or [])
-        fl_applied = (result.get("cleared_pattern") is not None) and not bridge_errors
+        ownership_mismatch = bool(result.get("ownership_mismatch"))
+        fl_applied = (result.get("cleared_pattern") is not None) and not bridge_errors and not ownership_mismatch
         out: dict[str, Any] = {
             **result,
             "ok": True,
             "fl_applied": fl_applied,
             "bridge_errors": bridge_errors,
         }
-        if bridge is None:
+        if ownership_mismatch:
+            out["hint"] = (
+                "The take is marked discarded in the takes store, but its live FL Studio pattern was NOT "
+                "cleared because this persisted take's project ownership could not be verified against "
+                "the currently open FL Studio project."
+            )
+        elif bridge is None:
             if not bridge_errors:
                 bridge_errors.append("FL Studio bridge offline")
                 out["bridge_errors"] = bridge_errors

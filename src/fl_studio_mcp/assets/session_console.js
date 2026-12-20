@@ -347,10 +347,10 @@
   function applyConsoleState(data, fullReplace) {
     if (!data || typeof data !== "object" || Array.isArray(data)) return;
     var keys = ["project", "bridge", "transport", "versions", "energy", "meters", "morph", "journal",
-                "ab_audio", "takes", "jobs", "sync", "mixer_tracks", "reference_match",
+                "ab_audio", "takes", "jobs", "sync", "mixer_tracks", "mixer_tracks_total", "reference_match",
                 "delivery_compliance", "health"];
     var optionalKeys = ["ab_audio", "takes", "energy", "meters", "morph", "jobs", "sync", "transport",
-                        "mixer_tracks", "reference_match", "delivery_compliance", "health"];
+                        "mixer_tracks", "mixer_tracks_total", "reference_match", "delivery_compliance", "health"];
     keys.forEach(function (k) { if (k in data) state[k] = data[k]; });
     if (fullReplace) {
       optionalKeys.forEach(function (k) { if (!(k in data)) delete state[k]; });
@@ -1701,7 +1701,7 @@
     var tracks = rawTracks.filter(function (t) {
       return t && typeof t === "object" && num(t.index) != null && t.index >= 0 && t.index <= 500;
     }).slice(0, 17);
-    var sig = safeSig({ t: tracks, o: offline, b: !!busy });
+    var sig = safeSig({ t: tracks, n: state.mixer_tracks_total, o: offline, b: !!busy });
     if (sig !== null && sig === sectionSigs.mixer) return;
     sectionSigs.mixer = sig;
     var focusedKey = document.activeElement && document.activeElement.dataset && document.activeElement.dataset.mixerKey;
@@ -1719,7 +1719,14 @@
     hint.hidden = true;
     if (countBadge) {
       countBadge.hidden = false;
-      text(countBadge, tracks.length + (tracks.length === 1 ? " track" : " tracks"));
+      var totalTracks = num(state.mixer_tracks_total);
+      if (totalTracks != null && totalTracks > tracks.length) {
+        text(countBadge, tracks.length + " of " + Math.floor(totalTracks));
+        countBadge.title = Math.floor(totalTracks) + " mixer tracks in total; the console shows the first " + tracks.length + ".";
+      } else {
+        text(countBadge, tracks.length + (tracks.length === 1 ? " track" : " tracks"));
+        countBadge.removeAttribute("title");
+      }
     }
     tracks.forEach(function (tr) {
       var idx = Math.floor(tr.index);

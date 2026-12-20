@@ -103,7 +103,7 @@ def _plausible(notes: list[dict[str, Any]], legacy: bool) -> bool:
 
 
 def decode_score_notes(raw: bytes, *, fl_version: str | None = None, ppq: int = 96,
-                       beats_per_bar: float = 4.0) -> tuple[str, list[dict[str, Any]]]:
+                       beats_per_bar: float = 4.0, require_modern: bool = False) -> tuple[str, list[dict[str, Any]]]:
     """Decode an event-224 payload. Returns `(record_layout, notes)`, layout `"24"` or `"20"`."""
     if isinstance(ppq, bool) or not isinstance(ppq, int) or ppq <= 0:
         raise ValueError(f"ppq must be a positive integer, got {ppq!r}")
@@ -114,9 +114,28 @@ def decode_score_notes(raw: bytes, *, fl_version: str | None = None, ppq: int = 
     if not raw:
         return "24", []
     fits24, fits20 = len(raw) % 24 == 0, len(raw) % 20 == 0
+    version = _version_tuple(fl_version)
+    is_modern_evidence = require_modern or (bool(version) and version >= _LEGACY_VERSION_LIMIT)
+    if is_modern_evidence:
+        if not fits24:
+            ver_label = f"FL {fl_version}" if fl_version else "modern FL header"
+            raise ValueError(
+                f"Corrupt modern score ({ver_label}): note payload of {len(raw)} bytes is not a multiple of 24 "
+                "(refusing legacy 20-byte fallback)"
+            )
+        if len(raw) // 24 > _MAX_NOTES:
+            raise ValueError("Score exceeds the 100000-note limit")
+        notes = _decode_modern(raw, ppq, bpb)
+        if not _plausible(notes, False):
+            ver_label = f"FL {fl_version}" if fl_version else "modern FL header"
+            raise ValueError(
+                f"Corrupt modern score ({ver_label}): 24-byte note records failed validation "
+                "(refusing legacy 20-byte fallback)"
+            )
+        return "24", notes
+
     if not (fits24 or fits20):
         raise ValueError(f"Score note payload of {len(raw)} bytes matches neither the 24- nor the 20-byte layout")
-    version = _version_tuple(fl_version)
     prefer_legacy = fits20 and (not fits24 or (bool(version) and version < _LEGACY_VERSION_LIMIT))
     order = (True, False) if prefer_legacy else (False, True)
     exceeded_limit = False
@@ -161,7 +180,14 @@ def _parse_fsc_bytes(data: bytes, *, beats_per_bar: float = 4.0) -> dict[str, An
             raw_notes += bytes(payload)
         elif key < 192:
             extra[str(key)] = int.from_bytes(payload, "little")
-    layout, notes = decode_score_notes(raw_notes, fl_version=fl_version, ppq=ppq, beats_per_bar=beats_per_bar)
+    has_modern_header_events = any(k in extra for k in ("159", "28", "37"))
+    layout, notes = decode_score_notes(
+        raw_notes,
+        fl_version=fl_version,
+        ppq=ppq,
+        beats_per_bar=beats_per_bar,
+        require_modern=(fl_version is None and has_modern_header_events),
+    )
     return {
         "ok": True,
         "format": fmt,

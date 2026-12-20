@@ -172,29 +172,35 @@ def detect_stem_capabilities() -> dict[str, Any]:
 
 
 def _read_stereo_audio(path: Path) -> tuple[Any, int]:
-    """Read mono/stereo audio (including FL Studio Ogg-in-WAV) as float32 `(frames, 2)`."""
+    """Read mono/stereo/multichannel audio (including FL Studio Ogg-in-WAV) as float32 `(frames, 2)`."""
     import numpy as np
     import soundfile as sf
 
+    from .loudness import downmix_to_stereo
+
+    if path.is_file() and path.stat().st_size == 0:
+        raise ValueError(f"Audio file is empty: {path}")
+
     try:
         data, sr = sf.read(str(path), dtype="float32", always_2d=True)
-    except Exception:
+    except sf.LibsndfileError as exc:
         # Handle FL Studio Ogg-in-WAV (0x674F / 0x6750) containers transparently.
         from .sample_library import _extract_embedded_ogg
 
         ogg = _extract_embedded_ogg(path)
         if ogg is None:
-            raise
-        data, sr = sf.read(io.BytesIO(ogg), dtype="float32", always_2d=True)
+            raise ValueError(f"Could not decode audio file '{path}': {exc}") from exc
+        try:
+            data, sr = sf.read(io.BytesIO(ogg), dtype="float32", always_2d=True)
+        except sf.LibsndfileError as ogg_exc:
+            raise ValueError(f"Could not decode audio file '{path}': {ogg_exc}") from ogg_exc
 
     if data.size == 0 or sr < 4000:
         raise ValueError("Expected non-empty audio at >= 4 kHz")
     if not np.isfinite(data).all():
         raise ValueError("Audio contains non-finite (NaN/Inf) samples")
-    if data.shape[1] == 1:
-        data = np.repeat(data, 2, axis=1)
-    elif data.shape[1] > 2:
-        data = data[:, :2]
+    if data.shape[1] != 2:
+        data = downmix_to_stereo(data, keep_mono=False)
     return np.ascontiguousarray(data, dtype=np.float32), int(sr)
 
 

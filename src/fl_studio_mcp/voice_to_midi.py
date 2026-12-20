@@ -19,13 +19,17 @@ Why not Spotify Basic Pitch?
 
 from __future__ import annotations
 
+import io
 import logging
 import math
+import re
 import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable
+
+from . import music_theory
 
 # NOTE: numpy / librosa / sounddevice / soundfile are intentionally NOT imported
 # at module scope. They are heavy optional dependencies (the `audio` extra) and
@@ -75,10 +79,82 @@ def ensure_polyphonic_deps() -> str | None:
     except Exception:
         return (
             "polyphonic transcription needs Spotify Basic Pitch (not installed). "
-            "Install it with:  pip install \"flmcp-studio[polyphonic]\"  "
+            "Install it with:  pip install \"flmcp-studio[polyphonic]\" && "
+            "pip install basic-pitch --no-deps  "
             "(pulls the model + an inference runtime; ~tens of MB)."
         )
     return None
+
+
+def _require_finite_float(name: str, value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    val = float(value)
+    if not math.isfinite(val):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    return val
+
+
+def _load_mono_audio(path: str | Path, target_sr: int | None = 22050) -> tuple[Any, int]:
+    """Decode audio file to mono float32 without leaking Windows handles on corrupt WAV/FLAC/OGG."""
+    import librosa
+    import numpy as np
+
+    p = Path(path)
+    if not p.is_file():
+        raise FileNotFoundError(f"Audio file not found: {p}")
+    if p.stat().st_size == 0:
+        raise ValueError(f"Audio file is empty: {p}")
+
+    ext = p.suffix.lower()
+    if ext in (".wav", ".flac", ".ogg"):
+        import soundfile as sf
+
+        try:
+            data, sr = sf.read(str(p), dtype="float32", always_2d=True)
+        except Exception as exc:
+            if ext == ".wav":
+                from .sample_library import _extract_embedded_ogg
+
+                ogg = _extract_embedded_ogg(p)
+                if ogg is not None:
+                    try:
+                        data, sr = sf.read(io.BytesIO(ogg), dtype="float32", always_2d=True)
+                    except Exception as ogg_exc:
+                        raise ValueError(f"Could not decode audio file '{p}': {ogg_exc}") from ogg_exc
+                else:
+                    raise ValueError(f"Could not decode audio file '{p}': {exc}") from exc
+            else:
+                raise ValueError(f"Could not decode audio file '{p}': {exc}") from exc
+
+        if data.size == 0 or sr <= 0:
+            raise ValueError(f"Audio file is empty: {p}")
+        if not np.isfinite(data).all():
+            raise ValueError(f"Audio contains non-finite (NaN/Inf) samples: {p}")
+        if data.shape[1] == 1:
+            y = data[:, 0]
+        elif data.shape[1] == 2:
+            y = data.mean(axis=1)
+        else:
+            from .loudness import downmix_to_stereo
+
+            y = downmix_to_stereo(data, keep_mono=True).mean(axis=1)
+        y = np.ascontiguousarray(y, dtype=np.float32)
+        if target_sr is not None and sr != target_sr:
+            y = librosa.resample(y, orig_sr=sr, target_sr=target_sr).astype(np.float32, copy=False)
+            sr = int(target_sr)
+        return y, int(sr)
+
+    try:
+        y, sr = librosa.load(str(p), sr=target_sr, mono=True)
+    except Exception as exc:
+        raise ValueError(f"Could not decode audio file '{p}': {exc}") from exc
+    y = np.asarray(y, dtype=np.float32)
+    if y.size == 0:
+        raise ValueError(f"Audio file is empty: {p}")
+    if not np.isfinite(y).all():
+        raise ValueError(f"Audio contains non-finite (NaN/Inf) samples: {p}")
+    return y, int(sr)
 
 
 # ---------------------------------------------------------------------------
@@ -100,15 +176,25 @@ class Note:
         time_offset_bars: float = 0.0,
         quarters_per_bar: float = 4.0,
     ) -> dict:
-        if quarters_per_bar <= 0:
-            raise ValueError("quarters_per_bar must be positive")
-        beats_per_sec = bpm / 60.0
-        bars_per_sec = beats_per_sec / quarters_per_bar
+        bpm_f = _require_finite_float("bpm", bpm)
+        if bpm_f <= 0.0:
+            raise ValueError(f"bpm must be positive, got {bpm!r}")
+        qpb_f = _require_finite_float("quarters_per_bar", quarters_per_bar)
+        if qpb_f <= 0.0:
+            raise ValueError(f"quarters_per_bar must be positive, got {quarters_per_bar!r}")
+        offset_f = _require_finite_float("time_offset_bars", time_offset_bars)
+        start_f = _require_finite_float("start_sec", self.start_sec)
+        dur_f = _require_finite_float("duration_sec", self.duration_sec)
+        vel_f = _require_finite_float("velocity", self.velocity)
+        if isinstance(self.midi, bool) or not isinstance(self.midi, (int, float)) or not math.isfinite(float(self.midi)):
+            raise ValueError(f"midi must be a finite integer, got {self.midi!r}")
+        beats_per_sec = bpm_f / 60.0
+        bars_per_sec = beats_per_sec / qpb_f
         return {
             "midi": int(self.midi),
-            "time_bars": round(time_offset_bars + self.start_sec * bars_per_sec, 4),
-            "duration_bars": round(self.duration_sec * bars_per_sec, 4),
-            "velocity": round(max(0.0, min(1.0, self.velocity)), 3),
+            "time_bars": round(offset_f + start_f * bars_per_sec, 4),
+            "duration_bars": round(dur_f * bars_per_sec, 4),
+            "velocity": round(max(0.0, min(1.0, vel_f)), 3),
         }
 
 
@@ -556,7 +642,7 @@ def transcribe_monophonic(
     import librosa
     import numpy as np
 
-    y, sr = librosa.load(str(wav_path), sr=22050, mono=True)
+    y, sr = _load_mono_audio(wav_path, target_sr=22050)
     if y.size < sr // 4:
         log.warning("audio too short (%d samples) — returning empty notes", y.size)
         return []
@@ -902,21 +988,25 @@ def transcribe_polyphonic(
 # Post-processing helpers
 # ---------------------------------------------------------------------------
 
-SCALE_INTERVALS: dict[str, list[int]] = {
-    "major": [0, 2, 4, 5, 7, 9, 11],
-    "minor": [0, 2, 3, 5, 7, 8, 10],
-    "harmonic_minor": [0, 2, 3, 5, 7, 8, 11],
-    "dorian": [0, 2, 3, 5, 7, 9, 10],
-    "mixolydian": [0, 2, 4, 5, 7, 9, 10],
-    "pentatonic_maj": [0, 2, 4, 7, 9],
-    "pentatonic_min": [0, 3, 5, 7, 10],
-    "blues": [0, 3, 5, 6, 7, 10],
-    "chromatic": list(range(12)),
+_SCALE_ALIASES: dict[str, str] = {
+    "pentatonic_maj": "pentatonic",
+    "pentatonic_min": "minor_pent",
 }
+
+SCALE_INTERVALS: dict[str, list[int]] = {
+    **{k: list(v) for k, v in music_theory.SCALES.items()},
+    "pentatonic_maj": list(music_theory.SCALES["pentatonic"]),
+    "pentatonic_min": list(music_theory.SCALES["minor_pent"]),
+}
+
+_NOTE_NAME_PC_RE = re.compile(r"^([A-Ga-g])([#b]?)(-?\d+)?$")
 
 
 def _scale_pcs(root_midi: int, scale: str) -> set[int]:
-    iv = SCALE_INTERVALS[scale]
+    if not isinstance(scale, str):
+        raise ValueError(f"unknown scale: {scale!r}")
+    canonical = _SCALE_ALIASES.get(scale, scale)
+    iv = music_theory.lookup_scale(canonical)
     root_pc = root_midi % 12
     return {(root_pc + s) % 12 for s in iv}
 
@@ -950,17 +1040,16 @@ def snap_to_scale(notes: Iterable[Note], root: str = "C", scale: str = "minor") 
 
 
 def _note_name_to_pc(name: str) -> int:
-    table = {"C": 0, "C#": 1, "Db": 1, "D": 2, "D#": 3, "Eb": 3, "E": 4,
-             "F": 5, "F#": 6, "Gb": 6, "G": 7, "G#": 8, "Ab": 8, "A": 9,
-             "A#": 10, "Bb": 10, "B": 11}
+    if not isinstance(name, str):
+        raise ValueError(f"unknown note name: {name!r}")
     s = name.strip()
-    if s in table:
-        return table[s]
-    if len(s) >= 2 and s[:2] in table:
-        return table[s[:2]]
-    if s[:1] in table:
-        return table[s[:1]]
-    raise ValueError(f"unknown note name: {name}")
+    m = _NOTE_NAME_PC_RE.fullmatch(s)
+    if not m:
+        raise ValueError(f"unknown note name: {name!r}")
+    base = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}[m.group(1).upper()]
+    acc = m.group(2)
+    shift = 1 if acc == "#" else (-1 if acc == "b" else 0)
+    return (base + shift) % 12
 
 
 def _dist_to_pcs(pc: int, pcs: set[int]) -> int:
@@ -970,11 +1059,16 @@ def _dist_to_pcs(pc: int, pcs: set[int]) -> int:
 def quantize(notes: Iterable[Note], grid_sec: float = 0.125,
              strength: float = 1.0) -> list[Note]:
     """Quantize note starts to a grid (in seconds)."""
+    grid_f = _require_finite_float("grid_sec", grid_sec)
+    if grid_f <= 0.0:
+        raise ValueError(f"grid_sec must be positive, got {grid_sec!r}")
+    strength_f = _require_finite_float("strength", strength)
     out: list[Note] = []
     for n in notes:
-        snapped = round(n.start_sec / grid_sec) * grid_sec
-        delta = (snapped - n.start_sec) * strength
-        out.append(Note(midi=n.midi, start_sec=round(n.start_sec + delta, 4),
+        start_f = _require_finite_float("start_sec", n.start_sec)
+        snapped = round(start_f / grid_f) * grid_f
+        delta = (snapped - start_f) * strength_f
+        out.append(Note(midi=n.midi, start_sec=round(start_f + delta, 4),
                         duration_sec=n.duration_sec,
                         velocity=n.velocity, confidence=n.confidence,
                         raw_midi=n.raw_midi))

@@ -38,8 +38,10 @@ State shape (every key optional)::
     tools    {refresh, diff, rollback, morph, checkpoint_rollback,
               take_keep, take_discard, job_cancel}   tool names to call
     tool_actions {kind: router action}      for compact routers (`fl_project`…)
+    mixer_tracks       [{index, name, volume_db, pan, is_muted, is_solo, color}], at most 17
+    mixer_tracks_total int, the real track count when `mixer_tracks` was capped (badge "17 of N")
 
-Session Console 2.0 adds an A/B audition card (Play A, Play B, Toggle A↔B at the
+Since Session Console 2.0 the page has an A/B audition card (Play A, Play B, Toggle A↔B at the
 same playback position, LUFS/true-peak delta badges, `a`/`b` keys), a Takes panel
 (inline preview, Keep, two-click Discard), a background-jobs strip with progress
 and Cancel, and a diff panel that understands the musical diff of
@@ -492,6 +494,18 @@ def _sanitize_delivery_compliance(raw: Any) -> dict[str, Any] | None:
     return out
 
 
+def _count_mixer_tracks(raw: Any) -> int:
+    """How many distinct, valid mixer tracks `raw` holds before the display cap."""
+    if not isinstance(raw, (list, tuple)):
+        return 0
+    seen: set[int] = set()
+    for item in raw:
+        idx = item.get("index") if isinstance(item, dict) else None
+        if not isinstance(idx, bool) and isinstance(idx, int) and 0 <= idx <= 500:
+            seen.add(idx)
+    return len(seen)
+
+
 def _sanitize_mixer_tracks(raw: Any) -> list[dict[str, Any]]:
     """Sanitize live FL Studio mixer tracks (Master + up to 16 active/named inserts)."""
     if not isinstance(raw, (list, tuple)):
@@ -671,7 +685,13 @@ def _sanitize_state(initial_state: dict[str, Any] | None) -> dict[str, Any]:
                 else:
                     prepped[key] = cleaned_val
         if "mixer_tracks" in prepped:
+            total = _count_mixer_tracks(prepped["mixer_tracks"])
             prepped["mixer_tracks"] = _sanitize_mixer_tracks(prepped["mixer_tracks"])
+            # The panel shows "17 of N" only when the cap hid some tracks.
+            if total > len(prepped["mixer_tracks"]):
+                prepped["mixer_tracks_total"] = total
+            else:
+                prepped.pop("mixer_tracks_total", None)
         # Round-trip through JSON so NaN/inf and odd types fail here, not in the browser.
         state = json.loads(json.dumps(prepped, default=str, allow_nan=False))
     else:

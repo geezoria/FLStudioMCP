@@ -211,9 +211,11 @@ class StaticBearerTokenVerifier(TokenVerifier):
         """Verify ``token`` in constant time across all configured tokens."""
         if not isinstance(token, str) or not token:
             return None
+        # `compare_digest` raises TypeError on non-ASCII str operands, so compare bytes.
+        supplied = token.encode("utf-8", "surrogatepass")
         matched: str | None = None
         for expected in self._tokens:
-            if hmac.compare_digest(token, expected):
+            if hmac.compare_digest(supplied, expected.encode("utf-8", "surrogatepass")):
                 matched = expected
         if matched is None:
             return None

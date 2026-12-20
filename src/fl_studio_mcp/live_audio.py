@@ -130,11 +130,9 @@ def _convert_pcm_to_f32_stereo(
         raise ValueError(f"Unsupported WASAPI sample format: float={is_float}, bits={bits_per_sample}")
 
     if channels > 2:
-        # Preserve front L/R (and fold center if >= 3ch) cleanly without exceeding stereo bounds.
-        lr = arr[:, :2].copy()
-        if channels >= 3:
-            lr += arr[:, 2:3] * 0.70710678
-        arr = np.ascontiguousarray(lr, dtype="<f4")
+        from .loudness import downmix_to_stereo
+
+        arr = np.ascontiguousarray(downmix_to_stereo(arr, keep_mono=False, normalize="peak"), dtype="<f4")
     else:
         arr = np.ascontiguousarray(arr, dtype="<f4")
     return arr.tobytes(), out_ch
@@ -355,6 +353,14 @@ def measure_signal_quality(
     """
     decoded = _read_wav_samples_for_quality(Path(wav_path)) if wav_path is not None else None
     if decoded is None:
+        if silent_hint is None:
+            return {
+                "rms_db": None,
+                "peak_db": None,
+                "silence_ratio": 1.0,
+                "clipping_samples": 0,
+                "usable": False,
+            }
         is_silent = bool(silent_hint)
         return {
             "rms_db": None,
@@ -1395,13 +1401,23 @@ def _band_energies_db(path: str | Path) -> tuple[dict[str, float | None], float 
     import soundfile as sf
     from scipy import signal
 
-    with sf.SoundFile(str(path)) as fh:
-        sr = fh.samplerate
-        if fh.channels not in (1, 2) or fh.frames <= 0 or sr < 4000:
-            raise ValueError("Expected non-empty mono or stereo audio at >= 4 kHz")
-        data = fh.read(dtype="float64", always_2d=True)
+    from .loudness import downmix_to_stereo
+
+    p = Path(path)
+    if p.is_file() and p.stat().st_size == 0:
+        raise ValueError(f"Audio file is empty: {path}")
+    try:
+        with sf.SoundFile(str(path)) as fh:
+            sr = fh.samplerate
+            if fh.channels < 1 or fh.frames <= 0 or sr < 4000:
+                raise ValueError("Expected non-empty audio at >= 4 kHz")
+            data = fh.read(dtype="float64", always_2d=True)
+    except sf.LibsndfileError as exc:
+        raise ValueError(f"Could not decode audio file '{path}': {exc}") from exc
     if not np.isfinite(data).all():
         raise ValueError("Audio contains non-finite samples")
+    if data.shape[1] > 2:
+        data = downmix_to_stereo(data, keep_mono=True)
     mono = data.mean(axis=1)
     rms_power = float(np.mean(mono * mono))
     rms_db = 10.0 * math.log10(rms_power) if rms_power > 0 else None

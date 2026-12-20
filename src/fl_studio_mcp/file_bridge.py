@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import sys
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -45,6 +46,10 @@ def _path(name: str) -> Path:
     return globals()[name] if name in globals() else __getattr__(name)
 
 SCRIPT_NAME = "ComposeWithLLM"
+# Monotonic time of the last run that the named Tools-menu trigger confirmed with a state
+# file; while it is recent, FL's "repeat last script" shortcut is known to repeat our script.
+_LAST_NAMED_RUN: float | None = None
+_LAST_NAMED_RUN_TTL_SEC = 60.0
 _PENDING_HINT = f"Run {SCRIPT_NAME} on the original Piano Roll or clear the request queue first."
 _LOCKED_QUEUE = ContextVar("piano_roll_locked_queue", default=None)
 _TARGET_ACTIONS = {
@@ -311,6 +316,7 @@ def _stage_locked(
     clear_on_trigger_failure: bool = False,
     allow_hotkey_fallback: bool = True,
 ):
+    global _LAST_NAMED_RUN
     from . import fl_windows
     from .keystroke import send_hotkey_windows
 
@@ -327,6 +333,17 @@ def _stage_locked(
     request_id = uuid4().hex
     clear_state()
     _write_json(request_path, {"request_id": request_id, "actions": actions})
+
+    mac_repeat_blocked = False
+    if allow_hotkey_fallback and sys.platform == "darwin":
+        verified = (
+            _LAST_NAMED_RUN is not None
+            and time.monotonic() - _LAST_NAMED_RUN < _LAST_NAMED_RUN_TTL_SEC
+        )
+        if not fl_windows.mac_repeat_fallback_allowed(verified):
+            # Blind Cmd+Opt+Y could run an unrelated script; only the named menu is allowed.
+            allow_hotkey_fallback = False
+            mac_repeat_blocked = True
 
     try:
         if allow_hotkey_fallback:
@@ -352,13 +369,24 @@ def _stage_locked(
         else:
             trigger = None
         state = wait_for_state(wait_sec, expected_request_id=request_id) if trigger else None
+        if state is not None and trigger not in (None, "hotkey"):
+            _LAST_NAMED_RUN = time.monotonic()
     except Exception:
         if clear_on_trigger_failure:
             _write_json(request_path, [])
         raise
 
-    if (trigger and state is None) or (
-        clear_on_trigger_failure and (trigger is None or state is None or state.get("errors"))
+    # A blind macOS "repeat last script" can fire without ComposeWithLLM running. With no
+    # acknowledgement for this request_id the request stays staged for a manual run, unless
+    # the caller asked for a clean queue.
+    keep_for_manual = (
+        trigger == "hotkey" and state is None and sys.platform == "darwin"
+        and not clear_on_trigger_failure
+    )
+    if not keep_for_manual and (
+        (trigger and state is None) or (
+            clear_on_trigger_failure and (trigger is None or state is None or state.get("errors"))
+        )
     ):
         _write_json(request_path, [])
 
@@ -373,8 +401,17 @@ def _stage_locked(
     }
     if state and state.get("errors"):
         result["error"] = state["errors"][0]["error"]
-    if trigger is None:
+    if keep_for_manual:
+        result["note"] = (
+            f"Sent Cmd+Opt+Y, but {SCRIPT_NAME} did not acknowledge request {request_id} within "
+            f"{wait_sec:g} s. The request is still queued: run Tools > Scripts > {SCRIPT_NAME} in "
+            "the original Piano Roll to apply it."
+        )
+    elif trigger is None:
         reason = run.get("reason") or "hotkey fallback disabled"
+        if mac_repeat_blocked:
+            reason += (" Set FLMCP_MAC_REPEAT_FALLBACK=1 to allow the Cmd+Opt+Y repeat-last-script"
+                       " shortcut")
         if clear_on_trigger_failure:
             result["note"] = (
                 f"Could not run {SCRIPT_NAME} ({reason}). The request queue was cleared."
@@ -385,7 +422,7 @@ def _stage_locked(
                 f"run Tools > Scripts > {SCRIPT_NAME}, or press Ctrl+Alt+Y (Cmd+Opt+Y) "
                 "if it was the last script run. The edits are queued until then."
             )
-    elif state is None:
+    elif state is None and not keep_for_manual:
         result["note"] = (
             f"No state received from {SCRIPT_NAME} within {wait_sec:g} s. The queue was emptied. "
             f"Check the piano roll before retrying. Menu: {run.get('reason') or 'opened'}."

@@ -214,17 +214,32 @@ def _resolve_reference(raw: str, base_dir: Path) -> Path | None:
 def _validate_refs(item: dict[str, Any], base_dir: Path, warnings: list[str]) -> None:
     sample = item.get("sample_path")
     if sample:
-        found = _resolve_reference(sample, base_dir)
-        item["sample_path_resolved"] = str(found) if found else None
-        if found is None:
-            warnings.append(f"Sample not found: {sample}")
+        try:
+            _guard_graft_sample_path(sample, purpose="patch sample")
+        except ValueError as exc:
+            item["sample_path_resolved"] = None
+            warnings.append(f"Sample path blocked by path_guard: {sample} ({exc})")
+        else:
+            found = _resolve_reference(sample, base_dir)
+            item["sample_path_resolved"] = str(found) if found else None
+            if found is None:
+                warnings.append(f"Sample not found: {sample}")
     plugin = (item.get("plugin") or "").strip()
     state = item.get("ev213") or b""
     if plugin.lower() in _WRAPPER_NAMES and state:
         binary = flp_parser._plugin_path(memoryview(state))
         item["plugin_path"] = binary
-        if binary and _resolve_reference(binary, base_dir) is None:
-            warnings.append(f"Plugin binary for {item.get('name') or plugin!r} not found: {binary}")
+        if binary:
+            try:
+                _guard_graft_sample_path(binary, purpose="plugin binary")
+            except ValueError as exc:
+                warnings.append(
+                    f"Plugin binary path for {item.get('name') or plugin!r} blocked by path_guard: "
+                    f"{binary} ({exc})"
+                )
+            else:
+                if _resolve_reference(binary, base_dir) is None:
+                    warnings.append(f"Plugin binary for {item.get('name') or plugin!r} not found: {binary}")
 
 
 # ---------------------------------------------------------------------------
@@ -884,14 +899,9 @@ def build_mixer_slot_events(slots: list[dict[str, Any]], *, unicode: bool = True
 # SQLite index
 # ---------------------------------------------------------------------------
 
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
-CREATE TABLE IF NOT EXISTS files (
-    path TEXT PRIMARY KEY, mtime_ns INTEGER NOT NULL, size INTEGER NOT NULL,
-    origin TEXT, status TEXT NOT NULL, error TEXT, indexed_at REAL
-);
+_PATCHES_TABLE_DDL = """
 CREATE TABLE IF NOT EXISTS patches (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     path TEXT NOT NULL,
     kind TEXT NOT NULL,
     source_kind TEXT NOT NULL,
@@ -918,6 +928,51 @@ CREATE INDEX IF NOT EXISTS patches_path ON patches(path);
 CREATE INDEX IF NOT EXISTS patches_kind ON patches(kind);
 CREATE INDEX IF NOT EXISTS patches_plugin ON patches(plugin COLLATE NOCASE);
 """
+
+_PATCHES_COLUMNS = (
+    "id, path, kind, source_kind, origin, name, plugin, plugins, role_tags, "
+    "source_version, channel_index, mixer_track, ch_type, color_bgr, sample_path, "
+    "slot_count, slots_json, warnings, sha256, ev212, ev213, ev225"
+)
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS files (
+    path TEXT PRIMARY KEY, mtime_ns INTEGER NOT NULL, size INTEGER NOT NULL,
+    origin TEXT, status TEXT NOT NULL, error TEXT, indexed_at REAL
+);
+""" + _PATCHES_TABLE_DDL
+
+
+def _migrate_patches_autoincrement(conn: sqlite3.Connection) -> None:
+    """Ensure existing `patches` tables use `INTEGER PRIMARY KEY AUTOINCREMENT` without recycling IDs."""
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'patches'"
+    ).fetchone()
+    if row is None or not isinstance(row[0], str):
+        return
+    if "autoincrement" in row[0].lower():
+        return
+    max_id = int(conn.execute("SELECT COALESCE(MAX(id), 0) FROM patches").fetchone()[0] or 0)
+    with conn:
+        conn.execute("DROP TABLE IF EXISTS patches_legacy_noauto")
+        conn.execute("ALTER TABLE patches RENAME TO patches_legacy_noauto")
+        conn.executescript(_PATCHES_TABLE_DDL)
+        conn.execute(
+            f"INSERT INTO patches ({_PATCHES_COLUMNS}) "
+            f"SELECT {_PATCHES_COLUMNS} FROM patches_legacy_noauto ORDER BY id"
+        )
+        conn.execute("DROP TABLE patches_legacy_noauto")
+        if max_id > 0:
+            cur = conn.execute(
+                "UPDATE sqlite_sequence SET seq = MAX(seq, ?) WHERE name = 'patches'",
+                (max_id,),
+            )
+            if cur.rowcount == 0:
+                conn.execute(
+                    "INSERT INTO sqlite_sequence(name, seq) VALUES ('patches', ?)",
+                    (max_id,),
+                )
 
 
 def default_db_path() -> Path:
@@ -947,6 +1002,7 @@ def _connect_rw(db: Path) -> sqlite3.Connection:
         conn.execute("PRAGMA busy_timeout=10000")
         conn.execute("PRAGMA journal_mode=WAL")
         conn.executescript(_SCHEMA)
+        _migrate_patches_autoincrement(conn)
         conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('schema', ?)", (str(SCHEMA_VERSION),))
         # Older indexes dropped high slots, or skipped a preset containing only high slots.
         # Revisit those files on their next scan, including roots outside this run.
@@ -1122,22 +1178,37 @@ def index_patches(roots: Iterable[str | Path] | None = None, *, include_factory:
                     stats["unchanged"] += 1
                     continue
                 status, error, harvest = "ok", None, None
+                transient_io_error = False
                 try:
                     harvest = harvest_file(file)
                     if harvest["skipped"] and not harvest["channels"] and not harvest["mixers"]:
                         status = "skipped"
-                except (OSError, ValueError, struct.error) as exc:
+                except OSError as exc:
+                    # Transient OS/permission error: do NOT stamp new mtime/size as scanned so
+                    # the next healthy scan automatically retries and re-indexes this preset.
+                    status, error = "stale", str(exc)
+                    transient_io_error = True
+                except (ValueError, struct.error) as exc:
                     status, error = "error", str(exc)
                 with conn:
-                    conn.execute("DELETE FROM patches WHERE path = ?", (key,))
-                    if harvest is not None:
-                        _store(conn, key, origin, harvest)
-                    conn.execute(
-                        "INSERT OR REPLACE INTO files(path, mtime_ns, size, origin, status, error, indexed_at)"
-                        " VALUES (?, ?, ?, ?, ?, ?, ?)",
-                        (key, st.st_mtime_ns, st.st_size, origin, status, error, time.time()),
-                    )
-                if status == "error":
+                    if transient_io_error:
+                        stored_mtime = prior[0] if prior is not None else -1
+                        stored_size = prior[1] if prior is not None else -1
+                        conn.execute(
+                            "INSERT OR REPLACE INTO files(path, mtime_ns, size, origin, status, error, indexed_at)"
+                            " VALUES (?, ?, ?, ?, 'stale', ?, ?)",
+                            (key, stored_mtime, stored_size, origin, error, time.time()),
+                        )
+                    else:
+                        conn.execute("DELETE FROM patches WHERE path = ?", (key,))
+                        if harvest is not None:
+                            _store(conn, key, origin, harvest)
+                        conn.execute(
+                            "INSERT OR REPLACE INTO files(path, mtime_ns, size, origin, status, error, indexed_at)"
+                            " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                            (key, st.st_mtime_ns, st.st_size, origin, status, error, time.time()),
+                        )
+                if status == "error" or transient_io_error:
                     stats["errors"] += 1
                     if len(errors) < 20:
                         errors.append({"path": key, "error": error or ""})

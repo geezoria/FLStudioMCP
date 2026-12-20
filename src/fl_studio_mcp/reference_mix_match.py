@@ -269,15 +269,23 @@ def analyze_audio_mix_profile(audio_path: str | Path) -> dict[str, Any]:
         raise ValueError(f"audio_path must be a regular file: {guarded}")
 
     file_size = guarded.stat().st_size
+    if file_size == 0:
+        raise ValueError(f"Audio file is empty: {guarded}")
     if file_size > _MAX_AUDIO_FILE_BYTES:
         raise ValueError(
             f"Audio file ({file_size:,} bytes) exceeds the {_MAX_AUDIO_FILE_BYTES:,} byte analysis limit"
         )
 
     import io
-    import numpy as np
-    import soundfile as sf
-    from scipy import signal
+    try:
+        import numpy as np
+        import soundfile as sf
+        from scipy import signal
+    except ImportError as exc:
+        raise RuntimeError(
+            'Audio mix profiling requires optional `[audio]` dependencies (`numpy`, `scipy`, `soundfile`). '
+            'Install with: pip install "flmcp-studio[audio]"'
+        ) from exc
 
     from .sample_library import _extract_embedded_ogg
     from .stem_separation import _read_stereo_audio
@@ -325,7 +333,26 @@ def analyze_audio_mix_profile(audio_path: str | Path) -> dict[str, Any]:
         overall_rms_db = (10.0 * math.log10(total_power)) if total_power > 1e-18 else None
         sample_peak_db = (20.0 * math.log10(sample_peak)) if sample_peak > 1e-18 else None
 
-        is_silent = total_power <= 1e-12 or sample_peak <= 1e-6
+        # Compute AC power (mean-subtracted) so pure DC offset is treated as silent, not valid audio.
+        left_ac = left - float(np.mean(left)) if n_frames > 0 else left
+        right_ac = right - float(np.mean(right)) if n_frames > 0 else right
+        left_ac = np.where(np.abs(left_ac) < _SUBNORMAL_FLOOR, 0.0, left_ac)
+        right_ac = np.where(np.abs(right_ac) < _SUBNORMAL_FLOOR, 0.0, right_ac)
+        ac_power = float(0.5 * (np.mean(left_ac * left_ac) + np.mean(right_ac * right_ac))) if n_frames > 0 else 0.0
+        ac_peak = (
+            float(max(np.max(np.abs(left_ac)), np.max(np.abs(right_ac))))
+            if n_frames > 0
+            else 0.0
+        )
+        is_silent = ac_power <= 1e-12 or ac_peak <= 1e-6
+        too_short = n_frames < int(0.25 * sr)
+        profile_warnings: list[str] = []
+        if is_silent and total_power > 1e-12:
+            profile_warnings.append("Audio contains only DC offset (zero AC energy); treated as silent.")
+        if too_short:
+            profile_warnings.append(
+                f"Audio is too short ({duration_sec:.3f} s; minimum 0.25 s required for reliable mix profiling)."
+            )
 
         # Overall stereo width: side_rms / (mid_rms + side_rms) in [0.0, 1.0].
         mid_rms_all = math.sqrt(max(0.0, float(np.mean(mid * mid))))
@@ -436,6 +463,8 @@ def analyze_audio_mix_profile(audio_path: str | Path) -> dict[str, Any]:
         "channels": int(loud.get("channels") or 2),
         "duration_sec": _safe_round(duration_sec, 4),
         "silent": bool(is_silent),
+        "too_short": bool(too_short),
+        "warnings": profile_warnings,
         "integrated_lufs": _safe_round(loud.get("integrated_lufs"), 2),
         "momentary_max_lufs": _safe_round(loud.get("momentary_max_lufs"), 2),
         "short_term_max_lufs": _safe_round(loud.get("short_term_max_lufs"), 2),
@@ -691,7 +720,12 @@ def compare_mix_to_reference(
     }
 
     # 3. Calibrated 0..100 match_score across 5 dimensions.
-    if mix_prof["silent"] or ref_prof["silent"]:
+    too_short = bool(mix_prof.get("too_short") or ref_prof.get("too_short"))
+    compare_warnings = [
+        *(mix_prof.get("warnings") or []),
+        *(ref_prof.get("warnings") or []),
+    ]
+    if mix_prof["silent"] or ref_prof["silent"] or too_short:
         sub_scores = {
             "tonal": 0.0,
             "stereo": 0.0,
@@ -708,7 +742,7 @@ def compare_mix_to_reference(
             tonal_err = 0.65 * mean_tonal + 0.35 * max_tonal
             tonal_score = _clamp(100.0 * math.exp(-0.145 * tonal_err), 0.0, 100.0)
         else:
-            tonal_score = 100.0
+            tonal_score = 0.0
 
         band_w_err = (sum(width_errs) / len(width_errs)) if width_errs else 0.0
         ov_w_err = abs(overall_w_delta) if overall_w_delta is not None else 0.0
@@ -750,15 +784,18 @@ def compare_mix_to_reference(
             "loudness": _safe_round(loudness_score, 1),
             "mono_safety": _safe_round(mono_safety_score, 1),
         }
-        match_score = _clamp(
-            0.45 * tonal_score
-            + 0.18 * stereo_score
-            + 0.15 * dynamics_score
-            + 0.12 * loudness_score
-            + 0.10 * mono_safety_score,
-            0.0,
-            100.0,
-        )
+        if not weighted_tonal_errs:
+            match_score = 0.0
+        else:
+            match_score = _clamp(
+                0.45 * tonal_score
+                + 0.18 * stereo_score
+                + 0.15 * dynamics_score
+                + 0.12 * loudness_score
+                + 0.10 * mono_safety_score,
+                0.0,
+                100.0,
+            )
 
     # 4. Master EQ curve (7-band EQ2 + 3-band FL Track EQ clamped to ±max_eq_move_db).
     master_eq_curve = _build_master_eq_curve(
@@ -782,6 +819,19 @@ def compare_mix_to_reference(
                 "delta": None,
                 "recommended_move": "Check Mixer Master output and channel mute states before re-analyzing.",
                 "fl_mixer_call": {"tool": "fl_mixer", "action": "all_tracks", "args": {"include_empty": False}},
+            },
+        ))
+    elif too_short:
+        actions_raw.append((
+            1,
+            100.0,
+            {
+                "category": "loudness",
+                "priority": 1,
+                "summary": "Audio clip is too short (< 0.25 s) for reliable spectral and loudness mix matching.",
+                "delta": None,
+                "recommended_move": "Render or capture at least 0.25 seconds (ideally >= 2 seconds) before matching.",
+                "fl_mixer_call": {"tool": "fl_mixer", "action": "listen", "args": {"seconds": 4.0}},
             },
         ))
     else:
@@ -1057,6 +1107,8 @@ def compare_mix_to_reference(
         "reference_path": ref_prof["audio_path"],
         "platform": plat,
         "max_eq_move_db": max_move,
+        "too_short": too_short,
+        "warnings": compare_warnings,
         "match_score": _safe_round(match_score, 1),
         "sub_scores": sub_scores,
         "deltas": deltas,

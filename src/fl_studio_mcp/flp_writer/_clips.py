@@ -21,6 +21,7 @@ from ._events import (
     _clip_matches,
     _clip_view,
     _detect_stride,
+    _dispatch_atomic_write,
     _encode_event,
     _encode_string,
     _expand_markers,
@@ -29,6 +30,7 @@ from ._events import (
     _int_param,
     _int_set_param,
     _number_param,
+    _paths_refer_to_same_file,
     _ticks_per_bar,
 )
 
@@ -67,7 +69,7 @@ def arrange_flp(
     )
     if dst.suffix.lower() != ".flp":
         raise ValueError("output_path must end with .flp")
-    if dst == src:
+    if _paths_refer_to_same_file(src, dst):
         raise ValueError("output_path must differ from source_path (copy-on-write safety)")
     if not dry_run and dst.exists() and not overwrite:
         raise FileExistsError(f"Output file already exists: {dst}. Pass overwrite=True or pick a new output_path.")
@@ -94,6 +96,26 @@ def arrange_flp(
     max_tracks = 500 if version >= (12, 9, 1) else 199
 
     expanded_clips = _expand_placements(placements or [], ppq, beats_per_bar)
+    known_patterns = {
+        int(p["index"]) for p in before.get("patterns", [])
+        if isinstance(p, dict) and isinstance(p.get("index"), int)
+    }
+    known_channels = {
+        int(c["index"]) for c in before.get("channels", [])
+        if isinstance(c, dict) and isinstance(c.get("index"), int)
+    }
+    ch_count = max(known_channels, default=-1) + 1
+    for c in expanded_clips:
+        if "pattern" in c:
+            if known_patterns and c["pattern"] not in known_patterns:
+                raise ValueError(
+                    f"Placement references pattern {c['pattern']}, which does not exist in "
+                    f"project patterns {sorted(known_patterns)}"
+                )
+        elif ch_count > 0 and not 0 <= c["channel"] < ch_count:
+            raise ValueError(
+                f"Placement references channel {c['channel']}, out of range for {ch_count} channel(s)"
+            )
     expanded_markers = _expand_markers(markers, ppq, beats_per_bar)
     norm_track_names: dict[int, str] = {}
     for k, v in (track_names or {}).items():
@@ -109,6 +131,18 @@ def arrange_flp(
     has_arr_events = any(k == 99 for k, _, _ in events)
     cur_arr: int | None = None if has_arr_events else 0
     arr_found = not has_arr_events and arrangement_index == 0
+    # When replace_clips=True, pick the first non-empty ev 233 in the target arrangement for template/stride detection.
+    replace_template_raw = b""
+    if replace_clips:
+        scan_arr: int | None = None if has_arr_events else 0
+        for sk, sp, _ in events:
+            if sk == 99:
+                scan_arr = int.from_bytes(sp, "little")
+            elif scan_arr == arrangement_index and sk in (103, 204, 236):
+                scan_arr = None
+            elif scan_arr == arrangement_index and sk == 233 and sp:
+                replace_template_raw = bytes(sp)
+                break
     clips_patched = False
     markers_inserted = False
     used_stride: int | None = None
@@ -124,16 +158,15 @@ def arrange_flp(
         used_template = template is not None
         built = b"".join(
             _build_channel_clip(
-                stride, max_tracks,
-                channel=c["channel"], track=c["track"],
+                stride, max_tracks, channel=c["channel"], track=c["track"],
                 position_ticks=c["position_ticks"], length_ticks=c["length_ticks"],
-                ppq=ppq,
+                ppq=ppq, muted=bool(c.get("muted", False)),
             )
             if "channel" in c and "pattern" not in c
             else _build_pattern_clip(
-                stride, max_tracks, template=template,
-                pattern=c["pattern"], track=c["track"],
+                stride, max_tracks, template=template, pattern=c["pattern"], track=c["track"],
                 position_ticks=c["position_ticks"], length_ticks=c["length_ticks"],
+                muted=bool(c.get("muted", False)),
             )
             for c in expanded_clips
         )
@@ -161,9 +194,10 @@ def arrange_flp(
 
         if cur_arr == arrangement_index and key == 233:
             if not clips_patched and (expanded_clips or replace_clips):
-                out_chunks.append(_emit_new_clips(bytes(payload)))
+                src_raw = replace_template_raw if (replace_clips and not payload and replace_template_raw) else bytes(payload)
+                out_chunks.append(_emit_new_clips(src_raw))
                 clips_patched = True
-            else:
+            elif not replace_clips:
                 out_chunks.append(bytes(raw_ev))
             if marker_blob and not markers_inserted:
                 out_chunks.append(marker_blob)
@@ -268,7 +302,7 @@ def arrange_flp(
         summary["planned_markers"] = expanded_markers
         return summary
 
-    pkg._atomic_write(dst, rebuilt)
+    _dispatch_atomic_write(dst, rebuilt, overwrite=overwrite)
     return summary
 
 

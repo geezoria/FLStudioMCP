@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any
 
 from . import flp_parser, flp_writer, path_guard
+from .flp_writer._events import _atomic_write, _paths_refer_to_same_file
 
 _DEFAULT_FL_VERSION = "24.2.99.4720"
 _DEFAULT_FL_BUILD = 4720
@@ -977,6 +978,7 @@ def encode_note_records(
     ppq: int,
     beats_per_bar: float,
     where: str = "Pattern",
+    max_channel_count: int | None = None,
 ) -> bytes:
     """Encode note dicts into a sorted `ev 224` payload (24 bytes per note).
 
@@ -1017,6 +1019,10 @@ def encode_note_records(
                 raise ValueError(f"Invalid note length_bars {dur_val!r}")
             length = int(round(float(dur_val) * ticks_per_bar))
         ch = _note_int(n, "channel", 0, 0, 65535, where)
+        if max_channel_count is not None and ch >= max_channel_count:
+            raise ValueError(
+                f"{where} note references channel {ch}, which must be < final_channel_count ({max_channel_count})"
+            )
         vel = _note_float(n, "velocity", 0.78, where)
         pan = _note_float(n, "pan", 0.0, where)
         col_raw = n.get("color")
@@ -1058,7 +1064,9 @@ def _normalize_pattern_specs(
         return []
     if not isinstance(patterns, list):
         raise ValueError("patterns must be a list of pattern objects")
-    used: set[int] = set(existing_indices)
+    existing = set(existing_indices)
+    seen_explicit: set[int] = set()
+    used: set[int] = set(existing)
     for i, pat in enumerate(patterns):
         if not isinstance(pat, dict):
             raise ValueError(f"patterns[{i}] must be a dict, got {type(pat).__name__}")
@@ -1066,7 +1074,18 @@ def _normalize_pattern_specs(
         if raw_idx is not None:
             if isinstance(raw_idx, bool) or not isinstance(raw_idx, int) or not 1 <= raw_idx <= 999:
                 raise ValueError(f"patterns[{i}].index must be an integer 1..999, got {raw_idx!r}")
-            used.add(int(raw_idx))
+            idx_val = int(raw_idx)
+            if idx_val in seen_explicit:
+                raise ValueError(
+                    f"patterns[{i}].index {idx_val} is duplicated in patterns; each pattern must have a unique index"
+                )
+            if idx_val in existing:
+                raise ValueError(
+                    f"patterns[{i}].index {idx_val} already exists in source_path; "
+                    "use replace_patterns to intentionally replace an existing pattern"
+                )
+            seen_explicit.add(idx_val)
+            used.add(idx_val)
 
     next_idx = 1
     out: list[dict[str, Any]] = []
@@ -1090,6 +1109,7 @@ def _encode_pattern_events(
     ppq: int,
     beats_per_bar: float,
     unicode: bool = True,
+    max_channel_count: int | None = None,
 ) -> bytes:
     raw_idx = pat_spec.get("index")
     if raw_idx is None or isinstance(raw_idx, bool) or not isinstance(raw_idx, int) or not 1 <= raw_idx <= 999:
@@ -1105,7 +1125,13 @@ def _encode_pattern_events(
         chunks.append(enc(193, s_enc(str(name), unicode)))  # FL_PatName
 
     if notes_in:
-        note_bytes = encode_note_records(notes_in, ppq=ppq, beats_per_bar=beats_per_bar, where=f"Pattern {index}")
+        note_bytes = encode_note_records(
+            notes_in,
+            ppq=ppq,
+            beats_per_bar=beats_per_bar,
+            where=f"Pattern {index}",
+            max_channel_count=max_channel_count,
+        )
         chunks.append(enc(224, note_bytes))
     return b"".join(chunks)
 
@@ -1204,6 +1230,116 @@ def _set_time_signature_events(body: bytes, num: int, den: int) -> bytes:
     return bytes(patched) if injected else missing + bytes(out)
 
 
+_BAR0_FALLBACK_NAME_RE = re.compile(r"^\d+/\d+$")
+
+
+def _reconcile_bar0_time_sig_markers(
+    body: bytes,
+    new_num: int,
+    new_den: int,
+    *,
+    need_marker: bool,
+    unicode: bool,
+) -> tuple[bytes, bool]:
+    """Reconcile any existing tick-0 time-signature marker in arrangement 0 after a meter change.
+
+    Returns `(updated_body, updated_existing_in_place)`.
+    """
+    from .flp_writer._events import _MARKER_BASE, _MARKER_GROUP_BOUNDARY, _PATTERN_CONTEXT_END
+
+    enc = flp_writer._encode_event
+    s_enc = flp_writer._encode_string
+    events = list(flp_parser._iter_raw_events(memoryview(body)))
+    has_arr = any(k == 99 for k, _, _ in events)
+    cur_arr: int | None = None if has_arr else 0
+    in_pattern = False
+    groups: list[tuple[int, int]] = []
+    group_open = False
+    for i, (key, payload, _raw) in enumerate(events):
+        if group_open:
+            if key not in _MARKER_GROUP_BOUNDARY:
+                groups[-1] = (groups[-1][0], i + 1)
+                continue
+            group_open = False
+        if key == 99:
+            cur_arr = int.from_bytes(payload, "little")
+            in_pattern = False
+            continue
+        if key == 65:
+            in_pattern = True
+        elif key in _PATTERN_CONTEXT_END:
+            in_pattern = False
+        if cur_arr == 0 and key in (103, 204, 236):
+            cur_arr = None
+        if cur_arr == 0 and key == 148 and not in_pattern:
+            groups.append((i, i + 1))
+            group_open = True
+
+    if not groups:
+        return body, False
+
+    replacements: dict[int, bytes] = {}
+    skip_indices: set[int] = set()
+    reconciled_for_fallback = False
+
+    for start, end in groups:
+        raw_pos = int.from_bytes(events[start][1], "little")
+        ticks = raw_pos & 0x00FFFFFF
+        if ticks != 0:
+            continue
+        group_keys = [events[j][0] for j in range(start + 1, end)]
+        if 33 not in group_keys and 34 not in group_keys:
+            continue
+        old_name = ""
+        for j in range(start + 1, end):
+            if events[j][0] == 205:
+                old_name = flp_parser._string(events[j][1], unicode).strip()
+                break
+        is_pure_fallback = bool(_BAR0_FALLBACK_NAME_RE.fullmatch(old_name)) or not old_name
+
+        if need_marker and not reconciled_for_fallback:
+            rebuilt_grp = bytearray()
+            rebuilt_grp.extend(enc(148, _MARKER_BASE | 0))
+            rebuilt_grp.extend(enc(33, new_num))
+            rebuilt_grp.extend(enc(34, new_den))
+            new_name = f"{new_num}/{new_den}" if is_pure_fallback else old_name
+            for j in range(start + 1, end):
+                k, _p, raw_ev = events[j]
+                if k in (33, 34, 205):
+                    continue
+                rebuilt_grp.extend(bytes(raw_ev))
+            rebuilt_grp.extend(enc(205, s_enc(new_name, unicode)))
+            replacements[start] = bytes(rebuilt_grp)
+            skip_indices.update(range(start + 1, end))
+            reconciled_for_fallback = True
+        elif is_pure_fallback:
+            skip_indices.update(range(start, end))
+        else:
+            rebuilt_grp = bytearray()
+            if new_den == 16:
+                rebuilt_grp.extend(enc(148, 0))
+            else:
+                rebuilt_grp.extend(enc(148, _MARKER_BASE | 0))
+                rebuilt_grp.extend(enc(33, new_num))
+                rebuilt_grp.extend(enc(34, new_den))
+            for j in range(start + 1, end):
+                k, _p, raw_ev = events[j]
+                if k in (33, 34):
+                    continue
+                rebuilt_grp.extend(bytes(raw_ev))
+            replacements[start] = bytes(rebuilt_grp)
+            skip_indices.update(range(start + 1, end))
+
+    if not replacements and not skip_indices:
+        return body, False
+    out = bytearray()
+    for i, (_, _, raw_ev) in enumerate(events):
+        if i in skip_indices:
+            continue
+        out.extend(replacements[i] if i in replacements else bytes(raw_ev))
+    return bytes(out), reconciled_for_fallback
+
+
 def _musical_pow2_bars(span_bars: float) -> float:
     """Round a positive bar span up to a musical power-of-2 bar count (1, 2, 4, 8, 16, ...)."""
     target = max(1e-6, float(span_bars) - 1e-6)
@@ -1287,17 +1423,46 @@ def _expand_sections(
     fallback_bars = 4.0 if default_pattern_bars is None else float(default_pattern_bars)
     placements: list[dict[str, Any]] = []
     markers: list[dict[str, Any]] = []
-    cursor_bar = 1.0
+    cur_bpb = float(beats_per_bar)
+    cursor_ticks = 0.0
     for sec in sections:
         name = str(sec.get("name") or "").strip()
         bars = float(sec.get("bars", fallback_bars))
         if not math.isfinite(bars) or bars <= 0:
             raise ValueError(f"Section {name!r} bars must be > 0")
-        if name:
-            marker: dict[str, Any] = {"name": name, "bar": cursor_bar}
-            if "numerator" in sec and "denominator" in sec:
-                marker["numerator"] = int(sec["numerator"])
-                marker["denominator"] = int(sec["denominator"])
+        raw_num = sec.get("numerator") if sec.get("numerator") is not None else sec.get("time_sig_num")
+        raw_den = sec.get("denominator") if sec.get("denominator") is not None else sec.get("time_sig_den")
+        if (
+            sec.get("numerator") is not None
+            and sec.get("time_sig_num") is not None
+            and sec.get("numerator") != sec.get("time_sig_num")
+        ):
+            raise ValueError(f"Section {name!r} has conflicting 'numerator' and 'time_sig_num'")
+        if (
+            sec.get("denominator") is not None
+            and sec.get("time_sig_den") is not None
+            and sec.get("denominator") != sec.get("time_sig_den")
+        ):
+            raise ValueError(f"Section {name!r} has conflicting 'denominator' and 'time_sig_den'")
+        if (raw_num is None) != (raw_den is None):
+            raise ValueError(f"Section {name!r} must specify both 'numerator' and 'denominator'")
+        has_sec_meter = raw_num is not None and raw_den is not None
+        if has_sec_meter:
+            if isinstance(raw_num, bool) or not isinstance(raw_num, int) or not 1 <= raw_num <= 32:
+                raise ValueError(f"Section {name!r} numerator must be an integer 1..32, got {raw_num!r}")
+            if isinstance(raw_den, bool) or not isinstance(raw_den, int) or raw_den not in (1, 2, 4, 8, 16, 32):
+                raise ValueError(f"Section {name!r} denominator must be a power of 2 (1..32), got {raw_den!r}")
+            cur_bpb = float(raw_num) * 4.0 / float(raw_den)
+        sec_tpb = float(ppq) * cur_bpb
+        sec_start_tick = int(round(cursor_ticks))
+        if name or has_sec_meter:
+            marker: dict[str, Any] = {
+                "name": name or f"{raw_num}/{raw_den}",
+                "position_ticks": sec_start_tick,
+            }
+            if has_sec_meter:
+                marker["numerator"] = int(raw_num)
+                marker["denominator"] = int(raw_den)
             markers.append(marker)
         pat_items = sec.get("patterns") or []
         for lane_offset, item in enumerate(pat_items, start=1):
@@ -1331,22 +1496,22 @@ def _expand_sections(
 
             if not math.isfinite(pat_len) or pat_len < 0.0625:
                 raise ValueError("Section pattern length_bars must be finite and >= 0.0625")
-            # Tile the pattern cleanly across the section's bars.
+            # Tile the pattern cleanly across the section's bars using meter-aware ticks.
             rem = bars
-            cur = cursor_bar
+            cur_tick = cursor_ticks
             while rem > 1e-6:
                 clip_len = min(pat_len, rem)
                 placements.append({
                     "pattern": pat_idx,
                     "track": track,
-                    "start_bar": cur,
-                    "length_bars": clip_len,
+                    "position_ticks": int(round(cur_tick)),
+                    "length_ticks": max(1, int(round(clip_len * sec_tpb))),
                 })
-                cur += clip_len
+                cur_tick += clip_len * sec_tpb
                 rem -= clip_len
                 if len(placements) > 4096:
                     raise ValueError("Expanded section placements exceed safety limit (4096 clips)")
-        cursor_bar += bars
+        cursor_ticks += bars * sec_tpb
     return placements, markers
 
 
@@ -1858,8 +2023,12 @@ def _build_fresh_flp_bytes(
 
     # 3. Patterns + binary 24-byte notes (in quarter-note `ppq` ticks; matches `hdr_ppq * clock_scale`).
     norm_patterns = _normalize_pattern_specs(patterns)
+    final_pat_ids = {int(p["index"]) for p in norm_patterns}
+    final_ch_count = len(ch_specs)
     for pat in norm_patterns:
-        body.extend(_encode_pattern_events(pat, ppq=ppq, beats_per_bar=beats_per_bar, unicode=True))
+        body.extend(_encode_pattern_events(
+            pat, ppq=ppq, beats_per_bar=beats_per_bar, unicode=True, max_channel_count=final_ch_count,
+        ))
 
     # 4. Arrangement 0 (clips BEFORE tracks, matching FL 24.2–26 Empty.flp).
     body.extend(enc(99, 0))
@@ -1885,6 +2054,11 @@ def _build_fresh_flp_bytes(
             if lane > max_track_idx and lane <= 500:
                 max_track_idx = lane
             if "channel" in c and "pattern" not in c:
+                if not 0 <= c["channel"] < final_ch_count:
+                    raise ValueError(
+                        f"Placement references channel {c['channel']}, out of range for "
+                        f"final_channel_count={final_ch_count}"
+                    )
                 clip_buf.extend(
                     flp_writer._build_channel_clip(
                         clip_stride,
@@ -1894,9 +2068,15 @@ def _build_fresh_flp_bytes(
                         position_ticks=c["position_ticks"],
                         length_ticks=c["length_ticks"],
                         ppq=hdr_ppq,
+                        muted=bool(c.get("muted", False)),
                     )
                 )
             else:
+                if c["pattern"] not in final_pat_ids:
+                    raise ValueError(
+                        f"Placement references pattern {c['pattern']}, which does not exist in "
+                        f"final patterns {sorted(final_pat_ids)}"
+                    )
                 clip_buf.extend(
                     flp_writer._build_pattern_clip(
                         clip_stride,
@@ -1906,6 +2086,7 @@ def _build_fresh_flp_bytes(
                         position_ticks=c["position_ticks"],
                         length_ticks=c["length_ticks"],
                         template=None,
+                        muted=bool(c.get("muted", False)),
                     )
                 )
         body.extend(enc(233, bytes(clip_buf)))
@@ -2060,15 +2241,42 @@ def _patch_existing_flp_bytes(
     enc = flp_writer._encode_event
     s_enc = flp_writer._encode_string
 
-    events = list(flp_parser._iter_raw_events(memoryview(source_bytes)[22:]))
+    # Rescale pre-existing source ev 234 envelopes FIRST before appending newly constructed
+    # destination-scaled automation envelopes (prevents double-scaling on meter changes).
+    raw_source_body = bytes(source_bytes[22:])
+    if hdr_ts_override is not None and abs(dst_clock_scale - src_clock_scale) > 1e-9:
+        raw_source_body = _rescale_ev234_envelopes_in_body(
+            raw_source_body, dst_clock_scale / src_clock_scale,
+        )
+    events = list(flp_parser._iter_raw_events(memoryview(raw_source_body)))
     existing_ch_count = (max((int(c["index"]) for c in inspected["channels"]), default=-1) + 1)
     existing_pat_ids = {int(p["index"]) for p in inspected["patterns"]}
     extra_channels = list(channels or [])
-    norm_patterns = _normalize_pattern_specs(patterns, existing_indices=existing_pat_ids)
-    extra_patterns = [p for p in norm_patterns if int(p["index"]) not in existing_pat_ids]
+    final_ch_count = existing_ch_count + len(extra_channels)
+    note_ch_limit = final_ch_count if final_ch_count > 0 else None
+    extra_patterns = _normalize_pattern_specs(patterns, existing_indices=existing_pat_ids)
     replacements = _normalize_pattern_replacements(
-        replace_patterns, existing_pat_ids, ppq=quarter_ppq, beats_per_bar=beats_per_bar,
+        replace_patterns,
+        existing_pat_ids,
+        ppq=quarter_ppq,
+        beats_per_bar=beats_per_bar,
+        max_channel_count=note_ch_limit,
     )
+    final_pat_ids = existing_pat_ids | {int(p["index"]) for p in extra_patterns}
+    if placements:
+        expanded_check = flp_writer._expand_placements(placements, quarter_ppq, beats_per_bar)
+        for c in expanded_check:
+            if "pattern" in c:
+                if final_pat_ids and c["pattern"] not in final_pat_ids:
+                    raise ValueError(
+                        f"Placement references pattern {c['pattern']}, which does not exist in "
+                        f"final patterns {sorted(final_pat_ids)}"
+                    )
+            elif note_ch_limit is not None and not 0 <= c["channel"] < note_ch_limit:
+                raise ValueError(
+                    f"Placement references channel {c['channel']}, out of range for "
+                    f"final_channel_count={note_ch_limit}"
+                )
 
     # Rebuild body: replace tempo/metadata if provided, insert new channels after last channel,
     # insert new patterns before arrangements/mixer.
@@ -2100,7 +2308,10 @@ def _patch_existing_flp_bytes(
                     warnings_out=warnings_out,
                 ))
             for pat in extra_patterns:
-                new_body.extend(_encode_pattern_events(pat, ppq=quarter_ppq, beats_per_bar=beats_per_bar, unicode=unicode))
+                new_body.extend(_encode_pattern_events(
+                    pat, ppq=quarter_ppq, beats_per_bar=beats_per_bar, unicode=unicode,
+                    max_channel_count=note_ch_limit,
+                ))
 
         if key == 156 and tempo is not None:
             new_body.extend(enc(156, int(round(tempo * 1000.0))))
@@ -2125,7 +2336,10 @@ def _patch_existing_flp_bytes(
                 warnings_out=warnings_out,
             ))
         for pat in extra_patterns:
-            new_body.extend(_encode_pattern_events(pat, ppq=quarter_ppq, beats_per_bar=beats_per_bar, unicode=unicode))
+            new_body.extend(_encode_pattern_events(
+                pat, ppq=quarter_ppq, beats_per_bar=beats_per_bar, unicode=unicode,
+                max_channel_count=note_ch_limit,
+            ))
 
     # Prepend tempo/meta right after version event if they weren't already present.
     prefix_extra = bytearray()
@@ -2153,12 +2367,18 @@ def _patch_existing_flp_bytes(
             bytes(new_body), pattern=index, note_payload=notes_payload, name=name, unicode=unicode,
         ))
     if hdr_ts_override is not None:
-        if abs(dst_clock_scale - src_clock_scale) > 1e-9:
-            # Rescale any pre-existing ev 234 envelopes so they retain exact timing under the new ev 18 clock.
-            new_body = bytearray(_rescale_ev234_envelopes_in_body(
-                bytes(new_body), dst_clock_scale / src_clock_scale,
-            ))
         new_body = bytearray(_set_time_signature_events(bytes(new_body), *hdr_ts_override))
+        assert time_signature is not None
+        reconciled_body, updated_bar0 = _reconcile_bar0_time_sig_markers(
+            bytes(new_body),
+            time_signature[0],
+            time_signature[1],
+            need_marker=(bar0_ts_marker is not None),
+            unicode=unicode,
+        )
+        new_body = bytearray(reconciled_body)
+        if updated_bar0:
+            bar0_ts_marker = None
 
     chains = _resolve_mixer_chains(mixer_chains, target_version=version or None)
     if chains:
@@ -2261,6 +2481,7 @@ def _normalize_pattern_replacements(
     *,
     ppq: int,
     beats_per_bar: float,
+    max_channel_count: int | None = None,
 ) -> list[tuple[int, bytes | None, str | None]]:
     """`[(index, ev224 payload or None, name or None)]` for `replace_patterns`, validated."""
     out: list[tuple[int, bytes | None, str | None]] = []
@@ -2285,7 +2506,11 @@ def _normalize_pattern_replacements(
         if name is not None and (not isinstance(name, str) or not name.strip()):
             raise ValueError(f"replace_patterns[{i}].name must be a non-empty string")
         payload = None if notes is None else encode_note_records(
-            notes, ppq=ppq, beats_per_bar=beats_per_bar, where=f"Pattern {index}",
+            notes,
+            ppq=ppq,
+            beats_per_bar=beats_per_bar,
+            where=f"Pattern {index}",
+            max_channel_count=max_channel_count,
         )
         out.append((index, payload, name))
     return out
@@ -2376,11 +2601,11 @@ def build_flp(
         src_file = Path(source_path).expanduser().resolve()
         if not src_file.is_file():
             raise ValueError(f"source_path not found: {src_file}")
-        if src_file == out_file:
+        if _paths_refer_to_same_file(src_file, out_file):
             raise ValueError("Refusing to overwrite source_path in place; choose a distinct output_path")
 
     if out_file.exists() and not overwrite and not dry_run:
-        raise ValueError(f"output_path already exists: {out_file} (pass overwrite=True to replace)")
+        raise FileExistsError(f"output_path already exists: {out_file} (pass overwrite=True to replace)")
     if out_file.exists() and overwrite and not dry_run and is_file_read_only(out_file):
         raise PermissionError(read_only_hint(out_file))
 
@@ -2483,18 +2708,7 @@ def build_flp(
     summary["mixer_route_count"] = len(decoded_routing["routes"])
 
     if not dry_run:
-        out_file.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(prefix=".flmcp-build-", suffix=".flp", dir=str(out_file.parent))
-        try:
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(built)
-            os.replace(tmp_name, out_file)
-        except Exception:
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
-            raise
+        _atomic_write(out_file, built, overwrite=overwrite)
 
     return {
         "ok": True,

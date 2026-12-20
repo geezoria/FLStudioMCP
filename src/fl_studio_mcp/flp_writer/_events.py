@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import errno
+import inspect
 import math
 import os
 import re
@@ -65,23 +67,96 @@ def _verify(rebuilt: bytes) -> dict[str, Any]:
     return info
 
 
-def _atomic_write(dst: Path, payload: bytes) -> None:
+_FSYNC_IGNORABLE = frozenset(
+    e for n in ("EINVAL", "EBADF", "ENOTSUP", "EOPNOTSUPP", "EROFS") if (e := getattr(errno, n, None)) is not None
+)
+_LINK_UNSUPPORTED = frozenset(
+    e for n in ("EXDEV", "EPERM", "EACCES", "EINVAL", "ENOSYS", "ENOTSUP", "EOPNOTSUPP", "EMLINK")
+    if (e := getattr(errno, n, None)) is not None
+)
+_WIN_LINK_UNSUPPORTED = frozenset({1, 5, 17, 50, 87})
+
+
+def _paths_refer_to_same_file(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> bool:
+    """True when `src` and `dst` identify the same file (case-, symlink-, and hardlink-safe)."""
+    src_s, dst_s = str(Path(src).expanduser()), str(Path(dst).expanduser())
+    try:
+        if os.path.samefile(src_s, dst_s):
+            return True
+    except OSError:
+        pass
+    for norm_fn in (os.path.realpath, os.path.abspath):
+        try:
+            if os.path.normcase(os.path.abspath(norm_fn(src_s))) == os.path.normcase(os.path.abspath(norm_fn(dst_s))):
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def _fsync_fd(fd: int) -> None:
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        if exc.errno not in _FSYNC_IGNORABLE:
+            raise
+
+
+def _atomic_write(dst: Path, payload: bytes, *, overwrite: bool = True) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=str(dst.parent), prefix=".flmcp-flp-", suffix=".tmp")
     tmp_path = Path(tmp_name)
     try:
         with os.fdopen(fd, "wb") as tmp:
             tmp.write(payload)
-        os.replace(tmp_path, dst)
+            tmp.flush()
+            _fsync_fd(tmp.fileno())
+        if overwrite:
+            os.replace(tmp_path, dst)
+            return
+        try:
+            os.link(tmp_path, dst)
+        except FileExistsError:
+            raise FileExistsError(f"Output file already exists: {dst}") from None
+        except OSError as exc:
+            if exc.errno not in _LINK_UNSUPPORTED and getattr(exc, "winerror", None) not in _WIN_LINK_UNSUPPORTED:
+                raise
+            out_fd = os.open(str(dst), os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o666)
+            try:
+                with os.fdopen(out_fd, "wb") as out_fh:
+                    out_fh.write(payload)
+                    out_fh.flush()
+                    _fsync_fd(out_fh.fileno())
+            except Exception:
+                try:
+                    dst.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
     finally:
-        tmp_path.unlink(missing_ok=True)
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
-def _dispatch_atomic_write(dst: Path, payload: bytes) -> None:
+def _dispatch_atomic_write(dst: Path, payload: bytes, *, overwrite: bool = True) -> None:
     """Invoke `flp_writer._atomic_write` (preserving package-level monkeypatches)."""
     pkg = sys.modules.get(__package__)
     writer = getattr(pkg, "_atomic_write", _atomic_write) if pkg is not None else _atomic_write
-    writer(dst, payload)
+    if writer is _atomic_write:
+        _atomic_write(dst, payload, overwrite=overwrite)
+        return
+    try:
+        params = inspect.signature(writer).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if "overwrite" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        writer(dst, payload, overwrite=overwrite)
+    else:
+        if not overwrite and dst.exists():
+            raise FileExistsError(f"Output file already exists: {dst}")
+        writer(dst, payload)
 
 
 # ---------------------------------------------------------------------------
@@ -118,14 +193,8 @@ def _detect_stride(raw_clips: bytes, version: tuple[int, ...]) -> tuple[int, byt
 
 
 def _build_pattern_clip(
-    stride: int,
-    max_tracks: int,
-    *,
-    pattern: int,
-    track: int,
-    position_ticks: int,
-    length_ticks: int,
-    template: bytes | None = None,
+    stride: int, max_tracks: int, *, pattern: int, track: int, position_ticks: int, length_ticks: int,
+    template: bytes | None = None, muted: bool = False,
 ) -> bytes:
     if not 1 <= pattern <= 999:
         raise ValueError(f"pattern index {pattern} must be 1–999")
@@ -156,6 +225,9 @@ def _build_pattern_clip(
         max_tracks - track,
         0,  # ungrouped
     )
+    if stride >= 20:
+        flags = struct.unpack_from("<H", buf, 18)[0]
+        struct.pack_into("<H", buf, 18, (flags | 0x2000) if muted else (flags & ~0x2000))
     if stride >= 32:
         # Ensure untrimmed start/end offsets on newly placed pattern clips.
         struct.pack_into("<II", buf, 24, 0xFFFFFFFF, 0xFFFFFFFF)
@@ -166,14 +238,8 @@ def _build_pattern_clip(
 
 
 def _build_channel_clip(
-    stride: int,
-    max_tracks: int,
-    *,
-    channel: int,
-    track: int,
-    position_ticks: int,
-    length_ticks: int,
-    ppq: int = 96,
+    stride: int, max_tracks: int, *, channel: int, track: int, position_ticks: int, length_ticks: int,
+    ppq: int = 96, muted: bool = False,
 ) -> bytes:
     """Build an FL Playlist Audio/Channel Clip record (`item = channel < 20480`)."""
     if isinstance(channel, bool) or not 0 <= channel < _PATTERN_BASE:
@@ -208,6 +274,9 @@ def _build_channel_clip(
         max_tracks - track,
         0,  # ungrouped
     )
+    if stride >= 20:
+        flags = struct.unpack_from("<H", buf, 18)[0]
+        struct.pack_into("<H", buf, 18, (flags | 0x2000) if muted else (flags & ~0x2000))
     return bytes(buf)
 
 
@@ -270,8 +339,12 @@ def _expand_placements(
         if step_tick <= 0:
             raise ValueError(f"placement[{idx}] step must be positive")
 
+        muted_flag = item.get("muted", False)
+        if not isinstance(muted_flag, bool):
+            raise ValueError(f"placement[{idx}].muted must be true or false")
+
         for r in range(repeat):
-            entry: dict[str, int] = {
+            entry: dict[str, Any] = {
                 "track": track,
                 "position_ticks": start_tick + r * step_tick,
                 "length_ticks": length_tick,
@@ -280,6 +353,8 @@ def _expand_placements(
                 entry["channel"] = channel
             else:
                 entry["pattern"] = pattern
+            if muted_flag:
+                entry["muted"] = True
             expanded.append(entry)
     return expanded
 
@@ -527,26 +602,17 @@ def _edit_arrangement(
 
 
 def _write_edit_file(
-    source_path: str | Path,
-    output_path: str | Path | None,
-    apply_fn: Callable[[bytes], tuple[bytes, dict[str, Any]]],
-    *,
-    beats_per_bar: float,
-    overwrite: bool,
-    dry_run: bool,
+    source_path: str | Path, output_path: str | Path | None, apply_fn: Callable[[bytes], tuple[bytes, dict[str, Any]]],
+    *, beats_per_bar: float, overwrite: bool, dry_run: bool,
 ) -> dict[str, Any]:
     """Copy-on-write file wrapper shared by surgical clip and note edits."""
     src = Path(source_path).expanduser().resolve()
     if src.suffix.lower() != ".flp" or not src.is_file():
         return {"ok": False, "error": f"Source .flp file not found: {src}"}
-    dst = (
-        Path(output_path).expanduser().resolve()
-        if output_path is not None
-        else src.with_name(f"{src.stem}_edited.flp")
-    )
+    dst = Path(output_path).expanduser().resolve() if output_path is not None else src.with_name(f"{src.stem}_edited.flp")
     if dst.suffix.lower() != ".flp":
         raise ValueError("output_path must end with .flp")
-    if dst == src:
+    if _paths_refer_to_same_file(src, dst):
         raise ValueError("output_path must differ from source_path (copy-on-write safety)")
     if not dry_run and dst.exists() and not overwrite:
         raise FileExistsError(f"Output file already exists: {dst}. Pass overwrite=True or pick a new output_path.")
@@ -555,15 +621,9 @@ def _write_edit_file(
     data = src.read_bytes()
     rebuilt, summary = apply_fn(data)
     result = {
-        "ok": True,
-        "dry_run": dry_run,
-        "source_path": str(src),
-        "output_path": str(dst),
-        "beats_per_bar": beats_per_bar,
-        "bytes_before": len(data),
-        "bytes_after": len(rebuilt),
-        **summary,
+        "ok": True, "dry_run": dry_run, "source_path": str(src), "output_path": str(dst),
+        "beats_per_bar": beats_per_bar, "bytes_before": len(data), "bytes_after": len(rebuilt), **summary,
     }
     if not dry_run:
-        _dispatch_atomic_write(dst, rebuilt)
+        _dispatch_atomic_write(dst, rebuilt, overwrite=overwrite)
     return result

@@ -70,6 +70,8 @@ def _prepare_audio_with_dc(audio: Any, sr: int | float) -> tuple[Any, Any, int, 
     """Normalize input array, subtract per-channel DC mean, and measure silence + dc_offset."""
     import numpy as np
 
+    from ..loudness import downmix_to_stereo
+
     rate = _pkg()._validate_sr(sr)
     arr = np.asarray(audio, dtype=np.float64)
     if arr.size == 0:
@@ -77,7 +79,8 @@ def _prepare_audio_with_dc(audio: Any, sr: int | float) -> tuple[Any, Any, int, 
     if arr.ndim == 1:
         arr = arr[:, None]
     elif arr.ndim == 2:
-        arr = arr[:, :2]
+        if arr.shape[1] > 2:
+            arr = downmix_to_stereo(arr, keep_mono=True)
     else:
         raise ValueError(f"audio must be 1D (frames,) or 2D (frames, channels), got shape {arr.shape}")
 
@@ -102,16 +105,24 @@ def _read_wav_stdlib(path: Path, max_seconds: float) -> tuple[Any, int]:
     """Stdlib WAV fallback supporting PCM 8/16/24/32-bit and IEEE float32."""
     import numpy as np
 
+    from ..loudness import downmix_to_stereo
+
+    if path.is_file() and path.stat().st_size == 0:
+        raise ValueError(f"Audio file is empty: {path}")
+
     try:
         with wave.open(str(path), "rb") as wf:
             ch, width, sr = wf.getnchannels(), wf.getsampwidth(), wf.getframerate()
             if sr <= 0 or ch < 1:
                 raise ValueError(f"Invalid WAV header in {path}")
             raw = wf.readframes(min(wf.getnframes(), int(sr * max_seconds)))
-    except wave.Error:
-        data_bytes = path.read_bytes()
+    except (wave.Error, EOFError, OSError):
+        try:
+            data_bytes = path.read_bytes()
+        except OSError as exc:
+            raise ValueError(f"Could not decode audio file '{path}': {exc}") from exc
         if len(data_bytes) < 44 or data_bytes[:4] != b"RIFF" or data_bytes[8:12] != b"WAVE":
-            raise ValueError(f"Could not decode audio file: {path}") from None
+            raise ValueError(f"Could not decode audio file '{path}': invalid RIFF/WAVE header") from None
         fmt_tag = channels = sr = bits = 0
         payload = b""
         pos = 12
@@ -125,9 +136,14 @@ def _read_wav_stdlib(path: Path, max_seconds: float) -> tuple[Any, int]:
                 payload = data_bytes[start:end]
             pos = start + csz + (csz & 1)
         if fmt_tag != 3 or bits != 32 or channels < 1 or sr <= 0:
-            raise ValueError(f"Could not decode audio file: {path}") from None
+            raise ValueError(f"Could not decode audio file '{path}': unsupported WAV format") from None
         n_frames = min(len(payload) // (channels * 4), int(sr * max_seconds))
-        return np.frombuffer(payload[: n_frames * channels * 4], dtype="<f4").astype(np.float64).reshape(n_frames, channels)[:, :2], sr
+        arr_f = np.frombuffer(payload[: n_frames * channels * 4], dtype="<f4").astype(np.float64).reshape(n_frames, channels)
+        if not np.isfinite(arr_f).all():
+            raise ValueError("Audio contains non-finite (NaN/Inf) samples")
+        if channels > 2:
+            arr_f = downmix_to_stereo(arr_f, keep_mono=True)
+        return arr_f, sr
 
     if width == 1:
         arr = (np.frombuffer(raw, dtype=np.uint8).astype(np.float64) - 128.0) / 128.0
@@ -143,16 +159,23 @@ def _read_wav_stdlib(path: Path, max_seconds: float) -> tuple[Any, int]:
     else:
         raise ValueError(f"Unsupported WAV sample width ({width} bytes) in {path}")
     n_frames = len(arr) // ch
-    return arr[: n_frames * ch].reshape(n_frames, ch)[:, :2], sr
+    out = arr[: n_frames * ch].reshape(n_frames, ch)
+    if ch > 2:
+        out = downmix_to_stereo(out, keep_mono=True)
+    return out, sr
 
 
 def load_audio_samples(path: str | os.PathLike[str], *, max_seconds: float = MAX_CRITIQUE_SECONDS) -> tuple[Any, int]:
     """Load an audio file into ``(samples_2d_float64, sample_rate)`` lazily."""
     import numpy as np
 
+    from ..loudness import downmix_to_stereo
+
     p = Path(path).expanduser()
     if not p.is_file():
         raise FileNotFoundError(f"Audio file not found: {p}")
+    if p.stat().st_size == 0:
+        raise ValueError(f"Audio file is empty: {p}")
     try:
         import soundfile as sf
     except (ImportError, OSError):
@@ -165,10 +188,17 @@ def load_audio_samples(path: str | os.PathLike[str], *, max_seconds: float = MAX
                     raise ValueError(f"Invalid sample rate in {p}")
                 limit = min(src.frames, int(sr * max_seconds)) if src.frames > 0 else int(sr * max_seconds)
                 data = src.read(frames=limit, dtype="float64", always_2d=True)
-            return np.nan_to_num(data[:, :2], nan=0.0, posinf=0.0, neginf=0.0), sr
-        except Exception:
+        except Exception as exc:
             if p.suffix.lower() != ".wav":
-                raise
+                if isinstance(exc, ValueError):
+                    raise
+                raise ValueError(f"Could not decode audio file '{p}': {exc}") from exc
+        else:
+            if not np.isfinite(data).all():
+                raise ValueError("Audio contains non-finite (NaN/Inf) samples")
+            if data.shape[1] > 2:
+                data = downmix_to_stereo(data, keep_mono=True)
+            return data, sr
     return _pkg()._read_wav_stdlib(p, max_seconds)
 
 

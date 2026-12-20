@@ -296,8 +296,27 @@ def atomic_write_text(target: Path, text: str) -> None:
         raise
 
 
-def quarantine_file(path: Path, reason: str = "corrupt") -> Path | None:
-    """Move an unreadable/corrupt file aside to ``<name>.corrupt-<ns>``; never raises."""
+def quarantine_file(
+    path: Path,
+    reason: str = "corrupt",
+    *,
+    expected_bytes: bytes | None = None,
+) -> Path | None:
+    """Move an unreadable/corrupt file aside to ``<name>.corrupt-<ns>``; never raises.
+
+    When ``expected_bytes`` is provided, re-reads ``path`` right before moving and
+    skips quarantine if another writer already replaced the file with different bytes.
+    """
+    if expected_bytes is not None:
+        try:
+            if path.read_bytes() != expected_bytes:
+                log.debug("Skipping quarantine of %s: file bytes changed before rename", path)
+                return None
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            log.warning("State file %s could not be re-read before quarantine (%s); leaving intact", path, exc)
+            return None
     aside = path.with_name(f"{path.name}.corrupt-{time.time_ns()}")
     try:
         _replace_with_retry(path, aside)
@@ -306,6 +325,45 @@ def quarantine_file(path: Path, reason: str = "corrupt") -> Path | None:
         return None
     log.warning("State file %s is unreadable (%s); quarantined to %s", path, reason, aside)
     return aside
+
+
+def _validate_record_bytes(
+    raw: bytes,
+    *,
+    eff_max_age: float | None,
+) -> tuple[str, dict[str, Any] | None, str | None]:
+    """Validate raw state-file bytes without mutating disk.
+
+    Returns ``('ok', record, None)``, ``('expired', None, None)``, or ``('corrupt', None, reason)``.
+    """
+    try:
+        text = raw.decode("utf-8")
+        record = json.loads(text)
+    except (UnicodeDecodeError, ValueError) as exc:
+        return "corrupt", None, f"invalid JSON: {exc}"
+
+    if not isinstance(record, dict) or not isinstance(record.get("data"), dict):
+        return "corrupt", None, "invalid state record envelope"
+
+    gen_raw = record.get("generation")
+    if gen_raw is None:
+        record = {**record, "generation": 0}
+    elif isinstance(gen_raw, bool) or not isinstance(gen_raw, int) or gen_raw < 0:
+        return "corrupt", None, "invalid generation counter"
+
+    saved_at = record.get("saved_at")
+    if saved_at is not None and (
+        isinstance(saved_at, bool) or not isinstance(saved_at, (int, float)) or not math.isfinite(saved_at)
+    ):
+        return "corrupt", None, "invalid saved_at timestamp"
+
+    if eff_max_age is not None:
+        if saved_at is None:
+            return "corrupt", None, "missing saved_at timestamp"
+        if time.time() - float(saved_at) > eff_max_age:
+            return "expired", None, None
+
+    return "ok", record, None
 
 
 def _load_state_record_status(
@@ -327,39 +385,33 @@ def _load_state_record_status(
         log.warning("State file %s could not be read (%s); ignoring without overwriting", path, exc)
         return "io_error", None
 
+    vstatus, record, reason = _validate_record_bytes(raw, eff_max_age=eff_max_age)
+    if vstatus == "ok":
+        return "ok", record
+    if vstatus == "expired":
+        return "missing", None
+
+    # Acquire the writer lock and re-read before quarantining so we never move aside
+    # a healthy state file freshly replaced by a concurrent peer writer.
     try:
-        text = raw.decode("utf-8")
-        record = json.loads(text)
-    except (UnicodeDecodeError, ValueError) as exc:
-        quarantine_file(path, f"invalid JSON: {exc}")
-        return "corrupt", None
-
-    if not isinstance(record, dict) or not isinstance(record.get("data"), dict):
-        quarantine_file(path, "invalid state record envelope")
-        return "corrupt", None
-
-    gen_raw = record.get("generation")
-    if gen_raw is None:
-        record = {**record, "generation": 0}
-    elif isinstance(gen_raw, bool) or not isinstance(gen_raw, int) or gen_raw < 0:
-        quarantine_file(path, "invalid generation counter")
-        return "corrupt", None
-
-    saved_at = record.get("saved_at")
-    if saved_at is not None and (
-        isinstance(saved_at, bool) or not isinstance(saved_at, (int, float)) or not math.isfinite(saved_at)
-    ):
-        quarantine_file(path, "invalid saved_at timestamp")
-        return "corrupt", None
-
-    if eff_max_age is not None:
-        if saved_at is None:
-            quarantine_file(path, "missing saved_at timestamp")
+        with state_lock(namespace, base_dir=base_dir):
+            try:
+                current_raw = path.read_bytes()
+            except FileNotFoundError:
+                return "missing", None
+            except OSError as exc:
+                log.warning("State file %s could not be re-read under lock (%s); leaving intact", path, exc)
+                return "io_error", None
+            cur_status, cur_record, cur_reason = _validate_record_bytes(current_raw, eff_max_age=eff_max_age)
+            if cur_status == "ok":
+                return "ok", cur_record
+            if cur_status == "expired":
+                return "missing", None
+            quarantine_file(path, cur_reason or reason or "corrupt", expected_bytes=current_raw)
             return "corrupt", None
-        if time.time() - float(saved_at) > eff_max_age:
-            return "missing", None
-
-    return "ok", record
+    except OSError as exc:
+        log.warning("Could not acquire state lock for %s to verify corruption (%s); leaving intact", path, exc)
+        return "io_error", None
 
 
 def load_state_status(

@@ -24,9 +24,13 @@ import tempfile
 import threading
 import time
 from collections import Counter, defaultdict
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
+
+from . import state_store
 
 log = logging.getLogger(__name__)
 
@@ -262,17 +266,77 @@ def _resolve_path(memory: dict[str, Any] | None, flp_path, project_name, bridge_
                        project_name=project_name or memory.get("project_name"), bridge_dir=bridge_dir)
 
 
+def _memory_lock_target(target: Path) -> tuple[str, Path]:
+    """Return ``(namespace, lock_base_dir)`` for cross-process locking of a sidecar/profile file."""
+    norm = state_store._canonical_lock_path_str(target)
+    digest = hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
+    return f"mem_{digest}", target.parent / ".locks"
+
+
+@contextmanager
+def _memory_file_lock(target: Path, *, timeout: float = 5.0) -> Iterator[None]:
+    """Acquire an exclusive in-process + cross-process lock for ``target``."""
+    ns, lock_dir = _memory_lock_target(target)
+    with state_store.state_lock(ns, base_dir=lock_dir, timeout=timeout, always_lock=True):
+        yield
+
+
+def _parse_json_object_bytes(raw: bytes) -> dict[str, Any]:
+    data = json.loads(raw.decode("utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("top level is not an object")
+    return data
+
+
+def _quarantine_corrupt_json_locked(
+    target: Path,
+    observed_raw: bytes,
+    reason: Exception,
+    *,
+    kind_label: str,
+) -> tuple[str, dict[str, Any] | None, str | None]:
+    """Acquire the per-file writer lock, re-read ``target``, and only quarantine if still invalid.
+
+    Returns ``('ok', parsed_dict, None)``, ``('missing', None, None)``,
+    ``('corrupt', None, None)``, or ``('io_error', None, err_detail)``.
+    """
+    try:
+        with _memory_file_lock(target):
+            try:
+                current_raw = target.read_bytes()
+            except FileNotFoundError:
+                return "missing", None, None
+            except OSError as exc:
+                log.warning("%s %s could not be re-read under lock (%s); leaving intact", kind_label, target, exc)
+                return "io_error", None, str(exc) or type(exc).__name__
+            try:
+                return "ok", _parse_json_object_bytes(current_raw), None
+            except (ValueError, TypeError, OverflowError) as cur_exc:
+                if current_raw == observed_raw or cur_exc is not None:
+                    aside = target.with_name(f"{target.name}.corrupt-{int(time.time() * 1_000_000)}")
+                    log.warning("%s %s is unreadable (%s); moving it to %s", kind_label, target, cur_exc or reason, aside)
+                    try:
+                        _replace_with_retry(str(target), aside)
+                    except OSError:
+                        log.exception("Could not move the corrupt %s aside", kind_label.lower())
+                    return "corrupt", None, None
+    except OSError as exc:
+        log.warning("Could not lock %s %s to verify corruption (%s); leaving intact", kind_label.lower(), target, exc)
+        return "io_error", None, str(exc) or type(exc).__name__
+    return "corrupt", None, None
+
+
 def load_memory(flp_path: str | os.PathLike | None = None, *, project_name: str | None = None,
                 bridge_dir: str | os.PathLike | None = None,
                 path: str | os.PathLike | None = None) -> dict[str, Any]:
     """Load a project's memory, or a fresh default when none exists yet.
 
-    A corrupt file is moved aside to ``<name>.corrupt-<unix microseconds>`` and
-    a fresh memory is returned, so one bad write never blocks the tools. A file
-    that merely can't be read right now (locked, permissions, a sync client) is
-    left where it is: this call returns a fresh memory carrying the transient
-    key ``_read_error``, and ``save_memory`` refuses to write such a memory so
-    the real file is never replaced by defaults.
+    A corrupt file is verified under the sidecar writer lock before being moved
+    aside to ``<name>.corrupt-<unix microseconds>`` so a peer's freshly written
+    healthy file is never quarantined. A file that merely can't be read right now
+    (locked, permissions, a sync client) is left where it is: this call returns a
+    fresh memory carrying the transient key ``_read_error``, and ``save_memory``
+    refuses to write such a memory so the real file is never replaced by defaults.
     """
     target = _resolve_path(None, flp_path, project_name, bridge_dir, path)
     if path is not None or flp_path is not None:
@@ -290,18 +354,18 @@ def load_memory(flp_path: str | os.PathLike | None = None, *, project_name: str 
         fresh[READ_ERROR_KEY] = str(exc) or type(exc).__name__
         return fresh
     try:
-        data = json.loads(raw.decode("utf-8"))
-        if not isinstance(data, dict):
-            raise ValueError("top level is not an object")
+        data = _parse_json_object_bytes(raw)
         return normalize_memory(data, flp_path=flp_path, project_name=project_name)
     except (ValueError, TypeError, OverflowError) as exc:
-        aside = target.with_name(f"{target.name}.corrupt-{int(time.time() * 1_000_000)}")
-        log.warning("Project memory %s is unreadable (%s); moving it to %s", target, exc, aside)
-        try:
-            os.replace(target, aside)
-        except OSError:
-            log.exception("Could not move the corrupt project memory aside")
-        return default_memory(project_name, flp_path)
+        status, recovered, err_detail = _quarantine_corrupt_json_locked(
+            target, raw, exc, kind_label="Project memory",
+        )
+        if status == "ok" and recovered is not None:
+            return normalize_memory(recovered, flp_path=flp_path, project_name=project_name)
+        fresh = default_memory(project_name, flp_path)
+        if status == "io_error" and err_detail:
+            fresh[READ_ERROR_KEY] = err_detail
+        return fresh
 
 
 _REPLACE_RETRY_DELAYS_SEC = (0.02, 0.04, 0.06, 0.08, 0.1)
@@ -363,10 +427,71 @@ def save_memory(memory: dict[str, Any], *, flp_path: str | os.PathLike | None = 
     from . import path_guard
 
     target = path_guard.guard_path(target, mode="write", purpose="project memory", allow_missing=True)
-    _atomic_write_text(target, json.dumps(clean, indent=2, ensure_ascii=False, sort_keys=False) + "\n")
+    with _memory_file_lock(target):
+        _atomic_write_text(target, json.dumps(clean, indent=2, ensure_ascii=False, sort_keys=False) + "\n")
     memory.clear()
     memory.update(clean)
     return target
+
+
+_MEMORY_TOP_KEYS = frozenset({
+    "schema_version", "channel_roles", "mixer_roles", "decisions", "producer_preferences", "musical_context",
+})
+
+
+def update_project_memory(
+    flp_path: str | os.PathLike | None = None,
+    updater: Callable[[dict[str, Any]], Any] | None = None,
+    *,
+    project_path: str | os.PathLike | None = None,
+    updater_fn: Callable[[dict[str, Any]], Any] | None = None,
+    project_name: str | None = None,
+    bridge_dir: str | os.PathLike | None = None,
+    path: str | os.PathLike | None = None,
+    timeout: float = 5.0,
+    raise_on_read_error: bool = True,
+) -> dict[str, Any]:
+    """Atomically read-modify-write a project's memory sidecar under a cross-process lock.
+
+    ``updater(memory)`` may mutate ``memory`` in place and return ``None`` (or a helper
+    return value such as ``record_decision``'s entry), or return a replacement memory dict.
+    """
+    eff_flp = flp_path if flp_path is not None else project_path
+    eff_updater = updater if updater is not None else updater_fn
+    if not callable(eff_updater):
+        raise ValueError("updater must be callable")
+    target = _resolve_path(None, eff_flp, project_name, bridge_dir, path)
+    if path is not None or eff_flp is not None:
+        from . import path_guard
+
+        target = path_guard.guard_path(target, mode="write", purpose="project memory", allow_missing=True)
+
+    load_kwargs: dict[str, Any] = {"project_name": project_name}
+    save_kwargs: dict[str, Any] = {"flp_path": eff_flp, "project_name": project_name}
+    if bridge_dir is not None:
+        load_kwargs["bridge_dir"] = bridge_dir
+        save_kwargs["bridge_dir"] = bridge_dir
+    if path is not None:
+        load_kwargs["path"] = path
+        save_kwargs["path"] = path
+
+    with _memory_file_lock(target, timeout=timeout):
+        memory = load_memory(eff_flp, **load_kwargs)
+        read_error = memory.get(READ_ERROR_KEY)
+        if read_error:
+            if raise_on_read_error:
+                raise OSError(
+                    f"Refusing to overwrite {target}: initial load failed ({read_error}); retry when readable"
+                )
+            return memory
+        result = eff_updater(memory)
+        to_save = (
+            result
+            if isinstance(result, dict) and result is not memory and (_MEMORY_TOP_KEYS & set(result))
+            else memory
+        )
+        save_memory(to_save, **save_kwargs)
+        return to_save
 
 
 # ---------------------------------------------------------------------------
@@ -869,7 +994,7 @@ def _normalize_profile(data: Any) -> dict[str, Any]:
 
 
 def load_producer_profile(path: Path | None = None) -> dict[str, Any]:
-    """Load the global producer profile (defaults when absent; quarantines corrupt JSON)."""
+    """Load the global producer profile (defaults when absent; verifies under lock before quarantine)."""
     target = _resolve_profile_path(path)
     if not target.is_file():
         return default_producer_profile()
@@ -881,18 +1006,18 @@ def load_producer_profile(path: Path | None = None) -> dict[str, Any]:
         fresh[READ_ERROR_KEY] = str(exc) or type(exc).__name__
         return fresh
     try:
-        data = json.loads(raw.decode("utf-8"))
-        if not isinstance(data, dict):
-            raise ValueError("top level is not an object")
+        data = _parse_json_object_bytes(raw)
         return _normalize_profile(data)
     except (ValueError, TypeError, OverflowError) as exc:
-        aside = target.with_name(f"{target.name}.corrupt-{int(time.time() * 1_000_000)}")
-        log.warning("Producer profile %s is unreadable (%s); moving it to %s", target, exc, aside)
-        try:
-            os.replace(target, aside)
-        except OSError:
-            log.exception("Could not move the corrupt producer profile aside")
-        return default_producer_profile()
+        status, recovered, err_detail = _quarantine_corrupt_json_locked(
+            target, raw, exc, kind_label="Producer profile",
+        )
+        if status == "ok" and recovered is not None:
+            return _normalize_profile(recovered)
+        fresh = default_producer_profile()
+        if status == "io_error" and err_detail:
+            fresh[READ_ERROR_KEY] = err_detail
+        return fresh
 
 
 def _merge_profile_updates(profile: dict[str, Any], updates: dict[str, Any]) -> dict[str, Any]:
@@ -982,8 +1107,9 @@ def update_producer_profile(updates: dict[str, Any], path: Path | None = None) -
     """Merge ``updates`` into the global producer profile and write it atomically."""
     if not isinstance(updates, dict):
         raise ValueError("updates must be a dict")
-    with _PROFILE_LOCK:
-        return _update_producer_profile_locked(updates, path)
+    target = _resolve_profile_path(path)
+    with _PROFILE_LOCK, _memory_file_lock(target):
+        return _update_producer_profile_locked(updates, target)
 
 
 def _update_producer_profile_locked(updates: dict[str, Any], path: Path | None) -> dict[str, Any]:
@@ -1062,8 +1188,9 @@ def learn_from_journal(entries: list[dict[str, Any]], path: Path | None = None) 
     """
     if not isinstance(entries, (list, tuple)):
         raise ValueError("entries must be a list of journal entry dicts")
-    with _PROFILE_LOCK:
-        return _learn_from_journal_locked(entries, path)
+    target = _resolve_profile_path(path)
+    with _PROFILE_LOCK, _memory_file_lock(target):
+        return _learn_from_journal_locked(entries, target)
 
 
 def _learn_from_journal_locked(entries: list[dict[str, Any]] | tuple, path: Path | None) -> dict[str, Any]:

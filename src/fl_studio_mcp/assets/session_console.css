@@ -211,3 +211,6 @@ ul.health-list li.skipped{border-left:3px solid var(--muted)}
 .ab-legend .ab-leg-b::before{background:var(--accent2)}
 @media (max-width:640px){.meter-strip{gap:8px 10px}.meter-transport{flex:1 1 100%}.transport-controls{flex:1 1 auto}.transport-btn{min-height:36px;flex:1 1 0}.meter-bars{grid-template-columns:repeat(2,minmax(0,1fr))}.delivery-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.meter-bridge-row{flex-wrap:wrap}}
 @media (max-width:460px){.gauges{grid-template-columns:1fr}.meter-bars{grid-template-columns:1fr;min-width:0;flex:1 1 100%}.delivery-grid{grid-template-columns:1fr}}
+@media (prefers-reduced-motion: reduce){
+  *,*::before,*::after{animation-duration:.01ms !important;animation-iteration-count:1 !important;transition-duration:.01ms !important;scroll-behavior:auto !important}
+}

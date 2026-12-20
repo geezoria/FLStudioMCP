@@ -585,7 +585,13 @@ class BridgeClient:
                 if time.monotonic() >= deadline:
                     raise TimeoutError("timed out before dispatch")
                 request_id = self._next_id(heartbeat)
-                self._write_command(encode_command(request_id, payload), deadline)
+                # Bind the command to the controller instance that wrote this heartbeat, so a
+                # restarted FL (new nonce) ignores it instead of running it late.
+                nonce = heartbeat.get("session_nonce")
+                bound: dict[str, Any] = (
+                    {"target_nonce": nonce} if isinstance(nonce, str) and nonce else {}
+                )
+                self._write_command(encode_command(request_id, {**payload, **bound}), deadline)
                 raw_pid = heartbeat.get("pid")
                 fl_pid = raw_pid if type(raw_pid) is int and raw_pid > 0 else None
                 try:
@@ -594,7 +600,7 @@ class BridgeClient:
                     # Replace any unread command with a no-op while preserving the ID.
                     # A handler that already started may still finish.
                     try:
-                        self._write_command(encode_command(request_id, {"batch": []}),
+                        self._write_command(encode_command(request_id, {"batch": [], **bound}),
                                             time.monotonic() + 0.05)
                     except OSError:
                         log.warning("could not clear timed-out bridge command %s", request_id)

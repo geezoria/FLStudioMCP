@@ -108,8 +108,23 @@ def _is_within_fl_preset_roots(resolved: Path) -> bool:
     return any(path_guard._is_within(resolved, root) for root in _fl_preset_roots())
 
 
+def _guard_network_preset_path(text: str, *, purpose: str) -> Path | None:
+    """Guard a UNC/NT-namespace path lexically, before any resolve()/is_file() can reach SMB.
+
+    Returns None for every other path. Raises `ValueError` unless the share is allow-listed.
+    """
+    if sys.platform == "win32" and text.replace("/", "\\").startswith("\\??\\"):
+        raise ValueError(f"Refusing read access to sensitive {purpose} path (Windows device namespace): {text!r}.")
+    if path_guard._parse_win_unc(text) is None:
+        return None
+    return path_guard.guard_path(text, mode="read", purpose=purpose, allow_missing=True)
+
+
 def _guard_resolved_preset_path(raw: str | os.PathLike[str], *, purpose: str = "effect preset") -> Path:
     """Enforce `path_guard` on any resolved `.fst` path outside FL's own preset/database trees."""
+    network_path = _guard_network_preset_path(os.fspath(raw), purpose=purpose)
+    if network_path is not None:
+        return network_path
     resolved = path_guard._resolve_path(raw, purpose=purpose)
     if _is_within_fl_preset_roots(resolved):
         return resolved
@@ -151,6 +166,8 @@ def _guard_preset_arg_if_path_like(
 
     if path_guard._is_win_device_namespace(stripped):
         path_guard.guard_path(value, mode="read", purpose=purpose, allow_missing=True)
+    if _guard_network_preset_path(stripped, purpose=purpose) is not None:
+        return value
 
     has_drive_prefix = bool(re.match(r"^[A-Za-z]:[/\\]", stripped))
     has_non_drive_colon = ":" in (stripped[2:] if has_drive_prefix else stripped)

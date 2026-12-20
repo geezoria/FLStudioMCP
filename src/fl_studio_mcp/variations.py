@@ -200,6 +200,224 @@ def _safe_call(client: Any, errors: list[str], method: str, **params: Any) -> An
 # ---------------------------------------------------------------------------
 
 
+def _clean_project_title(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    text = re.sub(r"\s*\*+$", "", text).strip()
+    if text.casefold().endswith(".flp") and len(text) > 4:
+        text = text[:-4].strip()
+    return text or None
+
+
+def _norm_project_path(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        resolved = str(Path(text).expanduser().resolve(strict=False))
+    except OSError:
+        resolved = text
+    return resolved.replace("\\", "/").casefold()
+
+
+def _parse_ownership(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    out: dict[str, Any] = {}
+    for key in ("session_id", "project_title", "project_path"):
+        val = raw.get(key)
+        if isinstance(val, str) and val.strip():
+            out[key] = val.strip()
+    fps = raw.get("pattern_fingerprints")
+    if isinstance(fps, dict):
+        clean_fps = {
+            str(k): str(v).strip()
+            for k, v in fps.items()
+            if str(k).strip().isdigit() and isinstance(v, str) and v.strip()
+        }
+        if clean_fps:
+            out["pattern_fingerprints"] = clean_fps
+    return out or None
+
+
+def _capture_client_ownership(client: Any) -> dict[str, Any]:
+    """Best-effort project identity probe on full bridge clients (skips strict unit fakes)."""
+    out: dict[str, Any] = {}
+    if client is None or not callable(getattr(client, "is_connected", None)):
+        return out
+    try:
+        meta = client.call("project.metadata")
+    except Exception:  # noqa: BLE001
+        return out
+    if isinstance(meta, dict):
+        title = _clean_project_title(meta.get("title") or meta.get("project_title"))
+        if title:
+            out["project_title"] = title
+        ppath = meta.get("project_path") or meta.get("path")
+        if isinstance(ppath, str) and ppath.strip():
+            out["project_path"] = ppath.strip()
+    return out
+
+
+def _probe_live_project_for_verification(client: Any, *, need_patterns: bool) -> dict[str, Any]:
+    """Query live FL Studio for project identity and optional pattern list to verify take ownership."""
+    live: dict[str, Any] = {"title": None, "path": None, "patterns": None}
+    if client is None:
+        return live
+    try:
+        meta = client.call("project.metadata")
+        if isinstance(meta, dict) and meta.get("ok") is not False:
+            live["title"] = _clean_project_title(meta.get("title") or meta.get("project_title"))
+            ppath = meta.get("project_path") or meta.get("path")
+            if isinstance(ppath, str) and ppath.strip():
+                live["path"] = ppath.strip()
+    except Exception:  # noqa: BLE001
+        pass
+    if need_patterns:
+        try:
+            plist = client.call("patterns.list")
+            rows = plist.get("patterns") if isinstance(plist, dict) else (plist if isinstance(plist, list) else None)
+            if isinstance(rows, list):
+                by_idx: dict[int, str] = {}
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    idx = row.get("index")
+                    name = row.get("name")
+                    if isinstance(idx, int) and not isinstance(idx, bool) and isinstance(name, str):
+                        by_idx[idx] = name.strip()
+                live["patterns"] = by_idx
+        except Exception:  # noqa: BLE001
+            pass
+    return live
+
+
+def _verify_take_ownership(
+    batch: dict[str, Any],
+    pattern_indices: list[int],
+    client: Any,
+    *,
+    current_session_id: str,
+    flp_path: str | Path | None = None,
+    allow_unverified: bool = False,
+) -> tuple[bool, str | None]:
+    """Verify live FL project ownership before executing destructive FL mutations on persisted takes.
+
+    Same-session batches proceed seamlessly unless an explicit contradicting ``flp_path`` is
+    supplied. Persisted batches loaded from a prior session (or legacy v1.2.1 batches without
+    ownership metadata) must positively match the currently open FL project (and pattern
+    fingerprints when available) before any ``patterns.clear`` / ``patterns.select`` / patch
+    restore executes.
+    """
+    if client is None or allow_unverified:
+        return True, None
+    ownership = _parse_ownership(batch.get("ownership"))
+    from_prior = bool(batch.get("from_prior_session"))
+    same_session = (
+        not from_prior
+        and ownership is not None
+        and ownership.get("session_id") == current_session_id
+    )
+    if same_session:
+        if flp_path is not None and ownership.get("project_path"):
+            if _norm_project_path(flp_path) != _norm_project_path(ownership["project_path"]):
+                return (
+                    False,
+                    f"project_ownership_mismatch: take batch belongs to {ownership['project_path']!r}, "
+                    f"not {str(flp_path)!r}",
+                )
+        return True, None
+
+    # Prior-session or foreign persisted batch: require verifiable ownership before live FL edits.
+    if ownership is None:
+        return (
+            False,
+            "unverified_legacy_take: persisted take batch has no project ownership binding "
+            "(legacy v1.2.1 format); refusing to clear or modify live FL Studio patterns",
+        )
+    bound_title = _clean_project_title(ownership.get("project_title"))
+    bound_path = ownership.get("project_path")
+    bound_fps: dict[str, str] = ownership.get("pattern_fingerprints") or {}
+    if not bound_title and not bound_path and not bound_fps:
+        return (
+            False,
+            "unverified_persisted_take: persisted take batch carries no project title, path, "
+            "or pattern fingerprint; refusing destructive FL Studio edits",
+        )
+
+    live = _probe_live_project_for_verification(client, need_patterns=bool(bound_fps and pattern_indices))
+    live_title = live["title"]
+    live_path = live["path"] or (str(flp_path) if flp_path is not None else None)
+    live_patterns = live["patterns"]
+
+    verified_project = False
+    if bound_path:
+        if not live_path:
+            return (
+                False,
+                f"ownership_unverifiable: batch is bound to project {bound_path!r}, "
+                "but live FL Studio did not report a matching project path",
+            )
+        if _norm_project_path(bound_path) != _norm_project_path(live_path):
+            return (
+                False,
+                f"project_ownership_mismatch: batch belongs to project {bound_path!r}, "
+                f"not currently open project {live_path!r}",
+            )
+        verified_project = True
+
+    if bound_title:
+        if not live_title:
+            return (
+                False,
+                f"ownership_unverifiable: batch is bound to project {bound_title!r}, "
+                "but live FL Studio did not report a project title",
+            )
+        if bound_title.casefold() != live_title.casefold():
+            return (
+                False,
+                f"project_ownership_mismatch: batch belongs to project {bound_title!r}, "
+                f"but FL Studio currently has {live_title!r} open",
+            )
+        verified_project = True
+
+    verified_patterns = False
+    if bound_fps and pattern_indices:
+        if live_patterns is None:
+            if not verified_project:
+                return (
+                    False,
+                    "ownership_unverifiable: could not inspect live FL patterns to verify "
+                    "pattern ownership fingerprints before patterns.clear()",
+                )
+        else:
+            for idx in pattern_indices:
+                expected_name = bound_fps.get(str(idx))
+                if not expected_name:
+                    continue
+                actual_name = live_patterns.get(idx)
+                if actual_name is None or actual_name.casefold() != expected_name.casefold():
+                    return (
+                        False,
+                        f"pattern_fingerprint_mismatch: pattern {idx} in live FL Studio is "
+                        f"{actual_name!r}, expected take pattern {expected_name!r}",
+                    )
+            verified_patterns = True
+
+    if not verified_project and not verified_patterns:
+        return (
+            False,
+            "ownership_unverifiable: could not positively verify persisted take batch ownership "
+            "against the currently open FL Studio project",
+        )
+    return True, None
+
+
 class TakesStore:
     """Thread-safe record of variation batches and the fate of each take (optionally persisted)."""
 
@@ -209,6 +427,7 @@ class TakesStore:
         *,
         persist: bool = False,
         state_dir: Path | None = None,
+        session_id: str | None = None,
     ) -> None:
         self._lock = threading.RLock()
         self._batches: OrderedDict[str, dict[str, Any]] = OrderedDict()
@@ -216,11 +435,20 @@ class TakesStore:
         self._cleared_batch_ids: OrderedDict[str, None] = OrderedDict()
         self._cleared_at: float | None = None
         self._max = max(1, int(max_batches))
+        self._session_id = (
+            session_id.strip()
+            if isinstance(session_id, str) and session_id.strip()
+            else uuid.uuid4().hex[:12]
+        )
         self._persist = bool(persist)
         self._state_dir = Path(state_dir).expanduser() if state_dir is not None else None
         self._load_failed = False
         if self._persist and state_store.is_persistence_enabled():
             self._load_persisted()
+
+    @property
+    def session_id(self) -> str:
+        return self._session_id
 
     @staticmethod
     def _parse_persisted_batches(data: Any) -> list[dict[str, Any]]:
@@ -272,6 +500,9 @@ class TakesStore:
                 "meta": copy.deepcopy(row["meta"]) if isinstance(row.get("meta"), dict) else {},
                 "takes": clean_takes,
             }
+            ownership = _parse_ownership(row.get("ownership"))
+            if ownership is not None:
+                entry["ownership"] = ownership
             created_ts_raw = row.get("created_ts")
             if (
                 isinstance(created_ts_raw, (int, float))
@@ -306,6 +537,7 @@ class TakesStore:
                 for batch in prior:
                     bid = batch["batch_id"]
                     if bid not in self._batches and not _batch_is_cleared(batch, self._cleared_at, self._cleared_batch_ids):
+                        batch["from_prior_session"] = True
                         merged[bid] = batch
                         self._batch_locks.setdefault(bid, threading.RLock())
                 for bid, batch in self._batches.items():
@@ -475,7 +707,11 @@ class TakesStore:
             log.warning("Not saving takes state: existing file still cannot be read; refusing to overwrite")
             return
 
-        local_batches = OrderedDict((bid, copy.deepcopy(b)) for bid, b in self._batches.items())
+        local_batches = OrderedDict()
+        for bid, b in self._batches.items():
+            bcopy = copy.deepcopy(b)
+            bcopy.pop("from_prior_session", None)
+            local_batches[bid] = bcopy
         local_tombstones = list(self._cleared_batch_ids.keys())
         local_cleared_at = self._cleared_at
         synced_meta: dict[str, Any] = {}
@@ -572,6 +808,7 @@ class TakesStore:
             ]
             for batch in filtered[-self._max:]:
                 bid = batch["batch_id"]
+                batch["from_prior_session"] = True
                 self._batches[bid] = batch
                 self._batch_locks[bid] = threading.RLock()
 
@@ -594,6 +831,7 @@ class TakesStore:
         takes: list[dict[str, Any]],
         label: str = "",
         meta: dict[str, Any] | None = None,
+        ownership: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Store a batch; every take gets a `take_id`, a 1-based `index` and status `pending`."""
         if kind not in BATCH_KINDS:
@@ -602,6 +840,7 @@ class TakesStore:
             raise ValueError("A batch needs at least one take")
         batch_id = uuid.uuid4().hex[:10]
         stored_takes: list[dict[str, Any]] = []
+        pattern_fps: dict[str, str] = {}
         for i, raw in enumerate(takes, start=1):
             take = {"take_id": f"{batch_id}-{i}", "batch_id": batch_id, "index": i, "status": "pending"}
             for key in _TAKE_KEYS:
@@ -610,14 +849,36 @@ class TakesStore:
             take.setdefault("label", f"Take {i}")
             if take.get("owned_pattern"):
                 take.setdefault("fl_cleared", False)
+                if take.get("pattern_index") and isinstance(take.get("label"), str) and take["label"].strip():
+                    pattern_fps[str(int(take["pattern_index"]))] = take["label"].strip()
             stored_takes.append(take)
+        clean_meta = copy.deepcopy(meta or {})
+        eff_ownership: dict[str, Any] = {"session_id": self._session_id}
+        if isinstance(ownership, dict):
+            parsed_own = _parse_ownership(ownership)
+            if parsed_own:
+                eff_ownership.update(parsed_own)
+        if "project_title" not in eff_ownership:
+            mt = _clean_project_title(clean_meta.get("project_title"))
+            if mt:
+                eff_ownership["project_title"] = mt
+        if "project_path" not in eff_ownership:
+            mp = clean_meta.get("project_path")
+            if isinstance(mp, str) and mp.strip():
+                eff_ownership["project_path"] = mp.strip()
+        if pattern_fps:
+            existing_fps = dict(eff_ownership.get("pattern_fingerprints") or {})
+            for k, v in pattern_fps.items():
+                existing_fps.setdefault(k, v)
+            eff_ownership["pattern_fingerprints"] = existing_fps
         batch = {
             "batch_id": batch_id,
             "kind": kind,
             "label": str(label or ""),
             "created_at": _now_iso(),
             "created_ts": time.time(),
-            "meta": copy.deepcopy(meta or {}),
+            "meta": clean_meta,
+            "ownership": eff_ownership,
             "takes": stored_takes,
         }
         with self._lock:
@@ -696,17 +957,23 @@ class TakesStore:
         discard_others: bool = True,
         log_memory: bool = True,
         flp_path: str | Path | None = None,
+        allow_unverified: bool = False,
     ) -> dict[str, Any]:
         """Keep one take; optionally discard its pending siblings and apply it in FL.
 
         With `call_bridge`, a compose take's pattern is selected (and discarded siblings'
         generated patterns are cleared); a plugin take's snapshot is restored onto its
-        plugin. Bridge problems are reported in `bridge_errors`, not raised.
+        plugin. Persisted batches from a prior session (or legacy batches without
+        ownership metadata) must verify against the currently open FL project before
+        executing destructive FL calls, unless `allow_unverified=True`.
         """
         client = as_client(call_bridge)
         batch_lock = self._get_batch_lock(take_id)
         errors: list[str] = []
+        warnings: list[str] = []
         applied: dict[str, Any] = {}
+        ownership_verified = True
+        ownership_mismatch = False
         with batch_lock:
             with self._lock:
                 batch, take = self._find(take_id)
@@ -743,39 +1010,63 @@ class TakesStore:
 
             cleared_ids: set[str] = set()
             cleared_patterns: list[int] = []
-            if client is not None:
-                for other in to_clear:
-                    err_before = len(errors)
-                    idx = int(other["pattern_index"])
-                    _safe_call(client, errors, "patterns.clear", index=idx)
-                    if len(errors) == err_before:
-                        cleared_ids.add(other["take_id"])
-                        cleared_patterns.append(idx)
-                if cleared_patterns:
-                    applied["cleared_patterns"] = cleared_patterns
+            has_live_fl_target = bool(
+                to_clear
+                or (batch_view["kind"] == "compose" and take_view.get("pattern_index"))
+                or (batch_view["kind"] == "plugin" and take_view.get("snapshot_name"))
+            )
+            if client is not None and has_live_fl_target:
+                check_patterns = [int(o["pattern_index"]) for o in to_clear]
                 if batch_view["kind"] == "compose" and take_view.get("pattern_index"):
-                    err_before = len(errors)
-                    idx = int(take_view["pattern_index"])
-                    _safe_call(client, errors, "patterns.select", index=idx)
-                    if len(errors) == err_before:
-                        applied["selected_pattern"] = idx
-                elif batch_view["kind"] == "plugin" and take_view.get("snapshot_name"):
-                    meta = batch_view["meta"]
-                    try:
-                        res = restore_snapshot(
-                            client, take_view["snapshot_name"], index=int(meta["index"]),
-                            slot=int(meta.get("slot", -1)), location=str(meta.get("location", "channel")),
-                            undo_name=f"fLMCP keep {take_view.get('label') or take_id}",
-                        )
-                        applied["restore"] = res
-                        if not isinstance(res, dict) or not res.get("ok") or res.get("failed"):
-                            failed_n = res.get("failed") if isinstance(res, dict) else None
-                            detail = (res.get("error") if isinstance(res, dict) else None) or (
-                                f"{failed_n} parameter write(s) failed" if failed_n else "restore failed"
+                    check_patterns.append(int(take_view["pattern_index"]))
+                ownership_verified, mismatch_reason = _verify_take_ownership(
+                    batch_view,
+                    check_patterns,
+                    client,
+                    current_session_id=self._session_id,
+                    flp_path=flp_path,
+                    allow_unverified=allow_unverified,
+                )
+                if not ownership_verified:
+                    ownership_mismatch = True
+                    msg = mismatch_reason or "ownership_mismatch: could not verify take ownership"
+                    errors.append(msg)
+                    warnings.append(
+                        f"Refused to execute live FL Studio pattern/plugin edits: {msg}"
+                    )
+                else:
+                    for other in to_clear:
+                        err_before = len(errors)
+                        idx = int(other["pattern_index"])
+                        _safe_call(client, errors, "patterns.clear", index=idx)
+                        if len(errors) == err_before:
+                            cleared_ids.add(other["take_id"])
+                            cleared_patterns.append(idx)
+                    if cleared_patterns:
+                        applied["cleared_patterns"] = cleared_patterns
+                    if batch_view["kind"] == "compose" and take_view.get("pattern_index"):
+                        err_before = len(errors)
+                        idx = int(take_view["pattern_index"])
+                        _safe_call(client, errors, "patterns.select", index=idx)
+                        if len(errors) == err_before:
+                            applied["selected_pattern"] = idx
+                    elif batch_view["kind"] == "plugin" and take_view.get("snapshot_name"):
+                        meta = batch_view["meta"]
+                        try:
+                            res = restore_snapshot(
+                                client, take_view["snapshot_name"], index=int(meta["index"]),
+                                slot=int(meta.get("slot", -1)), location=str(meta.get("location", "channel")),
+                                undo_name=f"fLMCP keep {take_view.get('label') or take_id}",
                             )
-                            errors.append(f"restore {take_view['snapshot_name']}: {detail}")
-                    except Exception as exc:  # noqa: BLE001
-                        errors.append(f"restore {take_view['snapshot_name']}: {exc}")
+                            applied["restore"] = res
+                            if not isinstance(res, dict) or not res.get("ok") or res.get("failed"):
+                                failed_n = res.get("failed") if isinstance(res, dict) else None
+                                detail = (res.get("error") if isinstance(res, dict) else None) or (
+                                    f"{failed_n} parameter write(s) failed" if failed_n else "restore failed"
+                                )
+                                errors.append(f"restore {take_view['snapshot_name']}: {detail}")
+                        except Exception as exc:  # noqa: BLE001
+                            errors.append(f"restore {take_view['snapshot_name']}: {exc}")
 
             if cleared_ids:
                 with self._lock:
@@ -786,11 +1077,10 @@ class TakesStore:
                                 other["fl_cleared"] = True
                         self._persist_locked(touched_batch_id=batch_view["batch_id"])
 
-        warnings: list[str] = []
         memory_path: str | None = None
-        if log_memory and not already:
+        if log_memory and not already and not ownership_mismatch:
             memory_path = _log_decision(batch_view, take_view, len(discarded), flp_path, warnings)
-        return {
+        out: dict[str, Any] = {
             "ok": not errors,
             "take": take_view,
             "batch_id": batch_view["batch_id"],
@@ -801,14 +1091,33 @@ class TakesStore:
             "bridge_errors": errors,
             "memory_path": memory_path,
             "warnings": warnings,
+            "ownership_verified": ownership_verified,
         }
+        if ownership_mismatch:
+            out["fl_applied"] = False
+            out["ownership_mismatch"] = True
+        return out
 
-    def discard_take(self, take_id: str, *, call_bridge: Any = None) -> dict[str, Any]:
-        """Discard one take; with `call_bridge`, clear the pattern this engine made for it."""
+    def discard_take(
+        self,
+        take_id: str,
+        *,
+        call_bridge: Any = None,
+        allow_unverified: bool = False,
+    ) -> dict[str, Any]:
+        """Discard one take; with `call_bridge`, clear the pattern this engine made for it.
+
+        Persisted batches from a prior session (or legacy batches without ownership
+        metadata) must verify against the currently open FL project before clearing
+        any live FL pattern, unless `allow_unverified=True`.
+        """
         client = as_client(call_bridge)
         batch_lock = self._get_batch_lock(take_id)
         errors: list[str] = []
+        warnings: list[str] = []
         cleared: int | None = None
+        ownership_verified = True
+        ownership_mismatch = False
         with batch_lock:
             with self._lock:
                 batch, take = self._find(take_id)
@@ -823,25 +1132,51 @@ class TakesStore:
                 )
                 pattern_idx = int(take["pattern_index"]) if need_clear else None
                 batch_id = batch["batch_id"]
+                batch_view = copy.deepcopy(batch)
                 take_view = copy.deepcopy(take)
                 kind = batch["kind"]
                 self._persist_locked(touched_batch_id=batch_id)
             if client is not None and need_clear and pattern_idx is not None:
-                err_before = len(errors)
-                _safe_call(client, errors, "patterns.clear", index=pattern_idx)
-                if len(errors) == err_before:
-                    cleared = pattern_idx
-                    take_view["fl_cleared"] = True
-                    with self._lock:
-                        cur_batch = self._batches.get(batch_id)
-                        if cur_batch is not None:
-                            for t in cur_batch["takes"]:
-                                if t["take_id"] == take_id:
-                                    t["fl_cleared"] = True
-                                    break
-                            self._persist_locked(touched_batch_id=batch_id)
-        return {"ok": not errors, "take": take_view, "kind": kind, "cleared_pattern": cleared,
-                "bridge_errors": errors}
+                ownership_verified, mismatch_reason = _verify_take_ownership(
+                    batch_view,
+                    [pattern_idx],
+                    client,
+                    current_session_id=self._session_id,
+                    allow_unverified=allow_unverified,
+                )
+                if not ownership_verified:
+                    ownership_mismatch = True
+                    msg = mismatch_reason or "ownership_mismatch: could not verify take ownership"
+                    errors.append(msg)
+                    warnings.append(f"Refused to clear live FL Studio pattern {pattern_idx}: {msg}")
+                else:
+                    err_before = len(errors)
+                    _safe_call(client, errors, "patterns.clear", index=pattern_idx)
+                    if len(errors) == err_before:
+                        cleared = pattern_idx
+                        take_view["fl_cleared"] = True
+                        with self._lock:
+                            cur_batch = self._batches.get(batch_id)
+                            if cur_batch is not None:
+                                for t in cur_batch["takes"]:
+                                    if t["take_id"] == take_id:
+                                        t["fl_cleared"] = True
+                                        break
+                                self._persist_locked(touched_batch_id=batch_id)
+        out: dict[str, Any] = {
+            "ok": not errors,
+            "take": take_view,
+            "kind": kind,
+            "cleared_pattern": cleared,
+            "bridge_errors": errors,
+            "ownership_verified": ownership_verified,
+        }
+        if warnings:
+            out["warnings"] = warnings
+        if ownership_mismatch:
+            out["fl_applied"] = False
+            out["ownership_mismatch"] = True
+        return out
 
     # -- session console --------------------------------------------------------
 
@@ -890,7 +1225,6 @@ def _log_decision(batch: dict[str, Any], take: dict[str, Any], discarded: int,
     try:
         from . import project_memory
 
-        memory = project_memory.load_memory(flp_path=flp_path)
         meta = batch.get("meta") or {}
         what = meta.get("role") or meta.get("plugin") or batch["kind"]
         summary = f"Kept {take.get('label') or take['take_id']} of {len(batch['takes'])} {what} takes"
@@ -901,10 +1235,13 @@ def _log_decision(batch: dict[str, Any], take: dict[str, Any], discarded: int,
         for key in ("pattern_index", "snapshot_name", "treatment", "density"):
             if take.get(key) is not None:
                 details[key] = take[key]
-        project_memory.record_decision(memory, "composition" if batch["kind"] == "compose" else "sound_design",
-                                       summary, details=details)
-        return str(project_memory.save_memory(memory, flp_path=flp_path))
-    except (OSError, ValueError) as exc:
+        category = "composition" if batch["kind"] == "compose" else "sound_design"
+        _mem, saved_path = project_memory.update_project_memory(
+            flp_path=flp_path,
+            updater=lambda memory: project_memory.record_decision(memory, category, summary, details=details),
+        )
+        return str(saved_path)
+    except (OSError, ValueError, TimeoutError) as exc:
         warnings.append(f"Couldn't log the decision to project memory: {exc}")
         return None
 
@@ -1469,12 +1806,14 @@ def generate_compose_variations(
         warnings.append("dry_run: takes were not staged, so nothing was captured.")
 
     st = store if store is not None else get_takes_store()
+    batch_ownership = _capture_client_ownership(client) if staged else None
     batch = st.register_batch(kind="compose", takes=takes, label=f"{role} x{count}",
                               meta={"role": role, "bars": bars, "base_pattern": base_pattern,
                                     "target_channel": target_channel,
                                     "key": (context.get("key") or {}).get("root"),
                                     "scale": (context.get("key") or {}).get("scale"),
-                                    "progression": context.get("progression_summary")})
+                                    "progression": context.get("progression_summary")},
+                              ownership=batch_ownership)
     result: dict[str, Any] = {
         "ok": True,
         "batch_id": batch["batch_id"],
@@ -1679,10 +2018,12 @@ def generate_plugin_variations(
         raise
 
     st = store if store is not None else get_takes_store()
+    batch_ownership = _capture_client_ownership(client)
     batch = st.register_batch(kind="plugin", takes=takes, label=f"{plugin} x{count}",
                               meta={"plugin": plugin, "index": index, "slot": slot, "location": location,
                                     "baseline_snapshot": base_name, "touched_params": sorted(touched),
-                                    "amount": float(amount)})
+                                    "amount": float(amount)},
+                              ownership=batch_ownership)
     result: dict[str, Any] = {
         "ok": True,
         "batch_id": batch["batch_id"],

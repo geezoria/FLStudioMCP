@@ -603,6 +603,50 @@ def _move_to_staging(src: Path, dst: Path) -> None:
     _unlink_with_retry(src)
 
 
+def _validate_destinations(targets: Sequence[Path]) -> None:
+    """Raise before any file moves if a destination can't be written to."""
+    for target in targets:
+        if target.is_dir():
+            raise IsADirectoryError(f"{target} is a directory, not a file")
+        parent = target.parent
+        if not parent.is_dir() or not os.access(parent, os.W_OK):
+            raise PermissionError(f"{parent} is not a writable folder")
+        if target.exists() and not os.access(target, os.W_OK):
+            raise PermissionError(f"{target} is read-only")
+
+
+def _publish_outputs(pairs: Sequence[tuple[Path, Path]], backup_dir: Path) -> None:
+    """Move every `(staged, target)` into place, or put all targets back as they were.
+
+    Replaced files are first moved into `backup_dir`; if any later move fails the earlier
+    ones are undone, so a multi-format render never ends up half published.
+    """
+    _validate_destinations([target for _, target in pairs])
+    backups: dict[Path, Path] = {}
+    done: list[Path] = []
+    try:
+        for index, (staged_file, target) in enumerate(pairs):
+            if target.exists():
+                backup = backup_dir / f"backup-{index}{target.suffix}"
+                _move_to_staging(target, backup)
+                backups[target] = backup
+            os.replace(staged_file, target)
+            done.append(target)
+    except BaseException:
+        for target in reversed(done):
+            if target not in backups:
+                try:
+                    target.unlink()
+                except OSError:
+                    log.warning("could not remove %s while rolling back a render", target)
+        for target, backup in backups.items():
+            try:
+                _move_to_staging(backup, target)
+            except OSError:
+                log.warning("could not restore %s from %s; the old file is kept there", target, backup)
+        raise
+
+
 def _export_project_zip(
     binary: Path,
     project: Path,
@@ -763,6 +807,11 @@ def render(flp_path, output_path=None, format="wav", mode="song", split_mixer_tr
     dest_dir.mkdir(parents=True, exist_ok=True)
     if zip_target is not None:
         zip_target.parent.mkdir(parents=True, exist_ok=True)
+    try:  # fail before a long render if the result could not be saved
+        _validate_destinations([*targets.values(), *([zip_target] if zip_target is not None else [])])
+    except OSError as exc:
+        return {"ok": False, "error": f"Cannot write the render output: {exc}",
+                "hint": "Pick a writable output file path (not an existing folder)."}
     flag = "-" if sys.platform == "darwin" else "/"
     notes: list[str] = []
     warnings: list[str] = []
@@ -873,10 +922,20 @@ def render(flp_path, output_path=None, format="wav", mode="song", split_mixer_tr
         if _cancelled(cancel_event):
             return _cancelled_result(**({"warnings": warnings} if warnings else {}))
         # Move everything into place only now, so a failed or cancelled render keeps older files.
-        for f in fmts:
-            os.replace(staged[f], targets[f])
+        publish = [(staged[f], targets[f]) for f in fmts]
         if staged_zip is not None and zip_target is not None:
-            os.replace(staged_zip, zip_target)
+            publish.append((staged_zip, zip_target))
+        try:
+            _publish_outputs(publish, staging)
+        except OSError as exc:
+            err: dict[str, Any] = {
+                "ok": False, "error": f"Could not publish the rendered files: {exc}",
+                "hint": "Nothing was replaced. Fix the output path (it must be a writable file, "
+                        "not a folder) and render again.",
+            }
+            if warnings:
+                err["warnings"] = warnings
+            return err
 
     out: dict[str, Any] = {"ok": True, "output_path": str(targets[primary]),
                            "bytes": targets[primary].stat().st_size, "format": primary,
