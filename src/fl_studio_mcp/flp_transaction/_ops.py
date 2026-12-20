@@ -119,11 +119,11 @@ def _validate_graft_op(op: str, payload: dict[str, Any]) -> dict[str, Any]:
         return out
     if graft is not None and not isinstance(graft.get("slots"), list):
         raise ValueError("graft_mixer_chain: 'patch_graft' must come from extract_mixer_chain_graft")
-    mixer_track = pkg._optional_int(op, "mixer_track", payload.get("mixer_track"), 0, 125)
+    mixer_track = pkg._optional_int(op, "mixer_track", payload.get("mixer_track"), 0, 500)
     if mixer_track is None:
         raise ValueError("graft_mixer_chain: 'mixer_track' (0 = Master) is required")
     out["mixer_track"] = mixer_track
-    source = pkg._optional_int(op, "source_mixer_track", payload.get("source_mixer_track"), 0, 126)
+    source = pkg._optional_int(op, "source_mixer_track", payload.get("source_mixer_track"), 0, 500)
     if source is not None:
         out["source_mixer_track"] = source
     return out
@@ -367,13 +367,13 @@ def _validate_routing_op(payload: dict[str, Any]) -> dict[str, Any]:
     return {"routes": clean_flat}
 
 
-_MIXER_TRACK_FIELDS = frozenset({"name", "volume", "volume_db", "pan", "stereo_sep"})
+_MIXER_TRACK_FIELDS = frozenset({"name", "volume", "volume_db", "pan", "stereo_sep", "mute"})
 
 
 def _validate_mixer_tracks_op(payload: dict[str, Any]) -> dict[str, Any]:
     raw = payload.get("mixer_tracks")
     if not isinstance(raw, dict) or not raw:
-        raise ValueError("set_mixer_tracks: 'mixer_tracks' must be a non-empty {track: name | {name?, volume?, volume_db?, pan?, stereo_sep?}} object")
+        raise ValueError("set_mixer_tracks: 'mixer_tracks' must be a non-empty {track: name | {name?, volume?, volume_db?, pan?, stereo_sep?, mute?}} object")
     clean: dict[str, str | dict[str, Any]] = {}
     for k, v in raw.items():
         if isinstance(k, bool):
@@ -397,9 +397,11 @@ def _validate_mixer_tracks_op(payload: dict[str, Any]) -> dict[str, Any]:
             raise ValueError(f"set_mixer_tracks: mixer_tracks[{k!r}] unexpected field(s) {unknown}; allowed: {sorted(_MIXER_TRACK_FIELDS)}")
         entry = {fk: fv for fk, fv in v.items() if fv is not None}
         if not entry:
-            raise ValueError(f"set_mixer_tracks: mixer_tracks[{k!r}] must set at least one of name, volume, volume_db, pan, stereo_sep")
+            raise ValueError(f"set_mixer_tracks: mixer_tracks[{k!r}] must set at least one of name, volume, volume_db, pan, stereo_sep, mute")
         if "name" in entry and not isinstance(entry["name"], str):
             raise ValueError(f"set_mixer_tracks: mixer_tracks[{k!r}].name must be a string")
+        if "mute" in entry and not isinstance(entry["mute"], bool):
+            raise ValueError(f"set_mixer_tracks: mixer_tracks[{k!r}].mute must be true or false")
         clean[key_str] = entry
     from .. import flp_builder as _fb
 

@@ -41,7 +41,7 @@ import time
 from pathlib import Path
 from typing import Any, Iterable
 
-from . import flp_parser, flp_writer, paths
+from . import flp_parser, flp_writer, path_guard, paths
 
 log = logging.getLogger(__name__)
 
@@ -61,9 +61,12 @@ _PLUG_BASE_MODERN = 0x7000
 _PLUG_BASE_LEGACY = 0x2000  # FL 12 .. 24.1 projects and mixer presets
 _PLUG_BASE_LEGACY_SINCE = (12,)  # older files may use 0x3000 (FL 3 presets)
 _PLUG_SPAN = 0x2000
+_PLUG_SPAN_MODERN = 0x8000  # FL 24.2+ dynamic mixer: 512 tracks * 64 slots (0x7000..0xEFFF)
 _TRACK_PARAM_FIRST = 0x1F40  # REC_Mixer_First: track-level params live on slot 0
 _TRACK_PARAM_LAST = 0x21FF   # sends end at REC_Plug_First + 0x2000 + 0x1FF
 _MAX_TRACKS = 127
+_MAX_TRACKS_MODERN = 512
+_FL_MACRO_PATH_RE = re.compile(r"^%(?:FLStudio[A-Za-z0-9_]*|Data)%(.*)$", re.IGNORECASE | re.DOTALL)
 
 _CHANNEL_END_KEYS = frozenset({64, 65, 99, 103, 42, 236, 233, 238, 225})
 _CHANNEL_TYPES = {0: "sampler", 2: "generator", 3: "layer", 4: "audio_clip", 5: "automation"}
@@ -533,7 +536,7 @@ def _ev225_base(records: list[tuple[int, int, int]], *, version: Any = None) -> 
     `0x2000` (only FL 3-era presets use `0x3000`); without one the lowest id decides.
     """
     items = [pid >> 16 for _, pid, _ in records]
-    if any(_PLUG_BASE_MODERN <= item < _PLUG_BASE_MODERN + _PLUG_SPAN for item in items):
+    if any(_PLUG_BASE_MODERN <= item < _PLUG_BASE_MODERN + _PLUG_SPAN_MODERN for item in items):
         return _PLUG_BASE_MODERN
     legacy = [item for item in items if _PLUG_BASE_LEGACY <= item < _PLUG_BASE_LEGACY + _PLUG_SPAN]
     if not legacy:
@@ -546,7 +549,8 @@ def _ev225_base(records: list[tuple[int, int, int]], *, version: Any = None) -> 
 def _decode_pid(pid: int, base: int) -> tuple[int, int, int] | None:
     """`(track, slot, offset)` for a plugin-range parameter id, else None (global params)."""
     item = pid >> 16
-    if not base <= item < base + _PLUG_SPAN:
+    span = _PLUG_SPAN_MODERN if base == _PLUG_BASE_MODERN else _PLUG_SPAN
+    if not base <= item < base + span:
         return None
     local = item - base
     return local >> 6, local & 0x3F, pid & 0xFFFF
@@ -593,8 +597,9 @@ def merge_ev225_records(existing_ev225: bytes, preset_ev225: bytes, *, target_in
     the result has no duplicate keys from the preset. Global records (outside the plugin
     range) of the preset are ignored.
     """
-    if not 0 <= int(target_insert) <= _MAX_TRACKS - 1:
-        raise ValueError(f"target_insert must be 0..{_MAX_TRACKS - 1}, got {target_insert}")
+    max_tracks = _MAX_TRACKS_MODERN if target_base == _PLUG_BASE_MODERN else _MAX_TRACKS
+    if not 0 <= int(target_insert) <= max_tracks - 1:
+        raise ValueError(f"target_insert must be 0..{max_tracks - 1}, got {target_insert}")
     if not 1 <= max_slots <= _MAX_SLOTS:
         raise ValueError(f"max_slots must be 1..{_MAX_SLOTS}, got {max_slots}")
     if not 0 <= int(slot_offset) < max_slots:
@@ -1251,6 +1256,33 @@ def search_patches(query: str = "", *, kind: str | None = None, plugin: str | No
     return {"ok": True, "db_path": str(db), "count": len(results), "indexed_total": total, "results": results}
 
 
+def _guard_graft_sample_path(sample_path: Any, *, purpose: str = "patch sample") -> None:
+    """Guard any non-macro concrete `sample_path` on a graft via `path_guard` (and reject unsafe FL macros)."""
+    if sample_path is None:
+        return
+    if isinstance(sample_path, str):
+        if "\x00" in sample_path:
+            raise ValueError(f"{purpose} path must not contain NUL bytes")
+        if any(ord(ch) < 0x20 for ch in sample_path):
+            raise ValueError(f"{purpose} path must not contain ASCII control characters")
+        stripped = sample_path.strip()
+        if not stripped:
+            return
+        if stripped.casefold().startswith(("%flstudio", "%data%")):
+            m = _FL_MACRO_PATH_RE.match(stripped)
+            if not m:
+                raise ValueError(f"Malformed FL Studio macro in {purpose} path: {sample_path!r}")
+            rest = m.group(1)
+            if rest.startswith(("\\\\", "//")) or "\\\\" in stripped or "//" in stripped:
+                raise ValueError(f"{purpose} macro path must not contain UNC or double-slash prefixes: {sample_path!r}")
+            if ":" in stripped:
+                raise ValueError(f"{purpose} macro path must not contain ':' (drive or alternate data stream): {sample_path!r}")
+            if any(seg == ".." or seg.strip() == ".." for seg in re.split(r"[/\\]+", stripped)):
+                raise ValueError(f"{purpose} macro path must not contain parent-directory traversal ('..'): {sample_path!r}")
+            return
+    path_guard.guard_path(sample_path, mode="read", purpose=purpose, allow_missing=True)
+
+
 def get_patch_graft(patch_id: int, *, target_version: Any = DEFAULT_TARGET_VERSION,
                     allow_newer: bool = False, db_path: str | Path | None = None) -> dict[str, Any]:
     """The graft for an indexed patch. Channel states stored in the index are used directly;
@@ -1268,6 +1300,7 @@ def get_patch_graft(patch_id: int, *, target_version: Any = DEFAULT_TARGET_VERSI
         conn.close()
     if row is None:
         raise ValueError(f"No indexed patch with id {patch_id}")
+    path_guard.guard_path(row["path"], mode="read", purpose="patch source", allow_missing=True)
     meta = _row_dict(row)
     if row["kind"] == "channel" and row["ev212"] is not None and row["ev213"] is not None:
         ev212, ev213 = bytes(row["ev212"]), bytes(row["ev213"])
@@ -1277,6 +1310,7 @@ def get_patch_graft(patch_id: int, *, target_version: Any = DEFAULT_TARGET_VERSI
         graft = {k: meta[k] for k in ("plugin", "name", "ch_type", "color_bgr", "sample_path", "source_version",
                                        "source_path", "source_kind", "channel_index", "mixer_track",
                                        "role_tags", "sha256")}
+        _guard_graft_sample_path(graft.get("sample_path"), purpose="patch sample")
         return {"ok": True, "kind": "channel", **graft, "ev212": ev212, "ev213": ev213, "warnings": warnings}
     if row["kind"] == "channel":
         graft = extract_channel_graft(row["path"], channel_index=row["channel_index"] or 0,
@@ -1286,4 +1320,5 @@ def get_patch_graft(patch_id: int, *, target_version: Any = DEFAULT_TARGET_VERSI
                                           target_version=target_version, allow_newer=allow_newer)
     if graft["sha256"] != row["sha256"]:
         raise ValueError(f"{row['path']} changed since it was indexed; re-run index_patches")
+    _guard_graft_sample_path(graft.get("sample_path"), purpose="patch sample")
     return graft

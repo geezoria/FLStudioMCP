@@ -477,8 +477,7 @@ class BridgeClient:
         while time.monotonic() < deadline:
             now = time.monotonic()
             if now >= next_wake:
-                if sender is not None:
-                    _, sender = self._send_wake(sender)
+                _, sender = self._send_wake(sender)
                 next_wake = now + WAKE_RETRY_INTERVAL
             response = _read_object(self.response_file)
             response_id = response.get("id")
@@ -576,7 +575,6 @@ class BridgeClient:
         if not _request_lock.acquire(timeout=self.timeout):
             raise RPCError(action, "timed out waiting for the in-process bridge lock")
         try:
-            self._require_heartbeat(action, deadline)
             with _process_lock(self.bridge_dir / LOCK_NAME, deadline):
                 heartbeat = self._require_heartbeat(action, deadline)
                 if time.monotonic() >= deadline:

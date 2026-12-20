@@ -474,7 +474,7 @@ def write_client_config(client: Client, command: str, args: list[str]) -> str:
                 return f"{client.label}: {client.path} is not a JSON object - skipped"
             data = parsed
         backup = client.path.with_name(client.path.name + ".flmcp.bak")
-        if not backup.exists():
+        if not backup.is_symlink() and not backup.exists():
             shutil.copy2(client.path, backup)
     servers = data.get(client.root)
     if servers is None:
@@ -523,6 +523,7 @@ def register_claude_code(command: str, args: list[str]) -> str:
 
 
 _WIN_SAFE_ARG_RE = re.compile(r"^[A-Za-z0-9_./\\:+-]+$")
+_PS_SINGLE_QUOTES = ("'", "\u2018", "\u2019", "\u201a", "\u201b")
 
 
 def _ensure_safe_console_streams() -> None:
@@ -537,29 +538,25 @@ def _ensure_safe_console_streams() -> None:
 
 
 def _quote_shell_arg(arg: str, *, platform: str | None = None) -> str:
-    """Shell-quote one argument for copy-paste in `flmcp config` snippets."""
+    """Shell-quote one argument for copy-paste in `flmcp config` snippets.
+
+    Rejects CR/LF and other ASCII control characters. On Windows, uses PowerShell
+    single-quote escaping (doubling single quotes) so `%VAR%`, `$(...)`, backticks,
+    and double quotes stay 100% literal when pasted into PowerShell.
+    """
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in arg):
+        raise ValueError(
+            f"Shell argument must not contain ASCII control characters (CR/LF/NUL): {arg!r}"
+        )
     plat = sys.platform if platform is None else platform
     if plat == "win32":
         if arg and _WIN_SAFE_ARG_RE.fullmatch(arg):
             return arg
-        out: list[str] = ['"']
-        bs_count = 0
-        for ch in arg:
-            if ch == "\\":
-                bs_count += 1
-            elif ch == '"':
-                out.append("\\" * (bs_count * 2 + 1))
-                out.append('"')
-                bs_count = 0
-            else:
-                if bs_count:
-                    out.append("\\" * bs_count)
-                    bs_count = 0
-                out.append(ch)
-        if bs_count:
-            out.append("\\" * (bs_count * 2))
-        out.append('"')
-        return "".join(out)
+        escaped = arg
+        for q in _PS_SINGLE_QUOTES:
+            if q in escaped:
+                escaped = escaped.replace(q, q + q)
+        return f"'{escaped}'"
     return shlex.quote(arg)
 
 
@@ -610,7 +607,7 @@ def cmd_install(a: argparse.Namespace) -> int:
     _ensure_safe_console_streams()
     print(f"fLMCP {__version__} - installing\n")
     settings = paths.settings_dir()
-    if not os.environ.get("FLMCP_BRIDGE_DIR") and not settings.is_dir():
+    if not paths._clean_env_path("FLMCP_BRIDGE_DIR") and not settings.is_dir():
         _warn(f"FL Studio user data folder not found: {settings}")
         _info("Start FL Studio once (it creates the folder), or set FLMCP_BRIDGE_DIR.")
         return 1

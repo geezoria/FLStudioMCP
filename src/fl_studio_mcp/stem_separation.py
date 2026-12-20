@@ -285,6 +285,12 @@ def _separate_dsp(audio_path: Path, out_dir: Path) -> dict[str, Any]:
         sf.write(str(dest), clipped, sr, subtype="PCM_24")
         stems_info[name] = {"path": str(dest.resolve()), **_stem_stats(clipped)}
 
+    dsp_backend_note = (
+        "Separated using the built-in zero-download DSP separator (STFT HPSS + Mid/Side + LR4 "
+        "crossover), NOT neural separation (`demucs` / `bs_roformer`). Expect approximate stem "
+        "isolation; install `demucs` (`pip install demucs`) or `audio-separator` "
+        "(`pip install audio-separator onnxruntime`) for neural stems."
+    )
     return {
         "ok": True,
         "backend": "dsp",
@@ -293,6 +299,11 @@ def _separate_dsp(audio_path: Path, out_dir: Path) -> dict[str, Any]:
         "duration_sec": round(n_samples / sr, 3),
         "output_dir": str(out_dir.resolve()),
         "stems": stems_info,
+        "warning": (
+            "Using built-in zero-download DSP stem separator (not neural demucs/bs_roformer); "
+            "stem isolation is approximate."
+        ),
+        "backend_note": dsp_backend_note,
         "note": (
             "Separated using built-in zero-download DSP HPSS + Mid/Side + LR4 crossover. "
             "Install `demucs` (`pip install demucs`) for neural Apple Silicon MPS / GPU separation."
@@ -1063,6 +1074,42 @@ def _apply_groove_to_notes(
     return out, int(res.get("modified_count", 0))
 
 
+def _measure_other_chroma_sharpness(other_wav: Path, *, bpm: float) -> float:
+    """Measure bar-aligned mean top-4 pitch-class chroma concentration in `[0.0, 1.0]`.
+
+    Uniform noise / percussive bleed sits around `0.33..0.52`, whereas genuine triads and
+    7th-chord harmonic stems concentrate `>= 0.65..0.99` of their chroma energy in <= 4
+    pitch classes. Imports numpy lazily.
+    """
+    import numpy as np
+
+    from . import stem_transcription
+
+    audio, sr = _read_stereo_audio(other_wav)
+    if audio.shape[0] < 256:
+        return 0.0
+    bar_sec = 4.0 * 60.0 / max(20.0, float(bpm))
+    win_n = max(512, int(round(bar_sec * sr)))
+    n_bars = max(1, min(16, int(math.ceil(audio.shape[0] / float(win_n)))))
+    full_rms = math.sqrt(float(np.mean(audio * audio)) + 1e-18)
+    if full_rms < 1e-5:
+        return 0.0
+    sharpness_vals: list[float] = []
+    for bi in range(n_bars):
+        seg = audio[bi * win_n : min(audio.shape[0], (bi + 1) * win_n)]
+        if seg.shape[0] < 256:
+            continue
+        seg_rms = math.sqrt(float(np.mean(seg * seg)) + 1e-18)
+        if seg_rms < max(1e-5, 0.08 * full_rms):
+            continue
+        chroma, _ = stem_transcription._window_chroma_stereo(seg, float(sr))
+        total = float(np.sum(chroma))
+        if total > 1e-12:
+            norm = chroma / total
+            sharpness_vals.append(float(np.sum(np.sort(norm)[-4:])))
+    return round(sum(sharpness_vals) / len(sharpness_vals), 4) if sharpness_vals else 0.0
+
+
 def remix_audio_to_flp(
     audio_path: str | Path,
     output_flp: str | Path,
@@ -1199,7 +1246,18 @@ def remix_audio_to_flp(
         other_stem = Path(stems["other"]["path"]) if "other" in stems else None
         max_stem_rms = max((float(v.get("rms_dbfs", -96.0)) for v in stems.values()), default=-96.0)
         other_rms = float((stems.get("other") or {}).get("rms_dbfs", -96.0))
-        other_is_residual = other_rms <= max(-50.0, max_stem_rms - 22.0)
+        sep_backend = str(sep.get("backend") or "")
+        # Tighter DSP residual gate: on drums+bass-only loops, DSP Mid/Side + crossover
+        # leakage into `other.wav` sits ~16-30 dB below the loudest stem and must not
+        # hallucinate ghost `Remix Chords`.
+        if sep_backend == "dsp":
+            other_is_residual = other_rms <= max(-45.0, max_stem_rms - 16.0)
+        else:
+            other_is_residual = other_rms <= max(-50.0, max_stem_rms - 22.0)
+        if other_is_residual and transcribe_chords and other_stem is not None:
+            chord_tx_summary["reason"] = (
+                f"other stem gated as residual ({other_rms:.1f} dBFS vs max {max_stem_rms:.1f} dBFS)"
+            )
         if transcribe_chords and other_stem is not None and not other_is_residual:
             try:
                 from . import stem_transcription
@@ -1207,28 +1265,48 @@ def remix_audio_to_flp(
                 htx = stem_transcription.transcribe_harmonic_stem(
                     other_stem, bpm=detected_bpm, extract_melody=True,
                 )
-                detected_chords = htx.get("chords") or []
+                raw_chords = htx.get("chords") or []
+                raw_chord_notes: list[dict[str, Any]] = []
                 for n in htx.get("chord_notes") or []:
                     t_b = float(n.get("time_bars", 0.0))
                     if not (0.0 <= t_b < float(pattern_bars)):
                         continue
                     dur_b = min(float(n.get("duration_bars", 0.5)), float(pattern_bars) - t_b)
-                    chord_notes.append({
+                    raw_chord_notes.append({
                         "midi": int(n["midi"]),
                         "time_bars": round(t_b, 5),
                         "duration_bars": round(max(0.0625, dur_b), 5),
                         "velocity": float(n.get("velocity", 0.72)),
                     })
-                if detected_chords and chord_notes:
-                    chord_tx_summary = {
-                        "source": "transcribed",
-                        "used": True,
-                        "chord_count": len(detected_chords),
-                        "note_count": len(chord_notes),
-                        "melody_note_count": len(htx.get("melody_notes") or []),
-                        "progression": str(htx.get("progression_summary") or ""),
-                        "chords": detected_chords,
-                    }
+                if raw_chords and raw_chord_notes:
+                    mean_conf = sum(float(c.get("confidence", 0.0)) for c in raw_chords) / len(raw_chords)
+                    chroma_sharpness = _measure_other_chroma_sharpness(other_stem, bpm=detected_bpm)
+                    if sep_backend == "dsp":
+                        min_conf = 0.84 if other_rms <= max(-40.0, max_stem_rms - 13.0) else 0.78
+                        min_sharp = 0.62
+                    else:
+                        min_conf = 0.72
+                        min_sharp = 0.55
+                    if mean_conf >= min_conf and chroma_sharpness >= min_sharp:
+                        detected_chords = raw_chords
+                        chord_notes = raw_chord_notes
+                        chord_tx_summary = {
+                            "source": "transcribed",
+                            "used": True,
+                            "chord_count": len(detected_chords),
+                            "note_count": len(chord_notes),
+                            "melody_note_count": len(htx.get("melody_notes") or []),
+                            "progression": str(htx.get("progression_summary") or ""),
+                            "mean_confidence": round(mean_conf, 3),
+                            "chroma_sharpness": round(chroma_sharpness, 3),
+                            "chords": detected_chords,
+                        }
+                    else:
+                        chord_tx_summary["reason"] = (
+                            f"other stem rejected as low-confidence/noisy harmonic residual "
+                            f"(mean_conf={mean_conf:.2f} < {min_conf:.2f} or "
+                            f"chroma_sharpness={chroma_sharpness:.2f} < {min_sharp:.2f})"
+                        )
             except Exception as exc:  # noqa: BLE001 - safe fallback
                 log.info("Harmonic stem chord transcription failed: %s", exc)
                 chord_tx_summary["error"] = str(exc)
@@ -1617,9 +1695,22 @@ def remix_audio_to_flp(
 
         intro_bars = max(1, bars // 4) if bars < 4 else max(2, bars // 4)
         drop_bars = max(1, bars - intro_bars)
+        # Keep every full-span MIDI pattern phase-aligned with the continuous `Stem - Vocals`
+        # clip (which plays bars 1..bars): start each full-bar pattern at bar 1.0 so bars
+        # (intro_bars+1)..bars of drums/bass/chords line up 1:1 with the Drop vocals, while
+        # preserving the Intro and Drop section timeline markers.
+        pattern_placements = [
+            {
+                "pattern": entry["pattern"],
+                "track": entry["track"],
+                "start_bar": 1.0,
+                "length_bars": float(pattern_bars),
+            }
+            for entry in active_pat_entries
+        ]
         sections = [
-            {"name": "Intro", "bars": intro_bars, "patterns": active_pat_entries[:1]},
-            {"name": "Drop", "bars": drop_bars, "patterns": active_pat_entries},
+            {"name": "Intro", "bars": intro_bars, "patterns": []},
+            {"name": "Drop", "bars": drop_bars, "patterns": []},
         ]
 
         built = flp_builder.build_flp(
@@ -1629,7 +1720,7 @@ def remix_audio_to_flp(
             genre=style.upper(),
             channels=channels,
             patterns=patterns,
-            placements=stem_placements,
+            placements=stem_placements + pattern_placements,
             sections=sections,
             track_names=track_names,
             mixer_tracks=mixer_tracks,
@@ -1637,6 +1728,16 @@ def remix_audio_to_flp(
             dry_run=dry_run,
         )
         effective_progression = chord_tx_summary.get("progression") or ctx["progression_summary"]
+        sep_summary: dict[str, Any] = {
+            "backend": sep["backend"],
+            "device": sep["device"],
+            "duration_sec": sep["duration_sec"],
+            "stems": {k: {"rms_dbfs": v["rms_dbfs"], "peak_dbfs": v["peak_dbfs"]} for k, v in stems.items()},
+        }
+        if sep.get("warning"):
+            sep_summary["warning"] = sep["warning"]
+        if sep.get("backend_note"):
+            sep_summary["backend_note"] = sep["backend_note"]
         return {
             "ok": True,
             "dry_run": dry_run,
@@ -1645,12 +1746,7 @@ def remix_audio_to_flp(
             "stems_dir": str(final_stems_dir),
             "muted_stems": muted_stems,
             "warnings": remix_warnings,
-            "separation": {
-                "backend": sep["backend"],
-                "device": sep["device"],
-                "duration_sec": sep["duration_sec"],
-                "stems": {k: {"rms_dbfs": v["rms_dbfs"], "peak_dbfs": v["peak_dbfs"]} for k, v in stems.items()},
-            },
+            "separation": sep_summary,
             "musical_analysis": {
                 "detected_bpm": detected_bpm,
                 "bpm_source": bpm_source,

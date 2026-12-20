@@ -506,6 +506,13 @@ def extract_param_descriptions(spec: ToolSpec) -> dict[str, str]:
             desc = out.get(role_param)
             if desc and "Valid roles:" not in desc:
                 out[role_param] = f"{desc} Valid roles: {_VALID_MEMORY_ROLES_ENUM}."
+    elif spec.name in {"project_tx_queue", "project_tx_preview", "project_tx_commit", "project_tx_abort"}:
+        tx_desc = out.get("tx_id")
+        if tx_desc and "`project_tx_begin`" in tx_desc and "`tx_begin`" not in tx_desc:
+            out["tx_id"] = tx_desc.replace(
+                "`project_tx_begin`",
+                "`fl_flp(action='tx_begin')` (flat `project_tx_begin`)",
+            )
     return out
 
 
@@ -665,6 +672,7 @@ def apply_canonical_aliases(
     valid_params: set[str],
     *,
     tool_name: str | None = None,
+    mapped_aliases: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Rewrite safe, semantically-scoped alias parameter names into the target tool's canonical names.
 
@@ -691,6 +699,10 @@ def apply_canonical_aliases(
         return {}
     out = dict(call_args)
     tool_low = tool_name.casefold() if tool_name else ""
+
+    def _record_alias(src_key: str, dst_key: str) -> None:
+        if mapped_aliases is not None:
+            mapped_aliases[src_key] = dst_key
 
     # Scoped path aliases
     path_targets = [k for k in _PATH_ALIAS_TARGETS if k in valid_params]
@@ -719,7 +731,9 @@ def apply_canonical_aliases(
                 allowed_path_aliases = {"flp_path", "path"}
             supplied_paths = [k for k in _ALL_PATH_ALIAS_KEYS if k in out and k not in valid_params]
             if len(supplied_paths) == 1 and supplied_paths[0] in allowed_path_aliases:
-                out[target] = out.pop(supplied_paths[0])
+                src_key = supplied_paths[0]
+                out[target] = out.pop(src_key)
+                _record_alias(src_key, target)
     elif not path_targets and _is_audio_or_flp_tool(tool_name):
         # Tools accepting `audio_path` or `acapella_path` (without `path`/`output_path`) accept `path`.
         audio_targets = [k for k in _AUDIO_INPUT_PATH_ALIASES if k in valid_params]
@@ -729,7 +743,9 @@ def apply_canonical_aliases(
                 allowed = {"path"} | (_AUDIO_INPUT_PATH_ALIASES - {target})
                 supplied = [k for k in _ALL_PATH_ALIAS_KEYS if k in out and k not in valid_params]
                 if len(supplied) == 1 and supplied[0] in allowed:
-                    out[target] = out.pop(supplied[0])
+                    src_key = supplied[0]
+                    out[target] = out.pop(src_key)
+                    _record_alias(src_key, target)
 
     # Scoped track aliases
     track_targets = [k for k in _TRACK_ALIAS_TARGETS if k in valid_params]
@@ -748,18 +764,24 @@ def apply_canonical_aliases(
                     if k in out and k not in valid_params
                 ]
                 if len(supplied_tracks) == 1 and supplied_tracks[0] in allowed_track_aliases:
-                    out[target] = out.pop(supplied_tracks[0])
+                    src_key = supplied_tracks[0]
+                    out[target] = out.pop(src_key)
+                    _record_alias(src_key, target)
 
     # Scoped channel/pattern -> `index` aliases (fl_channels & fl_patterns)
     if "index" in valid_params and "index" not in out:
         if tool_low.startswith("channel_") and "channel" not in valid_params:
             supplied_ch = [k for k in ("channel", "channel_index") if k in out and k not in valid_params]
             if len(supplied_ch) == 1:
-                out["index"] = out.pop(supplied_ch[0])
+                src_key = supplied_ch[0]
+                out["index"] = out.pop(src_key)
+                _record_alias(src_key, "index")
         elif tool_low.startswith("pattern_") and "pattern" not in valid_params:
             supplied_pat = [k for k in ("pattern", "pattern_index") if k in out and k not in valid_params]
             if len(supplied_pat) == 1:
-                out["index"] = out.pop(supplied_pat[0])
+                src_key = supplied_pat[0]
+                out["index"] = out.pop(src_key)
+                _record_alias(src_key, "index")
 
     # Scoped mixer unit aliases: volume_db -> db, freq -> freq_hz
     if (
@@ -770,6 +792,7 @@ def apply_canonical_aliases(
         and "volume_db" not in valid_params
     ):
         out["db"] = out.pop("volume_db")
+        _record_alias("volume_db", "db")
 
     if (
         tool_low in {"mixer_set_eq_band", "mixer_apply_intent"}
@@ -779,6 +802,7 @@ def apply_canonical_aliases(
         and "freq" not in valid_params
     ):
         out["freq_hz"] = out.pop("freq")
+        _record_alias("freq", "freq_hz")
 
     for target_candidates, group_keys in _DIRECT_ALIAS_GROUPS:
         matching_targets = [k for k in target_candidates if k in valid_params]
@@ -789,7 +813,9 @@ def apply_canonical_aliases(
             continue
         supplied_aliases = [k for k in group_keys if k in out and k not in valid_params]
         if len(supplied_aliases) == 1:
-            out[target] = out.pop(supplied_aliases[0])
+            src_key = supplied_aliases[0]
+            out[target] = out.pop(src_key)
+            _record_alias(src_key, target)
 
     bool_targets = [k for k in _BOOL_CONTROL_PARAMS if k in valid_params]
     if len(bool_targets) == 1:
@@ -803,6 +829,7 @@ def apply_canonical_aliases(
                 and isinstance(out["dry_run"], bool)
             ):
                 out["commit"] = not out.pop("dry_run")
+                _record_alias("dry_run", "commit")
             else:
                 matching_rules = [
                     src for src, dst in _INVERTED_BOOL_ALIASES
@@ -811,6 +838,7 @@ def apply_canonical_aliases(
                 if len(matching_rules) == 1:
                     src = matching_rules[0]
                     out[target] = not out.pop(src)
+                    _record_alias(src, target)
 
     # Normalize note dicts inside note lists (`pitch` -> `midi`, `start_bar` <-> `time_bars`)
     for nkey in _NOTE_LIST_PARAM_NAMES:
@@ -1143,14 +1171,35 @@ def _add_flp_stripped_aliases(
     mapping: dict[str, ToolSpec],
     display_alias: dict[str, str],
 ) -> None:
-    """Allow intuitive `flp_`-stripped aliases (`sketch_beat`, `preview`, `build`, `arrange`,
-    `add_automation`) on `fl_flp` without changing the canonical enum."""
+    """Allow intuitive `flp_`-stripped and symmetric `<verb>_flp` aliases
+    (`sketch_beat`, `preview`/`preview_flp`, `build`/`build_flp`,
+    `arrange`/`arrange_flp`, `add_automation`) on `fl_flp` without changing
+    the canonical enum."""
     for spec in list(mapping.values()):
         short = display_alias.get(spec.name, "")
         if short.startswith("flp_"):
             stripped = short[4:]
             if stripped and stripped not in mapping:
                 mapping[stripped] = spec
+            symmetric = f"{stripped}_flp"
+            if stripped and symmetric not in mapping:
+                mapping[symmetric] = spec
+
+
+def _rewrite_tx_help_text(text: str) -> str:
+    """Clarify compact `fl_flp` action names alongside flat `project_tx_*` tool names in help."""
+    replacements = (
+        ("`project_tx_begin`", "`fl_flp(action='tx_begin')` (`project_tx_begin`)"),
+        ("`project_tx_queue`", "`fl_flp(action='tx_queue')` (`project_tx_queue`)"),
+        ("`project_tx_preview`", "`fl_flp(action='tx_preview')` (`project_tx_preview`)"),
+        ("`project_tx_commit`", "`fl_flp(action='tx_commit')` (`project_tx_commit`)"),
+        ("`project_tx_abort`", "`fl_flp(action='tx_abort')` (`project_tx_abort`)"),
+    )
+    out = text
+    for old, new in replacements:
+        if old in out and new not in out:
+            out = out.replace(old, new)
+    return out
 
 
 def _build_alias_map(specs: list[ToolSpec], prefixes: tuple[str, ...]) -> tuple[dict[str, ToolSpec], dict[str, str]]:
@@ -1293,19 +1342,30 @@ def _make_router(
                     or passthrough_display.get(target_spec.name)
                     or target_key
                 )
-                return {
+                summary_text = target_spec.summary
+                desc_text = target_spec.description
+                if target_spec.name.startswith("project_tx_"):
+                    summary_text = _rewrite_tx_help_text(summary_text)
+                    desc_text = _rewrite_tx_help_text(desc_text)
+                help_out: dict[str, Any] = {
                     "router": rdef.name,
                     "action": resolved_name,
                     "tool": target_spec.name,
                     "title": target_spec.title,
                     "read_only": bool(target_spec.annotations.read_only_hint),
                     "destructive": bool(target_spec.annotations.destructive_hint),
-                    "summary": target_spec.summary,
-                    "description": target_spec.description,
+                    "summary": summary_text,
+                    "description": desc_text,
                     "params": compact_params(target_spec),
                     "args": compact_args_schema(target_spec, max_optional=None, full_literals=True),
                     "param_descriptions": extract_param_descriptions(target_spec),
                 }
+                if target_key.lower() not in (resolved_name.lower(), target_spec.name.lower()):
+                    help_out["resolved_action"] = resolved_name
+                    help_out["alias_note"] = (
+                        f"Resolved alias: action {target_key!r} -> {resolved_name!r}."
+                    )
+                return help_out
             structured_help = {
                 "router": rdef.name,
                 "action_count": len(specs),
@@ -1352,6 +1412,7 @@ def _make_router(
         if spec is None:
             raise _unknown_action_error(action)
         resolved_action = display_alias.get(spec.name) or passthrough_display.get(spec.name) or key
+        action_aliased = key.lower() not in (resolved_action.lower(), spec.name.lower())
         if spec.name not in tool_cache:
             tool_cache[spec.name] = Tool.from_function(
                 spec.wrapped,
@@ -1363,10 +1424,12 @@ def _make_router(
             int_params_cache[spec.name] = _int_only_params(spec)
         tool_obj = tool_cache[spec.name]
         valid_params = set(tool_obj.fn_metadata.arg_model.model_fields)
+        param_aliases: dict[str, str] = {}
         call_args = apply_canonical_aliases(
             dict(args) if args is not None else {},
             valid_params,
             tool_name=spec.name,
+            mapped_aliases=param_aliases,
         )
         unknown = sorted(set(call_args) - valid_params)
         if unknown:
@@ -1454,6 +1517,28 @@ def _make_router(
             if journal is not None:
                 journal.record(spec.name, call_args, ok=False, error=str(exc))
             raise ToolError(f"{type(exc).__name__}: {exc}") from exc
+
+        if action_aliased or param_aliases:
+            note_parts: list[str] = []
+            if action_aliased:
+                note_parts.append(f"action {key!r} -> {resolved_action!r}")
+            if param_aliases:
+                note_parts.append(
+                    "param(s) " + ", ".join(f"{src!r} -> {dst!r}" for src, dst in param_aliases.items())
+                )
+            alias_note = f"Resolved alias: {'; '.join(note_parts)}."
+            if isinstance(result, dict):
+                result = dict(result)
+                if action_aliased:
+                    result.setdefault("resolved_action", resolved_action)
+                if param_aliases:
+                    result.setdefault("resolved_args", dict(param_aliases))
+                existing_note = result.get("alias_note")
+                result["alias_note"] = (
+                    f"{existing_note} {alias_note}".strip()
+                    if isinstance(existing_note, str) and existing_note.strip()
+                    else alias_note
+                )
 
         if isinstance(result, CallToolResult):
             if journal is not None:

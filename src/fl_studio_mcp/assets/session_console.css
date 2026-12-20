@@ -62,7 +62,7 @@ svg{display:block;width:100%;height:auto}
 ul.journal{list-style:none;margin:10px 0 0;padding:0;max-height:200px;overflow:auto;font-size:12px}
 ul.journal li{display:flex;flex-wrap:wrap;gap:4px 8px;padding:4px 0;border-bottom:1px solid var(--line);min-width:0;overflow-wrap:anywhere}
 ul.journal time{color:var(--muted);font-family:var(--mono);flex:none}
-ul.journal .tool{font-family:var(--mono);color:var(--accent2);flex:none;min-width:0;overflow-wrap:anywhere}
+ul.journal .tool{font-family:var(--mono);color:var(--accent2);flex:0 1 auto;max-width:100%;min-width:0;overflow-wrap:anywhere}
 ul.journal .fail{color:var(--bad)}
 #toast{position:fixed;left:12px;right:12px;bottom:12px;max-width:calc(100vw - 24px);padding:8px 12px;border-radius:6px;background:var(--panel2);
 border:1px solid var(--line);font-size:12px;opacity:0;transition:opacity .2s;pointer-events:none;

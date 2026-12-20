@@ -880,12 +880,29 @@ def _popup_menus(user32, pids) -> set[int]:
             if cls == POPUP_MENU_CLASS and pid in pids}
 
 
-def _find_piano_roll(user32, mains) -> int | None:
-    for main in mains:
+def _find_piano_roll(user32, mains, pids=None) -> int | None:
+    main_hwnds = [int(m[0]) if isinstance(m, tuple) else int(m) for m in mains]
+    for main in main_hwnds:
         for hwnd, cls, title, _ in _windows(user32, main):
             if (cls == PIANO_ROLL_FORM_CLASS and title.startswith(PIANO_ROLL_TITLE)
                     and user32.IsWindowVisible(hwnd)):
                 return hwnd
+    # Detached Piano Roll windows (e.g. on a second monitor) are top-level
+    # TEventEditForm windows owned by FL's PID rather than children of the main form.
+    top_windows = _windows(user32)
+    if pids is None:
+        main_set = set(main_hwnds)
+        fl_pids = {pid for hwnd, cls, _, pid in top_windows
+                   if hwnd in main_set or (not main_set and cls == MAIN_FORM_CLASS)}
+    else:
+        fl_pids = set(pids)
+    if not fl_pids:
+        return None
+    for hwnd, cls, title, pid in top_windows:
+        if (cls == PIANO_ROLL_FORM_CLASS and pid in fl_pids
+                and title.startswith(PIANO_ROLL_TITLE)
+                and user32.IsWindowVisible(hwnd)):
+            return hwnd
     return None
 
 
@@ -1139,10 +1156,10 @@ def run_piano_roll_script(
             return {"ok": False, "reason": "FL Studio's window was not found"}
         pids = {pid for _, pid in mains}
         deadline = time.monotonic() + wait
-        form = _find_piano_roll(user32, [hwnd for hwnd, _ in mains])
+        form = _find_piano_roll(user32, [hwnd for hwnd, _ in mains], pids=pids)
         while form is None and time.monotonic() < deadline:
             time.sleep(0.05)
-            form = _find_piano_roll(user32, [hwnd for hwnd, _ in mains])
+            form = _find_piano_roll(user32, [hwnd for hwnd, _ in mains], pids=pids)
         if form is None:
             return {"ok": False, "reason": "no piano roll is open"}
 
@@ -1330,7 +1347,8 @@ def piano_roll_trigger_diagnostics() -> dict[str, Any]:
         mains = [(hwnd, pid) for hwnd, cls, _, pid in windows if cls == MAIN_FORM_CLASS]
         fl_window_found = bool(mains)
         dialogs = open_dialogs()
-        form = _find_piano_roll(user32, [hwnd for hwnd, _ in mains]) if mains else None
+        pids = {pid for _, pid in mains}
+        form = _find_piano_roll(user32, [hwnd for hwnd, _ in mains], pids=pids) if mains else None
         piano_roll_visible = form is not None
         caption_found = False
         caption_width: int | None = None

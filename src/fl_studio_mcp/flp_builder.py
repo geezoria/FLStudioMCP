@@ -431,6 +431,7 @@ def _encode_grafted_channel(
         for w in graft.get("warnings") or ():
             if isinstance(w, str) and w and w not in warnings_out:
                 warnings_out.append(w)
+    patch_mine._guard_graft_sample_path(graft.get("sample_path"), purpose="graft sample")
     raw = patch_mine.build_grafted_channel_events(
         index,
         graft,
@@ -835,12 +836,16 @@ def _db_to_fader_pos(db: float) -> float:
     return max(0.0, min(1.0, pos))
 
 
+_MIXER_TRACK_SPEC_KEYS = frozenset({"name", "volume", "volume_db", "pan", "stereo_sep", "mute"})
+_EV236_ENABLE_BIT = 0x08  # FL64.exe verified: bit 0x08 = track enabled/unmuted (0 = muted); 0x04 = EnableEffects
+
+
 def _parse_mixer_tracks_spec(
     mixer_tracks: dict[Any, Any] | None,
-) -> tuple[dict[int, str], dict[int, dict[str, float]]]:
-    """Parse `mixer_tracks` accepting string labels or rich `{name, volume, volume_db, pan, stereo_sep}` dicts."""
+) -> tuple[dict[int, str], dict[int, dict[str, Any]]]:
+    """Parse `mixer_tracks` accepting string labels or rich `{name, volume, volume_db, pan, stereo_sep, mute}` dicts."""
     names: dict[int, str] = {}
-    params: dict[int, dict[str, float]] = {}
+    params: dict[int, dict[str, Any]] = {}
     if not mixer_tracks:
         return names, params
     for k_str, val in mixer_tracks.items():
@@ -854,13 +859,21 @@ def _parse_mixer_tracks_spec(
             continue
         if not isinstance(val, dict):
             raise ValueError(f"mixer_tracks[{k_str!r}] must be a string name or a dict")
+        unknown = sorted(set(val) - _MIXER_TRACK_SPEC_KEYS)
+        if unknown:
+            raise ValueError(
+                f"mixer_tracks[{k_str!r}] has unexpected field(s) {unknown}; "
+                f"allowed: {sorted(_MIXER_TRACK_SPEC_KEYS)}"
+            )
         if val.get("name") is not None:
-            names[idx] = str(val["name"])
+            if not isinstance(val["name"], str):
+                raise ValueError(f"mixer_tracks[{k_str!r}].name must be a string")
+            names[idx] = val["name"]
         vol = val.get("volume")
         vol_db = val.get("volume_db")
         if vol is not None and vol_db is not None:
             raise ValueError(f"mixer_tracks[{k_str!r}] cannot set both 'volume' and 'volume_db'")
-        tp: dict[str, float] = {}
+        tp: dict[str, Any] = {}
         if vol is not None:
             if isinstance(vol, bool) or not isinstance(vol, (int, float)) or not math.isfinite(float(vol)):
                 raise ValueError(f"mixer_tracks[{k_str!r}].volume must be a finite number 0..1")
@@ -879,6 +892,11 @@ def _parse_mixer_tracks_spec(
                 if not -1.0 <= float(fval) <= 1.0:
                     raise ValueError(f"mixer_tracks[{k_str!r}].{field_name} must be within -1..1")
                 tp[field_name] = float(fval)
+        mute_val = val.get("mute")
+        if mute_val is not None:
+            if not isinstance(mute_val, bool):
+                raise ValueError(f"mixer_tracks[{k_str!r}].mute must be true or false")
+            tp["mute"] = mute_val
         if tp:
             params[idx] = tp
     return names, params
@@ -1328,7 +1346,7 @@ def _expand_sections(
     return placements, markers
 
 
-_MAX_CHAIN_TRACK = 125  # FL 2024–2026: Master + 125 inserts
+_MAX_CHAIN_TRACK = 500  # FL 2024–2026: Master + up to 500 dynamic inserts (125 on legacy)
 _SLOT_EVENT_KEYS = frozenset({201, 212, 203, 155, 128, 41, 213, 98})
 _LEGACY_PLUGIN_KEYS = frozenset({201, 212, 213})  # plugin events of a slot, with or without `ev 98`
 _EV_SLOT_COUNT = 53  # FL 26.1.99+: how many FX slots the mixer track's events describe
@@ -1611,6 +1629,47 @@ def _apply_mixer_track_names(
     return bytes(out)
 
 
+def _apply_mixer_track_mutes(
+    body: bytes,
+    mt_mutes: dict[int, bool],
+) -> bytes:
+    """Toggle `ev 236` track enable/mute bit (`0x08`: 1 = enabled, 0 = muted) cleanly in place."""
+    if not mt_mutes:
+        return body
+    enc = flp_writer._encode_event
+    events = list(flp_parser._iter_raw_events(memoryview(body)))
+    track_pos = [i for i, (k, _, _) in enumerate(events) if k == 236]
+    if not track_pos:
+        raise ValueError("Project has no mixer tracks (ev 236) to mute or unmute")
+    total_tracks = len(track_pos)
+
+    replace_at: dict[int, bytes] = {}
+    for track_idx, mute_flag in mt_mutes.items():
+        if track_idx < 0 or track_idx >= total_tracks:
+            raise ValueError(
+                f"mixer_tracks index {track_idx} out of range (project has {total_tracks} mixer tracks)"
+            )
+        if total_tracks >= 3 and track_idx == total_tracks - 1:
+            raise ValueError(
+                f"mixer_tracks index {track_idx} targets FL Studio's hidden Current track; "
+                f"choose 0..{total_tracks - 2}"
+            )
+        pos = track_pos[track_idx]
+        pl = bytes(events[pos][1])
+        if len(pl) < 8:
+            raise ValueError(f"mixer track {track_idx} ev 236 payload is too short ({len(pl)} bytes)")
+        buf = bytearray(pl)
+        old_flags = struct.unpack_from("<I", buf, 4)[0]
+        new_flags = (old_flags & ~_EV236_ENABLE_BIT) if mute_flag else (old_flags | _EV236_ENABLE_BIT)
+        struct.pack_into("<I", buf, 4, new_flags)
+        replace_at[pos] = enc(236, bytes(buf))
+
+    out = bytearray()
+    for i, (_, _, raw_ev) in enumerate(events):
+        out.extend(replace_at[i] if i in replace_at else bytes(raw_ev))
+    return bytes(out)
+
+
 def _resolve_header_clock(
     quarter_ppq: int,
     ts_num: int,
@@ -1873,6 +1932,9 @@ def _build_fresh_flp_bytes(
         if label:
             body.extend(enc(204, s_enc(label, True)))
         flags = 0x0C if (is_master or is_current) else 0x4C
+        tp_idx = mixer_params.get(idx)
+        if tp_idx is not None and tp_idx.get("mute") is True:
+            flags &= ~_EV236_ENABLE_BIT
         body.extend(enc(236, struct.pack("<III", 0, flags, 0)))
         count = slot_counts.get(idx, patch_mine._LEGACY_MAX_SLOTS)
         if dynamic:
@@ -2083,6 +2145,9 @@ def _patch_existing_flp_bytes(
     mt_names, mt_params = _parse_mixer_tracks_spec(mixer_tracks)
     if mt_names:
         new_body = bytearray(_apply_mixer_track_names(bytes(new_body), mt_names, unicode=unicode))
+    mt_mutes = {idx: bool(tp["mute"]) for idx, tp in mt_params.items() if "mute" in tp}
+    if mt_mutes:
+        new_body = bytearray(_apply_mixer_track_mutes(bytes(new_body), mt_mutes))
     if mt_params:
         ev_list = list(flp_parser._iter_raw_events(memoryview(bytes(new_body))))
         track_count = sum(1 for k, _, _ in ev_list if k == 236)
@@ -2293,14 +2358,14 @@ def build_flp(
 
     if out_file.exists() and not overwrite and not dry_run:
         raise ValueError(f"output_path already exists: {out_file} (pass overwrite=True to replace)")
+    if out_file.exists() and overwrite and not dry_run and is_file_read_only(out_file):
+        raise PermissionError(read_only_hint(out_file))
 
     src_info: dict[str, Any] | None = None
     src_bytes: bytes | None = None
     existing_pat_ids: set[int] = set()
     if src_file is not None:
-        if src_file.stat().st_size > flp_parser._MAX_BYTES:
-            raise ValueError("source_path exceeds the 256 MiB FLP limit")
-        src_bytes = src_file.read_bytes()
+        src_bytes = _read_flp_bytes(src_file)
         src_info = flp_parser._inspect(src_bytes)
         if src_info.get("ok"):
             existing_pat_ids = {
@@ -3492,6 +3557,18 @@ def _numeric_sort_key(key: str) -> tuple[int, int, str]:
         return (1, 0, key)
 
 
+def _read_flp_bytes(path: Path) -> bytes:
+    """Read an `.flp` file bounded by `flp_parser._MAX_BYTES` without unbounded `read_bytes()`."""
+    max_bytes = flp_parser._MAX_BYTES
+    if path.stat().st_size > max_bytes:
+        raise ValueError("source_path exceeds the 256 MiB FLP limit")
+    with path.open("rb") as fh:
+        data = fh.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError("source_path exceeds the 256 MiB FLP limit")
+    return data
+
+
 def summarize_inspect_flp(
     res: dict[str, Any],
     *,
@@ -3512,8 +3589,8 @@ def summarize_inspect_flp(
         try:
             p = Path(path).expanduser()
             if p.is_file():
-                quarter_ppq = effective_quarter_ppq(p.read_bytes())
-        except OSError:
+                quarter_ppq = effective_quarter_ppq(_read_flp_bytes(p))
+        except (OSError, ValueError):
             pass
     bpb = derive_beats_per_bar(res)
     ticks_per_bar = quarter_ppq * bpb
@@ -3610,7 +3687,7 @@ def resolve_arrange_beats_per_bar(source_path: str | Path, beats_per_bar: float 
     try:
         src = Path(source_path).expanduser()
         if src.is_file():
-            raw = src.read_bytes()
+            raw = _read_flp_bytes(src)
     except OSError:
         raw = None
 
@@ -3681,9 +3758,7 @@ def prepare_add_automation_args(
     try:
         src = Path(source_path).expanduser()
         if src.is_file():
-            if src.stat().st_size > flp_parser._MAX_BYTES:
-                raise ValueError("source_path exceeds the 256 MiB FLP limit")
-            raw = src.read_bytes()
+            raw = _read_flp_bytes(src)
     except OSError:
         raw = None
 

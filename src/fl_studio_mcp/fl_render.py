@@ -778,12 +778,18 @@ def render(flp_path, output_path=None, format="wav", mode="song", split_mixer_tr
         return rem
 
     # A unique empty destination prevents confusing stale or partial audio with success.
+    # On FL Studio default Project Folders (`<Song>/<Song>.flp`), `/Rmix` causes FL64 to
+    # ignore `/O<staging>` and leak `<parent>/mix/<stem>.wav`; bare `/R` writes `<stem>.<ext>`
+    # cleanly inside `/O<staging>`.
+    is_project_folder = project.stem.casefold() == project.parent.name.casefold()
+    render_switch = flag + "R" if is_project_folder else flag + "Rmix"
+    staged_stem = project.stem if is_project_folder else "mix"
     with tempfile.TemporaryDirectory(dir=dest_dir, prefix=".flmcp-render-") as tmp:
         staging = Path(tmp)
-        staged = {f: staging / ("mix." + f) for f in fmts}
+        staged = {f: staging / f"{staged_stem}.{f}" for f in fmts}
 
         def run_formats(group: list[str]) -> int:
-            args = [str(binary), flag + "Rmix", flag + "E" + ",".join(group), flag + "O" + tmp, str(project)]
+            args = [str(binary), render_switch, flag + "E" + ",".join(group), flag + "O" + tmp, str(project)]
             rem = _remaining_timeout(args)
             rc, note = _invoke(args, cwd=project.parent, timeout_sec=rem,
                                expected=[(staged[f], f) for f in group], cancel_event=cancel_event)

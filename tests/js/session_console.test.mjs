@@ -4246,3 +4246,250 @@ test("52. Narrow-dock CSS prevents horizontal overflow and button.armed meets WC
   assert.ok(CSS_SOURCE.includes(".sync-banner.sync-diverged{"), "diverged sync banner styling must exist");
   assert.ok(CSS_SOURCE.includes("#ab-waveform:focus-visible{"), "#ab-waveform must have visible keyboard focus outline");
 });
+
+// ---------------------------------------------------------------------------
+// 53-56. Wave MP5-4: Waveform Slider ARIA, Job Focus Preservation,
+//        Diverged Two-Click Save Arming & 320px Journal Tool CSS
+// ---------------------------------------------------------------------------
+
+test("53. #ab-waveform exposes role=slider with dynamic aria-valuemin/max/now/text on load, timeupdate, click, and key seek", async (t) => {
+  // Static HTML ships role="slider" instead of role="img" with slider ARIA defaults.
+  assert.match(HTML_SOURCE, /<canvas[^>]*id="ab-waveform"[^>]*role="slider"/i);
+  assert.match(HTML_SOURCE, /<canvas[^>]*id="ab-waveform"[^>]*aria-valuemin="0"/i);
+  assert.doesNotMatch(HTML_SOURCE, /<canvas[^>]*id="ab-waveform"[^>]*role="img"/i);
+
+  // Without loaded audio, aria-valuemax defaults to 100 and aria-valuenow to 0.
+  const emptyEnv = createConsoleSandbox({ initialState: { project: { name: "NoAudio" } } });
+  t.after(() => emptyEnv.cleanup());
+  await tick();
+  const emptyCanvas = emptyEnv.el("ab-waveform");
+  assert.equal(emptyCanvas.getAttribute("role"), "slider");
+  assert.equal(emptyCanvas.getAttribute("aria-valuemin"), "0");
+  assert.equal(emptyCanvas.getAttribute("aria-valuemax"), "100");
+  assert.equal(emptyCanvas.getAttribute("aria-valuenow"), "0");
+
+  // With loaded A/B audio, slider attributes track duration & playback position dynamically.
+  const env = createConsoleSandbox({
+    initialState: {
+      ab_audio: {
+        label: "Slider Check",
+        before_uri: "data:audio/wav;base64,UklGRg==",
+        after_uri: "data:audio/wav;base64,UklGRh==",
+        before_seconds: 12,
+        after_seconds: 12,
+      },
+    },
+  });
+  t.after(() => env.cleanup());
+  await tick();
+
+  const canvas = env.el("ab-waveform");
+  const deckA = env.el("ab-a");
+  deckA.duration = 20;
+  deckA.currentTime = 0;
+  deckA.fire("loadedmetadata");
+
+  assert.equal(canvas.getAttribute("role"), "slider");
+  assert.equal(canvas.getAttribute("aria-valuemin"), "0");
+  assert.equal(canvas.getAttribute("aria-valuemax"), "20");
+  assert.equal(canvas.getAttribute("aria-valuenow"), "0");
+
+  // timeupdate updates aria-valuenow and aria-valuetext
+  deckA.currentTime = 4.5;
+  deckA.fire("timeupdate");
+  assert.equal(canvas.getAttribute("aria-valuenow"), "4.5");
+  assert.equal(canvas.getAttribute("aria-valuetext"), "0:04 of 0:20");
+
+  // ArrowRight (+2s) and ArrowLeft (-2s) update aria-valuenow
+  canvas.fire("keydown", { key: "ArrowRight" });
+  assert.equal(canvas.getAttribute("aria-valuenow"), "6.5");
+  canvas.fire("keydown", { key: "ArrowLeft" });
+  assert.equal(canvas.getAttribute("aria-valuenow"), "4.5");
+
+  // Home seeks to 0 and End seeks near duration
+  canvas.fire("keydown", { key: "Home" });
+  assert.equal(canvas.getAttribute("aria-valuenow"), "0");
+  canvas.fire("keydown", { key: "End" });
+  assert.ok(Number(canvas.getAttribute("aria-valuenow")) > 19);
+
+  // Click seek at 50% of 600px canvas (rect.left = 10 -> clientX = 310) sets aria-valuenow to 10
+  canvas.fire("click", { clientX: 310 });
+  assert.equal(canvas.getAttribute("aria-valuenow"), "10");
+});
+
+test("54. renderJobs() preserves keyboard focus on Cancel button across progress ticks and skips disabled/done jobs", async (t) => {
+  const { MockEventSource, instances } = createMockEventSourceFactory();
+  const baseState = {
+    resource_uri: CONSOLE_URI,
+    project: { name: "JobFocus" },
+    bridge: { connected: true, status: "online" },
+    jobs: [
+      { job_id: "job-1", label: "Stem Split", kind: "stems", status: "running", progress: 0.2 },
+      { job_id: "job-2", label: "Master Bounce", kind: "render", status: "queued", progress: 0.0 },
+    ],
+  };
+  const env = createConsoleSandbox({
+    initialState: JSON.parse(JSON.stringify(baseState)),
+    standaloneApi: { baseUrl: "", token: "tok-jobs", eventsPath: "/api/events" },
+    eventSourceClass: MockEventSource,
+  });
+  t.after(() => env.cleanup());
+  instances[0].emit("open");
+
+  const jobsList = env.el("jobs");
+  const cancelBtn1 = buttonsOf(jobsList.children[0])[0];
+  assert.ok(cancelBtn1, "active job must render Cancel button");
+  assert.equal(cancelBtn1.dataset.jobKey, "cancel:job-1");
+  cancelBtn1.focus();
+  assert.equal(env.document.activeElement, cancelBtn1);
+
+  // Progress tick rebuilds #jobs via replaceChildren(), but restores focus to job-1's new Cancel button!
+  const tick1 = JSON.parse(JSON.stringify(baseState));
+  tick1.jobs[0].progress = 0.55;
+  tick1.jobs[0].message = "Separating vocals...";
+  instances[0].emit("state", { data: JSON.stringify(tick1) });
+
+  const rebuiltCancel1 = buttonsOf(jobsList.children[0])[0];
+  assert.notEqual(rebuiltCancel1, cancelBtn1, "DOM node rebuilt on progress update");
+  assert.equal(env.document.activeElement, rebuiltCancel1, "keyboard focus must stay on job-1 Cancel button");
+  assert.equal(rebuiltCancel1.dataset.jobKey, "cancel:job-1");
+
+  // Second progress tick on job-2 while job-1 is focused keeps focus on job-1 Cancel button!
+  const tick2 = JSON.parse(JSON.stringify(tick1));
+  tick2.jobs[1].status = "running";
+  tick2.jobs[1].progress = 0.1;
+  instances[0].emit("state", { data: JSON.stringify(tick2) });
+  const rebuiltCancel1Again = buttonsOf(jobsList.children[0])[0];
+  assert.equal(env.document.activeElement, rebuiltCancel1Again);
+
+  // Once job-1 becomes cancel_requested=true (disabled), focus is NOT forced onto a disabled button.
+  const tickCancelling = JSON.parse(JSON.stringify(tick2));
+  tickCancelling.jobs[0].cancel_requested = true;
+  instances[0].emit("state", { data: JSON.stringify(tickCancelling) });
+  const disabledCancel1 = buttonsOf(jobsList.children[0])[0];
+  assert.equal(disabledCancel1.disabled, true);
+  assert.notEqual(env.document.activeElement, disabledCancel1);
+});
+
+test("55. Diverged #btn-sync-save requires two-click armed confirmation, disarms on Escape/timeout, while fl_dirty saves immediately", async (t) => {
+  // 1) Iframe mode: diverged state requires 2 clicks; Escape & timeout disarm cleanly.
+  const env = createConsoleSandbox({
+    initialState: {
+      project: { name: "ConflictBeat", path: "/studio/ConflictBeat.flp" },
+      bridge: { connected: true, status: "online" },
+      sync: {
+        status: "diverged",
+        state: "diverged",
+        fl_dirty: true,
+        disk_ahead: true,
+        project_name: "ConflictBeat.flp",
+        project_path: "/studio/ConflictBeat.flp",
+      },
+    },
+    onToolCall: () => ({ structuredContent: { ok: true, hint: "Saved in FL Studio" } }),
+  });
+  t.after(() => env.cleanup());
+  await tick();
+
+  const btnSave = env.el("btn-sync-save");
+  assert.equal(btnSave.hidden, false);
+  assert.equal(btnSave.disabled, false);
+  assert.equal(btnSave.textContent, "Save in FL (Overwrites Disk)");
+  assert.equal(btnSave.classList.contains("armed"), false);
+
+  // First click arms confirmation WITHOUT calling any tool!
+  btnSave.click();
+  await tick();
+  assert.equal(env.toolCalls().length, 0, "1st click on diverged Save must NOT dispatch tool");
+  assert.equal(btnSave.classList.contains("armed"), true, "1st click must arm #btn-sync-save");
+  assert.match(btnSave.textContent, /Confirm/i);
+
+  // Escape disarms back to initial warning label without calling any tool.
+  env.key("Escape");
+  assert.equal(btnSave.classList.contains("armed"), false);
+  assert.equal(btnSave.textContent, "Save in FL (Overwrites Disk)");
+  assert.equal(env.toolCalls().length, 0);
+
+  // Arm again, then wait >4s timeout -> disarms automatically.
+  btnSave.click();
+  assert.equal(btnSave.classList.contains("armed"), true);
+  env.advanceTimers(4100);
+  assert.equal(btnSave.classList.contains("armed"), false);
+  assert.equal(btnSave.textContent, "Save in FL (Overwrites Disk)");
+  assert.equal(env.toolCalls().length, 0);
+
+  // Two clicks within 4s confirms and dispatches sync_save (project_sync_handoff save_and_prepare).
+  btnSave.click();
+  assert.equal(btnSave.classList.contains("armed"), true);
+  btnSave.click();
+  await tick();
+  assert.equal(btnSave.classList.contains("armed"), false);
+  assert.equal(env.toolCalls().length, 1);
+  assert.equal(env.toolCalls()[0].name, "project_sync_handoff");
+  assert.equal(env.toolCalls()[0].arguments.mode, "save_and_prepare");
+
+  // 2) Transitioning to non-diverged fl_dirty still saves on single click (no arming).
+  env.pushToolResult({
+    resource_uri: CONSOLE_URI,
+    bridge: { connected: true, status: "online" },
+    sync: {
+      status: "fl_dirty",
+      state: "fl_dirty",
+      fl_dirty: true,
+      disk_ahead: false,
+      project_name: "ConflictBeat.flp",
+      project_path: "/studio/ConflictBeat.flp",
+    },
+  });
+  assert.equal(btnSave.textContent, "Save in FL Now");
+  btnSave.click();
+  await tick();
+  assert.equal(env.toolCalls().length, 2, "fl_dirty Save must remain single-click");
+
+  // 3) Standalone HTTP mode: diverged state also requires 2 clicks and calls /api/action project_save.
+  const fetched = [];
+  const httpEnv = createConsoleSandbox({
+    initialState: {
+      project: { name: "HttpConflict", path: "/studio/HttpConflict.flp" },
+      bridge: { connected: true, status: "online" },
+      sync: {
+        status: "diverged",
+        state: "diverged",
+        fl_dirty: true,
+        disk_ahead: true,
+        project_name: "HttpConflict.flp",
+        project_path: "/studio/HttpConflict.flp",
+      },
+    },
+    standaloneApi: { baseUrl: "http://127.0.0.1:9876", token: "tok-div", pollMs: false, sse: false },
+    fetchImpl: async (url, init) => {
+      fetched.push({ url, body: init && init.body ? JSON.parse(init.body) : null });
+      return { ok: true, status: 200, async json() { return { ok: true, result: { ok: true } }; } };
+    },
+  });
+  t.after(() => httpEnv.cleanup());
+  await tick();
+
+  const httpSave = httpEnv.el("btn-sync-save");
+  httpSave.click();
+  await tick();
+  assert.equal(fetched.length, 0, "HTTP diverged 1st click must arm without POSTing");
+  assert.equal(httpSave.classList.contains("armed"), true);
+  httpSave.click();
+  await tick();
+  assert.equal(fetched.length, 1);
+  assert.deepEqual(fetched[0].body, { name: "project_save", arguments: {} });
+});
+
+test("56. Narrow-dock ul.journal .tool wraps cleanly (flex:0 1 auto;max-width:100%) with zero innerHTML sinks", () => {
+  const toolRule = /ul\.journal\s+\.tool\{([^}]+)\}/.exec(CSS_SOURCE);
+  assert.ok(toolRule, "ul.journal .tool rule must exist in CSS");
+  assert.ok(toolRule[1].includes("flex:0 1 auto"), "ul.journal .tool must use flex:0 1 auto");
+  assert.ok(toolRule[1].includes("max-width:100%"), "ul.journal .tool must bound max-width:100%");
+  assert.ok(!toolRule[1].includes("flex:none"), "ul.journal .tool must not use rigid flex:none");
+  assert.ok(toolRule[1].includes("min-width:0"), "ul.journal .tool must include min-width:0");
+  assert.ok(toolRule[1].includes("overflow-wrap:anywhere"), "ul.journal .tool must wrap long tool names");
+
+  // Enforce zero innerHTML/outerHTML/insertAdjacentHTML/document.write sinks in production JS.
+  assert.doesNotMatch(JS_SOURCE, /\b(?:innerHTML|outerHTML|insertAdjacentHTML|document\.write)\b/);
+});

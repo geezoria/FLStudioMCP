@@ -13,6 +13,7 @@ import logging
 import math
 import os
 import tempfile
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -179,6 +180,26 @@ def analyze_audio(path: str | Path,
     y = np.where(np.abs(y) < 1e-30, 0.0, y)
     duration = len(y) / sr
 
+    # Compute loudness + RMS up front and short-circuit silent / near-silent inputs before
+    # calling librosa onset/beat/CQT routines (avoids empty-spectrum librosa UserWarnings).
+    rms = float(np.sqrt(np.mean(y * y))) if y.size else 0.0
+    loudness_db = 20.0 * math.log10(max(rms, 1e-9))
+    if not y.size or rms <= 1e-5:
+        return AudioAnalysis(
+            path=path,
+            duration_sec=duration,
+            samplerate=sr,
+            tempo_bpm=0.0,
+            beats_sec=[],
+            onsets_sec=[],
+            key_root="C",
+            key_scale="major",
+            key_confidence=0.0,
+            loudness_db=loudness_db,
+            energy_rms=rms,
+            notes=[],
+        )
+
     with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
         # Onsets (computed up front so onset-based BPM fallback can reuse them)
         try:
@@ -203,10 +224,6 @@ def analyze_audio(path: str | Path,
             tempo = 0.0
             beats_sec = []
 
-        # Loudness + RMS
-        rms = float(np.sqrt(np.mean(y * y))) if y.size else 0.0
-        loudness_db = 20.0 * math.log10(max(rms, 1e-9))
-
         # Onset-based BPM fallback when beat_track returns 0.0 on clean/syncopated vocal melodies.
         if tempo <= 0.0 and rms > 1e-5:
             tempo = _fallback_onset_tempo(onset_env, onsets_sec, sr=sr)
@@ -218,7 +235,9 @@ def analyze_audio(path: str | Path,
 
         # Key via chroma + Krumhansl-Schmuckler
         try:
-            chroma = librosa.feature.chroma_cqt(y=y, sr=sr)
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore", category=UserWarning, module=r"librosa\.")
+                chroma = librosa.feature.chroma_cqt(y=y, sr=sr)
             chroma = np.where(np.abs(chroma) < 1e-30, 0.0, chroma)
             pc_mean = chroma.mean(axis=1)
             key_root, key_scale, key_conf = _estimate_key(pc_mean)

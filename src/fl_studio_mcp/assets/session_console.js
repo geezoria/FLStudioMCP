@@ -779,6 +779,9 @@
     var s = state.sync;
     var stepsEl = $("sync-steps");
     if (!isSyncPayload(s)) {
+      if (armedKey === "sync_save_diverged") disarm();
+      var hiddenSave = $("btn-sync-save");
+      if (hiddenSave) hiddenSave.classList.remove("armed");
       syncSteps = null;
       banner.hidden = true;
       banner.className = "sync-banner hidden";
@@ -858,14 +861,19 @@
     if (btnSave) {
       btnSave.hidden = !isDirty;
       btnSave.disabled = busy || !isDirty || offline;
-      var saveLabel = isDiverged ? "Save in FL (Overwrites Disk)" : "Save in FL Now";
-      text(btnSave, saveLabel);
-      btnSave.setAttribute(
-        "aria-label",
-        isDiverged
-          ? ("Warning: Save " + (projName || "project") + " in FL Studio and overwrite newer disk revision")
-          : ("Save " + (projName || "project") + " in FL Studio now")
-      );
+      if ((!isDiverged || btnSave.disabled) && armedKey === "sync_save_diverged") {
+        disarm();
+      }
+      var saveDesc = isDiverged
+        ? ("Warning: Save " + (projName || "project") + " in FL Studio and overwrite newer disk revision")
+        : ("Save " + (projName || "project") + " in FL Studio now");
+      if (isDiverged) {
+        showArmed(btnSave, "sync_save_diverged", "Save in FL (Overwrites Disk)", saveDesc, "Confirm Overwrite Disk?");
+      } else {
+        btnSave.classList.remove("armed");
+        text(btnSave, "Save in FL Now");
+        btnSave.setAttribute("aria-label", saveDesc);
+      }
       btnSave.title = offline
         ? "FL Studio bridge offline"
         : (isDiverged ? "Warning: overwrites the newer disk revision with your unsaved FL edits" : "Save the project in FL Studio now");
@@ -1410,6 +1418,7 @@
         if (entry.cancelled) return;
         clearPendingSeek(el);
         applySeek(el, t);
+        renderABWaveform();
       };
       pendingSeek.set(el, entry);
       if (el.addEventListener) el.addEventListener("loadedmetadata", entry.fn, { once: true });
@@ -1629,8 +1638,37 @@
     }
     return fallback;
   }
+  function updateABWaveformAria() {
+    var canvas = $("ab-waveform");
+    if (!canvas || typeof canvas.setAttribute !== "function") return;
+    var ab = abState();
+    var side = isPlaying(abEl("a")) ? "a" : isPlaying(abEl("b")) ? "b"
+      : (abLast || (abUri("a") ? "a" : abUri("b") ? "b" : null));
+    var cur = 0;
+    var dur = null;
+    if (side) {
+      var activeEl = abEl(side);
+      var rawCur = num(activeEl && activeEl.currentTime);
+      if (rawCur != null && rawCur >= 0) cur = rawCur;
+      dur = num(activeEl && activeEl.duration);
+      if (dur == null || dur <= 0) {
+        dur = side === "a" ? num(ab.before_seconds) : num(ab.after_seconds);
+        if (dur == null || dur <= 0) dur = num(ab.before_seconds) || num(ab.after_seconds);
+      }
+    }
+    var hasDur = dur != null && dur > 0;
+    var maxVal = hasDur ? Math.round(dur * 100) / 100 : 100;
+    var clampedCur = hasDur ? Math.max(0, Math.min(dur, cur)) : 0;
+    var nowVal = hasDur ? Math.round(clampedCur * 100) / 100 : 0;
+    canvas.setAttribute("role", "slider");
+    canvas.setAttribute("aria-valuemin", "0");
+    canvas.setAttribute("aria-valuemax", String(maxVal));
+    canvas.setAttribute("aria-valuenow", String(nowVal));
+    canvas.setAttribute("aria-valuetext", fmtTime(clampedCur) + " of " + fmtTime(hasDur ? dur : 0));
+  }
   function renderABWaveform() {
     renderABTime();
+    updateABWaveformAria();
     var canvas = $("ab-waveform");
     if (!canvas || typeof canvas.getContext !== "function") return;
     var ctx = canvas.getContext("2d");
@@ -1907,6 +1945,7 @@
     var sig = safeSig({ j: jobs.slice(0, 12), b: !!busy });
     if (sig !== null && sig === sectionSigs.jobs) return;
     sectionSigs.jobs = sig;
+    var focusedKey = document.activeElement && document.activeElement.dataset && document.activeElement.dataset.jobKey;
     list.replaceChildren();
     $("jobs-panel").hidden = !jobs.length;
     jobs.slice(0, 12).forEach(function (j) {
@@ -1920,10 +1959,13 @@
       var pct = jobPercent(j);
       li.appendChild(make("span", "badge " + badgeCls,
         status + (active && pct != null ? " " + pct + "%" : "") + (j.cancel_requested === true && active ? " · cancelling" : "")));
+      var cancelBtn = null;
+      var cancelKey = "cancel:" + id;
       if (active) {
         var cancel = make("button", "danger", "Cancel");
         cancel.type = "button";
         cancel.disabled = busy || j.cancel_requested === true;
+        cancel.dataset.jobKey = cancelKey;
         cancel.setAttribute("aria-label", "Cancel " + name);
         cancel.addEventListener("click", function () {
           callTool("job_cancel", { job_id: id }, name).then(function (ok) {
@@ -1931,6 +1973,7 @@
           });
         });
         li.appendChild(cancel);
+        cancelBtn = cancel;
       } else {
         li.appendChild(make("span"));
       }
@@ -1949,6 +1992,7 @@
       var msg = j.error || j.message;
       if (msg) li.appendChild(make("span", "jmsg", msg));
       list.appendChild(li);
+      if (cancelBtn && focusedKey === cancelKey && !cancelBtn.disabled) cancelBtn.focus();
     });
   }
 
@@ -2067,11 +2111,15 @@
     waveCanvas.tabIndex = 0;
     if (typeof waveCanvas.setAttribute === "function") {
       waveCanvas.setAttribute("tabindex", "0");
+      waveCanvas.setAttribute("role", "slider");
+      waveCanvas.setAttribute("aria-valuemin", "0");
+      if (!waveCanvas.getAttribute("aria-valuemax")) waveCanvas.setAttribute("aria-valuemax", "100");
+      if (!waveCanvas.getAttribute("aria-valuenow")) waveCanvas.setAttribute("aria-valuenow", "0");
     }
   }
   if (waveCanvas && typeof waveCanvas.addEventListener === "function") {
     waveCanvas.addEventListener("keydown", function (event) {
-      if (!event || (event.key !== "ArrowLeft" && event.key !== "ArrowRight")) return;
+      if (!event || (event.key !== "ArrowLeft" && event.key !== "ArrowRight" && event.key !== "Home" && event.key !== "End")) return;
       var side = isPlaying(abEl("a")) ? "a" : isPlaying(abEl("b")) ? "b" : (abLast || (abUri("a") ? "a" : abUri("b") ? "b" : null));
       if (!side) return;
       var targetEl = abEl(side);
@@ -2083,8 +2131,10 @@
       if (dur == null || dur <= 0) return;
       var cur = num(targetEl && targetEl.currentTime);
       if (cur == null) cur = 0;
-      var delta = event.key === "ArrowRight" ? 2 : -2;
-      var nextPos = Math.max(0, Math.min(dur, cur + delta));
+      var nextPos;
+      if (event.key === "Home") nextPos = 0;
+      else if (event.key === "End") nextPos = dur;
+      else nextPos = Math.max(0, Math.min(dur, cur + (event.key === "ArrowRight" ? 2 : -2)));
       if (typeof event.preventDefault === "function") event.preventDefault();
       abLast = side;
       seek(targetEl, nextPos);
@@ -2117,11 +2167,20 @@
   if (btnSyncSave) {
     btnSyncSave.addEventListener("click", function () {
       if (isBridgeOffline()) return;
-      if (httpApi()) {
-        callTool("project_save", {}, "Save");
+      var s = state.sync && typeof state.sync === "object" ? state.sync : {};
+      var doSyncSave = function () {
+        if (httpApi()) {
+          callTool("project_save", {}, "Save");
+        } else {
+          var curSync = state.sync && typeof state.sync === "object" ? state.sync : {};
+          callTool("sync_save", curSync.project_path ? { project_path: curSync.project_path } : {}, "Save in FL");
+        }
+      };
+      if (isSyncPayload(s) && syncStateKey(s) === "diverged") {
+        armed("sync_save_diverged", doSyncSave);
       } else {
-        var s = state.sync && typeof state.sync === "object" ? state.sync : {};
-        callTool("sync_save", s.project_path ? { project_path: s.project_path } : {}, "Save in FL");
+        disarm();
+        doSyncSave();
       }
     });
   }

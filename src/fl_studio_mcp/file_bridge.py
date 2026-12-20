@@ -73,6 +73,10 @@ def _read_json(path: Path) -> Any | None:
         return None
 
 
+_REPLACE_RETRY_DEADLINE_SEC = 0.25
+_REPLACE_RETRY_SLEEP_SEC = 0.01
+
+
 def _write_json(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = None
@@ -80,10 +84,24 @@ def _write_json(path: Path, data: Any) -> None:
         with NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False) as stream:
             temporary = Path(stream.name)
             json.dump(data, stream, ensure_ascii=False, indent=2)
-        os.replace(temporary, path)
+        deadline = time.monotonic() + _REPLACE_RETRY_DEADLINE_SEC
+        while True:
+            try:
+                os.replace(temporary, path)
+                temporary = None
+                return
+            except PermissionError:
+                # Windows can briefly deny replace while FL's pyscript or AV holds the file open.
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise
+                time.sleep(min(_REPLACE_RETRY_SLEEP_SEC, remaining))
     finally:
         if temporary is not None:
-            temporary.unlink(missing_ok=True)
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                log.debug("could not remove temporary file %s", temporary, exc_info=True)
 
 
 def clear_request_queue() -> None:
@@ -135,14 +153,30 @@ def _has_pending_request(path: Path) -> bool:
     except (ValueError, RecursionError) as exc:
         _clear_corrupt_request(path, f"invalid JSON: {exc}")
         return False
-    if data == []:
+    if isinstance(data, list):
+        return bool(data)
+    if isinstance(data, dict):
+        if "actions" in data:
+            actions = data["actions"]
+            if not isinstance(actions, list):
+                _clear_corrupt_request(
+                    path,
+                    f"corrupt request envelope ('actions' must be a list, got {type(actions).__name__})",
+                )
+                return False
+            if not actions and data.get("request_id") is None:
+                return False
+            return True
+        action = data.get("action")
+        if isinstance(action, str) and action.strip():
+            return True
+        _clear_corrupt_request(
+            path,
+            "corrupt request dict (missing list 'actions' and non-empty string 'action')",
+        )
         return False
-    if isinstance(data, dict) and data.get("actions") == [] and data.get("request_id") is None:
-        return False
-    if not isinstance(data, (list, dict)):
-        _clear_corrupt_request(path, f"unexpected JSON root type {type(data).__name__}")
-        return False
-    return True
+    _clear_corrupt_request(path, f"unexpected JSON root type {type(data).__name__}")
+    return False
 
 
 @contextmanager

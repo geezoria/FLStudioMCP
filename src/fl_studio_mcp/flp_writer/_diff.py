@@ -31,6 +31,7 @@ def _scan_project(data: bytes) -> dict[str, Any]:
     patterns: dict[int, bytearray] = {}
     cur_pattern: int | None = None
     mixer: list[list[dict[str, Any]]] = []
+    mixer_muted: list[bool | None] = []
     in_mixer = False
     slot: dict[str, Any] | None = None
     ev225 = hashlib.sha256()
@@ -82,6 +83,8 @@ def _scan_project(data: bytes) -> dict[str, Any]:
             _flush_slot()
             in_mixer = True
             mixer.append([])
+            ev_flags = struct.unpack_from("<II", payload, 0)[1] if len(payload) >= 8 else None
+            mixer_muted.append((ev_flags & 0x08) == 0 if ev_flags is not None else None)
         elif key == 225:
             _flush_slot()
             in_mixer = False
@@ -108,6 +111,7 @@ def _scan_project(data: bytes) -> dict[str, Any]:
         "time_signature": time_sig,
         "patterns": {k: bytes(v) for k, v in patterns.items()},
         "mixer": mixer,
+        "mixer_muted": mixer_muted,
         "mixer_params_sha256": ev225.hexdigest() if has_ev225 else None,
         "events": events,
     }
@@ -414,16 +418,28 @@ def diff_flp(path_a: str | Path, path_b: str | Path) -> dict[str, Any]:
         return [{k: v for k, v in p.items() if k != "notes"} for p in pats]
 
     ch_diff = _diff_indexed(
-        a.get("channels", []),
-        b.get("channels", []),
+        a.get("channels", []), b.get("channels", []),
         ("name", "plugin", "sample_path", "plugin_path", "mixer_track"),
     )
     pat_diff = _diff_indexed(
-        _pat_summary(a.get("patterns", [])),
-        _pat_summary(b.get("patterns", [])),
+        _pat_summary(a.get("patterns", [])), _pat_summary(b.get("patterns", [])),
         ("name", "note_count", "markers"),
     )
-    mix_diff = _diff_indexed(a.get("mixer_tracks", []), b.get("mixer_tracks", []), ("name",))
+    scan_a, scan_b = pkg._scan_project(data_a), pkg._scan_project(data_b)
+
+    def _with_muted(items: list[dict[str, Any]], flags: list[bool | None]) -> list[dict[str, Any]]:
+        return [
+            {**r, "muted": flags[r["index"]]}
+            if isinstance(r.get("index"), int) and 0 <= r["index"] < len(flags) and flags[r["index"]] is not None
+            else r
+            for r in items
+        ]
+
+    mix_diff = _diff_indexed(
+        _with_muted(a.get("mixer_tracks", []), scan_a.get("mixer_muted") or []),
+        _with_muted(b.get("mixer_tracks", []), scan_b.get("mixer_muted") or []),
+        ("name", "muted"),
+    )
 
     arr_a = {r["index"]: r for r in a.get("arrangements", [])}
     arr_b = {r["index"]: r for r in b.get("arrangements", [])}
@@ -461,8 +477,6 @@ def diff_flp(path_a: str | Path, path_b: str | Path) -> dict[str, Any]:
                 "tracks_changed": tracks_l != tracks_r,
             })
 
-    scan_a = pkg._scan_project(data_a)
-    scan_b = pkg._scan_project(data_b)
     note_diffs = pkg._diff_pattern_notes(scan_a["patterns"], scan_b["patterns"])
     mixer_names = {t["index"]: t.get("name") for t in b.get("mixer_tracks", [])}
     fx_diffs = pkg._diff_mixer_slots(scan_a["mixer"], scan_b["mixer"], mixer_names)
@@ -528,18 +542,9 @@ def diff_flp(path_a: str | Path, path_b: str | Path) -> dict[str, Any]:
 def summarize_diff(diff: dict[str, Any]) -> dict[str, Any]:
     """Produce a compact (< 2 KB) structured summary of a `diff_flp()` result without raw note/clip arrays."""
     if not isinstance(diff, dict) or diff.get("ok") is False:
-        out: dict[str, Any] = {"ok": False}
-        if isinstance(diff, dict):
-            for k in ("error", "side", "path"):
-                if k in diff:
-                    out[k] = diff[k]
-        return out
-    meta = diff.get("metadata") or {}
-    ch = diff.get("channels") or {}
-    ch_added = ch.get("added") or ()
-    pat = diff.get("patterns") or {}
-    pnotes = diff.get("pattern_notes") or ()
-    arrs = diff.get("arrangements") or ()
+        return {"ok": False, **({k: diff[k] for k in ("error", "side", "path") if k in diff} if isinstance(diff, dict) else {})}
+    meta, ch, pat = diff.get("metadata") or {}, diff.get("channels") or {}, diff.get("patterns") or {}
+    ch_added, pnotes, arrs = ch.get("added") or (), diff.get("pattern_notes") or (), diff.get("arrangements") or ()
     if isinstance(arrs, dict):
         arr_summary = dict(arrs)
     else:
@@ -590,6 +595,8 @@ def summarize_diff(diff: dict[str, Any]) -> dict[str, Any]:
         "arrangements": arr_summary,
         "automation_envelopes": _counts(diff.get("automation_envelopes")),
         "automation_links": _counts(diff.get("automation_links")),
+        "mixer_tracks": _counts(diff.get("mixer_tracks")),
+        "mixer_params_changed": bool(diff.get("mixer_params_changed")),
         "mixer_routing": _counts(diff.get("mixer_routing")),
         "mixer_fx_slots_changed": len(diff.get("mixer_fx_slots") or ()),
         "time_signature_changed": bool((diff.get("time_signature") or {}).get("changed")),
@@ -601,33 +608,31 @@ def _compact_tx_diff(diff: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(diff, dict) or diff.get("ok") is False:
         return diff
     out = summarize_diff(diff)
-    ch = diff.get("channels") or {}
+    ch, pat = diff.get("channels") or {}, diff.get("patterns") or {}
     out["channels"]["added"] = [
         {k: c[k] for k in ("index", "name", "kind", "plugin", "mixer_track") if c.get(k) is not None}
         for c in list(ch.get("added") or ())[:8]
     ]
-    pat = diff.get("patterns") or {}
     out["patterns"]["added"] = [
         {k: p[k] for k in ("index", "name", "note_count") if p.get(k) is not None}
         for p in list(pat.get("added") or ())[:8]
     ]
     pnotes = list(diff.get("pattern_notes") or ())
-    compact_pnotes: list[dict[str, Any]] = []
-    for p in pnotes[:8]:
-        row: dict[str, Any] = {
-            k: p[k]
-            for k in ("index", "notes_before", "notes_after", "added_count", "removed_count", "changed_count", "reordered")
-            if k in p
-        }
-        if len(pnotes) <= 4 and int(p.get("changed_count", 0)) <= 4 and p.get("changed"):
-            row["changed"] = list(p["changed"])[:4]
-        compact_pnotes.append(row)
-    out["pattern_notes"] = compact_pnotes
+    _PN_KEYS = ("index", "notes_before", "notes_after", "added_count", "removed_count", "changed_count", "reordered")
+    out["pattern_notes"] = [
+        {**{k: p[k] for k in _PN_KEYS if k in p}, **({"changed": list(p["changed"])[:4]} if len(pnotes) <= 4 and int(p.get("changed_count", 0)) <= 4 and p.get("changed") else {})}
+        for p in pnotes[:8]
+    ]
     for key in ("automation_links", "mixer_routing"):
         raw_blk = diff.get(key)
         if isinstance(raw_blk, dict):
             for sub in ("added", "removed", "changed"):
                 out[key][sub] = list(raw_blk.get(sub) or ())[:8]
+    raw_mt = diff.get("mixer_tracks")
+    if isinstance(raw_mt, dict):
+        for sub in ("added", "removed"):
+            out["mixer_tracks"][sub] = [{k: t[k] for k in ("index", "name", "muted") if t.get(k) is not None} for t in list(raw_mt.get(sub) or ())[:8]]
+        out["mixer_tracks"]["changed"] = list(raw_mt.get("changed") or ())[:8]
     return out
 
 
