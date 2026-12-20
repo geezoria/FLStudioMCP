@@ -619,7 +619,15 @@ def register(tools: ToolRegistrar) -> None:
 
         rep = report(str(guarded), -14.0)
         session_console.record_meters(rep)
-        return delivery_compliance_check(rep)
+        res = delivery_compliance_check(rep)
+        if isinstance(res, dict) and res.get("ok"):
+            try:
+                fn = getattr(session_console, "record_delivery_compliance", None)
+                if callable(fn):
+                    fn(res)
+            except Exception:  # noqa: BLE001 - telemetry must never break delivery check
+                pass
+        return res
 
     @tools.read("Compare Mix to Reference")
     def audio_compare_reference(

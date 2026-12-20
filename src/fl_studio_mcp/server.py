@@ -164,8 +164,11 @@ def _is_truthy_flag(raw: Any) -> bool:
     return False
 
 
+_FL_RENDERER_VALUES: frozenset[str] = frozenset({"fl", "fl_studio", "fl64", "osxfl"})
+
+
 def _is_non_blocking_delivery_pack(args: Any) -> bool:
-    """`project_export_delivery_pack` skips the FL lock only for dry runs or `renderer='preview'`."""
+    """`project_export_delivery_pack` skips the FL lock only for dry runs or pure-preview renders."""
     if not isinstance(args, dict):
         return True
     if "dry_run" in args:
@@ -175,6 +178,9 @@ def _is_non_blocking_delivery_pack(args: Any) -> bool:
         # Compact router aliases (`apply=True` / `execute=True`) invert into `dry_run=False`.
         if not (_is_truthy_flag(args.get("apply")) or _is_truthy_flag(args.get("execute"))):
             return True
+    stems_r = str(args.get("stems_renderer") or "auto").strip().lower()
+    if stems_r in _FL_RENDERER_VALUES:
+        return False
     return str(args.get("renderer") or "auto").strip().lower() == "preview"
 
 
