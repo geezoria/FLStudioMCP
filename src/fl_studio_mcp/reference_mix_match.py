@@ -274,16 +274,26 @@ def analyze_audio_mix_profile(audio_path: str | Path) -> dict[str, Any]:
             f"Audio file ({file_size:,} bytes) exceeds the {_MAX_AUDIO_FILE_BYTES:,} byte analysis limit"
         )
 
+    import io
     import numpy as np
     import soundfile as sf
     from scipy import signal
 
+    from .sample_library import _extract_embedded_ogg
     from .stem_separation import _read_stereo_audio
 
     try:
         audio_info = sf.info(str(guarded))
     except Exception:
         audio_info = None
+    if audio_info is None:
+        # FL Studio Ogg-in-WAV (0x674F/0x6750): inspect embedded Ogg header pre-decode.
+        try:
+            ogg = _extract_embedded_ogg(guarded)
+            if ogg is not None:
+                audio_info = sf.info(io.BytesIO(ogg))
+        except Exception:
+            audio_info = None
     if audio_info is not None and int(getattr(audio_info, "frames", 0) or 0) > _MAX_AUDIO_FRAMES:
         raise ValueError(
             f"Audio file has {int(audio_info.frames):,} frames, exceeding the {_MAX_AUDIO_FRAMES:,} frame limit"

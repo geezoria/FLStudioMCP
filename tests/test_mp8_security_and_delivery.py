@@ -236,8 +236,8 @@ def test_r8_f2_audio_size_and_frame_limits_before_decode_and_ogg_fallback(
         reference_mix_match.analyze_audio_mix_profile(wav)
     assert read_called is False
 
-    # 2c. FL Ogg-in-WAV (where sf.info fails) still enforces post-decode len(stereo_f32) > _MAX_AUDIO_FRAMES
-    #     BEFORE loudness measurement or PSD analysis runs.
+    # 2c. FL Ogg-in-WAV (where direct sf.info fails) now probes embedded Ogg header via
+    #     sf.info(BytesIO(ogg)) and rejects BEFORE _read_stereo_audio even decodes!
     loud_called = False
 
     def _spy_loud(*_a: Any, **_kw: Any):
@@ -248,7 +248,7 @@ def test_r8_f2_audio_size_and_frame_limits_before_decode_and_ogg_fallback(
     monkeypatch.setattr(reference_mix_match, "_measure_loudness_with_ogg_fallback", _spy_loud)
     with pytest.raises(ValueError, match="frame limit"):
         reference_mix_match.analyze_audio_mix_profile(ogg_wav)
-    assert read_called is True
+    assert read_called is False
     assert loud_called is False
 
 
@@ -812,3 +812,67 @@ def test_r8_a7_ux1_no_colliding_eq_valid_fit_eq2_safe_loudness_and_mono_stereo(
     assert fit_flp["then_call"]["args"]["max_step_db"] == 3.5
     assert fit_flp["then_call"]["args"]["apply"] is False
     json.dumps(flp_res, allow_nan=False)
+
+
+# ---------------------------------------------------------------------------
+# 10. [R8-F4 + R8-F2 Follow-up] Compact apply/execute Lock & Ogg-in-WAV Pre-Decode Cap
+# ---------------------------------------------------------------------------
+
+
+def test_r8_f4_delivery_pack_compact_apply_and_execute_aliases_acquire_lock():
+    """Compact inverted-bool aliases (`apply=True`/`execute=True`) MUST acquire fl_state_lock for FL renders."""
+    for router in ("fl_flp", "fl_project"):
+        for act in ("export_delivery_pack", "delivery_pack"):
+            for renderer in ("fl", "fl_studio", "auto"):
+                assert _is_non_blocking_tool_call(
+                    router, {"action": act, "args": {"renderer": renderer, "apply": True}}
+                ) is False
+                assert _is_non_blocking_tool_call(
+                    router, {"action": act, "args": {"renderer": renderer, "execute": True}}
+                ) is False
+                assert _is_non_blocking_tool_call(
+                    router, {"action": act, "args": {"renderer": renderer, "apply": "true"}}
+                ) is False
+            # Preview renderer stays non-blocking even with apply=True
+            assert _is_non_blocking_tool_call(
+                router, {"action": act, "args": {"renderer": "preview", "apply": True}}
+            ) is True
+            # Explicit apply=False keeps dry_run=True -> non-blocking
+            assert _is_non_blocking_tool_call(
+                router, {"action": act, "args": {"renderer": "fl", "apply": False}}
+            ) is True
+
+
+def test_r8_f2_ogg_in_wav_frame_cap_rejects_before_decode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """FL Ogg-in-WAV files exceeding _MAX_AUDIO_FRAMES are rejected pre-decode via sf.info(BytesIO(ogg))."""
+    import io
+    import struct as _st
+
+    import soundfile as sf
+
+    from fl_studio_mcp import stem_separation
+
+    # Synthesize a real Ogg stream wrapped in FL Ogg-in-WAV (format tag 0x674F).
+    buf = io.BytesIO()
+    sf.write(buf, np.zeros((4410, 2), dtype=np.float32), 44100, format="OGG", subtype="VORBIS")
+    ogg_bytes = buf.getvalue()
+    fmt_chunk = _st.pack("<HHIIHH", 0x674F, 2, 44100, 176400, 4, 16)
+    wav_body = (
+        b"WAVE"
+        + b"fmt " + _st.pack("<I", len(fmt_chunk)) + fmt_chunk
+        + b"data" + _st.pack("<I", len(ogg_bytes)) + ogg_bytes
+    )
+    ogg_wav = tmp_path / "fl_ogg_bomb.wav"
+    ogg_wav.write_bytes(b"RIFF" + _st.pack("<I", len(wav_body)) + wav_body)
+
+    monkeypatch.setattr(reference_mix_match, "_MAX_AUDIO_FRAMES", 1000)
+    decode_calls = [0]
+
+    def spy_read(_path: Path):
+        decode_calls[0] += 1
+        raise AssertionError("_read_stereo_audio must NOT be called when embedded Ogg exceeds _MAX_AUDIO_FRAMES")
+
+    monkeypatch.setattr(stem_separation, "_read_stereo_audio", spy_read)
+    with pytest.raises(ValueError, match="frame limit"):
+        reference_mix_match.analyze_audio_mix_profile(ogg_wav)
+    assert decode_calls[0] == 0

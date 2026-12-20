@@ -154,23 +154,37 @@ def _is_non_blocking_match_reference(args: Any) -> bool:
     return isinstance(args, dict) and bool(args.get("mix_path") or args.get("flp_path"))
 
 
+def _is_truthy_flag(raw: Any) -> bool:
+    if raw is True:
+        return True
+    if isinstance(raw, str):
+        return raw.strip().lower() in _TRUTHY
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw != 0
+    return False
+
+
 def _is_non_blocking_delivery_pack(args: Any) -> bool:
     """`project_export_delivery_pack` skips the FL lock only for dry runs or `renderer='preview'`."""
     if not isinstance(args, dict):
         return True
-    raw_dry = args.get("dry_run", True)
-    if raw_dry is True:
-        return True
-    if isinstance(raw_dry, str) and raw_dry.strip().lower() in _TRUTHY:
-        return True
-    if isinstance(raw_dry, int) and not isinstance(raw_dry, bool) and raw_dry != 0:
-        return True
+    if "dry_run" in args:
+        if _is_truthy_flag(args.get("dry_run")):
+            return True
+    else:
+        # Compact router aliases (`apply=True` / `execute=True`) invert into `dry_run=False`.
+        if not (_is_truthy_flag(args.get("apply")) or _is_truthy_flag(args.get("execute"))):
+            return True
     return str(args.get("renderer") or "auto").strip().lower() == "preview"
 
 
 def _is_non_blocking_arrange_song(args: Any) -> bool:
     """`project_arrange_song` skips the FL lock only when `commit` is falsy (preview only)."""
-    return not (isinstance(args, dict) and bool(args.get("commit")))
+    if not isinstance(args, dict):
+        return True
+    if _is_truthy_flag(args.get("commit")):
+        return False
+    return True
 
 
 def _is_non_blocking_tool_call(tool_name: str | None, tool_args: Any) -> bool:
