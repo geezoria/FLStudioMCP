@@ -1181,6 +1181,21 @@ def generate_compose_variations(
         raise ValueError("base_pattern is a 1-based pattern number")
     if role == "drum_variation" and not source_notes:
         raise ValueError("drum_variation needs the drum notes to vary in source_notes")
+    max_input_notes = 8192
+    if source_notes is not None:
+        if not isinstance(source_notes, (list, tuple)):
+            raise ValueError("source_notes must be a list of note objects")
+        if len(source_notes) > max_input_notes:
+            raise ValueError(
+                f"source_notes exceeds maximum of {max_input_notes} notes (got {len(source_notes)})"
+            )
+    if kick_notes is not None:
+        if not isinstance(kick_notes, (list, tuple)):
+            raise ValueError("kick_notes must be a list of note objects")
+        if len(kick_notes) > max_input_notes:
+            raise ValueError(
+                f"kick_notes exceeds maximum of {max_input_notes} notes (got {len(kick_notes)})"
+            )
 
     warnings: list[str] = []
     if source_notes:

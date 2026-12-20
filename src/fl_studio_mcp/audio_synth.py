@@ -1081,6 +1081,7 @@ def synthesize_impact(
     return _render(
         "impact", path, x, sr, overwrite, dc_hz=12.0, fade_in_ms=0.5,
         fade_out_ms=min(60.0, 50.0 * duration),
+        midi_unity_note=_hz_to_midi_float(f0) if root_note is not None else None,
         extra={"fundamental_hz": round(f0, 3), "root_note": root_note},
     )
 

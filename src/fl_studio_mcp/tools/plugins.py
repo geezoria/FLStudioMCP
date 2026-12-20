@@ -478,7 +478,7 @@ def _audition_mixer_fx_sound(
     anchor_ticks: int | None = None,
     anchor_bars: float | None = None,
 ) -> dict[str, Any]:
-    """Capture live audio through a mixer FX slot (soloing insert `track >= 1` and rewinding playhead) and extract 6-D timbre features."""
+    """Capture live audio through a mixer FX slot (soloing insert `track >= 1` and rewinding playhead) and extract 7-D timbre features."""
     from .. import closed_loop_sound, mix_balance
     from ..live_audio import capture_live
     from ..sample_library import _extract_features
@@ -1128,7 +1128,8 @@ def register(tools: ToolRegistrar) -> None:
                     "`'wider'`, `'narrower'`, `'wetter'`, `'drier'`, `'tighter_bass'`, `'snappier'`; "
                     "EDM-native macros: `'supersaw'`, `'reese_mid'`, `'sub_pure'`, `'neuro_growl'`, "
                     "`'acid_303'`, `'fm_pluck'`, `'chord_stab'`, `'wobble_sub'`, `'sub_drop'`; "
-                    "and unified aliases such as `'reese_bass'`, `'supersaw_lead'`, `'pluck_arp'`, "
+                    "and unified aliases such as `'warm_pad'`, `'plucky_lead'`, `'pluck_lead'`, "
+                    "`'reese_bass'`, `'supersaw_lead'`, `'neuro_reese'`, `'dark_808'`, `'pluck_arp'`, "
                     "`'acid'`, `'neuro'`, `'growl'`, `'wobble'`, `'sub_heavy'`."
                 ),
             ),
@@ -1799,7 +1800,7 @@ def register(tools: ToolRegistrar) -> None:
         ] = 0,
         intent: Annotated[
             str | None,
-            Field(description="Named acoustic archetype, EDM preset, or relative intent (`'plucky_lead'`, `'warm_pad'`, `'reese_bass'`, `'reese_mid'`, `'sub_pure'`, `'sub_bass'`, `'bright_lead'`, `'dark_pad'`, `'punchy_bass'`, `'supersaw'`, `'acid_303'`, `'neuro_growl'`, `'wobble_sub'`, `'sub_drop'`, `'brighter'`, `'darker'`, `'snappier'`, `'wider'`, `'tighter_bass'`, or aliases `'supersaw_lead'`, `'pluck_arp'`, `'acid'`, `'neuro'`, `'wobble'`)."),
+            Field(description="Named acoustic archetype, EDM preset, or relative intent (`'plucky_lead'`, `'warm_pad'`, `'reese_bass'`, `'reese_mid'`, `'sub_pure'`, `'sub_bass'`, `'bright_lead'`, `'dark_pad'`, `'punchy_bass'`, `'supersaw'`, `'acid_303'`, `'neuro_growl'`, `'wobble_sub'`, `'sub_drop'`, `'chord_stab'`, `'brighter'`, `'darker'`, `'snappier'`, `'wider'`, `'tighter_bass'`, or aliases `'pluck_lead'`, `'supersaw_lead'`, `'neuro_reese'`, `'dark_808'`, `'pluck_arp'`, `'acid'`, `'neuro'`, `'wobble'`)."),
         ] = None,
         reference_path: Annotated[
             str | None,
@@ -1841,8 +1842,8 @@ def register(tools: ToolRegistrar) -> None:
         """Iteratively drive a live synth or FX plugin toward an acoustic target (named intent, reference WAV, or explicit timbral features) using live audio feedback and guaranteed rollback.
 
         Maps controls via `sound_design.map_plugin_controls` enriched with `plugin_semantics`
-        curated VST profiles, resolves the 6-D timbral goal (`centroid_hz`, `attack_ms`,
-        `sub_ratio`, `high_ratio`, `crest_db`, `stereo_width`), runs physics-guided
+        curated VST profiles, resolves the 7-D timbral goal (`centroid_hz`, `attack_ms`,
+        `sub_ratio`, `high_ratio`, `crest_db`, `stereo_width`, `spectral_peakiness`), runs physics-guided
         Levenberg-Marquardt + sparse-Broyden convergence (`closed_loop_sound.converge_sound_design`),
         and automatically saves a patch snapshot before mutating with guaranteed rollback to
         the lowest-distance state if any iteration regresses or hits silence. Preview with

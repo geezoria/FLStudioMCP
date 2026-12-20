@@ -1053,7 +1053,7 @@ def register(
         ] = None,
         include_html: Annotated[
             bool,
-            Field(description="If True, also return the self-contained Session Console HTML page (about 30 KB) prefilled with this state. Default False."),
+            Field(description="If True, also return the self-contained Session Console HTML page (about 115 KB) prefilled with this state. Default False."),
         ] = False,
     ) -> dict[str, Any]:
         """Collect the state the fLMCP Session Console (MCP App `ui://flmcp/session-console`) renders: project, version timeline, project memory, recent tool journal and console tool names.

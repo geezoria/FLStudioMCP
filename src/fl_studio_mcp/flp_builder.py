@@ -266,6 +266,31 @@ def automation_target_supported() -> bool:
     return True
 
 
+def hpf_target_warning(target: dict[str, Any] | None) -> str | None:
+    """Return an honest warning explaining FL Studio's native mapping for `channel_hpf` / `mixer_hpf`."""
+    if not isinstance(target, dict):
+        return None
+    kind = str(target.get("kind") or "").strip().lower()
+    if kind == "filter_hpf":
+        if target.get("channel") is not None:
+            kind = "channel_hpf"
+        elif target.get("track") is not None:
+            kind = "mixer_hpf"
+    if kind == "mixer_hpf":
+        return (
+            "mixer_hpf links to FL Studio Track EQ Band 0 shelf frequency (REC_Mixer_EQ_Freq 0x1FD8), "
+            "which is inaudible unless Track EQ Band 0 gain is cut (< 0 dB); for a true high-pass sweep "
+            "in FL Studio, automate a dedicated HPF insert (e.g. Fruity Parametric EQ 2 or Fruity Love Philter)."
+        )
+    if kind == "channel_hpf":
+        return (
+            "channel_hpf links to FL Studio Channel Filter Cutoff Offset (REC_Chan_OfsFCut 0x0013), "
+            "which defaults to a low-pass filter (LPF) in FL Studio unless you switch the channel's "
+            "Miscellaneous Functions filter type to HPF."
+        )
+    return None
+
+
 def _collect_automation_links(
     ch_specs: list[dict[str, Any]],
     *,
@@ -343,6 +368,9 @@ def _encode_channel_events(
                 raise ValueError("automation_clip 'formula' requires a 'target'")
             if not isinstance(spec["formula"], str):
                 raise ValueError("automation_clip 'formula' must be a string")
+        hpf_warn = hpf_target_warning(target)
+        if hpf_warn and warnings_out is not None and hpf_warn not in warnings_out:
+            warnings_out.append(hpf_warn)
         return flp_automation.build_automation_channel_events(
             index,
             str(spec.get("name") or ""),
@@ -768,6 +796,42 @@ def encode_note_records(
     return b"".join(raw for _, raw in encoded_pairs)
 
 
+def _normalize_pattern_specs(
+    patterns: list[dict[str, Any]] | None,
+    *,
+    existing_indices: set[int] | frozenset[int] = frozenset(),
+) -> list[dict[str, Any]]:
+    """Validate pattern specs and auto-assign the next 1-based ``index`` when omitted."""
+    if not patterns:
+        return []
+    if not isinstance(patterns, list):
+        raise ValueError("patterns must be a list of pattern objects")
+    used: set[int] = set(existing_indices)
+    for i, pat in enumerate(patterns):
+        if not isinstance(pat, dict):
+            raise ValueError(f"patterns[{i}] must be a dict, got {type(pat).__name__}")
+        raw_idx = pat.get("index")
+        if raw_idx is not None:
+            if isinstance(raw_idx, bool) or not isinstance(raw_idx, int) or not 1 <= raw_idx <= 999:
+                raise ValueError(f"patterns[{i}].index must be an integer 1..999, got {raw_idx!r}")
+            used.add(int(raw_idx))
+
+    next_idx = 1
+    out: list[dict[str, Any]] = []
+    for pat in patterns:
+        row = dict(pat)
+        if row.get("index") is None:
+            while next_idx in used:
+                next_idx += 1
+            if next_idx > 999:
+                raise ValueError("patterns: no free 1-based pattern index available in 1..999")
+            row["index"] = next_idx
+            used.add(next_idx)
+            next_idx += 1
+        out.append(row)
+    return out
+
+
 def _encode_pattern_events(
     pat_spec: dict[str, Any],
     *,
@@ -775,9 +839,10 @@ def _encode_pattern_events(
     beats_per_bar: float,
     unicode: bool = True,
 ) -> bytes:
-    index = int(pat_spec["index"])
-    if isinstance(pat_spec["index"], bool) or not 1 <= index <= 999:
-        raise ValueError(f"Pattern index must be 1..999, got {index}")
+    raw_idx = pat_spec.get("index")
+    if raw_idx is None or isinstance(raw_idx, bool) or not isinstance(raw_idx, int) or not 1 <= raw_idx <= 999:
+        raise ValueError(f"Pattern index must be an integer 1..999, got {raw_idx!r}")
+    index = int(raw_idx)
     name = pat_spec.get("name")
     notes_in = pat_spec.get("notes") or []
     enc = flp_writer._encode_event
@@ -1359,7 +1424,8 @@ def _build_fresh_flp_bytes(
     body.extend(channel_buf)
 
     # 3. Patterns + binary 24-byte notes.
-    for pat in patterns:
+    norm_patterns = _normalize_pattern_specs(patterns)
+    for pat in norm_patterns:
         body.extend(_encode_pattern_events(pat, ppq=ppq, beats_per_bar=beats_per_bar, unicode=True))
 
     # 4. Arrangement 0 (clips BEFORE tracks, matching FL 24.2–26 Empty.flp).
@@ -1551,7 +1617,8 @@ def _patch_existing_flp_bytes(
     existing_ch_count = (max((int(c["index"]) for c in inspected["channels"]), default=-1) + 1)
     existing_pat_ids = {int(p["index"]) for p in inspected["patterns"]}
     extra_channels = list(channels or [])
-    extra_patterns = [p for p in (patterns or []) if int(p["index"]) not in existing_pat_ids]
+    norm_patterns = _normalize_pattern_specs(patterns, existing_indices=existing_pat_ids)
+    extra_patterns = [p for p in norm_patterns if int(p["index"]) not in existing_pat_ids]
     replacements = _normalize_pattern_replacements(
         replace_patterns, existing_pat_ids, ppq=ppq, beats_per_bar=beats_per_bar,
     )
@@ -1838,19 +1905,29 @@ def build_flp(
     if out_file.exists() and not overwrite and not dry_run:
         raise ValueError(f"output_path already exists: {out_file} (pass overwrite=True to replace)")
 
+    src_info: dict[str, Any] | None = None
+    existing_pat_ids: set[int] = set()
+    if src_file is not None:
+        src_info = flp_parser.inspect_flp(src_file)
+        if src_info.get("ok"):
+            existing_pat_ids = {
+                int(p["index"])
+                for p in (src_info.get("patterns") or ())
+                if isinstance(p, dict) and isinstance(p.get("index"), int)
+            }
+    norm_patterns = _normalize_pattern_specs(patterns, existing_indices=existing_pat_ids) if patterns else []
+
     all_placements = list(placements or [])
     all_markers = list(markers or [])
     if sections:
-        sec_patterns: list[dict[str, Any]] = list(patterns or [])
+        sec_patterns: list[dict[str, Any]] = list(norm_patterns)
         sec_ppq = ppq
-        if src_file is not None:
-            src_info = flp_parser.inspect_flp(src_file)
-            if src_info.get("ok"):
-                sec_ppq = int(src_info.get("ppq") or ppq)
-                seen_p = {int(p["index"]) for p in sec_patterns if isinstance(p, dict) and isinstance(p.get("index"), int)}
-                for existing_p in src_info.get("patterns") or ():
-                    if int(existing_p["index"]) not in seen_p:
-                        sec_patterns.append(existing_p)
+        if src_info is not None and src_info.get("ok"):
+            sec_ppq = int(src_info.get("ppq") or ppq)
+            seen_p = {int(p["index"]) for p in sec_patterns if isinstance(p, dict) and isinstance(p.get("index"), int)}
+            for existing_p in src_info.get("patterns") or ():
+                if int(existing_p["index"]) not in seen_p:
+                    sec_patterns.append(existing_p)
         sec_clips, sec_markers = _expand_sections(
             sections,
             patterns=sec_patterns,
@@ -1871,7 +1948,7 @@ def build_flp(
             author=author,
             genre=genre,
             channels=channels,
-            patterns=patterns,
+            patterns=norm_patterns if patterns is not None else None,
             placements=all_placements,
             markers=all_markers,
             track_names=track_names,
@@ -1895,7 +1972,7 @@ def build_flp(
             author=author,
             genre=genre,
             channels=list(channels or []),
-            patterns=list(patterns or []),
+            patterns=norm_patterns,
             placements=all_placements,
             markers=all_markers,
             track_names=track_names,
@@ -1959,7 +2036,7 @@ def build_flp(
 # 1-Call Beat Sketch Compiler (`sketch_beat_flp`)
 # ---------------------------------------------------------------------------
 
-SKETCH_STYLES: tuple[str, ...] = ("dark_trap", "uk_drill", "trap", "boom_bap", "house", "dnb")
+SKETCH_STYLES: tuple[str, ...] = ("dark_trap", "uk_drill", "trap", "boom_bap", "house", "dnb", "lofi")
 
 _SKETCH_STYLE_ALIASES: dict[str, str] = {
     "darktrap": "dark_trap",
@@ -1974,6 +2051,12 @@ _SKETCH_STYLE_ALIASES: dict[str, str] = {
     "jungle": "dnb",
     "deep_house": "house",
     "tech_house": "house",
+    "lo_fi": "lofi",
+    "lofi_hip_hop": "lofi",
+    "lo_fi_hip_hop": "lofi",
+    "chillhop": "lofi",
+    "chill_hop": "lofi",
+    "study_beats": "lofi",
 }
 
 _SKETCH_BLUEPRINTS: dict[str, dict[str, Any]] = {
@@ -1984,8 +2067,14 @@ _SKETCH_BLUEPRINTS: dict[str, dict[str, Any]] = {
         "seventh": False,
         "pad_name": "Dark Pad",
         "pad_role": ("pad", "dark"),
+        "pad_plugins": ("Sytrus",),
+        "pad_prefer": ("dark woods", "dark heaven", "alone in the dark", "dark", "atmosphere", "pad"),
+        "pad_avoid": ("pathetic",),
         "lead_name": "Bell Motif",
         "lead_role": ("bell", "dark"),
+        "lead_plugins": ("Sytrus",),
+        "lead_prefer": ("dream bell", "glass", "bellarina", "bell"),
+        "lead_avoid": ("tacobell",),
         "kit": {
             "kick": ("kick", {"style": "trap", "pitch_hz": 48.0, "punch": 0.85, "duration_sec": 0.42}),
             "snare": ("snare", {"style": "trap", "tone_hz": 175.0, "snap": 0.78, "duration_sec": 0.25}),
@@ -2026,8 +2115,14 @@ _SKETCH_BLUEPRINTS: dict[str, dict[str, Any]] = {
         "seventh": False,
         "pad_name": "Dark Piano Pad",
         "pad_role": ("pad", "dark"),
+        "pad_plugins": ("FL Keys", "Sytrus"),
+        "pad_prefer": ("dark piano", "grand piano", "dark woods", "dark", "piano"),
+        "pad_avoid": ("dance piano", "broken piano", "school piano", "pathetic"),
         "lead_name": "Drill Pluck",
         "lead_role": ("pluck", "dark"),
+        "lead_plugins": ("Sytrus",),
+        "lead_prefer": ("pluck future", "smooth", "dream bell", "pluck calido", "pluck", "bell"),
+        "lead_avoid": ("harpsichord", "another fat saw", "atari", "animals", "arpa", "tacobell"),
         "kit": {
             "kick": ("kick", {"style": "trap", "pitch_hz": 50.0, "punch": 0.9, "duration_sec": 0.36}),
             "snare": ("snare", {"style": "trap", "tone_hz": 205.0, "snap": 0.85, "duration_sec": 0.22}),
@@ -2067,8 +2162,14 @@ _SKETCH_BLUEPRINTS: dict[str, dict[str, Any]] = {
         "seventh": False,
         "pad_name": "Warm Pad",
         "pad_role": ("pad", "warm"),
+        "pad_plugins": ("Sytrus",),
+        "pad_prefer": ("warm", "classic pad", "atmosphere", "pad"),
+        "pad_avoid": ("pathetic",),
         "lead_name": "Trap Pluck",
         "lead_role": ("pluck", "bright"),
+        "lead_plugins": ("Sytrus",),
+        "lead_prefer": ("pluck future", "pluck calido", "smooth", "dream bell", "pluck", "bell"),
+        "lead_avoid": ("harpsichord", "another fat saw", "atari", "animals", "arpa", "tacobell"),
         "kit": {
             "kick": ("kick", {"style": "trap", "pitch_hz": 52.0, "punch": 0.85, "duration_sec": 0.38}),
             "snare": ("snare", {"style": "trap", "tone_hz": 195.0, "snap": 0.8, "duration_sec": 0.24}),
@@ -2098,8 +2199,16 @@ _SKETCH_BLUEPRINTS: dict[str, dict[str, Any]] = {
         "seventh": True,
         "pad_name": "Rhodes Keys",
         "pad_role": ("keys", "warm"),
+        "pad_plugins": ("Sytrus", "FL Keys"),
+        "pad_prefer": ("rhodes", "soft e piano", "chorus ep", "epiano", "piano", "warm"),
+        "pad_avoid": ("organ", "harpsichord", "another fat saw", "dance piano", "broken piano"),
         "lead_name": "Soul Lead",
-        "lead_role": ("lead", "warm"),
+        "lead_role": ("keys", "warm"),
+        "lead_plugins": ("Sytrus",),
+        "lead_prefer": ("lead rhodes", "dream ep", "lounge e.piano", "soft e piano", "rhodes", "smooth", "ep"),
+        "lead_avoid": ("another fat saw", "harpsichord", "supersaw", "wobble", "cat lead", "arcade", "brass", "acid", "drum", "bass"),
+        # Pull Soul Lead down ~5 dB and push 808 Sub / Bass up ~4 dB so Kick & Bass anchor the groove.
+        "mixer_overrides": {"6": {"volume_db": -1.0}, "8": {"volume_db": -14.0}},
         "kit": {
             "kick": ("kick", {"style": "boom_bap", "pitch_hz": 58.0, "punch": 0.75, "duration_sec": 0.3}),
             "snare": ("snare", {"style": "boom_bap", "tone_hz": 185.0, "snap": 0.68, "duration_sec": 0.25}),
@@ -2122,6 +2231,45 @@ _SKETCH_BLUEPRINTS: dict[str, dict[str, Any]] = {
         "slide_808": False,
         "sidechain_auto": False,
     },
+    "lofi": {
+        "label": "Lo-Fi",
+        "bpm": 82.0,
+        "chords": (0, 3, 5, 4),
+        "seventh": True,
+        "ninth": True,
+        "pad_name": "Dusty Rhodes",
+        "pad_role": ("keys", "warm"),
+        "pad_plugins": ("Sytrus", "FL Keys"),
+        "pad_prefer": ("rhodes", "chorus ep", "soft e piano", "epiano", "piano", "warm"),
+        "pad_avoid": ("organ", "harpsichord", "another fat saw", "supersaw", "dance piano", "broken piano"),
+        "lead_name": "Lofi Bell",
+        "lead_role": ("bell", "warm"),
+        "lead_plugins": ("Sytrus",),
+        "lead_prefer": ("dream ep", "lounge e.piano", "dream bell", "smooth", "rhodes", "ep", "bell"),
+        "lead_avoid": ("another fat saw", "harpsichord", "supersaw", "wobble", "cat lead", "arcade", "tacobell"),
+        "bass_name": "Lofi Sub 808",
+        "mixer_overrides": {"1": {"volume_db": -6.5}, "6": {"volume_db": -3.2}, "7": {"volume_db": -5.2}, "8": {"volume_db": -7.5}},
+        "kit": {
+            "kick": ("kick", {"style": "boom_bap", "pitch_hz": 55.0, "punch": 0.62, "duration_sec": 0.34}),
+            "snare": ("snare", {"style": "boom_bap", "tone_hz": 175.0, "snap": 0.55, "duration_sec": 0.24}),
+            "clap": ("clap", {"duration_sec": 0.20, "spread_ms": 15.0, "brightness": 0.45}),
+            "hihat_closed": ("hihat", {"brightness": 0.42, "duration_sec": 0.07}),
+            "hihat_open": ("open_hat", {"brightness": 0.40, "duration_sec": 0.36}),
+            "808": ("808", {"duration_sec": 1.1, "punch": 0.42, "grit": 0.14, "decay_ms": 750.0, "glide_semitones": 0.0}),
+        },
+        "kick_steps": [(0, 0.96), (7.2, 0.68), (10.0, 0.84)],
+        "kick_steps_b": [(0, 0.96), (3.2, 0.54), (7.2, 0.70), (10.0, 0.82)],
+        "snare_steps": [(4.05, 0.90), (12.05, 0.92)],
+        "snare_steps_b": [(4.05, 0.90), (12.05, 0.92), (14.2, 0.42)],
+        "clap_steps": [(12.05, 0.38)],
+        "clap_steps_b": [(12.05, 0.38)],
+        "hat_steps": [(0, 0.66), (2.18, 0.46), (4, 0.62), (6.18, 0.48), (8, 0.66), (10.18, 0.46), (12, 0.62), (14.18, 0.48)],
+        "ohat_steps": [(14.18, 0.44)],
+        "motif_grid_a": [(0.0, 2, 0.28), (4.18, 4, 0.24), (10.0, 3, 0.26), (14.18, 2, 0.14)],
+        "motif_grid_b": [(0.0, 4, 0.28), (6.18, 2, 0.24), (11.18, 1, 0.20), (14.18, 0, 0.14)],
+        "slide_808": False,
+        "sidechain_auto": False,
+    },
     "house": {
         "label": "House",
         "bpm": 124.0,
@@ -2129,8 +2277,14 @@ _SKETCH_BLUEPRINTS: dict[str, dict[str, Any]] = {
         "seventh": True,
         "pad_name": "Supersaw Pad",
         "pad_role": ("pad", "bright"),
+        "pad_plugins": ("Sytrus",),
+        "pad_prefer": ("supersaw", "pad supersaw", "chord pad", "big pad", "classic pad", "warm"),
+        "pad_avoid": ("pathetic", "bajo", "bass"),
         "lead_name": "House Pluck",
         "lead_role": ("pluck", "bright"),
+        "lead_plugins": ("Sytrus",),
+        "lead_prefer": ("pluck future", "pluck calido", "pluck 4 en 1", "smooth", "delight", "pluck"),
+        "lead_avoid": ("harpsichord", "another fat saw", "atari", "animals", "harp", "shamisen", "guitar"),
         "kit": {
             "kick": ("kick", {"style": "house", "pitch_hz": 54.0, "punch": 0.85, "duration_sec": 0.34}),
             "snare": ("snare", {"style": "house", "tone_hz": 210.0, "snap": 0.72, "duration_sec": 0.2}),
@@ -2167,8 +2321,14 @@ _SKETCH_BLUEPRINTS: dict[str, dict[str, Any]] = {
         "seventh": True,
         "pad_name": "Liquid Pad",
         "pad_role": ("pad", "warm"),
+        "pad_plugins": ("Sytrus",),
+        "pad_prefer": ("90's dnb pad", "dnb pad", "warm", "atmosphere", "pad atlantis", "classic pad"),
+        "pad_avoid": ("pathetic", "bajo", "bass"),
         "lead_name": "DnB Pluck",
         "lead_role": ("pluck", "bright"),
+        "lead_plugins": ("Sytrus",),
+        "lead_prefer": ("pluck future", "pluck agudo", "pluck 4 en 1", "smooth", "advancer", "pluck"),
+        "lead_avoid": ("harpsichord", "another fat saw", "atari", "animals", "harp", "shamisen"),
         "bass_name": "Reese Sub 808",
         "reese_bass": True,
         "kit": {
@@ -2213,15 +2373,23 @@ def _voice_lead_progression(
     degrees: tuple[int, ...],
     *,
     seventh: bool = False,
+    ninth: bool = False,
     center_midi: int = 62,
 ) -> list[list[int]]:
     """Build smooth voice-led chords around `center_midi` for a progression of scale degrees."""
     n_deg = len(scale_steps)
     chords: list[list[int]] = []
     prev_voicing: list[int] | None = None
-    chord_offsets = (0, 2, 4, 6) if seventh else (0, 2, 4)
 
     for deg in degrees:
+        if ninth:
+            # Jazz 9th shell (root, 3rd, 7th, 9th) when scale has a consonant major 9th (+2st), else clean 7th.
+            second_iv = (scale_steps[(deg + 1) % n_deg] - scale_steps[deg % n_deg]) % 12
+            chord_offsets: tuple[int, ...] = (0, 2, 6, 8) if second_iv == 2 else (0, 2, 4, 6)
+        elif seventh:
+            chord_offsets = (0, 2, 4, 6)
+        else:
+            chord_offsets = (0, 2, 4)
         raw_pcs: list[int] = []
         for off in chord_offsets:
             idx = (deg + off) % n_deg
@@ -2256,30 +2424,116 @@ def _voice_lead_progression(
     return chords
 
 
+_GENERIC_INIT_FST_MARKERS: tuple[str, ...] = (
+    "/data/system/",
+    "/plugin database/",
+    "/plugin databases/",
+)
+_DEFAULT_AVOID_PRESET_KEYWORDS: tuple[str, ...] = (
+    "another fat saw",
+    "harpsichord",
+    "default",
+    "empty",
+    "sfx",
+    "alarm",
+    "siren",
+    "bird",
+    "cricket",
+    "demo",
+    "test",
+    "tutorial",
+)
+
+
+def _is_generic_init_fst_path(path_str: str, plugin: str) -> bool:
+    norm = str(path_str or "").replace("\\", "/").casefold()
+    if any(marker in norm for marker in _GENERIC_INIT_FST_MARKERS):
+        return True
+    stem = Path(norm).stem
+    plug_clean = re.sub(r"[^a-z0-9]+", "", str(plugin or "").casefold())
+    stem_clean = re.sub(r"[^a-z0-9]+", "", stem)
+    return stem in ("default", "empty", "init") or (bool(plug_clean) and stem_clean == plug_clean)
+
+
 def _probe_factory_melodic_graft(
     plugin: str,
     *,
     role: str,
     character: str,
+    prefer_keywords: tuple[str, ...] = (),
+    avoid_keywords: tuple[str, ...] = (),
+    plugin_candidates: tuple[str, ...] = (),
 ) -> dict[str, Any] | None:
-    """Read-only lookup for an installed FL Studio factory `.fst` generator graft."""
+    """Read-only lookup for a genre-matched installed FL Studio factory `.fst` generator graft.
+
+    Never grafts generic bare init launcher `.fst` files (e.g. `Data\\System\\FLEX.fst`) or
+    genre-clashing presets (`Another fat saw`, `Harpsichord`). Prefers categorized `Sytrus` /
+    `FL Keys` presets matching `prefer_keywords` and returns `None` when none match so
+    `sketch_beat_flp` falls back cleanly to key-tuned Sampler WAVs (`root_note` + RIFF `smpl`).
+    """
     try:
         from . import factory_patches
 
-        graft = factory_patches.load_factory_generator_graft(
-            plugin,
-            role=role,
-            character=character,
-            target_version=default_target_version(),
-        )
-        if graft is None:
-            graft = factory_patches.load_factory_generator_graft(
-                plugin,
-                role=role,
-                character=character,
-                target_version=(26, 99, 99),
-            )
-        return graft
+        plugins_to_try: list[str] = []
+        for p in (*plugin_candidates, plugin):
+            if p and p not in plugins_to_try:
+                plugins_to_try.append(p)
+        if "Sytrus" not in plugins_to_try:
+            plugins_to_try.append("Sytrus")
+
+        avoid = tuple(k.casefold() for k in (*_DEFAULT_AVOID_PRESET_KEYWORDS, *avoid_keywords) if k)
+        prefer = tuple(k.casefold() for k in prefer_keywords if k)
+        queries: list[str] = []
+        for q in (*prefer[:4], f"{character} {role}".strip(), role, character):
+            q_clean = str(q or "").strip()
+            if q_clean and q_clean.casefold() not in {x.casefold() for x in queries}:
+                queries.append(q_clean)
+
+        target_versions = (default_target_version(), (26, 99, 99))
+        for cand_plugin in plugins_to_try:
+            _, compact_plugin = factory_patches._normalize_plugin_name(cand_plugin)
+            if not compact_plugin:
+                continue
+            scored: dict[Path, tuple[int, int, str]] = {}
+            for q in queries:
+                rows = factory_patches.list_factory_presets(cand_plugin, character=q, limit=40)
+                for row in rows:
+                    p_str = str(row.get("path") or "")
+                    if not p_str or _is_generic_init_fst_path(p_str, cand_plugin):
+                        continue
+                    rel = str(row.get("relative_path") or row.get("name") or "").replace("\\", "/")
+                    hay = f"{rel} {row.get('name') or ''}".casefold()
+                    if any(bad in hay for bad in avoid):
+                        continue
+                    pref_bonus = 0
+                    matched_pref = False
+                    for rank_idx, kw in enumerate(prefer):
+                        if kw in hay:
+                            matched_pref = True
+                            pref_bonus = max(pref_bonus, 300 - rank_idx * 25)
+                    if prefer and not matched_pref:
+                        continue
+                    total_score = int(row.get("score") or 0) + pref_bonus
+                    pth = Path(p_str)
+                    prev = scored.get(pth)
+                    if prev is None or total_score > prev[0]:
+                        scored[pth] = (total_score, len(rel.split("/")), rel.casefold())
+
+            if not scored:
+                continue
+            ordered = sorted(scored.items(), key=lambda kv: (-kv[1][0], kv[1][1], kv[1][2]))
+            for cand_path, _meta in ordered[:12]:
+                if not cand_path.is_file():
+                    continue
+                for tv in target_versions:
+                    graft = factory_patches._extract_valid_graft(
+                        cand_path,
+                        target_version=tv,
+                        compact_plugin=compact_plugin,
+                    )
+                    if graft is not None:
+                        return graft
+        return None
     except Exception:
         return None
 
@@ -2317,7 +2571,10 @@ def sketch_beat_flp(
     style_norm = str(style or "dark_trap").strip().lower().replace("-", "_").replace(" ", "_")
     style_key = _SKETCH_STYLE_ALIASES.get(style_norm, style_norm)
     if style_key not in _SKETCH_BLUEPRINTS:
-        raise ValueError(f"Unknown sketch style {style!r}; choose from {', '.join(SKETCH_STYLES)}")
+        raise ValueError(
+            f"Unknown sketch style {style!r}; choose from {', '.join(SKETCH_STYLES)} "
+            f"(aliases: {', '.join(sorted(_SKETCH_STYLE_ALIASES))})"
+        )
     bp = _SKETCH_BLUEPRINTS[style_key]
 
     if isinstance(bars, bool) or not isinstance(bars, int) or not 1 <= bars <= 64:
@@ -2362,15 +2619,29 @@ def sketch_beat_flp(
     pad_root_note = f"{root}4"
     bell_root_note = f"{root}5"
 
-    # Probe factory .fst grafts read-only when auto_graft_factory=True so we know upfront
-    # whether headless Pad/Bell Sampler fallback WAVs are needed.
+    # Probe genre-matched factory .fst grafts read-only when auto_graft_factory=True so we know upfront
+    # whether headless Pad/Bell Sampler fallback WAVs are needed (never grafts bare Data\System\FLEX.fst).
     pad_graft: dict[str, Any] | None = None
     lead_graft: dict[str, Any] | None = None
     if auto_graft_factory:
         pad_r, pad_c = bp.get("pad_role", ("pad", "warm"))
         lead_r, lead_c = bp.get("lead_role", ("bell", "dark"))
-        pad_graft = _probe_factory_melodic_graft("FLEX", role=pad_r, character=pad_c)
-        lead_graft = _probe_factory_melodic_graft("Sytrus", role=lead_r, character=lead_c)
+        pad_graft = _probe_factory_melodic_graft(
+            "Sytrus",
+            role=pad_r,
+            character=pad_c,
+            prefer_keywords=tuple(bp.get("pad_prefer") or ()),
+            avoid_keywords=tuple(bp.get("pad_avoid") or ()),
+            plugin_candidates=tuple(bp.get("pad_plugins") or ("Sytrus",)),
+        )
+        lead_graft = _probe_factory_melodic_graft(
+            "Sytrus",
+            role=lead_r,
+            character=lead_c,
+            prefer_keywords=tuple(bp.get("lead_prefer") or ()),
+            avoid_keywords=tuple(bp.get("lead_avoid") or ()),
+            plugin_candidates=tuple(bp.get("lead_plugins") or ("Sytrus",)),
+        )
     use_pad_sampler_fallback = auto_graft_factory and pad_graft is None
     use_lead_sampler_fallback = auto_graft_factory and lead_graft is None
 
@@ -2448,7 +2719,13 @@ def sketch_beat_flp(
     #    kick-locked sliding 808/Reese in E1..E2 sub sweet spot, voice-led chords, and
     #    octave-folded in-scale genre-distinct motif counter-melody.
     chord_degrees: tuple[int, ...] = bp["chords"]
-    voicings = _voice_lead_progression(root_pc, scale_steps, chord_degrees, seventh=bool(bp["seventh"]))
+    voicings = _voice_lead_progression(
+        root_pc,
+        scale_steps,
+        chord_degrees,
+        seventh=bool(bp["seventh"]),
+        ninth=bool(bp.get("ninth")),
+    )
     chord_span = 2 if bars >= 4 else 1
     ticks_per_bar = _DEFAULT_PPQ * 4
 
@@ -2626,7 +2903,7 @@ def sketch_beat_flp(
         pad_spec = {
             "name": bp["pad_name"],
             "kind": "generator",
-            "plugin": "FLEX",
+            "plugin": str(pad_graft.get("plugin") or "Sytrus"),
             "patch_graft": pad_graft,
             "mixer_track": 7,
             "color": "#3DB7E8",
@@ -2647,7 +2924,7 @@ def sketch_beat_flp(
         pad_spec = {
             "name": bp["pad_name"],
             "kind": "generator",
-            "plugin": "FLEX",
+            "plugin": "Sytrus",
             "mixer_track": 7,
             "color": "#3DB7E8",
         }
@@ -2658,7 +2935,7 @@ def sketch_beat_flp(
         lead_spec = {
             "name": bp["lead_name"],
             "kind": "generator",
-            "plugin": "Sytrus",
+            "plugin": str(lead_graft.get("plugin") or "Sytrus"),
             "patch_graft": lead_graft,
             "mixer_track": 8,
             "color": "#C95AE8",
@@ -2724,7 +3001,7 @@ def sketch_beat_flp(
         placements.append({"channel": 8, "track": 5, "start_bar": 1.0, "length_bars": float(bars)})
 
     # Gain-staged with ~-3.2 dB headroom trim so raw_peak_dbfs <= -1.0 dBFS & true_peak_dbtp <= -1.0 dBTP
-    # across all 6 styles at both 22050 and 44100 Hz (streaming delivery safe out of the box!).
+    # across all 7 styles at both 22050 and 44100 Hz (streaming delivery safe out of the box!).
     lead_trim_db = -8.8 if "lead" in bp["lead_name"].lower() else -5.8
     pad_trim_db = -6.0 if "supersaw" in bp["pad_name"].lower() else -4.4
     mixer_tracks: dict[str, Any] = {
@@ -2737,6 +3014,9 @@ def sketch_beat_flp(
         "7": {"name": bp["pad_name"], "volume_db": pad_trim_db},
         "8": {"name": bp["lead_name"], "volume_db": lead_trim_db, "pan": 0.08},
     }
+    for tr_key, ov in (bp.get("mixer_overrides") or {}).items():
+        if tr_key in mixer_tracks and isinstance(ov, dict):
+            mixer_tracks[tr_key] = {**mixer_tracks[tr_key], **ov}
 
     # Kick (1) -> 808/Reese (6) 0.0 sidechain route!
     mixer_routes = [{"src": 1, "dst": 6, "sidechain": True}]

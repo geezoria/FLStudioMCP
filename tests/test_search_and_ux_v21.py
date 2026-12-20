@@ -462,7 +462,7 @@ def test_cli_win32_toolhelp_error_checking_and_tasklist_fallback(monkeypatch: py
         monkeypatch.setattr(cli, "_get_win32_toolhelp", lambda: (_FakeK32(), _FakeEntry))
         monkeypatch.setattr(ctypes, "sizeof", lambda _cls: 568)
         monkeypatch.setattr(ctypes, "byref", lambda obj: SimpleNamespace(_obj=obj))
-        monkeypatch.setattr(ctypes, "get_last_error", lambda: last_err)
+        monkeypatch.setattr(ctypes, "get_last_error", lambda: last_err, raising=False)
         res = cli._win32_fl_instance_count()
         assert closed[0] == 1
         return res
@@ -494,6 +494,9 @@ def test_setup_service_sha_mismatch_message_and_compact_next_steps(
     monkeypatch.setattr(cli, "midi_output_names", lambda: ["fLMCP"])
     monkeypatch.setattr(cli, "fl_midi_inputs", lambda: [])
     monkeypatch.setattr(cli, "installed_fl_version", lambda: (26, 2, 0))
+    monkeypatch.setattr(cli, "enable_fl_controller", lambda *a, **k: [])
+    monkeypatch.setattr(cli, "ensure_loopmidi_port", lambda *a, **k: "MIDI port 'fLMCP' exists")
+    monkeypatch.setattr(setup_service, "is_loopmidi_running", lambda: True)
     monkeypatch.setattr(cli, "audio_extra_status", lambda modules=None: {m: True for m in modules})
 
     # Install scripts, then mutate installed bridge content WITHOUT changing BRIDGE_VERSION

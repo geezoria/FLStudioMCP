@@ -113,9 +113,9 @@ def _check_rehydrated_asset_path(raw: Any, *, purpose: str) -> str:
     stripped = text.strip()
     lower = stripped.casefold()
     if lower.startswith("%flstudio") or lower.startswith("%data%"):
-        if ("\x00" in text or any(ord(ch) < 0x20 for ch in text) or not _FL_MACRO_PREFIX_RE.match(stripped)
-                or ":" in stripped or "\\\\" in stripped or "//" in stripped
-                or any(seg == ".." for seg in re.split(r"[/\\]", stripped))):
+        from . import _ops
+
+        if "\x00" in text or any(ord(ch) < 0x20 for ch in text) or _ops._is_unsafe_fl_macro(stripped):
             return "drop"
         return "ok"
     try:
@@ -136,6 +136,9 @@ def _check_op_asset_paths(op: str, payload: dict[str, Any]) -> str:
         graft = payload.get("patch_graft")
         if isinstance(graft, dict) and graft.get("sample_path") is not None:
             outcomes.append(pkg._check_rehydrated_asset_path(graft["sample_path"], purpose=f"{op} sample_path"))
+    elif op == "replace_sample":
+        if payload.get("sample_path") is not None:
+            outcomes.append(pkg._check_rehydrated_asset_path(payload["sample_path"], purpose="replace_sample sample_path"))
     elif op == "add_channels":
         for ch in payload.get("channels") or ():
             if not isinstance(ch, dict):
