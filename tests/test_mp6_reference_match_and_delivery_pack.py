@@ -913,3 +913,88 @@ def test_zero_flmcp_state_leakage(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         else None
     )
     assert after == before, f"Leaked state files in {state_dir}: before={before} after={after}"
+
+
+def test_compact_mcp_match_reference_and_delivery_pack_end_to_end(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Verify wired compact MCP tools fl_mixer(match_reference) and fl_flp(export_delivery_pack / delivery_pack)."""
+    from anyio import run
+    from mcp.client import Client
+
+    from fl_studio_mcp.server import build_app
+
+    monkeypatch.setenv("FLMCP_PERSIST_STATE", "0")
+    monkeypatch.setenv("FLMCP_TOOLSETS", "compact")
+    monkeypatch.delenv("FLMCP_DISABLE_TOOLS", raising=False)
+    monkeypatch.delenv("FLMCP_ALLOWED_DIRS", raising=False)
+
+    flp_path = _build_demo_flp(tmp_path / "compact_song.flp")
+    ref_wav = _write_stereo_wav(tmp_path / "compact_ref.wav", _make_balanced_mix(duration=1.2))
+    out_dir = tmp_path / "compact_pack"
+
+    async def exercise():
+        async with Client(build_app()) as client:
+            # 1) Search 4.0 discovers both newly wired killer tools at Top-2!
+            s_ref = (await client.call_tool("fl_search_tools", {"query": "match my mix to reference track"})).structured_content
+            ref_names = [t["name"] for t in s_ref["tools"][:2]]
+            assert "mixer_match_reference" in ref_names, s_ref["tools"][:4]
+
+            s_del = (await client.call_tool("fl_search_tools", {"query": "export beat lease delivery pack stems midi"})).structured_content
+            del_names = [t["name"] for t in s_del["tools"][:2]]
+            assert "project_export_delivery_pack" in del_names, s_del["tools"][:4]
+
+            # 2) Compact fl_mixer(action='match_reference') on offline .flp + reference WAV
+            m_res = (await client.call_tool(
+                "fl_mixer",
+                {
+                    "action": "match_reference",
+                    "args": {
+                        "flp_path": str(flp_path),
+                        "reference_path": str(ref_wav),
+                        "platform": "spotify",
+                        "max_seconds": 2.0,
+                    },
+                },
+            )).structured_content
+            assert m_res["ok"] is True
+            assert 0.0 <= float(m_res["match_score"]) <= 100.0
+            assert "deltas" in m_res and "bands" in m_res["deltas"]
+            assert "master_eq_curve" in m_res and "actions" in m_res
+
+            # 3) Compact fl_flp(action='delivery_pack') alias dry_run=True then export_delivery_pack dry_run=False
+            d_dry = (await client.call_tool(
+                "fl_flp",
+                {
+                    "action": "delivery_pack",
+                    "args": {
+                        "flp_path": str(flp_path),
+                        "output_dir": str(out_dir),
+                        "renderer": "preview",
+                        "dry_run": True,
+                    },
+                },
+            )).structured_content
+            assert d_dry["ok"] is True and d_dry["dry_run"] is True
+            assert d_dry.get("resolved_action") == "export_delivery_pack"
+            assert not out_dir.exists()
+
+            d_wet = (await client.call_tool(
+                "fl_flp",
+                {
+                    "action": "export_delivery_pack",
+                    "args": {
+                        "flp_path": str(flp_path),
+                        "output_dir": str(out_dir),
+                        "renderer": "preview",
+                        "max_seconds": 2.0,
+                        "dry_run": False,
+                    },
+                },
+            )).structured_content
+            assert d_wet["ok"] is True and d_wet["dry_run"] is False
+            assert (out_dir / "DELIVERY_REPORT.json").is_file()
+            assert (out_dir / "DELIVERY_CERTIFICATE.md").is_file()
+
+    run(exercise)

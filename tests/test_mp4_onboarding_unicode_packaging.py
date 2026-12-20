@@ -592,12 +592,13 @@ def test_readme_architecture_ci_ps1_and_docs_sync_hygiene():
     assert "Session Console 2.0" not in readme
     assert "Session Console 3.0" in readme
 
-    # README Tools table counts: project=35, audio=24, total sum = 289.
+    # README Tools table counts: project=36, mixer=53, audio=24, total sum = 291.
     rows = re.findall(r"^\|\s*`([a-z_]+)`\s*\|\s*(\d+)\s*\|", readme, re.M)
     by_group = {name: int(count) for name, count in rows}
-    assert by_group["project"] == 35
+    assert by_group["project"] == 36
+    assert by_group["mixer"] == 53
     assert by_group["audio"] == 24
-    assert sum(by_group.values()) == 289
+    assert sum(by_group.values()) == 291
 
     # ARCHITECTURE.md unifies Session Console 3.0 and drops stale (v1.0 & v1.1) heading.
     assert "Session Console 2.0" not in arch

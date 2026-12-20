@@ -57,6 +57,7 @@ EXPECTED_PROJECT_TOOLS = (
     "project_sync_handoff",
     "project_flp_preview",
     "project_flp_sketch_beat",
+    "project_export_delivery_pack",
 )
 
 
@@ -138,9 +139,9 @@ def test_tools_project_is_package_with_submodules_under_600_loc():
         assert loc < 600, f"{py_file.name} has {loc} LOC (must be < 600)"
 
 
-def test_project_registers_exact_37_tools_in_canonical_order():
+def test_project_registers_exact_38_tools_in_canonical_order():
     reg = _register_project()
-    assert len(reg.order) == 37
+    assert len(reg.order) == 38
     assert tuple(reg.order) == EXPECTED_PROJECT_TOOLS
     assert tuple(project_tools._TOOL_ORDER) == EXPECTED_PROJECT_TOOLS
 

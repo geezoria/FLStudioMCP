@@ -139,10 +139,10 @@ def test_search_3_multi_word_typos_and_round2_precision(monkeypatch: pytest.Monk
             empty = (await client.call_tool("fl_search_tools", {"query": "zzzzqqqqxxxx"})).structured_content
             assert empty["tools"] == []
 
-            # Lean fl_search_tools response: default limit=12, redundant `params` omitted,
+            # Lean fl_search_tools response: default limit=6 (Search 4.0), redundant `params` omitted,
             # full_schema=True includes Pydantic `param_descriptions`.
             default_res = (await client.call_tool("fl_search_tools", {"query": ""})).structured_content
-            assert default_res["returned"] == 12
+            assert default_res["returned"] == 6
             assert all("params" not in row and "args" in row for row in default_res["tools"])
             assert all("param_descriptions" not in row["args"] for row in default_res["tools"])
 
@@ -183,9 +183,9 @@ def test_compact_schema_under_26500_lean_help_and_param_descriptions(monkeypatch
             text_bytes = len(mixer_help.content[0].text.encode("utf-8"))
             assert text_bytes < 10_000, f"fl_mixer(help) text too large: {text_bytes} bytes"
             parsed_text = json.loads(mixer_help.content[0].text)
-            assert parsed_text["router"] == "fl_mixer" and parsed_text["action_count"] == 52
+            assert parsed_text["router"] == "fl_mixer" and parsed_text["action_count"] == 53
             sc = mixer_help.structured_content
-            assert sc["action_count"] == 52
+            assert sc["action_count"] == 53
             for row in sc["actions"]:
                 assert {"action", "tool", "read_only", "destructive", "params", "summary"} <= set(row)
                 assert len(row["summary"]) <= 100

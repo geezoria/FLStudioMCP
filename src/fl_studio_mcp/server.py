@@ -76,6 +76,7 @@ OFFLINE_NON_BLOCKING_TOOLS: frozenset[str] = frozenset({
     "project_flp_add_automation",
     "project_flp_preview",
     "project_flp_sketch_beat",
+    "project_export_delivery_pack",
     "project_midi_to_flp",
     "project_arrange_song",
     "project_tx_begin",
@@ -146,6 +147,11 @@ def _is_non_blocking_memory_get(args: Any) -> bool:
     return isinstance(args, dict) and args.get("auto_populate") is False
 
 
+def _is_non_blocking_match_reference(args: Any) -> bool:
+    """`mixer_match_reference` skips the FL lock when comparing offline `mix_path` or `flp_path`."""
+    return isinstance(args, dict) and bool(args.get("mix_path") or args.get("flp_path"))
+
+
 def _is_non_blocking_tool_call(tool_name: str | None, tool_args: Any) -> bool:
     """True when a flat tool or compact router call is purely offline and needs no FL lock."""
     if not isinstance(tool_name, str):
@@ -157,6 +163,8 @@ def _is_non_blocking_tool_call(tool_name: str | None, tool_args: Any) -> bool:
         return _is_non_blocking_setup(tool_args)
     if name == "project_memory_get":
         return _is_non_blocking_memory_get(tool_args)
+    if name == "mixer_match_reference":
+        return _is_non_blocking_match_reference(tool_args)
     if name in _ROUTER_PREFIXES and isinstance(tool_args, dict):
         raw_action = tool_args.get("action")
         if not isinstance(raw_action, str):
@@ -171,6 +179,8 @@ def _is_non_blocking_tool_call(tool_name: str | None, tool_args: Any) -> bool:
             return _is_non_blocking_setup(tool_args.get("args"))
         if "project_memory_get" in candidates:
             return _is_non_blocking_memory_get(tool_args.get("args"))
+        if "mixer_match_reference" in candidates:
+            return _is_non_blocking_match_reference(tool_args.get("args"))
     return False
 
 

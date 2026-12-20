@@ -2311,3 +2311,72 @@ def register(tools: Any, *, refs: dict[str, Callable[..., Any]] | None = None) -
         if full_warnings:
             out_full["warnings"] = full_warnings
         return out_full
+
+    @tools.read("Match Mix to Reference Track")
+    def mixer_match_reference(
+        reference_path: Annotated[str, Field(description="Path to the reference audio file (WAV/FLAC/OGG/MP3) to match against.")],
+        mix_path: Annotated[str | None, Field(description="Optional path to your rendered mix audio file to compare against `reference_path`. Omit with `flp_path` to analyze a saved `.flp` offline, or omit both to capture live FL Studio audio.")] = None,
+        flp_path: Annotated[str | None, Field(description="Optional path to a saved `.flp` project to preview offline and compare against `reference_path` with track-aware recommendations.")] = None,
+        platform: Annotated[Literal["spotify", "apple_music", "youtube", "club", "broadcast", "soundcloud"], Field(description="Target streaming/delivery platform for compliance checks (default 'spotify').")] = "spotify",
+        max_eq_move_db: Annotated[float, Field(description="Maximum safe per-band EQ adjustment in dB (0.5..12.0, default 4.0).")] = 4.0,
+        max_seconds: Annotated[float, Field(description="Maximum preview duration in seconds when analyzing `flp_path` offline (2..120, default 30.0).")] = 30.0,
+        listen_seconds: Annotated[float, Field(description="Capture duration in seconds when neither `mix_path` nor `flp_path` is provided and FL Studio is live (1..15, default 4.0).")] = 4.0,
+    ) -> dict[str, Any]:
+        """Compare your mix (live FL Studio capture, rendered WAV, or offline `.flp`) against a reference track across 7 frequency bands, per-band stereo width, dynamics, LUFS, and mono safety.
+
+        Returns a calibrated `match_score` (0..100), exact 7-band spectral & stereo deltas,
+        bounded Master EQ2 / 3-band Track EQ curves, platform delivery compliance, and
+        prioritized ready-to-run `fl_mixer` action recommendations. Works 100% offline when
+        `mix_path` or `flp_path` is supplied.
+        """
+        from ... import path_guard, reference_mix_match
+
+        path_guard.guard_path(reference_path, mode="read", purpose="reference audio", allow_missing=False)
+        if flp_path is not None and mix_path is not None:
+            raise ValueError("Pass either `mix_path` or `flp_path`, not both.")
+        if flp_path is not None:
+            path_guard.guard_path(flp_path, mode="read", purpose="project FLP", allow_missing=False)
+            return reference_mix_match.match_flp_to_reference(
+                flp_path,
+                reference_path,
+                platform=platform,
+                max_seconds=max_seconds,
+                max_eq_move_db=max_eq_move_db,
+            )
+        if mix_path is not None:
+            path_guard.guard_path(mix_path, mode="read", purpose="mix audio", allow_missing=False)
+            return reference_mix_match.compare_mix_to_reference(
+                mix_path,
+                reference_path,
+                platform=platform,
+                max_eq_move_db=max_eq_move_db,
+            )
+        # Live FL capture path when neither mix_path nor flp_path is provided.
+        import tempfile
+
+        pkg = _pkg()
+        dur = max(1.0, min(15.0, float(listen_seconds)))
+        try:
+            with tempfile.TemporaryDirectory(prefix="flmcp-refmatch-live-") as td:
+                cap_wav = Path(td) / "live_mix.wav"
+                cap = pkg.live_audio.capture_live(duration_sec=dur, output_path=str(cap_wav))
+                if not isinstance(cap, dict) or not cap.get("ok") or not cap_wav.is_file():
+                    return {
+                        "ok": False,
+                        "error": str((cap or {}).get("error") if isinstance(cap, dict) else "Live FL audio capture unavailable"),
+                        "hint": "Pass `mix_path` (rendered WAV) or `flp_path` (saved .flp) to run Reference Mix Match 100% offline.",
+                    }
+                res = reference_mix_match.compare_mix_to_reference(
+                    cap_wav,
+                    reference_path,
+                    platform=platform,
+                    max_eq_move_db=max_eq_move_db,
+                )
+                res["source_mode"] = "live_capture"
+                return res
+        except Exception as exc:
+            return {
+                "ok": False,
+                "error": f"{type(exc).__name__}: {exc}",
+                "hint": "Pass `mix_path` (rendered WAV) or `flp_path` (saved .flp) to run Reference Mix Match 100% offline.",
+            }

@@ -500,12 +500,13 @@ def test_compose_context_drum_variation_triplet_pitch_drops_and_snare_builds(gen
     var = compose_context.compose_companion(ctx, role="drum_variation", drum_notes=base_drums, bars=4)
     assert var["ok"] is True
 
-    # 1/24 triplet pitch-dropping hi-hat rolls on even bars (bar 1 & bar 3 at 0.625..)
+    # 1/24 triplet hi-hat rolls on even bars: GM MIDI 42 stays on 42 (never triggers wrong FPC pad 41/40)
+    # and expresses roll tension via crescendo velocity ramp.
     bar2_triplet = [n for n in var["notes"] if 1.62 <= n["time_bars"] < 1.75]
     assert len(bar2_triplet) == 3
     deltas = [round(b["time_bars"] - a["time_bars"], 4) for a, b in zip(bar2_triplet, bar2_triplet[1:])]
     assert all(abs(d - (1.0 / 24.0)) < 0.002 for d in deltas)
-    assert bar2_triplet[0]["midi"] > bar2_triplet[-1]["midi"]  # pitch drop!
+    assert all(n["midi"] == 42 for n in bar2_triplet)
     assert bar2_triplet[0]["velocity"] < bar2_triplet[-1]["velocity"]  # crescendo!
 
     # Dynamic accelerating snare build fill on Bar 4 (16ths -> 32nds with crescendo)

@@ -140,11 +140,12 @@ _TOOL_ORDER: tuple[str, ...] = (
     "mixer_vocal_balance",
     "mixer_critique_mix",
     "mixer_converge_mix",
+    "mixer_match_reference",
 )
 
 
 def register(tools: ToolRegistrar, describe_toolsets=None) -> None:
-    """Register all 52 mixer tools in their exact canonical order."""
+    """Register all 53 mixer tools in their exact canonical order."""
     refs: dict[str, Callable[..., Any]] = {}
     collector = _DeferredRegistrar(refs=refs)
     _core.register(collector, refs=refs)

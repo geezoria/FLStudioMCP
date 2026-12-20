@@ -166,12 +166,14 @@ def test_compact_15_tools_under_30k_and_search_discovers_all_new_v20_tools(monke
         "fl_script_list": ("fl_piano_roll", "script_list"),
         "fl_script_generate": ("fl_piano_roll", "script_generate"),
         "fl_script_install": ("fl_piano_roll", "script_install"),
+        "mixer_match_reference": ("fl_mixer", "match_reference"),
+        "project_export_delivery_pack": ("fl_flp", "export_delivery_pack"),
     }
 
     async def exercise():
         monkeypatch.setenv("FLMCP_TOOLSETS", "all")
         all_tools = await build_app().list_tools()
-        assert len(all_tools) == 289
+        assert len(all_tools) == 291
         all_chars = len(json.dumps([t.model_dump(mode="json", exclude_none=True) for t in all_tools]))
 
         monkeypatch.setenv("FLMCP_TOOLSETS", "compact")

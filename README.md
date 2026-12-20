@@ -23,12 +23,12 @@ real units, live peak metering, and CLI render + BS.1770 loudness analysis; noth
 was clicked by hand.</sub>
 
 - **15 focused tools by default (`compact` mode, ~7k tokens — 94%+ smaller schema footprint)**
-  covering all **289 capabilities** across 11 domain routers (including dedicated `fl_flp`
+  covering all **291 capabilities** across 11 domain routers (including dedicated `fl_flp`
   for offline `.flp` compiling/preview/transactions/sync) + 4 discovery tools, with zero-round-trip
   `args` schemas in `fl_search_tools`, canonical parameter aliasing + self-healing
   validation errors, MCP tool annotations, native `ImageContent`/`AudioContent`/`ResourceLink`
   media attachments, `ctx.report_progress`, `ctx.elicit`, non-blocking background jobs,
-  and dynamic `fl_enable_toolsets` (or `FLMCP_TOOLSETS=all` for all 289 individual typed
+  and dynamic `fl_enable_toolsets` (or `FLMCP_TOOLSETS=all` for all 291 individual typed
   tools). Also ships **10 resources** (7 live `fl://*` views + `fl://profile` +
   `fl://telemetry` + **Session Console 3.0** `ui://flmcp/session-console`) and **12 guided
   prompts** with argument completions.
@@ -49,7 +49,7 @@ was clicked by hand.</sub>
   under `.flmcp/versions/` (`project_versions`, `project_version_diff`, `project_version_rollback`),
   and track project roles/decisions in persistent `<Song>.flmcp.json` memory.
 - **Toolsets, FLBench & Agent Evals:** `compact` stays at 15 tools (flat presets `core`, `lean`,
-  `mix`, `all` 289), **FLBench** (`fl_run_benchmark` / `scripts/run_flbench.py`) passes
+  `mix`, `all` 291), **FLBench** (`fl_run_benchmark` / `scripts/run_flbench.py`) passes
   **100/100** tasks across 20 categories without FL Studio running, and
   `scripts/eval_agent_trajectories.py` verifies **20/20** end-to-end producer trajectories.
 
@@ -223,13 +223,13 @@ appear in clients that support MCP prompts (e.g. the `/` menu in Claude).
 | `transport` | 17 | play / stop / record, position, tempo, time signature, metronome, count-in, loop record, overdub, **Step Edit mode + MIDI note passthrough** |
 | `patterns` | 16 | create, rename, clone, clear, color, set length, move selected patterns, double pattern data, find by name |
 | `channels` | 26 | channel rack, step fills and per-step velocity, pitch, pan, shift and repeats, routing, timed note audition, Loop Starter reroll |
-| `mixer` | 52 | volume / pan / mute / solo / arm, faders in dB, sends, **EQ in Hz/dB**, **load effects & `.fst` presets**, FX slots (up to 25 on FL 2026.2+), peak meters, **live loopback listening, closed-loop multi-track convergence (`converge_mix`), reference matching (`auto_match_reference`) & auto-unmasking (`auto_unmask`)**, **7-band Parametric EQ 2 + Limiter fitter (`fit_eq2_master`)**, **section dynamics & contrast (`analyze_sections`)**, **mix diagnosis & auto-fix**, scoped checkpoints + delete/prune, gain staging, **19 musical FX intents**, **11 stock FX chains**, **sidechain & parallel send macros**, bulk & auto-organize |
+| `mixer` | 53 | volume / pan / mute / solo / arm, faders in dB, sends, **EQ in Hz/dB**, **load effects & `.fst` presets**, FX slots (up to 25 on FL 2026.2+), peak meters, **live loopback listening, closed-loop multi-track convergence (`converge_mix`), 7-band reference matching (`match_reference`, `auto_match_reference`) & auto-unmasking (`auto_unmask`)**, **7-band Parametric EQ 2 + Limiter fitter (`fit_eq2_master`)**, **section dynamics & contrast (`analyze_sections`)**, **mix diagnosis & auto-fix**, scoped checkpoints + delete/prune, gain staging, **19 musical FX intents**, **11 stock FX chains**, **sidechain & parallel send macros**, bulk & auto-organize |
 | `plugins` | 24 | FPC pad map, search installed plugins & **user/factory `.fst` presets**, **Patch Mine (`.fst`/`.flp` binary state index & search)**, **universal semantic synth/FX control mapping**, **closed-loop audio-guided sound design (`design_to_target`) & 12 sound-design intents with live audition**, **patch snapshot/mutate/morph**, parameters get / set / search, **set parameters in real units** ("-6 dB", "2.5 kHz"), presets, editor windows |
 | `piano_roll` | 20 | add or filter-edit notes, native slide and portamento, chords, quantize, transpose, humanize, timeline selection, **pure-Python `.mid` and native FL `.fsc` score import/export**, **FL 2026 VFX & Piano Roll Script Studio (`fl_script_list`/`generate`/`install`)** |
 | `playlist` | 11 | tracks, markers, editing tool selection |
 | `arrangement` | 5 | select playlist sections, jump to markers |
 | `automation` | 5 | record tempo, channel, mixer and plugin automation |
-| `project` | 35 | snapshot, save, undo / redo, **unsaved-changes & `OnProjectLoad` status**, CLI render, **instant headless `.flp` audio preview & sanity audit (`project_flp_preview`)**, offline `.flp` **inspection (incl. binary notes), asset audit, diff, arrangement patching, full `.flp` song/patch-graft compiler (`flp_build`), native `ev 234` Automation Clips**, **batched Git-for-Beats `.flp` transactions & version history/diff/rollback (`tx_*`, `versions`)**, **persistent per-project memory (`memory_get`/`update`) & Live/Disk sync** |
+| `project` | 36 | snapshot, save, undo / redo, **unsaved-changes & `OnProjectLoad` status**, CLI render, **instant headless `.flp` audio preview & sanity audit (`project_flp_preview`)**, **1-call Release / Beat-Lease Delivery Pack (`export_delivery_pack`: Master WAV + Stems ZIP + Type-1 MIDI Pack + BS.1770 Certificate)**, offline `.flp` **inspection (incl. binary notes), asset audit, diff, arrangement patching, full `.flp` song/patch-graft compiler (`flp_build`), native `ev 234` Automation Clips**, **batched Git-for-Beats `.flp` transactions & version history/diff/rollback (`tx_*`, `versions`)**, **persistent per-project memory (`memory_get`/`update`) & Live/Disk sync** |
 | `ui` | 11 | show / hide / focus windows, plugin picker (FL 2026), **Browser navigate/preview/select**, **global snap mode**, hints |
 | `generators` | 16 | scales, chords, progressions, arpeggios, basslines, melodies, drum styles, **musical context analyzer (key/chords/gaps/groove)**, **project-aware companion co-composer (kick-locked 808 w/ slides, countermelody, voice-led pads, drum fills)**, **micro-timing groove transfer** |
 | `voice` | 6 | record + transcribe humming (mono or polyphonic), GUI |
@@ -248,12 +248,12 @@ are global and 0-based, pattern numbers are 1-based, mixer track 0 is Master.
 ### Toolsets
 
 By default fLMCP starts in **`compact`** mode (11 domain router tools including `fl_flp` + 4 discovery tools =
-**15 tools, ~7k tokens — 94.0% smaller** covering all 289 actions) so every MCP client stays fast and well
+**15 tools, ~7k tokens — 94.0% smaller** covering all 291 actions) so every MCP client stays fast and well
 within tool/context limits. Choose flat groups or presets at startup with environment variables:
 
 | Variable | Example | Effect |
 | --- | --- | --- |
-| `FLMCP_TOOLSETS` | `compact` · `all` · `lean` · `core` · `mix` · `transport,mixer,piano_roll` | Presets: `compact` (**default**, 15 tools, ~7k tokens), `core`, `lean`, `mix`, `all` (289 flat typed tools). Add `unsupported` explicitly for legacy placeholders. |
+| `FLMCP_TOOLSETS` | `compact` · `all` · `lean` · `core` · `mix` · `transport,mixer,piano_roll` | Presets: `compact` (**default**, 15 tools, ~7k tokens), `core`, `lean`, `mix`, `all` (291 flat typed tools). Add `unsupported` explicitly for legacy placeholders. |
 | `FLMCP_DISABLE_TOOLS` | `fl_call_raw,project_render` | Remove individual tools or routers. |
 | `FLMCP_ALLOWED_DIRS` | `D:\Projects;D:\Samples` | Optional filesystem workspace allowlist enforced by `path_guard` across file tools (`FLMCP_ALLOW_SETUP_WRITE=0` blocks setup disk/registry writes). |
 | `FLMCP_STATE_DIR` | `~/.flmcp/state` | Durable state directory for pending transactions, takes, job history and action journal (`FLMCP_PERSIST_STATE=0` disables disk persistence). |
@@ -277,7 +277,7 @@ are welcome.
 
 | | **fLMCP** | [karl-andres](https://github.com/karl-andres/fl-studio-mcp) | [rosasynthesiz](https://github.com/rosasynthesiz/flstudio-mcp) | [Rtur2003](https://github.com/Rtur2003/FL-MCP) |
 | --- | --- | --- | --- | --- |
-| Tools | 15 compact tools by default (~7k tokens) covering 289 actions in 15 groups (`all` 289) + zero-round-trip search schemas + dynamic loading + Session Console 3.0 | 61 | 90 | 14 multi-action tools (about 4k tokens) |
+| Tools | 15 compact tools by default (~7k tokens) covering 291 actions in 15 groups (`all` 291) + zero-round-trip search schemas + dynamic loading + Session Console 3.0 | 61 | 90 | 14 multi-action tools (about 4k tokens) |
 | Install | `uvx flmcp-studio install` from PyPI, the MCP Registry, a one-click `.mcpb` for Claude Desktop | from source | from git (the PyPI package is the older v1) | from source, `fl-mcp onboard` |
 | Windows MIDI ports | one loopMIDI port, used only to wake the bridge; commands travel as files | loopMIDI | two loopMIDI ports | one loopMIDI port |
 | Piano-roll notes | filtered edits, slide and portamento in project bars. Windows Tools menu and macOS repeat-script shortcut | hotkey, after one manual run | run `MCP_Apply` by hand once per session | opt-in desktop macro, or by hand |

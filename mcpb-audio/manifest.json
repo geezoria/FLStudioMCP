@@ -65,7 +65,7 @@
     "toolsets": {
       "type": "string",
       "title": "Tool groups",
-      "description": "Comma-separated groups or presets to expose: compact (default: 15 tools, ~7k tokens), all (289 flat tools), core, lean, mix, transport, mixer, channels, piano_roll, ...",
+      "description": "Comma-separated groups or presets to expose: compact (default: 15 tools, ~7k tokens), all (291 flat tools), core, lean, mix, transport, mixer, channels, piano_roll, ...",
       "default": "compact",
       "required": false
     },

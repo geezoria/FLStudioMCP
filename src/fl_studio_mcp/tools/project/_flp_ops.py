@@ -482,10 +482,11 @@ def register(tools: Any) -> None:
             str,
             Field(
                 description=(
-                    "Beat style blueprint or alias. Canonical styles: `'dark_trap'` (default), `'uk_drill'`, "
-                    "`'trap'`, `'boom_bap'`, `'house'`, `'dnb'`, `'lofi'`. Aliases such as `'drill'`, "
-                    "`'ukdrill'`, `'darktrap'`, `'boombap'`, `'hip_hop'`, `'lo_fi'`, `'chillhop'`, "
-                    "`'deep_house'`, `'tech_house'`, `'drum_and_bass'`, `'jungle'` are normalized automatically."
+                    "Beat style blueprint or alias. Canonical styles (13): `'dark_trap'` (default), `'uk_drill'`, "
+                    "`'trap'`, `'boom_bap'`, `'house'`, `'dnb'`, `'lofi'`, `'amapiano'`, `'afrobeats'`, "
+                    "`'uk_garage'`, `'melodic_techno'`, `'rnb_neosoul'`, `'phonk'`. Aliases such as `'drill'`, "
+                    "`'ukg'`, `'2step'`, `'neosoul'`, `'rnb'`, `'afterlife'`, `'drift_phonk'`, `'memphis'`, "
+                    "`'chillhop'`, `'jungle'` are normalized automatically."
                 )
             ),
         ] = "dark_trap",
@@ -554,3 +555,43 @@ def register(tools: Any) -> None:
                     except (OSError, ValueError):
                         pass
         return res
+
+    @tools.write("Export Release / Beat-Lease Delivery Pack", destructive=True)
+    def project_export_delivery_pack(
+        flp_path: Annotated[str, Field(description="Path to the saved `.flp` project to package for client/label/BeatStars delivery.")],
+        output_dir: Annotated[str, Field(description="Destination folder where Master WAV, stems ZIP, MIDI pack, JSON report, and Markdown certificate will be written.")],
+        renderer: Annotated[Literal["auto", "preview", "fl"], Field(description="Audio renderer: `'auto'` (default; uses headless streaming preview or FL CLI), `'preview'` (fast offline streaming renderer), or `'fl'` (real FL64/OsxFL CLI render).")] = "auto",
+        platform: Annotated[Literal["spotify", "apple_music", "youtube", "club", "broadcast", "soundcloud"], Field(description="Primary target delivery platform for compliance certificate (default `'spotify'`).")] = "spotify",
+        include_stems: Annotated[bool, Field(description="Export per-track mixer stems (default True).")] = True,
+        include_midi: Annotated[bool, Field(description="Export Type-1 full-arrangement and per-channel `.mid` files (default True).")] = True,
+        include_mp3: Annotated[bool, Field(description="Also export a 320 kbps MP3 alongside the Master WAV (default False).")] = False,
+        zip_stems: Annotated[bool, Field(description="Bundle exported stems into `<stem>_stems.zip` with safe relative paths (default True).")] = True,
+        max_seconds: Annotated[float | None, Field(description="Optional max render duration cap in seconds when using headless preview.")] = None,
+        overwrite: Annotated[bool, Field(description="If True, allow replacing existing files in `output_dir`; False (default) refuses.")] = False,
+        dry_run: Annotated[bool, Field(description="If True (default), inspect the `.flp` and return the planned delivery manifest without writing any files; set False to export.")] = True,
+    ) -> dict[str, Any]:
+        """Export a complete client/label/BeatStars delivery bundle from a saved `.flp` in 1 offline call.
+
+        Produces Master WAV (+ optional MP3), per-track Stems + `<stem>_stems.zip`, Type-1
+        arrangement + per-channel MIDI pack (`midi/*.mid`), BS.1770 multi-platform compliance
+        audit (`DELIVERY_REPORT.json`), and a human-readable `DELIVERY_CERTIFICATE.md`.
+        Always preview with `dry_run=True` first; set `dry_run=False` to write atomically.
+        """
+        from ... import delivery_pack
+
+        pkg = _pkg()
+        pkg.path_guard.guard_path(flp_path, mode="read", purpose="source project", allow_missing=False)
+        pkg.path_guard.guard_path(output_dir, mode="write", purpose="delivery pack directory", allow_missing=True)
+        return delivery_pack.export_delivery_pack(
+            flp_path,
+            output_dir,
+            renderer=renderer,
+            platform=platform,
+            include_stems=include_stems,
+            include_midi=include_midi,
+            include_mp3=include_mp3,
+            zip_stems=zip_stems,
+            max_seconds=max_seconds,
+            overwrite=overwrite,
+            dry_run=dry_run,
+        )

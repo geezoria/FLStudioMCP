@@ -1,6 +1,6 @@
 """Compact domain router tools (default `FLMCP_TOOLSETS=compact`).
 
-Collapses the full 289-tool catalog into 11 domain router tools plus the 4 core
+Collapses the full 291-tool catalog into 11 domain router tools plus the 4 core
 discovery tools (15 tools total, ~7k tokens instead of ~115k — >93% smaller), while preserving
 strict Pydantic argument validation, canonical parameter aliasing, self-healing error messages,
 JSON Schema `enum` discovery, accurate MCP annotations, `ToolError` reporting, rich MCP media
@@ -110,6 +110,7 @@ _FLP_TOOL_NAMES = frozenset({
     "project_flp_add_automation",
     "project_flp_preview",
     "project_flp_sketch_beat",
+    "project_export_delivery_pack",
     "project_midi_to_flp",
     "project_arrange_song",
     "project_tx_begin",
@@ -1262,6 +1263,8 @@ def _add_flp_stripped_aliases(
             symmetric = f"{stripped}_flp"
             if stripped and symmetric not in mapping:
                 mapping[symmetric] = spec
+        elif short == "export_delivery_pack" and "delivery_pack" not in mapping:
+            mapping["delivery_pack"] = spec
 
 
 def _add_script_studio_aliases(mapping: dict[str, ToolSpec]) -> None:

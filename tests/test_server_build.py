@@ -25,7 +25,7 @@ def default_toolsets(monkeypatch):
 def test_build_app():
     app = build_app()
     tools = run(app.list_tools)
-    assert len(tools) == 289
+    assert len(tools) == 291
     names = {t.name for t in tools}
     from fl_studio_mcp.tools._toolsets import UNSUPPORTED
     assert names.isdisjoint(UNSUPPORTED)
@@ -97,7 +97,7 @@ def test_mcp_discovery_and_pure_tool():
             assert client.server_info.website_url == "https://github.com/geezoria/FLStudioMCP"
 
             tools = {tool.name: tool for tool in (await client.list_tools()).tools}
-            assert len(tools) == 289
+            assert len(tools) == 291
             assert (tools["fl_session_console"].meta or {}).get("ui") == {
                 "resourceUri": "ui://flmcp/session-console"
             }
@@ -218,27 +218,27 @@ def test_mcp_prompts_list_and_render():
         ("lean", "", 64, {"gen_emit_bassline", "gen_compose_companion", "gen_compose_variations", "piano_roll_read", "mixer_set_volume", "mixer_listen", "plugin_search_presets", "fl_history", "fl_rollback",
                           "project_memory_get", "project_memory_update"},
          {"fl_call_raw", "voice_to_piano_roll", "mixer_set_eq_band", "project_save"}),
-        ("mix", "", 84, {"audio_compare_reference", "audio_capture_live", "audio_delivery_check", "project_render", "mix_checkpoint_restore",
+        ("mix", "", 85, {"audio_compare_reference", "audio_capture_live", "audio_delivery_check", "project_render", "mix_checkpoint_restore",
                          "mix_checkpoint_delete", "mixer_gain_stage", "mixer_apply_chain", "plugin_set_param_value",
                          "plugin_search_presets", "mixer_apply_intent", "mixer_list_intents", "mixer_bulk",
                          "mixer_organize", "mixer_listen", "mixer_compare_masking", "mixer_auto_match_reference",
-                         "mixer_auto_unmask", "mixer_converge_mix", "mixer_balance", "mixer_bounce_stems", "mixer_vocal_chain",
+                         "mixer_auto_unmask", "mixer_converge_mix", "mixer_match_reference", "mixer_balance", "mixer_bounce_stems", "mixer_vocal_chain",
                          "mixer_vocal_balance", "mixer_setup_sidechain",
                          "mixer_setup_send", "mixer_auto_fix", "fl_history", "fl_rollback",
                          "project_memory_get", "project_memory_update"},
          {"channel_all", "gen_emit_bassline", "project_new"}),
         ("unsupported", "", 13, {"project_new", "plugin_set_preset"}, {"project_render"}),
-        ("all,unsupported", "", 298, {"project_new", "project_render"}, set()),
+        ("all,unsupported", "", 300, {"project_new", "project_render"}, set()),
         ("core", "", 56, {"fl_setup", "fl_job_list", "fl_take_list", "transport_tap_tempo", "transport_step_edit", "project_undo", "project_save", "project_audit_flp", "project_diff_flp",
                           "project_memory_get", "project_memory_update", "project_tx_begin", "project_tx_queue",
                           "project_tx_preview", "project_tx_commit", "project_tx_abort", "project_versions",
                           "project_version_diff", "project_version_rollback"},
          {"project_render", "channel_all"}),
-        (" patterns, MIXER ", "", 72, {"pattern_list", "mixer_get_eq", "mixer_organize", "mixer_auto_unmask", "mixer_balance", "mixer_converge_mix"},
+        (" patterns, MIXER ", "", 73, {"pattern_list", "mixer_get_eq", "mixer_organize", "mixer_auto_unmask", "mixer_balance", "mixer_converge_mix", "mixer_match_reference"},
          {"fl_bridge_info", "channel_all", "transport_play"}),
         ("core, patterns", "project_save, pattern_list", 70, {"pattern_create", "transport_play"},
          {"project_save", "pattern_list"}),
-        ("all", "fl_ping, gen_chord_notes", 287, {"channel_all"}, {"fl_ping", "gen_chord_notes"}),
+        ("all", "fl_ping, gen_chord_notes", 289, {"channel_all"}, {"fl_ping", "gen_chord_notes"}),
     ],
 )
 def test_toolset_selection(monkeypatch, selection, disabled, count, present, absent):
@@ -413,7 +413,7 @@ def test_tool_schema_and_description_quality(monkeypatch):
     async def exercise():
         async with Client(build_app()) as client:
             tools = (await client.list_tools()).tools
-            assert len(tools) == 298
+            assert len(tools) == 300
             for tool in tools:
                 doc = tool.description or ""
                 assert len(doc) >= 120, f"{tool.name} description too short ({len(doc)} chars)"
@@ -1086,11 +1086,11 @@ def test_action_journal_manual_reload_guidance_is_noop_and_does_not_block_rollba
 
 
 def test_mr2_l5_metadata_and_descriptions():
-    """[MR2-L5] Verify v13_masterpiece category, doctor --self-test CLI wording, and 289 tool count strings."""
+    """[MR2-L5] Verify v13_masterpiece category, doctor --self-test CLI wording, and 291 tool count strings."""
     from fl_studio_mcp.tools import _compact, _toolsets
 
-    assert "289" in (_compact.__doc__ or "")
-    assert "289" in _toolsets.PRESETS["all"]
+    assert "291" in (_compact.__doc__ or "")
+    assert "291" in _toolsets.PRESETS["all"]
 
     async def exercise():
         async with Client(build_app()) as client:

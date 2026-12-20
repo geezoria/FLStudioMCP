@@ -345,7 +345,7 @@ def t_v20_preview_automation_volume_sweep(tmp: Path) -> dict[str, Any]:
 
 
 def t_v20_preview_muted_clip_and_track_honored(tmp: Path) -> dict[str, Any]:
-    """Muted playlist clips (0x2000) and muted mixer tracks (ev 236 flags & 0x04 == 0) render silent."""
+    """Muted playlist clips (0x2000) and muted mixer tracks (ev 236 flags & 0x08 == 0) render silent."""
     from .. import flp_preview, flp_writer
 
     enc = flp_writer._encode_event
@@ -387,14 +387,14 @@ def t_v20_preview_muted_clip_and_track_honored(tmp: Path) -> dict[str, Any]:
     r_mc = flp_preview.render_flp_preview(muted_clip_flp, output_path=tmp / "muted_clip.wav", max_seconds=2.0)
     _check(r_mc["notes_rendered"] == 0 and r_mc["audit"]["silent"] is True, f"muted clip rendered audio: {r_mc}")
 
-    # 2. Muted ev 236 mixer track (flags & 0x04 == 0 on Insert 1: 0x48).
+    # 2. Muted ev 236 mixer track (FL64/OsxFL verified: bit 0x08 == 0 is track mute; 0x04 is FX enable -> 0x44).
     muted_mixer_flp = tmp / "muted_mixer.flp"
     muted_mixer_flp.write_bytes(_fl_container(
         base_header
         + enc(99, 0)
         + enc(233, _pack_ev233_clip(start=0, item=20481, length=384, track=1, clip_flags=0x0040))
         + enc(236, struct.pack("<III", 0, 0x0C, 0))
-        + enc(236, struct.pack("<III", 0, 0x48, 0))
+        + enc(236, struct.pack("<III", 0, 0x44, 0))
         + enc(235, b"\x01"),
         channel_count=1,
     ))
@@ -403,6 +403,20 @@ def t_v20_preview_muted_clip_and_track_honored(tmp: Path) -> dict[str, Any]:
     r_mm = flp_preview.render_flp_preview(muted_mixer_flp, output_path=tmp / "muted_mixer.wav", max_seconds=2.0)
     _check(r_mm["audit"]["track_rms_dbfs"]["1"] <= -85.0 and r_mm["audit"]["silent"] is True,
            f"muted mixer track rendered audio: {r_mm['audit']}")
+
+    # 3. FX-bypassed but enabled ev 236 mixer track (0x48: bit 0x08 set, bit 0x04 clear) stays unmuted.
+    fx_bypass_flp = tmp / "fx_bypass_mixer.flp"
+    fx_bypass_flp.write_bytes(_fl_container(
+        base_header
+        + enc(99, 0)
+        + enc(233, _pack_ev233_clip(start=0, item=20481, length=384, track=1, clip_flags=0x0040))
+        + enc(236, struct.pack("<III", 0, 0x0C, 0))
+        + enc(236, struct.pack("<III", 0, 0x48, 0))
+        + enc(235, b"\x01"),
+        channel_count=1,
+    ))
+    g_fx = flp_preview.inspect_flp_render_graph(fx_bypass_flp)
+    _check(g_fx["mixer_tracks"][1]["muted"] is False, f"fx-bypassed track wrongly flagged muted: {g_fx['mixer_tracks']}")
 
     return {
         "control_silent": r_active["audit"]["silent"],

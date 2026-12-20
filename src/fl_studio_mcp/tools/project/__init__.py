@@ -102,6 +102,7 @@ _TOOL_ORDER: tuple[str, ...] = (
     "project_sync_handoff",
     "project_flp_preview",
     "project_flp_sketch_beat",
+    "project_export_delivery_pack",
 )
 
 
