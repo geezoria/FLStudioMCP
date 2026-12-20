@@ -1,0 +1,1367 @@
+"""1-Call "Release / Beat-Lease Delivery Pack" & Pure-Stdlib FLP-to-SMF Type 1 MIDI Pack Exporter.
+
+Turns any saved FL Studio ``.flp`` project into a release-ready delivery bundle:
+
+* ``export_flp_midi_pack(flp_path, output_dir, *, overwrite=False)`` — Pure-stdlib
+  Standard MIDI File (SMF Type 1) exporter writing ``<stem>_full_arrangement.mid``
+  (conductor tempo + time signature + one MIDI track per active channel across
+  playlist placements, or sequential pattern fallback when no placements exist)
+  plus per-channel ``<NN>_<safe_channel_name>.mid`` files.
+* ``export_delivery_pack(flp_path, output_dir, ...)`` — Dry-run-first delivery
+  pack builder producing Master WAV (via offline streaming ``flp_preview`` or
+  FL Studio CLI ``fl_render``), optional 320 kbps MP3, per-track stems +
+  zip-slip-safe ``<stem>_stems.zip``, MIDI pack in ``midi/``, BS.1770 loudness &
+  multi-platform compliance check (Spotify, Apple Music, YouTube, Club, Broadcast,
+  SoundCloud), atomic ``DELIVERY_REPORT.json`` (``allow_nan=False``), and a
+  human-readable ``DELIVERY_CERTIFICATE.md``.
+
+Pure standard library (+ ``path_guard`` / ``flp_parser``) at import time so
+``tests/test_lazy_imports.py`` stays green. Never prints to stdout.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+import os
+import re
+import shutil
+import struct
+import subprocess
+import tempfile
+import time
+import zipfile
+from collections import defaultdict
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+from . import flp_parser, path_guard
+
+log = logging.getLogger(__name__)
+
+VALID_RENDERERS: tuple[str, ...] = ("auto", "preview", "fl")
+VALID_PLATFORMS: tuple[str, ...] = (
+    "spotify",
+    "apple_music",
+    "youtube",
+    "club",
+    "broadcast",
+    "soundcloud",
+)
+CORE_REPORT_PLATFORMS: tuple[str, ...] = (
+    "spotify",
+    "apple_music",
+    "youtube",
+    "club",
+    "broadcast",
+)
+
+_PLATFORM_LOUDNESS_MAP: dict[str, str] = {
+    "spotify": "spotify",
+    "apple_music": "apple_music",
+    "youtube": "youtube",
+    "club": "club_dj",
+    "broadcast": "broadcast_sync",
+    "soundcloud": "spotify",
+}
+
+_PLATFORM_SPECS: dict[str, dict[str, Any]] = {
+    "spotify": {"label": "Spotify", "target_lufs": -14.0, "max_true_peak_dbtp": -1.0},
+    "apple_music": {"label": "Apple Music", "target_lufs": -16.0, "max_true_peak_dbtp": -1.0},
+    "youtube": {"label": "YouTube", "target_lufs": -14.0, "max_true_peak_dbtp": -1.0},
+    "club": {"label": "Club / DJ Master", "target_lufs": -8.0, "max_true_peak_dbtp": -0.5},
+    "broadcast": {"label": "Broadcast / TV Sync", "target_lufs": -24.0, "max_true_peak_dbtp": -2.0},
+    "soundcloud": {"label": "SoundCloud", "target_lufs": -14.0, "max_true_peak_dbtp": -1.0},
+}
+
+_MIDI_PPQ = 480
+_MAX_RENDER_SECONDS = 300.0
+_PREVIEW_SAMPLE_RATE = 44100
+_VALID_MIDI_DENOMINATORS: frozenset[int] = frozenset({1, 2, 4, 8, 16, 32, 64, 128})
+_DRUM_CHANNEL_RE = re.compile(
+    r"\b(?:drum\w*|fpc|kick|kik|snare|snr|clap|clp|hi[\s_-]?hat|hat|hh|perc\w*|cymbal|crash|ride|tom|shaker|rim)\b",
+    re.IGNORECASE,
+)
+_WIN_RESERVED_DEVICE_RE = re.compile(
+    r"^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9])$",
+    re.IGNORECASE,
+)
+_UNSAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+# ---------------------------------------------------------------------------
+# Pure-stdlib sanitization, atomic I/O, and zip-slip guards
+# ---------------------------------------------------------------------------
+
+def _finite_float(val: Any) -> float | None:
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+        return float(val)
+    return None
+
+
+def _safe_round(val: Any, ndigits: int = 2) -> float | None:
+    f = _finite_float(val)
+    if f is None:
+        return None
+    r = round(f, ndigits)
+    return 0.0 if r == 0.0 else r
+
+
+def _sanitize_json(obj: Any) -> Any:
+    """Recursively scrub non-finite floats (NaN/Inf) to None for ``json.dumps(..., allow_nan=False)``."""
+    if isinstance(obj, bool) or obj is None or isinstance(obj, (int, str)):
+        return obj
+    if isinstance(obj, float):
+        if not math.isfinite(obj):
+            return None
+        return 0.0 if obj == 0.0 else obj
+    if isinstance(obj, dict):
+        return {str(k): _sanitize_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json(v) for v in obj]
+    return obj
+
+
+def _safe_filename(raw: str | None, *, fallback: str = "item", max_len: int = 64) -> str:
+    """Return a strictly safe single filename component free of traversal, control chars, or Windows devices."""
+    text = str(raw or "").strip()
+    text = text.replace("\x00", "_")
+    text = "".join(ch if ord(ch) >= 0x20 else "_" for ch in text)
+    # Strip any path/drive separators and collapse runs of unsafe characters.
+    text = _UNSAFE_FILENAME_RE.sub("_", text)
+    # Collapse repeated dots so '..' can never appear anywhere.
+    while ".." in text:
+        text = text.replace("..", "_")
+    text = text.strip("._- ")
+    if not text:
+        text = fallback
+    if len(text) > max_len:
+        text = text[:max_len].rstrip("._- ") or fallback
+    stem_check = text.split(".", 1)[0]
+    if _WIN_RESERVED_DEVICE_RE.fullmatch(stem_check):
+        text = f"f_{text}"
+    return text
+
+
+def _safe_zip_arcname(folder: str, filename: str) -> str:
+    """Construct and verify a zip-slip-proof relative POSIX arcname ``<folder>/<filename>``."""
+    safe_dir = _safe_filename(folder, fallback="stems", max_len=32)
+    # Preserve extension while sanitizing stem cleanly.
+    p = Path(filename)
+    ext = _safe_filename(p.suffix.lstrip("."), fallback="wav", max_len=12).lower()
+    stem = _safe_filename(p.stem, fallback="stem", max_len=64)
+    arcname = f"{safe_dir}/{stem}.{ext}"
+
+    # Defense-in-depth assertions against zip-slip / absolute / drive-letter entries.
+    if (
+        arcname.startswith("/")
+        or "\\" in arcname
+        or ":" in arcname
+        or ".." in arcname
+    ):
+        raise ValueError(f"Unsafe ZIP arcname rejected: {arcname!r}")
+    parts = PurePosixPath(arcname).parts
+    if len(parts) != 2 or any(part in ("", ".", "..") for part in parts):
+        raise ValueError(f"Unsafe ZIP arcname structure rejected: {arcname!r}")
+    return arcname
+
+
+def _write_bytes_atomic(target: Path, data: bytes) -> None:
+    """Write ``data`` to ``target`` atomically via a same-directory temp file and ``os.replace``."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".flmcp-tmp-", suffix=".part", dir=str(target.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        os.replace(tmp_path, target)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def _write_text_atomic(target: Path, text: str) -> None:
+    _write_bytes_atomic(target, text.encode("utf-8"))
+
+
+def _format_bytes(num_bytes: int) -> str:
+    val = float(max(0, int(num_bytes)))
+    for unit in ("B", "KB", "MB", "GB"):
+        if val < 1024.0 or unit == "GB":
+            return f"{int(val)} {unit}" if unit == "B" else f"{val:.2f} {unit}"
+        val /= 1024.0
+    return f"{int(num_bytes)} B"
+
+
+def _check_flp_file(flp_path: str | Path) -> Path:
+    """Guard ``flp_path`` for reading and enforce ``flp_parser._MAX_BYTES`` before any read."""
+    guarded = path_guard.guard_path(flp_path, mode="read", purpose="project", allow_missing=False)
+    if not guarded.is_file() or guarded.suffix.lower() != ".flp":
+        raise ValueError(f"flp_path must be an existing .flp file: {guarded}")
+    size = guarded.stat().st_size
+    if size > flp_parser._MAX_BYTES:
+        raise ValueError(
+            f"FLP file ({size:,} bytes) exceeds the {flp_parser._MAX_BYTES:,} byte inspection limit"
+        )
+    return guarded
+
+
+# ---------------------------------------------------------------------------
+# Pure-stdlib Standard MIDI File (SMF Type 1) Encoder
+# ---------------------------------------------------------------------------
+
+def _encode_vlq(value: int) -> bytes:
+    """Encode a non-negative integer as a Standard MIDI Variable-Length Quantity."""
+    v = max(0, int(value))
+    if v > 0x0FFF_FFFF:
+        raise ValueError(f"MIDI delta tick {v} exceeds 28-bit VLQ limit")
+    out = bytearray([v & 0x7F])
+    v >>= 7
+    while v:
+        out.append((v & 0x7F) | 0x80)
+        v >>= 7
+    return bytes(reversed(out))
+
+
+def _encode_meta_event(meta_type: int, payload: bytes) -> bytes:
+    return bytes((0xFF, meta_type)) + _encode_vlq(len(payload)) + payload
+
+
+def _encode_tempo_payload(bpm: float) -> bytes:
+    clamped_bpm = max(10.0, min(999.0, float(bpm)))
+    us_per_quarter = max(1, min(0xFF_FFFF, int(round(60_000_000.0 / clamped_bpm))))
+    return us_per_quarter.to_bytes(3, "big")
+
+
+def _encode_timesig_payload(num: int, den: int) -> bytes:
+    n = max(1, min(255, int(num)))
+    d = int(den) if int(den) in _VALID_MIDI_DENOMINATORS else 4
+    den_pow = d.bit_length() - 1
+    return bytes((n, den_pow, 24, 8))
+
+
+def _encode_mtrk(timed_events: list[tuple[int, int, bytes]]) -> bytes:
+    """Encode sorted ``(abs_tick, tie_order, raw_event_bytes)`` into one ``MTrk`` chunk."""
+    body = bytearray()
+    prev_tick = 0
+    for tick, _order, payload in sorted(timed_events, key=lambda item: (item[0], item[1])):
+        cur_tick = max(prev_tick, int(tick))
+        body.extend(_encode_vlq(cur_tick - prev_tick))
+        body.extend(payload)
+        prev_tick = cur_tick
+    # End of Track meta event (0xFF 0x2F 0x00).
+    body.extend(b"\x00\xff\x2f\x00")
+    return struct.pack(">4sI", b"MTrk", len(body)) + bytes(body)
+
+
+def _build_conductor_track(
+    *,
+    name: str,
+    bpm: float,
+    time_sig: tuple[int, int],
+    extra_meters: list[tuple[int, int, int]] | None = None,
+) -> bytes:
+    events: list[tuple[int, int, bytes]] = [
+        (0, 0, _encode_meta_event(0x03, name.encode("utf-8", "replace")[:200])),
+        (0, 1, _encode_meta_event(0x51, _encode_tempo_payload(bpm))),
+        (0, 2, _encode_meta_event(0x58, _encode_timesig_payload(time_sig[0], time_sig[1]))),
+    ]
+    if extra_meters:
+        for idx, (m_tick, m_num, m_den) in enumerate(sorted(extra_meters), start=3):
+            if m_tick <= 0:
+                continue
+            events.append((m_tick, idx, _encode_meta_event(0x58, _encode_timesig_payload(m_num, m_den))))
+    return _encode_mtrk(events)
+
+
+def _build_note_track(
+    *,
+    name: str,
+    notes: list[dict[str, Any]],
+    midi_channel: int,
+    include_header_meta: tuple[float, tuple[int, int]] | None = None,
+) -> bytes:
+    ch = max(0, min(15, int(midi_channel)))
+    events: list[tuple[int, int, bytes]] = [
+        (0, 0, _encode_meta_event(0x03, name.encode("utf-8", "replace")[:200])),
+    ]
+    if include_header_meta is not None:
+        bpm, (ts_num, ts_den) = include_header_meta
+        events.append((0, 1, _encode_meta_event(0x51, _encode_tempo_payload(bpm))))
+        events.append((0, 2, _encode_meta_event(0x58, _encode_timesig_payload(ts_num, ts_den))))
+
+    # Tie-order: Note Off (10) BEFORE Note On (20) at the same tick so legato notes never clip.
+    for note in notes:
+        start = max(0, int(note["start_tick"]))
+        dur = max(1, int(note["duration_ticks"]))
+        pitch = max(0, min(127, int(note["midi"])))
+        vel = max(1, min(127, int(note["velocity"])))
+        events.append((start, 20, bytes((0x90 | ch, pitch, vel))))
+        events.append((start + dur, 10, bytes((0x80 | ch, pitch, 0))))
+
+    return _encode_mtrk(events)
+
+
+def _encode_smf_type1(tracks: list[bytes], *, ppq: int = _MIDI_PPQ) -> bytes:
+    """Wrap one or more ``MTrk`` chunks in a Standard MIDI File Format 1 (``MThd``) binary."""
+    if not tracks:
+        raise ValueError("SMF Type 1 requires at least one track")
+    header = struct.pack(">4sIHHH", b"MThd", 6, 1, len(tracks), int(ppq))
+    return header + b"".join(tracks)
+
+
+def _extract_flp_midi_tracks(
+    guarded_flp: Path,
+    info: dict[str, Any],
+    *,
+    midi_ppq: int = _MIDI_PPQ,
+) -> dict[str, Any]:
+    """Expand FLP notes across playlist placements (or sequential pattern fallback) into per-channel MIDI tracks."""
+    from . import flp_builder
+
+    # Compute exact FL ticks-per-quarter (accounts for FL's /8 and /16 clock multiplier).
+    with guarded_flp.open("rb") as fh:
+        raw_flp = fh.read(flp_parser._MAX_BYTES + 1)
+    if len(raw_flp) > flp_parser._MAX_BYTES:
+        raise ValueError(f"FLP exceeds {flp_parser._MAX_BYTES:,} byte limit")
+
+    fl_tpq = flp_builder.effective_quarter_ppq(raw_flp)
+    if not math.isfinite(fl_tpq) or fl_tpq <= 0.0:
+        fl_tpq = float(info.get("ppq") or 96)
+    tick_scale = float(midi_ppq) / fl_tpq
+
+    bpm = _finite_float(info.get("tempo"))
+    if bpm is None or not (10.0 <= bpm <= 999.0):
+        bpm = 120.0
+
+    eff_ts = flp_builder.effective_time_signature(info)
+    if eff_ts is not None:
+        ts_num, ts_den = int(eff_ts[0]), int(eff_ts[1])
+        if ts_den not in _VALID_MIDI_DENOMINATORS:
+            ts_den = 4
+        ts_num = max(1, min(255, ts_num))
+    else:
+        ts_num, ts_den = 4, 4
+
+    beats_per_bar = float(ts_num) * 4.0 / float(ts_den)
+    fl_ticks_per_bar = max(1.0, fl_tpq * beats_per_bar)
+
+    channels_meta: dict[int, dict[str, Any]] = {}
+    for ch in info.get("channels") or []:
+        if isinstance(ch, dict) and ch.get("index") is not None:
+            channels_meta[int(ch["index"])] = ch
+
+    patterns_by_idx: dict[int, dict[str, Any]] = {}
+    for pat in info.get("patterns") or []:
+        if isinstance(pat, dict) and pat.get("index") is not None:
+            patterns_by_idx[int(pat["index"])] = pat
+
+    arrangements = info.get("arrangements") or []
+    primary_arr = arrangements[0] if arrangements and isinstance(arrangements[0], dict) else {}
+    pattern_clips = [
+        c for c in (primary_arr.get("clips") or [])
+        if isinstance(c, dict) and c.get("kind") == "pattern" and c.get("pattern") is not None
+    ]
+
+    # Mid-song time-signature markers from primary arrangement.
+    extra_meters: list[tuple[int, int, int]] = []
+    for mk in primary_arr.get("markers") or []:
+        if not isinstance(mk, dict):
+            continue
+        m_num = mk.get("numerator")
+        m_den = mk.get("denominator")
+        m_pos = mk.get("position_ticks")
+        if (
+            isinstance(m_num, int)
+            and isinstance(m_den, int)
+            and isinstance(m_pos, int)
+            and m_pos > 0
+            and 1 <= m_num <= 255
+            and m_den in _VALID_MIDI_DENOMINATORS
+        ):
+            extra_meters.append((int(round(m_pos * tick_scale)), m_num, m_den))
+
+    notes_by_channel: dict[int, list[dict[str, Any]]] = defaultdict(list)
+
+    if pattern_clips:
+        source_mode = "playlist"
+        for clip in pattern_clips:
+            pat_idx = int(clip["pattern"])
+            pat = patterns_by_idx.get(pat_idx)
+            if not pat:
+                continue
+            c_pos = int(clip.get("position_ticks") or 0)
+            c_len = int(clip.get("length_ticks") or 0)
+            for note in pat.get("notes") or []:
+                if note.get("muted") or note.get("slide"):
+                    continue
+                rel_pos = int(note.get("position_ticks") or 0)
+                if c_len > 0 and (rel_pos < 0 or rel_pos >= c_len):
+                    continue
+                abs_fl_tick = max(0, c_pos + rel_pos)
+                raw_len = int(note.get("length_ticks") or 0)
+                if raw_len <= 0:
+                    eff_len = max(1, int(round(fl_tpq / 4.0)))
+                elif c_len > 0:
+                    eff_len = max(1, min(raw_len, (c_pos + c_len) - abs_fl_tick))
+                else:
+                    eff_len = raw_len
+                ch_idx = int(note.get("channel") or 0)
+                vel_f = _finite_float(note.get("velocity"))
+                vel_midi = max(1, min(127, int(round((vel_f if vel_f is not None else 0.78) * 127.0))))
+                notes_by_channel[ch_idx].append({
+                    "start_tick": max(0, int(round(abs_fl_tick * tick_scale))),
+                    "duration_ticks": max(1, int(round(eff_len * tick_scale))),
+                    "midi": max(0, min(127, int(note.get("midi") or 60))),
+                    "velocity": vel_midi,
+                })
+    else:
+        source_mode = "pattern_fallback"
+        offset_fl_ticks = 0
+        for pat_idx in sorted(patterns_by_idx):
+            pat = patterns_by_idx[pat_idx]
+            pat_notes = [n for n in (pat.get("notes") or []) if not n.get("muted") and not n.get("slide")]
+            if not pat_notes:
+                continue
+            max_end = 0
+            for note in pat_notes:
+                rel_pos = max(0, int(note.get("position_ticks") or 0))
+                raw_len = int(note.get("length_ticks") or 0)
+                eff_len = raw_len if raw_len > 0 else max(1, int(round(fl_tpq / 4.0)))
+                abs_fl_tick = offset_fl_ticks + rel_pos
+                if rel_pos + eff_len > max_end:
+                    max_end = rel_pos + eff_len
+                ch_idx = int(note.get("channel") or 0)
+                vel_f = _finite_float(note.get("velocity"))
+                vel_midi = max(1, min(127, int(round((vel_f if vel_f is not None else 0.78) * 127.0))))
+                notes_by_channel[ch_idx].append({
+                    "start_tick": max(0, int(round(abs_fl_tick * tick_scale))),
+                    "duration_ticks": max(1, int(round(eff_len * tick_scale))),
+                    "midi": max(0, min(127, int(note.get("midi") or 60))),
+                    "velocity": vel_midi,
+                })
+            bars_used = max(1, int(math.ceil(max_end / fl_ticks_per_bar)))
+            offset_fl_ticks += int(round(bars_used * fl_ticks_per_bar))
+
+    # Build ordered channel track descriptors.
+    tracks_meta: list[dict[str, Any]] = []
+    melodic_ch_cycle = [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15]
+    melodic_cursor = 0
+
+    for ch_idx in sorted(notes_by_channel):
+        ch_notes = sorted(
+            notes_by_channel[ch_idx],
+            key=lambda n: (n["start_tick"], n["midi"], n["duration_ticks"]),
+        )
+        if not ch_notes:
+            continue
+        ch_info = channels_meta.get(ch_idx) or {}
+        ch_name = str(ch_info.get("name") or ch_info.get("plugin") or f"Channel {ch_idx + 1}").strip()
+        haystack = f"{ch_name} {ch_info.get('plugin') or ''}"
+        is_drum = bool(_DRUM_CHANNEL_RE.search(haystack))
+        if is_drum:
+            midi_ch = 9
+        else:
+            midi_ch = melodic_ch_cycle[melodic_cursor % len(melodic_ch_cycle)]
+            melodic_cursor += 1
+        tracks_meta.append({
+            "channel_index": ch_idx,
+            "channel_name": ch_name,
+            "midi_channel": midi_ch,
+            "is_drum": is_drum,
+            "notes": ch_notes,
+        })
+
+    return {
+        "bpm": bpm,
+        "time_signature": (ts_num, ts_den),
+        "ppq": midi_ppq,
+        "extra_meters": extra_meters,
+        "source_mode": source_mode,
+        "tracks": tracks_meta,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 1. Public FLP-to-MIDI Pack Exporter
+# ---------------------------------------------------------------------------
+
+def export_flp_midi_pack(
+    flp_path: str | Path,
+    output_dir: str | Path,
+    *,
+    overwrite: bool = False,
+) -> dict[str, Any]:
+    """Export a saved ``.flp`` into a Standard MIDI File (Type 1) full arrangement + per-channel MIDI pack.
+
+    Pure stdlib (zero external MIDI library required). Writes:
+    * ``<stem>_full_arrangement.mid`` (SMF Type 1 with tempo/time-signature conductor + one track per active channel)
+    * ``<NN>_<safe_channel_name>.mid`` for every active channel with notes
+
+    Enforces ``path_guard.guard_path``, ``flp_parser._MAX_BYTES``, and ``overwrite=False``
+    before creating or replacing any file.
+    """
+    if not isinstance(overwrite, bool):
+        raise ValueError(f"overwrite must be a bool, got {overwrite!r}")
+
+    guarded_flp = _check_flp_file(flp_path)
+    guarded_out = path_guard.guard_path(
+        output_dir, mode="write", purpose="MIDI export directory", allow_missing=True
+    )
+    if guarded_out.exists() and guarded_out.is_file():
+        raise ValueError(f"output_dir must be a directory path, not an existing file: {guarded_out}")
+
+    info = flp_parser.inspect_flp(guarded_flp)
+    if not info.get("ok"):
+        raise ValueError(f"Failed to parse .flp project: {info.get('error', 'unknown error')}")
+
+    extracted = _extract_flp_midi_tracks(guarded_flp, info, midi_ppq=_MIDI_PPQ)
+    bpm: float = extracted["bpm"]
+    time_sig: tuple[int, int] = extracted["time_signature"]
+    extra_meters: list[tuple[int, int, int]] = extracted["extra_meters"]
+    tracks_meta: list[dict[str, Any]] = extracted["tracks"]
+
+    safe_stem = _safe_filename(guarded_flp.stem, fallback="project")
+    full_midi_path = path_guard.guard_path(
+        guarded_out / f"{safe_stem}_full_arrangement.mid",
+        mode="write",
+        purpose="full arrangement MIDI output",
+        allow_missing=True,
+    )
+
+    # Plan deterministic unique per-channel MIDI paths BEFORE writing anything.
+    planned_channel_files: list[tuple[dict[str, Any], Path]] = []
+    used_names: dict[str, int] = defaultdict(int)
+    for seq_idx, tmeta in enumerate(tracks_meta, start=1):
+        base_safe = _safe_filename(tmeta["channel_name"], fallback=f"channel_{tmeta['channel_index'] + 1}")
+        key = base_safe.casefold()
+        used_names[key] += 1
+        uniq = base_safe if used_names[key] == 1 else f"{base_safe}_{used_names[key]}"
+        ch_path = path_guard.guard_path(
+            guarded_out / f"{seq_idx:02d}_{uniq}.mid",
+            mode="write",
+            purpose="channel MIDI output",
+            allow_missing=True,
+        )
+        planned_channel_files.append((tmeta, ch_path))
+
+    # Enforce overwrite=False BEFORE touching the filesystem.
+    if not overwrite:
+        existing = [p for p in [full_midi_path, *(p for _, p in planned_channel_files)] if p.exists()]
+        if existing:
+            raise FileExistsError(
+                f"MIDI output file already exists: {existing[0]}; pass overwrite=True to replace it"
+            )
+
+    # Encode full arrangement SMF Type 1 (Conductor Track 0 + Tracks 1..K).
+    conductor = _build_conductor_track(
+        name=str(info.get("title") or guarded_flp.stem),
+        bpm=bpm,
+        time_sig=time_sig,
+        extra_meters=extra_meters,
+    )
+    full_tracks = [conductor]
+    for tmeta in tracks_meta:
+        full_tracks.append(
+            _build_note_track(
+                name=tmeta["channel_name"],
+                notes=tmeta["notes"],
+                midi_channel=tmeta["midi_channel"],
+            )
+        )
+    full_smf_bytes = _encode_smf_type1(full_tracks, ppq=_MIDI_PPQ)
+
+    guarded_out.mkdir(parents=True, exist_ok=True)
+    _write_bytes_atomic(full_midi_path, full_smf_bytes)
+
+    channel_midis_out: list[dict[str, Any]] = []
+    total_notes = 0
+    for tmeta, ch_path in planned_channel_files:
+        ch_track = _build_note_track(
+            name=tmeta["channel_name"],
+            notes=tmeta["notes"],
+            midi_channel=tmeta["midi_channel"],
+            include_header_meta=(bpm, time_sig),
+        )
+        ch_smf_bytes = _encode_smf_type1([ch_track], ppq=_MIDI_PPQ)
+        _write_bytes_atomic(ch_path, ch_smf_bytes)
+        n_cnt = len(tmeta["notes"])
+        total_notes += n_cnt
+        channel_midis_out.append({
+            "channel_index": tmeta["channel_index"],
+            "channel_name": tmeta["channel_name"],
+            "midi_channel": tmeta["midi_channel"],
+            "path": str(ch_path),
+            "note_count": n_cnt,
+            "bytes": len(ch_smf_bytes),
+        })
+
+    return _sanitize_json({
+        "ok": True,
+        "flp_path": str(guarded_flp),
+        "output_dir": str(guarded_out),
+        "full_midi": str(full_midi_path),
+        "full_midi_bytes": len(full_smf_bytes),
+        "channel_midis": channel_midis_out,
+        "note_count": total_notes,
+        "track_count": len(tracks_meta),
+        "smf_format": 1,
+        "smf_track_count": len(full_tracks),
+        "ppq": _MIDI_PPQ,
+        "tempo": _safe_round(bpm, 3),
+        "time_signature": [time_sig[0], time_sig[1]],
+        "source_mode": extracted["source_mode"],
+    })
+
+
+# ---------------------------------------------------------------------------
+# 2. Delivery Pack Compliance, ZIP Packaging & Certificate Formatting
+# ---------------------------------------------------------------------------
+
+def _select_renderer(renderer: str) -> tuple[str, str]:
+    """Resolve effective renderer ('preview' | 'fl') and selection reason."""
+    if renderer == "preview":
+        return "preview", "explicitly requested preview renderer"
+    from . import fl_render
+
+    fl_bin = fl_render.executable()
+    fl_running = int(fl_render._check_fl_instance_count(fresh=True)) > 0
+
+    if renderer == "fl":
+        if fl_bin is None:
+            return "fl", "explicitly requested fl renderer (executable not found)"
+        if fl_running:
+            return "fl", "explicitly requested fl renderer (interactive FL is currently running)"
+        return "fl", f"FL Studio CLI available ({fl_bin.name})"
+
+    # renderer == "auto"
+    if fl_bin is None:
+        return "preview", "FL Studio executable not found; using offline streaming preview renderer"
+    if fl_running:
+        return "preview", "Interactive FL Studio is running; using offline streaming preview renderer"
+    return "fl", f"FL Studio CLI available and idle ({fl_bin.name})"
+
+
+def _evaluate_delivery_compliance(master_wav: Path, platform: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Run BS.1770 loudness measurement and multi-platform delivery compliance evaluation."""
+    from . import loudness
+
+    loud = loudness.measure(str(master_wav))
+    raw_comp = loudness.delivery_compliance_check(loud)
+    raw_platforms = raw_comp.get("platforms") or {}
+
+    platforms_out: dict[str, dict[str, Any]] = {}
+    for plat in VALID_PLATFORMS:
+        mapped = _PLATFORM_LOUDNESS_MAP[plat]
+        src = dict(raw_platforms.get(mapped) or {})
+        spec = _PLATFORM_SPECS[plat]
+        src["label"] = spec["label"]
+        src["target_lufs"] = spec["target_lufs"]
+        src["max_true_peak_dbtp"] = spec["max_true_peak_dbtp"]
+        platforms_out[plat] = src
+
+    target_summary = platforms_out[platform]
+    ready_core = [p for p in CORE_REPORT_PLATFORMS if platforms_out[p].get("status") == "pass"]
+    ready_all = [p for p in VALID_PLATFORMS if platforms_out[p].get("status") == "pass"]
+
+    audio_metrics = {
+        "integrated_lufs": _safe_round(loud.get("integrated_lufs"), 2),
+        "momentary_max_lufs": _safe_round(loud.get("momentary_max_lufs"), 2),
+        "short_term_max_lufs": _safe_round(loud.get("short_term_max_lufs"), 2),
+        "lra_lu": _safe_round(loud.get("lra_lu"), 2),
+        "true_peak_dbtp": _safe_round(loud.get("true_peak_dbtp"), 2),
+        "sample_peak_dbfs": _safe_round(loud.get("sample_peak_dbfs"), 2),
+        "rms_dbfs": _safe_round(loud.get("rms_dbfs"), 2),
+        "crest_db": _safe_round(loud.get("crest_db"), 2),
+        "dc_offset": _safe_round(loud.get("dc_offset"), 6),
+        "correlation": _safe_round(loud.get("correlation"), 4),
+        "low_end_correlation": _safe_round(loud.get("low_end_correlation"), 4),
+        "mono_loss_db": _safe_round(loud.get("mono_loss_db"), 3),
+        "low_end_mono_loss_db": _safe_round(loud.get("low_end_mono_loss_db"), 3),
+        "seconds": _safe_round(loud.get("seconds"), 3),
+        "sample_rate": int(loud.get("sample_rate") or 0),
+        "channels": int(loud.get("channels") or 0),
+    }
+
+    compliance = {
+        "target_platform": platform,
+        "target_status": target_summary.get("status", "fail"),
+        "target_label": target_summary.get("label"),
+        "target_lufs": target_summary.get("target_lufs"),
+        "max_true_peak_dbtp": target_summary.get("max_true_peak_dbtp"),
+        "loudness_penalty_db": target_summary.get("loudness_penalty_db"),
+        "true_peak_ok": bool(target_summary.get("true_peak_ok")),
+        "lra_ok": bool(target_summary.get("lra_ok")),
+        "notes": list(target_summary.get("notes") or []),
+        "overall_ready_for": ready_all,
+        "core_platforms_ready": ready_core,
+        "issues": list(raw_comp.get("issues") or []),
+        "platforms": platforms_out,
+    }
+    return _sanitize_json(audio_metrics), _sanitize_json(compliance)
+
+
+def _package_stems_zip(stem_files: list[Path], zip_target: Path) -> list[str]:
+    """Atomically zip ``stem_files`` into ``zip_target`` using verified zip-slip-safe ``stems/<name>.wav`` arcnames."""
+    zip_target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".flmcp-zip-", suffix=".zip.part", dir=str(zip_target.parent))
+    os.close(fd)
+    tmp_zip = Path(tmp_name)
+    arcnames: list[str] = []
+    used_arcs: dict[str, int] = defaultdict(int)
+    try:
+        with zipfile.ZipFile(tmp_zip, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+            for src in stem_files:
+                base_arc = _safe_zip_arcname("stems", src.name)
+                key = base_arc.casefold()
+                used_arcs[key] += 1
+                if used_arcs[key] == 1:
+                    arc = base_arc
+                else:
+                    p = PurePosixPath(base_arc)
+                    arc = _safe_zip_arcname("stems", f"{p.stem}_{used_arcs[key]}{p.suffix}")
+                zf.write(str(src), arcname=arc)
+                arcnames.append(arc)
+        os.replace(tmp_zip, zip_target)
+    finally:
+        if tmp_zip.exists():
+            try:
+                tmp_zip.unlink()
+            except OSError:
+                pass
+    return arcnames
+
+
+def _encode_mp3_ffmpeg(master_wav: Path, mp3_target: Path, warnings: list[str]) -> bool:
+    """Optionally encode 320 kbps MP3 from ``master_wav`` via ``ffmpeg``; never crashes when unavailable."""
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        warnings.append("MP3 export skipped: 'ffmpeg' was not found on PATH. Master WAV was still exported.")
+        return False
+    fd, tmp_name = tempfile.mkstemp(prefix=".flmcp-mp3-", suffix=".mp3", dir=str(mp3_target.parent))
+    os.close(fd)
+    tmp_mp3 = Path(tmp_name)
+    try:
+        res = subprocess.run(
+            [
+                ffmpeg_bin,
+                "-y",
+                "-v",
+                "error",
+                "-i",
+                str(master_wav),
+                "-codec:a",
+                "libmp3lame",
+                "-b:a",
+                "320k",
+                str(tmp_mp3),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=120,
+            check=False,
+        )
+        if res.returncode == 0 and tmp_mp3.is_file() and tmp_mp3.stat().st_size > 0:
+            os.replace(tmp_mp3, mp3_target)
+            return True
+        err_snip = (res.stderr or res.stdout or "").strip()[:200]
+        warnings.append(
+            f"MP3 encoding via ffmpeg failed (exit {res.returncode}): {err_snip or 'no output'}. "
+            "Master WAV was still exported."
+        )
+        return False
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        warnings.append(f"MP3 encoding via ffmpeg failed ({exc}). Master WAV was still exported.")
+        return False
+    finally:
+        if tmp_mp3.exists():
+            try:
+                tmp_mp3.unlink()
+            except OSError:
+                pass
+
+
+def _render_delivery_certificate_md(report: dict[str, Any]) -> str:
+    """Render a clean, human-readable ``DELIVERY_CERTIFICATE.md`` from a delivery report dict."""
+    proj = report.get("project") or {}
+    audio = report.get("audio_metrics") or {}
+    comp = report.get("delivery_compliance") or {}
+    artifacts = report.get("artifacts") or []
+    warnings = report.get("warnings") or []
+
+    def _fmt(val: Any, suffix: str = "") -> str:
+        if val is None:
+            return "N/A"
+        if isinstance(val, float):
+            return f"{val:+.2f}{suffix}" if suffix in (" LUFS", " dBTP", " dBFS", " dB") else f"{val:.2f}{suffix}"
+        return f"{val}{suffix}"
+
+    ts = proj.get("time_signature") or [4, 4]
+    ts_str = f"{ts[0]}/{ts[1]}" if isinstance(ts, (list, tuple)) and len(ts) == 2 else "4/4"
+    title = proj.get("title") or Path(str(report.get("flp_path") or "Project")).stem
+    author = proj.get("author") or "Unspecified"
+    genre = proj.get("genre") or "Unspecified"
+
+    lines: list[str] = [
+        f"# Release / Beat-Lease Delivery Certificate — {title}",
+        "",
+        "## Project Metadata",
+        "",
+        "| Field | Value |",
+        "| --- | --- |",
+        f"| **Title** | {title} |",
+        f"| **Author** | {author} |",
+        f"| **Genre** | {genre} |",
+        f"| **Tempo** | {proj.get('tempo', 'N/A')} BPM |",
+        f"| **Time Signature** | {ts_str} |",
+        f"| **FL Version** | {proj.get('fl_version') or 'Unknown'} |",
+        f"| **Channels / Mixer Tracks / Patterns** | {proj.get('channel_count', 0)} / {proj.get('mixer_track_count', 0)} / {proj.get('pattern_count', 0)} |",
+        f"| **Renderer Used** | `{report.get('renderer_used', 'preview')}` |",
+        f"| **Target Platform** | `{report.get('platform', 'spotify')}` ({str(comp.get('target_status', 'unknown')).upper()}) |",
+        "",
+        "## Master Audio Measurements (BS.1770-4)",
+        "",
+        "| Metric | Value |",
+        "| --- | --- |",
+        f"| **Integrated Loudness** | {_fmt(audio.get('integrated_lufs'), ' LUFS')} |",
+        f"| **True Peak (4x oversampled)** | {_fmt(audio.get('true_peak_dbtp'), ' dBTP')} |",
+        f"| **Loudness Range (LRA)** | {_fmt(audio.get('lra_lu'), ' LU')} |",
+        f"| **Sample Peak** | {_fmt(audio.get('sample_peak_dbfs'), ' dBFS')} |",
+        f"| **RMS Level** | {_fmt(audio.get('rms_dbfs'), ' dBFS')} |",
+        f"| **Dynamic Crest Factor** | {_fmt(audio.get('crest_db'), ' dB')} |",
+        f"| **DC Offset** | {audio.get('dc_offset') if audio.get('dc_offset') is not None else 'N/A'} |",
+        f"| **Stereo Correlation** | {audio.get('correlation') if audio.get('correlation') is not None else 'N/A'} |",
+        f"| **Low-End (<200 Hz) Correlation** | {audio.get('low_end_correlation') if audio.get('low_end_correlation') is not None else 'N/A'} |",
+        f"| **Low-End Mono Loss** | {_fmt(audio.get('low_end_mono_loss_db'), ' dB')} |",
+        f"| **Duration / Sample Rate** | {audio.get('seconds', 'N/A')} s @ {audio.get('sample_rate', 'N/A')} Hz |",
+        "",
+        "## Platform Delivery Compliance",
+        "",
+        "| Platform | Target LUFS | Max True Peak | Loudness Penalty | True Peak OK | Status |",
+        "| --- | --- | --- | --- | --- | --- |",
+    ]
+
+    platforms_map = comp.get("platforms") or {}
+    for plat_key in (*CORE_REPORT_PLATFORMS, "soundcloud"):
+        pinfo = platforms_map.get(plat_key) or {}
+        label = pinfo.get("label") or plat_key
+        tgt_lufs = _fmt(pinfo.get("target_lufs"), " LUFS")
+        max_tp = _fmt(pinfo.get("max_true_peak_dbtp"), " dBTP")
+        pen = _fmt(pinfo.get("loudness_penalty_db"), " dB")
+        tp_ok = "YES" if pinfo.get("true_peak_ok") else "NO"
+        status = str(pinfo.get("status", "fail")).upper()
+        lines.append(f"| {label} (`{plat_key}`) | {tgt_lufs} | {max_tp} | {pen} | {tp_ok} | **{status}** |")
+
+    issues = comp.get("issues") or []
+    if issues:
+        lines.extend(["", "### Compliance Issues", ""])
+        for iss in issues:
+            lines.append(f"- {iss}")
+
+    lines.extend([
+        "",
+        "## Exported Artifact Inventory",
+        "",
+        "| Artifact | Kind | Size |",
+        "| --- | --- | --- |",
+    ])
+    for art in artifacts:
+        rel = art.get("relative_path") or Path(str(art.get("path") or "")).name
+        kind = art.get("kind") or "file"
+        size_str = _format_bytes(int(art.get("bytes") or 0))
+        lines.append(f"| `{rel}` | {kind} | {size_str} ({int(art.get('bytes') or 0):,} B) |")
+
+    if warnings:
+        lines.extend(["", "## Warnings & Notes", ""])
+        for w in warnings:
+            lines.append(f"- {w}")
+
+    lines.append("")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# 3. Public Release / Beat-Lease Delivery Pack Exporter
+# ---------------------------------------------------------------------------
+
+def export_delivery_pack(
+    flp_path: str | Path,
+    output_dir: str | Path,
+    *,
+    renderer: str = "auto",
+    platform: str = "spotify",
+    include_stems: bool = True,
+    include_midi: bool = True,
+    include_mp3: bool = False,
+    zip_stems: bool = True,
+    max_seconds: float | None = None,
+    overwrite: bool = False,
+    dry_run: bool = True,
+) -> dict[str, Any]:
+    """Build a complete release / beat-lease delivery pack from a saved ``.flp`` project.
+
+    When ``dry_run=True`` (default), inspects project metadata and returns the full
+    planned manifest (``planned_files``, ``renderer_selected``, ``platform``,
+    ``would_overwrite``) WITHOUT creating directories or writing any files.
+
+    When ``dry_run=False``, renders Master WAV (+ optional MP3 & per-track stems +
+    zip-slip-safe ``<stem>_stems.zip``), exports SMF Type 1 MIDI files into ``midi/``,
+    measures BS.1770 loudness and multi-platform delivery compliance, and atomically
+    writes ``DELIVERY_REPORT.json`` (``allow_nan=False``) and ``DELIVERY_CERTIFICATE.md``.
+    """
+    t0 = time.perf_counter()
+
+    # 1. Strict parameter validation BEFORE touching disk.
+    if not isinstance(renderer, str) or renderer.strip().lower() not in VALID_RENDERERS:
+        raise ValueError(
+            f"Unsupported renderer {renderer!r}; choose from {', '.join(VALID_RENDERERS)}"
+        )
+    eff_renderer_req = renderer.strip().lower()
+
+    if not isinstance(platform, str) or platform.strip().lower() not in VALID_PLATFORMS:
+        raise ValueError(
+            f"Unsupported platform {platform!r}; choose from {', '.join(VALID_PLATFORMS)}"
+        )
+    eff_platform = platform.strip().lower()
+
+    for name, val in (
+        ("include_stems", include_stems),
+        ("include_midi", include_midi),
+        ("include_mp3", include_mp3),
+        ("zip_stems", zip_stems),
+        ("overwrite", overwrite),
+        ("dry_run", dry_run),
+    ):
+        if not isinstance(val, bool):
+            raise ValueError(f"{name} must be a bool, got {val!r}")
+
+    eff_max_sec: float | None = None
+    if max_seconds is not None:
+        ms = _finite_float(max_seconds)
+        if ms is None or not (0.0 < ms <= _MAX_RENDER_SECONDS):
+            raise ValueError(
+                f"max_seconds must be a finite number in (0, {_MAX_RENDER_SECONDS}], got {max_seconds!r}"
+            )
+        eff_max_sec = ms
+
+    # 2. Path security guards + .flp size ceiling.
+    guarded_flp = _check_flp_file(flp_path)
+    guarded_out = path_guard.guard_path(
+        output_dir, mode="write", purpose="delivery pack output directory", allow_missing=True
+    )
+    if guarded_out.exists() and guarded_out.is_file():
+        raise ValueError(f"output_dir must be a directory path, not an existing file: {guarded_out}")
+
+    # 3. Read-only project metadata inspection.
+    from . import flp_builder
+
+    info = flp_parser.inspect_flp(guarded_flp)
+    if not info.get("ok"):
+        raise ValueError(f"Failed to parse .flp project: {info.get('error', 'unknown error')}")
+
+    eff_ts = flp_builder.effective_time_signature(info) or (4, 4)
+    project_meta: dict[str, Any] = {
+        "title": info.get("title") or guarded_flp.stem,
+        "author": info.get("author"),
+        "genre": info.get("genre"),
+        "tempo": _safe_round(info.get("tempo") or 120.0, 3),
+        "time_signature": [int(eff_ts[0]), int(eff_ts[1])],
+        "ppq": int(info.get("ppq") or 96),
+        "fl_version": info.get("fl_version"),
+        "channel_count": len(info.get("channels") or []),
+        "mixer_track_count": len(info.get("mixer_tracks") or []),
+        "pattern_count": len(info.get("patterns") or []),
+        "channels": [
+            {
+                "index": ch.get("index"),
+                "name": ch.get("name") or ch.get("plugin") or f"Channel {int(ch.get('index', 0)) + 1}",
+                "plugin": ch.get("plugin"),
+                "mixer_track": ch.get("mixer_track"),
+            }
+            for ch in (info.get("channels") or [])
+            if isinstance(ch, dict)
+        ],
+    }
+
+    renderer_selected, renderer_reason = _select_renderer(eff_renderer_req)
+    safe_stem = _safe_filename(guarded_flp.stem, fallback="project")
+
+    # 4. Build planned manifest (used for dry_run and pre-flight overwrite checks).
+    master_wav_path = path_guard.guard_path(
+        guarded_out / f"{safe_stem}_master.wav",
+        mode="write",
+        purpose="master WAV output",
+        allow_missing=True,
+    )
+    master_mp3_path = path_guard.guard_path(
+        guarded_out / f"{safe_stem}_master.mp3",
+        mode="write",
+        purpose="master MP3 output",
+        allow_missing=True,
+    )
+    stems_dir = path_guard.guard_path(
+        guarded_out / "stems",
+        mode="write",
+        purpose="stems output directory",
+        allow_missing=True,
+    )
+    stems_zip_path = path_guard.guard_path(
+        guarded_out / f"{safe_stem}_stems.zip",
+        mode="write",
+        purpose="stems ZIP archive",
+        allow_missing=True,
+    )
+    midi_dir = path_guard.guard_path(
+        guarded_out / "midi",
+        mode="write",
+        purpose="MIDI export directory",
+        allow_missing=True,
+    )
+    full_midi_path = midi_dir / f"{safe_stem}_full_arrangement.mid"
+    report_json_path = path_guard.guard_path(
+        guarded_out / "DELIVERY_REPORT.json",
+        mode="write",
+        purpose="delivery report JSON",
+        allow_missing=True,
+    )
+    cert_md_path = path_guard.guard_path(
+        guarded_out / "DELIVERY_CERTIFICATE.md",
+        mode="write",
+        purpose="delivery certificate Markdown",
+        allow_missing=True,
+    )
+
+    planned_entries: list[dict[str, Any]] = [
+        {"kind": "master_wav", "relative_path": master_wav_path.name, "path": str(master_wav_path)},
+    ]
+    core_target_paths: list[Path] = [master_wav_path, report_json_path, cert_md_path]
+
+    if include_mp3:
+        planned_entries.append({"kind": "master_mp3", "relative_path": master_mp3_path.name, "path": str(master_mp3_path)})
+        core_target_paths.append(master_mp3_path)
+    if include_stems:
+        planned_entries.append({"kind": "stems_dir", "relative_path": "stems/", "path": str(stems_dir)})
+        if zip_stems:
+            planned_entries.append({"kind": "stems_zip", "relative_path": stems_zip_path.name, "path": str(stems_zip_path)})
+            core_target_paths.append(stems_zip_path)
+    if include_midi:
+        planned_entries.append({
+            "kind": "midi_full",
+            "relative_path": f"midi/{full_midi_path.name}",
+            "path": str(full_midi_path),
+        })
+        core_target_paths.append(full_midi_path)
+    planned_entries.extend([
+        {"kind": "report_json", "relative_path": report_json_path.name, "path": str(report_json_path)},
+        {"kind": "certificate_md", "relative_path": cert_md_path.name, "path": str(cert_md_path)},
+    ])
+
+    would_overwrite = [str(p) for p in core_target_paths if p.exists()]
+    if include_stems and stems_dir.is_dir():
+        for existing_wav in sorted(stems_dir.glob("*.wav")):
+            would_overwrite.append(str(existing_wav))
+    if include_midi and midi_dir.is_dir():
+        for existing_mid in sorted(midi_dir.glob("*.mid")):
+            s_mid = str(existing_mid)
+            if s_mid not in would_overwrite:
+                would_overwrite.append(s_mid)
+
+    if dry_run:
+        return _sanitize_json({
+            "ok": True,
+            "dry_run": True,
+            "flp_path": str(guarded_flp),
+            "output_dir": str(guarded_out),
+            "renderer_requested": eff_renderer_req,
+            "renderer_selected": renderer_selected,
+            "renderer_reason": renderer_reason,
+            "platform": eff_platform,
+            "include_stems": include_stems,
+            "include_midi": include_midi,
+            "include_mp3": include_mp3,
+            "zip_stems": zip_stems,
+            "max_seconds": eff_max_sec,
+            "project": project_meta,
+            "planned_files": planned_entries,
+            "would_overwrite": would_overwrite,
+        })
+
+    # 5. Enforce overwrite=False BEFORE creating any directory or temp staging folder.
+    if not overwrite and would_overwrite:
+        raise FileExistsError(
+            f"Delivery pack target already exists: {would_overwrite[0]}; pass overwrite=True to replace existing files"
+        )
+
+    # 6. Execute rendering & packaging using an auto-cleaned staging dir inside output_dir.
+    warnings: list[str] = []
+    guarded_out.mkdir(parents=True, exist_ok=True)
+    staging_dir = tempfile.TemporaryDirectory(prefix=".flmcp-pack-", dir=str(guarded_out))
+    renderer_used = renderer_selected
+    preview_audit: dict[str, Any] | None = None
+    mp3_exported = False
+    exported_stems: list[dict[str, Any]] = []
+    stem_paths_final: list[Path] = []
+    stems_zip_entries: list[str] = []
+
+    try:
+        stage_root = Path(staging_dir.name)
+        stage_master_wav = stage_root / f"{safe_stem}_master.wav"
+        preview_max_sec = eff_max_sec if eff_max_sec is not None else _MAX_RENDER_SECONDS
+
+        def _run_preview_render(*, stems: bool, keep_master: bool) -> dict[str, Any]:
+            from . import flp_preview
+
+            prev_wav = stage_master_wav if keep_master else (stage_root / f"{safe_stem}_stems_tmp.wav")
+            return flp_preview.render_flp_preview(
+                guarded_flp,
+                output_path=prev_wav,
+                sample_rate=_PREVIEW_SAMPLE_RATE,
+                max_seconds=preview_max_sec,
+                include_track_stems=stems,
+                overwrite=True,
+            )
+
+        raw_stems_map: dict[str, dict[str, Any]] = {}
+
+        if renderer_selected == "fl":
+            from . import fl_render
+
+            fl_formats = ["wav", "mp3"] if include_mp3 else ["wav"]
+            fl_base = stage_root / f"{safe_stem}_master"
+            fl_res = fl_render.render(
+                str(guarded_flp),
+                output_path=str(fl_base),
+                formats=fl_formats,
+            )
+            if fl_res.get("ok"):
+                renderer_used = "fl"
+                outputs_map = fl_res.get("outputs") or {}
+                wav_src = Path((outputs_map.get("wav") or {}).get("path") or fl_res.get("output_path") or stage_master_wav)
+                if not wav_src.is_file():
+                    raise RuntimeError(f"FL Studio CLI reported success but did not produce {wav_src}")
+                os.replace(wav_src, master_wav_path)
+                if include_mp3:
+                    mp3_info = outputs_map.get("mp3") or {}
+                    mp3_src = Path(mp3_info["path"]) if mp3_info.get("path") else (stage_root / f"{safe_stem}_master.mp3")
+                    if mp3_src.is_file() and mp3_src.stat().st_size > 0:
+                        os.replace(mp3_src, master_mp3_path)
+                        mp3_exported = True
+                    else:
+                        warnings.append("FL Studio CLI did not produce an MP3 file; Master WAV was exported.")
+                if include_stems:
+                    warnings.append(
+                        "FL Studio CLI does not support split mixer tracks; per-track stems were rendered "
+                        "offline via the streaming preview engine."
+                    )
+                    stem_res = _run_preview_render(stems=True, keep_master=False)
+                    raw_stems_map = dict(stem_res.get("stems") or {})
+                    preview_audit = dict(stem_res.get("audit") or {})
+            else:
+                err_msg = str(fl_res.get("error") or "FL Studio CLI render failed")
+                hint = str(fl_res.get("hint") or "")
+                if eff_renderer_req == "fl":
+                    raise RuntimeError(f"FL Studio CLI render failed: {err_msg}" + (f" ({hint})" if hint else ""))
+                warnings.append(
+                    f"FL Studio CLI render unavailable ({err_msg}); fell back to offline streaming preview renderer."
+                )
+                renderer_used = "preview"
+                prev_res = _run_preview_render(stems=include_stems, keep_master=True)
+                os.replace(Path(prev_res["output_path"]), master_wav_path)
+                raw_stems_map = dict(prev_res.get("stems") or {})
+                preview_audit = dict(prev_res.get("audit") or {})
+        else:
+            renderer_used = "preview"
+            prev_res = _run_preview_render(stems=include_stems, keep_master=True)
+            os.replace(Path(prev_res["output_path"]), master_wav_path)
+            raw_stems_map = dict(prev_res.get("stems") or {})
+            preview_audit = dict(prev_res.get("audit") or {})
+
+        # Move rendered track stems into guarded_out/stems/ with strictly sanitized filenames.
+        if include_stems and raw_stems_map:
+            stems_dir.mkdir(parents=True, exist_ok=True)
+            used_stem_names: dict[str, int] = defaultdict(int)
+            for track_key in sorted(raw_stems_map, key=lambda k: int(k)):
+                s_info = raw_stems_map[track_key]
+                src_stem = Path(s_info["path"])
+                if not src_stem.is_file():
+                    continue
+                t_num = int(s_info.get("track", int(track_key)))
+                safe_track_name = _safe_filename(s_info.get("name"), fallback=f"track_{t_num:02d}")
+                base_fname = f"track_{t_num:02d}_{safe_track_name}"
+                fkey = base_fname.casefold()
+                used_stem_names[fkey] += 1
+                final_fname = f"{base_fname}.wav" if used_stem_names[fkey] == 1 else f"{base_fname}_{used_stem_names[fkey]}.wav"
+                dst_stem = path_guard.guard_path(
+                    stems_dir / final_fname,
+                    mode="write",
+                    purpose="track stem WAV",
+                    allow_missing=True,
+                )
+                if not overwrite and dst_stem.exists():
+                    raise FileExistsError(
+                        f"Track stem file already exists: {dst_stem}; pass overwrite=True to replace it"
+                    )
+                os.replace(src_stem, dst_stem)
+                stem_paths_final.append(dst_stem)
+                exported_stems.append({
+                    "track": t_num,
+                    "name": str(s_info.get("name") or f"Insert {t_num}"),
+                    "path": str(dst_stem),
+                    "relative_path": f"stems/{dst_stem.name}",
+                    "rms_dbfs": _safe_round(s_info.get("rms_dbfs"), 2),
+                    "peak_dbfs": _safe_round(s_info.get("peak_dbfs"), 2),
+                    "bytes": dst_stem.stat().st_size,
+                })
+        elif include_stems:
+            warnings.append("No audible non-Master insert track stems were produced for this project.")
+
+        # Zip stems with zip-slip-proof relative arcnames.
+        if include_stems and zip_stems and stem_paths_final:
+            stems_zip_entries = _package_stems_zip(stem_paths_final, stems_zip_path)
+
+        # Optional MP3 encoding for preview renderer.
+        if include_mp3 and renderer_used == "preview":
+            mp3_exported = _encode_mp3_ffmpeg(master_wav_path, master_mp3_path, warnings)
+
+        # Export MIDI pack into midi/.
+        midi_pack: dict[str, Any] | None = None
+        if include_midi:
+            midi_pack = export_flp_midi_pack(guarded_flp, midi_dir, overwrite=overwrite)
+
+        # BS.1770 loudness & multi-platform compliance check on Master WAV.
+        audio_metrics, delivery_compliance = _evaluate_delivery_compliance(master_wav_path, eff_platform)
+
+        # Build complete artifact inventory with byte sizes.
+        artifacts: list[dict[str, Any]] = [
+            {
+                "kind": "master_wav",
+                "relative_path": master_wav_path.name,
+                "path": str(master_wav_path),
+                "bytes": master_wav_path.stat().st_size,
+            }
+        ]
+        if mp3_exported and master_mp3_path.is_file():
+            artifacts.append({
+                "kind": "master_mp3",
+                "relative_path": master_mp3_path.name,
+                "path": str(master_mp3_path),
+                "bytes": master_mp3_path.stat().st_size,
+            })
+        if stems_zip_entries and stems_zip_path.is_file():
+            artifacts.append({
+                "kind": "stems_zip",
+                "relative_path": stems_zip_path.name,
+                "path": str(stems_zip_path),
+                "bytes": stems_zip_path.stat().st_size,
+                "entries": len(stems_zip_entries),
+            })
+        for st in exported_stems:
+            artifacts.append({
+                "kind": "stem_wav",
+                "relative_path": st["relative_path"],
+                "path": st["path"],
+                "bytes": st["bytes"],
+            })
+        if midi_pack is not None:
+            fm = Path(midi_pack["full_midi"])
+            if fm.is_file():
+                artifacts.append({
+                    "kind": "midi_full",
+                    "relative_path": f"midi/{fm.name}",
+                    "path": str(fm),
+                    "bytes": fm.stat().st_size,
+                })
+            for cm in midi_pack.get("channel_midis") or []:
+                cp = Path(cm["path"])
+                if cp.is_file():
+                    artifacts.append({
+                        "kind": "midi_channel",
+                        "relative_path": f"midi/{cp.name}",
+                        "path": str(cp),
+                        "bytes": cp.stat().st_size,
+                    })
+
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+        report_payload: dict[str, Any] = _sanitize_json({
+            "ok": True,
+            "dry_run": False,
+            "flp_path": str(guarded_flp),
+            "output_dir": str(guarded_out),
+            "renderer_requested": eff_renderer_req,
+            "renderer_selected": renderer_selected,
+            "renderer_used": renderer_used,
+            "renderer_reason": renderer_reason,
+            "platform": eff_platform,
+            "project": project_meta,
+            "master_wav": str(master_wav_path),
+            "master_mp3": str(master_mp3_path) if mp3_exported else None,
+            "stems": exported_stems,
+            "stems_zip": str(stems_zip_path) if stems_zip_entries else None,
+            "stems_zip_entries": stems_zip_entries,
+            "midi_pack": midi_pack,
+            "audio_metrics": audio_metrics,
+            "delivery_compliance": delivery_compliance,
+            "preview_audit": preview_audit,
+            "artifacts": artifacts,
+            "report_json": str(report_json_path),
+            "certificate_md": str(cert_md_path),
+            "warnings": warnings,
+            "elapsed_ms": _safe_round(elapsed_ms, 2),
+        })
+
+        # Write certificate and JSON report atomically, keeping final artifact inventory in sync.
+        final_artifacts = report_payload["artifacts"]
+        cert_entry = {
+            "kind": "certificate_md",
+            "relative_path": cert_md_path.name,
+            "path": str(cert_md_path),
+            "bytes": 0,
+        }
+        report_entry = {
+            "kind": "report_json",
+            "relative_path": report_json_path.name,
+            "path": str(report_json_path),
+            "bytes": 0,
+        }
+        final_artifacts.append(cert_entry)
+        final_artifacts.append(report_entry)
+
+        # First pass to measure exact JSON report size, then finalize certificate & JSON atomically.
+        draft_json = json.dumps(report_payload, indent=2, allow_nan=False) + "\n"
+        report_entry["bytes"] = len(draft_json.encode("utf-8"))
+        cert_text = _render_delivery_certificate_md(report_payload)
+        cert_entry["bytes"] = len(cert_text.encode("utf-8"))
+        cert_text = _render_delivery_certificate_md(report_payload)
+        _write_text_atomic(cert_md_path, cert_text)
+        cert_entry["bytes"] = cert_md_path.stat().st_size
+
+        final_json = json.dumps(report_payload, indent=2, allow_nan=False) + "\n"
+        report_entry["bytes"] = len(final_json.encode("utf-8"))
+        final_json = json.dumps(report_payload, indent=2, allow_nan=False) + "\n"
+        _write_text_atomic(report_json_path, final_json)
+        report_entry["bytes"] = report_json_path.stat().st_size
+
+        return report_payload
+    finally:
+        staging_dir.cleanup()
+
+
+__all__ = [
+    "CORE_REPORT_PLATFORMS",
+    "VALID_PLATFORMS",
+    "VALID_RENDERERS",
+    "export_delivery_pack",
+    "export_flp_midi_pack",
+]
