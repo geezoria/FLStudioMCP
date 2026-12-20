@@ -781,14 +781,15 @@ def render(flp_path, output_path=None, format="wav", mode="song", split_mixer_tr
     # A unique empty destination prevents confusing stale or partial audio with success.
     # On Windows FL Studio default Project Folders (`<Song>/<Song>.flp`), `/Rmix` causes FL64
     # to ignore `/O<staging>` and leak `<parent>/mix/<stem>.wav`. On macOS `OsxFL 26.2.1`,
-    # `-Rmix` performs a substring replacement of the `.flp` stem inside the parent folder name
-    # (e.g., `sonic_afrobeats/afrobeats.flp` -> `sonic_mix/afrobeats.wav`) and also ignores
-    # `-O<staging>`. Using bare `/R` / `-R` whenever `stem` equals or appears inside the parent
-    # folder name writes `<stem>.<ext>` cleanly inside `/O<staging>` / `-O<staging>`.
+    # `-Rmix` performs a raw (non-boundary) substring replacement of the `.flp` stem across the
+    # parent path (e.g., `test_format_normalization_sing0/norm.flp` -> `test_format_mixalization_sing0/norm.wav`,
+    # or `sonic_afrobeats/afrobeats.flp` -> `sonic_mix/afrobeats.wav`) and ignores `-O<staging>`.
+    # Using bare `/R` / `-R` avoids path rewriting and writes `<stem>.<ext>` cleanly in staging.
     stem_low = project.stem.casefold()
     parent_low = project.parent.name.casefold()
     is_project_folder = bool(stem_low) and (
         stem_low == parent_low
+        or (sys.platform == "darwin" and stem_low in str(project.parent).casefold())
         or bool(re.search(rf"(?:^|[^a-z0-9]){re.escape(stem_low)}(?:$|[^a-z0-9])", parent_low))
     )
     render_switch = flag + "R" if is_project_folder else flag + "Rmix"

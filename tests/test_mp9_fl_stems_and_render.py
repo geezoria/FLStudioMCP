@@ -699,6 +699,50 @@ def test_fl_render_project_folder_and_macos_substring_switch(
     assert out_wav.is_file() and out_wav.read_bytes() == _valid_wav_bytes()
 
 
+def test_fl_render_darwin_raw_substring_normalization_uses_bare_r(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real OsxFL 26.2.1 rewrites non-boundary substrings (`norm` -> `mix` inside
+    `test_format_normalization_sing0`) when given `-Rmix`; macOS must use bare `-R`."""
+    proj_dir = tmp_path / "test_format_normalization_sing0"
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    flp = proj_dir / "norm.flp"
+    flp.write_bytes(b"project")
+    out_wav = tmp_path / "norm_out.wav"
+
+    monkeypatch.setattr(fl_render.sys, "platform", "darwin")
+    monkeypatch.setattr(fl_render, "executable", lambda: Path("OsxFL"))
+    monkeypatch.setattr(fl_render, "fl_instance_count", lambda: 0)
+    monkeypatch.setattr(fl_render, "_DARWIN_POLL_SEC", 0.01)
+    monkeypatch.setattr(fl_render, "_DARWIN_STABLE_SEC", 0.02)
+
+    seen_args: list[str] = []
+
+    class _FakeDarwinProc:
+        def __init__(self, args: list[str], **_opts: Any) -> None:
+            seen_args.extend(args)
+            (Path(args[3][2:]) / "norm.wav").write_bytes(_valid_wav_bytes())
+            self._rc = 0
+
+        def poll(self) -> int:
+            return self._rc
+
+        def wait(self, timeout: float | None = None) -> int:
+            return self._rc
+
+        def terminate(self) -> None:
+            self._rc = -15
+
+        def kill(self) -> None:
+            self._rc = -9
+
+    monkeypatch.setattr(fl_render.subprocess, "Popen", _FakeDarwinProc)
+    res = fl_render.render(flp, out_wav, format="wav", timeout_sec=5)
+    assert res["ok"] is True, res
+    assert seen_args[1] == "-R"
+    assert out_wav.is_file() and out_wav.read_bytes() == _valid_wav_bytes()
+
+
 # ---------------------------------------------------------------------------
 # 4. Studio Console telemetry hooks across mix, delivery pack & audio tools
 # ---------------------------------------------------------------------------
