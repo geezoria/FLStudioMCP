@@ -200,7 +200,10 @@ def analyze_audio(path: str | Path,
             notes=[],
         )
 
-    with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+    import warnings as _warnings
+
+    with np.errstate(divide="ignore", over="ignore", invalid="ignore"), _warnings.catch_warnings():
+        _warnings.filterwarnings("ignore", message=r"n_fft=\d+ is too large for input signal", category=UserWarning)
         # Onsets (computed up front so onset-based BPM fallback can reuse them)
         try:
             onset_env = librosa.onset.onset_strength(y=y, sr=sr)

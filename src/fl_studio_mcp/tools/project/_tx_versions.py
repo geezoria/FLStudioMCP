@@ -174,7 +174,7 @@ def register(tools: Any) -> None:
                 "add_patterns {patterns: [{index: 2, name?, notes: [...]}]}; add_placements / replace_clips "
                 "{placements: [{pattern: 1, track: 1, start_bar: 1, length_bars: 4}]}; add_markers "
                 "{markers: [{name: 'Drop', bar: 9}]}; set_track_names {track_names: {'1': 'Drums'}}; "
-                "set_mixer_tracks {mixer_tracks: {'1': 'Kick', '2': {name: 'Bass', volume_db: -6, pan: 0, stereo_sep: 0}}}; "
+                "set_mixer_tracks {mixer_tracks: {'1': 'Kick', '2': {name: 'Bass', volume_db: -6, pan: 0, stereo_sep: 0, mute: False}}}; "
                 "graft_channel {patch_path|patch_graft|patch_id, patch_channel_index|channel_index?, name?, mixer_track?, color?, allow_newer?}; "
                 "graft_mixer_chain {mixer_track: 1, patch_path|patch_graft, source_mixer_track?, allow_newer?}; "
                 "add_automation_clip {name, points|curve_preset, curve_params?, bars?, track?, start_bar?, target?, formula?}; "

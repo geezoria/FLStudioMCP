@@ -386,6 +386,9 @@ def _encode_grafted_channel(
     elif graft is None:
         if not isinstance(patch_path, (str, os.PathLike)) or not str(patch_path).strip():
             raise ValueError("patch_path must be a path to a generator .fst or an .flp")
+        from . import path_guard
+
+        path_guard.guard_path(str(patch_path), mode="read", purpose="patch source", allow_missing=True)
         raw_pci = spec.get("patch_channel_index")
         raw_ci = spec.get("channel_index")
         if raw_pci is not None and raw_ci is not None and raw_pci != raw_ci:
@@ -1386,8 +1389,27 @@ def _resolve_mixer_chains(
         if track in out:
             raise ValueError(f"mixer_chains gives mixer track {track} twice")
         if isinstance(value, (str, os.PathLike)):
+            from . import path_guard
+
+            path_guard.guard_path(str(value), mode="read", purpose="mixer chain patch", allow_missing=True)
             graft = patch_mine.extract_mixer_chain_graft(value, target_version=eff_target)
+        elif isinstance(value, dict) and value.get("patch_id") is not None:
+            raw_pid = value["patch_id"]
+            if isinstance(raw_pid, bool) or not isinstance(raw_pid, int) or raw_pid <= 0:
+                raise ValueError(f"mixer_chains[{key!r}].patch_id must be a positive integer")
+            graft = patch_mine.get_patch_graft(
+                raw_pid,
+                target_version=value.get("target_version", eff_target),
+                allow_newer=bool(value.get("allow_newer", False)),
+            )
+            if graft.get("kind") != "mixer":
+                raise ValueError(
+                    f"mixer_chains[{key!r}] patch_id {raw_pid} is a {graft.get('kind')!r} patch, not a mixer chain"
+                )
         elif isinstance(value, dict) and value.get("patch_path") is not None:
+            from . import path_guard
+
+            path_guard.guard_path(str(value["patch_path"]), mode="read", purpose="mixer chain patch", allow_missing=True)
             source_track = value.get("source_mixer_track")
             graft = patch_mine.extract_mixer_chain_graft(
                 value["patch_path"],
@@ -1401,7 +1423,7 @@ def _resolve_mixer_chains(
             graft = value
         else:
             raise ValueError(
-                f"mixer_chains[{key!r}] must be a mixer .fst/.flp path or an extract_mixer_chain_graft result"
+                f"mixer_chains[{key!r}] must be a mixer .fst/.flp path, {{patch_id}}, or an extract_mixer_chain_graft result"
             )
         if not graft.get("slots"):
             raise ValueError(f"mixer_chains[{key!r}] has no FX slots")

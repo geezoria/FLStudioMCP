@@ -564,8 +564,18 @@ def _search_slot(search: _SampleSearch, slot: str, blueprint: dict[str, Any], *,
         if slot not in ("riser", "impact"):
             kwargs["duration_max"] = 4.0 if slot == "808" else 2.5
         for item in search(**kwargs):
-            if _name_ok(item, info):
-                return item
+            if not _name_ok(item, info):
+                continue
+            item_path = item.get("path")
+            if not item_path:
+                continue
+            try:
+                from . import path_guard
+
+                path_guard.guard_path(str(item_path), mode="read", purpose="kit sample", allow_missing=True)
+            except ValueError:
+                continue
+            return item
         if search.disabled:
             return None
     return None
@@ -590,7 +600,13 @@ def _search_patch_808(query_db: str | Path | None, warnings: list[str]) -> dict[
             src = str(row.get("source_path") or "")
             if not src.lower().endswith((".fst", ".flp")):
                 continue
-            if not Path(src).expanduser().is_file():
+            try:
+                from . import path_guard
+
+                guarded = path_guard.guard_path(src, mode="read", purpose="808 patch", allow_missing=True)
+            except ValueError:
+                continue
+            if not guarded.is_file():
                 missing_on_disk += 1
                 continue
             return {

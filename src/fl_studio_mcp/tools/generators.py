@@ -1550,7 +1550,9 @@ def _generate_compose_variations_explicit_key(
         "console_takes": st.console_takes_payload(),
         "console": variations._console_meta(),
         "warnings": warnings,
-        "next_steps": [f"Audition the takes, then keep one with keep_take('{batch['takes'][0]['take_id']}')."],
+        "next_steps": [
+            f"Audition the takes, then keep one with fl_project(action='take_keep', args={{'take_id': '{batch['takes'][0]['take_id']}'}})."
+        ],
     }
     if inferred_label != explicit_label:
         result["inferred_key_note"] = (

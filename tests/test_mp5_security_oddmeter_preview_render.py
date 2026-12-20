@@ -1137,3 +1137,180 @@ def test_r6_1_bonuses_chain_track_500_orchestral_roles_and_early_readonly(
     finally:
         _set_writable(ro_build)
         _set_writable(ro_arr)
+
+
+def _write_sine_wav(path: Path, *, freq: float = 440.0, dur_sec: float = 0.35, sr: int = 22050) -> Path:
+    import math
+
+    n = max(1, int(sr * dur_sec))
+    pcm = bytearray()
+    for i in range(n):
+        val = int(round(0.6 * 32767.0 * math.sin(2.0 * math.pi * freq * i / sr)))
+        pcm.extend(struct.pack("<h", max(-32768, min(32767, val))))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(bytes(pcm))
+    return path
+
+
+def test_r7_f1_kit_builder_and_flp_builder_enforce_path_guard_on_db_and_patch_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R7-F1: audio_build_kit & flp_builder never bypass FLMCP_ALLOWED_DIRS or probe UNC via DB rows."""
+    import sqlite3
+
+    from fl_studio_mcp import kit_builder, patch_mine, sample_library
+
+    allowed = tmp_path / "allowed"
+    outside = tmp_path / "outside"
+    allowed.mkdir()
+    outside.mkdir()
+
+    # Build an outside 808 .fst and an outside kick WAV, index both while unconfined, then confine to `allowed`.
+    monkeypatch.delenv("FLMCP_ALLOWED_DIRS", raising=False)
+    outside_808 = _make_generator_fst(outside / "secret_808.fst", plugin="Sytrus", name="808 Sub")
+    outside_wav = outside / "secret_trap_kick.wav"
+    _write_sine_wav(outside_wav, freq=55.0, dur_sec=0.35)
+
+    pm_db = tmp_path / "pm.sqlite"
+    sl_db = tmp_path / "sl.sqlite"
+    patch_mine.index_patches([outside], db_path=pm_db)
+    # Also inject a UNC row directly into Patch Mine DB to ensure is_file() is NEVER called on UNC.
+    with sqlite3.connect(str(pm_db)) as conn:
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(patches)").fetchall()]
+        path_col = "path" if "path" in cols else "source_path"
+        row0 = conn.execute("SELECT * FROM patches LIMIT 1").fetchone()
+        assert row0 is not None
+        vals = dict(zip(cols, row0))
+        vals.pop("id", None)
+        vals[path_col] = r"\\attacker-smb.invalid\share\808.fst"
+        vals["name"] = "UNC 808"
+        if "role_tags" in vals:
+            vals["role_tags"] = '["808","bass"]'
+        ins_cols = ", ".join(vals.keys())
+        ph = ", ".join("?" for _ in vals)
+        conn.execute(f"INSERT INTO patches({ins_cols}) VALUES({ph})", tuple(vals.values()))
+        conn.commit()
+    sample_library.index_samples([outside], db_path=sl_db)
+
+    # Now confine to `allowed` ONLY.
+    monkeypatch.setenv("FLMCP_ALLOWED_DIRS", str(allowed))
+    monkeypatch.setenv("FLMCP_PATCH_MINE_DB", str(pm_db))
+    monkeypatch.setenv("FLMCP_SAMPLE_DB", str(sl_db))
+
+    probed_unc: list[str] = []
+    real_is_file = Path.is_file
+
+    def spy_is_file(self: Path) -> bool:
+        if "attacker-smb.invalid" in str(self):
+            probed_unc.append(str(self))
+        return real_is_file(self)
+
+    monkeypatch.setattr(Path, "is_file", spy_is_file)
+
+    warnings: list[str] = []
+    assert kit_builder._search_patch_808(pm_db, warnings) is None
+    assert probed_unc == [], f"UNC path was probed before path_guard: {probed_unc}"
+
+    proj = allowed / "work.flp"
+    flp_builder.build_flp(proj, tempo=140.0, dry_run=False)
+    kit_out = allowed / "kit_out"
+    res = kit_builder.build_kit(
+        style="trap",
+        project_path=proj,
+        output_dir=kit_out,
+        db_path=sl_db,
+        patch_db_path=pm_db,
+        prefer_local_samples=True,
+        use_patch_mine=True,
+        graft_808_patch=True,
+        preview_wav=False,
+        commit=False,
+    )
+    assert res["ok"] is True
+    for slot_info in res.get("slots") or []:
+        p = str(slot_info.get("path") or "")
+        assert str(outside) not in p, f"Outside sample leaked into kit: {slot_info}"
+        assert slot_info.get("source") != "patch_mine", f"Outside patch_mine leaked: {slot_info}"
+
+    # Defense-in-depth: direct flp_builder patch_path & mixer_chains reject outside paths.
+    with pytest.raises(ValueError, match="FLMCP_ALLOWED_DIRS|outside"):
+        flp_builder.build_flp(
+            allowed / "bypass1.flp",
+            channels=[{"name": "X", "patch_path": str(outside_808)}],
+            dry_run=True,
+        )
+    with pytest.raises(ValueError, match="FLMCP_ALLOWED_DIRS|outside"):
+        flp_builder.build_flp(
+            allowed / "bypass2.flp",
+            mixer_chains={"1": str(outside_808)},
+            dry_run=True,
+        )
+    with pytest.raises(ValueError, match="FLMCP_ALLOWED_DIRS|outside"):
+        flp_builder.build_flp(
+            allowed / "bypass3.flp",
+            mixer_chains={"1": {"patch_path": str(outside_808)}},
+            dry_run=True,
+        )
+
+
+def test_r7_surgical_midi_sixteenth_marker_mixer_patch_id_and_short_audio_warnings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify R7 surgical fixes: /16 bar-0 marker omits ev 33/34, mixer_chains accepts patch_id, short WAV emits 0 warnings."""
+    import warnings as py_warnings
+
+    from fl_studio_mcp import audio_analysis, patch_mine
+
+    # 1) midi_to_flp bar-0 marker omits redundant numerator/denominator so FL64 doesn't slow down 4x on /16.
+    markers = midi_to_flp._build_timeline_markers(
+        [{"tick": 0, "bar": 0.0, "bpm": 120.0}],
+        [{"tick": 0, "bar": 0.0, "numerator": 15, "denominator": 16}],
+        tick_scale=0.5,
+        initial_bpm=120.0,
+        ts_num=15,
+        ts_den=16,
+        warnings=[],
+    )
+    assert len(markers) == 1
+    assert "numerator" not in markers[0] and "denominator" not in markers[0]
+    assert "15/16" in markers[0]["name"]
+
+    # 2) mixer_chains accepts {"patch_id": int} and enforces path_guard.
+    monkeypatch.delenv("FLMCP_ALLOWED_DIRS", raising=False)
+    pm_db = tmp_path / "pm_mix.sqlite"
+    monkeypatch.setenv("FLMCP_PATCH_MINE_DB", str(pm_db))
+    chain_src = tmp_path / "chain_src.flp"
+    flp_builder.build_flp(
+        chain_src,
+        tempo=128.0,
+        mixer_chains={
+            "1": {
+                "slots": [{"slot": 0, "plugin": "Fruity Limiter", "ev212": b"\x00" * 16, "ev213": b"\x00" * 8}],
+                "ev225_raw": b"",
+            },
+        },
+        dry_run=False,
+    )
+    patch_mine.index_patches([tmp_path], db_path=pm_db)
+    found = patch_mine.search_patches(kind="mixer", db_path=pm_db)
+    assert found["results"], found
+    mid = int(found["results"][0]["id"])
+    out_chain = tmp_path / "chain_out.flp"
+    res = flp_builder.build_flp(out_chain, tempo=128.0, mixer_chains={"2": {"patch_id": mid}}, dry_run=False)
+    assert res["ok"] is True
+
+    # 3) Short audible 50 ms one-shot emits 0 librosa UserWarnings in analyze_audio.
+    short_wav = tmp_path / "short_50ms.wav"
+    _write_sine_wav(short_wav, freq=440.0, dur_sec=0.05)
+    with py_warnings.catch_warnings(record=True) as caught:
+        py_warnings.simplefilter("always")
+        analysis = audio_analysis.analyze_audio(str(short_wav))
+    assert analysis.duration_sec > 0.0
+    nfft_warns = [w for w in caught if "n_fft" in str(w.message)]
+    assert nfft_warns == [], f"Unexpected n_fft warnings on short audible WAV: {[str(w.message) for w in nfft_warns]}"

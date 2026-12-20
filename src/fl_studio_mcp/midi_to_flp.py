@@ -462,13 +462,16 @@ def _build_timeline_markers(
         bar_0 = float(m_ev["bar"] if m_ev is not None else t_ev["bar"])  # type: ignore[index]
 
         if tick == 0:
+            # Header ev 17 / ev 18 already encodes (ts_num, ts_den) with clock-scaled FLhd.ppq;
+            # emitting a redundant bar-0 ev 34=16 marker slows FL Studio 2026 down 4x on /16 meters.
             marker: dict[str, Any] = {
                 "name": f"Start ({round(initial_bpm, 2):g} BPM, {ts_num}/{ts_den})",
                 "position_ticks": 0,
                 "bar": 1.0,
-                "numerator": ts_num,
-                "denominator": ts_den,
             }
+            if ts_den != 16:
+                marker["numerator"] = ts_num
+                marker["denominator"] = ts_den
             markers.append(marker)
             continue
 
